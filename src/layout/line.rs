@@ -1,15 +1,16 @@
 //! Lines (`docs/design.md`, Paragraph layout, step 4): a broken line's
-//! clusters reordered by bidi level and placed from the left, its
-//! metrics from its faces, and its glyph runs.
+//! clusters reordered by bidi level, justified, and aligned, its metrics
+//! from its faces, and its glyph runs.
 
 use std::ops::Range;
 
 use crate::face::FaceInstance;
 use crate::unicode::bidi;
+use crate::unicode::props::{self, EastAsianWidth, Script};
 
-use super::StyleSpan;
 use super::breaking::Broken;
 use super::shaped::{Cluster, Item, Kind, pixels};
+use super::{Align, StyleSpan};
 
 /// A glyph placed in the paragraph.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +63,9 @@ pub struct Line {
     pub hard_break: bool,
     /// Its glyph runs, from left to right.
     pub runs: Vec<GlyphRun>,
+    /// The advance of the white space and separators that end it, which
+    /// L1 puts at the paragraph's level, so they sit at its visual end.
+    hang: f32,
 }
 
 impl Line {
@@ -69,6 +73,101 @@ impl Line {
     pub fn height(&self) -> f32 {
         self.ascent + self.descent + self.line_gap
     }
+
+    /// The advance of its content, without the white space that hangs at
+    /// its end.
+    pub fn content_width(&self) -> f32 {
+        self.width - self.hang
+    }
+
+    /// Moves the line `dx` pixels to the right. O(glyphs).
+    fn shift(&mut self, dx: f32) {
+        self.x += dx;
+        for glyph in self.runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+            glyph.x += dx;
+        }
+    }
+
+    /// Aligns the line in `width` pixels by `align` (CSS `text-align`):
+    /// its content, without the white space that hangs at its visual end,
+    /// moves to the left or right edge or the centre, start and end
+    /// following its paragraph's direction; a justified line, and a
+    /// `Justify` line that is not, align to the start, as does content
+    /// wider than `width`. O(glyphs).
+    pub(super) fn align(&mut self, align: Align, width: f32) {
+        let rtl = self.level % 2 == 1;
+        let content = self.content_width();
+        // The content's left edge from the line's.
+        let left = if rtl { self.hang } else { 0.0 };
+        let (to_left, to_right) = (-left, width - content - left);
+        let start = if rtl { to_right } else { to_left };
+        let x = match align {
+            _ if content > width => start,
+            Align::Start | Align::Justify => start,
+            Align::End if rtl => to_left,
+            Align::End => to_right,
+            Align::Left => to_left,
+            Align::Right => to_right,
+            Align::Center => (width - content) / 2.0 - left,
+        };
+        self.shift(x - self.x);
+    }
+}
+
+/// Whether `c` separates words, which inter-word justification widens:
+/// CSS Text 3's word-separator characters. O(1).
+fn is_word_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{20}' | '\u{A0}' | '\u{1361}' | '\u{10100}' | '\u{10101}' | '\u{1039F}' | '\u{1091F}'
+    )
+}
+
+/// Whether `c` belongs to CSS Text 3's block scripts (Bopomofo, Han,
+/// Hangul, Hiragana, Katakana, and Yi) or is wide or fullwidth, which
+/// inter-character justification spaces. O(1).
+fn is_block(c: char) -> bool {
+    let properties = props::get(c);
+    matches!(
+        properties.script,
+        Script::Bopomofo
+            | Script::Han
+            | Script::Hangul
+            | Script::Hiragana
+            | Script::Katakana
+            | Script::Yi
+    ) || matches!(
+        properties.east_asian_width,
+        EastAsianWidth::W | EastAsianWidth::F
+    )
+}
+
+/// The space justification adds after each of `logical`, the clusters of
+/// a line in logical order, to widen its content by `room`: shared
+/// equally by the justification opportunities between its content
+/// clusters, after a word separator (inter-word) and on either side of a
+/// block-script character (inter-character); nothing when it has none.
+/// O(clusters).
+fn justification(text: &str, logical: &[(usize, &Cluster)], room: f32) -> Vec<f32> {
+    let mut extras = vec![0.0; logical.len()];
+    let Some(last) = logical.iter().rposition(|(_, c)| c.kind == Kind::Content) else {
+        return extras;
+    };
+    let first_char = |cluster: &Cluster| text[cluster.range.clone()].chars().next();
+    let block = |cluster: &Cluster| text[cluster.range.clone()].chars().any(is_block);
+    let opportunities: Vec<usize> = (0..last)
+        .filter(|&i| {
+            let (a, b) = (logical[i].1, logical[i + 1].1);
+            first_char(a).is_some_and(is_word_separator) || block(a) || block(b)
+        })
+        .collect();
+    if !opportunities.is_empty() {
+        let each = room / opportunities.len() as f32;
+        for i in opportunities {
+            extras[i] = each;
+        }
+    }
+    extras
 }
 
 /// The ascent, descent, and line gap of `face` at `scale` pixels per
@@ -87,15 +186,18 @@ pub(super) struct Context<'a> {
     pub level: u8,
     /// The metrics of a line without glyphs.
     pub empty: [f32; 3],
+    /// The width a line that a soft break ends justifies to, if any.
+    pub justify: Option<f32>,
 }
 
 /// The line `broken` placed with its top at `top`, given the levels of
 /// its characters after UAX #9's rule L1: its clusters reordered by L2 at
 /// their first characters' levels, each cluster's glyphs kept in their
 /// shaped order, which is visual, so a run shaped right to left reads
-/// right to left and marks stay with their bases (L3); its metrics the
-/// largest of its pieces' faces. O(glyphs on the line + clusters ×
-/// levels).
+/// right to left and marks stay with their bases (L3); justified when
+/// the context asks and a soft break ends it, each cluster's extra space
+/// on its logical end's side; its metrics the largest of its pieces'
+/// faces. O(glyphs on the line + clusters × levels).
 pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) -> Line {
     let pieces = &broken.pieces;
     let [ascent, descent, line_gap] = if pieces.is_empty() {
@@ -125,6 +227,19 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
         }
         cluster_levels.push(levels.get(index).copied().unwrap_or(context.level));
     }
+    let hang: f32 = logical
+        .iter()
+        .rev()
+        .take_while(|(_, c)| c.kind != Kind::Content)
+        .map(|(_, c)| c.advance)
+        .sum();
+    let content: f32 = logical.iter().map(|(_, c)| c.advance).sum::<f32>() - hang;
+    let extras = match context.justify {
+        Some(width) if !broken.hard && content < width => {
+            justification(context.text, &logical, width - content)
+        }
+        _ => vec![0.0; logical.len()],
+    };
 
     let mut x = 0.0;
     let mut runs: Vec<GlyphRun> = Vec::new();
@@ -132,6 +247,7 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
     for k in bidi::visual_order(&cluster_levels) {
         let (p, cluster) = logical[k];
         let level = cluster_levels[k];
+        let extra = extras[k];
         if cluster.kind != Kind::Break && !cluster.glyphs.is_empty() {
             let piece = &pieces[p];
             let item = &context.items[piece.item];
@@ -147,7 +263,7 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
             }
             let glyphs = &mut runs.last_mut().expect("a run was pushed").glyphs;
             let scale = piece.scale;
-            let mut pen = x;
+            let mut pen = if level % 2 == 1 { x + extra } else { x };
             for glyph in &piece.glyphs[cluster.glyphs.clone()] {
                 glyphs.push(Glyph {
                     id: glyph.glyph,
@@ -159,7 +275,7 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
                 pen += glyph.x_advance as f32 * scale;
             }
         }
-        x += cluster.advance;
+        x += cluster.advance + extra;
     }
     Line {
         range: broken.range,
@@ -173,5 +289,6 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
         width: x,
         hard_break: broken.hard,
         runs,
+        hang,
     }
 }

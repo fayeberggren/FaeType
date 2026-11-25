@@ -29,12 +29,26 @@ fn mono(text: &str, chars: f32) -> ParagraphLayout {
 
 /// [`mono`] in paragraphs of `direction`.
 fn directed(text: &str, chars: f32, direction: Option<Direction>) -> ParagraphLayout {
+    aligned(text, chars, direction, Align::Start)
+}
+
+/// [`directed`] with lines aligned by `align`.
+fn aligned(text: &str, chars: f32, direction: Option<Direction>, align: Align) -> ParagraphLayout {
     let [mono, ..] = faces();
     let spans = [StyleSpan {
         range: 0..text.len(),
         style: style(&[&mono], MONO),
     }];
-    ParagraphLayout::new(text, &spans, chars * ADVANCE, direction)
+    ParagraphLayout::new(text, &spans, chars * ADVANCE, direction, align)
+}
+
+/// The left edge of each glyph of each line, in advances.
+fn lefts(layout: &ParagraphLayout) -> Vec<Vec<f32>> {
+    let lefts = |line: &Line| {
+        let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+        glyphs.map(|glyph| glyph.x / ADVANCE).collect()
+    };
+    layout.lines().iter().map(lefts).collect()
 }
 
 /// The text of each line's glyphs from left to right, a character per
@@ -178,7 +192,7 @@ fn clusters_fall_back_through_the_chain() {
         range: 0..text.len(),
         style: style(&[&mono, &neue], 20.0),
     }];
-    let layout = ParagraphLayout::new(text, &spans, f32::INFINITY, None);
+    let layout = ParagraphLayout::new(text, &spans, f32::INFINITY, None, Align::Start);
     let runs = &layout.lines()[0].runs;
     let faces: Vec<(bool, Vec<usize>)> = runs
         .iter()
@@ -213,7 +227,7 @@ fn neue(text: &str, width: f32) -> ParagraphLayout {
         range: 0..text.len(),
         style: style(&[&neue], 1000.0),
     }];
-    ParagraphLayout::new(text, &spans, width, None)
+    ParagraphLayout::new(text, &spans, width, None, Align::Start)
 }
 
 #[test]
@@ -311,4 +325,60 @@ fn right_to_left_runs_mirror_their_brackets() {
     // Visually ")", ב, "(", א, each parenthesis drawn as its mirror.
     assert_eq!(glyphs, [paren('('), 0, paren(')'), 0]);
     assert_eq!(layout.lines()[0].runs[0].level, 1);
+}
+
+#[test]
+fn lines_align_without_their_hanging_spaces() {
+    let ltr = Some(Direction::LeftToRight);
+    let first = |align| lefts(&aligned("ab cd", 4.5, ltr, align))[0].clone();
+    // "ab " over "cd": the space hangs past the right edge.
+    assert_eq!(first(Align::Left), [0.0, 1.0, 2.0]);
+    assert_eq!(first(Align::Start), [0.0, 1.0, 2.0]);
+    assert_eq!(first(Align::Right), [2.5, 3.5, 4.5]);
+    assert_eq!(first(Align::End), [2.5, 3.5, 4.5]);
+    assert_eq!(first(Align::Center), [1.25, 2.25, 3.25]);
+    // Right to left, the space hangs on the left and start is right.
+    let text = "\u{5d0}\u{5d1} \u{5d2}\u{5d3}";
+    let first = |align| lefts(&aligned(text, 4.5, None, align))[0].clone();
+    assert_eq!(first(Align::Start), [1.5, 2.5, 3.5]);
+    assert_eq!(first(Align::Right), [1.5, 2.5, 3.5]);
+    assert_eq!(first(Align::Left), [-1.0, 0.0, 1.0]);
+    assert_eq!(first(Align::End), [-1.0, 0.0, 1.0]);
+    // Without a width, lines align in the widest.
+    let layout = aligned("a\nbbb", f32::INFINITY, ltr, Align::Right);
+    assert_eq!(layout.width(), 3.0 * ADVANCE);
+    assert_eq!(lefts(&layout)[0], [2.0]);
+    // A line wider than the width aligns to the start.
+    assert_eq!(
+        lefts(&aligned("ab", 0.5, ltr, Align::Right)),
+        [[0.0], [0.0]]
+    );
+}
+
+#[test]
+fn soft_broken_lines_justify() {
+    let ltr = Some(Direction::LeftToRight);
+    // Inter-word: the half advance left goes to the two spaces.
+    let layout = aligned("aa bb cc dd", 8.5, ltr, Align::Justify);
+    let lines = lefts(&layout);
+    assert_eq!(lines[0], [0.0, 1.0, 2.0, 3.25, 4.25, 5.25, 6.5, 7.5, 8.5]);
+    assert_eq!(layout.lines()[0].content_width(), 8.5 * ADVANCE);
+    // The last line aligns to the start.
+    assert_eq!(lines[1], [0.0, 1.0]);
+    // Inter-character between ideographs, drawn as Comic Mono's .notdef.
+    let layout = aligned(
+        "\u{4e00}\u{4e8c}\u{4e09}\u{56db}\u{4e94}",
+        3.5,
+        ltr,
+        Align::Justify,
+    );
+    assert_eq!(lefts(&layout), [vec![0.0, 1.25, 2.5], vec![0.0, 1.0]]);
+    // A word without opportunities stays at the start.
+    let layout = aligned("abcd ef", 4.5, ltr, Align::Justify);
+    assert_eq!(lefts(&layout)[0], [0.0, 1.0, 2.0, 3.0, 4.0]);
+    // Right to left, the content fills the width with the space hanging
+    // on the left.
+    let text = "\u{5d0}\u{5d0} \u{5d1}\u{5d1} \u{5d2}\u{5d2}";
+    let layout = aligned(text, 5.5, None, Align::Justify);
+    assert_eq!(lefts(&layout)[0], [-1.0, 0.0, 1.0, 2.5, 3.5, 4.5]);
 }

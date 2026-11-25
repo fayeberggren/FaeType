@@ -2,7 +2,7 @@
 //! style spans resolved into bidi paragraphs and levels (UAX #9),
 //! itemized by paragraph, style span, bidi level, script, and face,
 //! shaped in each item's direction, broken into lines, and each line
-//! reordered into glyph runs.
+//! reordered into glyph runs, justified, and aligned.
 
 mod breaking;
 pub mod itemize;
@@ -41,11 +41,27 @@ pub struct StyleSpan {
     pub style: Style,
 }
 
+/// How lines sit in the paragraph's width, as CSS `text-align`: `Start`
+/// and `End` follow each line's paragraph direction, and `Justify`
+/// justifies the lines a soft break ends and aligns the others to the
+/// start, as `text-align-last: auto` does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Start,
+    End,
+    Left,
+    Right,
+    Center,
+    Justify,
+}
+
 /// A laid out paragraph: its lines from the top, in pixels from its top
 /// left, y downward.
 #[derive(Clone, Debug)]
 pub struct ParagraphLayout {
     lines: Vec<Line>,
+    width: f32,
     height: f32,
 }
 
@@ -63,8 +79,10 @@ impl ParagraphLayout {
     /// Each bidi paragraph (UAX #9, P1) starts a line and takes
     /// `direction`, or the direction of its first strong character (P2,
     /// P3) when `None`. A text that is empty or ends in a separator ends
-    /// with an empty line. O(n × faces) to itemize, plus the shaping of
-    /// the items and [`Breaker::lines`]' reshaping.
+    /// with an empty line. Lines align by `align` in `max_width`, or in
+    /// the widest line's content when that is infinite. O(n × faces) to
+    /// itemize, plus the shaping of the items and [`Breaker::lines`]'
+    /// reshaping.
     ///
     /// # Panics
     ///
@@ -75,6 +93,7 @@ impl ParagraphLayout {
         spans: &[StyleSpan],
         max_width: f32,
         direction: Option<Direction>,
+        align: Align,
     ) -> ParagraphLayout {
         check_spans(text, spans);
         let max_width = if max_width.is_nan() {
@@ -119,6 +138,7 @@ impl ParagraphLayout {
                 spans,
                 level: paragraph.level,
                 empty: empty_metrics(spans, range.start),
+                justify: (align == Align::Justify && max_width.is_finite()).then_some(max_width),
             };
             let mut char_start = 0;
             for broken in breaker.lines() {
@@ -142,17 +162,36 @@ impl ParagraphLayout {
                 spans,
                 level: last_level,
                 empty: empty_metrics(spans, text.len()),
+                justify: None,
             };
             let line = line::place(&context, broken, &[], top);
             top += line.height();
             lines.push(line);
         }
-        ParagraphLayout { lines, height: top }
+        let width = if max_width.is_finite() {
+            max_width
+        } else {
+            lines.iter().map(Line::content_width).fold(0.0, f32::max)
+        };
+        for line in &mut lines {
+            line.align(align, width);
+        }
+        ParagraphLayout {
+            lines,
+            width,
+            height: top,
+        }
     }
 
     /// The lines, from the top.
     pub fn lines(&self) -> &[Line] {
         &self.lines
+    }
+
+    /// The width lines align in: the maximum width, or the widest line's
+    /// content when that is infinite.
+    pub fn width(&self) -> f32 {
+        self.width
     }
 
     /// The height of all lines.
