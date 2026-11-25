@@ -1,0 +1,689 @@
+//! Shaping plans (`docs/design.md`, Shaping): the script shaper, the
+//! `GSUB` and `GPOS` script and language systems a run's tags select, the
+//! features the shaper and the user ask for with their mask bits, and the
+//! lookups of each stage with the mask that enables them, as HarfBuzz's
+//! `hb_ot_map_builder_t` and `hb_ot_shape_planner_t` compile them. A plan
+//! depends only on the face, the run's script, language, and direction,
+//! the user features, and the instance's `FeatureVariations` records, and
+//! is cached per face.
+
+use crate::tables::Tag;
+use crate::tables::layout::Table;
+use crate::unicode::props::Script;
+
+use super::accel::{GPOS, GSUB, Layout};
+use super::buffer::{Direction, GLYPH_FLAGS};
+use super::tag::{self, DFLT, DFLT_LANGUAGE, LATN};
+
+/// A feature the run asks for: `value` (0 disables, 1 enables, more picks
+/// an alternate) over the characters whose byte offsets from the run's
+/// start lie in `start..end`, `0..u32::MAX` for the whole run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Feature {
+    pub tag: Tag,
+    pub value: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Feature {
+    pub const GLOBAL_END: u32 = u32::MAX;
+
+    /// `tag` at `value` over the whole run.
+    pub fn new(tag: &[u8; 4], value: u32) -> Feature {
+        Feature {
+            tag: Tag::new(tag),
+            value,
+            start: 0,
+            end: Feature::GLOBAL_END,
+        }
+    }
+
+    pub fn is_global(&self) -> bool {
+        self.start == 0 && self.end == Feature::GLOBAL_END
+    }
+}
+
+/// The script shapers of level 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shaper {
+    Default,
+    Hangul,
+    /// The default shaper without mark zeroing or fallback positioning,
+    /// which a `morx` face gets for scripts with their own shaper.
+    Dumber,
+}
+
+/// How a shaper normalizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Normalization {
+    /// Decompose only where the font lacks the composed glyph, and never
+    /// recompose.
+    None,
+    /// Decompose, reorder marks, and recompose where the font has the
+    /// composite.
+    ComposedDiacritics,
+}
+
+/// When mark advances are zeroed: never, or by `GDEF` after `GPOS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeroMarks {
+    None,
+    ByGdefLate,
+}
+
+impl Shaper {
+    pub fn normalization(self) -> Normalization {
+        match self {
+            Shaper::Hangul => Normalization::None,
+            Shaper::Default | Shaper::Dumber => Normalization::ComposedDiacritics,
+        }
+    }
+
+    pub fn zero_marks(self) -> ZeroMarks {
+        match self {
+            Shaper::Default => ZeroMarks::ByGdefLate,
+            Shaper::Hangul | Shaper::Dumber => ZeroMarks::None,
+        }
+    }
+
+    pub fn fallback_position(self) -> bool {
+        self != Shaper::Dumber
+    }
+}
+
+/// Whether `script` has a shaper of levels 2 or 3, for the `gsub_script`
+/// the font's `GSUB` chose, by HarfBuzz's `hb_ot_shaper_categorize`. Those
+/// runs take the default shaper until those levels exist. O(1).
+pub fn complex_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
+    use Script::*;
+    let generic = |tag: Option<Tag>| tag == Some(DFLT) || tag == Some(LATN);
+    match script {
+        Arabic => true,
+        Syriac => gsub_script.is_some_and(|tag| tag != DFLT),
+        Thai | Lao | Hebrew | Khmer => true,
+        Bengali | Devanagari | Gujarati | Gurmukhi | Kannada | Malayalam | Oriya | Tamil
+        | Telugu => !generic(gsub_script),
+        Myanmar => !generic(gsub_script) && gsub_script != Some(Tag::new(b"mymr")),
+        Tibetan | Mongolian | Sinhala | Buhid | Hanunoo | Tagalog | Tagbanwa | Limbu | TaiLe
+        | Buginese | Kharoshthi | SylotiNagri | Tifinagh | Balinese | Nko | PhagsPa | Cham
+        | KayahLi | Lepcha | Rejang | Saurashtra | Sundanese | EgyptianHieroglyphs | Javanese
+        | Kaithi | MeeteiMayek | TaiTham | TaiViet | Batak | Brahmi | Mandaic | Chakma | Miao
+        | Sharada | Takri | Duployan | Grantha | Khojki | Khudawadi | Mahajani | Manichaean
+        | Modi | PahawhHmong | PsalterPahlavi | Siddham | Tirhuta | Ahom | Multani | Adlam
+        | Bhaiksuki | Marchen | Newa | MasaramGondi | Soyombo | ZanabazarSquare | Dogra
+        | GunjalaGondi | HanifiRohingya | Makasar | Medefaidrin | OldSogdian | Sogdian
+        | Elymaic | Nandinagari | NyiakengPuachueHmong | Wancho | Chorasmian | DivesAkuru
+        | KhitanSmallScript | Yezidi | CyproMinoan | OldUyghur | Tangsa | Toto | Vithkuqi
+        | Kawi | NagMundari | Garay | GurungKhema | KiratRai | OlOnal | Sunuwar | Todhri
+        | TuluTigalari | BeriaErfe | Sidetic | TaiYo | TolongSiki | Jurchen | ProtoCuneiform
+        | Seal => !generic(gsub_script),
+        _ => false,
+    }
+}
+
+/// What a plan depends on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanKey {
+    pub script: Script,
+    pub language: String,
+    pub direction: Direction,
+    pub features: Vec<Feature>,
+    /// The `FeatureVariations` record of `GSUB` and `GPOS` the instance's
+    /// coordinates select.
+    pub variations: [Option<u32>; 2],
+}
+
+/// Feature flags, as HarfBuzz's `hb_ot_map_feature_flags_t`.
+mod fflag {
+    pub const GLOBAL: u8 = 0x01;
+    pub const HAS_FALLBACK: u8 = 0x02;
+    pub const MANUAL_ZWNJ: u8 = 0x04;
+    pub const MANUAL_ZWJ: u8 = 0x08;
+    pub const GLOBAL_SEARCH: u8 = 0x10;
+    pub const RANDOM: u8 = 0x20;
+}
+
+/// The largest feature value, and the bits it takes.
+pub const MAX_VALUE: u32 = 255;
+const MAX_BITS: u32 = 8;
+const GLOBAL_SHIFT: u32 = 31;
+const GLOBAL_MASK: u32 = 1 << GLOBAL_SHIFT;
+
+/// A feature as the plan collects it.
+#[derive(Clone, Copy, Debug)]
+struct FeatureInfo {
+    tag: Tag,
+    seq: usize,
+    max_value: u32,
+    flags: u8,
+    default_value: u32,
+    stage: [usize; 2],
+}
+
+/// A feature's mask bits.
+#[derive(Clone, Copy, Debug)]
+pub struct FeatureMap {
+    pub tag: Tag,
+    index: [Option<u16>; 2],
+    stage: [usize; 2],
+    pub shift: u32,
+    pub mask: u32,
+    /// The mask of value 1.
+    pub one_mask: u32,
+    auto_zwnj: bool,
+    auto_zwj: bool,
+    random: bool,
+}
+
+/// A lookup to apply and the glyphs it applies to.
+#[derive(Clone, Copy, Debug)]
+pub struct LookupMap {
+    pub index: u16,
+    pub mask: u32,
+    pub auto_zwnj: bool,
+    pub auto_zwj: bool,
+    pub random: bool,
+}
+
+/// A compiled plan.
+#[derive(Debug)]
+pub struct Plan {
+    pub key: PlanKey,
+    pub shaper: Shaper,
+    pub direction: Direction,
+    pub script: Script,
+    /// The script tag each of `GSUB` and `GPOS` chose, if any.
+    pub chosen_script: [Option<Tag>; 2],
+    pub global_mask: u32,
+    features: Vec<FeatureMap>,
+    /// The lookups of `GSUB` and `GPOS` in application order.
+    pub lookups: [Vec<LookupMap>; 2],
+    /// The end of each stage in `lookups`.
+    pub stages: [Vec<usize>; 2],
+    pub apply_gpos: bool,
+    pub apply_kern: bool,
+    pub apply_morx: bool,
+    pub zero_marks: bool,
+    pub fallback_glyph_classes: bool,
+    pub fallback_mark_positioning: bool,
+    pub adjust_mark_positioning_when_zeroing: bool,
+    pub frac_mask: u32,
+    pub numr_mask: u32,
+    pub dnom_mask: u32,
+    pub has_frac: bool,
+    pub rtlm_mask: u32,
+    pub kern_mask: u32,
+    /// The Hangul jamo feature masks, by the shaper's jamo kind, and
+    /// `calt`'s.
+    pub jamo_masks: [u32; 4],
+    pub calt_mask: u32,
+    /// The feature flags of each `morx` chain, when `morx` applies.
+    pub morx_flags: Vec<u32>,
+}
+
+impl Plan {
+    /// The mask and shift of `tag`, (0, 0) when the plan has no bits for
+    /// it. O(log f).
+    pub fn mask(&self, tag: Tag) -> (u32, u32) {
+        self.feature(tag).map_or((0, 0), |f| (f.mask, f.shift))
+    }
+
+    /// The mask of `tag` at value 1. O(log f).
+    pub fn one_mask(&self, tag: Tag) -> u32 {
+        self.feature(tag).map_or(0, |f| f.one_mask)
+    }
+
+    /// The bits of `tag`. O(log f).
+    fn feature(&self, tag: Tag) -> Option<&FeatureMap> {
+        self.features
+            .binary_search_by_key(&tag, |f| f.tag)
+            .ok()
+            .map(|i| &self.features[i])
+    }
+
+    /// The index of `tag` among `table`'s features of the language
+    /// system, if the plan found it there. O(log f).
+    fn feature_index(&self, table: usize, tag: Tag) -> Option<u16> {
+        self.feature(tag).and_then(|f| f.index[table])
+    }
+}
+
+/// Collects features for a plan.
+struct Builder {
+    infos: Vec<FeatureInfo>,
+    stage: [usize; 2],
+}
+
+impl Builder {
+    fn add(&mut self, tag: &[u8; 4], flags: u8, value: u32) {
+        self.add_tag(Tag::new(tag), flags, value);
+    }
+
+    fn add_tag(&mut self, tag: Tag, flags: u8, value: u32) {
+        let seq = self.infos.len() + 1;
+        self.infos.push(FeatureInfo {
+            tag,
+            seq,
+            max_value: value,
+            flags,
+            default_value: if flags & fflag::GLOBAL != 0 { value } else { 0 },
+            stage: self.stage,
+        });
+    }
+
+    fn enable(&mut self, tag: &[u8; 4], flags: u8, value: u32) {
+        self.add(tag, fflag::GLOBAL | flags, value);
+    }
+}
+
+/// A table's chosen script and language system.
+struct Selection {
+    script: Option<u16>,
+    chosen: Option<Tag>,
+    language: Option<u16>,
+}
+
+/// The script and language system of `table` for `tags`, falling back to
+/// `DFLT`, `dflt`, and `latn` scripts and the `dflt` language as HarfBuzz
+/// does. O(tags × log scripts).
+fn select(table: &Table, tags: &tag::Tags) -> Selection {
+    let mut script = None;
+    let mut chosen = None;
+    for &tag in &tags.scripts {
+        if let Some(index) = table.find_script(tag) {
+            script = Some(index);
+            chosen = Some(tag);
+            break;
+        }
+    }
+    if script.is_none() {
+        for fallback in [DFLT, DFLT_LANGUAGE, LATN] {
+            if let Some(index) = table.find_script(fallback) {
+                script = Some(index);
+                chosen = Some(fallback);
+                break;
+            }
+        }
+    }
+    let language = script.and_then(|index| {
+        let script = table.script(index).ok()?;
+        tags.languages
+            .iter()
+            .find_map(|&tag| script.find_language(tag))
+            .or_else(|| script.find_language(DFLT_LANGUAGE))
+    });
+    Selection {
+        script,
+        chosen,
+        language,
+    }
+}
+
+/// The number of bits `value` takes. O(1).
+fn bit_storage(value: u32) -> u32 {
+    32 - value.leading_zeros()
+}
+
+/// The features of the selected language system: each tag's first
+/// feature index, sorted by tag. O(f log f).
+fn language_features(table: &Table, selection: &Selection) -> Vec<(Tag, u16)> {
+    let Some(script) = selection.script else {
+        return Vec::new();
+    };
+    let Ok(language) = table
+        .script(script)
+        .and_then(|script| script.language(selection.language))
+    else {
+        return Vec::new();
+    };
+    let mut features: Vec<(Tag, u16)> = language
+        .features()
+        .filter_map(|index| Some((table.feature_tag(index).ok()?, index)))
+        .collect();
+    // A stable sort keeps the first of a tag first.
+    features.sort_by_key(|&(tag, _)| tag);
+    features.dedup_by_key(|&mut (tag, _)| tag);
+    features
+}
+
+/// Builds the plan of `key` for a face whose tables are `tables`
+/// (`GSUB` and `GPOS`, parsed) with `layout`'s lookups. O(features ×
+/// lookups log lookups).
+pub fn build(
+    key: PlanKey,
+    layout: &Layout,
+    tables: [Option<Table>; 2],
+    has_gdef_classes: bool,
+    has_kern: bool,
+    cross_stream_kern: bool,
+) -> Plan {
+    let tags = tag::tags(key.script, &key.language);
+    let selections = [0, 1].map(|i| match &tables[i] {
+        Some(table) => select(table, &tags),
+        None => Selection {
+            script: None,
+            chosen: None,
+            language: None,
+        },
+    });
+    let chosen_script = [selections[0].chosen, selections[1].chosen];
+
+    // `morx` applies only to faces without `GSUB`, which glyph prefers
+    // (glyph.md, Tables).
+    let apply_morx = layout.morx.is_some() && tables[GSUB].is_none();
+    let categorized = match key.script {
+        Script::Hangul => Shaper::Hangul,
+        _ => Shaper::Default,
+    };
+    let complex = complex_shaper(key.script, chosen_script[GSUB]);
+    // Mark zeroing and fallback positioning follow the script's own
+    // shaper, even when `morx` replaces it; of the complex shapers, the
+    // Arabic and Hebrew ones position marks by fallback.
+    let script_zero_marks = categorized.zero_marks() != ZeroMarks::None;
+    let script_fallback_position = if complex {
+        matches!(key.script, Script::Arabic | Script::Syriac | Script::Hebrew)
+    } else {
+        categorized.fallback_position()
+    };
+    let shaper = if apply_morx && (categorized != Shaper::Default || complex) {
+        Shaper::Dumber
+    } else {
+        categorized
+    };
+
+    let mut builder = Builder {
+        infos: Vec::new(),
+        stage: [0, 0],
+    };
+    builder.enable(b"rvrn", 0, 1);
+    builder.stage[GSUB] += 1;
+    match key.direction {
+        Direction::LeftToRight => {
+            builder.enable(b"ltra", 0, 1);
+            builder.enable(b"ltrm", 0, 1);
+        }
+        Direction::RightToLeft => {
+            builder.enable(b"rtla", 0, 1);
+            builder.add(b"rtlm", 0, 1);
+        }
+    }
+    builder.add(b"frac", 0, 1);
+    builder.add(b"numr", 0, 1);
+    builder.add(b"dnom", 0, 1);
+    builder.enable(b"rand", fflag::RANDOM, MAX_VALUE);
+    builder.enable(b"Harf", 0, 1);
+    builder.enable(b"HARF", 0, 1);
+    if shaper == Shaper::Hangul {
+        for tag in [b"ljmo", b"vjmo", b"tjmo"] {
+            builder.add(tag, 0, 1);
+        }
+    }
+    builder.enable(b"Buzz", 0, 1);
+    builder.enable(b"BUZZ", 0, 1);
+    for (tag, flags) in [
+        (b"abvm", 0),
+        (b"blwm", 0),
+        (b"ccmp", 0),
+        (b"locl", 0),
+        (b"mark", fflag::MANUAL_ZWNJ | fflag::MANUAL_ZWJ),
+        (b"mkmk", fflag::MANUAL_ZWNJ | fflag::MANUAL_ZWJ),
+        (b"rlig", 0),
+    ] {
+        builder.enable(tag, flags, 1);
+    }
+    for (tag, flags) in [
+        (b"calt", 0),
+        (b"clig", 0),
+        (b"curs", 0),
+        (b"dist", 0),
+        (b"kern", fflag::HAS_FALLBACK),
+        (b"liga", 0),
+        (b"rclt", 0),
+    ] {
+        builder.enable(tag, flags, 1);
+    }
+    for feature in &key.features {
+        let flags = if feature.is_global() {
+            fflag::GLOBAL
+        } else {
+            0
+        };
+        builder.add_tag(feature.tag, flags, feature.value);
+    }
+    if shaper == Shaper::Hangul {
+        builder.add(b"calt", 0, 1);
+    }
+
+    // Sort by tag and merge duplicates.
+    let mut infos = builder.infos;
+    infos.sort_by_key(|info| (info.tag, info.seq));
+    let mut merged: Vec<FeatureInfo> = Vec::with_capacity(infos.len());
+    for info in infos {
+        match merged.last_mut() {
+            Some(last) if last.tag == info.tag => {
+                if info.flags & fflag::GLOBAL != 0 {
+                    last.flags |= fflag::GLOBAL;
+                    last.max_value = info.max_value;
+                    last.default_value = info.default_value;
+                } else {
+                    last.flags &= !fflag::GLOBAL;
+                    last.max_value = last.max_value.max(info.max_value);
+                }
+                last.flags |= info.flags & fflag::HAS_FALLBACK;
+                last.stage[0] = last.stage[0].min(info.stage[0]);
+                last.stage[1] = last.stage[1].min(info.stage[1]);
+            }
+            _ => merged.push(info),
+        }
+    }
+
+    let language_systems = [0, 1].map(|i| match &tables[i] {
+        Some(table) => {
+            let required = selections[i]
+                .script
+                .and_then(|s| table.script(s).ok())
+                .and_then(|s| s.language(selections[i].language).ok())
+                .map_or(0xFFFF, |l| l.required);
+            let required = (required != 0xFFFF)
+                .then(|| Some((required, table.feature_tag(required).ok()?)))
+                .flatten();
+            (language_features(table, &selections[i]), required)
+        }
+        None => (Vec::new(), None),
+    });
+
+    // Allocate bits.
+    let mut global_mask = GLOBAL_MASK;
+    let mut next_bit = GLYPH_FLAGS.count_ones() + 1;
+    let mut required_stage = [0usize; 2];
+    let mut features = Vec::new();
+    for info in &merged {
+        let bits = if info.flags & fflag::GLOBAL != 0 && info.max_value == 1 {
+            0
+        } else {
+            bit_storage(info.max_value).min(MAX_BITS)
+        };
+        if info.max_value == 0 || next_bit + bits >= GLOBAL_SHIFT {
+            continue;
+        }
+        let mut found = false;
+        let mut index = [None, None];
+        for table in [GSUB, GPOS] {
+            let (features, required) = &language_systems[table];
+            if required.is_some_and(|(_, tag)| tag == info.tag) {
+                required_stage[table] = info.stage[table];
+            }
+            if let Ok(i) = features.binary_search_by_key(&info.tag, |&(tag, _)| tag) {
+                index[table] = Some(features[i].1);
+                found = true;
+            }
+        }
+        if !found && info.flags & fflag::GLOBAL_SEARCH != 0 {
+            for table in [GSUB, GPOS] {
+                if let Some(t) = &tables[table] {
+                    index[table] = t.find_feature(info.tag);
+                    found |= index[table].is_some();
+                }
+            }
+        }
+        if !found && info.flags & fflag::HAS_FALLBACK == 0 {
+            continue;
+        }
+        let (shift, mask) = if info.flags & fflag::GLOBAL != 0 && info.max_value == 1 {
+            (GLOBAL_SHIFT, GLOBAL_MASK)
+        } else {
+            let shift = next_bit;
+            let mask = (1u32 << (next_bit + bits)) - (1u32 << next_bit);
+            next_bit += bits;
+            global_mask |= (info.default_value << shift) & mask;
+            (shift, mask)
+        };
+        features.push(FeatureMap {
+            tag: info.tag,
+            index,
+            stage: info.stage,
+            shift,
+            mask,
+            one_mask: (1u32 << shift) & mask,
+            auto_zwnj: info.flags & fflag::MANUAL_ZWNJ == 0,
+            auto_zwj: info.flags & fflag::MANUAL_ZWJ == 0,
+            random: info.flags & fflag::RANDOM != 0,
+        });
+    }
+    features.sort_by_key(|f| f.tag);
+
+    // The lookups of each stage, by lookup index.
+    let stage_count = [builder.stage[GSUB] + 1, builder.stage[GPOS] + 1];
+    let mut lookups: [Vec<LookupMap>; 2] = [Vec::new(), Vec::new()];
+    let mut stages: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    for table in [GSUB, GPOS] {
+        let (Some(t), Some(prepared)) = (&tables[table], &layout.tables[table]) else {
+            stages[table] = vec![0; stage_count[table]];
+            continue;
+        };
+        let lookup_count = prepared.lookups.len();
+        let variations = t.feature_variations();
+        let add = |list: &mut Vec<LookupMap>, index: u16, map: LookupMap| {
+            let feature = key.variations[table]
+                .and_then(|record| variations.and_then(|fv| fv.substitute(record, index)))
+                .or_else(|| t.feature(index).ok());
+            for lookup in feature.iter().flat_map(|f| f.lookups()) {
+                if usize::from(lookup) < lookup_count {
+                    list.push(LookupMap {
+                        index: lookup,
+                        ..map
+                    });
+                }
+            }
+        };
+        let list = &mut lookups[table];
+        for stage in 0..stage_count[table] {
+            let start = list.len();
+            if let Some((required, _)) = language_systems[table].1 {
+                if required_stage[table] == stage {
+                    add(
+                        list,
+                        required,
+                        LookupMap {
+                            index: 0,
+                            mask: GLOBAL_MASK,
+                            auto_zwnj: true,
+                            auto_zwj: true,
+                            random: false,
+                        },
+                    );
+                }
+            }
+            for feature in features.iter().filter(|f| f.stage[table] == stage) {
+                if let Some(index) = feature.index[table] {
+                    add(
+                        list,
+                        index,
+                        LookupMap {
+                            index: 0,
+                            mask: feature.mask,
+                            auto_zwnj: feature.auto_zwnj,
+                            auto_zwj: feature.auto_zwj,
+                            random: feature.random,
+                        },
+                    );
+                }
+            }
+            // Sort the stage's lookups and merge duplicates.
+            let mut stage_lookups = list.split_off(start);
+            stage_lookups.sort_by_key(|l| l.index);
+            for lookup in stage_lookups {
+                let in_stage = list.len() > start;
+                match list.last_mut() {
+                    Some(last) if in_stage && last.index == lookup.index => {
+                        last.mask |= lookup.mask;
+                        last.auto_zwnj &= lookup.auto_zwnj;
+                        last.auto_zwj &= lookup.auto_zwj;
+                    }
+                    _ => list.push(lookup),
+                }
+            }
+            stages[table].push(list.len());
+        }
+    }
+
+    let mut plan = Plan {
+        shaper,
+        direction: key.direction,
+        script: key.script,
+        chosen_script,
+        global_mask,
+        features,
+        lookups,
+        stages,
+        apply_gpos: false,
+        apply_kern: false,
+        apply_morx,
+        zero_marks: false,
+        fallback_glyph_classes: !has_gdef_classes,
+        fallback_mark_positioning: false,
+        adjust_mark_positioning_when_zeroing: false,
+        frac_mask: 0,
+        numr_mask: 0,
+        dnom_mask: 0,
+        has_frac: false,
+        rtlm_mask: 0,
+        kern_mask: 0,
+        jamo_masks: [0; 4],
+        calt_mask: 0,
+        morx_flags: Vec::new(),
+        key,
+    };
+    plan.frac_mask = plan.one_mask(Tag::new(b"frac"));
+    plan.numr_mask = plan.one_mask(Tag::new(b"numr"));
+    plan.dnom_mask = plan.one_mask(Tag::new(b"dnom"));
+    plan.has_frac = plan.frac_mask != 0 || (plan.numr_mask != 0 && plan.dnom_mask != 0);
+    plan.rtlm_mask = plan.one_mask(Tag::new(b"rtlm"));
+    plan.kern_mask = plan.mask(Tag::new(b"kern")).0;
+    plan.calt_mask = plan.one_mask(Tag::new(b"calt"));
+    plan.jamo_masks = [
+        0,
+        plan.one_mask(Tag::new(b"ljmo")),
+        plan.one_mask(Tag::new(b"vjmo")),
+        plan.one_mask(Tag::new(b"tjmo")),
+    ];
+
+    // Who positions: GPOS, else kern, else the fallbacks.
+    let has_gpos_kern = plan.feature_index(GPOS, Tag::new(b"kern")).is_some();
+    plan.apply_gpos = tables[GPOS].is_some();
+    if (!has_gpos_kern || !plan.apply_gpos) && has_kern {
+        plan.apply_kern = script_fallback_position;
+    }
+    plan.zero_marks = script_zero_marks;
+    plan.adjust_mark_positioning_when_zeroing =
+        !plan.apply_gpos && (!plan.apply_kern || !cross_stream_kern);
+    plan.fallback_mark_positioning =
+        plan.adjust_mark_positioning_when_zeroing && script_fallback_position;
+    // Apple Color Emoji's sequences expect marks left where `morx` puts
+    // them.
+    if plan.apply_morx {
+        plan.adjust_mark_positioning_when_zeroing = false;
+    }
+    plan
+}

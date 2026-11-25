@@ -1,0 +1,727 @@
+//! Unit tests of shaping: each lookup type, feature selection, and the
+//! shaper's stages, on faces built here with the layout tables a test
+//! needs. HarfBuzz's suites in `tests/shaping.rs` cover the rest.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use crate::face::{Face, FaceInstance};
+use crate::outline::glyf::tests::simple_glyph;
+use crate::tables::layout::tests::{classes2, coverage1};
+use crate::tables::tests::{Bytes, sfnt};
+use crate::unicode::props::Script;
+
+use super::{Direction, Feature, Run, shape};
+
+/// The glyph of each character the test faces map: 'a'–'z' to 1–26, a
+/// space to 27, U+0301 and U+0323 to 28 and 29, 'é' to 30, the Hangul
+/// jamo ᄀ and ᅡ to 31 and 32 and the syllable 가 to 33; glyphs 34–39
+/// are unmapped, for substitutions.
+const MAP: &[(u32, u16)] = &[
+    (0x20, 27),
+    (0x301, 28),
+    (0x323, 29),
+    (0xE9, 30),
+    (0x1100, 31),
+    (0x1161, 32),
+    (0xAC00, 33),
+];
+const GLYPHS: u16 = 40;
+
+/// The advance of `glyph`: 100 + 10 × its ID, so tests can tell glyphs
+/// apart by advance.
+fn advance(glyph: u16) -> u16 {
+    100 + 10 * glyph
+}
+
+/// A face with [`MAP`]'s glyphs, a square outline for every glyph, and
+/// `tables`. O(glyphs + table bytes).
+fn face(tables: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
+    let square = simple_glyph(
+        &[vec![
+            (0, 0, true),
+            (0, 500, true),
+            (100, 500, true),
+            (100, 0, true),
+        ]],
+        false,
+    );
+    let mut glyf = Vec::new();
+    let mut loca = Bytes::default();
+    let mut hmtx = Bytes::default();
+    for glyph in 0..GLYPHS {
+        loca.u16((glyf.len() / 2) as u16);
+        if glyph != 0 {
+            glyf.extend(&square);
+            // Short loca offsets are even.
+            if glyf.len() % 2 == 1 {
+                glyf.push(0);
+            }
+        }
+        hmtx.u16(advance(glyph)).i16(0);
+    }
+    loca.u16((glyf.len() / 2) as u16);
+    let mut head = Bytes::default();
+    head.u32(0x0001_0000)
+        .u32(0)
+        .u32(0)
+        .u32(0x5f0f_3cf5)
+        .u16(0)
+        .u16(1000);
+    head.bytes(&[0; 16])
+        .i16(0)
+        .i16(0)
+        .i16(100)
+        .i16(500)
+        .u16(0)
+        .u16(8)
+        .i16(2)
+        .i16(0)
+        .i16(0);
+    let mut hhea = Bytes::default();
+    hhea.u32(0x0001_0000)
+        .i16(800)
+        .i16(-200)
+        .i16(0)
+        .bytes(&[0; 24])
+        .u16(GLYPHS);
+    let mut maxp = Bytes::default();
+    maxp.u32(0x0000_5000).u16(GLYPHS);
+    // cmap format 12: 'a'–'z', then each mapped character.
+    let mut groups = vec![(0x61u32, 0x7Au32, 1u32)];
+    groups.extend(MAP.iter().map(|&(c, g)| (c, c, u32::from(g))));
+    groups.sort();
+    let mut cmap = Bytes::default();
+    cmap.u16(0).u16(1).u16(3).u16(10).u32(12);
+    cmap.u16(12)
+        .u16(0)
+        .u32(16 + 12 * groups.len() as u32)
+        .u32(0)
+        .u32(groups.len() as u32);
+    for (start, end, glyph) in groups {
+        cmap.u32(start).u32(end).u32(glyph);
+    }
+    let mut all = vec![
+        (b"cmap", cmap.0),
+        (b"glyf", glyf),
+        (b"head", head.0),
+        (b"hhea", hhea.0),
+        (b"hmtx", hmtx.0),
+        (b"loca", loca.0),
+        (b"maxp", maxp.0),
+    ];
+    all.extend(tables.iter().map(|(tag, data)| (*tag, data.clone())));
+    all.sort_by_key(|(tag, _)| **tag);
+    let face = Face::parse(Cow::Owned(sfnt(0x0001_0000, &all)), 0).expect("the test face parses");
+    FaceInstance::new(Arc::new(face), &[])
+}
+
+/// A lookup: its type, flag, and subtables.
+struct Lookup {
+    kind: u16,
+    flag: u16,
+    subtables: Vec<Vec<u8>>,
+}
+
+fn lookup(kind: u16, subtables: Vec<Vec<u8>>) -> Lookup {
+    Lookup {
+        kind,
+        flag: 0,
+        subtables,
+    }
+}
+
+/// A `GSUB` or `GPOS` table of one script, `latn`, whose default
+/// language system lists `features` and whose language systems
+/// `languages` list their own, each feature naming its lookups.
+/// O(table bytes).
+fn layout_table(
+    features: &[(&[u8; 4], &[u16])],
+    languages: &[(&[u8; 4], &[usize])],
+    lookups: &[Lookup],
+) -> Vec<u8> {
+    let langsys = |indices: &[usize]| {
+        let mut out = Bytes::default();
+        out.u16(0).u16(0xFFFF).u16(indices.len() as u16);
+        for &i in indices {
+            out.u16(i as u16);
+        }
+        out.0
+    };
+    // The script: default language system, then the others.
+    let mut script = Bytes::default();
+    let default: Vec<usize> = (0..features.len()).collect();
+    let mut systems = vec![langsys(&default)];
+    systems.extend(languages.iter().map(|(_, indices)| langsys(indices)));
+    let header = 4 + 6 * languages.len();
+    let mut at = header;
+    let mut offsets = Vec::new();
+    for system in &systems {
+        offsets.push(at);
+        at += system.len();
+    }
+    script.u16(offsets[0] as u16).u16(languages.len() as u16);
+    for ((tag, _), offset) in languages.iter().zip(&offsets[1..]) {
+        script.tag(tag).u16(*offset as u16);
+    }
+    for system in &systems {
+        script.bytes(system);
+    }
+    let mut script_list = Bytes::default();
+    script_list.u16(1).tag(b"latn").u16(8).bytes(&script.0);
+
+    let mut feature_list = Bytes::default();
+    feature_list.u16(features.len() as u16);
+    let mut feature_tables = Bytes::default();
+    let mut at = 2 + 6 * features.len();
+    for (tag, indices) in features {
+        feature_list.tag(tag).u16(at as u16);
+        let mut table = Bytes::default();
+        table.u16(0).u16(indices.len() as u16);
+        for &i in *indices {
+            table.u16(i);
+        }
+        at += table.len();
+        feature_tables.bytes(&table.0);
+    }
+    feature_list.bytes(&feature_tables.0);
+
+    let mut lookup_list = Bytes::default();
+    lookup_list.u16(lookups.len() as u16);
+    let mut bodies = Bytes::default();
+    let mut at = 2 + 2 * lookups.len();
+    for lookup in lookups {
+        lookup_list.u16(at as u16);
+        let mut table = Bytes::default();
+        table
+            .u16(lookup.kind)
+            .u16(lookup.flag)
+            .u16(lookup.subtables.len() as u16);
+        let mut sub_at = 6 + 2 * lookup.subtables.len();
+        for subtable in &lookup.subtables {
+            table.u16(sub_at as u16);
+            sub_at += subtable.len();
+        }
+        for subtable in &lookup.subtables {
+            table.bytes(subtable);
+        }
+        at += table.len();
+        bodies.bytes(&table.0);
+    }
+    lookup_list.bytes(&bodies.0);
+
+    let mut out = Bytes::default();
+    let scripts_at = 10;
+    let features_at = scripts_at + script_list.len();
+    let lookups_at = features_at + feature_list.len();
+    out.u16(1)
+        .u16(0)
+        .u16(scripts_at as u16)
+        .u16(features_at as u16)
+        .u16(lookups_at as u16);
+    out.bytes(&script_list.0)
+        .bytes(&feature_list.0)
+        .bytes(&lookup_list.0);
+    out.0
+}
+
+/// A `GDEF` with glyph classes `(first, last, class)`.
+fn gdef(classes: &[(u16, u16, u16)]) -> Vec<u8> {
+    let mut out = Bytes::default();
+    out.u16(1).u16(0).u16(12).u16(0).u16(0).u16(0);
+    out.bytes(&classes2(classes));
+    out.0
+}
+
+/// `text` shaped in `instance` as Latin, left to right, with `features`:
+/// each glyph's ID, cluster, advance, and offset.
+fn run(
+    instance: &FaceInstance,
+    text: &str,
+    features: &[Feature],
+) -> Vec<(u16, u32, i32, [i32; 2])> {
+    run_in(instance, text, Script::Latin, "", features)
+}
+
+fn run_in(
+    instance: &FaceInstance,
+    text: &str,
+    script: Script,
+    language: &str,
+    features: &[Feature],
+) -> Vec<(u16, u32, i32, [i32; 2])> {
+    let run = Run {
+        text,
+        range: 0..text.len(),
+        script,
+        language,
+        direction: Direction::LeftToRight,
+        size: 0,
+    };
+    shape(instance, &run, features)
+        .glyphs
+        .iter()
+        .map(|g| (g.glyph, g.cluster, g.x_advance, [g.x_offset, g.y_offset]))
+        .collect()
+}
+
+fn glyphs(shaped: &[(u16, u32, i32, [i32; 2])]) -> Vec<u16> {
+    shaped.iter().map(|g| g.0).collect()
+}
+
+/// A single substitution of format 2: `from` to `to`.
+fn single(from: &[u16], to: &[u16]) -> Vec<u8> {
+    let mut out = Bytes::default();
+    out.u16(2).u16(6 + 2 * to.len() as u16).u16(to.len() as u16);
+    for &glyph in to {
+        out.u16(glyph);
+    }
+    out.bytes(&coverage1(from));
+    out.0
+}
+
+#[test]
+fn single_substitution_in_both_formats() {
+    let mut delta = Bytes::default();
+    delta.u16(1).u16(6).i16(10).bytes(&coverage1(&[1]));
+    let gsub = layout_table(
+        &[(b"ccmp", &[0, 1])],
+        &[],
+        &[
+            lookup(1, vec![delta.0]),
+            lookup(1, vec![single(&[2], &[35])]),
+        ],
+    );
+    let face = face(&[(b"GSUB", gsub)]);
+    // 'a' (1) moves by 10 to 11; 'b' (2) becomes 35.
+    assert_eq!(glyphs(&run(&face, "abc", &[])), [11, 35, 3]);
+}
+
+#[test]
+fn multiple_substitution_keeps_the_cluster_and_may_delete() {
+    // 'a' becomes 34 35; 'b' is deleted.
+    let mut multiple = Bytes::default();
+    let coverage = coverage1(&[1, 2]);
+    multiple.u16(1).u16(10).u16(2).u16(18).u16(24);
+    multiple.bytes(&coverage);
+    multiple.u16(2).u16(34).u16(35);
+    multiple.u16(0);
+    let gsub = layout_table(&[(b"ccmp", &[0])], &[], &[lookup(2, vec![multiple.0])]);
+    let face = face(&[(b"GSUB", gsub)]);
+    let shaped = run(&face, "abc", &[]);
+    assert_eq!(glyphs(&shaped), [34, 35, 3]);
+    // The deleted glyph's cluster vanishes, as HarfBuzz leaves it when
+    // glyphs precede it.
+    assert_eq!(shaped.iter().map(|g| g.1).collect::<Vec<_>>(), [0, 0, 2]);
+}
+
+#[test]
+fn alternates_follow_the_feature_value() {
+    let mut alternate = Bytes::default();
+    alternate.u16(1).u16(8).u16(1).u16(14);
+    alternate.bytes(&coverage1(&[1]));
+    alternate.u16(3).u16(34).u16(35).u16(36);
+    let gsub = layout_table(&[(b"salt", &[0])], &[], &[lookup(3, vec![alternate.0])]);
+    let face = face(&[(b"GSUB", gsub)]);
+    // `salt` is off by default.
+    assert_eq!(glyphs(&run(&face, "a", &[])), [1]);
+    assert_eq!(glyphs(&run(&face, "a", &[Feature::new(b"salt", 1)])), [34]);
+    assert_eq!(glyphs(&run(&face, "a", &[Feature::new(b"salt", 3)])), [36]);
+    // A value past the alternates applies none.
+    assert_eq!(glyphs(&run(&face, "a", &[Feature::new(b"salt", 4)])), [1]);
+}
+
+/// A ligature substitution: each of `ligatures` is (glyph, components).
+fn ligatures(first: u16, list: &[(u16, &[u16])]) -> Vec<u8> {
+    let mut set = Bytes::default();
+    set.u16(list.len() as u16);
+    let mut at = 2 + 2 * list.len();
+    let mut bodies = Bytes::default();
+    for (glyph, components) in list {
+        set.u16(at as u16);
+        let mut ligature = Bytes::default();
+        ligature.u16(*glyph).u16(components.len() as u16 + 1);
+        for &c in *components {
+            ligature.u16(c);
+        }
+        at += ligature.len();
+        bodies.bytes(&ligature.0);
+    }
+    set.bytes(&bodies.0);
+    let coverage = coverage1(&[first]);
+    let mut out = Bytes::default();
+    out.u16(1)
+        .u16(8)
+        .u16(1)
+        .u16(8 + coverage.len() as u16)
+        .bytes(&coverage)
+        .bytes(&set.0);
+    out.0
+}
+
+#[test]
+fn ligatures_merge_clusters_and_skip_ignored_marks() {
+    // f + i → 34; f + f + i → 35, listed first so it wins.
+    let liga = ligatures(6, &[(35, &[6, 9]), (34, &[9])]);
+    let mut ignore_marks = lookup(4, vec![liga.clone()]);
+    ignore_marks.flag = 0x0008;
+    let gsub = layout_table(&[(b"liga", &[0])], &[], &[ignore_marks]);
+    let marks = gdef(&[(1, 27, 1), (28, 29, 3)]);
+    let face = face(&[(b"GSUB", gsub), (b"GDEF", marks)]);
+    let shaped = run(&face, "ffix", &[]);
+    assert_eq!(glyphs(&shaped), [35, 24]);
+    assert_eq!(shaped[0].1, 0);
+    assert_eq!(shaped[1].1, 3);
+    // The mark between f and i is skipped and stays after the ligature.
+    let shaped = run(&face, "f\u{323}i", &[]);
+    assert_eq!(glyphs(&shaped), [34, 29]);
+    // Disabled by the user, or outside a feature's range, no ligature.
+    assert_eq!(
+        glyphs(&run(&face, "fi", &[Feature::new(b"liga", 0)])),
+        [6, 9]
+    );
+    let ranged = Feature {
+        start: 2,
+        end: 4,
+        ..Feature::new(b"liga", 0)
+    };
+    assert_eq!(glyphs(&run(&face, "fifi", &[ranged])), [34, 6, 9]);
+}
+
+#[test]
+fn context_and_chained_context_apply_nested_lookups() {
+    // Context format 3: 'a' 'b' → the 'b' through lookup 1 (b → 35).
+    let mut context = Bytes::default();
+    let cov_a = coverage1(&[1]);
+    let cov_b = coverage1(&[2]);
+    context.u16(3).u16(2).u16(1);
+    context.u16(14).u16(14 + cov_a.len() as u16);
+    context.u16(1).u16(1);
+    context.bytes(&cov_a).bytes(&cov_b);
+    // Chained format 3: 'c' after 'x' and before 'y' → lookup 2 (c → 36).
+    let cov_x = coverage1(&[24]);
+    let cov_c = coverage1(&[3]);
+    let cov_y = coverage1(&[25]);
+    let mut chain = Bytes::default();
+    let base = 2 + 2 + 2 + 2 + 2 + 2 + 2 + 2 + 4;
+    chain.u16(3);
+    chain.u16(1).u16(base as u16);
+    chain.u16(1).u16((base + cov_x.len()) as u16);
+    chain.u16(1).u16((base + cov_x.len() + cov_c.len()) as u16);
+    chain.u16(1).u16(0).u16(2);
+    chain.bytes(&cov_x).bytes(&cov_c).bytes(&cov_y);
+    let gsub = layout_table(
+        &[(b"calt", &[0, 3])],
+        &[],
+        &[
+            lookup(5, vec![context.0]),
+            lookup(1, vec![single(&[2], &[35])]),
+            lookup(1, vec![single(&[3], &[36])]),
+            lookup(6, vec![chain.0]),
+        ],
+    );
+    let face = face(&[(b"GSUB", gsub)]);
+    assert_eq!(glyphs(&run(&face, "abb", &[])), [1, 35, 2]);
+    assert_eq!(glyphs(&run(&face, "xcy", &[])), [24, 36, 25]);
+    assert_eq!(glyphs(&run(&face, "xcz", &[])), [24, 3, 26]);
+    let shaped = run(&face, "ab", &[]);
+    assert!(shaped.len() == 2, "a context match keeps both glyphs");
+}
+
+#[test]
+fn reverse_chained_substitution_runs_backward() {
+    // 'a' before 'a' or 'b' becomes 'b': "aaa" → "bba" from the end.
+    let cov_a = coverage1(&[1]);
+    let cov_ab = coverage1(&[1, 2]);
+    let mut reverse = Bytes::default();
+    reverse
+        .u16(1)
+        .u16(14)
+        .u16(0)
+        .u16(1)
+        .u16(14 + cov_a.len() as u16);
+    reverse.u16(1).u16(2);
+    reverse.bytes(&cov_a).bytes(&cov_ab);
+    let gsub = layout_table(&[(b"rclt", &[0])], &[], &[lookup(8, vec![reverse.0])]);
+    let face = face(&[(b"GSUB", gsub)]);
+    assert_eq!(glyphs(&run(&face, "aaa", &[])), [2, 2, 1]);
+}
+
+#[test]
+fn language_systems_select_their_features() {
+    // The default system's `locl` maps 'a' to 34; TRK's to 35.
+    let gsub = layout_table(
+        &[(b"locl", &[0]), (b"locl", &[1])],
+        &[(b"TRK ", &[1])],
+        &[
+            lookup(1, vec![single(&[1], &[34])]),
+            lookup(1, vec![single(&[1], &[35])]),
+        ],
+    );
+    let face = face(&[(b"GSUB", gsub)]);
+    assert_eq!(glyphs(&run_in(&face, "a", Script::Latin, "", &[])), [34]);
+    assert_eq!(glyphs(&run_in(&face, "a", Script::Latin, "tr", &[])), [35]);
+    // Another script falls back to no system: `latn` is tried last, after
+    // DFLT and dflt.
+    assert_eq!(glyphs(&run_in(&face, "a", Script::Greek, "", &[])), [34]);
+}
+
+#[test]
+fn single_and_pair_positioning() {
+    // Single: 'a' advances 7 more.
+    let mut single_pos = Bytes::default();
+    single_pos
+        .u16(1)
+        .u16(8)
+        .u16(0x0004)
+        .i16(7)
+        .bytes(&coverage1(&[1]));
+    // Pair format 1: 'a' 'v' kerns -20.
+    let cov = coverage1(&[1]);
+    let mut pair1 = Bytes::default();
+    pair1
+        .u16(1)
+        .u16(12)
+        .u16(0x0004)
+        .u16(0)
+        .u16(1)
+        .u16(12 + cov.len() as u16);
+    pair1.bytes(&cov);
+    pair1.u16(1).u16(22).i16(-20);
+    // Pair format 2: class 1 ('t') against class 1 ('o') kerns -30.
+    let cov_t = coverage1(&[20]);
+    let first = classes2(&[(20, 20, 1)]);
+    let second = classes2(&[(15, 15, 1)]);
+    let mut pair2 = Bytes::default();
+    let values = 16 + 2 * 2 * 2;
+    pair2.u16(2).u16(values as u16).u16(0x0004).u16(0);
+    pair2
+        .u16((values + cov_t.len()) as u16)
+        .u16((values + cov_t.len() + first.len()) as u16);
+    pair2.u16(2).u16(2);
+    pair2.i16(0).i16(0).i16(0).i16(-30);
+    pair2.bytes(&cov_t).bytes(&first).bytes(&second);
+    let gpos = layout_table(
+        &[(b"kern", &[0, 1, 2])],
+        &[],
+        &[
+            lookup(1, vec![single_pos.0]),
+            lookup(2, vec![pair1.0]),
+            lookup(2, vec![pair2.0]),
+        ],
+    );
+    let face = face(&[(b"GPOS", gpos)]);
+    let shaped = run(&face, "av", &[]);
+    assert_eq!(shaped[0].2, i32::from(advance(1)) + 7 - 20);
+    assert_eq!(shaped[1].2, i32::from(advance(22)));
+    let shaped = run(&face, "to", &[]);
+    assert_eq!(shaped[0].2, i32::from(advance(20)) - 30);
+    // The kern feature turned off positions nothing.
+    let shaped = run(&face, "av", &[Feature::new(b"kern", 0)]);
+    assert_eq!(shaped[0].2, i32::from(advance(1)));
+}
+
+/// An anchor of format 1.
+fn anchor(x: i16, y: i16) -> Vec<u8> {
+    let mut out = Bytes::default();
+    out.u16(1).i16(x).i16(y);
+    out.0
+}
+
+#[test]
+fn marks_attach_to_bases_and_to_marks() {
+    // Mark-to-base: U+0301 (28) of class 0 at (50, 0) on 'a' at
+    // (300, 700); U+0323 (29) on 'a' at (300, -100).
+    let marks_cov = coverage1(&[28, 29]);
+    let base_cov = coverage1(&[1]);
+    let mut mark_array = Bytes::default();
+    mark_array.u16(2);
+    let anchors_at = 2 + 4 * 2;
+    mark_array.u16(0).u16(anchors_at).u16(1).u16(anchors_at + 6);
+    mark_array.bytes(&anchor(50, 0)).bytes(&anchor(50, 0));
+    let mut base_array = Bytes::default();
+    base_array.u16(1).u16(6).u16(12);
+    base_array
+        .bytes(&anchor(300, 700))
+        .bytes(&anchor(300, -100));
+    let mut mark_base = Bytes::default();
+    let at: usize = 12;
+    mark_base
+        .u16(1)
+        .u16(at as u16)
+        .u16((at + marks_cov.len()) as u16)
+        .u16(2);
+    let arrays = at + marks_cov.len() + base_cov.len();
+    mark_base
+        .u16(arrays as u16)
+        .u16((arrays + mark_array.len()) as u16);
+    mark_base
+        .bytes(&marks_cov)
+        .bytes(&base_cov)
+        .bytes(&mark_array.0)
+        .bytes(&base_array.0);
+    // Mark-to-mark: U+0301 on U+0301 at (60, 900).
+    let mark1_cov = coverage1(&[28]);
+    let mark2_cov = coverage1(&[28]);
+    let mut mark1_array = Bytes::default();
+    mark1_array.u16(1).u16(0).u16(6).bytes(&anchor(50, 0));
+    let mut mark2_array = Bytes::default();
+    mark2_array.u16(1).u16(4).bytes(&anchor(60, 900));
+    let mut mark_mark = Bytes::default();
+    let at: usize = 12;
+    mark_mark
+        .u16(1)
+        .u16(at as u16)
+        .u16((at + mark1_cov.len()) as u16)
+        .u16(1);
+    let arrays = at + mark1_cov.len() + mark2_cov.len();
+    mark_mark
+        .u16(arrays as u16)
+        .u16((arrays + mark1_array.len()) as u16);
+    mark_mark
+        .bytes(&mark1_cov)
+        .bytes(&mark2_cov)
+        .bytes(&mark1_array.0)
+        .bytes(&mark2_array.0);
+    let gpos = layout_table(
+        &[(b"mark", &[0]), (b"mkmk", &[1])],
+        &[],
+        &[lookup(4, vec![mark_base.0]), lookup(6, vec![mark_mark.0])],
+    );
+    let classes = gdef(&[(1, 27, 1), (28, 29, 3)]);
+    let face = face(&[(b"GPOS", gpos), (b"GDEF", classes)]);
+    let shaped = run(&face, "a\u{301}", &[]);
+    // The mark's advance is zeroed, and its offset reaches back over the
+    // base's advance to the anchor.
+    assert_eq!(shaped[1].2, 0);
+    let base_advance = i32::from(advance(1));
+    assert_eq!(shaped[1].3, [300 - 50 - base_advance, 700]);
+    let shaped = run(&face, "a\u{323}", &[]);
+    assert_eq!(shaped[1].3, [300 - 50 - base_advance, -100]);
+    let shaped = run(&face, "a\u{301}\u{301}", &[]);
+    assert_eq!(shaped[2].3, [300 - 50 + 60 - 50 - base_advance, 700 + 900]);
+}
+
+#[test]
+fn cursive_attachment_joins_exit_to_entry() {
+    let cov = coverage1(&[1]);
+    let mut cursive = Bytes::default();
+    let anchors = 6 + 4 + cov.len();
+    cursive.u16(1).u16(10).u16(1);
+    cursive.u16(anchors as u16).u16((anchors + 6) as u16);
+    cursive
+        .bytes(&cov)
+        .bytes(&anchor(0, 0))
+        .bytes(&anchor(200, 50));
+    let gpos = layout_table(&[(b"curs", &[0])], &[], &[lookup(3, vec![cursive.0])]);
+    let face = face(&[(b"GPOS", gpos)]);
+    let shaped = run(&face, "aa", &[]);
+    // The first glyph's advance ends at its exit; the second rises to
+    // meet it, its entry at its origin.
+    assert_eq!(shaped[0].2, 200);
+    assert_eq!(shaped[1].3, [0, 50]);
+}
+
+#[test]
+fn kern_table_applies_without_gpos() {
+    let mut pairs = Bytes::default();
+    pairs.u16(1).u16(6).u16(0).u16(0);
+    pairs.u16(1).u16(22).i16(-40);
+    let mut kern = Bytes::default();
+    kern.u16(0)
+        .u16(1)
+        .u16(0)
+        .u16(6 + pairs.len() as u16)
+        .u8(0)
+        .u8(1);
+    kern.bytes(&pairs.0);
+    let face = face(&[(b"kern", kern.0)]);
+    let shaped = run(&face, "av", &[]);
+    // Half the kerning on each side, the second moved back by its half.
+    assert_eq!(shaped[0].2, i32::from(advance(1)) - 20);
+    assert_eq!(shaped[1].2, i32::from(advance(22)) - 20);
+    assert_eq!(shaped[1].3, [-20, 0]);
+}
+
+#[test]
+fn normalization_composes_where_the_face_has_the_composite() {
+    let face = face(&[]);
+    // e + U+0301 composes to é (30), which the face has.
+    assert_eq!(glyphs(&run(&face, "e\u{301}", &[])), [30]);
+    // é decomposes to nothing else, as the face has it.
+    assert_eq!(glyphs(&run(&face, "é", &[])), [30]);
+    // Marks reorder by combining class: the dot below (220) before the
+    // acute (230); a, without a composite, keeps its marks.
+    assert_eq!(glyphs(&run(&face, "a\u{301}\u{323}", &[])), [1, 29, 28]);
+}
+
+#[test]
+fn marks_without_gpos_are_placed_by_fallback() {
+    // Without GDEF, marks get their class from the general category and
+    // their place from extents: centered over the base, above it.
+    let face = face(&[]);
+    let shaped = run(&face, "a\u{301}", &[]);
+    assert_eq!(shaped[1].2, 0);
+    let base_advance = i32::from(advance(1));
+    // Centered: (advance − mark width) / 2 − the base's advance.
+    assert_eq!(shaped[1].3[0], (base_advance - 100) / 2 - base_advance);
+    assert!(shaped[1].3[1] > 0, "an above mark rises");
+}
+
+#[test]
+fn default_ignorables_draw_as_the_space_without_width() {
+    let face = face(&[]);
+    let shaped = run(&face, "a\u{200D}b", &[]);
+    assert_eq!(glyphs(&shaped), [1, 27, 2]);
+    assert_eq!(shaped[1].2, 0);
+}
+
+#[test]
+fn hangul_composes_jamo_the_face_covers() {
+    let face = face(&[]);
+    // ᄀ + ᅡ compose to 가, which the face has, in one cluster.
+    let shaped = run_in(&face, "\u{1100}\u{1161}", Script::Hangul, "", &[]);
+    assert_eq!(glyphs(&shaped), [33]);
+    assert_eq!(shaped[0].1, 0);
+}
+
+#[test]
+fn hangul_jamo_take_their_features_when_not_composed() {
+    // `ljmo` maps ᄀ (31) to 34 and `vjmo` ᅡ (32) to 35.
+    let gsub = layout_table(
+        &[(b"ljmo", &[0]), (b"vjmo", &[1])],
+        &[],
+        &[
+            lookup(1, vec![single(&[31], &[34])]),
+            lookup(1, vec![single(&[32], &[35])]),
+        ],
+    );
+    let face = face(&[(b"GSUB", gsub)]);
+    // ᄀ ᅡ ᆨ (U+11A8, unmapped) would compose to 각, which the face
+    // lacks, so the jamo stay and take their features.
+    let shaped = run_in(&face, "\u{1100}\u{1161}\u{11A8}", Script::Hangul, "", &[]);
+    assert_eq!(glyphs(&shaped)[..2], [34, 35]);
+    assert!(
+        shaped.iter().all(|g| g.1 == 0),
+        "the syllable is one cluster"
+    );
+}
+
+#[test]
+fn an_empty_run_shapes_to_nothing() {
+    let face = face(&[]);
+    assert!(run(&face, "", &[]).is_empty());
+    let shaped = shape(
+        &face,
+        &Run {
+            text: "abc",
+            range: 1..1,
+            script: Script::Latin,
+            language: "",
+            direction: Direction::LeftToRight,
+            size: 0,
+        },
+        &[],
+    );
+    assert!(shaped.glyphs.is_empty());
+}

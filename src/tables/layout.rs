@@ -1,0 +1,678 @@
+//! The OpenType Layout common tables (`docs/design.md`, Tables): the
+//! `GSUB` and `GPOS` header with its script, feature, and lookup lists and
+//! `FeatureVariations`, coverage tables, class definitions, device and
+//! variation index tables, and `GDEF`.
+//!
+//! Each reader checks its offsets against its table's length. Lists and
+//! records are found the way HarfBuzz finds them: scripts and language
+//! systems by binary search on their tags, a feature anywhere in the list
+//! by linear search, coverage and class ranges by binary search.
+
+use super::var::Store;
+use super::{Error, Reader, Result, TRUNCATED, Tag, from, u16_at, u32_at};
+
+/// A `GSUB` or `GPOS` table: its lists, found once.
+#[derive(Clone, Copy, Debug)]
+pub struct Table<'a> {
+    pub data: &'a [u8],
+    scripts: &'a [u8],
+    features: &'a [u8],
+    lookups: &'a [u8],
+    variations: Option<&'a [u8]>,
+}
+
+/// The list at the 16-bit offset at `at` of `data`. O(1).
+/// A null offset is an empty list, as HarfBuzz reads it.
+fn list_at(data: &[u8], at: usize) -> Result<&[u8]> {
+    match u16_at(data, at)? {
+        0 => Ok(&[0, 0]),
+        offset => from(data, usize::from(offset)),
+    }
+}
+
+/// The data at the 16-bit offset `offset` of `base`, `None` for a null
+/// offset. O(1).
+pub fn offset16(base: &[u8], at: usize) -> Result<Option<&[u8]>> {
+    match u16_at(base, at)? {
+        0 => Ok(None),
+        offset => Ok(Some(from(base, usize::from(offset))?)),
+    }
+}
+
+impl<'a> Table<'a> {
+    /// The table in `data`, versions 1.0 and 1.1; one whose lists do not
+    /// fit is rejected. O(1).
+    pub fn parse(data: &'a [u8]) -> Result<Table<'a>> {
+        let major = u16_at(data, 0)?;
+        let minor = u16_at(data, 2)?;
+        if major != 1 {
+            return Err(Error::Unsupported("layout table version"));
+        }
+        let scripts = list_at(data, 4)?;
+        let features = list_at(data, 6)?;
+        let lookups = list_at(data, 8)?;
+        let variations = match minor {
+            0 => None,
+            _ => match u32_at(data, 10)? {
+                0 => None,
+                offset => Some(from(data, offset as usize)?),
+            },
+        };
+        // The counts must fit their lists.
+        for (list, record) in [(scripts, 6), (features, 6), (lookups, 2)] {
+            let count = usize::from(u16_at(list, 0)?);
+            if list.len() < 2 + record * count {
+                return Err(TRUNCATED);
+            }
+        }
+        Ok(Table {
+            data,
+            scripts,
+            features,
+            lookups,
+            variations,
+        })
+    }
+
+    /// The index of script `tag`, by binary search. O(log s).
+    pub fn find_script(&self, tag: Tag) -> Option<u16> {
+        find_record(self.scripts, tag)
+    }
+
+    /// Script `index`. O(1).
+    pub fn script(&self, index: u16) -> Result<Script<'a>> {
+        record_data(self.scripts, index).map(|data| Script { data })
+    }
+
+    pub fn feature_count(&self) -> u16 {
+        u16_at(self.features, 0).unwrap_or(0)
+    }
+
+    /// The tag of feature `index`. O(1).
+    pub fn feature_tag(&self, index: u16) -> Result<Tag> {
+        record_tag(self.features, index)
+    }
+
+    /// Feature `index`'s table. O(1).
+    pub fn feature(&self, index: u16) -> Result<Feature<'a>> {
+        record_data(self.features, index).and_then(Feature::new)
+    }
+
+    /// The first feature of the whole list with `tag`, as HarfBuzz's
+    /// global feature search finds it. O(f).
+    pub fn find_feature(&self, tag: Tag) -> Option<u16> {
+        (0..self.feature_count()).find(|&i| self.feature_tag(i) == Ok(tag))
+    }
+
+    pub fn lookup_count(&self) -> u16 {
+        u16_at(self.lookups, 0).unwrap_or(0)
+    }
+
+    /// Lookup `index`. O(1).
+    pub fn lookup(&self, index: u16) -> Result<Lookup<'a>> {
+        if index >= self.lookup_count() {
+            return Err(Error::Malformed("lookup index past the list"));
+        }
+        let offset = u16_at(self.lookups, 2 + 2 * usize::from(index))?;
+        Lookup::parse(from(self.lookups, usize::from(offset))?)
+    }
+
+    /// The `FeatureVariations` table, if any.
+    pub fn feature_variations(&self) -> Option<FeatureVariations<'a>> {
+        self.variations.map(|data| FeatureVariations { data })
+    }
+}
+
+/// The index of the record of `tag` in a tag-and-offset record list, by
+/// binary search as HarfBuzz's `bfind`. O(log n).
+fn find_record(list: &[u8], tag: Tag) -> Option<u16> {
+    let count = u16_at(list, 0).ok()?;
+    let (mut low, mut high) = (0u16, count);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let found = record_tag(list, middle).ok()?;
+        match found.cmp(&tag) {
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Greater => high = middle,
+            std::cmp::Ordering::Equal => return Some(middle),
+        }
+    }
+    None
+}
+
+fn record_tag(list: &[u8], index: u16) -> Result<Tag> {
+    Reader::at(list, 2 + 6 * usize::from(index))?.tag()
+}
+
+fn record_data(list: &[u8], index: u16) -> Result<&[u8]> {
+    if index >= u16_at(list, 0)? {
+        return Err(Error::Malformed("record index past the list"));
+    }
+    let offset = u16_at(list, 2 + 6 * usize::from(index) + 4)?;
+    from(list, usize::from(offset))
+}
+
+/// A script table.
+#[derive(Clone, Copy, Debug)]
+pub struct Script<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> Script<'a> {
+    /// The index of language system `tag`, by binary search. O(log l).
+    pub fn find_language(&self, tag: Tag) -> Option<u16> {
+        find_record(from(self.data, 2).ok()?, tag)
+    }
+
+    /// Language system `index`, or the default one for `None`; a missing
+    /// default is an empty language system. O(1).
+    pub fn language(&self, index: Option<u16>) -> Result<LangSys<'a>> {
+        let data = match index {
+            // Language system offsets are from the script table.
+            Some(index) => {
+                if index >= u16_at(self.data, 2)? {
+                    return Err(Error::Malformed("language system past the list"));
+                }
+                let offset = u16_at(self.data, 4 + 6 * usize::from(index) + 4)?;
+                from(self.data, usize::from(offset))?
+            }
+            None => match offset16(self.data, 0)? {
+                Some(data) => data,
+                None => return Ok(LangSys::EMPTY),
+            },
+        };
+        let required = u16_at(data, 2)?;
+        let count = usize::from(u16_at(data, 4)?);
+        let features = super::slice(data, 6, 2 * count)?;
+        Ok(LangSys { required, features })
+    }
+}
+
+/// A language system: its required feature and feature indices.
+#[derive(Clone, Copy, Debug)]
+pub struct LangSys<'a> {
+    /// 0xFFFF for none.
+    pub required: u16,
+    features: &'a [u8],
+}
+
+impl<'a> LangSys<'a> {
+    pub const EMPTY: LangSys<'static> = LangSys {
+        required: 0xFFFF,
+        features: &[],
+    };
+
+    /// The feature indices, in order. O(1) per index.
+    pub fn features(&self) -> impl Iterator<Item = u16> + 'a {
+        self.features
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+    }
+}
+
+/// A feature table: its lookup indices.
+#[derive(Clone, Copy, Debug)]
+pub struct Feature<'a> {
+    lookups: &'a [u8],
+}
+
+impl<'a> Feature<'a> {
+    fn new(data: &'a [u8]) -> Result<Feature<'a>> {
+        let count = usize::from(u16_at(data, 2)?);
+        Ok(Feature {
+            lookups: super::slice(data, 4, 2 * count)?,
+        })
+    }
+
+    /// The lookup indices, in order. O(1) per index.
+    pub fn lookups(&self) -> impl Iterator<Item = u16> + 'a {
+        self.lookups
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+    }
+}
+
+/// A lookup table's header.
+#[derive(Clone, Copy, Debug)]
+pub struct Lookup<'a> {
+    data: &'a [u8],
+    pub kind: u16,
+    pub flag: u16,
+    /// The mark filtering set, under `USE_MARK_FILTERING_SET`.
+    pub mark_set: u16,
+    count: u16,
+}
+
+/// Lookup flags.
+pub mod flag {
+    pub const RIGHT_TO_LEFT: u16 = 0x0001;
+    pub const IGNORE_BASE_GLYPHS: u16 = 0x0002;
+    pub const IGNORE_LIGATURES: u16 = 0x0004;
+    pub const IGNORE_MARKS: u16 = 0x0008;
+    pub const IGNORE_FLAGS: u16 = 0x000E;
+    pub const USE_MARK_FILTERING_SET: u16 = 0x0010;
+    pub const MARK_ATTACHMENT_TYPE: u16 = 0xFF00;
+}
+
+impl<'a> Lookup<'a> {
+    fn parse(data: &'a [u8]) -> Result<Lookup<'a>> {
+        let kind = u16_at(data, 0)?;
+        let flag = u16_at(data, 2)?;
+        let count = u16_at(data, 4)?;
+        let mark_set = if flag & flag::USE_MARK_FILTERING_SET != 0 {
+            u16_at(data, 6 + 2 * usize::from(count))?
+        } else {
+            0
+        };
+        super::slice(data, 6, 2 * usize::from(count))?;
+        Ok(Lookup {
+            data,
+            kind,
+            flag,
+            mark_set,
+            count,
+        })
+    }
+
+    pub fn subtable_count(&self) -> u16 {
+        self.count
+    }
+
+    /// Subtable `index`. O(1).
+    pub fn subtable(&self, index: u16) -> Result<&'a [u8]> {
+        let offset = u16_at(self.data, 6 + 2 * usize::from(index))?;
+        from(self.data, usize::from(offset))
+    }
+}
+
+/// The subtable an extension subtable (`GSUB` type 7, `GPOS` type 9)
+/// points to, and its type. O(1).
+pub fn extension(data: &[u8]) -> Result<(u16, &[u8])> {
+    if u16_at(data, 0)? != 1 {
+        return Err(Error::Malformed("extension format"));
+    }
+    let kind = u16_at(data, 2)?;
+    let offset = u32_at(data, 4)? as usize;
+    Ok((kind, from(data, offset)?))
+}
+
+/// The coverage index of `glyph`, `None` when it is not covered or the
+/// table is malformed. O(log n).
+pub fn coverage(data: &[u8], glyph: u16) -> Option<u16> {
+    match u16_at(data, 0).ok()? {
+        1 => {
+            let count = u16_at(data, 2).ok()?;
+            let (mut low, mut high) = (0u16, count);
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let found = u16_at(data, 4 + 2 * usize::from(middle)).ok()?;
+                match found.cmp(&glyph) {
+                    std::cmp::Ordering::Less => low = middle + 1,
+                    std::cmp::Ordering::Greater => high = middle,
+                    std::cmp::Ordering::Equal => return Some(middle),
+                }
+            }
+            None
+        }
+        2 => {
+            let (start, end, value) = find_range(data, glyph)?;
+            // An index past 16 bits matches nothing, as in HarfBuzz.
+            let index = u32::from(value) + u32::from(glyph - start);
+            (glyph <= end).then(|| u16::try_from(index).ok()).flatten()
+        }
+        _ => None,
+    }
+}
+
+/// The range record of a coverage or class format 2 table that may
+/// contain `glyph`: (start, end, value). O(log n).
+fn find_range(data: &[u8], glyph: u16) -> Option<(u16, u16, u16)> {
+    let count = u16_at(data, 2).ok()?;
+    let (mut low, mut high) = (0u16, count);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let at = 4 + 6 * usize::from(middle);
+        let start = u16_at(data, at).ok()?;
+        let end = u16_at(data, at + 2).ok()?;
+        if glyph < start {
+            high = middle;
+        } else if glyph > end {
+            low = middle + 1;
+        } else {
+            return Some((start, end, u16_at(data, at + 4).ok()?));
+        }
+    }
+    None
+}
+
+/// Calls `add` with each range of glyphs a coverage table covers, first
+/// and last; nothing for a malformed table. O(n).
+pub fn coverage_ranges(data: &[u8], mut add: impl FnMut(u16, u16)) {
+    match u16_at(data, 0) {
+        Ok(1) => {
+            let count = u16_at(data, 2).unwrap_or(0);
+            for i in 0..usize::from(count) {
+                let Ok(glyph) = u16_at(data, 4 + 2 * i) else {
+                    return;
+                };
+                add(glyph, glyph);
+            }
+        }
+        Ok(2) => {
+            let count = u16_at(data, 2).unwrap_or(0);
+            for i in 0..usize::from(count) {
+                let at = 4 + 6 * i;
+                let (Ok(start), Ok(end)) = (u16_at(data, at), u16_at(data, at + 2)) else {
+                    return;
+                };
+                if start <= end {
+                    add(start, end);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The class of `glyph` in a class definition table, 0 when it has none
+/// or the table is malformed. O(log n).
+pub fn class(data: &[u8], glyph: u16) -> u16 {
+    match u16_at(data, 0) {
+        Ok(1) => {
+            let start = u16_at(data, 2).unwrap_or(0);
+            let count = u16_at(data, 4).unwrap_or(0);
+            match glyph.checked_sub(start) {
+                Some(i) if i < count => u16_at(data, 6 + 2 * usize::from(i)).unwrap_or(0),
+                _ => 0,
+            }
+        }
+        Ok(2) => find_range(data, glyph).map_or(0, |(_, _, class)| class),
+        _ => 0,
+    }
+}
+
+/// A device or variation index table's adjustment, in font units, for
+/// `upem` units per em: a hinting delta at `ppem` pixels per em, 0 when
+/// `ppem` is 0 or outside the table's sizes, or the variation delta of
+/// `store` under `scalars`. Unrounded; positions round it. O(r) for the
+/// delta set's r regions.
+pub fn device(data: &[u8], ppem: u16, upem: u16, store: Option<&Store>, scalars: &[f32]) -> f32 {
+    device_delta(data, ppem, upem, store, scalars).unwrap_or(0.0)
+}
+
+/// [`device`], failing on a read past the table. O(r).
+fn device_delta(
+    data: &[u8],
+    ppem: u16,
+    upem: u16,
+    store: Option<&Store>,
+    scalars: &[f32],
+) -> Result<f32> {
+    let first = u16_at(data, 0)?;
+    let second = u16_at(data, 2)?;
+    let format = u16_at(data, 4)?;
+    match format {
+        1..=3 => {
+            let (start, end) = (first, second);
+            if ppem == 0 || ppem < start || ppem > end {
+                return Ok(0.0);
+            }
+            let f = u32::from(format);
+            let s = u32::from(ppem - start);
+            let byte = s >> (4 - f);
+            let word = u16_at(data, 6 + 2 * byte as usize)?;
+            let bits = 1u32 << f;
+            let mask = 0xFFFFu32 >> (16 - bits);
+            let shift = 16 - bits * ((s & ((1 << (4 - f)) - 1)) + 1);
+            let mut delta = (u32::from(word) >> shift) & mask;
+            if delta >= (mask + 1) >> 1 {
+                delta = delta.wrapping_sub(mask + 1);
+            }
+            let pixels = delta as i32;
+            // HarfBuzz scales pixels by scale / ppem in integers.
+            Ok((i64::from(pixels) * i64::from(upem) / i64::from(ppem)) as f32)
+        }
+        0x8000 => match store {
+            Some(store) => Ok(store.delta(u32::from(first) << 16 | u32::from(second), scalars)),
+            None => Ok(0.0),
+        },
+        _ => Ok(0.0),
+    }
+}
+
+/// `FeatureVariations`: alternate feature tables under conditions on the
+/// instance's coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct FeatureVariations<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> FeatureVariations<'a> {
+    /// The index of the first record whose conditions all hold at the
+    /// normalized `coords`. O(r × c) for r records of c conditions.
+    pub fn find(&self, coords: &[i32]) -> Option<u32> {
+        let count = u32_at(self.data, 4).ok()?;
+        (0..count).find(|&i| self.matches(i, coords).unwrap_or(false))
+    }
+
+    /// Whether record `record`'s conditions hold. O(c).
+    fn matches(&self, record: u32, coords: &[i32]) -> Result<bool> {
+        let at = 8 + 8 * record as usize;
+        let set = match u32_at(self.data, at)? {
+            0 => return Ok(true),
+            offset => from(self.data, offset as usize)?,
+        };
+        let count = usize::from(u16_at(set, 0)?);
+        for i in 0..count {
+            let condition = from(set, u32_at(set, 2 + 4 * i)? as usize)?;
+            // Only format 1, an axis range; any other format fails, as
+            // in HarfBuzz.
+            if u16_at(condition, 0)? != 1 {
+                return Ok(false);
+            }
+            let axis = usize::from(u16_at(condition, 2)?);
+            let min = i32::from(super::i16_at(condition, 4)?);
+            let max = i32::from(super::i16_at(condition, 6)?);
+            let coord = coords.get(axis).copied().unwrap_or(0);
+            if coord < min || coord > max {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The alternate table of feature `feature` under record `record`, if
+    /// the record substitutes it. O(log s) for s substitutions.
+    pub fn substitute(&self, record: u32, feature: u16) -> Option<Feature<'a>> {
+        let at = 8 + 8 * record as usize + 4;
+        let offset = u32_at(self.data, at).ok()?;
+        if offset == 0 {
+            return None;
+        }
+        let table = from(self.data, offset as usize).ok()?;
+        let count = u16_at(table, 4).ok()?;
+        let (mut low, mut high) = (0u16, count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let at = 6 + 6 * usize::from(middle);
+            let index = u16_at(table, at).ok()?;
+            match index.cmp(&feature) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => {
+                    let alternate = u32_at(table, at + 2).ok()? as usize;
+                    return Feature::new(from(table, alternate).ok()?).ok();
+                }
+            }
+        }
+        None
+    }
+}
+
+/// `GDEF`: glyph classes, mark attachment classes, mark glyph sets, and
+/// the variation store of the layout tables' variation indices.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Gdef<'a> {
+    classes: Option<&'a [u8]>,
+    mark_classes: Option<&'a [u8]>,
+    mark_sets: Option<&'a [u8]>,
+    pub store: Option<&'a [u8]>,
+}
+
+/// Glyph classes of `GDEF`.
+pub mod glyph_class {
+    pub const BASE: u16 = 1;
+    pub const LIGATURE: u16 = 2;
+    pub const MARK: u16 = 3;
+}
+
+impl<'a> Gdef<'a> {
+    /// The table in `data`, versions 1.0 to 1.3. O(1).
+    pub fn parse(data: &'a [u8]) -> Result<Gdef<'a>> {
+        let major = u16_at(data, 0)?;
+        let minor = u16_at(data, 2)?;
+        if major != 1 {
+            return Err(Error::Unsupported("GDEF version"));
+        }
+        let classes = offset16(data, 4)?;
+        let mark_classes = offset16(data, 10)?;
+        let mark_sets = if minor >= 2 {
+            offset16(data, 12)?
+        } else {
+            None
+        };
+        let store = if minor >= 3 {
+            match u32_at(data, 14)? {
+                0 => None,
+                offset => Some(from(data, offset as usize)?),
+            }
+        } else {
+            None
+        };
+        Ok(Gdef {
+            classes,
+            mark_classes,
+            mark_sets,
+            store,
+        })
+    }
+
+    pub fn has_glyph_classes(&self) -> bool {
+        self.classes.is_some()
+    }
+
+    /// The glyph class of `glyph`, 0 when unclassified. O(log n).
+    pub fn glyph_class(&self, glyph: u16) -> u16 {
+        self.classes.map_or(0, |data| class(data, glyph))
+    }
+
+    /// The mark attachment class of `glyph`. O(log n).
+    pub fn mark_class(&self, glyph: u16) -> u16 {
+        self.mark_classes.map_or(0, |data| class(data, glyph))
+    }
+
+    /// The number of mark glyph sets.
+    pub fn mark_set_count(&self) -> u16 {
+        self.mark_sets
+            .filter(|data| u16_at(data, 0) == Ok(1))
+            .and_then(|data| u16_at(data, 2).ok())
+            .unwrap_or(0)
+    }
+
+    /// Whether mark glyph set `set` covers `glyph`. O(log n).
+    pub fn mark_set_covers(&self, set: u16, glyph: u16) -> bool {
+        let Some(data) = self.mark_sets else {
+            return false;
+        };
+        if set >= self.mark_set_count() {
+            return false;
+        }
+        let Ok(offset) = u32_at(data, 4 + 4 * usize::from(set)) else {
+            return false;
+        };
+        from(data, offset as usize)
+            .ok()
+            .and_then(|coverage_table| coverage(coverage_table, glyph))
+            .is_some()
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::super::tests::Bytes;
+    use super::*;
+
+    /// A coverage table of format 1 over sorted `glyphs`. O(n).
+    pub fn coverage1(glyphs: &[u16]) -> Vec<u8> {
+        let mut out = Bytes::default();
+        out.u16(1).u16(glyphs.len() as u16);
+        for &glyph in glyphs {
+            out.u16(glyph);
+        }
+        out.0
+    }
+
+    /// A coverage table of format 2 over `(start, end, start index)`
+    /// ranges. O(n).
+    pub fn coverage2(ranges: &[(u16, u16, u16)]) -> Vec<u8> {
+        let mut out = Bytes::default();
+        out.u16(2).u16(ranges.len() as u16);
+        for &(start, end, index) in ranges {
+            out.u16(start).u16(end).u16(index);
+        }
+        out.0
+    }
+
+    /// A class definition of format 2 over `(start, end, class)` ranges.
+    /// O(n).
+    pub fn classes2(ranges: &[(u16, u16, u16)]) -> Vec<u8> {
+        let mut out = coverage2(ranges);
+        out[1] = 2;
+        out
+    }
+
+    #[test]
+    fn coverage_finds_indices_in_both_formats() {
+        let one = coverage1(&[3, 7, 9, 200]);
+        assert_eq!(coverage(&one, 7), Some(1));
+        assert_eq!(coverage(&one, 200), Some(3));
+        assert_eq!(coverage(&one, 8), None);
+        let two = coverage2(&[(10, 12, 0), (20, 29, 3)]);
+        assert_eq!(coverage(&two, 11), Some(1));
+        assert_eq!(coverage(&two, 25), Some(8));
+        assert_eq!(coverage(&two, 13), None);
+        assert_eq!(coverage(&[0, 3], 1), None);
+        let mut ranges = Vec::new();
+        coverage_ranges(&two, |a, b| ranges.push((a, b)));
+        assert_eq!(ranges, [(10, 12), (20, 29)]);
+    }
+
+    #[test]
+    fn classes_default_to_zero() {
+        let mut one = Bytes::default();
+        one.u16(1).u16(5).u16(3).u16(1).u16(2).u16(0);
+        assert_eq!(class(&one.0, 5), 1);
+        assert_eq!(class(&one.0, 6), 2);
+        assert_eq!(class(&one.0, 8), 0);
+        assert_eq!(class(&one.0, 4), 0);
+        let two = classes2(&[(1, 4, 7), (9, 9, 2)]);
+        assert_eq!(class(&two, 3), 7);
+        assert_eq!(class(&two, 9), 2);
+        assert_eq!(class(&two, 5), 0);
+    }
+
+    #[test]
+    fn device_tables_give_hinting_and_variation_deltas() {
+        // Sizes 12 to 15 in 4-bit deltas: +1, -1, +7, -8.
+        let mut device_table = Bytes::default();
+        device_table.u16(12).u16(15).u16(2).u16(0x1F78);
+        let data = device_table.0;
+        // Pixels scale to font units by upem / ppem, truncated.
+        assert_eq!(device(&data, 12, 1000, None, &[]), 83.0);
+        assert_eq!(device(&data, 13, 1000, None, &[]), -76.0);
+        assert_eq!(device(&data, 14, 1000, None, &[]), 500.0);
+        assert_eq!(device(&data, 15, 1000, None, &[]), -533.0);
+        assert_eq!(device(&data, 16, 1000, None, &[]), 0.0);
+        assert_eq!(device(&data, 0, 1000, None, &[]), 0.0);
+    }
+}

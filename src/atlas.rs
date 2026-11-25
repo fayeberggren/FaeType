@@ -1,0 +1,439 @@
+//! The atlas's keys, packing, and eviction (`docs/design.md`,
+//! Atlas); `src/render/` owns the GPU pages, whose indices are this
+//! cache's, and the passes that fill them.
+//!
+//! An entry is found by its key, which holds what drew it, so a hash
+//! collision is a miss: a path's points, a glyph's face instance, glyph,
+//! size, and subpixel phase, or a picture's image. Each page packs entries in shelves per height
+//! class, multiples of 4 px, left to right, with an empty pixel around
+//! each, so bilinear sampling under a rotation never reads a neighbor.
+//! A page of a kind is added only when no page of that kind has room, up
+//! to the kind's budget; past it, the least recently used page that the
+//! frame being built has not used is cleared whole, its entries dropped.
+//! Cached paint items hold keys, not slots, so a dropped entry is filled
+//! again when next drawn, never drawn stale.
+
+use std::collections::HashMap;
+
+use super::face::FaceInstance;
+use super::raster::{FillRule, Path};
+
+/// A page's side in pixels.
+pub const PAGE: u32 = 2048;
+
+/// The largest entry side: larger paths draw through sparse strips, and
+/// larger pictures from their own texture.
+pub const MAX_ENTRY: u32 = 256;
+
+/// The R8 coverage pages and RGBA8 color pages the atlas may hold, 96 MiB,
+/// a template choice.
+pub const COVERAGE_PAGES: usize = 8;
+pub const COLOR_PAGES: usize = 4;
+
+/// Shelf heights are multiples of this, in pixels.
+const CLASS: u32 = 4;
+
+/// The empty pixels around each entry, on every side.
+const GUTTER: u32 = 1;
+
+/// The height classes: an entry with its gutter is at most 258 px.
+const CLASSES: usize = ((MAX_ENTRY + 2 * GUTTER).div_ceil(CLASS)) as usize;
+
+/// What a page holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// R8 coverage, which the path renderer fills.
+    Coverage,
+    /// RGBA8 color, premultiplied in linear light and sRGB-encoded, from
+    /// finished pictures.
+    Color,
+}
+
+impl Kind {
+    fn budget(self) -> usize {
+        match self {
+            Kind::Coverage => COVERAGE_PAGES,
+            Kind::Color => COLOR_PAGES,
+        }
+    }
+}
+
+/// What an entry holds, by which a frame finds it again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// A path's coverage under a fill rule at a device scale, as the bits
+    /// of the `f32` device pixels per dp.
+    Path {
+        path: Path,
+        rule: FillRule,
+        scale: u32,
+    },
+    /// Coverage glyph `glyph` of `instance` at `size` quarter device
+    /// pixels per em, its pen `phase` quarter pixels right of (bits 0 and
+    /// 1) and below (bits 2 and 3) a whole pixel.
+    Glyph {
+        instance: FaceInstance,
+        glyph: u16,
+        size: u32,
+        phase: u8,
+    },
+    /// A finished color picture, by its image's ID.
+    Picture(u64),
+}
+
+/// Where an entry lies: its page, its pixels there without the gutter,
+/// and where those pixels start from the point the entry is drawn at, for
+/// a glyph its pen's whole pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub page: usize,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub origin: [i32; 2],
+}
+
+/// A row of a page for entries of one height class, filled left to right.
+#[derive(Debug)]
+struct Shelf {
+    y: u32,
+    /// The first free column.
+    x: u32,
+}
+
+#[derive(Debug)]
+struct Page {
+    kind: Kind,
+    /// The shelves of each height class.
+    shelves: Vec<Vec<Shelf>>,
+    /// The first row no shelf takes.
+    top: u32,
+    /// The frame that last used one of its entries.
+    used: u64,
+    keys: Vec<Key>,
+}
+
+impl Page {
+    fn new(kind: Kind, frame: u64) -> Page {
+        Page {
+            kind,
+            shelves: (0..CLASSES).map(|_| Vec::new()).collect(),
+            top: 0,
+            used: frame,
+            keys: Vec::new(),
+        }
+    }
+
+    /// The corner of room for `width` × `height` pixels with their gutter:
+    /// on a shelf of their class with room left, else on a new shelf.
+    /// O(s) for s shelves of the class.
+    fn allocate(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let wide = width + 2 * GUTTER;
+        let class = (height + 2 * GUTTER).div_ceil(CLASS);
+        let shelves = &mut self.shelves[class as usize - 1];
+        if let Some(shelf) = shelves.iter_mut().find(|shelf| shelf.x + wide <= PAGE) {
+            let x = shelf.x;
+            shelf.x += wide;
+            return Some((x + GUTTER, shelf.y + GUTTER));
+        }
+        let tall = class * CLASS;
+        if self.top + tall > PAGE {
+            return None;
+        }
+        let y = self.top;
+        self.top += tall;
+        shelves.push(Shelf { y, x: wide });
+        Some((GUTTER, y + GUTTER))
+    }
+}
+
+/// Atlas management: the entries, the pages they lie in, and the pages the
+/// frame being built clears before it writes into them.
+#[derive(Debug, Default)]
+pub struct GlyphCache {
+    pages: Vec<Page>,
+    entries: HashMap<Key, Slot>,
+    frame: u64,
+    cleared: Vec<usize>,
+}
+
+impl GlyphCache {
+    pub fn new() -> GlyphCache {
+        GlyphCache::default()
+    }
+
+    /// Starts a frame, whose uses protect their pages from eviction.
+    pub fn begin_frame(&mut self) {
+        self.frame += 1;
+        self.cleared.clear();
+    }
+
+    /// The pages the frame clears before it writes into them: those it
+    /// added and those it evicted, in order.
+    pub fn cleared(&self) -> &[usize] {
+        &self.cleared
+    }
+
+    pub fn kind(&self, page: usize) -> Kind {
+        self.pages[page].kind
+    }
+
+    pub fn pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// The slot of `key`'s entry, its page marked used by this frame. O(k)
+    /// for comparing the key, which for a path compares its points unless
+    /// both share them.
+    pub fn find(&mut self, key: &Key) -> Option<Slot> {
+        let slot = *self.entries.get(key)?;
+        self.pages[slot.page].used = self.frame;
+        Some(slot)
+    }
+
+    /// A slot of `width` × `height` pixels, at most [`MAX_ENTRY`] a side,
+    /// starting `origin` pixels from where it is drawn, for `key`'s new
+    /// entry in a page of `kind`: in a page with room, else
+    /// in a page added through `create`, which makes the page's GPU side
+    /// and says whether it could, while the kind is within its budget, else
+    /// in the least recently used page of the kind the frame has not used,
+    /// cleared; `None` when every page of the kind is full and used by this
+    /// frame. O(p × s + e) for p pages of s shelves each, and e entries of
+    /// an evicted page.
+    pub fn insert(
+        &mut self,
+        key: Key,
+        kind: Kind,
+        width: u32,
+        height: u32,
+        origin: [i32; 2],
+        create: &mut dyn FnMut(usize, Kind) -> bool,
+    ) -> Option<Slot> {
+        debug_assert!(width <= MAX_ENTRY && height <= MAX_ENTRY);
+        let frame = self.frame;
+        let placed = self
+            .pages
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, page)| page.kind == kind)
+            .find_map(|(index, page)| Some((index, page.allocate(width, height)?)));
+        let placed = placed.or_else(|| {
+            let count = self.pages.iter().filter(|page| page.kind == kind).count();
+            let index = self.pages.len();
+            if count < kind.budget() && create(index, kind) {
+                self.pages.push(Page::new(kind, frame));
+                self.cleared.push(index);
+                return Some((index, self.pages[index].allocate(width, height)?));
+            }
+            let index = self.evict(kind)?;
+            Some((index, self.pages[index].allocate(width, height)?))
+        });
+        let (page, (x, y)) = placed?;
+        let slot = Slot {
+            page,
+            x,
+            y,
+            width,
+            height,
+            origin,
+        };
+        self.pages[page].used = frame;
+        self.pages[page].keys.push(key.clone());
+        self.entries.insert(key, slot);
+        Some(slot)
+    }
+
+    /// Clears the least recently used page of `kind` the frame has not
+    /// used, dropping its entries, and returns it. O(p + e) for p pages and
+    /// e entries of the page.
+    fn evict(&mut self, kind: Kind) -> Option<usize> {
+        let frame = self.frame;
+        let index = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.kind == kind && page.used != frame)
+            .min_by_key(|(_, page)| page.used)
+            .map(|(index, _)| index)?;
+        let page = std::mem::replace(&mut self.pages[index], Page::new(kind, frame));
+        for key in &page.keys {
+            self.entries.remove(key);
+        }
+        self.cleared.push(index);
+        Some(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture(id: u64) -> Key {
+        Key::Picture(id)
+    }
+
+    /// Inserts `key` of `width` × `height`, adding pages freely.
+    fn insert(
+        cache: &mut GlyphCache,
+        key: Key,
+        kind: Kind,
+        width: u32,
+        height: u32,
+    ) -> Option<Slot> {
+        cache.insert(key, kind, width, height, [0, 0], &mut |_, _| true)
+    }
+
+    #[test]
+    fn packs_shelves_per_height_class_with_a_gutter() {
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        // 10 px tall with its gutter is 12, class 3; 9 px is 11, also 12.
+        let a = insert(&mut cache, picture(1), Kind::Color, 20, 10).unwrap();
+        let b = insert(&mut cache, picture(2), Kind::Color, 30, 9).unwrap();
+        assert_eq!((a.page, a.x, a.y), (0, 1, 1));
+        assert_eq!((b.x, b.y), (23, 1));
+        // 11 px with its gutter is 13: the next class, on a new shelf below.
+        let c = insert(&mut cache, picture(3), Kind::Color, 5, 11).unwrap();
+        assert_eq!((c.x, c.y), (1, 13));
+        // A shelf full to its last column starts another of its class.
+        for id in 10..17 {
+            insert(&mut cache, picture(id), Kind::Color, MAX_ENTRY, 10).unwrap();
+        }
+        let last = insert(&mut cache, picture(4), Kind::Color, PAGE - 1860 - 2, 10).unwrap();
+        assert_eq!((last.x, last.y), (1861, 1));
+        let next = insert(&mut cache, picture(5), Kind::Color, 1, 10).unwrap();
+        assert_eq!((next.x, next.y), (1, 29));
+        assert_eq!(cache.find(&picture(2)), Some(b));
+        assert_eq!(cache.cleared(), [0]);
+    }
+
+    #[test]
+    fn adds_a_page_only_when_every_page_of_its_kind_is_full() {
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        // 256 px entries take 258 × 260 with their gutter: 7 per shelf, 7
+        // shelves per page.
+        for id in 0..49 {
+            assert_eq!(
+                insert(&mut cache, picture(id), Kind::Color, 256, 256)
+                    .unwrap()
+                    .page,
+                0
+            );
+        }
+        let coverage = insert(&mut cache, picture(99), Kind::Coverage, 4, 4).unwrap();
+        assert_eq!(coverage.page, 1);
+        assert_eq!(
+            insert(&mut cache, picture(49), Kind::Color, 256, 256)
+                .unwrap()
+                .page,
+            2
+        );
+        // A small entry still fits the first page's last shelf row.
+        assert_eq!(
+            insert(&mut cache, picture(50), Kind::Color, 16, 16)
+                .unwrap()
+                .page,
+            0
+        );
+        assert_eq!(cache.kind(1), Kind::Coverage);
+        assert_eq!(cache.cleared(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn evicts_the_least_recently_used_page_the_frame_has_not_used() {
+        let mut cache = GlyphCache::new();
+        // Four color pages, filled in frames 1 to 4.
+        for frame in 0..4u64 {
+            cache.begin_frame();
+            for id in 0..49 {
+                insert(&mut cache, picture(frame * 100 + id), Kind::Color, 256, 256).unwrap();
+            }
+        }
+        assert_eq!(cache.pages(), 4);
+        // Frame 5 uses pages 0 and 2: a new entry clears page 1, the least
+        // recently used of the others, and drops its entries.
+        cache.begin_frame();
+        cache.find(&picture(0)).unwrap();
+        cache.find(&picture(200)).unwrap();
+        let slot = insert(&mut cache, picture(999), Kind::Color, 256, 256).unwrap();
+        assert_eq!((slot.page, slot.x, slot.y), (1, 1, 1));
+        assert_eq!(cache.cleared(), [1]);
+        assert!(cache.find(&picture(100)).is_none());
+        assert!(cache.find(&picture(148)).is_none());
+        assert!(cache.find(&picture(300)).is_some());
+        // Now frame 5 uses pages 0 to 3: a page-sized entry that fits none
+        // of them finds nothing to evict.
+        for id in 0..48 {
+            insert(&mut cache, picture(1000 + id), Kind::Color, 256, 256).unwrap();
+        }
+        assert!(insert(&mut cache, picture(2000), Kind::Color, 256, 256).is_none());
+        // The next frame may evict again, the least recently used first.
+        cache.begin_frame();
+        cache.find(&picture(0)).unwrap();
+        assert_eq!(
+            insert(&mut cache, picture(2000), Kind::Color, 256, 256)
+                .unwrap()
+                .page,
+            1
+        );
+    }
+
+    #[test]
+    fn evicts_when_the_device_refuses_a_new_page() {
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        for id in 0..49 {
+            insert(&mut cache, picture(id), Kind::Coverage, 256, 256).unwrap();
+        }
+        // Within the budget, but the device refuses the page: the full
+        // page is used this frame, so nothing fits.
+        let refuse = &mut |_, _| false;
+        assert!(
+            cache
+                .insert(picture(49), Kind::Coverage, 256, 256, [0, 0], refuse)
+                .is_none()
+        );
+        cache.begin_frame();
+        let slot = cache
+            .insert(picture(49), Kind::Coverage, 256, 256, [0, 0], refuse)
+            .unwrap();
+        assert_eq!(slot.page, 0);
+        assert!(cache.find(&picture(0)).is_none());
+    }
+
+    #[test]
+    fn finds_a_path_by_its_points_rule_and_scale() {
+        let square = || {
+            Path::new(
+                &[vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]],
+                false,
+            )
+        };
+        let key = |path: Path, rule, scale: f32| Key::Path {
+            path,
+            rule,
+            scale: scale.to_bits(),
+        };
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        let slot = insert(
+            &mut cache,
+            key(square(), FillRule::NonZero, 1.5),
+            Kind::Coverage,
+            6,
+            6,
+        );
+        // Another path with the same points finds the entry; another rule or
+        // scale does not.
+        assert_eq!(cache.find(&key(square(), FillRule::NonZero, 1.5)), slot);
+        assert!(cache.find(&key(square(), FillRule::EvenOdd, 1.5)).is_none());
+        assert!(cache.find(&key(square(), FillRule::NonZero, 2.0)).is_none());
+        let other = Path::new(
+            &[vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.5], [0.0, 4.0]]],
+            false,
+        );
+        assert!(cache.find(&key(other, FillRule::NonZero, 1.5)).is_none());
+    }
+}

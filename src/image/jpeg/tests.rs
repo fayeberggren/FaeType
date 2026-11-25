@@ -1,0 +1,407 @@
+use super::entropy::{BitReader, Table, decode_block};
+use super::*;
+
+/// Appends a marker segment. O(n).
+fn push_segment(file: &mut Vec<u8>, marker: u8, body: &[u8]) {
+    file.extend_from_slice(&[0xff, marker]);
+    file.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
+    file.extend_from_slice(body);
+}
+
+/// A frame header's body: 8-bit, `width` × `height`, with components of
+/// the given IDs and sampling factors on quantization table 0. O(c) for c
+/// components.
+fn frame_body(width: u16, height: u16, components: &[(u8, u8)]) -> Vec<u8> {
+    let mut body = vec![8];
+    body.extend_from_slice(&height.to_be_bytes());
+    body.extend_from_slice(&width.to_be_bytes());
+    body.push(components.len() as u8);
+    for &(id, sampling) in components {
+        body.extend_from_slice(&[id, sampling, 0]);
+    }
+    body
+}
+
+/// Decodes into a fresh buffer. O(pixels).
+fn decoded(file: &[u8]) -> Result<Vec<u8>, Error> {
+    let size = size(file)?;
+    let mut output = vec![0; size.bytes()];
+    decode(file, Form::Straight, &mut output)?;
+    Ok(output)
+}
+
+/// An 8 × 8 gray progressive file with `scans` DC refinement scans, each
+/// one bit for its one block. O(scans).
+fn refinement_scans(scans: usize) -> Vec<u8> {
+    let mut file = vec![0xff, 0xd8];
+    let mut quant = vec![0];
+    quant.extend_from_slice(&[1; 64]);
+    push_segment(&mut file, 0xdb, &quant);
+    push_segment(&mut file, 0xc2, &frame_body(8, 8, &[(1, 0x11)]));
+    for _ in 0..scans {
+        push_segment(&mut file, 0xda, &[1, 1, 0x00, 0, 0, 0x10]);
+        // A 1 bit raises DC by 1, at 1/8 per sample.
+        file.push(0xff);
+        file.push(0x00);
+    }
+    file.extend_from_slice(&[0xff, 0xd9]);
+    file
+}
+
+/// An 8 × 8 baseline file with components of the given IDs, each one
+/// block, `markers` before the frame, quantization 8 throughout, and the
+/// entropy-coded `bits` (as text, padded with ones) of a DC code with 0 for
+/// size 0 and 10 for size 4 and an AC code with 0 for end of block.
+/// O(n).
+fn synthetic(ids: &[u8], markers: &[(u8, &[u8])], bits: &str) -> Vec<u8> {
+    let mut file = vec![0xff, 0xd8];
+    for &(marker, body) in markers {
+        push_segment(&mut file, marker, body);
+    }
+    let mut quant = vec![0];
+    quant.extend_from_slice(&[8; 64]);
+    push_segment(&mut file, 0xdb, &quant);
+    let components: Vec<(u8, u8)> = ids.iter().map(|&id| (id, 0x11)).collect();
+    push_segment(&mut file, 0xc0, &frame_body(8, 8, &components));
+    let mut dc = vec![0x00, 1, 1];
+    dc.extend_from_slice(&[0; 14]);
+    dc.extend_from_slice(&[0, 4]);
+    push_segment(&mut file, 0xc4, &dc);
+    let mut ac = vec![0x10, 1];
+    ac.extend_from_slice(&[0; 15]);
+    ac.push(0x00);
+    push_segment(&mut file, 0xc4, &ac);
+    let mut scan = vec![ids.len() as u8];
+    for &id in ids {
+        scan.extend_from_slice(&[id, 0x00]);
+    }
+    scan.extend_from_slice(&[0, 63, 0]);
+    push_segment(&mut file, 0xda, &scan);
+    let mut bits = bits.to_owned();
+    while bits.len() % 8 != 0 {
+        bits.push('1');
+    }
+    for byte in bits.as_bytes().chunks(8) {
+        let byte = u8::from_str_radix(std::str::from_utf8(byte).unwrap(), 2).unwrap();
+        file.push(byte);
+        if byte == 0xff {
+            file.push(0);
+        }
+    }
+    file
+}
+
+/// A block of DC 0, sample 128, and one of DC +15, sample 143.
+const GRAY: &str = "00";
+const LIGHT: &str = "1011110";
+
+#[test]
+fn builds_and_decodes_huffman_codes() {
+    // Two 2-bit codes (00 → 5, 01 → 6), one 3-bit (100 → 7), and one
+    // 12-bit code past the lookahead: 101 followed by nine zeros → 8.
+    let mut counts = [0u8; 16];
+    counts[1] = 2;
+    counts[2] = 1;
+    counts[11] = 1;
+    let table = Table::new(&counts, &[5, 6, 7, 8], false).unwrap();
+    // 00 01 100 101000000000 then 1s.
+    let data = [0b0001_1001, 0b0100_0000, 0b0000_1111, 0xff, 0x00];
+    let mut reader = BitReader::new(&data, 0);
+    let symbols: Vec<u8> = (0..4).map(|_| table.decode(&mut reader).unwrap()).collect();
+    assert_eq!(symbols, [5, 6, 7, 8]);
+    reader.check().unwrap();
+    // Counts that overflow a length or make an all-ones code, and DC
+    // symbols past 15, are rejected.
+    let mut overfull = [0u8; 16];
+    overfull[0] = 3;
+    assert!(Table::new(&overfull, &[1, 2, 3], false).is_err());
+    let mut all_ones = [0u8; 16];
+    all_ones[0] = 2;
+    assert!(Table::new(&all_ones, &[1, 2], false).is_err());
+    let mut one = [0u8; 16];
+    one[0] = 1;
+    assert!(Table::new(&one, &[16], true).is_err());
+    assert!(Table::new(&one, &[16], false).is_ok());
+}
+
+#[test]
+fn unstuffs_bytes_and_stops_at_markers() {
+    // 0xff 0x00 is a data byte 0xff; 0xff 0xd9 ends the data, after which
+    // reads see zeros and count as an overrun.
+    let data = [0xff, 0x00, 0x81, 0xff, 0xd9];
+    let mut reader = BitReader::new(&data, 0);
+    assert_eq!(reader.bits(8), 0xff);
+    assert_eq!(reader.signed(8), 0x81);
+    reader.check().unwrap();
+    assert_eq!(reader.bits(4), 0);
+    assert!(reader.check().is_err());
+    assert_eq!(reader.next_marker(), Some(0xd9));
+    // Stray bytes before a marker are skipped.
+    let mut reader = BitReader::new(&[1, 2, 0xff, 0x00, 3, 0xff, 0xff, 0xd0], 0);
+    assert_eq!(reader.next_marker(), Some(0xd0));
+}
+
+#[test]
+fn extends_signed_values() {
+    // T.81 F.2.2.1: size 3 codes −7 to −4 and 4 to 7.
+    let data = [0b0001_0011, 0b1000_0000, 0xff, 0xd9];
+    let mut reader = BitReader::new(&data, 0);
+    assert_eq!(reader.signed(3), -7);
+    assert_eq!(reader.signed(3), 4);
+    assert_eq!(reader.signed(3), 7);
+    assert_eq!(reader.signed(0), 0);
+}
+
+#[test]
+fn decodes_a_sequential_block() {
+    // DC: size 2 as code 0; AC: (0, 1) as 00, end of block as 01.
+    let mut dc_counts = [0u8; 16];
+    dc_counts[0] = 1;
+    let dc = Table::new(&dc_counts, &[2], true).unwrap();
+    let mut ac_counts = [0u8; 16];
+    ac_counts[1] = 2;
+    let ac = Table::new(&ac_counts, &[0x01, 0x00], false).unwrap();
+    // DC 0 then bits 10 (2), AC 00 then bit 0 (−1), EOB 01.
+    let data = [0b0100_0001, 0b0000_0000, 0xff, 0xd9];
+    let mut reader = BitReader::new(&data, 0);
+    let mut prediction = 5;
+    let mut block = [0; 64];
+    decode_block(&mut reader, &dc, &ac, &mut prediction, &mut block).unwrap();
+    assert_eq!(prediction, 7);
+    assert_eq!(block[0], 7);
+    assert_eq!(block[1], -1);
+    assert!(block[2..].iter().all(|&c| c == 0));
+}
+
+#[test]
+fn converts_color_as_libjpeg_turbo() {
+    // jdcolor.c's integer conversion: gray stays gray, full red.
+    assert_eq!(ycc_to_rgb(128, 128, 128), [128, 128, 128]);
+    assert_eq!(ycc_to_rgb(76, 85, 255), [254, 0, 0]);
+    assert_eq!(ycc_to_rgb(0, 0, 0), [0, 135, 0]);
+    // C·K / 255, rounded.
+    assert_eq!(scaled(255, 255), 255);
+    assert_eq!(scaled(128, 255), 128);
+    assert_eq!(scaled(128, 128), 64);
+    assert_eq!(scaled(1, 127), 0);
+    assert_eq!(scaled(1, 128), 1);
+}
+
+#[test]
+fn chooses_the_color_space_as_libjpeg_turbo() {
+    let frame = |ids: &[u8]| {
+        let components: Vec<(u8, u8)> = ids.iter().map(|&id| (id, 0x11)).collect();
+        parse_frame(0xc0, &frame_body(8, 8, &components)).unwrap()
+    };
+    let tables = |jfif: bool, adobe: Option<u8>| Tables {
+        quant: [None; 4],
+        dc: [None, None, None, None],
+        ac: [None, None, None, None],
+        restart_interval: 0,
+        jfif,
+        adobe_transform: adobe,
+    };
+    assert_eq!(
+        color_space(&frame(&[1]), &tables(false, Some(0))),
+        ColorSpace::Gray
+    );
+    assert_eq!(
+        color_space(&frame(&[1, 2, 3]), &tables(true, Some(0))),
+        ColorSpace::YCbCr
+    );
+    assert_eq!(
+        color_space(&frame(&[1, 2, 3]), &tables(false, Some(0))),
+        ColorSpace::Rgb
+    );
+    assert_eq!(
+        color_space(&frame(&[1, 2, 3]), &tables(false, Some(1))),
+        ColorSpace::YCbCr
+    );
+    assert_eq!(
+        color_space(&frame(b"RGB"), &tables(false, None)),
+        ColorSpace::Rgb
+    );
+    assert_eq!(
+        color_space(&frame(&[1, 2, 3]), &tables(false, None)),
+        ColorSpace::YCbCr
+    );
+    assert_eq!(
+        color_space(&frame(&[9, 8, 7]), &tables(false, None)),
+        ColorSpace::YCbCr
+    );
+    assert_eq!(
+        color_space(&frame(&[1, 2, 3, 4]), &tables(false, None)),
+        ColorSpace::Cmyk { inverted: false }
+    );
+    assert_eq!(
+        color_space(&frame(&[1, 2, 3, 4]), &tables(true, Some(0))),
+        ColorSpace::Cmyk { inverted: true }
+    );
+    assert_eq!(
+        color_space(&frame(&[1, 2, 3, 4]), &tables(false, Some(2))),
+        ColorSpace::Ycck
+    );
+    assert_eq!(
+        color_space(&frame(&[1, 2, 3, 4]), &tables(false, Some(7))),
+        ColorSpace::Ycck
+    );
+}
+
+#[test]
+fn limits_scans_and_progressive_memory() {
+    // Each refinement raises the DC coefficient's low bit, so the block is
+    // 128 + 1/8 → 128.
+    assert_eq!(
+        decoded(&refinement_scans(500)).unwrap()[..4],
+        [128, 128, 128, 255]
+    );
+    assert_eq!(decoded(&refinement_scans(501)), Err(Error::LimitExceeded));
+    // 4096 × 4096 at 4:2:0 takes 48 MiB of coefficients; at 4:4:4, 96 MiB.
+    let mut frame = parse_frame(
+        0xc2,
+        &frame_body(4096, 4096, &[(1, 0x22), (2, 0x11), (3, 0x11)]),
+    )
+    .unwrap();
+    assert!(allocate(&mut frame).is_ok());
+    let mut frame = parse_frame(
+        0xc2,
+        &frame_body(4096, 4096, &[(1, 0x11), (2, 0x11), (3, 0x11)]),
+    )
+    .unwrap();
+    assert_eq!(allocate(&mut frame), Err(Error::LimitExceeded));
+    // Sequential images of the same size decode without coefficients.
+    let mut frame = parse_frame(
+        0xc0,
+        &frame_body(4096, 4096, &[(1, 0x11), (2, 0x11), (3, 0x11)]),
+    )
+    .unwrap();
+    assert!(allocate(&mut frame).is_ok());
+}
+
+#[test]
+fn wraps_a_refined_coefficient_past_16_bits_as_libjpeg() {
+    // Found in review: an AC first scan stores −16384 << 1 = −32768, and a
+    // refinement bit then adds −1, which libjpeg truncates to 32767.
+    let mut file = vec![0xff, 0xd8];
+    let mut quant = vec![0];
+    quant.extend_from_slice(&[1; 64]);
+    push_segment(&mut file, 0xdb, &quant);
+    push_segment(&mut file, 0xc2, &frame_body(8, 8, &[(1, 0x11)]));
+    // AC table 0: (run 0, size 15) as 0, end of band as 10.
+    let mut table = vec![0x10, 1, 1];
+    table.extend_from_slice(&[0; 14]);
+    table.extend_from_slice(&[0x0f, 0x00]);
+    push_segment(&mut file, 0xc4, &table);
+    // Coefficient 1 at Al 1: code 0, then 16383, size 15's −16384.
+    push_segment(&mut file, 0xda, &[1, 1, 0x00, 1, 1, 0x01]);
+    file.extend_from_slice(&[0x3f, 0xff, 0x00]);
+    // Its refinement: end of band, then correction bit 1.
+    push_segment(&mut file, 0xda, &[1, 1, 0x00, 1, 1, 0x10]);
+    file.push(0b1011_1111);
+    file.extend_from_slice(&[0xff, 0xd9]);
+    assert!(decoded(&file).is_ok());
+}
+
+#[test]
+fn converts_cmyk_and_ycck_by_the_adobe_marker() {
+    // C, M, Y 128 and K 143.
+    let bits = [GRAY, GRAY, GRAY, LIGHT].concat();
+    let adobe = |transform: u8| [b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, transform];
+    let red = |markers: &[(u8, &[u8])]| {
+        let mut file = synthetic(&[1, 2, 3, 4], markers, &bits);
+        file.extend_from_slice(&[0xff, 0xd9]);
+        decoded(&file).unwrap()[0]
+    };
+    // Without an Adobe marker, not inverted: (255 − C)(255 − K) / 255.
+    assert_eq!(red(&[]), 56);
+    // Adobe's inverted CMYK: C·K / 255.
+    assert_eq!(red(&[(0xee, &adobe(0))]), 72);
+    // YCCK: C = 255 − R for R from YCC 128, 128, 128.
+    assert_eq!(red(&[(0xee, &adobe(2))]), 71);
+}
+
+#[test]
+fn reads_jfif_and_adobe_markers_as_libjpeg() {
+    // Y 128, Cb 128, Cr 143.
+    let bits = [GRAY, GRAY, LIGHT].concat();
+    let adobe: &[u8] = &[b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, 0];
+    let mut jfif = b"JFIF\0".to_vec();
+    jfif.extend_from_slice(&[1, 2, 0, 0, 1, 0, 1, 0, 0]);
+    let pixel = |markers: &[(u8, &[u8])]| {
+        let mut file = synthetic(&[1, 2, 3], markers, &bits);
+        file.extend_from_slice(&[0xff, 0xd9]);
+        decoded(&file).unwrap()[..3].to_vec()
+    };
+    // JFIF wins over Adobe's RGB transform; a JFIF marker under 14 bytes
+    // is no JFIF marker.
+    assert_eq!(pixel(&[(0xe0, &jfif), (0xee, adobe)]), [149, 117, 128]);
+    assert_eq!(pixel(&[(0xe0, b"JFIF\0"), (0xee, adobe)]), [128, 128, 143]);
+    // A DNL marker after the scan is skipped.
+    let mut file = synthetic(&[1, 2, 3], &[], &bits);
+    push_segment(&mut file, 0xdc, &[0, 8]);
+    file.extend_from_slice(&[0xff, 0xd9]);
+    assert_eq!(decoded(&file).unwrap()[..3], [149, 117, 128]);
+}
+
+#[test]
+fn rejects_unsupported_and_malformed_files() {
+    let with_frame = |marker: u8, body: &[u8]| {
+        let mut file = vec![0xff, 0xd8];
+        push_segment(&mut file, marker, body);
+        file
+    };
+    let gray = frame_body(8, 8, &[(1, 0x11)]);
+    assert_eq!(
+        size(&with_frame(0xc0, &gray)),
+        Ok(Size {
+            width: 8,
+            height: 8
+        })
+    );
+    assert_eq!(
+        size(&with_frame(0xc9, &gray)),
+        Err(Error::Unsupported("arithmetic coding"))
+    );
+    assert_eq!(
+        size(&with_frame(0xc3, &gray)),
+        Err(Error::Unsupported("lossless JPEG"))
+    );
+    let mut twelve = gray.clone();
+    twelve[0] = 12;
+    assert_eq!(
+        size(&with_frame(0xc1, &twelve)),
+        Err(Error::Unsupported("precision other than 8 bits"))
+    );
+    assert_eq!(
+        size(&with_frame(0xc0, &frame_body(4097, 8, &[(1, 0x11)]))),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(
+        size(&with_frame(
+            0xc0,
+            &frame_body(8, 8, &[(1, 0x11), (2, 0x11)])
+        )),
+        Err(Error::Unsupported("component count other than 1, 3, or 4"))
+    );
+    assert_eq!(
+        size(&with_frame(
+            0xc0,
+            &frame_body(8, 8, &[(1, 0x31), (2, 0x21), (3, 0x11)])
+        )),
+        Err(Error::Unsupported("fractional sampling ratio"))
+    );
+    assert_eq!(
+        size(&[0x89, b'P', b'N', b'G']),
+        Err(Error::Corrupt("not a JPEG file"))
+    );
+    // A scan cut short of its last block, and a file cut off after it.
+    let mut cut = refinement_scans(1);
+    cut.truncate(cut.len() - 4);
+    assert_eq!(
+        decoded(&cut),
+        Err(Error::Corrupt("entropy-coded data ends early"))
+    );
+    let mut cut = refinement_scans(1);
+    cut.truncate(cut.len() - 2);
+    assert_eq!(decoded(&cut), Err(Error::Corrupt("no end-of-image marker")));
+}

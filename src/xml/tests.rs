@@ -1,0 +1,259 @@
+use super::{Attribute, Element, Error, MAX_DEPTH, Node, parse};
+
+fn element(name: &str, attributes: &[(&str, &str)], children: Vec<Node>) -> Element {
+    Element {
+        name: name.to_owned(),
+        attributes: attributes
+            .iter()
+            .map(|&(name, value)| Attribute {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            })
+            .collect(),
+        children,
+    }
+}
+
+fn text(text: &str) -> Node {
+    Node::Text(text.to_owned())
+}
+
+fn reason(input: &str) -> &'static str {
+    parse(input).expect_err("the input is malformed").reason
+}
+
+#[test]
+fn reads_a_wayland_protocol_tree() {
+    let input = r#"<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="wayland">
+  <!-- A comment. -->
+  <copyright>Copyright &#169; 2008 Kristian H&#xF8;gsberg</copyright>
+  <interface name="wl_display" version="1">
+    <request name="sync"><arg name="callback" type="new_id" interface="wl_callback"/></request>
+  </interface>
+</protocol>
+"#;
+    let arg = element(
+        "arg",
+        &[
+            ("name", "callback"),
+            ("type", "new_id"),
+            ("interface", "wl_callback"),
+        ],
+        vec![],
+    );
+    let request = element("request", &[("name", "sync")], vec![Node::Element(arg)]);
+    let interface = element(
+        "interface",
+        &[("name", "wl_display"), ("version", "1")],
+        vec![text("\n    "), Node::Element(request), text("\n  ")],
+    );
+    let copyright = element(
+        "copyright",
+        &[],
+        vec![text("Copyright © 2008 Kristian Høgsberg")],
+    );
+    let expected = element(
+        "protocol",
+        &[("name", "wayland")],
+        // The whitespace around the comment merges into one text node.
+        vec![
+            text("\n  \n  "),
+            Node::Element(copyright),
+            text("\n  "),
+            Node::Element(interface),
+            text("\n"),
+        ],
+    );
+    assert_eq!(parse(input), Ok(expected));
+}
+
+#[test]
+fn finds_attributes_and_child_elements() {
+    let root = parse(r#"<a x="1" y="2">t<b/>u<c/></a>"#).unwrap();
+    assert_eq!(root.attribute("y"), Some("2"));
+    assert_eq!(root.attribute("z"), None);
+    let names: Vec<&str> = root.elements().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["b", "c"]);
+}
+
+#[test]
+fn expands_predefined_entities_and_character_references() {
+    let root =
+        parse(r#"<a v="&lt;&gt;&amp;&apos;&quot;&#65;&#x42;">&lt;&#x1F600;&amp;amp;</a>"#).unwrap();
+    assert_eq!(root.attribute("v"), Some("<>&'\"AB"));
+    assert_eq!(root.children, [text("<😀&amp;")]);
+}
+
+#[test]
+fn normalizes_line_ends_and_attribute_whitespace() {
+    let root = parse("<a v=\"1\t2\r\n3&#9;4\">x\r\ny\rz</a>").unwrap();
+    assert_eq!(root.attribute("v"), Some("1 2 3\t4"));
+    assert_eq!(root.children, [text("x\ny\nz")]);
+}
+
+#[test]
+fn keeps_cdata_literal_and_skips_instructions() {
+    let root = parse("\u{feff}<a><![CDATA[<b>&amp;]]><?pi data?>!</a>").unwrap();
+    assert_eq!(root.children, [text("<b>&amp;!")]);
+}
+
+#[test]
+fn accepts_single_quotes_and_space_around_equals() {
+    let root = parse("<a v = 'say \"hi\"' ></a >").unwrap();
+    assert_eq!(root.attribute("v"), Some("say \"hi\""));
+}
+
+#[test]
+fn expands_internal_subset_entities() {
+    let input = r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [
+  <!ENTITY ns_svg "http://www.w3.org/2000/svg">
+  <!ENTITY ns_both "&ns_svg; &#38;#38;">
+  <!ELEMENT svg ANY>
+  <!ATTLIST svg note CDATA "a > b">
+  <!-- comment -->
+]>
+<svg xmlns="&ns_svg;">&ns_both;</svg>"#;
+    let root = parse(input).unwrap();
+    assert_eq!(root.attribute("xmlns"), Some("http://www.w3.org/2000/svg"));
+    // `&#38;#38;` becomes `&#38;` in the replacement text, then `&` where it
+    // is used, as XML 1.0's appendix D shows.
+    assert_eq!(root.children, [text("http://www.w3.org/2000/svg &")]);
+}
+
+#[test]
+fn keeps_the_first_declaration_of_an_entity() {
+    let root = parse(r#"<!DOCTYPE a [<!ENTITY e "1"><!ENTITY e "2">]><a>&e;</a>"#).unwrap();
+    assert_eq!(root.children, [text("1")]);
+}
+
+#[test]
+fn ignores_entity_declarations_after_a_parameter_entity_reference() {
+    let input = r#"<!DOCTYPE a [<!ENTITY % p "x"> %p; <!ENTITY e "1">]><a>&e;</a>"#;
+    assert_eq!(reason(input), "undeclared entity");
+}
+
+#[test]
+fn limits_entity_nesting_to_eight() {
+    let declarations: String = (1..=9)
+        .map(|i| format!("<!ENTITY e{i} \"&e{};\">", i + 1))
+        .collect();
+    let input = |reference: usize| {
+        format!("<!DOCTYPE a [{declarations}<!ENTITY e10 \"x\">]><a>&e{reference};</a>")
+    };
+    // e3 nests through e10: eight expansions.
+    assert_eq!(parse(&input(3)).unwrap().children, [text("x")]);
+    // e2 needs nine.
+    assert_eq!(reason(&input(2)), "entity references nested too deeply");
+}
+
+#[test]
+fn rejects_recursive_entities() {
+    assert_eq!(
+        reason(r#"<!DOCTYPE a [<!ENTITY e "&e;">]><a>&e;</a>"#),
+        "entity references nested too deeply"
+    );
+}
+
+#[test]
+fn limits_entity_expansion_to_the_input_size() {
+    let input = r#"<!DOCTYPE a [
+<!ENTITY a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
+<!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+]><a>&c;</a>"#;
+    assert_eq!(reason(input), "entity expansion larger than the input");
+    // The same entities used within the budget expand.
+    let small = input.replace("<a>&c;</a>", "<a>&a;&a;</a>");
+    assert_eq!(parse(&small).unwrap().children, [text(&"a".repeat(100))]);
+}
+
+#[test]
+fn never_fetches_external_entities() {
+    let input = r#"<!DOCTYPE a [<!ENTITY x SYSTEM "file:///etc/passwd">]><a>&x;</a>"#;
+    assert_eq!(reason(input), "reference to an external entity");
+}
+
+#[test]
+fn rejects_markup_in_entity_replacement_text() {
+    assert_eq!(
+        reason(r#"<!DOCTYPE a [<!ENTITY e "<b/>">]><a>&e;</a>"#),
+        "markup in entity replacement text"
+    );
+    assert_eq!(
+        reason(r#"<!DOCTYPE a [<!ENTITY e "&#60;b/>">]><a>&e;</a>"#),
+        "markup in entity replacement text"
+    );
+}
+
+#[test]
+fn rejects_malformed_documents() {
+    assert_eq!(reason(""), "expected the root element");
+    assert_eq!(reason("text"), "expected the root element");
+    assert_eq!(reason("<a>"), "unterminated element");
+    assert_eq!(reason("<a></b>"), "mismatched end tag");
+    assert_eq!(reason("<a/><b/>"), "content after the root element");
+    assert_eq!(reason("<a/>text"), "content after the root element");
+    assert_eq!(reason(r#"<a x="1" x="2"/>"#), "duplicate attribute");
+    assert_eq!(
+        reason(r#"<a x="1"y="2"/>"#),
+        "expected whitespace before an attribute"
+    );
+    assert_eq!(reason(r#"<a x="<"/>"#), "'<' in an attribute value");
+    assert_eq!(reason(r#"<a x="1/>"#), "unterminated quoted value");
+    assert_eq!(reason("<a>&#0;</a>"), "invalid character reference");
+    assert_eq!(reason("<a>&#xD800;</a>"), "invalid character reference");
+    assert_eq!(reason("<a>&#x;</a>"), "invalid character reference");
+    assert_eq!(reason("<a>&nope;</a>"), "undeclared entity");
+    assert_eq!(reason("<a>& b;</a>"), "invalid reference");
+    assert_eq!(reason("<a>&amp</a>"), "unterminated reference");
+    assert_eq!(reason("<a><!-- x</a>"), "unterminated comment");
+    assert_eq!(
+        reason("<a><!ELEMENT a ANY></a>"),
+        "declaration inside an element"
+    );
+    assert_eq!(
+        reason(r#"<!DOCTYPE a [<!ENTITY e "%p;">]><a/>"#),
+        "parameter entity reference in an entity value"
+    );
+}
+
+#[test]
+fn reports_the_offset_of_an_error() {
+    assert_eq!(
+        parse("<a>\n</b>"),
+        Err(Error {
+            offset: 6,
+            reason: "mismatched end tag"
+        })
+    );
+    let input = r#"<!DOCTYPE a [<!ENTITY e "&f;">]><a>&e;</a>"#;
+    assert_eq!(
+        parse(input),
+        Err(Error {
+            offset: input.find("&e;").unwrap(),
+            reason: "undeclared entity"
+        })
+    );
+}
+
+#[test]
+fn limits_element_nesting() {
+    let nested = |depth: usize| format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+    let mut element = &parse(&nested(MAX_DEPTH)).unwrap();
+    let mut levels = 1;
+    while let Some(child) = element.elements().next() {
+        element = child;
+        levels += 1;
+    }
+    assert_eq!(levels, MAX_DEPTH);
+    assert_eq!(reason(&nested(MAX_DEPTH + 1)), "elements nested too deeply");
+    assert_eq!(
+        reason(&format!(
+            "{}<a/>{}",
+            "<a>".repeat(MAX_DEPTH),
+            "</a>".repeat(MAX_DEPTH)
+        )),
+        "elements nested too deeply"
+    );
+}

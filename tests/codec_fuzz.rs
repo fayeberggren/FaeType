@@ -1,0 +1,334 @@
+//! Seeded mutation fuzzing of every decoder of `src/compress/` and
+//! `src/image/` over the corpora `tools/fetch-data.sh` writes into
+//! `target/data/`: zlib and gzip streams, Brotli streams, PngSuite, and
+//! the JPEG test images. Each of a fixed number of iterations per decoder
+//! mutates one corpus file with a generator seeded by the iteration, half
+//! the PNG ones then repairing the chunk CRCs the mutations break, and
+//! checks that the decoder returns without panicking, produces no more
+//! than its limits allow, and, for the streaming decoders, gives the same
+//! result decoding the input whole and in pieces. A failure prints the
+//! decoder and iteration, which reproduce its input. A corpus that is
+//! absent prints "not run".
+
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use faetype::compress::{Brotli, Error, Inflate, Limits, Progress, crc32};
+use faetype::image::{self, Form, Size, jpeg, png};
+
+/// Mutated inputs per decoder.
+const ITERATIONS: u64 = 3000;
+
+/// The output any one stream may produce here.
+const LIMITS: Limits = Limits {
+    output: 1 << 20,
+    window: usize::MAX,
+};
+
+/// Corpus files larger than this are left out, to keep iterations quick.
+const MAX_SEED: u64 = 32 << 10;
+
+/// A xorshift generator.
+struct Random(u64);
+
+impl Random {
+    fn new(seed: u64) -> Self {
+        Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    /// O(1).
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A value below `bound`, at least 1. O(1).
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound.max(1) as u64) as usize
+    }
+}
+
+/// Applies one to four mutations: a flipped bit, a byte set to a boundary
+/// or random value, an inserted or deleted byte, a truncation, or a copied
+/// span. O(n).
+fn mutate(input: &[u8], random: &mut Random) -> Vec<u8> {
+    let mut data = input.to_vec();
+    for _ in 0..1 + random.below(4) {
+        if data.is_empty() {
+            data.push(random.next() as u8);
+            continue;
+        }
+        let at = random.below(data.len());
+        match random.below(6) {
+            0 => data[at] ^= 1 << random.below(8),
+            1 => data[at] = [0, 0xff, 0x7f, 0x80, 1, random.next() as u8][random.below(6)],
+            2 => data.insert(at, random.next() as u8),
+            3 => {
+                data.remove(at);
+            }
+            4 => data.truncate(at),
+            _ => {
+                let length = 1 + random.below(16.min(data.len() - at));
+                let span = data[at..at + length].to_vec();
+                let to = random.below(data.len());
+                data.splice(to..to, span);
+            }
+        }
+    }
+    data
+}
+
+/// A streaming decoder's outcome: output produced and whether it ended,
+/// or the error.
+type Outcome = Result<(Vec<u8>, bool), Error>;
+
+/// Decodes `input` fed in pieces chosen by `random`, or whole without one.
+/// O(input + output + calls).
+fn stream(
+    mut decompress: impl FnMut(&[u8], &mut [u8]) -> Result<Progress, Error>,
+    input: &[u8],
+    mut random: Option<&mut Random>,
+) -> Outcome {
+    let mut output = Vec::new();
+    let mut at = 0;
+    loop {
+        let (step, room) = match random.as_deref_mut() {
+            Some(random) => (1 + random.below(64), 1 + random.below(4096)),
+            None => (input.len(), 1 << 21),
+        };
+        let end = input.len().min(at + step);
+        let mut buffer = vec![0; room];
+        let progress = decompress(&input[at..end], &mut buffer)?;
+        output.extend_from_slice(&buffer[..progress.produced]);
+        at += progress.consumed;
+        if output.len() as u64 > LIMITS.output {
+            panic!("{} bytes past the output limit", output.len());
+        }
+        if progress.done || (progress.consumed == 0 && progress.produced == 0 && at == input.len())
+        {
+            return Ok((output, progress.done));
+        }
+        if progress.consumed == 0 && progress.produced == 0 {
+            panic!("no progress with input and output left");
+        }
+    }
+}
+
+/// The corpus files under `dirs` that `keep` accepts, up to `MAX_SEED`
+/// bytes each, sorted. O(f log f) for f files.
+fn corpus(data: &Path, dirs: &[&str], keep: impl Fn(&Path) -> bool) -> Option<Vec<Vec<u8>>> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut pending: Vec<PathBuf> = dirs.iter().map(|dir| data.join(dir)).collect();
+    if pending.iter().any(|dir| !dir.is_dir()) {
+        return None;
+    }
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if keep(&path) && path.metadata().unwrap().len() <= MAX_SEED {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    Some(paths.iter().map(|path| fs::read(path).unwrap()).collect())
+}
+
+/// The concatenated `IDAT` data of a PNG file. O(n).
+fn image_data(png: &[u8]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut at = 8;
+    while at + 8 <= png.len() {
+        let length = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        if &png[at + 4..at + 8] == b"IDAT" && at + 8 + length <= png.len() {
+            data.extend_from_slice(&png[at + 8..at + 8 + length]);
+        }
+        at += 12 + length;
+    }
+    data
+}
+
+/// Rewrites the CRC of every whole chunk after a PNG's signature, so
+/// mutations inside chunks reach the decoder past its CRC checks. O(n).
+fn fix_crcs(png: &mut [u8]) {
+    let mut at = 8;
+    while at + 12 <= png.len() {
+        let length = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        let end = at + 8 + length;
+        if end + 4 > png.len() {
+            break;
+        }
+        let crc = crc32(crc32(0, &png[at + 4..at + 8]), &png[at + 8..end]);
+        png[end..end + 4].copy_from_slice(&crc.to_be_bytes());
+        at = end + 4;
+    }
+}
+
+/// Runs `check` on `ITERATIONS` mutations of the seeds, catching panics.
+/// Returns the failures. O(iterations × input).
+fn fuzz(name: &str, seeds: &[Vec<u8>], check: impl Fn(&[u8], &mut Random)) -> Vec<String> {
+    let mut failures = Vec::new();
+    for iteration in 0..ITERATIONS {
+        let mut random = Random::new(iteration);
+        let seed = &seeds[random.below(seeds.len())];
+        let input = mutate(seed, &mut random);
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| check(&input, &mut random))) {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            failures.push(format!("{name} iteration {iteration}: {message}"));
+        }
+    }
+    failures
+}
+
+/// A streaming decoder's `decompress`.
+type Decompress = Box<dyn FnMut(&[u8], &mut [u8]) -> Result<Progress, Error>>;
+
+/// A streaming decoder must decode alike whole and in pieces. O(input +
+/// output + calls).
+fn check_stream(input: &[u8], random: &mut Random, new: impl Fn() -> Decompress) {
+    let whole = stream(new(), input, None);
+    let pieces = stream(new(), input, Some(random));
+    match (&whole, &pieces) {
+        (Ok(a), Ok(b)) if a == b => {}
+        (Err(_), Err(_)) => {}
+        _ => panic!(
+            "whole and pieces differ: {:?} and {:?}",
+            whole.as_ref().map(|(output, done)| (output.len(), done)),
+            pieces.as_ref().map(|(output, done)| (output.len(), done))
+        ),
+    }
+}
+
+/// An image decoder's result.
+type Decoded = Result<Size, image::Error>;
+
+/// An image decoder must report a size within the limits and decode into a
+/// buffer of that size. O(input + pixels).
+fn check_image(
+    input: &[u8],
+    size: fn(&[u8]) -> Decoded,
+    decode: fn(&[u8], Form, &mut [u8]) -> Decoded,
+) {
+    if let Ok(found) = size(input) {
+        assert!(found.width <= 4096 && found.height <= 4096, "{found:?}");
+        let mut output = vec![0; found.bytes()];
+        if let Ok(decoded) = decode(input, Form::Texture, &mut output) {
+            assert_eq!(decoded, found);
+        }
+    }
+}
+
+/// Fuzzes every decoder. O(iterations × input) per decoder.
+fn main() -> ExitCode {
+    // Panics are caught and reported with their iteration.
+    std::panic::set_hook(Box::new(|_| {}));
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data");
+    let mut failures = Vec::new();
+    let mut not_run = Vec::new();
+    let mut runs = 0;
+
+    let gzip = corpus(&data, &["gzip"], |path| {
+        path.to_str()
+            .is_some_and(|p| p.ends_with(".1.gz") || p.ends_with(".9.gz"))
+    });
+    match gzip {
+        Some(seeds) if !seeds.is_empty() => {
+            failures.extend(fuzz("gzip", &seeds, |input, random| {
+                check_stream(input, random, || {
+                    let mut decoder = Inflate::gzip(LIMITS);
+                    Box::new(move |i, o| decoder.decompress(i, o))
+                })
+            }));
+            runs += 1;
+        }
+        _ => not_run.push("target/data/gzip"),
+    }
+    let pngs = corpus(&data, &["pngsuite"], |path| {
+        path.extension().is_some_and(|e| e == "png")
+    });
+    match pngs {
+        Some(seeds) => {
+            let streams: Vec<Vec<u8>> = seeds
+                .iter()
+                .map(|png| image_data(png))
+                .filter(|s| !s.is_empty())
+                .collect();
+            failures.extend(fuzz("zlib", &streams, |input, random| {
+                check_stream(input, random, || {
+                    let mut decoder = Inflate::zlib(LIMITS);
+                    Box::new(move |i, o| decoder.decompress(i, o))
+                })
+            }));
+            // Half the iterations repair the CRCs their mutations break.
+            failures.extend(fuzz("png", &seeds, |input, random| {
+                let mut input = input.to_vec();
+                if random.next() % 2 == 0 {
+                    fix_crcs(&mut input);
+                }
+                check_image(&input, png::size, png::decode)
+            }));
+            runs += 2;
+        }
+        None => not_run.push("target/data/pngsuite"),
+    }
+    let brotli = corpus(&data, &["brotli/tests/testdata"], |path| {
+        path.to_str().is_some_and(|p| p.contains(".compressed"))
+    });
+    match brotli {
+        Some(seeds) => {
+            failures.extend(fuzz("brotli", &seeds, |input, random| {
+                check_stream(input, random, || {
+                    let mut decoder = Brotli::new(LIMITS);
+                    Box::new(move |i, o| decoder.decompress(i, o))
+                })
+            }));
+            runs += 1;
+        }
+        None => not_run.push("target/data/brotli"),
+    }
+    let jpegs = corpus(
+        &data,
+        &[
+            "libjpeg-turbo/testimages",
+            "jpeg-decoder/tests/reftest/images",
+        ],
+        |path| path.extension().is_some_and(|e| e == "jpg"),
+    );
+    match jpegs {
+        Some(seeds) => {
+            failures.extend(fuzz("jpeg", &seeds, |input, _| {
+                check_image(input, jpeg::size, jpeg::decode)
+            }));
+            runs += 1;
+        }
+        None => not_run.push("target/data/libjpeg-turbo or jpeg-decoder"),
+    }
+
+    for input in &not_run {
+        println!("codec_fuzz: not run: {input} is absent; tools/fetch-data.sh fetches it");
+    }
+    for failure in &failures {
+        println!("codec_fuzz: FAILED {failure}");
+    }
+    println!(
+        "codec_fuzz: {} decoders, {} iterations each, {} failed",
+        runs,
+        ITERATIONS,
+        failures.len()
+    );
+    if failures.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

@@ -1,0 +1,1020 @@
+//! Faces and their instances (`docs/design.md`, API and Failure
+//! modes).
+//!
+//! A [`Face`] owns a font's bytes, or borrows static ones, resolves its
+//! table directory once, and checks its required tables when it opens: a
+//! malformed `head`, `hhea`, `hmtx`, `maxp`, or outline table rejects the
+//! face, while a malformed optional table (`OS/2`, `post`, `vhea`, `vmtx`,
+//! `VORG`, `cmap`, and the variation tables) is ignored for it. A
+//! [`FaceInstance`] is the face at normalized variation coordinates, with
+//! the region scalars of its item variation stores computed once: its
+//! metrics, its character coverage through `cmap`, its outlines, and the
+//! flattened 24.8 lines the atlas fills from, which decide whether the
+//! entry is supersampled ([overlap test](super::overlap)).
+
+use std::borrow::Cow;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use super::container::{self, Format};
+use super::flatten::{self, Polygons};
+use super::outline::{
+    Command, Hints, IDENTITY, Info, Kind, Pen, Setting, Transform, cff, glyf, variation,
+};
+use super::overlap;
+use super::raster::{Line, Raster, SUPERSAMPLE, UNIT};
+use super::shape::accel::Layout;
+use super::tables::cff::Cff;
+use super::tables::cmap::{self, Choice, Variant};
+use super::tables::glyf::Loca;
+use super::tables::gvar::Gvar;
+use super::tables::metrics::{self, Head, Header, Metrics, Os2, Post, Vorg};
+use super::tables::name;
+use super::tables::var::{self, Avar, Axis, Fvar, Mvar, NamedInstance, Stat, Store};
+use super::tables::{Directory, Error, Font, Result, Tag, round};
+
+/// How a face's glyphs are stored.
+#[derive(Clone, Debug, PartialEq)]
+enum Outlines {
+    Glyf {
+        long_loca: bool,
+    },
+    Cff(Cff),
+    Cff2(Cff),
+    /// None: a bitmap-only face, whose glyphs draw nothing here.
+    None,
+}
+
+/// A parsed font face.
+pub struct Face {
+    data: Cow<'static, [u8]>,
+    directory: Directory,
+    /// Unique among the faces of the process, for atlas keys.
+    id: u64,
+    /// A bundled face, whose overlap flags cannot be trusted.
+    bundled: bool,
+    pub head: Head,
+    pub glyph_count: u16,
+    pub hhea: Header,
+    pub vhea: Option<Header>,
+    pub os2: Option<Os2>,
+    pub post: Option<Post>,
+    pub fvar: Fvar,
+    cmap: Choice,
+    outlines: Outlines,
+    tables: Ranges,
+    /// Whether an outline failure has been logged.
+    logged: AtomicBool,
+    /// What shaping prepares for the face, on its first run.
+    layout: OnceLock<Layout>,
+}
+
+/// Where the tables outlines and metrics read lie in the face's bytes.
+#[derive(Clone, Debug, Default)]
+struct Ranges {
+    cmap: Option<Range<usize>>,
+    glyf: Option<Range<usize>>,
+    loca: Option<Range<usize>>,
+    hmtx: Range<usize>,
+    vmtx: Option<Range<usize>>,
+    vorg: Option<Range<usize>>,
+    cff: Option<Range<usize>>,
+    gvar: Option<Range<usize>>,
+    avar: Option<Range<usize>>,
+    hvar: Option<Range<usize>>,
+    vvar: Option<Range<usize>>,
+    mvar: Option<Range<usize>>,
+    stat: Option<Range<usize>>,
+    name: Option<Range<usize>>,
+    gasp: Option<Range<usize>>,
+}
+
+impl fmt::Debug for Face {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Face")
+            .field("id", &self.id)
+            .field("glyph_count", &self.glyph_count)
+            .field("units_per_em", &self.head.units_per_em)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Tags of the tables a face reads.
+mod tag {
+    use super::Tag;
+    pub const HEAD: Tag = Tag::new(b"head");
+    pub const HHEA: Tag = Tag::new(b"hhea");
+    pub const HMTX: Tag = Tag::new(b"hmtx");
+    pub const MAXP: Tag = Tag::new(b"maxp");
+    pub const OS2: Tag = Tag::new(b"OS/2");
+    pub const POST: Tag = Tag::new(b"post");
+    pub const VHEA: Tag = Tag::new(b"vhea");
+    pub const VMTX: Tag = Tag::new(b"vmtx");
+    pub const VORG: Tag = Tag::new(b"VORG");
+    pub const CMAP: Tag = Tag::new(b"cmap");
+    pub const GLYF: Tag = Tag::new(b"glyf");
+    pub const LOCA: Tag = Tag::new(b"loca");
+    pub const CFF: Tag = Tag::new(b"CFF ");
+    pub const CFF2: Tag = Tag::new(b"CFF2");
+    pub const FVAR: Tag = Tag::new(b"fvar");
+    pub const AVAR: Tag = Tag::new(b"avar");
+    pub const GVAR: Tag = Tag::new(b"gvar");
+    pub const HVAR: Tag = Tag::new(b"HVAR");
+    pub const VVAR: Tag = Tag::new(b"VVAR");
+    pub const MVAR: Tag = Tag::new(b"MVAR");
+    pub const STAT: Tag = Tag::new(b"STAT");
+    pub const NAME: Tag = Tag::new(b"name");
+    pub const GASP: Tag = Tag::new(b"gasp");
+}
+
+impl Face {
+    /// Face `index` of the font file `data`: an sfnt, a collection, WOFF,
+    /// or WOFF2. O(t log t + d) for t tables and d bytes decoded, plus the
+    /// CFF DICTs and `fvar` read.
+    pub fn parse(data: Cow<'static, [u8]>, index: u32) -> Result<Face> {
+        let (data, offset) = match container::format(&data)? {
+            Format::Woff | Format::Woff2 => (
+                Cow::Owned(container::open(&data, index)?.data.into_owned()),
+                0,
+            ),
+            Format::Sfnt | Format::Collection => {
+                let offset = container::open(&data, index)?.offset;
+                (data, offset)
+            }
+        };
+        let directory = Directory::parse(&data, offset)?;
+        let mut face = Face::check(data, directory)?;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        face.id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Ok(face)
+    }
+
+    /// A bundled face: face 0 of static bytes, whose glyphs always take
+    /// the overlap test. O(as for [`Face::parse`]).
+    pub fn bundled(data: &'static [u8]) -> Result<Face> {
+        let mut face = Face::parse(Cow::Borrowed(data), 0)?;
+        face.bundled = true;
+        Ok(face)
+    }
+
+    /// Reads and checks the tables. O(t + c) for t tables and c CFF DICT
+    /// bytes.
+    fn check(data: Cow<'static, [u8]>, directory: Directory) -> Result<Face> {
+        let range = |tag: Tag| {
+            directory.find(tag).map(|record| {
+                let start = record.offset as usize;
+                start..start + record.length as usize
+            })
+        };
+        let required = |tag: Tag| range(tag).ok_or(Error::Malformed("a required table is missing"));
+        let font = Font::new(&data, &directory);
+        let get = |tag: Tag| font.table(tag);
+        let head = Head::parse(&data[required(tag::HEAD)?])?;
+        let glyph_count = metrics::glyph_count(&data[required(tag::MAXP)?])?;
+        let hhea = Header::parse(&data[required(tag::HHEA)?])?;
+        let hmtx = required(tag::HMTX)?;
+        Metrics::new(&data[hmtx.clone()], hhea.metrics)?;
+        let optional = |tag: Tag, check: &dyn Fn(&[u8]) -> bool| {
+            range(tag).filter(|r| check(&data[r.clone()]))
+        };
+        let vhea = get(tag::VHEA).and_then(|table| Header::parse(table).ok());
+        let vmtx = match vhea {
+            Some(vhea) => optional(tag::VMTX, &|t| Metrics::new(t, vhea.metrics).is_ok()),
+            None => None,
+        };
+        let os2 = get(tag::OS2).and_then(|table| Os2::parse(table).ok());
+        let post = get(tag::POST).and_then(|table| Post::parse(table).ok());
+        let cmap_range = range(tag::CMAP);
+        let cmap = cmap_range
+            .clone()
+            .and_then(|r| cmap::choose(&data[r]).ok())
+            .unwrap_or_default();
+        let fvar = get(tag::FVAR)
+            .and_then(|table| Fvar::parse(table).ok())
+            .unwrap_or_default();
+        let axes = fvar.axes.len();
+        let mut tables = Ranges {
+            cmap: cmap_range,
+            hmtx,
+            vmtx,
+            vorg: optional(tag::VORG, &|t| Vorg::new(t).is_ok()),
+            name: range(tag::NAME),
+            gasp: range(tag::GASP),
+            stat: optional(tag::STAT, &|t| Stat::parse(t).is_ok()),
+            ..Ranges::default()
+        };
+        if axes > 0 {
+            tables.avar = optional(tag::AVAR, &|t| Avar::new(t, axes).is_ok());
+            tables.gvar = optional(tag::GVAR, &|t| Gvar::new(t, axes).is_ok());
+            tables.hvar = optional(tag::HVAR, &|t| var::Metrics::new(t).is_ok());
+            tables.vvar = optional(tag::VVAR, &|t| var::Metrics::new(t).is_ok());
+            tables.mvar = optional(tag::MVAR, &|t| Mvar::new(t).is_ok());
+        }
+        let outlines = if let (Some(glyf), Some(loca)) = (range(tag::GLYF), range(tag::LOCA)) {
+            Loca::new(&data[loca.clone()], head.long_loca, glyph_count)?;
+            tables.glyf = Some(glyf);
+            tables.loca = Some(loca);
+            Outlines::Glyf {
+                long_loca: head.long_loca,
+            }
+        } else if let Some(cff) = range(tag::CFF2) {
+            let parsed = Cff::parse(&data[cff.clone()], true)?;
+            tables.cff = Some(cff);
+            Outlines::Cff2(parsed)
+        } else if let Some(cff) = range(tag::CFF) {
+            let parsed = Cff::parse(&data[cff.clone()], false)?;
+            tables.cff = Some(cff);
+            Outlines::Cff(parsed)
+        } else {
+            Outlines::None
+        };
+        Ok(Face {
+            data,
+            directory,
+            id: 0,
+            bundled: false,
+            head,
+            glyph_count,
+            hhea,
+            vhea,
+            os2,
+            post,
+            fvar,
+            cmap,
+            outlines,
+            tables,
+            logged: AtomicBool::new(false),
+            layout: OnceLock::new(),
+        })
+    }
+
+    /// The face's tables, for the parts that read the layout and color
+    /// tables.
+    pub fn font(&self) -> Font<'_> {
+        Font::new(&self.data, &self.directory)
+    }
+
+    pub fn units_per_em(&self) -> u16 {
+        self.head.units_per_em
+    }
+
+    /// What shaping keeps for the face: its layout tables' lookups and
+    /// plans, prepared on the first call. O(lookups + coverage entries)
+    /// once.
+    pub fn layout(&self) -> &Layout {
+        self.layout.get_or_init(|| Layout::new(&self.font()))
+    }
+
+    pub fn axes(&self) -> &[Axis] {
+        &self.fvar.axes
+    }
+
+    pub fn named_instances(&self) -> &[NamedInstance] {
+        &self.fvar.instances
+    }
+
+    fn bytes(&self, range: &Option<Range<usize>>) -> Option<&[u8]> {
+        range.clone().map(|range| &self.data[range])
+    }
+
+    /// The glyph of `c`, `None` when the face does not cover it. O(log s)
+    /// for s `cmap` segments.
+    pub fn glyph(&self, c: char) -> Option<u16> {
+        let table = self.bytes(&self.tables.cmap)?;
+        cmap::glyph(table, &self.cmap, u32::from(c)).filter(|&glyph| glyph < self.glyph_count)
+    }
+
+    /// The glyph `cmap` maps `c` to, also when it lies past `maxp`'s
+    /// count, as shaping maps characters, like HarfBuzz; such a glyph
+    /// draws `.notdef`. O(log s).
+    pub fn cmap_glyph(&self, c: char) -> Option<u16> {
+        let table = self.bytes(&self.tables.cmap)?;
+        cmap::glyph(table, &self.cmap, u32::from(c))
+    }
+
+    /// What `cmap` format 14 maps `c` followed by `selector` to. O(log v +
+    /// log m).
+    pub fn variant(&self, c: char, selector: char) -> Variant {
+        match self.bytes(&self.tables.cmap) {
+            Some(table) => cmap::variant(table, &self.cmap, u32::from(c), u32::from(selector)),
+            None => Variant::NotFound,
+        }
+    }
+
+    /// The string of name ID `id`. O(r + l).
+    pub fn name(&self, id: u16) -> Option<String> {
+        name::name(self.bytes(&self.tables.name)?, id)
+            .ok()
+            .flatten()
+    }
+
+    /// `STAT`, when the face has a valid one. O(a + v).
+    pub fn stat(&self) -> Option<Stat> {
+        Stat::parse(self.bytes(&self.tables.stat)?).ok()
+    }
+
+    /// `gasp`'s behavior at `ppem` pixels per em, 0 without the table.
+    /// O(r).
+    pub fn gasp(&self, ppem: u16) -> u16 {
+        self.bytes(&self.tables.gasp)
+            .and_then(|table| metrics::gasp(table, ppem).ok())
+            .unwrap_or(0)
+    }
+
+    /// The vertical origin of a CFF `glyph` from `VORG`. O(log r).
+    pub fn vertical_origin(&self, glyph: u16) -> Option<i16> {
+        Some(
+            Vorg::new(self.bytes(&self.tables.vorg)?)
+                .ok()?
+                .origin(glyph),
+        )
+    }
+
+    fn hmtx(&self) -> Metrics<'_> {
+        Metrics::new(&self.data[self.tables.hmtx.clone()], self.hhea.metrics)
+            .expect("checked when the face opened")
+    }
+
+    fn vmtx(&self) -> Option<Metrics<'_>> {
+        Metrics::new(self.bytes(&self.tables.vmtx)?, self.vhea?.metrics).ok()
+    }
+
+    /// Logs an outline failure once per face.
+    fn log_once(&self, glyph: u16, error: Error) {
+        if !self.logged.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "{}: glyph {glyph} of face {} draws .notdef: {error}",
+                env!("CARGO_PKG_NAME"),
+                self.id
+            );
+        }
+    }
+}
+
+/// A face's metrics at an instance, in font units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceMetrics {
+    pub units_per_em: u16,
+    pub ascender: f32,
+    pub descender: f32,
+    pub line_gap: f32,
+    pub x_height: Option<f32>,
+    pub cap_height: Option<f32>,
+}
+
+/// A glyph's extents in font units: its left side and top from the pen,
+/// its width, and its height, negative downward.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Extents {
+    pub x_bearing: i32,
+    pub y_bearing: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// A face at variation coordinates.
+#[derive(Clone)]
+pub struct FaceInstance(Arc<Instance>);
+
+struct Instance {
+    face: Arc<Face>,
+    /// Normalized 2.14 coordinates, one per axis.
+    coords: Vec<i32>,
+    hash: u64,
+    /// Region scalars of `HVAR`, `MVAR`, and CFF2's stores.
+    hvar: Vec<f32>,
+    mvar: Vec<f32>,
+    cff2: Vec<f32>,
+    /// Region scalars of `GDEF`'s store, for the layout tables' deltas,
+    /// on the first shaping run.
+    layout: OnceLock<Vec<f32>>,
+}
+
+/// What an outline load reuses.
+#[derive(Debug, Default)]
+pub struct Scratch {
+    glyf: glyf::Scratch,
+    hints: Hints,
+    commands: Vec<Command>,
+    polygons: Polygons,
+}
+
+impl Scratch {
+    /// The stem hints of the last CFF outline loaded with it.
+    pub fn hints(&self) -> &Hints {
+        &self.hints
+    }
+}
+
+/// The largest side of a glyph's raster, as of any mask's: 2²⁰ px.
+const MAX_RASTER: i32 = 1 << 20;
+
+/// A glyph's coverage raster at a size and phase: the whole pixels it
+/// takes from the pen's whole pixel, and whether its entry supersamples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlyphRaster {
+    pub raster: Raster,
+    pub overlap: bool,
+}
+
+impl FaceInstance {
+    /// `face` at the user coordinates `settings`, unset axes at their
+    /// defaults. O(a × s + r × a) for a axes, s settings, and r regions of
+    /// the face's stores.
+    pub fn new(face: Arc<Face>, settings: &[Setting]) -> FaceInstance {
+        let avar = face
+            .bytes(&face.tables.avar)
+            .and_then(|t| Avar::new(t, face.fvar.axes.len()).ok());
+        let coords = variation::normalize(&face.fvar.axes, avar.as_ref(), settings);
+        let varied = coords.iter().any(|&coord| coord != 0);
+        let scalars = |store: Option<Store>| -> Vec<f32> {
+            match store {
+                Some(store) if varied => store.scalars(&coords),
+                _ => Vec::new(),
+            }
+        };
+        let hvar = scalars(
+            face.bytes(&face.tables.hvar)
+                .and_then(|t| var::Metrics::new(t).ok())
+                .map(|m| m.store),
+        );
+        let mvar = scalars(
+            face.bytes(&face.tables.mvar)
+                .and_then(|t| Mvar::new(t).ok())
+                .map(|m| m.store),
+        );
+        let cff2 = match &face.outlines {
+            Outlines::Cff2(cff) => {
+                let table = face
+                    .bytes(&face.tables.cff)
+                    .expect("a CFF2 face has its table");
+                scalars(
+                    cff.variation_store(table)
+                        .and_then(|store| Store::new(store).ok()),
+                )
+            }
+            _ => Vec::new(),
+        };
+        // FNV-1a over the face's identity and the coordinates.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for word in std::iter::once(face.id).chain(coords.iter().map(|&c| c as u32 as u64)) {
+            for byte in word.to_le_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        FaceInstance(Arc::new(Instance {
+            face,
+            coords,
+            hash,
+            hvar,
+            mvar,
+            cff2,
+            layout: OnceLock::new(),
+        }))
+    }
+
+    /// The region scalars of `GDEF`'s variation store at the instance,
+    /// empty at the default location or without one. O(r × a) once.
+    pub fn layout_scalars(&self) -> &[f32] {
+        self.0.layout.get_or_init(|| {
+            let face = &self.0.face;
+            let store = face
+                .layout()
+                .gdef
+                .clone()
+                .and_then(|range| crate::tables::layout::Gdef::parse(&face.data[range]).ok())
+                .and_then(|gdef| gdef.store)
+                .and_then(|store| Store::new(store).ok());
+            match store {
+                Some(store) if self.varied() => store.scalars(&self.0.coords),
+                _ => Vec::new(),
+            }
+        })
+    }
+
+    pub fn face(&self) -> &Arc<Face> {
+        &self.0.face
+    }
+
+    /// The normalized 2.14 coordinates.
+    pub fn coords(&self) -> &[i32] {
+        &self.0.coords
+    }
+
+    fn varied(&self) -> bool {
+        self.0.coords.iter().any(|&coord| coord != 0)
+    }
+
+    /// The glyph of `c`. O(log s).
+    pub fn glyph(&self, c: char) -> Option<u16> {
+        self.0.face.glyph(c)
+    }
+
+    /// The horizontal advance of `glyph` in font units: `hmtx`'s, plus
+    /// `HVAR`'s delta, or else the phantom points' at the instance,
+    /// rounded halves up as HarfBuzz rounds it and clamped to ±16 em; 0
+    /// for a glyph past `maxp`'s count. O(r) with `HVAR`, else the glyph's
+    /// outline load.
+    pub fn advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
+        let face = &self.0.face;
+        // A glyph past `maxp`'s count, which `cmap` or a substitution may
+        // name, advances nothing, as in HarfBuzz.
+        if glyph >= face.glyph_count {
+            return 0.0;
+        }
+        let base = f32::from(face.hmtx().advance(glyph));
+        if !self.varied() {
+            return base;
+        }
+        let limit = self.limit();
+        if let Some(hvar) = face
+            .bytes(&face.tables.hvar)
+            .and_then(|t| var::Metrics::new(t).ok())
+        {
+            return (base + round(hvar.advance(glyph, &self.0.hvar))).clamp(-limit, limit);
+        }
+        if let Outlines::Glyf { .. } = face.outlines {
+            if let Some(source) = self.glyf_source() {
+                if let Ok(phantoms) =
+                    glyf::phantoms(&source, glyph, &self.0.coords, &mut scratch.glyf)
+                {
+                    return round(phantoms[1][0] - phantoms[0][0]).clamp(-limit, limit);
+                }
+            }
+        }
+        base
+    }
+
+    /// The largest metric magnitude after variations: 16 em.
+    fn limit(&self) -> f32 {
+        16.0 * f32::from(self.0.face.head.units_per_em)
+    }
+
+    /// The metrics at the instance: ascender, descender, and line gap from
+    /// `hhea`, or `OS/2`'s typographic ones under `USE_TYPO_METRICS`, and
+    /// x-height and cap height from `OS/2`, each moved by `MVAR`'s delta
+    /// and clamped to ±16 em.
+    /// O(log n + r) per metric.
+    pub fn metrics(&self) -> FaceMetrics {
+        let face = &self.0.face;
+        let mvar = face
+            .bytes(&face.tables.mvar)
+            .and_then(|t| Mvar::new(t).ok());
+        let delta = |tag: &[u8; 4]| match (&mvar, self.varied()) {
+            (Some(mvar), true) => mvar.delta(Tag::new(tag), &self.0.mvar),
+            _ => 0.0,
+        };
+        let limit = self.limit();
+        let vary = |value: i16, tag: &[u8; 4]| (f32::from(value) + delta(tag)).clamp(-limit, limit);
+        let typo = face
+            .os2
+            .filter(|os2| os2.selection & Os2::USE_TYPO_METRICS != 0);
+        let typo = typo
+            .and_then(|os2| Some((os2.typo_ascender?, os2.typo_descender?, os2.typo_line_gap?)));
+        let (ascender, descender, line_gap) =
+            typo.unwrap_or((face.hhea.ascender, face.hhea.descender, face.hhea.line_gap));
+        FaceMetrics {
+            units_per_em: face.head.units_per_em,
+            ascender: vary(ascender, b"hasc"),
+            descender: vary(descender, b"hdsc"),
+            line_gap: vary(line_gap, b"hlgp"),
+            x_height: face
+                .os2
+                .and_then(|os2| os2.x_height)
+                .map(|h| vary(h, b"xhgt")),
+            cap_height: face
+                .os2
+                .and_then(|os2| os2.cap_height)
+                .map(|h| vary(h, b"cpht")),
+        }
+    }
+
+    fn glyf_source(&self) -> Option<glyf::Source<'_>> {
+        let face = &self.0.face;
+        let Outlines::Glyf { long_loca } = face.outlines else {
+            return None;
+        };
+        Some(glyf::Source {
+            glyf: face.bytes(&face.tables.glyf)?,
+            loca: Loca::new(face.bytes(&face.tables.loca)?, long_loca, face.glyph_count).ok()?,
+            hmtx: face.hmtx(),
+            vmtx: face.vmtx(),
+            vertical: (face.hhea.ascender, face.hhea.descender),
+            gvar: face
+                .bytes(&face.tables.gvar)
+                .and_then(|t| Gvar::new(t, face.fvar.axes.len()).ok()),
+        })
+    }
+
+    /// Draws `glyph` under `transform`, from font units, into `out`, its
+    /// CFF stem hints into `hints`. O(the outline's points, or its
+    /// charstring's operations).
+    pub fn outline(
+        &self,
+        glyph: u16,
+        transform: Transform,
+        scratch: &mut Scratch,
+        out: &mut Vec<Command>,
+    ) -> Result<Info> {
+        let face = &self.0.face;
+        if glyph >= face.glyph_count {
+            return Err(Error::Malformed("glyph past maxp's count"));
+        }
+        let mut pen = Pen::new(out, transform, face.head.units_per_em);
+        match &face.outlines {
+            Outlines::Glyf { .. } => {
+                let source = self.glyf_source().ok_or(Error::Malformed("glyf tables"))?;
+                glyf::outline(&source, glyph, &self.0.coords, &mut scratch.glyf, &mut pen)
+            }
+            Outlines::Cff(cff) | Outlines::Cff2(cff) => {
+                let data = face
+                    .bytes(&face.tables.cff)
+                    .expect("a CFF face has its table");
+                let store = cff
+                    .variation_store(data)
+                    .and_then(|store| Store::new(store).ok());
+                let source = cff::Source {
+                    data,
+                    cff,
+                    store,
+                    scalars: &self.0.cff2,
+                };
+                cff::outline(&source, glyph, &mut scratch.hints, &mut pen)
+            }
+            Outlines::None => Ok(Info {
+                kind: Kind::Cff,
+                overlap_flag: false,
+            }),
+        }
+    }
+
+    /// The extents of `glyph` in font units, as HarfBuzz gives them: for a
+    /// `glyf` glyph at the default location, its header's bounds with
+    /// `hmtx`'s left side bearing; otherwise the bounds of its outline's
+    /// points, rounded; zero for an empty glyph, `None` when the outline
+    /// fails. O(the outline's points).
+    pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
+        let face = &self.0.face;
+        if glyph >= face.glyph_count {
+            return None;
+        }
+        if matches!(face.outlines, Outlines::Glyf { .. }) && !self.varied() {
+            let source = self.glyf_source()?;
+            return match crate::tables::glyf::glyph(source.glyf, &source.loca, glyph).ok()? {
+                None => Some(Extents::default()),
+                Some(header) => {
+                    let [x0, y0, x1, y1] = header.bounds.map(i32::from);
+                    Some(Extents {
+                        x_bearing: i32::from(face.hmtx().bearing(glyph)),
+                        y_bearing: y0.max(y1),
+                        width: x0.max(x1) - x0.min(x1),
+                        height: y0.min(y1) - y0.max(y1),
+                    })
+                }
+            };
+        }
+        let mut commands = std::mem::take(&mut scratch.commands);
+        commands.clear();
+        let loaded = self
+            .outline(glyph, IDENTITY, scratch, &mut commands)
+            .is_ok();
+        let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for command in &commands {
+            let points: &[[f32; 2]] = match command {
+                Command::Move(p) | Command::Line(p) => std::slice::from_ref(p),
+                Command::Quad(a, b) => &[*a, *b],
+                Command::Cubic(a, b, c) => &[*a, *b, *c],
+                Command::Close => &[],
+            };
+            for &[x, y] in points {
+                bounds = [
+                    bounds[0].min(x),
+                    bounds[1].min(y),
+                    bounds[2].max(x),
+                    bounds[3].max(y),
+                ];
+            }
+        }
+        scratch.commands = commands;
+        if !loaded {
+            return None;
+        }
+        let [x0, y0, x1, y1] = bounds;
+        if x0 >= x1 || y0 >= y1 {
+            return Some(Extents::default());
+        }
+        let (left, top) = (round(x0) as i32, round(y1) as i32);
+        Some(Extents {
+            x_bearing: left,
+            y_bearing: top,
+            width: round(x1) as i32 - left,
+            height: round(y0) as i32 - top,
+        })
+    }
+
+    /// The coverage lines of `glyph` at `size` device pixels per em, its
+    /// pen at `phase` device pixels right of and below a whole pixel, into
+    /// `lines`, relative to its raster's corner and four times as large
+    /// when the entry supersamples; `None` when it covers no pixel or its
+    /// raster passes 2²⁰ px a side. A glyph
+    /// whose outline fails draws the face's `.notdef`, the failure logged
+    /// once per face, and nothing when `.notdef` fails too. O(p + s log s)
+    /// for p outline points and s flattened segments, the overlap test's
+    /// cost.
+    pub fn raster(
+        &self,
+        glyph: u16,
+        size: f32,
+        phase: [f32; 2],
+        scratch: &mut Scratch,
+        lines: &mut Vec<Line>,
+    ) -> Option<GlyphRaster> {
+        let face = &self.0.face;
+        let scale = size / f32::from(face.head.units_per_em);
+        let transform = [scale, 0.0, 0.0, -scale, phase[0], phase[1]];
+        let mut commands = std::mem::take(&mut scratch.commands);
+        commands.clear();
+        let info = match self.outline(glyph, transform, scratch, &mut commands) {
+            Ok(info) => info,
+            Err(error) => {
+                face.log_once(glyph, error);
+                commands.clear();
+                match self.outline(0, transform, scratch, &mut commands) {
+                    Ok(info) => info,
+                    Err(_) => {
+                        scratch.commands = commands;
+                        return None;
+                    }
+                }
+            }
+        };
+        let mut polygons = std::mem::take(&mut scratch.polygons);
+        polygons.clear();
+        flatten::flatten(&commands, &mut polygons);
+        scratch.commands = commands;
+        let result = polygons.bounds().and_then(|[x0, y0, x1, y1]| {
+            let (left, top) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
+            let (right, bottom) = (-(-x1).div_euclid(UNIT), -(-y1).div_euclid(UNIT));
+            // A raster past 2²⁰ px a side draws nothing, as the plan says;
+            // within it, supersampled lines stay within 32 bits.
+            if right <= left
+                || bottom <= top
+                || right - left > MAX_RASTER
+                || bottom - top > MAX_RASTER
+            {
+                return None;
+            }
+            let overlap = match info.kind {
+                _ if face.bundled => overlap::overlaps(&polygons),
+                Kind::Glyf { components } => {
+                    info.overlap_flag
+                        || ((!face.fvar.axes.is_empty() || components >= 2)
+                            && overlap::overlaps(&polygons))
+                }
+                Kind::Cff2 => overlap::overlaps(&polygons),
+                Kind::Cff => false,
+            };
+            let factor = if overlap { SUPERSAMPLE as i32 } else { 1 };
+            polygons.lines([left * UNIT, top * UNIT], factor, lines);
+            Some(GlyphRaster {
+                raster: Raster {
+                    x: left,
+                    y: top,
+                    width: (right - left) as u32,
+                    height: (bottom - top) as u32,
+                },
+                overlap,
+            })
+        });
+        scratch.polygons = polygons;
+        result
+    }
+}
+
+impl PartialEq for FaceInstance {
+    fn eq(&self, other: &FaceInstance) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.face.id == other.0.face.id && self.0.coords == other.0.coords)
+    }
+}
+
+impl Eq for FaceInstance {}
+
+impl Hash for FaceInstance {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.hash);
+    }
+}
+
+impl fmt::Debug for FaceInstance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FaceInstance")
+            .field("face", &self.0.face.id)
+            .field("coords", &self.0.coords)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::outline::glyf::tests::{composite, simple_glyph, tables};
+    use super::super::tables::tests::{Bytes, sfnt};
+    use super::*;
+
+    /// A face of upem 1000: an empty `.notdef`, a square, a composite of
+    /// two overlapping squares, and one of two squares apart, mapped from
+    /// 'A', 'B', and 'C'.
+    fn font() -> Vec<u8> {
+        let square = simple_glyph(
+            &[vec![
+                (0, 0, true),
+                (0, 1000, true),
+                (1000, 1000, true),
+                (1000, 0, true),
+            ]],
+            false,
+        );
+        let xy = 0x0002;
+        let glyphs = [
+            vec![],
+            square,
+            composite(&[(1, xy, [0, 0], vec![]), (1, xy, [500, 500], vec![])]),
+            composite(&[(1, xy, [0, 0], vec![]), (1, xy, [2000, 0], vec![])]),
+        ];
+        let (glyf, loca, hmtx) = tables(&glyphs);
+        let mut head = Bytes::default();
+        head.u32(0x0001_0000)
+            .u32(0)
+            .u32(0)
+            .u32(0x5f0f_3cf5)
+            .u16(0)
+            .u16(1000);
+        head.bytes(&[0; 16])
+            .i16(0)
+            .i16(0)
+            .i16(1000)
+            .i16(1000)
+            .u16(0)
+            .u16(8)
+            .i16(2)
+            .i16(0)
+            .i16(0);
+        let mut hhea = Bytes::default();
+        hhea.u32(0x0001_0000)
+            .i16(800)
+            .i16(-200)
+            .i16(90)
+            .bytes(&[0; 24])
+            .u16(4);
+        let mut maxp = Bytes::default();
+        maxp.u32(0x0000_5000).u16(4);
+        let mut cmap = Bytes::default();
+        cmap.u16(0).u16(1).u16(3).u16(1).u32(12);
+        cmap.u16(6)
+            .u16(16)
+            .u16(0)
+            .u16(0x41)
+            .u16(3)
+            .u16(1)
+            .u16(2)
+            .u16(3);
+        sfnt(
+            0x0001_0000,
+            &[
+                (b"cmap", cmap.0),
+                (b"glyf", glyf),
+                (b"head", head.0),
+                (b"hhea", hhea.0),
+                (b"hmtx", hmtx),
+                (b"loca", loca),
+                (b"maxp", maxp.0),
+            ],
+        )
+    }
+
+    fn instance(data: Vec<u8>) -> FaceInstance {
+        FaceInstance::new(Arc::new(Face::parse(Cow::Owned(data), 0).unwrap()), &[])
+    }
+
+    #[test]
+    fn rasters_glyphs_at_a_size_and_phase_and_tests_composites_for_overlap() {
+        let face = instance(font());
+        assert_eq!(face.glyph('A'), Some(1));
+        assert_eq!(face.glyph('D'), None);
+        let mut scratch = Scratch::default();
+        assert_eq!(face.advance(1, &mut scratch), 500.0);
+        let metrics = face.metrics();
+        assert_eq!(
+            (metrics.ascender, metrics.descender, metrics.line_gap),
+            (800.0, -200.0, 90.0)
+        );
+        let mut lines = Vec::new();
+        // 10 px per em a quarter pixel right: x from 0.25 to 10.25 px, y
+        // from −10 to 0.
+        let square = face
+            .raster(1, 10.0, [0.25, 0.0], &mut scratch, &mut lines)
+            .unwrap();
+        assert_eq!(
+            square,
+            GlyphRaster {
+                raster: Raster {
+                    x: 0,
+                    y: -10,
+                    width: 11,
+                    height: 10
+                },
+                overlap: false,
+            }
+        );
+        assert_eq!(lines.len(), 4);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.x0.min(line.x1) == 64 || line.x0.max(line.x1) == 2624)
+        );
+        lines.clear();
+        assert!(
+            face.raster(2, 10.0, [0.0, 0.0], &mut scratch, &mut lines)
+                .unwrap()
+                .overlap
+        );
+        // Supersampled lines are four times as large.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.x0 == 4 * 15 * 256 || line.x1 == 4 * 15 * 256)
+        );
+        lines.clear();
+        assert!(
+            !face
+                .raster(3, 10.0, [0.0, 0.0], &mut scratch, &mut lines)
+                .unwrap()
+                .overlap
+        );
+        // The empty .notdef covers nothing.
+        assert_eq!(
+            face.raster(0, 10.0, [0.0, 0.0], &mut scratch, &mut lines),
+            None
+        );
+    }
+
+    #[test]
+    fn draws_notdef_for_a_glyph_that_fails_and_rejects_bad_required_tables() {
+        let mut data = font();
+        let face = instance(data.clone());
+        let mut scratch = Scratch::default();
+        let mut lines = Vec::new();
+        // Past the glyph count, glyph 5 draws the empty .notdef.
+        assert_eq!(
+            face.raster(5, 10.0, [0.0, 0.0], &mut scratch, &mut lines),
+            None
+        );
+        // unitsPerEm 15 rejects the face.
+        let directory = Directory::parse(&data, 0).unwrap();
+        let head = directory.find(Tag::new(b"head")).unwrap().offset as usize;
+        data[head + 18..head + 20].copy_from_slice(&15u16.to_be_bytes());
+        assert!(Face::parse(Cow::Owned(data), 0).is_err());
+    }
+
+    #[test]
+    fn opens_the_same_face_from_woff() {
+        let data = font();
+        let directory = Directory::parse(&data, 0).unwrap();
+        let mut woff = Bytes::default();
+        let count = directory.records().len();
+        woff.tag(b"wOFF")
+            .u32(0x0001_0000)
+            .u32(0)
+            .u16(count as u16)
+            .u16(0)
+            .u32(0);
+        woff.u16(1).u16(0).u32(0).u32(0).u32(0).u32(0).u32(0);
+        let mut offset = 44 + 20 * count;
+        for record in directory.records() {
+            woff.tag(&record.tag.0)
+                .u32(offset as u32)
+                .u32(record.length)
+                .u32(record.length)
+                .u32(0);
+            offset += record.length as usize;
+        }
+        for record in directory.records() {
+            woff.bytes(&data[record.offset as usize..(record.offset + record.length) as usize]);
+        }
+        let from_woff = instance(woff.0);
+        let from_sfnt = instance(data);
+        let mut scratch = Scratch::default();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        from_woff
+            .outline(2, IDENTITY, &mut scratch, &mut a)
+            .unwrap();
+        from_sfnt
+            .outline(2, IDENTITY, &mut scratch, &mut b)
+            .unwrap();
+        assert_eq!(a, b);
+        assert_ne!(from_woff, from_sfnt);
+    }
+}

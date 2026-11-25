@@ -1,0 +1,657 @@
+//! `GPOS` subtables (`docs/design.md`, Shaping): single and pair
+//! adjustment with class kerning, cursive attachment with the
+//! `RIGHT_TO_LEFT` flag, mark-to-base, mark-to-ligature, and mark-to-mark
+//! attachment, context and chained context positioning, with device and
+//! variation deltas; and the pass after the last lookup that resolves
+//! attachment chains, so marks follow the bases they hang on. Positions
+//! are in font units; an anchor's contour point (format 2) is not read,
+//! as no outline is hinted, so its coordinates apply.
+
+use crate::tables::layout::{self, flag, offset16};
+use crate::tables::{Result, from, i16_at, round, slice, u16_at};
+
+use super::apply::{self, Context, Matcher, Step};
+use super::buffer::{ATTACH_CURSIVE, ATTACH_MARK, Buffer, Direction, GlyphInfo, Position, scratch};
+
+/// Applies subtable `data` of lookup type `kind` at the current glyph;
+/// whether it applied. O(the subtable's work).
+pub fn apply(context: &mut Context, kind: u16, data: &[u8]) -> Result<bool> {
+    match kind {
+        1 => single(context, data),
+        2 => pair(context, data),
+        3 => cursive(context, data),
+        4 => mark_base(context, data),
+        5 => mark_ligature(context, data),
+        6 => mark_mark(context, data),
+        7 => context.context(data),
+        8 => context.chain_context(data),
+        _ => Ok(false),
+    }
+}
+
+/// The bytes of a value record of `format`.
+fn value_len(format: u16) -> usize {
+    2 * (format & 0xFF).count_ones() as usize
+}
+
+/// Adds the value record `values` of `format`, its device offsets from
+/// `base`, to `pos`; whether any value was not zero. Only horizontal
+/// values apply. O(1) plus the device deltas.
+fn apply_value(
+    context: &Context,
+    base: &[u8],
+    format: u16,
+    values: &[u8],
+    pos: &mut Position,
+) -> bool {
+    let mut nonzero = false;
+    let mut at = 0;
+    let mut next = |nonzero: &mut bool| {
+        let value = i16_at(values, at).unwrap_or(0);
+        at += 2;
+        *nonzero |= value != 0;
+        value
+    };
+    if format & 0x0001 != 0 {
+        pos.x_offset = pos.x_offset.saturating_add(i32::from(next(&mut nonzero)));
+    }
+    if format & 0x0002 != 0 {
+        pos.y_offset = pos.y_offset.saturating_add(i32::from(next(&mut nonzero)));
+    }
+    if format & 0x0004 != 0 {
+        pos.x_advance = pos.x_advance.saturating_add(i32::from(next(&mut nonzero)));
+    }
+    if format & 0x0008 != 0 {
+        // Vertical advances do not apply to horizontal text, nor count as
+        // applied.
+        at += 2;
+    }
+    if format & 0x00F0 == 0 || !context.t.use_devices() {
+        return nonzero;
+    }
+    let mut device = |nonzero: &mut bool| {
+        let offset = u16_at(values, at).unwrap_or(0);
+        at += 2;
+        *nonzero |= offset != 0;
+        round(context.t.device(base, offset)) as i32
+    };
+    if format & 0x0010 != 0 {
+        pos.x_offset = pos.x_offset.saturating_add(device(&mut nonzero));
+    }
+    if format & 0x0020 != 0 {
+        pos.y_offset = pos.y_offset.saturating_add(device(&mut nonzero));
+    }
+    if format & 0x0040 != 0 {
+        pos.x_advance = pos.x_advance.saturating_add(device(&mut nonzero));
+    }
+    nonzero
+}
+
+/// The coverage index of the current glyph in the coverage at offset 2.
+/// O(log n).
+fn covered(context: &Context, data: &[u8]) -> Result<Option<u16>> {
+    let coverage = offset16(data, 2)?.unwrap_or(&[]);
+    Ok(layout::coverage(coverage, context.buffer.cur().glyph))
+}
+
+/// Type 1. O(1).
+fn single(context: &mut Context, data: &[u8]) -> Result<bool> {
+    let Some(index) = covered(context, data)? else {
+        return Ok(false);
+    };
+    let format = u16_at(data, 4)?;
+    let values = match u16_at(data, 0)? {
+        1 => from(data, 6)?,
+        2 => {
+            if index >= u16_at(data, 6)? {
+                return Ok(false);
+            }
+            from(data, 8 + usize::from(index) * value_len(format))?
+        }
+        _ => return Ok(false),
+    };
+    let idx = context.buffer.idx;
+    let mut pos = context.buffer.pos[idx];
+    apply_value(context, data, format, values, &mut pos);
+    context.buffer.pos[idx] = pos;
+    context.buffer.idx += 1;
+    Ok(true)
+}
+
+/// Type 2, formats 1 (glyph pairs) and 2 (class pairs). O(log pairs).
+fn pair(context: &mut Context, data: &[u8]) -> Result<bool> {
+    let Some(index) = covered(context, data)? else {
+        return Ok(false);
+    };
+    let matcher = Matcher::new(context, false);
+    let idx = context.buffer.idx;
+    let end = context.buffer.len();
+    let Ok(second) = apply::next(&context.t, context.buffer, &matcher, idx, end, None) else {
+        return Ok(false);
+    };
+    let format1 = u16_at(data, 4)?;
+    let format2 = u16_at(data, 6)?;
+    let (len1, len2) = (value_len(format1), value_len(format2));
+    let second_glyph = context.buffer.info[second].glyph;
+    let (base, values) = match u16_at(data, 0)? {
+        1 => {
+            if index >= u16_at(data, 8)? {
+                return Ok(false);
+            }
+            let Some(set) = offset16(data, 10 + 2 * usize::from(index))? else {
+                return Ok(false);
+            };
+            let count = usize::from(u16_at(set, 0)?);
+            let record = 2 + len1 + len2;
+            let (mut low, mut high) = (0, count);
+            let mut found = None;
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let at = 2 + middle * record;
+                let glyph = u16_at(set, at)?;
+                match glyph.cmp(&second_glyph) {
+                    std::cmp::Ordering::Less => low = middle + 1,
+                    std::cmp::Ordering::Greater => high = middle,
+                    std::cmp::Ordering::Equal => {
+                        found = Some(slice(set, at + 2, len1 + len2)?);
+                        break;
+                    }
+                }
+            }
+            match found {
+                Some(values) => (set, values),
+                None => return Ok(false),
+            }
+        }
+        2 => {
+            let first_classes = offset16(data, 8)?.unwrap_or(&[]);
+            let second_classes = offset16(data, 10)?.unwrap_or(&[]);
+            let class1_count = u16_at(data, 12)?;
+            let class2_count = u16_at(data, 14)?;
+            let class1 = layout::class(first_classes, context.buffer.cur().glyph);
+            let class2 = layout::class(second_classes, second_glyph);
+            if class1 >= class1_count || class2 >= class2_count {
+                return Ok(false);
+            }
+            let record = len1 + len2;
+            let at = 16
+                + record * (usize::from(class1) * usize::from(class2_count) + usize::from(class2));
+            (data, slice(data, at, record)?)
+        }
+        _ => return Ok(false),
+    };
+    let mut first_pos = context.buffer.pos[idx];
+    let mut second_pos = context.buffer.pos[second];
+    let applied_first = len1 > 0 && apply_value(context, base, format1, values, &mut first_pos);
+    let applied_second =
+        len2 > 0 && apply_value(context, base, format2, &values[len1..], &mut second_pos);
+    context.buffer.pos[idx] = first_pos;
+    context.buffer.pos[second] = second_pos;
+    if applied_first || applied_second {
+        context.buffer.unsafe_to_break(idx, second + 1);
+    }
+    let mut next = second;
+    if len2 > 0 {
+        next += 1;
+        context.buffer.unsafe_to_break(idx, next + 1);
+    }
+    context.buffer.idx = next;
+    Ok(true)
+}
+
+/// The anchor at `data`, in font units: its coordinates, with format 3's
+/// device deltas. O(1) plus the deltas.
+fn anchor(context: &Context, data: &[u8]) -> (f32, f32) {
+    let read = || -> Result<(f32, f32)> {
+        let format = u16_at(data, 0)?;
+        let x = f32::from(i16_at(data, 2)?);
+        let y = f32::from(i16_at(data, 4)?);
+        match format {
+            1 | 2 => Ok((x, y)),
+            3 if context.t.use_devices() => {
+                let dx = context.t.device(data, u16_at(data, 6)?);
+                let dy = context.t.device(data, u16_at(data, 8)?);
+                Ok((x + dx, y + dy))
+            }
+            3 => Ok((x, y)),
+            _ => Ok((0.0, 0.0)),
+        }
+    };
+    read().unwrap_or((0.0, 0.0))
+}
+
+/// Type 3: joins the exit anchor of the glyph before to the current
+/// glyph's entry anchor. O(chain length).
+fn cursive(context: &mut Context, data: &[u8]) -> Result<bool> {
+    if u16_at(data, 0)? != 1 {
+        return Ok(false);
+    }
+    let coverage = offset16(data, 2)?.unwrap_or(&[]);
+    let count = u16_at(data, 4)?;
+    let record = |glyph: u16| -> Result<Option<(u16, u16)>> {
+        match layout::coverage(coverage, glyph) {
+            Some(index) if index < count => {
+                let at = 6 + 4 * usize::from(index);
+                Ok(Some((u16_at(data, at)?, u16_at(data, at + 2)?)))
+            }
+            _ => Ok(None),
+        }
+    };
+    let Some((entry, _)) = record(context.buffer.cur().glyph)? else {
+        return Ok(false);
+    };
+    if entry == 0 {
+        return Ok(false);
+    }
+    let matcher = Matcher::new(context, false);
+    let idx = context.buffer.idx;
+    let Ok(i) = apply::prev(&context.t, context.buffer, &matcher, idx, None) else {
+        return Ok(false);
+    };
+    let Some((_, exit)) = record(context.buffer.info[i].glyph)? else {
+        return Ok(false);
+    };
+    if exit == 0 {
+        return Ok(false);
+    }
+    let j = idx;
+    context.buffer.unsafe_to_break(i, j + 1);
+    let (exit_x, exit_y) = anchor(context, from(data, usize::from(exit))?);
+    let (entry_x, entry_y) = anchor(context, from(data, usize::from(entry))?);
+    let direction = context.buffer.direction;
+    let pos = &mut context.buffer.pos;
+    match direction {
+        Direction::LeftToRight => {
+            pos[i].x_advance = (round(exit_x) as i32).saturating_add(pos[i].x_offset);
+            let d = (round(entry_x) as i32).saturating_add(pos[j].x_offset);
+            pos[j].x_advance = pos[j].x_advance.saturating_sub(d);
+            pos[j].x_offset = pos[j].x_offset.saturating_sub(d);
+        }
+        Direction::RightToLeft => {
+            let d = (round(exit_x) as i32).saturating_add(pos[i].x_offset);
+            pos[i].x_advance = pos[i].x_advance.saturating_sub(d);
+            pos[i].x_offset = pos[i].x_offset.saturating_sub(d);
+            pos[j].x_advance = (round(entry_x) as i32).saturating_add(pos[j].x_offset);
+        }
+    }
+    let (mut child, mut parent) = (i, j);
+    let mut y_offset = round(entry_y - exit_y) as i32;
+    if context.s.lookup_props & u32::from(flag::RIGHT_TO_LEFT) == 0 {
+        std::mem::swap(&mut child, &mut parent);
+        y_offset = y_offset.saturating_neg();
+    }
+    reverse_cursive_minor_offset(pos, child, parent, 0);
+    let chain = parent as i64 - child as i64;
+    if let Ok(chain) = i16::try_from(chain) {
+        pos[child].attach_chain = chain;
+        pos[child].attach_type = ATTACH_CURSIVE;
+        context.buffer.scratch |= scratch::HAS_GPOS_ATTACHMENT;
+        let pos = &mut context.buffer.pos;
+        pos[child].y_offset = y_offset;
+        // A parent attached to its child is separated.
+        if i32::from(pos[parent].attach_chain) == -i32::from(pos[child].attach_chain) {
+            pos[parent].attach_chain = 0;
+            pos[parent].y_offset = 0;
+        }
+    } else {
+        pos[child].attach_chain = 0;
+    }
+    context.buffer.idx += 1;
+    Ok(true)
+}
+
+/// Reverses the cursive chain from `i`, so the tree `i` was attached to
+/// attaches to `new_parent` through it. O(chain length).
+fn reverse_cursive_minor_offset(pos: &mut [Position], i: usize, new_parent: usize, depth: u32) {
+    if depth > apply::MAX_NESTING {
+        return;
+    }
+    let (chain, kind) = (pos[i].attach_chain, pos[i].attach_type);
+    if chain == 0 || kind & ATTACH_CURSIVE == 0 {
+        return;
+    }
+    pos[i].attach_chain = 0;
+    let j = i as i64 + i64::from(chain);
+    if j < 0 || j as usize >= pos.len() {
+        return;
+    }
+    let j = j as usize;
+    if j == new_parent {
+        return;
+    }
+    let Some(reversed) = chain.checked_neg() else {
+        return;
+    };
+    reverse_cursive_minor_offset(pos, j, new_parent, depth + 1);
+    pos[j].y_offset = pos[i].y_offset.saturating_neg();
+    pos[j].attach_chain = reversed;
+    pos[j].attach_type = kind;
+}
+
+/// The cross-stream offset of the glyph at `at` through its cursive
+/// chain. O(chain length).
+fn cross_offset(pos: &[Position], mut at: usize) -> i32 {
+    let mut offset = pos[at].y_offset;
+    let mut count = 1;
+    while count < pos.len() && pos[at].attach_type & ATTACH_CURSIVE != 0 {
+        let chain = pos[at].attach_chain;
+        if chain == 0 {
+            break;
+        }
+        let parent = at as i64 + i64::from(chain);
+        if parent < 0 || parent as usize >= pos.len() {
+            break;
+        }
+        at = parent as usize;
+        offset = offset.saturating_add(pos[at].y_offset);
+        count += 1;
+    }
+    offset
+}
+
+/// Attaches the current mark to the glyph at `base` by the mark anchor
+/// at `mark_anchor` and the base anchor at `base_anchor`. O(chain).
+fn attach_mark(context: &mut Context, mark_anchor: &[u8], base_anchor: &[u8], base: usize) -> bool {
+    let idx = context.buffer.idx;
+    context.buffer.unsafe_to_break(base, idx + 1);
+    let (mark_x, mark_y) = anchor(context, mark_anchor);
+    let (base_x, base_y) = anchor(context, base_anchor);
+    let offset = cross_offset(&context.buffer.pos, base);
+    let chain = base as i64 - idx as i64;
+    let pos = &mut context.buffer.pos[idx];
+    if let Ok(chain) = i16::try_from(chain) {
+        pos.attach_chain = chain;
+        pos.attach_type = ATTACH_MARK;
+        pos.x_offset = round(base_x - mark_x) as i32;
+        pos.y_offset = (round(base_y - mark_y) as i32).saturating_add(offset);
+        context.buffer.scratch |= scratch::HAS_GPOS_ATTACHMENT;
+    } else {
+        pos.attach_chain = 0;
+    }
+    context.buffer.idx += 1;
+    true
+}
+
+/// An anchor matrix: rows of one anchor offset per mark class.
+#[derive(Clone, Copy)]
+struct Matrix<'a> {
+    data: &'a [u8],
+    rows: u16,
+    classes: u16,
+}
+
+/// Attaches the current mark, of index `mark_index` in the mark array at
+/// `marks`, to `base` by its class's anchor in row `row` of `anchors`;
+/// false when the base has no such anchor. O(1).
+fn mark_array(
+    context: &mut Context,
+    marks: &[u8],
+    mark_index: u16,
+    anchors: Matrix,
+    row: u16,
+    base: usize,
+) -> Result<bool> {
+    if mark_index >= u16_at(marks, 0)? {
+        return Ok(false);
+    }
+    let at = 2 + 4 * usize::from(mark_index);
+    let class = u16_at(marks, at)?;
+    // A null anchor offset is an anchor at the origin.
+    let mark_anchor = match u16_at(marks, at + 2)? {
+        0 => &[][..],
+        offset => from(marks, usize::from(offset))?,
+    };
+    if row >= anchors.rows || class >= anchors.classes {
+        return Ok(false);
+    }
+    let cell = 2 + 2 * (usize::from(row) * usize::from(anchors.classes) + usize::from(class));
+    let Some(base_anchor) = offset16(anchors.data, cell)? else {
+        return Ok(false);
+    };
+    Ok(attach_mark(context, mark_anchor, base_anchor, base))
+}
+
+/// Whether the glyph at `idx` may take marks: not a later piece of a
+/// multiple substitution, unless a mark precedes it there.
+fn accept(info: &[GlyphInfo], idx: usize) -> bool {
+    let this = &info[idx];
+    !this.multiplied()
+        || this.lig_comp() == 0
+        || idx == 0
+        || info[idx - 1].is_mark()
+        || !info[idx - 1].multiplied()
+        || this.lig_id() != info[idx - 1].lig_id()
+        || this.lig_comp() != info[idx - 1].lig_comp() + 1
+}
+
+/// The base glyph before the current mark, skipping marks, searched once
+/// for the marks that follow one base. O(glyphs searched).
+fn find_base(context: &mut Context, coverage: &[u8]) -> Option<usize> {
+    let mut matcher = Matcher::new(context, false);
+    matcher.lookup_props = u32::from(flag::IGNORE_MARKS);
+    let idx = context.buffer.idx;
+    if context.s.last_base_until > idx {
+        context.s.last_base_until = 0;
+        context.s.last_base = None;
+    }
+    let mut j = idx;
+    while j > context.s.last_base_until {
+        let info = &context.buffer.info[j - 1];
+        let mut step = matcher.step(&context.t, info, None);
+        if step == Step::Match
+            && !accept(&context.buffer.info, j - 1)
+            && layout::coverage(coverage, info.glyph).is_none()
+        {
+            step = Step::Skip;
+        }
+        if step == Step::Match {
+            context.s.last_base = Some(j - 1);
+            break;
+        }
+        j -= 1;
+    }
+    context.buffer.charge(idx - j);
+    context.s.last_base_until = idx;
+    if !context.buffer.successful {
+        return None;
+    }
+    context.s.last_base
+}
+
+/// Type 4. O(base search).
+fn mark_base(context: &mut Context, data: &[u8]) -> Result<bool> {
+    if u16_at(data, 0)? != 1 {
+        return Ok(false);
+    }
+    let Some(mark_index) = covered(context, data)? else {
+        return Ok(false);
+    };
+    let base_coverage = offset16(data, 4)?.unwrap_or(&[]);
+    let Some(base) = find_base(context, base_coverage) else {
+        return Ok(false);
+    };
+    let Some(base_index) = layout::coverage(base_coverage, context.buffer.info[base].glyph) else {
+        return Ok(false);
+    };
+    let classes = u16_at(data, 6)?;
+    let marks = offset16(data, 8)?.unwrap_or(&[]);
+    let bases = offset16(data, 10)?.unwrap_or(&[]);
+    let rows = u16_at(bases, 0)?;
+    let anchors = Matrix {
+        data: bases,
+        rows,
+        classes,
+    };
+    mark_array(context, marks, mark_index, anchors, base_index, base)
+}
+
+/// Type 5: the mark attaches to its own component of the ligature, or
+/// the last. O(base search).
+fn mark_ligature(context: &mut Context, data: &[u8]) -> Result<bool> {
+    if u16_at(data, 0)? != 1 {
+        return Ok(false);
+    }
+    let Some(mark_index) = covered(context, data)? else {
+        return Ok(false);
+    };
+    let ligature_coverage = offset16(data, 4)?.unwrap_or(&[]);
+    let Some(base) = find_base(context, ligature_coverage) else {
+        return Ok(false);
+    };
+    let base_info = context.buffer.info[base];
+    let Some(lig_index) = layout::coverage(ligature_coverage, base_info.glyph) else {
+        return Ok(false);
+    };
+    let classes = u16_at(data, 6)?;
+    let marks = offset16(data, 8)?.unwrap_or(&[]);
+    let ligatures = offset16(data, 10)?.unwrap_or(&[]);
+    if lig_index >= u16_at(ligatures, 0)? {
+        return Ok(false);
+    }
+    let Some(attach) = offset16(ligatures, 2 + 2 * usize::from(lig_index))? else {
+        return Ok(false);
+    };
+    let components = u16_at(attach, 0)?;
+    if components == 0 {
+        return Ok(false);
+    }
+    let cur = *context.buffer.cur();
+    let (lig_id, mark_id, mark_comp) = (base_info.lig_id(), cur.lig_id(), cur.lig_comp());
+    let component = if lig_id != 0 && lig_id == mark_id && mark_comp > 0 {
+        components.min(u16::from(mark_comp)) - 1
+    } else {
+        components - 1
+    };
+    let anchors = Matrix {
+        data: attach,
+        rows: components,
+        classes,
+    };
+    mark_array(context, marks, mark_index, anchors, component, base)
+}
+
+/// Type 6: the mark attaches to the mark before it of the same base or
+/// ligature component. O(skipped glyphs).
+fn mark_mark(context: &mut Context, data: &[u8]) -> Result<bool> {
+    if u16_at(data, 0)? != 1 {
+        return Ok(false);
+    }
+    let Some(mark1_index) = covered(context, data)? else {
+        return Ok(false);
+    };
+    let mut matcher = Matcher::new(context, false);
+    matcher.lookup_props = context.s.lookup_props & !u32::from(flag::IGNORE_FLAGS);
+    let idx = context.buffer.idx;
+    let Ok(j) = apply::prev(&context.t, context.buffer, &matcher, idx, None) else {
+        return Ok(false);
+    };
+    let previous = context.buffer.info[j];
+    if !previous.is_mark() {
+        return Ok(false);
+    }
+    let cur = *context.buffer.cur();
+    let (id1, id2) = (cur.lig_id(), previous.lig_id());
+    let (comp1, comp2) = (cur.lig_comp(), previous.lig_comp());
+    let good = if id1 == id2 {
+        id1 == 0 || comp1 == comp2
+    } else {
+        (id1 > 0 && comp1 == 0) || (id2 > 0 && comp2 == 0)
+    };
+    if !good {
+        return Ok(false);
+    }
+    let mark2_coverage = offset16(data, 4)?.unwrap_or(&[]);
+    let Some(mark2_index) = layout::coverage(mark2_coverage, previous.glyph) else {
+        return Ok(false);
+    };
+    let classes = u16_at(data, 6)?;
+    let marks = offset16(data, 8)?.unwrap_or(&[]);
+    let marks2 = offset16(data, 10)?.unwrap_or(&[]);
+    let rows = u16_at(marks2, 0)?;
+    let anchors = Matrix {
+        data: marks2,
+        rows,
+        classes,
+    };
+    mark_array(context, marks, mark1_index, anchors, mark2_index, j)
+}
+
+/// Clears attachments before `GPOS`. O(n).
+pub fn position_start(buffer: &mut Buffer) {
+    for pos in &mut buffer.pos {
+        pos.attach_chain = 0;
+        pos.attach_type = 0;
+    }
+}
+
+/// Adds to each attached glyph's offset the offset of the glyph it
+/// attaches to, and for marks the advances between them. O(n × chain).
+pub fn position_finish_offsets(buffer: &mut Buffer) {
+    if buffer.scratch & scratch::HAS_GPOS_ATTACHMENT == 0 {
+        return;
+    }
+    let forward = !buffer.direction.is_backward();
+    let len = buffer.len();
+    let order: Box<dyn Iterator<Item = usize>> = if forward {
+        Box::new(0..len)
+    } else {
+        Box::new((0..len).rev())
+    };
+    for i in order {
+        if !buffer.successful {
+            break;
+        }
+        if buffer.pos[i].attach_chain != 0 {
+            propagate(buffer, i, forward, apply::MAX_NESTING);
+        }
+    }
+}
+
+/// Resolves the attachment of glyph `i`, its parent first. O(chain +
+/// distance to the base).
+fn propagate(buffer: &mut Buffer, i: usize, forward: bool, depth: u32) {
+    let (chain, kind) = (buffer.pos[i].attach_chain, buffer.pos[i].attach_type);
+    buffer.pos[i].attach_chain = 0;
+    let j = i as i64 + i64::from(chain);
+    if j < 0 || j as usize >= buffer.len() || depth == 0 {
+        return;
+    }
+    let j = j as usize;
+    if buffer.pos[j].attach_chain != 0 {
+        propagate(buffer, j, forward, depth - 1);
+    }
+    if kind & ATTACH_CURSIVE != 0 {
+        buffer.pos[i].y_offset = buffer.pos[i]
+            .y_offset
+            .saturating_add(buffer.pos[j].y_offset);
+        return;
+    }
+    buffer.pos[i].x_offset = buffer.pos[i]
+        .x_offset
+        .saturating_add(buffer.pos[j].x_offset);
+    buffer.charge(i.abs_diff(j));
+    if !buffer.successful {
+        return;
+    }
+    let pos = &mut buffer.pos;
+    // The advances between the mark and its base, which its offset
+    // crosses back (or forward, in a backward run).
+    let (between, sign) = match (j < i, forward) {
+        (true, true) => (j..i, -1),
+        (true, false) => (j + 1..i + 1, 1),
+        (false, true) => (i..j, 1),
+        (false, false) => (i + 1..j + 1, -1),
+    };
+    let (mut dx, mut dy) = (0i32, 0i32);
+    for p in &pos[between] {
+        if sign < 0 {
+            dx = dx.saturating_sub(p.x_advance);
+            dy = dy.saturating_sub(p.y_advance);
+        } else {
+            dx = dx.saturating_add(p.x_advance);
+            dy = dy.saturating_add(p.y_advance);
+        }
+    }
+    pos[i].x_offset = pos[i].x_offset.saturating_add(dx);
+    pos[i].y_offset = pos[i].y_offset.saturating_add(dy);
+}

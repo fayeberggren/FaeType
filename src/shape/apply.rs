@@ -1,0 +1,1011 @@
+//! Lookup application (`docs/design.md`, Shaping): the context a
+//! lookup applies in, the matcher that skips glyphs by lookup flags and
+//! joiners, the walk of a lookup over the run, nested lookups, and the
+//! context and chained context subtables both tables share, as HarfBuzz's
+//! `hb-ot-layout-gsubgpos.hh` applies them.
+//!
+//! A subtable that reads past its data does not apply. Limits are
+//! HarfBuzz's: lookups nest at most 64 deep, an input sequence or
+//! ligature longer than 64 glyphs does not match, and the operations
+//! charged here count toward the run's budget.
+
+use crate::tables::layout::{self, Gdef, flag};
+use crate::tables::var::Store;
+use crate::tables::{Result, u16_at};
+
+use super::accel::{Digest, GPOS, GSUB, LookupInfo};
+use super::buffer::{Buffer, GlyphInfo, gprops};
+use super::{gpos, gsub};
+
+/// The deepest lookups nest, and the longest sequence that matches.
+pub const MAX_NESTING: u32 = 64;
+pub const MAX_CONTEXT: usize = 64;
+
+/// What lookups read: the table, its prepared lookups, `GDEF`, and the
+/// instance's variation scalars and size.
+pub struct Tables<'a> {
+    /// `GSUB` or `GPOS`.
+    pub which: usize,
+    pub data: &'a [u8],
+    pub lookups: &'a [LookupInfo],
+    pub gdef: Gdef<'a>,
+    pub store: Option<Store<'a>>,
+    pub scalars: &'a [f32],
+    pub ppem: u16,
+    pub upem: u16,
+}
+
+impl Tables<'_> {
+    /// Whether a lookup with `props` sees `info`: not ignored by class,
+    /// and, for a mark, in the lookup's mark filtering set or attachment
+    /// class. O(log n) for a mark filtering set.
+    pub fn check_glyph_property(&self, info: &GlyphInfo, props: u32) -> bool {
+        let glyph = u32::from(info.glyph_props);
+        if glyph & props & u32::from(flag::IGNORE_FLAGS) != 0 {
+            return false;
+        }
+        if glyph & u32::from(gprops::MARK) != 0 {
+            if props & u32::from(flag::USE_MARK_FILTERING_SET) != 0 {
+                return self.gdef.mark_set_covers((props >> 16) as u16, info.glyph);
+            }
+            let attachment = u32::from(flag::MARK_ATTACHMENT_TYPE);
+            if props & attachment != 0 {
+                return props & attachment == glyph & attachment;
+            }
+        }
+        true
+    }
+
+    /// The `GDEF` properties of `glyph`. O(log n).
+    pub fn glyph_props(&self, glyph: u16) -> u16 {
+        match self.gdef.glyph_class(glyph) {
+            layout::glyph_class::BASE => gprops::BASE_GLYPH,
+            layout::glyph_class::LIGATURE => gprops::LIGATURE,
+            layout::glyph_class::MARK => gprops::MARK | (self.gdef.mark_class(glyph) << 8),
+            _ => 0,
+        }
+    }
+
+    /// A device or variation index table's delta at offset `offset` of
+    /// `base`, in font units, unrounded; 0 for a null offset. O(r).
+    pub fn device(&self, base: &[u8], offset: u16) -> f32 {
+        if offset == 0 {
+            return 0.0;
+        }
+        base.get(usize::from(offset)..).map_or(0.0, |device| {
+            layout::device(
+                device,
+                self.ppem,
+                self.upem,
+                self.store.as_ref(),
+                self.scalars,
+            )
+        })
+    }
+
+    /// Whether device tables apply: at a size or a varied instance.
+    pub fn use_devices(&self) -> bool {
+        self.ppem != 0 || !self.scalars.is_empty()
+    }
+}
+
+/// The lookup being applied and its settings.
+#[derive(Clone, Debug)]
+pub struct State {
+    pub lookup_mask: u32,
+    pub lookup_props: u32,
+    pub lookup_index: u16,
+    pub auto_zwj: bool,
+    pub auto_zwnj: bool,
+    pub random: bool,
+    pub nesting_left: u32,
+    /// The base the last mark attached to, and the glyph up to which the
+    /// search for it has run, so marks after one base search once.
+    pub last_base: Option<usize>,
+    pub last_base_until: usize,
+    /// The positions of the glyphs the last input match took.
+    pub positions: Vec<usize>,
+    /// The glyphs the run may hold.
+    pub digest: Digest,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State {
+            lookup_mask: 1,
+            lookup_props: 0,
+            lookup_index: 0,
+            auto_zwj: true,
+            auto_zwnj: true,
+            random: false,
+            nesting_left: MAX_NESTING,
+            last_base: None,
+            last_base_until: 0,
+            positions: Vec::new(),
+            digest: Digest::default(),
+        }
+    }
+}
+
+/// A lookup application: the tables, the state, and the buffer.
+pub struct Context<'a, 'b> {
+    pub t: Tables<'a>,
+    pub s: State,
+    pub buffer: &'b mut Buffer,
+}
+
+/// Whether a matcher skips a glyph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    No,
+    Yes,
+    /// A default-ignorable glyph: skipped unless it is the glyph sought.
+    Maybe,
+}
+
+/// What a matcher finds at a glyph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Match,
+    NotMatch,
+    Skip,
+}
+
+/// How a lookup steps over glyphs: its flags, mask, and which joiners and
+/// hidden glyphs it skips.
+#[derive(Clone, Copy, Debug)]
+pub struct Matcher {
+    pub lookup_props: u32,
+    pub mask: u32,
+    ignore_zwnj: bool,
+    ignore_zwj: bool,
+    ignore_hidden: bool,
+}
+
+impl Matcher {
+    /// The matcher of the lookup in `context`: for input when not
+    /// `context_match`, for backtrack and lookahead when it is. In `GSUB`,
+    /// ZWJ is skipped in input unless the feature joins manually and ZWNJ
+    /// only in context; in `GPOS` both are, and hidden glyphs too.
+    pub fn new(context: &Context, context_match: bool) -> Matcher {
+        let gpos = context.t.which == GPOS;
+        Matcher {
+            lookup_props: context.s.lookup_props,
+            mask: if context_match {
+                u32::MAX
+            } else {
+                context.s.lookup_mask
+            },
+            ignore_zwnj: gpos || (context_match && context.s.auto_zwnj),
+            ignore_zwj: context_match || context.s.auto_zwj,
+            ignore_hidden: gpos,
+        }
+    }
+
+    /// Whether the matcher skips `info`. O(log n) for a mark filtering
+    /// set.
+    pub fn may_skip(&self, t: &Tables, info: &GlyphInfo) -> Skip {
+        if !t.check_glyph_property(info, self.lookup_props) {
+            return Skip::Yes;
+        }
+        if info.is_default_ignorable()
+            && (self.ignore_zwnj || !info.is_zwnj())
+            && (self.ignore_zwj || !info.is_zwj())
+            && (self.ignore_hidden || !info.is_hidden())
+        {
+            return Skip::Maybe;
+        }
+        Skip::No
+    }
+
+    /// The step at `info` for a sought glyph that `matches` tests, or any
+    /// glyph when it is `None`. O(log n) plus `matches`.
+    pub fn step(
+        &self,
+        t: &Tables,
+        info: &GlyphInfo,
+        matches: Option<&dyn Fn(&GlyphInfo) -> bool>,
+    ) -> Step {
+        let skip = self.may_skip(t, info);
+        if skip == Skip::Yes {
+            return Step::Skip;
+        }
+        let matched = if info.mask & self.mask == 0 {
+            Some(false)
+        } else {
+            matches.map(|f| f(info))
+        };
+        match (matched, skip) {
+            (Some(true), _) | (None, Skip::No) => Step::Match,
+            (_, Skip::No) => Step::NotMatch,
+            _ => Step::Skip,
+        }
+    }
+}
+
+/// The next glyph after `idx` before `end` of the input that `matcher`
+/// stops at, `Ok` when it matches, `Err` with the end of the glyphs
+/// examined otherwise; each skipped glyph is charged. O(skipped glyphs).
+pub fn next(
+    t: &Tables,
+    buffer: &mut Buffer,
+    matcher: &Matcher,
+    mut idx: usize,
+    end: usize,
+    matches: Option<&dyn Fn(&GlyphInfo) -> bool>,
+) -> std::result::Result<usize, usize> {
+    while idx + 1 < end {
+        idx += 1;
+        match matcher.step(t, &buffer.info[idx], matches) {
+            Step::Match => return Ok(idx),
+            Step::NotMatch => return Err(idx + 1),
+            Step::Skip => buffer.charge(1),
+        }
+    }
+    Err(end)
+}
+
+/// The glyphs before `idx` that backtrack matching reads: the output, or
+/// the input when there is none.
+pub fn backtrack(buffer: &Buffer) -> &[GlyphInfo] {
+    if buffer.have_output {
+        buffer.out_info()
+    } else {
+        &buffer.info[..buffer.idx]
+    }
+}
+
+/// The previous glyph before `idx` of the backtrack that `matcher` stops
+/// at, as [`next`]. O(skipped glyphs).
+pub fn prev(
+    t: &Tables,
+    buffer: &mut Buffer,
+    matcher: &Matcher,
+    mut idx: usize,
+    matches: Option<&dyn Fn(&GlyphInfo) -> bool>,
+) -> std::result::Result<usize, usize> {
+    while idx > 0 {
+        idx -= 1;
+        let step = matcher.step(t, &backtrack(buffer)[idx], matches);
+        match step {
+            Step::Match => return Ok(idx),
+            Step::NotMatch => return Err(idx.max(1) - 1),
+            Step::Skip => buffer.charge(1),
+        }
+    }
+    Err(0)
+}
+
+/// What the values of a context rule's sequence are.
+#[derive(Clone, Copy, Debug)]
+pub enum Values<'a> {
+    Glyphs,
+    /// Classes of this class definition.
+    Classes(&'a [u8]),
+    /// Offsets of coverage tables from this base.
+    Coverages(&'a [u8]),
+}
+
+/// A sequence a rule matches: big-endian 16-bit values of a kind.
+#[derive(Clone, Copy, Debug)]
+pub struct Sequence<'a> {
+    pub kind: Values<'a>,
+    pub values: &'a [u8],
+}
+
+impl Sequence<'_> {
+    pub fn len(&self) -> usize {
+        self.values.len() / 2
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Whether `info` matches value `k`. O(log n).
+    pub fn matches(&self, k: usize, info: &GlyphInfo) -> bool {
+        let Ok(value) = u16_at(self.values, 2 * k) else {
+            return false;
+        };
+        match self.kind {
+            Values::Glyphs => info.glyph == value,
+            Values::Classes(classes) => layout::class(classes, info.glyph) == value,
+            Values::Coverages(base) => base
+                .get(usize::from(value)..)
+                .and_then(|coverage| layout::coverage(coverage, info.glyph))
+                .is_some(),
+        }
+    }
+}
+
+impl Context<'_, '_> {
+    /// Sets a substituted glyph's properties: from `GDEF` when it has
+    /// classes, else `class_guess`, keeping what substitution did. O(log
+    /// n).
+    pub fn set_glyph_class(
+        &mut self,
+        glyph: u16,
+        class_guess: u16,
+        ligature: bool,
+        component: bool,
+    ) {
+        self.s.digest.add(glyph);
+        let gdef_props = if self.t.gdef.has_glyph_classes() {
+            Some(self.t.glyph_props(glyph))
+        } else {
+            None
+        };
+        let cur = self.buffer.cur_mut();
+        let mut props = cur.glyph_props | gprops::SUBSTITUTED;
+        if ligature {
+            props |= gprops::LIGATED;
+            props &= !gprops::MULTIPLIED;
+        }
+        if component {
+            props |= gprops::MULTIPLIED;
+        }
+        cur.glyph_props = match gdef_props {
+            Some(gdef) => (props & gprops::PRESERVE) | gdef,
+            None if class_guess != 0 => (props & gprops::PRESERVE) | class_guess,
+            None => props,
+        };
+    }
+
+    /// Replaces the current glyph. O(log n), or O(out_len) when the
+    /// output moves to its own storage.
+    pub fn replace_glyph(&mut self, glyph: u16) {
+        self.set_glyph_class(glyph, 0, false, false);
+        self.buffer.replace_glyph(glyph);
+    }
+
+    /// Replaces the current glyph in place. O(log n).
+    pub fn replace_glyph_inplace(&mut self, glyph: u16) {
+        self.set_glyph_class(glyph, 0, false, false);
+        self.buffer.cur_mut().glyph = glyph;
+    }
+
+    /// Replaces the current glyph with a ligature. O(log n), or
+    /// O(out_len) when the output moves.
+    pub fn replace_glyph_with_ligature(&mut self, glyph: u16, class_guess: u16) {
+        self.set_glyph_class(glyph, class_guess, true, false);
+        self.buffer.replace_glyph(glyph);
+    }
+
+    /// Outputs a piece of a multiple substitution. O(log n), or
+    /// O(out_len) when the output moves.
+    pub fn output_glyph_for_component(&mut self, glyph: u16, class_guess: u16) {
+        self.set_glyph_class(glyph, class_guess, false, true);
+        self.buffer.output_glyph(glyph);
+    }
+
+    /// A random number, from the `rand` feature's minimal standard
+    /// generator, as HarfBuzz draws it.
+    pub fn random_number(&mut self) -> u32 {
+        // In 32 bits, as HarfBuzz's state wraps before the modulus.
+        self.buffer.random_state = self.buffer.random_state.wrapping_mul(48271) % 2_147_483_647;
+        self.buffer.random_state
+    }
+
+    /// Applies lookup `index` at `idx`: its first subtable that applies.
+    /// O(subtables × the subtable's work).
+    pub fn apply_at(&mut self, index: u16) -> bool {
+        let Some(lookup) = self.t.lookups.get(usize::from(index)) else {
+            return false;
+        };
+        if !lookup.digest.may_have(self.buffer.cur().glyph) {
+            return false;
+        }
+        let kind = lookup.kind;
+        let data = self.t.data;
+        for &offset in &lookup.subtables {
+            let subtable = &data[offset as usize..];
+            let applied = if self.t.which == GSUB {
+                gsub::apply(self, kind, subtable)
+            } else {
+                gpos::apply(self, kind, subtable)
+            };
+            if applied.unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Applies nested lookup `index` at `idx`, as context lookups do,
+    /// under its own flags. O(the lookup's work).
+    pub fn recurse(&mut self, index: u16) -> bool {
+        if self.s.nesting_left == 0 {
+            self.buffer.successful = false;
+            return false;
+        }
+        self.buffer.charge(1);
+        if !self.buffer.successful {
+            return false;
+        }
+        let Some(lookup) = self.t.lookups.get(usize::from(index)) else {
+            return false;
+        };
+        let saved_props = self.s.lookup_props;
+        let saved_index = self.s.lookup_index;
+        self.s.lookup_index = index;
+        self.s.lookup_props = lookup.props;
+        self.s.nesting_left -= 1;
+        let applied = self.apply_at(index);
+        self.s.nesting_left += 1;
+        self.s.lookup_index = saved_index;
+        self.s.lookup_props = saved_props;
+        applied
+    }
+
+    /// Matches the `count - 1` glyphs of `input` after `idx`, recording
+    /// the positions; on a match, the end of the match and the total of
+    /// the components of the matched glyphs; otherwise the end of the
+    /// glyphs examined. Glyphs attached to different ligature components
+    /// do not ligate, as HarfBuzz rules. O(count + skipped glyphs).
+    pub fn match_input(
+        &mut self,
+        count: usize,
+        input: &Sequence,
+    ) -> std::result::Result<(usize, usize), usize> {
+        let idx = self.buffer.idx;
+        self.s.positions.clear();
+        self.s.positions.push(idx);
+        if count == 1 {
+            let components = usize::from(self.buffer.cur().lig_num_comps());
+            return Ok((idx + 1, components));
+        }
+        if count > MAX_CONTEXT {
+            return Err(idx + 1);
+        }
+        let matcher = Matcher::new(self, false);
+        let first = *self.buffer.cur();
+        let (first_id, first_comp) = (first.lig_id(), first.lig_comp());
+        // Whether the first glyph's ligature base may be skipped, found
+        // once.
+        let mut ligbase: Option<bool> = None;
+        let mut total = 0usize;
+        let mut at = idx;
+        let end = self.buffer.len();
+        for i in 1..count {
+            let found = next(
+                &self.t,
+                self.buffer,
+                &matcher,
+                at,
+                end,
+                Some(&|info: &GlyphInfo| input.matches(i - 1, info)),
+            );
+            at = found?;
+            self.s.positions.push(at);
+            let this = self.buffer.info[at];
+            let (this_id, this_comp) = (this.lig_id(), this.lig_comp());
+            if first_id != 0 && first_comp != 0 {
+                if first_id != this_id || first_comp != this_comp {
+                    if ligbase.is_none() {
+                        // The base is sought in the output, which
+                        // `GPOS` does not write, as in HarfBuzz.
+                        let out = if self.buffer.have_output {
+                            self.buffer.out_info()
+                        } else {
+                            &[]
+                        };
+                        let mut j = out.len();
+                        let mut found = None;
+                        while j > 0 && out[j - 1].lig_id() == first_id {
+                            j -= 1;
+                            if out[j].lig_comp() == 0 {
+                                found = Some(out[j]);
+                                break;
+                            }
+                        }
+                        let walked = out.len() - j;
+                        self.buffer.charge(walked);
+                        let skippable =
+                            found.is_some_and(|base| matcher.may_skip(&self.t, &base) == Skip::Yes);
+                        ligbase = Some(skippable);
+                    }
+                    if ligbase == Some(false) {
+                        return Err(at + 1);
+                    }
+                }
+            } else if this_id != 0 && this_comp != 0 && this_id != first_id {
+                return Err(at + 1);
+            }
+            total += usize::from(this.lig_num_comps_in_ligation());
+        }
+        total += usize::from(first.lig_num_comps());
+        Ok((at + 1, total))
+    }
+
+    /// Replaces the matched glyphs with `glyph`, a ligature of
+    /// `components` components, giving the marks between and after them
+    /// the new ligature's ID and their components, as HarfBuzz's
+    /// `ligate_input`. O(match + following marks).
+    pub fn ligate_input(&mut self, count: usize, match_end: usize, glyph: u16, components: usize) {
+        self.buffer.merge_clusters(self.buffer.idx, match_end);
+        let positions = std::mem::take(&mut self.s.positions);
+        let first = self.buffer.info[positions[0]];
+        let mut is_base_ligature = first.is_base_glyph();
+        let mut is_mark_ligature = first.is_mark();
+        for &p in &positions[1..count] {
+            if !self.buffer.info[p].is_mark() {
+                is_base_ligature = false;
+                is_mark_ligature = false;
+                break;
+            }
+        }
+        let is_ligature = !is_base_ligature && !is_mark_ligature;
+        let class = if is_ligature { gprops::LIGATURE } else { 0 };
+        let lig_id = if is_ligature {
+            self.buffer.allocate_lig_id()
+        } else {
+            0
+        };
+        let mut last_lig_id = self.buffer.cur().lig_id();
+        let mut last_components = usize::from(self.buffer.cur().lig_num_comps());
+        let mut so_far = last_components;
+        if is_ligature {
+            let cur = self.buffer.cur_mut();
+            cur.set_lig_props_for_ligature(lig_id, components as u8);
+            if cur.category == crate::unicode::props::GeneralCategory::Mn {
+                cur.category = crate::unicode::props::GeneralCategory::Lo;
+            }
+        }
+        self.replace_glyph_with_ligature(glyph, class);
+        for &p in &positions[1..count] {
+            // The glyphs up to the component were matched and charged
+            // already, so they are copied even past the budget, keeping
+            // the run whole.
+            while self.buffer.idx < p {
+                if is_ligature {
+                    let cur = self.buffer.cur_mut();
+                    let mut this = usize::from(cur.lig_comp());
+                    if this == 0 {
+                        this = last_components;
+                    }
+                    let new = so_far - last_components + this.min(last_components);
+                    cur.set_lig_props_for_mark(lig_id, new as u8);
+                }
+                self.buffer.next_glyph();
+            }
+            last_lig_id = self.buffer.cur().lig_id();
+            last_components = usize::from(self.buffer.cur().lig_num_comps_in_ligation());
+            so_far += last_components;
+            // Skip the component.
+            self.buffer.idx += 1;
+        }
+        if !is_mark_ligature && last_lig_id != 0 {
+            let start = self.buffer.idx;
+            let mut i = start;
+            while i < self.buffer.len() {
+                let info = &mut self.buffer.info[i];
+                if info.lig_id() != last_lig_id {
+                    break;
+                }
+                let this = usize::from(info.lig_comp());
+                if this == 0 {
+                    break;
+                }
+                let new = so_far - last_components + this.min(last_components);
+                info.set_lig_props_for_mark(lig_id, new as u8);
+                i += 1;
+            }
+            self.buffer.charge(i - start);
+        }
+        self.s.positions = positions;
+    }
+
+    /// Matches `backtrack` before `idx`, value 0 nearest; the start of the
+    /// match in the backtrack, or where examination stopped. O(count +
+    /// skipped glyphs).
+    pub fn match_backtrack(
+        &mut self,
+        backtrack_values: &Sequence,
+    ) -> std::result::Result<usize, usize> {
+        let mut at = self.buffer.backtrack_len();
+        if backtrack_values.is_empty() {
+            return Ok(at);
+        }
+        let matcher = Matcher::new(self, true);
+        for i in 0..backtrack_values.len() {
+            let found = prev(
+                &self.t,
+                self.buffer,
+                &matcher,
+                at,
+                Some(&|info: &GlyphInfo| backtrack_values.matches(i, info)),
+            );
+            at = found?;
+        }
+        Ok(at)
+    }
+
+    /// Matches `lookahead` from input position `start`; the end of the
+    /// match, or where examination stopped. O(count + skipped glyphs).
+    pub fn match_lookahead(
+        &mut self,
+        lookahead: &Sequence,
+        start: usize,
+    ) -> std::result::Result<usize, usize> {
+        if lookahead.is_empty() {
+            return Ok(start);
+        }
+        let matcher = Matcher::new(self, true);
+        let mut at = start - 1;
+        let end = self.buffer.len();
+        for i in 0..lookahead.len() {
+            let found = next(
+                &self.t,
+                self.buffer,
+                &matcher,
+                at,
+                end,
+                Some(&|info: &GlyphInfo| lookahead.matches(i, info)),
+            );
+            at = found?;
+        }
+        Ok(at + 1)
+    }
+
+    /// Applies a rule's lookup records to the `count` matched glyphs,
+    /// adjusting the match positions when a nested lookup changes the
+    /// glyph count, and moves to the end of the match, as HarfBuzz's
+    /// `apply_lookup`. O(records × nested lookups' work).
+    pub fn apply_lookup(&mut self, count: usize, records: &[u8], match_end: usize) {
+        let mut count = count;
+        let bl = self.buffer.backtrack_len() as i64;
+        let idx = self.buffer.idx as i64;
+        let mut end = bl + match_end as i64 - idx;
+        let delta0 = bl - idx;
+        let mut positions: Vec<i64> = self.s.positions[..count]
+            .iter()
+            .map(|&p| p as i64 + delta0)
+            .collect();
+        for record in records.chunks_exact(4) {
+            if !self.buffer.successful {
+                break;
+            }
+            let sequence = usize::from(u16::from_be_bytes([record[0], record[1]]));
+            let lookup = u16::from_be_bytes([record[2], record[3]]);
+            if sequence >= count {
+                self.buffer.charge(1);
+                continue;
+            }
+            let orig_len = (self.buffer.backtrack_len() + self.buffer.lookahead_len()) as i64;
+            if positions[sequence] >= orig_len {
+                self.buffer.charge(1);
+                continue;
+            }
+            if !self.buffer.move_to(positions[sequence] as usize) {
+                break;
+            }
+            if self.buffer.max_ops <= 0 {
+                break;
+            }
+            if !self.recurse(lookup) {
+                continue;
+            }
+            let new_len = (self.buffer.backtrack_len() + self.buffer.lookahead_len()) as i64;
+            let mut delta = new_len - orig_len;
+            if delta == 0 {
+                continue;
+            }
+            end += delta;
+            if end < positions[sequence] {
+                delta += positions[sequence] - end;
+                end = positions[sequence];
+            }
+            let mut next = sequence + 1;
+            if delta > 0 {
+                if delta as usize + count > MAX_CONTEXT {
+                    break;
+                }
+            } else {
+                delta = delta.max(next as i64 - count as i64);
+                next = (next as i64 - delta) as usize;
+            }
+            // Shift the positions after the recursed one by delta.
+            let tail: Vec<i64> = positions[next..count].to_vec();
+            let new_count = (count as i64 + delta) as usize;
+            positions.resize(new_count.max(count), 0);
+            let new_next = (next as i64 + delta) as usize;
+            positions.truncate(new_next);
+            positions.extend_from_slice(&tail);
+            count = new_count;
+            for j in sequence + 1..new_next {
+                positions[j] = positions[j - 1] + 1;
+            }
+            for p in &mut positions[new_next..count] {
+                *p += delta;
+            }
+        }
+        let _ = self.buffer.move_to(end.max(0) as usize);
+    }
+
+    /// Applies a context rule of `glyphs` input glyphs: `input` after the
+    /// first glyph, then its lookup records. A rule of no glyphs matches as
+    /// one of the first glyph alone and applies none of its records, as in
+    /// HarfBuzz. O(match + records).
+    pub fn context_rule(&mut self, glyphs: usize, input: &Sequence, records: &[u8]) -> bool {
+        let count = input.len() + 1;
+        if count > MAX_CONTEXT || !self.buffer.successful {
+            return false;
+        }
+        match self.match_input(count, input) {
+            Ok((end, _)) => {
+                self.buffer.unsafe_to_break(self.buffer.idx, end);
+                self.apply_lookup(glyphs, records, end);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Applies a chained context rule of `glyphs` input glyphs, as
+    /// [`Context::context_rule`]. O(match + records).
+    pub fn chain_rule(
+        &mut self,
+        glyphs: usize,
+        backtrack_values: &Sequence,
+        input: &Sequence,
+        lookahead: &Sequence,
+        records: &[u8],
+    ) -> bool {
+        let count = input.len() + 1;
+        if count > MAX_CONTEXT || !self.buffer.successful {
+            return false;
+        }
+        let Ok((match_end, _)) = self.match_input(count, input) else {
+            return false;
+        };
+        let Ok(end) = self.match_lookahead(lookahead, match_end) else {
+            return false;
+        };
+        let Ok(start) = self.match_backtrack(backtrack_values) else {
+            return false;
+        };
+        self.buffer.unsafe_to_break_from_outbuffer(start, end);
+        self.apply_lookup(glyphs, records, match_end);
+        true
+    }
+
+    /// Applies a context subtable (`GSUB` type 5, `GPOS` type 7).
+    /// O(rules × match).
+    pub fn context(&mut self, data: &[u8]) -> Result<bool> {
+        let glyph = self.buffer.cur().glyph;
+        match u16_at(data, 0)? {
+            1 | 2 => {
+                let format = u16_at(data, 0)?;
+                let coverage = layout::offset16(data, 2)?.unwrap_or(&[]);
+                let Some(index) = layout::coverage(coverage, glyph) else {
+                    return Ok(false);
+                };
+                let (set_index, kind, sets_at) = if format == 1 {
+                    (index, Values::Glyphs, 4)
+                } else {
+                    let classes = layout::offset16(data, 4)?.unwrap_or(&[]);
+                    (layout::class(classes, glyph), Values::Classes(classes), 6)
+                };
+                let set_count = u16_at(data, sets_at)?;
+                if set_index >= set_count {
+                    return Ok(false);
+                }
+                let Some(set) = layout::offset16(data, sets_at + 2 + 2 * usize::from(set_index))?
+                else {
+                    return Ok(false);
+                };
+                for r in 0..usize::from(u16_at(set, 0)?) {
+                    let Some(rule) = layout::offset16(set, 2 + 2 * r)? else {
+                        continue;
+                    };
+                    // A rule of no glyphs matches as one of the first
+                    // glyph alone, as in HarfBuzz.
+                    let glyphs = usize::from(u16_at(rule, 0)?);
+                    let records = usize::from(u16_at(rule, 2)?);
+                    let inputs = glyphs.saturating_sub(1);
+                    let values = crate::tables::slice(rule, 4, 2 * inputs)?;
+                    let records = crate::tables::slice(rule, 4 + 2 * inputs, 4 * records)?;
+                    if self.context_rule(glyphs, &Sequence { kind, values }, records) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            3 => {
+                let glyphs = usize::from(u16_at(data, 2)?);
+                let records = usize::from(u16_at(data, 4)?);
+                if glyphs == 0 {
+                    return Ok(false);
+                }
+                let coverages = crate::tables::slice(data, 6, 2 * glyphs)?;
+                let first = layout::offset16(data, 6)?.unwrap_or(&[]);
+                if layout::coverage(first, glyph).is_none() {
+                    return Ok(false);
+                }
+                let records = crate::tables::slice(data, 6 + 2 * glyphs, 4 * records)?;
+                let input = Sequence {
+                    kind: Values::Coverages(data),
+                    values: &coverages[2..],
+                };
+                Ok(self.context_rule(glyphs, &input, records))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Applies a chained context subtable (`GSUB` type 6, `GPOS` type 8).
+    /// O(rules × match).
+    pub fn chain_context(&mut self, data: &[u8]) -> Result<bool> {
+        let glyph = self.buffer.cur().glyph;
+        let format = u16_at(data, 0)?;
+        match format {
+            1 | 2 => {
+                let coverage = layout::offset16(data, 2)?.unwrap_or(&[]);
+                let Some(index) = layout::coverage(coverage, glyph) else {
+                    return Ok(false);
+                };
+                let (set_index, kinds, sets_at) = if format == 1 {
+                    (index, [Values::Glyphs; 3], 4)
+                } else {
+                    let classes = |at| layout::offset16(data, at).map(|c| c.unwrap_or(&[]));
+                    let (b, i, l) = (classes(4)?, classes(6)?, classes(8)?);
+                    (
+                        layout::class(i, glyph),
+                        [Values::Classes(b), Values::Classes(i), Values::Classes(l)],
+                        10,
+                    )
+                };
+                let set_count = u16_at(data, sets_at)?;
+                if set_index >= set_count {
+                    return Ok(false);
+                }
+                let Some(set) = layout::offset16(data, sets_at + 2 + 2 * usize::from(set_index))?
+                else {
+                    return Ok(false);
+                };
+                for r in 0..usize::from(u16_at(set, 0)?) {
+                    let Some(rule) = layout::offset16(set, 2 + 2 * r)? else {
+                        continue;
+                    };
+                    let mut at = 0;
+                    let array = |at: &mut usize, minus: usize| -> Result<&[u8]> {
+                        let count = usize::from(u16_at(rule, *at)?).saturating_sub(minus);
+                        let values = crate::tables::slice(rule, *at + 2, 2 * count)?;
+                        *at += 2 + 2 * count;
+                        Ok(values)
+                    };
+                    let back = array(&mut at, 0)?;
+                    let glyphs = usize::from(u16_at(rule, at)?);
+                    let input = array(&mut at, 1)?;
+                    let ahead = array(&mut at, 0)?;
+                    let record_count = usize::from(u16_at(rule, at)?);
+                    let records = crate::tables::slice(rule, at + 2, 4 * record_count)?;
+                    let applied = self.chain_rule(
+                        glyphs,
+                        &Sequence {
+                            kind: kinds[0],
+                            values: back,
+                        },
+                        &Sequence {
+                            kind: kinds[1],
+                            values: input,
+                        },
+                        &Sequence {
+                            kind: kinds[2],
+                            values: ahead,
+                        },
+                        records,
+                    );
+                    if applied {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            3 => {
+                let mut at = 2;
+                let array = |at: &mut usize| -> Result<&[u8]> {
+                    let count = usize::from(u16_at(data, *at)?);
+                    let values = crate::tables::slice(data, *at + 2, 2 * count)?;
+                    *at += 2 + 2 * count;
+                    Ok(values)
+                };
+                let back = array(&mut at)?;
+                let input = array(&mut at)?;
+                let ahead = array(&mut at)?;
+                let record_count = usize::from(u16_at(data, at)?);
+                let records = crate::tables::slice(data, at + 2, 4 * record_count)?;
+                if input.is_empty() {
+                    return Ok(false);
+                }
+                let first = u16_at(input, 0)?;
+                let covered = data
+                    .get(usize::from(first)..)
+                    .and_then(|coverage| layout::coverage(coverage, glyph))
+                    .is_some();
+                if !covered {
+                    return Ok(false);
+                }
+                let kind = Values::Coverages(data);
+                Ok(self.chain_rule(
+                    input.len() / 2,
+                    &Sequence { kind, values: back },
+                    &Sequence {
+                        kind,
+                        values: &input[2..],
+                    },
+                    &Sequence {
+                        kind,
+                        values: ahead,
+                    },
+                    records,
+                ))
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+/// Applies `lookup` (with its settings in `context.s`) over the whole
+/// run: forward through the output for `GSUB`, in place for `GPOS`, and
+/// backward in place for reverse chained substitutions. Each pass is
+/// charged len / 16. O(n × the lookup's work per glyph).
+pub fn apply_string(context: &mut Context, index: u16) {
+    let Some(lookup) = context.t.lookups.get(usize::from(index)) else {
+        return;
+    };
+    let buffer = &mut *context.buffer;
+    if buffer.is_empty() || context.s.lookup_mask == 0 {
+        return;
+    }
+    buffer.charge(buffer.len() / 16);
+    if !buffer.successful {
+        return;
+    }
+    context.s.lookup_props = lookup.props;
+    context.s.lookup_index = index;
+    let gsub = context.t.which == GSUB;
+    let reverse = gsub && lookup.kind == 8;
+    let digest = lookup.digest;
+    let props = lookup.props;
+    let applies = |t: &Tables, mask: u32, info: &GlyphInfo| {
+        digest.may_have(info.glyph) && info.mask & mask != 0 && t.check_glyph_property(info, props)
+    };
+    if !reverse {
+        if gsub {
+            context.buffer.clear_output();
+        }
+        context.buffer.idx = 0;
+        while context.buffer.successful {
+            let mask = context.s.lookup_mask;
+            let mut j = context.buffer.idx;
+            while j < context.buffer.len() && !applies(&context.t, mask, &context.buffer.info[j]) {
+                j += 1;
+            }
+            let skip = j - context.buffer.idx;
+            context.buffer.next_glyphs(skip);
+            if context.buffer.idx >= context.buffer.len() {
+                break;
+            }
+            if !context.apply_at(index) {
+                context.buffer.next_glyph();
+            }
+        }
+        if gsub {
+            context.buffer.sync();
+        }
+    } else {
+        context.buffer.idx = context.buffer.len() - 1;
+        loop {
+            let mask = context.s.lookup_mask;
+            if applies(&context.t, mask, context.buffer.cur()) {
+                context.apply_at(index);
+            }
+            if context.buffer.idx == 0 || !context.buffer.successful {
+                break;
+            }
+            context.buffer.idx -= 1;
+        }
+        context.buffer.idx = 0;
+    }
+}

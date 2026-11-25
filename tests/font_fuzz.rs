@@ -1,0 +1,223 @@
+//! Seeded mutation fuzzing of font opening, outlines, and rasters: the
+//! bundled fonts, and when `tools/fetch-data.sh` has fetched them, the
+//! HarfBuzz API test fonts and KaTeX's WOFF and WOFF2 fonts, each at most
+//! 64 KiB. Each of a fixed number of iterations mutates one seed with a
+//! generator seeded by the iteration, opens every face of the result (up
+//! to four), and at random coordinates loads the outlines, advances, and
+//! rasters of its first glyphs and some random ones, and reads its metrics,
+//! names, and character mapping, checking that nothing panics and that
+//! every raster stays within the size it reports. A failure prints the
+//! iteration, which reproduces its input. Missing fetched corpora print
+//! "not run"; the bundled seeds always run.
+
+use std::borrow::Cow;
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use faetype::container;
+use faetype::face::{Face, FaceInstance, Scratch};
+use faetype::outline::IDENTITY;
+use faetype::raster::{SUPERSAMPLE, UNIT};
+
+/// Mutated inputs in all.
+const ITERATIONS: u64 = 20_000;
+
+/// Seeds larger than this are left out, to keep iterations quick.
+const MAX_SEED: u64 = 64 << 10;
+
+/// A xorshift generator.
+struct Random(u64);
+
+impl Random {
+    fn new(seed: u64) -> Self {
+        Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    /// O(1).
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A value below `bound`, at least 1. O(1).
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound.max(1) as u64) as usize
+    }
+}
+
+/// Applies one to eight mutations: a flipped bit, a byte or a 16-bit
+/// field set to a boundary or random value, an inserted or deleted byte,
+/// a truncation, or a copied span. Fonts are mostly offsets and counts, so
+/// field-sized writes reach their checks. O(n).
+fn mutate(input: &[u8], random: &mut Random) -> Vec<u8> {
+    let mut data = input.to_vec();
+    for _ in 0..1 + random.below(8) {
+        if data.len() < 2 {
+            data.push(random.next() as u8);
+            continue;
+        }
+        let at = random.below(data.len() - 1);
+        match random.below(7) {
+            0 => data[at] ^= 1 << random.below(8),
+            1 => data[at] = [0, 0xff, 0x7f, 0x80, 1, random.next() as u8][random.below(6)],
+            2 => {
+                let value: u16 =
+                    [0, 0xffff, 0x7fff, 0x8000, 1, random.next() as u16][random.below(6)];
+                data[at..at + 2].copy_from_slice(&value.to_be_bytes());
+            }
+            3 => data.insert(at, random.next() as u8),
+            4 => {
+                data.remove(at);
+            }
+            5 => data.truncate(at.max(12)),
+            _ => {
+                let length = 1 + random.below(32.min(data.len() - at));
+                let span = data[at..at + length].to_vec();
+                let to = random.below(data.len());
+                data.splice(to..to, span);
+            }
+        }
+    }
+    data
+}
+
+/// Exercises every face of `data`. O(faces × glyphs tried × their cost).
+fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
+    let faces = container::faces(data).unwrap_or(1).min(4);
+    for index in 0..faces {
+        let Ok(face) = Face::parse(Cow::Owned(data.to_vec()), index) else {
+            continue;
+        };
+        let face = Arc::new(face);
+        let settings: Vec<_> = face
+            .axes()
+            .iter()
+            .map(|axis| {
+                let span = (axis.max - axis.min).max(1.0);
+                let value =
+                    axis.min - 0.1 * span + 1.2 * span * (random.below(1001) as f32 / 1000.0);
+                (axis.tag, value)
+            })
+            .collect();
+        let instance = FaceInstance::new(face.clone(), &settings);
+        let mut scratch = Scratch::default();
+        let mut commands = Vec::new();
+        let mut lines = Vec::new();
+        let count = face.glyph_count;
+        let random_glyphs: Vec<u16> = (0..8)
+            .map(|_| random.below(usize::from(count)) as u16)
+            .collect();
+        let glyphs = (0..count.min(24)).chain(random_glyphs);
+        for glyph in glyphs {
+            commands.clear();
+            let _ = instance.outline(glyph, IDENTITY, &mut scratch, &mut commands);
+            let _ = instance.advance(glyph, &mut scratch);
+            lines.clear();
+            let size = [1.0, 7.5, 16.0, 31.25, 120.0][random.below(5)];
+            let phase = [random.below(4) as f32 / 4.0, random.below(4) as f32 / 4.0];
+            if let Some(raster) = instance.raster(glyph, size, phase, &mut scratch, &mut lines) {
+                let factor = if raster.overlap {
+                    SUPERSAMPLE as i32
+                } else {
+                    1
+                };
+                let width = raster.raster.width as i32 * UNIT * factor;
+                let height = raster.raster.height as i32 * UNIT * factor;
+                let inside = |x: i32, y: i32| (0..=width).contains(&x) && (0..=height).contains(&y);
+                if let Some(line) = lines
+                    .iter()
+                    .find(|l| !inside(l.x0, l.y0) || !inside(l.x1, l.y1))
+                {
+                    return Err(format!(
+                        "glyph {glyph}'s line {line:?} leaves its {width} × {height} raster"
+                    ));
+                }
+            }
+        }
+        let _ = instance.metrics();
+        for c in ['A', 'é', '\u{a0}', '€', '中', '😀', '\u{f041}'] {
+            let _ = face.glyph(c);
+            let _ = face.variant(c, '\u{fe0f}');
+        }
+        let _ = face.name(1);
+        let _ = face.stat();
+        let _ = face.gasp(12);
+        let _ = face.vertical_origin(1);
+    }
+    Ok(())
+}
+
+/// The fetched files under `dir` with one of `extensions`, at most
+/// `MAX_SEED` bytes, or `None` when `dir` is absent. O(f log f).
+fn seeds(dir: &Path, extensions: &[&str]) -> Option<Vec<Vec<u8>>> {
+    let mut paths: Vec<_> = fs::read_dir(dir)
+        .ok()?
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| extensions.contains(&e))
+        })
+        .filter(|path| fs::metadata(path).is_ok_and(|m| m.len() <= MAX_SEED))
+        .collect();
+    paths.sort();
+    Some(paths.iter().map(|path| fs::read(path).unwrap()).collect())
+}
+
+/// O(ITERATIONS × an iteration's cost).
+fn main() -> ExitCode {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data");
+    let mut corpus: Vec<Vec<u8>> = [
+        include_bytes!("fonts/ComicMono.ttf").as_slice(),
+        include_bytes!("fonts/ComicMono-Bold.ttf").as_slice(),
+        include_bytes!("fonts/ComicNeue-Regular.ttf").as_slice(),
+        include_bytes!("fonts/ComicNeue-Bold.ttf").as_slice(),
+    ]
+    .iter()
+    .map(|font| font.to_vec())
+    .collect();
+    let mut not_run = Vec::new();
+    for (dir, extensions) in [
+        ("harfbuzz/test/api/fonts", &["ttf", "otf"][..]),
+        ("katex/fonts", &["woff", "woff2"][..]),
+    ] {
+        match seeds(&data.join(dir), extensions) {
+            Some(found) => corpus.extend(found),
+            None => not_run.push(dir),
+        }
+    }
+    let mut failed = Vec::new();
+    for iteration in 0..ITERATIONS {
+        let mut random = Random::new(iteration);
+        let seed = &corpus[random.below(corpus.len())];
+        let input = mutate(seed, &mut random);
+        let outcome = catch_unwind(AssertUnwindSafe(|| exercise(&input, &mut random)));
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(failure)) => failed.push(format!("iteration {iteration}: {failure}")),
+            Err(_) => failed.push(format!("iteration {iteration}: panicked")),
+        }
+    }
+    for dir in &not_run {
+        println!("font_fuzz: not run: target/data/{dir} is absent");
+    }
+    for failure in failed.iter().take(40) {
+        println!("FAILED: {failure}");
+    }
+    println!(
+        "font_fuzz: {} iterations over {} seeds, {} failed",
+        ITERATIONS,
+        corpus.len(),
+        failed.len()
+    );
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

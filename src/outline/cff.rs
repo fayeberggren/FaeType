@@ -1,0 +1,999 @@
+//! The Type 2 charstring interpreter of `CFF ` and `CFF2` (Adobe TN 5177,
+//! the CFF2 chapter), bounded as HarfBuzz bounds it
+//! (`hb-cff-interp-cs-common.hh`): an operand stack of 48 in CFF and 513 in
+//! CFF2, subroutines nested at most 10 deep, and at most 200,000 operators
+//! and operands per glyph, counted across its subroutine calls and `seac`
+//! components (`HB_CFF_MAX_OPS`).
+//!
+//! It draws every path operator, `flex` and its variants as their two
+//! curves, and `seac` as its base glyph and accent through Standard
+//! Encoding and the charset; collects stem hints (`hstem`, `vstem`, their
+//! `hm` forms, and `hintmask`'s masks) for grid fitting, dropping them for
+//! a negative width other than an edge hint's −20 or −21 or more than 96
+//! stems, and clamping the rest to the glyph's bounds; skips `cntrmask`
+//! and `dotsection`; and evaluates CFF2's `blend` against the instance's
+//! region scalars under the item variation data `vsindex` selects. The
+//! deprecated arithmetic and storage operators fail the glyph, as in
+//! HarfBuzz.
+
+use super::super::tables::cff::{Cff, Index, standard_sid};
+use super::super::tables::var::Store;
+use super::super::tables::{Error, Result};
+use super::{Hints, Info, Kind, MAX_STEMS, Pen, Point, Stem};
+
+/// The operand stack's depth in CFF and in CFF2.
+pub const CFF_STACK: usize = 48;
+pub const CFF2_STACK: usize = 513;
+/// The deepest subroutine nesting.
+pub const MAX_SUBR_DEPTH: u32 = 10;
+/// The most operators and operands one glyph may execute.
+pub const MAX_OPS: u32 = 200_000;
+
+/// The table a charstring runs against: its bytes and structure, and for
+/// CFF2 its item variation store with the instance's region scalars.
+#[derive(Clone, Copy, Debug)]
+pub struct Source<'a> {
+    pub data: &'a [u8],
+    pub cff: &'a Cff,
+    pub store: Option<Store<'a>>,
+    pub scalars: &'a [f32],
+}
+
+/// Draws `glyph` into `pen`, its stem hints into `hints`. O(o) for the o
+/// operators and operands it executes.
+pub fn outline(source: &Source, glyph: u16, hints: &mut Hints, pen: &mut Pen) -> Result<Info> {
+    hints.clear();
+    let mut machine = Machine::new(source, glyph, pen, Some(hints))?;
+    machine.glyph(glyph)?;
+    let bounds = machine.bounds;
+    let valid = machine.hints_valid;
+    machine.pen.close();
+    if let Some(hints) = machine.hints.take() {
+        if !valid || hints.stems.len() > MAX_STEMS {
+            hints.clear();
+        } else if let Some([x0, y0, x1, y1]) = bounds {
+            for stem in &mut hints.stems {
+                let (low, high) = if stem.horizontal { (y0, y1) } else { (x0, x1) };
+                stem.position = stem.position.clamp(low, high);
+                if stem.width >= 0.0 {
+                    stem.width = stem.width.min(high - stem.position);
+                }
+            }
+        }
+    }
+    Ok(Info {
+        kind: if source.cff.cff2 {
+            Kind::Cff2
+        } else {
+            Kind::Cff
+        },
+        overlap_flag: false,
+    })
+}
+
+/// A subroutine's bias, by its INDEX's count.
+fn bias(count: u32) -> i32 {
+    if count < 1240 {
+        107
+    } else if count < 33_900 {
+        1131
+    } else {
+        32_768
+    }
+}
+
+/// How a charstring ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    /// It ran out, or a subroutine returned.
+    Return,
+    /// `endchar`.
+    End,
+}
+
+struct Machine<'s, 'p, 'o, 'h> {
+    source: &'s Source<'s>,
+    pen: &'p mut Pen<'o>,
+    hints: Option<&'h mut Hints>,
+    hints_valid: bool,
+    stack: Vec<f32>,
+    limit: usize,
+    point: Point,
+    open: bool,
+    stems: usize,
+    width_done: bool,
+    ops: u32,
+    local: Option<(Index, u32)>,
+    vsindex: u16,
+    in_seac: bool,
+    /// The bounds of the points drawn, x min, y min, x max, y max.
+    bounds: Option<[f32; 4]>,
+}
+
+impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
+    fn new(
+        source: &'s Source<'s>,
+        glyph: u16,
+        pen: &'p mut Pen<'o>,
+        hints: Option<&'h mut Hints>,
+    ) -> Result<Self> {
+        let cff2 = source.cff.cff2;
+        let mut machine = Machine {
+            source,
+            pen,
+            hints,
+            hints_valid: true,
+            stack: Vec::with_capacity(if cff2 { CFF2_STACK } else { CFF_STACK }),
+            limit: if cff2 { CFF2_STACK } else { CFF_STACK },
+            point: [0.0, 0.0],
+            open: false,
+            stems: 0,
+            width_done: cff2,
+            ops: 0,
+            local: None,
+            vsindex: 0,
+            in_seac: false,
+            bounds: None,
+        };
+        machine.select(glyph)?;
+        Ok(machine)
+    }
+
+    /// Takes the local subroutines and default `vsindex` of `glyph`'s font.
+    fn select(&mut self, glyph: u16) -> Result<()> {
+        let font = self.source.cff.font(self.source.data, glyph)?;
+        let private = self.source.cff.fonts[font];
+        self.local = private.subrs;
+        self.vsindex = private.vsindex;
+        Ok(())
+    }
+
+    /// Runs `glyph`'s charstring from a fresh state.
+    fn glyph(&mut self, glyph: u16) -> Result<()> {
+        let code = self.source.cff.charstring(self.source.data, glyph)?;
+        self.run(code, 0)?;
+        Ok(())
+    }
+
+    fn push(&mut self, value: f32) -> Result<()> {
+        if self.stack.len() == self.limit {
+            return Err(Error::Limit("charstring operand stack"));
+        }
+        self.stack.push(value);
+        Ok(())
+    }
+
+    fn count(&mut self) -> Result<()> {
+        self.ops += 1;
+        if self.ops > MAX_OPS {
+            return Err(Error::Limit("charstring operations"));
+        }
+        Ok(())
+    }
+
+    /// Drops the width before the first stack-clearing operator of a CFF
+    /// charstring, present when the operands are one more than `expected`
+    /// allows, by parity when `pairs`.
+    fn width(&mut self, expected: usize, pairs: bool) {
+        if self.width_done {
+            return;
+        }
+        self.width_done = true;
+        let extra = if pairs {
+            self.stack.len() % 2 == 1
+        } else {
+            self.stack.len() > expected
+        };
+        if extra && !self.stack.is_empty() {
+            self.stack.remove(0);
+        }
+    }
+
+    /// Takes `p`, in the charstring's units, into the bounds of the points
+    /// drawn, where `seac` moves its accent by the pen's offset.
+    fn grow(&mut self, p: Point) {
+        let [x, y] = [p[0] + self.pen.offset[0], p[1] + self.pen.offset[1]];
+        let bounds = self.bounds.get_or_insert([x, y, x, y]);
+        *bounds = [
+            bounds[0].min(x),
+            bounds[1].min(y),
+            bounds[2].max(x),
+            bounds[3].max(y),
+        ];
+    }
+
+    fn move_by(&mut self, dx: f32, dy: f32) {
+        self.point = [self.point[0] + dx, self.point[1] + dy];
+        self.pen.move_to(self.point);
+        self.open = true;
+        self.grow(self.point);
+    }
+
+    /// Opens a contour at the current point if none is open.
+    fn ensure_open(&mut self) {
+        if !self.open {
+            self.pen.move_to(self.point);
+            self.open = true;
+        }
+    }
+
+    fn line_by(&mut self, dx: f32, dy: f32) {
+        self.ensure_open();
+        self.point = [self.point[0] + dx, self.point[1] + dy];
+        self.pen.line_to(self.point);
+        self.grow(self.point);
+    }
+
+    fn curve_by(&mut self, d: [f32; 6]) {
+        self.ensure_open();
+        let [x, y] = self.point;
+        let c0 = [x + d[0], y + d[1]];
+        let c1 = [c0[0] + d[2], c0[1] + d[3]];
+        let end = [c1[0] + d[4], c1[1] + d[5]];
+        self.pen.cubic_to(c0, c1, end);
+        self.point = end;
+        for p in [c0, c1, end] {
+            self.grow(p);
+        }
+    }
+
+    fn close(&mut self) {
+        if self.open {
+            self.pen.close();
+            self.open = false;
+        }
+    }
+
+    /// Records the stems of the operands, horizontal ones for `hstem`.
+    fn stems(&mut self, horizontal: bool) {
+        self.width(0, true);
+        let mut edge = 0.0;
+        for pair in self.stack.chunks_exact(2) {
+            let position = edge + pair[0];
+            let width = pair[1];
+            edge = position + width;
+            if width < 0.0 && width != -20.0 && width != -21.0 {
+                self.hints_valid = false;
+            }
+            if !self.in_seac {
+                if let Some(hints) = self.hints.as_deref_mut() {
+                    hints.stems.push(Stem {
+                        horizontal,
+                        position,
+                        width,
+                    });
+                }
+            }
+        }
+        self.stems += self.stack.len() / 2;
+        self.stack.clear();
+    }
+
+    /// CFF2's `blend`: n values, each followed later by a delta per region
+    /// of the selected item variation data, then n. O(n × k) for k regions.
+    fn blend(&mut self) -> Result<()> {
+        let n = self
+            .stack
+            .pop()
+            .ok_or(Error::Malformed("blend without a count"))?;
+        let n = n.max(0.0) as usize;
+        let store = self
+            .source
+            .store
+            .ok_or(Error::Malformed("blend without a store"))?;
+        let regions = store.data_regions(self.vsindex)?;
+        let k = regions.len() / 2;
+        let total = n
+            .checked_mul(k + 1)
+            .ok_or(Error::Malformed("blend count"))?;
+        if total > self.stack.len() {
+            return Err(Error::Malformed("blend operands"));
+        }
+        let base = self.stack.len() - total;
+        for value in 0..n {
+            let mut sum = self.stack[base + value];
+            for region in 0..k {
+                let delta = self.stack[base + n + value * k + region];
+                let index = usize::from(u16::from_be_bytes([
+                    regions[2 * region],
+                    regions[2 * region + 1],
+                ]));
+                sum += delta * self.source.scalars.get(index).copied().unwrap_or(0.0);
+            }
+            self.stack[base + value] = sum;
+        }
+        self.stack.truncate(base + n);
+        Ok(())
+    }
+
+    /// Runs `code`, `depth` subroutines deep. O(o) for its operations.
+    fn run(&mut self, code: &[u8], depth: u32) -> Result<Flow> {
+        let cff2 = self.source.cff.cff2;
+        let mut at = 0;
+        let byte = |at: &mut usize| -> Result<u8> {
+            let value = *code
+                .get(*at)
+                .ok_or(Error::Malformed("charstring truncated"))?;
+            *at += 1;
+            Ok(value)
+        };
+        while at < code.len() {
+            self.count()?;
+            let b0 = byte(&mut at)?;
+            match b0 {
+                28 => {
+                    let value = i16::from_be_bytes([byte(&mut at)?, byte(&mut at)?]);
+                    self.push(f32::from(value))?;
+                }
+                32..=246 => self.push(f32::from(i16::from(b0) - 139))?,
+                247..=250 => {
+                    let value = (i32::from(b0) - 247) * 256 + i32::from(byte(&mut at)?) + 108;
+                    self.push(value as f32)?;
+                }
+                251..=254 => {
+                    let value = -(i32::from(b0) - 251) * 256 - i32::from(byte(&mut at)?) - 108;
+                    self.push(value as f32)?;
+                }
+                255 => {
+                    let bytes = [
+                        byte(&mut at)?,
+                        byte(&mut at)?,
+                        byte(&mut at)?,
+                        byte(&mut at)?,
+                    ];
+                    self.push(i32::from_be_bytes(bytes) as f32 / 65536.0)?;
+                }
+                1 | 18 => self.stems(true),
+                3 | 23 => self.stems(false),
+                19 | 20 => {
+                    // Operands before a mask are an implied vstem.
+                    if !self.stack.is_empty() {
+                        self.stems(false);
+                    }
+                    self.width(0, true);
+                    self.stack.clear();
+                    let length = self.stems.div_ceil(8);
+                    let mask = code
+                        .get(at..at + length)
+                        .ok_or(Error::Malformed("hintmask truncated"))?;
+                    at += length;
+                    if b0 == 19 && !self.in_seac && length <= MAX_STEMS / 8 {
+                        let mut bytes = [0; MAX_STEMS / 8];
+                        bytes[..length].copy_from_slice(mask);
+                        let command = self.pen.len();
+                        if let Some(hints) = self.hints.as_deref_mut() {
+                            hints.masks.push((command, bytes));
+                        }
+                    }
+                }
+                21 => {
+                    self.width(2, false);
+                    let [dx, dy] = self.operands::<2>()?;
+                    self.close();
+                    self.move_by(dx, dy);
+                    self.stack.clear();
+                }
+                22 | 4 => {
+                    self.width(1, false);
+                    let [d] = self.operands::<1>()?;
+                    self.close();
+                    if b0 == 22 {
+                        self.move_by(d, 0.0)
+                    } else {
+                        self.move_by(0.0, d)
+                    }
+                    self.stack.clear();
+                }
+                5 => {
+                    let stack = std::mem::take(&mut self.stack);
+                    for pair in stack.chunks_exact(2) {
+                        self.line_by(pair[0], pair[1]);
+                    }
+                    self.restore(stack);
+                }
+                6 | 7 => {
+                    let stack = std::mem::take(&mut self.stack);
+                    let mut horizontal = b0 == 6;
+                    for &d in &stack {
+                        if horizontal {
+                            self.line_by(d, 0.0)
+                        } else {
+                            self.line_by(0.0, d)
+                        }
+                        horizontal = !horizontal;
+                    }
+                    self.restore(stack);
+                }
+                8 => {
+                    let stack = std::mem::take(&mut self.stack);
+                    for six in stack.chunks_exact(6) {
+                        self.curve_by(six.try_into().expect("six"));
+                    }
+                    self.restore(stack);
+                }
+                24 => {
+                    let stack = std::mem::take(&mut self.stack);
+                    if stack.len() >= 8 {
+                        let curves = (stack.len() - 2) / 6;
+                        for six in stack[..curves * 6].chunks_exact(6) {
+                            self.curve_by(six.try_into().expect("six"));
+                        }
+                        let rest = &stack[curves * 6..];
+                        self.line_by(rest[0], rest[1]);
+                    }
+                    self.restore(stack);
+                }
+                25 => {
+                    let stack = std::mem::take(&mut self.stack);
+                    if stack.len() >= 8 {
+                        let lines = (stack.len() - 6) / 2;
+                        for pair in stack[..lines * 2].chunks_exact(2) {
+                            self.line_by(pair[0], pair[1]);
+                        }
+                        let six = &stack[lines * 2..lines * 2 + 6];
+                        self.curve_by(six.try_into().expect("six"));
+                    }
+                    self.restore(stack);
+                }
+                26 | 27 => {
+                    // vvcurveto: dx1? {dya dxb dyb dyc}+; hhcurveto: dy1?
+                    // {dxa dxb dyb dxc}+.
+                    let stack = std::mem::take(&mut self.stack);
+                    let mut args = &stack[..];
+                    let mut first = 0.0;
+                    if args.len() % 4 == 1 {
+                        first = args[0];
+                        args = &args[1..];
+                    }
+                    for four in args.chunks_exact(4) {
+                        let d = if b0 == 26 {
+                            [first, four[0], four[1], four[2], 0.0, four[3]]
+                        } else {
+                            [four[0], first, four[1], four[2], four[3], 0.0]
+                        };
+                        self.curve_by(d);
+                        first = 0.0;
+                    }
+                    self.restore(stack);
+                }
+                30 | 31 => {
+                    // Curves alternating between starting vertical and
+                    // horizontal; the last may take a fifth operand.
+                    let stack = std::mem::take(&mut self.stack);
+                    let mut horizontal = b0 == 31;
+                    let mut index = 0;
+                    while index + 4 <= stack.len() {
+                        let a = &stack[index..index + 4];
+                        let last = if stack.len() - index == 5 {
+                            stack[index + 4]
+                        } else {
+                            0.0
+                        };
+                        let d = if horizontal {
+                            [a[0], 0.0, a[1], a[2], last, a[3]]
+                        } else {
+                            [0.0, a[0], a[1], a[2], a[3], last]
+                        };
+                        self.curve_by(d);
+                        horizontal = !horizontal;
+                        index += 4;
+                    }
+                    self.restore(stack);
+                }
+                10 | 29 => {
+                    let index = self
+                        .stack
+                        .pop()
+                        .ok_or(Error::Malformed("callsubr without an index"))?;
+                    if depth + 1 > MAX_SUBR_DEPTH {
+                        return Err(Error::Limit("subroutine nesting"));
+                    }
+                    let subrs = if b0 == 10 {
+                        self.local
+                            .ok_or(Error::Malformed("callsubr without local subrs"))?
+                            .0
+                    } else {
+                        self.source.cff.global_subrs
+                    };
+                    let number = i64::from(index as i32) + i64::from(bias(subrs.count));
+                    let number =
+                        u32::try_from(number).map_err(|_| Error::Malformed("subroutine number"))?;
+                    let subr = subrs.get(self.source.data, number)?;
+                    if self.run(subr, depth + 1)? == Flow::End {
+                        return Ok(Flow::End);
+                    }
+                }
+                11 => {
+                    if cff2 {
+                        return Err(Error::Malformed("return in CFF2"));
+                    }
+                    return Ok(Flow::Return);
+                }
+                14 => {
+                    if cff2 {
+                        return Err(Error::Malformed("endchar in CFF2"));
+                    }
+                    // A width before endchar makes one or five operands.
+                    if !self.width_done {
+                        self.width_done = true;
+                        if matches!(self.stack.len(), 1 | 5) {
+                            self.stack.remove(0);
+                        }
+                    }
+                    if self.stack.len() == 4 {
+                        self.seac()?;
+                    }
+                    self.stack.clear();
+                    self.close();
+                    return Ok(Flow::End);
+                }
+                15 if cff2 => {
+                    let [index] = self.operands::<1>()?;
+                    self.vsindex = index.clamp(0.0, 65535.0) as u16;
+                    self.stack.clear();
+                }
+                16 if cff2 => self.blend()?,
+                12 => {
+                    let b1 = byte(&mut at)?;
+                    let s = std::mem::take(&mut self.stack);
+                    match (b1, s.len()) {
+                        (0, _) => {}
+                        (35, 13) => {
+                            self.curve_by(s[0..6].try_into().expect("six"));
+                            self.curve_by(s[6..12].try_into().expect("six"));
+                        }
+                        (34, 7) => {
+                            self.curve_by([s[0], 0.0, s[1], s[2], s[3], 0.0]);
+                            self.curve_by([s[4], 0.0, s[5], -s[2], s[6], 0.0]);
+                        }
+                        (36, 9) => {
+                            self.curve_by([s[0], s[1], s[2], s[3], s[4], 0.0]);
+                            let dy6 = -(s[1] + s[3] + s[7]);
+                            self.curve_by([s[5], 0.0, s[6], s[7], s[8], dy6]);
+                        }
+                        (37, 11) => {
+                            let dx: f32 = s[0..10].iter().step_by(2).sum();
+                            let dy: f32 = s[1..10].iter().step_by(2).sum();
+                            self.curve_by(s[0..6].try_into().expect("six"));
+                            let (dx6, dy6) = if dx.abs() > dy.abs() {
+                                (s[10], -dy)
+                            } else {
+                                (-dx, s[10])
+                            };
+                            self.curve_by([s[6], s[7], s[8], s[9], dx6, dy6]);
+                        }
+                        (34..=37, _) => return Err(Error::Malformed("flex operands")),
+                        _ => return Err(Error::Unsupported("charstring operator")),
+                    }
+                    self.restore(s);
+                }
+                _ => return Err(Error::Malformed("charstring operator")),
+            }
+        }
+        Ok(Flow::Return)
+    }
+
+    /// Gives the stack back, cleared, keeping its allocation.
+    fn restore(&mut self, mut stack: Vec<f32>) {
+        stack.clear();
+        self.stack = stack;
+    }
+
+    /// The top `N` operands, which must all be there.
+    fn operands<const N: usize>(&self) -> Result<[f32; N]> {
+        if self.stack.len() < N {
+            return Err(Error::Malformed("charstring operands"));
+        }
+        Ok(self.stack[self.stack.len() - N..].try_into().expect("N"))
+    }
+
+    /// `seac`: the base glyph of Standard Encoding code `bchar`, then the
+    /// accent of `achar` moved by (adx, ady), from the operands adx, ady,
+    /// bchar, achar; a seac inside a seac fails, as in HarfBuzz.
+    fn seac(&mut self) -> Result<()> {
+        if self.in_seac {
+            return Err(Error::Malformed("seac within seac"));
+        }
+        let [adx, ady, bchar, achar] = self.operands::<4>()?;
+        let code = |value: f32| -> Result<u16> {
+            let sid = standard_sid(value.clamp(0.0, 255.0) as u8);
+            let glyph = self.source.cff.glyph_of_sid(self.source.data, sid);
+            match glyph {
+                Some(glyph) if glyph != 0 => Ok(glyph),
+                _ => Err(Error::Malformed("seac glyph")),
+            }
+        };
+        let (base, accent) = (code(bchar)?, code(achar)?);
+        self.stack.clear();
+        self.close();
+        let saved = (self.local, self.vsindex, self.width_done, self.stems);
+        self.in_seac = true;
+        for (glyph, offset) in [(base, [0.0, 0.0]), (accent, [adx, ady])] {
+            self.select(glyph)?;
+            self.point = [0.0, 0.0];
+            self.width_done = false;
+            self.stems = 0;
+            self.pen.offset = offset;
+            let code = self.source.cff.charstring(self.source.data, glyph)?;
+            self.run(code, 0)?;
+            self.stack.clear();
+            self.close();
+        }
+        self.pen.offset = [0.0, 0.0];
+        (self.local, self.vsindex, self.width_done, self.stems) = saved;
+        self.in_seac = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::super::super::tables::cff::tests::{index, int};
+    use super::super::super::tables::var::tests::store;
+    use super::super::{Command, IDENTITY};
+    use super::*;
+
+    /// A name-keyed CFF of `charstrings` with global and local subrs.
+    /// O(n).
+    pub fn cff1(charstrings: &[Vec<u8>], global: &[Vec<u8>], local: &[Vec<u8>]) -> Vec<u8> {
+        let global = index(global);
+        let charstrings = index(charstrings);
+        let local = index(local);
+        // Header, a one-name INDEX, a Top DICT INDEX of 17 bytes, and an
+        // empty String INDEX come first.
+        let at_charstrings = 4 + 6 + 22 + 2 + global.len();
+        let private = [int(6), vec![19]].concat();
+        let at_private = at_charstrings + charstrings.len();
+        let top = [
+            int(at_charstrings as i32),
+            vec![17],
+            int(6),
+            int(at_private as i32),
+            vec![18],
+        ]
+        .concat();
+        assert_eq!(top.len(), 17);
+        let mut out = vec![1, 0, 4, 1];
+        out.extend(index(&[b"T".to_vec()]));
+        out.extend(index(&[top]));
+        out.extend(index(&[]));
+        out.extend(global);
+        out.extend(charstrings);
+        out.extend(private);
+        out.extend(local);
+        out
+    }
+
+    /// A CFF2 of `charstrings` over one axis, whose store has one region
+    /// peaking at 1. O(n).
+    pub fn cff2(charstrings: &[Vec<u8>]) -> Vec<u8> {
+        let index2 = |objects: &[Vec<u8>]| {
+            let mut out = (objects.len() as u32).to_be_bytes().to_vec();
+            out.extend(&index(objects)[2..]);
+            out
+        };
+        let charstrings = index2(charstrings);
+        let at_charstrings = 5 + 19 + 4;
+        let at_fd_array = at_charstrings + charstrings.len();
+        let fd = [int(0), int(0), vec![18]].concat();
+        let fd_array = index2(&[fd]);
+        let at_store = at_fd_array + fd_array.len();
+        let variation = store(1, &[vec![(0, 16384, 16384)]], &[], false);
+        let top = [
+            int(at_charstrings as i32),
+            vec![17],
+            int(at_fd_array as i32),
+            vec![12, 36],
+            int(at_store as i32),
+            vec![24],
+        ]
+        .concat();
+        assert_eq!(top.len(), 19);
+        let mut out = vec![2, 0, 5, 0, 19];
+        out.extend(top);
+        out.extend([0, 0, 0, 0]);
+        out.extend(charstrings);
+        out.extend(fd_array);
+        out.extend((variation.len() as u16).to_be_bytes());
+        out.extend(variation);
+        out
+    }
+
+    /// A charstring number.
+    fn n(value: i32) -> Vec<u8> {
+        if (-107..=107).contains(&value) {
+            vec![(value + 139) as u8]
+        } else {
+            let mut out = vec![28];
+            out.extend((value as i16).to_be_bytes());
+            out
+        }
+    }
+
+    fn code(parts: &[Vec<u8>]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    /// The commands of `glyph` and its hints, at region `scalars`.
+    fn run(table: &[u8], cff2: bool, glyph: u16, scalars: &[f32]) -> Result<(Vec<Command>, Hints)> {
+        let cff = Cff::parse(table, cff2)?;
+        let store = cff
+            .variation_store(table)
+            .map(|data| Store::new(data).unwrap());
+        let source = Source {
+            data: table,
+            cff: &cff,
+            store,
+            scalars,
+        };
+        let mut out = Vec::new();
+        let mut hints = Hints::default();
+        let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+        outline(&source, glyph, &mut hints, &mut pen)?;
+        Ok((out, hints))
+    }
+
+    #[test]
+    fn draws_path_operators_after_the_width() {
+        // Width 500, rmoveto (10, 20), rlineto (100, 0), hvcurveto, then an
+        // hmoveto that closes the first contour, vlineto, endchar.
+        let glyph = code(&[
+            n(500),
+            n(10),
+            n(20),
+            vec![21],
+            n(100),
+            n(0),
+            vec![5],
+            n(10),
+            n(20),
+            n(30),
+            n(40),
+            vec![31],
+            n(50),
+            vec![22],
+            n(60),
+            n(-70),
+            vec![7],
+            vec![14],
+        ]);
+        let table = cff1(&[vec![14], glyph], &[], &[]);
+        let (commands, _) = run(&table, false, 1, &[]).unwrap();
+        assert_eq!(
+            commands,
+            [
+                Command::Move([10.0, 20.0]),
+                Command::Line([110.0, 20.0]),
+                Command::Cubic([120.0, 20.0], [140.0, 50.0], [140.0, 90.0]),
+                Command::Close,
+                Command::Move([190.0, 90.0]),
+                Command::Line([190.0, 150.0]),
+                Command::Line([120.0, 150.0]),
+                Command::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_subroutines_with_their_bias_and_collects_hints() {
+        // Local subr 0 (biased −107) draws a line and returns; global subr
+        // 1 (−106) calls it.
+        let local = vec![code(&[n(5), n(5), vec![5, 11]])];
+        let global = vec![vec![11], code(&[n(-107), vec![10, 11]])];
+        // hstem with a width and two stems, then hintmask with an implied
+        // vstem: three stems, one mask byte.
+        let glyph = code(&[
+            n(400),
+            n(10),
+            n(20),
+            n(5),
+            n(-21),
+            vec![18],
+            n(30),
+            n(40),
+            vec![19],
+            vec![0b1010_0000],
+            n(0),
+            n(0),
+            vec![21],
+            n(-106),
+            vec![29],
+            vec![14],
+        ]);
+        let table = cff1(&[vec![14], glyph], &global, &local);
+        let (commands, hints) = run(&table, false, 1, &[]).unwrap();
+        assert_eq!(commands[1], Command::Line([5.0, 5.0]));
+        assert_eq!(hints.stems.len(), 3);
+        assert_eq!(
+            hints.stems[1],
+            Stem {
+                horizontal: true,
+                position: 5.0,
+                width: -21.0
+            }
+        );
+        assert!(!hints.stems[2].horizontal);
+        assert_eq!(
+            hints.masks,
+            [(0, [0b1010_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])]
+        );
+        // Stems are clamped to the glyph's bounds: the first at y 10 lies
+        // above the line's y of 5.
+        assert_eq!(hints.stems[0].position, 5.0);
+    }
+
+    #[test]
+    fn drops_hints_with_a_negative_width_other_than_an_edge() {
+        let glyph = code(&[
+            n(10),
+            n(-5),
+            vec![1],
+            n(0),
+            n(0),
+            vec![21],
+            n(5),
+            n(5),
+            vec![5, 14],
+        ]);
+        let table = cff1(&[vec![14], glyph], &[], &[]);
+        let (_, hints) = run(&table, false, 1, &[]).unwrap();
+        assert!(hints.stems.is_empty());
+    }
+
+    #[test]
+    fn draws_flex_as_two_curves() {
+        let flex = code(&[
+            n(0),
+            n(0),
+            vec![21],
+            n(1),
+            n(2),
+            n(3),
+            n(4),
+            n(5),
+            n(6),
+            n(7),
+            n(8),
+            n(9),
+            n(10),
+            n(11),
+            n(12),
+            n(50),
+            vec![12, 35],
+            n(1),
+            n(2),
+            n(3),
+            n(4),
+            n(5),
+            n(6),
+            n(7),
+            vec![12, 34],
+            n(1),
+            n(1),
+            n(1),
+            n(1),
+            n(1),
+            n(1),
+            n(1),
+            n(1),
+            n(1),
+            n(1),
+            n(9),
+            vec![12, 37],
+            vec![14],
+        ]);
+        let table = cff1(&[vec![14], flex], &[], &[]);
+        let (commands, _) = run(&table, false, 1, &[]).unwrap();
+        assert_eq!(
+            commands[1],
+            Command::Cubic([1.0, 2.0], [4.0, 6.0], [9.0, 12.0])
+        );
+        assert_eq!(
+            commands[2],
+            Command::Cubic([16.0, 20.0], [25.0, 30.0], [36.0, 42.0])
+        );
+        // hflex from (36, 42): (1, 0), (2, 3), (4, 0); (5, 0), (6, −3), (7, 0).
+        assert_eq!(
+            commands[3],
+            Command::Cubic([37.0, 42.0], [39.0, 45.0], [43.0, 45.0])
+        );
+        assert_eq!(
+            commands[4],
+            Command::Cubic([48.0, 45.0], [54.0, 42.0], [61.0, 42.0])
+        );
+        // flex1 with equal sums: the last point returns in x, takes d6 in y.
+        let Command::Cubic(_, _, end) = commands[6] else {
+            panic!()
+        };
+        assert_eq!(end, [61.0, 42.0 + 5.0 + 9.0]);
+    }
+
+    #[test]
+    fn composes_seac_from_standard_encoding() {
+        // 40 glyphs under the ISOAdobe charset, glyph i of SID i: 'A' is
+        // code 65, SID 34; the grave accent, code 193, SID 124, is too far,
+        // so the accent is 'B', SID 35.
+        let mut charstrings = vec![vec![14]; 40];
+        charstrings[34] = code(&[n(0), n(0), vec![21], n(10), n(0), vec![5, 14]]);
+        charstrings[35] = code(&[n(0), n(0), vec![21], n(0), n(10), vec![5, 14]]);
+        charstrings[1] = code(&[n(300), n(100), n(200), n(65), n(66), vec![14]]);
+        let table = cff1(&charstrings, &[], &[]);
+        let (commands, _) = run(&table, false, 1, &[]).unwrap();
+        assert_eq!(
+            commands,
+            [
+                Command::Move([0.0, 0.0]),
+                Command::Line([10.0, 0.0]),
+                Command::Close,
+                Command::Move([100.0, 200.0]),
+                Command::Line([100.0, 210.0]),
+                Command::Close,
+            ]
+        );
+        // A seac naming a code no glyph has fails.
+        charstrings[1] = code(&[n(100), n(200), n(65), n(193), vec![14]]);
+        let table = cff1(&charstrings, &[], &[]);
+        assert!(run(&table, false, 1, &[]).is_err());
+    }
+
+    #[test]
+    fn stops_at_the_nesting_stack_and_operation_limits() {
+        // Global subr i calls subr i + 1, eleven deep.
+        let subrs: Vec<Vec<u8>> = (0..12)
+            .map(|i| code(&[n(i + 1 - 107), vec![29, 11]]))
+            .collect();
+        let glyph = code(&[n(-107), vec![29, 14]]);
+        let table = cff1(&[vec![14], glyph], &subrs, &[]);
+        assert_eq!(
+            run(&table, false, 1, &[]).map(|_| ()),
+            Err(Error::Limit("subroutine nesting"))
+        );
+        let deep = code(&[(0..49).flat_map(|_| n(1)).collect(), vec![14]]);
+        let table = cff1(&[vec![14], deep], &[], &[]);
+        assert_eq!(
+            run(&table, false, 1, &[]).map(|_| ()),
+            Err(Error::Limit("charstring operand stack"))
+        );
+        let long: Vec<u8> = (0..70_000)
+            .flat_map(|_| [140, 140, 5])
+            .chain([14])
+            .collect();
+        let table = cff1(&[vec![14], long], &[], &[]);
+        assert_eq!(
+            run(&table, false, 1, &[]).map(|_| ()),
+            Err(Error::Limit("charstring operations"))
+        );
+    }
+
+    #[test]
+    fn blends_cff2_operands_at_the_instance() {
+        // rmoveto (10 + 4s, 20 − 2s), rlineto (100, 0), for scalar s.
+        let glyph = code(&[
+            n(10),
+            n(20),
+            n(4),
+            n(-2),
+            n(2),
+            vec![16],
+            vec![21],
+            n(100),
+            n(0),
+            vec![5],
+        ]);
+        let table = cff2(&[vec![], glyph]);
+        let (commands, _) = run(&table, true, 1, &[0.5]).unwrap();
+        assert_eq!(
+            commands,
+            [
+                Command::Move([12.0, 19.0]),
+                Command::Line([112.0, 19.0]),
+                Command::Close
+            ]
+        );
+        let (commands, _) = run(&table, true, 1, &[0.0]).unwrap();
+        assert_eq!(commands[0], Command::Move([10.0, 20.0]));
+        // CFF2 has no endchar.
+        let table = cff2(&[vec![], vec![14]]);
+        assert!(run(&table, true, 1, &[0.0]).is_err());
+    }
+}

@@ -1,0 +1,511 @@
+//! `cmap`: characters to glyphs, through formats 0, 4, 6, 10, 12, and 13,
+//! and variation sequences through format 14.
+//!
+//! The subtable is chosen once per face in HarfBuzz's order
+//! (`hb-ot-cmap-table.hh`): 3/0 Symbol, which Wingdings-style faces use,
+//! then 3/10, 0/6, 0/4, 3/1, 0/3, 0/2, 0/1, 0/0, 1/0 Mac OS Roman, and any
+//! other 1/*. A Symbol subtable maps a code point directly and otherwise,
+//! for U+0000–U+00FF, through U+F000 plus the code point; a 1/0 subtable is
+//! looked up through the character's Mac OS Roman byte, and any other 1/*
+//! for ASCII only. A subtable whose counts do not fit it is passed over.
+
+use super::name::to_mac_roman;
+use super::{Error, Reader, Result, TRUNCATED, slice, u16_at, u32_at};
+
+/// How a character reaches the chosen subtable's codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    Unicode,
+    Symbol,
+    MacRoman,
+    MacAscii,
+}
+
+/// The subtables chosen for a face: offsets from the table's start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Choice {
+    /// The mapping subtable, its format, and its encoding.
+    pub subtable: Option<(u32, u16, Encoding)>,
+    /// The format 14 subtable.
+    pub variations: Option<u32>,
+}
+
+/// What format 14 says of a base character and a variation selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Variant {
+    /// The sequence is not listed.
+    NotFound,
+    /// The sequence takes the base character's default glyph.
+    Default,
+    Glyph(u16),
+}
+
+/// The preference of a platform and encoding, lower first; `None` for
+/// ones glyph does not map through.
+fn rank(platform: u16, encoding: u16) -> Option<(u8, Encoding)> {
+    Some(match (platform, encoding) {
+        (3, 0) => (0, Encoding::Symbol),
+        (3, 10) => (1, Encoding::Unicode),
+        (0, 6) => (2, Encoding::Unicode),
+        (0, 4) => (3, Encoding::Unicode),
+        (3, 1) => (4, Encoding::Unicode),
+        (0, 3) => (5, Encoding::Unicode),
+        (0, 2) => (6, Encoding::Unicode),
+        (0, 1) => (7, Encoding::Unicode),
+        (0, 0) => (8, Encoding::Unicode),
+        (1, 0) => (9, Encoding::MacRoman),
+        (1, _) => (10, Encoding::MacAscii),
+        _ => return None,
+    })
+}
+
+/// Checks that the subtable at `offset` is of a format glyph maps through
+/// and that its counts fit the table; returns its format. O(1).
+fn check(data: &[u8], offset: usize) -> Result<u16> {
+    let format = u16_at(data, offset)?;
+    let length = match format {
+        0 => 6 + 256,
+        4 => {
+            let segments = usize::from(u16_at(data, offset + 6)? / 2);
+            16 + 8 * segments
+        }
+        6 => 10 + 2 * usize::from(u16_at(data, offset + 8)?),
+        10 => 20 + 2 * u32_at(data, offset + 16)? as usize,
+        12 | 13 => 16 + 12 * u32_at(data, offset + 12)? as usize,
+        _ => return Err(Error::Unsupported("cmap format")),
+    };
+    slice(data, offset, length)?;
+    Ok(format)
+}
+
+/// Chooses the face's subtables. O(r) for r encoding records.
+pub fn choose(data: &[u8]) -> Result<Choice> {
+    let mut reader = Reader::new(data);
+    let _version = reader.u16()?;
+    let count = reader.u16()?;
+    let mut choice = Choice::default();
+    let mut best = u8::MAX;
+    for _ in 0..count {
+        let platform = reader.u16()?;
+        let encoding = reader.u16()?;
+        let offset = reader.u32()?;
+        if (platform, encoding) == (0, 5) {
+            if u16_at(data, offset as usize) == Ok(14) && choice.variations.is_none() {
+                let records = u32_at(data, offset as usize + 6).map_or(usize::MAX, |n| n as usize);
+                if slice(
+                    data,
+                    offset as usize,
+                    10usize.saturating_add(11usize.saturating_mul(records)),
+                )
+                .is_ok()
+                {
+                    choice.variations = Some(offset);
+                }
+            }
+            continue;
+        }
+        let Some((rank, how)) = rank(platform, encoding) else {
+            continue;
+        };
+        if rank < best {
+            if let Ok(format) = check(data, offset as usize) {
+                best = rank;
+                choice.subtable = Some((offset, format, how));
+            }
+        }
+    }
+    Ok(choice)
+}
+
+/// The glyph of `c` in the chosen subtable, `None` for glyph 0 or none.
+/// O(log s) for s segments or groups.
+pub fn glyph(data: &[u8], choice: &Choice, c: u32) -> Option<u16> {
+    let (offset, format, how) = choice.subtable?;
+    let at = |code| lookup(data, offset as usize, format, code).ok().flatten();
+    match how {
+        Encoding::Unicode => at(c),
+        Encoding::Symbol => at(c).or_else(|| if c <= 0xff { at(0xf000 + c) } else { None }),
+        Encoding::MacRoman => to_mac_roman(char::from_u32(c)?).and_then(|byte| at(u32::from(byte))),
+        Encoding::MacAscii => (c < 0x80).then(|| at(c)).flatten(),
+    }
+}
+
+/// The glyph of code `c` in the subtable at `offset` of `format`, checked
+/// already. O(log s) for s segments or groups.
+fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<Option<u16>> {
+    let glyph = match format {
+        0 => {
+            if c > 0xff {
+                return Ok(None);
+            }
+            u16::from(data[offset + 6 + c as usize])
+        }
+        4 => {
+            if c > 0xffff {
+                return Ok(None);
+            }
+            let c = c as u16;
+            let segments = usize::from(u16_at(data, offset + 6)? / 2);
+            let ends = offset + 14;
+            let starts = ends + 2 * segments + 2;
+            let deltas = starts + 2 * segments;
+            let ranges = deltas + 2 * segments;
+            // The first segment whose end is at least c.
+            let (mut low, mut high) = (0, segments);
+            while low < high {
+                let middle = (low + high) / 2;
+                if u16_at(data, ends + 2 * middle)? < c {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            if low == segments || u16_at(data, starts + 2 * low)? > c {
+                return Ok(None);
+            }
+            let start = u16_at(data, starts + 2 * low)?;
+            let delta = u16_at(data, deltas + 2 * low)?;
+            let range = usize::from(u16_at(data, ranges + 2 * low)?);
+            if range == 0 {
+                c.wrapping_add(delta)
+            } else {
+                let at = ranges + 2 * low + range + 2 * usize::from(c - start);
+                match u16_at(data, at)? {
+                    0 => 0,
+                    glyph => glyph.wrapping_add(delta),
+                }
+            }
+        }
+        6 => {
+            let first = u32::from(u16_at(data, offset + 6)?);
+            let count = u32::from(u16_at(data, offset + 8)?);
+            if c < first || c - first >= count {
+                return Ok(None);
+            }
+            u16_at(data, offset + 10 + 2 * (c - first) as usize)?
+        }
+        10 => {
+            let first = u32_at(data, offset + 12)?;
+            let count = u32_at(data, offset + 16)?;
+            if c < first || c - first >= count {
+                return Ok(None);
+            }
+            u16_at(data, offset + 20 + 2 * (c - first) as usize)?
+        }
+        12 | 13 => {
+            let groups = u32_at(data, offset + 12)? as usize;
+            let (mut low, mut high) = (0, groups);
+            while low < high {
+                let middle = (low + high) / 2;
+                let at = offset + 16 + 12 * middle;
+                if u32_at(data, at + 4)? < c {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            if low == groups {
+                return Ok(None);
+            }
+            let at = offset + 16 + 12 * low;
+            let start = u32_at(data, at)?;
+            if start > c {
+                return Ok(None);
+            }
+            let first = u32_at(data, at + 8)?;
+            let glyph = if format == 12 {
+                first.checked_add(c - start)
+            } else {
+                Some(first)
+            };
+            match glyph {
+                Some(glyph) if glyph <= 0xffff => glyph as u16,
+                _ => return Ok(None),
+            }
+        }
+        _ => return Err(TRUNCATED),
+    };
+    Ok((glyph != 0).then_some(glyph))
+}
+
+/// What format 14 maps `c` followed by `selector` to. O(log v + log m)
+/// for v selector records and m ranges or mappings of the selector.
+pub fn variant(data: &[u8], choice: &Choice, c: u32, selector: u32) -> Variant {
+    let Some(offset) = choice.variations else {
+        return Variant::NotFound;
+    };
+    variant_in(data, offset as usize, c, selector).unwrap_or(Variant::NotFound)
+}
+
+/// The first of `count` records of `size` bytes from `start` whose 24-bit
+/// key at `key` is at least `value`, and that key. O(log count).
+fn search(
+    data: &[u8],
+    start: usize,
+    count: usize,
+    size: usize,
+    value: u32,
+) -> Result<Option<(usize, u32)>> {
+    let key_at = |index: usize| Reader::at(data, start + size * index).and_then(|mut r| r.u24());
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = (low + high) / 2;
+        if key_at(middle)? < value {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if low == count {
+        return Ok(None);
+    }
+    Ok(Some((start + size * low, key_at(low)?)))
+}
+
+/// [`variant`] in the format 14 subtable at `offset`.
+fn variant_in(data: &[u8], offset: usize, c: u32, selector: u32) -> Result<Variant> {
+    let records = u32_at(data, offset + 6)? as usize;
+    let Some((record, found)) = search(data, offset + 10, records, 11, selector)? else {
+        return Ok(Variant::NotFound);
+    };
+    if found != selector {
+        return Ok(Variant::NotFound);
+    }
+    let defaults = u32_at(data, record + 3)? as usize;
+    let mappings = u32_at(data, record + 7)? as usize;
+    if defaults != 0 {
+        // Ranges of a start and a count of more code points; the last range
+        // starting at or before c.
+        let at = offset + defaults;
+        let count = u32_at(data, at)? as usize;
+        let (mut low, mut high) = (0, count);
+        let start_at =
+            |index: usize| Reader::at(data, at + 4 + 4 * index).and_then(|mut r| r.u24());
+        while low < high {
+            let middle = (low + high) / 2;
+            if start_at(middle)? <= c {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low > 0 {
+            let start = start_at(low - 1)?;
+            let more = u32::from(slice(data, at + 4 + 4 * (low - 1) + 3, 1)?[0]);
+            if c <= start + more {
+                return Ok(Variant::Default);
+            }
+        }
+    }
+    if mappings != 0 {
+        let at = offset + mappings;
+        let count = u32_at(data, at)? as usize;
+        if let Some((mapping, found)) = search(data, at + 4, count, 5, c)? {
+            if found == c {
+                return Ok(Variant::Glyph(u16_at(data, mapping + 3)?));
+            }
+        }
+    }
+    Ok(Variant::NotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::Bytes;
+    use super::*;
+
+    /// A `cmap` of the subtables given with their platform and encoding,
+    /// in that order. O(n).
+    fn cmap(subtables: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Bytes::default();
+        out.u16(0).u16(subtables.len() as u16);
+        let mut offset = 4 + 8 * subtables.len();
+        for (platform, encoding, data) in subtables {
+            out.u16(*platform).u16(*encoding).u32(offset as u32);
+            offset += data.len();
+        }
+        for (.., data) in subtables {
+            out.bytes(data);
+        }
+        out.0
+    }
+
+    /// Format 4 of segments (start, end, delta, glyphs), each mapped by
+    /// its delta when it has no glyphs, else through them. O(n).
+    fn format4(segments: &[(u16, u16, i16, &[u16])]) -> Vec<u8> {
+        let count = segments.len() + 1;
+        let mut out = Bytes::default();
+        out.u16(4)
+            .u16(0)
+            .u16(0)
+            .u16(2 * count as u16)
+            .u16(0)
+            .u16(0)
+            .u16(0);
+        for &(_, end, ..) in segments {
+            out.u16(end);
+        }
+        out.u16(0xffff).u16(0);
+        for &(start, ..) in segments {
+            out.u16(start);
+        }
+        out.u16(0xffff);
+        for &(_, _, delta, _) in segments {
+            out.i16(delta);
+        }
+        out.i16(1);
+        // Range offsets: from each entry to its glyphs after the array.
+        let mut glyphs_at = 2 * count;
+        for (index, &(.., glyphs)) in segments.iter().enumerate() {
+            if glyphs.is_empty() {
+                out.u16(0);
+            } else {
+                out.u16((glyphs_at - 2 * index) as u16);
+                glyphs_at += 2 * glyphs.len();
+            }
+        }
+        out.u16(0);
+        for &(.., glyphs) in segments {
+            for &glyph in glyphs {
+                out.u16(glyph);
+            }
+        }
+        let length = out.len() as u16;
+        out.0[2..4].copy_from_slice(&length.to_be_bytes());
+        out.0
+    }
+
+    fn format12(groups: &[(u32, u32, u32)], format: u16) -> Vec<u8> {
+        let mut out = Bytes::default();
+        out.u16(format)
+            .u16(0)
+            .u32(16 + 12 * groups.len() as u32)
+            .u32(0);
+        out.u32(groups.len() as u32);
+        for &(start, end, glyph) in groups {
+            out.u32(start).u32(end).u32(glyph);
+        }
+        out.0
+    }
+
+    #[test]
+    fn maps_through_format_4_deltas_and_glyph_arrays() {
+        let data = cmap(&[(
+            3,
+            1,
+            format4(&[(0x20, 0x7e, -29, &[]), (0xe0, 0xe2, 0, &[7, 0, 9])]),
+        )]);
+        let choice = choose(&data).unwrap();
+        assert_eq!(choice.subtable.map(|s| s.1), Some(4));
+        assert_eq!(glyph(&data, &choice, 0x41), Some(0x41 - 29));
+        assert_eq!(glyph(&data, &choice, 0xe0), Some(7));
+        assert_eq!(glyph(&data, &choice, 0xe1), None);
+        assert_eq!(glyph(&data, &choice, 0xe2), Some(9));
+        assert_eq!(glyph(&data, &choice, 0x1f), None);
+        assert_eq!(glyph(&data, &choice, 0x10000), None);
+    }
+
+    #[test]
+    fn prefers_subtables_in_harfbuzz_s_order() {
+        let low = format4(&[(0x41, 0x41, 1, &[])]);
+        let full = format12(&[(0x41, 0x41, 5), (0x1f600, 0x1f602, 100)], 12);
+        let data = cmap(&[
+            (3, 1, low.clone()),
+            (3, 10, full.clone()),
+            (1, 0, low.clone()),
+        ]);
+        let choice = choose(&data).unwrap();
+        assert_eq!(glyph(&data, &choice, 0x41), Some(5));
+        assert_eq!(glyph(&data, &choice, 0x1f601), Some(101));
+        assert_eq!(glyph(&data, &choice, 0x1f603), None);
+        // A malformed better subtable is passed over.
+        let mut broken = full.clone();
+        broken[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        let data = cmap(&[(3, 1, low.clone()), (3, 10, broken)]);
+        assert_eq!(glyph(&data, &choose(&data).unwrap(), 0x41), Some(0x42));
+        // Format 13 maps every code of a group to one glyph.
+        let data = cmap(&[(0, 4, format12(&[(0x100, 0x1ff, 3)], 13))]);
+        assert_eq!(glyph(&data, &choose(&data).unwrap(), 0x150), Some(3));
+    }
+
+    #[test]
+    fn remaps_symbol_and_mac_roman_codes() {
+        let symbol = format4(&[(0xf041, 0xf041, 0x10, &[])]);
+        let data = cmap(&[(3, 0, symbol), (3, 1, format4(&[(0x42, 0x42, 1, &[])]))]);
+        let choice = choose(&data).unwrap();
+        assert_eq!(choice.subtable.map(|s| s.2), Some(Encoding::Symbol));
+        assert_eq!(glyph(&data, &choice, 0x41), Some(0xf051));
+        assert_eq!(glyph(&data, &choice, 0x42), None);
+        let mut format0 = Bytes::default();
+        format0.u16(0).u16(262).u16(0);
+        let mut glyphs = [0u8; 256];
+        glyphs[0x41] = 3;
+        glyphs[0x8e] = 4;
+        format0.bytes(&glyphs);
+        let data = cmap(&[(1, 0, format0.0.clone())]);
+        let choice = choose(&data).unwrap();
+        assert_eq!(glyph(&data, &choice, 'é' as u32), Some(4));
+        assert_eq!(glyph(&data, &choice, 0x41), Some(3));
+        // Other Macintosh encodings map ASCII only.
+        let data = cmap(&[(1, 1, format0.0)]);
+        let choice = choose(&data).unwrap();
+        assert_eq!(glyph(&data, &choice, 0x41), Some(3));
+        assert_eq!(glyph(&data, &choice, 0x8e), None);
+    }
+
+    #[test]
+    fn maps_trimmed_formats() {
+        let mut format6 = Bytes::default();
+        format6
+            .u16(6)
+            .u16(16)
+            .u16(0)
+            .u16(0x30)
+            .u16(3)
+            .u16(5)
+            .u16(6)
+            .u16(7);
+        let mut format10 = Bytes::default();
+        format10
+            .u16(10)
+            .u16(0)
+            .u32(26)
+            .u32(0)
+            .u32(0x10000)
+            .u32(2)
+            .u16(8)
+            .u16(9);
+        let data = cmap(&[(0, 3, format6.0), (0, 4, format10.0)]);
+        let six = Choice {
+            subtable: Some((20, 6, Encoding::Unicode)),
+            variations: None,
+        };
+        assert_eq!(glyph(&data, &six, 0x31), Some(6));
+        assert_eq!(glyph(&data, &six, 0x33), None);
+        let choice = choose(&data).unwrap();
+        assert_eq!(choice.subtable.map(|s| s.1), Some(10));
+        assert_eq!(glyph(&data, &choice, 0x10001), Some(9));
+        assert_eq!(glyph(&data, &choice, 0x10002), None);
+    }
+
+    #[test]
+    fn finds_variation_sequences() {
+        let mut format14 = Bytes::default();
+        // Two selectors: FE0E with a default range, FE0F with a mapping.
+        format14.u16(14).u32(0).u32(2);
+        format14.u24(0xfe0e).u32(32).u32(0);
+        format14.u24(0xfe0f).u32(0).u32(40);
+        format14.u32(1).u24(0x2600).u8(4);
+        format14.u32(2).u24(0x2603).u16(77).u24(0x2605).u16(78);
+        let data = cmap(&[
+            (3, 1, format4(&[(0x2600, 0x2605, 0, &[])])),
+            (0, 5, format14.0),
+        ]);
+        let choice = choose(&data).unwrap();
+        assert_eq!(variant(&data, &choice, 0x2604, 0xfe0e), Variant::Default);
+        assert_eq!(variant(&data, &choice, 0x2605, 0xfe0e), Variant::NotFound);
+        assert_eq!(variant(&data, &choice, 0x2605, 0xfe0f), Variant::Glyph(78));
+        assert_eq!(variant(&data, &choice, 0x2604, 0xfe0f), Variant::NotFound);
+        assert_eq!(variant(&data, &choice, 0x2603, 0xfe00), Variant::NotFound);
+    }
+}

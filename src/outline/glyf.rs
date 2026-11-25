@@ -1,0 +1,777 @@
+//! TrueType `glyf` outlines: simple glyphs from their flag, x, and y
+//! streams, composites resolved recursively under HarfBuzz's limits
+//! (`hb-limits.hh`, `OT/glyf/Glyph.hh`), and `gvar` deltas applied to each
+//! glyph's points, a composite's points being its component offsets, with
+//! the four phantom points that carry its metrics.
+//!
+//! A composite places each component by its 2 × 2 transform and its
+//! offset, the offset scaled only under `SCALED_COMPONENT_OFFSET`, or for
+//! a point-matched component (`ARGS_ARE_XY_VALUES` clear) so that the
+//! component's point lands on the composite's point of the given number,
+//! counted from the composite's first point, as FreeType and fontTools
+//! count it. A component naming a glyph already on its path is skipped,
+//! as HarfBuzz's decycler skips it. `USE_MY_METRICS` gives the composite
+//! the component's phantom points. The outline is drawn moved so its left
+//! phantom point lies at x = 0, as HarfBuzz and fontTools draw it, which
+//! places a glyph whose `hmtx` bearing differs from its x minimum, or whose
+//! deltas move that point, at its bearing. Instructions are skipped by
+//! their length.
+
+use super::super::tables::glyf::{self, Loca};
+use super::super::tables::gvar::Gvar;
+use super::super::tables::metrics::Metrics;
+use super::super::tables::{Error, Reader, Result};
+use super::variation::{self, Deltas};
+use super::{Info, Kind, Pen, Point};
+
+/// The deepest composite nesting.
+pub const MAX_DEPTH: u32 = 16;
+/// The most components of one composite.
+pub const MAX_COMPONENTS: usize = 256;
+/// The most glyphs one top-level glyph may visit
+/// (`HB_MAX_GRAPH_EDGE_COUNT`).
+pub const MAX_VISITS: u32 = 16_384;
+/// The most points one top-level glyph may have (`HB_GLYF_MAX_POINTS`).
+pub const MAX_POINTS: usize = 200_000;
+
+const ON_CURVE: u8 = 0x01;
+const X_SHORT: u8 = 0x02;
+const Y_SHORT: u8 = 0x04;
+const REPEAT: u8 = 0x08;
+const X_SAME_OR_POSITIVE: u8 = 0x10;
+const Y_SAME_OR_POSITIVE: u8 = 0x20;
+const OVERLAP_SIMPLE: u8 = 0x40;
+
+const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
+const ARGS_ARE_XY_VALUES: u16 = 0x0002;
+const WE_HAVE_A_SCALE: u16 = 0x0008;
+const MORE_COMPONENTS: u16 = 0x0020;
+const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
+const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
+const USE_MY_METRICS: u16 = 0x0200;
+const OVERLAP_COMPOUND: u16 = 0x0400;
+const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
+const UNSCALED_COMPONENT_OFFSET: u16 = 0x1000;
+
+/// The tables a `glyf` outline reads.
+#[derive(Clone, Copy, Debug)]
+pub struct Source<'a> {
+    pub glyf: &'a [u8],
+    pub loca: Loca<'a>,
+    pub hmtx: Metrics<'a>,
+    pub vmtx: Option<Metrics<'a>>,
+    /// The ascender and descender that stand in for `vmtx`.
+    pub vertical: (i16, i16),
+    pub gvar: Option<Gvar<'a>>,
+}
+
+/// The buffers outline loads reuse.
+#[derive(Debug, Default)]
+pub struct Scratch {
+    /// The loaded glyph's points, whether each is on the curve, and its
+    /// contours' exclusive ends.
+    points: Vec<Point>,
+    on: Vec<bool>,
+    ends: Vec<usize>,
+    /// One glyph's own points with its phantom points, before deltas.
+    own: Vec<Point>,
+    own_ends: Vec<usize>,
+    flags: Vec<u8>,
+    deltas: Deltas,
+    /// The glyphs on the path to the one being loaded.
+    path: Vec<u16>,
+}
+
+/// A component record.
+#[derive(Clone, Copy, Debug)]
+struct Component {
+    flags: u16,
+    glyph: u16,
+    /// The offset, or the two point numbers of a point-matched component.
+    args: [i32; 2],
+    matrix: [f32; 4],
+}
+
+/// What a load counts against the limits.
+struct Budget {
+    visits: u32,
+    overlap: bool,
+    components: u32,
+}
+
+/// Draws `glyph` at normalized `coords` into `pen`, its left phantom
+/// point at x = 0. O(p × t) for p points across its tree and t tuples per
+/// glyph.
+pub fn outline(
+    source: &Source,
+    glyph: u16,
+    coords: &[i32],
+    scratch: &mut Scratch,
+    pen: &mut Pen,
+) -> Result<Info> {
+    let (info, phantoms) = load(source, glyph, coords, scratch)?;
+    let shift = -phantoms[0][0];
+    if shift != 0.0 {
+        for point in &mut scratch.points {
+            point[0] += shift;
+        }
+    }
+    draw(scratch, pen);
+    Ok(info)
+}
+
+/// The phantom points of `glyph` at `coords`, whose first two give its
+/// horizontal advance and the last two its vertical one. O(p × t).
+pub fn phantoms(
+    source: &Source,
+    glyph: u16,
+    coords: &[i32],
+    scratch: &mut Scratch,
+) -> Result<[Point; 4]> {
+    Ok(load(source, glyph, coords, scratch)?.1)
+}
+
+/// Loads `glyph`'s points into `scratch`. O(p × t).
+fn load(
+    source: &Source,
+    glyph: u16,
+    coords: &[i32],
+    scratch: &mut Scratch,
+) -> Result<(Info, [Point; 4])> {
+    scratch.points.clear();
+    scratch.on.clear();
+    scratch.ends.clear();
+    scratch.path.clear();
+    let mut budget = Budget {
+        visits: 0,
+        overlap: false,
+        components: 0,
+    };
+    let phantoms = load_glyph(source, glyph, coords, 0, scratch, &mut budget)?;
+    Ok((
+        Info {
+            kind: Kind::Glyf {
+                components: budget.components,
+            },
+            overlap_flag: budget.overlap,
+        },
+        phantoms,
+    ))
+}
+
+/// The default phantom points of `glyph`, whose x min is `x_min` and y max
+/// `y_max`. O(1).
+fn default_phantoms(source: &Source, glyph: u16, x_min: f32, y_max: f32) -> [Point; 4] {
+    let advance = f32::from(source.hmtx.advance(glyph));
+    let left = x_min - f32::from(source.hmtx.bearing(glyph));
+    let (top, height) = match source.vmtx {
+        Some(vmtx) => (
+            y_max + f32::from(vmtx.bearing(glyph)),
+            f32::from(vmtx.advance(glyph)),
+        ),
+        None => {
+            let (ascender, descender) = source.vertical;
+            (
+                f32::from(ascender),
+                f32::from(ascender) - f32::from(descender),
+            )
+        }
+    };
+    [
+        [left, 0.0],
+        [left + advance, 0.0],
+        [0.0, top],
+        [0.0, top - height],
+    ]
+}
+
+/// Adds the `gvar` deltas to `scratch.own`, whose contours end at
+/// `scratch.own_ends`. O(n × t) for n points and t tuples.
+fn vary(source: &Source, glyph: u16, coords: &[i32], scratch: &mut Scratch) -> Result<()> {
+    let Some(gvar) = source.gvar else {
+        return Ok(());
+    };
+    if coords.iter().all(|&coord| coord == 0) {
+        return Ok(());
+    }
+    variation::gvar(
+        &gvar,
+        glyph,
+        coords,
+        &scratch.own,
+        &scratch.own_ends,
+        &mut scratch.deltas,
+    )?;
+    for (point, delta) in scratch.own.iter_mut().zip(&scratch.deltas.total) {
+        point[0] += delta[0];
+        point[1] += delta[1];
+    }
+    Ok(())
+}
+
+/// Appends `glyph`'s points, `depth` composites deep, to `scratch`, and
+/// returns its phantom points. O(p × t) for the p points of its tree.
+fn load_glyph(
+    source: &Source,
+    glyph: u16,
+    coords: &[i32],
+    depth: u32,
+    scratch: &mut Scratch,
+    budget: &mut Budget,
+) -> Result<[Point; 4]> {
+    budget.visits += 1;
+    if budget.visits > MAX_VISITS {
+        return Err(Error::Limit("glyphs visited"));
+    }
+    let Some(data) = glyf::glyph(source.glyf, &source.loca, glyph)? else {
+        scratch.own.clear();
+        scratch.own_ends.clear();
+        scratch
+            .own
+            .extend(default_phantoms(source, glyph, 0.0, 0.0));
+        vary(source, glyph, coords, scratch)?;
+        return Ok(phantom_points(&scratch.own));
+    };
+    let [x_min, _, _, y_max] = data.bounds.map(f32::from);
+    if data.contours >= 0 {
+        simple(source, glyph, coords, &data, scratch, budget)?;
+        return Ok(phantom_points(&scratch.own));
+    }
+    if depth >= MAX_DEPTH {
+        return Err(Error::Limit("composite depth"));
+    }
+    // The components, then the composite's own points: each component's
+    // offset, then the phantom points, which the deltas move.
+    let mut components = Vec::new();
+    let mut reader = Reader::new(data.body);
+    loop {
+        let flags = reader.u16()?;
+        let component_glyph = reader.u16()?;
+        let xy = flags & ARGS_ARE_XY_VALUES != 0;
+        let args = if flags & ARG_1_AND_2_ARE_WORDS != 0 {
+            if xy {
+                [i32::from(reader.i16()?), i32::from(reader.i16()?)]
+            } else {
+                [i32::from(reader.u16()?), i32::from(reader.u16()?)]
+            }
+        } else if xy {
+            [i32::from(reader.i8()?), i32::from(reader.i8()?)]
+        } else {
+            [i32::from(reader.u8()?), i32::from(reader.u8()?)]
+        };
+        let f2dot14 =
+            |reader: &mut Reader| -> Result<f32> { Ok(f32::from(reader.i16()?) / 16384.0) };
+        let matrix = if flags & WE_HAVE_A_SCALE != 0 {
+            let scale = f2dot14(&mut reader)?;
+            [scale, 0.0, 0.0, scale]
+        } else if flags & WE_HAVE_AN_X_AND_Y_SCALE != 0 {
+            [f2dot14(&mut reader)?, 0.0, 0.0, f2dot14(&mut reader)?]
+        } else if flags & WE_HAVE_A_TWO_BY_TWO != 0 {
+            [
+                f2dot14(&mut reader)?,
+                f2dot14(&mut reader)?,
+                f2dot14(&mut reader)?,
+                f2dot14(&mut reader)?,
+            ]
+        } else {
+            [1.0, 0.0, 0.0, 1.0]
+        };
+        if components.len() == MAX_COMPONENTS {
+            return Err(Error::Limit("components of a composite"));
+        }
+        components.push(Component {
+            flags,
+            glyph: component_glyph,
+            args,
+            matrix,
+        });
+        if flags & MORE_COMPONENTS == 0 {
+            break;
+        }
+    }
+    budget.components += components.len() as u32;
+    scratch.own.clear();
+    scratch.own_ends.clear();
+    for (index, component) in components.iter().enumerate() {
+        let offset = if component.flags & ARGS_ARE_XY_VALUES != 0 {
+            component.args.map(|arg| arg as f32)
+        } else {
+            [0.0, 0.0]
+        };
+        scratch.own.push(offset);
+        scratch.own_ends.push(index + 1);
+    }
+    scratch
+        .own
+        .extend(default_phantoms(source, glyph, x_min, y_max));
+    vary(source, glyph, coords, scratch)?;
+    let offsets: Vec<Point> = scratch.own[..components.len()].to_vec();
+    let mut phantoms = phantom_points(&scratch.own);
+    let base = scratch.points.len();
+    scratch.path.push(glyph);
+    for (component, offset) in components.iter().zip(offsets) {
+        budget.overlap |= component.flags & OVERLAP_COMPOUND != 0;
+        if scratch.path.contains(&component.glyph) {
+            continue;
+        }
+        let start = scratch.points.len();
+        let own_phantoms = load_glyph(source, component.glyph, coords, depth + 1, scratch, budget)?;
+        if component.flags & USE_MY_METRICS != 0 {
+            phantoms = own_phantoms;
+        }
+        let [a, b, c, d] = component.matrix;
+        let transform = |[x, y]: Point| [a * x + c * y, b * x + d * y];
+        let scaled = component.flags & (SCALED_COMPONENT_OFFSET | UNSCALED_COMPONENT_OFFSET)
+            == SCALED_COMPONENT_OFFSET;
+        let shift = if scaled { transform(offset) } else { offset };
+        for point in &mut scratch.points[start..] {
+            let moved = transform(*point);
+            *point = [moved[0] + shift[0], moved[1] + shift[1]];
+        }
+        if component.flags & ARGS_ARE_XY_VALUES == 0 {
+            // Point matching: the composite's point args[0], counted from
+            // its first point, and the component's point args[1].
+            let parent = base + component.args[0] as usize;
+            let child = start + component.args[1] as usize;
+            if parent < start && child < scratch.points.len() {
+                let delta = [
+                    scratch.points[parent][0] - scratch.points[child][0],
+                    scratch.points[parent][1] - scratch.points[child][1],
+                ];
+                for point in &mut scratch.points[start..] {
+                    point[0] += delta[0];
+                    point[1] += delta[1];
+                }
+            }
+        }
+        if scratch.points.len() > MAX_POINTS {
+            return Err(Error::Limit("points of a glyph"));
+        }
+    }
+    scratch.path.pop();
+    Ok(phantoms)
+}
+
+/// The last four points of `own`: its phantom points.
+fn phantom_points(own: &[Point]) -> [Point; 4] {
+    let n = own.len();
+    [own[n - 4], own[n - 3], own[n - 2], own[n - 1]]
+}
+
+/// Decodes the simple glyph `glyph`, applies its deltas, and appends its
+/// points to `scratch`, leaving them with its phantom points in
+/// `scratch.own`. O(p × t) for p points and t tuples.
+fn simple(
+    source: &Source,
+    glyph: u16,
+    coords: &[i32],
+    data: &glyf::Glyph,
+    scratch: &mut Scratch,
+    budget: &mut Budget,
+) -> Result<()> {
+    let contours = data.contours as usize;
+    let mut reader = Reader::new(data.body);
+    scratch.own.clear();
+    scratch.own_ends.clear();
+    let mut last = 0usize;
+    for index in 0..contours {
+        let end = usize::from(reader.u16()?) + 1;
+        if end < last || (index > 0 && end == last) {
+            return Err(Error::Malformed("contour ends out of order"));
+        }
+        scratch.own_ends.push(end);
+        last = end;
+    }
+    let count = last;
+    if scratch.points.len() + count > MAX_POINTS {
+        return Err(Error::Limit("points of a glyph"));
+    }
+    let instructions = usize::from(reader.u16()?);
+    reader.skip(instructions)?;
+    scratch.flags.clear();
+    while scratch.flags.len() < count {
+        let flag = reader.u8()?;
+        scratch.flags.push(flag);
+        if flag & REPEAT != 0 {
+            let repeat = usize::from(reader.u8()?);
+            for _ in 0..repeat.min(count - scratch.flags.len()) {
+                scratch.flags.push(flag);
+            }
+        }
+    }
+    if count > 0 {
+        budget.overlap |= scratch.flags[0] & OVERLAP_SIMPLE != 0;
+    }
+    let mut value = 0i32;
+    for &flag in &scratch.flags {
+        value += coordinate(&mut reader, flag, X_SHORT, X_SAME_OR_POSITIVE)?;
+        scratch.own.push([value as f32, 0.0]);
+    }
+    value = 0;
+    for (point, &flag) in scratch.own.iter_mut().zip(&scratch.flags) {
+        value += coordinate(&mut reader, flag, Y_SHORT, Y_SAME_OR_POSITIVE)?;
+        point[1] = value as f32;
+    }
+    let [x_min, _, _, y_max] = data.bounds.map(f32::from);
+    scratch
+        .own
+        .extend(default_phantoms(source, glyph, x_min, y_max));
+    vary(source, glyph, coords, scratch)?;
+    let base = scratch.points.len();
+    scratch.points.extend_from_slice(&scratch.own[..count]);
+    scratch
+        .on
+        .extend(scratch.flags.iter().map(|&flag| flag & ON_CURVE != 0));
+    scratch
+        .ends
+        .extend(scratch.own_ends.iter().map(|&end| base + end));
+    Ok(())
+}
+
+/// One coordinate delta: a byte signed by the same-or-positive bit, else
+/// a word, or 0 when that bit marks it the same. O(1).
+fn coordinate(reader: &mut Reader, flag: u8, short: u8, same: u8) -> Result<i32> {
+    Ok(if flag & short != 0 {
+        let value = i32::from(reader.u8()?);
+        if flag & same != 0 { value } else { -value }
+    } else if flag & same != 0 {
+        0
+    } else {
+        i32::from(reader.i16()?)
+    })
+}
+
+/// Draws the loaded contours: quadratic curves through each off-curve
+/// point, with an on-curve point implied midway between two off-curve
+/// points, starting at the first on-curve point, or at the midpoint of
+/// the last and first points of a contour that has none. O(p).
+fn draw(scratch: &Scratch, pen: &mut Pen) {
+    let mid = |a: Point, b: Point| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+    let mut start = 0;
+    for &end in &scratch.ends {
+        let points = &scratch.points[start..end];
+        let on = &scratch.on[start..end];
+        start = end;
+        let n = points.len();
+        if n == 0 {
+            continue;
+        }
+        let first_on = on.iter().position(|&on| on);
+        let (begin, origin) = match first_on {
+            Some(index) => (index, points[index]),
+            None => (0, mid(points[n - 1], points[0])),
+        };
+        pen.move_to(origin);
+        // From an on-curve start the walk ends back at it; from an implied
+        // one it takes every point once and curves back after.
+        let order = |step: usize| match first_on {
+            Some(_) => (begin + step) % n,
+            None => step - 1,
+        };
+        let mut control: Option<Point> = None;
+        for step in 1..=n {
+            let index = order(step);
+            let point = points[index];
+            if on[index] {
+                match control.take() {
+                    Some(c) => pen.quad_to(c, point),
+                    None => pen.line_to(point),
+                }
+            } else {
+                if let Some(c) = control {
+                    pen.quad_to(c, mid(c, point));
+                }
+                control = Some(point);
+            }
+        }
+        if let Some(c) = control {
+            pen.quad_to(c, origin);
+        }
+        pen.close();
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::super::super::tables::tests::Bytes;
+    use super::super::{Command, IDENTITY};
+    use super::*;
+
+    /// A simple glyph of `contours`, each points (x, y, on), with its
+    /// first flag carrying `overlap`. Coordinates are stored as words or
+    /// bytes as they fit. O(p).
+    pub fn simple_glyph(contours: &[Vec<(i16, i16, bool)>], overlap: bool) -> Vec<u8> {
+        let points: Vec<_> = contours.concat();
+        let (mut x_min, mut y_min, mut x_max, mut y_max) = (i16::MAX, i16::MAX, i16::MIN, i16::MIN);
+        for &(x, y, _) in &points {
+            (x_min, y_min, x_max, y_max) = (x_min.min(x), y_min.min(y), x_max.max(x), y_max.max(y));
+        }
+        let mut out = Bytes::default();
+        out.i16(contours.len() as i16)
+            .i16(x_min)
+            .i16(y_min)
+            .i16(x_max)
+            .i16(y_max);
+        let mut end = 0;
+        for contour in contours {
+            end += contour.len();
+            out.u16(end as u16 - 1);
+        }
+        out.u16(2).u8(0xb0).u8(0x01);
+        let (mut px, mut py) = (0i16, 0i16);
+        let mut xs = Bytes::default();
+        let mut ys = Bytes::default();
+        for (index, &(x, y, on)) in points.iter().enumerate() {
+            let mut flag = u8::from(on);
+            if index == 0 && overlap {
+                flag |= OVERLAP_SIMPLE;
+            }
+            let (dx, dy) = (x - px, y - py);
+            (px, py) = (x, y);
+            if dx == 0 {
+                flag |= X_SAME_OR_POSITIVE;
+            } else if dx.unsigned_abs() < 256 {
+                flag |= X_SHORT | if dx > 0 { X_SAME_OR_POSITIVE } else { 0 };
+                xs.u8(dx.unsigned_abs() as u8);
+            } else {
+                xs.i16(dx);
+            }
+            if dy == 0 {
+                flag |= Y_SAME_OR_POSITIVE;
+            } else {
+                ys.i16(dy);
+            }
+            out.u8(flag);
+        }
+        out.bytes(&xs.0).bytes(&ys.0);
+        out.0
+    }
+
+    /// A composite of components (glyph, flags, args as words, matrix as
+    /// 2.14 words). O(c).
+    pub fn composite(components: &[(u16, u16, [i16; 2], Vec<i16>)]) -> Vec<u8> {
+        let mut out = Bytes::default();
+        out.i16(-1).i16(0).i16(0).i16(100).i16(100);
+        for (index, (glyph, flags, args, matrix)) in components.iter().enumerate() {
+            let more = if index + 1 < components.len() {
+                MORE_COMPONENTS
+            } else {
+                0
+            };
+            out.u16(flags | more | ARG_1_AND_2_ARE_WORDS)
+                .u16(*glyph)
+                .i16(args[0])
+                .i16(args[1]);
+            for &value in matrix {
+                out.i16(value);
+            }
+        }
+        out.0
+    }
+
+    /// A `glyf` and short `loca` of `glyphs`, and an `hmtx` giving each an
+    /// advance of 500 and a bearing of 0. O(n).
+    pub fn tables(glyphs: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut glyf = Vec::new();
+        let mut loca = Bytes::default();
+        let mut hmtx = Bytes::default();
+        for glyph in glyphs {
+            loca.u16((glyf.len() / 2) as u16);
+            glyf.extend(glyph);
+            if glyf.len() % 2 == 1 {
+                glyf.push(0);
+            }
+            hmtx.u16(500).i16(0);
+        }
+        loca.u16((glyf.len() / 2) as u16);
+        (glyf, loca.0, hmtx.0)
+    }
+
+    /// The commands of `glyph` of `glyphs` in font units.
+    fn decode(glyphs: &[Vec<u8>], glyph: u16) -> Result<(Vec<Command>, Info)> {
+        let (glyf, loca, hmtx) = tables(glyphs);
+        let source = Source {
+            glyf: &glyf,
+            loca: Loca::new(&loca, false, glyphs.len() as u16).unwrap(),
+            hmtx: Metrics::new(&hmtx, glyphs.len() as u16).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+        let mut out = Vec::new();
+        let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+        let info = outline(&source, glyph, &[], &mut Scratch::default(), &mut pen)?;
+        Ok((out, info))
+    }
+
+    #[test]
+    fn decodes_a_simple_glyph_with_implied_on_curve_points() {
+        // An on, off, off, on contour and an all-off contour.
+        let glyph = simple_glyph(
+            &[
+                vec![
+                    (0, 0, true),
+                    (0, 100, false),
+                    (100, 100, false),
+                    (100, 0, true),
+                ],
+                vec![
+                    (300, 0, false),
+                    (400, 0, false),
+                    (400, 100, false),
+                    (300, 100, false),
+                ],
+            ],
+            true,
+        );
+        let (commands, info) = decode(&[glyph], 0).unwrap();
+        assert_eq!(
+            commands,
+            [
+                Command::Move([0.0, 0.0]),
+                Command::Quad([0.0, 100.0], [50.0, 100.0]),
+                Command::Quad([100.0, 100.0], [100.0, 0.0]),
+                Command::Line([0.0, 0.0]),
+                Command::Close,
+                Command::Move([300.0, 50.0]),
+                Command::Quad([300.0, 0.0], [350.0, 0.0]),
+                Command::Quad([400.0, 0.0], [400.0, 50.0]),
+                Command::Quad([400.0, 100.0], [350.0, 100.0]),
+                Command::Quad([300.0, 100.0], [300.0, 50.0]),
+                Command::Close,
+            ]
+        );
+        assert_eq!(info.kind, Kind::Glyf { components: 0 });
+        assert!(info.overlap_flag);
+    }
+
+    #[test]
+    fn places_components_by_offset_matrix_and_matched_points() {
+        let square = simple_glyph(
+            &[vec![
+                (0, 0, true),
+                (0, 10, true),
+                (10, 10, true),
+                (10, 0, true),
+            ]],
+            false,
+        );
+        let half = 8192;
+        let glyphs = [
+            square,
+            // Scaled by 1/2 and moved by (100, 0), its offset unscaled; then
+            // the square again, placed so its point 0 lands on the
+            // composite's point 2.
+            composite(&[
+                (
+                    0,
+                    ARGS_ARE_XY_VALUES | WE_HAVE_A_SCALE | OVERLAP_COMPOUND,
+                    [100, 0],
+                    vec![half],
+                ),
+                (0, 0, [2, 0], vec![]),
+            ]),
+            // Scaled offsets scale the offset too.
+            composite(&[(
+                0,
+                ARGS_ARE_XY_VALUES | WE_HAVE_A_SCALE | SCALED_COMPONENT_OFFSET,
+                [100, 0],
+                vec![half],
+            )]),
+        ];
+        let (commands, info) = decode(&glyphs, 1).unwrap();
+        assert_eq!(
+            info,
+            Info {
+                kind: Kind::Glyf { components: 2 },
+                overlap_flag: true
+            }
+        );
+        assert_eq!(commands[0], Command::Move([100.0, 0.0]));
+        assert_eq!(commands[2], Command::Line([105.0, 5.0]));
+        // The second square starts at the composite's point 2, (105, 5).
+        assert_eq!(commands[6], Command::Move([105.0, 5.0]));
+        assert_eq!(commands[8], Command::Line([115.0, 15.0]));
+        let (commands, _) = decode(&glyphs, 2).unwrap();
+        assert_eq!(commands[0], Command::Move([50.0, 0.0]));
+    }
+
+    #[test]
+    fn skips_cycles_and_stops_at_the_limits() {
+        let square = simple_glyph(&[vec![(0, 0, true), (0, 10, true), (10, 0, true)]], false);
+        let xy = ARGS_ARE_XY_VALUES;
+        // Glyph 1 names itself and glyph 0: the cycle is skipped.
+        let glyphs = [
+            square.clone(),
+            composite(&[(1, xy, [0, 0], vec![]), (0, xy, [5, 5], vec![])]),
+        ];
+        let (commands, _) = decode(&glyphs, 1).unwrap();
+        assert_eq!(commands.len(), 5);
+        assert_eq!(commands[0], Command::Move([5.0, 5.0]));
+        // A chain 17 composites deep passes the depth limit; 16 does not.
+        let mut chain = vec![square.clone()];
+        for index in 0..17u16 {
+            chain.push(composite(&[(index, xy, [1, 0], vec![])]));
+        }
+        assert!(decode(&chain, 16).is_ok());
+        assert_eq!(
+            decode(&chain, 17).map(|_| ()),
+            Err(Error::Limit("composite depth"))
+        );
+        // 257 components pass the component limit.
+        let many: Vec<_> = (0..257).map(|_| (0u16, xy, [0i16, 0], vec![])).collect();
+        let glyphs = [square.clone(), composite(&many)];
+        assert_eq!(
+            decode(&glyphs, 1).map(|_| ()),
+            Err(Error::Limit("components of a composite"))
+        );
+        // A tree of 16 levels of 2 components visits 2¹⁶ glyphs.
+        let mut tree = vec![square];
+        for index in 0..16u16 {
+            tree.push(composite(&[
+                (index, xy, [0, 0], vec![]),
+                (index, xy, [1, 0], vec![]),
+            ]));
+        }
+        assert_eq!(
+            decode(&tree, 16).map(|_| ()),
+            Err(Error::Limit("glyphs visited"))
+        );
+        assert!(decode(&tree, 12).is_ok());
+    }
+
+    #[test]
+    fn moves_the_outline_to_its_left_phantom_point() {
+        // The triangle's x min is 0, and `tables` gives every glyph a
+        // bearing of 0; a bearing of 30 moves it right by 30.
+        let triangle = simple_glyph(&[vec![(0, 0, true), (0, 10, true), (10, 0, true)]], false);
+        let (glyf, loca, mut hmtx) = tables(&[triangle]);
+        hmtx[2..4].copy_from_slice(&30i16.to_be_bytes());
+        let source = Source {
+            glyf: &glyf,
+            loca: Loca::new(&loca, false, 1).unwrap(),
+            hmtx: Metrics::new(&hmtx, 1).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+        let mut out = Vec::new();
+        let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+        outline(&source, 0, &[], &mut Scratch::default(), &mut pen).unwrap();
+        assert_eq!(out[0], Command::Move([30.0, 0.0]));
+    }
+
+    #[test]
+    fn rejects_malformed_simple_glyphs() {
+        let mut glyph = simple_glyph(
+            &[vec![(0, 0, true), (0, 10, true)], vec![(5, 5, true)]],
+            false,
+        );
+        // The second contour's end before the first's.
+        glyph[12..14].copy_from_slice(&0u16.to_be_bytes());
+        assert!(decode(&[glyph.clone()], 0).is_err());
+        let truncated = &simple_glyph(&[vec![(0, 0, true), (0, 1000, true)]], false);
+        // Two bytes short, so no padding fills them.
+        assert!(decode(&[truncated[..truncated.len() - 2].to_vec()], 0).is_err());
+    }
+}

@@ -1,0 +1,634 @@
+//! Glyph's outlines against references, from the data `tools/fetch-data.sh`
+//! writes into `target/data/`.
+//!
+//! **Outlines and variations.** fontTools 4.68.0 draws every glyph of the
+//! HarfBuzz API test fonts and of the bundled fonts at the default
+//! location, each named instance, and each axis's extremes
+//! (`tools/outline-reference.py`, into `target/data/outlines/`). Each face
+//! fontTools opens must open here, and each glyph it draws must decode to
+//! the same contours, compared segment by segment in any order within 1/64
+//! of a font unit at the default location and within 1 unit elsewhere,
+//! where fontTools rounds the bounds that place a varied glyph, and with
+//! the same advance within 1 unit. The glyphs in `EXCEPTIONS` are
+//! skipped, each for its reason: where fontTools and HarfBuzz disagree,
+//! glyph follows HarfBuzz, and each exception was checked against
+//! HarfBuzz 15.0.0's drawing of the glyph.
+//!
+//! **Overlap test.** Every glyph of the variable faces, at each of those
+//! locations, flattened at 64 px per em, takes the overlap test, which must
+//! agree with a brute-force O(s²) test of every pair of edges and, without
+//! a crossing, with the winding numbers sampled just left and right of
+//! every edge's midpoint, which reach every region the contours bound.
+//!
+//! **Containers.** KaTeX's fonts come in TTF, WOFF, and WOFF2 builds of
+//! the same tables: each WOFF and WOFF2 face must decode to the TTF's
+//! glyphs, advances, and character mapping exactly.
+//!
+//! A suite whose data is absent prints "not run".
+
+use std::borrow::Cow;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use faetype::face::{Face, FaceInstance, Scratch};
+use faetype::flatten::{self, Polygons};
+use faetype::outline::{Command, IDENTITY};
+use faetype::overlap;
+use faetype::tables::Tag;
+
+/// Glyphs the comparison skips, by set and file name, every glyph for an
+/// empty list, each with its reason. Faces with a `VARC` table, whose
+/// variable composites glyph does not read, are skipped too.
+const EXCEPTIONS: &[(&str, &[u16], &str)] = &[
+    (
+        "harfbuzz/Qahiri-Regular.ttf",
+        &[351, 359, 370, 378, 380, 382, 384],
+        SHIFT,
+    ),
+    ("harfbuzz/nameID.origin.ttf", &[385, 386, 1164], SHIFT),
+    ("harfbuzz/nameID.dup.origin.ttf", &[385, 386, 1164], SHIFT),
+    (
+        "harfbuzz/nameID.override.expected.ttf",
+        &[385, 386, 1164],
+        SHIFT,
+    ),
+    ("harfbuzz/glyphs.ttf", &[6], SHIFT),
+    (
+        "harfbuzz/SourceSansVariable-Roman.modcomp.ttf",
+        &[2, 3, 4],
+        METRICS,
+    ),
+    (
+        "harfbuzz/a80ae54f8ad6577653d6bd370d6a81b37bdd7e79.ttf",
+        &[3, 4, 5],
+        METRICS,
+    ),
+    (
+        "harfbuzz/cff1_seac_dotsection.otf",
+        &[3],
+        "dotsection clears the stack before endchar, so it composes no seac; fontTools \
+         keeps the operands and composes one",
+    ),
+    (
+        "harfbuzz/hvar-long-deltas.ttf",
+        &[0, 1],
+        "HVAR makes a 6 × 10⁹-unit advance, which glyph clamps to ±16 em and fontTools \
+         keeps",
+    ),
+];
+
+/// fontTools draws a composite without the move to its left phantom
+/// point that it gives simple glyphs.
+const SHIFT: &str = "a composite whose bearing differs from its x minimum, which fontTools draws \
+                     unmoved and HarfBuzz moves to its left phantom point";
+
+/// fontTools ignores `USE_MY_METRICS` in a composite's advance and place.
+const METRICS: &str = "a composite with USE_MY_METRICS components, whose metrics HarfBuzz \
+                       takes and fontTools ignores";
+
+/// Whether glyph `glyph` of `name` is skipped. O(e).
+fn skipped(name: &str, glyph: u16) -> bool {
+    EXCEPTIONS
+        .iter()
+        .any(|(file, glyphs, _)| *file == name && (glyphs.is_empty() || glyphs.contains(&glyph)))
+}
+
+#[derive(Default)]
+struct Report {
+    passed: usize,
+    failed: Vec<String>,
+    /// The glyphs the overlap test flagged.
+    flagged: usize,
+}
+
+impl Report {
+    fn check(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.passed += 1,
+            Err(failure) => self.failed.push(failure),
+        }
+    }
+}
+
+/// A segment of a contour, in font units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Segment {
+    Line([f64; 2], [f64; 2]),
+    Quad([f64; 2], [f64; 2], [f64; 2]),
+    Cubic([f64; 2], [f64; 2], [f64; 2], [f64; 2]),
+}
+
+impl Segment {
+    fn points(&self) -> Vec<[f64; 2]> {
+        match *self {
+            Segment::Line(a, b) => vec![a, b],
+            Segment::Quad(a, b, c) => vec![a, b, c],
+            Segment::Cubic(a, b, c, d) => vec![a, b, c, d],
+        }
+    }
+
+    /// Whether `other` is the same kind with every point within
+    /// `tolerance`.
+    fn near(&self, other: &Segment, tolerance: f64) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+            && self
+                .points()
+                .iter()
+                .zip(other.points())
+                .all(|(a, b)| (a[0] - b[0]).abs() <= tolerance && (a[1] - b[1]).abs() <= tolerance)
+    }
+}
+
+/// The shortest line compared, in font units: shorter ones, such as a
+/// closing line fontTools' float sums leave 10⁻¹⁴ units long, are dropped.
+const MIN_LINE: f64 = 1.0 / 1024.0;
+
+/// The segments of `commands`: each contour closed by a line back to its
+/// start, and lines shorter than [`MIN_LINE`] dropped. O(c) for c
+/// commands.
+fn segments(commands: &[Command]) -> Vec<Segment> {
+    let f = |[x, y]: [f32; 2]| [f64::from(x), f64::from(y)];
+    let mut out = Vec::new();
+    let (mut start, mut current) = ([0.0, 0.0], [0.0, 0.0]);
+    let line = |out: &mut Vec<Segment>, a: [f64; 2], b: [f64; 2]| {
+        if (a[0] - b[0]).hypot(a[1] - b[1]) > MIN_LINE {
+            out.push(Segment::Line(a, b));
+        }
+    };
+    for &command in commands {
+        match command {
+            Command::Move(p) => {
+                start = f(p);
+                current = start;
+            }
+            Command::Line(p) => {
+                line(&mut out, current, f(p));
+                current = f(p);
+            }
+            Command::Quad(c, p) => {
+                out.push(Segment::Quad(current, f(c), f(p)));
+                current = f(p);
+            }
+            Command::Cubic(c0, c1, p) => {
+                out.push(Segment::Cubic(current, f(c0), f(c1), f(p)));
+                current = f(p);
+            }
+            Command::Close => {
+                line(&mut out, current, start);
+                current = start;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `ours` and `reference` hold the same segments within
+/// `tolerance`, in any order; else the first unmatched one. O(s²).
+fn same_segments(ours: &[Segment], reference: &[Segment], tolerance: f64) -> Result<(), String> {
+    if ours.len() != reference.len() {
+        return Err(format!(
+            "{} segments against {}",
+            ours.len(),
+            reference.len()
+        ));
+    }
+    let mut used = vec![false; reference.len()];
+    for segment in ours {
+        let found = reference
+            .iter()
+            .enumerate()
+            .position(|(index, other)| !used[index] && segment.near(other, tolerance));
+        match found {
+            Some(index) => used[index] = true,
+            None => return Err(format!("{segment:?} has no match")),
+        }
+    }
+    Ok(())
+}
+
+/// One glyph of a reference: its advance, its commands, or fontTools'
+/// error.
+struct Glyph {
+    id: u16,
+    advance: f64,
+    commands: Vec<Command>,
+    error: bool,
+}
+
+/// One location of a reference face: its user coordinates and glyphs.
+struct Location {
+    settings: Vec<(Tag, f32)>,
+    glyphs: Vec<Glyph>,
+}
+
+/// A reference face: its index, whether fontTools opened it, and its
+/// locations.
+struct ReferenceFace {
+    index: u32,
+    error: bool,
+    locations: Vec<Location>,
+}
+
+/// Parses a reference file. O(n) for n lines.
+fn parse_reference(text: &str) -> Vec<ReferenceFace> {
+    let mut faces: Vec<ReferenceFace> = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split(' ');
+        let head = words.next().unwrap_or("");
+        match head {
+            "face" => faces.push(ReferenceFace {
+                index: words.next().unwrap().parse().unwrap(),
+                error: false,
+                locations: Vec::new(),
+            }),
+            "location" => {
+                let settings = words
+                    .filter(|word| !word.is_empty())
+                    .map(|word| {
+                        let (tag, value) = word.split_once('=').unwrap();
+                        let tag = u32::from_str_radix(tag, 16).unwrap();
+                        (Tag(tag.to_be_bytes()), value.parse().unwrap())
+                    })
+                    .collect();
+                faces.last_mut().unwrap().locations.push(Location {
+                    settings,
+                    glyphs: Vec::new(),
+                });
+            }
+            "glyph" => {
+                let id = words.next().unwrap().parse().unwrap();
+                let advance = words.next().unwrap().parse().unwrap();
+                let location = faces.last_mut().unwrap().locations.last_mut().unwrap();
+                location.glyphs.push(Glyph {
+                    id,
+                    advance,
+                    commands: Vec::new(),
+                    error: false,
+                });
+            }
+            "error" => {
+                let face = faces.last_mut().unwrap();
+                match face.locations.last_mut().and_then(|l| l.glyphs.last_mut()) {
+                    Some(glyph) => glyph.error = true,
+                    None => face.error = true,
+                }
+            }
+            "M" | "L" | "Q" | "C" | "Z" => {
+                let values: Vec<f32> = words.map(|word| word.parse().unwrap()).collect();
+                let command = match head {
+                    "M" => Command::Move([values[0], values[1]]),
+                    "L" => Command::Line([values[0], values[1]]),
+                    "Q" => Command::Quad([values[0], values[1]], [values[2], values[3]]),
+                    "C" => Command::Cubic(
+                        [values[0], values[1]],
+                        [values[2], values[3]],
+                        [values[4], values[5]],
+                    ),
+                    _ => Command::Close,
+                };
+                let location = faces.last_mut().unwrap().locations.last_mut().unwrap();
+                location.glyphs.last_mut().unwrap().commands.push(command);
+            }
+            _ => {}
+        }
+    }
+    faces
+}
+
+/// Compares the faces of `font` with their reference. O(g × s²) for g
+/// glyphs of s segments per location.
+fn compare_font(name: &str, font: &[u8], reference: &[ReferenceFace], report: &mut Report) {
+    for reference_face in reference {
+        let what = format!("{name} face {}", reference_face.index);
+        let face = Face::parse(Cow::Owned(font.to_vec()), reference_face.index);
+        let face = match (face, reference_face.error) {
+            (Ok(face), _) if face.font().table(Tag::new(b"VARC")).is_some() => continue,
+            (Ok(face), _) => Arc::new(face),
+            (Err(_), true) => continue,
+            (Err(error), false) => {
+                report.check(Err(format!(
+                    "{what}: fontTools opens it, glyph does not: {error}"
+                )));
+                continue;
+            }
+        };
+        let mut scratch = Scratch::default();
+        let mut commands = Vec::new();
+        for location in &reference_face.locations {
+            let instance = FaceInstance::new(face.clone(), &location.settings);
+            if !face.axes().is_empty() {
+                check_overlaps(
+                    &format!("{what} at {:?}", location.settings),
+                    &instance,
+                    report,
+                );
+            }
+            let tolerance = if location.settings.is_empty() {
+                1.0 / 64.0
+            } else {
+                1.0
+            };
+            let compared = location
+                .glyphs
+                .iter()
+                .filter(|glyph| !glyph.error && !skipped(name, glyph.id));
+            for glyph in compared {
+                let what = format!("{what} at {:?} glyph {}", location.settings, glyph.id);
+                commands.clear();
+                let result = instance
+                    .outline(glyph.id, IDENTITY, &mut scratch, &mut commands)
+                    .map_err(|error| format!("{what}: {error}"))
+                    .and_then(|_| {
+                        same_segments(&segments(&commands), &segments(&glyph.commands), tolerance)
+                            .map_err(|failure| format!("{what}: {failure}"))
+                    })
+                    .and_then(|()| {
+                        let advance = f64::from(instance.advance(glyph.id, &mut scratch));
+                        if (advance - glyph.advance).abs() <= 1.0 {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{what}: advance {advance} against {}",
+                                glyph.advance
+                            ))
+                        }
+                    });
+                report.check(result);
+            }
+        }
+    }
+}
+
+/// An edge in 24.8 units: its ends, its contour, its place there, and the
+/// contour's edge count.
+type Edge = ([i64; 2], [i64; 2], usize, usize, usize);
+
+/// The edges of `polygons`, edges of no length left out. O(s).
+fn edges(polygons: &Polygons) -> Vec<Edge> {
+    let mut out = Vec::new();
+    for (contour, points) in polygons.contours().enumerate() {
+        let n = points.len();
+        let first = out.len();
+        for index in 0..n {
+            let a = points[index].map(i64::from);
+            let b = points[(index + 1) % n].map(i64::from);
+            if a != b {
+                out.push((a, b, contour, out.len() - first, 0));
+            }
+        }
+        let count = out.len() - first;
+        for edge in &mut out[first..] {
+            edge.4 = count;
+        }
+    }
+    out
+}
+
+/// Whether any two edges of `polygons` cross or touch, other than
+/// consecutive edges of a contour at their shared point, by testing every
+/// pair. O(s²) for s edges.
+fn brute_force_crossing(polygons: &Polygons) -> bool {
+    let cross = |a: [i64; 2], b: [i64; 2], c: [i64; 2]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let on = |a: [i64; 2], b: [i64; 2], p: [i64; 2]| {
+        cross(a, b, p) == 0
+            && a[0].min(b[0]) <= p[0]
+            && p[0] <= a[0].max(b[0])
+            && a[1].min(b[1]) <= p[1]
+            && p[1] <= a[1].max(b[1])
+    };
+    let edges = edges(polygons);
+    for (i, &(a, b, contour, index, count)) in edges.iter().enumerate() {
+        for &(c, d, other, other_index, _) in &edges[i + 1..] {
+            let next = contour == other && (index + 1) % count == other_index;
+            let previous = contour == other && (other_index + 1) % count == index;
+            if count == 2 && contour == other {
+                return true;
+            }
+            if next || previous {
+                // Sharing one end: they meet elsewhere only folding back.
+                let (shared, u, v) = if next { (b, a, d) } else { (a, b, c) };
+                let along = (u[0] - shared[0]) * (v[0] - shared[0])
+                    + (u[1] - shared[1]) * (v[1] - shared[1]);
+                if cross(shared, u, v) == 0 && along > 0 {
+                    return true;
+                }
+                continue;
+            }
+            let (d1, d2, d3, d4) = (
+                cross(c, d, a),
+                cross(c, d, b),
+                cross(a, b, c),
+                cross(a, b, d),
+            );
+            if (d1.signum() * d2.signum() < 0 && d3.signum() * d4.signum() < 0)
+                || on(c, d, a)
+                || on(c, d, b)
+                || on(a, b, c)
+                || on(a, b, d)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The winding number of `polygons` at `p` by the signed crossings of a
+/// ray to +x. O(s).
+fn winding(polygons: &Polygons, p: [f64; 2]) -> i64 {
+    let mut total = 0;
+    for points in polygons.contours() {
+        let n = points.len();
+        for index in 0..n {
+            let [x0, y0] = points[index].map(f64::from);
+            let [x1, y1] = points[(index + 1) % n].map(f64::from);
+            if (y0 > p[1]) != (y1 > p[1]) && x0 + (p[1] - y0) * (x1 - x0) / (y1 - y0) > p[0] {
+                total += if y1 > y0 { 1 } else { -1 };
+            }
+        }
+    }
+    total
+}
+
+/// Whether `polygons` overlap by brute force: a crossing, or windings
+/// beside the edges other than 0 and one sign. O(s²).
+fn brute_force_overlap(polygons: &Polygons) -> bool {
+    if brute_force_crossing(polygons) {
+        return true;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (a, b, ..) in edges(polygons) {
+        let (ax, ay, bx, by) = (a[0] as f64, a[1] as f64, b[0] as f64, b[1] as f64);
+        let length = (bx - ax).hypot(by - ay);
+        let middle = [(ax + bx) / 2.0, (ay + by) / 2.0];
+        let normal = [-(by - ay) / length * 1e-6, (bx - ax) / length * 1e-6];
+        for side in [1.0, -1.0] {
+            let w = winding(
+                polygons,
+                [middle[0] + side * normal[0], middle[1] + side * normal[1]],
+            );
+            if w != 0 {
+                seen.insert(w);
+            }
+        }
+    }
+    seen.len() > 1 || seen.iter().any(|w| w.abs() > 1)
+}
+
+/// The overlap test against brute force on every glyph of `instance`,
+/// flattened at 64 px per em. O(g × s²) for g glyphs of s edges.
+fn check_overlaps(what: &str, instance: &FaceInstance, report: &mut Report) {
+    let face = instance.face();
+    let scale = 64.0 / f32::from(face.units_per_em());
+    let mut scratch = Scratch::default();
+    let (mut commands, mut polygons) = (Vec::new(), Polygons::default());
+    for glyph in 0..face.glyph_count {
+        commands.clear();
+        let transform = [scale, 0.0, 0.0, -scale, 0.0, 0.0];
+        if instance
+            .outline(glyph, transform, &mut scratch, &mut commands)
+            .is_err()
+        {
+            continue;
+        }
+        polygons.clear();
+        flatten::flatten(&commands, &mut polygons);
+        let (fast, slow) = (overlap::overlaps(&polygons), brute_force_overlap(&polygons));
+        report.flagged += usize::from(fast);
+        report.check(if fast == slow {
+            Ok(())
+        } else {
+            Err(format!(
+                "{what} glyph {glyph}: the overlap test says {fast}, brute force {slow}"
+            ))
+        });
+    }
+}
+
+/// The reference outline suites. O(fonts × glyphs × s²).
+fn references(data: &Path, root: &Path, report: &mut Report) -> Vec<String> {
+    let mut not_run = Vec::new();
+    let sets = [
+        ("harfbuzz", data.join("harfbuzz/test/api/fonts")),
+        ("bundled", root.join("tests/fonts")),
+    ];
+    for (set, fonts) in sets {
+        let references = data.join("outlines").join(set);
+        let Ok(entries) = fs::read_dir(&references) else {
+            not_run.push(format!(
+                "outlines/{set}: {} is absent",
+                references.display()
+            ));
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
+        entries.sort();
+        for path in entries {
+            let name = path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim_end_matches(".txt")
+                .to_owned();
+            let font = fs::read(fonts.join(&name)).unwrap();
+            let reference = parse_reference(&fs::read_to_string(&path).unwrap());
+            compare_font(&format!("{set}/{name}"), &font, &reference, report);
+        }
+    }
+    not_run
+}
+
+/// Each WOFF and WOFF2 KaTeX font against its TTF build. O(g × c) for g
+/// glyphs and c commands each.
+fn containers(data: &Path, report: &mut Report) -> Vec<String> {
+    let fonts = data.join("katex/fonts");
+    let Ok(entries) = fs::read_dir(&fonts) else {
+        return vec![format!("containers: {} is absent", fonts.display())];
+    };
+    let mut ttfs: Vec<PathBuf> = entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "ttf"))
+        .collect();
+    ttfs.sort();
+    for ttf in ttfs {
+        let open = |path: &Path| -> Result<FaceInstance, String> {
+            let data = fs::read(path).map_err(|error| error.to_string())?;
+            let face = Face::parse(Cow::Owned(data), 0)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(FaceInstance::new(Arc::new(face), &[]))
+        };
+        let Ok(reference) = open(&ttf) else {
+            report.check(Err(format!("{} does not open", ttf.display())));
+            continue;
+        };
+        for extension in ["woff", "woff2"] {
+            let path = ttf.with_extension(extension);
+            let what = path.file_name().unwrap().to_string_lossy().into_owned();
+            let result = open(&path).and_then(|decoded| {
+                let count = reference.face().glyph_count;
+                if decoded.face().glyph_count != count {
+                    return Err(format!(
+                        "{what}: {} glyphs against {count}",
+                        decoded.face().glyph_count
+                    ));
+                }
+                let mut scratch = Scratch::default();
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                for glyph in 0..count {
+                    a.clear();
+                    b.clear();
+                    let ours = decoded.outline(glyph, IDENTITY, &mut scratch, &mut a);
+                    let theirs = reference.outline(glyph, IDENTITY, &mut scratch, &mut b);
+                    if ours.is_ok() != theirs.is_ok() || a != b {
+                        return Err(format!("{what}: glyph {glyph} differs"));
+                    }
+                    if decoded.advance(glyph, &mut scratch)
+                        != reference.advance(glyph, &mut scratch)
+                    {
+                        return Err(format!("{what}: glyph {glyph}'s advance differs"));
+                    }
+                }
+                for c in (0..=0xffffu32).filter_map(char::from_u32) {
+                    if decoded.glyph(c) != reference.glyph(c) {
+                        return Err(format!("{what}: U+{:04X} maps differently", c as u32));
+                    }
+                }
+                Ok(())
+            });
+            report.check(result);
+        }
+    }
+    Vec::new()
+}
+
+/// O(the suites').
+fn main() -> ExitCode {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let data = root.join("target/data");
+    let mut report = Report::default();
+    let mut not_run = references(&data, root, &mut report);
+    not_run.extend(containers(&data, &mut report));
+    for reason in &not_run {
+        println!("outlines: not run: {reason}");
+    }
+    for failure in report.failed.iter().take(60) {
+        println!("FAILED: {failure}");
+    }
+    println!(
+        "outlines: {} passed, {} failed, {} not run; the overlap test flagged {} glyphs",
+        report.passed,
+        report.failed.len(),
+        not_run.len(),
+        report.flagged
+    );
+    if report.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

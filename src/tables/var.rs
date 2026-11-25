@@ -1,0 +1,739 @@
+//! The variation tables but `gvar`: `fvar`'s axes and named instances,
+//! `avar` versions 1 and 2, item variation stores with their delta-set
+//! index maps, `HVAR`, `VVAR`, `MVAR`, and `STAT`.
+//!
+//! Normalized coordinates are 2.14 integers, as HarfBuzz keeps them
+//! (`hb-ot-var-avar-table.hh`, `hb-ot-layout-common.hh`): a user value is
+//! normalized against its axis and rounded to 1/16384, `avar`'s segment
+//! maps interpolate between those integers, and version 2 then adds the
+//! rounded deltas of its item variation store, evaluated at the mapped
+//! coordinates, and clamps to [−1, 1], the order of `avar2.md`.
+
+use super::{Reader, Result, TRUNCATED, Tag, from, u16_at, u32_at};
+
+/// One in 2.14.
+pub const ONE: i32 = 1 << 14;
+
+/// A variation axis of `fvar`, its range widened to take in its default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Axis {
+    pub tag: Tag,
+    pub min: f32,
+    pub default: f32,
+    pub max: f32,
+    pub hidden: bool,
+    pub name: u16,
+}
+
+impl Axis {
+    /// `value` normalized to 2.14: clamped to the range, then scaled into
+    /// [−1, 0] or [0, 1] from the default, rounded. O(1).
+    pub fn normalize(&self, value: f32) -> i32 {
+        let value = value.clamp(self.min, self.max);
+        let scaled = if value < self.default {
+            (value - self.default) / (self.default - self.min)
+        } else if value > self.default {
+            (value - self.default) / (self.max - self.default)
+        } else {
+            0.0
+        };
+        super::round(scaled * ONE as f32) as i32
+    }
+}
+
+/// A named instance of `fvar`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedInstance {
+    pub name: u16,
+    pub postscript: Option<u16>,
+    /// User coordinates, one per axis.
+    pub coordinates: Vec<f32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fvar {
+    pub axes: Vec<Axis>,
+    pub instances: Vec<NamedInstance>,
+}
+
+impl Fvar {
+    /// O(a × i) for a axes and i named instances.
+    pub fn parse(data: &[u8]) -> Result<Fvar> {
+        let mut reader = Reader::new(data);
+        let _version = reader.u32()?;
+        let axes_at = usize::from(reader.u16()?);
+        let _reserved = reader.u16()?;
+        let axis_count = usize::from(reader.u16()?);
+        let axis_size = usize::from(reader.u16()?);
+        let instance_count = usize::from(reader.u16()?);
+        let instance_size = usize::from(reader.u16()?);
+        if axis_size < 20 || instance_size < 4 + 4 * axis_count {
+            return Err(super::Error::Malformed("fvar record sizes"));
+        }
+        let mut axes = Vec::with_capacity(axis_count.min(data.len() / 20));
+        for index in 0..axis_count {
+            let mut axis = Reader::at(data, axes_at + index * axis_size)?;
+            let tag = axis.tag()?;
+            let (min, default, max) = (axis.fixed()?, axis.fixed()?, axis.fixed()?);
+            let flags = axis.u16()?;
+            let name = axis.u16()?;
+            axes.push(Axis {
+                tag,
+                min: min.min(default),
+                default,
+                max: max.max(default),
+                hidden: flags & 1 != 0,
+                name,
+            });
+        }
+        let instances_at = axes_at + axis_count * axis_size;
+        let mut instances = Vec::with_capacity(instance_count.min(data.len() / instance_size));
+        for index in 0..instance_count {
+            let mut record = Reader::at(data, instances_at + index * instance_size)?;
+            let name = record.u16()?;
+            let _flags = record.u16()?;
+            let coordinates = (0..axis_count)
+                .map(|_| record.fixed())
+                .collect::<Result<Vec<_>>>()?;
+            let postscript = if instance_size >= 6 + 4 * axis_count {
+                Some(record.u16()?)
+            } else {
+                None
+            };
+            instances.push(NamedInstance {
+                name,
+                postscript,
+                coordinates,
+            });
+        }
+        Ok(Fvar { axes, instances })
+    }
+}
+
+/// `avar`: a segment map per axis, and for version 2 an item variation
+/// store and its index map.
+#[derive(Clone, Copy, Debug)]
+pub struct Avar<'a> {
+    data: &'a [u8],
+    axes: usize,
+    /// Version 2's index map and store, offsets from the table's start.
+    v2: Option<(u32, u32)>,
+}
+
+impl<'a> Avar<'a> {
+    /// The table for `axes` axes; one whose segment maps do not fit it is
+    /// rejected. O(a) for a axes.
+    pub fn new(data: &'a [u8], axes: usize) -> Result<Avar<'a>> {
+        let mut reader = Reader::new(data);
+        let major = reader.u16()?;
+        reader.skip(4)?;
+        if usize::from(reader.u16()?) != axes || !(1..=2).contains(&major) {
+            return Err(super::Error::Malformed("avar axis count"));
+        }
+        for _ in 0..axes {
+            let count = usize::from(reader.u16()?);
+            reader.skip(4 * count)?;
+        }
+        let v2 = if major == 2 {
+            Some((reader.u32()?, reader.u32()?))
+        } else {
+            None
+        };
+        Ok(Avar { data, axes, v2 })
+    }
+
+    /// Maps `coords` in place through the segment maps, then version 2's
+    /// deltas. O(a × m + r × a) for a axes, m mappings per axis, and r
+    /// regions of version 2's store.
+    pub fn map(&self, coords: &mut [i32]) {
+        let mut at = 8;
+        for coord in coords.iter_mut().take(self.axes) {
+            let count = usize::from(u16_at(self.data, at).unwrap_or(0));
+            *coord = segment_map(&self.data[at + 2..at + 2 + 4 * count], *coord);
+            at += 2 + 4 * count;
+        }
+        let Some((map_at, store_at)) = self.v2 else {
+            return;
+        };
+        let Ok(store) = from(self.data, store_at as usize).and_then(Store::new) else {
+            return;
+        };
+        let map = (map_at != 0)
+            .then(|| from(self.data, map_at as usize).ok())
+            .flatten();
+        let scalars = store.scalars(coords);
+        let mapped: Vec<i32> = coords
+            .iter()
+            .enumerate()
+            .map(|(axis, &coord)| {
+                let index = match map {
+                    Some(map) => map_index(map, axis as u32),
+                    None => axis as u32,
+                };
+                let delta = super::round(store.delta(index, &scalars)) as i32;
+                (coord + delta).clamp(-ONE, ONE)
+            })
+            .collect();
+        coords.copy_from_slice(&mapped);
+    }
+}
+
+/// `value` through a segment map of `from`, `to` pairs, as HarfBuzz maps
+/// it: outside the first and last mappings and on a mapping, shifted by
+/// its offset, else interpolated and rounded. O(m) for m mappings.
+fn segment_map(map: &[u8], value: i32) -> i32 {
+    let count = map.len() / 4;
+    let from = |index: usize| i32::from(i16::from_be_bytes([map[4 * index], map[4 * index + 1]]));
+    let to = |index: usize| i32::from(i16::from_be_bytes([map[4 * index + 2], map[4 * index + 3]]));
+    match count {
+        0 => return value,
+        1 => return value - from(0) + to(0),
+        _ => {}
+    }
+    if value <= from(0) {
+        return value - from(0) + to(0);
+    }
+    let mut i = 1;
+    while i < count - 1 && value > from(i) {
+        i += 1;
+    }
+    if value >= from(i) {
+        return value - from(i) + to(i);
+    }
+    if from(i - 1) == from(i) {
+        return to(i - 1);
+    }
+    let span = (to(i) - to(i - 1)) as f32 * (value - from(i - 1)) as f32;
+    super::round(to(i - 1) as f32 + span / (from(i) - from(i - 1)) as f32) as i32
+}
+
+/// The delta-set index of `index` in a delta-set index map: its entry, or
+/// the last entry past the end, or `index` itself in an empty map, as
+/// outer index × 2¹⁶ + inner index. O(1).
+pub fn map_index(map: &[u8], index: u32) -> u32 {
+    let lookup = || -> Result<u32> {
+        let mut reader = Reader::new(map);
+        let format = reader.u8()?;
+        let entry_format = reader.u8()?;
+        let count = if format == 0 {
+            u32::from(reader.u16()?)
+        } else {
+            reader.u32()?
+        };
+        if count == 0 {
+            return Ok(index);
+        }
+        let size = usize::from((entry_format >> 4) & 3) + 1;
+        let inner_bits = u32::from(entry_format & 0xf) + 1;
+        let at = reader.offset() + size * index.min(count - 1) as usize;
+        let bytes = super::slice(map, at, size)?;
+        let entry = bytes
+            .iter()
+            .fold(0u32, |value, &byte| value << 8 | u32::from(byte));
+        Ok((entry >> inner_bits) << 16 | (entry & ((1 << inner_bits) - 1)))
+    };
+    lookup().unwrap_or(index)
+}
+
+/// An item variation store: its region list and its delta sets.
+#[derive(Clone, Copy, Debug)]
+pub struct Store<'a> {
+    data: &'a [u8],
+    regions: usize,
+    region_axes: usize,
+    datas: usize,
+}
+
+impl<'a> Store<'a> {
+    /// The store at the start of `data`; one whose region list or data
+    /// offsets do not fit is rejected. O(1).
+    pub fn new(data: &'a [u8]) -> Result<Store<'a>> {
+        let mut reader = Reader::new(data);
+        if reader.u16()? != 1 {
+            return Err(super::Error::Malformed("item variation store format"));
+        }
+        let regions_at = reader.u32()? as usize;
+        let datas = usize::from(reader.u16()?);
+        reader.skip(4 * datas)?;
+        let mut regions = Reader::at(data, regions_at)?;
+        let region_axes = usize::from(regions.u16()?);
+        let region_count = usize::from(regions.u16()?);
+        regions.skip(6 * region_axes * region_count)?;
+        Ok(Store {
+            data,
+            regions: region_count,
+            region_axes,
+            datas,
+        })
+    }
+
+    /// The scalar of every region at `coords`. O(r × a) for r regions and
+    /// a axes.
+    pub fn scalars(&self, coords: &[i32]) -> Vec<f32> {
+        let at = u32_at(self.data, 2).unwrap_or(0) as usize + 4;
+        (0..self.regions)
+            .map(|region| {
+                let start = at + 6 * self.region_axes * region;
+                region_scalar(&self.data[start..start + 6 * self.region_axes], coords)
+            })
+            .collect()
+    }
+
+    /// The delta of `index`, outer index × 2¹⁶ + inner index, under the
+    /// region `scalars`; 0 for an index past the store, or 0xFFFFFFFF, the
+    /// index of no variation. O(r) for the delta set's r regions.
+    pub fn delta(&self, index: u32, scalars: &[f32]) -> f32 {
+        self.delta_set(index, scalars).unwrap_or(0.0)
+    }
+
+    fn delta_set(&self, index: u32, scalars: &[f32]) -> Result<f32> {
+        let outer = (index >> 16) as usize;
+        if index == u32::MAX || outer >= self.datas {
+            return Ok(0.0);
+        }
+        let data_at = u32_at(self.data, 8 + 4 * outer)? as usize;
+        let mut reader = Reader::at(self.data, data_at)?;
+        let items = u32::from(reader.u16()?);
+        let word_delta_count = reader.u16()?;
+        let region_count = usize::from(reader.u16()?);
+        let region_indices = reader.bytes(2 * region_count)?;
+        let inner = index & 0xffff;
+        if inner >= items {
+            return Ok(0.0);
+        }
+        let long = word_delta_count & 0x8000 != 0;
+        let words = usize::from(word_delta_count & 0x7fff).min(region_count);
+        let (big, small) = if long { (4, 2) } else { (2, 1) };
+        let row = words * big + (region_count - words) * small;
+        let mut deltas = Reader::at(self.data, reader.offset() + row * inner as usize)?;
+        let mut sum = 0.0;
+        for region in 0..region_count {
+            let delta = match (region < words, long) {
+                (true, true) => deltas.i32()? as f32,
+                (true, false) | (false, true) => f32::from(deltas.i16()?),
+                (false, false) => f32::from(deltas.i8()?),
+            };
+            let which = usize::from(u16_at(region_indices, 2 * region)?);
+            sum += delta * scalars.get(which).copied().unwrap_or(0.0);
+        }
+        Ok(sum)
+    }
+
+    /// The regions of delta set data `outer`, for CFF2's `blend`, and
+    /// their count. O(1).
+    pub fn data_regions(&self, outer: u16) -> Result<&'a [u8]> {
+        if usize::from(outer) >= self.datas {
+            return Err(super::Error::Malformed("vsindex past the store"));
+        }
+        let data_at = u32_at(self.data, 8 + 4 * usize::from(outer))? as usize;
+        let mut reader = Reader::at(self.data, data_at)?;
+        reader.skip(4)?;
+        let count = usize::from(reader.u16()?);
+        reader.bytes(2 * count)
+    }
+}
+
+/// The scalar of a region of (start, peak, end) per axis at `coords`, as
+/// HarfBuzz's `VarRegionAxis::evaluate` evaluates it: an axis whose peak
+/// is 0 does not restrict the region; one at coordinate 0 otherwise gives
+/// 0; and one whose triple is out of order or crosses 0 does not
+/// restrict it. O(a) for a axes.
+pub fn region_scalar(region: &[u8], coords: &[i32]) -> f32 {
+    let mut scalar = 1.0;
+    for (axis, triple) in region.chunks_exact(6).enumerate() {
+        let at = |i: usize| i32::from(i16::from_be_bytes([triple[i], triple[i + 1]]));
+        let coord = coords.get(axis).copied().unwrap_or(0);
+        if coord == 0 && at(2) != 0 {
+            return 0.0;
+        }
+        let factor = axis_scalar(at(0), at(2), at(4), coord);
+        if factor == 0.0 {
+            return 0.0;
+        }
+        scalar *= factor;
+    }
+    scalar
+}
+
+/// One axis's factor of a region or tuple scalar. O(1).
+pub fn axis_scalar(start: i32, peak: i32, end: i32, coord: i32) -> f32 {
+    if peak == 0 || coord == peak {
+        return 1.0;
+    }
+    if start > peak || peak > end || (start < 0 && end > 0) {
+        return 1.0;
+    }
+    if coord <= start || end <= coord {
+        return 0.0;
+    }
+    if coord < peak {
+        (coord - start) as f32 / (peak - start) as f32
+    } else {
+        (end - coord) as f32 / (end - peak) as f32
+    }
+}
+
+/// `HVAR` or `VVAR`: advance deltas through the store, by a map or by
+/// glyph.
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics<'a> {
+    pub store: Store<'a>,
+    advance_map: Option<&'a [u8]>,
+}
+
+impl<'a> Metrics<'a> {
+    /// O(1).
+    pub fn new(data: &'a [u8]) -> Result<Metrics<'a>> {
+        let store = Store::new(from(data, u32_at(data, 4)? as usize)?)?;
+        let map_at = u32_at(data, 8)? as usize;
+        let advance_map = if map_at == 0 {
+            None
+        } else {
+            Some(from(data, map_at)?)
+        };
+        Ok(Metrics { store, advance_map })
+    }
+
+    /// The advance delta of `glyph` under the store's region `scalars`.
+    /// O(r) for r regions.
+    pub fn advance(&self, glyph: u16, scalars: &[f32]) -> f32 {
+        let index = match self.advance_map {
+            Some(map) => map_index(map, u32::from(glyph)),
+            None => u32::from(glyph),
+        };
+        self.store.delta(index, scalars)
+    }
+}
+
+/// `MVAR`: font-wide metric deltas by tag.
+#[derive(Clone, Copy, Debug)]
+pub struct Mvar<'a> {
+    pub store: Store<'a>,
+    records: &'a [u8],
+    size: usize,
+}
+
+impl<'a> Mvar<'a> {
+    /// O(1).
+    pub fn new(data: &'a [u8]) -> Result<Mvar<'a>> {
+        let mut reader = Reader::new(data);
+        reader.skip(6)?;
+        let size = usize::from(reader.u16()?);
+        let count = usize::from(reader.u16()?);
+        let store_at = usize::from(reader.u16()?);
+        if size < 8 {
+            return Err(super::Error::Malformed("MVAR record size"));
+        }
+        let records = reader.bytes(size * count)?;
+        Ok(Mvar {
+            store: Store::new(from(data, store_at)?)?,
+            records,
+            size,
+        })
+    }
+
+    /// The delta of the metric `tag` under the region `scalars`, 0 when it
+    /// has no record. O(log n + r) for n records and r regions.
+    pub fn delta(&self, tag: Tag, scalars: &[f32]) -> f32 {
+        let count = self.records.len() / self.size;
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let middle = (low + high) / 2;
+            let at = middle * self.size;
+            let found = Tag(self.records[at..at + 4].try_into().expect("4 bytes"));
+            match found.cmp(&tag) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => {
+                    let outer = u32::from(u16_at(self.records, at + 4).unwrap_or(0));
+                    let inner = u32::from(u16_at(self.records, at + 6).unwrap_or(0));
+                    return self.store.delta(outer << 16 | inner, scalars);
+                }
+            }
+        }
+        0.0
+    }
+}
+
+/// An axis value of `STAT`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AxisValue {
+    /// Formats 1 to 3: a value on one axis, with its range for format 2
+    /// and its linked value for format 3.
+    Single {
+        axis: u16,
+        flags: u16,
+        name: u16,
+        value: f32,
+        range: Option<(f32, f32)>,
+        linked: Option<f32>,
+    },
+    /// Format 4: a combination of values on several axes.
+    Combination {
+        flags: u16,
+        name: u16,
+        values: Vec<(u16, f32)>,
+    },
+}
+
+/// `STAT`: the design axes, their values, and the elided fallback name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stat {
+    /// Each axis's tag, name, and ordering.
+    pub axes: Vec<(Tag, u16, u16)>,
+    pub values: Vec<AxisValue>,
+    pub elided_fallback: Option<u16>,
+}
+
+impl Stat {
+    /// Axis values of unknown formats are skipped. Format 4 values may share
+    /// their bytes, so their entries together may take at most the table's
+    /// length in 6-byte entries. O(a + v + e) for a axes, v values, and e
+    /// format 4 entries, e at most the table's length.
+    pub fn parse(data: &[u8]) -> Result<Stat> {
+        let mut reader = Reader::new(data);
+        let _major = reader.u16()?;
+        let minor = reader.u16()?;
+        let axis_size = usize::from(reader.u16()?);
+        let axis_count = usize::from(reader.u16()?);
+        let axes_at = reader.u32()? as usize;
+        let value_count = usize::from(reader.u16()?);
+        let values_at = reader.u32()? as usize;
+        let elided_fallback = if minor >= 1 {
+            Some(reader.u16()?)
+        } else {
+            None
+        };
+        if axis_count > 0 && axis_size < 8 {
+            return Err(super::Error::Malformed("STAT axis size"));
+        }
+        let mut axes = Vec::with_capacity(axis_count.min(data.len() / 8));
+        for index in 0..axis_count {
+            let mut axis = Reader::at(data, axes_at + index * axis_size)?;
+            axes.push((axis.tag()?, axis.u16()?, axis.u16()?));
+        }
+        let mut entries = 0usize;
+        let mut values = Vec::new();
+        for index in 0..value_count {
+            let offset = usize::from(u16_at(data, values_at + 2 * index)?);
+            let mut value = Reader::at(data, values_at + offset)?;
+            let format = value.u16()?;
+            values.push(match format {
+                1..=3 => {
+                    let axis = value.u16()?;
+                    let flags = value.u16()?;
+                    let name = value.u16()?;
+                    let nominal = value.fixed()?;
+                    let range = if format == 2 {
+                        Some((value.fixed()?, value.fixed()?))
+                    } else {
+                        None
+                    };
+                    let linked = if format == 3 {
+                        Some(value.fixed()?)
+                    } else {
+                        None
+                    };
+                    AxisValue::Single {
+                        axis,
+                        flags,
+                        name,
+                        value: nominal,
+                        range,
+                        linked,
+                    }
+                }
+                4 => {
+                    let count = value.u16()?;
+                    entries += usize::from(count);
+                    if 6 * entries > data.len() {
+                        return Err(super::Error::Malformed("STAT combination entries"));
+                    }
+                    let flags = value.u16()?;
+                    let name = value.u16()?;
+                    let values = (0..count)
+                        .map(|_| Ok((value.u16()?, value.fixed()?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    AxisValue::Combination {
+                        flags,
+                        name,
+                        values,
+                    }
+                }
+                _ => continue,
+            });
+        }
+        if values_at > data.len() {
+            return Err(TRUNCATED);
+        }
+        Ok(Stat {
+            axes,
+            values,
+            elided_fallback,
+        })
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::super::tests::Bytes;
+    use super::*;
+
+    /// An item variation store over `axes` axes with the regions given as
+    /// (start, peak, end) per axis, and one delta set data of `rows`, each a
+    /// delta per region, all regions in order, 16-bit when `words`. O(n).
+    pub fn store(
+        axes: u16,
+        regions: &[Vec<(i16, i16, i16)>],
+        rows: &[Vec<i32>],
+        words: bool,
+    ) -> Vec<u8> {
+        let mut out = Bytes::default();
+        let region_count = regions.len();
+        let data_at = 12;
+        let header = 6 + 2 * region_count;
+        let row = if words { 2 } else { 1 } * region_count;
+        let regions_at = data_at + header + row * rows.len();
+        out.u16(1).u32(regions_at as u32).u16(1).u32(data_at as u32);
+        out.u16(rows.len() as u16);
+        out.u16(if words { region_count as u16 } else { 0 });
+        out.u16(region_count as u16);
+        for index in 0..region_count {
+            out.u16(index as u16);
+        }
+        for row in rows {
+            for &delta in row {
+                if words {
+                    out.i16(delta as i16);
+                } else {
+                    out.u8(delta as i8 as u8);
+                }
+            }
+        }
+        out.u16(axes).u16(region_count as u16);
+        for region in regions {
+            for &(start, peak, end) in region {
+                out.i16(start).i16(peak).i16(end);
+            }
+        }
+        out.0
+    }
+
+    #[test]
+    fn normalizes_user_values_against_the_axis() {
+        let axis = Axis {
+            tag: Tag::new(b"wght"),
+            min: 100.0,
+            default: 400.0,
+            max: 900.0,
+            hidden: false,
+            name: 256,
+        };
+        assert_eq!(axis.normalize(400.0), 0);
+        assert_eq!(axis.normalize(100.0), -ONE);
+        assert_eq!(axis.normalize(50.0), -ONE);
+        assert_eq!(axis.normalize(650.0), ONE / 2);
+        assert_eq!(axis.normalize(700.0), (0.6f32 * 16384.0).round() as i32);
+    }
+
+    #[test]
+    fn maps_through_avar_segments_as_harfbuzz_does() {
+        let pairs = |pairs: &[(i16, i16)]| -> Vec<u8> {
+            pairs
+                .iter()
+                .flat_map(|&(a, b)| [a.to_be_bytes(), b.to_be_bytes()].concat())
+                .collect()
+        };
+        let map = pairs(&[(-16384, -16384), (0, 0), (8192, 12288), (16384, 16384)]);
+        assert_eq!(segment_map(&map, 0), 0);
+        assert_eq!(segment_map(&map, 8192), 12288);
+        assert_eq!(segment_map(&map, 4096), 6144);
+        assert_eq!(segment_map(&map, 12288), 14336);
+        assert_eq!(segment_map(&map, -8192), -8192);
+        assert_eq!(segment_map(&[], 77), 77);
+        assert_eq!(segment_map(&pairs(&[(0, 100)]), 50), 150);
+    }
+
+    #[test]
+    fn evaluates_regions_and_delta_sets() {
+        // Two axes; region 0 peaks at (1, 0), region 1 at (0.5, 1) between
+        // 0 and 1 on each.
+        let regions = vec![
+            vec![(0, 16384, 16384), (0, 0, 0)],
+            vec![(0, 8192, 16384), (0, 16384, 16384)],
+        ];
+        let data = store(2, &regions, &[vec![10, -20], vec![100, 50]], false);
+        let store = Store::new(&data).unwrap();
+        let scalars = store.scalars(&[12288, 8192]);
+        assert_eq!(scalars, [0.75, 0.5 * 0.5]);
+        assert_eq!(store.delta(0, &scalars), 10.0 * 0.75 - 20.0 * 0.25);
+        assert_eq!(store.delta(1, &scalars), 100.0 * 0.75 + 50.0 * 0.25);
+        assert_eq!(store.delta(2, &scalars), 0.0);
+        assert_eq!(store.delta(1 << 16, &scalars), 0.0);
+        let words = super::tests::store(2, &regions, &[vec![1000, -2000]], true);
+        let store = Store::new(&words).unwrap();
+        assert_eq!(store.delta(0, &[1.0, 0.5]), 1000.0 - 1000.0);
+        // A region axis at coordinate 0 gives 0, even with a triple that
+        // crosses 0.
+        assert_eq!(region_scalar(&[0xc0, 0, 0x20, 0, 0x40, 0], &[0]), 0.0);
+        assert_eq!(region_scalar(&[0xc0, 0, 0x20, 0, 0x40, 0], &[100]), 1.0);
+        // Out-of-order and zero-crossing triples do not restrict.
+        assert_eq!(axis_scalar(100, 50, 200, 7), 1.0);
+        assert_eq!(axis_scalar(-100, 50, 200, 7), 1.0);
+        assert_eq!(axis_scalar(0, 50, 200, 200), 0.0);
+        assert_eq!(axis_scalar(0, 50, 200, 125), 0.5);
+    }
+
+    #[test]
+    fn maps_delta_set_indices_and_clamps_past_the_end() {
+        // Format 0, entries of 2 bytes with 4 inner bits.
+        let map = [0u8, 0x13, 0, 2, 0x00, 0x25, 0x01, 0x3f];
+        assert_eq!(map_index(&map, 0), 2 << 16 | 5);
+        assert_eq!(map_index(&map, 1), 0x13 << 16 | 0xf);
+        assert_eq!(map_index(&map, 9), 0x13 << 16 | 0xf);
+        assert_eq!(map_index(&[1, 0, 0, 0, 0, 0], 7), 7);
+    }
+
+    #[test]
+    fn reads_fvar_axes_and_instances() {
+        let mut fvar = Bytes::default();
+        fvar.u32(0x0001_0000)
+            .u16(16)
+            .u16(2)
+            .u16(1)
+            .u16(20)
+            .u16(1)
+            .u16(10);
+        fvar.tag(b"wght")
+            .i32(100 << 16)
+            .i32(400 << 16)
+            .i32(900 << 16)
+            .u16(1)
+            .u16(256);
+        fvar.u16(257).u16(0).i32(700 << 16).u16(300);
+        let parsed = Fvar::parse(&fvar.0).unwrap();
+        assert_eq!(parsed.axes.len(), 1);
+        assert_eq!(parsed.axes[0].tag, Tag::new(b"wght"));
+        assert!(parsed.axes[0].hidden);
+        assert_eq!(parsed.instances[0].coordinates, [700.0]);
+        assert_eq!(parsed.instances[0].postscript, Some(300));
+    }
+
+    #[test]
+    fn applies_avar_2_deltas_after_the_segment_maps() {
+        // One axis, an identity segment map, and a store whose one region
+        // peaks at 1 with a delta of −4096: at 1 the axis maps to 0.75.
+        let data = store(1, &[vec![(0, 16384, 16384)]], &[vec![-4096]], true);
+        let mut avar = Bytes::default();
+        avar.u16(2).u16(0).u16(0).u16(1).u16(0);
+        let store_at = avar.len() + 8;
+        avar.u32(0).u32(store_at as u32).bytes(&data);
+        let avar = Avar::new(&avar.0, 1).unwrap();
+        let mut coords = [ONE];
+        avar.map(&mut coords);
+        assert_eq!(coords, [ONE - 4096]);
+        let mut coords = [ONE / 2];
+        avar.map(&mut coords);
+        assert_eq!(coords, [ONE / 2 - 2048]);
+    }
+}

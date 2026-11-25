@@ -1,0 +1,265 @@
+//! Font containers (`docs/design.md`, Containers): sfnt, TTC/OTC
+//! collections, WOFF, and WOFF2.
+//!
+//! An sfnt or a collection's face is read in place, its table directory
+//! at an offset of the file, checksums ignored. WOFF and WOFF2 decode into
+//! a reconstructed sfnt, every table through `src/compress/`, whose total
+//! size is bounded before anything is allocated: from each table's
+//! `origLength` for WOFF, and for WOFF2 from each untransformed table's
+//! `origLength` and, for a transformed `glyf`, from its glyph count and
+//! its streams' sizes, all capped by [`Limits::FONT`]. WOFF2's
+//! `totalSfntSize` is only a reference, as W3C WOFF2 requires, so a
+//! correctly decoded font never fails on it.
+
+mod woff2;
+
+use std::borrow::Cow;
+
+use super::tables::{Error, Reader, Result, Tag, slice};
+use crate::compress::{Inflate, Limits};
+
+/// What a font file is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Sfnt,
+    Collection,
+    Woff,
+    Woff2,
+}
+
+/// The format of `data` by its first four bytes. O(1).
+pub fn format(data: &[u8]) -> Result<Format> {
+    Ok(match &slice(data, 0, 4)?.try_into().expect("4 bytes") {
+        b"ttcf" => Format::Collection,
+        b"wOFF" => Format::Woff,
+        b"wOF2" => Format::Woff2,
+        b"OTTO" | b"true" | [0, 1, 0, 0] => Format::Sfnt,
+        _ => return Err(Error::Malformed("not a font file")),
+    })
+}
+
+/// The faces in `data`. O(1).
+pub fn faces(data: &[u8]) -> Result<u32> {
+    match format(data)? {
+        Format::Sfnt | Format::Woff => Ok(1),
+        Format::Collection => Reader::at(data, 8)?.u32(),
+        Format::Woff2 => woff2::faces(data),
+    }
+}
+
+/// A face's sfnt bytes, borrowed from the file or decoded, and where its
+/// table directory starts in them.
+#[derive(Debug)]
+pub struct Opened<'a> {
+    pub data: Cow<'a, [u8]>,
+    pub offset: usize,
+}
+
+/// Face `index` of `data`. O(1) for an sfnt or a collection, O(output
+/// bytes) for WOFF and WOFF2.
+pub fn open(data: &[u8], index: u32) -> Result<Opened<'_>> {
+    match format(data)? {
+        Format::Sfnt if index == 0 => Ok(Opened {
+            data: Cow::Borrowed(data),
+            offset: 0,
+        }),
+        Format::Collection => {
+            let mut reader = Reader::at(data, 8)?;
+            let count = reader.u32()?;
+            if index >= count {
+                return Err(Error::Malformed("face index past the collection"));
+            }
+            let offset = Reader::at(data, 12 + 4 * index as usize)?.u32()? as usize;
+            Ok(Opened {
+                data: Cow::Borrowed(data),
+                offset,
+            })
+        }
+        Format::Woff if index == 0 => Ok(Opened {
+            data: Cow::Owned(woff(data)?),
+            offset: 0,
+        }),
+        Format::Woff2 => Ok(Opened {
+            data: Cow::Owned(woff2::decode(data, index)?),
+            offset: 0,
+        }),
+        _ => Err(Error::Malformed("face index past the file")),
+    }
+}
+
+/// One table of a reconstructed sfnt: its tag and data.
+pub(crate) struct Table<'a> {
+    pub tag: Tag,
+    pub data: Cow<'a, [u8]>,
+}
+
+/// The sfnt of `flavor` holding `tables`, sorted by tag, each 4-byte
+/// aligned, with zero checksums. O(n) for n output bytes.
+pub(crate) fn sfnt(flavor: u32, tables: &mut [Table], bound: u64) -> Result<Vec<u8>> {
+    tables.sort_by_key(|table| table.tag);
+    let count = tables.len();
+    let size = 12
+        + 16 * count as u64
+        + tables
+            .iter()
+            .map(|t| (t.data.len() as u64).next_multiple_of(4))
+            .sum::<u64>();
+    if size > bound.min(Limits::FONT.output) {
+        return Err(Error::Limit("decoded font size"));
+    }
+    let mut out = Vec::with_capacity(size as usize);
+    let power = if count == 0 {
+        0
+    } else {
+        usize::BITS - 1 - count.leading_zeros()
+    };
+    // The directory's search fields, wrapping as 16-bit fields do for
+    // 4096 tables or more; readers ignore them.
+    let search = 16usize << power;
+    out.extend(flavor.to_be_bytes());
+    out.extend((count as u16).to_be_bytes());
+    out.extend((search as u16).to_be_bytes());
+    out.extend((power as u16).to_be_bytes());
+    out.extend(((16 * count).wrapping_sub(search) as u16).to_be_bytes());
+    let mut offset = 12 + 16 * count;
+    for table in tables.iter() {
+        out.extend(table.tag.0);
+        out.extend(0u32.to_be_bytes());
+        out.extend((offset as u32).to_be_bytes());
+        out.extend((table.data.len() as u32).to_be_bytes());
+        offset += table.data.len().next_multiple_of(4);
+    }
+    for table in tables.iter() {
+        out.extend(table.data.iter());
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    Ok(out)
+}
+
+/// A WOFF file's sfnt: each table inflated as zlib when its compressed
+/// length is below its original one, else stored. O(output bytes).
+fn woff(data: &[u8]) -> Result<Vec<u8>> {
+    let mut reader = Reader::at(data, 4)?;
+    let flavor = reader.u32()?;
+    let _length = reader.u32()?;
+    let count = usize::from(reader.u16()?);
+    reader.skip(2 + 4 + 4 + 12 + 8)?;
+    let mut entries = Vec::with_capacity(count.min(data.len() / 20));
+    let mut total = 12 + 16 * count as u64;
+    for _ in 0..count {
+        let tag = reader.tag()?;
+        let offset = reader.u32()? as usize;
+        let compressed = reader.u32()? as usize;
+        let original = reader.u32()? as usize;
+        let _checksum = reader.u32()?;
+        if compressed > original {
+            return Err(Error::Malformed("WOFF table longer compressed"));
+        }
+        total += (original as u64).next_multiple_of(4);
+        if total > Limits::FONT.output {
+            return Err(Error::Limit("decoded font size"));
+        }
+        entries.push((tag, slice(data, offset, compressed)?, original));
+    }
+    let mut tables = Vec::with_capacity(entries.len());
+    for (tag, stored, original) in entries {
+        let table = if stored.len() == original {
+            Cow::Borrowed(stored)
+        } else {
+            let mut out = vec![0; original];
+            let mut inflate = Inflate::zlib(Limits {
+                output: original as u64,
+                window: 32 << 10,
+            });
+            let progress = inflate
+                .decompress(stored, &mut out)
+                .map_err(|_| Error::Malformed("WOFF table stream"))?;
+            if !progress.done || progress.produced != original {
+                return Err(Error::Malformed("WOFF table length"));
+            }
+            Cow::Owned(out)
+        };
+        tables.push(Table { tag, data: table });
+    }
+    sfnt(flavor, &mut tables, total)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::super::tables::tests::{Bytes, sfnt as build_sfnt};
+    use super::super::tables::{Directory, Font};
+    use super::*;
+
+    #[test]
+    fn opens_sfnts_and_collection_faces() {
+        let a = build_sfnt(0x0001_0000, &[(b"head", vec![1; 4])]);
+        let b = build_sfnt(u32::from_be_bytes(*b"OTTO"), &[(b"CFF ", vec![2; 8])]);
+        assert_eq!(format(&a), Ok(Format::Sfnt));
+        assert_eq!(faces(&a), Ok(1));
+        assert!(open(&a, 1).is_err());
+        // A collection of both, each directory moved past the header.
+        let header = 12 + 8;
+        let mut collection = Bytes::default();
+        collection.tag(b"ttcf").u16(2).u16(0).u32(2);
+        collection.u32(header as u32).u32((header + a.len()) as u32);
+        let mut moved = |font: &[u8], at: usize| {
+            let mut font = font.to_vec();
+            // Table offsets count from the file's start.
+            let count = u16::from_be_bytes([font[4], font[5]]) as usize;
+            for record in 0..count {
+                let field = 12 + 16 * record + 8;
+                let offset =
+                    u32::from_be_bytes(font[field..field + 4].try_into().unwrap()) + at as u32;
+                font[field..field + 4].copy_from_slice(&offset.to_be_bytes());
+            }
+            collection.bytes(&font);
+        };
+        moved(&a, header);
+        moved(&b, header + a.len());
+        let file = collection.0;
+        assert_eq!(faces(&file), Ok(2));
+        let face = open(&file, 1).unwrap();
+        let directory = Directory::parse(&face.data, face.offset).unwrap();
+        assert_eq!(
+            Font::new(&face.data, &directory).table(Tag::new(b"CFF ")),
+            Some(&[2u8; 8][..])
+        );
+        assert!(open(&file, 2).is_err());
+    }
+
+    #[test]
+    fn decodes_woff_tables_stored_and_compressed() {
+        let mut woff = Bytes::default();
+        woff.tag(b"wOFF")
+            .u32(0x0001_0000)
+            .u32(0)
+            .u16(2)
+            .u16(0)
+            .u32(0)
+            .u16(1)
+            .u16(0);
+        woff.u32(0).u32(0).u32(0).u32(0).u32(0);
+        let first = 44 + 2 * 20;
+        // A stored table, and one of 32 zero bytes as zlib writes it.
+        let zeros = [0u8; 32];
+        let deflated = [
+            0x78, 0xda, 0x63, 0x60, 0xc0, 0x0f, 0x00, 0x00, 0x20, 0x00, 0x01,
+        ];
+        woff.tag(b"head").u32(first as u32).u32(4).u32(4).u32(0);
+        woff.tag(b"maxp")
+            .u32(first as u32 + 4)
+            .u32(deflated.len() as u32)
+            .u32(32)
+            .u32(0);
+        woff.bytes(&[9, 8, 7, 6]).bytes(&deflated);
+        let face = open(&woff.0, 0).unwrap();
+        let directory = Directory::parse(&face.data, 0).unwrap();
+        let font = Font::new(&face.data, &directory);
+        assert_eq!(font.table(Tag::new(b"head")), Some(&[9u8, 8, 7, 6][..]));
+        assert_eq!(font.table(Tag::new(b"maxp")), Some(&zeros[..]));
+        // A compressed length past the original one is malformed.
+        let mut bad = woff.0.clone();
+        bad[44 + 20 + 8..44 + 20 + 12].copy_from_slice(&40u32.to_be_bytes());
+        assert!(open(&bad, 0).is_err());
+    }
+}

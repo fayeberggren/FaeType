@@ -1,0 +1,115 @@
+//! `loca` and `glyf`: where each glyph's data lies, and its header. The
+//! outline decoder in `outline::glyf` reads the rest.
+
+use super::{Error, Result, TRUNCATED, i16_at, u16_at, u32_at};
+
+/// `loca`: the glyph data offsets, `glyphs + 1` of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Loca<'a> {
+    data: &'a [u8],
+    long: bool,
+    glyphs: u16,
+}
+
+impl<'a> Loca<'a> {
+    /// The table for `glyphs` glyphs, 32-bit when `long`; a table too short
+    /// for them is rejected. O(1).
+    pub fn new(data: &'a [u8], long: bool, glyphs: u16) -> Result<Loca<'a>> {
+        let size = if long { 4 } else { 2 };
+        if data.len() < size * (usize::from(glyphs) + 1) {
+            return Err(Error::Malformed("loca shorter than its glyphs"));
+        }
+        Ok(Loca { data, long, glyphs })
+    }
+
+    /// The byte range of `glyph`'s data in `glyf`, empty for an empty
+    /// glyph or one whose end comes before its start. O(1).
+    pub fn range(&self, glyph: u16) -> Result<std::ops::Range<usize>> {
+        if glyph >= self.glyphs {
+            return Err(Error::Malformed("glyph past maxp's count"));
+        }
+        let index = usize::from(glyph);
+        let (start, end) = if self.long {
+            (
+                u32_at(self.data, 4 * index)? as usize,
+                u32_at(self.data, 4 * index + 4)? as usize,
+            )
+        } else {
+            (
+                2 * usize::from(u16_at(self.data, 2 * index)?),
+                2 * usize::from(u16_at(self.data, 2 * index + 2)?),
+            )
+        };
+        Ok(if end > start {
+            start..end
+        } else {
+            start..start
+        })
+    }
+}
+
+/// A glyph's header and the data after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Glyph<'a> {
+    /// Contours of a simple glyph; negative for a composite.
+    pub contours: i16,
+    /// x min, y min, x max, y max.
+    pub bounds: [i16; 4],
+    pub body: &'a [u8],
+}
+
+/// The data of `glyph`, `None` for an empty glyph. O(1).
+pub fn glyph<'a>(glyf: &'a [u8], loca: &Loca, glyph: u16) -> Result<Option<Glyph<'a>>> {
+    let range = loca.range(glyph)?;
+    if range.is_empty() {
+        return Ok(None);
+    }
+    let data = glyf.get(range).ok_or(TRUNCATED)?;
+    if data.len() < 10 {
+        return Err(TRUNCATED);
+    }
+    Ok(Some(Glyph {
+        contours: i16_at(data, 0)?,
+        bounds: [
+            i16_at(data, 2)?,
+            i16_at(data, 4)?,
+            i16_at(data, 6)?,
+            i16_at(data, 8)?,
+        ],
+        body: &data[10..],
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_glyph_ranges_in_both_offset_sizes() {
+        let short: Vec<u8> = [0u16, 0, 6, 6, 4]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        let loca = Loca::new(&short, false, 4).unwrap();
+        assert_eq!(loca.range(0), Ok(0..0));
+        assert_eq!(loca.range(1), Ok(0..12));
+        assert_eq!(loca.range(2), Ok(12..12));
+        // An end before its start reads as empty.
+        assert_eq!(loca.range(3), Ok(12..12));
+        assert!(loca.range(4).is_err());
+        assert!(Loca::new(&short, false, 5).is_err());
+        let long: Vec<u8> = [0u32, 14].iter().flat_map(|v| v.to_be_bytes()).collect();
+        let loca = Loca::new(&long, true, 1).unwrap();
+        let mut glyf = vec![0, 1, 0xff, 0xf6, 0, 0, 0, 100, 0, 50, 9, 9, 9, 9];
+        assert_eq!(
+            glyph(&glyf, &loca, 0),
+            Ok(Some(Glyph {
+                contours: 1,
+                bounds: [-10, 0, 100, 50],
+                body: &[9, 9, 9, 9],
+            }))
+        );
+        glyf.truncate(13);
+        assert_eq!(glyph(&glyf, &loca, 0), Err(TRUNCATED));
+    }
+}

@@ -1,0 +1,829 @@
+//! Shaping conformance: HarfBuzz's shaping test data (`test/shape/data`,
+//! fetched by `tools/fetch-data.sh harfbuzz`), used as data only
+//! (`docs/design.md`, Tests). Each line names a font, `hb-shape`
+//! options, the input code points, and the expected glyphs, clusters, and
+//! positions in `hb-shape`'s text format; glyph's output in that format
+//! must match exactly.
+//!
+//! Files and lines outside what glyph implements or shapes are listed in
+//! `EXCLUDED` and by option, each with its reason, and are counted apart
+//! from passes: the tables glyph does not read, vertical and rotated
+//! layout, other shaping backends, HarfBuzz output options, Zawgyi, and
+//! Arabic presentation-form fallback, as glyph.md excludes them; and the
+//! runs whose script takes a shaper of capability levels 2 or 3, which
+//! are later steps of the implementation order. A line whose run starts
+//! with a mark and that `hb-shape` shapes without `--bot` is counted
+//! apart too: glyph treats a run that starts its text as the start of a
+//! paragraph, where such a mark takes a dotted circle (glyph.md,
+//! Paragraph layout). Glyph shapes in font units; at `--font-size`, the
+//! suite scales the result by HarfBuzz's fixed-point rule, which matches
+//! HarfBuzz except where it rounds GPOS variation deltas at the scaled
+//! size, so those lines are counted apart. Without the data the suite
+//! prints "not run".
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use faetype::face::{Face, FaceInstance};
+use faetype::shape::plan::{self, Feature};
+use faetype::shape::tag;
+use faetype::shape::{Direction, Run, ShapedRun, shape};
+use faetype::tables::cff::{Cff, Index};
+use faetype::tables::layout::Table;
+use faetype::tables::{Tag, u16_at};
+use faetype::unicode::props::{self, Script};
+
+/// Test files not run, each with its reason.
+const EXCLUDED: &[(&str, &str)] = &[
+    ("aat-kerx.tests", "kerx is not read (glyph.md, Tables)"),
+    ("aat-trak.tests", "trak is not read (glyph.md, Tables)"),
+    (
+        "kern-format1.tests",
+        "kern format 1 is not read (glyph.md, Tables)",
+    ),
+    ("MORT-1.tests", "mort is not read (glyph.md, Tables)"),
+    ("vertical.tests", "vertical layout (glyph.md, Tests)"),
+    ("rotation.tests", "rotated layout (glyph.md, Tests)"),
+    (
+        "coretext.tests",
+        "another shaping backend (glyph.md, Tests)",
+    ),
+    (
+        "directwrite.tests",
+        "another shaping backend (glyph.md, Tests)",
+    ),
+    (
+        "uniscribe.tests",
+        "another shaping backend (glyph.md, Tests)",
+    ),
+    (
+        "graphite2-clusters.tests",
+        "another shaping backend (glyph.md, Tests)",
+    ),
+    ("kbts.tests", "another shaping backend (glyph.md, Tests)"),
+    ("macos.tests", "another shaping backend (glyph.md, Tests)"),
+    (
+        "cluster.tests",
+        "a HarfBuzz output option (glyph.md, Tests)",
+    ),
+    (
+        "unsafe-to-concat.tests",
+        "a HarfBuzz output option (glyph.md, Tests)",
+    ),
+    ("myanmar-zawgyi.tests", "Zawgyi Myanmar (glyph.md, Tests)"),
+    (
+        "arabic-fallback-shaping.tests",
+        "Arabic presentation-form fallback (glyph.md, Tests)",
+    ),
+];
+
+/// Fonts glyph does not open, by file name, each with its reason.
+const EXCLUDED_FONTS: &[(&str, &str)] = &[
+    (
+        "DFONT.dfont",
+        "a Mac resource-fork font, not a container glyph reads (glyph.md, Containers)",
+    ),
+    (
+        "932ad5132c2761297c74e9976fe25b08e5ffa10b.ttf",
+        "a face without hhea and hmtx, which glyph rejects (glyph.md, Failure modes)",
+    ),
+    (
+        "7fb6608532fe39dd993eb3fc74e84256bd2d547e.ttf",
+        "a face without head, hhea, and hmtx, which glyph rejects (glyph.md, Failure modes)",
+    ),
+];
+
+/// Fonts whose lines are not run, by file name, each with its reason.
+const EXCLUDED_FONT_LINES: &[(&str, &str)] = &[(
+    "4e9f0bc6a8f25b5fd3547bbc17423ce8cedb915f.ttf",
+    "FeatureVariations 1.1's lookup variations, beyond OpenType 1.9 (glyph.md, Conformance)",
+)];
+
+/// Options whose lines are not run, each with its reason.
+const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
+    (
+        "--shaper=fallback",
+        "another shaping backend (glyph.md, Tests)",
+    ),
+    (
+        "--not-found-variation-selector-glyph",
+        "a HarfBuzz output option (glyph.md, Tests)",
+    ),
+    (
+        "--cluster-level",
+        "a HarfBuzz output option (glyph.md, Tests)",
+    ),
+    (
+        "--unsafe-to-concat",
+        "a HarfBuzz output option (glyph.md, Tests)",
+    ),
+    ("--font-slant", "a HarfBuzz output option (synthetic slant)"),
+    ("--font-bold", "a HarfBuzz output option (synthetic bold)"),
+    ("--font-funcs=ft", "another font backend's metrics"),
+    ("--direction=t", "vertical layout (glyph.md, Tests)"),
+    ("--direction=b", "vertical layout (glyph.md, Tests)"),
+    ("--direction=T", "vertical layout (glyph.md, Tests)"),
+    ("--direction=B", "vertical layout (glyph.md, Tests)"),
+];
+
+/// Glyph names: `post`'s, else the CFF charset's, else `gidN`, as
+/// `hb-shape` prints them.
+struct Names {
+    names: Vec<Option<String>>,
+}
+
+impl Names {
+    /// O(glyphs + post and CFF strings).
+    fn new(face: &Face, mac: &[String], standard: &[String]) -> Names {
+        let count = usize::from(face.glyph_count);
+        let font = face.font();
+        let mut names = vec![None; count];
+        if let Some(post) = font.table(Tag::new(b"post")) {
+            post_names(post, mac, &mut names);
+        }
+        if names.iter().all(Option::is_none) {
+            if let Some(cff) = font.table(Tag::new(b"CFF ")) {
+                cff_names(cff, standard, &mut names);
+            }
+        }
+        Names { names }
+    }
+
+    fn get(&self, glyph: u16) -> String {
+        match self.names.get(usize::from(glyph)) {
+            Some(Some(name)) => name.clone(),
+            _ => format!("gid{glyph}"),
+        }
+    }
+}
+
+/// `post` formats 1 and 2. O(glyphs + strings).
+fn post_names(post: &[u8], mac: &[String], names: &mut [Option<String>]) {
+    let version = faetype::tables::u32_at(post, 0).unwrap_or(0);
+    match version {
+        0x0001_0000 => {
+            for (glyph, name) in names.iter_mut().enumerate().take(mac.len()) {
+                *name = Some(mac[glyph].clone());
+            }
+        }
+        0x0002_0000 => {
+            let Ok(count) = u16_at(post, 32) else { return };
+            let count = usize::from(count);
+            let mut strings = Vec::new();
+            let mut at = 34 + 2 * count;
+            while let Some(&length) = post.get(at) {
+                let Some(bytes) = post.get(at + 1..at + 1 + usize::from(length)) else {
+                    break;
+                };
+                strings.push(String::from_utf8_lossy(bytes).into_owned());
+                at += 1 + usize::from(length);
+            }
+            for (glyph, name) in names.iter_mut().enumerate().take(count) {
+                let Ok(index) = u16_at(post, 34 + 2 * glyph) else {
+                    break;
+                };
+                let index = usize::from(index);
+                *name = if index < 258 {
+                    mac.get(index).cloned()
+                } else {
+                    strings.get(index - 258).cloned()
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A name-keyed CFF's charset names. O(glyphs).
+fn cff_names(cff: &[u8], standard: &[String], names: &mut [Option<String>]) {
+    let Ok(parsed) = Cff::parse(cff, false) else {
+        return;
+    };
+    if parsed.cid || parsed.charset < 3 && parsed.charset != 0 {
+        return;
+    }
+    let header = usize::from(cff[2]);
+    let strings = (|| {
+        let (_, at) = Index::parse(cff, header, false).ok()?;
+        let (_, at) = Index::parse(cff, at, false).ok()?;
+        Index::parse(cff, at, false).ok()
+    })();
+    let Some((strings, _)) = strings else { return };
+    let name_of = |sid: u16| -> Option<String> {
+        let sid = usize::from(sid);
+        if sid < standard.len() {
+            return Some(standard[sid].clone());
+        }
+        let bytes = strings.get(cff, (sid - standard.len()) as u32).ok()?;
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    };
+    let count = names.len();
+    let mut sids = vec![0u16; count];
+    if parsed.charset == 0 {
+        for (glyph, sid) in sids.iter_mut().enumerate() {
+            *sid = glyph as u16;
+        }
+    } else {
+        let at = parsed.charset as usize;
+        let Some(&format) = cff.get(at) else { return };
+        let mut glyph = 1;
+        let mut at = at + 1;
+        while glyph < count {
+            match format {
+                0 => {
+                    let Ok(sid) = u16_at(cff, at) else { break };
+                    sids[glyph] = sid;
+                    glyph += 1;
+                    at += 2;
+                }
+                1 | 2 => {
+                    let Ok(first) = u16_at(cff, at) else { break };
+                    let left = if format == 1 {
+                        cff.get(at + 2).map(|&b| usize::from(b))
+                    } else {
+                        u16_at(cff, at + 2).ok().map(usize::from)
+                    };
+                    let Some(left) = left else { break };
+                    at += if format == 1 { 3 } else { 4 };
+                    for k in 0..=left {
+                        if glyph >= count {
+                            break;
+                        }
+                        sids[glyph] = first.wrapping_add(k as u16);
+                        glyph += 1;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+    for (name, sid) in names.iter_mut().zip(sids) {
+        *name = name_of(sid);
+    }
+}
+
+/// The quoted strings of HarfBuzz's `HB_STR("...")` lists. O(text).
+fn hb_strings(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("HB_STR(\""))
+        .filter_map(|rest| rest.strip_suffix("\")"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A test line's options.
+#[derive(Default)]
+struct Options {
+    features: Vec<Feature>,
+    variations: Vec<(Tag, f32)>,
+    direction: Option<Direction>,
+    language: String,
+    script: Option<Script>,
+    font_size: Option<String>,
+    face_index: u32,
+    no_glyph_names: bool,
+    no_positions: bool,
+    no_clusters: bool,
+    no_advances: bool,
+    show_flags: bool,
+    show_extents: bool,
+    bot: bool,
+    remove_default_ignorables: bool,
+    before: Vec<u32>,
+    after: Vec<u32>,
+}
+
+/// Code points written `U+0041,U+0042` or `41,42`. O(text).
+fn code_points(text: &str) -> Vec<u32> {
+    text.split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            let hex = ["U+", "u+", "0x"]
+                .iter()
+                .find_map(|prefix| part.strip_prefix(prefix))
+                .unwrap_or(part);
+            u32::from_str_radix(hex, 16).ok()
+        })
+        .collect()
+}
+
+/// The script whose ISO 15924 code is `code`, in any case. O(scripts).
+fn script_named(code: &str) -> Option<Script> {
+    let code = code.as_bytes();
+    if code.len() != 4 {
+        return None;
+    }
+    (0..=0x10FFFFu32)
+        .step_by(1)
+        .filter_map(char::from_u32)
+        .map(|c| props::get(c).script)
+        .find(|&script| props::script_code(script).eq_ignore_ascii_case(code))
+}
+
+/// Parses HarfBuzz feature strings: `kern`, `-liga`, `+dlig`, `aalt=2`,
+/// `liga=0`, `kern[3:5]`, `kern[3:]=0`, comma separated; ranges are in
+/// characters of the input. O(text).
+fn parse_features(text: &str, char_starts: &[u32], text_len: u32) -> Option<Vec<Feature>> {
+    let mut features = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (mut value, mut item) = (1u32, item);
+        if let Some(rest) = item.strip_prefix('-') {
+            value = 0;
+            item = rest;
+        } else if let Some(rest) = item.strip_prefix('+') {
+            item = rest;
+        }
+        let (head, explicit) = match item.split_once('=') {
+            Some((head, v)) => (head, Some(v)),
+            None => (item, None),
+        };
+        let (name, range) = match head.split_once('[') {
+            Some((name, range)) => (name, Some(range.trim_end_matches(']'))),
+            None => (head, None),
+        };
+        if let Some(v) = explicit {
+            value = match v {
+                "on" | "true" => 1,
+                "off" | "false" => 0,
+                v => v.parse().ok()?,
+            };
+        }
+        let mut tag = [b' '; 4];
+        for (slot, b) in tag.iter_mut().zip(name.trim_matches('"').bytes()) {
+            *slot = b;
+        }
+        let at = |k: u32| char_starts.get(k as usize).copied().unwrap_or(text_len);
+        let (start, end) = match range {
+            None => (0, Feature::GLOBAL_END),
+            Some(range) => match range.split_once(':') {
+                Some((a, b)) => {
+                    let start = if a.is_empty() { 0 } else { at(a.parse().ok()?) };
+                    let end = if b.is_empty() {
+                        Feature::GLOBAL_END
+                    } else {
+                        at(b.parse().ok()?)
+                    };
+                    (start, end)
+                }
+                None => {
+                    let k: u32 = range.parse().ok()?;
+                    (at(k), at(k + 1))
+                }
+            },
+        };
+        features.push(Feature {
+            tag: Tag(tag),
+            value,
+            start,
+            end,
+        });
+    }
+    Some(features)
+}
+
+/// Splits `hb-shape` options, keeping quoted values whole. O(text).
+fn split_options(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in text.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ' ' if !quoted => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// A face of the suite and its glyph names.
+type Loaded = (Arc<Face>, Arc<Names>);
+
+/// The faces of the suite, by file and index, and their glyph names.
+struct Fonts {
+    faces: HashMap<(PathBuf, u32), Option<Loaded>>,
+    mac: Vec<String>,
+    standard: Vec<String>,
+}
+
+impl Fonts {
+    fn get(&mut self, path: &Path, index: u32) -> Option<Loaded> {
+        let (mac, standard) = (&self.mac, &self.standard);
+        self.faces
+            .entry((path.to_path_buf(), index))
+            .or_insert_with(|| {
+                let bytes = fs::read(path).ok()?;
+                let face = Arc::new(Face::parse(Cow::Owned(bytes), index).ok()?);
+                let names = Arc::new(Names::new(&face, mac, standard));
+                Some((face, names))
+            })
+            .clone()
+    }
+}
+
+/// The chosen `GSUB` script of `face` for `script` and `language`, as
+/// the plan selects it. O(tags × log scripts).
+fn gsub_script(face: &Face, script: Script, language: &str) -> Option<Tag> {
+    let table = Table::parse(face.font().table(Tag::new(b"GSUB"))?).ok()?;
+    let tags = tag::tags(script, language);
+    tags.scripts
+        .iter()
+        .chain(&[tag::DFLT, tag::DFLT_LANGUAGE, tag::LATN])
+        .copied()
+        .find(|&t| table.find_script(t).is_some())
+}
+
+/// How a line ended.
+enum Outcome {
+    Pass,
+    Fail(String),
+    Skip(String),
+}
+
+/// Formats `shaped` as `hb-shape` prints it. O(glyphs).
+fn serialize(
+    shaped: &ShapedRun,
+    names: &Names,
+    options: &Options,
+    cluster_of: &dyn Fn(u32) -> u32,
+    instance: &FaceInstance,
+) -> String {
+    let mut out = String::from("[");
+    let (mut x, mut y) = (0i32, 0i32);
+    let mut scratch = faetype::face::Scratch::default();
+    for (i, glyph) in shaped.glyphs.iter().enumerate() {
+        if i > 0 {
+            out.push('|');
+        }
+        if options.no_glyph_names {
+            write!(out, "{}", glyph.glyph).unwrap();
+        } else {
+            out.push_str(&names.get(glyph.glyph));
+        }
+        if !options.no_clusters {
+            write!(out, "={}", cluster_of(glyph.cluster)).unwrap();
+        }
+        if !options.no_positions {
+            let (dx, dy) = (x + glyph.x_offset, y + glyph.y_offset);
+            if dx != 0 || dy != 0 {
+                write!(out, "@{dx},{dy}").unwrap();
+            }
+            if !options.no_advances {
+                write!(out, "+{}", glyph.x_advance).unwrap();
+                if glyph.y_advance != 0 {
+                    write!(out, ",{}", glyph.y_advance).unwrap();
+                }
+            } else {
+                x += glyph.x_advance;
+                y += glyph.y_advance;
+            }
+        }
+        if options.show_flags && glyph.unsafe_to_break {
+            out.push_str("#1");
+        }
+        if options.show_extents {
+            if let Some(e) = instance.extents(glyph.glyph, &mut scratch) {
+                write!(
+                    out,
+                    "<{},{},{},{}>",
+                    e.x_bearing, e.y_bearing, e.width, e.height
+                )
+                .unwrap();
+            }
+        }
+    }
+    out.push(']');
+    out
+}
+
+/// Runs one test line. O(the line's shaping).
+fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
+    let fields: Vec<&str> = line.splitn(4, ';').collect();
+    let [font, option_text, input, expected] = fields[..] else {
+        return Outcome::Fail(format!("unparsed line {line}"));
+    };
+    for (option, reason) in EXCLUDED_OPTIONS {
+        if option_text.contains(option) {
+            return Outcome::Skip((*reason).into());
+        }
+    }
+    let input = code_points(input);
+    let mut options = Options::default();
+    let mut feature_text = Vec::new();
+    for option in split_options(option_text) {
+        let (name, value) = option.split_once('=').unwrap_or((option.as_str(), ""));
+        match name {
+            "--features" => feature_text.push(value.to_string()),
+            "--variations" => {
+                for setting in value.split(',').filter(|s| !s.is_empty()) {
+                    let Some((axis, v)) = setting.split_once('=') else {
+                        return Outcome::Fail(format!("variation {setting}"));
+                    };
+                    let mut tag = [b' '; 4];
+                    for (slot, b) in tag.iter_mut().zip(axis.bytes()) {
+                        *slot = b;
+                    }
+                    options
+                        .variations
+                        .push((Tag(tag), v.parse().unwrap_or(0.0)));
+                }
+            }
+            "--direction" => {
+                options.direction = Some(match value {
+                    "ltr" | "l" | "LTR" | "L" => Direction::LeftToRight,
+                    "rtl" | "r" | "RTL" | "R" => Direction::RightToLeft,
+                    other => return Outcome::Skip(format!("direction {other}")),
+                })
+            }
+            "--language" => options.language = value.to_string(),
+            "--script" => match script_named(value) {
+                Some(script) => options.script = Some(script),
+                None => return Outcome::Skip(format!("script {value} has no Unicode script")),
+            },
+            "--font-size" => options.font_size = Some(value.to_string()),
+            "--face-index" => options.face_index = value.parse().unwrap_or(0),
+            "--no-glyph-names" => options.no_glyph_names = true,
+            "--no-positions" => options.no_positions = true,
+            "--no-clusters" => options.no_clusters = true,
+            "--no-advances" => options.no_advances = true,
+            "--ned" => {
+                options.no_clusters = true;
+                options.no_advances = true;
+            }
+            "--show-flags" => options.show_flags = true,
+            "--show-extents" => options.show_extents = true,
+            "--bot" => options.bot = true,
+            "--eot" | "--preserve-default-ignorables" => {}
+            "--remove-default-ignorables" => options.remove_default_ignorables = true,
+            "--unicodes-before" => options.before = code_points(value),
+            "--unicodes-after" => options.after = code_points(value),
+            "--font-funcs" | "--shaper" | "--shapers" | "--single-par" | "--font-ptem" => {}
+            other => return Outcome::Fail(format!("unknown option {other}")),
+        }
+    }
+    if let Some((_, reason)) = EXCLUDED_FONT_LINES
+        .iter()
+        .find(|(name, _)| font.ends_with(name))
+    {
+        return Outcome::Skip((*reason).into());
+    }
+    let path = dir.join(font);
+    let Some((face, names)) = fonts.get(&path, options.face_index) else {
+        if let Some((_, reason)) = EXCLUDED_FONTS.iter().find(|(name, _)| font.ends_with(name)) {
+            return Outcome::Skip((*reason).into());
+        }
+        return Outcome::Fail(format!("{font} does not open"));
+    };
+    let color = [b"COLR", b"CBDT", b"sbix", b"SVG "];
+    if options.show_extents
+        && color
+            .iter()
+            .any(|t| face.font().table(Tag::new(t)).is_some())
+    {
+        return Outcome::Skip("the extents of color glyphs, which come with color glyphs".into());
+    }
+    // `--font-size` scales positions by HarfBuzz's fixed-point rule,
+    // applied here to glyph's font units; a size per axis or a negative
+    // one is not emulated.
+    let scale = match &options.font_size {
+        None => None,
+        Some(size) => match size.parse::<i64>() {
+            // Glyph shapes in font units and rounds GPOS's variation deltas
+            // there, where HarfBuzz rounds them at the scaled size.
+            Ok(_)
+                if !options.variations.is_empty()
+                    && face.font().table(Tag::new(b"GPOS")).is_some()
+                    && *size != face.units_per_em().to_string() =>
+            {
+                return Outcome::Skip(
+                    "GPOS variation deltas at a scaled size, rounded in font units here".into(),
+                );
+            }
+            Ok(size) if size > 0 => Some((size << 16) / i64::from(face.units_per_em())),
+            _ => return Outcome::Skip("a font size per axis or a flipping one".into()),
+        },
+    };
+
+    let chars: Option<Vec<char>> = options
+        .before
+        .iter()
+        .chain(&input)
+        .chain(&options.after)
+        .map(|&u| char::from_u32(u))
+        .collect();
+    let Some(chars) = chars else {
+        return Outcome::Skip("a code point that is not a scalar value".into());
+    };
+    let text: String = chars.iter().collect();
+    let mut char_starts = Vec::new();
+    let mut at = 0u32;
+    for c in &chars {
+        char_starts.push(at);
+        at += c.len_utf8() as u32;
+    }
+    let first = options.before.len();
+    let range_start = char_starts.get(first).copied().unwrap_or(at) as usize;
+    let range_end = char_starts.get(first + input.len()).copied().unwrap_or(at) as usize;
+    // Feature ranges count characters of the input.
+    let input_starts: Vec<u32> = char_starts[first..first + input.len()]
+        .iter()
+        .map(|&s| s - range_start as u32)
+        .collect();
+    for text in &feature_text {
+        match parse_features(text, &input_starts, (range_end - range_start) as u32) {
+            Some(features) => options.features.extend(features),
+            None => return Outcome::Fail(format!("features {text}")),
+        }
+    }
+
+    // The run's script and direction, guessed as HarfBuzz guesses them.
+    let script = options.script.unwrap_or_else(|| {
+        input
+            .iter()
+            .filter_map(|&u| char::from_u32(u))
+            .map(|c| props::get(c).script)
+            .find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown))
+            .unwrap_or(Script::Unknown)
+    });
+    let direction = options.direction.unwrap_or(match script {
+        Script::Arabic | Script::Hebrew | Script::Syriac | Script::Thaana | Script::Nko => {
+            Direction::RightToLeft
+        }
+        _ => Direction::LeftToRight,
+    });
+    if plan::complex_shaper(script, gsub_script(&face, script, &options.language)) {
+        return Outcome::Skip("a shaper of level 2 or 3, a later step".into());
+    }
+    let leading_mark = options.before.is_empty()
+        && input.first().is_some_and(|&u| {
+            char::from_u32(u).is_some_and(|c| {
+                use faetype::unicode::props::GeneralCategory::*;
+                matches!(props::get(c).general_category, Mn | Mc | Me)
+            })
+        });
+    if leading_mark && !options.bot && face.glyph('\u{25CC}').is_some() {
+        return Outcome::Skip("a leading mark without --bot".into());
+    }
+    if options.remove_default_ignorables
+        && input
+            .iter()
+            .any(|&u| faetype::shape::unicode::is_default_ignorable(u))
+    {
+        return Outcome::Skip("--remove-default-ignorables, a HarfBuzz output option".into());
+    }
+
+    let instance = FaceInstance::new(face.clone(), &options.variations);
+    let run = Run {
+        text: &text,
+        range: range_start..range_end,
+        script,
+        language: &options.language,
+        direction,
+        size: 0,
+    };
+    let mut shaped = shape(&instance, &run, &options.features);
+    if let Some(mult) = scale {
+        let em = |v: i32| ((i64::from(v) * mult + 32768) >> 16) as i32;
+        for g in &mut shaped.glyphs {
+            g.x_advance = em(g.x_advance);
+            g.y_advance = em(g.y_advance);
+            g.x_offset = em(g.x_offset);
+            g.y_offset = em(g.y_offset);
+        }
+    }
+    let cluster_of = |byte: u32| -> u32 {
+        let index = char_starts.partition_point(|&s| s < byte + range_start as u32);
+        (index - first) as u32
+    };
+    let actual = serialize(&shaped, &names, &options, &cluster_of, &instance);
+    // `*` expects any output: the line checks that shaping ends.
+    if actual == expected.trim() || expected.trim() == "*" {
+        Outcome::Pass
+    } else {
+        Outcome::Fail(format!(
+            "{font};{option_text};{}\n  expected {}\n  actual   {actual}",
+            input
+                .iter()
+                .map(|u| format!("U+{u:04X}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            expected.trim()
+        ))
+    }
+}
+
+/// O(test lines × shaping).
+fn main() -> ExitCode {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/harfbuzz");
+    let data = root.join("test/shape/data");
+    let (Ok(mac), Ok(standard)) = (
+        fs::read_to_string(root.join("src/hb-ot-post-macroman.hh")),
+        fs::read_to_string(root.join("src/hb-ot-cff1-std-str.hh")),
+    ) else {
+        println!("shaping: not run: harfbuzz is missing (tools/fetch-data.sh harfbuzz fetches it)");
+        return ExitCode::SUCCESS;
+    };
+    if !data.is_dir() {
+        println!("shaping: not run: harfbuzz/test/shape/data is missing");
+        return ExitCode::SUCCESS;
+    }
+    let filter = std::env::args().nth(1);
+    let mut fonts = Fonts {
+        faces: HashMap::new(),
+        mac: hb_strings(&mac),
+        standard: hb_strings(&standard),
+    };
+    let (mut passed, mut failed, mut skipped) = (0, Vec::new(), HashMap::<String, usize>::new());
+    for suite in ["in-house", "aots", "text-rendering-tests"] {
+        let tests = data.join(suite).join("tests");
+        let Ok(entries) = fs::read_dir(&tests) else {
+            continue;
+        };
+        // The files HarfBuzz itself does not pass, under its reasons.
+        let mut disabled = HashMap::new();
+        let mut reason = String::new();
+        for line in fs::read_to_string(data.join(suite).join("DISABLED"))
+            .unwrap_or_default()
+            .lines()
+        {
+            if let Some(comment) = line.strip_prefix('#') {
+                reason = comment.trim().to_string();
+            } else if let Some(file) = line.trim().strip_prefix("tests/") {
+                disabled.insert(file.to_string(), reason.clone());
+            }
+        }
+        let mut files: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+        files.sort();
+        for file in files {
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            if filter.as_ref().is_some_and(|f| !name.contains(f.as_str())) {
+                continue;
+            }
+            if let Some((_, reason)) = EXCLUDED.iter().find(|(n, _)| *n == name) {
+                *skipped.entry(format!("{name}: {reason}")).or_default() += 1;
+                continue;
+            }
+            if let Some(reason) = disabled.get(&name) {
+                *skipped
+                    .entry(format!("{name}: disabled in HarfBuzz's suite ({reason})"))
+                    .or_default() += 1;
+                continue;
+            }
+            let text = fs::read_to_string(&file).unwrap_or_default();
+            // `@shapers=` lists the backends the lines after it are for.
+            let mut ours = true;
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(list) = line.strip_prefix("@shapers=") {
+                    let list = list.split('#').next().unwrap_or("");
+                    ours = list.split(',').any(|shaper| shaper.trim() == "ot");
+                    continue;
+                }
+                if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+                    continue;
+                }
+                if !ours {
+                    *skipped
+                        .entry("another shaping backend (glyph.md, Tests)".into())
+                        .or_default() += 1;
+                    continue;
+                }
+                match run_line(&mut fonts, &tests, line) {
+                    Outcome::Pass => passed += 1,
+                    Outcome::Fail(message) => failed.push(format!("{suite}/{name}: {message}")),
+                    Outcome::Skip(reason) => *skipped.entry(reason).or_default() += 1,
+                }
+            }
+        }
+    }
+    let mut reasons: Vec<_> = skipped.into_iter().collect();
+    reasons.sort();
+    for (reason, count) in &reasons {
+        println!("shaping: not run: {count} × {reason}");
+    }
+    for failure in failed.iter().take(80) {
+        println!("FAILED: {failure}");
+    }
+    println!(
+        "shaping: {passed} passed, {} failed, {} not run",
+        failed.len(),
+        reasons.iter().map(|(_, count)| count).sum::<usize>()
+    );
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

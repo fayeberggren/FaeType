@@ -1,0 +1,824 @@
+//! WOFF2 (W3C WOFF2, sections 4 and 5): the table directory with its
+//! known-tag codes, the collection directory, one Brotli stream holding
+//! every table, and the reconstruction of a transformed `glyf` and `loca`
+//! (triplet-encoded points, explicit or computed bounding boxes, composite
+//! and instruction streams, overlap flags) and `hmtx` (side bearings from
+//! the glyphs' x minima).
+
+use std::borrow::Cow;
+
+use super::super::tables::{Error, Reader, Result, Tag, slice};
+use super::{Table, sfnt};
+use crate::compress::{Brotli, Limits};
+
+/// The tags of known-tag codes 0 to 62.
+const KNOWN: [&[u8; 4]; 63] = [
+    b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post", b"cvt ", b"fpgm",
+    b"glyf", b"loca", b"prep", b"CFF ", b"VORG", b"EBDT", b"EBLC", b"gasp", b"hdmx", b"kern",
+    b"LTSH", b"PCLT", b"VDMX", b"vhea", b"vmtx", b"BASE", b"GDEF", b"GPOS", b"GSUB", b"EBSC",
+    b"JSTF", b"MATH", b"CBDT", b"CBLC", b"COLR", b"CPAL", b"SVG ", b"sbix", b"acnt", b"avar",
+    b"bdat", b"bloc", b"bsln", b"cvar", b"fdsc", b"feat", b"fmtx", b"fvar", b"gvar", b"hsty",
+    b"just", b"lcar", b"mort", b"morx", b"opbd", b"prop", b"trak", b"Zapf", b"Silf", b"Glat",
+    b"Gloc", b"Feat", b"Sill",
+];
+
+const GLYF: Tag = Tag::new(b"glyf");
+const LOCA: Tag = Tag::new(b"loca");
+const HMTX: Tag = Tag::new(b"hmtx");
+const HHEA: Tag = Tag::new(b"hhea");
+
+/// A UIntBase128: up to five bytes of seven bits, most significant first,
+/// without leading zeros or overflow. O(1).
+fn base128(reader: &mut Reader) -> Result<u32> {
+    let mut value = 0u32;
+    for index in 0..5 {
+        let byte = reader.u8()?;
+        if index == 0 && byte == 0x80 {
+            return Err(Error::Malformed("UIntBase128 leading zero"));
+        }
+        if value & 0xfe00_0000 != 0 {
+            return Err(Error::Malformed("UIntBase128 overflow"));
+        }
+        value = value << 7 | u32::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(Error::Malformed("UIntBase128 too long"))
+}
+
+/// A 255UInt16. O(1).
+fn u255(reader: &mut Reader) -> Result<u16> {
+    Ok(match reader.u8()? {
+        253 => reader.u16()?,
+        255 => 253 + u16::from(reader.u8()?),
+        254 => 506 + u16::from(reader.u8()?),
+        code => u16::from(code),
+    })
+}
+
+/// A table directory entry: its tag, its transform, its original length,
+/// and its length in the decompressed stream.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    tag: Tag,
+    transformed: bool,
+    original: u32,
+    stored: u32,
+}
+
+/// The parsed header and directories.
+struct Header {
+    entries: Vec<Entry>,
+    /// Each face's flavor and table indices; one face of every table
+    /// outside a collection.
+    faces: Vec<(u32, Vec<u16>)>,
+    /// The compressed stream.
+    stream: (usize, usize),
+}
+
+/// O(t + f) for t tables and f faces' table indices.
+fn header(data: &[u8]) -> Result<Header> {
+    let mut reader = Reader::at(data, 4)?;
+    let flavor = reader.u32()?;
+    let _length = reader.u32()?;
+    let count = usize::from(reader.u16()?);
+    reader.skip(2)?;
+    let _total_sfnt_size = reader.u32()?;
+    let compressed = reader.u32()? as usize;
+    reader.skip(4 + 12 + 8)?;
+    let mut entries = Vec::with_capacity(count.min(data.len()));
+    for _ in 0..count {
+        let flags = reader.u8()?;
+        let tag = match flags & 0x3f {
+            63 => reader.tag()?,
+            known => Tag(*KNOWN[usize::from(known)]),
+        };
+        let version = flags >> 6;
+        let original = base128(&mut reader)?;
+        // glyf and loca are transformed by version 0 and kept by 3; any
+        // other table is kept by 0, and hmtx transformed by 1.
+        let transformed = match (tag == GLYF || tag == LOCA, version) {
+            (true, 0) => true,
+            (true, 3) | (false, 0) => false,
+            (false, 1) if tag == HMTX => true,
+            _ => return Err(Error::Malformed("WOFF2 transform version")),
+        };
+        let stored = if transformed {
+            base128(&mut reader)?
+        } else {
+            original
+        };
+        if tag == LOCA && transformed && stored != 0 {
+            return Err(Error::Malformed("WOFF2 loca transform length"));
+        }
+        entries.push(Entry {
+            tag,
+            transformed,
+            original,
+            stored,
+        });
+    }
+    let faces = if flavor == u32::from_be_bytes(*b"ttcf") {
+        let _version = reader.u32()?;
+        let fonts = u255(&mut reader)?;
+        let mut faces = Vec::with_capacity(usize::from(fonts));
+        for _ in 0..fonts {
+            let tables = u255(&mut reader)?;
+            let face_flavor = reader.u32()?;
+            let indices = (0..tables)
+                .map(|_| {
+                    let index = u255(&mut reader)?;
+                    if usize::from(index) >= entries.len() {
+                        return Err(Error::Malformed("WOFF2 collection table index"));
+                    }
+                    Ok(index)
+                })
+                .collect::<Result<Vec<u16>>>()?;
+            faces.push((face_flavor, indices));
+        }
+        faces
+    } else {
+        vec![(flavor, (0..entries.len() as u16).collect())]
+    };
+    let start = reader.offset();
+    slice(data, start, compressed)?;
+    Ok(Header {
+        entries,
+        faces,
+        stream: (start, compressed),
+    })
+}
+
+/// The faces of a WOFF2 file. O(t + f).
+pub fn faces(data: &[u8]) -> Result<u32> {
+    Ok(header(data)?.faces.len() as u32)
+}
+
+/// Face `index`'s reconstructed sfnt. O(output bytes).
+pub fn decode(data: &[u8], index: u32) -> Result<Vec<u8>> {
+    let header = header(data)?;
+    let (flavor, indices) = header
+        .faces
+        .get(index as usize)
+        .ok_or(Error::Malformed("face index past the file"))?;
+    // Where each table lies in the decompressed stream.
+    let mut starts = Vec::with_capacity(header.entries.len());
+    let mut total = 0u64;
+    for entry in &header.entries {
+        starts.push(total as usize);
+        total += u64::from(entry.stored);
+    }
+    if total > Limits::FONT.output {
+        return Err(Error::Limit("decoded font size"));
+    }
+    let (at, length) = header.stream;
+    let mut stream = vec![0; total as usize];
+    let progress = Brotli::new(Limits::FONT)
+        .decompress(&data[at..at + length], &mut stream)
+        .map_err(|_| Error::Malformed("WOFF2 stream"))?;
+    if !progress.done || progress.produced != stream.len() {
+        return Err(Error::Malformed("WOFF2 stream length"));
+    }
+    let table = |index: u16| -> &[u8] {
+        let entry = header.entries[usize::from(index)];
+        let start = starts[usize::from(index)];
+        &stream[start..start + entry.stored as usize]
+    };
+    let find = |tag: Tag| {
+        indices
+            .iter()
+            .copied()
+            .find(|&i| header.entries[usize::from(i)].tag == tag)
+    };
+    let mut tables: Vec<Table> = Vec::with_capacity(indices.len());
+    let mut bound = 12 + 16 * indices.len() as u64;
+    let glyf = find(GLYF).filter(|&i| header.entries[usize::from(i)].transformed);
+    // The x minimum of each glyph, for an hmtx transform.
+    let mut x_mins = Vec::new();
+    if let Some(glyf) = glyf {
+        let loca = find(LOCA).ok_or(Error::Malformed("WOFF2 glyf without loca"))?;
+        let (glyf_data, loca_data, mins) =
+            reconstruct_glyf(table(glyf), header.entries[usize::from(loca)].original)?;
+        bound += (glyf_data.len() as u64).next_multiple_of(4)
+            + (loca_data.len() as u64).next_multiple_of(4);
+        x_mins = mins;
+        tables.push(Table {
+            tag: GLYF,
+            data: Cow::Owned(glyf_data),
+        });
+        tables.push(Table {
+            tag: LOCA,
+            data: Cow::Owned(loca_data),
+        });
+    }
+    for &index in indices {
+        let entry = header.entries[usize::from(index)];
+        if glyf.is_some() && (entry.tag == GLYF || entry.tag == LOCA) {
+            continue;
+        }
+        if entry.transformed && entry.tag != HMTX {
+            return Err(Error::Malformed("WOFF2 loca transformed without glyf"));
+        }
+        bound += u64::from(entry.original).next_multiple_of(4);
+        let data = if entry.transformed {
+            let hhea = find(HHEA)
+                .map(table)
+                .ok_or(Error::Malformed("WOFF2 hmtx without hhea"))?;
+            let metrics = Reader::at(hhea, 34)?.u16()?;
+            if glyf.is_none() {
+                return Err(Error::Malformed("WOFF2 hmtx transform without glyf"));
+            }
+            Cow::Owned(reconstruct_hmtx(
+                table(index),
+                metrics,
+                &x_mins,
+                entry.original,
+            )?)
+        } else {
+            Cow::Borrowed(table(index))
+        };
+        tables.push(Table {
+            tag: entry.tag,
+            data,
+        });
+    }
+    sfnt(*flavor, &mut tables, bound)
+}
+
+/// The streams of a transformed `glyf`.
+struct Streams<'a> {
+    contours: Reader<'a>,
+    points: Reader<'a>,
+    flags: Reader<'a>,
+    glyphs: Reader<'a>,
+    composites: Reader<'a>,
+    boxes: Reader<'a>,
+    box_bitmap: &'a [u8],
+    instructions: Reader<'a>,
+    overlap: Option<&'a [u8]>,
+}
+
+/// Rebuilds `glyf` and `loca`, the latter `loca_length` bytes long, from
+/// the transformed `glyf`, and each glyph's x minimum. O(output bytes).
+fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<(Vec<u8>, Vec<u8>, Vec<i16>)> {
+    let mut reader = Reader::new(data);
+    reader.skip(2)?;
+    let options = reader.u16()?;
+    let glyphs = usize::from(reader.u16()?);
+    let long = match reader.u16()? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::Malformed("WOFF2 glyf index format")),
+    };
+    let mut sizes = [0usize; 7];
+    for size in &mut sizes {
+        *size = reader.u32()? as usize;
+    }
+    let [
+        contours,
+        points,
+        flags,
+        glyph_stream,
+        composites,
+        boxes,
+        instructions,
+    ] = sizes;
+    if loca_length as usize != (glyphs + 1) * if long { 4 } else { 2 } {
+        return Err(Error::Malformed("WOFF2 loca length"));
+    }
+    let mut at = reader.offset();
+    let mut stream = |size: usize| -> Result<&[u8]> {
+        let bytes = slice(data, at, size)?;
+        at += size;
+        Ok(bytes)
+    };
+    let contour_stream = stream(contours)?;
+    let point_stream = stream(points)?;
+    let flag_stream = stream(flags)?;
+    let glyph_data = stream(glyph_stream)?;
+    let composite_stream = stream(composites)?;
+    let box_stream = stream(boxes)?;
+    let instruction_stream = stream(instructions)?;
+    let overlap = if options & 1 != 0 {
+        Some(stream(glyphs.div_ceil(8))?)
+    } else {
+        None
+    };
+    let bitmap_size = 4 * glyphs.div_ceil(32);
+    if box_stream.len() < bitmap_size || contour_stream.len() < 2 * glyphs {
+        return Err(Error::Malformed("WOFF2 glyf streams"));
+    }
+    let mut streams = Streams {
+        contours: Reader::new(contour_stream),
+        points: Reader::new(point_stream),
+        flags: Reader::new(flag_stream),
+        glyphs: Reader::new(glyph_data),
+        composites: Reader::new(composite_stream),
+        boxes: Reader::new(&box_stream[bitmap_size..]),
+        box_bitmap: &box_stream[..bitmap_size],
+        instructions: Reader::new(instruction_stream),
+        overlap,
+    };
+    // Each glyph's header, padding, and instruction length, and per point
+    // at most a flag and two words, bound the output before it is made.
+    let bound = 15 * glyphs as u64
+        + 2 * points as u64
+        + instructions as u64
+        + 5 * flags as u64
+        + composites as u64;
+    if bound > Limits::FONT.output {
+        return Err(Error::Limit("decoded font size"));
+    }
+    let mut glyf = Vec::with_capacity(bound as usize);
+    let mut loca = Vec::with_capacity(loca_length as usize);
+    let mut x_mins = Vec::with_capacity(glyphs);
+    let mut point_buffer: Vec<(i32, i32, bool)> = Vec::new();
+    for glyph in 0..glyphs {
+        offset(&mut loca, glyf.len(), long)?;
+        let x_min = rebuild_glyph(&mut streams, glyph, &mut glyf, &mut point_buffer)?;
+        x_mins.push(x_min);
+        glyf.resize(glyf.len().next_multiple_of(4), 0);
+        if glyf.len() as u64 > bound {
+            return Err(Error::Malformed("WOFF2 glyf past its bound"));
+        }
+    }
+    offset(&mut loca, glyf.len(), long)?;
+    Ok((glyf, loca, x_mins))
+}
+
+/// Appends a `loca` offset of `at` bytes.
+fn offset(loca: &mut Vec<u8>, at: usize, long: bool) -> Result<()> {
+    if long {
+        loca.extend((at as u32).to_be_bytes());
+    } else {
+        if at / 2 > 0xffff {
+            return Err(Error::Malformed("WOFF2 glyf past a short loca"));
+        }
+        loca.extend(((at / 2) as u16).to_be_bytes());
+    }
+    Ok(())
+}
+
+/// Whether bit `index` of a bitmap, most significant bit first, is set.
+fn bit(bitmap: &[u8], index: usize) -> bool {
+    bitmap[index / 8] & (0x80 >> (index % 8)) != 0
+}
+
+/// One point's delta from its triplet flag and data. O(1).
+fn triplet(flag: u8, reader: &mut Reader) -> Result<(i32, i32)> {
+    let sign = |positive: bool, value: i32| if positive { value } else { -value };
+    let flag = flag & 0x7f;
+    let byte = |reader: &mut Reader| -> Result<i32> { Ok(i32::from(reader.u8()?)) };
+    Ok(match flag {
+        0..=9 => (
+            0,
+            sign(flag & 1 != 0, i32::from(flag & 14) << 7 | byte(reader)?),
+        ),
+        10..=19 => (
+            sign(
+                flag & 1 != 0,
+                i32::from((flag - 10) & 14) << 7 | byte(reader)?,
+            ),
+            0,
+        ),
+        20..=83 => {
+            let b0 = i32::from(flag - 20);
+            let b1 = byte(reader)?;
+            (
+                sign(flag & 1 != 0, 1 + (b0 & 0x30) + (b1 >> 4)),
+                sign(flag & 2 != 0, 1 + ((b0 & 0x0c) << 2) + (b1 & 0x0f)),
+            )
+        }
+        84..=119 => {
+            let b0 = i32::from(flag - 84);
+            let (b1, b2) = (byte(reader)?, byte(reader)?);
+            (
+                sign(flag & 1 != 0, 1 + ((b0 / 12) << 8) + b1),
+                sign(flag & 2 != 0, 1 + (((b0 % 12) >> 2) << 8) + b2),
+            )
+        }
+        120..=123 => {
+            let (b1, b2, b3) = (byte(reader)?, byte(reader)?, byte(reader)?);
+            (
+                sign(flag & 1 != 0, (b1 << 4) + (b2 >> 4)),
+                sign(flag & 2 != 0, ((b2 & 0x0f) << 8) + b3),
+            )
+        }
+        _ => {
+            let x = i32::from(reader.u16()?);
+            let y = i32::from(reader.u16()?);
+            (sign(flag & 1 != 0, x), sign(flag & 2 != 0, y))
+        }
+    })
+}
+
+/// Writes `glyph`'s data to `glyf` and returns its x minimum. O(p) for its
+/// p points, or its composite's bytes.
+fn rebuild_glyph(
+    streams: &mut Streams,
+    glyph: usize,
+    glyf: &mut Vec<u8>,
+    points: &mut Vec<(i32, i32, bool)>,
+) -> Result<i16> {
+    let contours = streams.contours.i16()?;
+    let explicit = bit(streams.box_bitmap, glyph);
+    let explicit_box = |streams: &mut Streams| -> Result<[i16; 4]> {
+        Ok([
+            streams.boxes.i16()?,
+            streams.boxes.i16()?,
+            streams.boxes.i16()?,
+            streams.boxes.i16()?,
+        ])
+    };
+    let push16 = |glyf: &mut Vec<u8>, value: i16| glyf.extend(value.to_be_bytes());
+    match contours {
+        0 => {
+            if explicit {
+                return Err(Error::Malformed("WOFF2 empty glyph with a box"));
+            }
+            Ok(0)
+        }
+        -1 => {
+            if !explicit {
+                return Err(Error::Malformed("WOFF2 composite without a box"));
+            }
+            let bounds = explicit_box(streams)?;
+            // Walk the component records to find their length.
+            let start = streams.composites.offset();
+            let mut probe = streams.composites;
+            let mut instructions = false;
+            loop {
+                let flags = probe.u16()?;
+                probe.skip(2)?;
+                probe.skip(if flags & 0x0001 != 0 { 4 } else { 2 })?;
+                probe.skip(if flags & 0x0008 != 0 {
+                    2
+                } else if flags & 0x0040 != 0 {
+                    4
+                } else if flags & 0x0080 != 0 {
+                    8
+                } else {
+                    0
+                })?;
+                instructions |= flags & 0x0100 != 0;
+                if flags & 0x0020 == 0 {
+                    break;
+                }
+            }
+            let records = streams.composites.bytes(probe.offset() - start)?;
+            push16(glyf, -1);
+            for value in bounds {
+                push16(glyf, value);
+            }
+            glyf.extend(records);
+            if instructions {
+                let length = u255(&mut streams.glyphs)?;
+                glyf.extend(length.to_be_bytes());
+                glyf.extend(streams.instructions.bytes(usize::from(length))?);
+            }
+            Ok(bounds[0])
+        }
+        count if count > 0 => {
+            let mut ends = Vec::with_capacity(count as usize);
+            let mut total = 0usize;
+            for _ in 0..count {
+                total += usize::from(u255(&mut streams.points)?);
+                if total > 0xffff {
+                    return Err(Error::Malformed("WOFF2 glyph points"));
+                }
+                ends.push(total);
+            }
+            points.clear();
+            let (mut x, mut y) = (0i32, 0i32);
+            for _ in 0..total {
+                let flag = streams.flags.u8()?;
+                let (dx, dy) = triplet(flag, &mut streams.glyphs)?;
+                // Coordinates past 16 bits fit no glyph's box; summing within
+                // them keeps 32 bits from overflowing.
+                let within = |value: i32| (-0x8000..0x8000).contains(&value);
+                (x, y) = (x + dx, y + dy);
+                if !within(x) || !within(y) {
+                    return Err(Error::Malformed("WOFF2 coordinate"));
+                }
+                points.push((x, y, flag & 0x80 == 0));
+            }
+            let length = u255(&mut streams.glyphs)?;
+            let instructions = streams.instructions.bytes(usize::from(length))?;
+            let bounds = if explicit {
+                explicit_box(streams)?
+            } else if points.is_empty() {
+                [0; 4]
+            } else {
+                let fold = points
+                    .iter()
+                    .fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |b, &(x, y, _)| {
+                        [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+                    });
+                let narrow = |value: i32| {
+                    i16::try_from(value).map_err(|_| Error::Malformed("WOFF2 coordinate"))
+                };
+                [
+                    narrow(fold[0])?,
+                    narrow(fold[1])?,
+                    narrow(fold[2])?,
+                    narrow(fold[3])?,
+                ]
+            };
+            push16(glyf, count);
+            for value in bounds {
+                push16(glyf, value);
+            }
+            for &end in &ends {
+                glyf.extend(((end as u16).wrapping_sub(1)).to_be_bytes());
+            }
+            glyf.extend(length.to_be_bytes());
+            glyf.extend(instructions);
+            let overlap = streams.overlap.is_some_and(|bitmap| bit(bitmap, glyph));
+            for (index, &(_, _, on)) in points.iter().enumerate() {
+                let mut flag = u8::from(on);
+                if index == 0 && overlap {
+                    flag |= 0x40;
+                }
+                glyf.push(flag);
+            }
+            for axis in 0..2 {
+                let mut previous = 0;
+                for &(x, y, _) in points.iter() {
+                    let value = if axis == 0 { x } else { y };
+                    let delta = i16::try_from(value - previous)
+                        .map_err(|_| Error::Malformed("WOFF2 coordinate"))?;
+                    glyf.extend(delta.to_be_bytes());
+                    previous = value;
+                }
+            }
+            Ok(bounds[0])
+        }
+        _ => Err(Error::Malformed("WOFF2 contour count")),
+    }
+}
+
+/// Rebuilds `hmtx`, `length` bytes long, from its transform: the
+/// advances, then the side bearings that are present, the others taken
+/// from `x_mins`. O(g) for g glyphs.
+fn reconstruct_hmtx(data: &[u8], metrics: u16, x_mins: &[i16], length: u32) -> Result<Vec<u8>> {
+    let mut reader = Reader::new(data);
+    let flags = reader.u8()?;
+    if flags & 0xfc != 0 || flags & 3 == 0 {
+        return Err(Error::Malformed("WOFF2 hmtx flags"));
+    }
+    let (metrics, glyphs) = (usize::from(metrics), x_mins.len());
+    if metrics == 0 || metrics > glyphs || length as usize != 4 * metrics + 2 * (glyphs - metrics) {
+        return Err(Error::Malformed("WOFF2 hmtx counts"));
+    }
+    let advances = (0..metrics)
+        .map(|_| reader.u16())
+        .collect::<Result<Vec<u16>>>()?;
+    let mut bearings = Vec::with_capacity(glyphs);
+    for (glyph, &x_min) in x_mins.iter().enumerate() {
+        let present = if glyph < metrics {
+            flags & 1 == 0
+        } else {
+            flags & 2 == 0
+        };
+        bearings.push(if present { reader.i16()? } else { x_min });
+    }
+    let mut out = Vec::with_capacity(length as usize);
+    for (glyph, bearing) in bearings.iter().enumerate() {
+        if let Some(advance) = advances.get(glyph) {
+            out.extend(advance.to_be_bytes());
+        }
+        out.extend(bearing.to_be_bytes());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::tables::tests::Bytes;
+    use super::super::super::tables::{Directory, Font, glyf, metrics::Metrics};
+    use super::*;
+
+    /// A Brotli stream holding `data` in uncompressed meta-blocks, then an
+    /// empty last one.
+    fn brotli_stored(data: &[u8]) -> Vec<u8> {
+        // Bits, least significant first.
+        let mut bits: Vec<bool> = Vec::new();
+        let put = |bits: &mut Vec<bool>, value: u32, count: u32| {
+            for i in 0..count {
+                bits.push(value >> i & 1 != 0);
+            }
+        };
+        // WBITS 16: a single 0 bit.
+        put(&mut bits, 0, 1);
+        let mut bytes = Vec::new();
+        for chunk in data.chunks(65536) {
+            put(&mut bits, 0, 1); // ISLAST
+            put(&mut bits, 0, 2); // MNIBBLES 4
+            put(&mut bits, chunk.len() as u32 - 1, 16);
+            put(&mut bits, 1, 1); // ISUNCOMPRESSED
+            while bits.len() % 8 != 0 {
+                bits.push(false);
+            }
+            flush(&mut bits, &mut bytes);
+            bytes.extend(chunk);
+        }
+        put(&mut bits, 1, 1); // ISLAST
+        put(&mut bits, 1, 1); // ISLASTEMPTY
+        while bits.len() % 8 != 0 {
+            bits.push(false);
+        }
+        flush(&mut bits, &mut bytes);
+        bytes
+    }
+
+    fn flush(bits: &mut Vec<bool>, bytes: &mut Vec<u8>) {
+        for byte in bits.chunks(8) {
+            bytes.push(
+                byte.iter()
+                    .enumerate()
+                    .fold(0, |b, (i, &bit)| b | u8::from(bit) << i),
+            );
+        }
+        bits.clear();
+    }
+
+    /// A table of a test file: its flags, its tag when not a known one, its
+    /// original length, and its data in the stream.
+    type Spec<'a> = (u8, Option<&'a [u8; 4]>, u32, Vec<u8>);
+
+    /// A WOFF2 of `tables`.
+    fn woff2(tables: &[Spec]) -> Vec<u8> {
+        let stream: Vec<u8> = tables.iter().flat_map(|t| t.3.clone()).collect();
+        let compressed = brotli_stored(&stream);
+        let mut out = Bytes::default();
+        out.tag(b"wOF2")
+            .u32(0x0001_0000)
+            .u32(0)
+            .u16(tables.len() as u16)
+            .u16(0);
+        out.u32(0)
+            .u32(compressed.len() as u32)
+            .u16(1)
+            .u16(0)
+            .u32(0)
+            .u32(0)
+            .u32(0)
+            .u32(0)
+            .u32(0);
+        for (flags, tag, original, data) in tables {
+            out.u8(*flags);
+            if let Some(tag) = tag {
+                out.tag(tag);
+            }
+            base(&mut out, *original);
+            if (flags >> 6 == 0 && (flags & 0x3f == 10 || flags & 0x3f == 11))
+                || (flags >> 6 == 1 && flags & 0x3f == 3)
+            {
+                base(&mut out, data.len() as u32);
+            }
+        }
+        out.bytes(&compressed);
+        out.0
+    }
+
+    fn base(out: &mut Bytes, value: u32) {
+        let mut groups = vec![(value & 0x7f) as u8];
+        let mut rest = value >> 7;
+        while rest > 0 {
+            groups.push((rest & 0x7f) as u8 | 0x80);
+            rest >>= 7;
+        }
+        for group in groups.iter().rev() {
+            out.u8(*group);
+        }
+    }
+
+    #[test]
+    fn reads_variable_length_integers() {
+        assert_eq!(base128(&mut Reader::new(&[0x3f])), Ok(63));
+        assert_eq!(base128(&mut Reader::new(&[0x81, 0x00])), Ok(128));
+        assert!(base128(&mut Reader::new(&[0x80, 0x01])).is_err());
+        assert!(base128(&mut Reader::new(&[0x90, 0x80, 0x80, 0x80, 0x00])).is_err());
+        assert_eq!(u255(&mut Reader::new(&[252])), Ok(252));
+        assert_eq!(u255(&mut Reader::new(&[255, 0])), Ok(253));
+        assert_eq!(u255(&mut Reader::new(&[254, 0])), Ok(506));
+        assert_eq!(u255(&mut Reader::new(&[253, 0x12, 0x34])), Ok(0x1234));
+    }
+
+    #[test]
+    fn decodes_triplets() {
+        let one = |flag: u8, data: &[u8]| triplet(flag, &mut Reader::new(data)).unwrap();
+        assert_eq!(one(1, &[5]), (0, 5));
+        assert_eq!(one(2, &[5]), (0, -(256 + 5)));
+        assert_eq!(one(11, &[7]), (7, 0));
+        // Flag 20: dx = 1 + (b1 >> 4), dy = 1 + (b1 & 15), both negative.
+        assert_eq!(one(20, &[0x23]), (-3, -4));
+        assert_eq!(one(23, &[0x23]), (3, 4));
+        // Flag 84 + 12 + 4: dx 1 + 256 + b1, dy 1 + 256 + b2, signs from bits.
+        assert_eq!(one(100, &[1, 2]), (-258, -259));
+        assert_eq!(one(123, &[0x12, 0x34, 0x56]), (0x123, 0x456));
+        assert_eq!(one(127, &[1, 0, 2, 0]), (256, 512));
+    }
+
+    #[test]
+    fn rebuilds_a_transformed_glyf_loca_and_hmtx() {
+        // Three glyphs: a triangle with a computed box, an empty glyph, and
+        // a composite of the triangle with an explicit box; overlap flags
+        // on the triangle.
+        let mut streams = Bytes::default();
+        let contours = [1i16, 0, -1];
+        let points = [3u8];
+        // Points (0, 0) on, (0, 100) off, (50, 100) on: flags 1 (dy +b),
+        // then 10 + ... : dy 100 is flag 1 with data 100; dx 50 is flag 11
+        // with data 50.
+        let flags = [0x01u8, 0x81, 0x0b];
+        let glyph_stream = [0u8, 100, 50, 0];
+        let composite = {
+            let mut c = Bytes::default();
+            c.u16(0x0002).u16(0).u8(10).u8(20);
+            c.0
+        };
+        let bitmap = [0b0010_0000u8, 0, 0, 0];
+        let boxes = {
+            let mut b = Bytes::default();
+            b.bytes(&bitmap).i16(10).i16(20).i16(60).i16(120);
+            b.0
+        };
+        streams.u16(0).u16(1).u16(3).u16(0);
+        for size in [
+            6,
+            points.len(),
+            flags.len(),
+            glyph_stream.len(),
+            composite.len(),
+            boxes.len(),
+            0,
+        ] {
+            streams.u32(size as u32);
+        }
+        for value in contours {
+            streams.i16(value);
+        }
+        streams
+            .bytes(&points)
+            .bytes(&flags)
+            .bytes(&glyph_stream)
+            .bytes(&composite)
+            .bytes(&boxes);
+        streams.u8(0b1000_0000);
+        let mut hhea = vec![0u8; 36];
+        hhea[35] = 2;
+        // hmtx: advances 500 and 600, the proportional bearings taken from
+        // the boxes, the monospaced one stored: −7.
+        let mut hmtx = Bytes::default();
+        hmtx.u8(1).u16(500).u16(600).i16(-7);
+        let file = woff2(&[
+            (10, None, 0, streams.0),
+            (11, None, 8, vec![]),
+            (2, None, 36, hhea),
+            (0x40 | 3, None, 4 * 2 + 2, hmtx.0),
+        ]);
+        let face = super::super::open(&file, 0).unwrap();
+        let directory = Directory::parse(&face.data, 0).unwrap();
+        let font = Font::new(&face.data, &directory);
+        let loca_data = font.table(LOCA).unwrap();
+        let loca = glyf::Loca::new(loca_data, false, 3).unwrap();
+        let glyf_data = font.table(GLYF).unwrap();
+        let triangle = glyf::glyph(glyf_data, &loca, 0).unwrap().unwrap();
+        assert_eq!(triangle.contours, 1);
+        assert_eq!(triangle.bounds, [0, 0, 50, 100]);
+        // End point 2, no instructions, flags with the overlap bit first.
+        assert_eq!(&triangle.body[..7], &[0, 2, 0, 0, 0x41, 0x00, 0x01]);
+        assert_eq!(glyf::glyph(glyf_data, &loca, 1), Ok(None));
+        let composite = glyf::glyph(glyf_data, &loca, 2).unwrap().unwrap();
+        assert_eq!(
+            (composite.contours, composite.bounds),
+            (-1, [10, 20, 60, 120])
+        );
+        let hmtx = Metrics::new(font.table(HMTX).unwrap(), 2).unwrap();
+        assert_eq!((hmtx.advance(0), hmtx.bearing(0)), (500, 0));
+        assert_eq!((hmtx.advance(1), hmtx.bearing(1)), (600, 0));
+        assert_eq!((hmtx.advance(2), hmtx.bearing(2)), (600, -7));
+    }
+
+    #[test]
+    fn keeps_untransformed_tables_and_rejects_bad_directories() {
+        let file = woff2(&[
+            (1, None, 4, vec![1, 2, 3, 4]),
+            (63, Some(b"ABCD"), 3, vec![5, 6, 7]),
+        ]);
+        let face = super::super::open(&file, 0).unwrap();
+        let directory = Directory::parse(&face.data, 0).unwrap();
+        let font = Font::new(&face.data, &directory);
+        assert_eq!(font.table(Tag::new(b"head")), Some(&[1u8, 2, 3, 4][..]));
+        assert_eq!(font.table(Tag::new(b"ABCD")), Some(&[5u8, 6, 7][..]));
+        // A transform version a table may not have.
+        let file = woff2(&[(0x80 | 1, None, 4, vec![1, 2, 3, 4])]);
+        assert!(super::super::open(&file, 0).is_err());
+        // A stream shorter than its tables.
+        let mut file = woff2(&[(1, None, 4, vec![1, 2, 3, 4])]);
+        file[48 + 1] = 5;
+        assert!(super::super::open(&file, 0).is_err());
+    }
+}

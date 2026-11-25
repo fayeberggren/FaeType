@@ -1,0 +1,184 @@
+#!/bin/sh
+# Fetches the test data that tools/fetch-data.lock pins into target/data/,
+# then writes the data derived from it: gzip streams of the fetched files at
+# every level into target/data/gzip/, libjpeg-turbo's decoding of every
+# fetched JPEG into target/data/djpeg/, and fontTools' outlines of the
+# HarfBuzz test fonts and the bundled fonts into target/data/outlines/.
+# Rerunning fetches only what is missing or pinned differently, and
+# rewrites the derived data only then.
+#
+# Usage: tools/fetch-data.sh [name...]    with names, fetches only those
+# inputs.
+#
+# Needs git, curl, tar, gzip, libjpeg-turbo's djpeg, and Python 3; the app
+# needs none of them.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+data="$root/target/data"
+lock="$root/tools/fetch-data.lock"
+names=" $* "
+changed=0
+
+# The SHA-256 of file $1, in hex.
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d ' ' -f 1
+    else
+        shasum -a 256 "$1" | cut -d ' ' -f 1
+    fi
+}
+
+# Clones repository $2 at commit $3 into target/data/$1/, shallowly, and
+# when paths (gitignore patterns) follow, checks out only those, fetching
+# only their files.
+fetch_git() {
+    name=$1
+    dir="$data/$1"
+    url=$2
+    commit=$3
+    shift 3
+    if [ -d "$dir/.git" ] && [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)" = "$commit" ]; then
+        # The lock may list other paths at the same commit.
+        if [ $# -gt 0 ]; then
+            git -C "$dir" sparse-checkout set --no-cone "$@"
+        fi
+        return
+    fi
+    echo "fetching $name at $commit"
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    git -C "$dir" init -q
+    git -C "$dir" remote add origin "$url"
+    if [ $# -gt 0 ]; then
+        git -C "$dir" config extensions.partialClone origin
+        git -C "$dir" sparse-checkout set --no-cone "$@"
+        git -C "$dir" fetch -q --depth 1 --filter=blob:none origin "$commit"
+    else
+        git -C "$dir" fetch -q --depth 1 origin "$commit"
+    fi
+    git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    changed=1
+}
+
+# Downloads $2 into target/data/$1/, at path $4 or under the URL's name,
+# checks it against SHA-256 $3, and unpacks it there when it is a
+# gzip-compressed tar archive, into a directory cleared of an earlier
+# fetch. The download takes its final name last, so its presence marks a
+# complete fetch.
+fetch_file() {
+    dir="$data/$1"
+    file="$dir/${4:-$(basename "$2")}"
+    if [ -f "$file" ] && [ "$(sha256 "$file")" = "$3" ]; then
+        return
+    fi
+    echo "fetching $1/${file#"$dir"/}"
+    case "$file" in
+        *.tgz | *.tar.gz) rm -rf "$dir" ;;
+    esac
+    mkdir -p "$(dirname "$file")"
+    curl -fsSL -o "$file.part" "$2"
+    actual=$(sha256 "$file.part")
+    if [ "$actual" != "$3" ]; then
+        rm -f "$file.part"
+        echo "$1: $2 has SHA-256 $actual, not $3" >&2
+        exit 1
+    fi
+    case "$file" in
+        *.tgz | *.tar.gz) tar -xzf "$file.part" -C "$dir" ;;
+    esac
+    mv "$file.part" "$file"
+    changed=1
+}
+
+mkdir -p "$data"
+grep -v '^#' "$lock" | while read -r name kind pin source paths; do
+    [ -n "$name" ] || continue
+    case "$names" in
+        "  " | *" $name "*) ;;
+        *) continue ;;
+    esac
+    changed=0
+    # The paths are split into words on purpose, and not globbed.
+    set -f
+    # shellcheck disable=SC2086
+    case "$kind" in
+        git) fetch_git "$name" "$source" "$pin" $paths ;;
+        file) fetch_file "$name" "$source" "$pin" $paths ;;
+        *) echo "$lock: $name has unknown kind $kind" >&2; exit 1 ;;
+    esac
+    set +f
+    # The loop runs in a subshell, so each fetch is reported through a file.
+    if [ "$changed" = 1 ]; then : > "$data/.changed-$name"; fi
+done
+# A derived set is rewritten when an input it reads was fetched.
+for input in brotli libjpeg-turbo pngsuite; do
+    if [ -f "$data/.changed-$input" ]; then rm -f "$data/gzip/.done"; fi
+done
+for input in libjpeg-turbo jpeg-decoder; do
+    if [ -f "$data/.changed-$input" ]; then rm -f "$data/djpeg/.done"; fi
+done
+for input in harfbuzz fonttools; do
+    if [ -f "$data/.changed-$input" ]; then rm -f "$data/outlines/.done"; fi
+done
+rm -f "$data"/.changed-*
+
+# The files the gzip streams compress: the Brotli corpus's uncompressed
+# files, libjpeg-turbo's test images, and PngSuite.
+gzip_sources() {
+    find "$data/brotli/tests/testdata" -type f ! -name '*.compressed*'
+    find "$data/libjpeg-turbo/testimages" -type f
+    find "$data/pngsuite" -type f -name '*.png'
+}
+
+# Each derived set waits until the inputs it reads are fetched.
+if [ ! -f "$data/gzip/.done" ] && [ -d "$data/brotli" ] && [ -d "$data/libjpeg-turbo" ] \
+    && [ -d "$data/pngsuite" ]; then
+    echo "writing gzip streams"
+    rm -rf "$data/gzip"
+    gzip_sources | while read -r source; do
+        relative=${source#"$data"/}
+        mkdir -p "$data/gzip/$(dirname "$relative")"
+        for level in 1 2 3 4 5 6 7 8 9; do
+            gzip -c "-$level" "$source" > "$data/gzip/$relative.$level.gz"
+        done
+    done
+    : > "$data/gzip/.done"
+fi
+
+# djpeg's output for every fetched JPEG, with the accurate integer IDCT and
+# its default upsampling. djpeg exits with status 2 after warnings, its
+# output written; a file it rejects gets no reference.
+if [ ! -f "$data/djpeg/.done" ] && [ -d "$data/libjpeg-turbo" ] && [ -d "$data/jpeg-decoder" ]; then
+    # IJG libjpeg's djpeg upsamples differently, so the references need
+    # libjpeg-turbo's.
+    if ! djpeg -version 2>&1 | grep -q libjpeg-turbo; then
+        echo "the JPEG references need libjpeg-turbo's djpeg" >&2
+        exit 1
+    fi
+    echo "writing djpeg references"
+    rm -rf "$data/djpeg"
+    find "$data/libjpeg-turbo/testimages" "$data/jpeg-decoder/tests/reftest/images" \
+        -type f -name '*.jpg' | while read -r source; do
+        relative=${source#"$data"/}
+        output="$data/djpeg/$relative.pnm"
+        mkdir -p "$(dirname "$output")"
+        status=0
+        djpeg -dct int -pnm -outfile "$output" "$source" 2>/dev/null || status=$?
+        if [ "$status" != 0 ] && [ "$status" != 2 ]; then
+            rm -f "$output"
+        fi
+    done
+    : > "$data/djpeg/.done"
+fi
+
+# fontTools' outlines of every HarfBuzz test font and bundled font, at the
+# default location, the named instances, and the axis extremes, which
+# tests/outlines.rs compares glyph's decoding with.
+if [ ! -f "$data/outlines/.done" ] && [ -d "$data/harfbuzz" ] && [ -d "$data/fonttools" ]; then
+    echo "writing reference outlines"
+    rm -rf "$data/outlines"
+    python3 -I "$root/tools/outline-reference.py" "$data/fonttools/Lib" "$data/outlines" \
+        "harfbuzz=$data/harfbuzz/test/api/fonts" "bundled=$root/tests/fonts"
+    : > "$data/outlines/.done"
+fi

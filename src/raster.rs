@@ -1,0 +1,1208 @@
+//! The path renderer's one algorithm, which the GPU kernels in
+//! `src/render/` and the CPU executor here run alike, so their coverage
+//! agrees bit for bit (`docs/design.md`, Rasterization).
+//!
+//! A path is flattened to lines in 24.8 fixed point, [`UNIT`]s of 1/256
+//! px, relative to the whole-pixel corner of the job it fills, four times
+//! as large when the job supersamples an outline whose contours overlap.
+//! Accumulation walks each line through the cells it crosses, from its top
+//! to its bottom, adding to the cell it lies in the signed area between it
+//! and the cell's right edge and to the next cell the rest of its signed
+//! cover, in a 32-bit 16.16 buffer, [`FULL`] for a whole pixel. All
+//! arithmetic is 32-bit: a crossing of a row boundary steps x by the
+//! quotient and remainder of the line's slope over its height, and a
+//! crossing of a column boundary steps y by those over its width, so every
+//! crossing stays exact, a grid position plus a remainder over the extent.
+//! A cell's area adds the remainders' shares, cover × remainder ÷ extent,
+//! each rounded to nearest, so it is off by under 0.7 of a 16.16 step;
+//! its full cover is the difference of the crossings' covers, each rounded
+//! once, so covers sum exactly over a row and the winding beyond a line
+//! is a whole number. Lines are split so neither extent passes
+//! [`MAX_EXTENT`], which keeps every product below 2³¹.
+//!
+//! Resolution takes each row's prefix sum from the winding left of the
+//! job, folds it by the fill rule, and scales it to 8 bits, averaging each
+//! 4 × 4 block of a supersampled job first.
+
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Raster units per pixel: coordinates are 24.8 fixed point.
+pub const UNIT: i32 = 256;
+
+/// The accumulation of a fully covered pixel, in units², 16.16.
+pub const FULL: i32 = 1 << 16;
+
+/// The largest x or y extent of one line, in raster units: 1024 raster
+/// pixels, so cover × remainder stays below 2²⁹ and every rounding below
+/// 2³¹.
+pub const MAX_EXTENT: i32 = 1 << 18;
+
+/// How many raster pixels a supersampled job takes per pixel, per axis.
+pub const SUPERSAMPLE: u32 = 4;
+
+/// The scratch one sequence of jobs may take, accumulation cells and
+/// coverage words together: 16 MiB, a template choice.
+pub const SCRATCH: u64 = 16 << 20;
+
+/// How a winding number fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+/// A line from (`x0`, `y0`) to (`x1`, `y1`) in raster units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+/// A filled outline: closed polygons in an item's dp, and whether its
+/// contours may overlap, glyph's overlap flag, which makes the executors
+/// supersample it. Clones share the points; the hash, taken once, keys
+/// its atlas entry, and equality compares the points, so a collision is a
+/// miss.
+#[derive(Clone, Debug)]
+pub struct Path(Arc<PathData>);
+
+#[derive(Debug, PartialEq)]
+struct PathData {
+    points: Vec<[f32; 2]>,
+    /// The end of each contour in `points`.
+    ends: Vec<usize>,
+    overlap: bool,
+    /// The least x and y and the greatest x and y of the points.
+    bounds: [f32; 4],
+    hash: u64,
+}
+
+/// The whole device pixels a path's coverage takes at a scale, relative to
+/// its origin at that scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Raster {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// `value` dp at `scale` device pixels per dp, in raster units, rounded.
+fn unit(value: f32, scale: f32) -> i32 {
+    (value * scale * 256.0).round() as i32
+}
+
+impl Path {
+    /// The polygons `contours`, each closed from its last point back to its
+    /// first; `overlap` sets the overlap flag. O(p) for p points.
+    pub fn new(contours: &[Vec<[f32; 2]>], overlap: bool) -> Path {
+        let mut points = Vec::new();
+        let mut ends = Vec::new();
+        let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        // FNV-1a over the points' bits, the contour ends, and the flag.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |word: u64| {
+            for byte in word.to_le_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        for contour in contours {
+            for &[x, y] in contour {
+                bounds = [
+                    bounds[0].min(x),
+                    bounds[1].min(y),
+                    bounds[2].max(x),
+                    bounds[3].max(y),
+                ];
+                mix(u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32);
+                points.push([x, y]);
+            }
+            ends.push(points.len());
+            mix(points.len() as u64);
+        }
+        mix(u64::from(overlap));
+        Path(Arc::new(PathData {
+            points,
+            ends,
+            overlap,
+            bounds,
+            hash,
+        }))
+    }
+
+    pub fn overlap(&self) -> bool {
+        self.0.overlap
+    }
+
+    pub fn hash(&self) -> u64 {
+        self.0.hash
+    }
+
+    /// The pixels its coverage takes at `scale`: its points' raster units
+    /// rounded out to whole pixels; empty without points.
+    pub fn raster(&self, scale: f32) -> Raster {
+        let [x0, y0, x1, y1] = self.0.bounds;
+        if self.0.points.is_empty() {
+            return Raster {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            };
+        }
+        let low = |value: f32| unit(value, scale).div_euclid(UNIT);
+        let high = |value: f32| -(-unit(value, scale)).div_euclid(UNIT);
+        let (left, top) = (low(x0), low(y0));
+        Raster {
+            x: left,
+            y: top,
+            width: (high(x1) - left) as u32,
+            height: (high(y1) - top) as u32,
+        }
+    }
+
+    /// Appends its lines at `scale` to `out`, relative to the pixel
+    /// `origin`, four times as large when `supersample`, each split so
+    /// neither extent passes [`MAX_EXTENT`]. O(p + n) for p points and n
+    /// lines.
+    pub fn lines(&self, scale: f32, origin: [i32; 2], supersample: bool, out: &mut Vec<Line>) {
+        let factor = if supersample { SUPERSAMPLE as i32 } else { 1 };
+        let at = |[x, y]: [f32; 2]| {
+            [
+                (unit(x, scale) - origin[0] * UNIT) * factor,
+                (unit(y, scale) - origin[1] * UNIT) * factor,
+            ]
+        };
+        let mut start = 0;
+        for &end in &self.0.ends {
+            let contour = &self.0.points[start..end];
+            start = end;
+            for (index, &point) in contour.iter().enumerate() {
+                let next = contour[(index + 1) % contour.len()];
+                push_line(out, at(point), at(next));
+            }
+        }
+    }
+}
+
+impl PartialEq for Path {
+    fn eq(&self, other: &Path) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Eq for Path {}
+
+impl Hash for Path {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.hash);
+    }
+}
+
+/// Appends the line from `a` to `b` to `out`, split into equal pieces,
+/// their ends rounded to nearest, so neither extent of a piece passes
+/// [`MAX_EXTENT`]. O(n) for n pieces.
+pub fn push_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) {
+    let (dx, dy) = (i64::from(b[0] - a[0]), i64::from(b[1] - a[1]));
+    let limit = i64::from(MAX_EXTENT);
+    let pieces = ((dx.abs() + limit - 1) / limit)
+        .max((dy.abs() + limit - 1) / limit)
+        .max(1);
+    // a + d × i / n, rounded to nearest, halves up.
+    let along =
+        |base: i32, d: i64, i: i64| base + (2 * d * i + pieces).div_euclid(2 * pieces) as i32;
+    let mut from = a;
+    for i in 1..=pieces {
+        let to = [along(a[0], dx, i), along(a[1], dy, i)];
+        out.push(Line {
+            x0: from[0],
+            y0: from[1],
+            x1: to[0],
+            y1: to[1],
+        });
+        from = to;
+    }
+}
+
+/// ⌊`n` / `d`⌋ and the remainder, in [0, `d`), for `d` > 0.
+pub fn floor_div(n: i32, d: i32) -> (i32, i32) {
+    let (q, r) = (n / d, n % d);
+    if r < 0 { (q - 1, r + d) } else { (q, r) }
+}
+
+/// `n` / `d` rounded to nearest, halves up, for `d` > 0.
+pub fn round_div(n: i32, d: i32) -> i32 {
+    floor_div(2 * n + d, 2 * d).0
+}
+
+/// A line as accumulation walks it within its job's rows: from its top
+/// (`xa`, `ya`) toward its bottom (`xb`, `yb`), `ya` < `yb`, adding `dir`
+/// times its area, from `start_y`, where its x is `start_x` + `start_r` /
+/// (`yb` − `ya`), to `end_y`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Walk {
+    pub xa: i32,
+    pub ya: i32,
+    pub xb: i32,
+    pub yb: i32,
+    pub start_y: i32,
+    pub start_x: i32,
+    pub start_r: i32,
+    pub end_y: i32,
+    /// 1 for a line that runs down, −1 for one that runs up.
+    pub dir: i32,
+    pub job: u32,
+}
+
+/// The words of a walk the kernels read.
+pub const WALK_WORDS: usize = 9;
+
+impl Walk {
+    /// `line`, moved by −`origin` units, as it is walked within `rows`
+    /// raster rows of job `job`; `None` for a horizontal line or one
+    /// outside the rows. O(1).
+    pub fn new(line: &Line, origin: [i32; 2], rows: u32, job: u32) -> Option<Walk> {
+        let [x0, y0, x1, y1] = [
+            line.x0 - origin[0],
+            line.y0 - origin[1],
+            line.x1 - origin[0],
+            line.y1 - origin[1],
+        ];
+        let (dir, xa, ya, xb, yb) = match y0.cmp(&y1) {
+            std::cmp::Ordering::Less => (1, x0, y0, x1, y1),
+            std::cmp::Ordering::Greater => (-1, x1, y1, x0, y0),
+            std::cmp::Ordering::Equal => return None,
+        };
+        let start_y = ya.max(0);
+        let end_y = yb.min(rows as i32 * UNIT);
+        if start_y >= end_y {
+            return None;
+        }
+        // x at the start, exact: xa + (start − ya) × dx / dy.
+        let offset = i64::from(start_y - ya) * i64::from(xb - xa);
+        let height = i64::from(yb - ya);
+        Some(Walk {
+            xa,
+            ya,
+            xb,
+            yb,
+            start_y,
+            start_x: xa + offset.div_euclid(height) as i32,
+            start_r: offset.rem_euclid(height) as i32,
+            end_y,
+            dir,
+            job,
+        })
+    }
+
+    /// The words the kernels read: the coordinates, then the job, with bit
+    /// 31 set for a line that runs up. O(1).
+    pub fn words(&self) -> [u32; WALK_WORDS] {
+        let up = if self.dir < 0 { 1 << 31 } else { 0 };
+        [
+            self.xa as u32,
+            self.ya as u32,
+            self.xb as u32,
+            self.yb as u32,
+            self.start_y as u32,
+            self.start_x as u32,
+            self.start_r as u32,
+            self.end_y as u32,
+            self.job | up,
+        ]
+    }
+}
+
+/// Adds `walk`'s signed areas and covers to `cells`, `stride` cells a row:
+/// the reference for the accumulation kernel, which does the same
+/// arithmetic in the same order. O(c) for c cells crossed.
+pub fn accumulate(walk: &Walk, stride: i32, cells: &mut [i32]) {
+    let dy = walk.yb - walk.ya;
+    let dx = walk.xb - walk.xa;
+    let adx = dx.abs();
+    let step = dx.signum();
+    let end = walk.end_y;
+    let mut add = |row: i32, col: i32, value: i32| {
+        if (0..stride).contains(&col) {
+            cells[(row * stride + col) as usize] += value;
+        }
+    };
+    // The current point: x = px + pr / dy, y = py + ps / adx, and its
+    // cover, y × 256 rounded once.
+    let (mut px, mut pr) = (walk.start_x, walk.start_r);
+    let (mut py, mut ps) = (walk.start_y, 0);
+    let mut pfull = py * UNIT;
+    let mut row = py / UNIT;
+    let mut col = floor_div(px, UNIT).0;
+    // The next row event, the boundary below or the end, and x there.
+    let mut row_y = ((row + 1) * UNIT).min(end);
+    let (mut nx, mut nr) = advance(px, pr, row_y - py, dx, dy);
+    // The next column boundary in the walk's direction, and y there.
+    let mut col_x = if step > 0 {
+        (col + 1) * UNIT
+    } else {
+        col * UNIT
+    };
+    let (mut cy, mut cs) = (0, 0);
+    let (mut col_q, mut col_r) = (0, 0);
+    if adx > 0 {
+        let num = if step > 0 {
+            (col_x - px) * dy - pr
+        } else {
+            (px - col_x) * dy + pr
+        };
+        (cy, cs) = (py + num / adx, num % adx);
+        (col_q, col_r) = (UNIT * dy / adx, UNIT * dy % adx);
+    }
+    loop {
+        let column = if step > 0 {
+            nx > col_x || (nx == col_x && nr > 0)
+        } else {
+            step < 0 && nx < col_x
+        };
+        let (qx, qr, qy, qs, qfull) = if column {
+            (col_x, 0, cy, cs, cy * UNIT + round_div(UNIT * cs, adx))
+        } else {
+            (nx, nr, row_y, 0, row_y * UNIT)
+        };
+        // 8 × area: 4 dY W + 4σW − 4dYρ − 4σρ, for cover dY + σ and twice
+        // the distance to the right edge W − ρ.
+        let rise = qy - py;
+        let width = 2 * UNIT * (col + 1) - px - qx;
+        let snum = qs - ps;
+        let rnum = pr + qr;
+        let (r1, s8) = if adx > 0 {
+            (
+                round_div(4 * snum * width, adx),
+                floor_div(UNIT * snum, adx).0,
+            )
+        } else {
+            (0, 0)
+        };
+        let r2 = round_div(4 * rise * rnum, dy);
+        let r8 = UNIT * rnum / dy;
+        let r3 = round_div(s8 * r8, 16384);
+        let area = round_div(4 * rise * width + r1 - r2 - r3, 8);
+        let cover = qfull - pfull;
+        add(row, col, walk.dir * area);
+        add(row, col + 1, walk.dir * (cover - area));
+        (px, pr, py, ps, pfull) = (qx, qr, qy, qs, qfull);
+        if column {
+            col += step;
+            col_x += step * UNIT;
+            cs += col_r;
+            cy += col_q;
+            if cs >= adx {
+                cs -= adx;
+                cy += 1;
+            }
+        } else {
+            if row_y >= end {
+                break;
+            }
+            row += 1;
+            let next = (row_y + UNIT).min(end);
+            (nx, nr) = advance(nx, nr, next - row_y, dx, dy);
+            row_y = next;
+        }
+    }
+}
+
+/// x + r / dy moved along a line of slope dx / dy by `rise`, at most one
+/// row, as an exact grid position and remainder. O(1).
+fn advance(x: i32, r: i32, rise: i32, dx: i32, dy: i32) -> (i32, i32) {
+    let (q, rem) = floor_div(rise * dx, dy);
+    let r = r + rem;
+    if r >= dy {
+        (x + q + 1, r - dy)
+    } else {
+        (x + q, r)
+    }
+}
+
+/// The coverage of 16.16 winding `sum` under `rule`, in 16.16: at most one
+/// for nonzero, folded for even-odd. O(1).
+pub fn fill(sum: i32, rule: FillRule) -> i32 {
+    let magnitude = sum.abs();
+    match rule {
+        FillRule::NonZero => magnitude.min(FULL),
+        FillRule::EvenOdd => {
+            let folded = magnitude & (2 * FULL - 1);
+            if folded > FULL {
+                2 * FULL - folded
+            } else {
+                folded
+            }
+        }
+    }
+}
+
+/// One job of a batch: a `width` × `height` coverage image filled under
+/// `rule`, supersampled when `supersample`, its rows' sums starting from
+/// `winding`, the gap winding of a strip; its walks; and where its
+/// accumulation cells and coverage words start in its sequence's scratch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub width: u32,
+    pub height: u32,
+    pub rule: FillRule,
+    pub supersample: bool,
+    pub winding: i32,
+    pub walks: Range<u32>,
+    pub cells: u32,
+    pub coverage: u32,
+    pub sequence: u32,
+}
+
+/// The words of a job the kernels read.
+pub const JOB_WORDS: usize = 8;
+
+/// The words of a coverage row the kernels read: its job and its row.
+pub const ROW_WORDS: usize = 2;
+
+impl Job {
+    fn factor(&self) -> u32 {
+        if self.supersample { SUPERSAMPLE } else { 1 }
+    }
+
+    /// Accumulation cells per row.
+    pub fn stride(&self) -> u32 {
+        self.width * self.factor()
+    }
+
+    /// Accumulation rows.
+    pub fn rows(&self) -> u32 {
+        self.height * self.factor()
+    }
+
+    /// Coverage words per row, four bytes each, little-endian.
+    pub fn out_stride(&self) -> u32 {
+        self.width.div_ceil(4)
+    }
+
+    /// The scratch words it takes: cells and coverage.
+    fn scratch(&self) -> u64 {
+        u64::from(self.stride()) * u64::from(self.rows())
+            + u64::from(self.out_stride()) * u64::from(self.height)
+    }
+
+    /// The words the kernels read: its cells' offset, cells per row, width,
+    /// height, coverage offset and words per row, its flags (bit 0
+    /// even-odd, bit 1 supersampled), and its starting winding. O(1).
+    pub fn words(&self) -> [u32; JOB_WORDS] {
+        let flags = u32::from(self.rule == FillRule::EvenOdd) | u32::from(self.supersample) << 1;
+        [
+            self.cells,
+            self.stride(),
+            self.width,
+            self.height,
+            self.coverage,
+            self.out_stride(),
+            flags,
+            self.winding as u32,
+        ]
+    }
+}
+
+/// A run of a batch's jobs that fits the scratch: their accumulation cells
+/// first, then their coverage words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sequence {
+    pub jobs: Range<u32>,
+    pub walks: Range<u32>,
+    pub rows: Range<u32>,
+    /// The cells, which the sequence clears first; its coverage starts
+    /// after them.
+    pub cells: u32,
+    pub words: u32,
+}
+
+/// Segments and jobs for the GPU path: the frame's jobs, their walks, the
+/// job of each coverage row, and the sequences they split into, each
+/// within [`SCRATCH`]. It keeps its allocations across frames.
+#[derive(Debug, Default)]
+pub struct RasterBatch {
+    pub jobs: Vec<Job>,
+    pub walks: Vec<Walk>,
+    /// Each coverage row's job and its row there, in order.
+    pub rows: Vec<[u32; 2]>,
+    pub sequences: Vec<Sequence>,
+}
+
+impl RasterBatch {
+    pub fn clear(&mut self) {
+        self.jobs.clear();
+        self.walks.clear();
+        self.rows.clear();
+        self.sequences.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// Adds the job of filling `lines`, moved by −`origin` raster units,
+    /// into a `width` × `height` image under `rule`, supersampled when
+    /// `supersample`, from `winding`, in the last sequence or, when that
+    /// would pass the scratch, a new one; returns its index. O(l + h) for l
+    /// lines and h rows.
+    ///
+    /// # Panics
+    ///
+    /// When the job alone passes the scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(
+        &mut self,
+        width: u32,
+        height: u32,
+        rule: FillRule,
+        supersample: bool,
+        winding: i32,
+        lines: &[Line],
+        origin: [i32; 2],
+    ) -> usize {
+        let index = self.jobs.len() as u32;
+        let mut job = Job {
+            width,
+            height,
+            rule,
+            supersample,
+            winding,
+            walks: 0..0,
+            cells: 0,
+            coverage: 0,
+            sequence: 0,
+        };
+        let needed = job.scratch();
+        assert!(
+            needed * 4 <= SCRATCH,
+            "a {width} × {height} job passes the scratch"
+        );
+        let fits = self.sequences.last().is_some_and(|sequence| {
+            (u64::from(sequence.cells) + u64::from(sequence.words) + needed) * 4 <= SCRATCH
+        });
+        if !fits {
+            let (walks, rows) = (self.walks.len() as u32, self.rows.len() as u32);
+            self.sequences.push(Sequence {
+                jobs: index..index,
+                walks: walks..walks,
+                rows: rows..rows,
+                cells: 0,
+                words: 0,
+            });
+        }
+        job.sequence = self.sequences.len() as u32 - 1;
+        let sequence = self.sequences.last_mut().expect("a sequence");
+        job.cells = sequence.cells;
+        job.coverage = sequence.words;
+        sequence.cells += job.stride() * job.rows();
+        sequence.words += job.out_stride() * height;
+        let first = self.walks.len() as u32;
+        for line in lines {
+            self.walks
+                .extend(Walk::new(line, origin, job.rows(), index));
+        }
+        job.walks = first..self.walks.len() as u32;
+        self.rows.extend((0..height).map(|row| [index, row]));
+        sequence.jobs.end = index + 1;
+        sequence.walks.end = self.walks.len() as u32;
+        sequence.rows.end = self.rows.len() as u32;
+        self.jobs.push(job);
+        index as usize
+    }
+}
+
+/// Where a batch's tables start among the words the kernels read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tables {
+    pub jobs: u32,
+    pub rows: u32,
+    pub walks: u32,
+}
+
+impl RasterBatch {
+    /// Appends the words the kernels read to `out`: the jobs, the rows,
+    /// then the walks; returns where each table starts in `out`. O(j + r +
+    /// w) for its jobs, rows, and walks.
+    pub fn words(&self, out: &mut Vec<u32>) -> Tables {
+        let jobs = out.len() as u32;
+        for job in &self.jobs {
+            out.extend(job.words());
+        }
+        let rows = out.len() as u32;
+        for row in &self.rows {
+            out.extend(row);
+        }
+        let walks = out.len() as u32;
+        for walk in &self.walks {
+            out.extend(walk.words());
+        }
+        Tables { jobs, rows, walks }
+    }
+}
+
+/// The executor for the CPU path: the kernels' integer arithmetic, so its
+/// coverage equals theirs bit for bit. It keeps its cells across jobs.
+#[derive(Debug, Default)]
+pub struct CpuRasterizer {
+    cells: Vec<i32>,
+}
+
+impl CpuRasterizer {
+    /// Fills job `index` of `batch` into `out`, its `height` rows each
+    /// `stride` bytes apart, `width` bytes of coverage each. O(c + p) for c
+    /// cells crossed and p raster pixels.
+    pub fn job(&mut self, batch: &RasterBatch, index: usize, out: &mut [u8], stride: usize) {
+        let job = &batch.jobs[index];
+        let cells_per_row = job.stride() as i32;
+        self.cells.clear();
+        self.cells
+            .resize(job.stride() as usize * job.rows() as usize, 0);
+        for walk in &batch.walks[job.walks.start as usize..job.walks.end as usize] {
+            accumulate(walk, cells_per_row, &mut self.cells);
+        }
+        resolve(job, &self.cells, out, stride);
+    }
+}
+
+/// Resolves `job`'s accumulated `cells` into `out`, rows `stride` bytes
+/// apart: per row the prefix sum from the job's winding, the fill rule,
+/// and the scale to 8 bits, averaging each 4 × 4 block of a supersampled
+/// job's resolved values first, the reference for the resolve kernel.
+/// O(p) for p raster pixels.
+pub fn resolve(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
+    let factor = job.factor() as usize;
+    let cells_per_row = job.stride() as usize;
+    for y in 0..job.height as usize {
+        let mut sums = [job.winding * FULL; SUPERSAMPLE as usize];
+        for x in 0..job.width as usize {
+            let mut total = 0;
+            for (sub, sum) in sums.iter_mut().enumerate().take(factor) {
+                let row = (y * factor + sub) * cells_per_row + x * factor;
+                for &cell in &cells[row..row + factor] {
+                    *sum += cell;
+                    total += fill(*sum, job.rule);
+                }
+            }
+            out[y * stride + x] = if factor == 1 {
+                (total * 255 + (1 << 15)) >> 16
+            } else {
+                (total * 255 + (1 << 19)) >> 20
+            } as u8;
+        }
+    }
+}
+
+/// The coverage of `lines`, relative to the pixel `origin` in raster
+/// units, in a `width` × `height` image under `rule`, supersampled when
+/// `supersample`, by a one-job batch. O(c + p) for c cells crossed and p
+/// raster pixels.
+pub fn rasterize(
+    width: u32,
+    height: u32,
+    rule: FillRule,
+    supersample: bool,
+    lines: &[Line],
+) -> Vec<u8> {
+    let mut batch = RasterBatch::default();
+    batch.push(width, height, rule, supersample, 0, lines, [0, 0]);
+    let mut out = vec![0; width as usize * height as usize];
+    CpuRasterizer::default().job(&batch, 0, &mut out, width as usize);
+    out
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A line in f64 pixels and its winding direction.
+    #[derive(Clone, Copy, Debug)]
+    struct Edge {
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+    }
+
+    impl Edge {
+        fn x_at(&self, y: f64) -> f64 {
+            self.x0 + (y - self.y0) * (self.x1 - self.x0) / (self.y1 - self.y0)
+        }
+    }
+
+    /// The area of the band from `top` to `bottom` between −∞ and `x`
+    /// that lies right of the edge from `x_top` to `x_bottom`. O(1).
+    fn left_of(x_top: f64, x_bottom: f64, height: f64, x: f64) -> f64 {
+        let (low, high) = (x_top.min(x_bottom), x_top.max(x_bottom));
+        if x <= low {
+            0.0
+        } else if x >= high {
+            height * (x - (x_top + x_bottom) * 0.5)
+        } else {
+            (x - low) * (x - low) * height / (2.0 * (high - low))
+        }
+    }
+
+    /// The exact filled area of each pixel of a `width` × `height` image
+    /// under `rule`, from `lines` in raster units, `factor` raster pixels
+    /// per pixel: by horizontal bands at every row boundary, end point, and
+    /// intersection, in which the lines keep their order, each pair of
+    /// neighbors bounding a trapezoid whose area by column is exact. O(s² +
+    /// b × s log s) for s lines and b bands.
+    pub fn exact(lines: &[Line], width: u32, height: u32, rule: FillRule, factor: u32) -> Vec<f64> {
+        let scale = 1.0 / (f64::from(UNIT) * f64::from(factor));
+        let edges: Vec<(Edge, f64)> = lines
+            .iter()
+            .filter(|line| line.y0 != line.y1)
+            .map(|line| {
+                let edge = Edge {
+                    x0: f64::from(line.x0) * scale,
+                    y0: f64::from(line.y0) * scale,
+                    x1: f64::from(line.x1) * scale,
+                    y1: f64::from(line.y1) * scale,
+                };
+                (edge, if line.y1 > line.y0 { 1.0 } else { -1.0 })
+            })
+            .collect();
+        let mut ys: Vec<f64> = (0..=height).map(f64::from).collect();
+        for (edge, _) in &edges {
+            ys.extend([edge.y0, edge.y1]);
+        }
+        for (i, (a, _)) in edges.iter().enumerate() {
+            for (b, _) in &edges[i + 1..] {
+                // The intersection of the two segments, if they cross.
+                let (dax, day) = (a.x1 - a.x0, a.y1 - a.y0);
+                let (dbx, dby) = (b.x1 - b.x0, b.y1 - b.y0);
+                let denominator = dax * dby - day * dbx;
+                if denominator == 0.0 {
+                    continue;
+                }
+                let t = ((b.x0 - a.x0) * dby - (b.y0 - a.y0) * dbx) / denominator;
+                let u = ((b.x0 - a.x0) * day - (b.y0 - a.y0) * dax) / denominator;
+                if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+                    ys.push(a.y0 + t * day);
+                }
+            }
+        }
+        ys.retain(|y| (0.0..=f64::from(height)).contains(y));
+        ys.sort_by(f64::total_cmp);
+        ys.dedup();
+        let mut area = vec![0.0; width as usize * height as usize];
+        let mut active = Vec::new();
+        for band in ys.windows(2) {
+            let (top, bottom) = (band[0], band[1]);
+            if bottom - top < 1e-12 {
+                continue;
+            }
+            let middle = (top + bottom) * 0.5;
+            let row = middle.floor() as usize;
+            active.clear();
+            for (edge, dir) in &edges {
+                let (low, high) = (edge.y0.min(edge.y1), edge.y0.max(edge.y1));
+                if low <= middle && middle < high {
+                    active.push((edge.x_at(middle), edge.x_at(top), edge.x_at(bottom), *dir));
+                }
+            }
+            active.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding = 0.0;
+            for pair in active.windows(2) {
+                winding += pair[0].3;
+                let filled = match rule {
+                    FillRule::NonZero => winding != 0.0,
+                    FillRule::EvenOdd => (winding as i64).rem_euclid(2) == 1,
+                };
+                if !filled {
+                    continue;
+                }
+                let (left, right) = (pair[0], pair[1]);
+                let h = bottom - top;
+                let within =
+                    |x: f64| left_of(left.1, left.2, h, x) - left_of(right.1, right.2, h, x);
+                let first = left.1.min(left.2).floor().max(0.0) as u32;
+                let last = (right.1.max(right.2).ceil() as u32).min(width);
+                for column in first..last {
+                    let x = f64::from(column);
+                    area[row * width as usize + column as usize] += within(x + 1.0) - within(x);
+                }
+            }
+        }
+        area
+    }
+
+    /// The subcells of a supersampled job that edges of two different
+    /// contours, or two edges of one contour that do not meet end to end,
+    /// both cross, counted per pixel: where accumulation may count area
+    /// twice. Each edge's subcells are found by sampling it every 1/32 of a
+    /// subcell. O(s × l + c²) for s lines of l subcells and c crossings.
+    pub fn doubled(contours: &[Vec<Line>], width: u32, height: u32) -> Vec<u32> {
+        use std::collections::HashMap;
+        let mut crossed: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
+        for (contour, lines) in contours.iter().enumerate() {
+            for (index, line) in lines.iter().enumerate() {
+                let length = (line.x1 - line.x0).abs().max((line.y1 - line.y0).abs());
+                let steps = (length / 8).max(1);
+                let mut seen = Vec::new();
+                for step in 0..=steps {
+                    let t = f64::from(step) / f64::from(steps);
+                    let x = f64::from(line.x0) + t * f64::from(line.x1 - line.x0);
+                    let y = f64::from(line.y0) + t * f64::from(line.y1 - line.y0);
+                    // The subcells this point touches, on boundaries both.
+                    for cx in [(x / 256.0).floor(), ((x - 1e-9) / 256.0).floor()] {
+                        for cy in [(y / 256.0).floor(), ((y - 1e-9) / 256.0).floor()] {
+                            let cell = (cx as i32, cy as i32);
+                            if !seen.contains(&cell) {
+                                seen.push(cell);
+                            }
+                        }
+                    }
+                }
+                for cell in seen {
+                    crossed.entry(cell).or_default().push((contour, index));
+                }
+            }
+        }
+        let mut count = vec![0; width as usize * height as usize];
+        for ((cx, cy), edges) in crossed {
+            let meet = |a: (usize, usize), b: (usize, usize)| {
+                let n = contours[a.0].len();
+                a.0 == b.0 && (a.1 == b.1 || (a.1 + 1) % n == b.1 || (b.1 + 1) % n == a.1)
+            };
+            let twice = edges
+                .iter()
+                .enumerate()
+                .any(|(i, &a)| edges[i + 1..].iter().any(|&b| !meet(a, b)));
+            let (px, py) = (cx.div_euclid(4), cy.div_euclid(4));
+            if twice && (0..width as i32).contains(&px) && (0..height as i32).contains(&py) {
+                count[(py as u32 * width + px as u32) as usize] += 1;
+            }
+        }
+        count
+    }
+
+    /// A closed polygon of `n` points around (`cx`, `cy`) at `radius`,
+    /// clockwise in y-down coordinates when `clockwise`, in raster units
+    /// rounded to nearest, scaled by `factor`. O(n).
+    pub fn circle(
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        n: u32,
+        clockwise: bool,
+        factor: i32,
+    ) -> Vec<Line> {
+        let point = |i: u32| {
+            let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            let angle = if clockwise { angle } else { -angle };
+            [
+                ((cx + radius * angle.cos()) * 256.0).round() as i32 * factor,
+                ((cy + radius * angle.sin()) * 256.0).round() as i32 * factor,
+            ]
+        };
+        polygon(&(0..n).map(point).collect::<Vec<_>>())
+    }
+
+    /// The closed polygon of `points`. O(n).
+    pub fn polygon(points: &[[i32; 2]]) -> Vec<Line> {
+        let mut lines = Vec::new();
+        for (index, &point) in points.iter().enumerate() {
+            push_line(&mut lines, point, points[(index + 1) % points.len()]);
+        }
+        lines
+    }
+
+    /// A bowl: the lower half of a ring around (`cx`, `cy`) from radius
+    /// `inner` to `outer`, closed across its top, in raster units scaled
+    /// by `factor`. O(n).
+    pub fn bowl(cx: f64, cy: f64, inner: f64, outer: f64, n: u32, factor: i32) -> Vec<Line> {
+        let at = |radius: f64, i: u32| {
+            let angle = std::f64::consts::PI * f64::from(i) / f64::from(n);
+            [
+                ((cx + radius * angle.cos()) * 256.0).round() as i32 * factor,
+                ((cy + radius * angle.sin()) * 256.0).round() as i32 * factor,
+            ]
+        };
+        let mut points: Vec<[i32; 2]> = (0..=n).map(|i| at(outer, i)).collect();
+        points.extend((0..=n).rev().map(|i| at(inner, i)));
+        polygon(&points)
+    }
+
+    /// A five-pointed star drawn in one stroke, whose edges cross, around
+    /// (`cx`, `cy`). O(1).
+    pub fn star(cx: f64, cy: f64, radius: f64, factor: i32) -> Vec<Line> {
+        let points: Vec<[i32; 2]> = (0..5)
+            .map(|i| {
+                let angle =
+                    std::f64::consts::TAU * f64::from(i * 2) / 5.0 - std::f64::consts::FRAC_PI_2;
+                [
+                    ((cx + radius * angle.cos()) * 256.0).round() as i32 * factor,
+                    ((cy + radius * angle.sin()) * 256.0).round() as i32 * factor,
+                ]
+            })
+            .collect();
+        polygon(&points)
+    }
+
+    /// Checks `contours`, as one unflagged or flagged job, against the
+    /// exact area: within 1/255 per pixel, plus 1/16 for each subcell
+    /// where a flagged job may count area twice. O(s² + c + p).
+    fn check(contours: &[Vec<Line>], width: u32, height: u32, rule: FillRule, supersample: bool) {
+        let lines: Vec<Line> = contours.concat();
+        let coverage = rasterize(width, height, rule, supersample, &lines);
+        let factor = if supersample { SUPERSAMPLE } else { 1 };
+        let exact = exact(&lines, width, height, rule, factor);
+        let doubled = if supersample {
+            doubled(contours, width, height)
+        } else {
+            vec![0; exact.len()]
+        };
+        for (index, (&byte, &area)) in coverage.iter().zip(&exact).enumerate() {
+            let allowed = 1.0 + 255.0 / 16.0 * f64::from(doubled[index]);
+            let error = (f64::from(byte) - 255.0 * area).abs();
+            assert!(
+                error <= allowed + 1e-9,
+                "{rule:?}, pixel ({}, {}): {byte} against exact {:.3}",
+                index as u32 % width,
+                index as u32 / width,
+                255.0 * area
+            );
+        }
+    }
+
+    #[test]
+    fn accumulates_exact_area_within_a_step_of_a_shallow_line() {
+        // From (0, 0) to (3, 1) px and back down the right side: the first
+        // pixel holds a triangle of 1/6 px², the second 1/2, the third 5/6.
+        let lines = polygon(&[[0, 0], [768, 256], [768, 0]]);
+        let coverage = rasterize(3, 1, FillRule::NonZero, false, &lines);
+        assert_eq!(coverage, [43, 128, 213]);
+    }
+
+    #[test]
+    fn matches_the_exact_area_of_circles_rings_and_bowls() {
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            for (radius, n) in [(0.7, 8), (3.3, 24), (20.4, 90), (29.9, 160)] {
+                check(
+                    &[circle(32.25, 31.7, radius, n, true, 1)],
+                    64,
+                    64,
+                    rule,
+                    false,
+                );
+            }
+            // A ring: the inner contour runs the other way.
+            let ring = [
+                circle(40.0, 36.3, 30.0, 120, true, 1),
+                circle(40.0, 36.3, 22.5, 90, false, 1),
+            ];
+            check(&ring, 80, 72, rule, false);
+            // A ring thinner than a pixel.
+            let thin = [
+                circle(20.0, 20.0, 15.4, 64, true, 1),
+                circle(20.0, 20.0, 15.0, 64, false, 1),
+            ];
+            check(&thin, 40, 40, rule, false);
+            check(&[bowl(30.0, 10.0, 12.0, 25.5, 48, 1)], 60, 40, rule, false);
+        }
+    }
+
+    #[test]
+    fn supersamples_crossing_contours_within_the_doubled_subcells() {
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            check(&[star(24.0, 24.5, 22.0, 4)], 48, 48, rule, true);
+            // Two overlapping circles running the same way: winding 2 where
+            // they meet.
+            let pair = [
+                circle(18.0, 20.0, 14.0, 64, true, 4),
+                circle(30.0, 20.3, 14.0, 64, true, 4),
+            ];
+            check(&pair, 48, 40, rule, true);
+            // Supersampling keeps a shape without overlaps exact.
+            check(&[circle(16.5, 16.0, 12.2, 48, true, 4)], 32, 32, rule, true);
+        }
+    }
+
+    #[test]
+    fn folds_windings_by_the_fill_rule() {
+        // A square inside a square, both clockwise: winding 2 inside.
+        let outer = polygon(&[[0, 0], [8 * 256, 0], [8 * 256, 8 * 256], [0, 8 * 256]]);
+        let inner = polygon(&[
+            [2 * 256, 2 * 256],
+            [6 * 256, 2 * 256],
+            [6 * 256, 6 * 256],
+            [2 * 256, 6 * 256],
+        ]);
+        let lines = [outer, inner].concat();
+        let nonzero = rasterize(8, 8, FillRule::NonZero, false, &lines);
+        let evenodd = rasterize(8, 8, FillRule::EvenOdd, false, &lines);
+        assert_eq!(nonzero[4 * 8 + 4], 255);
+        assert_eq!(evenodd[4 * 8 + 4], 0);
+        assert_eq!(evenodd[8], 255);
+        assert_eq!(fill(3 * FULL / 2, FillRule::EvenOdd), FULL / 2);
+        assert_eq!(fill(-3 * FULL, FillRule::EvenOdd), FULL);
+        assert_eq!(fill(-3 * FULL, FillRule::NonZero), FULL);
+    }
+
+    #[test]
+    fn keeps_products_within_32_bits_at_the_coordinate_extremes() {
+        // A supersampled 256 px entry crossed corner to corner by lines as
+        // long as a line may be, shallow and steep, both ways; overflow
+        // panics in a debug build.
+        let side = 256 * 4 * 256;
+        let lines = [
+            Line {
+                x0: 0,
+                y0: 1,
+                x1: side,
+                y1: side - 1,
+            },
+            Line {
+                x0: side,
+                y0: side - 1,
+                x1: side - 3,
+                y1: 0,
+            },
+            Line {
+                x0: side - 3,
+                y0: 0,
+                x1: 0,
+                y1: 1,
+            },
+        ];
+        for line in &lines {
+            assert!(
+                (line.x1 - line.x0).abs() <= MAX_EXTENT && (line.y1 - line.y0).abs() <= MAX_EXTENT
+            );
+        }
+        let coverage = rasterize(256, 256, FillRule::NonZero, true, &lines);
+        let exact = exact(&lines, 256, 256, FillRule::NonZero, 4);
+        for (&byte, &area) in coverage.iter().zip(&exact) {
+            assert!((f64::from(byte) - 255.0 * area).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn splits_long_lines_into_pieces_within_the_extent() {
+        let mut lines = Vec::new();
+        push_line(&mut lines, [0, 0], [3 * MAX_EXTENT + 7, -5]);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            (lines[0].x0, lines[3].x1, lines[3].y1),
+            (0, 3 * MAX_EXTENT + 7, -5)
+        );
+        for pair in lines.windows(2) {
+            assert_eq!((pair[0].x1, pair[0].y1), (pair[1].x0, pair[1].y0));
+        }
+        assert!(
+            lines
+                .iter()
+                .all(|line| (line.x1 - line.x0).abs() <= MAX_EXTENT)
+        );
+    }
+
+    #[test]
+    fn starts_a_walk_inside_its_rows_at_the_exact_crossing() {
+        // From (0, −2) px to (3, 4) px, walked from row 0: x there is 1 px.
+        let line = Line {
+            x0: 0,
+            y0: -512,
+            x1: 768,
+            y1: 1024,
+        };
+        let walk = Walk::new(&line, [0, 0], 2, 7).unwrap();
+        assert_eq!(
+            (walk.start_y, walk.start_x, walk.start_r, walk.end_y),
+            (0, 256, 0, 512)
+        );
+        // Upward, and moved: the same line from the other end.
+        let up = Line {
+            x0: 768,
+            y0: 1024 + 100,
+            x1: 0,
+            y1: -512 + 100,
+        };
+        let walk = Walk::new(&up, [0, 100], 2, 7).unwrap();
+        assert_eq!((walk.dir, walk.start_x), (-1, 256));
+        assert_eq!(walk.words()[8], 7 | 1 << 31);
+        assert!(
+            Walk::new(
+                &Line {
+                    x0: 0,
+                    y0: 5,
+                    x1: 9,
+                    y1: 5
+                },
+                [0, 0],
+                2,
+                0
+            )
+            .is_none()
+        );
+        assert!(
+            Walk::new(
+                &Line {
+                    x0: 0,
+                    y0: 600,
+                    x1: 9,
+                    y1: 900
+                },
+                [0, 0],
+                2,
+                0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn splits_a_batch_into_sequences_within_the_scratch() {
+        let mut batch = RasterBatch::default();
+        let square = polygon(&[[0, 0], [1024, 0], [1024, 1024], [0, 1024]]);
+        // A supersampled 256 px job takes 4 MiB of cells and 64 KiB of
+        // coverage: three fit one sequence, the fourth starts another.
+        for _ in 0..4 {
+            batch.push(256, 256, FillRule::NonZero, true, 0, &square, [0, 0]);
+        }
+        assert_eq!(batch.sequences.len(), 2);
+        assert_eq!(batch.sequences[0].jobs, 0..3);
+        assert_eq!(batch.jobs[3].cells, 0);
+        assert_eq!(batch.jobs[2].cells, 2 * 1024 * 1024);
+        assert_eq!(batch.jobs[1].coverage, 64 * 256);
+        assert_eq!(batch.rows.len(), 4 * 256);
+        assert_eq!(batch.sequences[1].rows, 768..1024);
+    }
+
+    #[test]
+    fn rounds_a_path_to_whole_pixels_at_its_scale() {
+        let path = Path::new(&[vec![[1.3, 2.0], [10.0, 2.0], [10.0, 7.9]]], false);
+        let raster = path.raster(2.0);
+        assert_eq!(
+            raster,
+            Raster {
+                x: 2,
+                y: 4,
+                width: 18,
+                height: 12
+            }
+        );
+        let mut lines = Vec::new();
+        path.lines(2.0, [raster.x, raster.y], false, &mut lines);
+        assert_eq!(lines.len(), 3);
+        // 1.3 dp at 2 is 2.6 px, 0.6 px past the corner: 154 units.
+        assert_eq!((lines[0].x0, lines[0].y0), (154, 0));
+        assert_eq!(
+            (lines[1].x1, lines[1].y1),
+            (18 * 256, (15.8f32 * 256.0).round() as i32 - 4 * 256)
+        );
+        let same = Path::new(&[vec![[1.3, 2.0], [10.0, 2.0], [10.0, 7.9]]], false);
+        assert_eq!(path, same);
+        assert_eq!(path.hash(), same.hash());
+        assert_ne!(
+            path,
+            Path::new(&[vec![[1.3, 2.0], [10.0, 2.0], [10.0, 7.9]]], true)
+        );
+    }
+}

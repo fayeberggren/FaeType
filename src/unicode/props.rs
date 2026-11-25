@@ -1,0 +1,169 @@
+//! Character properties: one record per code point, found through a
+//! two-level trie of 256-entry blocks, deduplicated, over records that are
+//! themselves deduplicated (`docs/design.md`, Unicode).
+
+#[rustfmt::skip]
+#[path = "tables/props.rs"]
+mod data;
+
+pub use data::{
+    BidiClass, BracketType, EastAsianWidth, GeneralCategory, GraphemeBreak, IndicConjunctBreak,
+    IndicPositionalCategory, IndicSyllabicCategory, JoiningGroup, JoiningType, LineBreak,
+    Properties, QuickCheck, Script, SentenceBreak, VerticalOrientation, WordBreak,
+};
+
+/// The properties of `c`. O(1).
+pub fn get(c: char) -> &'static Properties {
+    let c = c as u32;
+    let block = data::INDEX[(c >> 8) as usize] as usize;
+    &data::RECORDS[data::BLOCKS[block << 8 | (c & 0xFF) as usize] as usize]
+}
+
+/// Script_Extensions: the scripts `c` is used with, which hold its Script
+/// alone unless `ScriptExtensions.txt` lists more. O(1).
+pub fn script_extensions(c: char) -> &'static [Script] {
+    data::SCRIPT_EXTENSIONS[get(c).script_extensions as usize]
+}
+
+/// The ISO 15924 code of `script`, its short alias in
+/// `PropertyValueAliases.txt`, such as `Latn`. O(1).
+pub fn script_code(script: Script) -> [u8; 4] {
+    data::SCRIPT_CODES[script as usize]
+}
+
+/// Bidi_Mirroring_Glyph: the character that mirrors `c`, if any (UAX #9,
+/// L4). O(1).
+pub fn mirror(c: char) -> Option<char> {
+    match get(c).mirror {
+        0 => None,
+        delta => char::from_u32((c as i32 + delta) as u32),
+    }
+}
+
+/// Bidi_Paired_Bracket: the bracket that pairs with `c` when `c` is an
+/// opening or closing bracket (UAX #9, BD16), which the generator checks is
+/// always its mirror. O(1).
+pub fn paired_bracket(c: char) -> Option<char> {
+    match get(c).bracket_type {
+        BracketType::None => None,
+        BracketType::Open | BracketType::Close => mirror(c),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enumerated_properties_match_the_ucd() {
+        let a = get('A');
+        assert_eq!(a.general_category, GeneralCategory::Lu);
+        assert_eq!(a.script, Script::Latin);
+        assert_eq!(a.bidi_class, BidiClass::L);
+        assert_eq!(a.line_break, LineBreak::AL);
+        assert_eq!(a.word_break, WordBreak::ALetter);
+        assert_eq!(a.sentence_break, SentenceBreak::Upper);
+        assert_eq!(a.east_asian_width, EastAsianWidth::Na);
+        assert!(a.cased && !a.case_ignorable);
+
+        let alef = get('\u{627}');
+        assert_eq!(alef.bidi_class, BidiClass::AL);
+        assert_eq!(alef.joining_type, JoiningType::R);
+        assert_eq!(alef.joining_group, JoiningGroup::Alef);
+        let beh = get('\u{628}');
+        assert_eq!(beh.joining_type, JoiningType::D);
+        assert_eq!(get('\u{64B}').joining_type, JoiningType::T);
+
+        let virama = get('\u{94D}');
+        assert_eq!(virama.canonical_combining_class, 9);
+        assert_eq!(virama.indic_conjunct_break, IndicConjunctBreak::Linker);
+        assert_eq!(
+            virama.indic_syllabic_category,
+            IndicSyllabicCategory::Virama
+        );
+        assert_eq!(
+            virama.indic_positional_category,
+            IndicPositionalCategory::Bottom
+        );
+        assert_eq!(
+            get('\u{915}').indic_conjunct_break,
+            IndicConjunctBreak::Consonant
+        );
+
+        assert_eq!(get('\u{301}').canonical_combining_class, 230);
+        assert_eq!(get('\u{301}').nfc_quick_check, QuickCheck::Maybe);
+        assert_eq!(get('\u{340}').nfc_quick_check, QuickCheck::No);
+        assert_eq!(get('\u{E9}').nfd_quick_check, QuickCheck::No);
+        assert_eq!(get('\u{FB01}').nfkc_quick_check, QuickCheck::No);
+        assert_eq!(get('\u{FB01}').nfc_quick_check, QuickCheck::Yes);
+
+        assert_eq!(
+            get('\u{1F1E6}').grapheme_break,
+            GraphemeBreak::RegionalIndicator
+        );
+        assert_eq!(get('\u{200D}').grapheme_break, GraphemeBreak::ZWJ);
+        assert_eq!(get('\u{1100}').grapheme_break, GraphemeBreak::L);
+        assert_eq!(get('\u{AC00}').grapheme_break, GraphemeBreak::LV);
+        assert_eq!(get('\u{AC01}').grapheme_break, GraphemeBreak::LVT);
+        assert_eq!(get('\u{E01}').line_break, LineBreak::SA);
+        assert_eq!(get('\u{3041}').line_break, LineBreak::CJ);
+        assert_eq!(get('\u{4E00}').east_asian_width, EastAsianWidth::W);
+        assert_eq!(get('\u{4E00}').vertical_orientation, VerticalOrientation::U);
+        assert_eq!(get('a').vertical_orientation, VerticalOrientation::R);
+    }
+
+    #[test]
+    fn defaults_cover_unassigned_code_points() {
+        let unassigned = get('\u{378}');
+        assert_eq!(unassigned.general_category, GeneralCategory::Cn);
+        assert_eq!(unassigned.script, Script::Unknown);
+        assert_eq!(unassigned.line_break, LineBreak::XX);
+        // `@missing` ranges: unassigned Hebrew is R, unassigned CJK is W
+        // and ID, and unassigned currency symbols are ET.
+        assert_eq!(get('\u{5FF}').bidi_class, BidiClass::R);
+        assert_eq!(get('\u{20CF}').bidi_class, BidiClass::ET);
+        assert_eq!(get('\u{3FFFD}').east_asian_width, EastAsianWidth::W);
+        assert_eq!(get('\u{3FFFD}').line_break, LineBreak::ID);
+        assert_eq!(get('\u{10FFFF}').general_category, GeneralCategory::Cn);
+        assert_eq!(get('\u{10FFFD}').general_category, GeneralCategory::Co);
+    }
+
+    #[test]
+    fn binary_properties_match_the_ucd() {
+        assert!(get('\u{200B}').default_ignorable);
+        assert!(get('\u{AD}').default_ignorable);
+        assert!(!get(' ').default_ignorable);
+        let grin = get('\u{1F600}');
+        assert!(grin.emoji && grin.emoji_presentation && grin.extended_pictographic);
+        assert!(get('\u{1F3FB}').emoji_modifier);
+        assert!(get('\u{1F44D}').emoji_modifier_base);
+        assert!(get('#').emoji_component && get('#').emoji && !get('#').emoji_presentation);
+        assert!(get('\u{A9}').extended_pictographic && !get('\u{A9}').emoji_presentation);
+        assert!(get('i').soft_dotted && !get('I').soft_dotted);
+        assert!(get('\u{301}').case_ignorable && !get('\u{301}').cased);
+    }
+
+    #[test]
+    fn scripts_mirrors_and_brackets() {
+        assert_eq!(script_extensions('a'), &[Script::Latin]);
+        let tatweel = script_extensions('\u{640}');
+        assert!(tatweel.contains(&Script::Arabic) && tatweel.contains(&Script::Syriac));
+        assert_eq!(get('\u{640}').script, Script::Common);
+        assert_eq!(get('\u{300}').script, Script::Inherited);
+        assert_eq!(&script_code(Script::Latin), b"Latn");
+        assert_eq!(&script_code(Script::Inherited), b"Zinh");
+        assert_eq!(&script_code(Script::Hangul), b"Hang");
+
+        assert_eq!(mirror('('), Some(')'));
+        assert_eq!(mirror(')'), Some('('));
+        assert_eq!(mirror('\u{2215}'), Some('\u{29F5}'));
+        assert_eq!(mirror('a'), None);
+        assert_eq!(mirror('\u{2211}'), None);
+        assert_eq!(paired_bracket('['), Some(']'));
+        assert_eq!(get('[').bracket_type, BracketType::Open);
+        assert_eq!(get(']').bracket_type, BracketType::Close);
+        assert_eq!(paired_bracket('\u{2329}'), Some('\u{232A}'));
+        assert_eq!(paired_bracket('<'), None);
+        assert_eq!(mirror('<'), Some('>'));
+    }
+}

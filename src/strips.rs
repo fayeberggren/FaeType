@@ -1,0 +1,413 @@
+//! Sparse strips, the path renderer's form for paths larger than the atlas
+//! takes or whose geometry changes every frame (`docs/design.md`,
+//! Sparse strips).
+//!
+//! The lines of a path's raster are binned into the 16 × 16 pixel tiles
+//! each touches, horizontal lines too, since they part windings inside a
+//! tile though they add no cover; each line's hits in one tile row are a
+//! run of columns, and the runs are sorted by row and column with a radix
+//! sort. Touching runs of a tile row merge into a strip of edge tiles,
+//! which the executors fill as one job whose prefix sums start from the
+//! winding of the gap before it. A gap is touched by no line, so its
+//! winding is the same in all its pixel rows: the covers of the strips
+//! left of it, summed over the tile row's height, divided by that height.
+//! A gap the fill rule fills is a span, drawn solid.
+
+use std::ops::Range;
+
+use super::raster::{FillRule, Line, SUPERSAMPLE, UNIT};
+
+/// A tile's side in pixels.
+pub const TILE: u32 = 16;
+
+/// The frame's strip page: one R8 page of 2048 × 2048 pixels, 128 × 128
+/// tiles.
+pub const STRIP_PAGE: u32 = 2048;
+pub const PAGE_TILES: u32 = (STRIP_PAGE / TILE) * (STRIP_PAGE / TILE);
+
+/// A run of consecutive edge tiles in one tile row: its first tile
+/// column, its tiles, the winding left of it, and its lines' range in
+/// [`Tiling::lines`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Strip {
+    pub row: u32,
+    pub column: u32,
+    pub tiles: u32,
+    pub winding: i32,
+    pub lines: Range<u32>,
+}
+
+/// A gap between two strips that the fill rule fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub row: u32,
+    pub column: u32,
+    pub tiles: u32,
+}
+
+/// A line's hit on one tile row: the columns it touches there, the cover
+/// it adds over the row, signed, in raster units, and the line.
+#[derive(Clone, Copy, Debug)]
+struct Hit {
+    row: u32,
+    first: u32,
+    last: u32,
+    cover: i32,
+    line: u32,
+}
+
+impl Hit {
+    fn key(&self) -> u32 {
+        self.row << 16 | self.first
+    }
+}
+
+/// A path's strips and spans. It keeps its allocations across paths.
+#[derive(Debug, Default)]
+pub struct Tiling {
+    pub strips: Vec<Strip>,
+    pub spans: Vec<Span>,
+    /// Each strip's lines in turn.
+    pub lines: Vec<Line>,
+    hits: Vec<Hit>,
+    sorted: Vec<Hit>,
+}
+
+/// ⌊`n` / `d`⌋ for `d` > 0, in `i64`.
+fn floor(n: i64, d: i64) -> i64 {
+    n.div_euclid(d)
+}
+
+impl Tiling {
+    /// Tiles `lines`, in raster units relative to the corner of a `width`
+    /// × `height` pixel raster, four times as large when `supersample`,
+    /// into strips and the spans `rule` fills. O(l + h + s) for l lines, h
+    /// tile rows they cross, and s strips and spans.
+    pub fn build(
+        &mut self,
+        lines: &[Line],
+        width: u32,
+        height: u32,
+        supersample: bool,
+        rule: FillRule,
+    ) {
+        self.strips.clear();
+        self.spans.clear();
+        self.lines.clear();
+        self.hits.clear();
+        let factor = if supersample { SUPERSAMPLE } else { 1 };
+        let side = i64::from(TILE * factor) * i64::from(UNIT);
+        let columns = width.div_ceil(TILE);
+        let rows = height.div_ceil(TILE);
+        if columns == 0 || rows == 0 {
+            return;
+        }
+        let column = |x: i64| floor(x, side).clamp(0, i64::from(columns) - 1) as u32;
+        for (index, line) in lines.iter().enumerate() {
+            let (x0, y0, x1, y1) = (
+                i64::from(line.x0),
+                i64::from(line.y0),
+                i64::from(line.x1),
+                i64::from(line.y1),
+            );
+            if y0 == y1 {
+                let row = floor(y0, side);
+                if (0..i64::from(rows)).contains(&row) {
+                    self.hits.push(Hit {
+                        row: row as u32,
+                        first: column(x0.min(x1)),
+                        last: column(x0.max(x1)),
+                        cover: 0,
+                        line: index as u32,
+                    });
+                }
+                continue;
+            }
+            let (dir, xa, ya, xb, yb) = if y1 > y0 {
+                (1, x0, y0, x1, y1)
+            } else {
+                (-1, x1, y1, x0, y0)
+            };
+            // x at `y` on the line, rounded down to a whole unit, which
+            // finds the same tile as the exact value.
+            let x_at = |y: i64| xa + floor((y - ya) * (xb - xa), yb - ya);
+            let first = floor(ya, side).max(0);
+            let last = (floor(yb - 1, side) + 1).min(i64::from(rows));
+            for row in first..last {
+                let top = (row * side).max(ya);
+                let bottom = ((row + 1) * side).min(yb);
+                let (a, b) = (x_at(top), x_at(bottom));
+                self.hits.push(Hit {
+                    row: row as u32,
+                    first: column(a.min(b)),
+                    last: column(a.max(b)),
+                    cover: (dir * (bottom - top)) as i32,
+                    line: index as u32,
+                });
+            }
+        }
+        radix_sort(&mut self.hits, &mut self.sorted);
+        // Merge touching runs into strips, and fill the gaps between them.
+        let mut start = 0;
+        let mut cover = 0i64;
+        while start < self.hits.len() {
+            let row = self.hits[start].row;
+            if start == 0 || self.hits[start - 1].row != row {
+                cover = 0;
+            }
+            let mut end = start;
+            let mut last = self.hits[start].last;
+            let mut added = 0i64;
+            while end < self.hits.len()
+                && self.hits[end].row == row
+                && self.hits[end].first <= last + 1
+            {
+                last = last.max(self.hits[end].last);
+                added += i64::from(self.hits[end].cover);
+                end += 1;
+            }
+            let first = self.hits[start].first;
+            let winding = (cover / side) as i32;
+            let before = self.strips.last().filter(|previous| previous.row == row);
+            if let Some(previous) = before.filter(|_| filled(winding, rule)) {
+                let column = previous.column + previous.tiles;
+                self.spans.push(Span {
+                    row,
+                    column,
+                    tiles: first - column,
+                });
+            }
+            let lines_start = self.lines.len() as u32;
+            self.lines.extend(
+                self.hits[start..end]
+                    .iter()
+                    .map(|hit| lines[hit.line as usize]),
+            );
+            self.strips.push(Strip {
+                row,
+                column: first,
+                tiles: last - first + 1,
+                winding,
+                lines: lines_start..self.lines.len() as u32,
+            });
+            cover += added;
+            start = end;
+        }
+    }
+}
+
+/// Whether winding `winding` is filled under `rule`.
+fn filled(winding: i32, rule: FillRule) -> bool {
+    match rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => winding % 2 != 0,
+    }
+}
+
+/// Sorts `hits` by row, then first column, in four 8-bit passes of a
+/// least-significant-digit radix sort through `scratch`. O(n) for n hits.
+fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>) {
+    for pass in 0..4 {
+        let shift = pass * 8;
+        let mut counts = [0usize; 257];
+        for hit in hits.iter() {
+            counts[((hit.key() >> shift) & 0xff) as usize + 1] += 1;
+        }
+        for digit in 0..256 {
+            counts[digit + 1] += counts[digit];
+        }
+        scratch.clear();
+        scratch.resize(
+            hits.len(),
+            Hit {
+                row: 0,
+                first: 0,
+                last: 0,
+                cover: 0,
+                line: 0,
+            },
+        );
+        for hit in hits.iter() {
+            let digit = ((hit.key() >> shift) & 0xff) as usize;
+            scratch[counts[digit]] = *hit;
+            counts[digit] += 1;
+        }
+        std::mem::swap(hits, scratch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raster::tests::{bowl, circle, polygon};
+    use crate::raster::{CpuRasterizer, RasterBatch, rasterize};
+
+    /// The coverage of `lines` drawn as strips and spans, assembled into a
+    /// `width` × `height` image: each strip as its own job from its gap's
+    /// winding, each span solid. O(c + p) for c cells crossed and p raster
+    /// pixels.
+    fn assembled(
+        lines: &[Line],
+        width: u32,
+        height: u32,
+        supersample: bool,
+        rule: FillRule,
+    ) -> Vec<u8> {
+        let mut tiling = Tiling::default();
+        tiling.build(lines, width, height, supersample, rule);
+        let factor = if supersample { SUPERSAMPLE as i32 } else { 1 };
+        let side = TILE as i32 * factor * UNIT;
+        let mut image = vec![0u8; width as usize * height as usize];
+        let mut batch = RasterBatch::default();
+        let mut cpu = CpuRasterizer::default();
+        for strip in &tiling.strips {
+            batch.clear();
+            let lines = &tiling.lines[strip.lines.start as usize..strip.lines.end as usize];
+            let origin = [strip.column as i32 * side, strip.row as i32 * side];
+            let job = batch.push(
+                strip.tiles * TILE,
+                TILE,
+                rule,
+                supersample,
+                strip.winding,
+                lines,
+                origin,
+            );
+            let stride = (strip.tiles * TILE) as usize;
+            let mut out = vec![0u8; stride * TILE as usize];
+            cpu.job(&batch, job, &mut out, stride);
+            for y in 0..TILE {
+                for x in 0..strip.tiles * TILE {
+                    let (px, py) = (strip.column * TILE + x, strip.row * TILE + y);
+                    if px < width && py < height {
+                        image[(py * width + px) as usize] =
+                            out[(y * strip.tiles * TILE + x) as usize];
+                    }
+                }
+            }
+        }
+        for span in &tiling.spans {
+            for y in span.row * TILE..((span.row + 1) * TILE).min(height) {
+                for x in span.column * TILE..(span.column + span.tiles) * TILE {
+                    image[(y * width + x) as usize] = 255;
+                }
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn matches_the_atlas_path_bit_for_bit() {
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            // A ring and a bowl with filled interiors between edge tiles.
+            let ring = [
+                circle(300.3, 290.0, 280.0, 360, true, 1),
+                circle(300.3, 290.0, 200.5, 300, false, 1),
+            ]
+            .concat();
+            assert_eq!(
+                assembled(&ring, 600, 580, false, rule),
+                rasterize(600, 580, rule, false, &ring)
+            );
+            let bowl = bowl(260.0, 20.0, 150.0, 250.7, 120, 1);
+            assert_eq!(
+                assembled(&bowl, 520, 280, false, rule),
+                rasterize(520, 280, rule, false, &bowl)
+            );
+            // Overlapping circles, supersampled.
+            let pair = [
+                circle(130.0, 150.0, 120.0, 200, true, 4),
+                circle(250.0, 150.4, 120.0, 200, true, 4),
+            ]
+            .concat();
+            assert_eq!(
+                assembled(&pair, 380, 300, true, rule),
+                rasterize(380, 300, rule, true, &pair)
+            );
+        }
+    }
+
+    #[test]
+    fn fills_the_gaps_inside_a_ring_and_leaves_its_hole() {
+        // Squares of 200 and 100 px, the inner running the other way,
+        // their edges on tile boundaries.
+        let outer = polygon(&[
+            [0, 0],
+            [200 * 256, 0],
+            [200 * 256, 200 * 256],
+            [0, 200 * 256],
+        ]);
+        let inner = polygon(&[
+            [48 * 256, 48 * 256],
+            [48 * 256, 160 * 256],
+            [160 * 256, 160 * 256],
+            [160 * 256, 48 * 256],
+        ]);
+        let mut tiling = Tiling::default();
+        tiling.build(&[outer, inner].concat(), 200, 200, false, FillRule::NonZero);
+        // Tile row 5, through the hole: edge tiles at columns 0, 3, 10, and
+        // 12, the last clamped to the raster's 13 columns.
+        let strips: Vec<(u32, u32, i32)> = tiling
+            .strips
+            .iter()
+            .filter(|strip| strip.row == 5)
+            .map(|strip| (strip.column, strip.tiles, strip.winding))
+            .collect();
+        assert_eq!(strips, [(0, 1, 0), (3, 1, -1), (10, 1, 0), (12, 1, -1)]);
+        let spans: Vec<(u32, u32)> = tiling
+            .spans
+            .iter()
+            .filter(|span| span.row == 5)
+            .map(|span| (span.column, span.tiles))
+            .collect();
+        assert_eq!(spans, [(1, 2), (11, 1)]);
+        // Tile row 0 holds the top edge along its whole width: one strip.
+        assert_eq!(
+            tiling.strips.iter().filter(|strip| strip.row == 0).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn bins_a_line_into_the_tiles_it_touches() {
+        // From (5, 3) px to (40, 37) px: tile rows 0 to 2, each a run.
+        let line = Line {
+            x0: 5 * 256,
+            y0: 3 * 256,
+            x1: 40 * 256,
+            y1: 37 * 256,
+        };
+        let back = Line {
+            x0: line.x1,
+            y0: line.y1,
+            x1: line.x0,
+            y1: line.y0,
+        };
+        let mut tiling = Tiling::default();
+        tiling.build(&[line, back], 48, 48, false, FillRule::NonZero);
+        let runs: Vec<(u32, u32, u32)> = tiling
+            .strips
+            .iter()
+            .map(|strip| (strip.row, strip.column, strip.tiles))
+            .collect();
+        // x is 18.4 px at y 16 and 34.9 px at y 32.
+        assert_eq!(runs, [(0, 0, 2), (1, 1, 2), (2, 2, 1)]);
+        assert!(tiling.strips.iter().all(|strip| strip.winding == 0));
+        assert!(tiling.spans.is_empty());
+    }
+
+    #[test]
+    fn sorts_hits_by_row_then_column() {
+        let hit = |row, first| Hit {
+            row,
+            first,
+            last: first,
+            cover: 0,
+            line: 0,
+        };
+        let mut hits = vec![hit(3, 300), hit(0, 7), hit(3, 2), hit(1, 0x1ff), hit(0, 1)];
+        radix_sort(&mut hits, &mut Vec::new());
+        let keys: Vec<(u32, u32)> = hits.iter().map(|hit| (hit.row, hit.first)).collect();
+        assert_eq!(keys, [(0, 1), (0, 7), (1, 0x1ff), (3, 2), (3, 300)]);
+    }
+}

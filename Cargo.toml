@@ -1,0 +1,44 @@
+[package]
+name = "faetype"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "A Rust font rendering library that draws glyphs as vector paths and never runs font code"
+
+[workspace]
+members = ["tools/ucd-gen"]
+
+[[test]]
+name = "unicode"
+harness = false
+
+[[test]]
+name = "compression"
+harness = false
+
+[[test]]
+name = "images"
+harness = false
+
+[[test]]
+name = "codec_fuzz"
+harness = false
+
+[[test]]
+name = "outlines"
+harness = false
+
+[[test]]
+name = "font_fuzz"
+harness = false
+
+[[test]]
+name = "shaping"
+harness = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

@@ -1,0 +1,809 @@
+# Glyph: fonts, shaping, SVG, and icons
+
+[Design index](../../DESIGN.md) · [Text](text.md) · [Rendering](rendering.md) · [Codecs](codecs.md)
+
+`src/` parses fonts, shapes and lays out text, rasterizes coverage,
+strokes paths, draws color glyphs, and renders SVG. Glyphs are vector
+graphics: their outlines go through the same path renderer as SVG paths and
+strokes, and are cached as coverage. No font code runs: glyph reads outlines,
+layout tables, and hint data, never TrueType bytecode. This design follows
+Fæheimr's `faeheimr-glyph`, `faeheimr-unicode`, and `faeheimr-icons`
+specifications, adapted to one application on Linux, Windows, and macOS.
+
+| Module | Owns | Cost |
+|---|---|---|
+| `discovery` | System font directories, Fontconfig configuration subset on Linux, face index cache | O(changed files) per rescan |
+| `container` | sfnt, TTC/OTC, WOFF, WOFF2 | O(output bytes) |
+| `tables` | Zero-copy, bounds-checked readers over font bytes | O(1) per field read |
+| `outline` | `glyf` with composites, CFF, CFF2; variations | O(points) per glyph |
+| `fit` | CFF/CFF2 stem hints and outline-analysis grid fitting | O(points log points) per glyph |
+| `shape` | OpenType Layout engine with script shapers | O(characters × applied lookups) |
+| `layout` | Itemize, fall back, shape, break, reorder, align, hit-test | Below |
+| `raster` | One path renderer for glyphs, SVG, and strokes: integer area-coverage accumulation | O(segment crossings + pixels) |
+| `atlas` | Entry keys, shelf packing, and page eviction, whose GPU pages `src/render/` owns | O(shelves in class) per entry |
+| `strips` | Binning of large paths into sparse strips, their gap windings, and spans | O(segments + tile hits) |
+| `stroke` | Centre-line paths to fill outlines | O(flattened segments + join and cap segments) |
+| `color` | COLRv0/v1, SVG-in-OpenType, CBDT/CBLC, sbix, EBDT/EBLC | Below |
+| `svg` | Parser, style resolution, renderer on the raster pipeline | O(elements + rasterized area) |
+
+`src/unicode/` supplies character properties and algorithms, `src/compress/`
+and `src/image/` decode compressed tables and embedded bitmaps
+([codecs](codecs.md)), and `src/xml/` reads SVG.
+
+Conformance: OpenType 1.9 and the Microsoft script-development
+specifications govern font data and shaping, and the expected outputs of the
+shaping test data in [Tests](#tests) override both for the cases they list.
+UAX #9, #14, #29, and UTS #51 with their conformance files govern layout.
+
+## Not adopted from Fæheimr
+
+| Fæheimr part | Reason |
+|---|---|
+| Shared coverage cache between processes | Serves Fæheimr's resident session processes; a template app is one process |
+| OpenType `MATH` table | Its only consumer is Fæheimr's Markdown math layout |
+| CPU executor's SIMD kernels | Fæheimr's software renderer runs on the CPU executor; the template rasterizes coverage through Vulkan or Metal and runs the scalar CPU executor for color pictures in the paint pipeline and as the test reference |
+| WGSL shader compiler | The template writes its compute kernels with its own [shader builder](rendering.md#shader-authoring) |
+| No `morx` | The template runs on macOS, whose emoji face shapes sequences only through `morx`; Fæheimr runs on Linux, whose emoji faces use `GSUB` |
+
+Where the template corrects Fæheimr's plan (at `efae81b0`) against HarfBuzz or
+a specification, it differs on purpose:
+
+| Part | Template | Fæheimr | Reason |
+|---|---|---|---|
+| Shaping operation limit | max(4096 × input length, 65,536), with buffer and context caps | 64 × glyph count + 10,000 | HarfBuzz's `hb-limits.hh`; the tighter cap cuts heavy contextual fonts short |
+| N'Ko, Mongolian, Manichaean, Psalter Pahlavi, Adlam, Hanifi Rohingya, and Sogdian | Universal Shaping Engine with Arabic joining masks | Arabic shaper | HarfBuzz's `hb-ot-shaper.hh`, `hb-ot-shaper-use.cc`, and `hb-ot-shaper-arabic-joining-list.hh` |
+| Chorasmian, Mandaic, Old Uyghur, and Phags-pa | Universal Shaping Engine with Arabic joining masks | Universal Shaping Engine with its position-based forms | The same |
+| WOFF2 output bound | From the table directory; `totalSfntSize` a reference only | Checked against `totalSfntSize` | W3C WOFF2 forbids rejecting a correctly decoded font on it |
+| `cmap` order | 3/0 Symbol first | Not listed | HarfBuzz's subtable order |
+| Edge (ghost) stem hints | Kept | Dropped with other negative widths | Adobe TN 5177 encodes them with widths −20 and −21 |
+| Vertical subpixel phases | For fractional vertical positions | For transformed text | Transforms sample an axis-aligned raster ([rasterization](#rasterization)) |
+| `feGaussianBlur` below σ 2 | Recursive (IIR) filters | Box passes | resvg's reference images |
+| Per-picture image memory | 64 MiB of live layers and decoded images | 2²⁶ decoded pixels | Half the shared 128 MiB texture budget |
+| SVG `style` properties | Adds `clip-path`, `mask`, `filter`, `flood-*`, and `color-interpolation-filters` | Fewer | Inkscape writes filters and masks in `style` |
+
+## Capability order
+
+| Level | Adds |
+|---|---|
+| 1. Simple scripts and emoji | Containers, tables, outlines and variations, discovery; the per-face zone and edge analysis that [weight synthesis](text.md#weights) needs, with snapping left to level 3; the OpenType Layout engine with the default and Hangul shapers (Latin, Greek, Cyrillic, CJK, Korean); UAX #14 line breaking; rasterization, the stroker, and the atlas; color emoji from COLRv1, COLRv0, CBDT/CBLC, and sbix; SVG for icons and images |
+| 2. Right-to-left | Arabic-family and Hebrew shapers, bidi itemization and reordering, mirrored caret and hit-testing |
+| 3. Complex scripts and fine rendering | Indic, Khmer, Myanmar, Universal Shaping Engine, and Thai/Lao shapers; [grid fitting](#grid-fitting); SVG-in-OpenType and EBDT/EBLC |
+
+sbix and `morx` are level 1 here, unlike Fæheimr, because Apple Color Emoji on
+macOS is an sbix font whose sequences come from `morx`.
+
+## Tables
+
+`Font<'a>` borrows the font bytes and resolves the table directory once
+(binary search by tag). Each table type is a view whose accessors check
+offsets against the table length and return `Result`. A malformed font yields
+an error at its first bad read, never undefined behaviour; parsing contains no
+`unsafe`.
+
+| Group | Tables |
+|---|---|
+| Required and metrics | `head`, `hhea`, `hmtx`, `maxp`, `name`, `OS/2`, `post`, `vhea`, `vmtx`, `VORG`, `gasp` |
+| Character mapping | `cmap` formats 0, 4, 6, 10, 12, 13, 14 (variation selectors); the best subtable chosen once per face in HarfBuzz's order (3/0 Symbol, which Wingdings-style faces use, then 3/10, 0/6, 0/4, 3/1, 0/3–0/0, and last 1/0 MacRoman, then any other 1/*); a 3/0 subtable maps a code point directly and otherwise, for U+0000–U+00FF only, through U+F000 plus the code point, HarfBuzz's symbol remap, so ASCII text reaches symbol faces; 1/0 is looked up through a Unicode-to-MacRoman translation and other 1/* subtables for ASCII only, as HarfBuzz's `hb-ot-cmap-table.hh` does; 0/5 holds only the format 14 variation sequences |
+| Outlines | `loca`, `glyf`, `CFF ` (Type 2 charstrings, local and global subrs, FDArray/FDSelect, CID-keyed), `CFF2` (`blend`, `vsindex`, item variation store) |
+| Variations | `fvar`, `avar` (versions 1 and 2), `gvar` (shared tuples, private point numbers, IUP inference), `HVAR`, `VVAR`, `MVAR`, `STAT`, item variation stores with delta-set index maps |
+| Layout | `GDEF` (classes, mark sets, ligature carets, variation store), `GSUB`, `GPOS`, `BASE`, `kern` (formats 0 and 2, Apple and Microsoft headers); `JSTF` ignored |
+| Color and bitmaps | `COLR` v0 and v1 (paint graph, clip boxes, variable paints), `CPAL`, `SVG `, `CBDT`/`CBLC`, `sbix`, `EBDT`/`EBLC` |
+
+`morx`, Apple's glyph metamorphosis table, is read for faces without `GSUB`:
+its rearrangement, contextual, ligature, noncontextual, and insertion
+subtables run in order, each state machine bounded by the same operation cap
+as `GSUB`. A chain's default flags, with its language-tag features that the
+run's language matches in `ltag`, select the subtables that run; OpenType
+feature tags do not map to AAT feature settings, so user features leave
+`morx` faces alone. Apple Color Emoji, macOS's only emoji face, forms its ZWJ,
+skin-tone, and flag sequences through it. A face shaped through `morx` skips
+the script shaper of [shaping](#shaping) step 3, as HarfBuzz replaces any
+complex shaper for such faces, since `morx` does its own reordering. HarfBuzz
+prefers `morx` when a face has both tables; glyph prefers `GSUB`, which it
+also positions, a deliberate divergence. `kerx` and `trak` are not read, so
+AAT-only faces get default positioning.
+TrueType instruction tables (`fpgm`, `prep`, `cvt `, `cvar`) and glyph
+instructions are never read or run.
+
+| Value | Validation |
+|---|---|
+| Counts and offsets | Checked against the table length and the limits stated per table; a count that cannot fit its table rejects that table |
+| `unitsPerEm` | Outside 16–16384 rejects the face |
+| Coordinates, metrics, deltas | After variations, clamped to ±16 × `unitsPerEm` |
+| Stem hints | Positions and widths clamped to the glyph's bounding box; a negative width other than the −20 and −21 of edge (ghost) hints (Adobe TN 5177), or more than 96 stems per glyph, drops the glyph's hints |
+
+## Containers
+
+| Format | Design |
+|---|---|
+| sfnt, TTC/OTC | Table directories, checksums ignored; a collection index selects the face |
+| WOFF | Per-table zlib decompression into a reconstructed sfnt |
+| WOFF2 | Brotli stream, table directory with known-tag codes, `glyf`/`loca` transform reconstruction (triplet-encoded points, bounding boxes, composite streams, overlap flags), `hmtx` transform; collections; the output bounded before allocation from the table directory, each untransformed table's `origLength`, and for `glyf` and `loca` a bound from `numGlyphs` and the transformed streams' sizes, capped by the limit; `totalSfntSize` is only a reference, as W3C WOFF2 requires, so a mismatch never rejects a correctly decoded font |
+
+## Outlines and variations
+
+- `glyf`: simple glyphs decoded from the flag, x, and y streams; composites
+  resolved recursively with depth ≤ 16, ≤ 256 components per composite, and
+  per top-level glyph at most 16,384 glyphs visited and 200,000 points, as
+  HarfBuzz caps them (`HB_MAX_GRAPH_EDGE_COUNT`, `HB_GLYF_MAX_POINTS`), a
+  component that names a glyph already on its path skipped, as HarfBuzz's
+  decycler skips it, offsets and 2 × 2 transforms applied, offsets scaled only under `SCALED_COMPONENT_OFFSET`
+  (Microsoft's default leaves them unscaled), point-matched components
+  (`ARGS_ARE_XY_VALUES` clear) placed so the component's point lands on the
+  parent's, `gvar` deltas applied to component offsets, `USE_MY_METRICS`
+  honoured, phantom points kept for variations, and the outline moved so its
+  left phantom point lies at x = 0, as HarfBuzz draws it; instructions
+  skipped by their length field.
+- CFF/CFF2: a charstring interpreter with operand stack ≤ 513 (CFF2), subr
+  nesting ≤ 10, at most 200,000 operators and operands per glyph counted
+  across its subroutine calls (HarfBuzz's `HB_CFF_MAX_OPS`), stem hints (`hstem`,
+  `vstem`, `hintmask`, `cntrmask`) collected for [grid fitting](#grid-fitting), `seac` accent composition, and
+  `blend` evaluated against the instance's region scalars.
+- Variation instance: user coordinates to normalized coordinates in F2Dot14:
+  `fvar` defaults, then `avar`'s segment maps, then for `avar` version 2 the
+  deltas of its item variation store and a clamp to [−1, 1], in the order of
+  the avar2 specification (`boring-expansion-spec/avar2.md`), which OpenType
+  1.9.1 does not include yet; region scalars computed once per instance and cached; `gvar` deltas
+  applied with IUP for untouched points, O(points × tuples).
+- Outlines are emitted as `move`, `line`, `quad`, `cubic`, and `close`
+  commands into a caller-provided buffer, in font units or under a 2 × 3
+  transform.
+
+## Grid fitting
+
+Grid fitting moves outline points so stems and alignment zones land on the
+pixel grid, using data only.
+
+| Condition | Mode |
+|---|---|
+| Device scale ≥ 1.5, or size ≥ 24 ppem | None; horizontal subpixel positioning |
+| Lower density, size < 24 ppem | Light (vertical only); horizontal subpixel positioning kept |
+| Fontconfig `hintstyle`, or GNOME's `font-hinting` from the portal's `org.gnome.desktop.interface` namespace, which takes precedence when that namespace's `font-rendering` is `manual`; under its default `automatic`, GNOME leaves the choice to the toolkit and the rows above apply (Linux) | Replaces the size rule below device scale 1.5: `none` selects none; `slight`, `medium`, and `full` select light. At scale 1.5 and above no fitting applies whatever these say, since Fontconfig's stock `10-hinting-slight.conf` sets `hintslight` everywhere and would otherwise make the scale rule unreachable; Fæheimr lets `hintstyle` override both rows |
+
+Light mode snaps along the vertical axis only, from one of two sources:
+
+| Source | Use |
+|---|---|
+| CFF/CFF2 stem hints | The charstring's horizontal stems, with `hintmask` selecting the active set per segment, and the Private DICT's `BlueValues`, `OtherBlues`, `BlueScale`, `BlueShift`, and `BlueFuzz` (clamped to the specification's ranges) as alignment zones |
+| Outline analysis | `glyf` faces, and CFF glyphs without usable hints: for Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, CJK, and other blue-zone scripts, per-face analysis measures standard stem widths and blue zones (baseline, x-height, cap height, ascender, descender) from reference characters; per glyph, segments and edges are detected on the outline and linked into stems. The reference characters, segment and edge thresholds, and stem-width snapping are those of FreeType's autofitter (`src/autofit/afblue.dat`, `aflatin.c`, and `afcjk.c` for CJK, which FreeType fits with its CJK writing system), so a face fits as FreeType's light autohinting fits it |
+
+Edges snap to blue zones and the pixel grid; strong points move with edges,
+and weak points are interpolated. O(points log points) per glyph, cached per
+face instance and size.
+
+## Shaping
+
+1. **Normalize.** Decompose, reorder marks by canonical combining class, and
+   recompose only where the font lacks the decomposed glyphs or has the
+   composed one; Indic clusters are never recomposed. O(n).
+2. **Map** code points to glyphs through `cmap`, with format 14 for variation
+   selectors; at an odd bidi level a character with a `Bidi_Mirroring_Glyph`
+   maps to its mirror when the font has it, and every other character of the
+   run gets the `rtlm` feature, including mirrored characters with no mirror
+   code point such as ∑, as HarfBuzz does. Default-ignorables keep their own glyph, or the space glyph, and
+   are marked. A skippable joiner matches when it is the glyph a lookup
+   expects and is skipped otherwise, as HarfBuzz's matcher does
+   (`SKIP_MAYBE`): in `GSUB` ZWJ is skippable while matching and ZWNJ only in
+   backtrack and lookahead, so ZWNJ still blocks a ligature, and in `GPOS`
+   both are; CGJ, the Mongolian free variation selectors (U+180B–U+180D,
+   U+180F), and tags are skipped only in `GPOS`. HarfBuzz's manual-joiner
+   flags turn skipping off: the Indic and Khmer shapers for ZWJ and ZWNJ on
+   their own feature lists, not `locl`, `ccmp`, or the common features,
+   Myanmar for ZWJ on its own, and USE for ZWJ on
+   `akhn`, `rphf`, `pref`, and its basic and other features.
+   After `GSUB` they become zero-width hidden glyphs, so emoji ZWJ ligatures,
+   which name the ZWJ glyph as a component, still form.
+3. **Select the script shaper** by HarfBuzz's rules (`hb-ot-shaper.hh`): the
+   Arabic shaper serves Arabic and Syriac in horizontal text when the font's
+   `GSUB` script is other than `DFLT` or the script is Arabic; Indic scripts
+   whose font uses `DFLT` or `latn` take the default shaper and `xxx3` tags
+   USE; Myanmar with `DFLT`, `latn`, or the old `mymr` takes the default
+   shaper; and USE scripts whose font uses `DFLT` or `latn` take the default
+   shaper too:
+
+   | Shaper | Scripts |
+   |---|---|
+   | Default | Latin, Greek, Cyrillic, Armenian, Georgian, CJK, and every script without complex shaping |
+   | Arabic | Arabic and Syriac: joining states from `ArabicShaping.txt`, `isol`/`init`/`medi`/`fina`, mark reordering (MCM), stretching for the Syriac Abbreviation Mark |
+   | Hebrew | Composition fallbacks for presentation forms |
+   | Indic | Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam: syllable state machine, base consonant search, reph, pre-base matra reordering, halant forms, the `nukt`…`psts` feature stages for `dev2`-style and legacy `deva`-style tags |
+   | Khmer, Myanmar | Their syllable machines and reordering |
+   | Universal Shaping Engine | Balinese, Javanese, Tibetan, Sinhala, Tai Tham, Batak, the joining scripts Adlam, Chorasmian, Hanifi Rohingya, Mandaic, Manichaean, Mongolian, N'Ko, Old Uyghur, Phags-pa, Psalter Pahlavi, and Sogdian, whose `isol`/`init`/`medi`/`fina` masks come from `ArabicShaping.txt` joining states as in the Arabic shaper, in place of USE's position-based forms, as HarfBuzz's USE shaper sets them, and every other USE script: USE categories from Unicode data with Microsoft's `IndicSyllabicCategory-Additional.txt` and `IndicPositionalCategory-Additional.txt` overrides, cluster validation with dotted-circle insertion from `IndicShapingInvalidCluster.txt` |
+   | Thai, Lao | `sara am` decomposition, mark ordering |
+   | Hangul | Jamo composition and decomposition by font coverage |
+
+4. **Apply features** in the shaper's stages: `GSUB` lookups (single,
+   multiple, alternate, ligature, contextual, chained contextual, extension,
+   reverse chained single) with lookup flags (ignore marks, bases, or
+   ligatures; mark filtering sets; mark attachment classes), then `GPOS`
+   lookups (single, pair with class kerning, cursive, mark-to-base,
+   mark-to-ligature, mark-to-mark, contextual, chained, extension) with device
+   and variation deltas. User features (`kern`, `liga`, `dlig`, `smcp`,
+   `tnum`, `ss01`…, with ranges) merge with the shaper's defaults. Features
+   come from the language system that the run's BCP 47 language and script
+   tags map to, through HarfBuzz's `hb-ot-tag` tables, and from `GSUB` and
+   `GPOS` 1.1 `FeatureVariations` for the instance's coordinates, with `rvrn`
+   applied first. Cursive attachment honours the `RIGHT_TO_LEFT` lookup flag,
+   and attachment chains resolve after the last lookup, so marks follow the
+   bases they hang on. An anchor's contour point (format 2) is not read,
+   since no outline is hinted, so its coordinates apply. Mark advances are zeroed before or after `GPOS` as
+   each shaper sets it, HarfBuzz's zero-width-marks modes. A font without
+   `GDEF` gets glyph classes from Unicode general categories.
+5. **Fall back:** the `kern` table when `GPOS` lacks kerning; mark
+   positioning from glyph bounds and combining classes when the face has no
+   `GPOS` and the shaper allows it, as HarfBuzz's default, Arabic, Hebrew, and
+   Hangul shapers do, not the Indic, Khmer, Myanmar, USE, or Thai shapers, nor
+   the plain shaper a `morx` face gets for complex scripts;
+   space and width fallbacks for missing space glyphs.
+
+Lookups carry coverage digests (a 3 × 64-bit set of glyph-ID hash bits) that
+skip lookups that cannot match a glyph in O(1). Untrusted fonts are bounded
+as HarfBuzz bounds them (`hb-limits.hh`): nested contextual lookups stop at 64
+levels; input sequences and ligature components longer than 64 glyphs do not
+match, and syllables longer than 64 glyphs are cut (`HB_MAX_SYLLABLE_LENGTH`);
+a run's glyph buffer grows to at most 256 × its input length, and never less
+than 65,536 glyphs; and a run stops after 4096 × its input length operations,
+and never less than 65,536, charged wherever HarfBuzz decrements `max_ops`
+at `6aa278829ef3`: per nested lookup, per glyph a lookup shifts or moves, per
+glyph the matcher skips and per lookup record it skips, `len / 16` per lookup
+pass, per ligature component walked and per mark whose ligature ID a
+ligature rewrites, per rule `would_apply` tests, per mark for the attachment
+chain `GPOS` walks to its base, per glyph the mark-to-base and
+mark-to-ligature searches rescan, per cluster merge, per
+glyph-flag range, per deletion, and per mask reset, so heavy contextual fonts that HarfBuzz shapes in full,
+such as Nastaliq, are not cut short. At a limit the run's remaining glyphs keep their
+nominal mapping. Results are cached in a 4 MiB LRU
+keyed by face instance, size, features, script, language, direction, and a
+hash of the text with its context; each entry stores its text, and a hit compares it, so a hash
+collision is a miss. Lookup O(run length).
+
+## Paragraph layout
+
+1. **Itemize** by bidi level, script (common and inherited characters take the
+   surrounding script), presentation, face, and the style properties that
+   change shaping (font, size, weight, variations, features, and language); a
+   change of color or decoration splits only the painted runs, so Arabic
+   joining, ligatures, and kerning continue across it, and a glyph that spans
+   such a change paints in the style of its first character, a template
+   choice. Each grapheme
+   cluster takes the first face, in its presentation's order of the fallback
+   chain, that covers all its code points in either its NFC or its NFD form,
+   so canonically equivalent text picks the same face; a cluster no face
+   covers takes the first face that covers its base character, which draws the
+   rest as `.notdef`; every `Default_Ignorable_Code_Point`
+   (ZWJ, ZWNJ, variation selectors, bidi marks and isolates, the soft hyphen,
+   the word joiner, CGJ, and tags) counts as covered by every face, and
+   Unicode spaces (`Zs`) by every face with U+0020, which draws them, except
+   U+1680 OGHAM SPACE MARK, which has a visible glyph, as in HarfBuzz's space
+   fallback. O(characters).
+
+   | Cluster (UTS #51 properties) | Presentation | Face order |
+   |---|---|---|
+   | An emoji ZWJ, modifier, flag, tag, or keycap sequence; a base followed by VS16 (U+FE0F); or an `Emoji_Presentation` base without VS15 (U+FE0E) | Emoji | Faces with color glyphs (COLR, SVG, CBDT, sbix) in chain order, then the platform emoji face, then the rest of the chain |
+   | An `Emoji` base without `Emoji_Presentation` and without VS16, or any base followed by VS15 | Text | Faces without color glyphs for the base, in chain order, then the rest |
+   | Anything else | Text | Chain order |
+
+   A face's `cmap` format 14 entry for the base and selector picks the glyph.
+   A ZWJ sequence that the chosen color face does not ligate shapes as its
+   visible components with the joiners hidden, the fallback UTS #51
+   describes, and stays in one face.
+2. **Shape** each item with up to 5 code points of context on each side, as
+   HarfBuzz's pre- and post-context (`CONTEXT_LENGTH`): the context decides
+   Arabic joining and whether a leading mark gets a dotted circle across an
+   item boundary, and lookups see only the item's own glyphs, which
+   suffices because color and decoration changes do not split items.
+3. **Break** lines greedily at UAX #14 opportunities, with dictionary breaks
+   for Thai, Lao, Khmer, and Myanmar, measuring advances from shaped runs. A
+   break at a glyph flagged unsafe to break, which shaping sets wherever a
+   substitution, ligature, joining form, or kerning pair spans the boundary,
+   as HarfBuzz's `UNSAFE_TO_BREAK` does, reshapes both pieces; elsewhere the
+   glyphs split as they are. A word wider than the line, which has no UAX #14
+   opportunity, breaks at grapheme boundaries, as CSS `overflow-wrap: anywhere`
+   does, so wrapped text never overflows.
+   O(clusters). No hyphenation.
+4. **Reorder and align** each line (bidi L2), apply alignment and
+   justification (inter-word for Latin, inter-character for CJK), and record
+   line metrics. O(glyphs).
+5. **Hit-test** a point to a cursor by binary search over lines, then
+   clusters; a cursor to a caret rectangle, with split carets at bidi
+   boundaries; inside a ligature that spans several graphemes, carets come
+   from `GDEF`'s `LigCaretList`, else divide the ligature's advance equally.
+   O(log lines + glyphs in line).
+
+## Discovery
+
+| Platform | Directories | Configuration |
+|---|---|---|
+| Linux | `$XDG_DATA_HOME/fonts`, `~/.fonts`, `$XDG_DATA_DIRS/fonts`, plus every `<dir>` in Fontconfig configuration | `/etc/fonts/fonts.conf` and its `<include>` tree, at most 16 levels deep, a template choice, with a deeper include, or one of a file already on its path, skipped and counted in the diagnostic: `<dir>`, `<alias>` (`prefer`, `accept`, `default`), `<selectfont>` (`acceptfont`, `rejectfont` by glob and pattern), `<match target="pattern">` edits of `family`, `hintstyle`, and `embeddedbitmap`, and `<match target="font">` edits of `hintstyle` and `embeddedbitmap`, tested against the matched face's family, weight, and size; a `<match>` with any other test is skipped whole and counted; for single-valued properties the first value after all edits applies; other elements are counted in a diagnostic |
+| Windows | `%WINDIR%\Fonts`, `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, and every font file the `HKLM` and `HKCU` `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts` keys register elsewhere, such as fonts installed as shortcuts | None |
+| macOS | The files `CTFontManagerCopyAvailableFontURLs` lists, which include downloaded system asset fonts outside the font directories; the default faces below are found by name through CoreText (`CTFontDescriptorCopyAttribute` with `kCTFontURLAttribute`) | None |
+
+| Part | Design |
+|---|---|
+| Face record | Path, face index, size and mtime, family and subfamily (name IDs 1, 2, 16, 17, 21, 22), weight, width, and slope (`OS/2`, `fvar` axes and named instances), color formats, the OpenType script tags its `GSUB` and `GPOS` list and whether it has only AAT `morx`, so fallback ranks faces without opening them, code point coverage as 256-code-point page bitsets |
+| Index cache | `faces-v<format>.bin` in the app's cache directory (`$XDG_CACHE_HOME/<app>/glyph/`, `%LOCALAPPDATA%\<app>\cache\glyph\`, `~/Library/Caches/<app>/glyph/`): little-endian, bounds-checked, memory-mapped on Linux and macOS and read into memory on Windows, where a rename cannot replace a file another process has mapped; written to a temporary file and renamed |
+| Rescan | Walks the font directories recursively, as Fontconfig scans each `<dir>`; directory mtimes find added and removed entries, and every indexed file's size and mtime are compared, since a file overwritten in place leaves its directory's mtime alone; on macOS the `CTFontManagerCopyAvailableFontURLs` list and on Windows the registry's font list are compared the same way; parses only new or changed files (directory, `name`, `OS/2`, `fvar`, `cmap`, and the script lists of `GSUB` and `GPOS`). O(directories + files) |
+| Matching | Alias list, then CSS-style weight, width, and slope matching. O(faces in family) |
+| Fallback | Per script and language: the app's chain, then aliases, then the platform defaults below, then any face covering the cluster. Within each step, a face whose `GSUB` or `GPOS` lists the run's script ranks first and a face with only AAT `morx` tables last, since glyph gives AAT faces default positioning. Coverage test O(1) per code point |
+
+| Run | Linux | Windows | macOS |
+|---|---|---|---|
+| Simplified Chinese (`zh-Hans`, `zh-CN`, `zh-SG`) | Noto Sans CJK SC | Microsoft YaHei UI | PingFang SC |
+| Traditional Chinese (`zh-Hant`, `zh-TW`) | Noto Sans CJK TC | Microsoft JhengHei UI | PingFang TC |
+| Hong Kong Chinese (`zh-HK`, `zh-MO`) | Noto Sans CJK HK | Microsoft JhengHei UI | PingFang HK |
+| Japanese | Noto Sans CJK JP | Yu Gothic UI | Hiragino Sans |
+| Korean | Noto Sans CJK KR | Malgun Gothic | Apple SD Gothic Neo |
+| Emoji presentation | The `emoji` alias, then Noto Color Emoji | Segoe UI Emoji | Apple Color Emoji |
+| Any other script | The `sans-serif` alias | Segoe UI, Nirmala UI, Leelawadee UI, Ebrima, Gadugi, Myanmar Text, Javanese Text, Segoe UI Historic, Segoe UI Symbol, by coverage | The system's cascade list for the run's language (`CTFontCopyDefaultCascadeListForLanguages` on the system UI font), then coverage |
+
+Han is shared across these languages but drawn differently in each, so a Han
+run takes the row of its language tag, else the UI language's row, else the
+system locale's, else Simplified Chinese. Tests check that every named face
+exists on Windows 10 1709, Windows 11, and macOS 14.
+
+| Lifecycle | Design |
+|---|---|
+| Startup | The bundled faces and the faces the first frame needs by known path load at once on the UI thread: Windows' caption glyph fonts (`SegoeIcons.ttf`, `segmdl2.ttf`) and the emoji face where its path is fixed (`seguiemj.ttf`, `Apple Color Emoji.ttc`); a valid index cache loads too, within the warm-start budget |
+| Scan | Without a valid index, the scan runs on a worker thread and hands the new `FontCollection` back through `platform::Waker`; until then, runs that need a system face draw `.notdef`, and when the faces arrive, the affected paragraphs re-shape and repaint |
+| Rescan | inotify on every Linux font directory and subdirectory, with a watch added when `IN_CREATE` reports a new directory, `WM_FONTCHANGE` on Windows, and `kCTFontManagerRegisteredFontsChangedNotification` on macOS start the same worker scan, which parses only changed files |
+
+Faces in font directories that only the package manager or the OS writes are
+memory-mapped read-only: on Linux the font directories under `/usr/share`, as
+Fæheimr maps only package-managed directories; `%WINDIR%\Fonts`; and
+`/System/Library/Fonts`. Package managers and the OS replace those files
+rather than truncating them. Faces in user- or admin-writable directories
+(`~/.fonts`, `$XDG_DATA_HOME/fonts`, `/usr/local/share/fonts`,
+`%LOCALAPPDATA%\Microsoft\Windows\Fonts`, `/Library/Fonts`,
+`~/Library/Fonts`), and faces in every other directory, are read into memory,
+so copying a file over one, which truncates it in place, cannot fault the
+process with `SIGBUS`.
+
+## Rasterization
+
+One algorithm, two executors, identical output.
+
+1. **Outline** at the instance's coordinates, grid-fitted per mode, and
+   transformed to device space with the subpixel offset: 4 horizontal phases,
+   plus 4 vertical phases for text at a fractional vertical position, as during
+   a slide; laid-out text sits on whole device rows. The raster is axis-aligned
+   and the key holds no transform: a scale animation draws through an
+   [offscreen layer](rendering.md#offscreen-layers), and a rotation or skew
+   samples the entry bilinearly through the instance's transform.
+2. **Flatten.** Quadratics are split by the parabola-integral estimate of the
+   subdivision count for a tolerance of 1/16 px; cubics are approximated by
+   quadratics first. The output is line segments in 24.8 fixed point.
+   O(segments).
+3. **Accumulate.** For each segment and each pixel row it crosses, add its
+   signed area to the cell it covers and the rest of its signed cover to the
+   next cell, as font-rs does, of
+   a 32-bit (16.16) integer buffer. All arithmetic is 32-bit, so no driver
+   needs `shaderInt64`: a segment's crossings of row and column boundaries
+   step as the integer quotient and remainder of its 24.8 slope, a DDA,
+   instead of a product of two coordinates, which reaches 2³⁶ in a
+   supersampled 256 px entry. The DDA keeps each crossing exact, a grid
+   position plus a remainder over the segment's extent, and each area term
+   adds the remainders' shares, cover × remainder ÷ extent rounded to nearest;
+   lines longer than 1024 raster pixels are split, so every such product
+   stays below 2²⁹, and a cell's full cover is the difference of its
+   crossings' covers, each rounded once, so covers sum exactly along a row
+   and the winding past a line is whole. Dropping the remainder would put a crossing
+   up to 1/256 px off and one edge's area up to 1/256 of a pixel, more than the
+   reference test's tolerance leaves after 8-bit rounding; with it, each term is
+   off by at most 1/65,536 of a pixel. A test at the coordinate
+   extremes compares the GPU result with the CPU executor's. The GPU executor runs one invocation per
+   segment with atomic adds; integer addition is associative, so the result
+   does not depend on order and equals the CPU executor's. O(Σ cells crossed).
+4. **Resolve.** Per row, take the prefix sum; coverage is `min(|winding|, 1)`
+   for nonzero or the folded value for even-odd, scaled to 8 bits. O(pixels).
+   The GPU writes resolved coverage into a storage buffer, four 8-bit texels per
+   `u32` with rows padded to 4 bytes, so no 8-bit storage feature is needed, and
+   a buffer-to-image copy (`vkCmdCopyBufferToImage` with `bufferRowLength` set
+   to the padded width, or a blit encoder on Metal) places it in an R8 page, so
+   no storage-image format feature is needed either. RGBA8 pages are filled
+   from the paint pipeline's CPU pictures through the staging ring.
+
+| Size | Path |
+|---|---|
+| ≤ 256 px | Rasterized once into an atlas slot, sampled by instanced quads |
+| > 256 px, or geometry that changes every frame, such as a morphing shape; a scale animation instead draws through an offscreen layer | [Sparse strips](#sparse-strips), drawn each frame |
+
+The GPU executor is a compute kernel written with the shader builder, emitted
+as SPIR-V for Vulkan and as Metal Shading Language with `atomic_int` for
+Metal. The scalar CPU executor runs the same integer arithmetic and is the
+reference that tests compare the GPU output with, bit for bit.
+
+### Sparse strips
+
+| Step | Design |
+|---|---|
+| Binning | The CPU flattens the path and records each 16 × 16 tile a segment touches, horizontal segments too, since they part windings inside a tile though they add no cover, then sorts the tiles of each tile row by column with a radix sort. O(segments + tile hits) |
+| Edge tiles | Every touched tile is an edge tile, and the consecutive edge tiles of a tile row form a strip. The GPU accumulates and resolves each strip as an atlas entry is, with one per-row prefix sum running across all its tiles, so cover carries from tile to tile, and that sum starts from the winding of the gap before the strip, 0 for the first, so a tile with filled area to its left resolves correctly; the result goes into slots of the frame's strip page, and a Mask instance draws each tile |
+| Spans | A gap between strips is touched by no segment, so no segment crosses it and its winding is the same in all of its pixel rows: the sum of the signed crossings of the segments to its left, which the CPU counts in one left-to-right pass per tile row. A filled gap (winding nonzero, or odd under even-odd) becomes one Mask instance of full coverage, or one per tile under a transform that does more than translate. A Mask instance's quad is its box alone, with hard edges, so neighboring tiles and spans, which share whole edges, split every pixel exactly; an empty pixel around the strips' raster, as an entry's gutter, carries the path's edge past them. O(crossings + spans) |
+| Test | Strips match the atlas path, bit for bit, on shapes with filled interiors between edge tiles, such as a ring and a bowl |
+| Overlap | An overlap-flagged path accumulates each edge tile as a 64 × 64 block and downsamples it 4 × 4, its strip's prefix sums seeded per subrow from the gap's winding |
+| Strip page | One 2048 × 2048 R8 page, 16,384 tiles; a frame that needs more ends every open pass after the draws that sample the page, refills the page with the next tiles under the write-after-read dependency of the [atlas](#atlas), and resumes, so strips never need a second page. A strip that touches no pixel of its pass takes no slots, and one whose job would pass the scratch draws nothing |
+
+### Overlapping contours
+
+Accumulation sums signed area per cell before the winding rule clamps it, so
+where two contours overlap inside one pixel the doubly covered part counts
+twice and overlap edges come out too dark. Accumulation is exact when the
+winding number over the outline takes only 0 and one sign `s`. Outlines that
+break this are rasterized supersampled, decided by an `overlap` flag stored in
+each atlas entry when it is created:
+
+| Outline | Flag |
+|---|---|
+| TrueType simple glyph with `OVERLAP_SIMPLE` (bit 6) in its first point flag, or composite with `OVERLAP_COMPOUND` (`0x0400`) on any component | Set |
+| Stroker output | Set: joins and caps overlap by construction |
+| SVG path fill with `fill-rule: evenodd` | Set |
+| Any other `glyf` outline of a face with `fvar`, a composite of two or more components, a CFF2 outline, an SVG path fill with `nonzero`, or a [synthesized-weight](text.md#weights) outline | The overlap test below |
+| A bundled face's glyph | The overlap test below, when its atlas entry is created, since the bundled faces' flags cannot be trusted (Comic Mono Bold, made by FontForge's Embolden, has crossing contours in 15 glyphs, among them `K`, `Q`, and `m`, at every flattening density, with no flag set) |
+| Any other simple `glyf` outline of a face without `fvar` and without the flags, CFF (version 1) | Clear |
+
+**Overlap test**, on the entry's own flattened 24.8 segments with exact
+integer arithmetic (`i64` orientation tests):
+
+1. **Crossings.** A Shamos–Hoey sweep reports whether any two segments
+   intersect or touch, excluding consecutive segments of one contour at their
+   shared end point; zero-length segments are dropped first. Contour bounding
+   boxes are compared first; when no two intersect, the sweep runs per contour
+   for self-intersections only. Any crossing or touching sets the flag.
+   O(s log s) for s segments.
+2. **Nesting.** Without crossings, contours form a nesting forest. For each
+   pair where one bounding box contains the other, a half-open ray cast from
+   the inner contour's first vertex decides containment; each contour's
+   parent is its smallest container. O(k · s) for k such pairs.
+3. **Winding.** Each contour's orientation `o` is the sign of its shoelace
+   area; the winding just inside it is `W = W(parent) + o` (0 for a root's
+   parent). The flag is set unless every `W` ∈ {0, s} for one `s` ∈ {+1, −1}.
+
+A flagged outline runs steps 3–4 with the device transform scaled by 4 on both
+axes, and each 4 × 4 block of resolved values is averaged into its pixel,
+rounding to nearest, in both executors. Double coverage survives only in
+subcells crossed by edges of two contours, at most 1/16 of a pixel per such
+subcell. A flagged entry costs about 4 × the cells crossed and 16 × the
+resolved pixels of an unflagged one, once.
+
+### Atlas
+
+| Part | Design |
+|---|---|
+| Key | Face instance (face plus a hash of normalized coordinates), glyph ID, size in 1/4 px, subpixel phase, grid-fitting mode, embolden strength ([synthesized weights](text.md#weights)), and for color glyphs with foreground-color paints the text color; icons by icon, size, stroke width, scaling mode, and device scale; paths by a hash of their segments, the fill rule or stroke style, and the device scale, and SVG pictures by document, size, and scale, each entry storing its segments or document identity and comparing it on a hit, as the shaping cache compares its text, so a hash collision is a miss |
+| Pages | R8 coverage and RGBA8 premultiplied color, 2048 × 2048 each |
+| Packing | Shelves per height class (multiples of 4 px), with a 1 px empty gutter around each entry, so bilinear sampling under a rotation or skew never reads a neighbor; allocation O(shelves in class) |
+| Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB), a template choice; a new page is allocated only when every page is full |
+| Eviction | At the budget, the least recently used page is cleared whole; entries used in the frame being built are never evicted |
+| Misses | Batched per frame into one pass sequence: clear the accumulation buffer, accumulate (one invocation per segment), resolve per row (with the 4 × 4 downsample for overlap-flagged entries), then copy into the pages, ordered by the dependencies below. The scratch buffer is 16 MiB, a template choice, made with the renderer; a batch that would exceed it splits into several sequences in the same frame |
+
+Vulkan orders none of these steps by itself, so each sequence records
+synchronization2 dependencies between them; Metal's tracked resources order the
+same hazards. The strip page uses the same sequence:
+
+| Before | After | Hazard |
+|---|---|---|
+| Clear of the accumulation buffer (`vkCmdFillBuffer`, transfer write) | Accumulation (compute atomics) | Read after write |
+| Accumulation (compute write) | Resolve (compute read) | Read after write |
+| Resolve (compute write of the coverage buffer) | Copy into the page (transfer read) | Read after write |
+| Earlier frames' sampling of the page (fragment read) | This frame's copy into it or its clear on eviction (transfer write), with the layout change from `SHADER_READ_ONLY_OPTIMAL` to `TRANSFER_DST_OPTIMAL` | Write after read |
+| Copy into the page (transfer write) | This frame's sampling (fragment read), with the layout change back | Read after write |
+| A split sequence's resolve and copy (compute and transfer reads of the scratch buffer) | The next sequence's clear (transfer write) | Write after read |
+
+Cached paint items hold glyph and icon keys, not atlas positions; the renderer
+resolves positions when it writes instances, so an evicted entry is
+re-rasterized, never drawn stale.
+
+## Color glyphs
+
+| Format | Rendering |
+|---|---|
+| COLRv1 | The paint graph (solid, linear, radial, and sweep gradients with extend modes, glyph clips, transforms, composites with every COLRv1 mode, variable paints) evaluated by the paint pipeline; layer depth ≤ 64, ≤ 65,536 paint nodes per glyph, cycle detection on paint references; a glyph without a `ClipBox` whose graph is unbounded under the specification's boundedness rules, `PaintComposite`'s per-mode rules included (`SRC_IN` and `DEST_IN` bounded when either side is, `SRC` and `SRC_OUT` by the source, `DEST` and `DEST_OUT` by the backdrop, `CLEAR` always, the rest when both are), is not drawn, as the specification requires |
+| COLRv0 | Layered solid glyphs |
+| SVG-in-OpenType | Each document parsed once per font (gzip-compressed documents decompressed); the glyph's element rendered by the SVG renderer |
+| CBDT/CBLC, sbix | Bitmap strikes: PNG (CBDT formats 17–19, sbix `png `) and JPEG (sbix `jpg `); sbix `dupe` followed once; the nearest strike at or above the requested size whose record for the glyph decodes, else the largest that does, with mipmapped scaling, since recent Apple Color Emoji stores some strikes in Apple's undocumented `emjc` format, which glyph skips; each bitmap is [embedded image data](#embedded-images); a glyph whose bitmap is in another format or fails to decode uses the face's outline, else `.notdef`. An emoji whose every strike were `emjc` would therefore draw as `.notdef` on macOS; the macOS runner test below fails if any does, and decoding `emjc` (LZFSE, which the system's `libcompression` decodes, under Apple's undocumented pixel filter) is the remedy the template does not implement |
+| EBDT/EBLC | Monochrome and gray bitmap strikes, used in place of the outline only at a strike's exact ppem and only while Fontconfig's `embeddedbitmap` is true on Linux (its default), drawn unscaled; color bitmaps are unaffected |
+
+When a face has several, the preference is COLRv1, COLRv0, SVG, then bitmap.
+Color glyphs are drawn by the [paint pipeline](#paint-pipeline) into RGBA
+pages; foreground-color paints use the run's text color and are keyed by it.
+
+## Paint pipeline
+
+COLRv1 paint graphs, COLRv0 layers, and [SVG](#svg) documents compile to one
+list of operations: fill a coverage path from the path renderer with a paint,
+and push or pop a group with an opacity, a composite or blend mode, a clip, or
+a mask.
+
+| Part | Design |
+|---|---|
+| Paints | Solid; linear (COLRv1's three-point form, which SVG's two-point form maps to), two-circle radial, and sweep gradients with pad, repeat, and reflect; images |
+| Executor | The scalar CPU executor writes the finished picture into an RGBA8 atlas slot, or above 256 px into an image texture at its drawn size; a picture rasterizes once per size and is cached, so the GPU kernel stays coverage-only, and a scale animation draws it once at its largest scale by the [offscreen layer](rendering.md#offscreen-layers) rule |
+| Color space | SVG gradient stops interpolate unpremultiplied in sRGB-encoded values and are premultiplied afterwards, as Chromium and resvg (tiny-skia's `gradient.rs`) do, and groups composite premultiplied in sRGB-encoded values, as SVG's initial `color-interpolation` of `sRGB` states; COLR gradients interpolate premultiplied in linear light, as OpenType's CPAL chapter requires, and COLR composites and blends compute in linear light, as the COLR chapter requires; SVG-in-OpenType gradients interpolate premultiplied, as CPAL requires for the SVG table too, in the space `color-interpolation` selects; filter primitives run in linear light, SVG's initial `color-interpolation-filters`, or in sRGB-encoded values where that property computes to `sRGB`, primitive by primitive as resvg converts them, since Inkscape writes `sRGB` on its filters. The finished picture converts to the atlas encoding, premultiplied in linear light and then sRGB-encoded ([codecs](codecs.md)), when written, and blends into the scene in linear light like any image |
+| Composite modes | The Porter–Duff operators (clear, source, destination, the four `over`, `in`, `out`, and `atop` pairs, xor, plus) and the separable and non-separable blend modes of W3C Compositing and Blending Level 1, which COLRv1's composite modes and SVG's `mix-blend-mode` both name |
+| Limits | Group depth ≤ 64; every group layer within the 4096 × 4096 pixel limit of [codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB (2²⁴ RGBA8 pixels), a template choice that keeps one picture within half the shared 128 MiB [texture budget](rendering.md#offscreen-layers), where depth and size alone would allow 4 GiB. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it |
+| Cost | O(paint operations × covered pixels) per picture, once per size |
+
+Tests render googlefonts/color-fonts' COLRv1 test fonts and compare them with
+Chromium's renders of the same glyphs, captured once and committed, except
+that gradients and composites compare with an `f64` evaluation of the
+linear-light rules above wherever a renderer computes otherwise; they run the SVG suite
+against resvg's reference images.
+
+## Stroker
+
+`stroke(path, style, transform, tolerance) -> Outline` turns a centre-line path
+into a fill outline for nonzero winding. It serves SVG strokes and the
+[icons](#icons).
+
+| Step | Design | Cost |
+|---|---|---|
+| Transform and flatten | The path is flattened, dashed, and offset in user space, with the rasterizer's tolerance divided by the transform's scale, and the finished outline is then transformed to device space, as tiny-skia's `stroke_path` does, so a non-uniform scale or skew shapes the pen and dash lengths stay in user units; `vector-effect: non-scaling-stroke` and the icons' absolute-width mode instead transform first and offset in device space | O(output segments) |
+| Dashes | `stroke-dasharray` and `stroke-dashoffset` split each polyline by arc length; an odd-length array repeats; an array summing to 0 draws the undashed stroke | O(segments + dashes) |
+| Offset | Each polyline segment is offset by ± half the width along its normal; the two sides become one closed contour per open subpath, or two per closed subpath | O(segments) |
+| Joins | The outer side of each vertex gets the join: `miter` (cut to `bevel` past `stroke-miterlimit` × width, default 4), `round` (an arc flattened within tolerance: ⌈θ / (2 acos(1 − tol / r))⌉ segments, or one when r ≤ tol / 2), or `bevel`; the inner side joins through the vertex, so nonzero winding fills overlaps and cusps without self-intersection removal | O(1) per vertex plus arc segments |
+| Caps | `butt`, `square` (extends half the width), `round` (half circle); a zero-length subpath draws a dot for `round` and `square` caps and nothing for `butt`, as SVG specifies | O(arc segments) |
+| Degenerate input | A subpath of zero length is found first and gets its cap, oriented along +x as SVG 2 specifies; other zero-length segments are then dropped before offsetting; a width ≤ 0 or non-finite coordinates give an empty outline | O(segments) |
+
+The outline goes to the ordinary rasterizer, so stroked and filled paths share
+coverage, the atlas, and the executors.
+
+## SVG
+
+| Stage | Design |
+|---|---|
+| Parse | `src/xml/` reader; SVG-namespace elements and attributes into a typed tree; unknown elements, `script`, `foreignObject`, `style`, and event attributes (`on*`) skipped with their subtrees |
+| Style | Presentation attributes, and the `style` attribute read as `property: value` declarations for the same presentation properties only (`fill`, `stroke`, `opacity`, `fill-opacity`, `stroke-*`, `stop-color`, `stop-opacity`, `fill-rule`, `clip-rule`, `clip-path`, `mask`, `filter`, `flood-color`, `flood-opacity`, `color-interpolation-filters`, `display`, `visibility`, `color`, `mix-blend-mode`, `vector-effect`); in SVG-in-OpenType documents, `var(--colorN, fallback)` in a paint takes CPAL palette entry N, as the OpenType `SVG ` table defines; a declaration wins over the attribute of the same element; inheritance, `currentColor`, `inherit`; no selectors, rules, at-rules, or `@import` |
+| Resolve | Units (px, pt, pc, mm, cm, in, %, em with a 16 px default, ex as half an em), nested `svg` elements as new viewports, `symbol` through `use`, `switch` drawing its first child without conditional attributes, `viewBox` and `preserveAspectRatio`, same-document `#id` references from `use`, gradients, patterns, clips, masks, and filters (depth ≤ 32, cycles rejected); `a` draws its children as a group; transforms; path data (all commands, arcs converted to cubics) |
+| Geometry | Basic shapes to paths; strokes expanded by the stroker |
+| Paint | Solid; linear and radial gradients (spread modes, `gradientTransform`, `href` inheritance); patterns rendered to an image; `image` elements whose `href` is a `data:image/png;base64,` or `data:image/jpeg;base64,` URI drawn into their box with `preserveAspectRatio` |
+| Compositing | Group opacity, `mix-blend-mode`, nested clip paths, luminance and alpha masks, as offscreen layers |
+| Filters | `feGaussianBlur` as resvg computes it, so its reference images apply: three box passes when either σ is at least 2, as Filter Effects allows, and otherwise Alvarez and Mazorra's cascade of first-order recursive (IIR) filters with half-sample symmetric boundaries (resvg's `iir_blur.rs`); `feOffset`, `feFlood`, `feComposite`, `feMerge`, `feColorMatrix`, `feBlend`, `feDropShadow` |
+
+Ignored: `text` elements, `marker`, `image` elements with any other `href`, SMIL and CSS
+animation, scripts and event attributes, `foreignObject`, `<style>` sheets,
+`xml-stylesheet` instructions, CSS rules and imports, link targets, and every
+reference outside the document. Limits: 16 MiB input, after gunzipping an
+SVG-in-OpenType document; 100,000 elements; nesting 256; a filter region ≤ 4 ×
+the viewport area; and, after `use` references are expanded, 100,000
+instantiated elements and 262,144 path segments, HarfBuzz's
+`HB_SVG_MAX_PATH_SEGMENTS`, since nested `use` fans out without bound under
+the element count. `src/xml/` expands the five predefined entities, character
+references, and internal-subset general entities, which Illustrator writes for
+its namespaces, with nesting at most 8 and the expanded text at most the input
+size, so entity expansion cannot multiply the input; external entities are
+never fetched. An input over a limit
+is rejected whole.
+
+### Embedded images
+
+Bitmaps inside fonts (CBDT, sbix) and SVG documents are pixel data, never code.
+`src/image/` decodes each with untrusted-input limits, at most 4096 × 4096
+pixels per image, and the renderer only samples the result as a texture. An
+image that fails to decode or exceeds those limits is skipped while the rest
+draws; its decoded pixels also count toward the picture's 64 MiB
+[paint limit](#paint-pipeline), and passing that limit abandons the whole
+picture. Metadata, ICC profiles, and frames after the first have no effect,
+as [codecs](codecs.md) ignores `iCCP`. Base64
+decoding is O(input bytes).
+
+## Icons
+
+The default interface symbols are [Lucide](https://lucide.dev) icons.
+
+| Aspect | Design |
+|---|---|
+| Source | Lucide's SVG files and their `icons/<name>.json` metadata, which holds each icon's aliases, from release `1.67.0`, committed under `assets/lucide/` with the release tag and the SHA-256 of each file; updating Lucide is one change that bumps the tag and reruns the golden tests |
+| Style | 24 × 24 viewBox, 2 px centre-line strokes with round caps and joins, no fills; outline only, so a selected state is shown by its container and a heavier stroke, never a filled variant |
+| Parameters | Stroke width 1–3 px at the 24 px design size: default 2, and 2.5 for the icon of the active navigation destination, a selected toggle icon button, and a selected toolbar item; any whole-dp size, the shipped components using 16, 18, 20, 22, 24, 26, 28, 32, 36, 38, 40, and 50; stroke that scales with size or stays at its absolute width |
+| Licence | ISC (Lucide), with the MIT notice for parts derived from Feather; both ship in the app's licence text |
+
+- `build.rs` parses each SVG (`path`, `line`, `polyline`, `polygon`, `circle`,
+  `ellipse`, `rect` with `rx` and `ry`, the only elements Lucide uses) with the
+  XML reader and a small converter in `build/` into centre-line paths of lines, quadratic and cubic curves,
+  and arcs converted to cubics, stored as `i16` coordinates in 1/64 px with
+  stroke flags. Any other element or attribute fails the build. The 28 small
+  circles Lucide both fills and strokes are stored as filled circles of
+  radius r, and the stroker adds w/2 when the icon is stroked, since the
+  stroke width is chosen at run time.
+- Every icon is its own `static` of packed path data. The linker keeps only the
+  icons a binary names, so an app embeds exactly its subset.
+- `icon!("arrow-left")` expands, through a `macro_rules!` table `build.rs`
+  generates, to a typed `Icon`; a name missing from the pinned release is a
+  compile error. Lucide's alias list resolves renamed icons at build time with
+  a warning.
+- At render time an icon instance (size, stroke width, scaling mode, device
+  scale) is stroked into a fill outline, O(path segments), rasterized, and
+  cached in the atlas.
+
+## Unicode
+
+`src/unicode/` holds tables generated from the pinned Unicode Character
+Database (18.0.0) by `tools/ucd-gen/` and committed. Updating the UCD is one
+change that regenerates the tables and runs every conformance file.
+
+| Module | Content | Cost |
+|---|---|---|
+| `props` | General category, script and script extensions, bidi class, `Bidi_Mirroring_Glyph`, `Bidi_Paired_Bracket` and its type, joining type and group, line-break class, grapheme-, word-, and sentence-break classes, `Indic_Conjunct_Break` (UAX #29's rule GB9c), `Default_Ignorable_Code_Point`, East Asian width, emoji properties, Indic syllabic and positional categories, vertical orientation, canonical combining class, case mappings | O(1): two-level trie (256-entry blocks, deduplicated) |
+| `normalize` | NFC, NFD, NFKC, NFKD with algorithmic Hangul composition; quick-check fast path | O(n) |
+| `case` | Full case mapping and folding, with Turkic and Lithuanian special casing when a language is given | O(n) |
+| `segment` | Grapheme clusters (UAX #29, extended), words, sentences; line-break opportunities (UAX #14 with the CSS `line-break: normal` tailorings: class CJ as NS, no break before PO or after PR of East_Asian_Width A, F, or W, and in Chinese or Japanese text a break allowed before U+301C and U+30A0) | O(n) |
+| `complex` | Line breaking for Thai, Lao, Khmer, and Myanmar by dictionary: a compressed word trie per language from ICU's dictionary sources, shipped with ICU's LICENSE, whose third-party notices cover the Lao and Burmese dictionaries, longest match with backtracking limited to 3 candidates | O(n × 3) dictionary walks |
+| `bidi` | UAX #9 with paragraph levels, isolates, bracket pairs, and line reordering (L1–L4) | O(n) per paragraph; bracket pairing O(n) with a 63-entry stack |
+
+## API
+
+| Type | Role |
+|---|---|
+| `FontCollection` | Discovery results and loaded faces; `Send + Sync`, so the worker scan can build it |
+| `FaceInstance` | A face at variation coordinates: metrics, coverage, outlines, grid-fitting analysis |
+| `Style`, `StyleSpan` | Family list, size, weight, width, slope, features, variations, color, language |
+| `shape(face, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
+| `ParagraphLayout::new(collection, text, spans, max_width, base_direction, max_lines)` | Lines, glyph runs, hit testing, caret rectangles, and the ellipsis on the last line when `max_lines` cuts the text ([overflow](text.md#overflow)); `src/text/` and the widgets use it |
+| `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; `src/render/`'s frame plan batches the misses it reports |
+| `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU path; the executor for the CPU path |
+| `stroke(path, style, transform, tolerance)` | [Stroker](#stroker) |
+| `SvgDocument::parse(bytes, limits)`, `render(batch, transform)` | SVG into the same batch format |
+
+## Failure modes
+
+| Failure | Behaviour |
+|---|---|
+| Malformed font or required table | Face rejected, logged once per file |
+| Malformed optional table (layout, color) | That table ignored for the face; a layout lookup or subtable that reads past its data does not apply, as HarfBuzz's sanitizer neuters it |
+| Stem hints dropped by validation | The glyph is fitted by outline analysis, or unfitted |
+| Shaping limit reached | Remaining glyphs keep their nominal mapping |
+| Glyph missing everywhere | `.notdef` of the primary face |
+| Outline over a limit (composite depth, visits, points, or charstring operations) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit |
+| COLR or SVG over limits | Monochrome outline |
+| Atlas full of glyphs used this frame | Remaining coverage glyphs drawn through sparse strips, and remaining color glyphs from a per-frame image texture |
+| Corrupt index cache | Discarded and rebuilt |
+
+## Budgets
+
+P99 retired instructions at the template's compile levels, `x86-64-v2` and
+`armv8-a` ([performance](../../DESIGN.md#performance)), which are Fæheimr's
+fallback levels; budget files hold measured values below these ceilings.
+Coverage rasterization runs on the GPU and is gated by the work it does
+([performance](../../DESIGN.md#performance)); color pictures run on the CPU
+executor in the [paint pipeline](#paint-pipeline) and are gated by the rows
+below.
+
+| Operation | Ceiling |
+|---|---|
+| Shape, Latin with kerning and ligatures | 1,500 per glyph |
+| Shape, Devanagari or Arabic | 6,000 per glyph |
+| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared |
+| Outline load, `glyf`, 40 points | 2,500 |
+| Outline load, CFF2 with variations | 8,000 |
+| Light grid fitting, 16 ppem | 20,000 per glyph |
+| Paragraph re-break, cached runs | 200 per cluster |
+| Atlas hit and instance emit | 120 per glyph |
+| GPU rasterization, CPU-side work: flattening and submission, without the outline load and the overlap test | 4,000 per glyph |
+| Cold glyph from a bundled face at weight 400 or 700: outline load, overlap test, and GPU rasterization's CPU-side work | 24,500 per glyph, the sum of those three rows |
+| Synthesized weight 500, 16 px glyph: edge and stem analysis and emboldening ([weights](text.md#weights)) | Gated against its recorded budget; Fæheimr synthesizes no weight |
+| CPU rasterization, 16 px Latin glyph, grayscale | Gated against its recorded budget: Fæheimr's 32,000 fallback ceiling assumes its SSE4.2 and NEON resolve and packing kernels, which the template's scalar executor does not have |
+| Sparse-strip fill, 512 px glyph, CPU-side work | 600,000, Fæheimr's fallback ceiling for the whole fill; the template's CPU only bins tiles and counts spans, so its recorded budget sits far below |
+| Paint pipeline picture, 20 px COLRv1 emoji | Gated against its recorded budget; Fæheimr sets no ceiling |
+| Overlap test, 16 px glyph, 120 segments, 3 contours | 18,000 |
+| Stroke a 24 px Lucide icon, CPU-side work | 30,000, the template's value |
+| Cold discovery scan | 120,000 per face |
+| Warm start (index valid) | 2 × 10⁶ |
+
+## Tests
+
+- **Shaping conformance:** the HarfBuzz project's shaping test data
+  (`test/shape/data`: fonts and expected glyph, cluster, and position
+  outputs), used as data only, including the Indic, USE, Khmer, and Myanmar
+  syllable files and the `aots` and `text-rendering-tests` sets, except the
+  files for tables glyph does not read (`aat-kerx`, `aat-trak`,
+  `kern-format1`, `MORT-1`), for vertical and rotated layout, for other
+  shaping backends (`coretext`, `directwrite`, `uniscribe`, `graphite2`,
+  `kbts`, `macos.tests`), for HarfBuzz output options (`cluster`,
+  `unsafe-to-concat`), for Zawgyi Myanmar (`myanmar-zawgyi.tests`), and for
+  Arabic presentation-form fallback shaping (`arabic-fallback-shaping.tests`),
+  neither of which glyph implements, and the lines of other files that use
+  such options (`simple.tests`' `--shaper=fallback`,
+  `variation-selectors.tests`' `--not-found-variation-selector-glyph`); the
+  files the suites' own `DISABLED` lists name, the lines for other
+  backends and font backends, fonts glyph rejects, `FeatureVariations`
+  1.1's lookup variations, which OpenType 1.9 does not define, lines whose
+  run starts with a mark that `hb-shape` shapes without `--bot`, where
+  glyph treats the run as starting its paragraph, lines that remove
+  default-ignorables present in their input, and the lines of shapers of
+  levels not yet built are counted apart too. Glyph
+  shapes in font units, and lines at a `--font-size` take HarfBuzz's 16.16
+  scaling of the result, except those of varied faces with `GPOS`, whose
+  deltas HarfBuzz rounds at the scaled size. The test list names each
+  excluded file and line with its reason.
+- **Outlines and variations against a reference:** every glyph of HarfBuzz's
+  API test fonts and of the bundled fonts, at the default location, each named
+  instance, and each axis's extremes, against fontTools' drawing of it,
+  segment by segment, with its advance; where fontTools and HarfBuzz
+  disagree, glyph follows HarfBuzz, and the test lists each such glyph with
+  its reason. KaTeX's WOFF and WOFF2 fonts decode to their TTF builds' glyphs,
+  advances, and character mapping exactly.
+- **Outlines and grid fitting:** Google Fonts and Noto (every script, color
+  emoji in COLRv1 and CBDT forms), each platform's default fonts, and fuzz
+  findings, fetched by pinned revision outside the template's tree; every
+  glyph at three sizes and both grid-fitting modes against golden coverage
+  stored as one SHA-256 per glyph, so the repository holds hashes rather than
+  renders of fonts it may not redistribute, with images kept only for the
+  sample of each script that a person reviews and for every changed golden; GPU coverage against the CPU executor bit for bit.
+- **Validation:** fonts with out-of-range counts, coordinates, deltas, stem
+  hints, and blue values load with the clamping rules applied; a font with
+  `fpgm`, `prep`, and glyph instructions renders identically with those tables
+  removed.
+- **Rasterization reference:** an `f64` computation of the exact filled area
+  per pixel from the same flattened segments, by horizontal strips at every
+  row boundary, end point, and intersection, O(s² + strips × s). Unflagged
+  non-overlapping outlines match within 1/255 per pixel; flagged outlines
+  match within 1/255 where no subcell is crossed by two contours' edges, and
+  within 1/255 plus 1/16 per such subcell elsewhere.
+- **Overlap test:** against a brute-force O(s²) intersection test and the
+  reference's exact winding on random contour sets; every glyph of the
+  variable fonts in the corpus at every named instance.
+- **Stroker:** golden outlines for every join, cap, miter-limit cut, dash
+  pattern, zero-length subpath, and cusp; a straight stroke's area equals
+  length × width within 1/255 per pixel.
+- **Icons:** every committed SVG parses with only the allowed elements and
+  matches the release manifest's hash; golden images of every icon the
+  gallery uses at every size the shipped components use, stroke widths 1, 2, 2.5, and 3, scaling
+  and absolute strokes, and scales 1, 1.5, and 2; a binary naming three icons
+  contains exactly those three.
+- **Variations:** instances at axis extremes and named instances against
+  static masters where a family ships both.
+- **Layout:** UAX #14 and #29 and bidi conformance files; mixed-script
+  fallback; every fully-qualified sequence of UTS #51 `emoji-test.txt` up to
+  the emoji version each face supports selects the color face and shapes to
+  one glyph with Noto Color Emoji in COLRv1 and CBDT forms, and with Apple
+  Color Emoji on the macOS runner, which also checks that face's tables and
+  that every such glyph draws a decoded bitmap at each shipped text size,
+  never the outline or `.notdef`, so strikes in the undecoded `emjc` format
+  cannot leave a size empty unnoticed;
+  newer sequences fall back to their components; VS15 sequences select a text face when one covers the
+  base; ZWJ sequences a face lacks fall back to their components.
+- **SVG:** the resvg project's test-suite images, used as data, within the
+  supported feature set, within one 8-bit step; documents with scripts, event
+  attributes, `foreignObject`, `<style>`, unsupported images, and external
+  references render bit for bit like the same documents without those parts.
+- **Embedded images:** `data:` PNG and JPEG match reference renderings within
+  one 8-bit step; corrupt, oversized, and decompression-bomb images are
+  skipped while the rest draws.
+- **Bitmap strikes:** sbix `png `, `jpg `, `dupe`, and unsupported formats such
+  as `tiff` falling back to the outline, and CBDT formats 17 to 19, each
+  against reference pixels.
+- **Discovery:** synthetic Fontconfig trees (includes, aliases, `selectfont`,
+  `match` edits for patterns and fonts), rescans after added, changed, and removed files, and two
+  processes writing the index cache at once, which the rename keeps whole.
+- **Unicode:** `NormalizationTest.txt`, `GraphemeBreakTest.txt`,
+  `WordBreakTest.txt`, `SentenceBreakTest.txt`, `LineBreakTest.txt`,
+  `BidiTest.txt` and `BidiCharacterTest.txt`, and every `CaseFolding.txt` mapping reproduced, since folding is many-to-one and cannot round-trip;
+  segmentation boundaries partition the input; bidi reordering is a
+  permutation; regenerating tables from the same data is deterministic.
+- **Fuzzing:** face open and every outline at random coordinates and modes,
+  seeded with composite trees and subroutine chains that hit each outline
+  limit;
+  WOFF/WOFF2; shaping random text with random features; layout invariants
+  (every cluster appears once, hit-testing round-trips); COLRv1 paint; SVG;
+  strokes with random styles; the index cache; Fontconfig parsing; CPU
+  rasterization against the `f64` reference. Crash reproducers stay as
+  regression tests.
+
+## Sources
+
+OpenType 1.9 (<https://learn.microsoft.com/en-us/typography/opentype/spec/>);
+the TrueType Reference Manual; Adobe Technical Notes 5176 and 5177 (CFF, Type 2
+charstrings); WOFF2 (<https://www.w3.org/TR/WOFF2/>); the Microsoft
+script-development specifications
+(<https://learn.microsoft.com/en-us/typography/script-development/>); SVG 1.1 and
+SVG 2 (<https://www.w3.org/TR/SVG2/>); Fontconfig user configuration; UAX #9,
+#14, #29 and UTS #51; HarfBuzz, whose shapers the shaping rules follow, and
+at `6aa278829ef3` whose `src/hb-limits.hh`, `src/OT/glyf/Glyph.hh`, and
+`src/hb-cff-interp-cs-common.hh` give the outline limits and whose
+`src/hb-ot-shaper-use.cc` and `src/hb-ot-shaper-arabic-joining-list.hh` give
+the joining scripts.
+Prior art: accumulation-buffer coverage (Raph Levien,
+font-rs), parabola flattening (Levien, "Flattening quadratic Béziers"), sparse
+strips (Vello), outline-analysis grid fitting (the FreeType autohinter papers).
+Design source: Fæheimr plan, `docs/plan/text-and-graphics.md`,
+`docs/plan/crates/glyph.md`, `icons.md`, and `unicode.md` at `efae81b0`.
