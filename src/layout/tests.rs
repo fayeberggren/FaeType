@@ -382,3 +382,182 @@ fn soft_broken_lines_justify() {
     let layout = aligned(text, 5.5, None, Align::Justify);
     assert_eq!(lefts(&layout)[0], [-1.0, 0.0, 1.0, 2.5, 3.5, 4.5]);
 }
+
+/// Layouts that hit-testing must invert: wrapped, bidi, justified,
+/// centred, with separators and an empty last line.
+fn hit_cases() -> Vec<(String, ParagraphLayout)> {
+    let ltr = Some(Direction::LeftToRight);
+    let cases: [(&str, f32, Option<Direction>, Align); 7] = [
+        ("ab cd ef", 3.5, ltr, Align::Start),
+        ("ab \u{5d0}\u{5d1} cd", f32::INFINITY, None, Align::Start),
+        ("\u{5d0}\u{5d1} ab 12 \u{5d2}", 4.5, None, Align::Right),
+        ("aa bb cc dd", 8.5, ltr, Align::Justify),
+        ("e\u{301}x\ny\r\n", 10.0, ltr, Align::Center),
+        ("", 5.0, None, Align::Start),
+        ("abcdef", 2.5, Some(Direction::RightToLeft), Align::End),
+    ];
+    cases
+        .into_iter()
+        .map(|(text, chars, direction, align)| {
+            (text.to_string(), aligned(text, chars, direction, align))
+        })
+        .collect()
+}
+
+/// The cursors of a line: its grapheme boundaries up to its separators,
+/// its end upstream when a soft break ends it.
+fn cursors(text: &str, line: &Line) -> Vec<Cursor> {
+    let mut cursors: Vec<Cursor> = crate::unicode::segment::graphemes(text)
+        .chain([text.len()])
+        .filter(|&at| line.range.start <= at && at <= line.content_end)
+        .filter(|&at| line.hard_break || at < line.range.end || line.range.is_empty())
+        .map(|offset| Cursor {
+            offset,
+            affinity: Affinity::Downstream,
+        })
+        .collect();
+    cursors.dedup();
+    if !line.hard_break {
+        cursors.push(Cursor {
+            offset: line.range.end,
+            affinity: Affinity::Upstream,
+        });
+    }
+    cursors
+}
+
+#[test]
+fn every_cluster_appears_once() {
+    for (text, layout) in hit_cases() {
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for line in layout.lines() {
+            let starts: Vec<usize> = line.clusters.iter().map(|c| c.range.start).collect();
+            for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
+                assert!(starts.contains(&glyph.cluster), "{text:?}");
+            }
+            ranges.extend(line.clusters.iter().map(|c| c.range.clone()));
+            // Clusters tile the line from left to right.
+            let mut x = line.x;
+            for cluster in &line.clusters {
+                assert!((cluster.x - x).abs() < 1e-3, "{text:?}");
+                x += cluster.width;
+            }
+        }
+        ranges.sort_by_key(|range| range.start);
+        let mut at = 0;
+        for range in ranges {
+            assert_eq!(range.start, at, "{text:?}");
+            at = range.end;
+        }
+        assert_eq!(at, text.len(), "{text:?}");
+    }
+}
+
+#[test]
+fn cursors_round_trip_through_carets() {
+    for (text, layout) in hit_cases() {
+        let unidirectional = !text.chars().any(|c| ('\u{5d0}'..='\u{5ea}').contains(&c));
+        for line in layout.lines() {
+            for cursor in cursors(&text, line) {
+                let caret = layout.caret(cursor);
+                let p = caret.primary;
+                assert!((line.top..=line.top + line.height()).contains(&p.top));
+                let hit = layout.hit_test(p.x, p.top + p.height / 2.0);
+                let again = layout.caret(hit);
+                let xs = [Some(again.primary), again.secondary];
+                assert!(
+                    xs.iter().flatten().any(|c| (c.x - p.x).abs() < 1e-3),
+                    "{text:?}: {cursor:?} at {} hits {hit:?} at {:?}",
+                    p.x,
+                    again
+                );
+                if unidirectional && line.level == 0 && layout.width() >= line.content_width() {
+                    assert_eq!(hit, cursor, "{text:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn points_hit_the_nearest_caret() {
+    for (text, layout) in hit_cases() {
+        for line in layout.lines() {
+            let y = line.top + line.height() / 2.0;
+            let stops: Vec<f32> = cursors(&text, line)
+                .into_iter()
+                .flat_map(|cursor| {
+                    let caret = layout.caret(cursor);
+                    [Some(caret.primary), caret.secondary]
+                })
+                .flatten()
+                .map(|caret| caret.x)
+                .collect();
+            for step in 0..=40 {
+                let x = line.x - ADVANCE + (line.width + 2.0 * ADVANCE) * step as f32 / 40.0;
+                let caret = layout.caret(layout.hit_test(x, y));
+                let found = [Some(caret.primary), caret.secondary]
+                    .into_iter()
+                    .flatten()
+                    .map(|c| (c.x - x).abs())
+                    .fold(f32::INFINITY, f32::min);
+                let nearest = stops
+                    .iter()
+                    .map(|s| (s - x).abs())
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    found <= nearest + 1e-3,
+                    "{text:?} at {x}: {found} > {nearest}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn carets_split_at_bidi_boundaries() {
+    let text = "ab \u{5d0}\u{5d1}";
+    let layout = directed(text, f32::INFINITY, None);
+    let caret = |offset| {
+        let caret = layout.caret(Cursor {
+            offset,
+            affinity: Affinity::Downstream,
+        });
+        let x = |c: CaretRect| (c.x / ADVANCE, c.rtl);
+        (x(caret.primary), caret.secondary.map(x))
+    };
+    // Visually a, b, space, ב, א.
+    assert_eq!(caret(0), ((0.0, false), None));
+    assert_eq!(caret(3), ((3.0, false), Some((5.0, true))));
+    assert_eq!(caret(5), ((4.0, true), None));
+    assert_eq!(caret(7), ((5.0, false), Some((3.0, true))));
+    // Hitting the right end lands before א, whose other caret is there.
+    assert_eq!(layout.hit_test(5.0 * ADVANCE, 1.0).offset, 3);
+}
+
+#[test]
+fn affinity_picks_the_line_at_a_soft_break() {
+    let layout = mono("ab cd", 2.5);
+    let at = |affinity| {
+        let caret = layout.caret(Cursor {
+            offset: 3,
+            affinity,
+        });
+        (caret.primary.x / ADVANCE, caret.primary.top)
+    };
+    assert_eq!(at(Affinity::Downstream), (0.0, layout.lines()[1].top));
+    assert_eq!(at(Affinity::Upstream), (3.0, 0.0));
+    let past = layout.hit_test(10.0 * ADVANCE, 1.0);
+    assert_eq!(
+        past,
+        Cursor {
+            offset: 3,
+            affinity: Affinity::Upstream
+        }
+    );
+    // After a separator the cursor stays before it.
+    let layout = mono("ab\ncd", f32::INFINITY);
+    assert_eq!(layout.hit_test(10.0 * ADVANCE, 1.0).offset, 2);
+    // Below the last line, the last line.
+    assert_eq!(layout.hit_test(0.0, 1e6).offset, 3);
+}

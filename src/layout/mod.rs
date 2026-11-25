@@ -2,9 +2,11 @@
 //! style spans resolved into bidi paragraphs and levels (UAX #9),
 //! itemized by paragraph, style span, bidi level, script, and face,
 //! shaped in each item's direction, broken into lines, and each line
-//! reordered into glyph runs, justified, and aligned.
+//! reordered into glyph runs, justified, and aligned; then hit-tested
+//! from points to cursors and cursors to carets.
 
 mod breaking;
+mod hit;
 pub mod itemize;
 mod line;
 mod shaped;
@@ -16,6 +18,7 @@ use crate::shape::{Direction, Feature};
 use crate::unicode::bidi::{self, Paragraph};
 
 use breaking::{Breaker, Broken};
+pub use hit::{Affinity, Caret, CaretRect, Cursor};
 pub use line::{Glyph, GlyphRun, Line};
 use shaped::{Item, is_break, pixels, shape_range};
 
@@ -62,6 +65,7 @@ pub enum Align {
 pub struct ParagraphLayout {
     lines: Vec<Line>,
     width: f32,
+    text_len: usize,
     height: f32,
 }
 
@@ -139,6 +143,8 @@ impl ParagraphLayout {
                 level: paragraph.level,
                 empty: empty_metrics(spans, range.start),
                 justify: (align == Align::Justify && max_width.is_finite()).then_some(max_width),
+                flags: &flags,
+                flags_start: range.start,
             };
             let mut char_start = 0;
             for broken in breaker.lines() {
@@ -163,6 +169,8 @@ impl ParagraphLayout {
                 level: last_level,
                 empty: empty_metrics(spans, text.len()),
                 justify: None,
+                flags: &[],
+                flags_start: text.len(),
             };
             let line = line::place(&context, broken, &[], top);
             top += line.height();
@@ -179,6 +187,7 @@ impl ParagraphLayout {
         ParagraphLayout {
             lines,
             width,
+            text_len: text.len(),
             height: top,
         }
     }

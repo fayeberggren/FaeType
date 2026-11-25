@@ -9,6 +9,7 @@ use crate::unicode::bidi;
 use crate::unicode::props::{self, EastAsianWidth, Script};
 
 use super::breaking::Broken;
+use super::hit;
 use super::shaped::{Cluster, Item, Kind, pixels};
 use super::{Align, StyleSpan};
 
@@ -66,6 +67,32 @@ pub struct Line {
     /// The advance of the white space and separators that end it, which
     /// L1 puts at the paragraph's level, so they sit at its visual end.
     hang: f32,
+    /// Where the separators that end it start: the last offset a cursor
+    /// on it takes.
+    pub(super) content_end: usize,
+    /// Its clusters from left to right, for hit-testing.
+    pub(super) clusters: Vec<VisualCluster>,
+}
+
+/// A cluster of a line, placed.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct VisualCluster {
+    /// Its characters, as byte offsets in the text.
+    pub range: Range<usize>,
+    /// Its left edge and its advance with its justification space.
+    pub x: f32,
+    pub width: f32,
+    /// Its bidi level after L1.
+    pub level: u8,
+    /// The grapheme boundaries inside it, in logical order, each with its
+    /// caret's x.
+    pub stops: Vec<(usize, f32)>,
+}
+
+impl VisualCluster {
+    pub fn rtl(&self) -> bool {
+        self.level % 2 == 1
+    }
 }
 
 impl Line {
@@ -85,6 +112,12 @@ impl Line {
         self.x += dx;
         for glyph in self.runs.iter_mut().flat_map(|run| &mut run.glyphs) {
             glyph.x += dx;
+        }
+        for cluster in &mut self.clusters {
+            cluster.x += dx;
+            for (_, x) in &mut cluster.stops {
+                *x += dx;
+            }
         }
     }
 
@@ -188,6 +221,10 @@ pub(super) struct Context<'a> {
     pub empty: [f32; 3],
     /// The width a line that a soft break ends justifies to, if any.
     pub justify: Option<f32>,
+    /// The paragraph's break flags, which start at byte offset
+    /// `flags_start` of the text.
+    pub flags: &'a [u8],
+    pub flags_start: usize,
 }
 
 /// The line `broken` placed with its top at `top`, given the levels of
@@ -241,13 +278,30 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
         _ => vec![0.0; logical.len()],
     };
 
+    let content_end = logical
+        .iter()
+        .rev()
+        .take_while(|(_, c)| c.kind == Kind::Break)
+        .last()
+        .map_or(broken.range.end, |(_, c)| c.range.start);
+
     let mut x = 0.0;
     let mut runs: Vec<GlyphRun> = Vec::new();
+    let mut clusters = Vec::with_capacity(logical.len());
     let mut current = None;
     for k in bidi::visual_order(&cluster_levels) {
         let (p, cluster) = logical[k];
         let level = cluster_levels[k];
         let extra = extras[k];
+        let rtl = level % 2 == 1;
+        let glyphs_left = if rtl { x + extra } else { x };
+        clusters.push(VisualCluster {
+            range: cluster.range.clone(),
+            x,
+            width: cluster.advance + extra,
+            level,
+            stops: hit::stops(context, &pieces[p], cluster, glyphs_left, rtl),
+        });
         if cluster.kind != Kind::Break && !cluster.glyphs.is_empty() {
             let piece = &pieces[p];
             let item = &context.items[piece.item];
@@ -263,7 +317,7 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
             }
             let glyphs = &mut runs.last_mut().expect("a run was pushed").glyphs;
             let scale = piece.scale;
-            let mut pen = if level % 2 == 1 { x + extra } else { x };
+            let mut pen = glyphs_left;
             for glyph in &piece.glyphs[cluster.glyphs.clone()] {
                 glyphs.push(Glyph {
                     id: glyph.glyph,
@@ -290,5 +344,7 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
         hard_break: broken.hard,
         runs,
         hang,
+        content_end,
+        clusters,
     }
 }
