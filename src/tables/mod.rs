@@ -12,6 +12,8 @@
 
 pub mod cff;
 pub mod cmap;
+pub mod ebdt;
+pub mod eblc;
 pub mod glyf;
 pub mod gvar;
 pub mod kern;
