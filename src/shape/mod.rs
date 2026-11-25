@@ -16,6 +16,7 @@ pub mod fallback;
 pub mod gpos;
 pub mod gsub;
 pub mod hangul;
+pub mod joining;
 pub mod normalize;
 pub mod plan;
 pub mod tag;
