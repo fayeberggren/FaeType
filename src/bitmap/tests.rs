@@ -1,0 +1,687 @@
+use std::borrow::Cow;
+
+use super::*;
+use crate::compress::{adler32, crc32};
+use crate::tables::eblc::tests::{big, eblc, header};
+use crate::tables::sbix::tests::{TestRecord, sbix};
+use crate::tables::tests::{Bytes, sfnt};
+
+/// Units per em of the test faces.
+const UPEM: u16 = 1000;
+
+/// A face of `glyphs` glyphs, each advancing 500 units, with `tables`
+/// and, when `outlines`, a `glyf` whose glyph 1 has one contour in the
+/// bounds (100, −200) to (600, 700). O(bytes).
+fn face(glyphs: u16, outlines: bool, mut tables: Vec<(&'static [u8; 4], Vec<u8>)>) -> Face {
+    let mut head = Bytes::default();
+    head.u32(0x0001_0000)
+        .u32(0)
+        .u32(0)
+        .u32(0x5f0f_3cf5)
+        .u16(0)
+        .u16(UPEM)
+        .bytes(&[0; 16])
+        .bytes(&[0; 8])
+        .u16(0)
+        .u16(8)
+        .i16(2)
+        .i16(0)
+        .i16(0);
+    let mut hhea = Bytes::default();
+    hhea.u32(0x0001_0000)
+        .i16(800)
+        .i16(-200)
+        .bytes(&[0; 26])
+        .u16(glyphs);
+    let mut hmtx = Bytes::default();
+    for _ in 0..glyphs {
+        hmtx.u16(500).i16(0);
+    }
+    let mut maxp = Bytes::default();
+    maxp.u32(0x5000).u16(glyphs);
+    tables.extend([
+        (b"head", head.0),
+        (b"hhea", hhea.0),
+        (b"hmtx", hmtx.0),
+        (b"maxp", maxp.0),
+    ]);
+    if outlines {
+        let mut glyph = Bytes::default();
+        glyph
+            .i16(1)
+            .i16(100)
+            .i16(-200)
+            .i16(600)
+            .i16(700)
+            .u16(0)
+            .u16(0)
+            .u8(0x37)
+            .u8(0)
+            .u8(0)
+            .u8(0);
+        let mut loca = Bytes::default();
+        loca.u16(0).u16(0);
+        for _ in 1..glyphs {
+            loca.u16(glyph.len() as u16 / 2);
+        }
+        tables.extend([(b"glyf", glyph.0), (b"loca", loca.0)]);
+    }
+    tables.sort_by_key(|(tag, _)| **tag);
+    let data = sfnt(0x0001_0000, &tables);
+    Face::parse(Cow::Owned(data), 0).unwrap()
+}
+
+/// Appends a PNG chunk with its length and CRC. O(n).
+fn push_chunk(png: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+    png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    png.extend_from_slice(kind);
+    png.extend_from_slice(body);
+    png.extend_from_slice(&crc32(crc32(0, kind), body).to_be_bytes());
+}
+
+/// An 8-bit RGBA PNG of straight `pixels`, its rows unfiltered in one
+/// stored zlib block. O(n).
+fn png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+    let mut rows = Vec::new();
+    for row in pixels.chunks(4 * width as usize) {
+        rows.push(0);
+        rows.extend_from_slice(row);
+    }
+    let mut zlib = vec![0x78, 0x01, 1];
+    let length = rows.len() as u16;
+    zlib.extend_from_slice(&length.to_le_bytes());
+    zlib.extend_from_slice(&(!length).to_le_bytes());
+    zlib.extend_from_slice(&rows);
+    zlib.extend_from_slice(&adler32(1, &rows).to_be_bytes());
+    let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// A PNG of one opaque color. O(pixels).
+fn solid(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+    png(
+        width,
+        height,
+        &[color[0], color[1], color[2], 255].repeat((width * height) as usize),
+    )
+}
+
+/// An 8 × 8 baseline gray JPEG of sample 128: one block of DC 0. O(1).
+fn jpeg_gray() -> Vec<u8> {
+    let mut file = vec![0xff, 0xd8];
+    let mut segment = |marker: u8, body: &[u8]| {
+        file.extend_from_slice(&[0xff, marker]);
+        file.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
+        file.extend_from_slice(body);
+    };
+    let mut quant = vec![0];
+    quant.extend_from_slice(&[1; 64]);
+    segment(0xdb, &quant);
+    segment(0xc0, &[8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+    // One 1-bit code each: DC size 0, AC end of block.
+    let mut dc = vec![0x00, 1];
+    dc.extend_from_slice(&[0; 15]);
+    dc.push(0);
+    segment(0xc4, &dc);
+    dc[0] = 0x10;
+    segment(0xc4, &dc);
+    segment(0xda, &[1, 1, 0x00, 0, 63, 0]);
+    file.extend_from_slice(&[0b0011_1111, 0xff, 0xd9]);
+    file
+}
+
+/// A SmallGlyphMetrics record.
+fn small(out: &mut Bytes, width: u8, height: u8, x: i8, y: i8, advance: u8) {
+    out.u8(height).u8(width).u8(x as u8).u8(y as u8).u8(advance);
+}
+
+/// A glyph record of image format 17: small metrics and PNG data.
+fn format17(width: u8, height: u8, x: i8, y: i8, advance: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = Bytes::default();
+    small(&mut out, width, height, x, y, advance);
+    out.u32(data.len() as u32).bytes(data);
+    out.0
+}
+
+/// A strike's IndexSubtable to build: its index format, image format,
+/// the metrics formats 2 and 5 hold, and each glyph's record.
+struct Subtable {
+    index_format: u16,
+    image_format: u16,
+    metrics: [u8; 5],
+    glyphs: Vec<(u16, Vec<u8>)>,
+}
+
+fn variable(index_format: u16, image_format: u16, glyphs: Vec<(u16, Vec<u8>)>) -> Subtable {
+    Subtable {
+        index_format,
+        image_format,
+        metrics: [0; 5],
+        glyphs,
+    }
+}
+
+/// `CBLC`/`EBLC` and `CBDT`/`EBDT` of `major` version with one strike per
+/// entry of `strikes`: its ppem, bit depth, and subtables, whose glyphs
+/// are sorted. O(bytes).
+fn strikes(major: u16, strikes: Vec<(u8, u8, Vec<Subtable>)>) -> (Vec<u8>, Vec<u8>) {
+    let mut data = Bytes::default();
+    data.u16(major).u16(0);
+    let mut location = Vec::new();
+    for (ppem, depth, subtables) in strikes {
+        let mut built = Vec::new();
+        for subtable in subtables {
+            let base = data.len() as u32;
+            let first = subtable.glyphs[0].0;
+            let last = subtable.glyphs.last().unwrap().0;
+            let mut index = header(subtable.index_format, subtable.image_format, base);
+            let [width, height, x, y, advance] = subtable.metrics;
+            match subtable.index_format {
+                1 | 3 => {
+                    let mut offset = 0;
+                    for id in first..=last {
+                        if subtable.index_format == 1 {
+                            index.u32(offset);
+                        } else {
+                            index.u16(offset as u16);
+                        }
+                        if let Some((_, record)) = subtable.glyphs.iter().find(|g| g.0 == id) {
+                            data.bytes(record);
+                            offset += record.len() as u32;
+                        }
+                    }
+                    if subtable.index_format == 1 {
+                        index.u32(offset);
+                    } else {
+                        index.u16(offset as u16).u16(0);
+                    }
+                }
+                4 => {
+                    let mut offset = 0;
+                    index.u32(subtable.glyphs.len() as u32);
+                    for (id, record) in &subtable.glyphs {
+                        index.u16(*id).u16(offset);
+                        data.bytes(record);
+                        offset += record.len() as u16;
+                    }
+                    index.u16(0).u16(offset);
+                }
+                _ => {
+                    index.u32(subtable.glyphs[0].1.len() as u32);
+                    big(&mut index, width, height, x as i8, y as i8, advance);
+                    if subtable.index_format == 5 {
+                        index.u32(subtable.glyphs.len() as u32);
+                        for (id, _) in &subtable.glyphs {
+                            index.u16(*id);
+                        }
+                    }
+                    for (_, record) in &subtable.glyphs {
+                        data.bytes(record);
+                    }
+                }
+            }
+            built.push((first, last, index.0));
+        }
+        location.push((ppem, depth, 1, built));
+    }
+    (eblc(major, &location), data.0)
+}
+
+/// A face of 8 glyphs, without outlines, holding `strikes` in `CBLC` and
+/// `CBDT`.
+fn cbdt_face(list: Vec<(u8, u8, Vec<Subtable>)>) -> Face {
+    let (cblc, cbdt) = strikes(3, list);
+    face(8, false, vec![(b"CBLC", cblc), (b"CBDT", cbdt)])
+}
+
+/// The decoded pixels of a PNG in the texture form.
+fn texture(data: &[u8]) -> Vec<u8> {
+    let size = png::size(data).unwrap();
+    let mut out = vec![0; size.bytes()];
+    png::decode(data, Form::Texture, &mut out).unwrap();
+    out
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const GREEN: [u8; 3] = [0, 255, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+
+#[test]
+fn chooses_the_nearest_strike_at_or_above_the_size_else_the_largest() {
+    let small_red = solid(2, 2, RED);
+    let large_green = solid(4, 4, GREEN);
+    let face = cbdt_face(vec![
+        (
+            20,
+            32,
+            vec![variable(
+                1,
+                17,
+                vec![(1, format17(2, 2, 1, 2, 3, &small_red))],
+            )],
+        ),
+        (
+            40,
+            32,
+            vec![variable(
+                1,
+                17,
+                vec![(1, format17(4, 4, 2, 4, 6, &large_green))],
+            )],
+        ),
+    ]);
+    // Exactly a strike's size: its pixels and metrics unchanged.
+    let exact = color_glyph(&face, 1, 40.0).unwrap();
+    assert_eq!((exact.width, exact.height), (4, 4));
+    assert_eq!(exact.pixels, texture(&large_green));
+    assert_eq!((exact.left, exact.top, exact.advance), (2.0, 4.0, 6.0));
+    assert!(!exact.outline_over);
+    // Between the strikes: the larger, scaled down.
+    let between = color_glyph(&face, 1, 30.0).unwrap();
+    assert_eq!((between.width, between.height), (3, 3));
+    assert!(between.pixels.chunks(4).all(|p| p == [0, 255, 0, 255]));
+    assert_eq!(
+        (between.left, between.top, between.advance),
+        (1.5, 3.0, 4.5)
+    );
+    // Below both: the nearer above, halved.
+    let below = color_glyph(&face, 1, 10.0).unwrap();
+    assert_eq!((below.width, below.height), (1, 1));
+    assert_eq!(below.pixels, [255, 0, 0, 255]);
+    assert_eq!(below.advance, 1.5);
+    // Above both: the largest, scaled up.
+    let above = color_glyph(&face, 1, 50.0).unwrap();
+    assert_eq!((above.width, above.height), (5, 5));
+    assert!(above.pixels.chunks(4).all(|p| p == [0, 255, 0, 255]));
+    assert_eq!(above.top, 5.0);
+    // No record: the outline.
+    assert_eq!(color_glyph(&face, 2, 20.0), None);
+    assert_eq!(color_glyph(&face, 8, 20.0), None);
+    assert_eq!(color_glyph(&face, 1, 0.0), None);
+    assert_eq!(color_glyph(&face, 1, f32::NAN), None);
+}
+
+#[test]
+fn skips_records_that_fail_while_other_strikes_still_draw() {
+    let mut corrupt = solid(4, 4, GREEN);
+    let last = corrupt.len() - 20;
+    corrupt[last] ^= 0xff;
+    let mut oversized = solid(1, 1, GREEN);
+    // IHDR's width, 4097, past the image limit.
+    oversized[16..20].copy_from_slice(&4097u32.to_be_bytes());
+    let fixed_crc = crc32(crc32(0, b"IHDR"), &oversized[16..29]);
+    oversized[29..33].copy_from_slice(&fixed_crc.to_be_bytes());
+    let red = solid(2, 2, RED);
+    let face = cbdt_face(vec![
+        (
+            20,
+            32,
+            vec![variable(
+                1,
+                17,
+                vec![
+                    (1, format17(2, 2, 0, 2, 2, &red)),
+                    (2, format17(2, 2, 0, 2, 2, &red)),
+                    (3, format17(2, 2, 0, 2, 2, &red)),
+                    (4, format17(2, 2, 0, 2, 2, &red)),
+                ],
+            )],
+        ),
+        (
+            40,
+            32,
+            vec![variable(
+                1,
+                17,
+                vec![
+                    (1, format17(4, 4, 0, 4, 4, &corrupt)),
+                    (2, format17(1, 1, 0, 4, 4, &oversized)),
+                    // The image's size differs from its metrics.
+                    (3, format17(3, 4, 0, 4, 4, &solid(4, 4, BLUE))),
+                    // A record cut short.
+                    (4, {
+                        let mut out = Bytes::default();
+                        small(&mut out, 1, 1, 0, 1, 1);
+                        out.u8(0x80);
+                        out.0
+                    }),
+                ],
+            )],
+        ),
+    ]);
+    for glyph in 1..=4 {
+        let drawn = color_glyph(&face, glyph, 40.0).unwrap();
+        assert_eq!((drawn.width, drawn.height), (4, 4), "glyph {glyph}");
+        assert!(drawn.pixels.chunks(4).all(|p| p == [255, 0, 0, 255]));
+    }
+}
+
+#[test]
+fn reads_png_formats_18_and_19_and_draws_notdef_for_undecodable_glyphs() {
+    let blue = solid(3, 2, BLUE);
+    let mut format18 = Bytes::default();
+    big(&mut format18, 3, 2, -1, 5, 4);
+    format18.u32(blue.len() as u32).bytes(&blue);
+    let mut format19 = Bytes::default();
+    format19.u32(blue.len() as u32).bytes(&blue);
+    let mut monochrome = Bytes::default();
+    small(&mut monochrome, 1, 1, 0, 1, 1);
+    monochrome.u8(0x80);
+    let face = cbdt_face(vec![(
+        10,
+        32,
+        vec![
+            variable(1, 17, vec![(0, format17(2, 2, 0, 2, 2, &solid(2, 2, RED)))]),
+            variable(4, 18, vec![(2, format18.0)]),
+            Subtable {
+                index_format: 5,
+                image_format: 19,
+                metrics: [3, 2, 2, 7, 5],
+                glyphs: vec![(4, format19.0.clone())],
+            },
+            Subtable {
+                index_format: 2,
+                image_format: 19,
+                metrics: [3, 2, 0, 2, 3],
+                glyphs: vec![(5, format19.0)],
+            },
+            variable(3, 1, vec![(6, monochrome.0)]),
+        ],
+    )]);
+    let eighteen = color_glyph(&face, 2, 10.0).unwrap();
+    assert_eq!((eighteen.width, eighteen.height), (3, 2));
+    assert_eq!(
+        (eighteen.left, eighteen.top, eighteen.advance),
+        (-1.0, 5.0, 4.0)
+    );
+    let nineteen = color_glyph(&face, 4, 20.0).unwrap();
+    assert_eq!((nineteen.width, nineteen.height), (6, 4));
+    assert_eq!(
+        (nineteen.left, nineteen.top, nineteen.advance),
+        (4.0, 14.0, 10.0)
+    );
+    assert_eq!(color_glyph(&face, 5, 10.0).unwrap().advance, 3.0);
+    // A monochrome record in a face without outlines: `.notdef`'s bitmap.
+    let notdef = color_glyph(&face, 6, 10.0).unwrap();
+    assert_eq!((notdef.width, notdef.height), (2, 2));
+    assert_eq!(notdef.pixels[..4], [255, 0, 0, 255]);
+    // No record at all: nothing to draw.
+    assert_eq!(color_glyph(&face, 7, 10.0), None);
+}
+
+#[test]
+fn caps_the_pixels_a_glyph_decodes() {
+    let data = solid(2, 2, RED);
+    let mut budget = 5;
+    assert!(decode(&data, false, None, &mut budget).is_some());
+    assert_eq!(budget, 1);
+    assert!(decode(&data, false, None, &mut budget).is_none());
+    assert_eq!(budget, 1);
+    // A failing decode spends its pixels too.
+    let mut corrupt = data.clone();
+    let at = corrupt.len() - 20;
+    corrupt[at] ^= 0xff;
+    let mut budget = 8;
+    assert!(decode(&corrupt, false, None, &mut budget).is_none());
+    assert_eq!(budget, 4);
+    assert!(decode(&data, false, Some((2, 3)), &mut budget).is_none());
+    assert_eq!(budget, 4);
+}
+
+/// A face of 8 glyphs with outlines and an `sbix` table of `flags` with
+/// `strikes`.
+fn sbix_face(flags: u16, strikes: &[(u16, Vec<TestRecord>)]) -> Face {
+    face(8, true, vec![(b"sbix", sbix(flags, 8, strikes))])
+}
+
+/// Checks a glyph's left, top, and advance, within rounding.
+fn assert_placed(glyph: &ColorGlyph, expected: [f32; 3]) {
+    let placed = [glyph.left, glyph.top, glyph.advance];
+    assert!(
+        placed
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| (a - b).abs() < 1e-4),
+        "{placed:?} for {expected:?}"
+    );
+}
+
+fn record(origin: [i16; 2], kind: &[u8; 4], data: Vec<u8>) -> TestRecord {
+    Some((origin, *kind, data))
+}
+
+#[test]
+fn draws_sbix_png_jpeg_and_dupe_records_at_their_origins() {
+    let red = solid(4, 4, RED);
+    let glyphs = |large: bool| -> Vec<TestRecord> {
+        let image = if large {
+            solid(8, 8, GREEN)
+        } else {
+            red.clone()
+        };
+        vec![
+            None,
+            record([2, -3], b"png ", image.clone()),
+            record([0, 0], b"dupe", vec![0, 1]),
+            record([0, 0], b"dupe", vec![0, 2]),
+            if large {
+                record([0, 0], b"emjc", vec![1, 2, 3])
+            } else {
+                record([1, 1], b"png ", image.clone())
+            },
+            record([0, 0], b"tiff", vec![1, 2, 3]),
+            record([0, 0], b"jpg ", jpeg_gray()),
+            record([0, 0], b"png ", vec![0x89, b'P']),
+        ]
+    };
+    let face = sbix_face(3, &[(20, glyphs(false)), (40, glyphs(true))]);
+    // Glyph 1 has a contour: the origin at its bounds' lower left, 4 and
+    // −8 px at 40 ppem, plus the offsets in strike pixels.
+    let one = color_glyph(&face, 1, 40.0).unwrap();
+    assert_eq!((one.width, one.height), (8, 8));
+    assert_eq!(one.pixels, texture(&solid(8, 8, GREEN)));
+    assert_placed(&one, [6.0, -3.0, 20.0]);
+    assert!(one.outline_over);
+    // Scaled by 3/4: the offsets scale with the image, the bounds with
+    // the size.
+    let scaled = color_glyph(&face, 1, 30.0).unwrap();
+    assert_eq!((scaled.width, scaled.height), (6, 6));
+    assert_placed(&scaled, [4.5, -2.25, 15.0]);
+    // A dupe draws its glyph's record, at its own (empty) outline's origin.
+    let dupe = color_glyph(&face, 2, 40.0).unwrap();
+    assert_eq!(dupe.pixels, one.pixels);
+    assert_placed(&dupe, [2.0, 5.0, 20.0]);
+    // A dupe of a dupe, `tiff`, and a corrupt PNG in every strike: the
+    // outline.
+    assert_eq!(color_glyph(&face, 3, 40.0), None);
+    assert_eq!(color_glyph(&face, 5, 40.0), None);
+    assert_eq!(color_glyph(&face, 7, 40.0), None);
+    // `emjc` is skipped for the next strike that decodes.
+    let skipped = color_glyph(&face, 4, 40.0).unwrap();
+    assert_eq!((skipped.width, skipped.height), (8, 8));
+    assert!(skipped.pixels.chunks(4).all(|p| p == [255, 0, 0, 255]));
+    assert_placed(&skipped, [2.0, 10.0, 20.0]);
+    // JPEG.
+    let jpeg = color_glyph(&face, 6, 20.0).unwrap();
+    assert_eq!((jpeg.width, jpeg.height), (8, 8));
+    assert!(jpeg.pixels.chunks(4).all(|p| p == [128, 128, 128, 255]));
+    assert_eq!(color_glyph(&face, 0, 20.0), None);
+    // Without the flag, no outline over the bitmap.
+    let plain = sbix_face(1, &[(20, glyphs(false))]);
+    assert!(!color_glyph(&plain, 1, 20.0).unwrap().outline_over);
+}
+
+#[test]
+fn prefers_cbdt_to_sbix() {
+    let (cblc, cbdt) = strikes(
+        3,
+        vec![(
+            20,
+            32,
+            vec![variable(
+                1,
+                17,
+                vec![(1, format17(2, 2, 0, 2, 2, &solid(2, 2, RED)))],
+            )],
+        )],
+    );
+    let mut records = vec![None; 8];
+    records[1] = record([0, 0], b"png ", solid(2, 2, BLUE));
+    records[2] = record([0, 0], b"png ", solid(2, 2, BLUE));
+    let face = face(
+        8,
+        false,
+        vec![
+            (b"CBLC", cblc),
+            (b"CBDT", cbdt),
+            (b"sbix", sbix(1, 8, &[(20, records)])),
+        ],
+    );
+    assert_eq!(
+        color_glyph(&face, 1, 20.0).unwrap().pixels[..3],
+        [255, 0, 0]
+    );
+    assert_eq!(
+        color_glyph(&face, 2, 20.0).unwrap().pixels[..3],
+        [0, 0, 255]
+    );
+}
+
+/// A face of 8 glyphs with outlines and `EBLC` and `EBDT` of `strikes`.
+fn ebdt_face(list: Vec<(u8, u8, Vec<Subtable>)>) -> Face {
+    let (eblc, ebdt) = strikes(2, list);
+    face(8, true, vec![(b"EBLC", eblc), (b"EBDT", ebdt)])
+}
+
+#[test]
+fn draws_ebdt_glyphs_only_at_their_strike_size_while_enabled() {
+    // Glyph 1: a 3 × 2 monochrome bitmap; 2: a composite of it twice; 3: a
+    // composite of itself; 4: a composite of a glyph without a bitmap.
+    let mut one = Bytes::default();
+    small(&mut one, 3, 2, 1, 2, 4);
+    one.u8(0b1010_0000).u8(0b0100_0000);
+    let composite = |components: &[(u16, i8, i8)]| {
+        let mut out = Bytes::default();
+        small(&mut out, 5, 3, 0, 3, 6);
+        out.u8(0).u16(components.len() as u16);
+        for &(glyph, x, y) in components {
+            out.u16(glyph).u8(x as u8).u8(y as u8);
+        }
+        out.0
+    };
+    let face = ebdt_face(vec![
+        (
+            12,
+            1,
+            vec![
+                variable(1, 1, vec![(1, one.0)]),
+                variable(
+                    4,
+                    8,
+                    vec![
+                        (2, composite(&[(1, 0, 0), (1, 2, 1)])),
+                        (3, composite(&[(3, 0, 0)])),
+                        (4, composite(&[(7, 0, 0)])),
+                    ],
+                ),
+            ],
+        ),
+        (
+            16,
+            8,
+            vec![Subtable {
+                index_format: 2,
+                image_format: 5,
+                metrics: [2, 1, -1i8 as u8, 1, 3],
+                glyphs: vec![(1, vec![0x40, 0xff])],
+            }],
+        ),
+    ]);
+    let on = EmbeddedBitmap::default();
+    let glyph = coverage_glyph(&face, 1, 12.0, on).unwrap();
+    assert_eq!(
+        glyph,
+        CoverageGlyph {
+            width: 3,
+            height: 2,
+            coverage: vec![255, 0, 255, 0, 255, 0],
+            left: 1,
+            top: 2,
+            advance: 4,
+        }
+    );
+    let composite = coverage_glyph(&face, 2, 12.0, on).unwrap();
+    assert_eq!(
+        (composite.width, composite.height, composite.advance),
+        (5, 3, 6)
+    );
+    #[rustfmt::skip]
+    let expected = [
+        255, 0, 255, 0, 0,
+        0, 255, 255, 0, 255,
+        0, 0, 0, 255, 0,
+    ];
+    assert_eq!(composite.coverage, expected);
+    assert_eq!(coverage_glyph(&face, 3, 12.0, on), None);
+    assert_eq!(coverage_glyph(&face, 4, 12.0, on), None);
+    // 8 bits deep, metrics from the index.
+    let gray = coverage_glyph(&face, 1, 16.0, on).unwrap();
+    assert_eq!(gray.coverage, [0x40, 0xff]);
+    assert_eq!((gray.left, gray.top, gray.advance), (-1, 1, 3));
+    // Other sizes, and the setting off: the outline.
+    assert_eq!(coverage_glyph(&face, 1, 13.0, on), None);
+    assert_eq!(coverage_glyph(&face, 1, 12.5, on), None);
+    assert_eq!(coverage_glyph(&face, 1, 12.0, EmbeddedBitmap(false)), None);
+    assert_eq!(coverage_glyph(&face, 5, 12.0, on), None);
+    // EBDT glyphs are not color glyphs.
+    assert_eq!(color_glyph(&face, 1, 12.0), None);
+}
+
+#[test]
+fn ignores_malformed_tables() {
+    let (cblc, cbdt) = strikes(
+        3,
+        vec![(
+            20,
+            32,
+            vec![variable(
+                1,
+                17,
+                vec![(1, format17(2, 2, 0, 2, 2, &solid(2, 2, RED)))],
+            )],
+        )],
+    );
+    // Each truncation of CBDT, and of CBLC, draws or skips, never panics.
+    for cut in 0..cbdt.len() {
+        let face = face(
+            8,
+            false,
+            vec![(b"CBLC", cblc.clone()), (b"CBDT", cbdt[..cut].to_vec())],
+        );
+        assert_eq!(color_glyph(&face, 1, 20.0), None, "CBDT cut at {cut}");
+    }
+    for cut in 0..cblc.len() {
+        let face = face(
+            8,
+            false,
+            vec![(b"CBLC", cblc[..cut].to_vec()), (b"CBDT", cbdt.clone())],
+        );
+        assert_eq!(color_glyph(&face, 1, 20.0), None, "CBLC cut at {cut}");
+    }
+    let table = sbix(
+        1,
+        8,
+        &[(20, vec![record([0, 0], b"png ", solid(2, 2, RED)); 8])],
+    );
+    for cut in 0..table.len() {
+        let face = face(8, true, vec![(b"sbix", table[..cut].to_vec())]);
+        let _ = color_glyph(&face, 1, 20.0);
+    }
+}

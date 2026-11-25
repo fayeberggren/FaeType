@@ -3,6 +3,7 @@
 //! whose Status table lists the parts not built yet).
 
 pub mod atlas;
+pub mod bitmap;
 pub mod compress;
 pub mod container;
 pub mod face;
