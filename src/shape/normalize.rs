@@ -1,7 +1,8 @@
 //! Shaping's normalization (`docs/design.md`, Shaping, step 1), as
 //! HarfBuzz's `hb-ot-shape-normalize.cc` does it: decompose each
 //! character to the shortest form the font covers, reorder marks by
-//! modified combining class, and recompose a mark with its starter where
+//! modified combining class (and, for the Arabic shaper, modifier
+//! combining marks to the front), and recompose a mark with its starter where
 //! the font has the composite; then map each character to its glyph, a
 //! variation sequence through `cmap` format 14. Spaces the font lacks take
 //! the space glyph with a width fallback, and U+2011 takes U+2010's
@@ -11,8 +12,9 @@ use crate::face::Face;
 use crate::tables::cmap::Variant;
 use crate::unicode::normalize;
 
+use super::arabic;
 use super::buffer::{Buffer, GlyphInfo, scratch, uflag};
-use super::plan::Normalization;
+use super::plan::{Normalization, Plan, Shaper};
 use super::unicode;
 
 /// The longest run of marks that is reordered, as HarfBuzz's
@@ -177,12 +179,14 @@ fn variation_selector_cluster(face: &Face, buffer: &mut Buffer, end: usize) {
     }
 }
 
-/// Normalizes the run and maps its characters to glyphs, in `mode`.
-/// O(n + Σ mark runs², each run at most 32 long).
-pub fn normalize(face: &Face, buffer: &mut Buffer, mode: Normalization) {
+/// Normalizes the run and maps its characters to glyphs, as `plan`'s
+/// shaper asks: in its mode, with its mark reordering. O(n + Σ mark runs²,
+/// each run at most 32 long).
+pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
     if buffer.is_empty() {
         return;
     }
+    let mode = plan.shaper.normalization();
     let always_short_circuit = mode == Normalization::None;
     let might_short_circuit = true;
 
@@ -247,6 +251,9 @@ pub fn normalize(face: &Face, buffer: &mut Buffer, mode: Normalization) {
             }
             if end - i <= MAX_COMBINING_MARKS {
                 buffer.sort(i, end, GlyphInfo::combining_class);
+                if plan.shaper == Shaper::Arabic {
+                    arabic::reorder_marks(buffer, i, end);
+                }
             }
             i = end;
         }

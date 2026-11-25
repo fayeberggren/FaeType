@@ -81,10 +81,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "Arabic presentation-form fallback (design.md, Tests)",
     ),
     (
-        "arabic-mark-order.tests",
-        "Arabic modifier combining mark reordering, the next step",
-    ),
-    (
         "arabic-stch.tests",
         "stretching for the Syriac Abbreviation Mark, a later step",
     ),

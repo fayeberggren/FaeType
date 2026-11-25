@@ -229,8 +229,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
 
     // Substitute.
     rotate_chars(&mut buffer, &plan, face, run.direction);
-    let mode = plan.shaper.normalization();
-    normalize::normalize(face, &mut buffer, mode);
+    normalize::normalize(face, &mut buffer, &plan);
     setup_masks(&mut buffer, &plan, features, run);
     if plan.fallback_mark_positioning {
         fallback::recategorize_marks(&mut buffer);
