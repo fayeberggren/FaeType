@@ -4,12 +4,13 @@
 //! the script shaper's preprocessing, normalization and glyph mapping,
 //! `GSUB` (or `morx` for a face without it), default advances, `GPOS` (or
 //! `kern` and the fallbacks), and the hiding of default-ignorables. Level
-//! 1 has the default and Hangul shapers; runs of scripts with shapers of
-//! levels 2 and 3 take the default shaper.
+//! 1 has the default and Hangul shapers, level 2 the Arabic shaper; runs
+//! of scripts with shapers of level 3 take the default shaper.
 
 pub mod aat;
 pub mod accel;
 pub mod apply;
+pub mod arabic;
 pub mod buffer;
 pub mod cache;
 pub mod fallback;
@@ -230,7 +231,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
     rotate_chars(&mut buffer, &plan, face, run.direction);
     let mode = plan.shaper.normalization();
     normalize::normalize(face, &mut buffer, mode);
-    setup_masks(&mut buffer, &plan, features);
+    setup_masks(&mut buffer, &plan, features, run);
     if plan.fallback_mark_positioning {
         fallback::recategorize_marks(&mut buffer);
     }
@@ -495,7 +496,7 @@ fn rotate_chars(buffer: &mut Buffer, plan: &Plan, face: &crate::face::Face, targ
 
 /// Sets the masks of fractions around U+2044, of the shaper, and of the
 /// user's ranged features. O(n × features).
-fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature]) {
+fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature], run: &Run) {
     if buffer.scratch & scratch::HAS_FRACTION_SLASH != 0 && plan.has_frac {
         let (pre, post) = if buffer.direction.is_backward() {
             (
@@ -537,8 +538,19 @@ fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature]) {
             }
         }
     }
-    if plan.shaper == Shaper::Hangul {
-        hangul::setup_masks(plan, buffer);
+    match plan.shaper {
+        Shaper::Hangul => hangul::setup_masks(plan, buffer),
+        Shaper::Arabic => {
+            let before = &run.text[..run.range.start];
+            let after = &run.text[run.range.end..];
+            arabic::setup_masks(
+                plan,
+                buffer,
+                joining::context_class(before.chars().rev().take(CONTEXT)),
+                joining::context_class(after.chars().take(CONTEXT)),
+            );
+        }
+        _ => {}
     }
     for feature in features.iter().filter(|f| !f.is_global()) {
         let (mask, shift) = plan.mask(feature.tag);

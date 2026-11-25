@@ -44,11 +44,14 @@ impl Feature {
     }
 }
 
-/// The script shapers of level 1.
+/// The script shapers built: those of level 1, and the Arabic shaper of
+/// level 2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shaper {
     Default,
     Hangul,
+    /// Arabic and Syriac.
+    Arabic,
     /// The default shaper without mark zeroing or fallback positioning,
     /// which a `morx` face gets for scripts with their own shaper.
     Dumber,
@@ -76,13 +79,13 @@ impl Shaper {
     pub fn normalization(self) -> Normalization {
         match self {
             Shaper::Hangul => Normalization::None,
-            Shaper::Default | Shaper::Dumber => Normalization::ComposedDiacritics,
+            Shaper::Default | Shaper::Arabic | Shaper::Dumber => Normalization::ComposedDiacritics,
         }
     }
 
     pub fn zero_marks(self) -> ZeroMarks {
         match self {
-            Shaper::Default => ZeroMarks::ByGdefLate,
+            Shaper::Default | Shaper::Arabic => ZeroMarks::ByGdefLate,
             Shaper::Hangul | Shaper::Dumber => ZeroMarks::None,
         }
     }
@@ -93,14 +96,14 @@ impl Shaper {
 }
 
 /// Whether `script` has a shaper of levels 2 or 3, for the `gsub_script`
-/// the font's `GSUB` chose, by HarfBuzz's `hb_ot_shaper_categorize`. Those
-/// runs take the default shaper until those levels exist. O(1).
+/// the font's `GSUB` chose (`None` for a font without `GSUB` or without
+/// a fitting script), by HarfBuzz's `hb_ot_shaper_categorize`. O(1).
 pub fn complex_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
     use Script::*;
     let generic = |tag: Option<Tag>| tag == Some(DFLT) || tag == Some(LATN);
     match script {
         Arabic => true,
-        Syriac => gsub_script.is_some_and(|tag| tag != DFLT),
+        Syriac => gsub_script != Some(DFLT),
         Thai | Lao | Hebrew | Khmer => true,
         Bengali | Devanagari | Gujarati | Gurmukhi | Kannada | Malayalam | Oriya | Tamil
         | Telugu => !generic(gsub_script),
@@ -120,6 +123,51 @@ pub fn complex_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
         | Seal => !generic(gsub_script),
         _ => false,
     }
+}
+
+/// Whether `script` has a shaper of level 3, which is not built yet: its
+/// runs take the default shaper until it is. O(1).
+pub fn unbuilt_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
+    complex_shaper(script, gsub_script) && !matches!(script, Script::Arabic | Script::Syriac)
+}
+
+/// The shaper of `script` for the `gsub_script` the font's `GSUB` chose,
+/// before a `morx` face replaces it. O(1).
+fn categorize(script: Script, gsub_script: Option<Tag>) -> Shaper {
+    match script {
+        Script::Hangul => Shaper::Hangul,
+        Script::Arabic | Script::Syriac if complex_shaper(script, gsub_script) => Shaper::Arabic,
+        _ => Shaper::Default,
+    }
+}
+
+/// Adds the Arabic shaper's features in their stages, as HarfBuzz's
+/// Arabic shaper orders them after Microsoft's Arabic and Syriac
+/// specifications: `ccmp` and `locl`, each joining form alone, `rlig`,
+/// `rclt` and `calt`, and `mset`. `ccmp`, `locl`, `rlig`, `rclt`, and
+/// `calt` treat ZWJ as a glyph to match, so it breaks their ligatures as
+/// ZWNJ does, as Unicode asks of Arabic. O(1).
+fn arabic_features(builder: &mut Builder, script: Script) {
+    use super::joining::FEATURES;
+    // The direction and fraction features take a stage before `ccmp`.
+    builder.stage[GSUB] += 1;
+    builder.enable(b"ccmp", fflag::MANUAL_ZWJ, 1);
+    builder.enable(b"locl", fflag::MANUAL_ZWJ, 1);
+    builder.stage[GSUB] += 1;
+    for tag in FEATURES {
+        builder.add(tag, 0, 1);
+        builder.stage[GSUB] += 1;
+    }
+    builder.enable(b"rlig", fflag::MANUAL_ZWJ, 1);
+    // HarfBuzz pauses after `rlig` for its presentation-form fallback,
+    // for Arabic only.
+    if script == Script::Arabic {
+        builder.stage[GSUB] += 1;
+    }
+    builder.enable(b"rclt", fflag::MANUAL_ZWJ, 1);
+    builder.enable(b"calt", fflag::MANUAL_ZWJ, 1);
+    builder.stage[GSUB] += 1;
+    builder.enable(b"mset", 0, 1);
 }
 
 /// What a plan depends on.
@@ -218,6 +266,9 @@ pub struct Plan {
     /// `calt`'s.
     pub jamo_masks: [u32; 4],
     pub calt_mask: u32,
+    /// The mask of each joining form, by the form's number in
+    /// [`joining`](super::joining), 0 for none.
+    pub form_masks: [u32; 8],
     /// The feature flags of each `morx` chain, when `morx` applies.
     pub morx_flags: Vec<u32>,
 }
@@ -372,14 +423,12 @@ pub fn build(
     // `morx` applies only to faces without `GSUB`, which FæType prefers
     // (`docs/design.md`, Tables).
     let apply_morx = layout.morx.is_some() && tables[GSUB].is_none();
-    let categorized = match key.script {
-        Script::Hangul => Shaper::Hangul,
-        _ => Shaper::Default,
-    };
+    let categorized = categorize(key.script, chosen_script[GSUB]);
     let complex = complex_shaper(key.script, chosen_script[GSUB]);
     // Mark zeroing and fallback positioning follow the script's own
     // shaper, even when `morx` replaces it; of the complex shapers, the
-    // Arabic and Hebrew ones position marks by fallback.
+    // Arabic and Hebrew ones position marks by fallback, and the
+    // unbuilt ones zero marks as the default shaper does.
     let script_zero_marks = categorized.zero_marks() != ZeroMarks::None;
     let script_fallback_position = if complex {
         matches!(key.script, Script::Arabic | Script::Syriac | Script::Hebrew)
@@ -414,10 +463,14 @@ pub fn build(
     builder.enable(b"rand", fflag::RANDOM, MAX_VALUE);
     builder.enable(b"Harf", 0, 1);
     builder.enable(b"HARF", 0, 1);
-    if shaper == Shaper::Hangul {
-        for tag in [b"ljmo", b"vjmo", b"tjmo"] {
-            builder.add(tag, 0, 1);
+    match shaper {
+        Shaper::Hangul => {
+            for tag in [b"ljmo", b"vjmo", b"tjmo"] {
+                builder.add(tag, 0, 1);
+            }
         }
+        Shaper::Arabic => arabic_features(&mut builder, key.script),
+        _ => {}
     }
     builder.enable(b"Buzz", 0, 1);
     builder.enable(b"BUZZ", 0, 1);
@@ -652,6 +705,7 @@ pub fn build(
         kern_mask: 0,
         jamo_masks: [0; 4],
         calt_mask: 0,
+        form_masks: [0; 8],
         morx_flags: Vec::new(),
         key,
     };
@@ -668,6 +722,9 @@ pub fn build(
         plan.one_mask(Tag::new(b"vjmo")),
         plan.one_mask(Tag::new(b"tjmo")),
     ];
+    for (form, tag) in super::joining::FEATURES.iter().enumerate() {
+        plan.form_masks[form + 1] = plan.one_mask(Tag::new(tag));
+    }
 
     // Who positions: GPOS, else kern, else the fallbacks.
     let has_gpos_kern = plan.feature_index(GPOS, Tag::new(b"kern")).is_some();

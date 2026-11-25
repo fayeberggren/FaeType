@@ -10,8 +10,8 @@
 //! from passes: the tables FæType does not read, vertical and rotated
 //! layout, other shaping backends, HarfBuzz output options, Zawgyi, and
 //! Arabic presentation-form fallback, as `docs/design.md` excludes them;
-//! and the runs whose script takes a shaper of capability levels 2 or 3,
-//! which are not built yet (`docs/design.md`, Status). A line whose run starts
+//! and the runs whose script takes a shaper of capability level 3, which
+//! is not built yet (`docs/design.md`, Status). A line whose run starts
 //! with a mark and that `hb-shape` shapes without `--bot` is counted
 //! apart too: FæType treats a run that starts its text as the start of a
 //! paragraph, where such a mark takes a dotted circle (`docs/design.md`,
@@ -79,6 +79,14 @@ const EXCLUDED: &[(&str, &str)] = &[
     (
         "arabic-fallback-shaping.tests",
         "Arabic presentation-form fallback (design.md, Tests)",
+    ),
+    (
+        "arabic-mark-order.tests",
+        "Arabic modifier combining mark reordering, the next step",
+    ),
+    (
+        "arabic-stch.tests",
+        "stretching for the Syriac Abbreviation Mark, a later step",
     ),
 ];
 
@@ -663,8 +671,8 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
         }
         _ => Direction::LeftToRight,
     });
-    if plan::complex_shaper(script, gsub_script(&face, script, &options.language)) {
-        return Outcome::Skip("a shaper of level 2 or 3, not built yet".into());
+    if plan::unbuilt_shaper(script, gsub_script(&face, script, &options.language)) {
+        return Outcome::Skip("a shaper of level 3, not built yet".into());
     }
     let leading_mark = options.before.is_empty()
         && input.first().is_some_and(|&u| {
