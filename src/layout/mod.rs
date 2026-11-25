@@ -114,17 +114,19 @@ impl ParagraphLayout {
         for range in bidi::paragraphs(text) {
             let paragraph = Paragraph::new(&text[range.clone()], base);
             last_level = paragraph.level;
+            let cj = spans
+                .iter()
+                .filter(|span| span.range.start < range.end && range.start < span.range.end)
+                .all(|span| chinese_or_japanese(&span.style.language));
+            let flags = breaking::flags(&text[range.clone()], cj);
             let first = items.len();
-            items.extend(paragraph_items(text, &range, spans, &paragraph.levels));
+            let levels = &paragraph.levels;
+            items.extend(paragraph_items(text, &range, spans, levels, &flags));
             for (index, item) in items.iter().enumerate().skip(first) {
                 let style = &spans[item.span].style;
                 let piece = item.range.clone();
                 shaped.push(shape_range(text, &range, index, item, style, piece));
             }
-            let cj = items[first..]
-                .iter()
-                .all(|item| chinese_or_japanese(&spans[item.span].style.language));
-            let flags = breaking::flags(&text[range.clone()], cj);
             let breaker = Breaker {
                 text,
                 paragraph: range.clone(),
@@ -210,13 +212,15 @@ impl ParagraphLayout {
 }
 
 /// The items of the bidi paragraph `text[paragraph]`, whose characters
-/// have `levels`: its runs of one style span and level, itemized by
-/// script and face. O(n × faces).
+/// have `levels` and which has the break `flags`: its runs of one style
+/// span and level between mandatory breaks, so no cluster holds one,
+/// itemized by script and face. O(n × faces).
 fn paragraph_items(
     text: &str,
     paragraph: &Range<usize>,
     spans: &[StyleSpan],
     levels: &[u8],
+    flags: &[u8],
 ) -> Vec<Item> {
     let local = &text[paragraph.clone()];
     let mut runs: Vec<(Range<usize>, usize, u8)> = Vec::new();
@@ -226,8 +230,9 @@ fn paragraph_items(
             span += 1;
         }
         let end = offset + c.len_utf8();
+        let mandatory = flags[offset] & breaking::MANDATORY != 0;
         match runs.last_mut() {
-            Some((range, s, l)) if *s == span && *l == level => range.end = end,
+            Some((range, s, l)) if *s == span && *l == level && !mandatory => range.end = end,
             _ => runs.push((offset..end, span, level)),
         }
     }

@@ -101,6 +101,10 @@ fn mandatory_breaks_end_lines() {
     let text = "ab\n";
     assert_eq!(texts(&mono(text, 10.0), text), ["ab\n", ""]);
     assert_eq!(texts(&mono("", 10.0), ""), [""]);
+    // A mark after a line tabulation, which UAX #14 breaks after, starts
+    // the next line rather than joining its cluster.
+    let text = "a\u{b}\u{308}b";
+    assert_eq!(texts(&mono(text, 10.0), text), ["a\u{b}", "\u{308}b"]);
     let layout = mono("ab cd", 2.5);
     assert_eq!(
         layout
