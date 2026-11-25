@@ -746,6 +746,44 @@ impl FaceInstance {
         })
     }
 
+    /// Flattens `glyph` under `transform`, from font units to device
+    /// pixels, into `polygons` ([flattening](super::flatten)). O(p + s)
+    /// for p outline points and s flattened segments.
+    pub fn polygons(
+        &self,
+        glyph: u16,
+        transform: Transform,
+        scratch: &mut Scratch,
+        polygons: &mut Polygons,
+    ) -> Result<Info> {
+        let mut commands = std::mem::take(&mut scratch.commands);
+        commands.clear();
+        let info = self.outline(glyph, transform, scratch, &mut commands);
+        if info.is_ok() {
+            flatten::flatten(&commands, polygons);
+        }
+        scratch.commands = commands;
+        info
+    }
+
+    /// Whether the path renderer supersamples `polygons`, the flattening
+    /// of an outline `info` describes: the [overlap flag](super::overlap)
+    /// of its entry. O(s log s) for s segments when the overlap test runs,
+    /// else O(1).
+    pub fn overlap(&self, info: Info, polygons: &Polygons) -> bool {
+        let face = &self.0.face;
+        match info.kind {
+            _ if face.bundled => overlap::overlaps(polygons),
+            Kind::Glyf { components } => {
+                info.overlap_flag
+                    || ((!face.fvar.axes.is_empty() || components >= 2)
+                        && overlap::overlaps(polygons))
+            }
+            Kind::Cff2 => overlap::overlaps(polygons),
+            Kind::Cff => false,
+        }
+    }
+
     /// The coverage lines of `glyph` at `size` device pixels per em, its
     /// pen at `phase` device pixels right of and below a whole pixel, into
     /// `lines`, relative to its raster's corner and four times as large
@@ -766,26 +804,22 @@ impl FaceInstance {
         let face = &self.0.face;
         let scale = size / f32::from(face.head.units_per_em);
         let transform = [scale, 0.0, 0.0, -scale, phase[0], phase[1]];
-        let mut commands = std::mem::take(&mut scratch.commands);
-        commands.clear();
-        let info = match self.outline(glyph, transform, scratch, &mut commands) {
+        let mut polygons = std::mem::take(&mut scratch.polygons);
+        polygons.clear();
+        let info = match self.polygons(glyph, transform, scratch, &mut polygons) {
             Ok(info) => info,
             Err(error) => {
                 face.log_once(glyph, error);
-                commands.clear();
-                match self.outline(0, transform, scratch, &mut commands) {
+                polygons.clear();
+                match self.polygons(0, transform, scratch, &mut polygons) {
                     Ok(info) => info,
                     Err(_) => {
-                        scratch.commands = commands;
+                        scratch.polygons = polygons;
                         return None;
                     }
                 }
             }
         };
-        let mut polygons = std::mem::take(&mut scratch.polygons);
-        polygons.clear();
-        flatten::flatten(&commands, &mut polygons);
-        scratch.commands = commands;
         let result = polygons.bounds().and_then(|[x0, y0, x1, y1]| {
             let (left, top) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
             let (right, bottom) = (-(-x1).div_euclid(UNIT), -(-y1).div_euclid(UNIT));
@@ -798,16 +832,7 @@ impl FaceInstance {
             {
                 return None;
             }
-            let overlap = match info.kind {
-                _ if face.bundled => overlap::overlaps(&polygons),
-                Kind::Glyf { components } => {
-                    info.overlap_flag
-                        || ((!face.fvar.axes.is_empty() || components >= 2)
-                            && overlap::overlaps(&polygons))
-                }
-                Kind::Cff2 => overlap::overlaps(&polygons),
-                Kind::Cff => false,
-            };
+            let overlap = self.overlap(info, &polygons);
             let factor = if overlap { SUPERSAMPLE as i32 } else { 1 };
             polygons.lines([left * UNIT, top * UNIT], factor, lines);
             Some(GlyphRaster {
