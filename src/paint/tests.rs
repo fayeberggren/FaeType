@@ -1,0 +1,918 @@
+//! The paint pipeline against `f64` evaluations of the formulas it
+//! implements: the Porter–Duff and blend formulas of Compositing and
+//! Blending Level 1, the OpenType colour line and gradient rules, and
+//! bilinear filtering, each written out here independently of the
+//! executor.
+
+use super::*;
+use crate::raster::FillRule;
+
+/// sRGB decoding and encoding in `f64`.
+fn decode(v: f64) -> f64 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn encode(v: f64) -> f64 {
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// A premultiplied linear-light colour in the atlas encoding.
+fn atlas(c: [f64; 4]) -> [f64; 4] {
+    let a = c[3].clamp(0.0, 1.0);
+    [
+        encode(c[0].clamp(0.0, a)) * 255.0,
+        encode(c[1].clamp(0.0, a)) * 255.0,
+        encode(c[2].clamp(0.0, a)) * 255.0,
+        a * 255.0,
+    ]
+}
+
+/// A premultiplied sRGB-encoded colour in the atlas encoding.
+fn atlas_srgb(c: [f64; 4]) -> [f64; 4] {
+    let a = c[3];
+    if a <= 0.0 {
+        return [0.0; 4];
+    }
+    atlas([
+        decode(c[0] / a) * a,
+        decode(c[1] / a) * a,
+        decode(c[2] / a) * a,
+        a,
+    ])
+}
+
+fn area(width: u32, height: u32) -> Raster {
+    Raster {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    }
+}
+
+fn run(ops: &[Op], width: u32, height: u32, space: Space) -> Picture {
+    execute(ops, area(width, height), space).expect("the picture renders")
+}
+
+/// Asserts each pixel of `picture` lies within `tolerance` of one of the
+/// references `expected` gives for it, sampled at its centre and nudged
+/// 1/64 px each way, so a pixel on a gradient's discontinuity may take
+/// either side.
+fn check(picture: &Picture, tolerance: f64, expected: impl Fn(f64, f64) -> [f64; 4]) {
+    for y in 0..picture.height {
+        for x in 0..picture.width {
+            let at = 4 * (y * picture.width + x) as usize;
+            let actual = &picture.pixels[at..at + 4];
+            let (cx, cy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let nudges = [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+            let fits = nudges.iter().any(|&(dx, dy)| {
+                let e = expected(cx + dx / 64.0, cy + dy / 64.0);
+                (0..4).all(|k| (f64::from(actual[k]) - e[k]).abs() <= tolerance)
+            });
+            assert!(
+                fits,
+                "pixel ({x}, {y}) is {actual:?}, expected {:?}",
+                expected(cx, cy)
+            );
+        }
+    }
+}
+
+fn fill(paint: Paint) -> Op {
+    Op::Fill { shape: None, paint }
+}
+
+/// A rectangle from (`x0`, `y0`) to (`x1`, `y1`) in pixels.
+fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Shape {
+    let unit = |v: f64| (v * 256.0).round() as i32;
+    Shape {
+        polygons: Polygons {
+            points: vec![
+                [unit(x0), unit(y0)],
+                [unit(x1), unit(y0)],
+                [unit(x1), unit(y1)],
+                [unit(x0), unit(y1)],
+            ],
+            ends: vec![4],
+        },
+        rule: FillRule::NonZero,
+        supersample: false,
+    }
+}
+
+// The Porter–Duff operators and blend modes, as Compositing and Blending
+// Level 1 states them, with straight colours Cs, Cb and alphas αs, αb.
+
+fn porter_duff(mode: Mode, cs: [f64; 3], sa: f64, cb: [f64; 3], da: f64) -> Option<[f64; 4]> {
+    // co and αo of § 9.1, per operator.
+    let co = |fa: f64, fb: f64| -> [f64; 4] {
+        [
+            sa * fa * cs[0] + da * fb * cb[0],
+            sa * fa * cs[1] + da * fb * cb[1],
+            sa * fa * cs[2] + da * fb * cb[2],
+            sa * fa + da * fb,
+        ]
+    };
+    Some(match mode {
+        Mode::Clear => [0.0; 4],
+        Mode::Source => co(1.0, 0.0),
+        Mode::Destination => co(0.0, 1.0),
+        Mode::SourceOver => co(1.0, 1.0 - sa),
+        Mode::DestinationOver => co(1.0 - da, 1.0),
+        Mode::SourceIn => co(da, 0.0),
+        Mode::DestinationIn => co(0.0, sa),
+        Mode::SourceOut => co(1.0 - da, 0.0),
+        Mode::DestinationOut => co(0.0, 1.0 - sa),
+        Mode::SourceAtop => co(da, 1.0 - sa),
+        Mode::DestinationAtop => co(1.0 - da, sa),
+        Mode::Xor => co(1.0 - da, 1.0 - sa),
+        Mode::Plus => co(1.0, 1.0).map(|v| v.min(1.0)),
+        _ => return None,
+    })
+}
+
+fn lum(c: [f64; 3]) -> f64 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn clip_color(mut c: [f64; 3]) -> [f64; 3] {
+    let l = lum(c);
+    let n = c.iter().copied().fold(f64::MAX, f64::min);
+    let x = c.iter().copied().fold(f64::MIN, f64::max);
+    if n < 0.0 {
+        for v in &mut c {
+            *v = l + (*v - l) * l / (l - n);
+        }
+    }
+    if x > 1.0 {
+        for v in &mut c {
+            *v = l + (*v - l) * (1.0 - l) / (x - l);
+        }
+    }
+    c
+}
+
+fn set_lum(c: [f64; 3], l: f64) -> [f64; 3] {
+    let d = l - lum(c);
+    clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+fn sat(c: [f64; 3]) -> f64 {
+    c.iter().copied().fold(f64::MIN, f64::max) - c.iter().copied().fold(f64::MAX, f64::min)
+}
+
+fn set_sat(c: [f64; 3], s: f64) -> [f64; 3] {
+    let mut index = [0usize, 1, 2];
+    index.sort_by(|&a, &b| c[a].partial_cmp(&c[b]).unwrap());
+    let (lo, mid, hi) = (index[0], index[1], index[2]);
+    let mut out = [0.0; 3];
+    if c[hi] > c[lo] {
+        out[mid] = (c[mid] - c[lo]) * s / (c[hi] - c[lo]);
+        out[hi] = s;
+    }
+    out
+}
+
+fn separable(mode: Mode, b: f64, s: f64) -> f64 {
+    let multiply = |b: f64, s: f64| b * s;
+    let screen = |b: f64, s: f64| b + s - b * s;
+    let hard_light = |b: f64, s: f64| {
+        if s <= 0.5 {
+            multiply(b, 2.0 * s)
+        } else {
+            screen(b, 2.0 * s - 1.0)
+        }
+    };
+    match mode {
+        Mode::Multiply => multiply(b, s),
+        Mode::Screen => screen(b, s),
+        Mode::Overlay => hard_light(s, b),
+        Mode::Darken => b.min(s),
+        Mode::Lighten => b.max(s),
+        Mode::ColorDodge => {
+            if b == 0.0 {
+                0.0
+            } else if s == 1.0 {
+                1.0
+            } else {
+                (b / (1.0 - s)).min(1.0)
+            }
+        }
+        Mode::ColorBurn => {
+            if b == 1.0 {
+                1.0
+            } else if s == 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - b) / s).min(1.0)
+            }
+        }
+        Mode::HardLight => hard_light(b, s),
+        Mode::SoftLight => {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }
+        Mode::Difference => (b - s).abs(),
+        Mode::Exclusion => b + s - 2.0 * b * s,
+        _ => unreachable!(),
+    }
+}
+
+/// Source over backdrop under `mode`, straight colours in, premultiplied
+/// out.
+fn reference(mode: Mode, cs: [f64; 3], sa: f64, cb: [f64; 3], da: f64) -> [f64; 4] {
+    if let Some(out) = porter_duff(mode, cs, sa, cb, da) {
+        return out;
+    }
+    let mixed = match mode {
+        Mode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        Mode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        Mode::Color => set_lum(cs, lum(cb)),
+        Mode::Luminosity => set_lum(cb, lum(cs)),
+        _ => std::array::from_fn(|i| separable(mode, cb[i], cs[i])),
+    }
+    .map(|v| v.clamp(0.0, 1.0));
+    // § 10: Cs' = (1 − αb) Cs + αb B, then source-over.
+    let blended: [f64; 3] = std::array::from_fn(|i| (1.0 - da) * cs[i] + da * mixed[i]);
+    [
+        sa * blended[0] + da * cb[0] * (1.0 - sa),
+        sa * blended[1] + da * cb[1] * (1.0 - sa),
+        sa * blended[2] + da * cb[2] * (1.0 - sa),
+        sa + da * (1.0 - sa),
+    ]
+}
+
+const COLORS: [[f64; 3]; 7] = [
+    [0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0],
+    [0.9, 0.2, 0.1],
+    [0.1, 0.6, 0.3],
+    [0.25, 0.5, 0.75],
+    [0.5, 0.5, 0.5],
+    [0.05, 0.95, 0.6],
+];
+
+const ALPHAS: [f64; 4] = [0.0, 0.3, 0.75, 1.0];
+
+#[test]
+fn every_mode_matches_its_formula() {
+    for mode in Mode::ALL {
+        for cs in COLORS {
+            for cb in COLORS {
+                for sa in ALPHAS {
+                    for da in ALPHAS {
+                        let premultiplied = |c: [f64; 3], a: f64| {
+                            [c[0] * a, c[1] * a, c[2] * a, a].map(|v| v as f32)
+                        };
+                        let got =
+                            blend::composite(mode, premultiplied(cs, sa), premultiplied(cb, da));
+                        let want = reference(mode, cs, sa, cb, da);
+                        for k in 0..4 {
+                            assert!(
+                                (f64::from(got[k]) - want[k]).abs() < 2e-6,
+                                "{mode:?} of {cs:?} × {sa} onto {cb:?} × {da}: {got:?}, expected {want:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_mode_composites_a_group_in_linear_light() {
+    // A half-covering backdrop group under a full-width source group.
+    let (backdrop, source) = ([0.2f32, 0.5, 0.9, 0.8], [0.9f32, 0.3, 0.1, 0.6]);
+    for mode in Mode::ALL {
+        let ops = [
+            Op::Fill {
+                shape: Some(rectangle(0.0, 0.0, 4.0, 4.0)),
+                paint: Paint::Solid(backdrop),
+            },
+            Op::Push(Group::new(mode)),
+            Op::Fill {
+                shape: Some(rectangle(2.0, 0.0, 8.0, 4.0)),
+                paint: Paint::Solid(source),
+            },
+            Op::Pop,
+        ];
+        let picture = run(&ops, 8, 4, Space::Linear);
+        let straight = |c: [f32; 4]| [0, 1, 2].map(|i| decode(f64::from(c[i])));
+        check(&picture, 0.75, |x, _| {
+            let (da, sa) = (
+                if x < 4.0 { f64::from(backdrop[3]) } else { 0.0 },
+                if x >= 2.0 { f64::from(source[3]) } else { 0.0 },
+            );
+            atlas(reference(
+                mode,
+                straight(source),
+                sa,
+                straight(backdrop),
+                da,
+            ))
+        });
+    }
+}
+
+#[test]
+fn a_clip_limits_where_a_clearing_mode_takes_effect() {
+    let ops = [
+        fill(Paint::Solid([1.0, 0.0, 0.0, 1.0])),
+        Op::Push(Group {
+            opacity: 1.0,
+            mode: Mode::Clear,
+            clip: Some(rectangle(0.0, 0.0, 2.0, 1.0)),
+        }),
+        Op::Pop,
+    ];
+    let picture = run(&ops, 4, 1, Space::Linear);
+    assert_eq!(&picture.pixels[..8], &[0; 8]);
+    assert_eq!(&picture.pixels[8..], &[255, 0, 0, 255, 255, 0, 0, 255]);
+}
+
+#[test]
+fn opacity_multiplies_and_masks_scale_a_group() {
+    let white = [1.0, 1.0, 1.0, 1.0];
+    let gray = encode(0.5) as f32;
+    let ops = [
+        Op::Push(Group {
+            opacity: 0.5,
+            mode: Mode::SourceOver,
+            clip: None,
+        }),
+        fill(Paint::Solid(white)),
+        Op::Mask(MaskKind::Alpha),
+        Op::Fill {
+            shape: Some(rectangle(1.0, 0.0, 2.0, 1.0)),
+            paint: Paint::Solid([0.0, 0.0, 0.0, 0.5]),
+        },
+        Op::Pop,
+        Op::Push(Group::new(Mode::SourceOver)),
+        Op::Fill {
+            shape: Some(rectangle(2.0, 0.0, 4.0, 1.0)),
+            paint: Paint::Solid(white),
+        },
+        Op::Mask(MaskKind::Luminance),
+        // Luminance 0.5: grey of 0.5 in linear light at alpha 1.
+        fill(Paint::Solid([gray, gray, gray, 1.0])),
+        Op::Pop,
+    ];
+    let picture = run(&ops, 4, 1, Space::Linear);
+    check(&picture, 0.75, |x, _| match x as u32 {
+        0 => [0.0; 4],
+        1 => atlas([0.25; 4]),
+        _ => atlas([0.5; 4]),
+    });
+}
+
+#[test]
+fn groups_composite_in_srgb_values_in_the_srgb_space() {
+    // Black at half opacity over white: 0.5 sRGB-encoded in SVG's space,
+    // 0.5 in linear light in COLR's.
+    let ops = [
+        fill(Paint::Solid([1.0; 4])),
+        Op::Push(Group {
+            opacity: 0.5,
+            mode: Mode::SourceOver,
+            clip: None,
+        }),
+        fill(Paint::Solid([0.0, 0.0, 0.0, 1.0])),
+        Op::Pop,
+    ];
+    let srgb = run(&ops, 1, 1, Space::Srgb);
+    assert_eq!(srgb.pixels, [128, 128, 128, 255]);
+    let linear = run(&ops, 1, 1, Space::Linear);
+    let half = (encode(0.5) * 255.0).round() as u8;
+    assert_eq!(linear.pixels, [half, half, half, 255]);
+}
+
+#[test]
+fn a_fill_takes_its_coverage_and_shapes_past_the_picture_keep_their_winding() {
+    let red = [1.0, 0.0, 0.0, 1.0];
+    // Far past every side, with a half-covered column at x = 2.5.
+    let ops = [Op::Fill {
+        shape: Some(rectangle(-5000.0, -7000.0, 2.5, 9000.0)),
+        paint: Paint::Solid(red),
+    }];
+    let picture = run(&ops, 4, 3, Space::Linear);
+    check(&picture, 0.75, |x, _| {
+        let coverage = (2.5 - (x - 0.5)).clamp(0.0, 1.0);
+        atlas([coverage, 0.0, 0.0, coverage])
+    });
+    // A supersampled shape and an even-odd one.
+    let mut ring = rectangle(0.0, 0.0, 4.0, 4.0);
+    ring.polygons
+        .points
+        .extend([[256, 256], [768, 256], [768, 768], [256, 768]]);
+    ring.polygons.ends.push(8);
+    ring.rule = FillRule::EvenOdd;
+    ring.supersample = true;
+    let picture = run(
+        &[Op::Fill {
+            shape: Some(ring),
+            paint: Paint::Solid(red),
+        }],
+        4,
+        4,
+        Space::Linear,
+    );
+    check(&picture, 0.75, |x, y| {
+        let inside = (1.0..3.0).contains(&x) && (1.0..3.0).contains(&y);
+        if inside {
+            [0.0; 4]
+        } else {
+            atlas([1.0, 0.0, 0.0, 1.0])
+        }
+    });
+}
+
+#[test]
+fn a_picture_offset_from_the_origin_covers_its_own_pixels() {
+    let ops = [Op::Fill {
+        shape: Some(rectangle(10.0, 20.0, 11.0, 21.0)),
+        paint: Paint::Solid([0.0, 1.0, 0.0, 1.0]),
+    }];
+    let area = Raster {
+        x: 9,
+        y: 20,
+        width: 3,
+        height: 1,
+    };
+    let picture = execute(&ops, area, Space::Linear).unwrap();
+    assert_eq!(picture.pixels, [0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0]);
+}
+
+// Colour lines.
+
+/// A colour line as the OpenType COLR chapter defines it, interpolated
+/// premultiplied in linear light: the colour at `t`.
+fn line_at(stops: &[(f64, [f64; 4])], extend: Extend, t: f64) -> [f64; 4] {
+    let mut sorted = stops.to_vec();
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let premultiplied = |c: [f64; 4]| {
+        [
+            decode(c[0]) * c[3],
+            decode(c[1]) * c[3],
+            decode(c[2]) * c[3],
+            c[3],
+        ]
+    };
+    if sorted.len() == 1 {
+        return premultiplied(sorted[0].1);
+    }
+    let (min, max) = (sorted[0].0, sorted[sorted.len() - 1].0);
+    let length = max - min;
+    let t = if t < min || t > max {
+        match extend {
+            Extend::Pad => {
+                return premultiplied(if t < min {
+                    sorted[0].1
+                } else {
+                    sorted[sorted.len() - 1].1
+                });
+            }
+            Extend::Repeat => {
+                let mut u = t;
+                while u > max {
+                    u -= length;
+                }
+                while u < min {
+                    u += length;
+                }
+                u
+            }
+            Extend::Reflect => {
+                let period = ((t - min) / length).floor();
+                let within = t - min - period * length;
+                if period.rem_euclid(2.0) == 0.0 {
+                    min + within
+                } else {
+                    max - within
+                }
+            }
+        }
+    } else {
+        t
+    };
+    // The last stop at or below t.
+    let mut i = 0;
+    while i + 1 < sorted.len() && sorted[i + 1].0 <= t {
+        i += 1;
+    }
+    if i + 1 == sorted.len() || sorted[i].0 > t {
+        return premultiplied(sorted[i].1);
+    }
+    let (a, b) = (sorted[i], sorted[i + 1]);
+    let f = (t - a.0) / (b.0 - a.0);
+    let (ca, cb) = (premultiplied(a.1), premultiplied(b.1));
+    std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * f)
+}
+
+fn stops() -> Vec<(f64, [f64; 4])> {
+    vec![
+        (0.2, [1.0, 0.0, 0.0, 1.0]),
+        (0.5, [1.0, 1.0, 0.0, 0.5]),
+        (0.5, [0.0, 0.5, 1.0, 1.0]),
+        (0.9, [0.0, 0.0, 1.0, 0.25]),
+    ]
+}
+
+fn color_line(extend: Extend) -> ColorLine {
+    ColorLine {
+        stops: stops()
+            .into_iter()
+            .map(|(offset, color)| Stop {
+                offset: offset as f32,
+                color: color.map(|v| v as f32),
+            })
+            .collect(),
+        extend,
+        interpolation: Interpolation::LinearPremultiplied,
+    }
+}
+
+const EXTENDS: [Extend; 3] = [Extend::Pad, Extend::Repeat, Extend::Reflect];
+
+/// A transform with a rotation and an uneven scale, from paint space
+/// onto a 24 × 24 picture.
+const SKEWED: Affine = [0.8, 0.3, -0.25, 0.9, 12.0, 11.0];
+
+fn paint_point(x: f64, y: f64) -> [f64; 2] {
+    apply(&invert(&SKEWED).unwrap(), [x, y])
+}
+
+#[test]
+fn linear_gradients_project_onto_p0_p3_in_every_extend_mode() {
+    let (p0, p1, p2) = ([-4.0, -2.0], [6.0, 3.0], [-2.0, 7.0]);
+    for extend in EXTENDS {
+        let paint = Paint::Linear(Linear {
+            p0,
+            p1,
+            p2,
+            line: color_line(extend),
+            transform: SKEWED,
+        });
+        let picture = run(&[fill(paint)], 24, 24, Space::Linear);
+        check(&picture, 0.75, |x, y| {
+            let p = paint_point(x, y);
+            // p₃ − p₀: the component of p₁ − p₀ perpendicular to p₂ − p₀.
+            let (v, w) = (
+                [p1[0] - p0[0], p1[1] - p0[1]],
+                [p2[0] - p0[0], p2[1] - p0[1]],
+            );
+            let n = [-w[1], w[0]];
+            let along = (v[0] * n[0] + v[1] * n[1]) / (n[0] * n[0] + n[1] * n[1]);
+            let d = [n[0] * along, n[1] * along];
+            let t = ((p[0] - p0[0]) * d[0] + (p[1] - p0[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]);
+            atlas(line_at(&stops(), extend, t))
+        });
+    }
+}
+
+#[test]
+fn two_point_linear_gradients_run_along_their_points() {
+    let paint = Paint::Linear(Linear::two_point(
+        [0.0, 0.0],
+        [8.0, 0.0],
+        color_line(Extend::Pad),
+        IDENTITY,
+    ));
+    let picture = run(&[fill(paint)], 8, 2, Space::Linear);
+    check(&picture, 0.75, |x, _| {
+        atlas(line_at(&stops(), Extend::Pad, x / 8.0))
+    });
+}
+
+/// The colour of the WHATWG two-circle gradient at `p`: the largest ω
+/// with r(ω) > 0 whose circle passes through `p`.
+fn radial_at(
+    c0: [f64; 2],
+    r0: f64,
+    c1: [f64; 2],
+    r1: f64,
+    extend: Extend,
+    p: [f64; 2],
+) -> [f64; 4] {
+    // |p − c(ω)|² − r(ω)² = A ω² + B ω + C.
+    let (dx, dy, dr) = (c1[0] - c0[0], c1[1] - c0[1], r1 - r0);
+    let (px, py) = (p[0] - c0[0], p[1] - c0[1]);
+    let a = dx * dx + dy * dy - dr * dr;
+    let b = -2.0 * (px * dx + py * dy + r0 * dr);
+    let c = px * px + py * py - r0 * r0;
+    let roots: Vec<f64> = if a.abs() < 1e-9 {
+        vec![-c / b]
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            vec![]
+        } else {
+            let mut r = vec![
+                (-b + disc.sqrt()) / (2.0 * a),
+                (-b - disc.sqrt()) / (2.0 * a),
+            ];
+            r.sort_by(|x, y| y.partial_cmp(x).unwrap());
+            r
+        }
+    };
+    match roots.into_iter().find(|w| r0 + w * dr > 0.0) {
+        Some(w) => line_at(&stops(), extend, w),
+        None => [0.0; 4],
+    }
+}
+
+#[test]
+fn radial_gradients_draw_the_largest_circle_through_each_point() {
+    // Contained circles, a cone, a strip of equal radii, and circles
+    // touching from inside, where the equation is linear.
+    let cases: [([f64; 2], f64, [f64; 2], f64); 4] = [
+        ([1.0, 1.0], 1.5, [-1.0, 0.0], 9.0),
+        ([-6.0, -2.0], 1.0, [4.0, 3.0], 3.0),
+        ([-5.0, 0.0], 3.0, [5.0, 2.0], 3.0),
+        ([2.0, 0.0], 2.0, [0.0, 0.0], 4.0),
+    ];
+    for (c0, r0, c1, r1) in cases {
+        for extend in EXTENDS {
+            let paint = Paint::Radial(Radial {
+                c0,
+                r0,
+                c1,
+                r1,
+                line: color_line(extend),
+                transform: SKEWED,
+            });
+            let picture = run(&[fill(paint)], 24, 24, Space::Linear);
+            check(&picture, 0.75, |x, y| {
+                atlas(radial_at(c0, r0, c1, r1, extend, paint_point(x, y)))
+            });
+        }
+    }
+}
+
+#[test]
+fn sweep_gradients_run_counter_clockwise_from_their_start_angle() {
+    // Forward, reversed, past 360°, and coincident angles.
+    for (start, end) in [(30.0, 250.0), (300.0, 45.0), (-90.0, 400.0), (120.0, 120.0)] {
+        for extend in EXTENDS {
+            let paint = Paint::Sweep(Sweep {
+                center: [0.5, -0.25],
+                start,
+                end,
+                line: color_line(extend),
+                transform: SKEWED,
+            });
+            let picture = run(&[fill(paint)], 24, 24, Space::Linear);
+            if start == end && extend != Extend::Pad {
+                assert!(picture.pixels.iter().all(|&v| v == 0));
+                continue;
+            }
+            check(&picture, 0.75, |x, y| {
+                let p = paint_point(x, y);
+                let angle = (p[1] + 0.25)
+                    .atan2(p[0] - 0.5)
+                    .to_degrees()
+                    .rem_euclid(360.0);
+                let t = if start == end {
+                    if angle < start { -1e9 } else { 1e9 }
+                } else {
+                    (angle - start) / (end - start)
+                };
+                atlas(line_at(&stops(), extend, t))
+            });
+        }
+    }
+}
+
+#[test]
+fn ill_formed_paints_draw_nothing() {
+    let all_at = |offset: f32, extend| ColorLine {
+        stops: vec![
+            Stop {
+                offset,
+                color: [1.0; 4],
+            },
+            Stop {
+                offset,
+                color: [0.0, 0.0, 0.0, 1.0],
+            },
+        ],
+        extend,
+        interpolation: Interpolation::LinearPremultiplied,
+    };
+    let none = ColorLine {
+        stops: Vec::new(),
+        extend: Extend::Pad,
+        interpolation: Interpolation::LinearPremultiplied,
+    };
+    let linear = |p1: [f64; 2], p2: [f64; 2], line: ColorLine| {
+        Paint::Linear(Linear {
+            p0: [0.0, 0.0],
+            p1,
+            p2,
+            line,
+            transform: IDENTITY,
+        })
+    };
+    let paints = [
+        linear([0.0, 0.0], [0.0, 1.0], color_line(Extend::Pad)),
+        linear([1.0, 0.0], [0.0, 0.0], color_line(Extend::Pad)),
+        linear([1.0, 1.0], [2.0, 2.0], color_line(Extend::Pad)),
+        linear([1.0, 0.0], [0.0, 1.0], none),
+        linear([1.0, 0.0], [0.0, 1.0], all_at(0.5, Extend::Repeat)),
+        linear([1.0, 0.0], [0.0, 1.0], all_at(0.5, Extend::Reflect)),
+        Paint::Radial(Radial {
+            c0: [1.0, 1.0],
+            r0: 2.0,
+            c1: [1.0, 1.0],
+            r1: 2.0,
+            line: color_line(Extend::Pad),
+            transform: IDENTITY,
+        }),
+        // A transform that flattens the plane.
+        Paint::Radial(Radial {
+            c0: [1.0, 1.0],
+            r0: 2.0,
+            c1: [1.0, 1.0],
+            r1: 4.0,
+            line: color_line(Extend::Pad),
+            transform: [1.0, 2.0, 2.0, 4.0, 0.0, 0.0],
+        }),
+    ];
+    for paint in paints {
+        let picture = run(&[fill(paint.clone())], 4, 4, Space::Linear);
+        assert!(picture.pixels.iter().all(|&v| v == 0), "{paint:?} drew");
+    }
+    // Every stop at one offset pads with the first below it and the last
+    // from it on.
+    let paint = linear([4.0, 0.0], [0.0, 1.0], all_at(0.5, Extend::Pad));
+    let picture = run(&[fill(paint)], 4, 1, Space::Linear);
+    assert_eq!(
+        picture.pixels,
+        [
+            255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255
+        ]
+    );
+}
+
+#[test]
+fn srgb_interpolations_mix_encoded_values() {
+    let line = |interpolation| ColorLine {
+        stops: vec![
+            Stop {
+                offset: 0.0,
+                color: [1.0, 0.0, 0.0, 1.0],
+            },
+            Stop {
+                offset: 1.0,
+                color: [0.0, 0.0, 1.0, 0.2],
+            },
+        ],
+        extend: Extend::Pad,
+        interpolation,
+    };
+    for interpolation in [
+        Interpolation::SrgbStraight,
+        Interpolation::SrgbPremultiplied,
+        Interpolation::LinearPremultiplied,
+    ] {
+        for space in [Space::Srgb, Space::Linear] {
+            let paint = Paint::Linear(Linear::two_point(
+                [0.0, 0.0],
+                [16.0, 0.0],
+                line(interpolation),
+                IDENTITY,
+            ));
+            let picture = run(&[fill(paint)], 16, 1, space);
+            check(&picture, 0.75, |x, _| {
+                let f = x / 16.0;
+                let (a0, a1) = (1.0, 0.2);
+                let a = a0 + (a1 - a0) * f;
+                let (r, b) = match interpolation {
+                    // Straight sRGB values, mixed, then premultiplied.
+                    Interpolation::SrgbStraight => (1.0 - f, f),
+                    // Premultiplied sRGB values, mixed, unpremultiplied.
+                    Interpolation::SrgbPremultiplied => (a0 * (1.0 - f) / a, a1 * f / a),
+                    Interpolation::LinearPremultiplied => {
+                        let lr = a0 * (1.0 - f) / a;
+                        let lb = a1 * f / a;
+                        (encode(lr), encode(lb))
+                    }
+                };
+                atlas_srgb([r * a, 0.0, b * a, a])
+            });
+        }
+    }
+}
+
+#[test]
+fn images_sample_bilinearly_in_premultiplied_values() {
+    // 2 × 2 texels drawn over 8 × 8 pixels.
+    let texels: [[u8; 4]; 4] = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 128],
+        [0, 0, 255, 255],
+        [255, 255, 255, 0],
+    ];
+    let image = Arc::new(Image::new(2, 2, texels.concat()).unwrap());
+    let paint = Paint::Image(ImagePaint {
+        image,
+        transform: [4.0, 0.0, 0.0, 4.0, 0.0, 0.0],
+    });
+    let picture = run(&[fill(paint)], 8, 8, Space::Linear);
+    let texel = |x: i64, y: i64| -> [f64; 4] {
+        let t = texels[(y.clamp(0, 1) * 2 + x.clamp(0, 1)) as usize];
+        let a = f64::from(t[3]) / 255.0;
+        let c = |k: usize| decode(f64::from(t[k]) / 255.0) * a;
+        [c(0), c(1), c(2), a]
+    };
+    check(&picture, 0.75, |x, y| {
+        let (u, v) = (x / 4.0 - 0.5, y / 4.0 - 0.5);
+        let (x0, y0) = (u.floor(), v.floor());
+        let (fx, fy) = (u - x0, v - y0);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let mut out = [0.0; 4];
+        for (dx, dy, w) in [
+            (0, 0, (1.0 - fx) * (1.0 - fy)),
+            (1, 0, fx * (1.0 - fy)),
+            (0, 1, (1.0 - fx) * fy),
+            (1, 1, fx * fy),
+        ] {
+            let t = texel(x0 + dx, y0 + dy);
+            for k in 0..4 {
+                out[k] += t[k] * w;
+            }
+        }
+        atlas(out)
+    });
+}
+
+#[test]
+fn limits_abandon_the_picture() {
+    let push = || Op::Push(Group::new(Mode::SourceOver));
+    let mut ops: Vec<Op> = (0..MAX_DEPTH).map(|_| push()).collect();
+    ops.extend((0..MAX_DEPTH).map(|_| Op::Pop));
+    assert!(execute(&ops, area(1, 1), Space::Linear).is_ok());
+    ops.insert(0, push());
+    ops.push(Op::Pop);
+    assert_eq!(execute(&ops, area(1, 1), Space::Linear), Err(Error::Depth));
+    assert_eq!(execute(&[], area(4097, 1), Space::Linear), Err(Error::Size));
+    // 1024² layers take 16 MiB each: four fit the 64 MiB.
+    let nested = |n: usize| {
+        let mut ops: Vec<Op> = (0..n).map(|_| push()).collect();
+        ops.extend((0..n).map(|_| Op::Pop));
+        execute(&ops, area(1024, 1024), Space::Linear).map(|_| ())
+    };
+    assert_eq!(nested(4), Ok(()));
+    assert_eq!(nested(5), Err(Error::Memory));
+    // Groups closed in turn free their layers.
+    let mut ops = Vec::new();
+    for _ in 0..8 {
+        ops.extend([push(), Op::Pop]);
+    }
+    assert!(execute(&ops, area(1024, 1024), Space::Linear).is_ok());
+    // Images count too, each once.
+    let image = Arc::new(Image::new(4096, 4096, vec![0; 4096 * 4096 * 4]).unwrap());
+    let draw = || Op::Fill {
+        shape: None,
+        paint: Paint::Image(ImagePaint {
+            image: image.clone(),
+            transform: IDENTITY,
+        }),
+    };
+    assert!(execute(&[draw(), draw()], area(1, 1), Space::Linear).is_ok());
+    let ops = [draw(), push(), Op::Pop];
+    assert_eq!(execute(&ops, area(1, 1), Space::Linear), Err(Error::Memory));
+    // Unbalanced ops.
+    for ops in [
+        vec![Op::Pop],
+        vec![push()],
+        vec![Op::Mask(MaskKind::Alpha)],
+        vec![
+            push(),
+            Op::Mask(MaskKind::Alpha),
+            Op::Mask(MaskKind::Alpha),
+            Op::Pop,
+        ],
+    ] {
+        assert_eq!(
+            execute(&ops, area(1, 1), Space::Linear),
+            Err(Error::Unbalanced)
+        );
+    }
+}

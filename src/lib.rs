@@ -14,6 +14,7 @@ pub mod image;
 pub mod layout;
 pub mod outline;
 pub mod overlap;
+pub mod paint;
 pub mod raster;
 pub mod shape;
 pub mod strips;

@@ -1,0 +1,735 @@
+//! The paint pipeline (`docs/design.md`, Paint pipeline): COLR paint
+//! graphs, COLRv0 layers, and SVG documents compile to one list of
+//! [`Op`]s, which [`execute`] runs on the CPU into an RGBA8 picture.
+//!
+//! An op fills a coverage [`Shape`], rasterized by the path renderer's
+//! CPU executor ([`crate::raster`]), with a [`Paint`], composited
+//! source-over; or pushes a [`Group`], whose content draws into its own
+//! transparent layer until the matching pop composites it onto the layer
+//! below with its opacity, its [`Mode`], its clip, and an optional mask,
+//! whose content an [`Op::Mask`] starts. Opacity multiplies the group's
+//! content; the clip's coverage and the mask's values limit where the
+//! composite takes effect, blending the backdrop toward the composited
+//! result, so outside the clip even a clearing mode leaves the backdrop as
+//! it was.
+//!
+//! Layers hold premultiplied `f32` colour in the picture's [`Space`]:
+//! linear light for COLR, whose composites and blends compute in linear
+//! light, or sRGB-encoded values for SVG, whose groups composite in them.
+//! Paints are sampled at pixel centres. The finished picture is written in
+//! the atlas encoding ([`Picture`]).
+//!
+//! Limits: groups nest at most [`MAX_DEPTH`] deep; a picture is at most
+//! [`MAX_SIDE`] pixels a side, so every layer is too; and the layers alive
+//! at once, their clip coverage, and the decoded images the ops draw total
+//! at most [`MEMORY`] bytes, the picture's own surface not counted. Passing
+//! a limit abandons the picture with an [`Error`], which the caller maps
+//! to its fallback. Cost O(ops × covered pixels).
+
+pub mod blend;
+pub mod gradient;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+pub use blend::Mode;
+pub use gradient::{
+    ColorLine, Extend, ImagePaint, Interpolation, Linear, Radial, Stop, Sweep, premultiply,
+};
+
+use crate::flatten::Polygons;
+use crate::image::color::srgb_decode;
+use crate::raster::{CpuRasterizer, FillRule, Line, Raster, RasterBatch, SCRATCH, UNIT};
+use gradient::Shader;
+
+/// The deepest groups nest.
+pub const MAX_DEPTH: usize = 64;
+
+/// The widest and tallest picture: the decoders' 4096 pixels.
+pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
+
+/// The bytes the live layers, their clip coverage, and the decoded images
+/// of one picture may take: 64 MiB, a template choice.
+pub const MEMORY: u64 = 64 << 20;
+
+/// A straight (unpremultiplied) sRGB-encoded colour with alpha,
+/// `[r, g, b, a]`, each on 0 to 1.
+pub type Color = [f32; 4];
+
+/// A 2 × 3 transform, (x, y) ↦ (a x + c y + e, b x + d y + f), as
+/// `[a, b, c, d, e, f]`.
+pub type Affine = [f64; 6];
+
+pub const IDENTITY: Affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// The point `p` under `m`. O(1).
+pub fn apply(m: &Affine, [x, y]: [f64; 2]) -> [f64; 2] {
+    [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
+}
+
+/// `m` after `n`: the transform that applies `n`, then `m`. O(1).
+pub fn multiply(m: &Affine, n: &Affine) -> Affine {
+    [
+        m[0] * n[0] + m[2] * n[1],
+        m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3],
+        m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4],
+        m[1] * n[4] + m[3] * n[5] + m[5],
+    ]
+}
+
+/// The inverse of `m`, `None` when it collapses the plane or is not
+/// finite: a determinant within 10⁻¹² of its scale. O(1).
+pub fn invert(m: &Affine) -> Option<Affine> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    let scale = m[0] * m[0] + m[1] * m[1] + m[2] * m[2] + m[3] * m[3];
+    if !det.is_finite() || !scale.is_finite() || det.abs() <= 1e-12 * scale {
+        return None;
+    }
+    let (a, b, c, d) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
+    let inverse = [a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])];
+    inverse.iter().all(|v| v.is_finite()).then_some(inverse)
+}
+
+/// The space layers composite in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Space {
+    /// Premultiplied linear light: COLR.
+    Linear,
+    /// Premultiplied sRGB-encoded values: SVG.
+    Srgb,
+}
+
+/// A decoded image: straight sRGB-encoded RGBA8, as the decoders'
+/// [`Form::Straight`](crate::image::Form::Straight) writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl Image {
+    /// `None` unless `pixels` holds `width` × `height` RGBA8 pixels within
+    /// [`MAX_SIDE`] a side.
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<Image> {
+        let fits = width <= MAX_SIDE
+            && height <= MAX_SIDE
+            && pixels.len() == width as usize * height as usize * 4;
+        fits.then_some(Image {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn bytes(&self) -> u64 {
+        self.pixels.len() as u64
+    }
+}
+
+/// What a fill draws.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Paint {
+    Solid(Color),
+    Linear(Linear),
+    Radial(Radial),
+    Sweep(Sweep),
+    Image(ImagePaint),
+}
+
+/// A coverage path: closed polygons in 24.8 device pixels, as
+/// [`crate::flatten`] writes them, a fill rule, and whether the path
+/// renderer supersamples it ([overlapping contours](crate::overlap)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub polygons: Polygons,
+    pub rule: FillRule,
+    pub supersample: bool,
+}
+
+/// How a group composites onto the layer below.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    /// Multiplies the group's content, 0 to 1.
+    pub opacity: f32,
+    pub mode: Mode,
+    /// Where the composite takes effect; everywhere when `None`.
+    pub clip: Option<Shape>,
+}
+
+impl Group {
+    /// A group of full opacity and no clip.
+    pub fn new(mode: Mode) -> Group {
+        Group {
+            opacity: 1.0,
+            mode,
+            clip: None,
+        }
+    }
+}
+
+/// What a mask's values are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaskKind {
+    /// Its alpha.
+    Alpha,
+    /// Its luminance, 0.2125 R + 0.7154 G + 0.0721 B of its
+    /// unpremultiplied colour in the picture's space (SVG's
+    /// `luminanceToAlpha` coefficients), times its alpha.
+    Luminance,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    /// Fills `shape`, or the whole layer when `None`, with `paint`,
+    /// source-over.
+    Fill { shape: Option<Shape>, paint: Paint },
+    /// Opens a group: the ops up to its pop draw into a new layer.
+    Push(Group),
+    /// Starts the mask of the innermost open group: the ops up to its pop
+    /// draw the mask.
+    Mask(MaskKind),
+    /// Closes the innermost open group, compositing it.
+    Pop,
+}
+
+/// Why a picture was abandoned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The picture passes [`MAX_SIDE`] pixels a side.
+    Size,
+    /// Groups nest deeper than [`MAX_DEPTH`].
+    Depth,
+    /// The live layers and images pass [`MEMORY`].
+    Memory,
+    /// A pop or mask without an open group, or a group left open.
+    Unbalanced,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Error::Size => "picture larger than 4096 pixels a side",
+            Error::Depth => "groups nested deeper than 64",
+            Error::Memory => "picture layers and images over 64 MiB",
+            Error::Unbalanced => "unbalanced group operations",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A finished picture in the atlas encoding: RGBA8, colour premultiplied
+/// in linear light and then sRGB-encoded, `encode(decode(c) × a)`, with
+/// linear alpha ([codecs](crate::image)), rows top to bottom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Device pixels from (`x0`, `y0`) to (`x1`, `y1`), half-open; empty when
+/// either side is not positive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bounds {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl Bounds {
+    const EMPTY: Bounds = Bounds {
+        x0: 0,
+        y0: 0,
+        x1: 0,
+        y1: 0,
+    };
+
+    fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    fn width(&self) -> usize {
+        (self.x1 - self.x0).max(0) as usize
+    }
+
+    fn height(&self) -> usize {
+        (self.y1 - self.y0).max(0) as usize
+    }
+
+    fn area(&self) -> u64 {
+        self.width() as u64 * self.height() as u64
+    }
+
+    fn intersect(&self, other: &Bounds) -> Bounds {
+        let b = Bounds {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        };
+        if b.is_empty() { Bounds::EMPTY } else { b }
+    }
+
+    fn union(&self, other: &Bounds) -> Bounds {
+        if self.is_empty() {
+            return *other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        Bounds {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+}
+
+/// What a layer is.
+#[derive(Debug)]
+enum Role {
+    /// The picture's surface.
+    Root,
+    /// A group's content, with its clip's coverage over the layer.
+    Group(Group, Option<Vec<u8>>),
+    /// The mask of the group below it.
+    Mask(MaskKind),
+}
+
+#[derive(Debug)]
+struct Layer {
+    /// The pixels it holds.
+    extent: Bounds,
+    /// Premultiplied colour, `extent`'s rows top to bottom.
+    pixels: Vec<[f32; 4]>,
+    /// The pixels drawn so far, within `extent`.
+    dirty: Bounds,
+    role: Role,
+}
+
+impl Layer {
+    fn new(extent: Bounds, role: Role) -> Layer {
+        Layer {
+            extent,
+            pixels: vec![[0.0; 4]; extent.area() as usize],
+            dirty: Bounds::EMPTY,
+            role,
+        }
+    }
+
+    /// The bytes it takes, its clip's coverage included.
+    fn bytes(&self) -> u64 {
+        let clip = match &self.role {
+            Role::Group(_, Some(clip)) => clip.len() as u64,
+            _ => 0,
+        };
+        self.extent.area() * 16 + clip
+    }
+
+    /// The index of device pixel (`x`, `y`) in its pixels, which must lie
+    /// within the extent.
+    fn index(&self, x: i32, y: i32) -> usize {
+        (y - self.extent.y0) as usize * self.extent.width() + (x - self.extent.x0) as usize
+    }
+}
+
+/// What rasterizing coverage reuses.
+#[derive(Debug, Default)]
+struct Rasterizer {
+    batch: RasterBatch,
+    executor: CpuRasterizer,
+    lines: Vec<Line>,
+    /// The last coverage, its bounds' width a row.
+    cover: Vec<u8>,
+}
+
+impl Rasterizer {
+    /// Rasterizes `shape` within `extent` into `cover`, returning the
+    /// pixels it may cover there, `None` when none. O(l × b + c + p) for
+    /// l lines, b bands of rows that fit the path renderer's scratch, c
+    /// cells crossed, and p raster pixels.
+    fn rasterize(&mut self, shape: &Shape, extent: Bounds) -> Option<Bounds> {
+        let [x0, y0, x1, y1] = shape.polygons.bounds()?;
+        let bounds = Bounds {
+            x0: x0.div_euclid(UNIT),
+            y0: y0.div_euclid(UNIT),
+            x1: -(-x1).div_euclid(UNIT),
+            y1: -(-y1).div_euclid(UNIT),
+        }
+        .intersect(&extent);
+        if bounds.is_empty() {
+            return None;
+        }
+        let factor = if shape.supersample {
+            crate::raster::SUPERSAMPLE as i32
+        } else {
+            1
+        };
+        let (width, height) = (bounds.width(), bounds.height());
+        let unit = f64::from(UNIT * factor);
+        let (right, bottom) = (width as f64 * unit, height as f64 * unit);
+        let origin = [
+            i64::from(bounds.x0) * i64::from(UNIT),
+            i64::from(bounds.y0) * i64::from(UNIT),
+        ];
+        let at = |[x, y]: [i32; 2]| {
+            [
+                ((i64::from(x) - origin[0]) * i64::from(factor)) as f64,
+                ((i64::from(y) - origin[1]) * i64::from(factor)) as f64,
+            ]
+        };
+        self.lines.clear();
+        for contour in shape.polygons.contours() {
+            for (index, &point) in contour.iter().enumerate() {
+                let next = contour[(index + 1) % contour.len()];
+                clip_edge(at(point), at(next), right, bottom, &mut self.lines);
+            }
+        }
+        self.cover.clear();
+        self.cover.resize(width * height, 0);
+        // Bands of rows whose cells and coverage words fit the scratch.
+        let f = factor as usize;
+        let words_per_row = width * f * f + width.div_ceil(4);
+        let band = ((SCRATCH as usize / 4) / words_per_row).clamp(1, height);
+        for top in (0..height).step_by(band) {
+            let rows = band.min(height - top);
+            self.batch.clear();
+            self.batch.push(
+                width as u32,
+                rows as u32,
+                shape.rule,
+                shape.supersample,
+                0,
+                &self.lines,
+                [0, top as i32 * UNIT * factor],
+            );
+            self.executor
+                .job(&self.batch, 0, &mut self.cover[top * width..], width);
+        }
+        Some(bounds)
+    }
+}
+
+/// Appends the edge from `a` to `b`, in raster units from a box's corner,
+/// clipped to the box `right` × `bottom` units, to `out`: parts above or
+/// below it dropped, parts right of it dropped, and parts left of it moved
+/// onto its left side, which keeps the winding they carry into the box.
+/// Split points are rounded to whole units. O(n) for n pieces made.
+fn clip_edge(a: [f64; 2], b: [f64; 2], right: f64, bottom: f64, out: &mut Vec<Line>) {
+    if a[1] == b[1] {
+        return;
+    }
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    // The parameter range within the rows.
+    let (ta, tb) = ((0.0 - a[1]) / dy, (bottom - a[1]) / dy);
+    let (t0, t1) = (ta.min(tb).max(0.0), ta.max(tb).min(1.0));
+    if t0 >= t1 {
+        return;
+    }
+    let mut cuts = [t0, t1, t1, t1];
+    let mut count = 2;
+    if dx != 0.0 {
+        for x in [0.0, right] {
+            let t = (x - a[0]) / dx;
+            if t0 < t && t < t1 {
+                cuts[count] = t;
+                count += 1;
+            }
+        }
+    }
+    let cuts = &mut cuts[..count];
+    cuts.sort_by(f64::total_cmp);
+    let point = |t: f64| -> [f64; 2] {
+        if t == 0.0 {
+            a
+        } else if t == 1.0 {
+            b
+        } else {
+            [a[0] + t * dx, a[1] + t * dy]
+        }
+    };
+    let round = |v: f64| v.round() as i32;
+    for pair in cuts.windows(2) {
+        let (p, q) = (point(pair[0]), point(pair[1]));
+        let middle = (p[0] + q[0]) * 0.5;
+        let (px, qx) = if middle < 0.0 {
+            (0.0, 0.0)
+        } else if middle > right {
+            continue;
+        } else {
+            (p[0].clamp(0.0, right), q[0].clamp(0.0, right))
+        };
+        crate::raster::push_line(out, [round(px), round(p[1])], [round(qx), round(q[1])]);
+    }
+}
+
+/// The executor's state: the layer stack and the memory it takes.
+struct Executor {
+    space: Space,
+    layers: Vec<Layer>,
+    /// The bytes of the live layers but the root, and of the images.
+    live: u64,
+    raster: Rasterizer,
+}
+
+/// Runs `ops` into a picture of the device pixels `area`, compositing in
+/// `space`. O(ops × covered pixels).
+pub fn execute(ops: &[Op], area: Raster, space: Space) -> Result<Picture, Error> {
+    if area.width > MAX_SIDE || area.height > MAX_SIDE {
+        return Err(Error::Size);
+    }
+    let extent = Bounds {
+        x0: area.x,
+        y0: area.y,
+        x1: area.x.saturating_add(area.width as i32),
+        y1: area.y.saturating_add(area.height as i32),
+    };
+    let mut executor = Executor {
+        space,
+        layers: vec![Layer::new(extent, Role::Root)],
+        live: image_bytes(ops),
+        raster: Rasterizer::default(),
+    };
+    if executor.live > MEMORY {
+        return Err(Error::Memory);
+    }
+    let mut depth = 0;
+    for op in ops {
+        match op {
+            Op::Fill { shape, paint } => executor.fill(shape.as_ref(), paint),
+            Op::Push(group) => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return Err(Error::Depth);
+                }
+                executor.push(group)?;
+            }
+            Op::Mask(kind) => executor.mask(*kind)?,
+            Op::Pop => {
+                if depth == 0 {
+                    return Err(Error::Unbalanced);
+                }
+                depth -= 1;
+                executor.pop()?;
+            }
+        }
+    }
+    if executor.layers.len() != 1 {
+        return Err(Error::Unbalanced);
+    }
+    let root = executor.layers.pop().expect("the root layer");
+    Ok(Picture {
+        width: area.width,
+        height: area.height,
+        pixels: encode(&root.pixels, space),
+    })
+}
+
+/// The bytes of the distinct images `ops` draw. O(n log n) for n image
+/// paints.
+fn image_bytes(ops: &[Op]) -> u64 {
+    let mut images: Vec<&Arc<Image>> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Fill {
+                paint: Paint::Image(paint),
+                ..
+            } => Some(&paint.image),
+            _ => None,
+        })
+        .collect();
+    images.sort_by_key(|image| Arc::as_ptr(image));
+    images.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    images.iter().map(|image| image.bytes()).sum()
+}
+
+impl Executor {
+    fn top(&mut self) -> &mut Layer {
+        self.layers.last_mut().expect("the root layer")
+    }
+
+    /// Fills `shape`, or the whole top layer, with `paint`. O(p log s)
+    /// for p pixels covered and s gradient stops, plus the rasterization.
+    fn fill(&mut self, shape: Option<&Shape>, paint: &Paint) {
+        let Some(shader) = Shader::new(paint, self.space) else {
+            return;
+        };
+        let extent = self.top().extent;
+        let bounds = match shape {
+            None => extent,
+            Some(shape) => match self.raster.rasterize(shape, extent) {
+                Some(bounds) => bounds,
+                None => return,
+            },
+        };
+        if bounds.is_empty() {
+            return;
+        }
+        let cover = shape.map(|_| self.raster.cover.as_slice());
+        let layer = self.layers.last_mut().expect("the root layer");
+        let width = bounds.width();
+        for y in bounds.y0..bounds.y1 {
+            let row = (y - bounds.y0) as usize * width;
+            for x in bounds.x0..bounds.x1 {
+                let coverage = match cover {
+                    Some(cover) => {
+                        let c = cover[row + (x - bounds.x0) as usize];
+                        if c == 0 {
+                            continue;
+                        }
+                        f32::from(c) / 255.0
+                    }
+                    None => 1.0,
+                };
+                let color = shader.at(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let s = color.map(|v| v * coverage);
+                let index = layer.index(x, y);
+                let d = &mut layer.pixels[index];
+                let keep = 1.0 - s[3];
+                *d = std::array::from_fn(|k| s[k] + d[k] * keep);
+            }
+        }
+        layer.dirty = layer.dirty.union(&bounds);
+    }
+
+    /// Charges `bytes` against the memory limit.
+    fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        self.live += bytes;
+        if self.live > MEMORY {
+            Err(Error::Memory)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Opens `group`: a layer over the top layer's extent within its
+    /// clip's pixels, and its clip's coverage there. O(p) for the layer's
+    /// p pixels, plus the clip's rasterization.
+    fn push(&mut self, group: &Group) -> Result<(), Error> {
+        let parent = self.top().extent;
+        let (extent, clip) = match &group.clip {
+            None => (parent, None),
+            Some(shape) => {
+                // Coverage within the parent's extent, at most MAX_SIDE²
+                // bytes, charged with the layer below.
+                match self.raster.rasterize(shape, parent) {
+                    Some(bounds) => (bounds, Some(self.raster.cover.clone())),
+                    None => (Bounds::EMPTY, Some(Vec::new())),
+                }
+            }
+        };
+        let bytes = extent.area() * 16 + clip.as_ref().map_or(0, |c| c.len() as u64);
+        self.charge(bytes)?;
+        let mut group = group.clone();
+        group.clip = None;
+        self.layers
+            .push(Layer::new(extent, Role::Group(group, clip)));
+        Ok(())
+    }
+
+    /// Starts the mask of the top group. O(p) for its p pixels.
+    fn mask(&mut self, kind: MaskKind) -> Result<(), Error> {
+        let top = self.top();
+        if !matches!(top.role, Role::Group(..)) {
+            return Err(Error::Unbalanced);
+        }
+        let extent = top.extent;
+        self.charge(extent.area() * 16)?;
+        self.layers.push(Layer::new(extent, Role::Mask(kind)));
+        Ok(())
+    }
+
+    /// Closes the top group, with its mask if it has one, compositing it
+    /// onto the layer below. O(p) for the p pixels it composites.
+    fn pop(&mut self) -> Result<(), Error> {
+        let mut layer = self.layers.pop().expect("the root layer");
+        let mut mask = None;
+        if let Role::Mask(kind) = layer.role {
+            self.live -= layer.bytes();
+            mask = Some((kind, layer));
+            layer = self.layers.pop().expect("a mask's group");
+        }
+        self.live -= layer.bytes();
+        let Role::Group(group, clip) = &layer.role else {
+            return Err(Error::Unbalanced);
+        };
+        let parent = self.layers.last_mut().ok_or(Error::Unbalanced)?;
+        let region = if group.mode.keeps_backdrop() {
+            layer.dirty
+        } else {
+            parent.dirty.union(&layer.dirty).intersect(&layer.extent)
+        };
+        let opacity = group.opacity.clamp(0.0, 1.0);
+        for y in region.y0..region.y1 {
+            for x in region.x0..region.x1 {
+                let own = layer.index(x, y);
+                let mut effect = clip.as_ref().map_or(1.0, |c| f32::from(c[own]) / 255.0);
+                if let Some((kind, mask)) = &mask {
+                    let m = mask.pixels[own];
+                    effect *= match kind {
+                        MaskKind::Alpha => m[3],
+                        MaskKind::Luminance => 0.2125 * m[0] + 0.7154 * m[1] + 0.0721 * m[2],
+                    }
+                    .clamp(0.0, 1.0);
+                }
+                if effect == 0.0 {
+                    continue;
+                }
+                let s = layer.pixels[own].map(|v| v * opacity);
+                let index = parent.index(x, y);
+                let d = parent.pixels[index];
+                let r = blend::composite(group.mode, s, d);
+                parent.pixels[index] = std::array::from_fn(|k| d[k] + (r[k] - d[k]) * effect);
+            }
+        }
+        parent.dirty = parent.dirty.union(&region);
+        Ok(())
+    }
+}
+
+/// The linear-light value at each midpoint between two consecutive
+/// sRGB-encoded bytes: a value encodes, rounded to nearest, to the count
+/// of midpoints at or below it. O(256) once.
+fn encode_thresholds() -> &'static [f32; 255] {
+    static TABLE: OnceLock<[f32; 255]> = OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| srgb_decode((i as f64 + 0.5) / 255.0) as f32))
+}
+
+/// A linear-light value on 0 to 1 sRGB-encoded to the nearest byte. O(log
+/// 256).
+fn encode_byte(value: f32) -> u8 {
+    encode_thresholds().partition_point(|&t| t <= value) as u8
+}
+
+/// Premultiplied layer pixels in `space` as atlas-encoded RGBA8. O(p) for
+/// p pixels.
+fn encode(pixels: &[[f32; 4]], space: Space) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len() * 4);
+    for &[r, g, b, a] in pixels {
+        let a = a.clamp(0.0, 1.0);
+        let color = [r, g, b].map(|c| match space {
+            Space::Linear => c.clamp(0.0, a),
+            Space::Srgb if a > 0.0 => srgb_decode(f64::from((c / a).clamp(0.0, 1.0))) as f32 * a,
+            Space::Srgb => 0.0,
+        });
+        out.extend(color.map(encode_byte));
+        out.push((a * 255.0).round() as u8);
+    }
+    out
+}
