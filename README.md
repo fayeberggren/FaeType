@@ -1,6 +1,6 @@
 # FæType
 
-A Rust font rendering library that renders fonts the same way Fæheimr does.
+A Rust font rendering library that draws glyphs as vector paths and never runs font code.
 
 ## Licence
 
