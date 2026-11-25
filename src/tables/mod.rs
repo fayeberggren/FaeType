@@ -21,6 +21,7 @@ pub mod layout;
 pub mod metrics;
 pub mod morx;
 pub mod name;
+pub mod sbix;
 pub mod var;
 
 use std::fmt;
