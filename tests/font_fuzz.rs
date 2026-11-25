@@ -3,12 +3,13 @@
 //! HarfBuzz API test fonts and KaTeX's WOFF and WOFF2 fonts, each at most
 //! 64 KiB. Each of a fixed number of iterations mutates one seed with a
 //! generator seeded by the iteration, opens every face of the result (up
-//! to four), and at random coordinates loads the outlines, advances, and
-//! rasters of its first glyphs and some random ones, and reads its metrics,
-//! names, and character mapping, checking that nothing panics and that
-//! every raster stays within the size it reports. A failure prints the
-//! iteration, which reproduces its input. Missing fetched corpora print
-//! "not run"; the test-font seeds always run.
+//! to four), and at random coordinates loads the outlines, advances,
+//! rasters, and color and `EBDT` bitmaps of its first glyphs and some
+//! random ones, and reads its metrics, names, and character mapping,
+//! checking that nothing panics and that every raster stays within the
+//! size it reports. A failure prints the iteration, which reproduces its
+//! input. Missing fetched corpora print "not run"; the test-font seeds
+//! always run.
 
 use std::borrow::Cow;
 use std::fs;
@@ -17,6 +18,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use faetype::bitmap::{self, EmbeddedBitmap};
 use faetype::container;
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::outline::IDENTITY;
@@ -120,6 +122,8 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
             lines.clear();
             let size = [1.0, 7.5, 16.0, 31.25, 120.0][random.below(5)];
             let phase = [random.below(4) as f32 / 4.0, random.below(4) as f32 / 4.0];
+            let _ = bitmap::color_glyph(&face, glyph, size);
+            let _ = bitmap::coverage_glyph(&face, glyph, size, EmbeddedBitmap::default());
             if let Some(raster) = instance.raster(glyph, size, phase, &mut scratch, &mut lines) {
                 let factor = if raster.overlap {
                     SUPERSAMPLE as i32

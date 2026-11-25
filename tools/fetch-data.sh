@@ -2,8 +2,10 @@
 # Fetches the test data that tools/fetch-data.lock pins into target/data/,
 # then writes the data derived from it: gzip streams of the fetched files at
 # every level into target/data/gzip/, libjpeg-turbo's decoding of every
-# fetched JPEG into target/data/djpeg/, and fontTools' outlines of the
-# HarfBuzz test fonts and tests/fonts/ into target/data/outlines/.
+# fetched JPEG into target/data/djpeg/, fontTools' outlines of the
+# HarfBuzz test fonts and tests/fonts/ into target/data/outlines/, and
+# fontTools' reading of the HarfBuzz bitmap fonts' strikes into
+# target/data/bitmaps/.
 # Rerunning fetches only what is missing or pinned differently, and
 # rewrites the derived data only then.
 #
@@ -119,7 +121,7 @@ for input in libjpeg-turbo jpeg-decoder; do
     if [ -f "$data/.changed-$input" ]; then rm -f "$data/djpeg/.done"; fi
 done
 for input in harfbuzz fonttools; do
-    if [ -f "$data/.changed-$input" ]; then rm -f "$data/outlines/.done"; fi
+    if [ -f "$data/.changed-$input" ]; then rm -f "$data/outlines/.done" "$data/bitmaps/.done"; fi
 done
 rm -f "$data"/.changed-*
 
@@ -181,4 +183,16 @@ if [ ! -f "$data/outlines/.done" ] && [ -d "$data/harfbuzz" ] && [ -d "$data/fon
     python3 -I "$root/tools/outline-reference.py" "$data/fonttools/Lib" "$data/outlines" \
         "harfbuzz=$data/harfbuzz/test/api/fonts" "bundled=$root/tests/fonts"
     : > "$data/outlines/.done"
+fi
+
+# fontTools' records of every CBDT and sbix strike of the HarfBuzz API test
+# fonts and in-house shaping fonts, which tests/bitmaps.rs compares FæType's
+# reading and drawing with.
+if [ ! -f "$data/bitmaps/.done" ] && [ -d "$data/harfbuzz" ] && [ -d "$data/fonttools" ]; then
+    echo "writing reference bitmaps"
+    rm -rf "$data/bitmaps"
+    python3 -I "$root/tools/bitmap-reference.py" "$data/fonttools/Lib" "$data/bitmaps" \
+        "harfbuzz=$data/harfbuzz/test/api/fonts" \
+        "shape=$data/harfbuzz/test/shape/data/in-house/fonts"
+    : > "$data/bitmaps/.done"
 fi
