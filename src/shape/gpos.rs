@@ -412,16 +412,22 @@ fn mark_array(
 }
 
 /// Whether the glyph at `idx` may take marks: not a later piece of a
-/// multiple substitution, unless a mark precedes it there.
+/// multiple substitution, unless a mark of its own sequence (one with its
+/// ligature ID) precedes it there. A mark with another ligature ID, such
+/// as one of the ligature that took the sequence's first piece, does not
+/// count, so a mark after the later piece reaches that ligature. O(1).
 fn accept(info: &[GlyphInfo], idx: usize) -> bool {
     let this = &info[idx];
-    !this.multiplied()
-        || this.lig_comp() == 0
-        || idx == 0
-        || info[idx - 1].is_mark()
-        || !info[idx - 1].multiplied()
-        || this.lig_id() != info[idx - 1].lig_id()
-        || this.lig_comp() != info[idx - 1].lig_comp() + 1
+    if !this.multiplied() || this.lig_comp() == 0 || idx == 0 {
+        return true;
+    }
+    let previous = &info[idx - 1];
+    if previous.is_mark() {
+        return previous.lig_id() == this.lig_id();
+    }
+    !previous.multiplied()
+        || this.lig_id() != previous.lig_id()
+        || this.lig_comp() != previous.lig_comp() + 1
 }
 
 /// The base glyph before the current mark, skipping marks, searched once
@@ -654,4 +660,32 @@ fn propagate(buffer: &mut Buffer, i: usize, forward: bool, depth: u32) {
     }
     pos[i].x_offset = pos[i].x_offset.saturating_add(dx);
     pos[i].y_offset = pos[i].y_offset.saturating_add(dy);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shape::buffer::gprops;
+
+    fn glyph(props: u16, lig_props: u8) -> GlyphInfo {
+        let mut info = GlyphInfo::new(0x41, 0);
+        info.glyph_props = props;
+        info.lig_props = lig_props;
+        info
+    }
+
+    #[test]
+    fn later_pieces_of_a_multiple_substitution_take_no_marks() {
+        let piece = |component: u8| glyph(gprops::MULTIPLIED, component);
+        let mark = |lig_props: u8| glyph(gprops::MARK, lig_props);
+        // The second piece after the first does not take marks; after a
+        // mark of its own sequence it does.
+        assert!(accept(&[piece(0), piece(1)], 0));
+        assert!(!accept(&[piece(0), piece(1)], 1));
+        assert!(accept(&[piece(0), mark(0), piece(1)], 2));
+        // A mark of ligature 1, which took the first piece, leaves the
+        // second piece to be skipped.
+        let ligature = glyph(gprops::LIGATURE | gprops::LIGATED, 1 << 5 | 0x10 | 2);
+        assert!(!accept(&[ligature, mark(1 << 5 | 1), piece(1)], 2));
+    }
 }
