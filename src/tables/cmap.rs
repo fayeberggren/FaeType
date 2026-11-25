@@ -130,6 +130,94 @@ pub fn glyph(data: &[u8], choice: &Choice, c: u32) -> Option<u16> {
     }
 }
 
+/// Calls `visit` with every character the chosen subtable maps and its
+/// glyph, in increasing order of code, each code once: a Unicode or
+/// Symbol subtable's codes as they are, a Macintosh subtable's ASCII codes
+/// only. A malformed subtable stops the walk at its first bad read. O(n
+/// log s) for n mapped codes and s format 4 segments, n ≤ 2¹⁶ outside
+/// formats 12 and 13, whose groups are walked directly with codes past
+/// U+10FFFF or below an earlier group's end skipped, so n ≤ 2²⁰ + g for g
+/// groups.
+pub fn each(data: &[u8], choice: &Choice, mut visit: impl FnMut(u32, u16)) {
+    let Some((offset, format, how)) = choice.subtable else {
+        return;
+    };
+    let last = match how {
+        Encoding::Unicode | Encoding::Symbol => 0x10_ffff,
+        Encoding::MacRoman | Encoding::MacAscii => 0x7f,
+    };
+    let _ = walk(data, offset as usize, format, last, &mut visit);
+}
+
+/// [`each`] over the subtable at `offset` of `format`, for codes up to
+/// `last`. O(as for [`each`]).
+fn walk(
+    data: &[u8],
+    offset: usize,
+    format: u16,
+    last: u32,
+    visit: &mut dyn FnMut(u32, u16),
+) -> Result<()> {
+    let mut codes = |range: std::ops::RangeInclusive<u32>| {
+        for c in range {
+            if let Ok(Some(glyph)) = lookup(data, offset, format, c) {
+                visit(c, glyph);
+            }
+        }
+    };
+    match format {
+        0 => codes(0..=last.min(0xff)),
+        4 => {
+            let segments = usize::from(u16_at(data, offset + 6)? / 2);
+            let ends = offset + 14;
+            let starts = ends + 2 * segments + 2;
+            let mut next = 0;
+            for segment in 0..segments {
+                let start = u32::from(u16_at(data, starts + 2 * segment)?).max(next);
+                let end = u32::from(u16_at(data, ends + 2 * segment)?).min(last);
+                codes(start..=end);
+                next = next.max(end + 1);
+            }
+        }
+        6 | 10 => {
+            let (first, count) = if format == 6 {
+                (
+                    u32::from(u16_at(data, offset + 6)?),
+                    u32::from(u16_at(data, offset + 8)?),
+                )
+            } else {
+                (u32_at(data, offset + 12)?, u32_at(data, offset + 16)?)
+            };
+            if count > 0 {
+                codes(first..=first.saturating_add(count - 1).min(last));
+            }
+        }
+        12 | 13 => {
+            let groups = u32_at(data, offset + 12)? as usize;
+            let mut next = 0;
+            for group in 0..groups {
+                let at = offset + 16 + 12 * group;
+                let start = u32_at(data, at)?;
+                let end = u32_at(data, at + 4)?.min(last);
+                let glyph = u32_at(data, at + 8)?;
+                for c in start.max(next)..=end {
+                    let id = if format == 12 {
+                        glyph.saturating_add(c - start)
+                    } else {
+                        glyph
+                    };
+                    if (1..=0xffff).contains(&id) {
+                        visit(c, id as u16);
+                    }
+                }
+                next = next.max(end.saturating_add(1));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The glyph of code `c` in the subtable at `offset` of `format`, checked
 /// already. O(log s) for s segments or groups.
 fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<Option<u16>> {
@@ -546,6 +634,53 @@ mod tests {
         assert_eq!(glyph(&data, &choice, 0xe2), Some(9));
         assert_eq!(glyph(&data, &choice, 0x1f), None);
         assert_eq!(glyph(&data, &choice, 0x10000), None);
+    }
+
+    #[test]
+    fn walks_every_mapped_code_once_in_order() {
+        let walk = |data: &[u8]| {
+            let mut found = Vec::new();
+            each(data, &choose(data).unwrap(), |c, glyph| {
+                found.push((c, glyph))
+            });
+            found
+        };
+        let data = cmap(&[(
+            3,
+            1,
+            format4(&[(0x41, 0x42, 1, &[]), (0xe0, 0xe2, 0, &[7, 0, 9])]),
+        )]);
+        assert_eq!(
+            walk(&data),
+            [(0x41, 0x42), (0x42, 0x43), (0xe0, 7), (0xe2, 9)]
+        );
+        // A group overlapping an earlier one maps only its later codes, and
+        // codes past U+10FFFF are skipped.
+        let groups = [
+            (0x10, 0x12, 1),
+            (0x11, 0x13, 20),
+            (0x10_fffe, 0x11_0000, 30),
+        ];
+        let data = cmap(&[(3, 10, format12(&groups, 12))]);
+        assert_eq!(
+            walk(&data),
+            [
+                (0x10, 1),
+                (0x11, 2),
+                (0x12, 3),
+                (0x13, 22),
+                (0x10_fffe, 30),
+                (0x10_ffff, 31)
+            ]
+        );
+        // A Macintosh subtable reports ASCII codes only.
+        let mut format0 = Bytes::default();
+        format0.u16(0).u16(262).u16(0);
+        let mut glyphs = [0u8; 256];
+        glyphs[0x41] = 3;
+        glyphs[0x8e] = 4;
+        format0.bytes(&glyphs);
+        assert_eq!(walk(&cmap(&[(1, 0, format0.0)])), [(0x41, 3)]);
     }
 
     #[test]
