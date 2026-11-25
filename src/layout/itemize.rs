@@ -5,8 +5,9 @@
 //! Default-ignorables count as covered by every face, and spaces by every
 //! face with U+0020, except U+1680 OGHAM SPACE MARK; a cluster no face
 //! covers takes the first face that covers its base, else the first face,
-//! which draws `.notdef`. Bidi levels, presentation, and style come with
-//! the rest of paragraph layout.
+//! which draws `.notdef`. [`itemize_runs`] itemizes ranges of a text,
+//! each with its own chain, as paragraph layout cuts it by style and bidi
+//! level; presentation is not considered yet.
 
 use std::ops::Range;
 
@@ -84,25 +85,47 @@ fn scripts(text: &str) -> Vec<Script> {
 /// `text` cut into items of one script and face of `faces`, a fallback
 /// chain in order. O(n × faces).
 pub fn itemize(text: &str, faces: &[&FaceInstance]) -> Vec<Item> {
+    itemize_runs(text, &[(0..text.len(), faces)])
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect()
+}
+
+/// The items of each of `runs`, ranges of `text` in order with their
+/// fallback chains, each with the index of the run it lies in. Scripts
+/// resolve over the whole text, across the runs; grapheme clusters do
+/// not cross a run's ends. O(n × faces) for the longest chain.
+pub fn itemize_runs(text: &str, runs: &[(Range<usize>, &[&FaceInstance])]) -> Vec<(usize, Item)> {
     let scripts = scripts(text);
     let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
     let script_at = |byte: usize| scripts[starts.partition_point(|&s| s < byte)];
-    let mut items: Vec<Item> = Vec::new();
-    let mut boundaries: Vec<usize> = graphemes(text).chain(std::iter::once(text.len())).collect();
-    boundaries.dedup();
-    for window in boundaries.windows(2) {
-        let (start, end) = (window[0], window[1]);
-        let face = face_of(&text[start..end], faces);
-        // A cluster may hold more than one script only through marks,
-        // which take their base's.
-        let script = script_at(start);
-        match items.last_mut() {
-            Some(last) if last.face == face && last.script == script => last.range.end = end,
-            _ => items.push(Item {
-                range: start..end,
-                script,
-                face,
-            }),
+    let mut items: Vec<(usize, Item)> = Vec::new();
+    for (run, (range, faces)) in runs.iter().enumerate() {
+        let first = items.len();
+        let mut boundaries: Vec<usize> = graphemes(&text[range.clone()])
+            .map(|at| range.start + at)
+            .chain(std::iter::once(range.end))
+            .collect();
+        boundaries.dedup();
+        for window in boundaries.windows(2) {
+            let (start, end) = (window[0], window[1]);
+            let face = face_of(&text[start..end], faces);
+            // A cluster may hold more than one script only through marks,
+            // which take their base's.
+            let script = script_at(start);
+            match items[first..].last_mut() {
+                Some((_, last)) if last.face == face && last.script == script => {
+                    last.range.end = end
+                }
+                _ => items.push((
+                    run,
+                    Item {
+                        range: start..end,
+                        script,
+                        face,
+                    },
+                )),
+            }
         }
     }
     items
@@ -133,6 +156,36 @@ mod tests {
         assert_eq!(items.len(), 1);
         // Nothing covers U+4E00, so it takes the first face.
         assert_eq!(itemize("\u{4E00}", &chain)[0].face, 0);
+    }
+
+    #[test]
+    fn runs_itemize_with_their_own_chains() {
+        let [mono, _, neue, _] = text::bundled();
+        let mono = FaceInstance::new(mono, &[]);
+        let neue = FaceInstance::new(neue, &[]);
+        let first: &[&FaceInstance] = &[&mono, &neue];
+        let second: &[&FaceInstance] = &[&neue, &mono];
+        let found = |text: &str, cut: usize| -> Vec<(usize, Range<usize>, Script, usize)> {
+            itemize_runs(text, &[(0..cut, first), (cut..text.len(), second)])
+                .into_iter()
+                .map(|(run, i)| (run, i.range, i.script, i.face))
+                .collect()
+        };
+        // Comic Mono lacks é: the first run falls back to Comic Neue for
+        // it, the second takes Comic Neue first.
+        assert_eq!(
+            found("1 \u{e9}\u{e9}", 4),
+            [
+                (0, 0..2, Script::Latin, 0),
+                (0, 2..4, Script::Latin, 1),
+                (1, 4..6, Script::Latin, 0),
+            ]
+        );
+        // The digit and space take the Greek after them across the runs'
+        // boundary.
+        let greek = found("1 \u{3b1}", 2);
+        assert_eq!((greek[0].1.clone(), greek[0].2), (0..2, Script::Greek));
+        assert!(greek.iter().all(|item| item.2 == Script::Greek));
     }
 
     #[test]
