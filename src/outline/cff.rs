@@ -636,18 +636,29 @@ pub mod tests {
     /// A name-keyed CFF of `charstrings` with global and local subrs.
     /// O(n).
     pub fn cff1(charstrings: &[Vec<u8>], global: &[Vec<u8>], local: &[Vec<u8>]) -> Vec<u8> {
+        cff1_private(charstrings, global, local, &[])
+    }
+
+    /// [`cff1`] with the Private DICT entries `fields` before its `Subrs`.
+    /// O(n).
+    pub fn cff1_private(
+        charstrings: &[Vec<u8>],
+        global: &[Vec<u8>],
+        local: &[Vec<u8>],
+        fields: &[u8],
+    ) -> Vec<u8> {
         let global = index(global);
         let charstrings = index(charstrings);
         let local = index(local);
         // Header, a one-name INDEX, a Top DICT INDEX of 17 bytes, and an
         // empty String INDEX come first.
         let at_charstrings = 4 + 6 + 22 + 2 + global.len();
-        let private = [int(6), vec![19]].concat();
+        let private = [fields, &int(fields.len() as i32 + 6), &[19]].concat();
         let at_private = at_charstrings + charstrings.len();
         let top = [
             int(at_charstrings as i32),
             vec![17],
-            int(6),
+            int(private.len() as i32),
             int(at_private as i32),
             vec![18],
         ]

@@ -1,5 +1,6 @@
 //! The structure of `CFF ` and `CFF2`: INDEXes, DICTs, the Top and Private
-//! DICTs' outline fields, FDArray and FDSelect for CID-keyed and CFF2
+//! DICTs' outline fields, the Private DICT's alignment zones at an
+//! instance for grid fitting, FDArray and FDSelect for CID-keyed and CFF2
 //! fonts, the charset and Standard Encoding that `seac` composes through,
 //! and CFF2's item variation store. The charstring interpreter is
 //! `outline::cff`'s.
@@ -82,6 +83,11 @@ impl Index {
 
 /// DICT operators, escaped ones as 1200 + the second byte.
 pub mod op {
+    pub const BLUE_VALUES: u16 = 6;
+    pub const OTHER_BLUES: u16 = 7;
+    pub const BLUE_SCALE: u16 = 1209;
+    pub const BLUE_SHIFT: u16 = 1210;
+    pub const BLUE_FUZZ: u16 = 1211;
     pub const CHARSET: u16 = 15;
     pub const ENCODING: u16 = 16;
     pub const CHAR_STRINGS: u16 = 17;
@@ -124,13 +130,14 @@ fn real(reader: &mut Reader) -> Result<f64> {
 }
 
 /// Calls `each` with every operator of the DICT `data` and its operands.
-/// CFF2's `blend` in a Private DICT keeps each blended value's default and
-/// drops its deltas, since outlines read no blended Private field;
-/// `regions` gives the regions of an item variation data, `None` where
-/// `blend` may not appear. O(n) for n bytes.
+/// CFF2's `blend` in a Private DICT adds to each blended value its deltas,
+/// each times its region's scalar; `regions` gives the scalars of an item
+/// variation data's regions at the instance, zero at the default location,
+/// and `None` where `blend` may not appear. O(n + Σ n_b × k_b) for n bytes
+/// and blends of n_b values over k_b regions.
 pub fn dict(
     data: &[u8],
-    regions: &dyn Fn(u16) -> Option<usize>,
+    regions: &dyn Fn(u16) -> Option<Vec<f32>>,
     mut each: impl FnMut(u16, &[f64]) -> Result<()>,
 ) -> Result<()> {
     let mut reader = Reader::new(data);
@@ -153,13 +160,23 @@ pub fn dict(
                 };
                 if op == op::BLEND {
                     // n values, each with a delta per region, then n.
-                    let k = regions(vsindex).ok_or(Error::Malformed("DICT blend"))?;
+                    let scalars = regions(vsindex).ok_or(Error::Malformed("DICT blend"))?;
+                    let k = scalars.len();
                     let n = operands.pop().unwrap_or(0.0).max(0.0) as usize;
                     let total = n.checked_mul(k + 1).ok_or(TRUNCATED)?;
                     if total > operands.len() {
                         return Err(Error::Malformed("DICT blend operands"));
                     }
                     let base = operands.len() - total;
+                    for value in 0..n {
+                        let at = base + n + value * k;
+                        let delta: f64 = operands[at..at + k]
+                            .iter()
+                            .zip(&scalars)
+                            .map(|(delta, scalar)| delta * f64::from(*scalar))
+                            .sum();
+                        operands[base + value] += delta;
+                    }
                     operands.truncate(base + n);
                     continue;
                 }
@@ -181,7 +198,7 @@ pub fn dict(
 }
 
 /// A DICT where `blend` may not appear.
-fn no_blend(_: u16) -> Option<usize> {
+fn no_blend(_: u16) -> Option<Vec<f32>> {
     None
 }
 
@@ -194,6 +211,42 @@ pub struct Private {
     pub nominal_width: f32,
     /// CFF2's default item variation data.
     pub vsindex: u16,
+    /// The DICT's offset and size in the table, which
+    /// [`Cff::hint_values`] reads again at an instance.
+    pub dict: Option<(u32, u32)>,
+}
+
+/// The most values of `BlueValues` and of `OtherBlues` kept: 7 and 5
+/// pairs (Adobe Type 1 Font Format, sections 5.3 and 5.4, to which TN
+/// 5176's Private DICT refers).
+pub const MAX_BLUE_VALUES: usize = 14;
+pub const MAX_OTHER_BLUES: usize = 10;
+
+/// The alignment-zone fields of a Private DICT (TN 5176, table 23) at an
+/// instance, as stored: the delta-encoded arrays decoded into absolute
+/// values, at most [`MAX_BLUE_VALUES`] and [`MAX_OTHER_BLUES`] of them,
+/// and the numbers when present. Grid fitting validates them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HintValues {
+    pub blue_values: Vec<f32>,
+    pub other_blues: Vec<f32>,
+    pub blue_scale: Option<f32>,
+    pub blue_shift: Option<f32>,
+    pub blue_fuzz: Option<f32>,
+}
+
+/// The absolute values of the delta array `operands`, at most `limit`.
+/// O(limit).
+fn deltas(operands: &[f64], limit: usize) -> Vec<f32> {
+    let mut value = 0.0;
+    operands
+        .iter()
+        .take(limit)
+        .map(|delta| {
+            value += delta;
+            value as f32
+        })
+        .collect()
 }
 
 /// The parsed structure of a `CFF ` or `CFF2` table.
@@ -277,12 +330,17 @@ impl Cff {
         }
         let store = cff.store.and_then(|at| from(data, at as usize).ok());
         let store = store.and_then(|store| super::var::Store::new(store).ok());
-        let regions =
-            |vsindex: u16| -> Option<usize> { Some(store?.data_regions(vsindex).ok()?.len() / 2) };
-        let regions: &dyn Fn(u16) -> Option<usize> = if cff2 { &regions } else { &no_blend };
+        let regions = |vsindex: u16| -> Option<Vec<f32>> {
+            Some(vec![0.0; store?.data_regions(vsindex).ok()?.len() / 2])
+        };
+        let regions: &dyn Fn(u16) -> Option<Vec<f32>> = if cff2 { &regions } else { &no_blend };
         let parse_private = |size: usize, at: usize| -> Result<Private> {
             let dict_data = slice(data, at, size)?;
-            let mut private = Private::default();
+            let range = |value: usize| u32::try_from(value).map_err(|_| TRUNCATED);
+            let mut private = Private {
+                dict: Some((range(at)?, range(size)?)),
+                ..Private::default()
+            };
             dict(dict_data, regions, |op, operands| {
                 let first = operands.first().copied().unwrap_or(0.0);
                 match op {
@@ -430,6 +488,56 @@ impl Cff {
         }
     }
 
+    /// The alignment-zone fields of font `font`'s Private DICT, with CFF2's
+    /// blends evaluated at the region scalars `scalars` of the table's item
+    /// variation store, indexed by region; empty for a font without a
+    /// Private DICT. O(n + Σ n_b × k_b) for its n bytes and blends of n_b
+    /// values over k_b regions.
+    pub fn hint_values(&self, data: &[u8], font: usize, scalars: &[f32]) -> Result<HintValues> {
+        let private = self
+            .fonts
+            .get(font)
+            .ok_or(Error::Malformed("font past FDArray"))?;
+        let mut values = HintValues::default();
+        let Some((at, size)) = private.dict else {
+            return Ok(values);
+        };
+        let store = self
+            .variation_store(data)
+            .and_then(|store| super::var::Store::new(store).ok());
+        let regions = |vsindex: u16| -> Option<Vec<f32>> {
+            let regions = store?.data_regions(vsindex).ok()?;
+            Some(
+                regions
+                    .chunks_exact(2)
+                    .map(|index| {
+                        let index = usize::from(u16::from_be_bytes([index[0], index[1]]));
+                        scalars.get(index).copied().unwrap_or(0.0)
+                    })
+                    .collect(),
+            )
+        };
+        let regions: &dyn Fn(u16) -> Option<Vec<f32>> =
+            if self.cff2 { &regions } else { &no_blend };
+        dict(
+            slice(data, at as usize, size as usize)?,
+            regions,
+            |op, operands| {
+                let first = operands.first().map(|&value| value as f32);
+                match op {
+                    op::BLUE_VALUES => values.blue_values = deltas(operands, MAX_BLUE_VALUES),
+                    op::OTHER_BLUES => values.other_blues = deltas(operands, MAX_OTHER_BLUES),
+                    op::BLUE_SCALE => values.blue_scale = first,
+                    op::BLUE_SHIFT => values.blue_shift = first,
+                    op::BLUE_FUZZ => values.blue_fuzz = first,
+                    _ => {}
+                }
+                Ok(())
+            },
+        )?;
+        Ok(values)
+    }
+
     /// The bytes of `glyph`'s charstring. O(1).
     pub fn charstring<'a>(&self, data: &'a [u8], glyph: u16) -> Result<&'a [u8]> {
         self.charstrings.get(data, u32::from(glyph))
@@ -546,12 +654,51 @@ pub mod tests {
         // CFF2's blend keeps the defaults: 2 values, 1 region.
         let blend = [139, 140, 150, 160, 141, 23, 6];
         let mut seen = Vec::new();
-        dict(&blend, &|_| Some(1), |op, operands| {
+        dict(&blend, &|_| Some(vec![0.0]), |op, operands| {
             seen.push((op, operands.to_vec()));
             Ok(())
         })
         .unwrap();
         assert_eq!(seen, [(6, vec![0.0, 1.0])]);
+        // At an instance, each value adds its delta times the scalar.
+        let mut seen = Vec::new();
+        dict(&blend, &|_| Some(vec![0.5]), |op, operands| {
+            seen.push((op, operands.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [(6, vec![5.5, 11.5])]);
+    }
+
+    #[test]
+    fn reads_the_private_dict_alignment_zones() {
+        use crate::outline::cff::tests::cff1_private;
+        // BlueValues −15 0 500 510 as deltas, 8 OtherBlues values of which
+        // the 10-value limit keeps all, BlueScale 0.5, BlueShift 3, and
+        // BlueFuzz 0.
+        let mut fields = [int(-15), int(15), int(500), int(10), vec![6]].concat();
+        fields.extend([(1..=8).flat_map(int).collect(), vec![7]].concat());
+        fields.extend([vec![30, 0x0a, 0x5f], vec![12, 9]].concat());
+        fields.extend([int(3), vec![12, 10], int(0), vec![12, 11]].concat());
+        let table = cff1_private(&[vec![14]], &[], &[], &fields);
+        let cff = Cff::parse(&table, false).unwrap();
+        let values = cff.hint_values(&table, 0, &[]).unwrap();
+        assert_eq!(values.blue_values, [-15.0, 0.0, 500.0, 510.0]);
+        assert_eq!(
+            values.other_blues,
+            [1.0, 3.0, 6.0, 10.0, 15.0, 21.0, 28.0, 36.0]
+        );
+        assert_eq!(
+            (values.blue_scale, values.blue_shift, values.blue_fuzz),
+            (Some(0.5), Some(3.0), Some(0.0))
+        );
+        // More than 7 pairs keeps the first 14 values.
+        let fields = [(0..20).flat_map(int).collect(), vec![6]].concat();
+        let table = cff1_private(&[vec![14]], &[], &[], &fields);
+        let cff = Cff::parse(&table, false).unwrap();
+        let values = cff.hint_values(&table, 0, &[]).unwrap();
+        assert_eq!(values.blue_values.len(), MAX_BLUE_VALUES);
+        assert_eq!(values.blue_scale, None);
     }
 
     #[test]
