@@ -1,0 +1,99 @@
+# Testing
+
+[Design](design.md) · [Codecs](codecs.md)
+
+FæType's tests are unit tests beside the code and data-driven suites that
+read fetched test data from `target/data/`. [Tests](design.md#tests) and the
+codecs' [Tests](codecs.md#tests) state what each suite must establish.
+
+## Run the tests
+
+1. Fetch the test data into `target/data/`:
+
+   ```sh
+   tools/fetch-data.sh
+   ```
+
+   The script needs `git`, `curl`, `tar`, `gzip`, libjpeg-turbo's `djpeg`,
+   and Python 3; the library needs none of them. To fetch only some inputs,
+   name them, such as `tools/fetch-data.sh ucd harfbuzz`. A rerun fetches only
+   what is missing or pinned differently, and rewrites derived data only then.
+2. Run every suite of the workspace:
+
+   ```sh
+   cargo test --workspace --release
+   ```
+
+To regenerate the committed Unicode and language-tag tables from the fetched
+data, run `cargo run -p ucd-gen`. With `--check`, it writes nothing and fails
+when a committed table differs from what the data gives.
+
+## Suites
+
+| Suite | Checks | Data |
+|---|---|---|
+| Unit tests (`src/`) | Each module's behaviour | `tests/fonts/` |
+| `tests/unicode.rs` | `src/unicode/` against the UCD conformance files | `ucd` |
+| `tests/compression.rs` | DEFLATE, zlib, gzip, and Brotli streams, whole and in pieces | `pngsuite`, `brotli`, the derived `gzip` streams |
+| `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
+| `tests/codec_fuzz.rs` | Seeded mutation fuzzing of every decoder, a fixed iteration count each | The codec corpora |
+| `tests/outlines.rs` | Outlines and advances against fontTools, the overlap test against a brute-force test, WOFF and WOFF2 against their TTF builds | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/` |
+| `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, metrics, names, and character mapping | `tests/fonts/`, then `harfbuzz` and `katex` |
+| `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
+| `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `harfbuzz` |
+| `ucd-gen` unit tests | The generator's parsers and trie | None |
+
+Every suite in `tests/` and `regenerate.rs` is a `harness = false` target. It
+prints its counts, such as
+`shaping: <passed> passed, <failed> failed, <not run> not run`, or one line
+per conformance file in `tests/unicode.rs`, and exits with a failure status
+when a case fails. When its data is absent, it prints `<suite>: not run: …`,
+naming the missing input, and exits with status 0, so a passing run without
+data shows "not run" rather than a pass count. `tests/shaping.rs` also prints
+one `not run` line per exclusion reason with its count. `tests/font_fuzz.rs`
+always runs its seeds from `tests/fonts/`.
+
+## Test data
+
+The repository commits the test fonts, the reference pixels of
+`tests/data/pngsuite-rgba.gz`, and the tables generated from fetched data,
+never a fetched corpus. Third-party material that FæType contains is listed
+with its licence in `THIRD-PARTY.txt`.
+
+| Committed | Content | Licence |
+|---|---|---|
+| `tests/fonts/ComicMono.ttf`, `ComicMono-Bold.ttf` | Comic Mono, opened by unit tests and seeding font fuzzing | MIT (`tests/fonts/ComicMono-LICENSE.txt`) |
+| `tests/fonts/ComicNeue-Regular.ttf`, `ComicNeue-Bold.ttf` | Comic Neue, the same | OFL 1.1 (`tests/fonts/ComicNeue-OFL.txt`) |
+| `tests/data/pngsuite-rgba.gz` | libpng 1.6.59's decoding of every PngSuite image it accepts, the PNG references of `tests/images.rs` | PngSuite's free-use notice |
+
+`tools/fetch-data.sh` fetches each input that `tools/fetch-data.lock` pins
+into `target/data/<name>/`: a git repository by shallow clone at its pinned
+commit, checked out only at the listed paths, or a single file by `curl`,
+checked against its SHA-256.
+
+| Input | Source | Licence | Used by |
+|---|---|---|---|
+| `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs` |
+| `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
+| `harfbuzz` | harfbuzz/harfbuzz at `6aa278829ef3`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/shaping.rs`, `tools/ucd-gen/` |
+| `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs` |
+| `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/outline-reference.py` |
+| `pngsuite` | PngSuite, the full suite, `www.schaik.com/pngsuite/PngSuite-2017jul19.tgz`; it holds no `cICP` images | PngSuite's free-use notice | `tests/images.rs`, `tests/compression.rs`, `tests/codec_fuzz.rs` |
+| `brotli` | google/brotli `tests/testdata` | MIT | `tests/compression.rs`, `tests/codec_fuzz.rs` |
+| `libjpeg-turbo` | libjpeg-turbo `testimages/` | IJG and BSD-3-Clause | `tests/images.rs`, `tests/codec_fuzz.rs` |
+| `jpeg-decoder` | image-rs/jpeg-decoder `tests/reftest/images/`: progressive, restart, greyscale, non-interleaved, RGB, and YCCK files, with their sources in that directory's `README.md` | MIT or Apache 2.0 for the repository; each image as its source states | `tests/images.rs`, `tests/codec_fuzz.rs` |
+
+The script then writes data derived from the inputs, each set rewritten
+when an input it reads was fetched:
+
+| Derived | Content | Written by | Used by |
+|---|---|---|---|
+| `gzip` | `gzip -1` to `-9` of Brotli's uncompressed test files, libjpeg-turbo's test images, and PngSuite | `gzip` | `tests/compression.rs`, `tests/codec_fuzz.rs` |
+| `djpeg` | Every fetched JPEG decoded with `djpeg -dct int`, its default upsampling, as PNM; a file djpeg rejects gets no reference | libjpeg-turbo's `djpeg` | `tests/images.rs` |
+| `outlines` | fontTools' drawing of every glyph of HarfBuzz's API test fonts and of `tests/fonts/`, at the default location, each named instance, and each axis's extremes | `tools/outline-reference.py` under `python3 -I` | `tests/outlines.rs` |
+
+The zlib streams of `tests/compression.rs` come from PngSuite's
+compression-level images (`z00`, `z03`, `z06`, `z09`) themselves.
+
+To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
+`tools/fetch-data.sh` with its name.

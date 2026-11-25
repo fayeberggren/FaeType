@@ -1,6 +1,6 @@
 # FæType design
 
-[Codecs](codecs.md)
+[Codecs](codecs.md) · [Testing](testing.md)
 
 FæType is a Rust library that parses fonts, shapes and lays out text,
 rasterises coverage, strokes paths, draws colour glyphs, and renders SVG.
@@ -728,6 +728,8 @@ last value run the same code on every level.
 | Warm start (index valid) | 2 × 10⁶ | — |
 
 ## Tests
+
+[Testing](testing.md) lists the suites that exist and how to run them.
 
 - **Shaping conformance:** the HarfBuzz project's shaping test data
   (`test/shape/data`: fonts and expected glyph, cluster, and position

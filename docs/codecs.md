@@ -1,6 +1,6 @@
 # Codecs
 
-[Design](design.md)
+[Design](design.md) · [Testing](testing.md)
 
 `src/compress/` and `src/image/` decode the compressed and bitmap data that
 fonts and SVG documents carry. Each decoder works over caller-provided
@@ -52,6 +52,9 @@ paint pipeline adds a per-picture memory cap
 fails its own decode only. Cost O(compressed bytes + pixels).
 
 ## Tests
+
+[Testing](testing.md) says how to run these suites and where their data
+comes from.
 
 - DEFLATE, zlib, gzip, and Brotli: the zlib streams of PngSuite's
   compression-level images, `gzip` output at every level, and the
