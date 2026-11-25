@@ -1,0 +1,298 @@
+//! Shaping for paragraph layout (`docs/design.md`, Paragraph layout,
+//! step 2): an item, or the piece of one that a line break cuts, shaped
+//! with up to [`CONTEXT`](crate::shape::CONTEXT) characters of its
+//! paragraph on each side, and its glyphs grouped into clusters in
+//! logical order, with their advances in pixels and whether a break
+//! before them is safe.
+
+use std::ops::Range;
+
+use crate::face::FaceInstance;
+use crate::shape::{self, Direction, Feature, Run, ShapedGlyph};
+use crate::unicode::props::{self, BidiClass, GeneralCategory, LineBreak, Script};
+
+use super::Style;
+
+/// An item: a range of one face, script, style span, and bidi level.
+#[derive(Clone, Debug)]
+pub(super) struct Item {
+    pub range: Range<usize>,
+    pub face: FaceInstance,
+    pub script: Script,
+    /// The index of its style span.
+    pub span: usize,
+    pub level: u8,
+}
+
+impl Item {
+    pub fn rtl(&self) -> bool {
+        self.level % 2 == 1
+    }
+}
+
+/// What a cluster's characters are, for line breaking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// Anything drawn.
+    Content,
+    /// White space, which hangs at the end of a line.
+    Space,
+    /// A line or paragraph separator, which ends its line, advances
+    /// nothing, and draws nothing.
+    Break,
+}
+
+/// The glyphs of one cluster.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Cluster {
+    /// Its characters, as byte offsets in the layout's text.
+    pub range: Range<usize>,
+    /// Its glyphs in its run's glyphs, which are in visual order.
+    pub glyphs: Range<usize>,
+    /// Its advance in pixels.
+    pub advance: f32,
+    /// A break before it would shape differently (HarfBuzz's
+    /// `UNSAFE_TO_BREAK`).
+    pub unsafe_before: bool,
+    pub kind: Kind,
+}
+
+/// A shaped item, or a piece of one.
+#[derive(Clone, Debug)]
+pub(super) struct Shaped {
+    /// The index of its item.
+    pub item: usize,
+    /// Its glyphs in visual order.
+    pub glyphs: Vec<ShapedGlyph>,
+    /// Its clusters in logical order, which partition its range.
+    pub clusters: Vec<Cluster>,
+    /// Pixels per font unit.
+    pub scale: f32,
+}
+
+impl Shaped {
+    /// The piece of `self` over `range`, which starts and ends at its
+    /// clusters' boundaries: those clusters with their glyphs. O(log c +
+    /// piece).
+    pub fn slice(&self, range: Range<usize>) -> Shaped {
+        let first = self
+            .clusters
+            .partition_point(|c| c.range.start < range.start);
+        let last = self.clusters.partition_point(|c| c.range.start < range.end);
+        let clusters = &self.clusters[first..last];
+        let glyphs = clusters
+            .iter()
+            .filter(|c| !c.glyphs.is_empty())
+            .fold(None, |span: Option<Range<usize>>, c| {
+                Some(match span {
+                    Some(span) => span.start.min(c.glyphs.start)..span.end.max(c.glyphs.end),
+                    None => c.glyphs.clone(),
+                })
+            })
+            .unwrap_or(0..0);
+        let rebase = |at: usize| at.saturating_sub(glyphs.start);
+        Shaped {
+            item: self.item,
+            glyphs: self.glyphs[glyphs.clone()].to_vec(),
+            clusters: clusters
+                .iter()
+                .map(|c| Cluster {
+                    glyphs: rebase(c.glyphs.start)..rebase(c.glyphs.end),
+                    ..c.clone()
+                })
+                .collect(),
+            scale: self.scale,
+        }
+    }
+}
+
+/// The pixels per em of `style`: its size, or 0 when that is negative or
+/// not finite. O(1).
+pub(super) fn pixels(style: &Style) -> f32 {
+    if style.size.is_finite() && style.size > 0.0 {
+        style.size
+    } else {
+        0.0
+    }
+}
+
+/// `text[range]`, which lies in `item` of the paragraph
+/// `text[paragraph]`, shaped in the item's face, script, and direction
+/// with `style`'s size, language, and features, which apply to the whole
+/// range. O(range × applied lookups), as [`shape::shape`].
+pub(super) fn shape_range(
+    text: &str,
+    paragraph: &Range<usize>,
+    index: usize,
+    item: &Item,
+    style: &Style,
+    range: Range<usize>,
+) -> Shaped {
+    let size = pixels(style);
+    let run = Run {
+        text: &text[paragraph.clone()],
+        range: range.start - paragraph.start..range.end - paragraph.start,
+        script: item.script,
+        language: &style.language,
+        direction: if item.rtl() {
+            Direction::RightToLeft
+        } else {
+            Direction::LeftToRight
+        },
+        size: size.round().min(f32::from(u16::MAX)) as u16,
+    };
+    let features: Vec<Feature> = style
+        .features
+        .iter()
+        .map(|feature| Feature {
+            start: 0,
+            end: Feature::GLOBAL_END,
+            ..*feature
+        })
+        .collect();
+    let shaped = shape::shape(&item.face, &run, &features);
+    let scale = size / f32::from(shaped.units_per_em.max(1));
+    let clusters = clusters(text, &range, &shaped.glyphs, item.rtl(), scale);
+    Shaped {
+        item: index,
+        glyphs: shaped.glyphs,
+        clusters,
+        scale,
+    }
+}
+
+/// Whether `c` separates lines or paragraphs: a mandatory break of UAX
+/// #14 (BK, CR, LF, NL) or a paragraph separator of UAX #9 (B). O(1).
+pub(super) fn is_break(c: char) -> bool {
+    let properties = props::get(c);
+    matches!(
+        properties.line_break,
+        LineBreak::BK | LineBreak::CR | LineBreak::LF | LineBreak::NL
+    ) || properties.bidi_class == BidiClass::B
+}
+
+/// Whether `c` is white space that hangs at the end of a line, as CSS
+/// Text 3 hangs spaces, tabs, and other space separators: a tab or a
+/// `Zs` character other than the no-break spaces and U+1680 OGHAM SPACE
+/// MARK, which has a visible glyph. O(1).
+pub(super) fn is_space(c: char) -> bool {
+    c == '\t'
+        || (props::get(c).general_category == GeneralCategory::Zs
+            && !matches!(c, '\u{A0}' | '\u{1680}' | '\u{2007}' | '\u{202F}'))
+}
+
+/// The clusters of `glyphs`, shaped from `text[range]` in visual order
+/// (reversed when `rtl`) with cluster values that are byte offsets from
+/// `range.start`: each run of glyphs with one value, in logical order,
+/// takes the characters up to the next, the first from the range's
+/// start. A value out of logical order joins the cluster before it, and a
+/// range without glyphs is one cluster without glyphs. O(glyphs + range).
+fn clusters(
+    text: &str,
+    range: &Range<usize>,
+    glyphs: &[ShapedGlyph],
+    rtl: bool,
+    scale: f32,
+) -> Vec<Cluster> {
+    let count = glyphs.len();
+    let mut out: Vec<Cluster> = Vec::new();
+    for i in 0..count {
+        let g = if rtl { count - 1 - i } else { i };
+        let glyph = &glyphs[g];
+        let start = range.start + (glyph.cluster as usize).min(range.len());
+        let advance = glyph.x_advance as f32 * scale;
+        match out.last_mut() {
+            Some(last) if start <= last.range.start => {
+                last.glyphs = last.glyphs.start.min(g)..last.glyphs.end.max(g + 1);
+                last.advance += advance;
+                last.unsafe_before |= glyph.unsafe_to_break;
+            }
+            _ => out.push(Cluster {
+                range: start..start,
+                glyphs: g..g + 1,
+                advance,
+                unsafe_before: glyph.unsafe_to_break,
+                kind: Kind::Content,
+            }),
+        }
+    }
+    if out.is_empty() && !range.is_empty() {
+        out.push(Cluster {
+            range: range.clone(),
+            glyphs: 0..0,
+            advance: 0.0,
+            unsafe_before: false,
+            kind: Kind::Content,
+        });
+    }
+    if let Some(first) = out.first_mut() {
+        first.range.start = range.start;
+    }
+    for i in 0..out.len() {
+        let end = out.get(i + 1).map_or(range.end, |next| next.range.start);
+        let cluster = &mut out[i];
+        cluster.range.end = end;
+        let chars = || text[cluster.range.clone()].chars();
+        if chars().all(is_break) {
+            cluster.kind = Kind::Break;
+            cluster.advance = 0.0;
+        } else if chars().all(is_space) {
+            cluster.kind = Kind::Space;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fonts;
+
+    fn style(face: &FaceInstance) -> Style {
+        Style {
+            faces: vec![face.clone()],
+            size: 20.0,
+            features: Vec::new(),
+            language: String::new(),
+        }
+    }
+
+    #[test]
+    fn clusters_partition_their_range_in_logical_order() {
+        let [mono, ..] = test_fonts::bundled();
+        let face = FaceInstance::new(mono, &[]);
+        let text = "x ab\ncd";
+        let item = |level| Item {
+            range: 2..7,
+            face: face.clone(),
+            script: Script::Latin,
+            span: 0,
+            level,
+        };
+        let paragraph = 0..text.len();
+        for level in [0, 1] {
+            let shaped = shape_range(text, &paragraph, 0, &item(level), &style(&face), 2..7);
+            let ranges: Vec<Range<usize>> =
+                shaped.clusters.iter().map(|c| c.range.clone()).collect();
+            assert_eq!(ranges, [2..3, 3..4, 4..5, 5..6, 6..7]);
+            let kinds: Vec<Kind> = shaped.clusters.iter().map(|c| c.kind).collect();
+            assert_eq!(kinds[2], Kind::Break);
+            assert_eq!(shaped.clusters[2].advance, 0.0);
+            // Comic Mono advances 1116 of 2048 units.
+            assert_eq!(shaped.clusters[0].advance, 1116.0 * 20.0 / 2048.0);
+            // Right to left, the first logical cluster's glyph is last.
+            let first = shaped.clusters[0].glyphs.clone();
+            assert_eq!(first, if level == 0 { 0..1 } else { 4..5 });
+            let piece = shaped.slice(3..5);
+            assert_eq!(piece.clusters.len(), 2);
+            assert_eq!(piece.glyphs.len(), 2);
+            assert_eq!(piece.clusters[0].range, 3..4);
+        }
+        let spaces: Vec<Kind> = shape_range(text, &paragraph, 0, &item(0), &style(&face), 0..2)
+            .clusters
+            .iter()
+            .map(|c| c.kind)
+            .collect();
+        assert_eq!(spaces, [Kind::Content, Kind::Space]);
+    }
+}
