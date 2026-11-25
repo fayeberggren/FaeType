@@ -12,6 +12,7 @@
 
 pub mod cff;
 pub mod cmap;
+pub mod colr;
 pub mod cpal;
 pub mod ebdt;
 pub mod eblc;
