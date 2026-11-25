@@ -143,13 +143,15 @@ fn categorize(script: Script, gsub_script: Option<Tag>) -> Shaper {
 
 /// Adds the Arabic shaper's features in their stages, as HarfBuzz's
 /// Arabic shaper orders them after Microsoft's Arabic and Syriac
-/// specifications: `ccmp` and `locl`, each joining form alone, `rlig`,
-/// `rclt` and `calt`, and `mset`. `ccmp`, `locl`, `rlig`, `rclt`, and
-/// `calt` treat ZWJ as a glyph to match, so it breaks their ligatures as
-/// ZWNJ does, as Unicode asks of Arabic. O(1).
-fn arabic_features(builder: &mut Builder, script: Script) {
+/// specifications: `stch`, with the direction and fraction features,
+/// then `ccmp` and `locl`, each joining form alone, `rlig`, `rclt` and
+/// `calt`, and `mset`. `ccmp`, `locl`, `rlig`, `rclt`, and `calt` treat
+/// ZWJ as a glyph to match, so it breaks their ligatures as ZWNJ does, as
+/// Unicode asks of Arabic. Returns the stage of `stch`. O(1).
+fn arabic_features(builder: &mut Builder, script: Script) -> usize {
     use super::joining::FEATURES;
-    // The direction and fraction features take a stage before `ccmp`.
+    builder.enable(b"stch", 0, 1);
+    let stch_stage = builder.stage[GSUB];
     builder.stage[GSUB] += 1;
     builder.enable(b"ccmp", fflag::MANUAL_ZWJ, 1);
     builder.enable(b"locl", fflag::MANUAL_ZWJ, 1);
@@ -168,6 +170,7 @@ fn arabic_features(builder: &mut Builder, script: Script) {
     builder.enable(b"calt", fflag::MANUAL_ZWJ, 1);
     builder.stage[GSUB] += 1;
     builder.enable(b"mset", 0, 1);
+    stch_stage
 }
 
 /// What a plan depends on.
@@ -269,6 +272,9 @@ pub struct Plan {
     /// The mask of each joining form, by the form's number in
     /// [`joining`](super::joining), 0 for none.
     pub form_masks: [u32; 8],
+    /// The `GSUB` stage after which the Arabic shaper records the glyphs
+    /// `stch` decomposed, when the plan has `stch`.
+    pub stch_stage: Option<usize>,
     /// The feature flags of each `morx` chain, when `morx` applies.
     pub morx_flags: Vec<u32>,
 }
@@ -463,13 +469,14 @@ pub fn build(
     builder.enable(b"rand", fflag::RANDOM, MAX_VALUE);
     builder.enable(b"Harf", 0, 1);
     builder.enable(b"HARF", 0, 1);
+    let mut stch_stage = None;
     match shaper {
         Shaper::Hangul => {
             for tag in [b"ljmo", b"vjmo", b"tjmo"] {
                 builder.add(tag, 0, 1);
             }
         }
-        Shaper::Arabic => arabic_features(&mut builder, key.script),
+        Shaper::Arabic => stch_stage = Some(arabic_features(&mut builder, key.script)),
         _ => {}
     }
     builder.enable(b"Buzz", 0, 1);
@@ -706,6 +713,7 @@ pub fn build(
         jamo_masks: [0; 4],
         calt_mask: 0,
         form_masks: [0; 8],
+        stch_stage: None,
         morx_flags: Vec::new(),
         key,
     };
@@ -724,6 +732,9 @@ pub fn build(
     ];
     for (form, tag) in super::joining::FEATURES.iter().enumerate() {
         plan.form_masks[form + 1] = plan.one_mask(Tag::new(tag));
+    }
+    if plan.one_mask(Tag::new(b"stch")) != 0 {
+        plan.stch_stage = stch_stage;
     }
 
     // Who positions: GPOS, else kern, else the fallbacks.

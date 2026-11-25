@@ -80,10 +80,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "arabic-fallback-shaping.tests",
         "Arabic presentation-form fallback (design.md, Tests)",
     ),
-    (
-        "arabic-stch.tests",
-        "stretching for the Syriac Abbreviation Mark, a later step",
-    ),
 ];
 
 /// Fonts FæType does not open, by file name, each with its reason.

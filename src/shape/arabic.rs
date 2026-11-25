@@ -2,11 +2,25 @@
 //! each character's joining form ([`joining`](super::joining)) enables
 //! its `isol`, `init`, `medi`, `fina`, `med2`, `fin2`, or `fin3` feature,
 //! which the plan applies in the stages Microsoft's Arabic and Syriac
-//! specifications order, as HarfBuzz's `hb-ot-shaper-arabic.cc` does.
+//! specifications order, as HarfBuzz's `hb-ot-shaper-arabic.cc` does;
+//! modifier combining marks move to the front of their mark sequences;
+//! and the glyphs `stch` decomposes a stretching mark into, such as the
+//! Syriac Abbreviation Mark's, repeat over the text they enclose.
 
-use super::buffer::Buffer;
+use std::ops::Range;
+
+use crate::unicode::props::GeneralCategory;
+
+use super::buffer::{Buffer, GlyphInfo, scratch};
+use super::fallback::ShapeFont;
 use super::joining::{self, Class};
 use super::plan::Plan;
+
+/// The `shaper` values of the glyphs `stch` decomposed into, after the
+/// joining forms: the odd-numbered glyphs of the decomposition, fixed
+/// points, and the even-numbered ones, which repeat.
+const STCH_FIXED: u8 = 8;
+const STCH_REPEATING: u8 = 9;
 
 /// Sets each glyph's joining form, with `before` and `after` the joining
 /// neighbours beyond the run, and enables the form's feature. O(n).
@@ -66,6 +80,178 @@ pub fn reorder_marks(buffer: &mut Buffer, start: usize, end: usize) {
         front += j - i;
         i = j;
     }
+}
+
+/// Records the glyphs that `stch`, applied just before, decomposed into:
+/// the first of each decomposition and every other one after it are
+/// fixed, the others repeat (the OpenType feature registry's `stch`).
+/// O(n).
+pub fn record_stch(buffer: &mut Buffer) {
+    for info in &mut buffer.info {
+        if info.multiplied() {
+            info.shaper = if info.lig_comp() % 2 == 1 {
+                STCH_REPEATING
+            } else {
+                STCH_FIXED
+            };
+            buffer.scratch |= scratch::HAS_STCH;
+        }
+    }
+}
+
+fn is_tile(info: &GlyphInfo) -> bool {
+    matches!(info.shaper, STCH_FIXED | STCH_REPEATING)
+}
+
+/// Whether a stretching mark encloses a glyph: a letter, mark, or
+/// number, unassigned or private use, or a default-ignorable.
+fn is_enclosed(info: &GlyphInfo) -> bool {
+    use GeneralCategory::*;
+    info.is_default_ignorable()
+        || matches!(
+            info.category,
+            Cn | Co | Ll | Lm | Lo | Lt | Lu | Mc | Me | Mn | Nd | Nl | No
+        )
+}
+
+/// How one decomposition stretches.
+struct Stretch {
+    /// The decomposition's glyphs, and the end of the text it encloses.
+    tiles: Range<usize>,
+    enclosed_end: usize,
+    /// The repeating glyphs, the copies each gets beyond its own, how far
+    /// the copies after the first overlap, and the width left to centre
+    /// the glyphs in, negative when they are wider than the text.
+    repeating: i64,
+    copies: i64,
+    overlap: i64,
+    remaining: i64,
+}
+
+/// Measures the decomposition at `tiles` against the glyphs after it
+/// that it encloses, as HarfBuzz does: each repeating glyph repeats as
+/// often as fills the enclosed width less the fixed glyphs, and once
+/// more, overlapping the copies evenly, when that fits better.
+/// O(tiles + enclosed glyphs).
+fn measure(font: &mut ShapeFont, buffer: &Buffer, tiles: Range<usize>) -> Stretch {
+    let (mut fixed_width, mut repeating_width, mut repeating) = (0i64, 0i64, 0i64);
+    for info in &buffer.info[tiles.clone()] {
+        let width = i64::from(font.advance(info.glyph));
+        if info.shaper == STCH_FIXED {
+            fixed_width += width;
+        } else {
+            repeating_width += width;
+            repeating += 1;
+        }
+    }
+    let mut enclosed_end = tiles.end;
+    let mut total = 0i64;
+    while enclosed_end < buffer.len()
+        && !is_tile(&buffer.info[enclosed_end])
+        && is_enclosed(&buffer.info[enclosed_end])
+    {
+        total += i64::from(buffer.pos[enclosed_end].x_advance);
+        enclosed_end += 1;
+    }
+    let mut remaining = total - fixed_width;
+    let mut copies = 0;
+    if remaining > repeating_width && repeating_width > 0 {
+        copies = remaining / repeating_width - 1;
+    }
+    let mut overlap = 0;
+    if remaining - repeating_width * (copies + 1) > 0 && repeating > 0 {
+        copies += 1;
+        let excess = (copies + 1) * repeating_width - remaining;
+        if excess > 0 {
+            overlap = excess / (copies * repeating);
+            remaining = 0;
+        }
+    }
+    Stretch {
+        tiles,
+        enclosed_end,
+        repeating,
+        copies,
+        overlap,
+        remaining,
+    }
+}
+
+/// Stretches each decomposition `stch` made over the glyphs after it in
+/// logical order that it encloses: its glyphs keep their place, without
+/// advances, offset across the enclosed text, each repeating glyph
+/// repeated to fill it, as HarfBuzz positions them, rather than moving
+/// the last glyph after the text as the feature registry describes. A
+/// run that would outgrow the buffer's glyph limit is left as it is.
+/// O(n + glyphs added).
+pub fn stretch(font: &mut ShapeFont, buffer: &mut Buffer) {
+    if buffer.scratch & scratch::HAS_STCH == 0 {
+        return;
+    }
+    let mut stretches = Vec::new();
+    let mut added = 0i64;
+    let mut i = 0;
+    while i < buffer.len() {
+        if !is_tile(&buffer.info[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < buffer.len() && is_tile(&buffer.info[i]) {
+            i += 1;
+        }
+        let stretch = measure(font, buffer, start..i);
+        added = added.saturating_add(stretch.copies.saturating_mul(stretch.repeating));
+        stretches.push(stretch);
+    }
+    let len = buffer.len() as i64;
+    if len.saturating_add(added) > buffer.max_len as i64 {
+        return;
+    }
+    for stretch in &stretches {
+        buffer.unsafe_to_break(stretch.tiles.start, stretch.enclosed_end);
+    }
+    let backward = buffer.direction.is_backward();
+    let capacity = (len + added) as usize;
+    let (mut info, mut pos) = (Vec::with_capacity(capacity), Vec::with_capacity(capacity));
+    let mut next = 0;
+    for stretch in &stretches {
+        info.extend_from_slice(&buffer.info[next..stretch.tiles.start]);
+        pos.extend_from_slice(&buffer.pos[next..stretch.tiles.start]);
+        let mut x_offset = stretch.remaining / 2;
+        for k in stretch.tiles.clone() {
+            let width = i64::from(font.advance(buffer.info[k].glyph));
+            let repeat = if buffer.info[k].shaper == STCH_REPEATING {
+                1 + stretch.copies
+            } else {
+                1
+            };
+            let mut tile = buffer.pos[k];
+            tile.x_advance = 0;
+            for n in 0..repeat {
+                if backward {
+                    x_offset -= width;
+                    if n > 0 {
+                        x_offset += stretch.overlap;
+                    }
+                }
+                tile.x_offset = x_offset.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                info.push(buffer.info[k]);
+                pos.push(tile);
+                if !backward {
+                    x_offset += width;
+                    if n > 0 {
+                        x_offset -= stretch.overlap;
+                    }
+                }
+            }
+        }
+        next = stretch.tiles.end;
+    }
+    info.extend_from_slice(&buffer.info[next..]);
+    pos.extend_from_slice(&buffer.pos[next..]);
+    buffer.info = info;
+    buffer.pos = pos;
 }
 
 #[cfg(test)]

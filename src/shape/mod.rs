@@ -317,6 +317,9 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
     if plan.fallback_mark_positioning {
         fallback::mark_position(&mut font, &mut buffer, adjust_offsets);
     }
+    if plan.shaper == Shaper::Arabic {
+        arabic::stretch(&mut font, &mut buffer);
+    }
     if buffer.direction.is_backward() {
         buffer.reverse();
     }
@@ -569,8 +572,8 @@ fn synthesize_glyph_classes(buffer: &mut Buffer) {
     }
 }
 
-/// Applies the plan's lookups of `t`'s table, stage by stage, and returns
-/// the run's digest. O(lookups × n × the lookups' work).
+/// Applies the plan's lookups of `t`'s table, stage by stage with the
+/// shaper's pauses between them, and returns the run's digest. O(lookups × n × the lookups' work).
 fn apply_lookups(
     t: Tables,
     plan: &Plan,
@@ -587,23 +590,34 @@ fn apply_lookups(
         buffer,
     };
     let lookups = &plan.lookups[which];
-    for lookup in lookups {
+    let mut start = 0;
+    for (stage, &end) in plan.stages[which].iter().enumerate() {
+        for lookup in &lookups[start..end] {
+            if !context.buffer.successful {
+                break;
+            }
+            let Some(info) = context.t.lookups.get(usize::from(lookup.index)) else {
+                continue;
+            };
+            if !info.digest.may_intersect(&context.s.digest) {
+                continue;
+            }
+            context.s.lookup_mask = lookup.mask;
+            context.s.auto_zwj = lookup.auto_zwj;
+            context.s.auto_zwnj = lookup.auto_zwnj;
+            context.s.random = lookup.random;
+            context.s.last_base = None;
+            context.s.last_base_until = 0;
+            apply::apply_string(&mut context, lookup.index);
+        }
+        start = end;
         if !context.buffer.successful {
             break;
         }
-        let Some(info) = context.t.lookups.get(usize::from(lookup.index)) else {
-            continue;
-        };
-        if !info.digest.may_intersect(&context.s.digest) {
-            continue;
+        // The pause after a stage.
+        if which == GSUB && plan.stch_stage == Some(stage) {
+            arabic::record_stch(context.buffer);
         }
-        context.s.lookup_mask = lookup.mask;
-        context.s.auto_zwj = lookup.auto_zwj;
-        context.s.auto_zwnj = lookup.auto_zwnj;
-        context.s.random = lookup.random;
-        context.s.last_base = None;
-        context.s.last_base_until = 0;
-        apply::apply_string(&mut context, lookup.index);
     }
     context.s.digest
 }

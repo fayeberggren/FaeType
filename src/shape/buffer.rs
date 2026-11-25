@@ -61,6 +61,8 @@ pub mod scratch {
     pub const HAS_CONTINUATIONS: u32 = 0x10;
     pub const HAS_FRACTION_SLASH: u32 = 0x20;
     pub const HAS_VARIATION_SELECTOR_FALLBACK: u32 = 0x40;
+    /// `stch` decomposed a glyph, which the Arabic shaper stretches.
+    pub const HAS_STCH: u32 = 0x80;
 }
 
 /// One glyph of the run and what shaping knows of it.
