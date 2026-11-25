@@ -1,7 +1,7 @@
 //! The OpenType Layout common tables (`docs/design.md`, Tables): the
 //! `GSUB` and `GPOS` header with its script, feature, and lookup lists and
 //! `FeatureVariations`, coverage tables, class definitions, device and
-//! variation index tables, and `GDEF`.
+//! variation index tables, and `GDEF` with its ligature caret list.
 //!
 //! Each reader checks its offsets against its table's length. Lists and
 //! records are found the way HarfBuzz finds them: scripts and language
@@ -9,7 +9,7 @@
 //! by linear search, coverage and class ranges by binary search.
 
 use super::var::Store;
-use super::{Error, Reader, Result, TRUNCATED, Tag, from, u16_at, u32_at};
+use super::{Error, Reader, Result, TRUNCATED, Tag, from, i16_at, u16_at, u32_at};
 
 /// A `GSUB` or `GPOS` table: its lists, found once.
 #[derive(Clone, Copy, Debug)]
@@ -509,11 +509,13 @@ impl<'a> FeatureVariations<'a> {
     }
 }
 
-/// `GDEF`: glyph classes, mark attachment classes, mark glyph sets, and
-/// the variation store of the layout tables' variation indices.
+/// `GDEF`: glyph classes, ligature carets, mark attachment classes, mark
+/// glyph sets, and the variation store of the layout tables' variation
+/// indices.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Gdef<'a> {
     classes: Option<&'a [u8]>,
+    lig_carets: Option<&'a [u8]>,
     mark_classes: Option<&'a [u8]>,
     mark_sets: Option<&'a [u8]>,
     pub store: Option<&'a [u8]>,
@@ -535,6 +537,7 @@ impl<'a> Gdef<'a> {
             return Err(Error::Unsupported("GDEF version"));
         }
         let classes = offset16(data, 4)?;
+        let lig_carets = offset16(data, 8)?;
         let mark_classes = offset16(data, 10)?;
         let mark_sets = if minor >= 2 {
             offset16(data, 12)?
@@ -551,6 +554,7 @@ impl<'a> Gdef<'a> {
         };
         Ok(Gdef {
             classes,
+            lig_carets,
             mark_classes,
             mark_sets,
             store,
@@ -569,6 +573,48 @@ impl<'a> Gdef<'a> {
     /// The mark attachment class of `glyph`. O(log n).
     pub fn mark_class(&self, glyph: u16) -> u16 {
         self.mark_classes.map_or(0, |data| class(data, glyph))
+    }
+
+    /// The caret positions inside ligature `glyph` from `LigCaretList`, in
+    /// font units from the glyph's origin along the baseline, in the
+    /// table's increasing coordinate order: one fewer than its components.
+    /// A format 3 caret adds its device or variation delta at `ppem`
+    /// (see [`device`]); `None` when the glyph has no carets, the list is
+    /// malformed, or a caret is format 2, whose contour point needs a
+    /// hinted outline, which glyph never computes. O(log g + c) for g
+    /// covered glyphs and c carets.
+    pub fn lig_carets(
+        &self,
+        glyph: u16,
+        ppem: u16,
+        upem: u16,
+        scalars: &[f32],
+    ) -> Option<Vec<f32>> {
+        let list = self.lig_carets?;
+        let index = coverage(offset16(list, 0).ok()??, glyph)?;
+        if index >= u16_at(list, 2).ok()? {
+            return None;
+        }
+        let ligature = offset16(list, 4 + 2 * usize::from(index)).ok()??;
+        let count = usize::from(u16_at(ligature, 0).ok()?);
+        if count == 0 || ligature.len() < 2 + 2 * count {
+            return None;
+        }
+        let store = self.store.and_then(|store| Store::new(store).ok());
+        let mut carets = Vec::with_capacity(count);
+        for i in 0..count {
+            let value = offset16(ligature, 2 + 2 * i).ok()??;
+            let coordinate = f32::from(i16_at(value, 2).ok()?);
+            carets.push(match u16_at(value, 0).ok()? {
+                1 => coordinate,
+                3 => match offset16(value, 4).ok()? {
+                    Some(table) => coordinate + device(table, ppem, upem, store.as_ref(), scalars),
+                    None => coordinate,
+                },
+                _ => return None,
+            });
+        }
+        Some(carets)
     }
 
     /// The number of mark glyph sets.
@@ -659,6 +705,33 @@ pub mod tests {
         assert_eq!(class(&two, 3), 7);
         assert_eq!(class(&two, 9), 2);
         assert_eq!(class(&two, 5), 0);
+    }
+
+    #[test]
+    fn ligature_carets_read_formats_1_and_3() {
+        // GDEF 1.0 with only a LigCaretList at 12: glyph 9 has carets 300
+        // (format 1) and 600 + 1 px at 10 ppem (format 3); glyph 11 has a
+        // format 2 caret.
+        let mut gdef = Bytes::default();
+        gdef.u16(1).u16(0).u16(0).u16(0).u16(12).u16(0);
+        // LigCaretList: coverage at 8, two ligatures at 16 and 40.
+        gdef.u16(8).u16(2).u16(16).u16(40);
+        gdef.u16(1).u16(2).u16(9).u16(11);
+        // LigGlyph of 9: two carets at 6 and 10.
+        gdef.u16(2).u16(6).u16(10);
+        gdef.u16(1).i16(300);
+        gdef.u16(3).i16(600).u16(6);
+        // Its device table: 10 to 10 ppem, 2-bit deltas, +1.
+        gdef.u16(10).u16(10).u16(1).u16(0x4000);
+        // LigGlyph of 11: a format 2 caret.
+        gdef.u16(1).u16(4).u16(2).u16(5);
+        let gdef = Gdef::parse(&gdef.0).unwrap();
+        assert_eq!(gdef.lig_carets(9, 0, 1000, &[]), Some(vec![300.0, 600.0]));
+        assert_eq!(gdef.lig_carets(9, 10, 1000, &[]), Some(vec![300.0, 700.0]));
+        assert_eq!(gdef.lig_carets(11, 0, 1000, &[]), None);
+        assert_eq!(gdef.lig_carets(10, 0, 1000, &[]), None);
+        // A GDEF without the list has no carets.
+        assert_eq!(Gdef::default().lig_carets(9, 0, 1000, &[]), None);
     }
 
     #[test]
