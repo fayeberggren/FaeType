@@ -1,7 +1,6 @@
 //! FæType: font parsing, text shaping, and the path renderer that fills
-//! glyphs and paths with integer area coverage (see `docs/design.md`).
-//! Paragraph layout beyond itemization, discovery, the stroker, color
-//! glyphs, and SVG are not built yet.
+//! glyphs and paths with integer area coverage (see `docs/design.md`,
+//! whose Status table lists the parts not built yet).
 
 pub mod atlas;
 pub mod compress;

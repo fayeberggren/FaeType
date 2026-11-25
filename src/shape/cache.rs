@@ -12,7 +12,7 @@ use crate::unicode::props::Script;
 
 use super::{CONTEXT, Direction, Feature, Run, ShapedGlyph, ShapedRun, shape};
 
-/// The bytes the cache holds at most, a template choice of glyph.md.
+/// The bytes the cache holds at most (`docs/design.md`, Shaping).
 pub const BUDGET: usize = 4 << 20;
 
 /// What a cached run was shaped from.

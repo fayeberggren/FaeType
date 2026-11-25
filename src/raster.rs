@@ -1,6 +1,6 @@
-//! The path renderer's one algorithm, which the GPU kernels in
-//! `src/render/` and the CPU executor here run alike, so their coverage
-//! agrees bit for bit (`docs/design.md`, Rasterization).
+//! The path renderer's one algorithm, which the GPU kernels and the CPU
+//! executor here run alike, so their coverage agrees bit for bit
+//! (`docs/design.md`, Rasterisation).
 //!
 //! A path is flattened to lines in 24.8 fixed point, [`UNIT`]s of 1/256
 //! px, relative to the whole-pixel corner of the job it fills, four times
@@ -43,7 +43,7 @@ pub const MAX_EXTENT: i32 = 1 << 18;
 pub const SUPERSAMPLE: u32 = 4;
 
 /// The scratch one sequence of jobs may take, accumulation cells and
-/// coverage words together: 16 MiB, a template choice.
+/// coverage words together: 16 MiB.
 pub const SCRATCH: u64 = 16 << 20;
 
 /// How a winding number fills.
@@ -62,11 +62,11 @@ pub struct Line {
     pub y1: i32,
 }
 
-/// A filled outline: closed polygons in an item's dp, and whether its
-/// contours may overlap, glyph's overlap flag, which makes the executors
-/// supersample it. Clones share the points; the hash, taken once, keys
-/// its atlas entry, and equality compares the points, so a collision is a
-/// miss.
+/// A filled outline: closed polygons in path units, and whether its
+/// contours may overlap, the overlap flag (`docs/design.md`, Overlapping
+/// contours), which makes the executors supersample it. Clones share the
+/// points; the hash, taken once, keys its atlas entry, and equality
+/// compares the points, so a collision is a miss.
 #[derive(Clone, Debug)]
 pub struct Path(Arc<PathData>);
 
@@ -91,7 +91,8 @@ pub struct Raster {
     pub height: u32,
 }
 
-/// `value` dp at `scale` device pixels per dp, in raster units, rounded.
+/// `value` path units at `scale` device pixels per unit, in raster units,
+/// rounded.
 fn unit(value: f32, scale: f32) -> i32 {
     (value * scale * 256.0).round() as i32
 }
@@ -1191,7 +1192,7 @@ pub mod tests {
         let mut lines = Vec::new();
         path.lines(2.0, [raster.x, raster.y], false, &mut lines);
         assert_eq!(lines.len(), 3);
-        // 1.3 dp at 2 is 2.6 px, 0.6 px past the corner: 154 units.
+        // 1.3 path units at 2 is 2.6 px, 0.6 px past the corner: 154 units.
         assert_eq!((lines[0].x0, lines[0].y0), (154, 0));
         assert_eq!(
             (lines[1].x1, lines[1].y1),

@@ -1,5 +1,5 @@
 //! Seeded mutation fuzzing of font opening, outlines, and rasters: the
-//! bundled fonts, and when `tools/fetch-data.sh` has fetched them, the
+//! test fonts in `tests/fonts/`, and when `tools/fetch-data.sh` has fetched them, the
 //! HarfBuzz API test fonts and KaTeX's WOFF and WOFF2 fonts, each at most
 //! 64 KiB. Each of a fixed number of iterations mutates one seed with a
 //! generator seeded by the iteration, opens every face of the result (up
@@ -8,7 +8,7 @@
 //! names, and character mapping, checking that nothing panics and that
 //! every raster stays within the size it reports. A failure prints the
 //! iteration, which reproduces its input. Missing fetched corpora print
-//! "not run"; the bundled seeds always run.
+//! "not run"; the test-font seeds always run.
 
 use std::borrow::Cow;
 use std::fs;

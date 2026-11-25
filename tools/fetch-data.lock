@@ -46,7 +46,7 @@ ucd              file  fd9ff9eca411080085b41471bba79ae19d9db2e16924f9770b8509f1a
 # LICENSE, for tools/ucd-gen/.
 icu              git   ddc6b66926bfac6036144ca9902992a0d6d50af9                          https://github.com/unicode-org/icu  /LICENSE /icu4c/source/data/brkitr/dictionaries/
 
-# HarfBuzz at the commit glyph.md's limits cite: its API test fonts, small
+# HarfBuzz at the commit docs/design.md's limits cite: its API test fonts, small
 # TrueType, CFF, CFF2, and variable faces for tests/outlines.rs and
 # tests/font_fuzz.rs; its shaping test data for tests/shaping.rs, with the
 # standard Macintosh and CFF glyph names that suite prints glyphs by; and

@@ -1,6 +1,6 @@
 //! `src/shape/tables/language.rs`: the BCP 47 to OpenType language
 //! system tag table, from HarfBuzz's generated `src/hb-ot-tag-table.hh`
-//! (glyph.md, Shaping): its two- and three-letter subtag arrays, the
+//! (`docs/design.md`, Shaping): its two- and three-letter subtag arrays, the
 //! three-letter subtags it refuses to upper-case into tags, and the rules of
 //! `hb_ot_tags_from_complex_language`, read from the C source's regular
 //! shape into data in the order HarfBuzz tests them.

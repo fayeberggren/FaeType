@@ -4,7 +4,7 @@
 
 use super::{Error, Reader, Result, TRUNCATED, i16_at, u16_at};
 
-/// The fields of `head` glyph reads.
+/// The fields of `head` FæType reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Head {
     pub units_per_em: u16,
@@ -115,7 +115,7 @@ pub fn glyph_count(data: &[u8]) -> Result<u16> {
     u16_at(data, 4)
 }
 
-/// The fields of `OS/2` glyph reads, `None` past a short table's end.
+/// The fields of `OS/2` FæType reads, `None` past a short table's end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Os2 {
     pub weight: u16,
@@ -163,7 +163,7 @@ impl Os2 {
     }
 }
 
-/// The fields of `post` glyph reads.
+/// The fields of `post` FæType reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Post {
     pub italic_angle: f32,

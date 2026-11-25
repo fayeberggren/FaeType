@@ -41,7 +41,7 @@ pub enum Variant {
 }
 
 /// The preference of a platform and encoding, lower first; `None` for
-/// ones glyph does not map through.
+/// ones FæType does not map through.
 fn rank(platform: u16, encoding: u16) -> Option<(u8, Encoding)> {
     Some(match (platform, encoding) {
         (3, 0) => (0, Encoding::Symbol),

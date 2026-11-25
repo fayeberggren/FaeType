@@ -2,20 +2,20 @@
 //! fetched by `tools/fetch-data.sh harfbuzz`), used as data only
 //! (`docs/design.md`, Tests). Each line names a font, `hb-shape`
 //! options, the input code points, and the expected glyphs, clusters, and
-//! positions in `hb-shape`'s text format; glyph's output in that format
+//! positions in `hb-shape`'s text format; FæType's output in that format
 //! must match exactly.
 //!
-//! Files and lines outside what glyph implements or shapes are listed in
+//! Files and lines outside what FæType implements or shapes are listed in
 //! `EXCLUDED` and by option, each with its reason, and are counted apart
-//! from passes: the tables glyph does not read, vertical and rotated
+//! from passes: the tables FæType does not read, vertical and rotated
 //! layout, other shaping backends, HarfBuzz output options, Zawgyi, and
-//! Arabic presentation-form fallback, as glyph.md excludes them; and the
-//! runs whose script takes a shaper of capability levels 2 or 3, which
-//! are later steps of the implementation order. A line whose run starts
+//! Arabic presentation-form fallback, as `docs/design.md` excludes them;
+//! and the runs whose script takes a shaper of capability levels 2 or 3,
+//! which are not built yet (`docs/design.md`, Status). A line whose run starts
 //! with a mark and that `hb-shape` shapes without `--bot` is counted
-//! apart too: glyph treats a run that starts its text as the start of a
-//! paragraph, where such a mark takes a dotted circle (glyph.md,
-//! Paragraph layout). Glyph shapes in font units; at `--font-size`, the
+//! apart too: FæType treats a run that starts its text as the start of a
+//! paragraph, where such a mark takes a dotted circle (`docs/design.md`,
+//! Paragraph layout). FæType shapes in font units; at `--font-size`, the
 //! suite scales the result by HarfBuzz's fixed-point rule, which matches
 //! HarfBuzz except where it rounds GPOS variation deltas at the scaled
 //! size, so those lines are counted apart. Without the data the suite
@@ -40,95 +40,95 @@ use faetype::unicode::props::{self, Script};
 
 /// Test files not run, each with its reason.
 const EXCLUDED: &[(&str, &str)] = &[
-    ("aat-kerx.tests", "kerx is not read (glyph.md, Tables)"),
-    ("aat-trak.tests", "trak is not read (glyph.md, Tables)"),
+    ("aat-kerx.tests", "kerx is not read (design.md, Tables)"),
+    ("aat-trak.tests", "trak is not read (design.md, Tables)"),
     (
         "kern-format1.tests",
-        "kern format 1 is not read (glyph.md, Tables)",
+        "kern format 1 is not read (design.md, Tables)",
     ),
-    ("MORT-1.tests", "mort is not read (glyph.md, Tables)"),
-    ("vertical.tests", "vertical layout (glyph.md, Tests)"),
-    ("rotation.tests", "rotated layout (glyph.md, Tests)"),
+    ("MORT-1.tests", "mort is not read (design.md, Tables)"),
+    ("vertical.tests", "vertical layout (design.md, Tests)"),
+    ("rotation.tests", "rotated layout (design.md, Tests)"),
     (
         "coretext.tests",
-        "another shaping backend (glyph.md, Tests)",
+        "another shaping backend (design.md, Tests)",
     ),
     (
         "directwrite.tests",
-        "another shaping backend (glyph.md, Tests)",
+        "another shaping backend (design.md, Tests)",
     ),
     (
         "uniscribe.tests",
-        "another shaping backend (glyph.md, Tests)",
+        "another shaping backend (design.md, Tests)",
     ),
     (
         "graphite2-clusters.tests",
-        "another shaping backend (glyph.md, Tests)",
+        "another shaping backend (design.md, Tests)",
     ),
-    ("kbts.tests", "another shaping backend (glyph.md, Tests)"),
-    ("macos.tests", "another shaping backend (glyph.md, Tests)"),
+    ("kbts.tests", "another shaping backend (design.md, Tests)"),
+    ("macos.tests", "another shaping backend (design.md, Tests)"),
     (
         "cluster.tests",
-        "a HarfBuzz output option (glyph.md, Tests)",
+        "a HarfBuzz output option (design.md, Tests)",
     ),
     (
         "unsafe-to-concat.tests",
-        "a HarfBuzz output option (glyph.md, Tests)",
+        "a HarfBuzz output option (design.md, Tests)",
     ),
-    ("myanmar-zawgyi.tests", "Zawgyi Myanmar (glyph.md, Tests)"),
+    ("myanmar-zawgyi.tests", "Zawgyi Myanmar (design.md, Tests)"),
     (
         "arabic-fallback-shaping.tests",
-        "Arabic presentation-form fallback (glyph.md, Tests)",
+        "Arabic presentation-form fallback (design.md, Tests)",
     ),
 ];
 
-/// Fonts glyph does not open, by file name, each with its reason.
+/// Fonts FæType does not open, by file name, each with its reason.
 const EXCLUDED_FONTS: &[(&str, &str)] = &[
     (
         "DFONT.dfont",
-        "a Mac resource-fork font, not a container glyph reads (glyph.md, Containers)",
+        "a Mac resource-fork font, not a container FæType reads (design.md, Containers)",
     ),
     (
         "932ad5132c2761297c74e9976fe25b08e5ffa10b.ttf",
-        "a face without hhea and hmtx, which glyph rejects (glyph.md, Failure modes)",
+        "a face without hhea and hmtx, which FæType rejects (design.md, Failure modes)",
     ),
     (
         "7fb6608532fe39dd993eb3fc74e84256bd2d547e.ttf",
-        "a face without head, hhea, and hmtx, which glyph rejects (glyph.md, Failure modes)",
+        "a face without head, hhea, and hmtx, which FæType rejects (design.md, Failure modes)",
     ),
 ];
 
 /// Fonts whose lines are not run, by file name, each with its reason.
 const EXCLUDED_FONT_LINES: &[(&str, &str)] = &[(
     "4e9f0bc6a8f25b5fd3547bbc17423ce8cedb915f.ttf",
-    "FeatureVariations 1.1's lookup variations, beyond OpenType 1.9 (glyph.md, Conformance)",
+    "FeatureVariations 1.1's lookup variations, beyond OpenType 1.9 (design.md, Tests)",
 )];
 
 /// Options whose lines are not run, each with its reason.
 const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     (
         "--shaper=fallback",
-        "another shaping backend (glyph.md, Tests)",
+        "another shaping backend (design.md, Tests)",
     ),
     (
         "--not-found-variation-selector-glyph",
-        "a HarfBuzz output option (glyph.md, Tests)",
+        "a HarfBuzz output option (design.md, Tests)",
     ),
     (
         "--cluster-level",
-        "a HarfBuzz output option (glyph.md, Tests)",
+        "a HarfBuzz output option (design.md, Tests)",
     ),
     (
         "--unsafe-to-concat",
-        "a HarfBuzz output option (glyph.md, Tests)",
+        "a HarfBuzz output option (design.md, Tests)",
     ),
     ("--font-slant", "a HarfBuzz output option (synthetic slant)"),
     ("--font-bold", "a HarfBuzz output option (synthetic bold)"),
     ("--font-funcs=ft", "another font backend's metrics"),
-    ("--direction=t", "vertical layout (glyph.md, Tests)"),
-    ("--direction=b", "vertical layout (glyph.md, Tests)"),
-    ("--direction=T", "vertical layout (glyph.md, Tests)"),
-    ("--direction=B", "vertical layout (glyph.md, Tests)"),
+    ("--direction=t", "vertical layout (design.md, Tests)"),
+    ("--direction=b", "vertical layout (design.md, Tests)"),
+    ("--direction=T", "vertical layout (design.md, Tests)"),
+    ("--direction=B", "vertical layout (design.md, Tests)"),
 ];
 
 /// Glyph names: `post`'s, else the CFF charset's, else `gidN`, as
@@ -600,7 +600,7 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
     let scale = match &options.font_size {
         None => None,
         Some(size) => match size.parse::<i64>() {
-            // Glyph shapes in font units and rounds GPOS's variation deltas
+            // FæType shapes in font units and rounds GPOS's variation deltas
             // there, where HarfBuzz rounds them at the scaled size.
             Ok(_)
                 if !options.variations.is_empty()
@@ -664,7 +664,7 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
         _ => Direction::LeftToRight,
     });
     if plan::complex_shaper(script, gsub_script(&face, script, &options.language)) {
-        return Outcome::Skip("a shaper of level 2 or 3, a later step".into());
+        return Outcome::Skip("a shaper of level 2 or 3, not built yet".into());
     }
     let leading_mark = options.before.is_empty()
         && input.first().is_some_and(|&u| {
@@ -796,7 +796,7 @@ fn main() -> ExitCode {
                 }
                 if !ours {
                     *skipped
-                        .entry("another shaping backend (glyph.md, Tests)".into())
+                        .entry("another shaping backend (design.md, Tests)".into())
                         .or_default() += 1;
                     continue;
                 }

@@ -1,4 +1,4 @@
-//! The XML reader for SVG, Wayland protocol XML, and Lucide icons.
+//! The XML reader for SVG documents and Fontconfig configuration.
 //!
 //! [`parse`] reads a whole document into a tree of elements and text, nested
 //! at most [`MAX_DEPTH`] deep, SVG's limit, so building, comparing, and
@@ -9,9 +9,6 @@
 //! fetched: a reference to one is an error. Comments, processing instructions,
 //! the XML declaration, and other markup declarations are skipped; names keep
 //! their namespace prefixes. Line ends are normalized to `\n`.
-//!
-//! `build.rs` includes this module through `#[path]`, so it uses no `crate::`
-//! paths.
 
 use std::collections::HashMap;
 use std::fmt;

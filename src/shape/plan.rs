@@ -369,8 +369,8 @@ pub fn build(
     });
     let chosen_script = [selections[0].chosen, selections[1].chosen];
 
-    // `morx` applies only to faces without `GSUB`, which glyph prefers
-    // (glyph.md, Tables).
+    // `morx` applies only to faces without `GSUB`, which FæType prefers
+    // (`docs/design.md`, Tables).
     let apply_morx = layout.morx.is_some() && tables[GSUB].is_none();
     let categorized = match key.script {
         Script::Hangul => Shaper::Hangul,

@@ -15,7 +15,7 @@
 //! images decode against `djpeg -dct int`'s output, which the fetch script
 //! writes into `target/data/djpeg/`, each sample within 1. djpeg's PNM
 //! writer converts four-component output by R = C·K / 255 on the stored
-//! values, the template's conversion for the Adobe-marked files there.
+//! values, FæType's conversion for the Adobe-marked files there.
 //! Files of processes the decoder does not implement must fail as
 //! unsupported, and the files listed in `JPEG_FAILURES` must fail.
 //!

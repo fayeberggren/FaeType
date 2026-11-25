@@ -409,7 +409,7 @@ impl Scratch {
     }
 }
 
-/// The largest side of a glyph's raster, as of any mask's: 2²⁰ px.
+/// The largest side of a glyph's raster: 2²⁰ px.
 const MAX_RASTER: i32 = 1 << 20;
 
 /// A glyph's coverage raster at a size and phase: the whole pixels it
@@ -758,7 +758,7 @@ impl FaceInstance {
         let result = polygons.bounds().and_then(|[x0, y0, x1, y1]| {
             let (left, top) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
             let (right, bottom) = (-(-x1).div_euclid(UNIT), -(-y1).div_euclid(UNIT));
-            // A raster past 2²⁰ px a side draws nothing, as the plan says;
+            // A raster past 2²⁰ px a side draws nothing;
             // within it, supersampled lines stay within 32 bits.
             if right <= left
                 || bottom <= top

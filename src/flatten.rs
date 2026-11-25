@@ -1,5 +1,5 @@
 //! Flattening outlines into the path renderer's polygons
-//! (`docs/design.md`, Rasterization, step 2).
+//! (`docs/design.md`, Rasterisation, step 2).
 //!
 //! Commands in device pixels become closed polygons of points in 24.8
 //! fixed point, [`UNIT`]s of 1/256 px. A quadratic curve is split by the

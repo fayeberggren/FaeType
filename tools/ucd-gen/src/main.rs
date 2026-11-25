@@ -2,7 +2,7 @@
 //! Unicode Character Database and ICU's dictionary sources, and the language tag table in
 //! `src/shape/tables/` from HarfBuzz's `hb-ot-tag-table.hh`; the UCD,
 //! ICU's sources, and HarfBuzz's `tools/fetch-data.sh ucd icu harfbuzz`
-//! fetches into `target/data/` (DESIGN.md, Test data and generator inputs).
+//! fetches into `target/data/` (`docs/testing.md`, Test data).
 //!
 //! Usage: `cargo run -p ucd-gen [--check]`. With `--check` it writes
 //! nothing and fails when a committed table differs from what the data

@@ -3,15 +3,15 @@
 # then writes the data derived from it: gzip streams of the fetched files at
 # every level into target/data/gzip/, libjpeg-turbo's decoding of every
 # fetched JPEG into target/data/djpeg/, and fontTools' outlines of the
-# HarfBuzz test fonts and the bundled fonts into target/data/outlines/.
+# HarfBuzz test fonts and tests/fonts/ into target/data/outlines/.
 # Rerunning fetches only what is missing or pinned differently, and
 # rewrites the derived data only then.
 #
 # Usage: tools/fetch-data.sh [name...]    with names, fetches only those
 # inputs.
 #
-# Needs git, curl, tar, gzip, libjpeg-turbo's djpeg, and Python 3; the app
-# needs none of them.
+# Needs git, curl, tar, gzip, libjpeg-turbo's djpeg, and Python 3; the
+# library needs none of them.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -172,9 +172,9 @@ if [ ! -f "$data/djpeg/.done" ] && [ -d "$data/libjpeg-turbo" ] && [ -d "$data/j
     : > "$data/djpeg/.done"
 fi
 
-# fontTools' outlines of every HarfBuzz test font and bundled font, at the
+# fontTools' outlines of every HarfBuzz test font and tests/fonts/ font, at the
 # default location, the named instances, and the axis extremes, which
-# tests/outlines.rs compares glyph's decoding with.
+# tests/outlines.rs compares FæType's decoding with.
 if [ ! -f "$data/outlines/.done" ] && [ -d "$data/harfbuzz" ] && [ -d "$data/fonttools" ]; then
     echo "writing reference outlines"
     rm -rf "$data/outlines"

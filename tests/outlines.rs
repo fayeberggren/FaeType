@@ -1,8 +1,8 @@
-//! Glyph's outlines against references, from the data `tools/fetch-data.sh`
+//! FæType's outlines against references, from the data `tools/fetch-data.sh`
 //! writes into `target/data/`.
 //!
 //! **Outlines and variations.** fontTools 4.68.0 draws every glyph of the
-//! HarfBuzz API test fonts and of the bundled fonts at the default
+//! HarfBuzz API test fonts and of the test fonts at the default
 //! location, each named instance, and each axis's extremes
 //! (`tools/outline-reference.py`, into `target/data/outlines/`). Each face
 //! fontTools opens must open here, and each glyph it draws must decode to
@@ -11,7 +11,7 @@
 //! where fontTools rounds the bounds that place a varied glyph, and with
 //! the same advance within 1 unit. The glyphs in `EXCEPTIONS` are
 //! skipped, each for its reason: where fontTools and HarfBuzz disagree,
-//! glyph follows HarfBuzz, and each exception was checked against
+//! FæType follows HarfBuzz, and each exception was checked against
 //! HarfBuzz 15.0.0's drawing of the glyph.
 //!
 //! **Overlap test.** Every glyph of the variable faces, at each of those
@@ -40,7 +40,7 @@ use faetype::tables::Tag;
 
 /// Glyphs the comparison skips, by set and file name, every glyph for an
 /// empty list, each with its reason. Faces with a `VARC` table, whose
-/// variable composites glyph does not read, are skipped too.
+/// variable composites FæType does not read, are skipped too.
 const EXCEPTIONS: &[(&str, &[u16], &str)] = &[
     (
         "harfbuzz/Qahiri-Regular.ttf",
@@ -74,7 +74,7 @@ const EXCEPTIONS: &[(&str, &[u16], &str)] = &[
     (
         "harfbuzz/hvar-long-deltas.ttf",
         &[0, 1],
-        "HVAR makes a 6 × 10⁹-unit advance, which glyph clamps to ±16 em and fontTools \
+        "HVAR makes a 6 × 10⁹-unit advance, which FæType clamps to ±16 em and fontTools \
          keeps",
     ),
 ];
@@ -309,7 +309,7 @@ fn compare_font(name: &str, font: &[u8], reference: &[ReferenceFace], report: &m
             (Err(_), true) => continue,
             (Err(error), false) => {
                 report.check(Err(format!(
-                    "{what}: fontTools opens it, glyph does not: {error}"
+                    "{what}: fontTools opens it, FæType does not: {error}"
                 )));
                 continue;
             }

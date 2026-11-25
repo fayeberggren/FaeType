@@ -43,9 +43,9 @@ impl fmt::Debug for Tag {
 pub enum Error {
     /// The data breaks its format, for the stated reason.
     Malformed(&'static str),
-    /// The data uses a feature glyph does not read.
+    /// The data uses a feature FæType does not read.
     Unsupported(&'static str),
-    /// The data passes one of glyph's untrusted-input limits, which it
+    /// The data passes one of FæType's untrusted-input limits, which it
     /// names.
     Limit(&'static str),
 }

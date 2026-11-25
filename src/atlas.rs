@@ -1,5 +1,5 @@
 //! The atlas's keys, packing, and eviction (`docs/design.md`,
-//! Atlas); `src/render/` owns the GPU pages, whose indices are this
+//! Atlas); the caller owns the GPU pages, whose indices are this
 //! cache's, and the passes that fill them.
 //!
 //! An entry is found by its key, which holds what drew it, so a hash
@@ -10,8 +10,8 @@
 //! A page of a kind is added only when no page of that kind has room, up
 //! to the kind's budget; past it, the least recently used page that the
 //! frame being built has not used is cleared whole, its entries dropped.
-//! Cached paint items hold keys, not slots, so a dropped entry is filled
-//! again when next drawn, never drawn stale.
+//! Callers hold keys, not slots, so a dropped entry is filled again when
+//! next drawn, never drawn stale.
 
 use std::collections::HashMap;
 
@@ -25,8 +25,7 @@ pub const PAGE: u32 = 2048;
 /// larger pictures from their own texture.
 pub const MAX_ENTRY: u32 = 256;
 
-/// The R8 coverage pages and RGBA8 color pages the atlas may hold, 96 MiB,
-/// a template choice.
+/// The R8 coverage pages and RGBA8 color pages the atlas may hold, 96 MiB.
 pub const COVERAGE_PAGES: usize = 8;
 pub const COLOR_PAGES: usize = 4;
 
@@ -62,7 +61,7 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     /// A path's coverage under a fill rule at a device scale, as the bits
-    /// of the `f32` device pixels per dp.
+    /// of the `f32` device pixels per path unit.
     Path {
         path: Path,
         rule: FillRule,

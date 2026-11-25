@@ -1,7 +1,4 @@
 //! SHA-256 as FIPS 180-4 defines it.
-//!
-//! `build.rs` includes this module through `#[path]`, so it uses no
-//! `crate::` paths.
 
 /// FIPS 180-4 section 4.2.2: the first 32 bits of the fractional parts of
 /// the cube roots of the first 64 primes.
