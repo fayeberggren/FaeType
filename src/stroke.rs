@@ -1,0 +1,2423 @@
+//! The stroker (`docs/design.md`, Stroker): a centre-line path to a fill
+//! outline for nonzero winding, the stroke shape of SVG 2
+//! (<https://www.w3.org/TR/SVG2/painting.html#StrokeShape>).
+//!
+//! The path is stroked in user space and the outline transformed to device
+//! space after, so the width and the dashes scale and skew with the
+//! transform; a non-scaling stroke (`vector-effect: non-scaling-stroke`,
+//! the icons' absolute width) transforms the path first and strokes it in
+//! device space. Curves are flattened within the tolerance divided by the
+//! transform's largest singular value, so the error stays within the
+//! tolerance in device space along every axis.
+//!
+//! Each flattened subpath, or each dash of it, is offset by half the width
+//! on both sides of each segment. At each vertex the outer side gets the
+//! join and the inner side runs through the vertex itself, so the outline
+//! is the sum of one rectangle per segment and one wedge per join, all of
+//! one orientation, and nonzero winding fills their union without removing
+//! self-intersections: the outline is always overlap-flagged. A vertex
+//! where two path segments meet gets the style's join between their true
+//! tangents; the vertices inside a curve, and the turns between a curve's
+//! tangent and its first or last chord, get round joins, since SVG draws
+//! no join inside a segment and the swept stroke turns there as a round
+//! join does. A dash that ends inside a curve ends on its flattened chord,
+//! capped across the curve's direction there, interpolated between the
+//! directions at the chord's ends.
+
+use super::flatten::{CUBIC_SHARE, cubic_points, quad_points};
+use super::outline::{Command, Transform};
+use super::raster::Path;
+use std::f64::consts::PI;
+
+/// The shape at the open ends of a subpath or dash (`stroke-linecap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cap {
+    Butt,
+    /// A half-width extension: a width × width/2 rectangle.
+    Square,
+    /// A half circle of the width's diameter.
+    Round,
+}
+
+/// The shape where two path segments meet (`stroke-linejoin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    /// The outer edges extended until they meet, a bevel past the miter
+    /// limit.
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// How a path is stroked, as SVG's stroke properties after resolution,
+/// in the units of the space it is stroked in: user space, or device space
+/// when `non_scaling`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeStyle {
+    pub width: f32,
+    pub cap: Cap,
+    pub join: Join,
+    /// The longest miter as a multiple of the width (`stroke-miterlimit`);
+    /// a negative or NaN value is taken as the initial 4, and infinity cuts
+    /// no miter.
+    pub miter_limit: f32,
+    /// Alternating dash and gap lengths (`stroke-dasharray`); empty for
+    /// none. An odd-length list is repeated; a list with a negative or
+    /// non-finite length, or summing to 0, draws the undashed stroke.
+    pub dashes: Vec<f32>,
+    /// The distance into the pattern at which each subpath starts
+    /// (`stroke-dashoffset`); a non-finite value is taken as 0.
+    pub dash_offset: f32,
+    /// Stroke in device space, after the transform, so the width and the
+    /// dashes do not scale (`vector-effect: non-scaling-stroke`).
+    pub non_scaling: bool,
+}
+
+impl Default for StrokeStyle {
+    /// SVG's initial values: width 1, butt caps, miter joins with limit 4,
+    /// no dashes, scaling.
+    fn default() -> StrokeStyle {
+        StrokeStyle {
+            width: 1.0,
+            cap: Cap::Butt,
+            join: Join::Miter,
+            miter_limit: 4.0,
+            dashes: Vec::new(),
+            dash_offset: 0.0,
+            non_scaling: false,
+        }
+    }
+}
+
+/// The most points one stroke's outline may hold, 16 MiB of f64 points:
+/// every step that adds points checks first that its most stays within
+/// it, and a stroke past it gives an empty outline. A 24 px icon's circle
+/// takes about 170 points, and an SVG stroke of 10⁵ segments about
+/// 5.5 × 10⁵.
+pub const MAX_POINTS: usize = 1 << 20;
+
+/// The most vertices one stroke may flatten its path to, 14 MiB of them,
+/// each checked before it is added; a path past it gives an empty outline.
+/// A vertex inside a curve adds about 5 points to an undashed outline, so
+/// the outline of more would not fit [`MAX_POINTS`]; a straight polyline,
+/// at 2 points a vertex, would fit twice as many.
+pub const MAX_VERTICES: usize = MAX_POINTS / 4;
+
+/// The most steps of the dash pattern one stroke may take, counted as
+/// pattern lengths over all its subpaths, checked before dashing; a
+/// pattern past it gives an empty outline. Half the steps are dashes of
+/// at least 4 points each, but for zero-length dashes with butt caps,
+/// which draw nothing, so their outline would not fit [`MAX_POINTS`].
+pub const MAX_DASH_STEPS: usize = 1 << 20;
+
+/// The least tolerance relative to the path's extent, the longer side of
+/// its bounding box, plus half the width, in the space it is stroked in:
+/// it bounds the segments of every curve and round join, and does not
+/// change as the path moves.
+const PRECISION: f64 = 1.0 / (1u32 << 22) as f64;
+
+type V = [f64; 2];
+
+fn add(a: V, b: V) -> V {
+    [a[0] + b[0], a[1] + b[1]]
+}
+
+fn sub(a: V, b: V) -> V {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+fn scale(a: V, s: f64) -> V {
+    [a[0] * s, a[1] * s]
+}
+
+/// The unit vector along `v`, which is not zero.
+fn unit(v: V) -> V {
+    scale(v, 1.0 / v[0].hypot(v[1]))
+}
+
+/// The left normal of `d`: `d` turned a quarter turn counterclockwise.
+fn normal(d: V) -> V {
+    [-d[1], d[0]]
+}
+
+/// The point `p` under the transform `t`, in f64.
+fn map(t: &Transform, p: [f32; 2]) -> V {
+    let [a, b, c, d, e, f] = t.map(f64::from);
+    let (x, y) = (f64::from(p[0]), f64::from(p[1]));
+    [a * x + c * y + e, b * x + d * y + f]
+}
+
+/// The outline of `path` stroked with `style`, transformed by `transform`,
+/// its curves and round joins and caps flattened within `tolerance` in the
+/// transform's output units: an overlap-flagged path for the rasteriser.
+/// It is empty for a width that is not positive and finite, a tolerance
+/// that is not positive and finite, non-finite coordinates, a transform
+/// that is not finite or not invertible, or a stroke past [`MAX_VERTICES`],
+/// [`MAX_DASH_STEPS`], or [`MAX_POINTS`].
+/// O(c + s + d + j) for c commands, s flattened segments, d dash steps,
+/// and j join and cap segments.
+pub fn stroke(
+    path: &[Command],
+    style: &StrokeStyle,
+    transform: &Transform,
+    tolerance: f64,
+) -> Path {
+    let contours = outline(path, style, transform, tolerance).unwrap_or_default();
+    Path::new(&contours, true)
+}
+
+/// The contours of the outline [`stroke`] makes, `None` where it is
+/// empty. O(c + s + d + j).
+fn outline(
+    path: &[Command],
+    style: &StrokeStyle,
+    transform: &Transform,
+    tolerance: f64,
+) -> Option<Vec<Vec<[f32; 2]>>> {
+    let width = f64::from(style.width);
+    if !(width > 0.0 && width.is_finite() && tolerance > 0.0 && tolerance.is_finite()) {
+        return None;
+    }
+    if !transform.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [a, b, c, d, _, _] = transform.map(f64::from);
+    if a * d - b * c == 0.0 {
+        return None;
+    }
+    const IDENTITY: Transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let (before, after, tolerance) = if style.non_scaling {
+        (*transform, IDENTITY, tolerance)
+    } else {
+        (IDENTITY, *transform, tolerance / largest_stretch(transform))
+    };
+    let half = width * 0.5;
+    let extent = path_extent(path, &before)?;
+    let tolerance = tolerance.max((extent + half) * PRECISION);
+    let subpaths = flatten(path, &before, tolerance)?;
+    let pattern = pattern(style);
+    if let Some(pattern) = &pattern {
+        // NaN, from a length that is not finite, fails it too.
+        let steps = dash_steps(pattern, &subpaths);
+        if steps.is_nan() || steps > MAX_DASH_STEPS as f64 {
+            return None;
+        }
+    }
+    let limit = f64::from(style.miter_limit);
+    let mut outliner = Outliner {
+        half,
+        cap: style.cap,
+        join: style.join,
+        limit: if limit >= 0.0 { limit } else { 4.0 },
+        tolerance,
+        smooth: tolerance * (1.0 - CUBIC_SHARE),
+        contours: Vec::new(),
+        points: 0,
+        step: 0,
+        overflow: false,
+    };
+    // A turn adds at most its arc's segments and 3 points; the most arc
+    // segments are a reversal's at the finer tolerance.
+    let arc = outliner.arc_segments(PI, outliner.smooth);
+    outliner.step = 3 * (arc + 3) + 2;
+    match pattern {
+        Some(pattern) => {
+            for subpath in &subpaths {
+                dash(subpath, &pattern, &mut outliner);
+                if outliner.overflow {
+                    return None;
+                }
+            }
+        }
+        None => {
+            for subpath in &subpaths {
+                outliner.subpath(subpath);
+                if outliner.overflow {
+                    return None;
+                }
+            }
+        }
+    }
+    if outliner.overflow {
+        return None;
+    }
+    finish(&outliner.contours, &after)
+}
+
+/// The transform's largest singular value: how far it stretches a unit
+/// vector at most. O(1).
+fn largest_stretch(t: &Transform) -> f64 {
+    let [a, b, c, d, _, _] = t.map(f64::from);
+    let sum = a * a + b * b + c * c + d * d;
+    let det = a * d - b * c;
+    ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) * 0.5).sqrt()
+}
+
+/// The longer side of the bounding box of the path's points under `t`, 0
+/// without points, `None` when one is not finite. O(c) for c commands.
+fn path_extent(path: &[Command], t: &Transform) -> Option<f64> {
+    let mut finite = true;
+    let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    let mut visit = |p: [f32; 2]| {
+        let [x, y] = map(t, p);
+        // Checked apart, since `min` and `max` pass over NaN.
+        finite &= x.is_finite() && y.is_finite();
+        bounds = [
+            bounds[0].min(x),
+            bounds[1].min(y),
+            bounds[2].max(x),
+            bounds[3].max(y),
+        ];
+    };
+    for command in path {
+        match *command {
+            Command::Move(p) | Command::Line(p) => visit(p),
+            Command::Quad(c, p) => {
+                visit(c);
+                visit(p);
+            }
+            Command::Cubic(c0, c1, p) => {
+                visit(c0);
+                visit(c1);
+                visit(p);
+            }
+            Command::Close => {}
+        }
+    }
+    let extent = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]).max(0.0);
+    (finite && extent.is_finite()).then_some(extent)
+}
+
+/// A point of a flattened subpath, with the path's directions arriving at
+/// it and leaving it where it is a path segment's end, a subpath's start
+/// or end, or a dash's; `None` inside a curve, where its chords give them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Vertex {
+    p: V,
+    tangents: Option<(V, V)>,
+}
+
+/// A flattened subpath: its distinct consecutive points, whether it is
+/// closed, in which case the closing segment runs from the last vertex to
+/// the first, and whether it draws anything, which a lone move does not.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Subpath {
+    vertices: Vec<Vertex>,
+    closed: bool,
+    drawn: bool,
+}
+
+/// The subpaths of `path`, its points under `t`, curves flattened within
+/// `tolerance`, and zero-length segments dropped; `None` once it would
+/// pass [`MAX_VERTICES`], each checked before it is added. O(c + s)
+/// for c commands and s segments.
+fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpath>> {
+    let mut subpaths = Vec::new();
+    let mut current: Option<Subpath> = None;
+    // The start of the last subpath and the current point, from the origin
+    // of the path's space.
+    let mut start = map(t, [0.0, 0.0]);
+    let mut last = start;
+    let mut points = 0;
+    for command in path {
+        let starts = match command {
+            Command::Move(_) => true,
+            Command::Close => false,
+            _ => current.is_none(),
+        };
+        if starts {
+            // The vertex a new subpath starts with.
+            if points == MAX_VERTICES {
+                return None;
+            }
+            points += 1;
+        }
+        let (end, controls): (V, [Option<V>; 2]) = match *command {
+            Command::Move(p) => {
+                subpaths.extend(current.take().filter(|s| s.drawn));
+                start = map(t, p);
+                last = start;
+                current = Some(Subpath {
+                    vertices: vec![Vertex {
+                        p: start,
+                        tangents: None,
+                    }],
+                    ..Subpath::default()
+                });
+                continue;
+            }
+            Command::Close => {
+                if let Some(mut subpath) = current.take() {
+                    close(&mut subpath);
+                    subpaths.push(subpath);
+                }
+                last = start;
+                continue;
+            }
+            Command::Line(p) => (map(t, p), [None, None]),
+            Command::Quad(c, p) => (map(t, p), [Some(map(t, c)), None]),
+            Command::Cubic(c0, c1, p) => (map(t, p), [Some(map(t, c0)), Some(map(t, c1))]),
+        };
+        // A drawing command outside a subpath opens one at the current
+        // point, the start of the last one after a close.
+        let subpath = current.get_or_insert_with(|| Subpath {
+            vertices: vec![Vertex {
+                p: last,
+                tangents: None,
+            }],
+            ..Subpath::default()
+        });
+        subpath.drawn = true;
+        let p0 = last;
+        last = end;
+        // The directions at its ends: toward the first control point that
+        // differs from its start, and from the last that differs from its
+        // end, as the curve's derivative points in the limit.
+        let away = [controls[0], controls[1], Some(end)];
+        let Some(leaving) = away.iter().flatten().find(|&&q| q != p0) else {
+            // A segment of zero length.
+            continue;
+        };
+        let toward = [controls[1], controls[0], Some(p0)];
+        let arriving = toward.iter().flatten().find(|&&q| q != end).unwrap_or(&p0);
+        let (leaving, arriving) = (unit(sub(*leaving, p0)), unit(sub(end, *arriving)));
+        let first = subpath.vertices.len();
+        let vertices = &mut subpath.vertices;
+        // Stops the curve at the point past the limit.
+        let mut push = |q: V| {
+            if vertices.last().is_some_and(|v| v.p != q) {
+                if points == MAX_VERTICES {
+                    return false;
+                }
+                points += 1;
+                vertices.push(Vertex {
+                    p: q,
+                    tangents: None,
+                });
+            }
+            true
+        };
+        let complete = match controls {
+            [None, _] => push(end),
+            [Some(c), None] => quad_points(p0, c, end, tolerance, true, &mut push),
+            [Some(c0), Some(c1)] => cubic_points(p0, c0, c1, end, tolerance, true, &mut push),
+        };
+        if !complete {
+            return None;
+        }
+        if vertices.len() == first {
+            continue;
+        }
+        let from = &mut vertices[first - 1];
+        from.tangents = Some((from.tangents.map_or(leaving, |t| t.0), leaving));
+        vertices.last_mut().expect("a vertex").tangents = Some((arriving, arriving));
+    }
+    subpaths.extend(current.filter(|s| s.drawn));
+    Some(subpaths)
+}
+
+/// Closes `subpath` with a line back to its start, unless it ends there,
+/// and gives its start the closing segment's arriving direction. O(1).
+fn close(subpath: &mut Subpath) {
+    subpath.closed = true;
+    subpath.drawn = true;
+    let vertices = &mut subpath.vertices;
+    if vertices.len() < 2 {
+        return;
+    }
+    let start = vertices[0].p;
+    let arriving = if vertices[vertices.len() - 1].p == start {
+        let last = vertices.pop().expect("a vertex");
+        last.tangents.expect("a segment's end").0
+    } else {
+        let last = vertices.last_mut().expect("a vertex");
+        let direction = unit(sub(start, last.p));
+        last.tangents = Some((last.tangents.map_or(direction, |t| t.0), direction));
+        direction
+    };
+    let first = &mut vertices[0];
+    first.tangents = Some((arriving, first.tangents.expect("a segment's start").1));
+}
+
+/// A valid dash pattern: its lengths, repeated to an even count, their
+/// sum, and the offset in [0, sum).
+struct Pattern {
+    lengths: Vec<f64>,
+    sum: f64,
+    offset: f64,
+}
+
+/// The dash pattern of `style`, `None` for the undashed stroke: no dashes,
+/// a negative or non-finite length, or a zero or non-finite sum. O(n) for
+/// n lengths.
+fn pattern(style: &StrokeStyle) -> Option<Pattern> {
+    if style
+        .dashes
+        .iter()
+        .any(|&length| !(length >= 0.0 && length.is_finite()))
+    {
+        return None;
+    }
+    let mut lengths: Vec<f64> = style.dashes.iter().map(|&v| f64::from(v)).collect();
+    if lengths.len() % 2 == 1 {
+        lengths.extend_from_within(..);
+    }
+    let sum: f64 = lengths.iter().sum();
+    if !(sum > 0.0 && sum.is_finite()) {
+        return None;
+    }
+    let offset = f64::from(style.dash_offset);
+    let offset = if offset.is_finite() {
+        offset.rem_euclid(sum)
+    } else {
+        0.0
+    };
+    Some(Pattern {
+        lengths,
+        sum,
+        // rem_euclid may round up to the sum itself.
+        offset: if offset < sum { offset } else { 0.0 },
+    })
+}
+
+/// The most steps `pattern` takes over `subpaths`: each takes the
+/// pattern's lengths in turn until it ends. O(n + v) for n lengths and v
+/// vertices.
+fn dash_steps(pattern: &Pattern, subpaths: &[Subpath]) -> f64 {
+    let count = pattern.lengths.len() as f64;
+    subpaths
+        .iter()
+        .map(|subpath| (length(subpath) / pattern.sum + 2.0) * count)
+        .sum()
+}
+
+/// The length of `subpath`, its closing segment included. O(n) for n
+/// vertices.
+fn length(subpath: &Subpath) -> f64 {
+    let vertices = &subpath.vertices;
+    let mut total: f64 = vertices
+        .windows(2)
+        .map(|w| {
+            let d = sub(w[1].p, w[0].p);
+            d[0].hypot(d[1])
+        })
+        .sum();
+    if subpath.closed && vertices.len() > 1 {
+        let d = sub(vertices[0].p, vertices[vertices.len() - 1].p);
+        total += d[0].hypot(d[1]);
+    }
+    total
+}
+
+/// The start and end distances of the dashes along a subpath of `length`,
+/// as SVG 2's dash positions: the pattern restarts on each subpath at the
+/// offset. The last end is `length` itself when the subpath ends inside a
+/// dash. O(d + n) for d steps and n lengths.
+fn positions(length: f64, pattern: &Pattern) -> Vec<(f64, f64)> {
+    let lengths = &pattern.lengths;
+    let mut positions = Vec::new();
+    let mut index = 0;
+    let mut reached = lengths[0];
+    while reached < pattern.offset && index + 1 < lengths.len() {
+        index += 1;
+        reached += lengths[index];
+    }
+    let mut position = (reached - pattern.offset).min(length);
+    if index % 2 == 0 {
+        positions.push((0.0, position));
+    }
+    while position < length {
+        index = (index + 1) % lengths.len();
+        let end = if lengths[index] < length - position {
+            position + lengths[index]
+        } else {
+            length
+        };
+        if index % 2 == 0 {
+            positions.push((position, end));
+        }
+        position = end;
+    }
+    positions
+}
+
+/// Strokes the dashes of `subpath` under `pattern` into `outliner`. A
+/// closed subpath whose first and last dashes meet at its start joins
+/// them into one dash through the start, with its join, as SVG closes a
+/// subpath with a join; one dash all around draws it undashed. O(n + d +
+/// j) for n vertices, d steps, and j join and cap segments.
+fn dash(subpath: &Subpath, pattern: &Pattern, outliner: &mut Outliner) {
+    let mut vertices = subpath.vertices.clone();
+    if vertices.len() < 2 {
+        if !positions(0.0, pattern).is_empty() {
+            outliner.subpath(subpath);
+        }
+        return;
+    }
+    if subpath.closed {
+        vertices.push(vertices[0]);
+    }
+    let mut distances = Vec::with_capacity(vertices.len());
+    let mut total = 0.0;
+    distances.push(0.0);
+    for w in vertices.windows(2) {
+        let d = sub(w[1].p, w[0].p);
+        total += d[0].hypot(d[1]);
+        distances.push(total);
+    }
+    let length = total;
+    let mut dashes = positions(length, pattern);
+    if subpath.closed && dashes == [(0.0, length)] {
+        outliner.subpath(subpath);
+        return;
+    }
+    let mut cutter = Cutter {
+        vertices: &vertices,
+        distances: &distances,
+        cursor: 0,
+    };
+    // The first dash, to join to the last.
+    let wrap = match (dashes.first(), dashes.last()) {
+        (Some(&(start, first)), Some(&(_, last)))
+            if subpath.closed
+                && dashes.len() > 1
+                && start == 0.0
+                && first > 0.0
+                && last == length =>
+        {
+            dashes.remove(0);
+            Some(first)
+        }
+        _ => None,
+    };
+    let count = dashes.len();
+    for (index, &(start, end)) in dashes.iter().enumerate() {
+        let mut piece = cutter.cut(start, end);
+        if let (Some(first), true) = (wrap, index + 1 == count) {
+            let mut head = Cutter {
+                vertices: &vertices,
+                distances: &distances,
+                cursor: 0,
+            };
+            let rest = head.cut(0.0, first);
+            // The piece ends at the closing copy of the start, which keeps
+            // both of its directions, so it joins there.
+            piece.extend_from_slice(&rest[1..]);
+        }
+        if piece.len() > 1 {
+            outliner.open(&piece);
+        } else {
+            let (from, to) = cutter.directions(start);
+            outliner.dot(piece[0].p, from, to);
+        }
+        if outliner.overflow {
+            return;
+        }
+    }
+}
+
+/// Cuts dashes from a polyline by distance along it, in increasing order.
+struct Cutter<'a> {
+    vertices: &'a [Vertex],
+    /// The distance of each vertex from the first.
+    distances: &'a [f64],
+    /// The segment the last dash ended on.
+    cursor: usize,
+}
+
+impl Cutter<'_> {
+    /// The segment a dash starting at `distance` starts on: the later one
+    /// at a vertex. Amortised O(1) over increasing distances.
+    fn segment_from(&mut self, distance: f64) -> usize {
+        let last = self.vertices.len() - 2;
+        while self.cursor < last && self.distances[self.cursor + 1] <= distance {
+            self.cursor += 1;
+        }
+        self.cursor
+    }
+
+    /// The unit direction of segment `segment`. O(1).
+    fn chord(&self, segment: usize) -> V {
+        unit(sub(self.vertices[segment + 1].p, self.vertices[segment].p))
+    }
+
+    /// The path's direction at vertex `i`, arriving or `leaving`: its own
+    /// where it has them, else, inside a curve, the bisector of its chords,
+    /// which a reversal, whose bisector vanishes, replaces by its chord on
+    /// that side. O(1).
+    fn tangent(&self, i: usize, leaving: bool) -> V {
+        if let Some((arriving, out)) = self.vertices[i].tangents {
+            return if leaving { out } else { arriving };
+        }
+        // Only a vertex inside a curve, with chords on both sides, has none.
+        let (before, after) = (self.chord(i - 1), self.chord(i));
+        let sum = add(before, after);
+        if sum[0].hypot(sum[1]) < 1e-6 {
+            return if leaving { after } else { before };
+        }
+        unit(sum)
+    }
+
+    /// The point at `distance` along segment `segment`, with the path's
+    /// directions there: a vertex's own there, else the directions at the
+    /// segment's ends interpolated by distance, its chord's where they
+    /// cancel. O(1).
+    fn point(&self, segment: usize, distance: f64) -> Vertex {
+        let at = |i: usize| Vertex {
+            p: self.vertices[i].p,
+            tangents: Some((self.tangent(i, false), self.tangent(i, true))),
+        };
+        let (d0, d1) = (self.distances[segment], self.distances[segment + 1]);
+        if distance == d0 {
+            return at(segment);
+        }
+        if distance == d1 {
+            return at(segment + 1);
+        }
+        let f = (distance - d0) / (d1 - d0);
+        let (a, b) = (self.vertices[segment].p, self.vertices[segment + 1].p);
+        let (t0, t1) = (
+            self.tangent(segment, true),
+            self.tangent(segment + 1, false),
+        );
+        let blend = add(scale(t0, 1.0 - f), scale(t1, f));
+        let direction = if blend[0].hypot(blend[1]) < 1e-6 {
+            self.chord(segment)
+        } else {
+            unit(blend)
+        };
+        Vertex {
+            p: add(a, scale(sub(b, a), f)),
+            tangents: Some((direction, direction)),
+        }
+    }
+
+    /// The vertices of the dash from `start` to `end`, the polyline's own
+    /// between, with no two consecutive points equal. O(k) for k vertices
+    /// in it, amortised over increasing dashes.
+    fn cut(&mut self, start: f64, end: f64) -> Vec<Vertex> {
+        let mut segment = self.segment_from(start);
+        let mut out = vec![self.point(segment, start)];
+        let push = |vertex: Vertex, out: &mut Vec<Vertex>| {
+            let last = out.len() - 1;
+            if out[last].p != vertex.p {
+                out.push(vertex);
+            } else if vertex.tangents.is_some() && (last == 0 || out[last].tangents.is_none()) {
+                // Rounding put a cut onto a vertex: keep the directions of
+                // the vertex at the start, which are the path's, and of the
+                // cut at the end, inside a curve.
+                out[last] = vertex;
+            }
+        };
+        while segment + 1 < self.vertices.len() - 1 && self.distances[segment + 1] < end {
+            segment += 1;
+            push(self.vertices[segment], &mut out);
+        }
+        push(self.point(segment, end), &mut out);
+        self.cursor = segment;
+        out
+    }
+
+    /// The directions leaving and arriving at `distance`, where the last
+    /// cut, of zero length, lay, as [`Cutter::point`] gives them, and the
+    /// path's start direction for both at distance 0, as SVG 2 directs.
+    /// O(1).
+    fn directions(&self, distance: f64) -> (V, V) {
+        let point = self.point(self.cursor, distance);
+        let (arriving, leaving) = point.tangents.expect("a cut's directions");
+        if distance == 0.0 {
+            (leaving, leaving)
+        } else {
+            (leaving, arriving)
+        }
+    }
+}
+
+/// The shape on the outer side of a turn.
+#[derive(Clone, Copy)]
+enum Shape {
+    Miter,
+    Bevel,
+    /// A round join flattened within this tolerance.
+    Round(f64),
+}
+
+/// Offsets flattened subpaths into contours.
+struct Outliner {
+    /// Half the width.
+    half: f64,
+    cap: Cap,
+    join: Join,
+    limit: f64,
+    tolerance: f64,
+    /// The tolerance of the round joins inside a curve, whose vertices may
+    /// lie off it by the cubics' share of the tolerance.
+    smooth: f64,
+    contours: Vec<Vec<V>>,
+    /// The points in the contours.
+    points: usize,
+    /// The most points one vertex adds to both sides: its two segment
+    /// ends and three turns. A start or an end with its turn and caps, or
+    /// a dot, adds no more.
+    step: usize,
+    /// Whether a step would have passed [`MAX_POINTS`].
+    overflow: bool,
+}
+
+/// Appends `p` unless it repeats the last point. O(1).
+fn push(out: &mut Vec<V>, p: V) {
+    if out.last() != Some(&p) {
+        out.push(p);
+    }
+}
+
+impl Outliner {
+    /// Strokes the whole of `subpath`. O(n + j) for n vertices and j join
+    /// and cap segments.
+    fn subpath(&mut self, subpath: &Subpath) {
+        let vertices = &subpath.vertices;
+        if vertices.len() < 2 {
+            // A zero-length subpath, oriented along +x.
+            self.dot(vertices[0].p, [1.0, 0.0], [1.0, 0.0]);
+        } else if subpath.closed {
+            self.closed(vertices);
+        } else {
+            self.open(vertices);
+        }
+    }
+
+    fn style_shape(&self) -> Shape {
+        match self.join {
+            Join::Miter => Shape::Miter,
+            Join::Bevel => Shape::Bevel,
+            Join::Round => Shape::Round(self.tolerance),
+        }
+    }
+
+    /// Adds `contour`, built within the room [`Outliner::room`] found,
+    /// unless it encloses nothing. O(n) for its n points.
+    fn emit(&mut self, mut contour: Vec<V>) {
+        if contour.len() > 1 && contour.first() == contour.last() {
+            contour.pop();
+        }
+        if contour.len() < 3 {
+            return;
+        }
+        self.points += contour.len();
+        self.contours.push(contour);
+    }
+
+    /// Whether the outline has room for one more step after the `pending`
+    /// points of the contour being built, noting an overflow when not.
+    /// O(1).
+    fn room(&mut self, pending: usize) -> bool {
+        self.overflow |= self.points + pending + self.step > MAX_POINTS;
+        !self.overflow
+    }
+
+    /// The segments of a circular arc of `angle` radians at half the width
+    /// within `tolerance`: ⌈θ / (2 acos(1 − tol / r))⌉, or one when r ≤
+    /// tol / 2. O(1).
+    fn arc_segments(&self, angle: f64, tolerance: f64) -> usize {
+        if self.half <= tolerance * 0.5 {
+            return 1;
+        }
+        let step = 2.0 * (1.0 - tolerance / self.half).acos();
+        ((angle.abs() / step).ceil() as usize).max(1)
+    }
+
+    /// Appends the points strictly inside the arc around `centre` from
+    /// `centre + from` turning by `angle` radians, counterclockwise when
+    /// positive, within `tolerance`. O(k) for its k segments.
+    fn arc(&self, centre: V, from: V, angle: f64, tolerance: f64, out: &mut Vec<V>) {
+        let count = self.arc_segments(angle, tolerance);
+        let (sin, cos) = (angle / count as f64).sin_cos();
+        let mut v = from;
+        for _ in 1..count {
+            v = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
+            push(out, add(centre, v));
+        }
+    }
+
+    /// Appends the points of the turn at `p` from direction `a` to `b`
+    /// after each side's offset of `a`, ending with its offset of `b`: the
+    /// outer side gets `shape`, the inner side runs through `p`. A reversal
+    /// counts as a left turn, so its right side is outer. O(k) for k arc
+    /// segments.
+    fn turn(&self, p: V, a: V, b: V, shape: Shape, left: &mut Vec<V>, right: &mut Vec<V>) {
+        let h = self.half;
+        let cross = a[0] * b[1] - a[1] * b[0];
+        let dot = a[0] * b[0] + a[1] * b[1];
+        if cross == 0.0 && dot > 0.0 {
+            push(left, add(p, scale(normal(b), h)));
+            push(right, sub(p, scale(normal(b), h)));
+            return;
+        }
+        let angle = if cross == 0.0 { PI } else { cross.atan2(dot) };
+        // The outer side's offset sign: the right side, −1, for a left
+        // turn.
+        let (outer, inner, side) = if angle > 0.0 {
+            (right, left, -1.0)
+        } else {
+            (left, right, 1.0)
+        };
+        push(inner, p);
+        push(inner, add(p, scale(normal(b), -side * h)));
+        match shape {
+            Shape::Bevel => {}
+            Shape::Miter => {
+                // The miter is h / cos(α/2) long for a turn of α, so
+                // within the limit × width when 2 / (1 + cos α) ≤ limit².
+                if (1.0 + dot) * self.limit * self.limit >= 2.0 {
+                    let tip = scale(add(normal(a), normal(b)), side * h / (1.0 + dot));
+                    push(outer, add(p, tip));
+                }
+            }
+            Shape::Round(tolerance) => {
+                self.arc(p, scale(normal(a), side * h), angle, tolerance, outer);
+            }
+        }
+        push(outer, add(p, scale(normal(b), side * h)));
+    }
+
+    /// Appends the turns at `vertex`, arriving along `chord_in` and leaving
+    /// along `chord_out`: round from the chord to the path's arriving
+    /// direction, the style's join to its leaving one, and round to the
+    /// next chord; a vertex inside a curve turns round between its chords.
+    /// O(k) for k arc segments.
+    fn vertex(
+        &self,
+        vertex: &Vertex,
+        chord_in: V,
+        chord_out: V,
+        left: &mut Vec<V>,
+        right: &mut Vec<V>,
+    ) {
+        let smooth = Shape::Round(self.smooth);
+        match vertex.tangents {
+            Some((arriving, leaving)) => {
+                self.turn(vertex.p, chord_in, arriving, smooth, left, right);
+                self.turn(vertex.p, arriving, leaving, self.style_shape(), left, right);
+                self.turn(vertex.p, leaving, chord_out, smooth, left, right);
+            }
+            None => self.turn(vertex.p, chord_in, chord_out, smooth, left, right),
+        }
+    }
+
+    /// Appends the points of a cap at `p` along `d` strictly between the
+    /// sides: around the front from the left side at an end, around the
+    /// back from the right side at a start. O(k) for k arc segments.
+    fn cap(&self, p: V, d: V, end: bool, out: &mut Vec<V>) {
+        let sign = if end { 1.0 } else { -1.0 };
+        let side = scale(normal(d), sign * self.half);
+        match self.cap {
+            Cap::Butt => {}
+            Cap::Square => {
+                let ahead = scale(d, sign * self.half);
+                push(out, add(add(p, side), ahead));
+                push(out, add(sub(p, side), ahead));
+            }
+            Cap::Round => self.arc(p, side, -PI, self.tolerance, out),
+        }
+    }
+
+    /// Whether an end of a segment `length` long along `chord` can be cut
+    /// across direction `d` instead of across the chord, leaving its piece
+    /// a convex quadrilateral of the rectangles' orientation: when the cut
+    /// turns its corners by less than half the segment along it. A curve's
+    /// end so cut is across its tangent, as SVG caps it, where the chord's
+    /// rectangle would reach past a butt cap by up to h sin δ for δ between
+    /// chord and tangent. O(1).
+    fn cuts_across(&self, d: V, chord: V, length: f64) -> bool {
+        let cross = d[0] * chord[1] - d[1] * chord[0];
+        let dot = d[0] * chord[0] + d[1] * chord[1];
+        dot > 0.0 && self.half * cross.abs() < 0.5 * length
+    }
+
+    /// Strokes an open polyline of distinct consecutive points, at least
+    /// two, into one contour: the left side forward, the end cap, the
+    /// right side back, and the start cap. Each end is cut across the
+    /// path's direction there where [`Outliner::cuts_across`] allows, else
+    /// across its chord and turned round to the direction. O(n + j) for n
+    /// vertices and j join and cap segments.
+    fn open(&mut self, vertices: &[Vertex]) {
+        let h = self.half;
+        let n = vertices.len();
+        let chord = |i: usize| unit(sub(vertices[i + 1].p, vertices[i].p));
+        let length = |i: usize| {
+            let d = sub(vertices[i + 1].p, vertices[i].p);
+            d[0].hypot(d[1])
+        };
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        if !self.room(0) {
+            return;
+        }
+        let (first, last) = (vertices[0], vertices[n - 1]);
+        let start = first.tangents.map_or(chord(0), |t| t.1);
+        push(&mut left, add(first.p, scale(normal(start), h)));
+        push(&mut right, sub(first.p, scale(normal(start), h)));
+        let smooth = Shape::Round(self.smooth);
+        if !self.cuts_across(start, chord(0), length(0)) {
+            self.turn(first.p, start, chord(0), smooth, &mut left, &mut right);
+        }
+        for (i, vertex) in vertices.iter().enumerate().take(n - 1).skip(1) {
+            if !self.room(left.len() + right.len()) {
+                return;
+            }
+            let before = chord(i - 1);
+            push(&mut left, add(vertex.p, scale(normal(before), h)));
+            push(&mut right, sub(vertex.p, scale(normal(before), h)));
+            self.vertex(vertex, before, chord(i), &mut left, &mut right);
+        }
+        if !self.room(left.len() + right.len()) {
+            return;
+        }
+        let before = chord(n - 2);
+        let end = last.tangents.map_or(before, |t| t.0);
+        if !self.cuts_across(end, before, length(n - 2)) {
+            push(&mut left, add(last.p, scale(normal(before), h)));
+            push(&mut right, sub(last.p, scale(normal(before), h)));
+            self.turn(last.p, before, end, smooth, &mut left, &mut right);
+        }
+        push(&mut left, add(last.p, scale(normal(end), h)));
+        push(&mut right, sub(last.p, scale(normal(end), h)));
+        self.cap(last.p, end, true, &mut left);
+        right.reverse();
+        for p in right {
+            push(&mut left, p);
+        }
+        self.cap(first.p, start, false, &mut left);
+        self.emit(left);
+    }
+
+    /// Strokes a closed polyline of distinct consecutive points, at least
+    /// two, closed from its last point to its first, into two contours:
+    /// the left side, and the right side reversed. O(n + j) for n vertices
+    /// and j join segments.
+    fn closed(&mut self, vertices: &[Vertex]) {
+        let h = self.half;
+        let n = vertices.len();
+        let chord = |i: usize| unit(sub(vertices[(i + 1) % n].p, vertices[i].p));
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for (i, vertex) in vertices.iter().enumerate() {
+            if !self.room(left.len() + right.len()) {
+                return;
+            }
+            let before = chord((i + n - 1) % n);
+            push(&mut left, add(vertex.p, scale(normal(before), h)));
+            push(&mut right, sub(vertex.p, scale(normal(before), h)));
+            self.vertex(vertex, before, chord(i), &mut left, &mut right);
+        }
+        right.reverse();
+        self.emit(left);
+        self.emit(right);
+    }
+
+    /// Strokes a zero-length subpath or dash at `p`: the start cap along
+    /// `from` and the end cap along `to`, each closed through `p`, so a
+    /// round cap draws a circle and a square one a square; a butt cap
+    /// draws nothing. O(k) for k arc segments.
+    fn dot(&mut self, p: V, from: V, to: V) {
+        if self.cap == Cap::Butt || !self.room(0) {
+            return;
+        }
+        let h = self.half;
+        let mut start = vec![sub(p, scale(normal(from), h))];
+        self.cap(p, from, false, &mut start);
+        push(&mut start, add(p, scale(normal(from), h)));
+        self.emit(start);
+        let mut end = vec![add(p, scale(normal(to), h))];
+        self.cap(p, to, true, &mut end);
+        push(&mut end, sub(p, scale(normal(to), h)));
+        self.emit(end);
+    }
+}
+
+/// `contours` under `t` as f32 points, consecutive repeats dropped, and
+/// contours that enclose nothing dropped; `None` when a point is not
+/// finite. O(p) for p points.
+fn finish(contours: &[Vec<V>], t: &Transform) -> Option<Vec<Vec<[f32; 2]>>> {
+    let [a, b, c, d, e, f] = t.map(f64::from);
+    let mut out = Vec::with_capacity(contours.len());
+    for contour in contours {
+        let mut points: Vec<[f32; 2]> = Vec::with_capacity(contour.len());
+        for &[x, y] in contour {
+            let p = [(a * x + c * y + e) as f32, (b * x + d * y + f) as f32];
+            if !(p[0].is_finite() && p[1].is_finite()) {
+                return None;
+            }
+            if points.last() != Some(&p) {
+                points.push(p);
+            }
+        }
+        if points.len() > 1 && points.first() == points.last() {
+            points.pop();
+        }
+        if points.len() >= 3 {
+            out.push(points);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outline::IDENTITY;
+    use crate::raster::{FillRule, rasterize};
+
+    /// √3 / 2 and √2 / 2: the arc points of round caps and joins at the
+    /// tests' tolerance.
+    const S: f64 = 0.866_025_403_784_438_6;
+    const Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+    /// A width-2 style; half a width of 1 at a tolerance of 1/4 makes 3
+    /// segments of a half circle and 2 of a quarter, since 2 acos(3/4) ≈
+    /// 1.445.
+    fn style(cap: Cap, join: Join) -> StrokeStyle {
+        StrokeStyle {
+            width: 2.0,
+            cap,
+            join,
+            ..StrokeStyle::default()
+        }
+    }
+
+    fn dashed(dashes: &[f32], offset: f32) -> StrokeStyle {
+        StrokeStyle {
+            dashes: dashes.to_vec(),
+            dash_offset: offset,
+            ..style(Cap::Butt, Join::Miter)
+        }
+    }
+
+    /// The open polyline through `points`. O(n).
+    fn polyline(points: &[[f32; 2]]) -> Vec<Command> {
+        let mut path = vec![Command::Move(points[0])];
+        path.extend(points[1..].iter().map(|&p| Command::Line(p)));
+        path
+    }
+
+    fn square() -> Vec<Command> {
+        let mut path = polyline(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]);
+        path.push(Command::Close);
+        path
+    }
+
+    fn contours(
+        path: &[Command],
+        style: &StrokeStyle,
+        transform: &Transform,
+    ) -> Vec<Vec<[f32; 2]>> {
+        outline(path, style, transform, 0.25).unwrap_or_default()
+    }
+
+    /// Checks `actual` against `expected` point by point, within 10⁻⁵.
+    /// O(p).
+    fn assert_contours(actual: &[Vec<[f32; 2]>], expected: &[&[[f64; 2]]]) {
+        let message = format!("{actual:?}\n  !=\n{expected:?}");
+        assert_eq!(actual.len(), expected.len(), "{message}");
+        for (a, e) in actual.iter().zip(expected) {
+            assert_eq!(a.len(), e.len(), "{message}");
+            for (p, q) in a.iter().zip(e.iter()) {
+                let close =
+                    (f64::from(p[0]) - q[0]).abs() < 1e-5 && (f64::from(p[1]) - q[1]).abs() < 1e-5;
+                assert!(close, "{message}");
+            }
+        }
+    }
+
+    /// The filled area of `contours` as the rasteriser covers it,
+    /// supersampled as the overlap flag makes it, and the pixels it
+    /// touches. O(c + p).
+    fn rasterized(contours: &[Vec<[f32; 2]>]) -> (f64, usize) {
+        let path = Path::new(contours, true);
+        let raster = path.raster(1.0);
+        let mut lines = Vec::new();
+        path.lines(1.0, [raster.x, raster.y], true, &mut lines);
+        let coverage = rasterize(raster.width, raster.height, FillRule::NonZero, true, &lines);
+        let area = coverage.iter().map(|&c| f64::from(c)).sum::<f64>() / 255.0;
+        (area, coverage.iter().filter(|&&c| c > 0).count())
+    }
+
+    /// Checks that the rasterised area of `contours` is `expected` within
+    /// 1/255 per touched pixel. O(c + p).
+    fn assert_area(contours: &[Vec<[f32; 2]>], expected: f64) {
+        let (area, touched) = rasterized(contours);
+        assert!(
+            (area - expected).abs() <= touched as f64 / 255.0,
+            "area {area}, expected {expected}"
+        );
+    }
+
+    /// The nonzero winding of `contours` around `q`. O(p).
+    fn winding(contours: &[Vec<[f32; 2]>], q: V) -> i32 {
+        let mut winding = 0;
+        for contour in contours {
+            for (i, &a) in contour.iter().enumerate() {
+                let b = contour[(i + 1) % contour.len()];
+                let a = [f64::from(a[0]), f64::from(a[1])];
+                let b = [f64::from(b[0]), f64::from(b[1])];
+                let side = (b[0] - a[0]) * (q[1] - a[1]) - (q[0] - a[0]) * (b[1] - a[1]);
+                if a[1] <= q[1] && q[1] < b[1] && side > 0.0 {
+                    winding += 1;
+                } else if b[1] <= q[1] && q[1] < a[1] && side < 0.0 {
+                    winding -= 1;
+                }
+            }
+        }
+        winding
+    }
+
+    /// The area of a simple polygon. O(n).
+    fn shoelace(points: &[[f64; 2]]) -> f64 {
+        let mut twice = 0.0;
+        for (i, a) in points.iter().enumerate() {
+            let b = points[(i + 1) % points.len()];
+            twice += a[0] * b[1] - b[0] * a[1];
+        }
+        twice.abs() * 0.5
+    }
+
+    #[test]
+    fn caps_a_line_butt_square_and_round() {
+        let path = polyline(&[[0.0, 0.0], [10.0, 0.0]]);
+        let butt = contours(&path, &style(Cap::Butt, Join::Miter), &IDENTITY);
+        assert_contours(
+            &butt,
+            &[&[[0.0, 1.0], [10.0, 1.0], [10.0, -1.0], [0.0, -1.0]]],
+        );
+        assert_area(&butt, 20.0);
+        let square = contours(&path, &style(Cap::Square, Join::Miter), &IDENTITY);
+        assert_contours(
+            &square,
+            &[&[
+                [0.0, 1.0],
+                [10.0, 1.0],
+                [11.0, 1.0],
+                [11.0, -1.0],
+                [10.0, -1.0],
+                [0.0, -1.0],
+                [-1.0, -1.0],
+                [-1.0, 1.0],
+            ]],
+        );
+        assert_area(&square, 24.0);
+        // Each half circle is three 60° segments: half a hexagon.
+        let round = contours(&path, &style(Cap::Round, Join::Miter), &IDENTITY);
+        assert_contours(
+            &round,
+            &[&[
+                [0.0, 1.0],
+                [10.0, 1.0],
+                [10.0 + S, 0.5],
+                [10.0 + S, -0.5],
+                [10.0, -1.0],
+                [0.0, -1.0],
+                [-S, -0.5],
+                [-S, 0.5],
+            ]],
+        );
+        assert_area(&round, 20.0 + 1.5 * 3f64.sqrt());
+    }
+
+    /// A left turn at (10, 0), y up: the right side, below and right, is
+    /// outer, and the left side runs through the vertex.
+    fn corner() -> Vec<Command> {
+        polyline(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]])
+    }
+
+    /// The corner's contour with `outer` as its join's points. O(n).
+    fn with_outer(outer: &[[f64; 2]]) -> Vec<[f64; 2]> {
+        let mut points = vec![
+            [0.0, 1.0],
+            [10.0, 1.0],
+            [10.0, 0.0],
+            [9.0, 0.0],
+            [9.0, 10.0],
+            [11.0, 10.0],
+            [11.0, 0.0],
+        ];
+        points.extend_from_slice(outer);
+        points.extend([[10.0, -1.0], [0.0, -1.0]]);
+        points
+    }
+
+    #[test]
+    fn joins_miter_bevel_and_round() {
+        // Two 20-unit rectangles overlapping in a unit square, and the
+        // join's corner: a unit square, half of it, or two 45° triangles.
+        let miter = contours(&corner(), &style(Cap::Butt, Join::Miter), &IDENTITY);
+        assert_contours(&miter, &[&with_outer(&[[11.0, -1.0]])]);
+        assert_area(&miter, 40.0);
+        let bevel = contours(&corner(), &style(Cap::Butt, Join::Bevel), &IDENTITY);
+        assert_contours(&bevel, &[&with_outer(&[])]);
+        assert_area(&bevel, 39.5);
+        let round = contours(&corner(), &style(Cap::Butt, Join::Round), &IDENTITY);
+        assert_contours(&round, &[&with_outer(&[[10.0 + Q, -Q]])]);
+        assert_area(&round, 39.0 + Q);
+    }
+
+    #[test]
+    fn cuts_miters_past_the_limit_to_bevels() {
+        // A right angle's miter is √2 widths long.
+        let limited = |limit: f32| StrokeStyle {
+            miter_limit: limit,
+            ..style(Cap::Butt, Join::Miter)
+        };
+        let cut = contours(&corner(), &limited(1.41), &IDENTITY);
+        assert_contours(&cut, &[&with_outer(&[])]);
+        let kept = contours(&corner(), &limited(1.42), &IDENTITY);
+        assert_contours(&kept, &[&with_outer(&[[11.0, -1.0]])]);
+        // A negative limit is invalid, taken as the initial 4.
+        assert_eq!(contours(&corner(), &limited(-1.0), &IDENTITY), kept);
+
+        // A 30° corner's miter, 1 / sin 15° ≈ 3.86 widths, is within the
+        // default limit: its tip lies that far from the vertex along the
+        // bisector, at (10 + 2 + √3, −1).
+        let (c, s) = (30f64.to_radians().cos(), 0.5);
+        let end = [10.0 - 10.0 * c, 10.0 * s];
+        let sharp = polyline(&[[0.0, 0.0], [10.0, 0.0], [end[0] as f32, end[1] as f32]]);
+        let end = [f64::from(end[0] as f32), f64::from(end[1] as f32)];
+        let miter = contours(&sharp, &style(Cap::Butt, Join::Miter), &IDENTITY);
+        let tip = [12.0 + 3f64.sqrt(), -1.0];
+        assert_contours(
+            &miter,
+            &[&[
+                [0.0, 1.0],
+                [10.0, 1.0],
+                [10.0, 0.0],
+                [10.0 - s, -c],
+                [end[0] - s, end[1] - c],
+                [end[0] + s, end[1] + c],
+                [10.0 + s, c],
+                tip,
+                [10.0, -1.0],
+                [0.0, -1.0],
+            ]],
+        );
+        // The union: the first rectangle, then the second's outer edge, its
+        // far end, and its inner edge back to where it leaves y = 1, at x =
+        // 9.5 − √3 (1 + √3 / 2).
+        let leave = 9.5 - 3f64.sqrt() * (1.0 + 3f64.sqrt() / 2.0);
+        let union = [
+            [0.0, -1.0],
+            tip,
+            [10.0 + s, c],
+            [end[0] + s, end[1] + c],
+            [end[0] - s, end[1] - c],
+            [leave, 1.0],
+            [0.0, 1.0],
+        ];
+        assert_area(&miter, shoelace(&union));
+
+        // An 11° corner's, about 10.2 widths, is not: it is bevelled.
+        let sharper = polyline(&[[0.0, 0.0], [10.0, 0.0], [0.0, 2.0]]);
+        let cut = contours(&sharper, &style(Cap::Butt, Join::Miter), &IDENTITY);
+        let n = [-2.0 / 104f64.sqrt(), -10.0 / 104f64.sqrt()];
+        assert_contours(
+            &cut,
+            &[&[
+                [0.0, 1.0],
+                [10.0, 1.0],
+                [10.0, 0.0],
+                [10.0 + n[0], n[1]],
+                [n[0], 2.0 + n[1]],
+                [-n[0], 2.0 - n[1]],
+                [10.0 - n[0], -n[1]],
+                [10.0, -1.0],
+                [0.0, -1.0],
+            ]],
+        );
+        let bevel = contours(&sharper, &style(Cap::Butt, Join::Bevel), &IDENTITY);
+        assert_eq!(cut, bevel);
+        // An infinite limit cuts no miter.
+        let unlimited = contours(&sharper, &limited(f32::INFINITY), &IDENTITY);
+        assert_eq!(unlimited[0].len(), cut[0].len() + 1);
+    }
+
+    #[test]
+    fn turns_back_at_a_cusp_through_its_outer_side() {
+        // A reversal is a left turn here, so the right side gets the join,
+        // a half circle ahead of the vertex, and the rectangle is covered
+        // twice.
+        let back = polyline(&[[0.0, 0.0], [10.0, 0.0], [0.0, 0.0]]);
+        let round = contours(&back, &style(Cap::Butt, Join::Round), &IDENTITY);
+        let there = [
+            [0.0, 1.0],
+            [10.0, 1.0],
+            [10.0, 0.0],
+            [10.0, -1.0],
+            [0.0, -1.0],
+        ];
+        let mut expected = there.to_vec();
+        expected.extend([
+            [0.0, 1.0],
+            [10.0, 1.0],
+            [10.0 + S, 0.5],
+            [10.0 + S, -0.5],
+            [10.0, -1.0],
+            [0.0, -1.0],
+        ]);
+        assert_contours(&round, &[&expected]);
+        assert_area(&round, 20.0 + 0.75 * 3f64.sqrt());
+        assert_eq!(winding(&round, [5.0, 0.5]), -2);
+        // A bevel or miter adds nothing: the miter would be infinite.
+        let mut expected = there.to_vec();
+        expected.extend([[0.0, 1.0], [10.0, 1.0], [10.0, -1.0], [0.0, -1.0]]);
+        let bevel = contours(&back, &style(Cap::Butt, Join::Bevel), &IDENTITY);
+        assert_contours(&bevel, &[&expected]);
+        let miter = contours(&back, &style(Cap::Butt, Join::Miter), &IDENTITY);
+        assert_eq!(bevel, miter);
+        assert_area(&bevel, 20.0);
+    }
+
+    #[test]
+    fn closes_a_subpath_with_its_join_into_two_contours() {
+        // A counterclockwise square turns left at each corner: its outside
+        // is the right side, whose miters make a 12-unit square, and its
+        // inside the left side, running through each corner.
+        let closed = contours(&square(), &style(Cap::Round, Join::Miter), &IDENTITY);
+        let mut outer = vec![
+            [-1.0, 0.0],
+            [-1.0, -1.0],
+            [0.0, -1.0],
+            [10.0, -1.0],
+            [11.0, -1.0],
+            [11.0, 0.0],
+            [11.0, 10.0],
+            [11.0, 11.0],
+            [10.0, 11.0],
+            [0.0, 11.0],
+            [-1.0, 11.0],
+            [-1.0, 10.0],
+        ];
+        outer.reverse();
+        let inner = [
+            [1.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 1.0],
+            [10.0, 1.0],
+            [10.0, 0.0],
+            [9.0, 0.0],
+            [9.0, 10.0],
+            [10.0, 10.0],
+            [10.0, 9.0],
+            [0.0, 9.0],
+            [0.0, 10.0],
+            [1.0, 10.0],
+        ];
+        assert_contours(&closed, &[&inner, &outer]);
+        assert_area(&closed, 144.0 - 64.0);
+        assert_eq!(winding(&closed, [5.0, 5.0]), 0);
+        // Closing at the start by a line of its own leaves the closing
+        // segment zero-length; it is dropped, and the join stays.
+        let mut explicit = polyline(&[
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+            [0.0, 0.0],
+        ]);
+        explicit.push(Command::Close);
+        let round = style(Cap::Round, Join::Miter);
+        assert_eq!(contours(&explicit, &round, &IDENTITY), closed);
+        // Without the close, the ends are capped, not joined.
+        explicit.pop();
+        let open = contours(&explicit, &style(Cap::Butt, Join::Miter), &IDENTITY);
+        assert_eq!(open.len(), 1);
+        assert_area(&open, 80.0 - 1.0);
+    }
+
+    #[test]
+    fn draws_zero_length_subpaths_as_dots_along_x() {
+        let dot = |path: &[Command], cap, transform: &Transform| {
+            contours(path, &style(cap, Join::Miter), transform)
+        };
+        let at = polyline(&[[5.0, 5.0], [5.0, 5.0]]);
+        let round = dot(&at, Cap::Round, &IDENTITY);
+        assert_contours(
+            &round,
+            &[
+                &[[5.0, 4.0], [5.0 - S, 4.5], [5.0 - S, 5.5], [5.0, 6.0]],
+                &[[5.0, 6.0], [5.0 + S, 5.5], [5.0 + S, 4.5], [5.0, 4.0]],
+            ],
+        );
+        assert_area(&round, 1.5 * 3f64.sqrt());
+        let square = dot(&at, Cap::Square, &IDENTITY);
+        assert_contours(
+            &square,
+            &[
+                &[[5.0, 4.0], [4.0, 4.0], [4.0, 6.0], [5.0, 6.0]],
+                &[[5.0, 6.0], [6.0, 6.0], [6.0, 4.0], [5.0, 4.0]],
+            ],
+        );
+        assert_area(&square, 4.0);
+        assert!(dot(&at, Cap::Butt, &IDENTITY).is_empty());
+        // A close draws a zero-length subpath; a lone move draws nothing.
+        let closed = [Command::Move([5.0, 5.0]), Command::Close];
+        assert_eq!(dot(&closed, Cap::Round, &IDENTITY), round);
+        let alone = [Command::Move([5.0, 5.0])];
+        assert!(dot(&alone, Cap::Round, &IDENTITY).is_empty());
+        // So does a curve whose points all coincide.
+        let curve = [
+            Command::Move([5.0, 5.0]),
+            Command::Cubic([5.0, 5.0], [5.0, 5.0], [5.0, 5.0]),
+        ];
+        assert_eq!(dot(&curve, Cap::Square, &IDENTITY), square);
+        // The square is along user space's x, so a rotation turns it with
+        // the path, and a non-scaling stroke keeps it along device x.
+        let q = Q as f32;
+        let rotation = [q, q, -q, q, 0.0, 0.0];
+        let origin = polyline(&[[0.0, 0.0], [0.0, 0.0]]);
+        let turned = dot(&origin, Cap::Square, &rotation);
+        assert_contours(
+            &turned,
+            &[
+                &[[Q, -Q], [0.0, -2.0 * Q], [-2.0 * Q, 0.0], [-Q, Q]],
+                &[[-Q, Q], [0.0, 2.0 * Q], [2.0 * Q, 0.0], [Q, -Q]],
+            ],
+        );
+        let device = contours(
+            &origin,
+            &StrokeStyle {
+                non_scaling: true,
+                ..style(Cap::Square, Join::Miter)
+            },
+            &rotation,
+        );
+        assert_contours(
+            &device,
+            &[
+                &[[0.0, -1.0], [-1.0, -1.0], [-1.0, 1.0], [0.0, 1.0]],
+                &[[0.0, 1.0], [1.0, 1.0], [1.0, -1.0], [0.0, -1.0]],
+            ],
+        );
+    }
+
+    /// Checks that `actual` is the rectangles of a width-2 horizontal
+    /// line's dashes from x0 to x1. O(p).
+    fn assert_dashes(actual: &[Vec<[f32; 2]>], spans: &[[f64; 2]]) {
+        let expected: Vec<Vec<[f64; 2]>> = spans
+            .iter()
+            .map(|&[x0, x1]| vec![[x0, 1.0], [x1, 1.0], [x1, -1.0], [x0, -1.0]])
+            .collect();
+        let expected: Vec<&[[f64; 2]]> = expected.iter().map(|c| c.as_slice()).collect();
+        assert_contours(actual, &expected);
+    }
+
+    #[test]
+    fn dashes_by_arc_length_from_the_offset() {
+        let line = polyline(&[[0.0, 0.0], [10.0, 0.0]]);
+        let dash = |dashes: &[f32], offset| contours(&line, &dashed(dashes, offset), &IDENTITY);
+        assert_dashes(&dash(&[3.0, 2.0], 0.0), &[[0.0, 3.0], [5.0, 8.0]]);
+        // An odd list repeats: 3 1 2 3 1 2.
+        assert_dashes(
+            &dash(&[3.0, 1.0, 2.0], 0.0),
+            &[[0.0, 3.0], [4.0, 6.0], [9.0, 10.0]],
+        );
+        // The offset moves into the pattern; a negative one counts back
+        // from its end.
+        assert_dashes(&dash(&[3.0, 2.0], 4.0), &[[1.0, 4.0], [6.0, 9.0]]);
+        assert_eq!(dash(&[3.0, 2.0], -1.0), dash(&[3.0, 2.0], 4.0));
+        assert_eq!(dash(&[3.0, 2.0], 9.0), dash(&[3.0, 2.0], 4.0));
+        // Zero-length dashes are dots with the caps.
+        let dots = contours(
+            &line,
+            &StrokeStyle {
+                cap: Cap::Square,
+                ..dashed(&[0.0, 4.0], 0.0)
+            },
+            &IDENTITY,
+        );
+        assert_eq!(dots.len(), 6);
+        assert_area(&dots, 12.0);
+        for x in [0.0, 4.0, 8.0] {
+            assert_ne!(winding(&dots, [x + 0.9, 0.9]), 0);
+            assert_ne!(winding(&dots, [x - 0.9, -0.9]), 0);
+        }
+        // An array summing to 0, or with a negative or non-finite length,
+        // draws the undashed stroke.
+        let solid = dash(&[], 0.0);
+        assert_dashes(&solid, &[[0.0, 10.0]]);
+        for dashes in [
+            &[0.0, 0.0][..],
+            &[3.0, -1.0],
+            &[f32::NAN, 1.0],
+            &[f32::INFINITY],
+        ] {
+            assert_eq!(dash(dashes, 0.0), solid, "{dashes:?}");
+        }
+        assert_eq!(dash(&[3.0, 2.0], f32::NAN), dash(&[3.0, 2.0], 0.0));
+        // A pattern of more steps than the limit gives an empty outline;
+        // 10⁵ steps, 5 × 10⁴ dashes, are within it.
+        assert!(dash(&[1e-6, 1e-6], 0.0).is_empty());
+        assert_eq!(dash(&[1e-4, 1e-4], 0.0).len(), 50_000);
+        let long = polyline(&[[0.0, 0.0], [70_000.0, 0.0]]);
+        let many = contours(&long, &dashed(&[1.0, 1.0], 0.0), &IDENTITY);
+        assert_eq!(many.len(), 35_000);
+        // Dashes of zero length with butt caps draw nothing, past the limit
+        // or within it.
+        assert!(dash(&[0.0, 1e-6], 0.0).is_empty());
+        assert!(dash(&[0.0, 1.0], 0.0).is_empty());
+    }
+
+    #[test]
+    fn dashes_through_corners_with_their_joins() {
+        // A dash over the corner gets its miter.
+        let over = contours(&corner(), &dashed(&[12.0, 100.0], 0.0), &IDENTITY);
+        assert_contours(
+            &over,
+            &[&[
+                [0.0, 1.0],
+                [10.0, 1.0],
+                [10.0, 0.0],
+                [9.0, 0.0],
+                [9.0, 2.0],
+                [11.0, 2.0],
+                [11.0, 0.0],
+                [11.0, -1.0],
+                [10.0, -1.0],
+                [0.0, -1.0],
+            ]],
+        );
+        // A dash starting at the corner leaves along the next segment, one
+        // ending there arrives along the last, and neither is joined.
+        let from = contours(&corner(), &dashed(&[5.0, 5.0], 0.0), &IDENTITY);
+        assert_contours(
+            &from,
+            &[
+                &[[0.0, 1.0], [5.0, 1.0], [5.0, -1.0], [0.0, -1.0]],
+                &[[9.0, 0.0], [9.0, 5.0], [11.0, 5.0], [11.0, 0.0]],
+            ],
+        );
+        let to = contours(&corner(), &dashed(&[10.0, 5.0], 0.0), &IDENTITY);
+        assert_contours(
+            &to,
+            &[
+                &[[0.0, 1.0], [10.0, 1.0], [10.0, -1.0], [0.0, -1.0]],
+                &[[9.0, 5.0], [9.0, 10.0], [11.0, 10.0], [11.0, 5.0]],
+            ],
+        );
+        // A zero-length dash at the corner caps both ways: half a square
+        // behind it along the leaving direction, +y, and half ahead along
+        // the arriving one, +x.
+        let dot = contours(
+            &corner(),
+            &StrokeStyle {
+                cap: Cap::Square,
+                ..dashed(&[0.0, 10.0], 0.0)
+            },
+            &IDENTITY,
+        );
+        assert_eq!(dot.len(), 4);
+        assert_contours(
+            &dot[2..4],
+            &[
+                &[[11.0, 0.0], [11.0, -1.0], [9.0, -1.0], [9.0, 0.0]],
+                &[[10.0, 1.0], [11.0, 1.0], [11.0, -1.0], [10.0, -1.0]],
+            ],
+        );
+    }
+
+    #[test]
+    fn joins_a_closed_subpaths_first_and_last_dashes() {
+        // Dashes 0–30 and 35–40 of the 40-unit square meet at its start,
+        // so they are one dash from 35 around to 30, mitered at (0, 0); it
+        // ends with butt caps at (0, 10), where the 5-unit gap starts, and
+        // at (0, 5).
+        let merged = contours(&square(), &dashed(&[30.0, 5.0], 0.0), &IDENTITY);
+        assert_eq!(merged.len(), 1);
+        assert_area(&merged, 80.0 - 10.0);
+        assert_ne!(winding(&merged, [-0.5, -0.5]), 0);
+        assert_eq!(winding(&merged, [-0.5, 7.0]), 0);
+        assert_eq!(winding(&merged, [-0.5, 10.5]), 0);
+        // Dashes that do not reach the start are capped there.
+        let apart = contours(&square(), &dashed(&[30.0, 5.0], 31.0), &IDENTITY);
+        assert_eq!(apart.len(), 2);
+        assert_eq!(winding(&apart, [-0.5, -0.5]), 0);
+        // One dash all around, or exactly around, draws the closed stroke.
+        let closed = contours(&square(), &style(Cap::Butt, Join::Miter), &IDENTITY);
+        let around = |dash| contours(&square(), &dashed(&[dash, 10.0], 0.0), &IDENTITY);
+        assert_eq!(around(50.0), closed);
+        assert_eq!(around(40.0), closed);
+    }
+
+    #[test]
+    fn strokes_in_user_space_or_device_space() {
+        let wide = [2.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let up = polyline(&[[0.0, 0.0], [0.0, 10.0]]);
+        let user = contours(&up, &style(Cap::Butt, Join::Miter), &wide);
+        assert_contours(
+            &user,
+            &[&[[-2.0, 0.0], [-2.0, 10.0], [2.0, 10.0], [2.0, 0.0]]],
+        );
+        let fixed = StrokeStyle {
+            non_scaling: true,
+            ..style(Cap::Butt, Join::Miter)
+        };
+        let device = contours(&up, &fixed, &wide);
+        assert_contours(
+            &device,
+            &[&[[-1.0, 0.0], [-1.0, 10.0], [1.0, 10.0], [1.0, 0.0]]],
+        );
+        // Dash lengths are in the stroking space's units too.
+        let across = polyline(&[[0.0, 0.0], [10.0, 0.0]]);
+        let user = contours(&across, &dashed(&[3.0, 2.0], 0.0), &wide);
+        assert_dashes(&user, &[[0.0, 6.0], [10.0, 16.0]]);
+        let device = contours(
+            &across,
+            &StrokeStyle {
+                non_scaling: true,
+                ..dashed(&[3.0, 2.0], 0.0)
+            },
+            &wide,
+        );
+        assert_dashes(
+            &device,
+            &[[0.0, 3.0], [5.0, 8.0], [10.0, 13.0], [15.0, 18.0]],
+        );
+    }
+
+    #[test]
+    fn flattens_within_the_tolerance_over_the_largest_stretch() {
+        let shear = [1.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        // (1 + √5) / 2, the golden ratio, stretches the shear's unit
+        // circle most.
+        assert!((largest_stretch(&shear) - (1.0 + 5f64.sqrt()) / 2.0).abs() < 1e-6);
+        assert_eq!(largest_stretch(&[8.0, 0.0, 0.0, 1.0, 0.0, 0.0]), 8.0);
+        assert_eq!(largest_stretch(&[0.0, -3.0, 2.0, 0.0, 5.0, 5.0]), 3.0);
+        // A half circle of radius 1 at 1/4 is 3 segments; at 1/32, 2
+        // acos(31/32) ≈ 0.501 radians a segment, 7.
+        let path = polyline(&[[0.0, 0.0], [10.0, 0.0]]);
+        let round = style(Cap::Round, Join::Miter);
+        let points = |transform: &Transform| contours(&path, &round, transform)[0].len();
+        assert_eq!(points(&IDENTITY), 4 + 2 * 2);
+        assert_eq!(points(&[8.0, 0.0, 0.0, 8.0, 0.0, 0.0]), 4 + 2 * 6);
+        assert_eq!(points(&[8.0, 0.0, 0.0, 1.0, 0.0, 0.0]), 4 + 2 * 6);
+        assert_eq!(points(&[1.0, 0.0, 0.0, 8.0, 0.0, 0.0]), 4 + 2 * 6);
+    }
+
+    /// The area of convex `polygon` inside the pixel at (`x`, `y`): the
+    /// polygon clipped to each of the pixel's edges in turn. O(n).
+    fn pixel_area(polygon: &[V], x: f64, y: f64) -> f64 {
+        let mut points = polygon.to_vec();
+        let edges: [(usize, f64, bool); 4] = [
+            (0, x, true),
+            (0, x + 1.0, false),
+            (1, y, true),
+            (1, y + 1.0, false),
+        ];
+        for (axis, bound, above) in edges {
+            let inside = |p: &V| {
+                if above {
+                    p[axis] >= bound
+                } else {
+                    p[axis] <= bound
+                }
+            };
+            let mut clipped = Vec::new();
+            for (i, &a) in points.iter().enumerate() {
+                let b = points[(i + 1) % points.len()];
+                if inside(&a) {
+                    clipped.push(a);
+                }
+                if inside(&a) != inside(&b) {
+                    let t = (bound - a[axis]) / (b[axis] - a[axis]);
+                    clipped.push(add(a, scale(sub(b, a), t)));
+                }
+            }
+            points = clipped;
+            if points.is_empty() {
+                return 0.0;
+            }
+        }
+        shoelace(&points)
+    }
+
+    #[test]
+    fn covers_a_straight_stroke_as_its_rectangle() {
+        let lines: [([f32; 2], [f32; 2], f32); 5] = [
+            ([2.3, 3.7], [40.1, 3.7], 2.0),
+            ([1.5, 1.25], [30.25, 21.75], 1.0),
+            ([5.2, 30.1], [25.7, 2.9], 2.5),
+            ([10.3, 2.1], [10.3, 35.6], 3.0),
+            ([3.0, 4.0], [3.0 + 30.0 * 0.866, 4.0 + 30.0 * 0.5], 2.0),
+        ];
+        for (a, b, width) in lines {
+            let stroked = StrokeStyle {
+                width,
+                ..StrokeStyle::default()
+            };
+            let path = stroke(&polyline(&[a, b]), &stroked, &IDENTITY, 0.25);
+            assert!(path.overlap());
+            let raster = path.raster(1.0);
+            let mut lines = Vec::new();
+            path.lines(1.0, [raster.x, raster.y], true, &mut lines);
+            let coverage = rasterize(raster.width, raster.height, FillRule::NonZero, true, &lines);
+            // The exact rectangle, from the end points and the width.
+            let (a, b) = (
+                [f64::from(a[0]), f64::from(a[1])],
+                [f64::from(b[0]), f64::from(b[1])],
+            );
+            let side = scale(normal(unit(sub(b, a))), f64::from(width) * 0.5);
+            let rectangle = [add(a, side), add(b, side), sub(b, side), sub(a, side)];
+            let mut total = 0.0;
+            for row in 0..raster.height {
+                for column in 0..raster.width {
+                    let x = f64::from(raster.x) + f64::from(column);
+                    let y = f64::from(raster.y) + f64::from(row);
+                    let exact = pixel_area(&rectangle, x, y);
+                    let covered =
+                        f64::from(coverage[(row * raster.width + column) as usize]) / 255.0;
+                    assert!(
+                        (covered - exact).abs() <= 1.0 / 255.0,
+                        "{a:?}–{b:?} at ({x}, {y}): {covered} for {exact}"
+                    );
+                    total += covered;
+                }
+            }
+            let area = sub(b, a)[0].hypot(sub(b, a)[1]) * f64::from(width);
+            assert!(
+                (total - area).abs() < 0.05 * area.sqrt(),
+                "{total} for {area}"
+            );
+        }
+    }
+
+    /// The point and derivative of the cubic `c` at `t`. O(1).
+    fn cubic_at(c: &[V; 4], t: f64) -> (V, V) {
+        let mt = 1.0 - t;
+        let w = [mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t];
+        let dw = [
+            -3.0 * mt * mt,
+            3.0 * mt * (1.0 - 3.0 * t),
+            3.0 * t * (2.0 - 3.0 * t),
+            3.0 * t * t,
+        ];
+        let mut point = [0.0, 0.0];
+        let mut derivative = [0.0, 0.0];
+        for (i, p) in c.iter().enumerate() {
+            point = add(point, scale(*p, w[i]));
+            derivative = add(derivative, scale(*p, dw[i]));
+        }
+        (point, derivative)
+    }
+
+    /// The cubics of a circle around `centre` of `radius`, counterclockwise
+    /// from +x, each a quarter, and the path they make, closed. O(1).
+    fn circle(centre: V, radius: f64) -> (Vec<[V; 4]>, Vec<Command>) {
+        let k = 0.552_284_749_830_793_4 * radius;
+        let at = |x: f64, y: f64| add(centre, [x, y]);
+        let quarter = |a: V, b: V| {
+            [
+                a,
+                add(a, scale(b, k / radius)),
+                add(b, scale(a, k / radius)),
+                b,
+            ]
+        };
+        let axes = [[radius, 0.0], [0.0, radius], [-radius, 0.0], [0.0, -radius]];
+        let mut cubics = Vec::new();
+        for i in 0..4 {
+            let [a, b] = [axes[i], axes[(i + 1) % 4]];
+            let [p0, p1, p2, p3] = quarter(a, b);
+            cubics.push([
+                at(p0[0], p0[1]),
+                at(p1[0], p1[1]),
+                at(p2[0], p2[1]),
+                at(p3[0], p3[1]),
+            ]);
+        }
+        // The exact curves are the f32 path's own.
+        let narrow = |p: V| [p[0] as f32, p[1] as f32];
+        for c in &mut cubics {
+            *c = c.map(|p| narrow(p).map(f64::from));
+        }
+        let mut path = vec![Command::Move(narrow(cubics[0][0]))];
+        for c in &cubics {
+            path.push(Command::Cubic(narrow(c[1]), narrow(c[2]), narrow(c[3])));
+        }
+        path.push(Command::Close);
+        (cubics, path)
+    }
+
+    /// The linear part of `t` applied to `v`. O(1).
+    fn linear(t: &Transform, v: V) -> V {
+        let [a, b, c, d, _, _] = t.map(f64::from);
+        [a * v[0] + c * v[1], b * v[0] + d * v[1]]
+    }
+
+    /// Checks that the stroke of `cubics` in `contours` has its boundary
+    /// within `tolerance` of the exact offset curves, in device space:
+    /// along each offset's device normal, the point `tolerance` (and more)
+    /// beyond is outside the stroke and the point as far within is inside.
+    /// O(s × p) for s samples and p outline points.
+    fn assert_offsets_within(
+        cubics: &[[V; 4]],
+        style: &StrokeStyle,
+        transform: &Transform,
+        tolerance: f64,
+        contours: &[Vec<[f32; 2]>],
+    ) {
+        let h = f64::from(style.width) * 0.5;
+        let margin = tolerance + 2e-4;
+        for cubic in cubics {
+            for i in 0..=400 {
+                let (point, derivative) = cubic_at(cubic, f64::from(i) / 400.0);
+                let tangent = linear(transform, derivative);
+                for side in [1.0, -1.0] {
+                    let (exact, outward) = if style.non_scaling {
+                        let n = scale(normal(unit(tangent)), side * h);
+                        (
+                            add(map(transform, [point[0] as f32, point[1] as f32]), n),
+                            n,
+                        )
+                    } else {
+                        let n = scale(normal(unit(derivative)), side * h);
+                        let p = add(point, n);
+                        let [a, b, c, d, e, f] = transform.map(f64::from);
+                        let device = [a * p[0] + c * p[1] + e, b * p[0] + d * p[1] + f];
+                        (device, linear(transform, n))
+                    };
+                    let mut nu = unit(normal(tangent));
+                    if nu[0] * outward[0] + nu[1] * outward[1] < 0.0 {
+                        nu = scale(nu, -1.0);
+                    }
+                    for beyond in [margin, 2.0 * margin, 0.5] {
+                        let q = add(exact, scale(nu, beyond));
+                        assert_eq!(winding(contours, q), 0, "outside at {q:?}");
+                    }
+                    let q = sub(exact, scale(nu, margin));
+                    assert_ne!(winding(contours, q), 0, "inside at {q:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strokes_a_circle_within_the_tolerance_under_transforms() {
+        let (cubics, path) = circle([12.0, 10.0], 8.0);
+        let tolerance = 1.0 / 16.0;
+        let transforms = [
+            [8.0, 0.0, 0.0, 1.0, 3.0, 2.0],
+            [1.0, 0.0, 0.0, 8.0, -1.0, 4.0],
+            [1.0, 0.0, 0.75, 1.0, 0.0, 0.0],
+            [2.0, 0.5, -1.0, 3.0, 7.0, -2.0],
+        ];
+        for transform in transforms {
+            for join in [Join::Miter, Join::Round, Join::Bevel] {
+                for non_scaling in [false, true] {
+                    let style = StrokeStyle {
+                        width: 2.0,
+                        join,
+                        non_scaling,
+                        ..StrokeStyle::default()
+                    };
+                    let contours = outline(&path, &style, &transform, tolerance).unwrap();
+                    assert_offsets_within(&cubics, &style, &transform, tolerance, &contours);
+                }
+            }
+        }
+        // Far from the origin, moved back by the transform: the tolerance's
+        // floor follows the path's extent, not its position.
+        let (cubics, path) = circle([1e5, 1e5], 8.0);
+        for transform in [
+            [1.0, 0.0, 0.0, 1.0, -1e5 + 12.0, -1e5 + 10.0],
+            [8.0, 0.0, 0.0, 1.0, -8e5, -1e5 + 10.0],
+        ] {
+            let style = StrokeStyle {
+                width: 2.0,
+                ..StrokeStyle::default()
+            };
+            let contours = outline(&path, &style, &transform, tolerance).unwrap();
+            assert_offsets_within(&cubics, &style, &transform, tolerance, &contours);
+        }
+    }
+
+    #[test]
+    fn caps_curves_and_their_dashes_across_their_direction() {
+        // A quarter circle of radius 50, 10 wide, flattened at 1/16: its
+        // chords turn by about 0.1 radians, so a butt end across a chord
+        // would sit up to about 0.1 off the exact end at its corners; cut
+        // across the curve's direction, it is within 0.025, the rest the
+        // flattened length's shortfall.
+        let (r, tolerance, h) = (50.0, 1.0 / 16.0, 5.0);
+        let k = 0.552_284_749_830_793_4 * r;
+        let cubic = [[r, 0.0], [r, k], [k, r], [0.0, r]].map(|p: V| p.map(|v| f64::from(v as f32)));
+        let narrow = |p: V| [p[0] as f32, p[1] as f32];
+        let path = [
+            Command::Move(narrow(cubic[0])),
+            Command::Cubic(narrow(cubic[1]), narrow(cubic[2]), narrow(cubic[3])),
+        ];
+        // The parameter at each arc length, by 20,000 chords.
+        let mut table = vec![(0.0, 0.0)];
+        let mut previous = cubic[0];
+        for i in 1..=20_000 {
+            let t = f64::from(i) / 20_000.0;
+            let p = cubic_at(&cubic, t).0;
+            let d = sub(p, previous);
+            table.push((table[i as usize - 1].0 + d[0].hypot(d[1]), t));
+            previous = p;
+        }
+        let at_length = |length: f64| table.iter().find(|e| e.0 >= length).unwrap().1;
+        let margin = tolerance + 0.01;
+        // Checks the butt end of `contours` across the curve at parameter
+        // `t`, its stroke behind or ahead of it.
+        let check = |contours: &[Vec<[f32; 2]>], t: f64, ahead: bool, label: f64| {
+            let (point, derivative) = cubic_at(&cubic, t);
+            let (along, across) = (unit(derivative), normal(unit(derivative)));
+            for i in 0..=20 {
+                let u = -h + margin + (2.0 * (h - margin)) * f64::from(i) / 20.0;
+                let q = add(point, scale(across, u));
+                let (before, after) = (sub(q, scale(along, margin)), add(q, scale(along, margin)));
+                assert_eq!(winding(contours, before) != 0, !ahead, "{label} {u}");
+                assert_eq!(winding(contours, after) != 0, ahead, "{label} {u}");
+            }
+        };
+        let whole = StrokeStyle {
+            width: 2.0 * h as f32,
+            ..StrokeStyle::default()
+        };
+        let solid = outline(&path, &whole, &IDENTITY, tolerance).unwrap();
+        check(&solid, 0.0, true, 0.0);
+        check(&solid, 1.0, false, 1.0);
+        for length in [7.3, 19.0, 31.7, 44.1, 61.9] {
+            // A dash ending at the length, and one starting there.
+            let ending = StrokeStyle {
+                dashes: vec![length as f32, 1000.0],
+                ..whole.clone()
+            };
+            let starting = StrokeStyle {
+                dashes: vec![0.0, length as f32, 1000.0, 1000.0],
+                ..ending.clone()
+            };
+            let ends = outline(&path, &ending, &IDENTITY, tolerance).unwrap();
+            let starts = outline(&path, &starting, &IDENTITY, tolerance).unwrap();
+            check(&ends, at_length(length), false, length);
+            check(&starts, at_length(length), true, length);
+        }
+    }
+
+    /// The distance from `q` to the cubic `c` and the parameter of its
+    /// closest point: the nearest of 200 samples, refined by ternary
+    /// search. O(1).
+    fn closest(c: &[V; 4], q: V) -> (f64, f64) {
+        let distance = |t: f64| {
+            let d = sub(cubic_at(c, t).0, q);
+            d[0].hypot(d[1])
+        };
+        let best = (0..=200).min_by(|&a, &b| {
+            distance(f64::from(a) / 200.0).total_cmp(&distance(f64::from(b) / 200.0))
+        });
+        let t = f64::from(best.unwrap()) / 200.0;
+        let (mut low, mut high) = ((t - 0.005).max(0.0), (t + 0.005).min(1.0));
+        for _ in 0..60 {
+            let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
+            if distance(a) < distance(b) {
+                high = b;
+            } else {
+                low = a;
+            }
+        }
+        let t = (low + high) * 0.5;
+        (distance(t), t)
+    }
+
+    /// Checks the butt-capped stroke of the cubic `c` in `contours`
+    /// against SVG 2's ideal stroke, the points on each normal within half
+    /// the width: a point farther than half the width plus the tolerance
+    /// from the curve is outside, and one nearer than half the width less
+    /// the tolerance to a point inside the curve is inside. O(g × p) for g
+    /// grid points and p outline points.
+    fn assert_swept(c: &[V; 4], h: f64, tolerance: f64, contours: &[Vec<[f32; 2]>]) {
+        let xs = c.iter().map(|p| p[0]);
+        let ys = c.iter().map(|p| p[1]);
+        let low = [
+            xs.clone().fold(f64::MAX, f64::min) - h - 1.0,
+            ys.clone().fold(f64::MAX, f64::min) - h - 1.0,
+        ];
+        let high = [
+            xs.fold(f64::MIN, f64::max) + h + 1.0,
+            ys.fold(f64::MIN, f64::max) + h + 1.0,
+        ];
+        let step = 0.07;
+        let margin = tolerance + 1e-3;
+        let mut y = low[1];
+        while y < high[1] {
+            let mut x = low[0];
+            while x < high[0] {
+                let (distance, t) = closest(c, [x, y]);
+                if distance > h + margin {
+                    assert_eq!(winding(contours, [x, y]), 0, "outside at ({x}, {y})");
+                }
+                if distance < h - margin && (0.02..0.98).contains(&t) {
+                    assert_ne!(winding(contours, [x, y]), 0, "inside at ({x}, {y})");
+                }
+                x += step;
+            }
+            y += step;
+        }
+    }
+
+    #[test]
+    fn sweeps_a_cusp_and_a_tight_curve_like_svg() {
+        let tolerance = 1.0 / 16.0;
+        // Its derivative vanishes at t = 1/2, at (0, 7.5), where the stroke
+        // turns all the way round: a disc of half the width.
+        let cusp = [[-10.0, 0.0], [10.0, 10.0], [-10.0, 10.0], [10.0, 0.0]];
+        // A parabola whose radius of curvature at its tip, 2.5, is less
+        // than half the width, 3.
+        let tight = [[0.0, 0.0], [5.0, 10.0], [10.0, 0.0]];
+        let elevated = [
+            tight[0],
+            add(tight[0], scale(sub(tight[1], tight[0]), 2.0 / 3.0)),
+            add(tight[2], scale(sub(tight[1], tight[2]), 2.0 / 3.0)),
+            tight[2],
+        ];
+        let narrow = |p: V| [p[0] as f32, p[1] as f32];
+        let cases = [
+            (
+                cusp,
+                vec![
+                    Command::Move(narrow(cusp[0])),
+                    Command::Cubic(narrow(cusp[1]), narrow(cusp[2]), narrow(cusp[3])),
+                ],
+                2.0,
+            ),
+            (
+                elevated,
+                vec![
+                    Command::Move(narrow(tight[0])),
+                    Command::Quad(narrow(tight[1]), narrow(tight[2])),
+                ],
+                6.0,
+            ),
+        ];
+        for (cubic, path, width) in cases {
+            for join in [Join::Miter, Join::Round, Join::Bevel] {
+                let style = StrokeStyle {
+                    width,
+                    join,
+                    ..StrokeStyle::default()
+                };
+                let contours = outline(&path, &style, &IDENTITY, tolerance).unwrap();
+                assert_swept(&cubic, f64::from(width) * 0.5, tolerance, &contours);
+            }
+        }
+        // A collinear quadratic turns back at x = 20/3, where it is capped
+        // round by the turn.
+        let back = [
+            Command::Move([0.0, 0.0]),
+            Command::Quad([10.0, 0.0], [5.0, 0.0]),
+        ];
+        let contours =
+            outline(&back, &style(Cap::Butt, Join::Miter), &IDENTITY, tolerance).unwrap();
+        let turn = 20.0 / 3.0;
+        assert_ne!(winding(&contours, [turn + 1.0 - tolerance, 0.0]), 0);
+        assert_ne!(winding(&contours, [turn, 1.0 - tolerance]), 0);
+        assert_eq!(winding(&contours, [turn + 1.0 + tolerance, 0.0]), 0);
+    }
+
+    #[test]
+    fn gives_an_empty_outline_for_degenerate_input() {
+        let line = polyline(&[[0.0, 0.0], [10.0, 0.0]]);
+        let butt = style(Cap::Butt, Join::Miter);
+        for width in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let style = StrokeStyle {
+                width,
+                ..butt.clone()
+            };
+            assert_eq!(outline(&line, &style, &IDENTITY, 0.25), None, "{width}");
+            let path = stroke(&line, &style, &IDENTITY, 0.25);
+            assert_eq!(path.raster(1.0).width, 0);
+            assert!(path.overlap());
+        }
+        for tolerance in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                outline(&line, &butt, &IDENTITY, tolerance),
+                None,
+                "{tolerance}"
+            );
+        }
+        for bad in [f32::NAN, f32::INFINITY] {
+            let path = polyline(&[[0.0, 0.0], [bad, 0.0]]);
+            assert_eq!(outline(&path, &butt, &IDENTITY, 0.25), None);
+            let transform = [1.0, 0.0, 0.0, 1.0, bad, 0.0];
+            assert_eq!(outline(&line, &butt, &transform, 0.25), None);
+        }
+        // A transform that is not invertible collapses the stroke.
+        for singular in [[1.0, 2.0, 2.0, 4.0, 0.0, 0.0], [0.0; 6]] {
+            for non_scaling in [false, true] {
+                let style = StrokeStyle {
+                    non_scaling,
+                    ..butt.clone()
+                };
+                assert_eq!(outline(&line, &style, &singular, 0.25), None);
+            }
+        }
+        // Points that overflow f32 in device space.
+        let far = polyline(&[[0.0, 0.0], [1e10, 0.0]]);
+        let huge = [1e30, 0.0, 0.0, 1e30, 0.0, 0.0];
+        assert_eq!(outline(&far, &butt, &huge, 0.25), None);
+        // Nothing to stroke.
+        assert_eq!(outline(&[], &butt, &IDENTITY, 0.25), Some(Vec::new()));
+        assert_eq!(
+            outline(&[Command::Close], &butt, &IDENTITY, 0.25),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn drops_zero_length_segments_and_opens_subpaths_as_svg_does() {
+        let butt = style(Cap::Butt, Join::Miter);
+        let expected = contours(&corner(), &butt, &IDENTITY);
+        let repeated = [
+            Command::Move([0.0, 0.0]),
+            Command::Line([10.0, 0.0]),
+            Command::Line([10.0, 0.0]),
+            Command::Quad([10.0, 0.0], [10.0, 0.0]),
+            Command::Cubic([10.0, 0.0], [10.0, 0.0], [10.0, 0.0]),
+            Command::Line([10.0, 10.0]),
+        ];
+        assert_eq!(contours(&repeated, &butt, &IDENTITY), expected);
+        // A drawing command without a move starts at the origin of user
+        // space, in device space as well for a non-scaling stroke.
+        assert_eq!(contours(&repeated[1..], &butt, &IDENTITY), expected);
+        let moved = [1.0, 0.0, 0.0, 1.0, 100.0, 100.0];
+        let line = [Command::Line([10.0, 0.0])];
+        let fixed = StrokeStyle {
+            non_scaling: true,
+            ..butt.clone()
+        };
+        let rectangle: &[[f64; 2]] =
+            &[[100.0, 101.0], [110.0, 101.0], [110.0, 99.0], [100.0, 99.0]];
+        assert_contours(&contours(&line, &butt, &moved), &[rectangle]);
+        assert_contours(&contours(&line, &fixed, &moved), &[rectangle]);
+        // After a close, one starts at the closed subpath's start.
+        let after = [
+            Command::Move([5.0, 5.0]),
+            Command::Line([10.0, 5.0]),
+            Command::Close,
+            Command::Line([5.0, 10.0]),
+        ];
+        let strokes = contours(&after, &butt, &IDENTITY);
+        assert_eq!(strokes.len(), 3);
+        assert_contours(
+            &strokes[2..],
+            &[&[[4.0, 5.0], [4.0, 10.0], [6.0, 10.0], [6.0, 5.0]]],
+        );
+        // A close of no subpath draws nothing.
+        let twice = [
+            Command::Move([5.0, 5.0]),
+            Command::Line([10.0, 5.0]),
+            Command::Close,
+            Command::Close,
+        ];
+        assert_eq!(contours(&twice, &butt, &IDENTITY), strokes[..2]);
+    }
+
+    #[test]
+    fn bounds_the_work_of_a_stroke() {
+        // A tolerance finer than the outline's f32 points can show is
+        // raised to their precision, so the circle stays a few thousand
+        // points.
+        let (_, path) = circle([12.0, 10.0], 8.0);
+        let round = style(Cap::Round, Join::Round);
+        let fine = outline(&path, &round, &IDENTITY, 1e-30).unwrap();
+        let points: usize = fine.iter().map(Vec::len).sum();
+        assert!((1000..20_000).contains(&points), "{points}");
+        // Round caps of 400 strokes 10⁶ wide at 1/4 make about 1.26 × 10⁶
+        // points, past the limit.
+        let mut lines = Vec::new();
+        for i in 0..400 {
+            lines.extend(polyline(&[[0.0, i as f32], [1.0, i as f32]]));
+        }
+        let wide = StrokeStyle {
+            width: 1e6,
+            ..style(Cap::Round, Join::Miter)
+        };
+        assert_eq!(outline(&lines, &wide, &IDENTITY, 0.25), None);
+        assert_eq!(
+            outline(&lines[..200], &wide, &IDENTITY, 0.25).map(|c| c.len()),
+            Some(100)
+        );
+        // So do round joins of a long zigzag 10⁶ wide, and round dots of a
+        // dense dash pattern, each stopped before it adds past the limit.
+        let zigzag: Vec<[f32; 2]> = (0..10_000)
+            .map(|i| [i as f32, (i % 2) as f32 * 10.0])
+            .collect();
+        let joined = StrokeStyle {
+            width: 1e6,
+            ..style(Cap::Butt, Join::Round)
+        };
+        assert_eq!(outline(&polyline(&zigzag), &joined, &IDENTITY, 0.25), None);
+        let dots = StrokeStyle {
+            width: 1e6,
+            dashes: vec![0.0, 0.5],
+            ..style(Cap::Round, Join::Miter)
+        };
+        let long = polyline(&[[0.0, 0.0], [10_000.0, 0.0]]);
+        assert_eq!(outline(&long, &dots, &IDENTITY, 0.25), None);
+        // A NaN point makes the outline empty, and does not hide another
+        // subpath's length from the dash steps' limit, past which a
+        // 10³⁰-long subpath dotted every 1.2 units is empty too.
+        let hostile = [
+            Command::Move([0.0, 0.0]),
+            Command::Quad([34.4, 1e30], [-46.0, 36.9]),
+            Command::Move([14.5, -9.5]),
+            Command::Line([-11.5, f32::NAN]),
+        ];
+        let dotted = StrokeStyle {
+            width: 7.7,
+            dashes: vec![0.0, 1.2],
+            non_scaling: true,
+            ..style(Cap::Round, Join::Bevel)
+        };
+        assert_eq!(outline(&hostile, &dotted, &IDENTITY, 0.01), None);
+        assert_eq!(outline(&hostile[..2], &dotted, &IDENTITY, 0.01), None);
+
+        // Real strokes sit far below the limit: a 24 px icon's circle, and
+        // an SVG stroke of 10⁵ segments.
+        let (_, icon) = circle([12.0, 12.0], 10.0);
+        let round = style(Cap::Round, Join::Round);
+        let points = |contours: Vec<Vec<[f32; 2]>>| contours.iter().map(Vec::len).sum::<usize>();
+        let icon = points(outline(&icon, &round, &IDENTITY, 1.0 / 16.0).unwrap());
+        let segments: Vec<[f32; 2]> = (0..100_000)
+            .map(|i| [i as f32 * 0.01, (i as f32 * 0.37).sin() * 3.0])
+            .collect();
+        let svg = points(outline(&polyline(&segments), &round, &IDENTITY, 1.0 / 16.0).unwrap());
+        assert!(icon < 200 && svg < 600_000, "{icon} {svg}");
+        // A path of more vertices than the limit is not stroked, however
+        // thin.
+        let many: Vec<[f32; 2]> = (0..MAX_VERTICES + 1)
+            .map(|i| [i as f32 * 0.01, (i % 2) as f32])
+            .collect();
+        let thin = StrokeStyle {
+            width: 0.01,
+            ..style(Cap::Butt, Join::Bevel)
+        };
+        assert_eq!(outline(&polyline(&many), &thin, &IDENTITY, 0.25), None);
+        assert!(outline(&polyline(&many[..1000]), &thin, &IDENTITY, 0.25).is_some());
+    }
+
+    /// A xorshift generator.
+    struct Random(u64);
+
+    impl Random {
+        /// O(1).
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// O(1).
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+
+        /// A value in [−`range`, `range`], or one time in 200 an extreme: 0,
+        /// a huge or tiny magnitude, an infinity, or NaN. O(1).
+        fn value(&mut self, range: f32) -> f32 {
+            match self.below(1000) {
+                0 => 0.0,
+                1 => 1e30,
+                2 => -1e-30,
+                3 => f32::INFINITY,
+                4 => f32::NAN,
+                _ => (self.below(1 << 24) as f32 / (1 << 23) as f32 - 1.0) * range,
+            }
+        }
+
+        fn point(&mut self, range: f32) -> [f32; 2] {
+            [self.value(range), self.value(range)]
+        }
+    }
+
+    #[test]
+    fn strokes_random_paths_and_styles_within_its_limits() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let mut drawn = 0;
+        for iteration in 0..3000 {
+            let mut path = Vec::new();
+            for _ in 0..random.below(12) {
+                path.push(match random.below(6) {
+                    0 => Command::Move(random.point(50.0)),
+                    1 => Command::Line(random.point(50.0)),
+                    2 => Command::Quad(random.point(50.0), random.point(50.0)),
+                    3 => Command::Cubic(random.point(50.0), random.point(50.0), random.point(50.0)),
+                    4 => Command::Close,
+                    // A repeat of the current point, a zero-length segment.
+                    _ => match path.last() {
+                        Some(&Command::Line(p) | &Command::Move(p)) => Command::Line(p),
+                        _ => Command::Close,
+                    },
+                });
+            }
+            let caps = [Cap::Butt, Cap::Square, Cap::Round];
+            let joins = [Join::Miter, Join::Round, Join::Bevel];
+            let dashes = (0..random.below(5))
+                .map(|_| random.value(10.0).abs())
+                .collect();
+            let style = StrokeStyle {
+                width: random.value(8.0).abs(),
+                cap: caps[random.below(3) as usize],
+                join: joins[random.below(3) as usize],
+                miter_limit: random.value(10.0),
+                dashes,
+                dash_offset: random.value(20.0),
+                non_scaling: random.below(2) == 0,
+            };
+            let transform = [
+                random.value(4.0),
+                random.value(1.0),
+                random.value(1.0),
+                random.value(4.0),
+                random.value(100.0),
+                random.value(100.0),
+            ];
+            let tolerance = f64::from(random.value(1.0).abs());
+            let Some(contours) = outline(&path, &style, &transform, tolerance) else {
+                continue;
+            };
+            drawn += usize::from(!contours.is_empty());
+            let points: usize = contours.iter().map(Vec::len).sum();
+            assert!(
+                points <= MAX_POINTS,
+                "iteration {iteration}: {points} points"
+            );
+            for contour in &contours {
+                assert!(contour.len() >= 3, "iteration {iteration}");
+                let finite = contour.iter().flatten().all(|v| v.is_finite());
+                assert!(finite, "iteration {iteration}");
+            }
+            // Every piece has one orientation, so the winding never takes
+            // both signs.
+            let [mut x0, mut y0, mut x1, mut y1] = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for &[x, y] in contours.iter().flatten() {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+            let mut signs = [false; 2];
+            for _ in 0..16 {
+                let fx = random.below(1 << 16) as f64 / f64::from(1 << 16);
+                let fy = random.below(1 << 16) as f64 / f64::from(1 << 16);
+                let q = [
+                    f64::from(x0) + fx * f64::from(x1 - x0),
+                    f64::from(y0) + fy * f64::from(y1 - y0),
+                ];
+                match winding(&contours, q).signum() {
+                    1 => signs[0] = true,
+                    -1 => signs[1] = true,
+                    _ => {}
+                }
+            }
+            assert!(!(signs[0] && signs[1]), "iteration {iteration}");
+            let path = Path::new(&contours, true);
+            assert!(path.overlap());
+        }
+        // Most inputs stroke something rather than stopping at a check.
+        assert!(drawn > 1500, "{drawn}");
+    }
+}

@@ -20,6 +20,7 @@ pub mod paint;
 pub mod raster;
 pub mod shape;
 pub mod strips;
+pub mod stroke;
 pub mod tables;
 #[cfg(test)]
 mod test_fonts;
