@@ -1,3 +1,3 @@
 # FæType
 
-A modernised font rendering library.
+A Rust font rendering library that renders fonts the same way Fæheimr does.
