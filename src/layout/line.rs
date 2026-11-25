@@ -1,14 +1,15 @@
 //! Lines (`docs/design.md`, Paragraph layout, step 4): a broken line's
-//! clusters placed from the left, its metrics from its faces, and its
-//! glyph runs.
+//! clusters reordered by bidi level and placed from the left, its
+//! metrics from its faces, and its glyph runs.
 
 use std::ops::Range;
 
 use crate::face::FaceInstance;
+use crate::unicode::bidi;
 
 use super::StyleSpan;
 use super::breaking::Broken;
-use super::shaped::{Cluster, Item, Kind, Shaped, pixels};
+use super::shaped::{Cluster, Item, Kind, pixels};
 
 /// A glyph placed in the paragraph.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +80,7 @@ pub(super) fn metrics(face: &FaceInstance, scale: f32) -> [f32; 3] {
 
 /// What placing a line reads besides the line.
 pub(super) struct Context<'a> {
+    pub text: &'a str,
     pub items: &'a [Item],
     pub spans: &'a [StyleSpan],
     /// The paragraph's embedding level.
@@ -87,10 +89,14 @@ pub(super) struct Context<'a> {
     pub empty: [f32; 3],
 }
 
-/// The line `broken` placed with its top at `top`: its clusters from the
-/// left in logical order, its metrics the largest of its pieces' faces.
-/// O(glyphs on the line).
-pub(super) fn place(context: &Context, broken: Broken, top: f32) -> Line {
+/// The line `broken` placed with its top at `top`, given the levels of
+/// its characters after UAX #9's rule L1: its clusters reordered by L2 at
+/// their first characters' levels, each cluster's glyphs kept in their
+/// shaped order, which is visual, so a run shaped right to left reads
+/// right to left and marks stay with their bases (L3); its metrics the
+/// largest of its pieces' faces. O(glyphs on the line + clusters ×
+/// levels).
+pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) -> Line {
     let pieces = &broken.pieces;
     let [ascent, descent, line_gap] = if pieces.is_empty() {
         context.empty
@@ -102,11 +108,58 @@ pub(super) fn place(context: &Context, broken: Broken, top: f32) -> Line {
         })
     };
     let baseline = top + line_gap / 2.0 + ascent;
+
+    let logical: Vec<(usize, &Cluster)> = pieces
+        .iter()
+        .enumerate()
+        .flat_map(|(p, piece)| piece.clusters.iter().map(move |c| (p, c)))
+        .collect();
+    let mut cluster_levels = Vec::with_capacity(logical.len());
+    let mut chars = context.text[broken.range.clone()].chars();
+    let (mut at, mut index) = (broken.range.start, 0);
+    for (_, cluster) in &logical {
+        while at < cluster.range.start {
+            let Some(c) = chars.next() else { break };
+            at += c.len_utf8();
+            index += 1;
+        }
+        cluster_levels.push(levels.get(index).copied().unwrap_or(context.level));
+    }
+
     let mut x = 0.0;
-    let mut runs = Vec::new();
-    for piece in pieces {
-        let run = glyph_run(context, piece, &mut x, baseline);
-        runs.push(run);
+    let mut runs: Vec<GlyphRun> = Vec::new();
+    let mut current = None;
+    for k in bidi::visual_order(&cluster_levels) {
+        let (p, cluster) = logical[k];
+        let level = cluster_levels[k];
+        if cluster.kind != Kind::Break && !cluster.glyphs.is_empty() {
+            let piece = &pieces[p];
+            let item = &context.items[piece.item];
+            if current != Some((p, level)) {
+                current = Some((p, level));
+                runs.push(GlyphRun {
+                    face: item.face.clone(),
+                    size: pixels(&context.spans[item.span].style),
+                    span: item.span,
+                    level,
+                    glyphs: Vec::new(),
+                });
+            }
+            let glyphs = &mut runs.last_mut().expect("a run was pushed").glyphs;
+            let scale = piece.scale;
+            let mut pen = x;
+            for glyph in &piece.glyphs[cluster.glyphs.clone()] {
+                glyphs.push(Glyph {
+                    id: glyph.glyph,
+                    x: pen + glyph.x_offset as f32 * scale,
+                    y: baseline - glyph.y_offset as f32 * scale,
+                    advance: glyph.x_advance as f32 * scale,
+                    cluster: cluster.range.start,
+                });
+                pen += glyph.x_advance as f32 * scale;
+            }
+        }
+        x += cluster.advance;
     }
     Line {
         range: broken.range,
@@ -120,41 +173,5 @@ pub(super) fn place(context: &Context, broken: Broken, top: f32) -> Line {
         width: x,
         hard_break: broken.hard,
         runs,
-    }
-}
-
-/// The glyph run of `piece` from the pen `x`, which it advances, on
-/// `baseline`; separators draw nothing. O(glyphs).
-fn glyph_run(context: &Context, piece: &Shaped, x: &mut f32, baseline: f32) -> GlyphRun {
-    let item = &context.items[piece.item];
-    let mut glyphs = Vec::with_capacity(piece.glyphs.len());
-    let scale = piece.scale;
-    let mut visual: Vec<&Cluster> = piece.clusters.iter().collect();
-    if item.rtl() {
-        visual.reverse();
-    }
-    for cluster in visual {
-        if cluster.kind == Kind::Break {
-            continue;
-        }
-        let mut pen = *x;
-        for glyph in &piece.glyphs[cluster.glyphs.clone()] {
-            glyphs.push(Glyph {
-                id: glyph.glyph,
-                x: pen + glyph.x_offset as f32 * scale,
-                y: baseline - glyph.y_offset as f32 * scale,
-                advance: glyph.x_advance as f32 * scale,
-                cluster: cluster.range.start,
-            });
-            pen += glyph.x_advance as f32 * scale;
-        }
-        *x += cluster.advance;
-    }
-    GlyphRun {
-        face: item.face.clone(),
-        size: pixels(&context.spans[item.span].style),
-        span: item.span,
-        level: item.level,
-        glyphs,
     }
 }

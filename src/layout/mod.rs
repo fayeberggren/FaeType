@@ -1,6 +1,8 @@
 //! Paragraph layout (`docs/design.md`, Paragraph layout): a text with
-//! style spans itemized by paragraph, style span, script, and face,
-//! shaped, and broken into lines of glyph runs.
+//! style spans resolved into bidi paragraphs and levels (UAX #9),
+//! itemized by paragraph, style span, bidi level, script, and face,
+//! shaped in each item's direction, broken into lines, and each line
+//! reordered into glyph runs.
 
 mod breaking;
 pub mod itemize;
@@ -10,10 +12,10 @@ mod shaped;
 use std::ops::Range;
 
 use crate::face::FaceInstance;
-use crate::shape::Feature;
-use crate::unicode::bidi;
+use crate::shape::{Direction, Feature};
+use crate::unicode::bidi::{self, Paragraph};
 
-use breaking::Breaker;
+use breaking::{Breaker, Broken};
 pub use line::{Glyph, GlyphRun, Line};
 use shaped::{Item, is_break, pixels, shape_range};
 
@@ -58,73 +60,51 @@ impl ParagraphLayout {
     /// Lays out `text` in `spans`, which partition it in order, in lines
     /// at most `max_width` pixels wide, except where one grapheme cluster
     /// is wider; an infinite or NaN width breaks only at mandatory breaks.
-    /// The text's bidi paragraphs (UAX #9, P1) each start a line, and a
-    /// text that is empty or ends in a separator ends with an empty line.
-    /// O(n × faces) to itemize and the shaping of the items, plus
-    /// [`Breaker::lines`]' reshaping.
+    /// Each bidi paragraph (UAX #9, P1) starts a line and takes
+    /// `direction`, or the direction of its first strong character (P2,
+    /// P3) when `None`. A text that is empty or ends in a separator ends
+    /// with an empty line. O(n × faces) to itemize, plus the shaping of
+    /// the items and [`Breaker::lines`]' reshaping.
     ///
     /// # Panics
     ///
     /// If `spans` do not partition `text` in order on character
     /// boundaries, or a span's style has no face.
-    pub fn new(text: &str, spans: &[StyleSpan], max_width: f32) -> ParagraphLayout {
+    pub fn new(
+        text: &str,
+        spans: &[StyleSpan],
+        max_width: f32,
+        direction: Option<Direction>,
+    ) -> ParagraphLayout {
         check_spans(text, spans);
         let max_width = if max_width.is_nan() {
             f32::INFINITY
         } else {
             max_width
         };
+        let base = direction.map(|d| u8::from(d == Direction::RightToLeft));
         let mut items: Vec<Item> = Vec::new();
         let mut shaped = Vec::new();
         let mut lines: Vec<Line> = Vec::new();
         let mut top = 0.0;
-        for paragraph in bidi::paragraphs(text) {
+        let mut last_level = base.unwrap_or(0);
+        for range in bidi::paragraphs(text) {
+            let paragraph = Paragraph::new(&text[range.clone()], base);
+            last_level = paragraph.level;
             let first = items.len();
-            let runs: Vec<(Range<usize>, usize)> = spans
-                .iter()
-                .enumerate()
-                .filter_map(|(index, span)| {
-                    let start = span.range.start.max(paragraph.start);
-                    let end = span.range.end.min(paragraph.end);
-                    (start < end).then_some((start..end, index))
-                })
-                .collect();
-            let chains: Vec<Vec<&FaceInstance>> = runs
-                .iter()
-                .map(|&(_, span)| spans[span].style.faces.iter().collect())
-                .collect();
-            let relative: Vec<(Range<usize>, &[&FaceInstance])> = runs
-                .iter()
-                .zip(&chains)
-                .map(|((range, _), chain)| {
-                    (
-                        range.start - paragraph.start..range.end - paragraph.start,
-                        chain.as_slice(),
-                    )
-                })
-                .collect();
-            for (run, item) in itemize::itemize_runs(&text[paragraph.clone()], &relative) {
-                let span = runs[run].1;
-                items.push(Item {
-                    range: paragraph.start + item.range.start..paragraph.start + item.range.end,
-                    face: spans[span].style.faces[item.face].clone(),
-                    script: item.script,
-                    span,
-                    level: 0,
-                });
-            }
+            items.extend(paragraph_items(text, &range, spans, &paragraph.levels));
             for (index, item) in items.iter().enumerate().skip(first) {
                 let style = &spans[item.span].style;
-                let range = item.range.clone();
-                shaped.push(shape_range(text, &paragraph, index, item, style, range));
+                let piece = item.range.clone();
+                shaped.push(shape_range(text, &range, index, item, style, piece));
             }
-            let cj = runs
+            let cj = items[first..]
                 .iter()
-                .all(|&(_, span)| chinese_or_japanese(&spans[span].style.language));
-            let flags = breaking::flags(&text[paragraph.clone()], cj);
+                .all(|item| chinese_or_japanese(&spans[item.span].style.language));
+            let flags = breaking::flags(&text[range.clone()], cj);
             let breaker = Breaker {
                 text,
-                paragraph: paragraph.clone(),
+                paragraph: range.clone(),
                 items: &items,
                 shaped: &shaped,
                 first,
@@ -134,30 +114,36 @@ impl ParagraphLayout {
                 max_width,
             };
             let context = line::Context {
+                text,
                 items: &items,
                 spans,
-                level: 0,
-                empty: empty_metrics(spans, paragraph.start),
+                level: paragraph.level,
+                empty: empty_metrics(spans, range.start),
             };
+            let mut char_start = 0;
             for broken in breaker.lines() {
-                let line = line::place(&context, broken, top);
+                let count = text[broken.range.clone()].chars().count();
+                let levels = paragraph.line_levels(char_start..char_start + count);
+                char_start += count;
+                let line = line::place(&context, broken, &levels, top);
                 top += line.height();
                 lines.push(line);
             }
         }
         if text.chars().next_back().is_none_or(is_break) {
-            let broken = breaking::Broken {
+            let broken = Broken {
                 range: text.len()..text.len(),
                 pieces: Vec::new(),
                 hard: true,
             };
             let context = line::Context {
+                text,
                 items: &items,
                 spans,
-                level: 0,
+                level: last_level,
                 empty: empty_metrics(spans, text.len()),
             };
-            let line = line::place(&context, broken, top);
+            let line = line::place(&context, broken, &[], top);
             top += line.height();
             lines.push(line);
         }
@@ -173,6 +159,52 @@ impl ParagraphLayout {
     pub fn height(&self) -> f32 {
         self.height
     }
+}
+
+/// The items of the bidi paragraph `text[paragraph]`, whose characters
+/// have `levels`: its runs of one style span and level, itemized by
+/// script and face. O(n × faces).
+fn paragraph_items(
+    text: &str,
+    paragraph: &Range<usize>,
+    spans: &[StyleSpan],
+    levels: &[u8],
+) -> Vec<Item> {
+    let local = &text[paragraph.clone()];
+    let mut runs: Vec<(Range<usize>, usize, u8)> = Vec::new();
+    let mut span = spans.partition_point(|span| span.range.end <= paragraph.start);
+    for ((offset, c), &level) in local.char_indices().zip(levels) {
+        while spans[span].range.end <= paragraph.start + offset {
+            span += 1;
+        }
+        let end = offset + c.len_utf8();
+        match runs.last_mut() {
+            Some((range, s, l)) if *s == span && *l == level => range.end = end,
+            _ => runs.push((offset..end, span, level)),
+        }
+    }
+    let chains: Vec<Vec<&FaceInstance>> = runs
+        .iter()
+        .map(|&(_, span, _)| spans[span].style.faces.iter().collect())
+        .collect();
+    let ranges: Vec<(Range<usize>, &[&FaceInstance])> = runs
+        .iter()
+        .zip(&chains)
+        .map(|((range, ..), chain)| (range.clone(), chain.as_slice()))
+        .collect();
+    itemize::itemize_runs(local, &ranges)
+        .into_iter()
+        .map(|(run, item)| {
+            let (_, span, level) = runs[run];
+            Item {
+                range: paragraph.start + item.range.start..paragraph.start + item.range.end,
+                face: spans[span].style.faces[item.face].clone(),
+                script: item.script,
+                span,
+                level,
+            }
+        })
+        .collect()
 }
 
 /// Checks that `spans` partition `text` in order on character boundaries

@@ -24,12 +24,32 @@ fn style(faces: &[&FaceInstance], size: f32) -> Style {
 
 /// `text` in Comic Mono, in lines `chars` advances wide.
 fn mono(text: &str, chars: f32) -> ParagraphLayout {
+    directed(text, chars, None)
+}
+
+/// [`mono`] in paragraphs of `direction`.
+fn directed(text: &str, chars: f32, direction: Option<Direction>) -> ParagraphLayout {
     let [mono, ..] = faces();
     let spans = [StyleSpan {
         range: 0..text.len(),
         style: style(&[&mono], MONO),
     }];
-    ParagraphLayout::new(text, &spans, chars * ADVANCE)
+    ParagraphLayout::new(text, &spans, chars * ADVANCE, direction)
+}
+
+/// The text of each line's glyphs from left to right, a character per
+/// glyph's cluster: Comic Mono draws Hebrew as `.notdef`, one glyph per
+/// character.
+fn visual(layout: &ParagraphLayout, text: &str) -> Vec<String> {
+    let cluster = |at: usize| text[at..].chars().next().expect("a cluster");
+    layout
+        .lines()
+        .iter()
+        .map(|line| {
+            let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+            glyphs.map(|glyph| cluster(glyph.cluster)).collect()
+        })
+        .collect()
 }
 
 fn texts<'a>(layout: &ParagraphLayout, text: &'a str) -> Vec<&'a str> {
@@ -158,7 +178,7 @@ fn clusters_fall_back_through_the_chain() {
         range: 0..text.len(),
         style: style(&[&mono, &neue], 20.0),
     }];
-    let layout = ParagraphLayout::new(text, &spans, f32::INFINITY);
+    let layout = ParagraphLayout::new(text, &spans, f32::INFINITY, None);
     let runs = &layout.lines()[0].runs;
     let faces: Vec<(bool, Vec<usize>)> = runs
         .iter()
@@ -193,7 +213,7 @@ fn neue(text: &str, width: f32) -> ParagraphLayout {
         range: 0..text.len(),
         style: style(&[&neue], 1000.0),
     }];
-    ParagraphLayout::new(text, &spans, width)
+    ParagraphLayout::new(text, &spans, width, None)
 }
 
 #[test]
@@ -223,4 +243,72 @@ fn unsafe_breaks_reshape_both_pieces() {
     // before o and 522 alone, wider than the line, which still takes it.
     let layout = neue("To", 450.0);
     assert_eq!(advances(&layout), [vec![522.0], vec![529.0]]);
+}
+
+#[test]
+fn lines_reorder_by_bidi_level() {
+    let ltr = Some(Direction::LeftToRight);
+    let rtl = Some(Direction::RightToLeft);
+    let check = |text: &str, direction, chars: f32, expected: &[&str]| {
+        let layout = directed(text, chars, direction);
+        assert_eq!(visual(&layout, text), expected, "{text:?}");
+        for line in layout.lines() {
+            let xs: Vec<f32> = line
+                .runs
+                .iter()
+                .flat_map(|r| &r.glyphs)
+                .map(|g| g.x)
+                .collect();
+            assert!(xs.windows(2).all(|w| w[0] < w[1]), "{text:?}: {xs:?}");
+        }
+        layout
+    };
+    let inf = f32::INFINITY;
+    check(
+        "ab \u{5d0}\u{5d1}\u{5d2} cd",
+        None,
+        inf,
+        &["ab \u{5d2}\u{5d1}\u{5d0} cd"],
+    );
+    // The first strong character makes the paragraph right to left; the
+    // Latin word inside it stays left to right.
+    let layout = check(
+        "\u{5d0}\u{5d1}\u{5d2} abc",
+        None,
+        inf,
+        &["abc \u{5d2}\u{5d1}\u{5d0}"],
+    );
+    assert_eq!(layout.lines()[0].level, 1);
+    let layout = check("abc", rtl, inf, &["abc"]);
+    assert_eq!(layout.lines()[0].level, 1);
+    // European digits in right-to-left text read left to right.
+    check("\u{5d0} 12", None, inf, &["12 \u{5d0}"]);
+    // Each line reorders alone, and L1 puts the space at the end of the
+    // first back at the paragraph's level, on the right.
+    check(
+        "\u{5d0}\u{5d1}\u{5d2} \u{5d3}\u{5d4}\u{5d5}",
+        ltr,
+        4.5,
+        &["\u{5d2}\u{5d1}\u{5d0} ", "\u{5d5}\u{5d4}\u{5d3}"],
+    );
+    // Each bidi paragraph finds its own level.
+    let layout = check("\u{5d0}\u{5d1}\nab", None, inf, &["\u{5d1}\u{5d0}", "ab"]);
+    let levels: Vec<u8> = layout.lines().iter().map(|l| l.level).collect();
+    assert_eq!(levels, [1, 0]);
+}
+
+#[test]
+fn right_to_left_runs_mirror_their_brackets() {
+    let [mono, ..] = faces();
+    let text = "\u{5d0}(\u{5d1})";
+    let layout = directed(text, f32::INFINITY, None);
+    let glyphs: Vec<u16> = layout.lines()[0].runs[0]
+        .glyphs
+        .iter()
+        .map(|g| g.id)
+        .collect();
+    let paren = |c| mono.glyph(c).expect("Comic Mono has parentheses");
+    // Visually ")", ב, "(", א, each parenthesis drawn as its mirror.
+    assert_eq!(glyphs, [paren('('), 0, paren(')'), 0]);
+    assert_eq!(layout.lines()[0].runs[0].level, 1);
 }
