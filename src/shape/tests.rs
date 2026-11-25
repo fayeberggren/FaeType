@@ -15,8 +15,9 @@ use super::{Direction, Feature, Run, shape};
 
 /// The glyph of each character the test faces map: 'a'–'z' to 1–26, a
 /// space to 27, U+0301 and U+0323 to 28 and 29, 'é' to 30, the Hangul
-/// jamo ᄀ and ᅡ to 31 and 32 and the syllable 가 to 33; glyphs 34–39
-/// are unmapped, for substitutions.
+/// jamo ᄀ and ᅡ to 31 and 32 and the syllable 가 to 33, and the Hebrew
+/// shin, shin dot, and shin with shin dot (U+FB2A) to 40–42; glyphs
+/// 34–39 are unmapped, for substitutions.
 const MAP: &[(u32, u16)] = &[
     (0x20, 27),
     (0x301, 28),
@@ -25,8 +26,11 @@ const MAP: &[(u32, u16)] = &[
     (0x1100, 31),
     (0x1161, 32),
     (0xAC00, 33),
+    (0x5E9, 40),
+    (0x5C1, 41),
+    (0xFB2A, 42),
 ];
-const GLYPHS: u16 = 40;
+const GLYPHS: u16 = 43;
 
 /// The advance of `glyph`: 100 + 10 × its ID, so tests can tell glyphs
 /// apart by advance.
@@ -674,6 +678,36 @@ fn default_ignorables_draw_as_the_space_without_width() {
     let shaped = run(&face, "a\u{200D}b", &[]);
     assert_eq!(glyphs(&shaped), [1, 27, 2]);
     assert_eq!(shaped[1].2, 0);
+}
+
+#[test]
+fn hebrew_composes_presentation_forms_without_mark_positioning() {
+    let face = face(&[]);
+    // Shin with shin dot takes U+FB2A, which normalization does not
+    // compose to, from the Hebrew shaper of a face without `mark`.
+    let shaped = run_in(&face, "\u{5E9}\u{5C1}", Script::Hebrew, "", &[]);
+    assert_eq!(glyphs(&shaped), [42]);
+    let shaped = run_in(&face, "\u{5E9}\u{5C1}", Script::Latin, "", &[]);
+    assert_eq!(glyphs(&shaped), [40, 41]);
+}
+
+#[test]
+fn hebrew_positions_by_gpos_only_with_the_hebr_script() {
+    // GPOS under `latn` alone widens the shin by 7, for Latin runs but
+    // not Hebrew ones.
+    let mut single_pos = Bytes::default();
+    single_pos
+        .u16(1)
+        .u16(8)
+        .u16(0x0004)
+        .i16(7)
+        .bytes(&coverage1(&[40]));
+    let gpos = layout_table(&[(b"kern", &[0])], &[], &[lookup(1, vec![single_pos.0])]);
+    let face = face(&[(b"GPOS", gpos)]);
+    let shaped = run_in(&face, "\u{5E9}", Script::Latin, "", &[]);
+    assert_eq!(shaped[0].2, i32::from(advance(40)) + 7);
+    let shaped = run_in(&face, "\u{5E9}", Script::Hebrew, "", &[]);
+    assert_eq!(shaped[0].2, i32::from(advance(40)));
 }
 
 #[test]

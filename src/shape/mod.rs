@@ -4,8 +4,9 @@
 //! the script shaper's preprocessing, normalization and glyph mapping,
 //! `GSUB` (or `morx` for a face without it), default advances, `GPOS` (or
 //! `kern` and the fallbacks), and the hiding of default-ignorables. Level
-//! 1 has the default and Hangul shapers, level 2 the Arabic shaper; runs
-//! of scripts with shapers of level 3 take the default shaper.
+//! 1 has the default and Hangul shapers, level 2 the Arabic and Hebrew
+//! shapers; runs of scripts with shapers of level 3 take the default
+//! shaper.
 
 pub mod aat;
 pub mod accel;
@@ -17,6 +18,7 @@ pub mod fallback;
 pub mod gpos;
 pub mod gsub;
 pub mod hangul;
+pub mod hebrew;
 pub mod joining;
 pub mod normalize;
 pub mod plan;

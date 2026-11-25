@@ -3,7 +3,8 @@
 //! character to the shortest form the font covers, reorder marks by
 //! modified combining class (and, for the Arabic shaper, modifier
 //! combining marks to the front), and recompose a mark with its starter where
-//! the font has the composite; then map each character to its glyph, a
+//! the font has the composite (for the Hebrew shaper without `mark`
+//! positioning, also into presentation forms); then map each character to its glyph, a
 //! variation sequence through `cmap` format 14. Spaces the font lacks take
 //! the space glyph with a width fallback, and U+2011 takes U+2010's
 //! glyph.
@@ -14,6 +15,7 @@ use crate::unicode::normalize;
 
 use super::arabic;
 use super::buffer::{Buffer, GlyphInfo, scratch, uflag};
+use super::hebrew;
 use super::plan::{Normalization, Plan, Shaper};
 use super::unicode;
 
@@ -295,18 +297,22 @@ pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
                         char::from_u32(starter_char)?,
                         char::from_u32(cur.codepoint)?,
                     );
-                    normalize::compose(a, b)
+                    normalize::compose(a, b).map(|c| c as u32).or_else(|| {
+                        (plan.shaper == Shaper::Hebrew && !plan.has_gpos_mark)
+                            .then(|| hebrew::compose(starter_char, cur.codepoint))
+                            .flatten()
+                    })
                 })
                 .flatten();
             if let Some(composed) = composed {
-                if let Some(glyph) = nominal(face, composed as u32) {
+                if let Some(glyph) = nominal(face, composed) {
                     buffer.next_glyph();
                     let out_len = buffer.out_len;
                     buffer.merge_out_clusters(starter, out_len);
                     buffer.out_len -= 1;
                     let mut scratch_flags = buffer.scratch;
                     let first = &mut buffer.out_info_mut()[starter];
-                    first.codepoint = composed as u32;
+                    first.codepoint = composed;
                     first.glyph = glyph;
                     unicode::set_props(first, &mut scratch_flags);
                     buffer.scratch = scratch_flags;

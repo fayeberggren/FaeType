@@ -44,14 +44,14 @@ impl Feature {
     }
 }
 
-/// The script shapers built: those of level 1, and the Arabic shaper of
-/// level 2.
+/// The script shapers built: those of levels 1 and 2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shaper {
     Default,
     Hangul,
     /// Arabic and Syriac.
     Arabic,
+    Hebrew,
     /// The default shaper without mark zeroing or fallback positioning,
     /// which a `morx` face gets for scripts with their own shaper.
     Dumber,
@@ -79,13 +79,15 @@ impl Shaper {
     pub fn normalization(self) -> Normalization {
         match self {
             Shaper::Hangul => Normalization::None,
-            Shaper::Default | Shaper::Arabic | Shaper::Dumber => Normalization::ComposedDiacritics,
+            Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Dumber => {
+                Normalization::ComposedDiacritics
+            }
         }
     }
 
     pub fn zero_marks(self) -> ZeroMarks {
         match self {
-            Shaper::Default | Shaper::Arabic => ZeroMarks::ByGdefLate,
+            Shaper::Default | Shaper::Arabic | Shaper::Hebrew => ZeroMarks::ByGdefLate,
             Shaper::Hangul | Shaper::Dumber => ZeroMarks::None,
         }
     }
@@ -128,7 +130,8 @@ pub fn complex_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
 /// Whether `script` has a shaper of level 3, which is not built yet: its
 /// runs take the default shaper until it is. O(1).
 pub fn unbuilt_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
-    complex_shaper(script, gsub_script) && !matches!(script, Script::Arabic | Script::Syriac)
+    complex_shaper(script, gsub_script)
+        && !matches!(script, Script::Arabic | Script::Syriac | Script::Hebrew)
 }
 
 /// The shaper of `script` for the `gsub_script` the font's `GSUB` chose,
@@ -136,6 +139,7 @@ pub fn unbuilt_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
 fn categorize(script: Script, gsub_script: Option<Tag>) -> Shaper {
     match script {
         Script::Hangul => Shaper::Hangul,
+        Script::Hebrew => Shaper::Hebrew,
         Script::Arabic | Script::Syriac if complex_shaper(script, gsub_script) => Shaper::Arabic,
         _ => Shaper::Default,
     }
@@ -275,6 +279,9 @@ pub struct Plan {
     /// The `GSUB` stage after which the Arabic shaper records the glyphs
     /// `stch` decomposed, when the plan has `stch`.
     pub stch_stage: Option<usize>,
+    /// Whether `GSUB` or `GPOS` has a `mark` feature for the language
+    /// system.
+    pub has_gpos_mark: bool,
     /// The feature flags of each `morx` chain, when `morx` applies.
     pub morx_flags: Vec<u32>,
 }
@@ -714,6 +721,7 @@ pub fn build(
         calt_mask: 0,
         form_masks: [0; 8],
         stch_stage: None,
+        has_gpos_mark: false,
         morx_flags: Vec::new(),
         key,
     };
@@ -736,10 +744,15 @@ pub fn build(
     if plan.one_mask(Tag::new(b"stch")) != 0 {
         plan.stch_stage = stch_stage;
     }
+    plan.has_gpos_mark = plan.one_mask(Tag::new(b"mark")) != 0;
 
     // Who positions: GPOS, else kern, else the fallbacks.
     let has_gpos_kern = plan.feature_index(GPOS, Tag::new(b"kern")).is_some();
-    plan.apply_gpos = tables[GPOS].is_some();
+    // The Hebrew shaper positions by `GPOS` only when `GPOS` has the
+    // `hebr` script, as HarfBuzz's does.
+    let disable_gpos =
+        plan.shaper == Shaper::Hebrew && plan.chosen_script[GPOS] != Some(Tag::new(b"hebr"));
+    plan.apply_gpos = tables[GPOS].is_some() && !disable_gpos;
     if (!has_gpos_kern || !plan.apply_gpos) && has_kern {
         plan.apply_kern = script_fallback_position;
     }
