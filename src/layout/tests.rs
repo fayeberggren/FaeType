@@ -54,7 +54,7 @@ fn limited(
     ParagraphLayout::new(text, &spans, chars * ADVANCE, direction, max_lines, align)
 }
 
-/// The left edge of each glyph of each line, in advances.
+/// The left edge of each glyph of each line, in advances. O(glyphs).
 fn lefts(layout: &ParagraphLayout) -> Vec<Vec<f32>> {
     let lefts = |line: &Line| {
         let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
@@ -65,7 +65,7 @@ fn lefts(layout: &ParagraphLayout) -> Vec<Vec<f32>> {
 
 /// The text of each line's glyphs from left to right, a character per
 /// glyph's cluster: Comic Mono draws Hebrew as `.notdef`, one glyph per
-/// character.
+/// character. O(glyphs).
 fn visual(layout: &ParagraphLayout, text: &str) -> Vec<String> {
     let cluster = |at: usize| text[at..].chars().next().expect("a cluster");
     layout
@@ -78,6 +78,7 @@ fn visual(layout: &ParagraphLayout, text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The text of each line. O(lines).
 fn texts<'a>(layout: &ParagraphLayout, text: &'a str) -> Vec<&'a str> {
     layout
         .lines()
@@ -239,6 +240,28 @@ fn clusters_fall_back_through_the_chain() {
         .map(|run| run.glyphs.iter().map(|g| g.advance).sum::<f32>())
         .collect();
     assert!((ends.iter().sum::<f32>() - layout.lines()[0].width).abs() < 1e-3);
+}
+
+#[test]
+fn spans_of_two_sizes_share_a_line_and_baseline() {
+    let [mono, ..] = faces();
+    let text = "abcd ef";
+    let span = |range: Range<usize>, size| StyleSpan {
+        range,
+        style: style(&[&mono], size),
+    };
+    // An empty span, and a size change inside a word, which does not
+    // break it.
+    let spans = [span(0..0, MONO), span(0..2, MONO), span(2..7, 2.0 * MONO)];
+    let layout = ParagraphLayout::new(text, &spans, 6.5 * ADVANCE, None, None, Align::Start);
+    assert_eq!(texts(&layout, text), ["abcd ", "ef"]);
+    let first = &layout.lines()[0];
+    assert_eq!(first.ascent, 2.0 * 1630.0 * MONO / 2048.0);
+    let sizes: Vec<(f32, usize)> = first.runs.iter().map(|r| (r.size, r.span)).collect();
+    assert_eq!(sizes, [(MONO, 1), (2.0 * MONO, 2)]);
+    assert_eq!(lefts(&layout)[0], [0.0, 1.0, 2.0, 4.0, 6.0]);
+    let glyphs = first.runs.iter().flat_map(|run| &run.glyphs);
+    assert!(glyphs.clone().all(|g| g.y == first.baseline));
 }
 
 /// `text` in Comic Neue at 1000 px, a pixel per unit, in lines `width`
@@ -414,7 +437,8 @@ fn soft_broken_lines_justify() {
 type Case = (&'static str, f32, Option<Direction>, Align, Option<usize>);
 
 /// Layouts that hit-testing must invert: wrapped, bidi, justified,
-/// centred, truncated, with separators and an empty last line.
+/// centred, truncated, with separators and an empty last line. O(their
+/// layouts).
 fn hit_cases() -> Vec<(String, ParagraphLayout)> {
     let ltr = Some(Direction::LeftToRight);
     let cases: [Case; 9] = [
@@ -462,7 +486,7 @@ fn hit_cases() -> Vec<(String, ParagraphLayout)> {
 }
 
 /// The cursors of a line: its grapheme boundaries up to its separators,
-/// its end upstream when a soft break ends it.
+/// its end upstream when a soft break ends it. O(n) for the text.
 fn cursors(text: &str, line: &Line) -> Vec<Cursor> {
     let mut cursors: Vec<Cursor> = crate::unicode::segment::graphemes(text)
         .chain([text.len()])
