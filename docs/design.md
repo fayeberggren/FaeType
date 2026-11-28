@@ -44,7 +44,7 @@ configuration.
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | — | — | All |
 | Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, and Hebrew shapers, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | The Indic, Khmer, Myanmar, Universal Shaping Engine, and Thai/Lao shapers |
-| Paragraph layout | `layout` | Itemisation by script and face | Itemisation by bidi level, presentation, and style; breaking, reordering, alignment, hit-testing; `ParagraphLayout`, `Style`, `StyleSpan` |
+| Paragraph layout | `layout` | Itemisation by script, face, bidi level, and style span; breaking with the line limit and its ellipsis; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Itemisation by presentation; colour changes that split only painted runs; re-breaking from cached runs; styles by family list through discovery |
 | Math table | — | — | All |
 | Discovery | — | — | All, with `FontCollection` |
 | Rasterisation | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the scalar CPU executor (`CpuRasterizer`), the overlap test | The SPIR-V kernels |
@@ -345,12 +345,14 @@ accents from `dtls`, both through the ordinary shaping path.
    chain, after the last grapheme cluster that fits, at the end of the
    paragraph's own direction. O(clusters). No hyphenation.
 4. **Reorder and align** each line (bidi L2), apply alignment and
-   justification (inter-word for Latin, inter-character for CJK), and record
+   justification at opportunities chosen per character (CSS Text 3 word
+   separators, and boundaries next to block-script or wide characters), and record
    line metrics. O(glyphs).
 5. **Hit-test** a point to a cursor by binary search over lines, then
    clusters; a cursor to a caret rectangle, with split carets at bidi
    boundaries. Inside a ligature that spans several graphemes, carets come
-   from `GDEF`'s `LigCaretList`, else divide the ligature's advance equally.
+   from `GDEF`'s `LigCaretList` (format 2 carets, which need grid fitting, divide
+   equally too), else divide the ligature's advance equally.
    O(log lines + glyphs in line).
 
 ## Discovery
@@ -677,9 +679,9 @@ change that regenerates the tables and runs every conformance file.
 |---|---|
 | `FontCollection` | Discovery results and loaded faces; `Send + Sync`, so a caller's thread can build it |
 | `Face`, `FaceInstance` | A parsed face; a face at variation coordinates: metrics, coverage, outlines, rasters, grid-fitting analysis |
-| `Style`, `StyleSpan` | Family list, size, weight, width, slope, features, variations, colour, language |
+| `Style`, `StyleSpan` | Fallback chain of face instances, size, features, language |
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
-| `ParagraphLayout::new(collection, text, spans, max_width, base_direction, max_lines)` | Lines, glyph runs, hit-testing, caret rectangles, and the ellipsis on the last line when `max_lines` cuts the text |
+| `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, glyph runs, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`) |
 | `FaceInstance::math()` | The [Math table](#math-table) view and `stretch` |
 | `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; the caller batches the misses it reports |
 | `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor |
