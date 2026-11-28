@@ -1,9 +1,11 @@
 //! Paragraph layout against conformance data (`docs/design.md`, Tests):
 //! the UCD's `LineBreakTest.txt` and `BidiCharacterTest.txt` through
 //! `ParagraphLayout` in the bundled Comic Mono, which draws what it lacks
-//! as `.notdef`, one glyph per cluster; and fallback across scripts and
-//! ligature carets in HarfBuzz's API test fonts. Each suite whose data
-//! `tools/fetch-data.sh` has not fetched prints "not run" and passes.
+//! as `.notdef`, one glyph per cluster, each case also keeping the layout
+//! invariants (every cluster once, cursors round-trip through carets);
+//! and fallback across scripts and ligature carets in HarfBuzz's API
+//! test fonts. Each suite whose data `tools/fetch-data.sh` has not fetched
+//! prints "not run" and passes.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,14 +125,82 @@ fn is_space(c: char) -> bool {
             && !matches!(c, '\u{A0}' | '\u{1680}' | '\u{2007}' | '\u{202F}'))
 }
 
+/// The layout invariants (`docs/design.md`, Tests): the lines partition
+/// the text; every glyph's cluster lies on its line, and each cluster's
+/// glyphs are adjacent, so every cluster appears once; and every cursor,
+/// each grapheme boundary on a line up to the separators that end it,
+/// round-trips: hitting its primary caret gives a cursor with a caret at
+/// the same place. O(lines × (graphemes × clusters on a line)).
+fn invariants(layout: &ParagraphLayout, text: &str) -> Result<(), String> {
+    let mut at = 0;
+    for line in layout.lines() {
+        if line.range.start != at {
+            return Err(format!("line {:?} does not start at {at}", line.range));
+        }
+        at = line.range.end;
+        let mut clusters: Vec<usize> = line
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| glyph.cluster)
+            .collect();
+        if let Some(outside) = clusters.iter().find(|&&c| !line.range.contains(&c)) {
+            return Err(format!("cluster {outside} off line {:?}", line.range));
+        }
+        clusters.dedup();
+        let unique: BTreeSet<usize> = clusters.iter().copied().collect();
+        if unique.len() != clusters.len() {
+            return Err(format!("a cluster of line {:?} is split", line.range));
+        }
+        let content_end = text[line.range.clone()]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| is_break(c))
+            .last()
+            .map_or(line.range.end, |(offset, _)| line.range.start + offset);
+        let soft = !line.hard_break;
+        let mut cursors: Vec<Cursor> = segment::graphemes(text)
+            .chain([text.len()])
+            .filter(|&o| line.range.start <= o && o <= content_end)
+            .filter(|&o| !soft || o < line.range.end)
+            .map(|offset| Cursor {
+                offset,
+                affinity: Affinity::Downstream,
+            })
+            .collect();
+        if soft {
+            cursors.push(Cursor {
+                offset: line.range.end,
+                affinity: Affinity::Upstream,
+            });
+        }
+        for cursor in cursors {
+            let p = layout.caret(cursor).primary;
+            let hit = layout.hit_test(p.x, p.top + p.height / 2.0);
+            let again = layout.caret(hit);
+            let same = [Some(again.primary), again.secondary]
+                .into_iter()
+                .flatten()
+                .any(|c| (c.x - p.x).abs() < 1e-3 && c.top == p.top);
+            if !same {
+                return Err(format!("{cursor:?} at {} hits {hit:?} at {again:?}", p.x));
+            }
+        }
+    }
+    if at != text.len() {
+        return Err(format!("the lines end at {at}"));
+    }
+    Ok(())
+}
+
 /// One `LineBreakTest.txt` case through layout. The breaks the file
 /// allows, with the dictionary's, at cluster boundaries are the usable
 /// ones. Without a width, lines end exactly at the mandatory breaks and
 /// paragraph ends. At 1.5 times the widest stretch between usable breaks
 /// plus a pixel, every line ends at a usable break, every mandatory break
-/// ends a line, and a softly broken line could not have taken the next
-/// usable break: the content up to it is wider than the line. O(n²) for
-/// the widths.
+/// ends a line, a softly broken line could not have taken the next usable
+/// break (the content up to it is wider than the line), and the layout
+/// keeps the [`invariants`]. O(n²) for the widths, plus the invariants'.
 fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Result<(), String> {
     let spans = spans(input, &[mono], 16.0);
     let len = input.len();
@@ -213,7 +283,7 @@ fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Resu
     if let Some(missed) = forced.iter().find(|at| !ends.contains(at)) {
         return Err(format!("no line ends at the mandatory break {missed}"));
     }
-    Ok(())
+    invariants(&wrapped, input)
 }
 
 /// `LineBreakTest.txt` through layout. O(file × case²).
@@ -245,7 +315,8 @@ fn line_breaks(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, String>
 /// One `BidiCharacterTest.txt` case through layout, on one line: the
 /// paragraph level, and the clusters of its glyphs from left to right,
 /// leaving out those of characters X9 removes, against the clusters of
-/// the file's visual order. O(n × levels).
+/// the file's visual order, with the [`invariants`]. O(n × levels + the
+/// invariants').
 fn bidi_case(
     mono: &FaceInstance,
     input: &str,
@@ -296,7 +367,7 @@ fn bidi_case(
     if found != expected {
         return Err(format!("clusters {found:?}, not {expected:?}"));
     }
-    Ok(())
+    invariants(&layout, input)
 }
 
 /// `BidiCharacterTest.txt` through layout. O(file × levels).
