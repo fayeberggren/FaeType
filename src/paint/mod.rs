@@ -22,9 +22,10 @@
 //! Limits: groups nest at most [`MAX_DEPTH`] deep; a picture is at most
 //! [`MAX_SIDE`] pixels a side, so every layer is too; and the layers alive
 //! at once, their clip coverage, and the decoded images the ops draw total
-//! at most [`MEMORY`] bytes, the picture's own surface not counted. Passing
-//! a limit abandons the picture with an [`Error`], which the caller maps
-//! to its fallback. Cost O(ops × covered pixels).
+//! at most [`MEMORY`] bytes, the picture's own surface not counted; and the
+//! ops take at most [`MAX_WORK`] pixel operations. Passing a limit
+//! abandons the picture with an [`Error`], which the caller maps to its
+//! fallback. Cost O(ops × covered pixels).
 
 pub mod blend;
 pub mod gradient;
@@ -53,6 +54,12 @@ pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
 /// The bytes the live layers, their clip coverage, and the decoded images
 /// of one picture may take: 64 MiB, a template choice.
 pub const MEMORY: u64 = 64 << 20;
+
+/// The most pixel operations one picture may take, each pixel a fill
+/// shades, a layer clears or composites, or a raster cell its coverage
+/// resolves: 2³⁰, a template choice, about 64 passes over a picture of
+/// [`MAX_SIDE`]² pixels.
+pub const MAX_WORK: u64 = 1 << 30;
 
 /// `v` clamped to 0 to 1, NaN as 0. O(1).
 pub(crate) fn fraction(v: f32) -> f32 {
@@ -219,6 +226,8 @@ pub enum Error {
     Depth,
     /// The live layers and images pass [`MEMORY`].
     Memory,
+    /// The ops pass [`MAX_WORK`] pixel operations.
+    Work,
     /// A pop or mask without an open group, or a group left open.
     Unbalanced,
 }
@@ -229,6 +238,7 @@ impl fmt::Display for Error {
             Error::Size => "picture larger than 4096 pixels a side",
             Error::Depth => "groups nested deeper than 64",
             Error::Memory => "picture layers and images over 64 MiB",
+            Error::Work => "picture over 2^30 pixel operations",
             Error::Unbalanced => "unbalanced group operations",
         })
     }
@@ -329,6 +339,7 @@ struct Layer {
 }
 
 impl Layer {
+    /// A transparent layer over `extent`. O(p) for its p pixels.
     fn new(extent: Bounds, role: Role) -> Layer {
         Layer {
             extent,
@@ -431,6 +442,16 @@ impl Rasterizer {
     }
 }
 
+/// The raster cells a shape's coverage within `bounds` takes. O(1).
+fn cells(bounds: &Bounds, shape: &Shape) -> u64 {
+    let factor = if shape.supersample {
+        u64::from(crate::raster::SUPERSAMPLE * crate::raster::SUPERSAMPLE)
+    } else {
+        1
+    };
+    bounds.area() * factor
+}
+
 /// Appends the edge from `a` to `b`, in raster units from a box's corner,
 /// clipped to the box `right` × `bottom` units, to `out`: parts above or
 /// below it dropped, parts right of it dropped, and parts left of it moved
@@ -490,6 +511,8 @@ struct Executor {
     layers: Vec<Layer>,
     /// The bytes of the live layers but the root, and of the images.
     live: u64,
+    /// The pixel operations taken so far.
+    work: u64,
     raster: Rasterizer,
 }
 
@@ -509,6 +532,7 @@ pub fn execute(ops: &[Op], area: Raster, space: Space) -> Result<Picture, Error>
         space,
         layers: vec![Layer::new(extent, Role::Root)],
         live: image_bytes(ops),
+        work: 0,
         raster: Rasterizer::default(),
     };
     if executor.live > MEMORY {
@@ -517,7 +541,7 @@ pub fn execute(ops: &[Op], area: Raster, space: Space) -> Result<Picture, Error>
     let mut depth = 0;
     for op in ops {
         match op {
-            Op::Fill { shape, paint } => executor.fill(shape.as_ref(), paint),
+            Op::Fill { shape, paint } => executor.fill(shape.as_ref(), paint)?,
             Op::Push(group) => {
                 depth += 1;
                 if depth > MAX_DEPTH {
@@ -571,21 +595,25 @@ impl Executor {
 
     /// Fills `shape`, or the whole top layer, with `paint`. O(p log s)
     /// for p pixels covered and s gradient stops, plus the rasterization.
-    fn fill(&mut self, shape: Option<&Shape>, paint: &Paint) {
+    fn fill(&mut self, shape: Option<&Shape>, paint: &Paint) -> Result<(), Error> {
         let Some(shader) = Shader::new(paint, self.space) else {
-            return;
+            return Ok(());
         };
         let extent = self.top().extent;
         let bounds = match shape {
             None => extent,
             Some(shape) => match self.raster.rasterize(shape, extent) {
-                Some(bounds) => bounds,
-                None => return,
+                Some(bounds) => {
+                    self.spend(cells(&bounds, shape))?;
+                    bounds
+                }
+                None => return Ok(()),
             },
         };
         if bounds.is_empty() {
-            return;
+            return Ok(());
         }
+        self.spend(bounds.area())?;
         let cover = shape.map(|_| self.raster.cover.as_slice());
         let layer = self.layers.last_mut().expect("the root layer");
         let width = bounds.width();
@@ -611,6 +639,17 @@ impl Executor {
             }
         }
         layer.dirty = layer.dirty.union(&bounds);
+        Ok(())
+    }
+
+    /// Charges `operations` pixel operations against [`MAX_WORK`].
+    fn spend(&mut self, operations: u64) -> Result<(), Error> {
+        self.work += operations;
+        if self.work > MAX_WORK {
+            Err(Error::Work)
+        } else {
+            Ok(())
+        }
     }
 
     /// Charges `bytes` against the memory limit.
@@ -634,11 +673,15 @@ impl Executor {
                 // Coverage within the parent's extent, at most MAX_SIDE²
                 // bytes, charged with the layer below.
                 match self.raster.rasterize(shape, parent) {
-                    Some(bounds) => (bounds, Some(self.raster.cover.clone())),
+                    Some(bounds) => {
+                        self.spend(cells(&bounds, shape))?;
+                        (bounds, Some(self.raster.cover.clone()))
+                    }
                     None => (Bounds::EMPTY, Some(Vec::new())),
                 }
             }
         };
+        self.spend(extent.area())?;
         let bytes = extent.area() * 16 + clip.as_ref().map_or(0, |c| c.len() as u64);
         self.charge(bytes)?;
         let mut group = group.clone();
@@ -655,6 +698,7 @@ impl Executor {
             return Err(Error::Unbalanced);
         }
         let extent = top.extent;
+        self.spend(extent.area())?;
         self.charge(extent.area() * 16)?;
         self.layers.push(Layer::new(extent, Role::Mask(kind)));
         Ok(())
@@ -680,6 +724,10 @@ impl Executor {
         } else {
             parent.dirty.union(&layer.dirty).intersect(&layer.extent)
         };
+        self.work += region.area();
+        if self.work > MAX_WORK {
+            return Err(Error::Work);
+        }
         let opacity = fraction(group.opacity);
         for y in region.y0..region.y1 {
             for x in region.x0..region.x1 {

@@ -956,6 +956,15 @@ fn limits_abandon_the_picture() {
     assert!(execute(&[draw(), draw()], area(1, 1), Space::Linear).is_ok());
     let ops = [draw(), push(), Op::Pop];
     assert_eq!(execute(&ops, area(1, 1), Space::Linear), Err(Error::Memory));
+    // 2³⁰ pixel operations: 1024 whole fills of a 1024² picture.
+    let whole = || fill(Paint::Solid([1.0; 4]));
+    let ops: Vec<Op> = (0..1024).map(|_| whole()).collect();
+    assert!(execute(&ops, area(1024, 1024), Space::Linear).is_ok());
+    let ops: Vec<Op> = (0..1025).map(|_| whole()).collect();
+    assert_eq!(
+        execute(&ops, area(1024, 1024), Space::Linear),
+        Err(Error::Work)
+    );
     // Unbalanced ops.
     for ops in [
         vec![Op::Pop],
