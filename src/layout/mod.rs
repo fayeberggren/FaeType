@@ -96,7 +96,7 @@ impl ParagraphLayout {
     /// that line's range runs to the text's end, the ellipsis standing for
     /// what it hides. Lines align by `align` in `max_width`, or in the
     /// widest line's content when that is infinite. O(n × faces) to
-    /// itemize, plus the shaping of the items and [`Breaker::lines`]'
+    /// itemise, plus the shaping of the items and [`Breaker::lines`]'
     /// reshaping.
     ///
     /// # Panics
@@ -265,7 +265,7 @@ impl ParagraphLayout {
 /// The items of the bidi paragraph `text[paragraph]`, whose characters
 /// have `levels` and which has the break `flags`: its runs of one style
 /// span and level between mandatory breaks, so no cluster holds one,
-/// itemized by script and face. O(n × faces).
+/// itemised by script and face. O(n × faces).
 fn paragraph_items(
     text: &str,
     paragraph: &Range<usize>,

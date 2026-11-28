@@ -5,7 +5,7 @@
 //! Default-ignorables count as covered by every face, and spaces by every
 //! face with U+0020, except U+1680 OGHAM SPACE MARK; a cluster no face
 //! covers takes the first face that covers its base, else the first face,
-//! which draws `.notdef`. [`itemize_runs`] itemizes ranges of a text,
+//! which draws `.notdef`. [`itemize_runs`] itemises ranges of a text,
 //! each with its own chain, as paragraph layout cuts it by style and bidi
 //! level; presentation is not considered yet.
 
