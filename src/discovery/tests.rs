@@ -1598,7 +1598,7 @@ fn ranks_by_layout_tables_only_for_scripts_with_complex_shapers() {
 }
 
 #[test]
-fn cjk_runs_take_their_own_region_from_the_alias_list() {
+fn cjk_runs_take_their_own_region_first_in_each_alias_style() {
     let root = TempDir::new("cjk");
     // Alias lists naming the Noto CJK regions in one order for every
     // language, as Fontconfig's do, each face covering every CJK script,
@@ -1615,12 +1615,13 @@ fn cjk_runs_take_their_own_region_from_the_alias_list() {
                 <alias><family>fantasy</family><prefer>
                   <family>User CJK</family><family>Noto Sans CJK KR</family>
                 </prefer></alias>";
-    let cjk = |family| font(&spec(family, "日か한ㄅ2"));
+    let cjk = |family| font(&spec(family, "日かカ한ㄅ2"));
     collection_of(
         &root,
         body,
         &[
             ("latin.ttf", font(&spec("Latin Face", "a2"))),
+            ("hk.ttf", cjk("Noto Sans CJK HK")),
             ("jp.ttf", cjk("Noto Sans CJK JP")),
             ("kr.ttf", cjk("Noto Sans CJK KR")),
             ("sc.ttf", cjk("Noto Sans CJK SC")),
@@ -1632,12 +1633,13 @@ fn cjk_runs_take_their_own_region_from_the_alias_list() {
             ("user.ttf", cjk("User CJK")),
         ],
     );
-    let scan = |language: &str| {
+    let scan = |language: &str, locale: &str| {
         let mut options = options(root.path());
         options.language = language.into();
+        options.environment.locale = locale.into();
         FontCollection::scan(options)
     };
-    let plain = scan("");
+    let plain = scan("", "");
     let pick = |collection: &FontCollection, chain: &[&str], cluster, script, language| {
         fallback_family(collection, chain, cluster, script, language, false)
     };
@@ -1670,11 +1672,44 @@ fn cjk_runs_take_their_own_region_from_the_alias_list() {
         pick(&plain, sans, "ㄅ", Script::Bopomofo, "").as_deref(),
         Some("Noto Sans CJK TC")
     );
-    // The interface language comes before the locale.
+    // The run's language comes before the interface language, which
+    // comes before the locale; a run tagged `en` falls through.
+    let japanese_ui = scan("ja", "ko-KR");
     assert_eq!(
-        pick(&scan("ja"), sans, "日", Script::Han, "").as_deref(),
+        pick(&japanese_ui, sans, "日", Script::Han, "").as_deref(),
         Some("Noto Sans CJK JP")
     );
+    assert_eq!(
+        pick(&japanese_ui, sans, "日", Script::Han, "en").as_deref(),
+        Some("Noto Sans CJK JP")
+    );
+    assert_eq!(
+        pick(&japanese_ui, sans, "日", Script::Han, "zh-TW").as_deref(),
+        Some("Noto Sans CJK TC")
+    );
+    assert_eq!(
+        pick(&scan("", "ko-KR"), sans, "日", Script::Han, "").as_deref(),
+        Some("Noto Sans CJK KR")
+    );
+    // Katakana is Japanese too, and Hong Kong takes HK, also by tag rules
+    // where the script subtag decides and Cantonese means Hong Kong.
+    assert_eq!(
+        pick(&plain, sans, "カ", Script::Katakana, "ko").as_deref(),
+        Some("Noto Sans CJK JP")
+    );
+    for (language, family) in [
+        ("zh-HK", "Noto Sans CJK HK"),
+        ("yue", "Noto Sans CJK HK"),
+        ("zh-Hans-HK", "Noto Sans CJK SC"),
+        ("zh-Hant-CN", "Noto Sans CJK TC"),
+        ("cmn-TW", "Noto Sans CJK TC"),
+    ] {
+        assert_eq!(
+            pick(&plain, sans, "日", Script::Han, language).as_deref(),
+            Some(family),
+            "{language}"
+        );
+    }
     // The style of the generic's own CJK family stays.
     assert_eq!(
         pick(&plain, &["serif"], "日", Script::Han, "ja").as_deref(),
@@ -1723,6 +1758,95 @@ fn cjk_runs_take_their_own_region_from_the_alias_list() {
     assert_eq!(
         pick(&only_kr, sans, "日", Script::Han, "zh-TW").as_deref(),
         Some("Noto Sans CJK KR")
+    );
+    // A Han run no language names follows the aliases' own order, as
+    // Fontconfig does, and Simplified Chinese waits for the defaults step.
+    let preferred = TempDir::new("cjk-preferred");
+    let japanese_first = collection_of(
+        &preferred,
+        "<alias><family>sans-serif</family><prefer>\
+         <family>Noto Sans CJK JP</family></prefer></alias>\
+         <alias><family>serif</family><prefer><family>Latin Face</family></prefer></alias>",
+        &[
+            ("latin.ttf", font(&spec("Latin Face", "a2"))),
+            ("jp.ttf", cjk("Noto Sans CJK JP")),
+            ("sc.ttf", cjk("Noto Sans CJK SC")),
+        ],
+    );
+    assert_eq!(
+        pick(&japanese_first, sans, "日", Script::Han, "").as_deref(),
+        Some("Noto Sans CJK JP")
+    );
+    assert_eq!(
+        pick(&japanese_first, &["serif"], "日", Script::Han, "en").as_deref(),
+        Some("Noto Sans CJK SC")
+    );
+    // So with an English locale too, where an SC face is installed that
+    // a chosen SC row would have put first.
+    let mut english = options(preferred.path());
+    english.environment.locale = "en-US".into();
+    assert_eq!(
+        pick(&FontCollection::scan(english), sans, "日", Script::Han, "").as_deref(),
+        Some("Noto Sans CJK JP")
+    );
+    // Each style's first Noto CJK family of another region gets the run's
+    // region, so a style missing from the system leaves the next one to
+    // reach it.
+    let forms = TempDir::new("cjk-forms");
+    let sans_only = collection_of(
+        &forms,
+        "<alias><family>sans-serif</family><prefer>\
+         <family>Noto Serif CJK KR</family><family>Noto Sans CJK KR</family>\
+         </prefer></alias>",
+        &[
+            ("jp.ttf", cjk("Noto Sans CJK JP")),
+            ("kr.ttf", cjk("Noto Sans CJK KR")),
+        ],
+    );
+    assert_eq!(
+        pick(&sans_only, sans, "日", Script::Han, "ja").as_deref(),
+        Some("Noto Sans CJK JP")
+    );
+    // The Google Fonts subsets are recognised as their regions.
+    let subsets = TempDir::new("cjk-subsets");
+    let google = collection_of(
+        &subsets,
+        "<alias><family>sans-serif</family><prefer>\
+         <family>Noto Sans KR</family></prefer></alias>\
+         <alias><family>serif</family><prefer>\
+         <family>noto serif kr</family></prefer></alias>",
+        &[
+            ("sans-jp.ttf", cjk("Noto Sans JP")),
+            ("sans-kr.ttf", cjk("Noto Sans KR")),
+            ("serif-jp.ttf", cjk("Noto Serif JP")),
+            ("serif-kr.ttf", cjk("Noto Serif KR")),
+        ],
+    );
+    assert_eq!(
+        pick(&google, sans, "日", Script::Han, "ja").as_deref(),
+        Some("Noto Sans JP")
+    );
+    assert_eq!(
+        pick(&google, &["serif"], "日", Script::Han, "ja").as_deref(),
+        Some("Noto Serif JP")
+    );
+    // A subset and a pan-CJK family are one style: with aliases naming
+    // the Korean subset first and only the pan-CJK Japanese face
+    // installed, Japanese still takes it.
+    let mixed = TempDir::new("cjk-mixed");
+    let mixed = collection_of(
+        &mixed,
+        "<alias><family>sans-serif</family><prefer>\
+         <family>Noto Sans KR</family><family>Noto Sans CJK KR</family>\
+         </prefer></alias>",
+        &[
+            ("sans-kr.ttf", cjk("Noto Sans KR")),
+            ("cjk-jp.ttf", cjk("Noto Sans CJK JP")),
+        ],
+    );
+    assert_eq!(
+        pick(&mixed, sans, "日", Script::Han, "ja").as_deref(),
+        Some("Noto Sans CJK JP")
     );
 }
 

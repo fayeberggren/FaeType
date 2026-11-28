@@ -19,11 +19,15 @@
 //! the run's script ranks first and one with only `morx` last, then the
 //! step's order; for a script the default or Hangul shaper serves, the
 //! step's order alone. In the alias step, a Han, Kana, Hangul, or Bopomofo
-//! run puts the Noto CJK face of its row's region just before the first
-//! Noto CJK family the aliases name, in that family's style, when that
-//! family is another region's: Fontconfig's alias lists name the regions
-//! in one order for every language, or name only one, which would draw
-//! Japanese Han with Korean forms.
+//! run whose row its script or a language chose, not shown as emoji, puts
+//! its row's region, in every name form of a style the aliases name, at
+//! the first Noto CJK family of that style: before it when it is another
+//! region's, after it when it is the run's own. The styles are Sans
+//! (`Noto Sans CJK` and the Google Fonts subset `Noto Sans`), Serif
+//! (`Noto Serif CJK`, `Noto Serif`), and Sans Mono (`Noto Sans Mono CJK`).
+//! Fontconfig's alias lists name the regions in one order for every
+//! language, or name only one, which would draw Japanese Han with Korean
+//! forms.
 
 use std::sync::Arc;
 
@@ -408,77 +412,178 @@ fn rank(face: &FaceRecord, tags: Option<&[Tag]>) -> u8 {
 /// The Noto CJK regions, as their family names end.
 const REGIONS: [&str; 5] = ["SC", "TC", "HK", "JP", "KR"];
 
-/// The region of a CJK run's row in the Linux defaults table: by its
-/// script (Kana Japanese, Hangul Korean, Bopomofo Traditional Chinese),
-/// and for Han by the first of `languages` (BCP 47 tags) with a row, else
-/// Simplified Chinese (`docs/design.md`, Discovery). O(tag lengths).
-fn cjk_region(script: Script, languages: [&str; 3]) -> Option<&'static str> {
-    let row = |tag: &str| -> Option<&'static str> {
-        let tag = tag.to_ascii_lowercase().replace('_', "-");
-        let mut subtags = tag.split('-');
-        match subtags.next()? {
-            "ja" => Some("JP"),
-            "ko" => Some("KR"),
-            "zh" => {
-                let rest: Vec<&str> = subtags.collect();
-                Some(if rest.iter().any(|s| matches!(*s, "hk" | "mo")) {
-                    "HK"
-                } else if rest.iter().any(|s| matches!(*s, "hant" | "tw")) {
-                    "TC"
-                } else {
-                    "SC"
-                })
-            }
-            _ => None,
-        }
+/// The row of a CJK run in the Linux defaults table (`docs/design.md`,
+/// Discovery).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Row {
+    region: &'static str,
+    /// The run's script or a language chose the row, rather than the
+    /// Simplified Chinese fallback of a Han run no language names.
+    chosen: bool,
+}
+
+/// The row of a run of `script`: Kana Japanese, Hangul Korean, Bopomofo
+/// Traditional Chinese, and Han by the first of `languages` (BCP 47 tags)
+/// whose tag gives a row, else Simplified Chinese, unchosen; `None` for
+/// another script. O(tag lengths).
+fn cjk_row(script: Script, languages: [&str; 3]) -> Option<Row> {
+    let chosen = |region| Row {
+        region,
+        chosen: true,
     };
     match script {
-        Script::Hiragana | Script::Katakana => Some("JP"),
-        Script::Hangul => Some("KR"),
-        Script::Bopomofo => Some("TC"),
-        Script::Han => Some(languages.into_iter().find_map(row).unwrap_or("SC")),
+        Script::Hiragana | Script::Katakana => Some(chosen("JP")),
+        Script::Hangul => Some(chosen("KR")),
+        Script::Bopomofo => Some(chosen("TC")),
+        Script::Han => Some(languages.into_iter().find_map(language_region).map_or(
+            Row {
+                region: "SC",
+                chosen: false,
+            },
+            chosen,
+        )),
         _ => None,
     }
 }
 
-/// The style (`Noto Sans CJK`, `Noto Serif CJK`, or `Noto Sans Mono CJK`)
-/// and region of a Noto CJK family, compared as the family index compares
-/// names; `None` for another family. O(name length).
-fn noto_cjk(family: &str) -> Option<(&'static str, &'static str)> {
+/// The languages of the Chinese macrolanguage `zh` (ISO 639-3), which take
+/// the Chinese rows alone or as `zh`'s extended language subtag.
+const CHINESE: [&str; 16] = [
+    "cdo", "cjy", "cmn", "cnp", "cpx", "csp", "czh", "czo", "gan", "hak", "hsn", "lzh", "mnp",
+    "nan", "wuu", "yue",
+];
+
+/// The region of BCP 47 tag `tag`'s row, in any case, `_` read as `-` and
+/// a POSIX locale's codeset or modifier (`.UTF-8`, `@…`) cut off: Japanese
+/// JP, Korean KR, and for Chinese (`zh`, a language of [`CHINESE`], or
+/// `zh` with one of them as its extended language) a `Hans` or `Hant`
+/// script subtag first, `Hans` SC and `Hant` HK in Hong Kong or Macao, or
+/// for Cantonese (`yue`) without a region, else TC; without either, the
+/// region, HK or MO HK, TW TC, others SC, except that Cantonese takes HK.
+/// `None` for another language. O(tag length).
+fn language_region(tag: &str) -> Option<&'static str> {
+    let tag = tag.split(['.', '@']).next().unwrap_or("");
+    let tag = tag.to_ascii_lowercase().replace('_', "-");
+    let mut subtags = tag.split('-').peekable();
+    let mut language = subtags.next()?;
+    // An extended language subtag names the language itself (`zh-yue`).
+    if language == "zh" {
+        if let Some(&extended) = subtags.peek() {
+            if CHINESE.contains(&extended) {
+                language = extended;
+                subtags.next();
+            }
+        }
+    }
+    match language {
+        "ja" => return Some("JP"),
+        "ko" => return Some("KR"),
+        "zh" => {}
+        _ if CHINESE.contains(&language) => {}
+        _ => return None,
+    }
+    let (mut script, mut region) = (None, None);
+    for subtag in subtags {
+        let alphabetic = subtag.bytes().all(|b| b.is_ascii_alphabetic());
+        match subtag.len() {
+            // A singleton starts an extension or private use.
+            1 => break,
+            4 if alphabetic && script.is_none() && region.is_none() => script = Some(subtag),
+            2 if alphabetic && region.is_none() => region = Some(subtag),
+            3 if subtag.bytes().all(|b| b.is_ascii_digit()) && region.is_none() => {
+                region = Some(subtag)
+            }
+            _ => {}
+        }
+    }
+    let hong_kong = matches!(region, Some("hk" | "mo"));
+    Some(match (script, language) {
+        (Some("hans"), _) => "SC",
+        (Some("hant"), _) if hong_kong => "HK",
+        (Some("hant"), "yue") if region.is_none() => "HK",
+        (Some("hant"), _) => "TC",
+        (_, "yue") => "HK",
+        _ if hong_kong => "HK",
+        _ if region == Some("tw") => "TC",
+        _ => "SC",
+    })
+}
+
+/// The Noto family name forms that carry a CJK region, as family-key
+/// prefixes with their display prefixes and styles: the pan-CJK Sans,
+/// Sans Mono, and Serif families, and the Google Fonts Sans and Serif
+/// subsets of one region each, slices of the same designs.
+const NOTO_CJK: [(&str, &str, &str); 5] = [
+    ("notosansmonocjk", "Noto Sans Mono CJK", "Sans Mono"),
+    ("notosanscjk", "Noto Sans CJK", "Sans"),
+    ("notoserifcjk", "Noto Serif CJK", "Serif"),
+    ("notosans", "Noto Sans", "Sans"),
+    ("notoserif", "Noto Serif", "Serif"),
+];
+
+/// The name form (its display prefix), style, and region of a Noto CJK
+/// family, as the family index compares names, so case and spaces do not
+/// matter: `Noto Sans CJK KR`, `Noto Sans Mono CJK KR`, `Noto Serif CJK
+/// KR`, and the subsets `Noto Sans KR` and `Noto Serif KR`; `None` for
+/// another family. O(name length).
+fn noto_cjk(family: &str) -> Option<(&'static str, &'static str, &'static str)> {
     let key = family_key(family);
-    [
-        ("Noto Sans Mono CJK", "notosansmonocjk"),
-        ("Noto Sans CJK", "notosanscjk"),
-        ("Noto Serif CJK", "notoserifcjk"),
-    ]
-    .into_iter()
-    .find_map(|(style, prefix)| {
+    NOTO_CJK.into_iter().find_map(|(prefix, display, style)| {
         let region = key.strip_prefix(prefix)?;
         let region = REGIONS
             .into_iter()
             .find(|r| r.eq_ignore_ascii_case(region))?;
-        Some((style, region))
+        Some((display, style, region))
     })
 }
 
-/// The alias step's families `added` with a CJK run's own Noto CJK face of
-/// `region` put just before the first Noto CJK family they name when that
-/// one is another region's, in its style: Fontconfig's alias lists name
-/// the regions in one order for every language, or only one, so Japanese
-/// Han would otherwise take Korean forms; families before it, such as a
-/// Latin face for the run's digits or a CJK face the user prefers, keep
-/// their place. O(a × l) for a families of l bytes.
-fn lead_with_region(mut added: Vec<String>, region: &str) -> Vec<String> {
-    let first = added
-        .iter()
-        .enumerate()
-        .find_map(|(at, family)| Some((at, noto_cjk(family)?)));
-    if let Some((at, (style, other))) = first {
-        if other != region {
-            added.insert(at, format!("{style} {region}"));
+/// The alias step's families `added` with a CJK run's own `region` put,
+/// in every name form of a style the aliases name, at the first Noto CJK
+/// family of that style: before it when it is another region's, after it
+/// when it is the run's own. So the run's region in any of a style's
+/// forms comes before another region's family of the style, and a form
+/// missing from the system leaves another to reach the run's region:
+/// Fontconfig's alias lists name the regions in one order for every
+/// language, or only one, so Japanese Han would otherwise take Korean
+/// forms. Families before them, such as a Latin face for the run's
+/// digits or a CJK face the user prefers, keep their place. O(a × l) for
+/// a families of l bytes.
+fn lead_with_region(added: Vec<String>, region: &str) -> Vec<String> {
+    // The name forms of each style the aliases name, in their order.
+    let mut styles: Vec<(&str, Vec<&str>)> = Vec::with_capacity(3);
+    for (form, style, _) in added.iter().filter_map(|family| noto_cjk(family)) {
+        match styles.iter_mut().find(|(named, _)| *named == style) {
+            Some((_, forms)) if !forms.contains(&form) => forms.push(form),
+            Some(_) => {}
+            None => styles.push((style, vec![form])),
         }
     }
-    added
+    let mut done: Vec<&str> = Vec::with_capacity(styles.len());
+    let mut out = Vec::with_capacity(added.len() + NOTO_CJK.len());
+    for family in added {
+        let first = noto_cjk(&family).filter(|(_, style, _)| !done.contains(style));
+        let Some((form, style, other)) = first else {
+            out.push(family);
+            continue;
+        };
+        done.push(style);
+        let forms = styles
+            .iter()
+            .find(|(named, _)| *named == style)
+            .map_or(&[][..], |(_, forms)| forms.as_slice());
+        let ours = forms
+            .iter()
+            .filter(|&&named| other != region || named != form)
+            .map(|named| format!("{named} {region}"));
+        if other == region {
+            out.push(family);
+            out.extend(ours);
+        } else {
+            out.extend(ours);
+            out.push(family);
+        }
+    }
+    out
 }
 
 impl FontCollection {
@@ -575,14 +680,22 @@ impl FontCollection {
 
     /// The face for `cluster`, a grapheme cluster of a run of `script` in
     /// `language` (a BCP 47 tag, empty when unknown), shown with emoji
-    /// presentation when `emoji`: the first face that covers it from
-    /// `query`'s families, then the families the pattern rules add, with a
-    /// CJK run's own region put before another region's Noto CJK family,
-    /// then the Linux default for the run (the CJK face of its language,
-    /// else of the caller's interface language, else of the locale's, the
-    /// `emoji` alias and Noto Color Emoji, or the `sans-serif` alias), then
-    /// any face; `None` when no face covers it. The face is loaded, and one
-    /// that fails to load is passed over. O(r + f × n) for the rules' cost
+    /// presentation when `emoji`. The first face that covers it, from:
+    /// `query`'s families; then the families the pattern rules add, where
+    /// a Han, Kana, Hangul, or Bopomofo run not shown as emoji, whose row
+    /// its script or a language chose, has its row's region put, in every
+    /// name form of a style the aliases name, at the first Noto CJK family
+    /// of that style, before it when it is another region's and after it
+    /// when it is the run's own; then the Linux default: for emoji the
+    /// `emoji` alias's families and Noto Color Emoji, for a CJK run Noto
+    /// Sans CJK of its row (Kana Japanese, Hangul Korean, Bopomofo
+    /// Traditional Chinese, Han by `language`, else the caller's interface
+    /// language, else the locale's, else Simplified Chinese), and otherwise
+    /// the `sans-serif` alias's families; then any face, the best ranked
+    /// covering face's family narrowed by style among its covering faces.
+    /// Within each step the faces rank as the module describes. `None` when
+    /// no face covers it. The face is loaded, and one that fails to load
+    /// is passed over. O(r + f × n) for the rules' cost
     /// r, f faces in the families tried, and n characters, and O(F × n)
     /// over all F faces when the last step runs, again for each face that
     /// fails to load.
@@ -627,23 +740,27 @@ impl FontCollection {
             .filter(|family| !given.contains(&family_key(family)))
             .cloned()
             .collect();
-        let region = if emoji {
+        let row = if emoji {
             None
         } else {
-            cjk_region(script, languages)
+            cjk_row(script, languages)
         };
         let defaults = if emoji {
             let mut families = self.edited(&["emoji".to_owned()], query).family;
             families.push("Noto Color Emoji".to_owned());
             families
-        } else if let Some(region) = region {
-            vec![format!("Noto Sans CJK {region}")]
+        } else if let Some(row) = row {
+            vec![format!("Noto Sans CJK {}", row.region)]
         } else {
             self.edited(&["sans-serif".to_owned()], query).family
         };
-        let added = match region {
-            Some(region) => lead_with_region(added, region),
-            None => added,
+        // Only a row the script or a language chose reorders the aliases;
+        // Simplified Chinese for an untagged Han run waits for the
+        // defaults step, so the aliases' own order, as Fontconfig keeps
+        // it, comes first.
+        let added = match row {
+            Some(row) if row.chosen => lead_with_region(added, row.region),
+            _ => added,
         };
         for families in [&query.families, &added, &defaults] {
             let best = families
@@ -716,5 +833,159 @@ mod tests {
         ] {
             assert_eq!(tags(script), None, "{script:?}");
         }
+    }
+
+    #[test]
+    fn maps_language_tags_to_rows() {
+        for (tag, region) in [
+            ("ja", Some("JP")),
+            ("ja-JP", Some("JP")),
+            ("ko_KR", Some("KR")),
+            ("zh", Some("SC")),
+            ("zh-CN", Some("SC")),
+            ("zh-SG", Some("SC")),
+            ("zh-TW", Some("TC")),
+            ("zh-HK", Some("HK")),
+            ("zh-MO", Some("HK")),
+            ("zh-Hant", Some("TC")),
+            ("ZH-HANT-HK", Some("HK")),
+            // The script subtag decides before the region.
+            ("zh-Hans-HK", Some("SC")),
+            ("zh-Hans-TW", Some("SC")),
+            ("zh-Hant-CN", Some("TC")),
+            // Cantonese without a script subtag is Hong Kong's.
+            ("yue", Some("HK")),
+            ("yue-CN", Some("HK")),
+            ("yue-Hant", Some("HK")),
+            ("yue-Hans", Some("SC")),
+            ("zh-yue", Some("HK")),
+            ("zh-yue-Hans", Some("SC")),
+            // Mandarin and Literary Chinese follow the `zh` rules.
+            ("cmn", Some("SC")),
+            ("cmn-TW", Some("TC")),
+            ("cmn-Hant-HK", Some("HK")),
+            ("lzh", Some("SC")),
+            ("zh-lzh-Hant", Some("TC")),
+            ("zh-419", Some("SC")),
+            // Private use is not a region.
+            ("zh-x-hk", Some("SC")),
+            // As documented: `Hant` Cantonese without a region, and
+            // Cantonese with another script subtag, take HK.
+            ("yue-Latn", Some("HK")),
+            ("yue-Hant-TW", Some("TC")),
+            // Other Chinese languages, alone or as extended languages.
+            ("nan-TW", Some("TC")),
+            ("zh-nan-TW", Some("TC")),
+            ("hak-TW", Some("TC")),
+            ("wuu", Some("SC")),
+            // A POSIX locale name, its codeset and modifier cut off.
+            ("zh_TW.UTF-8", Some("TC")),
+            ("zh_HK@stroke", Some("HK")),
+            ("ja_JP.eucJP", Some("JP")),
+            ("en", None),
+            ("", None),
+        ] {
+            assert_eq!(language_region(tag), region, "{tag}");
+        }
+    }
+
+    #[test]
+    fn chooses_rows_by_script_then_language() {
+        let row = |script, languages| cjk_row(script, languages);
+        let chosen = |region| {
+            Some(Row {
+                region,
+                chosen: true,
+            })
+        };
+        assert_eq!(row(Script::Katakana, ["zh-CN", "", ""]), chosen("JP"));
+        assert_eq!(row(Script::Hangul, ["ja", "", ""]), chosen("KR"));
+        assert_eq!(row(Script::Bopomofo, ["", "", ""]), chosen("TC"));
+        // A run tagged `en` falls through to the interface language, then
+        // the locale.
+        assert_eq!(row(Script::Han, ["en", "ja", "ko"]), chosen("JP"));
+        assert_eq!(row(Script::Han, ["en", "", "zh-HK"]), chosen("HK"));
+        // No language: Simplified Chinese, not chosen.
+        assert_eq!(
+            row(Script::Han, ["en", "", "en-US"]),
+            Some(Row {
+                region: "SC",
+                chosen: false
+            })
+        );
+        assert_eq!(row(Script::Latin, ["ja", "", ""]), None);
+    }
+
+    #[test]
+    fn puts_the_run_s_region_first_in_each_style() {
+        let lead = |families: &[&str], region| {
+            let families = families.iter().map(|f| f.to_string()).collect();
+            lead_with_region(families, region)
+        };
+        // Before each style's first Noto CJK family, when another region's.
+        assert_eq!(
+            lead(
+                &[
+                    "Comic Mono",
+                    "Noto Serif CJK KR",
+                    "Noto Sans CJK KR",
+                    "Noto Sans CJK SC"
+                ],
+                "JP"
+            ),
+            [
+                "Comic Mono",
+                "Noto Serif CJK JP",
+                "Noto Serif CJK KR",
+                "Noto Sans CJK JP",
+                "Noto Sans CJK KR",
+                "Noto Sans CJK SC",
+            ]
+        );
+        // A style whose first family is the run's region keeps it first.
+        assert_eq!(
+            lead(&["Noto Sans CJK JP", "Noto Sans CJK KR"], "JP"),
+            ["Noto Sans CJK JP", "Noto Sans CJK KR"]
+        );
+        // The pan-CJK families and the Google Fonts subsets of a style are
+        // one style: the run's region in each form comes before another
+        // region's family of the style, whichever form comes first.
+        assert_eq!(
+            lead(&["Noto Sans KR", "Noto Sans CJK KR"], "JP"),
+            [
+                "Noto Sans JP",
+                "Noto Sans CJK JP",
+                "Noto Sans KR",
+                "Noto Sans CJK KR"
+            ]
+        );
+        assert_eq!(
+            lead(&["Noto Sans CJK JP", "Noto Sans KR"], "JP"),
+            ["Noto Sans CJK JP", "Noto Sans JP", "Noto Sans KR"]
+        );
+        // The subsets match in any case and spacing; other families are
+        // not Noto CJK.
+        assert_eq!(
+            lead(
+                &[
+                    "noto sans KR",
+                    "NotoSerifTC",
+                    "Noto Sans Mono CJK HK",
+                    "Noto Sans"
+                ],
+                "SC"
+            ),
+            [
+                "Noto Sans SC",
+                "noto sans KR",
+                "Noto Serif SC",
+                "NotoSerifTC",
+                "Noto Sans Mono CJK SC",
+                "Noto Sans Mono CJK HK",
+                "Noto Sans",
+            ]
+        );
+        assert_eq!(noto_cjk("Noto Sans Symbols"), None);
+        assert_eq!(noto_cjk("Noto Sans CJK"), None);
     }
 }
