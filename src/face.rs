@@ -19,9 +19,10 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use super::container::{self, Format};
+use super::fit::{self, Globals, Mode, blues::Blues};
 use super::flatten::{self, Polygons};
 use super::outline::{
     Command, Hints, IDENTITY, Info, Kind, Pen, Setting, Transform, cff, glyf, variation,
@@ -422,6 +423,8 @@ struct Instance {
     /// Region scalars of `GDEF`'s store, for the layout tables' deltas,
     /// on the first shaping run.
     layout: OnceLock<Vec<f32>>,
+    /// Grid fitting's per-face metrics, on the first fitted glyph.
+    fit: OnceLock<Globals>,
 }
 
 /// What an outline load reuses.
@@ -431,12 +434,23 @@ pub struct Scratch {
     hints: Hints,
     commands: Vec<Command>,
     polygons: Polygons,
+    fit: fit::Scratch,
+    /// The fitting metrics of the instance and size, in bits of device
+    /// pixels per em, last fitted with it.
+    scaled: Option<(Weak<Instance>, u32, fit::Scaled)>,
 }
 
 impl Scratch {
-    /// The stem hints of the last CFF outline loaded with it.
+    /// The stem hints of the last CFF outline loaded with it, at their
+    /// fitted positions after a fitted load.
     pub fn hints(&self) -> &Hints {
         &self.hints
+    }
+
+    /// The stems the last fitted load placed, each its lower and upper
+    /// edge in font units.
+    pub fn fitted_stems(&self) -> &[[f32; 2]] {
+        self.fit.stems()
     }
 }
 
@@ -504,6 +518,7 @@ impl FaceInstance {
             mvar,
             cff2,
             layout: OnceLock::new(),
+            fit: OnceLock::new(),
         }))
     }
 
@@ -680,6 +695,99 @@ impl FaceInstance {
                 overlap_flag: false,
             }),
         }
+    }
+
+    /// Grid fitting's metrics of the instance, measured on the first call.
+    /// O(n + g + the reference glyphs' loads) once ([`Globals::new`]).
+    pub fn fit_globals(&self) -> &Globals {
+        self.0.fit.get_or_init(|| {
+            let face = &self.0.face;
+            let limit = self.limit();
+            let blues = match &face.outlines {
+                Outlines::Cff(cff) | Outlines::Cff2(cff) => {
+                    let table = face
+                        .bytes(&face.tables.cff)
+                        .expect("a CFF face has its table");
+                    (0..cff.fonts.len())
+                        .map(|font| {
+                            cff.hint_values(table, font, &self.0.cff2)
+                                .map(|values| Blues::new(&values, limit))
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            let mut scratch = Scratch::default();
+            Globals::new(
+                face.head.units_per_em,
+                face.glyph_count,
+                |visit| {
+                    if let Some(table) = face.bytes(&face.tables.cmap) {
+                        cmap::each(table, &face.cmap, visit);
+                    }
+                },
+                &|c| face.glyph(c),
+                &mut |glyph, commands| {
+                    self.outline(glyph, IDENTITY, &mut scratch, commands)
+                        .is_ok()
+                },
+                blues,
+            )
+        })
+    }
+
+    /// Draws `glyph` in font units into `out` as [`FaceInstance::outline`]
+    /// does, grid-fitted under `mode` for `size` device pixels per em:
+    /// only y coordinates move, each by at most a pixel at that size. O(p
+    /// log p) for p points beyond the load, plus O(n + g) on the
+    /// instance's first fitted glyph ([`FaceInstance::fit_globals`]).
+    pub fn fitted_outline(
+        &self,
+        glyph: u16,
+        size: f32,
+        mode: Mode,
+        scratch: &mut Scratch,
+        out: &mut Vec<Command>,
+    ) -> Result<Info> {
+        let start = out.len();
+        let info = self.outline(glyph, IDENTITY, scratch, out)?;
+        if mode == Mode::None {
+            return Ok(info);
+        }
+        let face = &self.0.face;
+        let globals = self.fit_globals();
+        let key = size.to_bits();
+        let cached = scratch.scaled.as_ref().is_some_and(|(instance, size, _)| {
+            std::ptr::eq(instance.as_ptr(), Arc::as_ptr(&self.0)) && *size == key
+        });
+        if !cached {
+            let scale = size / f32::from(face.head.units_per_em);
+            scratch.scaled = Some((Arc::downgrade(&self.0), key, globals.scaled(scale)));
+        }
+        let (_, _, scaled) = scratch.scaled.as_ref().expect("set above");
+        let hints = match &face.outlines {
+            Outlines::Cff(cff) | Outlines::Cff2(cff) => {
+                let table = face
+                    .bytes(&face.tables.cff)
+                    .expect("a CFF face has its table");
+                let font = cff.font(table, glyph).unwrap_or(0);
+                Some((&mut scratch.hints, font))
+            }
+            _ => None,
+        };
+        fit::fit(
+            &mut out[start..],
+            fit::Glyph {
+                id: glyph,
+                kind: info.kind,
+                hints,
+            },
+            globals,
+            scaled,
+            &mut scratch.fit,
+        );
+        Ok(info)
     }
 
     /// The extents of `glyph` in font units, as HarfBuzz gives them: for a

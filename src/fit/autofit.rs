@@ -1,0 +1,928 @@
+//! Outline analysis and vertical fitting of one glyph, after the published
+//! FreeType auto-hinter design ("Feature Detection", "Blue Zones", "Edge
+//! and Segment Alignment", and "Strong versus Weak Interpolation" at
+//! <https://freetype.org/autohinting/>; Turner and Lemberg, TUGboat 24:3).
+//!
+//! 1. **Segments:** maximal runs of successive points whose steps run
+//!    horizontally within arctan(1/12), about 4.7°, one way, at their
+//!    outermost on-curve point on the side away from the ink. A segment is
+//!    round when both its end points are control points. Beyond the
+//!    published design, two more kinds of round segment let hand-drawn
+//!    and pointed shapes align. A curve whose y extremum lies inside it,
+//!    more than 1/64 unit past both its ends, extends a run of its
+//!    direction that holds one of its points when the extremum lies past
+//!    the run, and otherwise, unless a run holds one of its control
+//!    points, is a segment of its own at the extremum; one lying less than
+//!    1/16 pixel past its farther end counts only at the glyph's top or
+//!    bottom or within reach of a blue zone. An on-curve point at the
+//!    glyph's top or bottom where the contour turns back, a pointed tip,
+//!    is a segment too, placed only when a blue zone aligns it. A
+//!    segment's direction says on which side the ink lies, from the
+//!    outline's orientation, so TrueType's clockwise and PostScript's
+//!    anticlockwise outer contours read alike.
+//! 2. **Links:** each segment's best opposite segment across ink, by
+//!    distance plus 3000 ÷ the horizontal overlap (font units at 2048 per
+//!    em, scaled), overlaps of at least 8 units only, among its 32 nearest
+//!    segments; one within 1/16 pixel, level across a counter fitting
+//!    closed, is none. Two segments each other's best form a stem; a
+//!    segment whose best is in a stem with another is a serif of that
+//!    other.
+//! 3. **Edges:** segments of one direction within a quarter pixel, or a
+//!    quarter of the standard stem height, of the first of them, at the
+//!    outermost; an edge is round when all its segments are, and takes the
+//!    links of its longest linked segment.
+//! 4. **Blue edges:** an edge whose ink lies below may align to a top
+//!    zone, one whose ink lies above to a bottom zone: a flat edge from
+//!    1/40 em short of the reference to the overshoot, or 1/40 em past the
+//!    reference when that is farther; a round one from the reference, or
+//!    1/40 em short of it when the zone has no separate overshoot, to 1/40
+//!    em past the overshoot. A round edge nearer the overshoot takes the
+//!    overshoot's fitted position.
+//! 5. **Fitting**, in pixels: an edge already on a whole pixel stays, and
+//!    blue edges go to their zones; then stems with one edge placed, the
+//!    other at the stem's width from it (the standard height when within a
+//!    quarter of it and half a pixel, rounded, at least a pixel), a blue
+//!    edge giving up its zone when no such width keeps the other within a
+//!    pixel; then free stems, their lower edge on the grid; then serifs at
+//!    their rounded distance from their stem's edge; then single edges at
+//!    their proportion between the placed edges below and above, rounded
+//!    and kept between them. Every edge lands on a whole pixel within a
+//!    pixel of where it was.
+//! 6. **Points:** a segment's points move with its edge; strong points
+//!    (corners, inflections) take their proportion between the nearest
+//!    edges below and above, each edge's fitted position taken no lower
+//!    than the ones below it so they keep their order; weak points
+//!    (control points and smooth on-curve points) take theirs between the
+//!    nearest moved points of their contour before and after, or move
+//!    with the nearer one. Every point moves by a mix of edge movements,
+//!    so at most a pixel.
+
+use super::globals::ScaledStyle;
+use super::points::{DEPTH, Points, curve_extrema, next, previous};
+use super::{on_grid, place_from, place_stem, round, stem_width, within_a_pixel};
+
+const NONE: u32 = u32::MAX;
+/// The most opposite segments a link search examines.
+const LINK_CANDIDATES: usize = 32;
+/// A step runs horizontally when its rise is at most 1/12 of its run.
+const FLAT_SLOPE: f32 = 12.0;
+/// How far, in font units, a curve's extremum must lie past a run for the
+/// run to take the curve in, past the rounding of an extremum at the
+/// curve's end.
+const BEYOND: f32 = 0.05;
+/// Opposite segments nearer than this in pixels lie level, as across a
+/// counter fitting closed, and form no stem.
+const LEVEL_PIXELS: f32 = 1.0 / 16.0;
+/// The same in font units when measuring a face's standard stems.
+const LEVEL_UNITS: f32 = 1.0 / 64.0;
+
+/// A run of points along the x axis.
+#[derive(Clone, Copy, Debug)]
+pub struct Segment {
+    contour: u32,
+    first: u32,
+    last: u32,
+    /// Its y in font units.
+    pub pos: f32,
+    min: f32,
+    max: f32,
+    /// 1 when the ink lies below it, the top of a feature; −1 above.
+    pub dir: i8,
+    pub round: bool,
+    /// A pointed tip, which aligns only to a blue zone.
+    tip: bool,
+    best: u32,
+    link: u32,
+    serif: u32,
+    edge: u32,
+}
+
+impl Segment {
+    fn length(&self) -> f32 {
+        self.max - self.min
+    }
+}
+
+/// Segments of one direction at one position.
+#[derive(Clone, Copy, Debug)]
+struct Edge {
+    pos: f32,
+    dir: i8,
+    round: bool,
+    /// Of tips alone, unplaced unless a blue zone aligns it.
+    tip: bool,
+    link: u32,
+    serif: u32,
+    /// The fitted pixel of an aligning blue zone.
+    blue: Option<f32>,
+    fitted: f32,
+    done: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Scratch {
+    segments: Vec<Segment>,
+    order: Vec<u32>,
+    edges: Vec<Edge>,
+    sorted: Vec<u32>,
+    original: Vec<f32>,
+    touched: Vec<bool>,
+    member: Vec<u32>,
+    longest: Vec<(f32, f32)>,
+    below: Vec<u32>,
+    placed: Vec<(usize, usize)>,
+    map: Vec<(f32, f32)>,
+}
+
+/// The constants of the link search for `units_per_em`: the least
+/// overlap and the overlap penalty's numerator.
+fn link_constants(units_per_em: f32) -> (f32, f32) {
+    let unit = units_per_em / 2048.0;
+    (8.0 * unit, 3000.0 * unit * unit)
+}
+
+/// Finds the segments of `points` and links them into `scratch`: curves
+/// whose extremum lies less than `level` font units past their ends count
+/// only at the glyph's top or bottom or where `zoned` holds for the
+/// extremum's y, and opposite segments within `level` are not linked.
+/// O(p + s log s) for p points and s segments.
+fn analyse(
+    points: &Points,
+    units_per_em: f32,
+    level: f32,
+    zoned: &dyn Fn(f32) -> bool,
+    scratch: &mut Scratch,
+) {
+    segments(
+        points,
+        level,
+        zoned,
+        &mut scratch.segments,
+        &mut scratch.member,
+    );
+    link(
+        &mut scratch.segments,
+        &mut scratch.order,
+        units_per_em,
+        level,
+    );
+}
+
+/// The heights of the stems `points` draws, in font units, into
+/// `heights`. O(p + s log s).
+pub fn stem_heights(
+    points: &Points,
+    units_per_em: f32,
+    scratch: &mut Scratch,
+    heights: &mut Vec<f32>,
+) {
+    analyse(points, units_per_em, LEVEL_UNITS, &|_| true, scratch);
+    for segment in &scratch.segments {
+        if segment.link != NONE && segment.dir < 0 {
+            heights.push(scratch.segments[segment.link as usize].pos - segment.pos);
+        }
+    }
+}
+
+/// The signed area of `points`' polygon of all its points, positive when
+/// anticlockwise in y-up coordinates. O(p).
+fn area(points: &Points) -> f32 {
+    let mut sum = 0.0;
+    for contour in &points.contours {
+        for i in contour.clone() {
+            let j = next(i, contour);
+            sum += points.x[i] * points.y[j] - points.x[j] * points.y[i];
+        }
+    }
+    sum / 2.0
+}
+
+/// How a step from `a` to `b` runs: 1 rightward or −1 leftward along the
+/// x axis, 2 when it does not move, and 0 otherwise. O(1).
+fn step(points: &Points, a: usize, b: usize) -> i8 {
+    let (dx, dy) = (points.x[b] - points.x[a], points.y[b] - points.y[a]);
+    if dx == 0.0 && dy == 0.0 {
+        2
+    } else if dy.abs() * FLAT_SLOPE <= dx.abs() {
+        if dx > 0.0 { 1 } else { -1 }
+    } else {
+        0
+    }
+}
+
+/// The segments of `points` into `segments`, curves whose extremum lies
+/// less than `shallow` font units past their ends only at the glyph's top
+/// or bottom or where `zoned` holds, `member` a buffer. O(p).
+fn segments(
+    points: &Points,
+    shallow: f32,
+    zoned: &dyn Fn(f32) -> bool,
+    segments: &mut Vec<Segment>,
+    member: &mut Vec<u32>,
+) {
+    segments.clear();
+    // TrueType's outer contours run clockwise, so their tops run right;
+    // PostScript's run the other way.
+    let flip: i8 = if area(points) > 0.0 { -1 } else { 1 };
+    for (index, contour) in points.contours.iter().enumerate() {
+        let n = contour.len();
+        if n < 2 {
+            continue;
+        }
+        let steps = |k: usize| step(points, contour.start + k, next(contour.start + k, contour));
+        // Start at a step that ends any run before it: a turn off the
+        // axis, or a reversal along it, the way before the first step
+        // being the contour's last.
+        let mut way = (0..n).rev().map(steps).find(|&s| s == 1 || s == -1);
+        let start = (0..n).find(|&k| match steps(k) {
+            0 => true,
+            2 => false,
+            this => way.replace(this).is_some_and(|before| before != this),
+        });
+        let Some(start) = start else {
+            continue;
+        };
+        // A run's first and last points, and its way.
+        let mut run: Option<(usize, usize, i8)> = None;
+        let mut close = |run: &mut Option<(usize, usize, i8)>| {
+            if let Some((first, last, way)) = run.take() {
+                segments.push(segment(points, index, contour, first, last, way * flip));
+            }
+        };
+        for m in 0..n {
+            let k = (start + m) % n;
+            let a = contour.start + k;
+            let b = next(a, contour);
+            match (steps(k), &mut run) {
+                (0, _) => close(&mut run),
+                (2, Some((_, last, _))) => *last = b,
+                (2, None) => {}
+                (this, Some((_, last, way))) if *way == this => *last = b,
+                (this, _) => {
+                    close(&mut run);
+                    run = Some((a, b, this));
+                }
+            }
+        }
+        close(&mut run);
+    }
+    // A curve with an extremum inside joins a run of its direction holding
+    // one of its points when the extremum lies beyond the run, which then
+    // lies at it; a run holding one of its control points takes it in
+    // anyway; otherwise the curve is its own segment.
+    member.clear();
+    member.resize(points.len(), NONE);
+    for (index, segment) in segments.iter().enumerate() {
+        let contour = &points.contours[segment.contour as usize];
+        let mut point = segment.first as usize;
+        loop {
+            member[point] = index as u32;
+            if point == segment.last as usize {
+                break;
+            }
+            point = next(point, contour);
+        }
+    }
+    let (low, high) = points.y_bounds().unwrap_or((0.0, 0.0));
+    for (index, contour) in points.contours.iter().enumerate() {
+        curve_extrema(points, contour, |y, way, depth, first, last| {
+            let extreme = y - low <= DEPTH || high - y <= DEPTH;
+            if depth < shallow && !extreme && !zoned(y) {
+                return;
+            }
+            let dir = way as i8 * flip;
+            // The run holding a point of the curve, a control point first.
+            let (mut held, mut by_control) = (NONE, false);
+            let mut point = first;
+            loop {
+                if member[point] != NONE {
+                    if point != first && point != last {
+                        (held, by_control) = (member[point], true);
+                        break;
+                    }
+                    if held == NONE {
+                        held = member[point];
+                    }
+                }
+                if point == last {
+                    break;
+                }
+                point = next(point, contour);
+            }
+            if let Some(run) = segments.get_mut(held as usize) {
+                let beyond = run.pos.is_nan() || f32::from(dir) * (y - run.pos) > BEYOND;
+                if run.dir == dir && beyond {
+                    run.pos = y;
+                    let mut point = first;
+                    loop {
+                        if point != first && point == run.first as usize {
+                            run.first = first as u32;
+                        }
+                        if point != last && point == run.last as usize {
+                            run.last = last as u32;
+                        }
+                        member[point] = held;
+                        run.min = run.min.min(points.x[point]);
+                        run.max = run.max.max(points.x[point]);
+                        if point == last {
+                            break;
+                        }
+                        point = next(point, contour);
+                    }
+                    return;
+                }
+                if by_control {
+                    return;
+                }
+            }
+            let mut extremum = segment(points, index, contour, first, last, dir);
+            extremum.pos = y;
+            extremum.round = true;
+            segments.push(extremum);
+        });
+    }
+    // An on-curve point in no segment at the glyph's top or bottom where the
+    // contour turns back along the y axis, a pointed tip, is a round
+    // segment of its own, with the points that coincide with it.
+    for (index, contour) in points.contours.iter().enumerate() {
+        for point in contour.clone() {
+            let y = points.y[point];
+            let extreme = y - low <= DEPTH || high - y <= DEPTH;
+            if !points.on[point] || member[point] != NONE || !extreme {
+                continue;
+            }
+            let same = |p: usize| points.x[p] == points.x[point] && points.y[p] == points.y[point];
+            let (mut first, mut last) = (point, point);
+            for _ in 1..contour.len() {
+                let before = previous(first, contour);
+                if before == last || !same(before) {
+                    break;
+                }
+                first = before;
+            }
+            for _ in 1..contour.len() {
+                let after = next(last, contour);
+                if after == first || !same(after) {
+                    break;
+                }
+                last = after;
+            }
+            let (before, after) = (previous(first, contour), next(last, contour));
+            if before == last || after == first {
+                continue;
+            }
+            let (rise_before, rise_after) = (points.y[before] - y, points.y[after] - y);
+            let way = (points.x[after] - points.x[before]).signum();
+            if rise_before * rise_after <= 0.0 || way == 0.0 {
+                continue;
+            }
+            let run = |member: &mut Vec<u32>, mark: Option<u32>| {
+                let mut p = first;
+                loop {
+                    if member[p] != NONE && mark.is_none() {
+                        return false;
+                    }
+                    if let Some(mark) = mark {
+                        member[p] = mark;
+                    }
+                    if p == last {
+                        return true;
+                    }
+                    p = next(p, contour);
+                }
+            };
+            if !run(member, None) {
+                continue;
+            }
+            run(member, Some(segments.len() as u32));
+            let mut tip = segment(points, index, contour, first, last, way as i8 * flip);
+            tip.round = true;
+            tip.tip = true;
+            segments.push(tip);
+        }
+    }
+    for segment in segments.iter_mut().filter(|segment| segment.pos.is_nan()) {
+        // Control points alone, with no extremum between them.
+        let contour = &points.contours[segment.contour as usize];
+        let (mut sum, mut count, mut point) = (0.0, 0.0, segment.first as usize);
+        loop {
+            sum += points.y[point];
+            count += 1.0;
+            if point == segment.last as usize {
+                break;
+            }
+            point = next(point, contour);
+        }
+        segment.pos = sum / count;
+    }
+}
+
+/// The segment of `contour`'s points from `first` to `last`, cyclically,
+/// running `dir`, at its outermost on-curve point on the side away from
+/// its ink, or NaN without one. O(its points).
+fn segment(
+    points: &Points,
+    contour_index: usize,
+    contour: &std::ops::Range<usize>,
+    first: usize,
+    last: usize,
+    dir: i8,
+) -> Segment {
+    let (mut min, mut max) = (f32::MAX, f32::MIN);
+    let mut pos = f32::NAN;
+    let mut point = first;
+    loop {
+        min = min.min(points.x[point]);
+        max = max.max(points.x[point]);
+        let y = points.y[point];
+        if points.on[point] && (pos.is_nan() || f32::from(dir) * (y - pos) > 0.0) {
+            pos = y;
+        }
+        if point == last {
+            break;
+        }
+        point = next(point, contour);
+    }
+    Segment {
+        contour: contour_index as u32,
+        first: first as u32,
+        last: last as u32,
+        pos,
+        min,
+        max,
+        dir,
+        round: !points.on[first] && !points.on[last],
+        tip: false,
+        best: NONE,
+        link: NONE,
+        serif: NONE,
+        edge: NONE,
+    }
+}
+
+/// Links each segment to its best opposite one across ink, then forms
+/// stems and serifs. O(s log s), each search examining at most 32
+/// candidates.
+fn link(segments: &mut [Segment], order: &mut Vec<u32>, units_per_em: f32, level: f32) {
+    order.clear();
+    order.extend(0..segments.len() as u32);
+    order.sort_by(|&a, &b| {
+        segments[a as usize]
+            .pos
+            .total_cmp(&segments[b as usize].pos)
+    });
+    let (least, penalty) = link_constants(units_per_em);
+    for at in 0..order.len() {
+        let a = segments[order[at] as usize];
+        // Ink above a segment running −1, so its partner lies above.
+        let up = a.dir < 0;
+        let mut best = (f32::MAX, NONE);
+        let mut examined = 0;
+        let mut k = at;
+        loop {
+            if up {
+                k += 1;
+                if k >= order.len() {
+                    break;
+                }
+            } else {
+                if k == 0 {
+                    break;
+                }
+                k -= 1;
+            }
+            let b = &segments[order[k] as usize];
+            let distance = (b.pos - a.pos).abs();
+            if distance >= best.0 || examined == LINK_CANDIDATES {
+                break;
+            }
+            examined += 1;
+            // Ink lies between a segment and its partner, so they differ
+            // in position: a segment level with an opposite one meets it
+            // across a closed counter.
+            if b.dir == a.dir || distance < level {
+                continue;
+            }
+            let overlap = a.max.min(b.max) - a.min.max(b.min);
+            if overlap >= least.max(f32::MIN_POSITIVE) {
+                let score = distance + penalty / overlap;
+                if score < best.0 {
+                    best = (score, order[k]);
+                }
+            }
+        }
+        segments[order[at] as usize].best = best.1;
+    }
+    for a in 0..segments.len() {
+        let best = segments[a].best;
+        if best != NONE && segments[best as usize].best == a as u32 {
+            segments[a].link = best;
+        }
+    }
+    for a in 0..segments.len() {
+        let best = segments[a].best;
+        if segments[a].link == NONE && best != NONE {
+            segments[a].serif = segments[best as usize].link;
+        }
+    }
+}
+
+/// Groups the segments into edges, sorted by position in `sorted`.
+/// O(s log s).
+fn edges(scratch: &mut Scratch, threshold: f32) {
+    let Scratch {
+        segments,
+        order,
+        edges,
+        sorted,
+        longest,
+        ..
+    } = scratch;
+    edges.clear();
+    order.clear();
+    order.extend(0..segments.len() as u32);
+    order.sort_by(|&a, &b| {
+        let (a, b) = (&segments[a as usize], &segments[b as usize]);
+        a.dir.cmp(&b.dir).then(a.pos.total_cmp(&b.pos))
+    });
+    let mut start_pos = f32::NAN;
+    for &index in order.iter() {
+        let segment = segments[index as usize];
+        let joins = edges.last().is_some_and(|edge: &Edge| {
+            edge.dir == segment.dir && segment.pos - start_pos <= threshold
+        });
+        if !joins {
+            start_pos = segment.pos;
+            edges.push(Edge {
+                pos: segment.pos,
+                dir: segment.dir,
+                round: true,
+                tip: true,
+                link: NONE,
+                serif: NONE,
+                blue: None,
+                fitted: 0.0,
+                done: false,
+            });
+        }
+        let edge = edges.last_mut().expect("pushed");
+        edge.round &= segment.round;
+        edge.tip &= segment.tip;
+        // At its outermost segment, away from the ink.
+        if f32::from(segment.dir) * (segment.pos - edge.pos) > 0.0 {
+            edge.pos = segment.pos;
+        }
+        segments[index as usize].edge = edges.len() as u32 - 1;
+    }
+    // Each edge takes the links of its longest linked segment.
+    longest.clear();
+    longest.resize(edges.len(), (0.0, 0.0));
+    for segment in segments.iter() {
+        let edge = segment.edge as usize;
+        if segment.link != NONE && segment.length() >= longest[edge].0 {
+            longest[edge].0 = segment.length();
+            edges[edge].link = segments[segment.link as usize].edge;
+        }
+        if segment.serif != NONE && segment.length() >= longest[edge].1 {
+            longest[edge].1 = segment.length();
+            edges[edge].serif = segments[segment.serif as usize].edge;
+        }
+    }
+    for edge in edges.iter_mut() {
+        if edge.link != NONE {
+            edge.serif = NONE;
+        }
+    }
+    sorted.clear();
+    sorted.extend(0..edges.len() as u32);
+    sorted.sort_by(|&a, &b| edges[a as usize].pos.total_cmp(&edges[b as usize].pos));
+}
+
+/// The fitted pixel of the zone of `style` that aligns `edge`, if any.
+/// O(z).
+fn blue(edge: &Edge, style: &ScaledStyle, reach: f32) -> Option<f32> {
+    let mut best: Option<(f32, f32)> = None;
+    for zone in &style.zones {
+        if zone.top != (edge.dir > 0) {
+            continue;
+        }
+        // Along the zone's outward direction: up for a top zone.
+        let sign = if zone.top { 1.0 } else { -1.0 };
+        let pos = sign * edge.pos;
+        let (reference, overshoot) = (sign * zone.reference, sign * zone.overshoot);
+        let holds = if edge.round {
+            // A zone measured from round extrema alone holds round edges
+            // on both sides of it.
+            let below = if overshoot == reference { reach } else { 0.0 };
+            reference - below <= pos && pos <= overshoot + reach
+        } else {
+            reference - reach <= pos && pos <= overshoot.max(reference + reach)
+        };
+        if !holds {
+            continue;
+        }
+        let distance = (pos - reference).abs();
+        if best.is_none_or(|(d, _)| distance < d) {
+            let target = if edge.round && pos - reference > overshoot - pos {
+                zone.fitted_overshoot
+            } else {
+                zone.fitted_reference
+            };
+            best = Some((distance, target));
+        }
+    }
+    best.map(|(_, target)| target)
+}
+
+/// Fits `points`, a glyph in font units of a face of `units_per_em`, at
+/// `scale` pixels per font unit against `style`'s zones and standard stem
+/// height, pushing the stems it places onto `stems`. O(p log p).
+pub fn fit(
+    points: &mut Points,
+    units_per_em: f32,
+    style: &ScaledStyle,
+    scale: f32,
+    scratch: &mut Scratch,
+    stems: &mut Vec<[f32; 2]>,
+) {
+    let reach = units_per_em / 40.0;
+    let zoned = |y: f32| {
+        style.zones.iter().any(|zone| {
+            let low = zone.reference.min(zone.overshoot) - reach;
+            let high = zone.reference.max(zone.overshoot) + reach;
+            (low..=high).contains(&y)
+        })
+    };
+    analyse(points, units_per_em, LEVEL_PIXELS / scale, &zoned, scratch);
+    let standard = style.standard;
+    let threshold = (0.25 / scale).min(standard.map_or(f32::MAX, |s| s / scale / 4.0));
+    edges(scratch, threshold);
+    for edge in &mut scratch.edges {
+        edge.blue = blue(edge, style, reach);
+        edge.tip &= edge.blue.is_none();
+        edge.fitted = edge.pos * scale;
+    }
+    fit_edges(scratch, standard, scale, stems);
+    align(points, scratch, scale);
+}
+
+/// Places every edge in pixels, in the order of the module's step 5.
+/// O(e).
+fn fit_edges(scratch: &mut Scratch, standard: Option<f32>, scale: f32, stems: &mut Vec<[f32; 2]>) {
+    let Scratch {
+        edges,
+        sorted,
+        below,
+        placed,
+        ..
+    } = scratch;
+    for edge in edges.iter_mut().filter(|edge| !edge.tip) {
+        let original = edge.pos * scale;
+        if on_grid(original) {
+            // Already on the grid, as a fitted outline's edges are.
+            edge.fitted = round(original);
+            edge.done = true;
+        } else if let Some(target) = edge.blue {
+            edge.fitted = within_a_pixel(target, original);
+            edge.done = true;
+        }
+    }
+    let width = |a: &Edge, b: &Edge| stem_width((a.pos - b.pos).abs() * scale, standard);
+    // The stems placed, as their lower and upper edges.
+    placed.clear();
+    // Stems with one edge placed.
+    for &index in sorted.iter() {
+        let e = edges[index as usize];
+        let other = e.link as usize;
+        if !e.done || e.link == NONE || edges[other].done {
+            continue;
+        }
+        let o = edges[other];
+        let up = o.pos > e.pos;
+        let (low, high) = if up {
+            (index as usize, other)
+        } else {
+            (other, index as usize)
+        };
+        match place_from(e.fitted, o.pos * scale, width(&e, &o), up) {
+            Some(fitted) => edges[other].fitted = fitted,
+            // A blue edge that moved toward its stem's other edge by more
+            // than the stem's width gives up its zone.
+            None if e.blue.is_some() => {
+                let (a, b) = (edges[low].pos * scale, edges[high].pos * scale);
+                (edges[low].fitted, edges[high].fitted) = place_stem(a, b, width(&e, &o));
+            }
+            None => continue,
+        }
+        edges[other].done = true;
+        placed.push((low, high));
+    }
+    // Free stems.
+    for &index in sorted.iter() {
+        let e = edges[index as usize];
+        let other = e.link as usize;
+        if e.done || e.link == NONE || edges[other].done {
+            continue;
+        }
+        let o = edges[other];
+        let (low, high) = if e.pos <= o.pos { (e, o) } else { (o, e) };
+        let (fitted_low, fitted_high) =
+            place_stem(low.pos * scale, high.pos * scale, width(&e, &o));
+        let (low_index, high_index) = if e.pos <= o.pos {
+            (index as usize, other)
+        } else {
+            (other, index as usize)
+        };
+        edges[low_index].fitted = fitted_low;
+        edges[high_index].fitted = fitted_high;
+        edges[low_index].done = true;
+        edges[high_index].done = true;
+        placed.push((low_index, high_index));
+    }
+    // Serifs, then single edges.
+    for &index in sorted.iter() {
+        let e = edges[index as usize];
+        if e.done || e.serif == NONE || !edges[e.serif as usize].done {
+            continue;
+        }
+        let master = edges[e.serif as usize];
+        let original = e.pos * scale;
+        let fitted = master.fitted + round(original - master.pos * scale);
+        edges[index as usize].fitted = if (fitted - original).abs() <= 1.0 {
+            fitted
+        } else {
+            round(original)
+        };
+        edges[index as usize].done = true;
+    }
+    // A single edge takes its proportion between the placed edges below
+    // and above it, rounded, within a pixel of where it was and between
+    // them.
+    below.clear();
+    below.resize(sorted.len(), NONE);
+    let mut last = NONE;
+    for (at, &index) in sorted.iter().enumerate() {
+        below[at] = last;
+        if edges[index as usize].done {
+            last = index;
+        }
+    }
+    let mut above = NONE;
+    for (at, &index) in sorted.iter().enumerate().rev() {
+        let index = index as usize;
+        if edges[index].done {
+            above = index as u32;
+            continue;
+        }
+        if edges[index].tip {
+            continue;
+        }
+        let original = edges[index].pos * scale;
+        let neighbour = |other: u32| {
+            let edge = edges.get(other as usize)?;
+            Some((edge.pos * scale, edge.fitted))
+        };
+        let (low, high) = (neighbour(below[at]), neighbour(above));
+        let target = match (low, high) {
+            (Some((a, fa)), Some((b, fb))) if b > a => fa + (original - a) * (fb - fa) / (b - a),
+            (Some((a, fa)), _) => original + fa - a,
+            (None, Some((b, fb))) => original + fb - b,
+            (None, None) => original,
+        };
+        let mut fitted = round(target);
+        if (fitted - original).abs() > 1.0 {
+            fitted += if fitted > original { -1.0 } else { 1.0 };
+        }
+        if let Some((_, fa)) = low {
+            fitted = fitted.max(fa);
+        }
+        if let Some((_, fb)) = high {
+            fitted = fitted.min(fb);
+        }
+        edges[index].fitted = fitted;
+    }
+    for edge in edges.iter_mut() {
+        edge.done = true;
+    }
+    for &(low, high) in placed.iter() {
+        stems.push([edges[low].fitted / scale, edges[high].fitted / scale]);
+    }
+}
+
+/// Moves the points with the fitted edges, as the module's step 6 says.
+/// O(p log e).
+fn align(points: &mut Points, scratch: &mut Scratch, scale: f32) {
+    let Scratch {
+        segments,
+        edges,
+        sorted,
+        original,
+        touched,
+        map,
+        ..
+    } = scratch;
+    original.clear();
+    original.extend_from_slice(&points.y);
+    touched.clear();
+    touched.resize(points.len(), false);
+    for segment in segments.iter() {
+        // Each segment moves with its edge, keeping its place in it.
+        let edge = &edges[segment.edge as usize];
+        if edge.tip {
+            continue;
+        }
+        let shift = edge.fitted / scale - edge.pos;
+        let contour = &points.contours[segment.contour as usize];
+        let mut point = segment.first as usize;
+        loop {
+            if !touched[point] {
+                points.y[point] = original[point] + shift;
+                touched[point] = true;
+            }
+            if point == segment.last as usize {
+                break;
+            }
+            point = next(point, contour);
+        }
+    }
+    // Strong points move by a map that keeps their order: each edge's
+    // fitted position no lower than the one's below.
+    map.clear();
+    for &index in sorted.iter() {
+        let edge = &edges[index as usize];
+        if edge.tip {
+            continue;
+        }
+        match map.last() {
+            Some(&(pos, _)) if pos >= edge.pos => {}
+            Some(&(_, fitted)) => map.push((edge.pos, (edge.fitted / scale).max(fitted))),
+            None => map.push((edge.pos, edge.fitted / scale)),
+        }
+    }
+    // Strong points.
+    for contour in &points.contours {
+        for point in contour.clone() {
+            if !touched[point] && !weak(points, original, point, contour) {
+                points.y[point] = super::hinted::map(map, original[point]);
+                touched[point] = true;
+            }
+        }
+    }
+    // Weak points, contour by contour.
+    for contour in &points.contours {
+        let Some(first) = contour.clone().find(|&p| touched[p]) else {
+            continue;
+        };
+        let mut from = first;
+        loop {
+            let mut to = next(from, contour);
+            while !touched[to] {
+                to = next(to, contour);
+            }
+            let mut point = next(from, contour);
+            while point != to {
+                points.y[point] = interpolate(original, &points.y, from, to, point);
+                point = next(point, contour);
+            }
+            if to == first {
+                break;
+            }
+            from = to;
+        }
+    }
+}
+
+/// Whether `point` is weak: a control point, or an on-curve point where
+/// the contour runs on smoothly, by the y coordinates `y`. O(1).
+fn weak(points: &Points, y: &[f32], point: usize, contour: &std::ops::Range<usize>) -> bool {
+    if !points.on[point] {
+        return true;
+    }
+    let (a, b) = (previous(point, contour), next(point, contour));
+    let (ix, iy) = (points.x[point] - points.x[a], y[point] - y[a]);
+    let (ox, oy) = (points.x[b] - points.x[point], y[b] - y[point]);
+    let dot = ix * ox + iy * oy;
+    let cross = ix * oy - iy * ox;
+    dot > 0.0 && cross.abs() * FLAT_SLOPE <= dot
+}
+
+/// The fitted y of `point` between the moved points `a` and `b`: in the
+/// same proportion when its original y lies between theirs, else moved as
+/// the nearer one; `original` holds the y coordinates before fitting and
+/// `fitted` after. O(1).
+fn interpolate(original: &[f32], fitted: &[f32], a: usize, b: usize, point: usize) -> f32 {
+    let y = original[point];
+    let (low, high) = if original[a] <= original[b] {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let (y0, y1) = (original[low], original[high]);
+    if y <= y0 || y1 == y0 {
+        y + fitted[low] - y0
+    } else if y >= y1 {
+        y + fitted[high] - y1
+    } else {
+        fitted[low] + (y - y0) * (fitted[high] - fitted[low]) / (y1 - y0)
+    }
+}

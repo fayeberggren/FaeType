@@ -1,0 +1,147 @@
+//! A CFF Private DICT's alignment zones, validated, and how they place
+//! stem edges at a size (Adobe Type 1 Font Format, sections 5.3–5.8, to
+//! which TN 5176's Private DICT operators refer).
+//!
+//! | Field | Validation |
+//! |---|---|
+//! | `BlueValues` | At most 7 pairs; the first a bottom zone (the baseline), the rest top zones |
+//! | `OtherBlues` | At most 5 pairs, bottom zones |
+//! | Pairs | An odd last value, a pair whose first value exceeds its second, a non-finite value, or a zone overlapping an earlier one is dropped; values clamped to ±16 em |
+//! | `BlueScale` | Default 0.039625; a value that is not positive and finite takes the default; at most 1 ÷ the tallest zone, so overshoots are suppressed only while every zone is under a pixel |
+//! | `BlueShift` | Default 7; at least 0 |
+//! | `BlueFuzz` | Default 1; at least 0, and at most (g − 1) ÷ 2 for the smallest gap g between zones, which must lie 2 × `BlueFuzz` + 1 apart |
+
+use super::super::tables::cff::{HintValues, MAX_BLUE_VALUES, MAX_OTHER_BLUES};
+use super::round;
+
+pub const DEFAULT_BLUE_SCALE: f32 = 0.039625;
+pub const DEFAULT_BLUE_SHIFT: f32 = 7.0;
+pub const DEFAULT_BLUE_FUZZ: f32 = 1.0;
+
+/// An alignment zone in font units: `low` to `high`, a top zone's flat
+/// position its low end and a bottom zone's its high end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zone {
+    pub top: bool,
+    pub low: f32,
+    pub high: f32,
+}
+
+impl Zone {
+    /// The flat position: where features without overshoot lie.
+    pub fn flat(&self) -> f32 {
+        if self.top { self.low } else { self.high }
+    }
+}
+
+/// A Private DICT's validated alignment zones, sorted by position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blues {
+    pub zones: Vec<Zone>,
+    pub scale: f32,
+    pub shift: f32,
+    pub fuzz: f32,
+}
+
+impl Default for Blues {
+    fn default() -> Blues {
+        Blues {
+            zones: Vec::new(),
+            scale: DEFAULT_BLUE_SCALE,
+            shift: DEFAULT_BLUE_SHIFT,
+            fuzz: DEFAULT_BLUE_FUZZ,
+        }
+    }
+}
+
+impl Blues {
+    /// `values` validated by the rules above, coordinates clamped to
+    /// ±`limit` font units. O(z log z) for z ≤ 12 zones.
+    pub fn new(values: &HintValues, limit: f32) -> Blues {
+        let mut zones = Vec::new();
+        let pairs = |values: &[f32], max: usize| {
+            values[..values.len().min(max)]
+                .chunks_exact(2)
+                .map(|pair| (pair[0], pair[1]))
+                .collect::<Vec<_>>()
+        };
+        let blue_values = pairs(&values.blue_values, MAX_BLUE_VALUES);
+        let other_blues = pairs(&values.other_blues, MAX_OTHER_BLUES);
+        let all = blue_values
+            .iter()
+            .enumerate()
+            .map(|(index, &pair)| (index > 0, pair))
+            .chain(other_blues.iter().map(|&pair| (false, pair)));
+        for (top, (low, high)) in all {
+            if low.is_finite() && high.is_finite() && low <= high {
+                zones.push(Zone {
+                    top,
+                    low: low.clamp(-limit, limit),
+                    high: high.clamp(-limit, limit),
+                });
+            }
+        }
+        zones.sort_by(|a, b| a.low.total_cmp(&b.low));
+        let mut kept: Vec<Zone> = Vec::with_capacity(zones.len());
+        for zone in zones {
+            if kept.last().is_none_or(|last| zone.low > last.high) {
+                kept.push(zone);
+            }
+        }
+        let tallest = kept.iter().map(|z| z.high - z.low).fold(0.0, f32::max);
+        let mut scale = values
+            .blue_scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(DEFAULT_BLUE_SCALE);
+        if tallest > 0.0 {
+            scale = scale.min(1.0 / tallest);
+        }
+        let shift = values
+            .blue_shift
+            .filter(|s| s.is_finite())
+            .unwrap_or(DEFAULT_BLUE_SHIFT)
+            .clamp(0.0, limit);
+        let mut fuzz = values
+            .blue_fuzz
+            .filter(|f| f.is_finite())
+            .unwrap_or(DEFAULT_BLUE_FUZZ)
+            .clamp(0.0, limit);
+        for pair in kept.windows(2) {
+            fuzz = fuzz.min(((pair[1].low - pair[0].high - 1.0) / 2.0).max(0.0));
+        }
+        Blues {
+            zones: kept,
+            scale,
+            shift,
+            fuzz,
+        }
+    }
+
+    /// Where a stem edge at `edge` font units lands at `scale` pixels per
+    /// font unit when an alignment zone of its side (`top` for a stem's
+    /// upper edge) holds it within `BlueFuzz`, in pixels: below
+    /// `BlueScale`'s size, the zone's flat position rounded, which
+    /// suppresses overshoot; above it, an edge `BlueShift` units or half a
+    /// pixel or more past the flat position keeps an overshoot of at least
+    /// a pixel. `None` outside every zone. O(z).
+    pub fn place(&self, edge: f32, top: bool, scale: f32) -> Option<f32> {
+        let zone = self.zones.iter().find(|zone| {
+            zone.top == top && zone.low - self.fuzz <= edge && edge <= zone.high + self.fuzz
+        })?;
+        let flat = round(zone.flat() * scale);
+        let past = if top {
+            edge - zone.flat()
+        } else {
+            zone.flat() - edge
+        };
+        if scale < self.scale || past <= 0.0 || (past < self.shift && past * scale < 0.5) {
+            return Some(flat);
+        }
+        let overshoot = round(past * scale).max(1.0);
+        Some(if top {
+            flat + overshoot
+        } else {
+            flat - overshoot
+        })
+    }
+}
