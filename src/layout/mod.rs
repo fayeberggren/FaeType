@@ -74,7 +74,7 @@ pub struct ParagraphLayout {
 }
 
 /// Whether BCP 47 `language` is Chinese or Japanese, for line breaking's
-/// tailoring. O(1).
+/// tailoring. O(tag length).
 fn chinese_or_japanese(language: &str) -> bool {
     let primary = language.split(['-', '_']).next().unwrap_or("");
     primary.eq_ignore_ascii_case("zh") || primary.eq_ignore_ascii_case("ja")
@@ -87,7 +87,8 @@ impl ParagraphLayout {
     /// Each bidi paragraph (UAX #9, P1) starts a line and takes
     /// `direction`, or the direction of its first strong character (P2,
     /// P3) when `None`. A text that is empty or ends in a separator ends
-    /// with an empty line. With `max_lines`, text past that many lines is
+    /// with an empty line, at the level of the paragraph before it, or
+    /// `direction`'s. With `max_lines`, text past that many lines is
     /// hidden: the last line keeps the grapheme clusters from its start
     /// that fit with an ellipsis, U+2026 in the first face of its first
     /// span's chain that has it, up to its paragraph's end and without the
@@ -95,9 +96,9 @@ impl ParagraphLayout {
     /// paragraph's level, so at the end of the paragraph's own direction;
     /// that line's range runs to the text's end, the ellipsis standing for
     /// what it hides. Lines align by `align` in `max_width`, or in the
-    /// widest line's content when that is infinite. O(n × faces) to
-    /// itemise, plus the shaping of the items and [`Breaker::lines`]'
-    /// reshaping.
+    /// widest line's content when that is infinite. O(n × faces + p × log
+    /// s) for p paragraphs and s spans to itemise, plus the shaping of the
+    /// items and [`Breaker::lines`]' reshaping.
     ///
     /// # Panics
     ///
@@ -129,9 +130,10 @@ impl ParagraphLayout {
         for range in bidi::paragraphs(text) {
             let paragraph = Paragraph::new(&text[range.clone()], base);
             last_level = paragraph.level;
-            let cj = spans
+            let cj = spans[spans.partition_point(|span| span.range.end <= range.start)..]
                 .iter()
-                .filter(|span| span.range.start < range.end && range.start < span.range.end)
+                .take_while(|span| span.range.start < range.end)
+                .filter(|span| !span.range.is_empty())
                 .all(|span| chinese_or_japanese(&span.style.language));
             let flags = breaking::flags(&text[range.clone()], cj);
             let first = items.len();
@@ -331,13 +333,10 @@ fn check_spans(text: &str, spans: &[StyleSpan]) {
 }
 
 /// The metrics of an empty line at byte offset `at`: those of the first
-/// face of the span there, or before it at the text's end. O(spans).
+/// face of the last span that starts there or before. O(log spans).
 fn empty_metrics(spans: &[StyleSpan], at: usize) -> [f32; 3] {
-    let span = spans
-        .iter()
-        .rfind(|span| span.range.start <= at)
-        .or(spans.first());
-    span.map_or([0.0; 3], |span| {
+    let index = spans.partition_point(|span| span.range.start <= at);
+    spans.get(index.saturating_sub(1)).map_or([0.0; 3], |span| {
         let face = &span.style.faces[0];
         let scale = pixels(&span.style) / f32::from(face.face().units_per_em().max(1));
         line::metrics(face, scale)
@@ -345,7 +344,7 @@ fn empty_metrics(spans: &[StyleSpan], at: usize) -> [f32; 3] {
 }
 
 /// What placing the lines of the bidi paragraph `text[range]` reads.
-/// O(spans).
+/// O(log spans).
 fn line_context<'a>(
     text: &'a str,
     items: &'a [Item],
