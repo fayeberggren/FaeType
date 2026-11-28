@@ -1,7 +1,9 @@
 //! Faces and their instances (`docs/design.md`, API and Failure
 //! modes).
 //!
-//! A [`Face`] owns a font's bytes, or borrows static ones, resolves its
+//! A [`Face`] owns a font's bytes, borrows static ones, or shares bytes
+//! another owner keeps alive and unchanged, such as a file mapping; it
+//! resolves its
 //! table directory once, and checks its required tables when it opens: a
 //! malformed `head`, `hhea`, `hmtx`, `maxp`, or outline table rejects the
 //! face, while a malformed optional table (`OS/2`, `post`, `vhea`, `vmtx`,
@@ -48,9 +50,26 @@ enum Outlines {
     None,
 }
 
+/// A face's bytes.
+enum Bytes {
+    Cow(Cow<'static, [u8]>),
+    Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Cow(data) => data,
+            Bytes::Shared(data) => (**data).as_ref(),
+        }
+    }
+}
+
 /// A parsed font face.
 pub struct Face {
-    data: Cow<'static, [u8]>,
+    data: Bytes,
     directory: Directory,
     /// Unique among the faces of the process, for atlas keys.
     id: u64,
@@ -135,9 +154,21 @@ impl Face {
     /// or WOFF2. O(t log t + d) for t tables and d bytes decoded, plus the
     /// CFF DICTs and `fvar` read.
     pub fn parse(data: Cow<'static, [u8]>, index: u32) -> Result<Face> {
+        Face::open(Bytes::Cow(data), index)
+    }
+
+    /// Face `index` of the font file whose bytes `data` holds, which must
+    /// not change while the face lives; a WOFF or WOFF2 face is decoded
+    /// into bytes of its own. O(as for [`Face::parse`]).
+    pub fn parse_shared(data: Arc<dyn AsRef<[u8]> + Send + Sync>, index: u32) -> Result<Face> {
+        Face::open(Bytes::Shared(data), index)
+    }
+
+    /// O(as for [`Face::parse`]).
+    fn open(data: Bytes, index: u32) -> Result<Face> {
         let (data, offset) = match container::format(&data)? {
             Format::Woff | Format::Woff2 => (
-                Cow::Owned(container::open(&data, index)?.data.into_owned()),
+                Bytes::Cow(Cow::Owned(container::open(&data, index)?.data.into_owned())),
                 0,
             ),
             Format::Sfnt | Format::Collection => {
@@ -162,7 +193,7 @@ impl Face {
 
     /// Reads and checks the tables. O(t + c) for t tables and c CFF DICT
     /// bytes.
-    fn check(data: Cow<'static, [u8]>, directory: Directory) -> Result<Face> {
+    fn check(data: Bytes, directory: Directory) -> Result<Face> {
         let range = |tag: Tag| {
             directory.find(tag).map(|record| {
                 let start = record.offset as usize;
@@ -977,6 +1008,17 @@ mod tests {
         let head = directory.find(Tag::new(b"head")).unwrap().offset as usize;
         data[head + 18..head + 20].copy_from_slice(&15u16.to_be_bytes());
         assert!(Face::parse(Cow::Owned(data), 0).is_err());
+    }
+
+    #[test]
+    fn opens_a_face_over_shared_bytes() {
+        let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(font());
+        let face = Face::parse_shared(data.clone(), 0).unwrap();
+        assert_eq!((face.glyph('B'), face.glyph('D')), (Some(2), None));
+        assert_eq!(Arc::strong_count(&data), 2);
+        drop(face);
+        assert_eq!(Arc::strong_count(&data), 1);
+        assert!(Face::parse_shared(Arc::new(vec![0u8; 12]), 0).is_err());
     }
 
     #[test]
