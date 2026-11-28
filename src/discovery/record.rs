@@ -206,6 +206,14 @@ impl Coverage {
         self.pages.is_empty()
     }
 
+    /// The present pages' numbers and bitsets, in page order. O(p).
+    pub(crate) fn pages(&self) -> impl Iterator<Item = (u16, &[u64; 4])> + '_ {
+        (0..PAGES)
+            .filter(|&page| self.present[page / 64] >> (page % 64) & 1 != 0)
+            .map(|page| page as u16)
+            .zip(&self.pages)
+    }
+
     /// Coverage of `pages`, given by page number in ascending order, each
     /// with a non-empty bitset; `None` for pages out of order or past the
     /// code space. O(p).

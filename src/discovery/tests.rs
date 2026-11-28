@@ -76,11 +76,13 @@ fn environment(root: &Path) -> Environment {
     }
 }
 
-/// Options inside `root`, its configuration `root/etc/fonts.conf`.
+/// Options inside `root`, its configuration `root/etc/fonts.conf` and its
+/// cache `root/cache`.
 fn options(root: &Path) -> Options {
     Options {
         environment: environment(root),
         config: Some(root.join("etc/fonts.conf")),
+        cache: Some(root.join("cache")),
         language: String::new(),
     }
 }
@@ -759,11 +761,15 @@ fn rescans_read_only_added_and_changed_files() {
     );
     assert_eq!(first.faces().len(), 2);
     assert_eq!(first.report().walk.read, 2);
+    assert_eq!(first.report().cache, CacheState::Missing);
+    assert!(first.report().cache_written);
     let alpha = first.face(first.family("Alpha")[0]).unwrap();
     let settled = first.rescan();
+    assert_eq!(settled.report().cache, CacheState::Previous);
     assert_eq!(settled.report().walk.read, 0);
     assert_eq!(settled.report().walk.listed, 0);
     assert_eq!(settled.report().walk.reused, 2);
+    assert!(!settled.report().cache_written);
     // Added, changed in place, and removed files.
     root.write("fonts/sub/c.ttf", font(&spec("Gamma", "xyz")));
     root.write("fonts/a.ttf", font(&spec("Alpha", "abcdef")));
@@ -774,6 +780,7 @@ fn rescans_read_only_added_and_changed_files() {
         (walk.read, walk.reused, walk.files, walk.listed),
         (2, 0, 2, 1)
     );
+    assert!(after.report().cache_written);
     assert!(after.family("Beta").is_empty());
     assert_eq!(after.faces().len(), 2);
     let gamma = &after.faces()[after.family("Gamma")[0].0 as usize];
@@ -803,6 +810,87 @@ fn rescans_read_only_added_and_changed_files() {
     root.write("fonts/new/d.ttf", font(&spec("Delta", "d")));
     let found = listed.rescan();
     assert_eq!(found.family("Delta").len(), 1);
+}
+
+#[test]
+fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
+    let root = TempDir::new("cache");
+    let fonts = [
+        ("a.ttf", font(&spec("Alpha", "abc"))),
+        (
+            "b.ttc",
+            collection(&[font(&spec("Beta", "x")), font(&Spec::default())]),
+        ),
+    ];
+    let settled = collection_of(&root, "", &fonts);
+    let path = root.path().join("cache").join(cache::file_name());
+    assert!(path.exists());
+    let warm = FontCollection::scan(options(root.path()));
+    assert_eq!(warm.report().cache, CacheState::Loaded);
+    assert_eq!(warm.report().walk.read, 0);
+    assert!(!warm.report().cache_written);
+    assert_eq!(warm.faces(), settled.faces());
+    // The encoding round-trips.
+    let data = fs::read(&path).unwrap();
+    let index = cache::decode(&data).unwrap();
+    assert_eq!(cache::encode(&index), data);
+    // Every truncation is rejected.
+    for length in 0..data.len() {
+        assert!(cache::decode(&data[..length]).is_err(), "length {length}");
+    }
+    // Flipped bytes fail the checksum or a check; with the checksum
+    // recomputed, they still never panic.
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..2000 {
+        let mut bad = data.clone();
+        for _ in 0..1 + random() % 4 {
+            let at = (random() as usize) % bad.len();
+            bad[at] ^= 1 << (random() % 8);
+        }
+        if bad != data {
+            assert!(cache::decode(&bad).is_err());
+        }
+        let checksum = crate::compress::crc32(0, &bad[20..]);
+        bad[16..20].copy_from_slice(&checksum.to_le_bytes());
+        let _ = cache::decode(&bad);
+    }
+    // A corrupt file is discarded and rewritten.
+    fs::write(&path, &data[..data.len() / 2]).unwrap();
+    let rebuilt = FontCollection::scan(options(root.path()));
+    assert_eq!(
+        rebuilt.report().cache,
+        CacheState::Discarded(Corrupt("length"))
+    );
+    assert!(rebuilt.report().cache_written);
+    assert_eq!(rebuilt.faces().len(), 3);
+    assert!(cache::decode(&fs::read(&path).unwrap()).is_ok());
+}
+
+#[test]
+fn concurrent_cache_writers_leave_one_whole_file() {
+    let root = TempDir::new("writers");
+    collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "abc")))]);
+    let index = FontCollection::scan(options(root.path())).index.clone();
+    let dir = root.path().join("cache");
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..20 {
+                    cache::store(&dir, &index).unwrap();
+                    let data = fs::read(dir.join(cache::file_name())).unwrap();
+                    assert_eq!(cache::decode(&data).unwrap(), index);
+                }
+            });
+        }
+    });
+    let leftovers = fs::read_dir(&dir).unwrap().count();
+    assert_eq!(leftovers, 1);
 }
 
 #[test]
@@ -1423,11 +1511,13 @@ fn environment_follows_the_xdg_defaults() {
     assert_eq!(env.locale, "");
 }
 
-/// A read-only scan of the system's fonts, checked only for invariants
-/// that hold on any machine.
+/// A read-only scan of the system's fonts, its cache kept in a temporary
+/// directory, checked only for invariants that hold on any machine.
 #[test]
 fn scans_the_system_fonts() {
-    let options = Options::from_process();
+    let root = TempDir::new("system");
+    let mut options = Options::new("faetype-test");
+    options.cache = Some(root.path().join("cache"));
     let collection = FontCollection::scan(options.clone());
     let report = collection.report();
     assert_eq!(report.walk.files, report.walk.read + report.walk.reused);

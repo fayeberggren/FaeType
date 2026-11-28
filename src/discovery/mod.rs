@@ -1,12 +1,13 @@
 //! Font discovery on Linux (`docs/design.md`, Discovery): the font
-//! directories, the Fontconfig configuration subset, face records,
-//! matching, and fallback.
+//! directories, the Fontconfig configuration subset, face records and
+//! their index cache, matching, and fallback.
 //!
-//! [`FontCollection::scan`] reads the configuration ([`Config`]), walks
-//! the font directories, and files the faces `<selectfont>` keeps by
-//! family. It blocks: the caller runs it on the thread it chooses, and
-//! [`FontCollection::rescan`] repeats it against the collection's index,
-//! reading only new or changed files, as a font directory change calls
+//! [`FontCollection::scan`] reads the configuration ([`Config`]), loads
+//! the index cache when it is valid, walks the font directories, reading
+//! only new or changed files, writes the cache when the index changed, and
+//! files the faces `<selectfont>` keeps by family. It blocks: the caller
+//! runs it on the thread it chooses, and [`FontCollection::rescan`] repeats
+//! it against the collection's index, as a font directory change calls
 //! for. Faces load on first use: those in the font directories under
 //! `/usr/share` mapped read-only ([`map`]), every other one read whole
 //! into memory, so a file truncated in place cannot fault the process.
@@ -15,6 +16,7 @@
 //! `$XDG_DATA_DIRS` entry's `fonts`, then every Fontconfig `<dir>`; a
 //! directory reached twice is walked once.
 
+mod cache;
 mod config;
 mod map;
 mod matching;
@@ -31,6 +33,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+pub use cache::Corrupt;
 pub use config::{Config, Diagnostics, MAX_DEPTH};
 pub use matching::{Chosen, HintStyle, Match, Query, Rendering, Slope};
 pub use record::{
@@ -125,12 +128,14 @@ impl Environment {
     }
 }
 
-/// Where a scan reads its configuration.
+/// Where a scan reads its configuration and keeps its cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     pub environment: Environment,
     /// The Fontconfig root file; `None` reads no configuration.
     pub config: Option<PathBuf>,
+    /// The index cache's directory; `None` keeps no cache.
+    pub cache: Option<PathBuf>,
     /// The caller's interface language as a BCP 47 tag, empty for none:
     /// the row a Han run without a language of its own takes, before the
     /// locale's.
@@ -138,20 +143,44 @@ pub struct Options {
 }
 
 impl Options {
-    /// The process's environment and `/etc/fonts/fonts.conf`.
-    pub fn from_process() -> Options {
+    /// The process's environment, `/etc/fonts/fonts.conf`, and the cache
+    /// in `$XDG_CACHE_HOME/<app>/faetype/`.
+    pub fn new(app: &str) -> Options {
+        let environment = Environment::from_process();
+        let cache = environment
+            .cache_home
+            .as_ref()
+            .map(|dir| dir.join(app).join("faetype"));
         Options {
-            environment: Environment::from_process(),
+            environment,
             config: Some(PathBuf::from("/etc/fonts/fonts.conf")),
+            cache,
             language: String::new(),
         }
     }
+}
+
+/// What happened to the index cache in a scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheState {
+    /// No cache directory was given.
+    Disabled,
+    /// The scan started from the collection it rescans.
+    Previous,
+    Missing,
+    Loaded,
+    /// The file failed a check and was discarded.
+    Discarded(Corrupt),
 }
 
 /// What a scan did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanReport {
     pub walk: WalkStats,
+    pub cache: CacheState,
+    /// Whether the cache file was written, and why writing it failed.
+    pub cache_written: bool,
+    pub cache_error: Option<String>,
     /// Faces `<selectfont>` patterns reject.
     pub rejected_faces: usize,
 }
@@ -178,21 +207,40 @@ impl std::fmt::Debug for FontCollection {
 }
 
 impl FontCollection {
-    /// Scans the font directories of `options`. Blocks for the walk:
-    /// O(d + f) stats for d directories and f files, plus reading their
-    /// font files.
+    /// Scans the font directories of `options`, starting from its index
+    /// cache when that is valid. Blocks for the walk: O(d + f) stats for d
+    /// directories and f files, plus reading new or changed files and the
+    /// cache.
     pub fn scan(options: Options) -> FontCollection {
-        FontCollection::build(options, &Index::default(), None)
+        let (old, state) = match &options.cache {
+            None => (Index::default(), CacheState::Disabled),
+            Some(dir) => match cache::load(dir) {
+                Ok(Some(index)) => (index, CacheState::Loaded),
+                Ok(None) => (Index::default(), CacheState::Missing),
+                Err(corrupt) => (Index::default(), CacheState::Discarded(corrupt)),
+            },
+        };
+        FontCollection::build(options, &old, state, None)
     }
 
     /// Scans again against this collection's index, reading only files
     /// added or changed since and keeping the faces already loaded from
     /// unchanged files. O(as for [`FontCollection::scan`]).
     pub fn rescan(&self) -> FontCollection {
-        FontCollection::build(self.options.clone(), &self.index, Some(self))
+        FontCollection::build(
+            self.options.clone(),
+            &self.index,
+            CacheState::Previous,
+            Some(self),
+        )
     }
 
-    fn build(options: Options, old: &Index, previous: Option<&FontCollection>) -> FontCollection {
+    fn build(
+        options: Options,
+        old: &Index,
+        state: CacheState,
+        previous: Option<&FontCollection>,
+    ) -> FontCollection {
         let environment = &options.environment;
         let config = match &options.config {
             Some(root) => Config::load(root, environment),
@@ -210,8 +258,24 @@ impl FontCollection {
         let (index, walk) = scan::walk(&roots, old, &accept);
         let mut report = ScanReport {
             walk,
+            cache: state,
+            cache_written: false,
+            cache_error: None,
             rejected_faces: 0,
         };
+        // A changed file is read, and an added, removed, or renamed entry
+        // changes its directory's time, so the directory is listed.
+        let changed = walk.read > 0
+            || walk.listed > 0
+            || index.files.len() != old.files.len()
+            || index.directories.len() != old.directories.len()
+            || !matches!(state, CacheState::Loaded | CacheState::Previous);
+        if let (Some(dir), true) = (&options.cache, changed) {
+            match cache::store(dir, &index) {
+                Ok(()) => report.cache_written = true,
+                Err(error) => report.cache_error = Some(error.to_string()),
+            }
+        }
         let mut records = Vec::new();
         for face in index.files.iter().flat_map(|file| &file.faces) {
             if config.select.accepts_face(face) {
