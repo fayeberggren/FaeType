@@ -23,7 +23,7 @@
 
 mod scale;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::face::Face;
 use crate::image::{self, Form, jpeg, png};

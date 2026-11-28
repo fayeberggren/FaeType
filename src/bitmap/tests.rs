@@ -113,7 +113,7 @@ fn png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
 }
 
 /// A PNG of one opaque colour. O(pixels).
-fn solid(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+pub(crate) fn solid(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
     png(
         width,
         height,

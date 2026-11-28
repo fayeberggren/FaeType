@@ -162,8 +162,8 @@ impl Extent {
     }
 }
 
-/// Draws the colour presentation of `glyph` of `instance` in `style`,
-/// preferring `COLR` version 1 to version 0. O(n + o × p) for n paint
+/// Draws the `COLR` presentation of `glyph` of `instance` in `style`,
+/// preferring version 1 to version 0. O(n + o × p) for n paint
 /// tables visited, o ops, and p pixels each covers, plus the outlines'
 /// loads.
 pub fn render(

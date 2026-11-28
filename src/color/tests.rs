@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::*;
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::outline::glyf::tests::{simple_glyph, tables};
+use crate::tables::sbix::tests::sbix;
 use crate::tables::tests::{Bytes, sfnt};
 
 /// A paint graph to serialise; children follow their parents.
@@ -468,4 +469,23 @@ fn gradients_fill_in_paint_space() {
         let t = (f64::from(x) + 0.5) / 10.0;
         assert_eq!(pixel(&p, x, -3), [encode(1.0 - t), 0, encode(t), 255]);
     }
+}
+
+#[test]
+fn colr_is_preferred_to_colour_bitmaps() {
+    let png = crate::bitmap::tests::solid(2, 2, [0, 255, 0]);
+    let record = Some(([0, 0], *b"png ", png));
+    let strikes = sbix(0, 4, &[(10, vec![None, record.clone(), record, None])]);
+    let table = colr(&[(1, glyph_fill(1, 2))], &[], &[], &[], &[]);
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal()), (b"sbix", strikes)]);
+    let p = picture(draw(&instance, 1).unwrap());
+    assert_eq!(pixel(&p, 5, -5), [0, 0, 255, 255]);
+    match draw(&instance, 2) {
+        Ok(Rendered::Bitmap(bitmap)) => {
+            assert_eq!((bitmap.width, bitmap.height), (2, 2));
+            assert_eq!(&bitmap.pixels[..4], [0, 255, 0, 255]);
+        }
+        other => panic!("expected the bitmap, got {other:?}"),
+    }
+    assert_eq!(draw(&instance, 3), Ok(Rendered::Absent));
 }

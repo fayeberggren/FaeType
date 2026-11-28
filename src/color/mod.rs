@@ -1,10 +1,13 @@
 //! Colour glyphs (`docs/design.md`, Colour glyphs): a face's colour
-//! presentation of a glyph, drawn by the [paint pipeline](crate::paint)
-//! into an RGBA picture placed by its bearings.
+//! presentation of a glyph.
 //!
-//! `COLR` version 1 is preferred to version 0 ([`colr`]). A `COLR` table
-//! without a `CPAL` table is ignored, as the COLR chapter requires, and so
-//! is a malformed one.
+//! [`render`] takes the face's formats in their order of preference:
+//! `COLR` version 1, then version 0 ([`colr`]), drawn by the
+//! [paint pipeline](crate::paint) into an RGBA picture placed by its
+//! bearings; then the colour bitmap strikes, `CBDT` before `sbix`
+//! ([`crate::bitmap`]). SVG-in-OpenType, which the design ranks between
+//! them, is not read yet. A `COLR` table without a `CPAL` table is
+//! ignored, as the COLR chapter requires, and so is a malformed one.
 
 pub mod colr;
 #[cfg(test)]
@@ -12,8 +15,8 @@ mod tests;
 
 use std::fmt;
 
-pub use colr::render;
-
+use crate::bitmap::{self, ColorGlyph};
+use crate::face::{FaceInstance, Scratch};
 use crate::paint::{self, Color, Picture};
 
 /// How a colour glyph is drawn: its size in device pixels per em, its
@@ -38,16 +41,45 @@ pub struct ColorPicture {
 }
 
 /// What drawing a glyph's colour presentation gives.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Rendered {
-    /// The face has no colour presentation of the glyph: it draws as an
-    /// outline.
+    /// The face has no colour presentation of the glyph, or none of its
+    /// bitmap records decodes: it draws as its outline.
     Absent,
     /// It draws nothing: it paints no pixel, or its paint graph is
     /// unbounded without a clip box, which the COLR chapter forbids
     /// drawing.
     Nothing,
     Picture(ColorPicture),
+    /// A colour bitmap strike's image, at the requested size.
+    Bitmap(ColorGlyph),
+    /// None of the glyph's bitmap records decodes and it has no outline:
+    /// it draws as the face's `.notdef`.
+    Notdef,
+}
+
+/// Draws the colour presentation of `glyph` of `instance` in `style` from
+/// the first of the face's formats, in order of preference, that holds
+/// one: `COLR` version 1, version 0, then the colour bitmap strikes at
+/// `style.size` pixels per em. O(as for [`colr::render`], then for
+/// [`bitmap::color_glyph`]).
+pub fn render(
+    instance: &FaceInstance,
+    glyph: u16,
+    style: &Style,
+    scratch: &mut Scratch,
+) -> Result<Rendered, Error> {
+    let rendered = colr::render(instance, glyph, style, scratch)?;
+    if rendered != Rendered::Absent {
+        return Ok(rendered);
+    }
+    Ok(
+        match bitmap::color_glyph(instance.face(), glyph, style.size) {
+            bitmap::Color::Bitmap(drawn) => Rendered::Bitmap(drawn),
+            bitmap::Color::Outline => Rendered::Absent,
+            bitmap::Color::Notdef => Rendered::Notdef,
+        },
+    )
 }
 
 /// Why a colour glyph was abandoned: it passes a limit, and draws its
