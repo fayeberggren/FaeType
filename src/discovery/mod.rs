@@ -1,6 +1,6 @@
 //! Font discovery on Linux (`docs/design.md`, Discovery): the font
 //! directories, the Fontconfig configuration subset, face records and
-//! their index cache, matching, and fallback.
+//! their index cache, matching, fallback, and directory watching.
 //!
 //! [`FontCollection::scan`] reads the configuration ([`Config`]), loads
 //! the index cache when it is valid, walks the font directories, reading
@@ -8,9 +8,10 @@
 //! files the faces `<selectfont>` keeps by family. It blocks: the caller
 //! runs it on the thread it chooses, and [`FontCollection::rescan`] repeats
 //! it against the collection's index, as a font directory change calls
-//! for. Faces load on first use: those in the font directories under
-//! `/usr/share` mapped read-only ([`map`]), every other one read whole
-//! into memory, so a file truncated in place cannot fault the process.
+//! for, which a [`Watcher`] reports. Faces load on first use: those in
+//! the font directories under `/usr/share` mapped read-only ([`map`]),
+//! every other one read whole into memory, so a file truncated in place
+//! cannot fault the process.
 //!
 //! The directories, in order: `$XDG_DATA_HOME/fonts`, `~/.fonts`, each
 //! `$XDG_DATA_DIRS` entry's `fonts`, then every Fontconfig `<dir>`; a
@@ -25,6 +26,7 @@ mod rules;
 mod scan;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -39,6 +41,7 @@ pub use record::{
     Axes, ColorFormats, Coverage, FaceRecord, Interval, MAX_FACES, MAX_FILE, NamedStyle,
 };
 pub use scan::WalkStats;
+pub use watch::Watcher;
 
 use crate::face::Face;
 use scan::Index;
@@ -192,6 +195,7 @@ pub struct ScanReport {
 pub struct FontCollection {
     options: Options,
     config: Config,
+    roots: Vec<PathBuf>,
     index: Index,
     records: Vec<Arc<FaceRecord>>,
     families: HashMap<String, Vec<FaceId>>,
@@ -334,6 +338,7 @@ impl FontCollection {
         FontCollection {
             options,
             config,
+            roots,
             index,
             records,
             families,
@@ -401,6 +406,11 @@ impl FontCollection {
         };
         lock().insert(record.path.clone(), Arc::downgrade(&bytes));
         Ok(bytes)
+    }
+
+    /// The font directories the collection walks, in walk order.
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
     }
 
     pub fn config(&self) -> &Config {

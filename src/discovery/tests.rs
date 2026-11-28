@@ -1543,6 +1543,41 @@ fn falls_back_by_chain_aliases_defaults_and_coverage() {
 }
 
 #[test]
+fn watcher_reports_changes_and_watches_new_directories() {
+    let root = TempDir::new("watch");
+    let collection = collection_of(&root, "", &[("sub/a.ttf", font(&spec("Alpha", "a")))]);
+    let mut watcher = Watcher::new(&collection).unwrap();
+    assert_eq!(watcher.unwatched, 0);
+    assert!(!watcher.read().unwrap());
+    // Editor-style dot files are not changes.
+    root.write("fonts/.a.ttf.swp", "x");
+    assert!(!watcher.read().unwrap());
+    root.write("fonts/sub/b.ttf", font(&spec("Beta", "b")));
+    assert!(watcher.read().unwrap());
+    assert!(!watcher.read().unwrap());
+    // A new directory, and one moved in with a subdirectory, are watched
+    // at once.
+    fs::create_dir(root.path().join("fonts/new")).unwrap();
+    assert!(watcher.read().unwrap());
+    root.write("fonts/new/c.ttf", font(&spec("Gamma", "c")));
+    assert!(watcher.read().unwrap());
+    root.write("outside/deep/d.ttf", font(&spec("Delta", "d")));
+    fs::rename(root.path().join("outside"), root.path().join("fonts/moved")).unwrap();
+    assert!(watcher.read().unwrap());
+    root.write("fonts/moved/deep/e.ttf", font(&spec("Epsilon", "e")));
+    assert!(watcher.read().unwrap());
+    fs::remove_file(root.path().join("fonts/sub/a.ttf")).unwrap();
+    assert!(watcher.read().unwrap());
+    let rescanned = collection.rescan();
+    assert!(rescanned.family("Alpha").is_empty());
+    for family in ["Beta", "Gamma", "Delta", "Epsilon"] {
+        assert_eq!(rescanned.family(family).len(), 1, "{family}");
+    }
+    watcher.update(&rescanned);
+    assert_eq!(watcher.unwatched, 0);
+}
+
+#[test]
 fn falls_back_across_mixed_scripts_with_harfbuzz_fonts() {
     let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/harfbuzz/test/api/fonts");
     let names = [
@@ -1971,4 +2006,51 @@ fn reads_only_regular_configuration_files() {
         (config.diagnostics.files, config.diagnostics.malformed),
         (1, 1)
     );
+}
+
+#[test]
+fn watcher_finds_missing_roots_renamed_directories_and_link_cycles() {
+    let root = TempDir::new("watch-roots");
+    let collection = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
+    let mut watcher = Watcher::new(&collection).unwrap();
+    assert!(!watcher.read().unwrap());
+    // Activity in an ancestor of a missing root that leads nowhere near
+    // it is not a change.
+    root.write("unrelated.txt", "x");
+    assert!(!watcher.read().unwrap());
+    // `$XDG_DATA_HOME/fonts` appears, as a font installer creates it.
+    root.write("home/.local/share/fonts/b.ttf", font(&spec("Beta", "b")));
+    assert!(watcher.read().unwrap());
+    let rescanned = collection.rescan();
+    assert_eq!(rescanned.family("Beta").len(), 1);
+    watcher.update(&rescanned);
+    root.write("home/.local/share/fonts/c.ttf", font(&spec("Gamma", "c")));
+    assert!(watcher.read().unwrap());
+    // A directory renamed away and made again is watched anew.
+    fs::create_dir(root.path().join("fonts/sub")).unwrap();
+    assert!(watcher.read().unwrap());
+    fs::rename(
+        root.path().join("fonts/sub"),
+        root.path().join("fonts/sub.old"),
+    )
+    .unwrap();
+    fs::create_dir(root.path().join("fonts/sub")).unwrap();
+    assert!(watcher.read().unwrap());
+    root.write("fonts/sub/d.ttf", font(&spec("Delta", "d")));
+    assert!(watcher.read().unwrap());
+    // A tree with a link cycle moved in is watched without following it.
+    root.write("outside/cycle/e.ttf", font(&spec("Epsilon", "e")));
+    std::os::unix::fs::symlink(".", root.path().join("outside/cycle/self")).unwrap();
+    std::os::unix::fs::symlink("..", root.path().join("outside/cycle/up")).unwrap();
+    fs::rename(root.path().join("outside"), root.path().join("fonts/moved")).unwrap();
+    assert!(watcher.read().unwrap());
+    root.write("fonts/moved/cycle/f.ttf", font(&spec("Zeta", "f")));
+    assert!(watcher.read().unwrap());
+    let rescanned = rescanned.rescan();
+    for family in ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta"] {
+        assert_eq!(rescanned.family(family).len(), 1, "{family}");
+    }
+    watcher.update(&rescanned);
+    assert_eq!(watcher.unwatched, 0);
+    assert!(!watcher.read().unwrap());
 }
