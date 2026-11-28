@@ -43,7 +43,7 @@ configuration.
 | Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision | Grid-fitting analysis |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | — | — | All |
-| Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default and Hangul shapers, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | The Arabic, Hebrew, Indic, Khmer, Myanmar, Universal Shaping Engine, and Thai/Lao shapers |
+| Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, and Hebrew shapers, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | The Indic, Khmer, Myanmar, Universal Shaping Engine, and Thai/Lao shapers |
 | Paragraph layout | `layout` | Itemisation by script and face | Itemisation by bidi level, presentation, and style; breaking, reordering, alignment, hit-testing; `ParagraphLayout`, `Style`, `StyleSpan` |
 | Math table | — | — | All |
 | Discovery | — | — | All, with `FontCollection` |
@@ -194,7 +194,8 @@ face instance and size.
    (U+180B–U+180D, U+180F), and tags are skipped only in `GPOS`. HarfBuzz's
    manual-joiner flags turn skipping off: the Indic and Khmer shapers for ZWJ
    and ZWNJ on their own feature lists, not `locl`, `ccmp`, or the common
-   features, Myanmar for ZWJ on its own, and USE for ZWJ on `akhn`, `rphf`,
+   features, Myanmar for ZWJ on its own, the Arabic shaper for ZWJ on `ccmp`,
+   `locl`, `rlig`, `rclt`, and `calt`, and USE for ZWJ on `akhn`, `rphf`,
    `pref`, and its basic and other features. After `GSUB` the joiners become
    zero-width hidden glyphs, so emoji ZWJ ligatures, which name the ZWJ glyph
    as a component, still form.
@@ -209,8 +210,8 @@ face instance and size.
    | Shaper | Scripts |
    |---|---|
    | Default | Latin, Greek, Cyrillic, Armenian, Georgian, CJK, and every script without complex shaping |
-   | Arabic | Arabic and Syriac: joining states from `ArabicShaping.txt`, `isol`/`init`/`medi`/`fina`, mark reordering (MCM), stretching for the Syriac Abbreviation Mark |
-   | Hebrew | Composition fallbacks for presentation forms |
+   | Arabic | Arabic and Syriac: joining states from `ArabicShaping.txt`, `isol`/`init`/`medi`/`fina`, mark reordering (MCM), stretching for the Syriac Abbreviation Mark; `stch` stretching starts an exact fit at the enclosed text's start; the Alaph takes `fin2`/`fin3` by Unicode's rules S2/S3, after any non-joining character |
+   | Hebrew | Composition fallbacks for presentation forms when the font has no `mark` feature; `GPOS` only when it chose the `hebr` script, else `kern` and the fallbacks |
    | Indic | Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam: syllable state machine, base consonant search, reph, pre-base matra reordering, halant forms, the `nukt`…`psts` feature stages for `dev2`-style and legacy `deva`-style tags |
    | Khmer, Myanmar | Their syllable machines and reordering |
    | Universal Shaping Engine | Balinese, Javanese, Tibetan, Sinhala, Tai Tham, Batak, the joining scripts Adlam, Chorasmian, Hanifi Rohingya, Mandaic, Manichaean, Mongolian, N'Ko, Old Uyghur, Phags-pa, Psalter Pahlavi, and Sogdian, whose `isol`/`init`/`medi`/`fina` masks come from `ArabicShaping.txt` joining states as in the Arabic shaper, in place of USE's position-based forms, as HarfBuzz's USE shaper sets them (`hb-ot-shaper-use.cc`, `hb-ot-shaper-arabic-joining-list.hh`), and every other USE script: USE categories from Unicode data with Microsoft's `IndicSyllabicCategory-Additional.txt` and `IndicPositionalCategory-Additional.txt` overrides, cluster validation with dotted-circle insertion from `IndicShapingInvalidCluster.txt` |
