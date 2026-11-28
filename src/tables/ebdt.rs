@@ -251,6 +251,13 @@ mod tests {
         // Bit-aligned: the second row continues the first's byte.
         coverage(&[0b1010_1000], true, 3, 2, 1, &mut out);
         assert_eq!(out, [255, 0, 255, 0, 255, 0]);
+        // Bit-aligned rows across a byte boundary: 5 pixels of 1 bit, then
+        // 3 of 2 bits.
+        let mut five = [0; 10];
+        coverage(&[0b1011_0011, 0b0100_0000], true, 5, 2, 1, &mut five);
+        assert_eq!(five, [255, 0, 255, 255, 0, 0, 255, 255, 0, 255]);
+        coverage(&[0b1101_1000, 0b0111_0000], true, 3, 2, 2, &mut out);
+        assert_eq!(out, [255, 85, 170, 0, 85, 255]);
         let glyph = read(&one, 2, &[2, 3, 1, 0xfe, 7, 0xa8], None).unwrap();
         assert_eq!(
             glyph.image,

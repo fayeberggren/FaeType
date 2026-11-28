@@ -634,6 +634,12 @@ fn draws_ebdt_glyphs_only_at_their_strike_size_while_enabled() {
         }
         out.0
     };
+    // Glyph 5: format 9, big metrics, 2 × 2, glyph 1 one pixel up and left,
+    // clipped.
+    let mut clipped = Bytes::default();
+    big(&mut clipped, 2, 2, 0, 2, 2);
+    clipped.u16(1).u16(1).u8(0xff).u8(0xff);
+    let clipped = clipped.0;
     let face = ebdt_face(vec![
         (
             12,
@@ -649,6 +655,7 @@ fn draws_ebdt_glyphs_only_at_their_strike_size_while_enabled() {
                         (4, composite(&[(7, 0, 0)])),
                     ],
                 ),
+                variable(1, 9, vec![(5, clipped)]),
             ],
         ),
         (
@@ -697,7 +704,9 @@ fn draws_ebdt_glyphs_only_at_their_strike_size_while_enabled() {
     assert_eq!(coverage_glyph(&face, 1, 13.0, on), None);
     assert_eq!(coverage_glyph(&face, 1, 12.5, on), None);
     assert_eq!(coverage_glyph(&face, 1, 12.0, EmbeddedBitmap(false)), None);
-    assert_eq!(coverage_glyph(&face, 5, 12.0, on), None);
+    let clipped = coverage_glyph(&face, 5, 12.0, on).unwrap();
+    assert_eq!(clipped.coverage, [255, 0, 0, 0]);
+    assert_eq!(coverage_glyph(&face, 6, 12.0, on), None);
     // EBDT glyphs are not color glyphs.
     assert_eq!(color_glyph(&face, 1, 12.0), Color::Outline);
 }

@@ -194,6 +194,98 @@ mod tests {
         assert_eq!(third, [expected, expected, expected, 255]);
     }
 
+    /// The resampling in `f64`, unquantized between levels: box halvings
+    /// while at least twice the target, then bilinear sampling. O(width ×
+    /// height + target pixels).
+    fn reference(pixels: &[u8], size: [usize; 2], target: [usize; 2]) -> Vec<u8> {
+        let mut level: Vec<[f64; 4]> = pixels
+            .chunks(4)
+            .map(|p| {
+                let c = |v: u8| srgb_decode(f64::from(v) / 255.0);
+                [c(p[0]), c(p[1]), c(p[2]), f64::from(p[3]) / 255.0]
+            })
+            .collect();
+        let [mut width, mut height] = size;
+        // Each output index's source span on an axis halved or not.
+        let spans = |size: usize, halve: bool| -> Vec<Vec<usize>> {
+            if !halve {
+                return (0..size).map(|i| vec![i]).collect();
+            }
+            let half = size / 2;
+            (0..half)
+                .map(|i| {
+                    let end = if i + 1 == half { size } else { 2 * i + 2 };
+                    (2 * i..end).collect()
+                })
+                .collect()
+        };
+        while width >= 2 * target[0] || height >= 2 * target[1] {
+            let columns = spans(width, width >= 2 * target[0]);
+            let rows = spans(height, height >= 2 * target[1]);
+            let mut next = Vec::new();
+            for row in &rows {
+                for column in &columns {
+                    let mut sum = [0.0; 4];
+                    for &y in row {
+                        for &x in column {
+                            for (s, v) in sum.iter_mut().zip(level[y * width + x]) {
+                                *s += v;
+                            }
+                        }
+                    }
+                    next.push(sum.map(|s| s / (row.len() * column.len()) as f64));
+                }
+            }
+            (width, height, level) = (columns.len(), rows.len(), next);
+        }
+        let place = |i: usize, target: usize, size: usize| {
+            let at = ((i as f64 + 0.5) * size as f64 / target as f64 - 0.5)
+                .clamp(0.0, (size - 1) as f64);
+            let low = at.floor() as usize;
+            (low, (low + 1).min(size - 1), at - low as f64)
+        };
+        let mut out = Vec::new();
+        for y in 0..target[1] {
+            let (y0, y1, fy) = place(y, target[1], height);
+            for x in 0..target[0] {
+                let (x0, x1, fx) = place(x, target[0], width);
+                let texel = |x: usize, y: usize| level[y * width + x];
+                let value: [f64; 4] = std::array::from_fn(|i| {
+                    let top = texel(x0, y0)[i] * (1.0 - fx) + texel(x1, y0)[i] * fx;
+                    let bottom = texel(x0, y1)[i] * (1.0 - fx) + texel(x1, y1)[i] * fx;
+                    top * (1.0 - fy) + bottom * fy
+                });
+                let alpha = value[3].clamp(0.0, 1.0);
+                for &c in &value[..3] {
+                    out.push((srgb_encode(c.clamp(0.0, alpha)) * 255.0).round() as u8);
+                }
+                out.push((alpha * 255.0).round() as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn matches_an_unquantized_reference_within_one_step() {
+        let mut state = 0x2545_f491u32;
+        let pixels: Vec<u8> = (0..4 * 7 * 5)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        for target in [[3, 2], [1, 1], [5, 4], [2, 5], [12, 9], [3, 7]] {
+            let got = resize(&pixels, 7, 5, target[0], target[1]);
+            let want = reference(&pixels, [7, 5], target);
+            assert_eq!(got.len(), want.len());
+            for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                assert!(a.abs_diff(b) <= 1, "{target:?} byte {i}: {a} for {b}");
+            }
+        }
+    }
+
     #[test]
     fn keeps_its_own_size_and_samples_bilinearly_otherwise() {
         let pixels: Vec<u8> = (0..16).map(|i| (i * 16) as u8).collect();
