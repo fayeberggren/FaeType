@@ -537,7 +537,8 @@ impl<'a> Gdef<'a> {
             return Err(Error::Unsupported("GDEF version"));
         }
         let classes = offset16(data, 4)?;
-        let lig_carets = offset16(data, 8)?;
+        // A caret list past the table drops alone, not the table.
+        let lig_carets = offset16(data, 8).ok().flatten();
         let mark_classes = offset16(data, 10)?;
         let mark_sets = if minor >= 2 {
             offset16(data, 12)?
@@ -580,9 +581,10 @@ impl<'a> Gdef<'a> {
     /// table's increasing coordinate order: one fewer than its components.
     /// A format 3 caret adds its device or variation delta at `ppem`
     /// (see [`device`]); `None` when the glyph has no carets, the list is
-    /// malformed, or a caret is format 2, whose contour point needs a
-    /// hinted outline, which glyph never computes. O(log g + c) for g
-    /// covered glyphs and c carets.
+    /// malformed, or a caret is format 2, whose contour point FæType does
+    /// not read, as it reads no anchor's (`docs/design.md`, Shaping).
+    /// O(log g + c × r) for g covered glyphs, c carets, and r regions of a
+    /// variation delta set.
     pub fn lig_carets(
         &self,
         glyph: u16,
@@ -732,6 +734,35 @@ pub mod tests {
         assert_eq!(gdef.lig_carets(10, 0, 1000, &[]), None);
         // A GDEF without the list has no carets.
         assert_eq!(Gdef::default().lig_carets(9, 0, 1000, &[]), None);
+    }
+
+    #[test]
+    fn malformed_ligature_caret_lists_drop_alone() {
+        // A caret list offset past the table leaves the glyph classes.
+        let mut gdef = Bytes::default();
+        gdef.u16(1).u16(0).u16(12).u16(0).u16(0xFFFF).u16(0);
+        gdef.0.extend(classes2(&[(9, 11, 2)]));
+        let parsed = Gdef::parse(&gdef.0).unwrap();
+        assert_eq!(parsed.glyph_class(10), 2);
+        assert_eq!(parsed.lig_carets(10, 0, 1000, &[]), None);
+        // A list whose coverage outruns its count, and a ligature whose
+        // five carets have one offset's room.
+        let mut gdef = Bytes::default();
+        gdef.u16(1).u16(0).u16(0).u16(0).u16(12).u16(0);
+        gdef.u16(8).u16(1).u16(16).u16(0);
+        gdef.u16(1).u16(2).u16(9).u16(11);
+        gdef.u16(5).u16(4).u16(1).i16(100);
+        let parsed = Gdef::parse(&gdef.0).unwrap();
+        assert_eq!(parsed.lig_carets(9, 0, 1000, &[]), None);
+        assert_eq!(parsed.lig_carets(11, 0, 1000, &[]), None);
+        // A ligature without carets.
+        let mut gdef = Bytes::default();
+        gdef.u16(1).u16(0).u16(0).u16(0).u16(12).u16(0);
+        gdef.u16(6).u16(1).u16(12).u16(1).u16(1).u16(9).u16(0);
+        assert_eq!(
+            Gdef::parse(&gdef.0).unwrap().lig_carets(9, 0, 1000, &[]),
+            None
+        );
     }
 
     #[test]
