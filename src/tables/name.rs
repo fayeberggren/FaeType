@@ -80,10 +80,46 @@ pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {
     let Some((_, platform, start, length)) = best else {
         return Ok(None);
     };
-    let Some(bytes) = data.get(start..start + length) else {
-        return Ok(None);
-    };
-    Ok(Some(if platform == 1 {
+    Ok(data
+        .get(start..start + length)
+        .map(|bytes| decode(platform, bytes)))
+}
+
+/// Every distinct string of name ID `id` in the records [`name`] chooses
+/// among, in any language: Windows Unicode, Unicode-platform, and Macintosh
+/// Roman records, in record order; a record past the table is skipped.
+/// O(r + l × k) for r records, the strings' l bytes, and k distinct strings.
+pub fn all(data: &[u8], id: u16) -> Result<Vec<String>> {
+    let mut reader = Reader::new(data);
+    let _version = reader.u16()?;
+    let count = reader.u16()?;
+    let storage = usize::from(reader.u16()?);
+    let mut out: Vec<String> = Vec::new();
+    for _ in 0..count {
+        let platform = reader.u16()?;
+        let encoding = reader.u16()?;
+        let _language = reader.u16()?;
+        let name_id = reader.u16()?;
+        let length = usize::from(reader.u16()?);
+        let start = storage + usize::from(reader.u16()?);
+        let readable = matches!((platform, encoding), (3, 1 | 10) | (0, _) | (1, 0));
+        if name_id != id || !readable {
+            continue;
+        }
+        if let Some(bytes) = data.get(start..start + length) {
+            let string = decode(platform, bytes);
+            if !out.contains(&string) {
+                out.push(string);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A record's string: Mac OS Roman bytes on the Macintosh platform, else
+/// UTF-16BE with unpaired surrogates replaced. O(l).
+fn decode(platform: u16, bytes: &[u8]) -> String {
+    if platform == 1 {
         bytes.iter().map(|&byte| from_mac_roman(byte)).collect()
     } else {
         let units = bytes
@@ -92,7 +128,7 @@ pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {
         char::decode_utf16(units)
             .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect()
-    }))
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +163,38 @@ mod tests {
         assert_eq!(name(&table.0, FAMILY), Ok(Some("Fr".to_owned())));
         table.0[6 + 12 + 6] = 9;
         assert_eq!(name(&table.0, FAMILY), Ok(Some("Macé".to_owned())));
+    }
+
+    #[test]
+    fn lists_every_language_s_string_once() {
+        let mut table = Bytes::default();
+        let strings: [(u16, u16, u16, u16, &[u8]); 5] = [
+            (1, 0, 0, 1, b"Mac\x8e"),
+            (3, 1, 0x40c, 1, &[0, b'F', 0, b'r']),
+            (3, 1, 0x409, 1, &[0, b'F', 0, b'r']),
+            (3, 1, 0x411, 1, &[0x30, 0x42]),
+            (1, 1, 0, 1, b"Ignored"),
+        ];
+        table.u16(0).u16(5).u16(6 + 12 * 5);
+        let mut offset = 0;
+        for (platform, encoding, language, id, bytes) in strings {
+            table.u16(platform).u16(encoding).u16(language).u16(id);
+            table.u16(bytes.len() as u16).u16(offset);
+            offset += bytes.len() as u16;
+        }
+        for (.., bytes) in strings {
+            table.bytes(bytes);
+        }
+        assert_eq!(
+            all(&table.0, FAMILY),
+            Ok(vec![
+                "Macé".to_owned(),
+                "Fr".to_owned(),
+                "\u{3042}".to_owned()
+            ])
+        );
+        assert_eq!(all(&table.0, SUBFAMILY), Ok(vec![]));
+        assert!(all(&table.0[..20], FAMILY).is_err());
     }
 
     #[test]
