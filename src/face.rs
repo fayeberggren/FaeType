@@ -698,10 +698,11 @@ impl FaceInstance {
         }
     }
 
-    /// Grid fitting's metrics of the instance, measured on the first call,
-    /// each character `cmap` covers looked up once. O(n log s + g + the
-    /// reference glyphs' loads) once for n covered characters and s
-    /// `cmap` segments ([`Globals::new`]).
+    /// Grid fitting's metrics of the instance, measured on the first call:
+    /// each character `cmap` covers is looked up once, except in a 3/0
+    /// Symbol subtable, whose dingbat faces' glyphs are of no script. O(s +
+    /// c log s + g + the reference glyphs' loads) once for s segments or
+    /// groups, the c codes they span, and g glyphs ([`Globals::new`]).
     pub fn fit_globals(&self) -> &Globals {
         self.0.fit.get_or_init(|| {
             let face = &self.0.face;
@@ -726,7 +727,8 @@ impl FaceInstance {
                 face.head.units_per_em,
                 face.glyph_count,
                 |visit| {
-                    if let Some(table) = face.bytes(&face.tables.cmap) {
+                    let symbol = matches!(face.cmap.subtable, Some((_, _, cmap::Encoding::Symbol)));
+                    if let Some(table) = face.bytes(&face.tables.cmap).filter(|_| !symbol) {
                         cmap::coverage(table, &face.cmap, face.glyph_count, |first, last| {
                             for c in (first..=last).filter_map(char::from_u32) {
                                 if let Some(glyph) = face.glyph(c) {
