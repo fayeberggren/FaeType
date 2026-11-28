@@ -852,6 +852,33 @@ pub mod tests {
     }
 
     #[test]
+    fn keeps_edge_hints_and_drops_more_than_96_stems() {
+        // TN 5177's figure 4: 121 −21 400 −20 hstem, a bottom edge at 100
+        // and a top edge at 500.
+        let draw = [n(0), n(0), vec![21], n(0), n(600), vec![5, 14]].concat();
+        let glyph = code(&[n(121), n(-21), n(400), n(-20), vec![1], draw.clone()]);
+        let table = cff1(&[vec![14], glyph], &[], &[]);
+        let (_, hints) = run(&table, false, 1, &[]).unwrap();
+        let stems: Vec<_> = hints.stems.iter().map(|s| (s.position, s.width)).collect();
+        assert_eq!(stems, [(121.0, -21.0), (500.0, -20.0)]);
+        // 97 stems of 1 unit, 1 apart, in hstems of at most 24 stems.
+        let mut glyph = Vec::new();
+        let mut left = 97;
+        while left > 0 {
+            let count = left.min(24);
+            for _ in 0..count {
+                glyph.extend([n(1), n(1)].concat());
+            }
+            glyph.push(1);
+            left -= count;
+        }
+        glyph.extend(draw);
+        let table = cff1(&[vec![14], glyph], &[], &[]);
+        let (_, hints) = run(&table, false, 1, &[]).unwrap();
+        assert!(hints.stems.is_empty());
+    }
+
+    #[test]
     fn draws_flex_as_two_curves() {
         let flex = code(&[
             n(0),
