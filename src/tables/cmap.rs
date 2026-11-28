@@ -133,10 +133,11 @@ pub fn glyph(data: &[u8], choice: &Choice, c: u32) -> Option<u16> {
 /// Calls `visit` with every character the chosen subtable maps and its
 /// glyph, in increasing order of code, each code once: a Unicode or
 /// Symbol subtable's codes as they are, a Macintosh subtable's ASCII codes
-/// only. A malformed subtable stops the walk at its first bad read. O(n
-/// log s) for n mapped codes and s format 4 segments, n ≤ 2¹⁶ outside
-/// formats 12 and 13, whose groups are walked directly with codes past
-/// U+10FFFF or below an earlier group's end skipped, so n ≤ 2²⁰ + g for g
+/// only. A malformed subtable stops the walk at its first bad read. O(c
+/// log s) for the c codes its segments, ranges, or groups cover, s format
+/// 4 segments, and O(1) per code outside format 4: codes past U+10FFFF and
+/// codes an earlier segment or group covered are skipped, so c ≤ 2¹⁶ for
+/// formats 0, 4, and 6, and c ≤ 2²⁰ + g for formats 10, 12, and 13 of g
 /// groups.
 pub fn each(data: &[u8], choice: &Choice, mut visit: impl FnMut(u32, u16)) {
     let Some((offset, format, how)) = choice.subtable else {

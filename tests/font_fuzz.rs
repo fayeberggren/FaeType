@@ -92,7 +92,6 @@ fn mutate(input: &[u8], random: &mut Random) -> Vec<u8> {
     data
 }
 
-/// Exercises every face of `data`. O(faces × glyphs tried × their cost).
 /// Checks that `fitted`, `unfitted` grid-fitted at `scale` pixels per font
 /// unit, has the same commands and x coordinates, and no y more than a
 /// pixel away. O(n) for n commands.
@@ -125,6 +124,7 @@ fn moved_within_a_pixel(
     Ok(())
 }
 
+/// Exercises every face of `data`. O(faces × glyphs tried × their cost).
 fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
     let faces = container::faces(data).unwrap_or(1).min(4);
     for index in 0..faces {

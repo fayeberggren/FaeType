@@ -108,9 +108,10 @@ impl Globals {
     /// font units at the instance, `false` when it fails, and `blues` are
     /// its CFF Private DICTs' zones. A glyph takes the script of the first
     /// character of a listed script mapped to it, and a glyph of none the
-    /// script most glyphs take. O(n + g + Σ p_r log p_r) for n mapped
-    /// characters, g glyphs, and the points p_r of each reference glyph
-    /// loaded.
+    /// script most glyphs take. O(n × c + g + Σ (l_r + p_r log p_r)) for
+    /// n mapped characters, c ≤ 5 codes of each of the 54 scripts looked up
+    /// where the script changes, g glyphs, and each reference glyph's load
+    /// l_r and points p_r.
     pub fn new(
         units_per_em: u16,
         glyph_count: u16,
