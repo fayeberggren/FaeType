@@ -305,6 +305,33 @@ mod tests {
     }
 
     #[test]
+    fn the_modifier_combining_marks_are_the_ucds() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/data/ucd/PropList.txt");
+        // The UCD is test data that `tools/fetch-data.sh` fetches.
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let mut marks = Vec::new();
+        for line in text.lines() {
+            let Some((range, property)) = line.split('#').next().and_then(|l| l.split_once(';'))
+            else {
+                continue;
+            };
+            if property.trim() != "Modifier_Combining_Mark" {
+                continue;
+            }
+            let range = range.trim();
+            let (first, last) = range.split_once("..").unwrap_or((range, range));
+            let (first, last) = (
+                u32::from_str_radix(first, 16).unwrap(),
+                u32::from_str_radix(last, 16).unwrap(),
+            );
+            marks.extend(first..=last);
+        }
+        assert_eq!(marks, MODIFIER_COMBINING_MARKS);
+    }
+
+    #[test]
     fn modifier_combining_marks_move_to_the_front() {
         // Alef maksura, kasra (class 32), and the modifiers hamza below
         // (220), small high seen, and hamza above (both 230).

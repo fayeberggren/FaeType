@@ -682,13 +682,19 @@ fn default_ignorables_draw_as_the_space_without_width() {
 
 #[test]
 fn hebrew_composes_presentation_forms_without_mark_positioning() {
-    let face = face(&[]);
+    let plain = face(&[]);
     // Shin with shin dot takes U+FB2A, which normalization does not
     // compose to, from the Hebrew shaper of a face without `mark`.
-    let shaped = run_in(&face, "\u{5E9}\u{5C1}", Script::Hebrew, "", &[]);
+    let shaped = run_in(&plain, "\u{5E9}\u{5C1}", Script::Hebrew, "", &[]);
     assert_eq!(glyphs(&shaped), [42]);
-    let shaped = run_in(&face, "\u{5E9}\u{5C1}", Script::Latin, "", &[]);
+    let shaped = run_in(&plain, "\u{5E9}\u{5C1}", Script::Latin, "", &[]);
     assert_eq!(glyphs(&shaped), [40, 41]);
+    // A `mark` feature, even without lookups, keeps the letter and its
+    // point apart for `GPOS` to place, in visual order right to left.
+    let gpos = layout_table(&[(b"mark", &[])], &[], &[]);
+    let marked = face(&[(b"GPOS", gpos)]);
+    let shaped = run_in(&marked, "\u{5E9}\u{5C1}", Script::Hebrew, "", &[]);
+    assert_eq!(glyphs(&shaped), [41, 40]);
 }
 
 #[test]

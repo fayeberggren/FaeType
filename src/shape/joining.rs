@@ -196,6 +196,34 @@ mod tests {
     }
 
     #[test]
+    fn a_revised_form_is_unsafe_to_break_after() {
+        use crate::shape::buffer::UNSAFE_TO_BREAK;
+        let unsafe_glyphs = |text: &[u32], after: Option<Class>| -> Vec<bool> {
+            let buffer = assigned(text, None, after);
+            buffer
+                .info
+                .iter()
+                .map(|info| info.mask & UNSAFE_TO_BREAK != 0)
+                .collect()
+        };
+        // The second beh turns the first initial, so a break before the
+        // second is unsafe; a beh after alef revises nothing.
+        assert_eq!(unsafe_glyphs(&[0x628, 0x628], None), [false, true]);
+        assert_eq!(unsafe_glyphs(&[0x627, 0x628], None), [false, false]);
+        // A joining neighbour after the run revises the run's last glyph,
+        // which no break inside the run separates from it.
+        assert_eq!(
+            unsafe_glyphs(&[0x627, 0x628], Some(Class::Dual)),
+            [false, false]
+        );
+        assert_eq!(unsafe_glyphs(&[0x628], Some(Class::Dual)), [false]);
+        assert_eq!(
+            unsafe_glyphs(&[0x628, 0x628], Some(Class::Dual)),
+            [false, true]
+        );
+    }
+
+    #[test]
     fn arabic_letters_join_by_their_types() {
         // beh beh beh: init medi fina; alef (R) ends a joined pair.
         assert_eq!(
