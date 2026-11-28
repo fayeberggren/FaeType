@@ -59,3 +59,8 @@ katex            git   613c3da85b083f602c0d5265da0f735ddb728dbb                 
 
 # fontTools 4.68.0, which writes the reference outlines.
 fonttools        git   e1013ec2fc99ee864e232259f7a7103ba425a80b                          https://github.com/fonttools/fonttools  /LICENSE /Lib/
+
+# googlefonts/color-fonts' COLRv1 test fonts (static and variable, each with
+# and without a ClipList), the generator config and descriptions of their
+# glyphs, for tests/color.rs.
+color-fonts      git   e830e042b0e93fd5b0197a7fe9f0398f6d87f467                          https://github.com/googlefonts/color-fonts  /LICENSE /glyph_descriptions.md /config/test_glyphs-glyf_colr_1.py /fonts/test_glyphs-glyf_colr_1*.ttf

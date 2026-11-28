@@ -3,9 +3,10 @@
 # then writes the data derived from it: gzip streams of the fetched files at
 # every level into target/data/gzip/, libjpeg-turbo's decoding of every
 # fetched JPEG into target/data/djpeg/, fontTools' outlines of the
-# HarfBuzz test fonts and tests/fonts/ into target/data/outlines/, and
+# HarfBuzz test fonts and tests/fonts/ into target/data/outlines/,
 # fontTools' reading of the HarfBuzz bitmap fonts' strikes into
-# target/data/bitmaps/.
+# target/data/bitmaps/, and fontTools' instances of the variable COLRv1
+# test font into target/data/colr-instances/.
 # Rerunning fetches only what is missing or pinned differently, and
 # rewrites the derived data only then.
 #
@@ -123,6 +124,9 @@ done
 for input in harfbuzz fonttools; do
     if [ -f "$data/.changed-$input" ]; then rm -f "$data/outlines/.done" "$data/bitmaps/.done"; fi
 done
+for input in color-fonts fonttools; do
+    if [ -f "$data/.changed-$input" ]; then rm -f "$data/colr-instances/.done"; fi
+done
 rm -f "$data"/.changed-*
 
 # The files the gzip streams compress: the Brotli corpus's uncompressed
@@ -195,4 +199,15 @@ if [ ! -f "$data/bitmaps/.done" ] && [ -d "$data/harfbuzz" ] && [ -d "$data/font
         "harfbuzz=$data/harfbuzz/test/api/fonts" \
         "shape=$data/harfbuzz/test/shape/data/in-house/fonts"
     : > "$data/bitmaps/.done"
+fi
+
+# fontTools' static instances of the variable COLRv1 test font at each
+# axis's extremes, which tests/color.rs compares FæType's variable paints
+# with.
+if [ ! -f "$data/colr-instances/.done" ] && [ -d "$data/color-fonts" ] && [ -d "$data/fonttools" ]; then
+    echo "writing COLR instances"
+    rm -rf "$data/colr-instances"
+    python3 -I "$root/tools/colr-instances.py" "$data/fonttools/Lib" \
+        "$data/color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf" "$data/colr-instances"
+    : > "$data/colr-instances/.done"
 fi
