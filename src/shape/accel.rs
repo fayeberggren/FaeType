@@ -229,9 +229,7 @@ fn add_coverage(digest: &mut Digest, subtable: &[u8], which: usize, kind: u16) {
         .and_then(|offset| subtable.get(usize::from(offset)..))
         .filter(|_| matches!(format, Some(1..=3)));
     match coverage {
-        Some(coverage)
-            if crate::tables::u16_at(coverage, 0).is_ok_and(|f| f == 1 || f == 2) =>
-        {
+        Some(coverage) if crate::tables::u16_at(coverage, 0).is_ok_and(|f| f == 1 || f == 2) => {
             layout::coverage_ranges(coverage, |first, last| digest.add_range(first, last));
         }
         _ => *digest = Digest::FULL,

@@ -479,12 +479,7 @@ fn ensure_native_direction(buffer: &mut Buffer, script: Script) {
 
 /// Mirrors characters in right-to-left text: to their mirror when the
 /// face has it, else under `rtlm`. O(n).
-fn rotate_chars(
-    buffer: &mut Buffer,
-    plan: &Plan,
-    face: &crate::face::Face,
-    target: Direction,
-) {
+fn rotate_chars(buffer: &mut Buffer, plan: &Plan, face: &crate::face::Face, target: Direction) {
     if !target.is_backward() {
         return;
     }
