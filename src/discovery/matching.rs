@@ -18,7 +18,12 @@
 //! script that needs a complex shaper, a face whose `GSUB` or `GPOS` lists
 //! the run's script ranks first and one with only `morx` last, then the
 //! step's order; for a script the default or Hangul shaper serves, the
-//! step's order alone.
+//! step's order alone. In the alias step, a Han, Kana, Hangul, or Bopomofo
+//! run puts the Noto CJK face of its row's region just before the first
+//! Noto CJK family the aliases name, in that family's style, when that
+//! family is another region's: Fontconfig's alias lists name the regions
+//! in one order for every language, or name only one, which would draw
+//! Japanese Han with Korean forms.
 
 use std::sync::Arc;
 
@@ -400,37 +405,80 @@ fn rank(face: &FaceRecord, tags: Option<&[Tag]>) -> u8 {
     }
 }
 
-/// The Linux default family of a CJK run: by its script, and for Han by
-/// the first of `languages` (BCP 47 tags) with a row, else Simplified
-/// Chinese (`docs/design.md`, Discovery). O(tag lengths).
-fn cjk_default(script: Script, languages: [&str; 3]) -> Option<&'static str> {
-    const SC: &str = "Noto Sans CJK SC";
+/// The Noto CJK regions, as their family names end.
+const REGIONS: [&str; 5] = ["SC", "TC", "HK", "JP", "KR"];
+
+/// The region of a CJK run's row in the Linux defaults table: by its
+/// script (Kana Japanese, Hangul Korean, Bopomofo Traditional Chinese),
+/// and for Han by the first of `languages` (BCP 47 tags) with a row, else
+/// Simplified Chinese (`docs/design.md`, Discovery). O(tag lengths).
+fn cjk_region(script: Script, languages: [&str; 3]) -> Option<&'static str> {
     let row = |tag: &str| -> Option<&'static str> {
         let tag = tag.to_ascii_lowercase().replace('_', "-");
         let mut subtags = tag.split('-');
         match subtags.next()? {
-            "ja" => Some("Noto Sans CJK JP"),
-            "ko" => Some("Noto Sans CJK KR"),
+            "ja" => Some("JP"),
+            "ko" => Some("KR"),
             "zh" => {
                 let rest: Vec<&str> = subtags.collect();
                 Some(if rest.iter().any(|s| matches!(*s, "hk" | "mo")) {
-                    "Noto Sans CJK HK"
+                    "HK"
                 } else if rest.iter().any(|s| matches!(*s, "hant" | "tw")) {
-                    "Noto Sans CJK TC"
+                    "TC"
                 } else {
-                    SC
+                    "SC"
                 })
             }
             _ => None,
         }
     };
     match script {
-        Script::Hiragana | Script::Katakana => Some("Noto Sans CJK JP"),
-        Script::Hangul => Some("Noto Sans CJK KR"),
-        Script::Bopomofo => Some("Noto Sans CJK TC"),
-        Script::Han => Some(languages.into_iter().find_map(row).unwrap_or(SC)),
+        Script::Hiragana | Script::Katakana => Some("JP"),
+        Script::Hangul => Some("KR"),
+        Script::Bopomofo => Some("TC"),
+        Script::Han => Some(languages.into_iter().find_map(row).unwrap_or("SC")),
         _ => None,
     }
+}
+
+/// The style (`Noto Sans CJK`, `Noto Serif CJK`, or `Noto Sans Mono CJK`)
+/// and region of a Noto CJK family, compared as the family index compares
+/// names; `None` for another family. O(name length).
+fn noto_cjk(family: &str) -> Option<(&'static str, &'static str)> {
+    let key = family_key(family);
+    [
+        ("Noto Sans Mono CJK", "notosansmonocjk"),
+        ("Noto Sans CJK", "notosanscjk"),
+        ("Noto Serif CJK", "notoserifcjk"),
+    ]
+    .into_iter()
+    .find_map(|(style, prefix)| {
+        let region = key.strip_prefix(prefix)?;
+        let region = REGIONS
+            .into_iter()
+            .find(|r| r.eq_ignore_ascii_case(region))?;
+        Some((style, region))
+    })
+}
+
+/// The alias step's families `added` with a CJK run's own Noto CJK face of
+/// `region` put just before the first Noto CJK family they name when that
+/// one is another region's, in its style: Fontconfig's alias lists name
+/// the regions in one order for every language, or only one, so Japanese
+/// Han would otherwise take Korean forms; families before it, such as a
+/// Latin face for the run's digits or a CJK face the user prefers, keep
+/// their place. O(a × l) for a families of l bytes.
+fn lead_with_region(mut added: Vec<String>, region: &str) -> Vec<String> {
+    let first = added
+        .iter()
+        .enumerate()
+        .find_map(|(at, family)| Some((at, noto_cjk(family)?)));
+    if let Some((at, (style, other))) = first {
+        if other != region {
+            added.insert(at, format!("{style} {region}"));
+        }
+    }
+    added
 }
 
 impl FontCollection {
@@ -528,9 +576,10 @@ impl FontCollection {
     /// The face for `cluster`, a grapheme cluster of a run of `script` in
     /// `language` (a BCP 47 tag, empty when unknown), shown with emoji
     /// presentation when `emoji`: the first face that covers it from
-    /// `query`'s families, then the families the pattern rules add, then
-    /// the Linux default for the run (the CJK face of its language, else
-    /// of the caller's interface language, else of the locale's, the
+    /// `query`'s families, then the families the pattern rules add, with a
+    /// CJK run's own region put before another region's Noto CJK family,
+    /// then the Linux default for the run (the CJK face of its language,
+    /// else of the caller's interface language, else of the locale's, the
     /// `emoji` alias and Noto Color Emoji, or the `sans-serif` alias), then
     /// any face; `None` when no face covers it. The face is loaded, and one
     /// that fails to load is passed over. O(r + f × n) for the rules' cost
@@ -578,14 +627,23 @@ impl FontCollection {
             .filter(|family| !given.contains(&family_key(family)))
             .cloned()
             .collect();
+        let region = if emoji {
+            None
+        } else {
+            cjk_region(script, languages)
+        };
         let defaults = if emoji {
             let mut families = self.edited(&["emoji".to_owned()], query).family;
             families.push("Noto Color Emoji".to_owned());
             families
-        } else if let Some(family) = cjk_default(script, languages) {
-            vec![family.to_owned()]
+        } else if let Some(region) = region {
+            vec![format!("Noto Sans CJK {region}")]
         } else {
             self.edited(&["sans-serif".to_owned()], query).family
+        };
+        let added = match region {
+            Some(region) => lead_with_region(added, region),
+            None => added,
         };
         for families in [&query.families, &added, &defaults] {
             let best = families
