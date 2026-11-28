@@ -49,6 +49,10 @@ harness = false
 name = "color"
 harness = false
 
+[[test]]
+name = "fitting"
+harness = false
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
