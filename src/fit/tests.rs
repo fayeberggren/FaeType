@@ -440,6 +440,42 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
 }
 
 #[test]
+fn snaps_a_bottom_edge_hint_into_its_zone() {
+    // A −21 edge hint at position 11 has its bottom edge at −10, in the
+    // baseline zone from −15 to 0, which puts it on pixel 0.
+    let blues = Blues::new(&values(&[-15.0, 0.0, 480.0, 495.0], &[]), 16_000.0);
+    let globals = empty_globals(vec![blues]);
+    let scale = 0.013;
+    let scaled = globals.scaled(scale);
+    let mut commands = rectangles(&[(0.0, -10.0, 300.0, 300.0)]);
+    let mut hints = Hints {
+        stems: vec![Stem {
+            horizontal: true,
+            position: 11.0,
+            width: -21.0,
+        }],
+        masks: Vec::new(),
+    };
+    fit(
+        &mut commands,
+        Glyph {
+            id: 0,
+            kind: Kind::Cff,
+            hints: Some((&mut hints, 0)),
+        },
+        &globals,
+        &scaled,
+        &mut Scratch::default(),
+    );
+    assert_eq!(bounds(&commands).0, 0.0);
+    // The fitted hint keeps its width, its edge now at 0.
+    assert_eq!(
+        (hints.stems[0].position, hints.stems[0].width),
+        (21.0, -21.0)
+    );
+}
+
+#[test]
 fn fits_contours_of_coincident_points_in_linear_time() {
     // 200,000 points at one place, beside a bar: each point is looked at
     // a bounded number of times, so this takes milliseconds.
