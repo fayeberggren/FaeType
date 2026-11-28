@@ -751,8 +751,8 @@ impl FaceInstance {
     /// Draws `glyph` in font units into `out` as [`FaceInstance::outline`]
     /// does, grid-fitted under `mode` for `size` device pixels per em:
     /// only y coordinates move, each by at most a pixel at that size. O(p
-    /// log p) for p points beyond the load, plus O(n + g) on the
-    /// instance's first fitted glyph ([`FaceInstance::fit_globals`]).
+    /// log p) for p points beyond the load, plus the instance's metrics on
+    /// its first fitted glyph ([`FaceInstance::fit_globals`]).
     pub fn fitted_outline(
         &self,
         glyph: u16,
@@ -965,7 +965,9 @@ impl FaceInstance {
     /// pen at `phase` device pixels right of and below a whole pixel, into
     /// `lines`, relative to its raster's corner and four times as large
     /// when the entry supersamples, grid-fitted under `mode` before the
-    /// phase offset; `None` when it covers no pixel or its raster passes
+    /// phase offset, so a vertical phase other than 0, as text at a
+    /// fractional vertical position takes, moves the fitted edges off the
+    /// grid by it; `None` when it covers no pixel or its raster passes
     /// 2²⁰ px a side. A glyph whose outline fails draws the face's
     /// `.notdef`, the failure logged once per face, and nothing when
     /// `.notdef` fails too. O(p log p + s log s) for p outline points and s
