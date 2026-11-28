@@ -414,7 +414,7 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found 
             height,
             pixels,
             left: x_min + f32::from(record.origin[0]) * scale,
-            top: bottom + decoded.height as f32 * scale,
+            top: bottom + height as f32,
             advance: f32::from(advance) * units,
             outline_over: table.draw_outlines(),
         });

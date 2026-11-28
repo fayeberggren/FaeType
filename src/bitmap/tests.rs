@@ -548,6 +548,11 @@ fn draws_sbix_png_jpeg_and_dupe_records_at_their_origins() {
     let scaled = drawn(&face, 1, 30.0).unwrap();
     assert_eq!((scaled.width, scaled.height), (6, 6));
     assert_placed(&scaled, [4.5, -2.25, 15.0]);
+    // The bottom edge stays where the offsets put it when the height
+    // rounds: 8 × 0,825 px makes 7, from −6,6 − 2,475 px.
+    let rounded = drawn(&face, 1, 33.0).unwrap();
+    assert_eq!((rounded.width, rounded.height), (7, 7));
+    assert_placed(&rounded, [4.95, -9.075 + 7.0, 16.5]);
     // A dupe draws its glyph's record, at its own (empty) outline's origin.
     let dupe = drawn(&face, 2, 40.0).unwrap();
     assert_eq!(dupe.pixels, one.pixels);

@@ -15,9 +15,9 @@
 //! from the strike the rule picks among the glyph's records, the nearest at
 //! or above the size, else the largest: at that strike's own size its image
 //! decoded unchanged, otherwise scaled to the size, placed at its bearings
-//! and advance, or for `sbix` at its origin offsets from the pen, or from
-//! its `glyf` bounds' lower left when it has contours, with `hmtx`'s
-//! advance, scaled likewise.
+//! and advance, or for `sbix` with its bottom edge at its origin offsets
+//! from the pen, or from its `glyf` bounds' lower left when it has
+//! contours, with `hmtx`'s advance, scaled likewise.
 //!
 //! A suite whose data is absent prints "not run".
 
@@ -76,8 +76,10 @@ struct Candidate {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
-    /// Left, top, and advance at the strike's size.
+    /// Left, top, and advance at the strike's size; for `sbix`, which
+    /// anchors the image's bottom edge, the bottom in place of the top.
     placement: [f32; 3],
+    bottom_anchored: bool,
 }
 
 /// What one font's strikes hold: each glyph's candidates, and the records
@@ -110,15 +112,16 @@ fn placed(glyph: Color, ppem: f32, candidate: &Candidate) -> Result<(), String> 
         return Err("pixels differ from the decoded strike".into());
     }
     let got = [glyph.left, glyph.top, glyph.advance];
+    let mut want = candidate.placement.map(|v| v * scale);
+    if candidate.bottom_anchored {
+        want[1] += expected.1 as f32;
+    }
     if got
         .iter()
-        .zip(candidate.placement)
-        .any(|(a, b)| (a - b * scale).abs() > 1e-3 * (b * scale).abs().max(1.0))
+        .zip(want)
+        .any(|(a, b)| (a - b).abs() > 1e-3 * b.abs().max(1.0))
     {
-        return Err(format!(
-            "placed at {got:?}, expected {:?} × {scale}",
-            candidate.placement
-        ));
+        return Err(format!("placed at {got:?}, expected {want:?}"));
     }
     Ok(())
 }
@@ -250,6 +253,7 @@ fn cbdt(name: &str, font: &Font, face: Option<&Face>, refs: &[Vec<&str>], report
                     f32::from(bearing.y),
                     f32::from(bearing.advance),
                 ],
+                bottom_anchored: false,
             }))
         };
         strike_glyphs(
@@ -356,7 +360,7 @@ fn sbix(name: &str, font: &Font, face: Option<&Face>, refs: &[Vec<&str>], report
 }
 
 /// An `sbix` PNG record of `glyph` in the strike of `ppem`, decoded and
-/// placed at the strike's size. O(pixels).
+/// placed at the strike's size by its bottom edge. O(pixels).
 fn sbix_candidate(
     face: &Face,
     ppem: u16,
@@ -381,11 +385,8 @@ fn sbix_candidate(
         width,
         height,
         pixels,
-        placement: [
-            left,
-            bottom + height as f32,
-            f32::from(hmtx.advance(glyph)) * units,
-        ],
+        placement: [left, bottom, f32::from(hmtx.advance(glyph)) * units],
+        bottom_anchored: true,
     })
 }
 
