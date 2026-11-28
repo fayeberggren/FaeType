@@ -46,7 +46,7 @@ configuration.
 | Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, and Hebrew shapers, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | The Indic, Khmer, Myanmar, Universal Shaping Engine, and Thai/Lao shapers |
 | Paragraph layout | `layout` | Itemisation by script, face, bidi level, and style span; breaking with the line limit and its ellipsis; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Itemisation by presentation; colour changes that split only painted runs; re-breaking from cached runs; styles by family list through discovery |
 | Math table | — | — | All |
-| Discovery | — | — | All, with `FontCollection` |
+| Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
 | Rasterisation | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the scalar CPU executor (`CpuRasterizer`), the overlap test | The SPIR-V kernels |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans | — |
 | SIMD kernels | — | — | All |
@@ -362,10 +362,10 @@ Discovery reads Linux font directories and Fontconfig configuration.
 | Part | Design |
 |---|---|
 | Directories | `$XDG_DATA_HOME/fonts` (default `~/.local/share/fonts`), `~/.fonts`, `$XDG_DATA_DIRS/fonts` (default `/usr/local/share/fonts` and `/usr/share/fonts`), plus every `<dir>` in Fontconfig configuration |
-| Configuration | `/etc/fonts/fonts.conf` and its `<include>` tree, at most 16 levels deep, with a deeper include, or one of a file already on its path, skipped and counted in the diagnostic: `<dir>`, `<alias>` (`prefer`, `accept`, `default`), `<selectfont>` (`acceptfont`, `rejectfont` by glob and pattern), `<match target="pattern">` edits of `family`, `hintstyle`, and `embeddedbitmap`, and `<match target="font">` edits of `hintstyle` and `embeddedbitmap`, tested against the matched face's family, weight, and size; a `<match>` with any other test is skipped whole and counted; for single-valued properties the first value after all edits applies; other elements are counted in a diagnostic |
+| Configuration | `/etc/fonts/fonts.conf` and its `<include>` tree, at most 16 levels deep, with a deeper include, or one of a file or directory already read anywhere in the tree, as Fontconfig's `_FcConfigParse` skips every file it has loaded, skipped and counted in the diagnostic: `<dir>`, `<alias>` (`prefer`, `accept`, `default`), `<selectfont>` (`acceptfont`, `rejectfont` by glob and pattern), `<match target="pattern">` edits of `family`, `hintstyle`, and `embeddedbitmap`, and `<match target="font">` edits of `hintstyle` and `embeddedbitmap`, tested against the matched face's family, weight, and size; a `<match>` with any other test is skipped whole and counted; for single-valued properties the first value after all edits applies; other elements are counted in a diagnostic |
 | Face record | Path, face index, size and mtime, family and subfamily (name IDs 1, 2, 16, 17, 21, 22), weight, width, and slope (`OS/2`, `fvar` axes and named instances), colour formats, the OpenType script tags its `GSUB` and `GPOS` list and whether it has only AAT `morx`, so fallback ranks faces without opening them, code point coverage as 256-code-point page bitsets |
-| Index cache | `faces-v<format>.bin` in `$XDG_CACHE_HOME/<app>/faetype/` (`$XDG_CACHE_HOME` defaulting to `~/.cache`), with `<app>` from the caller, or in a directory the caller gives: little-endian, bounds-checked, memory-mapped; written to a temporary file and renamed |
-| Rescan | Walks the font directories recursively, as Fontconfig scans each `<dir>`. Directory mtimes find added and removed entries, and every indexed file's size and mtime are compared, since a file overwritten in place leaves its directory's mtime alone. Parses only new or changed files (directory, `name`, `OS/2`, `fvar`, `cmap`, and the script lists of `GSUB` and `GPOS`). O(directories + files) |
+| Index cache | `faces-v<format>.bin` in `$XDG_CACHE_HOME/<app>/faetype/` (`$XDG_CACHE_HOME` defaulting to `~/.cache`), with `<app>` from the caller, or in a directory the caller gives: little-endian, bounds-checked as untrusted input and read into memory, since decoding copies every field and a mapping of a file any process of the user can write could fault on truncation; written to a new temporary file and renamed |
+| Rescan | Walks the font directories recursively, as Fontconfig scans each `<dir>`. Directory mtimes find added and removed entries, and every indexed file's size and mtime are compared, since a file overwritten in place leaves its directory's mtime alone. Parses only new or changed files (directory, `name`, `OS/2`, `fvar`, `cmap`, and the script lists of `GSUB` and `GPOS`); a directory or file modified within 2 s of a walk is checked again by the next, since coarse timestamps can hide a change. O(directories + files) |
 | Matching | Alias list, then CSS-style weight, width, and slope matching. O(faces in family) |
 | Fallback | Per script and language: the caller's chain, then aliases, then the defaults below, then any face covering the cluster. Within each step, a face whose `GSUB` or `GPOS` lists the run's script ranks first, and a face with only AAT `morx` tables last, since AAT faces get default positioning. Coverage test O(1) per code point |
 
@@ -387,11 +387,12 @@ language, else of the process locale's language, else Simplified Chinese.
 |---|---|---|
 | Warm start | A `FontCollection` loads from a valid index cache within the warm-start budget | Opens the faces it embeds with `Face::bundled` |
 | Scan | Without a valid index, a scan builds a new `FontCollection`; it blocks until done | Runs the scan on its own thread. Until it ends, runs that need a system face draw `.notdef`; then the caller swaps in the new collection and reshapes and repaints the affected paragraphs |
-| Rescan | Watches every font directory and subdirectory through inotify, adding a watch when `IN_CREATE` reports a new directory, behind one file descriptor; a rescan parses only changed files, and also finds the changes in a directory whose watch could not be added | Polls the descriptor in its event loop and runs the rescan on its own thread when it is readable |
+| Rescan | Watches every font directory and subdirectory through inotify, adding a watch when `IN_CREATE` reports a new directory, behind one file descriptor, and a font directory that does not exist yet through its nearest existing ancestor; a rescan parses only changed files, and also finds the changes in a directory whose watch could not be added | Polls the descriptor in its event loop and runs the rescan on its own thread when it is readable |
 
 Faces in the font directories under `/usr/share`, which only the package
-manager writes, are memory-mapped read-only: package managers replace those
-files rather than truncating them. Faces in user- or admin-writable
+manager writes, are memory-mapped read-only on 64-bit targets (read into
+memory elsewhere), one mapping per file shared by its faces: package managers
+replace those files rather than truncating them. Faces in user- or admin-writable
 directories (`~/.fonts`, `$XDG_DATA_HOME/fonts`, `/usr/local/share/fonts`),
 and faces in every other directory, are read into memory, so copying a file
 over one, which truncates it in place, cannot fault the process with
@@ -399,7 +400,7 @@ over one, which truncates it in place, cannot fault the process with
 
 The standard library has no memory mapping or inotify, so discovery and the
 [shared cache](#shared-cache) declare the C library's `mmap`, `munmap`,
-`inotify_init1`, and `inotify_add_watch` through `extern "C"`. These calls
+`inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` through `extern "C"`. These calls
 are FæType's only `unsafe` code, each block with its safety comment; parsing
 stays safe.
 
@@ -418,7 +419,7 @@ once in memory. A process that does not open the cache rasterises privately.
 | Publishing | A process holding ≥ 32 glyphs of a strike that the mapped file lacks writes, at most once per 10 s per strike and at exit, a new file with the union of the mapped entries and its own to a temporary name in the directory, then renames it over the strike. Readers keep the old inode until they remap, a file is never modified or truncated in place, and an entry lost to a concurrent publisher only costs one rasterisation. O(entries + arena bytes) per publish |
 | Limits | 2 MiB per strike, 64 MiB per directory; a publisher that would pass the directory limit first deletes the strikes with the oldest modification time |
 | Trust | Any process of the user outside a sandbox can write the directory, so every strike is untrusted input. A process that draws trusted interface, such as a password prompt or a lock screen, does not open the cache, so a poisoned cache cannot change what it shows |
-| Other memory | Font files under `/usr/share` are already mapped read-only and shared through the page cache, and the face index cache is mapped from `$XDG_CACHE_HOME`; shaping caches stay private |
+| Other memory | Font files under `/usr/share` are already mapped read-only and shared through the page cache, and the face index cache is read into memory; shaping caches stay private |
 
 ## Rasterisation
 
