@@ -14,9 +14,11 @@
 //! Fallback picks a face for one cluster: the query's families in order,
 //! then the families the aliases added, then the Linux default for the
 //! run, then any face covering the cluster. Within a family only the face
-//! its style selects is tried, as CSS tries it. Within each step, a face
-//! whose `GSUB` or `GPOS` lists the run's script ranks first and one with
-//! only `morx` last, then the step's order.
+//! its style selects is tried, as CSS tries it. Within each step, for a
+//! script that needs a complex shaper, a face whose `GSUB` or `GPOS` lists
+//! the run's script ranks first and one with only `morx` last, then the
+//! step's order; for a script the default or Hangul shaper serves, the
+//! step's order alone.
 
 use std::sync::Arc;
 
@@ -24,6 +26,7 @@ use super::record::{Axes, FaceRecord, Interval};
 use super::rules::{self, Pattern};
 use super::{FaceId, FontCollection};
 use crate::outline::Setting;
+use crate::shape::plan::complex_shaper;
 use crate::shape::tag::script_tags;
 use crate::tables::Tag;
 use crate::unicode::case;
@@ -363,9 +366,28 @@ pub(crate) fn covers(face: &FaceRecord, cluster: &str) -> bool {
     })
 }
 
-/// A face's rank within a fallback step, lower first: its layout tables
-/// list one of `tags`, it does not, or it has only `morx`. O(t log s).
-fn rank(face: &FaceRecord, tags: &[Tag]) -> u8 {
+/// The script tags fallback ranks faces by for a run of `script`: for a
+/// script that needs a complex shaper, whose `GSUB` and `GPOS` must know
+/// it, those of its tags under which a font gets that shaper, as
+/// [`complex_shaper`] judges them (so not Myanmar's `mymr`); `None` for a
+/// script the default or Hangul shaper serves, where coverage alone
+/// decides, as CSS Fonts 4 § 5.2 asks for shaping data only "if required
+/// by the containing script". O(1).
+fn ranking_tags(script: Script) -> Option<Vec<Tag>> {
+    let tags: Vec<Tag> = script_tags(script)
+        .into_iter()
+        .filter(|&tag| complex_shaper(script, Some(tag)))
+        .collect();
+    (!tags.is_empty()).then_some(tags)
+}
+
+/// A face's rank within a fallback step, lower first: with `tags`, its
+/// layout tables list one of them, they do not, or it has only `morx`;
+/// without, every face ranks alike. O(t log s).
+fn rank(face: &FaceRecord, tags: Option<&[Tag]>) -> u8 {
+    let Some(tags) = tags else {
+        return 0;
+    };
     if face.morx_only {
         2
     } else if tags
@@ -546,12 +568,8 @@ impl FontCollection {
             self.options.language.as_str(),
             self.options.environment.locale.as_str(),
         ];
-        let specific = !matches!(script, Script::Common | Script::Inherited | Script::Unknown);
-        let tags = if specific {
-            script_tags(script)
-        } else {
-            Vec::new()
-        };
+        let tags = ranking_tags(script);
+        let tags = tags.as_deref();
         let pattern = self.edited(&query.families, query);
         let given: Vec<String> = query.families.iter().map(|f| family_key(f)).collect();
         let added: Vec<String> = pattern
@@ -576,7 +594,7 @@ impl FontCollection {
                 .enumerate()
                 .filter(|(_, (face, ..))| covers(&self.records[face.0 as usize], cluster))
                 .min_by_key(|&(order, (face, ..))| {
-                    (rank(&self.records[face.0 as usize], &tags), order)
+                    (rank(&self.records[face.0 as usize], tags), order)
                 });
             if let Some((_, selected)) = best {
                 return Some(self.finish(&pattern, selected));
@@ -589,7 +607,7 @@ impl FontCollection {
             .iter()
             .enumerate()
             .filter(|&(id, face)| self.usable(FaceId(id as u32)) && covers(face, cluster))
-            .min_by_key(|&(id, face)| (rank(face, &tags), id))?;
+            .min_by_key(|&(id, face)| (rank(face, tags), id))?;
         let record = &self.records[first];
         let key = record.family_names.first().map(|name| family_key(name));
         let family: Vec<(FaceId, &FaceRecord)> = match key.and_then(|key| self.families.get(&key)) {
@@ -609,5 +627,36 @@ impl FontCollection {
     /// [`FaceId`]s index.
     pub fn faces(&self) -> &[Arc<FaceRecord>] {
         &self.records
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranks_by_layout_tables_for_complex_shapers_only() {
+        let tags =
+            |script| ranking_tags(script).map(|tags| tags.iter().map(|t| t.0).collect::<Vec<_>>());
+        let some = |tags: &[&[u8; 4]]| Some(tags.iter().map(|t| **t).collect::<Vec<_>>());
+        assert_eq!(tags(Script::Arabic), some(&[b"arab"]));
+        assert_eq!(tags(Script::Syriac), some(&[b"syrc"]));
+        assert_eq!(tags(Script::Devanagari), some(&[b"dev3", b"dev2", b"deva"]));
+        // A font listing only `mymr` gets the default shaper.
+        assert_eq!(tags(Script::Myanmar), some(&[b"mym2"]));
+        for script in [
+            Script::Latin,
+            Script::Greek,
+            Script::Cyrillic,
+            Script::Han,
+            Script::Hiragana,
+            Script::Hangul,
+            Script::Thaana,
+            Script::Common,
+            Script::Inherited,
+            Script::Unknown,
+        ] {
+            assert_eq!(tags(script), None, "{script:?}");
+        }
     }
 }

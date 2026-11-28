@@ -1434,7 +1434,7 @@ fn falls_back_by_chain_aliases_defaults_and_coverage() {
     };
     let morx = Spec {
         morx: true,
-        ..spec("Morx Thaana", "ހށ")
+        ..spec("Morx Devanagari", "कख")
     };
     let collection = collection_of(
         &root,
@@ -1454,8 +1454,8 @@ fn falls_back_by_chain_aliases_defaults_and_coverage() {
             ),
             ("6.ttf", font(&with("Emoji Face", "😀", vec![]))),
             ("7.ttf", font(&morx)),
-            ("8.ttf", font(&with("Plain Thaana", "ހ", vec![]))),
-            ("9.ttf", font(&with("Last Resort", "ހށ", vec![b"thaa"]))),
+            ("8.ttf", font(&with("Plain Devanagari", "क", vec![]))),
+            ("9.ttf", font(&with("Last Resort", "ख", vec![b"dev2"]))),
         ],
     );
     let pick = |cluster: &str, script, language: &str, emoji| {
@@ -1507,18 +1507,20 @@ fn falls_back_by_chain_aliases_defaults_and_coverage() {
         pick("😀", Script::Common, "", true).as_deref(),
         Some("Emoji Face")
     );
-    // Any face: listing the script first, `morx` only last.
+    // Any face, for a script with a complex shaper: listing the script
+    // first, `morx` only last.
     assert_eq!(
-        pick("ށ", Script::Thaana, "", false).as_deref(),
+        pick("ख", Script::Devanagari, "", false).as_deref(),
         Some("Last Resort")
     );
     assert_eq!(
-        pick("ހ", Script::Thaana, "", false).as_deref(),
-        Some("Last Resort")
+        pick("क", Script::Devanagari, "", false).as_deref(),
+        Some("Plain Devanagari")
     );
+    // For a script the default shaper serves, collection order alone.
     assert_eq!(
-        pick("ހ", Script::Latin, "", false).as_deref(),
-        Some("Plain Thaana")
+        pick("क", Script::Latin, "", false).as_deref(),
+        Some("Morx Devanagari")
     );
     assert_eq!(pick("ꙮ", Script::Cyrillic, "", false), None);
     // The locale picks the row when the run has no language.
@@ -1539,6 +1541,59 @@ fn falls_back_by_chain_aliases_defaults_and_coverage() {
     assert_eq!(
         fallback_family(&chinese, &[], "日", Script::Han, "ja", false).as_deref(),
         Some("Noto Sans CJK JP")
+    );
+}
+
+#[test]
+fn ranks_by_layout_tables_only_for_scripts_with_complex_shapers() {
+    let root = TempDir::new("ranking");
+    let body = "<alias><family>sans-serif</family><prefer>
+                  <family>Comic Mono</family><family>Lister</family>
+                  <family>Arabic Morx</family><family>Arabic Plain</family>
+                  <family>Arabic Lister</family></prefer></alias>";
+    let comic =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/ComicMono.ttf")).unwrap();
+    let with = |family, chars: &str, scripts: Vec<&'static [u8; 4]>, morx| Spec {
+        scripts,
+        morx,
+        ..spec(family, chars)
+    };
+    let collection = collection_of(
+        &root,
+        body,
+        &[
+            ("0.ttf", comic),
+            ("1.ttf", font(&with("Lister", "abc", vec![b"latn"], false))),
+            ("2.ttf", font(&with("Arabic Morx", "ب", vec![], true))),
+            ("3.ttf", font(&with("Arabic Plain", "ب", vec![], false))),
+            (
+                "4.ttf",
+                font(&with("Arabic Lister", "ب", vec![b"arab"], false)),
+            ),
+        ],
+    );
+    assert!(collection.faces()[0].scripts.is_empty());
+    let pick = |chain: &[&str], cluster: &str, script| {
+        fallback_family(&collection, chain, cluster, script, "", false)
+    };
+    // Latin needs no shaping data, so the first family covering the
+    // cluster wins, in the alias step as in the caller's chain.
+    assert_eq!(
+        pick(&["sans-serif"], "a", Script::Latin).as_deref(),
+        Some("Comic Mono")
+    );
+    assert_eq!(
+        pick(&["Comic Mono", "Lister"], "a", Script::Latin).as_deref(),
+        Some("Comic Mono")
+    );
+    // Arabic does: the face listing `arab` first, the `morx` face last.
+    assert_eq!(
+        pick(&["sans-serif"], "ب", Script::Arabic).as_deref(),
+        Some("Arabic Lister")
+    );
+    assert_eq!(
+        pick(&["Arabic Morx", "Arabic Plain"], "ب", Script::Arabic).as_deref(),
+        Some("Arabic Plain")
     );
 }
 
