@@ -141,6 +141,12 @@ fn words_wider_than_the_line_break_at_graphemes() {
     // A cluster stays whole: e with two combining marks.
     let text = "e\u{301}\u{302}e";
     assert_eq!(texts(&mono(text, 0.5), text), ["e\u{301}\u{302}", "e"]);
+    // A negative width, −∞ too, counts as 0.
+    for chars in [-3.0, f32::NEG_INFINITY] {
+        let layout = mono("ab", chars);
+        assert_eq!(texts(&layout, "ab"), ["a", "b"]);
+        assert_eq!(layout.width(), 0.0);
+    }
 }
 
 #[test]

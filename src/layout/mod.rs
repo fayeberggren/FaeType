@@ -83,7 +83,8 @@ fn chinese_or_japanese(language: &str) -> bool {
 impl ParagraphLayout {
     /// Lays out `text` in `spans`, which partition it in order, in lines
     /// at most `max_width` pixels wide, except where one grapheme cluster
-    /// is wider; an infinite or NaN width breaks only at mandatory breaks.
+    /// is wider; a negative width counts as 0, and a width of +∞ or NaN
+    /// breaks only at mandatory breaks.
     /// Each bidi paragraph (UAX #9, P1) starts a line and takes
     /// `direction`, or the direction of its first strong character (P2,
     /// P3) when `None`. A text that is empty or ends in a separator ends
@@ -116,7 +117,7 @@ impl ParagraphLayout {
         let max_width = if max_width.is_nan() {
             f32::INFINITY
         } else {
-            max_width
+            max_width.max(0.0)
         };
         let justify = (align == Align::Justify && max_width.is_finite()).then_some(max_width);
         let limit = max_lines.map_or(usize::MAX, NonZeroUsize::get);
