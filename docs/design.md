@@ -372,9 +372,9 @@ Discovery reads Linux font directories and Fontconfig configuration.
 
 | Run | Default face |
 |---|---|
-| Simplified Chinese (`zh-Hans`, `zh-CN`, `zh-SG`) | Noto Sans CJK SC |
+| Simplified Chinese (`zh-Hans`, also `zh-Hans-HK` and `zh-Hans-TW`, `zh-CN`, `zh-SG`) | Noto Sans CJK SC |
 | Traditional Chinese (`zh-Hant`, `zh-TW`) | Noto Sans CJK TC |
-| Hong Kong Chinese (`zh-HK`, `zh-MO`) | Noto Sans CJK HK |
+| Hong Kong Chinese (`zh-HK`, `zh-MO`, `zh-Hant-HK`, `yue`) | Noto Sans CJK HK |
 | Japanese | Noto Sans CJK JP |
 | Korean | Noto Sans CJK KR |
 | Emoji presentation | The `emoji` alias, then Noto Color Emoji |
