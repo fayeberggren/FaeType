@@ -120,9 +120,7 @@ fn is_break(c: char) -> bool {
 
 /// Whether `c` hangs at the end of a line, as layout hangs white space.
 fn is_space(c: char) -> bool {
-    c == '\t'
-        || (props::get(c).general_category == GeneralCategory::Zs
-            && !matches!(c, '\u{A0}' | '\u{1680}' | '\u{2007}' | '\u{202F}'))
+    c == '\t' || (props::get(c).general_category == GeneralCategory::Zs && c != '\u{A0}')
 }
 
 /// The layout invariants (`docs/design.md`, Tests): the lines partition

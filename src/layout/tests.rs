@@ -370,6 +370,10 @@ fn lines_align_without_their_hanging_spaces() {
     let layout = aligned("a\nbbb", f32::INFINITY, ltr, Align::Right);
     assert_eq!(layout.width(), 3.0 * ADVANCE);
     assert_eq!(lefts(&layout)[0], [2.0]);
+    // Other space separators hang too, U+202F NARROW NO-BREAK SPACE among
+    // them, before a separator.
+    let narrow = lefts(&aligned("ab\u{202f}\n", 4.5, ltr, Align::Right));
+    assert_eq!(narrow[0][..2], [2.5, 3.5]);
     // A line wider than the width aligns to the start.
     assert_eq!(
         lefts(&aligned("ab", 0.5, ltr, Align::Right)),

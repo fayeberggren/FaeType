@@ -221,13 +221,10 @@ pub(super) fn is_break(c: char) -> bool {
 }
 
 /// Whether `c` is white space that hangs at the end of a line, as CSS
-/// Text 3 hangs spaces, tabs, and other space separators: a tab or a
-/// `Zs` character other than the no-break spaces and U+1680 OGHAM SPACE
-/// MARK, which has a visible glyph. O(1).
+/// Text 3 (4.1.2) hangs spaces, tabs, and other space separators: a tab
+/// or a `Zs` character other than U+00A0 NO-BREAK SPACE. O(1).
 pub(super) fn is_space(c: char) -> bool {
-    c == '\t'
-        || (props::get(c).general_category == GeneralCategory::Zs
-            && !matches!(c, '\u{A0}' | '\u{1680}' | '\u{2007}' | '\u{202F}'))
+    c == '\t' || (props::get(c).general_category == GeneralCategory::Zs && c != '\u{A0}')
 }
 
 /// The clusters of `glyphs`, shaped from `text[range]` in visual order
