@@ -39,7 +39,7 @@ configuration.
 | Part | Module | Built | Not built yet |
 |---|---|---|---|
 | Containers | `container` | sfnt, TTC/OTC, WOFF, WOFF2 | — |
-| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix` | `BASE`, `MATH`, `COLR`, `CPAL`, `SVG ` |
+| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix`, `COLR`, `CPAL` | `BASE`, `MATH`, `SVG ` |
 | Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision | Grid-fitting analysis |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | — | — | All |
@@ -53,7 +53,8 @@ configuration.
 | Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for grid-fitting mode, foreground colour, stroke style, and SVG pictures by document, size, and scale |
 | Shared cache | — | — | All |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement | Drawing them through the atlas and paint pipeline |
-| Stroker, COLR and SVG colour glyphs, paint pipeline, SVG | — | The XML reader (`xml`) and the PNG and JPEG decoders (`image`) they use | All |
+| COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's ops, the face's colour-format preference ending in the bitmap strikes; the CPU executor with every paint, composite mode, and limit | SVG-in-OpenType; drawing pictures through the atlas |
+| Stroker, SVG | — | The XML reader (`xml`) and the PNG and JPEG decoders (`image`) they use | All |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
 | Budgets | — | — | The benchmarks and budget files |
@@ -574,7 +575,7 @@ evicted entry is rasterised again, never drawn stale.
 
 | Format | Rendering |
 |---|---|
-| COLRv1 | The paint graph (solid, linear, radial, and sweep gradients with extend modes, glyph clips, transforms, composites with every COLRv1 mode, variable paints) evaluated by the paint pipeline; layer depth ≤ 64, ≤ 65,536 paint nodes per glyph, cycle detection on paint references. A glyph without a `ClipBox` whose graph is unbounded under the specification's boundedness rules, `PaintComposite`'s per-mode rules included (`SRC_IN` and `DEST_IN` bounded when either side is, `SRC` and `SRC_OUT` by the source, `DEST` and `DEST_OUT` by the backdrop, `CLEAR` always, the rest when both are), is not drawn, as the specification requires |
+| COLRv1 | The paint graph (solid, linear, radial, and sweep gradients with extend modes, glyph clips, transforms, composites with every COLRv1 mode, variable paints) evaluated by the paint pipeline; layer depth ≤ 64, ≤ 65,536 paint nodes per glyph, cycle detection on paint references; a `PaintColrGlyph` is clipped to the referenced glyph's `ClipBox`, as HarfBuzz, FreeType, and Skia do. A glyph without a `ClipBox` whose graph is unbounded under the specification's boundedness rules, `PaintComposite`'s per-mode rules included (`SRC_IN` and `DEST_IN` bounded when either side is, `SRC` and `SRC_OUT` by the source, `DEST` and `DEST_OUT` by the backdrop, `CLEAR` always, the rest when both are), is not drawn, as the specification requires |
 | COLRv0 | Layered solid glyphs |
 | SVG-in-OpenType | Each document parsed once per font (gzip-compressed documents decompressed); the glyph's element rendered by the SVG renderer |
 | CBDT/CBLC, sbix | Bitmap strikes: PNG (CBDT formats 17–19, sbix `png `) and JPEG (sbix `jpg `); sbix `dupe` followed once; the nearest strike at or above the requested size whose record for the glyph decodes, else the largest that does, with mipmapped scaling, since recent Apple Color Emoji stores some strikes in Apple's undocumented `emjc` format, which FæType does not decode. Each bitmap is [embedded image data](#embedded-images); a glyph whose bitmap is in another format or fails to decode uses the face's outline, else `.notdef` |
@@ -597,7 +598,7 @@ a mask.
 | Executor | The scalar CPU executor writes the finished picture as RGBA8 pixels for an atlas slot, which the caller uploads, or above 256 px for an image of its drawn size. A picture rasterises once per size and is cached, so the GPU kernels stay coverage-only; a caller animating scale draws it once at its largest scale |
 | Colour space | SVG gradient stops interpolate unpremultiplied in sRGB-encoded values and are premultiplied afterwards, as Chromium and resvg (tiny-skia's `gradient.rs`) do, and groups composite premultiplied in sRGB-encoded values, as SVG's initial `color-interpolation` of `sRGB` states. COLR gradients interpolate premultiplied in linear light, as OpenType's CPAL chapter requires, and COLR composites and blends compute in linear light, as the COLR chapter requires. SVG-in-OpenType gradients interpolate premultiplied, as CPAL requires for the SVG table too, in the space `color-interpolation` selects. Filter primitives run in linear light, SVG's initial `color-interpolation-filters`, or in sRGB-encoded values where that property computes to `sRGB`, primitive by primitive as resvg converts them, since Inkscape writes `sRGB` on its filters. The finished picture converts to the atlas encoding, premultiplied in linear light and then sRGB-encoded ([Codecs](codecs.md)), when written, and blends into the scene in linear light like any image |
 | Composite modes | The Porter–Duff operators (clear, source, destination, the four `over`, `in`, `out`, and `atop` pairs, xor, plus) and the separable and non-separable blend modes of W3C Compositing and Blending Level 1, which COLRv1's composite modes and SVG's `mix-blend-mode` both name |
-| Limits | Group depth ≤ 64; every group layer within the 4096 × 4096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB (2²⁴ RGBA8 pixels), where depth and size alone would allow 4 GiB. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it |
+| Limits | Group depth ≤ 64; every group layer within the 4096 × 4096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4096 × 4096) is not counted; one picture takes at most 2³⁰ pixel operations (pixels filled, layers cleared or composited, raster cells resolved); and a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it |
 | Cost | O(paint operations × covered pixels) per picture, once per size |
 
 ## Stroker
@@ -816,11 +817,12 @@ last value run the same code on every level.
   one glyph with Noto Color Emoji in COLRv1 and CBDT forms; newer sequences
   fall back to their components; VS15 sequences select a text face when one
   covers the base; ZWJ sequences a face lacks fall back to their components.
-- **Colour glyphs:** googlefonts/color-fonts' COLRv1 test fonts against
-  Chromium's renders of the same glyphs, captured once and committed, except
-  that gradients and composites compare with an `f64` evaluation of the
-  linear-light rules of the [paint pipeline](#paint-pipeline) wherever a
-  renderer computes otherwise.
+- **Colour glyphs:** googlefonts/color-fonts' COLRv1 test fonts, static and
+  variable, with and without a `ClipList`, every glyph at the default and each
+  axis extreme, against an `f64` evaluation of the COLR rendering rules of the
+  [paint pipeline](#paint-pipeline) with the path renderer's coverage
+  computed exactly, and the variable font against fontTools' static
+  instances.
 - **SVG:** the resvg project's test-suite images, used as data, within the
   supported feature set, within one 8-bit step; documents with scripts, event
   attributes, `foreignObject`, `<style>`, unsupported images, and external

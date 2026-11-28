@@ -38,7 +38,8 @@ when a committed table differs from what the data gives.
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
 | `tests/codec_fuzz.rs` | Seeded mutation fuzzing of every decoder, a fixed iteration count each | The codec corpora |
 | `tests/outlines.rs` | Outlines and advances against fontTools, the overlap test against a brute-force test, WOFF and WOFF2 against their TTF builds | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/` |
-| `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, colour and EBDT bitmaps, metrics, names, and character mapping | `tests/fonts/`, then `harfbuzz` and `katex` |
+| `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, colour glyphs (COLR pictures and colour bitmaps), EBDT bitmaps, metrics, names, and character mapping | `tests/fonts/`, then `harfbuzz`, `katex`, and `color-fonts` |
+| `tests/color.rs` | COLR glyphs against an `f64` evaluation, and the variable font against fontTools' instances | `color-fonts`, the derived `colr-instances` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools; strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
 | `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
 | `tests/layout.rs` | Paragraph layout through the UCD's line-break and bidi files, its invariants, fallback, ligature carets | `ucd`, `harfbuzz`, `tests/fonts/` |
@@ -79,7 +80,8 @@ checked against its SHA-256.
 | `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
 | `harfbuzz` | harfbuzz/harfbuzz at `6aa278829ef3`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tests/layout.rs`, `tools/ucd-gen/` |
 | `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs` |
-| `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/outline-reference.py`, `tools/bitmap-reference.py` |
+| `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs` |
+| `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/outline-reference.py`, `tools/bitmap-reference.py`, `tools/colr-instances.py` |
 | `pngsuite` | PngSuite, the full suite, `www.schaik.com/pngsuite/PngSuite-2017jul19.tgz`; it holds no `cICP` images | PngSuite's free-use notice | `tests/images.rs`, `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `brotli` | google/brotli `tests/testdata` | MIT | `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `libjpeg-turbo` | libjpeg-turbo `testimages/` | IJG and BSD-3-Clause | `tests/images.rs`, `tests/codec_fuzz.rs` |
@@ -94,6 +96,7 @@ when an input it reads was fetched:
 | `djpeg` | Every fetched JPEG decoded with `djpeg -dct int`, its default upsampling, as PNM; a file djpeg rejects gets no reference | libjpeg-turbo's `djpeg` | `tests/images.rs` |
 | `outlines` | fontTools' drawing of every glyph of HarfBuzz's API test fonts and of `tests/fonts/`, at the default location, each named instance, and each axis's extremes | `tools/outline-reference.py` under `python3 -I` | `tests/outlines.rs` |
 | `bitmaps` | fontTools' records of every CBDT and sbix strike of HarfBuzz's API test fonts and in-house shaping fonts | `tools/bitmap-reference.py` under `python3 -I` | `tests/bitmaps.rs` |
+| `colr-instances` | fontTools' static instances of the variable COLRv1 test font at each axis extreme a static font can hold, else halfway | `tools/colr-instances.py` under `python3 -I` | `tests/color.rs` |
 
 The zlib streams of `tests/compression.rs` come from PngSuite's
 compression-level images (`z00`, `z03`, `z06`, `z09`) themselves.
