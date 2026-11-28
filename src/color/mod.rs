@@ -2,9 +2,9 @@
 //! presentation of a glyph, drawn by the [paint pipeline](crate::paint)
 //! into an RGBA picture placed by its bearings.
 //!
-//! `COLR` version 0 glyphs are drawn ([`colr`]). A `COLR` table without a
-//! `CPAL` table is ignored, as the COLR chapter requires, and so is a
-//! malformed one.
+//! `COLR` version 1 is preferred to version 0 ([`colr`]). A `COLR` table
+//! without a `CPAL` table is ignored, as the COLR chapter requires, and so
+//! is a malformed one.
 
 pub mod colr;
 #[cfg(test)]
@@ -43,7 +43,9 @@ pub enum Rendered {
     /// The face has no colour presentation of the glyph: it draws as an
     /// outline.
     Absent,
-    /// It draws nothing: it paints no pixel.
+    /// It draws nothing: it paints no pixel, or its paint graph is
+    /// unbounded without a clip box, which the COLR chapter forbids
+    /// drawing.
     Nothing,
     Picture(ColorPicture),
 }

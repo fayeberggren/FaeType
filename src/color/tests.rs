@@ -1,5 +1,5 @@
-//! COLR glyphs of hand-built faces: version 0 layers, palettes and the
-//! foreground colour, and ignored tables.
+//! COLR glyphs of hand-built faces: version preference, palettes and the
+//! foreground colour, boundedness, ignored subgraphs, and limits.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -9,21 +9,148 @@ use crate::face::{Face, FaceInstance, Scratch};
 use crate::outline::glyf::tests::{simple_glyph, tables};
 use crate::tables::tests::{Bytes, sfnt};
 
-/// A version 0 COLR table of base glyphs and layer records.
-fn colr(bases: &[(u16, u16, u16)], layers: &[(u16, u16)]) -> Vec<u8> {
-    let mut t = Bytes::default();
-    t.u16(0)
-        .u16(bases.len() as u16)
-        .u32(14)
-        .u32(14 + 6 * bases.len() as u32)
-        .u16(layers.len() as u16);
-    for &(glyph, first, count) in bases {
-        t.u16(glyph).u16(first).u16(count);
+/// A paint graph to serialise; children follow their parents.
+#[derive(Clone)]
+pub(crate) enum P {
+    Layers(u32, u8),
+    Solid(u16, i16),
+    Glyph(u16, Box<P>),
+    ColrGlyph(u16),
+    Translate(i16, i16, Box<P>),
+    Composite(u8, Box<P>, Box<P>),
+    Linear([i16; 6], Vec<(i16, u16)>),
+    /// A table of an unknown format.
+    Unknown,
+}
+
+/// The offset in `out` of `p` written there, its children after it.
+fn write(p: &P, out: &mut Bytes) -> usize {
+    let at = out.len();
+    let patch = |out: &mut Bytes, field: usize, child: usize| {
+        let offset = (child - at) as u32;
+        out.0[field..field + 3].copy_from_slice(&offset.to_be_bytes()[1..]);
+    };
+    match p {
+        P::Layers(first, count) => {
+            out.u8(1).u8(*count).u32(*first);
+        }
+        P::Solid(palette, alpha) => {
+            out.u8(2).u16(*palette).i16(*alpha);
+        }
+        P::Glyph(glyph, child) => {
+            out.u8(10).u24(0).u16(*glyph);
+            let c = write(child, out);
+            patch(out, at + 1, c);
+        }
+        P::ColrGlyph(glyph) => {
+            out.u8(11).u16(*glyph);
+        }
+        P::Translate(dx, dy, child) => {
+            out.u8(14).u24(0).i16(*dx).i16(*dy);
+            let c = write(child, out);
+            patch(out, at + 1, c);
+        }
+        P::Composite(mode, source, backdrop) => {
+            out.u8(32).u24(0).u8(*mode).u24(0);
+            let s = write(source, out);
+            patch(out, at + 1, s);
+            let b = write(backdrop, out);
+            patch(out, at + 5, b);
+        }
+        P::Linear(points, stops) => {
+            out.u8(4).u24(16);
+            for &v in points {
+                out.i16(v);
+            }
+            out.u8(0).u16(stops.len() as u16);
+            for &(offset, palette) in stops {
+                out.i16(offset).u16(palette).i16(0x4000);
+            }
+        }
+        P::Unknown => {
+            out.u8(200).u32(0);
+        }
     }
-    for &(glyph, palette) in layers {
-        t.u16(glyph).u16(palette);
+    at
+}
+
+/// A COLR table: version 1 base glyphs and their paints, layers (each a
+/// paint referenced `n` times in a row), clip boxes, and version 0 base
+/// glyphs and layer records.
+pub(crate) fn colr(
+    bases: &[(u16, P)],
+    layers: &[(P, usize)],
+    clips: &[(u16, u16, [i16; 4])],
+    v0: &[(u16, u16, u16)],
+    v0_layers: &[(u16, u16)],
+) -> Vec<u8> {
+    let mut out = Bytes::default();
+    let header = 34;
+    out.bytes(&[0; 34]);
+    let v0_at = out.len();
+    for &(glyph, first, count) in v0 {
+        out.u16(glyph).u16(first).u16(count);
     }
-    t.0
+    let v0_layers_at = out.len();
+    for &(glyph, palette) in v0_layers {
+        out.u16(glyph).u16(palette);
+    }
+    let base_list = out.len();
+    out.u32(bases.len() as u32);
+    for &(glyph, _) in bases {
+        out.u16(glyph).u32(0);
+    }
+    let layer_list = out.len();
+    let total: usize = layers.iter().map(|(_, n)| n).sum();
+    out.u32(total as u32);
+    out.bytes(&vec![0; 4 * total]);
+    let clip_list = out.len();
+    out.u8(1).u32(clips.len() as u32);
+    for &(start, end, _) in clips {
+        out.u16(start).u16(end).u24(0);
+    }
+    for (index, &(_, _, b)) in clips.iter().enumerate() {
+        let at = (out.len() - clip_list) as u32;
+        let field = clip_list + 5 + 7 * index + 4;
+        out.0[field..field + 3].copy_from_slice(&at.to_be_bytes()[1..]);
+        out.u8(1).i16(b[0]).i16(b[1]).i16(b[2]).i16(b[3]);
+    }
+    for (index, (_, paint)) in bases.iter().enumerate() {
+        let at = (write(paint, &mut out) - base_list) as u32;
+        let field = base_list + 4 + 6 * index + 2;
+        out.0[field..field + 4].copy_from_slice(&at.to_be_bytes());
+    }
+    let mut index = 0;
+    for (paint, n) in layers {
+        let at = (write(paint, &mut out) - layer_list) as u32;
+        for _ in 0..*n {
+            let field = layer_list + 4 + 4 * index;
+            out.0[field..field + 4].copy_from_slice(&at.to_be_bytes());
+            index += 1;
+        }
+    }
+    let mut h = Bytes::default();
+    h.u16(1)
+        .u16(v0.len() as u16)
+        .u32(if v0.is_empty() { 0 } else { v0_at as u32 })
+        .u32(if v0_layers.is_empty() {
+            0
+        } else {
+            v0_layers_at as u32
+        })
+        .u16(v0_layers.len() as u16)
+        .u32(base_list as u32)
+        .u32(layer_list as u32)
+        .u32(if clips.is_empty() {
+            0
+        } else {
+            clip_list as u32
+        })
+        .u32(0)
+        .u32(0);
+    assert_eq!(h.len(), header);
+    out.0[..header].copy_from_slice(&h.0);
+    out.0
 }
 
 /// A CPAL table of one palette: opaque red, half-transparent green, and
@@ -114,11 +241,18 @@ fn pixel(p: &ColorPicture, x: i32, y: i32) -> [u8; 4] {
     p.picture.pixels[at..at + 4].try_into().unwrap()
 }
 
+fn glyph_fill(glyph: u16, palette: u16) -> P {
+    P::Glyph(glyph, Box::new(P::Solid(palette, 0x4000)))
+}
+
 #[test]
-fn version_0_layers_stack_in_linear_light() {
+fn version_0_layers_stack_in_linear_light_and_version_1_is_preferred() {
     let table = colr(
-        &[(1, 0, 2), (3, 2, 2)],
-        &[(1, 0), (2, 1), (2, 0xFFFF), (9, 0)],
+        &[(3, glyph_fill(2, 2))],
+        &[],
+        &[],
+        &[(1, 0, 2), (2, 1, 9), (3, 0, 1)],
+        &[(1, 0), (2, 1)],
     );
     let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
     let p = picture(draw(&instance, 1).unwrap());
@@ -134,16 +268,26 @@ fn version_0_layers_stack_in_linear_light() {
         pixel(&p, 2, -5),
         [encode(1.0 - alpha), encode(alpha), 0, 255]
     );
-    // The foreground colour, and a layer glyph past maxp's count.
+    // Glyph 3 has both: version 1's blue square wins.
     let p = picture(draw(&instance, 3).unwrap());
     assert_eq!((p.x, p.y, p.picture.width, p.picture.height), (0, -8, 5, 6));
-    assert_eq!(pixel(&p, 4, -4), [255, 255, 255, 255]);
+    assert_eq!(pixel(&p, 4, -4), [0, 0, 255, 255]);
+    // Glyph 2's records run past the table.
     assert_eq!(draw(&instance, 2), Ok(Rendered::Absent));
 }
 
 #[test]
 fn colour_references_take_the_palette_and_the_foreground() {
-    let table = colr(&[(1, 0, 1), (2, 1, 1)], &[(1, 0xFFFF), (1, 7)]);
+    let table = colr(
+        &[
+            (1, P::Glyph(1, Box::new(P::Solid(0xFFFF, 0x2000)))),
+            (2, P::Glyph(1, Box::new(P::Solid(7, 0x4000)))),
+        ],
+        &[],
+        &[],
+        &[],
+        &[],
+    );
     let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
     let style = Style {
         foreground: [1.0, 1.0, 1.0, 0.5],
@@ -152,23 +296,176 @@ fn colour_references_take_the_palette_and_the_foreground() {
     };
     let rendered = render(&instance, 1, &style, &mut Scratch::default()).unwrap();
     let p = picture(rendered);
-    // White at alpha 0.5, premultiplied in linear light.
-    let c = (crate::image::color::srgb_encode(0.5) * 255.0).round() as u8;
-    assert_eq!(pixel(&p, 5, -5), [c, c, c, 128]);
+    // White at alpha 0.5 × 0.5, premultiplied in linear light.
+    let c = (crate::image::color::srgb_encode(0.25) * 255.0).round() as u8;
+    assert_eq!(pixel(&p, 5, -5), [c, c, c, 64]);
     // An entry past the palette is transparent.
     let p = picture(draw(&instance, 2).unwrap());
     assert!(p.picture.pixels.iter().all(|&v| v == 0));
 }
 
 #[test]
-fn malformed_tables_are_ignored() {
-    // Layers past the records, a COLR table without CPAL, and a truncated
-    // one.
-    let table = colr(&[(1, 0, 3)], &[(1, 0)]);
-    let instance = face(&[(b"COLR", table.clone()), (b"CPAL", cpal())]);
-    assert_eq!(draw(&instance, 1), Ok(Rendered::Absent));
+fn glyphs_without_a_clip_box_draw_only_when_bounded() {
+    let solid = || Box::new(P::Solid(0, 0x4000));
+    let composite = |mode| P::Composite(mode, solid(), Box::new(glyph_fill(2, 2)));
+    let bases = [
+        (1, P::Solid(0, 0x4000)),
+        (2, P::Translate(10, 0, solid())),
+        // SRC, DEST, SRC_IN, SRC_OVER, CLEAR, DEST_OUT, XOR.
+        (3, composite(1)),
+        (4, composite(2)),
+        (5, composite(5)),
+        (6, composite(3)),
+        (7, composite(0)),
+        (8, composite(8)),
+        (9, composite(11)),
+        (10, P::Layers(0, 2)),
+        (11, P::ColrGlyph(1)),
+        (12, P::Solid(1, 0x4000)),
+        (13, P::ColrGlyph(12)),
+    ];
+    let layers = [(glyph_fill(1, 0), 1), (P::Solid(1, 0x4000), 1)];
+    let table = colr(&bases, &layers, &[(12, 12, [0, 0, 500, 500])], &[], &[]);
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+    for glyph in [1, 2, 3, 6, 9, 10, 11] {
+        assert_eq!(
+            draw(&instance, glyph),
+            Ok(Rendered::Nothing),
+            "glyph {glyph}"
+        );
+    }
+    // DEST and DEST_OUT keep the backdrop, the small blue square; SRC_IN
+    // gives red within it.
+    for (glyph, color) in [
+        (4, [0, 0, 255, 255]),
+        (8, [0, 0, 0, 0]),
+        (5, [255, 0, 0, 255]),
+    ] {
+        let p = picture(draw(&instance, glyph).unwrap());
+        assert_eq!(
+            (p.x, p.y, p.picture.width, p.picture.height),
+            (0, -8, 5, 6),
+            "glyph {glyph}"
+        );
+        assert_eq!(pixel(&p, 4, -4), color, "glyph {glyph}");
+    }
+    assert_eq!(draw(&instance, 7), Ok(Rendered::Nothing));
+    // A clip box bounds a glyph's unbounded fill, and the glyph's where
+    // another references it.
+    let half = (crate::image::color::srgb_encode(0.5) * 255.0).round() as u8;
+    for glyph in [12, 13] {
+        let p = picture(draw(&instance, glyph).unwrap());
+        assert_eq!((p.x, p.y, p.picture.width, p.picture.height), (0, -5, 5, 5));
+        assert_eq!(pixel(&p, 2, -2), [0, half, 0, 128]);
+    }
+}
+
+#[test]
+fn a_clip_box_clips_the_glyph() {
+    let table = colr(
+        &[(1, P::Solid(2, 0x4000)), (2, glyph_fill(1, 0))],
+        &[],
+        &[(1, 2, [100, 100, 450, 1000])],
+        &[],
+        &[],
+    );
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+    for glyph in [1, 2] {
+        let p = picture(draw(&instance, glyph).unwrap());
+        assert_eq!(
+            (p.x, p.y, p.picture.width, p.picture.height),
+            (1, -10, 4, 9)
+        );
+        // The clip box's right edge at 4.5 px.
+        assert_eq!(pixel(&p, 4, -5)[3], 128);
+        assert_eq!(pixel(&p, 3, -5)[3], 255);
+    }
+}
+
+#[test]
+fn ill_formed_and_cyclic_paints_are_ignored_with_their_subgraphs() {
+    let bases = [
+        // A cycle through PaintColrLayers: layer 1 is the root itself.
+        (1, P::Layers(0, 2)),
+        // A cycle through PaintColrGlyph, glyph 2 → 3 → 2.
+        (2, P::Layers(2, 2)),
+        (3, P::ColrGlyph(2)),
+        // Layers past the LayerList, an unknown format, a missing base
+        // glyph, and a glyph past maxp's count, beside a good layer.
+        (4, P::Layers(5, 9)),
+        (5, P::Layers(4, 5)),
+    ];
+    let layers = [
+        (glyph_fill(1, 0), 1),
+        (P::Layers(0, 2), 1),
+        (glyph_fill(2, 2), 1),
+        (P::ColrGlyph(3), 1),
+        (glyph_fill(2, 2), 1),
+        (P::Unknown, 1),
+        (P::ColrGlyph(40), 1),
+        (glyph_fill(400, 0), 1),
+        (glyph_fill(2, 0xFFFF), 1),
+    ];
+    let table = colr(&bases, &layers, &[], &[], &[]);
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+    // Layer 1, a PaintColrLayers equal to the root but a separate table,
+    // draws the red square once more before meeting the cycle.
+    let p = picture(draw(&instance, 1).unwrap());
+    assert_eq!(pixel(&p, 5, -5), [255, 0, 0, 255]);
+    let p = picture(draw(&instance, 2).unwrap());
+    assert_eq!((p.x, p.y, p.picture.width, p.picture.height), (0, -8, 5, 6));
+    assert_eq!(pixel(&p, 4, -4), [0, 0, 255, 255]);
+    assert_eq!(draw(&instance, 4), Ok(Rendered::Nothing));
+    let p = picture(draw(&instance, 5).unwrap());
+    assert_eq!(pixel(&p, 4, -4), [255, 255, 255, 255]);
+    // A COLR table without CPAL, or a truncated one, is ignored.
+    let table = colr(&bases, &layers, &[], &[], &[]);
     let instance = face(&[(b"COLR", table.clone())]);
     assert_eq!(draw(&instance, 1), Ok(Rendered::Absent));
-    let instance = face(&[(b"COLR", table[..12].to_vec()), (b"CPAL", cpal())]);
+    let instance = face(&[(b"COLR", table[..20].to_vec()), (b"CPAL", cpal())]);
     assert_eq!(draw(&instance, 1), Ok(Rendered::Absent));
+}
+
+#[test]
+fn deep_or_wide_graphs_abandon_the_glyph() {
+    let nested = |n: usize| {
+        let mut p = glyph_fill(2, 0);
+        for _ in 0..n {
+            p = P::Translate(0, 0, Box::new(p));
+        }
+        p
+    };
+    // The solid sits at depth n + 2.
+    let table = colr(&[(1, nested(62)), (2, nested(63))], &[], &[], &[], &[]);
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+    assert!(matches!(draw(&instance, 1), Ok(Rendered::Picture(_))));
+    assert_eq!(draw(&instance, 2), Err(Error::Graph("paint graph depth")));
+    // n layers each of n leaves: 1 + n + 2n² visits.
+    let wide = |n: u8| {
+        let layers = [
+            (P::Layers(u32::from(n), n), usize::from(n)),
+            (glyph_fill(2, 0), usize::from(n)),
+        ];
+        let table = colr(&[(1, P::Layers(0, n))], &layers, &[], &[], &[]);
+        face(&[(b"COLR", table), (b"CPAL", cpal())])
+    };
+    assert!(matches!(draw(&wide(100), 1), Ok(Rendered::Picture(_))));
+    assert_eq!(
+        draw(&wide(255), 1),
+        Err(Error::Graph("paint tables per glyph"))
+    );
+}
+
+#[test]
+fn gradients_fill_in_paint_space() {
+    // Red at x = 0 to blue at x = 1000, under the glyph.
+    let gradient = P::Linear([0, 0, 1000, 0, 0, 1000], vec![(0, 0), (0x4000, 2)]);
+    let table = colr(&[(1, P::Glyph(1, Box::new(gradient)))], &[], &[], &[], &[]);
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+    let p = picture(draw(&instance, 1).unwrap());
+    let encode = |v: f64| (crate::image::color::srgb_encode(v) * 255.0).round() as u8;
+    for x in 0..10 {
+        let t = (f64::from(x) + 0.5) / 10.0;
+        assert_eq!(pixel(&p, x, -3), [encode(1.0 - t), 0, encode(t), 255]);
+    }
 }
