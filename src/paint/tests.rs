@@ -297,6 +297,49 @@ fn every_mode_matches_its_formula() {
 }
 
 #[test]
+fn non_separable_modes_stay_finite_on_greys() {
+    // Every pair of opaque linear-light greys an 8-bit sRGB value decodes
+    // to, where rounding in SetLum can leave a colour's minimum at its
+    // luminance.
+    let greys: Vec<f64> = (0..=255).map(|v| decode(f64::from(v) / 255.0)).collect();
+    for mode in [Mode::Hue, Mode::Saturation, Mode::Color, Mode::Luminosity] {
+        for &s in &greys {
+            for &b in &greys {
+                let got = blend::composite(
+                    mode,
+                    [s as f32, s as f32, s as f32, 1.0],
+                    [b as f32, b as f32, b as f32, 1.0],
+                );
+                let want = reference(mode, [s; 3], 1.0, [b; 3], 1.0);
+                for k in 0..4 {
+                    assert!(
+                        (f64::from(got[k]) - want[k]).abs() < 1e-5,
+                        "{mode:?} of grey {s} onto grey {b}: {got:?}, expected {want:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nan_inputs_draw_as_zero() {
+    let ops = [
+        fill(Paint::Solid([f32::NAN, 0.5, 0.5, 1.0])),
+        Op::Push(Group {
+            opacity: f32::NAN,
+            mode: Mode::SourceOver,
+            clip: None,
+        }),
+        fill(Paint::Solid([1.0, 1.0, 1.0, f32::NAN])),
+        Op::Pop,
+    ];
+    let picture = run(&ops, 1, 1, Space::Linear);
+    // sRGB 0.5 decodes and encodes back to byte 128.
+    assert_eq!(picture.pixels, [0, 128, 128, 255]);
+}
+
+#[test]
 fn every_mode_composites_a_group_in_linear_light() {
     // A half-covering backdrop group under a full-width source group.
     let (backdrop, source) = ([0.2f32, 0.5, 0.9, 0.8], [0.9f32, 0.3, 0.1, 0.6]);

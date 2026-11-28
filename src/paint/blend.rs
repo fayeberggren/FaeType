@@ -222,15 +222,18 @@ fn lum(c: [f32; 3]) -> f32 {
     0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
 }
 
+/// ClipColor, each scaling skipped when rounding has left the extreme
+/// component at the luminance, where it would divide 0 by 0; the
+/// components are clamped afterwards.
 fn clip_color(c: [f32; 3]) -> [f32; 3] {
     let l = lum(c);
     let n = c[0].min(c[1]).min(c[2]);
     let x = c[0].max(c[1]).max(c[2]);
     let mut c = c;
-    if n < 0.0 {
+    if n < 0.0 && l > n {
         c = c.map(|v| l + (v - l) * l / (l - n));
     }
-    if x > 1.0 {
+    if x > 1.0 && x > l {
         c = c.map(|v| l + (v - l) * (1.0 - l) / (x - l));
     }
     c

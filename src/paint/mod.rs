@@ -54,6 +54,11 @@ pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
 /// of one picture may take: 64 MiB, a template choice.
 pub const MEMORY: u64 = 64 << 20;
 
+/// `v` clamped to 0 to 1, NaN as 0. O(1).
+pub(crate) fn fraction(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+}
+
 /// A straight (unpremultiplied) sRGB-encoded colour with alpha,
 /// `[r, g, b, a]`, each on 0 to 1.
 pub type Color = [f32; 4];
@@ -675,18 +680,17 @@ impl Executor {
         } else {
             parent.dirty.union(&layer.dirty).intersect(&layer.extent)
         };
-        let opacity = group.opacity.clamp(0.0, 1.0);
+        let opacity = fraction(group.opacity);
         for y in region.y0..region.y1 {
             for x in region.x0..region.x1 {
                 let own = layer.index(x, y);
                 let mut effect = clip.as_ref().map_or(1.0, |c| f32::from(c[own]) / 255.0);
                 if let Some((kind, mask)) = &mask {
                     let m = mask.pixels[own];
-                    effect *= match kind {
+                    effect *= fraction(match kind {
                         MaskKind::Alpha => m[3],
                         MaskKind::Luminance => 0.2125 * m[0] + 0.7154 * m[1] + 0.0721 * m[2],
-                    }
-                    .clamp(0.0, 1.0);
+                    });
                 }
                 if effect == 0.0 {
                     continue;
@@ -717,15 +721,15 @@ fn encode_byte(value: f32) -> u8 {
     encode_thresholds().partition_point(|&t| t <= value) as u8
 }
 
-/// Premultiplied layer pixels in `space` as atlas-encoded RGBA8. O(p) for
-/// p pixels.
+/// Premultiplied layer pixels in `space` as atlas-encoded RGBA8, NaN as
+/// 0. O(p) for p pixels.
 fn encode(pixels: &[[f32; 4]], space: Space) -> Vec<u8> {
     let mut out = Vec::with_capacity(pixels.len() * 4);
     for &[r, g, b, a] in pixels {
-        let a = a.clamp(0.0, 1.0);
+        let a = fraction(a);
         let color = [r, g, b].map(|c| match space {
-            Space::Linear => c.clamp(0.0, a),
-            Space::Srgb if a > 0.0 => srgb_decode(f64::from((c / a).clamp(0.0, 1.0))) as f32 * a,
+            Space::Linear => fraction(c).min(a),
+            Space::Srgb if a > 0.0 => srgb_decode(f64::from(fraction(c / a))) as f32 * a,
             Space::Srgb => 0.0,
         });
         out.extend(color.map(encode_byte));

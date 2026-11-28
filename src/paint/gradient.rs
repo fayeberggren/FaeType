@@ -23,7 +23,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::{Affine, Color, Image, Paint, Space, invert};
+use super::{Affine, Color, Image, Paint, Space, fraction, invert};
 use crate::image::color::{srgb_decode, srgb_encode};
 
 /// How a colour line extends past its stops.
@@ -127,11 +127,12 @@ pub(super) fn decode_table() -> &'static [f32; 256] {
     TABLE.get_or_init(|| std::array::from_fn(|i| srgb_decode(i as f64 / 255.0) as f32))
 }
 
-/// A straight sRGB-encoded colour as premultiplied in `space`. O(1).
+/// A straight sRGB-encoded colour as premultiplied in `space`, NaN
+/// components as 0. O(1).
 pub fn premultiply(color: Color, space: Space) -> [f32; 4] {
-    let a = color[3].clamp(0.0, 1.0);
+    let a = fraction(color[3]);
     let c = |v: f32| {
-        let v = v.clamp(0.0, 1.0);
+        let v = fraction(v);
         match space {
             Space::Linear => srgb_decode(f64::from(v)) as f32 * a,
             Space::Srgb => v * a,
@@ -169,7 +170,7 @@ impl Ramp {
         let colors = stops
             .iter()
             .map(|stop| {
-                let c = stop.color.map(|v| v.clamp(0.0, 1.0));
+                let c = stop.color.map(fraction);
                 match line.interpolation {
                     Interpolation::LinearPremultiplied => premultiply(c, Space::Linear),
                     Interpolation::SrgbPremultiplied => premultiply(c, Space::Srgb),
