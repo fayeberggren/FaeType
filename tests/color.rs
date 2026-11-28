@@ -708,7 +708,7 @@ impl Evaluation<'_> {
                 let Some(inverse) = invert(&m) else {
                     return self.shade(none);
                 };
-                if start == end && (line.extend == 1 || line.extend == 2) && stops.len() > 1 {
+                if start == end && (line.extend == 1 || line.extend == 2) {
                     return self.shade(none);
                 }
                 self.shade(|p| {

@@ -796,6 +796,21 @@ fn ill_formed_paints_draw_nothing() {
             line: color_line(Extend::Pad),
             transform: [1.0, 2.0, 2.0, 4.0, 0.0, 0.0],
         }),
+        // Equal sweep angles repeated, even of one stop.
+        Paint::Sweep(Sweep {
+            center: [0.0, 0.0],
+            start: 90.0,
+            end: 90.0,
+            line: ColorLine {
+                stops: vec![Stop {
+                    offset: 0.5,
+                    color: [1.0; 4],
+                }],
+                extend: Extend::Repeat,
+                interpolation: Interpolation::LinearPremultiplied,
+            },
+            transform: IDENTITY,
+        }),
     ];
     for paint in paints {
         let picture = run(&[fill(paint.clone())], 4, 4, Space::Linear);

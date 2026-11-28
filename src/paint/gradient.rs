@@ -19,7 +19,8 @@
 //! at a point is that of the largest ω with r(ω) > 0 whose circle passes
 //! through it. A sweep gradient's offset 0 lies at its start angle and 1
 //! at its end angle, in counter-clockwise degrees in paint space, sampled
-//! over [0°, 360°).
+//! over [0°, 360°); repeated or reflected with equal angles, it draws
+//! nothing.
 
 use std::sync::{Arc, OnceLock};
 
@@ -348,7 +349,7 @@ impl Shader {
             }
             Paint::Sweep(g) => {
                 let ramp = Ramp::new(&g.line, space)?;
-                if g.start == g.end && ramp.extend != Extend::Pad && ramp.offsets.len() > 1 {
+                if g.start == g.end && ramp.extend != Extend::Pad {
                     return None;
                 }
                 Shader::Sweep {
