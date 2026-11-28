@@ -46,8 +46,10 @@
 //!    pixel; then free stems, their lower edge on the grid; then serifs at
 //!    their rounded distance from their stem's edge; then single edges at
 //!    their proportion between the placed edges below and above, rounded
-//!    and kept between them. Every edge lands on a whole pixel within a
-//!    pixel of where it was.
+//!    and kept between them. Last, a stem whose edges were placed apart
+//!    under a pixel from each other gets a pixel at least, its edge
+//!    outside a zone moving from the other, or both placed as a free stem.
+//!    Every edge lands on a whole pixel within a pixel of where it was.
 //! 6. **Points:** a segment's points move with its edge; strong points
 //!    (corners, inflections) take their proportion between the nearest
 //!    edges below and above, each edge's fitted position taken no lower
@@ -117,6 +119,8 @@ struct Edge {
     blue: Option<f32>,
     fitted: f32,
     done: bool,
+    /// Placed as one edge of a stem.
+    in_stem: bool,
 }
 
 #[derive(Debug, Default)]
@@ -563,6 +567,7 @@ fn edges(scratch: &mut Scratch, threshold: f32) {
                 blue: None,
                 fitted: 0.0,
                 done: false,
+                in_stem: false,
             });
         }
         let edge = edges.last_mut().expect("pushed");
@@ -715,6 +720,8 @@ fn fit_edges(scratch: &mut Scratch, standard: Option<f32>, scale: f32, stems: &m
             None => continue,
         }
         edges[other].done = true;
+        edges[low].in_stem = true;
+        edges[high].in_stem = true;
         placed.push((low, high));
     }
     // Free stems.
@@ -737,6 +744,8 @@ fn fit_edges(scratch: &mut Scratch, standard: Option<f32>, scale: f32, stems: &m
         edges[high_index].fitted = fitted_high;
         edges[low_index].done = true;
         edges[high_index].done = true;
+        edges[low_index].in_stem = true;
+        edges[high_index].in_stem = true;
         placed.push((low_index, high_index));
     }
     // Serifs, then single edges.
@@ -803,6 +812,38 @@ fn fit_edges(scratch: &mut Scratch, standard: Option<f32>, scale: f32, stems: &m
     }
     for edge in edges.iter_mut() {
         edge.done = true;
+    }
+    // A stem whose edges were placed apart, on the grid or in zones, gets
+    // a pixel at least: its edge outside a zone moves from the other, or
+    // else both are placed as a free stem.
+    for &index in sorted.iter() {
+        let e = edges[index as usize];
+        let other = e.link as usize;
+        if e.link == NONE || e.in_stem || edges[other].in_stem {
+            continue;
+        }
+        let o = edges[other];
+        let (low, high) = if e.pos <= o.pos {
+            (index as usize, other)
+        } else {
+            (other, index as usize)
+        };
+        let (lo, hi) = (edges[low], edges[high]);
+        if hi.fitted - lo.fitted < 1.0 {
+            let w = width(&lo, &hi);
+            let (a, b) = (lo.pos * scale, hi.pos * scale);
+            let from_high = || Some((place_from(hi.fitted, a, w, false)?, hi.fitted));
+            let from_low = || Some((lo.fitted, place_from(lo.fitted, b, w, true)?));
+            let refit = match (lo.blue, hi.blue) {
+                (_, Some(_)) => from_high().or_else(from_low),
+                (Some(_), None) => from_low(),
+                (None, None) => None,
+            };
+            (edges[low].fitted, edges[high].fitted) = refit.unwrap_or_else(|| place_stem(a, b, w));
+        }
+        edges[low].in_stem = true;
+        edges[high].in_stem = true;
+        placed.push((low, high));
     }
     for &(low, high) in placed.iter() {
         stems.push([edges[low].fitted / scale, edges[high].fitted / scale]);

@@ -396,6 +396,44 @@ fn fits_cff_stems_by_their_masks_and_zones() {
     assert_eq!(fitted.stems.len(), hints.stems.len());
 }
 
+#[test]
+fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
+    // A face whose "x" spans 0 to 460, so its Latin zones put the x-height
+    // at 460 and the baseline at 0, and a bar from 450 to 470: at 20 ppem
+    // its lower edge lies on pixel 9 and its upper edge in the x-height
+    // zone, fitted to pixel 9 as well.
+    let mut load = |_: u16, commands: &mut Vec<Command>| {
+        commands.extend(rectangles(&[(0.0, 0.0, 500.0, 460.0)]));
+        true
+    };
+    let globals = Globals::new(
+        1000,
+        3,
+        |visit| visit(u32::from('x'), 1),
+        &|c| (c == 'x').then_some(1),
+        &mut load,
+        Vec::new(),
+    );
+    let scale = 0.02;
+    let scaled = globals.scaled(scale);
+    let mut commands = rectangles(&[(0.0, 450.0, 400.0, 470.0)]);
+    let mut scratch = Scratch::default();
+    fit(
+        &mut commands,
+        Glyph {
+            id: 2,
+            kind: Kind::Glyf { components: 0 },
+            hints: None,
+        },
+        &globals,
+        &scaled,
+        &mut scratch,
+    );
+    let (low, high) = bounds(&commands);
+    assert_eq!((low * scale, high * scale), (8.0, 9.0));
+    assert_eq!(scratch.stems().len(), 1);
+}
+
 /// A xorshift generator.
 struct Random(u64);
 
