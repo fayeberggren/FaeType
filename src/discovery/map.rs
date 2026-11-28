@@ -52,9 +52,16 @@ impl Mapping {
     /// The file at `path` mapped whole, read-only. An empty file cannot be
     /// mapped and is an error. O(1) plus the kernel's work.
     pub fn open(path: &Path) -> io::Result<Mapping> {
+        // `off_t` is `c_long` only where pointers are 64-bit (not on x32
+        // or 32-bit musl), which the declaration above assumes.
+        if cfg!(not(target_pointer_width = "64")) {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
         let file = File::open(path)?;
         let length = usize::try_from(file.metadata()?.len())
-            .map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge))?;
+            .ok()
+            .filter(|&length| length <= isize::MAX as usize)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::FileTooLarge))?;
         if length == 0 {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
@@ -81,9 +88,10 @@ impl Mapping {
 
 impl AsRef<[u8]> for Mapping {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: `mmap` returned `length` readable bytes at `pointer`,
-        // mapped until `drop`, and a package-managed file is replaced, not
-        // written, so they do not change while borrowed.
+        // SAFETY: `mmap` returned `length` readable bytes at `pointer`, at
+        // most `isize::MAX`, mapped until `drop`, and a package-managed
+        // file is replaced, not written, so they do not change while
+        // borrowed.
         unsafe { std::slice::from_raw_parts(self.pointer.cast::<u8>(), self.length) }
     }
 }
@@ -98,11 +106,12 @@ impl Drop for Mapping {
     }
 }
 
-/// Whether the font at `path`, its links followed, lies in a
-/// package-managed directory, so it is mapped rather than read.
-/// O(path length) plus the kernel's work.
+/// Whether the font at `path` is mapped rather than read: it lies, its
+/// links followed, in a package-managed directory, on a target that maps
+/// files. O(path length) plus the kernel's work.
 pub fn package_managed(path: &Path) -> bool {
-    std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(PACKAGE_MANAGED))
+    cfg!(target_pointer_width = "64")
+        && std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(PACKAGE_MANAGED))
 }
 
 #[cfg(test)]

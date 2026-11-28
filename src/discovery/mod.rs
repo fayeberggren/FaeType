@@ -26,12 +26,11 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 pub use cache::Corrupt;
 pub use config::{Config, Diagnostics, MAX_DEPTH};
@@ -197,8 +196,14 @@ pub struct FontCollection {
     records: Vec<Arc<FaceRecord>>,
     families: HashMap<String, Vec<FaceId>>,
     loaded: Vec<OnceLock<Option<Arc<Face>>>>,
+    /// The bytes of the files whose faces are loaded, by path.
+    files: Mutex<HashMap<PathBuf, Weak<FileBytes>>>,
     report: ScanReport,
 }
+
+/// A file's bytes, shared by the faces loaded from it.
+type FileBytes = dyn AsRef<[u8]> + Send + Sync;
+type Shared = Arc<FileBytes>;
 
 impl std::fmt::Debug for FontCollection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -238,6 +243,10 @@ impl FontCollection {
         )
     }
 
+    /// The collection of a walk against `old`, reusing the faces
+    /// `previous` loaded from unchanged files. O(d + f) stats, plus the
+    /// configuration, the reads, the cache file, and O(F × k) for F faces
+    /// of k family names.
     fn build(
         options: Options,
         old: &Index,
@@ -329,41 +338,23 @@ impl FontCollection {
             records,
             families,
             loaded,
+            files: Mutex::new(HashMap::new()),
             report,
         }
     }
 
-    /// The face `id`, mapped or read whole and parsed on first use; `None`
-    /// when its file cannot be read, has changed size or modification time
-    /// since the scan, or does not parse, the failure logged once. O(file bytes + as for [`Face::parse`]) once.
+    /// The face `id`, parsed on first use from its file's bytes, which the
+    /// faces of one file share while any is loaded; `None` when the file
+    /// cannot be read, has changed size or modification time since the
+    /// scan, or does not parse, the failure logged once. O(file bytes + as
+    /// for [`Face::parse`]) once.
     pub fn face(&self, id: FaceId) -> Option<Arc<Face>> {
         let record = self.records.get(id.0 as usize)?;
         self.loaded[id.0 as usize]
             .get_or_init(|| {
-                let unchanged = fs::metadata(&record.path).is_ok_and(|meta| {
-                    meta.len() == record.size && scan::mtime(&meta) == record.mtime
+                let loaded = self.file_bytes(record).and_then(|bytes| {
+                    Face::parse_shared(bytes, record.index).map_err(|_| "does not parse")
                 });
-                let loaded = if !unchanged {
-                    Err("unreadable or changed")
-                } else if map::package_managed(&record.path) {
-                    map::Mapping::open(&record.path)
-                        .ok()
-                        .filter(|mapping| mapping.as_ref().len() as u64 == record.size)
-                        .ok_or("unreadable or changed")
-                        .and_then(|mapping| {
-                            Face::parse_shared(Arc::new(mapping), record.index)
-                                .map_err(|_| "does not parse")
-                        })
-                } else {
-                    fs::read(&record.path)
-                        .ok()
-                        .filter(|data| data.len() as u64 == record.size)
-                        .ok_or("unreadable or changed")
-                        .and_then(|data| {
-                            Face::parse(Cow::Owned(data), record.index)
-                                .map_err(|_| "does not parse")
-                        })
-                };
                 match loaded {
                     Ok(face) => Some(Arc::new(face)),
                     Err(reason) => {
@@ -378,6 +369,38 @@ impl FontCollection {
                 }
             })
             .clone()
+    }
+
+    /// The bytes of `record`'s file: those another face of the file holds,
+    /// else the file mapped when it lies under `/usr/share` and read whole
+    /// otherwise, checked against the size and time the scan saw.
+    /// O(file bytes) when read.
+    fn file_bytes(&self, record: &FaceRecord) -> Result<Shared, &'static str> {
+        let lock = || self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(bytes) = lock().get(&record.path).and_then(Weak::upgrade) {
+            return Ok(bytes);
+        }
+        const CHANGED: &str = "unreadable or changed";
+        let unchanged = fs::metadata(&record.path)
+            .is_ok_and(|meta| meta.len() == record.size && scan::mtime(&meta) == record.mtime);
+        if !unchanged {
+            return Err(CHANGED);
+        }
+        let bytes: Shared = if map::package_managed(&record.path) {
+            let mapping = map::Mapping::open(&record.path).map_err(|_| CHANGED)?;
+            if mapping.as_ref().len() as u64 != record.size {
+                return Err(CHANGED);
+            }
+            Arc::new(mapping)
+        } else {
+            let data = fs::read(&record.path).map_err(|_| CHANGED)?;
+            if data.len() as u64 != record.size {
+                return Err(CHANGED);
+            }
+            Arc::new(data)
+        };
+        lock().insert(record.path.clone(), Arc::downgrade(&bytes));
+        Ok(bytes)
     }
 
     pub fn config(&self) -> &Config {

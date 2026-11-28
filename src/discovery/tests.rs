@@ -116,6 +116,8 @@ struct Spec {
     instances: Vec<(u16, Vec<f32>)>,
     /// More name records.
     names: Vec<(u16, String)>,
+    /// A `CFF ` table that does not parse, so the face fails to load.
+    broken: bool,
 }
 
 impl Default for Spec {
@@ -135,6 +137,7 @@ impl Default for Spec {
             axes: Vec::new(),
             instances: Vec::new(),
             names: Vec::new(),
+            broken: false,
         }
     }
 }
@@ -266,6 +269,9 @@ fn font(spec: &Spec) -> Vec<u8> {
     }
     if spec.morx {
         tables.push((b"morx", vec![0, 2, 0, 0, 0, 0, 0, 0]));
+    }
+    if spec.broken {
+        tables.push((b"CFF ", vec![1, 0, 4, 4]));
     }
     if spec.colr {
         tables.push((b"COLR", vec![0; 14]));
@@ -1844,6 +1850,35 @@ fn records_woff_faces_as_their_sfnt() {
         collection.face(FaceId(at as u32)).unwrap().glyph('c'),
         Some(3)
     );
+}
+
+#[test]
+fn passes_over_faces_that_fail_to_load() {
+    let root = TempDir::new("broken");
+    let broken = Spec {
+        broken: true,
+        ..spec("Family", "ab")
+    };
+    let bold = Spec {
+        weight: 700,
+        ..spec("Family", "ab")
+    };
+    let collection = collection_of(
+        &root,
+        "",
+        &[("0.ttf", font(&broken)), ("1.ttf", font(&bold))],
+    );
+    // The regular face is recorded, since recording reads no outlines,
+    // but does not load.
+    assert_eq!(collection.faces().len(), 2);
+    assert!(collection.faces()[0].outlines);
+    let found = collection.match_face(&Query::family("Family")).unwrap();
+    assert_eq!(found.face, FaceId(1));
+    assert!(collection.face(FaceId(0)).is_none());
+    let fallback = collection
+        .fallback(&Query::family("Family"), "a", Script::Latin, "", false)
+        .unwrap();
+    assert_eq!(fallback.face, FaceId(1));
 }
 
 #[test]

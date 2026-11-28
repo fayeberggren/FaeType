@@ -432,12 +432,21 @@ impl FontCollection {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The face of `family` that `query`'s style selects. O(f) for the
-    /// family's f faces.
+    /// Whether face `id` has not failed to load; CSS treats a face whose
+    /// font data is invalid as absent. O(1).
+    fn usable(&self, id: FaceId) -> bool {
+        !matches!(self.loaded[id.0 as usize].get(), Some(None))
+    }
+
+    /// The face of `family` that `query`'s style selects among those that
+    /// have not failed to load. O(f) for the family's f faces.
     fn select_in(&self, family: &str, query: &Query) -> Option<(FaceId, f32, f32, Chosen)> {
         let faces = self.family(family);
         select(
-            faces.iter().map(|&id| (id, &*self.records[id.0 as usize])),
+            faces
+                .iter()
+                .filter(|&&id| self.usable(id))
+                .map(|&id| (id, &*self.records[id.0 as usize])),
             query,
         )
     }
@@ -477,14 +486,21 @@ impl FontCollection {
 
     /// The face for `query`: its families after the pattern rules, the
     /// first with faces narrowed by style; `None` when no family has
-    /// faces. O(r + f) for the rules' cost r and the family's f faces.
+    /// faces. The face is loaded, and one that fails to load is passed
+    /// over. O(r + f) for the rules' cost r and the family's f faces, and
+    /// a face load, again for each face that fails.
     pub fn match_face(&self, query: &Query) -> Option<Match> {
         let pattern = self.edited(&query.families, query);
-        pattern
-            .family
-            .iter()
-            .find_map(|family| self.select_in(family, query))
-            .map(|selected| self.finish(&pattern, selected))
+        loop {
+            let found = pattern
+                .family
+                .iter()
+                .find_map(|family| self.select_in(family, query))
+                .map(|selected| self.finish(&pattern, selected))?;
+            if self.face(found.face).is_some() {
+                return Some(found);
+            }
+        }
     }
 
     /// The face for `cluster`, a grapheme cluster of a run of `script` in
@@ -494,10 +510,30 @@ impl FontCollection {
     /// the Linux default for the run (the CJK face of its language, else
     /// of the caller's interface language, else of the locale's, the
     /// `emoji` alias and Noto Color Emoji, or the `sans-serif` alias), then
-    /// any face; `None` when no face covers it. O(r + f × n) for the rules'
-    /// cost r, f faces in the families tried, and n characters, and O(F ×
-    /// n) over all F faces when the last step runs.
+    /// any face; `None` when no face covers it. The face is loaded, and one
+    /// that fails to load is passed over. O(r + f × n) for the rules' cost
+    /// r, f faces in the families tried, and n characters, and O(F × n)
+    /// over all F faces when the last step runs, again for each face that
+    /// fails to load.
     pub fn fallback(
+        &self,
+        query: &Query,
+        cluster: &str,
+        script: Script,
+        language: &str,
+        emoji: bool,
+    ) -> Option<Match> {
+        loop {
+            let found = self.fallback_once(query, cluster, script, language, emoji)?;
+            if self.face(found.face).is_some() {
+                return Some(found);
+            }
+        }
+    }
+
+    /// [`FontCollection::fallback`] among the faces that have not failed
+    /// to load. O(as for it, once).
+    fn fallback_once(
         &self,
         query: &Query,
         cluster: &str,
@@ -552,13 +588,14 @@ impl FontCollection {
             .records
             .iter()
             .enumerate()
-            .filter(|(_, face)| covers(face, cluster))
+            .filter(|&(id, face)| self.usable(FaceId(id as u32)) && covers(face, cluster))
             .min_by_key(|&(id, face)| (rank(face, &tags), id))?;
         let record = &self.records[first];
         let key = record.family_names.first().map(|name| family_key(name));
         let family: Vec<(FaceId, &FaceRecord)> = match key.and_then(|key| self.families.get(&key)) {
             Some(ids) => ids
                 .iter()
+                .filter(|&&id| self.usable(id))
                 .map(|&id| (id, &*self.records[id.0 as usize]))
                 .filter(|(_, face)| covers(face, cluster))
                 .collect(),
