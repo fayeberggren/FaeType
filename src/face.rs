@@ -25,7 +25,8 @@ use super::container::{self, Format};
 use super::fit::{self, Globals, Mode, blues::Blues};
 use super::flatten::{self, Polygons};
 use super::outline::{
-    Command, Hints, IDENTITY, Info, Kind, Pen, Setting, Transform, cff, glyf, variation,
+    Command, Hints, IDENTITY, Info, Kind, Pen, Point, Setting, Transform, apply, cff, glyf,
+    variation,
 };
 use super::overlap;
 use super::raster::{Line, Raster, SUPERSAMPLE, UNIT};
@@ -790,6 +791,37 @@ impl FaceInstance {
         Ok(info)
     }
 
+    /// Draws `glyph` under `transform` as [`FaceInstance::outline`] does,
+    /// grid-fitted under `mode` at `size` device pixels per em before the
+    /// transform, which is then that size's. O(as for
+    /// [`FaceInstance::fitted_outline`]).
+    fn draw(
+        &self,
+        glyph: u16,
+        size: f32,
+        mode: Mode,
+        transform: Transform,
+        scratch: &mut Scratch,
+        out: &mut Vec<Command>,
+    ) -> Result<Info> {
+        if mode == Mode::None {
+            return self.outline(glyph, transform, scratch, out);
+        }
+        let start = out.len();
+        let info = self.fitted_outline(glyph, size, mode, scratch, out)?;
+        let map = |p: Point| apply(&transform, p);
+        for command in &mut out[start..] {
+            *command = match *command {
+                Command::Move(p) => Command::Move(map(p)),
+                Command::Line(p) => Command::Line(map(p)),
+                Command::Quad(c, p) => Command::Quad(map(c), map(p)),
+                Command::Cubic(c0, c1, p) => Command::Cubic(map(c0), map(c1), map(p)),
+                Command::Close => Command::Close,
+            };
+        }
+        Ok(info)
+    }
+
     /// The extents of `glyph` in font units, as HarfBuzz gives them: for a
     /// `glyf` glyph at the default location, its header's bounds with
     /// `hmtx`'s left side bearing; otherwise the bounds of its outline's
@@ -864,9 +896,24 @@ impl FaceInstance {
         scratch: &mut Scratch,
         polygons: &mut Polygons,
     ) -> Result<Info> {
+        self.fitted_polygons(glyph, 0.0, Mode::None, transform, scratch, polygons)
+    }
+
+    /// [`FaceInstance::polygons`] grid-fitted under `mode` at `size` device
+    /// pixels per em before `transform`, which is then that size's. O(p +
+    /// s), plus the fitting's O(p log p) under [`Mode::Light`].
+    fn fitted_polygons(
+        &self,
+        glyph: u16,
+        size: f32,
+        mode: Mode,
+        transform: Transform,
+        scratch: &mut Scratch,
+        polygons: &mut Polygons,
+    ) -> Result<Info> {
         let mut commands = std::mem::take(&mut scratch.commands);
         commands.clear();
-        let info = self.outline(glyph, transform, scratch, &mut commands);
+        let info = self.draw(glyph, size, mode, transform, scratch, &mut commands);
         if info.is_ok() {
             flatten::flatten(&commands, polygons);
         }
@@ -895,17 +942,18 @@ impl FaceInstance {
     /// The coverage lines of `glyph` at `size` device pixels per em, its
     /// pen at `phase` device pixels right of and below a whole pixel, into
     /// `lines`, relative to its raster's corner and four times as large
-    /// when the entry supersamples; `None` when it covers no pixel or its
-    /// raster passes 2²⁰ px a side. A glyph
-    /// whose outline fails draws the face's `.notdef`, the failure logged
-    /// once per face, and nothing when `.notdef` fails too. O(p + s log s)
-    /// for p outline points and s flattened segments, the overlap test's
-    /// cost.
+    /// when the entry supersamples, grid-fitted under `mode` before the
+    /// phase offset; `None` when it covers no pixel or its raster passes
+    /// 2²⁰ px a side. A glyph whose outline fails draws the face's
+    /// `.notdef`, the failure logged once per face, and nothing when
+    /// `.notdef` fails too. O(p log p + s log s) for p outline points and s
+    /// flattened segments, the fitting's and the overlap test's cost.
     pub fn raster(
         &self,
         glyph: u16,
         size: f32,
         phase: [f32; 2],
+        mode: Mode,
         scratch: &mut Scratch,
         lines: &mut Vec<Line>,
     ) -> Option<GlyphRaster> {
@@ -914,12 +962,13 @@ impl FaceInstance {
         let transform = [scale, 0.0, 0.0, -scale, phase[0], phase[1]];
         let mut polygons = std::mem::take(&mut scratch.polygons);
         polygons.clear();
-        let info = match self.polygons(glyph, transform, scratch, &mut polygons) {
+        let info = match self.fitted_polygons(glyph, size, mode, transform, scratch, &mut polygons)
+        {
             Ok(info) => info,
             Err(error) => {
                 face.log_once(glyph, error);
                 polygons.clear();
-                match self.polygons(0, transform, scratch, &mut polygons) {
+                match self.fitted_polygons(0, size, mode, transform, scratch, &mut polygons) {
                     Ok(info) => info,
                     Err(_) => {
                         scratch.polygons = polygons;
@@ -1079,7 +1128,7 @@ mod tests {
         // 10 px per em a quarter pixel right: x from 0.25 to 10.25 px, y
         // from −10 to 0.
         let square = face
-            .raster(1, 10.0, [0.25, 0.0], &mut scratch, &mut lines)
+            .raster(1, 10.0, [0.25, 0.0], Mode::None, &mut scratch, &mut lines)
             .unwrap();
         assert_eq!(
             square,
@@ -1101,7 +1150,7 @@ mod tests {
         );
         lines.clear();
         assert!(
-            face.raster(2, 10.0, [0.0, 0.0], &mut scratch, &mut lines)
+            face.raster(2, 10.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines)
                 .unwrap()
                 .overlap
         );
@@ -1114,13 +1163,13 @@ mod tests {
         lines.clear();
         assert!(
             !face
-                .raster(3, 10.0, [0.0, 0.0], &mut scratch, &mut lines)
+                .raster(3, 10.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines)
                 .unwrap()
                 .overlap
         );
         // The empty .notdef covers nothing.
         assert_eq!(
-            face.raster(0, 10.0, [0.0, 0.0], &mut scratch, &mut lines),
+            face.raster(0, 10.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines),
             None
         );
     }
@@ -1133,7 +1182,7 @@ mod tests {
         let mut lines = Vec::new();
         // Past the glyph count, glyph 5 draws the empty .notdef.
         assert_eq!(
-            face.raster(5, 10.0, [0.0, 0.0], &mut scratch, &mut lines),
+            face.raster(5, 10.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines),
             None
         );
         // unitsPerEm 15 rejects the face.

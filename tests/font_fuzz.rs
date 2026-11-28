@@ -5,11 +5,13 @@
 //! generator seeded by the iteration, opens every face of the result (up
 //! to four), and at random coordinates loads the outlines, advances,
 //! rasters, colour glyphs (COLR pictures and colour bitmaps), and `EBDT`
-//! bitmaps of its first glyphs and some random ones, and reads its
-//! metrics, names, and character mapping, checking that nothing panics
-//! and that every raster and picture stays within the size it reports. A failure prints the iteration, which reproduces its
-//! input. Missing fetched corpora print "not run"; the test-font seeds
-//! always run.
+//! bitmaps of its first glyphs and some random ones, every other glyph
+//! grid-fitted, and reads its metrics, names, and character mapping,
+//! checking that nothing panics, that every raster and picture stays
+//! within the size it reports, and that fitting moves no point
+//! horizontally and none by more than a pixel vertically. A failure
+//! prints the iteration, which reproduces its input. Missing fetched
+//! corpora print "not run"; the test-font seeds always run.
 
 use std::borrow::Cow;
 use std::fs;
@@ -22,7 +24,8 @@ use faetype::bitmap::{self, EmbeddedBitmap};
 use faetype::color::{self, Rendered, Style};
 use faetype::container;
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::outline::IDENTITY;
+use faetype::fit::Mode;
+use faetype::outline::{Command, IDENTITY};
 use faetype::raster::{SUPERSAMPLE, UNIT};
 
 /// Mutated inputs in all.
@@ -90,6 +93,38 @@ fn mutate(input: &[u8], random: &mut Random) -> Vec<u8> {
 }
 
 /// Exercises every face of `data`. O(faces × glyphs tried × their cost).
+/// Checks that `fitted`, `unfitted` grid-fitted at `scale` pixels per font
+/// unit, has the same commands and x coordinates, and no y more than a
+/// pixel away. O(n) for n commands.
+fn moved_within_a_pixel(
+    unfitted: &[Command],
+    fitted: &[Command],
+    scale: f32,
+) -> Result<(), String> {
+    let points = |command: &Command| -> Vec<[f32; 2]> {
+        match *command {
+            Command::Move(p) | Command::Line(p) => vec![p],
+            Command::Quad(c, p) => vec![c, p],
+            Command::Cubic(c0, c1, p) => vec![c0, c1, p],
+            Command::Close => Vec::new(),
+        }
+    };
+    if unfitted.len() != fitted.len() {
+        return Err("fitting changed the commands".into());
+    }
+    for (a, b) in unfitted.iter().zip(fitted) {
+        if std::mem::discriminant(a) != std::mem::discriminant(b) {
+            return Err(format!("fitting changed {a:?} into {b:?}"));
+        }
+        for (p, q) in points(a).into_iter().zip(points(b)) {
+            if p[0] != q[0] || !((q[1] - p[1]) * scale).abs().le(&(1.0 + 1e-3)) {
+                return Err(format!("fitting moved {p:?} to {q:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
     let faces = container::faces(data).unwrap_or(1).min(4);
     for index in 0..faces {
@@ -110,6 +145,7 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
         let instance = FaceInstance::new(face.clone(), &settings);
         let mut scratch = Scratch::default();
         let mut commands = Vec::new();
+        let mut fitted = Vec::new();
         let mut lines = Vec::new();
         let count = face.glyph_count;
         let random_glyphs: Vec<u16> = (0..8)
@@ -141,7 +177,23 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
                 }
             }
             let _ = bitmap::coverage_glyph(&face, glyph, size, EmbeddedBitmap::default());
-            if let Some(raster) = instance.raster(glyph, size, phase, &mut scratch, &mut lines) {
+            let mode = if glyph % 2 == 0 {
+                Mode::Light
+            } else {
+                Mode::None
+            };
+            if mode == Mode::Light {
+                fitted.clear();
+                let loaded = instance.fitted_outline(glyph, size, mode, &mut scratch, &mut fitted);
+                if loaded.is_ok() {
+                    let scale = size / f32::from(face.units_per_em());
+                    moved_within_a_pixel(&commands, &fitted, scale)
+                        .map_err(|error| format!("glyph {glyph} at {size} ppem: {error}"))?;
+                }
+            }
+            if let Some(raster) =
+                instance.raster(glyph, size, phase, mode, &mut scratch, &mut lines)
+            {
                 let factor = if raster.overlap {
                     SUPERSAMPLE as i32
                 } else {

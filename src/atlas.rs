@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 
 use super::face::FaceInstance;
+use super::fit::Mode;
 use super::raster::{FillRule, Path};
 
 /// A page's side in pixels.
@@ -69,12 +70,13 @@ pub enum Key {
     },
     /// Coverage glyph `glyph` of `instance` at `size` quarter device
     /// pixels per em, its pen `phase` quarter pixels right of (bits 0 and
-    /// 1) and below (bits 2 and 3) a whole pixel.
+    /// 1) and below (bits 2 and 3) a whole pixel, grid-fitted under `fit`.
     Glyph {
         instance: FaceInstance,
         glyph: u16,
         size: u32,
         phase: u8,
+        fit: Mode,
     },
     /// A finished color picture, by its image's ID.
     Picture(u64),
