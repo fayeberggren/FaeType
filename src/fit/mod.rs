@@ -111,8 +111,9 @@ pub struct Glyph<'a> {
 /// Fits `commands`, an outline in font units of `glyph`, at `scaled`'s
 /// size: by the glyph's CFF stem hints when it has horizontal ones, which
 /// are then rewritten to their fitted positions, and else by outline
-/// analysis against `globals`. Only y coordinates change. O(p log p) for
-/// p points, plus O(m × h) for m hint masks over h ≤ 96 stems.
+/// analysis against `globals`; an outline with a coordinate that is not
+/// finite is left alone. Only y coordinates change. O(p log p) for p
+/// points, plus O(m × h) for m hint masks over h ≤ 96 stems.
 pub fn fit(
     commands: &mut [Command],
     glyph: Glyph,
@@ -126,7 +127,8 @@ pub fn fit(
         return;
     }
     scratch.points.load(commands);
-    if scratch.points.is_empty() {
+    let finite = |values: &[f32]| values.iter().all(|value| value.is_finite());
+    if scratch.points.is_empty() || !finite(&scratch.points.x) || !finite(&scratch.points.y) {
         return;
     }
     let hinted = match glyph.hints {

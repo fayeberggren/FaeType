@@ -33,8 +33,9 @@ pub struct Scratch {
 /// Fits `points` by the horizontal stems of `hints` against `blues` at
 /// `scale` pixels per font unit, and rewrites those stems at their fitted
 /// positions, pushing each fitted stem's edges onto `stems`; `false`, with
-/// nothing changed, when the glyph has no horizontal stem. O(h log h + m ×
-/// h + p log h) for h ≤ 96 stems, m masks, and p points.
+/// nothing changed, when the glyph has no horizontal stem among its first
+/// 96, the most a mask can name. O(h log h + m × h + p log h) for h ≤ 96
+/// stems, m masks, and p points.
 pub fn fit(
     points: &mut Points,
     hints: &mut Hints,
@@ -44,7 +45,7 @@ pub fn fit(
     stems: &mut Vec<[f32; 2]>,
 ) -> bool {
     scratch.edges.clear();
-    for (index, stem) in hints.stems.iter().enumerate() {
+    for (index, stem) in hints.stems.iter().enumerate().take(MAX_STEMS) {
         if !stem.horizontal {
             continue;
         }
@@ -103,6 +104,35 @@ pub fn fit(
     if scratch.edges.is_empty() {
         return false;
     }
+    // The stems at their fitted positions, and their edges as placed, from
+    // the edges in stem order, a stem's one or two together.
+    let mut at = 0;
+    while at < scratch.edges.len() {
+        let first = scratch.edges[at];
+        let stem = &mut hints.stems[first.stem];
+        match scratch
+            .edges
+            .get(at + 1)
+            .filter(|edge| edge.stem == first.stem)
+        {
+            Some(second) => {
+                let (low, high) = (first.fitted / scale, second.fitted / scale);
+                stem.position = low;
+                stem.width = high - low;
+                stems.push([low, high]);
+                at += 2;
+            }
+            None => {
+                let edge = first.fitted / scale;
+                stem.position = if stem.width == -21.0 {
+                    edge + 21.0
+                } else {
+                    edge
+                };
+                at += 1;
+            }
+        }
+    }
     scratch
         .edges
         .sort_by(|a, b| a.original.total_cmp(&b.original));
@@ -122,27 +152,6 @@ pub fn fit(
         }
         let y = points.y[point] * scale;
         points.y[point] = map(&scratch.active, y) / scale;
-    }
-    // The stems at their fitted positions, and their edges as placed.
-    for (index, stem) in hints.stems.iter_mut().enumerate() {
-        let mut fitted = scratch.edges.iter().filter(|edge| edge.stem == index);
-        let (Some(first), second) = (fitted.next(), fitted.next()) else {
-            continue;
-        };
-        match second {
-            Some(second) => {
-                let (low, high) = if first.original <= second.original {
-                    (first.fitted, second.fitted)
-                } else {
-                    (second.fitted, first.fitted)
-                };
-                stem.position = low / scale;
-                stem.width = (high - low) / scale;
-                stems.push([low / scale, high / scale]);
-            }
-            None if stem.width == -21.0 => stem.position = first.fitted / scale + 21.0,
-            None => stem.position = first.fitted / scale,
-        }
     }
     true
 }
