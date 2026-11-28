@@ -183,7 +183,7 @@ fn is_block(c: char) -> bool {
 /// O(clusters).
 fn justification(text: &str, logical: &[(usize, &Cluster)], room: f32) -> Vec<f32> {
     let mut extras = vec![0.0; logical.len()];
-    let Some(last) = logical.iter().rposition(|(_, c)| c.kind == Kind::Content) else {
+    let Some(last) = logical.iter().rposition(|(_, c)| !c.kind.hangs()) else {
         return extras;
     };
     let first_char = |cluster: &Cluster| text[cluster.range.clone()].chars().next();
@@ -267,7 +267,7 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
     let hang: f32 = logical
         .iter()
         .rev()
-        .take_while(|(_, c)| c.kind != Kind::Content)
+        .take_while(|(_, c)| c.kind.hangs())
         .map(|(_, c)| c.advance)
         .sum();
     let content: f32 = logical.iter().map(|(_, c)| c.advance).sum::<f32>() - hang;

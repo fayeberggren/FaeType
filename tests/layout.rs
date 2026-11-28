@@ -210,7 +210,7 @@ fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Resu
         .chain(bidi::paragraphs(input).map(|range| range.end))
         .filter(|&at| at < len)
         .collect();
-    let free = ParagraphLayout::new(input, &spans, f32::INFINITY, None, Align::Start);
+    let free = ParagraphLayout::new(input, &spans, f32::INFINITY, None, None, Align::Start);
     let ends: BTreeSet<usize> = free
         .lines()
         .iter()
@@ -264,7 +264,7 @@ fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Resu
         previous = at;
     }
     let width = 1.5 * widest + 1.0;
-    let wrapped = ParagraphLayout::new(input, &spans, width, None, Align::Start);
+    let wrapped = ParagraphLayout::new(input, &spans, width, None, None, Align::Start);
     for line in wrapped.lines() {
         let end = line.range.end;
         if end < len && !usable.contains(&end) {
@@ -329,6 +329,7 @@ fn bidi_case(
         &spans(input, &[mono], 16.0),
         f32::INFINITY,
         direction,
+        None,
         Align::Start,
     );
     let [line] = layout.lines() else {
@@ -415,6 +416,7 @@ fn fallback(fonts: &Path) -> Option<Result<String, String>> {
         &spans(text, &chain, 20.0),
         f32::INFINITY,
         None,
+        None,
         Align::Start,
     );
     let [line] = layout.lines() else {
@@ -477,6 +479,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
             &spans(text, &[face], size),
             f32::INFINITY,
             None,
+            None,
             Align::Start,
         );
         let line = &layout.lines()[0];
@@ -509,6 +512,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
         "fi",
         &spans("fi", &[&roboto], 1000.0),
         f32::INFINITY,
+        None,
         None,
         Align::Start,
     );

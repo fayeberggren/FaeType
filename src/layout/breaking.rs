@@ -9,7 +9,9 @@
 //! opportunity that fits breaks at the last grapheme boundary that does,
 //! as CSS `overflow-wrap: anywhere`, after at least one grapheme cluster,
 //! taking the white space after it. Opportunities inside a cluster are not
-//! taken: a cluster's glyphs stay on one line.
+//! taken: a cluster's glyphs stay on one line. The last line a line limit
+//! keeps shows the grapheme clusters from its start that fit beside the
+//! ellipsis.
 
 use std::ops::Range;
 
@@ -98,24 +100,31 @@ impl Breaker<'_> {
         &self.shaped[item].clusters[index]
     }
 
-    /// The paragraph's lines. O(c) for its c clusters, plus the reshaping
-    /// of the pieces that unsafe breaks cut: at most one piece at each end
-    /// of each candidate break of a line tried, O(b × p × applied
-    /// lookups) for a line with b candidates and pieces p characters long.
-    pub fn lines(&self) -> Vec<Broken> {
-        let order: Vec<(usize, usize)> = (self.first..self.last)
+    /// The paragraph's clusters in logical order, as (item, cluster)
+    /// indices. O(c) for its c clusters.
+    fn order(&self) -> Vec<(usize, usize)> {
+        (self.first..self.last)
             .flat_map(|item| (0..self.shaped[item].clusters.len()).map(move |c| (item, c)))
-            .collect();
+            .collect()
+    }
+
+    /// The paragraph's first `limit` lines. O(c) for its c clusters, plus
+    /// the reshaping of the pieces that unsafe breaks cut: at most one
+    /// piece at each end of each candidate break of a line tried, O(b × p
+    /// × applied lookups) for a line with b candidates and pieces p
+    /// characters long.
+    pub fn lines(&self, limit: usize) -> Vec<Broken> {
+        let order = self.order();
         let mut lines = Vec::new();
         let mut first = 0;
-        while first < order.len() {
+        while first < order.len() && lines.len() < limit {
             let start = self.cluster(order[first]).range.start;
             let end_at = |next: usize| self.cluster(order[next - 1]).range.end;
             let chosen = self
                 .candidates(&order, first)
                 .into_iter()
                 .rev()
-                .find_map(|next| Some((next, self.fit(start..end_at(next))?)));
+                .find_map(|next| Some((next, self.fit(start..end_at(next), self.max_width)?)));
             let (next, pieces) = match chosen {
                 Some(chosen) => chosen,
                 None => self.emergency(&order, first),
@@ -188,7 +197,7 @@ impl Breaker<'_> {
         let fitting = ends
             .iter()
             .rev()
-            .find_map(|&next| Some((next, self.fit(start..end_at(next))?)));
+            .find_map(|&next| Some((next, self.fit(start..end_at(next), self.max_width)?)));
         let (mut next, pieces) = fitting.unwrap_or_else(|| {
             // A paragraph's last cluster ends at a grapheme boundary.
             let next = ends.first().copied().unwrap_or(order.len());
@@ -208,14 +217,51 @@ impl Breaker<'_> {
         }
     }
 
-    /// The pieces of the line `range` when they fit the width: always
-    /// when both ends are safe breaks, whose pieces' advances are those
-    /// the candidates measured, else by the reshaped pieces' content.
-    /// O(range) plus the reshaping.
-    fn fit(&self, range: Range<usize>) -> Option<Vec<Shaped>> {
+    /// The pieces of the line `range` when they fit `width`: always when
+    /// both ends are safe breaks, whose pieces' advances are those the
+    /// candidates measured, else by the reshaped pieces' content. O(range)
+    /// plus the reshaping.
+    fn fit(&self, range: Range<usize>, width: f32) -> Option<Vec<Shaped>> {
         let exact = self.unsafe_at(range.start) || self.unsafe_at(range.end);
         let pieces = self.pieces(range);
-        (!exact || content_width(&pieces) <= self.max_width).then_some(pieces)
+        (!exact || content_width(&pieces) <= width).then_some(pieces)
+    }
+
+    /// The visible part of the last line of a layout its line limit cuts,
+    /// which starts at byte offset `start`, a cluster boundary: the
+    /// grapheme clusters from there whose advance fits `width`, up to the
+    /// paragraph's first separator, without the white space they end with;
+    /// none when even the first does not fit. Returns where the hidden text
+    /// starts and the visible pieces. O(clusters up to the cut) plus
+    /// [`Breaker::fit`]'s reshaping for each grapheme boundary tried.
+    pub fn truncate(&self, start: usize, width: f32) -> (usize, Vec<Shaped>) {
+        let order = self.order();
+        let first = order.partition_point(|&at| self.cluster(at).range.start < start);
+        let mut advance = 0.0;
+        let mut ends = Vec::new();
+        for (k, &at) in order.iter().enumerate().skip(first) {
+            let cluster = self.cluster(at);
+            advance += cluster.advance;
+            if cluster.kind == Kind::Break || advance > width {
+                break;
+            }
+            if self.flag(cluster.range.end) & GRAPHEME != 0 {
+                ends.push(k + 1);
+            }
+        }
+        for mut next in ends.into_iter().rev() {
+            while next > first && self.cluster(order[next - 1]).kind == Kind::Space {
+                next -= 1;
+            }
+            if next == first {
+                break;
+            }
+            let end = self.cluster(order[next - 1]).range.end;
+            if let Some(pieces) = self.fit(start..end, width) {
+                return (end, pieces);
+            }
+        }
+        (start, Vec::new())
     }
 
     /// Whether a line break at byte offset `at` cuts an item where its

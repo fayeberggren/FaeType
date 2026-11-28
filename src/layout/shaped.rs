@@ -40,6 +40,16 @@ pub(super) enum Kind {
     /// A line or paragraph separator, which ends its line, advances
     /// nothing, and draws nothing.
     Break,
+    /// The ellipsis ending the last line of a layout that its line limit
+    /// cuts, standing for the text it hides.
+    Ellipsis,
+}
+
+impl Kind {
+    /// Whether a cluster of this kind hangs at the end of a line.
+    pub fn hangs(self) -> bool {
+        matches!(self, Kind::Space | Kind::Break)
+    }
 }
 
 /// The glyphs of one cluster.
@@ -157,6 +167,45 @@ pub(super) fn shape_range(
         item: index,
         glyphs: shaped.glyphs,
         clusters,
+        scale,
+    }
+}
+
+/// The ellipsis U+2026 shaped in `item`'s face and direction with
+/// `style`: one cluster of kind [`Kind::Ellipsis`] over the item's range,
+/// the text it hides. O(1).
+pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped {
+    let size = pixels(style);
+    let run = Run {
+        text: "\u{2026}",
+        range: 0..'\u{2026}'.len_utf8(),
+        script: Script::Common,
+        language: &style.language,
+        direction: if item.rtl() {
+            Direction::RightToLeft
+        } else {
+            Direction::LeftToRight
+        },
+        size: size.round().min(f32::from(u16::MAX)) as u16,
+    };
+    let shaped = shape::shape(&item.face, &run, &[]);
+    let scale = size / f32::from(shaped.units_per_em.max(1));
+    let advance = shaped
+        .glyphs
+        .iter()
+        .map(|g| g.x_advance as f32)
+        .sum::<f32>()
+        * scale;
+    Shaped {
+        item: index,
+        clusters: vec![Cluster {
+            range: item.range.clone(),
+            glyphs: 0..shaped.glyphs.len(),
+            advance,
+            unsafe_before: false,
+            kind: Kind::Ellipsis,
+        }],
+        glyphs: shaped.glyphs,
         scale,
     }
 }

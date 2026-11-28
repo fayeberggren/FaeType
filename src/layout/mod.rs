@@ -1,9 +1,10 @@
 //! Paragraph layout (`docs/design.md`, Paragraph layout): a text with
 //! style spans resolved into bidi paragraphs and levels (UAX #9),
-//! itemized by paragraph, style span, bidi level, script, and face,
-//! shaped in each item's direction, broken into lines, and each line
-//! reordered into glyph runs, justified, and aligned; then hit-tested
-//! from points to cursors and cursors to carets.
+//! itemised by paragraph, style span, bidi level, script, and face,
+//! shaped in each item's direction, and broken into lines, up to a line
+//! limit that ends the last with an ellipsis; each line reordered into
+//! glyph runs, justified, and aligned; then hit-tested from points to
+//! cursors and from cursors to carets.
 
 mod breaking;
 mod hit;
@@ -11,16 +12,18 @@ pub mod itemize;
 mod line;
 mod shaped;
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
 use crate::face::FaceInstance;
 use crate::shape::{Direction, Feature};
 use crate::unicode::bidi::{self, Paragraph};
+use crate::unicode::props::Script;
 
 use breaking::{Breaker, Broken};
 pub use hit::{Affinity, Caret, CaretRect, Cursor};
 pub use line::{Glyph, GlyphRun, Line};
-use shaped::{Item, is_break, pixels, shape_range};
+use shaped::{Item, is_break, pixels, shape_ellipsis, shape_range};
 
 /// How a span's characters are shaped. Discovery resolves a family list,
 /// weight, width, slope, and variations to the fallback chain.
@@ -67,6 +70,7 @@ pub struct ParagraphLayout {
     width: f32,
     text_len: usize,
     height: f32,
+    truncated: bool,
 }
 
 /// Whether BCP 47 `language` is Chinese or Japanese, for line breaking's
@@ -83,8 +87,15 @@ impl ParagraphLayout {
     /// Each bidi paragraph (UAX #9, P1) starts a line and takes
     /// `direction`, or the direction of its first strong character (P2,
     /// P3) when `None`. A text that is empty or ends in a separator ends
-    /// with an empty line. Lines align by `align` in `max_width`, or in
-    /// the widest line's content when that is infinite. O(n × faces) to
+    /// with an empty line. With `max_lines`, text past that many lines is
+    /// hidden: the last line keeps the grapheme clusters from its start
+    /// that fit with an ellipsis, U+2026 in the first face of its first
+    /// span's chain that has it, up to its paragraph's end and without the
+    /// white space they end with, and the ellipsis follows them at the
+    /// paragraph's level, so at the end of the paragraph's own direction;
+    /// that line's range runs to the text's end, the ellipsis standing for
+    /// what it hides. Lines align by `align` in `max_width`, or in the
+    /// widest line's content when that is infinite. O(n × faces) to
     /// itemize, plus the shaping of the items and [`Breaker::lines`]'
     /// reshaping.
     ///
@@ -97,6 +108,7 @@ impl ParagraphLayout {
         spans: &[StyleSpan],
         max_width: f32,
         direction: Option<Direction>,
+        max_lines: Option<NonZeroUsize>,
         align: Align,
     ) -> ParagraphLayout {
         check_spans(text, spans);
@@ -105,12 +117,15 @@ impl ParagraphLayout {
         } else {
             max_width
         };
+        let justify = (align == Align::Justify && max_width.is_finite()).then_some(max_width);
+        let limit = max_lines.map_or(usize::MAX, NonZeroUsize::get);
         let base = direction.map(|d| u8::from(d == Direction::RightToLeft));
         let mut items: Vec<Item> = Vec::new();
         let mut shaped = Vec::new();
         let mut lines: Vec<Line> = Vec::new();
         let mut top = 0.0;
         let mut last_level = base.unwrap_or(0);
+        let mut truncated = false;
         for range in bidi::paragraphs(text) {
             let paragraph = Paragraph::new(&text[range.clone()], base);
             last_level = paragraph.level;
@@ -138,18 +153,14 @@ impl ParagraphLayout {
                 flags: &flags,
                 max_width,
             };
-            let context = line::Context {
-                text,
-                items: &items,
-                spans,
-                level: paragraph.level,
-                empty: empty_metrics(spans, range.start),
-                justify: (align == Align::Justify && max_width.is_finite()).then_some(max_width),
-                flags: &flags,
-                flags_start: range.start,
-            };
+            let context = line_context(text, &items, spans, &paragraph, &flags, &range, justify);
             let mut char_start = 0;
-            for broken in breaker.lines() {
+            let mut cut_from = None;
+            for broken in breaker.lines(limit - lines.len()) {
+                if lines.len() + 1 == limit && broken.range.end < text.len() {
+                    cut_from = Some(broken.range.start);
+                    break;
+                }
                 let count = text[broken.range.clone()].chars().count();
                 let levels = paragraph.line_levels(char_start..char_start + count);
                 char_start += count;
@@ -157,8 +168,42 @@ impl ParagraphLayout {
                 top += line.height();
                 lines.push(line);
             }
+            let Some(start) = cut_from else {
+                continue;
+            };
+            // The last line: what fits from `start` with the ellipsis.
+            let span = spans.partition_point(|span| span.range.end <= start);
+            let style = &spans[span].style;
+            let face = style.faces.iter().find(|f| f.glyph('\u{2026}').is_some());
+            let mut ellipsis = Item {
+                range: start..start,
+                face: face.unwrap_or(&style.faces[0]).clone(),
+                script: Script::Common,
+                span,
+                level: paragraph.level,
+            };
+            let mut shaped_ellipsis = shape_ellipsis(items.len(), &ellipsis, style);
+            let room = max_width - shaped_ellipsis.clusters[0].advance;
+            let (cut, mut pieces) = breaker.truncate(start, room);
+            ellipsis.range = cut..text.len();
+            shaped_ellipsis.clusters[0].range = cut..text.len();
+            pieces.push(shaped_ellipsis);
+            items.push(ellipsis);
+            let count = text[start..cut].chars().count();
+            let levels = paragraph.line_levels(char_start..char_start + count);
+            let context = line_context(text, &items, spans, &paragraph, &flags, &range, None);
+            let broken = Broken {
+                range: start..text.len(),
+                pieces,
+                hard: true,
+            };
+            let line = line::place(&context, broken, &levels, top);
+            top += line.height();
+            lines.push(line);
+            truncated = true;
+            break;
         }
-        if text.chars().next_back().is_none_or(is_break) {
+        if !truncated && lines.len() < limit && text.chars().next_back().is_none_or(is_break) {
             let broken = Broken {
                 range: text.len()..text.len(),
                 pieces: Vec::new(),
@@ -191,7 +236,13 @@ impl ParagraphLayout {
             width,
             text_len: text.len(),
             height: top,
+            truncated,
         }
+    }
+
+    /// Whether the line limit hides text behind an ellipsis.
+    pub fn truncated(&self) -> bool {
+        self.truncated
     }
 
     /// The lines, from the top.
@@ -291,6 +342,29 @@ fn empty_metrics(spans: &[StyleSpan], at: usize) -> [f32; 3] {
         let scale = pixels(&span.style) / f32::from(face.face().units_per_em().max(1));
         line::metrics(face, scale)
     })
+}
+
+/// What placing the lines of the bidi paragraph `text[range]` reads.
+/// O(spans).
+fn line_context<'a>(
+    text: &'a str,
+    items: &'a [Item],
+    spans: &'a [StyleSpan],
+    paragraph: &Paragraph,
+    flags: &'a [u8],
+    range: &Range<usize>,
+    justify: Option<f32>,
+) -> line::Context<'a> {
+    line::Context {
+        text,
+        items,
+        spans,
+        level: paragraph.level,
+        empty: empty_metrics(spans, range.start),
+        justify,
+        flags,
+        flags_start: range.start,
+    }
 }
 
 #[cfg(test)]

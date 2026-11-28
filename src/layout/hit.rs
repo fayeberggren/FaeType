@@ -12,7 +12,7 @@ use crate::tables::layout::Gdef;
 use super::ParagraphLayout;
 use super::breaking::GRAPHEME;
 use super::line::{Context, Line, VisualCluster};
-use super::shaped::{Cluster, Shaped, pixels};
+use super::shaped::{Cluster, Kind, Shaped, pixels};
 
 /// Which line a cursor at a soft line break belongs to: the line after
 /// it (downstream) or the line before it (upstream).
@@ -65,7 +65,8 @@ fn lig_carets(face: &FaceInstance, glyph: u16, size: f32) -> Option<Vec<f32>> {
 /// after its start. A ligature glyph's carets place them when there is
 /// one per boundary or one per character boundary, counted from the
 /// glyph's leading side; otherwise they divide the cluster's advance
-/// equally from its leading side. O(cluster bytes + glyphs + carets).
+/// equally from its leading side. An ellipsis has none: the text it hides
+/// has no stops. O(cluster bytes + glyphs + carets).
 pub(super) fn stops(
     context: &Context,
     piece: &Shaped,
@@ -73,6 +74,9 @@ pub(super) fn stops(
     left: f32,
     rtl: bool,
 ) -> Vec<(usize, f32)> {
+    if cluster.kind == Kind::Ellipsis {
+        return Vec::new();
+    }
     let inside: Vec<usize> = (cluster.range.start + 1..cluster.range.end)
         .filter(|&at| {
             context

@@ -34,12 +34,24 @@ fn directed(text: &str, chars: f32, direction: Option<Direction>) -> ParagraphLa
 
 /// [`directed`] with lines aligned by `align`.
 fn aligned(text: &str, chars: f32, direction: Option<Direction>, align: Align) -> ParagraphLayout {
+    limited(text, chars, direction, align, None)
+}
+
+/// [`aligned`] in at most `max_lines` lines.
+fn limited(
+    text: &str,
+    chars: f32,
+    direction: Option<Direction>,
+    align: Align,
+    max_lines: Option<usize>,
+) -> ParagraphLayout {
     let [mono, ..] = faces();
     let spans = [StyleSpan {
         range: 0..text.len(),
         style: style(&[&mono], MONO),
     }];
-    ParagraphLayout::new(text, &spans, chars * ADVANCE, direction, align)
+    let max_lines = max_lines.and_then(NonZeroUsize::new);
+    ParagraphLayout::new(text, &spans, chars * ADVANCE, direction, max_lines, align)
 }
 
 /// The left edge of each glyph of each line, in advances.
@@ -196,7 +208,7 @@ fn clusters_fall_back_through_the_chain() {
         range: 0..text.len(),
         style: style(&[&mono, &neue], 20.0),
     }];
-    let layout = ParagraphLayout::new(text, &spans, f32::INFINITY, None, Align::Start);
+    let layout = ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start);
     let runs = &layout.lines()[0].runs;
     let faces: Vec<(bool, Vec<usize>)> = runs
         .iter()
@@ -231,7 +243,7 @@ fn neue(text: &str, width: f32) -> ParagraphLayout {
         range: 0..text.len(),
         style: style(&[&neue], 1000.0),
     }];
-    ParagraphLayout::new(text, &spans, width, None, Align::Start)
+    ParagraphLayout::new(text, &spans, width, None, None, Align::Start)
 }
 
 #[test]
@@ -387,23 +399,54 @@ fn soft_broken_lines_justify() {
     assert_eq!(lefts(&layout)[0], [-1.0, 0.0, 1.0, 2.5, 3.5, 4.5]);
 }
 
+/// A text laid out in Comic Mono: its width in advances, base direction,
+/// alignment, and line limit.
+type Case = (&'static str, f32, Option<Direction>, Align, Option<usize>);
+
 /// Layouts that hit-testing must invert: wrapped, bidi, justified,
-/// centred, with separators and an empty last line.
+/// centred, truncated, with separators and an empty last line.
 fn hit_cases() -> Vec<(String, ParagraphLayout)> {
     let ltr = Some(Direction::LeftToRight);
-    let cases: [(&str, f32, Option<Direction>, Align); 7] = [
-        ("ab cd ef", 3.5, ltr, Align::Start),
-        ("ab \u{5d0}\u{5d1} cd", f32::INFINITY, None, Align::Start),
-        ("\u{5d0}\u{5d1} ab 12 \u{5d2}", 4.5, None, Align::Right),
-        ("aa bb cc dd", 8.5, ltr, Align::Justify),
-        ("e\u{301}x\ny\r\n", 10.0, ltr, Align::Center),
-        ("", 5.0, None, Align::Start),
-        ("abcdef", 2.5, Some(Direction::RightToLeft), Align::End),
+    let cases: [Case; 9] = [
+        ("ab cd ef", 3.5, ltr, Align::Start, None),
+        (
+            "ab \u{5d0}\u{5d1} cd",
+            f32::INFINITY,
+            None,
+            Align::Start,
+            None,
+        ),
+        (
+            "\u{5d0}\u{5d1} ab 12 \u{5d2}",
+            4.5,
+            None,
+            Align::Right,
+            None,
+        ),
+        ("aa bb cc dd", 8.5, ltr, Align::Justify, None),
+        ("e\u{301}x\ny\r\n", 10.0, ltr, Align::Center, None),
+        ("", 5.0, None, Align::Start, None),
+        (
+            "abcdef",
+            2.5,
+            Some(Direction::RightToLeft),
+            Align::End,
+            None,
+        ),
+        ("aaa bbb ccc ddd eee", 8.0, ltr, Align::Center, Some(2)),
+        (
+            "\u{5d0}\u{5d1}\u{5d2} \u{5d3}\u{5d4}\u{5d5}",
+            4.5,
+            None,
+            Align::Start,
+            Some(1),
+        ),
     ];
     cases
         .into_iter()
-        .map(|(text, chars, direction, align)| {
-            (text.to_string(), aligned(text, chars, direction, align))
+        .map(|(text, chars, direction, align, max_lines)| {
+            let layout = limited(text, chars, direction, align, max_lines);
+            (text.to_string(), layout)
         })
         .collect()
 }
@@ -460,7 +503,8 @@ fn every_cluster_appears_once() {
 #[test]
 fn cursors_round_trip_through_carets() {
     for (text, layout) in hit_cases() {
-        let unidirectional = !text.chars().any(|c| ('\u{5d0}'..='\u{5ea}').contains(&c));
+        let unidirectional =
+            !layout.truncated() && !text.chars().any(|c| ('\u{5d0}'..='\u{5ea}').contains(&c));
         for line in layout.lines() {
             for cursor in cursors(&text, line) {
                 let caret = layout.caret(cursor);
@@ -564,4 +608,80 @@ fn affinity_picks_the_line_at_a_soft_break() {
     assert_eq!(layout.hit_test(10.0 * ADVANCE, 1.0).offset, 2);
     // Below the last line, the last line.
     assert_eq!(layout.hit_test(0.0, 1e6).offset, 3);
+}
+
+#[test]
+fn a_line_limit_ends_the_last_line_with_an_ellipsis() {
+    let [mono, ..] = faces();
+    let ellipsis = mono.glyph('\u{2026}').unwrap_or(0);
+    let ltr = Some(Direction::LeftToRight);
+    // Each line's glyphs as (cluster, glyph), and the lines' ranges.
+    let glyphs = |layout: &ParagraphLayout| -> Vec<Vec<(usize, u16)>> {
+        let line = |line: &Line| {
+            let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+            glyphs.map(|g| (g.cluster, g.id)).collect()
+        };
+        layout.lines().iter().map(line).collect()
+    };
+    let ranges = |layout: &ParagraphLayout| -> Vec<(usize, usize)> {
+        layout
+            .lines()
+            .iter()
+            .map(|l| (l.range.start, l.range.end))
+            .collect()
+    };
+    let a = mono.glyph('a').unwrap();
+    // "aaa bbb " over "ccc ddd": the ellipsis takes the space's place,
+    // standing for the rest of the text.
+    let text = "aaa bbb ccc ddd";
+    let layout = limited(text, 8.0, ltr, Align::Start, Some(1));
+    assert!(layout.truncated());
+    assert_eq!(ranges(&layout), [(0, text.len())]);
+    let line = &glyphs(&layout)[0];
+    assert_eq!(line.len(), 8);
+    assert_eq!(line[0], (0, a));
+    assert_eq!(line[7], (7, ellipsis));
+    // Later lines past the limit go; the last kept line takes what fits
+    // with the ellipsis, even past its own break.
+    let layout = limited("aa bbbbbb", 6.5, ltr, Align::Start, Some(1));
+    assert_eq!(glyphs(&layout)[0].last(), Some(&(5, ellipsis)));
+    let layout = limited(text, 8.0, ltr, Align::Start, Some(2));
+    assert_eq!(ranges(&layout), [(0, 8), (8, text.len())]);
+    assert!(!layout.truncated());
+    // A grapheme boundary inside a word, when the word does not fit.
+    let layout = limited("abcdef", 3.0, ltr, Align::Start, Some(1));
+    assert_eq!(glyphs(&layout)[0].len(), 3);
+    assert_eq!(glyphs(&layout)[0][2], (2, ellipsis));
+    // A separator ends the visible text.
+    let layout = limited("ab\ncd", f32::INFINITY, ltr, Align::Start, Some(1));
+    assert_eq!(ranges(&layout), [(0, 5)]);
+    assert_eq!(glyphs(&layout)[0][2], (2, ellipsis));
+    // Nothing hidden, nothing to mark: the text fits, or only the empty
+    // line after a final separator goes.
+    assert!(!limited("abc", 10.0, ltr, Align::Start, Some(1)).truncated());
+    let layout = limited("ab\n", 10.0, ltr, Align::Start, Some(1));
+    assert!(!layout.truncated());
+    assert_eq!(ranges(&layout), [(0, 3)]);
+    // Without room for any cluster, the ellipsis alone.
+    let layout = limited("abc", 0.5, ltr, Align::Start, Some(1));
+    assert_eq!(glyphs(&layout), [vec![(0, ellipsis)]]);
+    // Right to left, the ellipsis ends the line on the left.
+    let text = "\u{5d0}\u{5d1}\u{5d2} \u{5d3}\u{5d4}\u{5d5}";
+    let layout = limited(text, 4.5, None, Align::Start, Some(1));
+    let clusters: Vec<usize> = glyphs(&layout)[0].iter().map(|g| g.0).collect();
+    assert_eq!(clusters, [6, 4, 2, 0]);
+    assert_eq!(glyphs(&layout)[0][0].1, ellipsis);
+    assert_eq!(lefts(&layout)[0], [1.5, 2.5, 3.5, 4.5].map(|x| x - 1.0));
+    // The ellipsis comes from the first face of the chain that has it.
+    let [mono, _, neue, _] = faces();
+    let text = "abc def";
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style: style(&[&mono, &neue], MONO),
+    }];
+    let one = NonZeroUsize::new(1);
+    let layout = ParagraphLayout::new(text, &spans, 5.0 * ADVANCE, ltr, one, Align::Start);
+    let last = layout.lines()[0].runs.last().expect("an ellipsis run");
+    assert!(last.face == neue && neue.glyph('\u{2026}').is_some());
+    assert_eq!(last.glyphs[0].id, neue.glyph('\u{2026}').unwrap());
 }
