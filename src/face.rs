@@ -1195,6 +1195,29 @@ mod tests {
     }
 
     #[test]
+    fn rasters_glyphs_grid_fitted_under_light_fitting() {
+        // At 10.25 px per em the square spans 10.25 rows unfitted; fitted,
+        // its top lands on row 10 and it covers 10 rows.
+        let face = instance(font());
+        let mut scratch = Scratch::default();
+        let mut lines = Vec::new();
+        let unfitted = face
+            .raster(1, 10.25, [0.0, 0.0], Mode::None, &mut scratch, &mut lines)
+            .unwrap();
+        assert_eq!((unfitted.raster.y, unfitted.raster.height), (-11, 11));
+        lines.clear();
+        let fitted = face
+            .raster(1, 10.25, [0.0, 0.0], Mode::Light, &mut scratch, &mut lines)
+            .unwrap();
+        assert_eq!((fitted.raster.y, fitted.raster.height), (-10, 10));
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.y0 % UNIT == 0 && line.y1 % UNIT == 0)
+        );
+    }
+
+    #[test]
     fn draws_notdef_for_a_glyph_that_fails_and_rejects_bad_required_tables() {
         let mut data = font();
         let face = instance(data.clone());
