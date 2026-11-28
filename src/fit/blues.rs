@@ -6,8 +6,8 @@
 //! |---|---|
 //! | `BlueValues` | At most 7 pairs; the first a bottom zone (the baseline), the rest top zones |
 //! | `OtherBlues` | At most 5 pairs, bottom zones |
-//! | Pairs | An odd last value, a pair whose first value exceeds its second, a non-finite value, or a zone overlapping an earlier one is dropped; values clamped to ±16 em |
-//! | `BlueScale` | Default 0.039625; a value that is not positive and finite takes the default; at most 1 ÷ the tallest zone, so overshoots are suppressed only while every zone is under a pixel |
+//! | Pairs | An odd last value, a pair whose first value exceeds its second, a non-finite value, or a zone overlapping one before it (BlueValues, then OtherBlues) is dropped; values clamped to ±16 em |
+//! | `BlueScale` | Default 0.039625; a value that is not positive and finite takes the default; under 1 ÷ the tallest zone, so overshoots are suppressed only while every zone is under a pixel |
 //! | `BlueShift` | Default 7; at least 0 |
 //! | `BlueFuzz` | Default 1; at least 0, and at most (g − 1) ÷ 2 for the smallest gap g between zones, which must lie 2 × `BlueFuzz` + 1 apart |
 
@@ -81,20 +81,22 @@ impl Blues {
                 });
             }
         }
-        zones.sort_by(|a, b| a.low.total_cmp(&b.low));
+        // In the order given, BlueValues' baseline first, a zone
+        // overlapping one kept is dropped.
         let mut kept: Vec<Zone> = Vec::with_capacity(zones.len());
         for zone in zones {
-            if kept.last().is_none_or(|last| zone.low > last.high) {
+            if kept.iter().all(|k| zone.low > k.high || zone.high < k.low) {
                 kept.push(zone);
             }
         }
+        kept.sort_by(|a, b| a.low.total_cmp(&b.low));
         let tallest = kept.iter().map(|z| z.high - z.low).fold(0.0, f32::max);
         let mut scale = values
             .blue_scale
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(DEFAULT_BLUE_SCALE);
         if tallest > 0.0 {
-            scale = scale.min(1.0 / tallest);
+            scale = scale.min((1.0 - f32::EPSILON) / tallest);
         }
         let shift = values
             .blue_shift

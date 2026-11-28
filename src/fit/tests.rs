@@ -75,6 +75,11 @@ fn clamps_blue_values_to_the_specification_s_ranges() {
     );
     let zones: Vec<_> = blues.zones.iter().map(|z| (z.low, z.high)).collect();
     assert_eq!(zones, [(-16_000.0, -16_000.0), (-15.0, 0.0), (5.0, 8.0)]);
+    // Of overlapping zones, BlueValues' baseline stays over an OtherBlues
+    // pair below it.
+    let blues = Blues::new(&values(&[-15.0, 0.0], &[-20.0, -5.0]), 16_000.0);
+    let zones: Vec<_> = blues.zones.iter().map(|z| (z.low, z.high)).collect();
+    assert_eq!(zones, [(-15.0, 0.0)]);
     // Past 7 pairs and 5 pairs the rest is ignored.
     let many: Vec<f32> = (0..20).map(|i| 100.0 * i as f32).collect();
     let blues = Blues::new(&values(&many[..], &many[..]), 16_000.0);
@@ -92,7 +97,7 @@ fn clamps_blue_values_to_the_specification_s_ranges() {
         },
         16_000.0,
     );
-    assert_eq!(blues.scale, 1.0 / 40.0);
+    assert!(blues.scale < 1.0 / 40.0 && blues.scale > 0.0249);
     assert_eq!(blues.shift, 0.0);
     assert_eq!(blues.fuzz, 4.5);
     let blues = Blues::new(
