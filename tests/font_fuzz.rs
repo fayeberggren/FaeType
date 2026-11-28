@@ -1,13 +1,13 @@
 //! Seeded mutation fuzzing of font opening, outlines, and rasters: the
 //! test fonts in `tests/fonts/`, and when `tools/fetch-data.sh` has fetched them, the
-//! HarfBuzz API test fonts and KaTeX's WOFF and WOFF2 fonts, each at most
-//! 64 KiB. Each of a fixed number of iterations mutates one seed with a
+//! HarfBuzz API test fonts, KaTeX's WOFF and WOFF2 fonts, and the COLRv1
+//! test fonts of googlefonts/color-fonts, each at most 64 KiB. Each of a fixed number of iterations mutates one seed with a
 //! generator seeded by the iteration, opens every face of the result (up
 //! to four), and at random coordinates loads the outlines, advances,
-//! rasters, and colour and `EBDT` bitmaps of its first glyphs and some
-//! random ones, and reads its metrics, names, and character mapping,
-//! checking that nothing panics and that every raster stays within the
-//! size it reports. A failure prints the iteration, which reproduces its
+//! rasters, colour glyphs (COLR pictures and colour bitmaps), and `EBDT`
+//! bitmaps of its first glyphs and some random ones, and reads its
+//! metrics, names, and character mapping, checking that nothing panics
+//! and that every raster and picture stays within the size it reports. A failure prints the iteration, which reproduces its
 //! input. Missing fetched corpora print "not run"; the test-font seeds
 //! always run.
 
@@ -19,6 +19,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::bitmap::{self, EmbeddedBitmap};
+use faetype::color::{self, Rendered, Style};
 use faetype::container;
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::outline::IDENTITY;
@@ -123,6 +124,22 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
             let size = [1.0, 7.5, 16.0, 31.25, 120.0][random.below(5)];
             let phase = [random.below(4) as f32 / 4.0, random.below(4) as f32 / 4.0];
             let _ = bitmap::color_glyph(&face, glyph, size);
+            let style = Style {
+                size,
+                phase,
+                palette: random.below(3) as u16,
+                foreground: [0.2, 0.6, 0.9, 0.8],
+            };
+            if let Ok(Rendered::Picture(p)) = color::render(&instance, glyph, &style, &mut scratch)
+            {
+                let (width, height) = (p.picture.width as usize, p.picture.height as usize);
+                if p.picture.pixels.len() != 4 * width * height {
+                    return Err(format!(
+                        "glyph {glyph}'s {width} × {height} picture holds {} bytes",
+                        p.picture.pixels.len()
+                    ));
+                }
+            }
             let _ = bitmap::coverage_glyph(&face, glyph, size, EmbeddedBitmap::default());
             if let Some(raster) = instance.raster(glyph, size, phase, &mut scratch, &mut lines) {
                 let factor = if raster.overlap {
@@ -189,6 +206,7 @@ fn main() -> ExitCode {
     for (dir, extensions) in [
         ("harfbuzz/test/api/fonts", &["ttf", "otf"][..]),
         ("katex/fonts", &["woff", "woff2"][..]),
+        ("color-fonts/fonts", &["ttf"][..]),
     ] {
         match seeds(&data.join(dir), extensions) {
             Some(found) => corpus.extend(found),
