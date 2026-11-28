@@ -83,7 +83,7 @@ fn scripts(text: &str) -> Vec<Script> {
 }
 
 /// `text` cut into items of one script and face of `faces`, a fallback
-/// chain in order. O(n × faces).
+/// chain in order. O(n × faces + n log n).
 pub fn itemize(text: &str, faces: &[&FaceInstance]) -> Vec<Item> {
     itemize_runs(text, &[(0..text.len(), faces)])
         .into_iter()
@@ -94,7 +94,8 @@ pub fn itemize(text: &str, faces: &[&FaceInstance]) -> Vec<Item> {
 /// The items of each of `runs`, ranges of `text` in order with their
 /// fallback chains, each with the index of the run it lies in. Scripts
 /// resolve over the whole text, across the runs; grapheme clusters do
-/// not cross a run's ends. O(n × faces) for the longest chain.
+/// not cross a run's ends. O(n × faces + n log n) for n bytes and the
+/// longest chain, the log from finding each cluster's script.
 pub fn itemize_runs(text: &str, runs: &[(Range<usize>, &[&FaceInstance])]) -> Vec<(usize, Item)> {
     let scripts = scripts(text);
     let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();

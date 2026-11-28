@@ -232,7 +232,7 @@ impl Breaker<'_> {
     /// grapheme clusters from there whose advance fits `width`, up to the
     /// paragraph's first separator, without the white space they end with;
     /// none when even the first does not fit. Returns where the hidden text
-    /// starts and the visible pieces. O(clusters up to the cut) plus
+    /// starts and the visible pieces. O(c) for the paragraph's c clusters, plus
     /// [`Breaker::fit`]'s reshaping for each grapheme boundary tried.
     pub fn truncate(&self, start: usize, width: f32) -> (usize, Vec<Shaped>) {
         let order = self.order();

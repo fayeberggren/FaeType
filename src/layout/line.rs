@@ -234,7 +234,8 @@ pub(super) struct Context<'a> {
 /// right to left and marks stay with their bases (L3); justified when
 /// the context asks and a soft break ends it, each cluster's extra space
 /// on its logical end's side; its metrics the largest of its pieces'
-/// faces. O(glyphs on the line + clusters × levels).
+/// faces. O(line bytes + glyphs on the line + clusters × levels), plus
+/// the cursor stops of [`hit::stops`].
 pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) -> Line {
     let pieces = &broken.pieces;
     let [ascent, descent, line_gap] = if pieces.is_empty() {

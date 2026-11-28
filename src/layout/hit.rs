@@ -66,7 +66,8 @@ fn lig_carets(face: &FaceInstance, glyph: u16, size: f32) -> Option<Vec<f32>> {
 /// one per boundary or one per character boundary, counted from the
 /// glyph's leading side; otherwise they divide the cluster's advance
 /// equally from its leading side. An ellipsis has none: the text it hides
-/// has no stops. O(cluster bytes + glyphs + carets).
+/// has no stops. O(b × s + g × (log l + c)) for b cluster bytes, s stops,
+/// g glyphs, l ligatures with carets, and c carets.
 pub(super) fn stops(
     context: &Context,
     piece: &Shaped,
