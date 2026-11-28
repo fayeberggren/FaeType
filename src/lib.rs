@@ -4,6 +4,7 @@
 
 pub mod atlas;
 pub mod bitmap;
+pub mod color;
 pub mod compress;
 pub mod container;
 #[cfg(target_os = "linux")]
