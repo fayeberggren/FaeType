@@ -6,6 +6,14 @@ use crate::tables::eblc::tests::{big, eblc, header};
 use crate::tables::sbix::tests::{TestRecord, sbix};
 use crate::tables::tests::{Bytes, sfnt};
 
+/// The bitmap `glyph` draws as at `ppem`, if any.
+fn drawn(face: &Face, glyph: u16, ppem: f32) -> Option<ColorGlyph> {
+    match color_glyph(face, glyph, ppem) {
+        Color::Bitmap(glyph) => Some(glyph),
+        Color::Outline | Color::Notdef => None,
+    }
+}
+
 /// Units per em of the test faces.
 const UPEM: u16 = 1000;
 
@@ -278,13 +286,13 @@ fn chooses_the_nearest_strike_at_or_above_the_size_else_the_largest() {
         ),
     ]);
     // Exactly a strike's size: its pixels and metrics unchanged.
-    let exact = color_glyph(&face, 1, 40.0).unwrap();
+    let exact = drawn(&face, 1, 40.0).unwrap();
     assert_eq!((exact.width, exact.height), (4, 4));
     assert_eq!(exact.pixels, texture(&large_green));
     assert_eq!((exact.left, exact.top, exact.advance), (2.0, 4.0, 6.0));
     assert!(!exact.outline_over);
     // Between the strikes: the larger, scaled down.
-    let between = color_glyph(&face, 1, 30.0).unwrap();
+    let between = drawn(&face, 1, 30.0).unwrap();
     assert_eq!((between.width, between.height), (3, 3));
     assert!(between.pixels.chunks(4).all(|p| p == [0, 255, 0, 255]));
     assert_eq!(
@@ -292,20 +300,20 @@ fn chooses_the_nearest_strike_at_or_above_the_size_else_the_largest() {
         (1.5, 3.0, 4.5)
     );
     // Below both: the nearer above, halved.
-    let below = color_glyph(&face, 1, 10.0).unwrap();
+    let below = drawn(&face, 1, 10.0).unwrap();
     assert_eq!((below.width, below.height), (1, 1));
     assert_eq!(below.pixels, [255, 0, 0, 255]);
     assert_eq!(below.advance, 1.5);
     // Above both: the largest, scaled up.
-    let above = color_glyph(&face, 1, 50.0).unwrap();
+    let above = drawn(&face, 1, 50.0).unwrap();
     assert_eq!((above.width, above.height), (5, 5));
     assert!(above.pixels.chunks(4).all(|p| p == [0, 255, 0, 255]));
     assert_eq!(above.top, 5.0);
     // No record: the outline.
-    assert_eq!(color_glyph(&face, 2, 20.0), None);
-    assert_eq!(color_glyph(&face, 8, 20.0), None);
-    assert_eq!(color_glyph(&face, 1, 0.0), None);
-    assert_eq!(color_glyph(&face, 1, f32::NAN), None);
+    assert_eq!(color_glyph(&face, 2, 20.0), Color::Outline);
+    assert_eq!(color_glyph(&face, 8, 20.0), Color::Outline);
+    assert_eq!(drawn(&face, 1, 0.0), None);
+    assert_eq!(drawn(&face, 1, f32::NAN), None);
 }
 
 #[test]
@@ -357,7 +365,7 @@ fn skips_records_that_fail_while_other_strikes_still_draw() {
         ),
     ]);
     for glyph in 1..=4 {
-        let drawn = color_glyph(&face, glyph, 40.0).unwrap();
+        let drawn = drawn(&face, glyph, 40.0).unwrap();
         assert_eq!((drawn.width, drawn.height), (4, 4), "glyph {glyph}");
         assert!(drawn.pixels.chunks(4).all(|p| p == [255, 0, 0, 255]));
     }
@@ -395,25 +403,31 @@ fn reads_png_formats_18_and_19_and_draws_notdef_for_undecodable_glyphs() {
             variable(3, 1, vec![(6, monochrome.0)]),
         ],
     )]);
-    let eighteen = color_glyph(&face, 2, 10.0).unwrap();
+    let eighteen = drawn(&face, 2, 10.0).unwrap();
     assert_eq!((eighteen.width, eighteen.height), (3, 2));
     assert_eq!(
         (eighteen.left, eighteen.top, eighteen.advance),
         (-1.0, 5.0, 4.0)
     );
-    let nineteen = color_glyph(&face, 4, 20.0).unwrap();
+    let nineteen = drawn(&face, 4, 20.0).unwrap();
     assert_eq!((nineteen.width, nineteen.height), (6, 4));
     assert_eq!(
         (nineteen.left, nineteen.top, nineteen.advance),
         (4.0, 14.0, 10.0)
     );
-    assert_eq!(color_glyph(&face, 5, 10.0).unwrap().advance, 3.0);
+    assert_eq!(drawn(&face, 5, 10.0).unwrap().advance, 3.0);
     // A monochrome record in a face without outlines: `.notdef`'s bitmap.
-    let notdef = color_glyph(&face, 6, 10.0).unwrap();
+    let notdef = drawn(&face, 6, 10.0).unwrap();
     assert_eq!((notdef.width, notdef.height), (2, 2));
     assert_eq!(notdef.pixels[..4], [255, 0, 0, 255]);
-    // No record at all: nothing to draw.
-    assert_eq!(color_glyph(&face, 7, 10.0), None);
+    // No record at all: the (empty) outline.
+    assert_eq!(color_glyph(&face, 7, 10.0), Color::Outline);
+    // Without a `.notdef` bitmap either: `.notdef`'s outline.
+    let mut record = Bytes::default();
+    small(&mut record, 1, 1, 0, 1, 1);
+    record.u8(0x80);
+    let alone = cbdt_face(vec![(10, 32, vec![variable(3, 1, vec![(6, record.0)])])]);
+    assert_eq!(color_glyph(&alone, 6, 10.0), Color::Notdef);
 }
 
 #[test]
@@ -471,8 +485,8 @@ fn caps_the_pixels_and_bytes_a_glyph_decodes() {
         };
         color_glyph_within(&face, 1, 40.0, budget)
     };
-    assert_eq!(within(19), None);
-    assert!(within(20).is_some());
+    assert_eq!(within(19), Color::Notdef);
+    assert!(matches!(within(20), Color::Bitmap(_)));
 }
 
 /// A face of 8 glyphs with outlines and an `sbix` table of `flags` with
@@ -524,38 +538,43 @@ fn draws_sbix_png_jpeg_and_dupe_records_at_their_origins() {
     let face = sbix_face(3, &[(20, glyphs(false)), (40, glyphs(true))]);
     // Glyph 1 has a contour: the origin at its bounds' lower left, 4 and
     // −8 px at 40 ppem, plus the offsets in strike pixels.
-    let one = color_glyph(&face, 1, 40.0).unwrap();
+    let one = drawn(&face, 1, 40.0).unwrap();
     assert_eq!((one.width, one.height), (8, 8));
     assert_eq!(one.pixels, texture(&solid(8, 8, GREEN)));
     assert_placed(&one, [6.0, -3.0, 20.0]);
     assert!(one.outline_over);
     // Scaled by 3/4: the offsets scale with the image, the bounds with
     // the size.
-    let scaled = color_glyph(&face, 1, 30.0).unwrap();
+    let scaled = drawn(&face, 1, 30.0).unwrap();
     assert_eq!((scaled.width, scaled.height), (6, 6));
     assert_placed(&scaled, [4.5, -2.25, 15.0]);
     // A dupe draws its glyph's record, at its own (empty) outline's origin.
-    let dupe = color_glyph(&face, 2, 40.0).unwrap();
+    let dupe = drawn(&face, 2, 40.0).unwrap();
     assert_eq!(dupe.pixels, one.pixels);
     assert_placed(&dupe, [2.0, 5.0, 20.0]);
-    // A dupe of a dupe, `tiff`, and a corrupt PNG in every strike: the
-    // outline.
-    assert_eq!(color_glyph(&face, 3, 40.0), None);
-    assert_eq!(color_glyph(&face, 5, 40.0), None);
-    assert_eq!(color_glyph(&face, 7, 40.0), None);
+    // A dupe of a dupe, `tiff`, and a corrupt PNG in every strike, for
+    // glyphs without contours and a `.notdef` without a bitmap: `.notdef`.
+    assert_eq!(color_glyph(&face, 3, 40.0), Color::Notdef);
+    assert_eq!(color_glyph(&face, 5, 40.0), Color::Notdef);
+    assert_eq!(color_glyph(&face, 7, 40.0), Color::Notdef);
+    // A glyph with contours keeps its outline.
+    let mut records = vec![None; 8];
+    records[1] = record([0, 0], b"tiff", vec![1]);
+    let tiff = sbix_face(1, &[(20, records)]);
+    assert_eq!(color_glyph(&tiff, 1, 20.0), Color::Outline);
     // `emjc` is skipped for the next strike that decodes.
-    let skipped = color_glyph(&face, 4, 40.0).unwrap();
+    let skipped = drawn(&face, 4, 40.0).unwrap();
     assert_eq!((skipped.width, skipped.height), (8, 8));
     assert!(skipped.pixels.chunks(4).all(|p| p == [255, 0, 0, 255]));
     assert_placed(&skipped, [2.0, 10.0, 20.0]);
     // JPEG.
-    let jpeg = color_glyph(&face, 6, 20.0).unwrap();
+    let jpeg = drawn(&face, 6, 20.0).unwrap();
     assert_eq!((jpeg.width, jpeg.height), (8, 8));
     assert!(jpeg.pixels.chunks(4).all(|p| p == [128, 128, 128, 255]));
-    assert_eq!(color_glyph(&face, 0, 20.0), None);
+    assert_eq!(drawn(&face, 0, 20.0), None);
     // Without the flag, no outline over the bitmap.
     let plain = sbix_face(1, &[(20, glyphs(false))]);
-    assert!(!color_glyph(&plain, 1, 20.0).unwrap().outline_over);
+    assert!(!drawn(&plain, 1, 20.0).unwrap().outline_over);
 }
 
 #[test]
@@ -584,14 +603,8 @@ fn prefers_cbdt_to_sbix() {
             (b"sbix", sbix(1, 8, &[(20, records)])),
         ],
     );
-    assert_eq!(
-        color_glyph(&face, 1, 20.0).unwrap().pixels[..3],
-        [255, 0, 0]
-    );
-    assert_eq!(
-        color_glyph(&face, 2, 20.0).unwrap().pixels[..3],
-        [0, 0, 255]
-    );
+    assert_eq!(drawn(&face, 1, 20.0).unwrap().pixels[..3], [255, 0, 0]);
+    assert_eq!(drawn(&face, 2, 20.0).unwrap().pixels[..3], [0, 0, 255]);
 }
 
 /// A face of 8 glyphs with outlines and `EBLC` and `EBDT` of `strikes`.
@@ -681,7 +694,7 @@ fn draws_ebdt_glyphs_only_at_their_strike_size_while_enabled() {
     assert_eq!(coverage_glyph(&face, 1, 12.0, EmbeddedBitmap(false)), None);
     assert_eq!(coverage_glyph(&face, 5, 12.0, on), None);
     // EBDT glyphs are not color glyphs.
-    assert_eq!(color_glyph(&face, 1, 12.0), None);
+    assert_eq!(color_glyph(&face, 1, 12.0), Color::Outline);
 }
 
 #[test]
@@ -705,7 +718,7 @@ fn ignores_malformed_tables() {
             false,
             vec![(b"CBLC", cblc.clone()), (b"CBDT", cbdt[..cut].to_vec())],
         );
-        assert_eq!(color_glyph(&face, 1, 20.0), None, "CBDT cut at {cut}");
+        assert_eq!(drawn(&face, 1, 20.0), None, "CBDT cut at {cut}");
     }
     for cut in 0..cblc.len() {
         let face = face(
@@ -713,7 +726,7 @@ fn ignores_malformed_tables() {
             false,
             vec![(b"CBLC", cblc[..cut].to_vec()), (b"CBDT", cbdt.clone())],
         );
-        assert_eq!(color_glyph(&face, 1, 20.0), None, "CBLC cut at {cut}");
+        assert_eq!(drawn(&face, 1, 20.0), None, "CBLC cut at {cut}");
     }
     let table = sbix(
         1,
@@ -722,6 +735,6 @@ fn ignores_malformed_tables() {
     );
     for cut in 0..table.len() {
         let face = face(8, true, vec![(b"sbix", table[..cut].to_vec())]);
-        let _ = color_glyph(&face, 1, 20.0);
+        let _ = drawn(&face, 1, 20.0);
     }
 }

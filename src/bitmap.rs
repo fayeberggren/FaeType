@@ -14,8 +14,8 @@
 //! image data, so strikes sharing one record cannot multiply the work; an
 //! image that fails, passes a limit, or would scale past 4096 pixels a side
 //! is skipped while the other strikes are still tried. A glyph with
-//! records of which none decodes draws its outline, or, in a face without
-//! outlines, `.notdef`'s bitmap.
+//! records of which none decodes draws its outline, or when it has none,
+//! `.notdef` ([`Color`]).
 //!
 //! [`coverage_glyph`] draws an `EBDT` glyph, in place of the outline, only
 //! at a strike's exact ppem and only while [`EmbeddedBitmap`] is on, its
@@ -29,7 +29,7 @@ use crate::face::Face;
 use crate::image::{self, Form, jpeg, png};
 use crate::tables::ebdt::{self, Ebdt, Image};
 use crate::tables::eblc::{self, Eblc, Location};
-use crate::tables::glyf::{self, Loca};
+use crate::tables::glyf::{self, Glyph, Loca};
 use crate::tables::metrics::Metrics;
 use crate::tables::sbix::Sbix;
 use crate::tables::{Error, Font, Result, Tag};
@@ -63,6 +63,20 @@ mod tag {
     pub const CFF2: Tag = Tag::new(b"CFF2");
     pub const PNG: Tag = Tag::new(b"png ");
     pub const JPG: Tag = Tag::new(b"jpg ");
+}
+
+/// What a glyph draws as from the face's color strikes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Color {
+    /// A bitmap from a strike: the glyph's own, or `.notdef`'s for a glyph
+    /// without an outline whose records all fail.
+    Bitmap(ColorGlyph),
+    /// The glyph's outline: it has no record in any strike, or none that
+    /// decodes and an outline of its own.
+    Outline,
+    /// `.notdef`'s outline: the glyph's records all fail, it has no
+    /// outline, and `.notdef` has no bitmap that decodes.
+    Notdef,
 }
 
 /// A color glyph at the requested size.
@@ -131,51 +145,62 @@ enum Found {
     Absent,
 }
 
-/// `glyph` from the face's color strikes at `ppem` pixels per em, `None`
-/// when no strike's record for it decodes, the face then drawing its
-/// outline. O(s × (log r + n) + s log s + b + p) for s strikes, r index
+/// What `glyph` draws as from the face's color strikes at `ppem` pixels
+/// per em. O(s × (log r + n) + s log s + b + p) for s strikes, r index
 /// records per `CBLC` strike, n glyphs of the largest index subtable
 /// searched, at most [`MAX_GLYPH_BYTES`] bytes b and [`MAX_GLYPH_PIXELS`]
 /// pixels p decoded, and the pixels written, plus a JPEG's scans × pixels.
-pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Option<ColorGlyph> {
+pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Color {
     color_glyph_within(face, glyph, ppem, Budget::GLYPH)
 }
 
 /// [`color_glyph`] within `budget`. O(as for it).
-fn color_glyph_within(
-    face: &Face,
-    glyph: u16,
-    ppem: f32,
-    mut budget: Budget,
-) -> Option<ColorGlyph> {
+fn color_glyph_within(face: &Face, glyph: u16, ppem: f32, mut budget: Budget) -> Color {
     if !(ppem.is_finite() && ppem > 0.0) || glyph >= face.glyph_count {
-        return None;
+        return Color::Outline;
     }
     let mut failed = false;
     for table in [cbdt_glyph, sbix_glyph] {
         match table(face, glyph, ppem, &mut budget) {
-            Found::Drawn(drawn) => return Some(drawn),
+            Found::Drawn(drawn) => return Color::Bitmap(drawn),
             Found::Failed => failed = true,
             Found::Absent => {}
         }
     }
-    // A face without outlines draws `.notdef` for a glyph whose bitmaps
-    // all fail.
-    if failed && glyph != 0 && !has_outlines(&face.font()) {
+    let font = face.font();
+    if !failed || has_outline(&font, face, glyph) {
+        return Color::Outline;
+    }
+    if glyph != 0 {
         for table in [cbdt_glyph, sbix_glyph] {
             if let Found::Drawn(drawn) = table(face, 0, ppem, &mut budget) {
-                return Some(drawn);
+                return Color::Bitmap(drawn);
             }
         }
     }
-    None
+    Color::Notdef
 }
 
-/// Whether the face has an outline table. O(log t) for t tables.
-fn has_outlines(font: &Font) -> bool {
-    (font.table(tag::GLYF).is_some() && font.table(tag::LOCA).is_some())
-        || font.table(tag::CFF).is_some()
-        || font.table(tag::CFF2).is_some()
+/// `glyph`'s `glyf` header, `None` when the face has no `glyf` or the
+/// glyph is empty there. O(1).
+fn glyf_header<'a>(font: &Font<'a>, face: &Face, glyph: u16) -> Option<Glyph<'a>> {
+    let loca = Loca::new(
+        font.table(tag::LOCA)?,
+        face.head.long_loca,
+        face.glyph_count,
+    )
+    .ok()?;
+    glyf::glyph(font.table(tag::GLYF)?, &loca, glyph).ok()?
+}
+
+/// Whether `glyph` has an outline: contours in `glyf`, or any glyph of a
+/// CFF or CFF2 face, whose charstrings are not run here. O(log t) for t
+/// tables.
+fn has_outline(font: &Font, face: &Face, glyph: u16) -> bool {
+    if font.table(tag::GLYF).is_some() {
+        return glyf_header(font, face, glyph).is_some_and(|header| header.contours != 0);
+    }
+    font.table(tag::CFF).is_some() || font.table(tag::CFF2).is_some()
 }
 
 /// Strike indices in the order to try them for `ppem`: those at or above
@@ -375,7 +400,10 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found 
         // left of the glyph's `glyf` bounds when it has contours there and
         // the pen otherwise.
         let units = ppem / f32::from(face.head.units_per_em);
-        let [x_min, y_min] = glyf_corner(&font, face, glyph).map(|v| f32::from(v) * units);
+        let corner = glyf_header(&font, face, glyph)
+            .filter(|header| header.contours != 0)
+            .map_or([0, 0], |header| [header.bounds[0], header.bounds[1]]);
+        let [x_min, y_min] = corner.map(|v| f32::from(v) * units);
         let bottom = y_min + f32::from(record.origin[1]) * scale;
         let advance = font
             .table(tag::HMTX)
@@ -392,22 +420,6 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found 
         });
     }
     found
-}
-
-/// Where `sbix` puts a glyph's design-space origin, in font units: the
-/// lower-left corner (x min, y min) of its `glyf` bounding box when it has
-/// contours there, else the pen's position. O(1).
-fn glyf_corner(font: &Font, face: &Face, glyph: u16) -> [i16; 2] {
-    let (Some(glyf), Some(loca)) = (font.table(tag::GLYF), font.table(tag::LOCA)) else {
-        return [0, 0];
-    };
-    let Ok(loca) = Loca::new(loca, face.head.long_loca, face.glyph_count) else {
-        return [0, 0];
-    };
-    match glyf::glyph(glyf, &loca, glyph) {
-        Ok(Some(header)) if header.contours != 0 => [header.bounds[0], header.bounds[1]],
-        _ => [0, 0],
-    }
 }
 
 /// `glyph` from the face's `EBDT` strike of exactly `ppem` pixels per em,

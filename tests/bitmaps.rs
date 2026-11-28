@@ -27,7 +27,7 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-use faetype::bitmap::{ColorGlyph, color_glyph};
+use faetype::bitmap::{Color, color_glyph};
 use faetype::compress::sha256;
 use faetype::face::Face;
 use faetype::image::{Form, png};
@@ -91,8 +91,10 @@ struct Candidates {
 /// Whether `glyph`, drawn at `ppem`, is `candidate` unchanged at its
 /// strike's size, or scaled to `ppem` otherwise, within rounding.
 /// O(pixels).
-fn placed(glyph: Option<ColorGlyph>, ppem: f32, candidate: &Candidate) -> Result<(), String> {
-    let glyph = glyph.ok_or("not drawn")?;
+fn placed(glyph: Color, ppem: f32, candidate: &Candidate) -> Result<(), String> {
+    let Color::Bitmap(glyph) = glyph else {
+        return Err(format!("drawn as {glyph:?}"));
+    };
     let scale = ppem / candidate.strike;
     let expected = (
         ((candidate.width as f32 * scale).round() as u32).max(1),
