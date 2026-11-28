@@ -72,13 +72,26 @@ impl Polygons {
 /// Appends `commands`, in device pixels, to `out` as polygons. O(c + p)
 /// for c commands and p points made.
 pub fn flatten(commands: &[Command], out: &mut Polygons) {
+    flatten_within(commands, out, usize::MAX);
+}
+
+/// [`flatten`], stopping once `out` would hold more than `limit` points,
+/// for paths whose size untrusted data sets; false when it stopped, `out`
+/// then holding a partial flattening. O(c + min(p, limit)) for c
+/// commands and p points it would make.
+pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) -> bool {
     let mut flattener = Flattener {
         out,
         start: [0.0, 0.0],
         current: [0.0, 0.0],
         contour: None,
+        limit,
+        over: false,
     };
     for &command in commands {
+        if flattener.over {
+            return false;
+        }
         match command {
             Command::Move(p) => {
                 flattener.end();
@@ -100,6 +113,7 @@ pub fn flatten(commands: &[Command], out: &mut Polygons) {
         }
     }
     flattener.end();
+    !flattener.over
 }
 
 struct Flattener<'a> {
@@ -108,6 +122,9 @@ struct Flattener<'a> {
     current: Point,
     /// The start of the open contour in the points.
     contour: Option<usize>,
+    /// The most points `out` may hold, and whether a point passed it.
+    limit: usize,
+    over: bool,
 }
 
 fn f64s([x, y]: Point) -> [f64; 2] {
@@ -153,6 +170,10 @@ impl Flattener<'_> {
         if self.out.points.len() > start && self.out.points.last() == Some(&point) {
             return;
         }
+        if self.out.points.len() >= self.limit {
+            self.over = true;
+            return;
+        }
         self.out.points.push(point);
     }
 
@@ -192,6 +213,9 @@ impl Flattener<'_> {
         let u0 = approx_inverse_integral(a0);
         let u2 = approx_inverse_integral(a2);
         for i in 1..count {
+            if self.over {
+                return;
+            }
             let u = approx_inverse_integral(a0 + (a2 - a0) * i as f64 / count as f64);
             let t = (u - u0) / (u2 - u0);
             let mt = 1.0 - t;
@@ -238,6 +262,9 @@ impl Flattener<'_> {
         let narrow = |[x, y]: [f64; 2]| [x as f32, y as f32];
         let mut start = p0;
         for piece in 0..pieces {
+            if self.over {
+                return;
+            }
             let (t0, t1) = (
                 piece as f64 / pieces as f64,
                 (piece + 1) as f64 / pieces as f64,
@@ -277,6 +304,25 @@ fn approx_inverse_integral(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stops_past_its_point_limit() {
+        let commands = [
+            Command::Move([0.0, 0.0]),
+            Command::Quad([5000.0, 9000.0], [10000.0, 0.0]),
+            Command::Close,
+        ];
+        let mut all = Polygons::default();
+        assert!(flatten_within(&commands, &mut all, usize::MAX));
+        assert!(all.points.len() > 100);
+        let mut some = Polygons::default();
+        assert!(!flatten_within(&commands, &mut some, 100));
+        assert_eq!(some.points.len(), 100);
+        assert_eq!(some.points[..], all.points[..100]);
+        let mut exact = Polygons::default();
+        assert!(flatten_within(&commands, &mut exact, all.points.len()));
+        assert_eq!(exact, all);
+    }
 
     fn flattened(commands: &[Command]) -> Polygons {
         let mut out = Polygons::default();
