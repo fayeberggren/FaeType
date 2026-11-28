@@ -1,8 +1,8 @@
-//! Bitmap glyphs (`docs/design.md`, Color glyphs and Embedded images):
-//! color strikes from `CBDT`/`CBLC` and `sbix`, and monochrome and gray
+//! Bitmap glyphs (`docs/design.md`, Colour glyphs and Embedded images):
+//! colour strikes from `CBDT`/`CBLC` and `sbix`, and monochrome and grey
 //! strikes from `EBDT`/`EBLC`.
 //!
-//! [`color_glyph`] draws a glyph from the nearest color strike at or above
+//! [`color_glyph`] draws a glyph from the nearest colour strike at or above
 //! the requested ppem whose record for it decodes, else from the largest
 //! that does, `CBDT` before `sbix`, scaled to the requested size by
 //! [`scale::resize`]. Only PNG (`CBDT` formats 17–19, `sbix` `png `) and
@@ -65,7 +65,7 @@ mod tag {
     pub const JPG: Tag = Tag::new(b"jpg ");
 }
 
-/// What a glyph draws as from the face's color strikes.
+/// What a glyph draws as from the face's colour strikes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Color {
     /// A bitmap from a strike: the glyph's own, or `.notdef`'s for a glyph
@@ -79,12 +79,12 @@ pub enum Color {
     Notdef,
 }
 
-/// A color glyph at the requested size.
+/// A colour glyph at the requested size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColorGlyph {
     pub width: u32,
     pub height: u32,
-    /// RGBA8 rows, top to bottom, in [`Form::Texture`]: color
+    /// RGBA8 rows, top to bottom, in [`Form::Texture`]: colour
     /// premultiplied in linear light and sRGB-encoded, alpha linear.
     pub pixels: Vec<u8>,
     /// From the pen to the bitmap's left edge, rightward, in pixels.
@@ -136,7 +136,7 @@ impl Budget {
     };
 }
 
-/// A glyph's result in one color table.
+/// A glyph's result in one colour table.
 enum Found {
     Drawn(ColorGlyph),
     /// The table has a record for the glyph, but none decodes.
@@ -145,7 +145,7 @@ enum Found {
     Absent,
 }
 
-/// What `glyph` draws as from the face's color strikes at `ppem` pixels
+/// What `glyph` draws as from the face's colour strikes at `ppem` pixels
 /// per em. O(s × (log r + n) + s log s + b + p) for s strikes, r index
 /// records per `CBLC` strike, n glyphs of the largest index subtable
 /// searched, at most [`MAX_GLYPH_BYTES`] bytes b and [`MAX_GLYPH_PIXELS`]

@@ -27,8 +27,8 @@ pub struct Strike {
     subtables: usize,
     pub ppem_x: u8,
     pub ppem_y: u8,
-    /// Bits per pixel: 1, 2, 4, or 8 for monochrome and gray bitmaps, 32
-    /// for `CBDT`'s color ones.
+    /// Bits per pixel: 1, 2, 4, or 8 for monochrome and grey bitmaps, 32
+    /// for `CBDT`'s colour ones.
     pub bit_depth: u8,
     /// Whether small glyph metrics hold vertical metrics: flags with
     /// VERTICAL_METRICS (0x02) and without HORIZONTAL_METRICS (0x01).

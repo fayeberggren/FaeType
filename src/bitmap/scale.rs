@@ -1,4 +1,4 @@
-//! Mipmapped resampling of texture-form RGBA8 images, color premultiplied
+//! Mipmapped resampling of texture-form RGBA8 images, colour premultiplied
 //! in linear light and sRGB-encoded ([`Form::Texture`]): box-filtered
 //! halvings while the image is at least twice the target size on an axis,
 //! then bilinear sampling to the target, every filter computing on linear
@@ -127,7 +127,7 @@ impl Level<'_> {
                 });
                 let alpha = value[3].clamp(0.0, 1.0);
                 for &channel in &value[..3] {
-                    // Premultiplied color stays within its alpha.
+                    // Premultiplied colour stays within its alpha.
                     let linear = channel.clamp(0.0, alpha);
                     out.push(table[(linear * 65535.0).round() as usize]);
                 }

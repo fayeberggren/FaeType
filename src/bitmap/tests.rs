@@ -112,7 +112,7 @@ fn png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
     png
 }
 
-/// A PNG of one opaque color. O(pixels).
+/// A PNG of one opaque colour. O(pixels).
 fn solid(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
     png(
         width,
@@ -121,7 +121,7 @@ fn solid(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
     )
 }
 
-/// An 8 × 8 baseline gray JPEG of sample 128: one block of DC 0. O(1).
+/// An 8 × 8 baseline grey JPEG of sample 128: one block of DC 0. O(1).
 fn jpeg_gray() -> Vec<u8> {
     let mut file = vec![0xff, 0xd8];
     let mut segment = |marker: u8, body: &[u8]| {
@@ -707,7 +707,7 @@ fn draws_ebdt_glyphs_only_at_their_strike_size_while_enabled() {
     let clipped = coverage_glyph(&face, 5, 12.0, on).unwrap();
     assert_eq!(clipped.coverage, [255, 0, 0, 0]);
     assert_eq!(coverage_glyph(&face, 6, 12.0, on), None);
-    // EBDT glyphs are not color glyphs.
+    // EBDT glyphs are not colour glyphs.
     assert_eq!(color_glyph(&face, 1, 12.0), Color::Outline);
 }
 

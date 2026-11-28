@@ -4,7 +4,7 @@
 //! 64 KiB. Each of a fixed number of iterations mutates one seed with a
 //! generator seeded by the iteration, opens every face of the result (up
 //! to four), and at random coordinates loads the outlines, advances,
-//! rasters, and color and `EBDT` bitmaps of its first glyphs and some
+//! rasters, and colour and `EBDT` bitmaps of its first glyphs and some
 //! random ones, and reads its metrics, names, and character mapping,
 //! checking that nothing panics and that every raster stays within the
 //! size it reports. A failure prints the iteration, which reproduces its
