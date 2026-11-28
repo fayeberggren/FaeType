@@ -38,7 +38,8 @@ when a committed table differs from what the data gives.
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
 | `tests/codec_fuzz.rs` | Seeded mutation fuzzing of every decoder, a fixed iteration count each | The codec corpora |
 | `tests/outlines.rs` | Outlines and advances against fontTools, the overlap test against a brute-force test, WOFF and WOFF2 against their TTF builds | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/` |
-| `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, metrics, names, and character mapping | `tests/fonts/`, then `harfbuzz` and `katex` |
+| `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, colour and EBDT bitmaps, metrics, names, and character mapping | `tests/fonts/`, then `harfbuzz` and `katex` |
+| `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools; strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
 | `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
 | `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `harfbuzz` |
 | `ucd-gen` unit tests | The generator's parsers and trie | None |
@@ -75,9 +76,9 @@ checked against its SHA-256.
 |---|---|---|---|
 | `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs` |
 | `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
-| `harfbuzz` | harfbuzz/harfbuzz at `6aa278829ef3`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/shaping.rs`, `tools/ucd-gen/` |
+| `harfbuzz` | harfbuzz/harfbuzz at `6aa278829ef3`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tools/ucd-gen/` |
 | `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs` |
-| `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/outline-reference.py` |
+| `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/outline-reference.py`, `tools/bitmap-reference.py` |
 | `pngsuite` | PngSuite, the full suite, `www.schaik.com/pngsuite/PngSuite-2017jul19.tgz`; it holds no `cICP` images | PngSuite's free-use notice | `tests/images.rs`, `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `brotli` | google/brotli `tests/testdata` | MIT | `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `libjpeg-turbo` | libjpeg-turbo `testimages/` | IJG and BSD-3-Clause | `tests/images.rs`, `tests/codec_fuzz.rs` |
@@ -91,6 +92,7 @@ when an input it reads was fetched:
 | `gzip` | `gzip -1` to `-9` of Brotli's uncompressed test files, libjpeg-turbo's test images, and PngSuite | `gzip` | `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `djpeg` | Every fetched JPEG decoded with `djpeg -dct int`, its default upsampling, as PNM; a file djpeg rejects gets no reference | libjpeg-turbo's `djpeg` | `tests/images.rs` |
 | `outlines` | fontTools' drawing of every glyph of HarfBuzz's API test fonts and of `tests/fonts/`, at the default location, each named instance, and each axis's extremes | `tools/outline-reference.py` under `python3 -I` | `tests/outlines.rs` |
+| `bitmaps` | fontTools' records of every CBDT and sbix strike of HarfBuzz's API test fonts and in-house shaping fonts | `tools/bitmap-reference.py` under `python3 -I` | `tests/bitmaps.rs` |
 
 The zlib streams of `tests/compression.rs` come from PngSuite's
 compression-level images (`z00`, `z03`, `z06`, `z09`) themselves.

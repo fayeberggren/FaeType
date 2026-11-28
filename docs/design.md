@@ -39,7 +39,7 @@ configuration.
 | Part | Module | Built | Not built yet |
 |---|---|---|---|
 | Containers | `container` | sfnt, TTC/OTC, WOFF, WOFF2 | — |
-| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag` | `BASE`, `MATH`, the colour and bitmap tables |
+| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix` | `BASE`, `MATH`, `COLR`, `CPAL`, `SVG ` |
 | Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision | Grid-fitting analysis |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | — | — | All |
@@ -52,7 +52,8 @@ configuration.
 | SIMD kernels | — | — | All |
 | Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for grid-fitting mode, foreground colour, stroke style, and SVG pictures by document, size, and scale |
 | Shared cache | — | — | All |
-| Stroker, colour glyphs, paint pipeline, SVG | — | The XML reader (`xml`) and the PNG and JPEG decoders (`image`) they use | All |
+| Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement | Drawing them through the atlas and paint pipeline |
+| Stroker, COLR and SVG colour glyphs, paint pipeline, SVG | — | The XML reader (`xml`) and the PNG and JPEG decoders (`image`) they use | All |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
 | Budgets | — | — | The benchmarks and budget files |
@@ -645,7 +646,9 @@ An input over a limit is rejected whole.
 
 Bitmaps inside fonts (CBDT, sbix) and SVG documents are pixel data, never code.
 `src/image/` decodes each with untrusted-input limits, at most 4096 × 4096
-pixels per image, and FæType only samples the result. An image that fails to
+pixels per image, and FæType only samples the result; the images one bitmap
+glyph tries total at most 2²⁶ decoded pixels and 64 MiB, and an image whose
+scaled size would pass 4096 pixels a side is skipped. An image that fails to
 decode or exceeds those limits is skipped while the rest draws. Its decoded
 pixels also count toward the picture's 64 MiB
 [paint limit](#paint-pipeline), and passing that limit abandons the whole
