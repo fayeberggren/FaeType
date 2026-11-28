@@ -158,9 +158,8 @@ impl<'a> Eblc<'a> {
     /// Where `glyph`'s data lies in `strike`, `None` when the strike has
     /// none: no IndexSubtable covers it, or its data is empty. The
     /// IndexSubtableRecords are sorted by first glyph, as the chapter
-    /// requires. O(log r) for r records, plus O(n) for n glyphs of an
-    /// index format 4 subtable, whose pairs need not be sorted, or O(log n)
-    /// of a format 5 one.
+    /// requires. O(log r + log n) for r records and n glyphs of an index
+    /// format 4 or 5 subtable.
     pub fn locate(&self, strike: &Strike, glyph: u16) -> Result<Option<Location>> {
         let record = |index: usize| -> Result<(u16, u16, usize)> {
             let at = strike.list + 8 * index;
@@ -188,13 +187,30 @@ impl<'a> Eblc<'a> {
             return Ok(None);
         }
         let subtable = strike.list.checked_add(offset).ok_or(TRUNCATED)?;
-        self.subtable(subtable, first, last, glyph)
+        self.subtable(subtable, first, glyph)
     }
 
-    /// `glyph`'s location in the IndexSubtable at `at`, for the glyphs
-    /// `first` to `last`. O(1) for formats 1–3, O(n) for format 4, and
-    /// O(log n) for format 5, for n glyphs.
-    fn subtable(&self, at: usize, first: u16, last: u16, glyph: u16) -> Result<Option<Location>> {
+    /// The index of `glyph` among the `count` sorted glyph IDs at `at`,
+    /// `stride` bytes apart, `None` when it is not there. O(log count).
+    fn search(&self, at: usize, count: usize, stride: usize, glyph: u16) -> Result<Option<usize>> {
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match u16_at(self.data, at + stride * middle)?.cmp(&glyph) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Ok(Some(middle)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// `glyph`'s location in the IndexSubtable at `at`, whose range starts
+    /// at `first`. Formats 4 and 5 list their glyphs sorted: format 5 says
+    /// so, and format 4 stores its data in glyph ID order with each glyph's
+    /// length the distance to the next pair's offset. O(1) for formats 1–3
+    /// and O(log n) for formats 4 and 5, for n glyphs.
+    fn subtable(&self, at: usize, first: u16, glyph: u16) -> Result<Option<Location>> {
         let mut reader = Reader::at(self.data, at)?;
         let index_format = reader.u16()?;
         let image_format = reader.u16()?;
@@ -203,9 +219,6 @@ impl<'a> Eblc<'a> {
         // Offsets from the image data's start, start and end.
         let (start, end, metrics) = match index_format {
             1 | 3 => {
-                if last < first {
-                    return Err(Error::Malformed("IndexSubtable range"));
-                }
                 let read = |i: usize| -> Result<usize> {
                     if index_format == 1 {
                         Ok(u32_at(self.data, at + 8 + 4 * i)? as usize)
@@ -222,21 +235,12 @@ impl<'a> Eblc<'a> {
                     index
                 } else {
                     let count = reader.u32()? as usize;
-                    let ids = reader.offset();
                     if count > reader.remaining() / 2 {
                         return Err(TRUNCATED);
                     }
-                    let (mut low, mut high) = (0, count);
-                    loop {
-                        if low >= high {
-                            return Ok(None);
-                        }
-                        let middle = low + (high - low) / 2;
-                        match u16_at(self.data, ids + 2 * middle)?.cmp(&glyph) {
-                            std::cmp::Ordering::Less => low = middle + 1,
-                            std::cmp::Ordering::Greater => high = middle,
-                            std::cmp::Ordering::Equal => break middle,
-                        }
+                    match self.search(reader.offset(), count, 2, glyph)? {
+                        Some(index) => index,
+                        None => return Ok(None),
                     }
                 };
                 let start = size.checked_mul(index).ok_or(TRUNCATED)?;
@@ -252,10 +256,7 @@ impl<'a> Eblc<'a> {
                 if count >= reader.remaining() / 4 {
                     return Err(TRUNCATED);
                 }
-                let Some(found) = (0..count)
-                    .map(|i| u16_at(self.data, pairs + 4 * i))
-                    .position(|id| id == Ok(glyph))
-                else {
+                let Some(found) = self.search(pairs, count, 4, glyph)? else {
                     return Ok(None);
                 };
                 let offset = |i: usize| -> Result<usize> {
@@ -369,7 +370,7 @@ pub mod tests {
         format2.u32(6);
         big(&mut format2, 3, 2, 1, 2, 4);
         let mut format4 = header(4, 1, 400);
-        format4.u32(2).u16(31).u16(0).u16(30).u16(7).u16(0).u16(12);
+        format4.u32(2).u16(30).u16(0).u16(31).u16(5).u16(0).u16(12);
         let mut format5 = header(5, 1, 500);
         format5.u32(8);
         big(&mut format5, 4, 2, 0, 2, 5);
@@ -420,9 +421,8 @@ pub mod tests {
             }),
         };
         assert_eq!(located(&table, 22), Ok(at(312, 6, Some(two))));
-        // Format 4's pairs, unsorted.
-        assert_eq!(located(&table, 30), Ok(at(407, 5, None)));
-        assert_eq!(located(&table, 31), Ok(at(400, 7, None)));
+        assert_eq!(located(&table, 30), Ok(at(400, 5, None)));
+        assert_eq!(located(&table, 31), Ok(at(405, 7, None)));
         let five = Some(Metrics {
             width: 4,
             height: 2,
