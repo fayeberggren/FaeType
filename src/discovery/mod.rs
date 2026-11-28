@@ -58,7 +58,8 @@ pub struct Environment {
     pub config_home: Option<PathBuf>,
     pub cache_home: Option<PathBuf>,
     /// The locale's language as a BCP 47 tag, as Fontconfig takes it from
-    /// `FC_LANG`, `LC_ALL`, `LC_CTYPE`, or `LANG`; empty for C or POSIX.
+    /// `FC_LANG` (its first language), `LC_ALL`, `LC_CTYPE`, or `LANG`;
+    /// empty for C or POSIX.
     pub locale: String,
 }
 
@@ -98,8 +99,10 @@ impl Environment {
             .filter_map(|name| get(name))
             .find(|value| !value.is_empty())
             .map(|value| {
+                // `FC_LANG` may list several languages, `:`-separated.
                 let value = value.to_string_lossy();
-                let language = value.split(['.', '@']).next().unwrap_or("");
+                let first = value.split(':').next().unwrap_or("");
+                let language = first.split(['.', '@']).next().unwrap_or("");
                 match language {
                     "C" | "POSIX" => String::new(),
                     language => language.replace('_', "-"),

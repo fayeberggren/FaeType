@@ -120,7 +120,7 @@ pub(crate) struct Pattern {
 }
 
 impl Pattern {
-    /// The values of `property` as test operands.
+    /// The values of `property` as test operands. O(v) for v values.
     fn values(&self, property: TestProperty) -> Vec<Value> {
         match property {
             TestProperty::Family => self.family.iter().cloned().map(Value::String).collect(),
@@ -205,9 +205,8 @@ fn matched(test: &Test, values: &[Value]) -> Option<usize> {
 /// for r rules, v values, t test values, and e edited values.
 pub(crate) fn substitute(rules: &[Rule], pattern: &mut Pattern, request: Option<&Pattern>) {
     for rule in rules {
-        // The family value the rule's first family test marked.
+        // The marked family value.
         let mut mark: Option<usize> = None;
-        let mut marked = false;
         for step in &rule.steps {
             match step {
                 Step::Test(test) => {
@@ -224,11 +223,16 @@ pub(crate) fn substitute(rules: &[Rule], pattern: &mut Pattern, request: Option<
                     let Some(at) = result else {
                         break;
                     };
-                    // Only a test of the target itself marks a value.
+                    // A test of the target itself marks the value it
+                    // matched while none is marked, and an `all` test of a
+                    // missing family clears the mark, as in Fontconfig.
                     let own = request.is_none() || !test.request;
-                    if test.property == TestProperty::Family && own && !marked {
-                        marked = true;
-                        mark = at;
+                    if test.property == TestProperty::Family {
+                        match at {
+                            None => mark = None,
+                            Some(at) if own && mark.is_none() => mark = Some(at),
+                            Some(_) => {}
+                        }
                     }
                 }
                 Step::Edit(edit) => match edit.property {
@@ -264,6 +268,7 @@ pub(crate) fn substitute(rules: &[Rule], pattern: &mut Pattern, request: Option<
     }
 }
 
+/// The strings of `values`. O(v) for v values.
 fn strings(values: &[Value]) -> Vec<String> {
     values
         .iter()
@@ -345,13 +350,14 @@ pub(crate) enum FontProperty {
     Slant,
     Color,
     Variable,
+    Outline,
     Scalable,
     Unknown,
 }
 
 impl Select {
-    /// Whether a file or directory at `path` stays. O(g × (n + m)) for g
-    /// globs over paths of n bytes and globs of m bytes.
+    /// Whether a file or directory at `path` stays. O(g × n × m) for g
+    /// globs of m bytes over a path of n bytes.
     pub fn accepts_path(&self, path: &Path) -> bool {
         let path = path.as_os_str().as_encoded_bytes();
         let any = |globs: &[String]| globs.iter().any(|glob| glob_match(glob.as_bytes(), path));
@@ -397,7 +403,24 @@ pub(crate) fn fontconfig_weight(weight: f32) -> f64 {
     215.0
 }
 
-/// Fontconfig's slant of a face: 0 roman, 100 italic, 110 oblique.
+/// Fontconfig's width range of a face: a `wdth` axis's range as it is,
+/// and a width class as Fontconfig's constant for it, which rounds CSS's
+/// 62.5, 87.5, and 112.5 to 63, 87, and 113. O(1).
+fn fontconfig_width(face: &FaceRecord) -> (f64, f64) {
+    let width = |value: f32| match value {
+        62.5 => 63.0,
+        87.5 => 87.0,
+        112.5 => 113.0,
+        other => f64::from(other),
+    };
+    if face.axes.has(super::record::Axes::WDTH) {
+        (f64::from(face.width.min), f64::from(face.width.max))
+    } else {
+        (width(face.width.min), width(face.width.max))
+    }
+}
+
+/// Fontconfig's slant of a face: 0 roman, 100 italic, 110 oblique. O(1).
 fn fontconfig_slant(face: &FaceRecord) -> Vec<f64> {
     let mut out = Vec::new();
     if face.italic.is_some_and(|i| i.contains(0.0)) || face.oblique.is_some_and(|o| o.contains(0.0))
@@ -445,11 +468,15 @@ fn pattern_matches(pattern: &FontPattern, face: &FaceRecord) -> bool {
                 low <= *n && *n <= high
             }
             (FontProperty::Width, Value::Number(n)) => {
-                f64::from(face.width.min) <= *n && *n <= f64::from(face.width.max)
+                let (low, high) = fontconfig_width(face);
+                low <= *n && *n <= high
             }
             (FontProperty::Slant, Value::Number(n)) => fontconfig_slant(face).contains(n),
             (FontProperty::Color, Value::Bool(b)) => face.color.any() == *b,
             (FontProperty::Variable, Value::Bool(b)) => (face.axes.0 != 0) == *b,
+            // Fontconfig's `outline` is a scalable outline face; its
+            // `scalable` also takes colour faces (`fcfreetype.c`).
+            (FontProperty::Outline, Value::Bool(b)) => face.outlines == *b,
             (FontProperty::Scalable, Value::Bool(b)) => (face.outlines || face.color.any()) == *b,
             _ => false,
         })

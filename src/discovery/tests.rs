@@ -999,9 +999,10 @@ fn selectfont_filters_paths_and_faces() {
     let dir = root.path().join("fonts");
     let body = format!(
         "<selectfont>
-           <rejectfont><glob>{0}/ugly/*</glob><glob>{0}/uglier</glob><glob>*.otf</glob>
+           <rejectfont><glob>{0}/ugly/*</glob><glob>{0}/uglier</glob><glob>{0}/*.otf</glob>
              <pattern><patelt name=\"family\"><string>Symbol A</string></patelt></pattern>
-             <pattern><patelt name=\"weight\"><const>bold</const></patelt></pattern></rejectfont>
+             <pattern><patelt name=\"weight\"><const>bold</const></patelt></pattern>
+             <pattern><patelt name=\"width\"><const>semicondensed</const></patelt></pattern></rejectfont>
            <acceptfont><glob>{0}/ugly/keep.ttf</glob>
              <pattern><patelt name=\"family\"><string>Bold Keep</string></patelt></pattern></acceptfont>
          </selectfont>",
@@ -1024,6 +1025,14 @@ fn selectfont_filters_paths_and_faces() {
             ("bold.ttf", font(&bold("Bold Drop"))),
             ("keep.ttf", font(&bold("Bold Keep"))),
             ("plain.ttf", font(&spec("Plain", "a"))),
+            // Width class 4, Fontconfig's 87, CSS's 87.5.
+            (
+                "narrow.ttf",
+                font(&Spec {
+                    width: 4,
+                    ..spec("Narrow", "a")
+                }),
+            ),
         ],
     );
     let mut names: Vec<&str> = collection
@@ -1034,8 +1043,49 @@ fn selectfont_filters_paths_and_faces() {
     names.sort();
     assert_eq!(names, ["Bold Keep", "Kept", "Plain"]);
     let report = collection.report();
-    // ugly/drop.ttf, uglier/, and face.otf by glob; two faces by pattern.
-    assert_eq!((report.walk.rejected, report.rejected_faces), (3, 2));
+    // ugly/drop.ttf, uglier/, and face.otf by glob; three faces by pattern.
+    assert_eq!((report.walk.rejected, report.rejected_faces), (3, 3));
+    // A relative glob is anchored at the current directory, as
+    // Fontconfig's `FcStrCopyFilename` makes it.
+    let config = Config::parse(
+        &conf("<selectfont><rejectfont><glob>*.pcf</glob></rejectfont></selectfont>"),
+        &root.path().join("x.conf"),
+        &environment(root.path()),
+    );
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(
+        config.select.reject_globs,
+        [cwd.join("*.pcf").to_string_lossy().into_owned()]
+    );
+}
+
+#[test]
+fn outline_and_scalable_patterns_differ_for_colour_faces() {
+    let colour = Spec {
+        colr: true,
+        ..spec("Colour", "a")
+    };
+    let fonts = [
+        ("colour.ttf", font(&colour)),
+        ("plain.ttf", font(&spec("Plain", "a"))),
+    ];
+    let families = |property: &str| {
+        let root = TempDir::new("outline");
+        let body = format!(
+            "<selectfont><rejectfont><pattern><patelt name=\"{property}\"><bool>false</bool>\
+             </patelt></pattern></rejectfont></selectfont>"
+        );
+        let collection = collection_of(&root, &body, &fonts);
+        let names: Vec<String> = collection
+            .faces()
+            .iter()
+            .filter_map(|f| f.family.clone())
+            .collect();
+        names
+    };
+    // Neither has outlines; only the colour face is scalable.
+    assert!(families("outline").is_empty());
+    assert_eq!(families("scalable"), ["Colour"]);
 }
 
 #[test]
@@ -1609,6 +1659,9 @@ fn environment_follows_the_xdg_defaults() {
     assert_eq!(env.data_home, Some(PathBuf::from("/h/.local/share")));
     assert_eq!(env.data_dirs, [PathBuf::from("/a"), PathBuf::from("/c")]);
     assert_eq!(env.locale, "");
+    // `FC_LANG` lists languages; its first is the locale's.
+    let env = Environment::from_variables(get(&[("FC_LANG", "zh_TW:en"), ("LANG", "de_DE")]));
+    assert_eq!(env.locale, "zh-TW");
 }
 
 /// A read-only scan of the system's fonts, its cache kept in a temporary
@@ -1841,6 +1894,24 @@ fn bounds_names_and_rejects_short_loca() {
     let path = root.write("loca.ttf", &data);
     let read = record::read_file(&path, data.len() as u64, 0, &mut builder).unwrap();
     assert_eq!((read.faces.len(), read.failed), (0, 1));
+}
+
+#[test]
+fn marks_again_and_keeps_the_first_alias_list_of_each_kind() {
+    // After `assign_replace` clears the mark, a later test marks again.
+    let body = "<match><test name=\"family\"><string>A</string></test>
+                  <edit name=\"family\" mode=\"assign_replace\"><string>B</string><string>C</string></edit>
+                  <test name=\"family\"><string>C</string></test>
+                  <edit name=\"family\" mode=\"prepend\"><string>P</string></edit></match>";
+    assert_eq!(substituted(body, &["A"]), ["B", "P", "C"]);
+    // `FcParseAlias` keeps the first `<prefer>` and applies `prefer`,
+    // `accept`, and `default` in that order whatever the document's.
+    let alias = "<alias><family>F</family>
+                   <default><family>D</family></default>
+                   <prefer><family>P1</family></prefer>
+                   <prefer><family>P2</family></prefer>
+                   <accept><family>A</family></accept></alias>";
+    assert_eq!(substituted(alias, &["F"]), ["P1", "F", "A", "D"]);
 }
 
 #[test]

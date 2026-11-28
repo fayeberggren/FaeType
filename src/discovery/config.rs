@@ -315,6 +315,7 @@ impl Loader<'_> {
         }
     }
 
+    /// Counts element `name` among the others. O(log k) for k names.
     fn other(&mut self, name: &str) {
         *self
             .config
@@ -396,13 +397,16 @@ impl Loader<'_> {
     }
 
     /// `<alias>`: a test of its families, then `prepend` of `<prefer>`,
-    /// `append` of `<accept>`, and `append_last` of `<default>`.
+    /// `append` of `<accept>`, and `append_last` of `<default>`, in that
+    /// order and the first non-empty one of each kind, as Fontconfig's
+    /// `FcParseAlias` builds them. O(children).
     fn alias(&mut self, element: &Element) {
         let mut tests = Vec::new();
         let mut families = Vec::new();
-        let mut edits = Vec::new();
+        // The `<prefer>`, `<accept>`, and `<default>` edits.
+        let mut kinds: [Option<Step>; 3] = [None, None, None];
         for child in element.elements() {
-            let mode = match child.name.as_str() {
+            let (mode, kind) = match child.name.as_str() {
                 "family" => {
                     families.push(Value::String(text(child)));
                     continue;
@@ -418,9 +422,9 @@ impl Loader<'_> {
                     }
                     continue;
                 }
-                "prefer" => Mode::Prepend,
-                "accept" => Mode::Append,
-                "default" => Mode::AppendLast,
+                "prefer" => (Mode::Prepend, 0),
+                "accept" => (Mode::Append, 1),
+                "default" => (Mode::AppendLast, 2),
                 other => {
                     self.other(other);
                     continue;
@@ -431,14 +435,15 @@ impl Loader<'_> {
                 .filter(|family| family.name == "family")
                 .map(|family| Value::String(text(family)))
                 .collect();
-            if !values.is_empty() {
-                edits.push(Step::Edit(Edit {
+            if !values.is_empty() && kinds[kind].is_none() {
+                kinds[kind] = Some(Step::Edit(Edit {
                     property: EditProperty::Family,
                     mode,
                     values,
                 }));
             }
         }
+        let edits: Vec<Step> = kinds.into_iter().flatten().collect();
         if families.is_empty() {
             self.config.diagnostics.invalid += 1;
             return;
@@ -459,7 +464,7 @@ impl Loader<'_> {
     }
 
     /// `<match>`: its tests and edits in order, or nothing when a test is
-    /// one discovery does not evaluate.
+    /// one discovery does not evaluate. O(its elements' bytes).
     fn matching(&mut self, element: &Element) {
         let target = match element.attribute("target") {
             None | Some("pattern") => Target::Pattern,
@@ -501,7 +506,7 @@ impl Loader<'_> {
         }
     }
 
-    /// A `<test>`.
+    /// A `<test>`. O(its values' bytes).
     fn test(&mut self, element: &Element, target: Target) -> Parsed<Test> {
         let request = match (element.attribute("target"), target) {
             (None | Some("default"), _) | (Some("pattern"), Target::Pattern) => false,
@@ -564,7 +569,7 @@ impl Loader<'_> {
         Parsed::Dropped
     }
 
-    /// An `<edit>`, `None` when dropped.
+    /// An `<edit>`, `None` when dropped. O(its values' bytes).
     fn edit(&mut self, element: &Element, target: Target) -> Option<Edit> {
         let diagnostics = &mut self.config.diagnostics;
         let property = match (element.attribute("name"), target) {
@@ -625,7 +630,7 @@ impl Loader<'_> {
     }
 
     /// `<selectfont>`: its `<acceptfont>` and `<rejectfont>` globs and
-    /// patterns.
+    /// patterns. O(its elements' bytes).
     fn selectfont(&mut self, element: &Element) {
         for list in element.elements() {
             let accept = match list.name.as_str() {
@@ -639,13 +644,18 @@ impl Loader<'_> {
             for selector in list.elements() {
                 match selector.name.as_str() {
                     "glob" => {
+                        // As Fontconfig's `FcConfigGlobAdd` takes it
+                        // (`FcStrCopyFilename`): `~` expanded, then made
+                        // absolute against the current directory and
+                        // cleaned, so a relative glob such as `*.pcf.gz`
+                        // matches only below that directory.
                         let content = text(selector);
                         let Some(glob) =
                             expand_home(content.trim(), self.environment.home.as_deref())
                         else {
                             continue;
                         };
-                        let glob = glob.to_string_lossy().into_owned();
+                        let glob = absolute(&glob).to_string_lossy().into_owned();
                         let select = &mut self.config.select;
                         match accept {
                             true => select.accept_globs.push(glob),
@@ -666,7 +676,7 @@ impl Loader<'_> {
         }
     }
 
-    /// A `<pattern>` of `<patelt>`s.
+    /// A `<pattern>` of `<patelt>`s. O(its elements' bytes).
     fn pattern(&mut self, element: &Element) -> FontPattern {
         let mut pattern = FontPattern::default();
         for patelt in element.elements().filter(|e| e.name == "patelt") {
@@ -678,7 +688,8 @@ impl Loader<'_> {
                 Some("slant") => FontProperty::Slant,
                 Some("color") => FontProperty::Color,
                 Some("variable") => FontProperty::Variable,
-                Some("scalable" | "outline") => FontProperty::Scalable,
+                Some("scalable") => FontProperty::Scalable,
+                Some("outline") => FontProperty::Outline,
                 _ => {
                     self.config.diagnostics.skipped_selectors += 1;
                     FontProperty::Unknown
