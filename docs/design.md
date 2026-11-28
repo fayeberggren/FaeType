@@ -40,9 +40,9 @@ configuration.
 |---|---|---|---|
 | Containers | `container` | sfnt, TTC/OTC, WOFF, WOFF2 | — |
 | Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix`, `COLR`, `CPAL` | `BASE`, `MATH`, `SVG ` |
-| Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision | Grid-fitting analysis |
+| Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision and grid fitting | — |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
-| Grid fitting | — | — | All |
+| Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation | — |
 | Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, and Hebrew shapers, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | The Indic, Khmer, Myanmar, Universal Shaping Engine, and Thai/Lao shapers |
 | Paragraph layout | `layout` | Itemisation by script, face, bidi level, and style span; breaking with the line limit and its ellipsis; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Itemisation by presentation; colour changes that split only painted runs; re-breaking from cached runs; styles by family list through discovery |
 | Math table | — | — | All |
@@ -50,7 +50,7 @@ configuration.
 | Rasterisation | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the scalar CPU executor (`CpuRasterizer`), the overlap test | The SPIR-V kernels |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans | — |
 | SIMD kernels | — | — | All |
-| Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for grid-fitting mode, foreground colour, stroke style, and SVG pictures by document, size, and scale |
+| Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for foreground colour, stroke style, and SVG pictures by document, size, and scale |
 | Shared cache | — | — | All |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement | Drawing them through the atlas and paint pipeline |
 | COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's ops, the face's colour-format preference ending in the bitmap strikes; the CPU executor with every paint, composite mode, and limit | SVG-in-OpenType; drawing pictures through the atlas |
@@ -171,7 +171,7 @@ Light mode snaps along the vertical axis only, from one of two sources:
 | Source | Use |
 |---|---|
 | CFF/CFF2 stem hints | The charstring's horizontal stems, with `hintmask` selecting the active set per segment, and the Private DICT's `BlueValues`, `OtherBlues`, `BlueScale`, `BlueShift`, and `BlueFuzz` (clamped to the specification's ranges) as alignment zones |
-| Outline analysis | `glyf` faces, and CFF glyphs without usable hints: for Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, CJK, and other blue-zone scripts, per-face analysis measures standard stem widths and blue zones (baseline, x-height, cap height, ascender, descender) from reference characters; per glyph, segments and edges are detected on the outline and linked into stems. The reference characters, segment and edge thresholds, and stem-width snapping are those of FreeType's autofitter (`src/autofit/afblue.dat`, `aflatin.c`, and `afcjk.c` for CJK, which FreeType fits with its CJK writing system), so a face fits as FreeType's light autohinting fits it |
+| Outline analysis | `glyf` faces, and CFF glyphs without usable hints: for Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, CJK, and other blue-zone scripts, per-face analysis measures standard stem heights and blue zones (baseline, x-height, cap height, ascender, descender) from reference characters; per glyph, segments and edges are detected on the outline and linked into stems. The reference characters are those the ttfautohint manual (1.8.4) lists for FreeType's autofitter, clusters and the subscript, superscript, and Khmer-symbol styles left out, plus FæType's own CJK set; Symbol-encoded faces get no script zones. Segments, links, edges, and interpolation follow the published FreeType auto-hinter design (freetype.org/autohinting; Turner and Lemberg, TUGboat 24:3) with FæType's own thresholds, and add curve-extremum segments and pointed tips at a glyph's top and bottom |
 
 Edges snap to blue zones and the pixel grid; strong points move with edges,
 and weak points are interpolated. O(points log points) per glyph, cached per
