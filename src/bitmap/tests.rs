@@ -417,22 +417,62 @@ fn reads_png_formats_18_and_19_and_draws_notdef_for_undecodable_glyphs() {
 }
 
 #[test]
-fn caps_the_pixels_a_glyph_decodes() {
+fn caps_the_pixels_and_bytes_a_glyph_decodes() {
     let data = solid(2, 2, RED);
-    let mut budget = 5;
+    let unlimited = Budget::GLYPH;
+    let mut budget = Budget {
+        pixels: 5,
+        ..unlimited
+    };
     assert!(decode(&data, false, None, &mut budget).is_some());
-    assert_eq!(budget, 1);
+    assert_eq!(budget.pixels, 1);
+    assert_eq!(budget.bytes, MAX_GLYPH_BYTES - data.len() as u64);
     assert!(decode(&data, false, None, &mut budget).is_none());
-    assert_eq!(budget, 1);
+    assert_eq!(budget.pixels, 1);
     // A failing decode spends its pixels too.
     let mut corrupt = data.clone();
     let at = corrupt.len() - 20;
     corrupt[at] ^= 0xff;
-    let mut budget = 8;
+    let mut budget = Budget {
+        pixels: 8,
+        ..unlimited
+    };
     assert!(decode(&corrupt, false, None, &mut budget).is_none());
-    assert_eq!(budget, 4);
+    assert_eq!(budget.pixels, 4);
     assert!(decode(&data, false, Some((2, 3)), &mut budget).is_none());
-    assert_eq!(budget, 4);
+    assert_eq!(budget.pixels, 4);
+    // Bytes are spent before anything is read.
+    let mut budget = Budget {
+        bytes: data.len() as u64 - 1,
+        ..unlimited
+    };
+    assert!(decode(&data, false, None, &mut budget).is_none());
+    // Across strikes: a corrupt 4 × 4 image spends 16 pixels, leaving too
+    // few for the 2 × 2 one of the next strike.
+    let mut large = solid(4, 4, GREEN);
+    let at = large.len() - 20;
+    large[at] ^= 0xff;
+    let face = cbdt_face(vec![
+        (
+            20,
+            32,
+            vec![variable(1, 17, vec![(1, format17(2, 2, 0, 2, 2, &data))])],
+        ),
+        (
+            40,
+            32,
+            vec![variable(1, 17, vec![(1, format17(4, 4, 0, 4, 4, &large))])],
+        ),
+    ]);
+    let within = |pixels: u64| {
+        let budget = Budget {
+            pixels,
+            ..unlimited
+        };
+        color_glyph_within(&face, 1, 40.0, budget)
+    };
+    assert_eq!(within(19), None);
+    assert!(within(20).is_some());
 }
 
 /// A face of 8 glyphs with outlines and an `sbix` table of `flags` with

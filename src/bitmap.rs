@@ -10,9 +10,11 @@
 //! other type (`emjc`, `tiff`, `pdf `, `mask`, the `CBDT` bitmap formats)
 //! is skipped. Each image is untrusted: it decodes through `src/image/`
 //! within 4096 × 4096 pixels, and the images one glyph tries total at most
-//! [`MAX_GLYPH_PIXELS`] decoded pixels; one that fails or passes a limit is
-//! skipped while the other strikes are still tried. A glyph with records
-//! of which none decodes draws its outline, or, in a face without
+//! [`MAX_GLYPH_PIXELS`] decoded pixels and [`MAX_GLYPH_BYTES`] bytes of
+//! image data, so strikes sharing one record cannot multiply the work; an
+//! image that fails, passes a limit, or would scale past 4096 pixels a side
+//! is skipped while the other strikes are still tried. A glyph with
+//! records of which none decodes draws its outline, or, in a face without
 //! outlines, `.notdef`'s bitmap.
 //!
 //! [`coverage_glyph`] draws an `EBDT` glyph, in place of the outline, only
@@ -29,17 +31,22 @@ use crate::tables::ebdt::{self, Ebdt, Image};
 use crate::tables::eblc::{self, Eblc, Location};
 use crate::tables::glyf::{self, Loca};
 use crate::tables::metrics::Metrics;
-use crate::tables::sbix::{self, Sbix};
+use crate::tables::sbix::Sbix;
 use crate::tables::{Error, Font, Result, Tag};
 
 /// The decoded pixels one glyph's images may total, over every strike it
 /// tries: 2²⁶.
 pub const MAX_GLYPH_PIXELS: u64 = 1 << 26;
 
+/// The image data one glyph's decoding attempts may read, over every
+/// strike it tries: 64 MiB.
+pub const MAX_GLYPH_BYTES: u64 = 64 << 20;
+
 /// The deepest nesting of `EBDT` composites.
 const MAX_COMPOSITE_DEPTH: u32 = 16;
 
-/// The most components one `EBDT` glyph draws, nested ones included.
+/// The most components one `EBDT` glyph draws, nested ones included, over
+/// every strike it tries.
 const MAX_COMPONENTS: u32 = 256;
 
 mod tag {
@@ -101,6 +108,20 @@ impl Default for EmbeddedBitmap {
     }
 }
 
+/// What one glyph's decoding attempts may still spend.
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    pixels: u64,
+    bytes: u64,
+}
+
+impl Budget {
+    const GLYPH: Budget = Budget {
+        pixels: MAX_GLYPH_PIXELS,
+        bytes: MAX_GLYPH_BYTES,
+    };
+}
+
 /// A glyph's result in one color table.
 enum Found {
     Drawn(ColorGlyph),
@@ -112,13 +133,24 @@ enum Found {
 
 /// `glyph` from the face's color strikes at `ppem` pixels per em, `None`
 /// when no strike's record for it decodes, the face then drawing its
-/// outline. O(s log s + p) for s strikes and p pixels decoded and
-/// written, at most [`MAX_GLYPH_PIXELS`] decoded.
+/// outline. O(s × (log r + n) + s log s + b + p) for s strikes, r index
+/// records per `CBLC` strike, n glyphs of the largest index subtable
+/// searched, at most [`MAX_GLYPH_BYTES`] bytes b and [`MAX_GLYPH_PIXELS`]
+/// pixels p decoded, and the pixels written, plus a JPEG's scans × pixels.
 pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Option<ColorGlyph> {
+    color_glyph_within(face, glyph, ppem, Budget::GLYPH)
+}
+
+/// [`color_glyph`] within `budget`. O(as for it).
+fn color_glyph_within(
+    face: &Face,
+    glyph: u16,
+    ppem: f32,
+    mut budget: Budget,
+) -> Option<ColorGlyph> {
     if !(ppem.is_finite() && ppem > 0.0) || glyph >= face.glyph_count {
         return None;
     }
-    let mut budget = MAX_GLYPH_PIXELS;
     let mut failed = false;
     for table in [cbdt_glyph, sbix_glyph] {
         match table(face, glyph, ppem, &mut budget) {
@@ -149,8 +181,8 @@ fn has_outlines(font: &Font) -> bool {
 /// Strike indices in the order to try them for `ppem`: those at or above
 /// it, nearest first, then the rest, largest first; strikes of ppem 0,
 /// which cannot scale, are left out. O(s log s) for s strikes.
-fn strike_order(sizes: impl Iterator<Item = (usize, u16)>, ppem: f32) -> Vec<usize> {
-    let mut sizes: Vec<(usize, u16)> = sizes.filter(|&(_, size)| size > 0).collect();
+fn strike_order(sizes: impl Iterator<Item = (u32, u16)>, ppem: f32) -> Vec<(u32, u16)> {
+    let mut sizes: Vec<(u32, u16)> = sizes.filter(|&(_, size)| size > 0).collect();
     // A stable sort keeps the table's order among equal sizes.
     sizes.sort_by_key(|&(_, size)| {
         if f32::from(size) >= ppem {
@@ -159,7 +191,7 @@ fn strike_order(sizes: impl Iterator<Item = (usize, u16)>, ppem: f32) -> Vec<usi
             (1, -i32::from(size))
         }
     });
-    sizes.into_iter().map(|(index, _)| index).collect()
+    sizes
 }
 
 /// An image decoded at its own size.
@@ -170,15 +202,16 @@ struct Decoded {
 }
 
 /// Decodes `data` as PNG or JPEG into the texture form, `None` when it
-/// fails, its size differs from `expected`, or it would pass the pixel
-/// `budget`, which it spends before decoding. O(compressed bytes +
-/// pixels).
+/// fails, its size differs from `expected`, or it would pass `budget`,
+/// which it spends before decoding: its bytes, then its pixels. O(b + p)
+/// for b bytes and p pixels, and for a JPEG of s scans O(b + s × p).
 fn decode(
     data: &[u8],
     jpeg: bool,
     expected: Option<(u8, u8)>,
-    budget: &mut u64,
+    budget: &mut Budget,
 ) -> Option<Decoded> {
+    budget.bytes = budget.bytes.checked_sub(data.len() as u64)?;
     let size = if jpeg {
         jpeg::size(data)
     } else {
@@ -191,7 +224,7 @@ fn decode(
         return None;
     }
     let pixels = u64::from(size.width) * u64::from(size.height);
-    *budget = budget.checked_sub(pixels)?;
+    budget.pixels = budget.pixels.checked_sub(pixels)?;
     let mut out = vec![0; size.bytes()];
     let decoded: std::result::Result<image::Size, image::Error> = if jpeg {
         jpeg::decode(data, Form::Texture, &mut out)
@@ -229,9 +262,10 @@ fn scaled(decoded: &Decoded, scale: [f32; 2]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width as u32, height as u32, pixels))
 }
 
-/// `glyph` from `CBDT`. O(s log s + log r + p) for s strikes, r index
-/// records per strike, and p pixels.
-fn cbdt_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut u64) -> Found {
+/// `glyph` from `CBDT`. O(s × (log r + n) + s log s + b + p) for s
+/// strikes, r index records per strike, n glyphs of the largest index
+/// subtable searched, and b bytes and p pixels decoded.
+fn cbdt_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found {
     let font = face.font();
     let (Some(cblc), Some(cbdt)) = (font.table(tag::CBLC), font.table(tag::CBDT)) else {
         return Found::Absent;
@@ -239,16 +273,13 @@ fn cbdt_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut u64) -> Found {
     let (Ok(cblc), Ok(cbdt)) = (Eblc::parse(cblc), Ebdt::parse(cbdt)) else {
         return Found::Absent;
     };
-    let strikes: Vec<Option<eblc::Strike>> = (0..cblc.strike_count())
-        .map(|index| cblc.strike(index).ok())
-        .collect();
-    let sizes = strikes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, strike)| Some((index, u16::from(strike.as_ref()?.ppem_y))));
+    let sizes = (0..cblc.strike_count()).filter_map(|index| {
+        let strike = cblc.strike(index).ok()?;
+        Some((index as u32, u16::from(strike.ppem_y)))
+    });
     let mut found = Found::Absent;
-    for index in strike_order(sizes, ppem) {
-        let strike = strikes[index].expect("ordered strikes parse");
+    for (index, _) in strike_order(sizes, ppem) {
+        let strike = cblc.strike(index as usize).expect("ordered strikes parse");
         let location = match cblc.locate(&strike, glyph) {
             Ok(Some(location)) => location,
             Ok(None) => continue,
@@ -266,14 +297,14 @@ fn cbdt_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut u64) -> Found {
 }
 
 /// The `CBDT` glyph at `location` of `strike` at `ppem`, `None` when it is
-/// not PNG data, lacks horizontal metrics, or fails to decode. O(p) for p
-/// pixels.
+/// not PNG data, lacks horizontal metrics, or fails to decode. O(b + p)
+/// for b bytes and p pixels.
 fn cbdt_record(
     cbdt: &Ebdt,
     strike: &eblc::Strike,
     location: &Location,
     ppem: f32,
-    budget: &mut u64,
+    budget: &mut Budget,
 ) -> Option<ColorGlyph> {
     if strike.ppem_x == 0 {
         return None;
@@ -301,8 +332,9 @@ fn cbdt_record(
     })
 }
 
-/// `glyph` from `sbix`. O(s log s + p) for s strikes and p pixels.
-fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut u64) -> Found {
+/// `glyph` from `sbix`. O(s log s + b + p) for s strikes, and b bytes and
+/// p pixels decoded.
+fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found {
     let font = face.font();
     let Some(Ok(table)) = font
         .table(tag::SBIX)
@@ -310,16 +342,13 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut u64) -> Found {
     else {
         return Found::Absent;
     };
-    let strikes: Vec<Option<sbix::Strike>> = (0..table.strike_count())
-        .map(|index| table.strike(index).ok())
-        .collect();
-    let sizes = strikes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, strike)| Some((index, strike.as_ref()?.ppem)));
+    let sizes = (0..table.strike_count()).filter_map(|index| {
+        let strike = table.strike(index).ok()?;
+        Some((index as u32, strike.ppem))
+    });
     let mut found = Found::Absent;
-    for index in strike_order(sizes, ppem) {
-        let strike = strikes[index].expect("ordered strikes parse");
+    for (index, strike_ppem) in strike_order(sizes, ppem) {
+        let strike = table.strike(index as usize).expect("ordered strikes parse");
         let record = match strike.image(glyph) {
             Ok(Some(record)) => record,
             Ok(None) => continue,
@@ -337,13 +366,16 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut u64) -> Found {
         let Some(decoded) = decode(record.data, jpeg, None, budget) else {
             continue;
         };
-        let scale = ppem / f32::from(strike.ppem);
+        let scale = ppem / f32::from(strike_ppem);
         let Some((width, height, pixels)) = scaled(&decoded, [scale; 2]) else {
             continue;
         };
+        // The graphic's lower-left corner sits at its origin offsets, in
+        // strike pixels, from the design-space origin, which is the lower
+        // left of the glyph's `glyf` bounds when it has contours there and
+        // the pen otherwise.
         let units = ppem / f32::from(face.head.units_per_em);
         let [x_min, y_min] = glyf_corner(&font, face, glyph).map(|v| f32::from(v) * units);
-        let left = x_min + f32::from(record.origin[0]) * scale;
         let bottom = y_min + f32::from(record.origin[1]) * scale;
         let advance = font
             .table(tag::HMTX)
@@ -353,7 +385,7 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut u64) -> Found {
             width,
             height,
             pixels,
-            left,
+            left: x_min + f32::from(record.origin[0]) * scale,
             top: bottom + decoded.height as f32 * scale,
             advance: f32::from(advance) * units,
             outline_over: table.draw_outlines(),
@@ -379,10 +411,11 @@ fn glyf_corner(font: &Font, face: &Face, glyph: u16) -> [i16; 2] {
 }
 
 /// `glyph` from the face's `EBDT` strike of exactly `ppem` pixels per em,
-/// when `setting` is on; `None` otherwise, or when that strike has no
+/// when `setting` is on; `None` otherwise, or when no such strike has a
 /// record for it that decodes, the face then drawing its outline.
-/// O(s + log r + p) for s strikes, r index records, and p pixels, at most
-/// 256 components of 255 × 255.
+/// O(s × (log r + n) + c × 255²) for s strikes, r index records per strike,
+/// n glyphs of the largest index subtable searched, and c ≤ 256
+/// components, each at most 255 × 255.
 pub fn coverage_glyph(
     face: &Face,
     glyph: u16,
@@ -395,6 +428,7 @@ pub fn coverage_glyph(
     let font = face.font();
     let eblc = Eblc::parse(font.table(tag::EBLC)?).ok()?;
     let ebdt = Ebdt::parse(font.table(tag::EBDT)?).ok()?;
+    let mut components = 0;
     for index in 0..eblc.strike_count() {
         let Ok(strike) = eblc.strike(index) else {
             continue;
@@ -402,15 +436,12 @@ pub fn coverage_glyph(
         if f32::from(strike.ppem_x) != ppem || f32::from(strike.ppem_y) != ppem {
             continue;
         }
-        let mut components = 0;
         let Ok(Some((metrics, coverage))) =
             bitmap(&eblc, &ebdt, &strike, glyph, 0, &mut components)
         else {
             continue;
         };
-        let Some(bearing) = metrics.horizontal else {
-            continue;
-        };
+        let bearing = metrics.horizontal.expect("checked before drawing");
         return Some(CoverageGlyph {
             width: u32::from(metrics.width),
             height: u32::from(metrics.height),
@@ -424,9 +455,12 @@ pub fn coverage_glyph(
 }
 
 /// `glyph`'s metrics and coverage in `strike`, composites drawn from their
-/// components, `None` when the strike has no record for it. A missing
-/// component, nesting past 16, or more than 256 components fails the
-/// glyph. O(c × 255²) for c components.
+/// components with each component's top-left corner at its offset, `None`
+/// when the strike has no record for it. The glyph at `depth` 0 must have
+/// horizontal metrics, checked before it is drawn. A missing component,
+/// nesting past 16, or more than 256 `components` in all fails the glyph.
+/// O(c × (log r + n + 255²)) for c components and r index records and n
+/// glyphs of the largest index subtable searched.
 fn bitmap(
     eblc: &Eblc,
     ebdt: &Ebdt,
@@ -439,6 +473,9 @@ fn bitmap(
         return Ok(None);
     };
     let record = ebdt.glyph(strike, &location)?;
+    if depth == 0 && record.metrics.horizontal.is_none() {
+        return Err(Error::Unsupported("EBDT glyph without horizontal metrics"));
+    }
     let (width, height) = (
         usize::from(record.metrics.width),
         usize::from(record.metrics.height),
