@@ -402,7 +402,7 @@ fn bidi_characters(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, Str
 
 /// Fallback across Latin, Arabic, Hebrew, and Japanese faces, each
 /// cluster in the first face that covers it, no `.notdef`, and the
-/// right-to-left run reordered. O(text).
+/// right-to-left run's clusters reordered. O(text).
 fn fallback(fonts: &Path) -> Option<Result<String, String>> {
     let latin = open(&fonts.join("OpenSans-Regular.ttf"))?;
     let arabic = open(&fonts.join("Mada-VF.ttf"))?;
@@ -422,6 +422,7 @@ fn fallback(fonts: &Path) -> Option<Result<String, String>> {
     };
     let mut failures = Vec::new();
     let mut order = Vec::new();
+    let mut last_cluster = None;
     for run in &line.runs {
         for glyph in &run.glyphs {
             let c = text[glyph.cluster..].chars().next().expect("a cluster");
@@ -443,7 +444,12 @@ fn fallback(fonts: &Path) -> Option<Result<String, String>> {
             if glyph.id == 0 {
                 failures.push(format!("{c:?} draws .notdef"));
             }
-            order.push(c);
+            // A cluster may hold several glyphs, such as a joining form
+            // drawn as a base and its dots; the order is of clusters.
+            if last_cluster != Some(glyph.cluster) {
+                order.push(c);
+            }
+            last_cluster = Some(glyph.cluster);
         }
     }
     let count = order.len();
@@ -455,7 +461,7 @@ fn fallback(fonts: &Path) -> Option<Result<String, String>> {
         failures.push(format!("visual order {visual:?}"));
     }
     Some(if failures.is_empty() {
-        Ok(format!("{count} glyphs in their faces and order"))
+        Ok(format!("{count} clusters in their faces and order"))
     } else {
         Err(failures.join("; "))
     })
