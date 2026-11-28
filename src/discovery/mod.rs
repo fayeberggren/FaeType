@@ -1,0 +1,327 @@
+//! Font discovery on Linux (`docs/design.md`, Discovery): the font
+//! directories, the Fontconfig configuration subset, face records,
+//! matching, and fallback.
+//!
+//! [`FontCollection::scan`] reads the configuration ([`Config`]), walks
+//! the font directories, and files the faces `<selectfont>` keeps by
+//! family. It blocks: the caller runs it on the thread it chooses, and
+//! [`FontCollection::rescan`] repeats it against the collection's index,
+//! reading only new or changed files, as a font directory change calls
+//! for. Faces load on first use: those in the font directories under
+//! `/usr/share` mapped read-only ([`map`]), every other one read whole
+//! into memory, so a file truncated in place cannot fault the process.
+//!
+//! The directories, in order: `$XDG_DATA_HOME/fonts`, `~/.fonts`, each
+//! `$XDG_DATA_DIRS` entry's `fonts`, then every Fontconfig `<dir>`; a
+//! directory reached twice is walked once.
+
+mod config;
+mod map;
+mod matching;
+mod record;
+mod rules;
+mod scan;
+#[cfg(test)]
+mod tests;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+pub use config::{Config, Diagnostics, MAX_DEPTH};
+pub use matching::{Chosen, HintStyle, Match, Query, Rendering, Slope};
+pub use record::{
+    Axes, ColorFormats, Coverage, FaceRecord, Interval, MAX_FACES, MAX_FILE, NamedStyle,
+};
+pub use scan::WalkStats;
+
+use crate::face::Face;
+use scan::Index;
+
+/// A face of a [`FontCollection`]: an index into [`FontCollection::faces`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FaceId(pub u32);
+
+/// The XDG base directories and locale discovery reads, each `None` or
+/// empty when unset and without a default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Environment {
+    pub home: Option<PathBuf>,
+    pub data_home: Option<PathBuf>,
+    pub data_dirs: Vec<PathBuf>,
+    pub config_home: Option<PathBuf>,
+    pub cache_home: Option<PathBuf>,
+    /// The locale's language as a BCP 47 tag, as Fontconfig takes it from
+    /// `FC_LANG`, `LC_ALL`, `LC_CTYPE`, or `LANG`; empty for C or POSIX.
+    pub locale: String,
+}
+
+impl Environment {
+    /// The process's environment. O(variable lengths).
+    pub fn from_process() -> Environment {
+        Environment::from_variables(|name| std::env::var_os(name))
+    }
+
+    /// The environment of the variables `get` returns, with the XDG Base
+    /// Directory defaults: `$HOME/.local/share`, `/usr/local/share` and
+    /// `/usr/share`, `$HOME/.config`, and `$HOME/.cache`. A relative path
+    /// is ignored, as the specification requires. O(variable lengths).
+    pub fn from_variables(get: impl Fn(&str) -> Option<OsString>) -> Environment {
+        let absolute = |value: OsString| {
+            let path = PathBuf::from(value);
+            path.is_absolute().then_some(path)
+        };
+        let home = get("HOME").and_then(absolute);
+        let under_home = |variable: &str, default: &str| {
+            get(variable)
+                .filter(|value| !value.is_empty())
+                .and_then(absolute)
+                .or_else(|| home.as_ref().map(|home| home.join(default)))
+        };
+        let data_dirs = match get("XDG_DATA_DIRS").filter(|value| !value.is_empty()) {
+            Some(dirs) => std::env::split_paths(&dirs)
+                .filter(|path| path.is_absolute())
+                .collect(),
+            None => vec![
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share"),
+            ],
+        };
+        let locale = ["FC_LANG", "LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .filter_map(|name| get(name))
+            .find(|value| !value.is_empty())
+            .map(|value| {
+                let value = value.to_string_lossy();
+                let language = value.split(['.', '@']).next().unwrap_or("");
+                match language {
+                    "C" | "POSIX" => String::new(),
+                    language => language.replace('_', "-"),
+                }
+            })
+            .unwrap_or_default();
+        Environment {
+            data_home: under_home("XDG_DATA_HOME", ".local/share"),
+            config_home: under_home("XDG_CONFIG_HOME", ".config"),
+            cache_home: under_home("XDG_CACHE_HOME", ".cache"),
+            home,
+            data_dirs,
+            locale,
+        }
+    }
+
+    /// The font directories outside the configuration:
+    /// `$XDG_DATA_HOME/fonts`, `~/.fonts`, and each `$XDG_DATA_DIRS`
+    /// entry's `fonts`. O(entries).
+    pub fn font_directories(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        out.extend(self.data_home.as_ref().map(|dir| dir.join("fonts")));
+        out.extend(self.home.as_ref().map(|home| home.join(".fonts")));
+        out.extend(self.data_dirs.iter().map(|dir| dir.join("fonts")));
+        out
+    }
+}
+
+/// Where a scan reads its configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub environment: Environment,
+    /// The Fontconfig root file; `None` reads no configuration.
+    pub config: Option<PathBuf>,
+    /// The caller's interface language as a BCP 47 tag, empty for none:
+    /// the row a Han run without a language of its own takes, before the
+    /// locale's.
+    pub language: String,
+}
+
+impl Options {
+    /// The process's environment and `/etc/fonts/fonts.conf`.
+    pub fn from_process() -> Options {
+        Options {
+            environment: Environment::from_process(),
+            config: Some(PathBuf::from("/etc/fonts/fonts.conf")),
+            language: String::new(),
+        }
+    }
+}
+
+/// What a scan did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanReport {
+    pub walk: WalkStats,
+    /// Faces `<selectfont>` patterns reject.
+    pub rejected_faces: usize,
+}
+
+/// The faces discovery found, their family index, and the faces loaded so
+/// far; `Send + Sync`, so a scan on any thread can hand it to others.
+pub struct FontCollection {
+    options: Options,
+    config: Config,
+    index: Index,
+    records: Vec<Arc<FaceRecord>>,
+    families: HashMap<String, Vec<FaceId>>,
+    loaded: Vec<OnceLock<Option<Arc<Face>>>>,
+    report: ScanReport,
+}
+
+impl std::fmt::Debug for FontCollection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FontCollection")
+            .field("faces", &self.records.len())
+            .field("report", &self.report)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FontCollection {
+    /// Scans the font directories of `options`. Blocks for the walk:
+    /// O(d + f) stats for d directories and f files, plus reading their
+    /// font files.
+    pub fn scan(options: Options) -> FontCollection {
+        FontCollection::build(options, &Index::default(), None)
+    }
+
+    /// Scans again against this collection's index, reading only files
+    /// added or changed since and keeping the faces already loaded from
+    /// unchanged files. O(as for [`FontCollection::scan`]).
+    pub fn rescan(&self) -> FontCollection {
+        FontCollection::build(self.options.clone(), &self.index, Some(self))
+    }
+
+    fn build(options: Options, old: &Index, previous: Option<&FontCollection>) -> FontCollection {
+        let environment = &options.environment;
+        let config = match &options.config {
+            Some(root) => Config::load(root, environment),
+            None => Config::default(),
+        };
+        let mut roots: Vec<PathBuf> = environment
+            .font_directories()
+            .iter()
+            .chain(&config.directories)
+            .map(|dir| config::absolute(dir))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        roots.retain(|root| seen.insert(root.clone()));
+        let accept = |path: &Path| config.select.accepts_path(path);
+        let (index, walk) = scan::walk(&roots, old, &accept);
+        let mut report = ScanReport {
+            walk,
+            rejected_faces: 0,
+        };
+        let mut records = Vec::new();
+        for face in index.files.iter().flat_map(|file| &file.faces) {
+            if config.select.accepts_face(face) {
+                records.push(face.clone());
+            } else {
+                report.rejected_faces += 1;
+            }
+        }
+        let mut families: HashMap<String, Vec<FaceId>> = HashMap::new();
+        for (id, face) in records.iter().enumerate() {
+            let mut keys: Vec<String> = face
+                .family_names
+                .iter()
+                .map(|name| matching::family_key(name))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                families.entry(key).or_default().push(FaceId(id as u32));
+            }
+        }
+        // Faces already loaded carry over to the records reused from the
+        // previous index, which are the same allocations.
+        let carried: HashMap<*const FaceRecord, Arc<Face>> = previous
+            .map(|previous| {
+                previous
+                    .records
+                    .iter()
+                    .zip(&previous.loaded)
+                    .filter_map(|(face, loaded)| Some((Arc::as_ptr(face), loaded.get()?.clone()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let loaded = records
+            .iter()
+            .map(|face| {
+                let cell = OnceLock::new();
+                if let Some(face) = carried.get(&Arc::as_ptr(face)) {
+                    let _ = cell.set(Some(face.clone()));
+                }
+                cell
+            })
+            .collect();
+        FontCollection {
+            options,
+            config,
+            index,
+            records,
+            families,
+            loaded,
+            report,
+        }
+    }
+
+    /// The face `id`, mapped or read whole and parsed on first use; `None`
+    /// when its file cannot be read, has changed size or modification time
+    /// since the scan, or does not parse, the failure logged once. O(file bytes + as for [`Face::parse`]) once.
+    pub fn face(&self, id: FaceId) -> Option<Arc<Face>> {
+        let record = self.records.get(id.0 as usize)?;
+        self.loaded[id.0 as usize]
+            .get_or_init(|| {
+                let unchanged = fs::metadata(&record.path).is_ok_and(|meta| {
+                    meta.len() == record.size && scan::mtime(&meta) == record.mtime
+                });
+                let loaded = if !unchanged {
+                    Err("unreadable or changed")
+                } else if map::package_managed(&record.path) {
+                    map::Mapping::open(&record.path)
+                        .ok()
+                        .filter(|mapping| mapping.as_ref().len() as u64 == record.size)
+                        .ok_or("unreadable or changed")
+                        .and_then(|mapping| {
+                            Face::parse_shared(Arc::new(mapping), record.index)
+                                .map_err(|_| "does not parse")
+                        })
+                } else {
+                    fs::read(&record.path)
+                        .ok()
+                        .filter(|data| data.len() as u64 == record.size)
+                        .ok_or("unreadable or changed")
+                        .and_then(|data| {
+                            Face::parse(Cow::Owned(data), record.index)
+                                .map_err(|_| "does not parse")
+                        })
+                };
+                match loaded {
+                    Ok(face) => Some(Arc::new(face)),
+                    Err(reason) => {
+                        eprintln!(
+                            "{}: face {} of {} {reason}",
+                            env!("CARGO_PKG_NAME"),
+                            record.index,
+                            record.path.display()
+                        );
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn report(&self) -> &ScanReport {
+        &self.report
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+}

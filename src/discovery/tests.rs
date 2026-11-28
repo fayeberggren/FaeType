@@ -1,0 +1,1544 @@
+//! Discovery tests: synthetic Fontconfig trees and font directories in
+//! temporary directories, synthetic faces built table by table, the
+//! bundled test fonts and HarfBuzz's test fonts, and a read-only scan of
+//! the system's fonts that asserts only invariants.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
+
+use super::rules::{self, Pattern};
+use super::*;
+use crate::outline::Setting;
+use crate::tables::Tag;
+use crate::tables::tests::{Bytes, sfnt};
+use crate::unicode::props::Script;
+
+/// A directory under the system's temporary directory, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "faetype-discovery-{}-{name}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Writes `data` to `relative`, creating its directories.
+    fn write(&self, relative: &str, data: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.0.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, data).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Sets the modification time of `path` and everything below it a minute
+/// back, past the walk's racy window. O(entries).
+fn age(path: &Path) {
+    let past = SystemTime::now() - Duration::from_secs(60);
+    if path.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            age(&entry.unwrap().path());
+        }
+    }
+    fs::File::open(path).unwrap().set_modified(past).unwrap();
+}
+
+/// An environment inside `root`: home `root/home`, no data directories
+/// but `root/share`, and no locale.
+fn environment(root: &Path) -> Environment {
+    let home = root.join("home");
+    Environment {
+        data_home: Some(home.join(".local/share")),
+        config_home: Some(home.join(".config")),
+        cache_home: Some(home.join(".cache")),
+        home: Some(home),
+        data_dirs: vec![root.join("share")],
+        locale: String::new(),
+    }
+}
+
+/// Options inside `root`, its configuration `root/etc/fonts.conf`.
+fn options(root: &Path) -> Options {
+    Options {
+        environment: environment(root),
+        config: Some(root.join("etc/fonts.conf")),
+        language: String::new(),
+    }
+}
+
+/// A Fontconfig document of `body`.
+fn conf(body: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n\
+         <fontconfig>\n{body}\n</fontconfig>\n"
+    )
+}
+
+/// A synthetic face.
+#[derive(Clone)]
+struct Spec {
+    family: &'static str,
+    subfamily: &'static str,
+    /// Name ID 16.
+    typographic: Option<&'static str>,
+    weight: u16,
+    width: u16,
+    selection: u16,
+    italic_angle: i32,
+    chars: Vec<char>,
+    scripts: Vec<&'static [u8; 4]>,
+    morx: bool,
+    colr: bool,
+    /// `fvar` axes (tag, min, default, max) and instances (name ID,
+    /// coordinates).
+    axes: Vec<(&'static [u8; 4], f32, f32, f32)>,
+    instances: Vec<(u16, Vec<f32>)>,
+}
+
+impl Default for Spec {
+    fn default() -> Spec {
+        Spec {
+            family: "Test",
+            subfamily: "Regular",
+            typographic: None,
+            weight: 400,
+            width: 5,
+            selection: 0,
+            italic_angle: 0,
+            chars: ('a'..='z').collect(),
+            scripts: vec![b"latn"],
+            morx: false,
+            colr: false,
+            axes: Vec::new(),
+            instances: Vec::new(),
+        }
+    }
+}
+
+fn spec(family: &'static str, chars: &str) -> Spec {
+    Spec {
+        family,
+        chars: chars.chars().collect(),
+        scripts: Vec::new(),
+        ..Spec::default()
+    }
+}
+
+/// A name table of Windows English records. O(n).
+fn name_table(names: &[(u16, &str)]) -> Vec<u8> {
+    let encoded: Vec<Vec<u8>> = names
+        .iter()
+        .map(|(_, s)| s.encode_utf16().flat_map(u16::to_be_bytes).collect())
+        .collect();
+    let mut out = Bytes::default();
+    out.u16(0)
+        .u16(names.len() as u16)
+        .u16(6 + 12 * names.len() as u16);
+    let mut offset = 0;
+    for ((id, _), bytes) in names.iter().zip(&encoded) {
+        out.u16(3).u16(1).u16(0x409).u16(*id);
+        out.u16(bytes.len() as u16).u16(offset);
+        offset += bytes.len() as u16;
+    }
+    for bytes in &encoded {
+        out.bytes(bytes);
+    }
+    out.0
+}
+
+/// The sfnt of `spec`: one glyph per character after `.notdef`.
+fn font(spec: &Spec) -> Vec<u8> {
+    let mut chars = spec.chars.clone();
+    chars.sort_unstable();
+    chars.dedup();
+    let glyphs = chars.len() as u16 + 1;
+    let mut head = Bytes::default();
+    head.u32(0x0001_0000)
+        .u32(0)
+        .u32(0)
+        .u32(0x5f0f_3cf5)
+        .u16(0)
+        .u16(1000);
+    head.bytes(&[0; 16])
+        .i16(0)
+        .i16(0)
+        .i16(1000)
+        .i16(1000)
+        .u16(0)
+        .u16(8)
+        .i16(2)
+        .i16(0)
+        .i16(0);
+    let mut hhea = Bytes::default();
+    hhea.u32(0x0001_0000)
+        .i16(800)
+        .i16(-200)
+        .i16(0)
+        .bytes(&[0; 24])
+        .u16(1);
+    let mut maxp = Bytes::default();
+    maxp.u32(0x0000_5000).u16(glyphs);
+    let mut cmap = Bytes::default();
+    cmap.u16(0).u16(1).u16(3).u16(10).u32(12);
+    cmap.u16(12)
+        .u16(0)
+        .u32(16 + 12 * chars.len() as u32)
+        .u32(0)
+        .u32(chars.len() as u32);
+    for (glyph, &c) in chars.iter().enumerate() {
+        cmap.u32(c as u32).u32(c as u32).u32(glyph as u32 + 1);
+    }
+    let mut names = vec![(1, spec.family), (2, spec.subfamily)];
+    if let Some(typographic) = spec.typographic {
+        names.push((16, typographic));
+    }
+    let instance_names: Vec<String> = (0..spec.instances.len())
+        .map(|i| format!("Instance {i}"))
+        .collect();
+    for ((id, _), name) in spec.instances.iter().zip(&instance_names) {
+        names.push((*id, name));
+    }
+    names.sort_by_key(|&(id, _)| id);
+    let mut os2 = vec![0u8; 78];
+    os2[4..6].copy_from_slice(&spec.weight.to_be_bytes());
+    os2[6..8].copy_from_slice(&spec.width.to_be_bytes());
+    os2[62..64].copy_from_slice(&spec.selection.to_be_bytes());
+    let mut post = Bytes::default();
+    post.u32(0x0003_0000)
+        .i32(spec.italic_angle << 16)
+        .i16(0)
+        .i16(0)
+        .u32(0)
+        .bytes(&[0; 16]);
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"OS/2", os2),
+        (b"cmap", cmap.0),
+        (b"head", head.0),
+        (b"hhea", hhea.0),
+        (b"hmtx", vec![0, 100, 0, 0]),
+        (b"maxp", maxp.0),
+        (b"name", name_table(&names)),
+        (b"post", post.0),
+    ];
+    if !spec.scripts.is_empty() {
+        let mut gsub = Bytes::default();
+        let count = spec.scripts.len();
+        let list = 10;
+        let features = list + 2 + 6 * count + 4;
+        gsub.u16(1)
+            .u16(0)
+            .u16(list as u16)
+            .u16(features as u16)
+            .u16(features as u16 + 2);
+        gsub.u16(count as u16);
+        for tag in &spec.scripts {
+            gsub.tag(tag).u16(2 + 6 * count as u16);
+        }
+        gsub.u16(0).u16(0).u16(0).u16(0);
+        tables.push((b"GSUB", gsub.0));
+    }
+    if spec.morx {
+        tables.push((b"morx", vec![0, 2, 0, 0, 0, 0, 0, 0]));
+    }
+    if spec.colr {
+        tables.push((b"COLR", vec![0; 14]));
+    }
+    if !spec.axes.is_empty() {
+        let mut fvar = Bytes::default();
+        let axes = spec.axes.len() as u16;
+        fvar.u32(0x0001_0000)
+            .u16(16)
+            .u16(2)
+            .u16(axes)
+            .u16(20)
+            .u16(spec.instances.len() as u16)
+            .u16(4 + 4 * axes);
+        let fixed = |v: f32| (v * 65536.0) as i32;
+        for (index, (tag, min, default, max)) in spec.axes.iter().enumerate() {
+            fvar.tag(tag)
+                .i32(fixed(*min))
+                .i32(fixed(*default))
+                .i32(fixed(*max))
+                .u16(0)
+                .u16(256 + index as u16);
+        }
+        for (name, coordinates) in &spec.instances {
+            fvar.u16(*name).u16(0);
+            for &value in coordinates {
+                fvar.i32(fixed(value));
+            }
+        }
+        tables.push((b"fvar", fvar.0));
+    }
+    tables.sort_by_key(|(tag, _)| **tag);
+    sfnt(0x0001_0000, &tables)
+}
+
+/// A TrueType collection of `fonts`, each directory's offsets moved to
+/// where it lands. O(n).
+fn collection(fonts: &[Vec<u8>]) -> Vec<u8> {
+    let header = 12 + 4 * fonts.len();
+    let mut out = Bytes::default();
+    out.tag(b"ttcf").u16(2).u16(0).u32(fonts.len() as u32);
+    let mut at = header;
+    for font in fonts {
+        out.u32(at as u32);
+        at += font.len();
+    }
+    let mut at = header;
+    for font in fonts {
+        let mut font = font.clone();
+        let count = u16::from_be_bytes([font[4], font[5]]) as usize;
+        for record in 0..count {
+            let field = 12 + 16 * record + 8;
+            let offset = u32::from_be_bytes(font[field..field + 4].try_into().unwrap());
+            font[field..field + 4].copy_from_slice(&(offset + at as u32).to_be_bytes());
+        }
+        at += font.len();
+        out.bytes(&font);
+    }
+    out.0
+}
+
+/// The pattern rules of `body` applied to `families`.
+fn substituted(body: &str, families: &[&str]) -> Vec<String> {
+    let root = TempDir::new("rules");
+    let config = Config::parse(
+        &conf(body),
+        &root.path().join("x.conf"),
+        &environment(root.path()),
+    );
+    let mut pattern = Pattern {
+        family: families.iter().map(|f| f.to_string()).collect(),
+        weight: Some(80.0),
+        ..Pattern::default()
+    };
+    rules::substitute(&config.pattern_rules, &mut pattern, None);
+    pattern.family
+}
+
+#[test]
+fn reads_includes_in_order_and_resolves_their_paths() {
+    let root = TempDir::new("includes");
+    let r = root.path();
+    root.write(
+        "etc/fonts.conf",
+        conf(
+            "<dir>/abs/fonts</dir>
+             <dir prefix=\"xdg\">fonts</dir>
+             <dir>~/.fonts</dir>
+             <dir prefix=\"relative\">local/../rel</dir>
+             <alias><family>A</family><prefer><family>root</family></prefer></alias>
+             <include ignore_missing=\"yes\">conf.d</include>
+             <include ignore_missing=\"yes\" prefix=\"xdg\">fontconfig/fonts.conf</include>
+             <include>~/home.conf</include>
+             <include>missing.conf</include>
+             <include ignore_missing=\"yes\">also-missing.conf</include>
+             <cachedir>/var/cache</cachedir>
+             <config><rescan><int>30</int></rescan></config>",
+        ),
+    );
+    root.write(
+        "etc/conf.d/20-b.conf",
+        conf("<alias><family>A</family><prefer><family>b20</family></prefer></alias>"),
+    );
+    root.write(
+        "etc/conf.d/10-a.conf",
+        conf("<alias><family>A</family><prefer><family>a10</family></prefer></alias>"),
+    );
+    // Not digit-led or not `.conf`: skipped.
+    root.write("etc/conf.d/README", "not xml");
+    root.write("etc/conf.d/x-30.conf", "not xml");
+    root.write("etc/conf.d/40-c.conf.bak", "not xml");
+    root.write(
+        "home/.config/fontconfig/fonts.conf",
+        conf("<alias><family>A</family><prefer><family>user</family></prefer></alias>"),
+    );
+    root.write(
+        "home/home.conf",
+        conf("<alias><family>A</family><prefer><family>tilde</family></prefer></alias>"),
+    );
+    let config = Config::load(&r.join("etc/fonts.conf"), &environment(r));
+    let d = &config.diagnostics;
+    assert_eq!(d.files, 5);
+    assert_eq!((d.missing, d.missing_ignored), (1, 1));
+    assert_eq!(d.malformed, 0);
+    assert_eq!(d.other.get("cachedir"), Some(&1));
+    assert_eq!(d.other.get("config"), Some(&1));
+    let home = r.join("home");
+    assert_eq!(
+        config.directories,
+        [
+            PathBuf::from("/abs/fonts"),
+            home.join(".local/share/fonts"),
+            r.join("share/fonts"),
+            home.join(".fonts"),
+            fs::canonicalize(r.join("etc")).unwrap().join("rel"),
+        ]
+    );
+    // Each prepend lands just before the matched family, in rule order.
+    let mut pattern = Pattern {
+        family: vec!["A".into()],
+        ..Pattern::default()
+    };
+    rules::substitute(&config.pattern_rules, &mut pattern, None);
+    assert_eq!(pattern.family, ["root", "a10", "b20", "user", "tilde", "A"]);
+}
+
+#[test]
+fn skips_cycles_repeats_and_includes_past_the_depth_limit() {
+    let root = TempDir::new("cycles");
+    root.write(
+        "etc/fonts.conf",
+        conf("<include>a.conf</include><include>a.conf</include><include>chain0.conf</include>"),
+    );
+    root.write(
+        "etc/a.conf",
+        conf("<include>b.conf</include><alias><family>A</family><accept><family>a</family></accept></alias>"),
+    );
+    root.write(
+        "etc/b.conf",
+        conf("<include>a.conf</include><include>fonts.conf</include>"),
+    );
+    // chain0 is at depth 1; chain15 at depth 16 includes chain16.
+    for level in 0..20 {
+        root.write(
+            &format!("etc/chain{level}.conf"),
+            conf(&format!(
+                "<include>chain{}.conf</include><dir>/level{level}</dir>",
+                level + 1
+            )),
+        );
+    }
+    root.write("etc/bad.conf", "<fontconfig><dir>unclosed</fontconfig>");
+    let config = Config::load(
+        &root.path().join("etc/fonts.conf"),
+        &environment(root.path()),
+    );
+    let d = &config.diagnostics;
+    // a.conf again from the root and from b.conf, and fonts.conf from b.
+    assert_eq!(d.repeated, 3);
+    assert_eq!(d.too_deep, 1);
+    // Each file's include comes before its `<dir>`, so the deepest first.
+    assert_eq!(config.directories.len(), 16);
+    assert_eq!(config.directories.first(), Some(&PathBuf::from("/level15")));
+    assert_eq!(config.directories.last(), Some(&PathBuf::from("/level0")));
+    assert_eq!(d.files, 3 + 16);
+    let broken = Config::load(&root.path().join("etc/bad.conf"), &environment(root.path()));
+    assert_eq!(broken.diagnostics.malformed, 1);
+    let missing = Config::load(
+        &root.path().join("etc/none.conf"),
+        &environment(root.path()),
+    );
+    assert_eq!(missing.diagnostics.missing, 1);
+}
+
+#[test]
+fn aliases_prepend_append_and_append_last() {
+    let body = "<alias><family>Foo</family>
+                  <prefer><family>P1</family><family>P2</family></prefer>
+                  <accept><family>A</family></accept>
+                  <default><family>D</family></default></alias>";
+    assert_eq!(
+        substituted(body, &["Foo", "Bar"]),
+        ["P1", "P2", "Foo", "A", "Bar", "D"]
+    );
+    // The family test ignores case and blanks.
+    assert_eq!(substituted(body, &["f O o"])[0], "P1");
+    assert_eq!(substituted(body, &["Bar"]), ["Bar"]);
+}
+
+#[test]
+fn applies_match_edits_as_fontconfig_does() {
+    // Fontconfig's own example: names without a generic get sans-serif.
+    let generic = "<match target=\"pattern\">
+          <test qual=\"all\" name=\"family\" compare=\"not_eq\"><string>sans-serif</string></test>
+          <test qual=\"all\" name=\"family\" compare=\"not_eq\"><string>serif</string></test>
+          <edit name=\"family\" mode=\"append_last\"><string>sans-serif</string></edit>
+        </match>";
+    assert_eq!(substituted(generic, &["X", "Y"]), ["X", "Y", "sans-serif"]);
+    assert_eq!(substituted(generic, &["X", "serif"]), ["X", "serif"]);
+    let edit = |mode: &str| {
+        format!(
+            "<match><test name=\"family\"><string>B</string></test>
+               <edit name=\"family\" mode=\"{mode}\"><string>N1</string><string>N2</string></edit>
+               <edit name=\"family\" mode=\"append\"><string>after</string></edit></match>"
+        )
+    };
+    let abc = ["A", "B", "C"];
+    assert_eq!(
+        substituted(&edit("assign"), &abc),
+        ["A", "N1", "after", "N2", "C"]
+    );
+    assert_eq!(
+        substituted(&edit("assign_replace"), &abc),
+        ["N1", "N2", "after"]
+    );
+    assert_eq!(
+        substituted(&edit("prepend"), &abc),
+        ["A", "N1", "N2", "B", "after", "C"]
+    );
+    assert_eq!(
+        substituted(&edit("prepend_first"), &abc),
+        ["N1", "N2", "A", "B", "after", "C"]
+    );
+    assert_eq!(
+        substituted(&edit("append"), &abc),
+        ["A", "B", "after", "N1", "N2", "C"]
+    );
+    assert_eq!(
+        substituted(&edit("append_last"), &abc),
+        ["A", "B", "after", "C", "N1", "N2"]
+    );
+    assert_eq!(substituted(&edit("delete"), &abc), ["A", "C", "after"]);
+    assert_eq!(substituted(&edit("delete_all"), &abc), ["after"]);
+    assert_eq!(substituted(&edit("assign"), &["A"]), ["A"]);
+    // `first` and `not_first`, `contains`, and a weight test.
+    let first = "<match><test qual=\"first\" name=\"family\"><string>B</string></test>
+                   <edit name=\"family\" mode=\"prepend\"><string>hit</string></edit></match>";
+    assert_eq!(substituted(first, &abc), abc);
+    assert_eq!(substituted(first, &["B"]), ["hit", "B"]);
+    let contains = "<match><test name=\"family\" compare=\"contains\"><string>ou</string></test>
+                      <test name=\"weight\" compare=\"less\"><const>bold</const></test>
+                      <edit name=\"family\" mode=\"append_last\"><string>hit</string></edit></match>";
+    assert_eq!(substituted(contains, &["Courier"]), ["Courier", "hit"]);
+    assert_eq!(substituted(contains, &["Arial"]), ["Arial"]);
+}
+
+#[test]
+fn counts_what_it_skips() {
+    let root = TempDir::new("skips");
+    let body = "<match><test name=\"lang\"><string>ja</string></test>
+                  <edit name=\"family\"><string>never</string></edit></match>
+                <match target=\"scan\"><edit name=\"family\"><string>never</string></edit></match>
+                <match><test name=\"family\"><name>family</name></test>
+                  <edit name=\"family\"><string>never</string></edit></match>
+                <match><test name=\"family\" qual=\"bogus\"><string>X</string></test>
+                  <edit name=\"family\" mode=\"append\"><string>kept</string></edit>
+                  <edit name=\"antialias\"><bool>true</bool></edit>
+                  <edit name=\"family\"><plus><int>1</int></plus></edit></match>
+                <match target=\"font\"><edit name=\"family\"><string>no</string></edit></match>
+                <selectfont><rejectfont><pattern><patelt name=\"lang\"><string>x</string></patelt></pattern></rejectfont><bogus/></selectfont>
+                <reset-dirs/><description>d</description>";
+    let config = Config::parse(
+        &conf(body),
+        &root.path().join("x.conf"),
+        &environment(root.path()),
+    );
+    let d = &config.diagnostics;
+    assert_eq!(d.skipped_matches, 3);
+    assert_eq!(d.invalid, 1);
+    assert_eq!(d.skipped_edits, 3);
+    assert_eq!(d.skipped_selectors, 2);
+    assert_eq!(d.other.get("reset-dirs"), Some(&1));
+    assert_eq!(d.other.get("description"), Some(&1));
+    assert_eq!(config.pattern_rules.len(), 1);
+    assert!(config.font_rules.is_empty());
+    let mut pattern = Pattern {
+        family: vec!["Y".into()],
+        ..Pattern::default()
+    };
+    rules::substitute(&config.pattern_rules, &mut pattern, None);
+    assert_eq!(pattern.family, ["Y", "kept"]);
+}
+
+#[test]
+fn matches_globs_like_fontconfig() {
+    use rules::glob_match;
+    assert!(glob_match(
+        b"/usr/share/fonts/ugly*",
+        b"/usr/share/fonts/uglyfont/a.ttf"
+    ));
+    assert!(glob_match(b"*.pcf.gz", b"/x/y.pcf.gz"));
+    assert!(!glob_match(b"*.pcf.gz", b"/x/y.pcf"));
+    assert!(glob_match(b"/a/?/c", b"/a/b/c"));
+    assert!(!glob_match(b"/a/?/c", b"/a/bb/c"));
+    assert!(glob_match(b"*a*b*c*", b"xxaxxbxxcxx"));
+    assert!(!glob_match(b"*a*b*c*", b"xxaxxcxxbxx"));
+    assert!(glob_match(b"", b""));
+    assert!(!glob_match(b"", b"a"));
+    // Many stars stay quadratic at worst.
+    let text = vec![b'a'; 4000];
+    let glob = [b"*a".repeat(50), b"b".to_vec()].concat();
+    assert!(!glob_match(&glob, &text));
+}
+
+/// Writes `fonts` under `root/fonts/` and `body` as the configuration
+/// with that directory, ages the fonts, and scans.
+fn collection_of(root: &TempDir, body: &str, fonts: &[(&str, Vec<u8>)]) -> FontCollection {
+    for (name, data) in fonts {
+        root.write(&format!("fonts/{name}"), data);
+    }
+    let dir = root.path().join("fonts");
+    root.write(
+        "etc/fonts.conf",
+        conf(&format!("<dir>{}</dir>{body}", dir.display())),
+    );
+    age(&dir);
+    FontCollection::scan(options(root.path()))
+}
+
+#[test]
+fn records_names_styles_scripts_colors_and_collections() {
+    let root = TempDir::new("records");
+    let bold_italic = Spec {
+        family: "Fam Bold Italic",
+        subfamily: "Bold Italic",
+        typographic: Some("Fam"),
+        weight: 700,
+        width: 3,
+        selection: 1,
+        scripts: vec![b"latn", b"cyrl", b"latn"],
+        ..Spec::default()
+    };
+    let oblique = Spec {
+        family: "Fam",
+        subfamily: "Oblique",
+        selection: 1 << 9,
+        italic_angle: -12,
+        morx: true,
+        colr: true,
+        scripts: Vec::new(),
+        ..Spec::default()
+    };
+    let variable = Spec {
+        family: "Var",
+        axes: vec![
+            (b"wght", 100.0, 400.0, 900.0),
+            (b"wdth", 75.0, 100.0, 100.0),
+            (b"slnt", -15.0, 0.0, 0.0),
+        ],
+        instances: vec![(300, vec![700.0, 75.0, -15.0])],
+        ..Spec::default()
+    };
+    let fonts = [
+        (
+            "pair.ttc",
+            collection(&[font(&bold_italic), font(&oblique)]),
+        ),
+        ("var.ttf", font(&variable)),
+        ("notes.txt", b"not a font".to_vec()),
+    ];
+    let collection = collection_of(&root, "", &fonts);
+    let faces = collection.faces();
+    assert_eq!(faces.len(), 3);
+    assert_eq!(collection.report().walk.not_fonts, 1);
+    let a = &faces[0];
+    assert_eq!((a.index, a.family.as_deref()), (0, Some("Fam Bold Italic")));
+    assert_eq!(a.typographic_family.as_deref(), Some("Fam"));
+    assert_eq!(a.family_names, ["Fam", "Fam Bold Italic"]);
+    assert_eq!(
+        (a.weight, a.width),
+        (Interval::point(700.0), Interval::point(75.0))
+    );
+    assert_eq!((a.italic, a.oblique), (Some(Interval::point(1.0)), None));
+    assert_eq!(a.scripts, [Tag::new(b"cyrl"), Tag::new(b"latn")]);
+    assert!(!a.morx_only && !a.color.any() && !a.outlines);
+    assert!(a.coverage.contains('q') && !a.coverage.contains('Q'));
+    assert_eq!(a.coverage.len(), 26);
+    let b = &faces[1];
+    assert_eq!(b.index, 1);
+    assert_eq!((b.italic, b.oblique), (None, Some(Interval::point(12.0))));
+    assert!(b.morx_only);
+    assert_eq!(b.color, ColorFormats(ColorFormats::COLR_V0));
+    let v = &faces[2];
+    assert_eq!(
+        v.weight,
+        Interval {
+            min: 100.0,
+            max: 900.0
+        }
+    );
+    assert_eq!(
+        v.width,
+        Interval {
+            min: 75.0,
+            max: 100.0
+        }
+    );
+    assert_eq!(
+        v.oblique,
+        Some(Interval {
+            min: 0.0,
+            max: 15.0
+        })
+    );
+    assert_eq!(v.axes, Axes(Axes::WGHT | Axes::WDTH | Axes::SLNT));
+    assert_eq!(
+        v.named_instances,
+        [NamedStyle {
+            name: Some("Instance 0".into()),
+            weight: 700.0,
+            width: 75.0,
+            italic: 0.0,
+            oblique: 15.0,
+        }]
+    );
+    // Both faces of the collection are filed under the typographic name,
+    // the first also under its own.
+    assert_eq!(collection.family("fam"), [FaceId(0), FaceId(1)]);
+    assert_eq!(collection.family("FamBold Italic"), [FaceId(0)]);
+    // A face loads on demand, once.
+    let face = collection.face(FaceId(1)).unwrap();
+    assert!(Arc::ptr_eq(&face, &collection.face(FaceId(1)).unwrap()));
+    assert_eq!(face.glyph('b'), Some(2));
+}
+
+/// The test fonts' coverage against what their faces map. O(0x30000 × log
+/// s) per face.
+#[test]
+fn coverage_agrees_with_the_faces_cmap() {
+    let root = TempDir::new("coverage");
+    let mut fonts: Vec<(String, Vec<u8>)> = ["ComicMono.ttf", "ComicNeue-Bold.ttf"]
+        .iter()
+        .map(|name| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fonts")
+                .join(name);
+            (name.to_string(), fs::read(path).unwrap())
+        })
+        .collect();
+    let harfbuzz =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/harfbuzz/test/api/fonts");
+    for name in [
+        "Mplus1p-Regular.ttf",
+        "NotoColorEmoji.subset.ttf",
+        "Roboto-Regular.abc.cmap-format12-only.ttf",
+        "SourceSansPro-Regular.otf",
+    ] {
+        if let Ok(data) = fs::read(harfbuzz.join(name)) {
+            fonts.push((name.to_string(), data));
+        }
+    }
+    let named: Vec<(&str, Vec<u8>)> = fonts.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+    let collection = collection_of(&root, "", &named);
+    assert_eq!(collection.faces().len(), fonts.len());
+    for (id, record) in collection.faces().iter().enumerate() {
+        let face = collection.face(FaceId(id as u32)).unwrap();
+        for c in (0..0x30000).filter_map(char::from_u32) {
+            assert_eq!(
+                record.coverage.contains(c),
+                face.glyph(c).is_some(),
+                "{} U+{:04X}",
+                record.path.display(),
+                c as u32
+            );
+        }
+    }
+}
+
+#[test]
+fn rescans_read_only_added_and_changed_files() {
+    let root = TempDir::new("rescan");
+    let first = collection_of(
+        &root,
+        "",
+        &[
+            ("a.ttf", font(&spec("Alpha", "abc"))),
+            ("sub/b.ttf", font(&spec("Beta", "abc"))),
+        ],
+    );
+    assert_eq!(first.faces().len(), 2);
+    assert_eq!(first.report().walk.read, 2);
+    let alpha = first.face(first.family("Alpha")[0]).unwrap();
+    let settled = first.rescan();
+    assert_eq!(settled.report().walk.read, 0);
+    assert_eq!(settled.report().walk.listed, 0);
+    assert_eq!(settled.report().walk.reused, 2);
+    // Added, changed in place, and removed files.
+    root.write("fonts/sub/c.ttf", font(&spec("Gamma", "xyz")));
+    root.write("fonts/a.ttf", font(&spec("Alpha", "abcdef")));
+    fs::remove_file(root.path().join("fonts/sub/b.ttf")).unwrap();
+    let after = settled.rescan();
+    let walk = after.report().walk;
+    assert_eq!(
+        (walk.read, walk.reused, walk.files, walk.listed),
+        (2, 0, 2, 1)
+    );
+    assert!(after.family("Beta").is_empty());
+    assert_eq!(after.faces().len(), 2);
+    let gamma = &after.faces()[after.family("Gamma")[0].0 as usize];
+    assert!(gamma.coverage.contains('y'));
+    let alpha_record = &after.faces()[after.family("Alpha")[0].0 as usize];
+    assert_eq!(alpha_record.coverage.len(), 6);
+    let reloaded = after.face(after.family("Alpha")[0]).unwrap();
+    assert!(!Arc::ptr_eq(&alpha, &reloaded));
+    assert_eq!(reloaded.glyph('f'), Some(6));
+    // Files written within the racy window are checked again.
+    let racy = after.rescan();
+    assert_eq!((racy.report().walk.read, racy.report().walk.listed), (2, 1));
+    // A loaded face of an unchanged file carries over.
+    age(&root.path().join("fonts"));
+    let aged = racy.rescan();
+    let gamma_face = aged.face(aged.family("Gamma")[0]).unwrap();
+    let again = aged.rescan();
+    assert_eq!(again.report().walk.read, 0);
+    assert!(Arc::ptr_eq(
+        &gamma_face,
+        &again.face(again.family("Gamma")[0]).unwrap()
+    ));
+    // A file added in the tick of its directory's listing is still found.
+    let dir = root.path().join("fonts/new");
+    fs::create_dir(&dir).unwrap();
+    let listed = again.rescan();
+    root.write("fonts/new/d.ttf", font(&spec("Delta", "d")));
+    let found = listed.rescan();
+    assert_eq!(found.family("Delta").len(), 1);
+}
+
+#[test]
+fn selectfont_filters_paths_and_faces() {
+    let root = TempDir::new("select");
+    let dir = root.path().join("fonts");
+    let body = format!(
+        "<selectfont>
+           <rejectfont><glob>{0}/ugly/*</glob><glob>{0}/uglier</glob><glob>*.otf</glob>
+             <pattern><patelt name=\"family\"><string>Symbol A</string></patelt></pattern>
+             <pattern><patelt name=\"weight\"><const>bold</const></patelt></pattern></rejectfont>
+           <acceptfont><glob>{0}/ugly/keep.ttf</glob>
+             <pattern><patelt name=\"family\"><string>Bold Keep</string></patelt></pattern></acceptfont>
+         </selectfont>",
+        dir.display()
+    );
+    let bold = |family| Spec {
+        family,
+        weight: 700,
+        ..Spec::default()
+    };
+    let collection = collection_of(
+        &root,
+        &body,
+        &[
+            ("ugly/drop.ttf", font(&spec("Ugly", "a"))),
+            ("ugly/keep.ttf", font(&spec("Kept", "a"))),
+            ("uglier/x.ttf", font(&spec("Uglier", "a"))),
+            ("face.otf", font(&spec("Otf", "a"))),
+            ("symbol.ttf", font(&spec("Symbol A", "a"))),
+            ("bold.ttf", font(&bold("Bold Drop"))),
+            ("keep.ttf", font(&bold("Bold Keep"))),
+            ("plain.ttf", font(&spec("Plain", "a"))),
+        ],
+    );
+    let mut names: Vec<&str> = collection
+        .faces()
+        .iter()
+        .map(|f| f.family.as_deref().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Bold Keep", "Kept", "Plain"]);
+    let report = collection.report();
+    // ugly/drop.ttf, uglier/, and face.otf by glob; two faces by pattern.
+    assert_eq!((report.walk.rejected, report.rejected_faces), (3, 2));
+}
+
+#[test]
+fn font_matches_set_rendering_by_family_weight_and_size() {
+    let root = TempDir::new("render");
+    let body = "<match target=\"pattern\"><test name=\"family\"><string>Hinted</string></test>
+                  <edit name=\"hintstyle\" mode=\"assign\"><const>hintfull</const></edit></match>
+                <match target=\"pattern\"><edit name=\"hintstyle\" mode=\"append\"><const>hintslight</const></edit></match>
+                <match target=\"font\"><test name=\"family\"><string>Bitmap</string></test>
+                  <test name=\"size\" compare=\"less\"><double>12</double></test>
+                  <edit name=\"embeddedbitmap\"><bool>true</bool></edit></match>
+                <match target=\"font\"><test name=\"weight\" compare=\"more_eq\"><const>bold</const></test>
+                  <edit name=\"hintstyle\" mode=\"prepend\"><const>hintnone</const></edit></match>
+                <match target=\"font\"><test target=\"pattern\" name=\"family\"><string>Asked</string></test>
+                  <edit name=\"hintstyle\" mode=\"assign_replace\"><const>hintmedium</const></edit></match>
+                <alias><family>Asked</family><prefer><family>Bitmap</family></prefer></alias>";
+    let bold = Spec {
+        family: "Heavy",
+        weight: 800,
+        ..Spec::default()
+    };
+    let collection = collection_of(
+        &root,
+        body,
+        &[
+            ("bitmap.ttf", font(&spec("Bitmap", "a"))),
+            ("hinted.ttf", font(&spec("Hinted", "a"))),
+            ("heavy.ttf", font(&bold)),
+        ],
+    );
+    let rendering = |family: &str, size: Option<f32>| {
+        let query = Query {
+            size,
+            ..Query::family(family)
+        };
+        collection.match_face(&query).unwrap().rendering
+    };
+    let slight = Some(HintStyle::Slight);
+    assert_eq!(rendering("Bitmap", Some(10.0)).embedded_bitmap, Some(true));
+    assert_eq!(rendering("Bitmap", Some(14.0)).embedded_bitmap, None);
+    assert_eq!(rendering("Bitmap", None).hint_style, slight);
+    // An append keeps the earlier assign first.
+    assert_eq!(rendering("Hinted", None).hint_style, Some(HintStyle::Full));
+    assert_eq!(rendering("Heavy", None).hint_style, Some(HintStyle::None));
+    // Tests of the request pattern within a font match.
+    assert_eq!(rendering("Asked", None).hint_style, Some(HintStyle::Medium));
+    assert_eq!(collection.config().font_rules.len(), 3);
+}
+
+/// The weight, width, and slope a family of `faces` selects for `query`.
+fn chosen(faces: &[Spec], query: Query) -> (String, f32, f32, Chosen, Vec<Setting>) {
+    let root = TempDir::new("match");
+    let fonts: Vec<(String, Vec<u8>)> = faces
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            (
+                format!("{i}.ttf"),
+                font(&Spec {
+                    family: "F",
+                    ..spec.clone()
+                }),
+            )
+        })
+        .collect();
+    let named: Vec<(&str, Vec<u8>)> = fonts.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+    let collection = collection_of(&root, "", &named);
+    let found = collection
+        .match_face(&Query {
+            families: vec!["F".into()],
+            ..query
+        })
+        .unwrap();
+    let record = &collection.faces()[found.face.0 as usize];
+    (
+        record
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        found.weight,
+        found.width,
+        found.slope,
+        found.variations,
+    )
+}
+
+fn weighted(weight: u16) -> Spec {
+    Spec {
+        weight,
+        ..Spec::default()
+    }
+}
+
+/// The file a family of faces of `weights` selects for `desired`.
+fn by_weight(weights: &[u16], desired: f32) -> f32 {
+    let faces: Vec<Spec> = weights.iter().map(|&w| weighted(w)).collect();
+    chosen(
+        &faces,
+        Query {
+            weight: desired,
+            ..Query::default()
+        },
+    )
+    .1
+}
+
+#[test]
+fn matches_weight_as_css_fonts_4() {
+    // Desired 400–500: up to 500, then down, then above 500.
+    assert_eq!(by_weight(&[300, 400, 500, 600], 400.0), 400.0);
+    assert_eq!(by_weight(&[300, 450, 600], 400.0), 450.0);
+    assert_eq!(by_weight(&[300, 500, 600], 450.0), 500.0);
+    assert_eq!(by_weight(&[300, 600], 450.0), 300.0);
+    assert_eq!(by_weight(&[600, 700], 500.0), 600.0);
+    // Below 400: down first, then up.
+    assert_eq!(by_weight(&[200, 400], 300.0), 200.0);
+    assert_eq!(by_weight(&[400, 500], 300.0), 400.0);
+    // Above 500: up first, then down.
+    assert_eq!(by_weight(&[400, 500, 800], 600.0), 800.0);
+    assert_eq!(by_weight(&[400, 500], 600.0), 500.0);
+    // Faces of one weight class go by their bold bit.
+    let bold = Spec {
+        selection: 1 << 5,
+        ..weighted(400)
+    };
+    let file = |weight| {
+        let query = Query {
+            weight,
+            ..Query::default()
+        };
+        chosen(&[bold.clone(), weighted(400)], query).0
+    };
+    assert_eq!((file(400.0), file(700.0)), ("1.ttf".into(), "0.ttf".into()));
+    // A variable face takes the desired weight itself.
+    let variable = Spec {
+        axes: vec![(b"wght", 100.0, 400.0, 900.0)],
+        ..Spec::default()
+    };
+    let (_, weight, _, _, settings) = chosen(
+        &[weighted(400), variable],
+        Query {
+            weight: 450.0,
+            ..Query::default()
+        },
+    );
+    assert_eq!(weight, 450.0);
+    assert_eq!(settings, [(Tag::new(b"wght"), 450.0)]);
+}
+
+#[test]
+fn matches_width_before_style_before_weight() {
+    let wide = |width: u16, weight: u16| Spec {
+        width,
+        weight,
+        ..Spec::default()
+    };
+    // Width ≤ 100: narrower first, then wider.
+    let widths = [wide(2, 400), wide(4, 400), wide(7, 400)];
+    let at = |desired: f32| {
+        chosen(
+            &widths,
+            Query {
+                width: desired,
+                ..Query::default()
+            },
+        )
+        .2
+    };
+    assert_eq!(at(75.0), 62.5);
+    assert_eq!(at(50.0), 62.5);
+    assert_eq!(at(112.5), 125.0);
+    assert_eq!(at(200.0), 125.0);
+    // The width eliminates the regular face before weight is looked at.
+    let (file, ..) = chosen(
+        &[wide(3, 700), wide(5, 400)],
+        Query {
+            width: 75.0,
+            ..Query::default()
+        },
+    );
+    assert_eq!(file, "0.ttf");
+    // So does the style.
+    let italic = Spec {
+        selection: 1,
+        weight: 900,
+        ..Spec::default()
+    };
+    let (file, ..) = chosen(
+        &[weighted(400), italic],
+        Query {
+            slope: Slope::Italic,
+            ..Query::default()
+        },
+    );
+    assert_eq!(file, "1.ttf");
+}
+
+#[test]
+fn matches_style_as_css_fonts_4() {
+    let normal = Spec::default();
+    let italic = Spec {
+        selection: 1,
+        ..Spec::default()
+    };
+    let oblique = |angle: i32| Spec {
+        selection: 1 << 9,
+        italic_angle: -angle,
+        ..Spec::default()
+    };
+    let slope = |faces: &[Spec], slope: Slope| {
+        chosen(
+            faces,
+            Query {
+                slope,
+                ..Query::default()
+            },
+        )
+        .3
+    };
+    let (n, i, o) = (normal.clone(), italic.clone(), oblique(14));
+    assert_eq!(
+        slope(&[n.clone(), i.clone()], Slope::Italic),
+        Chosen::Italic(1.0)
+    );
+    // Italic falls back to oblique, then to normal.
+    assert_eq!(
+        slope(&[n.clone(), o.clone()], Slope::Italic),
+        Chosen::Oblique(14.0)
+    );
+    assert_eq!(
+        slope(std::slice::from_ref(&n), Slope::Italic),
+        Chosen::Italic(0.0)
+    );
+    // Oblique ≥ 11° prefers larger angles, then italic.
+    let (o10, o20) = (oblique(10), oblique(20));
+    assert_eq!(
+        slope(&[o10.clone(), o20.clone()], Slope::Oblique(15.0)),
+        Chosen::Oblique(20.0)
+    );
+    assert_eq!(
+        slope(&[o10.clone(), i.clone()], Slope::Oblique(15.0)),
+        Chosen::Oblique(10.0)
+    );
+    assert_eq!(
+        slope(&[n.clone(), i.clone()], Slope::Oblique(15.0)),
+        Chosen::Italic(1.0)
+    );
+    // Oblique below 11° prefers smaller angles.
+    assert_eq!(
+        slope(&[o10.clone(), o20.clone()], Slope::Oblique(8.0)),
+        Chosen::Oblique(10.0)
+    );
+    assert_eq!(
+        slope(&[oblique(5), o10.clone()], Slope::Oblique(8.0)),
+        Chosen::Oblique(5.0)
+    );
+    assert_eq!(
+        slope(&[n.clone(), o10.clone()], Slope::Oblique(0.0)),
+        Chosen::Oblique(0.0)
+    );
+    // A negative angle mirrors the oblique search.
+    assert_eq!(
+        slope(&[oblique(-10), o10.clone()], Slope::Oblique(-8.0)),
+        Chosen::Oblique(-10.0)
+    );
+    // Normal prefers upright, then oblique, then italic.
+    assert_eq!(
+        slope(&[i.clone(), n.clone()], Slope::Normal),
+        Chosen::Oblique(0.0)
+    );
+    assert_eq!(
+        slope(&[i.clone(), o.clone()], Slope::Normal),
+        Chosen::Oblique(14.0)
+    );
+    assert_eq!(
+        slope(std::slice::from_ref(&i), Slope::Normal),
+        Chosen::Italic(1.0)
+    );
+    // A `slnt` axis supplies obliques, an `ital` axis italics.
+    let slanted = Spec {
+        axes: vec![(b"slnt", -15.0, 0.0, 0.0)],
+        ..Spec::default()
+    };
+    let (_, _, _, found, settings) = chosen(
+        std::slice::from_ref(&slanted),
+        Query {
+            slope: Slope::Italic,
+            ..Query::default()
+        },
+    );
+    assert_eq!(found, Chosen::Oblique(11.0));
+    assert_eq!(settings, [(Tag::new(b"slnt"), -11.0)]);
+    let italic_axis = Spec {
+        axes: vec![(b"ital", 0.0, 0.0, 1.0)],
+        ..Spec::default()
+    };
+    let (_, _, _, found, settings) = chosen(
+        &[italic_axis],
+        Query {
+            slope: Slope::Italic,
+            ..Query::default()
+        },
+    );
+    assert_eq!(found, Chosen::Italic(1.0));
+    assert_eq!(settings, [(Tag::new(b"ital"), 1.0)]);
+}
+
+/// The family of the face `collection` falls back to for `cluster`: its
+/// typographic family, else its family.
+fn fallback_family(
+    collection: &FontCollection,
+    chain: &[&str],
+    cluster: &str,
+    script: Script,
+    language: &str,
+    emoji: bool,
+) -> Option<String> {
+    let query = Query {
+        families: chain.iter().map(|f| f.to_string()).collect(),
+        ..Query::default()
+    };
+    let found = collection.fallback(&query, cluster, script, language, emoji)?;
+    collection.faces()[found.face.0 as usize]
+        .family_names
+        .first()
+        .cloned()
+}
+
+#[test]
+fn falls_back_by_chain_aliases_defaults_and_coverage() {
+    let root = TempDir::new("fallback");
+    let body = "<alias><family>Latin</family><accept><family>Arabic One</family><family>Arabic Two</family></accept></alias>
+                <alias><family>sans-serif</family><prefer><family>Greek</family></prefer></alias>
+                <alias><family>emoji</family><prefer><family>Emoji Face</family></prefer></alias>";
+    let with = |family, chars: &str, scripts: Vec<&'static [u8; 4]>| Spec {
+        scripts,
+        ..spec(family, chars)
+    };
+    let morx = Spec {
+        morx: true,
+        ..spec("Morx Thaana", "ހށ")
+    };
+    let collection = collection_of(
+        &root,
+        body,
+        &[
+            ("0.ttf", font(&with("Latin", "abc ", vec![b"latn"]))),
+            ("1.ttf", font(&with("Arabic One", "ب", vec![]))),
+            ("2.ttf", font(&with("Arabic Two", "ب", vec![b"arab"]))),
+            ("3.ttf", font(&with("Greek", "αβ", vec![b"grek"]))),
+            (
+                "4.ttf",
+                font(&with("Noto Sans CJK JP", "日か", vec![b"hani", b"kana"])),
+            ),
+            (
+                "5.ttf",
+                font(&with("Noto Sans CJK SC", "日", vec![b"hani"])),
+            ),
+            ("6.ttf", font(&with("Emoji Face", "😀", vec![]))),
+            ("7.ttf", font(&morx)),
+            ("8.ttf", font(&with("Plain Thaana", "ހ", vec![]))),
+            ("9.ttf", font(&with("Last Resort", "ހށ", vec![b"thaa"]))),
+        ],
+    );
+    let pick = |cluster: &str, script, language: &str, emoji| {
+        fallback_family(&collection, &["Latin"], cluster, script, language, emoji)
+    };
+    assert_eq!(
+        pick("b", Script::Latin, "", false).as_deref(),
+        Some("Latin")
+    );
+    // A space counts as covered by U+0020, a joiner by every face.
+    assert_eq!(
+        pick("b\u{200d}", Script::Latin, "", false).as_deref(),
+        Some("Latin")
+    );
+    // Of the aliases, the face listing the script ranks first.
+    assert_eq!(
+        pick("ب", Script::Arabic, "ar", false).as_deref(),
+        Some("Arabic Two")
+    );
+    // The `sans-serif` alias for other scripts.
+    assert_eq!(
+        pick("α", Script::Greek, "el", false).as_deref(),
+        Some("Greek")
+    );
+    // Han by language, then locale, then Simplified Chinese.
+    assert_eq!(
+        pick("日", Script::Han, "ja", false).as_deref(),
+        Some("Noto Sans CJK JP")
+    );
+    assert_eq!(
+        pick("日", Script::Han, "zh-CN", false).as_deref(),
+        Some("Noto Sans CJK SC")
+    );
+    assert_eq!(
+        pick("日", Script::Han, "en", false).as_deref(),
+        Some("Noto Sans CJK SC")
+    );
+    assert_eq!(
+        pick("か", Script::Hiragana, "", false).as_deref(),
+        Some("Noto Sans CJK JP")
+    );
+    // Without the TC face, any face covering it.
+    assert_eq!(
+        pick("日", Script::Han, "zh-TW", false).as_deref(),
+        Some("Noto Sans CJK JP")
+    );
+    // The `emoji` alias.
+    assert_eq!(
+        pick("😀", Script::Common, "", true).as_deref(),
+        Some("Emoji Face")
+    );
+    // Any face: listing the script first, `morx` only last.
+    assert_eq!(
+        pick("ށ", Script::Thaana, "", false).as_deref(),
+        Some("Last Resort")
+    );
+    assert_eq!(
+        pick("ހ", Script::Thaana, "", false).as_deref(),
+        Some("Last Resort")
+    );
+    assert_eq!(
+        pick("ހ", Script::Latin, "", false).as_deref(),
+        Some("Plain Thaana")
+    );
+    assert_eq!(pick("ꙮ", Script::Cyrillic, "", false), None);
+    // The locale picks the row when the run has no language.
+    let mut options = options(root.path());
+    options.environment.locale = "ja-JP".into();
+    let japanese = FontCollection::scan(options.clone());
+    assert_eq!(
+        fallback_family(&japanese, &[], "日", Script::Han, "", false).as_deref(),
+        Some("Noto Sans CJK JP")
+    );
+    // The caller's interface language comes before the locale.
+    options.language = "zh-Hans".into();
+    let chinese = FontCollection::scan(options);
+    assert_eq!(
+        fallback_family(&chinese, &[], "日", Script::Han, "", false).as_deref(),
+        Some("Noto Sans CJK SC")
+    );
+    assert_eq!(
+        fallback_family(&chinese, &[], "日", Script::Han, "ja", false).as_deref(),
+        Some("Noto Sans CJK JP")
+    );
+}
+
+#[test]
+fn falls_back_across_mixed_scripts_with_harfbuzz_fonts() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/harfbuzz/test/api/fonts");
+    let names = [
+        "OpenSans-Regular.ttf",
+        "NotoNastaliqUrdu-Regular.ttf",
+        "Mplus1p-Regular.ttf",
+        "NotoColorEmoji.subset.ttf",
+        "aat-morx.ttf",
+        "Estedad-VF.ttf",
+    ];
+    let Ok(data) = names
+        .iter()
+        .map(|name| fs::read(fonts.join(name)))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("not run: target/data/harfbuzz (tools/fetch-data.sh harfbuzz)");
+        return;
+    };
+    let root = TempDir::new("harfbuzz");
+    let named: Vec<(&str, Vec<u8>)> = names.iter().copied().zip(data).collect();
+    let collection = collection_of(&root, "", &named);
+    assert_eq!(collection.faces().len(), names.len());
+    let morx = collection.family("TestMORXTen");
+    assert!(collection.faces()[morx[0].0 as usize].morx_only);
+    let estedad = &collection.faces()[collection.family("Estedad")[0].0 as usize];
+    assert_eq!(
+        estedad.weight,
+        Interval {
+            min: 100.0,
+            max: 900.0
+        }
+    );
+    let pick = |cluster: &str, script, language: &str, emoji| {
+        fallback_family(
+            &collection,
+            &["Open Sans"],
+            cluster,
+            script,
+            language,
+            emoji,
+        )
+    };
+    assert_eq!(
+        pick("H", Script::Latin, "en", false).as_deref(),
+        Some("Open Sans")
+    );
+    // Both Arabic faces list `arab`; the first in collection order wins.
+    let arabic = pick("س", Script::Arabic, "ur", false).unwrap();
+    assert!(
+        ["Noto Nastaliq Urdu", "Estedad"].contains(&arabic.as_str()),
+        "{arabic}"
+    );
+    assert_eq!(
+        pick("日", Script::Han, "ja", false).as_deref(),
+        Some("Mplus 1p")
+    );
+    assert_eq!(
+        pick("か", Script::Hiragana, "ja", false).as_deref(),
+        Some("Mplus 1p")
+    );
+    assert_eq!(
+        pick("\u{2049}\u{fe0f}", Script::Common, "", true).as_deref(),
+        Some("Noto Color Emoji")
+    );
+    // Open Sans covers neither, so the weight request reaches Estedad's
+    // axis.
+    let query = Query {
+        families: vec!["Estedad".into()],
+        weight: 650.0,
+        ..Query::default()
+    };
+    let found = collection
+        .fallback(&query, "ب", Script::Arabic, "fa", false)
+        .unwrap();
+    assert_eq!(found.variations[0], (Tag::new(b"wght"), 650.0));
+}
+
+#[test]
+fn collection_is_send_and_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<FontCollection>();
+}
+
+#[test]
+fn environment_follows_the_xdg_defaults() {
+    let get = |vars: &'static [(&'static str, &'static str)]| {
+        move |name: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        }
+    };
+    let env = Environment::from_variables(get(&[("HOME", "/h"), ("LANG", "ja_JP.UTF-8")]));
+    assert_eq!(env.data_home, Some(PathBuf::from("/h/.local/share")));
+    assert_eq!(env.cache_home, Some(PathBuf::from("/h/.cache")));
+    assert_eq!(
+        env.data_dirs,
+        [
+            PathBuf::from("/usr/local/share"),
+            PathBuf::from("/usr/share")
+        ]
+    );
+    assert_eq!(env.locale, "ja-JP");
+    assert_eq!(
+        env.font_directories(),
+        [
+            PathBuf::from("/h/.local/share/fonts"),
+            PathBuf::from("/h/.fonts"),
+            PathBuf::from("/usr/local/share/fonts"),
+            PathBuf::from("/usr/share/fonts"),
+        ]
+    );
+    let env = Environment::from_variables(get(&[
+        ("HOME", "/h"),
+        ("XDG_DATA_HOME", "relative"),
+        ("XDG_DATA_DIRS", "/a:b:/c"),
+        ("LC_ALL", "C"),
+        ("LANG", "de_DE"),
+    ]));
+    assert_eq!(env.data_home, Some(PathBuf::from("/h/.local/share")));
+    assert_eq!(env.data_dirs, [PathBuf::from("/a"), PathBuf::from("/c")]);
+    assert_eq!(env.locale, "");
+}
+
+/// A read-only scan of the system's fonts, checked only for invariants
+/// that hold on any machine.
+#[test]
+fn scans_the_system_fonts() {
+    let options = Options::from_process();
+    let collection = FontCollection::scan(options.clone());
+    let report = collection.report();
+    assert_eq!(report.walk.files, report.walk.read + report.walk.reused);
+    for (id, face) in collection.faces().iter().enumerate() {
+        assert!(face.path.is_absolute());
+        assert!(face.weight.min <= face.weight.max && face.width.min <= face.width.max);
+        assert!(face.italic.is_some() || face.oblique.is_some());
+        for name in &face.family_names {
+            assert!(collection.family(name).contains(&FaceId(id as u32)));
+        }
+    }
+    // A sample of faces loads, and agrees with its record's coverage.
+    let step = (collection.faces().len() / 16).max(1);
+    for id in (0..collection.faces().len()).step_by(step) {
+        let record = &collection.faces()[id];
+        let Some(face) = collection.face(FaceId(id as u32)) else {
+            continue;
+        };
+        for c in (0..0x3000).filter_map(char::from_u32) {
+            assert_eq!(record.coverage.contains(c), face.glyph(c).is_some());
+        }
+    }
+    let warm = FontCollection::scan(options);
+    assert_eq!(warm.faces().len(), collection.faces().len());
+    if let Some(found) = collection.match_face(&Query::family("sans-serif")) {
+        assert!((found.face.0 as usize) < collection.faces().len());
+    }
+    eprintln!(
+        "system scan: {} faces in {} files, {} directories; config: {:?}",
+        collection.faces().len(),
+        report.walk.files,
+        report.walk.directories,
+        collection.config().diagnostics
+    );
+}
+
+/// A xorshift generator for the fuzz tests.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound.max(1) as u64) as usize
+    }
+}
+
+#[test]
+fn mutated_fonts_and_configurations_never_panic() {
+    let root = TempDir::new("fuzz");
+    let variable = Spec {
+        axes: vec![(b"wght", 100.0, 400.0, 900.0), (b"ital", 0.0, 0.0, 1.0)],
+        instances: vec![(300, vec![700.0, 1.0])],
+        scripts: vec![b"latn", b"grek"],
+        colr: true,
+        ..Spec::default()
+    };
+    let seeds = [
+        font(&variable),
+        collection(&[font(&Spec::default()), font(&variable)]),
+    ];
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let mut builder = record::Builder::default();
+    let path = root.path().join("font");
+    for seed in &seeds {
+        for _ in 0..400 {
+            let mut data = seed.clone();
+            for _ in 0..1 + random.below(8) {
+                let at = random.below(data.len());
+                data[at] = random.next() as u8;
+            }
+            if random.below(4) == 0 {
+                data.truncate(random.below(data.len()));
+            }
+            fs::write(&path, &data).unwrap();
+            if let Ok(read) = record::read_file(&path, data.len() as u64, 0, &mut builder) {
+                for face in read.faces {
+                    assert!(face.weight.min <= face.weight.max);
+                    let _ = face.coverage.contains('a');
+                }
+            }
+        }
+    }
+    let document = conf(
+        "<dir prefix=\"xdg\">fonts</dir><include ignore_missing=\"yes\">conf.d</include>
+         <alias binding=\"same\"><family>A</family><prefer><family>B</family></prefer></alias>
+         <match target=\"font\"><test qual=\"all\" name=\"weight\" compare=\"more\"><const>bold</const></test>
+           <edit name=\"hintstyle\" mode=\"prepend\"><const>hintfull</const></edit></match>
+         <selectfont><rejectfont><glob>*.pcf</glob><pattern><patelt name=\"family\"><string>X</string></patelt></pattern></rejectfont></selectfont>",
+    );
+    let file = root.path().join("fonts.conf");
+    let environment = environment(root.path());
+    for _ in 0..2000 {
+        let mut bytes = document.clone().into_bytes();
+        for _ in 0..1 + random.below(6) {
+            let at = random.below(bytes.len());
+            bytes[at] = b"<>/=\"' azAZ09!-"[random.below(15)];
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        let config = Config::parse(&text, &file, &environment);
+        let mut pattern = Pattern {
+            family: vec!["A".into(), "B".into()],
+            weight: Some(200.0),
+            ..Pattern::default()
+        };
+        rules::substitute(&config.pattern_rules, &mut pattern, None);
+        rules::substitute(&config.font_rules, &mut pattern.clone(), Some(&pattern));
+    }
+}

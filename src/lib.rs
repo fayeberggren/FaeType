@@ -6,6 +6,8 @@ pub mod atlas;
 pub mod bitmap;
 pub mod compress;
 pub mod container;
+#[cfg(target_os = "linux")]
+pub mod discovery;
 pub mod face;
 pub mod flatten;
 pub mod image;
