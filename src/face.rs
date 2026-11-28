@@ -767,27 +767,39 @@ impl FaceInstance {
             scratch.scaled = Some((Arc::downgrade(&self.0), key, globals.scaled(scale)));
         }
         let (_, _, scaled) = scratch.scaled.as_ref().expect("set above");
-        let hints = match &face.outlines {
+        let font = match &face.outlines {
             Outlines::Cff(cff) | Outlines::Cff2(cff) => {
                 let table = face
                     .bytes(&face.tables.cff)
                     .expect("a CFF face has its table");
-                let font = cff.font(table, glyph).unwrap_or(0);
-                Some((&mut scratch.hints, font))
+                Some(cff.font(table, glyph).unwrap_or(0))
             }
             _ => None,
         };
+        // The masks count commands from the start of `out`, the fit from
+        // `start`.
+        let shift = |hints: &mut Hints, by: isize| {
+            for (at, _) in &mut hints.masks {
+                *at = at.saturating_add_signed(by);
+            }
+        };
+        if font.is_some() {
+            shift(&mut scratch.hints, -(start as isize));
+        }
         fit::fit(
             &mut out[start..],
             fit::Glyph {
                 id: glyph,
                 kind: info.kind,
-                hints,
+                hints: font.map(|font| (&mut scratch.hints, font)),
             },
             globals,
             scaled,
             &mut scratch.fit,
         );
+        if font.is_some() {
+            shift(&mut scratch.hints, start as isize);
+        }
         Ok(info)
     }
 
