@@ -82,10 +82,10 @@ pub fn reorder_marks(buffer: &mut Buffer, start: usize, end: usize) {
     }
 }
 
-/// Records the glyphs that `stch`, applied just before, decomposed into:
-/// the first of each decomposition and every other one after it are
-/// fixed, the others repeat (the OpenType feature registry's `stch`).
-/// O(n).
+/// Records the glyphs that multiple substitutions made up to `stch`'s
+/// stage, `stch`'s decompositions among them: the first of each
+/// decomposition and every other one after it are fixed, the others
+/// repeat (the OpenType feature registry's `stch`). O(n).
 pub fn record_stch(buffer: &mut Buffer) {
     for info in &mut buffer.info {
         if info.multiplied() {

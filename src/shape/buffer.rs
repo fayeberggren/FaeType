@@ -88,7 +88,8 @@ pub struct GlyphInfo {
     /// count or component index (4 bits), as HarfBuzz packs them.
     pub lig_props: u8,
     pub syllable: u8,
-    /// A value of the script shaper's own: the Hangul jamo feature.
+    /// A value of the script shaper's own: the Hangul jamo feature, or
+    /// the joining form or `stch` glyph kind of the Arabic shaper.
     pub shaper: u8,
 }
 

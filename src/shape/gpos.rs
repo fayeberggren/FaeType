@@ -412,10 +412,11 @@ fn mark_array(
 }
 
 /// Whether the glyph at `idx` may take marks: not a later piece of a
-/// multiple substitution, unless a mark of its own sequence (one with its
-/// ligature ID) precedes it there. A mark with another ligature ID, such
-/// as one of the ligature that took the sequence's first piece, does not
-/// count, so a mark after the later piece reaches that ligature. O(1).
+/// multiple substitution right after the piece before it, nor right after
+/// a mark of another ligature ID, such as one of the ligature that took
+/// the sequence's first piece, so a mark after the later piece reaches
+/// that ligature; after a mark of its own sequence (its ligature ID) it
+/// may. O(1).
 fn accept(info: &[GlyphInfo], idx: usize) -> bool {
     let this = &info[idx];
     if !this.multiplied() || this.lig_comp() == 0 || idx == 0 {
