@@ -228,6 +228,149 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<Option<u16>
     Ok((glyph != 0).then_some(glyph))
 }
 
+/// Calls `cover` with ranges of characters, first and last inclusive, that
+/// together are exactly those [`glyph`] maps to a glyph below
+/// `glyph_count`: through U+F000 too for a Symbol subtable, through Mac OS
+/// Roman for a 1/0 one, and for ASCII only for another 1/*. Ranges come in
+/// no order and may overlap. A format 4 segment or format 12 or 13 group
+/// starting at or below the end of an earlier one is read only past that
+/// end, as [`glyph`]'s binary search would rarely reach it, so a malformed
+/// subtable cannot make the walk repeat code points. O(s + n) for s
+/// segments or groups and n code points of formats 0, 4, 6, and 10;
+/// formats 12 and 13 report each group as one range.
+pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl FnMut(u32, u32)) {
+    let Some((offset, format, how)) = choice.subtable else {
+        return;
+    };
+    let mut codes = |first: u32, last: u32| match how {
+        Encoding::Unicode => cover(first, last),
+        Encoding::Symbol => {
+            cover(first, last);
+            let (low, high) = (first.max(0xf000), last.min(0xf0ff));
+            if low <= high {
+                cover(low - 0xf000, high - 0xf000);
+            }
+        }
+        Encoding::MacRoman => {
+            for code in first..=last.min(0xff) {
+                let c = u32::from(super::name::from_mac_roman(code as u8));
+                cover(c, c);
+            }
+        }
+        Encoding::MacAscii => {
+            if first < 0x80 {
+                cover(first, last.min(0x7f));
+            }
+        }
+    };
+    // A malformed subtable stops the walk at its first bad read.
+    let _ = codes_in(data, offset as usize, format, glyph_count, &mut codes);
+}
+
+/// [`coverage`] in the subtable's own codes. O(as for [`coverage`]).
+fn codes_in(
+    data: &[u8],
+    offset: usize,
+    format: u16,
+    glyph_count: u16,
+    cover: &mut dyn FnMut(u32, u32),
+) -> Result<()> {
+    let valid = |glyph: u32| glyph != 0 && glyph < u32::from(glyph_count);
+    let mut single = |code: u32, glyph: u32| {
+        if valid(glyph) {
+            cover(code, code);
+        }
+    };
+    match format {
+        0 => {
+            for code in 0..256 {
+                single(code, u32::from(data[offset + 6 + code as usize]));
+            }
+        }
+        4 => {
+            let segments = usize::from(u16_at(data, offset + 6)? / 2);
+            let ends = offset + 14;
+            let starts = ends + 2 * segments + 2;
+            let deltas = starts + 2 * segments;
+            let ranges = deltas + 2 * segments;
+            // The first code no earlier segment has reached.
+            let mut next = 0u32;
+            for index in 0..segments {
+                let end = u32::from(u16_at(data, ends + 2 * index)?);
+                let start = u32::from(u16_at(data, starts + 2 * index)?).max(next);
+                let delta = u16_at(data, deltas + 2 * index)?;
+                let range = usize::from(u16_at(data, ranges + 2 * index)?);
+                let segment_start = u32::from(u16_at(data, starts + 2 * index)?);
+                for code in start..=end {
+                    let glyph = if range == 0 {
+                        (code as u16).wrapping_add(delta)
+                    } else {
+                        let at = ranges + 2 * index + range + 2 * (code - segment_start) as usize;
+                        match u16_at(data, at)? {
+                            0 => 0,
+                            glyph => glyph.wrapping_add(delta),
+                        }
+                    };
+                    single(code, u32::from(glyph));
+                }
+                next = next.max(end + 1);
+            }
+        }
+        6 => {
+            let first = u32::from(u16_at(data, offset + 6)?);
+            let count = u32::from(u16_at(data, offset + 8)?);
+            for index in 0..count {
+                let glyph = u16_at(data, offset + 10 + 2 * index as usize)?;
+                single(first + index, u32::from(glyph));
+            }
+        }
+        10 => {
+            let first = u32_at(data, offset + 12)?;
+            let count = u32_at(data, offset + 16)?;
+            for index in 0..count {
+                let Some(code) = first.checked_add(index).filter(|&c| c <= 0x10_ffff) else {
+                    break;
+                };
+                single(
+                    code,
+                    u32::from(u16_at(data, offset + 20 + 2 * index as usize)?),
+                );
+            }
+        }
+        12 | 13 => {
+            let groups = u32_at(data, offset + 12)? as usize;
+            let mut next = 0u64;
+            for index in 0..groups {
+                let at = offset + 16 + 12 * index;
+                let start = u64::from(u32_at(data, at)?);
+                let end = u64::from(u32_at(data, at + 4)?).min(0x10_ffff);
+                let first = u64::from(u32_at(data, at + 8)?);
+                let low = start.max(next);
+                next = next.max(end + 1);
+                let count = u64::from(glyph_count);
+                let (low, high) = if format == 12 {
+                    // Code c maps to first + (c - start), valid from 1 to
+                    // count - 1.
+                    let from = start + 1u64.saturating_sub(first);
+                    match (count.checked_sub(1 + first)).map(|room| start + room) {
+                        Some(to) => (low.max(from), end.min(to)),
+                        None => continue,
+                    }
+                } else if first != 0 && first < count {
+                    (low, end)
+                } else {
+                    continue;
+                };
+                if low <= high {
+                    cover(low as u32, high as u32);
+                }
+            }
+        }
+        _ => return Err(TRUNCATED),
+    }
+    Ok(())
+}
+
 /// What format 14 maps `c` followed by `selector` to. O(log v + log m)
 /// for v selector records and m ranges or mappings of the selector.
 pub fn variant(data: &[u8], choice: &Choice, c: u32, selector: u32) -> Variant {
@@ -486,6 +629,52 @@ mod tests {
         assert_eq!(choice.subtable.map(|s| s.1), Some(10));
         assert_eq!(glyph(&data, &choice, 0x10001), Some(9));
         assert_eq!(glyph(&data, &choice, 0x10002), None);
+    }
+
+    /// Checks that [`coverage`] reports exactly the characters [`glyph`]
+    /// maps below `glyph_count`. O(0x110000 × log s).
+    fn assert_coverage_agrees(data: &[u8], glyph_count: u16) {
+        let choice = choose(data).unwrap();
+        let mut covered = vec![false; 0x11_0000];
+        coverage(data, &choice, glyph_count, |first, last| {
+            assert!(first <= last && last <= 0x10_ffff);
+            covered[first as usize..=last as usize].fill(true);
+        });
+        for c in 0..0x11_0000u32 {
+            let mapped = glyph(data, &choice, c).is_some_and(|g| g < glyph_count);
+            assert_eq!(covered[c as usize], mapped, "U+{c:04X}");
+        }
+    }
+
+    #[test]
+    fn coverage_lists_what_glyph_maps() {
+        let segments = format4(&[(0x20, 0x7e, -29, &[]), (0xe0, 0xe2, 0, &[7, 0, 9])]);
+        assert_coverage_agrees(&cmap(&[(3, 1, segments.clone())]), 0x60);
+        // A glyph count of 9 drops glyph 9 and those of 0x5d–0x7e.
+        assert_coverage_agrees(&cmap(&[(3, 1, segments)]), 9);
+        let groups = format12(&[(0, 5, 0), (0x41, 0x43, 5), (0x1f600, 0x1f6ff, 100)], 12);
+        assert_coverage_agrees(&cmap(&[(3, 10, groups.clone())]), 200);
+        assert_coverage_agrees(&cmap(&[(3, 10, groups)]), 7);
+        let constant = format12(&[(0x100, 0x1ff, 3), (0x300, 0x301, 0)], 13);
+        assert_coverage_agrees(&cmap(&[(0, 4, constant)]), 4);
+        let symbol = format4(&[(0x2000, 0x2000, 1, &[]), (0xf041, 0xf043, 0x10, &[])]);
+        assert_coverage_agrees(&cmap(&[(3, 0, symbol)]), u16::MAX);
+        let mut format0 = Bytes::default();
+        format0.u16(0).u16(262).u16(0);
+        let mut glyphs = [0u8; 256];
+        glyphs[0x41] = 3;
+        glyphs[0x8e] = 4;
+        format0.bytes(&glyphs);
+        assert_coverage_agrees(&cmap(&[(1, 0, format0.0.clone())]), 5);
+        assert_coverage_agrees(&cmap(&[(1, 1, format0.0)]), 5);
+        // Overlapping groups are walked once each past the earlier end.
+        let overlapping = format12(&[(0, 0x10_ffff, 1), (0, 0x10_ffff, 1)], 13);
+        let data = cmap(&[(3, 10, overlapping)]);
+        let mut total = 0u64;
+        coverage(&data, &choose(&data).unwrap(), 2, |first, last| {
+            total += u64::from(last - first + 1);
+        });
+        assert_eq!(total, 0x11_0000);
     }
 
     #[test]
