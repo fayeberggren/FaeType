@@ -434,6 +434,30 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
     assert_eq!(scratch.stems().len(), 1);
 }
 
+#[test]
+fn fits_contours_of_coincident_points_in_linear_time() {
+    // 200,000 points at one place, beside a bar: each point is looked at
+    // a bounded number of times, so this takes milliseconds.
+    let mut commands = vec![Command::Move([100.0, 100.0])];
+    commands.extend((0..200_000).map(|_| Command::Line([100.0, 100.0])));
+    commands.push(Command::Close);
+    commands.extend(rectangles(&[(0.0, 0.0, 400.0, 70.0)]));
+    let globals = empty_globals(Vec::new());
+    let scaled = globals.scaled(0.016);
+    fit(
+        &mut commands,
+        Glyph {
+            id: 0,
+            kind: Kind::Glyf { components: 0 },
+            hints: None,
+        },
+        &globals,
+        &scaled,
+        &mut Scratch::default(),
+    );
+    assert!(ys(&commands).iter().all(|y| y.is_finite()));
+}
+
 /// A xorshift generator.
 struct Random(u64);
 

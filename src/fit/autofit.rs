@@ -64,6 +64,8 @@ use super::points::{DEPTH, Points, curve_extrema, next, previous};
 use super::{on_grid, place_from, place_stem, round, stem_width, within_a_pixel};
 
 const NONE: u32 = u32::MAX;
+/// A point the tip search has looked at and left in no segment.
+const EXAMINED: u32 = u32::MAX - 1;
 /// The most opposite segments a link search examines.
 const LINK_CANDIDATES: usize = 32;
 /// A step runs horizontally when its rise is at most 1/12 of its run.
@@ -355,54 +357,45 @@ fn segments(
             if !points.on[point] || member[point] != NONE || !extreme {
                 continue;
             }
+            // The run of points coinciding with it, each examined once.
             let same = |p: usize| points.x[p] == points.x[point] && points.y[p] == points.y[point];
             let (mut first, mut last) = (point, point);
-            for _ in 1..contour.len() {
-                let before = previous(first, contour);
-                if before == last || !same(before) {
-                    break;
-                }
-                first = before;
+            while previous(first, contour) != last && same(previous(first, contour)) {
+                first = previous(first, contour);
             }
-            for _ in 1..contour.len() {
-                let after = next(last, contour);
-                if after == first || !same(after) {
-                    break;
-                }
-                last = after;
+            while next(last, contour) != first && same(next(last, contour)) {
+                last = next(last, contour);
             }
             let (before, after) = (previous(first, contour), next(last, contour));
-            if before == last || after == first {
-                continue;
-            }
             let (rise_before, rise_after) = (points.y[before] - y, points.y[after] - y);
             let way = (points.x[after] - points.x[before]).signum();
-            if rise_before * rise_after <= 0.0 || way == 0.0 {
-                continue;
-            }
-            let run = |member: &mut Vec<u32>, mark: Option<u32>| {
-                let mut p = first;
-                loop {
-                    if member[p] != NONE && mark.is_none() {
-                        return false;
-                    }
-                    if let Some(mark) = mark {
-                        member[p] = mark;
-                    }
-                    if p == last {
-                        return true;
-                    }
-                    p = next(p, contour);
+            let mut free = true;
+            let mut p = first;
+            loop {
+                free &= member[p] == NONE;
+                if p == last {
+                    break;
                 }
-            };
-            if !run(member, None) {
-                continue;
+                p = next(p, contour);
             }
-            run(member, Some(segments.len() as u32));
-            let mut tip = segment(points, index, contour, first, last, way as i8 * flip);
-            tip.round = true;
-            tip.tip = true;
-            segments.push(tip);
+            let tip = free && before != last && rise_before * rise_after > 0.0 && way != 0.0;
+            let mark = if tip { segments.len() as u32 } else { EXAMINED };
+            let mut p = first;
+            loop {
+                if member[p] == NONE {
+                    member[p] = mark;
+                }
+                if p == last {
+                    break;
+                }
+                p = next(p, contour);
+            }
+            if tip {
+                let mut tip = segment(points, index, contour, first, last, way as i8 * flip);
+                tip.round = true;
+                tip.tip = true;
+                segments.push(tip);
+            }
         }
     }
     for segment in segments.iter_mut().filter(|segment| segment.pos.is_nan()) {
