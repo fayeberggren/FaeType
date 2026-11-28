@@ -7,12 +7,14 @@
 //! table directory once, and checks its required tables when it opens: a
 //! malformed `head`, `hhea`, `hmtx`, `maxp`, or outline table rejects the
 //! face, while a malformed optional table (`OS/2`, `post`, `vhea`, `vmtx`,
-//! `VORG`, `cmap`, and the variation tables) is ignored for it. A
+//! `VORG`, `cmap`, and the variation tables) is ignored for it, as is a
+//! malformed `MATH` table, checked on the face's first math read. A
 //! [`FaceInstance`] is the face at normalized variation coordinates, with
 //! the region scalars of its item variation stores computed once: its
-//! metrics, its character coverage through `cmap`, its outlines, and the
-//! flattened 24.8 lines the atlas fills from, which decide whether the
-//! entry is supersampled ([overlap test](super::overlap)).
+//! metrics, its character coverage through `cmap`, its outlines, its
+//! `MATH` table at a size, and the flattened 24.8 lines the atlas fills
+//! from, which decide whether the entry is supersampled ([overlap
+//! test](super::overlap)).
 
 use std::borrow::Cow;
 use std::fmt;
@@ -35,6 +37,8 @@ use super::tables::cff::Cff;
 use super::tables::cmap::{self, Choice, Variant};
 use super::tables::glyf::Loca;
 use super::tables::gvar::Gvar;
+use super::tables::layout::Gdef;
+use super::tables::math::{self, MathTable};
 use super::tables::metrics::{self, Head, Header, Metrics, Os2, Post, Vorg};
 use super::tables::name;
 use super::tables::var::{self, Avar, Axis, Fvar, Mvar, NamedInstance, Stat, Store};
@@ -91,6 +95,8 @@ pub struct Face {
     logged: AtomicBool,
     /// What shaping prepares for the face, on its first run.
     layout: OnceLock<Layout>,
+    /// Where a valid `MATH` table lies, found on the first math read.
+    math: OnceLock<Option<Range<usize>>>,
 }
 
 /// Where the tables outlines and metrics read lie in the face's bytes.
@@ -149,6 +155,8 @@ mod tag {
     pub const STAT: Tag = Tag::new(b"STAT");
     pub const NAME: Tag = Tag::new(b"name");
     pub const GASP: Tag = Tag::new(b"gasp");
+    pub const MATH: Tag = Tag::new(b"MATH");
+    pub const GDEF: Tag = Tag::new(b"GDEF");
 }
 
 impl Face {
@@ -281,6 +289,7 @@ impl Face {
             tables,
             logged: AtomicBool::new(false),
             layout: OnceLock::new(),
+            math: OnceLock::new(),
         })
     }
 
@@ -355,6 +364,20 @@ impl Face {
         self.bytes(&self.tables.gasp)
             .and_then(|table| metrics::gasp(table, ppem).ok())
             .unwrap_or(0)
+    }
+
+    /// The `MATH` table, `None` when the face has none or a malformed one,
+    /// which is ignored for the face. O(r) on the first call to check its
+    /// r records ([`math::check`]), O(1) after.
+    fn math(&self) -> Option<&[u8]> {
+        let range = self.math.get_or_init(|| {
+            let record = self.directory.find(tag::MATH)?;
+            let start = record.offset as usize;
+            let range = start..start + record.length as usize;
+            math::check(&self.data[range.clone()]).ok()?;
+            Some(range)
+        });
+        self.bytes(range)
     }
 
     /// The vertical origin of a CFF `glyph` from `VORG`. O(log r).
@@ -558,6 +581,32 @@ impl FaceInstance {
 
     pub fn face(&self) -> &Arc<Face> {
         &self.0.face
+    }
+
+    /// The face's `MATH` table at the instance and `size` device pixels
+    /// per em ([`MathTable`]), `None` when the face has none or a
+    /// malformed one. O(r) on the face's first call, which checks the
+    /// table's r records, and at a varied instance the region scalars of
+    /// `GDEF`'s store on its first call ([`FaceInstance::layout_scalars`]);
+    /// O(1) after.
+    pub fn math(&self, size: f32) -> Option<MathTable<'_>> {
+        let face = &self.0.face;
+        let data = face.math()?;
+        let scalars: &[f32] = if self.varied() {
+            self.layout_scalars()
+        } else {
+            &[]
+        };
+        let store = match scalars {
+            [] => None,
+            _ => face
+                .font()
+                .table(tag::GDEF)
+                .and_then(|table| Gdef::parse(table).ok())
+                .and_then(|gdef| gdef.store)
+                .and_then(|store| Store::new(store).ok()),
+        };
+        Some(MathTable::new(data, self, size, store, scalars))
     }
 
     /// The normalized 2.14 coordinates.
