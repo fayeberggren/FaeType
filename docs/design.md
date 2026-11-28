@@ -351,8 +351,8 @@ accents from `dtls`, both through the ordinary shaping path.
 5. **Hit-test** a point to a cursor by binary search over lines, then
    clusters; a cursor to a caret rectangle, with split carets at bidi
    boundaries. Inside a ligature that spans several graphemes, carets come
-   from `GDEF`'s `LigCaretList` (format 2 carets, which need grid fitting, divide
-   equally too), else divide the ligature's advance equally.
+   from `GDEF`'s `LigCaretList` (format 2 carets, given as an outline point,
+   divide equally too), else divide the ligature's advance equally.
    O(log lines + glyphs in line).
 
 ## Discovery
