@@ -698,8 +698,10 @@ impl FaceInstance {
         }
     }
 
-    /// Grid fitting's metrics of the instance, measured on the first call.
-    /// O(n + g + the reference glyphs' loads) once ([`Globals::new`]).
+    /// Grid fitting's metrics of the instance, measured on the first call,
+    /// each character `cmap` covers looked up once. O(n log s + g + the
+    /// reference glyphs' loads) once for n covered characters and s
+    /// `cmap` segments ([`Globals::new`]).
     pub fn fit_globals(&self) -> &Globals {
         self.0.fit.get_or_init(|| {
             let face = &self.0.face;
@@ -725,7 +727,13 @@ impl FaceInstance {
                 face.glyph_count,
                 |visit| {
                     if let Some(table) = face.bytes(&face.tables.cmap) {
-                        cmap::each(table, &face.cmap, visit);
+                        cmap::coverage(table, &face.cmap, face.glyph_count, |first, last| {
+                            for c in (first..=last).filter_map(char::from_u32) {
+                                if let Some(glyph) = face.glyph(c) {
+                                    visit(u32::from(c), glyph);
+                                }
+                            }
+                        });
                     }
                 },
                 &|c| face.glyph(c),

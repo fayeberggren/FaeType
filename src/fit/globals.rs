@@ -103,11 +103,11 @@ fn script_index(code: [u8; 4]) -> Option<usize> {
 
 impl Globals {
     /// Measures a face of `units_per_em` and `glyph_count` glyphs:
-    /// `mappings` calls its argument with each character and glyph of the
-    /// face's `cmap`, `glyph` maps a character, `load` draws a glyph in
+    /// `mappings` calls its argument with characters and the glyphs the
+    /// face's `cmap` maps them to, `glyph` maps a character, `load` draws a glyph in
     /// font units at the instance, `false` when it fails, and `blues` are
     /// its CFF Private DICTs' zones. A glyph takes the script of the first
-    /// character of a listed script mapped to it, and a glyph of none the
+    /// character of a listed script `mappings` gives it, and a glyph of none the
     /// script most glyphs take. O(n × c + g + Σ (l_r + p_r log p_r)) for
     /// n mapped characters, c ≤ 5 codes of each of the 54 scripts looked up
     /// where the script changes, g glyphs, and each reference glyph's load
