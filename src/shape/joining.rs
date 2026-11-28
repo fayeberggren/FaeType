@@ -1,9 +1,10 @@
 //! Cursive joining (`docs/design.md`, Shaping, step 3): the contextual
 //! form each character of a joining script takes, from the Unicode
 //! `Joining_Type` and `Joining_Group` properties (`ArabicShaping.txt`), as
-//! the Unicode Standard (section 9.2, Arabic cursive joining) and
-//! Microsoft's Arabic and Syriac script specifications define them,
-//! with the Syriac Alaph forms `fin2`, `fin3`, and `med2`. A form is kept
+//! the Unicode Standard (sections 9.2.1, Arabic cursive joining, and
+//! 9.3.1, Syriac shaping) and Microsoft's Arabic and Syriac script
+//! specifications define them, with the Syriac Alaph forms `fin2`,
+//! `fin3`, and `med2`. A form is kept
 //! in each glyph's `shaper` field; the Arabic shaper turns it into a
 //! feature mask, as the Universal Shaping Engine's joining scripts do.
 
@@ -100,10 +101,12 @@ fn form(previous: Option<Class>, class: Class) -> u8 {
     match class {
         Class::NonJoining => NONE,
         _ if connected => FINA,
-        // An unconnected Alaph that ends a word after a letter takes
-        // `fin3` after Dalath and Rish and `fin2` after the others.
+        // An unconnected Alaph that ends a word after another character
+        // takes `fin3` after Dalath and Rish and `fin2` after the others,
+        // spaces and other non-joining characters too (Unicode's rules
+        // S2 and S3); at the start of the text it is isolated.
         Class::Alaph => match previous {
-            None | Some(Class::NonJoining) => ISOL,
+            None => ISOL,
             Some(Class::DalathRish) => FIN3,
             Some(_) => FIN2,
         },
@@ -176,7 +179,7 @@ mod tests {
     use super::*;
     use crate::shape::buffer::{Direction, GlyphInfo};
 
-    fn forms(text: &[u32], before: Option<Class>, after: Option<Class>) -> Vec<u8> {
+    fn assigned(text: &[u32], before: Option<Class>, after: Option<Class>) -> Buffer {
         let mut buffer = Buffer::new(text.len(), Direction::RightToLeft);
         buffer.info = text
             .iter()
@@ -184,6 +187,11 @@ mod tests {
             .map(|(i, &c)| GlyphInfo::new(c, i as u32))
             .collect();
         assign(&mut buffer, before, after);
+        buffer
+    }
+
+    fn forms(text: &[u32], before: Option<Class>, after: Option<Class>) -> Vec<u8> {
+        let buffer = assigned(text, before, after);
         buffer.info.iter().map(|info| info.shaper).collect()
     }
 
@@ -224,7 +232,10 @@ mod tests {
     #[test]
     fn syriac_alaph_takes_its_own_forms() {
         let (alaph, beth, dalath, waw) = (0x710, 0x712, 0x715, 0x718);
+        let space = 0x20;
         assert_eq!(forms(&[alaph], None, None), [ISOL]);
+        assert_eq!(forms(&[space, alaph], None, None), [NONE, FIN2]);
+        assert_eq!(forms(&[space, alaph, beth], None, None), [NONE, ISOL, ISOL]);
         assert_eq!(forms(&[beth, alaph], None, None), [INIT, FINA]);
         assert_eq!(forms(&[beth, alaph, beth], None, None), [INIT, MED2, ISOL]);
         assert_eq!(forms(&[waw, alaph], None, None), [ISOL, FIN2]);
