@@ -26,9 +26,9 @@
 //! the chapter's "Color glyphs as a directed acyclic graph" requires. The
 //! graph nests at most [`MAX_DEPTH`] tables deep, visits at most
 //! [`MAX_NODES`] paint tables, revisits included, and compiles to at most
-//! [`MAX_COMPILED`] bytes of ops and outline points; passing a limit
-//! abandons the glyph with an [`Error`], and it draws its monochrome
-//! outline.
+//! [`MAX_COMPILED`] bytes of ops, outlines, and flattened points; passing
+//! a limit abandons the glyph with an [`Error`], and it draws its
+//! monochrome outline.
 //!
 //! Without a clip box, a glyph draws only when its graph is bounded:
 //! `PaintGlyph` is, basic fills are not, layers and transforms are when
@@ -39,11 +39,13 @@
 //! side is, and the rest when both are. The picture covers the pixels the
 //! graph may paint, within the clip box when there is one.
 
+use std::collections::HashMap;
 use std::mem::size_of;
 
 use super::{ColorPicture, Error, Rendered, Style};
 use crate::face::{FaceInstance, Scratch};
-use crate::flatten::Polygons;
+use crate::flatten::{self, Polygons};
+use crate::outline::{self, Command, IDENTITY, Info, Point};
 use crate::paint::{
     self, Affine, Color, ColorLine, Extend, Group, Interpolation, Linear, MAX_SIDE, Mode, Op,
     Paint, Radial, Shape, Space, Stop, Sweep, apply, multiply,
@@ -59,8 +61,8 @@ pub const MAX_DEPTH: usize = 64;
 /// The most paint tables one glyph visits.
 pub const MAX_NODES: u32 = 65_536;
 
-/// The most bytes of ops, outline points, and colour stops one glyph
-/// compiles to: 16 MiB, a template choice.
+/// The most bytes of ops, outline commands, flattened points, and colour
+/// stops one glyph compiles to: 16 MiB, a template choice.
 pub const MAX_COMPILED: usize = 16 << 20;
 
 const COLR: Tag = Tag::new(b"COLR");
@@ -163,9 +165,11 @@ impl Extent {
 }
 
 /// Draws the `COLR` presentation of `glyph` of `instance` in `style`,
-/// preferring version 1 to version 0. O(n + o × p) for n paint
-/// tables visited, o ops, and p pixels each covers, plus the outlines'
-/// loads.
+/// preferring version 1 to version 0. O(r × a + v × (d + s) + c + o × p)
+/// for the store's r regions over a axes, v paint tables visited, d
+/// tables deep at most, s stops per colour line, c outline commands
+/// transformed, o ops, and p pixels each covers, plus each distinct
+/// glyph's outline load.
 pub fn render(
     instance: &FaceInstance,
     glyph: u16,
@@ -211,6 +215,7 @@ pub fn render(
         nodes: 0,
         bytes: 0,
         path: Vec::new(),
+        outlines: HashMap::new(),
     };
     let extent = if let Some(root) = colr.base_paint(glyph) {
         compiler.colr_glyph(glyph, root, transform, 1)?
@@ -260,6 +265,9 @@ struct Compiler<'a, 's> {
     bytes: usize,
     /// The paint tables from the root to the current one.
     path: Vec<usize>,
+    /// Each glyph's outline loaded so far, in font units, `None` for one
+    /// that fails.
+    outlines: HashMap<u16, Option<(Vec<Command>, Info)>>,
 }
 
 impl Compiler<'_, '_> {
@@ -312,7 +320,7 @@ impl Compiler<'_, '_> {
     }
 
     /// The graph of base glyph `glyph`, whose root paint is at `root`,
-    /// clipped to its clip box when it has one. O(the subgraph).
+    /// clipped to its clip box when it has one. O(as for [`Self::node`]).
     fn colr_glyph(
         &mut self,
         glyph: u16,
@@ -332,7 +340,7 @@ impl Compiler<'_, '_> {
 
     /// Compiles `body` in a group clipped to `shape`: no group when it
     /// draws nothing, and one fill of `shape` when it is one fill of its
-    /// whole layer, which composites the same. O(the body).
+    /// whole layer, which composites the same. O(1) besides the body.
     fn clipped(
         &mut self,
         shape: Shape,
@@ -366,8 +374,9 @@ impl Compiler<'_, '_> {
     }
 
     /// The paint table at `offset`, `depth` tables from the root, under
-    /// `transform`: what it may paint, nothing when it is ignored. O(the
-    /// subgraph's visits).
+    /// `transform`: what it may paint, nothing when it is ignored. O(v ×
+    /// (d + s) + c) for v paint tables visited, d tables deep at most, s
+    /// stops per colour line, and c outline commands transformed.
     fn node(&mut self, offset: usize, transform: Affine, depth: usize) -> Result<Extent, Error> {
         self.nodes += 1;
         if self.nodes > MAX_NODES {
@@ -394,7 +403,7 @@ impl Compiler<'_, '_> {
     }
 
     /// Compiles the paint table at `offset`; `None` when it is ill-formed.
-    /// O(the subgraph's visits).
+    /// O(as for [`Self::node`]).
     fn visit(
         &mut self,
         offset: usize,
@@ -558,17 +567,44 @@ impl Compiler<'_, '_> {
     }
 
     /// The outline of `glyph` under `transform` as a shape, and what it
-    /// covers; `None` when its outline fails. O(p + s log s) for p points
-    /// and s segments, the overlap test's cost.
+    /// covers; `None` when its outline fails. Each glyph's outline loads
+    /// once per compilation, in font units, and flattens within what is
+    /// left of [`MAX_COMPILED`]. O(c + p + s log s) for c commands, p
+    /// points, and s segments, the overlap test's cost, plus the first
+    /// load.
     fn shape(&mut self, glyph: u16, transform: &Affine) -> Result<Option<(Shape, Extent)>, Error> {
-        let t = transform.map(|v| v as f32);
-        let mut polygons = Polygons::default();
-        let Ok(info) = self
-            .instance
-            .polygons(glyph, t, self.scratch, &mut polygons)
-        else {
+        if !self.outlines.contains_key(&glyph) {
+            let mut commands = Vec::new();
+            let loaded = self
+                .instance
+                .outline(glyph, IDENTITY, self.scratch, &mut commands)
+                .ok();
+            self.charge(size_of::<Command>() * commands.len())?;
+            self.outlines
+                .insert(glyph, loaded.map(|info| (commands, info)));
+        }
+        let Some((commands, info)) = &self.outlines[&glyph] else {
             return Ok(None);
         };
+        // As the pen transforms each point: the same arithmetic in f32.
+        let t = transform.map(|v| v as f32);
+        let at = |p: Point| outline::apply(&t, p);
+        let commands: Vec<Command> = commands
+            .iter()
+            .map(|&command| match command {
+                Command::Move(p) => Command::Move(at(p)),
+                Command::Line(p) => Command::Line(at(p)),
+                Command::Quad(c, p) => Command::Quad(at(c), at(p)),
+                Command::Cubic(c0, c1, p) => Command::Cubic(at(c0), at(c1), at(p)),
+                Command::Close => Command::Close,
+            })
+            .collect();
+        let info = *info;
+        let mut polygons = Polygons::default();
+        let room = MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>();
+        if !flatten::flatten_within(&commands, &mut polygons, room) {
+            return Err(Error::Graph("compiled size"));
+        }
         self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
         let extent = match polygons.bounds() {
             Some([x0, y0, x1, y1]) => {

@@ -18,6 +18,8 @@ pub(crate) enum P {
     Glyph(u16, Box<P>),
     ColrGlyph(u16),
     Translate(i16, i16, Box<P>),
+    /// A PaintTransform of a 16.16 matrix.
+    Transform([i32; 6], Box<P>),
     Composite(u8, Box<P>, Box<P>),
     Linear([i16; 6], Vec<(i16, u16)>),
     /// A table of an unknown format.
@@ -48,6 +50,14 @@ fn write(p: &P, out: &mut Bytes) -> usize {
         }
         P::Translate(dx, dy, child) => {
             out.u8(14).u24(0).i16(*dx).i16(*dy);
+            let c = write(child, out);
+            patch(out, at + 1, c);
+        }
+        P::Transform(matrix, child) => {
+            out.u8(12).u24(0).u24(7);
+            for &v in matrix {
+                out.i32(v);
+            }
             let c = write(child, out);
             patch(out, at + 1, c);
         }
@@ -164,8 +174,8 @@ pub(crate) fn cpal() -> Vec<u8> {
 }
 
 /// A face of upem 1000 whose glyph 1 is a square from (0, 0) to (1000,
-/// 1000) and glyph 2 one of 500 units drawn from (0, 250), at its `hmtx`
-/// bearing of 0, with `extra` tables.
+/// 1000), glyph 2 one of 500 units drawn from (0, 250), at its `hmtx`
+/// bearing of 0, and glyph 3 a zigzag of curves, with `extra` tables.
 pub(crate) fn face(extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
     let square = |a: i16, b: i16| {
         simple_glyph(
@@ -173,7 +183,18 @@ pub(crate) fn face(extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
             false,
         )
     };
-    let glyphs = [vec![], square(0, 1000), square(250, 750), vec![]];
+    // Glyph 3: a zigzag of 12,000 quadratic curves.
+    let mut zigzag = vec![(0, 0, true)];
+    for i in 0..12_000i16 {
+        zigzag.push((i, if i % 2 == 0 { 1000 } else { -1000 }, false));
+        zigzag.push((i + 1, 0, true));
+    }
+    let glyphs = [
+        vec![],
+        square(0, 1000),
+        square(250, 750),
+        simple_glyph(&[zigzag], false),
+    ];
     let (glyf, loca, hmtx) = tables(&glyphs);
     let mut head = Bytes::default();
     head.u32(0x0001_0000)
@@ -454,6 +475,20 @@ fn deep_or_wide_graphs_abandon_the_glyph() {
     assert_eq!(
         draw(&wide(255), 1),
         Err(Error::Graph("paint tables per glyph"))
+    );
+    // Curves scaled 32,767 times at 100 px per em flatten into far more
+    // points than the compiled size allows, and stop there.
+    let huge = 32767 << 16;
+    let scaled = P::Transform([huge, 0, 0, huge, 0, 0], Box::new(glyph_fill(3, 0)));
+    let table = colr(&[(1, scaled)], &[], &[], &[], &[]);
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+    let style = Style {
+        size: 100.0,
+        ..STYLE
+    };
+    assert_eq!(
+        render(&instance, 1, &style, &mut Scratch::default()),
+        Err(Error::Graph("compiled size"))
     );
 }
 
