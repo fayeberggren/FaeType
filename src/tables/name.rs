@@ -85,11 +85,13 @@ pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {
         .map(|bytes| decode(platform, bytes)))
 }
 
-/// Every distinct string of name ID `id` in the records [`name`] chooses
-/// among, in any language: Windows Unicode, Unicode-platform, and Macintosh
-/// Roman records, in record order; a record past the table is skipped.
-/// O(r + l × k) for r records, the strings' l bytes, and k distinct strings.
-pub fn all(data: &[u8], id: u16) -> Result<Vec<String>> {
+/// The first `max` distinct strings of name ID `id` in the records
+/// [`name`] chooses among, in any language: Windows Unicode,
+/// Unicode-platform, and Macintosh Roman records, in record order. A
+/// record past the table or longer than `max_bytes` is skipped, so a table
+/// of many long overlapping records costs at most r × `max_bytes`.
+/// O(r × b × max) for r records of at most b bytes.
+pub fn all(data: &[u8], id: u16, max: usize, max_bytes: usize) -> Result<Vec<String>> {
     let mut reader = Reader::new(data);
     let _version = reader.u16()?;
     let count = reader.u16()?;
@@ -103,13 +105,16 @@ pub fn all(data: &[u8], id: u16) -> Result<Vec<String>> {
         let length = usize::from(reader.u16()?);
         let start = storage + usize::from(reader.u16()?);
         let readable = matches!((platform, encoding), (3, 1 | 10) | (0, _) | (1, 0));
-        if name_id != id || !readable {
+        if name_id != id || !readable || length > max_bytes {
             continue;
         }
         if let Some(bytes) = data.get(start..start + length) {
             let string = decode(platform, bytes);
             if !out.contains(&string) {
                 out.push(string);
+                if out.len() >= max {
+                    break;
+                }
             }
         }
     }
@@ -186,15 +191,18 @@ mod tests {
             table.bytes(bytes);
         }
         assert_eq!(
-            all(&table.0, FAMILY),
+            all(&table.0, FAMILY, 8, 64),
             Ok(vec![
                 "Macé".to_owned(),
                 "Fr".to_owned(),
                 "\u{3042}".to_owned()
             ])
         );
-        assert_eq!(all(&table.0, SUBFAMILY), Ok(vec![]));
-        assert!(all(&table.0[..20], FAMILY).is_err());
+        assert_eq!(all(&table.0, SUBFAMILY, 8, 64), Ok(vec![]));
+        assert!(all(&table.0[..20], FAMILY, 8, 64).is_err());
+        // The count and length limits.
+        assert_eq!(all(&table.0, FAMILY, 2, 64).unwrap().len(), 2);
+        assert_eq!(all(&table.0, FAMILY, 8, 2), Ok(vec!["\u{3042}".to_owned()]));
     }
 
     #[test]

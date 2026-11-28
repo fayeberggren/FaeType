@@ -20,11 +20,39 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use super::record::{self, Builder, FaceRecord, FileError};
+
+/// The most faces an index holds, and the most coverage pages of all its
+/// faces together: far above any system's fonts, they bound the memory a
+/// directory of hostile collections, or a hostile cache file, can take.
+pub const MAX_INDEX_FACES: usize = 1 << 16;
+pub const MAX_INDEX_PAGES: usize = 1 << 22;
+
+/// The faces and coverage pages an index holds so far.
+#[derive(Default)]
+pub(crate) struct Totals {
+    faces: usize,
+    pages: usize,
+}
+
+impl Totals {
+    /// Whether `face` fits within [`MAX_INDEX_FACES`] and
+    /// [`MAX_INDEX_PAGES`], counting it when it does. O(1).
+    pub fn fits(&mut self, face: &FaceRecord) -> bool {
+        let pages = self.pages + face.coverage.page_count();
+        if self.faces >= MAX_INDEX_FACES || pages > MAX_INDEX_PAGES {
+            return false;
+        }
+        self.faces += 1;
+        self.pages = pages;
+        true
+    }
+}
 
 /// What a directory entry was when its directory was listed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +108,8 @@ pub struct WalkStats {
     /// Files read that are not fonts, and files past
     /// [`MAX_FILE`](super::MAX_FILE), which are not read.
     pub not_fonts: usize,
-    /// Faces of font files that could not be recorded.
+    /// Faces of font files that could not be recorded, past a file's
+    /// limits, or past [`MAX_INDEX_FACES`] or [`MAX_INDEX_PAGES`].
     pub failed_faces: usize,
     /// Files or directories that could not be read; tried again next walk.
     pub unreadable: usize,
@@ -160,6 +189,7 @@ pub(crate) fn walk(
     let mut stats = WalkStats::default();
     let mut visited = HashSet::new();
     let mut builder = Builder::default();
+    let mut totals = Totals::default();
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {
@@ -181,8 +211,9 @@ pub(crate) fn walk(
             if !meta.is_dir() {
                 continue;
             }
-            let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-            if !visited.insert(canonical) {
+            // The device and inode name the directory however it is
+            // reached, through links and bind mounts alike.
+            if !visited.insert((meta.dev(), meta.ino())) {
                 continue;
             }
             let mtime = mtime(&meta);
@@ -211,6 +242,14 @@ pub(crate) fn walk(
                         let file = visit_file(path, &old_files, &mut builder, &mut stats);
                         if let Some(mut file) = file {
                             file.mtime = settled(file.mtime);
+                            let faces = std::mem::take(&mut file.faces);
+                            for face in faces {
+                                if totals.fits(&face) {
+                                    file.faces.push(face);
+                                } else {
+                                    stats.failed_faces += 1;
+                                }
+                            }
                             index.files.push(file);
                         }
                     }

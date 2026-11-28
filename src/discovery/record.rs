@@ -7,11 +7,19 @@
 //! (`head`, `maxp`, `name`, `OS/2`, `post`'s angle, `fvar`, `cmap`, `COLR`'s
 //! version, and the script lists of `GSUB` and `GPOS`), each a positioned
 //! read checked against the file's length. WOFF and WOFF2 files are read
-//! whole and decoded per face. A file past [`MAX_FILE`] is not read, as
-//! [`Face::parse`](crate::face::Face::parse) could not be given it whole. A
-//! face without `head`, `hhea`, `hmtx`, or `maxp`, or whose `head`, `hhea`,
-//! `maxp`, or long `hmtx` metrics are malformed, is not recorded, as
-//! `Face::parse` would reject it.
+//! whole and decoded per face, at most [`MAX_DECODED_FACES`] of them, since
+//! each decodes the whole file again. A file past [`MAX_FILE`] is not read,
+//! as [`Face::parse`](crate::face::Face::parse) could not be given it
+//! whole. A face without `head`, `hhea`, `hmtx`, or `maxp`, or whose `head`,
+//! `hhea`, `maxp`, long `hmtx` metrics, or `loca` length are malformed, is
+//! not recorded, as `Face::parse` would reject it.
+//!
+//! A record's size is bounded whatever the font says: at most
+//! [`MAX_NAMES`] family names and [`MAX_INSTANCES`] named instances, names
+//! of at most [`MAX_NAME_BYTES`], at most [`MAX_SCRIPTS`] script tags, and
+//! the reads of one file's faces together at most four times its size plus
+//! 16 MiB, so a collection whose faces share one large table cannot make
+//! the scan read it a thousand times.
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -30,6 +38,16 @@ pub const MAX_FILE: u64 = Limits::FONT.output;
 
 /// The most faces discovery records of one collection.
 pub const MAX_FACES: u32 = 1024;
+
+/// The most faces discovery decodes of one WOFF or WOFF2 file.
+pub const MAX_DECODED_FACES: u32 = 16;
+
+/// The most family names, named instances, and script tags of a record,
+/// and the longest name string in bytes; real fonts stay far below.
+pub const MAX_NAMES: usize = 16;
+pub const MAX_INSTANCES: usize = 256;
+pub const MAX_SCRIPTS: usize = 512;
+pub const MAX_NAME_BYTES: usize = 256;
 
 /// A closed interval of a style value: one value for a static face, an
 /// axis's range for a variable one.
@@ -52,7 +70,7 @@ impl Interval {
     }
 }
 
-/// The color glyph formats a face carries, as bits.
+/// The colour glyph formats a face carries, as bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ColorFormats(pub u8);
 
@@ -206,7 +224,13 @@ impl Coverage {
         self.pages.is_empty()
     }
 
-    /// The present pages' numbers and bitsets, in page order. O(p).
+    /// The number of pages with a covered code point.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// The present pages' numbers and bitsets, in page order. O(P) for the
+    /// code space's P = 4352 pages.
     pub(crate) fn pages(&self) -> impl Iterator<Item = (u16, &[u64; 4])> + '_ {
         (0..PAGES)
             .filter(|&page| self.present[page / 64] >> (page % 64) & 1 != 0)
@@ -327,24 +351,40 @@ pub struct FileFaces {
     pub failed: usize,
 }
 
-/// Where a face's bytes come from: the file, read in place, or a decoded
-/// sfnt.
+/// Where a face's bytes come from: the file, read in place within a budget
+/// of bytes, or a decoded sfnt.
 enum Source {
-    File { file: File, length: u64 },
+    File {
+        file: File,
+        length: u64,
+        budget: u64,
+        exhausted: bool,
+    },
     Memory(Vec<u8>),
 }
 
 impl Source {
-    /// `length` bytes at `offset`, `None` past the end. O(length).
+    /// `length` bytes at `offset`, `None` past the end; an error past the
+    /// budget, which [`Source::exhausted`] then reports. O(length).
     fn read(&mut self, offset: u64, length: usize) -> io::Result<Option<Cow<'_, [u8]>>> {
         match self {
-            Source::File { file, length: size } => {
+            Source::File {
+                file,
+                length: size,
+                budget,
+                exhausted,
+            } => {
                 if offset
                     .checked_add(length as u64)
                     .is_none_or(|end| end > *size)
                 {
                     return Ok(None);
                 }
+                if length as u64 > *budget {
+                    *exhausted = true;
+                    return Err(io::Error::other("the file's read budget is spent"));
+                }
+                *budget -= length as u64;
                 file.seek(SeekFrom::Start(offset))?;
                 let mut out = vec![0; length];
                 file.read_exact(&mut out)?;
@@ -358,12 +398,23 @@ impl Source {
             }
         }
     }
+
+    fn exhausted(&self) -> bool {
+        matches!(
+            self,
+            Source::File {
+                exhausted: true,
+                ..
+            }
+        )
+    }
 }
 
 /// The records of the font file at `path`, of `size` bytes and modified at
-/// `mtime`, its coverage built in `builder`. O(f × (t log t + b + s + n))
-/// for f faces, t tables, b table bytes read, and the `cmap` walk's s
-/// segments and n code points.
+/// `mtime`, its coverage built in `builder`. O(f × t log t + B + s + n)
+/// for f faces of t tables, B bytes read or decoded, bounded by the read
+/// budget and [`MAX_DECODED_FACES`], and the `cmap` walks' s segments and
+/// n code points, bounded by B.
 pub(crate) fn read_file(
     path: &Path,
     size: u64,
@@ -374,22 +425,37 @@ pub(crate) fn read_file(
         return Err(FileError::TooLarge);
     }
     let file = File::open(path)?;
-    let mut source = Source::File { file, length: size };
+    let mut source = Source::File {
+        file,
+        length: size,
+        budget: 4 * size + (16 << 20),
+        exhausted: false,
+    };
     let header = source.read(0, 12)?.ok_or(FileError::NotFont)?.into_owned();
     let format = container::format(&header).map_err(|_| FileError::NotFont)?;
     let mut out = FileFaces::default();
+    // Records a face; `false` once the budget is spent, which ends the
+    // file's faces.
     let mut record = |source: &mut Source, offset: u64, index: u32, out: &mut FileFaces| {
         match face(source, offset, path, index, size, mtime, builder) {
             Ok(Some(face)) => out.faces.push(face),
             Ok(None) => out.failed += 1,
+            Err(_) if source.exhausted() => {
+                out.failed += 1;
+                return Ok(false);
+            }
             Err(error) => return Err(error),
         }
-        Ok(())
+        Ok(true)
     };
     match format {
-        Format::Sfnt => record(&mut source, 0, 0, &mut out)?,
+        Format::Sfnt => {
+            record(&mut source, 0, 0, &mut out)?;
+        }
         Format::Collection => {
-            let count = u32_at(&header, 8).unwrap_or(0).min(MAX_FACES);
+            let declared = u32_at(&header, 8).unwrap_or(0);
+            let count = declared.min(MAX_FACES);
+            out.failed += (declared - count) as usize;
             let offsets = source.read(12, 4 * count as usize)?.map(Cow::into_owned);
             let Some(offsets) = offsets else {
                 return Ok(FileFaces {
@@ -399,7 +465,10 @@ pub(crate) fn read_file(
             };
             for index in 0..count {
                 let offset = u32_at(&offsets, 4 * index as usize).expect("read with the count");
-                record(&mut source, u64::from(offset), index, &mut out)?;
+                if !record(&mut source, u64::from(offset), index, &mut out)? {
+                    out.failed += (count - index - 1) as usize;
+                    break;
+                }
             }
         }
         Format::Woff | Format::Woff2 => {
@@ -407,8 +476,10 @@ pub(crate) fn read_file(
                 .read(0, size as usize)?
                 .ok_or(FileError::NotFont)?
                 .into_owned();
-            let count = container::faces(&data).unwrap_or(0).min(MAX_FACES);
-            if count == 0 {
+            let declared = container::faces(&data).unwrap_or(0);
+            let count = declared.min(MAX_DECODED_FACES);
+            out.failed += (declared - count) as usize;
+            if declared == 0 {
                 out.failed += 1;
             }
             for index in 0..count {
@@ -439,6 +510,7 @@ impl Tables<'_> {
         self.find(tag).is_some()
     }
 
+    /// Where table `tag` lies, by binary search. O(log t) for t tables.
     fn find(&self, tag: &[u8; 4]) -> Option<(u64, u32)> {
         self.records
             .binary_search_by_key(&Tag::new(tag), |record| record.0)
@@ -474,8 +546,9 @@ impl Tables<'_> {
 }
 
 /// The record of the face whose directory is at `offset`, `None` when it
-/// lacks a required table or its directory or `head` or `maxp` is
-/// malformed. O(t log t + b + s + n).
+/// lacks a required table, when its directory, `head`, `hhea`, `hmtx`,
+/// `maxp`, or `loca` is malformed, or when the source's budget runs out.
+/// O(t log t + b + s + n).
 fn face(
     source: &mut Source,
     offset: u64,
@@ -538,20 +611,34 @@ fn face(
     else {
         return Ok(None);
     };
+    // `glyf` outlines need a `loca` entry per glyph and one more.
+    let loca_entry = if head.long_loca { 4 } else { 2 };
+    let loca_short = tables
+        .find(b"loca")
+        .is_some_and(|(_, length)| u64::from(length) < loca_entry * (u64::from(glyph_count) + 1));
+    if tables.has(b"glyf") && loca_short {
+        return Ok(None);
+    }
     let name_table = tables.table(b"name")?;
     let names = |id: u16| {
         name_table
             .as_deref()
             .and_then(|table| name::name(table, id).ok().flatten())
+            .filter(|name| name.len() <= MAX_NAME_BYTES)
     };
     let mut family_names = Vec::new();
     for id in [name::TYPOGRAPHIC_FAMILY, name::WWS_FAMILY, name::FAMILY] {
+        // A record over twice the limit decodes to over the limit: UTF-16
+        // takes at most 2 bytes per UTF-8 byte, Mac OS Roman 1.
         let all = name_table
             .as_deref()
-            .and_then(|table| name::all(table, id).ok())
+            .and_then(|table| name::all(table, id, MAX_NAMES, 2 * MAX_NAME_BYTES).ok())
             .unwrap_or_default();
         for string in all {
-            if !family_names.contains(&string) {
+            if string.len() <= MAX_NAME_BYTES
+                && family_names.len() < MAX_NAMES
+                && !family_names.contains(&string)
+            {
                 family_names.push(string);
             }
         }
@@ -581,6 +668,7 @@ fn face(
     }
     scripts.sort_unstable();
     scripts.dedup();
+    scripts.truncate(MAX_SCRIPTS);
     let mut color = ColorFormats::default();
     if let Some(version) = tables.part(b"COLR", 0, 2)? {
         color.0 |= match u16_at(&version, 0).expect("2 bytes") {
@@ -601,6 +689,7 @@ fn face(
     let named_instances = fvar
         .instances
         .iter()
+        .take(MAX_INSTANCES)
         .map(|instance| {
             let at = |tag: &[u8; 4]| {
                 fvar.axes

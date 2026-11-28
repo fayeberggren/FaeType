@@ -5,26 +5,45 @@
 //! length and CRC-32, then the payload, the walked directories with their
 //! entries and the walked files with their face records. Any process of
 //! the user can write it, so it is untrusted input: every count is checked
-//! against the bytes left before anything is allocated, every value is
-//! validated as the scan that wrote it would have made it, and a file that
-//! fails any check is discarded and the index rebuilt. The file is read
-//! whole into memory; it is written to a temporary file in the same
-//! directory, unique to the process and the write, and renamed over the
-//! old one, so a reader or a second writer sees one whole file or the
-//! other.
+//! against the bytes left and against the limit the scan keeps to (faces
+//! per file, names, instances, scripts, pages, and the index's totals)
+//! before anything is allocated, every value is validated as the scan that
+//! wrote it would have made it, and a file that fails any check is
+//! discarded and the index rebuilt. So the decoded index takes memory
+//! linear in the file's size, plus a fixed part per face.
+//!
+//! The file is read whole into memory, not mapped: decoding copies every
+//! field, so a mapping would save nothing, and a mapping of a file other
+//! processes write could fault if one truncated it. It is written to a new
+//! temporary file in the same directory, unique to the process, the
+//! write, and the time, and renamed over the old one, so a reader or a
+//! second writer sees one whole file or the other.
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::record::{Axes, ColorFormats, Coverage, FaceRecord, Interval, NamedStyle};
-use super::scan::{Directory, Entry, FileEntry, Index, Kind};
+use super::record::{
+    Axes, ColorFormats, Coverage, FaceRecord, Interval, MAX_FACES, MAX_INSTANCES, MAX_NAME_BYTES,
+    MAX_NAMES, MAX_SCRIPTS, NamedStyle,
+};
+use super::scan::{Directory, Entry, FileEntry, Index, Kind, Totals};
 use crate::compress::crc32;
 use crate::tables::Tag;
+
+/// The most directory entries a cache file holds.
+pub const MAX_ENTRIES: usize = 1 << 18;
+
+/// Linux's `PATH_MAX`, with its NUL, and `NAME_MAX`.
+const MAX_PATH: usize = 4096;
+const MAX_NAME: usize = 255;
+
+/// The most items reserved ahead of reading them.
+const RESERVE: usize = 1024;
 
 /// The cache format, in the file name and the header; a change to what
 /// the file holds increments it.
@@ -56,29 +75,64 @@ pub(crate) fn load(dir: &Path) -> Result<Option<Index>, Corrupt> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Corrupt("unreadable")),
     };
-    if meta.len() > MAX_SIZE {
+    if !meta.is_file() {
+        return Err(Corrupt("not a file"));
+    }
+    // A file that grows after the check is read only past the limit.
+    let mut data = Vec::new();
+    fs::File::open(&path)
+        .and_then(|file| file.take(MAX_SIZE + 1).read_to_end(&mut data))
+        .map_err(|_| Corrupt("unreadable"))?;
+    if data.len() as u64 > MAX_SIZE {
         return Err(Corrupt("too large"));
     }
-    let data = fs::read(&path).map_err(|_| Corrupt("unreadable"))?;
     decode(&data).map(Some)
 }
 
-/// Writes `index` to the cache file of `dir`, creating the directory.
-/// O(n) for n bytes written.
+/// Writes `index` to the cache file of `dir`, creating the directory;
+/// an index past what [`load`] accepts is not written. O(n) for n bytes
+/// written.
 pub(crate) fn store(dir: &Path, index: &Index) -> io::Result<()> {
+    let entries: usize = index.directories.iter().map(|d| d.entries.len()).sum();
+    let data = encode(index);
+    if entries > MAX_ENTRIES || data.len() as u64 > MAX_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the index is past the cache file's limits",
+        ));
+    }
     fs::create_dir_all(dir)?;
     static WRITES: AtomicU64 = AtomicU64::new(0);
-    let temporary = dir.join(format!(
-        ".{}.{}.{}.tmp",
-        file_name(),
-        std::process::id(),
-        WRITES.fetch_add(1, Ordering::Relaxed)
-    ));
-    let data = encode(index);
-    let written = fs::File::create(&temporary).and_then(|mut file| {
-        file.write_all(&data)?;
-        file.sync_all()
-    });
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let mut file = None;
+    // A name another process took, such as one of the same number in
+    // another PID namespace, is passed over for the next.
+    for _ in 0..16 {
+        let temporary = dir.join(format!(
+            ".{}.{}.{}.{nanos}.tmp",
+            file_name(),
+            std::process::id(),
+            WRITES.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(opened) => {
+                file = Some((opened, temporary));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((mut file, temporary)) = file else {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    };
+    let written = file.write_all(&data).and_then(|()| file.sync_all());
     let renamed = written.and_then(|()| fs::rename(&temporary, dir.join(file_name())));
     if renamed.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -220,13 +274,14 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     };
     let mut index = Index::default();
     // A directory takes at least its path's length, a time, and a count.
-    let count = reader.count(4 + 8 + 4)?;
-    index.directories.reserve(count);
+    let count = reader.count(4 + 8 + 4, usize::MAX)?;
+    let mut entries_left = MAX_ENTRIES;
     for _ in 0..count {
         let path = reader.path()?;
         let mtime = reader.i64()?;
-        let entries = reader.count(1 + 4)?;
-        let mut list = Vec::with_capacity(entries);
+        let entries = reader.count(1 + 4, entries_left)?;
+        entries_left -= entries;
+        let mut list: Vec<Entry> = Vec::with_capacity(entries.min(RESERVE));
         for _ in 0..entries {
             let kind = match reader.u8()? {
                 0 => Kind::Directory,
@@ -234,8 +289,16 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
                 2 => Kind::Other,
                 _ => return Err(Corrupt("entry kind")),
             };
+            // As the walk lists them: no `.` names, which it skips, and
+            // in strictly ascending order.
             let name = OsString::from_vec(reader.bytes()?.to_vec());
-            if name.is_empty() || name.as_bytes().contains(&b'/') {
+            let bytes = name.as_bytes();
+            if bytes.is_empty()
+                || bytes.len() > MAX_NAME
+                || bytes[0] == b'.'
+                || bytes.contains(&b'/')
+                || list.last().is_some_and(|last| last.name >= name)
+            {
                 return Err(Corrupt("entry name"));
             }
             list.push(Entry { name, kind });
@@ -246,16 +309,23 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             entries: list,
         });
     }
-    let count = reader.count(4 + 8 + 8 + 4)?;
-    index.files.reserve(count);
+    let count = reader.count(4 + 8 + 8 + 4, usize::MAX)?;
+    let mut totals = Totals::default();
     for _ in 0..count {
         let path = reader.path()?;
         let size = reader.u64()?;
         let mtime = reader.i64()?;
-        let faces = reader.count(MIN_RECORD)?;
-        let mut list = Vec::with_capacity(faces);
+        let faces = reader.count(MIN_RECORD, MAX_FACES as usize)?;
+        let mut list: Vec<Arc<FaceRecord>> = Vec::with_capacity(faces);
         for _ in 0..faces {
-            list.push(Arc::new(read_record(&mut reader, &path, size, mtime)?));
+            let face = read_record(&mut reader, &path, size, mtime)?;
+            // As a file's faces come: in ascending order, within the
+            // collection limit, and within the index's limits.
+            let ascending = list.last().is_none_or(|last| last.index < face.index);
+            if !ascending || face.index >= MAX_FACES || !totals.fits(&face) {
+                return Err(Corrupt("face"));
+            }
+            list.push(Arc::new(face));
         }
         index.files.push(FileEntry {
             path,
@@ -271,8 +341,8 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
 }
 
 /// The fewest bytes a record takes: its index, six name flags, the family
-/// name count, four interval flags, axes, the instance count, color, flags,
-/// the script count, and the page count.
+/// name count, four interval flags, axes, the instance count, colour,
+/// flags, the script count, and the page count.
 const MIN_RECORD: usize = 4 + 6 + 4 + 4 + 1 + 4 + 1 + 1 + 4 + 4;
 
 /// A face record of the file at `path`. O(its bytes).
@@ -295,7 +365,7 @@ fn read_record(
         wws_family,
         wws_subfamily,
     ] = names;
-    let count = reader.count(4)?;
+    let count = reader.count(4, MAX_NAMES)?;
     let mut family_names = Vec::with_capacity(count);
     for _ in 0..count {
         family_names.push(reader.string()?);
@@ -321,7 +391,7 @@ fn read_record(
     if axes.0 & !(Axes::WGHT | Axes::WDTH | Axes::SLNT | Axes::ITAL) != 0 {
         return Err(Corrupt("axes"));
     }
-    let count = reader.count(1 + 16)?;
+    let count = reader.count(1 + 16, MAX_INSTANCES)?;
     let mut named_instances = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.optional_string()?;
@@ -346,7 +416,7 @@ fn read_record(
     if flags > 7 {
         return Err(Corrupt("flags"));
     }
-    let count = reader.count(4)?;
+    let count = reader.count(4, MAX_SCRIPTS)?;
     let mut scripts = Vec::with_capacity(count);
     for _ in 0..count {
         scripts.push(Tag(reader.take(4)?.try_into().expect("4 bytes")));
@@ -354,7 +424,8 @@ fn read_record(
     if scripts.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(Corrupt("scripts"));
     }
-    let count = reader.count(2 + 32)?;
+    // At most one per page of the code space.
+    let count = reader.count(2 + 32, 0x11_0000 / 256)?;
     let mut pages = Vec::with_capacity(count);
     for _ in 0..count {
         let page = reader.u16()?;
@@ -472,10 +543,14 @@ impl<'a> Reader<'a> {
         Ok(f32::from_bits(self.u32()?))
     }
 
-    /// A count of items of at least `size` bytes each, checked against the
-    /// bytes left, so no count allocates more than the file holds.
-    fn count(&mut self, size: usize) -> Result<usize, Corrupt> {
+    /// A count of items of at least `size` bytes each, at most `max` and
+    /// checked against the bytes left, so no count allocates more than the
+    /// file holds.
+    fn count(&mut self, size: usize, max: usize) -> Result<usize, Corrupt> {
         let count = self.u32()? as usize;
+        if count > max {
+            return Err(Corrupt("count"));
+        }
         if count.saturating_mul(size) > self.data.len() - self.at {
             return Err(TRUNCATED);
         }
@@ -487,8 +562,13 @@ impl<'a> Reader<'a> {
         self.take(length)
     }
 
+    /// A name string of at most [`MAX_NAME_BYTES`].
     fn string(&mut self) -> Result<String, Corrupt> {
-        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| Corrupt("string"))
+        let bytes = self.bytes()?;
+        if bytes.len() > MAX_NAME_BYTES {
+            return Err(Corrupt("string length"));
+        }
+        String::from_utf8(bytes.to_vec()).map_err(|_| Corrupt("string"))
     }
 
     fn optional_string(&mut self) -> Result<Option<String>, Corrupt> {
@@ -499,10 +579,10 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// An absolute path.
+    /// An absolute path within Linux's `PATH_MAX`.
     fn path(&mut self) -> Result<PathBuf, Corrupt> {
         let bytes = self.bytes()?;
-        if bytes.first() != Some(&b'/') || bytes.contains(&0) {
+        if bytes.first() != Some(&b'/') || bytes.len() >= MAX_PATH || bytes.contains(&0) {
             return Err(Corrupt("path"));
         }
         Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())))

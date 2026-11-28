@@ -114,6 +114,8 @@ struct Spec {
     /// coordinates).
     axes: Vec<(&'static [u8; 4], f32, f32, f32)>,
     instances: Vec<(u16, Vec<f32>)>,
+    /// More name records.
+    names: Vec<(u16, String)>,
 }
 
 impl Default for Spec {
@@ -132,6 +134,7 @@ impl Default for Spec {
             colr: false,
             axes: Vec::new(),
             instances: Vec::new(),
+            names: Vec::new(),
         }
     }
 }
@@ -217,6 +220,9 @@ fn font(spec: &Spec) -> Vec<u8> {
         .map(|i| format!("Instance {i}"))
         .collect();
     for ((id, _), name) in spec.instances.iter().zip(&instance_names) {
+        names.push((*id, name));
+    }
+    for (id, name) in &spec.names {
         names.push((*id, name));
     }
     names.sort_by_key(|&(id, _)| id);
@@ -803,11 +809,16 @@ fn rescans_read_only_added_and_changed_files() {
         &gamma_face,
         &again.face(again.family("Gamma")[0]).unwrap()
     ));
-    // A file added in the tick of its directory's listing is still found.
+    // A file added in the tick of its directory's listing, which leaves
+    // the directory's time as it was, is still found: the listing was
+    // within the racy window, so the next walk lists the directory again.
     let dir = root.path().join("fonts/new");
     fs::create_dir(&dir).unwrap();
+    let tick = fs::metadata(&dir).unwrap().modified().unwrap();
     let listed = again.rescan();
     root.write("fonts/new/d.ttf", font(&spec("Delta", "d")));
+    fs::File::open(&dir).unwrap().set_modified(tick).unwrap();
+    assert_eq!(fs::metadata(&dir).unwrap().modified().unwrap(), tick);
     let found = listed.rescan();
     assert_eq!(found.family("Delta").len(), 1);
 }
@@ -872,25 +883,114 @@ fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
     assert!(cache::decode(&fs::read(&path).unwrap()).is_ok());
 }
 
+/// The writer process of `concurrent_cache_writers_leave_one_whole_file`:
+/// with `FAETYPE_TEST_WRITER` naming a test root, it scans the root and
+/// writes the cache file 50 times; without, it does nothing.
+#[test]
+fn cache_writer_process() {
+    let Some(root) = std::env::var_os("FAETYPE_TEST_WRITER") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let collection = FontCollection::scan(options(&root));
+    for _ in 0..50 {
+        cache::store(&root.join("cache"), &collection.index).unwrap();
+    }
+}
+
 #[test]
 fn concurrent_cache_writers_leave_one_whole_file() {
     let root = TempDir::new("writers");
     collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "abc")))]);
     let index = FontCollection::scan(options(root.path())).index.clone();
     let dir = root.path().join("cache");
+    let path = dir.join(cache::file_name());
+    // Four processes and four threads write at once; every read meanwhile
+    // finds one whole file.
+    let mut children: Vec<std::process::Child> = (0..4)
+        .map(|_| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "discovery::tests::cache_writer_process"])
+                .args(["--test-threads=1", "--quiet"])
+                .env("FAETYPE_TEST_WRITER", root.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
     std::thread::scope(|scope| {
-        for _ in 0..8 {
+        for _ in 0..4 {
             scope.spawn(|| {
                 for _ in 0..20 {
                     cache::store(&dir, &index).unwrap();
-                    let data = fs::read(dir.join(cache::file_name())).unwrap();
-                    assert_eq!(cache::decode(&data).unwrap(), index);
+                    assert_eq!(cache::decode(&fs::read(&path).unwrap()).unwrap(), index);
                 }
             });
         }
     });
-    let leftovers = fs::read_dir(&dir).unwrap().count();
-    assert_eq!(leftovers, 1);
+    while children
+        .iter_mut()
+        .any(|child| child.try_wait().unwrap().is_none())
+    {
+        assert_eq!(cache::decode(&fs::read(&path).unwrap()).unwrap(), index);
+    }
+    // Each child ran the writer test, not none.
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+    assert_eq!(cache::decode(&fs::read(&path).unwrap()).unwrap(), index);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
+fn rejects_cache_files_past_the_scan_s_limits() {
+    let root = TempDir::new("hostile");
+    collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "abc")))]);
+    let index = FontCollection::scan(options(root.path())).index.clone();
+    assert!(cache::decode(&cache::encode(&index)).is_ok());
+    // Each change keeps a valid checksum, as a hostile writer would.
+    let rejected = |change: &dyn Fn(&mut scan::Index)| {
+        let mut bad = index.clone();
+        change(&mut bad);
+        cache::decode(&cache::encode(&bad)).is_err()
+    };
+    let entry = |name: &str| scan::Entry {
+        name: name.into(),
+        kind: scan::Kind::Directory,
+    };
+    // Entry names the walk never lists, and entries out of order.
+    assert!(rejected(&|i| i.directories[0].entries.push(entry(".."))));
+    assert!(rejected(&|i| i.directories[0].entries.push(entry("0"))));
+    assert!(rejected(&|i| i.directories[0]
+        .entries
+        .push(entry(&"z".repeat(256)))));
+    assert!(rejected(&|i| {
+        i.directories[0].entries = (0..(1 << 18) + 1)
+            .map(|n| entry(&format!("{n:08}")))
+            .collect()
+    }));
+    // A path past `PATH_MAX`.
+    assert!(rejected(&|i| {
+        i.files[0].path = PathBuf::from(format!("/{}", "x".repeat(5000)))
+    }));
+    // Too many faces, and faces out of order.
+    let face = index.files[0].faces[0].clone();
+    assert!(rejected(&|i| i.files[0].faces = vec![face.clone(); 1025]));
+    assert!(rejected(&|i| {
+        let mut later = (*face).clone();
+        later.index = 5;
+        i.files[0].faces.insert(0, Arc::new(later));
+    }));
+    // Too many names, and a name past the limit.
+    assert!(rejected(&|i| {
+        Arc::make_mut(&mut i.files[0].faces[0]).family_names = vec!["n".into(); 17]
+    }));
+    assert!(rejected(&|i| {
+        Arc::make_mut(&mut i.files[0].faces[0]).family = Some("x".repeat(300))
+    }));
 }
 
 #[test]
@@ -1433,11 +1533,11 @@ fn falls_back_across_mixed_scripts_with_harfbuzz_fonts() {
         pick("H", Script::Latin, "en", false).as_deref(),
         Some("Open Sans")
     );
-    // Both Arabic faces list `arab`; the first in collection order wins.
-    let arabic = pick("س", Script::Arabic, "ur", false).unwrap();
-    assert!(
-        ["Noto Nastaliq Urdu", "Estedad"].contains(&arabic.as_str()),
-        "{arabic}"
+    // Both Arabic faces list `arab`; the first in collection order, by
+    // file name, wins.
+    assert_eq!(
+        pick("س", Script::Arabic, "ur", false).as_deref(),
+        Some("Estedad")
     );
     assert_eq!(
         pick("日", Script::Han, "ja", false).as_deref(),
@@ -1631,4 +1731,138 @@ fn mutated_fonts_and_configurations_never_panic() {
         rules::substitute(&config.pattern_rules, &mut pattern, None);
         rules::substitute(&config.font_rules, &mut pattern.clone(), Some(&pattern));
     }
+}
+
+#[test]
+fn walks_through_links_once_and_ends_on_cycles() {
+    let root = TempDir::new("links");
+    let collection = collection_of(
+        &root,
+        "",
+        &[
+            ("a.ttf", font(&spec("Alpha", "a"))),
+            ("sub/b.ttf", font(&spec("Beta", "b"))),
+        ],
+    );
+    let fonts = root.path().join("fonts");
+    std::os::unix::fs::symlink(".", fonts.join("loop")).unwrap();
+    std::os::unix::fs::symlink("..", fonts.join("sub/up")).unwrap();
+    let rescanned = collection.rescan();
+    assert_eq!(rescanned.faces().len(), 2);
+    assert_eq!(rescanned.report().walk.directories, 2);
+}
+
+#[test]
+fn records_woff_faces_as_their_sfnt() {
+    let data = font(&spec("Wrapped", "abc"));
+    let directory = crate::tables::Directory::parse(&data, 0).unwrap();
+    let records = directory.records();
+    let mut woff = Bytes::default();
+    woff.tag(b"wOFF")
+        .u32(0x0001_0000)
+        .u32(0)
+        .u16(records.len() as u16)
+        .u16(0)
+        .u32(0);
+    woff.u16(1).u16(0).u32(0).u32(0).u32(0).u32(0).u32(0);
+    let mut offset = 44 + 20 * records.len();
+    for record in records {
+        woff.tag(&record.tag.0)
+            .u32(offset as u32)
+            .u32(record.length)
+            .u32(record.length)
+            .u32(0);
+        offset += record.length as usize;
+    }
+    for record in records {
+        woff.bytes(&data[record.offset as usize..(record.offset + record.length) as usize]);
+    }
+    let root = TempDir::new("woff");
+    let collection = collection_of(&root, "", &[("a.woff", woff.0), ("a.ttf", data)]);
+    let faces = collection.faces();
+    let at = faces
+        .iter()
+        .position(|f| f.path.ends_with("a.woff"))
+        .unwrap();
+    let (woff, sfnt) = (&faces[at], &faces[1 - at]);
+    assert_eq!(woff.family.as_deref(), Some("Wrapped"));
+    assert_eq!(woff.coverage, sfnt.coverage);
+    assert_eq!(
+        collection.face(FaceId(at as u32)).unwrap().glyph('c'),
+        Some(3)
+    );
+}
+
+#[test]
+fn bounds_names_and_rejects_short_loca() {
+    let root = TempDir::new("names");
+    let many = Spec {
+        names: (0..40).map(|n| (1, format!("Family {n}"))).collect(),
+        ..spec("Many", "a")
+    };
+    let long = Spec {
+        subfamily: "Regular",
+        names: vec![(16, "x".repeat(300))],
+        ..spec("Long", "a")
+    };
+    let collection = collection_of(
+        &root,
+        "",
+        &[("many.ttf", font(&many)), ("long.ttf", font(&long))],
+    );
+    let faces = collection.faces();
+    let long = faces
+        .iter()
+        .find(|f| f.family.as_deref() == Some("Long"))
+        .unwrap();
+    assert_eq!(long.typographic_family, None);
+    assert_eq!(long.family_names, ["Long"]);
+    let many = faces.iter().find(|f| f.family_names.len() > 1).unwrap();
+    assert_eq!(many.family_names.len(), record::MAX_NAMES);
+    // A `glyf` face whose `loca` is shorter than its glyphs is not
+    // recorded.
+    let base = font(&spec("Loca", "ab"));
+    let directory = crate::tables::Directory::parse(&base, 0).unwrap();
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = directory
+        .records()
+        .iter()
+        .map(|r| {
+            (
+                &r.tag.0,
+                base[r.offset as usize..(r.offset + r.length) as usize].to_vec(),
+            )
+        })
+        .collect();
+    tables.push((b"glyf", vec![0; 4]));
+    tables.push((b"loca", vec![0; 2]));
+    tables.sort_by_key(|(tag, _)| **tag);
+    let data = sfnt(0x0001_0000, &tables);
+    let mut builder = record::Builder::default();
+    let path = root.write("loca.ttf", &data);
+    let read = record::read_file(&path, data.len() as u64, 0, &mut builder).unwrap();
+    assert_eq!((read.faces.len(), read.failed), (0, 1));
+}
+
+#[test]
+fn reads_only_regular_configuration_files() {
+    let root = TempDir::new("fifo");
+    let fifo = root.path().join("etc/fifo.conf");
+    fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !made {
+        eprintln!("not run: no mkfifo");
+        return;
+    }
+    root.write("etc/fonts.conf", conf("<include>fifo.conf</include>"));
+    let config = Config::load(
+        &root.path().join("etc/fonts.conf"),
+        &environment(root.path()),
+    );
+    assert_eq!(
+        (config.diagnostics.files, config.diagnostics.malformed),
+        (1, 1)
+    );
 }

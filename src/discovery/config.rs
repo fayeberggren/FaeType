@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use super::Environment;
@@ -92,6 +93,7 @@ impl Config {
             environment,
             config_dir: root.parent().map(Path::to_owned).unwrap_or_default(),
             read: HashSet::new(),
+            directories: HashSet::new(),
             config: Config::default(),
         };
         if fs::metadata(&root).is_ok() {
@@ -109,6 +111,7 @@ impl Config {
             environment,
             config_dir: file.parent().map(Path::to_owned).unwrap_or_default(),
             read: HashSet::new(),
+            directories: HashSet::new(),
             config: Config::default(),
         };
         loader.document(text, file, MAX_DEPTH);
@@ -239,6 +242,8 @@ struct Loader<'a> {
     config_dir: PathBuf,
     /// The canonical paths of the files and directories read.
     read: HashSet<PathBuf>,
+    /// The `<dir>` directories so far.
+    directories: HashSet<PathBuf>,
     config: Config,
 }
 
@@ -272,11 +277,16 @@ impl Loader<'_> {
             }
             return;
         }
+        // Only a regular file, so a FIFO or device cannot block or feed
+        // the read without end, and never past the limit.
+        let mut bytes = Vec::new();
         let text = fs::metadata(path)
             .ok()
-            .filter(|meta| meta.len() <= MAX_FILE)
-            .and_then(|_| fs::read(path).ok())
-            .and_then(|bytes| String::from_utf8(bytes).ok());
+            .filter(|meta| meta.is_file())
+            .and_then(|_| fs::File::open(path).ok())
+            .and_then(|file| file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok())
+            .filter(|&length| length as u64 <= MAX_FILE)
+            .and_then(|_| String::from_utf8(bytes).ok());
         match text {
             Some(text) => self.document(&text, path, depth),
             None => self.config.diagnostics.malformed += 1,
@@ -315,7 +325,8 @@ impl Loader<'_> {
     }
 
     /// `<dir>`: one directory, or for `prefix="xdg"` one under each data
-    /// directory, `$XDG_DATA_HOME` first. O(length × data directories).
+    /// directory, `$XDG_DATA_HOME` first, each added once. O(length × data
+    /// directories).
     fn dir(&mut self, element: &Element, file: &Path) {
         let content = text(element);
         let content = content.trim();
@@ -341,7 +352,7 @@ impl Loader<'_> {
             let text = base.to_string_lossy();
             if let Some(path) = expand_home(&text, environment.home.as_deref()) {
                 let path = absolute(&path);
-                if !self.config.directories.contains(&path) {
+                if self.directories.insert(path.clone()) {
                     self.config.directories.push(path);
                 }
             }
