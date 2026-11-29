@@ -217,6 +217,9 @@ impl Executor {
         self.live -= held;
         outcome?;
         let image = results[count - 1].take().expect("the last result");
+        // The converted copy, while the result is alive.
+        self.charge(frame.bytes())?;
+        self.live -= frame.bytes();
         let space = self.space;
         Ok(image
             .pixels
@@ -274,8 +277,9 @@ impl Executor {
         frame: Frame,
     ) -> Result<Image, Error> {
         let space = primitive.space;
-        // Inputs and their conversions are charged while they are alive.
-        self.charge(2 * frame.bytes())?;
+        // Inputs, their conversions, and a drop shadow's shadow are
+        // charged while they are alive.
+        self.charge(3 * frame.bytes())?;
         let result = (|| {
             Ok(match &primitive.kind {
                 Kind::Blur { input, sigma } => {
@@ -395,7 +399,7 @@ impl Executor {
                 },
             })
         })();
-        self.live -= 2 * frame.bytes();
+        self.live -= 3 * frame.bytes();
         let mut image = result?;
         for p in &mut image.pixels {
             let a = fraction(p[3]);
@@ -544,7 +548,8 @@ pub fn box_radii(sigma: f32) -> [usize; 5] {
     }
     let n = 5.0f32;
     let ideal = (12.0 * sigma * sigma / n).sqrt() + 1.0;
-    let mut lower = ideal.floor() as i64;
+    // Widths past 2³⁰ blur a region of at most 4096 pixels alike.
+    let mut lower = (ideal.floor() as i64).min(1 << 30);
     if lower % 2 == 0 {
         lower -= 1;
     }

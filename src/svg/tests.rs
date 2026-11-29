@@ -599,3 +599,12 @@ fn opentype_documents_ignore_switch_and_links_and_read_palettes() {
     let other = document.render_element("glyph2", 20.0, Vec::new(), [0.0; 4], &identity);
     assert_eq!(other, Ok(None));
 }
+
+#[test]
+fn blurs_by_huge_deviations_without_overflow() {
+    let svg = doc(
+        r#"<filter id="h"><feGaussianBlur stdDeviation="1e39"/></filter>
+           <rect width="5" height="5" filter="url(#h)"/>"#,
+    );
+    draw(&svg, 20, 20);
+}
