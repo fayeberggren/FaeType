@@ -551,6 +551,65 @@ struct Executor {
 /// Runs `ops` into a picture of the device pixels `area`, compositing in
 /// `space`. O(ops × covered pixels).
 pub fn execute(ops: &[Op], area: Raster, space: Space) -> Result<Picture, Error> {
+    execute_spent(ops, area, space, 0).map(|(picture, _)| picture)
+}
+
+/// [`execute`] for a picture whose drawing has already taken `spent` of
+/// its [`MAX_WORK`] pixel operations, as an SVG's pattern tiles do,
+/// returning the operations taken in all. O(ops × covered pixels).
+pub fn execute_spent(
+    ops: &[Op],
+    area: Raster,
+    space: Space,
+    spent: u64,
+) -> Result<(Picture, u64), Error> {
+    let (root, work) = run(ops, area, space, spent)?;
+    let picture = Picture {
+        width: area.width,
+        height: area.height,
+        pixels: encode(&root.pixels, space),
+    };
+    Ok((picture, work))
+}
+
+/// [`execute_spent`] into an [`Image`], straight sRGB-encoded RGBA8, for
+/// drawing again as a paint, as an SVG pattern's tile is. O(ops × covered
+/// pixels).
+pub fn execute_image(
+    ops: &[Op],
+    area: Raster,
+    space: Space,
+    spent: u64,
+) -> Result<(Image, u64), Error> {
+    let (root, work) = run(ops, area, space, spent)?;
+    let mut pixels = Vec::with_capacity(root.pixels.len() * 4);
+    for &[r, g, b, a] in &root.pixels {
+        let a = fraction(a);
+        let color = [r, g, b].map(|c| {
+            if a <= 0.0 {
+                return 0;
+            }
+            let c = f64::from(fraction(c / a));
+            let c = match space {
+                Space::Linear => crate::image::color::srgb_encode(c),
+                Space::Srgb => c,
+            };
+            (c * 255.0).round() as u8
+        });
+        pixels.extend(color);
+        pixels.push((a * 255.0).round() as u8);
+    }
+    let image = Image::new(area.width, area.height, pixels).ok_or(Error::Size)?;
+    Ok((image, work))
+}
+
+/// Runs `ops` into the root layer over `area`, `spent` pixel operations
+/// already taken, returning it and the operations taken in all. O(ops ×
+/// covered pixels).
+fn run(ops: &[Op], area: Raster, space: Space, spent: u64) -> Result<(Layer, u64), Error> {
+    if spent > MAX_WORK {
+        return Err(Error::Work);
+    }
     if area.width > MAX_SIDE || area.height > MAX_SIDE {
         return Err(Error::Size);
     }
@@ -564,7 +623,7 @@ pub fn execute(ops: &[Op], area: Raster, space: Space) -> Result<Picture, Error>
         space,
         layers: vec![Layer::new(extent, Role::Root)],
         live: image_bytes(ops),
-        work: 0,
+        work: spent,
         raster: Rasterizer::default(),
     };
     if executor.live > MEMORY {
@@ -595,11 +654,7 @@ pub fn execute(ops: &[Op], area: Raster, space: Space) -> Result<Picture, Error>
         return Err(Error::Unbalanced);
     }
     let root = executor.layers.pop().expect("the root layer");
-    Ok(Picture {
-        width: area.width,
-        height: area.height,
-        pixels: encode(&root.pixels, space),
-    })
+    Ok((root, executor.work))
 }
 
 /// The bytes of the distinct images `ops` draw. O(n log n) for n image

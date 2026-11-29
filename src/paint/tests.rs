@@ -1072,3 +1072,15 @@ fn images_repeat_and_reflect_past_their_edges() {
     assert_eq!(row(Extend::Reflect), [0, 1, 2, 2, 1, 0, 0, 1, 2]);
     assert_eq!(row(Extend::Pad), [0, 1, 2, 2, 2, 2, 2, 2, 2]);
 }
+
+#[test]
+fn pictures_draw_into_straight_images_within_a_shared_budget() {
+    let ops = [fill(Paint::Solid([1.0, 0.5, 0.0, 0.5]))];
+    let (image, work) = execute_image(&ops, area(2, 1), Space::Srgb, 10).unwrap();
+    assert_eq!((image.width(), image.height()), (2, 1));
+    assert_eq!(image.pixels, [255, 128, 0, 128, 255, 128, 0, 128]);
+    assert_eq!(work, 12);
+    // Work already spent counts against the picture's limit.
+    let spent = execute_spent(&ops, area(2, 1), Space::Srgb, MAX_WORK - 1);
+    assert_eq!(spent.map(|(_, work)| work), Err(Error::Work));
+}
