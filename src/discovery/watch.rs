@@ -35,8 +35,8 @@ use std::path::{Path, PathBuf};
 use super::FontCollection;
 
 unsafe extern "C" {
-    fn inotify_init1(flags: c_int) -> c_int;
-    fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int;
+    pub(crate) fn inotify_init1(flags: c_int) -> c_int;
+    pub(crate) fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int;
     fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int;
 }
 
@@ -50,7 +50,7 @@ unsafe extern "C" {
     target_arch = "riscv64",
     target_arch = "loongarch64",
 ))]
-const FLAGS: Option<c_int> = Some(0o4000 | 0o2_000_000);
+pub(crate) const FLAGS: Option<c_int> = Some(0o4000 | 0o2_000_000);
 #[cfg(not(any(
     target_arch = "x86_64",
     target_arch = "x86",
@@ -59,7 +59,7 @@ const FLAGS: Option<c_int> = Some(0o4000 | 0o2_000_000);
     target_arch = "riscv64",
     target_arch = "loongarch64",
 )))]
-const FLAGS: Option<c_int> = None;
+pub(crate) const FLAGS: Option<c_int> = None;
 
 /// The inotify event bits discovery reads (`<sys/inotify.h>`).
 const IN_CLOSE_WRITE: u32 = 0x8;

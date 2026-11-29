@@ -11,7 +11,8 @@
 //! to the kind's budget; past it, the least recently used page that the
 //! frame being built has not used is cleared whole, its entries dropped.
 //! Callers hold keys, not slots, so a dropped entry is filled again when
-//! next drawn, never drawn stale.
+//! next drawn, never drawn stale. On Linux, a glyph's entry can be filled
+//! from the shared cache (`crate::shared`), which takes the same key.
 
 use std::collections::HashMap;
 

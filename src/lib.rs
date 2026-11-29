@@ -20,6 +20,8 @@ pub mod paint;
 pub mod raster;
 mod shader;
 pub mod shape;
+#[cfg(target_os = "linux")]
+pub mod shared;
 pub mod simd;
 pub mod strips;
 pub mod stroke;

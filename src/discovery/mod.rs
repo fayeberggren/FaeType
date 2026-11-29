@@ -19,14 +19,14 @@
 
 mod cache;
 mod config;
-mod map;
+pub(crate) mod map;
 mod matching;
 mod record;
 mod rules;
 mod scan;
 #[cfg(test)]
 mod tests;
-mod watch;
+pub(crate) mod watch;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
