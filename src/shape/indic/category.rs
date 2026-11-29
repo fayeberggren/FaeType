@@ -50,7 +50,7 @@ pub enum Category {
 }
 
 impl Category {
-    const ALL: [Category; 19] = [
+    pub(super) const ALL: [Category; 19] = [
         Category::X,
         Category::C,
         Category::V,
