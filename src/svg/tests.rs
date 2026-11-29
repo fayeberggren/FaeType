@@ -569,6 +569,33 @@ fn rejects_documents_over_the_limits() {
 }
 
 #[test]
+fn charges_the_geometry_it_builds_to_the_pictures_work() {
+    let work = |body: &str| {
+        let document = SvgDocument::parse(doc(body).as_bytes(), &Limits::DEFAULT).unwrap();
+        let context = style::Context {
+            palette: Vec::new(),
+            foreground: [0.0, 0.0, 0.0, 1.0],
+            opentype: false,
+        };
+        let root = render::Root::Document;
+        render::compile(&document, &context, root, &crate::paint::IDENTITY, 400.0)
+            .unwrap()
+            .work
+    };
+    // A stroke of zero-length butt dashes draws nothing, but each instance
+    // charges its 2 commands, 2 dash lengths, 2 vertices, and 200,004 dash
+    // steps, 4 units each.
+    let dotted = work(
+        r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"
+              stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##,
+    );
+    assert_eq!(dotted, 3 * 200_010 * 4);
+    // A fill charges the points it samples and its overlap test's work.
+    let filled = work(r#"<path d="M0 0H10V10H0Z M2 2H8V8H2Z"/>"#);
+    assert!((10..1000).contains(&filled), "{filled}");
+}
+
+#[test]
 fn rejects_references_nested_too_deeply() {
     let mut body = String::from(r#"<defs><rect id="u0" width="1" height="1"/>"#);
     for level in 1..=40 {

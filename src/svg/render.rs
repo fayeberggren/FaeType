@@ -41,6 +41,11 @@ use crate::paint::{
 use crate::raster::{FillRule, UNIT};
 use crate::stroke::{self, StrokeStyle};
 
+/// What a unit of a stroke's work ([`stroke::stroke`]) counts against
+/// [`paint::MAX_WORK`]: a dash step that draws nothing retires about 400
+/// instructions, a pixel operation of a fill about 100.
+const STROKE_UNIT: u64 = 4;
+
 /// What a compilation starts from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Root {
@@ -118,8 +123,9 @@ pub(super) struct Compiler<'a> {
     pub images: HashMap<usize, Option<Arc<Image>>>,
     pub image_bytes: u64,
     /// The work against [`paint::MAX_WORK`] spent so far: the points
-    /// flattening samples, the overlap tests' work, and the pixel
-    /// operations of pattern tiles and filtered images drawn beforehand.
+    /// flattening samples, the overlap tests' work, the strokes' at
+    /// [`STROKE_UNIT`] a unit, and the pixel operations of pattern tiles
+    /// and filtered images drawn beforehand.
     pub work: u64,
     /// The device area filters regions are measured against.
     pub viewport_area: f64,
@@ -828,7 +834,8 @@ impl<'a> Compiler<'a> {
         )))
     }
 
-    /// The stroke of `commands`, in user space, under `m`. O(as for
+    /// The stroke of `commands`, in user space, under `m`, its work
+    /// charged at [`STROKE_UNIT`] a unit ([`Compiler::spend`]). O(as for
     /// [`stroke::stroke`]).
     fn stroke_shape(
         &mut self,
@@ -837,7 +844,8 @@ impl<'a> Compiler<'a> {
         m: &Affine,
     ) -> Result<Option<(Shape, [f64; 4])>, Error> {
         let t = m.map(|v| v as f32);
-        let outline = stroke::stroke(commands, style, &t, flatten::TOLERANCE);
+        let (outline, work) = stroke::stroke(commands, style, &t, flatten::TOLERANCE);
+        self.spend(work.saturating_mul(STROKE_UNIT))?;
         let mut polygons = Polygons::default();
         let limit = f64::from(1 << 22);
         let unit = |v: f32| (f64::from(v).clamp(-limit, limit) * f64::from(UNIT)).round() as i32;

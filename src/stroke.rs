@@ -153,26 +153,46 @@ fn map(t: &Transform, p: [f32; 2]) -> V {
 /// It is empty for a width that is not positive and finite, a tolerance
 /// that is not positive and finite, non-finite coordinates, a transform
 /// that is not finite or not invertible, or a stroke past [`MAX_VERTICES`],
-/// [`MAX_DASH_STEPS`], or [`MAX_POINTS`].
-/// O(c + s + d + j) for c commands, s flattened segments, d dash steps,
-/// and j join and cap segments.
+/// [`MAX_DASH_STEPS`], or [`MAX_POINTS`]. With it comes the work the
+/// stroke took, which each call bounds but a caller stroking untrusted
+/// paths many times sums: a unit a command and a dash length, a vertex
+/// flattened ([`MAX_VERTICES`] for a path past it), a dash step the
+/// pattern may take, counted before dashing and only within
+/// [`MAX_DASH_STEPS`], and an outline point ([`MAX_POINTS`] for an outline
+/// past it). O(c + s + d + j) for c commands and dash lengths, s flattened
+/// segments, d dash steps, and j join and cap segments.
 pub fn stroke(
     path: &[Command],
     style: &StrokeStyle,
     transform: &Transform,
     tolerance: f64,
-) -> Path {
-    let contours = outline(path, style, transform, tolerance).unwrap_or_default();
-    Path::new(&contours, true)
+) -> (Path, u64) {
+    let mut work = (path.len() + style.dashes.len()) as u64;
+    let contours = counted_outline(path, style, transform, tolerance, &mut work);
+    (Path::new(&contours.unwrap_or_default(), true), work)
 }
 
 /// The contours of the outline [`stroke`] makes, `None` where it is
 /// empty. O(c + s + d + j).
+#[cfg(test)]
 fn outline(
     path: &[Command],
     style: &StrokeStyle,
     transform: &Transform,
     tolerance: f64,
+) -> Option<Vec<Vec<[f32; 2]>>> {
+    counted_outline(path, style, transform, tolerance, &mut 0)
+}
+
+/// The contours of the outline [`stroke`] makes, `None` where it is
+/// empty, its work but the commands' and the dash lengths' added to
+/// `work`. O(c + s + d + j).
+fn counted_outline(
+    path: &[Command],
+    style: &StrokeStyle,
+    transform: &Transform,
+    tolerance: f64,
+    work: &mut u64,
 ) -> Option<Vec<Vec<[f32; 2]>>> {
     let width = f64::from(style.width);
     if !(width > 0.0 && width.is_finite() && tolerance > 0.0 && tolerance.is_finite()) {
@@ -194,7 +214,14 @@ fn outline(
     let half = width * 0.5;
     let extent = path_extent(path, &before)?;
     let tolerance = tolerance.max((extent + half) * PRECISION);
-    let subpaths = flatten(path, &before, tolerance)?;
+    let Some(subpaths) = flatten(path, &before, tolerance) else {
+        *work += MAX_VERTICES as u64;
+        return None;
+    };
+    *work += subpaths
+        .iter()
+        .map(|s| s.vertices.len() as u64)
+        .sum::<u64>();
     let pattern = pattern(style);
     if let Some(pattern) = &pattern {
         // NaN, from a length that is not finite, fails it too.
@@ -202,6 +229,7 @@ fn outline(
         if steps.is_nan() || steps > MAX_DASH_STEPS as f64 {
             return None;
         }
+        *work += steps as u64;
     }
     let limit = f64::from(style.miter_limit);
     let mut outliner = Outliner {
@@ -220,27 +248,20 @@ fn outline(
     // segments are a reversal's at the finer tolerance.
     let arc = outliner.arc_segments(PI, outliner.smooth);
     outliner.step = 3 * (arc + 3) + 2;
-    match pattern {
-        Some(pattern) => {
-            for subpath in &subpaths {
-                dash(subpath, &pattern, &mut outliner);
-                if outliner.overflow {
-                    return None;
-                }
-            }
+    for subpath in &subpaths {
+        match &pattern {
+            Some(pattern) => dash(subpath, pattern, &mut outliner),
+            None => outliner.subpath(subpath),
         }
-        None => {
-            for subpath in &subpaths {
-                outliner.subpath(subpath);
-                if outliner.overflow {
-                    return None;
-                }
-            }
+        if outliner.overflow {
+            break;
         }
     }
     if outliner.overflow {
+        *work += MAX_POINTS as u64;
         return None;
     }
+    *work += outliner.points as u64;
     finish(&outliner.contours, &after)
 }
 
@@ -1750,7 +1771,7 @@ mod tests {
                 width,
                 ..StrokeStyle::default()
             };
-            let path = stroke(&polyline(&[a, b]), &stroked, &IDENTITY, 0.25);
+            let (path, _) = stroke(&polyline(&[a, b]), &stroked, &IDENTITY, 0.25);
             assert!(path.overlap());
             let raster = path.raster(1.0);
             let mut lines = Vec::new();
@@ -2130,7 +2151,7 @@ mod tests {
                 ..butt.clone()
             };
             assert_eq!(outline(&line, &style, &IDENTITY, 0.25), None, "{width}");
-            let path = stroke(&line, &style, &IDENTITY, 0.25);
+            let (path, _) = stroke(&line, &style, &IDENTITY, 0.25);
             assert_eq!(path.raster(1.0).width, 0);
             assert!(path.overlap());
         }
@@ -2277,6 +2298,23 @@ mod tests {
         };
         assert_eq!(outline(&hostile, &dotted, &IDENTITY, 0.01), None);
         assert_eq!(outline(&hostile[..2], &dotted, &IDENTITY, 0.01), None);
+        // The work counts what draws nothing too: a line 1000 long dotted
+        // by zero-length butt dashes every unit, its 2 commands, 2 dash
+        // lengths, 2 vertices, and (1000 + 2) × 2 dash steps.
+        let gaps = StrokeStyle {
+            dashes: vec![0.0, 1.0],
+            ..style(Cap::Butt, Join::Miter)
+        };
+        let line = polyline(&[[0.0, 0.0], [1000.0, 0.0]]);
+        let (path, work) = stroke(&line, &gaps, &IDENTITY, 0.25);
+        assert_eq!(path.raster(1.0).width, 0);
+        assert_eq!(work, 2 + 2 + 2 + 2004);
+        // Undashed, its 4 outline points instead; past the points' limit,
+        // the limit, after the (10,000 / 0.5 + 2) × 2 steps of the dots.
+        let butt = style(Cap::Butt, Join::Miter);
+        assert_eq!(stroke(&line, &butt, &IDENTITY, 0.25).1, 2 + 2 + 4);
+        let (_, work) = stroke(&long, &dots, &IDENTITY, 0.25);
+        assert_eq!(work, 2 + 2 + 2 + 40_004 + MAX_POINTS as u64);
 
         // Real strokes sit far below the limit: a 24 px icon's circle, and
         // an SVG stroke of 10⁵ segments.
