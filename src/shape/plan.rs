@@ -685,7 +685,8 @@ pub fn build(
     let complex = complex_shaper(key.script, chosen_script[GSUB]);
     // Mark zeroing and fallback positioning follow the script's own
     // shaper, even when `morx` replaces it; of the complex shapers, the
-    // Arabic and Hebrew ones position marks by fallback.
+    // Arabic and Hebrew ones position marks by fallback and kern by the
+    // `kern` table, as HarfBuzz's do.
     let script_zero_marks = categorized.zero_marks() != ZeroMarks::None;
     let script_fallback_position = if complex {
         matches!(key.script, Script::Arabic | Script::Syriac | Script::Hebrew)

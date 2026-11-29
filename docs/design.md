@@ -261,8 +261,11 @@ face instance and size.
    zeroed before or after `GPOS` as each shaper sets it, HarfBuzz's
    zero-width-marks modes. A font without `GDEF` gets glyph classes from
    Unicode general categories.
-5. **Fall back:** the `kern` table when `GPOS` lacks kerning; mark
-   positioning from glyph bounds and combining classes when the face has no
+5. **Fall back:** the `kern` table when the run's `GPOS` language system
+   has no `kern` feature or the shaper applies no `GPOS`, for the default,
+   Arabic, Hebrew, and Hangul shapers only, as HarfBuzz has it, not the
+   Indic, Khmer, Myanmar, USE, or Thai shapers, even with `kern` asked for;
+   mark positioning from glyph bounds and combining classes when the face has no
    `GPOS` and the shaper allows it, as HarfBuzz's default, Arabic, Hebrew, and
    Hangul shapers do, not the Indic, Khmer, Myanmar, USE, or Thai shapers, nor
    the plain shaper a `morx` face gets for complex scripts; space and width
