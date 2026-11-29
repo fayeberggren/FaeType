@@ -24,7 +24,8 @@ use faetype::face::{Face, FaceInstance};
 #[cfg(target_os = "linux")]
 use faetype::layout::Families;
 use faetype::layout::{
-    Affinity, Align, Cursor, Decoration, Faces, ParagraphLayout, Presentation, Style, StyleSpan,
+    Affinity, Align, Cursor, Decoration, Faces, Glyph, ParagraphLayout, Presentation, Style,
+    StyleSpan,
 };
 use faetype::shape::Direction;
 use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak};
@@ -151,7 +152,7 @@ fn invariants(layout: &ParagraphLayout, text: &str) -> Result<(), String> {
         let mut clusters: Vec<usize> = line
             .runs
             .iter()
-            .flat_map(|run| &run.glyphs)
+            .flat_map(|run| run.glyphs())
             .map(|glyph| glyph.cluster)
             .collect();
         if let Some(outside) = clusters.iter().find(|&&c| !line.range.contains(&c)) {
@@ -226,7 +227,7 @@ fn rebreaks(
         .lines()
         .iter()
         .flat_map(|line| &line.runs)
-        .flat_map(|run| &run.glyphs)
+        .flat_map(|run| run.glyphs())
         .map(|glyph| glyph.advance)
         .sum();
     let steps = (2.0 * total / MONO_ADVANCE).round() as usize + 2;
@@ -292,7 +293,7 @@ fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Resu
         .lines()
         .iter()
         .flat_map(|l| &l.runs)
-        .flat_map(|r| &r.glyphs)
+        .flat_map(|r| r.glyphs())
     {
         *advances.entry(glyph.cluster).or_default() += glyph.advance;
     }
@@ -409,7 +410,7 @@ fn bidi_case(
     let mut glyphs: Vec<usize> = line
         .runs
         .iter()
-        .flat_map(|run| &run.glyphs)
+        .flat_map(|run| run.glyphs())
         .map(|glyph| glyph.cluster)
         .collect();
     glyphs.dedup();
@@ -500,7 +501,7 @@ fn fallback(fonts: &Path) -> Option<Result<String, String>> {
     let mut order = Vec::new();
     let mut last_cluster = None;
     for run in &line.runs {
-        for glyph in &run.glyphs {
+        for glyph in run.glyphs() {
             let c = text[glyph.cluster..].chars().next().expect("a cluster");
             let face = if run.face == latin {
                 "latin"
@@ -563,7 +564,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
             Align::Start,
         );
         let line = &layout.lines()[0];
-        let Some(glyph) = line.runs[0].glyphs.iter().find(|g| g.cluster == start) else {
+        let Some(glyph) = line.runs[0].glyphs().find(|g| g.cluster == start) else {
             failures.push(format!("{text:?}: no cluster at {start}"));
             return failures;
         };
@@ -596,7 +597,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
         None,
         Align::Start,
     );
-    let glyphs = &fi.lines()[0].runs[0].glyphs;
+    let glyphs: Vec<Glyph> = fi.lines()[0].runs[0].glyphs().collect();
     if glyphs.len() != 1 {
         failures.push(format!("Roboto's fi is {} glyphs", glyphs.len()));
     }
@@ -653,7 +654,7 @@ fn colour_spans(fonts: &Path) -> Option<Result<String, String>> {
         let split = ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start);
         let glyphs = |layout: &ParagraphLayout| -> Vec<(u16, u32, usize)> {
             let line = &layout.lines()[0];
-            let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+            let glyphs = line.runs.iter().flat_map(|run| run.glyphs());
             glyphs.map(|g| (g.id, g.x.to_bits(), g.cluster)).collect()
         };
         if glyphs(&split) != glyphs(&whole) {
@@ -665,7 +666,7 @@ fn colour_spans(fonts: &Path) -> Option<Result<String, String>> {
             .runs
             .iter()
             .map(|run| {
-                let clusters: BTreeSet<usize> = run.glyphs.iter().map(|g| g.cluster).collect();
+                let clusters: BTreeSet<usize> = run.glyphs().map(|g| g.cluster).collect();
                 (run.span, clusters.len())
             })
             .collect();
@@ -689,8 +690,7 @@ fn drawn(layout: &ParagraphLayout) -> Vec<(FaceInstance, Presentation, u16)> {
         .iter()
         .flat_map(|run| {
             let space = run.face.glyph(' ');
-            run.glyphs
-                .iter()
+            run.glyphs()
                 .filter(move |glyph| Some(glyph.id) != space)
                 .map(|glyph| (run.face.clone(), run.presentation, glyph.id))
         })
@@ -982,7 +982,7 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         let query = Query::family("Open Sans");
         let starts: BTreeSet<usize> = segment::graphemes(text).collect();
         for run in &layout.lines()[0].runs {
-            for glyph in &run.glyphs {
+            for glyph in run.glyphs() {
                 let end = starts.range(glyph.cluster + 1..).next().copied();
                 let cluster = &text[glyph.cluster..end.unwrap_or(text.len())];
                 let found = collection.fallback(&query, cluster, script, language, false);
@@ -1082,7 +1082,7 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         .lines()
         .iter()
         .flat_map(|l| &l.runs)
-        .map(|r| r.glyphs.len())
+        .map(|r| r.len())
         .sum();
     layout.rebreak(f32::INFINITY, None, Align::Center);
     let cursor = Cursor {

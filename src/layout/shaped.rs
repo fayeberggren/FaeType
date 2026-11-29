@@ -78,8 +78,9 @@ pub(super) struct Cluster {
     pub block: bool,
 }
 
-/// A shaped item, or a piece of one.
-#[derive(Clone, Debug)]
+/// A shaped item, or a piece of one, with the sums that place any run of
+/// its clusters in constant time.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Shaped {
     /// The index of its item.
     pub item: usize,
@@ -89,6 +90,75 @@ pub(super) struct Shaped {
     pub clusters: Vec<Cluster>,
     /// Pixels per font unit.
     pub scale: f32,
+    /// The advance of the clusters before each, and of all at the end, in
+    /// `f64`, so a difference of two is as exact as the clusters' own sum.
+    pub cluster_x: Vec<f64>,
+    /// The advance of the glyphs before each, and of all at the end.
+    pub glyph_x: Vec<f64>,
+    /// The justification opportunities after the clusters before each:
+    /// after a cluster that starts with a word separator, or where it or
+    /// the cluster after it holds a block-script character. The last
+    /// cluster has none here: its opportunity depends on what follows it
+    /// on a line.
+    pub opportunities: Vec<u32>,
+    /// The ascent, descent, and line gap of its face in pixels, which its
+    /// lines take the largest of; zeros without a face.
+    pub metrics: [f32; 3],
+}
+
+impl Shaped {
+    /// The shaping of item `index`, `item`: `glyphs` and `clusters` at
+    /// `scale`, with their sums and the item's face's metrics. O(glyphs +
+    /// clusters).
+    fn new(
+        index: usize,
+        item: &Item,
+        glyphs: Vec<ShapedGlyph>,
+        clusters: Vec<Cluster>,
+        scale: f32,
+    ) -> Shaped {
+        let mut cluster_x = Vec::with_capacity(clusters.len() + 1);
+        let mut opportunities = Vec::with_capacity(clusters.len() + 1);
+        let (mut x, mut count) = (0.0, 0);
+        for (k, cluster) in clusters.iter().enumerate() {
+            cluster_x.push(x);
+            opportunities.push(count);
+            x += f64::from(cluster.advance);
+            if clusters.get(k + 1).is_some_and(|next| opens(cluster, next)) {
+                count += 1;
+            }
+        }
+        cluster_x.push(x);
+        opportunities.push(count);
+        let mut glyph_x = Vec::with_capacity(glyphs.len() + 1);
+        let mut pen = 0.0;
+        for glyph in &glyphs {
+            glyph_x.push(pen);
+            pen += f64::from(glyph.x_advance as f32 * scale);
+        }
+        glyph_x.push(pen);
+        let metrics = item.face.as_ref().map_or([0.0; 3], |face| {
+            let m = face.metrics();
+            [m.ascender * scale, -m.descender * scale, m.line_gap * scale]
+        });
+        Shaped {
+            item: index,
+            glyphs,
+            clusters,
+            scale,
+            cluster_x,
+            glyph_x,
+            opportunities,
+            metrics,
+        }
+    }
+}
+
+/// Whether justification may widen the boundary between `cluster` and
+/// `next`, the cluster after it on its line: after a word separator, and
+/// on either side of a block-script character (CSS Text 3). O(1).
+pub(super) fn opens(cluster: &Cluster, next: &Cluster) -> bool {
+    cluster.separator || cluster.block || next.block
 }
 
 /// The pixels per em of `style`: its size, or 0 when that is negative or
@@ -116,12 +186,7 @@ pub(super) fn shape_range(
 ) -> Shaped {
     let size = pixels(style);
     let Some(face) = &item.face else {
-        return Shaped {
-            item: index,
-            glyphs: Vec::new(),
-            clusters: faceless(text, &range),
-            scale: 0.0,
-        };
+        return Shaped::new(index, item, Vec::new(), faceless(text, &range), 0.0);
     };
     let run = Run {
         text: &text[paragraph.clone()],
@@ -147,12 +212,7 @@ pub(super) fn shape_range(
     let shaped = shape::shape(face, &run, &features);
     let scale = size / f32::from(shaped.units_per_em.max(1));
     let clusters = clusters(text, &range, &shaped.glyphs, item.rtl(), scale);
-    Shaped {
-        item: index,
-        glyphs: shaped.glyphs,
-        clusters,
-        scale,
-    }
+    Shaped::new(index, item, shaped.glyphs, clusters, scale)
 }
 
 /// The ellipsis U+2026 shaped in `item`'s face and direction with
@@ -160,9 +220,8 @@ pub(super) fn shape_range(
 /// the text it hides, without glyphs when the item has no face. O(1).
 pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped {
     let size = pixels(style);
-    let ellipsis = |glyphs: Vec<ShapedGlyph>, advance: f32, scale: f32| Shaped {
-        item: index,
-        clusters: vec![Cluster {
+    let ellipsis = |glyphs: Vec<ShapedGlyph>, advance: f32, scale: f32| {
+        let cluster = Cluster {
             range: item.range.clone(),
             glyphs: 0..glyphs.len(),
             advance,
@@ -170,9 +229,8 @@ pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped
             kind: Kind::Ellipsis,
             separator: false,
             block: false,
-        }],
-        glyphs,
-        scale,
+        };
+        Shaped::new(index, item, glyphs, vec![cluster], scale)
     };
     let Some(face) = &item.face else {
         return ellipsis(Vec::new(), 0.0, 0.0);

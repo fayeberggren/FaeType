@@ -412,20 +412,31 @@ accents from `dtls`, both through the ordinary shaping path.
    `overflow-wrap: anywhere` does, so wrapped text never overflows. With a
    line limit, the last line ends with an ellipsis, U+2026 from the fallback
    chain, after the last grapheme cluster that fits, at the end of the
-   paragraph's own direction. O(clusters). No hyphenation. A layout keeps
-   its shaped items, so re-breaking it at another width, line limit, or
-   alignment reshapes only the pieces that a line now cuts at an unsafe
-   break, and the ellipsis, and gives the lines a new layout would.
-4. **Reorder and align** each line (bidi L2), apply alignment and
-   justification at opportunities chosen per character (CSS Text 3 word
-   separators, and boundaries next to block-script or wide characters), and record
-   line metrics. O(glyphs).
-5. **Hit-test** a point to a cursor by binary search over lines, then
-   clusters; a cursor to a caret rectangle, with split carets at bidi
-   boundaries. Inside a ligature that spans several graphemes, carets come
-   from `GDEF`'s `LigCaretList` (format 2 carets, given as an outline point,
-   divide equally too), else divide the ligature's advance equally.
-   O(log lines + glyphs in line).
+   paragraph's own direction. No hyphenation. A layout keeps its shaped
+   items with sums over each paragraph's clusters (advance, content
+   reached, the last opportunity and the next mandatory break before and
+   after each), so a line's end is a binary search, O(lines × log
+   clusters), and re-breaking at another width, line limit, or alignment
+   reshapes only the pieces that a line now cuts at an unsafe break, and
+   the ellipsis, and gives the lines a new layout would.
+4. **Reorder and align** each line: its pieces cut into segments of one
+   bidi level, whose levels after L1 the paragraph computes once (a
+   line's end resets only the white space and separators it ends with),
+   reordered by L2 whole, a segment's clusters reversed when its level is
+   odd; apply alignment and justification at opportunities chosen per
+   cluster at shaping (CSS Text 3 word separators, and boundaries next to
+   block-script or wide characters), and record line metrics. A line
+   holds its segments and glyph runs, each a range of a shaping placed by
+   its left edge; a cluster's or glyph's position comes from the
+   shaping's sums of advances and the opportunities before it when read,
+   so placing a line costs per segment and run, O(pieces + segments ×
+   levels + runs × log clusters).
+5. **Hit-test** a point to a cursor by binary search over lines, then a
+   walk over the line's clusters; a cursor to a caret rectangle, with
+   split carets at bidi boundaries. Inside a ligature that spans several
+   graphemes, carets come from `GDEF`'s `LigCaretList` (format 2 carets,
+   given as an outline point, divide equally too), else divide the
+   ligature's advance equally. O(log lines + glyphs in line).
 
 ## Discovery
 
@@ -856,7 +867,7 @@ change that regenerates the tables and runs every conformance file.
 | `Face`, `FaceInstance` | A parsed face; a face at variation coordinates: metrics, coverage, outlines, rasters, grid-fitting analysis |
 | `Style`, `StyleSpan` | Faces (`Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list, weight, width, slope, and variations), size, features, language, colour, decoration (underline, overline, line-through) |
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
-| `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, glyph runs, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
+| `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, glyph runs whose `glyphs()` places each glyph as it is read, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
 | `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
 | `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; the caller batches the misses it reports |
 | `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor |

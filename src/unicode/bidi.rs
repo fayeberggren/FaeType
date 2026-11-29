@@ -88,6 +88,15 @@ fn strong(class: BidiClass, numbers: bool) -> Option<BidiClass> {
     }
 }
 
+/// Whether L1 resets a character of this class to the paragraph level at
+/// the end of a line, with those after it up to the end: whitespace,
+/// isolate formatters, the characters X9 removes (UAX #9, section 5.2),
+/// and segment and paragraph separators. O(1).
+pub fn resets_at_line_end(class: BidiClass) -> bool {
+    use BidiClass::*;
+    matches!(class, WS | FSI | LRI | RLI | PDI | S | B) || removed(class)
+}
+
 /// Whether X9 removes a character of this class.
 fn removed(class: BidiClass) -> bool {
     use BidiClass::*;
@@ -321,6 +330,14 @@ fn reverse_runs<T>(items: &mut [T], level: impl Fn(&T) -> u8) {
         }
         current -= 1;
     }
+}
+
+/// Reorders `items`, in logical order with the levels `level` gives, into
+/// visual order from left to right (L2), in place: the units paragraph
+/// layout reorders, runs of one level each, take L2 whole. O(items ×
+/// levels).
+pub fn reorder<T>(items: &mut [T], level: impl Fn(&T) -> u8) {
+    reverse_runs(items, level);
 }
 
 /// The visual order of characters at `levels`, as indices from left to

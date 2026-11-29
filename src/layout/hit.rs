@@ -1,18 +1,19 @@
 //! Hit-testing (`docs/design.md`, Paragraph layout, step 5): a point to
-//! the cursor nearest it, by binary search over lines and then over a
-//! line's clusters, and a cursor to its caret, split in two where the
-//! characters on either side of it lie apart, at bidi boundaries. Cursors
-//! stop at grapheme boundaries; inside a cluster that spans several
-//! graphemes, such as a ligature, the stops sit at `GDEF`'s ligature
-//! carets, else divide the cluster's advance equally.
+//! the cursor nearest it, by binary search over lines and then a walk
+//! over a line's clusters, and a cursor to its caret, split in two where
+//! the characters on either side of it lie apart, at bidi boundaries.
+//! Cursors stop at grapheme boundaries; inside a cluster that spans
+//! several graphemes, such as a ligature, the stops sit at `GDEF`'s
+//! ligature carets, else divide the cluster's advance equally. A line's
+//! clusters and their stops are placed as they are read.
 
 use crate::face::FaceInstance;
 use crate::tables::layout::Gdef;
 
 use super::ParagraphLayout;
 use super::breaking::GRAPHEME;
-use super::line::{Context, Line, VisualCluster};
-use super::shaped::{Cluster, Kind, Shaped, pixels};
+use super::line::{Line, VisualCluster};
+use super::shaped::{Kind, pixels};
 
 /// Which line a cursor at a soft line break belongs to: the line after
 /// it (downstream) or the line before it (upstream).
@@ -60,41 +61,40 @@ fn lig_carets(face: &FaceInstance, glyph: u16, size: f32) -> Option<Vec<f32>> {
     gdef.lig_carets(glyph, ppem, data.units_per_em(), face.layout_scalars())
 }
 
-/// The cursor stops inside `cluster` of `piece`, whose glyphs start at
-/// `left`, in logical order with their carets' x: its grapheme boundaries
-/// after its start. A ligature glyph's carets place them when there is
-/// one per boundary or one per character boundary, counted from the
-/// glyph's leading side; otherwise they divide the cluster's advance
-/// equally from its leading side. An ellipsis has none: the text it hides
-/// has no stops. O(b × s + g × (log l + c)) for b cluster bytes, s stops,
-/// g glyphs, l ligatures with carets, and c carets.
-pub(super) fn stops(
-    context: &Context,
-    piece: &Shaped,
-    cluster: &Cluster,
-    left: f32,
-    rtl: bool,
-) -> Vec<(usize, f32)> {
-    if cluster.kind == Kind::Ellipsis {
+/// The cursor stops inside `cluster` of `line` of `layout`, in logical
+/// order with their carets' x: its grapheme boundaries after its start. A
+/// ligature glyph's carets place them when there is one per boundary or
+/// one per character boundary, counted from the glyph's leading side;
+/// otherwise they divide the cluster's advance equally from its leading
+/// side. An ellipsis has none: the text it hides has no stops. O(b × s + g
+/// × (log l + c)) for b cluster bytes, s stops, g glyphs, l ligatures with
+/// carets, and c carets.
+fn stops(layout: &ParagraphLayout, line: &Line, cluster: &VisualCluster) -> Vec<(usize, f32)> {
+    let placed = cluster.placed;
+    let range = cluster.range();
+    if placed.cluster.kind == Kind::Ellipsis || range.len() < 2 {
         return Vec::new();
     }
-    let inside: Vec<usize> = (cluster.range.start + 1..cluster.range.end)
+    let paragraph = &layout.paragraphs[line.paragraph];
+    let inside: Vec<usize> = (range.start + 1..range.end)
         .filter(|&at| {
-            context
+            paragraph
                 .flags
-                .get(at - context.flags_start)
+                .get(at - paragraph.range.start)
                 .is_some_and(|flag| flag & GRAPHEME != 0)
         })
         .collect();
     if inside.is_empty() {
         return Vec::new();
     }
-    let item = context.item(piece.item);
-    let size = pixels(&context.spans[item.span].style);
-    let scale = piece.scale;
-    let text = context.text;
+    let shaped = cluster.shaped;
+    let item = &layout.items[shaped.item];
+    let size = pixels(&layout.spans[item.span].style);
+    let scale = shaped.scale;
+    let text = layout.text.as_str();
+    let (left, rtl) = (placed.glyphs_left, cluster.rtl());
     let mut pen = left;
-    for glyph in &piece.glyphs[cluster.glyphs.clone()] {
+    for glyph in &shaped.glyphs[placed.cluster.glyphs.clone()] {
         let advance = glyph.x_advance as f32 * scale;
         let carets = item.face.as_ref();
         let Some(carets) = carets.and_then(|face| lig_carets(face, glyph.glyph, size)) else {
@@ -103,7 +103,7 @@ pub(super) fn stops(
         };
         let origin = pen + glyph.x_offset as f32 * scale;
         let count = carets.len();
-        let chars = text[cluster.range.clone()].chars().count();
+        let chars = text[range.clone()].chars().count();
         // The caret of the boundary `index` from the leading side.
         let caret = |index: usize| {
             let index = if rtl { count - 1 - index } else { index };
@@ -117,7 +117,7 @@ pub(super) fn stops(
                 .collect();
         }
         if count + 1 == chars {
-            let before = |at: usize| text[cluster.range.start..at].chars().count();
+            let before = |at: usize| text[range.start..at].chars().count();
             return inside
                 .iter()
                 .map(|&at| (at, caret(before(at) - 1)))
@@ -126,7 +126,7 @@ pub(super) fn stops(
         break;
     }
     let parts = (inside.len() + 1) as f32;
-    let advance = cluster.advance;
+    let advance = placed.cluster.advance;
     inside
         .iter()
         .enumerate()
@@ -147,19 +147,21 @@ pub(super) fn stops(
 /// The edge of `cluster` that a cursor after it stands at: its right
 /// edge left to right, its left edge right to left. O(1).
 fn trailing(cluster: &VisualCluster) -> f32 {
+    let placed = cluster.placed;
     if cluster.rtl() {
-        cluster.x
+        placed.x
     } else {
-        cluster.x + cluster.width
+        placed.x + placed.width
     }
 }
 
 /// The edge of `cluster` that a cursor before it stands at. O(1).
 fn leading(cluster: &VisualCluster) -> f32 {
+    let placed = cluster.placed;
     if cluster.rtl() {
-        cluster.x + cluster.width
+        placed.x + placed.width
     } else {
-        cluster.x
+        placed.x
     }
 }
 
@@ -168,33 +170,38 @@ impl ParagraphLayout {
     /// holds `y`, or the first or last line beyond them, at the cluster
     /// edge or stop nearest `x`, never after the separators that end the
     /// line; upstream at the end of a line a soft break ends. O(log lines
-    /// + log clusters + stops in the cluster).
+    /// + clusters in the line + stops in the cluster).
     pub fn hit_test(&self, x: f32, y: f32) -> Cursor {
         let lines = self.lines();
         let index = lines
             .partition_point(|line| line.top + line.height() <= y)
             .min(lines.len() - 1);
         let line = &lines[index];
-        let clusters = &line.clusters;
-        if clusters.is_empty() {
+        // The first cluster that ends past `x`, else the last.
+        let mut found = None;
+        for cluster in line.clusters() {
+            let past = cluster.placed.x + cluster.placed.width > x;
+            found = Some(cluster);
+            if past {
+                break;
+            }
+        }
+        let Some(cluster) = found else {
             return Cursor {
                 offset: line.range.start,
                 affinity: Affinity::Downstream,
             };
-        }
-        let at = clusters
-            .partition_point(|c| c.x + c.width <= x)
-            .min(clusters.len() - 1);
-        let cluster = &clusters[at];
-        let (start, end) = (cluster.range.start, cluster.range.end);
-        let (left, right) = if cluster.rtl() {
-            (end, start)
-        } else {
-            (start, end)
         };
-        let mut best = (left, (x - cluster.x).abs());
-        let edges = cluster.stops.iter().copied();
-        for (offset, edge) in edges.chain([(right, cluster.x + cluster.width)]) {
+        let range = cluster.range();
+        let (left, right) = if cluster.rtl() {
+            (range.end, range.start)
+        } else {
+            (range.start, range.end)
+        };
+        let placed = cluster.placed;
+        let mut best = (left, (x - placed.x).abs());
+        let edges = stops(self, line, &cluster);
+        for (offset, edge) in edges.into_iter().chain([(right, placed.x + placed.width)]) {
             let distance = (x - edge).abs();
             if distance < best.1 {
                 best = (offset, distance);
@@ -239,19 +246,22 @@ impl ParagraphLayout {
             rtl,
         };
         let mut offset = offset;
-        if let Some(cluster) = line
-            .clusters
-            .iter()
-            .find(|c| c.range.start < offset && offset < c.range.end)
-        {
-            match cluster.stops.iter().rev().find(|(at, _)| *at <= offset) {
+        if let Some(cluster) = line.clusters().find(|c| {
+            let range = c.range();
+            range.start < offset && offset < range.end
+        }) {
+            match stops(self, line, &cluster)
+                .iter()
+                .rev()
+                .find(|(at, _)| *at <= offset)
+            {
                 Some(&(_, x)) => {
                     return Caret {
                         primary: rect(x, cluster.rtl()),
                         secondary: None,
                     };
                 }
-                None => offset = cluster.range.start,
+                None => offset = cluster.range().start,
             }
         }
         let (before, after) = neighbours(line, offset);
@@ -279,18 +289,16 @@ fn neighbours(line: &Line, offset: usize) -> ((f32, bool), (f32, bool)) {
     let rtl = line.level % 2 == 1;
     let (left, right) = (line.x, line.x + line.width);
     let before = line
-        .clusters
-        .iter()
-        .find(|c| c.range.end == offset && c.range.start < offset)
+        .clusters()
+        .find(|c| c.range().end == offset && c.range().start < offset)
         .map_or((if rtl { right } else { left }, rtl), |c| {
-            (trailing(c), c.rtl())
+            (trailing(&c), c.rtl())
         });
     let after = line
-        .clusters
-        .iter()
-        .find(|c| c.range.start == offset && offset < c.range.end)
+        .clusters()
+        .find(|c| c.range().start == offset && offset < c.range().end)
         .map_or((if rtl { left } else { right }, rtl), |c| {
-            (leading(c), c.rtl())
+            (leading(&c), c.rtl())
         });
     (before, after)
 }
