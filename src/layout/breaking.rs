@@ -52,12 +52,38 @@ pub(super) fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
 
 /// A line of a paragraph, broken.
 #[derive(Debug)]
-pub(super) struct Broken {
+pub(super) struct Broken<'a> {
     pub range: Range<usize>,
     /// The pieces of its items, in logical order.
-    pub pieces: Vec<Shaped>,
+    pub pieces: Vec<Piece<'a>>,
     /// A mandatory break or the paragraph's end ends it.
     pub hard: bool,
+}
+
+/// The part of an item on a line: a range of the clusters of its cached
+/// shaping, or the part shaped again where a line cuts it unsafely.
+#[derive(Debug)]
+pub(super) enum Piece<'a> {
+    Cached(&'a Shaped, Range<usize>),
+    Reshaped(Shaped),
+}
+
+impl Piece<'_> {
+    /// The shaping whose glyphs its clusters index.
+    pub fn shaped(&self) -> &Shaped {
+        match self {
+            Piece::Cached(shaped, _) => shaped,
+            Piece::Reshaped(shaped) => shaped,
+        }
+    }
+
+    /// Its clusters, in logical order.
+    pub fn clusters(&self) -> &[Cluster] {
+        match self {
+            Piece::Cached(shaped, clusters) => &shaped.clusters[clusters.clone()],
+            Piece::Reshaped(shaped) => &shaped.clusters,
+        }
+    }
 }
 
 /// What breaking one paragraph reads.
@@ -78,10 +104,10 @@ pub(super) struct Breaker<'a> {
 
 /// The content width of `pieces`: their advance without the white space
 /// and separators that end them. O(clusters).
-pub(super) fn content_width(pieces: &[Shaped]) -> f32 {
+pub(super) fn content_width(pieces: &[Piece]) -> f32 {
     let mut width = 0.0;
     let mut content = 0.0;
-    for cluster in pieces.iter().flat_map(|piece| &piece.clusters) {
+    for cluster in pieces.iter().flat_map(|piece| piece.clusters()) {
         width += cluster.advance;
         if cluster.kind == Kind::Content {
             content = width;
@@ -90,7 +116,7 @@ pub(super) fn content_width(pieces: &[Shaped]) -> f32 {
     content
 }
 
-impl Breaker<'_> {
+impl<'a> Breaker<'a> {
     /// The flags at byte offset `at` of the text.
     fn flag(&self, at: usize) -> u8 {
         self.flags[at - self.paragraph.start]
@@ -113,7 +139,7 @@ impl Breaker<'_> {
     /// piece at each end of each candidate break of a line tried, O(b × p
     /// × applied lookups) for a line with b candidates and pieces p
     /// characters long.
-    pub fn lines(&self, limit: usize) -> Vec<Broken> {
+    pub fn lines(&self, limit: usize) -> Vec<Broken<'a>> {
         let order = self.order();
         let mut lines = Vec::new();
         let mut first = 0;
@@ -172,7 +198,7 @@ impl Breaker<'_> {
     /// after the last grapheme boundary whose content fits, or else after
     /// the first, with the white space and a separator after it. O(clusters
     /// on the line), plus the reshaping of [`Breaker::fit`].
-    fn emergency(&self, order: &[(usize, usize)], first: usize) -> (usize, Vec<Shaped>) {
+    fn emergency(&self, order: &[(usize, usize)], first: usize) -> (usize, Vec<Piece<'a>>) {
         let start = self.cluster(order[first]).range.start;
         let mut width = 0.0;
         let mut content = 0.0;
@@ -221,7 +247,7 @@ impl Breaker<'_> {
     /// both ends are safe breaks, whose pieces' advances are those the
     /// candidates measured, else by the reshaped pieces' content. O(range)
     /// plus the reshaping.
-    fn fit(&self, range: Range<usize>, width: f32) -> Option<Vec<Shaped>> {
+    fn fit(&self, range: Range<usize>, width: f32) -> Option<Vec<Piece<'a>>> {
         let exact = self.unsafe_at(range.start) || self.unsafe_at(range.end);
         let pieces = self.pieces(range);
         (!exact || content_width(&pieces) <= width).then_some(pieces)
@@ -234,7 +260,7 @@ impl Breaker<'_> {
     /// none when even the first does not fit. Returns where the hidden text
     /// starts and the visible pieces. O(c) for the paragraph's c clusters, plus
     /// [`Breaker::fit`]'s reshaping for each grapheme boundary tried.
-    pub fn truncate(&self, start: usize, width: f32) -> (usize, Vec<Shaped>) {
+    pub fn truncate(&self, start: usize, width: f32) -> (usize, Vec<Piece<'a>>) {
         let order = self.order();
         let first = order.partition_point(|&at| self.cluster(at).range.start < start);
         let mut advance = 0.0;
@@ -283,10 +309,11 @@ impl Breaker<'_> {
         }
     }
 
-    /// The pieces of the items over `range`, in logical order: an item
-    /// whole, a slice of its shaping where both of the piece's cuts are
-    /// safe, or else the piece reshaped. O(range) plus the reshaping.
-    pub fn pieces(&self, range: Range<usize>) -> Vec<Shaped> {
+    /// The pieces of the items over `range`, in logical order: the
+    /// clusters of an item's shaping over the piece where both of its cuts
+    /// are safe, or else the piece reshaped. O(items × log clusters) plus
+    /// the reshaping.
+    pub fn pieces(&self, range: Range<usize>) -> Vec<Piece<'a>> {
         let items = &self.items[self.first..self.last];
         let mut index = self.first + items.partition_point(|item| item.range.end <= range.start);
         let mut pieces = Vec::new();
@@ -297,13 +324,21 @@ impl Breaker<'_> {
             let cut = |at: usize| {
                 at != item.range.start && at != item.range.end && self.unsafe_in(index, at)
             };
-            pieces.push(if piece == item.range {
-                whole.clone()
-            } else if cut(piece.start) || cut(piece.end) {
+            pieces.push(if cut(piece.start) || cut(piece.end) {
                 let style = &self.spans[item.span].style;
-                shape_range(self.text, &self.paragraph, index, item, style, piece)
+                Piece::Reshaped(shape_range(
+                    self.text,
+                    &self.paragraph,
+                    index,
+                    item,
+                    style,
+                    piece,
+                ))
             } else {
-                whole.slice(piece)
+                let clusters = &whole.clusters;
+                let first = clusters.partition_point(|c| c.range.start < piece.start);
+                let last = clusters.partition_point(|c| c.range.start < piece.end);
+                Piece::Cached(whole, first..last)
             });
             index += 1;
         }

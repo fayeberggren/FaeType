@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -198,6 +199,60 @@ fn invariants(layout: &ParagraphLayout, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Comic Mono's advance at the conformance cases' 16 px per em: 1116 of
+/// its 2048 units.
+const MONO_ADVANCE: f32 = 1116.0 * 16.0 / 2048.0;
+
+/// Re-breaks `layout`, of `text` in `spans` and `direction` in Comic Mono
+/// at 16 px, at every width that could break it differently, from the
+/// widest down, then at an infinite width, and checks each against a new
+/// layout at that width (`docs/design.md`, Paragraph layout, step 3).
+/// Comic Mono advances every glyph alike, so every line's content is a
+/// multiple of its advance, and the half multiples up to one past the
+/// text's advance reach every breaking. The widths take turns at no line
+/// limit aligned to the start, one line justified, and two lines centred.
+/// Returns the count of widths. O(widths × the layout's).
+fn rebreaks(
+    layout: &mut ParagraphLayout,
+    text: &str,
+    spans: &[StyleSpan],
+    direction: Option<Direction>,
+) -> Result<usize, String> {
+    let total: f32 = layout
+        .lines()
+        .iter()
+        .flat_map(|line| &line.runs)
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| glyph.advance)
+        .sum();
+    let steps = (2.0 * total / MONO_ADVANCE).round() as usize + 2;
+    for step in (0..=steps).rev().chain([usize::MAX]) {
+        let width = match step {
+            usize::MAX => f32::INFINITY,
+            _ => step as f32 * MONO_ADVANCE / 2.0,
+        };
+        let (max_lines, align) = match step % 3 {
+            0 => (None, Align::Start),
+            1 => (NonZeroUsize::new(1), Align::Justify),
+            _ => (NonZeroUsize::new(2), Align::Center),
+        };
+        layout.rebreak(width, max_lines, align);
+        let fresh = ParagraphLayout::new(text, spans, width, direction, max_lines, align);
+        let same = layout.lines() == fresh.lines()
+            && layout.width() == fresh.width()
+            && layout.height() == fresh.height()
+            && layout.truncated() == fresh.truncated();
+        if !same {
+            return Err(format!(
+                "re-broken at {width} ({max_lines:?}, {align:?}): {:?}, not {:?}",
+                layout.lines(),
+                fresh.lines()
+            ));
+        }
+    }
+    Ok(steps + 2)
+}
+
 /// One `LineBreakTest.txt` case through layout. The breaks the file
 /// allows, with the dictionary's, at cluster boundaries are the usable
 /// ones. Without a width, lines end exactly at the mandatory breaks and
@@ -205,8 +260,10 @@ fn invariants(layout: &ParagraphLayout, text: &str) -> Result<(), String> {
 /// plus a pixel, every line ends at a usable break, every mandatory break
 /// ends a line, a softly broken line could not have taken the next usable
 /// break (the content up to it is wider than the line), and the layout
-/// keeps the [`invariants`]. O(n²) for the widths, plus the invariants'.
-fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Result<(), String> {
+/// keeps the [`invariants`]; and the unwrapped layout [`rebreaks`] as new
+/// layouts break, returning its count of widths. O(n²) for the widths,
+/// plus the invariants' and the re-breaking's.
+fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Result<usize, String> {
     let spans = spans(input, &[mono], 16.0);
     let len = input.len();
     let forced: BTreeSet<usize> = segment::line_breaks(input, false)
@@ -215,7 +272,7 @@ fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Resu
         .chain(bidi::paragraphs(input).map(|range| range.end))
         .filter(|&at| at < len)
         .collect();
-    let free = ParagraphLayout::new(input, &spans, f32::INFINITY, None, None, Align::Start);
+    let mut free = ParagraphLayout::new(input, &spans, f32::INFINITY, None, None, Align::Start);
     let ends: BTreeSet<usize> = free
         .lines()
         .iter()
@@ -288,14 +345,15 @@ fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Resu
     if let Some(missed) = forced.iter().find(|at| !ends.contains(at)) {
         return Err(format!("no line ends at the mandatory break {missed}"));
     }
-    invariants(&wrapped, input)
+    invariants(&wrapped, input)?;
+    rebreaks(&mut free, input, &spans, None)
 }
 
 /// `LineBreakTest.txt` through layout. O(file × case²).
 fn line_breaks(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, String>> {
     let file = fs::read_to_string(ucd.join("auxiliary/LineBreakTest.txt")).ok()?;
     let mut failures = Failures::default();
-    let mut passed = 0;
+    let (mut passed, mut rebroken) = (0, 0);
     for (line, data) in data_lines(&file) {
         let mut input = String::new();
         let mut expected = Vec::new();
@@ -310,33 +368,34 @@ fn line_breaks(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, String>
             }
         }
         match line_break_case(mono, &input, &expected) {
-            Ok(()) => passed += 1,
+            Ok(widths) => {
+                passed += 1;
+                rebroken += widths;
+            }
             Err(error) => failures.add(line, || format!("{data}: {error}")),
         }
     }
-    Some(failures.finish(format!("{passed} cases pass")))
+    Some(failures.finish(format!(
+        "{passed} cases pass, re-broken as new at {rebroken} widths"
+    )))
 }
 
 /// One `BidiCharacterTest.txt` case through layout, on one line: the
 /// paragraph level, and the clusters of its glyphs from left to right,
 /// leaving out those of characters X9 removes, against the clusters of
-/// the file's visual order, with the [`invariants`]. O(n × levels + the
-/// invariants').
+/// the file's visual order, with the [`invariants`], and the layout
+/// [`rebreaks`] as new layouts break, returning its count of widths. O(n
+/// × levels + the invariants' and the re-breaking's).
 fn bidi_case(
     mono: &FaceInstance,
     input: &str,
     direction: Option<Direction>,
     level: &str,
     order: &[usize],
-) -> Result<(), String> {
-    let layout = ParagraphLayout::new(
-        input,
-        &spans(input, &[mono], 16.0),
-        f32::INFINITY,
-        direction,
-        None,
-        Align::Start,
-    );
+) -> Result<usize, String> {
+    let spans = spans(input, &[mono], 16.0);
+    let mut layout =
+        ParagraphLayout::new(input, &spans, f32::INFINITY, direction, None, Align::Start);
     let [line] = layout.lines() else {
         return Err(format!("{} lines", layout.lines().len()));
     };
@@ -373,14 +432,15 @@ fn bidi_case(
     if found != expected {
         return Err(format!("clusters {found:?}, not {expected:?}"));
     }
-    invariants(&layout, input)
+    invariants(&layout, input)?;
+    rebreaks(&mut layout, input, &spans, direction)
 }
 
 /// `BidiCharacterTest.txt` through layout. O(file × levels).
 fn bidi_characters(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, String>> {
     let file = fs::read_to_string(ucd.join("BidiCharacterTest.txt")).ok()?;
     let mut failures = Failures::default();
-    let mut passed = 0;
+    let (mut passed, mut rebroken) = (0, 0);
     for (line, data) in data_lines(&file) {
         let fields: Vec<&str> = data.split(';').collect();
         let [input, direction, level, _, order] = fields[..] else {
@@ -400,11 +460,16 @@ fn bidi_characters(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, Str
             .filter_map(|index| index.parse().ok())
             .collect();
         match bidi_case(mono, &input, direction, level.trim(), &order) {
-            Ok(()) => passed += 1,
+            Ok(widths) => {
+                passed += 1;
+                rebroken += widths;
+            }
             Err(error) => failures.add(line, || format!("{data}: {error}")),
         }
     }
-    Some(failures.finish(format!("{passed} cases pass")))
+    Some(failures.finish(format!(
+        "{passed} cases pass, re-broken as new at {rebroken} widths"
+    )))
 }
 
 /// Fallback across Latin, Arabic, Hebrew, and Japanese faces, each

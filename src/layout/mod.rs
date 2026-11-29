@@ -22,11 +22,11 @@ use crate::shape::{Direction, Feature};
 use crate::unicode::bidi::{self, Paragraph};
 use crate::unicode::props::Script;
 
-use breaking::{Breaker, Broken};
+use breaking::{Breaker, Broken, Piece};
 pub use hit::{Affinity, Caret, CaretRect, Cursor};
 pub use itemize::Presentation;
 pub use line::{Glyph, GlyphRun, Line};
-use shaped::{Item, is_break, pixels, shape_ellipsis, shape_range};
+use shaped::{Item, Shaped, is_break, pixels, shape_ellipsis, shape_range};
 
 /// How a span's characters are shaped and painted. Discovery resolves a
 /// family list, weight, width, slope, and variations to the fallback
@@ -93,14 +93,35 @@ pub enum Align {
 }
 
 /// A laid out paragraph: its lines from the top, in pixels from its top
-/// left, y downward.
+/// left, y downward, and the shaped items they are broken from, which
+/// [`ParagraphLayout::rebreak`] breaks again.
 #[derive(Clone, Debug)]
 pub struct ParagraphLayout {
+    text: String,
+    spans: Vec<StyleSpan>,
+    /// The bidi paragraphs, in order, and their items' shaping.
+    paragraphs: Vec<Prepared>,
+    items: Vec<Item>,
+    shaped: Vec<Shaped>,
+    /// The level of the empty line after a final separator.
+    end_level: u8,
     lines: Vec<Line>,
     width: f32,
-    text_len: usize,
     height: f32,
     truncated: bool,
+}
+
+/// A bidi paragraph, itemised and shaped.
+#[derive(Clone, Debug)]
+struct Prepared {
+    range: Range<usize>,
+    bidi: Paragraph,
+    /// [`breaking::flags`] of its text.
+    flags: Vec<u8>,
+    /// Whether all its characters sit at its level.
+    uniform: bool,
+    /// Its items in the layout's items and shaping.
+    items: Range<usize>,
 }
 
 /// Whether BCP 47 `language` is Chinese or Japanese, for line breaking's
@@ -111,25 +132,13 @@ fn chinese_or_japanese(language: &str) -> bool {
 }
 
 impl ParagraphLayout {
-    /// Lays out `text` in `spans`, which partition it in order, in lines
-    /// at most `max_width` pixels wide, except where one grapheme cluster
-    /// is wider; a negative width counts as 0, and a width of +∞ or NaN
-    /// breaks only at mandatory breaks.
-    /// Each bidi paragraph (UAX #9, P1) starts a line and takes
-    /// `direction`, or the direction of its first strong character (P2,
-    /// P3) when `None`. A text that is empty or ends in a separator ends
-    /// with an empty line, at the level of the paragraph before it, or
-    /// `direction`'s. With `max_lines`, text past that many lines is
-    /// hidden: the last line keeps the grapheme clusters from its start
-    /// that fit with an ellipsis, U+2026 in the first face of its first
-    /// span's chain that has it, up to its paragraph's end and without the
-    /// white space they end with, and the ellipsis follows them at the
-    /// paragraph's level, so at the end of the paragraph's own direction;
-    /// that line's range runs to the text's end, the ellipsis standing for
-    /// what it hides. Lines align by `align` in `max_width`, or in the
-    /// widest line's content when that is infinite. O(n × faces + p × log
-    /// s) for p paragraphs and s spans to itemise, plus the shaping of the
-    /// items and [`Breaker::lines`]' reshaping.
+    /// Lays out `text` in `spans`, which partition it in order: each bidi
+    /// paragraph (UAX #9, P1) takes `direction`, or the direction of its
+    /// first strong character (P2, P3) when `None`, and is itemised and
+    /// shaped, then broken into lines as [`ParagraphLayout::rebreak`]
+    /// breaks them. The layout keeps copies of `text` and `spans`. O(n ×
+    /// faces + p × log s) for p paragraphs and s spans to itemise, plus
+    /// the shaping of the items and the breaking.
     ///
     /// # Panics
     ///
@@ -144,23 +153,12 @@ impl ParagraphLayout {
         align: Align,
     ) -> ParagraphLayout {
         check_spans(text, spans);
-        let max_width = if max_width.is_nan() {
-            f32::INFINITY
-        } else {
-            max_width.max(0.0)
-        };
-        let justify = (align == Align::Justify && max_width.is_finite()).then_some(max_width);
-        let limit = max_lines.map_or(usize::MAX, NonZeroUsize::get);
         let base = direction.map(|d| u8::from(d == Direction::RightToLeft));
         let mut items: Vec<Item> = Vec::new();
         let mut shaped = Vec::new();
-        let mut lines: Vec<Line> = Vec::new();
-        let mut top = 0.0;
-        let mut last_level = base.unwrap_or(0);
-        let mut truncated = false;
+        let mut paragraphs = Vec::new();
         for range in bidi::paragraphs(text) {
-            let paragraph = Paragraph::new(&text[range.clone()], base);
-            last_level = paragraph.level;
+            let bidi = Paragraph::new(&text[range.clone()], base);
             let cj = spans[spans.partition_point(|span| span.range.end <= range.start)..]
                 .iter()
                 .take_while(|span| span.range.start < range.end)
@@ -168,25 +166,96 @@ impl ParagraphLayout {
                 .all(|span| chinese_or_japanese(&span.style.language));
             let flags = breaking::flags(&text[range.clone()], cj);
             let first = items.len();
-            let levels = &paragraph.levels;
-            items.extend(paragraph_items(text, &range, spans, levels, &flags));
+            items.extend(paragraph_items(text, &range, spans, &bidi.levels, &flags));
             for (index, item) in items.iter().enumerate().skip(first) {
                 let style = &spans[item.span].style;
                 let piece = item.range.clone();
                 shaped.push(shape_range(text, &range, index, item, style, piece));
             }
+            let uniform = bidi.levels.iter().all(|&level| level == bidi.level);
+            paragraphs.push(Prepared {
+                range,
+                bidi,
+                flags,
+                uniform,
+                items: first..items.len(),
+            });
+        }
+        let end_level = paragraphs
+            .last()
+            .map_or(base.unwrap_or(0), |paragraph| paragraph.bidi.level);
+        let mut layout = ParagraphLayout {
+            text: text.to_owned(),
+            spans: spans.to_vec(),
+            paragraphs,
+            items,
+            shaped,
+            end_level,
+            lines: Vec::new(),
+            width: 0.0,
+            height: 0.0,
+            truncated: false,
+        };
+        layout.rebreak(max_width, max_lines, align);
+        layout
+    }
+
+    /// Breaks the layout's shaped items again, into lines at most
+    /// `max_width` pixels wide, except where one grapheme cluster is
+    /// wider; a negative width counts as 0, and a width of +∞ or NaN
+    /// breaks only at mandatory breaks. Each bidi paragraph starts a line.
+    /// A text that is empty or ends in a separator ends with an empty
+    /// line, at the level of the paragraph before it, or the direction's.
+    /// With `max_lines`, text past that many lines is hidden: the last
+    /// line keeps the grapheme clusters from its start that fit with an
+    /// ellipsis, U+2026 in the first face of its first span's chain that
+    /// has it, up to its paragraph's end and without the white space they
+    /// end with, and the ellipsis follows them at the paragraph's level,
+    /// so at the end of the paragraph's own direction; that line's range
+    /// runs to the text's end, the ellipsis standing for what it hides.
+    /// Lines align by `align` in `max_width`, or in the widest line's
+    /// content when that is infinite. Only the pieces a line cuts where
+    /// the shaping marked a break unsafe, and the ellipsis, are shaped
+    /// again, so the lines equal a new layout's. O(c + g) for c clusters
+    /// and g glyphs of the paragraphs broken, plus [`Breaker::lines`]'
+    /// reshaping.
+    pub fn rebreak(&mut self, max_width: f32, max_lines: Option<NonZeroUsize>, align: Align) {
+        let max_width = if max_width.is_nan() {
+            f32::INFINITY
+        } else {
+            max_width.max(0.0)
+        };
+        let justify = (align == Align::Justify && max_width.is_finite()).then_some(max_width);
+        let limit = max_lines.map_or(usize::MAX, NonZeroUsize::get);
+        let (text, spans) = (self.text.as_str(), self.spans.as_slice());
+        let mut lines: Vec<Line> = Vec::new();
+        let mut top = 0.0;
+        let mut truncated = false;
+        for prepared in &self.paragraphs {
+            let (range, paragraph, flags) = (&prepared.range, &prepared.bidi, &prepared.flags);
             let breaker = Breaker {
                 text,
                 paragraph: range.clone(),
-                items: &items,
-                shaped: &shaped,
-                first,
-                last: items.len(),
+                items: &self.items,
+                shaped: &self.shaped,
+                first: prepared.items.start,
+                last: prepared.items.end,
                 spans,
-                flags: &flags,
+                flags,
                 max_width,
             };
-            let context = line_context(text, &items, spans, &paragraph, &flags, &range, justify);
+            let mut context = line::Context {
+                text,
+                items: &self.items,
+                ellipsis: None,
+                spans,
+                level: paragraph.level,
+                uniform: prepared.uniform,
+                empty: empty_metrics(spans, range.start),
+                justify,
+                flags,
+                flags_start: range.start,
+            };
             let mut char_start = 0;
             let mut cut_from = None;
             for broken in breaker.lines(limit - lines.len()) {
@@ -194,9 +263,13 @@ impl ParagraphLayout {
                     cut_from = Some(broken.range.start);
                     break;
                 }
-                let count = text[broken.range.clone()].chars().count();
-                let levels = paragraph.line_levels(char_start..char_start + count);
-                char_start += count;
+                let levels = if prepared.uniform {
+                    Vec::new()
+                } else {
+                    let count = text[broken.range.clone()].chars().count();
+                    char_start += count;
+                    paragraph.line_levels(char_start - count..char_start)
+                };
                 let line = line::place(&context, broken, &levels, top);
                 top += line.height();
                 lines.push(line);
@@ -216,16 +289,20 @@ impl ParagraphLayout {
                 span,
                 level: paragraph.level,
             };
-            let mut shaped_ellipsis = shape_ellipsis(items.len(), &ellipsis, style);
+            let mut shaped_ellipsis = shape_ellipsis(self.items.len(), &ellipsis, style);
             let room = max_width - shaped_ellipsis.clusters[0].advance;
             let (cut, mut pieces) = breaker.truncate(start, room);
             ellipsis.range = cut..text.len();
             shaped_ellipsis.clusters[0].range = cut..text.len();
-            pieces.push(shaped_ellipsis);
-            items.push(ellipsis);
-            let count = text[start..cut].chars().count();
-            let levels = paragraph.line_levels(char_start..char_start + count);
-            let context = line_context(text, &items, spans, &paragraph, &flags, &range, None);
+            pieces.push(Piece::Reshaped(shaped_ellipsis));
+            let levels = if prepared.uniform {
+                Vec::new()
+            } else {
+                let count = text[start..cut].chars().count();
+                paragraph.line_levels(char_start..char_start + count)
+            };
+            context.ellipsis = Some(&ellipsis);
+            context.justify = None;
             let broken = Broken {
                 range: start..text.len(),
                 pieces,
@@ -245,9 +322,11 @@ impl ParagraphLayout {
             };
             let context = line::Context {
                 text,
-                items: &items,
+                items: &self.items,
+                ellipsis: None,
                 spans,
-                level: last_level,
+                level: self.end_level,
+                uniform: true,
                 empty: empty_metrics(spans, text.len()),
                 justify: None,
                 flags: &[],
@@ -265,13 +344,10 @@ impl ParagraphLayout {
         for line in &mut lines {
             line.align(align, width);
         }
-        ParagraphLayout {
-            lines,
-            width,
-            text_len: text.len(),
-            height: top,
-            truncated,
-        }
+        self.lines = lines;
+        self.width = width;
+        self.height = top;
+        self.truncated = truncated;
     }
 
     /// Whether the line limit hides text behind an ellipsis.
@@ -386,29 +462,6 @@ fn empty_metrics(spans: &[StyleSpan], at: usize) -> [f32; 3] {
         let scale = pixels(&span.style) / f32::from(face.face().units_per_em().max(1));
         line::metrics(face, scale)
     })
-}
-
-/// What placing the lines of the bidi paragraph `text[range]` reads.
-/// O(log spans).
-fn line_context<'a>(
-    text: &'a str,
-    items: &'a [Item],
-    spans: &'a [StyleSpan],
-    paragraph: &Paragraph,
-    flags: &'a [u8],
-    range: &Range<usize>,
-    justify: Option<f32>,
-) -> line::Context<'a> {
-    line::Context {
-        text,
-        items,
-        spans,
-        level: paragraph.level,
-        empty: empty_metrics(spans, range.start),
-        justify,
-        flags,
-        flags_start: range.start,
-    }
 }
 
 #[cfg(test)]

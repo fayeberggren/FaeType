@@ -89,7 +89,7 @@ pub(super) fn stops(
     if inside.is_empty() {
         return Vec::new();
     }
-    let item = &context.items[piece.item];
+    let item = context.item(piece.item);
     let size = pixels(&context.spans[item.span].style);
     let scale = piece.scale;
     let text = context.text;
@@ -218,7 +218,7 @@ impl ParagraphLayout {
     /// the secondary at the other. O(log lines + clusters in the line).
     pub fn caret(&self, cursor: Cursor) -> Caret {
         let lines = self.lines();
-        let offset = cursor.offset.min(self.text_len);
+        let offset = cursor.offset.min(self.text.len());
         let mut index = lines
             .partition_point(|line| line.range.start <= offset)
             .saturating_sub(1);

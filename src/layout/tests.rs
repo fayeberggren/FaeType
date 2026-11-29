@@ -307,6 +307,41 @@ fn unsafe_breaks_reshape_both_pieces() {
 }
 
 #[test]
+fn rebreaking_equals_a_new_layout() {
+    let [mono, _, neue, _] = faces();
+    // Comic Neue kerns "-T", so a break after the hyphen reshapes both
+    // pieces; the rest in Comic Mono, bidi and with a separator.
+    let texts = [
+        (&neue, 1000.0, "x aa-Taa aa-Taa", 300.0),
+        (&mono, MONO, "ab \u{5d0}\u{5d1} cd\nef gh", ADVANCE),
+    ];
+    for (face, size, text, unit) in texts {
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: style(&[face], size),
+        }];
+        let mut layout =
+            ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start);
+        for step in (0..40).rev() {
+            let width = step as f32 * unit / 4.0;
+            for (max_lines, align) in [
+                (None, Align::Start),
+                (NonZeroUsize::new(2), Align::Justify),
+                (NonZeroUsize::new(1), Align::End),
+            ] {
+                layout.rebreak(width, max_lines, align);
+                let fresh = ParagraphLayout::new(text, &spans, width, None, max_lines, align);
+                assert_eq!(layout.lines(), fresh.lines(), "{text:?} at {width}");
+                assert_eq!(
+                    (layout.width(), layout.height(), layout.truncated()),
+                    (fresh.width(), fresh.height(), fresh.truncated())
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn colour_and_decoration_split_only_glyph_runs() {
     let [_, _, neue, _] = faces();
     // Comic Neue kerns "-T": the hyphen advances 342 before T.

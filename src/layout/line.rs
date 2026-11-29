@@ -6,7 +6,6 @@ use std::ops::Range;
 
 use crate::face::FaceInstance;
 use crate::unicode::bidi;
-use crate::unicode::props::{self, EastAsianWidth, Script};
 
 use super::breaking::Broken;
 use super::hit;
@@ -31,7 +30,7 @@ pub struct Glyph {
 /// Glyphs of one face, size, presentation, style span, and bidi level, in
 /// visual order from left to right: a shaped item's glyphs cut where the
 /// span changes, so each run paints in its span's colour and decoration.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GlyphRun {
     pub face: FaceInstance,
     /// Pixels per em.
@@ -47,7 +46,7 @@ pub struct GlyphRun {
 }
 
 /// A line of the paragraph.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     /// Its characters, as byte offsets in the text.
     pub range: Range<usize>,
@@ -152,57 +151,28 @@ impl Line {
     }
 }
 
-/// Whether `c` separates words, which inter-word justification widens:
-/// CSS Text 3's word-separator characters. O(1).
-fn is_word_separator(c: char) -> bool {
-    matches!(
-        c,
-        '\u{20}' | '\u{A0}' | '\u{1361}' | '\u{10100}' | '\u{10101}' | '\u{1039F}' | '\u{1091F}'
-    )
-}
-
-/// Whether `c` belongs to CSS Text 3's block scripts (Bopomofo, Han,
-/// Hangul, Hiragana, Katakana, and Yi) or is wide or fullwidth, which
-/// inter-character justification spaces. O(1).
-fn is_block(c: char) -> bool {
-    let properties = props::get(c);
-    matches!(
-        properties.script,
-        Script::Bopomofo
-            | Script::Han
-            | Script::Hangul
-            | Script::Hiragana
-            | Script::Katakana
-            | Script::Yi
-    ) || matches!(
-        properties.east_asian_width,
-        EastAsianWidth::W | EastAsianWidth::F
-    )
-}
-
 /// The space justification adds after each of `logical`, the clusters of
 /// a line in logical order, to widen its content by `room`: shared
 /// equally by the justification opportunities between its content
 /// clusters, after a word separator (inter-word) and on either side of a
 /// block-script character (inter-character); nothing when it has none.
 /// O(clusters).
-fn justification(text: &str, logical: &[(usize, &Cluster)], room: f32) -> Vec<f32> {
+fn justification(logical: &[(usize, &Cluster)], room: f32) -> Vec<f32> {
     let mut extras = vec![0.0; logical.len()];
     let Some(last) = logical.iter().rposition(|(_, c)| !c.kind.hangs()) else {
         return extras;
     };
-    let first_char = |cluster: &Cluster| text[cluster.range.clone()].chars().next();
-    let block = |cluster: &Cluster| text[cluster.range.clone()].chars().any(is_block);
-    let opportunities: Vec<usize> = (0..last)
-        .filter(|&i| {
-            let (a, b) = (logical[i].1, logical[i + 1].1);
-            first_char(a).is_some_and(is_word_separator) || block(a) || block(b)
-        })
-        .collect();
-    if !opportunities.is_empty() {
-        let each = room / opportunities.len() as f32;
-        for i in opportunities {
-            extras[i] = each;
+    let opportunity = |i: usize| {
+        let (a, b) = (logical[i].1, logical[i + 1].1);
+        a.separator || a.block || b.block
+    };
+    let count = (0..last).filter(|&i| opportunity(i)).count();
+    if count > 0 {
+        let each = room / count as f32;
+        for (i, extra) in extras.iter_mut().enumerate().take(last) {
+            if opportunity(i) {
+                *extra = each;
+            }
         }
     }
     extras
@@ -218,10 +188,16 @@ pub(super) fn metrics(face: &FaceInstance, scale: f32) -> [f32; 3] {
 /// What placing a line reads besides the line.
 pub(super) struct Context<'a> {
     pub text: &'a str,
+    /// The layout's items, and the ellipsis of a line its line limit
+    /// cuts, which takes the index after them.
     pub items: &'a [Item],
+    pub ellipsis: Option<&'a Item>,
     pub spans: &'a [StyleSpan],
     /// The paragraph's embedding level.
     pub level: u8,
+    /// Whether all the paragraph's characters sit at its level, so L1 and
+    /// L2 leave every line's levels at it.
+    pub uniform: bool,
     /// The metrics of a line without glyphs.
     pub empty: [f32; 3],
     /// The width a line that a soft break ends justifies to, if any.
@@ -232,25 +208,37 @@ pub(super) struct Context<'a> {
     pub flags_start: usize,
 }
 
+impl Context<'_> {
+    /// Item `index`, the ellipsis past the items. O(1).
+    pub fn item(&self, index: usize) -> &Item {
+        match self.items.get(index) {
+            Some(item) => item,
+            None => self.ellipsis.expect("an ellipsis piece has its item"),
+        }
+    }
+}
+
 /// The line `broken` placed with its top at `top`, given the levels of
-/// its characters after UAX #9's rule L1: its clusters reordered by L2 at
-/// their first characters' levels, each cluster's glyphs kept in their
-/// shaped order, which is visual, so a run shaped right to left reads
-/// right to left and marks stay with their bases (L3); justified when
-/// the context asks and a soft break ends it, each cluster's extra space
-/// on its logical end's side; its metrics the largest of its pieces'
-/// faces; its glyph runs cut by piece, level, and the span of each
-/// cluster's first character. O(line bytes + glyphs on the line +
-/// clusters × (levels + log spans)), plus the cursor stops of
-/// [`hit::stops`].
+/// its characters after UAX #9's rule L1, or none when the context's
+/// paragraph is uniform: its clusters reordered by L2 at their first
+/// characters' levels, each cluster's glyphs kept in their shaped order,
+/// which is visual, so a run shaped right to left reads right to left and
+/// marks stay with their bases (L3); justified when the context asks and
+/// a soft break ends it, each cluster's extra space on its logical end's
+/// side; its metrics the largest of its pieces' faces; its glyph runs cut
+/// by piece, level, and the span of each cluster's first character. O(line
+/// bytes + glyphs on the line + clusters × levels) for a line of a
+/// paragraph that is not uniform, O(clusters + glyphs on the line) for
+/// one that is, plus O(log spans) for each span change and the cursor
+/// stops of [`hit::stops`].
 pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) -> Line {
     let pieces = &broken.pieces;
     let [ascent, descent, line_gap] = if pieces.is_empty() {
         context.empty
     } else {
         pieces.iter().fold([0.0f32; 3], |max, piece| {
-            let face = &context.items[piece.item].face;
-            let m = metrics(face, piece.scale);
+            let shaped = piece.shaped();
+            let m = metrics(&context.item(shaped.item).face, shaped.scale);
             [max[0].max(m[0]), max[1].max(m[1]), max[2].max(m[2])]
         })
     };
@@ -259,19 +247,31 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
     let logical: Vec<(usize, &Cluster)> = pieces
         .iter()
         .enumerate()
-        .flat_map(|(p, piece)| piece.clusters.iter().map(move |c| (p, c)))
+        .flat_map(|(p, piece)| piece.clusters().iter().map(move |c| (p, c)))
         .collect();
-    let mut cluster_levels = Vec::with_capacity(logical.len());
-    let mut chars = context.text[broken.range.clone()].chars();
-    let (mut at, mut index) = (broken.range.start, 0);
-    for (_, cluster) in &logical {
-        while at < cluster.range.start {
-            let Some(c) = chars.next() else { break };
-            at += c.len_utf8();
-            index += 1;
+    let count = logical.len();
+    // A uniform paragraph's clusters all take its level, and L2 keeps or
+    // reverses them whole.
+    let mut cluster_levels = Vec::new();
+    if !context.uniform {
+        cluster_levels.reserve(count);
+        let mut chars = context.text[broken.range.clone()].chars();
+        let (mut at, mut index) = (broken.range.start, 0);
+        for (_, cluster) in &logical {
+            while at < cluster.range.start {
+                let Some(c) = chars.next() else { break };
+                at += c.len_utf8();
+                index += 1;
+            }
+            cluster_levels.push(levels.get(index).copied().unwrap_or(context.level));
         }
-        cluster_levels.push(levels.get(index).copied().unwrap_or(context.level));
     }
+    let visual = if context.uniform {
+        Vec::new()
+    } else {
+        bidi::visual_order(&cluster_levels)
+    };
+    let reversed = context.uniform && context.level % 2 == 1;
     let hang: f32 = logical
         .iter()
         .rev()
@@ -281,9 +281,9 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
     let content: f32 = logical.iter().map(|(_, c)| c.advance).sum::<f32>() - hang;
     let extras = match context.justify {
         Some(width) if !broken.hard && content < width => {
-            justification(context.text, &logical, width - content)
+            Some(justification(&logical, width - content))
         }
-        _ => vec![0.0; logical.len()],
+        _ => None,
     };
 
     let content_end = logical
@@ -295,47 +295,67 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
 
     let mut x = 0.0;
     let mut runs: Vec<GlyphRun> = Vec::new();
-    let mut clusters = Vec::with_capacity(logical.len());
+    let mut clusters = Vec::with_capacity(count);
     let mut current = None;
-    for k in bidi::visual_order(&cluster_levels) {
+    // The span the last cluster painted in, and its range.
+    let (mut span, mut span_range) = (0, 0..0);
+    // The logical index of the cluster `i`th from the left.
+    let logical_at = |i: usize| match (context.uniform, reversed) {
+        (true, false) => i,
+        (true, true) => count - 1 - i,
+        (false, _) => visual[i],
+    };
+    for i in 0..count {
+        let k = logical_at(i);
         let (p, cluster) = logical[k];
-        let level = cluster_levels[k];
-        let extra = extras[k];
+        let level = if context.uniform {
+            context.level
+        } else {
+            cluster_levels[k]
+        };
+        let extra = extras.as_ref().map_or(0.0, |extras| extras[k]);
         let rtl = level % 2 == 1;
         let glyphs_left = if rtl { x + extra } else { x };
+        let shaped = pieces[p].shaped();
         clusters.push(VisualCluster {
             range: cluster.range.clone(),
             x,
             width: cluster.advance + extra,
             level,
-            stops: hit::stops(context, &pieces[p], cluster, glyphs_left, rtl),
+            stops: if cluster.range.len() > 1 {
+                hit::stops(context, shaped, cluster, glyphs_left, rtl)
+            } else {
+                Vec::new()
+            },
         });
         if cluster.kind != Kind::Break && !cluster.glyphs.is_empty() {
-            let piece = &pieces[p];
-            let item = &context.items[piece.item];
+            let item = context.item(shaped.item);
             // A cluster paints in the span of its first character; the
             // ellipsis in the span it is shaped in.
-            let span = match cluster.kind {
-                Kind::Ellipsis => item.span,
-                _ => context
-                    .spans
-                    .partition_point(|span| span.range.end <= cluster.range.start),
-            };
+            if cluster.kind == Kind::Ellipsis {
+                span = item.span;
+                span_range = 0..0;
+            } else if !span_range.contains(&cluster.range.start) {
+                let spans = context.spans;
+                span = spans.partition_point(|span| span.range.end <= cluster.range.start);
+                span_range = spans[span].range.clone();
+            }
             if current != Some((p, level, span)) {
                 current = Some((p, level, span));
+                let glyphs: usize = pieces[p].clusters().iter().map(|c| c.glyphs.len()).sum();
                 runs.push(GlyphRun {
                     face: item.face.clone(),
                     size: pixels(&context.spans[item.span].style),
                     presentation: item.presentation,
                     span,
                     level,
-                    glyphs: Vec::new(),
+                    glyphs: Vec::with_capacity(glyphs),
                 });
             }
             let glyphs = &mut runs.last_mut().expect("a run was pushed").glyphs;
-            let scale = piece.scale;
+            let scale = shaped.scale;
             let mut pen = glyphs_left;
-            for glyph in &piece.glyphs[cluster.glyphs.clone()] {
+            for glyph in &shaped.glyphs[cluster.glyphs.clone()] {
                 glyphs.push(Glyph {
                     id: glyph.glyph,
                     x: pen + glyph.x_offset as f32 * scale,

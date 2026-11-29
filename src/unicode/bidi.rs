@@ -64,6 +64,7 @@ fn canonical(c: char) -> char {
 }
 
 /// One paragraph's resolved levels.
+#[derive(Clone, Debug)]
 pub struct Paragraph {
     /// The paragraph embedding level.
     pub level: u8,

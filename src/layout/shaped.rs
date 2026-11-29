@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use crate::face::FaceInstance;
 use crate::shape::{self, Direction, Feature, Run, ShapedGlyph};
-use crate::unicode::props::{self, BidiClass, GeneralCategory, LineBreak, Script};
+use crate::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Script};
 
 use super::Style;
 use super::itemize::Presentation;
@@ -68,6 +68,12 @@ pub(super) struct Cluster {
     /// `UNSAFE_TO_BREAK`).
     pub unsafe_before: bool,
     pub kind: Kind,
+    /// Its first character separates words, which inter-word
+    /// justification widens after it.
+    pub separator: bool,
+    /// It holds a block-script character, which inter-character
+    /// justification spaces on either side.
+    pub block: bool,
 }
 
 /// A shaped item, or a piece of one.
@@ -81,42 +87,6 @@ pub(super) struct Shaped {
     pub clusters: Vec<Cluster>,
     /// Pixels per font unit.
     pub scale: f32,
-}
-
-impl Shaped {
-    /// The piece of `self` over `range`, which starts and ends at its
-    /// clusters' boundaries: those clusters with their glyphs. O(log c +
-    /// piece).
-    pub fn slice(&self, range: Range<usize>) -> Shaped {
-        let first = self
-            .clusters
-            .partition_point(|c| c.range.start < range.start);
-        let last = self.clusters.partition_point(|c| c.range.start < range.end);
-        let clusters = &self.clusters[first..last];
-        let glyphs = clusters
-            .iter()
-            .filter(|c| !c.glyphs.is_empty())
-            .fold(None, |span: Option<Range<usize>>, c| {
-                Some(match span {
-                    Some(span) => span.start.min(c.glyphs.start)..span.end.max(c.glyphs.end),
-                    None => c.glyphs.clone(),
-                })
-            })
-            .unwrap_or(0..0);
-        let rebase = |at: usize| at.saturating_sub(glyphs.start);
-        Shaped {
-            item: self.item,
-            glyphs: self.glyphs[glyphs.clone()].to_vec(),
-            clusters: clusters
-                .iter()
-                .map(|c| Cluster {
-                    glyphs: rebase(c.glyphs.start)..rebase(c.glyphs.end),
-                    ..c.clone()
-                })
-                .collect(),
-            scale: self.scale,
-        }
-    }
 }
 
 /// The pixels per em of `style`: its size, or 0 when that is negative or
@@ -207,6 +177,8 @@ pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped
             advance,
             unsafe_before: false,
             kind: Kind::Ellipsis,
+            separator: false,
+            block: false,
         }],
         glyphs: shaped.glyphs,
         scale,
@@ -230,12 +202,42 @@ pub(super) fn is_space(c: char) -> bool {
     c == '\t' || (props::get(c).general_category == GeneralCategory::Zs && c != '\u{A0}')
 }
 
+/// Whether `c` separates words, which inter-word justification widens:
+/// CSS Text 3's word-separator characters. O(1).
+fn is_word_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{20}' | '\u{A0}' | '\u{1361}' | '\u{10100}' | '\u{10101}' | '\u{1039F}' | '\u{1091F}'
+    )
+}
+
+/// Whether `c` belongs to CSS Text 3's block scripts (Bopomofo, Han,
+/// Hangul, Hiragana, Katakana, and Yi) or is wide or fullwidth, which
+/// inter-character justification spaces. O(1).
+fn is_block(c: char) -> bool {
+    let properties = props::get(c);
+    matches!(
+        properties.script,
+        Script::Bopomofo
+            | Script::Han
+            | Script::Hangul
+            | Script::Hiragana
+            | Script::Katakana
+            | Script::Yi
+    ) || matches!(
+        properties.east_asian_width,
+        EastAsianWidth::W | EastAsianWidth::F
+    )
+}
+
 /// The clusters of `glyphs`, shaped from `text[range]` in visual order
 /// (reversed when `rtl`) with cluster values that are byte offsets from
 /// `range.start`: each run of glyphs with one value, in logical order,
 /// takes the characters up to the next, the first from the range's
 /// start. A value out of logical order joins the cluster before it, and a
-/// range without glyphs is one cluster without glyphs. O(glyphs + range).
+/// range without glyphs is one cluster without glyphs. Each cluster's
+/// kind and justification classes come from its characters. O(glyphs +
+/// range).
 fn clusters(
     text: &str,
     range: &Range<usize>,
@@ -262,6 +264,8 @@ fn clusters(
                 advance,
                 unsafe_before: glyph.unsafe_to_break,
                 kind: Kind::Content,
+                separator: false,
+                block: false,
             }),
         }
     }
@@ -272,6 +276,8 @@ fn clusters(
             advance: 0.0,
             unsafe_before: false,
             kind: Kind::Content,
+            separator: false,
+            block: false,
         });
     }
     if let Some(first) = out.first_mut() {
@@ -282,6 +288,8 @@ fn clusters(
         let cluster = &mut out[i];
         cluster.range.end = end;
         let chars = || text[cluster.range.clone()].chars();
+        cluster.separator = chars().next().is_some_and(is_word_separator);
+        cluster.block = chars().any(is_block);
         if chars().all(is_break) {
             cluster.kind = Kind::Break;
             cluster.advance = 0.0;
@@ -336,10 +344,6 @@ mod tests {
             // Right to left, the first logical cluster's glyph is last.
             let first = shaped.clusters[0].glyphs.clone();
             assert_eq!(first, if level == 0 { 0..1 } else { 4..5 });
-            let piece = shaped.slice(3..5);
-            assert_eq!(piece.clusters.len(), 2);
-            assert_eq!(piece.glyphs.len(), 2);
-            assert_eq!(piece.clusters[0].range, 3..4);
         }
         let spaces: Vec<Kind> = shape_range(text, &paragraph, 0, &item(0), &style(&face), 0..2)
             .clusters
