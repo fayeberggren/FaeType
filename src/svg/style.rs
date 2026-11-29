@@ -26,6 +26,7 @@ use super::units::{self, Cursor, Length};
 use crate::paint::{Color, MaskKind, Mode, Space};
 use crate::raster::FillRule;
 use crate::stroke::{Cap, Join};
+use std::sync::Arc;
 
 /// A colour value as declared.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,7 +81,7 @@ pub(super) struct Declarations {
     pub stroke_linecap: Option<Declared<Cap>>,
     pub stroke_linejoin: Option<Declared<Join>>,
     pub stroke_miterlimit: Option<Declared<f32>>,
-    pub stroke_dasharray: Option<Declared<Option<Vec<Length>>>>,
+    pub stroke_dasharray: Option<Declared<Option<Arc<[Length]>>>>,
     pub stroke_dashoffset: Option<Declared<Length>>,
     pub clip_rule: Option<Declared<FillRule>>,
     pub color: Option<Declared<ColorValue>>,
@@ -307,9 +308,9 @@ fn fill_rule(value: &str) -> Option<FillRule> {
     }
 }
 
-/// A `stroke-dasharray`: `none`, or lengths none of which is negative.
-/// O(l).
-fn dasharray(value: &str) -> Option<Option<Vec<Length>>> {
+/// A `stroke-dasharray`: `none`, or lengths none of which is negative,
+/// shared by the styles that take it, so inheriting it is O(1). O(l).
+fn dasharray(value: &str) -> Option<Option<Arc<[Length]>>> {
     if value == "none" {
         return Some(None);
     }
@@ -317,7 +318,7 @@ fn dasharray(value: &str) -> Option<Option<Vec<Length>>> {
     if lengths.is_empty() || lengths.iter().any(|l| l.value < 0.0) {
         return None;
     }
-    Some(Some(lengths))
+    Some(Some(lengths.into()))
 }
 
 /// A mix-blend-mode keyword. O(1).
@@ -808,7 +809,7 @@ pub(super) struct Style {
     pub stroke_linecap: Cap,
     pub stroke_linejoin: Join,
     pub stroke_miterlimit: f32,
-    pub stroke_dasharray: Option<Vec<Length>>,
+    pub stroke_dasharray: Option<Arc<[Length]>>,
     pub stroke_dashoffset: Length,
     pub clip_rule: FillRule,
     /// The resolved `color`.

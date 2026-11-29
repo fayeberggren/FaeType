@@ -583,13 +583,36 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             .work
     };
     // A stroke of zero-length butt dashes draws nothing, but each instance
-    // charges its 2 commands, 2 dash lengths, 2 vertices, and 200,004 dash
-    // steps, 4 units each.
+    // charges its 2 dash lengths resolved, and its 2 commands, 2 dash
+    // lengths, 2 vertices, and 200,004 dash steps stroked, 4 units each.
     let dotted = work(
         r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"
               stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##,
     );
-    assert_eq!(dotted, 3 * 200_010 * 4);
+    assert_eq!(dotted, 3 * (2 + 200_010 * 4));
+    // A dash array is resolved and charged only for a stroked shape.
+    let lengths = "1 ".repeat(4096);
+    let rect = r#"<rect width="10" height="10"/>"#;
+    let unstroked = work(&format!(r#"<g stroke-dasharray="{lengths}">{rect}</g>"#));
+    let stroked = work(&format!(
+        r#"<g stroke-dasharray="{lengths}" stroke="black">{rect}</g>"#
+    ));
+    assert!(unstroked < 1000, "{unstroked}");
+    assert!(stroked > 5 * 4096, "{stroked}");
+    // It is shared by the styles that inherit it, not copied.
+    let context = style::Context {
+        palette: Vec::new(),
+        foreground: [0.0, 0.0, 0.0, 1.0],
+        opentype: false,
+    };
+    let mut declared = style::Declarations::default();
+    assert!(declared.declare("stroke-dasharray", &lengths, false));
+    let parent = style::Style::initial(&context).child(&declared, false, &context);
+    let child = parent.child(&style::Declarations::default(), false, &context);
+    let (Some(a), Some(b)) = (&parent.stroke_dasharray, &child.stroke_dasharray) else {
+        panic!("no dash array");
+    };
+    assert!(std::sync::Arc::ptr_eq(a, b));
     // A fill charges the points it samples and its overlap test's work.
     let filled = work(r#"<path d="M0 0H10V10H0Z M2 2H8V8H2Z"/>"#);
     assert!((10..1000).contains(&filled), "{filled}");

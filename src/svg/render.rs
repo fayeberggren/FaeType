@@ -953,15 +953,21 @@ impl<'a> Compiler<'a> {
         )))
     }
 
-    /// The stroke style of `style` in the viewport, `None` for no stroke.
-    /// O(d) for d dashes.
-    fn stroke_style(&self, style: &Style, viewport: [f64; 2]) -> Option<StrokeStyle> {
+    /// The stroke style of `style` in the viewport, `None` for no stroke;
+    /// each dash length resolved is charged ([`Compiler::spend`]). O(d)
+    /// for d dashes.
+    fn stroke_style(
+        &mut self,
+        style: &Style,
+        viewport: [f64; 2],
+    ) -> Result<Option<StrokeStyle>, Error> {
         let width = style.stroke_width.resolve(Axis::Other, viewport);
         if !(width > 0.0 && width.is_finite()) {
-            return None;
+            return Ok(None);
         }
         let dashes = match &style.stroke_dasharray {
             Some(lengths) => {
+                self.spend(lengths.len() as u64)?;
                 let values: Vec<f32> = lengths
                     .iter()
                     .map(|l| l.resolve(Axis::Other, viewport) as f32)
@@ -974,7 +980,7 @@ impl<'a> Compiler<'a> {
             }
             None => Vec::new(),
         };
-        Some(StrokeStyle {
+        Ok(Some(StrokeStyle {
             width: width as f32,
             cap: style.stroke_linecap,
             join: style.stroke_linejoin,
@@ -982,7 +988,7 @@ impl<'a> Compiler<'a> {
             dashes,
             dash_offset: style.stroke_dashoffset.resolve(Axis::Other, viewport) as f32,
             non_scaling: style.non_scaling_stroke,
-        })
+        }))
     }
 
     /// Fills and strokes shape `node`. O(as for its geometry, fill, and
@@ -1010,7 +1016,9 @@ impl<'a> Compiler<'a> {
                 extent = union(extent, Some(bounds));
             }
         }
-        if let Some(stroke_style) = self.stroke_style(style, state.viewport)
+        // No stroke needs no stroke style.
+        if !matches!(style.stroke, super::style::Paint::None)
+            && let Some(stroke_style) = self.stroke_style(style, state.viewport)?
             && let Some(paint) = self.paint(
                 &style.stroke,
                 style.stroke_opacity,
