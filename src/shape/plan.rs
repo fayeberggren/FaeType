@@ -156,25 +156,32 @@ fn arabic_features(builder: &mut Builder, script: Script) -> usize {
     use super::joining::FEATURES;
     builder.enable(b"stch", 0, 1);
     let stch_stage = builder.stage[GSUB];
-    builder.stage[GSUB] += 1;
+    builder.pause();
     builder.enable(b"ccmp", fflag::MANUAL_ZWJ, 1);
     builder.enable(b"locl", fflag::MANUAL_ZWJ, 1);
-    builder.stage[GSUB] += 1;
+    builder.pause();
     for tag in FEATURES {
         builder.add(tag, 0, 1);
-        builder.stage[GSUB] += 1;
+        builder.pause();
     }
     builder.enable(b"rlig", fflag::MANUAL_ZWJ, 1);
     // HarfBuzz pauses after `rlig` for its presentation-form fallback,
     // for Arabic only.
     if script == Script::Arabic {
-        builder.stage[GSUB] += 1;
+        builder.pause();
     }
     builder.enable(b"rclt", fflag::MANUAL_ZWJ, 1);
     builder.enable(b"calt", fflag::MANUAL_ZWJ, 1);
-    builder.stage[GSUB] += 1;
+    builder.pause();
     builder.enable(b"mset", 0, 1);
     stch_stage
+}
+
+/// What runs between two `GSUB` stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pause {
+    /// The Arabic shaper records the glyphs `stch` decomposed.
+    RecordStch,
 }
 
 /// What a plan depends on.
@@ -276,9 +283,8 @@ pub struct Plan {
     /// The mask of each joining form, by the form's number in
     /// [`joining`](super::joining), 0 for none.
     pub form_masks: [u32; 8],
-    /// The `GSUB` stage after which the Arabic shaper records the glyphs
-    /// `stch` decomposed, when the plan has `stch`.
-    pub stch_stage: Option<usize>,
+    /// What runs after a `GSUB` stage, by stage, in stage order.
+    pub pauses: Vec<(usize, Pause)>,
     /// Whether `GSUB` or `GPOS` has a `mark` feature for the language
     /// system.
     pub has_gpos_mark: bool,
@@ -317,9 +323,15 @@ impl Plan {
 struct Builder {
     infos: Vec<FeatureInfo>,
     stage: [usize; 2],
+    pauses: Vec<(usize, Pause)>,
 }
 
 impl Builder {
+    /// Ends the current `GSUB` stage.
+    fn pause(&mut self) {
+        self.stage[GSUB] += 1;
+    }
+
     fn add(&mut self, tag: &[u8; 4], flags: u8, value: u32) {
         self.add_tag(Tag::new(tag), flags, value);
     }
@@ -457,9 +469,10 @@ pub fn build(
     let mut builder = Builder {
         infos: Vec::new(),
         stage: [0, 0],
+        pauses: Vec::new(),
     };
     builder.enable(b"rvrn", 0, 1);
-    builder.stage[GSUB] += 1;
+    builder.pause();
     match key.direction {
         Direction::LeftToRight => {
             builder.enable(b"ltra", 0, 1);
@@ -720,7 +733,7 @@ pub fn build(
         jamo_masks: [0; 4],
         calt_mask: 0,
         form_masks: [0; 8],
-        stch_stage: None,
+        pauses: builder.pauses,
         has_gpos_mark: false,
         morx_flags: Vec::new(),
         key,
@@ -741,8 +754,8 @@ pub fn build(
     for (form, tag) in super::joining::FEATURES.iter().enumerate() {
         plan.form_masks[form + 1] = plan.one_mask(Tag::new(tag));
     }
-    if plan.one_mask(Tag::new(b"stch")) != 0 {
-        plan.stch_stage = stch_stage;
+    if let (Some(stage), true) = (stch_stage, plan.one_mask(Tag::new(b"stch")) != 0) {
+        plan.pauses.insert(0, (stage, Pause::RecordStch));
     }
     plan.has_gpos_mark = plan.one_mask(Tag::new(b"mark")) != 0;
 

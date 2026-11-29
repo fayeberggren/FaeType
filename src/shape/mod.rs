@@ -43,7 +43,7 @@ pub use buffer::Direction;
 use buffer::{Buffer, GlyphInfo, UNSAFE_TO_BREAK, gprops, scratch, uflag};
 use fallback::ShapeFont;
 pub use plan::Feature;
-use plan::{Plan, PlanKey, Shaper, ZeroMarks};
+use plan::{Pause, Plan, PlanKey, Shaper, ZeroMarks};
 
 /// The characters of context shaping sees on each side of a run, as
 /// HarfBuzz's `CONTEXT_LENGTH`.
@@ -264,7 +264,10 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
         }
         _ => {
             if let Some(t) = tables_of(GSUB) {
-                digest = apply_lookups(t, &plan, &mut buffer, digest);
+                let mut pause = |pause: Pause, _: &Tables, buffer: &mut Buffer| match pause {
+                    Pause::RecordStch => arabic::record_stch(buffer),
+                };
+                digest = apply_lookups(t, &plan, &mut buffer, digest, &mut pause);
             }
         }
     }
@@ -284,7 +287,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
     gpos::position_start(&mut buffer);
     if plan.apply_gpos {
         if let Some(t) = tables_of(GPOS) {
-            apply_lookups(t, &plan, &mut buffer, digest);
+            apply_lookups(t, &plan, &mut buffer, digest, &mut |_, _, _| {});
         }
     }
     if plan.apply_kern {
@@ -575,13 +578,16 @@ fn synthesize_glyph_classes(buffer: &mut Buffer) {
     }
 }
 
-/// Applies the plan's lookups of `t`'s table, stage by stage with the
-/// shaper's pauses between them, and returns the run's digest. O(lookups × n × the lookups' work).
+/// Applies the plan's lookups of `t`'s table, stage by stage, running
+/// the plan's pauses through `pause` after their `GSUB` stages, and
+/// returns the run's digest. O(lookups × n × the lookups' work, plus the
+/// pauses' work).
 fn apply_lookups(
     t: Tables,
     plan: &Plan,
     buffer: &mut Buffer,
     digest: accel::Digest,
+    pause: &mut dyn FnMut(Pause, &Tables, &mut Buffer),
 ) -> accel::Digest {
     let which = t.which;
     let mut context = Context {
@@ -617,9 +623,19 @@ fn apply_lookups(
         if !context.buffer.successful {
             break;
         }
-        // The pause after a stage.
-        if which == GSUB && plan.stch_stage == Some(stage) {
-            arabic::record_stch(context.buffer);
+        if which != GSUB {
+            continue;
+        }
+        let mut paused = false;
+        for &(_, kind) in plan.pauses.iter().filter(|&&(after, _)| after == stage) {
+            pause(kind, &context.t, context.buffer);
+            paused = true;
+        }
+        if paused {
+            // A pause may add glyphs, such as dotted circles.
+            for info in &context.buffer.info {
+                context.s.digest.add(info.glyph);
+            }
         }
     }
     context.s.digest
