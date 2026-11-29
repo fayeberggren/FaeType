@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use crate::face::FaceInstance;
 use crate::shape::{self, Direction, Feature, Run, ShapedGlyph};
+use crate::unicode::bidi;
 use crate::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Script};
 
 use super::Style;
@@ -172,21 +173,25 @@ pub(super) fn pixels(style: &Style) -> f32 {
 }
 
 /// `text[range]`, which lies in `item` of the paragraph
-/// `text[paragraph]`, shaped in the item's face, script, and direction
-/// with `style`'s size, language, and features, which apply to the whole
-/// range; without a face, a cluster per grapheme without glyphs or
-/// advance. O(range × applied lookups), as [`shape::shape`].
+/// `text[paragraph]` of embedding level `paragraph_level`, shaped in the
+/// item's face, script, and direction with `style`'s size, language, and
+/// features, which apply to the whole range; without a face, a cluster
+/// per grapheme without glyphs or advance. O(range × applied lookups), as
+/// [`shape::shape`].
 pub(super) fn shape_range(
     text: &str,
     paragraph: &Range<usize>,
+    paragraph_level: u8,
     index: usize,
     item: &Item,
     style: &Style,
     range: Range<usize>,
 ) -> Shaped {
     let size = pixels(style);
+    let at_level = item.level == paragraph_level;
     let Some(face) = &item.face else {
-        return Shaped::new(index, item, Vec::new(), faceless(text, &range), 0.0);
+        let clusters = faceless(text, &range, at_level);
+        return Shaped::new(index, item, Vec::new(), clusters, 0.0);
     };
     let run = Run {
         text: &text[paragraph.clone()],
@@ -211,7 +216,7 @@ pub(super) fn shape_range(
         .collect();
     let shaped = shape::shape(face, &run, &features);
     let scale = size / f32::from(shaped.units_per_em.max(1));
-    let clusters = clusters(text, &range, &shaped.glyphs, item.rtl(), scale);
+    let clusters = clusters(text, &range, &shaped.glyphs, item.rtl(), scale, at_level);
     Shaped::new(index, item, shaped.glyphs, clusters, scale)
 }
 
@@ -259,9 +264,9 @@ pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped
 }
 
 /// The clusters of `text[range]` drawn by no face: one per grapheme
-/// cluster, without glyphs or advance, of the kind its characters make.
-/// O(range).
-fn faceless(text: &str, range: &Range<usize>) -> Vec<Cluster> {
+/// cluster, without glyphs or advance, of the kind its characters make in
+/// an item `at_level` or not ([`classify`]). O(range).
+fn faceless(text: &str, range: &Range<usize>, at_level: bool) -> Vec<Cluster> {
     let starts = graphemes(&text[range.clone()])
         .map(|at| range.start + at)
         .filter(|&at| at < range.end);
@@ -279,22 +284,24 @@ fn faceless(text: &str, range: &Range<usize>) -> Vec<Cluster> {
     for i in 0..out.len() {
         let end = out.get(i + 1).map_or(range.end, |next| next.range.start);
         out[i].range.end = end;
-        classify(text, &mut out[i]);
+        classify(text, &mut out[i], at_level);
     }
     out
 }
 
-/// Sets `cluster`'s kind and justification classes from its characters:
-/// a separator, white space, or content; its first character a word
-/// separator; any character of a block script. O(cluster).
-fn classify(text: &str, cluster: &mut Cluster) {
+/// Sets `cluster`'s kind and justification classes from its characters,
+/// in an item at its paragraph's embedding level (`at_level`) or not: a
+/// separator, white space that hangs ([`hanging_space`]), or content; its
+/// first character a word separator; any character of a block script.
+/// O(cluster).
+fn classify(text: &str, cluster: &mut Cluster, at_level: bool) {
     let chars = || text[cluster.range.clone()].chars();
     cluster.separator = chars().next().is_some_and(is_word_separator);
     cluster.block = chars().any(is_block);
     if chars().all(is_break) {
         cluster.kind = Kind::Break;
         cluster.advance = 0.0;
-    } else if chars().all(is_space) {
+    } else if chars().all(|c| hanging_space(c, at_level)) {
         cluster.kind = Kind::Space;
     }
 }
@@ -309,11 +316,18 @@ pub(super) fn is_break(c: char) -> bool {
     ) || properties.bidi_class == BidiClass::B
 }
 
-/// Whether `c` is white space that hangs at the end of a line, as CSS
-/// Text 3 (4.1.2) hangs spaces, tabs, and other space separators: a tab
-/// or a `Zs` character other than U+00A0 NO-BREAK SPACE. O(1).
-pub(super) fn is_space(c: char) -> bool {
-    c == '\t' || (props::get(c).general_category == GeneralCategory::Zs && c != '\u{A0}')
+/// Whether `c`, in an item at its paragraph's embedding level
+/// (`at_level`) or not, is white space that hangs at the end of a line.
+/// CSS Text 3 (4.1.2) hangs the tabs, spaces, and other space separators
+/// (`Zs` but U+00A0 NO-BREAK SPACE) that end a line after bidi
+/// reordering. L1 puts those of the classes it resets at the paragraph's
+/// level, so at the line's end; U+202F NARROW NO-BREAK SPACE, of class CS,
+/// keeps its item's level, which puts it there only when that is the
+/// paragraph's. O(1).
+fn hanging_space(c: char, at_level: bool) -> bool {
+    let properties = props::get(c);
+    let space = c == '\t' || (properties.general_category == GeneralCategory::Zs && c != '\u{A0}');
+    space && (at_level || bidi::resets_at_line_end(properties.bidi_class))
 }
 
 /// Whether `c` separates words, which inter-word justification widens:
@@ -350,14 +364,15 @@ fn is_block(c: char) -> bool {
 /// takes the characters up to the next, the first from the range's
 /// start. A value out of logical order joins the cluster before it, and a
 /// range without glyphs is one cluster without glyphs. Each cluster's
-/// kind and justification classes come from its characters. O(glyphs +
-/// range).
+/// kind and justification classes come from its characters, in an item
+/// `at_level` or not ([`classify`]). O(glyphs + range).
 fn clusters(
     text: &str,
     range: &Range<usize>,
     glyphs: &[ShapedGlyph],
     rtl: bool,
     scale: f32,
+    at_level: bool,
 ) -> Vec<Cluster> {
     let count = glyphs.len();
     let mut out: Vec<Cluster> = Vec::new();
@@ -401,7 +416,7 @@ fn clusters(
         let end = out.get(i + 1).map_or(range.end, |next| next.range.start);
         let cluster = &mut out[i];
         cluster.range.end = end;
-        classify(text, cluster);
+        classify(text, cluster, at_level);
     }
     out
 }
@@ -438,7 +453,7 @@ mod tests {
         };
         let paragraph = 0..text.len();
         for level in [0, 1] {
-            let shaped = shape_range(text, &paragraph, 0, &item(level), &style(&face), 2..7);
+            let shaped = shape_range(text, &paragraph, 0, 0, &item(level), &style(&face), 2..7);
             let ranges: Vec<Range<usize>> =
                 shaped.clusters.iter().map(|c| c.range.clone()).collect();
             assert_eq!(ranges, [2..3, 3..4, 4..5, 5..6, 6..7]);
@@ -451,7 +466,7 @@ mod tests {
             let first = shaped.clusters[0].glyphs.clone();
             assert_eq!(first, if level == 0 { 0..1 } else { 4..5 });
         }
-        let spaces: Vec<Kind> = shape_range(text, &paragraph, 0, &item(0), &style(&face), 0..2)
+        let spaces: Vec<Kind> = shape_range(text, &paragraph, 0, 0, &item(0), &style(&face), 0..2)
             .clusters
             .iter()
             .map(|c| c.kind)

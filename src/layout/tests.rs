@@ -344,6 +344,7 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
     let breaker = Breaker {
         text,
         paragraph: 0..text.len(),
+        level: 0,
         items: &[],
         shaped: &shaped,
         order: &order,
@@ -644,6 +645,34 @@ fn lines_align_without_their_hanging_spaces() {
         lefts(&aligned("ab", 0.5, ltr, Align::Right)),
         [[0.0], [0.0]]
     );
+}
+
+#[test]
+fn a_narrow_no_break_space_hangs_only_at_the_paragraph_level() {
+    let ltr = Some(Direction::LeftToRight);
+    // U+202F, of class CS and half an advance wide in Comic Mono, keeps
+    // the level of the Hebrew around it, so after reordering it stands
+    // left of א, not at the line's end: it does not hang, and the line's
+    // glyphs lie inside its width.
+    let text = "\u{5d0}\u{202f}\u{5d1}\u{5d2}";
+    let layout = aligned(text, 1.5, ltr, Align::Right);
+    assert_eq!(
+        texts(&layout, text),
+        ["\u{5d0}\u{202f}", "\u{5d1}", "\u{5d2}"]
+    );
+    assert_eq!(lefts(&layout)[0], [0.0, 0.5]);
+    for line in layout.lines() {
+        for glyph in layout.runs(line).iter().flat_map(|run| run.glyphs()) {
+            let (left, right) = (glyph.x, glyph.x + glyph.advance);
+            assert!(left >= 0.0 && right <= 1.5 * ADVANCE, "{left} {right}");
+        }
+    }
+    // After Latin it takes the paragraph's level, ends the line after
+    // reordering, and hangs past the right edge.
+    let text = "ab\u{202f}cd";
+    let layout = aligned(text, 2.5, ltr, Align::Right);
+    assert_eq!(texts(&layout, text), ["ab\u{202f}", "cd"]);
+    assert_eq!(lefts(&layout)[0], [0.5, 1.5, 2.5]);
 }
 
 #[test]

@@ -429,8 +429,12 @@ accents from `dtls`, both through the ordinary shaping path.
    reordered by L2 whole, a segment's clusters reversed when its level is
    odd; apply alignment and justification at opportunities chosen per
    cluster at shaping (CSS Text 3 word separators, and boundaries next to
-   block-script or wide characters), and record line metrics. A line
-   holds ranges of the layout's segments and glyph runs, each a range of
+   block-script or wide characters), and record line metrics. The white
+   space that ends a line hangs past its width where it ends the line
+   after reordering, as CSS Text 3 hangs spaces, tabs, and other space
+   separators: those L1 resets, and U+202F, of class CS, only in an item
+   at the paragraph's level. A line holds ranges of the layout's
+   segments and glyph runs, each a range of
    a shaping placed by its left edge, so breaking allocates nothing per
    line but where it reshapes a piece, a line has no opportunity that
    fits, or it ends with the ellipsis; a cluster's or glyph's position

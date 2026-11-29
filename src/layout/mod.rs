@@ -214,7 +214,7 @@ impl ParagraphLayout {
                 let style = &spans[item.span].style;
                 let piece = item.range.clone();
                 shaped.push(Arc::new(shape_range(
-                    text, &range, index, item, style, piece,
+                    text, &range, bidi.level, index, item, style, piece,
                 )));
             }
             let uniform = bidi.levels.iter().all(|&level| level == bidi.level);
@@ -302,6 +302,7 @@ impl ParagraphLayout {
             let breaker = Breaker {
                 text,
                 paragraph: range.clone(),
+                level: paragraph.level,
                 items: &self.items,
                 shaped: &self.shaped,
                 order: &prepared.order,

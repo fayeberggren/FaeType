@@ -255,8 +255,10 @@ pub struct Line {
     /// Its glyph runs in the layout's, from left to right
     /// ([`ParagraphLayout::runs`](super::ParagraphLayout::runs)).
     pub(super) runs: Range<usize>,
-    /// The advance of the white space and separators that end it, which
-    /// L1 puts at the paragraph's level, so they sit at its visual end.
+    /// The advance of the white space and separators that hang at its
+    /// end: those of the classes L1 resets to the paragraph's level, and
+    /// U+202F where its item is at that level, so they sit at its visual
+    /// end.
     hang: f32,
     /// Where the separators that end it start: the last offset a cursor
     /// on it takes.

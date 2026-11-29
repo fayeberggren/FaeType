@@ -181,7 +181,9 @@ impl Piece {
 /// What breaking one paragraph reads.
 pub(super) struct Breaker<'a> {
     pub text: &'a str,
+    /// The paragraph's range in the text, and its embedding level.
     pub paragraph: Range<usize>,
+    pub level: u8,
     /// The layout's items and their shaping.
     pub items: &'a [Item],
     pub shaped: &'a [Arc<Shaped>],
@@ -441,6 +443,7 @@ impl<'a> Breaker<'a> {
                 Piece::whole(shape_range(
                     self.text,
                     &self.paragraph,
+                    self.level,
                     index,
                     item,
                     style,
