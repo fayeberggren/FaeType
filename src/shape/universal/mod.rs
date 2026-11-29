@@ -298,6 +298,14 @@ fn is_post_base(info: &GlyphInfo) -> bool {
     )
 }
 
+/// Whether `info` is a later piece of a glyph a multiple substitution
+/// split, which stays where the substitution put it: of a split vowel
+/// the font decomposes, only the first piece is the pre-base vowel, as
+/// the specification says ("Split vowel handling").
+fn later_piece(info: &GlyphInfo) -> bool {
+    info.multiplied() && info.lig_comp() != 0
+}
+
 /// Reorders cluster `start..end` after the basic features, as the
 /// specification's "Glyph reordering" orders it, merging the clusters of
 /// the glyphs each move crosses and charging each move, until the
@@ -305,8 +313,9 @@ fn is_post_base(info: &GlyphInfo) -> bool {
 /// formed) at the start moves after the full base, before the first
 /// glyph that comes after the base or is an explicit virama, else to the
 /// end; then, in logical order, the first glyph `pref` formed, each
-/// pre-base vowel, and each pre-base vowel modifier move before the
-/// base, so each later one goes before the earlier: to the start, or
+/// pre-base vowel, and each pre-base vowel modifier but the
+/// [`later_piece`]s of one move before the base, so each later one goes
+/// before the earlier: to the start, or
 /// after the last explicit virama before them, which they do not cross.
 /// O((end − start) × (1 + the glyphs moved)).
 fn reorder_cluster(buffer: &mut Buffer, start: usize, end: usize) {
@@ -333,7 +342,9 @@ fn reorder_cluster(buffer: &mut Buffer, start: usize, end: usize) {
             continue;
         }
         let formed = !pref && info.shaper_position & PREF != 0;
-        if !formed && !matches!(category(info), Category::VPre | Category::VMPre) {
+        let pre_base =
+            matches!(category(info), Category::VPre | Category::VMPre) && !later_piece(info);
+        if !formed && !pre_base {
             continue;
         }
         pref |= formed;
@@ -442,6 +453,18 @@ mod tests {
         assert_eq!(reordered(pref).0, [3, 2, 1, 0]);
         // A medial before the base moves only when `pref` formed it.
         assert_eq!(reordered(cluster(&[B, MPre])).0, [0, 1]);
+    }
+
+    #[test]
+    fn later_pieces_of_a_split_pre_base_vowel_stay() {
+        let mut split = cluster(&[B, VPre, VPre]);
+        split.info[1].glyph_props |= gprops::MULTIPLIED;
+        split.info[2].glyph_props |= gprops::MULTIPLIED;
+        split.info[2].set_lig_props_for_mark(0, 1);
+        assert_eq!(reordered(split).0, [1, 0, 2]);
+        // Two pre-base vowels of their own both move, the later before
+        // the earlier.
+        assert_eq!(reordered(cluster(&[B, VPre, VPre])).0, [2, 1, 0]);
     }
 
     #[test]
