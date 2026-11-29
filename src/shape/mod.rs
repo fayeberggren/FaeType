@@ -5,8 +5,9 @@
 //! `GSUB` (or `morx` for a face without it), default advances, `GPOS` (or
 //! `kern` and the fallbacks), and the hiding of default-ignorables. Level
 //! 1 has the default and Hangul shapers, level 2 the Arabic and Hebrew
-//! shapers, and level 3 the Indic, Khmer, and Thai shapers; runs of
-//! scripts with the other shapers of level 3 take the default shaper.
+//! shapers, and level 3 the Indic, Khmer, Myanmar, and Thai shapers;
+//! runs of scripts with the other shapers of level 3 take the default
+//! shaper.
 
 pub mod aat;
 pub mod accel;
@@ -22,6 +23,7 @@ pub mod hebrew;
 pub mod indic;
 pub mod joining;
 pub mod khmer;
+pub mod myanmar;
 pub mod normalize;
 pub mod plan;
 pub mod syllable;
@@ -302,6 +304,8 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
                 (Pause::IndicSyllables | Pause::IndicInitial | Pause::IndicFinal, None) => {}
                 (Pause::KhmerSyllables, _) => khmer::setup_syllables(buffer),
                 (Pause::KhmerReorder, _) => khmer::reorder(&plan, t, buffer, circle()),
+                (Pause::MyanmarSyllables, _) => myanmar::setup_syllables(buffer),
+                (Pause::MyanmarReorder, _) => myanmar::reorder(t, buffer, circle()),
             };
             digest = apply_lookups(t, &plan, &mut buffer, digest, &mut pause);
         }
@@ -320,6 +324,9 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
     let adjust_offsets =
         plan.adjust_mark_positioning_when_zeroing && !buffer.direction.is_backward();
     gpos::position_start(&mut buffer);
+    if plan.zero_marks && plan.shaper.zero_marks() == ZeroMarks::ByGdefEarly {
+        zero_mark_widths(&mut buffer, adjust_offsets);
+    }
     if plan.apply_gpos {
         if let Some(t) = tables_of(GPOS) {
             apply_lookups(t, &plan, &mut buffer, digest, &mut |_, _, _| {});
@@ -341,17 +348,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
         }
     }
     if plan.zero_marks && plan.shaper.zero_marks() == ZeroMarks::ByGdefLate {
-        for i in 0..buffer.len() {
-            if buffer.info[i].is_mark() {
-                let pos = &mut buffer.pos[i];
-                if adjust_offsets {
-                    pos.x_offset = pos.x_offset.saturating_sub(pos.x_advance);
-                    pos.y_offset = pos.y_offset.saturating_sub(pos.y_advance);
-                }
-                pos.x_advance = 0;
-                pos.y_advance = 0;
-            }
-        }
+        zero_mark_widths(&mut buffer, adjust_offsets);
     }
     zero_width_default_ignorables(&mut buffer);
     gpos::position_finish_offsets(&mut buffer);
@@ -585,6 +582,7 @@ fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature], run: &Run
         Shaper::Hangul => hangul::setup_masks(plan, buffer),
         Shaper::Indic => indic::setup_masks(buffer),
         Shaper::Khmer => khmer::setup_masks(buffer),
+        Shaper::Myanmar => myanmar::setup_masks(buffer),
         Shaper::Arabic => {
             let before = &run.text[..run.range.start];
             let after = &run.text[run.range.end..];
@@ -683,6 +681,23 @@ fn apply_lookups(
 fn remove_deleted_glyphs(buffer: &mut Buffer) {
     if buffer.info.iter().any(aat::is_deleted) {
         buffer.delete_glyphs_inplace(aat::is_deleted);
+    }
+}
+
+/// Zeroes the advances of `GDEF` marks, moving each back over its
+/// former advance when `adjust_offsets`, so it hangs over the glyph
+/// before it. O(n).
+fn zero_mark_widths(buffer: &mut Buffer, adjust_offsets: bool) {
+    for i in 0..buffer.len() {
+        if buffer.info[i].is_mark() {
+            let pos = &mut buffer.pos[i];
+            if adjust_offsets {
+                pos.x_offset = pos.x_offset.saturating_sub(pos.x_advance);
+                pos.y_offset = pos.y_offset.saturating_sub(pos.y_advance);
+            }
+            pos.x_advance = 0;
+            pos.y_advance = 0;
+        }
     }
 }
 

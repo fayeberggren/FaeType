@@ -45,7 +45,7 @@ impl Feature {
 }
 
 /// The script shapers built: those of levels 1 and 2, and the Indic,
-/// Khmer, and Thai shapers of level 3.
+/// Khmer, Myanmar, and Thai shapers of level 3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shaper {
     Default,
@@ -57,6 +57,7 @@ pub enum Shaper {
     /// Kannada, and Malayalam.
     Indic,
     Khmer,
+    Myanmar,
     /// Thai and Lao.
     Thai,
     /// The default shaper without mark zeroing or fallback positioning,
@@ -78,10 +79,12 @@ pub enum Normalization {
     ComposedDiacriticsNoShortCircuit,
 }
 
-/// When mark advances are zeroed: never, or by `GDEF` after `GPOS`.
+/// When mark advances are zeroed: never, or by `GDEF` before or after
+/// `GPOS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZeroMarks {
     None,
+    ByGdefEarly,
     ByGdefLate,
 }
 
@@ -89,7 +92,9 @@ impl Shaper {
     pub fn normalization(self) -> Normalization {
         match self {
             Shaper::Hangul => Normalization::None,
-            Shaper::Indic | Shaper::Khmer => Normalization::ComposedDiacriticsNoShortCircuit,
+            Shaper::Indic | Shaper::Khmer | Shaper::Myanmar => {
+                Normalization::ComposedDiacriticsNoShortCircuit
+            }
             Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Thai | Shaper::Dumber => {
                 Normalization::ComposedDiacritics
             }
@@ -101,12 +106,16 @@ impl Shaper {
             Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Thai => {
                 ZeroMarks::ByGdefLate
             }
+            Shaper::Myanmar => ZeroMarks::ByGdefEarly,
             Shaper::Hangul | Shaper::Indic | Shaper::Khmer | Shaper::Dumber => ZeroMarks::None,
         }
     }
 
     pub fn fallback_position(self) -> bool {
-        !matches!(self, Shaper::Khmer | Shaper::Thai | Shaper::Dumber)
+        !matches!(
+            self,
+            Shaper::Khmer | Shaper::Myanmar | Shaper::Thai | Shaper::Dumber
+        )
     }
 }
 
@@ -157,7 +166,10 @@ pub fn indic_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
 pub fn unbuilt_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
     use Script::*;
     complex_shaper(script, gsub_script)
-        && !matches!(script, Arabic | Syriac | Hebrew | Khmer | Thai | Lao)
+        && !matches!(
+            script,
+            Arabic | Syriac | Hebrew | Khmer | Myanmar | Thai | Lao
+        )
         && !indic_shaper(script, gsub_script)
 }
 
@@ -170,6 +182,7 @@ fn categorize(script: Script, gsub_script: Option<Tag>) -> Shaper {
         Script::Arabic | Script::Syriac if complex_shaper(script, gsub_script) => Shaper::Arabic,
         _ if indic_shaper(script, gsub_script) => Shaper::Indic,
         Script::Khmer => Shaper::Khmer,
+        Script::Myanmar if complex_shaper(script, gsub_script) => Shaper::Myanmar,
         Script::Thai | Script::Lao => Shaper::Thai,
         _ => Shaper::Default,
     }
@@ -265,6 +278,26 @@ fn khmer_features(builder: &mut Builder) {
     }
 }
 
+/// Adds the Myanmar shaper's features in their stages, as HarfBuzz's
+/// Myanmar shaper orders them after Microsoft's Myanmar specification:
+/// syllables are found before any lookup; `locl` and `ccmp`; reordering;
+/// `rphf`, `pref`, `blwf`, and `pstf` each alone, all within syllables;
+/// then `pres`, `abvs`, `blws`, and `psts` over the run with the common
+/// features. The shaper's own features match ZWJ as a glyph. O(1).
+fn myanmar_features(builder: &mut Builder) {
+    builder.pause_with(Pause::MyanmarSyllables);
+    builder.enable(b"locl", fflag::PER_SYLLABLE, 1);
+    builder.enable(b"ccmp", fflag::PER_SYLLABLE, 1);
+    builder.pause_with(Pause::MyanmarReorder);
+    for tag in [b"rphf", b"pref", b"blwf", b"pstf"] {
+        builder.enable(tag, fflag::MANUAL_ZWJ | fflag::PER_SYLLABLE, 1);
+        builder.pause();
+    }
+    for tag in [b"pres", b"abvs", b"blws", b"psts"] {
+        builder.enable(tag, fflag::MANUAL_ZWJ, 1);
+    }
+}
+
 /// What runs between two `GSUB` stages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pause {
@@ -280,6 +313,10 @@ pub enum Pause {
     KhmerSyllables,
     /// The Khmer shaper's reordering, right after.
     KhmerReorder,
+    /// The Myanmar shaper finds syllables, before any lookup of its own.
+    MyanmarSyllables,
+    /// The Myanmar shaper's reordering, after `locl` and `ccmp`.
+    MyanmarReorder,
 }
 
 /// What a plan depends on.
@@ -629,6 +666,7 @@ pub fn build(
         Shaper::Arabic => stch_stage = Some(arabic_features(&mut builder, key.script)),
         Shaper::Indic => indic_features(&mut builder),
         Shaper::Khmer => khmer_features(&mut builder),
+        Shaper::Myanmar => myanmar_features(&mut builder),
         _ => {}
     }
     builder.enable(b"Buzz", 0, 1);
@@ -657,7 +695,8 @@ pub fn build(
     }
     if matches!(shaper, Shaper::Indic | Shaper::Khmer) {
         // Uniscribe applies no `liga` to Indic or Khmer text, as
-        // HarfBuzz's shapers have it; a user may.
+        // HarfBuzz's shapers have it, though it does to Myanmar; a user
+        // may.
         builder.enable(b"liga", 0, 0);
     }
     for feature in &key.features {

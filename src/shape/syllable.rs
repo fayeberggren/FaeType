@@ -68,9 +68,9 @@ pub fn setup(buffer: &mut Buffer, syllables: &[(usize, u8)]) {
 }
 
 /// Whether `u` is a generic base, which takes marks as a consonant does
-/// in Khmer text: a Unicode `Consonant_Placeholder` outside the script's
-/// own block, or a generic base of Microsoft's Myanmar specification;
-/// the dotted circle is apart. O(1).
+/// in Khmer and Myanmar text: a Unicode `Consonant_Placeholder` outside
+/// the scripts' own blocks, or a generic base of Microsoft's Myanmar
+/// specification; the dotted circle is apart. O(1).
 pub fn is_generic_base(u: u32) -> bool {
     matches!(
         u,

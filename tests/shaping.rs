@@ -15,9 +15,9 @@
 //! with a mark and that `hb-shape` shapes without `--bot` is counted
 //! apart too: FæType treats a run that starts its text as the start of a
 //! paragraph, where such a mark takes a dotted circle (`docs/design.md`,
-//! Paragraph layout); but such a line runs when the Indic or Khmer
-//! shaper gives the mark a dotted circle anyway, as the start of a
-//! broken cluster.
+//! Paragraph layout); but such a line runs when the Indic, Khmer, or
+//! Myanmar shaper gives the mark a dotted circle anyway, as the start of
+//! a broken cluster.
 //! FæType shapes in font units; at `--font-size`, the
 //! suite scales the result by HarfBuzz's fixed-point rule, which matches
 //! HarfBuzz except where it rounds GPOS variation deltas at the scaled
@@ -36,7 +36,7 @@ use faetype::face::{Face, FaceInstance};
 use faetype::shape::indic::{category, machine};
 use faetype::shape::plan::{self, Feature};
 use faetype::shape::tag;
-use faetype::shape::{Direction, Run, ShapedRun, khmer, shape};
+use faetype::shape::{Direction, Run, ShapedRun, khmer, myanmar, shape};
 use faetype::tables::cff::{Cff, Index};
 use faetype::tables::layout::Table;
 use faetype::tables::{Tag, u16_at};
@@ -699,6 +699,9 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
         && match script {
             _ if plan::indic_shaper(script, chosen_script) => starts_broken_cluster(&input),
             Script::Khmer => khmer::starts_broken_syllable(&input),
+            Script::Myanmar if plan::complex_shaper(script, chosen_script) => {
+                myanmar::starts_broken_syllable(&input)
+            }
             _ => false,
         };
     if leading_mark && !options.bot && face.glyph('\u{25CC}').is_some() && !broken_start {

@@ -18,9 +18,9 @@ use super::{Direction, Feature, Run, shape};
 /// jamo ᄀ and ᅡ to 31 and 32 and the syllable 가 to 33, the Hebrew
 /// shin, shin dot, and shin with shin dot (U+FB2A) to 40–42,
 /// Devanagari KA, SSA, RA, the virama, I, II, and the dotted circle to
-/// 43–49, Thai KO KAI, MAI EK, NIKHAHIT, and SARA AA to 55–58, and Khmer
-/// KA, E, COENG, and RO to 59–62; glyphs 34–39, 50–54, and 63–64 are
-/// unmapped, for substitutions.
+/// 43–49, Thai KO KAI, MAI EK, NIKHAHIT, and SARA AA to 55–58, Khmer KA,
+/// E, COENG, and RO to 59–62, and Myanmar KA, E, and I to 65–67; glyphs
+/// 34–39, 50–54, and 63–64 are unmapped, for substitutions.
 const MAP: &[(u32, u16)] = &[
     (0x20, 27),
     (0x301, 28),
@@ -47,8 +47,11 @@ const MAP: &[(u32, u16)] = &[
     (0x17C1, 60),
     (0x17D2, 61),
     (0x179A, 62),
+    (0x1000, 65),
+    (0x1031, 66),
+    (0x102D, 67),
 ];
-const GLYPHS: u16 = 65;
+const GLYPHS: u16 = 68;
 
 /// The advance of `glyph`: 100 + 10 × its ID, so tests can tell glyphs
 /// apart by advance.
@@ -1052,4 +1055,47 @@ fn khmer_syllables_bound_their_own_features() {
         ids(&khmer(&face(&[]), "\u{1780} \u{17D2}")),
         [59, 27, 49, 61]
     );
+}
+
+#[test]
+fn myanmar_moves_vowel_e_before_its_consonant() {
+    let shaped = run_in(&face(&[]), "\u{1000}\u{1031}", Script::Myanmar, "", &[]);
+    assert_eq!(glyphs(&shaped), [66, 65]);
+    assert!(shaped.iter().all(|g| g.1 == 0));
+}
+
+#[test]
+fn myanmar_zeroes_marks_before_gpos() {
+    // `dist` gives the vowel sign I, a mark, 7 units of advance back
+    // after the Myanmar shaper zeroes it; the default shaper, which an
+    // old `mymr` font takes, zeroes it after GPOS.
+    let mut single_pos = Bytes::default();
+    single_pos
+        .u16(1)
+        .u16(8)
+        .u16(0x0004)
+        .i16(7)
+        .bytes(&coverage1(&[67]));
+    let tables = |script: &[u8; 4]| {
+        let gpos = layout_table_for(
+            script,
+            &[(b"dist", &[0])],
+            &[],
+            &[lookup(1, vec![single_pos.0.clone()])],
+        );
+        let gsub = layout_table_for(script, &[], &[], &[]);
+        face(&[
+            (b"GDEF", gdef(&[(67, 67, 3)])),
+            (b"GPOS", gpos),
+            (b"GSUB", gsub),
+        ])
+    };
+    let advances = |face: &FaceInstance| -> Vec<i32> {
+        run_in(face, "\u{1000}\u{102D}", Script::Myanmar, "", &[])
+            .iter()
+            .map(|g| g.2)
+            .collect()
+    };
+    assert_eq!(advances(&tables(b"mym2")), [i32::from(advance(65)), 7]);
+    assert_eq!(advances(&tables(b"mymr")), [i32::from(advance(65)), 0]);
 }
