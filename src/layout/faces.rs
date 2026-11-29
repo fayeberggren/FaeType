@@ -14,6 +14,7 @@
 //! A family list's first face is the one [`FontCollection::match_face`]
 //! gives, else the first of its text chain.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
@@ -78,6 +79,9 @@ pub(super) struct Chain {
     pub faces: Vec<FaceInstance>,
     pub colour: Vec<bool>,
     pub emoji: Vec<FaceInstance>,
+    /// Whether a face's glyph has a colour presentation, by the face's
+    /// index and the glyph, as the text order has asked.
+    glyphs: RefCell<HashMap<(usize, u16), bool>>,
 }
 
 impl Chain {
@@ -92,7 +96,19 @@ impl Chain {
             faces,
             colour,
             emoji,
+            glyphs: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Whether `glyph` of face `index` has a colour presentation
+    /// ([`color::has_color_glyph`]), tested once per chain. O(1) after
+    /// the first test of the pair.
+    pub fn colour_glyph(&self, index: usize, glyph: u16) -> bool {
+        *self
+            .glyphs
+            .borrow_mut()
+            .entry((index, glyph))
+            .or_insert_with(|| color::has_color_glyph(self.faces[index].face(), glyph))
     }
 }
 

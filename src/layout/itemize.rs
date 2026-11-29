@@ -25,7 +25,6 @@
 
 use std::ops::Range;
 
-use crate::color;
 use crate::face::FaceInstance;
 use crate::tables::cmap::Variant;
 use crate::unicode::normalize::{self, Form};
@@ -196,8 +195,8 @@ fn base_glyph(face: &FaceInstance, base: char, selector: Option<char>) -> Option
 /// family list, the face discovery's last fallback step gives it; else
 /// the first in that order that covers its base; else the span's first
 /// face. O(faces × (cluster + log faces)), plus [`color::has_color_glyph`]
-/// for each face with colour glyphs when the cluster is an emoji character
-/// in text presentation, and the resolver's work.
+/// once per chain for each face with colour glyphs and each base glyph of
+/// an emoji character in text presentation, and the resolver's work.
 fn face_of(
     cluster: &str,
     resolver: &mut Resolver,
@@ -231,11 +230,11 @@ fn face_of(
         Order::Text => {
             let mut ranked: Vec<(bool, &FaceInstance)> = faces
                 .iter()
-                .zip(&chain.colour)
-                .map(|(face, &colour)| {
+                .enumerate()
+                .map(|(index, face)| {
                     let glyph = base_glyph(face, base, selector);
-                    let drawn = colour
-                        && glyph.is_some_and(|glyph| color::has_color_glyph(face.face(), glyph));
+                    let drawn = chain.colour[index]
+                        && glyph.is_some_and(|glyph| chain.colour_glyph(index, glyph));
                     (drawn, face)
                 })
                 .collect();
