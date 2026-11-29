@@ -3,7 +3,7 @@
 //! builder: accumulation, one invocation per walk, adding each cell's area
 //! and cover with atomic integer adds, and resolution, one invocation per
 //! coverage row, writing four 8-bit values per word. Both read a
-//! [`RasterBatch`](super::RasterBatch)'s words and the scratch, and do the
+//! [`RasterBatch`]'s words and the scratch, and do the
 //! CPU executor's integer arithmetic ([`super::accumulate`],
 //! [`super::resolve`]) operation for operation, so their coverage equals
 //! [`CpuRasterizer`](super::CpuRasterizer)'s bit for bit; integer addition
@@ -15,7 +15,7 @@
 //!
 //! | Part | Layout |
 //! |---|---|
-//! | Workgroup | [`WORKGROUP`] × 1 × 1 invocations; invocation x takes record `first` + x of the sequence, and invocations past `count` do nothing |
+//! | Workgroup | [`WORKGROUP`] × 1 × 1 invocations; invocation x takes the walk or row whose record starts at word `first` + x × [`WALK_WORDS`] or [`ROW_WORDS`] of the input, and those from `count` on do nothing |
 //! | [`INPUT_BINDING`] | Read-only storage buffer of `u32`: the words [`RasterBatch::words`](super::RasterBatch::words) lays out |
 //! | [`SCRATCH_BINDING`] | Read-write storage buffer of `i32`, [`SCRATCH`](super::SCRATCH) bytes: a sequence's accumulation cells from word 0, then its coverage, four 8-bit values per word, rows padded to whole words |
 //! | Push constants | [`Push`], 16 bytes at offset 0 |
@@ -23,6 +23,10 @@
 //! For each sequence of a batch, [`plan`] gives the clear of its cells and
 //! the dispatches of each kernel, and [`coverage`] where each of its jobs'
 //! coverage lies for the copies into the pages.
+//!
+//! The atomics take `Device` scope, so a device that enables the
+//! `vulkanMemoryModel` feature must enable `vulkanMemoryModelDeviceScope`
+//! too (VUID-RuntimeSpirv-vulkanMemoryModel-06265).
 //!
 //! Nothing beyond Vulkan 1.2, which SPIR-V 1.5 needs, is required of the
 //! device: the kernels compute in 32-bit integers, and 32-bit atomic adds
@@ -204,20 +208,27 @@ pub struct Coverage {
     pub height: u32,
 }
 
-/// The coverage of job `index` of `batch`. O(1).
+/// The coverage of job `index` of `batch`; `None` for a job of no pixels,
+/// which has none to copy, as a copy's extent may not be 0. A strip's job
+/// holds its tiles side by side, tile t's coverage
+/// [`TILE`](crate::strips::TILE) × t bytes after the job's, each copied into
+/// its own slot of the strip page. O(1).
 ///
 /// # Panics
 ///
 /// When `batch` has no job `index`.
-pub fn coverage(batch: &RasterBatch, index: usize) -> Coverage {
+pub fn coverage(batch: &RasterBatch, index: usize) -> Option<Coverage> {
     let job = &batch.jobs[index];
+    if job.width == 0 || job.height == 0 {
+        return None;
+    }
     let sequence = &batch.sequences[job.sequence as usize];
-    Coverage {
+    Some(Coverage {
         offset: 4 * (u64::from(sequence.cells) + u64::from(job.coverage)),
         row_length: 4 * job.out_stride(),
         width: job.width,
         height: job.height,
-    }
+    })
 }
 
 /// ⌊`n` / `d`⌋ and the remainder, in [0, `d`), for `d` > 0, dividing

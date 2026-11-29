@@ -596,11 +596,11 @@ FæType's own kernel builder (`shader`) writes from Rust:
 
 | Part | Layout |
 |---|---|
-| Workgroup | 64 × 1 × 1 invocations (`gpu::WORKGROUP`); invocation x takes walk or row `first` + x, and those past `count` do nothing |
+| Workgroup | 64 × 1 × 1 invocations (`gpu::WORKGROUP`); invocation x takes the walk or row whose record, 9 or 2 words, starts at word `first` + x times its size, and those from `count` on do nothing |
 | Set 0, binding 0 | Read-only storage buffer of `u32`: the batch's words |
 | Set 0, binding 1 | Read-write storage buffer of `i32`: the scratch, a sequence's cells from word 0, then its coverage |
 | Push constants | 16 bytes (`gpu::Push`): the first walk's or row's word, the count, the job table's word, and the coverage's first scratch word |
-| Per sequence | `gpu::plan`: the bytes of cells to clear, then each kernel's dispatches, split at 65,535 workgroups, Vulkan's least `maxComputeWorkGroupCount[0]`, and needing no dependency among themselves; `gpu::coverage`: each job's byte offset and padded row length in the scratch for the copy |
+| Per sequence | `gpu::plan`: the bytes of cells to clear, then each kernel's dispatches, split at 65,535 workgroups, Vulkan's least `maxComputeWorkGroupCount[0]`, and needing no dependency among themselves; `gpu::coverage`: each job's byte offset and padded row length in the scratch for the copy, none for a job of no pixels; a strip's tiles lie side by side, each copied into its own slot |
 
 The kernels compute in 32-bit integers with 32-bit atomic adds on a storage
 buffer, so they need no optional device feature, and divide only
@@ -610,7 +610,9 @@ its gap winding, so the same two kernels fill both. FæType has no Vulkan
 dependency: the caller creates the pipelines and buffers, records the
 clears, dispatches, and copies with the dependencies in [Atlas](#atlas), and
 samples the pages. SPIR-V 1.5 needs Vulkan 1.2, and the dependencies need
-Vulkan 1.3 or `VK_KHR_synchronization2`. The scalar CPU executor,
+Vulkan 1.3 or `VK_KHR_synchronization2`; the atomics take `Device` scope,
+so a device that enables `vulkanMemoryModel` enables
+`vulkanMemoryModelDeviceScope` too. The scalar CPU executor,
 `CpuRasterizer`, runs the same integer arithmetic and is the reference that
 tests compare the GPU output with, bit for bit.
 

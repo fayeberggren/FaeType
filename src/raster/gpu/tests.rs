@@ -89,15 +89,15 @@ fn plans_each_sequence_s_clear_and_dispatches() {
     let fourth = coverage(&batch, 3);
     assert_eq!(
         fourth,
-        Coverage {
+        Some(Coverage {
             offset: 4 * u64::from(second.cells),
             row_length: 256,
             width: 256,
             height: 256,
-        }
+        })
     );
     assert_eq!(
-        coverage(&batch, 1).offset,
+        coverage(&batch, 1).unwrap().offset,
         4 * u64::from(batch.sequences[0].cells) + 4 * 64 * 256
     );
 }
@@ -156,13 +156,17 @@ fn pads_coverage_rows_to_whole_words() {
     assert_eq!(cells, 10 * 3 + 20 * 8);
     assert_eq!(
         coverage(&batch, 1),
-        Coverage {
+        Some(Coverage {
             offset: 4 * u64::from(cells + 3 * 3),
             row_length: 8,
             width: 5,
             height: 2,
-        }
+        })
     );
+    // A job of no pixels has no coverage to copy.
+    batch.push(0, 4, FillRule::NonZero, false, 0, &[], [0, 0]);
+    batch.push(4, 0, FillRule::NonZero, false, 0, &[], [0, 0]);
+    assert_eq!((coverage(&batch, 2), coverage(&batch, 3)), (None, None));
 }
 
 /// The kernels' modules, decoded once.
@@ -221,7 +225,9 @@ fn on_the_gpu(batch: &RasterBatch, random: &mut Random) -> (Vec<Vec<u8>>, u64) {
         }
         let bytes: Vec<u8> = scratch.iter().flat_map(|word| word.to_le_bytes()).collect();
         for index in sequence.jobs.clone() {
-            let copy = coverage(batch, index as usize);
+            let Some(copy) = coverage(batch, index as usize) else {
+                continue;
+            };
             let (width, row_length) = (copy.width as usize, copy.row_length as usize);
             out[index as usize] = (0..copy.height as usize)
                 .flat_map(|row| {
