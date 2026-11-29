@@ -232,12 +232,14 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<Option<u16>
 /// together are exactly those [`glyph`] maps to a glyph below
 /// `glyph_count`: through U+F000 too for a Symbol subtable, through Mac OS
 /// Roman for a 1/0 one, and for ASCII only for another 1/*. Ranges come in
-/// no order and may overlap. A format 4 segment or format 12 or 13 group
-/// starting at or below the end of an earlier one is read only past that
-/// end, as [`glyph`]'s binary search would rarely reach it, so a malformed
-/// subtable cannot make the walk repeat code points. O(s + n) for s
-/// segments or groups and n code points of formats 0, 4, 6, and 10;
-/// formats 12 and 13 report each group as one range.
+/// no order and may overlap; consecutive codes come as one range. A format
+/// 4 segment or format 12 or 13 group starting at or below the end of an
+/// earlier one is read only past that end, as [`glyph`]'s binary search
+/// would rarely reach it, so a malformed subtable cannot make the walk
+/// repeat code points. O(s + n) for s segments or groups and n code points
+/// of formats 0, 6, and 10 and of format 4 segments with glyph arrays;
+/// format 4 segments without one, and format 12 and 13 groups, take O(1)
+/// each.
 pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl FnMut(u32, u32)) {
     let Some((offset, format, how)) = choice.subtable else {
         return;
@@ -263,8 +265,48 @@ pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl 
             }
         }
     };
+    let mut runs = Runs {
+        cover: &mut codes,
+        run: None,
+    };
     // A malformed subtable stops the walk at its first bad read.
-    let _ = codes_in(data, offset as usize, format, glyph_count, &mut codes);
+    let _ = codes_in(data, offset as usize, format, glyph_count, &mut runs);
+    runs.finish();
+}
+
+/// Ranges of codes being reported, each joined to the one before when
+/// they are adjacent, and passed on when the next is not.
+struct Runs<'a> {
+    cover: &'a mut dyn FnMut(u32, u32),
+    run: Option<(u32, u32)>,
+}
+
+impl Runs<'_> {
+    /// Covers `first` to `last` inclusive. O(1).
+    fn range(&mut self, first: u32, last: u32) {
+        match &mut self.run {
+            Some((_, end)) if end.checked_add(1) == Some(first) => *end = last,
+            run => {
+                if let Some((from, to)) = run.replace((first, last)) {
+                    (self.cover)(from, to);
+                }
+            }
+        }
+    }
+
+    /// Covers `code` when `glyph` is below `glyph_count` and not 0. O(1).
+    fn code(&mut self, code: u32, glyph: u32, glyph_count: u16) {
+        if glyph != 0 && glyph < u32::from(glyph_count) {
+            self.range(code, code);
+        }
+    }
+
+    /// Passes on the last range. O(1).
+    fn finish(&mut self) {
+        if let Some((from, to)) = self.run.take() {
+            (self.cover)(from, to);
+        }
+    }
 }
 
 /// [`coverage`] in the subtable's own codes. O(as for [`coverage`]).
@@ -273,18 +315,16 @@ fn codes_in(
     offset: usize,
     format: u16,
     glyph_count: u16,
-    cover: &mut dyn FnMut(u32, u32),
+    runs: &mut Runs,
 ) -> Result<()> {
-    let valid = |glyph: u32| glyph != 0 && glyph < u32::from(glyph_count);
-    let mut single = |code: u32, glyph: u32| {
-        if valid(glyph) {
-            cover(code, code);
-        }
-    };
     match format {
         0 => {
             for code in 0..256 {
-                single(code, u32::from(data[offset + 6 + code as usize]));
+                runs.code(
+                    code,
+                    u32::from(data[offset + 6 + code as usize]),
+                    glyph_count,
+                );
             }
         }
         4 => {
@@ -297,21 +337,29 @@ fn codes_in(
             let mut next = 0u32;
             for index in 0..segments {
                 let end = u32::from(u16_at(data, ends + 2 * index)?);
-                let start = u32::from(u16_at(data, starts + 2 * index)?).max(next);
+                let segment_start = u32::from(u16_at(data, starts + 2 * index)?);
+                let start = segment_start.max(next);
                 let delta = u16_at(data, deltas + 2 * index)?;
                 let range = usize::from(u16_at(data, ranges + 2 * index)?);
-                let segment_start = u32::from(u16_at(data, starts + 2 * index)?);
-                for code in start..=end {
-                    let glyph = if range == 0 {
-                        (code as u16).wrapping_add(delta)
-                    } else {
-                        let at = ranges + 2 * index + range + 2 * (code - segment_start) as usize;
-                        match u16_at(data, at)? {
+                if range == 0 {
+                    delta_codes(start, end, delta, glyph_count, runs);
+                } else if start <= end {
+                    // The glyph array's entries for `start` to `end`, as
+                    // far as the table holds them.
+                    let first = ranges + 2 * index + range + 2 * (start - segment_start) as usize;
+                    let count = (end - start + 1) as usize;
+                    let held = count.min(data.len().saturating_sub(first) / 2);
+                    let entries = data.get(first..first + 2 * held).unwrap_or_default();
+                    for (code, entry) in (start..).zip(entries.chunks_exact(2)) {
+                        let glyph = match u16::from_be_bytes([entry[0], entry[1]]) {
                             0 => 0,
                             glyph => glyph.wrapping_add(delta),
-                        }
-                    };
-                    single(code, u32::from(glyph));
+                        };
+                        runs.code(code, u32::from(glyph), glyph_count);
+                    }
+                    if held < count {
+                        return Err(TRUNCATED);
+                    }
                 }
                 next = next.max(end + 1);
             }
@@ -321,7 +369,7 @@ fn codes_in(
             let count = u32::from(u16_at(data, offset + 8)?);
             for index in 0..count {
                 let glyph = u16_at(data, offset + 10 + 2 * index as usize)?;
-                single(first + index, u32::from(glyph));
+                runs.code(first + index, u32::from(glyph), glyph_count);
             }
         }
         10 => {
@@ -331,10 +379,8 @@ fn codes_in(
                 let Some(code) = first.checked_add(index).filter(|&c| c <= 0x10_ffff) else {
                     break;
                 };
-                single(
-                    code,
-                    u32::from(u16_at(data, offset + 20 + 2 * index as usize)?),
-                );
+                let glyph = u16_at(data, offset + 20 + 2 * index as usize)?;
+                runs.code(code, u32::from(glyph), glyph_count);
             }
         }
         12 | 13 => {
@@ -362,13 +408,32 @@ fn codes_in(
                     continue;
                 };
                 if low <= high {
-                    cover(low as u32, high as u32);
+                    runs.range(low as u32, high as u32);
                 }
             }
         }
         _ => return Err(TRUNCATED),
     }
     Ok(())
+}
+
+/// Covers the codes `first` to `last` of a format 4 segment without a
+/// glyph array, whose glyph is the code plus `delta` modulo 65536, that
+/// map below `glyph_count` and not to 0: at most two ranges, the codes
+/// before the glyph wraps past 65535 and those after. O(1).
+fn delta_codes(first: u32, last: u32, delta: u16, glyph_count: u16, runs: &mut Runs) {
+    let (first, last) = (i64::from(first), i64::from(last));
+    let (delta, count) = (i64::from(delta), i64::from(glyph_count));
+    // Code c maps to c + shift, from c = low to c = high.
+    for (shift, low, high) in [
+        (delta, first, last.min(0xffff - delta)),
+        (delta - 0x1_0000, first.max(0x1_0000 - delta), last),
+    ] {
+        let (low, high) = (low.max(1 - shift), high.min(count - 1 - shift));
+        if low <= high {
+            runs.range(low as u32, high as u32);
+        }
+    }
 }
 
 /// What format 14 maps `c` followed by `selector` to. O(log v + log m)
@@ -650,6 +715,21 @@ mod tests {
     fn coverage_lists_what_glyph_maps() {
         let segments = format4(&[(0x20, 0x7e, -29, &[]), (0xe0, 0xe2, 0, &[7, 0, 9])]);
         assert_coverage_agrees(&cmap(&[(3, 1, segments.clone())]), 0x60);
+        // Consecutive codes come as one range.
+        let data = cmap(&[(3, 1, segments.clone())]);
+        let mut ranges = Vec::new();
+        coverage(&data, &choose(&data).unwrap(), 0x60, |first, last| {
+            ranges.push((first, last));
+        });
+        assert_eq!(ranges, [(0x20, 0x7c), (0xe0, 0xe0), (0xe2, 0xe2)]);
+        // A glyph array cut short ends the walk at its first missing entry.
+        let mut data = cmap(&[(3, 1, format4(&[(0x41, 0x44, 0, &[5, 6, 7, 8])]))]);
+        data.truncate(data.len() - 3);
+        let mut ranges = Vec::new();
+        coverage(&data, &choose(&data).unwrap(), 9, |first, last| {
+            ranges.push((first, last));
+        });
+        assert_eq!(ranges, [(0x41, 0x42)]);
         // A glyph count of 9 drops glyph 9 and those of 0x5d–0x7e.
         assert_coverage_agrees(&cmap(&[(3, 1, segments)]), 9);
         let groups = format12(&[(0, 5, 0), (0x41, 0x43, 5), (0x1f600, 0x1f6ff, 100)], 12);
@@ -657,6 +737,10 @@ mod tests {
         assert_coverage_agrees(&cmap(&[(3, 10, groups)]), 7);
         let constant = format12(&[(0x100, 0x1ff, 3), (0x300, 0x301, 0)], 13);
         assert_coverage_agrees(&cmap(&[(0, 4, constant)]), 4);
+        // A segment whose glyphs wrap past 65535 to 0 and on.
+        let wrapping = format4(&[(0x10, 0x30, -0x20, &[]), (0x31, 0x40, 0x20, &[])]);
+        assert_coverage_agrees(&cmap(&[(3, 1, wrapping.clone())]), u16::MAX);
+        assert_coverage_agrees(&cmap(&[(3, 1, wrapping)]), 0x18);
         let symbol = format4(&[(0x2000, 0x2000, 1, &[]), (0xf041, 0xf043, 0x10, &[])]);
         assert_coverage_agrees(&cmap(&[(3, 0, symbol)]), u16::MAX);
         let mut format0 = Bytes::default();

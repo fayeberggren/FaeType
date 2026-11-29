@@ -1029,7 +1029,7 @@ lowered. What the rows count beyond their names:
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0.9 ×) | within (0.97 ×) |
 | `stretch` to a 10-repetition assembly | 3,000 | — | within (0.4 ×) | within (0.5 ×) |
-| Cold discovery scan | 120,000 per face | — | 1.7 × over | 1.8 × over |
+| Cold discovery scan | 120,000 per face | — | 1.7 × over | 1.7 × over |
 | Warm start (index valid) | 2 × 10⁶ | — | 8.9 × over | 9.0 × over |
 
 ## Tests
