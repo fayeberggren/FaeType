@@ -623,6 +623,17 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
             "glyph {glyph}"
         );
     }
+    // The load past the cap stops one unit past what the glyph had left,
+    // not at the end of its 2¹⁴ visits.
+    let mut scratch = Scratch::default();
+    assert_eq!(
+        render(&instance, 2, &STYLE, &mut scratch),
+        Err(Error::Graph("decoding work"))
+    );
+    assert_eq!(
+        scratch.work(),
+        MAX_DECODE_WORK - u64::from(roots) * root + 1
+    );
 }
 
 #[test]

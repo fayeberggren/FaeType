@@ -68,10 +68,11 @@ pub const MAX_COMPILED: usize = 16 << 20;
 
 /// The most decoding work one glyph may spend: each distinct glyph's
 /// outline load, by its decoder work ([`Scratch::work`]) whether it
-/// succeeds or fails, charged when it ends; on every visit the commands
-/// transformed and the points the flattening samples; and each varied
-/// field's delta, at the store's most regions per delta set, charged
-/// before its paint table decodes, with four for every clip-box lookup.
+/// succeeds or fails, the load stopping once that passes what is left;
+/// on every visit the commands transformed and the points the flattening
+/// samples; and each varied field's delta, at the store's most regions
+/// per delta set, charged before its paint table decodes, with four for
+/// every clip-box lookup.
 /// 2²², a template choice: the most any glyph of Noto Color Emoji's
 /// COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji,
 /// and test fonts spends is 151,705 at 20 px per em and 219,007 at
@@ -624,18 +625,24 @@ impl Compiler<'_, '_> {
 
     /// The outline of `glyph` under `transform` as a shape, and what it
     /// covers; `None` when its outline fails. Each glyph's outline loads
-    /// once per compilation, in font units, and its overlap test runs on
-    /// its first flattening of positive area; every load's decoder work,
-    /// every visit's commands transformed, and every point sampled count
-    /// against [`MAX_DECODE_WORK`], and the points sampled may not pass
-    /// what is left of [`MAX_COMPILED`] either. O(c + n) for c commands and
-    /// n points sampled, plus the first load and the first overlap test.
+    /// once per compilation, in font units, within what is left of
+    /// [`MAX_DECODE_WORK`], and its overlap test runs on its first
+    /// flattening of positive area; every load's decoder work, every
+    /// visit's commands transformed, and every point sampled count against
+    /// [`MAX_DECODE_WORK`], and the points sampled may not pass what is
+    /// left of [`MAX_COMPILED`] either. O(c + n) for c commands and n
+    /// points sampled, plus the first load and the first overlap test.
     fn shape(&mut self, glyph: u16, transform: &Affine) -> Result<Option<(Shape, Extent)>, Error> {
         if !self.outlines.contains_key(&glyph) {
             let mut commands = Vec::new();
+            // The load stops once its work passes what is left, which then
+            // abandons the glyph, or the most one load may spend.
+            let left = MAX_DECODE_WORK
+                .saturating_sub(self.work)
+                .min(outline::MAX_WORK);
             let loaded = self
                 .instance
-                .outline(glyph, IDENTITY, self.scratch, &mut commands)
+                .outline_within(glyph, IDENTITY, self.scratch, &mut commands, left)
                 .ok();
             // The decoder's work, whether the load succeeded or failed.
             self.spend(self.scratch.work())?;
