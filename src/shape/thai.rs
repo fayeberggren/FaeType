@@ -37,8 +37,9 @@ fn is_above_base_mark(u: u32) -> bool {
 /// above-base marks before it: `<0E14, 0E4B, 0E33>` becomes `<0E14,
 /// 0E4D, 0E4B, 0E32>`. A NIKHAHIT typed as such does not move. The
 /// NIKHAHIT is a mark of combining class 0, and the clusters it crosses,
-/// or else the base's, merge with the SARA AM's. O(n + Σ marks moved
-/// over).
+/// or else the preceding glyph's, merge with the SARA AM's. O(n): a mark
+/// is passed over by one SARA AM at most, since the SARA AA after it
+/// stops the next.
 pub fn preprocess(buffer: &mut Buffer) {
     if !buffer.info.iter().any(|info| is_sara_am(info.codepoint)) {
         return;
@@ -57,17 +58,18 @@ pub fn preprocess(buffer: &mut Buffer) {
         if !buffer.output_info(nikhahit) || !buffer.replace_chars(1, &[sara_am.codepoint - 1]) {
             break;
         }
-        let end = buffer.out_len;
-        let out = buffer.out_info();
-        let mut start = end - 2;
-        while start > 0 && is_above_base_mark(out[start - 1].codepoint) {
-            start -= 1;
-        }
-        if start + 2 < end {
-            buffer.merge_out_clusters(start, end);
-            buffer.out_info_mut()[start..end - 1].rotate_right(1);
-        } else if start > 0 {
-            buffer.merge_out_clusters(start - 1, end);
+        // The output ends with the NIKHAHIT at `at` and the SARA AA.
+        let at = buffer.out_len - 2;
+        let marks = buffer.out_info()[..at]
+            .iter()
+            .rev()
+            .take_while(|info| is_above_base_mark(info.codepoint))
+            .count();
+        if marks > 0 {
+            buffer.merge_out_clusters(at - marks, at + 2);
+            buffer.out_info_mut()[at - marks..=at].rotate_right(1);
+        } else if at > 0 {
+            buffer.merge_out_clusters(at - 1, at + 2);
         }
     }
     buffer.sync();
