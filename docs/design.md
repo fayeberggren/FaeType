@@ -43,7 +43,7 @@ configuration.
 | Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision and grid fitting | — |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation | — |
-| Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, and Hebrew shapers, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | The Indic, Khmer, Myanmar, Universal Shaping Engine, and Thai/Lao shapers |
+| Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, Hebrew, and Indic shapers, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | The Khmer, Myanmar, Universal Shaping Engine, and Thai/Lao shapers |
 | Paragraph layout | `layout` | Itemisation by script, face, bidi level, and style span; breaking with the line limit and its ellipsis; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Itemisation by presentation; colour changes that split only painted runs; re-breaking from cached runs; styles by family list through discovery |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
@@ -182,7 +182,10 @@ face instance and size.
 
 1. **Normalise.** Decompose, reorder marks by canonical combining class, and
    recompose only where the font lacks the decomposed glyphs or has the
-   composed one; Indic clusters are never recomposed. O(n).
+   composed one; the Indic shaper decomposes wherever the font has the parts,
+   even when it has the composed glyph, keeps Devanagari RRA, Bengali RRA and
+   RHA, and Tamil AU whole, and recomposes no split vowel sign but Bengali
+   YYA. O(n).
 2. **Map** code points to glyphs through `cmap`, with format 14 for variation
    selectors. At an odd bidi level a character with a `Bidi_Mirroring_Glyph`
    maps to its mirror when the font has it, and every other character of the
@@ -214,7 +217,7 @@ face instance and size.
    | Default | Latin, Greek, Cyrillic, Armenian, Georgian, CJK, and every script without complex shaping |
    | Arabic | Arabic and Syriac: joining states from `ArabicShaping.txt`, `isol`/`init`/`medi`/`fina`, mark reordering (MCM), stretching for the Syriac Abbreviation Mark; `stch` stretching starts an exact fit at the enclosed text's start; the Alaph takes `fin2`/`fin3` by Unicode's rules S2/S3, after any non-joining character |
    | Hebrew | Composition fallbacks for presentation forms when the font has no `mark` feature; `GPOS` only when it chose the `hebr` script, else `kern` and the fallbacks |
-   | Indic | Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam: syllable state machine, base consonant search, reph, pre-base matra reordering, halant forms, the `nukt`…`psts` feature stages for `dev2`-style and legacy `deva`-style tags |
+   | Indic | Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam: dotted circles in vowel sequences that spoof letters (`IndicShapingInvalidCluster.txt`); syllable state machine with dotted circles in broken clusters; base consonant search; reph (Ra + halant, Ra + halant + ZWJ in Telugu, Malayalam's dot reph) and pre-base-reordering forms; pre-base matra reordering; halant forms; the basic features `nukt`…`cjct` one stage each and the presentation features `init`…`haln` together, within syllables, for `dev2`-style and legacy `deva`-style tags; no `liga` unless asked for |
    | Khmer, Myanmar | Their syllable machines and reordering |
    | Universal Shaping Engine | Balinese, Javanese, Tibetan, Sinhala, Tai Tham, Batak, the joining scripts Adlam, Chorasmian, Hanifi Rohingya, Mandaic, Manichaean, Mongolian, N'Ko, Old Uyghur, Phags-pa, Psalter Pahlavi, and Sogdian, whose `isol`/`init`/`medi`/`fina` masks come from `ArabicShaping.txt` joining states as in the Arabic shaper, in place of USE's position-based forms, as HarfBuzz's USE shaper sets them (`hb-ot-shaper-use.cc`, `hb-ot-shaper-arabic-joining-list.hh`), and every other USE script: USE categories from Unicode data with Microsoft's `IndicSyllabicCategory-Additional.txt` and `IndicPositionalCategory-Additional.txt` overrides, cluster validation with dotted-circle insertion from `IndicShapingInvalidCluster.txt` |
    | Thai, Lao | `sara am` decomposition, mark ordering |
@@ -254,7 +257,7 @@ HarfBuzz shapes in full, such as Nastaliq, shape in full here too:
 |---|---|
 | Nested contextual lookups | 64 levels |
 | Input sequences and ligature components | Longer than 64 glyphs do not match |
-| Syllables | Longer than 64 glyphs are cut (`HB_MAX_SYLLABLE_LENGTH`) |
+| Syllables | Longer than 64 glyphs are cut into pieces of 64, their glyphs merged into one cluster (`HB_MAX_SYLLABLE_LENGTH`) |
 | Glyph buffer | 256 × the run's input length, and never less than 65,536 glyphs |
 | Operations | 4096 × the run's input length, and never less than 65,536 |
 
@@ -769,7 +772,9 @@ last value run the same code on every level.
     backends and font backends, fonts FæType rejects, `FeatureVariations`
     1.1's lookup variations, which OpenType 1.9 does not define, lines whose
     run starts with a mark that `hb-shape` shapes without `--bot`, where
-    FæType treats the run as starting its paragraph, lines that remove
+    FæType treats the run as starting its paragraph, unless the Indic shaper
+    gives that mark a dotted circle anyway as the start of a broken cluster,
+    lines that remove
     default-ignorables present in their input, and the lines of shapers not
     built yet.
 

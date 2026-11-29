@@ -83,6 +83,7 @@ checked against its SHA-256 and unpacked when it is a `.tgz` or `.zip` archive.
 | `harfbuzz` | harfbuzz/harfbuzz at `6aa278829ef3`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tests/layout.rs`, `tests/fitting.rs`, `tools/ucd-gen/`, `tests/math.rs` |
 | `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs` |
 | `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs` |
+| `ms-font-tools` | microsoft/font-tools at `27a31fa6e5ba`: `USE/IndicShapingInvalidCluster.txt` | MIT | `src/shape/vowel.rs`'s unit test |
 | `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/outline-reference.py`, `tools/bitmap-reference.py`, `tools/colr-instances.py`, `tools/math-reference.py` |
 | `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs` |
 | `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs` |
