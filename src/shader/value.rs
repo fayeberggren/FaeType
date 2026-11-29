@@ -1,7 +1,8 @@
 //! Typed value handles. Each is an index into the kernel being built;
 //! operators and methods on them append operations to it, so kernel code
 //! reads as ordinary Rust integer arithmetic. Literals convert with
-//! `From`, so `x.min(1)` and `2 * x` work.
+//! `From`, so `x.min(1)` and `2 * x` work. Each operation records one
+//! value, O(d) for nesting depth d, as its operands' scopes are checked.
 //!
 //! The operators keep Rust's meaning: `+`, `-`, and `*` wrap, and `>>`
 //! shifts an `I32` arithmetically. An `I32`'s `/` and `%` are `OpSDiv`,

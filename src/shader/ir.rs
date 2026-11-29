@@ -399,6 +399,7 @@ impl State {
         });
     }
 
+    /// O(d) for nesting depth d.
     fn begin_if(&mut self, condition: Value) {
         self.check_use(condition);
         self.open_block(OpenKind::Then { condition });
@@ -493,12 +494,14 @@ pub struct Var<T> {
 }
 
 impl<T: Handle> Var<T> {
+    /// Its value here. O(d) for nesting depth d.
     pub fn get(&self) -> T {
         T::wrap(with(|state| {
             state.define(T::SCALAR, Expr::Load(Place::Var(self.index)))
         }))
     }
 
+    /// Gives it `value`. O(d) for nesting depth d.
     pub fn set(&self, value: T) {
         with(|state| state.store(Place::Var(self.index), value.value()));
     }
@@ -525,7 +528,7 @@ pub struct Buffer<T> {
 }
 
 impl<T: Element> Buffer<T> {
-    /// The element at `index`.
+    /// The element at `index`. O(d) for nesting depth d.
     pub fn load(&self, index: U32) -> T::Handle {
         T::Handle::wrap(with(|state| {
             state.define(
@@ -538,7 +541,7 @@ impl<T: Element> Buffer<T> {
         }))
     }
 
-    /// Writes the element at `index`.
+    /// Writes the element at `index`. O(d) for nesting depth d.
     pub fn store(&self, index: U32, value: T::Handle) {
         let place = Place::Buffer {
             buffer: self.index,
@@ -551,6 +554,7 @@ impl<T: Element> Buffer<T> {
 impl Buffer<i32> {
     /// Adds `value` to the element at `index` atomically, at device scope
     /// with relaxed memory semantics, and returns the element's old value.
+    /// O(d) for nesting depth d.
     pub fn atomic_add(&self, index: U32, value: I32) -> I32 {
         I32::wrap(with(|state| {
             if state.buffers[self.index].access == Access::Read {
@@ -570,7 +574,7 @@ impl Buffer<i32> {
 
 impl Builder {
     /// The invocation's index in the dispatch along x,
-    /// `GlobalInvocationId.x`.
+    /// `GlobalInvocationId.x`. O(d) for nesting depth d.
     pub fn invocation_x(&mut self) -> U32 {
         U32::wrap(with(|state| state.define(Scalar::U32, Expr::InvocationX)))
     }
@@ -616,7 +620,7 @@ impl Builder {
 
     /// Runs `then` when `condition` holds and `otherwise` when it does not.
     /// Values computed in either branch stay in it; a [`Var`] carries one
-    /// out.
+    /// out. O(d) for nesting depth d, besides the branches.
     pub fn if_(
         &mut self,
         condition: Bool,
@@ -630,19 +634,22 @@ impl Builder {
         with(State::end_if);
     }
 
-    /// Runs `then` when `condition` holds.
+    /// Runs `then` when `condition` holds. O(d) for nesting depth d,
+    /// besides `then`.
     pub fn if_then(&mut self, condition: Bool, then: impl FnOnce(&mut Builder)) {
         self.if_(condition, then, |_| {});
     }
 
-    /// Runs `body` until a [`Builder::break_if`] in it leaves.
+    /// Runs `body` until a [`Builder::break_if`] in it leaves. O(n) for n
+    /// statements of the body, besides `body`.
     pub fn loop_(&mut self, body: impl FnOnce(&mut Builder)) {
         with(|state| state.open_block(OpenKind::Loop));
         body(self);
         with(State::end_loop);
     }
 
-    /// Leaves the innermost loop when `condition` holds.
+    /// Leaves the innermost loop when `condition` holds. O(d) for nesting
+    /// depth d.
     pub fn break_if(&mut self, condition: Bool) {
         with(|state| {
             if !state.in_loop() {
@@ -653,7 +660,7 @@ impl Builder {
         });
     }
 
-    /// A function variable starting at `init`.
+    /// A function variable starting at `init`. O(d) for nesting depth d.
     pub fn var<T: Handle>(&mut self, init: T) -> Var<T> {
         let index = with(|state| {
             state.vars.push(T::SCALAR);

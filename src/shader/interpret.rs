@@ -298,7 +298,8 @@ const BUILT_IN_GLOBAL_INVOCATION_ID: u32 = 28;
 
 impl Module {
     /// Decodes `words`, a SPIR-V 1.5 module of the subset with one
-    /// `GLCompute` entry point. O(w) for w words.
+    /// `GLCompute` entry point. O(w + t × l) for w words, t branch targets,
+    /// and l labels, each target found among the labels.
     pub fn parse(words: &[u32]) -> Result<Module, String> {
         if words.len() < 5 || words[0] != 0x0723_0203 || words[1] != 0x0001_0500 {
             return Err("not a SPIR-V 1.5 module".into());
@@ -470,7 +471,7 @@ impl Module {
                     initial[id as usize] = Val::Ptr(match class {
                         STORAGE_FUNCTION if in_function => {
                             if !matches!(pointee_type, Some(Type::Int | Type::Bool)) {
-                                return Err(format!("variable {id} of an unscalar type"));
+                                return Err(format!("variable {id} of a non-scalar type"));
                             }
                             vars += 1;
                             Ptr::Var(vars as u32 - 1)
@@ -755,8 +756,10 @@ impl Module {
     /// Runs `groups` workgroups with the push-constant bytes `push` and
     /// the storage buffers `buffers`, each its set, its binding, and its
     /// words, interleaving the invocations in an order `random` draws;
-    /// returns the instructions run. O(i + b) for i instructions run and b
-    /// words of the written buffers, whose accesses the race check tracks.
+    /// returns the instructions run. O(i + b + n × B) for i instructions
+    /// run, b words of the written buffers, whose accesses the race check
+    /// tracks, and n invocations, each starting from a copy of the B values
+    /// of the module's ID bound.
     pub fn dispatch(
         &self,
         groups: u32,

@@ -211,7 +211,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The ID of the type `key`, emitted with what it is made of on first
-    /// use. O(1) amortized, plus the push constants' words on first use.
+    /// use. O(1) amortised, plus the push constants' words on first use.
     fn type_id(&mut self, key: TypeKey) -> u32 {
         if let Some(&id) = self.types.get(&key) {
             return id;
