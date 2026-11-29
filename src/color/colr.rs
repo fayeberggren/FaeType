@@ -198,25 +198,56 @@ pub fn render(
     let Some(compiled) = compile(instance, glyph, style, scratch)? else {
         return Ok(Rendered::Absent);
     };
-    let Extent::Rect([x0, y0, x1, y1]) = compiled.extent else {
+    let Some(area) = picture_area(compiled.extent)? else {
         return Ok(Rendered::Nothing);
+    };
+    let picture = paint::execute(&compiled.ops, area, Space::Linear, style.size)?;
+    Ok(Rendered::Picture(ColorPicture {
+        picture,
+        x: area.x,
+        y: area.y,
+    }))
+}
+
+/// The device pixels of the picture `extent` covers, `None` when it
+/// covers none or is unbounded, and [`paint::Error::Size`] past
+/// [`MAX_SIDE`] a side. O(1).
+fn picture_area(extent: Extent) -> Result<Option<Raster>, Error> {
+    let Extent::Rect([x0, y0, x1, y1]) = extent else {
+        return Ok(None);
     };
     let (left, top, right, bottom) = (x0.floor(), y0.floor(), x1.ceil(), y1.ceil());
     let side = f64::from(MAX_SIDE);
     if !(right - left <= side && bottom - top <= side) {
         return Err(Error::Paint(paint::Error::Size));
     }
-    let area = Raster {
+    Ok(Some(Raster {
         x: left as i32,
         y: top as i32,
         width: (right - left) as u32,
         height: (bottom - top) as u32,
+    }))
+}
+
+/// The most fill work any fill or clip of the `COLR` presentation of
+/// `glyph` in `style` takes, as [`render`] compiles it and as the paint
+/// pipeline counts it within the picture ([`paint::fill_work`]), without
+/// drawing it: 0 when it draws nothing, `None` when the face has none,
+/// and the limit's [`Error`] when the compilation or the picture's size
+/// passes one. O(as for [`render`]'s compilation, and each shape's points
+/// and lines).
+pub fn fill_work(
+    instance: &FaceInstance,
+    glyph: u16,
+    style: &Style,
+    scratch: &mut Scratch,
+) -> Result<Option<u64>, Error> {
+    let Some(compiled) = compile(instance, glyph, style, scratch)? else {
+        return Ok(None);
     };
-    let picture = paint::execute(&compiled.ops, area, Space::Linear)?;
-    Ok(Rendered::Picture(ColorPicture {
-        picture,
-        x: area.x,
-        y: area.y,
+    Ok(Some(match picture_area(compiled.extent)? {
+        Some(area) => paint::fill_work(&compiled.ops, area),
+        None => 0,
     }))
 }
 

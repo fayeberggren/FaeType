@@ -439,7 +439,7 @@ impl Compiler<'_> {
             width: iw as u32,
             height: ih as u32,
         };
-        let (image, work) = paint::execute_image(&ops, area, Space::Srgb, self.work)?;
+        let (image, work) = paint::execute_image(&ops, area, Space::Srgb, self.size, self.work)?;
         self.work = work;
         self.image_bytes += (image.width() as u64) * (image.height() as u64) * 4;
         if self.image_bytes > paint::MEMORY {

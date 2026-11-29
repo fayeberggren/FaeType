@@ -578,9 +578,16 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             opentype: false,
         };
         let root = render::Root::Document;
-        render::compile(&document, &context, root, &crate::paint::IDENTITY, 400.0)
-            .unwrap()
-            .work
+        render::compile(
+            &document,
+            &context,
+            root,
+            &crate::paint::IDENTITY,
+            400.0,
+            20.0,
+        )
+        .unwrap()
+        .work
     };
     // A stroke of zero-length butt dashes draws nothing, but each instance
     // charges its 2 dash lengths resolved, and its 2 commands, 2 dash
@@ -840,4 +847,44 @@ fn unresolved_palette_variables_without_fallbacks_are_unset() {
         .unwrap()
         .unwrap();
     assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);
+}
+
+#[test]
+fn a_fill_past_its_size_limit_abandons_the_document() {
+    // A zigzag of n lines down 16 px, even-odd so supersampled: each line
+    // crosses 64 raster rows, 520 units. 20,000 take 1.04 × 10⁷, past the
+    // fill-work limit of a picture drawn in 16 px, 3.2 × 10⁶, as a fill,
+    // as a clip, and stroked, a stroke's outline filled as a shape is, and
+    // within that of one drawn in 256 px; 2,000 fill the 16 px picture.
+    let zigzag = |n: usize| {
+        let mut d = String::from("M0 0");
+        for _ in 0..n / 2 {
+            d.push_str(" l0.0005 16 l0.0005 -16");
+        }
+        d
+    };
+    let document = |body: String| {
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">{body}</svg>"#)
+    };
+    let fill = |n| document(format!(r#"<path fill-rule="evenodd" d="{}"/>"#, zigzag(n)));
+    let clip = |n| {
+        document(format!(
+            r#"<clipPath id="c"><path clip-rule="evenodd" d="{}"/></clipPath>
+               <rect width="16" height="16" clip-path="url(#c)"/>"#,
+            zigzag(n)
+        ))
+    };
+    let stroke = |n| {
+        document(format!(
+            r#"<path fill="none" stroke="black" stroke-width="0.01" d="{}"/>"#,
+            zigzag(n)
+        ))
+    };
+    let refused = Err(Error::Paint(crate::paint::Error::Fill));
+    for svg in [fill(20_000), clip(20_000), stroke(20_000)] {
+        assert_eq!(try_draw(&svg, 16, 16).map(|_| ()), refused);
+        assert_eq!(try_draw(&svg, 256, 256).map(|_| ()), Ok(()));
+    }
+    assert_eq!(try_draw(&fill(2_000), 16, 16).map(|_| ()), Ok(()));
+    assert!(20_000 * 520 > crate::paint::max_fill_work(16.0));
 }

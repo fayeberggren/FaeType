@@ -195,9 +195,10 @@ impl SvgDocument {
     }
 
     /// Draws the document into the device pixels `area`, its CSS pixels
-    /// mapped to device pixels by `transform`. O(e + s + o × p) for e
-    /// elements and s path segments drawn, and o ops each covering p
-    /// pixels.
+    /// mapped to device pixels by `transform`, each fill and clip within
+    /// the fill-work limit of the area's longer side
+    /// ([`paint::max_fill_work`]). O(e + s + o × p) for e elements and s
+    /// path segments drawn, and o ops each covering p pixels.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
         let context = Context {
             palette: Vec::new(),
@@ -205,9 +206,11 @@ impl SvgDocument {
             opentype: false,
         };
         let viewport = f64::from(area.width) * f64::from(area.height);
-        let compiled =
-            render::compile(self, &context, render::Root::Document, transform, viewport)?;
-        let (picture, _) = paint::execute_spent(&compiled.ops, area, Space::Srgb, compiled.work)?;
+        let size = area.width.max(area.height) as f32;
+        let root = render::Root::Document;
+        let compiled = render::compile(self, &context, root, transform, viewport, size)?;
+        let (picture, _) =
+            paint::execute_spent(&compiled.ops, area, Space::Srgb, size, compiled.work)?;
         Ok(picture)
     }
 
@@ -222,10 +225,11 @@ impl SvgDocument {
     /// Draws the element with id `id` as SVG-in-OpenType draws a glyph:
     /// as a `use` of it in the root's coordinate system, whose viewport is
     /// `em` units square, with CPAL `palette` and the text's `foreground`
-    /// colour, its units mapped to device pixels by `transform`. Returns
-    /// the picture and the device pixel of its top-left corner, or `None`
-    /// when there is no such element or it draws nothing. O(as for
-    /// `render`).
+    /// colour, its units mapped to device pixels by `transform`, each fill
+    /// and clip within the fill-work limit of the pixels per em it draws
+    /// at ([`paint::max_fill_work`]). Returns the picture and the device
+    /// pixel of its top-left corner, or `None` when there is no such
+    /// element or it draws nothing. O(as for `render`).
     pub(crate) fn render_element(
         &self,
         id: &str,
@@ -249,12 +253,14 @@ impl SvgDocument {
         let s = (transform[0] * transform[0] + transform[1] * transform[1]).sqrt()
             * (transform[2] * transform[2] + transform[3] * transform[3]).sqrt();
         let viewport = em * em * s;
+        let size = viewport.sqrt() as f32;
         let compiled = render::compile(
             self,
             &context,
             render::Root::Element(node, em),
             transform,
             viewport,
+            size,
         )?;
         let Some([x0, y0, x1, y1]) = compiled.extent else {
             return Ok(None);
@@ -273,7 +279,8 @@ impl SvgDocument {
         if area.width == 0 || area.height == 0 {
             return Ok(None);
         }
-        let (picture, _) = paint::execute_spent(&compiled.ops, area, Space::Srgb, compiled.work)?;
+        let (picture, _) =
+            paint::execute_spent(&compiled.ops, area, Space::Srgb, size, compiled.work)?;
         Ok(Some((picture, area.x, area.y)))
     }
 }

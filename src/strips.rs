@@ -15,7 +15,7 @@
 //!
 //! [`fill_work`] counts what filling a raster takes in whichever form the
 //! path renderer fills it, so its producers can bound it
-//! ([`crate::raster::MAX_WORK`]) before any job runs.
+//! ([`crate::raster::max_work`]) before any job runs.
 
 use std::ops::Range;
 

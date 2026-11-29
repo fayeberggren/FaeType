@@ -31,10 +31,13 @@
 //! [`WORK_MARGIN`] of decoder work, and at the default location flatten
 //! at [`FLATTEN_SIZE`] px per em within [`MAX_FLATTENED`] /
 //! [`FLATTEN_MARGIN`] points, take the overlap test there within
-//! [`overlap::MAX_WORK`] / [`OVERLAP_MARGIN`], and fill there within
-//! [`raster::MAX_WORK`] / [`FILL_MARGIN`], drawing itself and not
-//! `.notdef`, so each limit keeps that margin over real fonts. It prints
-//! its own count and the heaviest glyphs.
+//! [`overlap::MAX_WORK`] / [`OVERLAP_MARGIN`]; and at each of
+//! [`FILL_SIZES`] px per em fill within [`raster::max_work`] /
+//! [`FILL_MARGIN`], drawing itself and not `.notdef`, and stroked, as a
+//! path drawn at that size, within [`raster::PATH_WORK`] ×
+//! [`raster::max_work`] / [`STROKE_MARGIN`], so each limit keeps that
+//! margin over real fonts. It prints its own count, the heaviest glyphs, and the
+//! least margin at each size.
 //!
 //! A suite whose data is absent prints "not run".
 
@@ -54,6 +57,7 @@ use faetype::outline::{Command, IDENTITY, MAX_WORK};
 use faetype::overlap;
 use faetype::raster::{self, FillRule};
 use faetype::strips::{self, Tiling};
+use faetype::stroke::{Cap, Join, StrokeStyle, stroke};
 use faetype::tables::Tag;
 
 /// Glyphs the comparison skips, by set and file name, every glyph for an
@@ -647,10 +651,15 @@ const FLATTEN_MARGIN: usize = 32;
 /// color-fonts' noto_flags CFF build, spends 1,703,340.
 const OVERLAP_MARGIN: u64 = 8;
 
-/// The margin every real glyph's fill keeps under [`raster::MAX_WORK`] at
-/// [`FLATTEN_SIZE`]: the heaviest, glyph 383 of Selawik's variable build,
-/// takes 75,039,296.
+/// The sizes every glyph fills at and every glyph's outline is stroked
+/// at, in pixels per em; the margin each glyph's fill keeps under
+/// [`raster::max_work`] there, and each stroke's under
+/// [`raster::PATH_WORK`] times that, at least 8.4 and 6.4 now; and
+/// the strokes' width in ems.
+const FILL_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
 const FILL_MARGIN: u64 = 4;
+const STROKE_MARGIN: u64 = 2;
+const STROKE_WIDTH: f32 = 1.0 / 25.0;
 
 /// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
 /// the TTFs' copies. O(f log f) for f files.
@@ -698,14 +707,16 @@ impl Peak {
 }
 
 /// The heaviest glyphs seen: the most decoder work, the most points
-/// sampled flattening at [`FLATTEN_SIZE`], and the most overlap-test and
-/// fill work there.
+/// sampled flattening at [`FLATTEN_SIZE`], and the most overlap-test work
+/// there; and at each of [`FILL_SIZES`] the greatest share of its limit a
+/// fill and a stroke take, in 2⁻²⁰.
 #[derive(Default)]
 struct Peaks {
     work: Peak,
     points: Peak,
     overlap: Peak,
-    fill: Peak,
+    fills: [Peak; FILL_SIZES.len()],
+    strokes: [Peak; FILL_SIZES.len()],
 }
 
 /// The default location, each axis's extremes, and each named instance
@@ -723,10 +734,13 @@ fn locations(face: &Face) -> Vec<Vec<(Tag, f32)>> {
     locations
 }
 
-/// Every glyph of `path`'s faces, named `name`, at each location against
-/// the limits, and at the default location flattened at
-/// [`FLATTEN_SIZE`]. O(f × l × g × (w + n)) for f faces, l locations, g
-/// glyphs, w work units, and n points sampled each.
+/// Every glyph of `path`'s faces, named `name`, at each location within
+/// the decoder-work limit, and at the default location flattened at
+/// [`FLATTEN_SIZE`] with its overlap test there, and filled and stroked at
+/// each of [`FILL_SIZES`] ([`check_fill`], [`check_stroke`]). O(f × l × g
+/// × w + f × g × (n + v + z × r)) for f faces, l locations, g glyphs, w
+/// work units each, n points sampled, v units of overlap-test work, z
+/// sizes, and r, a fill's and a stroke's cost.
 fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks) {
     let data = fs::read(path).unwrap();
     let faces = faetype::container::faces(&data).unwrap_or(1);
@@ -762,10 +776,12 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
                 }
                 commands.clear();
                 let transform = [scale, 0.0, 0.0, -scale, 0.0, 0.0];
-                let Ok(info) = instance.outline(glyph, transform, &mut scratch, &mut commands)
-                else {
+                if instance
+                    .outline(glyph, transform, &mut scratch, &mut commands)
+                    .is_err()
+                {
                     continue;
-                };
+                }
                 polygons.clear();
                 let room = MAX_FLATTENED / FLATTEN_MARGIN;
                 let sampled = flatten::flatten_within(&commands, &mut polygons, room);
@@ -790,34 +806,56 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
                         what()
                     ))
                 });
-                report.check(check_fill(
-                    &instance,
-                    glyph,
-                    info,
-                    &polygons,
-                    &mut scratch,
-                    peaks,
-                    what,
-                ));
+                commands.clear();
+                if instance
+                    .outline(glyph, IDENTITY, &mut scratch, &mut commands)
+                    .is_err()
+                {
+                    continue;
+                }
+                for (k, &size) in FILL_SIZES.iter().enumerate() {
+                    let at = || format!("{} at {size} px", what());
+                    report.check(check_fill(
+                        &instance,
+                        glyph,
+                        size,
+                        &mut scratch,
+                        &mut peaks.fills[k],
+                        &at,
+                    ));
+                    report.check(check_stroke(
+                        &instance,
+                        &commands,
+                        size,
+                        &mut peaks.strokes[k],
+                        &at,
+                    ));
+                }
             }
         }
     }
 }
 
-/// The fill work of `glyph`'s flattening `polygons` at [`FLATTEN_SIZE`],
-/// whose outline `info` describes, counted as `FaceInstance::raster`
-/// counts it, within [`raster::MAX_WORK`] / [`FILL_MARGIN`], and its
-/// raster as `FaceInstance::raster` gives it, so it draws itself and not
-/// `.notdef`. O(n + f) for n points and the fill's f.
+/// The fill work of `glyph`, whose outline loads, drawn at `size` px per
+/// em, counted as `FaceInstance::raster` counts it, within
+/// [`raster::max_work`] / [`FILL_MARGIN`], and its raster as
+/// `FaceInstance::raster` gives it, so it draws itself and not `.notdef`;
+/// its share of the limit into `peak`. O(n + f) for n points and the
+/// fill's f.
 fn check_fill(
     instance: &FaceInstance,
     glyph: u16,
-    info: faetype::outline::Info,
-    polygons: &Polygons,
+    size: f32,
     scratch: &mut Scratch,
-    peaks: &mut Peaks,
-    what: impl Fn() -> String,
+    peak: &mut Peak,
+    what: &impl Fn() -> String,
 ) -> Result<(), String> {
+    let scale = size / f32::from(instance.face().units_per_em());
+    let mut polygons = Polygons::default();
+    let transform = [scale, 0.0, 0.0, -scale, 0.0, 0.0];
+    let info = instance
+        .polygons(glyph, transform, scratch, &mut polygons)
+        .map_err(|error| format!("{}: {error} at {size} px per em", what()))?;
     let Some([x0, y0, x1, y1]) = polygons.bounds() else {
         return Ok(());
     };
@@ -830,7 +868,7 @@ fn check_fill(
     if width == 0 || height == 0 {
         return Ok(());
     }
-    let overlap = instance.overlap(info, polygons);
+    let overlap = instance.overlap(info, &polygons);
     let factor = if overlap {
         raster::SUPERSAMPLE as i32
     } else {
@@ -849,24 +887,16 @@ fn check_fill(
         FillRule::NonZero,
         &mut tiling,
     );
-    let work = walked + filled;
-    peaks.fill.take(work, &what);
-    let room = raster::MAX_WORK / FILL_MARGIN;
-    if work > room {
+    let (work, limit) = (walked + filled, raster::max_work(size));
+    take_share(peak, work, limit, what);
+    if work > limit / FILL_MARGIN {
         return Err(format!(
-            "{}: {work} units of fill work at {FLATTEN_SIZE} px per em",
+            "{}: {work} units of fill work at {size} px per em, against {limit}",
             what()
         ));
     }
     lines.clear();
-    let drawn = instance.raster(
-        glyph,
-        FLATTEN_SIZE,
-        [0.0, 0.0],
-        Mode::None,
-        scratch,
-        &mut lines,
-    );
+    let drawn = instance.raster(glyph, size, [0.0, 0.0], Mode::None, scratch, &mut lines);
     let raster = drawn.map(|drawn| drawn.raster);
     let expected = raster::Raster {
         x: left,
@@ -875,9 +905,78 @@ fn check_fill(
         height,
     };
     if raster != Some(expected) {
-        return Err(format!("{}: rastered as {raster:?}", what()));
+        return Err(format!("{}: rastered as {raster:?} at {size} px", what()));
     }
     Ok(())
+}
+
+/// The fill work of `glyph`'s outline `commands`, in font units, stroked
+/// [`STROKE_WIDTH`] em wide with round caps and joins at `size` px per
+/// em, as `Path::lines` counts it drawn at that size, within
+/// [`raster::PATH_WORK`] × [`raster::max_work`] / [`STROKE_MARGIN`], a
+/// stroke of an outline that has a segment covering pixels; its share of
+/// that limit into `peak`. O(c + s + f) for c commands, s stroke
+/// segments, and the fill's f.
+fn check_stroke(
+    instance: &FaceInstance,
+    commands: &[Command],
+    size: f32,
+    peak: &mut Peak,
+    what: &impl Fn() -> String,
+) -> Result<(), String> {
+    let upem = f32::from(instance.face().units_per_em());
+    let scale = size / upem;
+    let style = StrokeStyle {
+        width: upem * STROKE_WIDTH,
+        cap: Cap::Round,
+        join: Join::Round,
+        ..StrokeStyle::default()
+    };
+    let (path, _) = stroke(
+        commands,
+        &style,
+        &[scale, 0.0, 0.0, -scale, 0.0, 0.0],
+        1.0 / 16.0,
+    );
+    let shape = path.raster(1.0);
+    if shape.width == 0 || shape.height == 0 {
+        let drawn = |command: &Command| !matches!(command, Command::Move(_) | Command::Close);
+        if commands.iter().any(drawn) {
+            return Err(format!("{}: its stroke at {size} px is empty", what()));
+        }
+        return Ok(());
+    }
+    let (mut lines, mut tiling) = (Vec::new(), Tiling::default());
+    if !path.lines(1.0, size, true, &mut lines, &mut tiling) {
+        return Err(format!("{}: stroke at {size} px refused", what()));
+    }
+    let walked: u64 = lines.iter().map(raster::line_work).sum();
+    let filled = strips::fill_work(
+        &lines,
+        shape.width,
+        shape.height,
+        true,
+        FillRule::NonZero,
+        &mut tiling,
+    );
+    let side = shape.width.max(shape.height);
+    let (work, limit) = (walked + filled, raster::PATH_WORK * raster::max_work(size));
+    take_share(peak, work, limit, &|| {
+        format!("{}, its raster {side} px", what())
+    });
+    if work > limit / STROKE_MARGIN {
+        return Err(format!(
+            "{}: stroke at {size} px takes {work}, against {limit}",
+            what()
+        ));
+    }
+    Ok(())
+}
+
+/// Takes into `peak` the share of `limit` that `work` is, in 2⁻²⁰.
+fn take_share(peak: &mut Peak, work: u64, limit: u64, what: &impl Fn() -> String) {
+    let share = ((u128::from(work) << 20) / u128::from(limit)) as u64;
+    peak.take(share, || format!("{}: {work} of {limit}", what()));
 }
 
 /// The limits suite, its files shared among the CPUs. O(as for
@@ -913,7 +1012,12 @@ fn limits(data: &Path, root: &Path, report: &mut Report) -> (Vec<String>, Peaks)
                 merged.1.work.merge(peaks.work);
                 merged.1.points.merge(peaks.points);
                 merged.1.overlap.merge(peaks.overlap);
-                merged.1.fill.merge(peaks.fill);
+                for (all, one) in merged.1.fills.iter_mut().zip(peaks.fills) {
+                    all.merge(one);
+                }
+                for (all, one) in merged.1.strokes.iter_mut().zip(peaks.strokes) {
+                    all.merge(one);
+                }
             });
         }
     });
@@ -961,10 +1065,15 @@ fn main() -> ExitCode {
         peaks.overlap.value,
         peaks.overlap.what
     );
-    println!(
-        "outlines: limits: the heaviest fill at {FLATTEN_SIZE} px per em takes {} ({})",
-        peaks.fill.value, peaks.fill.what
-    );
+    for (kind, peaks) in [("fill", &peaks.fills), ("stroke", &peaks.strokes)] {
+        for peak in peaks {
+            let margin = f64::from(1 << 20) / peak.value.max(1) as f64;
+            println!(
+                "outlines: limits: the heaviest {kind} keeps a margin of {margin:.1} ({})",
+                peak.what
+            );
+        }
+    }
     if report.failed.is_empty() && bounded.failed.is_empty() {
         ExitCode::SUCCESS
     } else {

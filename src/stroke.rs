@@ -1149,8 +1149,9 @@ mod tests {
     fn rasterized(contours: &[Vec<[f32; 2]>]) -> (f64, usize) {
         let path = Path::new(contours, true);
         let raster = path.raster(1.0);
+        let side = raster.width.max(raster.height) as f32;
         let mut lines = Vec::new();
-        assert!(path.lines(1.0, true, &mut lines, &mut Tiling::default()));
+        assert!(path.lines(1.0, side, true, &mut lines, &mut Tiling::default()));
         let coverage = rasterize(raster.width, raster.height, FillRule::NonZero, true, &lines);
         let area = coverage.iter().map(|&c| f64::from(c)).sum::<f64>() / 255.0;
         (area, coverage.iter().filter(|&&c| c > 0).count())
@@ -1775,8 +1776,9 @@ mod tests {
             let (path, _) = stroke(&polyline(&[a, b]), &stroked, &IDENTITY, 0.25);
             assert!(path.overlap());
             let raster = path.raster(1.0);
+            let side = raster.width.max(raster.height) as f32;
             let mut lines = Vec::new();
-            assert!(path.lines(1.0, true, &mut lines, &mut Tiling::default()));
+            assert!(path.lines(1.0, side, true, &mut lines, &mut Tiling::default()));
             let coverage = rasterize(raster.width, raster.height, FillRule::NonZero, true, &lines);
             // The exact rectangle, from the end points and the width.
             let (a, b) = (

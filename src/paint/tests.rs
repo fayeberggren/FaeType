@@ -49,6 +49,10 @@ fn atlas_srgb(c: [f64; 4]) -> [f64; 4] {
     ])
 }
 
+/// The size pictures draw at, from which the fill-work limit stops
+/// growing.
+const SIZE: f32 = 4096.0;
+
 fn area(width: u32, height: u32) -> Raster {
     Raster {
         x: 0,
@@ -59,7 +63,7 @@ fn area(width: u32, height: u32) -> Raster {
 }
 
 fn run(ops: &[Op], width: u32, height: u32, space: Space) -> Picture {
-    execute(ops, area(width, height), space).expect("the picture renders")
+    execute(ops, area(width, height), space, SIZE).expect("the picture renders")
 }
 
 /// Asserts each pixel of `picture` lies within `tolerance` of one of the
@@ -502,7 +506,7 @@ fn a_picture_offset_from_the_origin_covers_its_own_pixels() {
         width: 3,
         height: 1,
     };
-    let picture = execute(&ops, area, Space::Linear).unwrap();
+    let picture = execute(&ops, area, Space::Linear, SIZE).unwrap();
     assert_eq!(picture.pixels, [0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0]);
 }
 
@@ -966,16 +970,22 @@ fn limits_abandon_the_picture() {
     let push = || Op::Push(Group::new(Mode::SourceOver));
     let mut ops: Vec<Op> = (0..MAX_DEPTH).map(|_| push()).collect();
     ops.extend((0..MAX_DEPTH).map(|_| Op::Pop));
-    assert!(execute(&ops, area(1, 1), Space::Linear).is_ok());
+    assert!(execute(&ops, area(1, 1), Space::Linear, SIZE).is_ok());
     ops.insert(0, push());
     ops.push(Op::Pop);
-    assert_eq!(execute(&ops, area(1, 1), Space::Linear), Err(Error::Depth));
-    assert_eq!(execute(&[], area(4097, 1), Space::Linear), Err(Error::Size));
+    assert_eq!(
+        execute(&ops, area(1, 1), Space::Linear, SIZE),
+        Err(Error::Depth)
+    );
+    assert_eq!(
+        execute(&[], area(4097, 1), Space::Linear, SIZE),
+        Err(Error::Size)
+    );
     // 1024² layers take 16 MiB each: four fit the 64 MiB.
     let nested = |n: usize| {
         let mut ops: Vec<Op> = (0..n).map(|_| push()).collect();
         ops.extend((0..n).map(|_| Op::Pop));
-        execute(&ops, area(1024, 1024), Space::Linear).map(|_| ())
+        execute(&ops, area(1024, 1024), Space::Linear, SIZE).map(|_| ())
     };
     assert_eq!(nested(4), Ok(()));
     assert_eq!(nested(5), Err(Error::Memory));
@@ -984,7 +994,7 @@ fn limits_abandon_the_picture() {
     for _ in 0..8 {
         ops.extend([push(), Op::Pop]);
     }
-    assert!(execute(&ops, area(1024, 1024), Space::Linear).is_ok());
+    assert!(execute(&ops, area(1024, 1024), Space::Linear, SIZE).is_ok());
     // Images count too, each once.
     let image = Arc::new(Image::new(4096, 4096, vec![0; 4096 * 4096 * 4]).unwrap());
     let draw = || Op::Fill {
@@ -995,16 +1005,19 @@ fn limits_abandon_the_picture() {
             extend: Extend::Pad,
         }),
     };
-    assert!(execute(&[draw(), draw()], area(1, 1), Space::Linear).is_ok());
+    assert!(execute(&[draw(), draw()], area(1, 1), Space::Linear, SIZE).is_ok());
     let ops = [draw(), push(), Op::Pop];
-    assert_eq!(execute(&ops, area(1, 1), Space::Linear), Err(Error::Memory));
+    assert_eq!(
+        execute(&ops, area(1, 1), Space::Linear, SIZE),
+        Err(Error::Memory)
+    );
     // 2³⁰ pixel operations: 1024 whole fills of a 1024² picture.
     let whole = || fill(Paint::Solid([1.0; 4]));
     let ops: Vec<Op> = (0..1024).map(|_| whole()).collect();
-    assert!(execute(&ops, area(1024, 1024), Space::Linear).is_ok());
+    assert!(execute(&ops, area(1024, 1024), Space::Linear, SIZE).is_ok());
     let ops: Vec<Op> = (0..1025).map(|_| whole()).collect();
     assert_eq!(
-        execute(&ops, area(1024, 1024), Space::Linear),
+        execute(&ops, area(1024, 1024), Space::Linear, SIZE),
         Err(Error::Work)
     );
     // Unbalanced ops.
@@ -1020,17 +1033,16 @@ fn limits_abandon_the_picture() {
         ],
     ] {
         assert_eq!(
-            execute(&ops, area(1, 1), Space::Linear),
+            execute(&ops, area(1, 1), Space::Linear, SIZE),
             Err(Error::Unbalanced)
         );
     }
 }
 
 #[test]
-fn a_fill_whose_lines_pass_the_work_limit_abandons_the_picture() {
+fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     // A supersampled zigzag of n lines down a 1024 px picture: each line
-    // crosses 4,096 raster rows in four 1024-row pieces, 32,832 units; for
-    // 40,000 lines 1.3 × 10⁹ in all, past the limit before any band runs.
+    // crosses 4,096 raster rows in four 1024-row pieces, 32,832 units.
     let zigzag = |n: i32| Shape {
         polygons: Polygons {
             points: (0..n)
@@ -1041,22 +1053,42 @@ fn a_fill_whose_lines_pass_the_work_limit_abandons_the_picture() {
         rule: FillRule::NonZero,
         supersample: true,
     };
-    let mut lines = Vec::new();
-    let walked = zigzag(40_000)
-        .polygons
-        .lines_within([0, 0], 4, &mut lines, u64::MAX)
-        .unwrap();
-    assert!(walked > MAX_WORK, "{walked}");
-    let draw = |shape: Shape| {
+    let walked = |n: i32| {
+        let mut lines = Vec::new();
+        zigzag(n)
+            .polygons
+            .lines_within([0, 0], 4, &mut lines, u64::MAX)
+            .unwrap()
+    };
+    let draw = |shape: Shape, size: f32| {
         let op = Op::Fill {
             shape: Some(shape),
             paint: Paint::Solid([1.0; 4]),
         };
-        execute(&[op], area(1024, 1024), Space::Linear).map(|_| ())
+        execute(&[op], area(1024, 1024), Space::Linear, size).map(|_| ())
     };
-    assert_eq!(draw(zigzag(40_000)), Err(Error::Work));
+    // 400 lines, 1.3 × 10⁷ units, fill a picture drawn at 1024 px per em,
+    // but not one at 16 px, whose limit is 3.2 × 10⁶.
+    assert!(walked(400) < max_fill_work(1024.0) && walked(400) > max_fill_work(16.0));
+    assert_eq!(draw(zigzag(400), 1024.0), Ok(()));
+    assert_eq!(draw(zigzag(400), 16.0), Err(Error::Fill));
+    // 40,000 lines, 1.3 × 10⁹, pass the limit up to 3196 px, as a clip
+    // too, and from there the picture's budget, the smaller, at any size.
+    assert!(walked(40_000) > max_fill_work(3196.0) && walked(40_000) > MAX_WORK);
+    assert_eq!(draw(zigzag(40_000), 2048.0), Err(Error::Fill));
+    for size in [4096.0, 1e6] {
+        assert_eq!(draw(zigzag(40_000), size), Err(Error::Work));
+    }
+    let mut clipped = Group::new(Mode::SourceOver);
+    clipped.clip = Some(zigzag(40_000));
+    let ops = [Op::Push(clipped), Op::Pop];
+    assert_eq!(
+        execute(&ops, area(1024, 1024), Space::Linear, 2048.0),
+        Err(Error::Fill)
+    );
     // The charge comes before the coverage: the rasterizer stops making
-    // lines once they pass what is left, and resolves no band.
+    // lines once they pass the fill's limit, and resolves no band; past
+    // what is left of the picture's budget instead, the picture's limit.
     let extent = Bounds {
         x0: 0,
         y0: 0,
@@ -1064,26 +1096,40 @@ fn a_fill_whose_lines_pass_the_work_limit_abandons_the_picture() {
         y1: 1024,
     };
     let mut rasterizer = Rasterizer::default();
-    let left = 1 << 24;
+    let shape = zigzag(40_000);
     assert_eq!(
-        rasterizer.rasterize(&zigzag(40_000), extent, left),
-        Err(Error::Work)
+        rasterizer.rasterize(&shape, extent, MAX_WORK, max_fill_work(16.0)),
+        Err(Error::Fill)
     );
-    assert!(
-        rasterizer.lines.len() < lines.len() / 64,
-        "{}",
-        rasterizer.lines.len()
-    );
+    assert!(rasterizer.lines.len() < 1000, "{}", rasterizer.lines.len());
     assert!(rasterizer.cover.is_empty());
-    // 400 lines fill; a clip of the 40,000 is abandoned too.
-    assert_eq!(draw(zigzag(400)), Ok(()));
-    let mut clipped = Group::new(Mode::SourceOver);
-    clipped.clip = Some(zigzag(40_000));
-    let ops = [Op::Push(clipped), Op::Pop];
     assert_eq!(
-        execute(&ops, area(1024, 1024), Space::Linear),
+        rasterizer.rasterize(&shape, extent, 1 << 24, max_fill_work(4096.0)),
         Err(Error::Work)
     );
+    // Counted alone, within the picture, it takes what walking it takes
+    // and the cells of its 10 × 1024 px bounds, one band of rows.
+    let op = Op::Fill {
+        shape: Some(zigzag(400)),
+        paint: Paint::Solid([1.0; 4]),
+    };
+    let expected = walked(400) + 10 * 1024 * 16;
+    assert_eq!(fill_work(&[op], area(1024, 1024)), expected);
+    // A picture-wide square, supersampled: its two sides, the horizontal
+    // edges dropped as they cover nothing, each 4096 raster rows in four
+    // pieces, which each of the four bands after the first, of five of up
+    // to 252 rows, sets up again, and its cells.
+    let wide = Shape {
+        supersample: true,
+        ..rectangle(0.0, 0.0, 1024.0, 1024.0)
+    };
+    let op = Op::Fill {
+        shape: Some(wide),
+        paint: Paint::Solid([1.0; 4]),
+    };
+    let pieces = 2 * 4;
+    let expected = pieces * CROSSING * (1 + 1024) + CROSSING * pieces * (5 - 1) + 1024 * 1024 * 16;
+    assert_eq!(fill_work(&[op], area(1024, 1024)), expected);
 }
 
 #[test]
@@ -1112,11 +1158,11 @@ fn images_repeat_and_reflect_past_their_edges() {
 #[test]
 fn pictures_draw_into_straight_images_within_a_shared_budget() {
     let ops = [fill(Paint::Solid([1.0, 0.5, 0.0, 0.5]))];
-    let (image, work) = execute_image(&ops, area(2, 1), Space::Srgb, 10).unwrap();
+    let (image, work) = execute_image(&ops, area(2, 1), Space::Srgb, SIZE, 10).unwrap();
     assert_eq!((image.width(), image.height()), (2, 1));
     assert_eq!(image.pixels, [255, 128, 0, 128, 255, 128, 0, 128]);
     assert_eq!(work, 12);
     // Work already spent counts against the picture's limit.
-    let spent = execute_spent(&ops, area(2, 1), Space::Srgb, MAX_WORK - 1);
+    let spent = execute_spent(&ops, area(2, 1), Space::Srgb, SIZE, MAX_WORK - 1);
     assert_eq!(spent.map(|(_, work)| work), Err(Error::Work));
 }

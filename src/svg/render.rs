@@ -129,20 +129,25 @@ pub(super) struct Compiler<'a> {
     pub work: u64,
     /// The device area filters regions are measured against.
     pub viewport_area: f64,
+    /// The size the picture draws at, whose fill-work limit its pattern
+    /// tiles and filtered images take too ([`paint::max_fill_work`]).
+    pub size: f32,
     /// Object bounding boxes by element and viewport.
     bboxes: HashMap<(usize, u64, u64), Option<[f64; 4]>>,
     /// The elements whose bounding box is being computed.
     measuring: Vec<usize>,
 }
 
-/// Compiles `document` from `root` under `transform`. O(e + s + c) for e
-/// elements and s path segments drawn and c compiled bytes.
+/// Compiles `document` from `root` under `transform`, for a picture drawn
+/// at `size` ([`paint::execute`]). O(e + s + c) for e elements and s path
+/// segments drawn and c compiled bytes.
 pub(super) fn compile(
     document: &SvgDocument,
     context: &Context,
     root: Root,
     transform: &Affine,
     viewport_area: f64,
+    size: f32,
 ) -> Result<Compiled, Error> {
     let tree = &document.tree;
     let mut compiler = Compiler {
@@ -159,6 +164,7 @@ pub(super) fn compile(
         image_bytes: 0,
         work: 0,
         viewport_area,
+        size,
         bboxes: HashMap::new(),
         measuring: Vec::new(),
     };
@@ -1450,7 +1456,8 @@ impl<'a> Compiler<'a> {
             width: (i64::from(x1) - i64::from(x0)) as u32,
             height: (i64::from(y1) - i64::from(y0)) as u32,
         };
-        let (image, work) = paint::execute_image(ops, area, paint::Space::Srgb, self.work)?;
+        let (image, work) =
+            paint::execute_image(ops, area, paint::Space::Srgb, self.size, self.work)?;
         self.work = work;
         self.image_bytes += u64::from(image.width()) * u64::from(image.height()) * 4;
         if self.image_bytes > paint::MEMORY {

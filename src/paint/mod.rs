@@ -24,10 +24,12 @@
 //! Limits: groups nest at most [`MAX_DEPTH`] deep; a picture is at most
 //! [`MAX_SIDE`] pixels a side, so every layer is too; and the layers alive
 //! at once, their clip coverage, and the decoded images the ops draw total
-//! at most [`MEMORY`] bytes, the picture's own surface not counted; and the
-//! ops take at most [`MAX_WORK`] pixel operations. Passing a limit
-//! abandons the picture with an [`Error`], which the caller maps to its
-//! fallback. Cost O(ops × covered pixels).
+//! at most [`MEMORY`] bytes, the picture's own surface not counted; each
+//! fill's and clip's coverage takes at most [`max_fill_work`] of the size
+//! the caller draws at; and the ops take at most [`MAX_WORK`] pixel
+//! operations. Passing a limit abandons the picture with an
+//! [`Error`], which the caller maps to its fallback. Cost O(ops × covered
+//! pixels).
 
 pub mod blend;
 pub mod filter;
@@ -70,6 +72,25 @@ pub const MEMORY: u64 = 64 << 20;
 /// template choice, about 64 passes over a picture of [`MAX_SIDE`]²
 /// pixels.
 pub const MAX_WORK: u64 = 1 << 30;
+
+/// The most work one fill or clip of a picture drawn at `size` may take,
+/// counted before its coverage rasterises: 2²⁰ + 2¹⁷ s + 64 s² for s its
+/// [`crate::raster::work_size`], [`crate::raster::max_work`] of the size
+/// and 48 s² more, since a fill resolves every cell of its bands where a
+/// glyph's large raster draws as strips, and a picture may span 2 em a
+/// side, 64 s² cells supersampled. From 3197 px it passes [`MAX_WORK`],
+/// which then bounds a fill instead. The heaviest fill or clip of a COLR
+/// glyph of Noto Color Emoji's and color-fonts' builds takes, at 8, 16,
+/// 32, 64, 256, 1024, 2048, 3072, 3584, and 4096 px per em, 141,228,
+/// 152,184, 194,240, 306,472, 1,533,352, 23,453,944, 93,165,520,
+/// 209,195,296, 268,709,592, and 142,986,864, margins of 14.9, 20.8, 27.3,
+/// 31.6, 25.3, 8.6, 5.8, 4.8, 4.8, and 11.3: its work grows with s² until
+/// its picture passes [`MAX_SIDE`] a side, as the largest do at 4096 px,
+/// and at 3584 px it is a quarter of [`MAX_WORK`]. O(1).
+pub fn max_fill_work(size: f32) -> u64 {
+    let s = crate::raster::work_size(size);
+    crate::raster::max_work(size) + 48 * s * s
+}
 
 /// `v` clamped to 0 to 1, NaN as 0. O(1).
 pub(crate) fn fraction(v: f32) -> f32 {
@@ -241,6 +262,9 @@ pub enum Error {
     Memory,
     /// The ops pass [`MAX_WORK`] pixel operations.
     Work,
+    /// A fill's or clip's coverage passes its fill-work limit
+    /// ([`max_fill_work`]).
+    Fill,
     /// A pop or mask without an open group, or a group left open.
     Unbalanced,
 }
@@ -252,6 +276,7 @@ impl fmt::Display for Error {
             Error::Depth => "groups nested deeper than 64",
             Error::Memory => "picture layers and images over 64 MiB",
             Error::Work => "picture over 2^30 pixel operations",
+            Error::Fill => "picture fill over its fill-work limit",
             Error::Unbalanced => "unbalanced group operations",
         })
     }
@@ -280,6 +305,16 @@ struct Bounds {
 }
 
 impl Bounds {
+    /// The device pixels of `area`. O(1).
+    fn of(area: Raster) -> Bounds {
+        Bounds {
+            x0: area.x,
+            y0: area.y,
+            x1: area.x.saturating_add(area.width as i32),
+            y1: area.y.saturating_add(area.height as i32),
+        }
+    }
+
     const EMPTY: Bounds = Bounds {
         x0: 0,
         y0: 0,
@@ -389,20 +424,19 @@ struct Rasterizer {
 }
 
 impl Rasterizer {
-    /// Rasterizes `shape` within `extent` into `cover`, returning the
-    /// pixels it may cover there and the work it took, `None` when none:
-    /// [`line_work`] for its lines, [`CROSSING`] for each line each band
-    /// of rows after the first sets up, and the cells resolved, all counted
-    /// before any band runs; [`Error::Work`], `cover` then unchanged, when
-    /// that would pass `left`. O(l × b + min(c + p, left)) for l lines, b
-    /// bands of rows that fit the path renderer's scratch, c cells
-    /// crossed, and p raster pixels.
-    fn rasterize(
+    /// Makes the lines of `shape` within `extent` into `lines` and counts
+    /// the work rasterizing them takes: [`line_work`] for its lines,
+    /// [`CROSSING`] for each line each band of rows after the first sets
+    /// up, and the cells resolved, stopping once that passes `limit`, with
+    /// `Err` and the lines so far. Its pixels within `extent`, the work,
+    /// and the rows of each band, `None` when it covers none there. O(p +
+    /// min(l, limit)) for p points and l lines.
+    fn count(
         &mut self,
         shape: &Shape,
         extent: Bounds,
-        left: u64,
-    ) -> Result<Option<(Bounds, u64)>, Error> {
+        limit: u64,
+    ) -> Result<Option<(Bounds, u64, usize)>, ()> {
         let Some([x0, y0, x1, y1]) = shape.polygons.bounds() else {
             return Ok(None);
         };
@@ -435,10 +469,10 @@ impl Rasterizer {
             ]
         };
         let mut work = resolve_work(width as u32, height as u32, shape.supersample);
-        if work > left {
-            return Err(Error::Work);
-        }
         self.lines.clear();
+        if work > limit {
+            return Err(());
+        }
         for contour in shape.polygons.contours() {
             for (index, &point) in contour.iter().enumerate() {
                 let next = contour[(index + 1) % contour.len()];
@@ -447,8 +481,8 @@ impl Rasterizer {
                 work = self.lines[start..]
                     .iter()
                     .fold(work, |work, line| work.saturating_add(line_work(line)));
-                if work > left {
-                    return Err(Error::Work);
+                if work > limit {
+                    return Err(());
                 }
             }
         }
@@ -460,9 +494,44 @@ impl Rasterizer {
         let band = ((SCRATCH as usize / 4) / words_per_row).clamp(1, height);
         let bands = height.div_ceil(band) as u64;
         work = work.saturating_add(CROSSING * self.lines.len() as u64 * (bands - 1));
-        if work > left {
-            return Err(Error::Work);
+        if work > limit {
+            return Err(());
         }
+        Ok(Some((bounds, work, band)))
+    }
+
+    /// Rasterizes `shape` within `extent` into `cover`, returning the
+    /// pixels it may cover there and the work it took ([`Self::count`]),
+    /// `None` when none, the work counted before any band runs:
+    /// [`Error::Fill`] past `fill_limit`, else [`Error::Work`] past `left`,
+    /// `cover` then unchanged. O(p + min(l × b + c + r, limit)) for p
+    /// points, l lines, b bands of rows that fit the path renderer's
+    /// scratch, c cells crossed, r raster pixels, and the lesser limit, all
+    /// of which but the points it counts.
+    fn rasterize(
+        &mut self,
+        shape: &Shape,
+        extent: Bounds,
+        left: u64,
+        fill_limit: u64,
+    ) -> Result<Option<(Bounds, u64)>, Error> {
+        let over = if fill_limit < left {
+            Error::Fill
+        } else {
+            Error::Work
+        };
+        let Some((bounds, work, band)) = self
+            .count(shape, extent, left.min(fill_limit))
+            .map_err(|()| over)?
+        else {
+            return Ok(None);
+        };
+        let factor = if shape.supersample {
+            crate::raster::SUPERSAMPLE as i32
+        } else {
+            1
+        };
+        let (width, height) = (bounds.width(), bounds.height());
         self.cover.clear();
         self.cover.resize(width * height, 0);
         for top in (0..height).step_by(band) {
@@ -482,6 +551,33 @@ impl Rasterizer {
         }
         Ok(Some((bounds, work)))
     }
+}
+
+/// The most fill work any fill or clip of `ops` takes, counted as the
+/// executor counts it but each within the picture's device pixels `area`
+/// rather than its layer's extent, which `area` holds, and without a
+/// limit or drawing them: the executor's count within a smaller extent
+/// crosses fewer cells but may split more lines at its left side.
+/// O(Σ (p + l)) for each shape's p points and l lines.
+pub fn fill_work(ops: &[Op], area: Raster) -> u64 {
+    let extent = Bounds::of(area);
+    let mut rasterizer = Rasterizer::default();
+    let mut most = 0;
+    for op in ops {
+        let shape = match op {
+            Op::Fill {
+                shape: Some(shape), ..
+            } => shape,
+            Op::Push(Group {
+                clip: Some(shape), ..
+            }) => shape,
+            _ => continue,
+        };
+        if let Ok(Some((_, work, _))) = rasterizer.count(shape, extent, u64::MAX) {
+            most = most.max(work);
+        }
+    }
+    most
 }
 
 /// Appends the edge from `a` to `b`, in raster units from a box's corner,
@@ -545,13 +641,18 @@ struct Executor {
     live: u64,
     /// The pixel operations taken so far.
     work: u64,
+    /// The most fill work one fill or clip may take.
+    fill_limit: u64,
     raster: Rasterizer,
 }
 
 /// Runs `ops` into a picture of the device pixels `area`, compositing in
-/// `space`. O(ops × covered pixels).
-pub fn execute(ops: &[Op], area: Raster, space: Space) -> Result<Picture, Error> {
-    execute_spent(ops, area, space, 0).map(|(picture, _)| picture)
+/// `space`, each fill's and clip's coverage within [`max_fill_work`] of
+/// `size`, the size it draws at: the pixels per em of a glyph's picture,
+/// or the longer side of the area another draws in. O(ops × covered
+/// pixels).
+pub fn execute(ops: &[Op], area: Raster, space: Space, size: f32) -> Result<Picture, Error> {
+    execute_spent(ops, area, space, size, 0).map(|(picture, _)| picture)
 }
 
 /// [`execute`] for a picture whose drawing has already taken `spent` of
@@ -561,9 +662,10 @@ pub fn execute_spent(
     ops: &[Op],
     area: Raster,
     space: Space,
+    size: f32,
     spent: u64,
 ) -> Result<(Picture, u64), Error> {
-    let (root, work) = run(ops, area, space, spent)?;
+    let (root, work) = run(ops, area, space, size, spent)?;
     let picture = Picture {
         width: area.width,
         height: area.height,
@@ -579,9 +681,10 @@ pub fn execute_image(
     ops: &[Op],
     area: Raster,
     space: Space,
+    size: f32,
     spent: u64,
 ) -> Result<(Image, u64), Error> {
-    let (root, work) = run(ops, area, space, spent)?;
+    let (root, work) = run(ops, area, space, size, spent)?;
     let mut pixels = Vec::with_capacity(root.pixels.len() * 4);
     for &[r, g, b, a] in &root.pixels {
         let a = fraction(a);
@@ -603,27 +706,29 @@ pub fn execute_image(
     Ok((image, work))
 }
 
-/// Runs `ops` into the root layer over `area`, `spent` pixel operations
-/// already taken, returning it and the operations taken in all. O(ops ×
-/// covered pixels).
-fn run(ops: &[Op], area: Raster, space: Space, spent: u64) -> Result<(Layer, u64), Error> {
+/// Runs `ops` into the root layer over `area`, drawn at `size` as for
+/// [`execute`], `spent` pixel operations already taken, returning it and
+/// the operations taken in all. O(ops × covered pixels).
+fn run(
+    ops: &[Op],
+    area: Raster,
+    space: Space,
+    size: f32,
+    spent: u64,
+) -> Result<(Layer, u64), Error> {
     if spent > MAX_WORK {
         return Err(Error::Work);
     }
     if area.width > MAX_SIDE || area.height > MAX_SIDE {
         return Err(Error::Size);
     }
-    let extent = Bounds {
-        x0: area.x,
-        y0: area.y,
-        x1: area.x.saturating_add(area.width as i32),
-        y1: area.y.saturating_add(area.height as i32),
-    };
+    let extent = Bounds::of(area);
     let mut executor = Executor {
         space,
         layers: vec![Layer::new(extent, Role::Root)],
         live: image_bytes(ops),
         work: spent,
+        fill_limit: max_fill_work(size),
         raster: Rasterizer::default(),
     };
     if executor.live > MEMORY {
@@ -689,13 +794,18 @@ impl Executor {
         let extent = self.top().extent;
         let bounds = match shape {
             None => extent,
-            Some(shape) => match self.raster.rasterize(shape, extent, self.left())? {
-                Some((bounds, work)) => {
-                    self.spend(work)?;
-                    bounds
+            Some(shape) => {
+                match self
+                    .raster
+                    .rasterize(shape, extent, self.left(), self.fill_limit)?
+                {
+                    Some((bounds, work)) => {
+                        self.spend(work)?;
+                        bounds
+                    }
+                    None => return Ok(()),
                 }
-                None => return Ok(()),
-            },
+            }
         };
         if bounds.is_empty() {
             return Ok(());
@@ -780,7 +890,10 @@ impl Executor {
             Some(shape) => {
                 // Coverage within the parent's extent, at most MAX_SIDE²
                 // bytes, charged with the layer below.
-                match self.raster.rasterize(shape, parent, self.left())? {
+                match self
+                    .raster
+                    .rasterize(shape, parent, self.left(), self.fill_limit)?
+                {
                     Some((bounds, work)) if group.filter.is_some() => {
                         // A filter reads its whole region: the coverage
                         // spread over it.

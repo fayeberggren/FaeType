@@ -34,6 +34,13 @@
 //! over real colour fonts. It prints its own count and the heaviest glyph
 //! at each size.
 //!
+//! **Fill work.** Every fill and clip of the same glyphs, at each of
+//! [`FILL_SIZES`] px per em, counted within its picture, must take at
+//! most [`paint::max_fill_work`] of the size / [`FILL_MARGIN`], so the
+//! paint pipeline's fill limit keeps that margin; a glyph whose picture
+//! passes 4096 px a side draws no picture and is passed over. It prints
+//! its own count and the least margin at each size.
+//!
 //! A suite whose data is absent prints "not run".
 
 use std::borrow::Cow;
@@ -48,6 +55,7 @@ use faetype::color::{self, ColorPicture, Rendered, Style};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::flatten::Polygons;
 use faetype::image::color::{srgb_decode, srgb_encode};
+use faetype::paint;
 use faetype::tables::Tag;
 use faetype::tables::colr::{self, ColorIndex, ColorLine, Colr, Paint};
 use faetype::tables::cpal::Cpal;
@@ -964,7 +972,7 @@ fn check_glyph(instance: &FaceInstance, glyph: u16, label: &str) -> Result<(), S
         Ok(rendered) => rendered,
         // A picture past 4096 px a side is abandoned: the graph must reach
         // that far.
-        Err(color::Error::Paint(faetype::paint::Error::Size)) => {
+        Err(color::Error::Paint(paint::Error::Size)) => {
             let mut evaluation = Evaluation {
                 instance,
                 colr,
@@ -1161,16 +1169,21 @@ const CAP_SIZES: [f32; 4] = [20.0, 256.0, 1024.0, 4096.0];
 /// per em, spends 2,776,303, a sixth of it.
 const CAP_MARGIN: u64 = 4;
 
-/// The heaviest glyph at each of [`CAP_SIZES`]: its work, and where; of
-/// equal work, the one named later, so it does not depend on the order
-/// the CPUs take the fonts in.
-type Heaviest = [(u64, String); CAP_SIZES.len()];
+/// The sizes the fill check draws at, in pixels per em, 2048 to 3584
+/// among them as a fill's work grows with the square of the size until its
+/// picture passes 4096 px a side, and the margin every real fill keeps
+/// under [`paint::max_fill_work`] there, 4.8 at least now.
+const FILL_SIZES: [f32; 10] = [
+    8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 3072.0, 3584.0, 4096.0,
+];
+const FILL_MARGIN: u64 = 4;
 
-/// Every colour glyph of [`CAP_FONTS`] at each axis extreme and each of
-/// [`CAP_SIZES`] within [`MAX_DECODE_WORK`] / [`CAP_MARGIN`], the
-/// compilations shared among the CPUs. O(f × l × g × s × c) for f fonts,
-/// l locations, g glyphs, s sizes, and c, a compilation's cost.
-fn cap(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
+/// Faces at a location, each named by its font and the location.
+type Instances = Vec<(&'static str, FaceInstance, Vec<(Tag, f32)>)>;
+
+/// Every face and location the cap and fill checks compile, each named,
+/// and the fonts that are missing. O(f × a) for f fonts and a axes.
+fn colour_instances(data: &Path) -> (Vec<String>, Instances) {
     let mut not_run = Vec::new();
     let mut jobs = Vec::new();
     for name in CAP_FONTS {
@@ -1187,13 +1200,104 @@ fn cap(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
             jobs.push((name, FaceInstance::new(face.clone(), &location), location));
         }
     }
+    (not_run, jobs)
+}
+
+/// Every fill and clip of every glyph of [`CAP_FONTS`] at each axis
+/// extreme and each of [`FILL_SIZES`] within [`paint::max_fill_work`] /
+/// [`FILL_MARGIN`], the compilations shared among the CPUs: the greatest
+/// share of the limit at each size, in 2⁻²⁰, and where. O(f × l × g × s ×
+/// c) for f fonts, l locations, g glyphs, s sizes, and c, a compilation's
+/// and its fills' count's cost.
+fn fills(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest<{ FILL_SIZES.len() }>) {
+    let (not_run, jobs) = colour_instances(data);
     let next = AtomicUsize::new(0);
-    let merged = Mutex::new((Report::default(), Heaviest::default()));
+    let merged = Mutex::new((
+        Report::default(),
+        Heaviest::<{ FILL_SIZES.len() }>::default(),
+    ));
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                let (mut own, mut heaviest) = (Report::default(), Heaviest::default());
+                let (mut own, mut heaviest) = (
+                    Report::default(),
+                    Heaviest::<{ FILL_SIZES.len() }>::default(),
+                );
+                let mut scratch = Scratch::default();
+                while let Some((name, instance, location)) =
+                    jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    for glyph in 0..instance.face().glyph_count {
+                        for (k, &size) in FILL_SIZES.iter().enumerate() {
+                            let style = Style { size, ..STYLE };
+                            let what = || format!("{name} at {location:?} glyph {glyph}");
+                            let work =
+                                match color::colr::fill_work(instance, glyph, &style, &mut scratch)
+                                {
+                                    Ok(Some(work)) => work,
+                                    Ok(None) | Err(color::Error::Paint(paint::Error::Size)) => {
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        own.check(Err(format!("{} at {size} px: {error}", what())));
+                                        continue;
+                                    }
+                                };
+                            let limit = paint::max_fill_work(size);
+                            let share = ((u128::from(work) << 20) / u128::from(limit)) as u64;
+                            let candidate =
+                                (share, format!("{} at {size} px: {work} of {limit}", what()));
+                            if candidate > heaviest[k] {
+                                heaviest[k] = candidate;
+                            }
+                            own.check(if work <= limit / FILL_MARGIN {
+                                Ok(())
+                            } else {
+                                Err(format!(
+                                    "{} at {size} px: a fill of {work}, against {limit}",
+                                    what()
+                                ))
+                            });
+                        }
+                    }
+                }
+                let mut merged = merged.lock().unwrap();
+                merged.0.passed += own.passed;
+                merged.0.failed.extend(own.failed);
+                for (all, one) in merged.1.iter_mut().zip(heaviest) {
+                    if one > *all {
+                        *all = one;
+                    }
+                }
+            });
+        }
+    });
+    let (own, heaviest) = merged.into_inner().unwrap();
+    report.passed += own.passed;
+    report.failed.extend(own.failed);
+    (not_run, heaviest)
+}
+
+/// The heaviest glyph at each of `N` sizes, [`CAP_SIZES`] or
+/// [`FILL_SIZES`]: its work or share of a limit, and where; of equal
+/// values, the one named later, so it does not depend on the order the
+/// CPUs take the fonts in.
+type Heaviest<const N: usize = 4> = [(u64, String); N];
+
+/// Every colour glyph of [`CAP_FONTS`] at each axis extreme and each of
+/// [`CAP_SIZES`] within [`MAX_DECODE_WORK`] / [`CAP_MARGIN`], the
+/// compilations shared among the CPUs. O(f × l × g × s × c) for f fonts,
+/// l locations, g glyphs, s sizes, and c, a compilation's cost.
+fn cap(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
+    let (not_run, jobs) = colour_instances(data);
+    let next = AtomicUsize::new(0);
+    let merged = Mutex::new((Report::default(), Heaviest::<4>::default()));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let (mut own, mut heaviest) = (Report::default(), Heaviest::<4>::default());
                 let mut scratch = Scratch::default();
                 while let Some((name, instance, location)) =
                     jobs.get(next.fetch_add(1, Ordering::Relaxed))
@@ -1314,7 +1418,7 @@ fn compare(
         };
     }
     let empty = ColorPicture {
-        picture: faetype::paint::Picture {
+        picture: paint::Picture {
             width: 0,
             height: 0,
             pixels: Vec::new(),
@@ -1376,10 +1480,14 @@ fn main() -> ExitCode {
     not_run.extend(variations(&data, &mut report));
     let mut capped = Report::default();
     let (cap_not_run, heaviest) = cap(&data, &mut capped);
+    let mut filled = Report::default();
+    let (fills_not_run, shares) = fills(&data, &mut filled);
+    // The cap and fill checks compile the same fonts, missing alike.
     for reason in not_run.iter().chain(&cap_not_run) {
         println!("color: not run: {reason}");
     }
-    for failure in report.failed.iter().chain(&capped.failed).take(60) {
+    let failures = report.failed.iter().chain(&capped.failed);
+    for failure in failures.chain(&filled.failed).take(60) {
         println!("FAILED: {failure}");
     }
     println!(
@@ -1397,7 +1505,17 @@ fn main() -> ExitCode {
     for (size, (work, what)) in CAP_SIZES.iter().zip(&heaviest) {
         println!("color: cap: the heaviest glyph at {size} px spends {work} ({what})");
     }
-    if report.failed.is_empty() && capped.failed.is_empty() {
+    println!(
+        "color: fills: {} passed, {} failed, {} not run",
+        filled.passed,
+        filled.failed.len(),
+        fills_not_run.len()
+    );
+    for (share, what) in &shares {
+        let margin = f64::from(1 << 20) / (*share).max(1) as f64;
+        println!("color: fills: the heaviest fill keeps a margin of {margin:.1} ({what})");
+    }
+    if report.failed.is_empty() && capped.failed.is_empty() && filled.failed.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
