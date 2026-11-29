@@ -5,8 +5,8 @@
 //! `GSUB` (or `morx` for a face without it), default advances, `GPOS` (or
 //! `kern` and the fallbacks), and the hiding of default-ignorables. Level
 //! 1 has the default and Hangul shapers, level 2 the Arabic and Hebrew
-//! shapers, and level 3 the Indic shaper; runs of scripts with the other
-//! shapers of level 3 take the default shaper.
+//! shapers, and level 3 the Indic and Thai shapers; runs of scripts with
+//! the other shapers of level 3 take the default shaper.
 
 pub mod aat;
 pub mod accel;
@@ -27,6 +27,7 @@ pub mod syllable;
 pub mod tag;
 #[cfg(test)]
 mod tests;
+pub mod thai;
 pub mod unicode;
 pub mod vowel;
 
@@ -233,6 +234,9 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
     }
     if plan.shaper == Shaper::Indic {
         vowel::insert_dotted_circles(&mut buffer, run.script);
+    }
+    if plan.shaper == Shaper::Thai {
+        thai::preprocess(&mut buffer);
     }
 
     // Substitute.

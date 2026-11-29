@@ -16,9 +16,10 @@ use super::{Direction, Feature, Run, shape};
 /// The glyph of each character the test faces map: 'a'–'z' to 1–26, a
 /// space to 27, U+0301 and U+0323 to 28 and 29, 'é' to 30, the Hangul
 /// jamo ᄀ and ᅡ to 31 and 32 and the syllable 가 to 33, the Hebrew
-/// shin, shin dot, and shin with shin dot (U+FB2A) to 40–42, and
+/// shin, shin dot, and shin with shin dot (U+FB2A) to 40–42,
 /// Devanagari KA, SSA, RA, the virama, I, II, and the dotted circle to
-/// 43–49; glyphs 34–39 and 50–54 are unmapped, for substitutions.
+/// 43–49, and Thai KO KAI, MAI EK, NIKHAHIT, and SARA AA to 55–58;
+/// glyphs 34–39 and 50–54 are unmapped, for substitutions.
 const MAP: &[(u32, u16)] = &[
     (0x20, 27),
     (0x301, 28),
@@ -37,8 +38,12 @@ const MAP: &[(u32, u16)] = &[
     (0x93F, 47),
     (0x940, 48),
     (0x25CC, 49),
+    (0xE01, 55),
+    (0xE48, 56),
+    (0xE4D, 57),
+    (0xE32, 58),
 ];
-const GLYPHS: u16 = 55;
+const GLYPHS: u16 = 59;
 
 /// The advance of `glyph`: 100 + 10 × its ID, so tests can tell glyphs
 /// apart by advance.
@@ -986,4 +991,14 @@ fn would_apply_matches_whole_sequences_with_or_without_context() {
     assert!(!would(5, &[2, 2], true));
     assert!(!would(5, &[1], true));
     assert!(rules > 0);
+}
+
+#[test]
+fn thai_sara_am_decomposes_under_the_marks_before_it() {
+    // KO KAI, MAI EK, SARA AM: NIKHAHIT goes under MAI EK, before it, and
+    // SARA AA after, all in one cluster.
+    let face = face(&[]);
+    let shaped = run_in(&face, "\u{E01}\u{E48}\u{E33}", Script::Thai, "", &[]);
+    assert_eq!(glyphs(&shaped), [55, 57, 56, 58]);
+    assert!(shaped.iter().all(|g| g.1 == 0));
 }

@@ -44,8 +44,8 @@ impl Feature {
     }
 }
 
-/// The script shapers built: those of levels 1 and 2, and the Indic
-/// shaper of level 3.
+/// The script shapers built: those of levels 1 and 2, and the Indic and
+/// Thai shapers of level 3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shaper {
     Default,
@@ -56,6 +56,8 @@ pub enum Shaper {
     /// Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu,
     /// Kannada, and Malayalam.
     Indic,
+    /// Thai and Lao.
+    Thai,
     /// The default shaper without mark zeroing or fallback positioning,
     /// which a `morx` face gets for scripts with their own shaper.
     Dumber,
@@ -87,7 +89,7 @@ impl Shaper {
         match self {
             Shaper::Hangul => Normalization::None,
             Shaper::Indic => Normalization::ComposedDiacriticsNoShortCircuit,
-            Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Dumber => {
+            Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Thai | Shaper::Dumber => {
                 Normalization::ComposedDiacritics
             }
         }
@@ -95,13 +97,15 @@ impl Shaper {
 
     pub fn zero_marks(self) -> ZeroMarks {
         match self {
-            Shaper::Default | Shaper::Arabic | Shaper::Hebrew => ZeroMarks::ByGdefLate,
+            Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Thai => {
+                ZeroMarks::ByGdefLate
+            }
             Shaper::Hangul | Shaper::Indic | Shaper::Dumber => ZeroMarks::None,
         }
     }
 
     pub fn fallback_position(self) -> bool {
-        self != Shaper::Dumber
+        !matches!(self, Shaper::Thai | Shaper::Dumber)
     }
 }
 
@@ -150,8 +154,9 @@ pub fn indic_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
 /// Whether `script` has a shaper of level 3 that is not built yet: its
 /// runs take the default shaper until it is. O(1).
 pub fn unbuilt_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
+    use Script::*;
     complex_shaper(script, gsub_script)
-        && !matches!(script, Script::Arabic | Script::Syriac | Script::Hebrew)
+        && !matches!(script, Arabic | Syriac | Hebrew | Thai | Lao)
         && !indic_shaper(script, gsub_script)
 }
 
@@ -163,6 +168,7 @@ fn categorize(script: Script, gsub_script: Option<Tag>) -> Shaper {
         Script::Hebrew => Shaper::Hebrew,
         Script::Arabic | Script::Syriac if complex_shaper(script, gsub_script) => Shaper::Arabic,
         _ if indic_shaper(script, gsub_script) => Shaper::Indic,
+        Script::Thai | Script::Lao => Shaper::Thai,
         _ => Shaper::Default,
     }
 }
