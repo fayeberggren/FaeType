@@ -229,8 +229,8 @@ impl Context<'_> {
 /// by piece, level, and the span of each cluster's first character. O(line
 /// bytes + glyphs on the line + clusters × levels) for a line of a
 /// paragraph that is not uniform, O(clusters + glyphs on the line) for
-/// one that is, plus O(log spans) for each span change and the cursor
-/// stops of [`hit::stops`].
+/// one that is, plus O(log spans + log clusters) for each span change and
+/// the cursor stops of [`hit::stops`].
 pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) -> Line {
     let pieces = &broken.pieces;
     let [ascent, descent, line_gap] = if pieces.is_empty() {
@@ -342,7 +342,23 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
             }
             if current != Some((p, level, span)) {
                 current = Some((p, level, span));
-                let glyphs: usize = pieces[p].clusters().iter().map(|c| c.glyphs.len()).sum();
+                // A uniform line makes one run of each piece and span, so
+                // reserving the glyphs of the piece's clusters in the span
+                // reserves each glyph once; a mixed line's runs grow.
+                let glyphs: usize = if context.uniform {
+                    let clusters = pieces[p].clusters();
+                    let painted = &context.spans[span].range;
+                    let first = clusters.partition_point(|c| c.range.start < painted.start);
+                    let last = clusters.partition_point(|c| c.range.start < painted.end);
+                    let within = if cluster.kind == Kind::Ellipsis {
+                        clusters
+                    } else {
+                        &clusters[first..last.max(first)]
+                    };
+                    within.iter().map(|c| c.glyphs.len()).sum()
+                } else {
+                    0
+                };
                 runs.push(GlyphRun {
                     face: item.face.clone(),
                     size: pixels(&context.spans[item.span].style),
