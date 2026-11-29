@@ -98,7 +98,8 @@ pub const PATH_WORK: u64 = 4;
 
 /// What each cell a line's walk crosses counts beside each cell a job
 /// resolves: walking a cell retires about 200 instructions, resolving one
-/// 14 (supersampled) to 33.
+/// 14 (supersampled) to 33 in the scalar reference and 3 to 15 through the
+/// [SIMD kernels](crate::simd).
 pub const CROSSING: u64 = 8;
 
 /// The work of walking `line`: [`CROSSING`] for each cell its walk may
