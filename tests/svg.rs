@@ -376,15 +376,6 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
         ],
     ),
     (
-        "zero-length dashes at a corner: the stroker caps them across the incoming and the \
-         outgoing direction, leaving a quarter of a round dot out (an open stroker defect)",
-        Some(255),
-        &[
-            "painting/stroke-dasharray/0-n-with-round-caps",
-            "painting/stroke-dasharray/0-n-with-square-caps",
-        ],
-    ),
-    (
         "non-separable blend modes over a translucent source: resvg departs from W3C \
          Compositing's formulas (saturation of a half-transparent yellow over green keeps the \
          green, as computed by hand)",

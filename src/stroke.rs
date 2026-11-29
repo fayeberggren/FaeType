@@ -628,8 +628,7 @@ fn dash(subpath: &Subpath, pattern: &Pattern, outliner: &mut Outliner) {
         if piece.len() > 1 {
             outliner.open(&piece);
         } else {
-            let (from, to) = cutter.directions(start);
-            outliner.dot(piece[0].p, from, to);
+            outliner.dot(piece[0].p, cutter.direction(start));
         }
         if outliner.overflow {
             return;
@@ -739,18 +738,13 @@ impl Cutter<'_> {
         out
     }
 
-    /// The directions leaving and arriving at `distance`, where the last
-    /// cut, of zero length, lay, as [`Cutter::point`] gives them, and the
-    /// path's start direction for both at distance 0, as SVG 2 directs.
-    /// O(1).
-    fn directions(&self, distance: f64) -> (V, V) {
+    /// The direction at `distance`, where the last cut, of zero length,
+    /// lay, which both its caps take: SVG 2's direction of the path at a
+    /// distance, the leaving one at a vertex, as [`Cutter::point`] gives
+    /// it, which at the end of an open subpath is the arriving one. O(1).
+    fn direction(&self, distance: f64) -> V {
         let point = self.point(self.cursor, distance);
-        let (arriving, leaving) = point.tangents.expect("a cut's directions");
-        if distance == 0.0 {
-            (leaving, leaving)
-        } else {
-            (leaving, arriving)
-        }
+        point.tangents.expect("a cut's directions").1
     }
 }
 
@@ -799,7 +793,7 @@ impl Outliner {
         let vertices = &subpath.vertices;
         if vertices.len() < 2 {
             // A zero-length subpath, oriented along +x.
-            self.dot(vertices[0].p, [1.0, 0.0], [1.0, 0.0]);
+            self.dot(vertices[0].p, [1.0, 0.0]);
         } else if subpath.closed {
             self.closed(vertices);
         } else {
@@ -1034,22 +1028,22 @@ impl Outliner {
         self.emit(right);
     }
 
-    /// Strokes a zero-length subpath or dash at `p`: the start cap along
-    /// `from` and the end cap along `to`, each closed through `p`, so a
-    /// round cap draws a circle and a square one a square; a butt cap
-    /// draws nothing. O(k) for k arc segments.
-    fn dot(&mut self, p: V, from: V, to: V) {
+    /// Strokes a zero-length subpath or dash at `p`: the start and the end
+    /// cap along `direction`, each closed through `p`, so a round cap
+    /// draws a circle and a square one a square; a butt cap draws nothing.
+    /// O(k) for k arc segments.
+    fn dot(&mut self, p: V, direction: V) {
         if self.cap == Cap::Butt || !self.room(0) {
             return;
         }
-        let h = self.half;
-        let mut start = vec![sub(p, scale(normal(from), h))];
-        self.cap(p, from, false, &mut start);
-        push(&mut start, add(p, scale(normal(from), h)));
+        let side = scale(normal(direction), self.half);
+        let mut start = vec![sub(p, side)];
+        self.cap(p, direction, false, &mut start);
+        push(&mut start, add(p, side));
         self.emit(start);
-        let mut end = vec![add(p, scale(normal(to), h))];
-        self.cap(p, to, true, &mut end);
-        push(&mut end, sub(p, scale(normal(to), h)));
+        let mut end = vec![add(p, side)];
+        self.cap(p, direction, true, &mut end);
+        push(&mut end, sub(p, side));
         self.emit(end);
     }
 }
@@ -1621,25 +1615,32 @@ mod tests {
                 &[[9.0, 5.0], [9.0, 10.0], [11.0, 10.0], [11.0, 5.0]],
             ],
         );
-        // A zero-length dash at the corner caps both ways: half a square
-        // behind it along the leaving direction, +y, and half ahead along
-        // the arriving one, +x.
-        let dot = contours(
-            &corner(),
-            &StrokeStyle {
-                cap: Cap::Square,
+        // A zero-length dash at the corner caps both ways along the path's
+        // direction there, the leaving one, +y: half a square behind it and
+        // half ahead, the whole square, and a round cap the whole circle.
+        let dotted = |cap| {
+            let style = StrokeStyle {
+                cap,
                 ..dashed(&[0.0, 10.0], 0.0)
-            },
-            &IDENTITY,
-        );
+            };
+            contours(&corner(), &style, &IDENTITY)
+        };
+        let dot = dotted(Cap::Square);
         assert_eq!(dot.len(), 4);
         assert_contours(
             &dot[2..4],
             &[
                 &[[11.0, 0.0], [11.0, -1.0], [9.0, -1.0], [9.0, 0.0]],
-                &[[10.0, 1.0], [11.0, 1.0], [11.0, -1.0], [10.0, -1.0]],
+                &[[9.0, 0.0], [9.0, 1.0], [11.0, 1.0], [11.0, 0.0]],
             ],
         );
+        assert_area(&dot[2..4], 4.0);
+        let round = dotted(Cap::Round);
+        assert_eq!(round.len(), 4);
+        assert_area(&round[2..4], 1.5 * 3f64.sqrt());
+        for q in [[9.5, -0.5], [10.5, -0.5], [9.5, 0.5], [10.5, 0.5]] {
+            assert_ne!(winding(&round[2..4], q), 0, "{q:?}");
+        }
     }
 
     #[test]
