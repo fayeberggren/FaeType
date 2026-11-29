@@ -38,8 +38,9 @@ when a committed table differs from what the data gives.
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
 | `tests/codec_fuzz.rs` | Seeded mutation fuzzing of every decoder, a fixed iteration count each | The codec corpora |
 | `tests/outlines.rs` | Outlines and advances against fontTools, the overlap test against a brute-force test, WOFF and WOFF2 against their TTF builds | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/` |
-| `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, grid fitting (no horizontal movement, at most 1 px vertically), colour glyphs (COLR pictures and colour bitmaps), EBDT bitmaps, metrics, names, and character mapping | `tests/fonts/`, then `harfbuzz`, `katex`, and `color-fonts` |
+| `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, grid fitting (no horizontal movement, at most 1 px vertically), colour glyphs (COLR pictures and colour bitmaps), EBDT bitmaps, metrics, names, and character mapping, and `MATH` tables with stretching | `tests/fonts/`, then `harfbuzz`, `katex`, and `color-fonts` |
 | `tests/fitting.rs` | Grid fitting of 26 faces at 9–23 ppem: movement limits, whole-pixel stems and zones, validation clamps, repeatability; prints refit rates | `katex`, `harfbuzz`, `tests/fonts/` |
+| `tests/math.rs` | `MATH` constants, glyph info, kern lists, constructions, and device tables against fontTools; `stretch` of parentheses, brackets, braces, radicals, and arrows at 20 sizes against assemblies built from the font data | `stix-two`, `lm-math`, `harfbuzz`, the derived `math` |
 | `tests/color.rs` | COLR glyphs against an `f64` evaluation, and the variable font against fontTools' instances | `color-fonts`, the derived `colr-instances` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools; strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
 | `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
@@ -73,16 +74,18 @@ with its licence in `THIRD-PARTY.txt`.
 `tools/fetch-data.sh` fetches each input that `tools/fetch-data.lock` pins
 into `target/data/<name>/`: a git repository by shallow clone at its pinned
 commit, checked out only at the listed paths, or a single file by `curl`,
-checked against its SHA-256.
+checked against its SHA-256 and unpacked when it is a `.tgz` or `.zip` archive.
 
 | Input | Source | Licence | Used by |
 |---|---|---|---|
 | `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs`, `tests/layout.rs` |
 | `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
-| `harfbuzz` | harfbuzz/harfbuzz at `6aa278829ef3`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tests/layout.rs`, `tests/fitting.rs`, `tools/ucd-gen/` |
+| `harfbuzz` | harfbuzz/harfbuzz at `6aa278829ef3`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tests/layout.rs`, `tests/fitting.rs`, `tools/ucd-gen/`, `tests/math.rs` |
 | `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs` |
 | `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs` |
-| `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/outline-reference.py`, `tools/bitmap-reference.py`, `tools/colr-instances.py` |
+| `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/outline-reference.py`, `tools/bitmap-reference.py`, `tools/colr-instances.py`, `tools/math-reference.py` |
+| `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs` |
+| `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs` |
 | `pngsuite` | PngSuite, the full suite, `www.schaik.com/pngsuite/PngSuite-2017jul19.tgz`; it holds no `cICP` images | PngSuite's free-use notice | `tests/images.rs`, `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `brotli` | google/brotli `tests/testdata` | MIT | `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `libjpeg-turbo` | libjpeg-turbo `testimages/` | IJG and BSD-3-Clause | `tests/images.rs`, `tests/codec_fuzz.rs` |
@@ -98,6 +101,7 @@ when an input it reads was fetched:
 | `outlines` | fontTools' drawing of every glyph of HarfBuzz's API test fonts and of `tests/fonts/`, at the default location, each named instance, and each axis's extremes | `tools/outline-reference.py` under `python3 -I` | `tests/outlines.rs` |
 | `bitmaps` | fontTools' records of every CBDT and sbix strike of HarfBuzz's API test fonts and in-house shaping fonts | `tools/bitmap-reference.py` under `python3 -I` | `tests/bitmaps.rs` |
 | `colr-instances` | fontTools' static instances of the variable COLRv1 test font at each axis extreme a static font can hold, else halfway | `tools/colr-instances.py` under `python3 -I` | `tests/color.rs` |
+| `math` | fontTools' reading of the `MATH` tables of STIX Two Math, Latin Modern Math, and HarfBuzz's MATH test fonts, the variable one at its axes' extremes, all at their maxima, and halfway | `tools/math-reference.py` under `python3 -I` | `tests/math.rs` |
 
 The zlib streams of `tests/compression.rs` come from PngSuite's
 compression-level images (`z00`, `z03`, `z06`, `z09`) themselves.

@@ -39,13 +39,13 @@ configuration.
 | Part | Module | Built | Not built yet |
 |---|---|---|---|
 | Containers | `container` | sfnt, TTC/OTC, WOFF, WOFF2 | — |
-| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix`, `COLR`, `CPAL` | `BASE`, `MATH`, `SVG ` |
+| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix`, `COLR`, `CPAL`, `MATH` | `BASE`, `SVG ` |
 | Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision and grid fitting | — |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation | — |
 | Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, and Hebrew shapers, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | The Indic, Khmer, Myanmar, Universal Shaping Engine, and Thai/Lao shapers |
 | Paragraph layout | `layout` | Itemisation by script, face, bidi level, and style span; breaking with the line limit and its ellipsis; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Itemisation by presentation; colour changes that split only painted runs; re-breaking from cached runs; styles by family list through discovery |
-| Math table | — | — | All |
+| Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
 | Rasterisation | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the scalar CPU executor (`CpuRasterizer`), the overlap test | The SPIR-V kernels |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans | — |
@@ -280,23 +280,32 @@ Lookup O(run length).
 
 ## Math table
 
-`MathTable<'a>`, from `FaceInstance::math()`, is a bounds-checked view of
+`MathTable<'a>`, from `FaceInstance::math(size)`, at an instance and a size in
+device pixels per em, is a bounds-checked view of
 `MATH` for a caller's math layout, which applies TeX's rules with every
 dimension taken from it.
 
 | Subtable | Accessors |
 |---|---|
-| `MathConstants` | All 56 constants (script percent scale downs, axis height, fraction, radical, stack, sub- and superscript, limits, accent, overbar and underbar values), scaled to the instance and size, with device and variation deltas applied |
-| `MathGlyphInfo` | Italic correction, top accent attachment (default: half the advance), extended-shape coverage, and math kerning: the four corner kern lists with correction heights, `kern_at(glyph, corner, height)` by binary search over the heights |
+| `MathConstants` | All 56 constants (script percent scale downs, axis height, fraction, radical, stack, sub- and superscript, limits, accent, overbar and underbar values), scaled by size / units per em, unrounded, with hinting device deltas at the size rounded to whole pixels per em, converted as `GPOS`'s are, and VariationIndex deltas from `GDEF`'s item variation store, as fontTools and HarfBuzz read `MATH`'s |
+| `MathGlyphInfo` | Italic correction, top accent attachment (default: half the advance the caller passes), extended-shape coverage, and math kerning: the four corner kern lists with correction heights, `kern_at(glyph, corner, height)` by binary search over the heights |
 | `MathVariants` | `min_connector_overlap`; vertical and horizontal glyph constructions: size variants with advances, and glyph assemblies (parts with start and end connector lengths, full advance, extender flag) |
 
 `stretch(glyph, axis, target) -> Stretched` returns the first size variant
 whose advance reaches `target`. Otherwise, when the construction has an
-assembly, it returns the assembly with the fewest extender repetitions whose
-maximal length (connectors overlapped by `min_connector_overlap`) reaches
-`target`, with the overlap shrunk evenly across all joints so the length
-equals `target` exactly, never below `min_connector_overlap`. Otherwise it
-returns the largest variant. O(variants + parts × repetitions). Script-style
+assembly of at most 64 parts, it returns the assembly with the fewest extender
+repetitions whose maximal length (every joint overlapped by
+`min_connector_overlap`) reaches `target`. Each joint starts from its
+connectors' full overlap, the shorter connector, and all shrink by the same
+amount, each stopping at `min_connector_overlap`, until the length equals
+`target`, as the OpenType MATH chapter builds assemblies; where the connectors
+cannot overlap enough, the length stays above `target`. MathML Core's single
+uniform overlap gives other lengths where joints' connectors differ.
+Extenders repeat at most 1000 times, and an assembly at that cap falls short
+of `target`; an assembly without extenders serves only targets it reaches.
+Otherwise it returns the largest variant, and `Unchanged` for a glyph without
+a construction or a NaN target. O(log constructions + variants + parts²);
+walking the assembly's glyphs, O(parts × repetitions). Script-style
 alternates come from shaping with the `ssty` feature, and dotless bases for
 accents from `dtls`, both through the ordinary shaping path.
 
@@ -685,7 +694,7 @@ change that regenerates the tables and runs every conformance file.
 | `Style`, `StyleSpan` | Fallback chain of face instances, size, features, language |
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
 | `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, glyph runs, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`) |
-| `FaceInstance::math()` | The [Math table](#math-table) view and `stretch` |
+| `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
 | `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; the caller batches the misses it reports |
 | `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor |
 | `stroke(path, style, transform, tolerance)` | [Stroker](#stroker) |
@@ -808,9 +817,14 @@ last value run the same code on every level.
   length × width within 1/255 per pixel; a stroked circle under scale (8, 1),
   (1, 8), and a shear deviates from the exact transformed offset curve by at
   most the tolerance in device space.
-- **Math:** STIX Two Math and Latin Modern Math constants against their font
-  data; `stretch` results (variant chosen, repetitions, overlap) for
-  parentheses, brackets, braces, radicals, and arrows at 20 target sizes.
+- **Math:** STIX Two Math, Latin Modern Math, and HarfBuzz's MATH test fonts,
+  the variable one at fontTools' instances, against fontTools' reading: every
+  constant, each glyph's italics correction, top accent attachment, extended
+  shape, kern lists, and constructions, and each hinting device table at the
+  sizes it covers; `stretch` results (variant chosen, repetitions, each
+  glyph's offset, length) for parentheses, brackets, braces, radicals, and
+  arrows at 20 target sizes against assemblies built part by part from the
+  font data.
 - **Variations:** instances at axis extremes and named instances against
   static masters where a family ships both.
 - **Layout:** UAX #14 and #29 and bidi conformance files; mixed-script
