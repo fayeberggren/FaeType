@@ -637,13 +637,13 @@ fn compare(stretched: Stretched, expected: &Expected) -> Result<(), String> {
                 glyphs,
             },
         ) => {
-            if assembly.repetitions != *repetitions {
+            if assembly.repetitions() != *repetitions {
                 return Err(format!(
                     "{} repetitions, not {repetitions}",
-                    assembly.repetitions
+                    assembly.repetitions()
                 ));
             }
-            close("the length", assembly.length, *length, 1e-2)?;
+            close("the length", assembly.length(), *length, 1e-2)?;
             let actual: Vec<(u16, f32)> = assembly.glyphs().collect();
             if actual.len() != glyphs.len() {
                 return Err(format!("{} glyphs, not {}", actual.len(), glyphs.len()));

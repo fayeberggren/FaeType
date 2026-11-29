@@ -640,14 +640,14 @@ pub enum Stretched<'a> {
 /// from the most its two connectors allow, and never below
 /// `min_connector_overlap`, every joint's overlap shrunk by the same
 /// amount, each stopping at that minimum, until the length is the
-/// target. `length` is the target unless the connectors cannot overlap
-/// enough, when it is longer, or [`MAX_REPETITIONS`] fall short, when it
-/// is the maximal length.
+/// target, unless the connectors cannot overlap enough, when it is
+/// longer, or [`MAX_REPETITIONS`] fall short, when it is the maximal
+/// length.
 #[derive(Clone, Copy, Debug)]
 pub struct Assembly<'a> {
-    pub assembly: GlyphAssembly<'a>,
-    pub repetitions: u32,
-    pub length: f32,
+    assembly: GlyphAssembly<'a>,
+    repetitions: u32,
+    length: f32,
     /// How far every joint's overlap shrinks from its connectors' full
     /// overlap.
     shrink: f64,
@@ -655,6 +655,21 @@ pub struct Assembly<'a> {
 }
 
 impl<'a> Assembly<'a> {
+    /// The glyph assembly built, for its parts and italics correction.
+    pub fn assembly(&self) -> GlyphAssembly<'a> {
+        self.assembly
+    }
+
+    /// How many times each extender repeats.
+    pub fn repetitions(&self) -> u32 {
+        self.repetitions
+    }
+
+    /// The length along the axis.
+    pub fn length(&self) -> f32 {
+        self.length
+    }
+
     /// The overlap of the joint between `previous` and `next`. O(1).
     fn overlap(&self, previous: &GlyphPart, next: &GlyphPart) -> f64 {
         overlap(previous, next, self.shrink, self.min_overlap)
@@ -1380,8 +1395,8 @@ mod tests {
     fn assembled(stretched: Stretched) -> (u32, f32, Vec<(u16, f32)>) {
         match stretched {
             Stretched::Assembly(assembly) => (
-                assembly.repetitions,
-                assembly.length,
+                assembly.repetitions(),
+                assembly.length(),
                 assembly.glyphs().collect(),
             ),
             other => panic!("not an assembly: {other:?}"),
