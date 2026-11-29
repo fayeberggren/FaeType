@@ -839,6 +839,7 @@ change that regenerates the tables and runs every conformance file.
 | `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; the caller batches the misses it reports |
 | `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor |
 | `stroke(path, style, transform, tolerance) -> (Path, u64)` | [Stroker](#stroker) |
+| `raster::gpu::{Kernel, Push, plan, coverage}` | The GPU executor's SPIR-V modules, push constants, and each sequence's clear, dispatches, and copies |
 | `SvgDocument::parse(bytes, limits)`, `size()`, `render(transform, area)` | SVG into an RGBA picture through the paint pipeline |
 
 ## Failure modes
@@ -975,6 +976,13 @@ last value run the same code on every level.
   the emoji version each face supports selects the colour face and shapes to
   one glyph with Noto Color Emoji in COLRv1 and CBDT forms; VS15 sequences select a text face when one
   covers the base; ZWJ sequences a face lacks fall back to their components.
+- **GPU executor:** both kernels pass `spirv-val --target-env vulkan1.2`; a
+  test-only interpreter of the emitted SPIR-V, which fails on races,
+  out-of-bounds accesses, and operations Vulkan leaves undefined or poison,
+  runs each sequence's plan and matches `CpuRasterizer`'s cells and coverage
+  bit for bit on the raster tests' shapes, strips, random overlapping
+  contours, a two-sequence batch, and real glyphs; no device runs the kernels
+  in the tests.
 - **Colour glyphs:** googlefonts/color-fonts' COLRv1 test fonts, static and
   variable, with and without a `ClipList`, every glyph at the default and each
   axis extreme, against an `f64` evaluation of the COLR rendering rules of the
