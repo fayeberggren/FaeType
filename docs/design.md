@@ -421,7 +421,9 @@ accents from `dtls`, both through the ordinary shaping path.
    the ellipsis, and gives the lines a new layout would.
 4. **Reorder and align** each line: its pieces cut into segments of one
    bidi level, whose levels after L1 the paragraph computes once (a
-   line's end resets only the white space and separators it ends with),
+   line's end resets only the characters it ends with that L1 resets
+   there: white space, isolate formatters, the characters X9 removes, and
+   separators),
    reordered by L2 whole, a segment's clusters reversed when its level is
    odd; apply alignment and justification at opportunities chosen per
    cluster at shaping (CSS Text 3 word separators, and boundaries next to
