@@ -39,7 +39,7 @@ configuration.
 | Part | Module | Built | Not built yet |
 |---|---|---|---|
 | Containers | `container` | sfnt, TTC/OTC, WOFF, WOFF2 | — |
-| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix`, `COLR`, `CPAL`, `MATH` | `BASE`, `SVG ` |
+| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix`, `COLR`, `CPAL`, `MATH`, `SVG ` | `BASE` |
 | Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision and grid fitting | — |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation | — |
@@ -53,9 +53,9 @@ configuration.
 | Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for foreground colour, stroke style, and SVG pictures by document, size, and scale |
 | Shared cache | — | — | All |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement | Drawing them through the atlas and paint pipeline |
-| COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's ops, the face's colour-format preference ending in the bitmap strikes; the CPU executor with every paint, composite mode, and limit | SVG-in-OpenType; drawing pictures through the atlas |
+| COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's ops, the face's colour-format preference ending in the bitmap strikes; the CPU executor with every paint, composite mode, and limit | Drawing pictures through the atlas |
 | Stroker | `stroke` | User-space and non-scaling stroking, dashes, joins, caps, zero-length subpaths, limits | — |
-| SVG | — | The XML reader (`xml`) and the PNG and JPEG decoders (`image`) it uses | All |
+| SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
 | Budgets | — | — | The benchmarks and budget files |
@@ -640,7 +640,7 @@ evicted entry is rasterised again, never drawn stale.
 |---|---|
 | COLRv1 | The paint graph (solid, linear, radial, and sweep gradients with extend modes, glyph clips, transforms, composites with every COLRv1 mode, variable paints) evaluated by the paint pipeline; layer depth ≤ 64, ≤ 65,536 paint nodes per glyph, cycle detection on paint references; a `PaintColrGlyph` is clipped to the referenced glyph's `ClipBox`, as HarfBuzz, FreeType, and Skia do. A glyph without a `ClipBox` whose graph is unbounded under the specification's boundedness rules, `PaintComposite`'s per-mode rules included (`SRC_IN` and `DEST_IN` bounded when either side is, `SRC` and `SRC_OUT` by the source, `DEST` and `DEST_OUT` by the backdrop, `CLEAR` always, the rest when both are), is not drawn, as the specification requires |
 | COLRv0 | Layered solid glyphs |
-| SVG-in-OpenType | Each document parsed once per font (gzip-compressed documents decompressed); the glyph's element rendered by the SVG renderer |
+| SVG-in-OpenType | Each document parsed once per font (gzip-compressed documents decompressed); the glyph's element rendered by the SVG renderer; a face keeps at most 128 MiB of decoded documents; the glyph's element draws as a `use` in the root's coordinate system with an unclipped em-square viewport, CPAL entries for `var(--colorN)`, and `currentColor` starting as the text colour |
 | CBDT/CBLC, sbix | Bitmap strikes: PNG (CBDT formats 17–19, sbix `png `) and JPEG (sbix `jpg `); sbix `dupe` followed once; the nearest strike at or above the requested size whose record for the glyph decodes, else the largest that does, with mipmapped scaling, since recent Apple Color Emoji stores some strikes in Apple's undocumented `emjc` format, which FæType does not decode. Each bitmap is [embedded image data](#embedded-images); a glyph whose bitmap is in another format or fails to decode uses the face's outline, else `.notdef` |
 | EBDT/EBLC | Monochrome and grey bitmap strikes, used in place of the outline only at a strike's exact ppem and only while Fontconfig's `embeddedbitmap` is true (its default), drawn unscaled; colour bitmaps are unaffected |
 
@@ -652,28 +652,31 @@ pages; foreground-colour paints use the run's text colour and are keyed by it.
 
 COLRv1 paint graphs, COLRv0 layers, and [SVG](#svg) documents compile to one
 list of operations: fill a coverage path from the path renderer with a paint,
-and push or pop a group with an opacity, a composite or blend mode, a clip, or
-a mask.
+and push or pop a group with an opacity, a composite or blend mode, a clip, a
+mask, or a filter.
 
 | Part | Design |
 |---|---|
-| Paints | Solid; linear (COLRv1's three-point form, which SVG's two-point form maps to), two-circle radial, and sweep gradients with pad, repeat, and reflect; images |
+| Paints | Solid; linear (COLRv1's three-point form, which SVG's two-point form maps to), two-circle radial (the colour of the largest ω with r(ω) ≥ 0 whose circle passes through the point, the cone's tip included, as the COLR chapter's notes and SVG's focal circle place it), and sweep gradients with pad, repeat, and reflect; images, extended by pad, repeat, or reflect |
 | Executor | The scalar CPU executor writes the finished picture as RGBA8 pixels for an atlas slot, which the caller uploads, or above 256 px for an image of its drawn size. A picture rasterises once per size and is cached, so the GPU kernels stay coverage-only; a caller animating scale draws it once at its largest scale |
 | Colour space | SVG gradient stops interpolate unpremultiplied in sRGB-encoded values and are premultiplied afterwards, as Chromium and resvg (tiny-skia's `gradient.rs`) do, and groups composite premultiplied in sRGB-encoded values, as SVG's initial `color-interpolation` of `sRGB` states. COLR gradients interpolate premultiplied in linear light, as OpenType's CPAL chapter requires, and COLR composites and blends compute in linear light, as the COLR chapter requires. SVG-in-OpenType gradients interpolate premultiplied, as CPAL requires for the SVG table too, in the space `color-interpolation` selects. Filter primitives run in linear light, SVG's initial `color-interpolation-filters`, or in sRGB-encoded values where that property computes to `sRGB`, primitive by primitive as resvg converts them, since Inkscape writes `sRGB` on its filters. The finished picture converts to the atlas encoding, premultiplied in linear light and then sRGB-encoded ([Codecs](codecs.md)), when written, and blends into the scene in linear light like any image |
 | Composite modes | The Porter–Duff operators (clear, source, destination, the four `over`, `in`, `out`, and `atop` pairs, xor, plus) and the separable and non-separable blend modes of W3C Compositing and Blending Level 1, which COLRv1's composite modes and SVG's `mix-blend-mode` both name |
-| Limits | Group depth ≤ 64; every group layer within the 4096 × 4096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4096 × 4096) is not counted; one picture takes at most 2³⁰ pixel operations (pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, counted before the coverage rasterises); a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 367,439 at 20 px per em and 2,776,303 at 4096 px, mostly the overlap tests of a CFF2 build's layers, a sixth of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it |
+| Limits | Group depth ≤ 64; every group layer within the 4096 × 4096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4096 × 4096) is not counted; one picture takes at most 2³⁰ pixel operations (pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, counted before the coverage rasterises); an SVG picture's compilation charges the same 2³⁰ beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, and its strokes' work at 4 units a unit (a dash step retires about 396 instructions, a pixel operation about 102) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 367,439 at 20 px per em and 2,776,303 at 4096 px, mostly the overlap tests of a CFF2 build's layers, a sixth of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it |
 | Cost | O(paint operations × covered pixels) per picture, once per size |
 
 ## Stroker
 
-`stroke(path, style, transform, tolerance) -> Path` turns a centre-line path
-into an overlap-flagged fill outline for nonzero winding. It serves SVG strokes and a caller's
+`stroke(path, style, transform, tolerance) -> (Path, u64)` turns a centre-line
+path into an overlap-flagged fill outline for nonzero winding. The `u64` is the
+work it took: a unit a command and a dash length, a vertex flattened, a dash
+step counted before dashing, and an outline point, each limit's own count for
+a stroke past it, for callers that stroke untrusted paths many times. It serves SVG strokes and a caller's
 centre-line icon paths.
 
 | Step | Design | Cost |
 |---|---|---|
 | Transform and flatten | The path is flattened, dashed, and offset in user space, with the rasteriser's tolerance divided by the transform's largest singular value, and at least 2⁻²² of the path's extent plus half the width, and the finished outline is then transformed to device space, as tiny-skia's `stroke_path` does, so a non-uniform scale or skew shapes the pen and dash lengths stay in user units. `vector-effect: non-scaling-stroke` and the absolute-width mode, for icon strokes that keep their width at every size, instead transform first and offset in device space | O(output segments) |
-| Dashes | `stroke-dasharray` and `stroke-dashoffset` split each polyline by arc length; an odd-length array repeats; an array summing to 0 draws the undashed stroke; lengths are measured along the flattened polyline, and a dash ending inside a curve ends on its chord, across the curve's direction interpolated between the chord's ends; a closed subpath's first and last dashes that meet at its start are one dash, joined there; a pattern of more than 2²⁰ steps gives an empty outline | O(segments + dashes) |
+| Dashes | `stroke-dasharray` and `stroke-dashoffset` split each polyline by arc length; an odd-length array repeats; an array summing to 0 draws the undashed stroke; lengths are measured along the flattened polyline, and a dash ending inside a curve ends on its chord, across the curve's direction interpolated between the chord's ends; a closed subpath's first and last dashes that meet at its start are one dash, joined there; a pattern of more than 2²⁰ steps gives an empty outline; a zero-length dash takes both caps along the path's direction at its position, the later segment's at a vertex (SVG 2), so it draws a whole dot or square | O(segments + dashes) |
 | Offset | Each polyline segment is offset by ± half the width along its normal; the two sides become one closed contour per open subpath, or two per closed subpath | O(segments) |
 | Joins | The outer side of each vertex gets the join: `miter` (cut to `bevel` past `stroke-miterlimit` × width, default 4), `round` (an arc flattened within tolerance: ⌈θ / (2 acos(1 − tol / r))⌉ segments, or one when r ≤ tol / 2), or `bevel`. The inner side joins through the vertex, so nonzero winding fills overlaps and cusps without self-intersection removal. Vertices inside a curve, and the turns between a curve's tangent and its chords, turn round within the tolerance less the cubics' share; an open end is cut across the path's direction | O(1) per vertex plus arc segments |
 | Caps | `butt`, `square` (extends half the width), `round` (half circle); a zero-length subpath draws a dot for `round` and `square` caps and nothing for `butt`, as SVG specifies | O(arc segments) |
@@ -687,12 +690,12 @@ coverage, the atlas, and the executors.
 | Stage | Design |
 |---|---|
 | Parse | `src/xml/` reader; SVG-namespace elements and attributes into a typed tree; unknown elements, `script`, `foreignObject`, `style`, and event attributes (`on*`) skipped with their subtrees |
-| Style | Presentation attributes, and the `style` attribute read as `property: value` declarations for the same presentation properties only (`fill`, `stroke`, `opacity`, `fill-opacity`, `stroke-*`, `stop-color`, `stop-opacity`, `fill-rule`, `clip-rule`, `clip-path`, `mask`, `filter`, `flood-color`, `flood-opacity`, `color-interpolation-filters`, `display`, `visibility`, `color`, `mix-blend-mode`, `vector-effect`), since Inkscape writes filters and masks in `style`; in SVG-in-OpenType documents, `var(--colorN, fallback)` in a paint takes CPAL palette entry N, as the OpenType `SVG ` table defines; a declaration wins over the attribute of the same element; inheritance, `currentColor`, `inherit`; no selectors, rules, at-rules, or `@import` |
+| Style | Presentation attributes, and the `style` attribute read as `property: value` declarations for the same presentation properties only (`fill`, `stroke`, `opacity`, `fill-opacity`, `stroke-*`, `stop-color`, `stop-opacity`, `fill-rule`, `clip-rule`, `clip-path`, `mask`, `mask-type`, `filter`, `flood-color`, `flood-opacity`, `color-interpolation`, `color-interpolation-filters`, `display`, `visibility`, `overflow`, `color`, `mix-blend-mode`, `isolation`, `vector-effect`), since Inkscape writes filters and masks in `style`; in SVG-in-OpenType documents, `var(--colorN, fallback)` in a paint takes CPAL palette entry N, as the OpenType `SVG ` table defines; a declaration wins over the attribute of the same element; inheritance, `currentColor`, `inherit`; no selectors, rules, at-rules, or `@import`; `mix-blend-mode` and `isolation` are read only from `style`; a `var()` outside SVG-in-OpenType takes its fallback, and one without a resolvable entry or a fallback is unset; ICC colours, and mixed numbers and percentages in comma-separated `rgb()`, are invalid |
 | Resolve | Units (px, pt, pc, mm, cm, in, %, em with a 16 px default, ex as half an em), nested `svg` elements as new viewports, `symbol` through `use`, `switch` drawing its first child without conditional attributes, `viewBox` and `preserveAspectRatio`, same-document `#id` references from `use`, gradients, patterns, clips, masks, and filters (depth ≤ 32, cycles rejected); `a` draws its children as a group; transforms; path data (all commands, arcs converted to cubics) |
 | Geometry | Basic shapes to paths; strokes expanded by the stroker |
 | Paint | Solid; linear and radial gradients (spread modes, `gradientTransform`, `href` inheritance); patterns rendered to an image; `image` elements whose `href` is a `data:image/png;base64,` or `data:image/jpeg;base64,` URI drawn into their box with `preserveAspectRatio` |
 | Compositing | Group opacity, `mix-blend-mode`, nested clip paths, luminance and alpha masks, as offscreen layers |
-| Filters | `feGaussianBlur` as resvg computes it, so its reference images apply: three box passes when either σ is at least 2, as Filter Effects allows, and otherwise Alvarez and Mazorra's cascade of first-order recursive (IIR) filters with half-sample symmetric boundaries (resvg's `iir_blur.rs`); `feOffset`, `feFlood`, `feComposite`, `feMerge`, `feColorMatrix`, `feBlend`, `feDropShadow` |
+| Filters | `feGaussianBlur` as resvg computes it, so its reference images apply: five box passes per axis when either σ is at least 2, sized as resvg's `box_blur.rs` sizes them (wₗ = ⌊√(12σ²/5) + 1⌋ made odd; m boxes of wₗ and the rest of wₗ + 2), and otherwise four recursive passes each way per axis with zeros past the region's edges (resvg's `iir_blur.rs`); σ below 0.05 on an axis is 0 and a negative σ disables the blur; offsets are whole device pixels; regions round as resvg rounds them; under a rotation or skew filters run in the space the transform's column lengths scale to and the result draws as an image; primitives outside the list pass their input through; BackgroundImage, BackgroundAlpha, FillPaint, and StrokePaint read as transparent; `feOffset`, `feFlood`, `feComposite`, `feMerge`, `feColorMatrix`, `feBlend`, `feDropShadow` |
 
 Ignored: `text` elements, `marker`, `image` elements with any other `href`,
 SMIL and CSS animation, scripts and event attributes, `foreignObject`,
@@ -702,13 +705,15 @@ targets, and every reference outside the document.
 | Limit | Value |
 |---|---|
 | Input | 16 MiB, after gunzipping an SVG-in-OpenType document |
-| Elements | 100,000 in the document, and 100,000 instantiated after `use` references expand |
-| Nesting | 256 |
+| Elements | 100,000 in the document, and 100,000 instantiated after references expand, each element counted each time it is drawn, with gradient stops and filter primitives |
+| Compiled ops | 64 MiB of ops, outlines, and stops per picture |
+| Nesting | 256, drawn within a 2 MiB thread's stack even unoptimised |
 | Filter region | ≤ 4 × the viewport area |
 | Path segments | 262,144 after `use` references expand, HarfBuzz's `HB_SVG_MAX_PATH_SEGMENTS`, since nested `use` fans out without bound under the element count |
 | Entities | The five predefined entities, character references, and internal-subset general entities, which Illustrator writes for its namespaces, nested at most 8 deep, the expanded text at most the input size; external entities are never fetched |
 
-An input over a limit is rejected whole.
+A standalone document over a limit is rejected at parse; a picture over a limit
+draws nothing; an SVG-in-OpenType glyph is checked when it draws.
 
 ### Embedded images
 
@@ -750,8 +755,8 @@ change that regenerates the tables and runs every conformance file.
 | `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
 | `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; the caller batches the misses it reports |
 | `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor |
-| `stroke(path, style, transform, tolerance)` | [Stroker](#stroker) |
-| `SvgDocument::parse(bytes, limits)`, `render(batch, transform)` | SVG into the same batch format |
+| `stroke(path, style, transform, tolerance) -> (Path, u64)` | [Stroker](#stroker) |
+| `SvgDocument::parse(bytes, limits)`, `size()`, `render(transform, area)` | SVG into an RGBA picture through the paint pipeline |
 
 ## Failure modes
 
@@ -897,7 +902,14 @@ last value run the same code on every level.
   color-fonts' emoji builds stays within the decoding-work cap at 20, 256,
   1024, and 4096 px.
 - **SVG:** the resvg project's test-suite images, used as data, within the
-  supported feature set, within one 8-bit step; documents with scripts, event
+  supported feature set, compared premultiplied in sRGB-encoded values against
+  the interval resvg's 8-bit storage stands for: within one step, or on
+  antialiased edges (a 3 × 3 neighbourhood spanning more than 8 steps) within
+  64 steps, the bound for resvg's 4 × 4 coverage sampling (tiny-skia's
+  `path_aa.rs`), where one sample row is 4/16 of a pixel's coverage, 64 of 255
+  steps, against the exact coverage computed here; off edges within two steps
+  where resvg chains 8-bit operations; each known difference listed with its
+  reason and a bound; documents with scripts, event
   attributes, `foreignObject`, `<style>`, unsupported images, and external
   references render bit for bit like the same documents without those parts,
   and open no file or connection.
