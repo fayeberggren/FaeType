@@ -41,7 +41,7 @@ impl Item {
 pub(super) enum Kind {
     /// Anything drawn.
     Content,
-    /// White space, which hangs at the end of a line.
+    /// White space that hangs at the end of a line ([`hanging_space`]).
     Space,
     /// A line or paragraph separator, which ends its line, advances
     /// nothing, and draws nothing.

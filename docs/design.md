@@ -430,21 +430,21 @@ accents from `dtls`, both through the ordinary shaping path.
    reversed when its level is odd; apply alignment and justification at
    opportunities chosen per cluster at shaping (CSS Text 3 word
    separators, and boundaries next to block-script or wide characters),
-   and record line metrics. The white
-   space that ends a line hangs past its width where it ends the line
-   after reordering, as CSS Text 3 hangs spaces, tabs, and other space
-   separators: those L1 resets, and U+202F, of class CS, only in an item
-   at the paragraph's level. A line holds ranges of the layout's
-   segments and glyph runs, each a range of
-   a shaping placed by its left edge, so breaking allocates nothing per
-   line but where it reshapes a piece, a line has no opportunity that
-   fits, or it ends with the ellipsis; a cluster's or glyph's position
-   comes from the shaping's sums of advances and the opportunities
-   before it when read, so placing a line costs per segment and run,
-   O(pieces + h + segments × levels + runs × (log spans + log clusters))
-   for the h clusters that hang at its end, and per cluster too where
-   the paragraph's levels are not uniform; the line a line limit cuts
-   walks its clusters to the cut.
+   and record line metrics. The white space that ends a line hangs past
+   its width where it surely ends the line after reordering, as CSS
+   Text 3 hangs spaces, tabs, and other space separators there: those L1
+   resets, and U+202F, of class CS, in an item at the paragraph's level;
+   above that level U+202F stays content, even where L2 leaves it at the
+   line's end. A line holds ranges of the layout's segments and glyph
+   runs, each a range of a shaping placed by its left edge, so breaking
+   allocates nothing per line but where it reshapes a piece, a line has
+   no opportunity that fits, or it ends with the ellipsis; a cluster's or
+   glyph's position comes from the shaping's sums of advances and the
+   opportunities before it when read, so placing a line costs per
+   segment and run, O(pieces + h + segments × levels + runs × (log
+   spans + log clusters)) for the h clusters that hang at its end, and
+   per cluster too where the paragraph's levels are not uniform; the
+   line a line limit cuts walks its clusters to the cut.
 5. **Hit-test** a point to a cursor by binary search over lines, then a
    walk over the line's clusters; a cursor to a caret rectangle, with
    split carets at bidi boundaries. Inside a ligature that spans several

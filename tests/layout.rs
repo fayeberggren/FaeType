@@ -131,7 +131,9 @@ fn is_break(c: char) -> bool {
     ) || p.bidi_class == BidiClass::B
 }
 
-/// Whether `c` hangs at the end of a line, as layout hangs white space.
+/// Whether `c` is white space that may hang at the end of a line: layout
+/// hangs it where its bidi class or its item's level puts it at the
+/// paragraph's level.
 fn is_space(c: char) -> bool {
     c == '\t' || (props::get(c).general_category == GeneralCategory::Zs && c != '\u{A0}')
 }

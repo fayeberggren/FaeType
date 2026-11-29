@@ -8,10 +8,10 @@
 //! does not fit, the line takes the opportunity before. A line with no
 //! opportunity that fits breaks at the last grapheme boundary that does,
 //! as CSS `overflow-wrap: anywhere`, after at least one grapheme cluster,
-//! taking the white space after it. Opportunities inside a cluster are not
-//! taken: a cluster's glyphs stay on one line. The last line a line limit
-//! keeps shows the grapheme clusters from its start that fit beside the
-//! ellipsis.
+//! taking the white space that hangs after it. Opportunities inside a
+//! cluster are not taken: a cluster's glyphs stay on one line. The last
+//! line a line limit keeps shows the grapheme clusters from its start
+//! that fit beside the ellipsis.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -290,9 +290,9 @@ impl<'a> Breaker<'a> {
 
     /// The end of a line from cluster `first` that no opportunity ends:
     /// after the last grapheme boundary whose content fits, or else after
-    /// the first, with the white space and a separator after it, its
-    /// pieces pushed to `out`. O(clusters on the line), plus the reshaping
-    /// of [`Breaker::fit`].
+    /// the first, with the white space that hangs and a separator after
+    /// it, its pieces pushed to `out`. O(clusters on the line), plus the
+    /// reshaping of [`Breaker::fit`].
     fn emergency(
         &self,
         order: &[(usize, usize)],
