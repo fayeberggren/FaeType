@@ -205,6 +205,7 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
             })
             .collect();
         let instance = FaceInstance::new(face.clone(), &settings);
+        let _ = color::has_color(&face);
         let mut scratch = Scratch::default();
         let mut commands = Vec::new();
         let mut fitted = Vec::new();
@@ -222,6 +223,7 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
             let size = [1.0, 7.5, 16.0, 31.25, 120.0][random.below(5)];
             let phase = [random.below(4) as f32 / 4.0, random.below(4) as f32 / 4.0];
             let _ = bitmap::color_glyph(&face, glyph, size);
+            let _ = color::has_color_glyph(&face, glyph);
             let style = Style {
                 size,
                 phase,
