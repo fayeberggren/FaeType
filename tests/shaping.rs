@@ -19,10 +19,11 @@
 //! Myanmar shaper gives the mark a dotted circle anyway, as the start of
 //! a broken cluster.
 //! FæType shapes in font units; at `--font-size`, the
-//! suite scales the result by HarfBuzz's fixed-point rule, which matches
-//! HarfBuzz except where it rounds GPOS variation deltas at the scaled
-//! size, so those lines are counted apart. Without the data the suite
-//! prints "not run".
+//! suite scales the result by HarfBuzz's fixed-point rule, rounding a
+//! left-to-right mark's offset before its base's advance is taken off it
+//! as HarfBuzz does, which matches HarfBuzz except where it rounds GPOS
+//! variation deltas at the scaled size, so those lines are counted apart.
+//! Without the data the suite prints "not run".
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -724,11 +725,26 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
     let mut shaped = shape(&instance, &run, &options.features);
     if let Some(mult) = scale {
         let em = |v: i32| ((i64::from(v) * mult + 32768) >> 16) as i32;
+        // HarfBuzz rounds a mark's attachment at the scaled size before
+        // it subtracts the scaled advance of the base, which in
+        // left-to-right text lies between them: a zero-advance glyph's
+        // offset is scaled from the nearest glyph before it with an
+        // advance, taken as its base.
+        let left_to_right = direction == Direction::LeftToRight;
+        let mut base_advance = None;
         for g in &mut shaped.glyphs {
-            g.x_advance = em(g.x_advance);
+            let (advance, offset) = (g.x_advance, g.x_offset);
+            g.x_advance = em(advance);
             g.y_advance = em(g.y_advance);
-            g.x_offset = em(g.x_offset);
+            g.x_offset = em(offset);
             g.y_offset = em(g.y_offset);
+            match base_advance {
+                Some(base) if left_to_right && advance == 0 => {
+                    g.x_offset = em(offset + base) - em(base);
+                }
+                _ if advance != 0 => base_advance = Some(advance),
+                _ => {}
+            }
         }
     }
     let cluster_of = |byte: u32| -> u32 {
