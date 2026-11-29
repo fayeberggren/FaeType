@@ -300,14 +300,15 @@ fn is_post_base(info: &GlyphInfo) -> bool {
 
 /// Reorders cluster `start..end` after the basic features, as the
 /// specification's "Glyph reordering" orders it, merging the clusters of
-/// the glyphs each move crosses: a reph (a repha, or the glyph `rphf`
+/// the glyphs each move crosses and charging each move, until the
+/// operation budget runs out: a reph (a repha, or the glyph `rphf`
 /// formed) at the start moves after the full base, before the first
 /// glyph that comes after the base or is an explicit virama, else to the
 /// end; then, in logical order, the first glyph `pref` formed, each
 /// pre-base vowel, and each pre-base vowel modifier move before the
 /// base, so each later one goes before the earlier: to the start, or
 /// after the last explicit virama before them, which they do not cross.
-/// O((end − start) × the glyphs moved).
+/// O((end − start) × (1 + the glyphs moved)).
 fn reorder_cluster(buffer: &mut Buffer, start: usize, end: usize) {
     let first = buffer.info[start];
     if category(&first) == Category::R || first.shaper_position & REPH != 0 {
@@ -315,6 +316,7 @@ fn reorder_cluster(buffer: &mut Buffer, start: usize, end: usize) {
             .find(|&i| is_post_base(&buffer.info[i]) || is_explicit_halant(&buffer.info[i]))
             .map_or(end - 1, |i| i - 1);
         if to > start {
+            buffer.charge(to - start);
             buffer.merge_clusters(start, to + 1);
             buffer.info[start..=to].rotate_left(1);
         }
@@ -322,6 +324,9 @@ fn reorder_cluster(buffer: &mut Buffer, start: usize, end: usize) {
     let mut target = start;
     let mut pref = false;
     for i in start..end {
+        if !buffer.successful {
+            return;
+        }
         let info = &buffer.info[i];
         if is_explicit_halant(info) {
             target = i + 1;
@@ -333,6 +338,7 @@ fn reorder_cluster(buffer: &mut Buffer, start: usize, end: usize) {
         }
         pref |= formed;
         if target < i {
+            buffer.charge(i - target);
             buffer.merge_clusters(target, i + 1);
             buffer.info[target..=i].rotate_right(1);
         }
@@ -436,6 +442,16 @@ mod tests {
         assert_eq!(reordered(pref).0, [3, 2, 1, 0]);
         // A medial before the base moves only when `pref` formed it.
         assert_eq!(reordered(cluster(&[B, MPre])).0, [0, 1]);
+    }
+
+    #[test]
+    fn reordering_stops_with_the_operation_budget() {
+        // Each move is charged by the glyphs it crosses; once the budget
+        // is spent, the rest stay.
+        let mut many = cluster(&[B, VPre, VPre, VPre]);
+        many.max_ops = 3;
+        let (glyphs, _) = reordered(many);
+        assert_eq!(glyphs, [2, 1, 0, 3]);
     }
 
     #[test]
