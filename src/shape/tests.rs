@@ -1022,12 +1022,13 @@ fn khmer(instance: &FaceInstance, text: &str) -> Vec<(u16, u32)> {
 #[test]
 fn khmer_reorders_coeng_ro_and_pre_base_vowels_for_pref() {
     // KA E COENG RO: COENG + RO goes first, then E, then KA, in one
-    // cluster; `pref` ligates COENG + RO only where reordering asks.
+    // cluster; `pref` ligates COENG + RO, and not COENG + KA, which
+    // reordering does not give it.
     let gsub = layout_table_for(
         b"khmr",
         &[(b"pref", &[0])],
         &[],
-        &[lookup(4, vec![ligatures(61, &[(63, &[62])])])],
+        &[lookup(4, vec![ligatures(61, &[(63, &[62]), (64, &[59])])])],
     );
     let face = face(&[(b"GSUB", gsub)]);
     let text = "\u{1780}\u{17C1}\u{17D2}\u{179A}";
