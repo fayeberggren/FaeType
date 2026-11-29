@@ -393,6 +393,23 @@ fn colour_and_decoration_split_only_glyph_runs() {
     let runs = truncated.runs(&truncated.lines()[0]);
     let painted: Vec<usize> = runs.iter().map(|run| run.span).collect();
     assert_eq!(painted, [0, 1, 0]);
+    // A right-to-left segment cut by a colour change reads its runs from
+    // the last span: ג and ב in red, then א.
+    let [mono, ..] = faces();
+    let text = "\u{5d0}\u{5d1}\u{5d2}";
+    let mono_span = |range: Range<usize>, color| {
+        let mut style = style(&[&mono], MONO);
+        style.color = color;
+        StyleSpan { range, style }
+    };
+    let spans = [mono_span(0..2, black), mono_span(2..6, red)];
+    let hebrew = ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start);
+    let runs: Vec<(usize, Vec<usize>)> = hebrew
+        .runs(&hebrew.lines()[0])
+        .iter()
+        .map(|run| (run.span, run.glyphs().map(|g| g.cluster).collect()))
+        .collect();
+    assert_eq!(runs, [(1, vec![4, 2]), (0, vec![0])]);
 }
 
 #[test]
