@@ -926,8 +926,7 @@ last value run the same code on every level.
 - **Layout:** UAX #14 and #29 and bidi conformance files; mixed-script
   fallback; every fully-qualified sequence of UTS #51 `emoji-test.txt` up to
   the emoji version each face supports selects the colour face and shapes to
-  one glyph with Noto Color Emoji in COLRv1 and CBDT forms; newer sequences
-  fall back to their components; VS15 sequences select a text face when one
+  one glyph with Noto Color Emoji in COLRv1 and CBDT forms; VS15 sequences select a text face when one
   covers the base; ZWJ sequences a face lacks fall back to their components.
 - **Colour glyphs:** googlefonts/color-fonts' COLRv1 test fonts, static and
   variable, with and without a `ClipList`, every glyph at the default and each

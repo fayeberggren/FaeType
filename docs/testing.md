@@ -38,7 +38,7 @@ when a committed table differs from what the data gives.
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
 | `tests/codec_fuzz.rs` | Seeded mutation fuzzing of every decoder, a fixed iteration count each | The codec corpora |
 | `tests/outlines.rs` | Outlines and advances against fontTools, the overlap test against a brute-force test, WOFF and WOFF2 against their TTF builds, and every real glyph within the decoder-work, flattening, overlap-test, and fill-work limits with a margin | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji` |
-| `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, grid fitting (no horizontal movement, at most 1 px vertically), colour glyphs (COLR pictures and colour bitmaps), EBDT bitmaps, metrics, names, and character mapping, and `MATH` tables with stretching | `tests/fonts/`, then `harfbuzz`, `katex`, and `color-fonts` |
+| `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, grid fitting (no horizontal movement, at most 1 px vertically), colour glyphs (COLR pictures and colour bitmaps) and colour presence, EBDT bitmaps, metrics, names, and character mapping, and `MATH` tables with stretching | `tests/fonts/`, then `harfbuzz`, `katex`, and `color-fonts` |
 | `tests/fitting.rs` | Grid fitting of 26 faces at 9–23 ppem: movement limits, whole-pixel stems and zones, validation clamps, repeatability; prints refit rates | `katex`, `harfbuzz`, `tests/fonts/` |
 | `tests/math.rs` | `MATH` constants, glyph info, kern lists, constructions, and device tables against fontTools; `stretch` of parentheses, brackets, braces, radicals, and arrows at 20 sizes against assemblies built from the font data | `stix-two`, `lm-math`, `harfbuzz`, the derived `math` |
 | `tests/color.rs` | COLR glyphs against an `f64` evaluation, the variable font against fontTools' instances, and every colour glyph of the emoji fonts within the decoding-work cap at 20, 256, 1024, and 4096 px | `color-fonts`, the derived `colr-instances`, `noto-emoji` |
@@ -46,7 +46,7 @@ when a committed table differs from what the data gives.
 | `tests/svg_fuzz.rs` | Seeded mutation fuzzing of SVG parsing and drawing | `resvg` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools; strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
 | `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
-| `tests/layout.rs` | Paragraph layout through the UCD's line-break and bidi files, its invariants, fallback, ligature carets | `ucd`, `harfbuzz`, `tests/fonts/` |
+| `tests/layout.rs` | Paragraph layout through the UCD's line-break and bidi files, its invariants, fallback, ligature carets; re-breaking at every width; colour spans; presentation order; UTS #51 `emoji-test.txt` in Noto's COLRv1 and CBDT builds; family-list styles | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
 | `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `harfbuzz` |
 | `ucd-gen` unit tests | The generator's parsers and trie | None |
 
@@ -81,11 +81,12 @@ checked against its SHA-256 and unpacked when it is a `.tgz` or `.zip` archive.
 | Input | Source | Licence | Used by |
 |---|---|---|---|
 | `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs`, `tests/layout.rs` |
+| `emoji` | UTS #51 18.0's `emoji-test.txt`, `unicode.org/Public/18.0.0/emoji/` | Unicode License v3 | `tests/layout.rs` |
 | `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
 | `harfbuzz` | harfbuzz/harfbuzz at `6aa278829ef3`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tests/layout.rs`, `tests/fitting.rs`, `tools/ucd-gen/`, `tests/math.rs` |
 | `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs` |
 | `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs` |
-| `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs` |
+| `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/layout.rs` |
 | `resvg` | linebender/resvg 0.50.0: `crates/resvg/tests/tests/`, `resources/` | MIT or Apache-2.0 | `tests/svg.rs`, `tests/svg_fuzz.rs` |
 | `ms-font-tools` | microsoft/font-tools at `27a31fa6e5ba`: `USE/IndicShapingInvalidCluster.txt`; at `9dcd14bcc9d9`: `USE/IndicSyllabicCategory-Additional.txt`, `USE/IndicPositionalCategory-Additional.txt` | MIT | `src/shape/vowel.rs`'s unit test; `tools/ucd-gen/` |
 | `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/outline-reference.py`, `tools/bitmap-reference.py`, `tools/colr-instances.py`, `tools/math-reference.py` |
