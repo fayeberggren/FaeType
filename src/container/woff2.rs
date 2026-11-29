@@ -617,7 +617,7 @@ mod tests {
             put(&mut bits, 0, 2); // MNIBBLES 4
             put(&mut bits, chunk.len() as u32 - 1, 16);
             put(&mut bits, 1, 1); // ISUNCOMPRESSED
-            while bits.len() % 8 != 0 {
+            while !bits.len().is_multiple_of(8) {
                 bits.push(false);
             }
             flush(&mut bits, &mut bytes);
@@ -625,7 +625,7 @@ mod tests {
         }
         put(&mut bits, 1, 1); // ISLAST
         put(&mut bits, 1, 1); // ISLASTEMPTY
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push(false);
         }
         flush(&mut bits, &mut bytes);

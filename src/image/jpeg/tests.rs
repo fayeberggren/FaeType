@@ -78,7 +78,7 @@ fn synthetic(ids: &[u8], markers: &[(u8, &[u8])], bits: &str) -> Vec<u8> {
     scan.extend_from_slice(&[0, 63, 0]);
     push_segment(&mut file, 0xda, &scan);
     let mut bits = bits.to_owned();
-    while bits.len() % 8 != 0 {
+    while !bits.len().is_multiple_of(8) {
         bits.push('1');
     }
     for byte in bits.as_bytes().chunks(8) {

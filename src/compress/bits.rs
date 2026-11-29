@@ -138,7 +138,7 @@ impl<'a> Reader<'a> {
     /// the buffer holds, then input directly. Returns how many it copied.
     /// O(out.len()).
     pub(super) fn copy_bytes(&mut self, out: &mut [u8]) -> usize {
-        debug_assert!(self.count % 8 == 0);
+        debug_assert!(self.count.is_multiple_of(8));
         let mut copied = 0;
         while self.count > 0 && copied < out.len() {
             out[copied] = self.buffer as u8;
@@ -159,7 +159,7 @@ impl<'a> Reader<'a> {
     /// Skips up to `n` whole bytes after [`Reader::align`], returning how
     /// many it skipped. O(1).
     pub(super) fn skip_bytes(&mut self, n: usize) -> usize {
-        debug_assert!(self.count % 8 == 0);
+        debug_assert!(self.count.is_multiple_of(8));
         let buffered = ((self.count / 8) as usize).min(n);
         self.consume(8 * buffered as u32);
         if self.count > 0 {

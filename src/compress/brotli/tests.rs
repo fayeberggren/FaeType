@@ -127,7 +127,7 @@ impl Writer {
     /// Appends the low `n` bits of `value`. O(n).
     fn bits(&mut self, value: u32, n: u32) -> &mut Self {
         for i in 0..n {
-            if self.count % 8 == 0 {
+            if self.count.is_multiple_of(8) {
                 self.bytes.push(0);
             }
             self.bytes[self.count / 8] |= ((value >> i & 1) as u8) << (self.count % 8);

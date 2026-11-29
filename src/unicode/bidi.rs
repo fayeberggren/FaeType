@@ -100,7 +100,7 @@ fn isolate_initiator(class: BidiClass) -> bool {
 
 /// The direction of a level: L when even, R when odd.
 fn direction(level: u8) -> BidiClass {
-    if level % 2 == 0 {
+    if level.is_multiple_of(2) {
         BidiClass::L
     } else {
         BidiClass::R

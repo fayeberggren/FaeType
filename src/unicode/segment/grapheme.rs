@@ -82,8 +82,8 @@ fn is_boundary(before: GraphemeBreak, after: &Properties, state: &State) -> bool
             false // GB9c
         }
         _ if state.pictographic_zwj && after.extended_pictographic => false, // GB11
-        (RegionalIndicator, RegionalIndicator) => state.regional_indicators % 2 == 0, // GB12, GB13
-        _ => true,                                                           // GB999
+        (RegionalIndicator, RegionalIndicator) => state.regional_indicators.is_multiple_of(2), // GB12, GB13
+        _ => true, // GB999
     }
 }
 

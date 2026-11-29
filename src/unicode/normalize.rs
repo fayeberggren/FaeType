@@ -97,7 +97,7 @@ pub fn decompose(c: char, compatibility: bool, mut emit: impl FnMut(char)) {
     if index < S_COUNT {
         emit(scalar(L_BASE + index / N_COUNT));
         emit(scalar(V_BASE + index % N_COUNT / T_COUNT));
-        if index % T_COUNT != 0 {
+        if !index.is_multiple_of(T_COUNT) {
             emit(scalar(T_BASE + index % T_COUNT));
         }
         return;

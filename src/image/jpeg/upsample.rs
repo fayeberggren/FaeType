@@ -76,7 +76,7 @@ pub(super) fn upsample_row(
 /// bias of `h1v2_fancy_upsample`, 1 above and 2 below.
 fn vertical_neighbors<'a>(plane: &'a Plane, y: usize) -> (&'a [u8], &'a [u8], u16) {
     let row = (y / 2) as isize;
-    if y % 2 == 0 {
+    if y.is_multiple_of(2) {
         (plane.row(row), plane.row(row - 1), 1)
     } else {
         (plane.row(row), plane.row(row + 1), 2)
