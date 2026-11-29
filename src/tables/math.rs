@@ -827,8 +827,11 @@ fn assemble<'a>(
 /// table of the `MATH` table `data` lies within it, the coverage tables in
 /// formats 1 and 2, and that its major version is 1. Values are not
 /// checked: a coverage table that lists more glyphs than its values
-/// leaves the rest uncovered. O(r) for r value records, kern lists, and
-/// constructions.
+/// leaves the rest uncovered. Nor are the device tables of kern lists,
+/// whose records many corners may share, so that checking each would cost
+/// the square of the table's length; one past the end moves nothing
+/// ([`layout::device`]). O(n) for the table's n bytes, as every array of
+/// records it checks fits in them.
 pub fn check(data: &[u8]) -> Result<()> {
     if u16_at(data, 0)? != 1 {
         return Err(Error::Unsupported("MATH version"));
@@ -903,8 +906,8 @@ fn check_values(table: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Checks `MathKernInfo` and its kern lists. O(n + h) for n records and h
-/// heights and values in all.
+/// Checks `MathKernInfo` and that its kern lists' records fit. O(n) for n
+/// records.
 fn check_kerns(table: &[u8]) -> Result<()> {
     if let Some(coverage) = offset16(table, 0)? {
         check_coverage(coverage)?;
@@ -912,13 +915,9 @@ fn check_kerns(table: &[u8]) -> Result<()> {
     let count = usize::from(u16_at(table, 2)?);
     slice(table, 4, 8 * count)?;
     for corner in 0..4 * count {
-        let Some(kern) = offset16(table, 4 + 2 * corner)? else {
-            continue;
-        };
-        let records = 2 * usize::from(u16_at(kern, 0)?) + 1;
-        slice(kern, 2, 4 * records)?;
-        for index in 0..records {
-            check_value(kern, 2 + 4 * index)?;
+        if let Some(kern) = offset16(table, 4 + 2 * corner)? {
+            let records = 2 * usize::from(u16_at(kern, 0)?) + 1;
+            slice(kern, 2, 4 * records)?;
         }
     }
     Ok(())
@@ -1585,6 +1584,45 @@ mod tests {
             stretch(2, 250.0),
             (2, 280.0, vec![(4, 0.0), (5, 90.0), (5, 180.0)])
         );
+    }
+
+    #[test]
+    fn checks_kern_lists_that_share_records_in_linear_time() {
+        // 65,535 kern records whose every corner points 65,534 bytes on,
+        // into the records themselves, where 0xFFFE words make a list of
+        // 65,534 heights, and every device offset there points at more of
+        // them: checking each list's records would take 3 × 10¹⁰ steps.
+        let length = 65_534 + 2 + 4 * (2 * 65_534 + 1);
+        let mut kerns = [0xff, 0xfe].repeat(length / 2);
+        kerns[0..4].copy_from_slice(&[0, 0, 0xff, 0xff]);
+        let table = math(None, Some(parent(vec![0; 8], vec![(6, kerns)])), None);
+        assert!(check(&table).is_ok());
+        let face = instance(table);
+        let info = face.math(1000.0).unwrap().glyph_info();
+        assert!(info.kern(0xfffe, Corner::TopRight).is_none());
+        // Kern lists shared by glyphs read alike, past-the-end device
+        // tables moving nothing.
+        let mut list = Bytes::default();
+        list.u16(1)
+            .i16(100)
+            .u16(0xfff0)
+            .i16(10)
+            .u16(0)
+            .i16(20)
+            .u16(0);
+        let mut kerns = Bytes::default();
+        kerns.u16(0).u16(2).bytes(&[0; 16]);
+        let mut kerns = parent(kerns.0, vec![(0, coverage1(&[2, 3])), (4, list.0)]);
+        let shared = u16::from_be_bytes([kerns[4], kerns[5]]);
+        kerns[12..14].copy_from_slice(&shared.to_be_bytes());
+        let table = math(None, Some(parent(vec![0; 8], vec![(6, kerns)])), None);
+        assert!(check(&table).is_ok());
+        let face = instance(table);
+        let info = face.math(1000.0).unwrap().glyph_info();
+        for glyph in [2, 3] {
+            assert_eq!(info.kern_at(glyph, Corner::TopRight, 99.0), 10.0);
+            assert_eq!(info.kern_at(glyph, Corner::TopRight, 100.0), 20.0);
+        }
     }
 
     #[test]

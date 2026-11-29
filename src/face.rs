@@ -367,8 +367,8 @@ impl Face {
     }
 
     /// The `MATH` table, `None` when the face has none or a malformed one,
-    /// which is ignored for the face. O(r) on the first call to check its
-    /// r records ([`math::check`]), O(1) after.
+    /// which is ignored for the face. O(n) on the first call to check its n
+    /// bytes ([`math::check`]), O(1) after.
     fn math(&self) -> Option<&[u8]> {
         let range = self.math.get_or_init(|| {
             let record = self.directory.find(tag::MATH)?;
