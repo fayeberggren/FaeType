@@ -4,24 +4,27 @@
 //! document's size scaled to it as resvg's harness scales it.
 //!
 //! Both pictures compare as colour premultiplied in sRGB-encoded values,
-//! the space SVG composites in and resvg stores its pixels in: each
-//! channel of each pixel within one 8-bit step of a value the reference
-//! may stand for, given resvg's rounding to premultiplied bytes and its
-//! PNG's straight bytes ([`distance`]), except on antialiased edges, pixels whose 3 × 3 neighbourhood in
-//! either picture spans more than [`STEP`], which may differ by up to
-//! [`EDGE`], since resvg's coverage is sampled and the path renderer's
-//! exact. A document passing only with the edge allowance is counted
-//! apart from one exact within one step everywhere.
+//! the space SVG composites in and resvg stores its pixels in, each pixel
+//! against the values the reference may stand for, given resvg's rounding
+//! to premultiplied bytes and its PNG's straight bytes ([`distance`]). A
+//! document is exact when every channel of every pixel is within one
+//! 8-bit step; within the edge tolerance when every pixel off an
+//! antialiased edge is, and every pixel on one within [`EDGE`], an edge
+//! being a pixel whose 3 × 3 neighbourhood in either picture spans more
+//! than [`STEP`], since resvg samples coverage and the path renderer
+//! computes it exactly; and within two steps when, besides, some pixels
+//! off the edges are two steps away, where resvg chains operations on
+//! 8-bit values. Each kind is counted apart.
 //!
 //! Categories outside the design's feature set are not run, each with its
 //! reason ([`EXCLUDED`]), and so are documents in other categories that
 //! use such a feature ([`FEATURES`]), and those resvg's own harness does
 //! not run ([`UNLISTED`]). Documents whose differences are understood and
-//! listed in [`KNOWN`] with their reason still run and are counted apart,
-//! a listed one that passes is printed, and an unlisted failure fails the
-//! suite. Set `SVG_DIFFS` to
-//! a directory to write each failure's reference and rendering there as
-//! PPM files.
+//! listed in [`KNOWN`] with their reason and the largest difference they
+//! may show still run and are counted apart; a listed one that passes is
+//! printed, and an unlisted failure, or a listed one past its bound,
+//! fails the suite. Set `SVG_DIFFS` to a directory to write each
+//! failure's reference and rendering there as PPM files.
 //!
 //! The suite prints one line per category and one per exclusion reason,
 //! and "not run" without its data.
@@ -221,12 +224,15 @@ const UNLISTED: &[&str] = &[
 ];
 
 /// Documents that fail for an understood reason, by reason; each reason
-/// was checked on the documents it names, as stated.
-const KNOWN: &[(&str, &[&str])] = &[
+/// was checked on the documents it names, as stated. Each holds the
+/// largest difference measured on its documents, which a known failure
+/// may not pass, or `None` for documents that are rejected or abandoned.
+const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
     (
         "linearRGB filters: resvg keeps linear light in 8 bits through its sRGB tables and \
          rounds after each box pass, so its colours drift up to 13 steps in dark tones \
          (seagreen's blue 87 reads back 86 unblurred; feBlend's red is 31 exactly, 28 in resvg)",
+        Some(13),
         &[
             "filters/feBlend/with-subregion-on-input-1",
             "filters/feBlend/with-subregion-on-input-2",
@@ -284,6 +290,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     (
         "resvg resamples raster images bicubically, the paint pipeline bilinearly: the \
          images' inner edges differ by up to 15 steps",
+        Some(15),
         &[
             "structure/image/embedded-jpeg-as-image-jpeg",
             "structure/image/embedded-png",
@@ -301,6 +308,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     (
         "resvg samples pattern tiles at the nearest texel, moving their content up to half a \
          pixel; the renderer draws the tile content at its exact position",
+        Some(191),
         &[
             "paint-servers/pattern/fractional-tile-size",
             "paint-servers/pattern/out-of-order-referencing",
@@ -317,6 +325,7 @@ const KNOWN: &[(&str, &[&str])] = &[
         "resvg measures dashes along curves flattened to half a pixel: its dash ends drift \
          up to 0.27 user units around a circle, the stroker's stay within 0.05 of the exact \
          arc length (even-count's ends located on both pictures)",
+        Some(163),
         &[
             "painting/stroke-dasharray/comma-ws-separator",
             "painting/stroke-dasharray/even-count",
@@ -337,6 +346,7 @@ const KNOWN: &[(&str, &[&str])] = &[
          stroke, the stroker's within its tolerance (summed coverage error over the worst \
          pixels against an exact supersampled stroke: M-A 1.93 in resvg, 0.35 here; M-C's mean \
          0.18, 0.13 here)",
+        Some(156),
         &[
             "painting/stroke-linejoin/arcs",
             "painting/stroke-linejoin/bevel",
@@ -358,6 +368,7 @@ const KNOWN: &[(&str, &[&str])] = &[
         "a curve with a control point 0.0001 from its end: the stroker takes its exact \
          tangent and sweeps the turn, as SVG 2's stroke shape does; resvg treats the points \
          as coinciding",
+        Some(255),
         &[
             "painting/stroke/control-points-clamping-1",
             "painting/stroke/line-as-curve-1",
@@ -367,6 +378,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     (
         "zero-length dashes at a corner: the stroker caps them across the incoming and the \
          outgoing direction, leaving a quarter of a round dot out (an open stroker defect)",
+        Some(255),
         &[
             "painting/stroke-dasharray/0-n-with-round-caps",
             "painting/stroke-dasharray/0-n-with-square-caps",
@@ -375,12 +387,14 @@ const KNOWN: &[(&str, &[&str])] = &[
     (
         "the pixel centred on a radial gradient's focal point with fr = 0: the paint \
          pipeline follows the canvas rule r(ω) > 0 and leaves it unpainted (an open defect)",
+        Some(255),
         &["paint-servers/radialGradient/gradientTransform-via-href"],
     ),
     (
         "non-separable blend modes over a translucent source: resvg departs from W3C \
          Compositing's formulas (saturation of a half-transparent yellow over green keeps the \
          green, as computed by hand)",
+        Some(31),
         &[
             "painting/mix-blend-mode/color",
             "painting/mix-blend-mode/hue",
@@ -389,6 +403,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ),
     (
         "undefined behaviour, as the document's title says, resolved otherwise by resvg",
+        Some(255),
         &[
             "filters/feColorMatrix/type=saturate-with-a-large-coefficient",
             "filters/feColorMatrix/type=saturate-with-negative-coefficient",
@@ -404,6 +419,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     (
         "a gradient without stops is a valid paint server that paints nothing (SVG 2, \
          gradient stops), so the paint's fallback does not apply; resvg applies it",
+        Some(255),
         &[
             "painting/fill/invalid-FuncIRI-with-a-currentColor-fallback",
             "painting/fill/invalid-FuncIRI-with-a-fallback-color",
@@ -411,21 +427,25 @@ const KNOWN: &[(&str, &[&str])] = &[
     ),
     (
         "rgba() with a percentage alpha, CSS Color 4 syntax, which resvg reads as invalid",
+        Some(127),
         &["painting/fill/rgba-0-127-0-50percent"],
     ),
     (
         "a filter reference to a missing element applies no filter (Filter Effects 1, the \
          filter property); resvg does not draw the element",
+        Some(255),
         &["filters/filter/invalid-FuncIRI"],
     ),
     (
         "a mask reference to a missing element hides the element as a transparent mask \
          layer (CSS Masking 1, mask-image); resvg draws it unmasked",
+        Some(255),
         &["masking/mask/invalid-FuncIRI"],
     ),
     (
         "masks referencing each other: the renderer drops the reference that closes the \
          cycle, resvg drops another",
+        Some(65),
         &[
             "masking/mask/recursive-on-child",
             "masking/mask/recursive-on-self",
@@ -434,10 +454,12 @@ const KNOWN: &[(&str, &[&str])] = &[
     (
         "resvg does not clip feOffset's result to its subregion, which Filter Effects 1 \
          requires and the renderer does",
+        Some(255),
         &["filters/feFlood/partial-subregion"],
     ),
     (
         "href on filter elements, which Filter Effects 1 does not define",
+        Some(255),
         &[
             "filters/filter/complex-order-and-xlink-href",
             "filters/filter/everything-via-xlink-href",
@@ -446,6 +468,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ),
     (
         "a filter region over 4 × the picture's area, which the design abandons",
+        None,
         &[
             "filters/feComposite/operator=arithmetic-with-huge-region",
             "filters/filter/huge-region",
@@ -453,16 +476,19 @@ const KNOWN: &[(&str, &[&str])] = &[
     ),
     (
         "resvg rounds this primitive subregion's right edge a pixel further out",
+        Some(255),
         &["filters/filter/with-region-and-subregion"],
     ),
     (
         "the edges of a filter result drawn under a rotation: up to 133 steps on 380 edge \
          pixels, the inside matching",
+        Some(133),
         &["filters/feFlood/complex-transform"],
     ),
     (
         "properties outside the design's list: transform in a style declaration, and \
          background-color",
+        Some(255),
         &[
             "structure/style-attribute/transform",
             "structure/svg/background-color-with-viewbox",
@@ -471,10 +497,12 @@ const KNOWN: &[(&str, &[&str])] = &[
     ),
     (
         "the miter-clip join, outside the design's joins (design.md, Stroker), drawn as miter",
+        Some(255),
         &["painting/stroke-linejoin/miter-clip"],
     ),
     (
         "entities whose replacement text holds markup, which the XML reader rejects",
+        None,
         &[
             "structure/svg/elements-via-ENTITY-reference-1",
             "structure/svg/elements-via-ENTITY-reference-2",
@@ -483,6 +511,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ),
     (
         "an element inside an unknown element, skipped with its subtree (design.md, SVG)",
+        Some(255),
         &["structure/use/xlink-to-a-child-of-a-non-SVG-element"],
     ),
 ];
@@ -955,8 +984,14 @@ fn main() -> ExitCode {
         let entry = categories.entry(category).or_default();
         let known = KNOWN
             .iter()
-            .find(|(_, names)| names.contains(&name.as_str()))
-            .map(|(reason, _)| *reason);
+            .find(|(_, _, names)| names.contains(&name.as_str()))
+            .filter(|(_, bound, _)| match (&outcome, bound) {
+                (Outcome::Failed(_, largest), Some(bound)) => largest <= bound,
+                (Outcome::Error(_), None) => true,
+                (Outcome::Exact | Outcome::Edges | Outcome::Near, _) => true,
+                _ => false,
+            })
+            .map(|(reason, _, _)| *reason);
         match (outcome, known) {
             (Outcome::Exact, None) => entry[0] += 1,
             (Outcome::Edges, None) => entry[1] += 1,
