@@ -469,15 +469,86 @@ fn colour_and_decoration_split_only_glyph_runs() {
 
 #[test]
 fn a_reshaped_piece_keeps_the_levels_after_it() {
-    // A break after Comic Neue's kerned hyphen reshapes "Taa", which
-    // starts the second line of a paragraph with Hebrew, drawn as
-    // `.notdef`; the Hebrew after it still reads right to left.
-    let text = "x aa-Taa \u{5d0}\u{5d1}";
-    let width = |part: &str| neue(part, f32::INFINITY).lines()[0].content_width();
-    let room = width("x aa-").max(width("Taa \u{5d0}\u{5d1}")) + 1.0;
-    let layout = neue(text, room);
-    assert_eq!(texts(&layout, text), ["x aa-", "Taa \u{5d0}\u{5d1}"]);
-    assert_eq!(visual(&layout, text)[1], "Taa \u{5d1}\u{5d0}");
+    use super::itemize::Presentation;
+    use super::shaped::{Cluster, Kind};
+    // "fix " reshaped as "fi", "x", " ", a cluster fewer than its own
+    // shaping's four, then Hebrew: the Hebrew segment still takes level 1,
+    // each cluster taking the level of its first byte.
+    let text = "fix \u{5d0}\u{5d1}";
+    let levels = byte_levels(text, &Paragraph::new(text, Some(0)));
+    let items = [(0..4, 0), (4..8, 1)].map(|(range, level)| Item {
+        range,
+        face: None,
+        script: Script::Common,
+        presentation: Presentation::Text,
+        span: 0,
+        level,
+    });
+    // A shaping of `item` without glyphs, a cluster per range, each
+    // advancing 1.
+    let shaped = |item: usize, ranges: &[Range<usize>]| {
+        let clusters: Vec<Cluster> = ranges
+            .iter()
+            .map(|range| Cluster {
+                range: range.clone(),
+                glyphs: 0..0,
+                advance: 1.0,
+                unsafe_before: false,
+                kind: match &text[range.clone()] {
+                    " " => Kind::Space,
+                    _ => Kind::Content,
+                },
+                separator: false,
+                block: false,
+            })
+            .collect();
+        let count = clusters.len();
+        Piece::whole(Shaped {
+            item,
+            glyphs: Vec::new(),
+            clusters,
+            scale: 0.0,
+            cluster_x: (0..=count).map(|k| k as f64).collect(),
+            glyph_x: vec![0.0],
+            opportunities: vec![0; count + 1],
+            metrics: [0.0; 3],
+        })
+    };
+    let pieces = [shaped(0, &[0..2, 2..3, 3..4]), shaped(1, &[4..6, 6..8])];
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style: style(&[], MONO),
+    }];
+    let context = line::Context {
+        text,
+        levels: &levels,
+        start: 0,
+        items: &items,
+        ellipsis: None,
+        spans: &spans,
+        paragraph: 0,
+        level: 0,
+        uniform: false,
+        empty: [0.0; 3],
+        justify: None,
+    };
+    let broken = Broken {
+        range: 0..text.len(),
+        pieces: 0..2,
+        hard: true,
+    };
+    let (mut segments, mut runs) = (Vec::new(), Vec::new());
+    let line = line::place(&context, broken, &pieces, 0.0, (&mut segments, &mut runs));
+    let placed: Vec<(u8, Range<usize>)> = segments[line.segments.clone()]
+        .iter()
+        .map(|segment| {
+            let clusters = &segment.shaped.clusters[segment.clusters.clone()];
+            let first = clusters.first().expect("a segment holds a cluster");
+            let last = clusters.last().expect("a segment holds a cluster");
+            (segment.level, first.range.start..last.range.end)
+        })
+        .collect();
+    assert_eq!(placed, [(0, 0..4), (1, 4..8)]);
 }
 
 #[test]
