@@ -618,3 +618,22 @@ fn reads_a_non_ascii_alignment_as_malformed() {
     assert_eq!(at(&p, 10, 10)[3], 255);
     assert_eq!(at(&p, 2, 10)[3], 0);
 }
+
+#[test]
+fn effects_size_by_the_box_of_their_own_user_space() {
+    // A use's x and y belong to its own transform: its filter region
+    // surrounds the drawn rect.
+    let svg = doc(r##"<defs><rect id="r" width="4" height="4"/>
+             <filter id="f"><feFlood flood-color="#00ff00"/></filter></defs>
+           <use href="#r" x="8" y="8" filter="url(#f)"/>"##);
+    let p = draw(&svg, 20, 20);
+    assert_eq!(at(&p, 10, 10), [0, 255, 0, 255]);
+    assert_eq!(at(&p, 2, 2), [0, 0, 0, 0]);
+    // The root's mask applies in the space its viewBox sets up.
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="20"
+        height="20" mask="url(#m)"><mask id="m"><rect width="40" height="40" fill="white"/></mask>
+        <rect width="40" height="40"/></svg>"##;
+    let p = draw(svg, 20, 20);
+    assert_eq!(at(&p, 10, 10), [0, 0, 0, 255]);
+    assert_eq!(at(&p, 19, 19), [0, 0, 0, 255]);
+}

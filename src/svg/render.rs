@@ -996,24 +996,22 @@ impl<'a> Compiler<'a> {
                     .attribute(Attr::Href)
                     .and_then(super::style::href)
                     .and_then(|id| tree.by_id(id));
+                // In the use's own user space, which its translation by
+                // x and y already maps, as SVG 2 appends it to the
+                // use's transform.
                 match target {
                     Some(target) => {
-                        let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
-                        let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
                         let t = &tree.nodes[target];
                         let target_style =
                             style.child(&t.style, hides_overflow(t.kind), self.context);
                         if !target_style.display {
                             None
                         } else {
-                            let m = multiply(
-                                &[1.0, 0.0, 0.0, 1.0, x, y],
-                                &if transformable(t.kind) {
-                                    own_transform(t, Attr::Transform)
-                                } else {
-                                    IDENTITY
-                                },
-                            );
+                            let m = if transformable(t.kind) {
+                                own_transform(t, Attr::Transform)
+                            } else {
+                                IDENTITY
+                            };
                             self.bbox(target, &target_style, viewport)
                                 .map(|b| map_rect(b, &m))
                         }
@@ -1048,11 +1046,16 @@ impl<'a> Compiler<'a> {
             if !child_style.display {
                 continue;
             }
-            let local = if transformable(c.kind) {
+            let mut local = if transformable(c.kind) {
                 own_transform(c, Attr::Transform)
             } else {
                 IDENTITY
             };
+            if c.kind == Kind::Use {
+                let x = length(c, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
+                let y = length(c, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
+                local = multiply(&local, &[1.0, 0.0, 0.0, 1.0, x, y]);
+            }
             if let Some(b) = self.bbox(child, &child_style, viewport) {
                 out = union(out, Some(map_rect(b, &multiply(m, &local))));
             }
@@ -1091,10 +1094,14 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         }
         let needs_bbox = style.clip_path.is_some() || style.mask.is_some() || filter_ids.is_some();
-        let bbox = if needs_bbox {
-            self.bbox(node, style, state.viewport)
-        } else {
+        // The root's effects apply after its viewBox mapping, in the space
+        // of its content.
+        let bbox = if !needs_bbox {
             None
+        } else if node == 0 {
+            self.children_bbox(0, style, state.viewport, &IDENTITY)
+        } else {
+            self.bbox(node, style, state.viewport)
         };
         let clip = match &style.clip_path {
             Some(id) => self.clip(id, bbox, state)?,
