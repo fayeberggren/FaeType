@@ -605,11 +605,11 @@ FæType's own kernel builder (`shader`) writes from Rust:
 The kernels compute in 32-bit integers with 32-bit atomic adds on a storage
 buffer, so they need no optional device feature, and divide only
 non-negative values, since SPIR-V states no rounding for `OpSDiv` and Vulkan
-makes `OpSRem` of a negative operand poison without `maintenance8`. A strip is a job like an atlas entry, its rows' sums starting from
-its gap winding, so the same two kernels fill both. FæType has no Vulkan
-dependency: the caller creates the pipelines and buffers, records the
-clears, dispatches, and copies with the dependencies in [Atlas](#atlas), and
-samples the pages. SPIR-V 1.5 needs Vulkan 1.2, and the dependencies need
+makes `OpSRem` of a negative operand poison without `maintenance8`. A strip
+is a job like an atlas entry, its rows' sums starting from its gap winding,
+so the same two kernels fill both. FæType has no Vulkan dependency: the
+caller creates the pipelines and buffers, records the clears, dispatches,
+and copies with the dependencies in [Atlas](#atlas), and samples the pages. SPIR-V 1.5 needs Vulkan 1.2, and the dependencies need
 Vulkan 1.3 or `VK_KHR_synchronization2`; the atomics take `Device` scope,
 so a device that enables `vulkanMemoryModel` enables
 `vulkanMemoryModelDeviceScope` too. The scalar CPU executor,
