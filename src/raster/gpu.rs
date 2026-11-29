@@ -244,7 +244,7 @@ fn advance(x: I32, r: I32, rise: I32, dx: I32, dy: I32) -> (I32, I32) {
     )
 }
 
-/// The accumulation kernel.
+/// The accumulation kernel. O(1): the kernel is fixed.
 fn accumulate() -> Result<Shader, shader::Error> {
     shader::build("coverage_accumulate", WORKGROUP, |b| {
         let [first, count, jobs, _] = b.push_constants();
@@ -430,7 +430,7 @@ fn fill(sum: I32, even_odd: Bool) -> I32 {
     select(even_odd, even, magnitude.min(FULL))
 }
 
-/// The resolution kernel.
+/// The resolution kernel. O(1): the kernel is fixed.
 fn resolve() -> Result<Shader, shader::Error> {
     shader::build("coverage_resolve", WORKGROUP, |b| {
         let [first, count, jobs, coverage] = b.push_constants();
