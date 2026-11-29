@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | The shared-cache row, whose operation is not built; measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 20 measurements at each x86-64 level, which the budget file marks `over` where they fail, 18 take 1.06 to 10.5 times their ceilings at `x86-64-v3` and 17 take 1.2 to 9.2 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | The shared-cache row, whose operation is not built; measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 20 measurements at each x86-64 level, which the budget file marks `over` where they fail, 17 take 1.06 to 10.5 times their ceilings at `x86-64-v3` and 16 take 1.2 to 9.2 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -905,8 +905,8 @@ Budgets are P99 retired instructions. The Ceiling column binds `x86-64-v3`
 and `armv8.2-a` CPUs, and the next column `x86-64-v2` and `armv8-a` CPUs; a
 row without a value there has its Ceiling at every level. The budgets are
 not met. Every row but the shared-cache hit is measured, shaping Devanagari
-and Arabic apart, 20 measurements per x86-64 level: 18 pass their ceilings
-at `x86-64-v3` and 17 at `x86-64-v2`. The Measured columns give each one's
+and Arabic apart, 20 measurements per x86-64 level: 17 are over their
+ceilings at `x86-64-v3` and 16 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
 
@@ -963,7 +963,7 @@ lowered. What the rows count beyond their names:
 | Outline load, `glyf`, 40 points | 2,500 | — | 3.1 × over | 3.2 × over |
 | Outline load, CFF2 with variations | 8,000 | — | 9.0 × over | 9.2 × over |
 | Light grid fitting, 16 ppem | 20,000 per glyph | — | 1.6 × over | 1.7 × over |
-| Paragraph re-break, cached runs | 200 per cluster | — | 3.4 × over | 3.4 × over |
+| Paragraph re-break, cached runs | 200 per cluster | — | within (0.7 ×) | within (0.7 ×) |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | 4.5 × over | 4.6 × over |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | Not built | Not built |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 4.3 × over | 3.5 × over |
