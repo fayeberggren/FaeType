@@ -508,6 +508,48 @@ fn justification_spaces_words_across_pieces() {
 }
 
 #[test]
+fn line_ends_take_their_levels_from_l1_for_the_line() {
+    // White space before a zero width space, isolates, a tab, and
+    // embeddings X9 removes, at line ends of every width: each glyph's run
+    // takes the level the bidi algorithm's own L1 gives its first
+    // character for the line alone.
+    let texts = [
+        "\u{5d0} \u{200b}\u{5d1}\u{5d2} \u{200b}\u{5d3}",
+        "ab \u{2067}\u{5d0} \u{5d1}\u{2069} cd \u{5d2}",
+        "\u{5d0}\u{5d1} \u{2066}ab cd\u{2069} \u{5d2}\u{5d3}",
+        "\u{5d0}\t\u{5d1} \u{202b}cd ef\u{202c} gh",
+    ];
+    let directions = [
+        None,
+        Some(Direction::LeftToRight),
+        Some(Direction::RightToLeft),
+    ];
+    let mut checked = 0;
+    for text in texts {
+        for direction in directions {
+            let base = direction.map(|d| u8::from(d == Direction::RightToLeft));
+            let bidi = Paragraph::new(text, base);
+            let index = |at: usize| text[..at].chars().count();
+            for step in 3..24 {
+                let layout = directed(text, step as f32 / 2.0, direction);
+                for line in layout.lines() {
+                    let first = index(line.range.start);
+                    let levels = bidi.line_levels(first..index(line.range.end));
+                    for run in layout.runs(line) {
+                        for glyph in run.glyphs() {
+                            let want = levels[index(glyph.cluster) - first];
+                            assert_eq!(run.level, want, "{text:?} {direction:?} {step}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 1000, "{checked}");
+}
+
+#[test]
 fn lines_reorder_by_bidi_level() {
     let ltr = Some(Direction::LeftToRight);
     let rtl = Some(Direction::RightToLeft);
