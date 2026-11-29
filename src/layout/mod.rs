@@ -1,42 +1,47 @@
 //! Paragraph layout (`docs/design.md`, Paragraph layout): a text with
 //! style spans resolved into bidi paragraphs and levels (UAX #9),
 //! itemised by paragraph, style span, bidi level, script, presentation
-//! (UTS #51), and face,
-//! shaped in each item's direction, and broken into lines, up to a line
+//! (UTS #51), and face, a style's faces given as a chain or resolved from
+//! a family list through discovery, shaped in each item's direction, and
+//! broken into lines, up to a line
 //! limit that ends the last with an ellipsis; each line reordered into
 //! glyph runs, justified, and aligned; then hit-tested from points to
 //! cursors and from cursors to carets.
 
 mod breaking;
+mod faces;
 mod hit;
-pub mod itemize;
+mod itemize;
 mod line;
 mod shaped;
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
 
-use crate::face::FaceInstance;
 use crate::paint::Color;
 use crate::shape::{Direction, Feature};
 use crate::unicode::bidi::{self, Paragraph};
 use crate::unicode::props::Script;
 
 use breaking::{Breaker, Broken, Piece};
+pub use faces::Faces;
+#[cfg(target_os = "linux")]
+pub use faces::Families;
+use faces::{Resolver, SpanFaces};
 pub use hit::{Affinity, Caret, CaretRect, Cursor};
 pub use itemize::Presentation;
 pub use line::{Glyph, GlyphRun, Line};
 use shaped::{Item, Shaped, is_break, pixels, shape_ellipsis, shape_range};
 
-/// How a span's characters are shaped and painted. Discovery resolves a
-/// family list, weight, width, slope, and variations to the fallback
-/// chain. Spans whose styles differ only in colour and decoration shape
-/// as one, so joining, ligatures, and kerning continue across them; they
-/// split only glyph runs.
+/// How a span's characters are shaped and painted. Spans whose styles
+/// differ only in colour and decoration shape as one, so joining,
+/// ligatures, and kerning continue across them; they split only glyph
+/// runs.
 #[derive(Clone, Debug)]
 pub struct Style {
-    /// The fallback chain, in order; at least one face.
-    pub faces: Vec<FaceInstance>,
+    /// A fallback chain of face instances, or a family list that
+    /// discovery resolves to one.
+    pub faces: Faces,
     /// Pixels per em; a negative or non-finite size lays out as 0.
     pub size: f32,
     /// Features for the whole span; their ranges are ignored.
@@ -51,7 +56,8 @@ pub struct Style {
 
 impl Style {
     /// Whether text in `self` and in `other` shapes alike: they differ at
-    /// most in colour and decoration. O(faces + features + language).
+    /// most in colour and decoration. O(faces + families + features +
+    /// language).
     fn shapes_like(&self, other: &Style) -> bool {
         self.faces == other.faces
             && pixels(self) == pixels(other)
@@ -99,6 +105,8 @@ pub enum Align {
 pub struct ParagraphLayout {
     text: String,
     spans: Vec<StyleSpan>,
+    /// The faces breaking reads for each span.
+    span_faces: Vec<SpanFaces>,
     /// The bidi paragraphs, in order, and their items' shaping.
     paragraphs: Vec<Prepared>,
     items: Vec<Item>,
@@ -138,12 +146,14 @@ impl ParagraphLayout {
     /// shaped, then broken into lines as [`ParagraphLayout::rebreak`]
     /// breaks them. The layout keeps copies of `text` and `spans`. O(n ×
     /// faces + p × log s) for p paragraphs and s spans to itemise, plus
-    /// the shaping of the items and the breaking.
+    /// the shaping of the items and the breaking, and the resolution of
+    /// family lists.
     ///
     /// # Panics
     ///
     /// If `spans` do not partition `text` in order on character
-    /// boundaries, or a span's style has no face.
+    /// boundaries, or a span's style has no face: a chain without one, or
+    /// a family list that discovery resolves to none.
     pub fn new(
         text: &str,
         spans: &[StyleSpan],
@@ -154,6 +164,8 @@ impl ParagraphLayout {
     ) -> ParagraphLayout {
         check_spans(text, spans);
         let base = direction.map(|d| u8::from(d == Direction::RightToLeft));
+        let mut resolver = Resolver::new(spans);
+        let span_faces = resolver.span_faces();
         let mut items: Vec<Item> = Vec::new();
         let mut shaped = Vec::new();
         let mut paragraphs = Vec::new();
@@ -166,7 +178,8 @@ impl ParagraphLayout {
                 .all(|span| chinese_or_japanese(&span.style.language));
             let flags = breaking::flags(&text[range.clone()], cj);
             let first = items.len();
-            items.extend(paragraph_items(text, &range, spans, &bidi.levels, &flags));
+            let levels = &bidi.levels;
+            items.extend(paragraph_items(text, &range, &mut resolver, levels, &flags));
             for (index, item) in items.iter().enumerate().skip(first) {
                 let style = &spans[item.span].style;
                 let piece = item.range.clone();
@@ -187,6 +200,7 @@ impl ParagraphLayout {
         let mut layout = ParagraphLayout {
             text: text.to_owned(),
             spans: spans.to_vec(),
+            span_faces,
             paragraphs,
             items,
             shaped,
@@ -251,7 +265,7 @@ impl ParagraphLayout {
                 spans,
                 level: paragraph.level,
                 uniform: prepared.uniform,
-                empty: empty_metrics(spans, range.start),
+                empty: empty_metrics(spans, &self.span_faces, range.start),
                 justify,
                 flags,
                 flags_start: range.start,
@@ -280,10 +294,9 @@ impl ParagraphLayout {
             // The last line: what fits from `start` with the ellipsis.
             let span = spans.partition_point(|span| span.range.end <= start);
             let style = &spans[span].style;
-            let face = style.faces.iter().find(|f| f.glyph('\u{2026}').is_some());
             let mut ellipsis = Item {
                 range: start..start,
-                face: face.unwrap_or(&style.faces[0]).clone(),
+                face: self.span_faces[span].ellipsis.clone(),
                 script: Script::Common,
                 presentation: Presentation::Text,
                 span,
@@ -327,7 +340,7 @@ impl ParagraphLayout {
                 spans,
                 level: self.end_level,
                 uniform: true,
-                empty: empty_metrics(spans, text.len()),
+                empty: empty_metrics(spans, &self.span_faces, text.len()),
                 justify: None,
                 flags: &[],
                 flags_start: text.len(),
@@ -376,14 +389,16 @@ impl ParagraphLayout {
 /// have `levels` and which has the break `flags`: its runs of one level
 /// and of style spans that shape alike, between mandatory breaks, so no
 /// cluster holds one, itemised by script, presentation, and face, each
-/// item taking the first span of its run. O(n × faces).
+/// item taking the first span of its run, its faces from `resolver`.
+/// O(n × faces), plus the resolver's work.
 fn paragraph_items(
     text: &str,
     paragraph: &Range<usize>,
-    spans: &[StyleSpan],
+    resolver: &mut Resolver,
     levels: &[u8],
     flags: &[u8],
 ) -> Vec<Item> {
+    let spans = resolver.spans();
     let local = &text[paragraph.clone()];
     let mut runs: Vec<(Range<usize>, usize, u8)> = Vec::new();
     let mut span = spans.partition_point(|span| span.range.end <= paragraph.start);
@@ -409,22 +424,17 @@ fn paragraph_items(
             }
         }
     }
-    let chains: Vec<Vec<&FaceInstance>> = runs
+    let ranges: Vec<(Range<usize>, usize)> = runs
         .iter()
-        .map(|&(_, span, _)| spans[span].style.faces.iter().collect())
+        .map(|(range, span, _)| (range.clone(), *span))
         .collect();
-    let ranges: Vec<(Range<usize>, &[&FaceInstance])> = runs
-        .iter()
-        .zip(&chains)
-        .map(|((range, ..), chain)| (range.clone(), chain.as_slice()))
-        .collect();
-    itemize::itemize_runs(local, &ranges)
+    itemize::itemize_runs(local, &ranges, resolver)
         .into_iter()
         .map(|(run, item)| {
             let (_, span, level) = runs[run];
             Item {
                 range: paragraph.start + item.range.start..paragraph.start + item.range.end,
-                face: spans[span].style.faces[item.face].clone(),
+                face: item.face,
                 script: item.script,
                 presentation: item.presentation,
                 span,
@@ -447,18 +457,24 @@ fn check_spans(text: &str, spans: &[StyleSpan]) {
             text.is_char_boundary(span.range.end),
             "a style span must end on a character boundary"
         );
-        assert!(!span.style.faces.is_empty(), "a style needs a face");
+        match &span.style.faces {
+            Faces::Chain(chain) => assert!(!chain.is_empty(), "a style needs a face"),
+            #[cfg(target_os = "linux")]
+            Faces::Families(_) => {}
+        }
         at = span.range.end;
     }
     assert!(at == text.len(), "style spans must cover the text");
 }
 
 /// The metrics of an empty line at byte offset `at`: those of the first
-/// face of the last span that starts there or before. O(log spans).
-fn empty_metrics(spans: &[StyleSpan], at: usize) -> [f32; 3] {
+/// face of the last span that starts there or before, whose faces
+/// `span_faces` holds. O(log spans).
+fn empty_metrics(spans: &[StyleSpan], span_faces: &[SpanFaces], at: usize) -> [f32; 3] {
     let index = spans.partition_point(|span| span.range.start <= at);
-    spans.get(index.saturating_sub(1)).map_or([0.0; 3], |span| {
-        let face = &span.style.faces[0];
+    let index = index.saturating_sub(1);
+    spans.get(index).map_or([0.0; 3], |span| {
+        let face = &span_faces[index].first;
         let scale = pixels(&span.style) / f32::from(face.face().units_per_em().max(1));
         line::metrics(face, scale)
     })

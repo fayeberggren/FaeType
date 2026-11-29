@@ -3,6 +3,7 @@
 //! kerns.
 
 use super::*;
+use crate::face::FaceInstance;
 use crate::test_fonts;
 
 /// A size and Comic Mono's advance at it.
@@ -15,7 +16,7 @@ fn faces() -> [FaceInstance; 4] {
 
 fn style(faces: &[&FaceInstance], size: f32) -> Style {
     Style {
-        faces: faces.iter().map(|&face| face.clone()).collect(),
+        faces: Faces::Chain(faces.iter().map(|&face| face.clone()).collect()),
         size,
         features: Vec::new(),
         language: String::new(),

@@ -18,8 +18,10 @@
 //! in its order that covers its base, else the chain's first, which draws
 //! `.notdef`. A cluster stays in one face, so an emoji ZWJ sequence its
 //! face does not ligate shapes there as its components, the joiners
-//! hidden. [`itemize_runs`] itemises ranges of a text, each with its own
-//! chain, as paragraph layout cuts it by style and bidi level.
+//! hidden. [`itemize_runs`] itemises ranges of a text, each with the
+//! faces of its style span, as paragraph layout cuts it by style and bidi
+//! level; a family list's chain depends on the cluster's script and
+//! presentation ([`super::faces`]).
 
 use std::ops::Range;
 
@@ -29,6 +31,8 @@ use crate::tables::cmap::Variant;
 use crate::unicode::normalize::{self, Form};
 use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script};
 use crate::unicode::segment::graphemes;
+
+use super::faces::Resolver;
 
 /// U+FE0E VARIATION SELECTOR-15, the text presentation selector.
 const VS15: char = '\u{FE0E}';
@@ -61,14 +65,13 @@ enum Order {
     Chain,
 }
 
-/// A run of one script, presentation, and face of the chain.
+/// A run of one script, presentation, and face.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Item {
+pub(super) struct Item {
     pub range: Range<usize>,
     pub script: Script,
     pub presentation: Presentation,
-    /// The face's index in the chain.
-    pub face: usize,
+    pub face: FaceInstance,
 }
 
 /// Whether `face` draws `c`: maps it, or `c` is default-ignorable, or a
@@ -169,9 +172,9 @@ fn order(cluster: &str) -> Order {
     }
 }
 
-/// The presentation of `cluster`, a grapheme cluster (UTS #51). O(cluster).
-pub fn presentation(cluster: &str) -> Presentation {
-    match order(cluster) {
+/// The presentation of a cluster of face order `order` (UTS #51). O(1).
+fn presentation(order: Order) -> Presentation {
+    match order {
         Order::Emoji => Presentation::Emoji,
         Order::Text | Order::Chain => Presentation::Text,
     }
@@ -187,46 +190,80 @@ fn base_glyph(face: &FaceInstance, base: char, selector: Option<char>) -> Option
     }
 }
 
-/// The face of a grapheme cluster and its presentation: the first of
-/// `faces`, in the cluster's order, that covers it whole in either form,
-/// else the first in that order that covers its base, else 0. `colour`
-/// tells which faces have colour glyphs. O(faces × (cluster + log
-/// faces)), plus [`color::has_color_glyph`] for each face with colour
-/// glyphs when the cluster is an emoji character in text presentation.
-fn face_of(cluster: &str, faces: &[&FaceInstance], colour: &[bool]) -> (usize, Presentation) {
+/// The face of a grapheme cluster of `script` in span `span` and its
+/// presentation: the first face, in the cluster's order of the chain the
+/// resolver gives, that covers it whole in either form; else, for a
+/// family list, the face discovery's last fallback step gives it; else
+/// the first in that order that covers its base; else the span's first
+/// face. O(faces × (cluster + log faces)), plus [`color::has_color_glyph`]
+/// for each face with colour glyphs when the cluster is an emoji character
+/// in text presentation, and the resolver's work.
+fn face_of(
+    cluster: &str,
+    resolver: &mut Resolver,
+    span: usize,
+    script: Script,
+) -> (FaceInstance, Presentation) {
     let order = order(cluster);
+    let presentation = presentation(order);
     let mut chars = cluster.chars();
     let base = chars.next().unwrap_or(' ');
     let selector = chars
         .next()
         .filter(|&c| matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'));
-    let mut ranked: Vec<usize> = (0..faces.len()).collect();
-    // Both sorts are stable, so chain order holds within each group.
-    match order {
-        Order::Emoji => ranked.sort_by_key(|&i| !colour[i]),
-        Order::Text => ranked.sort_by_cached_key(|&i| {
-            colour[i]
-                && base_glyph(faces[i], base, selector)
-                    .is_some_and(|glyph| color::has_color_glyph(faces[i].face(), glyph))
-        }),
-        Order::Chain => {}
-    }
-    let presentation = match order {
-        Order::Emoji => Presentation::Emoji,
-        Order::Text | Order::Chain => Presentation::Text,
+    let chain = resolver.chain(span, script, presentation);
+    let faces = &chain.faces;
+    // Both orders keep chain order within each group.
+    let ranked: Vec<&FaceInstance> = match order {
+        Order::Emoji => {
+            let coloured = |want: bool| {
+                faces
+                    .iter()
+                    .zip(&chain.colour)
+                    .filter(move |&(_, &colour)| colour == want)
+                    .map(|(face, _)| face)
+            };
+            coloured(true)
+                .chain(&chain.emoji)
+                .chain(coloured(false))
+                .collect()
+        }
+        Order::Text => {
+            let mut ranked: Vec<(bool, &FaceInstance)> = faces
+                .iter()
+                .zip(&chain.colour)
+                .map(|(face, &colour)| {
+                    let glyph = base_glyph(face, base, selector);
+                    let drawn = colour
+                        && glyph.is_some_and(|glyph| color::has_color_glyph(face.face(), glyph));
+                    (drawn, face)
+                })
+                .collect();
+            ranked.sort_by_key(|&(drawn, _)| drawn);
+            ranked.into_iter().map(|(_, face)| face).collect()
+        }
+        Order::Chain => faces.iter().collect(),
     };
     let forms = [
         normalize::normalize(cluster, Form::Nfc),
         normalize::normalize(cluster, Form::Nfd),
     ];
-    let whole = ranked.iter().copied().find(|&i| {
+    let whole = ranked.iter().find(|face| {
         forms
             .iter()
-            .any(|form| form.chars().all(|c| covers(faces[i], c)))
+            .any(|form| form.chars().all(|c| covers(face, c)))
     });
-    let face = whole
-        .or_else(|| ranked.iter().copied().find(|&i| covers(faces[i], base)))
-        .unwrap_or(0);
+    if let Some(&face) = whole {
+        return (face.clone(), presentation);
+    }
+    let covering_base = ranked
+        .iter()
+        .find(|face| covers(face, base))
+        .map(|&face| face.clone());
+    let face = resolver
+        .beyond(span, cluster, script, presentation)
+        .or(covering_base)
+        .unwrap_or_else(|| resolver.first(span));
     (face, presentation)
 }
 
@@ -252,32 +289,22 @@ fn scripts(text: &str) -> Vec<Script> {
         .collect()
 }
 
-/// `text` cut into items of one script, presentation, and face of
-/// `faces`, a fallback chain in order. O(n × faces + n log n).
-pub fn itemize(text: &str, faces: &[&FaceInstance]) -> Vec<Item> {
-    itemize_runs(text, &[(0..text.len(), faces)])
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect()
-}
-
-/// The items of each of `runs`, ranges of `text` in order with their
-/// fallback chains, each with the index of the run it lies in. Scripts
-/// resolve over the whole text, across the runs; grapheme clusters do
-/// not cross a run's ends. O(n × faces × log faces + n log n) for n
-/// bytes and the longest chain, the logs from ordering each cluster's
-/// faces and finding its script, plus a table lookup per face for each
-/// run.
-pub fn itemize_runs(text: &str, runs: &[(Range<usize>, &[&FaceInstance])]) -> Vec<(usize, Item)> {
+/// The items of each of `runs`, ranges of `text` in order with the index
+/// of the style span whose faces they take, each with the index of the
+/// run it lies in. Scripts resolve over the whole text, across the runs;
+/// grapheme clusters do not cross a run's ends. O(n × faces × log faces +
+/// n log n) for n bytes and the longest chain, the logs from ordering each
+/// cluster's faces and finding its script, plus the resolver's work.
+pub(super) fn itemize_runs(
+    text: &str,
+    runs: &[(Range<usize>, usize)],
+    resolver: &mut Resolver,
+) -> Vec<(usize, Item)> {
     let scripts = scripts(text);
     let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
     let script_at = |byte: usize| scripts[starts.partition_point(|&s| s < byte)];
     let mut items: Vec<(usize, Item)> = Vec::new();
-    for (run, (range, faces)) in runs.iter().enumerate() {
-        let colour: Vec<bool> = faces
-            .iter()
-            .map(|face| color::has_color(face.face()))
-            .collect();
+    for (run, (range, span)) in runs.iter().enumerate() {
         let first = items.len();
         let mut boundaries: Vec<usize> = graphemes(&text[range.clone()])
             .map(|at| range.start + at)
@@ -286,10 +313,10 @@ pub fn itemize_runs(text: &str, runs: &[(Range<usize>, &[&FaceInstance])]) -> Ve
         boundaries.dedup();
         for window in boundaries.windows(2) {
             let (start, end) = (window[0], window[1]);
-            let (face, presentation) = face_of(&text[start..end], faces, &colour);
             // A cluster may hold more than one script only through marks,
             // which take their base's.
             let script = script_at(start);
+            let (face, presentation) = face_of(&text[start..end], resolver, *span, script);
             match items[first..].last_mut() {
                 Some((_, last))
                     if last.face == face
@@ -316,7 +343,56 @@ pub fn itemize_runs(text: &str, runs: &[(Range<usize>, &[&FaceInstance])]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{Decoration, Faces, Style, StyleSpan};
     use crate::test_fonts as text;
+
+    /// A span over `range` in `faces`.
+    fn span(range: Range<usize>, faces: &[&FaceInstance]) -> StyleSpan {
+        StyleSpan {
+            range,
+            style: Style {
+                faces: Faces::Chain(faces.iter().map(|&face| face.clone()).collect()),
+                size: 16.0,
+                features: Vec::new(),
+                language: String::new(),
+                color: [0.0, 0.0, 0.0, 1.0],
+                decoration: Decoration::default(),
+            },
+        }
+    }
+
+    /// The items of `runs` of `text`, each a range with its chain, with
+    /// each item's run and its face's index in that chain.
+    fn itemized(
+        text: &str,
+        runs: &[(Range<usize>, &[&FaceInstance])],
+    ) -> Vec<(usize, Item, usize)> {
+        let spans: Vec<StyleSpan> = runs
+            .iter()
+            .map(|(range, faces)| span(range.clone(), faces))
+            .collect();
+        let ranges: Vec<(Range<usize>, usize)> = runs
+            .iter()
+            .enumerate()
+            .map(|(index, (range, _))| (range.clone(), index))
+            .collect();
+        let mut resolver = Resolver::new(&spans);
+        itemize_runs(text, &ranges, &mut resolver)
+            .into_iter()
+            .map(|(run, item)| {
+                let index = runs[run].1.iter().position(|&f| *f == item.face).unwrap();
+                (run, item, index)
+            })
+            .collect()
+    }
+
+    /// `text` itemised in one chain: each item and its face's index.
+    fn itemize(text: &str, faces: &[&FaceInstance]) -> Vec<(Item, usize)> {
+        itemized(text, &[(0..text.len(), faces)])
+            .into_iter()
+            .map(|(_, item, index)| (item, index))
+            .collect()
+    }
 
     #[test]
     fn clusters_take_the_first_face_that_covers_them() {
@@ -327,8 +403,10 @@ mod tests {
         // Comic Mono has ASCII but not é, which Comic Neue has; e + U+0301
         // composes to é, so it takes Comic Neue whole.
         let items = itemize("caf\u{e9} cafe\u{301}!", &chain);
-        let faces: Vec<(Range<usize>, usize)> =
-            items.iter().map(|i| (i.range.clone(), i.face)).collect();
+        let faces: Vec<(Range<usize>, usize)> = items
+            .iter()
+            .map(|(i, face)| (i.range.clone(), *face))
+            .collect();
         assert_eq!(
             faces,
             [(0..3, 0), (3..5, 1), (5..9, 0), (9..12, 1), (12..13, 0)]
@@ -337,7 +415,7 @@ mod tests {
         let items = itemize("a\u{200D}b\u{2003}c", &chain);
         assert_eq!(items.len(), 1);
         // Nothing covers U+4E00, so it takes the first face.
-        assert_eq!(itemize("\u{4E00}", &chain)[0].face, 0);
+        assert_eq!(itemize("\u{4E00}", &chain)[0].1, 0);
     }
 
     #[test]
@@ -348,9 +426,9 @@ mod tests {
         let first: &[&FaceInstance] = &[&mono, &neue];
         let second: &[&FaceInstance] = &[&neue, &mono];
         let found = |text: &str, cut: usize| -> Vec<(usize, Range<usize>, Script, usize)> {
-            itemize_runs(text, &[(0..cut, first), (cut..text.len(), second)])
+            itemized(text, &[(0..cut, first), (cut..text.len(), second)])
                 .into_iter()
-                .map(|(run, i)| (run, i.range, i.script, i.face))
+                .map(|(run, i, face)| (run, i.range, i.script, face))
                 .collect()
         };
         // Comic Mono lacks é: the first run falls back to Comic Neue for
@@ -377,8 +455,10 @@ mod tests {
         // The digit takes the first script after it; the space after the
         // Greek takes the Greek.
         let items = itemize("1 \u{3b1}\u{3b2} ab", &[&mono]);
-        let scripts: Vec<(Range<usize>, Script)> =
-            items.iter().map(|i| (i.range.clone(), i.script)).collect();
+        let scripts: Vec<(Range<usize>, Script)> = items
+            .iter()
+            .map(|(i, _)| (i.range.clone(), i.script))
+            .collect();
         assert_eq!(scripts, [(0..7, Script::Greek), (7..9, Script::Latin)]);
     }
 
@@ -409,7 +489,7 @@ mod tests {
         ];
         for cluster in emoji {
             assert_eq!(order(cluster), Order::Emoji, "{cluster:?}");
-            assert_eq!(presentation(cluster), Presentation::Emoji);
+            assert_eq!(presentation(order(cluster)), Presentation::Emoji);
         }
         let text = [
             // Text-default emoji characters, alone or in sequences that
@@ -428,7 +508,7 @@ mod tests {
         ];
         for cluster in text {
             assert_eq!(order(cluster), Order::Text, "{cluster:?}");
-            assert_eq!(presentation(cluster), Presentation::Text);
+            assert_eq!(presentation(order(cluster)), Presentation::Text);
         }
         for cluster in ["a", "a\u{301}", "\u{5d0}", " ", "\u{200D}"] {
             assert_eq!(order(cluster), Order::Chain, "{cluster:?}");

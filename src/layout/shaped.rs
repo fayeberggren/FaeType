@@ -303,12 +303,12 @@ fn clusters(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::Decoration;
+    use crate::layout::{Decoration, Faces};
     use crate::test_fonts;
 
     fn style(face: &FaceInstance) -> Style {
         Style {
-            faces: vec![face.clone()],
+            faces: Faces::Chain(vec![face.clone()]),
             size: 20.0,
             features: Vec::new(),
             language: String::new(),

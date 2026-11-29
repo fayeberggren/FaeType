@@ -13,17 +13,22 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::color;
+use faetype::discovery::{Environment, FontCollection, Match, Options, Query};
 use faetype::face::{Face, FaceInstance};
 use faetype::layout::{
-    Affinity, Align, Cursor, Decoration, ParagraphLayout, Presentation, Style, StyleSpan,
+    Affinity, Align, Cursor, Decoration, Faces, Families, ParagraphLayout, Presentation, Style,
+    StyleSpan,
 };
 use faetype::shape::Direction;
-use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak};
+use faetype::tables::Tag;
+use faetype::unicode::props::{
+    self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Script,
+};
 use faetype::unicode::{bidi, complex, segment};
 
 /// The most failures a suite lists.
@@ -85,7 +90,7 @@ fn spans(text: &str, faces: &[&FaceInstance], size: f32) -> Vec<StyleSpan> {
     vec![StyleSpan {
         range: 0..text.len(),
         style: Style {
-            faces: faces.iter().map(|&face| face.clone()).collect(),
+            faces: Faces::Chain(faces.iter().map(|&face| face.clone()).collect()),
             size,
             features: Vec::new(),
             language: String::new(),
@@ -868,6 +873,156 @@ fn emoji_sequences(root: &Path, neue: &FaceInstance) -> Option<Result<String, St
     )))
 }
 
+/// A collection of HarfBuzz's Open Sans, Noto Nastaliq Urdu, Mplus 1p,
+/// Noto Color Emoji subset, and Estedad, copied into a directory that a
+/// configuration of one `<dir>` names, without the process's
+/// environment, and that directory, which the caller removes once the
+/// faces it uses are loaded. O(the fonts' bytes).
+fn harfbuzz_collection(fonts: &Path) -> Option<(Arc<FontCollection>, PathBuf)> {
+    let names = [
+        "OpenSans-Regular.ttf",
+        "NotoNastaliqUrdu-Regular.ttf",
+        "Mplus1p-Regular.ttf",
+        "NotoColorEmoji.subset.ttf",
+        "Estedad-VF.ttf",
+    ];
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("layout-fonts-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("fonts")).ok()?;
+    for name in names {
+        fs::copy(fonts.join(name), dir.join("fonts").join(name)).ok()?;
+    }
+    let conf = format!(
+        "<?xml version=\"1.0\"?>\n<fontconfig><dir>{}</dir></fontconfig>\n",
+        dir.join("fonts").display()
+    );
+    fs::write(dir.join("fonts.conf"), conf).ok()?;
+    let options = Options {
+        environment: Environment::default(),
+        config: Some(dir.join("fonts.conf")),
+        cache: None,
+        language: String::new(),
+    };
+    Some((Arc::new(FontCollection::scan(options)), dir))
+}
+
+/// Styles by family list: each cluster of a word takes the face
+/// discovery's fallback gives it, with the axis values matching chose;
+/// the style's variations replace them; and emoji presentation takes the
+/// `emoji` alias's colour face before a text face. O(text).
+fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
+    let (collection, dir) = harfbuzz_collection(fonts)?;
+    let style = |families: &[&str], weight: f32, variations: Vec<(Tag, f32)>, language: &str| {
+        let query = Query {
+            families: families.iter().map(|f| f.to_string()).collect(),
+            weight,
+            ..Query::default()
+        };
+        let mut style = spans("", &[], 20.0).remove(0).style;
+        style.faces = Faces::Families(Families {
+            collection: collection.clone(),
+            query,
+            variations,
+        });
+        style.language = language.into();
+        style
+    };
+    let lay = |text: &str, style: Style| {
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style,
+        }];
+        ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start)
+    };
+    let instance = |found: &Match, extra: &[(Tag, f32)]| {
+        let face = collection.face(found.face).expect("a matched face loads");
+        let settings: Vec<(Tag, f32)> = found.variations.iter().chain(extra).copied().collect();
+        FaceInstance::new(face, &settings)
+    };
+    let mut failures = Vec::new();
+    let mut count = 0;
+    // Each cluster of a word in the face fallback gives it.
+    let words = [
+        ("Hello", Script::Latin, "en"),
+        ("\u{633}\u{644}\u{627}\u{645}", Script::Arabic, "ur"),
+        ("\u{65e5}\u{672c}", Script::Han, "ja"),
+        ("\u{304b}", Script::Hiragana, "ja"),
+    ];
+    for (text, script, language) in words {
+        let layout = lay(text, style(&["Open Sans"], 400.0, Vec::new(), language));
+        let query = Query::family("Open Sans");
+        let starts: BTreeSet<usize> = segment::graphemes(text).collect();
+        for run in &layout.lines()[0].runs {
+            for glyph in &run.glyphs {
+                let end = starts.range(glyph.cluster + 1..).next().copied();
+                let cluster = &text[glyph.cluster..end.unwrap_or(text.len())];
+                let found = collection.fallback(&query, cluster, script, language, false);
+                count += 1;
+                if found.map(|found| instance(&found, &[])) != Some(run.face.clone())
+                    || glyph.id == 0
+                {
+                    failures.push(format!("{cluster:?} in {:?}, glyph {}", run.face, glyph.id));
+                }
+            }
+        }
+    }
+    // A weight request reaches Estedad's axis, and the style's variations
+    // replace the value matching chose.
+    let wght = Tag::new(b"wght");
+    for variations in [Vec::new(), vec![(wght, 300.0)]] {
+        let layout = lay(
+            "\u{628}",
+            style(&["Estedad"], 650.0, variations.clone(), "fa"),
+        );
+        let query = Query {
+            families: vec!["Estedad".into()],
+            weight: 650.0,
+            ..Query::default()
+        };
+        let found = collection.match_face(&query)?;
+        let want = instance(&found, &variations);
+        count += 1;
+        if layout.lines()[0].runs.iter().any(|run| run.face != want) {
+            failures.push(format!("Estedad with {variations:?}"));
+        }
+    }
+    // ⁉ with VS16 takes the `emoji` alias's colour face, Noto Color
+    // Emoji, though Mplus 1p, a text face, has it too; alone, it takes text
+    // presentation and the face fallback's last step gives it: Mplus 1p,
+    // first in collection order.
+    let query = Query::family("Open Sans");
+    let colour = instance(
+        &collection.match_face(&Query::family("Noto Color Emoji"))?,
+        &[],
+    );
+    let text_face = collection.fallback(&query, "\u{2049}", Script::Common, "", false)?;
+    let text_face = instance(&text_face, &[]);
+    for (text, presentation, face) in [
+        ("\u{2049}\u{fe0f}", Presentation::Emoji, &colour),
+        ("\u{2049}", Presentation::Text, &text_face),
+    ] {
+        let layout = lay(text, style(&["Open Sans"], 400.0, Vec::new(), ""));
+        count += 1;
+        let runs = &layout.lines()[0].runs;
+        if runs
+            .iter()
+            .any(|run| &run.face != face || run.presentation != presentation)
+        {
+            failures.push(format!("{text:?}: {runs:?}"));
+        }
+    }
+    if colour == text_face {
+        failures.push("Noto Color Emoji is the text face".into());
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Some(if failures.is_empty() {
+        Ok(format!("{count} clusters in the faces discovery matches"))
+    } else {
+        Err(failures.join("; "))
+    })
+}
+
 /// O(the suites').
 fn main() -> ExitCode {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -875,7 +1030,7 @@ fn main() -> ExitCode {
     let fonts = root.join("target/data/harfbuzz/test/api/fonts");
     let mono = open(&root.join("tests/fonts/ComicMono.ttf")).expect("Comic Mono opens");
     let neue = open(&root.join("tests/fonts/ComicNeue-Regular.ttf")).expect("Comic Neue opens");
-    let suites: [(&str, Option<Result<String, String>>); 7] = [
+    let suites: [(&str, Option<Result<String, String>>); 8] = [
         ("LineBreakTest.txt", line_breaks(&ucd, &mono)),
         ("BidiCharacterTest.txt", bidi_characters(&ucd, &mono)),
         ("fallback", fallback(&fonts)),
@@ -883,6 +1038,7 @@ fn main() -> ExitCode {
         ("colour spans", colour_spans(&fonts)),
         ("presentation order", presentation_order(&fonts, &neue)),
         ("emoji-test.txt", emoji_sequences(root, &neue)),
+        ("family styles", family_styles(&fonts)),
     ];
     let mut failed = false;
     for (name, result) in suites {

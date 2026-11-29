@@ -44,7 +44,7 @@ configuration.
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation | — |
 | Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, Hebrew, Indic, Khmer, Myanmar, and Thai/Lao shapers and the Universal Shaping Engine, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | — |
-| Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and the style properties that change shaping; colour and decoration changes that split only glyph runs; breaking with the line limit and its ellipsis; re-breaking from cached runs; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Styles by family list through discovery |
+| Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and the style properties that change shaping; colour and decoration changes that split only glyph runs; styles by face chain or by family list through discovery; breaking with the line limit and its ellipsis; re-breaking from cached runs; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | — |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
 | Rasterisation | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the scalar CPU executor (`CpuRasterizer`), the overlap test | The SPIR-V kernels |
@@ -383,6 +383,18 @@ accents from `dtls`, both through the ordinary shaping path.
    face does not ligate shapes as its visible components with the joiners
    hidden, the fallback UTS #51 describes, and stays in one face. Each
    glyph run records its presentation.
+
+   A style names its faces as a chain of face instances, or as a family
+   list with a weight, width, slope, and variations that
+   [discovery](#discovery) resolves per script and presentation: its
+   chain is fallback's first three steps in rank order (the families, the
+   families the aliases add, and the Linux default), each face at the axis
+   values matching chose and then the style's variations; for emoji
+   presentation the default step, the `emoji` alias and Noto Color Emoji,
+   is the table's `emoji` alias's faces. A cluster that none of them
+   covers takes fallback's last step, any face that covers it, before the
+   face that covers its base. A family list's first face is the one
+   matching gives, else its chain's first.
 2. **Shape** each item with up to 5 code points of context on each side, as
    HarfBuzz's pre- and post-context (`CONTEXT_LENGTH`): the context decides
    Arabic joining and whether a leading mark gets a dotted circle across an
@@ -773,7 +785,7 @@ change that regenerates the tables and runs every conformance file.
 |---|---|
 | `FontCollection` | Discovery results and loaded faces, `match_face`, `fallback`, and `fallback_chain`, the faces fallback tries in order; `Send + Sync`, so a caller's thread can build it |
 | `Face`, `FaceInstance` | A parsed face; a face at variation coordinates: metrics, coverage, outlines, rasters, grid-fitting analysis |
-| `Style`, `StyleSpan` | Fallback chain of face instances, size, features, language, colour, decoration (underline, overline, line-through) |
+| `Style`, `StyleSpan` | Faces (`Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list, weight, width, slope, and variations), size, features, language, colour, decoration (underline, overline, line-through) |
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
 | `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, glyph runs, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
 | `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
