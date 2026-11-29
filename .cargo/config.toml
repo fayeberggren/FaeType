@@ -1,0 +1,6 @@
+# x86-64 builds target x86-64-v2, the level Fæheimr and the app template
+# build their packages at and the fallback level of docs/design.md's
+# Budgets. A RUSTFLAGS variable replaces these flags, as the x86-64-v3
+# budget run's command in docs/testing.md does.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v2"]
