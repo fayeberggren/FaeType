@@ -28,8 +28,9 @@
 //! [`MAX_NODES`] paint tables, revisits included, compiles to at most
 //! [`MAX_COMPILED`] bytes of ops, outlines, and flattened points, and
 //! spends at most [`MAX_DECODE_WORK`] on variation deltas and on loading,
-//! transforming, and flattening outlines; passing a limit abandons the
-//! glyph with an [`Error`], and it draws its monochrome outline.
+//! transforming, flattening, and testing outlines for overlap; passing a
+//! limit abandons the glyph with an [`Error`], and it draws its
+//! monochrome outline.
 //!
 //! Without a clip box, a glyph draws only when its graph is bounded:
 //! `PaintGlyph` is, basic fills are not, layers and transforms are when
@@ -47,6 +48,7 @@ use super::{ColorPicture, Error, Rendered, Style};
 use crate::face::{FaceInstance, Scratch};
 use crate::flatten::{self, Polygons};
 use crate::outline::{self, Command, IDENTITY, Info, Point};
+use crate::overlap;
 use crate::paint::{
     self, Affine, Color, ColorLine, Extend, Group, Interpolation, Linear, MAX_SIDE, Mode, Op,
     Paint, Radial, Shape, Space, Stop, Sweep, apply, multiply,
@@ -68,16 +70,17 @@ pub const MAX_COMPILED: usize = 16 << 20;
 
 /// The most decoding work one glyph may spend: each distinct glyph's
 /// outline load, by its decoder work ([`Scratch::work`]) whether it
-/// succeeds or fails, the load stopping once that passes what is left;
-/// on every visit the commands transformed and the points the flattening
-/// samples; and each varied field's delta, at the store's most regions
-/// per delta set, charged before its paint table decodes, with four for
-/// every clip-box lookup.
-/// 2²², a template choice: the most any glyph of Noto Color Emoji's
-/// COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji,
-/// and test fonts spends is 151,705 at 20 px per em and 219,007 at
-/// 4096 px.
-pub const MAX_DECODE_WORK: u64 = 1 << 22;
+/// succeeds or fails, and its overlap test, once, by its work
+/// ([`overlap::overlaps_within`]), each stopping once that passes what is
+/// left; on every visit the commands transformed and the points the
+/// flattening samples; and each varied field's delta, at the store's most
+/// regions per delta set, charged before its paint table decodes, with
+/// four for every clip-box lookup. 2²⁴: the most any glyph of Noto Color
+/// Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags,
+/// twemoji, and test fonts spends is 367,439 at 20 px per em and
+/// 2,776,303 at 4096 px (glyph 2461 of the noto CFF2 build, mostly its
+/// layers' overlap tests), a sixth of the cap.
+pub const MAX_DECODE_WORK: u64 = 1 << 24;
 
 const COLR: Tag = Tag::new(b"COLR");
 const CPAL: Tag = Tag::new(b"CPAL");
@@ -184,8 +187,8 @@ impl Extent {
 /// variation data, v paint tables visited, d tables deep at most, s stops
 /// per colour line, k regions per delta, c outline commands transformed,
 /// n points sampled, o ops, and p pixels each covers, plus each distinct
-/// glyph's outline load and overlap test; the loads, the deltas, c, and n
-/// stay within [`MAX_DECODE_WORK`].
+/// glyph's outline load and overlap test; the loads, the overlap tests,
+/// the deltas, c, and n stay within [`MAX_DECODE_WORK`].
 pub fn render(
     instance: &FaceInstance,
     glyph: u16,
@@ -665,9 +668,9 @@ impl Compiler<'_, '_> {
 
     /// The outline of `glyph` under `transform` as a shape, and what it
     /// covers; `None` when its outline fails. Each glyph's outline loads
-    /// once per compilation, in font units, within what is left of
-    /// [`MAX_DECODE_WORK`], and its overlap test runs on its first
-    /// flattening of positive area; every load's decoder work, every
+    /// once per compilation, in font units, and its overlap test runs on
+    /// its first flattening of positive area, each within what is left of
+    /// [`MAX_DECODE_WORK`]; every load's and overlap test's work, every
     /// visit's commands transformed, and every point sampled count against
     /// [`MAX_DECODE_WORK`], and the points sampled may not pass what is
     /// left of [`MAX_COMPILED`] either. O(c + n) for c commands and n
@@ -742,13 +745,20 @@ impl Compiler<'_, '_> {
             None => Extent::Empty,
         };
         // The overlap test runs once per glyph, on its first flattening of
-        // positive area; one that covers nothing draws nothing.
+        // positive area, within what is left, at most what a monochrome
+        // test may spend; one that covers nothing draws nothing. A test
+        // stopped there abandons the glyph, as the cap is no larger than
+        // overlap::MAX_WORK.
         let positive = matches!(extent, Extent::Rect([x0, y0, x1, y1]) if x1 > x0 && y1 > y0);
         let supersample = match overlap {
             _ if !positive => false,
             Some(overlap) => overlap,
             None => {
-                let overlap = self.instance.overlap(info, &polygons);
+                let left = MAX_DECODE_WORK
+                    .saturating_sub(self.work)
+                    .min(overlap::MAX_WORK);
+                let (overlap, spent) = self.instance.overlap_within(info, &polygons, left);
+                self.spend(spent)?;
                 if let Some(Some(outline)) = self.outlines.get_mut(&glyph) {
                     outline.overlap = Some(overlap);
                 }
