@@ -1,6 +1,7 @@
 //! What shaping prepares once per face (`docs/design.md`, Shaping):
 //! `GDEF`, the lookups of `GSUB` and `GPOS` with their subtables resolved
-//! through extensions and a coverage digest each, the `kern` and `morx`
+//! through extensions, each subtable and lookup with a coverage digest,
+//! the `kern` and `morx`
 //! tables, and the plans built for the face, so a shaping call reads them
 //! without parsing. A malformed `GSUB`, `GPOS`, or `GDEF` header leaves
 //! that table out for the face; a malformed lookup has no subtables.
@@ -60,6 +61,21 @@ impl Digest {
     pub fn may_intersect(&self, other: &Digest) -> bool {
         self.masks.iter().zip(&other.masks).all(|(a, b)| a & b != 0)
     }
+
+    /// Adds the glyphs of `other`. O(1).
+    pub fn add_digest(&mut self, other: &Digest) {
+        for (mask, other) in self.masks.iter_mut().zip(other.masks) {
+            *mask |= other;
+        }
+    }
+}
+
+/// A lookup's subtable: its offset in its table, and the glyphs it may
+/// start at.
+#[derive(Clone, Copy, Debug)]
+pub struct Subtable {
+    pub offset: u32,
+    pub digest: Digest,
 }
 
 /// A lookup, ready to apply.
@@ -70,9 +86,8 @@ pub struct LookupInfo {
     /// The lookup flags with the mark filtering set in the high 16 bits,
     /// the set dropped when `GDEF` has no such set.
     pub props: u32,
-    /// The subtables' offsets in their table.
-    pub subtables: Vec<u32>,
-    /// The glyphs a subtable may start at.
+    pub subtables: Vec<Subtable>,
+    /// The glyphs any subtable may start at.
     pub digest: Digest,
 }
 
@@ -202,8 +217,13 @@ fn lookup_info(data: &[u8], table: &Table, index: u16, which: usize, mark_sets: 
             return info;
         }
         let offset = subtable.as_ptr() as usize - data.as_ptr() as usize;
-        info.subtables.push(offset as u32);
-        add_coverage(&mut info.digest, subtable, which, kind);
+        let mut digest = Digest::default();
+        add_coverage(&mut digest, subtable, which, kind);
+        info.digest.add_digest(&digest);
+        info.subtables.push(Subtable {
+            offset: offset as u32,
+            digest,
+        });
     }
     info
 }
@@ -257,5 +277,11 @@ mod tests {
         let mut none = Digest::default();
         none.add(7);
         assert!(!other.may_intersect(&none));
+        // A lookup's digest holds its subtables' glyphs.
+        let mut lookup = Digest::default();
+        lookup.add_digest(&other);
+        lookup.add_digest(&none);
+        assert!(lookup.may_have(5) && lookup.may_have(7));
+        assert!(!lookup.may_have(300));
     }
 }

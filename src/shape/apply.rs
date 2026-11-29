@@ -410,8 +410,9 @@ impl Context<'_, '_> {
         self.buffer.random_state
     }
 
-    /// Applies lookup `index` at `idx`: its first subtable that applies.
-    /// O(subtables × the subtable's work).
+    /// Applies lookup `index` at `idx`: its first subtable that applies,
+    /// past those whose digest rules the glyph out. O(subtables × the
+    /// subtable's work).
     pub fn apply_at(&mut self, index: u16) -> bool {
         let Some(lookup) = self.t.lookups.get(usize::from(index)) else {
             return false;
@@ -421,8 +422,12 @@ impl Context<'_, '_> {
         }
         let kind = lookup.kind;
         let data = self.t.data;
-        for &offset in &lookup.subtables {
-            let subtable = &data[offset as usize..];
+        let glyph = self.buffer.cur().glyph;
+        for subtable in &lookup.subtables {
+            if !subtable.digest.may_have(glyph) {
+                continue;
+            }
+            let subtable = &data[subtable.offset as usize..];
             let applied = if self.t.which == GSUB {
                 gsub::apply(self, kind, subtable)
             } else {

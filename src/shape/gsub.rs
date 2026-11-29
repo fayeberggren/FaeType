@@ -253,8 +253,10 @@ pub fn would_apply(
     if !lookup.digest.may_have(first) {
         return false;
     }
-    lookup.subtables.iter().any(|&offset| {
-        let Some(data) = t.data.get(offset as usize..) else {
+    // Every subtable is tested, whatever its digest: a context rule of
+    // format 3 counts toward `rules` before its coverage is read.
+    lookup.subtables.iter().any(|subtable| {
+        let Some(data) = t.data.get(subtable.offset as usize..) else {
             return false;
         };
         would_apply_subtable(lookup.kind, data, glyphs, zero_context, rules).unwrap_or(false)
