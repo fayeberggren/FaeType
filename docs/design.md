@@ -979,8 +979,8 @@ lowered. What the rows count beyond their names:
 
 | Operation | Ceiling | `x86-64-v2`, `armv8-a` | Measured, `x86-64-v3` | Measured, `x86-64-v2` |
 |---|---|---|---|---|
-| Shape, Latin with kerning and ligatures | 1,500 per glyph | — | 2.6 × over | 2.6 × over |
-| Shape, Devanagari or Arabic | 6,000 per glyph | — | Devanagari 1.7 × over; Arabic within (0.5 ×) | Devanagari 1.7 × over; Arabic within (0.5 ×) |
+| Shape, Latin with kerning and ligatures | 1,500 per glyph | — | 2.2 × over | 2.3 × over |
+| Shape, Devanagari or Arabic | 6,000 per glyph | — | Devanagari 1.6 × over; Arabic within (0.5 ×) | Devanagari 1.6 × over; Arabic within (0.5 ×) |
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0.96 ×) | within (0.96 ×) |
 | Outline load, `glyf`, 40 points | 2,500 | — | 1.7 × over | 1.7 × over |
 | Outline load, CFF2 with variations | 8,000 | — | 5.8 × over | 5.9 × over |

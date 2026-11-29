@@ -296,20 +296,29 @@ pub fn extension(data: &[u8]) -> Result<(u16, &[u8])> {
     Ok((kind, from(data, offset)?))
 }
 
+/// The 16-bit value at word `index` of `data`, bytes `2 × index` on.
+/// Coverage and class tables keep every value at an even offset, so their
+/// searches read words, each checked against the table's end alone. O(1).
+fn word(data: &[u8], index: usize) -> Option<u16> {
+    let bytes = data.get(2 * index..2 * index + 2)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
 /// The coverage index of `glyph`, `None` when it is not covered or the
 /// table is malformed. O(log n).
 pub fn coverage(data: &[u8], glyph: u16) -> Option<u16> {
-    match u16_at(data, 0).ok()? {
+    match word(data, 0)? {
         1 => {
-            let count = u16_at(data, 2).ok()?;
-            let (mut low, mut high) = (0u16, count);
+            let (mut low, mut high) = (0, usize::from(word(data, 1)?));
             while low < high {
-                let middle = low + (high - low) / 2;
-                let found = u16_at(data, 4 + 2 * usize::from(middle)).ok()?;
-                match found.cmp(&glyph) {
-                    std::cmp::Ordering::Less => low = middle + 1,
-                    std::cmp::Ordering::Greater => high = middle,
-                    std::cmp::Ordering::Equal => return Some(middle),
+                let middle = (low + high) / 2;
+                let found = word(data, 2 + middle)?;
+                if found < glyph {
+                    low = middle + 1;
+                } else if found > glyph {
+                    high = middle;
+                } else {
+                    return Some(middle as u16);
                 }
             }
             None
@@ -327,19 +336,19 @@ pub fn coverage(data: &[u8], glyph: u16) -> Option<u16> {
 /// The range record of a coverage or class format 2 table that may
 /// contain `glyph`: (start, end, value). O(log n).
 fn find_range(data: &[u8], glyph: u16) -> Option<(u16, u16, u16)> {
-    let count = u16_at(data, 2).ok()?;
-    let (mut low, mut high) = (0u16, count);
+    let (mut low, mut high) = (0, usize::from(word(data, 1)?));
     while low < high {
-        let middle = low + (high - low) / 2;
-        let at = 4 + 6 * usize::from(middle);
-        let start = u16_at(data, at).ok()?;
-        let end = u16_at(data, at + 2).ok()?;
+        let middle = (low + high) / 2;
+        let at = 2 + 3 * middle;
+        let bounds = data.get(2 * at..2 * at + 4)?;
+        let start = u16::from_be_bytes([bounds[0], bounds[1]]);
+        let end = u16::from_be_bytes([bounds[2], bounds[3]]);
         if glyph < start {
             high = middle;
         } else if glyph > end {
             low = middle + 1;
         } else {
-            return Some((start, end, u16_at(data, at + 4).ok()?));
+            return Some((start, end, word(data, at + 2)?));
         }
     }
     None
@@ -377,16 +386,16 @@ pub fn coverage_ranges(data: &[u8], mut add: impl FnMut(u16, u16)) {
 /// The class of `glyph` in a class definition table, 0 when it has none
 /// or the table is malformed. O(log n).
 pub fn class(data: &[u8], glyph: u16) -> u16 {
-    match u16_at(data, 0) {
-        Ok(1) => {
-            let start = u16_at(data, 2).unwrap_or(0);
-            let count = u16_at(data, 4).unwrap_or(0);
+    match word(data, 0) {
+        Some(1) => {
+            let start = word(data, 1).unwrap_or(0);
+            let count = word(data, 2).unwrap_or(0);
             match glyph.checked_sub(start) {
-                Some(i) if i < count => u16_at(data, 6 + 2 * usize::from(i)).unwrap_or(0),
+                Some(i) if i < count => word(data, 3 + usize::from(i)).unwrap_or(0),
                 _ => 0,
             }
         }
-        Ok(2) => find_range(data, glyph).map_or(0, |(_, _, class)| class),
+        Some(2) => find_range(data, glyph).map_or(0, |(_, _, class)| class),
         _ => 0,
     }
 }
@@ -707,6 +716,27 @@ pub mod tests {
         assert_eq!(class(&two, 3), 7);
         assert_eq!(class(&two, 9), 2);
         assert_eq!(class(&two, 5), 0);
+    }
+
+    #[test]
+    fn truncated_tables_fail_only_the_searches_reaching_past_them() {
+        // Five glyphs counted, four present: a search that stops before the
+        // missing one finds its glyph.
+        let mut one = coverage1(&[3, 7, 9, 200, 300]);
+        one.truncate(one.len() - 2);
+        assert_eq!(coverage(&one, 3), Some(0));
+        assert_eq!(coverage(&one, 9), Some(2));
+        assert_eq!(coverage(&one, 300), None);
+        // The last range lacks its value: its bounds still steer the
+        // search, and only a glyph inside it finds nothing.
+        let mut two = classes2(&[(1, 4, 7), (9, 9, 2), (20, 30, 5)]);
+        two.truncate(two.len() - 2);
+        assert_eq!(class(&two, 2), 7);
+        assert_eq!(class(&two, 25), 0);
+        let mut cut = coverage2(&[(1, 4, 0), (9, 9, 4), (20, 30, 5)]);
+        cut.truncate(cut.len() - 3);
+        assert_eq!(coverage(&cut, 9), Some(4));
+        assert_eq!(coverage(&cut, 25), None);
     }
 
     #[test]
