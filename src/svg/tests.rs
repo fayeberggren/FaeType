@@ -595,6 +595,134 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
     assert!((10..1000).contains(&filled), "{filled}");
 }
 
+/// `open` `depth` times around a rect, then `close` as often, after
+/// `defs`, in a 20 × 20 document.
+fn nested(open: &str, close: &str, depth: usize, defs: &str) -> String {
+    let rect = r#"<rect width="10" height="10"/>"#;
+    doc(&format!(
+        "{defs}{}{rect}{}",
+        open.repeat(depth),
+        close.repeat(depth)
+    ))
+}
+
+#[test]
+fn draws_nesting_at_its_limit_within_a_2_mib_stack() {
+    // The document's root is the XML reader's first of 256 levels, the
+    // rect its last: 254 levels between, which `use` takes past the
+    // renderer's 256. A debug build's frames are the largest.
+    let defs = r#"<defs><clipPath id="c"><rect width="15" height="15"/></clipPath>
+        <mask id="m"><rect width="20" height="20" fill="white"/></mask>
+        <filter id="f"><feOffset dx="1"/></filter>
+        <filter id="u" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+          <feOffset dx="1"/></filter></defs>"#;
+    let effects = r#"<g opacity="0.9" clip-path="url(#c)" mask="url(#m)" filter="url(#f)">"#;
+    let deep = format!(
+        r#"<defs><g id="d0">{}<rect width="10" height="10"/>{}</g></defs>"#,
+        "<g>".repeat(200),
+        "</g>".repeat(200)
+    );
+    // Uses, each in a group of its own, chained 30 deep onto the deep
+    // group: 30 × 2 + 202 levels.
+    let mut chain = deep.clone();
+    for k in 1..=30 {
+        chain.push_str(&format!(
+            r##"<defs><g id="d{k}"><use href="#d{}"/></g></defs>"##,
+            k - 1
+        ));
+    }
+    chain.push_str(r##"<use href="#d30"/>"##);
+    // Masks chained 30 deep, the last masking with the deep group, a
+    // reference short of the limit.
+    let mut masks = deep.clone();
+    masks.push_str(r##"<mask id="k0"><use href="#d0"/></mask>"##);
+    for k in 1..30 {
+        masks.push_str(&format!(
+            r##"<mask id="k{k}"><rect width="20" height="20" fill="white" mask="url(#k{})"/></mask>"##,
+            k - 1
+        ));
+    }
+    masks.push_str(r##"<rect width="20" height="20" mask="url(#k29)"/>"##);
+    // Patterns chained 29 deep, each tile drawn into an image of its own
+    // as the content nests, the last drawing the deep group.
+    let mut patterns = deep.clone();
+    let tile = r#"patternUnits="userSpaceOnUse" width="10" height="10""#;
+    patterns.push_str(&format!(
+        r##"<pattern id="p0" {tile}><use href="#d0"/></pattern>"##
+    ));
+    for k in 1..29 {
+        patterns.push_str(&format!(
+            r##"<pattern id="p{k}" {tile}><rect width="10" height="10" fill="url(#p{})"/></pattern>"##,
+            k - 1
+        ));
+    }
+    patterns.push_str(r##"<rect width="20" height="20" fill="url(#p28)"/>"##);
+    // Clip paths chained 31 deep on a rect 220 levels down.
+    let mut clips = String::from(r#"<clipPath id="q0"><rect width="15" height="15"/></clipPath>"#);
+    for k in 1..31 {
+        clips.push_str(&format!(
+            r##"<clipPath id="q{k}"><rect width="15" height="15" clip-path="url(#q{})"/></clipPath>"##,
+            k - 1
+        ));
+    }
+    clips.push_str(&format!(
+        r##"{}<rect width="10" height="10" clip-path="url(#q30)"/>{}"##,
+        "<g>".repeat(220),
+        "</g>".repeat(220)
+    ));
+    // Viewports clipping at every level, and effects at every level, are
+    // compiled to the deepest level; the paint pipeline's groups then stop
+    // at 64.
+    let depth = Err(Error::Paint(crate::paint::Error::Depth));
+    let cases = [
+        (
+            nested(r#"<svg width="20" height="20">"#, "</svg>", 254, ""),
+            depth.clone(),
+        ),
+        (nested("<g>", "</g>", 254, ""), Ok(())),
+        (nested(effects, "</g>", 254, defs), depth),
+        // Each level's box measured through every level below it.
+        (
+            nested(r#"<g filter="url(#f)">"#, "</g>", 1, defs).replace(
+                r#"<rect width="10" height="10"/>"#,
+                &format!(
+                    "{}<rect width=\"10\" height=\"10\"/>{}",
+                    "<g>".repeat(253),
+                    "</g>".repeat(253)
+                ),
+            ),
+            Ok(()),
+        ),
+        // Filters under a rotation, each drawn as an image of its own.
+        (
+            nested(
+                r#"<g transform="rotate(0.01)" filter="url(#u)">"#,
+                "</g>",
+                254,
+                defs,
+            ),
+            Ok(()),
+        ),
+        (doc(&chain), Err(Error::Limit("element nesting"))),
+        (doc(&masks), Ok(())),
+        (doc(&patterns), Ok(())),
+        (doc(&clips), Ok(())),
+    ];
+    let drawn = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            cases
+                .into_iter()
+                .map(|(svg, expected)| (try_draw(&svg, 20, 20).map(|_| ()), expected))
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let (results, expected): (Vec<_>, Vec<_>) = drawn.into_iter().unzip();
+    assert_eq!(results, expected);
+}
+
 #[test]
 fn rejects_references_nested_too_deeply() {
     let mut body = String::from(r#"<defs><rect id="u0" width="1" height="1"/>"#);

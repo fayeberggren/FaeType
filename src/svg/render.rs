@@ -388,6 +388,43 @@ enum Masking {
     Apply(MaskKind, Vec<Op>, Extent),
 }
 
+/// The compositing [`Compiler::composite`] puts around an element's
+/// content, resolved before the content draws.
+enum Effects {
+    /// None: the content draws as it is.
+    Plain,
+    /// The element is not drawn.
+    Hidden,
+    Apply(Box<Applied>),
+}
+
+/// The effects of an element that has some, and where its group's ops
+/// start.
+struct Applied {
+    opacity: f32,
+    mode: Mode,
+    clip: Clip,
+    mask: Option<(MaskKind, Vec<Op>, Extent)>,
+    filters: Vec<Arc<paint::Filter>>,
+    /// Under a rotation, skew, or flip with filters: the scaled space they
+    /// run in, its scale, and the device transform.
+    scaled: Option<(State, [f64; 2], Affine)>,
+    /// The op that becomes the group's push.
+    mark: usize,
+    /// The op that becomes the push of the group the clip's mask applies
+    /// to, under the mask, when the element has both.
+    nested: Option<usize>,
+}
+
+/// A viewport's clip, opened around its children.
+struct ViewportClip {
+    shape: Shape,
+    /// The device pixels it covers.
+    bounds: [f64; 4],
+    /// The op that becomes its group's push.
+    mark: usize,
+}
+
 /// What an element's filter references resolve to.
 pub(super) enum Filters {
     /// No filter applies.
@@ -677,7 +714,9 @@ impl<'a> Compiler<'a> {
     /// A nested `svg`, or a `symbol` a `use` draws: a new viewport at
     /// `x`, `y` of `width` × `height`, the `use`'s when given, its
     /// `viewBox` fitted into it, clipped to it unless `overflow` is
-    /// visible. O(as for its children).
+    /// visible. The viewport is resolved and its clip opened and closed
+    /// each in a call of its own, so the children draw from a small frame.
+    /// O(as for its children).
     fn viewport(
         &mut self,
         node: usize,
@@ -685,6 +724,29 @@ impl<'a> Compiler<'a> {
         state: &State,
         via_use: Option<UseSize>,
     ) -> Result<Extent, Error> {
+        let Some((content, rect)) = self.viewport_space(node, state, via_use) else {
+            return Ok(None);
+        };
+        if style.overflow_visible {
+            return self.children(node, style, &content);
+        }
+        let Some(clip) = self.open_viewport(rect, state)? else {
+            return Ok(None);
+        };
+        let extent = self.children(node, style, &content)?;
+        self.close_viewport(*clip, extent)
+    }
+
+    /// The space the children of viewport `node` draw in under `state`,
+    /// and the viewport's rectangle `[x, y, width, height]` in the parent's
+    /// user space; `None` when it is empty or its `viewBox` cannot fit.
+    /// O(1).
+    fn viewport_space(
+        &self,
+        node: usize,
+        state: &State,
+        via_use: Option<UseSize>,
+    ) -> Option<(State, [f64; 4])> {
         let n = &self.tree.nodes[node];
         let (use_width, use_height) = via_use.unwrap_or((None, None));
         let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, state.viewport));
@@ -698,33 +760,52 @@ impl<'a> Compiler<'a> {
         let w = side(length(n, Attr::Width), use_width, Axis::X);
         let h = side(length(n, Attr::Height), use_height, Axis::Y);
         if !(w > 0.0 && h > 0.0) {
-            return Ok(None);
+            return None;
         }
         let ratio = n
             .attribute(Attr::PreserveAspectRatio)
             .map(units::aspect_ratio)
             .unwrap_or_default();
         let (fit, inner) = match n.attribute(Attr::ViewBox).and_then(units::view_box) {
-            Some(b) => match units::fit(b, ratio, [x, y, w, h]) {
-                Some(m) => (m, [b[2], b[3]]),
-                None => return Ok(None),
-            },
+            Some(b) => (units::fit(b, ratio, [x, y, w, h])?, [b[2], b[3]]),
             None => ([1.0, 0.0, 0.0, 1.0, x, y], [w, h]),
         };
         let content = State {
             transform: multiply(&state.transform, &fit),
             viewport: inner,
         };
-        if style.overflow_visible {
-            return self.children(node, style, &content);
-        }
-        let (clip, bounds) = rectangle([x, y, x + w, y + h], &state.transform);
+        Some((content, [x, y, w, h]))
+    }
+
+    /// Opens the group clipping a viewport to `rect`, `[x, y, width,
+    /// height]` under `state`; `None` when it covers no pixel. O(1).
+    fn open_viewport(
+        &mut self,
+        rect: [f64; 4],
+        state: &State,
+    ) -> Result<Option<Box<ViewportClip>>, Error> {
+        let [x, y, w, h] = rect;
+        let (shape, bounds) = rectangle([x, y, x + w, y + h], &state.transform);
         let Some(bounds) = bounds else {
             return Ok(None);
         };
         let mark = self.ops.len();
         self.emit(Op::Pop)?;
-        let extent = self.children(node, style, &content)?;
+        Ok(Some(Box::new(ViewportClip {
+            shape,
+            bounds,
+            mark,
+        })))
+    }
+
+    /// Closes the group [`Self::open_viewport`] opened around children
+    /// painting `extent`, or drops it when they drew nothing. O(1).
+    fn close_viewport(&mut self, clip: ViewportClip, extent: Extent) -> Result<Extent, Error> {
+        let ViewportClip {
+            shape,
+            bounds,
+            mark,
+        } = clip;
         if self.ops.len() == mark + 1 {
             self.ops.truncate(mark);
             return Ok(None);
@@ -732,7 +813,7 @@ impl<'a> Compiler<'a> {
         self.ops[mark] = Op::Push(Group {
             opacity: 1.0,
             mode: Mode::SourceOver,
-            clip: Some(clip),
+            clip: Some(shape),
             filter: None,
         });
         self.emit(Op::Pop)?;
@@ -952,8 +1033,10 @@ impl<'a> Compiler<'a> {
     /// The object bounding box of `node` of computed style `style` in its
     /// user space: its geometry's, or for a container the union of its
     /// children's mapped by their transforms; `None` when it has none.
-    /// Each element's box is found once per viewport. O(n × d) for the n
-    /// elements below it, once, d deep at most.
+    /// Each element's box is found once per viewport. The recursion through
+    /// containers runs through small frames, each kind's own work in calls
+    /// of their own. O(n × d) for the n elements below it, once, d deep at
+    /// most.
     pub fn bbox(&mut self, node: usize, style: &Style, viewport: [f64; 2]) -> Option<[f64; 4]> {
         let key = (node, viewport[0].to_bits(), viewport[1].to_bits());
         if let Some(b) = self.bboxes.get(&key) {
@@ -963,12 +1046,19 @@ impl<'a> Compiler<'a> {
             return None;
         }
         self.measuring.push(node);
-        let tree = self.tree;
-        let n = &tree.nodes[node];
-        let b = match n.kind {
+        let b = self.measure(node, style, viewport);
+        self.measuring.pop();
+        self.bboxes.insert(key, b);
+        b
+    }
+
+    /// [`Self::bbox`] of `node`, not yet found. O(as for [`Self::bbox`]).
+    fn measure(&mut self, node: usize, style: &Style, viewport: [f64; 2]) -> Option<[f64; 4]> {
+        let n = &self.tree.nodes[node];
+        match n.kind {
             // A path past the segment limit cannot draw; it is not parsed.
             kind if kind.is_shape() && u64::from(n.segments) > self.limits.segments => None,
-            kind if kind.is_shape() => path::bounds(&self.geometry(node, viewport), |p| p),
+            kind if kind.is_shape() => self.shape_bbox(node, viewport),
             Kind::Image => self
                 .image_rect(node, viewport)
                 .map(|r| [r[0], r[1], r[0] + r[2], r[1] + r[3]]),
@@ -976,59 +1066,63 @@ impl<'a> Compiler<'a> {
                 self.children_bbox(node, style, viewport, &IDENTITY)
             }
             Kind::Svg | Kind::Symbol => {
-                let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
-                let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
-                let w = length(n, Attr::Width)
-                    .unwrap_or(Length::percent(100.0))
-                    .resolve(Axis::X, viewport);
-                let h = length(n, Attr::Height)
-                    .unwrap_or(Length::percent(100.0))
-                    .resolve(Axis::Y, viewport);
-                let ratio = n
-                    .attribute(Attr::PreserveAspectRatio)
-                    .map(units::aspect_ratio)
-                    .unwrap_or_default();
-                match n.attribute(Attr::ViewBox).and_then(units::view_box) {
-                    Some(v) => match units::fit(v, ratio, [x, y, w, h]) {
-                        Some(m) => self.children_bbox(node, style, [v[2], v[3]], &m),
-                        None => None,
-                    },
-                    None => self.children_bbox(node, style, [w, h], &[1.0, 0.0, 0.0, 1.0, x, y]),
-                }
+                let (inner, m) = self.viewport_box(node, viewport)?;
+                self.children_bbox(node, style, inner, &m)
             }
-            Kind::Use => {
-                let target = n
-                    .attribute(Attr::Href)
-                    .and_then(super::style::href)
-                    .and_then(|id| tree.by_id(id));
-                // In the use's own user space, which its translation by
-                // x and y already maps, as SVG 2 appends it to the
-                // use's transform.
-                match target {
-                    Some(target) => {
-                        let t = &tree.nodes[target];
-                        let target_style =
-                            style.child(&t.style, hides_overflow(t.kind), self.context);
-                        if !target_style.display {
-                            None
-                        } else {
-                            let m = if transformable(t.kind) {
-                                own_transform(t, Attr::Transform)
-                            } else {
-                                IDENTITY
-                            };
-                            self.bbox(target, &target_style, viewport)
-                                .map(|b| map_rect(b, &m))
-                        }
-                    }
-                    None => None,
-                }
-            }
+            Kind::Use => self.use_bbox(node, style, viewport),
             _ => None,
+        }
+    }
+
+    /// The box of shape `node`'s geometry. O(c) for c commands.
+    fn shape_bbox(&self, node: usize, viewport: [f64; 2]) -> Option<[f64; 4]> {
+        path::bounds(&self.geometry(node, viewport), |p| p)
+    }
+
+    /// The viewport `svg` or `symbol` `node` gives its children, as their
+    /// bounding boxes see it: its size or `viewBox`'s, and the transform
+    /// from it; `None` when the `viewBox` cannot fit. O(1).
+    fn viewport_box(&self, node: usize, viewport: [f64; 2]) -> Option<([f64; 2], Affine)> {
+        let n = &self.tree.nodes[node];
+        let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
+        let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
+        let w = length(n, Attr::Width)
+            .unwrap_or(Length::percent(100.0))
+            .resolve(Axis::X, viewport);
+        let h = length(n, Attr::Height)
+            .unwrap_or(Length::percent(100.0))
+            .resolve(Axis::Y, viewport);
+        let ratio = n
+            .attribute(Attr::PreserveAspectRatio)
+            .map(units::aspect_ratio)
+            .unwrap_or_default();
+        match n.attribute(Attr::ViewBox).and_then(units::view_box) {
+            Some(v) => Some(([v[2], v[3]], units::fit(v, ratio, [x, y, w, h])?)),
+            None => Some(([w, h], [1.0, 0.0, 0.0, 1.0, x, y])),
+        }
+    }
+
+    /// The box of what `use` `node` references, in the use's own user
+    /// space, which its translation by x and y already maps, as SVG 2
+    /// appends it to the use's transform. O(as for [`Self::bbox`]).
+    fn use_bbox(&mut self, node: usize, style: &Style, viewport: [f64; 2]) -> Option<[f64; 4]> {
+        let tree = self.tree;
+        let target = tree.nodes[node]
+            .attribute(Attr::Href)
+            .and_then(super::style::href)
+            .and_then(|id| tree.by_id(id))?;
+        let t = &tree.nodes[target];
+        let target_style = style.child(&t.style, hides_overflow(t.kind), self.context);
+        if !target_style.display {
+            return None;
+        }
+        let m = if transformable(t.kind) {
+            own_transform(t, Attr::Transform)
+        } else {
+            IDENTITY
         };
-        self.measuring.pop();
-        self.bboxes.insert(key, b);
-        b
+        self.bbox(target, &target_style, viewport)
+            .map(|b| map_rect(b, &m))
     }
 
     /// The union of the boxes of the children of `node`, each under its
@@ -1043,34 +1137,49 @@ impl<'a> Compiler<'a> {
         let tree = self.tree;
         let mut out: Extent = None;
         for &child in &tree.nodes[node].children {
-            let c = &tree.nodes[child];
-            if !super::is_drawable(c.kind) || c.kind == Kind::Symbol {
-                continue;
-            }
-            let child_style = style.child(&c.style, hides_overflow(c.kind), self.context);
-            if !child_style.display {
-                continue;
-            }
-            let mut local = if transformable(c.kind) {
-                own_transform(c, Attr::Transform)
-            } else {
-                IDENTITY
-            };
-            if c.kind == Kind::Use {
-                let x = length(c, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
-                let y = length(c, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
-                local = multiply(&local, &[1.0, 0.0, 0.0, 1.0, x, y]);
-            }
-            if let Some(b) = self.bbox(child, &child_style, viewport) {
+            if let Some((b, local)) = self.child_bbox(child, style, viewport) {
                 out = union(out, Some(map_rect(b, &multiply(m, &local))));
             }
         }
         out
     }
 
+    /// The box of `child` of a container of computed style `style`, in its
+    /// own user space, and its transform into the container's; `None` when
+    /// it draws nothing. O(as for [`Self::bbox`]).
+    fn child_bbox(
+        &mut self,
+        child: usize,
+        style: &Style,
+        viewport: [f64; 2],
+    ) -> Option<([f64; 4], Affine)> {
+        let c = &self.tree.nodes[child];
+        if !super::is_drawable(c.kind) || c.kind == Kind::Symbol {
+            return None;
+        }
+        let child_style = style.child(&c.style, hides_overflow(c.kind), self.context);
+        if !child_style.display {
+            return None;
+        }
+        let mut local = if transformable(c.kind) {
+            own_transform(c, Attr::Transform)
+        } else {
+            IDENTITY
+        };
+        if c.kind == Kind::Use {
+            let x = length(c, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
+            let y = length(c, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
+            local = multiply(&local, &[1.0, 0.0, 0.0, 1.0, x, y]);
+        }
+        Some((self.bbox(child, &child_style, viewport)?, local))
+    }
+
     /// Draws `content` with the compositing `style` asks of `node`: its
-    /// filters, clip path, mask, opacity, blend mode, and isolation.
-    /// O(the content and the resources it references).
+    /// filters, clip path, mask, opacity, blend mode, and isolation. The
+    /// effects are resolved before and applied after the content, each in
+    /// a call of its own, so the content, which may nest 256 elements
+    /// deep, draws from a small frame. O(the content and the resources it
+    /// references).
     fn composite(
         &mut self,
         node: usize,
@@ -1078,6 +1187,27 @@ impl<'a> Compiler<'a> {
         state: &State,
         content: impl FnOnce(&mut Self, &State) -> Result<Extent, Error>,
     ) -> Result<Extent, Error> {
+        let effects = match self.effects(node, style, state)? {
+            Effects::Plain => return content(self, state),
+            Effects::Hidden => return Ok(None),
+            Effects::Apply(effects) => effects,
+        };
+        let extent = match &effects.scaled {
+            Some((scaled, scale, m)) => {
+                self.filtered_image(&effects.filters, scaled, *scale, m, content)?
+            }
+            None => {
+                self.open_filters(&effects.filters)?;
+                let extent = content(self, state)?;
+                self.close_filters(&effects.filters, extent)?
+            }
+        };
+        self.apply_effects(*effects, extent)
+    }
+
+    /// The effects `style` asks of `node` drawn under `state`, its group's
+    /// ops begun when it has some. O(the resources it references).
+    fn effects(&mut self, node: usize, style: &Style, state: &State) -> Result<Effects, Error> {
         let kind = self.tree.nodes[node].kind;
         let container = !kind.is_shape() && kind != Kind::Image;
         let opacity = crate::paint::fraction(style.opacity);
@@ -1093,10 +1223,10 @@ impl<'a> Compiler<'a> {
             && style.mask.is_none()
             && filter_ids.is_none()
         {
-            return content(self, state);
+            return Ok(Effects::Plain);
         }
         if opacity <= 0.0 {
-            return Ok(None);
+            return Ok(Effects::Hidden);
         }
         let needs_bbox = style.clip_path.is_some() || style.mask.is_some() || filter_ids.is_some();
         // The root's effects apply after its viewBox mapping, in the space
@@ -1113,13 +1243,13 @@ impl<'a> Compiler<'a> {
             None => Clip::None,
         };
         if matches!(clip, Clip::Empty) {
-            return Ok(None);
+            return Ok(Effects::Hidden);
         }
         let mask = match &style.mask {
             Some(id) => match self.mask(id, bbox, state)? {
                 Masking::Apply(kind, ops, bounds) => Some((kind, ops, bounds)),
                 Masking::None => None,
-                Masking::Hidden => return Ok(None),
+                Masking::Hidden => return Ok(Effects::Hidden),
             },
             None => None,
         };
@@ -1140,42 +1270,80 @@ impl<'a> Compiler<'a> {
         let filters = match &filter_ids {
             Some(ids) => match self.filters(ids, bbox, &filter_state)? {
                 Filters::None => Vec::new(),
-                Filters::Hidden => return Ok(None),
+                Filters::Hidden => return Ok(Effects::Hidden),
                 Filters::Apply(filters) => filters,
             },
             None => Vec::new(),
         };
         let mark = self.ops.len();
         self.emit(Op::Pop)?;
-        let nested = matches!(clip, Clip::Ops(_)) && mask.is_some();
-        let inner_mark = self.ops.len();
-        if nested {
+        let nested = if matches!(clip, Clip::Ops(_)) && mask.is_some() {
             self.emit(Op::Pop)?;
-        }
-        let mut extent = if complex && !filters.is_empty() {
-            self.filtered_image(&filters, &filter_state, sx, sy, &m, content)?
+            Some(mark + 1)
         } else {
-            for filter in filters.iter().rev() {
-                self.emit(Op::Push(Group {
-                    opacity: 1.0,
-                    mode: Mode::SourceOver,
-                    clip: None,
-                    filter: Some(filter.clone()),
-                }))?;
-            }
-            let mut extent = content(self, state)?;
-            for filter in &filters {
-                self.emit(Op::Pop)?;
-                let [x0, y0, x1, y1] = filter.region;
-                extent = (x1 > x0 && y1 > y0).then_some([
-                    f64::from(x0),
-                    f64::from(y0),
-                    f64::from(x1),
-                    f64::from(y1),
-                ]);
-            }
-            extent
+            None
         };
+        let scaled = (complex && !filters.is_empty()).then_some((filter_state, [sx, sy], m));
+        Ok(Effects::Apply(Box::new(Applied {
+            opacity,
+            mode: style.mix_blend_mode,
+            clip,
+            mask,
+            filters,
+            scaled,
+            mark,
+            nested,
+        })))
+    }
+
+    /// Opens a group for each of `filters`, the last outermost. O(f) for
+    /// f filters.
+    fn open_filters(&mut self, filters: &[Arc<paint::Filter>]) -> Result<(), Error> {
+        for filter in filters.iter().rev() {
+            self.emit(Op::Push(Group {
+                opacity: 1.0,
+                mode: Mode::SourceOver,
+                clip: None,
+                filter: Some(filter.clone()),
+            }))?;
+        }
+        Ok(())
+    }
+
+    /// Closes the groups [`Self::open_filters`] opened around content
+    /// painting `extent`, which then paints the last filter's region.
+    /// O(f) for f filters.
+    fn close_filters(
+        &mut self,
+        filters: &[Arc<paint::Filter>],
+        mut extent: Extent,
+    ) -> Result<Extent, Error> {
+        for filter in filters {
+            self.emit(Op::Pop)?;
+            let [x0, y0, x1, y1] = filter.region;
+            extent = (x1 > x0 && y1 > y0).then_some([
+                f64::from(x0),
+                f64::from(y0),
+                f64::from(x1),
+                f64::from(y1),
+            ]);
+        }
+        Ok(extent)
+    }
+
+    /// Closes the group `effects` opened around content painting `extent`:
+    /// its clip, mask, opacity, and blend mode, or nothing when the content
+    /// paints nothing. O(the clip's and the mask's ops).
+    fn apply_effects(&mut self, effects: Applied, mut extent: Extent) -> Result<Extent, Error> {
+        let Applied {
+            opacity,
+            mode,
+            clip,
+            mask,
+            mark,
+            nested,
+            ..
+        } = effects;
         let Some(painted) = extent else {
             self.ops.truncate(mark);
             return Ok(None);
@@ -1199,10 +1367,10 @@ impl<'a> Compiler<'a> {
                 group_clip = Some(shape);
             }
             Clip::Ops(ops) => {
-                if nested {
-                    self.charge(size_of::<Op>() * (ops.len() + 1))?;
-                    self.ops.push(Op::Mask(MaskKind::Alpha));
-                    self.ops.extend(ops);
+                self.charge(size_of::<Op>() * (ops.len() + 1))?;
+                self.ops.push(Op::Mask(MaskKind::Alpha));
+                self.ops.extend(ops);
+                if let Some(inner_mark) = nested {
                     self.emit(Op::Pop)?;
                     self.ops[inner_mark] = Op::Push(Group {
                         opacity: 1.0,
@@ -1210,10 +1378,6 @@ impl<'a> Compiler<'a> {
                         clip: Some(bounds_clip(painted)),
                         filter: None,
                     });
-                } else {
-                    self.charge(size_of::<Op>() * (ops.len() + 1))?;
-                    self.ops.push(Op::Mask(MaskKind::Alpha));
-                    self.ops.extend(ops);
                 }
             }
             Clip::None | Clip::Empty => {}
@@ -1230,7 +1394,7 @@ impl<'a> Compiler<'a> {
         self.emit(Op::Pop)?;
         self.ops[mark] = Op::Push(Group {
             opacity,
-            mode: style.mix_blend_mode,
+            mode,
             clip: Some(group_clip.unwrap_or_else(|| bounds_clip(painted))),
             filter: None,
         });
@@ -1238,15 +1402,14 @@ impl<'a> Compiler<'a> {
     }
 
     /// Draws `content` filtered by `filters` in the scaled space
-    /// `filter_state`, whose scale is (`sx`, `sy`), as an image placed by
-    /// the rest of the device transform `m`. O(the content, the filters,
-    /// and the image's pixels).
+    /// `filter_state`, whose scale is `scale`, as an image placed by the
+    /// rest of the device transform `m`. O(the content, the filters, and
+    /// the image's pixels).
     fn filtered_image(
         &mut self,
         filters: &[Arc<paint::Filter>],
         filter_state: &State,
-        sx: f64,
-        sy: f64,
+        scale: [f64; 2],
         m: &Affine,
         content: impl FnOnce(&mut Self, &State) -> Result<Extent, Error>,
     ) -> Result<Extent, Error> {
@@ -1255,27 +1418,31 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         }
         let (ops, _) = self.separately(|c| {
-            for filter in filters.iter().rev() {
-                c.emit(Op::Push(Group {
-                    opacity: 1.0,
-                    mode: Mode::SourceOver,
-                    clip: None,
-                    filter: Some(filter.clone()),
-                }))?;
-            }
-            content(c, filter_state)?;
-            for _ in filters {
-                c.emit(Op::Pop)?;
-            }
-            Ok(())
+            c.open_filters(filters)?;
+            let extent = content(c, filter_state)?;
+            c.close_filters(filters, extent)
         })?;
+        self.draw_filtered(&ops, [x0, y0, x1, y1], scale, m)
+    }
+
+    /// Draws `ops`, filtered content in the scaled space whose scale is
+    /// `scale`, into an image of `region` placed by the rest of the device
+    /// transform `m`. O(the ops and the image's pixels).
+    fn draw_filtered(
+        &mut self,
+        ops: &[Op],
+        region: [i32; 4],
+        [sx, sy]: [f64; 2],
+        m: &Affine,
+    ) -> Result<Extent, Error> {
+        let [x0, y0, x1, y1] = region;
         let area = crate::raster::Raster {
             x: x0,
             y: y0,
             width: (i64::from(x1) - i64::from(x0)) as u32,
             height: (i64::from(y1) - i64::from(y0)) as u32,
         };
-        let (image, work) = paint::execute_image(&ops, area, paint::Space::Srgb, self.work)?;
+        let (image, work) = paint::execute_image(ops, area, paint::Space::Srgb, self.work)?;
         self.work = work;
         self.image_bytes += u64::from(image.width()) * u64::from(image.height()) * 4;
         if self.image_bytes > paint::MEMORY {
