@@ -19,8 +19,9 @@ use super::{Direction, Feature, Run, shape};
 /// shin, shin dot, and shin with shin dot (U+FB2A) to 40–42,
 /// Devanagari KA, SSA, RA, the virama, I, II, and the dotted circle to
 /// 43–49, Thai KO KAI, MAI EK, NIKHAHIT, and SARA AA to 55–58, Khmer KA,
-/// E, COENG, and RO to 59–62, and Myanmar KA, E, and I to 65–67; glyphs
-/// 34–39, 50–54, and 63–64 are unmapped, for substitutions.
+/// E, COENG, and RO to 59–62, Myanmar KA, E, and I to 65–67, and Telugu
+/// KA, RA, and the virama to 68–70; glyphs 34–39, 50–54, 63–64, and 71
+/// are unmapped, for substitutions.
 const MAP: &[(u32, u16)] = &[
     (0x20, 27),
     (0x301, 28),
@@ -50,8 +51,11 @@ const MAP: &[(u32, u16)] = &[
     (0x1000, 65),
     (0x1031, 66),
     (0x102D, 67),
+    (0xC15, 68),
+    (0xC30, 69),
+    (0xC4D, 70),
 ];
-const GLYPHS: u16 = 68;
+const GLYPHS: u16 = 72;
 
 /// The advance of `glyph`: 100 + 10 × its ID, so tests can tell glyphs
 /// apart by advance.
@@ -912,6 +916,31 @@ fn indic_broken_clusters_take_dotted_circles_and_lookups_keep_to_syllables() {
     assert_eq!(ids(&devanagari(&face, "\u{915}\u{937}")), [43, 44]);
     // A Latin run of the same characters takes no Indic shaping.
     assert_eq!(glyphs(&run(&face, "\u{915}\u{93F}", &[])), [43, 47]);
+}
+
+#[test]
+fn telugu_forms_reph_only_from_ra_virama_zwj() {
+    // Unicode's Telugu section (§12.7, "Reph"): modern text writes RA +
+    // virama + consonant with RA in full and the consonant subjoined, and
+    // a ZWJ after the virama asks for reph; HarfBuzz 15.2.0, run as a black
+    // box, forms reph so, though Microsoft's Telugu specification has RA +
+    // halant form reph and ZWJ prevent it. The face's `rphf` makes RA +
+    // virama 71.
+    let gsub = layout_table_for(
+        b"tel2",
+        &[(b"rphf", &[0])],
+        &[],
+        &[lookup(4, vec![ligatures(69, &[(71, &[70])])])],
+    );
+    let face = face(&[(b"GSUB", gsub)]);
+    let telugu = |text: &str| glyphs(&run_in(&face, text, Script::Telugu, "", &[]));
+    // RA virama KA: RA stays whole, before KA.
+    assert_eq!(telugu("\u{C30}\u{C4D}\u{C15}"), [69, 70, 68]);
+    // RA virama ZWJ KA: reph, after its base; the ZWJ draws as the
+    // hidden space.
+    assert_eq!(telugu("\u{C30}\u{C4D}\u{200D}\u{C15}"), [27, 68, 71]);
+    // RA ZWJ virama KA: no reph.
+    assert_eq!(telugu("\u{C30}\u{200D}\u{C4D}\u{C15}"), [69, 27, 70, 68]);
 }
 
 #[test]
