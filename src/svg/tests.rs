@@ -608,3 +608,13 @@ fn blurs_by_huge_deviations_without_overflow() {
     );
     draw(&svg, 20, 20);
 }
+
+#[test]
+fn reads_a_non_ascii_alignment_as_malformed() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+        viewBox="0 0 10 20" preserveAspectRatio="xMiéMid"><rect width="10" height="20"/></svg>"##;
+    // The default, xMidYMid meet: the box centred.
+    let p = draw(svg, 20, 20);
+    assert_eq!(at(&p, 10, 10)[3], 255);
+    assert_eq!(at(&p, 2, 10)[3], 0);
+}

@@ -355,7 +355,7 @@ pub(super) fn aspect_ratio(text: &str) -> AspectRatio {
     }
     let align = match word {
         Some("none") => None,
-        Some(name) if name.len() == 8 => {
+        Some(name) if name.len() == 8 && name.is_ascii() => {
             let axis = |part: &str| match part {
                 "Min" => Some(Align::Min),
                 "Mid" => Some(Align::Mid),
