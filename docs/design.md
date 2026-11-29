@@ -49,7 +49,7 @@ configuration.
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
 | Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, the overlap test | — |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans | — |
-| SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows | Span filling, which needs a CPU executor that draws spans |
+| SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; the NEON kernel is built for AArch64 but has not run on an AArch64 CPU | Span filling, which needs a CPU executor that draws a strip's spans; the executor draws none, and a caller draws them as quads |
 | Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for foreground colour, stroke style, and SVG pictures by document, size, and scale |
 | Shared cache | — | — | All |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement | Drawing them through the atlas and paint pipeline |
@@ -694,10 +694,9 @@ cell buffer and stays scalar.
 |---|---|
 | Choice | `simd::Kernel::chosen`: AVX2 where it and the AVX and SSE levels below it are detected, else SSE4.2 where SSE4.2, SSE4.1, SSSE3, and SSE3 are, else the scalar `raster::resolve`; NEON on AArch64, which the build enables. `CpuRasterizer` resolves through it. A `Kernel` is made only after its detection; `Kernel::supported` lists those the CPU runs, which tests call directly |
 | Resolve | Per row, each vector of 8 cells (AVX2) or 4 (SSE4.2, NEON) takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane. Nonzero coverage is `min(abs(s), FULL)`; even-odd is `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold. A supersampled row adds its 4 subrows' values lane by lane, then each pixel's 4 lanes by horizontal adds. The scale to 8 bits is `(v × 255 + (1 << (k − 1))) >> k`, k = 16, or 20 for a supersampled pixel's 16 values |
-| Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes gives the GPU resolve's four texels per `u32` |
+| Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
 | Tails | A row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped; a single-sampled AVX2 row loads them masked |
 | Exactness | The reference's 32-bit arithmetic, wrapping where it wraps, with the additions in another order, which integer addition does not see |
-| Span filling | Needs a CPU executor that draws a strip's spans; the executor draws none, and a caller draws them as quads ([Sparse strips](#sparse-strips)) |
 
 Retired instructions per pixel resolved, over the 62 letters and digits of
 Comic Neue Regular under nonzero:
