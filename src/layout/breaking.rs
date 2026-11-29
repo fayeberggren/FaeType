@@ -136,8 +136,6 @@ impl Reach {
 #[derive(Debug)]
 pub(super) struct Broken {
     pub range: Range<usize>,
-    /// Its clusters in the paragraph's order, without an ellipsis.
-    pub clusters: Range<usize>,
     /// The pieces of its items, in logical order, in the pieces of the
     /// breaking.
     pub pieces: Range<usize>,
@@ -246,7 +244,6 @@ impl<'a> Breaker<'a> {
             let end = end_at(next);
             lines.push(Broken {
                 range: start..end,
-                clusters: first..next,
                 pieces,
                 hard: self.flag(end) & MANDATORY != 0,
             });
@@ -336,15 +333,15 @@ impl<'a> Breaker<'a> {
     /// grapheme clusters from there whose advance fits `width`, up to the
     /// paragraph's first separator, without the white space they end with;
     /// none when even the first does not fit. Returns where the hidden text
-    /// starts, the visible clusters in the order, and the visible pieces,
-    /// pushed to `out`. O(c) for the paragraph's c clusters, plus
-    /// [`Breaker::fit`]'s reshaping for each grapheme boundary tried.
+    /// starts and the visible pieces, pushed to `out`. O(c) for the
+    /// paragraph's c clusters, plus [`Breaker::fit`]'s reshaping for each
+    /// grapheme boundary tried.
     pub fn truncate(
         &self,
         start: usize,
         width: f32,
         out: &mut Vec<Piece>,
-    ) -> (usize, Range<usize>, Range<usize>) {
+    ) -> (usize, Range<usize>) {
         let order = self.order;
         let first = order.partition_point(|&at| self.cluster(at).range.start < start);
         let mut advance = 0.0;
@@ -368,10 +365,10 @@ impl<'a> Breaker<'a> {
             }
             let end = self.cluster(order[next - 1]).range.end;
             if let Some(pieces) = self.fit(first, next, width, out) {
-                return (end, first..next, pieces);
+                return (end, pieces);
             }
         }
-        (start, first..first, out.len()..out.len())
+        (start, out.len()..out.len())
     }
 
     /// Whether a line break before cluster `k` of the order cuts an item

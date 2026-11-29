@@ -396,6 +396,19 @@ fn colour_and_decoration_split_only_glyph_runs() {
 }
 
 #[test]
+fn a_reshaped_piece_keeps_the_levels_after_it() {
+    // A break after Comic Neue's kerned hyphen reshapes "Taa", which
+    // starts the second line of a paragraph with Hebrew, drawn as
+    // `.notdef`; the Hebrew after it still reads right to left.
+    let text = "x aa-Taa \u{5d0}\u{5d1}";
+    let width = |part: &str| neue(part, f32::INFINITY).lines()[0].content_width();
+    let room = width("x aa-").max(width("Taa \u{5d0}\u{5d1}")) + 1.0;
+    let layout = neue(text, room);
+    assert_eq!(texts(&layout, text), ["x aa-", "Taa \u{5d0}\u{5d1}"]);
+    assert_eq!(visual(&layout, text)[1], "Taa \u{5d1}\u{5d0}");
+}
+
+#[test]
 fn lines_reorder_by_bidi_level() {
     let ltr = Some(Direction::LeftToRight);
     let rtl = Some(Direction::RightToLeft);
@@ -529,7 +542,7 @@ type Case = (&'static str, f32, Option<Direction>, Align, Option<usize>);
 /// layouts).
 fn hit_cases() -> Vec<(String, ParagraphLayout)> {
     let ltr = Some(Direction::LeftToRight);
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
         ("ab cd ef", 3.5, ltr, Align::Start, None),
         (
             "ab \u{5d0}\u{5d1} cd",
@@ -563,6 +576,7 @@ fn hit_cases() -> Vec<(String, ParagraphLayout)> {
             Align::Start,
             Some(1),
         ),
+        ("ab \u{5d0}\u{5d1} cd ef", 6.5, ltr, Align::Justify, Some(1)),
     ];
     cases
         .into_iter()

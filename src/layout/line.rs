@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::face::FaceInstance;
 use crate::unicode::bidi;
+use crate::unicode::props;
 
 use super::breaking::{Broken, Piece};
 use super::itemize::Presentation;
@@ -348,6 +349,12 @@ pub(super) fn metrics(face: &FaceInstance, scale: f32) -> [f32; 3] {
 
 /// What placing a line reads besides the line.
 pub(super) struct Context<'a> {
+    pub text: &'a str,
+    /// The level of each byte of the paragraph, which starts at byte
+    /// offset `start` of the text, after L1 for it as one line; empty when
+    /// it is uniform.
+    pub levels: &'a [u8],
+    pub start: usize,
     /// The layout's items, and the ellipsis of a line its line limit
     /// cuts, which takes the index after them.
     pub items: &'a [Item],
@@ -375,11 +382,12 @@ impl Context<'_> {
     }
 }
 
-/// The line `broken` placed with its top at `top`, given the levels of
-/// its clusters but an ellipsis, and whether L1 resets each at the end of
-/// a line, or neither when the context's paragraph is uniform: its pieces
-/// cut into segments of one level, at their clusters' levels after L1;
-/// the segments reordered by
+/// The line `broken` of `pieces` placed with its top at `top`: its pieces
+/// cut, when the context's paragraph is not uniform, into segments of one
+/// level, at the levels after L1 of their clusters' first characters,
+/// which the context gives for the paragraph as one line, the clusters
+/// that end the line holding only characters L1 resets there taking the
+/// paragraph's level; the segments reordered by
 /// L2, which, a segment's level being uniform, reverses the clusters of
 /// each odd one and keeps each cluster's glyphs in their shaped order,
 /// which is visual, so a run shaped right to left reads right to left
@@ -389,15 +397,14 @@ impl Context<'_> {
 /// opportunity's cluster on its logical end's side; its metrics the
 /// largest of its pieces' faces; a glyph run for each part of a segment
 /// in one span (that of a cluster's first character, or for the ellipsis
-/// the span it is shaped in) that draws a glyph. O(pieces + segments ×
-/// levels + runs × (log spans + log clusters)), plus the line's clusters
-/// for a line of a paragraph that is not uniform.
+/// the span it is shaped in) that draws a glyph. O(pieces + h + segments
+/// × levels + runs × (log spans + log clusters)) for the h clusters that
+/// hang at its end, plus the line's clusters and the bytes of those that
+/// end it for a line of a paragraph that is not uniform.
 pub(super) fn place(
     context: &Context,
     broken: Broken,
     pieces: &[Piece],
-    levels: &[u8],
-    resets: &[bool],
     top: f32,
     (all_segments, all_runs): (&mut Vec<Segment>, &mut Vec<GlyphRun>),
 ) -> Line {
@@ -472,20 +479,30 @@ pub(super) fn place(
             });
         }
     } else {
-        // L1 resets the white space and separators that end the line, and
-        // an ellipsis takes the paragraph's level.
-        let mut kept = levels.len().min(resets.len());
-        while kept > 0 && resets[kept - 1] {
-            kept -= 1;
+        // L1 resets the clusters that end the line and hold only characters
+        // it resets there to the paragraph's level, which an ellipsis takes
+        // too; the others take their first character's level.
+        let mut kept: usize = pieces.iter().map(|piece| piece.clusters.len()).sum();
+        'tail: for piece in pieces.iter().rev() {
+            for k in piece.clusters.clone().rev() {
+                let cluster = &piece.shaped.clusters[k];
+                let mut chars = context.text[cluster.range.clone()].chars();
+                let resets = cluster.kind == Kind::Ellipsis
+                    || chars.all(|c| bidi::resets_at_line_end(props::get(c).bidi_class));
+                if !resets {
+                    break 'tail;
+                }
+                kept -= 1;
+            }
         }
         let mut index = 0;
         for (p, piece) in pieces.iter().enumerate() {
             let justify = justify(p);
             for k in piece.clusters.clone() {
-                let level = if index < kept {
-                    levels[index]
-                } else {
-                    context.level
+                let start = piece.shaped.clusters[k].range.start;
+                let level = match context.levels.get(start.wrapping_sub(context.start)) {
+                    Some(&level) if index < kept => level,
+                    _ => context.level,
                 };
                 index += 1;
                 match segments[first_segment..].last_mut() {

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::paint::Color;
 use crate::shape::{Direction, Feature};
 use crate::unicode::bidi::{self, Paragraph};
-use crate::unicode::props::{self, Script};
+use crate::unicode::props::Script;
 
 use breaking::{Breaker, Broken, Piece};
 pub use faces::Faces;
@@ -140,13 +140,8 @@ struct Prepared {
     flags: Vec<u8>,
     /// Whether all its characters sit at its level.
     uniform: bool,
-    /// When not, each cluster's level in the order, its first character's
-    /// after L1 as for a line of the whole paragraph, and whether L1
-    /// resets it at the end of a line, all its characters being
-    /// whitespace, isolate formatters, characters X9 removes, or
-    /// separators.
+    /// When not, the level of each of its bytes ([`byte_levels`]).
     levels: Vec<u8>,
-    resets: Vec<bool>,
     /// Its clusters in logical order ([`breaking::order`]), and what
     /// breaking reads of them.
     order: Vec<(usize, usize)>,
@@ -225,10 +220,10 @@ impl ParagraphLayout {
             let uniform = bidi.levels.iter().all(|&level| level == bidi.level);
             let order = breaking::order(&shaped[first..], first);
             let reach = breaking::Reach::new(&shaped, &order, &flags, range.start);
-            let (levels, resets) = if uniform {
-                (Vec::new(), Vec::new())
+            let levels = if uniform {
+                Vec::new()
             } else {
-                cluster_levels(&text[range.clone()], range.start, &bidi, &shaped, &order)
+                byte_levels(&text[range.clone()], &bidi)
             };
             paragraphs.push(Prepared {
                 range,
@@ -236,7 +231,6 @@ impl ParagraphLayout {
                 flags,
                 uniform,
                 levels,
-                resets,
                 order,
                 reach,
             });
@@ -316,6 +310,9 @@ impl ParagraphLayout {
                 max_width,
             };
             let mut context = line::Context {
+                text,
+                levels: &prepared.levels,
+                start: range.start,
                 items: &self.items,
                 ellipsis: None,
                 spans,
@@ -326,24 +323,15 @@ impl ParagraphLayout {
                 justify,
             };
             let mut cut_from = None;
-            // The levels and resets of a line's clusters.
-            let levels = |clusters: &Range<usize>| match prepared.uniform {
-                true => (&[][..], &[][..]),
-                false => (
-                    &prepared.levels[clusters.clone()],
-                    &prepared.resets[clusters.clone()],
-                ),
-            };
             pieces.clear();
             for broken in breaker.lines(limit - lines.len(), &mut pieces) {
                 if lines.len() + 1 == limit && broken.range.end < text.len() {
                     cut_from = Some(broken.range.start);
                     break;
                 }
-                let (levels, resets) = levels(&broken.clusters);
                 let placed = &pieces[broken.pieces.clone()];
                 let output = (&mut segments, &mut runs);
-                let line = line::place(&context, broken, placed, levels, resets, top, output);
+                let line = line::place(&context, broken, placed, top, output);
                 top += line.height();
                 lines.push(line);
             }
@@ -364,30 +352,20 @@ impl ParagraphLayout {
             let mut shaped_ellipsis = shape_ellipsis(self.items.len(), &ellipsis, style);
             let room = max_width - shaped_ellipsis.clusters[0].advance;
             pieces.clear();
-            let (cut, visible, mut shown) = breaker.truncate(start, room, &mut pieces);
+            let (cut, mut shown) = breaker.truncate(start, room, &mut pieces);
             ellipsis.range = cut..text.len();
             shaped_ellipsis.clusters[0].range = cut..text.len();
             pieces.push(Piece::whole(shaped_ellipsis));
             shown.end += 1;
-            let (levels, resets) = levels(&visible);
             context.ellipsis = Some(&ellipsis);
             context.justify = None;
             let broken = Broken {
                 range: start..text.len(),
-                clusters: visible,
                 pieces: shown.clone(),
                 hard: true,
             };
             let output = (&mut segments, &mut runs);
-            let line = line::place(
-                &context,
-                broken,
-                &pieces[shown],
-                levels,
-                resets,
-                top,
-                output,
-            );
+            let line = line::place(&context, broken, &pieces[shown], top, output);
             top += line.height();
             lines.push(line);
             truncated = true;
@@ -396,11 +374,13 @@ impl ParagraphLayout {
         if !truncated && lines.len() < limit && text.chars().next_back().is_none_or(is_break) {
             let broken = Broken {
                 range: text.len()..text.len(),
-                clusters: 0..0,
                 pieces: 0..0,
                 hard: true,
             };
             let context = line::Context {
+                text,
+                levels: &[],
+                start: text.len(),
                 items: &self.items,
                 ellipsis: None,
                 spans,
@@ -411,7 +391,7 @@ impl ParagraphLayout {
                 justify: None,
             };
             let output = (&mut segments, &mut runs);
-            let line = line::place(&context, broken, &[], &[], &[], top, output);
+            let line = line::place(&context, broken, &[], top, output);
             top += line.height();
             lines.push(line);
         }
@@ -460,43 +440,17 @@ impl ParagraphLayout {
     }
 }
 
-/// The level of each of the clusters `order` takes from `shaped`, those of
-/// the bidi paragraph `bidi` of `text`, which starts at byte offset
-/// `start`: its first character's after L1 for the whole paragraph as one
-/// line, which a line's end changes only by resetting the white space and
-/// separators it ends with; and whether L1 resets the cluster at a line's
-/// end, all its characters being of the classes it resets there. O(n) for
-/// the paragraph's n bytes.
-fn cluster_levels(
-    text: &str,
-    start: usize,
-    bidi: &Paragraph,
-    shaped: &[Arc<Shaped>],
-    order: &[(usize, usize)],
-) -> (Vec<u8>, Vec<bool>) {
-    let characters = text.chars().count();
-    let l1 = bidi.line_levels(0..characters);
-    let mut chars = text.char_indices().enumerate().peekable();
-    let mut levels = Vec::with_capacity(order.len());
-    let mut resets = Vec::with_capacity(order.len());
-    for &(item, index) in order {
-        let range = &shaped[item].clusters[index].range;
-        let mut level = bidi.level;
-        let mut resets_all = true;
-        while let Some(&(at, (offset, c))) = chars.peek() {
-            if start + offset >= range.end {
-                break;
-            }
-            if start + offset == range.start {
-                level = l1[at];
-            }
-            resets_all &= bidi::resets_at_line_end(props::get(c).bidi_class);
-            chars.next();
-        }
-        levels.push(level);
-        resets.push(resets_all);
+/// The level of each byte of `text`, the bidi paragraph `bidi`: that of
+/// its character after L1 for the whole paragraph as one line, which a
+/// line's end changes only by resetting the characters it ends with that
+/// L1 resets there. O(n) for its n bytes.
+fn byte_levels(text: &str, bidi: &Paragraph) -> Vec<u8> {
+    let l1 = bidi.line_levels(0..text.chars().count());
+    let mut levels = vec![bidi.level; text.len()];
+    for ((offset, c), &level) in text.char_indices().zip(&l1) {
+        levels[offset..offset + c.len_utf8()].fill(level);
     }
-    (levels, resets)
+    levels
 }
 
 /// The items of the bidi paragraph `text[paragraph]`, whose characters
