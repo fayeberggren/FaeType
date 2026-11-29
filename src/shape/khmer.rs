@@ -31,7 +31,7 @@ mod cat {
     pub const ROBATIC: u8 = 7;
     /// The above-base signs and the killers, written among the vowels.
     pub const XGROUP: u8 = 8;
-    /// The post-base signs, written last.
+    /// The post-base signs and the signs written last.
     pub const YGROUP: u8 = 9;
     pub const V_PRE: u8 = 10;
     pub const V_BLW: u8 = 11;
@@ -48,14 +48,17 @@ const CONSONANT: u8 = 0;
 const BROKEN: u8 = 1;
 const NON_KHMER: u8 = 2;
 
-/// The Khmer category of `u`, by Microsoft's character classes and
-/// Unicode's Indic categories: consonants (RO apart), independent vowels,
+/// The Khmer category of `u`, by Microsoft's character classes as
+/// HarfBuzz refines them: consonants (RO apart), independent vowels,
 /// numbers and generic bases, COENG, the dependent vowels by where they
 /// are written (the split vowels U+17BE as above, U+17BF, U+17C0, U+17C4,
 /// and U+17C5 as post-base, after U+17C1 comes off), the register
 /// shifters with ROBAT, the above-base signs with the killers, and the
-/// post-base signs. U+17D9 takes marks as a base, as HarfBuzz's tests
-/// have it. O(1).
+/// post-base signs with BATHAMASAT and ATTHACAN, which HarfBuzz writes
+/// last though Microsoft lists them as above-base signs. U+17D9 takes
+/// marks as a base, as HarfBuzz's tests have it; the inherent vowels
+/// U+17B4 and U+17B5, which Unicode makes invisible, take part in no
+/// syllable. O(1).
 fn category(u: u32) -> u8 {
     use cat::*;
     match u {
@@ -67,8 +70,8 @@ fn category(u: u32) -> u8 {
         0x17BB..=0x17BD => V_BLW,
         0x17C1..=0x17C3 => V_PRE,
         0x17C9 | 0x17CA | 0x17CC => ROBATIC,
-        0x17C6 | 0x17CB | 0x17CD..=0x17D1 | 0x17D3 | 0x17DD => XGROUP,
-        0x17C7 | 0x17C8 => YGROUP,
+        0x17C6 | 0x17CB | 0x17CD..=0x17D1 => XGROUP,
+        0x17C7 | 0x17C8 | 0x17D3 | 0x17DD => YGROUP,
         0x17D2 => COENG,
         0x17D9 | 0x17E0..=0x17E9 | 0x17F0..=0x17F9 => PLACEHOLDER,
         0x200C => ZWNJ,
@@ -131,7 +134,7 @@ impl Cursor<'_> {
         }
     }
 
-    /// Any above-base signs, each after any joiners.
+    /// Any above-base signs, each after any joiners. O(signs).
     fn xgroup(&mut self) {
         while self.at < self.infos.len() {
             let sign = self.after_joiners[self.at];
@@ -151,7 +154,7 @@ impl Cursor<'_> {
     /// at most one vowel of each position in the order pre-base,
     /// below-base, above-base (after an optional joiner), post-base,
     /// with above-base signs among them, one more subscript, and the
-    /// post-base signs.
+    /// post-base signs. O(glyphs taken).
     fn tail(&mut self) {
         while self.cat(0) == cat::COENG && self.consonant(1) {
             self.at += 2;
@@ -181,14 +184,15 @@ impl Cursor<'_> {
 }
 
 /// The length and kind of the syllable at `cursor`: a base (a
-/// consonant, independent vowel, generic base, or dotted circle) with an
-/// optional ROBAT or register shifter and its tail; else a broken
-/// syllable, the same without a base, when it takes a glyph; else one
-/// glyph that is no Khmer syllable. The grammar is HarfBuzz's Khmer
-/// machine, which also lets a register shifter follow a generic base or
-/// start a broken syllable. Each choice is decided by the glyph after
-/// the next, or the first after a run of joiners, so the longest match
-/// is found in one pass. O(syllable).
+/// consonant or independent vowel with an optional ROBAT or register
+/// shifter after an optional joiner, a generic base, or a dotted
+/// circle), one more ROBAT or register shifter, and the tail; else a
+/// broken syllable, the same without a base, when it takes a glyph; else
+/// one glyph that is no Khmer syllable. The grammar extends Microsoft's
+/// syllable order to what Uniscribe accepts, as HarfBuzz's Khmer machine
+/// does. Each choice is decided by the glyph after the next, or the
+/// first after a run of joiners, so the longest match is found in one
+/// pass. O(syllable).
 fn scan(mut cursor: Cursor) -> (usize, u8) {
     let start = cursor.at;
     let base = matches!(
@@ -196,9 +200,15 @@ fn scan(mut cursor: Cursor) -> (usize, u8) {
         cat::C | cat::RA | cat::V | cat::PLACEHOLDER | cat::DOTTED_CIRCLE
     );
     if base {
+        let consonant = cursor.consonant(0);
+        cursor.at += 1;
+        if consonant {
+            cursor.robatic();
+        }
+    }
+    if cursor.cat(0) == cat::ROBATIC {
         cursor.at += 1;
     }
-    cursor.robatic();
     cursor.tail();
     match (base, cursor.at - start) {
         (true, length) => (length, CONSONANT),
@@ -390,6 +400,32 @@ mod tests {
         let word = [0x1780, 0x200D, 0x200C, 0x200D, 0x17C6];
         assert_eq!(found(&word), [(word.to_vec(), CONSONANT)]);
         assert_eq!(found(&[0x1780, 0x200D, 0x200D, 0x61]).len(), 4);
+        // A consonant takes a register shifter or ROBAT, after a joiner
+        // or not, and one more without a joiner; a generic base takes
+        // only the one without.
+        for word in [
+            &[0x1780, 0x17C9, 0x17CA][..],
+            &[0x1780, 0x17CC, 0x17C9],
+            &[0x1780, 0x200C, 0x17C9, 0x17CA],
+            &[0x2D, 0x17C9, 0x17B6],
+        ] {
+            assert_eq!(found(word), [(word.to_vec(), CONSONANT)]);
+        }
+        assert_eq!(
+            found(&[0x17D9, 0x200C, 0x17C9]),
+            [
+                (vec![0x17D9], CONSONANT),
+                (vec![0x200C], NON_KHMER),
+                (vec![0x17C9], BROKEN),
+            ]
+        );
+        // BATHAMASAT and ATTHACAN come last.
+        let word = [0x1780, 0x17C7, 0x17D3];
+        assert_eq!(found(&word), [(word.to_vec(), CONSONANT)]);
+        assert_eq!(
+            found(&[0x1780, 0x17DD, 0x17B6]),
+            [(vec![0x1780, 0x17DD], CONSONANT), (vec![0x17B6], BROKEN)]
+        );
         // A joiner alone, and Latin, are no Khmer syllable.
         assert_eq!(
             found(&[0x200D, 0x61]),
