@@ -927,7 +927,7 @@ fn colr_is_preferred_to_svg_and_svg_to_colour_bitmaps() {
 }
 
 #[test]
-fn svg_glyphs_over_a_limit_draw_their_outline() {
+fn svg_glyphs_over_a_limit_are_abandoned() {
     let wide = br#"<svg xmlns="http://www.w3.org/2000/svg">
         <rect id="glyph1" x="0" y="-1000" width="1000000" height="1000"/></svg>"#;
     let instance = face(&[(b"SVG ", svg_table(&[(1, 1, wide)]))]);

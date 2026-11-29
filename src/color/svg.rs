@@ -6,7 +6,8 @@
 //! it, and kept with the face: gunzipped when it starts with gzip's magic
 //! bytes, within the SVG input limit, and parsed as an SVG-in-OpenType
 //! document, which reads `var(--colorN)` as CPAL entry N and ignores
-//! `switch` and `a`. A document that fails to decode or parse is ignored,
+//! `switch` and `a`. A document that fails to decode or parse, or would
+//! take the face's documents past [`MAX_KEPT`] decoded bytes, is ignored,
 //! and its glyphs fall to the next format.
 //!
 //! The glyph draws as a `use` of its element in the root's coordinate
@@ -17,6 +18,7 @@
 //! starts as the text's colour, and the palette is the style's CPAL
 //! palette, palette 0 for one past the face's palettes.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::{ColorPicture, Error, Rendered, Style};
@@ -31,12 +33,19 @@ use crate::tables::svg::{Document, Svg};
 const SVG: Tag = Tag::new(b"SVG ");
 const CPAL: Tag = Tag::new(b"CPAL");
 
+/// The decoded document bytes one face keeps parsed: 128 MiB, a template
+/// choice, eight times the largest document; a document past it is not
+/// parsed, and its glyphs fall to the next format.
+pub const MAX_KEPT: u64 = 128 << 20;
+
 /// A face's SVG documents, each parsed on first use.
 #[derive(Debug, Default)]
 pub struct Documents {
     /// Each distinct document's offset in the document list, sorted, and
     /// its parse.
     slots: Vec<(u32, OnceLock<Option<Arc<SvgDocument>>>)>,
+    /// The decoded bytes of the documents parsed so far.
+    kept: AtomicU64,
 }
 
 impl Documents {
@@ -52,7 +61,10 @@ impl Documents {
                     .collect()
             })
             .unwrap_or_default();
-        Documents { slots }
+        Documents {
+            slots,
+            kept: AtomicU64::new(0),
+        }
     }
 
     /// The parse of `document`, made on the first call. O(log d) after
@@ -64,15 +76,16 @@ impl Documents {
             .ok()?;
         self.slots[index]
             .1
-            .get_or_init(|| parse(document.data).map(Arc::new))
+            .get_or_init(|| parse(document.data, &self.kept).map(Arc::new))
             .clone()
     }
 }
 
-/// A document's bytes gunzipped when gzip-compressed, then parsed; `None`
-/// when either fails or passes a limit. O(n) for n decoded bytes, plus
-/// the parse.
-fn parse(data: &[u8]) -> Option<SvgDocument> {
+/// A document's bytes gunzipped when gzip-compressed, then parsed, its
+/// decoded bytes added to `kept`; `None` when either fails or passes a
+/// limit, [`MAX_KEPT`] among them. O(n) for n decoded bytes, plus the
+/// parse.
+fn parse(data: &[u8], kept: &AtomicU64) -> Option<SvgDocument> {
     let limits = Limits::DEFAULT;
     let decoded;
     let bytes = if data.starts_with(&[0x1f, 0x8b, 0x08]) {
@@ -81,7 +94,17 @@ fn parse(data: &[u8]) -> Option<SvgDocument> {
     } else {
         data
     };
-    SvgDocument::parse_as(bytes, &limits, true).ok()
+    let size = bytes.len() as u64;
+    let before = kept.fetch_add(size, Ordering::Relaxed);
+    if before + size > MAX_KEPT {
+        kept.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let parsed = SvgDocument::parse_as(bytes, &limits, true).ok();
+    if parsed.is_none() {
+        kept.fetch_sub(size, Ordering::Relaxed);
+    }
+    parsed
 }
 
 /// One gzip member, at most `limit` bytes of output. O(n).
@@ -109,8 +132,8 @@ fn gunzip(data: &[u8], limit: usize) -> Option<Vec<u8>> {
 /// Draws the SVG presentation of `glyph` of `instance` in `style`:
 /// [`Rendered::Absent`] when the face has no `SVG ` table, no record holds
 /// the glyph, its document does not parse, or it has no element
-/// `glyph<N>`. O(as for [`SvgDocument::render`]) after the document's
-/// first parse.
+/// `glyph<N>`. O(r + as for [`SvgDocument::render`]) for the table's r
+/// records, which it checks again, after the document's first parse.
 pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rendered, Error> {
     let face = instance.face();
     let font = face.font();
