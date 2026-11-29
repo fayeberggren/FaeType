@@ -268,11 +268,11 @@ fn accumulates_the_cpu_s_cells(batch: &RasterBatch, sequence: &Sequence, scratch
     }
 }
 
-/// Checks every job of `batch` from the kernels against the CPU
-/// executor's coverage, bit for bit, in `seeds` random orders; returns
-/// the instructions the kernels ran. O(i + c + p) for i instructions run,
-/// c cells crossed, and p raster pixels.
-fn matches_the_cpu(batch: &RasterBatch, seeds: &[u64]) -> u64 {
+/// Checks every job of `batch` from the kernels, their invocations in an
+/// order `seed` draws, against the CPU executor's coverage, bit for bit;
+/// returns the instructions the kernels ran. O(i + c + p) for i
+/// instructions run, c cells crossed, and p raster pixels.
+fn matches_the_cpu(batch: &RasterBatch, seed: u64) -> u64 {
     let mut cpu = CpuRasterizer::default();
     let expected: Vec<Vec<u8>> = (0..batch.jobs.len())
         .map(|index| {
@@ -282,28 +282,24 @@ fn matches_the_cpu(batch: &RasterBatch, seeds: &[u64]) -> u64 {
             out
         })
         .collect();
-    let mut ran = 0;
-    for &seed in seeds {
-        let (got, instructions) = on_the_gpu(batch, &mut Random(seed));
-        ran += instructions;
-        for (index, (got, expected)) in got.iter().zip(&expected).enumerate() {
-            if got != expected {
-                let job = &batch.jobs[index];
-                let pixel = got.iter().zip(expected).position(|(a, b)| a != b).unwrap();
-                panic!(
-                    "job {index}, {} × {} {:?}, supersampled {}, from winding {}: pixel ({}, {}) \
-                     is {} from the kernels, {} from the CPU",
-                    job.width,
-                    job.height,
-                    job.rule,
-                    job.supersample,
-                    job.winding,
-                    pixel % job.width as usize,
-                    pixel / job.width as usize,
-                    got[pixel],
-                    expected[pixel]
-                );
-            }
+    let (got, ran) = on_the_gpu(batch, &mut Random(seed));
+    for (index, (got, expected)) in got.iter().zip(&expected).enumerate() {
+        if got != expected {
+            let job = &batch.jobs[index];
+            let pixel = got.iter().zip(expected).position(|(a, b)| a != b).unwrap();
+            panic!(
+                "job {index}, {} × {} {:?}, supersampled {}, from winding {}: pixel ({}, {}) \
+                 is {} from the kernels, {} from the CPU",
+                job.width,
+                job.height,
+                job.rule,
+                job.supersample,
+                job.winding,
+                pixel % job.width as usize,
+                pixel / job.width as usize,
+                got[pixel],
+                expected[pixel]
+            );
         }
     }
     ran
@@ -378,7 +374,7 @@ fn matches_the_cpu_on_the_raster_tests_shapes() {
         },
     ];
     batch.push(256, 256, FillRule::NonZero, true, 0, &extremes, [0, 0]);
-    let ran = matches_the_cpu(&batch, &[1, 2, 3]);
+    let ran = matches_the_cpu(&batch, 1);
     eprintln!("gpu shapes: {} jobs, {ran} instructions", batch.jobs.len());
 }
 
@@ -416,7 +412,7 @@ fn matches_the_cpu_on_strips_from_their_gap_windings() {
                 }
             }
             jobs += batch.jobs.len();
-            matches_the_cpu(&batch, &[5]);
+            matches_the_cpu(&batch, 5);
         }
     }
     eprintln!("gpu strips: {jobs} jobs");
@@ -465,7 +461,7 @@ fn matches_the_cpu_on_random_overlapping_contours() {
             batch.push(width, height, rule, supersample, winding, &lines, [0, 0]);
         }
         jobs += batch.jobs.len();
-        ran += matches_the_cpu(&batch, &[round + 11]);
+        ran += matches_the_cpu(&batch, round + 11);
     }
     eprintln!("gpu random contours: {jobs} jobs, {ran} instructions");
 }
@@ -486,7 +482,7 @@ fn matches_the_cpu_across_sequences() {
     let lines = star(6.0, 3.5, 5.0, 1);
     batch.push(13, 7, FillRule::EvenOdd, false, 0, &lines, [0, 0]);
     assert_eq!(batch.sequences.len(), 2);
-    let ran = matches_the_cpu(&batch, &[9]);
+    let ran = matches_the_cpu(&batch, 9);
     eprintln!("gpu sequences: {ran} instructions");
 }
 
@@ -505,7 +501,7 @@ fn matches_the_cpu_on_glyphs(face: Arc<Face>, sizes: &[f32], every: u16) -> (usi
     let mut check = |batch: &mut RasterBatch| {
         jobs += batch.jobs.len();
         supersampled += batch.jobs.iter().filter(|job| job.supersample).count();
-        matches_the_cpu(batch, &[u64::from(face.glyph_count) + jobs as u64]);
+        matches_the_cpu(batch, u64::from(face.glyph_count) + jobs as u64);
         batch.clear();
     };
     for (index, &size) in sizes.iter().enumerate() {

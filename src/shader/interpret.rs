@@ -6,15 +6,19 @@
 //! opcode shows as a wrong result or an error.
 //!
 //! A dispatch's invocations run interleaved, a few instructions at a time
-//! in a seeded random order, its workgroups shuffled. Execution fails on
-//! what a device leaves undefined or racy: an access outside a buffer or
-//! to a read-only one, a division by zero or one that overflows, an
-//! inexact `OpSDiv` with a negative operand (SPIR-V states no rounding for
-//! it), an `OpSRem` with one (poison in Vulkan without `maintenance8`), a
-//! shift by 32 or more (poison), a read
-//! of an unwritten variable, and a buffer word that one invocation writes
-//! without an atomic and another reads or writes in the same dispatch, or
-//! that one reads plainly while another adds to it atomically.
+//! in a seeded random order, its workgroups shuffled, as a device may run
+//! them. The race check, not the order, makes a result hold for every
+//! order: it fails unless each word that a dispatch's invocations share is
+//! only added to atomically, and integer addition commutes.
+//!
+//! Execution fails on what a device leaves undefined or racy: an access
+//! outside a buffer or to a read-only one, a division by zero or one that
+//! overflows, an inexact `OpSDiv` with a negative operand (SPIR-V states no
+//! rounding for it), an `OpSRem` with one (poison in Vulkan without
+//! `maintenance8`), a shift by 32 or more (poison), a read of an unwritten
+//! variable, and a buffer word that one invocation writes without an
+//! atomic and another reads or writes in the same dispatch, or that one
+//! reads plainly while another adds to it atomically.
 
 use std::collections::HashMap;
 
