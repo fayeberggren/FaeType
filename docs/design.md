@@ -195,7 +195,9 @@ face instance and size.
 
 ## Shaping
 
-1. **Normalise.** Decompose, reorder marks by canonical combining class, and
+1. **Normalise.** Decompose, reorder marks by canonical combining class (the
+   Hebrew shaper then moving a meteg or below mark between a patah or qamats
+   and the sheva or hiriq after it), and
    recompose only where the font lacks the decomposed glyphs or has the
    composed one; the Indic, Khmer, and Myanmar shapers and the Universal Shaping
    Engine decompose wherever the font has the parts, even when it has the
@@ -235,7 +237,7 @@ face instance and size.
    |---|---|
    | Default | Latin, Greek, Cyrillic, Armenian, Georgian, CJK, and every script without complex shaping |
    | Arabic | Arabic and Syriac: joining states from `ArabicShaping.txt`, `isol`/`init`/`medi`/`fina`, mark reordering (MCM), stretching for the Syriac Abbreviation Mark; `stch` stretching starts an exact fit at the enclosed text's start; the Alaph takes `fin2`/`fin3` by Unicode's rules S2/S3, after any non-joining character |
-   | Hebrew | Composition fallbacks for presentation forms when the font has no `mark` feature; `GPOS` only when it chose the `hebr` script, else `kern` and the fallbacks |
+   | Hebrew | Composition fallbacks for presentation forms when the font has no `mark` feature; after the mark sort, a meteg or below mark (classes 22 and 220) right after a sheva or hiriq (10, 14) that follows a patah or qamats (17, 18) moves before the sheva or hiriq, keeping its class, as HarfBuzz does (the SBL Hebrew manual has newer engines perform "corrective mark ordering during rendering"); `GPOS` only when it chose the `hebr` script, else `kern` and the fallbacks |
    | Indic | Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam: dotted circles in vowel sequences that spoof letters (`IndicShapingInvalidCluster.txt`); syllable state machine with dotted circles in broken clusters; base consonant search; reph (Ra + halant, Ra + halant + ZWJ in Telugu, Malayalam's dot reph) and pre-base-reordering forms; pre-base matra reordering; halant forms; the basic features `nukt`…`cjct` one stage each and the presentation features `init`…`haln` together, within syllables, for `dev2`-style and legacy `deva`-style tags; no `liga` unless asked for |
    | Khmer | Split vowels decomposed; syllables by HarfBuzz's grammar, broken ones with a dotted circle; pre-base vowels and a COENG + RO among the first two subscripts moved to the syllable start; `pref`/`blwf`/`abvf`/`pstf`/`cfar` on the glyphs reordering gives them, in one stage with `locl` and `ccmp` within syllables, then `pres`/`abvs`/`blws`/`psts`; no `liga` unless asked; marks not zeroed |
    | Myanmar | Syllables by HarfBuzz's grammar with kinzi, broken ones with a dotted circle; kinzi after the base, medial RA before it, pre-base vowels to the start (last typed first), anusvara before below-base vowels; `rphf`/`pref`/`blwf`/`pstf` each alone within syllables, then `pres`/`abvs`/`blws`/`psts`; marks zeroed by `GDEF` before `GPOS` |

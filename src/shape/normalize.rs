@@ -2,7 +2,9 @@
 //! HarfBuzz's `hb-ot-shape-normalize.cc` does it: decompose each
 //! character to the shortest form the font covers, reorder marks by
 //! modified combining class (and, for the Arabic shaper, modifier
-//! combining marks to the front), and recompose a mark with its starter where
+//! combining marks to the front; for the Hebrew shaper, a meteg or below
+//! mark between a patah or qamats and the sheva or hiriq after it), and
+//! recompose a mark with its starter where
 //! the font has the composite (for the Hebrew shaper without `mark`
 //! positioning, also into presentation forms); then map each character to its glyph, a
 //! variation sequence through `cmap` format 14. Spaces the font lacks take
@@ -270,8 +272,10 @@ pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
             }
             if end - i <= MAX_COMBINING_MARKS {
                 buffer.sort(i, end, GlyphInfo::combining_class);
-                if plan.shaper == Shaper::Arabic {
-                    arabic::reorder_marks(buffer, i, end);
+                match plan.shaper {
+                    Shaper::Arabic => arabic::reorder_marks(buffer, i, end),
+                    Shaper::Hebrew => hebrew::reorder_marks(buffer, i, end),
+                    _ => {}
                 }
             }
             i = end;

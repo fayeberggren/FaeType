@@ -19,9 +19,10 @@ use super::{Direction, Feature, Run, shape};
 /// shin, shin dot, and shin with shin dot (U+FB2A) to 40–42,
 /// Devanagari KA, SSA, RA, the virama, I, II, and the dotted circle to
 /// 43–49, Thai KO KAI, MAI EK, NIKHAHIT, and SARA AA to 55–58, Khmer KA,
-/// E, COENG, and RO to 59–62, Myanmar KA, E, and I to 65–67, and Telugu
-/// KA, RA, and the virama to 68–70; glyphs 34–39, 50–54, 63–64, and 71
-/// are unmapped, for substitutions.
+/// E, COENG, and RO to 59–62, Myanmar KA, E, and I to 65–67, Telugu KA,
+/// RA, and the virama to 68–70, and the Hebrew sheva, patah, and meteg to
+/// 72–74; glyphs 34–39, 50–54, 63–64, and 71 are unmapped, for
+/// substitutions.
 const MAP: &[(u32, u16)] = &[
     (0x20, 27),
     (0x301, 28),
@@ -54,8 +55,11 @@ const MAP: &[(u32, u16)] = &[
     (0xC15, 68),
     (0xC30, 69),
     (0xC4D, 70),
+    (0x5B0, 72),
+    (0x5B7, 73),
+    (0x5BD, 74),
 ];
-const GLYPHS: u16 = 72;
+const GLYPHS: u16 = 75;
 
 /// The advance of `glyph`: 100 + 10 × its ID, so tests can tell glyphs
 /// apart by advance.
@@ -781,6 +785,20 @@ fn hebrew_positions_by_gpos_only_with_the_hebr_script() {
     assert_eq!(shaped[0].2, i32::from(advance(40)) + 7);
     let shaped = run_in(&face, "\u{5E9}", Script::Hebrew, "", &[]);
     assert_eq!(shaped[0].2, i32::from(advance(40)));
+}
+
+#[test]
+fn hebrew_moves_a_meteg_between_patah_and_sheva() {
+    // Shin, sheva, patah, meteg sort to patah, sheva, meteg; the Hebrew
+    // shaper then moves the meteg before the sheva, as HarfBuzz's does,
+    // and the default shaper leaves them sorted. The Hebrew run comes in
+    // visual order, right to left.
+    let face = face(&[]);
+    let text = "\u{5E9}\u{5B0}\u{5B7}\u{5BD}";
+    let hebrew = run_in(&face, text, Script::Hebrew, "", &[]);
+    assert_eq!(glyphs(&hebrew), [72, 74, 73, 40]);
+    let latin = run_in(&face, text, Script::Latin, "", &[]);
+    assert_eq!(glyphs(&latin), [40, 73, 72, 74]);
 }
 
 #[test]
