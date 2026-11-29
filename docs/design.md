@@ -426,8 +426,9 @@ accents from `dtls`, both through the ordinary shaping path.
    odd; apply alignment and justification at opportunities chosen per
    cluster at shaping (CSS Text 3 word separators, and boundaries next to
    block-script or wide characters), and record line metrics. A line
-   holds its segments and glyph runs, each a range of a shaping placed by
-   its left edge; a cluster's or glyph's position comes from the
+   holds ranges of the layout's segments and glyph runs, each a range of
+   a shaping placed by its left edge, so breaking allocates nothing per
+   line; a cluster's or glyph's position comes from the
    shaping's sums of advances and the opportunities before it when read,
    so placing a line costs per segment and run, O(pieces + segments ×
    levels + runs × log clusters).
@@ -867,7 +868,7 @@ change that regenerates the tables and runs every conformance file.
 | `Face`, `FaceInstance` | A parsed face; a face at variation coordinates: metrics, coverage, outlines, rasters, grid-fitting analysis |
 | `Style`, `StyleSpan` | Faces (`Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list, weight, width, slope, and variations), size, features, language, colour, decoration (underline, overline, line-through) |
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
-| `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, glyph runs whose `glyphs()` places each glyph as it is read, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
+| `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, each line's glyph runs (`runs(line)`), whose `glyphs()` places each glyph as it is read, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
 | `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
 | `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; the caller batches the misses it reports |
 | `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor |

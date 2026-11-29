@@ -60,7 +60,7 @@ fn limited(
 /// The left edge of each glyph of each line, in advances. O(glyphs).
 fn lefts(layout: &ParagraphLayout) -> Vec<Vec<f32>> {
     let lefts = |line: &Line| {
-        let glyphs = line.runs.iter().flat_map(|run| run.glyphs());
+        let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
         glyphs.map(|glyph| glyph.x / ADVANCE).collect()
     };
     layout.lines().iter().map(lefts).collect()
@@ -75,7 +75,7 @@ fn visual(layout: &ParagraphLayout, text: &str) -> Vec<String> {
         .lines()
         .iter()
         .map(|line| {
-            let glyphs = line.runs.iter().flat_map(|run| run.glyphs());
+            let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
             glyphs.map(|glyph| cluster(glyph.cluster)).collect()
         })
         .collect()
@@ -187,7 +187,7 @@ fn glyphs_sit_on_their_lines_baselines() {
     assert_eq!(first.baseline, first.ascent);
     assert_eq!(second.top, first.height());
     assert_eq!(layout.height(), first.height() + second.height());
-    let glyphs: Vec<(f32, f32, usize)> = first.runs[0]
+    let glyphs: Vec<(f32, f32, usize)> = layout.runs(first)[0]
         .glyphs()
         .map(|g| (g.x, g.y, g.cluster))
         .collect();
@@ -195,7 +195,8 @@ fn glyphs_sit_on_their_lines_baselines() {
     let a = ADVANCE;
     assert_eq!(glyphs, [(0.0, b, 0), (a, b, 1), (2.0 * a, b, 2)]);
     assert_eq!(first.width, 3.0 * a);
-    assert_eq!(second.runs[0].glyphs().next().unwrap().y, second.baseline);
+    let second_glyph = layout.runs(second)[0].glyphs().next().unwrap();
+    assert_eq!(second_glyph.y, second.baseline);
 }
 
 #[test]
@@ -218,7 +219,7 @@ fn clusters_fall_back_through_the_chain() {
         style: style(&[&mono, &neue], 20.0),
     }];
     let layout = ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start);
-    let runs = &layout.lines()[0].runs;
+    let runs = layout.runs(&layout.lines()[0]);
     let faces: Vec<(bool, Vec<usize>)> = runs
         .iter()
         .map(|run| (run.face == neue, run.glyphs().map(|g| g.cluster).collect()))
@@ -254,10 +255,11 @@ fn spans_of_two_sizes_share_a_line_and_baseline() {
     assert_eq!(texts(&layout, text), ["abcd ", "ef"]);
     let first = &layout.lines()[0];
     assert_eq!(first.ascent, 2.0 * 1630.0 * MONO / 2048.0);
-    let sizes: Vec<(f32, usize)> = first.runs.iter().map(|r| (r.size, r.span)).collect();
+    let runs = layout.runs(first);
+    let sizes: Vec<(f32, usize)> = runs.iter().map(|r| (r.size, r.span)).collect();
     assert_eq!(sizes, [(MONO, 1), (2.0 * MONO, 2)]);
     assert_eq!(lefts(&layout)[0], [0.0, 1.0, 2.0, 4.0, 6.0]);
-    let mut glyphs = first.runs.iter().flat_map(|run| run.glyphs());
+    let mut glyphs = runs.iter().flat_map(|run| run.glyphs());
     assert!(glyphs.all(|g| g.y == first.baseline));
 }
 
@@ -278,11 +280,11 @@ fn unsafe_breaks_reshape_both_pieces() {
     // alone, so a break after it is unsafe and reshapes both pieces.
     let text = "x aa-Taa";
     let whole = neue(text, f32::INFINITY);
-    let glyphs: Vec<Glyph> = whole.lines()[0].runs[0].glyphs().collect();
+    let glyphs: Vec<Glyph> = whole.runs(&whole.lines()[0])[0].glyphs().collect();
     assert_eq!(glyphs[4].advance, 342.0);
     let before: f32 = glyphs[..4].iter().map(|g| g.advance).sum();
     let advances = |layout: &ParagraphLayout| -> Vec<Vec<f32>> {
-        let advances = |line: &Line| line.runs[0].glyphs().map(|g| g.advance).collect();
+        let advances = |line: &Line| layout.runs(line)[0].glyphs().map(|g| g.advance).collect();
         layout.lines().iter().map(advances).collect()
     };
     // "x aa-" fits kerned but not reshaped, so the line takes the break
@@ -326,11 +328,7 @@ fn rebreaking_equals_a_new_layout() {
             ] {
                 layout.rebreak(width, max_lines, align);
                 let fresh = ParagraphLayout::new(text, &spans, width, None, max_lines, align);
-                assert_eq!(layout.lines(), fresh.lines(), "{text:?} at {width}");
-                assert_eq!(
-                    (layout.width(), layout.height(), layout.truncated()),
-                    (fresh.width(), fresh.height(), fresh.truncated())
-                );
+                assert!(layout == fresh, "{text:?} at {width}");
             }
         }
     }
@@ -353,7 +351,8 @@ fn colour_and_decoration_split_only_glyph_runs() {
     };
     let whole = layout(&[span(0..6, black, false)]);
     let glyphs = |layout: &ParagraphLayout| -> Vec<(u16, f32, usize)> {
-        let glyphs = layout.lines()[0].runs.iter().flat_map(|run| run.glyphs());
+        let runs = layout.runs(&layout.lines()[0]);
+        let glyphs = runs.iter().flat_map(|run| run.glyphs());
         glyphs.map(|g| (g.id, g.advance, g.cluster)).collect()
     };
     assert_eq!(glyphs(&whole)[2].1, 342.0);
@@ -365,8 +364,8 @@ fn colour_and_decoration_split_only_glyph_runs() {
         span(4..6, red, true),
     ]);
     assert_eq!(glyphs(&split), glyphs(&whole));
-    let runs: Vec<(usize, usize)> = split.lines()[0]
-        .runs
+    let runs: Vec<(usize, usize)> = split
+        .runs(&split.lines()[0])
         .iter()
         .map(|run| (run.span, run.len()))
         .collect();
@@ -387,11 +386,11 @@ fn colour_and_decoration_split_only_glyph_runs() {
     ] {
         truncated.rebreak(width, lines, Align::Start);
         let fresh = ParagraphLayout::new(text, &spans, width, None, lines, Align::Start);
-        assert_eq!(truncated.lines(), fresh.lines());
+        assert!(truncated == fresh);
     }
     truncated.rebreak(2200.0, NonZeroUsize::new(1), Align::Start);
     assert!(truncated.truncated());
-    let runs = &truncated.lines()[0].runs;
+    let runs = truncated.runs(&truncated.lines()[0]);
     let painted: Vec<usize> = runs.iter().map(|run| run.span).collect();
     assert_eq!(painted, [0, 1, 0]);
 }
@@ -404,8 +403,8 @@ fn lines_reorder_by_bidi_level() {
         let layout = directed(text, chars, direction);
         assert_eq!(visual(&layout, text), expected, "{text:?}");
         for line in layout.lines() {
-            let xs: Vec<f32> = line
-                .runs
+            let xs: Vec<f32> = layout
+                .runs(line)
                 .iter()
                 .flat_map(|r| r.glyphs())
                 .map(|g| g.x)
@@ -453,11 +452,12 @@ fn right_to_left_runs_mirror_their_brackets() {
     let [mono, ..] = faces();
     let text = "\u{5d0}(\u{5d1})";
     let layout = directed(text, f32::INFINITY, None);
-    let glyphs: Vec<u16> = layout.lines()[0].runs[0].glyphs().map(|g| g.id).collect();
+    let run = &layout.runs(&layout.lines()[0])[0];
+    let glyphs: Vec<u16> = run.glyphs().map(|g| g.id).collect();
     let paren = |c| mono.glyph(c).expect("Comic Mono has parentheses");
     // Visually ")", ב, "(", א, each parenthesis drawn as its mirror.
     assert_eq!(glyphs, [paren('('), 0, paren(')'), 0]);
-    assert_eq!(layout.lines()[0].runs[0].level, 1);
+    assert_eq!(run.level, 1);
 }
 
 #[test]
@@ -600,14 +600,14 @@ fn every_cluster_appears_once() {
     for (text, layout) in hit_cases() {
         let mut ranges: Vec<Range<usize>> = Vec::new();
         for line in layout.lines() {
-            let starts: Vec<usize> = line.clusters().map(|c| c.range().start).collect();
-            for glyph in line.runs.iter().flat_map(|run| run.glyphs()) {
+            let starts: Vec<usize> = layout.clusters(line).map(|c| c.range().start).collect();
+            for glyph in layout.runs(line).iter().flat_map(|run| run.glyphs()) {
                 assert!(starts.contains(&glyph.cluster), "{text:?}");
             }
-            ranges.extend(line.clusters().map(|c| c.range()));
+            ranges.extend(layout.clusters(line).map(|c| c.range()));
             // Clusters tile the line from left to right.
             let mut x = line.x;
-            for cluster in line.clusters() {
+            for cluster in layout.clusters(line) {
                 assert!((cluster.placed.x - x).abs() < 1e-3, "{text:?}");
                 x += cluster.placed.width;
             }
@@ -740,7 +740,7 @@ fn a_line_limit_ends_the_last_line_with_an_ellipsis() {
     // Each line's glyphs as (cluster, glyph), and the lines' ranges.
     let glyphs = |layout: &ParagraphLayout| -> Vec<Vec<(usize, u16)>> {
         let line = |line: &Line| {
-            let glyphs = line.runs.iter().flat_map(|run| run.glyphs());
+            let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
             glyphs.map(|g| (g.cluster, g.id)).collect()
         };
         layout.lines().iter().map(line).collect()
@@ -803,7 +803,10 @@ fn a_line_limit_ends_the_last_line_with_an_ellipsis() {
     }];
     let one = NonZeroUsize::new(1);
     let layout = ParagraphLayout::new(text, &spans, 5.0 * ADVANCE, ltr, one, Align::Start);
-    let last = layout.lines()[0].runs.last().expect("an ellipsis run");
+    let last = layout
+        .runs(&layout.lines()[0])
+        .last()
+        .expect("an ellipsis run");
     assert!(last.face == neue && neue.glyph('\u{2026}').is_some());
     assert_eq!(
         last.glyphs().next().unwrap().id,

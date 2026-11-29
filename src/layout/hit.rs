@@ -12,7 +12,7 @@ use crate::tables::layout::Gdef;
 
 use super::ParagraphLayout;
 use super::breaking::GRAPHEME;
-use super::line::{Line, VisualCluster};
+use super::line::{Line, Segment, VisualCluster};
 use super::shaped::{Kind, pixels};
 
 /// Which line a cursor at a soft line break belongs to: the line after
@@ -179,7 +179,7 @@ impl ParagraphLayout {
         let line = &lines[index];
         // The first cluster that ends past `x`, else the last.
         let mut found = None;
-        for cluster in line.clusters() {
+        for cluster in self.clusters(line) {
             let past = cluster.placed.x + cluster.placed.width > x;
             found = Some(cluster);
             if past {
@@ -246,10 +246,13 @@ impl ParagraphLayout {
             rtl,
         };
         let mut offset = offset;
-        if let Some(cluster) = line.clusters().find(|c| {
-            let range = c.range();
-            range.start < offset && offset < range.end
-        }) {
+        if let Some(cluster) = line
+            .clusters(&self.segments[line.segments.clone()])
+            .find(|c| {
+                let range = c.range();
+                range.start < offset && offset < range.end
+            })
+        {
             match stops(self, line, &cluster)
                 .iter()
                 .rev()
@@ -264,7 +267,7 @@ impl ParagraphLayout {
                 None => offset = cluster.range().start,
             }
         }
-        let (before, after) = neighbours(line, offset);
+        let (before, after) = neighbours(line, &self.segments[line.segments.clone()], offset);
         let rtl = line.level % 2 == 1;
         let before = rect(before.0, before.1);
         let after = rect(after.0, after.1);
@@ -280,22 +283,23 @@ impl ParagraphLayout {
     }
 }
 
-/// The positions a cursor at `offset`, a cluster boundary of `line`,
+/// The positions a cursor at `offset`, a cluster boundary of `line`, whose
+/// segments are `segments`,
 /// stands for, with their directions: after the cluster before it, or
 /// at the line's start, and before the cluster after it, or at the line's
 /// end; the line's start and end take the paragraph's direction. O(clusters
 /// in the line).
-fn neighbours(line: &Line, offset: usize) -> ((f32, bool), (f32, bool)) {
+fn neighbours(line: &Line, segments: &[Segment], offset: usize) -> ((f32, bool), (f32, bool)) {
     let rtl = line.level % 2 == 1;
     let (left, right) = (line.x, line.x + line.width);
     let before = line
-        .clusters()
+        .clusters(segments)
         .find(|c| c.range().end == offset && c.range().start < offset)
         .map_or((if rtl { right } else { left }, rtl), |c| {
             (trailing(&c), c.rtl())
         });
     let after = line
-        .clusters()
+        .clusters(segments)
         .find(|c| c.range().start == offset && offset < c.range().end)
         .map_or((if rtl { left } else { right }, rtl), |c| {
             (leading(&c), c.rtl())

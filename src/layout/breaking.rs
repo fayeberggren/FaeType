@@ -138,8 +138,9 @@ pub(super) struct Broken {
     pub range: Range<usize>,
     /// Its clusters in the paragraph's order, without an ellipsis.
     pub clusters: Range<usize>,
-    /// The pieces of its items, in logical order.
-    pub pieces: Vec<Piece>,
+    /// The pieces of its items, in logical order, in the pieces of the
+    /// breaking.
+    pub pieces: Range<usize>,
     /// A mandatory break or the paragraph's end ends it.
     pub hard: bool,
 }
@@ -219,7 +220,7 @@ impl<'a> Breaker<'a> {
     /// at most one piece at each end of each candidate break of a line
     /// tried, O(b × p × applied lookups) for a line with b candidates and
     /// pieces p characters long, and the emergency ends' walks.
-    pub fn lines(&self, limit: usize) -> Vec<Broken> {
+    pub fn lines(&self, limit: usize, out: &mut Vec<Piece>) -> Vec<Broken> {
         let (order, reach) = (self.order, self.reach);
         let mut lines = Vec::new();
         let mut first = 0;
@@ -232,7 +233,7 @@ impl<'a> Breaker<'a> {
             let mut candidate = reach.breaks[bound] as usize;
             let mut chosen = None;
             while candidate > first {
-                if let Some(pieces) = self.fit(first, candidate, self.max_width) {
+                if let Some(pieces) = self.fit(first, candidate, self.max_width, out) {
                     chosen = Some((candidate, pieces));
                     break;
                 }
@@ -240,7 +241,7 @@ impl<'a> Breaker<'a> {
             }
             let (next, pieces) = match chosen {
                 Some(chosen) => chosen,
-                None => self.emergency(order, first),
+                None => self.emergency(order, first, out),
             };
             let end = end_at(next);
             lines.push(Broken {
@@ -256,9 +257,15 @@ impl<'a> Breaker<'a> {
 
     /// The end of a line from cluster `first` that no opportunity ends:
     /// after the last grapheme boundary whose content fits, or else after
-    /// the first, with the white space and a separator after it. O(clusters
-    /// on the line), plus the reshaping of [`Breaker::fit`].
-    fn emergency(&self, order: &[(usize, usize)], first: usize) -> (usize, Vec<Piece>) {
+    /// the first, with the white space and a separator after it, its
+    /// pieces pushed to `out`. O(clusters on the line), plus the reshaping
+    /// of [`Breaker::fit`].
+    fn emergency(
+        &self,
+        order: &[(usize, usize)],
+        first: usize,
+        out: &mut Vec<Piece>,
+    ) -> (usize, Range<usize>) {
         let mut width = 0.0;
         let mut content = 0.0;
         let mut ends = Vec::new();
@@ -281,11 +288,11 @@ impl<'a> Breaker<'a> {
         let fitting = ends
             .iter()
             .rev()
-            .find_map(|&next| Some((next, self.fit(first, next, self.max_width)?)));
+            .find_map(|&next| Some((next, self.fit(first, next, self.max_width, out)?)));
         let (mut next, pieces) = fitting.unwrap_or_else(|| {
             // A paragraph's last cluster ends at a grapheme boundary.
             let next = ends.first().copied().unwrap_or(order.len());
-            (next, self.pieces(first, next))
+            (next, self.pieces(first, next, out))
         });
         let chosen = next;
         while next < order.len() && self.cluster(order[next]).kind == Kind::Space {
@@ -297,19 +304,31 @@ impl<'a> Breaker<'a> {
         if next == chosen {
             (next, pieces)
         } else {
-            (next, self.pieces(first, next))
+            out.truncate(pieces.start);
+            (next, self.pieces(first, next, out))
         }
     }
 
     /// The pieces of the line of clusters `first..next` of the order when
     /// they fit `width`: always when both ends are safe breaks, whose
     /// pieces' advances are those the candidates measured, else by the
-    /// reshaped pieces' content. O(items on the line) plus the reshaping
-    /// and its content's clusters.
-    fn fit(&self, first: usize, next: usize, width: f32) -> Option<Vec<Piece>> {
+    /// reshaped pieces' content; the pieces are pushed to `out`. O(items
+    /// on the line) plus the reshaping and its content's clusters.
+    fn fit(
+        &self,
+        first: usize,
+        next: usize,
+        width: f32,
+        out: &mut Vec<Piece>,
+    ) -> Option<Range<usize>> {
         let exact = self.unsafe_before(first) || self.unsafe_before(next);
-        let pieces = self.pieces(first, next);
-        (!exact || content_width(&pieces) <= width).then_some(pieces)
+        let pieces = self.pieces(first, next, out);
+        if !exact || content_width(&out[pieces.clone()]) <= width {
+            Some(pieces)
+        } else {
+            out.truncate(pieces.start);
+            None
+        }
     }
 
     /// The visible part of the last line of a layout its line limit cuts,
@@ -317,10 +336,15 @@ impl<'a> Breaker<'a> {
     /// grapheme clusters from there whose advance fits `width`, up to the
     /// paragraph's first separator, without the white space they end with;
     /// none when even the first does not fit. Returns where the hidden text
-    /// starts, the visible clusters in the order, and the visible pieces.
-    /// O(c) for the paragraph's c clusters, plus [`Breaker::fit`]'s
-    /// reshaping for each grapheme boundary tried.
-    pub fn truncate(&self, start: usize, width: f32) -> (usize, Range<usize>, Vec<Piece>) {
+    /// starts, the visible clusters in the order, and the visible pieces,
+    /// pushed to `out`. O(c) for the paragraph's c clusters, plus
+    /// [`Breaker::fit`]'s reshaping for each grapheme boundary tried.
+    pub fn truncate(
+        &self,
+        start: usize,
+        width: f32,
+        out: &mut Vec<Piece>,
+    ) -> (usize, Range<usize>, Range<usize>) {
         let order = self.order;
         let first = order.partition_point(|&at| self.cluster(at).range.start < start);
         let mut advance = 0.0;
@@ -343,11 +367,11 @@ impl<'a> Breaker<'a> {
                 break;
             }
             let end = self.cluster(order[next - 1]).range.end;
-            if let Some(pieces) = self.fit(first, next, width) {
+            if let Some(pieces) = self.fit(first, next, width, out) {
                 return (end, first..next, pieces);
             }
         }
-        (start, first..first, Vec::new())
+        (start, first..first, out.len()..out.len())
     }
 
     /// Whether a line break before cluster `k` of the order cuts an item
@@ -363,11 +387,12 @@ impl<'a> Breaker<'a> {
 
     /// The pieces of the items over clusters `first..next` of the order,
     /// in logical order: the clusters of an item's shaping where both of
-    /// the piece's cuts are safe, or else the piece reshaped. O(items on
-    /// the line) plus the reshaping.
-    pub fn pieces(&self, first: usize, next: usize) -> Vec<Piece> {
+    /// the piece's cuts are safe, or else the piece reshaped, pushed to
+    /// `out`. O(items on the line) plus the reshaping.
+    pub fn pieces(&self, first: usize, next: usize, out: &mut Vec<Piece>) -> Range<usize> {
         let (start, end) = (self.order[first], self.order[next - 1]);
-        let mut pieces = Vec::with_capacity(end.0 - start.0 + 1);
+        let base = out.len();
+        let pieces = out;
         for index in start.0..=end.0 {
             let whole = &self.shaped[index];
             let clusters = &whole.clusters;
@@ -398,6 +423,6 @@ impl<'a> Breaker<'a> {
                 }
             });
         }
-        pieces
+        base..pieces.len()
     }
 }

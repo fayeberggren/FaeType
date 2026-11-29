@@ -219,16 +219,17 @@ pub struct Line {
     pub width: f32,
     /// A mandatory break or the end of its paragraph ends it.
     pub hard_break: bool,
-    /// Its glyph runs, from left to right.
-    pub runs: Vec<GlyphRun>,
+    /// Its glyph runs in the layout's, from left to right
+    /// ([`ParagraphLayout::runs`](super::ParagraphLayout::runs)).
+    pub(super) runs: Range<usize>,
     /// The advance of the white space and separators that end it, which
     /// L1 puts at the paragraph's level, so they sit at its visual end.
     hang: f32,
     /// Where the separators that end it start: the last offset a cursor
     /// on it takes.
     pub(super) content_end: usize,
-    /// Its segments from left to right.
-    pub(super) segments: Vec<Segment>,
+    /// Its segments in the layout's, from left to right.
+    pub(super) segments: Range<usize>,
     /// The index of its bidi paragraph in the layout's, whose grapheme
     /// boundaries give the cursor stops inside its clusters.
     pub(super) paragraph: usize,
@@ -265,9 +266,13 @@ impl Line {
         self.width - self.hang
     }
 
-    /// Its clusters from left to right, placed. O(clusters).
-    pub(super) fn clusters(&self) -> impl Iterator<Item = VisualCluster<'_>> + '_ {
-        self.segments.iter().flat_map(|segment| {
+    /// Its clusters from left to right, placed, given its `segments`.
+    /// O(clusters).
+    pub(super) fn clusters<'a>(
+        &self,
+        segments: &'a [Segment],
+    ) -> impl Iterator<Item = VisualCluster<'a>> + 'a {
+        segments.iter().flat_map(|segment| {
             segment
                 .placed(segment.clusters.clone())
                 .map(move |placed| VisualCluster {
@@ -278,13 +283,14 @@ impl Line {
         })
     }
 
-    /// Moves the line `dx` pixels to the right. O(segments + runs).
-    fn shift(&mut self, dx: f32) {
+    /// Moves the line, with its `segments` and `runs`, `dx` pixels to the
+    /// right. O(segments + runs).
+    fn shift(&mut self, dx: f32, segments: &mut [Segment], runs: &mut [GlyphRun]) {
         self.x += dx;
-        for segment in &mut self.segments {
+        for segment in segments {
             segment.x += dx;
         }
-        for run in &mut self.runs {
+        for run in runs {
             run.segment.x += dx;
         }
     }
@@ -294,8 +300,15 @@ impl Line {
     /// moves to the left or right edge or the centre, start and end
     /// following its paragraph's direction; a justified line, and a
     /// `Justify` line that is not, align to the start, as does content
-    /// wider than `width`. O(segments + runs).
-    pub(super) fn align(&mut self, align: Align, width: f32) {
+    /// wider than `width`; its `segments` and `runs` move with it.
+    /// O(segments + runs).
+    pub(super) fn align(
+        &mut self,
+        align: Align,
+        width: f32,
+        segments: &mut [Segment],
+        runs: &mut [GlyphRun],
+    ) {
         let rtl = self.level % 2 == 1;
         let content = self.content_width();
         // The content's left edge from the line's.
@@ -311,7 +324,18 @@ impl Line {
             Align::Right => to_right,
             Align::Center => (width - content) / 2.0 - left,
         };
-        self.shift(x - self.x);
+        self.shift(x - self.x, segments, runs);
+    }
+}
+
+impl super::ParagraphLayout {
+    /// The clusters of `line`, one of the layout's, from left to right,
+    /// placed. O(clusters).
+    pub(super) fn clusters<'a>(
+        &'a self,
+        line: &Line,
+    ) -> impl Iterator<Item = VisualCluster<'a>> + 'a {
+        line.clusters(&self.segments[line.segments.clone()])
     }
 }
 
@@ -371,11 +395,12 @@ impl Context<'_> {
 pub(super) fn place(
     context: &Context,
     broken: Broken,
+    pieces: &[Piece],
     levels: &[u8],
     resets: &[bool],
     top: f32,
+    (all_segments, all_runs): (&mut Vec<Segment>, &mut Vec<GlyphRun>),
 ) -> Line {
-    let pieces = &broken.pieces;
     let [ascent, descent, line_gap] = if pieces.is_empty() {
         context.empty
     } else {
@@ -431,8 +456,10 @@ pub(super) fn place(
     };
 
     // The segments in logical order: the pieces of a uniform paragraph's
-    // line, else the runs of one level of each piece.
-    let mut segments: Vec<Segment> = Vec::with_capacity(pieces.len());
+    // line, else the runs of one level of each piece; pushed after the
+    // lines' before.
+    let first_segment = all_segments.len();
+    let segments = all_segments;
     if context.uniform {
         for (p, piece) in pieces.iter().enumerate() {
             segments.push(Segment {
@@ -461,7 +488,7 @@ pub(super) fn place(
                     context.level
                 };
                 index += 1;
-                match segments.last_mut() {
+                match segments[first_segment..].last_mut() {
                     Some(segment)
                         if Arc::ptr_eq(&segment.shaped, &piece.shaped)
                             && segment.clusters.end == k
@@ -487,7 +514,7 @@ pub(super) fn place(
         .justify
         .filter(|&width| !broken.hard && content < width)
     {
-        let count: u32 = segments
+        let count: u32 = segments[first_segment..]
             .iter()
             .map(|s| s.opportunities(s.clusters.clone()))
             .sum();
@@ -496,11 +523,11 @@ pub(super) fn place(
         } else {
             0.0
         };
-        for segment in &mut segments {
+        for segment in &mut segments[first_segment..] {
             segment.justify.each = each;
         }
     }
-    for segment in &mut segments {
+    for segment in &mut segments[first_segment..] {
         let shaped = &segment.shaped;
         let (first, end) = (segment.clusters.start, segment.clusters.end);
         segment.width = (shaped.cluster_x[end] - shaped.cluster_x[first]) as f32
@@ -508,13 +535,13 @@ pub(super) fn place(
     }
 
     // L2 at segment granularity.
-    bidi::reorder(&mut segments, |segment| segment.level);
+    bidi::reorder(&mut segments[first_segment..], |segment| segment.level);
     let mut x = 0.0;
-    let mut runs: Vec<GlyphRun> = Vec::with_capacity(segments.len());
-    for segment in &mut segments {
+    let first_run = all_runs.len();
+    for segment in &mut segments[first_segment..] {
         segment.x = x;
         x += segment.width;
-        runs_of(context, segment, baseline, &mut runs);
+        runs_of(context, segment, baseline, all_runs);
     }
     Line {
         range: broken.range,
@@ -527,10 +554,10 @@ pub(super) fn place(
         x: 0.0,
         width: x,
         hard_break: broken.hard,
-        runs,
+        runs: first_run..all_runs.len(),
         hang,
         content_end,
-        segments,
+        segments: first_segment..segments.len(),
         paragraph: context.paragraph,
     }
 }

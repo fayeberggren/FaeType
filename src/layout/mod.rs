@@ -108,7 +108,8 @@ pub enum Align {
 
 /// A laid out paragraph: its lines from the top, in pixels from its top
 /// left, y downward, and the shaped items they are broken from, which
-/// [`ParagraphLayout::rebreak`] breaks again.
+/// [`ParagraphLayout::rebreak`] breaks again. Two layouts are equal when
+/// they place the same lines, clusters, and glyphs.
 #[derive(Clone, Debug)]
 pub struct ParagraphLayout {
     text: String,
@@ -122,6 +123,9 @@ pub struct ParagraphLayout {
     /// The level of the empty line after a final separator.
     end_level: u8,
     lines: Vec<Line>,
+    /// The lines' segments and glyph runs, each line's a range of them.
+    segments: Vec<line::Segment>,
+    runs: Vec<GlyphRun>,
     width: f32,
     height: f32,
     truncated: bool,
@@ -147,6 +151,19 @@ struct Prepared {
     /// breaking reads of them.
     order: Vec<(usize, usize)>,
     reach: breaking::Reach,
+}
+
+impl PartialEq for ParagraphLayout {
+    /// Whether both place the same lines, segments, and glyph runs in the
+    /// same width and height. O(lines + segments + runs).
+    fn eq(&self, other: &ParagraphLayout) -> bool {
+        self.lines == other.lines
+            && self.segments == other.segments
+            && self.runs == other.runs
+            && self.width == other.width
+            && self.height == other.height
+            && self.truncated == other.truncated
+    }
 }
 
 /// Whether BCP 47 `language` is Chinese or Japanese, for line breaking's
@@ -236,6 +253,8 @@ impl ParagraphLayout {
             shaped,
             end_level,
             lines: Vec::new(),
+            segments: Vec::new(),
+            runs: Vec::new(),
             width: 0.0,
             height: 0.0,
             truncated: false,
@@ -275,7 +294,12 @@ impl ParagraphLayout {
         let (text, spans) = (self.text.as_str(), self.spans.as_slice());
         // The last breaking's lines go, and their room is reused.
         let mut lines = std::mem::take(&mut self.lines);
+        let mut segments = std::mem::take(&mut self.segments);
+        let mut runs = std::mem::take(&mut self.runs);
         lines.clear();
+        segments.clear();
+        runs.clear();
+        let mut pieces = Vec::new();
         let mut top = 0.0;
         let mut truncated = false;
         for (index, prepared) in self.paragraphs.iter().enumerate() {
@@ -310,13 +334,16 @@ impl ParagraphLayout {
                     &prepared.resets[clusters.clone()],
                 ),
             };
-            for broken in breaker.lines(limit - lines.len()) {
+            pieces.clear();
+            for broken in breaker.lines(limit - lines.len(), &mut pieces) {
                 if lines.len() + 1 == limit && broken.range.end < text.len() {
                     cut_from = Some(broken.range.start);
                     break;
                 }
                 let (levels, resets) = levels(&broken.clusters);
-                let line = line::place(&context, broken, levels, resets, top);
+                let placed = &pieces[broken.pieces.clone()];
+                let output = (&mut segments, &mut runs);
+                let line = line::place(&context, broken, placed, levels, resets, top, output);
                 top += line.height();
                 lines.push(line);
             }
@@ -336,20 +363,31 @@ impl ParagraphLayout {
             };
             let mut shaped_ellipsis = shape_ellipsis(self.items.len(), &ellipsis, style);
             let room = max_width - shaped_ellipsis.clusters[0].advance;
-            let (cut, visible, mut pieces) = breaker.truncate(start, room);
+            pieces.clear();
+            let (cut, visible, mut shown) = breaker.truncate(start, room, &mut pieces);
             ellipsis.range = cut..text.len();
             shaped_ellipsis.clusters[0].range = cut..text.len();
             pieces.push(Piece::whole(shaped_ellipsis));
+            shown.end += 1;
             let (levels, resets) = levels(&visible);
             context.ellipsis = Some(&ellipsis);
             context.justify = None;
             let broken = Broken {
                 range: start..text.len(),
                 clusters: visible,
-                pieces,
+                pieces: shown.clone(),
                 hard: true,
             };
-            let line = line::place(&context, broken, levels, resets, top);
+            let output = (&mut segments, &mut runs);
+            let line = line::place(
+                &context,
+                broken,
+                &pieces[shown],
+                levels,
+                resets,
+                top,
+                output,
+            );
             top += line.height();
             lines.push(line);
             truncated = true;
@@ -359,7 +397,7 @@ impl ParagraphLayout {
             let broken = Broken {
                 range: text.len()..text.len(),
                 clusters: 0..0,
-                pieces: Vec::new(),
+                pieces: 0..0,
                 hard: true,
             };
             let context = line::Context {
@@ -372,7 +410,8 @@ impl ParagraphLayout {
                 empty: empty_metrics(spans, &self.span_faces, text.len()),
                 justify: None,
             };
-            let line = line::place(&context, broken, &[], &[], top);
+            let output = (&mut segments, &mut runs);
+            let line = line::place(&context, broken, &[], &[], &[], top, output);
             top += line.height();
             lines.push(line);
         }
@@ -382,9 +421,12 @@ impl ParagraphLayout {
             lines.iter().map(Line::content_width).fold(0.0, f32::max)
         };
         for line in &mut lines {
-            line.align(align, width);
+            let segments = &mut segments[line.segments.clone()];
+            line.align(align, width, segments, &mut runs[line.runs.clone()]);
         }
         self.lines = lines;
+        self.segments = segments;
+        self.runs = runs;
         self.width = width;
         self.height = top;
         self.truncated = truncated;
@@ -398,6 +440,12 @@ impl ParagraphLayout {
     /// The lines, from the top.
     pub fn lines(&self) -> &[Line] {
         &self.lines
+    }
+
+    /// The glyph runs of `line`, one of [`ParagraphLayout::lines`], from
+    /// left to right; none for a line of another layout. O(1).
+    pub fn runs(&self, line: &Line) -> &[GlyphRun] {
+        self.runs.get(line.runs.clone()).unwrap_or(&[])
     }
 
     /// The width lines align in: the maximum width, or the widest line's
