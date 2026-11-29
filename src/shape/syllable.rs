@@ -68,14 +68,19 @@ pub fn setup(buffer: &mut Buffer, syllables: &[(usize, u8)]) {
 }
 
 /// Whether `u` is a generic base, which takes marks as a consonant does
-/// in Khmer and Myanmar text: a Unicode `Consonant_Placeholder` outside
-/// the scripts' own blocks, or a generic base of Microsoft's Myanmar
-/// specification; the dotted circle is apart. O(1).
+/// in Khmer and Myanmar text: a Unicode `Consonant_Placeholder` other
+/// than the dotted circle, or one of the further generic bases of
+/// Microsoft's Myanmar specification (U+2015, U+2022, U+25FB–U+25FE).
+/// O(1).
 pub fn is_generic_base(u: u32) -> bool {
-    matches!(
-        u,
-        0x00A0 | 0x00D7 | 0x2010..=0x2015 | 0x2022 | 0x25FB..=0x25FE
-    )
+    use crate::unicode::props::{self, IndicSyllabicCategory};
+    match u {
+        0x25CC => false,
+        0x2015 | 0x2022 | 0x25FB..=0x25FE => true,
+        _ => char::from_u32(u).is_some_and(|c| {
+            props::get(c).indic_syllabic_category == IndicSyllabicCategory::ConsonantPlaceholder
+        }),
+    }
 }
 
 /// How a shaper inserts dotted circles.
@@ -203,6 +208,16 @@ mod tests {
         setup(&mut b, &one_each);
         assert_eq!(b.info[14].syllable >> 4, 15);
         assert_eq!(b.info[15].syllable >> 4, 1);
+    }
+
+    #[test]
+    fn generic_bases_are_unicode_placeholders_and_microsofts() {
+        for u in [0x2D, 0xA0, 0xD7, 0x2010, 0x2015, 0x2022, 0x25FB] {
+            assert!(is_generic_base(u), "U+{u:04X}");
+        }
+        for u in [0x25CC, 0x41, 0x2016, 0x110000] {
+            assert!(!is_generic_base(u), "U+{u:04X}");
+        }
     }
 
     #[test]
