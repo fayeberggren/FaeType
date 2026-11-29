@@ -112,14 +112,17 @@ pub struct Sweep {
     pub transform: Affine,
 }
 
-/// An image sampled with bilinear filtering, its edge texels extending
-/// past it; the fill's shape bounds it.
+/// An image sampled with bilinear filtering; the fill's shape bounds it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImagePaint {
     pub image: Arc<Image>,
     /// Image pixels, (0, 0) at the corner of the first texel, to device
     /// pixels.
     pub transform: Affine,
+    /// Past its edges: its edge texels extended (`Pad`), or the image
+    /// tiled (`Repeat`) or mirrored (`Reflect`), as an SVG pattern's tile
+    /// repeats.
+    pub extend: Extend,
 }
 
 /// The decoding of every sRGB-encoded byte to linear light. O(256) once.
@@ -289,6 +292,7 @@ pub(super) enum Shader {
         inverse: Affine,
         image: Arc<Image>,
         space: Space,
+        extend: Extend,
     },
 }
 
@@ -364,6 +368,7 @@ impl Shader {
                 inverse: invert(&p.transform)?,
                 image: p.image.clone(),
                 space,
+                extend: p.extend,
             },
         })
     }
@@ -443,30 +448,49 @@ impl Shader {
                 inverse,
                 image,
                 space,
+                extend,
             } => {
                 let p = super::apply(inverse, [x, y]);
-                sample(image, p[0] - 0.5, p[1] - 0.5, *space)
+                sample(image, p[0] - 0.5, p[1] - 0.5, *space, *extend)
             }
         }
     }
 }
 
+/// Texel index `i` of a side of `n` texels under `extend`. O(1).
+fn wrap(i: i64, n: i64, extend: Extend) -> usize {
+    (match extend {
+        Extend::Pad => i.clamp(0, n - 1),
+        Extend::Repeat => i.rem_euclid(n),
+        Extend::Reflect => {
+            let i = i.rem_euclid(2 * n);
+            if i < n { i } else { 2 * n - 1 - i }
+        }
+    }) as usize
+}
+
 /// The bilinear sample of `image` at texel coordinates (`u`, `v`), texel
-/// centres on whole numbers, its edge texels extending past it, each texel
-/// premultiplied in `space` before filtering. O(1).
-fn sample(image: &Image, u: f64, v: f64, space: Space) -> [f32; 4] {
+/// centres on whole numbers, extended past its edges by `extend`, each
+/// texel premultiplied in `space` before filtering. O(1).
+fn sample(image: &Image, u: f64, v: f64, space: Space, extend: Extend) -> [f32; 4] {
     let (width, height) = (image.width as i64, image.height as i64);
     if width == 0 || height == 0 || !u.is_finite() || !v.is_finite() {
         return [0.0; 4];
     }
-    let u = u.clamp(-1.0, width as f64);
-    let v = v.clamp(-1.0, height as f64);
+    let (u, v) = match extend {
+        Extend::Pad => (u.clamp(-1.0, width as f64), v.clamp(-1.0, height as f64)),
+        // Whole periods moved, so the texel indices stay small.
+        Extend::Repeat | Extend::Reflect => {
+            let (pw, ph) = (2.0 * width as f64, 2.0 * height as f64);
+            (u.rem_euclid(pw), v.rem_euclid(ph))
+        }
+    };
     let (x0, y0) = (u.floor(), v.floor());
     let (fx, fy) = ((u - x0) as f32, (v - y0) as f32);
     let decode = decode_table();
     let texel = |x: i64, y: i64| -> [f32; 4] {
-        let x = x.clamp(0, width - 1) as usize;
-        let y = y.clamp(0, height - 1) as usize;
+        let x = wrap(x, width, extend);
+        let y = wrap(y, height, extend);
         let at = 4 * (y * image.width as usize + x);
         let p = &image.pixels[at..at + 4];
         let a = f32::from(p[3]) / 255.0;

@@ -895,6 +895,7 @@ fn images_sample_bilinearly_in_premultiplied_values() {
     let paint = Paint::Image(ImagePaint {
         image,
         transform: [4.0, 0.0, 0.0, 4.0, 0.0, 0.0],
+        extend: Extend::Pad,
     });
     let picture = run(&[fill(paint)], 8, 8, Space::Linear);
     let texel = |x: i64, y: i64| -> [f64; 4] {
@@ -955,6 +956,7 @@ fn limits_abandon_the_picture() {
         paint: Paint::Image(ImagePaint {
             image: image.clone(),
             transform: IDENTITY,
+            extend: Extend::Pad,
         }),
     };
     assert!(execute(&[draw(), draw()], area(1, 1), Space::Linear).is_ok());
@@ -1046,4 +1048,27 @@ fn a_fill_whose_lines_pass_the_work_limit_abandons_the_picture() {
         execute(&ops, area(1024, 1024), Space::Linear),
         Err(Error::Work)
     );
+}
+
+#[test]
+fn images_repeat_and_reflect_past_their_edges() {
+    // Texels red, green, blue, drawn one per pixel from x = 0.
+    let texels = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+    let image = Arc::new(Image::new(3, 1, texels.concat()).unwrap());
+    let row = |extend: Extend| {
+        let paint = Paint::Image(ImagePaint {
+            image: image.clone(),
+            transform: IDENTITY,
+            extend,
+        });
+        let picture = run(&[fill(paint)], 9, 1, Space::Srgb);
+        picture
+            .pixels
+            .chunks_exact(4)
+            .map(|p| p.iter().position(|&v| v == 255).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(row(Extend::Repeat), [0, 1, 2, 0, 1, 2, 0, 1, 2]);
+    assert_eq!(row(Extend::Reflect), [0, 1, 2, 2, 1, 0, 0, 1, 2]);
+    assert_eq!(row(Extend::Pad), [0, 1, 2, 2, 2, 2, 2, 2, 2]);
 }
