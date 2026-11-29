@@ -580,3 +580,22 @@ fn rejects_references_nested_too_deeply() {
         Err(Error::Limit("reference depth"))
     );
 }
+
+#[test]
+fn opentype_documents_ignore_switch_and_links_and_read_palettes() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg">
+        <g id="glyph1"><switch><rect width="5" height="5"/></switch>
+          <a><rect width="5" height="5"/></a>
+          <rect x="10" width="5" height="5" fill="var(--color1, red)"/></g></svg>"#;
+    let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
+    let palette = vec![[0.0, 0.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0]];
+    let identity = crate::paint::IDENTITY;
+    let (p, x, y) = document
+        .render_element("glyph1", 20.0, palette, [0.0; 4], &identity)
+        .unwrap()
+        .unwrap();
+    assert_eq!((x, y, p.width, p.height), (10, 0, 5, 5));
+    assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);
+    let other = document.render_element("glyph2", 20.0, Vec::new(), [0.0; 4], &identity);
+    assert_eq!(other, Ok(None));
+}

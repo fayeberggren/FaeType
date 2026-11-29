@@ -802,3 +802,134 @@ fn each_clip_box_lookup_counts_four_deltas() {
     // At the default no delta is read.
     assert_eq!(work(&instance, 2), Ok(Some(0)));
 }
+
+/// An `SVG ` table whose records map each glyph range to its document,
+/// records naming one slice sharing its bytes.
+fn svg_table(records: &[(u16, u16, &[u8])]) -> Vec<u8> {
+    let mut t = Bytes::default();
+    t.u16(0).u32(10).u32(0);
+    t.u16(records.len() as u16);
+    let mut at = 2 + 12 * records.len();
+    let mut placed: Vec<(*const u8, usize)> = Vec::new();
+    let mut documents = Vec::new();
+    for &(first, last, document) in records {
+        let offset = match placed.iter().position(|&(p, _)| p == document.as_ptr()) {
+            Some(i) => placed[i].1,
+            None => {
+                placed.push((document.as_ptr(), at));
+                documents.extend_from_slice(document);
+                at += document.len();
+                at - document.len()
+            }
+        };
+        t.u16(first)
+            .u16(last)
+            .u32(offset as u32)
+            .u32(document.len() as u32);
+    }
+    let mut data = t.0;
+    data.extend(documents);
+    data
+}
+
+/// `data` as one gzip member of stored DEFLATE blocks.
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff];
+    let mut chunks = data.chunks(0xffff).peekable();
+    if data.is_empty() {
+        out.extend([1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(chunk) = chunks.next() {
+        let last = chunks.peek().is_none();
+        let length = chunk.len() as u16;
+        out.push(u8::from(last));
+        out.extend(length.to_le_bytes());
+        out.extend((!length).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out.extend(crate::compress::crc32(0, data).to_le_bytes());
+    out.extend((data.len() as u32).to_le_bytes());
+    out
+}
+
+const GLYPHS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg">
+  <rect id="glyph1" x="0" y="-1000" width="1000" height="1000"
+        fill="var(--color0, yellow)"/>
+  <g id="glyph2">
+    <rect x="0" y="-1000" width="500" height="1000" fill="currentColor"/>
+    <rect x="500" y="-1000" width="500" height="1000" fill="var(--color1)"/>
+  </g>
+  <rect id="glyph3" x="0" y="-1000" width="1000" height="1000"
+        fill="var(--color7, #0000ff)" opacity="0"/>
+</svg>"##;
+
+#[test]
+fn svg_glyphs_draw_their_element_with_the_palette_and_the_text_colour() {
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 3, GLYPHS)])), (b"CPAL", cpal())]);
+    let p = picture(draw(&instance, 1).unwrap());
+    // 10 px per em; y = 0 is the baseline, and the glyph lies above it.
+    assert_eq!(
+        (p.x, p.y, p.picture.width, p.picture.height),
+        (0, -10, 10, 10)
+    );
+    assert_eq!(pixel(&p, 5, -5), [255, 0, 0, 255]);
+    // currentColor is the text's colour; palette entry 1 is half
+    // transparent green, its alpha multiplying the fill's opacity.
+    let p = picture(draw(&instance, 2).unwrap());
+    assert_eq!(pixel(&p, 2, -5), [255, 255, 255, 255]);
+    let green = pixel(&p, 7, -5);
+    assert_eq!((green[0], green[2], green[3]), (0, 0, 128));
+    assert_eq!(draw(&instance, 3), Ok(Rendered::Nothing));
+    // No element for the glyph, and no record for it, fall through.
+    assert_eq!(draw(&instance, 0), Ok(Rendered::Absent));
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 2, GLYPHS)]))]);
+    // Without CPAL the variable takes its fallback.
+    let p = picture(draw(&instance, 1).unwrap());
+    assert_eq!(pixel(&p, 5, -5), [255, 255, 0, 255]);
+    assert_eq!(draw(&instance, 3), Ok(Rendered::Absent));
+}
+
+#[test]
+fn svg_documents_are_gunzipped_and_parsed_once_per_face() {
+    let compressed = gzip(GLYPHS);
+    let table = svg_table(&[(1, 1, &compressed), (2, 2, &compressed)]);
+    let instance = face(&[(b"SVG ", table.clone()), (b"CPAL", cpal())]);
+    let p = picture(draw(&instance, 1).unwrap());
+    assert_eq!(pixel(&p, 5, -5), [255, 0, 0, 255]);
+    let svg = crate::tables::svg::Svg::new(&table).unwrap();
+    let documents = instance.face().svg_documents();
+    let (one, two) = (svg.document(1).unwrap(), svg.document(2).unwrap());
+    let parsed = documents.get(one).unwrap();
+    assert!(Arc::ptr_eq(&parsed, &documents.get(two).unwrap()));
+    // A document that does not parse is ignored.
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 1, b"<svg")]))]);
+    assert_eq!(draw(&instance, 1), Ok(Rendered::Absent));
+}
+
+#[test]
+fn colr_is_preferred_to_svg_and_svg_to_colour_bitmaps() {
+    let png = crate::bitmap::tests::solid(2, 2, [0, 255, 0]);
+    let record = Some(([0, 0], *b"png ", png));
+    let strikes = sbix(0, 4, &[(10, vec![None, record.clone(), record, None])]);
+    let table = colr(&[(1, glyph_fill(1, 2))], &[], &[], &[], &[]);
+    let instance = face(&[
+        (b"COLR", table),
+        (b"CPAL", cpal()),
+        (b"SVG ", svg_table(&[(1, 2, GLYPHS)])),
+        (b"sbix", strikes),
+    ]);
+    // COLR's blue, not SVG's red.
+    let p = picture(draw(&instance, 1).unwrap());
+    assert_eq!(pixel(&p, 5, -5), [0, 0, 255, 255]);
+    // SVG's glyph 2, not the bitmap.
+    let p = picture(draw(&instance, 2).unwrap());
+    assert_eq!(pixel(&p, 2, -5), [255, 255, 255, 255]);
+}
+
+#[test]
+fn svg_glyphs_over_a_limit_draw_their_outline() {
+    let wide = br#"<svg xmlns="http://www.w3.org/2000/svg">
+        <rect id="glyph1" x="0" y="-1000" width="1000000" height="1000"/></svg>"#;
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 1, wide)]))]);
+    assert!(matches!(draw(&instance, 1), Err(Error::Paint(_))));
+}

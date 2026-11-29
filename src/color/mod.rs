@@ -2,14 +2,15 @@
 //! presentation of a glyph.
 //!
 //! [`render`] takes the face's formats in their order of preference:
-//! `COLR` version 1, then version 0 ([`colr`]), drawn by the
-//! [paint pipeline](crate::paint) into an RGBA picture placed by its
-//! bearings; then the colour bitmap strikes, `CBDT` before `sbix`
-//! ([`crate::bitmap`]). SVG-in-OpenType, which the design ranks between
-//! them, is not read yet. A `COLR` table without a `CPAL` table is
-//! ignored, as the COLR chapter requires, and so is a malformed one.
+//! `COLR` version 1, then version 0 ([`colr`]), then SVG-in-OpenType
+//! ([`svg`]), each drawn by the [paint pipeline](crate::paint) into an
+//! RGBA picture placed by its bearings; then the colour bitmap strikes,
+//! `CBDT` before `sbix` ([`crate::bitmap`]). A `COLR` table without a
+//! `CPAL` table is ignored, as the COLR chapter requires, and so is a
+//! malformed one.
 
 pub mod colr;
+pub mod svg;
 #[cfg(test)]
 mod tests;
 
@@ -60,9 +61,9 @@ pub enum Rendered {
 
 /// Draws the colour presentation of `glyph` of `instance` in `style` from
 /// the first of the face's formats, in order of preference, that holds
-/// one: `COLR` version 1, version 0, then the colour bitmap strikes at
-/// `style.size` pixels per em. O(as for [`colr::render`], then for
-/// [`bitmap::color_glyph`]).
+/// one: `COLR` version 1, version 0, `SVG `, then the colour bitmap
+/// strikes at `style.size` pixels per em. O(as for [`colr::render`],
+/// then for [`svg::render`], then for [`bitmap::color_glyph`]).
 pub fn render(
     instance: &FaceInstance,
     glyph: u16,
@@ -70,6 +71,10 @@ pub fn render(
     scratch: &mut Scratch,
 ) -> Result<Rendered, Error> {
     let rendered = colr::render(instance, glyph, style, scratch)?;
+    if rendered != Rendered::Absent {
+        return Ok(rendered);
+    }
+    let rendered = svg::render(instance, glyph, style)?;
     if rendered != Rendered::Absent {
         return Ok(rendered);
     }
@@ -88,6 +93,8 @@ pub fn render(
 pub enum Error {
     /// A limit of the paint graph, which it names.
     Graph(&'static str),
+    /// A limit of the SVG renderer, which it names.
+    Svg(&'static str),
     /// A limit of the paint pipeline.
     Paint(paint::Error),
 }
@@ -96,6 +103,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Graph(limit) => write!(f, "colour glyph over a limit: {limit}"),
+            Error::Svg(limit) => write!(f, "SVG glyph over a limit: {limit}"),
             Error::Paint(error) => write!(f, "colour glyph over a limit: {error}"),
         }
     }

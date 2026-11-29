@@ -41,9 +41,22 @@ use crate::paint::{
 use crate::raster::{FillRule, UNIT};
 use crate::stroke::{self, StrokeStyle};
 
+/// What a compilation starts from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Root {
+    /// The root `svg` element, its viewport its own size.
+    Document,
+    /// An element drawn as a `use` of it in the root's coordinate system,
+    /// the root's viewport this many units square, as SVG-in-OpenType
+    /// draws a glyph.
+    Element(usize, f64),
+}
+
 /// A compiled picture.
 pub(super) struct Compiled {
     pub ops: Vec<Op>,
+    /// The device pixels it may paint, `[x0, y0, x1, y1]`.
+    pub extent: Extent,
     /// The work its compilation spent against [`paint::MAX_WORK`]
     /// ([`Compiler::work`]).
     pub work: u64,
@@ -121,6 +134,7 @@ pub(super) struct Compiler<'a> {
 pub(super) fn compile(
     document: &SvgDocument,
     context: &Context,
+    root: Root,
     transform: &Affine,
     viewport_area: f64,
 ) -> Result<Compiled, Error> {
@@ -148,15 +162,30 @@ pub(super) fn compile(
     if !transform.iter().all(|v| v.is_finite()) {
         return Ok(Compiled {
             ops: Vec::new(),
+            extent: None,
             work: 0,
         });
     }
-    let size = document.size();
-    compiler.root(&style, transform, size, |c, style, state| {
-        c.composite(0, style, state, |c, state| c.children(0, style, state))
-    })?;
+    let extent = match root {
+        Root::Document => {
+            let size = document.size();
+            compiler.root(&style, transform, size, |c, style, state| {
+                c.composite(0, style, state, |c, state| c.children(0, style, state))
+            })?
+        }
+        // The root as the glyph's element draws as itself, unclipped.
+        Root::Element(0, em) => compiler.root(&style, transform, [em, em], |c, style, state| {
+            c.composite(0, style, state, |c, state| c.children(0, style, state))
+        })?,
+        Root::Element(target, em) => {
+            compiler.root(&style, transform, [em, em], |c, style, state| {
+                c.reference(target, None, style, state, (None, None))
+            })?
+        }
+    };
     Ok(Compiled {
         ops: compiler.ops,
+        extent,
         work: compiler.work,
     })
 }

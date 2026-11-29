@@ -98,6 +98,8 @@ pub struct Face {
     layout: OnceLock<Layout>,
     /// Where a valid `MATH` table lies, found on the first math read.
     math: OnceLock<Option<Range<usize>>>,
+    /// The `SVG ` table's documents, each parsed on first use.
+    svg: OnceLock<crate::color::svg::Documents>,
 }
 
 /// Where the tables outlines and metrics read lie in the face's bytes.
@@ -291,6 +293,7 @@ impl Face {
             logged: AtomicBool::new(false),
             layout: OnceLock::new(),
             math: OnceLock::new(),
+            svg: OnceLock::new(),
         })
     }
 
@@ -309,6 +312,13 @@ impl Face {
     /// once.
     pub fn layout(&self) -> &Layout {
         self.layout.get_or_init(|| Layout::new(&self.font()))
+    }
+
+    /// The face's SVG-in-OpenType documents, each parsed on the first
+    /// glyph that needs it. O(r log r) once for r document records.
+    pub(crate) fn svg_documents(&self) -> &crate::color::svg::Documents {
+        self.svg
+            .get_or_init(|| crate::color::svg::Documents::new(self.font().table(Tag::new(b"SVG "))))
     }
 
     pub fn axes(&self) -> &[Axis] {

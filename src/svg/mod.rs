@@ -201,9 +201,76 @@ impl SvgDocument {
             opentype: false,
         };
         let viewport = f64::from(area.width) * f64::from(area.height);
-        let compiled = render::compile(self, &context, transform, viewport)?;
+        let compiled =
+            render::compile(self, &context, render::Root::Document, transform, viewport)?;
         let (picture, _) = paint::execute_spent(&compiled.ops, area, Space::Srgb, compiled.work)?;
         Ok(picture)
+    }
+
+    /// Whether the document has a drawable element with id `id`. O(1)
+    /// expected.
+    pub(crate) fn has_element(&self, id: &str) -> bool {
+        self.tree
+            .by_id(id)
+            .is_some_and(|node| is_drawable(self.tree.nodes[node].kind))
+    }
+
+    /// Draws the element with id `id` as SVG-in-OpenType draws a glyph:
+    /// as a `use` of it in the root's coordinate system, whose viewport is
+    /// `em` units square, with CPAL `palette` and the text's `foreground`
+    /// colour, its units mapped to device pixels by `transform`. Returns
+    /// the picture and the device pixel of its top-left corner, or `None`
+    /// when there is no such element or it draws nothing. O(as for
+    /// `render`).
+    pub(crate) fn render_element(
+        &self,
+        id: &str,
+        em: f64,
+        palette: Vec<paint::Color>,
+        foreground: paint::Color,
+        transform: &Affine,
+    ) -> Result<Option<(Picture, i32, i32)>, Error> {
+        let Some(node) = self.tree.by_id(id) else {
+            return Ok(None);
+        };
+        if !is_drawable(self.tree.nodes[node].kind) {
+            return Ok(None);
+        }
+        render::check_instances(self, node)?;
+        let context = Context {
+            palette,
+            foreground,
+            opentype: self.opentype,
+        };
+        let s = (transform[0] * transform[0] + transform[1] * transform[1]).sqrt()
+            * (transform[2] * transform[2] + transform[3] * transform[3]).sqrt();
+        let viewport = em * em * s;
+        let compiled = render::compile(
+            self,
+            &context,
+            render::Root::Element(node, em),
+            transform,
+            viewport,
+        )?;
+        let Some([x0, y0, x1, y1]) = compiled.extent else {
+            return Ok(None);
+        };
+        let (left, top, right, bottom) = (x0.floor(), y0.floor(), x1.ceil(), y1.ceil());
+        let side = f64::from(paint::MAX_SIDE);
+        if !(right - left <= side && bottom - top <= side) {
+            return Err(Error::Paint(paint::Error::Size));
+        }
+        let area = Raster {
+            x: left as i32,
+            y: top as i32,
+            width: (right - left) as u32,
+            height: (bottom - top) as u32,
+        };
+        if area.width == 0 || area.height == 0 {
+            return Ok(None);
+        }
+        let (picture, _) = paint::execute_spent(&compiled.ops, area, Space::Srgb, compiled.work)?;
+        Ok(Some((picture, area.x, area.y)))
     }
 }
 
