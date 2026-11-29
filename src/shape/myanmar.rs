@@ -160,6 +160,7 @@ impl Cursor<'_> {
         found
     }
 
+    /// Takes the glyphs of `category` that follow. O(glyphs taken).
     fn eat_all(&mut self, category: u8) {
         while self.eat(category) {}
     }
@@ -178,7 +179,7 @@ impl Cursor<'_> {
     /// an asat; post-base vowel groups, each with HA, LA, asats, above
     /// vowels, anusvaras, and a dot below with an asat; Pwo tones, each
     /// with anusvaras, a dot below, and an asat, and visargas in any
-    /// order; and a final joiner.
+    /// order; and a final joiner. O(glyphs taken).
     fn tail(&mut self) {
         while self.cat(0) == cat::H && matches!(self.cat(1), cat::C | cat::RA | cat::IV) {
             self.at += 2;
@@ -366,15 +367,26 @@ pub fn reorder(t: &Tables, buffer: &mut Buffer, circle: Option<u16>) {
     }
 }
 
+/// Where the glyphs after the base go, by what came before them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Before any below-base vowel.
+    Main,
+    /// Among the below-base vowels and the anusvaras after them.
+    Below,
+    /// After those.
+    AfterBelow,
+}
+
 /// Reorders the syllable `start..end`, as Microsoft's specification and
 /// HarfBuzz do: a kinzi goes after the base, the first consonant after
 /// it, or the glyph after it when there is none; the medial RA before
-/// the base; the pre-base vowels, each with its
-/// variation selector, to the start, the last typed first, as HarfBuzz
-/// orders them; an anusvara after below-base vowels before them; and
-/// everything after them after the rest. A variation selector stays with
-/// the glyph before it. Moves are a stable sort by these positions that
-/// merges the clusters each move crosses. O(syllable²).
+/// the base; the pre-base vowels, each with its variation selectors, to
+/// the start, the last typed first, as HarfBuzz orders them; an anusvara
+/// after below-base vowels before them; and everything after those
+/// after the rest. A variation selector stays with the glyph before it.
+/// The moves are a stable sort by these positions that merges the
+/// clusters each move crosses. O(syllable²).
 fn reorder_syllable(buffer: &mut Buffer, start: usize, end: usize) {
     use position::*;
     let info = &mut buffer.info;
@@ -387,7 +399,7 @@ fn reorder_syllable(buffer: &mut Buffer, start: usize, end: usize) {
     let base = (limit..end)
         .find(|&i| is_consonant(info[i].shaper))
         .unwrap_or(limit);
-    let mut after = AFTER_MAIN;
+    let mut phase = Phase::Main;
     for i in start..end {
         let category = info[i].shaper;
         info[i].shaper_position = if i < limit {
@@ -402,35 +414,41 @@ fn reorder_syllable(buffer: &mut Buffer, start: usize, end: usize) {
             PRE_M
         } else if category == cat::VS {
             info[i - 1].shaper_position
-        } else if after == AFTER_MAIN && category == cat::V_BLW {
-            after = BELOW_C;
-            after
-        } else if after == BELOW_C && category == cat::A {
-            BEFORE_SUB
-        } else if after == BELOW_C && category != cat::V_BLW {
-            after = AFTER_SUB;
-            after
         } else {
-            after
+            match (phase, category) {
+                (Phase::Main | Phase::Below, cat::V_BLW) => {
+                    phase = Phase::Below;
+                    BELOW_C
+                }
+                (Phase::Main, _) => AFTER_MAIN,
+                (Phase::Below, cat::A) => BEFORE_SUB,
+                _ => {
+                    phase = Phase::AfterBelow;
+                    AFTER_SUB
+                }
+            }
         };
     }
     buffer.sort(start, end, |info| info.shaper_position);
 
-    // The pre-base vowels, which the sort put first, in reverse, each
-    // still followed by its variation selectors.
+    // The sort put the pre-base vowels first, each followed by its
+    // variation selectors; they go in reverse, as units.
     let pre = buffer.info[start..end]
         .iter()
         .take_while(|info| info.shaper_position == PRE_M)
         .count();
     if pre > 1 {
-        buffer.info[start..start + pre].reverse();
-        let mut from = start;
-        for i in start..start + pre {
-            if buffer.info[i].shaper == cat::V_PRE {
-                buffer.info[from..=i].reverse();
-                from = i + 1;
+        let block = &mut buffer.info[start..start + pre];
+        let mut reversed = Vec::with_capacity(pre);
+        let mut unit_end = pre;
+        for i in (0..pre).rev() {
+            if block[i].shaper == cat::V_PRE {
+                reversed.extend_from_slice(&block[i..unit_end]);
+                unit_end = i;
             }
         }
+        reversed.extend_from_slice(&block[..unit_end]);
+        block.copy_from_slice(&reversed);
     }
 }
 
