@@ -229,12 +229,23 @@ impl Coverage {
         self.pages.len()
     }
 
-    /// The present pages' numbers and bitsets, in page order. O(P) for the
-    /// code space's P = 4352 pages.
+    /// The present pages' numbers and bitsets, in page order. O(W + p) for
+    /// the presence bitset's W = 68 words and p present pages.
     pub(crate) fn pages(&self) -> impl Iterator<Item = (u16, &[u64; 4])> + '_ {
-        (0..PAGES)
-            .filter(|&page| self.present[page / 64] >> (page % 64) & 1 != 0)
-            .map(|page| page as u16)
+        self.present
+            .iter()
+            .enumerate()
+            .flat_map(|(word, &bits)| {
+                let mut rest = bits;
+                std::iter::from_fn(move || {
+                    if rest == 0 {
+                        return None;
+                    }
+                    let bit = rest.trailing_zeros();
+                    rest &= rest - 1;
+                    Some((64 * word as u32 + bit) as u16)
+                })
+            })
             .zip(&self.pages)
     }
 
