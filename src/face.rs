@@ -439,9 +439,23 @@ pub struct Scratch {
     /// The fitting metrics of the instance and size, in bits of device
     /// pixels per em, last fitted with it.
     scaled: Option<(Weak<Instance>, u32, fit::Scaled)>,
+    /// The last outline load's decoder work.
+    work: u64,
 }
 
 impl Scratch {
+    /// The decoder work of the last [`FaceInstance::outline`] with it,
+    /// whether it succeeded or failed, each part counted as the decoder
+    /// reaches it: for `glyf`, the glyphs its tree visited, the component
+    /// records, contour ends, and points it read, and its `gvar` shared
+    /// point numbers and tuples' axes, points, and deltas; for CFF and
+    /// CFF2, the charstring operators and operands it executed, the charset
+    /// entries `seac` may search, and the operands `blend` read; 0 for a
+    /// glyph past `maxp`'s count.
+    pub fn work(&self) -> u64 {
+        self.work
+    }
+
     /// The stem hints of the last CFF outline loaded with it, at their
     /// fitted positions after a fitted load.
     pub fn hints(&self) -> &Hints {
@@ -667,6 +681,7 @@ impl FaceInstance {
         out: &mut Vec<Command>,
     ) -> Result<Info> {
         let face = &self.0.face;
+        scratch.work = 0;
         if glyph >= face.glyph_count {
             return Err(Error::Malformed("glyph past maxp's count"));
         }
@@ -674,7 +689,10 @@ impl FaceInstance {
         match &face.outlines {
             Outlines::Glyf { .. } => {
                 let source = self.glyf_source().ok_or(Error::Malformed("glyf tables"))?;
-                glyf::outline(&source, glyph, &self.0.coords, &mut scratch.glyf, &mut pen)
+                let drawn =
+                    glyf::outline(&source, glyph, &self.0.coords, &mut scratch.glyf, &mut pen);
+                scratch.work = scratch.glyf.work();
+                drawn
             }
             Outlines::Cff(cff) | Outlines::Cff2(cff) => {
                 let data = face
@@ -689,7 +707,13 @@ impl FaceInstance {
                     store,
                     scalars: &self.0.cff2,
                 };
-                cff::outline(&source, glyph, &mut scratch.hints, &mut pen)
+                cff::outline(
+                    &source,
+                    glyph,
+                    &mut scratch.hints,
+                    &mut pen,
+                    &mut scratch.work,
+                )
             }
             Outlines::None => Ok(Info {
                 kind: Kind::Cff,

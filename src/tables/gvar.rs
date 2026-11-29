@@ -227,6 +227,21 @@ fn coordinate(bytes: &[u8], axis: usize) -> i32 {
 }
 
 impl<'a> Tuples<'a> {
+    /// The tuple headers not yet read.
+    pub fn len(&self) -> usize {
+        usize::from(self.remaining)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.remaining == 0
+    }
+
+    /// The points of the shared point numbers, decoded with the tuples; 0
+    /// without them.
+    pub fn shared_points(&self) -> usize {
+        self.shared.map_or(0, |points| points.count)
+    }
+
     /// The next tuple and its scalar at normalized `coords`, passing over
     /// tuples whose scalar is 0; `None` after the last. O(a) for a axes per
     /// tuple header read, and O(r) for the r point runs of the tuple

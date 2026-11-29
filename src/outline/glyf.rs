@@ -80,6 +80,18 @@ pub struct Scratch {
     deltas: Deltas,
     /// The glyphs on the path to the one being loaded.
     path: Vec<u16>,
+    /// The last load's work, whether it succeeded or failed.
+    work: u64,
+}
+
+impl Scratch {
+    /// The last load's work, whether it succeeded or failed: the glyphs
+    /// it visited, the component records, contour ends, and points it
+    /// read, each counted as it is reached, and the `gvar` work of its
+    /// visits ([`variation::gvar`]). O(1).
+    pub fn work(&self) -> u64 {
+        self.work
+    }
 }
 
 /// A component record.
@@ -92,11 +104,13 @@ struct Component {
     matrix: [f32; 4],
 }
 
-/// What a load counts against the limits.
+/// What a load counts against the limits, and its work besides the
+/// visits.
 struct Budget {
     visits: u32,
     overlap: bool,
     components: u32,
+    work: u64,
 }
 
 /// Draws `glyph` at normalized `coords` into `pen`, its left phantom
@@ -146,8 +160,11 @@ fn load(
         visits: 0,
         overlap: false,
         components: 0,
+        work: 0,
     };
-    let phantoms = load_glyph(source, glyph, coords, 0, scratch, &mut budget)?;
+    let loaded = load_glyph(source, glyph, coords, 0, scratch, &mut budget);
+    scratch.work = u64::from(budget.visits) + budget.work;
+    let phantoms = loaded?;
     Ok((
         Info {
             kind: Kind::Glyf {
@@ -186,8 +203,15 @@ fn default_phantoms(source: &Source, glyph: u16, x_min: f32, y_max: f32) -> [Poi
 }
 
 /// Adds the `gvar` deltas to `scratch.own`, whose contours end at
-/// `scratch.own_ends`. O(n × t) for n points and t tuples.
-fn vary(source: &Source, glyph: u16, coords: &[i32], scratch: &mut Scratch) -> Result<()> {
+/// `scratch.own_ends`, counting their work into `budget`. O(as for
+/// [`variation::gvar`]).
+fn vary(
+    source: &Source,
+    glyph: u16,
+    coords: &[i32],
+    scratch: &mut Scratch,
+    budget: &mut Budget,
+) -> Result<()> {
     let Some(gvar) = source.gvar else {
         return Ok(());
     };
@@ -201,6 +225,7 @@ fn vary(source: &Source, glyph: u16, coords: &[i32], scratch: &mut Scratch) -> R
         &scratch.own,
         &scratch.own_ends,
         &mut scratch.deltas,
+        &mut budget.work,
     )?;
     for (point, delta) in scratch.own.iter_mut().zip(&scratch.deltas.total) {
         point[0] += delta[0];
@@ -229,7 +254,7 @@ fn load_glyph(
         scratch
             .own
             .extend(default_phantoms(source, glyph, 0.0, 0.0));
-        vary(source, glyph, coords, scratch)?;
+        vary(source, glyph, coords, scratch, budget)?;
         return Ok(phantom_points(&scratch.own));
     };
     let [x_min, _, _, y_max] = data.bounds.map(f32::from);
@@ -245,6 +270,7 @@ fn load_glyph(
     let mut components = Vec::new();
     let mut reader = Reader::new(data.body);
     loop {
+        budget.work += 1;
         let flags = reader.u16()?;
         let component_glyph = reader.u16()?;
         let xy = flags & ARGS_ARE_XY_VALUES != 0;
@@ -304,7 +330,7 @@ fn load_glyph(
     scratch
         .own
         .extend(default_phantoms(source, glyph, x_min, y_max));
-    vary(source, glyph, coords, scratch)?;
+    vary(source, glyph, coords, scratch, budget)?;
     let offsets: Vec<Point> = scratch.own[..components.len()].to_vec();
     let mut phantoms = phantom_points(&scratch.own);
     let base = scratch.points.len();
@@ -370,6 +396,7 @@ fn simple(
     budget: &mut Budget,
 ) -> Result<()> {
     let contours = data.contours as usize;
+    budget.work += contours as u64;
     let mut reader = Reader::new(data.body);
     scratch.own.clear();
     scratch.own_ends.clear();
@@ -386,6 +413,7 @@ fn simple(
     if scratch.points.len() + count > MAX_POINTS {
         return Err(Error::Limit("points of a glyph"));
     }
+    budget.work += count as u64;
     let instructions = usize::from(reader.u16()?);
     reader.skip(instructions)?;
     scratch.flags.clear();
@@ -416,7 +444,7 @@ fn simple(
     scratch
         .own
         .extend(default_phantoms(source, glyph, x_min, y_max));
-    vary(source, glyph, coords, scratch)?;
+    vary(source, glyph, coords, scratch, budget)?;
     let base = scratch.points.len();
     scratch.points.extend_from_slice(&scratch.own[..count]);
     scratch
@@ -589,6 +617,11 @@ pub mod tests {
 
     /// The commands of `glyph` of `glyphs` in font units.
     fn decode(glyphs: &[Vec<u8>], glyph: u16) -> Result<(Vec<Command>, Info)> {
+        decode_work(glyphs, glyph).0
+    }
+
+    /// [`decode`], with the load's work, failed or not.
+    fn decode_work(glyphs: &[Vec<u8>], glyph: u16) -> (Result<(Vec<Command>, Info)>, u64) {
         let (glyf, loca, hmtx) = tables(glyphs);
         let source = Source {
             glyf: &glyf,
@@ -600,8 +633,34 @@ pub mod tests {
         };
         let mut out = Vec::new();
         let mut pen = Pen::new(&mut out, IDENTITY, 1000);
-        let info = outline(&source, glyph, &[], &mut Scratch::default(), &mut pen)?;
-        Ok((out, info))
+        let mut scratch = Scratch::default();
+        let info = outline(&source, glyph, &[], &mut scratch, &mut pen);
+        (info.map(|info| (out, info)), scratch.work())
+    }
+
+    #[test]
+    fn counts_the_work_of_a_load_as_it_reads() {
+        let square = simple_glyph(
+            &[vec![
+                (0, 0, true),
+                (0, 10, true),
+                (10, 10, true),
+                (10, 0, true),
+            ]],
+            false,
+        );
+        // One visit, one contour end, and four points.
+        assert_eq!(decode_work(std::slice::from_ref(&square), 0).1, 1 + 1 + 4);
+        // Cut off in its flags, it fails with that work counted.
+        let cut = square[..10 + 2 + 2 + 1].to_vec();
+        let (failed, work) = decode_work(&[cut], 0);
+        assert!(failed.is_err());
+        assert_eq!(work, 1 + 1 + 4);
+        // A composite of two squares: three visits, two records, and each
+        // square's end and points.
+        let xy = ARGS_ARE_XY_VALUES;
+        let pair = composite(&[(0, xy, [0, 0], vec![]), (0, xy, [20, 0], vec![])]);
+        assert_eq!(decode_work(&[square, pair], 1).1, 3 + 2 + 2 * (1 + 4));
     }
 
     #[test]

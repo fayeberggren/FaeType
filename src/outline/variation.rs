@@ -49,7 +49,11 @@ pub struct Deltas {
 
 /// Sums into `deltas.total` the `gvar` deltas of `glyph` at `coords` for
 /// its points `original`, phantom points last, whose contours end at the
-/// exclusive indices `ends`. O(n × t) for n points and t tuples.
+/// exclusive indices `ends`, adding its work to `work` as it goes: the
+/// shared point numbers, the axes of every tuple header, and the points
+/// and listed deltas of every tuple applied. O(m + t × (a + n + l)) for m
+/// shared point numbers, t tuples, a axes, n points, and l listed deltas
+/// per tuple.
 pub fn gvar(
     gvar: &Gvar,
     glyph: u16,
@@ -57,6 +61,7 @@ pub fn gvar(
     original: &[Point],
     ends: &[usize],
     deltas: &mut Deltas,
+    work: &mut u64,
 ) -> Result<()> {
     let count = original.len();
     deltas.total.clear();
@@ -64,12 +69,14 @@ pub fn gvar(
     let Some(mut tuples) = gvar.glyph(glyph)? else {
         return Ok(());
     };
+    *work += tuples.shared_points() as u64 + tuples.len() as u64 * coords.len().max(1) as u64;
     while let Some(tuple) = tuples.next(coords)? {
         let listed = if tuple.points.all() {
             count
         } else {
             tuple.points.count
         };
+        *work += (count + listed) as u64;
         tuple.deltas(listed, &mut deltas.x, &mut deltas.y)?;
         let scalar = tuple.scalar;
         if tuple.points.all() {
@@ -246,7 +253,10 @@ mod tests {
         let table = gvar_table(&[(16384, Some(vec![2, 0x01, 0, 2]), vec![10, 30], vec![4, 4])]);
         let gvar = Gvar::new(&table, 1).unwrap();
         let mut deltas = Deltas::default();
-        super::gvar(&gvar, 0, &[16384], &original, &[4], &mut deltas).unwrap();
+        let mut work = 0;
+        super::gvar(&gvar, 0, &[16384], &original, &[4], &mut deltas, &mut work).unwrap();
+        // One header of one axis, and a tuple of 5 points listing 2.
+        assert_eq!(work, 1 + 5 + 2);
         assert_eq!(deltas.total[0], [10.0, 4.0]);
         assert_eq!(deltas.total[1], [20.0, 4.0]);
         assert_eq!(deltas.total[2], [30.0, 4.0]);
@@ -255,11 +265,13 @@ mod tests {
         // Outside every contour, point 4 takes no inferred delta.
         assert_eq!(deltas.total[4], [0.0, 0.0]);
         // Halfway along the axis, the tuple's scalar halves every delta.
-        super::gvar(&gvar, 0, &[8192], &original, &[4], &mut deltas).unwrap();
+        super::gvar(&gvar, 0, &[8192], &original, &[4], &mut deltas, &mut work).unwrap();
         assert_eq!(deltas.total[1], [10.0, 2.0]);
         // At the default or the other side, nothing moves.
-        super::gvar(&gvar, 0, &[-8192], &original, &[4], &mut deltas).unwrap();
+        super::gvar(&gvar, 0, &[-8192], &original, &[4], &mut deltas, &mut work).unwrap();
         assert!(deltas.total.iter().all(|d| *d == [0.0, 0.0]));
+        // A header read and no tuple applied.
+        assert_eq!(work, 2 * 8 + 1);
     }
 
     #[test]
@@ -271,7 +283,8 @@ mod tests {
         ]);
         let gvar = Gvar::new(&table, 1).unwrap();
         let mut deltas = Deltas::default();
-        super::gvar(&gvar, 0, &[16384], &original, &[3], &mut deltas).unwrap();
+        let mut work = 0;
+        super::gvar(&gvar, 0, &[16384], &original, &[3], &mut deltas, &mut work).unwrap();
         assert_eq!(deltas.total, [[6.0, -5.0], [7.0, -5.0], [8.0, -4.0]]);
     }
 

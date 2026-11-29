@@ -39,12 +39,24 @@ pub struct Source<'a> {
     pub scalars: &'a [f32],
 }
 
-/// Draws `glyph` into `pen`, its stem hints into `hints`. O(o) for the o
-/// operators and operands it executes.
-pub fn outline(source: &Source, glyph: u16, hints: &mut Hints, pen: &mut Pen) -> Result<Info> {
+/// Draws `glyph` into `pen`, its stem hints into `hints`, and sets `work`
+/// to the operators and operands it executed, the charset entries a
+/// `seac` may search, and the operands `blend` read, whether it succeeds
+/// or fails. O(o + w) for the o operators and operands it executes and
+/// the w charset entries and blend operands.
+pub fn outline(
+    source: &Source,
+    glyph: u16,
+    hints: &mut Hints,
+    pen: &mut Pen,
+    work: &mut u64,
+) -> Result<Info> {
     hints.clear();
+    *work = 0;
     let mut machine = Machine::new(source, glyph, pen, Some(hints))?;
-    machine.glyph(glyph)?;
+    let drawn = machine.glyph(glyph);
+    *work = u64::from(machine.ops) + machine.extra;
+    drawn?;
     let bounds = machine.bounds;
     let valid = machine.hints_valid;
     machine.pen.close();
@@ -103,6 +115,9 @@ struct Machine<'s, 'p, 'o, 'h> {
     stems: usize,
     width_done: bool,
     ops: u32,
+    /// Work besides the operators and operands: the charset entries
+    /// `seac` may search and the operands `blend` reads.
+    extra: u64,
     local: Option<(Index, u32)>,
     vsindex: u16,
     in_seac: bool,
@@ -130,6 +145,7 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
             stems: 0,
             width_done: cff2,
             ops: 0,
+            extra: 0,
             local: None,
             vsindex: 0,
             in_seac: false,
@@ -289,6 +305,8 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
         if total > self.stack.len() {
             return Err(Error::Malformed("blend operands"));
         }
+        // Without regions a blend costs n but leaves the stack as it was.
+        self.extra += total as u64;
         let base = self.stack.len() - total;
         for value in 0..n {
             let mut sum = self.stack[base + value];
@@ -595,6 +613,8 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
             return Err(Error::Malformed("seac within seac"));
         }
         let [adx, ady, bchar, achar] = self.operands::<4>()?;
+        // Each glyph lookup may scan the whole charset.
+        self.extra += 2 * u64::from(self.source.cff.charstrings.count);
         let code = |value: f32| -> Result<u16> {
             let sid = standard_sid(value.clamp(0.0, 255.0) as u8);
             let glyph = self.source.cff.glyph_of_sid(self.source.data, sid);
@@ -740,8 +760,25 @@ pub mod tests {
         let mut out = Vec::new();
         let mut hints = Hints::default();
         let mut pen = Pen::new(&mut out, IDENTITY, 1000);
-        outline(&source, glyph, &mut hints, &mut pen)?;
+        let mut work = 0;
+        outline(&source, glyph, &mut hints, &mut pen, &mut work)?;
         Ok((out, hints))
+    }
+
+    /// The work of loading `glyph`, failed or not.
+    fn work(table: &[u8], cff2: bool, glyph: u16) -> u64 {
+        let cff = Cff::parse(table, cff2).unwrap();
+        let source = Source {
+            data: table,
+            cff: &cff,
+            store: None,
+            scalars: &[],
+        };
+        let mut out = Vec::new();
+        let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+        let mut work = 0;
+        let _ = outline(&source, glyph, &mut Hints::default(), &mut pen, &mut work);
+        work
     }
 
     #[test]
@@ -770,6 +807,8 @@ pub mod tests {
         ]);
         let table = cff1(&[vec![14], glyph], &[], &[]);
         let (commands, _) = run(&table, false, 1, &[]).unwrap();
+        // 12 operands and 6 operators.
+        assert_eq!(work(&table, false, 1), 18);
         assert_eq!(
             commands,
             [
@@ -968,10 +1007,13 @@ pub mod tests {
                 Command::Close,
             ]
         );
-        // A seac naming a code no glyph has fails.
+        // 6 items, 7 in each component, and two searches of 40 entries.
+        assert_eq!(work(&table, false, 1), 6 + 2 * 7 + 2 * 40);
+        // A seac naming a code no glyph has fails, its work counted.
         charstrings[1] = code(&[n(100), n(200), n(65), n(193), vec![14]]);
         let table = cff1(&charstrings, &[], &[]);
         assert!(run(&table, false, 1, &[]).is_err());
+        assert_eq!(work(&table, false, 1), 4 + 1 + 2 * 40);
     }
 
     #[test]
@@ -997,6 +1039,7 @@ pub mod tests {
             .chain([14])
             .collect();
         let table = cff1(&[vec![14], long], &[], &[]);
+        assert_eq!(work(&table, false, 1), u64::from(MAX_OPS) + 1);
         assert_eq!(
             run(&table, false, 1, &[]).map(|_| ()),
             Err(Error::Limit("charstring operations"))
