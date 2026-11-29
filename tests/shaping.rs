@@ -129,7 +129,6 @@ const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     ),
     ("--font-slant", "a HarfBuzz output option (synthetic slant)"),
     ("--font-bold", "a HarfBuzz output option (synthetic bold)"),
-    ("--font-funcs=ft", "another font backend's metrics"),
     ("--direction=t", "vertical layout (design.md, Tests)"),
     ("--direction=b", "vertical layout (design.md, Tests)"),
     ("--direction=T", "vertical layout (design.md, Tests)"),
