@@ -852,6 +852,78 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `prefix`, then `count` bytes of `fill`, then `suffix`, as one gzip
+/// member of a fixed-Huffman DEFLATE block that repeats `fill` by copies
+/// of 258 bytes at distance 1: a document of megabytes in kilobytes.
+fn gzip_run(prefix: &[u8], fill: u8, count: usize, suffix: &[u8]) -> Vec<u8> {
+    struct Bits {
+        out: Vec<u8>,
+        acc: u64,
+        used: u32,
+    }
+    impl Bits {
+        fn put(&mut self, value: u32, bits: u32) {
+            self.acc |= u64::from(value) << self.used;
+            self.used += bits;
+            while self.used >= 8 {
+                self.out.push(self.acc as u8);
+                self.acc >>= 8;
+                self.used -= 8;
+            }
+        }
+        /// A Huffman code, its first bit the most significant.
+        fn code(&mut self, value: u32, bits: u32) {
+            for i in (0..bits).rev() {
+                self.put((value >> i) & 1, 1);
+            }
+        }
+        fn literal(&mut self, byte: u8) {
+            match byte {
+                0..=143 => self.code(0x30 + u32::from(byte), 8),
+                _ => self.code(0x190 + u32::from(byte) - 144, 9),
+            }
+        }
+    }
+    let mut bits = Bits {
+        out: vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff],
+        acc: 0,
+        used: 0,
+    };
+    // BFINAL, then BTYPE 01: fixed Huffman codes.
+    bits.put(1, 1);
+    bits.put(1, 2);
+    prefix.iter().for_each(|&b| bits.literal(b));
+    let mut left = count;
+    if left > 0 {
+        bits.literal(fill);
+        left -= 1;
+    }
+    while left >= 258 {
+        // Length 258 is code 285, distance 1 code 0, neither with extra
+        // bits.
+        bits.code(0xc5, 8);
+        bits.code(0, 5);
+        left -= 258;
+    }
+    (0..left).for_each(|_| bits.literal(fill));
+    suffix.iter().for_each(|&b| bits.literal(b));
+    bits.code(0, 7);
+    bits.put(0, 7);
+    let mut crc = crate::compress::crc32(0, prefix);
+    let run = [fill; 1 << 16];
+    let mut left = count;
+    while left > 0 {
+        let n = left.min(run.len());
+        crc = crate::compress::crc32(crc, &run[..n]);
+        left -= n;
+    }
+    crc = crate::compress::crc32(crc, suffix);
+    let mut out = bits.out;
+    out.extend(crc.to_le_bytes());
+    out.extend(((prefix.len() + count + suffix.len()) as u32).to_le_bytes());
+    out
+}
+
 const GLYPHS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg">
   <rect id="glyph1" x="0" y="-1000" width="1000" height="1000"
         fill="var(--color0, yellow)"/>
@@ -904,6 +976,43 @@ fn svg_documents_are_gunzipped_and_parsed_once_per_face() {
     // A document that does not parse is ignored.
     let instance = face(&[(b"SVG ", svg_table(&[(1, 1, b"<svg")]))]);
     assert_eq!(draw(&instance, 1), Ok(Rendered::Absent));
+}
+
+#[test]
+fn a_faces_svg_documents_keep_at_most_128_mib_decoded() {
+    // Nine documents of 15 MiB each, gzipped, for glyphs 1 to 9, and a
+    // small one for glyph 10: eight fit within the 128 MiB a face keeps.
+    const SIZE: usize = 15 << 20;
+    let document = |glyph: u16| {
+        let prefix = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect id="glyph{glyph}" x="0" y="-1000"
+                 width="1000" height="1000"/><!--"#
+        );
+        let suffix = b"--></svg>";
+        let fill = SIZE - prefix.len() - suffix.len();
+        gzip_run(prefix.as_bytes(), b' ', fill, suffix)
+    };
+    let documents: Vec<Vec<u8>> = (1..=9).map(document).collect();
+    let small = br#"<svg xmlns="http://www.w3.org/2000/svg">
+        <rect id="glyph10" x="0" y="-1000" width="1000" height="1000"/></svg>"#;
+    let mut records: Vec<(u16, u16, &[u8])> = (1..=9)
+        .map(|glyph| (glyph, glyph, documents[glyph as usize - 1].as_slice()))
+        .collect();
+    records.push((10, 10, small));
+    let table = svg_table(&records);
+    assert!(table.len() < 4 << 20, "{}", table.len());
+    let glyphs = vec![vec![]; 11];
+    let instance = face_of(&glyphs, &[(b"SVG ", table.clone())]);
+    for glyph in 1..=8 {
+        assert!(matches!(draw(&instance, glyph), Ok(Rendered::Picture(_))));
+    }
+    // The ninth would pass the cap: it is not parsed, and the glyph falls
+    // to the next format, here none; the small one still fits.
+    assert_eq!(draw(&instance, 9), Ok(Rendered::Absent));
+    assert!(matches!(draw(&instance, 10), Ok(Rendered::Picture(_))));
+    // The cap is the face's: another face of the same table draws it.
+    let other = face_of(&glyphs, &[(b"SVG ", table)]);
+    assert!(matches!(draw(&other, 9), Ok(Rendered::Picture(_))));
 }
 
 #[test]
