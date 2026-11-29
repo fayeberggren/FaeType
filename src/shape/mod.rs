@@ -23,6 +23,7 @@ pub mod indic;
 pub mod joining;
 pub mod normalize;
 pub mod plan;
+pub mod syllable;
 pub mod tag;
 #[cfg(test)]
 mod tests;

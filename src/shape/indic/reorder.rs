@@ -249,7 +249,7 @@ fn sort(plan: &IndicPlan, buffer: &mut Buffer, start: usize, end: usize) -> usiz
 /// the font forms one of; a ZWNJ after the base takes `half` from the
 /// glyphs back to the consonant before it, as the specifications ask of
 /// consonant + halant + ZWNJ. Syllables are at most
-/// [`MAX_SYLLABLE`](super::MAX_SYLLABLE) glyphs and a dotted circle
+/// [`MAX_LENGTH`](super::super::syllable::MAX_LENGTH) glyphs and a dotted circle
 /// here. O(syllable² + syllable × lookups × rules).
 pub fn initial(plan: &IndicPlan, t: &Tables, buffer: &mut Buffer, start: usize, end: usize) {
     // Kannada's legacy Ra + halant + ZWJ asks for reph as Ra + ZWJ +

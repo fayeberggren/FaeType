@@ -27,18 +27,13 @@ use crate::tables::Tag;
 use crate::unicode::props::Script;
 
 use super::apply::Tables;
-use super::buffer::{Buffer, GlyphInfo, gprops};
+use super::buffer::{Buffer, GlyphInfo};
 use super::gsub;
 use super::normalize::nominal;
 use super::plan::Plan;
-use super::unicode;
+use super::syllable;
 use category::{Category, Position};
 use machine::Kind;
-
-/// The longest syllable reordering takes as one: longer ones are cut
-/// into pieces of this length, and their glyphs merged into one cluster
-/// (`docs/design.md`, Shaping, limits).
-pub const MAX_SYLLABLE: usize = 64;
 
 /// How a script's text asks for reph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,7 +277,7 @@ fn set_position(info: &mut GlyphInfo, position: Position) {
 
 /// The syllable's kind of a glyph.
 fn kind(info: &GlyphInfo) -> Kind {
-    Kind::from_u8(info.syllable & 0x0F)
+    Kind::from_u8(syllable::kind(info))
 }
 
 /// Whether normalisation keeps `u` whole, though Unicode decomposes it:
@@ -318,125 +313,15 @@ pub fn setup_masks(buffer: &mut Buffer) {
     }
 }
 
-/// The ends of the syllables of `buffer`, each a run of glyphs with one
-/// syllable value. O(n).
-fn syllable_ends(buffer: &Buffer) -> Vec<usize> {
-    let mut ends = Vec::new();
-    let mut start = 0;
-    while start < buffer.len() {
-        start = buffer.group_end(start, |a, b| a.syllable == b.syllable);
-        ends.push(start);
-    }
-    ends
-}
-
-/// Numbers the syllables, cutting those longer than [`MAX_SYLLABLE`]
-/// glyphs into pieces of that length, each a syllable of the same kind,
-/// after merging the long one's glyphs into one cluster so the cut is no
-/// break; serials run from 1 to 15 and wrap, so neighbours differ.
-/// O(n).
-fn number_syllables(buffer: &mut Buffer, syllables: &[(usize, Kind)]) {
-    let mut serial = 0u8;
-    let mut start = 0;
-    for &(end, kind) in syllables {
-        if end - start > MAX_SYLLABLE {
-            buffer.merge_clusters(start, end);
-        }
-        let mut piece = start;
-        while piece < end {
-            let piece_end = (piece + MAX_SYLLABLE).min(end);
-            serial = serial % 15 + 1;
-            for info in &mut buffer.info[piece..piece_end] {
-                info.syllable = serial << 4 | kind as u8;
-            }
-            piece = piece_end;
-        }
-        start = end;
-    }
-}
-
 /// Finds the run's syllables and marks each unsafe to break inside: the
 /// first pause, before any lookup of the shaper's. O(n).
 pub fn setup_syllables(buffer: &mut Buffer) {
     let categories: Vec<Category> = buffer.info.iter().map(category).collect();
-    let syllables = machine::syllables(&categories);
-    number_syllables(buffer, &syllables);
-    let mut start = 0;
-    for end in syllable_ends(buffer) {
-        buffer.unsafe_to_break(start, end);
-        start = end;
-    }
-}
-
-/// Whether a broken cluster starting with `info` takes a dotted circle:
-/// every one does but those of superscript and subscript digits, which
-/// are spacing characters that need no base.
-fn takes_dotted_circle(info: &GlyphInfo) -> bool {
-    info.category != crate::unicode::props::GeneralCategory::No
-}
-
-/// Puts a dotted circle at the start of each broken cluster, after a
-/// leading repha character, as the base its marks lack, when the face
-/// has one; its cluster, mask, and syllable are the cluster's first
-/// glyph's. Pieces the circle takes over [`MAX_SYLLABLE`] glyphs are cut
-/// again. O(n).
-fn insert_dotted_circles(buffer: &mut Buffer, t: &Tables, glyph: u16) {
-    if !buffer.info.iter().any(|info| kind(info) == Kind::Broken) {
-        return;
-    }
-    let mut circle = GlyphInfo::new(0x25CC, 0);
-    unicode::set_props(&mut circle, &mut buffer.scratch);
-    circle.glyph = glyph;
-    circle.glyph_props = if t.gdef.has_glyph_classes() {
-        t.glyph_props(glyph)
-    } else {
-        gprops::BASE_GLYPH
-    };
-    circle.shaper = Category::DottedCircle as u8;
-    set_position(&mut circle, Position::End);
-    buffer.clear_output();
-    let mut last = None;
-    let mut inserted = false;
-    while buffer.idx < buffer.len() && buffer.successful {
-        let first = *buffer.cur();
-        if last != Some(first.syllable)
-            && kind(&first) == Kind::Broken
-            && takes_dotted_circle(&first)
-        {
-            last = Some(first.syllable);
-            while buffer.idx < buffer.len()
-                && buffer.successful
-                && buffer.cur().syllable == first.syllable
-                && category(buffer.cur()) == Category::Repha
-            {
-                buffer.next_glyph();
-            }
-            let mut info = circle;
-            info.cluster = first.cluster;
-            info.mask = first.mask;
-            info.syllable = first.syllable;
-            buffer.output_info(info);
-            inserted = true;
-        } else {
-            last = Some(first.syllable);
-            buffer.next_glyph();
-        }
-    }
-    buffer.sync();
-    if inserted && buffer.successful {
-        let ends = syllable_ends(buffer);
-        if ends
-            .iter()
-            .scan(0, |start, &end| Some(end - std::mem::replace(start, end)))
-            .any(|len| len > MAX_SYLLABLE)
-        {
-            let syllables: Vec<(usize, Kind)> = ends
-                .iter()
-                .map(|&end| (end, kind(&buffer.info[end - 1])))
-                .collect();
-            number_syllables(buffer, &syllables);
-        }
-    }
+    let syllables: Vec<(usize, u8)> = machine::syllables(&categories)
+        .into_iter()
+        .map(|(end, kind)| (end, kind as u8))
+        .collect();
+    syllable::setup(buffer, &syllables);
 }
 
 /// The position a consonant's forms give it: below the base when the
@@ -494,11 +379,18 @@ pub fn initial_reordering(plan: &IndicPlan, glyphs: &RunGlyphs, t: &Tables, buff
             set_position(&mut buffer.info[i], found);
         }
     }
-    if let Some(circle) = glyphs.dotted_circle {
-        insert_dotted_circles(buffer, t, circle);
+    if let Some(glyph) = glyphs.dotted_circle {
+        let circle = syllable::DottedCircle {
+            glyph,
+            broken: Kind::Broken as u8,
+            category: Category::DottedCircle as u8,
+            position: Position::End as u8,
+            after: Some(Category::Repha as u8),
+        };
+        syllable::insert_dotted_circles(buffer, t, &circle);
     }
     let mut start = 0;
-    for end in syllable_ends(buffer) {
+    for end in syllable::ends(buffer) {
         if matches!(
             kind(&buffer.info[start]),
             Kind::Consonant | Kind::Vowel | Kind::Standalone | Kind::Broken
@@ -513,7 +405,7 @@ pub fn initial_reordering(plan: &IndicPlan, glyphs: &RunGlyphs, t: &Tables, buff
 /// syllable ([`reorder::finish`]). O(Σ syllable²).
 pub fn final_reordering(plan: &IndicPlan, glyphs: &RunGlyphs, buffer: &mut Buffer) {
     let mut start = 0;
-    for end in syllable_ends(buffer) {
+    for end in syllable::ends(buffer) {
         if !buffer.successful {
             break;
         }

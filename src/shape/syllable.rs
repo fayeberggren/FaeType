@@ -1,0 +1,249 @@
+//! Syllables of the syllabic shapers (`docs/design.md`, Shaping): each
+//! glyph's `syllable` holds its syllable's serial number (1–15,
+//! wrapping, so neighbours differ) above the syllable's kind, so lookups
+//! that apply within a syllable see where it ends; syllables longer than
+//! [`MAX_LENGTH`] glyphs are cut; and a broken syllable, whose marks have
+//! no base, takes a dotted circle as its base.
+
+use super::apply::Tables;
+use super::buffer::{Buffer, GlyphInfo, gprops};
+use super::unicode;
+
+/// The longest syllable reordering takes as one: longer ones are cut
+/// into pieces of this length, and their glyphs merged into one cluster
+/// (`docs/design.md`, Shaping, limits).
+pub const MAX_LENGTH: usize = 64;
+
+/// The kind of the syllable `info` belongs to, the shaper's own value.
+pub fn kind(info: &GlyphInfo) -> u8 {
+    info.syllable & 0x0F
+}
+
+/// The ends of the syllables of `buffer`, each a run of glyphs with one
+/// syllable value. O(n).
+pub fn ends(buffer: &Buffer) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut start = 0;
+    while start < buffer.len() {
+        start = buffer.group_end(start, |a, b| a.syllable == b.syllable);
+        ends.push(start);
+    }
+    ends
+}
+
+/// Numbers the syllables, given as each one's end and kind, cutting
+/// those longer than [`MAX_LENGTH`] glyphs into pieces of that length,
+/// each a syllable of the same kind, after merging the long one's glyphs
+/// into one cluster so the cut is no break. O(n).
+fn number(buffer: &mut Buffer, syllables: &[(usize, u8)]) {
+    let mut serial = 0u8;
+    let mut start = 0;
+    for &(end, kind) in syllables {
+        if end - start > MAX_LENGTH {
+            buffer.merge_clusters(start, end);
+        }
+        let mut piece = start;
+        while piece < end {
+            let piece_end = (piece + MAX_LENGTH).min(end);
+            serial = serial % 15 + 1;
+            for info in &mut buffer.info[piece..piece_end] {
+                info.syllable = serial << 4 | (kind & 0x0F);
+            }
+            piece = piece_end;
+        }
+        start = end;
+    }
+}
+
+/// Numbers the run's syllables, given as each one's end and kind in
+/// order, as [`number`] does, and marks each unsafe to break inside.
+/// O(n).
+pub fn setup(buffer: &mut Buffer, syllables: &[(usize, u8)]) {
+    number(buffer, syllables);
+    let mut start = 0;
+    for end in ends(buffer) {
+        buffer.unsafe_to_break(start, end);
+        start = end;
+    }
+}
+
+/// How a shaper inserts dotted circles.
+#[derive(Clone, Copy, Debug)]
+pub struct DottedCircle {
+    /// The face's glyph for U+25CC.
+    pub glyph: u16,
+    /// The kind of syllable that takes one.
+    pub broken: u8,
+    /// The circle's category and position, the shaper's own values.
+    pub category: u8,
+    pub position: u8,
+    /// The category of the leading glyphs, such as a reph, the circle
+    /// goes after.
+    pub after: Option<u8>,
+}
+
+/// Whether a broken syllable starting with `info` takes a dotted circle:
+/// every one does but those of superscript and subscript digits, which
+/// are spacing characters that need no base.
+fn takes_dotted_circle(info: &GlyphInfo) -> bool {
+    info.category != crate::unicode::props::GeneralCategory::No
+}
+
+/// Puts a dotted circle at the start of each syllable of `circle`'s
+/// broken kind, after its leading glyphs of `circle.after`, as the base
+/// its marks lack; its cluster, mask, and syllable are the syllable's
+/// first glyph's, and its glyph class `GDEF`'s, or a base's without one.
+/// Pieces the circle takes over [`MAX_LENGTH`] glyphs are cut again.
+/// Returns whether a circle was inserted. O(n).
+pub fn insert_dotted_circles(buffer: &mut Buffer, t: &Tables, circle: &DottedCircle) -> bool {
+    if !buffer.info.iter().any(|info| kind(info) == circle.broken) {
+        return false;
+    }
+    let mut template = GlyphInfo::new(0x25CC, 0);
+    unicode::set_props(&mut template, &mut buffer.scratch);
+    template.glyph = circle.glyph;
+    template.glyph_props = if t.gdef.has_glyph_classes() {
+        t.glyph_props(circle.glyph)
+    } else {
+        gprops::BASE_GLYPH
+    };
+    template.shaper = circle.category;
+    template.shaper_position = circle.position;
+    buffer.clear_output();
+    let mut last = None;
+    let mut inserted = false;
+    while buffer.idx < buffer.len() && buffer.successful {
+        let first = *buffer.cur();
+        if last != Some(first.syllable)
+            && kind(&first) == circle.broken
+            && takes_dotted_circle(&first)
+        {
+            last = Some(first.syllable);
+            while buffer.idx < buffer.len()
+                && buffer.successful
+                && buffer.cur().syllable == first.syllable
+                && Some(buffer.cur().shaper) == circle.after
+            {
+                buffer.next_glyph();
+            }
+            buffer.output_info(GlyphInfo {
+                cluster: first.cluster,
+                mask: first.mask,
+                syllable: first.syllable,
+                ..template
+            });
+            inserted = true;
+        } else {
+            last = Some(first.syllable);
+            buffer.next_glyph();
+        }
+    }
+    buffer.sync();
+    if inserted && buffer.successful {
+        let ends = ends(buffer);
+        if ends
+            .iter()
+            .scan(0, |start, &end| Some(end - std::mem::replace(start, end)))
+            .any(|len| len > MAX_LENGTH)
+        {
+            let syllables: Vec<(usize, u8)> = ends
+                .iter()
+                .map(|&end| (end, kind(&buffer.info[end - 1])))
+                .collect();
+            number(buffer, &syllables);
+        }
+    }
+    inserted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shape::accel::GSUB;
+    use crate::shape::buffer::Direction;
+    use crate::tables::layout::Gdef;
+
+    fn buffer(codepoints: &[u32]) -> Buffer {
+        let mut buffer = Buffer::new(codepoints.len(), Direction::LeftToRight);
+        buffer.info = codepoints
+            .iter()
+            .enumerate()
+            .map(|(i, &u)| GlyphInfo::new(u, i as u32))
+            .collect();
+        buffer
+    }
+
+    #[test]
+    fn long_syllables_are_cut_and_serials_wrap() {
+        let mut b = buffer(&[0x61; 150]);
+        setup(&mut b, &[(10, 1), (140, 2), (150, 3)]);
+        assert_eq!(ends(&b), [10, 74, 138, 140, 150]);
+        // The long syllable's glyphs share a cluster; its pieces keep its
+        // kind.
+        assert!(b.info[10..140].iter().all(|i| i.cluster == 10));
+        assert!(b.info[10..140].iter().all(|i| kind(i) == 2));
+        let serials: Vec<u8> = ends(&b)
+            .iter()
+            .map(|&e| b.info[e - 1].syllable >> 4)
+            .collect();
+        assert_eq!(serials, [1, 2, 3, 4, 5]);
+        let mut b = buffer(&[0x61; 16]);
+        let one_each: Vec<(usize, u8)> = (1..=16).map(|end| (end, 0)).collect();
+        setup(&mut b, &one_each);
+        assert_eq!(b.info[14].syllable >> 4, 15);
+        assert_eq!(b.info[15].syllable >> 4, 1);
+    }
+
+    #[test]
+    fn broken_syllables_take_a_dotted_circle() {
+        let t = Tables {
+            which: GSUB,
+            data: &[],
+            lookups: &[],
+            gdef: Gdef::default(),
+            store: None,
+            scalars: &[],
+            ppem: 0,
+            upem: 1000,
+        };
+        // A syllable of kind 0, then two broken ones of kind 1, the second
+        // led by a glyph of category 5 the circle goes after.
+        let mut b = buffer(&[0x1780, 0x17B7, 0x17B7, 0x17CC, 0x17BB]);
+        setup(&mut b, &[(2, 0), (3, 1), (5, 1)]);
+        b.info[3].shaper = 5;
+        let circle = DottedCircle {
+            glyph: 9,
+            broken: 1,
+            category: 7,
+            position: 8,
+            after: Some(5),
+        };
+        assert!(insert_dotted_circles(&mut b, &t, &circle));
+        let glyphs: Vec<(u32, u32, u8)> = b
+            .info
+            .iter()
+            .map(|i| (i.codepoint, i.cluster, i.shaper))
+            .collect();
+        assert_eq!(
+            glyphs,
+            [
+                (0x1780, 0, 0),
+                (0x17B7, 1, 0),
+                (0x25CC, 2, 7),
+                (0x17B7, 2, 0),
+                (0x17CC, 3, 5),
+                (0x25CC, 3, 7),
+                (0x17BB, 4, 0),
+            ]
+        );
+        assert_eq!(b.info[2].syllable, b.info[3].syllable);
+        assert_eq!(b.info[5].glyph, 9);
+        assert_eq!(b.info[5].shaper_position, 8);
+        assert_eq!(b.info[5].glyph_props, gprops::BASE_GLYPH);
+        // A run without broken syllables is left alone.
+        let mut b = buffer(&[0x1780]);
+        setup(&mut b, &[(1, 0)]);
+        assert!(!insert_dotted_circles(&mut b, &t, &circle));
+        assert_eq!(b.len(), 1);
+    }
+}
