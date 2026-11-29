@@ -272,9 +272,35 @@ fn hieroglyph(scan: &mut Scan) -> bool {
     true
 }
 
+/// The hieroglyph cluster from `scan`: its end, or, when there is none,
+/// where the segment beginnings it read end, before which no position
+/// among them starts one either. O(those read).
+fn hieroglyph_cluster(mut scan: Scan) -> Result<usize, usize> {
+    if !hieroglyph(&mut scan) {
+        return Err(scan.end());
+    }
+    loop {
+        let mut next = scan;
+        if !(next.take(&[J]) && hieroglyph(&mut next)) {
+            break;
+        }
+        scan = next;
+    }
+    scan.take(&[J]);
+    Ok(scan.end())
+}
+
 /// The end of the longest cluster of `kind` from `at`, if any is longer
-/// than nothing. O(the characters read).
-fn longest(units: &[Unit], skips: &[Skip], kind: Kind, at: usize) -> Option<usize> {
+/// than nothing; `no_hieroglyph_before` is where a failed hieroglyph
+/// scan stopped, so a run of segment beginnings without a hieroglyph is
+/// read once. O(the characters read).
+fn longest(
+    units: &[Unit],
+    skips: &[Skip],
+    kind: Kind,
+    at: usize,
+    no_hieroglyph_before: &mut usize,
+) -> Option<usize> {
     let mut scan = Scan { units, skips, at };
     let end = match kind {
         Kind::Standard => cluster(scan, false).0,
@@ -296,35 +322,32 @@ fn longest(units: &[Unit], skips: &[Skip], kind: Kind, at: usize) -> Option<usiz
             modifiers(&mut scan);
             Some(scan.end())
         }
-        Kind::Hieroglyph => {
-            if !hieroglyph(&mut scan) {
-                return None;
+        Kind::Hieroglyph if at < *no_hieroglyph_before => None,
+        Kind::Hieroglyph => match hieroglyph_cluster(scan) {
+            Ok(end) => Some(end),
+            Err(until) => {
+                *no_hieroglyph_before = until;
+                None
             }
-            loop {
-                let mut next = scan;
-                if !(next.take(&[J]) && hieroglyph(&mut next)) {
-                    break;
-                }
-                scan = next;
-            }
-            scan.take(&[J]);
-            Some(scan.end())
-        }
+        },
         Kind::NonCluster => None,
     };
     end.filter(|&end| end > at)
 }
 
 /// The clusters of `units`: each one's end and kind, in order, covering
-/// every position. O(n).
+/// every position. Each scan reads at most the cluster it matches and a
+/// character or two beyond, the chosen cluster is the longest, and a
+/// failed hieroglyph scan is not repeated inside what it read. O(n).
 pub fn syllables(units: &[Unit]) -> Vec<(usize, Kind)> {
     let skips = skips(units);
     let mut out = Vec::new();
     let mut at = 0;
+    let mut no_hieroglyph_before = 0;
     while at < units.len() {
         let mut best = (at + 1, Kind::NonCluster);
         for kind in &Kind::ALL[..Kind::ALL.len() - 1] {
-            if let Some(end) = longest(units, &skips, *kind, at) {
+            if let Some(end) = longest(units, &skips, *kind, at, &mut no_hieroglyph_before) {
                 if end > best.0 || (end == best.0 && best.1 == Kind::NonCluster) {
                     best = (end, *kind);
                 }
@@ -440,5 +463,17 @@ mod tests {
         assert_eq!(kinds(&run).last(), Some(&(100_001, Kind::Standard)));
         let run = vec![VAbv; 100_000];
         assert_eq!(kinds(&run), [(100_000, Kind::Broken)]);
+        // Segment beginnings without a hieroglyph are read once, each a
+        // character outside any cluster; with one after them, they are
+        // one cluster.
+        let mut run = vec![SB; 100_000];
+        let found = kinds(&run);
+        assert_eq!(found.len(), 100_000);
+        assert!(found.iter().all(|&(_, kind)| kind == Kind::NonCluster));
+        run.push(G);
+        assert_eq!(kinds(&run), [(100_001, Kind::Hieroglyph)]);
+        let mut run = vec![G, J];
+        run.extend([SB; 100_000]);
+        assert_eq!(kinds(&run)[0], (2, Kind::Hieroglyph));
     }
 }
