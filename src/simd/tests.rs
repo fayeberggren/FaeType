@@ -87,9 +87,10 @@ fn matches_the_reference_on_fuzzed_cells() {
         let rule = [FillRule::NonZero, FillRule::EvenOdd][random.below(2) as usize];
         let supersample = random.below(2) == 0;
         let job = job(width, height, rule, supersample, random.signed(3));
-        // Magnitudes within 2²² keep every sum of a 1200-cell subrow
-        // within 32 bits, as accumulation's do.
-        let bound = [FULL / 2, 2 * FULL, 1 << 22][random.below(3) as usize];
+        // Magnitudes within 2²⁰ keep every sum of a 1200-cell subrow,
+        // from a winding of at most 3, within 32 bits, as accumulation's
+        // are, so the reference does not overflow.
+        let bound = [FULL / 2, 2 * FULL, 1 << 20][random.below(3) as usize];
         let sparse = random.below(2) == 0;
         let start = random.below(8) as usize;
         let count = job.stride() as usize * job.rows() as usize;
@@ -105,6 +106,38 @@ fn matches_the_reference_on_fuzzed_cells() {
         }
         let stride = width as usize + random.below(9) as usize;
         check(&job, &cells[start..], stride, random.below(16) as usize);
+    }
+}
+
+/// Sums and products past 32 bits, `abs(i32::MIN)`, coverage outside a
+/// byte, and rows that overlap or coincide, where the reference wraps,
+/// keeps a value's low byte, and lets a later row overwrite an earlier
+/// one, and every kernel must do the same.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the reference panics on overflow under debug assertions"
+)]
+fn wraps_and_truncates_as_the_reference_does() {
+    let mut random = Random(0x2545_f491_4f6c_dd1d);
+    let extremes = [i32::MIN, i32::MAX, 1 << 30, -(1 << 30), FULL, -FULL, 0, 0];
+    let windings = [0, 1, -1, 1 << 15, -(1 << 15), i32::MAX, i32::MIN];
+    for _ in 0..3000 {
+        let width = 1 + random.below(40) as u32;
+        let height = 1 + random.below(4) as u32;
+        let rule = [FillRule::NonZero, FillRule::EvenOdd][random.below(2) as usize];
+        let winding = windings[random.below(windings.len() as u64) as usize];
+        let job = job(width, height, rule, random.below(2) == 0, winding);
+        let count = job.stride() as usize * job.rows() as usize;
+        let cells: Vec<i32> = (0..count)
+            .map(|_| match random.below(3) {
+                0 => random.next() as i32,
+                _ => extremes[random.below(extremes.len() as u64) as usize],
+            })
+            .collect();
+        let strides = [0, width as usize / 2, width as usize, width as usize + 5];
+        let stride = strides[random.below(4) as usize];
+        check(&job, &cells, stride, random.below(4) as usize);
     }
 }
 
@@ -131,6 +164,9 @@ fn matches_the_reference_on_the_test_fonts_glyphs() {
                 let (left, top) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
                 let width = (-(-x1).div_euclid(UNIT) - left) as u32;
                 let height = (-(-y1).div_euclid(UNIT) - top) as u32;
+                if width == 0 || height == 0 {
+                    continue;
+                }
                 for (factor, supersample) in [(1, false), (4, true)] {
                     lines.clear();
                     polygons.lines_within([left * UNIT, top * UNIT], factor, &mut lines, u64::MAX);
