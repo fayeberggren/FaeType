@@ -3,9 +3,9 @@
 //! builder: accumulation, one invocation per walk, adding each cell's area
 //! and cover with atomic integer adds, and resolution, one invocation per
 //! coverage row, writing four 8-bit values per word. Both read a
-//! [`RasterBatch`]'s words and the scratch, and do the CPU executor's
-//! integer arithmetic ([`super::accumulate`], [`super::resolve`])
-//! operation for operation, so their coverage equals
+//! [`RasterBatch`]'s words and the scratch, and give the CPU executor's
+//! integer results ([`super::accumulate`], [`super::resolve`]) value for
+//! value, so their coverage equals
 //! [`CpuRasterizer`](super::CpuRasterizer)'s bit for bit; integer addition
 //! is associative, so the order of the adds does not matter. A strip of
 //! [`crate::strips`] is a job like any other, its rows' sums starting from

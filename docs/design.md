@@ -986,7 +986,7 @@ lowered. What the rows count beyond their names:
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | 4.5 × over | 4.6 × over |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0.6 ×) | within (0.6 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 4.3 × over | 3.5 × over |
-| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | 1.1 × over | within (0.9 ×) |
+| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | 1.10 × over | within (0.9 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 10.5 × over | 8.9 × over |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 3.0 × over | 2.5 × over |
 | Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 2.9 × over | 2.2 × over |
