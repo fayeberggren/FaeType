@@ -40,34 +40,50 @@ use faetype::tables::math::{
     Axis, Constant, Corner, MAX_PARTS, MAX_REPETITIONS, MathTable, Stretched,
 };
 
-/// Each font: its reference's set, and its path under `target/data/`.
-const FONTS: [(&str, &str); 9] = [
+/// Each font: its reference's set, its path under `target/data/`, and how
+/// many constructions of [`STRETCHED`] it has, so that a font that
+/// stretches none by mistake fails.
+const FONTS: [(&str, &str, usize); 9] = [
     (
         "stix-two",
         "stix-two/fonts/static_otf/STIXTwoMath-Regular.otf",
+        23,
     ),
     (
         "lm-math",
         "lm-math/latinmodern-math-1959/otf/latinmodern-math.otf",
+        21,
     ),
-    ("harfbuzz", "harfbuzz/test/api/fonts/math-variations.ttf"),
-    ("harfbuzz", "harfbuzz/test/api/fonts/MathTestFontFull.otf"),
-    ("harfbuzz", "harfbuzz/test/api/fonts/MathTestFontEmpty.otf"),
+    ("harfbuzz", "harfbuzz/test/api/fonts/math-variations.ttf", 0),
+    (
+        "harfbuzz",
+        "harfbuzz/test/api/fonts/MathTestFontFull.otf",
+        12,
+    ),
+    (
+        "harfbuzz",
+        "harfbuzz/test/api/fonts/MathTestFontEmpty.otf",
+        0,
+    ),
     (
         "harfbuzz",
         "harfbuzz/test/api/fonts/MathTestFontPartial1.otf",
+        0,
     ),
     (
         "harfbuzz",
         "harfbuzz/test/api/fonts/MathTestFontPartial2.otf",
+        0,
     ),
     (
         "harfbuzz",
         "harfbuzz/test/api/fonts/MathTestFontPartial3.otf",
+        0,
     ),
     (
         "harfbuzz",
         "harfbuzz/test/api/fonts/MathTestFontPartial4.otf",
+        0,
     ),
 ];
 
@@ -131,7 +147,8 @@ struct Section {
     constructions: BTreeMap<(char, u16), Construction>,
 }
 
-/// The sections of reference `text`. O(n) for n lines.
+/// The sections of reference `text`, or the first line that breaks its
+/// format. O(n) for n lines.
 fn parse(text: &str) -> Result<(u16, Vec<Section>), String> {
     let mut upem = 0;
     let mut sections: Vec<Section> = Vec::new();
@@ -139,6 +156,18 @@ fn parse(text: &str) -> Result<(u16, Vec<Section>), String> {
     let glyph = |field: &str| field.parse::<u16>().map_err(|e| format!("{field}: {e}"));
     for line in text.lines() {
         let fields: Vec<&str> = line.split(' ').collect();
+        // The fewest fields each kind of line has.
+        let least = match fields[0] {
+            "location" => 1,
+            "upem" | "extended" | "overlap" => 2,
+            "variants" => 3,
+            "kern" | "assembly" => 4,
+            "device" => 5,
+            _ => 3,
+        };
+        if fields.len() < least {
+            return Err(format!("a short line: {line}"));
+        }
         if fields[0] == "upem" {
             upem = glyph(fields[1])?;
             continue;
@@ -193,7 +222,11 @@ fn parse(text: &str) -> Result<(u16, Vec<Section>), String> {
                     .iter()
                     .position(|(name, _)| *name == fields[2])
                     .ok_or("a kern corner")?;
-                let split = fields.iter().position(|f| *f == ";").ok_or("a kern line")?;
+                let split = fields
+                    .iter()
+                    .position(|f| *f == ";")
+                    .filter(|&split| split >= 3)
+                    .ok_or("a kern line")?;
                 let heights = fields[3..split]
                     .iter()
                     .map(|f| number(f))
@@ -231,6 +264,9 @@ fn parse(text: &str) -> Result<(u16, Vec<Section>), String> {
                 let mut parts = Vec::new();
                 for part in &fields[4..] {
                     let p: Vec<&str> = part.split(':').collect();
+                    if p.len() != 5 {
+                        return Err(format!("a part {part}"));
+                    }
                     parts.push((
                         glyph(p[0])?,
                         number(p[1])?,
@@ -376,8 +412,9 @@ fn axis_letter(axis: Axis) -> char {
     }
 }
 
-/// Checks every glyph's constructions and the minimum overlap. O(g + n)
-/// for g glyphs and n variant and part records.
+/// Checks every glyph's constructions and the minimum overlap.
+/// O(g log c + n) for g glyphs, c glyphs with constructions, and n variant
+/// and part records.
 fn variants(
     math: &MathTable,
     glyphs: u16,
@@ -441,6 +478,14 @@ fn variants(
 /// `instance`. O(log n).
 fn record_value(math: &MathTable, instance: &FaceInstance, record: &str) -> Result<f32, String> {
     let fields: Vec<&str> = record.split(':').collect();
+    let least = match fields[0] {
+        "height" | "kern" => 4,
+        "assembly" => 3,
+        _ => 2,
+    };
+    if fields.len() < least {
+        return Err(format!("a record {record}"));
+    }
     let glyph = || fields[1].parse::<u16>().map_err(|e| e.to_string());
     let info = math.glyph_info();
     let kern = |index: &str| -> Result<_, String> {
@@ -501,7 +546,7 @@ fn devices(instance: &FaceInstance, upem: u16, section: &Section) -> Result<(), 
         for ppem in start.saturating_sub(1).max(1)..=end.saturating_add(1) {
             let math = instance.math(f32::from(ppem)).ok_or("no MATH table")?;
             let pixels = match ppem.checked_sub(*start) {
-                Some(i) if ppem <= *end => deltas[usize::from(i)],
+                Some(i) if ppem <= *end => *deltas.get(usize::from(i)).ok_or("too few deltas")?,
                 _ => 0,
             };
             let units = (pixels * i64::from(upem) / i64::from(ppem)) as f64;
@@ -667,13 +712,21 @@ fn compare(stretched: Stretched, expected: &Expected) -> Result<(), String> {
     }
 }
 
-/// Stretches each construction of [`STRETCHED`] at 20 sizes. O(c × 20 ×
-/// the stretch).
-fn stretch(name: &str, instance: &FaceInstance, upem: u16, section: &Section, report: &mut Report) {
+/// Stretches each construction of [`STRETCHED`] at 20 sizes, and checks
+/// that there are `constructions` of them. O(c × 20 × the stretch).
+fn stretch(
+    name: &str,
+    instance: &FaceInstance,
+    upem: u16,
+    section: &Section,
+    constructions: usize,
+    report: &mut Report,
+) {
     let Some(math) = instance.math(f32::from(upem)) else {
         report.check(name, Err("no MATH table".into()));
         return;
     };
+    let mut stretched = 0;
     let min = section.overlap.unwrap_or(0.0);
     for c in STRETCHED.chars() {
         let Some(glyph) = instance.glyph(c) else {
@@ -683,6 +736,7 @@ fn stretch(name: &str, instance: &FaceInstance, upem: u16, section: &Section, re
             let Some(construction) = section.constructions.get(&(axis_letter(axis), glyph)) else {
                 continue;
             };
+            stretched += 1;
             for i in 0..20 {
                 let target = f64::from(upem) * 0.4 * 1.25f64.powi(i);
                 let target = target as f32;
@@ -700,6 +754,13 @@ fn stretch(name: &str, instance: &FaceInstance, upem: u16, section: &Section, re
             }
         }
     }
+    report.check(
+        format_args!("{name}: stretched constructions"),
+        match stretched == constructions {
+            true => Ok(()),
+            false => Err(format!("{stretched}, not {constructions}")),
+        },
+    );
 }
 
 fn main() -> ExitCode {
@@ -709,7 +770,7 @@ fn main() -> ExitCode {
         failed: Vec::new(),
         not_run: Vec::new(),
     };
-    for (set, path) in FONTS {
+    for (set, path, constructions) in FONTS {
         let file = Path::new(path).file_name().unwrap().to_string_lossy();
         let reference = data.join("math").join(set).join(format!("{file}.txt"));
         let (Ok(text), Ok(bytes)) = (fs::read_to_string(&reference), fs::read(data.join(path)))
@@ -762,7 +823,7 @@ fn main() -> ExitCode {
                 devices(&instance, upem, section),
             );
             if section.settings.is_empty() {
-                stretch(&name, &instance, upem, section, &mut report);
+                stretch(&name, &instance, upem, section, constructions, &mut report);
             }
         }
     }
