@@ -24,6 +24,13 @@
 //! the same tables: each WOFF and WOFF2 face must decode to the TTF's
 //! glyphs, advances, and character mapping exactly.
 //!
+//! **Limits.** Every glyph of every face of the HarfBuzz, KaTeX,
+//! color-fonts, and Noto Color Emoji font files and of `tests/fonts/`, at
+//! the default location, each axis's extremes,
+//! and each named instance, must load within [`MAX_WORK`] /
+//! [`WORK_MARGIN`] of decoder work, so the limit keeps that margin over
+//! real fonts. It prints its own count and the heaviest glyph.
+//!
 //! A suite whose data is absent prints "not run".
 
 use std::borrow::Cow;
@@ -32,9 +39,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::flatten::{self, Polygons};
-use faetype::outline::{Command, IDENTITY};
+use faetype::outline::{Command, IDENTITY, MAX_WORK};
 use faetype::overlap;
 use faetype::tables::Tag;
 
@@ -606,6 +616,140 @@ fn containers(data: &Path, report: &mut Report) -> Vec<String> {
     Vec::new()
 }
 
+/// The font sets the limits suite reads, under `target/data/`.
+const LIMIT_SETS: [&str; 4] = [
+    "harfbuzz/test",
+    "katex/fonts",
+    "color-fonts/fonts",
+    "noto-emoji/fonts",
+];
+
+/// The margin every real glyph keeps under [`MAX_WORK`]: the heaviest,
+/// glyph 1042 of color-fonts' noto_flags CFF build, spends 48,871.
+const WORK_MARGIN: u64 = 64;
+
+/// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
+/// the TTFs' copies. O(f log f) for f files.
+fn font_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            font_files(&path, out);
+        } else if path.extension().is_some_and(|extension| {
+            ["ttf", "otf", "ttc", "otc"].contains(&extension.to_string_lossy().as_ref())
+        }) {
+            out.push(path);
+        }
+    }
+}
+
+/// The heaviest glyph seen, and where.
+#[derive(Default)]
+struct Heaviest {
+    work: u64,
+    what: String,
+}
+
+/// The default location, each axis's extremes, and each named instance
+/// of `face`. O(a × n) for a axes and n named instances.
+fn locations(face: &Face) -> Vec<Vec<(Tag, f32)>> {
+    let mut locations = vec![Vec::new()];
+    for axis in face.axes() {
+        locations.push(vec![(axis.tag, axis.min)]);
+        locations.push(vec![(axis.tag, axis.max)]);
+    }
+    for instance in face.named_instances() {
+        let settings = face.axes().iter().map(|axis| axis.tag);
+        locations.push(settings.zip(instance.coordinates.iter().copied()).collect());
+    }
+    locations
+}
+
+/// Every glyph of `path`'s faces, named `name`, at each location against
+/// the limits. O(f × l × g × w) for f faces, l locations, g glyphs, and w
+/// work units each.
+fn check_limits(path: &Path, name: &str, report: &mut Report, heaviest: &mut Heaviest) {
+    let data = fs::read(path).unwrap();
+    let faces = faetype::container::faces(&data).unwrap_or(1);
+    let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data);
+    let mut scratch = Scratch::default();
+    let mut commands = Vec::new();
+    for index in 0..faces {
+        let Ok(face) = Face::parse_shared(bytes.clone(), index) else {
+            continue;
+        };
+        let face = Arc::new(face);
+        for location in locations(&face) {
+            let instance = FaceInstance::new(face.clone(), &location);
+            for glyph in 0..face.glyph_count {
+                commands.clear();
+                let loaded = instance.outline(glyph, IDENTITY, &mut scratch, &mut commands);
+                let work = scratch.work();
+                let what = || format!("{name} face {index} at {location:?} glyph {glyph}");
+                if work > heaviest.work {
+                    *heaviest = Heaviest { work, what: what() };
+                }
+                report.check(match loaded {
+                    Err(faetype::tables::Error::Limit(limit)) => {
+                        Err(format!("{}: over the {limit} limit", what()))
+                    }
+                    _ if work > MAX_WORK / WORK_MARGIN => Err(format!(
+                        "{}: {work} units of work, within {WORK_MARGIN} times the limit",
+                        what()
+                    )),
+                    _ => Ok(()),
+                });
+            }
+        }
+    }
+}
+
+/// The limits suite, its files shared among the CPUs. O(as for
+/// [`check_limits`] over every file).
+fn limits(data: &Path, root: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
+    let mut files = Vec::new();
+    let mut not_run = Vec::new();
+    for set in LIMIT_SETS {
+        let dir = data.join(set);
+        if !dir.is_dir() {
+            not_run.push(format!("limits: {} is absent", dir.display()));
+        }
+        font_files(&dir, &mut files);
+    }
+    font_files(&root.join("tests/fonts"), &mut files);
+    let name = |path: &Path| {
+        let relative = path.strip_prefix(data).or_else(|_| path.strip_prefix(root));
+        relative.unwrap_or(path).display().to_string()
+    };
+    let next = AtomicUsize::new(0);
+    let merged = Mutex::new((Report::default(), Heaviest::default()));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let (mut own, mut heaviest) = (Report::default(), Heaviest::default());
+                while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    check_limits(path, &name(path), &mut own, &mut heaviest);
+                }
+                let mut merged = merged.lock().unwrap();
+                merged.0.passed += own.passed;
+                merged.0.failed.extend(own.failed);
+                if heaviest.work > merged.1.work {
+                    merged.1 = heaviest;
+                }
+            });
+        }
+    });
+    let (own, heaviest) = merged.into_inner().unwrap();
+    report.passed += own.passed;
+    report.failed.extend(own.failed);
+    (not_run, heaviest)
+}
+
 /// O(the suites').
 fn main() -> ExitCode {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -613,10 +757,12 @@ fn main() -> ExitCode {
     let mut report = Report::default();
     let mut not_run = references(&data, root, &mut report);
     not_run.extend(containers(&data, &mut report));
-    for reason in &not_run {
+    let mut bounded = Report::default();
+    let (limits_not_run, heaviest) = limits(&data, root, &mut bounded);
+    for reason in not_run.iter().chain(&limits_not_run) {
         println!("outlines: not run: {reason}");
     }
-    for failure in report.failed.iter().take(60) {
+    for failure in report.failed.iter().chain(&bounded.failed).take(60) {
         println!("FAILED: {failure}");
     }
     println!(
@@ -626,7 +772,15 @@ fn main() -> ExitCode {
         not_run.len(),
         report.flagged
     );
-    if report.failed.is_empty() {
+    println!(
+        "outlines: limits: {} passed, {} failed, {} not run; the heaviest load spends {} ({})",
+        bounded.passed,
+        bounded.failed.len(),
+        limits_not_run.len(),
+        heaviest.work,
+        heaviest.what
+    );
+    if report.failed.is_empty() && bounded.failed.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

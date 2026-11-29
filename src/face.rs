@@ -27,8 +27,8 @@ use super::container::{self, Format};
 use super::fit::{self, Globals, Mode, blues::Blues};
 use super::flatten::{self, Polygons};
 use super::outline::{
-    Command, Hints, IDENTITY, Info, Kind, Pen, Point, Setting, Transform, apply, cff, glyf,
-    variation,
+    Command, Hints, IDENTITY, Info, Kind, MAX_WORK, Pen, Point, Setting, Transform, Work, apply,
+    cff, glyf, variation,
 };
 use super::overlap;
 use super::raster::{Line, Raster, SUPERSAMPLE, UNIT};
@@ -479,14 +479,11 @@ pub struct Scratch {
 }
 
 impl Scratch {
-    /// The decoder work of the last [`FaceInstance::outline`] with it,
-    /// whether it succeeded or failed, each part counted as the decoder
-    /// reaches it: for `glyf`, the glyphs its tree visited, the component
-    /// records, contour ends, and points it read, and its `gvar` shared
-    /// point numbers and tuples' axes, points, and deltas; for CFF and
-    /// CFF2, the charstring operators and operands it executed, the charset
-    /// entries `seac` may search, and the operands `blend` read; 0 for a
-    /// glyph past `maxp`'s count.
+    /// The decoder work of the last [`FaceInstance::outline`] or
+    /// [`FaceInstance::outline_within`] with it, whether it succeeded or
+    /// failed, as [`Work`] counts it, each part charged before the
+    /// decoder does it, a failed load's including the charge that passed
+    /// its limit; 0 for a glyph past `maxp`'s count.
     pub fn work(&self) -> u64 {
         self.work
     }
@@ -721,8 +718,8 @@ impl FaceInstance {
     }
 
     /// Draws `glyph` under `transform`, from font units, into `out`, its
-    /// CFF stem hints into `hints`. O(the outline's points, or its
-    /// charstring's operations).
+    /// CFF stem hints into `hints`, within [`MAX_WORK`] of decoder work.
+    /// O(min(w, [`MAX_WORK`])) for the w work units its load would spend.
     pub fn outline(
         &self,
         glyph: u16,
@@ -730,19 +727,38 @@ impl FaceInstance {
         scratch: &mut Scratch,
         out: &mut Vec<Command>,
     ) -> Result<Info> {
+        self.outline_within(glyph, transform, scratch, out, MAX_WORK)
+    }
+
+    /// [`FaceInstance::outline`], failing once its decoder work
+    /// ([`Scratch::work`]) passes `limit`, for a caller bounding the sum
+    /// of many loads, as a colour glyph does. O(min(w, `limit`)).
+    pub fn outline_within(
+        &self,
+        glyph: u16,
+        transform: Transform,
+        scratch: &mut Scratch,
+        out: &mut Vec<Command>,
+        limit: u64,
+    ) -> Result<Info> {
         let face = &self.0.face;
         scratch.work = 0;
         if glyph >= face.glyph_count {
             return Err(Error::Malformed("glyph past maxp's count"));
         }
         let mut pen = Pen::new(out, transform, face.head.units_per_em);
-        match &face.outlines {
+        let mut work = Work::new(limit);
+        let drawn = match &face.outlines {
             Outlines::Glyf { .. } => {
                 let source = self.glyf_source().ok_or(Error::Malformed("glyf tables"))?;
-                let drawn =
-                    glyf::outline(&source, glyph, &self.0.coords, &mut scratch.glyf, &mut pen);
-                scratch.work = scratch.glyf.work();
-                drawn
+                glyf::outline(
+                    &source,
+                    glyph,
+                    &self.0.coords,
+                    &mut scratch.glyf,
+                    &mut pen,
+                    &mut work,
+                )
             }
             Outlines::Cff(cff) | Outlines::Cff2(cff) => {
                 let data = face
@@ -757,19 +773,15 @@ impl FaceInstance {
                     store,
                     scalars: &self.0.cff2,
                 };
-                cff::outline(
-                    &source,
-                    glyph,
-                    &mut scratch.hints,
-                    &mut pen,
-                    &mut scratch.work,
-                )
+                cff::outline(&source, glyph, &mut scratch.hints, &mut pen, &mut work)
             }
             Outlines::None => Ok(Info {
                 kind: Kind::Cff,
                 overlap_flag: false,
             }),
-        }
+        };
+        scratch.work = work.spent;
+        drawn
     }
 
     /// Grid fitting's metrics of the instance, measured on the first call:
@@ -1311,6 +1323,31 @@ mod tests {
         let head = directory.find(Tag::new(b"head")).unwrap().offset as usize;
         data[head + 18..head + 20].copy_from_slice(&15u16.to_be_bytes());
         assert!(Face::parse(Cow::Owned(data), 0).is_err());
+    }
+
+    #[test]
+    fn reports_each_loads_work_afresh_and_stops_at_its_limit() {
+        let face = instance(font());
+        let mut scratch = Scratch::default();
+        let mut out = Vec::new();
+        // The composite: 3 visits, 2 records, and each square's contour
+        // end and 4 points, read and then moved into place.
+        face.outline(2, IDENTITY, &mut scratch, &mut out).unwrap();
+        assert_eq!(scratch.work(), 3 + 2 + 2 * (1 + 4 + 4));
+        // A glyph past maxp's count costs nothing, whatever came before.
+        assert!(face.outline(9, IDENTITY, &mut scratch, &mut out).is_err());
+        assert_eq!(scratch.work(), 0);
+        // Within 10, the load fails on moving the first square, its work
+        // 3 + 1 + 1 + 4 + 4 by then.
+        assert_eq!(
+            face.outline_within(2, IDENTITY, &mut scratch, &mut out, 10),
+            Err(Error::Limit("outline work"))
+        );
+        assert_eq!(scratch.work(), 13);
+        assert!(
+            face.outline_within(2, IDENTITY, &mut scratch, &mut out, 23)
+                .is_ok()
+        );
     }
 
     #[test]

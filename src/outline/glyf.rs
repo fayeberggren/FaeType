@@ -4,6 +4,11 @@
 //! glyph's points, a composite's points being its component offsets, with
 //! the four phantom points that carry its metrics.
 //!
+//! A load counts its work as it goes ([`Work`]) and fails once that passes
+//! the caller's limit, before the work it would do: each glyph visited,
+//! each component record, contour end, and point read, each point a
+//! component's placement moves, and the `gvar` work of every visit.
+//!
 //! A composite places each component by its 2 × 2 transform and its
 //! offset, the offset scaled only under `SCALED_COMPONENT_OFFSET`, or for
 //! a point-matched component (`ARGS_ARE_XY_VALUES` clear) so that the
@@ -22,7 +27,7 @@ use super::super::tables::gvar::Gvar;
 use super::super::tables::metrics::Metrics;
 use super::super::tables::{Error, Reader, Result};
 use super::variation::{self, Deltas};
-use super::{Info, Kind, Pen, Point};
+use super::{Info, Kind, MAX_WORK, Pen, Point, Work};
 
 /// The deepest composite nesting.
 pub const MAX_DEPTH: u32 = 16;
@@ -80,18 +85,6 @@ pub struct Scratch {
     deltas: Deltas,
     /// The glyphs on the path to the one being loaded.
     path: Vec<u16>,
-    /// The last load's work, whether it succeeded or failed.
-    work: u64,
-}
-
-impl Scratch {
-    /// The last load's work, whether it succeeded or failed: the glyphs
-    /// it visited, the component records, contour ends, and points it
-    /// read, each counted as it is reached, and the `gvar` work of its
-    /// visits ([`variation::gvar`]). O(1).
-    pub fn work(&self) -> u64 {
-        self.work
-    }
 }
 
 /// A component record.
@@ -104,26 +97,27 @@ struct Component {
     matrix: [f32; 4],
 }
 
-/// What a load counts against the limits, and its work besides the
-/// visits.
+/// What a load counts against the limits.
 struct Budget {
     visits: u32,
     overlap: bool,
     components: u32,
-    work: u64,
+    work: Work,
 }
 
 /// Draws `glyph` at normalized `coords` into `pen`, its left phantom
-/// point at x = 0. O(p × t) for p points across its tree and t tuples per
-/// glyph.
+/// point at x = 0, counting its work into `work` whether it succeeds or
+/// fails, and failing once that passes `work`'s limit. O(min(w, limit))
+/// for the w work units it would spend.
 pub fn outline(
     source: &Source,
     glyph: u16,
     coords: &[i32],
     scratch: &mut Scratch,
     pen: &mut Pen,
+    work: &mut Work,
 ) -> Result<Info> {
-    let (info, phantoms) = load(source, glyph, coords, scratch)?;
+    let (info, phantoms) = load(source, glyph, coords, scratch, work)?;
     let shift = -phantoms[0][0];
     if shift != 0.0 {
         for point in &mut scratch.points {
@@ -135,22 +129,25 @@ pub fn outline(
 }
 
 /// The phantom points of `glyph` at `coords`, whose first two give its
-/// horizontal advance and the last two its vertical one. O(p × t).
+/// horizontal advance and the last two its vertical one, loaded within
+/// [`MAX_WORK`]. O(min(w, [`MAX_WORK`])) for its w work units.
 pub fn phantoms(
     source: &Source,
     glyph: u16,
     coords: &[i32],
     scratch: &mut Scratch,
 ) -> Result<[Point; 4]> {
-    Ok(load(source, glyph, coords, scratch)?.1)
+    Ok(load(source, glyph, coords, scratch, &mut Work::new(MAX_WORK))?.1)
 }
 
-/// Loads `glyph`'s points into `scratch`. O(p × t).
+/// Loads `glyph`'s points into `scratch`, counting into `work`.
+/// O(min(w, limit)).
 fn load(
     source: &Source,
     glyph: u16,
     coords: &[i32],
     scratch: &mut Scratch,
+    work: &mut Work,
 ) -> Result<(Info, [Point; 4])> {
     scratch.points.clear();
     scratch.on.clear();
@@ -160,10 +157,10 @@ fn load(
         visits: 0,
         overlap: false,
         components: 0,
-        work: 0,
+        work: *work,
     };
     let loaded = load_glyph(source, glyph, coords, 0, scratch, &mut budget);
-    scratch.work = u64::from(budget.visits) + budget.work;
+    *work = budget.work;
     let phantoms = loaded?;
     Ok((
         Info {
@@ -204,7 +201,7 @@ fn default_phantoms(source: &Source, glyph: u16, x_min: f32, y_max: f32) -> [Poi
 
 /// Adds the `gvar` deltas to `scratch.own`, whose contours end at
 /// `scratch.own_ends`, counting their work into `budget`. O(as for
-/// [`variation::gvar`]).
+/// [`variation::gvar`]) within the limit.
 fn vary(
     source: &Source,
     glyph: u16,
@@ -235,7 +232,9 @@ fn vary(
 }
 
 /// Appends `glyph`'s points, `depth` composites deep, to `scratch`, and
-/// returns its phantom points. O(p × t) for the p points of its tree.
+/// returns its phantom points. O(min(w, limit)) for the w work units of
+/// its tree: its visits, records, and points read, the d × p points moved
+/// for p points and d levels at most, and its `gvar` work.
 fn load_glyph(
     source: &Source,
     glyph: u16,
@@ -245,6 +244,7 @@ fn load_glyph(
     budget: &mut Budget,
 ) -> Result<[Point; 4]> {
     budget.visits += 1;
+    budget.work.charge(1)?;
     if budget.visits > MAX_VISITS {
         return Err(Error::Limit("glyphs visited"));
     }
@@ -270,7 +270,7 @@ fn load_glyph(
     let mut components = Vec::new();
     let mut reader = Reader::new(data.body);
     loop {
-        budget.work += 1;
+        budget.work.charge(1)?;
         let flags = reader.u16()?;
         let component_glyph = reader.u16()?;
         let xy = flags & ARGS_ARE_XY_VALUES != 0;
@@ -345,6 +345,10 @@ fn load_glyph(
         if component.flags & USE_MY_METRICS != 0 {
             phantoms = own_phantoms;
         }
+        // Placing the component moves each of its points, and matching a
+        // point moves them again.
+        let moved = (scratch.points.len() - start) as u64;
+        budget.work.charge(moved)?;
         let [a, b, c, d] = component.matrix;
         let transform = |[x, y]: Point| [a * x + c * y, b * x + d * y];
         let scaled = component.flags & (SCALED_COMPONENT_OFFSET | UNSCALED_COMPONENT_OFFSET)
@@ -360,6 +364,7 @@ fn load_glyph(
             let parent = base + component.args[0] as usize;
             let child = start + component.args[1] as usize;
             if parent < start && child < scratch.points.len() {
+                budget.work.charge(moved)?;
                 let delta = [
                     scratch.points[parent][0] - scratch.points[child][0],
                     scratch.points[parent][1] - scratch.points[child][1],
@@ -386,7 +391,8 @@ fn phantom_points(own: &[Point]) -> [Point; 4] {
 
 /// Decodes the simple glyph `glyph`, applies its deltas, and appends its
 /// points to `scratch`, leaving them with its phantom points in
-/// `scratch.own`. O(p × t) for p points and t tuples.
+/// `scratch.own`. O(c + p + g) for c contours, p points, and g units of
+/// `gvar` work, within the limit.
 fn simple(
     source: &Source,
     glyph: u16,
@@ -396,7 +402,7 @@ fn simple(
     budget: &mut Budget,
 ) -> Result<()> {
     let contours = data.contours as usize;
-    budget.work += contours as u64;
+    budget.work.charge(contours as u64)?;
     let mut reader = Reader::new(data.body);
     scratch.own.clear();
     scratch.own_ends.clear();
@@ -413,7 +419,7 @@ fn simple(
     if scratch.points.len() + count > MAX_POINTS {
         return Err(Error::Limit("points of a glyph"));
     }
-    budget.work += count as u64;
+    budget.work.charge(count as u64)?;
     let instructions = usize::from(reader.u16()?);
     reader.skip(instructions)?;
     scratch.flags.clear();
@@ -622,6 +628,18 @@ pub mod tests {
 
     /// [`decode`], with the load's work, failed or not.
     fn decode_work(glyphs: &[Vec<u8>], glyph: u16) -> (Result<(Vec<Command>, Info)>, u64) {
+        decode_varied(glyphs, None, &[], glyph, MAX_WORK)
+    }
+
+    /// [`decode_work`] under the `gvar` table `gvar` at `coords`, within
+    /// `limit`.
+    fn decode_varied(
+        glyphs: &[Vec<u8>],
+        gvar: Option<&[u8]>,
+        coords: &[i32],
+        glyph: u16,
+        limit: u64,
+    ) -> (Result<(Vec<Command>, Info)>, u64) {
         let (glyf, loca, hmtx) = tables(glyphs);
         let source = Source {
             glyf: &glyf,
@@ -629,13 +647,136 @@ pub mod tests {
             hmtx: Metrics::new(&hmtx, glyphs.len() as u16).unwrap(),
             vmtx: None,
             vertical: (800, -200),
-            gvar: None,
+            gvar: gvar.map(|table| Gvar::new(table, coords.len()).unwrap()),
         };
         let mut out = Vec::new();
         let mut pen = Pen::new(&mut out, IDENTITY, 1000);
-        let mut scratch = Scratch::default();
-        let info = outline(&source, glyph, &[], &mut scratch, &mut pen);
-        (info.map(|info| (out, info)), scratch.work())
+        let mut work = Work::new(limit);
+        let info = outline(
+            &source,
+            glyph,
+            coords,
+            &mut Scratch::default(),
+            &mut pen,
+            &mut work,
+        );
+        (info.map(|info| (out, info)), work.spent)
+    }
+
+    /// A `gvar` over `axes` axes giving glyph 0 `tuples` tuples of its one
+    /// shared tuple, which peaks at 1 on every axis, with the shared
+    /// packed point numbers `points` and each the packed deltas `deltas`.
+    /// O(axes + tuples × deltas).
+    fn gvar_table(axes: u16, tuples: u16, points: &[u8], deltas: &[u8]) -> Vec<u8> {
+        let mut data = Bytes::default();
+        data.u16(0x8000 | tuples).u16(4 + 4 * tuples);
+        for _ in 0..tuples {
+            data.u16(deltas.len() as u16).u16(0);
+        }
+        data.bytes(points);
+        for _ in 0..tuples {
+            data.bytes(deltas);
+        }
+        let shared_at = 20 + 8;
+        let array_at = shared_at + 2 * usize::from(axes);
+        let mut table = Bytes::default();
+        table
+            .u16(1)
+            .u16(0)
+            .u16(axes)
+            .u16(1)
+            .u32(shared_at as u32)
+            .u16(1)
+            .u16(1)
+            .u32(array_at as u32);
+        table.u32(0).u32(data.len() as u32);
+        for _ in 0..axes {
+            table.i16(0x4000);
+        }
+        table.bytes(&data.0);
+        table.0
+    }
+
+    /// Packed point numbers listing point 0, and the packed x and y
+    /// deltas of one point, both zero.
+    const POINT_0: [u8; 3] = [1, 0x00, 0];
+    const ZERO_DELTAS: [u8; 2] = [0x80, 0x80];
+
+    #[test]
+    fn counts_shared_point_numbers_and_each_tuple_applied() {
+        let square = simple_glyph(
+            &[vec![
+                (0, 0, true),
+                (0, 10, true),
+                (10, 10, true),
+                (10, 0, true),
+            ]],
+            false,
+        );
+        // Two tuples sharing points 0 and 2, x and y deltas of 1.
+        let gvar = gvar_table(1, 2, &[2, 0x01, 0, 2], &[0x01, 1, 1, 0x01, 1, 1]);
+        let read = 1 + 1 + 4;
+        // The 2 shared point numbers and 2 one-axis headers, then each
+        // tuple's 4 points and 4 phantom points, and its 2 listed deltas.
+        let (drawn, work) = decode_varied(
+            std::slice::from_ref(&square),
+            Some(&gvar),
+            &[16384],
+            0,
+            MAX_WORK,
+        );
+        assert_eq!(work, read + 2 + 2 + 2 * (8 + 2));
+        let (commands, _) = drawn.unwrap();
+        assert_eq!(commands[0], Command::Move([2.0, 2.0]));
+        // Where no tuple applies, the shared numbers and headers still
+        // count.
+        let (_, work) = decode_varied(&[square], Some(&gvar), &[-16384], 0, MAX_WORK);
+        assert_eq!(work, read + 2 + 2);
+    }
+
+    #[test]
+    fn stops_heavy_variations_at_the_work_limit() {
+        // 60,000 points at one place, and 4,095 tuples each listing point
+        // 0, so each infers the deltas of every other: 4,095 × 60,005
+        // work units in all, 58 times the limit.
+        let points = 60_000u64;
+        let dense = simple_glyph(&[vec![(0, 0, true); points as usize]], false);
+        let gvar = gvar_table(1, 4095, &POINT_0, &ZERO_DELTAS);
+        let (failed, work) = decode_varied(&[dense], Some(&gvar), &[16384], 0, MAX_WORK);
+        assert_eq!(failed.map(|_| ()), Err(Error::Limit("outline work")));
+        // Past the limit by the last tuple's charge at most.
+        assert!(work > MAX_WORK && work <= MAX_WORK + points + 5, "{work}");
+        // 2,000 axes make the headers alone 4,095 × 2,000 units, charged
+        // before any is read.
+        let empty = vec![];
+        let gvar = gvar_table(2000, 4095, &POINT_0, &ZERO_DELTAS);
+        let (failed, work) = decode_varied(
+            std::slice::from_ref(&empty),
+            Some(&gvar),
+            &[16384; 2000],
+            0,
+            MAX_WORK,
+        );
+        assert_eq!(failed.map(|_| ()), Err(Error::Limit("outline work")));
+        assert_eq!(work, 1 + 1 + 4095 * 2000);
+        // A tree of 2¹⁴ − 1 visits whose 2¹³ leaves, an empty glyph, have
+        // the 4,095 tuples: 2¹³ × 4,096 units of headers alone.
+        let xy = ARGS_ARE_XY_VALUES;
+        let mut tree = vec![empty];
+        for index in 0..13u16 {
+            tree.push(composite(&[
+                (index, xy, [0, 0], vec![]),
+                (index, xy, [0, 0], vec![]),
+            ]));
+        }
+        let gvar = gvar_table(1, 4095, &POINT_0, &ZERO_DELTAS);
+        let (failed, work) = decode_varied(&tree, Some(&gvar), &[16384], 13, MAX_WORK);
+        assert_eq!(failed.map(|_| ()), Err(Error::Limit("outline work")));
+        assert!(work > MAX_WORK && work <= MAX_WORK + 4096, "{work}");
+        // Without variations the tree loads, at its visits and records.
+        let (loaded, work) = decode_varied(&tree, None, &[16384], 13, MAX_WORK);
+        assert!(loaded.is_ok());
+        assert_eq!(work, (1 << 14) - 1 + (1 << 14) - 2);
     }
 
     #[test]
@@ -657,10 +798,19 @@ pub mod tests {
         assert!(failed.is_err());
         assert_eq!(work, 1 + 1 + 4);
         // A composite of two squares: three visits, two records, and each
-        // square's end and points.
+        // square's end and points, read and then moved into place.
         let xy = ARGS_ARE_XY_VALUES;
         let pair = composite(&[(0, xy, [0, 0], vec![]), (0, xy, [20, 0], vec![])]);
-        assert_eq!(decode_work(&[square, pair], 1).1, 3 + 2 + 2 * (1 + 4));
+        assert_eq!(
+            decode_work(&[square.clone(), pair], 1).1,
+            3 + 2 + 2 * (1 + 4 + 4)
+        );
+        // A point-matched component's points move twice.
+        let matched = composite(&[(0, xy, [0, 0], vec![]), (0, 0, [2, 0], vec![])]);
+        assert_eq!(
+            decode_work(&[square, matched], 1).1,
+            3 + 2 + 2 * (1 + 4) + 4 + 2 * 4
+        );
     }
 
     #[test]
@@ -816,7 +966,16 @@ pub mod tests {
         };
         let mut out = Vec::new();
         let mut pen = Pen::new(&mut out, IDENTITY, 1000);
-        outline(&source, 0, &[], &mut Scratch::default(), &mut pen).unwrap();
+        let mut work = Work::new(MAX_WORK);
+        outline(
+            &source,
+            0,
+            &[],
+            &mut Scratch::default(),
+            &mut pen,
+            &mut work,
+        )
+        .unwrap();
         assert_eq!(out[0], Command::Move([30.0, 0.0]));
     }
 

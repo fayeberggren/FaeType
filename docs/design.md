@@ -145,6 +145,21 @@ glyph instructions are never read or run.
   (`hstem`, `vstem`, `hintmask`, `cntrmask`) collected for
   [grid fitting](#grid-fitting), `seac` accent composition, and `blend`
   evaluated against the instance's region scalars.
+- Decoder work: each load counts its work as it goes, charging each part
+  before doing it, and fails once that passes 2²² units (`MAX_WORK`), or the
+  limit a caller gives `FaceInstance::outline_within`. For `glyf` a unit is
+  a glyph visited, a component
+  record, contour end, or point read, or a point a component's placement
+  moves (twice when point-matched), and per visit its `gvar` shared point
+  numbers and every tuple header's axes, then each applied tuple's points,
+  over which IUP infers, and listed deltas; for CFF and CFF2, an operator
+  or operand, an operand `blend` reads (a blend without regions reads its
+  operands and leaves them, so only this bounds it), and the charset
+  entries `seac`'s two lookups may search. The heaviest load of the
+  HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in
+  `target/data/` and of `tests/fonts/`, at each axis extreme and named
+  instance, spends 48,871 (color-fonts' noto_flags CFF build, glyph 1042),
+  so the limit leaves 85 times that.
 - Variation instance: user coordinates to normalised coordinates in F2Dot14:
   `fvar` defaults, then `avar`'s segment maps, then for `avar` version 2 the
   deltas of its item variation store and a clamp to [−1, 1], in the order of
@@ -712,7 +727,7 @@ change that regenerates the tables and runs every conformance file.
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or unfitted |
 | Shaping limit reached | Remaining glyphs keep their nominal mapping |
 | Glyph missing everywhere | `.notdef` of the primary face |
-| Outline over a limit (composite depth, visits, points, or charstring operations) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit |
+| Outline over a limit (composite depth, visits, points, decoder work, or charstring operations) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit |
 | COLR or SVG over limits | Monochrome outline |
 | Stroke past its limits (2¹⁸ vertices, 2²⁰ points, 2²⁰ dash steps) | Empty outline |
 | Atlas full of glyphs used this frame | Remaining coverage glyphs drawn through sparse strips, and remaining colour glyphs from a per-frame image |

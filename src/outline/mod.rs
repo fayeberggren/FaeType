@@ -12,7 +12,41 @@ pub mod cff;
 pub mod glyf;
 pub mod variation;
 
-use super::tables::Tag;
+use super::tables::{Error, Result, Tag};
+
+/// The most decoder work one outline load may spend, as [`Work`] counts
+/// it: 2²². The heaviest load of the test data's real fonts, glyph 1042
+/// of color-fonts' noto_flags CFF build, spends 48,871, an 85th of it.
+pub const MAX_WORK: u64 = 1 << 22;
+
+/// An outline load's decoder work, counted as the decoder reaches it, and
+/// the most it may spend: for `glyf`, each glyph its tree visits, each
+/// component record, contour end, and point it reads, each point a
+/// component's placement moves, and its `gvar` work
+/// ([`variation::gvar`]); for CFF and CFF2, each charstring operator and
+/// operand executed, each operand `blend` reads, and the charset entries
+/// `seac`'s lookups may search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Work {
+    pub spent: u64,
+    pub limit: u64,
+}
+
+impl Work {
+    pub fn new(limit: u64) -> Work {
+        Work { spent: 0, limit }
+    }
+
+    /// Counts `units` of work before the decoder does it, failing when
+    /// that passes the limit. O(1).
+    pub fn charge(&mut self, units: u64) -> Result<()> {
+        self.spent = self.spent.saturating_add(units);
+        if self.spent > self.limit {
+            return Err(Error::Limit("outline work"));
+        }
+        Ok(())
+    }
+}
 
 /// A point: x and y.
 pub type Point = [f32; 2];

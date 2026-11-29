@@ -15,11 +15,17 @@
 //! region scalars under the item variation data `vsindex` selects. The
 //! deprecated arithmetic and storage operators fail the glyph, as in
 //! HarfBuzz.
+//!
+//! A load counts its work as it goes ([`Work`]) and fails once that passes
+//! the caller's limit, before the work it would do: each operator and
+//! operand, each operand a `blend` reads, which costs that much even
+//! without regions, where it leaves the stack as it was, and the charset
+//! entries `seac`'s two glyph lookups may search.
 
 use super::super::tables::cff::{Cff, Index, standard_sid};
 use super::super::tables::var::Store;
 use super::super::tables::{Error, Result};
-use super::{Hints, Info, Kind, MAX_STEMS, Pen, Point, Stem};
+use super::{Hints, Info, Kind, MAX_STEMS, Pen, Point, Stem, Work};
 
 /// The operand stack's depth in CFF and in CFF2.
 pub const CFF_STACK: usize = 48;
@@ -39,23 +45,22 @@ pub struct Source<'a> {
     pub scalars: &'a [f32],
 }
 
-/// Draws `glyph` into `pen`, its stem hints into `hints`, and sets `work`
-/// to the operators and operands it executed, the charset entries a
-/// `seac` may search, and the operands `blend` read, whether it succeeds
-/// or fails. O(o + w) for the o operators and operands it executes and
-/// the w charset entries and blend operands.
+/// Draws `glyph` into `pen`, its stem hints into `hints`, counting its
+/// work into `work` whether it succeeds or fails, and failing once that
+/// passes `work`'s limit. O(min(o + w, limit)) for the o operators and
+/// operands it executes and the w operands `blend` reads and charset
+/// entries `seac` may search.
 pub fn outline(
     source: &Source,
     glyph: u16,
     hints: &mut Hints,
     pen: &mut Pen,
-    work: &mut u64,
+    work: &mut Work,
 ) -> Result<Info> {
     hints.clear();
-    *work = 0;
-    let mut machine = Machine::new(source, glyph, pen, Some(hints))?;
+    let mut machine = Machine::new(source, glyph, pen, Some(hints), *work)?;
     let drawn = machine.glyph(glyph);
-    *work = u64::from(machine.ops) + machine.extra;
+    *work = machine.work;
     drawn?;
     let bounds = machine.bounds;
     let valid = machine.hints_valid;
@@ -115,9 +120,7 @@ struct Machine<'s, 'p, 'o, 'h> {
     stems: usize,
     width_done: bool,
     ops: u32,
-    /// Work besides the operators and operands: the charset entries
-    /// `seac` may search and the operands `blend` reads.
-    extra: u64,
+    work: Work,
     local: Option<(Index, u32)>,
     vsindex: u16,
     in_seac: bool,
@@ -131,6 +134,7 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
         glyph: u16,
         pen: &'p mut Pen<'o>,
         hints: Option<&'h mut Hints>,
+        work: Work,
     ) -> Result<Self> {
         let cff2 = source.cff.cff2;
         let mut machine = Machine {
@@ -145,7 +149,7 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
             stems: 0,
             width_done: cff2,
             ops: 0,
-            extra: 0,
+            work,
             local: None,
             vsindex: 0,
             in_seac: false,
@@ -179,8 +183,11 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
         Ok(())
     }
 
+    /// Counts an operator or operand against [`MAX_OPS`] and the work
+    /// limit. O(1).
     fn count(&mut self) -> Result<()> {
         self.ops += 1;
+        self.work.charge(1)?;
         if self.ops > MAX_OPS {
             return Err(Error::Limit("charstring operations"));
         }
@@ -306,7 +313,7 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
             return Err(Error::Malformed("blend operands"));
         }
         // Without regions a blend costs n but leaves the stack as it was.
-        self.extra += total as u64;
+        self.work.charge(total as u64)?;
         let base = self.stack.len() - total;
         for value in 0..n {
             let mut sum = self.stack[base + value];
@@ -607,14 +614,17 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
 
     /// `seac`: the base glyph of Standard Encoding code `bchar`, then the
     /// accent of `achar` moved by (adx, ady), from the operands adx, ady,
-    /// bchar, achar; a seac inside a seac fails, as in HarfBuzz.
+    /// bchar, achar; a seac inside a seac fails, as in HarfBuzz. O(g + o)
+    /// for the charset's g glyphs, which its two lookups may search, and
+    /// the o operations of the two components.
     fn seac(&mut self) -> Result<()> {
         if self.in_seac {
             return Err(Error::Malformed("seac within seac"));
         }
         let [adx, ady, bchar, achar] = self.operands::<4>()?;
         // Each glyph lookup may scan the whole charset.
-        self.extra += 2 * u64::from(self.source.cff.charstrings.count);
+        self.work
+            .charge(2 * u64::from(self.source.cff.charstrings.count))?;
         let code = |value: f32| -> Result<u16> {
             let sid = standard_sid(value.clamp(0.0, 255.0) as u8);
             let glyph = self.source.cff.glyph_of_sid(self.source.data, sid);
@@ -650,7 +660,7 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
 pub mod tests {
     use super::super::super::tables::cff::tests::{index, int};
     use super::super::super::tables::var::tests::store;
-    use super::super::{Command, IDENTITY};
+    use super::super::{Command, IDENTITY, MAX_WORK};
     use super::*;
 
     /// A name-keyed CFF of `charstrings` with global and local subrs.
@@ -698,6 +708,15 @@ pub mod tests {
     /// A CFF2 of `charstrings` over one axis, whose store has one region
     /// peaking at 1. O(n).
     pub fn cff2(charstrings: &[Vec<u8>]) -> Vec<u8> {
+        cff2_store(
+            charstrings,
+            &store(1, &[vec![(0, 16384, 16384)]], &[], false),
+        )
+    }
+
+    /// A CFF2 of `charstrings` with the item variation store `variation`.
+    /// O(n).
+    fn cff2_store(charstrings: &[Vec<u8>], variation: &[u8]) -> Vec<u8> {
         let index2 = |objects: &[Vec<u8>]| {
             let mut out = (objects.len() as u32).to_be_bytes().to_vec();
             out.extend(&index(objects)[2..]);
@@ -709,7 +728,6 @@ pub mod tests {
         let fd = [int(0), int(0), vec![18]].concat();
         let fd_array = index2(&[fd]);
         let at_store = at_fd_array + fd_array.len();
-        let variation = store(1, &[vec![(0, 16384, 16384)]], &[], false);
         let top = [
             int(at_charstrings as i32),
             vec![17],
@@ -747,7 +765,21 @@ pub mod tests {
 
     /// The commands of `glyph` and its hints, at region `scalars`.
     fn run(table: &[u8], cff2: bool, glyph: u16, scalars: &[f32]) -> Result<(Vec<Command>, Hints)> {
-        let cff = Cff::parse(table, cff2)?;
+        load(table, cff2, glyph, scalars, MAX_WORK).0
+    }
+
+    /// [`run`] within `limit`, with the load's work, failed or not.
+    fn load(
+        table: &[u8],
+        cff2: bool,
+        glyph: u16,
+        scalars: &[f32],
+        limit: u64,
+    ) -> (Result<(Vec<Command>, Hints)>, u64) {
+        let cff = match Cff::parse(table, cff2) {
+            Ok(cff) => cff,
+            Err(error) => return (Err(error), 0),
+        };
         let store = cff
             .variation_store(table)
             .map(|data| Store::new(data).unwrap());
@@ -760,25 +792,14 @@ pub mod tests {
         let mut out = Vec::new();
         let mut hints = Hints::default();
         let mut pen = Pen::new(&mut out, IDENTITY, 1000);
-        let mut work = 0;
-        outline(&source, glyph, &mut hints, &mut pen, &mut work)?;
-        Ok((out, hints))
+        let mut work = Work::new(limit);
+        let loaded = outline(&source, glyph, &mut hints, &mut pen, &mut work);
+        (loaded.map(|_| (out, hints)), work.spent)
     }
 
     /// The work of loading `glyph`, failed or not.
     fn work(table: &[u8], cff2: bool, glyph: u16) -> u64 {
-        let cff = Cff::parse(table, cff2).unwrap();
-        let source = Source {
-            data: table,
-            cff: &cff,
-            store: None,
-            scalars: &[],
-        };
-        let mut out = Vec::new();
-        let mut pen = Pen::new(&mut out, IDENTITY, 1000);
-        let mut work = 0;
-        let _ = outline(&source, glyph, &mut Hints::default(), &mut pen, &mut work);
-        work
+        load(table, cff2, glyph, &[], MAX_WORK).1
     }
 
     #[test]
@@ -1073,8 +1094,38 @@ pub mod tests {
         );
         let (commands, _) = run(&table, true, 1, &[0.0]).unwrap();
         assert_eq!(commands[0], Command::Move([10.0, 20.0]));
+        // 10 operators and operands, and the blend's 2 values and 2
+        // deltas, which it charges before it reads them: a limit of 9
+        // fails there, past its 6 operations.
+        assert_eq!(load(&table, true, 1, &[0.5], u64::MAX).1, 10 + 4);
+        assert!(load(&table, true, 1, &[0.5], 14).0.is_ok());
+        let (failed, spent) = load(&table, true, 1, &[0.5], 13);
+        assert_eq!(
+            (failed.map(|_| ()), spent),
+            (Err(Error::Limit("outline work")), 14)
+        );
+        assert_eq!(load(&table, true, 1, &[0.5], 9).1, 6 + 4);
         // CFF2 has no endchar.
         let table = cff2(&[vec![], vec![14]]);
         assert!(run(&table, true, 1, &[0.0]).is_err());
+    }
+
+    #[test]
+    fn stops_blends_without_regions_at_the_work_limit() {
+        // 512 operands, then `512 blend` over and over against item
+        // variation data of no regions: each blend reads 512 operands and
+        // leaves them, for two operations. Under MAX_OPS alone its
+        // 131,584 operations would read 512 × 2¹⁶ operands.
+        let variation = store(1, &[], &[], false);
+        let mut glyph = code(&(0..512).map(|_| n(0)).collect::<Vec<_>>());
+        for _ in 0..(1 << 16) {
+            glyph.extend(n(512));
+            glyph.push(16);
+        }
+        let table = cff2_store(&[vec![], glyph], &variation);
+        let (failed, spent) = load(&table, true, 1, &[], MAX_WORK);
+        assert_eq!(failed.map(|_| ()), Err(Error::Limit("outline work")));
+        // Past the limit by the last blend's charge at most.
+        assert!(spent > MAX_WORK && spent <= MAX_WORK + 512, "{spent}");
     }
 }
