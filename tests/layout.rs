@@ -3,8 +3,10 @@
 //! `ParagraphLayout` in the bundled Comic Mono, which draws what it lacks
 //! as `.notdef`, one glyph per cluster, each case also keeping the layout
 //! invariants (every cluster once, cursors round-trip through carets);
-//! and fallback across scripts and ligature carets in HarfBuzz's API
-//! test fonts. Each suite whose data `tools/fetch-data.sh` has not fetched
+//! fallback across scripts and ligature carets in HarfBuzz's API test
+//! fonts; and presentation (UTS #51): face order by presentation, and
+//! UTS #51's `emoji-test.txt` with Noto Color Emoji's COLRv1 and CBDT
+//! builds. Each suite whose data `tools/fetch-data.sh` has not fetched
 //! prints "not run" and passes.
 
 use std::borrow::Cow;
@@ -14,8 +16,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use faetype::color;
 use faetype::face::{Face, FaceInstance};
-use faetype::layout::{Affinity, Align, Cursor, ParagraphLayout, Style, StyleSpan};
+use faetype::layout::{Affinity, Align, Cursor, ParagraphLayout, Presentation, Style, StyleSpan};
 use faetype::shape::Direction;
 use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak};
 use faetype::unicode::{bidi, complex, segment};
@@ -533,17 +536,212 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
     })
 }
 
+/// The glyphs of a one-line layout that draw, each with its run's face and
+/// presentation: every glyph but its face's space glyph, which
+/// default-ignorables draw with. O(glyphs).
+fn drawn(layout: &ParagraphLayout) -> Vec<(FaceInstance, Presentation, u16)> {
+    let line = &layout.lines()[0];
+    line.runs
+        .iter()
+        .flat_map(|run| {
+            let space = run.face.glyph(' ');
+            run.glyphs
+                .iter()
+                .filter(move |glyph| Some(glyph.id) != space)
+                .map(|glyph| (run.face.clone(), run.presentation, glyph.id))
+        })
+        .collect()
+}
+
+/// `text` on one line in `chain` at 20 px per em.
+fn one_line(text: &str, chain: &[&FaceInstance]) -> ParagraphLayout {
+    let spans = spans(text, chain, 20.0);
+    ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start)
+}
+
+/// Presentation's face order with HarfBuzz's CBDT subset of Noto Color
+/// Emoji, which has ®, 8, 9, ⁉, and U+20E3, and Comic Neue, which has ®,
+/// 8, and 9 but neither ⁉ nor U+20E3: emoji presentation takes the colour
+/// face first, text presentation of an emoji character the face without a
+/// colour glyph for it, and other text chain order, in either chain
+/// order. O(1).
+fn presentation_order(fonts: &Path, neue: &FaceInstance) -> Option<Result<String, String>> {
+    let emoji = open(&fonts.join("NotoColorEmoji.subset.ttf"))?;
+    let (text, colour) = (Presentation::Text, Presentation::Emoji);
+    let cases = [
+        ("\u{ae}", neue, text),
+        ("\u{ae}\u{fe0e}", neue, text),
+        ("\u{ae}\u{fe0f}", &emoji, colour),
+        ("8", neue, text),
+        ("8\u{fe0f}\u{20e3}", &emoji, colour),
+        ("\u{2049}", &emoji, text),
+        ("\u{2049}\u{fe0e}", &emoji, text),
+        ("\u{2049}\u{fe0f}", &emoji, colour),
+    ];
+    let mut failures = Vec::new();
+    let mut count = 0;
+    for chain in [[&emoji, neue], [neue, &emoji]] {
+        for &(cluster, face, presentation) in &cases {
+            let found = drawn(&one_line(cluster, &chain));
+            count += 1;
+            if found.is_empty() || found.iter().any(|g| &g.0 != face || g.1 != presentation) {
+                let first = *chain[0] == emoji;
+                failures.push(format!(
+                    "{cluster:?} with the emoji face first {first}: {found:?}"
+                ));
+            }
+        }
+    }
+    // Plain text in chain order: Noto Color Emoji lacks "a".
+    let found = drawn(&one_line("a", &[&emoji, neue]));
+    if found.iter().any(|g| &g.0 != neue || g.1 != text) {
+        failures.push(format!("\"a\": {found:?}"));
+    }
+    Some(if failures.is_empty() {
+        Ok(format!("{} clusters in their faces", count + 1))
+    } else {
+        Err(failures.join("; "))
+    })
+}
+
+/// The emoji version of Noto Color Emoji v2.051, the pinned builds:
+/// Unicode 17.0, as its release names it.
+const NOTO_EMOJI_VERSION: f32 = 17.0;
+
+/// The fully-qualified sequences of `emoji-test.txt`, each with its line
+/// and emoji version, from the comment's `E<version>`. O(file).
+fn fully_qualified(file: &str) -> Result<Vec<(usize, String, f32)>, String> {
+    let mut out = Vec::new();
+    for (index, line) in file.lines().enumerate() {
+        let (data, comment) = line.split_once('#').unwrap_or((line, ""));
+        let Some((points, status)) = data.split_once(';') else {
+            continue;
+        };
+        if status.trim() != "fully-qualified" {
+            continue;
+        }
+        let version = comment
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix('E')?.parse::<f32>().ok())
+            .ok_or_else(|| format!("line {}: no emoji version", index + 1))?;
+        out.push((index + 1, chars(points)?, version));
+    }
+    Ok(out)
+}
+
+/// UTS #51's `emoji-test.txt` through layout with each pinned build of
+/// Noto Color Emoji, COLRv1 and CBDT, after Comic Neue in the chain:
+/// every fully-qualified sequence up to the build's emoji version takes
+/// the colour face with emoji presentation and shapes to one glyph with a
+/// colour presentation; each such sequence of a character and VS16, with
+/// VS15 instead, takes Comic Neue with text presentation when it covers
+/// the character, else the colour face; and two consecutive emoji of the
+/// file that no sequence joins, with a ZWJ between them, shape in the
+/// colour face to their glyphs apart. O(file × the shaping of a cluster).
+fn emoji_sequences(root: &Path, neue: &FaceInstance) -> Option<Result<String, String>> {
+    let file = fs::read_to_string(root.join("target/data/emoji/emoji-test.txt")).ok()?;
+    let fonts = root.join("target/data/noto-emoji/fonts");
+    let builds = [
+        ("COLRv1", open(&fonts.join("Noto-COLRv1.ttf"))?),
+        ("CBDT", open(&fonts.join("NotoColorEmoji.ttf"))?),
+    ];
+    let sequences = match fully_qualified(&file) {
+        Ok(sequences) => sequences,
+        Err(error) => return Some(Err(error)),
+    };
+    let known: BTreeSet<&str> = sequences.iter().map(|(_, s, _)| s.as_str()).collect();
+    let supported: Vec<&(usize, String, f32)> = sequences
+        .iter()
+        .filter(|(_, _, version)| *version <= NOTO_EMOJI_VERSION)
+        .collect();
+    let singles: Vec<&str> = supported
+        .iter()
+        .map(|(_, s, _)| s.as_str())
+        .filter(|s| {
+            s.chars().count() == 1 && props::get(s.chars().next().unwrap()).emoji_presentation
+        })
+        .collect();
+    let mut failures = Failures::default();
+    let (mut whole, mut text, mut joined) = (0, 0, 0);
+    for (name, build) in &builds {
+        let emoji = Presentation::Emoji;
+        for &&(line, ref sequence, _) in &supported {
+            let found = drawn(&one_line(sequence, &[neue, build]));
+            let good = match found.as_slice() {
+                [(face, presentation, id)] => {
+                    face == build
+                        && *presentation == emoji
+                        && *id != 0
+                        && color::has_color_glyph(build.face(), *id)
+                }
+                _ => false,
+            };
+            if good {
+                whole += 1;
+            } else {
+                failures.add(line, || format!("{name}: {sequence:?} draws {found:?}"));
+            }
+            let mut parts = sequence.chars();
+            let (Some(base), Some('\u{fe0f}'), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let plain = format!("{base}\u{fe0e}");
+            let face = if neue.glyph(base).is_some() {
+                neue
+            } else {
+                build
+            };
+            let found = drawn(&one_line(&plain, &[build, neue]));
+            if found.is_empty()
+                || found
+                    .iter()
+                    .any(|g| &g.0 != face || g.1 != Presentation::Text)
+            {
+                failures.add(line, || format!("{name}: {plain:?} draws {found:?}"));
+            } else {
+                text += 1;
+            }
+        }
+        for pair in singles.windows(2) {
+            let sequence = format!("{}\u{200d}{}", pair[0], pair[1]);
+            if known.contains(sequence.as_str()) {
+                continue;
+            }
+            let found = drawn(&one_line(&sequence, &[neue, build]));
+            let apart: Vec<_> = [pair[0], pair[1]]
+                .iter()
+                .flat_map(|part| drawn(&one_line(part, &[neue, build])))
+                .collect();
+            if found != apart || found.iter().any(|g| &g.0 != build || g.1 != emoji) {
+                failures.add(0, || format!("{name}: {sequence:?} draws {found:?}"));
+            } else {
+                joined += 1;
+            }
+        }
+    }
+    let newer = sequences.len() - supported.len();
+    Some(failures.finish(format!(
+        "{whole} sequences each one colour glyph, {text} with VS15 in their text face, \
+         {joined} unknown ZWJ sequences as their parts; {newer} past emoji \
+         {NOTO_EMOJI_VERSION} not run per build"
+    )))
+}
+
 /// O(the suites').
 fn main() -> ExitCode {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ucd = root.join("target/data/ucd");
     let fonts = root.join("target/data/harfbuzz/test/api/fonts");
     let mono = open(&root.join("tests/fonts/ComicMono.ttf")).expect("Comic Mono opens");
-    let suites: [(&str, Option<Result<String, String>>); 4] = [
+    let neue = open(&root.join("tests/fonts/ComicNeue-Regular.ttf")).expect("Comic Neue opens");
+    let suites: [(&str, Option<Result<String, String>>); 6] = [
         ("LineBreakTest.txt", line_breaks(&ucd, &mono)),
         ("BidiCharacterTest.txt", bidi_characters(&ucd, &mono)),
         ("fallback", fallback(&fonts)),
         ("ligature carets", ligature_carets(&fonts)),
+        ("presentation order", presentation_order(&fonts, &neue)),
+        ("emoji-test.txt", emoji_sequences(root, &neue)),
     ];
     let mut failed = false;
     for (name, result) in suites {

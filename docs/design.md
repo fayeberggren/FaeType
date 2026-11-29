@@ -44,7 +44,7 @@ configuration.
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation | — |
 | Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, Hebrew, Indic, Khmer, Myanmar, and Thai/Lao shapers and the Universal Shaping Engine, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | — |
-| Paragraph layout | `layout` | Itemisation by script, face, bidi level, and style span; breaking with the line limit and its ellipsis; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Itemisation by presentation; colour changes that split only painted runs; re-breaking from cached runs; styles by family list through discovery |
+| Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and style span; breaking with the line limit and its ellipsis; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Colour changes that split only painted runs; re-breaking from cached runs; styles by family list through discovery |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
 | Rasterisation | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the scalar CPU executor (`CpuRasterizer`), the overlap test | The SPIR-V kernels |
@@ -361,8 +361,9 @@ accents from `dtls`, both through the ordinary shaping path.
    cluster takes the first face, in its presentation's order of the fallback
    chain, that covers all its code points in either its NFC or its NFD form,
    so canonically equivalent text picks the same face. A cluster no face
-   covers takes the first face that covers its base character, else the
-   chain's first face, which draws what it lacks as `.notdef`. Every
+   covers takes the first face, in that order, that covers its base
+   character, else the chain's first face, which draws what it lacks as
+   `.notdef`. Every
    `Default_Ignorable_Code_Point` (ZWJ, ZWNJ,
    variation selectors, bidi marks and isolates, the soft hyphen, the word
    joiner, CGJ, and tags) counts as covered by every face, and Unicode spaces
@@ -376,10 +377,12 @@ accents from `dtls`, both through the ordinary shaping path.
    | An `Emoji` base without `Emoji_Presentation` and without VS16, or any base followed by VS15 | Text | Faces without colour glyphs for the base, in chain order, then the rest |
    | Anything else | Text | Chain order |
 
-   A face's `cmap` format 14 entry for the base and selector picks the glyph.
-   A ZWJ sequence that the chosen colour face does not ligate shapes as its
-   visible components with the joiners hidden, the fallback UTS #51
-   describes, and stays in one face.
+   A face's `cmap` format 14 entry for the base and selector picks the glyph,
+   both for shaping and for the colour test of the text order. A ZWJ
+   sequence that the chosen colour
+   face does not ligate shapes as its visible components with the joiners
+   hidden, the fallback UTS #51 describes, and stays in one face. Each
+   glyph run records its presentation.
 2. **Shape** each item with up to 5 code points of context on each side, as
    HarfBuzz's pre- and post-context (`CONTEXT_LENGTH`): the context decides
    Arabic joining and whether a leading mark gets a dotted circle across an

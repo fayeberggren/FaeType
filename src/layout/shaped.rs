@@ -12,13 +12,16 @@ use crate::shape::{self, Direction, Feature, Run, ShapedGlyph};
 use crate::unicode::props::{self, BidiClass, GeneralCategory, LineBreak, Script};
 
 use super::Style;
+use super::itemize::Presentation;
 
-/// An item: a range of one face, script, style span, and bidi level.
+/// An item: a range of one face, script, presentation, style span, and
+/// bidi level.
 #[derive(Clone, Debug)]
 pub(super) struct Item {
     pub range: Range<usize>,
     pub face: FaceInstance,
     pub script: Script,
+    pub presentation: Presentation,
     /// The index of its style span.
     pub span: usize,
     pub level: u8,
@@ -312,6 +315,7 @@ mod tests {
             range: 2..7,
             face: face.clone(),
             script: Script::Latin,
+            presentation: Presentation::Text,
             span: 0,
             level,
         };

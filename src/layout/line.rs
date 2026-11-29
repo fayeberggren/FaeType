@@ -10,6 +10,7 @@ use crate::unicode::props::{self, EastAsianWidth, Script};
 
 use super::breaking::Broken;
 use super::hit;
+use super::itemize::Presentation;
 use super::shaped::{Cluster, Item, Kind, pixels};
 use super::{Align, StyleSpan};
 
@@ -27,13 +28,15 @@ pub struct Glyph {
     pub cluster: usize,
 }
 
-/// Glyphs of one face, size, style span, and bidi level, in visual order
-/// from left to right.
+/// Glyphs of one face, size, presentation, style span, and bidi level, in
+/// visual order from left to right.
 #[derive(Clone, Debug)]
 pub struct GlyphRun {
     pub face: FaceInstance,
     /// Pixels per em.
     pub size: f32,
+    /// Emoji or text presentation (UTS #51), which chose the face.
+    pub presentation: Presentation,
     /// The index of the style span whose characters it draws.
     pub span: usize,
     /// The bidi level of its characters: odd for right to left.
@@ -311,6 +314,7 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
                 runs.push(GlyphRun {
                     face: item.face.clone(),
                     size: pixels(&context.spans[item.span].style),
+                    presentation: item.presentation,
                     span: item.span,
                     level,
                     glyphs: Vec::new(),

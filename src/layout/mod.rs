@@ -1,6 +1,7 @@
 //! Paragraph layout (`docs/design.md`, Paragraph layout): a text with
 //! style spans resolved into bidi paragraphs and levels (UAX #9),
-//! itemised by paragraph, style span, bidi level, script, and face,
+//! itemised by paragraph, style span, bidi level, script, presentation
+//! (UTS #51), and face,
 //! shaped in each item's direction, and broken into lines, up to a line
 //! limit that ends the last with an ellipsis; each line reordered into
 //! glyph runs, justified, and aligned; then hit-tested from points to
@@ -22,6 +23,7 @@ use crate::unicode::props::Script;
 
 use breaking::{Breaker, Broken};
 pub use hit::{Affinity, Caret, CaretRect, Cursor};
+pub use itemize::Presentation;
 pub use line::{Glyph, GlyphRun, Line};
 use shaped::{Item, is_break, pixels, shape_ellipsis, shape_range};
 
@@ -182,6 +184,7 @@ impl ParagraphLayout {
                 range: start..start,
                 face: face.unwrap_or(&style.faces[0]).clone(),
                 script: Script::Common,
+                presentation: Presentation::Text,
                 span,
                 level: paragraph.level,
             };
@@ -307,6 +310,7 @@ fn paragraph_items(
                 range: paragraph.start + item.range.start..paragraph.start + item.range.end,
                 face: spans[span].style.faces[item.face].clone(),
                 script: item.script,
+                presentation: item.presentation,
                 span,
                 level,
             }
