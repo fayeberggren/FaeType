@@ -36,7 +36,7 @@ use faetype::face::{Face, FaceInstance};
 use faetype::shape::indic::{category, machine};
 use faetype::shape::plan::{self, Feature};
 use faetype::shape::tag;
-use faetype::shape::{Direction, Run, ShapedRun, khmer, myanmar, shape};
+use faetype::shape::{Direction, Run, ShapedRun, khmer, myanmar, native_direction, shape};
 use faetype::tables::cff::{Cff, Index};
 use faetype::tables::layout::Table;
 use faetype::tables::{Tag, u16_at};
@@ -674,12 +674,9 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
             .find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown))
             .unwrap_or(Script::Unknown)
     });
-    let direction = options.direction.unwrap_or(match script {
-        Script::Arabic | Script::Hebrew | Script::Syriac | Script::Thaana | Script::Nko => {
-            Direction::RightToLeft
-        }
-        _ => Direction::LeftToRight,
-    });
+    let direction = options
+        .direction
+        .unwrap_or_else(|| native_direction(script).unwrap_or(Direction::LeftToRight));
     let chosen_script = gsub_script(&face, script, &options.language);
     if plan::unbuilt_shaper(script, chosen_script) {
         return Outcome::Skip("a shaper of level 3, not built yet".into());

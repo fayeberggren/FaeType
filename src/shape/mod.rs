@@ -92,7 +92,7 @@ pub struct ShapedRun {
 
 /// The native direction of `script`: right to left for the scripts
 /// HarfBuzz lists, `None` for those written either way. O(1).
-fn native_direction(script: Script) -> Option<Direction> {
+pub fn native_direction(script: Script) -> Option<Direction> {
     use Script::*;
     match script {
         Arabic
