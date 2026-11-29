@@ -2,7 +2,9 @@
 //!
 //! [`parse`] reads a whole document into a tree of elements and text, nested
 //! at most [`MAX_DEPTH`] deep, SVG's limit, so building, comparing, and
-//! dropping the tree stays within the stack. It expands the five predefined entities, character references, and general
+//! dropping the tree stays within the stack; [`parse_within`] also caps the
+//! elements read, so an untrusted document's tree stays within a size its
+//! reader chooses. It expands the five predefined entities, character references, and general
 //! entities declared in the document's internal subset, with nesting at most
 //! [`MAX_ENTITY_DEPTH`] and all entity expansions together at most the input's
 //! size, so expansion cannot multiply the input. External entities are never
@@ -79,6 +81,12 @@ impl Element {
 /// Parses a document and returns its root element. O(n + Σ a log a) for n
 /// input bytes and a attributes per element; entity expansion adds at most n.
 pub fn parse(input: &str) -> Result<Element, Error> {
+    parse_within(input, usize::MAX)
+}
+
+/// [`parse`], rejecting a document of more than `max_elements` elements.
+/// O(n + Σ a log a) as for [`parse`].
+pub fn parse_within(input: &str, max_elements: usize) -> Result<Element, Error> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let normalized;
     let input = if input.contains('\r') {
@@ -92,6 +100,8 @@ pub fn parse(input: &str) -> Result<Element, Error> {
         pos: 0,
         entities: HashMap::new(),
         expanded: 0,
+        elements: 0,
+        max_elements,
     }
     .document()
 }
@@ -109,6 +119,9 @@ struct Parser<'a> {
     entities: HashMap<String, Entity>,
     /// Bytes of replacement text expanded so far, at most `input.len()`.
     expanded: usize,
+    /// Elements read so far, at most `max_elements`.
+    elements: usize,
+    max_elements: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -406,6 +419,10 @@ impl<'a> Parser<'a> {
     /// Reads a start tag after its `<` and reports whether it was empty
     /// (`/>`). O(t + a log a) for t tag bytes and a attributes.
     fn start_tag(&mut self) -> Result<(Element, bool), Error> {
+        if self.elements == self.max_elements {
+            return Err(self.error("too many elements"));
+        }
+        self.elements += 1;
         let name = self.name()?.to_owned();
         let mut attributes: Vec<Attribute> = Vec::new();
         let empty = loop {

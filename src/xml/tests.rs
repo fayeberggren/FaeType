@@ -257,3 +257,11 @@ fn limits_element_nesting() {
         "elements nested too deeply"
     );
 }
+
+#[test]
+fn counts_elements_against_a_limit() {
+    let input = "<a><b/><c><d/></c></a>";
+    assert!(super::parse_within(input, 4).is_ok());
+    let error = super::parse_within(input, 3).expect_err("four elements");
+    assert_eq!(error.reason, "too many elements");
+}
