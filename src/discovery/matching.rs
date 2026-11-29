@@ -308,12 +308,16 @@ fn style_search(faces: &[(FaceId, &FaceRecord)], slope: Slope) -> Option<Chosen>
     None
 }
 
+/// A face style matching selected, with the weight, width, and slope it
+/// chose.
+type Selected = (FaceId, f32, f32, Chosen);
+
 /// The face CSS style matching selects among `faces`, given in collection
 /// order, and the values chosen. O(f) for f faces.
 pub(crate) fn select<'a>(
     faces: impl Iterator<Item = (FaceId, &'a FaceRecord)>,
     query: &Query,
-) -> Option<(FaceId, f32, f32, Chosen)> {
+) -> Option<Selected> {
     let mut set: Vec<(FaceId, &FaceRecord)> = faces.collect();
     let widths: Vec<Interval> = set.iter().map(|(_, f)| f.width).collect();
     let width = search(&widths, &width_steps(query.width))?;
@@ -615,7 +619,7 @@ impl FontCollection {
 
     /// The face of `family` that `query`'s style selects among those that
     /// have not failed to load. O(f) for the family's f faces.
-    fn select_in(&self, family: &str, query: &Query) -> Option<(FaceId, f32, f32, Chosen)> {
+    fn select_in(&self, family: &str, query: &Query) -> Option<Selected> {
         let faces = self.family(family);
         select(
             faces
@@ -628,7 +632,7 @@ impl FontCollection {
 
     /// The match of a selection, with the font rules applied for its
     /// rendering. O(as for [`rules::substitute`]).
-    fn finish(&self, pattern: &Pattern, selected: (FaceId, f32, f32, Chosen)) -> Match {
+    fn finish(&self, pattern: &Pattern, selected: Selected) -> Match {
         let (face, weight, width, slope) = selected;
         let record = &self.records[face.0 as usize];
         let mut font = Pattern {
@@ -715,16 +719,55 @@ impl FontCollection {
         }
     }
 
-    /// [`FontCollection::fallback`] among the faces that have not failed
-    /// to load. O(as for it, once).
-    fn fallback_once(
+    /// The faces fallback tries for the clusters of a run of `script` in
+    /// `language` (a BCP 47 tag, empty when unknown), shown with emoji
+    /// presentation when `emoji`, by step, in the order
+    /// [`FontCollection::fallback`] tries them before its last step: the
+    /// face `query`'s style selects in each of its families, in each family
+    /// the pattern rules add, and in each of the Linux default's families,
+    /// each step ranked as the module describes. A face of an earlier step
+    /// is left out of later ones. The faces are loaded, and one that fails
+    /// to load is passed over. Paragraph layout orders a style's faces by
+    /// presentation from these. O(r + f × log f) for the rules' cost r and
+    /// f faces in the families, again for each face that fails to load.
+    pub fn fallback_chain(
         &self,
         query: &Query,
-        cluster: &str,
         script: Script,
         language: &str,
         emoji: bool,
-    ) -> Option<Match> {
+    ) -> [Vec<Match>; 3] {
+        'retry: loop {
+            let (pattern, steps) = self.fallback_steps(query, script, language, emoji);
+            let mut seen = std::collections::HashSet::new();
+            let mut chain: [Vec<Match>; 3] = Default::default();
+            for (step, out) in steps.into_iter().zip(&mut chain) {
+                for selected in step {
+                    if !seen.insert(selected.0) {
+                        continue;
+                    }
+                    if self.face(selected.0).is_none() {
+                        continue 'retry;
+                    }
+                    out.push(self.finish(&pattern, selected));
+                }
+            }
+            return chain;
+        }
+    }
+
+    /// The edited pattern of `query` and the faces of fallback's first
+    /// three steps for a run of `script` in `language`, emoji when
+    /// `emoji`, each step's faces in its rank order: among the faces that
+    /// have not failed to load, the face each family's style selects,
+    /// ranked by layout tables, then family order. O(r + f × log f).
+    fn fallback_steps(
+        &self,
+        query: &Query,
+        script: Script,
+        language: &str,
+        emoji: bool,
+    ) -> (Pattern, [Vec<Selected>; 3]) {
         let languages = [
             language,
             self.options.language.as_str(),
@@ -762,18 +805,40 @@ impl FontCollection {
             Some(row) if row.chosen => lead_with_region(added, row.region),
             _ => added,
         };
-        for families in [&query.families, &added, &defaults] {
-            let best = families
+        let step = |families: &[String]| -> Vec<Selected> {
+            let mut faces: Vec<(usize, Selected)> = families
                 .iter()
                 .filter_map(|family| self.select_in(family, query))
                 .enumerate()
-                .filter(|(_, (face, ..))| covers(&self.records[face.0 as usize], cluster))
-                .min_by_key(|&(order, (face, ..))| {
-                    (rank(&self.records[face.0 as usize], tags), order)
-                });
-            if let Some((_, selected)) = best {
-                return Some(self.finish(&pattern, selected));
-            }
+                .collect();
+            faces.sort_by_key(|&(order, (face, ..))| {
+                (rank(&self.records[face.0 as usize], tags), order)
+            });
+            faces.into_iter().map(|(_, selected)| selected).collect()
+        };
+        let steps = [step(&query.families), step(&added), step(&defaults)];
+        (pattern, steps)
+    }
+
+    /// [`FontCollection::fallback`] among the faces that have not failed
+    /// to load. O(as for it, once).
+    fn fallback_once(
+        &self,
+        query: &Query,
+        cluster: &str,
+        script: Script,
+        language: &str,
+        emoji: bool,
+    ) -> Option<Match> {
+        let (pattern, steps) = self.fallback_steps(query, script, language, emoji);
+        let tags = ranking_tags(script);
+        let tags = tags.as_deref();
+        let first = steps
+            .into_iter()
+            .flatten()
+            .find(|(face, ..)| covers(&self.records[face.0 as usize], cluster));
+        if let Some(selected) = first {
+            return Some(self.finish(&pattern, selected));
         }
         // Any face: the best ranked first covering face's family, narrowed
         // by style among its covering faces.

@@ -771,7 +771,7 @@ change that regenerates the tables and runs every conformance file.
 
 | Type | Role |
 |---|---|
-| `FontCollection` | Discovery results and loaded faces; `Send + Sync`, so a caller's thread can build it |
+| `FontCollection` | Discovery results and loaded faces, `match_face`, `fallback`, and `fallback_chain`, the faces fallback tries in order; `Send + Sync`, so a caller's thread can build it |
 | `Face`, `FaceInstance` | A parsed face; a face at variation coordinates: metrics, coverage, outlines, rasters, grid-fitting analysis |
 | `Style`, `StyleSpan` | Fallback chain of face instances, size, features, language, colour, decoration (underline, overline, line-through) |
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |

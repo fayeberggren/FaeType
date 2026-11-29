@@ -1523,6 +1523,36 @@ fn falls_back_by_chain_aliases_defaults_and_coverage() {
         Some("Morx Devanagari")
     );
     assert_eq!(pick("ꙮ", Script::Cyrillic, "", false), None);
+    // The chain lists each step's faces in rank order, the ones fallback
+    // tries before any face.
+    let chain = |script, emoji| -> Vec<Vec<String>> {
+        let query = Query::family("Latin");
+        collection
+            .fallback_chain(&query, script, "", emoji)
+            .iter()
+            .map(|step| {
+                step.iter()
+                    .map(|m| collection.faces()[m.face.0 as usize].family_names[0].clone())
+                    .collect()
+            })
+            .collect()
+    };
+    assert_eq!(
+        chain(Script::Arabic, false),
+        [
+            vec!["Latin"],
+            vec!["Arabic Two", "Arabic One"],
+            vec!["Greek"]
+        ]
+    );
+    assert_eq!(
+        chain(Script::Latin, true),
+        [
+            vec!["Latin"],
+            vec!["Arabic One", "Arabic Two"],
+            vec!["Emoji Face"]
+        ]
+    );
     // The locale picks the row when the run has no language.
     let mut options = options(root.path());
     options.environment.locale = "ja-JP".into();
