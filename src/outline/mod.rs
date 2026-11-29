@@ -73,16 +73,62 @@ pub fn apply(t: &Transform, [x, y]: Point) -> Point {
     [t[0] * x + t[2] * y + t[4], t[1] * x + t[3] * y + t[5]]
 }
 
-/// Where an outline's commands go: each point clamped to ±`limit` font
-/// units, moved by an offset in font units, then transformed, into `out`.
-/// A command drawn outside a contour opens one at the current point, and
-/// moving or finishing closes an open one.
+/// How a pen maps a point: moved by an offset in font units, clamped to
+/// ±`limit` font units, NaN taken as 0, then transformed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mapping {
+    transform: Transform,
+    /// Whether `transform` is [`IDENTITY`] bit for bit, under which a
+    /// coordinate maps to itself plus 0, as `apply` computes it.
+    identity: bool,
+    limit: f32,
+    /// A shift in font units: the accent's under `seac`, and a `glyf`
+    /// outline's move to its left phantom point.
+    pub offset: Point,
+}
+
+impl Mapping {
+    /// `p` moved, clamped, and transformed. Under the identity, `apply`'s
+    /// `(1 x + 0 y) + 0` of a finite x is `x + 0`: x itself, or +0 for
+    /// either zero, and its y likewise, which the fast form computes
+    /// exactly. O(1).
+    #[inline(always)]
+    pub fn map(&self, [x, y]: Point) -> Point {
+        let p = [
+            self.clamp(x + self.offset[0]),
+            self.clamp(y + self.offset[1]),
+        ];
+        if self.identity {
+            [p[0] + 0.0, p[1] + 0.0]
+        } else {
+            apply(&self.transform, p)
+        }
+    }
+
+    /// `value` clamped to ±`limit` by `f32::clamp`'s two comparisons,
+    /// without its check that the limits are ordered, which they are, and
+    /// NaN taken as 0. O(1).
+    #[inline(always)]
+    fn clamp(&self, value: f32) -> f32 {
+        let limit = self.limit;
+        let value = if value < -limit { -limit } else { value };
+        let value = if value > limit { limit } else { value };
+        if value.is_nan() { 0.0 } else { value }
+    }
+
+    /// Each of `points` mapped, into `out`. O(p) for p points.
+    pub fn map_all(&self, points: &[Point], out: &mut Vec<Point>) {
+        out.clear();
+        out.extend(points.iter().map(|&p| self.map(p)));
+    }
+}
+
+/// Where an outline's commands go: each point mapped ([`Mapping`]) into
+/// `out`. A command drawn outside a contour opens one at the current
+/// point, and moving or finishing closes an open one.
 pub struct Pen<'a> {
     out: &'a mut Vec<Command>,
-    transform: Transform,
-    limit: f32,
-    /// A shift in font units, which `seac` applies to its accent.
-    pub offset: Point,
+    pub mapping: Mapping,
     open: bool,
 }
 
@@ -90,25 +136,14 @@ impl<'a> Pen<'a> {
     pub fn new(out: &'a mut Vec<Command>, transform: Transform, units_per_em: u16) -> Pen<'a> {
         Pen {
             out,
-            transform,
-            limit: 16.0 * f32::from(units_per_em),
-            offset: [0.0, 0.0],
+            mapping: Mapping {
+                identity: transform.map(f32::to_bits) == IDENTITY.map(f32::to_bits),
+                transform,
+                limit: 16.0 * f32::from(units_per_em),
+                offset: [0.0, 0.0],
+            },
             open: false,
         }
-    }
-
-    fn map(&self, [x, y]: Point) -> Point {
-        let clamp = |value: f32| {
-            if value.is_nan() {
-                0.0
-            } else {
-                value.clamp(-self.limit, self.limit)
-            }
-        };
-        apply(
-            &self.transform,
-            [clamp(x + self.offset[0]), clamp(y + self.offset[1])],
-        )
     }
 
     /// The commands in the buffer.
@@ -120,31 +155,54 @@ impl<'a> Pen<'a> {
         self.out.is_empty()
     }
 
+    #[inline]
     pub fn move_to(&mut self, p: Point) {
         self.close();
-        self.out.push(Command::Move(self.map(p)));
+        self.out.push(Command::Move(self.mapping.map(p)));
         self.open = true;
     }
 
+    #[inline]
     pub fn line_to(&mut self, p: Point) {
-        self.out.push(Command::Line(self.map(p)));
+        self.out.push(Command::Line(self.mapping.map(p)));
     }
 
+    #[inline]
     pub fn quad_to(&mut self, c: Point, p: Point) {
-        self.out.push(Command::Quad(self.map(c), self.map(p)));
+        let map = |p| self.mapping.map(p);
+        self.out.push(Command::Quad(map(c), map(p)));
     }
 
+    #[inline]
     pub fn cubic_to(&mut self, c0: Point, c1: Point, p: Point) {
-        self.out
-            .push(Command::Cubic(self.map(c0), self.map(c1), self.map(p)));
+        let map = |p| self.mapping.map(p);
+        self.out.push(Command::Cubic(map(c0), map(c1), map(p)));
     }
 
     /// Closes the open contour, if any.
+    #[inline]
     pub fn close(&mut self) {
         if self.open {
             self.out.push(Command::Close);
             self.open = false;
         }
+    }
+
+    /// `count` slots after the commands, each [`Command::Close`], for a
+    /// decoder that bounds its commands beforehand to write whole contours
+    /// of mapped points into, each a store into a slice where a push
+    /// checks for room; [`Pen::keep`] then keeps those it wrote. The pen's
+    /// open contour, if any, is closed first. O(count).
+    pub fn slots(&mut self, count: usize) -> &mut [Command] {
+        self.close();
+        let start = self.out.len();
+        self.out.resize(start + count, Command::Close);
+        &mut self.out[start..]
+    }
+
+    /// Keeps the buffer's first `len` commands. O(1).
+    pub fn keep(&mut self, len: usize) {
+        self.out.truncate(len);
     }
 }
 

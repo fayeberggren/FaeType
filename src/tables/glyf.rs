@@ -1,7 +1,7 @@
 //! `loca` and `glyf`: where each glyph's data lies, and its header. The
 //! outline decoder in `outline::glyf` reads the rest.
 
-use super::{Error, Result, TRUNCATED, i16_at, u16_at, u32_at};
+use super::{Error, Result, TRUNCATED, slice};
 
 /// `loca`: the glyph data offsets, `glyphs + 1` of them.
 #[derive(Clone, Copy, Debug)]
@@ -30,14 +30,19 @@ impl<'a> Loca<'a> {
         }
         let index = usize::from(glyph);
         let (start, end) = if self.long {
+            let at = 4 * index;
+            let bytes: [u8; 8] = slice(self.data, at, 8)?.try_into().expect("8 bytes");
+            let [a, b, c, d, e, f, g, h] = bytes;
             (
-                u32_at(self.data, 4 * index)? as usize,
-                u32_at(self.data, 4 * index + 4)? as usize,
+                u32::from_be_bytes([a, b, c, d]) as usize,
+                u32::from_be_bytes([e, f, g, h]) as usize,
             )
         } else {
+            let at = 2 * index;
+            let [a, b, c, d]: [u8; 4] = slice(self.data, at, 4)?.try_into().expect("4 bytes");
             (
-                2 * usize::from(u16_at(self.data, 2 * index)?),
-                2 * usize::from(u16_at(self.data, 2 * index + 2)?),
+                2 * usize::from(u16::from_be_bytes([a, b])),
+                2 * usize::from(u16::from_be_bytes([c, d])),
             )
         };
         Ok(if end > start {
@@ -65,18 +70,14 @@ pub fn glyph<'a>(glyf: &'a [u8], loca: &Loca, glyph: u16) -> Result<Option<Glyph
         return Ok(None);
     }
     let data = glyf.get(range).ok_or(TRUNCATED)?;
-    if data.len() < 10 {
+    let (Some(header), Some(body)) = (data.get(..10), data.get(10..)) else {
         return Err(TRUNCATED);
-    }
+    };
+    let field = |at: usize| i16::from_be_bytes([header[at], header[at + 1]]);
     Ok(Some(Glyph {
-        contours: i16_at(data, 0)?,
-        bounds: [
-            i16_at(data, 2)?,
-            i16_at(data, 4)?,
-            i16_at(data, 6)?,
-            i16_at(data, 8)?,
-        ],
-        body: &data[10..],
+        contours: field(0),
+        bounds: [field(2), field(4), field(6), field(8)],
+        body,
     }))
 }
 

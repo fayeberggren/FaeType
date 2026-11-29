@@ -215,7 +215,10 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
     /// Takes `p`, in the charstring's units, into the bounds of the points
     /// drawn, where `seac` moves its accent by the pen's offset.
     fn grow(&mut self, p: Point) {
-        let [x, y] = [p[0] + self.pen.offset[0], p[1] + self.pen.offset[1]];
+        let [x, y] = [
+            p[0] + self.pen.mapping.offset[0],
+            p[1] + self.pen.mapping.offset[1],
+        ];
         let bounds = self.bounds.get_or_insert([x, y, x, y]);
         *bounds = [
             bounds[0].min(x),
@@ -643,13 +646,13 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
             self.point = [0.0, 0.0];
             self.width_done = false;
             self.stems = 0;
-            self.pen.offset = offset;
+            self.pen.mapping.offset = offset;
             let code = self.source.cff.charstring(self.source.data, glyph)?;
             self.run(code, 0)?;
             self.stack.clear();
             self.close();
         }
-        self.pen.offset = [0.0, 0.0];
+        self.pen.mapping.offset = [0.0, 0.0];
         (self.local, self.vsindex, self.width_done, self.stems) = saved;
         self.in_seac = false;
         Ok(())
