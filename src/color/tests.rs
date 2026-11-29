@@ -775,3 +775,30 @@ fn variation_deltas_count_as_decoding_work() {
     // At the default nothing varies, and deltas cost nothing.
     assert!(matches!(draw(&instance, 2), Ok(Rendered::Picture(_))));
 }
+
+#[test]
+fn each_clip_box_lookup_counts_four_deltas() {
+    use crate::color::colr::MAX_DECODE_WORK;
+    // Glyphs 1 and 2 draw glyph 3, a solid clipped to its clip box, 64
+    // and 65 times; at 64,000 regions per delta, each clip-box lookup,
+    // the root's too, may read four deltas, and nothing else varies.
+    let regions = 64_000u16;
+    let lookup = 4 * u64::from(regions);
+    assert_eq!(MAX_DECODE_WORK / lookup, 65);
+    let layers = [(P::ColrGlyph(3), 65)];
+    let bases = [
+        (1, P::Layers(0, 64)),
+        (2, P::Layers(0, 65)),
+        (3, P::Solid(0, 0x4000)),
+    ];
+    let table = colr(&bases, &layers, &[(3, 3, [0, 0, 500, 500])], &[], &[]);
+    let (instance, varied) = varied(table, regions);
+    let work = |instance: &FaceInstance, glyph| {
+        colr::decode_work(instance, glyph, &STYLE, &mut Scratch::default())
+    };
+    assert_eq!(work(&varied, 1), Ok(Some(65 * lookup)));
+    assert_eq!(work(&varied, 2), Err(Error::Graph("decoding work")));
+    assert!(matches!(draw(&varied, 1), Ok(Rendered::Picture(_))));
+    // At the default no delta is read.
+    assert_eq!(work(&instance, 2), Ok(Some(0)));
+}
