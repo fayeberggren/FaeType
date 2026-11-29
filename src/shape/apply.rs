@@ -304,15 +304,20 @@ impl Sequence<'_> {
 
     /// Whether `info` matches value `k`. O(log n).
     pub fn matches(&self, k: usize, info: &GlyphInfo) -> bool {
+        self.matches_glyph(k, info.glyph)
+    }
+
+    /// Whether `glyph` matches value `k`. O(log n).
+    pub fn matches_glyph(&self, k: usize, glyph: u16) -> bool {
         let Ok(value) = u16_at(self.values, 2 * k) else {
             return false;
         };
         match self.kind {
-            Values::Glyphs => info.glyph == value,
-            Values::Classes(classes) => layout::class(classes, info.glyph) == value,
+            Values::Glyphs => glyph == value,
+            Values::Classes(classes) => layout::class(classes, glyph) == value,
             Values::Coverages(base) => base
                 .get(usize::from(value)..)
-                .and_then(|coverage| layout::coverage(coverage, info.glyph))
+                .and_then(|coverage| layout::coverage(coverage, glyph))
                 .is_some(),
         }
     }

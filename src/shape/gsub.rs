@@ -7,7 +7,7 @@
 use crate::tables::layout::{self, offset16};
 use crate::tables::{Result, slice, u16_at};
 
-use super::apply::{Context, MAX_CONTEXT, MAX_NESTING, Sequence, Values};
+use super::apply::{Context, MAX_CONTEXT, MAX_NESTING, Sequence, Tables, Values};
 use super::buffer::gprops;
 use super::plan::MAX_VALUE;
 
@@ -228,4 +228,187 @@ fn reverse_chain(context: &mut Context, data: &[u8]) -> Result<bool> {
     let glyph = u16_at(substitutes, 2 * usize::from(index))?;
     context.replace_glyph_inplace(glyph);
     Ok(true)
+}
+
+/// Whether lookup `index` of `t` would substitute `glyphs` as they stand,
+/// with nothing before or after them, as shapers test which forms a font
+/// has: a single, multiple, alternate, or reverse chained substitution of
+/// one covered glyph, a ligature of exactly these glyphs, or a context
+/// rule whose input is exactly them, without backtrack or lookahead when
+/// `zero_context`. Lookup flags do not apply. Adds the rules tried to
+/// `rules`. O(subtables × rules × glyphs).
+pub fn would_apply(
+    t: &Tables,
+    index: u16,
+    glyphs: &[u16],
+    zero_context: bool,
+    rules: &mut usize,
+) -> bool {
+    let Some(lookup) = t.lookups.get(usize::from(index)) else {
+        return false;
+    };
+    let Some(&first) = glyphs.first() else {
+        return false;
+    };
+    if !lookup.digest.may_have(first) {
+        return false;
+    }
+    lookup.subtables.iter().any(|&offset| {
+        let Some(data) = t.data.get(offset as usize..) else {
+            return false;
+        };
+        would_apply_subtable(lookup.kind, data, glyphs, zero_context, rules).unwrap_or(false)
+    })
+}
+
+/// [`would_apply`] for one subtable of type `kind`. O(rules × glyphs).
+fn would_apply_subtable(
+    kind: u16,
+    data: &[u8],
+    glyphs: &[u16],
+    zero_context: bool,
+    rules: &mut usize,
+) -> Result<bool> {
+    let format = u16_at(data, 0)?;
+    let coverage_index = |data: &[u8], at: usize| -> Result<Option<u16>> {
+        let coverage = offset16(data, at)?.unwrap_or(&[]);
+        Ok(layout::coverage(coverage, glyphs[0]))
+    };
+    match (kind, format) {
+        (1, 1 | 2) | (2 | 3 | 8, 1) => Ok(glyphs.len() == 1 && coverage_index(data, 2)?.is_some()),
+        (4, 1) => {
+            let Some(index) = coverage_index(data, 2)? else {
+                return Ok(false);
+            };
+            if index >= u16_at(data, 4)? {
+                return Ok(false);
+            }
+            let Some(set) = offset16(data, 6 + 2 * usize::from(index))? else {
+                return Ok(false);
+            };
+            for i in 0..usize::from(u16_at(set, 0)?) {
+                *rules += 1;
+                let Some(ligature) = offset16(set, 2 + 2 * i)? else {
+                    continue;
+                };
+                if usize::from(u16_at(ligature, 2)?) != glyphs.len() {
+                    continue;
+                }
+                let input = Sequence {
+                    kind: Values::Glyphs,
+                    values: slice(ligature, 4, 2 * (glyphs.len() - 1))?,
+                };
+                if matches_rest(&input, glyphs) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        (5, 1 | 2) | (6, 1 | 2) => {
+            let chained = kind == 6;
+            let Some(covered) = coverage_index(data, 2)? else {
+                return Ok(false);
+            };
+            // Format 2 matches the input by its class definition: the
+            // context's, or the chained input's after the backtrack's.
+            let (set_index, input_kind, sets_at) = if format == 1 {
+                (covered, Values::Glyphs, 4)
+            } else {
+                let classes = offset16(data, if chained { 6 } else { 4 })?.unwrap_or(&[]);
+                let sets_at = if chained { 10 } else { 6 };
+                (
+                    layout::class(classes, glyphs[0]),
+                    Values::Classes(classes),
+                    sets_at,
+                )
+            };
+            if set_index >= u16_at(data, sets_at)? {
+                return Ok(false);
+            }
+            let Some(set) = offset16(data, sets_at + 2 + 2 * usize::from(set_index))? else {
+                return Ok(false);
+            };
+            for r in 0..usize::from(u16_at(set, 0)?) {
+                *rules += 1;
+                let Some(rule) = offset16(set, 2 + 2 * r)? else {
+                    continue;
+                };
+                let mut at = 0;
+                let mut context_count = 0;
+                if chained {
+                    context_count += usize::from(u16_at(rule, at)?);
+                    at += 2 + 2 * usize::from(u16_at(rule, at)?);
+                }
+                let count = usize::from(u16_at(rule, at)?);
+                if count != glyphs.len() {
+                    continue;
+                }
+                // A context rule's input count is followed by its lookup
+                // record count.
+                let values_at = if chained { at + 2 } else { at + 4 };
+                let values = slice(rule, values_at, 2 * (count - 1))?;
+                if chained {
+                    let ahead_at = values_at + 2 * (count - 1);
+                    context_count += usize::from(u16_at(rule, ahead_at)?);
+                }
+                if zero_context && context_count > 0 {
+                    continue;
+                }
+                let input = Sequence {
+                    kind: input_kind,
+                    values,
+                };
+                if matches_rest(&input, glyphs) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        (5, 3) => {
+            *rules += 1;
+            let count = usize::from(u16_at(data, 2)?);
+            if count != glyphs.len() {
+                return Ok(false);
+            }
+            let coverages = slice(data, 6, 2 * count)?;
+            let input = Sequence {
+                kind: Values::Coverages(data),
+                values: coverages,
+            };
+            Ok(glyphs
+                .iter()
+                .enumerate()
+                .all(|(k, &glyph)| input.matches_glyph(k, glyph)))
+        }
+        (6, 3) => {
+            *rules += 1;
+            let back = usize::from(u16_at(data, 2)?);
+            let input_at = 4 + 2 * back;
+            let count = usize::from(u16_at(data, input_at)?);
+            if count != glyphs.len() {
+                return Ok(false);
+            }
+            let ahead = usize::from(u16_at(data, input_at + 2 + 2 * count)?);
+            if zero_context && back + ahead > 0 {
+                return Ok(false);
+            }
+            let input = Sequence {
+                kind: Values::Coverages(data),
+                values: slice(data, input_at + 2, 2 * count)?,
+            };
+            Ok(glyphs
+                .iter()
+                .enumerate()
+                .all(|(k, &glyph)| input.matches_glyph(k, glyph)))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Whether `glyphs` after the first match `input`'s values. O(glyphs).
+fn matches_rest(input: &Sequence, glyphs: &[u16]) -> bool {
+    glyphs[1..]
+        .iter()
+        .enumerate()
+        .all(|(k, &glyph)| input.matches_glyph(k, glyph))
 }

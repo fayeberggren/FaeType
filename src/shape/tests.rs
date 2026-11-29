@@ -765,3 +765,95 @@ fn an_empty_run_shapes_to_nothing() {
     );
     assert!(shaped.glyphs.is_empty());
 }
+
+/// A chained context subtable of format 1 for 'a': input 'a' 'b' and
+/// lookahead `ahead`, applying nothing.
+fn chain_format1(ahead: &[u16]) -> Vec<u8> {
+    let mut rule = Bytes::default();
+    rule.u16(0).u16(2).u16(2).u16(ahead.len() as u16);
+    for &glyph in ahead {
+        rule.u16(glyph);
+    }
+    rule.u16(0);
+    let mut out = Bytes::default();
+    out.u16(1)
+        .u16((12 + rule.len()) as u16)
+        .u16(1)
+        .u16(8)
+        .u16(1)
+        .u16(4)
+        .bytes(&rule.0)
+        .bytes(&coverage1(&[1]));
+    out.0
+}
+
+#[test]
+fn would_apply_matches_whole_sequences_with_or_without_context() {
+    use super::accel::GSUB;
+    use super::apply::Tables;
+    use super::gsub::would_apply;
+    // Context format 3: 'a' 'b'.
+    let mut context = Bytes::default();
+    let (cov_a, cov_b) = (coverage1(&[1]), coverage1(&[2]));
+    context.u16(3).u16(2).u16(0);
+    context.u16(10).u16(10 + cov_a.len() as u16);
+    context.bytes(&cov_a).bytes(&cov_b);
+    // Chained format 3: 'c' between 'x' and 'y'.
+    let (cov_x, cov_c, cov_y) = (coverage1(&[24]), coverage1(&[3]), coverage1(&[25]));
+    let at = 2 + 4 + 4 + 4 + 2;
+    let mut chain = Bytes::default();
+    chain.u16(3);
+    chain.u16(1).u16(at as u16);
+    chain.u16(1).u16((at + cov_x.len()) as u16);
+    chain.u16(1).u16((at + cov_x.len() + cov_c.len()) as u16);
+    chain.u16(0);
+    chain.bytes(&cov_x).bytes(&cov_c).bytes(&cov_y);
+    let gsub = layout_table(
+        &[(b"ccmp", &[0, 1, 2, 3, 4, 5])],
+        &[],
+        &[
+            lookup(4, vec![ligatures(1, &[(34, &[2, 3])])]),
+            lookup(5, vec![context.0]),
+            lookup(6, vec![chain.0]),
+            lookup(6, vec![chain_format1(&[])]),
+            lookup(6, vec![chain_format1(&[3])]),
+            lookup(1, vec![single(&[2], &[35])]),
+        ],
+    );
+    let instance = face(&[(b"GSUB", gsub)]);
+    let face = instance.face();
+    let prepared = face.layout().tables[GSUB].as_ref().expect("GSUB");
+    let t = Tables {
+        which: GSUB,
+        data: &face.font().data()[prepared.range.clone()],
+        lookups: &prepared.lookups,
+        gdef: Default::default(),
+        store: None,
+        scalars: &[],
+        ppem: 0,
+        upem: 1000,
+    };
+    let mut rules = 0;
+    let mut would = |lookup: u16, glyphs: &[u16], zero_context: bool| {
+        would_apply(&t, lookup, glyphs, zero_context, &mut rules)
+    };
+    // The ligature of exactly its components.
+    assert!(would(0, &[1, 2, 3], true));
+    assert!(!would(0, &[1, 2], true));
+    // The context rule's input exactly.
+    assert!(would(1, &[1, 2], true));
+    assert!(!would(1, &[1], true));
+    assert!(!would(1, &[2, 2], true));
+    // A rule with backtrack and lookahead only with context allowed.
+    assert!(!would(2, &[3], true));
+    assert!(would(2, &[3], false));
+    assert!(would(3, &[1, 2], true));
+    assert!(!would(4, &[1, 2], true));
+    assert!(would(4, &[1, 2], false));
+    assert!(!would(4, &[1, 3], false));
+    // A single substitution of one glyph.
+    assert!(would(5, &[2], true));
+    assert!(!would(5, &[2, 2], true));
+    assert!(!would(5, &[1], true));
+    assert!(rules > 0);
+}
