@@ -52,7 +52,8 @@ pub struct Caret {
 }
 
 /// The ligature carets of `glyph` in `face` at `size` pixels per em, in
-/// font units. O(log g + c), as [`Gdef::lig_carets`].
+/// font units. O(log g + c × r) for g covered glyphs, c carets, and r
+/// regions of a variation delta set, as [`Gdef::lig_carets`].
 fn lig_carets(face: &FaceInstance, glyph: u16, size: f32) -> Option<Vec<f32>> {
     let data = face.face();
     let range = data.layout().gdef.clone()?;
@@ -67,8 +68,9 @@ fn lig_carets(face: &FaceInstance, glyph: u16, size: f32) -> Option<Vec<f32>> {
 /// one per character boundary, counted from the glyph's leading side;
 /// otherwise they divide the cluster's advance equally from its leading
 /// side. An ellipsis has none: the text it hides has no stops. O(b × s + g
-/// × (log l + c)) for b cluster bytes, s stops, g glyphs, l ligatures with
-/// carets, and c carets.
+/// × (log l + c × r)) for b cluster bytes, s stops, g glyphs, l ligatures
+/// with carets, c carets, and r regions of a caret's variation delta
+/// set.
 fn stops(layout: &ParagraphLayout, line: &Line, cluster: &VisualCluster) -> Vec<(usize, f32)> {
     let placed = cluster.placed;
     let range = cluster.range();
@@ -169,8 +171,9 @@ impl ParagraphLayout {
     /// The cursor nearest the point (`x`, `y`): on the line whose box
     /// holds `y`, or the first or last line beyond them, at the cluster
     /// edge or stop nearest `x`, never after the separators that end the
-    /// line; upstream at the end of a line a soft break ends. O(log lines
-    /// + clusters in the line), plus [`stops`] of the cluster found.
+    /// line; upstream at the end of a line a soft break ends.
+    /// O(log lines + clusters in the line), plus [`stops`] of the cluster
+    /// found.
     pub fn hit_test(&self, x: f32, y: f32) -> Cursor {
         let lines = self.lines();
         let index = lines

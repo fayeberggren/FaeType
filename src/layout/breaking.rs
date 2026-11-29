@@ -225,12 +225,13 @@ impl<'a> Breaker<'a> {
     /// opportunity, up to the first mandatory one, whose content fits by
     /// the [`Reach`]'s sums of the items' own advances, trying earlier
     /// ones while the reshaping at an unsafe end does not fit, else the
-    /// [`Breaker::emergency`] end. O(lines × log c) for the paragraph's c
-    /// clusters, plus the reshaping of the pieces that unsafe breaks cut:
-    /// at most one piece at each end of each candidate break of a line
-    /// tried, O(b × p × applied lookups) for a line with b candidates and
-    /// pieces p characters long, and the walks of the emergency ends and
-    /// of the lines [`Reach::fits`] cannot measure.
+    /// [`Breaker::emergency`] end. O(l × log c + p) for its l lines, its c
+    /// clusters, and the p pieces pushed, plus, for each candidate break
+    /// tried at an unsafe end, its line's content, O(clusters on the
+    /// line), and the reshaping of at most one piece at each end, O(b × n
+    /// × applied lookups) for a line with b candidates and pieces n
+    /// characters long; and the walks of the emergency ends and of the
+    /// lines [`Reach::fits`] cannot measure.
     pub fn lines(&self, limit: usize, out: &mut Vec<Piece>) -> Vec<Broken> {
         let (order, reach) = (self.order, self.reach);
         let mut lines = Vec::new();
@@ -291,8 +292,9 @@ impl<'a> Breaker<'a> {
     /// The end of a line from cluster `first` that no opportunity ends:
     /// after the last grapheme boundary whose content fits, or else after
     /// the first, with the white space that hangs and a separator after
-    /// it, its pieces pushed to `out`. O(clusters on the line), plus the
-    /// reshaping of [`Breaker::fit`].
+    /// it, its pieces pushed to `out`. O(k × e) for the k clusters it walks
+    /// and the e grapheme boundaries it tries, plus the reshaping of
+    /// [`Breaker::fit`].
     fn emergency(
         &self,
         order: &[(usize, usize)],

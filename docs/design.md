@@ -416,11 +416,12 @@ accents from `dtls`, both through the ordinary shaping path.
    items with sums over each paragraph's clusters (advance, content
    reached, the last opportunity and the next mandatory break before and
    after each), so a line's end is a binary search, O(lines × log
-   clusters), but a walk over the line's clusters where negative advances,
-   which positioning can give, leave the content reached before the line
-   more than its width past its start; re-breaking at another width, line
-   limit, or alignment reshapes only the pieces that a line now cuts at an
-   unsafe break, and the ellipsis, and gives the lines a new layout would.
+   clusters), but a walk over its clusters to the first that overflows
+   where negative advances, which positioning can give, leave the content
+   reached before the line more than its width past its start;
+   re-breaking at another width, line limit, or alignment reshapes only
+   the pieces that a line now cuts at an unsafe break, and the ellipsis,
+   and gives the lines a new layout would.
 4. **Reorder and align** each line: its pieces cut into segments of one
    bidi level, a cluster taking its first character's level after L1,
    which the paragraph computes once (a line's end resets to the
@@ -443,15 +444,19 @@ accents from `dtls`, both through the ordinary shaping path.
    opportunities before it when read, so placing a line costs per
    segment and run, O(pieces + h + segments × levels + runs × (log
    spans + log clusters)) for the h clusters that hang at its end, and
-   per cluster too where the paragraph's levels are not uniform; the
-   line a line limit cuts walks its clusters to the cut.
+   per cluster and per byte of the clusters that end it where the
+   paragraph's levels are not uniform; the line a line limit cuts walks
+   its clusters to the cut, and its pieces for each grapheme boundary it
+   tries.
 5. **Hit-test** a point to a cursor by binary search over lines, then a
    walk over the line's clusters; a cursor to a caret rectangle, with
    split carets at bidi boundaries. Inside a ligature that spans several
    graphemes, carets come from `GDEF`'s `LigCaretList` (format 2 carets,
    given as an outline point, divide equally too), else divide the
    ligature's advance equally. O(log lines + clusters in the line), plus
-   the stops inside the cluster found.
+   O(b × s + g × (log l + c × r)) for the stops inside the cluster found,
+   of b bytes, s stops, and g glyphs, given l ligatures with carets, c
+   carets, and r regions of a caret's variation delta set.
 
 ## Discovery
 
