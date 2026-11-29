@@ -1,0 +1,658 @@
+//! The instruction budgets of `docs/design.md`'s Budgets: each row's
+//! operation on real fonts from `target/data/`, counted in retired
+//! user-space instructions of this thread ([`counter`]), its samples'
+//! nearest-rank P99 checked against the design's ceiling for the level the
+//! build targets ([`level`]) and against the measured value in
+//! `tests/data/budgets.txt`. A build measures its own level, its resolve
+//! kernel chosen before any row, and prints the other level of its
+//! architecture as not run.
+//!
+//! A row fails when its P99 passes its budget-file value by more than
+//! [`TOLERANCE`], or passes its ceiling, unless the budget file marks it
+//! `over` at the level, or at another where the level has no row: a known
+//! excess awaiting work, which is reported on every run. A P99 more than
+//! [`IMPROVEMENT`] below its budget-file value is reported, for the file to
+//! be lowered. Budget-file values bind only the level and the features they
+//! were measured with.
+//!
+//! Each sample runs after a first run of the same input that warms what
+//! the operation keeps between calls (shaping plans, fitting metrics),
+//! unless the operation is cold by definition (the cold scan). Debug
+//! builds, builds for a level the Budgets table does not bind, a counter
+//! the kernel refuses or multiplexes, and absent data print "not run" and
+//! pass. The counts hold for the release profile's single codegen unit
+//! (`Cargo.toml`), in which they no longer depend on which unit rustc's
+//! partition puts the measured code in, and for the Rust toolchain and C
+//! library that measured them.
+
+mod counter;
+#[cfg(target_os = "linux")]
+mod discovery;
+mod outlines;
+mod raster;
+mod text;
+
+use std::borrow::Cow;
+use std::fs;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use faetype::face::Face;
+use faetype::simd::Kernel;
+
+use counter::{Counter, Measured};
+
+/// How far a P99 may pass its budget-file value, Fæheimr's 2 %: built in
+/// the release profile's one codegen unit, a row's P99 varied by at most
+/// 0.44 % between runs, alone or in the workspace's test run, and across
+/// builds of master from e066213 to fbdd9b3 where its commits changed
+/// little or none of the measured code, with hash seeds and the
+/// allocator's state, which earlier work in the process sets.
+const TOLERANCE: f64 = 0.02;
+
+/// How far below its budget-file value a P99 is reported.
+const IMPROVEMENT: f64 = 0.05;
+
+const BUDGET_FILE: &str = "tests/data/budgets.txt";
+
+type Measure = fn(&Path, &Counter) -> Result<Measured, String>;
+
+/// A row of the design's Budgets table, or one script of it.
+struct Row {
+    /// The row's name in the budget file.
+    key: &'static str,
+    operation: &'static str,
+    unit: &'static str,
+    /// The ceiling of `x86-64-v3` and `armv8.2-a`; `None` for a row bound
+    /// by its budget file only.
+    ceiling: Option<f64>,
+    /// The ceiling of `x86-64-v2` and `armv8-a`, where it differs.
+    fallback: Option<f64>,
+    measure: Result<Measure, &'static str>,
+}
+
+#[cfg(target_os = "linux")]
+const COLD_SCAN: Result<Measure, &str> = Ok(discovery::cold_scan);
+#[cfg(target_os = "linux")]
+const WARM_START: Result<Measure, &str> = Ok(discovery::warm_start);
+#[cfg(not(target_os = "linux"))]
+const COLD_SCAN: Result<Measure, &str> = Err("discovery is built for Linux only");
+#[cfg(not(target_os = "linux"))]
+const WARM_START: Result<Measure, &str> = Err("discovery is built for Linux only");
+
+const ROWS: [Row; 21] = [
+    Row {
+        key: "shape-latin",
+        operation: "Shape, Latin with kerning and ligatures",
+        unit: "per glyph",
+        ceiling: Some(1_500.0),
+        fallback: None,
+        measure: Ok(text::shape_latin),
+    },
+    Row {
+        key: "shape-devanagari",
+        operation: "Shape, Devanagari or Arabic: Devanagari",
+        unit: "per glyph",
+        ceiling: Some(6_000.0),
+        fallback: None,
+        measure: Ok(text::shape_devanagari),
+    },
+    Row {
+        key: "shape-arabic",
+        operation: "Shape, Devanagari or Arabic: Arabic",
+        unit: "per glyph",
+        ceiling: Some(6_000.0),
+        fallback: None,
+        measure: Ok(text::shape_arabic),
+    },
+    Row {
+        key: "shape-cache-hit",
+        operation: "Shaping cache hit",
+        unit: "per run beyond 1 per 8 bytes of text compared",
+        ceiling: Some(300.0),
+        fallback: None,
+        measure: Ok(text::shape_cache_hit),
+    },
+    Row {
+        key: "outline-glyf",
+        operation: "Outline load, glyf, 40 points",
+        unit: "",
+        ceiling: Some(2_500.0),
+        fallback: None,
+        measure: Ok(outlines::outline_glyf),
+    },
+    Row {
+        key: "outline-cff2",
+        operation: "Outline load, CFF2 with variations",
+        unit: "",
+        ceiling: Some(8_000.0),
+        fallback: None,
+        measure: Ok(outlines::outline_cff2),
+    },
+    Row {
+        key: "fit-light",
+        operation: "Light grid fitting, 16 ppem",
+        unit: "per glyph",
+        ceiling: Some(20_000.0),
+        fallback: None,
+        measure: Ok(outlines::fit_light),
+    },
+    Row {
+        key: "rebreak",
+        operation: "Paragraph re-break, cached runs",
+        unit: "per cluster",
+        ceiling: Some(200.0),
+        fallback: None,
+        measure: Ok(text::rebreak),
+    },
+    Row {
+        key: "atlas-hit",
+        operation: "Atlas hit (GlyphCache::find)",
+        unit: "per glyph",
+        ceiling: Some(120.0),
+        fallback: None,
+        measure: Ok(outlines::atlas_hit),
+    },
+    Row {
+        key: "shared-cache-hit",
+        operation: "Shared-cache hit, lookup and copy out of the mapping, 16 px glyph",
+        unit: "",
+        ceiling: Some(900.0),
+        fallback: None,
+        measure: Err("the shared cache is not built (docs/design.md, Status)"),
+    },
+    Row {
+        key: "raster-latin",
+        operation: "CPU rasterisation, 16 px Latin glyph, greyscale",
+        unit: "",
+        ceiling: Some(25_000.0),
+        fallback: Some(32_000.0),
+        measure: Ok(raster::raster_latin),
+    },
+    Row {
+        key: "raster-flagged",
+        operation: "CPU rasterisation, 16 px overlap-flagged glyph, greyscale",
+        unit: "",
+        ceiling: Some(110_000.0),
+        fallback: Some(140_000.0),
+        measure: Ok(raster::raster_flagged),
+    },
+    Row {
+        key: "overlap-test",
+        operation: "Overlap test, 16 px glyph, 120 segments, 3 contours",
+        unit: "",
+        ceiling: Some(15_000.0),
+        fallback: Some(18_000.0),
+        measure: Ok(raster::overlap_test),
+    },
+    Row {
+        key: "stroke-icon",
+        operation: "Stroke and rasterise a 24 px centre-line icon (overlap-flagged)",
+        unit: "",
+        ceiling: Some(160_000.0),
+        fallback: Some(200_000.0),
+        measure: Ok(raster::stroke_icon),
+    },
+    Row {
+        key: "strips",
+        operation: "Sparse-strip fill, 512 px glyph",
+        unit: "",
+        ceiling: Some(400_000.0),
+        fallback: Some(600_000.0),
+        measure: Ok(raster::strips),
+    },
+    Row {
+        key: "gpu-cpu-side",
+        operation: "GPU rasterisation, CPU-side work: flattening and batching",
+        unit: "per glyph",
+        ceiling: Some(4_000.0),
+        fallback: None,
+        measure: Ok(raster::gpu_cpu_side),
+    },
+    Row {
+        key: "paint-emoji",
+        operation: "Paint pipeline picture, 20 px COLRv1 emoji",
+        unit: "",
+        ceiling: None,
+        fallback: None,
+        measure: Ok(raster::paint_emoji),
+    },
+    Row {
+        key: "math-lookup",
+        operation: "MATH constant or kern lookup",
+        unit: "",
+        ceiling: Some(200.0),
+        fallback: None,
+        measure: Ok(text::math_lookup),
+    },
+    Row {
+        key: "math-stretch",
+        operation: "stretch to a 10-repetition assembly",
+        unit: "",
+        ceiling: Some(3_000.0),
+        fallback: None,
+        measure: Ok(text::math_stretch),
+    },
+    Row {
+        key: "discovery-cold",
+        operation: "Cold discovery scan",
+        unit: "per face",
+        ceiling: Some(120_000.0),
+        fallback: None,
+        measure: COLD_SCAN,
+    },
+    Row {
+        key: "discovery-warm",
+        operation: "Warm start (index valid)",
+        unit: "",
+        ceiling: Some(2e6),
+        fallback: None,
+        measure: WARM_START,
+    },
+];
+
+/// The face at `path` under `target/data/`, an error when it is absent or
+/// does not open. O(file bytes + as for `Face::parse`).
+pub fn face(data: &Path, path: &str) -> Result<Arc<Face>, String> {
+    let bytes = fs::read(data.join(path)).map_err(|_| format!("target/data/{path} is absent"))?;
+    Face::parse(Cow::Owned(bytes), 0)
+        .map(Arc::new)
+        .map_err(|error| format!("target/data/{path}: {error}"))
+}
+
+/// The level of `docs/design.md`'s Budgets this build targets, from the
+/// target features it was compiled with: `x86-64-v2` as
+/// `.cargo/config.toml` sets it, or `x86-64-v3` under [`V3_COMMAND`]'s
+/// flags. With it, the resolve kernel a CPU of that level runs, which the
+/// suite chooses before any row, and the features outside the level that
+/// this CPU has by which glibc picks its string and memory code
+/// (`sysdeps/x86_64/multiarch/ifunc-*.h`, `sysdeps/aarch64/multiarch/`),
+/// which changes the instructions every row retires. O(1).
+#[cfg(target_arch = "x86_64")]
+fn level() -> (&'static str, &'static str, Vec<&'static str>) {
+    use std::arch::is_x86_feature_detected as has;
+    let v2 = cfg!(all(
+        target_feature = "sse3",
+        target_feature = "ssse3",
+        target_feature = "sse4.1",
+        target_feature = "sse4.2",
+        target_feature = "popcnt",
+        target_feature = "cmpxchg16b"
+    ));
+    let v3 = v2
+        && cfg!(all(
+            target_feature = "avx",
+            target_feature = "avx2",
+            target_feature = "bmi1",
+            target_feature = "bmi2",
+            target_feature = "f16c",
+            target_feature = "fma",
+            target_feature = "lzcnt",
+            target_feature = "movbe"
+        ));
+    let groups = [
+        ("avx512bw", has!("avx512bw")),
+        ("avx512f", has!("avx512f")),
+        ("avx512vl", has!("avx512vl")),
+        ("ermsb", has!("ermsb")),
+    ];
+    // A build with AVX-512, as `-C target-cpu=native` makes on such a CPU,
+    // passes every check of x86-64-v3 but runs x86-64-v4 code.
+    let v4 = cfg!(target_feature = "avx512f");
+    let (level, kernel) = match (v4, v3, v2) {
+        (true, _, _) => ("x86-64-v4", "avx2"),
+        (false, true, _) => ("x86-64-v3", "avx2"),
+        (false, false, true) => ("x86-64-v2", "sse4.2"),
+        (false, false, false) => ("x86-64", "scalar"),
+    };
+    (level, kernel, present(&groups))
+}
+
+#[cfg(target_arch = "aarch64")]
+fn level() -> (&'static str, &'static str, Vec<&'static str>) {
+    use std::arch::is_aarch64_feature_detected as has;
+    let level = if cfg!(all(target_feature = "dotprod", target_feature = "fp16")) {
+        "armv8.2-a"
+    } else {
+        "armv8-a"
+    };
+    let groups = [("sve", has!("sve"))];
+    (level, "neon", present(&groups))
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn level() -> (&'static str, &'static str, Vec<&'static str>) {
+    (std::env::consts::ARCH, "scalar", Vec::new())
+}
+
+/// The command that measures the `x86-64-v3` rows, in a target directory
+/// of its own so that it leaves the `x86-64-v2` build alone.
+const V3_COMMAND: &str = "RUSTFLAGS=\"-C target-cpu=x86-64-v3\" cargo test --release --test \
+                          budgets --target-dir target/x86-64-v3";
+
+/// The other level of this build's architecture, which a build for it
+/// measures, and how; `None` where there is none. O(1).
+fn other_level(level: &str) -> Option<(&'static str, &'static str)> {
+    match level {
+        "x86-64-v2" => Some(("x86-64-v3", V3_COMMAND)),
+        "x86-64-v3" => Some(("x86-64-v2", "cargo test --release --test budgets")),
+        "armv8-a" => Some(("armv8.2-a", "a build for it")),
+        "armv8.2-a" => Some(("armv8-a", "a build for it")),
+        _ => None,
+    }
+}
+
+/// The names of `groups` that are present. O(g) for g groups.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn present(groups: &[(&'static str, bool)]) -> Vec<&'static str> {
+    groups
+        .iter()
+        .filter(|(_, has)| *has)
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// The ceiling of `row` on `level`: its own on the budget baselines, its
+/// fallback, else its own, on the fallback levels, and none on others.
+fn ceiling(row: &Row, level: &str) -> Option<f64> {
+    match level {
+        "x86-64-v3" | "armv8.2-a" => row.ceiling,
+        "x86-64-v2" | "armv8-a" => row.fallback.or(row.ceiling),
+        _ => None,
+    }
+}
+
+/// The budget file: each level's optional groups, and each row's P99 at a
+/// level with whether it is marked over its ceiling.
+#[derive(Default)]
+struct Budgets {
+    groups: Vec<(String, Vec<String>)>,
+    rows: Vec<(String, String, f64, bool)>,
+}
+
+/// Reads the budget file's lines: `#` comments, `groups <level>
+/// <group>…`, and `<row> <level> <p99> [over]` for a row of [`ROWS`] at a
+/// level the Budgets table binds, once per row and level. O(b × r) for b
+/// bytes and r rows.
+fn budgets(text: &str) -> Result<Budgets, String> {
+    let mut out = Budgets::default();
+    for (number, line) in text.lines().enumerate() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let bad = || format!("{BUDGET_FILE}:{}: malformed: {line}", number + 1);
+        match words.as_slice() {
+            [] => {}
+            [first, ..] if first.starts_with('#') => {}
+            ["groups", level, groups @ ..] => out.groups.push((
+                level.to_string(),
+                groups.iter().map(|group| group.to_string()).collect(),
+            )),
+            [key, level, p99, rest @ ..] => {
+                if !ROWS.iter().any(|row| row.key == *key) {
+                    return Err(format!("{}, a row that is not measured", bad()));
+                }
+                if other_level(level).is_none() {
+                    return Err(format!(
+                        "{}, a level the Budgets table does not bind",
+                        bad()
+                    ));
+                }
+                if out.rows.iter().any(|(k, l, _, _)| k == key && l == level) {
+                    return Err(format!("{}, the row's second line for its level", bad()));
+                }
+                let over = match rest {
+                    [] => false,
+                    ["over"] => true,
+                    _ => return Err(bad()),
+                };
+                let p99 = p99.parse().map_err(|_| bad())?;
+                out.rows
+                    .push((key.to_string(), level.to_string(), p99, over));
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(out)
+}
+
+/// `n` with a comma between each group of three digits, as the design
+/// writes budgets. O(digits).
+fn thousands(n: f64) -> String {
+    let digits = format!("{}", n.ceil() as u64);
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// What is wrong with a row's `p99` on `level`, and what is worth noting:
+/// against its `ceiling`, unless the budget file marks the row over at
+/// some level, `marked`, and against its budget-file value at this level,
+/// `budget`, with whether that row is marked, when `comparable`, measured
+/// with this run's features. O(1).
+fn judge(
+    p99: f64,
+    ceiling: Option<f64>,
+    marked: bool,
+    budget: Option<(f64, bool)>,
+    comparable: bool,
+    level: &str,
+) -> (Vec<String>, Vec<String>) {
+    let (mut problems, mut notes) = (Vec::new(), Vec::new());
+    match ceiling {
+        Some(ceiling) if p99 > ceiling && !marked => {
+            problems.push(format!("passes its ceiling of {}", thousands(ceiling)));
+        }
+        Some(ceiling) if p99 > ceiling => notes.push(format!(
+            "over its ceiling of {}, marked in {BUDGET_FILE}",
+            thousands(ceiling)
+        )),
+        Some(_) if budget.is_some_and(|(_, over)| over) => notes.push(format!(
+            "within its ceiling, so {BUDGET_FILE} should not mark it over"
+        )),
+        _ => {}
+    }
+    match budget {
+        Some((value, _)) if p99 > value * (1.0 + TOLERANCE) => problems.push(format!(
+            "passes its budget of {} by {:.1} %",
+            thousands(value),
+            (p99 / value - 1.0) * 100.0
+        )),
+        Some((value, _)) if p99 < value * (1.0 - IMPROVEMENT) => notes.push(format!(
+            "{:.1} % below its budget of {}, which should be lowered",
+            (1.0 - p99 / value) * 100.0,
+            thousands(value)
+        )),
+        Some(_) => {}
+        None if comparable => notes.push(format!("no {level} value in {BUDGET_FILE}")),
+        None => {}
+    }
+    (problems, notes)
+}
+
+fn main() -> ExitCode {
+    if cfg!(debug_assertions) {
+        println!("budgets: not run: instruction budgets are measured in release builds");
+        return ExitCode::SUCCESS;
+    }
+    let counter = match Counter::open() {
+        Ok(counter) => counter,
+        Err(error) => {
+            println!("budgets: not run: {error}");
+            return ExitCode::SUCCESS;
+        }
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The data's own path, the same through any checkout's link to it, as
+    // discovery's walk spends instructions per byte of its paths.
+    let data = root.join("target/data");
+    let data = fs::canonicalize(&data).unwrap_or(data);
+    let file = match fs::read_to_string(root.join(BUDGET_FILE)).map(|text| budgets(&text)) {
+        Ok(Ok(file)) => file,
+        Ok(Err(error)) => {
+            println!("budgets: {error}");
+            return ExitCode::FAILURE;
+        }
+        Err(_) => Budgets::default(),
+    };
+    let (level, kernel, groups) = level();
+    let Some((other, command)) = other_level(level) else {
+        println!(
+            "budgets: not run: this build targets {level}, which the Budgets table does not \
+             bind; .cargo/config.toml builds x86-64-v2"
+        );
+        return ExitCode::SUCCESS;
+    };
+    // A CPU of the build's level runs this kernel, whichever wider one this
+    // CPU could run.
+    match Kernel::supported().into_iter().find(|k| k.name() == kernel) {
+        Some(chosen) if chosen.choose() => {}
+        Some(_) => {
+            println!("budgets: a resolve kernel was chosen before the suite chose {kernel}");
+            return ExitCode::FAILURE;
+        }
+        None => {
+            println!("budgets: not run: this CPU lacks {level}'s {kernel} resolve kernel");
+            return ExitCode::SUCCESS;
+        }
+    }
+    let file_groups = file
+        .groups
+        .iter()
+        .find(|(of, _)| of == level)
+        .map(|(_, groups)| groups.clone());
+    let same_groups = file_groups.as_ref().is_none_or(|file| {
+        file.len() == groups.len() && file.iter().zip(&groups).all(|(a, b)| a == b)
+    });
+    println!(
+        "budgets: measuring at {level}, the build's target CPU, with the {kernel} resolve kernel \
+         and [{}], P99 of retired user-space instructions",
+        groups.join(", ")
+    );
+    println!("budgets: {other}: not run: measured from a build for it: {command}");
+    if !same_groups {
+        println!(
+            "budgets: {BUDGET_FILE}'s {level} values were measured with [{}], so only ceilings \
+             are checked",
+            file_groups.unwrap_or_default().join(", ")
+        );
+    }
+    let (mut passed, mut failed, mut not_run, mut known) = (0, 0, 0, 0);
+    let mut measured_rows = Vec::new();
+    for row in &ROWS {
+        let unit = if row.unit.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", row.unit)
+        };
+        let measure = match row.measure {
+            Ok(measure) => measure,
+            Err(reason) => {
+                println!("budgets: {}: not run: {reason}", row.key);
+                not_run += 1;
+                continue;
+            }
+        };
+        let measured = match measure(&data, &counter) {
+            Ok(measured) => measured,
+            Err(reason) => {
+                println!("budgets: {}: not run: {reason}", row.key);
+                not_run += 1;
+                continue;
+            }
+        };
+        if measured.values.is_empty() {
+            println!(
+                "budgets: {}: not run: its data holds no input of its kind",
+                row.key
+            );
+            not_run += 1;
+            continue;
+        }
+        let p99 = measured.p99().ceil();
+        let ceiling = ceiling(row, level);
+        // Marked over at this level, or at another where this one has no row.
+        let at_level = file
+            .rows
+            .iter()
+            .find(|(key, of, _, _)| key == row.key && of == level);
+        let marked = match at_level {
+            Some(&(_, _, _, over)) => over,
+            None => file
+                .rows
+                .iter()
+                .any(|(key, _, _, over)| key == row.key && *over),
+        };
+        let budget = file
+            .rows
+            .iter()
+            .find(|(key, of, _, _)| key == row.key && of == level && same_groups)
+            .map(|&(_, _, value, over)| (value, over));
+        let (problems, notes) = judge(p99, ceiling, marked, budget, same_groups, level);
+        let over = ceiling.is_some_and(|ceiling| p99 > ceiling);
+        known += usize::from(over && marked);
+        let limits = match ceiling {
+            Some(ceiling) => format!("ceiling {}", thousands(ceiling)),
+            None if row.ceiling.is_none() => "budget file only".into(),
+            None => format!("no ceiling binds {level}"),
+        };
+        let verdict = if problems.is_empty() {
+            "pass"
+        } else {
+            "FAILED"
+        };
+        println!(
+            "budgets: {}: {}{unit} ({limits}): {verdict}{}",
+            row.key,
+            thousands(p99),
+            problems
+                .iter()
+                .chain(&notes)
+                .map(|text| format!("; {text}"))
+                .collect::<String>()
+        );
+        let parts: Vec<String> = measured
+            .parts
+            .iter()
+            .map(|(name, mean)| format!("{name} {}", thousands(*mean)))
+            .collect();
+        println!(
+            "    {}: {}, {} samples; mean{unit}: {}",
+            row.operation,
+            measured.what,
+            measured.values.len(),
+            parts.join(", ")
+        );
+        if problems.is_empty() {
+            passed += 1;
+        } else {
+            failed += 1;
+        }
+        measured_rows.push(format!(
+            "{} {level} {p99}{}",
+            row.key,
+            if over { " over" } else { "" }
+        ));
+    }
+    if counter.multiplexed() {
+        println!("budgets: not run: the kernel multiplexed the instruction counter");
+        return ExitCode::SUCCESS;
+    }
+    println!("budgets: this run's {level} rows for {BUDGET_FILE}:");
+    for line in &measured_rows {
+        println!("    {line}");
+    }
+    println!(
+        "budgets: {passed} passed, {failed} failed, {not_run} not run; {known} over their \
+         ceilings as {BUDGET_FILE} marks"
+    );
+    if failed > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}

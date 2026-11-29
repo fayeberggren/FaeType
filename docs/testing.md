@@ -52,6 +52,7 @@ when a committed table differs from what the data gives.
 | `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
 | `tests/layout.rs` | Paragraph layout through the UCD's line-break and bidi files, its invariants, fallback, ligature carets; re-breaking at every width; colour spans; presentation order; UTS #51 `emoji-test.txt` in Noto's COLRv1 and CBDT builds; family-list styles | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
 | `tests/simd.rs` | Every SIMD kernel the CPU runs against the scalar resolve, byte for byte, on every glyph of the corpus, single-sampled and supersampled, under both fill rules: whole jobs at 8 to 160 px, strip jobs from their gap windings at 600 px | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
+| `tests/budgets/` | Each row of design.md's Budgets: its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts` |
 | `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `harfbuzz` |
 | `ucd-gen` unit tests | The generator's parsers and trie | None |
 
@@ -65,12 +66,32 @@ data shows "not run" rather than a pass count. `tests/shaping.rs` also prints
 one `not run` line per exclusion reason with its count. `tests/font_fuzz.rs`
 always runs its seeds from `tests/fonts/`.
 
+Every build of the workspace for x86-64 targets `x86-64-v2`
+(`.cargo/config.toml`). `tests/budgets/` measures the level its build
+targets and prints the other one as not run: `cargo test --release --test
+budgets` measures `x86-64-v2`, and
+
+```sh
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release --test budgets --target-dir target/x86-64-v3
+```
+
+measures `x86-64-v3`, in a target directory of its own so that the
+`x86-64-v2` build stays. It prints each row's P99 with the mean of each part
+of its samples, then the rows of `tests/data/budgets.txt` this run
+measured. In a debug build, or where the kernel refuses or multiplexes the
+instruction counter, it prints `budgets: not run: …` and exits with status
+0. The file holds for the Rust toolchain and C library it names; after an
+update of either, or a change to a measured row's code, run each level's
+command three times, keep each row's highest value, and update the factors
+of design.md's Budgets Measured columns and its Status row.
+
 ## Test data
 
 The repository commits the test fonts, the reference pixels of
-`tests/data/pngsuite-rgba.gz`, and the tables generated from fetched data,
-never a fetched corpus. Third-party material that FæType contains is listed
-with its licence in `THIRD-PARTY.txt`.
+`tests/data/pngsuite-rgba.gz`, the tables generated from fetched data, and
+the measured budgets of `tests/data/budgets.txt`, never a fetched corpus.
+Third-party material that FæType contains is listed with its licence in
+`THIRD-PARTY.txt`.
 
 | Committed | Content | Licence |
 |---|---|---|
@@ -88,15 +109,15 @@ checked against its SHA-256 and unpacked when it is a `.tgz` or `.zip` archive.
 | `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs`, `tests/layout.rs` |
 | `emoji` | UTS #51 18.0's `emoji-test.txt`, `unicode.org/Public/18.0.0/emoji/` | Unicode License v3 | `tests/layout.rs` |
 | `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
-| `harfbuzz` | harfbuzz/harfbuzz at `6aa278829ef3`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tests/layout.rs`, `tests/fitting.rs`, `tools/ucd-gen/`, `tests/math.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs` |
-| `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs` |
-| `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs`, `tests/simd.rs` |
-| `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/layout.rs`, `tests/simd.rs` |
+| `harfbuzz` | harfbuzz/harfbuzz at `6aa278829ef3`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tests/layout.rs`, `tests/fitting.rs`, `tools/ucd-gen/`, `tests/math.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs`, `tests/budgets/` |
+| `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs`, `tests/budgets/` |
+| `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs`, `tests/simd.rs`, `tests/budgets/` |
+| `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/layout.rs`, `tests/simd.rs`, `tests/budgets/` |
 | `resvg` | linebender/resvg 0.50.0: `crates/resvg/tests/tests/`, `resources/` | MIT or Apache-2.0 | `tests/svg.rs`, `tests/svg_fuzz.rs` |
 | `ms-font-tools` | microsoft/font-tools at `27a31fa6e5ba`: `USE/IndicShapingInvalidCluster.txt`; at `9dcd14bcc9d9`: `USE/IndicSyllabicCategory-Additional.txt`, `USE/IndicPositionalCategory-Additional.txt` | MIT | `src/shape/vowel.rs`'s unit test; `tools/ucd-gen/` |
 | `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/outline-reference.py`, `tools/bitmap-reference.py`, `tools/colr-instances.py`, `tools/math-reference.py` |
-| `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs` |
-| `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs` |
+| `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs`, `tests/budgets/` |
+| `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs`, `tests/budgets/` |
 | `pngsuite` | PngSuite, the full suite, `www.schaik.com/pngsuite/PngSuite-2017jul19.tgz`; it holds no `cICP` images | PngSuite's free-use notice | `tests/images.rs`, `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `brotli` | google/brotli `tests/testdata` | MIT | `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `libjpeg-turbo` | libjpeg-turbo `testimages/` | IJG and BSD-3-Clause | `tests/images.rs`, `tests/codec_fuzz.rs` |

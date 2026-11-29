@@ -1,0 +1,62 @@
+# FæType's instruction budgets (docs/design.md, Budgets): each row's P99
+# of retired user-space instructions, in the unit of its design row, as
+# tests/budgets/ measured it in a release build (one codegen unit) for the
+# row's level, the highest of three runs: x86-64-v2 from the build
+# .cargo/config.toml sets, x86-64-v3 from a build with
+# RUSTFLAGS="-C target-cpu=x86-64-v3", each resolving through its level's
+# kernel (SSE4.2, AVX2).
+#
+#   groups <level> <feature>... the features outside the level by which
+#                               glibc picks its string and memory code,
+#                               which the level's rows were measured with
+#   <row> <level> <p99> [over]  `over`: above the design's ceiling for the
+#                               level, a known excess awaiting work
+#
+# A run more than 2 % above its row fails. Measured with rustc 1.99.0
+# (LLVM 23.1.1) for x86_64-unknown-linux-gnu, against glibc 2.44 as
+# CachyOS builds it for x86-64-v4.
+
+groups x86-64-v3 avx512bw avx512f avx512vl ermsb
+groups x86-64-v2 avx512bw avx512f avx512vl ermsb
+
+shape-latin x86-64-v3 3884 over
+shape-devanagari x86-64-v3 22018 over
+shape-arabic x86-64-v3 2935
+shape-cache-hit x86-64-v3 857 over
+outline-glyf x86-64-v3 7640 over
+outline-cff2 x86-64-v3 71796 over
+fit-light x86-64-v3 32432 over
+rebreak x86-64-v3 682 over
+atlas-hit x86-64-v3 540 over
+raster-latin x86-64-v3 107932 over
+raster-flagged x86-64-v3 120593 over
+overlap-test x86-64-v3 158232 over
+stroke-icon x86-64-v3 474119 over
+strips x86-64-v3 1155399 over
+gpu-cpu-side x86-64-v3 16392 over
+paint-emoji x86-64-v3 9310393
+math-lookup x86-64-v3 467 over
+math-stretch x86-64-v3 3187 over
+discovery-cold x86-64-v3 242965 over
+discovery-warm x86-64-v3 17877222 over
+
+shape-latin x86-64-v2 3972 over
+shape-devanagari x86-64-v2 22157 over
+shape-arabic x86-64-v2 2970
+shape-cache-hit x86-64-v2 865 over
+outline-glyf x86-64-v2 8110 over
+outline-cff2 x86-64-v2 73564 over
+fit-light x86-64-v2 33196 over
+rebreak x86-64-v2 689 over
+atlas-hit x86-64-v2 549 over
+raster-latin x86-64-v2 113232 over
+raster-flagged x86-64-v2 126741
+overlap-test x86-64-v2 159980 over
+stroke-icon x86-64-v2 498138 over
+strips x86-64-v2 1302647 over
+gpu-cpu-side x86-64-v2 17602 over
+paint-emoji x86-64-v2 9780358
+math-lookup x86-64-v2 490 over
+math-stretch x86-64-v2 3602 over
+discovery-cold x86-64-v2 248471 over
+discovery-warm x86-64-v2 18068923 over

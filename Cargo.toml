@@ -77,6 +77,10 @@ harness = false
 name = "simd"
 harness = false
 
+[[test]]
+name = "budgets"
+harness = false
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

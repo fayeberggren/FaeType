@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | — | — | The benchmarks and budget files |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | The shared-cache row, whose operation is not built; measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 20 measurements at each x86-64 level, which the budget file marks `over` where they fail, 18 take 1.06 to 10.5 times their ceilings at `x86-64-v3` and 17 take 1.2 to 9.2 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -901,33 +901,82 @@ change that regenerates the tables and runs every conformance file.
 
 ## Budgets
 
-Budgets are P99 retired instructions, and budget files hold measured values
-below these ceilings. The Ceiling column binds `x86-64-v3` and `armv8.2-a`
-CPUs, and the last column `x86-64-v2` and `armv8-a` CPUs. Rows without a
-last value run the same code on every level.
+Budgets are P99 retired instructions. The Ceiling column binds `x86-64-v3`
+and `armv8.2-a` CPUs, and the next column `x86-64-v2` and `armv8-a` CPUs; a
+row without a value there has its Ceiling at every level. The budgets are
+not met. Every row but the shared-cache hit is measured, shaping Devanagari
+and Arabic apart, 20 measurements per x86-64 level: 18 pass their ceilings
+at `x86-64-v3` and 17 at `x86-64-v2`. The Measured columns give each one's
+P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
+The AArch64 levels are not measured.
 
-| Operation | Ceiling | `x86-64-v2`, `armv8-a` |
-|---|---|---|
-| Shape, Latin with kerning and ligatures | 1,500 per glyph | — |
-| Shape, Devanagari or Arabic | 6,000 per glyph | — |
-| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — |
-| Outline load, `glyf`, 40 points | 2,500 | — |
-| Outline load, CFF2 with variations | 8,000 | — |
-| Light grid fitting, 16 ppem | 20,000 per glyph | — |
-| Paragraph re-break, cached runs | 200 per cluster | — |
-| Atlas hit (`GlyphCache::find`) | 120 per glyph | — |
-| Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — |
-| CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 |
-| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 |
-| Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 |
-| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 |
-| Sparse-strip fill, 512 px glyph | 400,000 | 600,000 |
-| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — |
-| Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — |
-| `MATH` constant or kern lookup | 200 | — |
-| `stretch` to a 10-repetition assembly | 3,000 | — |
-| Cold discovery scan | 120,000 per face | — |
-| Warm start (index valid) | 2 × 10⁶ | — |
+`tests/budgets/` runs each row's operation on the test data's fonts, and the
+stroke row on an icon it draws, in a release build, repeated samples each
+after a run that warms what the operation keeps between calls, and counts
+the user-space instructions the measuring thread retires through Linux's
+`perf_event_open`; a row's result is the nearest-rank P99 of its samples in
+the row's unit. It measures the level its build targets: `x86-64-v2`, which
+`.cargo/config.toml` sets for the workspace's x86-64 builds, or `x86-64-v3`
+in a build with `RUSTFLAGS="-C target-cpu=x86-64-v3"`, and before any row it
+makes that level's resolve kernel the one the CPU executor uses
+(`simd::Kernel::choose`: SSE4.2 or AVX2), as a CPU of the level runs it,
+whatever wider kernel the measuring CPU could run. The C library is the
+measuring system's own build, here CachyOS's glibc 2.44 for x86-64-v4: its
+string, memory, allocation, and maths functions run the same AVX-512 code at
+both levels, as Rust's precompiled standard library runs its x86-64 baseline
+code. The release profile compiles the crate as one codegen unit, so that a
+row's count no longer depends on which unit rustc's partition puts its code
+in: with the default 16 units, commits that left a row's code alone moved it
+by up to 16 %. The counts hold for the Rust toolchain and C library that
+measured them. `tests/data/budgets.txt` holds each row's result per CPU
+level, with the CPU features outside the level by which a generic glibc
+picks its string and memory code (AVX-512, ERMS), and binds only runs with
+the same features. A run fails when a row passes its file value by more than
+2 %, over four times the most a row has moved between runs and across builds
+of commits that changed little or none of its code (0.44 %), or passes its
+ceiling for the level, unless the file marks the row `over` at that level: a
+known excess, which each run reports and still gates on its file value. A
+result more than 5 % below its file value is reported, for the file to be
+lowered. What the rows count beyond their names:
+
+- **Shaping:** a whole sentence as one run, per glyph shaped; the cache hit
+  less one instruction per 8 bytes of the run and its context.
+- **Grid fitting:** the fitted load less the plain load of the same glyph.
+- **Re-break:** a laid-out paragraph broken again at each of eight widths
+  in turn, per grapheme cluster of the paragraph.
+- **Atlas hit:** the finds of one drawn sentence, per glyph.
+- **CPU rasterisation and sparse strips:** from glyph ID to coverage: the
+  outline load, flattening, overlap decision, lines, strips, batch, and
+  the CPU executor's fill; a stroked icon from its centre line.
+- **GPU rasterisation, CPU side:** a frame of one sentence's distinct
+  glyphs, per glyph: their flattening, lines, and jobs, the batch's words,
+  each sequence's dispatch plan with its push constants, and each job's
+  copy region (`raster::gpu`).
+- **Discovery:** the cold scan without an index cache, writing it, per face
+  recorded; the warm start with every file and directory unchanged.
+
+| Operation | Ceiling | `x86-64-v2`, `armv8-a` | Measured, `x86-64-v3` | Measured, `x86-64-v2` |
+|---|---|---|---|---|
+| Shape, Latin with kerning and ligatures | 1,500 per glyph | — | 2.6 × over | 2.6 × over |
+| Shape, Devanagari or Arabic | 6,000 per glyph | — | Devanagari 3.7 × over; Arabic within (0.5 ×) | Devanagari 3.7 × over; Arabic within (0.5 ×) |
+| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | 2.9 × over | 2.9 × over |
+| Outline load, `glyf`, 40 points | 2,500 | — | 3.1 × over | 3.2 × over |
+| Outline load, CFF2 with variations | 8,000 | — | 9.0 × over | 9.2 × over |
+| Light grid fitting, 16 ppem | 20,000 per glyph | — | 1.6 × over | 1.7 × over |
+| Paragraph re-break, cached runs | 200 per cluster | — | 3.4 × over | 3.4 × over |
+| Atlas hit (`GlyphCache::find`) | 120 per glyph | — | 4.5 × over | 4.6 × over |
+| Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | Not built | Not built |
+| CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 4.3 × over | 3.5 × over |
+| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | 1.1 × over | within (0.9 ×) |
+| Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 10.5 × over | 8.9 × over |
+| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 3.0 × over | 2.5 × over |
+| Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 2.9 × over | 2.2 × over |
+| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 4.1 × over | 4.4 × over |
+| Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
+| `MATH` constant or kern lookup | 200 | — | 2.3 × over | 2.5 × over |
+| `stretch` to a 10-repetition assembly | 3,000 | — | 1.06 × over | 1.2 × over |
+| Cold discovery scan | 120,000 per face | — | 2.0 × over | 2.1 × over |
+| Warm start (index valid) | 2 × 10⁶ | — | 8.9 × over | 9.0 × over |
 
 ## Tests
 
