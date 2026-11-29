@@ -19,6 +19,7 @@ pub mod gpos;
 pub mod gsub;
 pub mod hangul;
 pub mod hebrew;
+pub mod indic;
 pub mod joining;
 pub mod normalize;
 pub mod plan;
