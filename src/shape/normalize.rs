@@ -9,7 +9,8 @@
 //! the space glyph with a width fallback, and U+2011 takes U+2010's
 //! glyph. The Indic shaper decomposes fully wherever the font has the
 //! parts, keeps a few letters whole, and never recomposes a split vowel
-//! sign.
+//! sign; the Universal Shaping Engine decomposes and recomposes so too,
+//! keeping no letter whole.
 
 use crate::face::Face;
 use crate::tables::cmap::Variant;
@@ -22,6 +23,7 @@ use super::indic;
 use super::khmer;
 use super::plan::{Normalization, Plan, Shaper};
 use super::unicode;
+use super::universal;
 
 /// The longest run of marks that is reordered, as HarfBuzz's
 /// `HB_OT_SHAPE_MAX_COMBINING_MARKS`.
@@ -309,8 +311,12 @@ pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
             let starter_char = starter_info.codepoint;
             let composed = (!blocked)
                 .then(|| {
-                    if plan.shaper == Shaper::Indic {
-                        return indic::compose(&starter_info, cur.codepoint);
+                    match plan.shaper {
+                        Shaper::Indic => return indic::compose(&starter_info, cur.codepoint),
+                        Shaper::Universal => {
+                            return universal::compose(&starter_info, cur.codepoint);
+                        }
+                        _ => {}
                     }
                     let (a, b) = (
                         char::from_u32(starter_char)?,

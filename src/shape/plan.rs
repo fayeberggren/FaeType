@@ -45,7 +45,8 @@ impl Feature {
 }
 
 /// The script shapers built: those of levels 1 and 2, and the Indic,
-/// Khmer, Myanmar, and Thai shapers of level 3.
+/// Khmer, Myanmar, and Thai shapers and the Universal Shaping Engine
+/// of level 3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shaper {
     Default,
@@ -60,6 +61,8 @@ pub enum Shaper {
     Myanmar,
     /// Thai and Lao.
     Thai,
+    /// The Universal Shaping Engine.
+    Universal,
     /// The default shaper without mark zeroing or fallback positioning,
     /// which a `morx` face gets for scripts with their own shaper.
     Dumber,
@@ -92,7 +95,7 @@ impl Shaper {
     pub fn normalization(self) -> Normalization {
         match self {
             Shaper::Hangul => Normalization::None,
-            Shaper::Indic | Shaper::Khmer | Shaper::Myanmar => {
+            Shaper::Indic | Shaper::Khmer | Shaper::Myanmar | Shaper::Universal => {
                 Normalization::ComposedDiacriticsNoShortCircuit
             }
             Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Thai | Shaper::Dumber => {
@@ -101,12 +104,16 @@ impl Shaper {
         }
     }
 
+    /// The Universal Shaping Engine zeroes marks before `GPOS`, as the
+    /// Myanmar shaper does, so its `dist` feature can give a glyph `GDEF`
+    /// calls a mark a width back, as Microsoft's specification asks of
+    /// fonts ("Positional feature application").
     pub fn zero_marks(self) -> ZeroMarks {
         match self {
             Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Thai => {
                 ZeroMarks::ByGdefLate
             }
-            Shaper::Myanmar => ZeroMarks::ByGdefEarly,
+            Shaper::Myanmar | Shaper::Universal => ZeroMarks::ByGdefEarly,
             Shaper::Hangul | Shaper::Indic | Shaper::Khmer | Shaper::Dumber => ZeroMarks::None,
         }
     }
@@ -161,14 +168,16 @@ pub fn indic_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
         && gsub_script.is_none_or(|tag| tag.0[3] != b'3')
 }
 
-/// Whether `script` has a shaper of level 3 that is not built yet: its
-/// runs take the default shaper until it is. O(1).
-pub fn unbuilt_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
+/// Whether `script` takes the Universal Shaping Engine for the
+/// `gsub_script` the font's `GSUB` chose: a script of complex shaping
+/// without a shaper of its own, or an Indic script whose font has an
+/// `xxx3` tag. O(1).
+pub fn universal_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
     use Script::*;
     complex_shaper(script, gsub_script)
         && !matches!(
             script,
-            Arabic | Syriac | Hebrew | Khmer | Myanmar | Thai | Lao
+            Arabic | Syriac | Hebrew | Thai | Lao | Khmer | Myanmar
         )
         && !indic_shaper(script, gsub_script)
 }
@@ -184,6 +193,7 @@ fn categorize(script: Script, gsub_script: Option<Tag>) -> Shaper {
         Script::Khmer => Shaper::Khmer,
         Script::Myanmar if complex_shaper(script, gsub_script) => Shaper::Myanmar,
         Script::Thai | Script::Lao => Shaper::Thai,
+        _ if universal_shaper(script, gsub_script) => Shaper::Universal,
         _ => Shaper::Default,
     }
 }
@@ -298,6 +308,49 @@ fn myanmar_features(builder: &mut Builder) {
     }
 }
 
+/// Adds the Universal Shaping Engine's features in the stages Microsoft's
+/// specification orders ("OpenType feature application I" and "II"):
+/// clusters are found before any lookup; the default glyph
+/// pre-processing group `locl`, `ccmp`, `nukt`, and `akhn` together;
+/// `rphf` and `pref` each alone, the glyphs each forms recorded for
+/// reordering; the orthographic unit shaping group `rkrf` … `cjct`
+/// together; reordering; the topographical features `isol`, `init`,
+/// `medi`, and `fina` together, for the scripts that join; then the
+/// standard typographic features with the common ones. The features up
+/// to the basic ones apply one cluster at a time; the topographical ones,
+/// whose forms the joining of neighbouring clusters gives, see across
+/// clusters, as each letter of a joining script is a cluster of its own.
+/// `akhn`, `rphf`, `pref`, and the basic and standard typographic
+/// features of the shaper match ZWJ as a glyph. O(1).
+fn universal_features(builder: &mut Builder, joining: bool) {
+    use super::universal::{BASIC_FEATURES, OTHER_FEATURES, TOPOGRAPHICAL_FEATURES};
+    let cluster = fflag::PER_SYLLABLE;
+    let joiner = fflag::MANUAL_ZWJ | fflag::PER_SYLLABLE;
+    builder.pause_with(Pause::UniversalSyllables);
+    builder.enable(b"locl", cluster, 1);
+    builder.enable(b"ccmp", cluster, 1);
+    builder.enable(b"nukt", cluster, 1);
+    builder.enable(b"akhn", joiner, 1);
+    builder.pause_with(Pause::UniversalClearSubstituted);
+    builder.add(b"rphf", joiner, 1);
+    builder.pause_with(Pause::UniversalRecordRphf);
+    builder.add(b"pref", joiner, 1);
+    builder.pause_with(Pause::UniversalRecordPref);
+    for tag in BASIC_FEATURES {
+        builder.enable(tag, joiner, 1);
+    }
+    builder.pause_with(Pause::UniversalReorder);
+    if joining {
+        for tag in TOPOGRAPHICAL_FEATURES {
+            builder.add(tag, 0, 1);
+        }
+        builder.pause();
+    }
+    for tag in OTHER_FEATURES {
+        builder.enable(tag, fflag::MANUAL_ZWJ, 1);
+    }
+}
+
 /// What runs between two `GSUB` stages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pause {
@@ -317,6 +370,17 @@ pub enum Pause {
     MyanmarSyllables,
     /// The Myanmar shaper's reordering, after `locl` and `ccmp`.
     MyanmarReorder,
+    /// The Universal Shaping Engine validates clusters, before any lookup
+    /// of its own.
+    UniversalSyllables,
+    /// It forgets which glyphs were substituted, before `rphf`.
+    UniversalClearSubstituted,
+    /// It records the glyphs `rphf` formed, before `pref`.
+    UniversalRecordRphf,
+    /// It records the glyphs `pref` formed.
+    UniversalRecordPref,
+    /// It reorders reph and pre-base glyphs, after the basic features.
+    UniversalReorder,
 }
 
 /// What a plan depends on.
@@ -426,6 +490,8 @@ pub struct Plan {
     pub pauses: Vec<(usize, Pause)>,
     /// The Indic shaper's data, for its plans.
     pub indic: Option<super::indic::IndicPlan>,
+    /// The Universal Shaping Engine's data, for its plans.
+    pub universal: Option<super::universal::UniversalPlan>,
     /// Whether `GSUB` or `GPOS` has a `mark` feature for the language
     /// system.
     pub has_gpos_mark: bool,
@@ -619,8 +685,7 @@ pub fn build(
     let complex = complex_shaper(key.script, chosen_script[GSUB]);
     // Mark zeroing and fallback positioning follow the script's own
     // shaper, even when `morx` replaces it; of the complex shapers, the
-    // Arabic and Hebrew ones position marks by fallback, and the
-    // unbuilt ones zero marks as the default shaper does.
+    // Arabic and Hebrew ones position marks by fallback.
     let script_zero_marks = categorized.zero_marks() != ZeroMarks::None;
     let script_fallback_position = if complex {
         matches!(key.script, Script::Arabic | Script::Syriac | Script::Hebrew)
@@ -667,6 +732,9 @@ pub fn build(
         Shaper::Indic => indic_features(&mut builder),
         Shaper::Khmer => khmer_features(&mut builder),
         Shaper::Myanmar => myanmar_features(&mut builder),
+        Shaper::Universal => {
+            universal_features(&mut builder, super::universal::joins(key.script));
+        }
         _ => {}
     }
     builder.enable(b"Buzz", 0, 1);
@@ -915,6 +983,7 @@ pub fn build(
         form_masks: [0; 8],
         pauses: builder.pauses,
         indic: None,
+        universal: None,
         has_gpos_mark: false,
         morx_flags: Vec::new(),
         key,
@@ -940,6 +1009,9 @@ pub fn build(
     }
     if plan.shaper == Shaper::Indic {
         plan.indic = Some(super::indic::IndicPlan::new(&plan));
+    }
+    if plan.shaper == Shaper::Universal {
+        plan.universal = Some(super::universal::UniversalPlan::new(&plan));
     }
     plan.has_gpos_mark = plan.one_mask(Tag::new(b"mark")) != 0;
 

@@ -9,15 +9,13 @@
 //! `EXCLUDED` and by option, each with its reason, and are counted apart
 //! from passes: the tables FæType does not read, vertical and rotated
 //! layout, other shaping backends, HarfBuzz output options, Zawgyi, and
-//! Arabic presentation-form fallback, as `docs/design.md` excludes them;
-//! and the runs whose script takes a shaper of capability level 3 that
-//! is not built yet (`docs/design.md`, Status). A line whose run starts
-//! with a mark and that `hb-shape` shapes without `--bot` is counted
-//! apart too: FæType treats a run that starts its text as the start of a
-//! paragraph, where such a mark takes a dotted circle (`docs/design.md`,
-//! Paragraph layout); but such a line runs when the Indic, Khmer, or
-//! Myanmar shaper gives the mark a dotted circle anyway, as the start of
-//! a broken cluster.
+//! Arabic presentation-form fallback, as `docs/design.md` excludes them.
+//! A line whose run starts with a mark and that `hb-shape` shapes without
+//! `--bot` is counted apart too: FæType treats a run that starts its text
+//! as the start of a paragraph, where such a mark takes a dotted circle
+//! (`docs/design.md`, Paragraph layout); but such a line runs when the
+//! Indic, Khmer, or Myanmar shaper or the Universal Shaping Engine gives
+//! the mark a dotted circle anyway, as the start of a broken cluster.
 //! FæType shapes in font units; at `--font-size`, the
 //! suite scales the result by HarfBuzz's fixed-point rule, rounding a
 //! left-to-right mark's offset before its base's advance is taken off it
@@ -37,7 +35,9 @@ use faetype::face::{Face, FaceInstance};
 use faetype::shape::indic::{category, machine};
 use faetype::shape::plan::{self, Feature};
 use faetype::shape::tag;
-use faetype::shape::{Direction, Run, ShapedRun, khmer, myanmar, native_direction, shape};
+use faetype::shape::{
+    Direction, Run, ShapedRun, khmer, myanmar, native_direction, shape, universal,
+};
 use faetype::tables::cff::{Cff, Index};
 use faetype::tables::layout::Table;
 use faetype::tables::{Tag, u16_at};
@@ -679,9 +679,6 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
         .direction
         .unwrap_or_else(|| native_direction(script).unwrap_or(Direction::LeftToRight));
     let chosen_script = gsub_script(&face, script, &options.language);
-    if plan::unbuilt_shaper(script, chosen_script) {
-        return Outcome::Skip("a shaper of level 3, not built yet".into());
-    }
     let leading_mark = options.before.is_empty()
         && input.first().is_some_and(|&u| {
             char::from_u32(u).is_some_and(|c| {
@@ -699,6 +696,9 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
             Script::Khmer => khmer::starts_broken_syllable(&input),
             Script::Myanmar if plan::complex_shaper(script, chosen_script) => {
                 myanmar::starts_broken_syllable(&input)
+            }
+            _ if plan::universal_shaper(script, chosen_script) => {
+                universal::starts_broken_syllable(&input)
             }
             _ => false,
         };

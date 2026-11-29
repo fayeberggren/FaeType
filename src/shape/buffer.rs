@@ -91,11 +91,13 @@ pub struct GlyphInfo {
     /// the syllabic shapers; 0 outside them.
     pub syllable: u8,
     /// A value of the script shaper's own: the Hangul jamo feature, the
-    /// joining form or `stch` glyph kind of the Arabic shaper, or the
-    /// Indic shaper's syllabic category.
+    /// joining form or `stch` glyph kind of the Arabic shaper, the Indic
+    /// shaper's syllabic category, or the Universal Shaping Engine's
+    /// class.
     pub shaper: u8,
     /// A second value of the script shaper's own: the Indic shaper's
-    /// position class.
+    /// position class, or the Universal Shaping Engine's reordering
+    /// flags.
     pub shaper_position: u8,
 }
 

@@ -5,9 +5,8 @@
 //! `GSUB` (or `morx` for a face without it), default advances, `GPOS` (or
 //! `kern` and the fallbacks), and the hiding of default-ignorables. Level
 //! 1 has the default and Hangul shapers, level 2 the Arabic and Hebrew
-//! shapers, and level 3 the Indic, Khmer, Myanmar, and Thai shapers;
-//! runs of scripts with the other shapers of level 3 take the default
-//! shaper.
+//! shapers, and level 3 the Indic, Khmer, Myanmar, and Thai shapers and
+//! the Universal Shaping Engine.
 
 pub mod aat;
 pub mod accel;
@@ -236,7 +235,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
     if plan.shaper == Shaper::Hangul {
         hangul::preprocess(instance, &mut font.scratch, &mut buffer);
     }
-    if plan.shaper == Shaper::Indic {
+    if matches!(plan.shaper, Shaper::Indic | Shaper::Universal) {
         vowel::insert_dotted_circles(&mut buffer, run.script);
     }
     if plan.shaper == Shaper::Thai {
@@ -307,6 +306,23 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
                 (Pause::KhmerReorder, _) => khmer::reorder(&plan, t, buffer, circle()),
                 (Pause::MyanmarSyllables, _) => myanmar::setup_syllables(buffer),
                 (Pause::MyanmarReorder, _) => myanmar::reorder(t, buffer, circle()),
+                (Pause::UniversalSyllables, _) => {
+                    if let Some(universal) = &plan.universal {
+                        universal::setup_syllables(universal, t, circle(), buffer);
+                    }
+                }
+                (Pause::UniversalClearSubstituted, _) => universal::clear_substituted(buffer),
+                (Pause::UniversalRecordRphf, _) => {
+                    if let Some(universal) = &plan.universal {
+                        universal::record_rphf(universal, buffer);
+                    }
+                }
+                (Pause::UniversalRecordPref, _) => {
+                    if let Some(universal) = &plan.universal {
+                        universal::record_pref(universal, buffer);
+                    }
+                }
+                (Pause::UniversalReorder, _) => universal::reorder(buffer),
             };
             digest = apply_lookups(t, &plan, &mut buffer, digest, &mut pause);
         }
@@ -579,21 +595,15 @@ fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature], run: &Run
             }
         }
     }
+    let before = || joining::context_class(run.text[..run.range.start].chars().rev().take(CONTEXT));
+    let after = || joining::context_class(run.text[run.range.end..].chars().take(CONTEXT));
     match plan.shaper {
         Shaper::Hangul => hangul::setup_masks(plan, buffer),
         Shaper::Indic => indic::setup_masks(buffer),
         Shaper::Khmer => khmer::setup_masks(buffer),
         Shaper::Myanmar => myanmar::setup_masks(buffer),
-        Shaper::Arabic => {
-            let before = &run.text[..run.range.start];
-            let after = &run.text[run.range.end..];
-            arabic::setup_masks(
-                plan,
-                buffer,
-                joining::context_class(before.chars().rev().take(CONTEXT)),
-                joining::context_class(after.chars().take(CONTEXT)),
-            );
-        }
+        Shaper::Arabic => arabic::setup_masks(plan, buffer, before(), after()),
+        Shaper::Universal => universal::setup_masks(plan, buffer, before(), after()),
         _ => {}
     }
     for feature in features.iter().filter(|f| !f.is_global()) {
