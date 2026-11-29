@@ -382,6 +382,24 @@ fn colour_and_decoration_split_only_glyph_runs() {
     larger.style.size = 1000.5;
     let sized = layout(&[span(0..3, black, false), larger]);
     assert_eq!(glyphs(&sized)[2].1, 402.0);
+    // Re-breaking keeps the cut, and the ellipsis of a line limit paints
+    // in the span the line starts in, though the text it follows is red.
+    let spans = [span(0..2, black, false), span(2..6, red, false)];
+    let mut truncated = layout(&spans);
+    for (width, lines) in [
+        (1500.0, None),
+        (1300.0, NonZeroUsize::new(1)),
+        (900.0, None),
+    ] {
+        truncated.rebreak(width, lines, Align::Start);
+        let fresh = ParagraphLayout::new(text, &spans, width, None, lines, Align::Start);
+        assert_eq!(truncated.lines(), fresh.lines());
+    }
+    truncated.rebreak(2200.0, NonZeroUsize::new(1), Align::Start);
+    assert!(truncated.truncated());
+    let runs = &truncated.lines()[0].runs;
+    let painted: Vec<usize> = runs.iter().map(|run| run.span).collect();
+    assert_eq!(painted, [0, 1, 0]);
 }
 
 #[test]
