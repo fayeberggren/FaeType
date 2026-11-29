@@ -31,7 +31,7 @@ pub struct Kernel(Level);
 enum Level {
     /// [`raster::resolve`], the reference.
     Scalar,
-    /// SSE4.2 with the SSSE3 and SSE4.1 it extends: 4 lanes.
+    /// SSE4.2 with the SSE4.1, SSSE3, and SSE3 it extends: 4 lanes.
     #[cfg(target_arch = "x86_64")]
     Sse42,
     /// AVX2: 8 lanes.
@@ -49,11 +49,18 @@ impl Kernel {
         let mut kernels = vec![Kernel(Level::Scalar)];
         #[cfg(target_arch = "x86_64")]
         {
+            // Each kernel's target feature lets the compiler use every
+            // feature it implies, so each of those is detected too; the
+            // standard library's detection of one does not check the others.
             use std::arch::is_x86_feature_detected as detected;
-            if detected!("sse4.2") && detected!("sse4.1") && detected!("ssse3") {
+            let sse = detected!("sse4.2")
+                && detected!("sse4.1")
+                && detected!("ssse3")
+                && detected!("sse3");
+            if sse {
                 kernels.push(Kernel(Level::Sse42));
             }
-            if detected!("avx2") {
+            if sse && detected!("avx") && detected!("avx2") {
                 kernels.push(Kernel(Level::Avx2));
             }
         }
@@ -95,11 +102,12 @@ impl Kernel {
         match self.0 {
             Level::Scalar => raster::resolve(job, cells, out, stride),
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: a `Sse42` kernel is made only where SSE4.2, SSE4.1,
-            // and SSSE3 were detected.
+            // SAFETY: a `Sse42` kernel is made only where SSE4.2 and the
+            // SSE4.1, SSSE3, and SSE3 it implies were detected.
             Level::Sse42 => unsafe { x86::resolve_sse42(job, cells, out, stride) },
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: an `Avx2` kernel is made only where AVX2 was detected.
+            // SAFETY: an `Avx2` kernel is made only where AVX2 and the AVX,
+            // SSE4.2, SSE4.1, SSSE3, and SSE3 it implies were detected.
             Level::Avx2 => unsafe { x86::resolve_avx2(job, cells, out, stride) },
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             // SAFETY: a `Neon` kernel is made only in a build that enables

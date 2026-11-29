@@ -692,7 +692,7 @@ cell buffer and stays scalar.
 
 | Part | Design |
 |---|---|
-| Choice | `simd::Kernel::chosen`: AVX2 where it is detected, else SSE4.2 where SSE4.2, SSE4.1, and SSSE3 are, else the scalar `raster::resolve`; NEON on AArch64, which the build enables. `CpuRasterizer` resolves through it. A `Kernel` is made only after its detection; `Kernel::supported` lists those the CPU runs, which tests call directly |
+| Choice | `simd::Kernel::chosen`: AVX2 where it and the AVX and SSE levels below it are detected, else SSE4.2 where SSE4.2, SSE4.1, SSSE3, and SSE3 are, else the scalar `raster::resolve`; NEON on AArch64, which the build enables. `CpuRasterizer` resolves through it. A `Kernel` is made only after its detection; `Kernel::supported` lists those the CPU runs, which tests call directly |
 | Resolve | Per row, each vector of 8 cells (AVX2) or 4 (SSE4.2, NEON) takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane. Nonzero coverage is `min(abs(s), FULL)`; even-odd is `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold. A supersampled row adds its 4 subrows' values lane by lane, then each pixel's 4 lanes by horizontal adds. The scale to 8 bits is `(v × 255 + (1 << (k − 1))) >> k`, k = 16, or 20 for a supersampled pixel's 16 values |
 | Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes gives the GPU resolve's four texels per `u32` |
 | Tails | A row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped; a single-sampled AVX2 row loads them masked |
