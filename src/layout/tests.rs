@@ -426,6 +426,34 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
 }
 
 #[test]
+fn justification_spaces_words_across_pieces() {
+    // Comic Neue draws é for Comic Mono, so the first line holds three
+    // pieces; its two inner word boundaries widen alike to fill the line.
+    let [mono, _, neue, _] = faces();
+    let text = "ab \u{e9} cd ef";
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style: style(&[&mono, &neue], MONO),
+    }];
+    let width = 9.0 * ADVANCE;
+    let layout = ParagraphLayout::new(text, &spans, width, None, None, Align::Justify);
+    assert_eq!(texts(&layout, text), ["ab \u{e9} cd ", "ef"]);
+    let line = &layout.lines()[0];
+    assert_eq!(layout.runs(line).len(), 3);
+    let glyphs: Vec<Glyph> = layout
+        .runs(line)
+        .iter()
+        .flat_map(|run| run.glyphs())
+        .collect();
+    // a b ␣ é ␣ c d ␣: the gaps after each space are equal, and d ends
+    // the line.
+    let gap = |i: usize| glyphs[i + 1].x - glyphs[i].x;
+    assert!(gap(2) > ADVANCE + 1.0 && (gap(2) - gap(4)).abs() < 1e-3);
+    let end = glyphs[6].x + glyphs[6].advance;
+    assert!((end - width).abs() < 1e-3, "{end} {width}");
+}
+
+#[test]
 fn lines_reorder_by_bidi_level() {
     let ltr = Some(Direction::LeftToRight);
     let rtl = Some(Direction::RightToLeft);
