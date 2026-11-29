@@ -9,6 +9,14 @@ description = "A Rust font rendering library that draws glyphs as vector paths a
 [workspace]
 members = ["tools/ucd-gen"]
 
+# One codegen unit, so that instruction counts measured in release builds
+# no longer depend on which unit rustc's partition puts the measured code
+# in: with the default 16 units, edits elsewhere in the crate moved
+# functions between units and changed what LLVM inlined, shifting a
+# measured operation by up to 16 %.
+[profile.release]
+codegen-units = 1
+
 [[test]]
 name = "unicode"
 harness = false
