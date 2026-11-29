@@ -34,7 +34,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use faetype::face::{Face, FaceInstance};
+use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::tables::Tag;
 use faetype::tables::math::{
     Axis, Constant, Corner, MAX_PARTS, MAX_REPETITIONS, MathTable, Stretched,
@@ -297,17 +297,19 @@ fn kern_at(heights: &[f64], values: &[f64], height: f64) -> f64 {
     values[heights.iter().filter(|&&h| h <= height).count()]
 }
 
-/// Checks every glyph's italics correction, top accent attachment,
-/// extended shape, and kern lists. O(g + k × h²) for g glyphs and k kern
-/// lists of h heights.
+/// Checks every glyph's italics correction, top accent attachment, the
+/// default taking `instance`'s advance, extended shape, and kern lists.
+/// O(g log c + k × h²) for g glyphs, c covered glyphs, and k kern lists of
+/// h heights.
 fn glyph_info(
     math: &MathTable,
-    glyphs: u16,
+    instance: &FaceInstance,
     section: &Section,
     tolerance: f64,
 ) -> Result<(), String> {
     let info = math.glyph_info();
-    for glyph in 0..glyphs {
+    let mut scratch = Scratch::default();
+    for glyph in 0..instance.face().glyph_count {
         let italic = section.italics.get(&glyph).copied().unwrap_or(0.0);
         close(
             &format!("glyph {glyph}'s italics correction"),
@@ -322,7 +324,7 @@ fn glyph_info(
         };
         close(
             &format!("glyph {glyph}'s top accent"),
-            info.top_accent_attachment(glyph),
+            info.top_accent_attachment(glyph, instance.advance(glyph, &mut scratch)),
             accent,
             tolerance,
         )?;
@@ -435,9 +437,9 @@ fn variants(
     Ok(())
 }
 
-/// The value of the `MathValueRecord` a device line names, from `math`.
-/// O(log n).
-fn record_value(math: &MathTable, record: &str) -> Result<f32, String> {
+/// The value of the `MathValueRecord` a device line names, from `math` of
+/// `instance`. O(log n).
+fn record_value(math: &MathTable, instance: &FaceInstance, record: &str) -> Result<f32, String> {
     let fields: Vec<&str> = record.split(':').collect();
     let glyph = || fields[1].parse::<u16>().map_err(|e| e.to_string());
     let info = math.glyph_info();
@@ -456,7 +458,10 @@ fn record_value(math: &MathTable, record: &str) -> Result<f32, String> {
             .ok_or("no constants")?
             .get(constant(fields[1]).ok_or("a constant")?),
         "italic" => info.italic_correction(glyph()?),
-        "accent" => info.top_accent_attachment(glyph()?),
+        "accent" => {
+            let advance = instance.advance(glyph()?, &mut Scratch::default());
+            info.top_accent_attachment(glyph()?, advance)
+        }
         "height" => {
             let (kern, index) = kern(fields[3])?;
             kern.height(index)
@@ -492,7 +497,7 @@ fn devices(instance: &FaceInstance, upem: u16, section: &Section) -> Result<(), 
     for (record, start, end, deltas) in &section.devices {
         // The value without the device table: a size of units per em is
         // past any table here.
-        let value = f64::from(record_value(&unscaled, record)?);
+        let value = f64::from(record_value(&unscaled, instance, record)?);
         for ppem in start.saturating_sub(1).max(1)..=end.saturating_add(1) {
             let math = instance.math(f32::from(ppem)).ok_or("no MATH table")?;
             let pixels = match ppem.checked_sub(*start) {
@@ -503,7 +508,7 @@ fn devices(instance: &FaceInstance, upem: u16, section: &Section) -> Result<(), 
             let expected = (value + units) * f64::from(ppem) / f64::from(upem);
             close(
                 &format!("{record} at {ppem} ppem"),
-                record_value(&math, record)?,
+                record_value(&math, instance, record)?,
                 expected,
                 1e-4,
             )?;
@@ -746,7 +751,7 @@ fn main() -> ExitCode {
             );
             report.check(
                 format_args!("{at}: glyph info"),
-                glyph_info(&math, face.glyph_count, section, tolerance),
+                glyph_info(&math, &instance, section, tolerance),
             );
             report.check(
                 format_args!("{at}: variants"),

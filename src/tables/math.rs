@@ -4,9 +4,10 @@
 //! assembly for a target size.
 //!
 //! [`check`] validates a table once per face; a face ignores a malformed
-//! one. A [`MathTable`] reads a face instance's table at a size: every
-//! length is the font's value in font units plus its `MathValueRecord`'s
-//! device table delta, scaled to the size by size / units per em. A
+//! one. A [`MathTable`] reads a face's table at a size and variation
+//! instance: every length is the font's value in font units plus its
+//! `MathValueRecord`'s device table delta, scaled to the size by size /
+//! units per em. A
 //! hinting device table applies at the size rounded to whole pixels per em,
 //! its pixels converted to font units as `GPOS`'s are
 //! ([`layout::device`]); a VariationIndex table takes its delta from
@@ -18,7 +19,6 @@
 use super::layout::{self, coverage, offset16};
 use super::var::Store;
 use super::{Error, Result, from, i16_at, slice, u16_at};
-use crate::face::{FaceInstance, Scratch};
 
 /// A length constant of `MathConstants`, in table order: its two `UFWORD`
 /// minimum heights, then its 51 `MathValueRecord`s. The three percentages
@@ -213,29 +213,27 @@ impl Scale<'_> {
     }
 }
 
-/// A face instance's `MATH` table at a size, read through its
+/// A `MATH` table at a size and variation instance, read through its
 /// [`MathConstants`], [`MathGlyphInfo`], and [`MathVariants`].
 #[derive(Clone, Copy, Debug)]
 pub struct MathTable<'a> {
     constants: Option<&'a [u8]>,
     glyph_info: Option<&'a [u8]>,
     variants: Option<&'a [u8]>,
-    instance: &'a FaceInstance,
     scale: Scale<'a>,
 }
 
 impl<'a> MathTable<'a> {
-    /// The table `data`, which [`check`] accepted, of `instance` at `size`
-    /// device pixels per em, its VariationIndex deltas from `store` under
-    /// the instance's region `scalars`. O(1).
+    /// The table `data`, which [`check`] accepted, of a face of `upem`
+    /// units per em at `size` device pixels per em, its VariationIndex
+    /// deltas from `store` under the instance's region `scalars`. O(1).
     pub fn new(
         data: &'a [u8],
-        instance: &'a FaceInstance,
+        upem: u16,
         size: f32,
         store: Option<Store<'a>>,
         scalars: &'a [f32],
     ) -> MathTable<'a> {
-        let upem = instance.face().units_per_em();
         let ppem = if size >= 0.5 {
             super::round(size).min(f32::from(u16::MAX)) as u16
         } else {
@@ -246,7 +244,6 @@ impl<'a> MathTable<'a> {
             constants: subtable(4),
             glyph_info: subtable(6),
             variants: subtable(8),
-            instance,
             scale: Scale {
                 factor: size / f32::from(upem),
                 ppem,
@@ -276,7 +273,6 @@ impl<'a> MathTable<'a> {
             accents: part(2),
             extended: part(4),
             kerns: part(6),
-            instance: self.instance,
             scale: self.scale,
         }
     }
@@ -376,7 +372,6 @@ pub struct MathGlyphInfo<'a> {
     accents: Option<&'a [u8]>,
     extended: Option<&'a [u8]>,
     kerns: Option<&'a [u8]>,
-    instance: &'a FaceInstance,
     scale: Scale<'a>,
 }
 
@@ -389,15 +384,16 @@ impl<'a> MathGlyphInfo<'a> {
             .unwrap_or(0.0)
     }
 
-    /// The top accent attachment of `glyph`, or half its advance when it
-    /// has none. O(log c + r), or the advance's cost.
-    pub fn top_accent_attachment(&self, glyph: u16) -> f32 {
+    /// The top accent attachment of `glyph`, or when it has none half
+    /// `advance`, its advance in font units at the instance, as
+    /// [`FaceInstance::advance`](crate::face::FaceInstance::advance) gives
+    /// it, scaled. O(log c + r).
+    pub fn top_accent_attachment(&self, glyph: u16, advance: f32) -> f32 {
         if let Some(table) = self.accents {
             if let Some(at) = covered(table, glyph, 4) {
                 return self.scale.value(table, at);
             }
         }
-        let advance = self.instance.advance(glyph, &mut Scratch::default());
         advance * self.scale.factor / 2.0
     }
 
@@ -954,7 +950,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::face::Face;
+    use crate::face::{Face, FaceInstance, Scratch};
     use crate::tables::Tag;
     use crate::tables::layout::tests::{coverage1, coverage2};
     use crate::tables::tests::{Bytes, sfnt};
@@ -1253,13 +1249,14 @@ mod tests {
         assert_eq!(info.italic_correction(5), -40.0);
         assert_eq!(info.italic_correction(9), 0.0);
         assert_eq!(info.italic_correction(3), 0.0);
-        assert_eq!(info.top_accent_attachment(3), 250.0);
-        assert_eq!(info.top_accent_attachment(4), 260.0);
+        let advance = |glyph| face.advance(glyph, &mut Scratch::default());
+        assert_eq!(info.top_accent_attachment(3, advance(3)), 250.0);
+        assert_eq!(info.top_accent_attachment(4, advance(4)), 260.0);
         // Otherwise half the advance of 800, scaled.
-        assert_eq!(info.top_accent_attachment(7), 400.0);
+        assert_eq!(info.top_accent_attachment(7, advance(7)), 400.0);
         let half = face.math(500.0).unwrap().glyph_info();
-        assert_eq!(half.top_accent_attachment(7), 200.0);
-        assert_eq!(half.top_accent_attachment(3), 125.0);
+        assert_eq!(half.top_accent_attachment(7, advance(7)), 200.0);
+        assert_eq!(half.top_accent_attachment(3, advance(3)), 125.0);
         assert!(info.is_extended_shape(6));
         assert!(!info.is_extended_shape(5));
         let kern = info.kern(2, Corner::TopRight).unwrap();
@@ -1290,7 +1287,7 @@ mod tests {
         let face = instance(math(None, None, None));
         let info = face.math(1000.0).unwrap().glyph_info();
         assert_eq!(info.italic_correction(2), 0.0);
-        assert_eq!(info.top_accent_attachment(1), 100.0);
+        assert_eq!(info.top_accent_attachment(1, 200.0), 100.0);
         assert!(!info.is_extended_shape(6));
         assert!(info.kern(2, Corner::TopRight).is_none());
     }

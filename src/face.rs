@@ -606,7 +606,13 @@ impl FaceInstance {
                 .and_then(|gdef| gdef.store)
                 .and_then(|store| Store::new(store).ok()),
         };
-        Some(MathTable::new(data, self, size, store, scalars))
+        Some(MathTable::new(
+            data,
+            face.head.units_per_em,
+            size,
+            store,
+            scalars,
+        ))
     }
 
     /// The normalized 2.14 coordinates.
