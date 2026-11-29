@@ -47,9 +47,9 @@ configuration.
 | Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and the style properties that change shaping; colour and decoration changes that split only glyph runs; styles by face chain or by family list through discovery; breaking with the line limit and its ellipsis; re-breaking from cached runs; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | — |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
-| Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the scalar CPU executor (`CpuRasterizer`), the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, the overlap test | — |
+| Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, the overlap test | — |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans | — |
-| SIMD kernels | — | — | All |
+| SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows | Span filling, which needs a CPU executor that draws spans |
 | Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for foreground colour, stroke style, and SVG pictures by document, size, and scale |
 | Shared cache | — | — | All |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement | Drawing them through the atlas and paint pipeline |
@@ -689,6 +689,27 @@ once from the CPU's features (`std::arch::is_x86_feature_detected!`; NEON is
 part of every AArch64 CPU). Every kernel is bit-identical to the scalar
 reference, with integer arithmetic throughout. Accumulation scatters into the
 cell buffer and stays scalar.
+
+| Part | Design |
+|---|---|
+| Choice | `simd::Kernel::chosen`: AVX2 where it is detected, else SSE4.2 where SSE4.2, SSE4.1, and SSSE3 are, else the scalar `raster::resolve`; NEON on AArch64, which the build enables. `CpuRasterizer` resolves through it. A `Kernel` is made only after its detection; `Kernel::supported` lists those the CPU runs, which tests call directly |
+| Resolve | Per row, each vector of 8 cells (AVX2) or 4 (SSE4.2, NEON) takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane. Nonzero coverage is `min(abs(s), FULL)`; even-odd is `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold. A supersampled row adds its 4 subrows' values lane by lane, then each pixel's 4 lanes by horizontal adds. The scale to 8 bits is `(v × 255 + (1 << (k − 1))) >> k`, k = 16, or 20 for a supersampled pixel's 16 values |
+| Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes gives the GPU resolve's four texels per `u32` |
+| Tails | A row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped; a single-sampled AVX2 row loads them masked |
+| Exactness | The reference's 32-bit arithmetic, wrapping where it wraps, with the additions in another order, which integer addition does not see |
+| Span filling | Needs a CPU executor that draws a strip's spans; the executor draws none, and a caller draws them as quads ([Sparse strips](#sparse-strips)) |
+
+Retired instructions per pixel resolved, over the 62 letters and digits of
+Comic Neue Regular under nonzero:
+
+| Kernel | 16 px | 16 px, supersampled | 64 px | 64 px, supersampled |
+|---|---|---|---|---|
+| Scalar | 35.4 | 228.4 | 33.5 | 225.0 |
+| SSE4.2 | 14.9 | 82.5 | 8.0 | 64.6 |
+| AVX2 | 10.8 | 67.6 | 5.3 | 47.4 |
+
+With AVX2, a whole job, its accumulation included, retires 9 % fewer at
+16 px, 20 % fewer supersampled, and 35 % and 48 % fewer at 64 px.
 
 ### Atlas
 

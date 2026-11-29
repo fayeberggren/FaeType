@@ -781,7 +781,9 @@ impl RasterBatch {
 }
 
 /// The executor for the CPU path: the kernels' integer arithmetic, so its
-/// coverage equals theirs bit for bit. It keeps its cells across jobs.
+/// coverage equals theirs bit for bit, resolving through the CPU's
+/// [SIMD kernel](crate::simd::Kernel::chosen). It keeps its cells across
+/// jobs.
 #[derive(Debug, Default)]
 pub struct CpuRasterizer {
     cells: Vec<i32>,
@@ -800,7 +802,7 @@ impl CpuRasterizer {
         for walk in &batch.walks[job.walks.start as usize..job.walks.end as usize] {
             accumulate(walk, cells_per_row, &mut self.cells);
         }
-        resolve(job, &self.cells, out, stride);
+        crate::simd::Kernel::chosen().resolve(job, &self.cells, out, stride);
     }
 }
 

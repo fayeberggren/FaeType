@@ -20,6 +20,7 @@ pub mod paint;
 pub mod raster;
 mod shader;
 pub mod shape;
+pub mod simd;
 pub mod strips;
 pub mod stroke;
 pub mod svg;

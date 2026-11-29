@@ -1,0 +1,162 @@
+use super::*;
+use crate::face::{FaceInstance, Scratch};
+use crate::flatten::Polygons;
+use crate::raster::{FULL, FillRule, RasterBatch, UNIT, accumulate};
+use crate::test_fonts;
+
+/// A xorshift generator.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+
+    /// A value on −`bound` to `bound`.
+    fn signed(&mut self, bound: i32) -> i32 {
+        (self.below(2 * bound as u64 + 1) as i64 - i64::from(bound)) as i32
+    }
+}
+
+/// A job of `width` × `height` pixels without walks.
+fn job(width: u32, height: u32, rule: FillRule, supersample: bool, winding: i32) -> Job {
+    Job {
+        width,
+        height,
+        rule,
+        supersample,
+        winding,
+        walks: 0..0,
+        cells: 0,
+        coverage: 0,
+        sequence: 0,
+    }
+}
+
+/// Every kernel's resolve of `job`'s `cells` into rows `stride` bytes
+/// apart from byte `offset` of a marked buffer, against the reference's,
+/// the bytes around and between the rows included. O(k × (p + b)) for k
+/// kernels, p raster pixels, and b buffer bytes.
+fn check(job: &Job, cells: &[i32], stride: usize, offset: usize) {
+    let len = offset + (job.height as usize - 1) * stride + job.width as usize + 7;
+    let mut expected = vec![0xa5; len];
+    raster::resolve(job, cells, &mut expected[offset..], stride);
+    for kernel in Kernel::supported() {
+        let mut out = vec![0xa5; len];
+        kernel.resolve(job, cells, &mut out[offset..], stride);
+        assert!(
+            out == expected,
+            "the {} kernel differs on {job:?}, stride {stride}",
+            kernel.name()
+        );
+    }
+}
+
+#[test]
+fn supports_the_scalar_reference_first_and_chooses_the_widest() {
+    let supported = Kernel::supported();
+    assert_eq!(supported[0].name(), "scalar");
+    assert_eq!(Some(&Kernel::chosen()), supported.last());
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        assert_eq!(Kernel::chosen().name(), "avx2");
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    assert_eq!(Kernel::chosen().name(), "neon");
+}
+
+#[test]
+fn matches_the_reference_on_fuzzed_cells() {
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..4000 {
+        // Widths shorter than a vector, between, and longer, so every
+        // remainder of 4 and 8 pixels ends a row.
+        let width = if random.below(8) == 0 {
+            1 + random.below(300)
+        } else {
+            1 + random.below(70)
+        } as u32;
+        let height = 1 + random.below(5) as u32;
+        let rule = [FillRule::NonZero, FillRule::EvenOdd][random.below(2) as usize];
+        let supersample = random.below(2) == 0;
+        let job = job(width, height, rule, supersample, random.signed(3));
+        // Magnitudes within 2²² keep every sum of a 1200-cell subrow
+        // within 32 bits, as accumulation's do.
+        let bound = [FULL / 2, 2 * FULL, 1 << 22][random.below(3) as usize];
+        let sparse = random.below(2) == 0;
+        let start = random.below(8) as usize;
+        let count = job.stride() as usize * job.rows() as usize;
+        let mut cells = vec![0; start + count];
+        for cell in &mut cells[start..] {
+            *cell = if sparse && random.below(4) != 0 {
+                0
+            } else if sparse && random.below(2) == 0 {
+                random.signed(3) * FULL
+            } else {
+                random.signed(bound)
+            };
+        }
+        let stride = width as usize + random.below(9) as usize;
+        check(&job, &cells[start..], stride, random.below(16) as usize);
+    }
+}
+
+#[test]
+fn matches_the_reference_on_the_test_fonts_glyphs() {
+    let (mut scratch, mut polygons) = (Scratch::default(), Polygons::default());
+    let (mut lines, mut batch, mut cells) = (Vec::new(), RasterBatch::default(), Vec::new());
+    for face in test_fonts::bundled() {
+        let instance = FaceInstance::new(face.clone(), &[]);
+        for size in [9.0, 31.0] {
+            let scale = size / f32::from(face.units_per_em());
+            let transform = [scale, 0.0, 0.0, -scale, 0.3, 0.6];
+            for glyph in 0..face.glyph_count {
+                polygons.clear();
+                if instance
+                    .polygons(glyph, transform, &mut scratch, &mut polygons)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Some([x0, y0, x1, y1]) = polygons.bounds() else {
+                    continue;
+                };
+                let (left, top) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
+                let width = (-(-x1).div_euclid(UNIT) - left) as u32;
+                let height = (-(-y1).div_euclid(UNIT) - top) as u32;
+                for (factor, supersample) in [(1, false), (4, true)] {
+                    lines.clear();
+                    polygons.lines_within([left * UNIT, top * UNIT], factor, &mut lines, u64::MAX);
+                    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                        for winding in [0, -1] {
+                            batch.clear();
+                            let index = batch.push(
+                                width,
+                                height,
+                                rule,
+                                supersample,
+                                winding,
+                                &lines,
+                                [0, 0],
+                            );
+                            let job = &batch.jobs[index];
+                            cells.clear();
+                            cells.resize(job.stride() as usize * job.rows() as usize, 0);
+                            for walk in &batch.walks {
+                                accumulate(walk, job.stride() as i32, &mut cells);
+                            }
+                            check(job, &cells, width as usize + 3, 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
