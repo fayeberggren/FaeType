@@ -50,6 +50,17 @@ pub(super) fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
     flags
 }
 
+/// The clusters of `shaped`, the shaping of a paragraph's items, in
+/// logical order, as (item, cluster) indices from item `first`. O(c) for
+/// its c clusters.
+pub(super) fn order(shaped: &[Shaped], first: usize) -> Vec<(usize, usize)> {
+    shaped
+        .iter()
+        .enumerate()
+        .flat_map(|(index, shaped)| (0..shaped.clusters.len()).map(move |c| (first + index, c)))
+        .collect()
+}
+
 /// A line of a paragraph, broken.
 #[derive(Debug)]
 pub(super) struct Broken<'a> {
@@ -96,6 +107,8 @@ pub(super) struct Breaker<'a> {
     pub shaped: &'a [Shaped],
     pub first: usize,
     pub last: usize,
+    /// The paragraph's clusters in logical order, as [`order`] gives them.
+    pub order: &'a [(usize, usize)],
     pub spans: &'a [StyleSpan],
     /// [`flags`] of the paragraph.
     pub flags: &'a [u8],
@@ -126,34 +139,28 @@ impl<'a> Breaker<'a> {
         &self.shaped[item].clusters[index]
     }
 
-    /// The paragraph's clusters in logical order, as (item, cluster)
-    /// indices. O(c) for its c clusters.
-    fn order(&self) -> Vec<(usize, usize)> {
-        (self.first..self.last)
-            .flat_map(|item| (0..self.shaped[item].clusters.len()).map(move |c| (item, c)))
-            .collect()
-    }
-
     /// The paragraph's first `limit` lines. O(c) for its c clusters, plus
     /// the reshaping of the pieces that unsafe breaks cut: at most one
     /// piece at each end of each candidate break of a line tried, O(b × p
     /// × applied lookups) for a line with b candidates and pieces p
     /// characters long.
     pub fn lines(&self, limit: usize) -> Vec<Broken<'a>> {
-        let order = self.order();
+        let order = self.order;
         let mut lines = Vec::new();
+        let mut fits = Vec::new();
         let mut first = 0;
         while first < order.len() && lines.len() < limit {
             let start = self.cluster(order[first]).range.start;
             let end_at = |next: usize| self.cluster(order[next - 1]).range.end;
-            let chosen = self
-                .candidates(&order, first)
-                .into_iter()
+            self.candidates(order, first, &mut fits);
+            let chosen = fits
+                .iter()
                 .rev()
+                .copied()
                 .find_map(|next| Some((next, self.fit(start..end_at(next), self.max_width)?)));
             let (next, pieces) = match chosen {
                 Some(chosen) => chosen,
-                None => self.emergency(&order, first),
+                None => self.emergency(order, first),
             };
             let end = end_at(next);
             lines.push(Broken {
@@ -168,12 +175,12 @@ impl<'a> Breaker<'a> {
 
     /// The opportunities a line from cluster `first` of `order` may end
     /// at, by the advances of the items' own shaping, as the index of the
-    /// cluster after each: those whose content fits, up to the first
-    /// mandatory one. O(clusters on the line).
-    fn candidates(&self, order: &[(usize, usize)], first: usize) -> Vec<usize> {
+    /// cluster after each, into `fits`: those whose content fits, up to
+    /// the first mandatory one. O(clusters on the line).
+    fn candidates(&self, order: &[(usize, usize)], first: usize, fits: &mut Vec<usize>) {
         let mut width = 0.0;
         let mut content = 0.0;
-        let mut fits = Vec::new();
+        fits.clear();
         for (k, &at) in order.iter().enumerate().skip(first) {
             let cluster = self.cluster(at);
             width += cluster.advance;
@@ -191,7 +198,6 @@ impl<'a> Breaker<'a> {
                 }
             }
         }
-        fits
     }
 
     /// The end of a line from cluster `first` that no opportunity ends:
@@ -261,7 +267,7 @@ impl<'a> Breaker<'a> {
     /// starts and the visible pieces. O(c) for the paragraph's c clusters, plus
     /// [`Breaker::fit`]'s reshaping for each grapheme boundary tried.
     pub fn truncate(&self, start: usize, width: f32) -> (usize, Vec<Piece<'a>>) {
-        let order = self.order();
+        let order = self.order;
         let first = order.partition_point(|&at| self.cluster(at).range.start < start);
         let mut advance = 0.0;
         let mut ends = Vec::new();

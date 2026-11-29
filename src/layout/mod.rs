@@ -130,6 +130,8 @@ struct Prepared {
     uniform: bool,
     /// Its items in the layout's items and shaping.
     items: Range<usize>,
+    /// Its clusters in logical order ([`breaking::order`]).
+    order: Vec<(usize, usize)>,
 }
 
 /// Whether BCP 47 `language` is Chinese or Japanese, for line breaking's
@@ -186,12 +188,14 @@ impl ParagraphLayout {
                 shaped.push(shape_range(text, &range, index, item, style, piece));
             }
             let uniform = bidi.levels.iter().all(|&level| level == bidi.level);
+            let order = breaking::order(&shaped[first..], first);
             paragraphs.push(Prepared {
                 range,
                 bidi,
                 flags,
                 uniform,
                 items: first..items.len(),
+                order,
             });
         }
         let end_level = paragraphs
@@ -254,6 +258,7 @@ impl ParagraphLayout {
                 shaped: &self.shaped,
                 first: prepared.items.start,
                 last: prepared.items.end,
+                order: &prepared.order,
                 spans,
                 flags,
                 max_width,
