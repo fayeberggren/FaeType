@@ -64,7 +64,8 @@ fn array(
 }
 
 /// Generates `src/shape/tables/universal.rs` from the override files in
-/// `dir`, naming the UCD's values by `ucd`'s aliases. O(override lines).
+/// `dir`, naming the UCD's values by `ucd`'s aliases. O(l log l), for the
+/// l override lines.
 pub fn generate(ucd: &Ucd, dir: &std::path::Path) -> Result<String, String> {
     let read = |file: &str| {
         let path = dir.join(file);

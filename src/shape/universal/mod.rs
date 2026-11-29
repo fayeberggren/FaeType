@@ -127,7 +127,7 @@ fn assign_forms(buffer: &mut Buffer, before: Option<Class>, after: Option<Class>
 }
 
 /// Sets each glyph's joining form and its feature mask, for the scripts
-/// that join ([`assign_forms`]), then its class. O(n).
+/// that join ([`assign_forms`]), then its class. O(n log overrides).
 pub fn setup_masks(plan: &Plan, buffer: &mut Buffer, before: Option<Class>, after: Option<Class>) {
     if joins(plan.script) {
         assign_forms(buffer, before, after);
