@@ -150,7 +150,7 @@ struct Prepared {
 
 impl PartialEq for ParagraphLayout {
     /// Whether both place the same lines, segments, and glyph runs in the
-    /// same width and height. O(lines + segments + runs).
+    /// same width and height. O(lines + clusters + glyphs) of the lines.
     fn eq(&self, other: &ParagraphLayout) -> bool {
         self.lines == other.lines
             && self.segments == other.segments

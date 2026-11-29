@@ -36,8 +36,8 @@ pub struct Glyph {
 /// visual order from left to right: a shaped item's glyphs cut where the
 /// span changes, so each run paints in its span's colour and decoration.
 /// It holds the shaping it draws from and its place, and gives its glyphs
-/// when read.
-#[derive(Clone, Debug, PartialEq)]
+/// when read; two runs are equal when they draw the same glyphs alike.
+#[derive(Clone, Debug)]
 pub struct GlyphRun {
     pub face: FaceInstance,
     /// Pixels per em.
@@ -99,6 +99,19 @@ impl GlyphRun {
     }
 }
 
+impl PartialEq for GlyphRun {
+    /// The same face, size, presentation, span, and level, and the same
+    /// glyphs at the same places. O(clusters + glyphs).
+    fn eq(&self, other: &GlyphRun) -> bool {
+        self.face == other.face
+            && self.size == other.size
+            && self.presentation == other.presentation
+            && self.span == other.span
+            && self.level == other.level
+            && self.glyphs().eq(other.glyphs())
+    }
+}
+
 /// The justification of a piece's segments: the space after each
 /// opportunity; the cluster from which the piece's clusters take none
 /// (the line's last content cluster and the hanging ones after it); and
@@ -114,7 +127,7 @@ pub(super) struct Justify {
 
 /// A run of a line's clusters of one piece and bidi level: a range of a
 /// shaping's clusters, placed by its left edge.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) struct Segment {
     pub shaped: Arc<Shaped>,
     /// Its clusters in the shaping, logical.
@@ -135,6 +148,25 @@ pub(super) struct Placed<'a> {
     pub x: f32,
     pub width: f32,
     pub glyphs_left: f32,
+}
+
+impl PartialEq for Segment {
+    /// The same level and place, and the same clusters at the same
+    /// places. O(clusters).
+    fn eq(&self, other: &Segment) -> bool {
+        let same = |a: Placed, b: Placed| {
+            a.cluster.range == b.cluster.range
+                && a.cluster.kind == b.cluster.kind
+                && (a.x, a.width, a.glyphs_left) == (b.x, b.width, b.glyphs_left)
+        };
+        self.level == other.level
+            && (self.x, self.width) == (other.x, other.width)
+            && self.clusters.len() == other.clusters.len()
+            && self
+                .placed(self.clusters.clone())
+                .zip(other.placed(other.clusters.clone()))
+                .all(|(a, b)| same(a, b))
+    }
 }
 
 impl Segment {
