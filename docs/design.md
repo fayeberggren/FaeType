@@ -47,7 +47,7 @@ configuration.
 | Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and the style properties that change shaping; colour and decoration changes that split only glyph runs; styles by face chain or by family list through discovery; breaking with the line limit and its ellipsis; re-breaking from cached runs; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | — |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
-| Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the scalar CPU executor (`CpuRasterizer`), the accumulation and resolve kernels as SPIR-V 1.5 with their bindings and push constants, the overlap test | The dispatch counts per sequence |
+| Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the scalar CPU executor (`CpuRasterizer`), the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, the overlap test | — |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans | — |
 | SIMD kernels | — | — | All |
 | Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for foreground colour, stroke style, and SVG pictures by document, size, and scale |
@@ -600,6 +600,7 @@ FæType's own kernel builder (`shader`) writes from Rust:
 | Set 0, binding 0 | Read-only storage buffer of `u32`: the batch's words |
 | Set 0, binding 1 | Read-write storage buffer of `i32`: the scratch, a sequence's cells from word 0, then its coverage |
 | Push constants | 16 bytes (`gpu::Push`): the first walk's or row's word, the count, the job table's word, and the coverage's first scratch word |
+| Per sequence | `gpu::plan`: the bytes of cells to clear, then each kernel's dispatches, split at 65,535 workgroups, Vulkan's least `maxComputeWorkGroupCount[0]`, and needing no dependency among themselves; `gpu::coverage`: each job's byte offset and padded row length in the scratch for the copy |
 
 The kernels compute in 32-bit integers with 32-bit atomic adds on a storage
 buffer, so they need no optional device feature, and take the quotient of a

@@ -20,6 +20,10 @@
 //! | [`SCRATCH_BINDING`] | Read-write storage buffer of `i32`, [`SCRATCH`](super::SCRATCH) bytes: a sequence's accumulation cells from word 0, then its coverage, four 8-bit values per word, rows padded to whole words |
 //! | Push constants | [`Push`], 16 bytes at offset 0 |
 //!
+//! For each sequence of a batch, [`plan`] gives the clear of its cells and
+//! the dispatches of each kernel, and [`coverage`] where each of its jobs'
+//! coverage lies for the copies into the pages.
+//!
 //! Nothing beyond Vulkan 1.2, which SPIR-V 1.5 needs, is required of the
 //! device: the kernels compute in 32-bit integers, and 32-bit atomic adds
 //! on storage buffers are core in compute kernels. Division by a vertical
@@ -28,7 +32,9 @@
 //! for an inexact quotient of a negative value, so such quotients are
 //! taken from an exact division instead.
 
-use super::{FULL, JOB_WORDS, ROW_WORDS, UNIT, WALK_WORDS};
+use std::ops::Range;
+
+use super::{FULL, JOB_WORDS, ROW_WORDS, RasterBatch, Sequence, Tables, UNIT, WALK_WORDS};
 use crate::shader::{self, Access, Bool, Buffer, Builder, I32, Shader, U32, Var, select};
 
 /// Invocations per workgroup of both kernels, along x.
@@ -99,6 +105,116 @@ impl Kernel {
             Kernel::Resolve => resolve(),
         };
         shader.expect("the coverage kernels build").spirv()
+    }
+}
+
+/// The most workgroups one dispatch takes: 65,535, the least
+/// `maxComputeWorkGroupCount[0]` Vulkan allows, so every device takes it.
+pub const MAX_GROUPS: u32 = 65_535;
+
+/// One dispatch of a kernel: `vkCmdDispatch` of `groups` × 1 × 1
+/// workgroups with `push`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dispatch {
+    pub push: Push,
+    pub groups: u32,
+}
+
+/// The dispatches of one kernel over a sequence's walks or rows, in order,
+/// each of at most [`MAX_GROUPS`] workgroups. They need no dependency
+/// between them: the accumulation's adds are atomic, and the resolution's
+/// rows write disjoint words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dispatches {
+    /// The next dispatch's push constants, its count all that is left.
+    next: Push,
+    /// The words of each walk or row record.
+    record: u32,
+}
+
+impl Iterator for Dispatches {
+    type Item = Dispatch;
+
+    /// O(1).
+    fn next(&mut self) -> Option<Dispatch> {
+        if self.next.count == 0 {
+            return None;
+        }
+        let count = self.next.count.min(MAX_GROUPS * WORKGROUP);
+        let push = Push { count, ..self.next };
+        self.next.first += count * self.record;
+        self.next.count -= count;
+        Some(Dispatch {
+            push,
+            groups: count.div_ceil(WORKGROUP),
+        })
+    }
+}
+
+/// What a caller records for one sequence of a batch, in this order, with
+/// the dependencies of `docs/design.md`'s Atlas between the steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// The bytes of the scratch from offset 0 that `vkCmdFillBuffer`
+    /// clears to 0 first, the sequence's cells; 0, and no clear, when it
+    /// has none.
+    pub clear: u64,
+    /// The accumulation kernel's dispatches, after the clear.
+    pub accumulate: Dispatches,
+    /// The resolution kernel's dispatches, after every accumulation
+    /// dispatch; the jobs' coverage ([`coverage`]) is ready for copies
+    /// after them.
+    pub resolve: Dispatches,
+}
+
+/// The plan of `sequence`, of a batch whose words
+/// ([`RasterBatch::words`]) the input buffer holds with its tables at
+/// `tables`. The input's 4 bytes a word must fit the device's
+/// `maxStorageBufferRange`, which Vulkan lets be as small as 2²⁷ bytes.
+/// O(1).
+pub fn plan(sequence: &Sequence, tables: Tables) -> Plan {
+    let dispatches = |table: u32, records: &Range<u32>, record: usize| Dispatches {
+        next: Push {
+            first: table + records.start * record as u32,
+            count: records.end - records.start,
+            jobs: tables.jobs,
+            coverage: sequence.cells,
+        },
+        record: record as u32,
+    };
+    Plan {
+        clear: 4 * u64::from(sequence.cells),
+        accumulate: dispatches(tables.walks, &sequence.walks, WALK_WORDS),
+        resolve: dispatches(tables.rows, &sequence.rows, ROW_WORDS),
+    }
+}
+
+/// Where a job's coverage lies in the scratch once its sequence's
+/// resolution has run, as `vkCmdCopyBufferToImage` copies it into an R8
+/// page: from byte `offset` (`bufferOffset`, a multiple of 4), `height`
+/// rows `row_length` texels apart (`bufferRowLength`), each `width` texels
+/// of coverage, a byte each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Coverage {
+    pub offset: u64,
+    pub row_length: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The coverage of job `index` of `batch`. O(1).
+///
+/// # Panics
+///
+/// When `batch` has no job `index`.
+pub fn coverage(batch: &RasterBatch, index: usize) -> Coverage {
+    let job = &batch.jobs[index];
+    let sequence = &batch.sequences[job.sequence as usize];
+    Coverage {
+        offset: 4 * (u64::from(sequence.cells) + u64::from(job.coverage)),
+        row_length: 4 * job.out_stride(),
+        width: job.width,
+        height: job.height,
     }
 }
 
