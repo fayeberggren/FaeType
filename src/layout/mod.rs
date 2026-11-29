@@ -423,8 +423,10 @@ impl ParagraphLayout {
         &self.lines
     }
 
-    /// The glyph runs of `line`, one of [`ParagraphLayout::lines`], from
-    /// left to right; none for a line of another layout. O(1).
+    /// The glyph runs of `line`, one of this layout's current
+    /// [`ParagraphLayout::lines`], from left to right. A line of another
+    /// layout, or one kept from before a re-break, names runs by index
+    /// only: it gets whatever this layout holds there, or none. O(1).
     pub fn runs(&self, line: &Line) -> &[GlyphRun] {
         self.runs.get(line.runs.clone()).unwrap_or(&[])
     }
