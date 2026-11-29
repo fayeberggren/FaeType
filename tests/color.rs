@@ -677,7 +677,7 @@ impl Evaluation<'_> {
                 let Some(inverse) = invert(&m) else {
                     return self.shade(none);
                 };
-                if c0 == c1 && r0 == r1 {
+                if r0 == r1 && (c0 == c1 || r0 <= 0.0) {
                     return self.shade(none);
                 }
                 self.shade(|p| {
@@ -700,7 +700,7 @@ impl Evaluation<'_> {
                         }
                     }
                     roots.sort_by(|x, y| y.total_cmp(x));
-                    match roots.into_iter().find(|w| r0 + w * dr > 0.0) {
+                    match roots.into_iter().find(|w| r0 + w * dr >= 0.0) {
                         Some(w) => line_at(&stops, line.extend, w).unwrap_or([0.0; 4]),
                         None => [0.0; 4],
                     }

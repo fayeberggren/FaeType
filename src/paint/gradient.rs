@@ -15,12 +15,19 @@
 //! A linear gradient is COLRv1's three-point form: t is the projection onto
 //! p₀p₃, where p₃ − p₀ is p₁ − p₀ less its component along p₂ − p₀; it is
 //! ill-formed when p₁ or p₂ is p₀ or when p₀p₁ and p₀p₂ are parallel. A
-//! radial gradient draws the WHATWG canvas two-circle gradient: the colour
-//! at a point is that of the largest ω with r(ω) > 0 whose circle passes
-//! through it. A sweep gradient's offset 0 lies at its start angle and 1
-//! at its end angle, in counter-clockwise degrees in paint space, sampled
-//! over [0°, 360°); repeated or reflected with equal angles, it draws
-//! nothing.
+//! radial gradient draws the WHATWG canvas two-circle gradient as the COLR
+//! chapter's "Radial gradients" adapts it: the colour at a point is that of
+//! the largest ω with r(ω) ≥ 0 whose circle passes through it. The
+//! algorithm's steps take r(ω) > 0, but its notes paint a cone on the side
+//! of its tip where r(ω) ≥ 0, and SVG maps the 0% stop to the focal
+//! circle, a point for `fr = 0`: the tip, a circle of radius 0, is painted
+//! with its colour. Where one circle touches the other from inside, every
+//! circle past the tip passes through it, so no largest ω exists and the
+//! tip stays unpainted. Circles alike, or radii both 0 or equal and
+//! negative, draw nothing. A sweep gradient's offset 0 lies at its start
+//! angle and 1 at its end angle, in counter-clockwise degrees in paint
+//! space, sampled over [0°, 360°); repeated or reflected with equal angles,
+//! it draws nothing.
 
 use std::sync::{Arc, OnceLock};
 
@@ -331,7 +338,8 @@ impl Shader {
                 }
             }
             Paint::Radial(g) => {
-                if g.c0 == g.c1 && g.r0 == g.r1 {
+                // r(ω) is then never positive, or both circles are one.
+                if g.r0 == g.r1 && (g.c0 == g.c1 || g.r0 <= 0.0) {
                     return None;
                 }
                 let ramp = Ramp::new(&g.line, space)?;
@@ -398,7 +406,7 @@ impl Shader {
                     if b == 0.0 {
                         None
                     } else {
-                        Some(c / (2.0 * b)).filter(|&w| radius(w) > 0.0)
+                        Some(c / (2.0 * b)).filter(|&w| radius(w) >= 0.0)
                     }
                 } else {
                     let discriminant = b * b - a * c;
@@ -408,7 +416,7 @@ impl Shader {
                         let root = discriminant.sqrt();
                         let (w1, w2) = ((b + root) / a, (b - root) / a);
                         let (high, low) = if w1 >= w2 { (w1, w2) } else { (w2, w1) };
-                        [high, low].into_iter().find(|&w| radius(w) > 0.0)
+                        [high, low].into_iter().find(|&w| radius(w) >= 0.0)
                     }
                 };
                 match omega {

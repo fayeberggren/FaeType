@@ -647,8 +647,8 @@ fn two_point_linear_gradients_run_along_their_points() {
     });
 }
 
-/// The colour of the WHATWG two-circle gradient at `p`: the largest ω
-/// with r(ω) > 0 whose circle passes through `p`.
+/// The colour of the COLR chapter's two-circle gradient at `p`: the
+/// largest ω with r(ω) ≥ 0 whose circle passes through `p`.
 fn radial_at(
     c0: [f64; 2],
     r0: f64,
@@ -678,7 +678,7 @@ fn radial_at(
             r
         }
     };
-    match roots.into_iter().find(|w| r0 + w * dr > 0.0) {
+    match roots.into_iter().find(|w| r0 + w * dr >= 0.0) {
         Some(w) => line_at(&stops(), extend, w),
         None => [0.0; 4],
     }
@@ -708,6 +708,32 @@ fn radial_gradients_draw_the_largest_circle_through_each_point() {
             check(&picture, 0.75, |x, y| {
                 atlas(radial_at(c0, r0, c1, r1, extend, paint_point(x, y)))
             });
+        }
+    }
+}
+
+#[test]
+fn radial_gradients_paint_the_tip_of_their_cone() {
+    // A start circle of radius 0 on pixel (4, 3)'s centre, inside the end
+    // circle and outside it: the tip takes the colour at ω = 0, the
+    // first stop's, as the pixels around it come near it.
+    for c1 in [[6.0, 5.0], [30.0, 3.5]] {
+        let paint = Paint::Radial(Radial {
+            c0: [4.5, 3.5],
+            r0: 0.0,
+            c1,
+            r1: 6.0,
+            line: color_line(Extend::Pad),
+            transform: IDENTITY,
+        });
+        let picture = run(&[fill(paint)], 12, 8, Space::Linear);
+        check(&picture, 0.75, |x, y| {
+            atlas(radial_at([4.5, 3.5], 0.0, c1, 6.0, Extend::Pad, [x, y]))
+        });
+        let tip = atlas(line_at(&stops(), Extend::Pad, 0.0));
+        let at = 4 * (3 * 12 + 4);
+        for (k, &v) in picture.pixels[at..at + 4].iter().enumerate() {
+            assert!((f64::from(v) - tip[k]).abs() <= 0.75, "{c1:?} {k}: {v}");
         }
     }
 }
@@ -788,6 +814,16 @@ fn ill_formed_paints_draw_nothing() {
             r0: 2.0,
             c1: [1.0, 1.0],
             r1: 2.0,
+            line: color_line(Extend::Pad),
+            transform: IDENTITY,
+        }),
+        // Both radii 0: every r(ω) is 0, even on the line through the
+        // centres, which runs through pixel centres.
+        Paint::Radial(Radial {
+            c0: [0.5, 0.5],
+            r0: 0.0,
+            c1: [3.5, 3.5],
+            r1: 0.0,
             line: color_line(Extend::Pad),
             transform: IDENTITY,
         }),

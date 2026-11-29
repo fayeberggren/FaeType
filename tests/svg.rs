@@ -385,12 +385,6 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
         ],
     ),
     (
-        "the pixel centred on a radial gradient's focal point with fr = 0: the paint \
-         pipeline follows the canvas rule r(ω) > 0 and leaves it unpainted (an open defect)",
-        Some(255),
-        &["paint-servers/radialGradient/gradientTransform-via-href"],
-    ),
-    (
         "non-separable blend modes over a translucent source: resvg departs from W3C \
          Compositing's formulas (saturation of a half-transparent yellow over green keeps the \
          green, as computed by hand)",
