@@ -71,5 +71,11 @@ lm-math          file  aaaa060b4ffc091461e875efb9498b9abfa7c7a48f38eb33882868839
 
 # googlefonts/color-fonts' COLRv1 test fonts (static and variable, each with
 # and without a ClipList), the generator config and descriptions of their
-# glyphs, for tests/color.rs.
-color-fonts      git   e830e042b0e93fd5b0197a7fe9f0398f6d87f467                          https://github.com/googlefonts/color-fonts  /LICENSE /glyph_descriptions.md /config/test_glyphs-glyf_colr_1.py /fonts/test_glyphs-glyf_colr_1*.ttf
+# glyphs, for tests/color.rs, and its noto, noto_flags, and twemoji COLRv1
+# builds in glyf, CFF, and CFF2, for the decoding-work checks of
+# tests/color.rs and tests/outlines.rs.
+color-fonts      git   e830e042b0e93fd5b0197a7fe9f0398f6d87f467                          https://github.com/googlefonts/color-fonts  /LICENSE /glyph_descriptions.md /config/test_glyphs-glyf_colr_1.py /fonts/test_glyphs-glyf_colr_1*.ttf /fonts/noto-*_colr_1.* /fonts/noto_flags-*_colr_1.* /fonts/twemoji-*_colr_1.*
+
+# Noto Color Emoji v2.051's COLRv1 build and its licence, for the
+# decoding-work checks of tests/color.rs and tests/outlines.rs.
+noto-emoji       git   8998f5dd683424a73e2314a8c1f1e359c19e8742                          https://github.com/googlefonts/noto-emoji  /fonts/LICENSE /fonts/Noto-COLRv1.ttf
