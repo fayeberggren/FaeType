@@ -207,10 +207,12 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// The face discovery's last fallback step gives `cluster`, of
-    /// `script` in `presentation`, in span `span`'s family list: any face
-    /// that covers it; `None` for a chain. O(1) after the first request
-    /// for the cluster, which costs [`FontCollection::fallback`].
+    /// The face [`FontCollection::fallback`] gives `cluster`, of `script`
+    /// in `presentation`, in span `span`'s family list, which for a
+    /// cluster its chain does not cover is the face of fallback's last
+    /// step, any face that covers it; `None` for a chain. O(cluster) to
+    /// look up after the first request for the cluster, which costs
+    /// [`FontCollection::fallback`].
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn beyond(
         &mut self,

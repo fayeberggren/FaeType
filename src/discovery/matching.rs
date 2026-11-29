@@ -728,8 +728,10 @@ impl FontCollection {
     /// each step ranked as the module describes. A face of an earlier step
     /// is left out of later ones. The faces are loaded, and one that fails
     /// to load is passed over. Paragraph layout orders a style's faces by
-    /// presentation from these. O(r + f × log f) for the rules' cost r and
-    /// f faces in the families, again for each face that fails to load.
+    /// presentation from these. O(r + f × (log f + r')) for the pattern
+    /// rules' cost r, f faces in the families, and the font rules' cost r'
+    /// per face, plus a face load for each, again for each face that fails
+    /// to load.
     pub fn fallback_chain(
         &self,
         query: &Query,
@@ -760,7 +762,9 @@ impl FontCollection {
     /// three steps for a run of `script` in `language`, emoji when
     /// `emoji`, each step's faces in its rank order: among the faces that
     /// have not failed to load, the face each family's style selects,
-    /// ranked by layout tables, then family order. O(r + f × log f).
+    /// ranked by layout tables, then family order. O(r + f × (g + log
+    /// f)) for the pattern rules' cost r and f families of at most g
+    /// faces.
     fn fallback_steps(
         &self,
         query: &Query,

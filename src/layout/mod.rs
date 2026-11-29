@@ -244,8 +244,9 @@ impl ParagraphLayout {
     /// content when that is infinite. Only the pieces a line cuts where
     /// the shaping marked a break unsafe, and the ellipsis, are shaped
     /// again, so the lines equal a new layout's. O(c + g) for c clusters
-    /// and g glyphs of the paragraphs broken, plus [`Breaker::lines`]'
-    /// reshaping.
+    /// and g glyphs of the paragraphs broken when their characters sit at
+    /// their levels, plus O(n + c × levels) for the n bytes of those that
+    /// do not, and [`Breaker::lines`]' reshaping.
     pub fn rebreak(&mut self, max_width: f32, max_lines: Option<NonZeroUsize>, align: Align) {
         let max_width = if max_width.is_nan() {
             f32::INFINITY
@@ -404,7 +405,8 @@ impl ParagraphLayout {
 /// and of style spans that shape alike, between mandatory breaks, so no
 /// cluster holds one, itemised by script, presentation, and face, each
 /// item taking the first span of its run, its faces from `resolver`.
-/// O(n × faces), plus the resolver's work.
+/// O(n × faces + s × (faces + features)) for s spans, the second from
+/// comparing styles at each span change, plus the resolver's work.
 fn paragraph_items(
     text: &str,
     paragraph: &Range<usize>,

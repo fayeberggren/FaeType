@@ -1,4 +1,4 @@
-//! Itemization (`docs/design.md`, Paragraph layout, step 1) by script,
+//! Itemisation (`docs/design.md`, Paragraph layout, step 1) by script,
 //! presentation, and face: common and inherited characters take the
 //! script around them, and each grapheme cluster takes the first face, in
 //! its presentation's order of a chain, that covers all its code points,
