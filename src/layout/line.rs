@@ -238,7 +238,8 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
     } else {
         pieces.iter().fold([0.0f32; 3], |max, piece| {
             let shaped = piece.shaped();
-            let m = metrics(&context.item(shaped.item).face, shaped.scale);
+            let face = context.item(shaped.item).face.as_ref();
+            let m = face.map_or([0.0; 3], |face| metrics(face, shaped.scale));
             [max[0].max(m[0]), max[1].max(m[1]), max[2].max(m[2])]
         })
     };
@@ -328,8 +329,12 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
                 Vec::new()
             },
         });
-        if cluster.kind != Kind::Break && !cluster.glyphs.is_empty() {
-            let item = context.item(shaped.item);
+        let item = context.item(shaped.item);
+        // Only a face's clusters have glyphs.
+        if let (Some(face), false) = (
+            &item.face,
+            cluster.kind == Kind::Break || cluster.glyphs.is_empty(),
+        ) {
             // A cluster paints in the span of its first character; the
             // ellipsis in the span it is shaped in.
             if cluster.kind == Kind::Ellipsis {
@@ -360,7 +365,7 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
                     0
                 };
                 runs.push(GlyphRun {
-                    face: item.face.clone(),
+                    face: face.clone(),
                     size: pixels(&context.spans[item.span].style),
                     presentation: item.presentation,
                     span,

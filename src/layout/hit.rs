@@ -96,7 +96,8 @@ pub(super) fn stops(
     let mut pen = left;
     for glyph in &piece.glyphs[cluster.glyphs.clone()] {
         let advance = glyph.x_advance as f32 * scale;
-        let Some(carets) = lig_carets(&item.face, glyph.glyph, size) else {
+        let carets = item.face.as_ref();
+        let Some(carets) = carets.and_then(|face| lig_carets(face, glyph.glyph, size)) else {
             pen += advance;
             continue;
         };

@@ -897,16 +897,15 @@ fn emoji_sequences(
 /// environment, and that directory, which the caller removes once the
 /// faces it uses are loaded. O(the fonts' bytes).
 #[cfg(target_os = "linux")]
-fn harfbuzz_collection(fonts: &Path) -> Option<(Arc<FontCollection>, std::path::PathBuf)> {
-    let names = [
-        "OpenSans-Regular.ttf",
-        "NotoNastaliqUrdu-Regular.ttf",
-        "Mplus1p-Regular.ttf",
-        "NotoColorEmoji.subset.ttf",
-        "Estedad-VF.ttf",
-    ];
-    let dir =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("layout-fonts-{}", std::process::id()));
+fn harfbuzz_collection(
+    fonts: &Path,
+    names: &[&str],
+) -> Option<(Arc<FontCollection>, std::path::PathBuf)> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "layout-fonts-{}-{}",
+        std::process::id(),
+        names.len()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("fonts")).ok()?;
     for name in names {
@@ -934,7 +933,14 @@ fn harfbuzz_collection(fonts: &Path) -> Option<(Arc<FontCollection>, std::path::
 fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
     use faetype::tables::Tag;
     use faetype::unicode::props::Script;
-    let (collection, dir) = harfbuzz_collection(fonts)?;
+    let names = [
+        "OpenSans-Regular.ttf",
+        "NotoNastaliqUrdu-Regular.ttf",
+        "Mplus1p-Regular.ttf",
+        "NotoColorEmoji.subset.ttf",
+        "Estedad-VF.ttf",
+    ];
+    let (collection, dir) = harfbuzz_collection(fonts, &names)?;
     let style = |families: &[&str], weight: f32, variations: Vec<(Tag, f32)>, language: &str| {
         let query = Query {
             families: families.iter().map(|f| f.to_string()).collect(),
@@ -1054,6 +1060,54 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         failures.push("Noto Color Emoji is the text face".into());
     }
     let _ = fs::remove_dir_all(&dir);
+    // A collection without a face that loads draws nothing: the text
+    // still lays out in lines with cursors and carets, and re-breaks.
+    let (empty, empty_dir) = harfbuzz_collection(fonts, &[])?;
+    let text = "Hello world\nagain \u{2049}\u{fe0f}";
+    let mut style = style(&[], 400.0, Vec::new(), "");
+    style.faces = Faces::Families(Families {
+        collection: empty,
+        query: Query::family("Open Sans"),
+        variations: Vec::new(),
+    });
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style,
+    }];
+    let one = NonZeroUsize::new(1);
+    let mut layout = ParagraphLayout::new(text, &spans, 0.0, None, one, Align::Justify);
+    count += 1;
+    let lines = layout.lines().len();
+    let glyphs: usize = layout
+        .lines()
+        .iter()
+        .flat_map(|l| &l.runs)
+        .map(|r| r.glyphs.len())
+        .sum();
+    layout.rebreak(f32::INFINITY, None, Align::Center);
+    let cursor = Cursor {
+        offset: 6,
+        affinity: Affinity::Downstream,
+    };
+    let caret = layout.caret(cursor).primary;
+    let hit = layout.hit_test(caret.x, caret.top);
+    let runs = layout.lines().iter().map(|l| l.runs.len()).sum::<usize>();
+    if lines != 1
+        || glyphs != 0
+        || layout.lines().len() != 2
+        || runs != 0
+        || hit.offset > text.len()
+    {
+        failures.push(format!(
+            "without faces: {lines} lines, {glyphs} glyphs, then {:?}, {runs} runs, {hit:?}",
+            layout
+                .lines()
+                .iter()
+                .map(|l| l.range.clone())
+                .collect::<Vec<_>>()
+        ));
+    }
+    let _ = fs::remove_dir_all(&empty_dir);
     Some(if failures.is_empty() {
         Ok(format!("{count} clusters in the faces discovery matches"))
     } else {

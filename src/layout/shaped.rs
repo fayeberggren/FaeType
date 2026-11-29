@@ -13,13 +13,15 @@ use crate::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, Li
 
 use super::Style;
 use super::itemize::Presentation;
+use crate::unicode::segment::graphemes;
 
 /// An item: a range of one face, script, presentation, style span, and
-/// bidi level.
+/// bidi level; of no face when its span's style resolves to none, so it
+/// draws nothing.
 #[derive(Clone, Debug)]
 pub(super) struct Item {
     pub range: Range<usize>,
-    pub face: FaceInstance,
+    pub face: Option<FaceInstance>,
     pub script: Script,
     pub presentation: Presentation,
     /// The index of its style span.
@@ -102,7 +104,8 @@ pub(super) fn pixels(style: &Style) -> f32 {
 /// `text[range]`, which lies in `item` of the paragraph
 /// `text[paragraph]`, shaped in the item's face, script, and direction
 /// with `style`'s size, language, and features, which apply to the whole
-/// range. O(range × applied lookups), as [`shape::shape`].
+/// range; without a face, a cluster per grapheme without glyphs or
+/// advance. O(range × applied lookups), as [`shape::shape`].
 pub(super) fn shape_range(
     text: &str,
     paragraph: &Range<usize>,
@@ -112,6 +115,14 @@ pub(super) fn shape_range(
     range: Range<usize>,
 ) -> Shaped {
     let size = pixels(style);
+    let Some(face) = &item.face else {
+        return Shaped {
+            item: index,
+            glyphs: Vec::new(),
+            clusters: faceless(text, &range),
+            scale: 0.0,
+        };
+    };
     let run = Run {
         text: &text[paragraph.clone()],
         range: range.start - paragraph.start..range.end - paragraph.start,
@@ -133,7 +144,7 @@ pub(super) fn shape_range(
             ..*feature
         })
         .collect();
-    let shaped = shape::shape(&item.face, &run, &features);
+    let shaped = shape::shape(face, &run, &features);
     let scale = size / f32::from(shaped.units_per_em.max(1));
     let clusters = clusters(text, &range, &shaped.glyphs, item.rtl(), scale);
     Shaped {
@@ -146,9 +157,26 @@ pub(super) fn shape_range(
 
 /// The ellipsis U+2026 shaped in `item`'s face and direction with
 /// `style`: one cluster of kind [`Kind::Ellipsis`] over the item's range,
-/// the text it hides. O(1).
+/// the text it hides, without glyphs when the item has no face. O(1).
 pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped {
     let size = pixels(style);
+    let ellipsis = |glyphs: Vec<ShapedGlyph>, advance: f32, scale: f32| Shaped {
+        item: index,
+        clusters: vec![Cluster {
+            range: item.range.clone(),
+            glyphs: 0..glyphs.len(),
+            advance,
+            unsafe_before: false,
+            kind: Kind::Ellipsis,
+            separator: false,
+            block: false,
+        }],
+        glyphs,
+        scale,
+    };
+    let Some(face) = &item.face else {
+        return ellipsis(Vec::new(), 0.0, 0.0);
+    };
     let run = Run {
         text: "\u{2026}",
         range: 0..'\u{2026}'.len_utf8(),
@@ -161,7 +189,7 @@ pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped
         },
         size: size.round().min(f32::from(u16::MAX)) as u16,
     };
-    let shaped = shape::shape(&item.face, &run, &[]);
+    let shaped = shape::shape(face, &run, &[]);
     let scale = size / f32::from(shaped.units_per_em.max(1));
     let advance = shaped
         .glyphs
@@ -169,19 +197,47 @@ pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped
         .map(|g| g.x_advance as f32)
         .sum::<f32>()
         * scale;
-    Shaped {
-        item: index,
-        clusters: vec![Cluster {
-            range: item.range.clone(),
-            glyphs: 0..shaped.glyphs.len(),
-            advance,
+    ellipsis(shaped.glyphs, advance, scale)
+}
+
+/// The clusters of `text[range]` drawn by no face: one per grapheme
+/// cluster, without glyphs or advance, of the kind its characters make.
+/// O(range).
+fn faceless(text: &str, range: &Range<usize>) -> Vec<Cluster> {
+    let starts = graphemes(&text[range.clone()])
+        .map(|at| range.start + at)
+        .filter(|&at| at < range.end);
+    let mut out: Vec<Cluster> = starts
+        .map(|start| Cluster {
+            range: start..start,
+            glyphs: 0..0,
+            advance: 0.0,
             unsafe_before: false,
-            kind: Kind::Ellipsis,
+            kind: Kind::Content,
             separator: false,
             block: false,
-        }],
-        glyphs: shaped.glyphs,
-        scale,
+        })
+        .collect();
+    for i in 0..out.len() {
+        let end = out.get(i + 1).map_or(range.end, |next| next.range.start);
+        out[i].range.end = end;
+        classify(text, &mut out[i]);
+    }
+    out
+}
+
+/// Sets `cluster`'s kind and justification classes from its characters:
+/// a separator, white space, or content; its first character a word
+/// separator; any character of a block script. O(cluster).
+fn classify(text: &str, cluster: &mut Cluster) {
+    let chars = || text[cluster.range.clone()].chars();
+    cluster.separator = chars().next().is_some_and(is_word_separator);
+    cluster.block = chars().any(is_block);
+    if chars().all(is_break) {
+        cluster.kind = Kind::Break;
+        cluster.advance = 0.0;
+    } else if chars().all(is_space) {
+        cluster.kind = Kind::Space;
     }
 }
 
@@ -287,15 +343,7 @@ fn clusters(
         let end = out.get(i + 1).map_or(range.end, |next| next.range.start);
         let cluster = &mut out[i];
         cluster.range.end = end;
-        let chars = || text[cluster.range.clone()].chars();
-        cluster.separator = chars().next().is_some_and(is_word_separator);
-        cluster.block = chars().any(is_block);
-        if chars().all(is_break) {
-            cluster.kind = Kind::Break;
-            cluster.advance = 0.0;
-        } else if chars().all(is_space) {
-            cluster.kind = Kind::Space;
-        }
+        classify(text, cluster);
     }
     out
 }
@@ -324,7 +372,7 @@ mod tests {
         let text = "x ab\ncd";
         let item = |level| Item {
             range: 2..7,
-            face: face.clone(),
+            face: Some(face.clone()),
             script: Script::Latin,
             presentation: Presentation::Text,
             span: 0,

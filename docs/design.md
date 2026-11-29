@@ -394,7 +394,9 @@ accents from `dtls`, both through the ordinary shaping path.
    is the table's `emoji` alias's faces. A cluster that none of them
    covers takes fallback's last step, any face that covers it, before the
    face that covers its base. A family list's first face is the one
-   matching gives, else its chain's first.
+   matching gives, else its chain's first, else the first face of the
+   collection that loads; with none, its text has no glyphs (see
+   [Failure modes](#failure-modes)).
 2. **Shape** each item with up to 5 code points of context on each side, as
    HarfBuzz's pre- and post-context (`CONTEXT_LENGTH`): the context decides
    Arabic joining and whether a leading mark gets a dotted circle across an
@@ -871,6 +873,7 @@ change that regenerates the tables and runs every conformance file.
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or unfitted |
 | Shaping limit reached | Remaining glyphs keep their nominal mapping |
 | Glyph missing everywhere | `.notdef` of the primary face |
+| A family-list style whose collection has no face that loads, so no primary face | Its text lays out without glyphs, advance, or line height: lines, cursors, carets, and re-breaking work, and nothing is drawn |
 | Outline over a limit (composite depth, visits, points, decoder work, or charstring operations), a flattening past 2²¹ points (`MAX_FLATTENED`: the heaviest glyph of the test data's real fonts samples 45,518 at 4096 px per em and 547,086 at 2²⁰ px, where its raster spans 648,561 px, within the 2²⁰ px raster side past which a glyph draws nothing), or a fill past its size's [fill-work limit](#rasterisation) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit; `FaceInstance::polygons` returns the error and leaves its polygons as they were |
 | COLR or SVG over limits | Monochrome outline |
 | Stroke past its limits (2¹⁸ vertices, 2²⁰ points, 2²⁰ dash steps), or a stroke's or path's fill past 4 times the [fill-work limit](#rasterisation) of the size it draws at | Empty outline |

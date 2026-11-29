@@ -66,13 +66,14 @@ enum Order {
     Chain,
 }
 
-/// A run of one script, presentation, and face.
+/// A run of one script, presentation, and face, or of no face when the
+/// span's style resolves to none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Item {
     pub range: Range<usize>,
     pub script: Script,
     pub presentation: Presentation,
-    pub face: FaceInstance,
+    pub face: Option<FaceInstance>,
 }
 
 /// Whether `face` draws `c`: maps it, or `c` is default-ignorable, or a
@@ -195,7 +196,7 @@ fn base_glyph(face: &FaceInstance, base: char, selector: Option<char>) -> Option
 /// resolver gives, that covers it whole in either form; else, for a
 /// family list, the face discovery's last fallback step gives it; else
 /// the first in that order that covers its base; else the span's first
-/// face. O(faces × (cluster + log faces)), plus [`color::has_color_glyph`]
+/// face, if it has one. O(faces × (cluster + log faces)), plus [`color::has_color_glyph`]
 /// once per chain for each face with colour glyphs and each base glyph of
 /// an emoji character in text presentation, and the resolver's work.
 fn face_of(
@@ -203,7 +204,7 @@ fn face_of(
     resolver: &mut Resolver,
     span: usize,
     script: Script,
-) -> (FaceInstance, Presentation) {
+) -> (Option<FaceInstance>, Presentation) {
     let order = order(cluster);
     let presentation = presentation(order);
     let mut chars = cluster.chars();
@@ -213,7 +214,7 @@ fn face_of(
         .filter(|&c| matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'));
     // The span's first face keeps its glyphs in the text order.
     let first = match order {
-        Order::Text => Some(resolver.span_faces(span).first.clone()),
+        Order::Text => resolver.span_faces(span).first.clone(),
         Order::Emoji | Order::Chain => None,
     };
     let chain = resolver.chain(span, script, presentation);
@@ -260,7 +261,7 @@ fn face_of(
             .any(|form| form.chars().all(|c| covers(face, c)))
     });
     if let Some(&face) = whole {
-        return (face.clone(), presentation);
+        return (Some(face.clone()), presentation);
     }
     let covering_base = ranked
         .iter()
@@ -269,7 +270,7 @@ fn face_of(
     let face = resolver
         .beyond(span, cluster, script, presentation)
         .or(covering_base)
-        .unwrap_or_else(|| resolver.span_faces(span).first.clone());
+        .or_else(|| resolver.span_faces(span).first.clone());
     (face, presentation)
 }
 
@@ -386,7 +387,8 @@ mod tests {
         itemize_runs(text, &ranges, &mut resolver)
             .into_iter()
             .map(|(run, item)| {
-                let index = runs[run].1.iter().position(|&f| *f == item.face).unwrap();
+                let face = item.face.as_ref();
+                let index = runs[run].1.iter().position(|&f| Some(f) == face).unwrap();
                 (run, item, index)
             })
             .collect()

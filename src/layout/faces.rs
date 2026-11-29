@@ -116,11 +116,12 @@ impl Chain {
 
 /// A span's faces that breaking reads: its first face, whose metrics an
 /// empty line takes and which draws what no face covers, and the face
-/// that draws its ellipsis.
+/// that draws its ellipsis; neither for a family list whose collection
+/// has no face that loads.
 #[derive(Clone, Debug)]
 pub(super) struct SpanFaces {
-    pub first: FaceInstance,
-    pub ellipsis: FaceInstance,
+    pub first: Option<FaceInstance>,
+    pub ellipsis: Option<FaceInstance>,
 }
 
 /// The chains of a layout's styles, resolved as clusters ask for them.
@@ -261,10 +262,6 @@ impl<'a> Resolver<'a> {
     /// fallback gives it, else the first face. O(1) after the first
     /// request; then O(chain), plus the resolution of a family list, as
     /// [`Resolver::first_face`].
-    ///
-    /// # Panics
-    ///
-    /// If the span's family list resolves to no face.
     pub fn span_faces(&mut self, span: usize) -> &SpanFaces {
         if self.resolved.len() < self.spans.len() {
             self.resolved.resize(self.spans.len(), None);
@@ -290,7 +287,7 @@ impl<'a> Resolver<'a> {
                         .or_else(|| {
                             self.beyond(span, "\u{2026}", Script::Common, Presentation::Text)
                         })
-                        .unwrap_or_else(|| first.clone());
+                        .or_else(|| first.clone());
                     SpanFaces { first, ellipsis }
                 }
             };
@@ -302,18 +299,13 @@ impl<'a> Resolver<'a> {
     /// Span `span`'s first face: its chain's first, or for a family list
     /// the face matching gives, else the first of its text chain, else the
     /// first face of the collection that loads, with the style's
-    /// variations. O(as for [`FontCollection::match_face`] and
-    /// [`Resolver::chain`]), and O(F) face loads for the collection's F
-    /// faces when neither gives one.
-    ///
-    /// # Panics
-    ///
-    /// If the span's family list resolves to no face: no face of its
-    /// collection loads.
-    fn first_face(&mut self, span: usize) -> FaceInstance {
+    /// variations; `None` when no face of the collection loads. O(as for
+    /// [`FontCollection::match_face`] and [`Resolver::chain`]), and O(F)
+    /// face loads for the collection's F faces when neither gives one.
+    fn first_face(&mut self, span: usize) -> Option<FaceInstance> {
         let spans = self.spans;
         match &spans[span].style.faces {
-            Faces::Chain(chain) => chain[0].clone(),
+            Faces::Chain(chain) => chain.first().cloned(),
             #[cfg(target_os = "linux")]
             Faces::Families(families) => {
                 let collection = &families.collection;
@@ -331,7 +323,6 @@ impl<'a> Resolver<'a> {
                             Some(FaceInstance::new(face, &families.variations))
                         })
                     })
-                    .expect("a style's family list resolves to a face that loads")
             }
         }
     }

@@ -161,8 +161,7 @@ impl ParagraphLayout {
     /// # Panics
     ///
     /// If `spans` do not partition `text` in order on character
-    /// boundaries, or a span's style has no face: a chain without one, or
-    /// a family list that discovery resolves to none.
+    /// boundaries, or a span's style is a chain without a face.
     pub fn new(
         text: &str,
         spans: &[StyleSpan],
@@ -490,7 +489,9 @@ fn empty_metrics(spans: &[StyleSpan], span_faces: &[SpanFaces], at: usize) -> [f
     let index = spans.partition_point(|span| span.range.start <= at);
     let index = index.saturating_sub(1);
     spans.get(index).map_or([0.0; 3], |span| {
-        let face = &span_faces[index].first;
+        let Some(face) = &span_faces[index].first else {
+            return [0.0; 3];
+        };
         let scale = pixels(&span.style) / f32::from(face.face().units_per_em().max(1));
         line::metrics(face, scale)
     })
