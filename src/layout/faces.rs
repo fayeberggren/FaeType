@@ -25,6 +25,8 @@ use crate::discovery::{FontCollection, Match, Query};
 use crate::face::FaceInstance;
 #[cfg(target_os = "linux")]
 use crate::outline::Setting;
+#[cfg(target_os = "linux")]
+use crate::unicode::normalize::{self, Form};
 use crate::unicode::props::Script;
 
 use super::StyleSpan;
@@ -208,11 +210,13 @@ impl<'a> Resolver<'a> {
     }
 
     /// The face [`FontCollection::fallback`] gives `cluster`, of `script`
-    /// in `presentation`, in span `span`'s family list, which for a
-    /// cluster its chain does not cover is the face of fallback's last
-    /// step, any face that covers it; `None` for a chain. O(cluster) to
-    /// look up after the first request for the cluster, which costs
-    /// [`FontCollection::fallback`].
+    /// in `presentation`, in span `span`'s family list, in its NFC form,
+    /// else its NFD form, so the face covers it as the layout tests
+    /// coverage; for a cluster its chain does not cover, that is the face
+    /// of fallback's last step, any face that covers it; `None` for a
+    /// chain. O(cluster) to look up after the first request for the
+    /// cluster, which costs [`FontCollection::fallback`] once or twice and
+    /// the two normalisations.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn beyond(
         &mut self,
@@ -231,14 +235,18 @@ impl<'a> Resolver<'a> {
                 self.beyond
                     .entry(key)
                     .or_insert_with(|| {
+                        // Discovery tests the form it is given; the layout
+                        // takes a face that covers either.
                         let emoji = presentation == Presentation::Emoji;
-                        let found = families.collection.fallback(
-                            &families.query,
-                            cluster,
-                            script,
-                            language,
-                            emoji,
-                        )?;
+                        let found = [Form::Nfc, Form::Nfd].into_iter().find_map(|form| {
+                            families.collection.fallback(
+                                &families.query,
+                                &normalize::normalize(cluster, form),
+                                script,
+                                language,
+                                emoji,
+                            )
+                        })?;
                         instance(families, &found)
                     })
                     .clone()

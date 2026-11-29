@@ -1009,6 +1009,22 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
             failures.push(format!("Estedad with {variations:?}"));
         }
     }
+    // A family list that matches no face and has no aliases or defaults
+    // sends each cluster to fallback's last step. e with U+0301, in NFD,
+    // takes Estedad, first in collection order, whose é covers its NFC
+    // form though it lacks U+0301, as the layout tests coverage.
+    let layout = lay("e\u{301}", style(&["Nothing"], 400.0, Vec::new(), ""));
+    let nothing = Query::family("Nothing");
+    let found = collection.fallback(&nothing, "\u{e9}", Script::Latin, "", false)?;
+    let estedad = instance(&found, &[]);
+    count += 1;
+    let runs = &layout.lines()[0].runs;
+    let family = &collection.faces()[found.face.0 as usize].family_names[0];
+    if runs.iter().any(|run| run.face != estedad) || family != "Estedad" {
+        failures.push(format!(
+            "e with U+0301 in {runs:?}, not {family} {estedad:?}"
+        ));
+    }
     // ⁉ with VS16 takes the `emoji` alias's colour face, Noto Color
     // Emoji, though Mplus 1p, a text face, has it too; alone, it takes text
     // presentation and the face fallback's last step gives it: Mplus 1p,
