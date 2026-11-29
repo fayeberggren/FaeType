@@ -21,6 +21,8 @@
 //! controls.
 
 #[cfg(test)]
+pub(crate) mod interpret;
+#[cfg(test)]
 pub(crate) mod tests;
 
 mod ir;

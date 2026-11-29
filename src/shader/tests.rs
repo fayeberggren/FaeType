@@ -9,7 +9,8 @@ use super::ir::ErrorKind;
 use super::*;
 
 /// Runs `spirv-val` under Vulkan 1.2's rules on `words`: `None` when it is
-/// not installed, else whether it accepted them, with its message.
+/// not installed, else whether it accepted them, with its message. O(w)
+/// for w words, besides `spirv-val`'s own work.
 pub(crate) fn spirv_val(words: &[u32]) -> Option<Result<(), String>> {
     let mut child = Command::new("spirv-val")
         .args(["--target-env", "vulkan1.2", "-"])
@@ -84,7 +85,8 @@ fn everything() -> Shader {
     .unwrap()
 }
 
-/// The instructions of a SPIR-V module, as opcode and operand words.
+/// The instructions of a SPIR-V module, as opcode and operand words. O(w)
+/// for w words.
 fn instructions(words: &[u32]) -> Vec<(u16, &[u32])> {
     let mut out = Vec::new();
     let mut at = 5;
@@ -241,4 +243,212 @@ fn checks_the_interface() {
         .to_string(),
         "shader push declares push constants twice"
     );
+}
+
+/// Runs `shader`'s module in the interpreter over `invocations`, with
+/// `input` at binding 0 and `output` at binding 1 of set 0 and the
+/// invocation count as its one push-constant word.
+fn interpret(
+    shader: &Shader,
+    invocations: u32,
+    input: &mut [u32],
+    output: &mut [u32],
+    seed: u64,
+) -> Result<u64, String> {
+    let module = interpret::Module::parse(&shader.spirv())?;
+    let groups = invocations.div_ceil(shader.local_size);
+    module.dispatch(
+        groups,
+        &invocations.to_ne_bytes(),
+        &mut [(0, 0, input), (0, 1, output)],
+        &mut interpret::Random(seed),
+    )
+}
+
+#[test]
+fn interprets_integer_arithmetic_as_spirv_defines_it() {
+    // Each invocation reads a pair and writes 16 results.
+    let shader = build("arithmetic", 8, |b| {
+        let [count] = b.push_constants();
+        let input = b.storage::<u32>(0, 0, Access::Read);
+        let output = b.storage::<i32>(0, 1, Access::ReadWrite);
+        let id = b.invocation_x();
+        b.if_then(id.lt(count), |_| {
+            let a = input.load(id * 2u32).to_i32_bits();
+            let b = input.load(id * 2u32 + 1u32).to_i32_bits();
+            let ua = a.to_u32_bits();
+            let shift = (b & 31).to_u32_bits();
+            let results = [
+                a + b,
+                a - b,
+                a * b,
+                a % b,
+                (a - a % b) / b,
+                a >> (b & 31),
+                (ua >> shift).to_i32_bits(),
+                (ua << shift).to_i32_bits(),
+                (ua / b.abs().to_u32_bits()).to_i32_bits(),
+                (ua % b.abs().to_u32_bits()).to_i32_bits(),
+                a & b | (a & 7),
+                a.abs(),
+                a.min(b),
+                a.max(b),
+                select(a.lt(b) & !a.eq(0) | b.gt(a + 5), a, b),
+                select(a.ge(b) | ua.lt(b.to_u32_bits()), I32::lit(1), I32::lit(0)),
+            ];
+            for (k, value) in results.into_iter().enumerate() {
+                output.store(id * 16u32 + k as u32, value);
+            }
+        });
+    })
+    .unwrap();
+    let mut random = interpret::Random(0x2545_f491_4f6c_dd1d);
+    let mut pairs = Vec::new();
+    for _ in 0..203 {
+        let a = random.below(1 << 21) as i32 - (1 << 20);
+        let mut b = random.below(1 << 13) as i32 - (1 << 12);
+        if b == 0 {
+            b = 3;
+        }
+        pairs.push((a, b));
+    }
+    let mut input: Vec<u32> = pairs
+        .iter()
+        .flat_map(|&(a, b)| [a as u32, b as u32])
+        .collect();
+    let mut output = vec![0; 16 * pairs.len()];
+    let count = pairs.len() as u32;
+    interpret(&shader, count, &mut input, &mut output, 7).unwrap();
+    for (index, &(a, b)) in pairs.iter().enumerate() {
+        let (ua, shift) = (a as u32, (b & 31) as u32);
+        let expected = [
+            a.wrapping_add(b),
+            a.wrapping_sub(b),
+            a.wrapping_mul(b),
+            a % b,
+            a / b,
+            a >> (b & 31),
+            (ua >> shift) as i32,
+            (ua << shift) as i32,
+            (ua / b.unsigned_abs()) as i32,
+            (ua % b.unsigned_abs()) as i32,
+            a & b | (a & 7),
+            a.abs(),
+            a.min(b),
+            a.max(b),
+            if (a < b && a != 0) || b > a + 5 { a } else { b },
+            i32::from(a >= b || ua < b as u32),
+        ];
+        let got: Vec<i32> = output[index * 16..index * 16 + 16]
+            .iter()
+            .map(|&word| word as i32)
+            .collect();
+        assert_eq!(got, expected, "{a} and {b}");
+    }
+}
+
+#[test]
+fn fails_on_what_a_device_leaves_undefined() {
+    let kernel = |name: &'static str, op: fn(I32, I32) -> I32| {
+        build(name, 4, move |b| {
+            let [count] = b.push_constants();
+            let input = b.storage::<u32>(0, 0, Access::Read);
+            let output = b.storage::<i32>(0, 1, Access::ReadWrite);
+            let id = b.invocation_x();
+            b.if_then(id.lt(count), |_| {
+                let a = input.load(U32::lit(0)).to_i32_bits();
+                let b = input.load(U32::lit(1)).to_i32_bits();
+                output.store(id, op(a, b));
+            });
+        })
+        .unwrap()
+    };
+    let run = |shader: &Shader, a: i32, b: i32| {
+        let mut input = [a as u32, b as u32];
+        let mut output = [0; 4];
+        interpret(shader, 4, &mut input, &mut output, 1)
+    };
+    let divide = kernel("divide", |a, b| a / b);
+    assert!(run(&divide, 7, 2).is_ok());
+    // The rounding of −7 / 2 is unstated; −8 / 2 is exact.
+    assert!(run(&divide, -7, 2).unwrap_err().contains("inexact"));
+    assert!(run(&divide, 7, -2).unwrap_err().contains("inexact"));
+    assert!(run(&divide, -8, 2).is_ok());
+    assert!(run(&divide, 1, 0).unwrap_err().contains("undefined"));
+    assert!(
+        run(&divide, i32::MIN, -1)
+            .unwrap_err()
+            .contains("undefined")
+    );
+    let remainder = kernel("remainder", |a, b| a % b);
+    assert!(run(&remainder, -7, 2).is_ok());
+    assert!(run(&remainder, 7, 0).is_err());
+    let shift = kernel("shift", |a, b| a >> b);
+    assert!(run(&shift, -7, 31).is_ok());
+    assert!(run(&shift, -7, 32).unwrap_err().contains("poison"));
+    // A load past the buffer's end.
+    let past = build("past", 4, |b| {
+        let input = b.storage::<u32>(0, 0, Access::Read);
+        let output = b.storage::<u32>(0, 1, Access::ReadWrite);
+        let id = b.invocation_x();
+        output.store(id, input.load(id + 1u32));
+    })
+    .unwrap();
+    let (mut input, mut output) = ([0; 4], [0; 4]);
+    let error = interpret(&past, 4, &mut input, &mut output, 1).unwrap_err();
+    assert!(error.contains("past its 4"), "{error}");
+}
+
+#[test]
+fn adds_atomically_in_any_order_and_finds_races() {
+    let atomic = build("atomic", 16, |b| {
+        let [count] = b.push_constants();
+        let cells = b.storage::<i32>(0, 1, Access::ReadWrite);
+        let id = b.invocation_x();
+        b.if_then(id.lt(count), |_| {
+            let _ = cells.atomic_add(id % 3u32, id.to_i32_bits() * 2 - 7);
+        });
+    })
+    .unwrap();
+    let invocations = 1000u32;
+    for seed in 1..6 {
+        let mut cells = [0; 3];
+        let ran = interpret(&atomic, invocations, &mut [], &mut cells, seed).unwrap();
+        assert!(ran > u64::from(invocations));
+        let expected: Vec<i32> = (0..3)
+            .map(|k| {
+                (0..invocations as i32)
+                    .filter(|i| i % 3 == k)
+                    .map(|i| 2 * i - 7)
+                    .sum()
+            })
+            .collect();
+        assert_eq!(cells.map(|word| word as i32), *expected);
+    }
+    // Two invocations storing one word, one reading another's store, and
+    // one reading a word another adds to atomically.
+    let racy = |name: &'static str, body: fn(&Buffer<i32>, U32)| {
+        build(name, 4, move |b| {
+            let cells = b.storage::<i32>(0, 1, Access::ReadWrite);
+            let id = b.invocation_x();
+            body(&cells, id);
+        })
+        .unwrap()
+    };
+    let shared = racy("shared", |cells, id| {
+        cells.store(U32::lit(0), id.to_i32_bits())
+    });
+    let neighbour = racy("neighbour", |cells, id| {
+        cells.store(id, I32::lit(1));
+        cells.store(id + 4u32, cells.load((id + 1u32) & 3u32));
+    });
+    let mixed = racy("mixed", |cells, id| {
+        let _ = cells.atomic_add(U32::lit(0), I32::lit(1));
+        cells.store(id + 1u32, cells.load(U32::lit(0)));
+    });
+    for shader in [shared, neighbour, mixed] {
+        let mut cells = [0; 8];
+        let error = interpret(&shader, 4, &mut [], &mut cells, 3).unwrap_err();
+        assert!(error.contains("race"), "{error}");
+    }
 }
