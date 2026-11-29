@@ -34,8 +34,9 @@ pub(super) enum ColorValue {
     Rgba(Color),
     /// `currentColor`.
     Current,
-    /// `var(--colorN, fallback)`: palette entry N, else the fallback,
-    /// else black.
+    /// `var(--colorN, fallback)`: palette entry N, else the fallback;
+    /// without one, an inherited property takes its parent's value, as an
+    /// unset declaration does, and another its initial black.
     Palette(Option<u16>, Option<Box<ColorValue>>),
 }
 
@@ -757,28 +758,40 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> [f64; 3] {
 /// and black elsewhere.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Context {
-    pub palette: Vec<Color>,
+    /// Each CPAL entry, `None` for one that does not read.
+    pub palette: Vec<Option<Color>>,
     pub foreground: Color,
     /// Whether gradients interpolate premultiplied, as the OpenType `SVG `
     /// table requires.
     pub opentype: bool,
 }
 
+impl Context {
+    /// Palette entry `index`, `None` without one. O(1).
+    pub fn entry(&self, index: Option<u16>) -> Option<Color> {
+        index.and_then(|i| self.palette.get(usize::from(i)).copied().flatten())
+    }
+}
+
 impl ColorValue {
+    /// Whether it is a `var()` without a fallback whose entry does not
+    /// resolve, which makes its declaration unset. O(1).
+    fn unset(&self, context: &Context) -> bool {
+        matches!(self, ColorValue::Palette(index, None) if context.entry(*index).is_none())
+    }
+
     /// The colour as straight sRGB-encoded RGBA, `current` standing for
     /// `currentColor`. O(1) per fallback.
     pub fn resolve(&self, current: Color, context: &Context) -> Color {
         match self {
             ColorValue::Rgba(c) => *c,
             ColorValue::Current => current,
-            ColorValue::Palette(index, fallback) => {
-                match index.and_then(|i| context.palette.get(usize::from(i))) {
-                    Some(c) => *c,
-                    None => fallback
-                        .as_ref()
-                        .map_or([0.0, 0.0, 0.0, 1.0], |f| f.resolve(current, context)),
-                }
-            }
+            ColorValue::Palette(index, fallback) => match context.entry(*index) {
+                Some(c) => c,
+                None => fallback
+                    .as_ref()
+                    .map_or([0.0, 0.0, 0.0, 1.0], |f| f.resolve(current, context)),
+            },
         }
     }
 }
@@ -881,14 +894,21 @@ impl Style {
             };
         }
         let color = match &declared.color {
-            Some(Declared::Value(v)) => v.resolve(self.color, context),
-            Some(Declared::Inherit) | None => self.color,
+            Some(Declared::Value(v)) if !v.unset(context) => v.resolve(self.color, context),
+            _ => self.color,
+        };
+        // A paint of an unresolved var() without a fallback is unset:
+        // inherited.
+        let paint = |declared: &Option<Declared<Paint>>, parent: &Paint| match declared {
+            Some(Declared::Value(Paint::Color(v))) if v.unset(context) => parent.clone(),
+            Some(Declared::Value(v)) => v.clone(),
+            Some(Declared::Inherit) | None => parent.clone(),
         };
         Style {
-            fill: inherited!(fill),
+            fill: paint(&declared.fill, &self.fill),
             fill_opacity: inherited!(fill_opacity),
             fill_rule: inherited!(fill_rule),
-            stroke: inherited!(stroke),
+            stroke: paint(&declared.stroke, &self.stroke),
             stroke_opacity: inherited!(stroke_opacity),
             stroke_width: inherited!(stroke_width),
             stroke_linecap: inherited!(stroke_linecap),

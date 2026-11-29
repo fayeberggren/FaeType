@@ -152,9 +152,10 @@ pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rend
 }
 
 /// Every entry of CPAL palette `palette`, palette 0 for one past the
-/// table's palettes, as straight sRGB-encoded colours; empty without a
-/// valid table. O(e) for e entries.
-fn palette(table: Option<&[u8]>, palette: u16) -> Vec<Color> {
+/// table's palettes, as straight sRGB-encoded colours, `None` for one
+/// whose record does not read; empty without a valid table. O(e) for e
+/// entries.
+fn palette(table: Option<&[u8]>, palette: u16) -> Vec<Option<Color>> {
     let Some(cpal) = table.and_then(|data| Cpal::new(data).ok()) else {
         return Vec::new();
     };
@@ -166,7 +167,7 @@ fn palette(table: Option<&[u8]>, palette: u16) -> Vec<Color> {
     (0..cpal.entries())
         .map(|entry| {
             cpal.color(palette, entry)
-                .map_or([0.0; 4], |bytes| bytes.map(|v| f32::from(v) / 255.0))
+                .map(|bytes| bytes.map(|v| f32::from(v) / 255.0))
         })
         .collect()
 }

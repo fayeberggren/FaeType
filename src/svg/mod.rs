@@ -230,7 +230,7 @@ impl SvgDocument {
         &self,
         id: &str,
         em: f64,
-        palette: Vec<paint::Color>,
+        palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
         transform: &Affine,
     ) -> Result<Option<(Picture, i32, i32)>, Error> {

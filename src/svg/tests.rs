@@ -588,7 +588,7 @@ fn opentype_documents_ignore_switch_and_links_and_read_palettes() {
           <a><rect width="5" height="5"/></a>
           <rect x="10" width="5" height="5" fill="var(--color1, red)"/></g></svg>"#;
     let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
-    let palette = vec![[0.0, 0.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0]];
+    let palette = vec![Some([0.0, 0.0, 1.0, 1.0]), Some([0.0, 1.0, 0.0, 1.0])];
     let identity = crate::paint::IDENTITY;
     let (p, x, y) = document
         .render_element("glyph1", 20.0, palette, [0.0; 4], &identity)
@@ -649,4 +649,17 @@ fn a_negative_deviation_disables_the_blur() {
     let p = draw(&svg, 20, 20);
     assert_eq!(at(&p, 12, 12), [0, 0, 0, 255]);
     assert_eq!(at(&p, 12, 16), [0, 0, 0, 0]);
+}
+
+#[test]
+fn unresolved_palette_variables_without_fallbacks_are_unset() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+        <g id="glyph1" fill="#00ff00"><rect width="5" height="5" fill="var(--color9)"/></g></svg>"##;
+    let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
+    let identity = crate::paint::IDENTITY;
+    let (p, ..) = document
+        .render_element("glyph1", 20.0, vec![None], [0.0; 4], &identity)
+        .unwrap()
+        .unwrap();
+    assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);
 }
