@@ -296,12 +296,14 @@ pub(crate) fn quad_points(
         sqrt_tolerance * da / approx_integral(x_min)
     };
     let count = ((0.5 * estimate / sqrt_tolerance).ceil() as usize).clamp(1, 1 << 16);
-    let u0 = approx_inverse_integral(a0);
-    let u2 = approx_inverse_integral(a2);
-    for i in 1..count {
-        let u = approx_inverse_integral(a0 + (a2 - a0) * i as f64 / count as f64);
-        if !emit(at((u - u0) / (u2 - u0))) {
-            return false;
+    if count > 1 {
+        let u0 = approx_inverse_integral(a0);
+        let u2 = approx_inverse_integral(a2);
+        for i in 1..count {
+            let u = approx_inverse_integral(a0 + (a2 - a0) * i as f64 / count as f64);
+            if !emit(at((u - u0) / (u2 - u0))) {
+                return false;
+            }
         }
     }
     emit(p2)
@@ -330,7 +332,7 @@ pub(crate) fn cubic_points(
         p3[1] - 3.0 * p2[1] + 3.0 * p1[1] - p0[1],
     ];
     let error = 3f64.sqrt() / 36.0 * third[0].hypot(third[1]);
-    let pieces = ((error / cubic_tolerance).cbrt().ceil() as usize).clamp(1, 1 << 12);
+    let pieces = cube_root_ceiling(error / cubic_tolerance);
     let at = |t: f64| {
         let mt = 1.0 - t;
         let (a, b, c, d) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
@@ -348,14 +350,13 @@ pub(crate) fn cubic_points(
         ]
     };
     let mut start = p0;
+    // Each piece starts where the last ended, with its tangent there.
+    let (mut t0, mut d0) = (0.0, tangent(0.0));
     for piece in 0..pieces {
-        let (t0, t1) = (
-            piece as f64 / pieces as f64,
-            (piece + 1) as f64 / pieces as f64,
-        );
+        let t1 = (piece + 1) as f64 / pieces as f64;
         let end = if piece + 1 == pieces { p3 } else { at(t1) };
         let step = (t1 - t0) / 3.0;
-        let (d0, d1) = (tangent(t0), tangent(t1));
+        let d1 = tangent(t1);
         let q1 = [start[0] + step * d0[0], start[1] + step * d0[1]];
         let q2 = [end[0] - step * d1[0], end[1] - step * d1[1]];
         let control = [
@@ -372,9 +373,43 @@ pub(crate) fn cubic_points(
         ) {
             return false;
         }
-        start = end;
+        (start, t0, d0) = (end, t1, d1);
     }
     true
+}
+
+/// The most quadratics one cubic is approximated by.
+const MAX_PIECES: usize = 1 << 12;
+
+/// `(v.cbrt().ceil() as usize).clamp(1, MAX_PIECES)`, the quadratics of a
+/// cubic whose midpoint error is `v` tolerances, without the cube root,
+/// which takes about 330 instructions, unless `v` lies within a relative
+/// 2⁻⁴⁰ of a cube: elsewhere a cube root within a relative 2⁻⁵⁰ of ∛v, as
+/// any within an ulp is, has the ceiling of ∛v itself, the least n with
+/// n³ ≥ v. O(n) for the result n.
+fn cube_root_ceiling(v: f64) -> usize {
+    // NaN and v ≤ 1 take one, as a cube root of at most 1 does.
+    if v.is_nan() || v <= 1.0 {
+        return 1;
+    }
+    // In f64, exact for n³ ≤ 2³⁶, as usize would overflow on 32-bit
+    // targets.
+    let cube = |n: usize| {
+        let n = n as f64;
+        n * n * n
+    };
+    if v > cube(MAX_PIECES) {
+        return MAX_PIECES;
+    }
+    let mut n = 2;
+    while cube(n) < v {
+        n += 1;
+    }
+    let margin = 1.0 / (1u64 << 40) as f64;
+    if v >= cube(n) * (1.0 - margin) || v <= cube(n - 1) * (1.0 + margin) {
+        return (v.cbrt().ceil() as usize).clamp(1, MAX_PIECES);
+    }
+    n
 }
 
 /// Levien's approximation of the parabola's arc-length integral.
@@ -507,6 +542,41 @@ mod tests {
             Command::Close,
         ]);
         assert_eq!(folded.points, [[0, 0], [2560, 0], [2560, 2560], [0, 2560]]);
+    }
+
+    #[test]
+    fn counts_a_cubics_quadratics_as_its_cube_root_does() {
+        let reference = |v: f64| (v.cbrt().ceil() as usize).clamp(1, MAX_PIECES);
+        let mut values = vec![
+            f64::NAN,
+            f64::INFINITY,
+            -1.0,
+            0.0,
+            1.0,
+            1e300,
+            4096f64.powi(3),
+        ];
+        // Each cube, and the values just around it.
+        for n in 1..=MAX_PIECES as u64 + 1 {
+            let cube = (n * n * n) as f64;
+            let mut below = cube;
+            let mut above = cube;
+            for _ in 0..4 {
+                below = below.next_down();
+                above = above.next_up();
+                values.extend([below, above]);
+            }
+            values.extend([cube, cube * (1.0 + 1e-12), cube * (1.0 - 1e-12)]);
+        }
+        // Values spread over the range, as a cubic's errors fall.
+        let mut v = 1e-3;
+        while v < 1e12 {
+            values.push(v);
+            v *= 1.000_37;
+        }
+        for v in values {
+            assert_eq!(cube_root_ceiling(v), reference(v), "{v:e}");
+        }
     }
 
     fn flattened(commands: &[Command]) -> Polygons {
