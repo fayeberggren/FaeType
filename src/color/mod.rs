@@ -8,6 +8,10 @@
 //! `CBDT` before `sbix` ([`crate::bitmap`]). A `COLR` table without a
 //! `CPAL` table is ignored, as the COLR chapter requires, and so is a
 //! malformed one.
+//!
+//! [`has_color`] and [`has_color_glyph`] tell whether a face, or one of
+//! its glyphs, has a colour presentation in any of those formats, for
+//! paragraph layout's presentation order.
 
 pub mod colr;
 pub mod svg;
@@ -17,8 +21,10 @@ mod tests;
 use std::fmt;
 
 use crate::bitmap::{self, ColorGlyph};
-use crate::face::{FaceInstance, Scratch};
+use crate::face::{Face, FaceInstance, Scratch};
 use crate::paint::{self, Color, Picture};
+use crate::tables::Tag;
+use crate::tables::svg::Svg;
 
 /// How a colour glyph is drawn: its size in device pixels per em, its
 /// pen's offset right of and below a whole device pixel, its CPAL
@@ -85,6 +91,31 @@ pub fn render(
             bitmap::Color::Notdef => Rendered::Notdef,
         },
     )
+}
+
+/// Whether `face` has colour glyphs, as paragraph layout orders faces by
+/// presentation (`docs/design.md`, Paragraph layout, step 1): a `COLR`
+/// table with its `CPAL`, an `SVG ` table, or colour bitmap strikes
+/// (`CBDT` with `CBLC`, or `sbix`), each that parses. O(log t + r) for t
+/// tables and r `SVG ` records.
+pub fn has_color(face: &Face) -> bool {
+    colr::has_table(face) || svg_table(face).is_some() || bitmap::has_color_strikes(face)
+}
+
+/// Whether `glyph` of `face` has a colour presentation: a `COLR` base
+/// glyph of either version, an `SVG ` document record, or a record in a
+/// colour bitmap strike, whether or not its picture draws. O(log t + log
+/// b + r) for t tables, b `COLR` base glyphs, and r `SVG ` records, plus
+/// [`bitmap::has_color_record`]'s strike search.
+pub fn has_color_glyph(face: &Face, glyph: u16) -> bool {
+    colr::has_glyph(face, glyph)
+        || svg_table(face).is_some_and(|svg| svg.document(glyph).is_some())
+        || bitmap::has_color_record(face, glyph)
+}
+
+/// The face's `SVG ` table, when it parses. O(log t + r) for r records.
+fn svg_table(face: &Face) -> Option<Svg<'_>> {
+    Svg::new(face.font().table(Tag::new(b"SVG "))?).ok()
 }
 
 /// Why a colour glyph was abandoned: it passes a limit, and draws its

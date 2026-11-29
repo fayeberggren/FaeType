@@ -151,7 +151,7 @@ fn small(out: &mut Bytes, width: u8, height: u8, x: i8, y: i8, advance: u8) {
 }
 
 /// A glyph record of image format 17: small metrics and PNG data.
-fn format17(width: u8, height: u8, x: i8, y: i8, advance: u8, data: &[u8]) -> Vec<u8> {
+pub(crate) fn format17(width: u8, height: u8, x: i8, y: i8, advance: u8, data: &[u8]) -> Vec<u8> {
     let mut out = Bytes::default();
     small(&mut out, width, height, x, y, advance);
     out.u32(data.len() as u32).bytes(data);
@@ -160,14 +160,18 @@ fn format17(width: u8, height: u8, x: i8, y: i8, advance: u8, data: &[u8]) -> Ve
 
 /// A strike's IndexSubtable to build: its index format, image format,
 /// the metrics formats 2 and 5 hold, and each glyph's record.
-struct Subtable {
+pub(crate) struct Subtable {
     index_format: u16,
     image_format: u16,
     metrics: [u8; 5],
     glyphs: Vec<(u16, Vec<u8>)>,
 }
 
-fn variable(index_format: u16, image_format: u16, glyphs: Vec<(u16, Vec<u8>)>) -> Subtable {
+pub(crate) fn variable(
+    index_format: u16,
+    image_format: u16,
+    glyphs: Vec<(u16, Vec<u8>)>,
+) -> Subtable {
     Subtable {
         index_format,
         image_format,
@@ -179,7 +183,7 @@ fn variable(index_format: u16, image_format: u16, glyphs: Vec<(u16, Vec<u8>)>) -
 /// `CBLC`/`EBLC` and `CBDT`/`EBDT` of `major` version with one strike per
 /// entry of `strikes`: its ppem, bit depth, and subtables, whose glyphs
 /// are sorted. O(bytes).
-fn strikes(major: u16, strikes: Vec<(u8, u8, Vec<Subtable>)>) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn strikes(major: u16, strikes: Vec<(u8, u8, Vec<Subtable>)>) -> (Vec<u8>, Vec<u8>) {
     let mut data = Bytes::default();
     data.u16(major).u16(0);
     let mut location = Vec::new();

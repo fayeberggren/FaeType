@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use super::{ColorPicture, Error, Rendered, Style};
-use crate::face::{FaceInstance, Scratch};
+use crate::face::{Face, FaceInstance, Scratch};
 use crate::flatten::{self, Polygons};
 use crate::outline::{self, Command, IDENTITY, Info, Point};
 use crate::overlap;
@@ -218,6 +218,29 @@ pub fn render(
         x: area.x,
         y: area.y,
     }))
+}
+
+/// The face's `COLR` and `CPAL` tables, when both parse: a `COLR` table
+/// without a `CPAL` table is ignored, as the COLR chapter requires. O(log
+/// t) for t tables.
+fn tables(face: &Face) -> Option<(Colr<'_>, Cpal<'_>)> {
+    let font = face.font();
+    let (colr, cpal) = (font.table(COLR)?, font.table(CPAL)?);
+    Some((Colr::new(colr).ok()?, Cpal::new(cpal).ok()?))
+}
+
+/// Whether the face has a `COLR` table that draws: one that parses, with
+/// its `CPAL`. O(log t) for t tables.
+pub fn has_table(face: &Face) -> bool {
+    tables(face).is_some()
+}
+
+/// Whether `glyph` has a `COLR` presentation: a version 1 base paint or
+/// version 0 layers, which [`render`] prefers in that order. O(log t +
+/// log b) for t tables and b base glyph records.
+pub fn has_glyph(face: &Face, glyph: u16) -> bool {
+    tables(face)
+        .is_some_and(|(colr, _)| colr.base_paint(glyph).is_some() || colr.layers(glyph).is_some())
 }
 
 /// The decoding work compiling the `COLR` presentation of `glyph` in

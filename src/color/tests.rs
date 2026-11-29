@@ -1042,3 +1042,43 @@ fn svg_glyphs_over_a_limit_are_abandoned() {
     let instance = face(&[(b"SVG ", svg_table(&[(1, 1, wide)]))]);
     assert!(matches!(draw(&instance, 1), Err(Error::Paint(_))));
 }
+
+#[test]
+fn colour_presence_follows_each_format_s_records() {
+    let glyphs = |instance: &FaceInstance| -> Vec<bool> {
+        (0..4)
+            .map(|glyph| has_color_glyph(instance.face(), glyph))
+            .collect()
+    };
+    let plain = face(&[]);
+    assert!(!has_color(plain.face()));
+    assert_eq!(glyphs(&plain), [false; 4]);
+    // Glyph 1 has a version 1 paint and glyph 3 version 0 layers.
+    let table = colr(&[(1, glyph_fill(1, 0))], &[], &[], &[(3, 0, 1)], &[(1, 0)]);
+    let colr_face = face(&[(b"COLR", table.clone()), (b"CPAL", cpal())]);
+    assert!(has_color(colr_face.face()));
+    assert_eq!(glyphs(&colr_face), [false, true, false, true]);
+    // Without `CPAL`, `COLR` is ignored.
+    let no_palette = face(&[(b"COLR", table)]);
+    assert!(!has_color(no_palette.face()));
+    assert_eq!(glyphs(&no_palette), [false; 4]);
+    // An SVG document for glyphs 2 and 3.
+    let document: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let svg = face(&[(b"SVG ", svg_table(&[(2, 3, document)]))]);
+    assert!(has_color(svg.face()));
+    assert_eq!(glyphs(&svg), [false, false, true, true]);
+    // A table that does not parse counts for nothing.
+    let broken = face(&[(b"SVG ", vec![0; 10])]);
+    assert!(!has_color(broken.face()));
+    // Strike records count whether or not their images decode.
+    let records = vec![None, None, Some(([0, 0], *b"png ", vec![1, 2, 3])), None];
+    let sbix_face = face(&[(b"sbix", sbix(0, 4, &[(10, records)]))]);
+    assert!(has_color(sbix_face.face()));
+    assert_eq!(glyphs(&sbix_face), [false, false, true, false]);
+    use crate::bitmap::tests::{format17, solid, strikes, variable};
+    let record = format17(2, 2, 0, 2, 2, &solid(2, 2, [0, 255, 0]));
+    let (cblc, cbdt) = strikes(3, vec![(20, 32, vec![variable(1, 17, vec![(1, record)])])]);
+    let cbdt_face = face(&[(b"CBDT", cbdt), (b"CBLC", cblc)]);
+    assert!(has_color(cbdt_face.face()));
+    assert_eq!(glyphs(&cbdt_face), [false, true, false, false]);
+}

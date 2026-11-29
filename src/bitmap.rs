@@ -181,6 +181,51 @@ fn color_glyph_within(face: &Face, glyph: u16, ppem: f32, mut budget: Budget) ->
     Color::Notdef
 }
 
+/// Whether the face has colour strikes that parse: `CBDT` with `CBLC`, or
+/// `sbix`. O(log t) for t tables.
+pub fn has_color_strikes(face: &Face) -> bool {
+    let font = face.font();
+    let cbdt = match (font.table(tag::CBLC), font.table(tag::CBDT)) {
+        (Some(cblc), Some(cbdt)) => Eblc::parse(cblc).is_ok() && Ebdt::parse(cbdt).is_ok(),
+        _ => false,
+    };
+    cbdt || font
+        .table(tag::SBIX)
+        .is_some_and(|data| Sbix::parse(data, face.glyph_count).is_ok())
+}
+
+/// Whether a colour strike of the face, `CBDT` or `sbix`, holds a record
+/// for `glyph`, whether or not it decodes. O(s × (log r + log n)) for s
+/// strikes, r index records per `CBLC` strike, and n glyphs of the
+/// largest index subtable searched.
+pub fn has_color_record(face: &Face, glyph: u16) -> bool {
+    if glyph >= face.glyph_count {
+        return false;
+    }
+    let font = face.font();
+    if let (Some(cblc), Some(cbdt)) = (font.table(tag::CBLC), font.table(tag::CBDT)) {
+        if let (Ok(cblc), Ok(_)) = (Eblc::parse(cblc), Ebdt::parse(cbdt)) {
+            let found = (0..cblc.strike_count()).any(|index| {
+                cblc.strike(index)
+                    .is_ok_and(|strike| matches!(cblc.locate(&strike, glyph), Ok(Some(_))))
+            });
+            if found {
+                return true;
+            }
+        }
+    }
+    let Some(Ok(sbix)) = font
+        .table(tag::SBIX)
+        .map(|data| Sbix::parse(data, face.glyph_count))
+    else {
+        return false;
+    };
+    (0..sbix.strike_count()).any(|index| {
+        sbix.strike(index)
+            .is_ok_and(|strike| matches!(strike.record(glyph), Ok(Some(_))))
+    })
+}
+
 /// `glyph`'s `glyf` header, `None` when the face has no `glyf` or the
 /// glyph is empty there. O(1).
 fn glyf_header<'a>(font: &Font<'a>, face: &Face, glyph: u16) -> Option<Glyph<'a>> {
