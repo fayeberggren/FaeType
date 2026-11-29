@@ -292,9 +292,14 @@ impl<'a> MathTable<'a> {
     /// connectors overlapping by `min_connector_overlap`, reaches
     /// `target` ([`Assembly`]), or with [`MAX_REPETITIONS`] when that
     /// many fall short; else the largest variant. A glyph without a
-    /// construction, or with neither variants nor a usable assembly, is
-    /// [`Stretched::Unchanged`]. O(v + p²) for v variants and p parts.
+    /// construction, or with neither variants nor a usable assembly, and a
+    /// target that is not a number, are [`Stretched::Unchanged`].
+    /// O(log c + v + p²) for c glyphs with constructions on the axis, v
+    /// variants, and p parts.
     pub fn stretch(&self, glyph: u16, axis: Axis, target: f32) -> Stretched<'a> {
+        if target.is_nan() {
+            return Stretched::Unchanged;
+        }
         let variants = self.variants();
         let Some(construction) = variants.construction(glyph, axis) else {
             return Stretched::Unchanged;
@@ -622,7 +627,8 @@ impl<'a> GlyphAssembly<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum Stretched<'a> {
     /// The glyph has no construction along the axis, or one with neither
-    /// size variants nor a usable assembly: it stays as it is.
+    /// size variants nor a usable assembly, or the target is not a number:
+    /// it stays as it is.
     Unchanged,
     Variant(Variant),
     Assembly(Assembly<'a>),
@@ -675,7 +681,7 @@ impl<'a> Assembly<'a> {
                 current = Some(part);
             }
             left -= 1;
-            let part = current.expect("set with left");
+            let part = current?;
             if let Some(previous) = previous {
                 offset += f64::from(previous.full_advance) - assembly.overlap(&previous, &part);
             }
@@ -762,6 +768,7 @@ fn assemble<'a>(
         let mut r = ((t - base) / growth)
             .ceil()
             .clamp(f64::from(least), f64::from(MAX_REPETITIONS)) as u32;
+        r = r.max(least);
         // The quotient's rounding may leave r one off.
         if maximal(r) < t && r < MAX_REPETITIONS {
             r += 1;
@@ -1581,6 +1588,36 @@ mod tests {
             stretch(2, 250.0),
             (2, 280.0, vec![(4, 0.0), (5, 90.0), (5, 180.0)])
         );
+    }
+
+    #[test]
+    fn leaves_assemblies_that_cannot_grow_and_targets_that_are_not_numbers() {
+        // An extender no longer than the minimum overlap adds nothing.
+        let flat = construction(
+            &[(1, 60)],
+            Some(&[(4, 0, 50, 100, false), (5, 50, 50, 10, true)]),
+        );
+        let alone = construction(&[], Some(&[(5, 20, 20, 100, true)]));
+        let face = instance(math(
+            None,
+            None,
+            Some(variants(10, [flat, alone], construction(&[], None))),
+        ));
+        let table = face.math(1000.0).unwrap();
+        assert_eq!(
+            assembled(table.stretch(1, Axis::Vertical, 95.0)),
+            (0, 100.0, vec![(4, 0.0)])
+        );
+        assert!(matches!(
+            table.stretch(1, Axis::Vertical, 150.0),
+            Stretched::Variant(Variant { glyph: 1, .. })
+        ));
+        for glyph in [1, 2] {
+            assert!(matches!(
+                table.stretch(glyph, Axis::Vertical, f32::NAN),
+                Stretched::Unchanged
+            ));
+        }
     }
 
     #[test]
