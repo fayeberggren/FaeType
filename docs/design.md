@@ -374,7 +374,7 @@ accents from `dtls`, both through the ordinary shaping path.
    | Cluster (UTS #51 properties) | Presentation | Face order |
    |---|---|---|
    | An emoji ZWJ, modifier, flag, tag, or keycap sequence; an `Emoji` base followed by VS16 (U+FE0F); or an `Emoji_Presentation` base without VS15 (U+FE0E) | Emoji | Faces with colour glyphs (COLR, SVG, CBDT, sbix) in chain order, then the `emoji` alias's faces, then the rest of the chain |
-   | An `Emoji` base without `Emoji_Presentation` and without VS16, or an `Emoji` base followed by VS15 | Text | Faces without colour glyphs for the base, in chain order, then the rest |
+   | An `Emoji` base without `Emoji_Presentation` and without VS16, or an `Emoji` base followed by VS15 | Text | The span's first face and the faces without colour glyphs for the base, in chain order, then the rest, so a colour text font chosen first keeps its digits and symbols and an emoji font after it does not take them |
    | Anything else | Text | Chain order |
 
    A face's `cmap` format 14 entry for the base and selector picks the glyph,

@@ -11,7 +11,9 @@
 //! glyphs first; an `Emoji` base without `Emoji_Presentation` and without
 //! VS16, or followed by VS15, takes text presentation and tries the faces
 //! without a colour glyph for the base first, that glyph being the one
-//! `cmap` format 14 gives the base and its selector; any other cluster
+//! `cmap` format 14 gives the base and its selector, the span's first face
+//! counting as one, so a colour text font chosen first keeps its digits
+//! and symbols; any other cluster
 //! takes text presentation in chain order. Default-ignorables count as
 //! covered by every face, and spaces by every face with U+0020, except
 //! U+1680 OGHAM SPACE MARK; a cluster no face covers takes the first face
@@ -209,6 +211,11 @@ fn face_of(
     let selector = chars
         .next()
         .filter(|&c| matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'));
+    // The span's first face keeps its glyphs in the text order.
+    let first = match order {
+        Order::Text => Some(resolver.span_faces(span).first.clone()),
+        Order::Emoji | Order::Chain => None,
+    };
     let chain = resolver.chain(span, script, presentation);
     let faces = &chain.faces;
     // Both orders keep chain order within each group.
@@ -233,6 +240,7 @@ fn face_of(
                 .map(|(index, face)| {
                     let glyph = base_glyph(face, base, selector);
                     let drawn = chain.colour[index]
+                        && Some(face) != first.as_ref()
                         && glyph.is_some_and(|glyph| chain.colour_glyph(index, glyph));
                     (drawn, face)
                 })

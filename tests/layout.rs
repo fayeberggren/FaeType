@@ -704,45 +704,60 @@ fn one_line(text: &str, chain: &[&FaceInstance]) -> ParagraphLayout {
 }
 
 /// Presentation's face order with HarfBuzz's CBDT subset of Noto Color
-/// Emoji, which has ®, 8, 9, ⁉, and U+20E3, and Comic Neue, which has ®,
-/// 8, and 9 but neither ⁉ nor U+20E3: emoji presentation takes the colour
-/// face first, text presentation of an emoji character the face without a
-/// colour glyph for it, and other text chain order, in either chain
-/// order. O(1).
-fn presentation_order(fonts: &Path, neue: &FaceInstance) -> Option<Result<String, String>> {
+/// Emoji, which has ®, 8, 9, ⁉, and U+20E3 in colour, Comic Neue, which
+/// has ®, 8, and 9 but neither ⁉ nor U+20E3, and Comic Mono, which has 8
+/// but not ®: emoji presentation takes the colour face first; text
+/// presentation of an emoji character passes over a fallback face whose
+/// glyph for it is in colour, but the chain's first face keeps its own;
+/// and other text keeps chain order. O(1).
+fn presentation_order(
+    fonts: &Path,
+    mono: &FaceInstance,
+    neue: &FaceInstance,
+) -> Option<Result<String, String>> {
     let emoji = open(&fonts.join("NotoColorEmoji.subset.ttf"))?;
     let (text, colour) = (Presentation::Text, Presentation::Emoji);
-    let cases = [
-        ("\u{ae}", neue, text),
-        ("\u{ae}\u{fe0e}", neue, text),
-        ("\u{ae}\u{fe0f}", &emoji, colour),
-        ("8", neue, text),
-        ("8\u{fe0f}\u{20e3}", &emoji, colour),
-        ("\u{2049}", &emoji, text),
-        ("\u{2049}\u{fe0e}", &emoji, text),
-        ("\u{2049}\u{fe0f}", &emoji, colour),
+    let emoji_first = [&emoji, neue];
+    let neue_first = [neue, &emoji];
+    let mono_first = [mono, &emoji, neue];
+    let cases: [(&[&FaceInstance], &str, &FaceInstance, Presentation); 22] = [
+        // The emoji face, first, keeps its glyphs in text presentation.
+        (&emoji_first, "\u{ae}", &emoji, text),
+        (&emoji_first, "\u{ae}\u{fe0e}", &emoji, text),
+        (&emoji_first, "\u{ae}\u{fe0f}", &emoji, colour),
+        (&emoji_first, "8", &emoji, text),
+        (&emoji_first, "8\u{fe0f}\u{20e3}", &emoji, colour),
+        (&emoji_first, "\u{2049}", &emoji, text),
+        (&emoji_first, "\u{2049}\u{fe0f}", &emoji, colour),
+        (&emoji_first, "a", neue, text),
+        // As a fallback face it takes only emoji presentation and what
+        // no other face covers.
+        (&neue_first, "\u{ae}", neue, text),
+        (&neue_first, "\u{ae}\u{fe0e}", neue, text),
+        (&neue_first, "\u{ae}\u{fe0f}", &emoji, colour),
+        (&neue_first, "8", neue, text),
+        (&neue_first, "8\u{fe0f}\u{20e3}", &emoji, colour),
+        (&neue_first, "\u{2049}", &emoji, text),
+        (&neue_first, "\u{2049}\u{fe0e}", &emoji, text),
+        (&neue_first, "\u{2049}\u{fe0f}", &emoji, colour),
+        // A text face after it takes what the first face lacks.
+        (&mono_first, "\u{ae}", neue, text),
+        (&mono_first, "\u{ae}\u{fe0e}", neue, text),
+        (&mono_first, "\u{ae}\u{fe0f}", &emoji, colour),
+        (&mono_first, "8", mono, text),
+        (&mono_first, "8\u{fe0f}\u{20e3}", &emoji, colour),
+        (&mono_first, "\u{2049}", &emoji, text),
     ];
     let mut failures = Vec::new();
-    let mut count = 0;
-    for chain in [[&emoji, neue], [neue, &emoji]] {
-        for &(cluster, face, presentation) in &cases {
-            let found = drawn(&one_line(cluster, &chain));
-            count += 1;
-            if found.is_empty() || found.iter().any(|g| &g.0 != face || g.1 != presentation) {
-                let first = *chain[0] == emoji;
-                failures.push(format!(
-                    "{cluster:?} with the emoji face first {first}: {found:?}"
-                ));
-            }
+    for &(chain, cluster, face, presentation) in &cases {
+        let found = drawn(&one_line(cluster, chain));
+        if found.is_empty() || found.iter().any(|g| &g.0 != face || g.1 != presentation) {
+            let first = chain[0].face().name(1);
+            failures.push(format!("{cluster:?} with {first:?} first: {found:?}"));
         }
     }
-    // Plain text in chain order: Noto Color Emoji lacks "a".
-    let found = drawn(&one_line("a", &[&emoji, neue]));
-    if found.iter().any(|g| &g.0 != neue || g.1 != text) {
-        failures.push(format!("\"a\": {found:?}"));
-    }
     Some(if failures.is_empty() {
-        Ok(format!("{} clusters in their faces", count + 1))
+        Ok(format!("{} clusters in their faces", cases.len()))
     } else {
         Err(failures.join("; "))
     })
@@ -778,11 +793,16 @@ fn fully_qualified(file: &str) -> Result<Vec<(usize, String, f32)>, String> {
 /// every fully-qualified sequence up to the build's emoji version takes
 /// the colour face with emoji presentation and shapes to one glyph with a
 /// colour presentation; each such sequence of a character and VS16, with
-/// VS15 instead, takes Comic Neue with text presentation when it covers
-/// the character, else the colour face; and two consecutive emoji of the
+/// VS15 instead, in Comic Mono, the build, and Comic Neue, takes the first
+/// of the Comic faces that covers the character with text presentation,
+/// passing over the build, else the build; and two consecutive emoji of the
 /// file that no sequence joins, with a ZWJ between them, shape in the
 /// colour face to their glyphs apart. O(file × the shaping of a cluster).
-fn emoji_sequences(root: &Path, neue: &FaceInstance) -> Option<Result<String, String>> {
+fn emoji_sequences(
+    root: &Path,
+    mono: &FaceInstance,
+    neue: &FaceInstance,
+) -> Option<Result<String, String>> {
     let file = fs::read_to_string(root.join("target/data/emoji/emoji-test.txt")).ok()?;
     let fonts = root.join("target/data/noto-emoji/fonts");
     let builds = [
@@ -831,12 +851,11 @@ fn emoji_sequences(root: &Path, neue: &FaceInstance) -> Option<Result<String, St
                 continue;
             };
             let plain = format!("{base}\u{fe0e}");
-            let face = if neue.glyph(base).is_some() {
-                neue
-            } else {
-                build
-            };
-            let found = drawn(&one_line(&plain, &[build, neue]));
+            let face = [mono, neue]
+                .into_iter()
+                .find(|face| face.glyph(base).is_some())
+                .unwrap_or(build);
+            let found = drawn(&one_line(&plain, &[mono, build, neue]));
             if found.is_empty()
                 || found
                     .iter()
@@ -1039,8 +1058,11 @@ fn main() -> ExitCode {
         ("fallback", fallback(&fonts)),
         ("ligature carets", ligature_carets(&fonts)),
         ("colour spans", colour_spans(&fonts)),
-        ("presentation order", presentation_order(&fonts, &neue)),
-        ("emoji-test.txt", emoji_sequences(root, &neue)),
+        (
+            "presentation order",
+            presentation_order(&fonts, &mono, &neue),
+        ),
+        ("emoji-test.txt", emoji_sequences(root, &mono, &neue)),
         #[cfg(target_os = "linux")]
         ("family styles", family_styles(&fonts)),
         // Discovery is Linux's, so family-list styles are too.
