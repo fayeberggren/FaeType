@@ -26,14 +26,24 @@
 //! most 0.5 % of a glyph's pixels, where fontTools' rounding of instanced
 //! values to whole units moves an edge or a gradient's stop.
 //!
+//! **Decoding-work cap.** Every colour glyph of Noto Color Emoji's COLRv1
+//! build, of googlefonts/color-fonts' noto, noto_flags, and twemoji
+//! builds in glyf, CFF, and CFF2, and of the test fonts at each axis's
+//! extremes, compiled at each of [`CAP_SIZES`] px per em, must spend at
+//! most [`MAX_DECODE_WORK`] / [`CAP_MARGIN`], so the cap keeps that margin
+//! over real colour fonts. It prints its own count and the heaviest glyph
+//! at each size.
+//!
 //! A suite whose data is absent prints "not run".
 
 use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use faetype::color::colr::MAX_DECODE_WORK;
 use faetype::color::{self, ColorPicture, Rendered, Style};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::flatten::Polygons;
@@ -1124,6 +1134,111 @@ fn graphs(data: &Path, report: &mut Report) -> Option<String> {
     None
 }
 
+/// The colour fonts the cap check compiles, under `target/data/`.
+const CAP_FONTS: [&str; 14] = [
+    "noto-emoji/fonts/Noto-COLRv1.ttf",
+    "color-fonts/fonts/noto-glyf_colr_1.ttf",
+    "color-fonts/fonts/noto-cff_colr_1.otf",
+    "color-fonts/fonts/noto-cff2_colr_1.otf",
+    "color-fonts/fonts/noto_flags-glyf_colr_1.ttf",
+    "color-fonts/fonts/noto_flags-cff_colr_1.otf",
+    "color-fonts/fonts/noto_flags-cff2_colr_1.otf",
+    "color-fonts/fonts/twemoji-glyf_colr_1.ttf",
+    "color-fonts/fonts/twemoji-cff_colr_1.otf",
+    "color-fonts/fonts/twemoji-cff2_colr_1.otf",
+    "color-fonts/fonts/test_glyphs-glyf_colr_1.ttf",
+    "color-fonts/fonts/test_glyphs-glyf_colr_1_no_cliplist.ttf",
+    "color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf",
+    "color-fonts/fonts/test_glyphs-glyf_colr_1_variable_no_cliplist.ttf",
+];
+
+/// The sizes the cap check compiles at, in pixels per em, up to the
+/// largest a colour picture of one em draws.
+const CAP_SIZES: [f32; 4] = [20.0, 256.0, 1024.0, 4096.0];
+
+/// The margin every real colour glyph keeps under [`MAX_DECODE_WORK`]:
+/// the heaviest, glyph 2461 of color-fonts' noto CFF2 build at 4096 px
+/// per em, spends 2,776,303, a sixth of it.
+const CAP_MARGIN: u64 = 4;
+
+/// The heaviest glyph at each of [`CAP_SIZES`]: its work, and where; of
+/// equal work, the one named later, so it does not depend on the order
+/// the CPUs take the fonts in.
+type Heaviest = [(u64, String); CAP_SIZES.len()];
+
+/// Every colour glyph of [`CAP_FONTS`] at each axis extreme and each of
+/// [`CAP_SIZES`] within [`MAX_DECODE_WORK`] / [`CAP_MARGIN`], the
+/// compilations shared among the CPUs. O(f × l × g × s × c) for f fonts,
+/// l locations, g glyphs, s sizes, and c, a compilation's cost.
+fn cap(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
+    let mut not_run = Vec::new();
+    let mut jobs = Vec::new();
+    for name in CAP_FONTS {
+        let Some(face) = open(&data.join(name)) else {
+            not_run.push(format!("{name} is missing"));
+            continue;
+        };
+        let mut locations: Vec<Vec<(Tag, f32)>> = vec![Vec::new()];
+        for axis in face.axes() {
+            locations.push(vec![(axis.tag, axis.min)]);
+            locations.push(vec![(axis.tag, axis.max)]);
+        }
+        for location in locations {
+            jobs.push((name, FaceInstance::new(face.clone(), &location), location));
+        }
+    }
+    let next = AtomicUsize::new(0);
+    let merged = Mutex::new((Report::default(), Heaviest::default()));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let (mut own, mut heaviest) = (Report::default(), Heaviest::default());
+                let mut scratch = Scratch::default();
+                while let Some((name, instance, location)) =
+                    jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    for glyph in 0..instance.face().glyph_count {
+                        for (k, &size) in CAP_SIZES.iter().enumerate() {
+                            let style = Style { size, ..STYLE };
+                            let what = || format!("{name} at {location:?} glyph {glyph}");
+                            match color::colr::decode_work(instance, glyph, &style, &mut scratch) {
+                                Ok(None) => {}
+                                Ok(Some(work)) => {
+                                    let candidate = (work, what());
+                                    if candidate > heaviest[k] {
+                                        heaviest[k] = candidate;
+                                    }
+                                    own.check(if work <= MAX_DECODE_WORK / CAP_MARGIN {
+                                        Ok(())
+                                    } else {
+                                        Err(format!("{} at {size} px: {work} units", what()))
+                                    });
+                                }
+                                Err(error) => {
+                                    own.check(Err(format!("{} at {size} px: {error}", what())))
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut merged = merged.lock().unwrap();
+                merged.0.passed += own.passed;
+                merged.0.failed.extend(own.failed);
+                for (all, one) in merged.1.iter_mut().zip(heaviest) {
+                    if one > *all {
+                        *all = one;
+                    }
+                }
+            });
+        }
+    });
+    let (own, heaviest) = merged.into_inner().unwrap();
+    report.passed += own.passed;
+    report.failed.extend(own.failed);
+    (not_run, heaviest)
+}
+
 /// The variable font at each instanced location against fontTools'
 /// instance. O(i × g) drawings for i instances and g glyphs.
 fn variations(data: &Path, report: &mut Report) -> Option<String> {
@@ -1259,10 +1374,12 @@ fn main() -> ExitCode {
     let mut not_run = Vec::new();
     not_run.extend(graphs(&data, &mut report));
     not_run.extend(variations(&data, &mut report));
-    for reason in &not_run {
+    let mut capped = Report::default();
+    let (cap_not_run, heaviest) = cap(&data, &mut capped);
+    for reason in not_run.iter().chain(&cap_not_run) {
         println!("color: not run: {reason}");
     }
-    for failure in report.failed.iter().take(60) {
+    for failure in report.failed.iter().chain(&capped.failed).take(60) {
         println!("FAILED: {failure}");
     }
     println!(
@@ -1271,7 +1388,16 @@ fn main() -> ExitCode {
         report.failed.len(),
         not_run.len()
     );
-    if report.failed.is_empty() {
+    println!(
+        "color: cap: {} passed, {} failed, {} not run",
+        capped.passed,
+        capped.failed.len(),
+        cap_not_run.len()
+    );
+    for (size, (work, what)) in CAP_SIZES.iter().zip(&heaviest) {
+        println!("color: cap: the heaviest glyph at {size} px spends {work} ({what})");
+    }
+    if report.failed.is_empty() && capped.failed.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
