@@ -458,6 +458,7 @@ impl Compiler<'_, '_> {
                 opacity: 1.0,
                 mode: Mode::SourceOver,
                 clip: Some(shape),
+                filter: None,
             });
             self.emit(Op::Pop)?;
         }

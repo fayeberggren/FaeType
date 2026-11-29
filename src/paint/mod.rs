@@ -7,11 +7,13 @@
 //! source-over; or pushes a [`Group`], whose content draws into its own
 //! transparent layer until the matching pop composites it onto the layer
 //! below with its opacity, its [`Mode`], its clip, and an optional mask,
-//! whose content an [`Op::Mask`] starts. Opacity multiplies the group's
-//! content; the clip's coverage and the mask's values limit where the
-//! composite takes effect, blending the backdrop toward the composited
-//! result, so outside the clip even a clearing mode leaves the backdrop as
-//! it was.
+//! whose content an [`Op::Mask`] starts. A group with a [`Filter`] draws
+//! into a layer over the filter's region, whatever its parent's extent,
+//! and its content is replaced by the filter's result first. Opacity
+//! multiplies the group's content; the clip's coverage and the mask's
+//! values limit where the composite takes effect, blending the backdrop
+//! toward the composited result, so outside the clip even a clearing mode
+//! leaves the backdrop as it was.
 //!
 //! Layers hold premultiplied `f32` colour in the picture's [`Space`]:
 //! linear light for COLR, whose composites and blends compute in linear
@@ -28,6 +30,7 @@
 //! fallback. Cost O(ops × covered pixels).
 
 pub mod blend;
+pub mod filter;
 pub mod gradient;
 #[cfg(test)]
 mod tests;
@@ -36,6 +39,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 pub use blend::Mode;
+pub use filter::Filter;
 pub use gradient::{
     ColorLine, Extend, ImagePaint, Interpolation, Linear, Radial, Stop, Sweep, premultiply,
 };
@@ -185,15 +189,18 @@ pub struct Group {
     pub mode: Mode,
     /// Where the composite takes effect; everywhere when `None`.
     pub clip: Option<Shape>,
+    /// The filter that replaces the group's content before it composites.
+    pub filter: Option<Arc<Filter>>,
 }
 
 impl Group {
-    /// A group of full opacity and no clip.
+    /// A group of full opacity, no clip, and no filter.
     pub fn new(mode: Mode) -> Group {
         Group {
             opacity: 1.0,
             mode,
             clip: None,
+            filter: None,
         }
     }
 }
@@ -693,16 +700,47 @@ impl Executor {
     }
 
     /// Opens `group`: a layer over the top layer's extent within its
-    /// clip's pixels, and its clip's coverage there. O(p) for the layer's
-    /// p pixels, plus the clip's rasterization.
+    /// clip's pixels, or over its filter's region, and its clip's coverage
+    /// there. O(p) for the layer's p pixels, plus the clip's
+    /// rasterization.
     fn push(&mut self, group: &Group) -> Result<(), Error> {
-        let parent = self.top().extent;
+        let parent = match &group.filter {
+            Some(filter) => {
+                let [x0, y0, x1, y1] = filter.region;
+                let region = Bounds { x0, y0, x1, y1 };
+                let region = if region.is_empty() {
+                    Bounds::EMPTY
+                } else {
+                    region
+                };
+                if region.width() > MAX_SIDE as usize || region.height() > MAX_SIDE as usize {
+                    return Err(Error::Size);
+                }
+                region
+            }
+            None => self.top().extent,
+        };
         let (extent, clip) = match &group.clip {
             None => (parent, None),
             Some(shape) => {
                 // Coverage within the parent's extent, at most MAX_SIDE²
                 // bytes, charged with the layer below.
                 match self.raster.rasterize(shape, parent, self.left())? {
+                    Some((bounds, work)) if group.filter.is_some() => {
+                        // A filter reads its whole region: the coverage
+                        // spread over it.
+                        self.spend(work + parent.area())?;
+                        let mut cover = vec![0; parent.area() as usize];
+                        let width = bounds.width();
+                        for y in bounds.y0..bounds.y1 {
+                            let from = (y - bounds.y0) as usize * width;
+                            let to = (y - parent.y0) as usize * parent.width()
+                                + (bounds.x0 - parent.x0) as usize;
+                            cover[to..to + width]
+                                .copy_from_slice(&self.raster.cover[from..from + width]);
+                        }
+                        (parent, Some(cover))
+                    }
                     Some((bounds, work)) => {
                         self.spend(work)?;
                         (bounds, Some(self.raster.cover.clone()))
@@ -744,6 +782,12 @@ impl Executor {
             mask = Some((kind, layer));
             layer = self.layers.pop().expect("a mask's group");
         }
+        if let Role::Group(group, _) = &layer.role
+            && let Some(filter) = group.filter.clone()
+        {
+            layer.pixels = self.run_filter(&filter, &layer.pixels, layer.extent)?;
+            layer.dirty = layer.extent;
+        }
         self.live -= layer.bytes();
         let Role::Group(group, clip) = &layer.role else {
             return Err(Error::Unbalanced);
@@ -753,7 +797,8 @@ impl Executor {
             layer.dirty
         } else {
             parent.dirty.union(&layer.dirty).intersect(&layer.extent)
-        };
+        }
+        .intersect(&parent.extent);
         self.work += region.area();
         if self.work > MAX_WORK {
             return Err(Error::Work);
