@@ -37,7 +37,10 @@
 //!   first part (VAbv for top and bottom or top and right, VPre for left
 //!   and right), an overstruck consonant modifier is below as overstruck
 //!   vowels and vowel modifiers are, and a mark without a position the
-//!   table lists is below.
+//!   table lists is below; of the two positions no row lists, bottom and
+//!   left is below and top, bottom, and left is before the base, as
+//!   Microsoft's overrides place the Javanese cakra U+A9BF and the
+//!   Myanmar medial ra U+103C, which have them in the UCD.
 //!
 //! Characters the table classes as none of these are IND (BASE_IND) in
 //! the run's own script and O (OTHER) in the Common and Inherited
@@ -251,12 +254,12 @@ fn place(position: Ipc) -> Place {
         | Ipc::TopAndLeft
         | Ipc::TopAndLeftAndRight
         | Ipc::LeftAndRight
+        | Ipc::TopAndBottomAndLeft
         | Ipc::VisualOrderLeft => Place::Pre,
         Ipc::Right => Place::Post,
         Ipc::Bottom
         | Ipc::BottomAndRight
         | Ipc::BottomAndLeft
-        | Ipc::TopAndBottomAndLeft
         | Ipc::Overstruck
         | Ipc::NotApplicable => Place::Below,
     }
@@ -389,6 +392,8 @@ mod tests {
         // Javanese cakra and pengkal, as the overrides place them.
         assert_eq!(of(0xA9BF), MBlw);
         assert_eq!(of(0xA9BE), MPst);
+        // The Ahom medial ra, before the base as the Myanmar one is.
+        assert_eq!(of(0x1171E), MPre);
         // Tibetan subjoined KA; the overrides' I below and U above.
         assert_eq!(of(0x0F90), SUB);
         assert_eq!(of(0x0F72), VBlw);
