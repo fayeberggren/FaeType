@@ -57,6 +57,10 @@ harness = false
 name = "math"
 harness = false
 
+[[test]]
+name = "svg"
+harness = false
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

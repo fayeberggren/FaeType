@@ -82,3 +82,7 @@ color-fonts      git   e830e042b0e93fd5b0197a7fe9f0398f6d87f467                 
 # Noto Color Emoji v2.051's COLRv1 build and its licence, for the
 # decoding-work checks of tests/color.rs and tests/outlines.rs.
 noto-emoji       git   8998f5dd683424a73e2314a8c1f1e359c19e8742                          https://github.com/googlefonts/noto-emoji  /fonts/LICENSE /fonts/Noto-COLRv1.ttf
+
+# resvg 0.50.0's test suite: its SVG documents and reference PNGs, rendered
+# at 300 px wide, and its licences, for tests/svg.rs.
+resvg            git   5bdbae64eefadc4bf0caa56dcf91702037929086                          https://github.com/linebender/resvg  /LICENSE-MIT /LICENSE-APACHE /crates/resvg/tests/tests/ /crates/resvg/tests/resources/

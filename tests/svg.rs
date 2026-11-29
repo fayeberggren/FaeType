@@ -1,0 +1,1021 @@
+//! The SVG renderer against resvg 0.50's test suite, which
+//! `tools/fetch-data.sh` fetches into `target/data/resvg/`: each document
+//! of `crates/resvg/tests/tests/` drawn at its reference PNG's size, the
+//! document's size scaled to it as resvg's harness scales it.
+//!
+//! Both pictures compare as colour premultiplied in sRGB-encoded values,
+//! the space SVG composites in and resvg stores its pixels in: each
+//! channel of each pixel within one 8-bit step of a value the reference
+//! may stand for, given resvg's rounding to premultiplied bytes and its
+//! PNG's straight bytes ([`distance`]), except on antialiased edges, pixels whose 3 × 3 neighbourhood in
+//! either picture spans more than [`STEP`], which may differ by up to
+//! [`EDGE`], since resvg's coverage is sampled and the path renderer's
+//! exact. A document passing only with the edge allowance is counted
+//! apart from one exact within one step everywhere.
+//!
+//! Categories outside the design's feature set are not run, each with its
+//! reason ([`EXCLUDED`]), and so are documents in other categories that
+//! use such a feature ([`FEATURES`]), and those resvg's own harness does
+//! not run ([`UNLISTED`]). Documents whose differences are understood and
+//! listed in [`KNOWN`] with their reason still run and are counted apart,
+//! a listed one that passes is printed, and an unlisted failure fails the
+//! suite. Set `SVG_DIFFS` to
+//! a directory to write each failure's reference and rendering there as
+//! PPM files.
+//!
+//! The suite prints one line per category and one per exclusion reason,
+//! and "not run" without its data.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use faetype::color::{Rendered, Style, render};
+use faetype::face::{Face, FaceInstance, Scratch};
+use faetype::image::{Form, color, png};
+use faetype::raster::Raster;
+use faetype::svg::{Limits, SvgDocument};
+
+/// Categories the design leaves out, with the reason.
+const EXCLUDED: &[(&str, &str)] = &[
+    ("text/", "text elements are not drawn (design.md, SVG)"),
+    ("painting/marker", "markers are not drawn (design.md, SVG)"),
+    (
+        "painting/context",
+        "context paints come from markers and use content, not drawn",
+    ),
+    (
+        "painting/paint-order",
+        "paint-order is not among the design's properties",
+    ),
+    (
+        "painting/shape-rendering",
+        "shape-rendering is not among the design's properties",
+    ),
+    (
+        "painting/image-rendering",
+        "image-rendering is not among the design's properties",
+    ),
+    (
+        "structure/style/",
+        "style sheets and selectors are ignored (design.md, SVG)",
+    ),
+    (
+        "structure/systemLanguage",
+        "conditional processing beyond switch's rule",
+    ),
+    (
+        "structure/transform-origin",
+        "transform-origin is not among the design's properties",
+    ),
+    (
+        "masking/clip/",
+        "the deprecated clip property is not among the design's properties",
+    ),
+    (
+        "filters/enable-background",
+        "BackgroundImage, from the deprecated enable-background",
+    ),
+    (
+        "filters/filter-functions",
+        "CSS filter functions are not in the design's filter list",
+    ),
+    (
+        "filters/feComponentTransfer",
+        "a primitive outside the design's list",
+    ),
+    (
+        "filters/feConvolveMatrix",
+        "a primitive outside the design's list",
+    ),
+    (
+        "filters/feDiffuseLighting",
+        "a primitive outside the design's list",
+    ),
+    (
+        "filters/feDisplacementMap",
+        "a primitive outside the design's list",
+    ),
+    (
+        "filters/feDistantLight",
+        "a primitive outside the design's list",
+    ),
+    ("filters/feImage", "a primitive outside the design's list"),
+    (
+        "filters/feMorphology",
+        "a primitive outside the design's list",
+    ),
+    (
+        "filters/fePointLight",
+        "a primitive outside the design's list",
+    ),
+    (
+        "filters/feSpecularLighting",
+        "a primitive outside the design's list",
+    ),
+    (
+        "filters/feSpotLight",
+        "a primitive outside the design's list",
+    ),
+    ("filters/feTile", "a primitive outside the design's list"),
+    (
+        "filters/feTurbulence",
+        "a primitive outside the design's list",
+    ),
+];
+
+/// Features that leave a document out of other categories: a substring
+/// of its text and the reason.
+const FEATURES: &[(&str, &str)] = &[
+    ("<text", "text elements are not drawn"),
+    ("<marker", "markers are not drawn"),
+    ("marker-", "markers are not drawn"),
+    ("<style", "style sheets are ignored"),
+    ("xml-stylesheet", "style sheets are ignored"),
+    ("context-fill", "context paints are not drawn"),
+    ("context-stroke", "context paints are not drawn"),
+    (
+        "paint-order",
+        "paint-order is not among the design's properties",
+    ),
+    (
+        "shape-rendering",
+        "shape-rendering is not among the design's properties",
+    ),
+    (
+        "image-rendering",
+        "image-rendering is not among the design's properties",
+    ),
+    (
+        "transform-origin",
+        "transform-origin is not among the design's properties",
+    ),
+    (
+        "systemLanguage",
+        "conditional processing beyond switch's rule",
+    ),
+    (
+        "requiredFeatures",
+        "conditional processing beyond switch's rule",
+    ),
+    (
+        "requiredExtensions",
+        "conditional processing beyond switch's rule",
+    ),
+    (
+        "font-size",
+        "font sizes, which em and ex units would follow",
+    ),
+    ("BackgroundImage", "BackgroundImage is not read"),
+    ("BackgroundAlpha", "BackgroundAlpha is not read"),
+    ("FillPaint", "FillPaint is not read"),
+    ("StrokePaint", "StrokePaint is not read"),
+    (
+        "enable-background",
+        "BackgroundImage, from the deprecated enable-background",
+    ),
+    ("feTurbulence", "a primitive outside the design's list"),
+    ("feImage", "a primitive outside the design's list"),
+    (
+        "feComponentTransfer",
+        "a primitive outside the design's list",
+    ),
+    ("feConvolveMatrix", "a primitive outside the design's list"),
+    ("feMorphology", "a primitive outside the design's list"),
+    ("feTile", "a primitive outside the design's list"),
+    ("feDisplacementMap", "a primitive outside the design's list"),
+    ("Lighting", "a primitive outside the design's list"),
+    (
+        "color-interpolation=\"linearRGB\"",
+        "color-interpolation outside filters",
+    ),
+    (
+        "color-interpolation:linearRGB",
+        "color-interpolation outside filters",
+    ),
+    ("var(", "CSS custom properties outside SVG-in-OpenType"),
+    (
+        "plus-lighter",
+        "plus-lighter, a blend mode of Compositing Level 2",
+    ),
+];
+
+/// Units outside the design's list, which the documents named
+/// `<unit>-values` test.
+const UNITS: &[&str] = &[
+    "cap", "ch", "ic", "lh", "rlh", "rem", "vw", "vh", "vi", "vb", "vmin", "vmax", "Q",
+];
+
+/// Documents resvg 0.50's own harness does not run, whose reference
+/// images are left over from earlier versions.
+const UNLISTED: &[&str] = &[
+    "filters/feMorphology/huge-radius",
+    "paint-servers/radialGradient/focal-point-correction",
+    "structure/svg/negative-size",
+    "structure/svg/no-size",
+    "structure/svg/not-UTF-8-encoding",
+    "structure/svg/zero-size",
+];
+
+/// Documents that fail for an understood reason, by reason; each reason
+/// was checked on the documents it names, as stated.
+const KNOWN: &[(&str, &[&str])] = &[
+    (
+        "linearRGB filters: resvg keeps linear light in 8 bits through its sRGB tables and \
+         rounds after each box pass, so its colours drift up to 13 steps in dark tones \
+         (seagreen's blue 87 reads back 86 unblurred; feBlend's red is 31 exactly, 28 in resvg)",
+        &[
+            "filters/feBlend/with-subregion-on-input-1",
+            "filters/feBlend/with-subregion-on-input-2",
+            "filters/feColorMatrix/type=hueRotate-without-an-angle",
+            "filters/feColorMatrix/type=hueRotate",
+            "filters/feColorMatrix/type=matrix-with-empty-values",
+            "filters/feColorMatrix/type=matrix-with-non-normalized-values",
+            "filters/feColorMatrix/type=matrix-with-not-enough-values",
+            "filters/feColorMatrix/type=matrix-with-too-many-values",
+            "filters/feColorMatrix/type=matrix-without-values",
+            "filters/feColorMatrix/type=matrix",
+            "filters/feColorMatrix/type=saturate-without-a-coefficient",
+            "filters/feColorMatrix/type=saturate",
+            "filters/feColorMatrix/without-attributes",
+            "filters/feComposite/with-subregion-on-input-1",
+            "filters/feDropShadow/hsla-color",
+            "filters/feGaussianBlur/complex-transform",
+            "filters/feGaussianBlur/simple-case",
+            "filters/feGaussianBlur/small-stdDeviation",
+            "filters/feGaussianBlur/stdDeviation-with-two-different-values",
+            "filters/feGaussianBlur/stdDeviation-with-two-values",
+            "filters/feGaussianBlur/stdDeviation=0-5",
+            "filters/feGaussianBlur/stdDeviation=5-0",
+            "filters/feMerge/color-interpolation-filters=linearRGB",
+            "filters/feMerge/complex-transform",
+            "filters/filter/default-color-interpolation-filters",
+            "filters/filter/in-to-invalid-1",
+            "filters/filter/initial-transform",
+            "filters/filter/invalid-filterUnits",
+            "filters/filter/invalid-primitive-1",
+            "filters/filter/invalid-xlink-href",
+            "filters/filter/multiple-primitives-4",
+            "filters/filter/negative-subregion",
+            "filters/filter/on-the-root-svg",
+            "filters/filter/recursive-xlink-href",
+            "filters/filter/self-recursive-xlink-href",
+            "filters/filter/simple-case",
+            "filters/filter/subregion-and-primitiveUnits=objectBoundingBox-3",
+            "filters/filter/transform-on-filter",
+            "filters/filter/transform-on-shape-with-filter-region",
+            "filters/filter/transform-on-shape",
+            "filters/filter/unresolved-xlink-href",
+            "filters/filter/with-clip-path-and-mask",
+            "filters/filter/with-clip-path",
+            "filters/filter/with-mask",
+            "filters/filter/with-multiple-transforms-1",
+            "filters/filter/with-region-and-filterUnits=userSpaceOnUse",
+            "filters/filter/with-region-outside-the-canvas",
+            "filters/filter/with-subregion-1",
+            "filters/filter/with-subregion-2",
+            "filters/filter/with-subregion-3",
+            "filters/filter/without-region-and-filterUnits=userSpaceOnUse",
+        ],
+    ),
+    (
+        "resvg resamples raster images bicubically, the paint pipeline bilinearly: the \
+         images' inner edges differ by up to 15 steps",
+        &[
+            "structure/image/embedded-jpeg-as-image-jpeg",
+            "structure/image/embedded-png",
+            "structure/image/no-height-non-square",
+            "structure/image/preserveAspectRatio=none",
+            "structure/image/preserveAspectRatio=xMaxYMax-meet",
+            "structure/image/preserveAspectRatio=xMaxYMax-slice",
+            "structure/image/preserveAspectRatio=xMidYMid-meet",
+            "structure/image/preserveAspectRatio=xMidYMid-slice",
+            "structure/image/preserveAspectRatio=xMinYMin-meet",
+            "structure/image/preserveAspectRatio=xMinYMin-slice",
+            "structure/image/with-transform",
+        ],
+    ),
+    (
+        "resvg samples pattern tiles at the nearest texel, moving their content up to half a \
+         pixel; the renderer draws the tile content at its exact position",
+        &[
+            "paint-servers/pattern/fractional-tile-size",
+            "paint-servers/pattern/out-of-order-referencing",
+            "paint-servers/pattern/patternContentUnits-with-viewBox",
+            "paint-servers/pattern/patternContentUnits=objectBoundingBox",
+            "paint-servers/pattern/patternUnits=objectBoundingBox-with-percent",
+            "paint-servers/pattern/patternUnits=objectBoundingBox",
+            "paint-servers/pattern/patternUnits=userSpaceOnUse-with-percent",
+            "paint-servers/pattern/transform-and-patternTransform",
+            "paint-servers/pattern/with-x-and-y",
+        ],
+    ),
+    (
+        "resvg measures dashes along curves flattened to half a pixel: its dash ends drift \
+         up to 0.27 user units around a circle, the stroker's stay within 0.05 of the exact \
+         arc length (even-count's ends located on both pictures)",
+        &[
+            "painting/stroke-dasharray/comma-ws-separator",
+            "painting/stroke-dasharray/even-count",
+            "painting/stroke-dasharray/mm-units",
+            "painting/stroke-dasharray/odd-count",
+            "painting/stroke-dasharray/on-a-circle",
+            "painting/stroke-dasharray/percent-units",
+            "painting/stroke-dasharray/ws-separator",
+            "painting/stroke-dashoffset/default",
+            "painting/stroke-dashoffset/mm-units",
+            "painting/stroke-dashoffset/negative-value",
+            "painting/stroke-dashoffset/percent-units",
+            "painting/stroke-dashoffset/px-units",
+        ],
+    ),
+    (
+        "resvg's strokes of curves stray up to 0.3 of a pixel's coverage from the exact \
+         stroke, the stroker's within its tolerance (summed coverage error over the worst \
+         pixels against an exact supersampled stroke: M-A 1.93 in resvg, 0.35 here; M-C's mean \
+         0.18, 0.13 here)",
+        &[
+            "painting/stroke-linejoin/arcs",
+            "painting/stroke-linejoin/bevel",
+            "painting/stroke-linejoin/miter",
+            "painting/stroke-linejoin/round",
+            "shapes/path/M-A-s",
+            "shapes/path/M-A-t",
+            "shapes/path/M-A-trimmed",
+            "shapes/path/M-A",
+            "shapes/path/M-C-S",
+            "shapes/path/M-C",
+            "shapes/path/M-S-S",
+            "shapes/path/M-T-Q",
+            "shapes/path/M-T-S-rel",
+            "shapes/path/invalid-transform",
+        ],
+    ),
+    (
+        "a curve with a control point 0.0001 from its end: the stroker takes its exact \
+         tangent and sweeps the turn, as SVG 2's stroke shape does; resvg treats the points \
+         as coinciding",
+        &[
+            "painting/stroke/control-points-clamping-1",
+            "painting/stroke/line-as-curve-1",
+            "painting/stroke/line-as-curve-2",
+        ],
+    ),
+    (
+        "zero-length dashes at a corner: the stroker caps them across the incoming and the \
+         outgoing direction, leaving a quarter of a round dot out (an open stroker defect)",
+        &[
+            "painting/stroke-dasharray/0-n-with-round-caps",
+            "painting/stroke-dasharray/0-n-with-square-caps",
+        ],
+    ),
+    (
+        "the pixel centred on a radial gradient's focal point with fr = 0: the paint \
+         pipeline follows the canvas rule r(ω) > 0 and leaves it unpainted (an open defect)",
+        &["paint-servers/radialGradient/gradientTransform-via-href"],
+    ),
+    (
+        "non-separable blend modes over a translucent source: resvg departs from W3C \
+         Compositing's formulas (saturation of a half-transparent yellow over green keeps the \
+         green, as computed by hand)",
+        &[
+            "painting/mix-blend-mode/color",
+            "painting/mix-blend-mode/hue",
+            "painting/mix-blend-mode/saturation",
+        ],
+    ),
+    (
+        "undefined behaviour, as the document's title says, resolved otherwise by resvg",
+        &[
+            "filters/feColorMatrix/type=saturate-with-a-large-coefficient",
+            "filters/feColorMatrix/type=saturate-with-negative-coefficient",
+            "paint-servers/linearGradient/invalid-gradientTransform",
+            "paint-servers/pattern/invalid-patternTransform",
+            "paint-servers/radialGradient/fr=-1",
+            "paint-servers/radialGradient/fr=0.5",
+            "paint-servers/radialGradient/invalid-gradientTransform",
+            "paint-servers/radialGradient/negative-r",
+            "painting/stroke-width/negative",
+        ],
+    ),
+    (
+        "a gradient without stops is a valid paint server that paints nothing (SVG 2, \
+         gradient stops), so the paint's fallback does not apply; resvg applies it",
+        &[
+            "painting/fill/invalid-FuncIRI-with-a-currentColor-fallback",
+            "painting/fill/invalid-FuncIRI-with-a-fallback-color",
+        ],
+    ),
+    (
+        "rgba() with a percentage alpha, CSS Color 4 syntax, which resvg reads as invalid",
+        &["painting/fill/rgba-0-127-0-50percent"],
+    ),
+    (
+        "a filter reference to a missing element applies no filter (Filter Effects 1, the \
+         filter property); resvg does not draw the element",
+        &["filters/filter/invalid-FuncIRI"],
+    ),
+    (
+        "a mask reference to a missing element hides the element as a transparent mask \
+         layer (CSS Masking 1, mask-image); resvg draws it unmasked",
+        &["masking/mask/invalid-FuncIRI"],
+    ),
+    (
+        "masks referencing each other: the renderer drops the reference that closes the \
+         cycle, resvg drops another",
+        &[
+            "masking/mask/recursive-on-child",
+            "masking/mask/recursive-on-self",
+        ],
+    ),
+    (
+        "resvg does not clip feOffset's result to its subregion, which Filter Effects 1 \
+         requires and the renderer does",
+        &["filters/feFlood/partial-subregion"],
+    ),
+    (
+        "href on filter elements, which Filter Effects 1 does not define",
+        &[
+            "filters/filter/complex-order-and-xlink-href",
+            "filters/filter/everything-via-xlink-href",
+            "filters/filter/some-attributes-via-xlink-href",
+        ],
+    ),
+    (
+        "a filter region over 4 × the picture's area, which the design abandons",
+        &[
+            "filters/feComposite/operator=arithmetic-with-huge-region",
+            "filters/filter/huge-region",
+        ],
+    ),
+    (
+        "resvg rounds this primitive subregion's right edge a pixel further out",
+        &["filters/filter/with-region-and-subregion"],
+    ),
+    (
+        "the edges of a filter result drawn under a rotation: up to 133 steps on 380 edge \
+         pixels, the inside matching",
+        &["filters/feFlood/complex-transform"],
+    ),
+    (
+        "properties outside the design's list: transform in a style declaration, and \
+         background-color",
+        &[
+            "structure/style-attribute/transform",
+            "structure/svg/background-color-with-viewbox",
+            "structure/svg/background-color",
+        ],
+    ),
+    (
+        "the miter-clip join, outside the design's joins (design.md, Stroker), drawn as miter",
+        &["painting/stroke-linejoin/miter-clip"],
+    ),
+    (
+        "entities whose replacement text holds markup, which the XML reader rejects",
+        &[
+            "structure/svg/elements-via-ENTITY-reference-1",
+            "structure/svg/elements-via-ENTITY-reference-2",
+            "structure/svg/elements-via-ENTITY-reference-3",
+        ],
+    ),
+    (
+        "an element inside an unknown element, skipped with its subtree (design.md, SVG)",
+        &["structure/use/xlink-to-a-child-of-a-non-SVG-element"],
+    ),
+];
+
+/// Whether an `href` of `text` points outside the document or at an image
+/// format the design does not draw. O(n).
+fn external(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find("href=") {
+        rest = &rest[at + 5..];
+        let quote = rest.chars().next();
+        let value = match quote {
+            Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
+            _ => "",
+        };
+        let value = value.trim();
+        let allowed = value.starts_with('#')
+            || value.starts_with("data:image/png;base64,")
+            || value.starts_with("data:image/jpeg;base64,");
+        if !allowed {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a filter value of `text` holds a CSS filter function. O(n).
+fn filter_function(text: &str) -> bool {
+    [
+        "blur(",
+        "drop-shadow(",
+        "grayscale(",
+        "sepia(",
+        "saturate(",
+        "hue-rotate(",
+        "invert(",
+        "brightness(",
+        "contrast(",
+    ]
+    .iter()
+    .any(|f| text.contains(f))
+        || text.contains("opacity(")
+}
+
+/// The last component of a document's name.
+fn parts_stem(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// Every `.svg` file below `dir`, sorted. O(files).
+fn documents(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            documents(&path, out);
+        } else if path.extension().is_some_and(|e| e == "svg") {
+            out.push(path);
+        }
+    }
+}
+
+/// A reference PNG as straight RGBA8, with its size. O(p).
+fn reference(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let data = fs::read(path).ok()?;
+    let size = png::size(&data).ok()?;
+    let mut pixels = vec![0; size.bytes()];
+    png::decode(&data, Form::Straight, &mut pixels).ok()?;
+    Some((size.width, size.height, pixels))
+}
+
+/// Straight RGBA8 premultiplied in sRGB-encoded values, rounded. O(p).
+fn premultiply(pixels: &[u8]) -> Vec<u8> {
+    let mut out = pixels.to_vec();
+    for p in out.chunks_exact_mut(4) {
+        let a = u32::from(p[3]);
+        for c in &mut p[..3] {
+            *c = ((u32::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+    out
+}
+
+/// A picture in the atlas encoding as colour premultiplied in
+/// sRGB-encoded values, on 0 to 255, unrounded. O(p).
+fn premultiplied_srgb(pixels: &[u8]) -> Vec<[f64; 4]> {
+    pixels
+        .chunks_exact(4)
+        .map(|p| {
+            let a = f64::from(p[3]) / 255.0;
+            let c = |v: u8| {
+                let linear = color::srgb_decode(f64::from(v) / 255.0);
+                let straight = if a > 0.0 { (linear / a).min(1.0) } else { 0.0 };
+                color::srgb_encode(straight) * a * 255.0
+            };
+            [c(p[0]), c(p[1]), c(p[2]), f64::from(p[3])]
+        })
+        .collect()
+}
+
+/// How far `ours` lies from the colours the straight reference pixel
+/// `reference` may stand for. resvg stores premultiplied 8-bit colour P,
+/// rounded from its value, and writes the straight byte C = round(P ×
+/// 255 / A): P is any whole number C stands for, and the value P ± 0.5;
+/// the alpha is its byte ± 0.5. O(1).
+fn distance(ours: [f64; 4], reference: &[u8]) -> f64 {
+    let a = f64::from(reference[3]);
+    let mut d = ((ours[3] - a).abs() - 0.5).max(0.0);
+    for k in 0..3 {
+        let c = f64::from(reference[k]);
+        let least = ((c - 0.5).max(0.0) * a / 255.0).ceil();
+        let most = ((c + 0.5).min(255.0) * a / 255.0).floor().max(least);
+        d = d.max(least - 0.5 - ours[k]).max(ours[k] - most - 0.5);
+    }
+    d
+}
+
+/// How a document fared.
+enum Outcome {
+    /// Every pixel within one step.
+    Exact,
+    /// Every pixel within one step but on antialiased edges, which are
+    /// within [`EDGE`].
+    Edges,
+    /// As [`Outcome::Edges`], but some pixels off the edges two steps
+    /// away, where resvg chains operations on 8-bit values.
+    Near,
+    /// The pixels past the tolerance and the largest difference.
+    Failed(usize, u8),
+    Error(String),
+}
+
+/// The largest difference on an antialiased edge: a quarter of a pixel's
+/// coverage, twice the half-sample error of resvg's 4 × 4 supersampled
+/// coverage (tiny-skia's `scan/path_aa.rs`) against the path renderer's
+/// exact area.
+const EDGE: u8 = 64;
+
+/// The difference over which neighbouring reference pixels make an edge.
+const STEP: u8 = 8;
+
+/// Draws `svg` and compares it with `png`. O(the rendering + p).
+fn check(svg: &Path, png: &Path, diffs: Option<&Path>, name: &str) -> Outcome {
+    let Some((width, height, expected)) = reference(png) else {
+        return Outcome::Error("no reference image".into());
+    };
+    let bytes = fs::read(svg).unwrap_or_default();
+    let document = match SvgDocument::parse(&bytes, &Limits::DEFAULT) {
+        Ok(document) => document,
+        // A rejected document draws nothing, which its reference must show.
+        Err(error) => {
+            let blank = vec![[0.0; 4]; expected.len() / 4];
+            return match compare(&blank, &expected, width, height, diffs, name) {
+                Outcome::Exact => Outcome::Exact,
+                _ => Outcome::Error(format!("rejected: {error}")),
+            };
+        }
+    };
+    let [w, h] = document.size();
+    let transform = [
+        f64::from(width) / w,
+        0.0,
+        0.0,
+        f64::from(height) / h,
+        0.0,
+        0.0,
+    ];
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    match document.render(&transform, area) {
+        Ok(picture) => compare(
+            &premultiplied_srgb(&picture.pixels),
+            &expected,
+            width,
+            height,
+            diffs,
+            name,
+        ),
+        Err(error) => Outcome::Error(format!("abandoned: {error}")),
+    }
+}
+
+/// Whether the 3 × 3 neighbourhood of pixel (`x`, `y`) of premultiplied
+/// `pixels` spans more than [`STEP`] in a channel. O(1).
+fn on_edge(pixels: &[u8], width: usize, height: usize, x: usize, y: usize) -> bool {
+    let at = |x: usize, y: usize| &pixels[4 * (y * width + x)..4 * (y * width + x) + 4];
+    let centre = at(x, y);
+    for ny in y.saturating_sub(1)..(y + 2).min(height) {
+        for nx in x.saturating_sub(1)..(x + 2).min(width) {
+            let n = at(nx, ny);
+            if (0..4).any(|i| n[i].abs_diff(centre[i]) > STEP) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The comparison of `actual`, premultiplied and unrounded, with the
+/// straight reference `expected`. O(p).
+fn compare(
+    actual: &[[f64; 4]],
+    expected: &[u8],
+    width: u32,
+    height: u32,
+    diffs: Option<&Path>,
+    name: &str,
+) -> Outcome {
+    let (w, h) = (width as usize, height as usize);
+    let rounded: Vec<u8> = actual
+        .iter()
+        .flat_map(|p| p.map(|v| v.round().clamp(0.0, 255.0) as u8))
+        .collect();
+    let expected_premultiplied = premultiply(expected);
+    let mut over = 0;
+    let mut near = 0;
+    let mut failing = 0;
+    let mut largest = 0.0f64;
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let d = distance(actual[i], &expected[4 * i..4 * i + 4]);
+            if d <= 1.0 {
+                continue;
+            }
+            over += 1;
+            let edge =
+                on_edge(&expected_premultiplied, w, h, x, y) || on_edge(&rounded, w, h, x, y);
+            if edge && d <= f64::from(EDGE) {
+                continue;
+            }
+            if d <= 2.0 {
+                near += 1;
+                continue;
+            }
+            failing += 1;
+            largest = largest.max(d);
+        }
+    }
+    if over == 0 {
+        return Outcome::Exact;
+    }
+    if failing == 0 {
+        return if near == 0 {
+            Outcome::Edges
+        } else {
+            Outcome::Near
+        };
+    }
+    if let Some(dir) = diffs {
+        let write = |suffix: &str, pixels: &[u8]| {
+            let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+            for p in pixels.chunks_exact(4) {
+                // Over mid-grey, so transparency shows.
+                let a = u32::from(p[3]);
+                for c in &p[..3] {
+                    out.push(((u32::from(*c) * 255 + 128 * (255 - a)) / 255) as u8);
+                }
+            }
+            let _ = fs::write(
+                dir.join(format!("{}-{suffix}.ppm", name.replace('/', "_"))),
+                out,
+            );
+        };
+        write("expected", &expected_premultiplied);
+        write("actual", &rounded);
+    }
+    Outcome::Failed(failing, largest.ceil() as u8)
+}
+
+/// The colour glyph of `glyph` of the font at `path`, at `size` pixels
+/// per em, as a picture and its corner. O(the rendering).
+fn opentype_glyph(
+    path: &Path,
+    glyph: u16,
+    size: f32,
+) -> Result<(Vec<u8>, i32, i32, u32, u32), String> {
+    let data = fs::read(path).map_err(|e| e.to_string())?;
+    let face = Face::parse(Cow::Owned(data), 0).map_err(|e| e.to_string())?;
+    let instance = FaceInstance::new(Arc::new(face), &[]);
+    let style = Style {
+        size,
+        phase: [0.0, 0.0],
+        palette: 0,
+        foreground: [0.0, 0.0, 0.0, 1.0],
+    };
+    match render(&instance, glyph, &style, &mut Scratch::default()) {
+        Ok(Rendered::Picture(p)) => Ok((
+            p.picture.pixels,
+            p.x,
+            p.y,
+            p.picture.width,
+            p.picture.height,
+        )),
+        other => Err(format!("glyph {glyph}: {other:?}")),
+    }
+}
+
+/// SVG-in-OpenType glyphs of HarfBuzz's test fonts: a plain document, a
+/// gzip-compressed one, and two documents shared by glyph ranges. Prints
+/// the count and returns the failures. O(the renderings).
+fn opentype() -> Vec<String> {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/harfbuzz/test");
+    let mut failures = Vec::new();
+    if !fonts.is_dir() {
+        println!("svg: SVG-in-OpenType: not run: target/data/harfbuzz is absent");
+        return failures;
+    }
+    let mut passed = 0;
+    let mut check = |name: &str, result: Result<(), String>| match result {
+        Ok(()) => passed += 1,
+        Err(reason) => failures.push(format!("{name}: {reason}")),
+    };
+    // chromacheck-svg: the root, id glyph1, is a square of #320000 filling
+    // the em above the baseline; 16 px per em at upem 1024.
+    let path = fonts.join("api/fonts/chromacheck-svg.ttf");
+    check(
+        "chromacheck-svg glyph 1",
+        opentype_glyph(&path, 1, 16.0).and_then(|(pixels, x, y, w, h)| {
+            if (x, y, w, h) != (0, -16, 16, 16) {
+                return Err(format!("placed at {x}, {y}, {w} × {h}"));
+            }
+            match pixels.chunks_exact(4).find(|p| *p != [0x32, 0, 0, 255]) {
+                Some(p) => Err(format!("a pixel {p:?}")),
+                None => Ok(()),
+            }
+        }),
+    );
+    // TestSVGgzip: glyph 3, gzip-compressed, a face whose forehead pads the
+    // gradient's first stop, #FEE133; viewBox 0 128 128 128 at upem 2048,
+    // so 128 px per em is one pixel per viewBox unit.
+    let path = fonts.join("shape/data/text-rendering-tests/fonts/TestSVGgzip.otf");
+    check(
+        "TestSVGgzip glyph 3",
+        opentype_glyph(&path, 3, 128.0).and_then(|(pixels, x, y, w, _)| {
+            let (px, py) = (64 - x, 30 - 128 - y);
+            let at = 4 * (py as usize * w as usize + px as usize);
+            match &pixels[at..at + 4] {
+                [0xfe, 0xe1, 0x33, 255] => Ok(()),
+                other => Err(format!("the forehead is {other:?}")),
+            }
+        }),
+    );
+    // TestSVGmultiGlyphs: glyphs 3 to 7 share one document and 8 to 13
+    // another; each draws.
+    let path = fonts.join("shape/data/text-rendering-tests/fonts/TestSVGmultiGlyphs.otf");
+    for glyph in 3..=13 {
+        check(
+            &format!("TestSVGmultiGlyphs glyph {glyph}"),
+            opentype_glyph(&path, glyph, 64.0).and_then(|(pixels, ..)| {
+                if pixels.chunks_exact(4).any(|p| p[3] != 0) {
+                    Ok(())
+                } else {
+                    Err("nothing drawn".into())
+                }
+            }),
+        );
+    }
+    println!(
+        "svg: SVG-in-OpenType: {passed} passed, {} failed",
+        failures.len()
+    );
+    failures
+}
+
+fn main() -> ExitCode {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/resvg/crates/resvg/tests/tests");
+    if !root.is_dir() {
+        println!("svg: not run: target/data/resvg is absent (tools/fetch-data.sh resvg)");
+        return ExitCode::SUCCESS;
+    }
+    let diffs = std::env::var_os("SVG_DIFFS").map(PathBuf::from);
+    if let Some(dir) = &diffs {
+        let _ = fs::create_dir_all(dir);
+    }
+    let mut files = Vec::new();
+    documents(&root, &mut files);
+    // Category: exact, within the edge tolerance, within two steps,
+    // failed, known, not run.
+    let mut categories: BTreeMap<String, [usize; 6]> = BTreeMap::new();
+    let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut failures = Vec::new();
+    let mut known_passing = Vec::new();
+    let mut known_reasons: BTreeMap<&str, usize> = BTreeMap::new();
+    let jobs: Vec<(String, String, PathBuf)> = files
+        .iter()
+        .map(|path| {
+            let relative = path.strip_prefix(&root).unwrap().with_extension("");
+            let name = relative.to_string_lossy().into_owned();
+            let parts: Vec<&str> = name.split('/').collect();
+            let category = parts[..parts.len().saturating_sub(1)].join("/");
+            (name, category, path.clone())
+        })
+        .collect();
+    let mut runnable = Vec::new();
+    for (name, category, path) in &jobs {
+        let entry = categories.entry(category.clone()).or_default();
+        let prefixed = format!("{name}/");
+        if let Some((_, reason)) = EXCLUDED
+            .iter()
+            .find(|(prefix, _)| prefixed.starts_with(prefix))
+        {
+            entry[5] += 1;
+            *reasons.entry(reason).or_default() += 1;
+            continue;
+        }
+        if UNLISTED.contains(&name.as_str()) {
+            entry[5] += 1;
+            *reasons
+                .entry("not in resvg's own test list, its reference left over")
+                .or_default() += 1;
+            continue;
+        }
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let stem = parts_stem(name);
+        let unit = UNITS.iter().any(|u| stem == format!("{u}-values"));
+        let feature = unit
+            .then_some("units outside the design's list")
+            .or_else(|| {
+                FEATURES
+                    .iter()
+                    .find(|(needle, _)| text.contains(needle))
+                    .map(|(_, reason)| *reason)
+            })
+            .or_else(|| {
+                external(&text).then_some("references outside the document or other image formats")
+            })
+            .or_else(|| filter_function(&text).then_some("CSS filter functions"));
+        if let Some(reason) = feature {
+            entry[5] += 1;
+            *reasons.entry(reason).or_default() += 1;
+            continue;
+        }
+        runnable.push((name.clone(), category.clone(), path.clone()));
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(8);
+    let chunk = runnable.len().div_ceil(threads.max(1)).max(1);
+    let outcomes: Vec<(String, String, Outcome)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = runnable
+            .chunks(chunk)
+            .map(|jobs| {
+                let diffs = diffs.clone();
+                scope.spawn(move || {
+                    jobs.iter()
+                        .map(|(name, category, path)| {
+                            let outcome =
+                                check(path, &path.with_extension("png"), diffs.as_deref(), name);
+                            (name.clone(), category.clone(), outcome)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    for (name, category, outcome) in outcomes {
+        let entry = categories.entry(category).or_default();
+        let known = KNOWN
+            .iter()
+            .find(|(_, names)| names.contains(&name.as_str()))
+            .map(|(reason, _)| *reason);
+        match (outcome, known) {
+            (Outcome::Exact, None) => entry[0] += 1,
+            (Outcome::Edges, None) => entry[1] += 1,
+            (Outcome::Near, None) => entry[2] += 1,
+            (Outcome::Exact | Outcome::Edges | Outcome::Near, Some(_)) => {
+                entry[2] += 1;
+                known_passing.push(name);
+            }
+            (_, Some(reason)) => {
+                entry[4] += 1;
+                *known_reasons.entry(reason).or_default() += 1;
+            }
+            (Outcome::Failed(count, largest), None) => {
+                entry[3] += 1;
+                failures.push(format!(
+                    "{name}: {count} pixels past the tolerance, at most {largest}"
+                ));
+            }
+            (Outcome::Error(reason), None) => {
+                entry[3] += 1;
+                failures.push(format!("{name}: {reason}"));
+            }
+        }
+    }
+    let mut totals = [0; 6];
+    for (category, counts) in &categories {
+        println!(
+            "svg: {category}: {} exact, {} within the edge tolerance, {} within two steps, \
+             {} failed, {} known, {} not run",
+            counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]
+        );
+        for i in 0..6 {
+            totals[i] += counts[i];
+        }
+    }
+    for (reason, count) in &reasons {
+        println!("svg: not run: {count} × {reason}");
+    }
+    for (reason, count) in &known_reasons {
+        println!("svg: known: {count} × {reason}");
+    }
+    for name in &known_passing {
+        println!("svg: listed as known but passes: {name}");
+    }
+    for failure in &failures {
+        println!("svg: failed: {failure}");
+    }
+    println!(
+        "svg: {} exact, {} within the edge tolerance, {} within two steps, {} failed, \
+         {} known, {} not run",
+        totals[0], totals[1], totals[2], totals[3], totals[4], totals[5]
+    );
+    let opentype_failures = opentype();
+    for failure in &opentype_failures {
+        println!("svg: failed: {failure}");
+    }
+    if failures.is_empty() && opentype_failures.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
