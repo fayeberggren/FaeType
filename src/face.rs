@@ -504,6 +504,15 @@ impl Scratch {
 /// The largest side of a glyph's raster: 2²⁰ px.
 const MAX_RASTER: i32 = 1 << 20;
 
+/// The most points one glyph's flattening may sample, kept or dropped:
+/// 2²¹, 16 MiB of 24.8 points, sized from the raster limit. A curve's
+/// samples grow with the square root of its size, and the heaviest glyph
+/// of the test data's real fonts, a flag of color-fonts' noto_flags CFF
+/// build (glyph 1042), samples 45,518 points at 4096 px per em and
+/// 547,086 at 2²⁰, where its raster spans 648,561 px, within
+/// [`MAX_RASTER`], beyond which a glyph draws nothing anyway.
+pub const MAX_FLATTENED: usize = 1 << 21;
+
 /// A glyph's coverage raster at a size and phase: the whole pixels it
 /// takes from the pen's whole pixel, and whether its entry supersamples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -995,8 +1004,10 @@ impl FaceInstance {
     }
 
     /// Flattens `glyph` under `transform`, from font units to device
-    /// pixels, into `polygons` ([flattening](super::flatten)). O(p + s)
-    /// for p outline points and s flattened segments.
+    /// pixels, into `polygons` ([flattening](super::flatten)), failing
+    /// with `polygons` as it was when the flattening would sample more
+    /// than [`MAX_FLATTENED`] points. O(p + min(s, [`MAX_FLATTENED`])) for
+    /// p outline points and s points sampled.
     pub fn polygons(
         &self,
         glyph: u16,
@@ -1009,7 +1020,8 @@ impl FaceInstance {
 
     /// [`FaceInstance::polygons`] grid-fitted under `mode` at `size` device
     /// pixels per em before `transform`, which is then that size's. O(p +
-    /// s), plus the fitting's O(p log p) under [`Mode::Light`].
+    /// min(s, [`MAX_FLATTENED`])), plus the fitting's O(p log p) under
+    /// [`Mode::Light`].
     fn fitted_polygons(
         &self,
         glyph: u16,
@@ -1021,9 +1033,12 @@ impl FaceInstance {
     ) -> Result<Info> {
         let mut commands = std::mem::take(&mut scratch.commands);
         commands.clear();
-        let info = self.draw(glyph, size, mode, transform, scratch, &mut commands);
-        if info.is_ok() {
-            flatten::flatten(&commands, polygons);
+        let mut info = self.draw(glyph, size, mode, transform, scratch, &mut commands);
+        let (points, ends) = (polygons.points.len(), polygons.ends.len());
+        if info.is_ok() && flatten::flatten_within(&commands, polygons, MAX_FLATTENED).is_none() {
+            polygons.points.truncate(points);
+            polygons.ends.truncate(ends);
+            info = Err(Error::Limit("flattened points"));
         }
         scratch.commands = commands;
         info
@@ -1054,10 +1069,11 @@ impl FaceInstance {
     /// phase offset, so a vertical phase other than 0, as text at a
     /// fractional vertical position takes, moves the fitted edges off the
     /// grid by it; `None` when it covers no pixel or its raster passes
-    /// 2²⁰ px a side. A glyph whose outline fails draws the face's
-    /// `.notdef`, the failure logged once per face, and nothing when
-    /// `.notdef` fails too. O(p log p + s log s) for p outline points and s
-    /// flattened segments, the fitting's and the overlap test's cost.
+    /// 2²⁰ px a side. A glyph whose outline fails, or whose flattening
+    /// passes [`MAX_FLATTENED`] points, draws the face's `.notdef`, the
+    /// failure logged once per face, and nothing when `.notdef` fails too.
+    /// O(p log p + s log s) for p outline points and s flattened segments,
+    /// the fitting's and the overlap test's cost.
     pub fn raster(
         &self,
         glyph: u16,
@@ -1151,7 +1167,18 @@ mod tests {
     /// two overlapping squares, and one of two squares apart, mapped from
     /// 'A', 'B', and 'C'.
     fn font() -> Vec<u8> {
-        let square = simple_glyph(
+        let xy = 0x0002;
+        font_of(&[
+            vec![],
+            square(),
+            composite(&[(1, xy, [0, 0], vec![]), (1, xy, [500, 500], vec![])]),
+            composite(&[(1, xy, [0, 0], vec![]), (1, xy, [2000, 0], vec![])]),
+        ])
+    }
+
+    /// A square from (0, 0) to (1000, 1000).
+    fn square() -> Vec<u8> {
+        simple_glyph(
             &[vec![
                 (0, 0, true),
                 (0, 1000, true),
@@ -1159,15 +1186,14 @@ mod tests {
                 (1000, 0, true),
             ]],
             false,
-        );
-        let xy = 0x0002;
-        let glyphs = [
-            vec![],
-            square,
-            composite(&[(1, xy, [0, 0], vec![]), (1, xy, [500, 500], vec![])]),
-            composite(&[(1, xy, [0, 0], vec![]), (1, xy, [2000, 0], vec![])]),
-        ];
-        let (glyf, loca, hmtx) = tables(&glyphs);
+        )
+    }
+
+    /// A face of upem 1000 holding `glyphs`, glyphs 1 to 3 mapped from
+    /// 'A', 'B', and 'C'.
+    fn font_of(glyphs: &[Vec<u8>]) -> Vec<u8> {
+        let count = glyphs.len() as u16;
+        let (glyf, loca, hmtx) = tables(glyphs);
         let mut head = Bytes::default();
         head.u32(0x0001_0000)
             .u32(0)
@@ -1191,9 +1217,9 @@ mod tests {
             .i16(-200)
             .i16(90)
             .bytes(&[0; 24])
-            .u16(4);
+            .u16(count);
         let mut maxp = Bytes::default();
-        maxp.u32(0x0000_5000).u16(4);
+        maxp.u32(0x0000_5000).u16(count);
         let mut cmap = Bytes::default();
         cmap.u16(0).u16(1).u16(3).u16(1).u32(12);
         cmap.u16(6)
@@ -1348,6 +1374,46 @@ mod tests {
             face.outline_within(2, IDENTITY, &mut scratch, &mut out, 23)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_flattening_past_its_point_limit_draws_notdef() {
+        // Glyph 1: 2,000 arches, each a quadratic curve 1000 units wide,
+        // which at 2¹⁸ px per em flattens into some 1,260 points; .notdef
+        // a square.
+        let arches = vec![vec![(0, 0, true), (500, 1000, false), (1000, 0, true)]; 2000];
+        let face = instance(font_of(&[square(), simple_glyph(&arches, false)]));
+        let mut scratch = Scratch::default();
+        let mut polygons = Polygons::default();
+        let at = |size: f32| [size / 1000.0, 0.0, 0.0, -size / 1000.0, 0.0, 0.0];
+        assert!(
+            face.polygons(1, at(20.0), &mut scratch, &mut polygons)
+                .is_ok()
+        );
+        let kept = polygons.clone();
+        assert!(!kept.points.is_empty());
+        assert_eq!(
+            face.polygons(1, at(262_144.0), &mut scratch, &mut polygons),
+            Err(Error::Limit("flattened points"))
+        );
+        // The failed flattening leaves what was there, and stopped within
+        // the limit's memory.
+        assert_eq!(polygons, kept);
+        assert!(polygons.points.capacity() <= 2 * MAX_FLATTENED);
+        // The raster falls back to .notdef, the square.
+        let mut lines = Vec::new();
+        let drawn = face
+            .raster(
+                1,
+                262_144.0,
+                [0.0, 0.0],
+                Mode::None,
+                &mut scratch,
+                &mut lines,
+            )
+            .unwrap();
+        assert_eq!(drawn.raster.width, 262_144);
+        assert_eq!(drawn.raster.height, 262_144);
     }
 
     #[test]

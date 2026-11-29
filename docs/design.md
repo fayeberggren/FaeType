@@ -727,7 +727,7 @@ change that regenerates the tables and runs every conformance file.
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or unfitted |
 | Shaping limit reached | Remaining glyphs keep their nominal mapping |
 | Glyph missing everywhere | `.notdef` of the primary face |
-| Outline over a limit (composite depth, visits, points, decoder work, or charstring operations) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit |
+| Outline over a limit (composite depth, visits, points, decoder work, or charstring operations), or a flattening past 2²¹ points (`MAX_FLATTENED`: the heaviest glyph of the test data's real fonts samples 45,518 at 4096 px per em and 547,086 at 2²⁰ px, where its raster spans 648,561 px, within the 2²⁰ px raster side past which a glyph draws nothing) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit; `FaceInstance::polygons` returns the error and leaves its polygons as they were |
 | COLR or SVG over limits | Monochrome outline |
 | Stroke past its limits (2¹⁸ vertices, 2²⁰ points, 2²⁰ dash steps) | Empty outline |
 | Atlas full of glyphs used this frame | Remaining coverage glyphs drawn through sparse strips, and remaining colour glyphs from a per-frame image |

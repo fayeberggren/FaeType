@@ -28,8 +28,10 @@
 //! color-fonts, and Noto Color Emoji font files and of `tests/fonts/`, at
 //! the default location, each axis's extremes,
 //! and each named instance, must load within [`MAX_WORK`] /
-//! [`WORK_MARGIN`] of decoder work, so the limit keeps that margin over
-//! real fonts. It prints its own count and the heaviest glyph.
+//! [`WORK_MARGIN`] of decoder work, and at the default location flatten
+//! at [`FLATTEN_SIZE`] px per em within [`MAX_FLATTENED`] /
+//! [`FLATTEN_MARGIN`] points, so each limit keeps that margin over real
+//! fonts. It prints its own count and the heaviest glyphs.
 //!
 //! A suite whose data is absent prints "not run".
 
@@ -42,7 +44,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use faetype::face::{Face, FaceInstance, Scratch};
+use faetype::face::{Face, FaceInstance, MAX_FLATTENED, Scratch};
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
 use faetype::overlap;
@@ -628,6 +630,12 @@ const LIMIT_SETS: [&str; 4] = [
 /// glyph 1042 of color-fonts' noto_flags CFF build, spends 48,871.
 const WORK_MARGIN: u64 = 64;
 
+/// The size at which every glyph flattens, in pixels per em, and the
+/// margin it keeps there under [`MAX_FLATTENED`]: the heaviest, glyph
+/// 1042 of color-fonts' noto_flags CFF build, samples 45,518 points.
+const FLATTEN_SIZE: f32 = 4096.0;
+const FLATTEN_MARGIN: usize = 32;
+
 /// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
 /// the TTFs' copies. O(f log f) for f files.
 fn font_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -647,11 +655,36 @@ fn font_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The heaviest glyph seen, and where.
+/// The greatest value seen, and where.
 #[derive(Default)]
-struct Heaviest {
-    work: u64,
+struct Peak {
+    value: u64,
     what: String,
+}
+
+impl Peak {
+    fn take(&mut self, value: u64, what: impl FnOnce() -> String) {
+        if value > self.value {
+            *self = Peak {
+                value,
+                what: what(),
+            };
+        }
+    }
+
+    fn merge(&mut self, other: Peak) {
+        if other.value > self.value {
+            *self = other;
+        }
+    }
+}
+
+/// The heaviest glyphs seen: the most decoder work, and the most points
+/// sampled flattening at [`FLATTEN_SIZE`].
+#[derive(Default)]
+struct Peaks {
+    work: Peak,
+    points: Peak,
 }
 
 /// The default location, each axis's extremes, and each named instance
@@ -670,19 +703,21 @@ fn locations(face: &Face) -> Vec<Vec<(Tag, f32)>> {
 }
 
 /// Every glyph of `path`'s faces, named `name`, at each location against
-/// the limits. O(f × l × g × w) for f faces, l locations, g glyphs, and w
-/// work units each.
-fn check_limits(path: &Path, name: &str, report: &mut Report, heaviest: &mut Heaviest) {
+/// the limits, and at the default location flattened at
+/// [`FLATTEN_SIZE`]. O(f × l × g × (w + n)) for f faces, l locations, g
+/// glyphs, w work units, and n points sampled each.
+fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks) {
     let data = fs::read(path).unwrap();
     let faces = faetype::container::faces(&data).unwrap_or(1);
     let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data);
     let mut scratch = Scratch::default();
-    let mut commands = Vec::new();
+    let (mut commands, mut polygons) = (Vec::new(), Polygons::default());
     for index in 0..faces {
         let Ok(face) = Face::parse_shared(bytes.clone(), index) else {
             continue;
         };
         let face = Arc::new(face);
+        let scale = FLATTEN_SIZE / f32::from(face.units_per_em());
         for location in locations(&face) {
             let instance = FaceInstance::new(face.clone(), &location);
             for glyph in 0..face.glyph_count {
@@ -690,9 +725,7 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, heaviest: &mut Hea
                 let loaded = instance.outline(glyph, IDENTITY, &mut scratch, &mut commands);
                 let work = scratch.work();
                 let what = || format!("{name} face {index} at {location:?} glyph {glyph}");
-                if work > heaviest.work {
-                    *heaviest = Heaviest { work, what: what() };
-                }
+                peaks.work.take(work, what);
                 report.check(match loaded {
                     Err(faetype::tables::Error::Limit(limit)) => {
                         Err(format!("{}: over the {limit} limit", what()))
@@ -703,6 +736,30 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, heaviest: &mut Hea
                     )),
                     _ => Ok(()),
                 });
+                if loaded.is_err() || !location.is_empty() {
+                    continue;
+                }
+                commands.clear();
+                let transform = [scale, 0.0, 0.0, -scale, 0.0, 0.0];
+                if instance
+                    .outline(glyph, transform, &mut scratch, &mut commands)
+                    .is_err()
+                {
+                    continue;
+                }
+                polygons.clear();
+                let room = MAX_FLATTENED / FLATTEN_MARGIN;
+                let sampled = flatten::flatten_within(&commands, &mut polygons, room);
+                peaks
+                    .points
+                    .take(sampled.map_or(u64::MAX, |n| n as u64), what);
+                report.check(match sampled {
+                    Some(_) => Ok(()),
+                    None => Err(format!(
+                        "{}: more than {room} points at {FLATTEN_SIZE} px per em",
+                        what()
+                    )),
+                });
             }
         }
     }
@@ -710,7 +767,7 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, heaviest: &mut Hea
 
 /// The limits suite, its files shared among the CPUs. O(as for
 /// [`check_limits`] over every file).
-fn limits(data: &Path, root: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
+fn limits(data: &Path, root: &Path, report: &mut Report) -> (Vec<String>, Peaks) {
     let mut files = Vec::new();
     let mut not_run = Vec::new();
     for set in LIMIT_SETS {
@@ -726,28 +783,27 @@ fn limits(data: &Path, root: &Path, report: &mut Report) -> (Vec<String>, Heavie
         relative.unwrap_or(path).display().to_string()
     };
     let next = AtomicUsize::new(0);
-    let merged = Mutex::new((Report::default(), Heaviest::default()));
+    let merged = Mutex::new((Report::default(), Peaks::default()));
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                let (mut own, mut heaviest) = (Report::default(), Heaviest::default());
+                let (mut own, mut peaks) = (Report::default(), Peaks::default());
                 while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    check_limits(path, &name(path), &mut own, &mut heaviest);
+                    check_limits(path, &name(path), &mut own, &mut peaks);
                 }
                 let mut merged = merged.lock().unwrap();
                 merged.0.passed += own.passed;
                 merged.0.failed.extend(own.failed);
-                if heaviest.work > merged.1.work {
-                    merged.1 = heaviest;
-                }
+                merged.1.work.merge(peaks.work);
+                merged.1.points.merge(peaks.points);
             });
         }
     });
-    let (own, heaviest) = merged.into_inner().unwrap();
+    let (own, peaks) = merged.into_inner().unwrap();
     report.passed += own.passed;
     report.failed.extend(own.failed);
-    (not_run, heaviest)
+    (not_run, peaks)
 }
 
 /// O(the suites').
@@ -758,7 +814,7 @@ fn main() -> ExitCode {
     let mut not_run = references(&data, root, &mut report);
     not_run.extend(containers(&data, &mut report));
     let mut bounded = Report::default();
-    let (limits_not_run, heaviest) = limits(&data, root, &mut bounded);
+    let (limits_not_run, peaks) = limits(&data, root, &mut bounded);
     for reason in not_run.iter().chain(&limits_not_run) {
         println!("outlines: not run: {reason}");
     }
@@ -773,12 +829,15 @@ fn main() -> ExitCode {
         report.flagged
     );
     println!(
-        "outlines: limits: {} passed, {} failed, {} not run; the heaviest load spends {} ({})",
+        "outlines: limits: {} passed, {} failed, {} not run",
         bounded.passed,
         bounded.failed.len(),
         limits_not_run.len(),
-        heaviest.work,
-        heaviest.what
+    );
+    println!(
+        "outlines: limits: the heaviest load spends {} ({}); the heaviest flattening samples {} \
+         points ({})",
+        peaks.work.value, peaks.work.what, peaks.points.value, peaks.points.what
     );
     if report.failed.is_empty() && bounded.failed.is_empty() {
         ExitCode::SUCCESS
