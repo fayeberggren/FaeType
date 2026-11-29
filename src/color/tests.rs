@@ -616,6 +616,12 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
     for glyph in [1, 3, 5, 7, 8] {
         assert!(draw(&instance, glyph).is_ok(), "glyph {glyph}");
     }
+    // The roots' loads are all glyph 1 spends; glyph 9 has no COLR
+    // presentation.
+    let work = |glyph| colr::decode_work(&instance, glyph, &STYLE, &mut Scratch::default());
+    assert_eq!(work(1), Ok(Some(u64::from(roots) * root)));
+    assert_eq!(work(2), Err(Error::Graph("decoding work")));
+    assert_eq!(work(9), Ok(None));
     for glyph in [2, 4, 6] {
         assert_eq!(
             draw(&instance, glyph),

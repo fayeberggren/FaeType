@@ -192,13 +192,68 @@ pub fn render(
     style: &Style,
     scratch: &mut Scratch,
 ) -> Result<Rendered, Error> {
+    let Some(compiled) = compile(instance, glyph, style, scratch)? else {
+        return Ok(Rendered::Absent);
+    };
+    let Extent::Rect([x0, y0, x1, y1]) = compiled.extent else {
+        return Ok(Rendered::Nothing);
+    };
+    let (left, top, right, bottom) = (x0.floor(), y0.floor(), x1.ceil(), y1.ceil());
+    let side = f64::from(MAX_SIDE);
+    if !(right - left <= side && bottom - top <= side) {
+        return Err(Error::Paint(paint::Error::Size));
+    }
+    let area = Raster {
+        x: left as i32,
+        y: top as i32,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    };
+    let picture = paint::execute(&compiled.ops, area, Space::Linear)?;
+    Ok(Rendered::Picture(ColorPicture {
+        picture,
+        x: area.x,
+        y: area.y,
+    }))
+}
+
+/// The decoding work compiling the `COLR` presentation of `glyph` in
+/// `style` spends, as [`render`] compiles it, without drawing it: `None`
+/// when the face has none, and the limit's [`Error`] when the compilation
+/// passes one. O(as for [`render`], without the o × p of drawing).
+pub fn decode_work(
+    instance: &FaceInstance,
+    glyph: u16,
+    style: &Style,
+    scratch: &mut Scratch,
+) -> Result<Option<u64>, Error> {
+    Ok(compile(instance, glyph, style, scratch)?.map(|compiled| compiled.work))
+}
+
+/// A glyph's compiled paint graph: its ops, what they may paint, and the
+/// decoding work spent.
+struct Compiled {
+    ops: Vec<Op>,
+    extent: Extent,
+    work: u64,
+}
+
+/// The paint graph of `glyph` compiled in `style`, `None` when the face
+/// has no `COLR` presentation of it. O(as for [`render`], without the o ×
+/// p of drawing).
+fn compile(
+    instance: &FaceInstance,
+    glyph: u16,
+    style: &Style,
+    scratch: &mut Scratch,
+) -> Result<Option<Compiled>, Error> {
     let face = instance.face();
     let font = face.font();
     let (Some(colr), Some(cpal)) = (font.table(COLR), font.table(CPAL)) else {
-        return Ok(Rendered::Absent);
+        return Ok(None);
     };
     let (Ok(colr), Ok(cpal)) = (Colr::new(colr), Cpal::new(cpal)) else {
-        return Ok(Rendered::Absent);
+        return Ok(None);
     };
     let scalars = match colr.store() {
         Some(store) if instance.coords().iter().any(|&c| c != 0) => {
@@ -244,30 +299,15 @@ pub fn render(
     } else if let Some((first, count)) = colr.layers(glyph) {
         match compiler.layers_v0(first, count, transform)? {
             Some(extent) => extent,
-            None => return Ok(Rendered::Absent),
+            None => return Ok(None),
         }
     } else {
-        return Ok(Rendered::Absent);
+        return Ok(None);
     };
-    let Extent::Rect([x0, y0, x1, y1]) = extent else {
-        return Ok(Rendered::Nothing);
-    };
-    let (left, top, right, bottom) = (x0.floor(), y0.floor(), x1.ceil(), y1.ceil());
-    let side = f64::from(MAX_SIDE);
-    if !(right - left <= side && bottom - top <= side) {
-        return Err(Error::Paint(paint::Error::Size));
-    }
-    let area = Raster {
-        x: left as i32,
-        y: top as i32,
-        width: (right - left) as u32,
-        height: (bottom - top) as u32,
-    };
-    let picture = paint::execute(&compiler.ops, area, Space::Linear)?;
-    Ok(Rendered::Picture(ColorPicture {
-        picture,
-        x: area.x,
-        y: area.y,
+    Ok(Some(Compiled {
+        ops: compiler.ops,
+        extent,
+        work: compiler.work,
     }))
 }
 
