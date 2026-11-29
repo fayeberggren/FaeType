@@ -32,6 +32,7 @@ pub mod tag;
 mod tests;
 pub mod thai;
 pub mod unicode;
+pub mod universal;
 pub mod vowel;
 
 use std::ops::Range;
