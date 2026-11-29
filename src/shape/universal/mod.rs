@@ -505,6 +505,95 @@ mod tests {
         assert!(joins(Script::Nko) && !joins(Script::Balinese));
     }
 
+    /// `codepoints` with their properties and classes.
+    fn classified(codepoints: &[u32]) -> Buffer {
+        let mut buffer = text(codepoints);
+        for info in &mut buffer.info {
+            info.shaper = category::category(char::from_u32(info.codepoint).unwrap()) as u8;
+        }
+        buffer
+    }
+
+    const PLAN: UniversalPlan = UniversalPlan {
+        rphf: 1 << 8,
+        pref: 1 << 9,
+    };
+
+    fn codepoints(buffer: &Buffer) -> Vec<u32> {
+        buffer.info.iter().map(|info| info.codepoint).collect()
+    }
+
+    #[test]
+    fn clusters_take_dotted_circles_and_feature_masks() {
+        let t = Tables {
+            which: 0,
+            data: &[],
+            lookups: &[],
+            gdef: Default::default(),
+            store: None,
+            scalars: &[],
+            ppem: 0,
+            upem: 1000,
+        };
+        // Balinese KA + suku, a lone ulu, KA + ZWJ, and ZWJ + ulu: each
+        // broken cluster takes a circle at its start.
+        let mut buffer = classified(&[0x1B13, 0x1B38, 0x1B36, 0x1B13, 0x200D, 0x200D, 0x1B36]);
+        setup_syllables(&PLAN, &t, Some(99), &mut buffer);
+        assert_eq!(
+            codepoints(&buffer),
+            [
+                0x1B13, 0x1B38, 0x25CC, 0x1B36, 0x1B13, 0x200D, 0x25CC, 0x200D, 0x1B36
+            ]
+        );
+        assert_eq!(buffer.info[2].glyph, 99);
+        assert_eq!(category(&buffer.info[2]), B);
+        // `rphf` on the first three glyphs of each cluster, `pref` on all.
+        let mut buffer = classified(&[0x1B13, 0x1B44, 0x1B13, 0x1B38]);
+        setup_syllables(&PLAN, &t, Some(99), &mut buffer);
+        let both = PLAN.rphf | PLAN.pref;
+        let masks: Vec<u32> = buffer.info.iter().map(|info| info.mask & both).collect();
+        assert_eq!(masks, [both, both, both, PLAN.pref]);
+        // A repha alone takes the circle as its base, after it; without a
+        // circle in the face, none.
+        let mut buffer = classified(&[0x0D4E]);
+        setup_syllables(&PLAN, &t, Some(99), &mut buffer);
+        assert_eq!(codepoints(&buffer), [0x0D4E, 0x25CC]);
+        let mut buffer = classified(&[0x1B36]);
+        setup_syllables(&PLAN, &t, None, &mut buffer);
+        assert_eq!(codepoints(&buffer), [0x1B36]);
+        // A run that starts with a lone mark starts broken.
+        assert!(starts_broken_syllable(&[0x1B36, 0x1B13]));
+        assert!(!starts_broken_syllable(&[0x1B13, 0x1B36]));
+    }
+
+    #[test]
+    fn substitution_flags_are_cleared_and_restored_around_rphf_and_pref() {
+        let mut buffer = cluster(&[R, B, MBlw]);
+        for info in &mut buffer.info {
+            info.syllable = 0x11;
+            info.mask = PLAN.rphf | PLAN.pref;
+        }
+        // `ccmp` substituted the base.
+        buffer.info[1].glyph_props |= gprops::SUBSTITUTED;
+        clear_substituted(&mut buffer);
+        assert!(!buffer.info[1].substituted());
+        // `rphf` formed the reph.
+        buffer.info[0].glyph_props |= gprops::SUBSTITUTED;
+        record_rphf(&PLAN, &mut buffer);
+        assert_eq!(buffer.info[0].shaper_position & REPH, REPH);
+        assert!(!buffer.info[0].substituted());
+        // `pref` formed the medial.
+        buffer.info[2].glyph_props |= gprops::SUBSTITUTED;
+        record_pref(&PLAN, &mut buffer);
+        let flags: Vec<u8> = buffer
+            .info
+            .iter()
+            .map(|info| info.shaper_position & (REPH | PREF))
+            .collect();
+        assert_eq!(flags, [REPH, 0, PREF]);
+        assert!(buffer.info.iter().all(GlyphInfo::substituted));
+    }
+
     #[test]
     fn split_vowels_stay_split() {
         let buffer = text(&[0x0DD9, 0x1B05]);
