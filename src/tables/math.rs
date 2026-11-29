@@ -1229,7 +1229,7 @@ mod tests {
     /// (and glyph 9 covered past the count); top accents 250 and 260 for
     /// glyphs 3 and 4; glyph 6 an extended shape; glyph 2's top right kern
     /// list at heights 100, 200, and 300 and its bottom left of no
-    /// heights. O(1).
+    /// heights (and glyph 8 covered past the kern records). O(1).
     fn glyph_info() -> Vec<u8> {
         let mut header = Bytes::default();
         header.u16(0).u16(2);
@@ -1254,7 +1254,7 @@ mod tests {
         kerns.u16(0).u16(1).u16(0).u16(0).u16(0).u16(0);
         let kerns = parent(
             kerns.0,
-            vec![(0, coverage1(&[2])), (4, top_right), (10, bottom_left.0)],
+            vec![(0, coverage1(&[2, 8])), (4, top_right), (10, bottom_left.0)],
         );
         parent(
             vec![0; 8],
@@ -1302,6 +1302,8 @@ mod tests {
         assert!(info.kern(2, Corner::TopLeft).is_none());
         assert_eq!(info.kern_at(2, Corner::TopLeft, 0.0), 0.0);
         assert_eq!(info.kern_at(3, Corner::TopRight, 0.0), 0.0);
+        // Glyph 8 is covered past the records.
+        assert!(info.kern(8, Corner::TopRight).is_none());
         // Heights scale with the size too.
         assert_eq!(half.kern_at(2, Corner::TopRight, 50.0), 10.0);
         assert_eq!(half.kern_at(2, Corner::TopRight, 49.0), 5.0);
@@ -1445,6 +1447,24 @@ mod tests {
         let empty = empty.math(1000.0).unwrap().variants();
         assert_eq!(empty.min_connector_overlap(), 0.0);
         assert!(empty.construction(1, Axis::Vertical).is_none());
+        // A coverage that covers glyph 3 past the one construction.
+        let mut header = Bytes::default();
+        header.u16(10).u16(0).u16(0).u16(1).u16(0).u16(0);
+        let past = instance(math(
+            None,
+            None,
+            Some(parent(
+                header.0,
+                vec![
+                    (2, coverage1(&[1, 3])),
+                    (10, construction(&[(1, 100)], None)),
+                ],
+            )),
+        ));
+        let past = past.math(1000.0).unwrap().variants();
+        assert!(past.construction(1, Axis::Vertical).is_some());
+        assert!(past.construction(3, Axis::Vertical).is_none());
+        assert!(past.construction(1, Axis::Horizontal).is_none());
     }
 
     #[test]
