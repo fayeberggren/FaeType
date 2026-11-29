@@ -52,7 +52,8 @@ fn number(node: &Node, attr: Attr, default: f64) -> f64 {
 
 impl Compiler<'_> {
     /// The filters `ids` name, for an element of object bounding box
-    /// `bbox`. O(p + i) for p primitives and i inputs.
+    /// `bbox`. O(d + p × i) per filter for its d ancestors, p primitives,
+    /// and i inputs, each input name found among the earlier results.
     pub fn filters(
         &mut self,
         ids: &[String],
@@ -78,7 +79,7 @@ impl Compiler<'_> {
 
     /// The filter `node`; `None` when it hides the element: no
     /// primitives, an empty region, or object-bounding-box units without
-    /// a box. O(p + i).
+    /// a box. O(d + p × i).
     fn filter(
         &mut self,
         node: usize,
@@ -144,10 +145,11 @@ impl Compiler<'_> {
         let mut steps: Vec<Step> = Vec::new();
         let mut names: Vec<Option<String>> = Vec::new();
         let mut subregions: Vec<[f64; 4]> = Vec::new();
+        let filter_style = self.tree_style(node);
         for &p in &primitives {
             self.count_element()?;
             let n = &tree.nodes[p];
-            let style = self.tree_style(p);
+            let style = filter_style.child(&n.style, false, self.context);
             let input_of = |attr: Attr, steps: &[Step], names: &[Option<String>]| -> Input {
                 let previous = || {
                     if steps.is_empty() {

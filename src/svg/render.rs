@@ -439,7 +439,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// Enters reference `target`: `false` when it is already being drawn,
-    /// a cycle. Errors past [`MAX_REFERENCES`].
+    /// a cycle. Errors past [`MAX_REFERENCES`]. O(r) for the r ≤ 32
+    /// references entered.
     pub fn enter(&mut self, target: usize) -> Result<bool, Error> {
         if self.refs.contains(&target) {
             return Ok(false);
@@ -943,8 +944,8 @@ impl<'a> Compiler<'a> {
     /// The object bounding box of `node` of computed style `style` in its
     /// user space: its geometry's, or for a container the union of its
     /// children's mapped by their transforms; `None` when it has none.
-    /// Each element's box is found once per viewport. O(n) for the n
-    /// elements below it, once.
+    /// Each element's box is found once per viewport. O(n × d) for the n
+    /// elements below it, once, d deep at most.
     pub fn bbox(&mut self, node: usize, style: &Style, viewport: [f64; 2]) -> Option<[f64; 4]> {
         let key = (node, viewport[0].to_bits(), viewport[1].to_bits());
         if let Some(b) = self.bboxes.get(&key) {

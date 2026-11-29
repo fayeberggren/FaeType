@@ -48,8 +48,8 @@ enum Server {
 impl Compiler<'_> {
     /// The paint `paint` resolves to, its alpha multiplied by `opacity`,
     /// for an element whose `color` is `current` and whose object
-    /// bounding box is `bbox`; `None` for no paint. O(s log s) for s
-    /// stops, or the pattern tile's compilation.
+    /// bounding box is `bbox`; `None` for no paint. O(as for the gradient
+    /// or the pattern).
     pub fn paint(
         &mut self,
         paint: &Paint,
@@ -96,7 +96,7 @@ impl Compiler<'_> {
 
     /// The `href` chain of server `node`: itself, then each template of a
     /// kind in `kinds`, at most [`MAX_REFERENCES`] long, ending at a
-    /// cycle. O(r).
+    /// cycle. O(r²) for r ≤ 32 templates.
     fn chain(&self, node: usize, kinds: &[Kind]) -> Vec<usize> {
         let mut chain = vec![node];
         let mut at = node;
@@ -127,8 +127,8 @@ impl Compiler<'_> {
             .find_map(|n| n.attribute(attr))
     }
 
-    /// The gradient `node`. O(r × a + s log s) for r templates, a
-    /// attributes, and s stops.
+    /// The gradient `node`. O(r² + r × a + d + s) for r ≤ 32 templates, a
+    /// attributes, the stops' parent d deep, and s stops.
     fn gradient(
         &mut self,
         node: usize,
@@ -164,11 +164,13 @@ impl Compiler<'_> {
         };
         let mut stops = Vec::new();
         let mut last = 0.0f32;
+        let parent_style = self.tree_style(stop_parent);
         for &child in &tree.nodes[stop_parent].children {
             let c = &tree.nodes[child];
             if c.kind != Kind::Stop {
                 continue;
             }
+            self.count_element()?;
             let offset = match c.attribute(Attr::Offset).and_then(units::length) {
                 Some(Length {
                     unit: units::Unit::Percent,
@@ -182,7 +184,7 @@ impl Compiler<'_> {
             };
             let offset = (offset.clamp(0.0, 1.0) as f32).max(last);
             last = offset;
-            let stop_style = self.tree_style(child);
+            let stop_style = parent_style.child(&c.style, false, self.context);
             let mut color = stop_style
                 .stop_color
                 .resolve(stop_style.color, self.context);
