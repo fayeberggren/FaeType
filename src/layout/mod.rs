@@ -273,11 +273,14 @@ impl ParagraphLayout {
     /// Lines align by `align` in `max_width`, or in the widest line's
     /// content when that is infinite. Only the pieces a line cuts where
     /// the shaping marked a break unsafe, and the ellipsis, are shaped
-    /// again, so the lines equal a new layout's. O(l × log c + p + s ×
-    /// levels + r × (log spans + log c)) for l lines, c clusters of a
-    /// paragraph, p pieces, s segments, and r runs, as [`line::place`]
-    /// places each line, plus the clusters of the lines of paragraphs that
-    /// are not uniform and [`Breaker::lines`]' reshaping and walks.
+    /// again, so the lines equal a new layout's. O(l × log c + p + h + s
+    /// × levels + r × (log spans + log c)) for l lines, c clusters of a
+    /// paragraph, p pieces, h clusters hanging at the lines' ends, s
+    /// segments, and r runs, as [`line::place`] places each line; plus, in
+    /// paragraphs that are not uniform, the lines' clusters and the bytes
+    /// of the clusters that end them; the clusters [`Breaker::truncate`]
+    /// walks on the line a line limit cuts; and [`Breaker::lines`]'
+    /// reshaping and walks.
     pub fn rebreak(&mut self, max_width: f32, max_lines: Option<NonZeroUsize>, align: Align) {
         let max_width = if max_width.is_nan() {
             f32::INFINITY

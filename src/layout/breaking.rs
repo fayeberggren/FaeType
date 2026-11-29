@@ -269,8 +269,9 @@ impl<'a> Breaker<'a> {
 
     /// The farthest end, up to `last`, of a line from cluster `first` whose
     /// own content fits, measured cluster by cluster, for a line the
-    /// [`Reach`] cannot measure; `first` when none does. O(clusters on the
-    /// line).
+    /// [`Reach`] cannot measure; `first` when none does. O(k) for the k
+    /// clusters from `first` to the first whose content overflows, or to
+    /// `last`.
     fn walk(&self, first: usize, last: usize) -> usize {
         let width = f64::from(self.max_width);
         let (mut x, mut content) = (0.0f64, 0.0f64);
@@ -368,9 +369,10 @@ impl<'a> Breaker<'a> {
     /// grapheme clusters from there whose advance fits `width`, up to the
     /// paragraph's first separator, without the white space they end with;
     /// none when even the first does not fit. Returns where the hidden text
-    /// starts and the visible pieces, pushed to `out`. O(c) for the
-    /// paragraph's c clusters, plus [`Breaker::fit`]'s reshaping for each
-    /// grapheme boundary tried.
+    /// starts and the visible pieces, pushed to `out`. O(log c + k) for the
+    /// paragraph's c clusters and the k clusters from `start` to the first
+    /// that does not fit or separates, plus [`Breaker::fit`]'s pieces and
+    /// reshaping for each grapheme boundary tried.
     pub fn truncate(
         &self,
         start: usize,

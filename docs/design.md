@@ -440,14 +440,17 @@ accents from `dtls`, both through the ordinary shaping path.
    fits, or it ends with the ellipsis; a cluster's or glyph's position
    comes from the shaping's sums of advances and the opportunities
    before it when read, so placing a line costs per segment and run,
-   O(pieces + segments × levels + runs × (log spans + log clusters)),
-   and per cluster too where the paragraph's levels are not uniform.
+   O(pieces + h + segments × levels + runs × (log spans + log clusters))
+   for the h clusters that hang at its end, and per cluster too where
+   the paragraph's levels are not uniform; the line a line limit cuts
+   walks its clusters to the cut.
 5. **Hit-test** a point to a cursor by binary search over lines, then a
    walk over the line's clusters; a cursor to a caret rectangle, with
    split carets at bidi boundaries. Inside a ligature that spans several
    graphemes, carets come from `GDEF`'s `LigCaretList` (format 2 carets,
    given as an outline point, divide equally too), else divide the
-   ligature's advance equally. O(log lines + glyphs in line).
+   ligature's advance equally. O(log lines + clusters in the line), plus
+   the stops inside the cluster found.
 
 ## Discovery
 

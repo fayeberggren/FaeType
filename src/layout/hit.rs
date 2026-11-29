@@ -170,7 +170,7 @@ impl ParagraphLayout {
     /// holds `y`, or the first or last line beyond them, at the cluster
     /// edge or stop nearest `x`, never after the separators that end the
     /// line; upstream at the end of a line a soft break ends. O(log lines
-    /// + clusters in the line + stops in the cluster).
+    /// + clusters in the line), plus [`stops`] of the cluster found.
     pub fn hit_test(&self, x: f32, y: f32) -> Cursor {
         let lines = self.lines();
         let index = lines
