@@ -167,7 +167,9 @@ impl ParagraphLayout {
         check_spans(text, spans);
         let base = direction.map(|d| u8::from(d == Direction::RightToLeft));
         let mut resolver = Resolver::new(spans);
-        let span_faces = resolver.span_faces();
+        let span_faces: Vec<SpanFaces> = (0..spans.len())
+            .map(|span| resolver.span_faces(span).clone())
+            .collect();
         let mut items: Vec<Item> = Vec::new();
         let mut shaped = Vec::new();
         let mut paragraphs = Vec::new();

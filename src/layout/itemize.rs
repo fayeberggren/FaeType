@@ -262,7 +262,7 @@ fn face_of(
     let face = resolver
         .beyond(span, cluster, script, presentation)
         .or(covering_base)
-        .unwrap_or_else(|| resolver.first(span));
+        .unwrap_or_else(|| resolver.span_faces(span).first.clone());
     (face, presentation)
 }
 

@@ -131,6 +131,8 @@ pub(super) struct Resolver<'a> {
     /// cluster.
     #[cfg(target_os = "linux")]
     beyond: HashMap<(usize, Script, Presentation, String), Option<FaceInstance>>,
+    /// Each span's faces breaking reads, as resolved so far.
+    resolved: Vec<Option<SpanFaces>>,
 }
 
 /// The instance of match `found` in `families`: the axis values matching
@@ -155,6 +157,7 @@ impl<'a> Resolver<'a> {
             chains: HashMap::new(),
             #[cfg(target_os = "linux")]
             beyond: HashMap::new(),
+            resolved: Vec::new(),
         }
     }
 
@@ -241,50 +244,85 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Span `span`'s first face: its chain's first, or the face matching
-    /// its family list, else the first of its text chain. O(as for
-    /// [`FontCollection::match_face`] and [`Resolver::chain`]).
+    /// The faces breaking reads for span `span`, resolved once, or taken
+    /// from the span before when its faces and language are the same: its
+    /// first face, and the face of its ellipsis, the first of its text
+    /// chain with U+2026, else for a family list the face discovery's
+    /// fallback gives it, else the first face. O(1) after the first
+    /// request; then O(chain), plus the resolution of a family list, as
+    /// [`Resolver::first_face`].
     ///
     /// # Panics
     ///
     /// If the span's family list resolves to no face.
-    pub fn first(&mut self, span: usize) -> FaceInstance {
+    pub fn span_faces(&mut self, span: usize) -> &SpanFaces {
+        if self.resolved.len() < self.spans.len() {
+            self.resolved.resize(self.spans.len(), None);
+        }
+        if self.resolved[span].is_none() {
+            let style = &self.spans[span].style;
+            let previous = span.checked_sub(1).and_then(|before| {
+                let other = &self.spans[before].style;
+                let same = other.faces == style.faces && other.language == style.language;
+                same.then(|| self.resolved[before].clone()).flatten()
+            });
+            let faces = match previous {
+                Some(faces) => faces,
+                None => {
+                    let first = self.first_face(span);
+                    let chain = self.chain(span, Script::Common, Presentation::Text);
+                    let found = chain
+                        .faces
+                        .iter()
+                        .find(|face| face.glyph('\u{2026}').is_some())
+                        .cloned();
+                    let ellipsis = found
+                        .or_else(|| {
+                            self.beyond(span, "\u{2026}", Script::Common, Presentation::Text)
+                        })
+                        .unwrap_or_else(|| first.clone());
+                    SpanFaces { first, ellipsis }
+                }
+            };
+            self.resolved[span] = Some(faces);
+        }
+        self.resolved[span].as_ref().expect("resolved above")
+    }
+
+    /// Span `span`'s first face: its chain's first, or for a family list
+    /// the face matching gives, else the first of its text chain, else the
+    /// first face of the collection that loads, with the style's
+    /// variations. O(as for [`FontCollection::match_face`] and
+    /// [`Resolver::chain`]), and O(F) face loads for the collection's F
+    /// faces when neither gives one.
+    ///
+    /// # Panics
+    ///
+    /// If the span's family list resolves to no face: no face of its
+    /// collection loads.
+    fn first_face(&mut self, span: usize) -> FaceInstance {
         let spans = self.spans;
         match &spans[span].style.faces {
             Faces::Chain(chain) => chain[0].clone(),
             #[cfg(target_os = "linux")]
-            Faces::Families(families) => families
-                .collection
-                .match_face(&families.query)
-                .and_then(|found| instance(families, &found))
-                .or_else(|| {
-                    let chain = self.chain(span, Script::Common, Presentation::Text);
-                    chain.faces.first().cloned()
-                })
-                .expect("a style's family list resolves to a face"),
+            Faces::Families(families) => {
+                let collection = &families.collection;
+                let matched = collection
+                    .match_face(&families.query)
+                    .and_then(|found| instance(families, &found));
+                matched
+                    .or_else(|| {
+                        let chain = self.chain(span, Script::Common, Presentation::Text);
+                        chain.faces.first().cloned()
+                    })
+                    .or_else(|| {
+                        (0..collection.faces().len() as u32).find_map(|id| {
+                            let face = collection.face(crate::discovery::FaceId(id))?;
+                            Some(FaceInstance::new(face, &families.variations))
+                        })
+                    })
+                    .expect("a style's family list resolves to a face that loads")
+            }
         }
-    }
-
-    /// The faces breaking reads for each span: its first face, and the
-    /// face of its ellipsis, the first of its text chain with U+2026, else
-    /// for a family list the face discovery's last step gives it, else
-    /// the first face. O(spans × chain), plus the resolution of each
-    /// family list.
-    pub fn span_faces(&mut self) -> Vec<SpanFaces> {
-        (0..self.spans.len())
-            .map(|span| {
-                let first = self.first(span);
-                let chain = self.chain(span, Script::Common, Presentation::Text);
-                let found = chain
-                    .faces
-                    .iter()
-                    .find(|face| face.glyph('\u{2026}').is_some())
-                    .cloned();
-                let ellipsis = found
-                    .or_else(|| self.beyond(span, "\u{2026}", Script::Common, Presentation::Text))
-                    .unwrap_or_else(|| first.clone());
-                SpanFaces { first, ellipsis }
-            })
-            .collect()
     }
 }
