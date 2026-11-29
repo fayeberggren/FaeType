@@ -422,14 +422,15 @@ accents from `dtls`, both through the ordinary shaping path.
    limit, or alignment reshapes only the pieces that a line now cuts at an
    unsafe break, and the ellipsis, and gives the lines a new layout would.
 4. **Reorder and align** each line: its pieces cut into segments of one
-   bidi level, whose levels after L1 the paragraph computes once (a
-   line's end resets only the characters it ends with that L1 resets
-   there: white space, isolate formatters, the characters X9 removes, and
-   separators),
-   reordered by L2 whole, a segment's clusters reversed when its level is
-   odd; apply alignment and justification at opportunities chosen per
-   cluster at shaping (CSS Text 3 word separators, and boundaries next to
-   block-script or wide characters), and record line metrics. The white
+   bidi level, a cluster taking its first character's level after L1,
+   which the paragraph computes once (a line's end resets to the
+   paragraph's level only the clusters it ends with whose characters L1
+   all resets there: white space, isolate formatters, the characters X9
+   removes, and separators), reordered by L2 whole, a segment's clusters
+   reversed when its level is odd; apply alignment and justification at
+   opportunities chosen per cluster at shaping (CSS Text 3 word
+   separators, and boundaries next to block-script or wide characters),
+   and record line metrics. The white
    space that ends a line hangs past its width where it ends the line
    after reordering, as CSS Text 3 hangs spaces, tabs, and other space
    separators: those L1 resets, and U+202F, of class CS, only in an item
