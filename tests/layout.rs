@@ -1101,15 +1101,17 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         || glyphs != 0
         || layout.lines().len() != 2
         || runs != 0
+        || caret.x != 0.0
         || hit.offset > text.len()
     {
         failures.push(format!(
-            "without faces: {lines} lines, {glyphs} glyphs, then {:?}, {runs} runs, {hit:?}",
+            "without faces: {lines} lines, {glyphs} glyphs, then {:?}, {runs} runs, caret at {}, {hit:?}",
             layout
                 .lines()
                 .iter()
                 .map(|l| l.range.clone())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            caret.x
         ));
     }
     let _ = fs::remove_dir_all(&empty_dir);
