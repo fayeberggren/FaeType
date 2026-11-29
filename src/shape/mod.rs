@@ -26,6 +26,7 @@ pub mod tag;
 #[cfg(test)]
 mod tests;
 pub mod unicode;
+pub mod vowel;
 
 use std::ops::Range;
 

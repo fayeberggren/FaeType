@@ -46,6 +46,10 @@ ucd              file  fd9ff9eca411080085b41471bba79ae19d9db2e16924f9770b8509f1a
 # LICENSE, for tools/ucd-gen/.
 icu              git   ddc6b66926bfac6036144ca9902992a0d6d50af9                          https://github.com/unicode-org/icu  /LICENSE /icu4c/source/data/brkitr/dictionaries/
 
+# Microsoft's list of invalid Indic clusters, which src/shape/vowel.rs's
+# sequences are checked against.
+ms-font-tools    file  ae9af46acaa14c0f6e991ab063cdf9501e09c04161b1e3857941de32a57b08db  https://raw.githubusercontent.com/microsoft/font-tools/27a31fa6e5ba6cbafa411beb4d80ace6c271b1fb/USE/IndicShapingInvalidCluster.txt
+
 # HarfBuzz at the commit docs/design.md's limits cite: its API test fonts, small
 # TrueType, CFF, CFF2, and variable faces for tests/outlines.rs and
 # tests/font_fuzz.rs; its shaping test data for tests/shaping.rs, with the
