@@ -304,6 +304,60 @@ fn unsafe_breaks_reshape_both_pieces() {
 }
 
 #[test]
+fn a_negative_advance_leaves_later_lines_their_own_width() {
+    use super::shaped::{Cluster, Kind, Shaped};
+    // A advances 3 and B -10, so the content reached before the second
+    // line lies 10 past its start, beyond the width of 4; its own
+    // content still ends it after "cd ", not inside "efg".
+    let text = "AB\u{2028}cd efg";
+    let cluster = |(at, c): (usize, char)| Cluster {
+        range: at..at + c.len_utf8(),
+        glyphs: 0..0,
+        advance: match c {
+            'A' => 3.0,
+            'B' => -10.0,
+            '\u{2028}' => 0.0,
+            _ => 1.0,
+        },
+        unsafe_before: false,
+        kind: match c {
+            ' ' => Kind::Space,
+            '\u{2028}' => Kind::Break,
+            _ => Kind::Content,
+        },
+        separator: c == ' ',
+        block: false,
+    };
+    let shaped = [Arc::new(Shaped {
+        item: 0,
+        glyphs: Vec::new(),
+        clusters: text.char_indices().map(cluster).collect(),
+        scale: 0.0,
+        cluster_x: Vec::new(),
+        glyph_x: Vec::new(),
+        opportunities: Vec::new(),
+        metrics: [0.0; 3],
+    })];
+    let order = breaking::order(&shaped, 0);
+    let flags = breaking::flags(text, false);
+    let reach = breaking::Reach::new(&shaped, &order, &flags, 0);
+    let breaker = Breaker {
+        text,
+        paragraph: 0..text.len(),
+        items: &[],
+        shaped: &shaped,
+        order: &order,
+        reach: &reach,
+        spans: &[],
+        flags: &flags,
+        max_width: 4.0,
+    };
+    let lines = breaker.lines(usize::MAX, &mut Vec::new());
+    let lines: Vec<&str> = lines.iter().map(|l| &text[l.range.clone()]).collect();
+    assert_eq!(lines, ["AB\u{2028}", "cd ", "efg"]);
+}
+
+#[test]
 fn rebreaking_equals_a_new_layout() {
     let [mono, _, neue, _] = faces();
     // Comic Neue kerns "-T", so a break after the hyphen reshapes both

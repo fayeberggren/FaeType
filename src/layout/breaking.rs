@@ -68,7 +68,10 @@ pub(super) fn order(shaped: &[Arc<Shaped>], first: usize) -> Vec<(usize, usize)>
 /// end of the last content cluster before it, kept rising; the last index
 /// at or before each that a line may end at, after a cluster that ends at
 /// a break opportunity, else 0; and the first index at or after each that
-/// a mandatory break ends a line at, else the count.
+/// a mandatory break ends a line at, else the count. Past a line's start,
+/// the content reached is the larger of the line's own and that reached
+/// before the line, which lies beyond the start only after a negative
+/// advance, which positioning can give.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Reach {
     x: Vec<f64>,
@@ -123,12 +126,19 @@ impl Reach {
 
     /// The farthest end, past `first`, of a line from cluster `first`
     /// whose content, without the white space and separators that end
-    /// it, fits `width`; `first` when none does. O(log c).
-    fn fits(&self, first: usize, width: f32) -> usize {
+    /// it, fits `width`; `first` when none does. None when the content
+    /// reached before the line lies more than `width` past its start,
+    /// where the content reached past it cannot tell whether the line's
+    /// own fits; otherwise the line's own fits exactly where the content
+    /// reached does. O(log c).
+    fn fits(&self, first: usize, width: f32) -> Option<usize> {
         let base = self.x[first];
         let width = f64::from(width);
+        if self.content[first] - base > width {
+            return None;
+        }
         let ends = &self.content[first + 1..];
-        first + ends.partition_point(|&content| content - base <= width)
+        Some(first + ends.partition_point(|&content| content - base <= width))
     }
 }
 
@@ -217,7 +227,8 @@ impl<'a> Breaker<'a> {
     /// clusters, plus the reshaping of the pieces that unsafe breaks cut:
     /// at most one piece at each end of each candidate break of a line
     /// tried, O(b × p × applied lookups) for a line with b candidates and
-    /// pieces p characters long, and the emergency ends' walks.
+    /// pieces p characters long, and the walks of the emergency ends and
+    /// of the lines [`Reach::fits`] cannot measure.
     pub fn lines(&self, limit: usize, out: &mut Vec<Piece>) -> Vec<Broken> {
         let (order, reach) = (self.order, self.reach);
         let mut lines = Vec::new();
@@ -225,9 +236,11 @@ impl<'a> Breaker<'a> {
         while first < order.len() && lines.len() < limit {
             let start = self.cluster(order[first]).range.start;
             let end_at = |next: usize| self.cluster(order[next - 1]).range.end;
-            let bound = reach
-                .fits(first, self.max_width)
-                .min(reach.mandatory[first + 1]);
+            let mandatory = reach.mandatory[first + 1];
+            let bound = match reach.fits(first, self.max_width) {
+                Some(end) => end.min(mandatory),
+                None => self.walk(first, mandatory),
+            };
             let mut candidate = reach.breaks[bound];
             let mut chosen = None;
             while candidate > first {
@@ -250,6 +263,26 @@ impl<'a> Breaker<'a> {
             first = next;
         }
         lines
+    }
+
+    /// The farthest end, up to `last`, of a line from cluster `first` whose
+    /// own content fits, measured cluster by cluster, for a line the
+    /// [`Reach`] cannot measure; `first` when none does. O(clusters on the
+    /// line).
+    fn walk(&self, first: usize, last: usize) -> usize {
+        let width = f64::from(self.max_width);
+        let (mut x, mut content) = (0.0f64, 0.0f64);
+        for (k, &at) in self.order[first..last].iter().enumerate() {
+            let cluster = self.cluster(at);
+            x += f64::from(cluster.advance);
+            if cluster.kind == Kind::Content {
+                content = content.max(x);
+            }
+            if content > width {
+                return first + k;
+            }
+        }
+        last
     }
 
     /// The end of a line from cluster `first` that no opportunity ends:

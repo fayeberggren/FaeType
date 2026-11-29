@@ -277,7 +277,7 @@ impl ParagraphLayout {
     /// levels + r × (log spans + log c)) for l lines, c clusters of a
     /// paragraph, p pieces, s segments, and r runs, as [`line::place`]
     /// places each line, plus the clusters of the lines of paragraphs that
-    /// are not uniform and [`Breaker::lines`]' reshaping.
+    /// are not uniform and [`Breaker::lines`]' reshaping and walks.
     pub fn rebreak(&mut self, max_width: f32, max_lines: Option<NonZeroUsize>, align: Align) {
         let max_width = if max_width.is_nan() {
             f32::INFINITY

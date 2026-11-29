@@ -416,9 +416,11 @@ accents from `dtls`, both through the ordinary shaping path.
    items with sums over each paragraph's clusters (advance, content
    reached, the last opportunity and the next mandatory break before and
    after each), so a line's end is a binary search, O(lines × log
-   clusters), and re-breaking at another width, line limit, or alignment
-   reshapes only the pieces that a line now cuts at an unsafe break, and
-   the ellipsis, and gives the lines a new layout would.
+   clusters), but a walk over the line's clusters where negative advances,
+   which positioning can give, leave the content reached before the line
+   more than its width past its start; re-breaking at another width, line
+   limit, or alignment reshapes only the pieces that a line now cuts at an
+   unsafe break, and the ellipsis, and gives the lines a new layout would.
 4. **Reorder and align** each line: its pieces cut into segments of one
    bidi level, whose levels after L1 the paragraph computes once (a
    line's end resets only the characters it ends with that L1 resets
