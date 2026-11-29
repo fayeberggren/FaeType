@@ -13,22 +13,21 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::color;
+#[cfg(target_os = "linux")]
 use faetype::discovery::{Environment, FontCollection, Match, Options, Query};
 use faetype::face::{Face, FaceInstance};
+#[cfg(target_os = "linux")]
+use faetype::layout::Families;
 use faetype::layout::{
-    Affinity, Align, Cursor, Decoration, Faces, Families, ParagraphLayout, Presentation, Style,
-    StyleSpan,
+    Affinity, Align, Cursor, Decoration, Faces, ParagraphLayout, Presentation, Style, StyleSpan,
 };
 use faetype::shape::Direction;
-use faetype::tables::Tag;
-use faetype::unicode::props::{
-    self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Script,
-};
+use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak};
 use faetype::unicode::{bidi, complex, segment};
 
 /// The most failures a suite lists.
@@ -878,7 +877,8 @@ fn emoji_sequences(root: &Path, neue: &FaceInstance) -> Option<Result<String, St
 /// configuration of one `<dir>` names, without the process's
 /// environment, and that directory, which the caller removes once the
 /// faces it uses are loaded. O(the fonts' bytes).
-fn harfbuzz_collection(fonts: &Path) -> Option<(Arc<FontCollection>, PathBuf)> {
+#[cfg(target_os = "linux")]
+fn harfbuzz_collection(fonts: &Path) -> Option<(Arc<FontCollection>, std::path::PathBuf)> {
     let names = [
         "OpenSans-Regular.ttf",
         "NotoNastaliqUrdu-Regular.ttf",
@@ -911,7 +911,10 @@ fn harfbuzz_collection(fonts: &Path) -> Option<(Arc<FontCollection>, PathBuf)> {
 /// discovery's fallback gives it, with the axis values matching chose;
 /// the style's variations replace them; and emoji presentation takes the
 /// `emoji` alias's colour face before a text face. O(text).
+#[cfg(target_os = "linux")]
 fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
+    use faetype::tables::Tag;
+    use faetype::unicode::props::Script;
     let (collection, dir) = harfbuzz_collection(fonts)?;
     let style = |families: &[&str], weight: f32, variations: Vec<(Tag, f32)>, language: &str| {
         let query = Query {
@@ -1038,7 +1041,11 @@ fn main() -> ExitCode {
         ("colour spans", colour_spans(&fonts)),
         ("presentation order", presentation_order(&fonts, &neue)),
         ("emoji-test.txt", emoji_sequences(root, &neue)),
+        #[cfg(target_os = "linux")]
         ("family styles", family_styles(&fonts)),
+        // Discovery is Linux's, so family-list styles are too.
+        #[cfg(not(target_os = "linux"))]
+        ("family styles", Some(Ok("not run off Linux".into()))),
     ];
     let mut failed = false;
     for (name, result) in suites {
