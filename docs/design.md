@@ -64,7 +64,10 @@ configuration.
 
 OpenType 1.9 and the Microsoft script-development specifications govern font
 data and shaping. The expected outputs of the shaping test data in
-[Tests](#tests) override both for the cases they list. UAX #9, #14, #29, and
+[Tests](#tests) override both for the cases they list. Where a Microsoft
+script page only repeats the general Indic text, the Unicode Standard's
+script-specific section governs (Telugu reph: Ra + virama + ZWJ, Unicode
+18.0 §12.7). UAX #9, #14, #29, and
 UTS #51 with their conformance files govern layout.
 
 ## Capability order
@@ -195,7 +198,10 @@ face instance and size.
 
 ## Shaping
 
-1. **Normalise.** Decompose, reorder marks by canonical combining class (the
+1. **Normalise.** Decompose, reorder marks by modified combining class (the
+   canonical class with the Hebrew, Arabic, Syriac, Telugu, Thai, Lao, and
+   Tibetan classes remapped so marks order as fonts expect, and U+1A60,
+   U+0FC6, and U+0F39 moved, as HarfBuzz orders them; the
    Hebrew shaper then moving a meteg or below mark between a patah or qamats
    and the sheva or hiriq after it), and
    recompose only where the font lacks the decomposed glyphs or has the
