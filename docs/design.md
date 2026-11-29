@@ -471,7 +471,7 @@ over one, which truncates it in place, cannot fault the process with
 The standard library has no memory mapping or inotify, so discovery and the
 [shared cache](#shared-cache) declare the C library's `mmap`, `munmap`,
 `inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` through `extern "C"`. These calls
-are FæType's only `unsafe` code, each block with its safety comment; parsing
+and the [SIMD kernels](#simd-kernels)' loads and dispatch are FæType's only `unsafe` code, each block with its safety comment; parsing
 stays safe.
 
 ## Shared cache
@@ -557,7 +557,7 @@ picture may span 2 em a side; from 3197 px its picture's 2³⁰ pixel operations
 are the smaller. The work counts 8 units (`raster::CROSSING`) for each cell a
 line's walk may cross, at most the rows it spans and the column boundaries it
 crosses, ⌈|dy|⌉ + 1 and ⌈|dx|⌉ pixels by its extents, since walking a cell
-retires about 200 instructions and resolving one 14 to 33; and 1 for each cell
+retires about 200 instructions and resolving one 14 to 33 in the scalar reference and 3 to 15 through the SIMD kernels; and 1 for each cell
 its jobs clear and resolve, 16 a pixel when supersampled: the raster's own when
 both its sides fit an atlas entry, even where it draws as strips, else its
 strips' tiles, with 8 for each line a strip walks, the strips the producer then
@@ -612,8 +612,8 @@ caller creates the pipelines and buffers, records the clears, dispatches,
 and copies with the dependencies in [Atlas](#atlas), and samples the pages. SPIR-V 1.5 needs Vulkan 1.2, and the dependencies need
 Vulkan 1.3 or `VK_KHR_synchronization2`; the atomics take `Device` scope,
 so a device that enables `vulkanMemoryModel` enables
-`vulkanMemoryModelDeviceScope` too. The scalar CPU executor,
-`CpuRasterizer`, runs the same integer arithmetic and is the reference that
+`vulkanMemoryModelDeviceScope` too. The CPU executor,
+`CpuRasterizer`, resolving through the [SIMD kernels](#simd-kernels), runs the same integer arithmetic and is the reference that
 tests compare the GPU output with, bit for bit.
 
 ### Sparse strips
