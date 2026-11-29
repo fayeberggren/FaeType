@@ -20,21 +20,12 @@
 //! kernels compute with, so no device needs `shaderInt64` or float
 //! controls.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        unused_imports,
-        reason = "the coverage kernels are its first user"
-    )
-)]
-
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 mod ir;
 mod spirv;
 mod value;
 
-pub use ir::{Access, Error, ErrorKind, Shader, build};
-pub use value::{I32, U32, select};
+pub use ir::{Access, Buffer, Builder, Error, Shader, Var, build};
+pub use value::{Bool, I32, U32, select};

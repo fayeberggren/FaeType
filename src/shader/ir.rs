@@ -211,7 +211,6 @@ impl std::error::Error for Error {}
 /// entry point, which [`Shader::spirv`] emits.
 #[derive(Debug)]
 pub struct Shader {
-    pub name: &'static str,
     /// Invocations per workgroup along x; y and z are 1.
     pub local_size: u32,
     pub(crate) values: Vec<ValueInfo>,
@@ -456,7 +455,6 @@ impl State {
         debug_assert_eq!(self.open.len(), 1, "every block was closed");
         let body = self.open.pop().expect("the root block").stmts;
         Ok(Shader {
-            name: self.name,
             local_size: self.local_size,
             values: self.values,
             vars: self.vars,

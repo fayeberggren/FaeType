@@ -5,6 +5,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use super::ir::ErrorKind;
 use super::*;
 
 /// Runs `spirv-val` under Vulkan 1.2's rules on `words`: `None` when it is
@@ -99,7 +100,7 @@ fn instructions(words: &[u32]) -> Vec<(u16, &[u32])> {
 fn emits_a_valid_spirv_1_5_compute_module() {
     let shader = everything();
     let words = shader.spirv();
-    validates(shader.name, &words);
+    validates("everything", &words);
     assert_eq!(&words[..3], &[0x0723_0203, 0x0001_0500, 0]);
     assert_eq!(words[4], 0);
     let instructions = instructions(&words);

@@ -24,6 +24,8 @@
 //! job, folds it by the fill rule, and scales it to 8 bits, averaging each
 //! 4 × 4 block of a supersampled job first.
 
+pub mod gpu;
+
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
