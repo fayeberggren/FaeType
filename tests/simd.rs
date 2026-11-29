@@ -1,0 +1,316 @@
+//! The SIMD kernels against the scalar reference on real rasters, from the
+//! data `tools/fetch-data.sh` writes into `target/data/`.
+//!
+//! Every glyph of every face of the HarfBuzz, KaTeX, color-fonts, and Noto
+//! Color Emoji font files and of `tests/fonts/`, at the default location,
+//! with its pen a fraction of a pixel off the grid, is flattened and
+//! accumulated single-sampled and supersampled: at each of
+//! [`ENTRY_SIZES`] px per em as one job of its whole raster, as an atlas
+//! entry is filled, and at [`STRIP_SIZE`] as the jobs of its sparse strips,
+//! each from its gap's winding. Each job resolves under nonzero and
+//! even-odd, an entry's also from winding −1, through every kernel the CPU
+//! runs ([`Kernel::supported`]), which must give the reference's coverage
+//! byte for byte, into rows whose padding and surroundings stay untouched.
+//! A glyph whose flattening repeats an earlier glyph's of its face, as all
+//! but 257 of the 65,535 of `FDArrayTest65535.otf` do, and a job past the
+//! path renderer's scratch, which the renderer never makes, are counted and
+//! skipped.
+//!
+//! A suite whose data is absent prints "not run".
+
+use std::collections::HashSet;
+use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use faetype::face::{Face, FaceInstance, Scratch};
+use faetype::flatten::Polygons;
+use faetype::raster::{self, FillRule, Job, Line, RasterBatch, SCRATCH, UNIT, accumulate};
+use faetype::simd::Kernel;
+use faetype::strips::{TILE, Tiling};
+
+/// The sets whose font files the suite reads, within `target/data/`.
+const SETS: [&str; 4] = [
+    "harfbuzz/test",
+    "katex/fonts",
+    "color-fonts/fonts",
+    "noto-emoji/fonts",
+];
+
+/// The sizes, in pixels per em, at which each glyph fills one job.
+const ENTRY_SIZES: [f32; 5] = [8.0, 13.0, 32.0, 64.0, 160.0];
+
+/// The size at which each glyph fills its sparse strips.
+const STRIP_SIZE: f32 = 600.0;
+
+/// The pen's offset from a whole pixel, right and down.
+const PHASE: [f32; 2] = [0.25, 0.5];
+
+#[derive(Default)]
+struct Report {
+    passed: usize,
+    failed: Vec<String>,
+    /// Jobs past the scratch.
+    skipped: usize,
+    /// Glyphs whose flattening repeats an earlier glyph's of their face.
+    repeats: usize,
+}
+
+/// Fills jobs and resolves them through every kernel.
+struct Checker {
+    kernels: Vec<Kernel>,
+    batch: RasterBatch,
+    cells: Vec<i32>,
+    expected: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl Checker {
+    /// Accumulates `lines`, moved by −`origin` raster units, into the
+    /// `width` × `height` raster of `job`, supersampled when its
+    /// `supersample`, and resolves it under both rules from each of
+    /// `windings` through every kernel, a case each. O(c + k × w × p) for c
+    /// cells crossed, k kernels, w windings, and p raster pixels.
+    fn check(
+        &mut self,
+        lines: &[Line],
+        origin: [i32; 2],
+        (width, height, supersample): (u32, u32, bool),
+        windings: &[i32],
+        report: &mut Report,
+        what: &dyn Fn() -> String,
+    ) {
+        let factor = if supersample { raster::SUPERSAMPLE } else { 1 };
+        let words = u64::from(width * factor) * u64::from(height * factor)
+            + u64::from(width.div_ceil(4)) * u64::from(height);
+        if words * 4 > SCRATCH {
+            report.skipped += 1;
+            return;
+        }
+        self.batch.clear();
+        let index = self.batch.push(
+            width,
+            height,
+            FillRule::NonZero,
+            supersample,
+            0,
+            lines,
+            origin,
+        );
+        let job = self.batch.jobs[index].clone();
+        self.cells.clear();
+        self.cells
+            .resize(job.stride() as usize * job.rows() as usize, 0);
+        for walk in &self.batch.walks {
+            accumulate(walk, job.stride() as i32, &mut self.cells);
+        }
+        // Rows padded by 3 bytes, from byte 1, so they start unaligned.
+        let stride = width as usize + 3;
+        let len = 1 + (height as usize - 1) * stride + width as usize + 7;
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            for &winding in windings {
+                let job = Job {
+                    rule,
+                    winding,
+                    ..job.clone()
+                };
+                self.expected.clear();
+                self.expected.resize(len, 0xa5);
+                raster::resolve(&job, &self.cells, &mut self.expected[1..], stride);
+                let differs = self.kernels.iter().find(|kernel| {
+                    self.out.clear();
+                    self.out.resize(len, 0xa5);
+                    kernel.resolve(&job, &self.cells, &mut self.out[1..], stride);
+                    self.out != self.expected
+                });
+                match differs {
+                    None => report.passed += 1,
+                    Some(kernel) => report.failed.push(format!(
+                        "{}: the {} kernel differs from the reference under {rule:?} from \
+                         winding {winding}, {width} × {height} px, supersampled {supersample}",
+                        what(),
+                        kernel.name()
+                    )),
+                }
+            }
+        }
+    }
+}
+
+/// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
+/// the TTFs' copies. O(f log f) for f files.
+fn font_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            font_files(&path, out);
+        } else if path.extension().is_some_and(|extension| {
+            ["ttf", "otf", "ttc", "otc"].contains(&extension.to_string_lossy().as_ref())
+        }) {
+            out.push(path);
+        }
+    }
+}
+
+/// Every glyph of every face of the file at `path`, named `name`, at
+/// `size` px per em, through `checker`: as one job at one of
+/// [`ENTRY_SIZES`], else as the jobs of its strips; a glyph whose
+/// flattening repeats an earlier glyph's of its face counts as a repeat
+/// instead. O(g × (n + c + k × p)) for g glyphs, n points sampled, c cells
+/// crossed, k kernels, and p raster pixels.
+fn check_file(path: &Path, name: &str, size: f32, checker: &mut Checker, report: &mut Report) {
+    let data = fs::read(path).unwrap();
+    let faces = faetype::container::faces(&data).unwrap_or(1);
+    let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data);
+    let mut scratch = Scratch::default();
+    let (mut polygons, mut lines, mut tiling) =
+        (Polygons::default(), Vec::new(), Tiling::default());
+    for index in 0..faces {
+        let Ok(face) = Face::parse_shared(bytes.clone(), index) else {
+            continue;
+        };
+        let face = Arc::new(face);
+        let instance = FaceInstance::new(face.clone(), &[]);
+        let scale = size / f32::from(face.units_per_em());
+        let transform = [scale, 0.0, 0.0, -scale, PHASE[0], PHASE[1]];
+        let mut seen = HashSet::new();
+        for glyph in 0..face.glyph_count {
+            polygons.clear();
+            if instance
+                .polygons(glyph, transform, &mut scratch, &mut polygons)
+                .is_err()
+            {
+                continue;
+            }
+            let Some([x0, y0, x1, y1]) = polygons.bounds() else {
+                continue;
+            };
+            let mut hasher = DefaultHasher::new();
+            (&polygons.points, &polygons.ends).hash(&mut hasher);
+            if !seen.insert(hasher.finish()) {
+                report.repeats += 1;
+                continue;
+            }
+            let (left, top) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
+            let width = (-(-x1).div_euclid(UNIT) - left) as u32;
+            let height = (-(-y1).div_euclid(UNIT) - top) as u32;
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let what = || format!("{name} face {index} glyph {glyph} at {size} px");
+            for supersample in [false, true] {
+                let factor = if supersample {
+                    raster::SUPERSAMPLE as i32
+                } else {
+                    1
+                };
+                lines.clear();
+                let origin = [left * UNIT, top * UNIT];
+                if polygons
+                    .lines_within(origin, factor, &mut lines, u64::MAX)
+                    .is_none()
+                {
+                    continue;
+                }
+                if size != STRIP_SIZE {
+                    let job = (width, height, supersample);
+                    checker.check(&lines, [0, 0], job, &[0, -1], report, &what);
+                    continue;
+                }
+                tiling.build(&lines, width, height, supersample, FillRule::NonZero);
+                let side = TILE as i32 * factor * UNIT;
+                for strip in &tiling.strips {
+                    let lines = &tiling.lines[strip.lines.start as usize..strip.lines.end as usize];
+                    let at = [strip.column as i32 * side, strip.row as i32 * side];
+                    let job = (strip.tiles * TILE, TILE, supersample);
+                    checker.check(lines, at, job, &[strip.winding], report, &what);
+                }
+            }
+        }
+    }
+}
+
+/// O(as for [`check_file`] over every file at every size).
+fn main() -> ExitCode {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let data = root.join("target/data");
+    let mut files = Vec::new();
+    let mut not_run = Vec::new();
+    for set in SETS {
+        let dir = data.join(set);
+        if !dir.is_dir() {
+            not_run.push(format!("{} is absent", dir.display()));
+        }
+        font_files(&dir, &mut files);
+    }
+    font_files(&root.join("tests/fonts"), &mut files);
+    let name = |path: &Path| {
+        let relative = path
+            .strip_prefix(&data)
+            .or_else(|_| path.strip_prefix(root));
+        relative.unwrap_or(path).display().to_string()
+    };
+    let kernels = Kernel::supported();
+    // Each file at each size is a unit of work, so a file of many glyphs
+    // spreads over the CPUs.
+    let sizes = ENTRY_SIZES.into_iter().chain([STRIP_SIZE]);
+    let units: Vec<(&PathBuf, f32)> = files
+        .iter()
+        .flat_map(|path| sizes.clone().map(move |size| (path, size)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let merged = Mutex::new(Report::default());
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut checker = Checker {
+                    kernels: kernels.clone(),
+                    batch: RasterBatch::default(),
+                    cells: Vec::new(),
+                    expected: Vec::new(),
+                    out: Vec::new(),
+                };
+                let mut own = Report::default();
+                while let Some(&(path, size)) = units.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    check_file(path, &name(path), size, &mut checker, &mut own);
+                }
+                let mut merged = merged.lock().unwrap();
+                merged.passed += own.passed;
+                merged.skipped += own.skipped;
+                merged.repeats += own.repeats;
+                merged.failed.extend(own.failed);
+            });
+        }
+    });
+    let report = merged.into_inner().unwrap();
+    for reason in &not_run {
+        println!("simd: not run: {reason}");
+    }
+    for failure in report.failed.iter().take(60) {
+        println!("FAILED: {failure}");
+    }
+    let names: Vec<&str> = kernels.iter().map(|kernel| kernel.name()).collect();
+    println!(
+        "simd: {} passed, {} failed, {} not run; kernels {}; {} jobs past the scratch and {} \
+         repeated glyphs skipped",
+        report.passed,
+        report.failed.len(),
+        not_run.len(),
+        names.join(", "),
+        report.skipped,
+        report.repeats
+    );
+    if report.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

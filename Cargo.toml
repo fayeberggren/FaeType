@@ -65,6 +65,10 @@ harness = false
 name = "svg_fuzz"
 harness = false
 
+[[test]]
+name = "simd"
+harness = false
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
