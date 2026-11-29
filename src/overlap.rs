@@ -33,12 +33,14 @@ use super::flatten::Polygons;
 /// 44,763 points.
 pub const MAX_WORK: u64 = 1 << 24;
 
-type P = [i64; 2];
+type P = [i32; 2];
 
 /// The cross product of `b − a` and `c − a`: positive when `c` lies to the
 /// left of the line from `a` to `b`. Exact for 24.8 coordinates.
+#[inline(always)]
 fn orient(a: P, b: P, c: P) -> i64 {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    let d = |p: P, q: P, k: usize| i64::from(p[k]) - i64::from(q[k]);
+    d(b, a, 0) * d(c, a, 1) - d(b, a, 1) * d(c, a, 0)
 }
 
 /// Whether `p`, collinear with the segment from `a` to `b`, lies on it.
@@ -50,28 +52,52 @@ fn within(a: P, b: P, p: P) -> bool {
 }
 
 /// An edge: its points in contour order, the same ordered left to right
-/// (by x, then y) for the sweep, its contour, and its place there.
+/// (by x, then y) for the sweep, the least and greatest y of its points,
+/// its contour, and its place among the contour's `count` edges.
 #[derive(Clone, Copy, Debug)]
 struct Edge {
     start: P,
     end: P,
     left: P,
     right: P,
+    low: i32,
+    high: i32,
     contour: u32,
     index: u32,
     count: u32,
 }
 
 impl Edge {
+    /// The edge from `start` to `end`, which differ. O(1).
+    fn new(start: P, end: P, contour: u32, index: u32, count: u32) -> Edge {
+        let (left, right) = if start < end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        Edge {
+            start,
+            end,
+            left,
+            right,
+            low: start[1].min(end[1]),
+            high: start[1].max(end[1]),
+            contour,
+            index,
+            count,
+        }
+    }
+
     /// Whether `other` follows or precedes it in its contour, and if so
     /// their shared point and the two other ends.
     fn neighbor(&self, other: &Edge) -> Option<(P, P, P)> {
         if self.contour != other.contour {
             return None;
         }
-        if (self.index + 1) % self.count == other.index {
+        let next = |index: u32, count: u32| if index + 1 == count { 0 } else { index + 1 };
+        if next(self.index, self.count) == other.index {
             Some((self.end, self.start, other.end))
-        } else if (other.index + 1) % other.count == self.index {
+        } else if next(other.index, other.count) == self.index {
             Some((other.end, other.start, self.end))
         } else {
             None
@@ -81,17 +107,21 @@ impl Edge {
 
 /// Whether two edges cross or touch, other than consecutive edges at their
 /// shared point, which touch elsewhere only when one folds back along the
-/// other. O(1).
+/// other; edges whose bounding boxes are apart share no point. O(1).
+#[inline(always)]
 fn meet(e: &Edge, f: &Edge) -> bool {
+    if e.right[0] < f.left[0] || f.right[0] < e.left[0] || e.high < f.low || f.high < e.low {
+        return false;
+    }
     if let Some((shared, a, b)) = e.neighbor(f) {
         // A two-edge contour has each edge before the other: both ends are
         // shared, and the edges lie on each other.
         if e.count == 2 {
             return true;
         }
-        let along =
-            (a[0] - shared[0]) * (b[0] - shared[0]) + (a[1] - shared[1]) * (b[1] - shared[1]);
-        return orient(shared, a, b) == 0 && along > 0;
+        let along = |k: usize| i64::from(a[k]) - i64::from(shared[k]);
+        let ahead = |k: usize| i64::from(b[k]) - i64::from(shared[k]);
+        return orient(shared, a, b) == 0 && along(0) * ahead(0) + along(1) * ahead(1) > 0;
     }
     let (a, b, c, d) = (e.start, e.end, f.start, f.end);
     let (d1, d2) = (orient(c, d, a), orient(c, d, b));
@@ -114,6 +144,7 @@ struct Budget {
 impl Budget {
     /// Counts `units` before they are done: false once that passes the
     /// limit. O(1).
+    #[inline(always)]
     fn charge(&mut self, units: u64) -> bool {
         self.spent = self.spent.saturating_add(units);
         self.spent <= self.limit
@@ -133,11 +164,12 @@ pub fn overlaps(outline: &Polygons) -> bool {
 /// of its sort ([`sweep_cost`]), charged before any edge is built, an
 /// active edge passed at each event, a point of the areas, a box tested
 /// as a container, an edge a ray crosses or passes, and a step of sorting
-/// the contours and taking their windings. It holds 16 bytes a contour
-/// until the sweeps' charge passes, and only then about 128 bytes an edge
-/// and 72 a contour. O(min(s log s + s × a + c² + k × s, `limit`)) for s
-/// edges, at most a active at once in the sweep, c contours, whose
-/// bounding boxes are compared pairwise, and k pairs of nested boxes.
+/// the contours and taking their windings. It holds 20 bytes a contour
+/// until the sweeps' charge passes, and only then about 72 bytes an edge,
+/// 88 where its events take 128 bits, and 76 a contour. O(min(s log s +
+/// s × a + c² + k × s, `limit`)) for s edges, at most a active at once in
+/// the sweep, c contours, whose bounding boxes are compared pairwise, and
+/// k pairs of nested boxes.
 pub fn overlaps_within(outline: &Polygons, limit: u64) -> (bool, u64) {
     let mut budget = Budget { spent: 0, limit };
     let overlap = test(outline, &mut budget);
@@ -147,33 +179,44 @@ pub fn overlaps_within(outline: &Polygons, limit: u64) -> (bool, u64) {
 /// [`overlaps_within`]'s test, true once `budget` would pass its limit.
 /// O(as for [`overlaps_within`]).
 fn test(outline: &Polygons, budget: &mut Budget) -> bool {
-    let contours = outline.ends.len();
+    let count = outline.ends.len();
     // The boxes, and the edges of positive length counted, not yet built:
     // all of them, and the sweeps of each contour alone.
-    if !budget.charge((outline.points.len() + contours) as u64) {
+    if !budget.charge((outline.points.len() + count) as u64) {
         return true;
     }
-    let mut boxes: Vec<[i32; 4]> = Vec::with_capacity(contours);
+    // Each contour's bounding box and edges.
+    let mut boxes: Vec<([i32; 4], u32)> = Vec::with_capacity(count);
     let (mut total, mut apart) = (0, 0);
     for points in outline.contours() {
-        let n = points.len();
-        let edges = (0..n).filter(|&i| points[i] != points[(i + 1) % n]).count() as u64;
-        total += edges;
-        apart += sweep_cost(edges);
-        boxes.push(points.iter().fold(
-            [i32::MAX, i32::MAX, i32::MIN, i32::MIN],
-            |[x0, y0, x1, y1], &[x, y]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
-        ));
+        let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        let mut edges = 0;
+        let mut last = points.last().copied();
+        for &point in points {
+            let [x, y] = point;
+            bounds = [
+                bounds[0].min(x),
+                bounds[1].min(y),
+                bounds[2].max(x),
+                bounds[3].max(y),
+            ];
+            edges += u32::from(last != Some(point));
+            last = Some(point);
+        }
+        total += u64::from(edges);
+        apart += sweep_cost(u64::from(edges));
+        boxes.push((bounds, edges));
     }
     // 1. Crossings, all contours together when any two boxes meet.
     let meets =
         |a: &[i32; 4], b: &[i32; 4]| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
     let mut any_meet = false;
-    for i in 0..contours {
-        if !budget.charge((contours - i - 1) as u64) {
+    for i in 0..count {
+        if !budget.charge((count - i - 1) as u64) {
             return true;
         }
-        if (i + 1..contours).any(|j| meets(&boxes[i], &boxes[j])) {
+        let a = &boxes[i].0;
+        if boxes[i + 1..].iter().any(|(b, _)| meets(a, b)) {
             any_meet = true;
             break;
         }
@@ -182,46 +225,32 @@ fn test(outline: &Polygons, budget: &mut Budget) -> bool {
     if !budget.charge(if any_meet { sweep_cost(total) } else { apart }) {
         return true;
     }
+    // Each contour's edges in turn, its first point to the next and its
+    // last back to the first, those of no length left out.
     let mut edges: Vec<Edge> = Vec::with_capacity(total as usize);
-    let mut ranges = Vec::with_capacity(contours);
-    for (contour, points) in outline.contours().enumerate() {
+    let mut ranges = Vec::with_capacity(count);
+    for ((contour, points), &(_, n)) in outline.contours().enumerate().zip(&boxes) {
         let first = edges.len();
-        let n = points.len();
-        for index in 0..n {
-            let start = points[index].map(i64::from);
-            let end = points[(index + 1) % n].map(i64::from);
-            if start == end {
-                continue;
+        if let Some(&point) = points.first() {
+            let mut start = point;
+            for &end in points[1..].iter().chain([&point]) {
+                if start != end {
+                    let index = (edges.len() - first) as u32;
+                    edges.push(Edge::new(start, end, contour as u32, index, n));
+                }
+                start = end;
             }
-            let (left, right) = if start < end {
-                (start, end)
-            } else {
-                (end, start)
-            };
-            edges.push(Edge {
-                start,
-                end,
-                left,
-                right,
-                contour: contour as u32,
-                index: 0,
-                count: 0,
-            });
-        }
-        let count = (edges.len() - first) as u32;
-        for (index, edge) in edges[first..].iter_mut().enumerate() {
-            edge.index = index as u32;
-            edge.count = count;
         }
         ranges.push(first..edges.len());
     }
+    let mut events = Vec::new();
     if any_meet {
-        if sweep(&edges, budget) {
+        if sweep(&edges, &mut events, budget) {
             return true;
         }
     } else if ranges
         .iter()
-        .any(|range| sweep(&edges[range.clone()], budget))
+        .any(|range| sweep(&edges[range.clone()], &mut events, budget))
     {
         return true;
     }
@@ -232,27 +261,30 @@ fn test(outline: &Polygons, budget: &mut Budget) -> bool {
     let areas: Vec<i64> = outline
         .contours()
         .map(|points| {
-            let n = points.len();
-            (0..n)
-                .map(|i| {
-                    let [x0, y0] = points[i].map(i64::from);
-                    let [x1, y1] = points[(i + 1) % n].map(i64::from);
-                    x0 * y1 - x1 * y0
-                })
-                .sum()
+            let Some(&first) = points.first() else {
+                return 0;
+            };
+            let mut from = first.map(i64::from);
+            let mut area = 0;
+            for &point in points[1..].iter().chain([&first]) {
+                let [x1, y1] = point.map(i64::from);
+                area += from[0] * y1 - x1 * from[1];
+                from = [x1, y1];
+            }
+            area
         })
         .collect();
-    let mut parent: Vec<Option<usize>> = vec![None; contours];
+    let mut parent: Vec<Option<usize>> = vec![None; count];
     for (inner, points) in outline.contours().enumerate() {
-        let Some(&first) = points.first() else {
+        let Some(&v) = points.first() else {
             continue;
         };
-        if !budget.charge(contours as u64) {
+        if !budget.charge(count as u64) {
             return true;
         }
-        let v = first.map(i64::from);
-        for outer in 0..contours {
-            let (a, b) = (&boxes[outer], &boxes[inner]);
+        let b = &boxes[inner].0;
+        for outer in 0..count {
+            let a = &boxes[outer].0;
             let contains =
                 outer != inner && a[0] <= b[0] && a[1] <= b[1] && b[2] <= a[2] && b[3] <= a[3];
             if !contains {
@@ -271,12 +303,12 @@ fn test(outline: &Polygons, budget: &mut Budget) -> bool {
         }
     }
     // 3. Winding, parents first: containers have the larger areas.
-    if !budget.charge(contours as u64 * (1 + u64::from(usize::BITS - contours.leading_zeros()))) {
+    if !budget.charge(count as u64 * (1 + u64::from(usize::BITS - count.leading_zeros()))) {
         return true;
     }
-    let mut order: Vec<usize> = (0..contours).collect();
+    let mut order: Vec<usize> = (0..count).collect();
     order.sort_by_key(|&contour| std::cmp::Reverse(areas[contour].abs()));
-    let mut winding = vec![0i64; contours];
+    let mut winding = vec![0i64; count];
     let mut sign = 0;
     for contour in order {
         let base = parent[contour].map_or(0, |parent| winding[parent]);
@@ -318,23 +350,74 @@ fn sweep_cost(edges: u64) -> u64 {
     events * (1 + u64::from(u64::BITS - events.leading_zeros()))
 }
 
+/// The bits a value up to `max` takes. O(1).
+fn bits(max: u64) -> u32 {
+    u64::BITS - max.leading_zeros()
+}
+
 /// Whether any two of `edges` meet, by a Shamos–Hoey sweep from left to
-/// right: at each event point insertions come before removals, so edges
-/// that only touch there are still compared; true too once `budget`, which
-/// its caller has charged its events and their sort ([`sweep_cost`]),
-/// would pass its limit. O(s log s + min(s × a, limit)).
-fn sweep(edges: &[Edge], budget: &mut Budget) -> bool {
-    // Events: the edge, and whether it is removed, at its left or right
-    // point.
-    let mut events: Vec<(P, bool, u32)> = Vec::with_capacity(2 * edges.len());
-    for (index, edge) in edges.iter().enumerate() {
-        events.push((edge.left, false, index as u32));
-        events.push((edge.right, true, index as u32));
+/// right, its events in `events`' allocation: at each event point
+/// insertions come before removals, so edges that only touch there are
+/// still compared; true too once `budget`, which its caller has charged
+/// its events and their sort ([`sweep_cost`]), would pass its limit. Each
+/// event is a key that sorts as its point, by x then y, then whether it is
+/// a removal, then its edge: in 64 bits relative to the edges' least
+/// point where that fits, as for any glyph within an atlas entry, else in
+/// 128. O(s log s + min(s × a, limit)).
+fn sweep(edges: &[Edge], events: &mut Vec<u64>, budget: &mut Budget) -> bool {
+    let Some(first) = edges.first() else {
+        return false;
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = (first.left[0], first.low, first.left[0], first.high);
+    for edge in edges {
+        (x0, x1) = (x0.min(edge.left[0]), x1.max(edge.right[0]));
+        (y0, y1) = (y0.min(edge.low), y1.max(edge.high));
     }
-    events.sort_unstable();
+    let span = |low: i32, high: i32| (i64::from(high) - i64::from(low)) as u64;
+    let (xbits, ybits) = (bits(span(x0, x1)), bits(span(y0, y1)));
+    let ibits = bits(edges.len() as u64);
+    if xbits + ybits + 1 + ibits <= u64::BITS {
+        let key = |p: P, remove: bool, index: usize| {
+            let x = span(x0, p[0]) << (ybits + 1 + ibits);
+            let y = span(y0, p[1]) << (1 + ibits);
+            x | y | u64::from(remove) << ibits | index as u64
+        };
+        events.clear();
+        events.reserve(2 * edges.len());
+        for (index, edge) in edges.iter().enumerate() {
+            events.push(key(edge.left, false, index));
+            events.push(key(edge.right, true, index));
+        }
+        events.sort_unstable();
+        let mask = (1u64 << ibits) - 1;
+        let order = events
+            .iter()
+            .map(|&key| ((key >> ibits) & 1 == 1, (key & mask) as u32));
+        walk(edges, order, budget)
+    } else {
+        let key = |p: P, remove: bool, index: usize| {
+            let x = u128::from(span(x0, p[0])) << 96;
+            let y = u128::from(span(y0, p[1])) << 64;
+            x | y | u128::from(remove) << 32 | index as u128
+        };
+        let mut wide: Vec<u128> = Vec::with_capacity(2 * edges.len());
+        for (index, edge) in edges.iter().enumerate() {
+            wide.push(key(edge.left, false, index));
+            wide.push(key(edge.right, true, index));
+        }
+        wide.sort_unstable();
+        let order = wide.iter().map(|&key| ((key >> 32) & 1 == 1, key as u32));
+        walk(edges, order, budget)
+    }
+}
+
+/// [`sweep`]'s walk over its events in `order`, each whether it removes
+/// its edge, and the edge. O(e × a) for e events and at most a edges
+/// active at once.
+fn walk(edges: &[Edge], order: impl Iterator<Item = (bool, u32)>, budget: &mut Budget) -> bool {
     // Active edges from below to above along the sweep line.
     let mut active: Vec<u32> = Vec::new();
-    for (point, remove, index) in events {
+    for (remove, index) in order {
         // Finding, inserting, or removing an edge passes the active ones.
         if !budget.charge(active.len() as u64) {
             return true;
@@ -353,11 +436,19 @@ fn sweep(edges: &[Edge], budget: &mut Budget) -> bool {
             }
             continue;
         }
+        let point = edge.left;
         // Whether active edge `a` lies below the new edge where it starts:
         // `point` left of `a`, or on its line with the new edge's other end
-        // left of it; collinear ties go by index.
+        // left of it; collinear ties go by index. An active edge spans the
+        // point's x, so a point above or below all of it is so of its line.
         let below = |a: u32| -> bool {
             let other = &edges[a as usize];
+            if point[1] > other.high {
+                return true;
+            }
+            if point[1] < other.low {
+                return false;
+            }
             let side = orient(other.left, other.right, point);
             if side != 0 {
                 return side > 0;
@@ -487,31 +578,13 @@ mod tests {
         let mut edges = Vec::new();
         for (contour, points) in outline.contours().enumerate() {
             let n = points.len();
-            let first = edges.len();
-            for index in 0..n {
-                let start = points[index].map(i64::from);
-                let end = points[(index + 1) % n].map(i64::from);
-                if start != end {
-                    let (left, right) = if start < end {
-                        (start, end)
-                    } else {
-                        (end, start)
-                    };
-                    edges.push(Edge {
-                        start,
-                        end,
-                        left,
-                        right,
-                        contour: contour as u32,
-                        index: 0,
-                        count: 0,
-                    });
-                }
-            }
-            let count = (edges.len() - first) as u32;
-            for (index, edge) in edges[first..].iter_mut().enumerate() {
-                edge.index = index as u32;
-                edge.count = count;
+            let ends: Vec<(P, P)> = (0..n)
+                .map(|index| (points[index], points[(index + 1) % n]))
+                .filter(|(start, end)| start != end)
+                .collect();
+            for (index, &(start, end)) in ends.iter().enumerate() {
+                let count = ends.len() as u32;
+                edges.push(Edge::new(start, end, contour as u32, index as u32, count));
             }
         }
         (0..edges.len()).any(|i| (i + 1..edges.len()).any(|j| meet(&edges[i], &edges[j])))
