@@ -13,7 +13,7 @@
 //! repeated points, which would be zero-length lines, are dropped.
 
 use super::outline::{Command, Point};
-use super::raster::{Line, UNIT, line_work, push_line};
+use super::raster::{Line, UNIT, push_line};
 
 /// The flattening tolerance in device pixels.
 pub const TOLERANCE: f64 = 1.0 / 16.0;
@@ -58,10 +58,11 @@ impl Polygons {
 
     /// Appends every edge, moved by −`origin` units and scaled by `factor`,
     /// to `out`, each split within the rasterizer's extent, stopping once
-    /// the work of walking the lines ([`line_work`]) passes `limit`, for
-    /// edges whose extent untrusted data sets: that work, `None` when it
-    /// stopped, `out` then holding the lines so far. O(p + min(n, limit))
-    /// for p points and n lines.
+    /// the work of walking the lines
+    /// ([`line_work`](crate::raster::line_work)) passes `limit`, for edges
+    /// whose extent untrusted data sets: that work, `None` when it stopped,
+    /// `out` then holding the lines so far. O(p + min(n, limit)) for p
+    /// points and n lines.
     pub fn lines_within(
         &self,
         origin: [i32; 2],
@@ -72,16 +73,18 @@ impl Polygons {
         let at = |[x, y]: [i32; 2]| [(x - origin[0]) * factor, (y - origin[1]) * factor];
         let mut work = 0u64;
         for contour in self.contours() {
-            for (index, &point) in contour.iter().enumerate() {
-                let next = contour[(index + 1) % contour.len()];
-                let start = out.len();
-                push_line(out, at(point), at(next));
-                work = out[start..]
-                    .iter()
-                    .fold(work, |work, line| work.saturating_add(line_work(line)));
+            let Some((&start, rest)) = contour.split_first() else {
+                continue;
+            };
+            let start = at(start);
+            let mut from = start;
+            // Each point to the next, the last back to the first.
+            for to in rest.iter().map(|&point| at(point)).chain([start]) {
+                work = work.saturating_add(push_line(out, from, to));
                 if work > limit {
                     return None;
                 }
+                from = to;
             }
         }
         Some(work)

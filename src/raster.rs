@@ -292,21 +292,20 @@ impl Path {
         };
         let first = out.len();
         let mut walked = 0u64;
-        let mut start = 0;
-        for &end in &self.0.ends {
-            let contour = &self.0.points[start..end];
-            start = end;
-            for (index, &point) in contour.iter().enumerate() {
-                let next = contour[(index + 1) % contour.len()];
-                let piece = out.len();
-                push_line(out, at(point), at(next));
-                walked = out[piece..].iter().fold(walked, |walked, line| {
-                    walked.saturating_add(line_work(line))
-                });
+        for contour in self.contours() {
+            let Some((&start, rest)) = contour.split_first() else {
+                continue;
+            };
+            let start = at(start);
+            let mut from = start;
+            // Each point to the next, the last back to the first.
+            for to in rest.iter().map(|&point| at(point)).chain([start]) {
+                walked = walked.saturating_add(push_line(out, from, to));
                 if walked > limit {
                     out.truncate(first);
                     return false;
                 }
+                from = to;
             }
         }
         let filled = crate::strips::fill_work(
@@ -342,8 +341,28 @@ impl Hash for Path {
 
 /// Appends the line from `a` to `b` to `out`, split into equal pieces,
 /// their ends rounded to nearest, so neither extent of a piece passes
-/// [`MAX_EXTENT`]. O(n) for n pieces.
-pub fn push_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) {
+/// [`MAX_EXTENT`]; returns the work of walking the pieces ([`line_work`]).
+/// O(n) for n pieces.
+#[inline]
+pub fn push_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    if dx.unsigned_abs() > MAX_EXTENT as u32 || dy.unsigned_abs() > MAX_EXTENT as u32 {
+        return split_line(out, a, b);
+    }
+    let line = Line {
+        x0: a[0],
+        y0: a[1],
+        x1: b[0],
+        y1: b[1],
+    };
+    out.push(line);
+    line_work(&line)
+}
+
+/// [`push_line`] of a line that takes more than one piece. O(n) for n
+/// pieces.
+#[inline(never)]
+fn split_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
     let (dx, dy) = (i64::from(b[0] - a[0]), i64::from(b[1] - a[1]));
     let limit = i64::from(MAX_EXTENT);
     let pieces = ((dx.abs() + limit - 1) / limit)
@@ -353,16 +372,20 @@ pub fn push_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) {
     let along =
         |base: i32, d: i64, i: i64| base + (2 * d * i + pieces).div_euclid(2 * pieces) as i32;
     let mut from = a;
+    let mut work = 0u64;
     for i in 1..=pieces {
         let to = [along(a[0], dx, i), along(a[1], dy, i)];
-        out.push(Line {
+        let line = Line {
             x0: from[0],
             y0: from[1],
             x1: to[0],
             y1: to[1],
-        });
+        };
+        out.push(line);
+        work = work.saturating_add(line_work(&line));
         from = to;
     }
+    work
 }
 
 /// A line as accumulation walks it within its job's rows: from its top
