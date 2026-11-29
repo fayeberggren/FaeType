@@ -1060,20 +1060,19 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
     if colour == text_face {
         failures.push("Noto Color Emoji is the text face".into());
     }
-    let _ = fs::remove_dir_all(&dir);
     // A collection without a face that loads draws nothing: the text
     // still lays out in lines with cursors and carets, and re-breaks.
     let (empty, empty_dir) = harfbuzz_collection(fonts, &[])?;
     let text = "Hello world\nagain \u{2049}\u{fe0f}";
-    let mut style = style(&[], 400.0, Vec::new(), "");
-    style.faces = Faces::Families(Families {
+    let mut nothing = style(&[], 400.0, Vec::new(), "");
+    nothing.faces = Faces::Families(Families {
         collection: empty,
         query: Query::family("Open Sans"),
         variations: Vec::new(),
     });
     let spans = [StyleSpan {
         range: 0..text.len(),
-        style,
+        style: nothing.clone(),
     }];
     let one = NonZeroUsize::new(1);
     let mut layout = ParagraphLayout::new(text, &spans, 0.0, None, one, Align::Justify);
@@ -1101,19 +1100,47 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         || glyphs != 0
         || layout.lines().len() != 2
         || runs != 0
-        || caret.x != 0.0
         || hit.offset > text.len()
     {
         failures.push(format!(
-            "without faces: {lines} lines, {glyphs} glyphs, then {:?}, {runs} runs, caret at {}, {hit:?}",
+            "without faces: {lines} lines, {glyphs} glyphs, then {:?}, {runs} runs, {hit:?}",
             layout
                 .lines()
                 .iter()
                 .map(|l| l.range.clone())
-                .collect::<Vec<_>>(),
-            caret.x
+                .collect::<Vec<_>>()
         ));
     }
+    // After "Hello " in Open Sans, "world" without a face advances
+    // nothing: the carets step right through "Hello ", then all stand
+    // where it ends.
+    let mixed = "Hello world";
+    let spans = [
+        StyleSpan {
+            range: 0..6,
+            style: style(&["Open Sans"], 400.0, Vec::new(), ""),
+        },
+        StyleSpan {
+            range: 6..mixed.len(),
+            style: nothing,
+        },
+    ];
+    let layout = ParagraphLayout::new(mixed, &spans, f32::INFINITY, None, None, Align::Start);
+    count += 1;
+    let xs: Vec<f32> = (0..=mixed.len())
+        .map(|offset| {
+            let cursor = Cursor {
+                offset,
+                affinity: Affinity::Downstream,
+            };
+            layout.caret(cursor).primary.x
+        })
+        .collect();
+    let rising = xs[..=6].windows(2).all(|pair| pair[0] < pair[1]);
+    if xs[0] != 0.0 || !rising || xs[6..].iter().any(|&x| x != xs[6]) {
+        failures.push(format!("Open Sans, then no face: carets at {xs:?}"));
+    }
+    let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_dir);
     Some(if failures.is_empty() {
         Ok(format!("{count} clusters in the faces discovery matches"))
