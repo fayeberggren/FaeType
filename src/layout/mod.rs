@@ -56,12 +56,19 @@ pub struct Style {
 
 impl Style {
     /// Whether text in `self` and in `other` shapes alike: they differ at
-    /// most in colour and decoration. O(faces + families + features +
-    /// language).
+    /// most in colour, decoration, and the feature ranges shaping ignores.
+    /// O(faces + families + features + language).
     fn shapes_like(&self, other: &Style) -> bool {
+        let settings = |style: &Style| {
+            style
+                .features
+                .iter()
+                .map(|f| (f.tag, f.value))
+                .collect::<Vec<_>>()
+        };
         self.faces == other.faces
             && pixels(self) == pixels(other)
-            && self.features == other.features
+            && settings(self) == settings(other)
             && self.language == other.language
     }
 }
