@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | The shared-cache row, whose operation is not built; measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 20 measurements at each x86-64 level, which the budget file marks `over` where they fail, 17 take 1.06 to 10.5 times their ceilings at `x86-64-v3` and 16 take 1.2 to 9.2 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 17 take 1.06 to 10.5 times their ceilings at `x86-64-v3` and 16 take 1.2 to 9.2 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -885,6 +885,7 @@ change that regenerates the tables and runs every conformance file.
 | `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor |
 | `stroke(path, style, transform, tolerance) -> (Path, u64)` | [Stroker](#stroker) |
 | `raster::gpu::{Kernel, Push, plan, coverage}` | The GPU executor's SPIR-V modules, push constants, and each sequence's clear, dispatches, and copies |
+| `shared::SharedCache` | The shared cache: `open(dir)`, `begin_frame(now)`, `find(file, key)` and `insert` on atlas glyph keys, `publish`, `close` |
 | `SvgDocument::parse(bytes, limits)`, `size()`, `render(transform, area)` | SVG into an RGBA picture through the paint pipeline |
 
 ## Failure modes
@@ -909,8 +910,8 @@ change that regenerates the tables and runs every conformance file.
 Budgets are P99 retired instructions. The Ceiling column binds `x86-64-v3`
 and `armv8.2-a` CPUs, and the next column `x86-64-v2` and `armv8-a` CPUs; a
 row without a value there has its Ceiling at every level. The budgets are
-not met. Every row but the shared-cache hit is measured, shaping Devanagari
-and Arabic apart, 20 measurements per x86-64 level: 17 are over their
+not met. Every row is measured, shaping Devanagari and Arabic apart, 21
+measurements per x86-64 level: 17 are over their
 ceilings at `x86-64-v3` and 16 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
@@ -970,7 +971,7 @@ lowered. What the rows count beyond their names:
 | Light grid fitting, 16 ppem | 20,000 per glyph | — | 1.6 × over | 1.7 × over |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0.7 ×) | within (0.7 ×) |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | 4.5 × over | 4.6 × over |
-| Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | Not built | Not built |
+| Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0.6 ×) | within (0.6 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 4.3 × over | 3.5 × over |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | 1.1 × over | within (0.9 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 10.5 × over | 8.9 × over |

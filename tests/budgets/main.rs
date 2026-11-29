@@ -30,6 +30,8 @@ mod counter;
 mod discovery;
 mod outlines;
 mod raster;
+#[cfg(target_os = "linux")]
+mod shared;
 mod text;
 
 use std::borrow::Cow;
@@ -76,6 +78,10 @@ struct Row {
 const COLD_SCAN: Result<Measure, &str> = Ok(discovery::cold_scan);
 #[cfg(target_os = "linux")]
 const WARM_START: Result<Measure, &str> = Ok(discovery::warm_start);
+#[cfg(target_os = "linux")]
+const SHARED_CACHE_HIT: Result<Measure, &str> = Ok(shared::shared_cache_hit);
+#[cfg(not(target_os = "linux"))]
+const SHARED_CACHE_HIT: Result<Measure, &str> = Err("the shared cache is built for Linux only");
 #[cfg(not(target_os = "linux"))]
 const COLD_SCAN: Result<Measure, &str> = Err("discovery is built for Linux only");
 #[cfg(not(target_os = "linux"))]
@@ -160,7 +166,7 @@ const ROWS: [Row; 21] = [
         unit: "",
         ceiling: Some(900.0),
         fallback: None,
-        measure: Err("the shared cache is not built (docs/design.md, Status)"),
+        measure: SHARED_CACHE_HIT,
     },
     Row {
         key: "raster-latin",

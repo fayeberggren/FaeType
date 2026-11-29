@@ -36,7 +36,7 @@ when a committed table differs from what the data gives.
 
 | Suite | Checks | Data |
 |---|---|---|
-| Unit tests (`src/`) | Each module's behaviour; the GPU kernels' SPIR-V through `spirv-val` and an interpreter, against the CPU executor | `tests/fonts/`; `harfbuzz` and `katex` where the Test data table names a unit test, printing `not run` when absent |
+| Unit tests (`src/`) | Each module's behaviour; the GPU kernels' SPIR-V through `spirv-val` and an interpreter, against the CPU executor; the shared cache's strike files in temporary directories, with publisher processes and a process that never opens the cache run as child processes of the test binary, the latter watched through inotify | `tests/fonts/`; `harfbuzz` and `katex` where the Test data table names a unit test, printing `not run` when absent |
 | `tests/unicode.rs` | `src/unicode/` against the UCD conformance files | `ucd` |
 | `tests/compression.rs` | DEFLATE, zlib, gzip, and Brotli streams, whole and in pieces | `pngsuite`, `brotli`, the derived `gzip` streams |
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |

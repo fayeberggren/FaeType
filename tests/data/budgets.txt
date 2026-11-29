@@ -28,6 +28,7 @@ outline-cff2 x86-64-v3 71796 over
 fit-light x86-64-v3 32432 over
 rebreak x86-64-v3 141
 atlas-hit x86-64-v3 540 over
+shared-cache-hit x86-64-v3 548
 raster-latin x86-64-v3 107932 over
 raster-flagged x86-64-v3 120593 over
 overlap-test x86-64-v3 158232 over
@@ -49,6 +50,7 @@ outline-cff2 x86-64-v2 73564 over
 fit-light x86-64-v2 33196 over
 rebreak x86-64-v2 141
 atlas-hit x86-64-v2 549 over
+shared-cache-hit x86-64-v2 555
 raster-latin x86-64-v2 113232 over
 raster-flagged x86-64-v2 126741
 overlap-test x86-64-v2 159980 over
