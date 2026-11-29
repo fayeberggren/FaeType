@@ -47,8 +47,11 @@ ucd              file  fd9ff9eca411080085b41471bba79ae19d9db2e16924f9770b8509f1a
 icu              git   ddc6b66926bfac6036144ca9902992a0d6d50af9                          https://github.com/unicode-org/icu  /LICENSE /icu4c/source/data/brkitr/dictionaries/
 
 # Microsoft's list of invalid Indic clusters, which src/shape/vowel.rs's
-# sequences are checked against.
+# sequences are checked against, and its Universal Shaping Engine overrides
+# of the Unicode 18 Indic categories, for tools/ucd-gen/.
 ms-font-tools    file  ae9af46acaa14c0f6e991ab063cdf9501e09c04161b1e3857941de32a57b08db  https://raw.githubusercontent.com/microsoft/font-tools/27a31fa6e5ba6cbafa411beb4d80ace6c271b1fb/USE/IndicShapingInvalidCluster.txt
+ms-font-tools    file  1f1d8748ebdf3e348bf7893ea0d5f3ac2544c6448a81457063c744e6faf431fa  https://raw.githubusercontent.com/microsoft/font-tools/9dcd14bcc9d9bb634b813fe06e1aaa2bc0209a7d/USE/IndicSyllabicCategory-Additional.txt
+ms-font-tools    file  58153c312c6a14851101d109ce5978c4aa81d09ac8ad97842ab10bb5b899747d  https://raw.githubusercontent.com/microsoft/font-tools/9dcd14bcc9d9bb634b813fe06e1aaa2bc0209a7d/USE/IndicPositionalCategory-Additional.txt
 
 # HarfBuzz at the commit docs/design.md's limits cite: its API test fonts, small
 # TrueType, CFF, CFF2, and variable faces for tests/outlines.rs and

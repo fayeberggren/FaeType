@@ -1,23 +1,24 @@
 //! Regenerating the generated tables from the pinned data gives the
 //! committed files byte for byte, so generation is deterministic and the
-//! tables are current. Without every `ucd`, `icu`, and `harfbuzz` input
-//! `tools/fetch-data.lock` pins, which `tools/fetch-data.sh ucd icu
-//! harfbuzz` fetches, the suite prints "not run" and passes.
+//! tables are current. Without every `ucd`, `icu`, `harfbuzz`, and
+//! `ms-font-tools` input `tools/fetch-data.lock` pins, which
+//! `tools/fetch-data.sh ucd icu harfbuzz ms-font-tools` fetches, the suite
+//! prints "not run" and passes.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-/// The paths under the workspace root of the lock's `ucd`, `icu`, and
-/// `harfbuzz` inputs: a file's path, given or its URL's name, and a repository's
-/// checked-out paths. O(lock length).
+/// The paths under the workspace root of the lock's `ucd`, `icu`,
+/// `harfbuzz`, and `ms-font-tools` inputs: a file's path, given or its URL's
+/// name, and a repository's checked-out paths. O(lock length).
 fn inputs(root: &Path) -> Vec<PathBuf> {
     let lock = fs::read_to_string(root.join("tools/fetch-data.lock")).expect("reading the lock");
     let mut paths = Vec::new();
     for line in lock.lines().filter(|line| !line.starts_with('#')) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let &[
-            name @ ("ucd" | "icu" | "harfbuzz"),
+            name @ ("ucd" | "icu" | "harfbuzz" | "ms-font-tools"),
             kind,
             _pin,
             source,
@@ -51,7 +52,7 @@ fn main() -> ExitCode {
             .display()
             .to_string();
         println!(
-            "regenerate: not run: {shown} is missing (tools/fetch-data.sh ucd icu harfbuzz fetches it)"
+            "regenerate: not run: {shown} is missing (tools/fetch-data.sh ucd icu harfbuzz ms-font-tools fetches it)"
         );
         return ExitCode::SUCCESS;
     }

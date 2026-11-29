@@ -1,8 +1,10 @@
 //! Regenerates the committed Unicode tables in `src/unicode/tables/` from the
-//! Unicode Character Database and ICU's dictionary sources, and the language tag table in
-//! `src/shape/tables/` from HarfBuzz's `hb-ot-tag-table.hh`; the UCD,
-//! ICU's sources, and HarfBuzz's `tools/fetch-data.sh ucd icu harfbuzz`
-//! fetches into `target/data/` (`docs/testing.md`, Test data).
+//! Unicode Character Database and ICU's dictionary sources, the language tag table in
+//! `src/shape/tables/` from HarfBuzz's `hb-ot-tag-table.hh`, and the Universal
+//! Shaping Engine's category overrides there from Microsoft's font-tools; the
+//! UCD, ICU's sources, HarfBuzz's, and Microsoft's `tools/fetch-data.sh ucd icu
+//! harfbuzz ms-font-tools` fetches into `target/data/` (`docs/testing.md`, Test
+//! data).
 //!
 //! Usage: `cargo run -p ucd-gen [--check]`. With `--check` it writes
 //! nothing and fails when a committed table differs from what the data
@@ -15,6 +17,7 @@ mod props;
 mod tags;
 mod trie;
 mod ucd;
+mod universal;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,6 +60,10 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         root.join("src/shape/tables/language.rs"),
         tags::generate(&tag_text)?.into_bytes(),
     ));
+    files.push((
+        root.join("src/shape/tables/universal.rs"),
+        universal::generate(&ucd, &root.join("target/data/ms-font-tools"))?.into_bytes(),
+    ));
     // ICU's dictionary sources, by the script whose runs they break.
     let sources = root.join("target/data/icu/icu4c/source/data/brkitr/dictionaries");
     for (source, script) in [
@@ -92,7 +99,9 @@ fn main() -> ExitCode {
         Ok(files) => files,
         Err(error) => {
             eprintln!("ucd-gen: {error}");
-            eprintln!("ucd-gen: tools/fetch-data.sh ucd icu harfbuzz fetches the pinned data");
+            eprintln!(
+                "ucd-gen: tools/fetch-data.sh ucd icu harfbuzz ms-font-tools fetches the pinned data"
+            );
             return ExitCode::FAILURE;
         }
     };
