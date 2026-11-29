@@ -54,7 +54,8 @@ configuration.
 | Shared cache | — | — | All |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement | Drawing them through the atlas and paint pipeline |
 | COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's ops, the face's colour-format preference ending in the bitmap strikes; the CPU executor with every paint, composite mode, and limit | SVG-in-OpenType; drawing pictures through the atlas |
-| Stroker, SVG | — | The XML reader (`xml`) and the PNG and JPEG decoders (`image`) they use | All |
+| Stroker | `stroke` | User-space and non-scaling stroking, dashes, joins, caps, zero-length subpaths, limits | — |
+| SVG | — | The XML reader (`xml`) and the PNG and JPEG decoders (`image`) it uses | All |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
 | Budgets | — | — | The benchmarks and budget files |
@@ -603,18 +604,18 @@ a mask.
 
 ## Stroker
 
-`stroke(path, style, transform, tolerance) -> Outline` turns a centre-line path
-into a fill outline for nonzero winding. It serves SVG strokes and a caller's
+`stroke(path, style, transform, tolerance) -> Path` turns a centre-line path
+into an overlap-flagged fill outline for nonzero winding. It serves SVG strokes and a caller's
 centre-line icon paths.
 
 | Step | Design | Cost |
 |---|---|---|
-| Transform and flatten | The path is flattened, dashed, and offset in user space, with the rasteriser's tolerance divided by the transform's scale, and the finished outline is then transformed to device space, as tiny-skia's `stroke_path` does, so a non-uniform scale or skew shapes the pen and dash lengths stay in user units. `vector-effect: non-scaling-stroke` and the absolute-width mode, for icon strokes that keep their width at every size, instead transform first and offset in device space | O(output segments) |
-| Dashes | `stroke-dasharray` and `stroke-dashoffset` split each polyline by arc length; an odd-length array repeats; an array summing to 0 draws the undashed stroke | O(segments + dashes) |
+| Transform and flatten | The path is flattened, dashed, and offset in user space, with the rasteriser's tolerance divided by the transform's largest singular value, and at least 2⁻²² of the path's extent plus half the width, and the finished outline is then transformed to device space, as tiny-skia's `stroke_path` does, so a non-uniform scale or skew shapes the pen and dash lengths stay in user units. `vector-effect: non-scaling-stroke` and the absolute-width mode, for icon strokes that keep their width at every size, instead transform first and offset in device space | O(output segments) |
+| Dashes | `stroke-dasharray` and `stroke-dashoffset` split each polyline by arc length; an odd-length array repeats; an array summing to 0 draws the undashed stroke; lengths are measured along the flattened polyline, and a dash ending inside a curve ends on its chord, across the curve's direction interpolated between the chord's ends; a closed subpath's first and last dashes that meet at its start are one dash, joined there; a pattern of more than 2²⁰ steps gives an empty outline | O(segments + dashes) |
 | Offset | Each polyline segment is offset by ± half the width along its normal; the two sides become one closed contour per open subpath, or two per closed subpath | O(segments) |
-| Joins | The outer side of each vertex gets the join: `miter` (cut to `bevel` past `stroke-miterlimit` × width, default 4), `round` (an arc flattened within tolerance: ⌈θ / (2 acos(1 − tol / r))⌉ segments, or one when r ≤ tol / 2), or `bevel`. The inner side joins through the vertex, so nonzero winding fills overlaps and cusps without self-intersection removal | O(1) per vertex plus arc segments |
+| Joins | The outer side of each vertex gets the join: `miter` (cut to `bevel` past `stroke-miterlimit` × width, default 4), `round` (an arc flattened within tolerance: ⌈θ / (2 acos(1 − tol / r))⌉ segments, or one when r ≤ tol / 2), or `bevel`. The inner side joins through the vertex, so nonzero winding fills overlaps and cusps without self-intersection removal. Vertices inside a curve, and the turns between a curve's tangent and its chords, turn round within the tolerance less the cubics' share; an open end is cut across the path's direction | O(1) per vertex plus arc segments |
 | Caps | `butt`, `square` (extends half the width), `round` (half circle); a zero-length subpath draws a dot for `round` and `square` caps and nothing for `butt`, as SVG specifies | O(arc segments) |
-| Degenerate input | A subpath of zero length is found first and gets its cap, oriented along +x as SVG 2 specifies; other zero-length segments are then dropped before offsetting; a width ≤ 0 or non-finite coordinates give an empty outline | O(segments) |
+| Degenerate input | A subpath of zero length is found first and gets its cap, oriented along +x as SVG 2 specifies; other zero-length segments are then dropped before offsetting; a width or tolerance that is not positive and finite, non-finite coordinates, or a transform that is not finite or not invertible give an empty outline, as does a stroke past 2¹⁸ flattened vertices or 2²⁰ outline points | O(segments) |
 
 The outline goes to the ordinary rasteriser, so stroked and filled paths share
 coverage, the atlas, and the executors.
@@ -701,6 +702,7 @@ change that regenerates the tables and runs every conformance file.
 | Glyph missing everywhere | `.notdef` of the primary face |
 | Outline over a limit (composite depth, visits, points, or charstring operations) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit |
 | COLR or SVG over limits | Monochrome outline |
+| Stroke past its limits (2¹⁸ vertices, 2²⁰ points, 2²⁰ dash steps) | Empty outline |
 | Atlas full of glyphs used this frame | Remaining coverage glyphs drawn through sparse strips, and remaining colour glyphs from a per-frame image |
 | Corrupt index cache | Discarded and rebuilt |
 | Malformed or mismatched shared-cache strike | Ignored; the glyph is rasterised privately |
