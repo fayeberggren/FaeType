@@ -8,8 +8,9 @@
 //! where it wraps and keeping the low byte where it narrows to 8 bits;
 //! only the order of its additions differs, which integer addition does not
 //! see, so its coverage is the reference's bit for bit. The kernel is chosen
-//! once per process from the CPU's features. Accumulation scatters into the
-//! cells and stays scalar.
+//! once per process from the CPU's features, unless [`Kernel::choose`]
+//! fixes another the CPU runs first. Accumulation scatters into the cells
+//! and stays scalar.
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod aarch64;
@@ -20,6 +21,10 @@ use std::slice::ChunksExact;
 use std::sync::OnceLock;
 
 use crate::raster::{self, Job, SUPERSAMPLE};
+
+/// The kernel [`Kernel::chosen`] gives: the widest the CPU runs, set on
+/// its first use, unless [`Kernel::choose`] set another first.
+static CHOSEN: OnceLock<Kernel> = OnceLock::new();
 
 /// A resolve kernel the CPU runs. Only [`Kernel::supported`] and
 /// [`Kernel::chosen`] make one, after detecting its instructions, so
@@ -69,14 +74,22 @@ impl Kernel {
         kernels
     }
 
-    /// The widest kernel the CPU runs, chosen on first use. O(1).
+    /// The widest kernel the CPU runs, chosen on first use, unless
+    /// [`Kernel::choose`] chose another before. O(1).
     pub fn chosen() -> Kernel {
-        static CHOSEN: OnceLock<Kernel> = OnceLock::new();
         *CHOSEN.get_or_init(|| {
             *Kernel::supported()
                 .last()
                 .expect("the scalar kernel is always supported")
         })
+    }
+
+    /// Makes this kernel, one the CPU runs, the one [`Kernel::chosen`]
+    /// gives for the rest of the process, as measuring on this CPU what a
+    /// CPU of a lower level runs needs; false, changing nothing, once a
+    /// kernel has been chosen. O(1).
+    pub fn choose(self) -> bool {
+        CHOSEN.set(self).is_ok()
     }
 
     /// Its instruction set: `scalar`, `sse4.2`, `avx2`, or `neon`.

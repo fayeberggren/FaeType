@@ -73,6 +73,15 @@ fn supports_the_scalar_reference_first_and_chooses_the_widest() {
 }
 
 #[test]
+fn keeps_the_chosen_kernel_once_chosen() {
+    let first = Kernel::chosen();
+    for kernel in Kernel::supported() {
+        assert!(!kernel.choose());
+        assert_eq!(Kernel::chosen(), first);
+    }
+}
+
+#[test]
 fn matches_the_reference_on_fuzzed_cells() {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     for _ in 0..4000 {
