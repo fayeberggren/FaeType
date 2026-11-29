@@ -46,6 +46,49 @@ pub const SUPERSAMPLE: u32 = 4;
 /// coverage words together: 16 MiB.
 pub const SCRATCH: u64 = 16 << 20;
 
+/// The largest side of a glyph's or a path's raster: 2²⁰ px, within which
+/// supersampled lines stay within 32 bits and tile rows and columns
+/// within 16.
+pub const MAX_RASTER: u32 = 1 << 20;
+
+/// The most work filling one raster may take, counted before any of its
+/// jobs runs: [`line_work`] for walking its lines, and the cells its jobs
+/// resolve with the lines its strips walk ([`crate::strips::fill_work`]).
+/// 2²⁹: the heaviest glyph of the test data's real fonts at 4096 px per
+/// em, Selawik's glyph 383, overlap-flagged, 2552 × 2988 px, takes
+/// 75,039,296, a seventh of it: 31,483,296 walking its 22,316 lines,
+/// 433,312 for the 54,164 lines its strips walk, and 43,122,688 resolving
+/// its strips' 10,528 tiles.
+pub const MAX_WORK: u64 = 1 << 29;
+
+/// What each cell a line's walk crosses counts beside each cell a job
+/// resolves: walking a cell retires about 200 instructions, resolving one
+/// 14 (supersampled) to 33.
+pub const CROSSING: u64 = 8;
+
+/// The work of walking `line`: [`CROSSING`] for each cell its walk may
+/// cross, at most the rows it spans, ⌈|dy| / [`UNIT`]⌉ + 1, and the column
+/// boundaries it crosses, ⌈|dx| / [`UNIT`]⌉, from its extents. O(1).
+pub fn line_work(line: &Line) -> u64 {
+    let cells = |a: i32, b: i32| {
+        (i64::from(b) - i64::from(a))
+            .unsigned_abs()
+            .div_ceil(UNIT as u64)
+    };
+    CROSSING * (1 + cells(line.x0, line.x1) + cells(line.y0, line.y1))
+}
+
+/// The cells a `width` × `height` pixel job clears and resolves, 16 a
+/// pixel when `supersample`. O(1).
+pub fn resolve_work(width: u32, height: u32, supersample: bool) -> u64 {
+    let factor = if supersample {
+        u64::from(SUPERSAMPLE)
+    } else {
+        1
+    };
+    u64::from(width) * u64::from(height) * factor * factor
+}
+
 /// How a winding number fills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FillRule {
@@ -166,27 +209,68 @@ impl Path {
         }
     }
 
-    /// Appends its lines at `scale` to `out`, relative to the pixel
-    /// `origin`, four times as large when `supersample`, each split so
-    /// neither extent passes [`MAX_EXTENT`]. O(p + n) for p points and n
-    /// lines.
-    pub fn lines(&self, scale: f32, origin: [i32; 2], supersample: bool, out: &mut Vec<Line>) {
+    /// Appends its lines at `scale` to `out`, relative to its raster's
+    /// corner at that scale ([`Path::raster`]), four times as large when
+    /// `supersample`, each split so neither extent passes [`MAX_EXTENT`],
+    /// and when the raster is larger than an atlas entry its strips into
+    /// `tiling` ([`crate::strips::fill_work`]), which the strip path draws;
+    /// false, `out` as it was and `tiling` empty, when the raster passes
+    /// [`MAX_RASTER`] a side or filling it would pass [`MAX_WORK`], as a
+    /// stroke or path past its limits draws nothing. O(p + min(n + f,
+    /// [`MAX_WORK`])) for p points, n lines, and the fill's f.
+    #[must_use]
+    pub fn lines(
+        &self,
+        scale: f32,
+        supersample: bool,
+        out: &mut Vec<Line>,
+        tiling: &mut crate::strips::Tiling,
+    ) -> bool {
+        let raster = self.raster(scale);
+        tiling.clear();
+        if raster.width > MAX_RASTER || raster.height > MAX_RASTER {
+            return false;
+        }
         let factor = if supersample { SUPERSAMPLE as i32 } else { 1 };
         let at = |[x, y]: [f32; 2]| {
             [
-                (unit(x, scale) - origin[0] * UNIT) * factor,
-                (unit(y, scale) - origin[1] * UNIT) * factor,
+                (unit(x, scale) - raster.x * UNIT) * factor,
+                (unit(y, scale) - raster.y * UNIT) * factor,
             ]
         };
+        let first = out.len();
+        let mut walked = 0u64;
         let mut start = 0;
         for &end in &self.0.ends {
             let contour = &self.0.points[start..end];
             start = end;
             for (index, &point) in contour.iter().enumerate() {
                 let next = contour[(index + 1) % contour.len()];
+                let piece = out.len();
                 push_line(out, at(point), at(next));
+                walked = out[piece..].iter().fold(walked, |walked, line| {
+                    walked.saturating_add(line_work(line))
+                });
+                if walked > MAX_WORK {
+                    out.truncate(first);
+                    return false;
+                }
             }
         }
+        let filled = crate::strips::fill_work(
+            &out[first..],
+            raster.width,
+            raster.height,
+            supersample,
+            FillRule::NonZero,
+            tiling,
+        );
+        if walked + filled > MAX_WORK {
+            out.truncate(first);
+            *tiling = crate::strips::Tiling::default();
+            return false;
+        }
+        true
     }
 }
 
@@ -719,6 +803,7 @@ pub fn rasterize(
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::strips::Tiling;
 
     /// A line in f64 pixels and its winding direction.
     #[derive(Clone, Copy, Debug)]
@@ -1190,7 +1275,7 @@ pub mod tests {
             }
         );
         let mut lines = Vec::new();
-        path.lines(2.0, [raster.x, raster.y], false, &mut lines);
+        assert!(path.lines(2.0, false, &mut lines, &mut Tiling::default()));
         assert_eq!(lines.len(), 3);
         // 1.3 path units at 2 is 2.6 px, 0.6 px past the corner: 154 units.
         assert_eq!((lines[0].x0, lines[0].y0), (154, 0));
@@ -1205,5 +1290,92 @@ pub mod tests {
             path,
             Path::new(&[vec![[1.3, 2.0], [10.0, 2.0], [10.0, 7.9]]], true)
         );
+    }
+
+    #[test]
+    fn counts_the_cells_a_line_may_cross_and_a_job_resolves() {
+        // 300 units across, two column boundaries at most, and 1000 down,
+        // four rows spanned and one more.
+        let line = Line {
+            x0: 0,
+            y0: 0,
+            x1: 300,
+            y1: -1000,
+        };
+        assert_eq!(line_work(&line), CROSSING * (1 + 2 + 4));
+        let point = Line {
+            x0: 10,
+            y0: 5,
+            x1: 10,
+            y1: 5,
+        };
+        assert_eq!(line_work(&point), CROSSING);
+        assert_eq!(resolve_work(10, 20, false), 200);
+        assert_eq!(resolve_work(10, 20, true), 3200);
+    }
+
+    #[test]
+    fn refuses_a_path_whose_fill_passes_the_work_limit() {
+        // A zigzag of 2,000 lines, each 100 path units tall: at scale 2048
+        // each crosses 204,800 rows, 2,000 × 8 × 204,800 units of walking
+        // in all, more than 6 times the limit.
+        let zigzag: Vec<[f32; 2]> = (0..2000)
+            .map(|i| [i as f32 * 0.01, if i % 2 == 0 { 0.0 } else { 100.0 }])
+            .collect();
+        let path = Path::new(&[zigzag], true);
+        const { assert!(2000 * CROSSING * 204_800 > 6 * MAX_WORK) };
+        let sentinel = Line {
+            x0: 1,
+            y0: 2,
+            x1: 3,
+            y1: 4,
+        };
+        let mut lines = vec![sentinel];
+        let mut tiling = Tiling::default();
+        assert!(!path.lines(2048.0, false, &mut lines, &mut tiling));
+        // It left the lines as they were, having stopped once its lines,
+        // each 1024 rows of a 200-piece edge, passed the limit: about
+        // 65,400 of the whole path's 400,000.
+        assert_eq!(lines, [sentinel]);
+        assert!(lines.capacity() < 200_000, "{}", lines.capacity());
+        // At scale 1 it fills, and its raster fits an atlas entry.
+        assert!(path.lines(1.0, false, &mut lines, &mut tiling));
+        assert!(lines.len() > 2000);
+        assert!(tiling.strips.is_empty());
+    }
+
+    #[test]
+    fn refuses_a_path_whose_strips_pass_the_work_limit() {
+        // A unit square, supersampled: at scale 2²⁰ its four edges walk
+        // some 1.3 × 10⁸ units, within the limit, but its 196,606 edge
+        // tiles, the bottom edge lying on the raster's edge and touching
+        // none, resolve 4096 cells each, past it.
+        let square = Path::new(
+            &[vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]],
+            true,
+        );
+        let (mut lines, mut tiling) = (Vec::new(), Tiling::default());
+        let mut walked = 0;
+        let mut piece = |a: [i32; 2], b: [i32; 2]| {
+            let mut out = Vec::new();
+            push_line(&mut out, a, b);
+            walked += out.iter().map(line_work).sum::<u64>();
+        };
+        let side = (1 << 20) * UNIT * SUPERSAMPLE as i32;
+        for (a, b) in [([0, 0], [side, 0]), ([side, 0], [side, side])] {
+            piece(a, b);
+        }
+        assert!(2 * walked < MAX_WORK, "{walked}");
+        assert!(196_606 * resolve_work(16, 16, true) > MAX_WORK);
+        assert!(!square.lines((1 << 20) as f32, true, &mut lines, &mut tiling));
+        assert!(lines.is_empty() && tiling.strips.is_empty());
+        // At 2¹⁵ it fills as the strips it leaves for the strip path.
+        assert!(square.lines((1 << 15) as f32, true, &mut lines, &mut tiling));
+        let tiles: u32 = tiling.strips.iter().map(|strip| strip.tiles).sum();
+        assert_eq!(tiles, 2048 + 2 * 2047);
+        // Past 2²⁰ px a side it draws nothing.
+        lines.clear();
+        assert!(!square.lines((1 << 21) as f32, true, &mut lines, &mut tiling));
+        assert!(lines.is_empty() && tiling.strips.is_empty());
     }
 }

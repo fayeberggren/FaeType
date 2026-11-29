@@ -983,3 +983,63 @@ fn limits_abandon_the_picture() {
         );
     }
 }
+
+#[test]
+fn a_fill_whose_lines_pass_the_work_limit_abandons_the_picture() {
+    // A supersampled zigzag of n lines down a 1024 px picture: each line
+    // crosses 4,096 raster rows in four 1024-row pieces, 32,832 units; for
+    // 40,000 lines 1.3 × 10⁹ in all, past the limit before any band runs.
+    let zigzag = |n: i32| Shape {
+        polygons: Polygons {
+            points: (0..n)
+                .map(|i| [i * 6, if i % 2 == 0 { 0 } else { 1024 * 256 }])
+                .collect(),
+            ends: vec![n as usize],
+        },
+        rule: FillRule::NonZero,
+        supersample: true,
+    };
+    let mut lines = Vec::new();
+    let walked = zigzag(40_000)
+        .polygons
+        .lines_within([0, 0], 4, &mut lines, u64::MAX)
+        .unwrap();
+    assert!(walked > MAX_WORK, "{walked}");
+    let draw = |shape: Shape| {
+        let op = Op::Fill {
+            shape: Some(shape),
+            paint: Paint::Solid([1.0; 4]),
+        };
+        execute(&[op], area(1024, 1024), Space::Linear).map(|_| ())
+    };
+    assert_eq!(draw(zigzag(40_000)), Err(Error::Work));
+    // The charge comes before the coverage: the rasterizer stops making
+    // lines once they pass what is left, and resolves no band.
+    let extent = Bounds {
+        x0: 0,
+        y0: 0,
+        x1: 1024,
+        y1: 1024,
+    };
+    let mut rasterizer = Rasterizer::default();
+    let left = 1 << 24;
+    assert_eq!(
+        rasterizer.rasterize(&zigzag(40_000), extent, left),
+        Err(Error::Work)
+    );
+    assert!(
+        rasterizer.lines.len() < lines.len() / 64,
+        "{}",
+        rasterizer.lines.len()
+    );
+    assert!(rasterizer.cover.is_empty());
+    // 400 lines fill; a clip of the 40,000 is abandoned too.
+    assert_eq!(draw(zigzag(400)), Ok(()));
+    let mut clipped = Group::new(Mode::SourceOver);
+    clipped.clip = Some(zigzag(40_000));
+    let ops = [Op::Push(clipped), Op::Pop];
+    assert_eq!(
+        execute(&ops, area(1024, 1024), Space::Linear),
+        Err(Error::Work)
+    );
+}

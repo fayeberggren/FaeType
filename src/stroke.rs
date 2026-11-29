@@ -1065,6 +1065,7 @@ mod tests {
     use super::*;
     use crate::outline::IDENTITY;
     use crate::raster::{FillRule, rasterize};
+    use crate::strips::Tiling;
 
     /// √3 / 2 and √2 / 2: the arc points of round caps and joins at the
     /// tests' tolerance.
@@ -1134,7 +1135,7 @@ mod tests {
         let path = Path::new(contours, true);
         let raster = path.raster(1.0);
         let mut lines = Vec::new();
-        path.lines(1.0, [raster.x, raster.y], true, &mut lines);
+        assert!(path.lines(1.0, true, &mut lines, &mut Tiling::default()));
         let coverage = rasterize(raster.width, raster.height, FillRule::NonZero, true, &lines);
         let area = coverage.iter().map(|&c| f64::from(c)).sum::<f64>() / 255.0;
         (area, coverage.iter().filter(|&&c| c > 0).count())
@@ -1753,7 +1754,7 @@ mod tests {
             assert!(path.overlap());
             let raster = path.raster(1.0);
             let mut lines = Vec::new();
-            path.lines(1.0, [raster.x, raster.y], true, &mut lines);
+            assert!(path.lines(1.0, true, &mut lines, &mut Tiling::default()));
             let coverage = rasterize(raster.width, raster.height, FillRule::NonZero, true, &lines);
             // The exact rectangle, from the end points and the width.
             let (a, b) = (

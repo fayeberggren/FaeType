@@ -42,7 +42,10 @@ pub use gradient::{
 
 use crate::flatten::Polygons;
 use crate::image::color::srgb_decode;
-use crate::raster::{CpuRasterizer, FillRule, Line, Raster, RasterBatch, SCRATCH, UNIT};
+use crate::raster::{
+    CROSSING, CpuRasterizer, FillRule, Line, Raster, RasterBatch, SCRATCH, UNIT, line_work,
+    resolve_work,
+};
 use gradient::Shader;
 
 /// The deepest groups nest.
@@ -57,8 +60,11 @@ pub const MEMORY: u64 = 64 << 20;
 
 /// The most pixel operations one picture may take, each pixel a fill
 /// shades, a layer clears or composites, or a raster cell its coverage
-/// resolves: 2³⁰, a template choice, about 64 passes over a picture of
-/// [`MAX_SIDE`]² pixels.
+/// resolves, and [`CROSSING`] for each cell a coverage line's walk crosses
+/// ([`line_work`]) and for each line each band of coverage rows after the
+/// first sets up, charged before the coverage is rasterized: 2³⁰, a
+/// template choice, about 64 passes over a picture of [`MAX_SIDE`]²
+/// pixels.
 pub const MAX_WORK: u64 = 1 << 30;
 
 /// `v` clamped to 0 to 1, NaN as 0. O(1).
@@ -377,11 +383,22 @@ struct Rasterizer {
 
 impl Rasterizer {
     /// Rasterizes `shape` within `extent` into `cover`, returning the
-    /// pixels it may cover there, `None` when none. O(l × b + c + p) for
-    /// l lines, b bands of rows that fit the path renderer's scratch, c
-    /// cells crossed, and p raster pixels.
-    fn rasterize(&mut self, shape: &Shape, extent: Bounds) -> Option<Bounds> {
-        let [x0, y0, x1, y1] = shape.polygons.bounds()?;
+    /// pixels it may cover there and the work it took, `None` when none:
+    /// [`line_work`] for its lines, [`CROSSING`] for each line each band
+    /// of rows after the first sets up, and the cells resolved, all counted
+    /// before any band runs; [`Error::Work`], `cover` then unchanged, when
+    /// that would pass `left`. O(l × b + min(c + p, left)) for l lines, b
+    /// bands of rows that fit the path renderer's scratch, c cells
+    /// crossed, and p raster pixels.
+    fn rasterize(
+        &mut self,
+        shape: &Shape,
+        extent: Bounds,
+        left: u64,
+    ) -> Result<Option<(Bounds, u64)>, Error> {
+        let Some([x0, y0, x1, y1]) = shape.polygons.bounds() else {
+            return Ok(None);
+        };
         let bounds = Bounds {
             x0: x0.div_euclid(UNIT),
             y0: y0.div_euclid(UNIT),
@@ -390,7 +407,7 @@ impl Rasterizer {
         }
         .intersect(&extent);
         if bounds.is_empty() {
-            return None;
+            return Ok(None);
         }
         let factor = if shape.supersample {
             crate::raster::SUPERSAMPLE as i32
@@ -410,19 +427,37 @@ impl Rasterizer {
                 ((i64::from(y) - origin[1]) * i64::from(factor)) as f64,
             ]
         };
+        let mut work = resolve_work(width as u32, height as u32, shape.supersample);
+        if work > left {
+            return Err(Error::Work);
+        }
         self.lines.clear();
         for contour in shape.polygons.contours() {
             for (index, &point) in contour.iter().enumerate() {
                 let next = contour[(index + 1) % contour.len()];
+                let start = self.lines.len();
                 clip_edge(at(point), at(next), right, bottom, &mut self.lines);
+                work = self.lines[start..]
+                    .iter()
+                    .fold(work, |work, line| work.saturating_add(line_work(line)));
+                if work > left {
+                    return Err(Error::Work);
+                }
             }
         }
-        self.cover.clear();
-        self.cover.resize(width * height, 0);
-        // Bands of rows whose cells and coverage words fit the scratch.
+        // Bands of rows whose cells and coverage words fit the scratch,
+        // each setting up every line's walk, which it takes only within its
+        // rows.
         let f = factor as usize;
         let words_per_row = width * f * f + width.div_ceil(4);
         let band = ((SCRATCH as usize / 4) / words_per_row).clamp(1, height);
+        let bands = height.div_ceil(band) as u64;
+        work = work.saturating_add(CROSSING * self.lines.len() as u64 * (bands - 1));
+        if work > left {
+            return Err(Error::Work);
+        }
+        self.cover.clear();
+        self.cover.resize(width * height, 0);
         for top in (0..height).step_by(band) {
             let rows = band.min(height - top);
             self.batch.clear();
@@ -438,18 +473,8 @@ impl Rasterizer {
             self.executor
                 .job(&self.batch, 0, &mut self.cover[top * width..], width);
         }
-        Some(bounds)
+        Ok(Some((bounds, work)))
     }
-}
-
-/// The raster cells a shape's coverage within `bounds` takes. O(1).
-fn cells(bounds: &Bounds, shape: &Shape) -> u64 {
-    let factor = if shape.supersample {
-        u64::from(crate::raster::SUPERSAMPLE * crate::raster::SUPERSAMPLE)
-    } else {
-        1
-    };
-    bounds.area() * factor
 }
 
 /// Appends the edge from `a` to `b`, in raster units from a box's corner,
@@ -602,9 +627,9 @@ impl Executor {
         let extent = self.top().extent;
         let bounds = match shape {
             None => extent,
-            Some(shape) => match self.raster.rasterize(shape, extent) {
-                Some(bounds) => {
-                    self.spend(cells(&bounds, shape))?;
+            Some(shape) => match self.raster.rasterize(shape, extent, self.left())? {
+                Some((bounds, work)) => {
+                    self.spend(work)?;
                     bounds
                 }
                 None => return Ok(()),
@@ -642,6 +667,11 @@ impl Executor {
         Ok(())
     }
 
+    /// The pixel operations left of [`MAX_WORK`].
+    fn left(&self) -> u64 {
+        MAX_WORK.saturating_sub(self.work)
+    }
+
     /// Charges `operations` pixel operations against [`MAX_WORK`].
     fn spend(&mut self, operations: u64) -> Result<(), Error> {
         self.work += operations;
@@ -672,9 +702,9 @@ impl Executor {
             Some(shape) => {
                 // Coverage within the parent's extent, at most MAX_SIDE²
                 // bytes, charged with the layer below.
-                match self.raster.rasterize(shape, parent) {
-                    Some(bounds) => {
-                        self.spend(cells(&bounds, shape))?;
+                match self.raster.rasterize(shape, parent, self.left())? {
+                    Some((bounds, work)) => {
+                        self.spend(work)?;
                         (bounds, Some(self.raster.cover.clone()))
                     }
                     None => (Bounds::EMPTY, Some(Vec::new())),

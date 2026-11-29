@@ -12,10 +12,15 @@
 //! winding is the same in all its pixel rows: the covers of the strips
 //! left of it, summed over the tile row's height, divided by that height.
 //! A gap the fill rule fills is a span, drawn solid.
+//!
+//! [`fill_work`] counts what filling a raster takes in whichever form the
+//! path renderer fills it, so its producers can bound it
+//! ([`crate::raster::MAX_WORK`]) before any job runs.
 
 use std::ops::Range;
 
-use super::raster::{FillRule, Line, SUPERSAMPLE, UNIT};
+use super::atlas::MAX_ENTRY;
+use super::raster::{CROSSING, FillRule, Line, SUPERSAMPLE, UNIT, resolve_work};
 
 /// A tile's side in pixels.
 pub const TILE: u32 = 16;
@@ -79,6 +84,13 @@ fn floor(n: i64, d: i64) -> i64 {
 }
 
 impl Tiling {
+    /// Empties its strips, spans, and lines, keeping its allocations.
+    pub fn clear(&mut self) {
+        self.strips.clear();
+        self.spans.clear();
+        self.lines.clear();
+    }
+
     /// Tiles `lines`, in raster units relative to the corner of a `width`
     /// × `height` pixel raster, four times as large when `supersample`,
     /// into strips and the spans `rule` fills. O(l + h + s) for l lines, h
@@ -196,6 +208,38 @@ impl Tiling {
     }
 }
 
+/// The work of filling `lines`, in raster units from the corner of a
+/// `width` × `height` pixel raster and four times as large when
+/// `supersample`, as the path renderer fills it, besides walking each line
+/// once ([`crate::raster::line_work`]): one job of the raster's cells,
+/// `tiling` left empty, when both its sides fit an atlas entry
+/// ([`MAX_ENTRY`]), even where it draws as strips, which take at most the
+/// walk and 2²⁰ cells more; else the strips `tiling` builds under `rule`
+/// for the strip path to draw, [`CROSSING`] for each line a strip walks
+/// and the cells of the strips' tiles, which hold 56 bytes or so for each
+/// such line. O(1) for a raster that fits an entry, else as for
+/// [`Tiling::build`].
+pub fn fill_work(
+    lines: &[Line],
+    width: u32,
+    height: u32,
+    supersample: bool,
+    rule: FillRule,
+    tiling: &mut Tiling,
+) -> u64 {
+    if width <= MAX_ENTRY && height <= MAX_ENTRY {
+        tiling.clear();
+        return resolve_work(width, height, supersample);
+    }
+    tiling.build(lines, width, height, supersample, rule);
+    let tiles: u64 = tiling
+        .strips
+        .iter()
+        .map(|strip| u64::from(strip.tiles))
+        .sum();
+    CROSSING * tiling.lines.len() as u64 + tiles * resolve_work(TILE, TILE, supersample)
+}
+
 /// Whether winding `winding` is filled under `rule`.
 fn filled(winding: i32, rule: FillRule) -> bool {
     match rule {
@@ -294,6 +338,28 @@ mod tests {
             }
         }
         image
+    }
+
+    #[test]
+    fn counts_a_fill_as_one_job_or_as_its_strips() {
+        let mut tiling = Tiling::default();
+        // 100 px a side fits an atlas entry: one job of its cells.
+        let small = polygon(&[
+            [0, 0],
+            [100 * 256, 0],
+            [100 * 256, 100 * 256],
+            [0, 100 * 256],
+        ]);
+        let work = fill_work(&small, 100, 100, true, FillRule::NonZero, &mut tiling);
+        assert_eq!(work, 100 * 100 * 16);
+        // 600 × 20 px does not: its top and bottom edges touch the 38
+        // tiles of both tile rows, which each strip walks with the two
+        // sides, six lines in all.
+        let (w, h) = (600 * 256, 20 * 256);
+        let wide = polygon(&[[0, 0], [w, 0], [w, h], [0, h]]);
+        let work = fill_work(&wide, 600, 20, false, FillRule::NonZero, &mut tiling);
+        assert_eq!(tiling.strips.len(), 2);
+        assert_eq!(work, CROSSING * 6 + 2 * 38 * 16 * 16);
     }
 
     #[test]

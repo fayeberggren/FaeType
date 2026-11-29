@@ -31,8 +31,9 @@ use super::outline::{
     cff, glyf, variation,
 };
 use super::overlap;
-use super::raster::{Line, Raster, SUPERSAMPLE, UNIT};
+use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
 use super::shape::accel::Layout;
+use super::strips::{self, Tiling};
 use super::tables::cff::Cff;
 use super::tables::cmap::{self, Choice, Variant};
 use super::tables::glyf::Loca;
@@ -476,6 +477,8 @@ pub struct Scratch {
     scaled: Option<(Weak<Instance>, u32, fit::Scaled)>,
     /// The last outline load's decoder work.
     work: u64,
+    /// The strips of the last raster larger than an atlas entry.
+    tiling: Tiling,
 }
 
 impl Scratch {
@@ -494,6 +497,13 @@ impl Scratch {
         &self.hints
     }
 
+    /// The strips of the last [`FaceInstance::raster`] with it, which
+    /// counted its fill work: the strip path's for a raster larger than an
+    /// atlas entry, and empty for one that fits an entry or draws nothing.
+    pub fn strips(&self) -> &Tiling {
+        &self.tiling
+    }
+
     /// The stems the last fitted load placed, each its lower and upper
     /// edge in font units.
     pub fn fitted_stems(&self) -> &[[f32; 2]] {
@@ -501,8 +511,8 @@ impl Scratch {
     }
 }
 
-/// The largest side of a glyph's raster: 2²⁰ px.
-const MAX_RASTER: i32 = 1 << 20;
+/// The largest side of a glyph's raster, as an `i32`.
+const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 
 /// The most points one glyph's flattening may sample, kept or dropped:
 /// 2²¹, 16 MiB of 24.8 points, sized from the raster limit. A curve's
@@ -1069,18 +1079,20 @@ impl FaceInstance {
     }
 
     /// The coverage lines of `glyph` at `size` device pixels per em, its
-    /// pen at `phase` device pixels right of and below a whole pixel, into
-    /// `lines`, relative to its raster's corner and four times as large
-    /// when the entry supersamples, grid-fitted under `mode` before the
-    /// phase offset, so a vertical phase other than 0, as text at a
-    /// fractional vertical position takes, moves the fitted edges off the
-    /// grid by it; `None` when it covers no pixel or its raster passes
-    /// 2²⁰ px a side. A glyph whose outline fails, or whose flattening
-    /// passes [`MAX_FLATTENED`] points, draws the face's `.notdef`, the
-    /// failure logged once per face, and nothing when `.notdef` fails too.
-    /// O(p log p + s + min(w, [`overlap::MAX_WORK`])) for p outline points,
-    /// s ≤ [`MAX_FLATTENED`] points sampled, and the overlap test's w units
-    /// of work.
+    /// pen at `phase` device pixels right of and below a whole pixel,
+    /// appended to `lines`, relative to its raster's corner and four times
+    /// as large when the entry supersamples, grid-fitted under `mode`
+    /// before the phase offset, so a vertical phase other than 0, as text
+    /// at a fractional vertical position takes, moves the fitted edges off
+    /// the grid by it; `None` when it covers no pixel or its raster passes
+    /// 2²⁰ px a side. A glyph whose outline fails, whose flattening passes
+    /// [`MAX_FLATTENED`] points, or whose fill would pass
+    /// [`raster::MAX_WORK`] ([`strips::fill_work`], counted before any of
+    /// its jobs runs) draws the face's `.notdef`, the failure logged once
+    /// per face, and nothing when `.notdef` fails too. O(p log p + s +
+    /// min(w, [`overlap::MAX_WORK`]) + min(f, [`raster::MAX_WORK`])) for p
+    /// outline points, s ≤ [`MAX_FLATTENED`] points sampled, the overlap
+    /// test's w units of work, and the fill's f.
     pub fn raster(
         &self,
         glyph: u16,
@@ -1090,53 +1102,97 @@ impl FaceInstance {
         scratch: &mut Scratch,
         lines: &mut Vec<Line>,
     ) -> Option<GlyphRaster> {
+        let start = lines.len();
+        scratch.tiling.clear();
+        match self.raster_lines(glyph, size, phase, mode, scratch, lines) {
+            Ok(raster) => raster,
+            Err(error) => {
+                self.0.face.log_once(glyph, error);
+                lines.truncate(start);
+                self.raster_lines(0, size, phase, mode, scratch, lines)
+                    .unwrap_or_else(|_| {
+                        lines.truncate(start);
+                        None
+                    })
+            }
+        }
+    }
+
+    /// [`FaceInstance::raster`] of `glyph` alone: its outline's, its
+    /// flattening's, or its fill's limit as an error, `lines` then holding
+    /// what was appended so far. O(as for [`FaceInstance::raster`]).
+    fn raster_lines(
+        &self,
+        glyph: u16,
+        size: f32,
+        phase: [f32; 2],
+        mode: Mode,
+        scratch: &mut Scratch,
+        lines: &mut Vec<Line>,
+    ) -> Result<Option<GlyphRaster>> {
         let face = &self.0.face;
         let scale = size / f32::from(face.head.units_per_em);
         let transform = [scale, 0.0, 0.0, -scale, phase[0], phase[1]];
         let mut polygons = std::mem::take(&mut scratch.polygons);
         polygons.clear();
-        let info = match self.fitted_polygons(glyph, size, mode, transform, scratch, &mut polygons)
-        {
-            Ok(info) => info,
-            Err(error) => {
-                face.log_once(glyph, error);
-                polygons.clear();
-                match self.fitted_polygons(0, size, mode, transform, scratch, &mut polygons) {
-                    Ok(info) => info,
-                    Err(_) => {
-                        scratch.polygons = polygons;
-                        return None;
-                    }
-                }
-            }
-        };
-        let result = polygons.bounds().and_then(|[x0, y0, x1, y1]| {
-            let (left, top) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
-            let (right, bottom) = (-(-x1).div_euclid(UNIT), -(-y1).div_euclid(UNIT));
-            // A raster past 2²⁰ px a side draws nothing;
-            // within it, supersampled lines stay within 32 bits.
-            if right <= left
-                || bottom <= top
-                || right - left > MAX_RASTER
-                || bottom - top > MAX_RASTER
-            {
-                return None;
-            }
-            let overlap = self.overlap(info, &polygons);
-            let factor = if overlap { SUPERSAMPLE as i32 } else { 1 };
-            polygons.lines([left * UNIT, top * UNIT], factor, lines);
-            Some(GlyphRaster {
-                raster: Raster {
-                    x: left,
-                    y: top,
-                    width: (right - left) as u32,
-                    height: (bottom - top) as u32,
-                },
-                overlap,
-            })
-        });
+        let drawn = self
+            .fitted_polygons(glyph, size, mode, transform, scratch, &mut polygons)
+            .and_then(|info| self.fill(info, &polygons, &mut scratch.tiling, lines));
         scratch.polygons = polygons;
-        result
+        drawn
+    }
+
+    /// The coverage lines and raster of `polygons`, the flattening of an
+    /// outline `info` describes, appended to `lines`; an error when filling
+    /// them would pass [`raster::MAX_WORK`], which `tiling` counts for a
+    /// raster larger than an atlas entry. O(s + min(w,
+    /// [`overlap::MAX_WORK`]) + min(f, [`raster::MAX_WORK`])) for s points,
+    /// the overlap test's w units of work, and the fill's f.
+    fn fill(
+        &self,
+        info: Info,
+        polygons: &Polygons,
+        tiling: &mut Tiling,
+        lines: &mut Vec<Line>,
+    ) -> Result<Option<GlyphRaster>> {
+        tiling.clear();
+        let Some([x0, y0, x1, y1]) = polygons.bounds() else {
+            return Ok(None);
+        };
+        let (left, top) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
+        let (right, bottom) = (-(-x1).div_euclid(UNIT), -(-y1).div_euclid(UNIT));
+        // A raster past 2²⁰ px a side draws nothing; within it,
+        // supersampled lines stay within 32 bits.
+        if right <= left || bottom <= top || right - left > MAX_RASTER || bottom - top > MAX_RASTER
+        {
+            return Ok(None);
+        }
+        let raster = Raster {
+            x: left,
+            y: top,
+            width: (right - left) as u32,
+            height: (bottom - top) as u32,
+        };
+        let overlap = self.overlap(info, polygons);
+        let factor = if overlap { SUPERSAMPLE as i32 } else { 1 };
+        let start = lines.len();
+        let over = Error::Limit("fill work");
+        let walked = polygons
+            .lines_within([left * UNIT, top * UNIT], factor, lines, raster::MAX_WORK)
+            .ok_or(over)?;
+        let filled = strips::fill_work(
+            &lines[start..],
+            raster.width,
+            raster.height,
+            overlap,
+            FillRule::NonZero,
+            tiling,
+        );
+        if walked + filled > raster::MAX_WORK {
+            *tiling = Tiling::default();
+            return Err(over);
+        }
+        Ok(Some(GlyphRaster { raster, overlap }))
     }
 }
 
@@ -1421,6 +1477,126 @@ mod tests {
             .unwrap();
         assert_eq!(drawn.raster.width, 262_144);
         assert_eq!(drawn.raster.height, 262_144);
+    }
+
+    #[test]
+    fn a_fill_whose_strips_pass_the_work_limit_draws_notdef() {
+        // Glyph 1: a square 1000 units a side, overlap-flagged, so
+        // supersampled: at 10⁶ px per em its four edges walk some 1.3 ×
+        // 10⁸ units, within the limit, but its 187,498 edge tiles resolve
+        // 4096 cells each, past it; .notdef a square of 10 units.
+        let flagged = simple_glyph(
+            &[vec![
+                (0, 0, true),
+                (0, 1000, true),
+                (1000, 1000, true),
+                (1000, 0, true),
+            ]],
+            true,
+        );
+        let tiny = simple_glyph(
+            &[vec![
+                (0, 0, true),
+                (0, 10, true),
+                (10, 10, true),
+                (10, 0, true),
+            ]],
+            false,
+        );
+        let face = instance(font_of(&[tiny, flagged]));
+        let mut scratch = Scratch::default();
+        let mut polygons = Polygons::default();
+        let at = [1000.0, 0.0, 0.0, -1000.0, 0.0, 0.0];
+        face.polygons(1, at, &mut scratch, &mut polygons).unwrap();
+        let [x0, y0, ..] = polygons.bounds().unwrap();
+        let corner = [x0.div_euclid(UNIT) * UNIT, y0.div_euclid(UNIT) * UNIT];
+        let mut lines = Vec::new();
+        let walked = polygons
+            .lines_within(corner, SUPERSAMPLE as i32, &mut lines, u64::MAX)
+            .unwrap();
+        let filled = strips::fill_work(
+            &lines,
+            1_000_000,
+            1_000_000,
+            true,
+            FillRule::NonZero,
+            &mut Tiling::default(),
+        );
+        assert!(walked < raster::MAX_WORK && walked + filled > raster::MAX_WORK);
+        lines.clear();
+        let draw = |size: f32, lines: &mut Vec<Line>, scratch: &mut Scratch| {
+            face.raster(1, size, [0.0, 0.0], Mode::None, scratch, lines)
+                .unwrap()
+        };
+        let drawn = draw(1e6, &mut lines, &mut scratch);
+        // The .notdef square, 10⁴ px a side, whose strips are left for the
+        // strip path.
+        assert_eq!((drawn.raster.width, drawn.raster.height), (10_000, 10_000));
+        assert!(!drawn.overlap);
+        assert!(!scratch.strips().strips.is_empty());
+        // At 2¹⁶ px per em the square draws itself; at 256 px it fits an
+        // atlas entry and leaves no strips.
+        lines.clear();
+        let drawn = draw(65_536.0, &mut lines, &mut scratch);
+        assert_eq!(drawn.raster.width, 65_536);
+        assert!(drawn.overlap);
+        lines.clear();
+        let drawn = draw(256.0, &mut lines, &mut scratch);
+        assert_eq!(drawn.raster.width, 256);
+        assert!(scratch.strips().strips.is_empty());
+    }
+
+    #[test]
+    fn a_fill_past_its_work_limit_draws_notdef() {
+        // Glyph 1: a zigzag of 20,000 lines 15 em wide, between 16 em
+        // below the baseline and 16 em above it, overlap-flagged, so
+        // supersampled:
+        // at 256 px per em each line crosses 32,768 raster rows, about
+        // 5.2 × 10⁹ units of walking in all; .notdef a square.
+        let zigzag: Vec<(i16, i16, bool)> = (0..20_000i32)
+            .map(|i| {
+                (
+                    (i * 3 / 4) as i16,
+                    if i % 2 == 0 { -16_000 } else { 16_000 },
+                    true,
+                )
+            })
+            .collect();
+        let face = instance(font_of(&[square(), simple_glyph(&[zigzag], true)]));
+        let mut scratch = Scratch::default();
+        let mut polygons = Polygons::default();
+        let at = [0.256, 0.0, 0.0, -0.256, 0.0, 0.0];
+        face.polygons(1, at, &mut scratch, &mut polygons).unwrap();
+        let [x0, y0, ..] = polygons.bounds().unwrap();
+        let corner = [x0.div_euclid(UNIT) * UNIT, y0.div_euclid(UNIT) * UNIT];
+        let mut all = Vec::new();
+        let walked = polygons
+            .lines_within(corner, SUPERSAMPLE as i32, &mut all, u64::MAX)
+            .unwrap();
+        assert!(walked > 9 * raster::MAX_WORK, "{walked}");
+        // Bounded, the fill stops once its lines pass the limit, keeps the
+        // caller's lines, and draws the .notdef square instead.
+        let sentinel = Line {
+            x0: 1,
+            y0: 2,
+            x1: 3,
+            y1: 4,
+        };
+        let mut lines = vec![sentinel];
+        let drawn = face
+            .raster(1, 256.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines)
+            .unwrap();
+        assert_eq!((drawn.raster.width, drawn.raster.height), (256, 256));
+        assert_eq!(lines[0], sentinel);
+        assert_eq!(lines.len(), 1 + 4);
+        assert!(lines.capacity() < all.len() / 4, "{}", lines.capacity());
+        // At 10 px per em it fills, two fifths of the limit.
+        lines.clear();
+        let small = face
+            .raster(1, 10.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines)
+            .unwrap();
+        assert_eq!((small.raster.width, small.raster.height), (150, 320));
+        assert!(small.overlap);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! repeated points, which would be zero-length lines, are dropped.
 
 use super::outline::{Command, Point};
-use super::raster::{Line, UNIT, push_line};
+use super::raster::{Line, UNIT, line_work, push_line};
 
 /// The flattening tolerance in device pixels.
 pub const TOLERANCE: f64 = 1.0 / 16.0;
@@ -57,16 +57,34 @@ impl Polygons {
     }
 
     /// Appends every edge, moved by −`origin` units and scaled by `factor`,
-    /// to `out`, each split within the rasterizer's extent. O(p + n) for p
-    /// points and n lines.
-    pub fn lines(&self, origin: [i32; 2], factor: i32, out: &mut Vec<Line>) {
+    /// to `out`, each split within the rasterizer's extent, stopping once
+    /// the work of walking the lines ([`line_work`]) passes `limit`, for
+    /// edges whose extent untrusted data sets: that work, `None` when it
+    /// stopped, `out` then holding the lines so far. O(p + min(n, limit))
+    /// for p points and n lines.
+    pub fn lines_within(
+        &self,
+        origin: [i32; 2],
+        factor: i32,
+        out: &mut Vec<Line>,
+        limit: u64,
+    ) -> Option<u64> {
         let at = |[x, y]: [i32; 2]| [(x - origin[0]) * factor, (y - origin[1]) * factor];
+        let mut work = 0u64;
         for contour in self.contours() {
             for (index, &point) in contour.iter().enumerate() {
                 let next = contour[(index + 1) % contour.len()];
+                let start = out.len();
                 push_line(out, at(point), at(next));
+                work = out[start..]
+                    .iter()
+                    .fold(work, |work, line| work.saturating_add(line_work(line)));
+                if work > limit {
+                    return None;
+                }
             }
         }
+        Some(work)
     }
 }
 
@@ -373,6 +391,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn makes_lines_within_their_walking_work() {
+        // A square of 1000 units a side, each edge crossing 4 cells, and a
+        // point.
+        let square = Polygons {
+            points: vec![[0, 0], [1000, 0], [1000, 1000], [0, 1000], [7, 7]],
+            ends: vec![4, 5],
+        };
+        let each = crate::raster::CROSSING * (1 + 4);
+        let mut lines = Vec::new();
+        let all = square.lines_within([0, 0], 1, &mut lines, u64::MAX);
+        assert_eq!(all, Some(4 * each + crate::raster::CROSSING));
+        assert_eq!(lines.len(), 5);
+        let mut some = Vec::new();
+        assert_eq!(square.lines_within([0, 0], 1, &mut some, 2 * each), None);
+        assert_eq!(some[..], lines[..3]);
+        // Four times as large, each edge crosses 16 cells.
+        let mut large = Vec::new();
+        let work = square.lines_within([0, 0], 4, &mut large, u64::MAX);
+        assert_eq!(
+            work,
+            Some(4 * crate::raster::CROSSING * (1 + 16) + crate::raster::CROSSING)
+        );
+    }
+
+    #[test]
     fn stops_past_its_point_limit() {
         let commands = [
             Command::Move([0.0, 0.0]),
@@ -563,7 +606,11 @@ mod tests {
             Command::Close,
         ]);
         let mut lines = Vec::new();
-        polygons.lines([256, 256], 4, &mut lines);
+        assert!(
+            polygons
+                .lines_within([256, 256], 4, &mut lines, u64::MAX)
+                .is_some()
+        );
         assert_eq!(lines.len(), 3);
         assert_eq!(
             (lines[0].x0, lines[0].y0, lines[0].x1, lines[0].y1),
