@@ -738,6 +738,20 @@ fn a_narrow_no_break_space_hangs_only_at_the_paragraph_level() {
             assert!(left >= 0.0 && right <= 1.5 * ADVANCE, "{left} {right}");
         }
     }
+    // Content or not, it is white space, which the text a line limit
+    // keeps does not end with before the ellipsis: "ab אב" and the
+    // ellipsis, which stands for the text from U+202F, at byte 7.
+    let text = "ab \u{5d0}\u{5d1}\u{202f}\u{5d2}\u{5d3}";
+    let layout = limited(text, 7.0, ltr, Align::Start, Some(1));
+    let line = &layout.lines()[0];
+    let glyphs: Vec<Glyph> = layout
+        .runs(line)
+        .iter()
+        .flat_map(|run| run.glyphs())
+        .collect();
+    assert!(layout.truncated());
+    assert_eq!(glyphs.len(), 6);
+    assert_eq!(glyphs.last().map(|glyph| glyph.cluster), Some(7));
     // After Latin it takes the paragraph's level, ends the line after
     // reordering, and hangs past the right edge.
     let text = "ab\u{202f}cd";

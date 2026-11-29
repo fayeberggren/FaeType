@@ -316,18 +316,23 @@ pub(super) fn is_break(c: char) -> bool {
     ) || properties.bidi_class == BidiClass::B
 }
 
+/// Whether `c` is white space as CSS Text 3 (4.1.2) hangs it: a tab, or
+/// a space or other space separator (`Zs` but U+00A0 NO-BREAK SPACE).
+/// O(1).
+pub(super) fn is_space(c: char) -> bool {
+    c == '\t' || (props::get(c).general_category == GeneralCategory::Zs && c != '\u{A0}')
+}
+
 /// Whether `c`, in an item at its paragraph's embedding level
 /// (`at_level`) or not, is white space that hangs at the end of a line.
-/// CSS Text 3 (4.1.2) hangs the tabs, spaces, and other space separators
-/// (`Zs` but U+00A0 NO-BREAK SPACE) that end a line after bidi
-/// reordering. L1 puts those of the classes it resets at the paragraph's
+/// CSS Text 3 hangs the white space ([`is_space`]) that ends a line after
+/// bidi reordering. L1 puts the classes it resets at the paragraph's
 /// level, so at the line's end; U+202F NARROW NO-BREAK SPACE, of class CS,
-/// keeps its item's level, which puts it there only when that is the
-/// paragraph's. O(1).
+/// keeps its item's level, which surely puts it there when that is the
+/// paragraph's. Above it, U+202F stays content, even where L2 leaves it
+/// at the line's end. O(1).
 fn hanging_space(c: char, at_level: bool) -> bool {
-    let properties = props::get(c);
-    let space = c == '\t' || (properties.general_category == GeneralCategory::Zs && c != '\u{A0}');
-    space && (at_level || bidi::resets_at_line_end(properties.bidi_class))
+    is_space(c) && (at_level || bidi::resets_at_line_end(props::get(c).bidi_class))
 }
 
 /// Whether `c` separates words, which inter-word justification widens:

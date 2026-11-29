@@ -20,7 +20,7 @@ use crate::unicode::complex;
 use crate::unicode::segment::{graphemes, line_breaks};
 
 use super::StyleSpan;
-use super::shaped::{Cluster, Item, Kind, Shaped, shape_range};
+use super::shaped::{Cluster, Item, Kind, Shaped, is_space, shape_range};
 
 /// A grapheme cluster boundary.
 pub(super) const GRAPHEME: u8 = 1;
@@ -368,11 +368,13 @@ impl<'a> Breaker<'a> {
     /// which starts at byte offset `start`, a cluster boundary: the
     /// grapheme clusters from there whose advance fits `width`, up to the
     /// paragraph's first separator, without the white space they end with;
-    /// none when even the first does not fit. Returns where the hidden text
-    /// starts and the visible pieces, pushed to `out`. O(log c + k) for the
-    /// paragraph's c clusters and the k clusters from `start` to the first
-    /// that does not fit or separates, plus [`Breaker::fit`]'s pieces and
-    /// reshaping for each grapheme boundary tried.
+    /// none when even the first does not fit; the white space is that of
+    /// its characters ([`is_space`]), hanging or not. Returns where the
+    /// hidden text starts and the visible pieces, pushed to `out`.
+    /// O(log c + k × t) for the paragraph's c clusters, the k clusters
+    /// from `start` to the first that does not fit or separates, and the
+    /// t grapheme boundaries tried, plus [`Breaker::fit`]'s reshaping for
+    /// each.
     pub fn truncate(
         &self,
         start: usize,
@@ -394,7 +396,7 @@ impl<'a> Breaker<'a> {
             }
         }
         for mut next in ends.into_iter().rev() {
-            while next > first && self.cluster(order[next - 1]).kind == Kind::Space {
+            while next > first && self.white_space(order[next - 1]) {
                 next -= 1;
             }
             if next == first {
@@ -406,6 +408,13 @@ impl<'a> Breaker<'a> {
             }
         }
         (start, out.len()..out.len())
+    }
+
+    /// Whether the cluster at `at` holds only white space ([`is_space`]).
+    /// O(cluster).
+    fn white_space(&self, at: (usize, usize)) -> bool {
+        let cluster = self.cluster(at);
+        self.text[cluster.range.clone()].chars().all(is_space)
     }
 
     /// Whether a line break before cluster `k` of the order cuts an item
