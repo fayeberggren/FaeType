@@ -5,11 +5,11 @@
 //! in its NFC or its NFD form.
 //!
 //! A cluster's presentation and face order follow UTS #51's properties
-//! and sequences: an emoji ZWJ, modifier, flag, tag, or keycap sequence, a
-//! base followed by VS16, or an `Emoji_Presentation` base without VS15
-//! takes emoji presentation and tries the faces with colour glyphs first;
-//! an `Emoji` base without `Emoji_Presentation` and without VS16, or any
-//! base followed by VS15, takes text presentation and tries the faces
+//! and sequences: an emoji ZWJ, modifier, flag, tag, or keycap sequence,
+//! an `Emoji` base followed by VS16, or an `Emoji_Presentation` base
+//! without VS15 takes emoji presentation and tries the faces with colour
+//! glyphs first; an `Emoji` base without `Emoji_Presentation` and without
+//! VS16, or followed by VS15, takes text presentation and tries the faces
 //! without a colour glyph for the base first, that glyph being the one
 //! `cmap` format 14 gives the base and its selector; any other cluster
 //! takes text presentation in chain order. Default-ignorables count as
@@ -150,17 +150,16 @@ fn order(cluster: &str) -> Order {
     let (Some(base), second) = (chars.next(), chars.next()) else {
         return Order::Chain;
     };
-    if second == Some(VS15) {
-        return Order::Text;
-    }
+    // Variation selectors make presentation sequences only after emoji
+    // characters (UTS #51, ED-8a and ED-9a).
     let properties = props::get(base);
-    if second == Some(VS16) {
-        return Order::Emoji;
-    }
     if !properties.emoji {
         return Order::Chain;
     }
-    if properties.emoji_presentation {
+    if second == Some(VS15) {
+        return Order::Text;
+    }
+    if second == Some(VS16) || properties.emoji_presentation {
         return Order::Emoji;
     }
     let all: Vec<char> = cluster.chars().collect();
@@ -472,10 +471,9 @@ mod tests {
             // A flag, and a lone regional indicator.
             "\u{1F1FA}\u{1F1F8}",
             "\u{1F1FA}",
-            // A keycap, and text-default bases with VS16.
+            // A keycap, and a text-default base with VS16.
             "1\u{FE0F}\u{20E3}",
             "\u{A9}\u{FE0F}",
-            "a\u{FE0F}",
             // A text-default modifier base with a modifier.
             "\u{261D}\u{1F3FB}",
             // ZWJ sequences whose first element is text-default, fully
@@ -499,17 +497,27 @@ mod tests {
             "\u{2764}\u{200D}",
             "\u{2764}\u{E0061}",
             "\u{A9}\u{1F3FB}",
-            // VS15 after any base, emoji-default or not, even before a
-            // ZWJ.
+            // VS15 after an emoji base, emoji-default or not, even before
+            // a ZWJ.
             "\u{1F600}\u{FE0E}",
             "\u{2764}\u{FE0E}\u{200D}\u{1F525}",
-            "a\u{FE0E}",
         ];
         for cluster in text {
             assert_eq!(order(cluster), Order::Text, "{cluster:?}");
             assert_eq!(presentation(order(cluster)), Presentation::Text);
         }
-        for cluster in ["a", "a\u{301}", "\u{5d0}", " ", "\u{200D}"] {
+        // Selectors after a character that is not an emoji character make
+        // no presentation sequence.
+        let plain = [
+            "a",
+            "a\u{301}",
+            "\u{5d0}",
+            " ",
+            "\u{200D}",
+            "a\u{FE0F}",
+            "a\u{FE0E}",
+        ];
+        for cluster in plain {
             assert_eq!(order(cluster), Order::Chain, "{cluster:?}");
         }
     }
