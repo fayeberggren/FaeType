@@ -312,12 +312,14 @@ fn later_piece(info: &GlyphInfo) -> bool {
 /// operation budget runs out: a reph (a repha, or the glyph `rphf`
 /// formed) at the start moves after the full base, before the first
 /// glyph that comes after the base or is an explicit virama, else to the
-/// end; then, in logical order, the first glyph `pref` formed, each
-/// pre-base vowel, and each pre-base vowel modifier but the
-/// [`later_piece`]s of one move before the base, so each later one goes
-/// before the earlier: to the start, or
-/// after the last explicit virama before them, which they do not cross.
-/// O((end − start) × (1 + the glyphs moved)).
+/// end; then, in passes in the specification's order ("Reordering is
+/// applied in logical order: rphf, pref, VPre, VMPre"), the first glyph
+/// `pref` formed, the pre-base vowels, and the pre-base vowel modifiers,
+/// but the [`later_piece`]s of one, each in turn move before the base,
+/// so each goes before those moved before it, as the conformance data
+/// has two Lepcha pre-base vowels: to the start, or after the last
+/// explicit virama before them, which they do not cross. O((end − start)
+/// × (1 + the glyphs moved)).
 fn reorder_cluster(buffer: &mut Buffer, start: usize, end: usize) {
     let first = buffer.info[start];
     if category(&first) == Category::R || first.shaper_position & REPH != 0 {
@@ -330,28 +332,34 @@ fn reorder_cluster(buffer: &mut Buffer, start: usize, end: usize) {
             buffer.info[start..=to].rotate_left(1);
         }
     }
-    let mut target = start;
-    let mut pref = false;
-    for i in start..end {
-        if !buffer.successful {
-            return;
-        }
-        let info = &buffer.info[i];
-        if is_explicit_halant(info) {
-            target = i + 1;
-            continue;
-        }
-        let formed = !pref && info.shaper_position & PREF != 0;
-        let pre_base =
-            matches!(category(info), Category::VPre | Category::VMPre) && !later_piece(info);
-        if !formed && !pre_base {
-            continue;
-        }
-        pref |= formed;
-        if target < i {
-            buffer.charge(i - target);
-            buffer.merge_clusters(target, i + 1);
-            buffer.info[target..=i].rotate_right(1);
+    let passes: [fn(&GlyphInfo) -> bool; 3] = [
+        |info| info.shaper_position & PREF != 0,
+        |info| category(info) == Category::VPre && !later_piece(info),
+        |info| category(info) == Category::VMPre && !later_piece(info),
+    ];
+    for (pass, moves) in passes.iter().enumerate() {
+        let mut target = start;
+        for i in start..end {
+            if !buffer.successful {
+                return;
+            }
+            let info = &buffer.info[i];
+            if is_explicit_halant(info) {
+                target = i + 1;
+                continue;
+            }
+            if !moves(info) {
+                continue;
+            }
+            if target < i {
+                buffer.charge(i - target);
+                buffer.merge_clusters(target, i + 1);
+                buffer.info[target..=i].rotate_right(1);
+            }
+            // Only one glyph `pref` formed reorders.
+            if pass == 0 {
+                break;
+            }
         }
     }
 }
@@ -453,6 +461,12 @@ mod tests {
         assert_eq!(reordered(pref).0, [3, 2, 1, 0]);
         // A medial before the base moves only when `pref` formed it.
         assert_eq!(reordered(cluster(&[B, MPre])).0, [0, 1]);
+        // The glyph `pref` formed moves before the vowel does, so the
+        // vowel goes before it, wherever it stands; only one moves.
+        let mut late = cluster(&[B, VPre, FAbv, FBlw]);
+        late.info[2].shaper_position |= PREF;
+        late.info[3].shaper_position |= PREF;
+        assert_eq!(reordered(late).0, [1, 2, 0, 3]);
     }
 
     #[test]
