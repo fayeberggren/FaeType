@@ -6,10 +6,13 @@
 //! to four), and at random coordinates loads the outlines, advances,
 //! rasters, colour glyphs (COLR pictures and colour bitmaps), and `EBDT`
 //! bitmaps of its first glyphs and some random ones, every other glyph
-//! grid-fitted, and reads its metrics, names, and character mapping,
-//! checking that nothing panics, that every raster and picture stays
-//! within the size it reports, and that fitting moves no point
-//! horizontally and none by more than a pixel vertically. A failure
+//! grid-fitted, and reads its metrics, names, character mapping, and
+//! `MATH` table (every constant, and the glyph information of random
+//! glyphs, stretched to targets from below their variants to past the
+//! repetition cap), checking that nothing panics, that every raster and
+//! picture stays within the size it reports, that fitting moves no point
+//! horizontally and none by more than a pixel vertically, and that every
+//! glyph assembly holds the glyphs its repetitions give. A failure
 //! prints the iteration, which reproduces its input. Missing fetched
 //! corpora print "not run"; the test-font seeds always run.
 
@@ -27,6 +30,7 @@ use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::fit::Mode;
 use faetype::outline::{Command, IDENTITY};
 use faetype::raster::{SUPERSAMPLE, UNIT};
+use faetype::tables::math::{Axis, Constant, Corner, MathTable, Stretched};
 
 /// Mutated inputs in all.
 const ITERATIONS: u64 = 20_000;
@@ -124,6 +128,64 @@ fn moved_within_a_pixel(
     Ok(())
 }
 
+/// Reads every constant of `math` of `instance`, with `glyphs` glyphs,
+/// and the glyph information of 16 random glyphs, stretching each along
+/// both axes to targets from below a variant to past the repetition cap
+/// and beyond numbers. O(16 × (log c + v + p² + g)) for c glyphs with
+/// information, v variants, p parts, and g glyphs of an assembly.
+fn exercise_math(
+    math: &MathTable,
+    instance: &FaceInstance,
+    glyphs: u16,
+    random: &mut Random,
+) -> Result<(), String> {
+    if let Some(constants) = math.constants() {
+        for constant in Constant::ALL {
+            let _ = constants.get(constant);
+        }
+        let _ = constants.script_percent_scale_down();
+        let _ = constants.script_script_percent_scale_down();
+        let _ = constants.radical_degree_bottom_raise_percent();
+    }
+    let info = math.glyph_info();
+    let _ = math.variants().min_connector_overlap();
+    let mut scratch = Scratch::default();
+    for _ in 0..16 {
+        let glyph = random.below(usize::from(glyphs) + 2) as u16;
+        let _ = info.italic_correction(glyph);
+        let _ = info.top_accent_attachment(glyph, instance.advance(glyph, &mut scratch));
+        let _ = info.is_extended_shape(glyph);
+        for corner in [
+            Corner::TopRight,
+            Corner::TopLeft,
+            Corner::BottomRight,
+            Corner::BottomLeft,
+        ] {
+            let _ = info.kern_at(glyph, corner, random.below(4000) as f32 - 2000.0);
+        }
+        for axis in [Axis::Vertical, Axis::Horizontal] {
+            for target in [-1.0, 0.0, 500.0, 5000.0, 1e7, f32::INFINITY, f32::NAN] {
+                let Stretched::Assembly(assembly) = math.stretch(glyph, axis, target) else {
+                    continue;
+                };
+                let repetitions = assembly.repetitions() as usize;
+                let expected: usize = assembly
+                    .assembly()
+                    .parts()
+                    .map(|part| if part.extender { repetitions } else { 1 })
+                    .sum();
+                let count = assembly.glyphs().count();
+                if count != expected || count == 0 {
+                    return Err(format!(
+                        "glyph {glyph}'s assembly to {target} holds {count} glyphs, not {expected}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exercises every face of `data`. O(faces × glyphs tried × their cost).
 fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
     let faces = container::faces(data).unwrap_or(1).min(4);
@@ -213,6 +275,9 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
             }
         }
         let _ = instance.metrics();
+        if let Some(math) = instance.math([1.0, 16.0, 120.0][random.below(3)]) {
+            exercise_math(&math, &instance, count, random)?;
+        }
         for c in ['A', 'é', '\u{a0}', '€', '中', '😀', '\u{f041}'] {
             let _ = face.glyph(c);
             let _ = face.variant(c, '\u{fe0f}');
