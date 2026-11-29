@@ -55,7 +55,8 @@ pub(super) enum FilterValue {
     None,
     /// `url(#id)` references, applied in order.
     Urls(Vec<String>),
-    /// A list with a filter function, which is not drawn.
+    /// A list with a filter function, which the renderer does not
+    /// implement: the element draws unfiltered.
     Functions,
 }
 
@@ -147,7 +148,7 @@ impl Declarations {
                 _ => None,
             }),
             "stroke-miterlimit" => set!(stroke_miterlimit, |v| units::number(v)
-                .filter(|&n| n >= 1.0)
+                .filter(|&n| n >= 0.0)
                 .map(|n| n as f32)),
             "stroke-dasharray" => set!(stroke_dasharray, dasharray),
             "stroke-dashoffset" => set!(stroke_dashoffset, units::length),

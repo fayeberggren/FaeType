@@ -637,3 +637,16 @@ fn effects_size_by_the_box_of_their_own_user_space() {
     assert_eq!(at(&p, 10, 10), [0, 0, 0, 255]);
     assert_eq!(at(&p, 19, 19), [0, 0, 0, 255]);
 }
+
+#[test]
+fn a_negative_deviation_disables_the_blur() {
+    let svg = doc(
+        r#"<filter id="n" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+             <feGaussianBlur stdDeviation="-1 3"/></filter>
+           <rect x="10" y="10" width="5" height="5" filter="url(#n)"/>"#,
+    );
+    // The result is the input: the edges stay sharp.
+    let p = draw(&svg, 20, 20);
+    assert_eq!(at(&p, 12, 12), [0, 0, 0, 255]);
+    assert_eq!(at(&p, 12, 16), [0, 0, 0, 0]);
+}

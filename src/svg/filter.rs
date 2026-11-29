@@ -178,6 +178,11 @@ impl Compiler<'_> {
                     Some([x, y]) => [*x, *y],
                     _ => [default, default],
                 };
+                // A negative value disables the blur: the result is the
+                // input.
+                if x < 0.0 || y < 0.0 {
+                    return [0.0, 0.0];
+                }
                 [x * scale_x * column_x, y * scale_y * column_y]
             };
             let offset = |default: f64| -> [i32; 2] {
@@ -369,37 +374,19 @@ fn primitive_inputs(kind: &Primitive) -> Vec<Input> {
 }
 
 /// The matrix of an `feColorMatrix`, the identity when its values do not
-/// fit its type. O(l).
+/// fit its type; a `type` that does not parse is the initial `matrix`.
+/// O(l).
 fn color_matrix(node: &Node) -> [f32; 20] {
     const IDENTITY: [f32; 20] = [
         1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
         1.0, 0.0,
     ];
     let values = node.attribute(Attr::Values).and_then(units::numbers);
-    // A `type` that does not parse is the initial `matrix`.
     match node
         .attribute(Attr::Type)
         .map(str::trim)
         .unwrap_or("matrix")
     {
-        "saturate" | "hueRotate" | "luminanceToAlpha" => {}
-        _ => {
-            return match values {
-                Some(v) if v.len() == 20 => std::array::from_fn(|i| v[i] as f32),
-                _ => IDENTITY,
-            };
-        }
-    }
-    match node
-        .attribute(Attr::Type)
-        .map(str::trim)
-        .unwrap_or("matrix")
-    {
-        "matrix" => match values {
-            None => IDENTITY,
-            Some(v) if v.len() == 20 => std::array::from_fn(|i| v[i] as f32),
-            Some(_) => IDENTITY,
-        },
         "saturate" => {
             let s = match values.as_deref() {
                 None => 1.0,
@@ -464,6 +451,9 @@ fn color_matrix(node: &Node) -> [f32; 20] {
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2126,
             0.7152, 0.0722, 0.0, 0.0,
         ],
-        _ => IDENTITY,
+        _ => match values {
+            Some(v) if v.len() == 20 => std::array::from_fn(|i| v[i] as f32),
+            _ => IDENTITY,
+        },
     }
 }
