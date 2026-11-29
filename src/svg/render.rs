@@ -1,0 +1,1528 @@
+//! Compiling a document to paint ops: the walk over the rendering tree
+//! (SVG 2, "Rendering Model"), geometry, strokes, and the compositing of
+//! group opacity, blending, clip paths, masks, and filters.
+//!
+//! Each element computes its style from its parent in the rendering tree,
+//! so `use` content inherits from the `use`; clip paths, masks, patterns,
+//! gradients, and filters inherit from their own ancestors. A shape fills
+//! and then strokes its geometry; its stroke is expanded by the stroker in
+//! user space, or in device space for `vector-effect:
+//! non-scaling-stroke`. An evenodd fill is drawn supersampled, a nonzero
+//! one as the overlap test decides, and a stroke always.
+//!
+//! An element with opacity below 1, a blend mode, `isolation: isolate`, a
+//! clip path, a mask, or a filter draws into a group, in SVG's order:
+//! its filters, the first innermost, then the clip path, then the mask,
+//! then opacity and the blend. A clip path of one shape clips the group
+//! directly; one of several shapes, or with clip paths of its own, is
+//! drawn as an alpha mask of opaque fills, nested in a group of its own
+//! when the element also has a mask. A group's layer is bounded by what
+//! its content paints. A clip path reference that does not resolve to a
+//! `clipPath` clips nothing, as CSS Masking states, and one that is empty
+//! clips everything; a mask reference that does not resolve hides the
+//! element, as a transparent mask layer would; a filter reference that
+//! does not resolve leaves the element unfiltered, as Filter Effects
+//! states, and a filter without primitives hides it.
+
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::sync::Arc;
+
+use super::style::{Context, Style};
+use super::tree::{Attr, Kind, Node, Tree};
+use super::units::{self, Axis, Length};
+use super::{Error, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, SvgDocument, path};
+use crate::flatten::{self, Polygons};
+use crate::outline::Command;
+use crate::overlap;
+use crate::paint::{
+    self, Affine, Group, IDENTITY, Image, MaskKind, Mode, Op, Shape, apply, multiply,
+};
+use crate::raster::{FillRule, UNIT};
+use crate::stroke::{self, StrokeStyle};
+
+/// A compiled picture.
+pub(super) struct Compiled {
+    pub ops: Vec<Op>,
+    /// The work its compilation spent against [`paint::MAX_WORK`]
+    /// ([`Compiler::work`]).
+    pub work: u64,
+}
+
+/// Device pixels painted, `[x0, y0, x1, y1]`, `None` for none.
+pub(super) type Extent = Option<[f64; 4]>;
+
+pub(super) fn union(a: Extent, b: Extent) -> Extent {
+    match (a, b) {
+        (None, e) | (e, None) => e,
+        (Some(a), Some(b)) => Some([
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]),
+    }
+}
+
+fn intersect(a: Extent, b: [f64; 4]) -> Extent {
+    let a = a?;
+    let r = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    (r[2] > r[0] && r[3] > r[1]).then_some(r)
+}
+
+/// The transform and viewport an element draws in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct State {
+    /// User space to device pixels.
+    pub transform: Affine,
+    /// The viewport's size in user units, which percentages refer to.
+    pub viewport: [f64; 2],
+}
+
+/// The `width` and `height` a `use` gives the `svg` or `symbol` it
+/// draws.
+type UseSize = (Option<Length>, Option<Length>);
+
+/// A compilation in progress.
+pub(super) struct Compiler<'a> {
+    pub tree: &'a Tree,
+    pub context: &'a Context,
+    pub ops: Vec<Op>,
+    /// Bytes of ops, outlines, and stops so far, against [`MAX_COMPILED`].
+    bytes: usize,
+    elements: u64,
+    segments: u64,
+    limits: super::Limits,
+    /// The referenced elements being drawn, innermost last.
+    pub refs: Vec<usize>,
+    depth: usize,
+    /// The images decoded so far, by element, and their bytes.
+    pub images: HashMap<usize, Option<Arc<Image>>>,
+    pub image_bytes: u64,
+    /// The work against [`paint::MAX_WORK`] spent so far: the points
+    /// flattening samples, the overlap tests' work, and the pixel
+    /// operations of pattern tiles and filtered images drawn beforehand.
+    pub work: u64,
+    /// The device area filters regions are measured against.
+    pub viewport_area: f64,
+    /// Object bounding boxes by element and viewport.
+    bboxes: HashMap<(usize, u64, u64), Option<[f64; 4]>>,
+    /// The elements whose bounding box is being computed.
+    measuring: Vec<usize>,
+}
+
+/// Compiles `document` from `root` under `transform`. O(e + s + c) for e
+/// elements and s path segments drawn and c compiled bytes.
+pub(super) fn compile(
+    document: &SvgDocument,
+    context: &Context,
+    transform: &Affine,
+    viewport_area: f64,
+) -> Result<Compiled, Error> {
+    let tree = &document.tree;
+    let mut compiler = Compiler {
+        tree,
+        context,
+        ops: Vec::new(),
+        bytes: 0,
+        elements: 0,
+        segments: 0,
+        limits: document.limits,
+        refs: Vec::new(),
+        depth: 0,
+        images: HashMap::new(),
+        image_bytes: 0,
+        work: 0,
+        viewport_area,
+        bboxes: HashMap::new(),
+        measuring: Vec::new(),
+    };
+    let initial = Style::initial(context);
+    let node = &tree.nodes[0];
+    let style = initial.child(&node.style, false, context);
+    if !transform.iter().all(|v| v.is_finite()) {
+        return Ok(Compiled {
+            ops: Vec::new(),
+            work: 0,
+        });
+    }
+    let size = document.size();
+    compiler.root(&style, transform, size, |c, style, state| {
+        c.composite(0, style, state, |c, state| c.children(0, style, state))
+    })?;
+    Ok(Compiled {
+        ops: compiler.ops,
+        work: compiler.work,
+    })
+}
+
+/// The counts of elements and path segments drawing `start` takes once
+/// `use` references expand, checked against the document's limits; a
+/// `use` on a cycle counts nothing. O(n + r) for n elements and r
+/// references, each element counted once.
+pub(super) fn check_instances(document: &SvgDocument, start: usize) -> Result<(), Error> {
+    const NEW: u8 = 0;
+    const BUSY: u8 = 1;
+    const DONE: u8 = 2;
+    let tree = &document.tree;
+    let count = tree.nodes.len();
+    let mut cost = vec![(0u64, 0u64); count];
+    let mut mark = vec![NEW; count];
+    let dependencies = |node: usize| -> Vec<usize> {
+        let n = &tree.nodes[node];
+        match n.kind {
+            Kind::Svg | Kind::G | Kind::A | Kind::Switch | Kind::Symbol => n.children.clone(),
+            Kind::Use => n
+                .attribute(Attr::Href)
+                .and_then(super::style::href)
+                .and_then(|id| tree.by_id(id))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let own_segments = |n: &Node| -> u64 {
+        match n.kind {
+            Kind::Path | Kind::Polyline | Kind::Polygon => n.path.len() as u64,
+            Kind::Rect => 10,
+            Kind::Circle | Kind::Ellipse => 6,
+            Kind::Line => 2,
+            _ => 0,
+        }
+    };
+    let mut stack = vec![(start, false)];
+    while let Some((node, expanded)) = stack.pop() {
+        if !expanded {
+            if mark[node] != NEW {
+                continue;
+            }
+            mark[node] = BUSY;
+            stack.push((node, true));
+            for d in dependencies(node) {
+                if mark[d] == NEW {
+                    stack.push((d, false));
+                }
+            }
+        } else {
+            let mut total = (1u64, own_segments(&tree.nodes[node]));
+            for d in dependencies(node) {
+                if mark[d] == DONE {
+                    total.0 = total.0.saturating_add(cost[d].0);
+                    total.1 = total.1.saturating_add(cost[d].1);
+                }
+            }
+            cost[node] = total;
+            mark[node] = DONE;
+        }
+    }
+    let (elements, segments) = cost[start];
+    if elements > document.limits.instances {
+        return Err(Error::Limit("elements drawn"));
+    }
+    if segments > document.limits.segments {
+        return Err(Error::Limit("path segments drawn"));
+    }
+    Ok(())
+}
+
+/// The kinds whose `transform` attribute applies.
+fn transformable(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::G | Kind::A | Kind::Switch | Kind::Use | Kind::Image | Kind::Svg
+    ) || kind.is_shape()
+}
+
+/// Whether an element of `kind` establishes a viewport, so its initial
+/// `overflow` is hidden.
+fn hides_overflow(kind: Kind) -> bool {
+    matches!(kind, Kind::Svg | Kind::Symbol | Kind::Image | Kind::Pattern)
+}
+
+/// The `transform` attribute of `node`, the identity when absent or
+/// malformed. O(l).
+pub(super) fn own_transform(node: &Node, attr: Attr) -> Affine {
+    node.attribute(attr)
+        .and_then(units::transform)
+        .unwrap_or(IDENTITY)
+}
+
+/// A length attribute, `None` when absent or malformed. O(l).
+pub(super) fn length(node: &Node, attr: Attr) -> Option<Length> {
+    node.attribute(attr).and_then(units::length)
+}
+
+/// A rectangle as a shape: its corners under `m`. O(1).
+pub(super) fn rectangle(rect: [f64; 4], m: &Affine) -> (Shape, Extent) {
+    let [x0, y0, x1, y1] = rect;
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(m, p));
+    let limit = f64::from(1 << 22);
+    let unit = |v: f64| (v.clamp(-limit, limit) * f64::from(UNIT)).round() as i32;
+    let points: Vec<[i32; 2]> = corners.iter().map(|p| [unit(p[0]), unit(p[1])]).collect();
+    let polygons = Polygons {
+        points,
+        ends: vec![4],
+    };
+    let extent = polygons.bounds().and_then(|b| device_extent(&b));
+    let shape = Shape {
+        polygons,
+        rule: FillRule::NonZero,
+        supersample: false,
+    };
+    (shape, extent)
+}
+
+/// Raster-unit bounds in device pixels. O(1).
+fn device_extent(b: &[i32; 4]) -> Extent {
+    let unit = f64::from(UNIT);
+    let r = b.map(|v| f64::from(v) / unit);
+    (r[2] > r[0] && r[3] > r[1]).then_some(r)
+}
+
+/// The commands under `m`, as `f32` device points. O(c).
+fn transformed(commands: &[Command], m: &Affine) -> Vec<Command> {
+    // Points, control points too, within the 2²² px the flattener keeps,
+    // so an enormous curve does not split into as many pieces as its
+    // unclamped size asks; NaN goes to 0.
+    let limit = f64::from(1 << 22);
+    let at = |p: [f32; 2]| {
+        let [x, y] = apply(m, [f64::from(p[0]), f64::from(p[1])]);
+        let clamp = |v: f64| {
+            if v.is_nan() {
+                0.0
+            } else {
+                v.clamp(-limit, limit) as f32
+            }
+        };
+        [clamp(x), clamp(y)]
+    };
+    commands
+        .iter()
+        .map(|&command| match command {
+            Command::Move(p) => Command::Move(at(p)),
+            Command::Line(p) => Command::Line(at(p)),
+            Command::Quad(c, p) => Command::Quad(at(c), at(p)),
+            Command::Cubic(c0, c1, p) => Command::Cubic(at(c0), at(c1), at(p)),
+            Command::Close => Command::Close,
+        })
+        .collect()
+}
+
+/// The bounding box of `rect` under `m`. O(1).
+pub(super) fn map_rect(rect: [f64; 4], m: &Affine) -> [f64; 4] {
+    let [x0, y0, x1, y1] = rect;
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(m, p));
+    corners
+        .iter()
+        .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
+            [
+                b[0].min(p[0]),
+                b[1].min(p[1]),
+                b[2].max(p[0]),
+                b[3].max(p[1]),
+            ]
+        })
+}
+
+/// The map from object-bounding-box units to user space of `bbox`, `None`
+/// for a box without width or height. O(1).
+pub(super) fn bbox_units(bbox: Option<[f64; 4]>) -> Option<Affine> {
+    let [x0, y0, x1, y1] = bbox?;
+    let (w, h) = (x1 - x0, y1 - y0);
+    (w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()).then_some([w, 0.0, 0.0, h, x0, y0])
+}
+
+/// A clip path resolved for one element.
+enum Clip {
+    /// No clipping.
+    None,
+    /// One shape and what it covers.
+    Shape(Shape, Extent),
+    /// The ops of an alpha mask.
+    Ops(Vec<Op>),
+    /// Everything clipped away.
+    Empty,
+}
+
+/// What an element's mask reference resolves to.
+enum Masking {
+    /// No mask applies.
+    None,
+    /// The element is not drawn.
+    Hidden,
+    /// The mask's kind, its ops, and the device pixels it may let through.
+    Apply(MaskKind, Vec<Op>, Extent),
+}
+
+/// What an element's filter references resolve to.
+pub(super) enum Filters {
+    /// No filter applies.
+    None,
+    /// The element is not drawn.
+    Hidden,
+    /// The filters, the first applied first.
+    Apply(Vec<Arc<paint::Filter>>),
+}
+
+impl<'a> Compiler<'a> {
+    /// Charges `bytes` against [`MAX_COMPILED`].
+    pub fn charge(&mut self, bytes: usize) -> Result<(), Error> {
+        self.bytes += bytes;
+        if self.bytes > MAX_COMPILED {
+            Err(Error::Limit("compiled size"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Charges `work` against [`paint::MAX_WORK`], shared with the
+    /// picture's own drawing.
+    fn spend(&mut self, work: u64) -> Result<(), Error> {
+        self.work = self.work.saturating_add(work);
+        if self.work > paint::MAX_WORK {
+            Err(Error::Paint(paint::Error::Work))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn emit(&mut self, op: Op) -> Result<(), Error> {
+        self.charge(size_of::<Op>())?;
+        self.ops.push(op);
+        Ok(())
+    }
+
+    /// Counts one more element drawn.
+    pub fn count_element(&mut self) -> Result<(), Error> {
+        self.elements += 1;
+        if self.elements > self.limits.instances {
+            return Err(Error::Limit("elements drawn"));
+        }
+        Ok(())
+    }
+
+    /// Counts `n` more path segments drawn.
+    fn count_segments(&mut self, n: usize) -> Result<(), Error> {
+        self.segments += n as u64;
+        if self.segments > self.limits.segments {
+            return Err(Error::Limit("path segments drawn"));
+        }
+        Ok(())
+    }
+
+    /// Enters reference `target`: `false` when it is already being drawn,
+    /// a cycle. Errors past [`MAX_REFERENCES`].
+    pub fn enter(&mut self, target: usize) -> Result<bool, Error> {
+        if self.refs.contains(&target) {
+            return Ok(false);
+        }
+        if self.refs.len() >= MAX_REFERENCES {
+            return Err(Error::Limit("reference depth"));
+        }
+        self.refs.push(target);
+        Ok(true)
+    }
+
+    pub fn leave(&mut self) {
+        self.refs.pop();
+    }
+
+    /// The computed style of `node` from its document ancestors, as
+    /// referenced resources take it. O(d × p) for d ancestors and p
+    /// properties.
+    pub fn tree_style(&self, node: usize) -> Style {
+        let mut chain = vec![node];
+        let mut at = node;
+        while let Some(parent) = self.tree.nodes[at].parent {
+            chain.push(parent);
+            at = parent;
+        }
+        let mut style = Style::initial(self.context);
+        for &n in chain.iter().rev() {
+            let n = &self.tree.nodes[n];
+            style = style.child(
+                &n.style,
+                hides_overflow(n.kind) && n.parent.is_some(),
+                self.context,
+            );
+        }
+        style
+    }
+
+    /// Draws the root `svg`: its viewport `size`, its `viewBox`, and its
+    /// `transform`, then `body` in it. O(as for `body`).
+    fn root(
+        &mut self,
+        style: &Style,
+        transform: &Affine,
+        size: [f64; 2],
+        body: impl FnOnce(&mut Self, &Style, &State) -> Result<Extent, Error>,
+    ) -> Result<Extent, Error> {
+        let node = &self.tree.nodes[0];
+        let viewport = [0.0, 0.0, size[0], size[1]];
+        let ratio = node
+            .attribute(Attr::PreserveAspectRatio)
+            .map(units::aspect_ratio)
+            .unwrap_or_default();
+        let (fit, inner) = match node.attribute(Attr::ViewBox).and_then(units::view_box) {
+            Some(b) => match units::fit(b, ratio, viewport) {
+                Some(m) => (m, [b[2], b[3]]),
+                None => return Ok(None),
+            },
+            None => (IDENTITY, size),
+        };
+        // The outermost `svg` has a CSS box, whose `transform-origin` is
+        // its centre (CSS Transforms 1).
+        let (cx, cy) = (size[0] / 2.0, size[1] / 2.0);
+        let own = multiply(
+            &multiply(
+                &[1.0, 0.0, 0.0, 1.0, cx, cy],
+                &own_transform(node, Attr::Transform),
+            ),
+            &[1.0, 0.0, 0.0, 1.0, -cx, -cy],
+        );
+        let m = multiply(&multiply(transform, &own), &fit);
+        if !style.display {
+            return Ok(None);
+        }
+        let state = State {
+            transform: m,
+            viewport: inner,
+        };
+        body(self, style, &state)
+    }
+
+    /// Draws the children of `node` in order. O(as for each child).
+    pub fn children(&mut self, node: usize, style: &Style, state: &State) -> Result<Extent, Error> {
+        let mut extent = None;
+        let tree = self.tree;
+        for &child in &tree.nodes[node].children {
+            extent = union(extent, self.element(child, style, state, None)?);
+        }
+        Ok(extent)
+    }
+
+    /// Draws element `node` under a parent of computed style `parent`,
+    /// with the `width` and `height` of the `use` drawing it when it is
+    /// an `svg` or `symbol` a `use` references. O(the element's subtree
+    /// and references drawn).
+    pub fn element(
+        &mut self,
+        node: usize,
+        parent: &Style,
+        state: &State,
+        via_use: Option<UseSize>,
+    ) -> Result<Extent, Error> {
+        let n = &self.tree.nodes[node];
+        let kind = n.kind;
+        let drawable = matches!(
+            kind,
+            Kind::Svg | Kind::G | Kind::A | Kind::Switch | Kind::Use | Kind::Image
+        ) || kind.is_shape()
+            || (kind == Kind::Symbol && via_use.is_some());
+        if !drawable {
+            return Ok(None);
+        }
+        self.count_element()?;
+        if self.depth >= MAX_NESTING {
+            return Err(Error::Limit("element nesting"));
+        }
+        let style = parent.child(&n.style, hides_overflow(kind), self.context);
+        if !style.display {
+            return Ok(None);
+        }
+        let mut local = if transformable(kind) {
+            own_transform(n, Attr::Transform)
+        } else {
+            IDENTITY
+        };
+        if kind == Kind::Use {
+            let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, state.viewport));
+            let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, state.viewport));
+            local = multiply(&local, &[1.0, 0.0, 0.0, 1.0, x, y]);
+        }
+        let inner = State {
+            transform: multiply(&state.transform, &local),
+            viewport: state.viewport,
+        };
+        self.depth += 1;
+        let result = self.composite(node, &style, &inner, |c, state| {
+            c.content(node, &style, state, via_use)
+        });
+        self.depth -= 1;
+        result
+    }
+
+    /// The content of `node`, without its compositing. O(as for
+    /// [`Self::element`]).
+    fn content(
+        &mut self,
+        node: usize,
+        style: &Style,
+        state: &State,
+        via_use: Option<UseSize>,
+    ) -> Result<Extent, Error> {
+        let n = &self.tree.nodes[node];
+        match n.kind {
+            Kind::G | Kind::A => self.children(node, style, state),
+            Kind::Switch => {
+                let tree = self.tree;
+                let chosen = tree.nodes[node].children.iter().copied().find(|&child| {
+                    let c = &tree.nodes[child];
+                    super::is_drawable(c.kind)
+                        && c.kind != Kind::Symbol
+                        && !c.has(Attr::RequiredFeatures)
+                        && !c.has(Attr::RequiredExtensions)
+                        && !c.has(Attr::SystemLanguage)
+                });
+                match chosen {
+                    Some(child) => self.element(child, style, state, None),
+                    None => Ok(None),
+                }
+            }
+            Kind::Svg | Kind::Symbol => self.viewport(node, style, state, via_use),
+            Kind::Use => {
+                let Some(target) = n
+                    .attribute(Attr::Href)
+                    .and_then(super::style::href)
+                    .and_then(|id| self.tree.by_id(id))
+                else {
+                    return Ok(None);
+                };
+                let size = (length(n, Attr::Width), length(n, Attr::Height));
+                self.reference(target, Some(node), style, state, size)
+            }
+            Kind::Image => self.image(node, style, state),
+            _ => self.shape(node, style, state),
+        }
+    }
+
+    /// Draws `target` as the content of a `use`, `user` itself when there
+    /// is one, of computed style `style`. O(as for [`Self::element`]).
+    fn reference(
+        &mut self,
+        target: usize,
+        user: Option<usize>,
+        style: &Style,
+        state: &State,
+        size: UseSize,
+    ) -> Result<Extent, Error> {
+        if let Some(user) = user
+            && self.refs.contains(&user)
+        {
+            return Ok(None);
+        }
+        let key = user.unwrap_or(target);
+        if !self.enter(key)? {
+            return Ok(None);
+        }
+        // A `use` of one of its own ancestors is a cycle.
+        let mut cyclic = false;
+        if let Some(user) = user {
+            let mut at = Some(user);
+            while let Some(a) = at {
+                if a == target {
+                    cyclic = true;
+                    break;
+                }
+                at = self.tree.nodes[a].parent;
+            }
+        }
+        let result = if cyclic {
+            Ok(None)
+        } else {
+            let via =
+                matches!(self.tree.nodes[target].kind, Kind::Svg | Kind::Symbol).then_some(size);
+            self.element(target, style, state, via)
+        };
+        self.leave();
+        result
+    }
+
+    /// A nested `svg`, or a `symbol` a `use` draws: a new viewport at
+    /// `x`, `y` of `width` × `height`, the `use`'s when given, its
+    /// `viewBox` fitted into it, clipped to it unless `overflow` is
+    /// visible. O(as for its children).
+    fn viewport(
+        &mut self,
+        node: usize,
+        style: &Style,
+        state: &State,
+        via_use: Option<UseSize>,
+    ) -> Result<Extent, Error> {
+        let n = &self.tree.nodes[node];
+        let (use_width, use_height) = via_use.unwrap_or((None, None));
+        let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, state.viewport));
+        let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, state.viewport));
+        let side = |own: Option<Length>, given: Option<Length>, axis: Axis| {
+            given
+                .or(own)
+                .unwrap_or(Length::percent(100.0))
+                .resolve(axis, state.viewport)
+        };
+        let w = side(length(n, Attr::Width), use_width, Axis::X);
+        let h = side(length(n, Attr::Height), use_height, Axis::Y);
+        if !(w > 0.0 && h > 0.0) {
+            return Ok(None);
+        }
+        let ratio = n
+            .attribute(Attr::PreserveAspectRatio)
+            .map(units::aspect_ratio)
+            .unwrap_or_default();
+        let (fit, inner) = match n.attribute(Attr::ViewBox).and_then(units::view_box) {
+            Some(b) => match units::fit(b, ratio, [x, y, w, h]) {
+                Some(m) => (m, [b[2], b[3]]),
+                None => return Ok(None),
+            },
+            None => ([1.0, 0.0, 0.0, 1.0, x, y], [w, h]),
+        };
+        let content = State {
+            transform: multiply(&state.transform, &fit),
+            viewport: inner,
+        };
+        if style.overflow_visible {
+            return self.children(node, style, &content);
+        }
+        let (clip, bounds) = rectangle([x, y, x + w, y + h], &state.transform);
+        let Some(bounds) = bounds else {
+            return Ok(None);
+        };
+        let mark = self.ops.len();
+        self.emit(Op::Pop)?;
+        let extent = self.children(node, style, &content)?;
+        if self.ops.len() == mark + 1 {
+            self.ops.truncate(mark);
+            return Ok(None);
+        }
+        self.ops[mark] = Op::Push(Group {
+            opacity: 1.0,
+            mode: Mode::SourceOver,
+            clip: Some(clip),
+            filter: None,
+        });
+        self.emit(Op::Pop)?;
+        Ok(intersect(extent, bounds))
+    }
+
+    /// The geometry of shape `node` in its user space, empty when it draws
+    /// nothing. O(c) for c commands.
+    pub fn geometry(&self, node: usize, viewport: [f64; 2]) -> Vec<Command> {
+        let n = &self.tree.nodes[node];
+        let get = |attr: Attr, axis: Axis| length(n, attr).map(|l| l.resolve(axis, viewport));
+        let at = |attr: Attr, axis: Axis| get(attr, axis).unwrap_or(0.0);
+        match n.kind {
+            Kind::Path | Kind::Polyline | Kind::Polygon => n.path.clone(),
+            Kind::Rect => {
+                let (x, y) = (at(Attr::X, Axis::X), at(Attr::Y, Axis::Y));
+                let (w, h) = (at(Attr::Width, Axis::X), at(Attr::Height, Axis::Y));
+                if !(w > 0.0 && h > 0.0) {
+                    return Vec::new();
+                }
+                // `auto` takes the other radius; a negative one is auto.
+                let rx = get(Attr::Rx, Axis::X).filter(|&v| v >= 0.0);
+                let ry = get(Attr::Ry, Axis::Y).filter(|&v| v >= 0.0);
+                let (rx, ry) = match (rx, ry) {
+                    (None, None) => (0.0, 0.0),
+                    (Some(r), None) | (None, Some(r)) => (r, r),
+                    (Some(rx), Some(ry)) => (rx, ry),
+                };
+                path::rect(x, y, w, h, rx.min(w / 2.0), ry.min(h / 2.0))
+            }
+            Kind::Circle => {
+                let r = at(Attr::R, Axis::Other);
+                if r.is_nan() || r <= 0.0 {
+                    return Vec::new();
+                }
+                path::ellipse(at(Attr::Cx, Axis::X), at(Attr::Cy, Axis::Y), r, r)
+            }
+            Kind::Ellipse => {
+                let rx = get(Attr::Rx, Axis::X).filter(|&v| v >= 0.0);
+                let ry = get(Attr::Ry, Axis::Y).filter(|&v| v >= 0.0);
+                let (rx, ry) = match (rx, ry) {
+                    (Some(rx), Some(ry)) => (rx, ry),
+                    (Some(r), None) | (None, Some(r)) => (r, r),
+                    (None, None) => return Vec::new(),
+                };
+                if !(rx > 0.0 && ry > 0.0) {
+                    return Vec::new();
+                }
+                path::ellipse(at(Attr::Cx, Axis::X), at(Attr::Cy, Axis::Y), rx, ry)
+            }
+            Kind::Line => {
+                let p0 = [at(Attr::X1, Axis::X), at(Attr::Y1, Axis::Y)];
+                let p1 = [at(Attr::X2, Axis::X), at(Attr::Y2, Axis::Y)];
+                vec![
+                    Command::Move([p0[0] as f32, p0[1] as f32]),
+                    Command::Line([p1[0] as f32, p1[1] as f32]),
+                ]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The fill of `commands`, in user space, under `m`, with `rule`;
+    /// `None` when it covers nothing. Its sampled points and its overlap
+    /// test's work are charged ([`Compiler::spend`]); a test past
+    /// [`overlap::MAX_WORK`] supersamples. O(c + p + min(w,
+    /// [`overlap::MAX_WORK`])) for c commands, p points sampled, and the
+    /// overlap test's w units of work.
+    pub fn fill_shape(
+        &mut self,
+        commands: &[Command],
+        m: &Affine,
+        rule: FillRule,
+    ) -> Result<Option<(Shape, [f64; 4])>, Error> {
+        let device = transformed(commands, m);
+        let mut polygons = Polygons::default();
+        let room = MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>();
+        let Some(sampled) = flatten::flatten_within(&device, &mut polygons, room) else {
+            return Err(Error::Limit("compiled size"));
+        };
+        self.spend(sampled as u64)?;
+        self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
+        let Some(extent) = polygons.bounds().and_then(|b| device_extent(&b)) else {
+            return Ok(None);
+        };
+        let supersample = rule == FillRule::EvenOdd || {
+            let left = paint::MAX_WORK.saturating_sub(self.work);
+            let (overlap, work) = overlap::overlaps_within(&polygons, overlap::MAX_WORK.min(left));
+            self.spend(work)?;
+            overlap
+        };
+        Ok(Some((
+            Shape {
+                polygons,
+                rule,
+                supersample,
+            },
+            extent,
+        )))
+    }
+
+    /// The stroke of `commands`, in user space, under `m`. O(as for
+    /// [`stroke::stroke`]).
+    fn stroke_shape(
+        &mut self,
+        commands: &[Command],
+        style: &StrokeStyle,
+        m: &Affine,
+    ) -> Result<Option<(Shape, [f64; 4])>, Error> {
+        let t = m.map(|v| v as f32);
+        let outline = stroke::stroke(commands, style, &t, flatten::TOLERANCE);
+        let mut polygons = Polygons::default();
+        let limit = f64::from(1 << 22);
+        let unit = |v: f32| (f64::from(v).clamp(-limit, limit) * f64::from(UNIT)).round() as i32;
+        for contour in outline.contours() {
+            if contour.is_empty() {
+                continue;
+            }
+            polygons
+                .points
+                .extend(contour.iter().map(|&[x, y]| [unit(x), unit(y)]));
+            polygons.ends.push(polygons.points.len());
+        }
+        self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
+        let Some(extent) = polygons.bounds().and_then(|b| device_extent(&b)) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Shape {
+                polygons,
+                rule: FillRule::NonZero,
+                supersample: true,
+            },
+            extent,
+        )))
+    }
+
+    /// The stroke style of `style` in the viewport, `None` for no stroke.
+    /// O(d) for d dashes.
+    fn stroke_style(&self, style: &Style, viewport: [f64; 2]) -> Option<StrokeStyle> {
+        let width = style.stroke_width.resolve(Axis::Other, viewport);
+        if !(width > 0.0 && width.is_finite()) {
+            return None;
+        }
+        let dashes = match &style.stroke_dasharray {
+            Some(lengths) => {
+                let values: Vec<f32> = lengths
+                    .iter()
+                    .map(|l| l.resolve(Axis::Other, viewport) as f32)
+                    .collect();
+                if values.iter().all(|&v| v >= 0.0) && values.iter().sum::<f32>() > 0.0 {
+                    values
+                } else {
+                    Vec::new()
+                }
+            }
+            None => Vec::new(),
+        };
+        Some(StrokeStyle {
+            width: width as f32,
+            cap: style.stroke_linecap,
+            join: style.stroke_linejoin,
+            miter_limit: style.stroke_miterlimit,
+            dashes,
+            dash_offset: style.stroke_dashoffset.resolve(Axis::Other, viewport) as f32,
+            non_scaling: style.non_scaling_stroke,
+        })
+    }
+
+    /// Fills and strokes shape `node`. O(as for its geometry, fill, and
+    /// stroke).
+    fn shape(&mut self, node: usize, style: &Style, state: &State) -> Result<Extent, Error> {
+        if !style.visible {
+            return Ok(None);
+        }
+        let commands = self.geometry(node, state.viewport);
+        if commands.is_empty() {
+            return Ok(None);
+        }
+        self.count_segments(commands.len())?;
+        let bbox = path::bounds(&commands, |p| p);
+        let mut extent = None;
+        if let Some(paint) =
+            self.paint(&style.fill, style.fill_opacity, style.color, bbox, state)?
+        {
+            let m = state.transform;
+            if let Some((shape, bounds)) = self.fill_shape(&commands, &m, style.fill_rule)? {
+                self.emit(Op::Fill {
+                    shape: Some(shape),
+                    paint,
+                })?;
+                extent = union(extent, Some(bounds));
+            }
+        }
+        if let Some(stroke_style) = self.stroke_style(style, state.viewport)
+            && let Some(paint) = self.paint(
+                &style.stroke,
+                style.stroke_opacity,
+                style.color,
+                bbox,
+                state,
+            )?
+            && let Some((shape, bounds)) =
+                self.stroke_shape(&commands, &stroke_style, &state.transform)?
+        {
+            self.emit(Op::Fill {
+                shape: Some(shape),
+                paint,
+            })?;
+            extent = union(extent, Some(bounds));
+        }
+        Ok(extent)
+    }
+
+    /// The object bounding box of `node` of computed style `style` in its
+    /// user space: its geometry's, or for a container the union of its
+    /// children's mapped by their transforms; `None` when it has none.
+    /// Each element's box is found once per viewport. O(n) for the n
+    /// elements below it, once.
+    pub fn bbox(&mut self, node: usize, style: &Style, viewport: [f64; 2]) -> Option<[f64; 4]> {
+        let key = (node, viewport[0].to_bits(), viewport[1].to_bits());
+        if let Some(b) = self.bboxes.get(&key) {
+            return *b;
+        }
+        if self.measuring.contains(&node) || self.measuring.len() >= MAX_NESTING {
+            return None;
+        }
+        self.measuring.push(node);
+        let tree = self.tree;
+        let n = &tree.nodes[node];
+        let b = match n.kind {
+            kind if kind.is_shape() => path::bounds(&self.geometry(node, viewport), |p| p),
+            Kind::Image => self
+                .image_rect(node, viewport)
+                .map(|r| [r[0], r[1], r[0] + r[2], r[1] + r[3]]),
+            Kind::G | Kind::A | Kind::Switch => {
+                self.children_bbox(node, style, viewport, &IDENTITY)
+            }
+            Kind::Svg | Kind::Symbol => {
+                let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
+                let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
+                let w = length(n, Attr::Width)
+                    .unwrap_or(Length::percent(100.0))
+                    .resolve(Axis::X, viewport);
+                let h = length(n, Attr::Height)
+                    .unwrap_or(Length::percent(100.0))
+                    .resolve(Axis::Y, viewport);
+                let ratio = n
+                    .attribute(Attr::PreserveAspectRatio)
+                    .map(units::aspect_ratio)
+                    .unwrap_or_default();
+                match n.attribute(Attr::ViewBox).and_then(units::view_box) {
+                    Some(v) => match units::fit(v, ratio, [x, y, w, h]) {
+                        Some(m) => self.children_bbox(node, style, [v[2], v[3]], &m),
+                        None => None,
+                    },
+                    None => self.children_bbox(node, style, [w, h], &[1.0, 0.0, 0.0, 1.0, x, y]),
+                }
+            }
+            Kind::Use => {
+                let target = n
+                    .attribute(Attr::Href)
+                    .and_then(super::style::href)
+                    .and_then(|id| tree.by_id(id));
+                match target {
+                    Some(target) => {
+                        let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
+                        let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
+                        let t = &tree.nodes[target];
+                        let target_style =
+                            style.child(&t.style, hides_overflow(t.kind), self.context);
+                        if !target_style.display {
+                            None
+                        } else {
+                            let m = multiply(
+                                &[1.0, 0.0, 0.0, 1.0, x, y],
+                                &if transformable(t.kind) {
+                                    own_transform(t, Attr::Transform)
+                                } else {
+                                    IDENTITY
+                                },
+                            );
+                            self.bbox(target, &target_style, viewport)
+                                .map(|b| map_rect(b, &m))
+                        }
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        self.measuring.pop();
+        self.bboxes.insert(key, b);
+        b
+    }
+
+    /// The union of the boxes of the children of `node`, each under its
+    /// transform and then `m`. O(as for [`Self::bbox`]).
+    fn children_bbox(
+        &mut self,
+        node: usize,
+        style: &Style,
+        viewport: [f64; 2],
+        m: &Affine,
+    ) -> Option<[f64; 4]> {
+        let tree = self.tree;
+        let mut out: Extent = None;
+        for &child in &tree.nodes[node].children {
+            let c = &tree.nodes[child];
+            if !super::is_drawable(c.kind) || c.kind == Kind::Symbol {
+                continue;
+            }
+            let child_style = style.child(&c.style, hides_overflow(c.kind), self.context);
+            if !child_style.display {
+                continue;
+            }
+            let local = if transformable(c.kind) {
+                own_transform(c, Attr::Transform)
+            } else {
+                IDENTITY
+            };
+            if let Some(b) = self.bbox(child, &child_style, viewport) {
+                out = union(out, Some(map_rect(b, &multiply(m, &local))));
+            }
+        }
+        out
+    }
+
+    /// Draws `content` with the compositing `style` asks of `node`: its
+    /// filters, clip path, mask, opacity, blend mode, and isolation.
+    /// O(the content and the resources it references).
+    fn composite(
+        &mut self,
+        node: usize,
+        style: &Style,
+        state: &State,
+        content: impl FnOnce(&mut Self, &State) -> Result<Extent, Error>,
+    ) -> Result<Extent, Error> {
+        let kind = self.tree.nodes[node].kind;
+        let container = !kind.is_shape() && kind != Kind::Image;
+        let opacity = crate::paint::fraction(style.opacity);
+        let isolate = container && style.isolation;
+        let filter_ids = match &style.filter {
+            super::style::FilterValue::Urls(ids) if !ids.is_empty() => Some(ids.clone()),
+            _ => None,
+        };
+        if opacity >= 1.0
+            && style.mix_blend_mode == Mode::SourceOver
+            && !isolate
+            && style.clip_path.is_none()
+            && style.mask.is_none()
+            && filter_ids.is_none()
+        {
+            return content(self, state);
+        }
+        if opacity <= 0.0 {
+            return Ok(None);
+        }
+        let needs_bbox = style.clip_path.is_some() || style.mask.is_some() || filter_ids.is_some();
+        let bbox = if needs_bbox {
+            self.bbox(node, style, state.viewport)
+        } else {
+            None
+        };
+        let clip = match &style.clip_path {
+            Some(id) => self.clip(id, bbox, state)?,
+            None => Clip::None,
+        };
+        if matches!(clip, Clip::Empty) {
+            return Ok(None);
+        }
+        let mask = match &style.mask {
+            Some(id) => match self.mask(id, bbox, state)? {
+                Masking::Apply(kind, ops, bounds) => Some((kind, ops, bounds)),
+                Masking::None => None,
+                Masking::Hidden => return Ok(None),
+            },
+            None => None,
+        };
+        // Under a rotation, skew, or flip, filters run in the space the
+        // transform's column lengths scale to, as resvg runs them, and
+        // their result draws as an image under the rest of the transform.
+        let m = state.transform;
+        let (sx, sy) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
+        let complex = m[1] != 0.0 || m[2] != 0.0 || m[0] <= 0.0 || m[3] <= 0.0;
+        let filter_state = if complex {
+            State {
+                transform: [sx, 0.0, 0.0, sy, 0.0, 0.0],
+                viewport: state.viewport,
+            }
+        } else {
+            *state
+        };
+        let filters = match &filter_ids {
+            Some(ids) => match self.filters(ids, bbox, &filter_state)? {
+                Filters::None => Vec::new(),
+                Filters::Hidden => return Ok(None),
+                Filters::Apply(filters) => filters,
+            },
+            None => Vec::new(),
+        };
+        let mark = self.ops.len();
+        self.emit(Op::Pop)?;
+        let nested = matches!(clip, Clip::Ops(_)) && mask.is_some();
+        let inner_mark = self.ops.len();
+        if nested {
+            self.emit(Op::Pop)?;
+        }
+        let mut extent = if complex && !filters.is_empty() {
+            self.filtered_image(&filters, &filter_state, sx, sy, &m, content)?
+        } else {
+            for filter in filters.iter().rev() {
+                self.emit(Op::Push(Group {
+                    opacity: 1.0,
+                    mode: Mode::SourceOver,
+                    clip: None,
+                    filter: Some(filter.clone()),
+                }))?;
+            }
+            let mut extent = content(self, state)?;
+            for filter in &filters {
+                self.emit(Op::Pop)?;
+                let [x0, y0, x1, y1] = filter.region;
+                extent = (x1 > x0 && y1 > y0).then_some([
+                    f64::from(x0),
+                    f64::from(y0),
+                    f64::from(x1),
+                    f64::from(y1),
+                ]);
+            }
+            extent
+        };
+        let Some(painted) = extent else {
+            self.ops.truncate(mark);
+            return Ok(None);
+        };
+        let bounds_clip = |painted: [f64; 4]| {
+            let r = [
+                painted[0].floor(),
+                painted[1].floor(),
+                painted[2].ceil(),
+                painted[3].ceil(),
+            ];
+            rectangle(r, &IDENTITY).0
+        };
+        let mut group_clip = None;
+        match clip {
+            Clip::Shape(shape, bounds) => {
+                extent = match bounds {
+                    Some(b) => intersect(extent, b),
+                    None => None,
+                };
+                group_clip = Some(shape);
+            }
+            Clip::Ops(ops) => {
+                if nested {
+                    self.charge(size_of::<Op>() * (ops.len() + 1))?;
+                    self.ops.push(Op::Mask(MaskKind::Alpha));
+                    self.ops.extend(ops);
+                    self.emit(Op::Pop)?;
+                    self.ops[inner_mark] = Op::Push(Group {
+                        opacity: 1.0,
+                        mode: Mode::SourceOver,
+                        clip: Some(bounds_clip(painted)),
+                        filter: None,
+                    });
+                } else {
+                    self.charge(size_of::<Op>() * (ops.len() + 1))?;
+                    self.ops.push(Op::Mask(MaskKind::Alpha));
+                    self.ops.extend(ops);
+                }
+            }
+            Clip::None | Clip::Empty => {}
+        }
+        if let Some((kind, ops, bounds)) = mask {
+            self.charge(size_of::<Op>() * (ops.len() + 1))?;
+            self.ops.push(Op::Mask(kind));
+            self.ops.extend(ops);
+            extent = match bounds {
+                Some(b) => intersect(extent, b),
+                None => None,
+            };
+        }
+        self.emit(Op::Pop)?;
+        self.ops[mark] = Op::Push(Group {
+            opacity,
+            mode: style.mix_blend_mode,
+            clip: Some(group_clip.unwrap_or_else(|| bounds_clip(painted))),
+            filter: None,
+        });
+        Ok(extent)
+    }
+
+    /// Draws `content` filtered by `filters` in the scaled space
+    /// `filter_state`, whose scale is (`sx`, `sy`), as an image placed by
+    /// the rest of the device transform `m`. O(the content, the filters,
+    /// and the image's pixels).
+    fn filtered_image(
+        &mut self,
+        filters: &[Arc<paint::Filter>],
+        filter_state: &State,
+        sx: f64,
+        sy: f64,
+        m: &Affine,
+        content: impl FnOnce(&mut Self, &State) -> Result<Extent, Error>,
+    ) -> Result<Extent, Error> {
+        let [x0, y0, x1, y1] = filters[filters.len() - 1].region;
+        if !(x1 > x0 && y1 > y0) {
+            return Ok(None);
+        }
+        let (ops, _) = self.separately(|c| {
+            for filter in filters.iter().rev() {
+                c.emit(Op::Push(Group {
+                    opacity: 1.0,
+                    mode: Mode::SourceOver,
+                    clip: None,
+                    filter: Some(filter.clone()),
+                }))?;
+            }
+            content(c, filter_state)?;
+            for _ in filters {
+                c.emit(Op::Pop)?;
+            }
+            Ok(())
+        })?;
+        let area = crate::raster::Raster {
+            x: x0,
+            y: y0,
+            width: (i64::from(x1) - i64::from(x0)) as u32,
+            height: (i64::from(y1) - i64::from(y0)) as u32,
+        };
+        let (image, work) = paint::execute_image(&ops, area, paint::Space::Srgb, self.work)?;
+        self.work = work;
+        self.image_bytes += u64::from(image.width()) * u64::from(image.height()) * 4;
+        if self.image_bytes > paint::MEMORY {
+            return Err(Error::Paint(paint::Error::Memory));
+        }
+        // The rest of the transform: the device transform with its
+        // columns' lengths divided out.
+        let rest = [m[0] / sx, m[1] / sx, m[2] / sy, m[3] / sy, m[4], m[5]];
+        let rect = [f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1)];
+        let (shape, extent) = rectangle(rect, &rest);
+        self.emit(Op::Fill {
+            shape: Some(shape),
+            paint: paint::Paint::Image(paint::ImagePaint {
+                image: Arc::new(image),
+                transform: multiply(&rest, &[1.0, 0.0, 0.0, 1.0, rect[0], rect[1]]),
+                extend: paint::Extend::Pad,
+            }),
+        })?;
+        Ok(extent)
+    }
+
+    /// Compiles `body` into ops of its own, leaving the current ops as
+    /// they were. O(as for `body`).
+    pub fn separately<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<(Vec<Op>, T), Error> {
+        let saved = std::mem::take(&mut self.ops);
+        let result = body(self);
+        let ops = std::mem::replace(&mut self.ops, saved);
+        result.map(|value| (ops, value))
+    }
+
+    /// The clip path `id` for an element of object bounding box `bbox`.
+    /// O(its children and nested clip paths).
+    fn clip(&mut self, id: &str, bbox: Option<[f64; 4]>, state: &State) -> Result<Clip, Error> {
+        let Some(target) = self
+            .tree
+            .by_id(id)
+            .filter(|&t| self.tree.nodes[t].kind == Kind::ClipPath)
+        else {
+            return Ok(Clip::None);
+        };
+        // A reference on a cycle is invalid, and clips nothing.
+        if !self.enter(target)? {
+            return Ok(Clip::None);
+        }
+        let result = self.clip_inner(target, bbox, state);
+        self.leave();
+        result
+    }
+
+    /// The clip path `target`, entered: its children's union, each
+    /// clipped by its own clip path, within its own clip path. O(c + s)
+    /// for c children and s segments, plus the nested clip paths.
+    fn clip_inner(
+        &mut self,
+        target: usize,
+        bbox: Option<[f64; 4]>,
+        state: &State,
+    ) -> Result<Clip, Error> {
+        let tree = self.tree;
+        let clip_node = &tree.nodes[target];
+        let clip_style = self.tree_style(target);
+        let mut m = multiply(&state.transform, &own_transform(clip_node, Attr::Transform));
+        if clip_node.attribute(Attr::ClipPathUnits) == Some("objectBoundingBox") {
+            match bbox_units(bbox) {
+                Some(b) => m = multiply(&m, &b),
+                None => return Ok(Clip::Empty),
+            }
+        }
+        let outer = match &clip_style.clip_path {
+            Some(id) => self.clip(id, bbox, state)?,
+            None => Clip::None,
+        };
+        if matches!(outer, Clip::Empty) {
+            return Ok(Clip::Empty);
+        }
+        let mut pieces: Vec<(Shape, Extent, Clip)> = Vec::new();
+        for &child in &clip_node.children {
+            self.count_element()?;
+            let c = &tree.nodes[child];
+            let child_style = clip_style.child(&c.style, false, self.context);
+            if !child_style.display || !child_style.visible {
+                continue;
+            }
+            // A `use` must reference a shape directly.
+            // The shape, its transform, its style, and the child's own
+            // user space, which its clip path takes.
+            let (shape_node, local, shape_style, space) = match c.kind {
+                kind if kind.is_shape() => {
+                    let t = own_transform(c, Attr::Transform);
+                    (child, t, child_style.clone(), t)
+                }
+                Kind::Use => {
+                    let Some(t) = c
+                        .attribute(Attr::Href)
+                        .and_then(super::style::href)
+                        .and_then(|id| tree.by_id(id))
+                        .filter(|&t| tree.nodes[t].kind.is_shape())
+                    else {
+                        continue;
+                    };
+                    let x = length(c, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, state.viewport));
+                    let y = length(c, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, state.viewport));
+                    let target_style = child_style.child(&tree.nodes[t].style, false, self.context);
+                    if !target_style.display || !target_style.visible {
+                        continue;
+                    }
+                    let space = own_transform(c, Attr::Transform);
+                    let m = multiply(
+                        &multiply(&space, &[1.0, 0.0, 0.0, 1.0, x, y]),
+                        &own_transform(&tree.nodes[t], Attr::Transform),
+                    );
+                    (t, m, target_style, space)
+                }
+                _ => continue,
+            };
+            let commands = self.geometry(shape_node, state.viewport);
+            if commands.is_empty() {
+                continue;
+            }
+            self.count_segments(commands.len())?;
+            let child_m = multiply(&m, &local);
+            let Some((shape, bounds)) =
+                self.fill_shape(&commands, &child_m, shape_style.clip_rule)?
+            else {
+                continue;
+            };
+            // A clip path on the child clips it, in its own user space,
+            // before the union.
+            let own = match &child_style.clip_path {
+                Some(id) => {
+                    let child_state = State {
+                        transform: multiply(&m, &space),
+                        viewport: state.viewport,
+                    };
+                    let to_space = crate::paint::invert(&space).unwrap_or(IDENTITY);
+                    let to_space = multiply(&to_space, &local);
+                    let child_bbox = path::bounds(&commands, |p| apply(&to_space, p));
+                    self.clip(id, child_bbox, &child_state)?
+                }
+                None => Clip::None,
+            };
+            if matches!(own, Clip::Empty) {
+                continue;
+            }
+            pieces.push((shape, Some(bounds), own));
+        }
+        if pieces.is_empty() {
+            return Ok(Clip::Empty);
+        }
+        if pieces.len() == 1 && matches!(outer, Clip::None) && matches!(pieces[0].2, Clip::None) {
+            let (shape, bounds, _) = pieces.pop().expect("one piece");
+            return Ok(Clip::Shape(shape, bounds));
+        }
+        let black = paint::Paint::Solid([0.0, 0.0, 0.0, 1.0]);
+        let mut ops = Vec::new();
+        let wrap = |ops: &mut Vec<Op>, clip: Clip, body: Vec<Op>| match clip {
+            Clip::None | Clip::Empty => ops.extend(body),
+            Clip::Shape(shape, _) => {
+                ops.push(Op::Push(Group {
+                    opacity: 1.0,
+                    mode: Mode::SourceOver,
+                    clip: Some(shape),
+                    filter: None,
+                }));
+                ops.extend(body);
+                ops.push(Op::Pop);
+            }
+            Clip::Ops(mask) => {
+                ops.push(Op::Push(Group::new(Mode::SourceOver)));
+                ops.extend(body);
+                ops.push(Op::Mask(MaskKind::Alpha));
+                ops.extend(mask);
+                ops.push(Op::Pop);
+            }
+        };
+        let mut body = Vec::new();
+        for (shape, _, own) in pieces {
+            let fill = vec![Op::Fill {
+                shape: Some(shape),
+                paint: black.clone(),
+            }];
+            wrap(&mut body, own, fill);
+        }
+        wrap(&mut ops, outer, body);
+        self.charge(size_of::<Op>() * ops.len())?;
+        Ok(Clip::Ops(ops))
+    }
+
+    /// The mask `id` for an element of object bounding box `bbox`.
+    /// O(its content).
+    fn mask(&mut self, id: &str, bbox: Option<[f64; 4]>, state: &State) -> Result<Masking, Error> {
+        let Some(target) = self
+            .tree
+            .by_id(id)
+            .filter(|&t| self.tree.nodes[t].kind == Kind::Mask)
+        else {
+            return Ok(Masking::Hidden);
+        };
+        // A reference on a cycle is dropped.
+        if !self.enter(target)? {
+            return Ok(Masking::None);
+        }
+        let result = self.mask_inner(target, bbox, state);
+        self.leave();
+        result
+    }
+
+    /// The mask `target`, entered: its region, its content, and its own
+    /// mask. O(the content drawn).
+    fn mask_inner(
+        &mut self,
+        target: usize,
+        bbox: Option<[f64; 4]>,
+        state: &State,
+    ) -> Result<Masking, Error> {
+        let tree = self.tree;
+        let mask_node = &tree.nodes[target];
+        let mask_style = self.tree_style(target);
+        let units = |attr: Attr, default_bbox: bool| match mask_node.attribute(attr) {
+            Some("userSpaceOnUse") => false,
+            Some("objectBoundingBox") => true,
+            _ => default_bbox,
+        };
+        let region_bbox = units(Attr::MaskUnits, true);
+        let content_bbox = units(Attr::MaskContentUnits, false);
+        let x = length(mask_node, Attr::X).unwrap_or(Length::percent(-10.0));
+        let y = length(mask_node, Attr::Y).unwrap_or(Length::percent(-10.0));
+        let w = length(mask_node, Attr::Width).unwrap_or(Length::percent(120.0));
+        let h = length(mask_node, Attr::Height).unwrap_or(Length::percent(120.0));
+        let rect = if region_bbox {
+            let Some([bx, by, bw, bh]) = bbox_units(bbox).map(|m| [m[4], m[5], m[0], m[3]]) else {
+                return Ok(Masking::Hidden);
+            };
+            [
+                bx + x.fraction() * bw,
+                by + y.fraction() * bh,
+                w.fraction() * bw,
+                h.fraction() * bh,
+            ]
+        } else {
+            [
+                x.resolve(Axis::X, state.viewport),
+                y.resolve(Axis::Y, state.viewport),
+                w.resolve(Axis::X, state.viewport),
+                h.resolve(Axis::Y, state.viewport),
+            ]
+        };
+        if !(rect[2] > 0.0 && rect[3] > 0.0) {
+            return Ok(Masking::Hidden);
+        }
+        let mut content = *state;
+        if content_bbox {
+            match bbox_units(bbox) {
+                Some(b) => content.transform = multiply(&state.transform, &b),
+                None => return Ok(Masking::Hidden),
+            }
+        }
+        let (clip, bounds) = rectangle(
+            [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]],
+            &state.transform,
+        );
+        let nested = match &mask_style.mask {
+            Some(id) => match self.mask(id, bbox, state)? {
+                Masking::Apply(kind, ops, _) => Some((kind, ops)),
+                Masking::None => None,
+                Masking::Hidden => return Ok(Masking::Hidden),
+            },
+            None => None,
+        };
+        let (ops, _) = self.separately(|c| {
+            c.emit(Op::Push(Group {
+                opacity: 1.0,
+                mode: Mode::SourceOver,
+                clip: Some(clip),
+                filter: None,
+            }))?;
+            let extent = c.children(target, &mask_style, &content)?;
+            if let Some((kind, ops)) = nested {
+                c.charge(size_of::<Op>() * (ops.len() + 1))?;
+                c.ops.push(Op::Mask(kind));
+                c.ops.extend(ops);
+            }
+            c.emit(Op::Pop)?;
+            Ok(extent)
+        })?;
+        Ok(Masking::Apply(mask_style.mask_type, ops, bounds))
+    }
+}

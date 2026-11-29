@@ -186,6 +186,16 @@ impl Path {
         self.0.hash
     }
 
+    /// Each contour's points, in path units.
+    pub fn contours(&self) -> impl Iterator<Item = &[[f32; 2]]> {
+        let mut start = 0;
+        self.0.ends.iter().map(move |&end| {
+            let contour = &self.0.points[start..end];
+            start = end;
+            contour
+        })
+    }
+
     /// The pixels its coverage takes at `scale`: its points' raster units
     /// rounded out to whole pixels; empty without points.
     pub fn raster(&self, scale: f32) -> Raster {

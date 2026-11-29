@@ -1,0 +1,582 @@
+//! Unit tests of the SVG renderer: values and path data, style, the
+//! rendering of each feature against hand-computed pixels, the subset the
+//! design leaves out, embedded images, and the limits.
+
+use super::style::{self, ColorValue};
+use super::*;
+use crate::bitmap::tests::{jpeg_gray, png, solid};
+use crate::compress::crc32;
+use crate::outline::Command;
+use crate::paint::Picture;
+
+/// `svg` drawn at one device pixel per CSS pixel into `width` × `height`.
+fn draw(svg: &str, width: u32, height: u32) -> Picture {
+    try_draw(svg, width, height).expect("the document draws")
+}
+
+fn try_draw(svg: &str, width: u32, height: u32) -> Result<Picture, Error> {
+    let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT)?;
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    document.render(&crate::paint::IDENTITY, area)
+}
+
+/// The RGBA8 of pixel (`x`, `y`) in the atlas encoding.
+fn at(p: &Picture, x: u32, y: u32) -> [u8; 4] {
+    let i = 4 * (y * p.width + x) as usize;
+    p.pixels[i..i + 4].try_into().unwrap()
+}
+
+/// A document of `body` in a 20 × 20 viewport.
+fn doc(body: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+             width="20" height="20">{body}</svg>"#
+    )
+}
+
+#[test]
+fn reads_colors() {
+    let rgba = |c: [f32; 4]| Some(ColorValue::Rgba(c));
+    assert_eq!(style::color("red", false), rgba([1.0, 0.0, 0.0, 1.0]));
+    assert_eq!(style::color("ReD", false), rgba([1.0, 0.0, 0.0, 1.0]));
+    assert_eq!(
+        style::color("#0f08", false),
+        rgba([0.0, 1.0, 0.0, 136.0 / 255.0])
+    );
+    assert_eq!(
+        style::color("hsl(120, 100%, 25%)", false),
+        rgba([0.0, 0.5, 0.0, 1.0])
+    );
+    // SVG 1.1's ICC colours are not CSS colours.
+    assert_eq!(
+        style::color("red icc-color(acmecmyk, 0.11, 0.48, 0.83, 0.00)", false),
+        None
+    );
+    // The comma form takes all numbers or all percentages.
+    assert_eq!(style::color("rgba(0, 50%, 0, 0.5)", false), None);
+    assert_eq!(
+        style::color("rgb(0 50% 0 / 50%)", false),
+        rgba([0.0, 0.5, 0.0, 0.5])
+    );
+    assert_eq!(
+        style::color("rgba(0, 127, 0, 50%)", false),
+        rgba([0.0, 127.0 / 255.0, 0.0, 0.5])
+    );
+    assert_eq!(
+        style::color("currentcolor", false),
+        Some(ColorValue::Current)
+    );
+    // Palette entries only in SVG-in-OpenType documents.
+    assert_eq!(
+        style::color("var(--color2, red)", true),
+        Some(ColorValue::Palette(
+            Some(2),
+            Some(Box::new(ColorValue::Rgba([1.0, 0.0, 0.0, 1.0])))
+        ))
+    );
+    assert_eq!(
+        style::color("var(--color2)", false),
+        Some(ColorValue::Palette(None, None))
+    );
+    assert_eq!(
+        style::color("var(--color02)", true),
+        Some(ColorValue::Palette(None, None))
+    );
+}
+
+#[test]
+fn reads_lengths_transforms_and_view_boxes() {
+    use units::*;
+    assert_eq!(length("1in").unwrap().resolve(Axis::X, [0.0, 0.0]), 96.0);
+    assert_eq!(length("2em").unwrap().resolve(Axis::X, [0.0, 0.0]), 32.0);
+    assert_eq!(length("50%").unwrap().resolve(Axis::Y, [10.0, 30.0]), 15.0);
+    assert_eq!(length("1e1").unwrap().value, 10.0);
+    assert_eq!(length("1e"), None);
+    assert_eq!(
+        transform("translate(1 2) scale(2)"),
+        Some([2.0, 0.0, 0.0, 2.0, 1.0, 2.0])
+    );
+    assert_eq!(
+        transform("rotate(90 1 1)").map(|m| m.map(|v| v.round() + 0.0)),
+        Some([0.0, 1.0, -1.0, 0.0, 2.0, 0.0])
+    );
+    assert_eq!(transform("scale(1, 2, 3)"), None);
+    assert_eq!(view_box("0 0 10 -1"), None);
+    // xMaxYMid meet of a 10 × 10 box in a 40 × 20 viewport: scale 2,
+    // pushed right.
+    let ratio = aspect_ratio("xMaxYMid meet");
+    assert_eq!(
+        fit([0.0, 0.0, 10.0, 10.0], ratio, [0.0, 0.0, 40.0, 20.0]),
+        Some([2.0, 0.0, 0.0, 2.0, 20.0, 0.0])
+    );
+    assert_eq!(aspect_ratio("bogus"), AspectRatio::default());
+}
+
+#[test]
+fn reads_path_data_up_to_its_first_error() {
+    let commands = path::parse("M 1 2 3 4 l 1 1 z L 0 0 H 5 v 1");
+    assert_eq!(
+        commands,
+        vec![
+            Command::Move([1.0, 2.0]),
+            Command::Line([3.0, 4.0]),
+            Command::Line([4.0, 5.0]),
+            Command::Close,
+            // A drawing command after a close starts at the closed start.
+            Command::Move([1.0, 2.0]),
+            Command::Line([0.0, 0.0]),
+            Command::Line([5.0, 0.0]),
+            Command::Line([5.0, 1.0]),
+        ]
+    );
+    // An incomplete parameter set ends the path after the complete ones.
+    assert_eq!(
+        path::parse("M 10,10 L 20,20,30"),
+        vec![Command::Move([10.0, 10.0]), Command::Line([20.0, 20.0])]
+    );
+    assert!(path::parse("L 1 1").is_empty());
+    // Numbers run together, and arc flags need no separators.
+    assert_eq!(path::parse("M0.6.5"), vec![Command::Move([0.6, 0.5])]);
+    let arc = path::parse("M 0 0 a 5 5 0 0110 0");
+    assert!(matches!(arc.last(), Some(Command::Cubic(_, _, [x, y])) if *x == 10.0 && *y == 0.0));
+    // A radius too small to reach is scaled up: a half circle of radius 5.
+    let bounds = path::bounds(&path::parse("M 0 0 A 1 1 0 0 1 10 0"), |p| p).unwrap();
+    assert!(
+        (bounds[1] + 5.0).abs() < 0.01 && bounds[3].abs() < 1e-6,
+        "{bounds:?}"
+    );
+}
+
+#[test]
+fn fills_shapes_in_their_colours() {
+    let p = draw(
+        &doc(r##"<rect x="5" y="5" width="10" height="10" fill="#00ff00"/>"##),
+        20,
+        20,
+    );
+    assert_eq!(at(&p, 4, 10), [0, 0, 0, 0]);
+    assert_eq!(at(&p, 5, 10), [0, 255, 0, 255]);
+    assert_eq!(at(&p, 14, 14), [0, 255, 0, 255]);
+    assert_eq!(at(&p, 15, 14), [0, 0, 0, 0]);
+    // A half-covered column.
+    let p = draw(
+        &doc(r#"<rect x="5.5" y="0" width="5" height="20"/>"#),
+        20,
+        20,
+    );
+    assert_eq!(at(&p, 5, 3)[3], 128);
+}
+
+#[test]
+fn cascades_style() {
+    // A style declaration wins over its attribute; inherit takes the
+    // parent's value; fill inherits.
+    let svg = doc(
+        r##"<g fill="#0000ff"><rect width="10" height="20" fill="red" style="fill: #00ff00"/>
+           <rect x="10" width="10" height="20" style="fill: inherit"/></g>"##,
+    );
+    let p = draw(&svg, 20, 20);
+    assert_eq!(at(&p, 5, 5), [0, 255, 0, 255]);
+    assert_eq!(at(&p, 15, 5), [0, 0, 255, 255]);
+    // currentColor inherits as a keyword, taking the child's colour.
+    let svg = doc(
+        r##"<g fill="currentColor" color="red"><rect width="20" height="20" color="#00ff00"/></g>"##,
+    );
+    assert_eq!(at(&draw(&svg, 20, 20), 5, 5), [0, 255, 0, 255]);
+    // mix-blend-mode has no presentation attribute.
+    let svg = doc(r##"<rect width="20" height="20" fill="#ff0000"/>
+           <rect width="20" height="20" fill="#00ff00" mix-blend-mode="multiply"/>"##);
+    assert_eq!(at(&draw(&svg, 20, 20), 5, 5), [0, 255, 0, 255]);
+    let svg = doc(r##"<rect width="20" height="20" fill="#ff0000"/>
+           <rect width="20" height="20" fill="#00ff00" style="mix-blend-mode: multiply"/>"##);
+    assert_eq!(at(&draw(&svg, 20, 20), 5, 5), [0, 0, 0, 255]);
+}
+
+#[test]
+fn draws_use_symbol_and_nested_viewports() {
+    let svg = doc(
+        r##"<defs><symbol id="s" viewBox="0 0 2 2"><rect width="1" height="1"/></symbol></defs>
+           <use href="#s" x="10" width="10" height="10"/>
+           <svg x="0" y="10" width="5" height="5"><rect width="20" height="20" fill="red"/></svg>"##,
+    );
+    let p = draw(&svg, 20, 20);
+    assert_eq!(at(&p, 12, 2), [0, 0, 0, 255]);
+    assert_eq!(at(&p, 17, 2), [0, 0, 0, 0]);
+    // The nested viewport clips its content.
+    assert_eq!(at(&p, 2, 12), [255, 0, 0, 255]);
+    assert_eq!(at(&p, 7, 12), [0, 0, 0, 0]);
+    // A use of its own ancestor draws nothing past the cycle.
+    let svg = doc(r##"<g id="g"><rect width="5" height="5"/><use href="#g" x="10"/></g>"##);
+    let p = draw(&svg, 20, 20);
+    assert_eq!(at(&p, 2, 2)[3], 255);
+    assert_eq!(at(&p, 12, 2)[3], 0);
+}
+
+#[test]
+fn paints_gradients_and_patterns() {
+    let svg = doc(
+        r##"<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" x2="20">
+             <stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/>
+           </linearGradient>
+           <linearGradient id="h" href="#g" spreadMethod="repeat" x2="10"/>
+           <rect width="20" height="10" fill="url(#g)"/>
+           <rect y="10" width="20" height="10" fill="url(#h)"/>"##,
+    );
+    let p = draw(&svg, 20, 20);
+    // At pixel 9's centre t = 0.475: sRGB-encoded interpolation, then the
+    // atlas encoding of an opaque colour, which keeps it.
+    assert_eq!(at(&p, 9, 5)[0], (0.475f64 * 255.0).round() as u8);
+    // The template's stops, repeating every 10 pixels.
+    assert_eq!(at(&p, 14, 15)[0], at(&p, 4, 15)[0]);
+    let svg = doc(
+        r##"<pattern id="p" patternUnits="userSpaceOnUse" width="4" height="4">
+             <rect width="2" height="2" fill="#00ff00"/></pattern>
+           <rect width="20" height="20" fill="url(#p)"/>"##,
+    );
+    let p = draw(&svg, 20, 20);
+    assert_eq!(at(&p, 9, 9), [0, 255, 0, 255]);
+    assert_eq!(at(&p, 10, 9), [0, 0, 0, 0]);
+    assert_eq!(at(&p, 10, 10), [0, 0, 0, 0]);
+    assert_eq!(at(&p, 13, 13), [0, 255, 0, 255]);
+}
+
+#[test]
+fn composites_opacity_clips_and_masks() {
+    let svg = doc(
+        r##"<clipPath id="c"><rect width="10" height="20"/><rect x="15" width="5" height="20"/></clipPath>
+           <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="20" height="10">
+             <rect width="20" height="20" fill="#fff"/></mask>
+           <rect width="20" height="20" fill="#00ff00" clip-path="url(#c)" mask="url(#m)"/>
+           <rect width="20" height="20" fill="#0000ff" opacity="0" />"##,
+    );
+    let p = draw(&svg, 20, 20);
+    assert_eq!(at(&p, 5, 5), [0, 255, 0, 255]);
+    // Outside the clip's union, and outside the mask's region.
+    assert_eq!(at(&p, 12, 5), [0, 0, 0, 0]);
+    assert_eq!(at(&p, 17, 5), [0, 255, 0, 255]);
+    assert_eq!(at(&p, 5, 15), [0, 0, 0, 0]);
+    // A missing clip path clips nothing; a missing mask hides.
+    let p = draw(
+        &doc(r#"<rect width="20" height="20" clip-path="url(#none)"/>"#),
+        20,
+        20,
+    );
+    assert_eq!(at(&p, 5, 5)[3], 255);
+    let p = draw(
+        &doc(r#"<rect width="20" height="20" mask="url(#none)"/>"#),
+        20,
+        20,
+    );
+    assert_eq!(at(&p, 5, 5)[3], 0);
+    // Group opacity applies once to overlapping content.
+    let p = draw(
+        &doc(
+            r#"<g opacity="0.5"><rect width="20" height="20"/><rect width="20" height="20"/></g>"#,
+        ),
+        20,
+        20,
+    );
+    assert_eq!(at(&p, 5, 5)[3], 128);
+}
+
+#[test]
+fn runs_filters() {
+    // A flood over half the region, offset by whole pixels: the offset's
+    // subregion is its input's, which clips the moved flood.
+    let svg = doc(
+        r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+             <feFlood flood-color="#00ff00" x="0" y="0" width="10" height="10"/>
+             <feOffset dx="5" dy="5"/></filter>
+           <rect width="1" height="1" filter="url(#f)"/>"##,
+    );
+    let p = draw(&svg, 20, 20);
+    assert_eq!(at(&p, 7, 7), [0, 255, 0, 255]);
+    assert_eq!(at(&p, 2, 2), [0, 0, 0, 0]);
+    assert_eq!(at(&p, 12, 12), [0, 0, 0, 0]);
+    // A blur keeps the content's total alpha, spread out.
+    let svg = doc(
+        r#"<filter id="b" filterUnits="userSpaceOnUse" x="-10" y="-10" width="40" height="40">
+             <feGaussianBlur stdDeviation="2" color-interpolation-filters="sRGB"/></filter>
+           <rect x="8" y="8" width="4" height="4" filter="url(#b)"/>"#,
+    );
+    let p = draw(&svg, 20, 20);
+    let total: u32 = p.pixels.chunks_exact(4).map(|px| u32::from(px[3])).sum();
+    assert!(
+        (i64::from(total) - 16 * 255).abs() < 16 * 255 / 20,
+        "{total}"
+    );
+    assert!(at(&p, 10, 10)[3] < 255 && at(&p, 5, 10)[3] > 0);
+    // A filter without primitives hides the element; a missing one does
+    // not filter it.
+    let p = draw(
+        &doc(r#"<filter id="e"/><rect width="20" height="20" filter="url(#e)"/>"#),
+        20,
+        20,
+    );
+    assert_eq!(at(&p, 5, 5)[3], 0);
+    let p = draw(
+        &doc(r#"<rect width="20" height="20" filter="url(#none)"/>"#),
+        20,
+        20,
+    );
+    assert_eq!(at(&p, 5, 5)[3], 255);
+}
+
+#[test]
+fn box_blur_sizes_follow_resvg() {
+    // σ = 2: ⌊√(48/5) + 1⌋ = 4, odd 3; m = round((48 − 45 − 60 − 15) /
+    // −16) = round(4.5) = 5, so five boxes of 3.
+    assert_eq!(crate::paint::filter::box_radii(2.0), [1; 5]);
+    assert_eq!(crate::paint::filter::box_radii(0.0), [0; 5]);
+    let r = crate::paint::filter::box_radii(10.0);
+    let variance: f64 = r
+        .iter()
+        .map(|&r| ((2 * r + 1).pow(2) - 1) as f64 / 12.0)
+        .sum();
+    assert!((variance - 100.0).abs() < 6.0, "{variance}");
+}
+
+/// Documents with the parts the design leaves out, and the same without
+/// them, which must draw alike.
+const SUBSET: &[(&str, &str)] = &[
+    (
+        r#"<script>alert(1)</script><rect width="10" height="10" onclick="x()" onload="y()"/>"#,
+        r#"<rect width="10" height="10"/>"#,
+    ),
+    (
+        r#"<foreignObject width="20" height="20"><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject><rect width="5" height="5"/>"#,
+        r#"<rect width="5" height="5"/>"#,
+    ),
+    (
+        r#"<style>rect { fill: red }</style><rect class="a" width="5" height="5"/>"#,
+        r#"<rect class="a" width="5" height="5"/>"#,
+    ),
+    (
+        r#"<image href="file:///etc/passwd" width="10" height="10"/><image href="https://example.com/a.png" width="10" height="10"/><image href="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="10" height="10"/><rect width="5" height="5"/>"#,
+        r#"<rect width="5" height="5"/>"#,
+    ),
+    (
+        r#"<use href="other.svg#a"/><rect width="5" height="5" fill="url(other.svg#g)" clip-path="url(other.svg#c)" mask="url(https://example.com/m.svg#m)" filter="url(other.svg#f)"/>"#,
+        r#"<rect width="5" height="5"/>"#,
+    ),
+    (
+        r#"<text x="0" y="10">text</text><marker id="m"><rect width="2" height="2"/></marker><animate attributeName="x" to="10"/><rect width="5" height="5"/>"#,
+        r#"<rect width="5" height="5"/>"#,
+    ),
+];
+
+#[test]
+fn draws_documents_without_the_parts_left_out() {
+    for (with, without) in SUBSET {
+        let (a, b) = (draw(&doc(with), 20, 20), draw(&doc(without), 20, 20));
+        assert_eq!(a, b, "{with}");
+        assert!(a.pixels.iter().any(|&v| v != 0), "{with}");
+    }
+    // An xml-stylesheet instruction is ignored too.
+    let plain = doc("<rect width='5' height='5'/>");
+    let sheet = format!(r#"<?xml-stylesheet href="s.css"?>{plain}"#);
+    assert_eq!(draw(&sheet, 20, 20), draw(&plain, 20, 20));
+}
+
+#[test]
+fn reads_nothing_outside_the_document() {
+    // The renderer and everything it calls hold no I/O: no file, network,
+    // or process access is reachable from parsing or drawing.
+    let sources = [
+        include_str!("mod.rs"),
+        include_str!("tree.rs"),
+        include_str!("style.rs"),
+        include_str!("units.rs"),
+        include_str!("path.rs"),
+        include_str!("render.rs"),
+        include_str!("servers.rs"),
+        include_str!("filter.rs"),
+        include_str!("image.rs"),
+        include_str!("../xml/mod.rs"),
+        include_str!("../paint/mod.rs"),
+        include_str!("../paint/filter.rs"),
+        include_str!("../paint/gradient.rs"),
+        include_str!("../image/png.rs"),
+        include_str!("../image/jpeg.rs"),
+    ];
+    let forbidden = [
+        "std::fs",
+        "std::net",
+        "std::process",
+        "File::",
+        "TcpStream",
+        "env::var",
+    ];
+    for source in sources {
+        for name in forbidden {
+            assert!(!source.contains(name), "{name}");
+        }
+    }
+}
+
+/// `data` as a base64 `data:` URI of `kind`.
+fn data_uri(kind: &str, data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = format!("data:image/{kind};base64,");
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn decodes_base64() {
+    assert_eq!(image::base64("aGVsbG8=").unwrap(), b"hello");
+    assert_eq!(image::base64("aGVs\n bG8").unwrap(), b"hello");
+    assert_eq!(image::base64("a"), None);
+    assert_eq!(image::base64("a*bc"), None);
+}
+
+#[test]
+fn draws_embedded_png_and_jpeg_pixels() {
+    // A 4 × 2 PNG of distinct translucent texels, drawn texel for pixel.
+    let texels: Vec<u8> = (0..8u8)
+        .flat_map(|i| [i * 30, 255 - i * 30, 7 * i, 64 + 24 * i])
+        .collect();
+    let svg = doc(&format!(
+        r#"<image width="4" height="2" href="{}"/>"#,
+        data_uri("png", &png(4, 2, &texels))
+    ));
+    let p = draw(&svg, 4, 2);
+    let mut expected = texels.clone();
+    crate::image::color::to_texture(&mut expected);
+    for (a, e) in p.pixels.iter().zip(&expected) {
+        assert!(a.abs_diff(*e) <= 1, "{:?} {:?}", p.pixels, expected);
+    }
+    // An 8 × 8 grey JPEG of sample 128.
+    let svg = doc(&format!(
+        r#"<image width="8" height="8" href="{}"/>"#,
+        data_uri("jpeg", &jpeg_gray())
+    ));
+    let p = draw(&svg, 8, 8);
+    assert!(
+        p.pixels
+            .chunks_exact(4)
+            .all(|px| px == [128, 128, 128, 255])
+    );
+}
+
+#[test]
+fn skips_broken_images_while_the_rest_draws() {
+    let mut corrupt = solid(4, 4, [255, 0, 0]);
+    let last = corrupt.len() - 20;
+    corrupt[last] ^= 0xff;
+    // An image declaring 2³² pixels in a few bytes.
+    let mut bomb = solid(4, 4, [255, 0, 0]);
+    bomb[16..24].copy_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0]);
+    let crc = crc32(crc32(0, b"IHDR"), &bomb[16..29]);
+    bomb[29..33].copy_from_slice(&crc.to_be_bytes());
+    for broken in [corrupt, bomb, b"not a png".to_vec()] {
+        let svg = doc(&format!(
+            r#"<image width="20" height="20" href="{}"/><rect width="5" height="5"/>"#,
+            data_uri("png", &broken)
+        ));
+        let p = draw(&svg, 20, 20);
+        assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
+        assert_eq!(at(&p, 10, 10), [0, 0, 0, 0]);
+    }
+    // A JPEG labelled as a PNG fails to decode as one.
+    let svg = doc(&format!(
+        r#"<image width="8" height="8" href="{}"/>"#,
+        data_uri("png", &jpeg_gray())
+    ));
+    assert!(draw(&svg, 8, 8).pixels.iter().all(|&v| v == 0));
+}
+
+#[test]
+fn rejects_documents_over_the_limits() {
+    let limits = Limits {
+        input: 64,
+        ..Limits::DEFAULT
+    };
+    let big = doc(&"<g/>".repeat(20));
+    assert_eq!(
+        SvgDocument::parse(big.as_bytes(), &limits),
+        Err(Error::InputSize)
+    );
+    let limits = Limits {
+        elements: 10,
+        ..Limits::DEFAULT
+    };
+    assert!(matches!(
+        SvgDocument::parse(big.as_bytes(), &limits),
+        Err(Error::Xml(_))
+    ));
+    // use fans out: three levels of ten uses of a rect draw a thousand.
+    let mut body = String::from(r#"<defs><rect id="r0" width="1" height="1"/>"#);
+    for level in 1..=3 {
+        body.push_str(&format!(r#"<g id="r{level}">"#));
+        for _ in 0..10 {
+            body.push_str(&format!(r##"<use href="#r{}"/>"##, level - 1));
+        }
+        body.push_str("</g>");
+    }
+    body.push_str(r##"</defs><use href="#r3"/>"##);
+    let limits = Limits {
+        instances: 1000,
+        ..Limits::DEFAULT
+    };
+    assert_eq!(
+        SvgDocument::parse(doc(&body).as_bytes(), &limits),
+        Err(Error::Limit("elements drawn"))
+    );
+    let limits = Limits {
+        segments: 1000,
+        ..Limits::DEFAULT
+    };
+    assert_eq!(
+        SvgDocument::parse(doc(&body).as_bytes(), &limits),
+        Err(Error::Limit("path segments drawn"))
+    );
+    assert!(SvgDocument::parse(doc(&body).as_bytes(), &Limits::DEFAULT).is_ok());
+    // A filter region over 4 × the picture's area abandons the picture.
+    let svg = doc(
+        r#"<filter id="f" filterUnits="userSpaceOnUse" x="-100" y="-100" width="300" height="300">
+             <feFlood/></filter><rect width="1" height="1" filter="url(#f)"/>"#,
+    );
+    assert_eq!(try_draw(&svg, 20, 20), Err(Error::Limit("filter region")));
+    // Not an SVG root, or not UTF-8.
+    assert_eq!(
+        SvgDocument::parse(b"<svg/>", &Limits::DEFAULT),
+        Err(Error::NotSvg)
+    );
+    assert_eq!(
+        SvgDocument::parse(&[0xff, 0xfe], &Limits::DEFAULT),
+        Err(Error::Encoding)
+    );
+}
+
+#[test]
+fn rejects_references_nested_too_deeply() {
+    let mut body = String::from(r#"<defs><rect id="u0" width="1" height="1"/>"#);
+    for level in 1..=40 {
+        body.push_str(&format!(r##"<use id="u{level}" href="#u{}"/>"##, level - 1));
+    }
+    body.push_str(r##"</defs><use href="#u40"/>"##);
+    assert_eq!(
+        try_draw(&doc(&body), 20, 20),
+        Err(Error::Limit("reference depth"))
+    );
+}

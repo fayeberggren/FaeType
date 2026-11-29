@@ -555,7 +555,7 @@ pub fn execute(ops: &[Op], area: Raster, space: Space) -> Result<Picture, Error>
 }
 
 /// [`execute`] for a picture whose drawing has already taken `spent` of
-/// its [`MAX_WORK`] pixel operations, as an SVG's pattern tiles do,
+/// its [`MAX_WORK`] pixel operations, as an SVG's compilation does,
 /// returning the operations taken in all. O(ops × covered pixels).
 pub fn execute_spent(
     ops: &[Op],

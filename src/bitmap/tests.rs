@@ -89,7 +89,7 @@ fn push_chunk(png: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
 
 /// An 8-bit RGBA PNG of straight `pixels`, its rows unfiltered in one
 /// stored zlib block. O(n).
-fn png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+pub(crate) fn png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
     let mut rows = Vec::new();
     for row in pixels.chunks(4 * width as usize) {
         rows.push(0);
@@ -122,7 +122,7 @@ pub(crate) fn solid(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
 }
 
 /// An 8 × 8 baseline grey JPEG of sample 128: one block of DC 0. O(1).
-fn jpeg_gray() -> Vec<u8> {
+pub(crate) fn jpeg_gray() -> Vec<u8> {
     let mut file = vec![0xff, 0xd8];
     let mut segment = |marker: u8, body: &[u8]| {
         file.extend_from_slice(&[0xff, marker]);

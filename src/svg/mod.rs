@@ -1,0 +1,217 @@
+//! The SVG renderer (`docs/design.md`, SVG): documents parsed into a
+//! typed tree once, then compiled to the [paint pipeline](crate::paint)'s
+//! ops at a transform and drawn into an RGBA picture.
+//!
+//! [`SvgDocument::parse`] reads the XML ([`crate::xml`]) and keeps the
+//! SVG elements the renderer draws or references ([`tree`]), their
+//! presentation attributes and `style` declarations ([`style`]), and their
+//! path data ([`path`]). [`SvgDocument::render`] resolves units,
+//! viewports, `use`, `symbol`, `switch`, transforms, shapes, strokes,
+//! paints, images, opacity, blending, clip paths, masks, and filters
+//! ([`render`]), and runs the ops in sRGB-encoded values, as SVG's
+//! `color-interpolation` of `sRGB` composites.
+//!
+//! Nothing outside the document is read: a reference to another document
+//! is ignored, and an `image` draws only a `data:image/png;base64,` or
+//! `data:image/jpeg;base64,` URI, decoded with the untrusted-input limits
+//! of [`crate::image`]; one that fails to decode is skipped while the
+//! rest draws.
+//!
+//! Limits ([`Limits`]): the input at most 16 MiB; at most 100,000
+//! elements in the document and nested at most 256 deep; at most 100,000
+//! elements and 262,144 path segments drawn once `use` references expand,
+//! counting each element and segment each time a reference draws it
+//! again; references nested at most 32 deep, a cycle drawing nothing;
+//! filter regions at most 4 × the picture's area; and at most 64 MiB of
+//! compiled ops, outlines, and gradient stops. A document over a limit at
+//! parse is rejected, and a picture over one at render is abandoned with
+//! an [`Error`], drawing nothing, as are the paint pipeline's own limits.
+
+mod filter;
+mod image;
+mod path;
+mod render;
+mod servers;
+pub(crate) mod style;
+#[cfg(test)]
+mod tests;
+mod tree;
+mod units;
+
+use std::fmt;
+
+use crate::paint::{self, Affine, Picture, Space};
+use crate::raster::Raster;
+use style::Context;
+use tree::{Attr, Kind, Tree};
+use units::{Axis, Length};
+
+/// The caps on what one document may cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The most input bytes, after an SVG-in-OpenType document is
+    /// gunzipped.
+    pub input: usize,
+    /// The most elements in the document.
+    pub elements: usize,
+    /// The most elements drawn, each time a reference draws it.
+    pub instances: u64,
+    /// The most path segments drawn, each time a reference draws it.
+    pub segments: u64,
+}
+
+impl Limits {
+    /// The design's limits: 16 MiB, 100,000 elements, 100,000 drawn
+    /// elements, and 262,144 drawn path segments, HarfBuzz's
+    /// `HB_SVG_MAX_PATH_SEGMENTS`.
+    pub const DEFAULT: Limits = Limits {
+        input: 16 << 20,
+        elements: 100_000,
+        instances: 100_000,
+        segments: 262_144,
+    };
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits::DEFAULT
+    }
+}
+
+/// The deepest references nest: `use`, clip paths, masks, patterns, and
+/// filters inside one another.
+pub const MAX_REFERENCES: usize = 32;
+
+/// The deepest elements nest once references expand.
+pub const MAX_NESTING: usize = crate::xml::MAX_DEPTH;
+
+/// The bytes of ops, outlines, and gradient stops one picture may compile
+/// to: 64 MiB, a template choice.
+pub const MAX_COMPILED: usize = 64 << 20;
+
+/// Why a document was rejected or a picture abandoned.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    /// The input is larger than [`Limits::input`].
+    InputSize,
+    /// The input is not UTF-8.
+    Encoding,
+    /// The XML is malformed or over the XML reader's limits.
+    Xml(crate::xml::Error),
+    /// The root is not an SVG `svg` element.
+    NotSvg,
+    /// A limit of the renderer, which it names.
+    Limit(&'static str),
+    /// A limit of the paint pipeline.
+    Paint(paint::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::InputSize => f.write_str("SVG document over the input limit"),
+            Error::Encoding => f.write_str("SVG document not UTF-8"),
+            Error::Xml(error) => write!(f, "SVG document malformed: {error}"),
+            Error::NotSvg => f.write_str("root element not an SVG svg element"),
+            Error::Limit(limit) => write!(f, "SVG document over a limit: {limit}"),
+            Error::Paint(error) => write!(f, "SVG picture over a limit: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<paint::Error> for Error {
+    fn from(error: paint::Error) -> Error {
+        Error::Paint(error)
+    }
+}
+
+/// A parsed SVG document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SvgDocument {
+    tree: Tree,
+    limits: Limits,
+    /// Whether it is an SVG-in-OpenType document, which reads palette
+    /// variables and forbids `switch` and `a`.
+    opentype: bool,
+}
+
+impl SvgDocument {
+    /// Parses `bytes`, rejecting a document over `limits`. O(n + e +
+    /// Σ a log a) for n input bytes, e elements drawn once references
+    /// expand, and a attributes per element.
+    pub fn parse(bytes: &[u8], limits: &Limits) -> Result<SvgDocument, Error> {
+        SvgDocument::parse_as(bytes, limits, false)
+    }
+
+    /// [`SvgDocument::parse`] as a standalone document or as an
+    /// SVG-in-OpenType one. O(as for `parse`).
+    pub(crate) fn parse_as(
+        bytes: &[u8],
+        limits: &Limits,
+        opentype: bool,
+    ) -> Result<SvgDocument, Error> {
+        if bytes.len() > limits.input {
+            return Err(Error::InputSize);
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| Error::Encoding)?;
+        let root = crate::xml::parse_within(text, limits.elements).map_err(Error::Xml)?;
+        let tree = Tree::build(&root, opentype).map_err(|_| Error::NotSvg)?;
+        drop(root);
+        let document = SvgDocument {
+            tree,
+            limits: *limits,
+            opentype,
+        };
+        if !opentype {
+            render::check_instances(&document, 0)?;
+        }
+        Ok(document)
+    }
+
+    /// The document's size in CSS pixels: the root's `width` and
+    /// `height`, a percentage or `auto` taking the `viewBox`'s, else 100.
+    /// O(a) for the root's a attributes.
+    pub fn size(&self) -> [f64; 2] {
+        let root = &self.tree.nodes[0];
+        let view_box = root.attribute(Attr::ViewBox).and_then(units::view_box);
+        let side = |attr: Attr, index: usize| -> f64 {
+            let fallback = view_box.map_or(100.0, |b| b[index + 2]);
+            match root.attribute(attr).and_then(units::length) {
+                Some(Length {
+                    unit: units::Unit::Percent,
+                    value,
+                }) => fallback * value / 100.0,
+                Some(length) if length.value > 0.0 => length.resolve(Axis::X, [0.0, 0.0]),
+                _ => fallback,
+            }
+        };
+        [side(Attr::Width, 0), side(Attr::Height, 1)]
+    }
+
+    /// Draws the document into the device pixels `area`, its CSS pixels
+    /// mapped to device pixels by `transform`. O(e + s + o × p) for e
+    /// elements and s path segments drawn, and o ops each covering p
+    /// pixels.
+    pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
+        let context = Context {
+            palette: Vec::new(),
+            foreground: [0.0, 0.0, 0.0, 1.0],
+            opentype: false,
+        };
+        let viewport = f64::from(area.width) * f64::from(area.height);
+        let compiled = render::compile(self, &context, transform, viewport)?;
+        let (picture, _) = paint::execute_spent(&compiled.ops, area, Space::Srgb, compiled.work)?;
+        Ok(picture)
+    }
+}
+
+/// Whether an element of `kind` draws when rendered directly or through
+/// `use`.
+fn is_drawable(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Svg | Kind::G | Kind::Use | Kind::Switch | Kind::A | Kind::Image | Kind::Symbol
+    ) || kind.is_shape()
+}
