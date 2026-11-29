@@ -61,8 +61,9 @@ const BROKEN: u8 = 1;
 const NON_MYANMAR: u8 = 2;
 
 /// The Myanmar category of `u`, by the character classes of Microsoft's
-/// specification, with the medial LA apart from HA, the digits as
-/// generic bases, as HarfBuzz has them, and the characters Unicode added
+/// specification, with the medial LA apart from HA, and the digits and
+/// the punctuation U+104A and U+104B as generic bases that take marks,
+/// as HarfBuzz has them, and the characters Unicode added
 /// since by their Indic categories: the Shan and Tai Laing letters of
 /// Myanmar Extended-B and Shwe Palaung's of Extended-A as consonants,
 /// U+A9E5 as an above-base vowel, the Tai Laing tones as Pwo tones, and
@@ -89,7 +90,12 @@ fn category(u: u32) -> u8 {
         | 0xAA7A
         | 0xAA7E..=0xAA7F => C,
         0x1021..=0x102A | 0x1052..=0x1055 => IV,
-        0x1040..=0x1049 | 0x1090..=0x1099 | 0xA9F0..=0xA9F9 | 0x116D0..=0x116E3 => GB,
+        0x1040..=0x1049
+        | 0x104A
+        | 0x104B
+        | 0x1090..=0x1099
+        | 0xA9F0..=0xA9F9
+        | 0x116D0..=0x116E3 => GB,
         0x1039 => H,
         0x103A => AS,
         0x103B | 0x105E | 0x105F => MY,
@@ -362,7 +368,8 @@ pub fn reorder(t: &Tables, buffer: &mut Buffer, circle: Option<u16>) {
 
 /// Reorders the syllable `start..end`, as Microsoft's specification and
 /// HarfBuzz do: a kinzi goes after the base, the first consonant after
-/// it; the medial RA before the base; the pre-base vowels, each with its
+/// it, or the glyph after it when there is none; the medial RA before
+/// the base; the pre-base vowels, each with its
 /// variation selector, to the start, the last typed first, as HarfBuzz
 /// orders them; an anusvara after below-base vowels before them; and
 /// everything after them after the rest. A variation selector stays with
@@ -379,7 +386,7 @@ fn reorder_syllable(buffer: &mut Buffer, start: usize, end: usize) {
     let limit = if kinzi { start + 3 } else { start };
     let base = (limit..end)
         .find(|&i| is_consonant(info[i].shaper))
-        .unwrap_or(start);
+        .unwrap_or(limit);
     let mut after = AFTER_MAIN;
     for i in start..end {
         let category = info[i].shaper;
@@ -480,6 +487,8 @@ mod tests {
         assert_eq!(found(&[0x200C]), [(1, NON_MYANMAR)]);
         // A kinzi without a base is broken, as long as it is longest.
         assert_eq!(found(&[0x1004, 0x103A, 0x1039, 0x102D]), [(4, BROKEN)]);
+        // The section signs take marks.
+        assert_eq!(found(&[0x104A, 0x102D]), [(2, CONSONANT)]);
         // Superscript two is no Myanmar character.
         assert_eq!(found(&[0xB2, 0x1000]), [(1, NON_MYANMAR), (1, CONSONANT)]);
     }
@@ -506,6 +515,15 @@ mod tests {
         let clusters: Vec<u32> = b.info.iter().map(|i| i.cluster).collect();
         assert_eq!(clusters[..11], [0; 11]);
         assert_eq!(clusters[11..], [11, 12, 12, 14, 15]);
+    }
+
+    #[test]
+    fn a_kinzi_without_a_base_goes_after_the_glyph_that_follows_it() {
+        let input = [0x1004, 0x103A, 0x1039, 0x102D];
+        let mut b = buffer(&input);
+        reorder_syllable(&mut b, 0, input.len());
+        let order: Vec<u32> = b.info.iter().map(|i| i.codepoint).collect();
+        assert_eq!(order, [0x102D, 0x1004, 0x103A, 0x1039]);
     }
 
     #[test]
