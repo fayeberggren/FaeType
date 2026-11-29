@@ -5,8 +5,9 @@
 # fetched JPEG into target/data/djpeg/, fontTools' outlines of the
 # HarfBuzz test fonts and tests/fonts/ into target/data/outlines/,
 # fontTools' reading of the HarfBuzz bitmap fonts' strikes into
-# target/data/bitmaps/, and fontTools' instances of the variable COLRv1
-# test font into target/data/colr-instances/.
+# target/data/bitmaps/, fontTools' instances of the variable COLRv1
+# test font into target/data/colr-instances/, and fontTools' reading of
+# the MATH fonts' tables into target/data/math/.
 # Rerunning fetches only what is missing or pinned differently, and
 # rewrites the derived data only then.
 #
@@ -66,9 +67,9 @@ fetch_git() {
 
 # Downloads $2 into target/data/$1/, at path $4 or under the URL's name,
 # checks it against SHA-256 $3, and unpacks it there when it is a
-# gzip-compressed tar archive, into a directory cleared of an earlier
-# fetch. The download takes its final name last, so its presence marks a
-# complete fetch.
+# gzip-compressed tar archive or a zip archive, into a directory cleared of
+# an earlier fetch. The download takes its final name last, so its presence
+# marks a complete fetch.
 fetch_file() {
     dir="$data/$1"
     file="$dir/${4:-$(basename "$2")}"
@@ -77,7 +78,7 @@ fetch_file() {
     fi
     echo "fetching $1/${file#"$dir"/}"
     case "$file" in
-        *.tgz | *.tar.gz) rm -rf "$dir" ;;
+        *.tgz | *.tar.gz | *.zip) rm -rf "$dir" ;;
     esac
     mkdir -p "$(dirname "$file")"
     curl -fsSL -o "$file.part" "$2"
@@ -89,6 +90,7 @@ fetch_file() {
     fi
     case "$file" in
         *.tgz | *.tar.gz) tar -xzf "$file.part" -C "$dir" ;;
+        *.zip) python3 -I -m zipfile -e "$file.part" "$dir" ;;
     esac
     mv "$file.part" "$file"
     changed=1
@@ -126,6 +128,9 @@ for input in harfbuzz fonttools; do
 done
 for input in color-fonts fonttools; do
     if [ -f "$data/.changed-$input" ]; then rm -f "$data/colr-instances/.done"; fi
+done
+for input in stix-two lm-math harfbuzz fonttools; do
+    if [ -f "$data/.changed-$input" ]; then rm -f "$data/math/.done"; fi
 done
 rm -f "$data"/.changed-*
 
@@ -210,4 +215,22 @@ if [ ! -f "$data/colr-instances/.done" ] && [ -d "$data/color-fonts" ] && [ -d "
     python3 -I "$root/tools/colr-instances.py" "$data/fonttools/Lib" \
         "$data/color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf" "$data/colr-instances"
     : > "$data/colr-instances/.done"
+fi
+
+# fontTools' reading of the MATH tables of STIX Two Math, Latin Modern
+# Math, and HarfBuzz's MATH test fonts, the variable one at its instances,
+# which tests/math.rs compares FæType's reading and stretching with.
+if [ ! -f "$data/math/.done" ] && [ -d "$data/stix-two" ] && [ -d "$data/lm-math" ] \
+    && [ -d "$data/harfbuzz" ] && [ -d "$data/fonttools" ]; then
+    echo "writing MATH references"
+    rm -rf "$data/math"
+    fonts="$data/harfbuzz/test/api/fonts"
+    python3 -I "$root/tools/math-reference.py" "$data/fonttools/Lib" "$data/math" \
+        "stix-two=$data/stix-two/fonts/static_otf/STIXTwoMath-Regular.otf" \
+        "lm-math=$data/lm-math/latinmodern-math-1959/otf/latinmodern-math.otf" \
+        "harfbuzz=$fonts/math-variations.ttf" "harfbuzz=$fonts/MathTestFontFull.otf" \
+        "harfbuzz=$fonts/MathTestFontEmpty.otf" "harfbuzz=$fonts/MathTestFontPartial1.otf" \
+        "harfbuzz=$fonts/MathTestFontPartial2.otf" "harfbuzz=$fonts/MathTestFontPartial3.otf" \
+        "harfbuzz=$fonts/MathTestFontPartial4.otf"
+    : > "$data/math/.done"
 fi

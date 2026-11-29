@@ -60,6 +60,11 @@ katex            git   613c3da85b083f602c0d5265da0f735ddb728dbb                 
 # fontTools 4.68.0, which writes the reference outlines.
 fonttools        git   e1013ec2fc99ee864e232259f7a7103ba425a80b                          https://github.com/fonttools/fonttools  /LICENSE /Lib/
 
+# STIX Two Math from the STIX fonts' latest release, 2.13 b171, and Latin
+# Modern Math 1.959, GUST's release, for tests/math.rs.
+stix-two         git   744a22a4dd626cd14d75728aef34fc8ad7c85db0                          https://github.com/stipub/stixfonts  /OFL.txt /fonts/static_otf/STIXTwoMath-Regular.otf
+lm-math          file  aaaa060b4ffc091461e875efb9498b9abfa7c7a48f38eb33882868839903a4f8  https://www.gust.org.pl/projects/e-foundry/lm-math/download/latinmodern-math-1959.zip
+
 # googlefonts/color-fonts' COLRv1 test fonts (static and variable, each with
 # and without a ClipList), the generator config and descriptions of their
 # glyphs, for tests/color.rs.
