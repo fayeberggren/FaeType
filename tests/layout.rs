@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use faetype::color;
 use faetype::face::{Face, FaceInstance};
-use faetype::layout::{Affinity, Align, Cursor, ParagraphLayout, Presentation, Style, StyleSpan};
+use faetype::layout::{
+    Affinity, Align, Cursor, Decoration, ParagraphLayout, Presentation, Style, StyleSpan,
+};
 use faetype::shape::Direction;
 use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak};
 use faetype::unicode::{bidi, complex, segment};
@@ -86,6 +88,8 @@ fn spans(text: &str, faces: &[&FaceInstance], size: f32) -> Vec<StyleSpan> {
             size,
             features: Vec::new(),
             language: String::new(),
+            color: [0.0, 0.0, 0.0, 1.0],
+            decoration: Decoration::default(),
         },
     }]
 }
@@ -536,6 +540,77 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
     })
 }
 
+/// Colour changes inside a word: Noto Sans Bold's f_f_i in "office" and
+/// Mada's joining forms of an Arabic word shape as without them, and the
+/// glyph runs cut at the spans, a ligature in its first character's; each
+/// case lists its spans and each run's span and cluster count.
+/// O(text).
+fn colour_spans(fonts: &Path) -> Option<Result<String, String>> {
+    let noto = open(&fonts.join("NotoSans-Bold.ttf"))?;
+    let mada = open(&fonts.join("Mada-VF.ttf"))?;
+    let cases = [
+        // "office" cut between its two f's and after the i.
+        (
+            &noto,
+            "office",
+            vec![0..2, 2..4, 4..6],
+            vec![(0, 2), (2, 2)],
+        ),
+        // "مرحبا" cut after its second and fourth letters; right to left,
+        // the runs read from the last span.
+        (
+            &mada,
+            "\u{645}\u{631}\u{62d}\u{628}\u{627}",
+            vec![0..4, 4..8, 8..10],
+            vec![(2, 1), (1, 2), (0, 2)],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (face, text, ranges, runs) in cases {
+        let whole = one_line(text, &[face]);
+        let colours = [[0.0, 0.0, 0.0, 1.0], [0.8, 0.1, 0.1, 1.0]];
+        let spans: Vec<StyleSpan> = ranges
+            .iter()
+            .enumerate()
+            .map(|(index, range)| {
+                let mut style = spans(text, &[face], 20.0).remove(0).style;
+                style.color = colours[index % 2];
+                StyleSpan {
+                    range: range.clone(),
+                    style,
+                }
+            })
+            .collect();
+        let split = ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start);
+        let glyphs = |layout: &ParagraphLayout| -> Vec<(u16, u32, usize)> {
+            let line = &layout.lines()[0];
+            let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+            glyphs.map(|g| (g.id, g.x.to_bits(), g.cluster)).collect()
+        };
+        if glyphs(&split) != glyphs(&whole) {
+            failures.push(format!("{text:?}: {:?}", glyphs(&split)));
+        }
+        // Each run's span and clusters: Mada draws some letters as a base
+        // and its dots, two glyphs of one cluster.
+        let found: Vec<(usize, usize)> = split.lines()[0]
+            .runs
+            .iter()
+            .map(|run| {
+                let clusters: BTreeSet<usize> = run.glyphs.iter().map(|g| g.cluster).collect();
+                (run.span, clusters.len())
+            })
+            .collect();
+        if found != runs {
+            failures.push(format!("{text:?}: runs {found:?}, not {runs:?}"));
+        }
+    }
+    Some(if failures.is_empty() {
+        Ok("2 words shape across their colours".into())
+    } else {
+        Err(failures.join("; "))
+    })
+}
+
 /// The glyphs of a one-line layout that draw, each with its run's face and
 /// presentation: every glyph but its face's space glyph, which
 /// default-ignorables draw with. O(glyphs).
@@ -735,11 +810,12 @@ fn main() -> ExitCode {
     let fonts = root.join("target/data/harfbuzz/test/api/fonts");
     let mono = open(&root.join("tests/fonts/ComicMono.ttf")).expect("Comic Mono opens");
     let neue = open(&root.join("tests/fonts/ComicNeue-Regular.ttf")).expect("Comic Neue opens");
-    let suites: [(&str, Option<Result<String, String>>); 6] = [
+    let suites: [(&str, Option<Result<String, String>>); 7] = [
         ("LineBreakTest.txt", line_breaks(&ucd, &mono)),
         ("BidiCharacterTest.txt", bidi_characters(&ucd, &mono)),
         ("fallback", fallback(&fonts)),
         ("ligature carets", ligature_carets(&fonts)),
+        ("colour spans", colour_spans(&fonts)),
         ("presentation order", presentation_order(&fonts, &neue)),
         ("emoji-test.txt", emoji_sequences(root, &neue)),
     ];

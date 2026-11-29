@@ -29,7 +29,8 @@ pub struct Glyph {
 }
 
 /// Glyphs of one face, size, presentation, style span, and bidi level, in
-/// visual order from left to right.
+/// visual order from left to right: a shaped item's glyphs cut where the
+/// span changes, so each run paints in its span's colour and decoration.
 #[derive(Clone, Debug)]
 pub struct GlyphRun {
     pub face: FaceInstance,
@@ -37,7 +38,8 @@ pub struct GlyphRun {
     pub size: f32,
     /// Emoji or text presentation (UTS #51), which chose the face.
     pub presentation: Presentation,
-    /// The index of the style span whose characters it draws.
+    /// The index of the style span whose characters it draws, a glyph
+    /// whose cluster spans several taking its first character's.
     pub span: usize,
     /// The bidi level of its characters: odd for right to left.
     pub level: u8,
@@ -237,8 +239,10 @@ pub(super) struct Context<'a> {
 /// right to left and marks stay with their bases (L3); justified when
 /// the context asks and a soft break ends it, each cluster's extra space
 /// on its logical end's side; its metrics the largest of its pieces'
-/// faces. O(line bytes + glyphs on the line + clusters × levels), plus
-/// the cursor stops of [`hit::stops`].
+/// faces; its glyph runs cut by piece, level, and the span of each
+/// cluster's first character. O(line bytes + glyphs on the line +
+/// clusters × (levels + log spans)), plus the cursor stops of
+/// [`hit::stops`].
 pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) -> Line {
     let pieces = &broken.pieces;
     let [ascent, descent, line_gap] = if pieces.is_empty() {
@@ -309,13 +313,21 @@ pub(super) fn place(context: &Context, broken: Broken, levels: &[u8], top: f32) 
         if cluster.kind != Kind::Break && !cluster.glyphs.is_empty() {
             let piece = &pieces[p];
             let item = &context.items[piece.item];
-            if current != Some((p, level)) {
-                current = Some((p, level));
+            // A cluster paints in the span of its first character; the
+            // ellipsis in the span it is shaped in.
+            let span = match cluster.kind {
+                Kind::Ellipsis => item.span,
+                _ => context
+                    .spans
+                    .partition_point(|span| span.range.end <= cluster.range.start),
+            };
+            if current != Some((p, level, span)) {
+                current = Some((p, level, span));
                 runs.push(GlyphRun {
                     face: item.face.clone(),
                     size: pixels(&context.spans[item.span].style),
                     presentation: item.presentation,
-                    span: item.span,
+                    span,
                     level,
                     glyphs: Vec::new(),
                 });

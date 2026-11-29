@@ -19,6 +19,8 @@ fn style(faces: &[&FaceInstance], size: f32) -> Style {
         size,
         features: Vec::new(),
         language: String::new(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        decoration: Decoration::default(),
     }
 }
 
@@ -302,6 +304,48 @@ fn unsafe_breaks_reshape_both_pieces() {
     // before o and 522 alone, wider than the line, which still takes it.
     let layout = neue("To", 450.0);
     assert_eq!(advances(&layout), [vec![522.0], vec![529.0]]);
+}
+
+#[test]
+fn colour_and_decoration_split_only_glyph_runs() {
+    let [_, _, neue, _] = faces();
+    // Comic Neue kerns "-T": the hyphen advances 342 before T.
+    let text = "aa-Taa";
+    let span = |range: Range<usize>, color, underline| {
+        let mut style = style(&[&neue], 1000.0);
+        style.color = color;
+        style.decoration.underline = underline;
+        StyleSpan { range, style }
+    };
+    let (black, red) = ([0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]);
+    let layout = |spans: &[StyleSpan]| {
+        ParagraphLayout::new(text, spans, f32::INFINITY, None, None, Align::Start)
+    };
+    let whole = layout(&[span(0..6, black, false)]);
+    let glyphs = |layout: &ParagraphLayout| -> Vec<(u16, f32, usize)> {
+        let glyphs = layout.lines()[0].runs.iter().flat_map(|run| &run.glyphs);
+        glyphs.map(|g| (g.id, g.advance, g.cluster)).collect()
+    };
+    assert_eq!(glyphs(&whole)[2].1, 342.0);
+    // A colour change between the kerned pair, and an underline after
+    // it, keep the kerning, and cut the glyph runs at their spans.
+    let split = layout(&[
+        span(0..3, black, false),
+        span(3..4, red, false),
+        span(4..6, red, true),
+    ]);
+    assert_eq!(glyphs(&split), glyphs(&whole));
+    let runs: Vec<(usize, usize)> = split.lines()[0]
+        .runs
+        .iter()
+        .map(|run| (run.span, run.glyphs.len()))
+        .collect();
+    assert_eq!(runs, [(0, 3), (1, 1), (2, 2)]);
+    // A size change still shapes apart: the hyphen loses its kerning.
+    let mut larger = span(3..6, black, false);
+    larger.style.size = 1000.5;
+    let sized = layout(&[span(0..3, black, false), larger]);
+    assert_eq!(glyphs(&sized)[2].1, 402.0);
 }
 
 #[test]

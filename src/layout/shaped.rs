@@ -295,6 +295,7 @@ fn clusters(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Decoration;
     use crate::test_fonts;
 
     fn style(face: &FaceInstance) -> Style {
@@ -303,6 +304,8 @@ mod tests {
             size: 20.0,
             features: Vec::new(),
             language: String::new(),
+            color: [0.0, 0.0, 0.0, 1.0],
+            decoration: Decoration::default(),
         }
     }
 

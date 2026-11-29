@@ -17,6 +17,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 
 use crate::face::FaceInstance;
+use crate::paint::Color;
 use crate::shape::{Direction, Feature};
 use crate::unicode::bidi::{self, Paragraph};
 use crate::unicode::props::Script;
@@ -27,8 +28,11 @@ pub use itemize::Presentation;
 pub use line::{Glyph, GlyphRun, Line};
 use shaped::{Item, is_break, pixels, shape_ellipsis, shape_range};
 
-/// How a span's characters are shaped. Discovery resolves a family list,
-/// weight, width, slope, and variations to the fallback chain.
+/// How a span's characters are shaped and painted. Discovery resolves a
+/// family list, weight, width, slope, and variations to the fallback
+/// chain. Spans whose styles differ only in colour and decoration shape
+/// as one, so joining, ligatures, and kerning continue across them; they
+/// split only glyph runs.
 #[derive(Clone, Debug)]
 pub struct Style {
     /// The fallback chain, in order; at least one face.
@@ -39,6 +43,30 @@ pub struct Style {
     pub features: Vec<Feature>,
     /// A BCP 47 language tag, or empty.
     pub language: String,
+    /// The text's colour, which the foreground paints of colour glyphs
+    /// take too.
+    pub color: Color,
+    pub decoration: Decoration,
+}
+
+impl Style {
+    /// Whether text in `self` and in `other` shapes alike: they differ at
+    /// most in colour and decoration. O(faces + features + language).
+    fn shapes_like(&self, other: &Style) -> bool {
+        self.faces == other.faces
+            && pixels(self) == pixels(other)
+            && self.features == other.features
+            && self.language == other.language
+    }
+}
+
+/// The lines drawn with a span's glyphs, as CSS `text-decoration-line`;
+/// the caller draws them in the span's colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Decoration {
+    pub underline: bool,
+    pub overline: bool,
+    pub line_through: bool,
 }
 
 /// A style over a range of the text.
@@ -269,9 +297,10 @@ impl ParagraphLayout {
 }
 
 /// The items of the bidi paragraph `text[paragraph]`, whose characters
-/// have `levels` and which has the break `flags`: its runs of one style
-/// span and level between mandatory breaks, so no cluster holds one,
-/// itemised by script and face. O(n × faces).
+/// have `levels` and which has the break `flags`: its runs of one level
+/// and of style spans that shape alike, between mandatory breaks, so no
+/// cluster holds one, itemised by script, presentation, and face, each
+/// item taking the first span of its run. O(n × faces).
 fn paragraph_items(
     text: &str,
     paragraph: &Range<usize>,
@@ -282,15 +311,26 @@ fn paragraph_items(
     let local = &text[paragraph.clone()];
     let mut runs: Vec<(Range<usize>, usize, u8)> = Vec::new();
     let mut span = spans.partition_point(|span| span.range.end <= paragraph.start);
+    // Whether the current span shapes like the last run's first span.
+    let (mut previous, mut alike) = (usize::MAX, false);
     for ((offset, c), &level) in local.char_indices().zip(levels) {
         while spans[span].range.end <= paragraph.start + offset {
             span += 1;
         }
+        if span != previous {
+            previous = span;
+            alike = runs
+                .last()
+                .is_some_and(|&(_, first, _)| spans[first].style.shapes_like(&spans[span].style));
+        }
         let end = offset + c.len_utf8();
         let mandatory = flags[offset] & breaking::MANDATORY != 0;
         match runs.last_mut() {
-            Some((range, s, l)) if *s == span && *l == level && !mandatory => range.end = end,
-            _ => runs.push((offset..end, span, level)),
+            Some((range, _, l)) if alike && *l == level && !mandatory => range.end = end,
+            _ => {
+                runs.push((offset..end, span, level));
+                alike = true;
+            }
         }
     }
     let chains: Vec<Vec<&FaceInstance>> = runs

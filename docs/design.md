@@ -44,7 +44,7 @@ configuration.
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation | — |
 | Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, Hebrew, Indic, Khmer, Myanmar, and Thai/Lao shapers and the Universal Shaping Engine, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | — |
-| Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and style span; breaking with the line limit and its ellipsis; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Colour changes that split only painted runs; re-breaking from cached runs; styles by family list through discovery |
+| Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and the style properties that change shaping; colour and decoration changes that split only glyph runs; breaking with the line limit and its ellipsis; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Re-breaking from cached runs; styles by family list through discovery |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
 | Rasterisation | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the scalar CPU executor (`CpuRasterizer`), the overlap test | The SPIR-V kernels |
@@ -770,7 +770,7 @@ change that regenerates the tables and runs every conformance file.
 |---|---|
 | `FontCollection` | Discovery results and loaded faces; `Send + Sync`, so a caller's thread can build it |
 | `Face`, `FaceInstance` | A parsed face; a face at variation coordinates: metrics, coverage, outlines, rasters, grid-fitting analysis |
-| `Style`, `StyleSpan` | Fallback chain of face instances, size, features, language |
+| `Style`, `StyleSpan` | Fallback chain of face instances, size, features, language, colour, decoration (underline, overline, line-through) |
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
 | `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, glyph runs, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`) |
 | `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
