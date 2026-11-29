@@ -870,7 +870,9 @@ last value run the same code on every level.
   axis extreme, against an `f64` evaluation of the COLR rendering rules of the
   [paint pipeline](#paint-pipeline) with the path renderer's coverage
   computed exactly, and the variable font against fontTools' static
-  instances.
+  instances; every colour glyph of Noto Color Emoji's COLRv1 build and
+  color-fonts' emoji builds stays within the decoding-work cap at 20, 256,
+  1024, and 4096 px.
 - **SVG:** the resvg project's test-suite images, used as data, within the
   supported feature set, within one 8-bit step; documents with scripts, event
   attributes, `foreignObject`, `<style>`, unsupported images, and external
