@@ -379,10 +379,10 @@ accents from `dtls`, both through the ordinary shaping path.
 
    A face's `cmap` format 14 entry for the base and selector picks the glyph,
    both for shaping and for the colour test of the text order. A ZWJ
-   sequence that the chosen colour
-   face does not ligate shapes as its visible components with the joiners
-   hidden, the fallback UTS #51 describes, and stays in one face. Each
-   glyph run records its presentation.
+   sequence that the chosen colour face does not ligate shapes as its
+   visible components with the joiners hidden, the fallback UTS #51
+   describes, and stays in one face. Each glyph run records its
+   presentation.
 
    A style names its faces as a chain of face instances, or as a family
    list with a weight, width, slope, and variations that
