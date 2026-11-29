@@ -8,8 +8,9 @@
 //! quadratic Béziers" does, for a tolerance of 1/16 px; a cubic curve is
 //! first approximated by quadratics within a tenth of that, its pieces
 //! counted from the cubic's third difference, and the quadratics take the
-//! rest. Each contour is closed implicitly, and repeated points, which
-//! would be zero-length lines, are dropped.
+//! rest; [`quad_points`] and [`cubic_points`] do the same at any
+//! tolerance for the stroker. Each contour is closed implicitly, and
+//! repeated points, which would be zero-length lines, are dropped.
 
 use super::outline::{Command, Point};
 use super::raster::{Line, UNIT, push_line};
@@ -183,110 +184,170 @@ impl Flattener<'_> {
     }
 
     /// Flattens the quadratic from `p0` through `p1` to `p2` within
-    /// `tolerance` px. O(n) for its n segments.
+    /// `tolerance` px, stopping past the limit. O(n) for its n segments.
     fn quad(&mut self, p0: Point, p1: Point, p2: Point, tolerance: f64) {
-        let (p0, p1, p2) = (f64s(p0), f64s(p1), f64s(p2));
-        let sqrt_tolerance = tolerance.sqrt();
-        let d01 = [p1[0] - p0[0], p1[1] - p0[1]];
-        let d12 = [p2[0] - p1[0], p2[1] - p1[1]];
-        let dd = [d01[0] - d12[0], d01[1] - d12[1]];
-        let cross = (p2[0] - p0[0]) * dd[1] - (p2[1] - p0[1]) * dd[0];
-        let x0 = (d01[0] * dd[0] + d01[1] * dd[1]) / cross;
-        let x2 = (d12[0] * dd[0] + d12[1] * dd[1]) / cross;
-        let scale = (cross / (dd[0].hypot(dd[1]) * (x2 - x0))).abs();
-        let a0 = approx_integral(x0);
-        let a2 = approx_integral(x2);
-        let estimate = if scale.is_finite() {
-            let da = (a2 - a0).abs();
-            let sqrt_scale = scale.sqrt();
-            if x0.signum() == x2.signum() {
-                da * sqrt_scale
-            } else {
-                // The curve passes its point of greatest curvature.
-                let x_min = sqrt_tolerance / sqrt_scale;
-                sqrt_tolerance * da / approx_integral(x_min)
-            }
-        } else {
-            0.0
-        };
-        let count = ((0.5 * estimate / sqrt_tolerance).ceil() as usize).clamp(1, 1 << 16);
-        let u0 = approx_inverse_integral(a0);
-        let u2 = approx_inverse_integral(a2);
-        for i in 1..count {
-            if self.over {
-                return;
-            }
-            let u = approx_inverse_integral(a0 + (a2 - a0) * i as f64 / count as f64);
-            let t = (u - u0) / (u2 - u0);
-            let mt = 1.0 - t;
-            self.push([
-                mt * mt * p0[0] + 2.0 * mt * t * p1[0] + t * t * p2[0],
-                mt * mt * p0[1] + 2.0 * mt * t * p1[1] + t * t * p2[1],
-            ]);
-        }
-        self.push(p2);
-        self.current = [p2[0] as f32, p2[1] as f32];
+        quad_points(f64s(p0), f64s(p1), f64s(p2), tolerance, false, &mut |p| {
+            self.push(p);
+            !self.over
+        });
+        self.current = p2;
     }
 
     /// Flattens the cubic from the current point through `c0` and `c1` to
-    /// `p`: quadratics within a tenth of the tolerance, each flattened
-    /// within the rest. O(q + n) for q quadratics and n segments.
+    /// `p` within the tolerance, stopping past the limit. O(q + n) for q
+    /// quadratics and n segments.
     fn cubic(&mut self, c0: Point, c1: Point, p: Point) {
         let p0 = f64s(self.current);
-        let (p1, p2, p3) = (f64s(c0), f64s(c1), f64s(p));
-        let cubic_tolerance = 0.1 * TOLERANCE;
-        // The midpoint quadratic of a cubic is within √3/36 × |p3 − 3p2 +
-        // 3p1 − p0| of it, and splitting into n pieces divides that by n³.
-        let third = [
-            p3[0] - 3.0 * p2[0] + 3.0 * p1[0] - p0[0],
-            p3[1] - 3.0 * p2[1] + 3.0 * p1[1] - p0[1],
-        ];
-        let error = 3f64.sqrt() / 36.0 * third[0].hypot(third[1]);
-        let pieces = ((error / cubic_tolerance).cbrt().ceil() as usize).clamp(1, 1 << 12);
-        let at = |t: f64| {
-            let mt = 1.0 - t;
-            let (a, b, c, d) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
-            [
-                a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
-                a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
-            ]
-        };
-        let tangent = |t: f64| {
-            let mt = 1.0 - t;
-            let (a, b, c) = (3.0 * mt * mt, 6.0 * mt * t, 3.0 * t * t);
-            [
-                a * (p1[0] - p0[0]) + b * (p2[0] - p1[0]) + c * (p3[0] - p2[0]),
-                a * (p1[1] - p0[1]) + b * (p2[1] - p1[1]) + c * (p3[1] - p2[1]),
-            ]
-        };
-        let narrow = |[x, y]: [f64; 2]| [x as f32, y as f32];
-        let mut start = p0;
-        for piece in 0..pieces {
-            if self.over {
-                return;
-            }
-            let (t0, t1) = (
-                piece as f64 / pieces as f64,
-                (piece + 1) as f64 / pieces as f64,
-            );
-            let end = if piece + 1 == pieces { p3 } else { at(t1) };
-            let step = (t1 - t0) / 3.0;
-            let (d0, d1) = (tangent(t0), tangent(t1));
-            let q1 = [start[0] + step * d0[0], start[1] + step * d0[1]];
-            let q2 = [end[0] - step * d1[0], end[1] - step * d1[1]];
-            let control = [
-                (3.0 * (q1[0] + q2[0]) - start[0] - end[0]) / 4.0,
-                (3.0 * (q1[1] + q2[1]) - start[1] - end[1]) / 4.0,
-            ];
-            self.quad(
-                narrow(start),
-                narrow(control),
-                narrow(end),
-                TOLERANCE - cubic_tolerance,
-            );
-            start = end;
+        cubic_points(
+            p0,
+            f64s(c0),
+            f64s(c1),
+            f64s(p),
+            TOLERANCE,
+            false,
+            &mut |q| {
+                self.push(q);
+                !self.over
+            },
+        );
+        self.current = p;
+    }
+}
+
+/// The share of the tolerance a cubic's approximation by quadratics takes;
+/// flattening the quadratics takes the rest.
+pub(crate) const CUBIC_SHARE: f64 = 0.1;
+
+/// Passes the points after `p0` of the quadratic from `p0` through `p1` to
+/// `p2`, flattened within `tolerance`, to `emit`, ending with `p2`, until
+/// `emit` returns false; false when it did. With `turns`, a quadratic whose
+/// points are collinear also passes the point where it turns back, if it
+/// does, as a stroke needs; a fill, which encloses no area there, does not.
+/// O(n) for its n segments.
+pub(crate) fn quad_points(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    p2: [f64; 2],
+    tolerance: f64,
+    turns: bool,
+    emit: &mut impl FnMut([f64; 2]) -> bool,
+) -> bool {
+    let at = |t: f64| {
+        let mt = 1.0 - t;
+        [
+            mt * mt * p0[0] + 2.0 * mt * t * p1[0] + t * t * p2[0],
+            mt * mt * p0[1] + 2.0 * mt * t * p1[1] + t * t * p2[1],
+        ]
+    };
+    let sqrt_tolerance = tolerance.sqrt();
+    let d01 = [p1[0] - p0[0], p1[1] - p0[1]];
+    let d12 = [p2[0] - p1[0], p2[1] - p1[1]];
+    let dd = [d01[0] - d12[0], d01[1] - d12[1]];
+    let cross = (p2[0] - p0[0]) * dd[1] - (p2[1] - p0[1]) * dd[0];
+    let x0 = (d01[0] * dd[0] + d01[1] * dd[1]) / cross;
+    let x2 = (d12[0] * dd[0] + d12[1] * dd[1]) / cross;
+    let scale = (cross / (dd[0].hypot(dd[1]) * (x2 - x0))).abs();
+    let a0 = approx_integral(x0);
+    let a2 = approx_integral(x2);
+    if cross == 0.0 || !scale.is_finite() {
+        // The points are collinear: the curve runs along their line,
+        // turning back where its derivative, d01 − t dd, is zero.
+        let length = dd[0] * dd[0] + dd[1] * dd[1];
+        let t = (d01[0] * dd[0] + d01[1] * dd[1]) / length;
+        if turns && t > 0.0 && t < 1.0 && !emit(at(t)) {
+            return false;
+        }
+        return emit(p2);
+    }
+    let da = (a2 - a0).abs();
+    let sqrt_scale = scale.sqrt();
+    let estimate = if x0.signum() == x2.signum() {
+        da * sqrt_scale
+    } else {
+        // The curve passes its point of greatest curvature.
+        let x_min = sqrt_tolerance / sqrt_scale;
+        sqrt_tolerance * da / approx_integral(x_min)
+    };
+    let count = ((0.5 * estimate / sqrt_tolerance).ceil() as usize).clamp(1, 1 << 16);
+    let u0 = approx_inverse_integral(a0);
+    let u2 = approx_inverse_integral(a2);
+    for i in 1..count {
+        let u = approx_inverse_integral(a0 + (a2 - a0) * i as f64 / count as f64);
+        if !emit(at((u - u0) / (u2 - u0))) {
+            return false;
         }
     }
+    emit(p2)
+}
+
+/// Passes the points after `p0` of the cubic from `p0` through `p1` and
+/// `p2` to `p3`, flattened within `tolerance`, to `emit`, ending with
+/// `p3`, until `emit` returns false; false when it did. The cubic is
+/// approximated by quadratics within [`CUBIC_SHARE`] of the tolerance,
+/// each flattened within the rest, `turns` as [`quad_points`] takes it.
+/// O(q + n) for q quadratics and n segments.
+pub(crate) fn cubic_points(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    p2: [f64; 2],
+    p3: [f64; 2],
+    tolerance: f64,
+    turns: bool,
+    emit: &mut impl FnMut([f64; 2]) -> bool,
+) -> bool {
+    let cubic_tolerance = CUBIC_SHARE * tolerance;
+    // The midpoint quadratic of a cubic is within √3/36 × |p3 − 3p2 +
+    // 3p1 − p0| of it, and splitting into n pieces divides that by n³.
+    let third = [
+        p3[0] - 3.0 * p2[0] + 3.0 * p1[0] - p0[0],
+        p3[1] - 3.0 * p2[1] + 3.0 * p1[1] - p0[1],
+    ];
+    let error = 3f64.sqrt() / 36.0 * third[0].hypot(third[1]);
+    let pieces = ((error / cubic_tolerance).cbrt().ceil() as usize).clamp(1, 1 << 12);
+    let at = |t: f64| {
+        let mt = 1.0 - t;
+        let (a, b, c, d) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
+        [
+            a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+            a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+        ]
+    };
+    let tangent = |t: f64| {
+        let mt = 1.0 - t;
+        let (a, b, c) = (3.0 * mt * mt, 6.0 * mt * t, 3.0 * t * t);
+        [
+            a * (p1[0] - p0[0]) + b * (p2[0] - p1[0]) + c * (p3[0] - p2[0]),
+            a * (p1[1] - p0[1]) + b * (p2[1] - p1[1]) + c * (p3[1] - p2[1]),
+        ]
+    };
+    let mut start = p0;
+    for piece in 0..pieces {
+        let (t0, t1) = (
+            piece as f64 / pieces as f64,
+            (piece + 1) as f64 / pieces as f64,
+        );
+        let end = if piece + 1 == pieces { p3 } else { at(t1) };
+        let step = (t1 - t0) / 3.0;
+        let (d0, d1) = (tangent(t0), tangent(t1));
+        let q1 = [start[0] + step * d0[0], start[1] + step * d0[1]];
+        let q2 = [end[0] - step * d1[0], end[1] - step * d1[1]];
+        let control = [
+            (3.0 * (q1[0] + q2[0]) - start[0] - end[0]) / 4.0,
+            (3.0 * (q1[1] + q2[1]) - start[1] - end[1]) / 4.0,
+        ];
+        if !quad_points(
+            start,
+            control,
+            end,
+            tolerance - cubic_tolerance,
+            turns,
+            emit,
+        ) {
+            return false;
+        }
+        start = end;
+    }
+    true
 }
 
 /// Levien's approximation of the parabola's arc-length integral.
@@ -322,6 +383,62 @@ mod tests {
         let mut exact = Polygons::default();
         assert!(flatten_within(&commands, &mut exact, all.points.len()));
         assert_eq!(exact, all);
+    }
+
+    #[test]
+    fn keeps_the_turning_point_of_collinear_quadratics_for_strokes() {
+        // Through (10, 0) and back to (5, 0): the curve reaches 20/3 at
+        // t = 2/3, where its derivative, d01 − t dd, is zero.
+        let mut points = Vec::new();
+        let mut collect = |p| {
+            points.push(p);
+            true
+        };
+        assert!(quad_points(
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [5.0, 0.0],
+            0.1,
+            true,
+            &mut collect
+        ));
+        assert_eq!(points.len(), 2);
+        assert!((points[0][0] - 20.0 / 3.0).abs() < 1e-12, "{points:?}");
+        assert_eq!(points[1], [5.0, 0.0]);
+        // A straight quadratic, with its control point inside, has none.
+        points.clear();
+        let mut collect = |p| {
+            points.push(p);
+            true
+        };
+        assert!(quad_points(
+            [0.0, 0.0],
+            [2.0, 2.0],
+            [5.0, 5.0],
+            0.1,
+            true,
+            &mut collect
+        ));
+        assert_eq!(points, [[5.0, 5.0]]);
+        // A sink that refuses a point stops the curve there.
+        let mut taken = 0;
+        let mut refuse = |_| {
+            taken += 1;
+            taken < 3
+        };
+        let quad = ([0.0, 0.0], [50.0, 100.0], [100.0, 0.0]);
+        assert!(!quad_points(quad.0, quad.1, quad.2, 0.1, true, &mut refuse));
+        assert_eq!(taken, 3);
+        // A fill drops the turning point: its fold encloses nothing, and
+        // would only make the overlap test flag the outline.
+        let folded = flattened(&[
+            Command::Move([0.0, 0.0]),
+            Command::Quad([15.0, 0.0], [10.0, 0.0]),
+            Command::Line([10.0, 10.0]),
+            Command::Line([0.0, 10.0]),
+            Command::Close,
+        ]);
+        assert_eq!(folded.points, [[0, 0], [2560, 0], [2560, 2560], [0, 2560]]);
     }
 
     fn flattened(commands: &[Command]) -> Polygons {
