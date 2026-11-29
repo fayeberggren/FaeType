@@ -90,9 +90,13 @@ pub struct GlyphInfo {
     /// The syllable's serial (high 4 bits) and kind (low 4 bits), for
     /// the syllabic shapers; 0 outside them.
     pub syllable: u8,
-    /// A value of the script shaper's own: the Hangul jamo feature, or
-    /// the joining form or `stch` glyph kind of the Arabic shaper.
+    /// A value of the script shaper's own: the Hangul jamo feature, the
+    /// joining form or `stch` glyph kind of the Arabic shaper, or the
+    /// Indic shaper's syllabic category.
     pub shaper: u8,
+    /// A second value of the script shaper's own: the Indic shaper's
+    /// position class.
+    pub shaper_position: u8,
 }
 
 impl GlyphInfo {
@@ -111,6 +115,7 @@ impl GlyphInfo {
             lig_props: 0,
             syllable: 0,
             shaper: 0,
+            shaper_position: 0,
         }
     }
 

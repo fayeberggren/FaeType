@@ -7,7 +7,9 @@
 //! positioning, also into presentation forms); then map each character to its glyph, a
 //! variation sequence through `cmap` format 14. Spaces the font lacks take
 //! the space glyph with a width fallback, and U+2011 takes U+2010's
-//! glyph.
+//! glyph. The Indic shaper decomposes fully wherever the font has the
+//! parts, keeps a few letters whole, and never recomposes a split vowel
+//! sign.
 
 use crate::face::Face;
 use crate::tables::cmap::Variant;
@@ -16,6 +18,7 @@ use crate::unicode::normalize;
 use super::arabic;
 use super::buffer::{Buffer, GlyphInfo, scratch, uflag};
 use super::hebrew;
+use super::indic;
 use super::plan::{Normalization, Plan, Shaper};
 use super::unicode;
 
@@ -56,8 +59,12 @@ fn next_char(buffer: &mut Buffer, glyph: u16) {
 
 /// Decomposes `ab` one step at a time, outputting the shortest (when
 /// `shortest`) or the fullest decomposition the font covers; the number
-/// of characters output, 0 when none is. O(decomposition depth).
-fn decompose(face: &Face, buffer: &mut Buffer, shortest: bool, ab: u32) -> usize {
+/// of characters output, 0 when none is. The Indic shaper keeps the
+/// letters [`indic::keeps_whole`] names whole. O(decomposition depth).
+fn decompose(face: &Face, buffer: &mut Buffer, shaper: Shaper, shortest: bool, ab: u32) -> usize {
+    if shaper == Shaper::Indic && indic::keeps_whole(ab) {
+        return 0;
+    }
     let Some((a, b)) = char::from_u32(ab).and_then(normalize::decompose_once) else {
         return 0;
     };
@@ -85,7 +92,7 @@ fn decompose(face: &Face, buffer: &mut Buffer, shortest: bool, ab: u32) -> usize
             return output_pair(buffer, glyph);
         }
     }
-    let inner = decompose(face, buffer, shortest, a);
+    let inner = decompose(face, buffer, shaper, shortest, a);
     if inner > 0 {
         if let (Some(b), Some(glyph)) = (b, b_glyph) {
             output_char(buffer, b, glyph);
@@ -100,7 +107,7 @@ fn decompose(face: &Face, buffer: &mut Buffer, shortest: bool, ab: u32) -> usize
 }
 
 /// Decomposes the current character, or maps it as it is. O(depth).
-fn decompose_current(face: &Face, buffer: &mut Buffer, shortest: bool) {
+fn decompose_current(face: &Face, buffer: &mut Buffer, shaper: Shaper, shortest: bool) {
     let u = buffer.cur().codepoint;
     let glyph = nominal(face, u);
     if shortest {
@@ -109,7 +116,7 @@ fn decompose_current(face: &Face, buffer: &mut Buffer, shortest: bool) {
             return;
         }
     }
-    if decompose(face, buffer, shortest, u) > 0 {
+    if decompose(face, buffer, shaper, shortest, u) > 0 {
         buffer.skip_glyph();
         return;
     }
@@ -190,7 +197,7 @@ pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
     }
     let mode = plan.shaper.normalization();
     let always_short_circuit = mode == Normalization::None;
-    let might_short_circuit = true;
+    let might_short_circuit = mode != Normalization::ComposedDiacriticsNoShortCircuit;
 
     // Decompose.
     let mut all_simple = true;
@@ -215,7 +222,7 @@ pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
             }
         }
         while buffer.idx < end && buffer.successful {
-            decompose_current(face, buffer, might_short_circuit);
+            decompose_current(face, buffer, plan.shaper, might_short_circuit);
         }
         if buffer.idx == count || !buffer.successful {
             break;
@@ -229,7 +236,7 @@ pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
             variation_selector_cluster(face, buffer, end);
         } else {
             while buffer.idx < end && buffer.successful {
-                decompose_current(face, buffer, always_short_circuit);
+                decompose_current(face, buffer, plan.shaper, always_short_circuit);
             }
         }
         if buffer.idx >= count || !buffer.successful {
@@ -275,7 +282,7 @@ pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
     }
 
     // Recompose.
-    if all_simple || !buffer.successful || mode != Normalization::ComposedDiacritics {
+    if all_simple || !buffer.successful || mode == Normalization::None {
         return;
     }
     buffer.clear_output();
@@ -290,9 +297,13 @@ pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
                 || buffer
                     .prev()
                     .is_some_and(|p| p.combining_class() < cur.combining_class()));
-            let starter_char = buffer.out_info()[starter].codepoint;
+            let starter_info = buffer.out_info()[starter];
+            let starter_char = starter_info.codepoint;
             let composed = (!blocked)
                 .then(|| {
+                    if plan.shaper == Shaper::Indic {
+                        return indic::compose(&starter_info, cur.codepoint);
+                    }
                     let (a, b) = (
                         char::from_u32(starter_char)?,
                         char::from_u32(cur.codepoint)?,

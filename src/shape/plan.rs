@@ -44,7 +44,8 @@ impl Feature {
     }
 }
 
-/// The script shapers built: those of levels 1 and 2.
+/// The script shapers built: those of levels 1 and 2, and the Indic
+/// shaper of level 3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shaper {
     Default,
@@ -52,6 +53,9 @@ pub enum Shaper {
     /// Arabic and Syriac.
     Arabic,
     Hebrew,
+    /// Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu,
+    /// Kannada, and Malayalam.
+    Indic,
     /// The default shaper without mark zeroing or fallback positioning,
     /// which a `morx` face gets for scripts with their own shaper.
     Dumber,
@@ -66,6 +70,9 @@ pub enum Normalization {
     /// Decompose, reorder marks, and recompose where the font has the
     /// composite.
     ComposedDiacritics,
+    /// As `ComposedDiacritics`, decomposing even where the font has the
+    /// composed glyph.
+    ComposedDiacriticsNoShortCircuit,
 }
 
 /// When mark advances are zeroed: never, or by `GDEF` after `GPOS`.
@@ -79,6 +86,7 @@ impl Shaper {
     pub fn normalization(self) -> Normalization {
         match self {
             Shaper::Hangul => Normalization::None,
+            Shaper::Indic => Normalization::ComposedDiacriticsNoShortCircuit,
             Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Dumber => {
                 Normalization::ComposedDiacritics
             }
@@ -88,7 +96,7 @@ impl Shaper {
     pub fn zero_marks(self) -> ZeroMarks {
         match self {
             Shaper::Default | Shaper::Arabic | Shaper::Hebrew => ZeroMarks::ByGdefLate,
-            Shaper::Hangul | Shaper::Dumber => ZeroMarks::None,
+            Shaper::Hangul | Shaper::Indic | Shaper::Dumber => ZeroMarks::None,
         }
     }
 
@@ -127,11 +135,24 @@ pub fn complex_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
     }
 }
 
-/// Whether `script` has a shaper of level 3, which is not built yet: its
+/// Whether `script` takes the Indic shaper for the `gsub_script` the
+/// font's `GSUB` chose: an Indic script whose font has no generic script
+/// and no `xxx3` tag, which takes the Universal Shaping Engine. O(1).
+pub fn indic_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
+    use Script::*;
+    matches!(
+        script,
+        Bengali | Devanagari | Gujarati | Gurmukhi | Kannada | Malayalam | Oriya | Tamil | Telugu
+    ) && complex_shaper(script, gsub_script)
+        && gsub_script.is_none_or(|tag| tag.0[3] != b'3')
+}
+
+/// Whether `script` has a shaper of level 3 that is not built yet: its
 /// runs take the default shaper until it is. O(1).
 pub fn unbuilt_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
     complex_shaper(script, gsub_script)
         && !matches!(script, Script::Arabic | Script::Syriac | Script::Hebrew)
+        && !indic_shaper(script, gsub_script)
 }
 
 /// The shaper of `script` for the `gsub_script` the font's `GSUB` chose,
@@ -141,6 +162,7 @@ fn categorize(script: Script, gsub_script: Option<Tag>) -> Shaper {
         Script::Hangul => Shaper::Hangul,
         Script::Hebrew => Shaper::Hebrew,
         Script::Arabic | Script::Syriac if complex_shaper(script, gsub_script) => Shaper::Arabic,
+        _ if indic_shaper(script, gsub_script) => Shaper::Indic,
         _ => Shaper::Default,
     }
 }
@@ -177,11 +199,52 @@ fn arabic_features(builder: &mut Builder, script: Script) -> usize {
     stch_stage
 }
 
+/// Adds the Indic shaper's features in their stages, as Microsoft's
+/// specifications order them ("Shaping features") and HarfBuzz's Indic
+/// shaper applies them: syllables are found before any lookup; `locl`
+/// and `ccmp`; initial reordering; each basic shaping feature alone;
+/// final reordering; then the presentation features together with the
+/// common features. The shaper's features apply within syllables, and
+/// all but `locl` and `ccmp` match ZWJ and ZWNJ as glyphs, so a joiner
+/// blocks the forms it is typed to block. O(1).
+fn indic_features(builder: &mut Builder) {
+    use super::indic::{BASIC_FEATURES, PRESENTATION_FEATURES};
+    let joiners = fflag::MANUAL_ZWJ | fflag::MANUAL_ZWNJ | fflag::PER_SYLLABLE;
+    builder.pause_with(Pause::IndicSyllables);
+    builder.enable(b"locl", fflag::PER_SYLLABLE, 1);
+    builder.enable(b"ccmp", fflag::PER_SYLLABLE, 1);
+    builder.pause_with(Pause::IndicInitial);
+    for (tag, global) in BASIC_FEATURES {
+        let flags = if global {
+            fflag::GLOBAL | joiners
+        } else {
+            joiners
+        };
+        builder.add(tag, flags, 1);
+        builder.pause();
+    }
+    builder.pause_with(Pause::IndicFinal);
+    for (tag, global) in PRESENTATION_FEATURES {
+        let flags = if global {
+            fflag::GLOBAL | joiners
+        } else {
+            joiners
+        };
+        builder.add(tag, flags, 1);
+    }
+}
+
 /// What runs between two `GSUB` stages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pause {
     /// The Arabic shaper records the glyphs `stch` decomposed.
     RecordStch,
+    /// The Indic shaper finds syllables, before any lookup of its own.
+    IndicSyllables,
+    /// The Indic shaper's initial reordering, after `locl` and `ccmp`.
+    IndicInitial,
+    /// The Indic shaper's final reordering, after the basic features.
+    IndicFinal,
 }
 
 /// What a plan depends on.
@@ -289,6 +352,8 @@ pub struct Plan {
     pub form_masks: [u32; 8],
     /// What runs after a `GSUB` stage, by stage, in stage order.
     pub pauses: Vec<(usize, Pause)>,
+    /// The Indic shaper's data, for its plans.
+    pub indic: Option<super::indic::IndicPlan>,
     /// Whether `GSUB` or `GPOS` has a `mark` feature for the language
     /// system.
     pub has_gpos_mark: bool,
@@ -321,6 +386,26 @@ impl Plan {
     fn feature_index(&self, table: usize, tag: Tag) -> Option<u16> {
         self.feature(tag).and_then(|f| f.index[table])
     }
+
+    /// The `GSUB` lookups of `tag`'s stage that `tag`'s mask enables:
+    /// those a sequence is tested against for the feature. O(log f +
+    /// the stage's lookups).
+    pub fn feature_stage_lookups(&self, tag: Tag) -> Vec<u16> {
+        let Some(feature) = self.feature(tag) else {
+            return Vec::new();
+        };
+        let stage = feature.stage[GSUB];
+        let stages = &self.stages[GSUB];
+        let Some(&end) = stages.get(stage) else {
+            return Vec::new();
+        };
+        let start = if stage == 0 { 0 } else { stages[stage - 1] };
+        self.lookups[GSUB][start..end]
+            .iter()
+            .filter(|lookup| lookup.mask & feature.mask != 0)
+            .map(|lookup| lookup.index)
+            .collect()
+    }
 }
 
 /// Collects features for a plan.
@@ -334,6 +419,12 @@ impl Builder {
     /// Ends the current `GSUB` stage.
     fn pause(&mut self) {
         self.stage[GSUB] += 1;
+    }
+
+    /// Ends the current `GSUB` stage, running `pause` after it.
+    fn pause_with(&mut self, pause: Pause) {
+        self.pauses.push((self.stage[GSUB], pause));
+        self.pause();
     }
 
     fn add(&mut self, tag: &[u8; 4], flags: u8, value: u32) {
@@ -501,6 +592,7 @@ pub fn build(
             }
         }
         Shaper::Arabic => stch_stage = Some(arabic_features(&mut builder, key.script)),
+        Shaper::Indic => indic_features(&mut builder),
         _ => {}
     }
     builder.enable(b"Buzz", 0, 1);
@@ -526,6 +618,10 @@ pub fn build(
         (b"rclt", 0),
     ] {
         builder.enable(tag, flags, 1);
+    }
+    if shaper == Shaper::Indic {
+        // Uniscribe applies no `liga` to Indic scripts; a user may.
+        builder.enable(b"liga", 0, 0);
     }
     for feature in &key.features {
         let flags = if feature.is_global() {
@@ -742,6 +838,7 @@ pub fn build(
         calt_mask: 0,
         form_masks: [0; 8],
         pauses: builder.pauses,
+        indic: None,
         has_gpos_mark: false,
         morx_flags: Vec::new(),
         key,
@@ -764,6 +861,9 @@ pub fn build(
     }
     if let (Some(stage), true) = (stch_stage, plan.one_mask(Tag::new(b"stch")) != 0) {
         plan.pauses.insert(0, (stage, Pause::RecordStch));
+    }
+    if plan.shaper == Shaper::Indic {
+        plan.indic = Some(super::indic::IndicPlan::new(&plan));
     }
     plan.has_gpos_mark = plan.one_mask(Tag::new(b"mark")) != 0;
 

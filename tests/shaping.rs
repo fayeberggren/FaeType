@@ -10,12 +10,14 @@
 //! from passes: the tables FæType does not read, vertical and rotated
 //! layout, other shaping backends, HarfBuzz output options, Zawgyi, and
 //! Arabic presentation-form fallback, as `docs/design.md` excludes them;
-//! and the runs whose script takes a shaper of capability level 3, which
+//! and the runs whose script takes a shaper of capability level 3 that
 //! is not built yet (`docs/design.md`, Status). A line whose run starts
 //! with a mark and that `hb-shape` shapes without `--bot` is counted
 //! apart too: FæType treats a run that starts its text as the start of a
 //! paragraph, where such a mark takes a dotted circle (`docs/design.md`,
-//! Paragraph layout). FæType shapes in font units; at `--font-size`, the
+//! Paragraph layout); but such a line runs when the Indic shaper gives
+//! the mark a dotted circle anyway, as the start of a broken cluster.
+//! FæType shapes in font units; at `--font-size`, the
 //! suite scales the result by HarfBuzz's fixed-point rule, which matches
 //! HarfBuzz except where it rounds GPOS variation deltas at the scaled
 //! size, so those lines are counted apart. Without the data the suite
@@ -30,6 +32,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance};
+use faetype::shape::indic::{category, machine};
 use faetype::shape::plan::{self, Feature};
 use faetype::shape::tag;
 use faetype::shape::{Direction, Run, ShapedRun, shape};
@@ -445,6 +448,19 @@ fn gsub_script(face: &Face, script: Script, language: &str) -> Option<Tag> {
         .find(|&t| table.find_script(t).is_some())
 }
 
+/// Whether `input` starts with a broken cluster of the Indic shaper's
+/// syllables, which takes a dotted circle wherever it stands. O(input).
+fn starts_broken_cluster(input: &[u32]) -> bool {
+    let categories: Vec<category::Category> = input
+        .iter()
+        .filter_map(|&u| char::from_u32(u))
+        .map(|c| category::properties(c).0)
+        .collect();
+    machine::syllables(&categories)
+        .first()
+        .is_some_and(|&(_, kind)| kind == machine::Kind::Broken)
+}
+
 /// How a line ended.
 enum Outcome {
     Pass,
@@ -663,7 +679,8 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
         }
         _ => Direction::LeftToRight,
     });
-    if plan::unbuilt_shaper(script, gsub_script(&face, script, &options.language)) {
+    let chosen_script = gsub_script(&face, script, &options.language);
+    if plan::unbuilt_shaper(script, chosen_script) {
         return Outcome::Skip("a shaper of level 3, not built yet".into());
     }
     let leading_mark = options.before.is_empty()
@@ -673,7 +690,13 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
                 matches!(props::get(c).general_category, Mn | Mc | Me)
             })
         });
-    if leading_mark && !options.bot && face.glyph('\u{25CC}').is_some() {
+    // A `morx` face without `GSUB` takes no script shaper.
+    let sfnt = face.font();
+    let morx_only =
+        sfnt.table(Tag::new(b"morx")).is_some() && sfnt.table(Tag::new(b"GSUB")).is_none();
+    let broken_start =
+        !morx_only && plan::indic_shaper(script, chosen_script) && starts_broken_cluster(&input);
+    if leading_mark && !options.bot && face.glyph('\u{25CC}').is_some() && !broken_start {
         return Outcome::Skip("a leading mark without --bot".into());
     }
     if options.remove_default_ignorables

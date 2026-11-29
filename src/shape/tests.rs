@@ -15,9 +15,10 @@ use super::{Direction, Feature, Run, shape};
 
 /// The glyph of each character the test faces map: 'a'–'z' to 1–26, a
 /// space to 27, U+0301 and U+0323 to 28 and 29, 'é' to 30, the Hangul
-/// jamo ᄀ and ᅡ to 31 and 32 and the syllable 가 to 33, and the Hebrew
-/// shin, shin dot, and shin with shin dot (U+FB2A) to 40–42; glyphs
-/// 34–39 are unmapped, for substitutions.
+/// jamo ᄀ and ᅡ to 31 and 32 and the syllable 가 to 33, the Hebrew
+/// shin, shin dot, and shin with shin dot (U+FB2A) to 40–42, and
+/// Devanagari KA, SSA, RA, the virama, I, II, and the dotted circle to
+/// 43–49; glyphs 34–39 and 50–54 are unmapped, for substitutions.
 const MAP: &[(u32, u16)] = &[
     (0x20, 27),
     (0x301, 28),
@@ -29,8 +30,15 @@ const MAP: &[(u32, u16)] = &[
     (0x5E9, 40),
     (0x5C1, 41),
     (0xFB2A, 42),
+    (0x915, 43),
+    (0x937, 44),
+    (0x930, 45),
+    (0x94D, 46),
+    (0x93F, 47),
+    (0x940, 48),
+    (0x25CC, 49),
 ];
-const GLYPHS: u16 = 43;
+const GLYPHS: u16 = 55;
 
 /// The advance of `glyph`: 100 + 10 × its ID, so tests can tell glyphs
 /// apart by advance.
@@ -144,6 +152,16 @@ fn layout_table(
     languages: &[(&[u8; 4], &[usize])],
     lookups: &[Lookup],
 ) -> Vec<u8> {
+    layout_table_for(b"latn", features, languages, lookups)
+}
+
+/// As [`layout_table`], of script `tag`. O(table bytes).
+fn layout_table_for(
+    tag: &[u8; 4],
+    features: &[(&[u8; 4], &[u16])],
+    languages: &[(&[u8; 4], &[usize])],
+    lookups: &[Lookup],
+) -> Vec<u8> {
     let langsys = |indices: &[usize]| {
         let mut out = Bytes::default();
         out.u16(0).u16(0xFFFF).u16(indices.len() as u16);
@@ -172,7 +190,7 @@ fn layout_table(
         script.bytes(system);
     }
     let mut script_list = Bytes::default();
-    script_list.u16(1).tag(b"latn").u16(8).bytes(&script.0);
+    script_list.u16(1).tag(tag).u16(8).bytes(&script.0);
 
     let mut feature_list = Bytes::default();
     feature_list.u16(features.len() as u16);
@@ -764,6 +782,118 @@ fn an_empty_run_shapes_to_nothing() {
         &[],
     );
     assert!(shaped.glyphs.is_empty());
+}
+
+/// A face with a `dev2` `GSUB` of `rphf` (RA and virama → 51), `half`
+/// (KA and virama → 52), and `pres` (KA's half form and SSA → 53, KA
+/// and SSA → 54).
+fn devanagari_face() -> FaceInstance {
+    let gsub = layout_table_for(
+        b"dev2",
+        &[(b"rphf", &[0]), (b"half", &[1]), (b"pres", &[2])],
+        &[],
+        &[
+            lookup(4, vec![ligatures(45, &[(51, &[46])])]),
+            lookup(4, vec![ligatures(43, &[(52, &[46])])]),
+            lookup(
+                4,
+                vec![ligatures(52, &[(53, &[44])]), ligatures(43, &[(54, &[44])])],
+            ),
+        ],
+    );
+    face(&[(b"GSUB", gsub)])
+}
+
+/// `text` shaped as Devanagari: each glyph's ID and cluster.
+fn devanagari(instance: &FaceInstance, text: &str) -> Vec<(u16, u32)> {
+    run_in(instance, text, Script::Devanagari, "", &[])
+        .iter()
+        .map(|g| (g.0, g.1))
+        .collect()
+}
+
+fn ids(shaped: &[(u16, u32)]) -> Vec<u16> {
+    shaped.iter().map(|g| g.0).collect()
+}
+
+#[test]
+fn indic_matras_move_before_their_consonants() {
+    let face = devanagari_face();
+    // KA I: the I matra goes before KA, in its cluster.
+    assert_eq!(devanagari(&face, "\u{915}\u{93F}"), [(47, 0), (43, 0)]);
+    // SSA virama KA I: SSA has no half form, so the matra goes after its
+    // explicit virama, before the base.
+    assert_eq!(
+        ids(&devanagari(&face, "\u{937}\u{94D}\u{915}\u{93F}")),
+        [44, 46, 47, 43]
+    );
+    // KA virama SSA I: KA's half form takes the virama, the conjunct
+    // forms, and the matra stays before it.
+    assert_eq!(
+        devanagari(&face, "\u{915}\u{94D}\u{937}\u{93F}"),
+        [(47, 0), (53, 0)]
+    );
+}
+
+#[test]
+fn indic_reph_moves_after_its_base() {
+    let face = devanagari_face();
+    // RA virama KA: reph forms and goes to the syllable's end, in one
+    // cluster.
+    assert_eq!(
+        devanagari(&face, "\u{930}\u{94D}\u{915}"),
+        [(43, 0), (51, 0)]
+    );
+    // After a post-base matra too.
+    assert_eq!(
+        ids(&devanagari(&face, "\u{930}\u{94D}\u{915}\u{940}")),
+        [43, 48, 51]
+    );
+    // RA virama alone has no other consonant: RA is the base, without
+    // reph.
+    assert_eq!(ids(&devanagari(&face, "\u{930}\u{94D}")), [45, 46]);
+}
+
+#[test]
+fn indic_broken_clusters_take_dotted_circles_and_lookups_keep_to_syllables() {
+    let face = devanagari_face();
+    // An I after a space has no base: it takes a dotted circle and goes
+    // before it.
+    assert_eq!(
+        ids(&devanagari(&face, "\u{915}\u{93F} \u{93F}")),
+        [47, 43, 27, 47, 49]
+    );
+    // KA and SSA are two syllables, so `pres` does not join them.
+    assert_eq!(ids(&devanagari(&face, "\u{915}\u{937}")), [43, 44]);
+    // A Latin run of the same characters takes no Indic shaping.
+    assert_eq!(glyphs(&run(&face, "\u{915}\u{93F}", &[])), [43, 47]);
+}
+
+#[test]
+fn indic_shaping_reorders_without_gsub() {
+    let face = face(&[]);
+    assert_eq!(ids(&devanagari(&face, "\u{915}\u{93F}")), [47, 43]);
+}
+
+#[test]
+fn indic_long_broken_clusters_are_cut_with_a_circle_per_piece() {
+    let face = face(&[]);
+    let circles = |count: usize| {
+        let text: String = std::iter::once(' ')
+            .chain(std::iter::repeat_n('\u{951}', count))
+            .collect();
+        let shaped = devanagari(&face, &text);
+        assert_eq!(
+            shaped.len(),
+            count + 1 + shaped.iter().filter(|g| g.0 == 49).count()
+        );
+        shaped.iter().filter(|g| g.0 == 49).count()
+    };
+    // 64 Vedic signs are one broken cluster; with its dotted circle it is
+    // cut again, but takes no second circle.
+    assert_eq!(circles(64), 1);
+    // 100 are cut into two clusters, each with its circle.
+    assert_eq!(circles(100), 2);
 }
 
 /// A chained context subtable of format 1 for 'a': input 'a' 'b' and

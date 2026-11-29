@@ -5,8 +5,8 @@
 //! `GSUB` (or `morx` for a face without it), default advances, `GPOS` (or
 //! `kern` and the fallbacks), and the hiding of default-ignorables. Level
 //! 1 has the default and Hangul shapers, level 2 the Arabic and Hebrew
-//! shapers; runs of scripts with shapers of level 3 take the default
-//! shaper.
+//! shapers, and level 3 the Indic shaper; runs of scripts with the other
+//! shapers of level 3 take the default shaper.
 
 pub mod aat;
 pub mod accel;
@@ -230,6 +230,9 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
     if plan.shaper == Shaper::Hangul {
         hangul::preprocess(instance, &mut font.scratch, &mut buffer);
     }
+    if plan.shaper == Shaper::Indic {
+        vowel::insert_dotted_circles(&mut buffer, run.script);
+    }
 
     // Substitute.
     rotate_chars(&mut buffer, &plan, face, run.direction);
@@ -264,12 +267,34 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
             }
         }
         _ => {
-            if let Some(t) = tables_of(GSUB) {
-                let mut pause = |pause: Pause, _: &Tables, buffer: &mut Buffer| match pause {
-                    Pause::RecordStch => arabic::record_stch(buffer),
-                };
-                digest = apply_lookups(t, &plan, &mut buffer, digest, &mut pause);
-            }
+            // Without `GSUB` the shaper's pauses still run, between no
+            // lookups.
+            let t = tables_of(GSUB).unwrap_or(Tables {
+                which: GSUB,
+                data: &[],
+                lookups: &[],
+                gdef,
+                store,
+                scalars,
+                ppem: run.size,
+                upem: face.units_per_em(),
+            });
+            let indic = plan
+                .indic
+                .as_ref()
+                .map(|indic| (indic, indic::RunGlyphs::new(face, indic)));
+            let mut pause = |pause: Pause, t: &Tables, buffer: &mut Buffer| match (pause, indic) {
+                (Pause::RecordStch, _) => arabic::record_stch(buffer),
+                (Pause::IndicSyllables, Some(_)) => indic::setup_syllables(buffer),
+                (Pause::IndicInitial, Some((indic, glyphs))) => {
+                    indic::initial_reordering(indic, &glyphs, t, buffer)
+                }
+                (Pause::IndicFinal, Some((indic, glyphs))) => {
+                    indic::final_reordering(indic, &glyphs, buffer)
+                }
+                (_, None) => {}
+            };
+            digest = apply_lookups(t, &plan, &mut buffer, digest, &mut pause);
         }
     }
 
@@ -549,6 +574,7 @@ fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature], run: &Run
     }
     match plan.shaper {
         Shaper::Hangul => hangul::setup_masks(plan, buffer),
+        Shaper::Indic => indic::setup_masks(buffer),
         Shaper::Arabic => {
             let before = &run.text[..run.range.start];
             let after = &run.text[run.range.end..];
