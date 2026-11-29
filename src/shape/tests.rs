@@ -646,6 +646,82 @@ fn marks_attach_to_bases_and_to_marks() {
 }
 
 #[test]
+fn mark_to_ligature_skips_the_later_pieces_of_a_multiple_substitution() {
+    // 'x' becomes 34 35 and 'a' + 34 the ligature 36, so a mark typed
+    // after 'x' follows 36 35. HarfBuzz 15.2.0, run as a black box, has a
+    // mark-to-ligature lookup skip 35 to reach 36, and a mark-to-base one
+    // take 35 as the base, which it does not cover.
+    let mut multiple = Bytes::default();
+    let x = coverage1(&[24]);
+    multiple.u16(1).u16(8).u16(1).u16(8 + x.len() as u16);
+    multiple.bytes(&x).u16(2).u16(34).u16(35);
+    let gsub = layout_table(
+        &[(b"ccmp", &[0]), (b"liga", &[1])],
+        &[],
+        &[
+            lookup(2, vec![multiple.0]),
+            lookup(4, vec![ligatures(1, &[(36, &[34])])]),
+        ],
+    );
+    let classes = gdef(&[(1, 27, 1), (28, 29, 3), (34, 35, 1), (36, 36, 2)]);
+    let mark_cov = coverage1(&[28]);
+    let mut marks = Bytes::default();
+    marks.u16(1).u16(0).u16(6).bytes(&anchor(0, 0));
+    let covered = coverage1(&[36]);
+    // Mark-to-ligature: the second component's anchor at (300, 710).
+    let mut attach = Bytes::default();
+    attach.u16(2).u16(6).u16(12);
+    attach.bytes(&anchor(100, 700)).bytes(&anchor(300, 710));
+    let mut ligature_array = Bytes::default();
+    ligature_array.u16(1).u16(4).bytes(&attach.0);
+    let at = 12 + mark_cov.len() + covered.len();
+    let mut mark_lig = Bytes::default();
+    mark_lig
+        .u16(1)
+        .u16(12)
+        .u16((12 + mark_cov.len()) as u16)
+        .u16(1)
+        .u16(at as u16)
+        .u16((at + marks.len()) as u16);
+    mark_lig
+        .bytes(&mark_cov)
+        .bytes(&covered)
+        .bytes(&marks.0)
+        .bytes(&ligature_array.0);
+    // Mark-to-base on the ligature at (250, 650).
+    let mut base_array = Bytes::default();
+    base_array.u16(1).u16(4).bytes(&anchor(250, 650));
+    let mut mark_base = Bytes::default();
+    mark_base
+        .u16(1)
+        .u16(12)
+        .u16((12 + mark_cov.len()) as u16)
+        .u16(1)
+        .u16(at as u16)
+        .u16((at + marks.len()) as u16);
+    mark_base
+        .bytes(&mark_cov)
+        .bytes(&covered)
+        .bytes(&marks.0)
+        .bytes(&base_array.0);
+    let shaped_with = |kind: u16, subtable: Vec<u8>| {
+        let gpos = layout_table(&[(b"mark", &[0])], &[], &[lookup(kind, vec![subtable])]);
+        let face = face(&[
+            (b"GSUB", gsub.clone()),
+            (b"GPOS", gpos),
+            (b"GDEF", classes.clone()),
+        ]);
+        run(&face, "ax\u{301}", &[])
+    };
+    let shaped = shaped_with(5, mark_lig.0);
+    assert_eq!(glyphs(&shaped), [36, 35, 28]);
+    let back = i32::from(advance(36)) + i32::from(advance(35));
+    assert_eq!(shaped[2].3, [300 - back, 710]);
+    let shaped = shaped_with(4, mark_base.0);
+    assert_eq!(shaped[2].3, [0, 0]);
+}
+
+#[test]
 fn cursive_attachment_joins_exit_to_entry() {
     let cov = coverage1(&[1]);
     let mut cursive = Bytes::default();

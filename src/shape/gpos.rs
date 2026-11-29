@@ -411,13 +411,14 @@ fn mark_array(
     Ok(attach_mark(context, mark_anchor, base_anchor, base))
 }
 
-/// Whether the glyph at `idx` may take marks: not a later piece of a
-/// multiple substitution right after the piece before it, nor right after
-/// a mark of another ligature ID, such as one of the ligature that took
-/// the sequence's first piece, so a mark after the later piece reaches
-/// that ligature; after a mark of its own sequence (its ligature ID) it
-/// may. O(1).
-fn accept(info: &[GlyphInfo], idx: usize) -> bool {
+/// Whether the glyph at `idx` may take marks of a mark-to-base lookup:
+/// not a later piece of a multiple substitution right after the piece
+/// before it, nor right after a mark of another ligature ID, such as one
+/// of the ligature that took the sequence's first piece, so a mark after
+/// the later piece reaches that ligature; after a mark of its own sequence
+/// (its ligature ID), or after a glyph that is not the piece before it,
+/// such as the ligature itself, it may. O(1).
+fn accept_base(info: &[GlyphInfo], idx: usize) -> bool {
     let this = &info[idx];
     if !this.multiplied() || this.lig_comp() == 0 || idx == 0 {
         return true;
@@ -431,9 +432,25 @@ fn accept(info: &[GlyphInfo], idx: usize) -> bool {
         || this.lig_comp() != previous.lig_comp() + 1
 }
 
-/// The base glyph before the current mark, skipping marks, searched once
-/// for the marks that follow one base. O(glyphs searched).
-fn find_base(context: &mut Context, coverage: &[u8]) -> Option<usize> {
+/// Whether the glyph at `idx` may take marks of a mark-to-ligature lookup:
+/// not a later piece of a multiple substitution, whatever precedes it, so
+/// a mark after the pieces reaches the glyph before them, such as the
+/// ligature that took the first piece, as HarfBuzz 15.2.0 does as a black
+/// box. O(1).
+fn accept_ligature(info: &[GlyphInfo], idx: usize) -> bool {
+    !info[idx].multiplied() || info[idx].lig_comp() == 0
+}
+
+/// The base glyph before the current mark, skipping marks and the glyphs
+/// `accept` refuses that `coverage` does not cover. Until the lookup
+/// ends, the base found serves each later mark that no other candidate
+/// precedes, in nested lookups too, whichever attachment type found it,
+/// as HarfBuzz keeps it. O(glyphs searched).
+fn find_base(
+    context: &mut Context,
+    coverage: &[u8],
+    accept: fn(&[GlyphInfo], usize) -> bool,
+) -> Option<usize> {
     let mut matcher = Matcher::new(context, false);
     matcher.lookup_props = u32::from(flag::IGNORE_MARKS);
     let idx = context.buffer.idx;
@@ -474,7 +491,7 @@ fn mark_base(context: &mut Context, data: &[u8]) -> Result<bool> {
         return Ok(false);
     };
     let base_coverage = offset16(data, 4)?.unwrap_or(&[]);
-    let Some(base) = find_base(context, base_coverage) else {
+    let Some(base) = find_base(context, base_coverage, accept_base) else {
         return Ok(false);
     };
     let Some(base_index) = layout::coverage(base_coverage, context.buffer.info[base].glyph) else {
@@ -502,7 +519,7 @@ fn mark_ligature(context: &mut Context, data: &[u8]) -> Result<bool> {
         return Ok(false);
     };
     let ligature_coverage = offset16(data, 4)?.unwrap_or(&[]);
-    let Some(base) = find_base(context, ligature_coverage) else {
+    let Some(base) = find_base(context, ligature_coverage, accept_ligature) else {
         return Ok(false);
     };
     let base_info = context.buffer.info[base];
@@ -681,12 +698,20 @@ mod tests {
         let mark = |lig_props: u8| glyph(gprops::MARK, lig_props);
         // The second piece after the first does not take marks; after a
         // mark of its own sequence it does.
-        assert!(accept(&[piece(0), piece(1)], 0));
-        assert!(!accept(&[piece(0), piece(1)], 1));
-        assert!(accept(&[piece(0), mark(0), piece(1)], 2));
+        assert!(accept_base(&[piece(0), piece(1)], 0));
+        assert!(!accept_base(&[piece(0), piece(1)], 1));
+        assert!(accept_base(&[piece(0), mark(0), piece(1)], 2));
         // A mark of ligature 1, which took the first piece, leaves the
-        // second piece to be skipped.
+        // second piece to be skipped; right after the ligature the piece
+        // takes the marks.
         let ligature = glyph(gprops::LIGATURE | gprops::LIGATED, 1 << 5 | 0x10 | 2);
-        assert!(!accept(&[ligature, mark(1 << 5 | 1), piece(1)], 2));
+        assert!(!accept_base(&[ligature, mark(1 << 5 | 1), piece(1)], 2));
+        assert!(accept_base(&[ligature, piece(1)], 1));
+        // Mark-to-ligature skips every later piece, and only those.
+        assert!(accept_ligature(&[piece(0), piece(1)], 0));
+        assert!(!accept_ligature(&[piece(0), piece(1)], 1));
+        assert!(!accept_ligature(&[piece(0), mark(0), piece(1)], 2));
+        assert!(!accept_ligature(&[ligature, piece(1)], 1));
+        assert!(accept_ligature(&[ligature], 0));
     }
 }

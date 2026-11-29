@@ -258,11 +258,18 @@ face instance and size.
    `GPOS` 1.1 `FeatureVariations` for the instance's coordinates, with `rvrn`
    applied first. Cursive attachment honours the `RIGHT_TO_LEFT` lookup flag,
    and attachment chains resolve after the last lookup, so marks follow the
-   bases they hang on. An anchor's contour point (format 2) is not read,
-   since no outline is hinted, so its coordinates apply. Mark advances are
-   zeroed before or after `GPOS` as each shaper sets it, HarfBuzz's
-   zero-width-marks modes. A font without `GDEF` gets glyph classes from
-   Unicode general categories.
+   bases they hang on. A mark's base search skips the later pieces of a
+   multiple substitution that its lookup does not cover, as HarfBuzz's
+   does: mark-to-base only a piece right after the piece before it or after
+   a mark of another ligature ID, mark-to-ligature every later piece, so a
+   mark after the pieces reaches the ligature that took the first; until
+   the lookup ends, the base found serves each later mark that no other
+   candidate precedes, in nested lookups too, whichever attachment type
+   found it. An anchor's contour
+   point (format 2) is not read, since no outline is hinted, so its
+   coordinates apply. Mark advances are zeroed before or after `GPOS` as
+   each shaper sets it, HarfBuzz's zero-width-marks modes. A font without
+   `GDEF` gets glyph classes from Unicode general categories.
 5. **Fall back:** the `kern` table when the run's `GPOS` language system
    has no `kern` feature or the shaper applies no `GPOS`, for the default,
    Arabic, Hebrew, and Hangul shapers only, as HarfBuzz has it, not the
