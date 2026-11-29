@@ -301,35 +301,40 @@ struct Masks {
     cfar: u32,
 }
 
-/// Reorders the syllable `start..end`, as Microsoft's specification and
-/// HarfBuzz do: every glyph after the first takes `blwf`, `abvf`, and
-/// `pstf`; a COENG + RO among the first COENGs (the first three, or up
-/// to the one after a moved COENG + RO, as HarfBuzz counts them) takes
-/// `pref` and moves to the syllable's start, and the glyphs after it take
-/// `cfar`; a pre-base vowel moves to the start. Each move merges the
-/// clusters it crosses. O(syllable²).
+/// Reorders the syllable `start..end` as Microsoft's specification has
+/// the shaping engine do, from its second glyph on: every glyph after
+/// the first takes `blwf`, `abvf`, and `pstf`; a COENG + RO among the
+/// first two subscripts takes `pref`, moves to the syllable's start,
+/// gives the glyphs after it `cfar`, and ends the subscripts looked at;
+/// a pre-base vowel moves to the start. A later move goes before an
+/// earlier one, and each merges the clusters it crosses. O(syllable²).
 fn reorder_syllable(buffer: &mut Buffer, start: usize, end: usize, masks: &Masks) {
     for info in &mut buffer.info[start + 1..end] {
         info.mask |= masks.post_base;
     }
-    let mut coengs = 0;
+    let mut subscripts = 0;
     for i in start + 1..end {
-        let category = buffer.info[i].shaper;
-        if category == cat::COENG && coengs <= 2 && i + 1 < end {
-            coengs += 1;
-            if buffer.info[i + 1].shaper == cat::RA {
-                buffer.info[i].mask |= masks.pref;
-                buffer.info[i + 1].mask |= masks.pref;
-                buffer.merge_clusters(start, i + 2);
-                buffer.info[start..i + 2].rotate_right(2);
+        match buffer.info[i].shaper {
+            cat::V_PRE => {
+                buffer.merge_clusters(start, i + 1);
+                buffer.info[start..=i].rotate_right(1);
+            }
+            cat::COENG if subscripts < 2 && i + 1 < end => {
+                subscripts += 1;
+                if buffer.info[i + 1].shaper != cat::RA {
+                    continue;
+                }
+                for info in &mut buffer.info[i..i + 2] {
+                    info.mask |= masks.pref;
+                }
                 for info in &mut buffer.info[i + 2..end] {
                     info.mask |= masks.cfar;
                 }
-                coengs = 2;
+                buffer.merge_clusters(start, i + 2);
+                buffer.info[start..i + 2].rotate_right(2);
+                subscripts = 2;
             }
-        } else if category == cat::V_PRE {
-            buffer.merge_clusters(start, i + 1);
-            buffer.info[start..=i].rotate_right(1);
+            _ => {}
         }
     }
 }
@@ -468,6 +473,50 @@ mod tests {
         assert!(buffer.info.iter().all(|i| i.cluster == 0));
         let masks: Vec<u32> = buffer.info.iter().map(|i| i.mask & 0x700).collect();
         assert_eq!(masks, [0x300, 0x300, 0x200, 0]);
+    }
+
+    /// The code points of `codepoints` reordered as one syllable, with
+    /// the `pref` (0x100) and `cfar` (0x400) bits of each glyph's mask.
+    fn reordered(codepoints: &[u32]) -> Vec<(u32, u32)> {
+        let mut buffer = buffer(codepoints);
+        let masks = Masks {
+            pref: 0x100,
+            post_base: 0x200,
+            cfar: 0x400,
+        };
+        reorder_syllable(&mut buffer, 0, codepoints.len(), &masks);
+        buffer
+            .info
+            .iter()
+            .map(|i| (i.codepoint, i.mask & 0x500))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_first_two_subscripts_move_as_coeng_ro() {
+        // The first COENG + RO moves and gives the glyphs after it `cfar`;
+        // the second stays.
+        assert_eq!(
+            reordered(&[0x1780, 0x17D2, 0x179A, 0x17D2, 0x179A]),
+            [
+                (0x17D2, 0x100),
+                (0x179A, 0x100),
+                (0x1780, 0),
+                (0x17D2, 0x400),
+                (0x179A, 0x400),
+            ]
+        );
+        // A third subscript's COENG + RO stays.
+        let word = [0x1780, 0x17D2, 0x1781, 0x17D2, 0x1782, 0x17D2, 0x179A];
+        assert_eq!(reordered(&word), word.map(|u| (u, 0)));
+        // As a second subscript, it moves.
+        assert_eq!(
+            reordered(&[0x1780, 0x17D2, 0x1781, 0x17D2, 0x179A])
+                .iter()
+                .map(|g| g.0)
+                .collect::<Vec<_>>(),
+            [0x17D2, 0x179A, 0x1780, 0x17D2, 0x1781]
+        );
     }
 
     #[test]
