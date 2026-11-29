@@ -223,7 +223,8 @@ impl ParagraphLayout {
     /// Where the clusters before and after the offset lie apart, the
     /// primary caret stands at the one whose direction is the paragraph's
     /// (the line's start or end counting as the paragraph's direction),
-    /// the secondary at the other. O(log lines + clusters in the line).
+    /// the secondary at the other. O(log lines + clusters in the line),
+    /// plus [`stops`] of the cluster the offset lies inside.
     pub fn caret(&self, cursor: Cursor) -> Caret {
         let lines = self.lines();
         let offset = cursor.offset.min(self.text.len());

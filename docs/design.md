@@ -428,10 +428,12 @@ accents from `dtls`, both through the ordinary shaping path.
    block-script or wide characters), and record line metrics. A line
    holds ranges of the layout's segments and glyph runs, each a range of
    a shaping placed by its left edge, so breaking allocates nothing per
-   line; a cluster's or glyph's position comes from the
-   shaping's sums of advances and the opportunities before it when read,
-   so placing a line costs per segment and run, O(pieces + segments ×
-   levels + runs × log clusters).
+   line but where it reshapes a piece, a line has no opportunity that
+   fits, or it ends with the ellipsis; a cluster's or glyph's position
+   comes from the shaping's sums of advances and the opportunities
+   before it when read, so placing a line costs per segment and run,
+   O(pieces + segments × levels + runs × (log spans + log clusters)),
+   and per cluster too where the paragraph's levels are not uniform.
 5. **Hit-test** a point to a cursor by binary search over lines, then a
    walk over the line's clusters; a cursor to a caret rectangle, with
    split carets at bidi boundaries. Inside a ligature that spans several
