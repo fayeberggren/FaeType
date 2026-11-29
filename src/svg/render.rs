@@ -192,16 +192,16 @@ pub(super) fn compile(
 
 /// The counts of elements and path segments drawing `start` takes once
 /// `use` references expand, checked against the document's limits; a
-/// `use` on a cycle counts nothing. O(n + r) for n elements and r
-/// references, each element counted once.
+/// `use` on a cycle counts nothing. O(n + r) expected for the n elements
+/// and r references reachable from `start`, each counted once.
 pub(super) fn check_instances(document: &SvgDocument, start: usize) -> Result<(), Error> {
     const NEW: u8 = 0;
     const BUSY: u8 = 1;
     const DONE: u8 = 2;
     let tree = &document.tree;
-    let count = tree.nodes.len();
-    let mut cost = vec![(0u64, 0u64); count];
-    let mut mark = vec![NEW; count];
+    // Marks and costs of the elements reached, absent ones new.
+    let mut cost: HashMap<usize, (u64, u64)> = HashMap::new();
+    let mut mark: HashMap<usize, u8> = HashMap::new();
     let dependencies = |node: usize| -> Vec<usize> {
         let n = &tree.nodes[node];
         match n.kind {
@@ -215,41 +215,35 @@ pub(super) fn check_instances(document: &SvgDocument, start: usize) -> Result<()
             _ => Vec::new(),
         }
     };
-    let own_segments = |n: &Node| -> u64 {
-        match n.kind {
-            Kind::Path | Kind::Polyline | Kind::Polygon => n.path.len() as u64,
-            Kind::Rect => 10,
-            Kind::Circle | Kind::Ellipse => 6,
-            Kind::Line => 2,
-            _ => 0,
-        }
-    };
+    let own_segments = |n: &Node| u64::from(n.segments);
     let mut stack = vec![(start, false)];
     while let Some((node, expanded)) = stack.pop() {
+        let state = |mark: &HashMap<usize, u8>, n: usize| mark.get(&n).copied().unwrap_or(NEW);
         if !expanded {
-            if mark[node] != NEW {
+            if state(&mark, node) != NEW {
                 continue;
             }
-            mark[node] = BUSY;
+            mark.insert(node, BUSY);
             stack.push((node, true));
             for d in dependencies(node) {
-                if mark[d] == NEW {
+                if state(&mark, d) == NEW {
                     stack.push((d, false));
                 }
             }
         } else {
             let mut total = (1u64, own_segments(&tree.nodes[node]));
             for d in dependencies(node) {
-                if mark[d] == DONE {
-                    total.0 = total.0.saturating_add(cost[d].0);
-                    total.1 = total.1.saturating_add(cost[d].1);
+                if state(&mark, d) == DONE {
+                    let (e, s) = cost[&d];
+                    total.0 = total.0.saturating_add(e);
+                    total.1 = total.1.saturating_add(s);
                 }
             }
-            cost[node] = total;
-            mark[node] = DONE;
+            cost.insert(node, total);
+            mark.insert(node, DONE);
         }
     }
-    let (elements, segments) = cost[start];
+    let (elements, segments) = cost[&start];
     if elements > document.limits.instances {
         return Err(Error::Limit("elements drawn"));
     }
@@ -745,7 +739,7 @@ impl<'a> Compiler<'a> {
         let get = |attr: Attr, axis: Axis| length(n, attr).map(|l| l.resolve(axis, viewport));
         let at = |attr: Attr, axis: Axis| get(attr, axis).unwrap_or(0.0);
         match n.kind {
-            Kind::Path | Kind::Polyline | Kind::Polygon => n.path.clone(),
+            Kind::Path | Kind::Polyline | Kind::Polygon => n.geometry(),
             Kind::Rect => {
                 let (x, y) = (at(Attr::X, Axis::X), at(Attr::Y, Axis::Y));
                 let (w, h) = (at(Attr::Width, Axis::X), at(Attr::Height, Axis::Y));
@@ -907,11 +901,11 @@ impl<'a> Compiler<'a> {
         if !style.visible {
             return Ok(None);
         }
+        self.count_segments(self.tree.nodes[node].segments as usize)?;
         let commands = self.geometry(node, state.viewport);
         if commands.is_empty() {
             return Ok(None);
         }
-        self.count_segments(commands.len())?;
         let bbox = path::bounds(&commands, |p| p);
         let mut extent = None;
         if let Some(paint) =
@@ -963,6 +957,8 @@ impl<'a> Compiler<'a> {
         let tree = self.tree;
         let n = &tree.nodes[node];
         let b = match n.kind {
+            // A path past the segment limit cannot draw; it is not parsed.
+            kind if kind.is_shape() && u64::from(n.segments) > self.limits.segments => None,
             kind if kind.is_shape() => path::bounds(&self.geometry(node, viewport), |p| p),
             Kind::Image => self
                 .image_rect(node, viewport)
@@ -1389,11 +1385,11 @@ impl<'a> Compiler<'a> {
                 }
                 _ => continue,
             };
+            self.count_segments(tree.nodes[shape_node].segments as usize)?;
             let commands = self.geometry(shape_node, state.viewport);
             if commands.is_empty() {
                 continue;
             }
-            self.count_segments(commands.len())?;
             let child_m = multiply(&m, &local);
             let Some((shape, bounds)) =
                 self.fill_shape(&commands, &child_m, shape_style.clip_rule)?

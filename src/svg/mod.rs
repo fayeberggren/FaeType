@@ -20,12 +20,16 @@
 //! Limits ([`Limits`]): the input at most 16 MiB; at most 100,000
 //! elements in the document and nested at most 256 deep; at most 100,000
 //! elements and 262,144 path segments drawn once `use` references expand,
-//! counting each element and segment each time a reference draws it
-//! again; references nested at most 32 deep, a cycle drawing nothing;
-//! filter regions at most 4 × the picture's area; and at most 64 MiB of
-//! compiled ops, outlines, and gradient stops. A document over a limit at
-//! parse is rejected, and a picture over one at render is abandoned with
-//! an [`Error`], drawing nothing, as are the paint pipeline's own limits.
+//! counting each element and segment, gradient stops and filter
+//! primitives among them, each time a reference draws it again;
+//! references nested at most 32 deep, a reference closing a cycle drawing
+//! nothing; filter regions at most 4 × the picture's area; and at most
+//! 64 MiB of compiled ops, outlines, and gradient stops. Path data is kept
+//! as text and parsed where it draws. A document over a limit at parse is
+//! rejected, and a picture over one at render is abandoned with an
+//! [`Error`], drawing nothing, as are the paint pipeline's own limits; an
+//! SVG-in-OpenType document is checked against the drawn elements and
+//! segments when one of its glyphs draws, since its root is not drawn.
 
 mod filter;
 mod image;

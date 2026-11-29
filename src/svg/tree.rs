@@ -10,7 +10,8 @@
 //! with their subtrees. Event attributes (`on…`), unknown attributes,
 //! attributes of other namespaces, and `mix-blend-mode` and `isolation`
 //! attributes, which SVG 2 gives no presentation attributes, are dropped;
-//! `href` wins over `xlink:href`. Path data and points are parsed here, once.
+//! `href` wins over `xlink:href`. Path data and points are kept as text,
+//! their segments counted here.
 
 use std::collections::HashMap;
 
@@ -261,11 +262,27 @@ pub(super) struct Node {
     pub children: Vec<usize>,
     pub attributes: Vec<(Attr, String)>,
     pub style: Declarations,
-    /// A `path`'s data, or a `polyline`'s or `polygon`'s points, parsed.
-    pub path: Vec<Command>,
+    /// A `path`'s data, or a `polyline`'s or `polygon`'s points, kept as
+    /// text and parsed where they draw, so the tree's size follows its
+    /// input's.
+    pub data: String,
+    /// The path segments its outline makes, at most for a basic shape.
+    pub segments: u32,
 }
 
 impl Node {
+    /// A `path`'s, `polyline`'s, or `polygon`'s outline in its user space.
+    /// O(l) for l bytes of data.
+    pub fn geometry(&self) -> Vec<Command> {
+        match self.kind {
+            Kind::Path => path::parse(&self.data),
+            Kind::Polyline | Kind::Polygon => {
+                path::polyline(&path::points(&self.data), self.kind == Kind::Polygon)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The value of attribute `attr`. O(a) for a attributes.
     pub fn attribute(&self, attr: Attr) -> Option<&str> {
         self.attributes
@@ -349,7 +366,8 @@ impl Tree {
             children: Vec::new(),
             attributes: Vec::new(),
             style: Declarations::default(),
-            path: Vec::new(),
+            data: String::new(),
+            segments: 0,
         };
         let mut style = None;
         let mut xlink_href = None;
@@ -387,22 +405,34 @@ impl Tree {
         if let Some(style) = style {
             node.style.declare_style(style, opentype);
         }
+        let data = match kind {
+            Kind::Path => Some("d"),
+            Kind::Polyline | Kind::Polygon => Some("points"),
+            _ => None,
+        };
+        if let Some(data) = data
+            && let Some(attribute) = element.attributes.iter().find(|a| a.name == data)
+        {
+            node.data = attribute.value.clone();
+            node.segments = match kind {
+                Kind::Path => path::count(&node.data),
+                // A move, a line per further point, and a close.
+                _ => {
+                    let pairs = path::points(&node.data).len() / 2;
+                    if pairs < 2 {
+                        0
+                    } else {
+                        pairs + usize::from(kind == Kind::Polygon)
+                    }
+                }
+            }
+            .min(u32::MAX as usize) as u32;
+        }
+        // The most segments a basic shape's outline takes.
         match kind {
-            Kind::Path => {
-                node.path = element
-                    .attributes
-                    .iter()
-                    .find(|a| a.name == "d")
-                    .map_or_else(Vec::new, |a| path::parse(&a.value));
-            }
-            Kind::Polyline | Kind::Polygon => {
-                let points = element
-                    .attributes
-                    .iter()
-                    .find(|a| a.name == "points")
-                    .map_or_else(Vec::new, |a| path::points(&a.value));
-                node.path = path::polyline(&points, kind == Kind::Polygon);
-            }
+            Kind::Rect => node.segments = 10,
+            Kind::Circle | Kind::Ellipse => node.segments = 6,
+            Kind::Line => node.segments = 2,
             _ => {}
         }
         if let Some(id) = node.attribute(Attr::Id) {

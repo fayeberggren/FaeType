@@ -23,6 +23,9 @@ const KAPPA: f64 = 0.552_284_749_830_793_4;
 /// Commands in `f64` before they are written as `f32`.
 struct Writer {
     out: Vec<Command>,
+    /// The commands written, kept in `out` unless only counting.
+    count: usize,
+    counting: bool,
     /// Whether the last command closed a subpath.
     closed: bool,
 }
@@ -35,12 +38,21 @@ impl Writer {
     fn new() -> Writer {
         Writer {
             out: Vec::new(),
+            count: 0,
+            counting: false,
             closed: false,
         }
     }
 
+    fn push(&mut self, command: Command) {
+        self.count += 1;
+        if !self.counting {
+            self.out.push(command);
+        }
+    }
+
     fn move_to(&mut self, p: [f64; 2]) {
-        self.out.push(Command::Move(point(p)));
+        self.push(Command::Move(point(p)));
         self.closed = false;
     }
 
@@ -52,11 +64,11 @@ impl Writer {
     }
 
     fn line(&mut self, p: [f64; 2]) {
-        self.out.push(Command::Line(point(p)));
+        self.push(Command::Line(point(p)));
     }
 
     fn quad(&mut self, c: [f64; 2], p: [f64; 2]) {
-        self.out.push(Command::Quad(point(c), point(p)));
+        self.push(Command::Quad(point(c), point(p)));
     }
 
     fn cubic(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) {
@@ -65,7 +77,7 @@ impl Writer {
     }
 
     fn close(&mut self) {
-        self.out.push(Command::Close);
+        self.push(Command::Close);
         self.closed = true;
     }
 
@@ -176,8 +188,21 @@ fn flag(cursor: &mut Cursor) -> Option<bool> {
 /// The commands of path data `d`, up to its first error. O(l) for l
 /// bytes.
 pub(super) fn parse(d: &str) -> Vec<Command> {
+    read(d, false).out
+}
+
+/// The number of commands [`parse`] makes of `d`, without keeping them.
+/// O(l).
+pub(super) fn count(d: &str) -> usize {
+    read(d, true).count
+}
+
+/// Reads path data `d` into a writer that keeps its commands unless
+/// `counting`. O(l).
+fn read(d: &str, counting: bool) -> Writer {
     let mut cursor = Cursor::new(d);
     let mut writer = Writer::new();
+    writer.counting = counting;
     let mut current = [0.0, 0.0];
     let mut start = [0.0, 0.0];
     // The last control point of the previous segment if it was a cubic or
@@ -201,7 +226,7 @@ pub(super) fn parse(d: &str) -> Vec<Command> {
         let Some(c) = command else {
             break;
         };
-        if writer.out.is_empty() && !matches!(c, b'M' | b'm') {
+        if writer.count == 0 && !matches!(c, b'M' | b'm') {
             break;
         }
         let relative = c.is_ascii_lowercase();
@@ -359,7 +384,7 @@ pub(super) fn parse(d: &str) -> Vec<Command> {
             cursor.skip_space();
         }
     }
-    writer.out
+    writer
 }
 
 /// A rectangle with corner radii `rx` and `ry`, already clamped to half
