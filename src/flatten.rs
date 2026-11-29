@@ -70,28 +70,31 @@ impl Polygons {
     }
 }
 
-/// Appends `commands`, in device pixels, to `out` as polygons. O(c + p)
-/// for c commands and p points made.
+/// Appends `commands`, in device pixels, to `out` as polygons. O(c + n)
+/// for c commands and n points sampled, kept or dropped as repeats.
 pub fn flatten(commands: &[Command], out: &mut Polygons) {
     flatten_within(commands, out, usize::MAX);
 }
 
-/// [`flatten`], stopping once `out` would hold more than `limit` points,
-/// for paths whose size untrusted data sets; false when it stopped, `out`
-/// then holding a partial flattening. O(c + min(p, limit)) for c
-/// commands and p points it would make.
-pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) -> bool {
+/// [`flatten`], stopping once it would sample more than `limit` points,
+/// whether it keeps them or drops them as repeats (as where a curve far
+/// past the coordinate limit clamps to one point), for paths whose size
+/// untrusted data sets: the points sampled, `None` when it stopped, `out`
+/// then holding a partial flattening. O(c + min(n, limit)) for c commands
+/// and n points it would sample.
+pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) -> Option<usize> {
     let mut flattener = Flattener {
         out,
         start: [0.0, 0.0],
         current: [0.0, 0.0],
         contour: None,
+        sampled: 0,
         limit,
         over: false,
     };
     for &command in commands {
         if flattener.over {
-            return false;
+            return None;
         }
         match command {
             Command::Move(p) => {
@@ -114,7 +117,7 @@ pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) ->
         }
     }
     flattener.end();
-    !flattener.over
+    (!flattener.over).then_some(flattener.sampled)
 }
 
 struct Flattener<'a> {
@@ -123,7 +126,9 @@ struct Flattener<'a> {
     current: Point,
     /// The start of the open contour in the points.
     contour: Option<usize>,
-    /// The most points `out` may hold, and whether a point passed it.
+    /// The points sampled, the most it may sample, and whether a sample
+    /// passed that.
+    sampled: usize,
     limit: usize,
     over: bool,
 }
@@ -165,14 +170,15 @@ impl Flattener<'_> {
     /// Adds `p`, in pixels, rounded to raster units, unless it repeats
     /// the last point of the contour.
     fn push(&mut self, [x, y]: [f64; 2]) {
+        if self.sampled >= self.limit {
+            self.over = true;
+            return;
+        }
+        self.sampled += 1;
         let unit = |value: f64| (value.clamp(-LIMIT, LIMIT) * f64::from(UNIT)).round() as i32;
         let point = [unit(x), unit(y)];
         let start = self.contour.unwrap_or(0);
         if self.out.points.len() > start && self.out.points.last() == Some(&point) {
-            return;
-        }
-        if self.out.points.len() >= self.limit {
-            self.over = true;
             return;
         }
         self.out.points.push(point);
@@ -374,15 +380,31 @@ mod tests {
             Command::Close,
         ];
         let mut all = Polygons::default();
-        assert!(flatten_within(&commands, &mut all, usize::MAX));
+        assert_eq!(
+            flatten_within(&commands, &mut all, usize::MAX),
+            Some(all.points.len())
+        );
         assert!(all.points.len() > 100);
         let mut some = Polygons::default();
-        assert!(!flatten_within(&commands, &mut some, 100));
+        assert_eq!(flatten_within(&commands, &mut some, 100), None);
         assert_eq!(some.points.len(), 100);
         assert_eq!(some.points[..], all.points[..100]);
         let mut exact = Polygons::default();
-        assert!(flatten_within(&commands, &mut exact, all.points.len()));
+        let n = all.points.len();
+        assert_eq!(flatten_within(&commands, &mut exact, n), Some(n));
         assert_eq!(exact, all);
+        // A curve far past the coordinate limit clamps to one point, but
+        // its samples count.
+        let far = [
+            Command::Move([1e7, 1e7]),
+            Command::Quad([2e7, 9e7], [3e7, 1e7]),
+            Command::Close,
+        ];
+        let mut one = Polygons::default();
+        let sampled = flatten_within(&far, &mut one, usize::MAX).unwrap();
+        assert_eq!(one.points.len(), 1);
+        assert!(sampled > 1000, "{sampled}");
+        assert_eq!(flatten_within(&far, &mut Polygons::default(), 1000), None);
     }
 
     #[test]

@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use super::*;
 use crate::face::{Face, FaceInstance, Scratch};
-use crate::outline::glyf::tests::{simple_glyph, tables};
+use crate::outline::Command;
+use crate::outline::glyf::tests::{composite, simple_glyph, tables};
 use crate::tables::sbix::tests::sbix;
 use crate::tables::tests::{Bytes, sfnt};
 
@@ -15,6 +16,8 @@ use crate::tables::tests::{Bytes, sfnt};
 pub(crate) enum P {
     Layers(u32, u8),
     Solid(u16, i16),
+    /// A PaintVarSolid of variation index base 0.
+    VarSolid(u16, i16),
     Glyph(u16, Box<P>),
     ColrGlyph(u16),
     Translate(i16, i16, Box<P>),
@@ -39,6 +42,9 @@ fn write(p: &P, out: &mut Bytes) -> usize {
         }
         P::Solid(palette, alpha) => {
             out.u8(2).u16(*palette).i16(*alpha);
+        }
+        P::VarSolid(palette, alpha) => {
+            out.u8(3).u16(*palette).i16(*alpha).u32(0);
         }
         P::Glyph(glyph, child) => {
             out.u8(10).u24(0).u16(*glyph);
@@ -195,7 +201,14 @@ pub(crate) fn face(extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
         square(250, 750),
         simple_glyph(&[zigzag], false),
     ];
-    let (glyf, loca, hmtx) = tables(&glyphs);
+    face_of(&glyphs, extra)
+}
+
+/// A face of upem 1000 holding `glyphs`, each advancing 500 units, with
+/// `extra` tables.
+fn face_of(glyphs: &[Vec<u8>], extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
+    let count = glyphs.len() as u16;
+    let (glyf, loca, hmtx) = tables(glyphs);
     let mut head = Bytes::default();
     head.u32(0x0001_0000)
         .u32(0)
@@ -219,9 +232,9 @@ pub(crate) fn face(extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
         .i16(-200)
         .i16(90)
         .bytes(&[0; 24])
-        .u16(4);
+        .u16(count);
     let mut maxp = Bytes::default();
-    maxp.u32(0x0000_5000).u16(4);
+    maxp.u32(0x0000_5000).u16(count);
     let mut list = vec![
         (b"glyf", glyf),
         (b"head", head.0),
@@ -523,4 +536,137 @@ fn colr_is_preferred_to_colour_bitmaps() {
         other => panic!("expected the bitmap, got {other:?}"),
     }
     assert_eq!(draw(&instance, 3), Ok(Rendered::Absent));
+}
+
+/// Glyphs whose outlines are heavy to load or to transform but draw
+/// little: 1 empty; 2 to 14 a binary tree of composites over it; 15 a
+/// composite of the tree twice, too large to load; then 255 roots, each a
+/// composite of the tree's top, loading 2¹⁴ glyphs; 255 failing roots,
+/// each a composite of glyph 15; and a glyph of 1000 points at one place.
+fn heavy_glyphs() -> Vec<Vec<u8>> {
+    let xy = 0x0002;
+    let pair = |below: u16| composite(&[(below, xy, [0, 0], vec![]), (below, xy, [0, 0], vec![])]);
+    let mut glyphs = vec![vec![], vec![]];
+    for level in 2..=15u16 {
+        glyphs.push(pair(level - 1));
+    }
+    for top in [14, 15] {
+        for _ in 0..255 {
+            glyphs.push(composite(&[(top, xy, [0, 0], vec![])]));
+        }
+    }
+    glyphs.push(simple_glyph(&[vec![(0, 0, true); 1000]], false));
+    glyphs
+}
+
+const ROOTS: u16 = 16;
+const FAILING: u16 = ROOTS + 255;
+const DENSE: u16 = FAILING + 255;
+
+#[test]
+fn outline_work_past_its_limit_abandons_the_glyph() {
+    use crate::color::colr::MAX_DECODE_WORK;
+    let glyphs = heavy_glyphs();
+    // What each kind of glyph costs, from its decoder's work.
+    let plain = face_of(&glyphs, &[]);
+    let mut scratch = Scratch::default();
+    let mut commands = Vec::new();
+    let mut load = |glyph: u16, commands: &mut Vec<Command>| {
+        commands.clear();
+        let loaded = plain.outline(glyph, crate::outline::IDENTITY, &mut scratch, commands);
+        (loaded.is_ok(), scratch.work())
+    };
+    let (root_ok, root) = load(ROOTS, &mut commands);
+    assert!(root_ok && commands.is_empty());
+    // 2¹⁴ glyphs visited and 2¹⁴ − 1 component records read.
+    assert_eq!(root, (1 << 15) - 1);
+    let (failing_ok, failing) = load(FAILING, &mut commands);
+    assert!(!failing_ok && failing > 1 << 14, "{failing}");
+    let (_, dense) = load(DENSE, &mut commands);
+    let mut points = crate::flatten::Polygons::default();
+    let sampled = crate::flatten::flatten_within(&commands, &mut points, usize::MAX).unwrap();
+    assert_eq!(points.points.len(), 1);
+    let visit = (commands.len() + sampled) as u64;
+    // The most of each that fit the limit.
+    let roots = (MAX_DECODE_WORK / root) as u32;
+    let failures = (MAX_DECODE_WORK / failing) as u32;
+    let groups = ((MAX_DECODE_WORK - dense) / (255 * visit)) as u8;
+    assert!(roots < 255 && failures < 255 && groups < 254);
+    // Layers 0 to 509: the roots and failing roots; 510 to 764: the dense
+    // glyph; 765 to 1019: glyphs past maxp's count; 1020 to 1274: one
+    // root; 1275 to 1528: groups of the 255 dense layers.
+    let mut layers: Vec<(P, usize)> = (0..510).map(|i| (glyph_fill(ROOTS + i, 0), 1)).collect();
+    layers.push((glyph_fill(DENSE, 0), 255));
+    layers.extend((0..255).map(|i| (glyph_fill(60_000 + i, 0), 1)));
+    layers.push((glyph_fill(ROOTS, 0), 255));
+    layers.push((P::Layers(510, 255), 254));
+    let bases = [
+        (1, P::Layers(0, roots as u8)),
+        (2, P::Layers(0, roots as u8 + 1)),
+        (3, P::Layers(255, failures as u8)),
+        (4, P::Layers(255, failures as u8 + 1)),
+        (5, P::Layers(1275, groups)),
+        (6, P::Layers(1275, groups + 1)),
+        // Glyphs past maxp's count cost nothing, and one glyph loads once.
+        (7, P::Layers(765, 255)),
+        (8, P::Layers(1020, 255)),
+    ];
+    let table = colr(&bases, &layers, &[], &[], &[]);
+    let instance = face_of(&glyphs, &[(b"COLR", table), (b"CPAL", cpal())]);
+    for glyph in [1, 3, 5, 7, 8] {
+        assert!(draw(&instance, glyph).is_ok(), "glyph {glyph}");
+    }
+    for glyph in [2, 4, 6] {
+        assert_eq!(
+            draw(&instance, glyph),
+            Err(Error::Graph("decoding work")),
+            "glyph {glyph}"
+        );
+    }
+}
+
+#[test]
+fn variation_deltas_count_as_decoding_work() {
+    use crate::color::colr::MAX_DECODE_WORK;
+    use crate::tables::Tag;
+    // One axis, 0 to 1; one region peaking at 1; one delta set summing
+    // that region 10,000 times.
+    let regions = 10_000u16;
+    let mut store = Bytes::default();
+    store.u16(1).u32(12).u16(1).u32(22);
+    store.u16(1).u16(1).i16(0).i16(0x4000).i16(0x4000);
+    store.u16(1).u16(0).u16(regions);
+    for _ in 0..regions {
+        store.u16(0);
+    }
+    for _ in 0..regions {
+        store.u8(0);
+    }
+    let mut fvar = Bytes::default();
+    fvar.u32(0x0001_0000)
+        .u16(16)
+        .u16(2)
+        .u16(1)
+        .u16(20)
+        .u16(0)
+        .u16(8);
+    fvar.tag(b"wght").i32(0).i32(0).i32(0x10000).u16(0).u16(256);
+    // Each visit to the varied solid reads one delta of 10,000 regions.
+    let visits = MAX_DECODE_WORK / u64::from(regions);
+    assert!((255..510).contains(&visits));
+    let layers = [
+        (P::Glyph(1, Box::new(P::VarSolid(0, 0x4000))), 255),
+        (P::Layers(0, 255), 2),
+    ];
+    let bases = [(1, P::Layers(0, 255)), (2, P::Layers(255, 2))];
+    let mut table = colr(&bases, &layers, &[], &[], &[]);
+    let store_at = table.len() as u32;
+    table.extend(store.0);
+    table[30..34].copy_from_slice(&store_at.to_be_bytes());
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal()), (b"fvar", fvar.0)]);
+    let varied = FaceInstance::new(instance.face().clone(), &[(Tag::new(b"wght"), 1.0)]);
+    assert!(draw(&varied, 1).is_ok());
+    assert_eq!(draw(&varied, 2), Err(Error::Graph("decoding work")));
+    // At the default nothing varies, and deltas cost nothing.
+    assert!(matches!(draw(&instance, 2), Ok(Rendered::Picture(_))));
 }

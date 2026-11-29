@@ -319,6 +319,20 @@ impl<'a> Store<'a> {
         Ok(sum)
     }
 
+    /// The most regions any of its delta sets sums, the cost of one
+    /// [`Store::delta`]; a data whose header lies past the store, which
+    /// no delta reads, is skipped. O(d) for d item variation data.
+    pub fn max_regions(&self) -> usize {
+        (0..self.datas)
+            .filter_map(|outer| {
+                let at = u32_at(self.data, 8 + 4 * outer).ok()? as usize;
+                u16_at(self.data, at + 4).ok()
+            })
+            .map(usize::from)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The regions of delta set data `outer`, for CFF2's `blend`, and
     /// their count. O(1).
     pub fn data_regions(&self, outer: u16) -> Result<&'a [u8]> {

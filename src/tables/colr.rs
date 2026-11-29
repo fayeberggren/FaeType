@@ -261,7 +261,7 @@ impl<'a> Colr<'a> {
 
     /// The delta of variable field `k` of a table whose `varIndexBase` is
     /// `base`, under the store's region `scalars`. O(r) for the delta
-    /// set's r regions.
+    /// set's r regions, at most [`Store::max_regions`].
     pub fn delta(&self, scalars: &[f32], base: u32, k: u32) -> f32 {
         let Some(store) = &self.store else {
             return 0.0;
@@ -279,8 +279,31 @@ impl<'a> Colr<'a> {
         store.delta(index, scalars)
     }
 
+    /// The variable fields the paint table at `offset` reads deltas for:
+    /// a variable format's own, two per stop of a variable colour line,
+    /// and none for a non-variable format; each costs at most
+    /// [`Store::max_regions`] when it varies. O(1).
+    pub fn variable_fields(&self, offset: usize) -> Result<usize> {
+        let format = Reader::at(self.data, offset)?.u8()?;
+        let stops = || -> Result<usize> {
+            let line = offset + Reader::at(self.data, offset + 1)?.u24()? as usize;
+            Ok(2 * usize::from(Reader::at(self.data, line + 1)?.u16()?))
+        };
+        Ok(match format {
+            3 | 21 | 25 => 1,
+            15 | 17 | 29 => 2,
+            23 | 27 => 3,
+            19 | 31 => 4,
+            13 => 6,
+            5 | 7 => 6 + stops()?,
+            9 => 4 + stops()?,
+            _ => 0,
+        })
+    }
+
     /// The paint table at `offset`, under the store's region `scalars`.
-    /// O(s) for the s stops of its colour line, else O(1).
+    /// O(s × (k + 1)) for the s stops of its colour line and k regions per
+    /// delta, 0 when nothing varies; O(k + 1) without a colour line.
     pub fn paint(&self, offset: usize, scalars: &[f32]) -> Result<Paint> {
         let mut r = Reader::at(self.data, offset)?;
         let format = r.u8()?;
@@ -703,6 +726,10 @@ mod tests {
         let (data, at) = table(&paints, &[], false);
         let colr = Colr::new(&data).unwrap();
         let paint = |i: usize| colr.paint(at[i], &[]).unwrap();
+        // No format here varies.
+        for &offset in &at {
+            assert_eq!(colr.variable_fields(offset), Ok(0));
+        }
         let stop = |offset, palette_index| ColorStop {
             offset,
             color: ColorIndex {
@@ -896,6 +923,14 @@ mod tests {
         let (data, at) = table(&paints, &clips, true);
         let colr = Colr::new(&data).unwrap();
         let paint = |i: usize| colr.paint(at[i], &s).unwrap();
+        // Each format's own fields, and two per stop of the two-stop
+        // variable colour lines.
+        let fields: Vec<usize> = at
+            .iter()
+            .map(|&a| colr.variable_fields(a).unwrap())
+            .collect();
+        assert_eq!(fields, [1, 6 + 4, 6 + 4, 4 + 4, 6, 2, 4, 3, 3, 4, 2, 4]);
+        assert_eq!(colr.store().map(|store| store.max_regions()), Some(1));
         let d = delta;
         assert_eq!(
             paint(0),
