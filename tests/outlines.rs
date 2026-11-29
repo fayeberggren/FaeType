@@ -30,8 +30,10 @@
 //! and each named instance, must load within [`MAX_WORK`] /
 //! [`WORK_MARGIN`] of decoder work, and at the default location flatten
 //! at [`FLATTEN_SIZE`] px per em within [`MAX_FLATTENED`] /
-//! [`FLATTEN_MARGIN`] points, so each limit keeps that margin over real
-//! fonts. It prints its own count and the heaviest glyphs.
+//! [`FLATTEN_MARGIN`] points and take the overlap test there within
+//! [`overlap::MAX_WORK`] / [`OVERLAP_MARGIN`], so each limit keeps that
+//! margin over real fonts. It prints its own count and the heaviest
+//! glyphs.
 //!
 //! A suite whose data is absent prints "not run".
 
@@ -636,6 +638,11 @@ const WORK_MARGIN: u64 = 64;
 const FLATTEN_SIZE: f32 = 4096.0;
 const FLATTEN_MARGIN: usize = 32;
 
+/// The margin every real glyph's overlap test keeps under
+/// [`overlap::MAX_WORK`] at [`FLATTEN_SIZE`]: the heaviest, glyph 1042 of
+/// color-fonts' noto_flags CFF build, spends 1,703,340.
+const OVERLAP_MARGIN: u64 = 8;
+
 /// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
 /// the TTFs' copies. O(f log f) for f files.
 fn font_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -663,28 +670,32 @@ struct Peak {
 }
 
 impl Peak {
+    /// Keeps `value` if it is greater, or equal and named later, so the
+    /// peak does not depend on the order the CPUs take the files in.
     fn take(&mut self, value: u64, what: impl FnOnce() -> String) {
-        if value > self.value {
-            *self = Peak {
+        if value > self.value || (value == self.value && value > 0) {
+            self.merge(Peak {
                 value,
                 what: what(),
-            };
+            });
         }
     }
 
     fn merge(&mut self, other: Peak) {
-        if other.value > self.value {
+        if other.value > self.value || (other.value == self.value && other.what > self.what) {
             *self = other;
         }
     }
 }
 
-/// The heaviest glyphs seen: the most decoder work, and the most points
-/// sampled flattening at [`FLATTEN_SIZE`].
+/// The heaviest glyphs seen: the most decoder work, the most points
+/// sampled flattening at [`FLATTEN_SIZE`], and the most overlap-test work
+/// there.
 #[derive(Default)]
 struct Peaks {
     work: Peak,
     points: Peak,
+    overlap: Peak,
 }
 
 /// The default location, each axis's extremes, and each named instance
@@ -760,6 +771,17 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
                         what()
                     )),
                 });
+                let room = overlap::MAX_WORK / OVERLAP_MARGIN;
+                let (_, spent) = overlap::overlaps_within(&polygons, u64::MAX);
+                peaks.overlap.take(spent, what);
+                report.check(if spent <= room {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{}: {spent} units of overlap-test work at {FLATTEN_SIZE} px per em",
+                        what()
+                    ))
+                });
             }
         }
     }
@@ -797,6 +819,7 @@ fn limits(data: &Path, root: &Path, report: &mut Report) -> (Vec<String>, Peaks)
                 merged.0.failed.extend(own.failed);
                 merged.1.work.merge(peaks.work);
                 merged.1.points.merge(peaks.points);
+                merged.1.overlap.merge(peaks.overlap);
             });
         }
     });
@@ -836,8 +859,13 @@ fn main() -> ExitCode {
     );
     println!(
         "outlines: limits: the heaviest load spends {} ({}); the heaviest flattening samples {} \
-         points ({})",
-        peaks.work.value, peaks.work.what, peaks.points.value, peaks.points.what
+         points ({}); the heaviest overlap test spends {} ({})",
+        peaks.work.value,
+        peaks.work.what,
+        peaks.points.value,
+        peaks.points.what,
+        peaks.overlap.value,
+        peaks.overlap.what
     );
     if report.failed.is_empty() && bounded.failed.is_empty() {
         ExitCode::SUCCESS

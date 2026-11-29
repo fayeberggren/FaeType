@@ -546,7 +546,8 @@ integer arithmetic (`i64` orientation tests):
    shared end point; zero-length segments are dropped first. Contour bounding
    boxes are compared first; when no two intersect, the sweep runs per contour
    for self-intersections only. Any crossing or touching sets the flag.
-   O(s log s) for s segments.
+   O(s log s + s · a) for s segments, at most a crossing the sweep line at
+   once.
 2. **Nesting.** Without crossings, contours form a nesting forest. For each
    pair where one bounding box contains the other, a half-open ray cast from
    the inner contour's first vertex decides containment; each contour's
@@ -554,6 +555,17 @@ integer arithmetic (`i64` orientation tests):
 3. **Winding.** Each contour's orientation `o` is the sign of its shoelace
    area; the winding just inside it is `W = W(parent) + o` (0 for a root's
    parent). The flag is set unless every `W` ∈ {0, s} for one `s` ∈ {+1, −1}.
+
+The sweep's active list, the box comparisons, and the nesting step are
+quadratic at worst, so the test counts its work as it goes, each part before
+doing it, the sweeps' events and sorts before any edge is built: a point read,
+a pair of boxes compared, a sweep event, a step of the events' sort, an active
+edge passed at each event, a box tested as a container, an edge a containment
+ray passes, and a step of the windings. Past 2²⁴ units
+(`overlap::MAX_WORK`) it stops and sets the flag, which is always safe, since a
+supersampled entry is exact for any winding. The heaviest glyph of the test
+data's real fonts at 4096 px per em, a flag of color-fonts' noto_flags CFF
+build (glyph 1042), spends 1,703,340, about a tenth of the limit.
 
 A flagged outline runs steps 3–4 with the device transform scaled by 4 on both
 axes, and each 4 × 4 block of resolved values is averaged into its pixel,

@@ -1046,19 +1046,25 @@ impl FaceInstance {
 
     /// Whether the path renderer supersamples `polygons`, the flattening
     /// of an outline `info` describes: the [overlap flag](super::overlap)
-    /// of its entry. O(s log s) for s segments when the overlap test runs,
-    /// else O(1).
+    /// of its entry, the overlap test within [`overlap::MAX_WORK`] deciding
+    /// it where it runs. O(min(w, [`overlap::MAX_WORK`])) for its w units
+    /// of work when the overlap test runs, else O(1).
     pub fn overlap(&self, info: Info, polygons: &Polygons) -> bool {
+        self.overlap_within(info, polygons, overlap::MAX_WORK).0
+    }
+
+    /// [`FaceInstance::overlap`] with the overlap test within `limit`
+    /// ([`overlap::overlaps_within`]), and the work the test spent, 0 when
+    /// it does not run. O(min(w, `limit`)).
+    pub fn overlap_within(&self, info: Info, polygons: &Polygons, limit: u64) -> (bool, u64) {
         let face = &self.0.face;
+        let test = || overlap::overlaps_within(polygons, limit);
         match info.kind {
-            _ if face.bundled => overlap::overlaps(polygons),
-            Kind::Glyf { components } => {
-                info.overlap_flag
-                    || ((!face.fvar.axes.is_empty() || components >= 2)
-                        && overlap::overlaps(polygons))
-            }
-            Kind::Cff2 => overlap::overlaps(polygons),
-            Kind::Cff => false,
+            _ if face.bundled => test(),
+            Kind::Glyf { .. } if info.overlap_flag => (true, 0),
+            Kind::Glyf { components } if !face.fvar.axes.is_empty() || components >= 2 => test(),
+            Kind::Cff2 => test(),
+            Kind::Glyf { .. } | Kind::Cff => (false, 0),
         }
     }
 
@@ -1072,8 +1078,9 @@ impl FaceInstance {
     /// 2²⁰ px a side. A glyph whose outline fails, or whose flattening
     /// passes [`MAX_FLATTENED`] points, draws the face's `.notdef`, the
     /// failure logged once per face, and nothing when `.notdef` fails too.
-    /// O(p log p + s log s) for p outline points and s flattened segments,
-    /// the fitting's and the overlap test's cost.
+    /// O(p log p + s + min(w, [`overlap::MAX_WORK`])) for p outline points,
+    /// s ≤ [`MAX_FLATTENED`] points sampled, and the overlap test's w units
+    /// of work.
     pub fn raster(
         &self,
         glyph: u16,

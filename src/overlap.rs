@@ -17,8 +17,21 @@
 //! 3. **Winding.** The winding just inside a contour is its parent's plus
 //!    its orientation, the sign of its shoelace area. The outline overlaps
 //!    unless every such winding is 0 or one sign s.
+//!
+//! The sweep's active list, the box comparisons, and the nesting step
+//! are quadratic at worst, so the test counts its work as it goes, each
+//! part before doing it, and once that would pass its limit answers that
+//! the outline overlaps, which is always safe: a supersampled entry is
+//! exact for any winding.
 
 use super::flatten::Polygons;
+
+/// The most work one overlap test may spend, as [`overlaps_within`]
+/// counts it: 2²⁴. The heaviest glyph of the test data's real fonts at
+/// 4096 px per em, a flag of color-fonts' noto_flags CFF build (glyph
+/// 1042), spends 1,703,340, mostly sorting the 89,526 sweep events of its
+/// 44,763 points.
+pub const MAX_WORK: u64 = 1 << 24;
 
 type P = [i64; 2];
 
@@ -92,13 +105,85 @@ fn meet(e: &Edge, f: &Edge) -> bool {
         || (d4 == 0 && within(a, b, d))
 }
 
-/// Whether `outline`'s contours overlap. O(s log s + s × a + c² + k × s)
-/// for s edges, at most a active at once in the sweep, c contours, whose
-/// bounding boxes are compared pairwise, and k pairs of nested boxes.
+/// The test's work so far, and the most it may spend.
+struct Budget {
+    spent: u64,
+    limit: u64,
+}
+
+impl Budget {
+    /// Counts `units` before they are done: false once that passes the
+    /// limit. O(1).
+    fn charge(&mut self, units: u64) -> bool {
+        self.spent = self.spent.saturating_add(units);
+        self.spent <= self.limit
+    }
+}
+
+/// Whether `outline`'s contours overlap, within [`MAX_WORK`]. O(min(w,
+/// [`MAX_WORK`])) for the w units [`overlaps_within`] counts.
 pub fn overlaps(outline: &Polygons) -> bool {
-    let mut edges: Vec<Edge> = Vec::new();
-    let mut ranges = Vec::new();
-    let mut boxes: Vec<[i64; 4]> = Vec::new();
+    overlaps_within(outline, MAX_WORK).0
+}
+
+/// Whether `outline`'s contours overlap, true too once the test's work
+/// would pass `limit`, and the work it spent, a stopped test's including
+/// the charge that passed the limit. A unit is a point read for the boxes
+/// and the edge counts, a pair of boxes compared, a sweep event and a step
+/// of its sort ([`sweep_cost`]), charged before any edge is built, an
+/// active edge passed at each event, a point of the areas, a box tested
+/// as a container, an edge a ray crosses or passes, and a step of sorting
+/// the contours and taking their windings. It holds 16 bytes a contour
+/// until the sweeps' charge passes, and only then about 128 bytes an edge
+/// and 72 a contour. O(min(s log s + s × a + c² + k × s, `limit`)) for s
+/// edges, at most a active at once in the sweep, c contours, whose
+/// bounding boxes are compared pairwise, and k pairs of nested boxes.
+pub fn overlaps_within(outline: &Polygons, limit: u64) -> (bool, u64) {
+    let mut budget = Budget { spent: 0, limit };
+    let overlap = test(outline, &mut budget);
+    (overlap, budget.spent)
+}
+
+/// [`overlaps_within`]'s test, true once `budget` would pass its limit.
+/// O(as for [`overlaps_within`]).
+fn test(outline: &Polygons, budget: &mut Budget) -> bool {
+    let contours = outline.ends.len();
+    // The boxes, and the edges of positive length counted, not yet built:
+    // all of them, and the sweeps of each contour alone.
+    if !budget.charge((outline.points.len() + contours) as u64) {
+        return true;
+    }
+    let mut boxes: Vec<[i32; 4]> = Vec::with_capacity(contours);
+    let (mut total, mut apart) = (0, 0);
+    for points in outline.contours() {
+        let n = points.len();
+        let edges = (0..n).filter(|&i| points[i] != points[(i + 1) % n]).count() as u64;
+        total += edges;
+        apart += sweep_cost(edges);
+        boxes.push(points.iter().fold(
+            [i32::MAX, i32::MAX, i32::MIN, i32::MIN],
+            |[x0, y0, x1, y1], &[x, y]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+        ));
+    }
+    // 1. Crossings, all contours together when any two boxes meet.
+    let meets =
+        |a: &[i32; 4], b: &[i32; 4]| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+    let mut any_meet = false;
+    for i in 0..contours {
+        if !budget.charge((contours - i - 1) as u64) {
+            return true;
+        }
+        if (i + 1..contours).any(|j| meets(&boxes[i], &boxes[j])) {
+            any_meet = true;
+            break;
+        }
+    }
+    // The sweeps' events and their sorts, before any edge is built.
+    if !budget.charge(if any_meet { sweep_cost(total) } else { apart }) {
+        return true;
+    }
+    let mut edges: Vec<Edge> = Vec::with_capacity(total as usize);
+    let mut ranges = Vec::with_capacity(contours);
     for (contour, points) in outline.contours().enumerate() {
         let first = edges.len();
         let n = points.len();
@@ -129,28 +214,21 @@ pub fn overlaps(outline: &Polygons) -> bool {
             edge.count = count;
         }
         ranges.push(first..edges.len());
-        let bounds = points.iter().fold(
-            [i64::MAX, i64::MAX, i64::MIN, i64::MIN],
-            |[x0, y0, x1, y1], p| {
-                let [x, y] = p.map(i64::from);
-                [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]
-            },
-        );
-        boxes.push(bounds);
     }
-    // 1. Crossings, all contours together when any two boxes meet.
-    let meets =
-        |a: &[i64; 4], b: &[i64; 4]| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
-    let any_meet =
-        (0..boxes.len()).any(|i| (i + 1..boxes.len()).any(|j| meets(&boxes[i], &boxes[j])));
     if any_meet {
-        if sweep(&edges) {
+        if sweep(&edges, budget) {
             return true;
         }
-    } else if ranges.iter().any(|range| sweep(&edges[range.clone()])) {
+    } else if ranges
+        .iter()
+        .any(|range| sweep(&edges[range.clone()], budget))
+    {
         return true;
     }
     // 2. Nesting: the smallest container of each contour, by area.
+    if !budget.charge(outline.points.len() as u64) {
+        return true;
+    }
     let areas: Vec<i64> = outline
         .contours()
         .map(|points| {
@@ -164,18 +242,27 @@ pub fn overlaps(outline: &Polygons) -> bool {
                 .sum()
         })
         .collect();
-    let contours = boxes.len();
     let mut parent: Vec<Option<usize>> = vec![None; contours];
     for (inner, points) in outline.contours().enumerate() {
         let Some(&first) = points.first() else {
             continue;
         };
+        if !budget.charge(contours as u64) {
+            return true;
+        }
         let v = first.map(i64::from);
         for outer in 0..contours {
             let (a, b) = (&boxes[outer], &boxes[inner]);
             let contains =
                 outer != inner && a[0] <= b[0] && a[1] <= b[1] && b[2] <= a[2] && b[3] <= a[3];
-            if !contains || !inside(&edges[ranges[outer].clone()], v) {
+            if !contains {
+                continue;
+            }
+            let ring = &edges[ranges[outer].clone()];
+            if !budget.charge(ring.len() as u64) {
+                return true;
+            }
+            if !inside(ring, v) {
                 continue;
             }
             if parent[inner].is_none_or(|current| areas[outer].abs() < areas[current].abs()) {
@@ -184,6 +271,9 @@ pub fn overlaps(outline: &Polygons) -> bool {
         }
     }
     // 3. Winding, parents first: containers have the larger areas.
+    if !budget.charge(contours as u64 * (1 + u64::from(usize::BITS - contours.leading_zeros()))) {
+        return true;
+    }
     let mut order: Vec<usize> = (0..contours).collect();
     order.sort_by_key(|&contour| std::cmp::Reverse(areas[contour].abs()));
     let mut winding = vec![0i64; contours];
@@ -221,10 +311,19 @@ fn inside(edges: &[Edge], v: P) -> bool {
     crossings % 2 == 1
 }
 
+/// The events of a sweep over `edges` edges and the steps of sorting
+/// them: 2e (⌊log₂ 2e⌋ + 1) for e edges, besides the 2e events. O(1).
+fn sweep_cost(edges: u64) -> u64 {
+    let events = 2 * edges;
+    events * (1 + u64::from(u64::BITS - events.leading_zeros()))
+}
+
 /// Whether any two of `edges` meet, by a Shamos–Hoey sweep from left to
 /// right: at each event point insertions come before removals, so edges
-/// that only touch there are still compared. O(s log s + s × a).
-fn sweep(edges: &[Edge]) -> bool {
+/// that only touch there are still compared; true too once `budget`, which
+/// its caller has charged its events and their sort ([`sweep_cost`]),
+/// would pass its limit. O(s log s + min(s × a, limit)).
+fn sweep(edges: &[Edge], budget: &mut Budget) -> bool {
     // Events: the edge, and whether it is removed, at its left or right
     // point.
     let mut events: Vec<(P, bool, u32)> = Vec::with_capacity(2 * edges.len());
@@ -236,6 +335,10 @@ fn sweep(edges: &[Edge]) -> bool {
     // Active edges from below to above along the sweep line.
     let mut active: Vec<u32> = Vec::new();
     for (point, remove, index) in events {
+        // Finding, inserting, or removing an edge passes the active ones.
+        if !budget.charge(active.len() as u64) {
+            return true;
+        }
         let edge = &edges[index as usize];
         if remove {
             let Some(at) = active.iter().position(|&a| a == index) else {
@@ -433,6 +536,49 @@ mod tests {
             }
         }
         winding
+    }
+
+    /// The most one charge of the test on `outline` may be: its sweeps'
+    /// events and their sorts, or a row of box comparisons or containers.
+    /// O(1).
+    fn largest_charge(outline: &Polygons) -> u64 {
+        sweep_cost(outline.points.len() as u64).max(outline.ends.len() as u64)
+    }
+
+    /// Checks that the test on the clean `outline` passes [`MAX_WORK`]
+    /// when unbounded, and within it stops one charge past it, flagged.
+    fn stops_at_the_limit(outline: &Polygons) {
+        let (flagged, total) = overlaps_within(outline, u64::MAX);
+        assert!(!flagged && total > MAX_WORK, "{total}");
+        let (flagged, spent) = overlaps_within(outline, MAX_WORK);
+        assert!(flagged);
+        assert!(spent > MAX_WORK && spent <= MAX_WORK + largest_charge(outline));
+        assert!(overlaps(outline));
+    }
+
+    #[test]
+    fn flags_outlines_whose_test_passes_its_work_limit() {
+        // 2,000 nested squares of alternating direction: clean, but the
+        // sweep passes up to 4,000 active edges at each event.
+        let rings: Vec<Vec<[i32; 2]>> = (0..2000)
+            .map(|i| square(-2 * i, -2 * i, 4 * i + 1, i % 2 == 0))
+            .collect();
+        stops_at_the_limit(&polygons(&rings));
+        // 7,000 triangles apart: the boxes are compared pairwise.
+        let apart: Vec<Vec<[i32; 2]>> = (0..7000)
+            .map(|i| vec![[20 * i, 0], [20 * i + 10, 0], [20 * i, 10]])
+            .collect();
+        stops_at_the_limit(&polygons(&apart));
+        // 5,000 holes in a square, 50 rows of 100: a cheap sweep, and
+        // each hole's box tested against every contour's.
+        let mut holes = vec![square(0, 0, 2100, true)];
+        for row in 0..50 {
+            for column in 0..100 {
+                let (x, y) = (20 + 20 * column, 20 + 40 * row);
+                holes.push(vec![[x, y], [x, y + 10], [x + 10, y]]);
+            }
+        }
+        stops_at_the_limit(&polygons(&holes));
     }
 
     #[test]
