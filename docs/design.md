@@ -43,7 +43,7 @@ configuration.
 | Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision and grid fitting | — |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation | — |
-| Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, Hebrew, Indic, Khmer, Myanmar, and Thai/Lao shapers, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | The Universal Shaping Engine |
+| Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, Hebrew, Indic, Khmer, Myanmar, and Thai/Lao shapers and the Universal Shaping Engine, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | — |
 | Paragraph layout | `layout` | Itemisation by script, face, bidi level, and style span; breaking with the line limit and its ellipsis; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | Itemisation by presentation; colour changes that split only painted runs; re-breaking from cached runs; styles by family list through discovery |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
@@ -197,8 +197,10 @@ face instance and size.
 
 1. **Normalise.** Decompose, reorder marks by canonical combining class, and
    recompose only where the font lacks the decomposed glyphs or has the
-   composed one; the Indic, Khmer, and Myanmar shapers decompose wherever the
-   font has the parts, even when it has the composed glyph; the Khmer shaper
+   composed one; the Indic, Khmer, and Myanmar shapers and the Universal Shaping
+   Engine decompose wherever the font has the parts, even when it has the
+   composed glyph; the Universal Shaping Engine recomposes no split vowel
+   sign; the Khmer shaper
    splits U+17BE, U+17BF, U+17C0, U+17C4, and U+17C5 into U+17C1 and
    themselves; the Indic shaper keeps Devanagari RRA, Bengali RRA and
    RHA, and Tamil AU whole, and recomposes no split vowel sign but Bengali
@@ -237,7 +239,7 @@ face instance and size.
    | Indic | Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam: dotted circles in vowel sequences that spoof letters (`IndicShapingInvalidCluster.txt`); syllable state machine with dotted circles in broken clusters; base consonant search; reph (Ra + halant, Ra + halant + ZWJ in Telugu, Malayalam's dot reph) and pre-base-reordering forms; pre-base matra reordering; halant forms; the basic features `nukt`…`cjct` one stage each and the presentation features `init`…`haln` together, within syllables, for `dev2`-style and legacy `deva`-style tags; no `liga` unless asked for |
    | Khmer | Split vowels decomposed; syllables by HarfBuzz's grammar, broken ones with a dotted circle; pre-base vowels and a COENG + RO among the first two subscripts moved to the syllable start; `pref`/`blwf`/`abvf`/`pstf`/`cfar` on the glyphs reordering gives them, in one stage with `locl` and `ccmp` within syllables, then `pres`/`abvs`/`blws`/`psts`; no `liga` unless asked; marks not zeroed |
    | Myanmar | Syllables by HarfBuzz's grammar with kinzi, broken ones with a dotted circle; kinzi after the base, medial RA before it, pre-base vowels to the start (last typed first), anusvara before below-base vowels; `rphf`/`pref`/`blwf`/`pstf` each alone within syllables, then `pres`/`abvs`/`blws`/`psts`; marks zeroed by `GDEF` before `GPOS` |
-   | Universal Shaping Engine | Balinese, Javanese, Tibetan, Sinhala, Tai Tham, Batak, the joining scripts Adlam, Chorasmian, Hanifi Rohingya, Mandaic, Manichaean, Mongolian, N'Ko, Old Uyghur, Phags-pa, Psalter Pahlavi, and Sogdian, whose `isol`/`init`/`medi`/`fina` masks come from `ArabicShaping.txt` joining states as in the Arabic shaper, in place of USE's position-based forms, as HarfBuzz's USE shaper sets them (`hb-ot-shaper-use.cc`, `hb-ot-shaper-arabic-joining-list.hh`), and every other USE script: USE categories from Unicode data with Microsoft's `IndicSyllabicCategory-Additional.txt` and `IndicPositionalCategory-Additional.txt` overrides, cluster validation with dotted-circle insertion from `IndicShapingInvalidCluster.txt` |
+   | Universal Shaping Engine | Balinese, Javanese, Tibetan, Sinhala, Tai Tham, Batak, the joining scripts Adlam, Chorasmian, Hanifi Rohingya, Mandaic, Manichaean, Mongolian, N'Ko, Old Uyghur, Phags-pa, Psalter Pahlavi, and Sogdian, whose `isol`/`init`/`medi`/`fina` masks come from `ArabicShaping.txt` joining states as in the Arabic shaper, a Mongolian free variation selector taking its letter's form, and every other USE script: USE classes from Unicode data with Microsoft's `IndicSyllabicCategory-Additional.txt` and `IndicPositionalCategory-Additional.txt` overrides; cluster validation by Microsoft's grammar, extended as the conformance data needs (a halant after the medials, the Sinhala al-lakuna after the vowels, the Tai Tham sakot stacking after them, repeated final modifiers), with dotted circles in broken clusters; the vowel constraints of `IndicShapingInvalidCluster.txt`; reph and pre-base reordering after the basic features; marks zeroed before `GPOS` |
    | Thai, Lao | `sara am` decomposition into NIKHAHIT and SARA AA, the NIKHAHIT moved before the above-base marks typed before it; mark ordering by modified combining classes; no Private Use fallback |
    | Hangul | Jamo composition and decomposition by font coverage |
 
