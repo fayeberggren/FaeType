@@ -67,6 +67,17 @@ pub fn setup(buffer: &mut Buffer, syllables: &[(usize, u8)]) {
     }
 }
 
+/// Whether `u` is a generic base, which takes marks as a consonant does
+/// in Khmer text: a Unicode `Consonant_Placeholder` outside the script's
+/// own block, or a generic base of Microsoft's Myanmar specification;
+/// the dotted circle is apart. O(1).
+pub fn is_generic_base(u: u32) -> bool {
+    matches!(
+        u,
+        0x00A0 | 0x00D7 | 0x2010..=0x2015 | 0x2022 | 0x25FB..=0x25FE
+    )
+}
+
 /// How a shaper inserts dotted circles.
 #[derive(Clone, Copy, Debug)]
 pub struct DottedCircle {

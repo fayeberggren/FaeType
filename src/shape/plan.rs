@@ -44,8 +44,8 @@ impl Feature {
     }
 }
 
-/// The script shapers built: those of levels 1 and 2, and the Indic and
-/// Thai shapers of level 3.
+/// The script shapers built: those of levels 1 and 2, and the Indic,
+/// Khmer, and Thai shapers of level 3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shaper {
     Default,
@@ -56,6 +56,7 @@ pub enum Shaper {
     /// Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu,
     /// Kannada, and Malayalam.
     Indic,
+    Khmer,
     /// Thai and Lao.
     Thai,
     /// The default shaper without mark zeroing or fallback positioning,
@@ -88,7 +89,7 @@ impl Shaper {
     pub fn normalization(self) -> Normalization {
         match self {
             Shaper::Hangul => Normalization::None,
-            Shaper::Indic => Normalization::ComposedDiacriticsNoShortCircuit,
+            Shaper::Indic | Shaper::Khmer => Normalization::ComposedDiacriticsNoShortCircuit,
             Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Thai | Shaper::Dumber => {
                 Normalization::ComposedDiacritics
             }
@@ -100,12 +101,12 @@ impl Shaper {
             Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Thai => {
                 ZeroMarks::ByGdefLate
             }
-            Shaper::Hangul | Shaper::Indic | Shaper::Dumber => ZeroMarks::None,
+            Shaper::Hangul | Shaper::Indic | Shaper::Khmer | Shaper::Dumber => ZeroMarks::None,
         }
     }
 
     pub fn fallback_position(self) -> bool {
-        !matches!(self, Shaper::Thai | Shaper::Dumber)
+        !matches!(self, Shaper::Khmer | Shaper::Thai | Shaper::Dumber)
     }
 }
 
@@ -156,7 +157,7 @@ pub fn indic_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
 pub fn unbuilt_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
     use Script::*;
     complex_shaper(script, gsub_script)
-        && !matches!(script, Arabic | Syriac | Hebrew | Thai | Lao)
+        && !matches!(script, Arabic | Syriac | Hebrew | Khmer | Thai | Lao)
         && !indic_shaper(script, gsub_script)
 }
 
@@ -168,6 +169,7 @@ fn categorize(script: Script, gsub_script: Option<Tag>) -> Shaper {
         Script::Hebrew => Shaper::Hebrew,
         Script::Arabic | Script::Syriac if complex_shaper(script, gsub_script) => Shaper::Arabic,
         _ if indic_shaper(script, gsub_script) => Shaper::Indic,
+        Script::Khmer => Shaper::Khmer,
         Script::Thai | Script::Lao => Shaper::Thai,
         _ => Shaper::Default,
     }
@@ -240,6 +242,29 @@ fn indic_features(builder: &mut Builder) {
     }
 }
 
+/// Adds the Khmer shaper's features in their stages, as HarfBuzz's
+/// Khmer shaper orders them after Microsoft's Khmer specification:
+/// syllables are found and reordered before any lookup; `locl` and
+/// `ccmp` then share a stage with `pref`, `blwf`, `abvf`, `pstf`, and
+/// `cfar`, which apply to the glyphs reordering gives them, all within
+/// syllables; then `pres`, `abvs`, `blws`, and `psts` over the run with
+/// the common features. The shaper's own features match ZWJ and ZWNJ as
+/// glyphs. O(1).
+fn khmer_features(builder: &mut Builder) {
+    let joiners = fflag::MANUAL_ZWJ | fflag::MANUAL_ZWNJ;
+    builder.pause_with(Pause::KhmerSyllables);
+    builder.pause_with(Pause::KhmerReorder);
+    builder.enable(b"locl", fflag::PER_SYLLABLE, 1);
+    builder.enable(b"ccmp", fflag::PER_SYLLABLE, 1);
+    for tag in [b"pref", b"blwf", b"abvf", b"pstf", b"cfar"] {
+        builder.add(tag, joiners | fflag::PER_SYLLABLE, 1);
+    }
+    builder.pause();
+    for tag in [b"pres", b"abvs", b"blws", b"psts"] {
+        builder.enable(tag, joiners, 1);
+    }
+}
+
 /// What runs between two `GSUB` stages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pause {
@@ -251,6 +276,10 @@ pub enum Pause {
     IndicInitial,
     /// The Indic shaper's final reordering, after the basic features.
     IndicFinal,
+    /// The Khmer shaper finds syllables, before any lookup of its own.
+    KhmerSyllables,
+    /// The Khmer shaper's reordering, right after.
+    KhmerReorder,
 }
 
 /// What a plan depends on.
@@ -599,6 +628,7 @@ pub fn build(
         }
         Shaper::Arabic => stch_stage = Some(arabic_features(&mut builder, key.script)),
         Shaper::Indic => indic_features(&mut builder),
+        Shaper::Khmer => khmer_features(&mut builder),
         _ => {}
     }
     builder.enable(b"Buzz", 0, 1);
@@ -625,8 +655,9 @@ pub fn build(
     ] {
         builder.enable(tag, flags, 1);
     }
-    if shaper == Shaper::Indic {
-        // Uniscribe applies no `liga` to Indic scripts; a user may.
+    if matches!(shaper, Shaper::Indic | Shaper::Khmer) {
+        // Uniscribe applies no `liga` to Indic or Khmer text, as
+        // HarfBuzz's shapers have it; a user may.
         builder.enable(b"liga", 0, 0);
     }
     for feature in &key.features {

@@ -18,8 +18,9 @@ use super::{Direction, Feature, Run, shape};
 /// jamo ᄀ and ᅡ to 31 and 32 and the syllable 가 to 33, the Hebrew
 /// shin, shin dot, and shin with shin dot (U+FB2A) to 40–42,
 /// Devanagari KA, SSA, RA, the virama, I, II, and the dotted circle to
-/// 43–49, and Thai KO KAI, MAI EK, NIKHAHIT, and SARA AA to 55–58;
-/// glyphs 34–39 and 50–54 are unmapped, for substitutions.
+/// 43–49, Thai KO KAI, MAI EK, NIKHAHIT, and SARA AA to 55–58, and Khmer
+/// KA, E, COENG, and RO to 59–62; glyphs 34–39, 50–54, and 63–64 are
+/// unmapped, for substitutions.
 const MAP: &[(u32, u16)] = &[
     (0x20, 27),
     (0x301, 28),
@@ -42,8 +43,12 @@ const MAP: &[(u32, u16)] = &[
     (0xE48, 56),
     (0xE4D, 57),
     (0xE32, 58),
+    (0x1780, 59),
+    (0x17C1, 60),
+    (0x17D2, 61),
+    (0x179A, 62),
 ];
-const GLYPHS: u16 = 59;
+const GLYPHS: u16 = 65;
 
 /// The advance of `glyph`: 100 + 10 × its ID, so tests can tell glyphs
 /// apart by advance.
@@ -1001,4 +1006,50 @@ fn thai_sara_am_decomposes_under_the_marks_before_it() {
     let shaped = run_in(&face, "\u{E01}\u{E48}\u{E33}", Script::Thai, "", &[]);
     assert_eq!(glyphs(&shaped), [55, 57, 56, 58]);
     assert!(shaped.iter().all(|g| g.1 == 0));
+}
+
+/// `text` shaped as Khmer: each glyph's ID and cluster.
+fn khmer(instance: &FaceInstance, text: &str) -> Vec<(u16, u32)> {
+    run_in(instance, text, Script::Khmer, "", &[])
+        .iter()
+        .map(|g| (g.0, g.1))
+        .collect()
+}
+
+#[test]
+fn khmer_reorders_coeng_ro_and_pre_base_vowels_for_pref() {
+    // KA E COENG RO: COENG + RO goes first, then E, then KA, in one
+    // cluster; `pref` ligates COENG + RO only where reordering asks.
+    let gsub = layout_table_for(
+        b"khmr",
+        &[(b"pref", &[0])],
+        &[],
+        &[lookup(4, vec![ligatures(61, &[(63, &[62])])])],
+    );
+    let face = face(&[(b"GSUB", gsub)]);
+    let text = "\u{1780}\u{17C1}\u{17D2}\u{179A}";
+    assert_eq!(khmer(&face, text), [(63, 0), (60, 0), (59, 0)]);
+    assert_eq!(ids(&khmer(&face, "\u{1780}\u{17D2}\u{1780}")), [59, 61, 59]);
+}
+
+#[test]
+fn khmer_syllables_bound_their_own_features() {
+    // KA KA is two syllables: `ccmp`, applied within syllables, does not
+    // ligate them; `clig`, over the run, does.
+    let ligature = || lookup(4, vec![ligatures(59, &[(64, &[59])])]);
+    let ccmp = layout_table_for(b"khmr", &[(b"ccmp", &[0])], &[], &[ligature()]);
+    let clig = layout_table_for(b"khmr", &[(b"clig", &[0])], &[], &[ligature()]);
+    assert_eq!(
+        ids(&khmer(&face(&[(b"GSUB", ccmp)]), "\u{1780}\u{1780}")),
+        [59, 59]
+    );
+    assert_eq!(
+        ids(&khmer(&face(&[(b"GSUB", clig)]), "\u{1780}\u{1780}")),
+        [64]
+    );
+    // A lone COENG takes a dotted circle.
+    assert_eq!(
+        ids(&khmer(&face(&[]), "\u{1780} \u{17D2}")),
+        [59, 27, 49, 61]
+    );
 }

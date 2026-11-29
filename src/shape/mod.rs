@@ -5,8 +5,8 @@
 //! `GSUB` (or `morx` for a face without it), default advances, `GPOS` (or
 //! `kern` and the fallbacks), and the hiding of default-ignorables. Level
 //! 1 has the default and Hangul shapers, level 2 the Arabic and Hebrew
-//! shapers, and level 3 the Indic and Thai shapers; runs of scripts with
-//! the other shapers of level 3 take the default shaper.
+//! shapers, and level 3 the Indic, Khmer, and Thai shapers; runs of
+//! scripts with the other shapers of level 3 take the default shaper.
 
 pub mod aat;
 pub mod accel;
@@ -21,6 +21,7 @@ pub mod hangul;
 pub mod hebrew;
 pub mod indic;
 pub mod joining;
+pub mod khmer;
 pub mod normalize;
 pub mod plan;
 pub mod syllable;
@@ -288,6 +289,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
                 .indic
                 .as_ref()
                 .map(|indic| (indic, indic::RunGlyphs::new(face, indic)));
+            let circle = || normalize::nominal(face, 0x25CC).filter(|&g| g != 0);
             let mut pause = |pause: Pause, t: &Tables, buffer: &mut Buffer| match (pause, indic) {
                 (Pause::RecordStch, _) => arabic::record_stch(buffer),
                 (Pause::IndicSyllables, Some(_)) => indic::setup_syllables(buffer),
@@ -297,7 +299,9 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
                 (Pause::IndicFinal, Some((indic, glyphs))) => {
                     indic::final_reordering(indic, &glyphs, buffer)
                 }
-                (_, None) => {}
+                (Pause::IndicSyllables | Pause::IndicInitial | Pause::IndicFinal, None) => {}
+                (Pause::KhmerSyllables, _) => khmer::setup_syllables(buffer),
+                (Pause::KhmerReorder, _) => khmer::reorder(&plan, t, buffer, circle()),
             };
             digest = apply_lookups(t, &plan, &mut buffer, digest, &mut pause);
         }
@@ -580,6 +584,7 @@ fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature], run: &Run
     match plan.shaper {
         Shaper::Hangul => hangul::setup_masks(plan, buffer),
         Shaper::Indic => indic::setup_masks(buffer),
+        Shaper::Khmer => khmer::setup_masks(buffer),
         Shaper::Arabic => {
             let before = &run.text[..run.range.start];
             let after = &run.text[run.range.end..];

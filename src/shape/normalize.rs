@@ -19,6 +19,7 @@ use super::arabic;
 use super::buffer::{Buffer, GlyphInfo, scratch, uflag};
 use super::hebrew;
 use super::indic;
+use super::khmer;
 use super::plan::{Normalization, Plan, Shaper};
 use super::unicode;
 
@@ -60,15 +61,22 @@ fn next_char(buffer: &mut Buffer, glyph: u16) {
 /// Decomposes `ab` one step at a time, outputting the shortest (when
 /// `shortest`) or the fullest decomposition the font covers; the number
 /// of characters output, 0 when none is. The Indic shaper keeps the
-/// letters [`indic::keeps_whole`] names whole. O(decomposition depth).
+/// letters [`indic::keeps_whole`] names whole, and the Khmer shaper
+/// splits the vowels [`khmer::decompose`] names. O(decomposition depth).
 fn decompose(face: &Face, buffer: &mut Buffer, shaper: Shaper, shortest: bool, ab: u32) -> usize {
     if shaper == Shaper::Indic && indic::keeps_whole(ab) {
         return 0;
     }
-    let Some((a, b)) = char::from_u32(ab).and_then(normalize::decompose_once) else {
+    let split = match shaper {
+        Shaper::Khmer => khmer::decompose(ab),
+        _ => None,
+    };
+    let Some((a, b)) = split.or_else(|| {
+        let (a, b) = char::from_u32(ab).and_then(normalize::decompose_once)?;
+        Some((a as u32, b.map(|b| b as u32)))
+    }) else {
         return 0;
     };
-    let (a, b) = (a as u32, b.map(|b| b as u32));
     let b_glyph = match b {
         Some(b) => match nominal(face, b) {
             Some(glyph) => Some(glyph),
