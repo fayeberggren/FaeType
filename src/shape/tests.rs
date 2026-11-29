@@ -657,8 +657,8 @@ fn cursive_attachment_joins_exit_to_entry() {
     assert_eq!(shaped[1].3, [0, 50]);
 }
 
-#[test]
-fn kern_table_applies_without_gpos() {
+/// A face without `GPOS` whose `kern` table kerns 'a' 'v' by −40.
+fn kern_table_face() -> FaceInstance {
     let mut pairs = Bytes::default();
     pairs.u16(1).u16(6).u16(0).u16(0);
     pairs.u16(1).u16(22).i16(-40);
@@ -670,12 +670,44 @@ fn kern_table_applies_without_gpos() {
         .u8(0)
         .u8(1);
     kern.bytes(&pairs.0);
-    let face = face(&[(b"kern", kern.0)]);
+    face(&[(b"kern", kern.0)])
+}
+
+#[test]
+fn kern_table_applies_without_gpos() {
+    let face = kern_table_face();
     let shaped = run(&face, "av", &[]);
     // Half the kerning on each side, the second moved back by its half.
     assert_eq!(shaped[0].2, i32::from(advance(1)) - 20);
     assert_eq!(shaped[1].2, i32::from(advance(22)) - 20);
     assert_eq!(shaped[1].3, [-20, 0]);
+}
+
+#[test]
+fn kern_table_applies_only_for_shapers_that_position_by_fallback() {
+    // HarfBuzz 15.2.0 (the system library, run as a black box on fonts
+    // with only a `kern` table) kerns with the table for the default,
+    // Arabic, Hebrew, and Hangul shapers, and for no other, even with
+    // `kern` asked for: the rule is the shaper's, not the glyphs'.
+    let face = kern_table_face();
+    let kerned = i32::from(advance(1)) - 20;
+    let plain = i32::from(advance(1));
+    for (script, expected) in [
+        (Script::Latin, kerned),
+        (Script::Arabic, kerned),
+        (Script::Hebrew, kerned),
+        (Script::Hangul, kerned),
+        (Script::Devanagari, plain),
+        (Script::Khmer, plain),
+        (Script::Myanmar, plain),
+        (Script::Thai, plain),
+        (Script::Balinese, plain),
+    ] {
+        for features in [&[][..], &[Feature::new(b"kern", 1)]] {
+            let shaped = run_in(&face, "av", script, "", features);
+            assert_eq!(shaped[0].2, expected, "{script:?} {features:?}");
+        }
+    }
 }
 
 #[test]
