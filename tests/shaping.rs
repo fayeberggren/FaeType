@@ -135,8 +135,8 @@ const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     ("--direction=B", "vertical layout (design.md, Tests)"),
 ];
 
-/// Glyph names: `post`'s, else the CFF charset's, else (also for an empty name)
-/// `gidN`, as `hb-shape` prints them.
+/// Glyph names: `post`'s, else the CFF charset's, else, also for an empty
+/// name, `gidN`, as `hb-shape` prints them.
 struct Names {
     names: Vec<Option<String>>,
 }
