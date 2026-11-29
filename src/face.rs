@@ -380,6 +380,18 @@ impl Face {
         self.bytes(range)
     }
 
+    /// The item variation store of `GDEF`, which the VariationIndex tables
+    /// of the layout tables and `MATH` index, `None` without a `GDEF` that
+    /// parses, as shaping finds it ([`Layout::new`]), or without a valid
+    /// store. O(1).
+    fn gdef_store(&self) -> Option<Store<'_>> {
+        self.font()
+            .table(tag::GDEF)
+            .and_then(|table| Gdef::parse(table).ok())
+            .and_then(|gdef| gdef.store)
+            .and_then(|store| Store::new(store).ok())
+    }
+
     /// The vertical origin of a CFF `glyph` from `VORG`. O(log r).
     pub fn vertical_origin(&self, glyph: u16) -> Option<i16> {
         Some(
@@ -444,8 +456,8 @@ struct Instance {
     hvar: Vec<f32>,
     mvar: Vec<f32>,
     cff2: Vec<f32>,
-    /// Region scalars of `GDEF`'s store, for the layout tables' deltas,
-    /// on the first shaping run.
+    /// Region scalars of `GDEF`'s store, for the layout tables' and
+    /// `MATH`'s deltas, on first use.
     layout: OnceLock<Vec<f32>>,
     /// Grid fitting's per-face metrics, on the first fitted glyph.
     fit: OnceLock<Globals>,
@@ -563,20 +575,12 @@ impl FaceInstance {
     /// The region scalars of `GDEF`'s variation store at the instance,
     /// empty at the default location or without one. O(r × a) once.
     pub fn layout_scalars(&self) -> &[f32] {
-        self.0.layout.get_or_init(|| {
-            let face = &self.0.face;
-            let store = face
-                .layout()
-                .gdef
-                .clone()
-                .and_then(|range| crate::tables::layout::Gdef::parse(&face.data[range]).ok())
-                .and_then(|gdef| gdef.store)
-                .and_then(|store| Store::new(store).ok());
-            match store {
+        self.0
+            .layout
+            .get_or_init(|| match self.0.face.gdef_store() {
                 Some(store) if self.varied() => store.scalars(&self.0.coords),
                 _ => Vec::new(),
-            }
-        })
+            })
     }
 
     pub fn face(&self) -> &Arc<Face> {
@@ -585,26 +589,17 @@ impl FaceInstance {
 
     /// The face's `MATH` table at the instance and `size` device pixels
     /// per em ([`MathTable`]), `None` when the face has none or a
-    /// malformed one. O(r) on the face's first call, which checks the
-    /// table's r records, and at a varied instance the region scalars of
-    /// `GDEF`'s store on its first call ([`FaceInstance::layout_scalars`]);
-    /// O(1) after.
+    /// malformed one. O(n) on the face's first call, which checks the
+    /// table's n bytes, and at a varied instance O(r × a) on its first
+    /// call for the region scalars of `GDEF`'s store
+    /// ([`FaceInstance::layout_scalars`]); O(1) after.
     pub fn math(&self, size: f32) -> Option<MathTable<'_>> {
         let face = &self.0.face;
         let data = face.math()?;
-        let scalars: &[f32] = if self.varied() {
-            self.layout_scalars()
-        } else {
-            &[]
-        };
+        let scalars = self.layout_scalars();
         let store = match scalars {
             [] => None,
-            _ => face
-                .font()
-                .table(tag::GDEF)
-                .and_then(|table| Gdef::parse(table).ok())
-                .and_then(|gdef| gdef.store)
-                .and_then(|store| Store::new(store).ok()),
+            _ => face.gdef_store(),
         };
         Some(MathTable::new(
             data,
