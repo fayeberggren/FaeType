@@ -3,11 +3,12 @@
 //! reads as ordinary Rust integer arithmetic. Literals convert with
 //! `From`, so `x.min(1)` and `2 * x` work.
 //!
-//! The operators keep Rust's meaning: `+`, `-`, and `*` wrap; `%` takes
-//! the dividend's sign (`OpSRem`); `>>` shifts an `I32` arithmetically.
-//! An `I32`'s `/` is `OpSDiv`, whose rounding SPIR-V states only through
-//! the remainder's sign, so a kernel divides a negative value only where
-//! the quotient is exact.
+//! The operators keep Rust's meaning: `+`, `-`, and `*` wrap, and `>>`
+//! shifts an `I32` arithmetically. An `I32`'s `/` and `%` are `OpSDiv`,
+//! whose rounding SPIR-V does not state, and `OpSRem`, which Vulkan makes
+//! poison for a negative operand without the `maintenance8` feature, so a
+//! kernel divides only non-negative values, where truncating and flooring
+//! division agree.
 
 use std::ops::{Add, BitAnd, BitOr, Div, Mul, Not, Rem, Shl, Shr, Sub};
 

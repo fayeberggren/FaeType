@@ -26,11 +26,13 @@
 //!
 //! Nothing beyond Vulkan 1.2, which SPIR-V 1.5 needs, is required of the
 //! device: the kernels compute in 32-bit integers, and 32-bit atomic adds
-//! on storage buffers are core in compute kernels. Division by a vertical
-//! line's zero width divides by 1 instead, and its results go unused, as
-//! SPIR-V leaves a division by zero undefined; `OpSDiv` states no rounding
-//! for an inexact quotient of a negative value, so such quotients are
-//! taken from an exact division instead.
+//! on storage buffers are core in compute kernels. They divide only
+//! non-negative values by positive ones, where truncating and flooring
+//! division agree: SPIR-V states no rounding for `OpSDiv`, and without the
+//! `maintenance8` feature Vulkan makes `OpSRem` of a negative operand
+//! poison. Division by a vertical line's zero width divides by 1 instead,
+//! and its results go unused, as SPIR-V leaves a division by zero
+//! undefined.
 
 use std::ops::Range;
 
@@ -218,13 +220,15 @@ pub fn coverage(batch: &RasterBatch, index: usize) -> Coverage {
     }
 }
 
-/// ⌊`n` / `d`⌋ and the remainder, in [0, `d`), for `d` > 0: `OpSRem`'s
-/// remainder, which takes `n`'s sign, moved into range, and the quotient
-/// of the exact division of `n` less it.
+/// ⌊`n` / `d`⌋ and the remainder, in [0, `d`), for `d` > 0, dividing
+/// only a non-negative value: a negative `n` is −1 − m for m = −1 − `n` ≥
+/// 0, so its quotient is −1 − ⌊m / `d`⌋ and its remainder `d` − 1 − (m mod
+/// `d`).
 fn floor_div(n: I32, d: I32) -> (I32, I32) {
-    let r = n % d;
-    let r = select(r.lt(0), r + d, r);
-    ((n - r) / d, r)
+    let negative = n.lt(0);
+    let m = select(negative, -1 - n, n);
+    let (q, r) = (m / d, m % d);
+    (select(negative, -1 - q, q), select(negative, d - 1 - r, r))
 }
 
 /// `n` / `d` rounded to nearest, halves up, for `d` > 0.

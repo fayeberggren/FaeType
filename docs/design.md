@@ -603,9 +603,9 @@ FæType's own kernel builder (`shader`) writes from Rust:
 | Per sequence | `gpu::plan`: the bytes of cells to clear, then each kernel's dispatches, split at 65,535 workgroups, Vulkan's least `maxComputeWorkGroupCount[0]`, and needing no dependency among themselves; `gpu::coverage`: each job's byte offset and padded row length in the scratch for the copy |
 
 The kernels compute in 32-bit integers with 32-bit atomic adds on a storage
-buffer, so they need no optional device feature, and take the quotient of a
-negative value only from an exact division, since `OpSDiv` states no
-rounding. A strip is a job like an atlas entry, its rows' sums starting from
+buffer, so they need no optional device feature, and divide only
+non-negative values, since SPIR-V states no rounding for `OpSDiv` and Vulkan
+makes `OpSRem` of a negative operand poison without `maintenance8`. A strip is a job like an atlas entry, its rows' sums starting from
 its gap winding, so the same two kernels fill both. FæType has no Vulkan
 dependency: the caller creates the pipelines and buffers, records the
 clears, dispatches, and copies with the dependencies in [Atlas](#atlas), and

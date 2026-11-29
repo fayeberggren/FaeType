@@ -278,12 +278,13 @@ fn interprets_integer_arithmetic_as_spirv_defines_it() {
             let b = input.load(id * 2u32 + 1u32).to_i32_bits();
             let ua = a.to_u32_bits();
             let shift = (b & 31).to_u32_bits();
+            let (na, nb) = (a.abs(), b.abs());
             let results = [
                 a + b,
                 a - b,
                 a * b,
-                a % b,
-                (a - a % b) / b,
+                na % nb,
+                na / nb,
                 a >> (b & 31),
                 (ua >> shift).to_i32_bits(),
                 (ua << shift).to_i32_bits(),
@@ -325,8 +326,8 @@ fn interprets_integer_arithmetic_as_spirv_defines_it() {
             a.wrapping_add(b),
             a.wrapping_sub(b),
             a.wrapping_mul(b),
-            a % b,
-            a / b,
+            a.abs() % b.abs(),
+            a.abs() / b.abs(),
             a >> (b & 31),
             (ua >> shift) as i32,
             (ua << shift) as i32,
@@ -381,7 +382,9 @@ fn fails_on_what_a_device_leaves_undefined() {
             .contains("undefined")
     );
     let remainder = kernel("remainder", |a, b| a % b);
-    assert!(run(&remainder, -7, 2).is_ok());
+    assert!(run(&remainder, 7, 2).is_ok());
+    assert!(run(&remainder, -7, 2).unwrap_err().contains("poison"));
+    assert!(run(&remainder, 7, -2).unwrap_err().contains("poison"));
     assert!(run(&remainder, 7, 0).is_err());
     let shift = kernel("shift", |a, b| a >> b);
     assert!(run(&shift, -7, 31).is_ok());

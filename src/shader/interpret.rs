@@ -9,8 +9,9 @@
 //! in a seeded random order, its workgroups shuffled. Execution fails on
 //! what a device leaves undefined or racy: an access outside a buffer or
 //! to a read-only one, a division by zero or one that overflows, an
-//! inexact `OpSDiv` with a negative operand (SPIR-V states its rounding
-//! only through `OpSRem`'s sign), a shift by 32 or more (poison), a read
+//! inexact `OpSDiv` with a negative operand (SPIR-V states no rounding for
+//! it), an `OpSRem` with one (poison in Vulkan without `maintenance8`), a
+//! shift by 32 or more (poison), a read
 //! of an unwritten variable, and a buffer word that one invocation writes
 //! without an atomic and another reads or writes in the same dispatch, or
 //! that one reads plainly while another adds to it atomically.
@@ -941,6 +942,11 @@ fn binary(op: Bin, a: Val, b: Val) -> Result<Val, String> {
                 ));
             }
             signed(sx.checked_div(sy))?
+        }
+        Bin::SRem if sx < 0 || sy < 0 => {
+            return Err(format!(
+                "SRem of {sx} by {sy}, negative, poison in Vulkan without maintenance8"
+            ));
         }
         Bin::SRem => signed(sx.checked_rem(sy))?,
         Bin::ShiftLeft | Bin::ShiftRightLogical | Bin::ShiftRightArithmetic if y >= 32 => {
