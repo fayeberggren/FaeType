@@ -73,8 +73,8 @@ pub(super) fn order(shaped: &[Arc<Shaped>], first: usize) -> Vec<(usize, usize)>
 pub(super) struct Reach {
     x: Vec<f64>,
     content: Vec<f64>,
-    breaks: Vec<u32>,
-    mandatory: Vec<u32>,
+    breaks: Vec<usize>,
+    mandatory: Vec<usize>,
 }
 
 impl Reach {
@@ -92,9 +92,9 @@ impl Reach {
             x: Vec::with_capacity(count + 1),
             content: Vec::with_capacity(count + 1),
             breaks: Vec::with_capacity(count + 1),
-            mandatory: vec![count as u32; count + 1],
+            mandatory: vec![count; count + 1],
         };
-        let (mut x, mut content, mut last) = (0.0f64, 0.0f64, 0u32);
+        let (mut x, mut content, mut last) = (0.0f64, 0.0f64, 0usize);
         reach.x.push(x);
         reach.content.push(content);
         reach.breaks.push(last);
@@ -106,13 +106,13 @@ impl Reach {
             }
             let flag = flags[cluster.range.end - start];
             if flag & BREAK != 0 {
-                last = (k + 1) as u32;
+                last = k + 1;
             }
             reach.x.push(x);
             reach.content.push(content);
             reach.breaks.push(last);
             if flag & MANDATORY != 0 {
-                reach.mandatory[k + 1] = (k + 1) as u32;
+                reach.mandatory[k + 1] = k + 1;
             }
         }
         for k in (0..count).rev() {
@@ -227,15 +227,15 @@ impl<'a> Breaker<'a> {
             let end_at = |next: usize| self.cluster(order[next - 1]).range.end;
             let bound = reach
                 .fits(first, self.max_width)
-                .min(reach.mandatory[first + 1] as usize);
-            let mut candidate = reach.breaks[bound] as usize;
+                .min(reach.mandatory[first + 1]);
+            let mut candidate = reach.breaks[bound];
             let mut chosen = None;
             while candidate > first {
                 if let Some(pieces) = self.fit(first, candidate, self.max_width, out) {
                     chosen = Some((candidate, pieces));
                     break;
                 }
-                candidate = reach.breaks[candidate - 1] as usize;
+                candidate = reach.breaks[candidate - 1];
             }
             let (next, pieces) = match chosen {
                 Some(chosen) => chosen,

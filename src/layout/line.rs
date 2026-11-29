@@ -178,7 +178,7 @@ impl Segment {
     /// before the piece's last cluster that open onto the next cluster of
     /// the shaping, then the last's, before the justification's end.
     /// O(1).
-    fn opportunities(&self, range: Range<usize>) -> u32 {
+    fn opportunities(&self, range: Range<usize>) -> usize {
         let end = range.end.min(self.justify.end);
         if range.start >= end {
             return 0;
@@ -186,7 +186,7 @@ impl Segment {
         let tail = self.justify.tail;
         let opportunities = &self.shaped.opportunities;
         let inner = opportunities[end.min(tail)] - opportunities[range.start];
-        inner + u32::from(end > tail && self.justify.opens)
+        inner + usize::from(end > tail && self.justify.opens)
     }
 
     /// The justification space after cluster `k`. O(1).
@@ -563,7 +563,7 @@ pub(super) fn place(
         .justify
         .filter(|&width| !broken.hard && content < width)
     {
-        let count: u32 = segments[first_segment..]
+        let count: usize = segments[first_segment..]
             .iter()
             .map(|s| s.opportunities(s.clusters.clone()))
             .sum();

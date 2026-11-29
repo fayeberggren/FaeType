@@ -100,7 +100,7 @@ pub(super) struct Shaped {
     /// the cluster after it holds a block-script character. The last
     /// cluster has none here: its opportunity depends on what follows it
     /// on a line.
-    pub opportunities: Vec<u32>,
+    pub opportunities: Vec<usize>,
     /// The ascent, descent, and line gap of its face in pixels, which its
     /// lines take the largest of; zeros without a face.
     pub metrics: [f32; 3],
