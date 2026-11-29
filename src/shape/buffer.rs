@@ -87,6 +87,8 @@ pub struct GlyphInfo {
     /// Ligature ID (3 bits), whether it is a ligature, and its component
     /// count or component index (4 bits), as HarfBuzz packs them.
     pub lig_props: u8,
+    /// The syllable's serial (high 4 bits) and kind (low 4 bits), for
+    /// the syllabic shapers; 0 outside them.
     pub syllable: u8,
     /// A value of the script shaper's own: the Hangul jamo feature, or
     /// the joining form or `stch` glyph kind of the Arabic shaper.

@@ -98,6 +98,8 @@ pub struct State {
     pub auto_zwj: bool,
     pub auto_zwnj: bool,
     pub random: bool,
+    /// The lookup matches within the current glyph's syllable.
+    pub per_syllable: bool,
     pub nesting_left: u32,
     /// The base the last mark attached to, and the glyph up to which the
     /// search for it has run, so marks after one base search once.
@@ -118,6 +120,7 @@ impl Default for State {
             auto_zwj: true,
             auto_zwnj: true,
             random: false,
+            per_syllable: false,
             nesting_left: MAX_NESTING,
             last_base: None,
             last_base_until: 0,
@@ -151,8 +154,8 @@ pub enum Step {
     Skip,
 }
 
-/// How a lookup steps over glyphs: its flags, mask, and which joiners and
-/// hidden glyphs it skips.
+/// How a lookup steps over glyphs: its flags, mask, which joiners and
+/// hidden glyphs it skips, and the syllable it matches within.
 #[derive(Clone, Copy, Debug)]
 pub struct Matcher {
     pub lookup_props: u32,
@@ -160,15 +163,28 @@ pub struct Matcher {
     ignore_zwnj: bool,
     ignore_zwj: bool,
     ignore_hidden: bool,
+    /// The syllable a glyph must be of, 0 for any.
+    syllable: u8,
 }
 
 impl Matcher {
     /// The matcher of the lookup in `context`: for input when not
     /// `context_match`, for backtrack and lookahead when it is. In `GSUB`,
     /// ZWJ is skipped in input unless the feature joins manually and ZWNJ
-    /// only in context; in `GPOS` both are, and hidden glyphs too.
+    /// only in context; in `GPOS` both are, and hidden glyphs too. A
+    /// per-syllable lookup matches input, backtrack, and lookahead within
+    /// the current glyph's syllable, as DirectWrite and HarfBuzz do.
     pub fn new(context: &Context, context_match: bool) -> Matcher {
         let gpos = context.t.which == GPOS;
+        let syllable = if context.s.per_syllable {
+            context
+                .buffer
+                .info
+                .get(context.buffer.idx)
+                .map_or(0, |info| info.syllable)
+        } else {
+            0
+        };
         Matcher {
             lookup_props: context.s.lookup_props,
             mask: if context_match {
@@ -179,6 +195,7 @@ impl Matcher {
             ignore_zwnj: gpos || (context_match && context.s.auto_zwnj),
             ignore_zwj: context_match || context.s.auto_zwj,
             ignore_hidden: gpos,
+            syllable,
         }
     }
 
@@ -210,7 +227,9 @@ impl Matcher {
         if skip == Skip::Yes {
             return Step::Skip;
         }
-        let matched = if info.mask & self.mask == 0 {
+        let matched = if info.mask & self.mask == 0
+            || (self.syllable != 0 && info.syllable != self.syllable)
+        {
             Some(false)
         } else {
             matches.map(|f| f(info))

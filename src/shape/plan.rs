@@ -204,6 +204,8 @@ mod fflag {
     pub const MANUAL_ZWJ: u8 = 0x08;
     pub const GLOBAL_SEARCH: u8 = 0x10;
     pub const RANDOM: u8 = 0x20;
+    /// The feature's lookups match within the current glyph's syllable.
+    pub const PER_SYLLABLE: u8 = 0x40;
 }
 
 /// The largest feature value, and the bits it takes.
@@ -236,6 +238,7 @@ pub struct FeatureMap {
     auto_zwnj: bool,
     auto_zwj: bool,
     random: bool,
+    per_syllable: bool,
 }
 
 /// A lookup to apply and the glyphs it applies to.
@@ -246,6 +249,7 @@ pub struct LookupMap {
     pub auto_zwnj: bool,
     pub auto_zwj: bool,
     pub random: bool,
+    pub per_syllable: bool,
 }
 
 /// A compiled plan.
@@ -629,6 +633,7 @@ pub fn build(
             auto_zwnj: info.flags & fflag::MANUAL_ZWNJ == 0,
             auto_zwj: info.flags & fflag::MANUAL_ZWJ == 0,
             random: info.flags & fflag::RANDOM != 0,
+            per_syllable: info.flags & fflag::PER_SYLLABLE != 0,
         });
     }
     features.sort_by_key(|f| f.tag);
@@ -671,6 +676,7 @@ pub fn build(
                             auto_zwnj: true,
                             auto_zwj: true,
                             random: false,
+                            per_syllable: false,
                         },
                     );
                 }
@@ -686,6 +692,8 @@ pub fn build(
                             auto_zwnj: feature.auto_zwnj,
                             auto_zwj: feature.auto_zwj,
                             random: feature.random,
+                            // Syllables bound `GSUB` lookups only.
+                            per_syllable: feature.per_syllable && table == GSUB,
                         },
                     );
                 }

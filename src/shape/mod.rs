@@ -615,6 +615,7 @@ fn apply_lookups(
             context.s.auto_zwj = lookup.auto_zwj;
             context.s.auto_zwnj = lookup.auto_zwnj;
             context.s.random = lookup.random;
+            context.s.per_syllable = lookup.per_syllable;
             context.s.last_base = None;
             context.s.last_base_until = 0;
             apply::apply_string(&mut context, lookup.index);
