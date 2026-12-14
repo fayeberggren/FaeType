@@ -7,7 +7,7 @@
 //! are in font units; an anchor's contour point (format 2) is not read,
 //! as no outline is hinted, so its coordinates apply.
 
-use crate::tables::layout::{self, flag, offset16};
+use crate::tables::layout::{flag, offset16};
 use crate::tables::{Result, from, i16_at, round, slice, u16_at};
 
 use super::apply::{self, Context, Matcher, Step};
@@ -91,7 +91,7 @@ fn apply_value(
 /// O(log n).
 fn covered(context: &Context, data: &[u8]) -> Result<Option<u16>> {
     let coverage = offset16(data, 2)?.unwrap_or(&[]);
-    Ok(layout::coverage(coverage, context.buffer.cur().glyph))
+    Ok(context.t.coverage(coverage, context.buffer.cur().glyph))
 }
 
 /// Type 1. O(1).
@@ -168,8 +168,8 @@ fn pair(context: &mut Context, data: &[u8]) -> Result<bool> {
             let second_classes = offset16(data, 10)?.unwrap_or(&[]);
             let class1_count = u16_at(data, 12)?;
             let class2_count = u16_at(data, 14)?;
-            let class1 = layout::class(first_classes, context.buffer.cur().glyph);
-            let class2 = layout::class(second_classes, second_glyph);
+            let class1 = context.t.class(first_classes, context.buffer.cur().glyph);
+            let class2 = context.t.class(second_classes, second_glyph);
             if class1 >= class1_count || class2 >= class2_count {
                 return Ok(false);
             }
@@ -229,7 +229,7 @@ fn cursive(context: &mut Context, data: &[u8]) -> Result<bool> {
     let coverage = offset16(data, 2)?.unwrap_or(&[]);
     let count = u16_at(data, 4)?;
     let record = |glyph: u16| -> Result<Option<(u16, u16)>> {
-        match layout::coverage(coverage, glyph) {
+        match context.t.coverage(coverage, glyph) {
             Some(index) if index < count => {
                 let at = 6 + 4 * usize::from(index);
                 Ok(Some((u16_at(data, at)?, u16_at(data, at + 2)?)))
@@ -464,7 +464,7 @@ fn find_base(
         let mut step = matcher.step(&context.t, info, None);
         if step == Step::Match
             && !accept(&context.buffer.info, j - 1)
-            && layout::coverage(coverage, info.glyph).is_none()
+            && context.t.coverage(coverage, info.glyph).is_none()
         {
             step = Step::Skip;
         }
@@ -494,7 +494,10 @@ fn mark_base(context: &mut Context, data: &[u8]) -> Result<bool> {
     let Some(base) = find_base(context, base_coverage, accept_base) else {
         return Ok(false);
     };
-    let Some(base_index) = layout::coverage(base_coverage, context.buffer.info[base].glyph) else {
+    let Some(base_index) = context
+        .t
+        .coverage(base_coverage, context.buffer.info[base].glyph)
+    else {
         return Ok(false);
     };
     let classes = u16_at(data, 6)?;
@@ -523,7 +526,7 @@ fn mark_ligature(context: &mut Context, data: &[u8]) -> Result<bool> {
         return Ok(false);
     };
     let base_info = context.buffer.info[base];
-    let Some(lig_index) = layout::coverage(ligature_coverage, base_info.glyph) else {
+    let Some(lig_index) = context.t.coverage(ligature_coverage, base_info.glyph) else {
         return Ok(false);
     };
     let classes = u16_at(data, 6)?;
@@ -585,7 +588,7 @@ fn mark_mark(context: &mut Context, data: &[u8]) -> Result<bool> {
         return Ok(false);
     }
     let mark2_coverage = offset16(data, 4)?.unwrap_or(&[]);
-    let Some(mark2_index) = layout::coverage(mark2_coverage, previous.glyph) else {
+    let Some(mark2_index) = context.t.coverage(mark2_coverage, previous.glyph) else {
         return Ok(false);
     };
     let classes = u16_at(data, 6)?;

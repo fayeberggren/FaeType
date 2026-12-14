@@ -221,6 +221,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
             data: &data[prepared.range.clone()],
             lookups: &prepared.lookups,
             gdef,
+            found: &layout.found,
             store,
             scalars,
             ppem: run.size,
@@ -253,7 +254,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
     for info in &mut buffer.info {
         digest.add(info.glyph);
         info.glyph_props = if gdef.has_glyph_classes() {
-            glyph_props(&gdef, info.glyph)
+            apply::glyph_props(&gdef, &layout.found, info.glyph)
         } else {
             0
         };
@@ -264,7 +265,14 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
     }
     match (&morx, plan.apply_morx) {
         (Some(morx), true) => {
-            aat::substitute(morx, &plan.morx_flags, gdef, face.glyph_count, &mut buffer);
+            aat::substitute(
+                morx,
+                &plan.morx_flags,
+                gdef,
+                &layout.found,
+                face.glyph_count,
+                &mut buffer,
+            );
             if plan.apply_gpos {
                 remove_deleted_glyphs(&mut buffer);
                 // GPOS sees the glyphs `morx` made.
@@ -282,6 +290,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
                 data: &[],
                 lookups: &[],
                 gdef,
+                found: &layout.found,
                 store,
                 scalars,
                 ppem: run.size,
@@ -356,6 +365,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
                 data: &[],
                 lookups: &[],
                 gdef,
+                found: &layout.found,
                 store,
                 scalars,
                 ppem: run.size,
@@ -401,17 +411,6 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
             })
             .collect(),
         units_per_em: face.units_per_em(),
-    }
-}
-
-/// The `GDEF` properties of `glyph`. O(log n).
-fn glyph_props(gdef: &Gdef, glyph: u16) -> u16 {
-    use crate::tables::layout::glyph_class;
-    match gdef.glyph_class(glyph) {
-        glyph_class::BASE => gprops::BASE_GLYPH,
-        glyph_class::LIGATURE => gprops::LIGATURE,
-        glyph_class::MARK => gprops::MARK | (gdef.mark_class(glyph) << 8),
-        _ => 0,
     }
 }
 

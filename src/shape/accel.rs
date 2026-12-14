@@ -1,12 +1,14 @@
 //! What shaping prepares once per face (`docs/design.md`, Shaping):
 //! `GDEF`, the lookups of `GSUB` and `GPOS` with their subtables resolved
 //! through extensions, each subtable and lookup with a coverage digest,
-//! the `kern` and `morx`
-//! tables, and the plans built for the face, so a shaping call reads them
-//! without parsing. A malformed `GSUB`, `GPOS`, or `GDEF` header leaves
-//! that table out for the face; a malformed lookup has no subtables.
+//! the `kern` and `morx` tables, and the plans built for the face, so a
+//! shaping call reads them without parsing; and what shaping calls have
+//! found in the face's tables, kept for later calls ([`Found`]). A
+//! malformed `GSUB`, `GPOS`, or `GDEF` header leaves that table out for
+//! the face; a malformed lookup has no subtables.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::tables::layout::{self, Gdef, Table, flag};
@@ -109,11 +111,119 @@ pub struct Layout {
     pub tables: [Option<LookupTable>; 2],
     pub kern: Option<Range<usize>>,
     pub morx: Option<Range<usize>>,
+    pub found: Found,
     plans: Mutex<Vec<Arc<Plan>>>,
 }
 
 pub const GSUB: usize = 0;
 pub const GPOS: usize = 1;
+/// The table [`Found`] keys `GDEF`'s searches by, after `GSUB` and
+/// `GPOS`.
+pub const GDEF: usize = 2;
+
+/// What a search in a table finds for a glyph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    /// A coverage table's index of the glyph, if it covers it.
+    Coverage,
+    /// A class definition's class of the glyph.
+    Class,
+    /// The glyph's `GDEF` properties, keyed at offset 0.
+    Props,
+}
+
+/// The entries of [`Found`]'s caches, as powers of two.
+const GLYPH_BITS: u32 = 9;
+const SEARCH_BITS: u32 = 12;
+/// The longest table offset a search entry holds, in bits.
+const OFFSET_BITS: u32 = 26;
+/// An entry's mark of holding a key, so the zeroed entry holds none.
+const FULL: u64 = 1 << 63;
+
+/// Direct-mapped caches of what shaping finds in a face's tables, kept
+/// between calls: characters' glyphs in `cmap`, and glyphs' coverage
+/// indices and classes in `GSUB`, `GPOS`, and `GDEF`. Each entry is one
+/// atomic word holding its key with its value, so threads shaping with
+/// the face share the caches without locks; a key that collides replaces
+/// the entry before it, and a race at worst repeats a search.
+pub struct Found {
+    /// The full mark, the character in bits 17 to 37, whether it has a
+    /// glyph in bit 16, and the glyph.
+    glyphs: Box<[AtomicU64]>,
+    /// The full mark, the table in bits 61 and 62, the search in bits 59
+    /// and 60, the offset of the searched data in its table in bits 33 to
+    /// 58, the glyph in bits 17 to 32, and the 17-bit result.
+    searches: Box<[AtomicU64]>,
+}
+
+impl std::fmt::Debug for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Found").finish_non_exhaustive()
+    }
+}
+
+impl Default for Found {
+    fn default() -> Found {
+        let entries = |bits: u32| (0..1usize << bits).map(|_| AtomicU64::new(0)).collect();
+        Found {
+            glyphs: entries(GLYPH_BITS),
+            searches: entries(SEARCH_BITS),
+        }
+    }
+}
+
+/// The entry a key with its value cleared takes in a cache of `bits` bits,
+/// by Fibonacci hashing. O(1).
+fn slot(key: u64, bits: u32) -> usize {
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize
+}
+
+impl Found {
+    /// The glyph of `c`, from the cache or else from `find`, which it
+    /// keeps. O(1) besides `find`.
+    pub fn glyph(&self, c: char, find: impl FnOnce() -> Option<u16>) -> Option<u16> {
+        let key = FULL | u64::from(c) << 17;
+        let entry = &self.glyphs[slot(key, GLYPH_BITS)];
+        let held = entry.load(Ordering::Relaxed);
+        if held & !0x1_FFFF == key {
+            return (held & 0x1_0000 != 0).then_some(held as u16);
+        }
+        let glyph = find();
+        let value = glyph.map_or(0, |glyph| 0x1_0000 | u64::from(glyph));
+        entry.store(key | value, Ordering::Relaxed);
+        glyph
+    }
+
+    /// The 17-bit result of `search` for `glyph` in the data at `offset`
+    /// of `table` that reaches the table's end, from the cache or else
+    /// from `find`, which it keeps; `find`'s alone for an offset past
+    /// [`OFFSET_BITS`]. O(1) besides `find`.
+    pub fn search(
+        &self,
+        table: usize,
+        search: Search,
+        offset: usize,
+        glyph: u16,
+        find: impl FnOnce() -> u32,
+    ) -> u32 {
+        if offset >> OFFSET_BITS != 0 {
+            return find();
+        }
+        let key = FULL
+            | (table as u64) << 61
+            | (search as u64) << 59
+            | (offset as u64) << 33
+            | u64::from(glyph) << 17;
+        let entry = &self.searches[slot(key, SEARCH_BITS)];
+        let held = entry.load(Ordering::Relaxed);
+        if held & !0x1_FFFF == key {
+            return (held & 0x1_FFFF) as u32;
+        }
+        let value = find() & 0x1_FFFF;
+        entry.store(key | u64::from(value), Ordering::Relaxed);
+        value
+    }
+}
 
 /// The range of `table` in `font`'s bytes.
 fn range_of(font: &Font, table: &[u8]) -> Range<usize> {
@@ -146,6 +256,7 @@ impl Layout {
             tables: [prepare(b"GSUB", GSUB), prepare(b"GPOS", GPOS)],
             kern: font.table(Tag::new(b"kern")).map(|t| range_of(font, t)),
             morx: font.table(Tag::new(b"morx")).map(|t| range_of(font, t)),
+            found: Found::default(),
             plans: Mutex::new(Vec::new()),
         }
     }
@@ -283,5 +394,37 @@ mod tests {
         lookup.add_digest(&none);
         assert!(lookup.may_have(5) && lookup.may_have(7));
         assert!(!lookup.may_have(300));
+    }
+
+    #[test]
+    fn found_keeps_each_key_apart() {
+        let found = Found::default();
+        let searches = std::cell::Cell::new(0);
+        let search = |table, search, offset, glyph, value| {
+            found.search(table, search, offset, glyph, || {
+                searches.set(searches.get() + 1);
+                value
+            })
+        };
+        assert_eq!(search(GSUB, Search::Coverage, 10, 5, 0x1_0003), 0x1_0003);
+        assert_eq!(search(GSUB, Search::Coverage, 10, 5, 0), 0x1_0003);
+        assert_eq!(searches.get(), 1);
+        // Another table, search, offset, or glyph is another key.
+        assert_eq!(search(GPOS, Search::Coverage, 10, 5, 7), 7);
+        assert_eq!(search(GSUB, Search::Class, 10, 5, 8), 8);
+        assert_eq!(search(GSUB, Search::Coverage, 12, 5, 9), 9);
+        assert_eq!(search(GSUB, Search::Coverage, 10, 6, 0x1_FFFF), 0x1_FFFF);
+        assert_eq!(search(GDEF, Search::Props, 0, 5, 0x0A), 0x0A);
+        assert_eq!(searches.get(), 6);
+        // An offset past what an entry holds is searched every time.
+        let far = 1 << OFFSET_BITS;
+        assert_eq!(search(GSUB, Search::Coverage, far, 5, 1), 1);
+        assert_eq!(search(GSUB, Search::Coverage, far, 5, 2), 2);
+        assert_eq!(searches.get(), 8);
+        // Characters keep their glyph or its absence.
+        assert_eq!(found.glyph('a', || Some(0)), Some(0));
+        assert_eq!(found.glyph('a', || None), Some(0));
+        assert_eq!(found.glyph('\u{10FFFF}', || None), None);
+        assert_eq!(found.glyph('\u{10FFFF}', || Some(4)), None);
     }
 }

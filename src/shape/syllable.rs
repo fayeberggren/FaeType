@@ -227,6 +227,7 @@ mod tests {
             data: &[],
             lookups: &[],
             gdef: Gdef::default(),
+            found: &Default::default(),
             store: None,
             scalars: &[],
             ppem: 0,

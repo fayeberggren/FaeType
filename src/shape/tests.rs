@@ -1106,6 +1106,41 @@ fn universal_broken_clusters_take_their_dotted_circle_before_ccmp() {
 }
 
 #[test]
+fn searches_are_kept_only_for_data_that_reaches_the_tables_end() {
+    use super::accel::{Found, GSUB};
+    use super::apply::Tables;
+    use crate::tables::layout::Gdef;
+
+    // A table of 4 bytes, then a coverage of five glyphs; the coverage
+    // cut short of its last glyph is another table's view of it.
+    let mut data = vec![0; 4];
+    data.extend(coverage1(&[3, 7, 9, 200, 300]));
+    data.extend(classes2(&[(1, 4, 7), (20, 30, 5)]));
+    let classes_at = 4 + coverage1(&[3, 7, 9, 200, 300]).len();
+    let found = Found::default();
+    let t = Tables {
+        which: GSUB,
+        data: &data,
+        lookups: &[],
+        gdef: Gdef::default(),
+        found: &found,
+        store: None,
+        scalars: &[],
+        ppem: 0,
+        upem: 1000,
+    };
+    let whole = &data[4..];
+    let cut = &data[4..classes_at - 2];
+    for _ in 0..2 {
+        assert_eq!(t.coverage(whole, 300), Some(4));
+        assert_eq!(t.coverage(cut, 300), None);
+        assert_eq!(t.coverage(cut, 9), Some(2));
+        assert_eq!(t.class(&data[classes_at..], 25), 5);
+        assert_eq!(t.class(&data[classes_at..data.len() - 2], 25), 0);
+    }
+}
+
+#[test]
 fn would_apply_matches_whole_sequences_with_or_without_context() {
     use super::accel::GSUB;
     use super::apply::Tables;
@@ -1146,6 +1181,7 @@ fn would_apply_matches_whole_sequences_with_or_without_context() {
         data: &face.font().data()[prepared.range.clone()],
         lookups: &prepared.lookups,
         gdef: Default::default(),
+        found: &face.layout().found,
         store: None,
         scalars: &[],
         ppem: 0,

@@ -530,6 +530,7 @@ mod tests {
             data: &[],
             lookups: &[],
             gdef: Default::default(),
+            found: &Default::default(),
             store: None,
             scalars: &[],
             ppem: 0,

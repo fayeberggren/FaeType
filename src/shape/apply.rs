@@ -13,7 +13,7 @@ use crate::tables::layout::{self, Gdef, flag};
 use crate::tables::var::Store;
 use crate::tables::{Result, u16_at};
 
-use super::accel::{Digest, GPOS, GSUB, LookupInfo};
+use super::accel::{Digest, Found, GDEF, GPOS, GSUB, LookupInfo, Search};
 use super::buffer::{Buffer, GlyphInfo, gprops};
 use super::{gpos, gsub};
 
@@ -21,14 +21,16 @@ use super::{gpos, gsub};
 pub const MAX_NESTING: u32 = 64;
 pub const MAX_CONTEXT: usize = 64;
 
-/// What lookups read: the table, its prepared lookups, `GDEF`, and the
-/// instance's variation scalars and size.
+/// What lookups read: the table, its prepared lookups, `GDEF`, the
+/// face's cache of searches, and the instance's variation scalars and
+/// size.
 pub struct Tables<'a> {
     /// `GSUB` or `GPOS`.
     pub which: usize,
     pub data: &'a [u8],
     pub lookups: &'a [LookupInfo],
     pub gdef: Gdef<'a>,
+    pub found: &'a Found,
     pub store: Option<Store<'a>>,
     pub scalars: &'a [f32],
     pub ppem: u16,
@@ -56,14 +58,49 @@ impl Tables<'_> {
         true
     }
 
-    /// The `GDEF` properties of `glyph`. O(log n).
+    /// The `GDEF` properties of `glyph`. O(log n), O(1) when the face's
+    /// cache holds them.
     pub fn glyph_props(&self, glyph: u16) -> u16 {
-        match self.gdef.glyph_class(glyph) {
-            layout::glyph_class::BASE => gprops::BASE_GLYPH,
-            layout::glyph_class::LIGATURE => gprops::LIGATURE,
-            layout::glyph_class::MARK => gprops::MARK | (self.gdef.mark_class(glyph) << 8),
-            _ => 0,
+        glyph_props(&self.gdef, self.found, glyph)
+    }
+
+    /// The coverage index of `glyph` in `coverage`, as
+    /// [`layout::coverage`] finds it. O(log n), O(1) when the face's cache
+    /// holds it.
+    pub fn coverage(&self, coverage: &[u8], glyph: u16) -> Option<u16> {
+        let find = || layout::coverage(coverage, glyph);
+        let Some(offset) = self.offset(coverage) else {
+            return find();
+        };
+        let found = self
+            .found
+            .search(self.which, Search::Coverage, offset, glyph, || {
+                find().map_or(0, |index| 0x1_0000 | u32::from(index))
+            });
+        (found & 0x1_0000 != 0).then_some(found as u16)
+    }
+
+    /// The class of `glyph` in class definition `classes`, as
+    /// [`layout::class`] finds it. O(log n), O(1) when the face's cache
+    /// holds it.
+    pub fn class(&self, classes: &[u8], glyph: u16) -> u16 {
+        let find = || layout::class(classes, glyph);
+        match self.offset(classes) {
+            Some(offset) => self
+                .found
+                .search(self.which, Search::Class, offset, glyph, || {
+                    u32::from(find())
+                }) as u16,
+            None => find(),
         }
+    }
+
+    /// The offset of `part` in the table when it runs to the table's end,
+    /// as every offset's data does, so that it alone keys a search of it.
+    /// O(1).
+    fn offset(&self, part: &[u8]) -> Option<usize> {
+        let offset = (part.as_ptr() as usize).wrapping_sub(self.data.as_ptr() as usize);
+        (offset <= self.data.len() && self.data.len() - offset == part.len()).then_some(offset)
     }
 
     /// A device or variation index table's delta at offset `offset` of
@@ -87,6 +124,19 @@ impl Tables<'_> {
     pub fn use_devices(&self) -> bool {
         self.ppem != 0 || !self.scalars.is_empty()
     }
+}
+
+/// The `GDEF` properties of `glyph`: its class bits, and a mark's
+/// attachment class above them, kept in the face's cache. O(log n), O(1)
+/// when the cache holds them.
+pub fn glyph_props(gdef: &Gdef, found: &Found, glyph: u16) -> u16 {
+    let find = || match gdef.glyph_class(glyph) {
+        layout::glyph_class::BASE => gprops::BASE_GLYPH,
+        layout::glyph_class::LIGATURE => gprops::LIGATURE,
+        layout::glyph_class::MARK => gprops::MARK | (gdef.mark_class(glyph) << 8),
+        _ => 0,
+    };
+    found.search(GDEF, Search::Props, 0, glyph, || u32::from(find())) as u16
 }
 
 /// The lookup being applied and its settings.
@@ -321,22 +371,24 @@ impl Sequence<'_> {
         self.values.is_empty()
     }
 
-    /// Whether `info` matches value `k`. O(log n).
-    pub fn matches(&self, k: usize, info: &GlyphInfo) -> bool {
-        self.matches_glyph(k, info.glyph)
+    /// Whether `info` matches value `k`, its classes or coverages in
+    /// `t`. O(log n).
+    pub fn matches(&self, t: &Tables, k: usize, info: &GlyphInfo) -> bool {
+        self.matches_glyph(t, k, info.glyph)
     }
 
-    /// Whether `glyph` matches value `k`. O(log n).
-    pub fn matches_glyph(&self, k: usize, glyph: u16) -> bool {
+    /// Whether `glyph` matches value `k`, its classes or coverages in
+    /// `t`. O(log n).
+    pub fn matches_glyph(&self, t: &Tables, k: usize, glyph: u16) -> bool {
         let Ok(value) = u16_at(self.values, 2 * k) else {
             return false;
         };
         match self.kind {
             Values::Glyphs => glyph == value,
-            Values::Classes(classes) => layout::class(classes, glyph) == value,
+            Values::Classes(classes) => t.class(classes, glyph) == value,
             Values::Coverages(base) => base
                 .get(usize::from(value)..)
-                .and_then(|coverage| layout::coverage(coverage, glyph))
+                .and_then(|coverage| t.coverage(coverage, glyph))
                 .is_some(),
         }
     }
@@ -502,7 +554,7 @@ impl Context<'_, '_> {
                 &matcher,
                 at,
                 end,
-                Some(&|info: &GlyphInfo| input.matches(i - 1, info)),
+                Some(&|info: &GlyphInfo| input.matches(&self.t, i - 1, info)),
             );
             at = found?;
             self.s.positions.push(at);
@@ -642,7 +694,7 @@ impl Context<'_, '_> {
                 self.buffer,
                 &matcher,
                 at,
-                Some(&|info: &GlyphInfo| backtrack_values.matches(i, info)),
+                Some(&|info: &GlyphInfo| backtrack_values.matches(&self.t, i, info)),
             );
             at = found?;
         }
@@ -669,7 +721,7 @@ impl Context<'_, '_> {
                 &matcher,
                 at,
                 end,
-                Some(&|info: &GlyphInfo| lookahead.matches(i, info)),
+                Some(&|info: &GlyphInfo| lookahead.matches(&self.t, i, info)),
             );
             at = found?;
         }
@@ -806,14 +858,14 @@ impl Context<'_, '_> {
             1 | 2 => {
                 let format = u16_at(data, 0)?;
                 let coverage = layout::offset16(data, 2)?.unwrap_or(&[]);
-                let Some(index) = layout::coverage(coverage, glyph) else {
+                let Some(index) = self.t.coverage(coverage, glyph) else {
                     return Ok(false);
                 };
                 let (set_index, kind, sets_at) = if format == 1 {
                     (index, Values::Glyphs, 4)
                 } else {
                     let classes = layout::offset16(data, 4)?.unwrap_or(&[]);
-                    (layout::class(classes, glyph), Values::Classes(classes), 6)
+                    (self.t.class(classes, glyph), Values::Classes(classes), 6)
                 };
                 let set_count = u16_at(data, sets_at)?;
                 if set_index >= set_count {
@@ -848,7 +900,7 @@ impl Context<'_, '_> {
                 }
                 let coverages = crate::tables::slice(data, 6, 2 * glyphs)?;
                 let first = layout::offset16(data, 6)?.unwrap_or(&[]);
-                if layout::coverage(first, glyph).is_none() {
+                if self.t.coverage(first, glyph).is_none() {
                     return Ok(false);
                 }
                 let records = crate::tables::slice(data, 6 + 2 * glyphs, 4 * records)?;
@@ -870,7 +922,7 @@ impl Context<'_, '_> {
         match format {
             1 | 2 => {
                 let coverage = layout::offset16(data, 2)?.unwrap_or(&[]);
-                let Some(index) = layout::coverage(coverage, glyph) else {
+                let Some(index) = self.t.coverage(coverage, glyph) else {
                     return Ok(false);
                 };
                 let (set_index, kinds, sets_at) = if format == 1 {
@@ -879,7 +931,7 @@ impl Context<'_, '_> {
                     let classes = |at| layout::offset16(data, at).map(|c| c.unwrap_or(&[]));
                     let (b, i, l) = (classes(4)?, classes(6)?, classes(8)?);
                     (
-                        layout::class(i, glyph),
+                        self.t.class(i, glyph),
                         [Values::Classes(b), Values::Classes(i), Values::Classes(l)],
                         10,
                     )
@@ -950,7 +1002,7 @@ impl Context<'_, '_> {
                 let first = u16_at(input, 0)?;
                 let covered = data
                     .get(usize::from(first)..)
-                    .and_then(|coverage| layout::coverage(coverage, glyph))
+                    .and_then(|coverage| self.t.coverage(coverage, glyph))
                     .is_some();
                 if !covered {
                     return Ok(false);

@@ -14,7 +14,8 @@ use crate::tables::morx::{
 use crate::tables::{Result, from, slice, u16_at, u32_at};
 use crate::unicode::props::GeneralCategory;
 
-use super::apply::MAX_CONTEXT;
+use super::accel::Found;
+use super::apply::{MAX_CONTEXT, glyph_props};
 use super::buffer::{Buffer, GlyphInfo, uflag};
 
 /// The AAT feature type of language tags.
@@ -47,6 +48,7 @@ pub fn chain_flags(morx: &Morx, ltag: Option<&[u8]>, language: &str) -> Vec<u32>
 struct Context<'a, 'b> {
     buffer: &'b mut Buffer,
     gdef: Gdef<'a>,
+    found: &'a Found,
     glyph_count: u16,
 }
 
@@ -54,14 +56,15 @@ impl Context<'_, '_> {
     /// Marks `info` deleted when `glyph` is the deleted glyph, and gives
     /// it `glyph`'s `GDEF` properties: also for a deleted glyph when
     /// `both`, as replacements do, and otherwise only for others, as
-    /// insertions do. O(log n) for `GDEF`'s class ranges.
+    /// insertions do. O(log n) for `GDEF`'s class ranges, O(1) when the
+    /// face's cache holds them.
     fn set_glyph(&self, info: &mut GlyphInfo, glyph: u16, both: bool) {
         let deleted = glyph == DELETED_GLYPH;
         if deleted {
             set_deleted(info);
         }
         if (both || !deleted) && self.gdef.has_glyph_classes() {
-            info.glyph_props = super::glyph_props(&self.gdef, glyph);
+            info.glyph_props = glyph_props(&self.gdef, self.found, glyph);
         }
     }
 
@@ -125,10 +128,18 @@ pub fn is_deleted(info: &GlyphInfo) -> bool {
 
 /// Applies `morx`'s chains with `flags` to the run, which is in logical
 /// order. O(chains × subtables × n), within the operation budget.
-pub fn substitute(morx: &Morx, flags: &[u32], gdef: Gdef, glyph_count: u16, buffer: &mut Buffer) {
+pub fn substitute(
+    morx: &Morx,
+    flags: &[u32],
+    gdef: Gdef,
+    found: &Found,
+    glyph_count: u16,
+    buffer: &mut Buffer,
+) {
     let mut context = Context {
         buffer,
         gdef,
+        found,
         glyph_count,
     };
     let backward = context.buffer.direction.is_backward();

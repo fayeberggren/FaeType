@@ -4,7 +4,7 @@
 //! HarfBuzz applies them. Extensions are resolved when the face's lookups
 //! are prepared.
 
-use crate::tables::layout::{self, offset16};
+use crate::tables::layout::offset16;
 use crate::tables::{Result, slice, u16_at};
 
 use super::apply::{Context, MAX_CONTEXT, MAX_NESTING, Sequence, Tables, Values};
@@ -30,7 +30,7 @@ pub fn apply(context: &mut Context, kind: u16, data: &[u8]) -> Result<bool> {
 /// O(log n).
 fn covered(context: &Context, data: &[u8]) -> Result<Option<u16>> {
     let coverage = offset16(data, 2)?.unwrap_or(&[]);
-    Ok(layout::coverage(coverage, context.buffer.cur().glyph))
+    Ok(context.t.coverage(coverage, context.buffer.cur().glyph))
 }
 
 /// Type 1. O(log n).
@@ -259,12 +259,13 @@ pub fn would_apply(
         let Some(data) = t.data.get(subtable.offset as usize..) else {
             return false;
         };
-        would_apply_subtable(lookup.kind, data, glyphs, zero_context, rules).unwrap_or(false)
+        would_apply_subtable(t, lookup.kind, data, glyphs, zero_context, rules).unwrap_or(false)
     })
 }
 
 /// [`would_apply`] for one subtable of type `kind`. O(rules × glyphs).
 fn would_apply_subtable(
+    t: &Tables,
     kind: u16,
     data: &[u8],
     glyphs: &[u16],
@@ -274,7 +275,7 @@ fn would_apply_subtable(
     let format = u16_at(data, 0)?;
     let coverage_index = |data: &[u8], at: usize| -> Result<Option<u16>> {
         let coverage = offset16(data, at)?.unwrap_or(&[]);
-        Ok(layout::coverage(coverage, glyphs[0]))
+        Ok(t.coverage(coverage, glyphs[0]))
     };
     match (kind, format) {
         (1, 1 | 2) | (2 | 3 | 8, 1) => Ok(glyphs.len() == 1 && coverage_index(data, 2)?.is_some()),
@@ -300,7 +301,7 @@ fn would_apply_subtable(
                     kind: Values::Glyphs,
                     values: slice(ligature, 4, 2 * (glyphs.len() - 1))?,
                 };
-                if matches_rest(&input, glyphs) {
+                if matches_rest(t, &input, glyphs) {
                     return Ok(true);
                 }
             }
@@ -319,7 +320,7 @@ fn would_apply_subtable(
                 let classes = offset16(data, if chained { 6 } else { 4 })?.unwrap_or(&[]);
                 let sets_at = if chained { 10 } else { 6 };
                 (
-                    layout::class(classes, glyphs[0]),
+                    t.class(classes, glyphs[0]),
                     Values::Classes(classes),
                     sets_at,
                 )
@@ -360,7 +361,7 @@ fn would_apply_subtable(
                     kind: input_kind,
                     values,
                 };
-                if matches_rest(&input, glyphs) {
+                if matches_rest(t, &input, glyphs) {
                     return Ok(true);
                 }
             }
@@ -380,7 +381,7 @@ fn would_apply_subtable(
             Ok(glyphs
                 .iter()
                 .enumerate()
-                .all(|(k, &glyph)| input.matches_glyph(k, glyph)))
+                .all(|(k, &glyph)| input.matches_glyph(t, k, glyph)))
         }
         (6, 3) => {
             *rules += 1;
@@ -401,16 +402,16 @@ fn would_apply_subtable(
             Ok(glyphs
                 .iter()
                 .enumerate()
-                .all(|(k, &glyph)| input.matches_glyph(k, glyph)))
+                .all(|(k, &glyph)| input.matches_glyph(t, k, glyph)))
         }
         _ => Ok(false),
     }
 }
 
 /// Whether `glyphs` after the first match `input`'s values. O(glyphs).
-fn matches_rest(input: &Sequence, glyphs: &[u16]) -> bool {
+fn matches_rest(t: &Tables, input: &Sequence, glyphs: &[u16]) -> bool {
     glyphs[1..]
         .iter()
         .enumerate()
-        .all(|(k, &glyph)| input.matches_glyph(k, glyph))
+        .all(|(k, &glyph)| input.matches_glyph(t, k, glyph))
 }

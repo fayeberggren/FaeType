@@ -31,9 +31,11 @@ use super::universal;
 /// `HB_OT_SHAPE_MAX_COMBINING_MARKS`.
 const MAX_COMBINING_MARKS: usize = 32;
 
-/// The nominal glyph of `codepoint`. O(log s).
+/// The nominal glyph of `codepoint`, kept in the face's cache. O(log s),
+/// O(1) when the cache holds it.
 pub fn nominal(face: &Face, codepoint: u32) -> Option<u16> {
-    face.cmap_glyph(char::from_u32(codepoint)?)
+    let c = char::from_u32(codepoint)?;
+    face.layout().found.glyph(c, || face.cmap_glyph(c))
 }
 
 /// The glyph of `codepoint` followed by variation selector `selector`.
