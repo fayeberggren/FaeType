@@ -232,22 +232,24 @@ fn counted_outline(
         *work += steps as u64;
     }
     let limit = f64::from(style.miter_limit);
+    let round = Round::new(half, tolerance);
+    let smooth = Round::new(half, tolerance * (1.0 - CUBIC_SHARE));
+    // A turn adds at most its arc's segments and 3 points; the most arc
+    // segments are a reversal's at the finer tolerance.
+    let step = 3 * (smooth.segments(PI) + 3) + 2;
     let mut outliner = Outliner {
         half,
         cap: style.cap,
         join: style.join,
         limit: if limit >= 0.0 { limit } else { 4.0 },
-        tolerance,
-        smooth: tolerance * (1.0 - CUBIC_SHARE),
+        round,
+        smooth,
+        cap_arc: round.turn(-PI),
         contours: Vec::new(),
         points: 0,
-        step: 0,
+        step,
         overflow: false,
     };
-    // A turn adds at most its arc's segments and 3 points; the most arc
-    // segments are a reversal's at the finer tolerance.
-    let arc = outliner.arc_segments(PI, outliner.smooth);
-    outliner.step = 3 * (arc + 3) + 2;
     for subpath in &subpaths {
         match &pattern {
             Some(pattern) => dash(subpath, pattern, &mut outliner),
@@ -753,8 +755,72 @@ impl Cutter<'_> {
 enum Shape {
     Miter,
     Bevel,
-    /// A round join flattened within this tolerance.
-    Round(f64),
+    /// A round join flattened as this arc.
+    Round(Round),
+}
+
+/// A circular arc at half the width flattened within a tolerance: the
+/// angle one segment turns at most, ⌈θ / (2 acos(1 − tol / r))⌉ segments
+/// for a turn θ, or `None` when r ≤ tol / 2 and every arc takes one; and
+/// the largest |cross| / dot of unit directions, the tangent of their
+/// turn, that certainly turns within one segment, 0 for none.
+#[derive(Clone, Copy)]
+struct Round {
+    step: Option<f64>,
+    single: f64,
+}
+
+impl Round {
+    /// The arc at half width `half` within `tolerance`. O(1).
+    fn new(half: f64, tolerance: f64) -> Round {
+        if half <= tolerance * 0.5 {
+            return Round {
+                step: None,
+                single: f64::INFINITY,
+            };
+        }
+        let step = 2.0 * (1.0 - tolerance / half).acos();
+        // A tangent 2⁻²⁰ short of the step's keeps a turn 2⁻²¹ tan(step)
+        // cos²(step) short of it, far more than its arctangent's error,
+        // where the step is not near a right angle.
+        let single = if step < 1.5 {
+            step.tan() * (1.0 - 1.0 / f64::from(1u32 << 20))
+        } else {
+            0.0
+        };
+        Round {
+            step: Some(step),
+            single,
+        }
+    }
+
+    /// The segments of an arc of `angle` radians, at least one. O(1).
+    fn segments(self, angle: f64) -> usize {
+        match self.step {
+            None => 1,
+            Some(step) => ((angle.abs() / step).ceil() as usize).max(1),
+        }
+    }
+
+    /// An arc of `angle` radians: its segments, and the sine and cosine of
+    /// each one's turn where it takes more than one. O(1).
+    fn turn(self, angle: f64) -> Turn {
+        let count = self.segments(angle);
+        let (sin, cos) = if count > 1 {
+            (angle / count as f64).sin_cos()
+        } else {
+            (0.0, 1.0)
+        };
+        Turn { count, sin, cos }
+    }
+}
+
+/// An arc's segments and each one's turn, as [`Round::turn`] gives them.
+#[derive(Clone, Copy)]
+struct Turn {
+    count: usize,
+    sin: f64,
+    cos: f64,
 }
 
 /// Offsets flattened subpaths into contours.
@@ -764,10 +830,13 @@ struct Outliner {
     cap: Cap,
     join: Join,
     limit: f64,
-    tolerance: f64,
-    /// The tolerance of the round joins inside a curve, whose vertices may
-    /// lie off it by the cubics' share of the tolerance.
-    smooth: f64,
+    /// The round joins and caps, flattened within the tolerance.
+    round: Round,
+    /// The round joins inside a curve, whose vertices may lie off it by the
+    /// cubics' share of the tolerance, flattened within the rest.
+    smooth: Round,
+    /// A round cap's half turn.
+    cap_arc: Turn,
     contours: Vec<Vec<V>>,
     /// The points in the contours.
     points: usize,
@@ -805,7 +874,7 @@ impl Outliner {
         match self.join {
             Join::Miter => Shape::Miter,
             Join::Bevel => Shape::Bevel,
-            Join::Round => Shape::Round(self.tolerance),
+            Join::Round => Shape::Round(self.round),
         }
     }
 
@@ -830,23 +899,11 @@ impl Outliner {
         !self.overflow
     }
 
-    /// The segments of a circular arc of `angle` radians at half the width
-    /// within `tolerance`: ⌈θ / (2 acos(1 − tol / r))⌉, or one when r ≤
-    /// tol / 2. O(1).
-    fn arc_segments(&self, angle: f64, tolerance: f64) -> usize {
-        if self.half <= tolerance * 0.5 {
-            return 1;
-        }
-        let step = 2.0 * (1.0 - tolerance / self.half).acos();
-        ((angle.abs() / step).ceil() as usize).max(1)
-    }
-
-    /// Appends the points strictly inside the arc around `centre` from
-    /// `centre + from` turning by `angle` radians, counterclockwise when
-    /// positive, within `tolerance`. O(k) for its k segments.
-    fn arc(&self, centre: V, from: V, angle: f64, tolerance: f64, out: &mut Vec<V>) {
-        let count = self.arc_segments(angle, tolerance);
-        let (sin, cos) = (angle / count as f64).sin_cos();
+    /// Appends the points strictly inside the arc `turn` around `centre`
+    /// from `centre + from`, counterclockwise for a positive turn. O(k) for
+    /// its k segments.
+    fn arc(centre: V, from: V, turn: Turn, out: &mut Vec<V>) {
+        let Turn { count, sin, cos } = turn;
         let mut v = from;
         for _ in 1..count {
             v = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
@@ -868,10 +925,20 @@ impl Outliner {
             push(right, sub(p, scale(normal(b), h)));
             return;
         }
-        let angle = if cross == 0.0 { PI } else { cross.atan2(dot) };
+        // Whether it turns left, by its angle, and the arc of a round outer
+        // side; a turn within one segment's leaves the arc without points,
+        // so its angle matters only by its sign, cross's, as for the other
+        // shapes, and a reversal's is π.
+        let (left_turn, arc) = match shape {
+            Shape::Round(round) if !(dot > 0.0 && cross.abs() <= dot * round.single) => {
+                let angle = if cross == 0.0 { PI } else { cross.atan2(dot) };
+                (angle > 0.0, Some(round.turn(angle)))
+            }
+            _ => (cross == 0.0 || (cross > 0.0 && !dot.is_nan()), None),
+        };
         // The outer side's offset sign: the right side, −1, for a left
         // turn.
-        let (outer, inner, side) = if angle > 0.0 {
+        let (outer, inner, side) = if left_turn {
             (right, left, -1.0)
         } else {
             (left, right, 1.0)
@@ -888,8 +955,10 @@ impl Outliner {
                     push(outer, add(p, tip));
                 }
             }
-            Shape::Round(tolerance) => {
-                self.arc(p, scale(normal(a), side * h), angle, tolerance, outer);
+            Shape::Round(_) => {
+                if let Some(turn) = arc {
+                    Self::arc(p, scale(normal(a), side * h), turn, outer);
+                }
             }
         }
         push(outer, add(p, scale(normal(b), side * h)));
@@ -932,7 +1001,7 @@ impl Outliner {
                 push(out, add(add(p, side), ahead));
                 push(out, add(sub(p, side), ahead));
             }
-            Cap::Round => self.arc(p, side, -PI, self.tolerance, out),
+            Cap::Round => Self::arc(p, side, self.cap_arc, out),
         }
     }
 

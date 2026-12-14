@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 15 take 1.1 to 10.5 times their ceilings at `x86-64-v3` and 14 take 1.7 to 9.2 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 14 take 1.6 to 9.0 times their ceilings at `x86-64-v3` and 14 take 1.5 to 9.2 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -924,7 +924,7 @@ Budgets are P99 retired instructions. The Ceiling column binds `x86-64-v3`
 and `armv8.2-a` CPUs, and the next column `x86-64-v2` and `armv8-a` CPUs; a
 row without a value there has its Ceiling at every level. The budgets are
 not met. Every row is measured, shaping Devanagari and Arabic apart, 21
-measurements per x86-64 level: 15 are over their
+measurements per x86-64 level: 14 are over their
 ceilings at `x86-64-v3` and 14 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
@@ -985,12 +985,12 @@ lowered. What the rows count beyond their names:
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0.7 ×) | within (0.7 ×) |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | 4.5 × over | 4.6 × over |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0.6 ×) | within (0.6 ×) |
-| CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 4.3 × over | 3.5 × over |
-| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | 1.10 × over | within (0.9 ×) |
-| Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 10.5 × over | 8.9 × over |
-| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 3.0 × over | 2.5 × over |
-| Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 2.9 × over | 2.2 × over |
-| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 4.1 × over | 4.4 × over |
+| CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 3.0 × over | 2.5 × over |
+| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | within (0.7 ×) | within (0.6 ×) |
+| Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 6.5 × over | 5.4 × over |
+| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 1.8 × over | 1.5 × over |
+| Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 2.1 × over | 1.6 × over |
+| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 2.8 × over | 3.0 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0.9 ×) | within (0.97 ×) |
 | `stretch` to a 10-repetition assembly | 3,000 | — | within (0.4 ×) | within (0.5 ×) |
