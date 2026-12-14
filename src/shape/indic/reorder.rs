@@ -166,9 +166,9 @@ fn attach_marks(buffer: &mut Buffer, start: usize, end: usize, base: usize) {
     for i in (base + 1).min(end)..end {
         if is_consonant(&buffer.info[i]) {
             let at = position(&buffer.info[i]);
-            for j in last + 1..i {
-                if position(&buffer.info[j]) < Modifier {
-                    set_position(&mut buffer.info[j], at);
+            for info in &mut buffer.info[last + 1..i] {
+                if position(info) < Modifier {
+                    set_position(info, at);
                 }
             }
             last = i;

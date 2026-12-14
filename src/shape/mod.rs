@@ -582,12 +582,12 @@ fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature], run: &Run
                     continue;
                 }
                 buffer.unsafe_to_break(start, end);
-                for j in start..i {
-                    buffer.info[j].mask |= pre;
+                for info in &mut buffer.info[start..i] {
+                    info.mask |= pre;
                 }
                 buffer.info[i].mask |= plan.frac_mask;
-                for j in i + 1..end {
-                    buffer.info[j].mask |= post;
+                for info in &mut buffer.info[i + 1..end] {
+                    info.mask |= post;
                 }
                 i = end;
             } else {
