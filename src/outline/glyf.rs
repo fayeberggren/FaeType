@@ -133,9 +133,14 @@ pub fn outline(
         mapping.offset = [shift, 0.0];
     }
     let scratch = &mut *scratch;
-    mapping.map_all(&scratch.points, &mut scratch.mapped);
-    let points = (&scratch.points[..], &scratch.mapped[..], &scratch.flags[..]);
-    draw(points, &scratch.ends, &mapping, pen);
+    let (points, flags) = (&scratch.points[..], &scratch.flags[..]);
+    if mapping.keeps(points) {
+        draw::<true>((points, points, flags), &scratch.ends, &mapping, pen);
+    } else {
+        mapping.map_all(points, &mut scratch.mapped);
+        let mapped = &scratch.mapped[..];
+        draw::<false>((points, mapped, flags), &scratch.ends, &mapping, pen);
+    }
     Ok(info)
 }
 
@@ -459,13 +464,10 @@ fn simple(
         budget.overlap |= flags[0] & OVERLAP_SIMPLE != 0;
     }
     // The x stream follows the flags, and the y stream it.
+    let (x_size, y_size) = stream_sizes(flags);
+    let streams = body.get(at..at + x_size + y_size).ok_or(TRUNCATED)?;
     let points = &mut scratch.points;
-    let xs = body.get(at..).ok_or(TRUNCATED)?;
-    let x_size = decode_x(flags, xs, points);
-    let ys = xs.get(x_size..).ok_or(TRUNCATED)?;
-    if decode_y(flags, ys, &mut points[base..]) > ys.len() {
-        return Err(TRUNCATED);
-    }
+    decode(flags, streams, x_size, points);
     let [x_min, _, _, y_max] = data.bounds.map(f32::from);
     let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
     if varies(source, coords) {
@@ -515,67 +517,86 @@ fn expand(body: &[u8], mut at: usize, flags: &mut [u8]) -> Result<usize> {
         if flag & REPEAT != 0 {
             let repeat = usize::from(*body.get(at).ok_or(TRUNCATED)?);
             at += 1;
+            // Eight at a time where they fit, the bytes past the repeats
+            // written again after them.
             let end = (filled + repeat).min(flags.len());
-            flags[filled..end].fill(flag);
+            while filled < end {
+                let Some(eight) = flags.get_mut(filled..filled + 8) else {
+                    flags[filled..end].fill(flag);
+                    break;
+                };
+                eight.fill(flag);
+                filled += 8;
+            }
             filled = end;
         }
     }
     Ok(at)
 }
 
-/// Appends to `points` a point for each of `flags`, its x from the x
-/// stream at the start of `bytes` and its y 0, and returns the stream's
-/// size, past the end of `bytes` when they are too short for it. Sums wrap
-/// as an `i32`, as release builds always summed them. O(p) for p points.
-fn decode_x(flags: &[u8], bytes: &[u8], points: &mut Vec<Point>) -> usize {
-    let (mut x, mut at) = (0i32, 0usize);
-    points.extend(flags.iter().map(|&flag| {
-        x = x.wrapping_add(coordinate(
-            bytes,
-            &mut at,
-            flag,
-            X_SHORT,
-            X_SAME_OR_POSITIVE,
-        ));
-        [x as f32, 0.0]
-    }));
-    at
+/// The sizes of the x and y streams of `flags`: a byte for a short
+/// coordinate, none for one the same as the last, and a word otherwise.
+/// Eight flags at a time, each a byte of a word whose short and same bits
+/// are counted. O(f) for f flags.
+fn stream_sizes(flags: &[u8]) -> (usize, usize) {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let size = |word: u64, short: u8, same: u8| -> u32 {
+        let short = word >> short.trailing_zeros() & LOW;
+        let same = word >> same.trailing_zeros() & LOW;
+        short.count_ones() + 2 * (!(short | same) & LOW).count_ones()
+    };
+    let (mut x, mut y) = (0, 0);
+    let mut eights = flags.chunks_exact(8);
+    for eight in &mut eights {
+        let word = u64::from_le_bytes(eight.try_into().expect("eight flags"));
+        x += size(word, X_SHORT, X_SAME_OR_POSITIVE);
+        y += size(word, Y_SHORT, Y_SAME_OR_POSITIVE);
+    }
+    // The last flags, padded with flags of short coordinates, which count
+    // one each.
+    let rest = eights.remainder();
+    let mut last = [X_SHORT | Y_SHORT; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    let padding = (8 - rest.len()) as u32;
+    let word = u64::from_le_bytes(last);
+    x += size(word, X_SHORT, X_SAME_OR_POSITIVE) - padding;
+    y += size(word, Y_SHORT, Y_SAME_OR_POSITIVE) - padding;
+    (x as usize, y as usize)
 }
 
-/// Sets the y of each of `points` from its flag in `flags` and the y
-/// stream at the start of `bytes`, and returns the stream's size, as
-/// [`decode_x`] does. O(p) for p points.
-fn decode_y(flags: &[u8], bytes: &[u8], points: &mut [Point]) -> usize {
-    let (mut y, mut at) = (0i32, 0usize);
-    for (point, &flag) in points.iter_mut().zip(flags) {
-        y = y.wrapping_add(coordinate(
-            bytes,
-            &mut at,
-            flag,
-            Y_SHORT,
-            Y_SAME_OR_POSITIVE,
-        ));
-        point[1] = y as f32;
+/// Appends to `points` a point for each of `flags`, its x from the x
+/// stream at the start of `streams` and its y from the y stream after it,
+/// at `y_start`, as [`stream_sizes`] sized them. Sums wrap as an `i32`, as
+/// release builds always summed them. O(p) for p points.
+fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>) {
+    let (mut x, mut y, mut at_x, mut at_y) = (0i32, 0i32, 0usize, y_start);
+    let base = points.len();
+    points.resize(base + flags.len(), [0.0, 0.0]);
+    for (point, &flag) in points[base..].iter_mut().zip(flags) {
+        let dx = coordinate(streams, &mut at_x, flag, X_SHORT, X_SAME_OR_POSITIVE);
+        let dy = coordinate(streams, &mut at_y, flag, Y_SHORT, Y_SAME_OR_POSITIVE);
+        (x, y) = (x.wrapping_add(dx), y.wrapping_add(dy));
+        *point = [x as f32, y as f32];
     }
-    at
 }
 
 /// One coordinate delta from `bytes` at `at`, moving past it: a byte
 /// signed by the same-or-positive bit, else a word, or 0 when that bit
-/// marks it the same; a byte past the end of `bytes` reads as 0. O(1).
+/// marks it the same. A read past the end of `bytes`, which
+/// [`stream_sizes`] rules out, gives 0. O(1).
 #[inline(always)]
 fn coordinate(bytes: &[u8], at: &mut usize, flag: u8, short: u8, same: u8) -> i32 {
-    let byte = |at: usize| bytes.get(at).copied().unwrap_or(0);
     if flag & short != 0 {
-        let value = i32::from(byte(*at));
+        let value = i32::from(bytes.get(*at).copied().unwrap_or(0));
         *at += 1;
         if flag & same != 0 { value } else { -value }
     } else if flag & same != 0 {
         0
     } else {
-        let value = i16::from_be_bytes([byte(*at), byte(*at + 1)]);
+        let high = bytes.get(*at).copied().unwrap_or(0);
+        let low = bytes.get(*at + 1).copied().unwrap_or(0);
         *at += 2;
-        i32::from(value)
+        i32::from(i16::from_be_bytes([high, low]))
     }
 }
 
@@ -585,8 +606,10 @@ fn coordinate(bytes: &[u8], at: &mut usize, flag: u8, short: u8, same: u8) -> i3
 /// midway between two off-curve points, starting at the first on-curve
 /// point, or at the midpoint of the last and first points of a contour
 /// that has none. Each implied point is mapped from the midpoint of the
-/// points it lies between, as drawing it through the pen maps it. O(p).
-fn draw(
+/// points it lies between, as drawing it through the pen maps it. `KEPT`
+/// when the mapping keeps every point ([`Mapping::keeps`]), whose mapped
+/// points are then `points` themselves. O(p).
+fn draw<const KEPT: bool>(
     (points, mapped, flags): (&[Point], &[Point], &[u8]),
     ends: &[usize],
     mapping: &Mapping,
@@ -594,10 +617,9 @@ fn draw(
 ) {
     let start = pen.len();
     // A contour draws a move, at most a command per point, and a close.
-    let mut out = Slots {
-        slots: pen.slots(points.len() + 2 * ends.len()),
-        written: 0,
-    };
+    let slots = pen.slots(points.len() + 2 * ends.len());
+    let reserved = slots.len();
+    let mut out = slots.iter_mut();
     let mut begin = 0;
     for &end in ends {
         let (contour, on) = (&points[begin..end], &flags[begin..end]);
@@ -609,15 +631,16 @@ fn draw(
         match on.iter().position(|&flag| flag & ON_CURVE != 0) {
             // From an on-curve start the walk ends back at it.
             Some(first) => {
-                out.put(Command::Move(mapped[first]));
+                let p = if KEPT { contour[first] } else { mapped[first] };
+                put(&mut out, Command::Move(p));
                 let (after, upto) = (first + 1.., ..=first);
-                let control = walk(
+                let control = walk::<KEPT>(
                     (&contour[after.clone()], &mapped[after.clone()], &on[after]),
                     None,
                     mapping,
                     &mut out,
                 );
-                walk(
+                walk::<KEPT>(
                     (&contour[upto], &mapped[upto], &on[upto]),
                     control,
                     mapping,
@@ -627,33 +650,25 @@ fn draw(
             // From an implied one it takes every point once and curves
             // back after.
             None => {
-                let origin = mapping.map(mid(last, contour[0]));
-                out.put(Command::Move(origin));
-                if let Some((_, c)) = walk((contour, mapped, on), None, mapping, &mut out) {
-                    out.put(Command::Quad(c, origin));
+                let origin = implied::<KEPT>(mapping, last, contour[0]);
+                put(&mut out, Command::Move(origin));
+                let control = walk::<KEPT>((contour, mapped, on), None, mapping, &mut out);
+                if let Some((_, c)) = control {
+                    put(&mut out, Command::Quad(c, origin));
                 }
             }
         }
-        out.put(Command::Close);
+        put(&mut out, Command::Close);
     }
-    let written = out.written;
-    pen.keep(start + written);
+    let unwritten = out.len();
+    pen.keep(start + reserved - unwritten);
 }
 
-/// Commands written in turn into reserved slots.
-struct Slots<'a> {
-    slots: &'a mut [Command],
-    written: usize,
-}
-
-impl Slots<'_> {
-    /// Writes `command` into the next slot. O(1).
-    #[inline(always)]
-    fn put(&mut self, command: Command) {
-        if let Some(slot) = self.slots.get_mut(self.written) {
-            *slot = command;
-        }
-        self.written += 1;
+/// Writes `command` into the next of the reserved slots `out`. O(1).
+#[inline(always)]
+fn put(out: &mut std::slice::IterMut<Command>, command: Command) {
+    if let Some(slot) = out.next() {
+        *slot = command;
     }
 }
 
@@ -662,30 +677,64 @@ fn mid(a: Point, b: Point) -> Point {
     [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
 }
 
+/// The point implied between `a` and `b`, their midpoint under `mapping`;
+/// when the mapping keeps them (`KEPT`), it keeps their midpoint too,
+/// which lies within the limit, and maps it to itself plus 0. O(1).
+#[inline(always)]
+fn implied<const KEPT: bool>(mapping: &Mapping, a: Point, b: Point) -> Point {
+    let [x, y] = mid(a, b);
+    if KEPT {
+        [x + 0.0, y + 0.0]
+    } else {
+        mapping.map([x, y])
+    }
+}
+
 /// Draws `points`, each with its point mapped and its flag, after
 /// `control`, the off-curve point pending before them with its mapped
-/// point, and returns the one pending after them. O(p).
+/// point, and returns the one pending after them; `KEPT` as for
+/// [`draw`]. It runs a loop for each state, with a point pending or
+/// without, so each takes its own branches. O(p).
 #[inline(always)]
-fn walk(
+fn walk<const KEPT: bool>(
     (points, mapped, on): (&[Point], &[Point], &[u8]),
-    mut control: Option<(Point, Point)>,
+    control: Option<(Point, Point)>,
     mapping: &Mapping,
-    out: &mut Slots,
+    out: &mut std::slice::IterMut<Command>,
 ) -> Option<(Point, Point)> {
-    for ((&point, &p), &flag) in points.iter().zip(mapped).zip(on) {
-        if flag & ON_CURVE != 0 {
-            out.put(match control.take() {
-                Some((_, c)) => Command::Quad(c, p),
-                None => Command::Line(p),
-            });
-        } else {
-            if let Some((c_point, c)) = control {
-                out.put(Command::Quad(c, mapping.map(mid(c_point, point))));
+    let mut rest = points.iter().zip(mapped).zip(on);
+    let mut next = || {
+        rest.next()
+            .map(|((&point, &mapped), &flag)| (point, if KEPT { point } else { mapped }, flag))
+    };
+    let mut pending = control;
+    loop {
+        // An off-curve point pending: the next point ends its curve.
+        if let Some((mut c_point, mut c)) = pending {
+            loop {
+                let Some((point, p, flag)) = next() else {
+                    return Some((c_point, c));
+                };
+                if flag & ON_CURVE != 0 {
+                    put(out, Command::Quad(c, p));
+                    break;
+                }
+                put(
+                    out,
+                    Command::Quad(c, implied::<KEPT>(mapping, c_point, point)),
+                );
+                (c_point, c) = (point, p);
             }
-            control = Some((point, p));
         }
+        // None pending: on-curve points draw lines until an off-curve one.
+        pending = loop {
+            let (point, p, flag) = next()?;
+            if flag & ON_CURVE == 0 {
+                break Some((point, p));
+            }
+            put(out, Command::Line(p));
+        };
     }
-    control
 }
 
 #[cfg(test)]

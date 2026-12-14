@@ -116,6 +116,24 @@ impl Mapping {
         if value.is_nan() { 0.0 } else { value }
     }
 
+    /// Whether each of `points` maps to itself: under the identity and an
+    /// offset of zero, a coordinate within ±`limit` other than −0 does.
+    /// O(p) for p points.
+    pub fn keeps(&self, points: &[Point]) -> bool {
+        if !self.identity || self.offset != [0.0, 0.0] {
+            return false;
+        }
+        // The largest magnitude's bits, past the limit's for NaN, and
+        // whether any is −0.
+        let (mut largest, mut negative_zero) = (0, false);
+        for &value in points.as_flattened() {
+            let bits = value.to_bits();
+            largest = largest.max(bits & 0x7fff_ffff);
+            negative_zero |= bits == 0x8000_0000;
+        }
+        largest <= self.limit.to_bits() && !negative_zero
+    }
+
     /// Each of `points` mapped, into `out`. O(p) for p points.
     pub fn map_all(&self, points: &[Point], out: &mut Vec<Point>) {
         out.clear();

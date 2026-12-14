@@ -979,7 +979,7 @@ lowered. What the rows count beyond their names:
 | Shape, Latin with kerning and ligatures | 1,500 per glyph | — | 2.6 × over | 2.6 × over |
 | Shape, Devanagari or Arabic | 6,000 per glyph | — | Devanagari 3.7 × over; Arabic within (0.5 ×) | Devanagari 3.7 × over; Arabic within (0.5 ×) |
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | 2.9 × over | 2.9 × over |
-| Outline load, `glyf`, 40 points | 2,500 | — | 1.9 × over | 2.1 × over |
+| Outline load, `glyf`, 40 points | 2,500 | — | 1.7 × over | 1.7 × over |
 | Outline load, CFF2 with variations | 8,000 | — | 8.7 × over | 8.9 × over |
 | Light grid fitting, 16 ppem | 20,000 per glyph | — | 1.6 × over | 1.7 × over |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0.7 ×) | within (0.7 ×) |
