@@ -19,9 +19,9 @@
 groups x86-64-v3 avx512bw avx512f avx512vl ermsb
 groups x86-64-v2 avx512bw avx512f avx512vl ermsb
 
-shape-latin x86-64-v3 2251 over
-shape-devanagari x86-64-v3 7858 over
-shape-arabic x86-64-v3 2437
+shape-latin x86-64-v3 2060 over
+shape-devanagari x86-64-v3 7310 over
+shape-arabic x86-64-v3 2125
 shape-cache-hit x86-64-v3 289
 outline-glyf x86-64-v3 4241 over
 outline-cff2 x86-64-v3 46525 over
@@ -41,9 +41,9 @@ math-stretch x86-64-v3 1253
 discovery-cold x86-64-v3 242965 over
 discovery-warm x86-64-v3 17877222 over
 
-shape-latin x86-64-v2 2275 over
-shape-devanagari x86-64-v2 7949 over
-shape-arabic x86-64-v2 2460
+shape-latin x86-64-v2 2084 over
+shape-devanagari x86-64-v2 7401 over
+shape-arabic x86-64-v2 2149
 shape-cache-hit x86-64-v2 288
 outline-glyf x86-64-v2 4218 over
 outline-cff2 x86-64-v2 46829 over

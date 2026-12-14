@@ -41,6 +41,7 @@ impl Tables<'_> {
     /// Whether a lookup with `props` sees `info`: not ignored by class,
     /// and, for a mark, in the lookup's mark filtering set or attachment
     /// class. O(log n) for a mark filtering set.
+    #[inline]
     pub fn check_glyph_property(&self, info: &GlyphInfo, props: u32) -> bool {
         let glyph = u32::from(info.glyph_props);
         if glyph & props & u32::from(flag::IGNORE_FLAGS) != 0 {
@@ -48,7 +49,7 @@ impl Tables<'_> {
         }
         if glyph & u32::from(gprops::MARK) != 0 {
             if props & u32::from(flag::USE_MARK_FILTERING_SET) != 0 {
-                return self.gdef.mark_set_covers((props >> 16) as u16, info.glyph);
+                return self.in_mark_set(info.glyph, props);
             }
             let attachment = u32::from(flag::MARK_ATTACHMENT_TYPE);
             if props & attachment != 0 {
@@ -56,6 +57,14 @@ impl Tables<'_> {
             }
         }
         true
+    }
+
+    /// Whether `glyph` is in the mark filtering set of `props`, kept out
+    /// of line so that the per-glyph test of a lookup's pass stays small.
+    /// O(log n).
+    #[inline(never)]
+    fn in_mark_set(&self, glyph: u16, props: u32) -> bool {
+        self.gdef.mark_set_covers((props >> 16) as u16, glyph)
     }
 
     /// The `GDEF` properties of `glyph`. O(log n), O(1) when the face's
@@ -1049,8 +1058,9 @@ pub fn apply_string(context: &mut Context, index: u16) {
     let reverse = gsub && lookup.kind == 8;
     let digest = lookup.digest;
     let props = lookup.props;
-    let applies = |t: &Tables, mask: u32, info: &GlyphInfo| {
-        digest.may_have(info.glyph) && info.mask & mask != 0 && t.check_glyph_property(info, props)
+    let mask = context.s.lookup_mask;
+    let applies = |t: &Tables, info: &GlyphInfo| {
+        info.mask & mask != 0 && digest.may_have(info.glyph) && t.check_glyph_property(info, props)
     };
     if !reverse {
         if gsub {
@@ -1058,12 +1068,12 @@ pub fn apply_string(context: &mut Context, index: u16) {
         }
         context.buffer.idx = 0;
         while context.buffer.successful {
-            let mask = context.s.lookup_mask;
-            let mut j = context.buffer.idx;
-            while j < context.buffer.len() && !applies(&context.t, mask, &context.buffer.info[j]) {
-                j += 1;
-            }
-            let skip = j - context.buffer.idx;
+            let start = context.buffer.idx;
+            let rest = context.buffer.info.get(start..).unwrap_or(&[]);
+            let skip = rest
+                .iter()
+                .position(|info| applies(&context.t, info))
+                .unwrap_or(rest.len());
             context.buffer.next_glyphs(skip);
             if context.buffer.idx >= context.buffer.len() {
                 break;
@@ -1078,8 +1088,7 @@ pub fn apply_string(context: &mut Context, index: u16) {
     } else {
         context.buffer.idx = context.buffer.len() - 1;
         loop {
-            let mask = context.s.lookup_mask;
-            if applies(&context.t, mask, context.buffer.cur()) {
+            if applies(&context.t, context.buffer.cur()) {
                 context.apply_at(index);
             }
             if context.buffer.idx == 0 || !context.buffer.successful {

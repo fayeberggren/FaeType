@@ -53,6 +53,7 @@ impl Digest {
         }
     }
 
+    #[inline]
     pub fn may_have(&self, glyph: u16) -> bool {
         self.masks
             .iter()
