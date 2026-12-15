@@ -989,7 +989,7 @@ lowered. What the rows count beyond their names:
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | within (0.7 ×) | within (0.5 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 6.5 × over | 5.4 × over |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 1.5 × over | 1.3 × over |
-| Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 2.0 × over | 1.5 × over |
+| Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 1.9 × over | 1.5 × over |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 2.8 × over | 3.0 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0.9 ×) | within (0.97 ×) |

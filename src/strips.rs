@@ -62,8 +62,9 @@ struct Hit {
 }
 
 impl Hit {
-    fn key(&self) -> u32 {
-        self.row << 16 | self.first
+    /// Its row then its first column, the column in the low `bits`.
+    fn key(&self, bits: u32) -> u32 {
+        self.row << bits | self.first
     }
 }
 
@@ -81,6 +82,11 @@ pub struct Tiling {
 /// ⌊`n` / `d`⌋ for `d` > 0, in `i64`.
 fn floor(n: i64, d: i64) -> i64 {
     n.div_euclid(d)
+}
+
+/// The bits a value up to `max` takes. O(1).
+fn bits(max: u32) -> u32 {
+    u32::BITS - max.leading_zeros()
 }
 
 impl Tiling {
@@ -108,13 +114,16 @@ impl Tiling {
         self.lines.clear();
         self.hits.clear();
         let factor = if supersample { SUPERSAMPLE } else { 1 };
-        let side = i64::from(TILE * factor) * i64::from(UNIT);
+        // A tile's side in raster units, a power of two, so a floor
+        // division by it is a shift.
+        let shift = (TILE * factor * UNIT as u32).trailing_zeros();
+        let side = 1i64 << shift;
         let columns = width.div_ceil(TILE);
         let rows = height.div_ceil(TILE);
         if columns == 0 || rows == 0 {
             return;
         }
-        let column = |x: i64| floor(x, side).clamp(0, i64::from(columns) - 1) as u32;
+        let column = |x: i64| (x >> shift).clamp(0, i64::from(columns) - 1) as u32;
         for (index, line) in lines.iter().enumerate() {
             let (x0, y0, x1, y1) = (
                 i64::from(line.x0),
@@ -123,7 +132,7 @@ impl Tiling {
                 i64::from(line.y1),
             );
             if y0 == y1 {
-                let row = floor(y0, side);
+                let row = y0 >> shift;
                 if (0..i64::from(rows)).contains(&row) {
                     self.hits.push(Hit {
                         row: row as u32,
@@ -141,14 +150,16 @@ impl Tiling {
                 (-1, x1, y1, x0, y0)
             };
             // x at `y` on the line, rounded down to a whole unit, which
-            // finds the same tile as the exact value.
+            // finds the same tile as the exact value; a row's bottom is the
+            // next one's top.
             let x_at = |y: i64| xa + floor((y - ya) * (xb - xa), yb - ya);
-            let first = floor(ya, side).max(0);
-            let last = (floor(yb - 1, side) + 1).min(i64::from(rows));
+            let first = (ya >> shift).max(0);
+            let last = (((yb - 1) >> shift) + 1).min(i64::from(rows));
+            let mut top = (first * side).max(ya);
+            let mut a = x_at(top);
             for row in first..last {
-                let top = (row * side).max(ya);
                 let bottom = ((row + 1) * side).min(yb);
-                let (a, b) = (x_at(top), x_at(bottom));
+                let b = x_at(bottom);
                 self.hits.push(Hit {
                     row: row as u32,
                     first: column(a.min(b)),
@@ -156,9 +167,15 @@ impl Tiling {
                     cover: (dir * (bottom - top)) as i32,
                     line: index as u32,
                 });
+                (top, a) = (bottom, b);
             }
         }
-        radix_sort(&mut self.hits, &mut self.sorted);
+        radix_sort(
+            &mut self.hits,
+            &mut self.sorted,
+            bits(columns - 1),
+            rows - 1,
+        );
         // Merge touching runs into strips, and fill the gaps between them.
         let mut start = 0;
         let mut cover = 0i64;
@@ -248,31 +265,37 @@ fn filled(winding: i32, rule: FillRule) -> bool {
     }
 }
 
-/// Sorts `hits` by row, then first column, in four 8-bit passes of a
-/// least-significant-digit radix sort through `scratch`. O(n) for n hits.
-fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>) {
-    for pass in 0..4 {
+/// Sorts `hits` by row, then first column, stably, in the 8-bit passes of
+/// a least-significant-digit radix sort through `scratch` that their keys
+/// take, the column in the low `bits` and rows up to `last_row`; a pass
+/// whose digit all hits share leaves their order. O(n) for n hits.
+fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>, bits: u32, last_row: u32) {
+    let passes = self::bits(last_row << bits | ((1 << bits) - 1)).div_ceil(8);
+    scratch.clear();
+    scratch.resize(
+        hits.len(),
+        Hit {
+            row: 0,
+            first: 0,
+            last: 0,
+            cover: 0,
+            line: 0,
+        },
+    );
+    for pass in 0..passes {
         let shift = pass * 8;
         let mut counts = [0usize; 257];
         for hit in hits.iter() {
-            counts[((hit.key() >> shift) & 0xff) as usize + 1] += 1;
+            counts[((hit.key(bits) >> shift) & 0xff) as usize + 1] += 1;
+        }
+        if counts.contains(&hits.len()) {
+            continue;
         }
         for digit in 0..256 {
             counts[digit + 1] += counts[digit];
         }
-        scratch.clear();
-        scratch.resize(
-            hits.len(),
-            Hit {
-                row: 0,
-                first: 0,
-                last: 0,
-                cover: 0,
-                line: 0,
-            },
-        );
         for hit in hits.iter() {
-            let digit = ((hit.key() >> shift) & 0xff) as usize;
+            let digit = ((hit.key(bits) >> shift) & 0xff) as usize;
             scratch[counts[digit]] = *hit;
             counts[digit] += 1;
         }
@@ -472,7 +495,7 @@ mod tests {
             line: 0,
         };
         let mut hits = vec![hit(3, 300), hit(0, 7), hit(3, 2), hit(1, 0x1ff), hit(0, 1)];
-        radix_sort(&mut hits, &mut Vec::new());
+        radix_sort(&mut hits, &mut Vec::new(), 9, 3);
         let keys: Vec<(u32, u32)> = hits.iter().map(|hit| (hit.row, hit.first)).collect();
         assert_eq!(keys, [(0, 1), (0, 7), (1, 0x1ff), (3, 2), (3, 300)]);
     }
