@@ -260,11 +260,13 @@ pub fn would_apply(
     let Some(&first) = glyphs.first() else {
         return false;
     };
+    // By the digests alone: every subtable is tested where the lookup's
+    // digest lets the glyph through, whatever its own digest or the
+    // lookup's set of glyphs, as a context rule of format 3 counts toward
+    // `rules` before its coverage is read.
     if !lookup.digest.may_have(first) {
         return false;
     }
-    // Every subtable is tested, whatever its digest: a context rule of
-    // format 3 counts toward `rules` before its coverage is read.
     lookup.subtables.iter().any(|subtable| {
         let Some(data) = t.data.get(subtable.offset as usize..) else {
             return false;

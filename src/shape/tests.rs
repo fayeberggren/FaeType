@@ -1219,8 +1219,15 @@ fn would_apply_matches_whole_sequences_with_or_without_context() {
     chain.u16(1).u16((at + cov_x.len() + cov_c.len()) as u16);
     chain.u16(0);
     chain.bytes(&cov_x).bytes(&cov_c).bytes(&cov_y);
+    // Context format 3 rules of one glyph on {1, 64} and on {2}: glyph 65
+    // passes their lookup's digest, though neither covers it.
+    let rule = |covered: &[u16]| {
+        let mut out = Bytes::default();
+        out.u16(3).u16(1).u16(0).u16(8).bytes(&coverage1(covered));
+        out.0
+    };
     let gsub = layout_table(
-        &[(b"ccmp", &[0, 1, 2, 3, 4, 5])],
+        &[(b"ccmp", &[0, 1, 2, 3, 4, 5, 6])],
         &[],
         &[
             lookup(4, vec![ligatures(1, &[(34, &[2, 3])])]),
@@ -1229,6 +1236,7 @@ fn would_apply_matches_whole_sequences_with_or_without_context() {
             lookup(6, vec![chain_format1(&[])]),
             lookup(6, vec![chain_format1(&[3])]),
             lookup(1, vec![single(&[2], &[35])]),
+            lookup(5, vec![rule(&[1, 64]), rule(&[2])]),
         ],
     );
     let instance = face(&[(b"GSUB", gsub)]);
@@ -1268,6 +1276,11 @@ fn would_apply_matches_whole_sequences_with_or_without_context() {
     assert!(!would(5, &[2, 2], true));
     assert!(!would(5, &[1], true));
     assert!(rules > 0);
+    // Where the lookup's digest lets a glyph through, each format 3 rule
+    // counts, whether its coverage holds the glyph or not.
+    let mut counted = 0;
+    assert!(!would_apply(&t, 6, &[65, 2], true, &mut counted));
+    assert_eq!(counted, 2);
 }
 
 #[test]

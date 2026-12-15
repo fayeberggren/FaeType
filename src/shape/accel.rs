@@ -73,6 +73,81 @@ impl Digest {
     }
 }
 
+/// The widest span of glyph IDs a [`GlyphSet`] holds, 1 KiB of bits, and
+/// the most coverage ranges a lookup gathers for one.
+const SET_SPAN: usize = 8192;
+
+/// The most bytes of [`GlyphSet`]s a prepared `GSUB` or `GPOS` keeps;
+/// later lookups go without.
+const SET_BYTES: usize = 64 * 1024;
+
+/// A set of glyph IDs, a bit per glyph from the first.
+#[derive(Clone, Debug, Default)]
+pub struct GlyphSet {
+    first: u16,
+    bits: Box<[u64]>,
+}
+
+impl GlyphSet {
+    /// The set of the glyphs of `ranges`, each first and last, which it
+    /// sorts; `None` when they span more than [`SET_SPAN`] glyphs. O(r
+    /// log r + span / 64) for r ranges.
+    fn new(ranges: &mut [(u16, u16)]) -> Option<GlyphSet> {
+        let (Some(first), Some(last)) = (
+            ranges.iter().map(|&(first, _)| first).min(),
+            ranges.iter().map(|&(_, last)| last).max(),
+        ) else {
+            return Some(GlyphSet::default());
+        };
+        let span = usize::from(last - first) + 1;
+        if span > SET_SPAN {
+            return None;
+        }
+        let mut bits = vec![0u64; span.div_ceil(64)].into_boxed_slice();
+        // Sorted, overlapping ranges merge into runs, each filled a word
+        // at a time.
+        ranges.sort_unstable();
+        let mut fill = |start: usize, end: usize| {
+            for word in start >> 6..=end >> 6 {
+                let low = if word == start >> 6 { start & 63 } else { 0 };
+                let high = if word == end >> 6 { end & 63 } else { 63 };
+                bits[word] |= (u64::MAX >> (63 - high)) & (u64::MAX << low);
+            }
+        };
+        let mut run: Option<(usize, usize)> = None;
+        for &(start, end) in ranges.iter() {
+            let (start, end) = (usize::from(start - first), usize::from(end - first));
+            run = match run {
+                Some((from, to)) if start <= to + 1 => Some((from, to.max(end))),
+                _ => {
+                    if let Some((from, to)) = run {
+                        fill(from, to);
+                    }
+                    Some((start, end))
+                }
+            };
+        }
+        if let Some((from, to)) = run {
+            fill(from, to);
+        }
+        Some(GlyphSet { first, bits })
+    }
+
+    /// The bytes the set's bits take.
+    fn size(&self) -> usize {
+        8 * self.bits.len()
+    }
+
+    /// Whether the set holds `glyph`. O(1).
+    #[inline]
+    pub fn contains(&self, glyph: u16) -> bool {
+        let at = usize::from(glyph.wrapping_sub(self.first));
+        self.bits
+            .get(at >> 6)
+            .is_some_and(|word| word >> (at & 63) & 1 != 0)
+    }
+}
+
 /// A lookup's subtable: its offset in its table, and the glyphs it may
 /// start at.
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +167,20 @@ pub struct LookupInfo {
     pub subtables: Vec<Subtable>,
     /// The glyphs any subtable may start at.
     pub digest: Digest,
+    /// Exactly those glyphs, where their span is narrow enough.
+    pub glyphs: Option<GlyphSet>,
+}
+
+impl LookupInfo {
+    /// Whether a subtable may start at `glyph`: exactly by the lookup's
+    /// set of glyphs, else by its digest. O(1).
+    #[inline]
+    pub fn may_have(&self, glyph: u16) -> bool {
+        match &self.glyphs {
+            Some(glyphs) => glyphs.contains(glyph),
+            None => self.digest.may_have(glyph),
+        }
+    }
 }
 
 /// `GSUB` or `GPOS`, prepared.
@@ -273,8 +362,9 @@ impl Layout {
         let prepare = |tag: &[u8; 4], kind: usize| {
             let data = font.table(Tag::new(tag))?;
             let table = Table::parse(data).ok()?;
+            let mut sets = SET_BYTES;
             let lookups = (0..table.lookup_count())
-                .map(|i| lookup_info(data, &table, i, kind, mark_sets))
+                .map(|i| lookup_info(data, &table, i, kind, mark_sets, &mut sets))
                 .collect();
             Some(LookupTable {
                 range: range_of(font, data),
@@ -314,12 +404,20 @@ impl Layout {
 }
 
 /// Lookup `index` of `table`, resolved. O(subtables + coverage entries).
-fn lookup_info(data: &[u8], table: &Table, index: u16, which: usize, mark_sets: u16) -> LookupInfo {
+fn lookup_info(
+    data: &[u8],
+    table: &Table,
+    index: u16,
+    which: usize,
+    mark_sets: u16,
+    sets: &mut usize,
+) -> LookupInfo {
     let mut info = LookupInfo {
         kind: 0,
         props: 0,
         subtables: Vec::new(),
         digest: Digest::default(),
+        glyphs: None,
     };
     let Ok(lookup) = table.lookup(index) else {
         return info;
@@ -335,6 +433,9 @@ fn lookup_info(data: &[u8], table: &Table, index: u16, which: usize, mark_sets: 
     info.props = props;
     info.kind = lookup.kind;
     let extension = if which == GSUB { 7 } else { 9 };
+    // The ranges of the glyphs the subtables start at, while every
+    // subtable's coverage can be read and they are at most SET_SPAN.
+    let mut ranges = Some(Vec::new());
     for i in 0..lookup.subtable_count() {
         let Ok(mut subtable) = lookup.subtable(i) else {
             continue;
@@ -359,19 +460,32 @@ fn lookup_info(data: &[u8], table: &Table, index: u16, which: usize, mark_sets: 
         }
         let offset = subtable.as_ptr() as usize - data.as_ptr() as usize;
         let mut digest = Digest::default();
-        add_coverage(&mut digest, subtable, which, kind);
+        add_coverage(&mut digest, &mut ranges, subtable, which, kind);
         info.digest.add_digest(&digest);
         info.subtables.push(Subtable {
             offset: offset as u32,
             digest,
         });
     }
+    info.glyphs = ranges
+        .and_then(|mut ranges| GlyphSet::new(&mut ranges))
+        .filter(|set| set.size() <= *sets);
+    if let Some(set) = &info.glyphs {
+        *sets -= set.size();
+    }
     info
 }
 
 /// Adds the glyphs `subtable` may start at to `digest`, all glyphs when
-/// its coverage cannot be read. O(coverage entries).
-fn add_coverage(digest: &mut Digest, subtable: &[u8], which: usize, kind: u16) {
+/// its coverage cannot be read, and their ranges to `ranges`, which
+/// becomes `None` then or past [`SET_SPAN`] ranges. O(coverage entries).
+fn add_coverage(
+    digest: &mut Digest,
+    ranges: &mut Option<Vec<(u16, u16)>>,
+    subtable: &[u8],
+    which: usize,
+    kind: u16,
+) {
     let u16_at = |at: usize| crate::tables::u16_at(subtable, at).ok();
     let format = u16_at(0);
     // The offset of the coverage that a subtable's first glyph must be in.
@@ -391,9 +505,20 @@ fn add_coverage(digest: &mut Digest, subtable: &[u8], which: usize, kind: u16) {
         .filter(|_| matches!(format, Some(1..=3)));
     match coverage {
         Some(coverage) if crate::tables::u16_at(coverage, 0).is_ok_and(|f| f == 1 || f == 2) => {
-            layout::coverage_ranges(coverage, |first, last| digest.add_range(first, last));
+            layout::coverage_ranges(coverage, |first, last| {
+                digest.add_range(first, last);
+                if let Some(list) = ranges {
+                    list.push((first, last));
+                    if list.len() > SET_SPAN {
+                        *ranges = None;
+                    }
+                }
+            });
         }
-        _ => *digest = Digest::FULL,
+        _ => {
+            *digest = Digest::FULL;
+            *ranges = None;
+        }
     }
 }
 
@@ -424,6 +549,36 @@ mod tests {
         lookup.add_digest(&none);
         assert!(lookup.may_have(5) && lookup.may_have(7));
         assert!(!lookup.may_have(300));
+    }
+
+    #[test]
+    fn glyph_sets_hold_exactly_their_ranges() {
+        // Ranges in any order, overlapping, and across words.
+        let mut ranges = [(130, 200), (100, 100), (90, 95), (135, 140), (199, 260)];
+        let set = GlyphSet::new(&mut ranges).expect("a narrow span");
+        for glyph in [90, 95, 100, 130, 135, 191, 192, 255, 256, 260] {
+            assert!(set.contains(glyph), "{glyph}");
+        }
+        for glyph in [0, 89, 96, 99, 101, 129, 261, 1000, u16::MAX] {
+            assert!(!set.contains(glyph), "{glyph}");
+        }
+        // No glyphs, none held; too wide a span, no set.
+        assert!(!GlyphSet::new(&mut []).expect("empty").contains(0));
+        assert!(GlyphSet::new(&mut [(0, 10), (9000, 9001)]).is_none());
+        let full = GlyphSet::new(&mut [(1, 8192)]).expect("8192 glyphs");
+        assert!(full.contains(1) && full.contains(8192) && !full.contains(0));
+        assert_eq!(full.size(), 1024);
+        // A lookup tests its set where it has one, else its digest.
+        let mut lookup = LookupInfo {
+            kind: 1,
+            props: 0,
+            subtables: Vec::new(),
+            digest: Digest::FULL,
+            glyphs: GlyphSet::new(&mut [(100, 100)]),
+        };
+        assert!(lookup.may_have(100) && !lookup.may_have(101));
+        lookup.glyphs = None;
+        assert!(lookup.may_have(101));
     }
 
     #[test]

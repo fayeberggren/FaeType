@@ -538,7 +538,7 @@ impl Context<'_, '_> {
         let Some(lookup) = self.t.lookups.get(usize::from(index)) else {
             return false;
         };
-        if !lookup.digest.may_have(self.buffer.cur().glyph) {
+        if !lookup.may_have(self.buffer.cur().glyph) {
             return false;
         }
         let saved_props = self.s.lookup_props;
@@ -1143,7 +1143,6 @@ pub fn apply_string(context: &mut Context, index: u16) {
     context.s.lookup_index = index;
     let gsub = context.t.which == GSUB;
     let reverse = gsub && lookup.kind == 8;
-    let digest = lookup.digest;
     let props = lookup.props;
     let mask = context.s.lookup_mask;
     if mask & context.s.masks == 0 {
@@ -1153,7 +1152,14 @@ pub fn apply_string(context: &mut Context, index: u16) {
         return;
     }
     let applies = |t: &Tables, info: &GlyphInfo| {
-        info.mask & mask != 0 && digest.may_have(info.glyph) && t.check_glyph_property(info, props)
+        info.mask & mask != 0 && lookup.may_have(info.glyph) && t.check_glyph_property(info, props)
+    };
+    // Where the pass stops by the lookup's digest, which lets through
+    // glyphs no subtable covers.
+    let digest_stops = |t: &Tables, info: &GlyphInfo| {
+        info.mask & mask != 0
+            && lookup.digest.may_have(info.glyph)
+            && t.check_glyph_property(info, props)
     };
     if !reverse {
         if gsub {
@@ -1163,10 +1169,21 @@ pub fn apply_string(context: &mut Context, index: u16) {
         while context.buffer.successful {
             let start = context.buffer.idx;
             let rest = context.buffer.info.get(start..).unwrap_or(&[]);
-            let skip = rest
+            let mut skip = rest
                 .iter()
                 .position(|info| applies(&context.t, info))
                 .unwrap_or(rest.len());
+            if gsub && context.buffer.out_len + skip > context.buffer.max_len {
+                // Copying the glyphs passes the glyph limit, which ends the
+                // pass after its next stop, where it applies: that stop is
+                // the first glyph the digest lets through, as the pass
+                // stops at each of them, and when no subtable covers it the
+                // pass ends without applying.
+                skip = rest
+                    .iter()
+                    .position(|info| digest_stops(&context.t, info))
+                    .unwrap_or(rest.len());
+            }
             context.buffer.next_glyphs(skip);
             if context.buffer.idx >= context.buffer.len() {
                 break;
