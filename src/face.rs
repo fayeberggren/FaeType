@@ -956,7 +956,8 @@ impl FaceInstance {
         let Outlines::Glyf { long_loca } = face.outlines else {
             return None;
         };
-        // The face's bytes once, rather than once a table.
+        // The face's bytes once: each reach through `Bytes` matches its
+        // kind and may call through `dyn AsRef`.
         let data: &[u8] = &face.data;
         let table = |range: &Option<Range<usize>>| range.clone().map(|range| &data[range]);
         let vmtx = table(&face.tables.vmtx).zip(face.vhea);

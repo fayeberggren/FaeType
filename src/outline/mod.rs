@@ -134,8 +134,8 @@ impl Mapping {
     }
 
     /// The limit within which this mapping maps each coordinate other than
-    /// −0 to itself: under the identity and an offset of zero; `None` when
-    /// it maps none to itself. O(1).
+    /// −0 to itself, under the identity and an offset of zero; `None`
+    /// otherwise. O(1).
     pub(crate) fn kept_limit(&self) -> Option<f32> {
         (self.identity && self.offset == [0.0, 0.0]).then_some(self.limit)
     }
@@ -207,11 +207,11 @@ impl<'a> Pen<'a> {
     }
 
     /// `count` slots after the commands, each [`Command::Close`], copied
-    /// in a run of them at a time, for a decoder that bounds its commands
-    /// beforehand and closes the pen's open contour first, to write whole
-    /// contours of mapped points into, each a store into a slice where a
-    /// push checks for room; [`Pen::keep`] then keeps those it wrote.
-    /// O(count).
+    /// from a constant run of 64 at a time, for a decoder that bounds its
+    /// commands beforehand and closes the pen's open contour first, to
+    /// write whole contours of mapped points into, each a store into a
+    /// slice where a push checks for room; [`Pen::keep`] then keeps those
+    /// it wrote. O(count).
     pub(crate) fn slots(&mut self, count: usize) -> &mut [Command] {
         const CLOSES: [Command; 64] = [Command::Close; 64];
         let start = self.out.len();

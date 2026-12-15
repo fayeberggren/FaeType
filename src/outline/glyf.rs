@@ -46,6 +46,8 @@ const ON_CURVE: u8 = 0x01;
 const X_SHORT: u8 = 0x02;
 const Y_SHORT: u8 = 0x04;
 const REPEAT: u8 = 0x08;
+/// A byte of 1 in each lane of a word.
+const LANES: u64 = 0x0101_0101_0101_0101;
 /// [`REPEAT`] in each byte of a word.
 const REPEATS: u64 = REPEAT as u64 * LANES;
 const X_SAME_OR_POSITIVE: u8 = 0x10;
@@ -79,15 +81,16 @@ pub struct Source<'a> {
 #[derive(Debug, Default)]
 pub struct Scratch {
     /// The loaded glyph's points, each one's flag byte, whose `ON_CURVE`
-    /// bit drawing reads, and its contours' exclusive ends.
+    /// bit drawing reads, and its contours' exclusive ends; the points
+    /// also hold a contour drawn as it decodes that starts off its curve.
     points: Vec<Point>,
     flags: Vec<u8>,
     ends: Vec<usize>,
     /// A composite's own points, its component offsets, or an empty
     /// glyph's none, with its phantom points, before deltas.
     own: Vec<Point>,
-    /// The exclusive contour ends of the glyph being varied, counted from
-    /// its first point.
+    /// The exclusive contour ends of the simple glyph last read, or of
+    /// the composite being varied, counted from its first point.
     own_ends: Vec<usize>,
     deltas: Deltas,
     /// The glyphs on the path to the one being loaded.
@@ -595,6 +598,7 @@ fn read_flags(
         // them.
         let eight = (u64::from(flag) * LANES).to_le_bytes();
         while filled < end {
+            // Never short: eight bytes of room follow the last flag.
             let Some(to) = expanded.get_mut(filled..filled + 8) else {
                 break;
             };
@@ -618,9 +622,6 @@ fn read_flags(
     flags.truncate(base + count);
     Ok((at, total.map(|size| size as usize)))
 }
-
-/// A byte of 1 in each lane of a word.
-const LANES: u64 = 0x0101_0101_0101_0101;
 
 /// The sizes of the x and y streams of the flags in the lanes of `word`
 /// that `lanes` marks with 1, a flag a byte: a byte for a short
@@ -795,7 +796,8 @@ fn draw(
 /// magnitudes summed; `None`, having drawn what came before, for a read
 /// past the streams' end, which their sizes rule out. Under `KEPT` each
 /// point is its sums, the x sum starting at `shift`, which the mapping
-/// keeps; otherwise its sums with x moved by `shift`, then mapped. A
+/// keeps when they lie within its limit, as the caller checks; otherwise
+/// its sums with x moved by `shift`, then mapped. A
 /// contour that starts off its curve is decoded into `buffer` first.
 /// O(p) for p points.
 fn draw_streams<const KEPT: bool>(
@@ -810,7 +812,8 @@ fn draw_streams<const KEPT: bool>(
     let (mut at, mut long) = ([0, x_size], [0, 0]);
     let mut sum = [if KEPT { shift } else { 0 }, 0i32];
     // The point of `flag`, the next one; a macro, so that its sums and
-    // stream positions stay the loop's own variables.
+    // stream positions stay the loop's own variables, which a closure
+    // capturing them leaves in memory.
     macro_rules! point {
         ($flag:expr) => {{
             let [dx, dy] = deltas(streams, &mut at, $flag, &mut long)?;
@@ -825,7 +828,7 @@ fn draw_streams<const KEPT: bool>(
     let map = |point| if KEPT { point } else { mapping.map(point) };
     // Midway between two whole points, never −0, a kept implied point is
     // their midpoint as it is.
-    let implied = |a, b| map(mid(a, b));
+    let midway = |a, b| map(mid(a, b));
     let mut begin = 0;
     for &end in ends {
         let on = &flags[begin..end];
@@ -871,7 +874,7 @@ fn draw_streams<const KEPT: bool>(
                     put(out, Command::Quad(c, map(point)));
                     break;
                 }
-                put(out, Command::Quad(c, implied(c_point, point)));
+                put(out, Command::Quad(c, midway(c_point, point)));
                 (c_point, c) = (point, map(point));
             }
         }
