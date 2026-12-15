@@ -312,7 +312,7 @@ face:
 - The checks stay within fewer than 16.384 subtables over all lookups, a
   lookup listed twice counting twice, and fewer bytes than 64 per byte of
   the table, at least 16.384 and at most 2³⁰ − 1, counted over every array
-  they check, as HarfBuzz counts them.
+  they check, a lookup's subtable offsets twice, as HarfBuzz counts them.
 
 Checking and preparing a table take O(lookups + table bytes) time and hold
 at most 16.383 subtables, 512 KiB. A face keeps what shaping finds in its

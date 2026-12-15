@@ -45,8 +45,9 @@ use super::accel::{GPOS, GSUB};
 /// counted twice (`HB_SANITIZE_MAX_SUBTABLES`), and fewer bytes than 64
 /// per byte of the table, at least 16.384 and at most 2³⁰ − 1
 /// (`HB_SANITIZE_MAX_OPS_FACTOR`, `_MIN`, and `_MAX`), counted, as
-/// HarfBuzz counts them, over every array checked. A table past either
-/// fails, so checking one takes O(lookups + table bytes) time.
+/// HarfBuzz counts them, over every array checked, a lookup's subtable
+/// offsets twice. A table past either fails, so checking one takes
+/// O(lookups + table bytes) time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Budget {
     /// Subtables left to check.
@@ -117,6 +118,12 @@ impl Checker<'_> {
     fn array(&mut self, at: usize, count: usize, size: usize) -> Option<()> {
         let bytes = count.checked_mul(size)?;
         self.fits(at, bytes)?;
+        self.charge(bytes)
+    }
+
+    /// Draws `bytes` from the budget, failing where none would be left.
+    /// O(1).
+    fn charge(&mut self, bytes: usize) -> Option<()> {
         self.budget.bytes = (self.budget.bytes.checked_sub(bytes)).filter(|&left| left > 0)?;
         Some(())
     }
@@ -310,6 +317,8 @@ impl Checker<'_> {
         let flags = self.u16(at + 2)?;
         let count = self.u16(at + 4)?;
         self.array(at + 6, usize::from(count), 2)?;
+        // HarfBuzz counts a lookup's subtable offsets twice.
+        self.charge(2 * usize::from(count))?;
         if flags & flag::USE_MARK_FILTERING_SET != 0 {
             self.fits(at + 6 + 2 * usize::from(count), 2)?;
         }
@@ -785,7 +794,7 @@ pub(super) mod tests {
         // within the subtable limit, whose coverage lists 65.535 glyphs:
         // 2,1 × 10⁹ bytes to read, failed where the next coverage would
         // reach 64 bytes per byte of the table, after the lookup list's
-        // offset and the lookup's 16.383.
+        // offset and the lookup's 16.383, counted twice.
         let gsub = shared_gsub(1, 16383, 1, 65535);
         assert!(gsub.len() < 161 * 1024);
         let coverage = 2 * 65535;
@@ -794,12 +803,16 @@ pub(super) mod tests {
         assert_eq!(full.bytes, 64 * gsub.len());
         let (passed, left) = run(&gsub, GSUB);
         assert!(!passed);
-        let offsets = 2 + 2 * 16383;
+        let offsets = 2 + 4 * 16383;
         assert_eq!(
             full.bytes - left.bytes,
             offsets + (full.bytes - offsets - 1) / coverage * coverage
         );
 
+        // HarfBuzz 15.2.0 keeps 16.383 subtables of a coverage of 62
+        // glyphs and drops them with 63.
+        assert!(check(&shared_gsub(1, 16383, 1, 62), GSUB));
+        assert!(!check(&shared_gsub(1, 16383, 1, 63), GSUB));
         // At HarfBuzz's limit, 16.383 subtables in all pass, and 16.384
         // fail; a lookup listed twice counts twice.
         assert!(check(&shared_gsub(3, 5461, 1, 1), GSUB));
