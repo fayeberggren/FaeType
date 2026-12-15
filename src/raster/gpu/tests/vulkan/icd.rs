@@ -26,8 +26,9 @@ unsafe extern "C" {
 /// `RTLD_NOW`, and `RTLD_LOCAL`, which is 0, from glibc's `<dlfcn.h>`.
 const RTLD_NOW: c_int = 2;
 
-/// The directories the Khronos loader searches for driver manifests on
-/// Linux without `XDG_*` overrides, in its order.
+/// The system directories, of those the Khronos loader searches for
+/// driver manifests on Linux, that driver packages install into, in the
+/// loader's order; the per-user and `XDG_CONFIG_DIRS` ones are left out.
 const MANIFEST_DIRECTORIES: [&str; 3] = [
     "/etc/vulkan/icd.d",
     "/usr/local/share/vulkan/icd.d",
@@ -210,6 +211,7 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    /// Skips white space. O(s) for s bytes of it.
     fn space(&mut self) {
         while self
             .bytes
@@ -220,6 +222,7 @@ impl Parser<'_> {
         }
     }
 
+    /// Skips white space, then `byte`. O(s) for s bytes of white space.
     fn expect(&mut self, byte: u8) -> Result<(), String> {
         self.space();
         if self.bytes.get(self.at) == Some(&byte) {
