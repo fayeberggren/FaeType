@@ -739,8 +739,10 @@ fn draw_decoded(
     buffer: &mut Vec<Point>,
     pen: &mut Pen,
 ) {
-    let mapping = pen.mapping;
-    if let Some(limit) = mapping.kept_limit() {
+    // Each draw takes its own copy of the mapping, so the first, which
+    // reads none of it, keeps none of it live while it decodes.
+    if let Some(limit) = pen.mapping.kept_limit() {
+        let mapping = pen.mapping;
         let mut long = None;
         let start = draw(pen, flags.len(), ends.len(), |out| {
             long =
@@ -759,6 +761,7 @@ fn draw_decoded(
         }
         pen.keep(start);
     }
+    let mapping = pen.mapping;
     draw(pen, flags.len(), ends.len(), |out| {
         draw_streams::<false>((streams, x_size), shift, flags, ends, buffer, &mapping, out);
     });
