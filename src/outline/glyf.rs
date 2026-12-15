@@ -17,10 +17,9 @@
 //! count it. A component naming a glyph already on its path is skipped,
 //! as HarfBuzz's decycler skips it. `USE_MY_METRICS` gives the composite
 //! the component's phantom points. The outline is drawn moved so its left
-//! phantom point lies at x = 0, as HarfBuzz and fontTools draw it, which
-//! places a glyph whose `hmtx` bearing differs from its x minimum, or whose
-//! deltas move that point, at its bearing. Instructions are skipped by
-//! their length.
+//! phantom point lies at x = 0, as HarfBuzz draws it, which places a glyph
+//! whose `hmtx` bearing differs from its x minimum, or whose deltas move
+//! that point, at its bearing. Instructions are skipped by their length.
 
 use super::super::tables::glyf::{self, Loca};
 use super::super::tables::gvar::Gvar;
