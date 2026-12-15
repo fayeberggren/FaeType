@@ -323,6 +323,28 @@ pub fn next(
     Err(end)
 }
 
+/// [`next`] without its charge: where it stops, and the glyphs it skips.
+/// O(skipped glyphs).
+pub fn peek_next(
+    t: &Tables,
+    buffer: &Buffer,
+    matcher: &Matcher,
+    mut idx: usize,
+    end: usize,
+    matches: Option<&dyn Fn(&GlyphInfo) -> bool>,
+) -> (std::result::Result<usize, usize>, usize) {
+    let mut skipped = 0;
+    while idx + 1 < end {
+        idx += 1;
+        match matcher.step(t, &buffer.info[idx], matches) {
+            Step::Match => return (Ok(idx), skipped),
+            Step::NotMatch => return (Err(idx + 1), skipped),
+            Step::Skip => skipped += 1,
+        }
+    }
+    (Err(end), skipped)
+}
+
 /// The glyphs before `idx` that backtrack matching reads: the output, or
 /// the input when there is none.
 pub fn backtrack(buffer: &Buffer) -> &[GlyphInfo] {
@@ -482,6 +504,9 @@ impl Context<'_, '_> {
             return false;
         }
         let kind = lookup.kind;
+        if self.t.which == GPOS && kind == 2 {
+            return gpos::pair_lookup(self, index, lookup);
+        }
         let data = self.t.data;
         let glyph = self.buffer.cur().glyph;
         for subtable in &lookup.subtables {

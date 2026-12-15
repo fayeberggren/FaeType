@@ -131,6 +131,9 @@ pub enum Search {
     Class,
     /// The glyph's `GDEF` properties, keyed at offset 0.
     Props,
+    /// Which subtable of a pair adjustment lookup applies to a pair of
+    /// glyphs, keyed by the lookup and both glyphs ([`Found::pair`]).
+    Pair,
 }
 
 /// The entries of [`Found`]'s caches, as powers of two.
@@ -218,6 +221,29 @@ impl Found {
             | (search as u64) << 59
             | (offset as u64) << 33
             | u64::from(glyph) << 17;
+        self.kept(key, find)
+    }
+
+    /// What applying pair adjustment lookup `lookup` of `GPOS` to `first`
+    /// followed by `second` found, from the cache or else from `find`,
+    /// which it keeps; `find`'s alone for a lookup past 1023. O(1)
+    /// besides `find`.
+    pub fn pair(&self, lookup: u16, first: u16, second: u16, find: impl FnOnce() -> u16) -> u16 {
+        if lookup >> 10 != 0 {
+            return find();
+        }
+        let key = FULL
+            | (GPOS as u64) << 61
+            | (Search::Pair as u64) << 59
+            | u64::from(lookup) << 49
+            | u64::from(first) << 33
+            | u64::from(second) << 17;
+        self.kept(key, || u32::from(find())) as u16
+    }
+
+    /// The 17-bit value of search entry `key`, from the cache or else from
+    /// `find`, which it keeps. O(1) besides `find`.
+    fn kept(&self, key: u64, find: impl FnOnce() -> u32) -> u32 {
         let entry = &self.searches[slot(key, SEARCH_BITS)];
         let held = entry.load(Ordering::Relaxed);
         if held & !0x1_FFFF == key {
@@ -425,6 +451,22 @@ mod tests {
         assert_eq!(search(GSUB, Search::Coverage, far, 5, 1), 1);
         assert_eq!(search(GSUB, Search::Coverage, far, 5, 2), 2);
         assert_eq!(searches.get(), 8);
+        // Pairs of glyphs keep what applying their lookup found, but for a
+        // lookup past 1023.
+        let pairs = std::cell::Cell::new(0);
+        let pair = |lookup, first, second, value| {
+            found.pair(lookup, first, second, || {
+                pairs.set(pairs.get() + 1);
+                value
+            })
+        };
+        assert_eq!(pair(3, 5, 6, 0x0102), 0x0102);
+        assert_eq!(pair(3, 5, 6, 0), 0x0102);
+        assert_eq!(pair(3, 6, 5, 7), 7);
+        assert_eq!(pair(4, 5, 6, 8), 8);
+        assert_eq!(pair(1024, 5, 6, 9), 9);
+        assert_eq!(pair(1024, 5, 6, 10), 10);
+        assert_eq!(pairs.get(), 5);
         // Characters keep their glyph or its absence.
         assert_eq!(found.glyph('a', || Some(0)), Some(0));
         assert_eq!(found.glyph('a', || None), Some(0));

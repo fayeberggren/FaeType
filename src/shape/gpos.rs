@@ -10,15 +10,16 @@
 use crate::tables::layout::{flag, offset16};
 use crate::tables::{Result, from, i16_at, round, slice, u16_at};
 
-use super::apply::{self, Context, Matcher, Step};
+use super::accel::LookupInfo;
+use super::apply::{self, Context, Matcher, Step, Tables};
 use super::buffer::{ATTACH_CURSIVE, ATTACH_MARK, Buffer, Direction, GlyphInfo, Position, scratch};
 
 /// Applies subtable `data` of lookup type `kind` at the current glyph;
-/// whether it applied. O(the subtable's work).
+/// whether it applied. Pair adjustment applies by lookup
+/// ([`pair_lookup`]). O(the subtable's work).
 pub fn apply(context: &mut Context, kind: u16, data: &[u8]) -> Result<bool> {
     match kind {
         1 => single(context, data),
-        2 => pair(context, data),
         3 => cursive(context, data),
         4 => mark_base(context, data),
         5 => mark_ligature(context, data),
@@ -118,28 +119,36 @@ fn single(context: &mut Context, data: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
-/// Type 2, formats 1 (glyph pairs) and 2 (class pairs). O(log pairs).
-fn pair(context: &mut Context, data: &[u8]) -> Result<bool> {
-    let Some(index) = covered(context, data)? else {
-        return Ok(false);
-    };
-    let matcher = Matcher::new(context, false);
-    let idx = context.buffer.idx;
-    let end = context.buffer.len();
-    let Ok(second) = apply::next(&context.t, context.buffer, &matcher, idx, end, None) else {
-        return Ok(false);
-    };
+/// A pair's value records in a pair adjustment subtable: the first
+/// glyph's and the second's, of their formats, with the data their device
+/// offsets count from.
+struct PairValues<'a> {
+    base: &'a [u8],
+    values: &'a [u8],
+    format1: u16,
+    format2: u16,
+}
+
+/// The values pair adjustment subtable `data` (formats 1, glyph pairs, and
+/// 2, class pairs) holds for `first`, at `index` of its coverage, followed
+/// by `second`; `None` when it holds no such pair. O(log pairs).
+fn pair_values<'a>(
+    t: &Tables,
+    data: &'a [u8],
+    index: u16,
+    first: u16,
+    second: u16,
+) -> Result<Option<PairValues<'a>>> {
     let format1 = u16_at(data, 4)?;
     let format2 = u16_at(data, 6)?;
     let (len1, len2) = (value_len(format1), value_len(format2));
-    let second_glyph = context.buffer.info[second].glyph;
     let (base, values) = match u16_at(data, 0)? {
         1 => {
             if index >= u16_at(data, 8)? {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(set) = offset16(data, 10 + 2 * usize::from(index))? else {
-                return Ok(false);
+                return Ok(None);
             };
             let count = usize::from(u16_at(set, 0)?);
             let record = 2 + len1 + len2;
@@ -149,7 +158,7 @@ fn pair(context: &mut Context, data: &[u8]) -> Result<bool> {
                 let middle = low + (high - low) / 2;
                 let at = 2 + middle * record;
                 let glyph = u16_at(set, at)?;
-                match glyph.cmp(&second_glyph) {
+                match glyph.cmp(&second) {
                     std::cmp::Ordering::Less => low = middle + 1,
                     std::cmp::Ordering::Greater => high = middle,
                     std::cmp::Ordering::Equal => {
@@ -160,7 +169,7 @@ fn pair(context: &mut Context, data: &[u8]) -> Result<bool> {
             }
             match found {
                 Some(values) => (set, values),
-                None => return Ok(false),
+                None => return Ok(None),
             }
         }
         2 => {
@@ -168,23 +177,121 @@ fn pair(context: &mut Context, data: &[u8]) -> Result<bool> {
             let second_classes = offset16(data, 10)?.unwrap_or(&[]);
             let class1_count = u16_at(data, 12)?;
             let class2_count = u16_at(data, 14)?;
-            let class1 = context.t.class(first_classes, context.buffer.cur().glyph);
-            let class2 = context.t.class(second_classes, second_glyph);
+            let class1 = t.class(first_classes, first);
+            let class2 = t.class(second_classes, second);
             if class1 >= class1_count || class2 >= class2_count {
-                return Ok(false);
+                return Ok(None);
             }
             let record = len1 + len2;
             let at = 16
                 + record * (usize::from(class1) * usize::from(class2_count) + usize::from(class2));
             (data, slice(data, at, record)?)
         }
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
+    Ok(Some(PairValues {
+        base,
+        values,
+        format1,
+        format2,
+    }))
+}
+
+/// The coverage index of `glyph` in subtable `data`'s coverage at offset
+/// 2. O(log n).
+fn covers(t: &Tables, data: &[u8], glyph: u16) -> Result<Option<u16>> {
+    let coverage = offset16(data, 2)?.unwrap_or(&[]);
+    Ok(t.coverage(coverage, glyph))
+}
+
+/// Type 2, applied as a lookup: the first subtable that covers the
+/// current glyph and holds a pair of it and the next glyph the lookup
+/// does not skip, which then moves past the pair. Which subtable that is,
+/// and how many before it cover the current glyph, the face's cache keeps
+/// per pair of glyphs; each covering subtable is charged the glyphs
+/// skipped to the second, as matching per subtable charges them. Whether
+/// it applied. O(subtables × log n), O(log n) for a pair the cache holds.
+pub fn pair_lookup(context: &mut Context, index: u16, lookup: &LookupInfo) -> bool {
+    let idx = context.buffer.idx;
+    let first = context.buffer.info[idx].glyph;
+    let matcher = Matcher::new(context, false);
+    let end = context.buffer.len();
+    let (second, skipped) = apply::peek_next(&context.t, context.buffer, &matcher, idx, end, None);
+    let t = &context.t;
+    let data = t.data;
+    // The applying subtable's position plus one, 0 for none, and the
+    // subtables up to it that cover the current glyph.
+    let outcome = |second: Option<u16>| {
+        let mut covering = 0;
+        for (k, subtable) in lookup.subtables.iter().enumerate() {
+            if !subtable.digest.may_have(first) {
+                continue;
+            }
+            let data = &data[subtable.offset as usize..];
+            let Ok(Some(index)) = covers(t, data, first) else {
+                continue;
+            };
+            covering += 1;
+            let found = second.map(|second| pair_values(t, data, index, first, second));
+            if let Some(Ok(Some(_))) = found {
+                return (k + 1, covering);
+            }
+        }
+        (0, covering)
+    };
+    let (applied, covering) = match second {
+        Ok(at) if lookup.subtables.len() < 256 => {
+            let second = context.buffer.info[at].glyph;
+            let kept = t.found.pair(index, first, second, || {
+                let (applied, covering) = outcome(Some(second));
+                (applied << 8 | covering) as u16
+            });
+            (usize::from(kept >> 8), usize::from(kept & 0xFF))
+        }
+        Ok(at) => outcome(Some(context.buffer.info[at].glyph)),
+        Err(_) => outcome(None),
+    };
+    context.buffer.charge(covering * skipped);
+    let (Ok(second), Some(subtable)) = (second, applied.checked_sub(1)) else {
+        return false;
+    };
+    let data = &data[lookup.subtables[subtable].offset as usize..];
+    let second_glyph = context.buffer.info[second].glyph;
+    let Ok(Some(index)) = covers(&context.t, data, first) else {
+        return false;
+    };
+    let Ok(Some(pair)) = pair_values(&context.t, data, index, first, second_glyph) else {
+        return false;
+    };
+    apply_pair(context, pair, second);
+    true
+}
+
+/// Adds `pair`'s values to the current glyph and the one at `second`,
+/// marks the pair unsafe to break where a value changed them, and moves
+/// onto the second glyph, or past it when it has values of its own. O(1)
+/// plus the device deltas.
+fn apply_pair(context: &mut Context, pair: PairValues, second: usize) {
+    let idx = context.buffer.idx;
+    let (len1, len2) = (value_len(pair.format1), value_len(pair.format2));
     let mut first_pos = context.buffer.pos[idx];
     let mut second_pos = context.buffer.pos[second];
-    let applied_first = len1 > 0 && apply_value(context, base, format1, values, &mut first_pos);
-    let applied_second =
-        len2 > 0 && apply_value(context, base, format2, &values[len1..], &mut second_pos);
+    let applied_first = len1 > 0
+        && apply_value(
+            context,
+            pair.base,
+            pair.format1,
+            pair.values,
+            &mut first_pos,
+        );
+    let applied_second = len2 > 0
+        && apply_value(
+            context,
+            pair.base,
+            pair.format2,
+            &pair.values[len1..],
+            &mut second_pos,
+        );
     context.buffer.pos[idx] = first_pos;
     context.buffer.pos[second] = second_pos;
     if applied_first || applied_second {
@@ -196,7 +303,6 @@ fn pair(context: &mut Context, data: &[u8]) -> Result<bool> {
         context.buffer.unsafe_to_break(idx, next + 1);
     }
     context.buffer.idx = next;
-    Ok(true)
 }
 
 /// The anchor at `data`, in font units: its coordinates, with format 3's
