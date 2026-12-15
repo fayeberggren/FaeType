@@ -426,23 +426,24 @@ pub(crate) struct Families {
     faces: Vec<FaceId>,
 }
 
-/// The number of buckets the index's names are first sorted into, by the
-/// top bits of their keys' hashes.
+/// The most top bits of their keys' hashes the index's names are first
+/// sorted into buckets by: about as many buckets as faces, up to 2¹¹.
 const BUCKET_BITS: u32 = 11;
 
 impl Families {
     /// The index of `records`, a face filed once under each key of its
-    /// names. O(n log n + l) for n family names of l bytes, O(n + l)
-    /// expected.
+    /// names. O(f + n log n + l) for f faces and n family names of l
+    /// bytes, O(f + n + l) expected.
     pub fn new(records: &[FaceRecord]) -> Families {
         // Every name in filing order, by face and then among its face's
         // names, with its face and number, and filed as its key's hash
         // and its place in that order, which sort as one integer.
-        let count = records.iter().map(|face| face.family_names().len()).sum();
-        let mut names: Vec<&str> = Vec::with_capacity(count);
-        let mut owners: Vec<(u32, u32)> = Vec::with_capacity(count);
-        let mut filed: Vec<u128> = Vec::with_capacity(count);
-        let mut counts = vec![0u32; (1 << BUCKET_BITS) + 1];
+        // Most faces have one family name.
+        let mut names: Vec<&str> = Vec::with_capacity(records.len());
+        let mut owners: Vec<(u32, u32)> = Vec::with_capacity(records.len());
+        let mut filed: Vec<u128> = Vec::with_capacity(records.len());
+        let bits = (usize::BITS - records.len().leading_zeros()).clamp(1, BUCKET_BITS);
+        let mut counts = vec![0u32; (1 << bits) + 1];
         let mut last: Option<(&str, u64)> = None;
         for (id, face) in records.iter().enumerate() {
             for (number, name) in face.family_names().enumerate() {
@@ -452,7 +453,7 @@ impl Families {
                     _ => key_hash(&key_source(name)),
                 };
                 last = Some((name, hash));
-                counts[(hash >> (64 - BUCKET_BITS)) as usize + 1] += 1;
+                counts[(hash >> (64 - bits)) as usize + 1] += 1;
                 filed.push(u128::from(hash) << 64 | names.len() as u128);
                 names.push(name);
                 owners.push((id as u32, number as u32));
@@ -465,7 +466,7 @@ impl Families {
         let mut sorted = vec![0u128; filed.len()];
         let mut next = counts.clone();
         for &name in &filed {
-            let bucket = (name >> (128 - BUCKET_BITS)) as usize;
+            let bucket = (name >> (128 - bits)) as usize;
             sorted[next[bucket] as usize] = name;
             next[bucket] += 1;
         }
