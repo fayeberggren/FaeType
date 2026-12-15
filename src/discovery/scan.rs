@@ -204,8 +204,14 @@ pub(crate) const UNVERIFIED: i64 = i64::MIN;
 /// `meta`'s modification time in nanoseconds since the Unix epoch,
 /// saturating.
 pub(crate) fn mtime(meta: &fs::Metadata) -> i64 {
-    let nanos = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    i64::try_from(nanos).unwrap_or(if nanos < 0 { i64::MIN } else { i64::MAX })
+    let (seconds, nanos) = (meta.mtime(), meta.mtime_nsec());
+    // In 64 bits while the sum fits, as for any time of this era.
+    let sum = seconds.checked_mul(1_000_000_000);
+    if let Some(sum) = sum.and_then(|sum| sum.checked_add(nanos)) {
+        return sum;
+    }
+    let sum = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+    i64::try_from(sum).unwrap_or(if sum < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// The entries of `dir`, sorted by name, without those starting with `.`;
