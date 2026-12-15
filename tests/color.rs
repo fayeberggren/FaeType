@@ -52,7 +52,10 @@
 //! quarter pixel right of and half a pixel below the grid, must be given
 //! to upload in a new entry of a colour page with the pixels and origin of
 //! its direct render, a bitmap at the whole pixel nearest its position,
-//! and be found in that entry in the next frame.
+//! and be found in that entry in the next frame. The first [`LARGE`] of
+//! them at 300 px per em must be given as images with their direct
+//! renders' pixels and origins, and the next frame must be given the very
+//! same images, kept beside the atlas rather than rendered again.
 //!
 //! A suite whose data is absent prints "not run".
 
@@ -63,7 +66,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use faetype::atlas::{Drawn, GlyphCache, GlyphStyle, Kind};
+use faetype::atlas::{Drawn, GlyphCache, GlyphStyle, Kind, MAX_ENTRY};
 use faetype::bitmap::EmbeddedBitmap;
 use faetype::color::colr::MAX_DECODE_WORK;
 use faetype::color::{self, ColorPicture, Rendered, Style};
@@ -1588,6 +1591,9 @@ fn atlas(data: &Path, report: &mut Report) -> Vec<String> {
     not_run
 }
 
+/// The colour glyphs per font the atlas check also draws at 300 px.
+const LARGE: usize = 8;
+
 /// [`atlas`] of one font. O(g) renders for g glyphs.
 fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &Style) -> Report {
     let mut report = Report::default();
@@ -1620,6 +1626,7 @@ fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &
         );
     }
     cache.begin_frame();
+    let glyphs: Vec<u16> = entries.iter().map(|&(glyph, _)| glyph).collect();
     for (glyph, slot) in entries {
         report.check(
             match cache.glyph(instance, glyph, style, &mut scratch, create) {
@@ -1627,6 +1634,66 @@ fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &
                     Ok(())
                 }
                 _ => Err(format!("{name} glyph {glyph} not found in its entry")),
+            },
+        );
+    }
+    let large_style = GlyphStyle {
+        size: 1200,
+        ..*style
+    };
+    let large_direct = Style {
+        size: 300.0,
+        ..*direct
+    };
+    let mut kept = Vec::new();
+    cache.begin_frame();
+    for glyph in glyphs {
+        if kept.len() == LARGE {
+            break;
+        }
+        let what = format!("{name} glyph {glyph} at 300 px");
+        let (expected, sides) = match color::render(instance, glyph, &large_direct, &mut scratch) {
+            Ok(Rendered::Picture(p)) => (
+                (p.picture.pixels, [p.x, p.y]),
+                [p.picture.width, p.picture.height],
+            ),
+            Ok(Rendered::Bitmap(b)) => {
+                let origin = [(0.25 + b.left).round() as i32, (0.5 - b.top).round() as i32];
+                ((b.pixels, origin), [b.width, b.height])
+            }
+            _ => {
+                report.check(Err(format!("{what}: no picture")));
+                continue;
+            }
+        };
+        if sides.iter().all(|&side| side <= MAX_ENTRY) {
+            continue;
+        }
+        report.check(
+            match cache.glyph(instance, glyph, &large_style, &mut scratch, create) {
+                Drawn::Image(image) if image.pixels == expected.0 && image.origin == expected.1 => {
+                    kept.push((glyph, image));
+                    Ok(())
+                }
+                Drawn::Image(_) => Err(format!("{what}: pixels or origin differ")),
+                _ => Err(format!("{what}: not an image")),
+            },
+        );
+    }
+    report.check(if kept.len() == LARGE {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name}: {} pictures past an entry at 300 px",
+            kept.len()
+        ))
+    });
+    cache.begin_frame();
+    for (glyph, image) in kept {
+        report.check(
+            match cache.glyph(instance, glyph, &large_style, &mut scratch, create) {
+                Drawn::Image(again) if Arc::ptr_eq(&again, &image) => Ok(()),
+                _ => Err(format!("{name} glyph {glyph} at 300 px not kept")),
             },
         );
     }

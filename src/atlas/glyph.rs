@@ -13,12 +13,16 @@
 //! key. A colour glyph that falls back, to its coverage, `.notdef`, or
 //! nothing, is remembered by its coverage key, so its picture is not
 //! attempted again while the cache remembers it. What fits no entry, or
-//! no page this frame, is drawn this frame alone: coverage as sparse
-//! strips, pixels as an image of their own.
+//! no page this frame, is drawn without one: coverage as sparse strips
+//! each frame, pixels as an image of their own, kept beside the pages
+//! within their budget ([`super::images`]) and found there, before any
+//! rendering, by the same keys; a kept image found that fits an entry
+//! moves into one when an insertion gives it a slot.
 
 use std::ops::Range;
+use std::sync::Arc;
 
-use super::{GlyphCache, Key, Kind, MAX_ENTRY, Slot};
+use super::{GlyphCache, Image, Key, Kind, MAX_ENTRY, Slot};
 use crate::bitmap::{self, EmbeddedBitmap};
 use crate::color::{self, Rendered};
 use crate::face::{Face, FaceInstance, Scratch};
@@ -81,23 +85,14 @@ pub enum Drawn {
     /// pixel lies at its x and y from the pen's whole pixel, which the
     /// scratch holds ([`Scratch::strips`]) until its next glyph.
     Strips(Raster),
-    /// Pixels drawn this frame alone, larger than an entry or with no
-    /// room in the atlas. Each call draws them anew; a caller that draws
-    /// the glyph again keeps them by the glyph and style it asked for.
-    Image(Image),
-}
-
-/// Pixels drawn as an image of their own: `width` × `height` texels of
-/// `kind`, rows from the top, R8 coverage or RGBA8 colour in the atlas
-/// encoding, from `origin` pixels right of and below the pen's whole
-/// pixel.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Image {
-    pub kind: Kind,
-    pub width: u32,
-    pub height: u32,
-    pub origin: [i32; 2],
-    pub pixels: Vec<u8>,
+    /// Pixels drawn as an image of their own, larger than an entry or
+    /// with no room in the atlas: kept beside the pages when the image
+    /// budget has room ([`GlyphCache::insert_image`]), so a later frame
+    /// gets the same image ([`Arc::ptr_eq`]) without rendering it again. A
+    /// caller that keeps a [`std::sync::Weak`] of it beside its upload can
+    /// keep the upload while that upgrades to this image, and free it once
+    /// the image is dropped.
+    Image(Arc<Image>),
 }
 
 /// A glyph's outline coverage the atlas lacks, as [`GlyphCache::glyph`]
@@ -169,14 +164,20 @@ impl GlyphCache {
     /// coverage key, at most [`FALLBACKS`] of them, so its picture is not
     /// attempted again meanwhile. A bitmap is placed at the whole pixel
     /// nearest its position. The entry the atlas holds is drawn
-    /// ([`Drawn::Entry`]); a picture or bitmap drawn is inserted for the
-    /// caller to upload ([`Drawn::Upload`]), or, past [`MAX_ENTRY`] a side
-    /// or with every page of its kind full and used this frame, given as
-    /// an image ([`Drawn::Image`]); an outline the atlas lacks is reported
-    /// ([`Drawn::Outline`]). `create` adds pages, as for
-    /// [`GlyphCache::insert`]. O(k) for comparing the keys of up to four
-    /// lookups, else as for [`color::render`] and
-    /// [`bitmap::coverage_glyph`] and an insertion.
+    /// ([`Drawn::Entry`]), and an image kept beside the pages is drawn
+    /// again, or moved into a new entry when it fits one and an insertion
+    /// gives it a slot; a picture or bitmap drawn is inserted for the
+    /// caller to upload
+    /// ([`Drawn::Upload`]), or, past [`MAX_ENTRY`] a side or with every
+    /// page of its kind full and used this frame, given as an image and
+    /// kept within the image budget ([`Drawn::Image`]); an outline the
+    /// atlas lacks is reported ([`Drawn::Outline`]). `create` adds pages,
+    /// as for [`GlyphCache::insert`]. O(k + log n) for comparing the keys
+    /// of up to nine lookups among the entries, the images, of which n are
+    /// kept, and the fallbacks, plus O(p) for copying a kept image's p
+    /// pixels that the caller still holds when it moves into an entry;
+    /// else as for [`color::render`] and [`bitmap::coverage_glyph`], and an
+    /// insertion or [`GlyphCache::insert_image`].
     pub fn glyph(
         &mut self,
         instance: &FaceInstance,
@@ -219,12 +220,26 @@ impl GlyphCache {
         if let Some(slot) = self.find(&own) {
             return Drawn::Entry(slot);
         }
+        if formats.color {
+            for key in [color(None), color(Some(style.foreground))] {
+                if let Some(image) = self.find_image(&key) {
+                    return self.kept(key, image, create);
+                }
+            }
+        }
+        if embedded {
+            if let Some(image) = self.find_image(&own) {
+                return self.kept(own, image, create);
+            }
+        }
         let offset = offset(phase);
         let mut drawn = glyph;
         if formats.color {
             let fallen = match self.fallback(&own) {
                 Some(fallen) => Some(fallen),
                 None => {
+                    #[cfg(test)]
+                    tests::RENDERS.with(|renders| renders.set(renders.get() + 1));
                     let color_style = color::Style {
                         size: style.size as f32 / 4.0,
                         phase: offset,
@@ -277,6 +292,11 @@ impl GlyphCache {
             let key = coverage(drawn);
             if let Some(slot) = self.find(&key) {
                 return Drawn::Entry(slot);
+            }
+            if embedded {
+                if let Some(image) = self.find_image(&key) {
+                    return self.kept(key, image, create);
+                }
             }
             key
         };
@@ -372,10 +392,43 @@ impl GlyphCache {
         Drawn::Strips(raster)
     }
 
+    /// `image`, kept beside the pages as `key`'s and found there: moved
+    /// into a new entry for the caller to upload when it fits one and an
+    /// insertion gives it a slot, which may add a page through `create` or
+    /// clear the least recently used page this frame has not used, else
+    /// drawn as it is. O(as for an insertion, plus k + log n for no longer
+    /// keeping it among n images, and p for copying its p pixels when the
+    /// caller still holds it).
+    fn kept(
+        &mut self,
+        key: Key,
+        image: Arc<Image>,
+        create: &mut dyn FnMut(usize, Kind) -> bool,
+    ) -> Drawn {
+        let Image {
+            kind,
+            width,
+            height,
+            origin,
+            ..
+        } = *image;
+        if width <= MAX_ENTRY && height <= MAX_ENTRY {
+            if let Some(slot) = self.insert(key.clone(), kind, width, height, origin, create) {
+                let (hash, _) = key.lookup(&self.seed);
+                self.images.remove(hash, &key);
+                let pixels = Arc::try_unwrap(image)
+                    .map_or_else(|shared| shared.pixels.clone(), |image| image.pixels);
+                return Drawn::Upload { slot, pixels };
+            }
+        }
+        Drawn::Image(image)
+    }
+
     /// `pixels` of `size` texels of `kind`, starting `origin` pixels from
     /// the pen's whole pixel, inserted as `key`'s entry for the caller to
     /// upload, or past [`MAX_ENTRY`] a side or with no page of room an
-    /// image; nothing for no pixels. O(as for an insertion).
+    /// image, kept beside the pages within the image budget; nothing for no
+    /// pixels. O(as for an insertion, or for keeping an image).
     fn place(
         &mut self,
         key: Key,
@@ -389,16 +442,17 @@ impl GlyphCache {
             return Drawn::Nothing;
         }
         if width <= MAX_ENTRY && height <= MAX_ENTRY {
-            if let Some(slot) = self.insert(key, kind, width, height, origin, create) {
+            if let Some(slot) = self.insert(key.clone(), kind, width, height, origin, create) {
                 return Drawn::Upload { slot, pixels };
             }
         }
-        Drawn::Image(Image {
+        let image = Image {
             kind,
             width,
             height,
             origin,
             pixels,
-        })
+        };
+        Drawn::Image(self.insert_image(key, image))
     }
 }

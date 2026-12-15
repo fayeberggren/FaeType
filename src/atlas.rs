@@ -22,10 +22,14 @@
 //!
 //! [`GlyphCache::glyph`] draws a glyph through the atlas in its face's
 //! order of preference, its colour presentation or its coverage, and
-//! reports what the caller fills, uploads, or draws this frame alone
-//! ([`Drawn`]).
+//! reports what the caller fills, uploads, or draws without an entry
+//! ([`Drawn`]). Pictures and `EBDT` bitmaps that take no entry are kept
+//! beside the pages as images of their own, by the same keys, within
+//! [`IMAGE_BUDGET`] ([`GlyphCache::find_image`],
+//! [`GlyphCache::insert_image`]).
 
 mod glyph;
+mod images;
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -38,7 +42,8 @@ use super::raster::{FillRule, Path};
 use super::stroke::Stroked;
 use super::svg::SvgDocument;
 pub(crate) use glyph::Formats;
-pub use glyph::{Drawn, GlyphStyle, Image, Outline};
+pub use glyph::{Drawn, GlyphStyle, Outline};
+pub use images::{IMAGE_BUDGET, IMAGE_OVERHEAD, Image};
 
 /// A page's side in pixels.
 pub const PAGE: u32 = 2048;
@@ -350,6 +355,9 @@ pub struct GlyphCache {
     /// What colour glyphs drew instead of their pictures, by their
     /// coverage keys' hashes under `seed`.
     fallbacks: Table<glyph::Fallback>,
+    /// Pictures and bitmaps kept beside the pages, by their keys' hashes
+    /// under `seed`.
+    images: images::Images,
     seed: Seed,
     frame: u64,
     cleared: Vec<usize>,
@@ -408,6 +416,34 @@ impl GlyphCache {
         let slot = self.entries.find(hash, |entry| entry.key == *key)?.slot;
         self.pages[slot.page].used = self.frame;
         Some(slot)
+    }
+
+    /// The image kept beside the pages for `key`, marked used by this
+    /// frame, so that the budget drops no image this frame uses; a key
+    /// whose home in the lookup table is crowded may still make the table
+    /// forget one (`crate::lookup`). O(k + log n) for comparing the key
+    /// with each of the boundedly many images of its hash, and n images
+    /// kept.
+    pub fn find_image(&mut self, key: &Key) -> Option<Arc<Image>> {
+        let (hash, _) = key.lookup(&self.seed);
+        self.images.find(hash, key, self.frame)
+    }
+
+    /// `image`, kept beside the pages as `key`'s and used by this frame, in
+    /// place of any image kept for it: within [`IMAGE_BUDGET`] bytes, each
+    /// image charged its pixels and [`IMAGE_OVERHEAD`], after dropping the
+    /// least recently used images this frame has not used until it fits;
+    /// not kept when it has no pixels, does not fit beside the images this
+    /// frame used, or passes the budget alone. A caller keeps here the
+    /// pictures it draws for keys of its own, such as [`Key::Svg`]'s past
+    /// [`MAX_ENTRY`] a side, and finds them with
+    /// [`GlyphCache::find_image`]; only [`GlyphCache::glyph`] moves a kept
+    /// image into an entry. O(k + (d + 1) log n) amortised for comparing
+    /// keys as for [`GlyphCache::find_image`], d images dropped, and n
+    /// kept.
+    pub fn insert_image(&mut self, key: Key, image: Image) -> Arc<Image> {
+        let (hash, _) = key.lookup(&self.seed);
+        self.images.insert(hash, key, image, self.frame)
     }
 
     /// A slot of `width` × `height` pixels, at most [`MAX_ENTRY`] a side,
@@ -862,6 +898,47 @@ mod tests {
         ] {
             assert!(cache.find(&other).is_none(), "{other:?}");
         }
+    }
+
+    /// A caller keeps its own picture, an SVG document's larger than an
+    /// entry, beside the pages by its key, and finds the very image in a
+    /// later frame, but not under another size.
+    #[test]
+    fn keeps_a_callers_picture_beside_the_pages_by_its_key() {
+        use crate::raster::Raster;
+        use crate::svg::Limits;
+        let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300">
+            <rect width="300" height="300" fill="red"/></svg>"#;
+        let document = Document(Arc::new(
+            SvgDocument::parse(bytes, &Limits::DEFAULT).unwrap(),
+        ));
+        let key = |side| Key::Svg {
+            document: document.clone(),
+            size: [side, side],
+            scale: 1f32.to_bits(),
+        };
+        let area = Raster {
+            x: 0,
+            y: 0,
+            width: 300,
+            height: 300,
+        };
+        let picture = document.0.render(&crate::paint::IDENTITY, area).unwrap();
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        assert!(cache.find_image(&key(300)).is_none());
+        let image = Image {
+            kind: Kind::Color,
+            width: picture.width,
+            height: picture.height,
+            origin: [0, 0],
+            pixels: picture.pixels,
+        };
+        let kept = cache.insert_image(key(300), image);
+        cache.begin_frame();
+        assert!(Arc::ptr_eq(&cache.find_image(&key(300)).unwrap(), &kept));
+        assert!(cache.find_image(&key(301)).is_none());
+        assert_eq!(cache.pages(), 0);
     }
 
     #[test]

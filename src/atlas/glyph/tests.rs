@@ -1,8 +1,10 @@
 //! Glyphs drawn through the atlas into pages this test keeps on the CPU:
 //! every colour format, `EBDT` bitmaps, and outlines against their direct
 //! renders, keys kept apart, fallbacks, pictures and outlines larger than
-//! an entry, and eviction around the entries a frame draws.
+//! an entry, images kept beside the pages and their budget, and eviction
+//! around the entries a frame draws.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use super::*;
@@ -11,6 +13,16 @@ use crate::bitmap::tests::{cbdt_face, format17, sbix_face, small, solid, strikes
 use crate::color::tests::{P, colr, cpal, face as color_face, svg_table};
 use crate::raster::{CpuRasterizer, rasterize};
 use crate::tables::tests::Bytes;
+
+thread_local! {
+    /// The colour presentations [`GlyphCache::glyph`] has rendered on this
+    /// thread.
+    pub(super) static RENDERS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn renders() -> usize {
+    RENDERS.with(Cell::get)
+}
 
 /// What a glyph shows: texels of `kind`, `width` × `height`, rows from the
 /// top, from `origin` pixels off the pen's whole pixel, and the entry they
@@ -162,7 +174,7 @@ impl Pages {
                 origin: image.origin,
                 width: image.width,
                 height: image.height,
-                texels: image.pixels,
+                texels: image.pixels.clone(),
                 slot: None,
             }),
         }
@@ -593,10 +605,10 @@ fn colour_glyphs_fall_back_as_the_design_says() {
     }
 }
 
-/// A picture larger than an entry draws as an image of its own size each
-/// time, and an outline larger than one as strips, never inserted.
+/// A picture larger than an entry draws as an image of its own size, and
+/// an outline larger than one as strips, never inserted into a page.
 #[test]
-fn pictures_and_outlines_past_an_entry_draw_this_frame_alone() {
+fn pictures_and_outlines_past_an_entry_draw_without_an_entry() {
     let face = colr_face();
     let mut pages = Pages::new([8, 4]);
     pages.begin_frame();
@@ -620,9 +632,10 @@ fn pictures_and_outlines_past_an_entry_draw_this_frame_alone() {
 }
 
 /// With one page of each kind that the frame has filled, a glyph that
-/// finds no room draws this frame alone, a colour glyph as an image and an
-/// outline as strips, and every entry the frame drew stays; the next frame
-/// clears the page for a new entry.
+/// finds no room draws without an entry, a colour glyph as an image kept
+/// beside the pages and an outline as strips, and every entry the frame
+/// drew stays; the next frame clears the page for a new entry, and the
+/// kept image moves into one.
 #[test]
 fn eviction_keeps_the_entries_the_frame_drew() {
     let face = colr_face();
@@ -635,7 +648,7 @@ fn eviction_keeps_the_entries_the_frame_drew() {
     pages.begin_frame();
     // Squares of 250 to 256 px fill the colour page.
     let mut colour = Vec::new();
-    let image = (0u8..96).find_map(|n| {
+    let left_out = (0u8..96).find_map(|n| {
         let style = style(1000, n % 16);
         let style = GlyphStyle {
             size: 1000 + u32::from(n / 16) * 4,
@@ -648,7 +661,7 @@ fn eviction_keeps_the_entries_the_frame_drew() {
         colour.push((style, shown));
         None
     });
-    let (full, shown) = image.expect("a full page");
+    let (full, shown) = left_out.expect("a full page");
     assert!(colour.len() >= 49 && shown.width <= MAX_ENTRY && shown.height <= MAX_ENTRY);
     assert_eq!(shown, direct_color(&face, 1, &full).unwrap());
     // Glyphs at 220 px fill the coverage page, then draw as strips.
@@ -663,9 +676,9 @@ fn eviction_keeps_the_entries_the_frame_drew() {
         coverage.push((glyph, style, shown));
         None
     });
-    let (glyph, full, shown) = strips.expect("a full page");
+    let (glyph, strip_style, shown) = strips.expect("a full page");
     assert!(shown.width <= MAX_ENTRY && shown.height <= MAX_ENTRY);
-    assert_eq!(shown, direct_outline(&latin, glyph, &full).unwrap());
+    assert_eq!(shown, direct_outline(&latin, glyph, &strip_style).unwrap());
     // Every entry drawn this frame is still there, in its slot.
     for (style, shown) in &colour {
         assert_eq!(pages.draw(&face, 1, style).as_ref(), Some(shown));
@@ -683,9 +696,165 @@ fn eviction_keeps_the_entries_the_frame_drew() {
     assert_eq!(entry.slot.unwrap().page, page);
     assert_eq!(pages.atlas.cleared(), [page]);
     assert_eq!(entry.pixels(), direct_color(&face, 1, &fresh).unwrap());
+    // The picture the full page left out was kept beside it, and moves
+    // into an entry now that the page has room, without another render.
+    let before = renders();
+    let moved = pages.draw(&face, 1, &full).unwrap();
+    assert_eq!(moved.slot.unwrap().page, page);
+    assert_eq!(moved.pixels(), direct_color(&face, 1, &full).unwrap());
+    assert_eq!(renders(), before);
+    assert_eq!(pages.atlas.images.len(), 0);
     let refuse = &mut |_, _| false;
     let drawn = pages
         .atlas
         .glyph(&face, 1, &colour[0].0, &mut Scratch::default(), refuse);
     assert!(matches!(drawn, Drawn::Upload { slot, .. } if slot.page == page));
+}
+
+/// The image `glyph` of `instance` draws as in `style` through `atlas`, and
+/// whether drawing it rendered its colour presentation. O(as for
+/// [`GlyphCache::glyph`]).
+fn image(
+    atlas: &mut GlyphCache,
+    instance: &FaceInstance,
+    glyph: u16,
+    style: &GlyphStyle,
+) -> (Arc<Image>, bool) {
+    let before = renders();
+    let drawn = atlas.glyph(
+        instance,
+        glyph,
+        style,
+        &mut Scratch::default(),
+        &mut |_, _| true,
+    );
+    let Drawn::Image(image) = drawn else {
+        panic!("glyph {glyph} draws no image");
+    };
+    (image, renders() > before)
+}
+
+/// A 300 px picture renders once: later frames draw the image kept beside
+/// the pages, the very same one, without rendering again, whether or not
+/// it reads the text colour (glyph 2, a half-em square, at 600 px).
+#[test]
+fn a_large_picture_renders_once_and_is_kept() {
+    let face = colr_face();
+    let mut atlas = GlyphCache::new();
+    for (glyph, size) in [(1, 1200), (2, 2400)] {
+        let large = style(size, 2);
+        atlas.begin_frame();
+        let (first, rendered) = image(&mut atlas, &face, glyph, &large);
+        assert!(rendered);
+        let direct = direct_color(&face, glyph, &large).unwrap();
+        assert_eq!(
+            (first.origin, &first.pixels),
+            (direct.origin, &direct.texels)
+        );
+        for _ in 0..2 {
+            atlas.begin_frame();
+            let (again, rendered) = image(&mut atlas, &face, glyph, &large);
+            assert!(!rendered && Arc::ptr_eq(&again, &first));
+        }
+    }
+    assert_eq!(atlas.images.len(), 2);
+}
+
+/// With a budget for any three of four 300 to 303 px pictures, a fourth
+/// drops the least recently used, not the first kept; a picture that does
+/// not fit beside the images this frame used draws without being kept,
+/// each time anew, and the next frame makes room for it by dropping the
+/// least recently used of the others.
+#[test]
+fn the_image_budget_drops_the_least_recently_used_but_this_frames() {
+    let face = colr_face();
+    let mut atlas = GlyphCache::new();
+    // Glyph 1 is a full em square: s × s pixels at s px per em.
+    let [a, b, c, d] = [300u32, 301, 302, 303].map(|px| style(px * 4, 0));
+    atlas.images.budget = 1_100_000;
+    let rendered = |atlas: &mut GlyphCache, style: &GlyphStyle| image(atlas, &face, 1, style).1;
+    for style in [&a, &b, &c] {
+        atlas.begin_frame();
+        assert!(rendered(&mut atlas, style));
+    }
+    atlas.begin_frame();
+    assert!(!rendered(&mut atlas, &a));
+    // A fourth drops b, used least recently, though a was kept first.
+    atlas.begin_frame();
+    assert!(rendered(&mut atlas, &d));
+    assert_eq!(atlas.images.len(), 3);
+    // b, which does not fit beside a, c, and d once this frame uses them,
+    // is drawn and not kept.
+    atlas.begin_frame();
+    for style in [&a, &c, &d] {
+        assert!(!rendered(&mut atlas, style));
+    }
+    assert!(rendered(&mut atlas, &b) && rendered(&mut atlas, &b));
+    // The next frame keeps b in place of a, the least recently used.
+    atlas.begin_frame();
+    assert!(rendered(&mut atlas, &b));
+    for style in [&c, &d, &b] {
+        assert!(!rendered(&mut atlas, style));
+    }
+    assert!(rendered(&mut atlas, &a));
+    assert_eq!(atlas.images.len(), 3);
+}
+
+/// With no coverage page to be had, an EBDT bitmap draws as an image kept
+/// beside the pages and found the next frame; once a page can be made, it
+/// moves into an entry, its pixels copied since the caller still holds the
+/// image, and is found there.
+#[test]
+fn ebdt_bitmaps_without_a_page_are_kept_as_images() {
+    let face = ebdt();
+    let mut atlas = GlyphCache::new();
+    let style = style(48, 0);
+    let draw = |atlas: &mut GlyphCache, room: bool| {
+        atlas.glyph(&face, 2, &style, &mut Scratch::default(), &mut |_, _| room)
+    };
+    atlas.begin_frame();
+    let Drawn::Image(first) = draw(&mut atlas, false) else {
+        panic!("no image");
+    };
+    let setting = EmbeddedBitmap::default();
+    let bitmap = bitmap::coverage_glyph(face.face(), 2, 12.0, setting).unwrap();
+    assert_eq!(first.kind, Kind::Coverage);
+    assert_eq!(
+        (first.width, first.height, &first.pixels),
+        (bitmap.width, bitmap.height, &bitmap.coverage)
+    );
+    atlas.begin_frame();
+    let Drawn::Image(again) = draw(&mut atlas, false) else {
+        panic!("no image");
+    };
+    assert!(Arc::ptr_eq(&again, &first));
+    atlas.begin_frame();
+    let Drawn::Upload { slot, pixels } = draw(&mut atlas, true) else {
+        panic!("no new entry");
+    };
+    assert_eq!(
+        (slot.width, slot.height, slot.origin),
+        (first.width, first.height, first.origin)
+    );
+    assert_eq!(pixels, first.pixels);
+    assert_eq!(atlas.images.len(), 0);
+    atlas.begin_frame();
+    assert!(matches!(draw(&mut atlas, false), Drawn::Entry(found) if found == slot));
+}
+
+/// An image past the budget alone still draws, each frame anew, and is
+/// not kept.
+#[test]
+fn an_image_past_the_budget_draws_without_being_kept() {
+    let face = colr_face();
+    let mut atlas = GlyphCache::new();
+    atlas.images.budget = 300 * 300 * 4 - 1;
+    let large = style(1200, 0);
+    for _ in 0..2 {
+        atlas.begin_frame();
+        let (shown, rendered) = image(&mut atlas, &face, 1, &large);
+        assert!(rendered);
+        assert_eq!(shown.pixels, direct_color(&face, 1, &large).unwrap().texels);
+    }
+    assert_eq!(atlas.images.len(), 0);
 }
