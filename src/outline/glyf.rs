@@ -1938,7 +1938,7 @@ pub mod tests {
         // of at most 256.
         let flag = ON_CURVE | Y_SAME_OR_POSITIVE | REPEAT;
         for run in deltas.chunks(256) {
-            glyph.u8(flag).u8(run.len() as u8 - 1);
+            glyph.u8(flag).u8((run.len() - 1) as u8);
         }
         for &delta in &deltas {
             glyph.i16(delta);
