@@ -108,13 +108,16 @@ impl<'a> Table<'a> {
         u16_at(self.lookups, 0).unwrap_or(0)
     }
 
-    /// Lookup `index`. O(1).
+    /// Lookup `index`; a null offset is a lookup without subtables, as
+    /// HarfBuzz reads it. O(1).
     pub fn lookup(&self, index: u16) -> Result<Lookup<'a>> {
         if index >= self.lookup_count() {
             return Err(Error::Malformed("lookup index past the list"));
         }
-        let offset = u16_at(self.lookups, 2 + 2 * usize::from(index))?;
-        Lookup::parse(from(self.lookups, usize::from(offset))?)
+        match offset16(self.lookups, 2 + 2 * usize::from(index))? {
+            Some(data) => Lookup::parse(data),
+            None => Ok(Lookup::EMPTY),
+        }
     }
 
     /// The `FeatureVariations` table, if any.
@@ -144,12 +147,14 @@ fn record_tag(list: &[u8], index: u16) -> Result<Tag> {
     Reader::at(list, 2 + 6 * usize::from(index))?.tag()
 }
 
+/// The table of record `index` of a tag-and-offset record list; for a
+/// null offset, the zeros HarfBuzz reads one as: a script without
+/// language systems or a feature without lookups. O(1).
 fn record_data(list: &[u8], index: u16) -> Result<&[u8]> {
     if index >= u16_at(list, 0)? {
         return Err(Error::Malformed("record index past the list"));
     }
-    let offset = u16_at(list, 2 + 6 * usize::from(index) + 4)?;
-    from(list, usize::from(offset))
+    Ok(offset16(list, 2 + 6 * usize::from(index) + 4)?.unwrap_or(&[0; 4]))
 }
 
 /// A script table.
@@ -164,22 +169,21 @@ impl<'a> Script<'a> {
         find_record(from(self.data, 2).ok()?, tag)
     }
 
-    /// Language system `index`, or the default one for `None`; a missing
-    /// default is an empty language system. O(1).
+    /// Language system `index`, or the default one for `None`; a null
+    /// offset is an empty language system. O(1).
     pub fn language(&self, index: Option<u16>) -> Result<LangSys<'a>> {
-        let data = match index {
-            // Language system offsets are from the script table.
+        // Language system offsets are from the script table.
+        let at = match index {
             Some(index) => {
                 if index >= u16_at(self.data, 2)? {
                     return Err(Error::Malformed("language system past the list"));
                 }
-                let offset = u16_at(self.data, 4 + 6 * usize::from(index) + 4)?;
-                from(self.data, usize::from(offset))?
+                4 + 6 * usize::from(index) + 4
             }
-            None => match offset16(self.data, 0)? {
-                Some(data) => data,
-                None => return Ok(LangSys::EMPTY),
-            },
+            None => 0,
+        };
+        let Some(data) = offset16(self.data, at)? else {
+            return Ok(LangSys::EMPTY);
         };
         let required = u16_at(data, 2)?;
         let count = usize::from(u16_at(data, 4)?);
@@ -255,6 +259,15 @@ pub mod flag {
 }
 
 impl<'a> Lookup<'a> {
+    /// A lookup without subtables.
+    pub const EMPTY: Lookup<'static> = Lookup {
+        data: &[],
+        kind: 0,
+        flag: 0,
+        mark_set: 0,
+        count: 0,
+    };
+
     fn parse(data: &'a [u8]) -> Result<Lookup<'a>> {
         let kind = u16_at(data, 0)?;
         let flag = u16_at(data, 2)?;
@@ -278,10 +291,10 @@ impl<'a> Lookup<'a> {
         self.count
     }
 
-    /// Subtable `index`. O(1).
-    pub fn subtable(&self, index: u16) -> Result<&'a [u8]> {
-        let offset = u16_at(self.data, 6 + 2 * usize::from(index))?;
-        from(self.data, usize::from(offset))
+    /// Subtable `index`, `None` for a null offset, which applies nothing.
+    /// O(1).
+    pub fn subtable(&self, index: u16) -> Result<Option<&'a [u8]>> {
+        offset16(self.data, 6 + 2 * usize::from(index))
     }
 }
 
@@ -473,7 +486,11 @@ impl<'a> FeatureVariations<'a> {
         };
         let count = usize::from(u16_at(set, 0)?);
         for i in 0..count {
-            let condition = from(set, u32_at(set, 2 + 4 * i)? as usize)?;
+            // A null condition holds, as in HarfBuzz.
+            let condition = match u32_at(set, 2 + 4 * i)? {
+                0 => continue,
+                offset => from(set, offset as usize)?,
+            };
             // Only format 1, an axis range; any other format fails, as
             // in HarfBuzz.
             if u16_at(condition, 0)? != 1 {
@@ -491,7 +508,8 @@ impl<'a> FeatureVariations<'a> {
     }
 
     /// The alternate table of feature `feature` under record `record`, if
-    /// the record substitutes it. O(log s) for s substitutions.
+    /// the record substitutes it; a null offset substitutes a feature
+    /// without lookups, as in HarfBuzz. O(log s) for s substitutions.
     pub fn substitute(&self, record: u32, feature: u16) -> Option<Feature<'a>> {
         let at = 8 + 8 * record as usize + 4;
         let offset = u32_at(self.data, at).ok()?;
@@ -509,8 +527,10 @@ impl<'a> FeatureVariations<'a> {
                 std::cmp::Ordering::Less => low = middle + 1,
                 std::cmp::Ordering::Greater => high = middle,
                 std::cmp::Ordering::Equal => {
-                    let alternate = u32_at(table, at + 2).ok()? as usize;
-                    return Feature::new(from(table, alternate).ok()?).ok();
+                    return match u32_at(table, at + 2).ok()? {
+                        0 => Some(Feature { lookups: &[] }),
+                        alternate => Feature::new(from(table, alternate as usize).ok()?).ok(),
+                    };
                 }
             }
         }
@@ -686,6 +706,44 @@ pub mod tests {
         let mut out = coverage2(ranges);
         out[1] = 2;
         out
+    }
+
+    #[test]
+    fn null_offsets_read_as_empty_records() {
+        // A GSUB 1.1 whose every record list has a null offset.
+        let mut gsub = Bytes::default();
+        gsub.u16(1).u16(1).u16(14).u16(38).u16(46).u32(60);
+        // Scripts at 14: DFLT null, latn at 28, whose one language system
+        // is null.
+        gsub.u16(2).tag(b"DFLT").u16(0).tag(b"latn").u16(14);
+        gsub.u16(0).u16(1).tag(b"ENG ").u16(0);
+        // Features at 38: liga null.
+        gsub.u16(1).tag(b"liga").u16(0);
+        // Lookups at 46: the first null, the second at 52 with a null
+        // subtable.
+        gsub.u16(2).u16(0).u16(6);
+        gsub.u16(1).u16(0).u16(1).u16(0);
+        // FeatureVariations at 60: one record, its condition set at 76
+        // holding a null condition, its substitutions at 82 replacing
+        // feature 0 by a null feature.
+        gsub.u16(1).u16(0).u32(1).u32(16).u32(22);
+        gsub.u16(1).u32(0);
+        gsub.u16(1).u16(0).u16(1).u16(0).u32(0);
+        let table = Table::parse(&gsub.0).unwrap();
+        let language = table.script(0).unwrap().language(None).unwrap();
+        assert_eq!(language.required, 0xFFFF);
+        assert_eq!(language.features().count(), 0);
+        let latin = table.script(table.find_script(Tag::new(b"latn")).unwrap());
+        let english = latin.unwrap().language(Some(0)).unwrap();
+        assert_eq!((english.required, english.features().count()), (0xFFFF, 0));
+        assert_eq!(table.feature(0).unwrap().lookups().count(), 0);
+        let empty = table.lookup(0).unwrap();
+        assert_eq!((empty.kind, empty.subtable_count()), (0, 0));
+        assert_eq!(table.lookup(1).unwrap().subtable(0), Ok(None));
+        let variations = table.feature_variations().unwrap();
+        assert_eq!(variations.find(&[]), Some(0));
+        let substitute = variations.substitute(0, 0).unwrap();
+        assert_eq!(substitute.lookups().count(), 0);
     }
 
     #[test]

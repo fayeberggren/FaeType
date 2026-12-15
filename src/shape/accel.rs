@@ -502,7 +502,7 @@ fn lookup_info(
     // subtable's coverage can be read and they are at most SET_SPAN.
     let mut ranges = Some(Vec::new());
     for i in 0..lookup.subtable_count() {
-        let Ok(mut subtable) = lookup.subtable(i) else {
+        let Ok(Some(mut subtable)) = lookup.subtable(i) else {
             continue;
         };
         let mut kind = lookup.kind;
