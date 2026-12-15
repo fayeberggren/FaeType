@@ -123,9 +123,10 @@ impl Config {
 /// and `..` components lexically, as Fontconfig's `FcStrCanonFilename`.
 /// O(length).
 pub(crate) fn absolute(path: &Path) -> PathBuf {
-    let joined = match std::env::current_dir() {
-        Ok(cwd) if path.is_relative() => cwd.join(path),
-        _ => path.to_owned(),
+    let cwd = || std::env::current_dir().ok();
+    let joined = match path.is_relative().then(cwd).flatten() {
+        Some(cwd) => cwd.join(path),
+        None => path.to_owned(),
     };
     let mut out = PathBuf::new();
     for component in joined.components() {
