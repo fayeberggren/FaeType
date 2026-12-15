@@ -511,12 +511,7 @@ fn read_record(
         return Err(Corrupt("axes"));
     }
     let color = ColorFormats(bytes[80]);
-    let formats = ColorFormats::COLR_V0
-        | ColorFormats::COLR_V1
-        | ColorFormats::SVG
-        | ColorFormats::CBDT
-        | ColorFormats::SBIX;
-    if color.0 & !formats != 0 {
+    if color.0 & !ColorFormats::ALL != 0 {
         return Err(Corrupt("colour formats"));
     }
     let (instances, entries) = list(81, INSTANCE_ENTRY, MAX_INSTANCES)?;

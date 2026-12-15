@@ -90,6 +90,8 @@ impl ColorFormats {
     pub const SVG: u8 = 4;
     pub const CBDT: u8 = 8;
     pub const SBIX: u8 = 16;
+    /// Every format's bit.
+    pub const ALL: u8 = Self::COLR_V0 | Self::COLR_V1 | Self::SVG | Self::CBDT | Self::SBIX;
 
     pub fn any(&self) -> bool {
         self.0 != 0
