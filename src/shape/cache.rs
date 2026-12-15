@@ -5,7 +5,8 @@
 //! compares it, so a hash collision is a miss. A key is hashed with the
 //! cache's random seed and found in a table that compares a bounded number
 //! of keys per lookup (`crate::lookup`), so runs whose keys collide cost
-//! misses, never longer lookups.
+//! misses, their own and those of runs of nearby homes, never longer
+//! lookups.
 
 use std::fmt;
 use std::ops::Range;
@@ -65,8 +66,8 @@ impl Key {
     /// its language, and of `features`, for a key that fits it
     /// ([`Key::fit`]). The language, as short as tags mostly are, is
     /// compared a byte at a time, where a call to the C library's
-    /// comparison costs more. O(t) for the t bytes of the text and
-    /// language.
+    /// comparison costs more. O(t + f) for the t bytes of the text and
+    /// language and f features.
     fn same_bytes(&self, run: &Run, window: Range<usize>, features: &[Feature]) -> bool {
         let mut language = self.language.bytes().zip(run.language.bytes());
         run.text.as_bytes().get(window) == Some(self.text.as_bytes())
@@ -77,8 +78,8 @@ impl Key {
     }
 
     /// Whether the key is `run`'s of `fields` ([`fields`]) in `instance`
-    /// with `features`. O(t + a) for the t bytes of the text and language
-    /// and the a axes of the instances.
+    /// with `features`. O(t + a + f) for the t bytes of the text and
+    /// language, the a axes of the instances, and f features.
     fn matches(
         &self,
         instance: &FaceInstance,

@@ -222,8 +222,8 @@ pub fn shape_cache_hit(data: &Path, counter: &Counter) -> Result<Measured, Strin
 
 /// The caches the shaping cache row hits in: enough that the share of
 /// them in which the longest run's entry lies past its home, about one in
-/// eight, stays well below the P99's rank among that run's samples, one in
-/// six, where 128 caches crossed it in about one run in twelve.
+/// eight, stays below the P99's rank among that run's samples, one in six,
+/// where 128 caches crossed it in about one run in twelve.
 const CACHES: usize = 512;
 
 /// The widths in pixels a resized paragraph is broken at, widest first.

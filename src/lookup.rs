@@ -12,9 +12,12 @@
 //!   lookup compares at most [`PROBES`] keys however many share a hash.
 //!   Where an insertion would carry an entry further, the entry of the same
 //!   home that the window's last bucket holds is dropped, which the caches
-//!   treat as evicted: colliding keys cost misses, never longer lookups.
-//! - A table doubles only when it would pass half full, so it holds at
-//!   most four buckets per entry it has held at once, colliding or not.
+//!   treat as evicted: keys that collide cost misses, their own and, while
+//!   their window is full, those of keys whose homes lie in it, never
+//!   longer lookups.
+//! - A table doubles only when it would pass half full, so past its first
+//!   16 buckets it holds at most four per entry it has held at once,
+//!   colliding or not.
 //! - Each table's seed comes from the standard library's `RandomState`, so
 //!   which keys share a home differs between tables and processes and
 //!   cannot be chosen without the seed. Only a key part hashed without it, a
@@ -28,9 +31,9 @@ use std::hash::{BuildHasher, Hasher};
 
 /// The buckets past its home an entry may lie, plus one: the most keys a
 /// lookup compares. At a load of at most a half, Robin Hood placement
-/// leaves random hashes a few buckets from home, in tables filled to a
-/// half rarely 10 or more (`structured_words_spread_under_every_seed`), so
-/// a window fills, and drops an entry, almost only for keys that collide.
+/// leaves random hashes a few buckets from home, 200,000 of them all under
+/// 8 (`random_hashes_lie_near_their_homes`), so a window fills, and drops
+/// an entry, almost only near keys that collide.
 pub const PROBES: usize = 16;
 
 /// The 128-bit product of `a` and `b`, its halves xored, so that the

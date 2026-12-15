@@ -7,7 +7,7 @@
 //! size, and subpixel phase, or a picture's image. A key is hashed with the
 //! cache's random seed and found in a table that compares a bounded number
 //! of keys per lookup (`crate::lookup`), so keys that collide cost misses,
-//! never longer lookups. Each page packs entries in shelves per height
+//! their own and those of keys of nearby homes, never longer lookups. Each page packs entries in shelves per height
 //! class, multiples of 4 px, left to right, with an empty pixel around
 //! each, so bilinear sampling under a rotation never reads a neighbor.
 //! A page of a kind is added only when no page of that kind has room, up
