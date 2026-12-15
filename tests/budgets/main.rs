@@ -63,9 +63,9 @@ const TOLERANCE: f64 = 0.02;
 /// is a few instructions: over the most such a row moved, in runs of
 /// fourteen builds of master from d831a34 to a43d75b and of four changes
 /// elsewhere in a43d75b's one codegen unit, at both levels. Atlas-hit,
-/// from 100 to 102 between runs, gave 103 and 104 when `raster::Path`
-/// computed its hash lazily; rebreak gave 141 to 144 between builds, 144
-/// after an edit to this file's comments alone.
+/// from 100 to 102 between runs over 128 caches, gave 103 and 104 when
+/// `raster::Path` computed its hash lazily; rebreak gave 141 to 144
+/// between builds, 144 after an edit to this file's comments alone.
 const FLOOR: f64 = 10.0;
 
 /// How far below its budget-file value a P99 is reported.
