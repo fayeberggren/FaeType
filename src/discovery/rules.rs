@@ -388,7 +388,7 @@ impl Select {
 /// of Fontconfig's named constants (thin 0 at 100, extralight 40 at 200,
 /// light 50 at 300, demilight 55 at 350, book 75 at 380, regular 80 at
 /// 400, medium 100 at 500, demibold 180 at 600, bold 200 at 700, extrabold
-/// 205 at 800, black 210 at 900, extrablack 215 at 1000). O(1).
+/// 205 at 800, black 210 at 900, extrablack 215 at 1.000). O(1).
 pub(crate) fn fontconfig_weight(weight: f32) -> f64 {
     const POINTS: [(f64, f64); 13] = [
         (0.0, 0.0),
@@ -417,7 +417,7 @@ pub(crate) fn fontconfig_weight(weight: f32) -> f64 {
 
 /// Fontconfig's width range of a face: a `wdth` axis's range as it is,
 /// and a width class as Fontconfig's constant for it, which rounds CSS's
-/// 62.5, 87.5, and 112.5 to 63, 87, and 113. O(1).
+/// 62,5; 87,5; and 112,5 to 63, 87, and 113. O(1).
 fn fontconfig_width(face: &FaceRecord) -> (f64, f64) {
     let width = |value: f32| match value {
         62.5 => 63.0,

@@ -14,7 +14,7 @@
 //! crossing of a column boundary steps y by those over its width, so every
 //! crossing stays exact, a grid position plus a remainder over the extent.
 //! A cell's area adds the remainders' shares, cover × remainder ÷ extent,
-//! each rounded to nearest, so it is off by under 0.7 of a 16.16 step;
+//! each rounded to nearest, so it is off by under 0,7 of a 16.16 step;
 //! its full cover is the difference of the crossings' covers, each rounded
 //! once, so covers sum exactly over a row and the winding beyond a line
 //! is a whole number. Lines are split so neither extent passes
@@ -37,7 +37,7 @@ pub const UNIT: i32 = 256;
 /// The accumulation of a fully covered pixel, in units², 16.16.
 pub const FULL: i32 = 1 << 16;
 
-/// The largest x or y extent of one line, in raster units: 1024 raster
+/// The largest x or y extent of one line, in raster units: 1.024 raster
 /// pixels, so cover × remainder stays below 2²⁹ and every rounding below
 /// 2³¹.
 pub const MAX_EXTENT: i32 = 1 << 18;
@@ -72,15 +72,15 @@ pub fn work_size(size: f32) -> u64 {
 /// any of its jobs runs: [`line_work`] for walking its lines, and the cells
 /// its jobs resolve with the lines its strips walk
 /// ([`crate::strips::fill_work`]); a path may take [`PATH_WORK`] times as
-/// much. 2²⁰ + 2¹⁷ s + 16 s² for s its [`work_size`], so 806,354,944 from
-/// 4096 px on: the strips and walks along an outline grow with its length,
+/// much. 2²⁰ + 2¹⁷ s + 16 s² for s its [`work_size`], so 806.354.944 from
+/// 4.096 px on: the strips and walks along an outline grow with its length,
 /// s times its em's, and the cells of a raster as large as its em, which
 /// fits an atlas entry, with s², supersampled 16 s²; the floor covers the
 /// many lines of a detailed glyph at small sizes. The heaviest glyph of the
-/// test data's real fonts takes, at 8, 16, 32, 64, 256, 1024, and 4096 px
-/// per em, 152,988, 163,776, 290,208, 667,304, 4,212,016, 18,181,616, and
-/// 75,039,296 (Selawik's glyph 383, overlap-flagged, 2552 × 2988 px),
-/// margins of 13.7, 19.2, 18.1, 14.2, 8.5, 8.4, and 10.7. At 16 px a raster
+/// test data's real fonts takes, at 8, 16, 32, 64, 256, 1.024, and 4.096 px
+/// per em, 152.988, 163.776, 290.208, 667.304, 4.212.016, 18.181.616, and
+/// 75.039.296 (Selawik's glyph 383, overlap-flagged, 2.552 × 2.988 px),
+/// margins of 13,7; 19,2; 18,1; 14,2; 8,5; 8,4; and 10,7. At 16 px a raster
 /// just within the limit takes about 4 × 10⁷ instructions to draw, and the
 /// count of one past it stops at the line that passes it, before any job
 /// runs. O(1).
@@ -93,8 +93,8 @@ pub fn max_work(size: f32) -> u64 {
 /// take: a stroke's outline has several times the lines of the path it
 /// strokes, and the heaviest stroke of a real glyph, color-fonts'
 /// noto_flags flag (glyph 1042) stroked 1/25 em wide with round joins,
-/// takes 1,306,224 at 8 px per em and 481,766,520 at 4096, margins of
-/// 6.4 and 6.7, and more at the sizes between.
+/// takes 1.306.224 at 8 px per em and 481.766.520 at 4.096, margins of
+/// 6,4 and 6,7, and more at the sizes between.
 pub const PATH_WORK: u64 = 4;
 
 /// What each cell a line's walk crosses counts beside each cell a job
@@ -578,7 +578,7 @@ fn entry(xa: i32, ya: i32, xb: i32, yb: i32, y: i32) -> (i32, i32) {
 /// area
 ///
 /// ⌊(4 dY W + r₁ − r₂ − r₃) / 8⌉, r₁ = ⌊4σW / |dx|⌉, r₂ = ⌊4 dY ρ / dy⌉,
-/// r₃ = ⌊⌊256σ / |dx|⌋ ⌊256ρ / dy⌋ / 16384⌉,
+/// r₃ = ⌊⌊256σ / |dx|⌋ ⌊256ρ / dy⌋ / 16.384⌉,
 ///
 /// for its whole rise dY, twice the distance W of its whole x positions
 /// from the cell's right edge, the difference σ of its y remainders over
@@ -942,7 +942,7 @@ fn shallow<const RIGHT: bool, const DOWN: bool>(
     let mut row_y = (((py >> 8) + 1) * UNIT).min(end);
     // The y of the last boundary crossed, `cy` + `cs` / |dx|, and the step
     // to the next one with the area of a piece a cell wide: σ = cr, or |dx|
-    // less when the crossing's y carries, which takes 1024 off r₁ exactly
+    // less when the crossing's y carries, which takes 1.024 off r₁ exactly
     // and adds as much to 4 dY W, so all such pieces are alike.
     let (mut cy, mut cs) = (0, 0);
     let mut crossed = false;
@@ -2045,7 +2045,7 @@ pub mod tests {
         let mut lines = Vec::new();
         assert!(path.lines(2.0, 16.0, false, &mut lines, &mut Tiling::default()));
         assert_eq!(lines.len(), 3);
-        // 1.3 path units at 2 is 2.6 px, 0.6 px past the corner: 154 units.
+        // 1,3 path units at 2 is 2,6 px, 0,6 px past the corner: 154 units.
         assert_eq!((lines[0].x0, lines[0].y0), (154, 0));
         assert_eq!(
             (lines[1].x1, lines[1].y1),
@@ -2062,7 +2062,7 @@ pub mod tests {
 
     #[test]
     fn counts_the_cells_a_line_may_cross_and_a_job_resolves() {
-        // 300 units across, two column boundaries at most, and 1000 down,
+        // 300 units across, two column boundaries at most, and 1.000 down,
         // four rows spanned and one more.
         let line = Line {
             x0: 0,
@@ -2098,9 +2098,9 @@ pub mod tests {
 
     #[test]
     fn refuses_a_path_whose_fill_passes_its_size_limit() {
-        // A zigzag of 200,000 lines in a 16 px square, supersampled: each
+        // A zigzag of 200.000 lines in a 16 px square, supersampled: each
         // line crosses 64 raster rows and mostly no column boundary, 520
-        // units, 1.04 × 10⁸ in all, more than 8 times the limit of a path
+        // units, 1,04 × 10⁸ in all, more than 8 times the limit of a path
         // drawn at 16 px.
         let zigzag = |n: usize| {
             let points: Vec<[f32; 2]> = (0..n)
@@ -2127,14 +2127,14 @@ pub mod tests {
         assert_eq!(path.raster(1.0).width, 16);
         assert!(!path.lines(1.0, 16.0, true, &mut lines, &mut tiling));
         // It left the lines as they were, having stopped once they passed
-        // the limit, at about 24,000 of the 200,000.
+        // the limit, at about 24.000 of the 200.000.
         assert_eq!(lines, [sentinel]);
         assert!(lines.capacity() < 50_000, "{}", lines.capacity());
-        // 4,000 of them fill, and the raster fits an atlas entry.
+        // 4.000 of them fill, and the raster fits an atlas entry.
         assert!(zigzag(4000).lines(1.0, 16.0, true, &mut lines, &mut tiling));
         assert!(lines.len() > 4000);
         assert!(tiling.strips.is_empty());
-        // All of them fill a path drawn at 1024 px, whose limit is larger.
+        // All of them fill a path drawn at 1.024 px, whose limit is larger.
         lines.clear();
         assert!(path.lines(1.0, 1024.0, true, &mut lines, &mut tiling));
         assert!(lines.len() >= 200_000);
@@ -2148,7 +2148,7 @@ pub mod tests {
         );
         let (mut lines, mut tiling) = (Vec::new(), Tiling::default());
         // At 2¹⁵ px its strips are left for the strip path: the top row of
-        // 2048 tiles and both sides, the bottom edge lying on the raster's
+        // 2.048 tiles and both sides, the bottom edge lying on the raster's
         // edge and touching none.
         let side = (1 << 15) as f32;
         assert!(square.lines(side, side, true, &mut lines, &mut tiling));
@@ -2163,9 +2163,9 @@ pub mod tests {
 
     #[test]
     fn refuses_a_path_whose_strips_pass_its_size_limit() {
-        // 64 × 64 one-pixel squares a tile apart, supersampled, 1009 px a
+        // 64 × 64 one-pixel squares a tile apart, supersampled, 1.009 px a
         // side: their walks take little, but each square's tile holds an
-        // edge, 4096 tiles of 4096 cells, past the limit of a path drawn
+        // edge, 4.096 tiles of 4.096 cells, past the limit of a path drawn
         // at 16 px and within that of one drawn at 64.
         let squares: Vec<Vec<[f32; 2]>> = (0..64 * 64)
             .map(|i| {

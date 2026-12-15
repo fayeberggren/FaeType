@@ -68,7 +68,7 @@ pub const HIGH_DENSITY: f32 = 1.5;
 pub const LARGE_PPEM: f32 = 24.0;
 
 /// The mode for text of `ppem` device pixels per em at `device_scale`
-/// device pixels per dp: none at a device scale of 1.5 or more, whatever
+/// device pixels per dp: none at a device scale of 1,5 or more, whatever
 /// `style` says; below it, `style` decides when set (`None` selects none,
 /// the others light), and otherwise light below 24 ppem. O(1).
 pub fn mode(style: Option<HintStyle>, ppem: f32, device_scale: f32) -> Mode {
@@ -167,7 +167,7 @@ fn round(value: f32) -> f32 {
     (value + 0.5).floor()
 }
 
-/// Whether `value` pixels lies on a whole pixel, within 1/1024, as a
+/// Whether `value` pixels lies on a whole pixel, within 1/1.024, as a
 /// fitted edge does. O(1).
 fn on_grid(value: f32) -> bool {
     (value - round(value)).abs() <= 1.0 / 1024.0

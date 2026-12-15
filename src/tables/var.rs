@@ -4,7 +4,7 @@
 //!
 //! Normalized coordinates are 2.14 integers, as HarfBuzz keeps them
 //! (`hb-ot-var-avar-table.hh`, `hb-ot-layout-common.hh`): a user value is
-//! normalized against its axis and rounded to 1/16384, `avar`'s segment
+//! normalized against its axis and rounded to 1/16.384, `avar`'s segment
 //! maps interpolate between those integers, and version 2 then adds the
 //! rounded deltas of its item variation store, evaluated at the mapped
 //! coordinates, and clamps to [−1, 1], the order of `avar2.md`.
@@ -737,7 +737,7 @@ pub mod tests {
 
     #[test]
     fn evaluates_regions_and_delta_sets() {
-        // Two axes; region 0 peaks at (1, 0), region 1 at (0.5, 1) between
+        // Two axes; region 0 peaks at (1; 0), region 1 at (0,5; 1) between
         // 0 and 1 on each.
         let regions = vec![
             vec![(0, 16384, 16384), (0, 0, 0)],
@@ -810,7 +810,7 @@ pub mod tests {
     #[test]
     fn applies_avar_2_deltas_after_the_segment_maps() {
         // One axis, an identity segment map, and a store whose one region
-        // peaks at 1 with a delta of −4096: at 1 the axis maps to 0.75.
+        // peaks at 1 with a delta of −4.096: at 1 the axis maps to 0,75.
         let data = store(1, &[vec![(0, 16384, 16384)]], &[vec![-4096]], true);
         let mut avar = Bytes::default();
         avar.u16(2).u16(0).u16(0).u16(1).u16(0);

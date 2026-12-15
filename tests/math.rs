@@ -16,7 +16,7 @@
 //! its pixels converted to font units as `GPOS`'s are.
 //!
 //! **Stretch.** Every construction of a parenthesis, bracket, brace,
-//! radical, or arrow, at 20 target sizes from 0.4 em growing by a
+//! radical, or arrow, at 20 target sizes from 0,4 em growing by a
 //! quarter each, gives what is computed here from the reference's
 //! construction alone: the first variant that reaches the target; else
 //! the assembly whose maximal length, at the minimum overlap, first

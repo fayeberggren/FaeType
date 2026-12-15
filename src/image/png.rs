@@ -423,7 +423,7 @@ fn transparency(header: &Header, metadata: &Metadata) -> Transparent {
 }
 
 /// A 16-bit sample rounded to 8 bits as libpng's `png_set_scale_16` does:
-/// the nearest of V × 255 ÷ 65535.
+/// the nearest of V × 255 ÷ 65.535.
 #[inline]
 fn scale_16(sample: u16) -> u8 {
     ((u32::from(sample) + 128) / 257) as u8

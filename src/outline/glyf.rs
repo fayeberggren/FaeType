@@ -955,8 +955,8 @@ pub mod tests {
 
     #[test]
     fn stops_heavy_variations_at_the_work_limit() {
-        // 60,000 points at one place, and 4,095 tuples each listing point
-        // 0, so each infers the deltas of every other: 4,095 × 60,005
+        // 60.000 points at one place, and 4.095 tuples each listing point
+        // 0, so each infers the deltas of every other: 4.095 × 60.005
         // work units in all, 58 times the limit.
         let points = 60_000u64;
         let dense = simple_glyph(&[vec![(0, 0, true); points as usize]], false);
@@ -965,7 +965,7 @@ pub mod tests {
         assert_eq!(failed.map(|_| ()), Err(Error::Limit("outline work")));
         // Past the limit by the last tuple's charge at most.
         assert!(work > MAX_WORK && work <= MAX_WORK + points + 5, "{work}");
-        // 2,000 axes make the headers alone 4,095 × 2,000 units, charged
+        // 2.000 axes make the headers alone 4.095 × 2.000 units, charged
         // before any is read.
         let empty = vec![];
         let gvar = gvar_table(2000, 4095, &POINT_0, &ZERO_DELTAS);
@@ -979,7 +979,7 @@ pub mod tests {
         assert_eq!(failed.map(|_| ()), Err(Error::Limit("outline work")));
         assert_eq!(work, 1 + 1 + 4095 * 2000);
         // A tree of 2¹⁴ − 1 visits whose 2¹³ leaves, an empty glyph, have
-        // the 4,095 tuples: 2¹³ × 4,096 units of headers alone.
+        // the 4.095 tuples: 2¹³ × 4.096 units of headers alone.
         let xy = ARGS_ARE_XY_VALUES;
         let mut tree = vec![empty];
         for index in 0..13u16 {
@@ -1200,8 +1200,8 @@ pub mod tests {
 
     #[test]
     fn makes_implied_points_from_the_moved_points() {
-        // Glyph 0's off-curve points at x 1297 and 1073 scaled by
-        // 9997/16384 in glyph 1, whose bearing of 252 moves it right by
+        // Glyph 0's off-curve points at x 1.297 and 1.073 scaled by
+        // 9.997/16.384 in glyph 1, whose bearing of 252 moves it right by
         // 252: the implied point between them lies midway between the
         // moved points, which rounds otherwise than moving their midpoint.
         let base = simple_glyph(

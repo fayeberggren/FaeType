@@ -35,12 +35,13 @@ use crate::shader::{self, Access, tests::spirv_val};
 
 /// The most instructions the interpreter may run for a batch before it
 /// goes to the device: more than twice the corpus's heaviest batch, the
-/// two-sequence one's 115,769,060.
+/// two-sequence one's 115.769.060.
 const MAX_INSTRUCTIONS: u64 = 1 << 28;
 
-/// The most workgroups of one dispatch the device takes, 8192 invocations:
-/// the corpus's largest dispatch has 91, and a dispatch that hung would
-/// hold few of the shader engines a compositor shares.
+/// The most workgroups of one dispatch the device takes,
+/// 8.192 invocations: the corpus's largest dispatch has 91, and a
+/// dispatch that hung would hold few of the shader engines a compositor
+/// shares.
 const MAX_DEVICE_GROUPS: u32 = 128;
 
 /// The kernels' storage-buffer accesses, reads and atomic adds.

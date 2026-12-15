@@ -194,8 +194,8 @@ fn splits_input_and_output_at_every_byte() {
 
 #[test]
 fn copies_matches_from_earlier_calls_up_to_32_kib_back() {
-    // 32768 distinct-ish bytes stored, then a fixed block copying 300
-    // bytes from 32768 back and 5 from 1 back.
+    // 32.768 distinct-ish bytes stored, then a fixed block copying 300
+    // bytes from 32.768 back and 5 from 1 back.
     let data: Vec<u8> = (0..32768u32).map(|i| (i * 31 + i / 256) as u8).collect();
     let mut writer = Writer::default();
     for chunk in data.chunks(16384) {

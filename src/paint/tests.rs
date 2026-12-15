@@ -340,7 +340,7 @@ fn nan_inputs_draw_as_zero() {
         Op::Pop,
     ];
     let picture = run(&ops, 1, 1, Space::Linear);
-    // sRGB 0.5 decodes and encodes back to byte 128.
+    // sRGB 0,5 decodes and encodes back to byte 128.
     assert_eq!(picture.pixels, [0, 128, 128, 255]);
 }
 
@@ -420,7 +420,7 @@ fn opacity_multiplies_and_masks_scale_a_group() {
             paint: Paint::Solid(white),
         },
         Op::Mask(MaskKind::Luminance),
-        // Luminance 0.5: grey of 0.5 in linear light at alpha 1.
+        // Luminance 0,5: grey of 0,5 in linear light at alpha 1.
         fill(Paint::Solid([gray, gray, gray, 1.0])),
         Op::Pop,
     ];
@@ -434,8 +434,8 @@ fn opacity_multiplies_and_masks_scale_a_group() {
 
 #[test]
 fn groups_composite_in_srgb_values_in_the_srgb_space() {
-    // Black at half opacity over white: 0.5 sRGB-encoded in SVG's space,
-    // 0.5 in linear light in COLR's.
+    // Black at half opacity over white: 0,5 sRGB-encoded in SVG's space,
+    // 0,5 in linear light in COLR's.
     let ops = [
         fill(Paint::Solid([1.0; 4])),
         Op::Push(Group {
@@ -457,7 +457,7 @@ fn groups_composite_in_srgb_values_in_the_srgb_space() {
 #[test]
 fn a_fill_takes_its_coverage_and_shapes_past_the_picture_keep_their_winding() {
     let red = [1.0, 0.0, 0.0, 1.0];
-    // Far past every side, with a half-covered column at x = 2.5.
+    // Far past every side, with a half-covered column at x = 2,5.
     let ops = [Op::Fill {
         shape: Some(rectangle(-5000.0, -7000.0, 2.5, 9000.0)),
         paint: Paint::Solid(red),
@@ -981,7 +981,7 @@ fn limits_abandon_the_picture() {
         execute(&[], area(4097, 1), Space::Linear, SIZE),
         Err(Error::Size)
     );
-    // 1024² layers take 16 MiB each: four fit the 64 MiB.
+    // 1.024² layers take 16 MiB each: four fit the 64 MiB.
     let nested = |n: usize| {
         let mut ops: Vec<Op> = (0..n).map(|_| push()).collect();
         ops.extend((0..n).map(|_| Op::Pop));
@@ -1011,7 +1011,7 @@ fn limits_abandon_the_picture() {
         execute(&ops, area(1, 1), Space::Linear, SIZE),
         Err(Error::Memory)
     );
-    // 2³⁰ pixel operations: 1024 whole fills of a 1024² picture.
+    // 2³⁰ pixel operations: 1.024 whole fills of a 1.024² picture.
     let whole = || fill(Paint::Solid([1.0; 4]));
     let ops: Vec<Op> = (0..1024).map(|_| whole()).collect();
     assert!(execute(&ops, area(1024, 1024), Space::Linear, SIZE).is_ok());
@@ -1041,8 +1041,8 @@ fn limits_abandon_the_picture() {
 
 #[test]
 fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
-    // A supersampled zigzag of n lines down a 1024 px picture: each line
-    // crosses 4,096 raster rows in four 1024-row pieces, 32,832 units.
+    // A supersampled zigzag of n lines down a 1.024 px picture: each line
+    // crosses 4.096 raster rows in four 1.024-row pieces, 32.832 units.
     let zigzag = |n: i32| Shape {
         polygons: Polygons {
             points: (0..n)
@@ -1067,12 +1067,12 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
         };
         execute(&[op], area(1024, 1024), Space::Linear, size).map(|_| ())
     };
-    // 400 lines, 1.3 × 10⁷ units, fill a picture drawn at 1024 px per em,
-    // but not one at 16 px, whose limit is 3.2 × 10⁶.
+    // 400 lines, 1,3 × 10⁷ units, fill a picture drawn at 1.024 px per
+    // em, but not one at 16 px, whose limit is 3,2 × 10⁶.
     assert!(walked(400) < max_fill_work(1024.0) && walked(400) > max_fill_work(16.0));
     assert_eq!(draw(zigzag(400), 1024.0), Ok(()));
     assert_eq!(draw(zigzag(400), 16.0), Err(Error::Fill));
-    // 40,000 lines, 1.3 × 10⁹, pass the limit up to 3196 px, as a clip
+    // 40.000 lines, 1,3 × 10⁹, pass the limit up to 3.196 px, as a clip
     // too, and from there the picture's budget, the smaller, at any size.
     assert!(walked(40_000) > max_fill_work(3196.0) && walked(40_000) > MAX_WORK);
     assert_eq!(draw(zigzag(40_000), 2048.0), Err(Error::Fill));
@@ -1108,7 +1108,7 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
         Err(Error::Work)
     );
     // Counted alone, within the picture, it takes what walking it takes
-    // and the cells of its 10 × 1024 px bounds, one band of rows.
+    // and the cells of its 10 × 1.024 px bounds, one band of rows.
     let op = Op::Fill {
         shape: Some(zigzag(400)),
         paint: Paint::Solid([1.0; 4]),
@@ -1116,7 +1116,7 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     let expected = walked(400) + 10 * 1024 * 16;
     assert_eq!(fill_work(&[op], area(1024, 1024)), expected);
     // A picture-wide square, supersampled: its two sides, the horizontal
-    // edges dropped as they cover nothing, each 4096 raster rows in four
+    // edges dropped as they cover nothing, each 4.096 raster rows in four
     // pieces, which each of the four bands after the first, of five of up
     // to 252 rows, sets up again, and its cells.
     let wide = Shape {

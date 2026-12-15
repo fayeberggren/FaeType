@@ -36,8 +36,8 @@ use super::flatten::Polygons;
 
 /// The most work one overlap test may spend, as [`overlaps_within`]
 /// counts it: 2²⁴. The heaviest glyph of the test data's real fonts at
-/// 4096 px per em, glyph 12056 of color-fonts' noto_flags CFF build,
-/// spends 165,639, about a hundredth of it.
+/// 4.096 px per em, glyph 12056 of color-fonts' noto_flags CFF build,
+/// spends 165.639, about a hundredth of it.
 pub const MAX_WORK: u64 = 1 << 24;
 
 type P = [i32; 2];
@@ -792,18 +792,18 @@ mod tests {
 
     #[test]
     fn flags_outlines_whose_test_passes_its_work_limit() {
-        // 2,000 nested squares of alternating direction: clean, but the
-        // sweep passes up to 4,000 active chains at each chain.
+        // 2.000 nested squares of alternating direction: clean, but the
+        // sweep passes up to 4.000 active chains at each chain.
         let rings: Vec<Vec<[i32; 2]>> = (0..2000)
             .map(|i| square(-2 * i, -2 * i, 4 * i + 1, i % 2 == 0))
             .collect();
         stops_at_the_limit(&polygons(&rings));
-        // 7,000 triangles apart: the boxes are compared pairwise.
+        // 7.000 triangles apart: the boxes are compared pairwise.
         let apart: Vec<Vec<[i32; 2]>> = (0..7000)
             .map(|i| vec![[20 * i, 0], [20 * i + 10, 0], [20 * i, 10]])
             .collect();
         stops_at_the_limit(&polygons(&apart));
-        // 5,000 holes in a square, 50 rows of 100: a cheap sweep, and
+        // 5.000 holes in a square, 50 rows of 100: a cheap sweep, and
         // each hole's box tested against every contour's.
         let mut holes = vec![square(0, 0, 2100, true)];
         for row in 0..50 {

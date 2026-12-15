@@ -636,7 +636,7 @@ fn refuses_glyphs_past_the_strike_limit_and_publishes_those_within() {
     let coverage = vec![0x80u8; 200 * 200];
     let mut cache = SharedCache::open(dir.path()).unwrap();
     cache.begin_frame(Duration::ZERO);
-    // Each takes 40,020 bytes: 52 fit 2 MiB with the header.
+    // Each takes 40.020 bytes: 52 fit 2 MiB with the header.
     let fits = (MAX_STRIKE - HEADER) / (ENTRY + coverage.len());
     assert_eq!(fits, 52);
     for glyph in 0..=fits as u16 {

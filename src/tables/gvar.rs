@@ -308,7 +308,7 @@ mod tests {
             0x01, 0x05, 0xfb, // two bytes: 5, −5
             0x82, // three zeros
             0x40, 0x01, 0x00, // one word: 256
-            0xc0, 0x00, 0x01, 0x00, 0x00, // one long: 65536
+            0xc0, 0x00, 0x01, 0x00, 0x00, // one long: 65.536
         ];
         let mut out = Vec::new();
         unpack(&mut Reader::new(&packed), 7, &mut out).unwrap();

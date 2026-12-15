@@ -14,7 +14,7 @@ pub mod png;
 
 use std::fmt;
 
-/// The widest and tallest image the decoders accept: 4096 pixels, the
+/// The widest and tallest image the decoders accept: 4.096 pixels, the
 /// size every Vulkan device can sample as a texture.
 pub const MAX_DIMENSION: u32 = 4096;
 

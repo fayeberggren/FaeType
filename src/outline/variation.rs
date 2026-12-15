@@ -50,7 +50,7 @@ pub struct Deltas {
 /// Sums into `deltas.total` the `gvar` deltas of `glyph` at `coords` for
 /// its points `original`, phantom points last, whose contours end at the
 /// exclusive indices `ends`, charging `work` as it goes, each part before
-/// it is done but the packed point numbers, at most 32,767 of them, which
+/// it is done but the packed point numbers, at most 32.767 of them, which
 /// it reads with the headers when shared and with their tuple when
 /// private: the shared point numbers and the axes of every tuple header,
 /// then the points, which IUP may infer, and the listed deltas of every

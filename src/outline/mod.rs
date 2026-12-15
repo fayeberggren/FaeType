@@ -16,7 +16,7 @@ use super::tables::{Error, Result, Tag};
 
 /// The most decoder work one outline load may spend, as [`Work`] counts
 /// it: 2²². The heaviest load of the test data's real fonts, glyph 1042
-/// of color-fonts' noto_flags CFF build, spends 48,871, an 85th of it.
+/// of color-fonts' noto_flags CFF build, spends 48.871, an 85th of it.
 pub const MAX_WORK: u64 = 1 << 22;
 
 /// An outline load's decoder work, counted as the decoder reaches it, and
@@ -278,8 +278,8 @@ pub type Setting = (Tag, f32);
 mod tests {
     use super::*;
 
-    /// The mapping of a pen under `transform` at 1000 units per em, whose
-    /// limit is 16,000 units.
+    /// The mapping of a pen under `transform` at 1.000 units per em, whose
+    /// limit is 16.000 units.
     fn mapping(transform: Transform) -> Mapping {
         Pen::new(&mut Vec::new(), transform, 1000).mapping
     }

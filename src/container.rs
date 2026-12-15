@@ -156,7 +156,7 @@ fn sfnt(face: &Decoded) -> Result<Vec<u8>> {
         usize::BITS - 1 - count.leading_zeros()
     };
     // The directory's search fields, wrapping as 16-bit fields do for
-    // 4096 tables or more; readers ignore them.
+    // 4.096 tables or more; readers ignore them.
     let search = 16usize << power;
     out.extend(face.flavor.to_be_bytes());
     out.extend((count as u16).to_be_bytes());

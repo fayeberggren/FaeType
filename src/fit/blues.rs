@@ -7,7 +7,7 @@
 //! | `BlueValues` | At most 7 pairs; the first a bottom zone (the baseline), the rest top zones |
 //! | `OtherBlues` | At most 5 pairs, bottom zones |
 //! | Pairs | An odd last value, a pair whose first value exceeds its second, a non-finite value, or a zone overlapping one before it (BlueValues, then OtherBlues) is dropped; values clamped to ±16 em |
-//! | `BlueScale` | Default 0.039625; a value that is not positive and finite takes the default; under 1 ÷ the tallest zone, so overshoots are suppressed only while every zone is under a pixel |
+//! | `BlueScale` | Default 0,039625; a value that is not positive and finite takes the default; under 1 ÷ the tallest zone, so overshoots are suppressed only while every zone is under a pixel |
 //! | `BlueShift` | Default 7; at least 0 |
 //! | `BlueFuzz` | Default 1; at least 0, and at most (g − 1) ÷ 2 for the smallest gap g between zones, which must lie 2 × `BlueFuzz` + 1 apart |
 

@@ -9,11 +9,11 @@
 //! JPEG (`sbix` `jpg `) records decode; a `dupe` is followed once, and any
 //! other type (`emjc`, `tiff`, `pdf `, `mask`, the `CBDT` bitmap formats)
 //! is skipped. Each image is untrusted: it decodes through `src/image/`
-//! within 4096 × 4096 pixels, and the images one glyph tries total at most
-//! [`MAX_GLYPH_PIXELS`] decoded pixels and [`MAX_GLYPH_BYTES`] bytes of
-//! image data, so strikes sharing one record cannot multiply the work; an
-//! image that fails, passes a limit, or would scale past 4096 pixels a side
-//! is skipped while the other strikes are still tried. A glyph with
+//! within 4.096 × 4.096 pixels, and the images one glyph tries total at
+//! most [`MAX_GLYPH_PIXELS`] decoded pixels and [`MAX_GLYPH_BYTES`] bytes
+//! of image data, so strikes sharing one record cannot multiply the work;
+//! an image that fails, passes a limit, or would scale past 4.096 pixels a
+//! side is skipped while the other strikes are still tried. A glyph with
 //! records of which none decodes draws its outline, or when it has none,
 //! `.notdef` ([`Color`]).
 //!
@@ -310,7 +310,7 @@ fn decode(
 }
 
 /// `decoded` scaled by `scale` on each axis, its placement left to the
-/// caller. `None` when the result would pass the 4096 × 4096 image limit.
+/// caller. `None` when the result would pass the 4.096 × 4.096 image limit.
 /// O(source pixels + target pixels).
 fn scaled(decoded: &Decoded, scale: [f32; 2]) -> Option<(u32, u32, Vec<u8>)> {
     let target = |size: usize, scale: f32| ((size as f32 * scale).round() as usize).max(1);

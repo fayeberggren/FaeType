@@ -226,7 +226,7 @@ pub fn shape_cache_hit(data: &Path, counter: &Counter) -> Result<Measured, Strin
 /// table's greatest load, a half. The P99 falls on that run one bucket
 /// past its home, with 0,84 % of the samples above it in expectation, so
 /// near the P99's 1 % that 512 caches would put more above it in about
-/// one run in twenty, moving the P99 by up to 7; with 8192 that 1 % lies
+/// one run in twenty, moving the P99 by up to 7; with 8.192 that 1 % lies
 /// over six standard deviations away.
 const CACHES: usize = 8192;
 

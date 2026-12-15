@@ -603,8 +603,8 @@ fn premultiplied_srgb(pixels: &[u8]) -> Vec<[f64; 4]> {
 /// How far `ours` lies from the colours the straight reference pixel
 /// `reference` may stand for. resvg stores premultiplied 8-bit colour P,
 /// rounded from its value, and writes the straight byte C = round(P ×
-/// 255 / A): P is any whole number C stands for, and the value P ± 0.5;
-/// the alpha is its byte ± 0.5. O(1).
+/// 255 / A): P is any whole number C stands for, and the value P ± 0,5;
+/// the alpha is its byte ± 0,5. O(1).
 fn distance(ours: [f64; 4], reference: &[u8]) -> f64 {
     let a = f64::from(reference[3]);
     let mut d = ((ours[3] - a).abs() - 0.5).max(0.0);
@@ -818,7 +818,7 @@ fn opentype() -> Vec<String> {
         Err(reason) => failures.push(format!("{name}: {reason}")),
     };
     // chromacheck-svg: the root, id glyph1, is a square of #320000 filling
-    // the em above the baseline; 16 px per em at upem 1024.
+    // the em above the baseline; 16 px per em at upem 1.024.
     let path = fonts.join("api/fonts/chromacheck-svg.ttf");
     check(
         "chromacheck-svg glyph 1",
@@ -833,7 +833,7 @@ fn opentype() -> Vec<String> {
         }),
     );
     // TestSVGgzip: glyph 3, gzip-compressed, a face whose forehead pads the
-    // gradient's first stop, #FEE133; viewBox 0 128 128 128 at upem 2048,
+    // gradient's first stop, #FEE133; viewBox 0 128 128 128 at upem 2.048,
     // so 128 px per em is one pixel per viewBox unit.
     let path = fonts.join("shape/data/text-rendering-tests/fonts/TestSVGgzip.otf");
     check(

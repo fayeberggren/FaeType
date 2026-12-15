@@ -326,7 +326,7 @@ fn skips_records_that_fail_while_other_strikes_still_draw() {
     let last = corrupt.len() - 20;
     corrupt[last] ^= 0xff;
     let mut oversized = solid(1, 1, GREEN);
-    // IHDR's width, 4097, past the image limit.
+    // IHDR's width, 4.097, past the image limit.
     oversized[16..20].copy_from_slice(&4097u32.to_be_bytes());
     let fixed_crc = crc32(crc32(0, b"IHDR"), &oversized[16..29]);
     oversized[29..33].copy_from_slice(&fixed_crc.to_be_bytes());

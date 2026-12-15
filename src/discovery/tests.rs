@@ -1590,7 +1590,7 @@ fn selectfont_filters_paths_and_faces() {
             ("bold.ttf", font(&bold("Bold Drop"))),
             ("keep.ttf", font(&bold("Bold Keep"))),
             ("plain.ttf", font(&spec("Plain", "a"))),
-            // Width class 4, Fontconfig's 87, CSS's 87.5.
+            // Width class 4, Fontconfig's 87, CSS's 87,5.
             (
                 "narrow.ttf",
                 font(&Spec {

@@ -153,7 +153,7 @@ pub struct Counter {
 
 impl Counter {
     /// Opens the counter on the calling thread and calibrates the reads'
-    /// own instructions as the least of 1000 empty spans; an error names
+    /// own instructions as the least of 1.000 empty spans; an error names
     /// why the kernel refused it.
     pub fn open() -> Result<Counter, String> {
         let mut counter = Counter {

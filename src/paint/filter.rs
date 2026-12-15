@@ -15,7 +15,7 @@
 //! content.
 //!
 //! Gaussian blurs follow resvg 0.50's `filter/box_blur.rs` and
-//! `filter/iir_blur.rs`, so its reference images apply: σ below 0.05 on
+//! `filter/iir_blur.rs`, so its reference images apply: σ below 0,05 on
 //! an axis is 0 there, and both 0 leaves the input as it is; when either
 //! σ is at least 2, each axis takes five box blurs whose sizes come from
 //! σ as [`box_radii`] states; otherwise Alvarez and Mazorra's cascade of
@@ -548,7 +548,7 @@ pub fn box_radii(sigma: f32) -> [usize; 5] {
     }
     let n = 5.0f32;
     let ideal = (12.0 * sigma * sigma / n).sqrt() + 1.0;
-    // Widths past 2³⁰ blur a region of at most 4096 pixels alike.
+    // Widths past 2³⁰ blur a region of at most 4.096 pixels alike.
     let mut lower = (ideal.floor() as i64).min(1 << 30);
     if lower % 2 == 0 {
         lower -= 1;

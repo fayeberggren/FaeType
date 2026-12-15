@@ -12,7 +12,7 @@
 //! runs ([`Kernel::supported`]), which must give the reference's coverage
 //! byte for byte, into rows whose padding and surroundings stay untouched.
 //! A glyph whose flattening repeats an earlier glyph's of its face, as all
-//! but 257 of the 65,535 of `FDArrayTest65535.otf` do, and a job past the
+//! but 257 of the 65.535 of `FDArrayTest65535.otf` do, and a job past the
 //! path renderer's scratch, which the renderer never makes, are counted and
 //! skipped.
 //!

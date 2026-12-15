@@ -256,7 +256,8 @@ fn limits_scans_and_progressive_memory() {
         [128, 128, 128, 255]
     );
     assert_eq!(decoded(&refinement_scans(501)), Err(Error::LimitExceeded));
-    // 4096 × 4096 at 4:2:0 takes 48 MiB of coefficients; at 4:4:4, 96 MiB.
+    // 4.096 × 4.096 at 4:2:0 takes 48 MiB of coefficients; at 4:4:4,
+    // 96 MiB.
     let mut frame = parse_frame(
         0xc2,
         &frame_body(4096, 4096, &[(1, 0x22), (2, 0x11), (3, 0x11)]),
@@ -280,8 +281,8 @@ fn limits_scans_and_progressive_memory() {
 
 #[test]
 fn wraps_a_refined_coefficient_past_16_bits_as_libjpeg() {
-    // Found in review: an AC first scan stores −16384 << 1 = −32768, and a
-    // refinement bit then adds −1, which libjpeg truncates to 32767.
+    // Found in review: an AC first scan stores −16.384 << 1 = −32.768, and
+    // a refinement bit then adds −1, which libjpeg truncates to 32.767.
     let mut file = vec![0xff, 0xd8];
     let mut quant = vec![0];
     quant.extend_from_slice(&[1; 64]);
@@ -292,7 +293,7 @@ fn wraps_a_refined_coefficient_past_16_bits_as_libjpeg() {
     table.extend_from_slice(&[0; 14]);
     table.extend_from_slice(&[0x0f, 0x00]);
     push_segment(&mut file, 0xc4, &table);
-    // Coefficient 1 at Al 1: code 0, then 16383, size 15's −16384.
+    // Coefficient 1 at Al 1: code 0, then 16.383, size 15's −16.384.
     push_segment(&mut file, 0xda, &[1, 1, 0x00, 1, 1, 0x01]);
     file.extend_from_slice(&[0x3f, 0xff, 0x00]);
     // Its refinement: end of band, then correction bit 1.

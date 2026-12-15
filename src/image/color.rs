@@ -152,8 +152,9 @@ pub(super) struct Conversion {
 }
 
 impl Conversion {
-    /// The conversion for a file gamma (`gAMA` ÷ 100000: the exponent that
-    /// encodes linear light as samples) and a linear-light matrix. O(256).
+    /// The conversion for a file gamma (`gAMA` ÷ 100.000: the exponent
+    /// that encodes linear light as samples) and a linear-light matrix.
+    /// O(256).
     pub(super) fn new(gamma: Option<f64>, matrix: Option<Matrix>) -> Self {
         let linear: [f64; 256] = std::array::from_fn(|sample| {
             let value = sample as f64 / 255.0;
@@ -206,7 +207,7 @@ mod tests {
         ];
         to_texture(&mut pixels);
         // Opaque pixels keep their color, transparent ones lose it; half
-        // alpha halves linear light: 255 → 0.5 linear → 188 encoded.
+        // alpha halves linear light: 255 → 0,5 linear → 188 encoded.
         assert_eq!(pixels[..4], [255, 128, 0, 255]);
         let half = |c: f64| to_byte(srgb_encode(srgb_decode(c / 255.0) * 128.0 / 255.0));
         assert_eq!(pixels[4..8], [188, half(128.0), 0, 128]);
@@ -263,12 +264,12 @@ mod tests {
 
     #[test]
     fn converts_samples_by_the_file_gamma() {
-        // gAMA 1.0: samples are linear light.
+        // gAMA 1,0: samples are linear light.
         let conversion = Conversion::new(Some(1.0), None);
         let mut pixels = [0, 128, 255, 7];
         conversion.apply(&mut pixels, false);
         assert_eq!(pixels, [0, to_byte(srgb_encode(128.0 / 255.0)), 255, 7]);
-        // gAMA 0.45455 decodes by the power 2.2.
+        // gAMA 0,45455 decodes by the power 2,2.
         let conversion = Conversion::new(Some(0.454_55), None);
         let mut pixels = [128, 128, 128, 255];
         conversion.apply(&mut pixels, true);

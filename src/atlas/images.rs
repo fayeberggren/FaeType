@@ -18,11 +18,11 @@ use super::{Key, Kind};
 use crate::lookup::Table;
 
 /// The bytes the kept images may be charged: 64 MiB, the pixels of the
-/// largest image the paint pipeline makes (4096 × 4096 RGBA8), so that any
-/// one picture can be kept, and as much as the pipeline lets one picture's
-/// layers and images take while it draws. It holds the pictures of a whole
-/// 3840 × 2160 screen twice over, and is two thirds of the atlas's 96 MiB
-/// of pages.
+/// largest image the paint pipeline makes (4.096 × 4.096 RGBA8), so that
+/// any one picture can be kept, and as much as the pipeline lets one
+/// picture's layers and images take while it draws. It holds the pictures
+/// of a whole 3.840 × 2.160 screen twice over, and is two thirds of the
+/// atlas's 96 MiB of pages.
 pub const IMAGE_BUDGET: u64 = 64 << 20;
 
 /// What each kept image is charged beside its pixels: its key, its place

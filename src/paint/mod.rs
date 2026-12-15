@@ -57,7 +57,7 @@ use gradient::Shader;
 /// The deepest groups nest.
 pub const MAX_DEPTH: usize = 64;
 
-/// The widest and tallest picture: the decoders' 4096 pixels.
+/// The widest and tallest picture: the decoders' 4.096 pixels.
 pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
 
 /// The bytes the live layers, their clip coverage, and the decoded images
@@ -78,15 +78,15 @@ pub const MAX_WORK: u64 = 1 << 30;
 /// [`crate::raster::work_size`], [`crate::raster::max_work`] of the size
 /// and 48 s² more, since a fill resolves every cell of its bands where a
 /// glyph's large raster draws as strips, and a picture may span 2 em a
-/// side, 64 s² cells supersampled. From 3197 px it passes [`MAX_WORK`],
+/// side, 64 s² cells supersampled. From 3.197 px it passes [`MAX_WORK`],
 /// which then bounds a fill instead. The heaviest fill or clip of a COLR
 /// glyph of Noto Color Emoji's and color-fonts' builds takes, at 8, 16,
-/// 32, 64, 256, 1024, 2048, 3072, 3584, and 4096 px per em, 141,228,
-/// 152,184, 194,240, 306,472, 1,533,352, 23,453,944, 93,165,520,
-/// 209,195,296, 268,709,592, and 142,986,864, margins of 14.9, 20.8, 27.3,
-/// 31.6, 25.3, 8.6, 5.8, 4.8, 4.8, and 11.3: its work grows with s² until
-/// its picture passes [`MAX_SIDE`] a side, as the largest do at 4096 px,
-/// and at 3584 px it is a quarter of [`MAX_WORK`]. O(1).
+/// 32, 64, 256, 1.024, 2.048, 3.072, 3.584, and 4.096 px per em, 141.228,
+/// 152.184, 194.240, 306.472, 1.533.352, 23.453.944, 93.165.520,
+/// 209.195.296, 268.709.592, and 142.986.864, margins of 14,9; 20,8; 27,3;
+/// 31,6; 25,3; 8,6; 5,8; 4,8; 4,8; and 11,3: its work grows with s² until
+/// its picture passes [`MAX_SIDE`] a side, as the largest do at 4.096 px,
+/// and at 3.584 px it is a quarter of [`MAX_WORK`]. O(1).
 pub fn max_fill_work(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
     crate::raster::max_work(size) + 48 * s * s
@@ -231,7 +231,7 @@ impl Group {
 pub enum MaskKind {
     /// Its alpha.
     Alpha,
-    /// Its luminance, 0.2125 R + 0.7154 G + 0.0721 B of its
+    /// Its luminance, 0,2125 R + 0,7154 G + 0,0721 B of its
     /// unpremultiplied colour in the picture's space (SVG's
     /// `luminanceToAlpha` coefficients), times its alpha.
     Luminance,

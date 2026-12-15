@@ -114,7 +114,7 @@ impl Kernel {
     }
 }
 
-/// The most workgroups one dispatch takes: 65,535, the least
+/// The most workgroups one dispatch takes: 65.535, the least
 /// `maxComputeWorkGroupCount[0]` Vulkan allows, so every device takes it.
 pub const MAX_GROUPS: u32 = 65_535;
 

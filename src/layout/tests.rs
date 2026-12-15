@@ -1,5 +1,5 @@
 //! Paragraph layout with the bundled Comic Mono, whose glyphs all
-//! advance 1116 of 2048 units, 69.75 px at 128 px, and Comic Neue, which
+//! advance 1.116 of 2.048 units, 69,75 px at 128 px, and Comic Neue, which
 //! kerns.
 
 use super::*;
@@ -179,7 +179,7 @@ fn glyphs_sit_on_their_lines_baselines() {
     let [first, second] = layout.lines() else {
         panic!("two lines");
     };
-    // Comic Mono: ascender 1630, descender −650, no line gap.
+    // Comic Mono: ascender 1.630, descender −650, no line gap.
     let scale = MONO / 2048.0;
     assert_eq!(first.ascent, 1630.0 * scale);
     assert_eq!(first.descent, 650.0 * scale);
@@ -264,7 +264,7 @@ fn spans_of_two_sizes_share_a_line_and_baseline() {
     assert!(glyphs.all(|g| g.y == first.baseline));
 }
 
-/// A face of 1000 units per em, 800 above the baseline and 200 below,
+/// A face of 1.000 units per em, 800 above the baseline and 200 below,
 /// whose `BASE` gives script `script` a hanging baseline at `hang` units,
 /// its dominant one when `dominant`, and the alphabetic baseline at 0;
 /// or no `BASE` without `hang`. It maps no character, so its runs draw
@@ -377,7 +377,7 @@ fn runs_align_by_their_dominant_baselines_where_both_faces_give_them() {
     assert_eq!(line.baselines.get(Baseline::Hanging), Some(30.0));
 }
 
-/// `text` in Comic Neue at 1000 px, a pixel per unit, in lines `width`
+/// `text` in Comic Neue at 1.000 px, a pixel per unit, in lines `width`
 /// pixels wide.
 fn neue(text: &str, width: f32) -> ParagraphLayout {
     let [_, _, neue, _] = faces();

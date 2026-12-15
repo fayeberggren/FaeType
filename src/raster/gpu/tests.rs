@@ -634,7 +634,7 @@ fn matches_the_cpu_on_the_bundled_faces_glyphs() {
 }
 
 /// Calls `check` on batches of every glyph of each bundled face at 11
-/// and 26.5 px, and prints the jobs after `label`. O(g × p) for g glyphs
+/// and 26,5 px, and prints the jobs after `label`. O(g × p) for g glyphs
 /// of p pixels each, besides `check`.
 fn bundled_glyphs(label: &str, check: Check) {
     for face in crate::test_fonts::bundled() {

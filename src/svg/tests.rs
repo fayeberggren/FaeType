@@ -228,7 +228,7 @@ fn paints_gradients_and_patterns() {
            <rect y="10" width="20" height="10" fill="url(#h)"/>"##,
     );
     let p = draw(&svg, 20, 20);
-    // At pixel 9's centre t = 0.475: sRGB-encoded interpolation, then the
+    // At pixel 9's centre t = 0,475: sRGB-encoded interpolation, then the
     // atlas encoding of an opaque colour, which keeps it.
     assert_eq!(at(&p, 9, 5)[0], (0.475f64 * 255.0).round() as u8);
     // The template's stops, repeating every 10 pixels.
@@ -330,7 +330,7 @@ fn runs_filters() {
 #[test]
 fn box_blur_sizes_follow_resvg() {
     // σ = 2: ⌊√(48/5) + 1⌋ = 4, odd 3; m = round((48 − 45 − 60 − 15) /
-    // −16) = round(4.5) = 5, so five boxes of 3.
+    // −16), 4,5 rounded to 5, so five boxes of 3.
     assert_eq!(crate::paint::filter::box_radii(2.0), [1; 5]);
     assert_eq!(crate::paint::filter::box_radii(0.0), [0; 5]);
     let r = crate::paint::filter::box_radii(10.0);
@@ -592,7 +592,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
     };
     // A stroke of zero-length butt dashes draws nothing, but each instance
     // charges its 2 dash lengths resolved, and its 2 commands, 2 dash
-    // lengths, 2 vertices, and 200,004 dash steps stroked, 4 units each.
+    // lengths, 2 vertices, and 200.004 dash steps stroked, 4 units each.
     let dotted = work(
         r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"
               stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##,
@@ -854,10 +854,10 @@ fn unresolved_palette_variables_without_fallbacks_are_unset() {
 #[test]
 fn a_fill_past_its_size_limit_abandons_the_document() {
     // A zigzag of n lines down 16 px, even-odd so supersampled: each line
-    // crosses 64 raster rows, 520 units. 20,000 take 1.04 × 10⁷, past the
-    // fill-work limit of a picture drawn in 16 px, 3.2 × 10⁶, as a fill,
+    // crosses 64 raster rows, 520 units. 20.000 take 1,04 × 10⁷, past the
+    // fill-work limit of a picture drawn in 16 px, 3,2 × 10⁶, as a fill,
     // as a clip, and stroked, a stroke's outline filled as a shape is, and
-    // within that of one drawn in 256 px; 2,000 fill the 16 px picture.
+    // within that of one drawn in 256 px; 2.000 fill the 16 px picture.
     let zigzag = |n: usize| {
         let mut d = String::from("M0 0");
         for _ in 0..n / 2 {

@@ -16,7 +16,7 @@ pub struct Head {
 }
 
 impl Head {
-    /// `unitsPerEm` outside 16–16384 rejects the face. O(1).
+    /// `unitsPerEm` outside 16–16.384 rejects the face. O(1).
     pub fn parse(data: &[u8]) -> Result<Head> {
         if data.len() < 54 {
             return Err(TRUNCATED);

@@ -263,7 +263,7 @@ pub struct FaceRecord {
     /// the Unix epoch, when the record was made.
     pub size: u64,
     pub mtime: i64,
-    /// The CSS weight (1–1000) and width (a percentage) the face supports.
+    /// The CSS weight (1–1.000) and width (a percentage) the face supports.
     pub weight: Interval,
     pub width: Interval,
     /// The italic values (0 upright, 1 italic) and oblique angles in

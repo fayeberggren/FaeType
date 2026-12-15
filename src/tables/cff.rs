@@ -660,8 +660,8 @@ pub mod tests {
 
     #[test]
     fn decodes_dict_operands() {
-        // 100 (one byte), 1000 (two), −1000, 0x12345 (five), −2.25 (real),
-        // then operator 12 7.
+        // 100 (one byte); 1.000 (two); −1.000; 0x12345 (five);
+        // −2,25 (real); then operator 12 7.
         let data = [
             239, 250, 124, 254, 124, 29, 0, 1, 0x23, 0x45, 30, 0xe2, 0xa2, 0x5f, 12, 7,
         ];
@@ -695,7 +695,7 @@ pub mod tests {
     fn reads_the_private_dict_alignment_zones() {
         use crate::outline::cff::tests::cff1_private;
         // BlueValues −15 0 500 510 as deltas, 8 OtherBlues values of which
-        // the 10-value limit keeps all, BlueScale 0.5, BlueShift 3, and
+        // the 10-value limit keeps all, BlueScale 0,5, BlueShift 3, and
         // BlueFuzz 0.
         let mut fields = [int(-15), int(15), int(500), int(10), vec![6]].concat();
         fields.extend([(1..=8).flat_map(int).collect(), vec![7]].concat());

@@ -293,8 +293,8 @@ pub struct Buffer {
 
 impl Buffer {
     /// An empty buffer for a run of `input` characters, with HarfBuzz's
-    /// limits: at most max(256 × input, 65,536) glyphs and max(4096 ×
-    /// input, 65,536) operations. O(1).
+    /// limits: at most max(256 × input, 65.536) glyphs and max(4.096 ×
+    /// input, 65.536) operations. O(1).
     pub fn new(input: usize, direction: Direction) -> Buffer {
         Buffer {
             successful: true,

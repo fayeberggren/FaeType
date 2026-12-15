@@ -249,7 +249,7 @@ fn selects_color_by_cicp_then_srgb_then_gamma() {
     let red = |chunks: &[(&[u8; 4], &[u8])]| {
         decoded(&png(1, 1, 8, 2, 0, chunks, &rows), Form::Straight).unwrap()[0]
     };
-    // gAMA 1.0 marks the samples linear.
+    // gAMA 1,0 marks the samples linear.
     assert_eq!(red(&[(b"gAMA", gamma)]), linear);
     assert_eq!(red(&[(b"gAMA", gamma), (b"sRGB", &[0])]), 128);
     // cICP naming sRGB exactly wins; any other cICP is ignored.
@@ -264,7 +264,7 @@ fn selects_color_by_cicp_then_srgb_then_gamma() {
         .collect();
     assert_eq!(red(&[(b"cHRM", &srgb_chrm)]), 128);
     // Adobe RGB primaries take red and green through the known matrix to
-    // sRGB: R' = 1.398356 R − 0.398356 G, G' = G, B' = 1.042929 B − 0.042929 G.
+    // sRGB: R' = 1,398356 R − 0,398356 G, G' = G, B' = 1,042929 B − 0,042929 G.
     let adobe: Vec<u8> = [31270u32, 32900, 64000, 33000, 21000, 71000, 15000, 6000]
         .iter()
         .flat_map(|v| v.to_be_bytes())

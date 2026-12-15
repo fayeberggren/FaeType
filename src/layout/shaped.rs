@@ -522,7 +522,7 @@ mod tests {
             let kinds: Vec<Kind> = shaped.clusters.iter().map(|c| c.kind).collect();
             assert_eq!(kinds[2], Kind::Break);
             assert_eq!(shaped.clusters[2].advance, 0.0);
-            // Comic Mono advances 1116 of 2048 units.
+            // Comic Mono advances 1.116 of 2.048 units.
             assert_eq!(shaped.clusters[0].advance, 1116.0 * 20.0 / 2048.0);
             // Right to left, the first logical cluster's glyph is last.
             let first = shaped.clusters[0].glyphs.clone();

@@ -32,7 +32,7 @@ const UNFLAGGED_FACES: [&str; 2] = [
     "harfbuzz/test/api/fonts/SourceSansPro-Regular.otf",
 ];
 
-/// Noto Sans Bold sets `OVERLAP_SIMPLE` on 4629 of its 4664 glyphs.
+/// Noto Sans Bold sets `OVERLAP_SIMPLE` on 4.629 of its 4.664 glyphs.
 const FLAGGED_FACE: &str = "harfbuzz/test/api/fonts/NotoSans-Bold.ttf";
 
 /// The faces searched for glyphs of the overlap row's shape.
@@ -202,7 +202,7 @@ pub fn overlap_test(data: &Path, counter: &Counter) -> Result<Measured, String> 
 
 /// A centre-line icon on a 24-unit grid, drawn as Lucide's are with a
 /// width of 2, round caps, and round joins: a rounded frame, a circle, and
-/// a check mark, its arcs as cubics with the usual 0.5523 handle ratio.
+/// a check mark, its arcs as cubics with the usual 0,5523 handle ratio.
 /// O(1).
 fn icon() -> Vec<Command> {
     const K: f32 = 0.552_284_8;

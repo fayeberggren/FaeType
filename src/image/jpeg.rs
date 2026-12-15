@@ -621,8 +621,8 @@ fn color_space(frame: &Frame, tables: &Tables) -> ColorSpace {
     }
 }
 
-/// libjpeg's `FIX(x)` at its 16 fraction bits: 1.40200, 1.77200, 0.71414,
-/// and 0.34414, and one half.
+/// libjpeg's `FIX(x)` at its 16 fraction bits: 1,40200; 1,77200; 0,71414;
+/// and 0,34414; and one half.
 const FIX_1_40200: i64 = 91881;
 const FIX_1_77200: i64 = 116130;
 const FIX_0_71414: i64 = 46802;

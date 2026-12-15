@@ -13,7 +13,7 @@
 //! that would pass 0xFFFFFFFF, or without an item variation store. A
 //! delta adds to an F2DOT14 or Fixed field's raw integer. The transform
 //! formats resolve to their matrices, angles in counter-clockwise
-//! degrees, 180° per 1.0.
+//! degrees, 180° per 1,0.
 //!
 //! Every offset is checked against the table, so a malformed paint fails
 //! its own decode. Following links, cycle detection, and limits belong to
@@ -548,7 +548,7 @@ mod tests {
     use super::*;
 
     /// The item variation store of one axis, whose one region peaks at
-    /// 1.0, and whose 40 delta sets move by 10 × their inner index.
+    /// 1,0, and whose 40 delta sets move by 10 × their inner index.
     fn store() -> Vec<u8> {
         let mut s = Bytes::default();
         s.u16(1).u32(12).u16(1).u32(22);
@@ -571,7 +571,7 @@ mod tests {
         m.0
     }
 
-    /// The delta of variation index `index` through the map at 1.0.
+    /// The delta of variation index `index` through the map at 1,0.
     fn delta(index: u32) -> f32 {
         10.0 * (index.min(31) + 1) as f32
     }
@@ -768,7 +768,7 @@ mod tests {
                 r1: 6.0
             }
         );
-        // Biased angles: −1.0 is 0°, 0.5 is 270°.
+        // Biased angles: −1,0 is 0°, 0,5 is 270°.
         assert_eq!(
             paint(4),
             Paint::Sweep {

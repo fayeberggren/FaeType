@@ -15,7 +15,7 @@
 //! paint nothing.
 //!
 //! A pattern's tile renders once per fill into an image at the device
-//! resolution of its transform's scale, at most 4096 pixels a side, its
+//! resolution of its transform's scale, at most 4.096 pixels a side, its
 //! content's coordinate system's origin at the tile's corner, and repeats.
 //! Standalone SVG gradients interpolate unpremultiplied in sRGB-encoded
 //! values; SVG-in-OpenType ones premultiplied, in the space their

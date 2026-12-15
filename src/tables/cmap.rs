@@ -419,9 +419,9 @@ fn codes_in(
 }
 
 /// Covers the codes `first` to `last` of a format 4 segment without a
-/// glyph array, whose glyph is the code plus `delta` modulo 65536, that
+/// glyph array, whose glyph is the code plus `delta` modulo 65.536, that
 /// map below `glyph_count` and not to 0: at most two ranges, the codes
-/// before the glyph wraps past 65535 and those after. O(1).
+/// before the glyph wraps past 65.535 and those after. O(1).
 fn delta_codes(first: u32, last: u32, delta: u16, glyph_count: u16, runs: &mut Runs) {
     let (first, last) = (i64::from(first), i64::from(last));
     let (delta, count) = (i64::from(delta), i64::from(glyph_count));
@@ -738,7 +738,7 @@ mod tests {
         assert_coverage_agrees(&cmap(&[(3, 10, groups)]), 7);
         let constant = format12(&[(0x100, 0x1ff, 3), (0x300, 0x301, 0)], 13);
         assert_coverage_agrees(&cmap(&[(0, 4, constant)]), 4);
-        // A segment whose glyphs wrap past 65535 to 0 and on.
+        // A segment whose glyphs wrap past 65.535 to 0 and on.
         let wrapping = format4(&[(0x10, 0x30, -0x20, &[]), (0x31, 0x40, 0x20, &[])]);
         assert_coverage_agrees(&cmap(&[(3, 1, wrapping.clone())]), u16::MAX);
         assert_coverage_agrees(&cmap(&[(3, 1, wrapping)]), 0x18);

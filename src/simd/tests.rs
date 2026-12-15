@@ -96,7 +96,7 @@ fn matches_the_reference_on_fuzzed_cells() {
         let rule = [FillRule::NonZero, FillRule::EvenOdd][random.below(2) as usize];
         let supersample = random.below(2) == 0;
         let job = job(width, height, rule, supersample, random.signed(3));
-        // Magnitudes within 2²⁰ keep every sum of a 1200-cell subrow,
+        // Magnitudes within 2²⁰ keep every sum of a 1.200-cell subrow,
         // from a winding of at most 3, within 32 bits, as accumulation's
         // are, so the reference does not overflow.
         let bound = [FULL / 2, 2 * FULL, 1 << 20][random.below(3) as usize];

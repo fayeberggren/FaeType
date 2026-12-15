@@ -623,8 +623,8 @@ const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 /// 2²¹, 16 MiB of 24.8 points, sized from the raster limit. A curve's
 /// samples grow with the square root of its size, and the heaviest glyph
 /// of the test data's real fonts, a flag of color-fonts' noto_flags CFF
-/// build (glyph 1042), samples 45,518 points at 4096 px per em and
-/// 547,086 at 2²⁰, where its raster spans 648,561 px, within
+/// build (glyph 1042), samples 45.518 points at 4.096 px per em and
+/// 547.086 at 2²⁰, where its raster spans 648.561 px, within
 /// [`MAX_RASTER`], beyond which a glyph draws nothing anyway.
 pub const MAX_FLATTENED: usize = 1 << 21;
 
@@ -1463,7 +1463,7 @@ mod tests {
     use super::super::tables::tests::{Bytes, sfnt};
     use super::*;
 
-    /// A face of upem 1000: an empty `.notdef`, a square, a composite of
+    /// A face of upem 1.000: an empty `.notdef`, a square, a composite of
     /// two overlapping squares, and one of two squares apart, mapped from
     /// 'A', 'B', and 'C'.
     fn font() -> Vec<u8> {
@@ -1476,7 +1476,7 @@ mod tests {
         ])
     }
 
-    /// A square from (0, 0) to (1000, 1000).
+    /// A square from (0, 0) to (1.000, 1.000).
     fn square() -> Vec<u8> {
         simple_glyph(
             &[vec![
@@ -1489,7 +1489,7 @@ mod tests {
         )
     }
 
-    /// A face of upem 1000 holding `glyphs`, glyphs 1 to 3 mapped from
+    /// A face of upem 1.000 holding `glyphs`, glyphs 1 to 3 mapped from
     /// 'A', 'B', and 'C'.
     fn font_of(glyphs: &[Vec<u8>]) -> Vec<u8> {
         font_with(glyphs, Vec::new())
@@ -1552,7 +1552,7 @@ mod tests {
     #[test]
     fn varied_advances_stop_at_zero() {
         // A wght axis from 100 to 900 at 400, and a gvar moving the
-        // square's right phantom point 1000 units left at 900: its 500
+        // square's right phantom point 1.000 units left at 900: its 500
         // advance goes to −500, which HarfBuzz gives as 0.
         let mut fvar = Bytes::default();
         fvar.u32(0x0001_0000)
@@ -1618,7 +1618,7 @@ mod tests {
             (800.0, -200.0, 90.0)
         );
         let mut lines = Vec::new();
-        // 10 px per em a quarter pixel right: x from 0.25 to 10.25 px, y
+        // 10 px per em a quarter pixel right: x from 0,25 to 10,25 px, y
         // from −10 to 0.
         let square = face
             .raster(1, 10.0, [0.25, 0.0], Mode::None, &mut scratch, &mut lines)
@@ -1669,7 +1669,7 @@ mod tests {
 
     #[test]
     fn rasters_glyphs_grid_fitted_under_light_fitting() {
-        // At 10.25 px per em the square spans 10.25 rows unfitted; fitted,
+        // At 10,25 px per em the square spans 10,25 rows unfitted; fitted,
         // its top lands on row 10 and it covers 10 rows.
         let face = instance(font());
         let mut scratch = Scratch::default();
@@ -1735,8 +1735,8 @@ mod tests {
 
     #[test]
     fn a_flattening_past_its_point_limit_draws_notdef() {
-        // Glyph 1: 2,000 arches, each a quadratic curve 1000 units wide,
-        // which at 2¹⁸ px per em flattens into some 1,260 points; .notdef
+        // Glyph 1: 2.000 arches, each a quadratic curve 1.000 units wide,
+        // which at 2¹⁸ px per em flattens into some 1.260 points; .notdef
         // a square.
         let arches = vec![vec![(0, 0, true), (500, 1000, false), (1000, 0, true)]; 2000];
         let face = instance(font_of(&[square(), simple_glyph(&arches, false)]));
@@ -1775,11 +1775,11 @@ mod tests {
 
     #[test]
     fn a_fill_whose_strips_pass_the_size_limit_draws_notdef() {
-        // Glyph 1: 2560 squares of 10 units, 250 apart, overlap-flagged, so
-        // supersampled: at 64 px per em each takes a 16 px tile of its own,
-        // and their 2560 tiles resolve 4096 cells each, past the limit
-        // there, though walking their lines takes far less; .notdef a
-        // square.
+        // Glyph 1: 2.560 squares of 10 units, 250 apart, overlap-flagged,
+        // so supersampled: at 64 px per em each takes a 16 px tile of its
+        // own, and their 2.560 tiles resolve 4.096 cells each, past the
+        // limit there, though walking their lines takes far less; .notdef
+        // a square.
         let squares: Vec<Vec<(i16, i16, bool)>> = (0..64i16)
             .flat_map(|i| (0..40i16).map(move |j| (100 + 250 * i, -15_900 + 250 * j)))
             .map(|(x, y)| {
@@ -1824,7 +1824,7 @@ mod tests {
         // The .notdef square, 64 px a side, fits an atlas entry.
         assert_eq!((drawn.raster.width, drawn.raster.height), (64, 64));
         assert!(scratch.strips().strips.is_empty());
-        // At 256 px per em the limit is 3.75 times as large, and the
+        // At 256 px per em the limit is 3,75 times as large, and the
         // squares draw, their strips left for the strip path.
         lines.clear();
         let drawn = face
@@ -1836,10 +1836,10 @@ mod tests {
 
     #[test]
     fn a_fill_past_its_size_limit_draws_notdef_within_its_limit() {
-        // Glyph 1: a zigzag of 20,000 lines 15 em wide, between 16 em
+        // Glyph 1: a zigzag of 20.000 lines 15 em wide, between 16 em
         // below the baseline and 16 em above it, overlap-flagged, so
-        // supersampled: at 16 px per em each line crosses 2048 raster rows
-        // in two pieces, 16,416 units, 3.3 × 10⁸ in all, 104 times the
+        // supersampled: at 16 px per em each line crosses 2.048 raster rows
+        // in two pieces, 16.416 units, 3,3 × 10⁸ in all, 104 times the
         // limit there; glyph 2 the first 100 of those lines; .notdef a
         // square.
         let zigzag = |n: i32| -> Vec<(i16, i16, bool)> {
@@ -1871,10 +1871,10 @@ mod tests {
             .lines_within(corner, SUPERSAMPLE as i32, &mut all, u64::MAX)
             .unwrap();
         assert!(walked > 100 * limit, "{walked}");
-        // Within the limit the walk stops one edge past it, at 3.1 × 10⁶
+        // Within the limit the walk stops one edge past it, at 3,1 × 10⁶
         // units, before any accumulation: the whole refusal, the load and
-        // flattening of the 20,000 points and the .notdef square included,
-        // retires some 6.3 × 10⁶ instructions.
+        // flattening of the 20.000 points and the .notdef square included,
+        // retires some 6,3 × 10⁶ instructions.
         let mut some = Vec::new();
         assert_eq!(
             polygons.lines_within(corner, SUPERSAMPLE as i32, &mut some, limit),

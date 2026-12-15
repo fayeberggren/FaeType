@@ -50,7 +50,7 @@ pub enum Slope {
     Oblique(f32),
 }
 
-/// A face request: a family list, CSS weight (1–1000), width (a
+/// A face request: a family list, CSS weight (1–1.000), width (a
 /// percentage), and slope, and the size in points that Fontconfig's
 /// `size` tests read.
 #[derive(Clone, Debug, PartialEq)]

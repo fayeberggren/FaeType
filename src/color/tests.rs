@@ -179,8 +179,8 @@ pub(crate) fn cpal() -> Vec<u8> {
     t.0
 }
 
-/// A face of upem 1000 whose glyph 1 is a square from (0, 0) to (1000,
-/// 1000), glyph 2 one of 500 units drawn from (0, 250), at its `hmtx`
+/// A face of upem 1.000 whose glyph 1 is a square from (0, 0) to (1.000,
+/// 1.000), glyph 2 one of 500 units drawn from (0, 250), at its `hmtx`
 /// bearing of 0, and glyph 3 a zigzag of curves, with `extra` tables.
 pub(crate) fn face(extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
     let square = |a: i16, b: i16| {
@@ -189,7 +189,7 @@ pub(crate) fn face(extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
             false,
         )
     };
-    // Glyph 3: a zigzag of 12,000 quadratic curves.
+    // Glyph 3: a zigzag of 12.000 quadratic curves.
     let mut zigzag = vec![(0, 0, true)];
     for i in 0..12_000i16 {
         zigzag.push((i, if i % 2 == 0 { 1000 } else { -1000 }, false));
@@ -204,7 +204,7 @@ pub(crate) fn face(extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
     face_of(&glyphs, extra)
 }
 
-/// A face of upem 1000 holding `glyphs`, each advancing 500 units, with
+/// A face of upem 1.000 holding `glyphs`, each advancing 500 units, with
 /// `extra` tables.
 fn face_of(glyphs: &[Vec<u8>], extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
     let count = glyphs.len() as u16;
@@ -331,7 +331,7 @@ fn colour_references_take_the_palette_and_the_foreground() {
     };
     let rendered = render(&instance, 1, &style, &mut Scratch::default()).unwrap();
     let p = picture(rendered);
-    // White at alpha 0.5 × 0.5, premultiplied in linear light.
+    // White at alpha 0,5 × 0,5, premultiplied in linear light.
     let c = (crate::image::color::srgb_encode(0.25) * 255.0).round() as u8;
     assert_eq!(pixel(&p, 5, -5), [c, c, c, 64]);
     assert!(p.reads_foreground);
@@ -413,7 +413,7 @@ fn a_clip_box_clips_the_glyph() {
             (p.x, p.y, p.picture.width, p.picture.height),
             (1, -10, 4, 9)
         );
-        // The clip box's right edge at 4.5 px.
+        // The clip box's right edge at 4,5 px.
         assert_eq!(pixel(&p, 4, -5)[3], 128);
         assert_eq!(pixel(&p, 3, -5)[3], 255);
     }
@@ -491,7 +491,7 @@ fn deep_or_wide_graphs_abandon_the_glyph() {
         draw(&wide(255), 1),
         Err(Error::Graph("paint tables per glyph"))
     );
-    // Curves scaled 32,767 times at 100 px per em flatten into far more
+    // Curves scaled 32.767 times at 100 px per em flatten into far more
     // points than the compiled size allows, and stop there.
     let huge = 32767 << 16;
     let scaled = P::Transform([huge, 0, 0, huge, 0, 0], Box::new(glyph_fill(3, 0)));
@@ -509,7 +509,7 @@ fn deep_or_wide_graphs_abandon_the_glyph() {
 
 #[test]
 fn gradients_fill_in_paint_space() {
-    // Red at x = 0 to blue at x = 1000, under the glyph.
+    // Red at x = 0 to blue at x = 1.000, under the glyph.
     let gradient = P::Linear([0, 0, 1000, 0, 0, 1000], vec![(0, 0), (0x4000, 2)]);
     let table = colr(&[(1, P::Glyph(1, Box::new(gradient)))], &[], &[], &[], &[]);
     let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
@@ -544,7 +544,7 @@ fn colr_is_preferred_to_colour_bitmaps() {
 /// little: 1 empty; 2 to 14 a binary tree of composites over it; 15 a
 /// composite of the tree twice, too large to load; then [`HEAVY`] roots,
 /// each a composite of the tree's top, loading 2¹⁴ glyphs; [`HEAVY`]
-/// failing roots, each a composite of glyph 15; and a glyph of 1000
+/// failing roots, each a composite of glyph 15; and a glyph of 1.000
 /// points at one place.
 fn heavy_glyphs() -> Vec<Vec<u8>> {
     let xy = 0x0002;
@@ -662,7 +662,7 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
     assert_eq!(scratch.work(), MAX_DECODE_WORK - roots as u64 * root + 1);
 }
 
-/// Glyph `comb`, a sawtooth of 120 teeth 3000 units high, each 20 wide,
+/// Glyph `comb`, a sawtooth of 120 teeth 3.000 units high, each 20 wide,
 /// over a base 100 units deep, and `pair`, a composite of two such combs
 /// apart, whose two components make its overlap test run: each tooth's
 /// rise and fall is a chain spanning the comb's height, so the sweep
@@ -762,7 +762,7 @@ fn varied(table: Vec<u8>, regions: u16) -> (FaceInstance, FaceInstance) {
 #[test]
 fn variation_deltas_count_as_decoding_work() {
     use crate::color::colr::MAX_DECODE_WORK;
-    // Each visit to the varied solid reads one delta of 64,000 regions,
+    // Each visit to the varied solid reads one delta of 64.000 regions,
     // besides the four the root's clip-box lookup may read.
     let regions = 64_000u16;
     let visits = MAX_DECODE_WORK / u64::from(regions) - 4;
@@ -783,7 +783,7 @@ fn variation_deltas_count_as_decoding_work() {
 fn each_clip_box_lookup_counts_four_deltas() {
     use crate::color::colr::MAX_DECODE_WORK;
     // Glyphs 1 and 2 draw glyph 3, a solid clipped to its clip box, 64
-    // and 65 times; at 64,000 regions per delta, each clip-box lookup,
+    // and 65 times; at 64.000 regions per delta, each clip-box lookup,
     // the root's too, may read four deltas, and nothing else varies.
     let regions = 64_000u16;
     let lookup = 4 * u64::from(regions);

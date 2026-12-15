@@ -29,7 +29,7 @@ use super::raster::{
 /// A tile's side in pixels.
 pub const TILE: u32 = 16;
 
-/// The frame's strip page: one R8 page of 2048 × 2048 pixels, 128 × 128
+/// The frame's strip page: one R8 page of 2.048 × 2.048 pixels, 128 × 128
 /// tiles.
 pub const STRIP_PAGE: u32 = 2048;
 pub const PAGE_TILES: u32 = (STRIP_PAGE / TILE) * (STRIP_PAGE / TILE);
@@ -784,7 +784,7 @@ mod tests {
             .iter()
             .map(|strip| (strip.row, strip.column, strip.tiles))
             .collect();
-        // x is 18.4 px at y 16 and 34.9 px at y 32.
+        // x is 18,4 px at y 16 and 34,9 px at y 32.
         assert_eq!(runs, [(0, 0, 2), (1, 1, 2), (2, 2, 1)]);
         assert!(tiling.strips.iter().all(|strip| strip.winding == 0));
         assert!(tiling.spans.is_empty());

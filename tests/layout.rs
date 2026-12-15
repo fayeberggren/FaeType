@@ -208,8 +208,8 @@ fn invariants(layout: &ParagraphLayout, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Comic Mono's advance at the conformance cases' 16 px per em: 1116 of
-/// its 2048 units.
+/// Comic Mono's advance at the conformance cases' 16 px per em: 1.116 of
+/// its 2.048 units.
 const MONO_ADVANCE: f32 = 1116.0 * 16.0 / 2048.0;
 
 /// Re-breaks `layout`, of `text` in `spans` and `direction` in Comic Mono
@@ -261,7 +261,7 @@ fn rebreaks(
 /// One `LineBreakTest.txt` case through layout. The breaks the file
 /// allows, with the dictionary's, at cluster boundaries are the usable
 /// ones. Without a width, lines end exactly at the mandatory breaks and
-/// paragraph ends. At 1.5 times the widest stretch between usable breaks
+/// paragraph ends. At 1,5 times the widest stretch between usable breaks
 /// plus a pixel, every line ends at a usable break, every mandatory break
 /// ends a line, a softly broken line could not have taken the next usable
 /// break (the content up to it is wider than the line), and the layout
@@ -552,7 +552,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
     let roboto = open(&fonts.join("Roboto-Regular.gsub.fi.ttf"))?;
     let check = |face: &FaceInstance, text: &str, start: usize, carets: &[(usize, f32)]| {
         let mut failures = Vec::new();
-        // 1000 px per em: a pixel per unit for Noto's 1000 units.
+        // 1.000 px per em: a pixel per unit for Noto's 1.000 units.
         let size = 1000.0;
         let scale = size / f32::from(face.face().units_per_em());
         let layout = ParagraphLayout::new(
@@ -748,7 +748,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
             want,
         );
     }
-    // base.ttf's 1160 and 320 units of ascent and descent, moved 5 px
+    // base.ttf's 1.160 and 320 units of ascent and descent, moved 5 px
     // down, pass Source Sans's 984 and 273.
     expect(&mut failures, "Latin first: ascent", line.ascent, 111.0);
     expect(&mut failures, "Latin first: descent", line.descent, 37.0);

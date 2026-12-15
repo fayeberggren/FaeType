@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn makes_lines_within_their_walking_work() {
-        // A square of 1000 units a side, each edge crossing 4 cells, and a
+        // A square of 1.000 units a side, each edge crossing 4 cells, and a
         // point.
         let square = Polygons {
             points: vec![[0, 0], [1000, 0], [1000, 1000], [0, 1000], [7, 7]],
@@ -628,7 +628,7 @@ mod tests {
         };
         let error = deviation(&polygons.points, curve);
         assert!(error <= TOLERANCE + 2.0 / 256.0, "{error}");
-        // A parabola this size needs about 0.5 × its estimate / √tol pieces;
+        // A parabola this size needs about 0,5 × its estimate / √tol pieces;
         // uniform steps in t would need about twice as many.
         let segments = polygons.points.len() - 1;
         assert!((20..=40).contains(&segments), "{segments}");

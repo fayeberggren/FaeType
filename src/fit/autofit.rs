@@ -4,7 +4,7 @@
 //! <https://freetype.org/autohinting/>; Turner and Lemberg, TUGboat 24:3).
 //!
 //! 1. **Segments:** maximal runs of successive points whose steps run
-//!    horizontally within arctan(1/12), about 4.7°, one way, at their
+//!    horizontally within arctan(1/12), about 4,7°, one way, at their
 //!    outermost on-curve point on the side away from the ink. A segment is
 //!    round when both its end points are control points. Beyond the
 //!    published design, two more kinds of round segment let hand-drawn
@@ -21,7 +21,7 @@
 //!    outline's orientation, so TrueType's clockwise and PostScript's
 //!    anticlockwise outer contours read alike.
 //! 2. **Links:** each segment's best opposite segment across ink, by
-//!    distance plus 3000 ÷ the horizontal overlap (font units at 2048 per
+//!    distance plus 3.000 ÷ the horizontal overlap (font units at 2.048 per
 //!    em, scaled), overlaps of at least 8 units only, among its 32 nearest
 //!    segments; one within 1/16 pixel, level across a counter fitting
 //!    closed, is none. Two segments each other's best form a stem; a

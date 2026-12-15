@@ -155,7 +155,7 @@ const FIRST_RECORD: usize = 8;
 pub const MAX_PARTS: u16 = 64;
 
 /// The most times [`MathTable::stretch`] repeats each extender, so a
-/// built assembly holds at most 64,000 glyphs.
+/// built assembly holds at most 64.000 glyphs.
 pub const MAX_REPETITIONS: u32 = 1000;
 
 /// A kern corner of `MathKernInfoRecord`, in record order.
@@ -1235,7 +1235,7 @@ mod tests {
     }
 
     /// `MathConstants`: the percentages 80, 60, and 55, the minimum
-    /// heights 1500 and 1800, and record i valued 10 × (i + 1), with
+    /// heights 1.500 and 1.800, and record i valued 10 × (i + 1), with
     /// `devices` on the records they name. O(1).
     fn constants(devices: &[(usize, Vec<u8>)]) -> Vec<u8> {
         let mut header = Bytes::default();
@@ -1252,7 +1252,7 @@ mod tests {
         records(&header.0, &values, &55i16.to_be_bytes())
     }
 
-    /// A face of 1000 units per em and `glyphs` glyphs, glyph g advancing
+    /// A face of 1.000 units per em and `glyphs` glyphs, glyph g advancing
     /// 100 × (g + 1), with `tables`. O(n).
     fn face(glyphs: u16, tables: &[(&[u8; 4], Vec<u8>)]) -> Arc<Face> {
         let mut head = Bytes::default();
@@ -1335,9 +1335,9 @@ mod tests {
         assert_eq!(double.get(Constant::DisplayOperatorMinHeight), 3600.0);
         assert_eq!(double.get(Constant::MathLeading), 20.0);
         assert_eq!(double.script_percent_scale_down(), 80);
-        // At 10 ppem 20 units are 0.2 px, and the device adds a pixel; at
+        // At 10 ppem 20 units are 0,2 px, and the device adds a pixel; at
         // 11 it takes one away, in font units as GPOS's deltas are
-        // (−1000 / 11 truncated to −90); at 13 it does nothing.
+        // (−1.000 / 11 truncated to −90); at 13 it does nothing.
         let at = |size: f32| face.math(size).unwrap().constants().unwrap();
         assert!(near(at(10.0).get(Constant::AxisHeight), 1.2));
         assert!(near(
@@ -1743,7 +1743,7 @@ mod tests {
     fn caps_repetitions_and_parts() {
         let face = stretch_face();
         let table = face.math(1000.0).unwrap();
-        // 1000 repetitions at the minimum overlap reach 190 + 1000 × 90.
+        // 1.000 repetitions at the minimum overlap reach 190 + 1.000 × 90.
         let (repetitions, length, glyphs) = assembled(table.stretch(1, Axis::Vertical, 1e9));
         assert_eq!(
             (repetitions, length, glyphs.len()),
@@ -1920,9 +1920,9 @@ mod tests {
 
     #[test]
     fn checks_kern_lists_that_share_records_in_linear_time() {
-        // 65,535 kern records whose every corner points 65,534 bytes on,
+        // 65.535 kern records whose every corner points 65.534 bytes on,
         // into the records themselves, where 0xFFFE words make a list of
-        // 65,534 heights, and every device offset there points at more of
+        // 65.534 heights, and every device offset there points at more of
         // them: checking each list's records would take 3 × 10¹⁰ steps.
         let length = 65_534 + 2 + 4 * (2 * 65_534 + 1);
         let mut kerns = [0xff, 0xfe].repeat(length / 2);

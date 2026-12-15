@@ -31,7 +31,7 @@ use std::hash::{BuildHasher, Hasher};
 
 /// The buckets past its home an entry may lie, plus one: the most keys a
 /// lookup compares. At a load of at most a half, Robin Hood placement
-/// leaves random hashes a few buckets from home, 200,000 of them all under
+/// leaves random hashes a few buckets from home, 200.000 of them all under
 /// 8 (`random_hashes_lie_near_their_homes`), so a window fills, and drops
 /// an entry, almost only near keys that collide.
 pub const PROBES: usize = 16;

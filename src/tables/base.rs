@@ -743,7 +743,7 @@ pub(crate) mod tests {
 
     const TAGS: [&[u8; 4]; 3] = [b"hang", b"ideo", b"romn"];
 
-    /// The table of the `BASE` chapter's Examples 1 to 4 (2048 units per
+    /// The table of the `BASE` chapter's Examples 1 to 4 (2.048 units per
     /// em): Cyrillic, Devanagari, Han, and Latin horizontally, the
     /// Russian language system and its `titl` feature; Han vertically.
     fn example() -> Vec<u8> {
@@ -914,7 +914,7 @@ pub(crate) mod tests {
         assert_eq!(at(1000.0, b"hang"), Some(1500.0));
         assert_eq!(at(1000.0, b"romn"), Some(10.0));
         // The device table's pixels, at the size rounded to whole pixels
-        // per em, become font units as GPOS's do: 1000 / 12 truncated.
+        // per em, become font units as GPOS's do: 1.000 / 12 truncated.
         assert!(near(at(12.0, b"ideo"), (-288.0 + 83.0) * 0.012));
         assert!(near(at(13.0, b"ideo"), (-288.0 - 76.0) * 0.013));
         assert!(near(at(14.4, b"ideo"), (-288.0 + 71.0) * 0.0144));
@@ -1168,9 +1168,9 @@ pub(crate) mod tests {
 
     #[test]
     fn bounds_the_work_of_shared_subtables() {
-        // 20 × 20 × 20 shares, 17,640 units of work, stay within the
+        // 20 × 20 × 20 shares, 17.640 units of work, stay within the
         // least bound; 300 × 300 × 300, about 54 million, pass the bound
-        // of 64 units per byte, about 386,000 for 6,030 bytes.
+        // of 64 units per byte, about 386.000 for 6.030 bytes.
         check(&shared(20)).unwrap();
         let large = shared(300);
         assert_eq!(large.len(), 6030);

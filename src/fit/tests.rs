@@ -114,7 +114,7 @@ fn clamps_blue_values_to_the_specification_s_ranges() {
 #[test]
 fn places_edges_in_alignment_zones_by_blue_scale_and_shift() {
     let blues = Blues::new(&values(&[-15.0, 0.0, 500.0, 515.0], &[]), 16_000.0);
-    // 12 ppem at 1000 units per em is below BlueScale's 39.6: overshoots
+    // 12 ppem at 1.000 units per em is below BlueScale's 39,6: overshoots
     // are suppressed.
     let scale = 0.012;
     assert_eq!(blues.place(512.0, true, scale), Some(6.0));
@@ -324,7 +324,7 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
     assert_eq!(again, commands);
 }
 
-/// Globals of a face of 1000 units per em with no characters.
+/// Globals of a face of 1.000 units per em with no characters.
 fn empty_globals(blues: Vec<Blues>) -> Globals {
     Globals::new(1000, 1, |_| {}, &|_| None, &mut |_, _| false, blues)
 }
@@ -477,7 +477,7 @@ fn snaps_a_bottom_edge_hint_into_its_zone() {
 
 #[test]
 fn fits_contours_of_coincident_points_in_linear_time() {
-    // 200,000 points at one place, beside a bar: each point is looked at
+    // 200.000 points at one place, beside a bar: each point is looked at
     // a bounded number of times, so this takes milliseconds.
     let mut commands = vec![Command::Move([100.0, 100.0])];
     commands.extend((0..200_000).map(|_| Command::Line([100.0, 100.0])));

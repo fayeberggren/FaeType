@@ -1,7 +1,7 @@
 //! The Type 2 charstring interpreter of `CFF ` and `CFF2` (Adobe TN 5177,
 //! the CFF2 chapter), bounded as HarfBuzz bounds it
 //! (`hb-cff-interp-cs-common.hh`): an operand stack of 48 in CFF and 513 in
-//! CFF2, subroutines nested at most 10 deep, and at most 200,000 operators
+//! CFF2, subroutines nested at most 10 deep, and at most 200.000 operators
 //! and operands per glyph, counted across its subroutine calls and `seac`
 //! components (`HB_CFF_MAX_OPS`).
 //!
@@ -1295,7 +1295,7 @@ pub mod tests {
         // 512 operands, then `512 blend` over and over against item
         // variation data of no regions: each blend reads 512 operands and
         // leaves them, for two operations. Under MAX_OPS alone its
-        // 131,584 operations would read 512 × 2¹⁶ operands.
+        // 131.584 operations would read 512 × 2¹⁶ operands.
         let variation = store(1, &[], &[], false);
         let mut glyph = code(&(0..512).map(|_| n(0)).collect::<Vec<_>>());
         for _ in 0..(1 << 16) {

@@ -18,12 +18,12 @@
 //! discontinuity may take either side; pixels around the picture must
 //! evaluate to transparent; a glyph the evaluation finds unbounded
 //! without a clip box must draw nothing, and one abandoned for a picture
-//! past 4096 px a side must reach past it.
+//! past 4.096 px a side must reach past it.
 //!
 //! **Variations.** At each axis extreme, the variable font's glyphs must
 //! draw as those of HarfBuzz's static instance there do
 //! (`tools/colr-instances.lua`), within 6/255 per channel, but for at most
-//! 0.5 % of a glyph's pixels, where the instance's rounding of values to
+//! 0,5 % of a glyph's pixels, where the instance's rounding of values to
 //! whole units moves an edge or a gradient's stop. Where HarfBuzz cannot
 //! instance an extreme into a font that draws alike because a rotation
 //! passes ±360°, instances at the axis values where each rotated glyph has
@@ -44,7 +44,7 @@
 //! [`FILL_SIZES`] px per em, counted within its picture, must take at
 //! most [`paint::max_fill_work`] of the size / [`FILL_MARGIN`], so the
 //! paint pipeline's fill limit keeps that margin; a glyph whose picture
-//! passes 4096 px a side draws no picture and is passed over. It prints
+//! passes 4.096 px a side draws no picture and is passed over. It prints
 //! its own count and the least margin at each size.
 //!
 //! **Atlas.** Every colour glyph of Noto Color Emoji's COLRv1 and CBDT
@@ -988,7 +988,7 @@ fn check_glyph(instance: &FaceInstance, glyph: u16, label: &str) -> Result<(), S
     let v0 = colr.layers(glyph);
     let rendered = match color::render(instance, glyph, &STYLE, &mut Scratch::default()) {
         Ok(rendered) => rendered,
-        // A picture past 4096 px a side is abandoned: the graph must reach
+        // A picture past 4.096 px a side is abandoned: the graph must reach
         // that far.
         Err(color::Error::Paint(paint::Error::Size)) => {
             let mut evaluation = Evaluation {
@@ -1183,14 +1183,14 @@ const CAP_FONTS: [&str; 14] = [
 const CAP_SIZES: [f32; 4] = [20.0, 256.0, 1024.0, 4096.0];
 
 /// The margin every real colour glyph keeps under [`MAX_DECODE_WORK`]:
-/// the heaviest, glyph 248 of color-fonts' noto_flags CFF2 build at 4096
-/// px per em, spends 521,472, a 32nd of it.
+/// the heaviest, glyph 248 of color-fonts' noto_flags CFF2 build at 4.096
+/// px per em, spends 521.472, a 32nd of it.
 const CAP_MARGIN: u64 = 4;
 
-/// The sizes the fill check draws at, in pixels per em, 2048 to 3584
+/// The sizes the fill check draws at, in pixels per em, 2.048 to 3.584
 /// among them as a fill's work grows with the square of the size until its
-/// picture passes 4096 px a side, and the margin every real fill keeps
-/// under [`paint::max_fill_work`] there, 4.8 at least now.
+/// picture passes 4.096 px a side, and the margin every real fill keeps
+/// under [`paint::max_fill_work`] there, 4,8 at least now.
 const FILL_SIZES: [f32; 10] = [
     8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 3072.0, 3584.0, 4096.0,
 ];

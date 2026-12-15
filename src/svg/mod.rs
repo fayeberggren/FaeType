@@ -17,9 +17,9 @@
 //! of [`crate::image`]; one that fails to decode is skipped while the
 //! rest draws.
 //!
-//! Limits ([`Limits`]): the input at most 16 MiB; at most 100,000
-//! elements in the document and nested at most 256 deep; at most 100,000
-//! elements and 262,144 path segments drawn once `use` references expand,
+//! Limits ([`Limits`]): the input at most 16 MiB; at most 100.000
+//! elements in the document and nested at most 256 deep; at most 100.000
+//! elements and 262.144 path segments drawn once `use` references expand,
 //! counting each element and segment, gradient stops and filter
 //! primitives among them, each time a reference draws it again;
 //! references nested at most 32 deep, a reference closing a cycle drawing
@@ -65,8 +65,8 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The design's limits: 16 MiB, 100,000 elements, 100,000 drawn
-    /// elements, and 262,144 drawn path segments, HarfBuzz's
+    /// The design's limits: 16 MiB, 100.000 elements, 100.000 drawn
+    /// elements, and 262.144 drawn path segments, HarfBuzz's
     /// `HB_SVG_MAX_PATH_SEGMENTS`.
     pub const DEFAULT: Limits = Limits {
         input: 16 << 20,

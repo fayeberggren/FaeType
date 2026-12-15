@@ -9,7 +9,7 @@
 //! must decode to the same contours, compared segment by segment in any
 //! order within 1/64 of a font unit at the default location and within
 //! 1/32 elsewhere, where HarfBuzz's single-precision sums of interpolated
-//! deltas part from FæType's by up to 0.02, and with the same advance,
+//! deltas part from FæType's by up to 0,02, and with the same advance,
 //! which both round to whole units. The glyphs in `EXCEPTIONS`, and the
 //! faces whose list is empty, are skipped, and the advances of the glyphs
 //! in `ADVANCE_EXCEPTIONS`, each for its reason: where FæType departs from
@@ -631,24 +631,24 @@ const LIMIT_SETS: [&str; 4] = [
 ];
 
 /// The margin every real glyph keeps under [`MAX_WORK`]: the heaviest,
-/// glyph 1042 of color-fonts' noto_flags CFF build, spends 48,871.
+/// glyph 1042 of color-fonts' noto_flags CFF build, spends 48.871.
 const WORK_MARGIN: u64 = 64;
 
 /// The size at which every glyph flattens, in pixels per em, and the
 /// margin it keeps there under [`MAX_FLATTENED`]: the heaviest, glyph
-/// 1042 of color-fonts' noto_flags CFF build, samples 45,518 points.
+/// 1042 of color-fonts' noto_flags CFF build, samples 45.518 points.
 const FLATTEN_SIZE: f32 = 4096.0;
 const FLATTEN_MARGIN: usize = 32;
 
 /// The margin every real glyph's overlap test keeps under
 /// [`overlap::MAX_WORK`] at [`FLATTEN_SIZE`]: the heaviest, glyph 12056
-/// of color-fonts' noto_flags CFF build, spends 165,639.
+/// of color-fonts' noto_flags CFF build, spends 165.639.
 const OVERLAP_MARGIN: u64 = 8;
 
 /// The sizes every glyph fills at and every glyph's outline is stroked
 /// at, in pixels per em; the margin each glyph's fill keeps under
 /// [`raster::max_work`] there, and each stroke's under
-/// [`raster::PATH_WORK`] times that, at least 8.4 and 6.4 now; and
+/// [`raster::PATH_WORK`] times that, at least 8,4 and 6,4 now; and
 /// the strokes' width in ems.
 const FILL_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
 const FILL_MARGIN: u64 = 4;

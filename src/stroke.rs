@@ -95,7 +95,7 @@ impl Default for StrokeStyle {
 /// every step that adds points checks first that its most stays within
 /// it, and a stroke past it gives an empty outline. A 24 px icon's circle
 /// takes about 170 points, and an SVG stroke of 10⁵ segments about
-/// 5.5 × 10⁵.
+/// 5,5 × 10⁵.
 pub const MAX_POINTS: usize = 1 << 20;
 
 /// The most vertices one stroke may flatten its path to, 14 MiB of them,
@@ -1304,7 +1304,7 @@ mod tests {
 
     /// A width-2 style; half a width of 1 at a tolerance of 1/4 makes 3
     /// segments of a half circle and 2 of a quarter, since 2 acos(3/4) ≈
-    /// 1.445.
+    /// 1,445.
     fn style(cap: Cap, join: Join) -> StrokeStyle {
         StrokeStyle {
             width: 2.0,
@@ -1504,7 +1504,7 @@ mod tests {
         // A negative limit is invalid, taken as the initial 4.
         assert_eq!(contours(&corner(), &limited(-1.0), &IDENTITY), kept);
 
-        // A 30° corner's miter, 1 / sin 15° ≈ 3.86 widths, is within the
+        // A 30° corner's miter, 1 / sin 15° ≈ 3,86 widths, is within the
         // default limit: its tip lies that far from the vertex along the
         // bisector, at (10 + 2 + √3, −1).
         let (c, s) = (30f64.to_radians().cos(), 0.5);
@@ -1530,7 +1530,7 @@ mod tests {
         );
         // The union: the first rectangle, then the second's outer edge, its
         // far end, and its inner edge back to where it leaves y = 1, at x =
-        // 9.5 − √3 (1 + √3 / 2).
+        // 9,5 − √3 (1 + √3 / 2).
         let leave = 9.5 - 3f64.sqrt() * (1.0 + 3f64.sqrt() / 2.0);
         let union = [
             [0.0, -1.0],
@@ -1543,7 +1543,7 @@ mod tests {
         ];
         assert_area(&miter, shoelace(&union));
 
-        // An 11° corner's, about 10.2 widths, is not: it is bevelled.
+        // An 11° corner's, about 10,2 widths, is not: it is bevelled.
         let sharper = polyline(&[[0.0, 0.0], [10.0, 0.0], [0.0, 2.0]]);
         let cut = contours(&sharper, &style(Cap::Butt, Join::Miter), &IDENTITY);
         let n = [-2.0 / 104f64.sqrt(), -10.0 / 104f64.sqrt()];
@@ -1927,7 +1927,7 @@ mod tests {
         assert_eq!(largest_stretch(&[8.0, 0.0, 0.0, 1.0, 0.0, 0.0]), 8.0);
         assert_eq!(largest_stretch(&[0.0, -3.0, 2.0, 0.0, 5.0, 5.0]), 3.0);
         // A half circle of radius 1 at 1/4 is 3 segments; at 1/32, 2
-        // acos(31/32) ≈ 0.501 radians a segment, 7.
+        // acos(31/32) ≈ 0,501 radians a segment, 7.
         let path = polyline(&[[0.0, 0.0], [10.0, 0.0]]);
         let round = style(Cap::Round, Join::Miter);
         let points = |transform: &Transform| contours(&path, &round, transform)[0].len();
@@ -2178,9 +2178,9 @@ mod tests {
     #[test]
     fn caps_curves_and_their_dashes_across_their_direction() {
         // A quarter circle of radius 50, 10 wide, flattened at 1/16: its
-        // chords turn by about 0.1 radians, so a butt end across a chord
-        // would sit up to about 0.1 off the exact end at its corners; cut
-        // across the curve's direction, it is within 0.025, the rest the
+        // chords turn by about 0,1 radians, so a butt end across a chord
+        // would sit up to about 0,1 off the exact end at its corners; cut
+        // across the curve's direction, it is within 0,025, the rest the
         // flattened length's shortfall.
         let (r, tolerance, h) = (50.0, 1.0 / 16.0, 5.0);
         let k = 0.552_284_749_830_793_4 * r;
@@ -2190,7 +2190,7 @@ mod tests {
             Command::Move(narrow(cubic[0])),
             Command::Cubic(narrow(cubic[1]), narrow(cubic[2]), narrow(cubic[3])),
         ];
-        // The parameter at each arc length, by 20,000 chords.
+        // The parameter at each arc length, by 20.000 chords.
         let mut table = vec![(0.0, 0.0)];
         let mut previous = cubic[0];
         for i in 1..=20_000 {
@@ -2303,10 +2303,10 @@ mod tests {
     #[test]
     fn sweeps_a_cusp_and_a_tight_curve_like_svg() {
         let tolerance = 1.0 / 16.0;
-        // Its derivative vanishes at t = 1/2, at (0, 7.5), where the stroke
+        // Its derivative vanishes at t = 1/2, at (0; 7,5), where the stroke
         // turns all the way round: a disc of half the width.
         let cusp = [[-10.0, 0.0], [10.0, 10.0], [-10.0, 10.0], [10.0, 0.0]];
-        // A parabola whose radius of curvature at its tip, 2.5, is less
+        // A parabola whose radius of curvature at its tip, 2,5, is less
         // than half the width, 3.
         let tight = [[0.0, 0.0], [5.0, 10.0], [10.0, 0.0]];
         let elevated = [
@@ -2467,7 +2467,7 @@ mod tests {
         let fine = outline(&path, &round, &IDENTITY, 1e-30).unwrap();
         let points: usize = fine.iter().map(Vec::len).sum();
         assert!((1000..20_000).contains(&points), "{points}");
-        // Round caps of 400 strokes 10⁶ wide at 1/4 make about 1.26 × 10⁶
+        // Round caps of 400 strokes 10⁶ wide at 1/4 make about 1,26 × 10⁶
         // points, past the limit.
         let mut lines = Vec::new();
         for i in 0..400 {
@@ -2501,7 +2501,7 @@ mod tests {
         assert_eq!(outline(&long, &dots, &IDENTITY, 0.25), None);
         // A NaN point makes the outline empty, and does not hide another
         // subpath's length from the dash steps' limit, past which a
-        // 10³⁰-long subpath dotted every 1.2 units is empty too.
+        // 10³⁰-long subpath dotted every 1,2 units is empty too.
         let hostile = [
             Command::Move([0.0, 0.0]),
             Command::Quad([34.4, 1e30], [-46.0, 36.9]),
@@ -2516,9 +2516,9 @@ mod tests {
         };
         assert_eq!(outline(&hostile, &dotted, &IDENTITY, 0.01), None);
         assert_eq!(outline(&hostile[..2], &dotted, &IDENTITY, 0.01), None);
-        // The work counts what draws nothing too: a line 1000 long dotted
+        // The work counts what draws nothing too: a line 1.000 long dotted
         // by zero-length butt dashes every unit, its 2 commands, 2 dash
-        // lengths, 2 vertices, and (1000 + 2) × 2 dash steps.
+        // lengths, 2 vertices, and (1.000 + 2) × 2 dash steps.
         let gaps = StrokeStyle {
             dashes: vec![0.0, 1.0],
             ..style(Cap::Butt, Join::Miter)
@@ -2528,7 +2528,7 @@ mod tests {
         assert_eq!(path.raster(1.0).width, 0);
         assert_eq!(work, 2 + 2 + 2 + 2004);
         // Undashed, its 4 outline points instead; past the points' limit,
-        // the limit, after the (10,000 / 0.5 + 2) × 2 steps of the dots.
+        // the limit, after the (10.000 / 0,5 + 2) × 2 steps of the dots.
         let butt = style(Cap::Butt, Join::Miter);
         assert_eq!(stroke(&line, &butt, &IDENTITY, 0.25).1, 2 + 2 + 4);
         let (_, work) = stroke(&long, &dots, &IDENTITY, 0.25);

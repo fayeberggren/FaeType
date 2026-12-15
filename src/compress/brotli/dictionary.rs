@@ -4,7 +4,7 @@
 //! `dictionary.bin` is google/brotli's `c/common/dictionary.bin`,
 //! Copyright 2009, 2010, 2013-2016 by the Brotli Authors, under the MIT
 //! license in `LICENSE` beside it and in `THIRD-PARTY.txt`: the
-//! 122,784 bytes of appendix A.
+//! 122.784 bytes of appendix A.
 
 /// Appendix A's DICT array.
 static DICTIONARY: &[u8; 122_784] = include_bytes!("dictionary.bin");
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn matches_the_rfcs_lengths_and_check_values() {
-        // Appendix A: 122,784 bytes with CRC-32 0x5136cb04.
+        // Appendix A: 122.784 bytes with CRC-32 0x5136cb04.
         assert_eq!(OFFSETS[24] + 24 * (1 << SIZE_BITS[24]), DICTIONARY.len());
         assert_eq!(crc32(0, DICTIONARY), 0x5136_cb04);
         // Appendix B: each transform as its prefix, a zero, its elementary

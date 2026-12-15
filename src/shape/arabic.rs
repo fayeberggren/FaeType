@@ -294,7 +294,7 @@ mod tests {
     fn decompositions_fit_the_enclosed_text() {
         // The Syriac test font's decomposition: fixed glyphs 3 × 128,
         // repeating ones 2 × 79.
-        // 1004 units: 3 copies each, overlapping by 2 units.
+        // 1.004 units: 3 copies each, overlapping by 2 units.
         assert_eq!(fit(1004, 384, 158, 2), (3, 2, 0));
         // 858 units fit 2 copies each exactly, from the text's start.
         assert_eq!(fit(858, 384, 158, 2), (2, 0, 0));
