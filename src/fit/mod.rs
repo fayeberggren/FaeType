@@ -127,7 +127,11 @@ pub fn fit(
         return;
     }
     scratch.points.load(commands);
-    let finite = |values: &[f32]| values.iter().all(|value| value.is_finite());
+    let finite = |values: &[f32]| {
+        values
+            .iter()
+            .fold(true, |all, value| all & value.is_finite())
+    };
     if scratch.points.is_empty() || !finite(&scratch.points.x) || !finite(&scratch.points.y) {
         return;
     }

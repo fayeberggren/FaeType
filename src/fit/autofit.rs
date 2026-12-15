@@ -60,7 +60,7 @@
 //!    so at most a pixel.
 
 use super::globals::ScaledStyle;
-use super::points::{DEPTH, Points, curve_extrema, next, previous};
+use super::points::{DEPTH, Points, next, previous};
 use super::{on_grid, place_from, place_stem, round, stem_width, within_a_pixel};
 
 const NONE: u32 = u32::MAX;
@@ -125,9 +125,27 @@ struct Edge {
     in_stem: bool,
 }
 
+/// A y extremum inside a curve ([`curve_extrema`]): the curve's contour,
+/// the extremum's y, the sign of the curve's x velocity there, how far it
+/// lies beyond the curve's farther end, and the curve's first and last
+/// points.
+#[derive(Clone, Copy, Debug)]
+struct Extremum {
+    contour: u32,
+    y: f32,
+    way: f32,
+    depth: f32,
+    first: u32,
+    last: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct Scratch {
     segments: Vec<Segment>,
+    /// How each step of a contour runs ([`step`]), and the extrema of the
+    /// curves of every contour.
+    steps: Vec<i8>,
+    extrema: Vec<Extremum>,
     order: Vec<u32>,
     edges: Vec<Edge>,
     sorted: Vec<u32>,
@@ -159,13 +177,7 @@ fn analyse(
     zoned: &dyn Fn(f32) -> bool,
     scratch: &mut Scratch,
 ) {
-    segments(
-        points,
-        level,
-        zoned,
-        &mut scratch.segments,
-        &mut scratch.member,
-    );
+    segments(points, level, zoned, scratch);
     link(
         &mut scratch.segments,
         &mut scratch.order,
@@ -195,37 +207,43 @@ pub fn stem_heights(
 fn area(points: &Points) -> f32 {
     let mut sum = 0.0;
     for contour in &points.contours {
-        for i in contour.clone() {
-            let j = next(i, contour);
-            sum += points.x[i] * points.y[j] - points.x[j] * points.y[i];
+        let (x, y) = (&points.x[contour.clone()], &points.y[contour.clone()]);
+        // Each point with the next, then the last with the first.
+        for (((xi, yi), xj), yj) in x.iter().zip(y).zip(&x[1..]).zip(&y[1..]) {
+            sum += xi * yj - xj * yi;
+        }
+        if let (Some(&xi), Some(&yi), Some(&xj), Some(&yj)) =
+            (x.last(), y.last(), x.first(), y.first())
+        {
+            sum += xi * yj - xj * yi;
         }
     }
     sum / 2.0
 }
 
-/// How a step from `a` to `b` runs: 1 rightward or −1 leftward along the
-/// x axis, 2 when it does not move, and 0 otherwise. O(1).
-fn step(points: &Points, a: usize, b: usize) -> i8 {
-    let (dx, dy) = (points.x[b] - points.x[a], points.y[b] - points.y[a]);
-    if dx == 0.0 && dy == 0.0 {
-        2
-    } else if dy.abs() * FLAT_SLOPE <= dx.abs() {
-        if dx > 0.0 { 1 } else { -1 }
-    } else {
-        0
-    }
+/// How a step by `dx` and `dy` runs: 1 rightward or −1 leftward along
+/// the x axis, 2 when it does not move, and 0 otherwise, chosen without
+/// branches. O(1).
+#[inline(always)]
+fn step(dx: f32, dy: f32) -> i8 {
+    let still = dx == 0.0 && dy == 0.0;
+    let flat = dy.abs() * FLAT_SLOPE <= dx.abs();
+    let along = if dx > 0.0 { 1 } else { -1 };
+    let way = if flat { along } else { 0 };
+    if still { 2 } else { way }
 }
 
-/// The segments of `points` into `segments`, curves whose extremum lies
-/// less than `shallow` font units past their ends only at the glyph's top
-/// or bottom or where `zoned` holds, `member` a buffer. O(p).
-fn segments(
-    points: &Points,
-    shallow: f32,
-    zoned: &dyn Fn(f32) -> bool,
-    segments: &mut Vec<Segment>,
-    member: &mut Vec<u32>,
-) {
+/// The segments of `points` into `scratch.segments`, curves whose
+/// extremum lies less than `shallow` font units past their ends only at
+/// the glyph's top or bottom or where `zoned` holds. O(p).
+fn segments(points: &Points, shallow: f32, zoned: &dyn Fn(f32) -> bool, scratch: &mut Scratch) {
+    let Scratch {
+        segments,
+        member,
+        steps: ways,
+        extrema,
+        ..
+    } = scratch;
     segments.clear();
     // TrueType's outer contours run clockwise, so their tops run right;
     // PostScript's run the other way.
@@ -235,12 +253,24 @@ fn segments(
         if n < 2 {
             continue;
         }
-        let steps = |k: usize| step(points, contour.start + k, next(contour.start + k, contour));
+        // How each step runs, from each point to the next, the last to the
+        // first.
+        let (x, y) = (&points.x[contour.clone()], &points.y[contour.clone()]);
+        ways.clear();
+        let after = x[1..].iter().zip(&y[1..]);
+        ways.extend(
+            x.iter()
+                .zip(y)
+                .zip(after)
+                .map(|((x0, y0), (x1, y1))| step(x1 - x0, y1 - y0)),
+        );
+        ways.push(step(x[0] - x[n - 1], y[0] - y[n - 1]));
+        let ways = &ways[..];
         // Start at a step that ends any run before it: a turn off the
         // axis, or a reversal along it, the way before the first step
         // being the contour's last.
-        let mut way = (0..n).rev().map(steps).find(|&s| s == 1 || s == -1);
-        let start = (0..n).find(|&k| match steps(k) {
+        let mut way = ways.iter().rev().copied().find(|&s| s == 1 || s == -1);
+        let start = ways.iter().position(|&this| match this {
             0 => true,
             2 => false,
             this => way.replace(this).is_some_and(|before| before != this),
@@ -255,11 +285,10 @@ fn segments(
                 segments.push(segment(points, index, contour, first, last, way * flip));
             }
         };
-        for m in 0..n {
-            let k = (start + m) % n;
+        for k in (start..n).chain(0..start) {
             let a = contour.start + k;
-            let b = next(a, contour);
-            match (steps(k), &mut run) {
+            let b = if k + 1 < n { a + 1 } else { contour.start };
+            match (ways[k], &mut run) {
                 (0, _) => close(&mut run),
                 (2, Some((_, last, _))) => *last = b,
                 (2, None) => {}
@@ -289,12 +318,35 @@ fn segments(
             point = next(point, contour);
         }
     }
-    let (low, high) = points.y_bounds().unwrap_or((0.0, 0.0));
-    for (index, contour) in points.contours.iter().enumerate() {
-        curve_extrema(points, contour, |y, way, depth, first, last| {
+    // The outline's lowest and highest y, and its curves' extrema, found
+    // once.
+    extrema.clear();
+    let bounds = points.y_bounds_and_extrema(|contour, y, way, depth, first, last| {
+        extrema.push(Extremum {
+            contour: contour as u32,
+            y,
+            way,
+            depth,
+            first: first as u32,
+            last: last as u32,
+        });
+    });
+    let (low, high) = bounds.unwrap_or((0.0, 0.0));
+    for extremum in extrema.iter() {
+        let Extremum {
+            contour: index,
+            y,
+            way,
+            depth,
+            first,
+            last,
+        } = *extremum;
+        let (index, first, last) = (index as usize, first as usize, last as usize);
+        let contour = &points.contours[index];
+        'extremum: {
             let extreme = y - low <= DEPTH || high - y <= DEPTH;
             if depth < shallow && !extreme && !zoned(y) {
-                return;
+                break 'extremum;
             }
             let dir = way as i8 * flip;
             // The run holding a point of the curve, a control point first.
@@ -335,26 +387,26 @@ fn segments(
                         }
                         point = next(point, contour);
                     }
-                    return;
+                    break 'extremum;
                 }
                 if by_control {
-                    return;
+                    break 'extremum;
                 }
             }
-            let mut extremum = segment(points, index, contour, first, last, dir);
-            extremum.pos = y;
-            extremum.round = true;
-            segments.push(extremum);
-        });
+            let mut own = segment(points, index, contour, first, last, dir);
+            own.pos = y;
+            own.round = true;
+            segments.push(own);
+        }
     }
     // An on-curve point in no segment at the glyph's top or bottom where the
     // contour turns back along the y axis, a pointed tip, is a round
     // segment of its own, with the points that coincide with it.
     for (index, contour) in points.contours.iter().enumerate() {
-        for point in contour.clone() {
-            let y = points.y[point];
+        let (ys, on) = (&points.y[contour.clone()], &points.on[contour.clone()]);
+        for (point, (&y, &on)) in contour.clone().zip(ys.iter().zip(on)) {
             let extreme = y - low <= DEPTH || high - y <= DEPTH;
-            if !points.on[point] || member[point] != NONE || !extreme {
+            if !on || !extreme || member[point] != NONE {
                 continue;
             }
             // The run of points coinciding with it, each examined once.
@@ -893,30 +945,35 @@ fn align(points: &mut Points, scratch: &mut Scratch, scale: f32) {
             None => map.push((edge.pos, edge.fitted / scale)),
         }
     }
-    // Strong points.
+    // Strong points, then weak points, contour by contour, each read in
+    // the contour's own slices.
+    let Points { x, y, on, .. } = points;
     for contour in &points.contours {
-        for point in contour.clone() {
-            if !touched[point] && !weak(points, original, point, contour) {
-                points.y[point] = super::hinted::map(map, original[point]);
+        let (x, on) = (&x[contour.clone()], &on[contour.clone()]);
+        let (original, fitted) = (&original[contour.clone()], &mut y[contour.clone()]);
+        let touched = &mut touched[contour.clone()];
+        for point in 0..x.len() {
+            if !touched[point] && !weak((x, original, on), point) {
+                fitted[point] = super::hinted::map(map, original[point]);
                 touched[point] = true;
             }
         }
-    }
-    // Weak points, contour by contour.
-    for contour in &points.contours {
-        let Some(first) = contour.clone().find(|&p| touched[p]) else {
+        let n = x.len();
+        let next = |point: usize| if point + 1 < n { point + 1 } else { 0 };
+        let Some(first) = touched.iter().position(|&touched| touched) else {
             continue;
         };
         let mut from = first;
         loop {
-            let mut to = next(from, contour);
+            let mut to = next(from);
             while !touched[to] {
-                to = next(to, contour);
+                to = next(to);
             }
-            let mut point = next(from, contour);
+            let between = interpolation(original, fitted, from, to);
+            let mut point = next(from);
             while point != to {
-                points.y[point] = interpolate(original, &points.y, from, to, point);
-                point = next(point, contour);
+                fitted[point] = between(original[point]);
+                point = next(point);
             }
             if to == first {
                 break;
@@ -926,37 +983,46 @@ fn align(points: &mut Points, scratch: &mut Scratch, scale: f32) {
     }
 }
 
-/// Whether `point` is weak: a control point, or an on-curve point where
-/// the contour runs on smoothly, by the y coordinates `y`. O(1).
-fn weak(points: &Points, y: &[f32], point: usize, contour: &std::ops::Range<usize>) -> bool {
-    if !points.on[point] {
+/// Whether `point` of a contour of `x`, `y`, and `on` is weak: a control
+/// point, or an on-curve point where the contour runs on smoothly. O(1).
+fn weak((x, y, on): (&[f32], &[f32], &[bool]), point: usize) -> bool {
+    if !on[point] {
         return true;
     }
-    let (a, b) = (previous(point, contour), next(point, contour));
-    let (ix, iy) = (points.x[point] - points.x[a], y[point] - y[a]);
-    let (ox, oy) = (points.x[b] - points.x[point], y[b] - y[point]);
+    let n = x.len();
+    let a = if point == 0 { n - 1 } else { point - 1 };
+    let b = if point + 1 < n { point + 1 } else { 0 };
+    let (ix, iy) = (x[point] - x[a], y[point] - y[a]);
+    let (ox, oy) = (x[b] - x[point], y[b] - y[point]);
     let dot = ix * ox + iy * oy;
     let cross = ix * oy - iy * ox;
     dot > 0.0 && cross.abs() * FLAT_SLOPE <= dot
 }
 
-/// The fitted y of `point` between the moved points `a` and `b`: in the
-/// same proportion when its original y lies between theirs, else moved as
-/// the nearer one; `original` holds the y coordinates before fitting and
-/// `fitted` after. O(1).
-fn interpolate(original: &[f32], fitted: &[f32], a: usize, b: usize, point: usize) -> f32 {
-    let y = original[point];
+/// The fitted y of a point between the moved points `a` and `b`, by its
+/// original y: in the same proportion when it lies between theirs, else
+/// moved as the nearer one; `original` holds the y coordinates before
+/// fitting and `fitted` after. O(1).
+fn interpolation(
+    original: &[f32],
+    fitted: &[f32],
+    a: usize,
+    b: usize,
+) -> impl Fn(f32) -> f32 + use<> {
     let (low, high) = if original[a] <= original[b] {
         (a, b)
     } else {
         (b, a)
     };
     let (y0, y1) = (original[low], original[high]);
-    if y <= y0 || y1 == y0 {
-        y + fitted[low] - y0
-    } else if y >= y1 {
-        y + fitted[high] - y1
-    } else {
-        fitted[low] + (y - y0) * (fitted[high] - fitted[low]) / (y1 - y0)
+    let (f0, f1) = (fitted[low], fitted[high]);
+    move |y| {
+        if y <= y0 || y1 == y0 {
+            y + f0 - y0
+        } else if y >= y1 {
+            y + f1 - y1
+        } else {
+            f0 + (y - y0) * (f1 - f0) / (y1 - y0)
+        }
     }
 }

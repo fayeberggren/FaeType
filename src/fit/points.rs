@@ -23,51 +23,72 @@ impl Points {
     /// at a drawing command outside a contour, and ends at `Close` or the
     /// next start. O(n) for n commands.
     pub fn load(&mut self, commands: &[Command]) {
+        // The points counted first, so each is written into its place.
+        let count = commands
+            .iter()
+            .map(|command| match command {
+                Command::Move(_) | Command::Line(_) => 1,
+                Command::Quad(..) => 2,
+                Command::Cubic(..) => 3,
+                Command::Close => 0,
+            })
+            .sum();
         self.x.clear();
+        self.x.resize(count, 0.0);
         self.y.clear();
+        self.y.resize(count, 0.0);
         self.on.clear();
+        self.on.resize(count, false);
         self.command.clear();
+        self.command.resize(count, 0);
         self.contours.clear();
         let mut start = None;
-        for (index, command) in commands.iter().enumerate() {
-            let index = index as u32;
-            let push = |points: &mut Points, [x, y]: [f32; 2], on: bool| {
-                points.x.push(x);
-                points.y.push(y);
-                points.on.push(on);
-                points.command.push(index);
+        let mut at = 0;
+        let put =
+            |points: &mut Points, at: &mut usize, [x, y]: [f32; 2], on: bool, index: usize| {
+                if let (Some(px), Some(py), Some(pon), Some(pc)) = (
+                    points.x.get_mut(*at),
+                    points.y.get_mut(*at),
+                    points.on.get_mut(*at),
+                    points.command.get_mut(*at),
+                ) {
+                    (*px, *py, *pon, *pc) = (x, y, on, index as u32);
+                }
+                *at += 1;
             };
+        for (index, command) in commands.iter().enumerate() {
             match *command {
                 Command::Move(p) => {
-                    self.finish(&mut start);
-                    start = Some(self.x.len());
-                    push(self, p, true);
+                    self.finish(&mut start, at);
+                    start = Some(at);
+                    put(self, &mut at, p, true, index);
                 }
                 Command::Line(p) => {
-                    start.get_or_insert(self.x.len());
-                    push(self, p, true);
+                    start.get_or_insert(at);
+                    put(self, &mut at, p, true, index);
                 }
                 Command::Quad(c, p) => {
-                    start.get_or_insert(self.x.len());
-                    push(self, c, false);
-                    push(self, p, true);
+                    start.get_or_insert(at);
+                    put(self, &mut at, c, false, index);
+                    put(self, &mut at, p, true, index);
                 }
                 Command::Cubic(c0, c1, p) => {
-                    start.get_or_insert(self.x.len());
-                    push(self, c0, false);
-                    push(self, c1, false);
-                    push(self, p, true);
+                    start.get_or_insert(at);
+                    put(self, &mut at, c0, false, index);
+                    put(self, &mut at, c1, false, index);
+                    put(self, &mut at, p, true, index);
                 }
-                Command::Close => self.finish(&mut start),
+                Command::Close => self.finish(&mut start, at),
             }
         }
-        self.finish(&mut start);
+        self.finish(&mut start, at);
     }
 
-    fn finish(&mut self, start: &mut Option<usize>) {
+    /// Ends the contour from `start`, if any, at point `end`.
+    fn finish(&mut self, start: &mut Option<usize>, end: usize) {
         if let Some(start) = start.take() {
-            if self.x.len() > start {
-                self.contours.push(start..self.x.len());
+            if end > start {
+                self.contours.push(start..end);
             }
         }
     }
@@ -108,19 +129,30 @@ impl Points {
     /// The lowest and highest y of the outline the points draw: of its
     /// on-curve points and its curves' extrema. O(n).
     pub fn y_bounds(&self) -> Option<(f32, f32)> {
+        self.y_bounds_and_extrema(|_, _, _, _, _, _| {})
+    }
+
+    /// [`Points::y_bounds`], calling `each` with each extremum's contour
+    /// index and what [`curve_extrema`] gives for it. O(n).
+    pub fn y_bounds_and_extrema(
+        &self,
+        mut each: impl FnMut(usize, f32, f32, f32, usize, usize),
+    ) -> Option<(f32, f32)> {
         let mut bounds: Option<(f32, f32)> = None;
         let mut grow = |y: f32| {
             let (low, high) = bounds.get_or_insert((y, y));
             *low = low.min(y);
             *high = high.max(y);
         };
-        for contour in &self.contours {
-            for point in contour.clone() {
-                if self.on[point] {
-                    grow(self.y[point]);
-                }
+        for (index, contour) in self.contours.iter().enumerate() {
+            let (ys, on) = (&self.y[contour.clone()], &self.on[contour.clone()]);
+            for (&y, _) in ys.iter().zip(on).filter(|&(_, &on)| on) {
+                grow(y);
             }
-            curve_extrema(self, contour, |y, _, _, _, _| grow(y));
+            curve_extrema(self, contour, |y, way, depth, first, last| {
+                grow(y);
+                each(index, y, way, depth, first, last);
+            });
         }
         bounds
     }
@@ -140,23 +172,28 @@ pub fn curve_extrema(
     contour: &Range<usize>,
     mut each: impl FnMut(f32, f32, f32, usize, usize),
 ) {
-    let Some(start) = contour.clone().find(|&p| points.on[p]) else {
+    // The contour's own points, by their place in it.
+    let (xs, ys) = (&points.x[contour.clone()], &points.y[contour.clone()]);
+    let on = &points.on[contour.clone()];
+    let n = on.len();
+    let next = |point: usize| if point + 1 < n { point + 1 } else { 0 };
+    let Some(start) = on.iter().position(|&on| on) else {
         return;
     };
     let mut from = start;
     loop {
         let mut controls = [0; 2];
         let mut count = 0;
-        let mut to = next(from, contour);
-        while !points.on[to] && to != from {
+        let mut to = next(from);
+        while !on[to] && to != from {
             if count < 2 {
                 controls[count] = to;
             }
             count += 1;
-            to = next(to, contour);
+            to = next(to);
         }
-        let x = |p: usize| points.x[p];
-        let y = |p: usize| points.y[p];
+        let x = |p: usize| xs[p];
+        let y = |p: usize| ys[p];
         // The curve's y and x velocity at t of a quadratic (n = 1) or
         // cubic (n = 2) with control points `c`.
         let at = |t: f32, n: usize| -> (f32, f32) {
@@ -213,7 +250,8 @@ pub fn curve_extrema(
                 let (a, b) = (value - y(from), value - y(to));
                 let beyond = a.abs().min(b.abs()) > DEPTH && (a > 0.0) == (b > 0.0);
                 if value.is_finite() && velocity != 0.0 && beyond {
-                    each(value, velocity.signum(), a.abs().max(b.abs()), from, to);
+                    let (first, last) = (contour.start + from, contour.start + to);
+                    each(value, velocity.signum(), a.abs().max(b.abs()), first, last);
                 }
             }
         }
