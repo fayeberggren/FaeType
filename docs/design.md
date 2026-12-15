@@ -1104,10 +1104,9 @@ excess, which each run reports and still gates on its file value. 2 % is over
 four times the most a row of a thousand instructions or more has moved
 between runs and across builds of commits that changed little or none of its
 code (0,44 %); 10 instructions are over the most a row under a thousand has
-moved so, 7 for the shaping cache hit, whose cost follows the addresses
-address-space randomisation gives the process. A result more than 5 % below
-its file value is reported, for the file to be lowered. What the rows count
-beyond their names:
+moved so, 4 for the atlas hit. A result more than 5 % below its file value
+is reported, for the file to be lowered. What the rows count beyond their
+names:
 
 - **Shaping:** a whole sentence as one run, per glyph shaped; the cache hit
   less one instruction per 8 bytes of the run and its context.
@@ -1132,7 +1131,7 @@ beyond their names:
 |---|---|---|---|---|
 | Shape, Latin with kerning and ligatures | 1,500 per glyph | — | within (0.8 ×) | within (0.8 ×) |
 | Shape, Devanagari or Arabic | 6,000 per glyph | — | Devanagari within (0.9 ×); Arabic within (0.3 ×) | Devanagari within (0.9 ×); Arabic within (0.3 ×) |
-| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0.96 ×) | within (0.96 ×) |
+| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0.95 ×) | within (0.95 ×) |
 | Outline load, `glyf`, 40 points | 2,500 | — | 1.7 × over | 1.7 × over |
 | Outline load, CFF2 with variations | 8,000 | — | 5.8 × over | 5.9 × over |
 | Light grid fitting, 16 ppem | 20,000 per glyph | — | 1.2 × over | 1.3 × over |

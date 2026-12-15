@@ -220,11 +220,15 @@ pub fn shape_cache_hit(data: &Path, counter: &Counter) -> Result<Measured, Strin
     )))
 }
 
-/// The caches the shaping cache row hits in: enough that the share of
-/// them in which the longest run's entry lies past its home, about one in
-/// eight, stays below the P99's rank among that run's samples, one in six,
-/// where 128 caches crossed it in about one run in twelve.
-const CACHES: usize = 512;
+/// The caches the shaping cache row hits in, each with its own hash seed.
+/// A hit costs 10 instructions more for each bucket its entry lies past
+/// its home, as the longest run's does in about 43 % of the caches at the
+/// table's greatest load, a half. The P99 falls on that run one bucket
+/// past its home, with 0,84 % of the samples above it in expectation, so
+/// near the P99's 1 % that 512 caches would put more above it in about
+/// one run in twenty, moving the P99 by up to 7; with 8192 that 1 % lies
+/// over six standard deviations away.
+const CACHES: usize = 8192;
 
 /// The widths in pixels a resized paragraph is broken at, widest first.
 const WIDTHS: [f32; 8] = [720.0, 560.0, 440.0, 360.0, 300.0, 240.0, 180.0, 120.0];
