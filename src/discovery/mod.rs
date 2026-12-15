@@ -271,8 +271,10 @@ impl FontCollection {
             .chain(&config.directories)
             .map(|dir| config::absolute(dir))
             .collect();
-        let mut seen = std::collections::HashSet::new();
-        roots.retain(|root| seen.insert(root.clone()));
+        // `absolute` gives a path one form, so equal paths' bytes are
+        // equal, which hash faster than components.
+        let mut seen = std::collections::HashSet::with_capacity(roots.len());
+        roots.retain(|root| seen.insert(root.as_os_str().to_owned()));
         let accept = |path: &Path| config.select.accepts_path(path);
         let (old_files, old_directories) = (old.files.len(), old.directories.len());
         let (index, walk) = scan::walk(&roots, old, &accept);
