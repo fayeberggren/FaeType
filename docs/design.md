@@ -286,8 +286,16 @@ face instance and size.
    the plain shaper a `morx` face gets for complex scripts; space and width
    fallbacks for missing space glyphs.
 
-Lookups carry coverage digests (a 3 × 64-bit set of glyph-ID hash bits) that
-skip lookups that cannot match a glyph in O(1). Untrusted fonts are bounded
+Lookups carry the exact set of glyphs their subtables start at, a bit per
+glyph where these span at most 8.192 glyph IDs in at most 8.192 ranges,
+within 64 KiB per table, and coverage digests (a 3 × 64-bit set of glyph-ID
+hash bits) for the lookup and each subtable, which skip lookups and
+subtables that cannot match a glyph in O(1). A face keeps what shaping finds
+in its tables between calls, in caches of one atomic word per entry that
+threads share without locks: each character's glyph (512 entries) and, in
+4.096 entries, each glyph's coverage index, class, and `GDEF` properties,
+and per pair of glyphs which subtable of a pair adjustment lookup applies,
+or the advance it adds when that is all it does. Untrusted fonts are bounded
 as HarfBuzz bounds them (`hb-limits.hh`), so heavy contextual fonts that
 HarfBuzz shapes in full, such as Nastaliq, shape in full here too:
 
