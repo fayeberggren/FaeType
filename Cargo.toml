@@ -66,6 +66,10 @@ name = "math"
 harness = false
 
 [[test]]
+name = "baselines"
+harness = false
+
+[[test]]
 name = "svg"
 harness = false
 

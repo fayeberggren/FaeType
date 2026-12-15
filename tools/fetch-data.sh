@@ -4,10 +4,11 @@
 # every level into target/data/gzip/, libjpeg-turbo's decoding of every
 # fetched JPEG into target/data/djpeg/, the system HarfBuzz library's
 # outlines of the HarfBuzz test fonts and tests/fonts/ into
-# target/data/outlines/, fontTools' reading of the HarfBuzz bitmap fonts'
-# strikes into target/data/bitmaps/, HarfBuzz's instances of the variable
-# COLRv1 test font into target/data/colr-instances/, and fontTools' reading
-# of the MATH fonts' tables into target/data/math/.
+# target/data/outlines/, its reading of the HarfBuzz test fonts' BASE
+# tables into target/data/baselines/, fontTools' reading of the HarfBuzz
+# bitmap fonts' strikes into target/data/bitmaps/, HarfBuzz's instances of
+# the variable COLRv1 test font into target/data/colr-instances/, and
+# fontTools' reading of the MATH fonts' tables into target/data/math/.
 # Rerunning fetches only what is missing or pinned differently, and
 # rewrites the derived data only then, or, for the data HarfBuzz writes,
 # when the system library's version, the tool that writes it, or, for the
@@ -139,7 +140,7 @@ done
 for input in libjpeg-turbo jpeg-decoder; do
     if [ -f "$data/.changed-$input" ]; then rm -f "$data/djpeg/.done"; fi
 done
-if [ -f "$data/.changed-harfbuzz" ]; then rm -f "$data/outlines/.done"; fi
+if [ -f "$data/.changed-harfbuzz" ]; then rm -f "$data/outlines/.done" "$data/baselines/.done"; fi
 for input in harfbuzz fonttools; do
     if [ -f "$data/.changed-$input" ]; then rm -f "$data/bitmaps/.done"; fi
 done
@@ -262,6 +263,21 @@ if [ -d "$data/harfbuzz" ] \
     luajit "$tool" "$data/outlines.part" \
         "harfbuzz=$data/harfbuzz/test/api/fonts" "bundled=$root/tests/fonts"
     harfbuzz_done outlines
+fi
+
+# HarfBuzz's reading of the BASE table of every HarfBuzz API test font,
+# in-house shaping font, and text-rendering-tests font that has one, at the
+# default location, the named instances, and the axis extremes, which
+# tests/baselines.rs compares FæType's reading with.
+tool="$root/tools/base-reference.lua"
+if [ -d "$data/harfbuzz" ] && harfbuzz_stale baselines "$tool"; then
+    echo "writing reference baselines with HarfBuzz $harfbuzz"
+    rm -rf "$data/baselines.part"
+    fonts="$data/harfbuzz/test"
+    luajit "$tool" "$data/baselines.part" "api=$fonts/api/fonts" \
+        "in-house=$fonts/shape/data/in-house/fonts" \
+        "text-rendering-tests=$fonts/shape/data/text-rendering-tests/fonts"
+    harfbuzz_done baselines
 fi
 
 # fontTools' records of every CBDT and sbix strike of the HarfBuzz API test

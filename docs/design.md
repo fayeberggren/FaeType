@@ -1186,6 +1186,13 @@ lowered. What the rows count beyond their names:
   glyph's offset, length) for parentheses, brackets, braces, radicals, and
   arrows at 20 target sizes against assemblies built part by part from the
   font data.
+- **Baselines:** every `BASE` table of HarfBuzz's test fonts (among them
+  subsets of Noto Sans CJK, variable in CFF2 and TrueType outlines, Noto
+  Serif HK, and Source Sans Pro), at the default location, each named
+  instance, and each axis's extremes, against HarfBuzz's
+  `hb_ot_layout_get_baseline` and `hb_ot_layout_get_font_extents`: the tag
+  and script lists, every baseline's coordinate or absence, and the
+  extents per language.
 - **Variations:** instances at axis extremes and named instances against
   static masters where a family ships both.
 - **Layout:** UAX #14 and #29 and bidi conformance files; mixed-script
