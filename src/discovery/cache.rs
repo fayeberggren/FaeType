@@ -31,9 +31,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::record::{
-    Axes, ColorFormats, Coverage, FaceRecord, INSTANCE_ENTRY, Interval, MAX_FACES, MAX_INSTANCES,
-    MAX_NAME_BYTES, MAX_NAMES, MAX_SCRIPTS, NAME_ENTRY, Parts, Records, Span, Str, TAG_ENTRY,
-    name_entry,
+    Axes, ColorFormats, Coverage, FIXED_MAX, FaceRecord, INSTANCE_ENTRY, ITALIC_RANGE, Interval,
+    MAX_FACES, MAX_INSTANCES, MAX_NAME_BYTES, MAX_NAMES, MAX_SCRIPTS, NAME_ENTRY, OBLIQUE_RANGE,
+    Parts, Records, Span, Str, TAG_ENTRY, WEIGHT_RANGE, WIDTH_RANGE, name_entry,
 };
 use super::scan::{Directory, Entries, FileEntry, Index, Kind, MAX_INDEX_FACES, Totals};
 
@@ -339,7 +339,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         let entries = reader.count(1 + 1 + 2, entries_left)?;
         entries_left -= entries;
         let names = reader.bytes()?;
-        if names.contains(&b'/') {
+        if names.contains(&b'/') || names.contains(&0) {
             return Err(Corrupt("entry name"));
         }
         let mut ends = Vec::with_capacity(entries);
@@ -444,11 +444,13 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
 }
 
 /// The face record of `file` in the [`FACE`] bytes `bytes`, its parts in
-/// `records`: each name a string of at most [`MAX_NAME_BYTES`], at most
-/// [`MAX_NAMES`] family names, [`MAX_INSTANCES`] named instances with
-/// finite values, and [`MAX_SCRIPTS`] script tags in ascending order,
-/// intervals of finite values in order, and a valid [`Coverage`] block.
-/// O(its parts' bytes).
+/// `records`, as the scan makes one: each name a string of at most
+/// [`MAX_NAME_BYTES`], at most [`MAX_NAMES`] family names, none repeated,
+/// [`MAX_INSTANCES`] named instances with values within ±[`FIXED_MAX`],
+/// and [`MAX_SCRIPTS`] script tags in ascending order; intervals in order
+/// within their values' ranges, a range only along an axis the face has,
+/// and an italic or oblique interval or both; and a valid [`Coverage`]
+/// block. O(its parts' bytes + n² × m) for n family names of m bytes.
 fn read_record(
     bytes: &[u8; FACE],
     records: &Records,
@@ -487,22 +489,13 @@ fn read_record(
     {
         return Err(Corrupt("family name"));
     }
+    let family = |i: usize| name_entry(&entries[NAME_ENTRY * i..]);
+    let same = |a: Str, b: Str| a.len == b.len && records.str(a) == records.str(b);
+    let count = entries.len() / NAME_ENTRY;
+    if (1..count).any(|i| (0..i).any(|j| same(family(i), family(j)))) {
+        return Err(Corrupt("family name repeated"));
+    }
     let flags = bytes[78];
-    let interval = |at: usize, present: bool| -> Result<Option<Interval>, Corrupt> {
-        let (min, max) = (f32_at(at), f32_at(at + 4));
-        match present {
-            true if min.is_finite() && max.is_finite() && min <= max => {
-                Ok(Some(Interval { min, max }))
-            }
-            false if u32_at(at) == 0 && u32_at(at + 4) == 0 => Ok(None),
-            _ => Err(Corrupt("interval")),
-        }
-    };
-    let (Some(weight), Some(width)) = (interval(46, true)?, interval(54, true)?) else {
-        return Err(Corrupt("weight or width"));
-    };
-    let italic = interval(62, flags & 1 != 0)?;
-    let oblique = interval(70, flags & 2 != 0)?;
     if flags > 31 {
         return Err(Corrupt("flags"));
     }
@@ -510,17 +503,36 @@ fn read_record(
     if axes.0 & !(Axes::WGHT | Axes::WDTH | Axes::SLNT | Axes::ITAL) != 0 {
         return Err(Corrupt("axes"));
     }
+    let interval = |at: usize, present: bool, range: Interval, axis: u8| {
+        let (min, max) = (f32_at(at), f32_at(at + 4));
+        let fits = range.min <= min && min <= max && max <= range.max;
+        match present {
+            true if fits && (min == max || axes.has(axis)) => Ok(Some(Interval { min, max })),
+            false if u32_at(at) == 0 && u32_at(at + 4) == 0 => Ok(None),
+            _ => Err(Corrupt("interval")),
+        }
+    };
+    let weight = interval(46, true, WEIGHT_RANGE, Axes::WGHT)?;
+    let width = interval(54, true, WIDTH_RANGE, Axes::WDTH)?;
+    let (Some(weight), Some(width)) = (weight, width) else {
+        return Err(Corrupt("weight or width"));
+    };
+    let italic = interval(62, flags & 1 != 0, ITALIC_RANGE, Axes::ITAL)?;
+    let oblique = interval(70, flags & 2 != 0, OBLIQUE_RANGE, Axes::SLNT)?;
+    if italic.is_none() && oblique.is_none() {
+        return Err(Corrupt("slope"));
+    }
     let color = ColorFormats(bytes[80]);
     if color.0 & !ColorFormats::ALL != 0 {
         return Err(Corrupt("colour formats"));
     }
     let (instances, entries) = list(81, INSTANCE_ENTRY, MAX_INSTANCES)?;
     for entry in entries.chunks_exact(INSTANCE_ENTRY) {
-        // A finite `f32` has an exponent other than all ones.
-        let infinite = entry[6..]
-            .chunks_exact(4)
-            .any(|value| value[3] & 0x7f == 0x7f && value[2] & 0x80 != 0);
-        if infinite || !name(name_entry(entry)) {
+        let within = entry[6..].chunks_exact(4).all(|value| {
+            let value = f32::from_le_bytes(value.try_into().expect("4 bytes"));
+            value.abs() <= FIXED_MAX
+        });
+        if !within || !name(name_entry(entry)) {
             return Err(Corrupt("instance"));
         }
     }

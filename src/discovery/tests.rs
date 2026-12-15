@@ -1161,6 +1161,126 @@ fn rejects_cache_files_past_the_scan_s_limits() {
 }
 
 #[test]
+fn rejects_cache_files_holding_what_a_scan_never_writes() {
+    let root = TempDir::new("never");
+    let variable = Spec {
+        axes: vec![(b"wght", 100.0, 400.0, 900.0)],
+        instances: vec![(2, vec![700.0])],
+        ..spec("Vary", "a")
+    };
+    let collection = collection_of(
+        &root,
+        "",
+        &[
+            ("a.ttf", font(&spec("Alpha", "a"))),
+            ("sub/b.ttf", font(&variable)),
+            ("sub/c.ttf", font(&spec("Gamma", "c"))),
+        ],
+    );
+    let index = collection.index.clone();
+    assert_eq!((index.directories.len(), index.files.len()), (2, 3));
+    assert!(cache::decode(&cache::encode(&index)).is_ok());
+    // Each change keeps a valid checksum, as a hostile writer would.
+    let decoded = |change: &dyn Fn(&mut scan::Index)| {
+        let mut bad = index.clone();
+        change(&mut bad);
+        cache::decode(&cache::encode(&bad)).err()
+    };
+    let rejected = |change: &dyn Fn(&mut scan::Index)| decoded(change).is_some();
+    // A NUL byte in an entry name.
+    let entry = |i: &mut scan::Index, name: &str| {
+        i.directories[0]
+            .entries
+            .push(name.as_ref(), scan::Kind::Other)
+    };
+    assert!(!rejected(&|i| entry(i, "zz")));
+    assert!(rejected(&|i| entry(i, "zz\0")));
+    // Intervals outside their values' ranges, a range without its axis, and
+    // a face with neither an italic nor an oblique interval.
+    let point = record::Interval::point;
+    assert!(rejected(&|i| i.faces[0].weight = point(0.5)));
+    assert!(rejected(&|i| i.faces[0].weight = point(1001.0)));
+    assert!(rejected(&|i| i.faces[0].width = point(-1.0)));
+    assert!(rejected(&|i| i.faces[0].italic = Some(point(2.0))));
+    assert!(rejected(&|i| i.faces[0].oblique = Some(point(91.0))));
+    assert!(!rejected(&|i| i.faces[0].weight = point(1000.0)));
+    let range = record::Interval {
+        min: 300.0,
+        max: 500.0,
+    };
+    assert!(rejected(&|i| i.faces[0].weight = range));
+    assert!(!rejected(&|i| i.faces[1].weight = range));
+    // The ranges' ends, and no NaN.
+    assert!(!rejected(&|i| i.faces[0].width = point(32768.0)));
+    assert!(rejected(&|i| i.faces[0].width = point(32768.5)));
+    assert!(rejected(&|i| i.faces[0].width = point(f32::NAN)));
+    assert!(!rejected(&|i| i.faces[0].oblique = Some(point(-90.0))));
+    assert!(rejected(&|i| i.faces[0].oblique = Some(point(-91.0))));
+    assert!(!rejected(&|i| i.faces[0].italic = Some(point(1.0))));
+    // A width, italic, or oblique range without its axis.
+    let range = |min, max| record::Interval { min, max };
+    assert!(rejected(&|i| i.faces[0].width = range(75.0, 100.0)));
+    assert!(rejected(&|i| i.faces[0].italic = Some(range(0.0, 1.0))));
+    assert!(rejected(&|i| i.faces[0].oblique = Some(range(0.0, 10.0))));
+    assert!(rejected(&|i| {
+        i.faces[0].italic = None;
+        i.faces[0].oblique = None;
+    }));
+    // A named instance's value past what `fvar` holds.
+    let varied = &index.faces[1];
+    assert_eq!(varied.named_instances().len(), 1);
+    let instance = |weight: f32| {
+        let mut records = (*varied.records).clone();
+        let mut parts = varied.parts;
+        let mut entry = records.bytes(parts.instances).to_vec();
+        entry[6..10].copy_from_slice(&weight.to_le_bytes());
+        parts.instances = records.push_bytes(&entry);
+        record::FaceRecord {
+            records: Arc::new(records),
+            parts,
+            ..varied.clone()
+        }
+    };
+    assert!(!rejected(&|i| i.faces[1] = instance(-32768.0)));
+    assert!(rejected(&|i| i.faces[1] = instance(32769.0)));
+    // A family name listed twice.
+    let alpha = &index.faces[0];
+    let twice = {
+        let mut records = (*alpha.records).clone();
+        let mut parts = alpha.parts;
+        let mut list = Vec::new();
+        for _ in 0..2 {
+            let name = records.push_str("Alpha");
+            list.extend(name.start.to_le_bytes());
+            list.extend(name.len.to_le_bytes());
+        }
+        parts.family_names = records.push_bytes(&list);
+        record::FaceRecord {
+            records: Arc::new(records),
+            parts,
+            ..alpha.clone()
+        }
+    };
+    assert_eq!(twice.family_names().len(), 2);
+    assert_eq!(
+        decoded(&|i| i.faces[0] = twice.clone()),
+        Some(Corrupt("family name repeated"))
+    );
+    // Such a file is discarded and rebuilt.
+    let path = root.path().join("cache").join(cache::file_name());
+    let mut repeated = index.clone();
+    repeated.faces[0] = twice;
+    fs::write(&path, cache::encode(&repeated)).unwrap();
+    let rebuilt = FontCollection::scan(options(root.path()));
+    assert_eq!(
+        rebuilt.report().cache,
+        CacheState::Discarded(Corrupt("family name repeated"))
+    );
+    assert!(rebuilt.report().cache_written);
+    assert_eq!(rebuilt.faces(), collection.faces());
+}
+
+#[test]
 fn selectfont_filters_paths_and_faces() {
     let root = TempDir::new("select");
     let dir = root.path().join("fonts");

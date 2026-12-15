@@ -78,7 +78,32 @@ impl Interval {
     pub fn contains(&self, value: f32) -> bool {
         self.min <= value && value <= self.max
     }
+
+    /// `value` clamped into the interval. O(1).
+    pub fn clamp(&self, value: f32) -> f32 {
+        value.clamp(self.min, self.max)
+    }
 }
+
+/// The largest magnitude of an `fvar` value, a 16.16 fixed-point number,
+/// as an `f32`: the bound of a named instance's values.
+pub const FIXED_MAX: f32 = 32768.0;
+
+/// The values a face's intervals keep to: CSS weights, widths as
+/// percentages, italic values, and oblique angles in degrees.
+pub const WEIGHT_RANGE: Interval = Interval {
+    min: 1.0,
+    max: 1000.0,
+};
+pub const WIDTH_RANGE: Interval = Interval {
+    min: 0.0,
+    max: FIXED_MAX,
+};
+pub const ITALIC_RANGE: Interval = Interval { min: 0.0, max: 1.0 };
+pub const OBLIQUE_RANGE: Interval = Interval {
+    min: -90.0,
+    max: 90.0,
+};
 
 /// The colour glyph formats a face carries, as bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1170,7 +1195,7 @@ impl Style {
     fn new(os2: Option<&Os2>, mac_style: u16, italic_angle: f32, fvar: &Fvar) -> Style {
         let weight = os2
             .map(|os2| os2.weight)
-            .filter(|weight| (1..=1000).contains(weight))
+            .filter(|&weight| WEIGHT_RANGE.contains(f32::from(weight)))
             .map_or(if mac_style & 1 != 0 { 700.0 } else { 400.0 }, f32::from);
         let width = os2.and_then(|os2| width_class(os2.width)).unwrap_or(100.0);
         let (italic, oblique, bold) = match os2 {
@@ -1182,7 +1207,7 @@ impl Style {
             None => (mac_style & 2 != 0, false, mac_style & 1 != 0),
         };
         let angle = if italic_angle != 0.0 {
-            (-italic_angle).clamp(-90.0, 90.0)
+            OBLIQUE_RANGE.clamp(-italic_angle)
         } else {
             14.0
         };
@@ -1207,29 +1232,29 @@ impl Style {
             match &axis.tag.0 {
                 b"wght" => {
                     style.weight = Interval {
-                        min: min.clamp(1.0, 1000.0),
-                        max: max.clamp(1.0, 1000.0),
+                        min: WEIGHT_RANGE.clamp(min),
+                        max: WEIGHT_RANGE.clamp(max),
                     };
                     style.axes.0 |= Axes::WGHT;
                 }
                 b"wdth" => {
                     style.width = Interval {
-                        min: min.max(0.0),
-                        max: max.max(0.0),
+                        min: WIDTH_RANGE.clamp(min),
+                        max: WIDTH_RANGE.clamp(max),
                     };
                     style.axes.0 |= Axes::WDTH;
                 }
                 b"slnt" => {
                     style.oblique = Some(Interval {
-                        min: (-max).clamp(-90.0, 90.0),
-                        max: (-min).clamp(-90.0, 90.0),
+                        min: OBLIQUE_RANGE.clamp(-max),
+                        max: OBLIQUE_RANGE.clamp(-min),
                     });
                     style.axes.0 |= Axes::SLNT;
                 }
                 b"ital" => {
                     style.italic = Some(Interval {
-                        min: min.clamp(0.0, 1.0),
-                        max: max.clamp(0.0, 1.0),
+                        min: ITALIC_RANGE.clamp(min),
+                        max: ITALIC_RANGE.clamp(max),
                     });
                     style.axes.0 |= Axes::ITAL;
                 }
