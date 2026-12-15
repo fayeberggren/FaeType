@@ -6,9 +6,11 @@
 //! shapers of Uniscribe and HarfBuzz do. When listed sequences share a
 //! start, the shortest is the one that applies.
 
+use std::sync::OnceLock;
+
 use crate::unicode::props::{self, Script};
 
-use super::buffer::Buffer;
+use super::buffer::{Buffer, GlyphInfo};
 use super::unicode;
 
 /// The sequences of Microsoft's `IndicShapingInvalidCluster.txt`
@@ -120,36 +122,60 @@ const SEQUENCES: [&[u32]; 103] = [
     &[0x11601, 0x1163A],
 ];
 
-/// The script of a sequence: its first character's.
-fn script_of(sequence: &[u32]) -> Option<Script> {
-    char::from_u32(sequence[0]).map(|c| props::get(c).script)
+/// The sequences in the order of their first characters, the shortest
+/// first of those that share it, sorted on first use. O(s log s) once
+/// for s sequences.
+fn by_first() -> &'static [&'static [u32]] {
+    static SORTED: OnceLock<Vec<&'static [u32]>> = OnceLock::new();
+    SORTED.get_or_init(|| {
+        let mut sorted = SEQUENCES.to_vec();
+        sorted.sort_by_key(|sequence| (sequence[0], sequence.len()));
+        sorted
+    })
+}
+
+/// The shortest sequence of `script` that `infos` start with: a sequence
+/// is of its first character's script. O(log s + the sequences that
+/// start with the first character).
+fn sequence_at(infos: &[GlyphInfo], script: Script) -> Option<&'static [u32]> {
+    let first = infos.first()?.codepoint;
+    let sorted = by_first();
+    let start = sorted.partition_point(|sequence| sequence[0] < first);
+    let mut group = sorted[start..]
+        .iter()
+        .take_while(|sequence| sequence[0] == first)
+        .peekable();
+    group.peek()?;
+    if char::from_u32(first).map(|c| props::get(c).script) != Some(script) {
+        return None;
+    }
+    group
+        .find(|sequence| {
+            infos.len() >= sequence.len()
+                && infos
+                    .iter()
+                    .zip(sequence.iter())
+                    .all(|(info, &c)| info.codepoint == c)
+        })
+        .copied()
 }
 
 /// Puts a dotted circle before the last character of each listed
 /// sequence of `script` in the run, scanning on after the sequence; the
 /// circle takes the cluster and mask of the character after it. O(n ×
-/// sequences of the script).
+/// (log s + the sequences that start with a character)).
 pub fn insert_dotted_circles(buffer: &mut Buffer, script: Script) {
-    let mut sequences: Vec<&[u32]> = SEQUENCES
-        .iter()
-        .copied()
-        .filter(|&sequence| script_of(sequence) == Some(script))
-        .collect();
-    if sequences.is_empty() || buffer.len() < 2 {
+    let count = buffer.len();
+    let Some(first) =
+        (0..count.saturating_sub(1)).find(|&at| sequence_at(&buffer.info[at..], script).is_some())
+    else {
+        // No sequence is in the run: the pass would copy it unchanged.
         return;
-    }
-    sequences.sort_by_key(|sequence| sequence.len());
+    };
     buffer.clear_output();
+    buffer.next_glyphs(first);
     while buffer.idx + 1 < buffer.len() && buffer.successful {
-        let at = buffer.idx;
-        let found = sequences.iter().find(|sequence| {
-            buffer.info[at..]
-                .iter()
-                .map(|info| info.codepoint)
-                .take(sequence.len())
-                .eq(sequence.iter().copied())
-        });
-        let Some(sequence) = found else {
+        let Some(sequence) = sequence_at(&buffer.info[buffer.idx..], script) else {
             buffer.next_glyph();
             continue;
         };
@@ -214,6 +240,21 @@ mod tests {
         assert_eq!(
             chars(&buffer),
             [(0x0A85, 0), (0x25CC, 1), (0x0ABE, 1), (0x0AC5, 2)]
+        );
+        // A sequence after other letters, and another after it.
+        let mut buffer = run(&[0x0915, 0x0905, 0x093E, 0x0909, 0x0941]);
+        insert_dotted_circles(&mut buffer, Script::Devanagari);
+        assert_eq!(
+            chars(&buffer),
+            [
+                (0x0915, 0),
+                (0x0905, 1),
+                (0x25CC, 2),
+                (0x093E, 2),
+                (0x0909, 3),
+                (0x25CC, 4),
+                (0x0941, 4)
+            ]
         );
         // Another script's run is left alone.
         let mut buffer = run(&[0x0905, 0x093E]);
