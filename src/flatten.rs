@@ -292,13 +292,12 @@ impl Flattener<'_> {
             return;
         }
         let n = pieces.count;
-        let taken = if n <= self.room {
-            n
-        } else {
+        if n > self.room {
             self.over = true;
-            self.room
-        };
-        self.room -= taken;
+            self.some_samples(pieces, at);
+            return;
+        }
+        self.room -= n;
         let (points, last) = (&mut *self.points, &mut self.last);
         let mut keep = |point: [i32; 2]| {
             if point != *last {
@@ -309,12 +308,28 @@ impl Flattener<'_> {
         // i / n as i × (1 / n), counted in `f64`, as `Pieces::parameters`
         // gives them.
         let mut i = 0.0;
-        for _ in 0..taken.min(n - 1) {
+        for _ in 1..n {
             i += 1.0;
             keep(round(at(i * pieces.step)));
         }
-        if taken == n {
-            keep(round(end));
+        keep(round(end));
+    }
+
+    /// [`Flattener::samples`] of a curve whose `pieces` pass the room left:
+    /// the points within it, all of them before its end. O(r) for the r
+    /// points of room.
+    #[cold]
+    #[inline(never)]
+    fn some_samples(&mut self, pieces: Pieces, at: impl Fn(f64) -> [f64; 2]) {
+        let taken = std::mem::take(&mut self.room);
+        let mut i = 0.0;
+        for _ in 0..taken.min(pieces.count - 1) {
+            i += 1.0;
+            let point = round(at(i * pieces.step));
+            if point != self.last {
+                self.points.push(point);
+                self.last = point;
+            }
         }
     }
 }
