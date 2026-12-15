@@ -424,10 +424,13 @@ pub(crate) fn walk(
                     continue;
                 }
             }
+            // A directory of the prefix lends its entries to the walk, which
+            // gives them back after: a split keeps the prefix in `old`.
+            let lent = same.filter(|_| in_prefix).map(|prefix| prefix.directories);
             let entries = match same.as_mut() {
                 Some(prefix) if in_prefix => {
                     prefix.directories += 1;
-                    old.directories[prefix.directories - 1].entries.clone()
+                    std::mem::take(&mut old.directories[prefix.directories - 1].entries)
                 }
                 _ => {
                     if let Some(prefix) = same.take() {
@@ -529,7 +532,9 @@ pub(crate) fn walk(
             }
             // Popped in name order, each subtree before the next.
             stack.extend(subdirectories.into_iter().rev());
-            if !in_prefix {
+            if let Some(at) = lent {
+                old.directories[at].entries = entries;
+            } else {
                 index.directories.push(Directory {
                     path: dir,
                     mtime: settled(mtime),
