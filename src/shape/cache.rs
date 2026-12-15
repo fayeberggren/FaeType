@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use crate::face::FaceInstance;
 use crate::lookup::{Seed, Table};
+use crate::unicode::props::Script;
 
 use super::{CONTEXT, Feature, Run, ShapedGlyph, ShapedRun, shape};
 
@@ -153,13 +154,18 @@ fn with_context(run: &Run) -> (Range<usize>, [bool; 2]) {
 /// A run's size, script, and direction, and its language's length, in a
 /// word: the size in its lowest 16 bits, the script and the direction in
 /// the next 8 each, and the length above, as far as it fits, which a key
-/// compares with the language itself. O(1).
+/// compares with the language itself. A key that fits a run
+/// ([`Key::fit`]) compares no other size, script, or direction, so each
+/// keeps its own bits. O(1).
 fn fields(run: &Run) -> u64 {
     u64::from(run.size)
         | (run.script as u64) << 16
         | (run.direction as u64) << 24
         | (run.language.len() as u64) << 32
 }
+
+// The script's 8 bits hold every script, the last generated `Unknown`.
+const _: () = assert!((Script::Unknown as u64) < 1 << 8);
 
 /// The hash under `seed` of `run`'s key in `instance` with `features`,
 /// with the run's fields ([`fields`]), which a lookup compares: of the
@@ -382,7 +388,6 @@ mod tests {
     use super::*;
     use crate::shape::Direction;
     use crate::test_fonts as text;
-    use crate::unicode::props::Script;
 
     #[test]
     fn hits_return_the_same_run_and_context_is_part_of_the_key() {
