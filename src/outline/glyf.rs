@@ -577,38 +577,62 @@ fn sizes(word: u64, lanes: u64) -> [u32; 2] {
 
 /// Appends to `points` a point for each of `flags`, its x from the x
 /// stream at the start of `streams` and its y from the y stream after it,
-/// at `y_start`, as [`read_flags`] sized them. Sums wrap as an `i32`.
-/// O(p) for p points.
+/// at `y_start`, as [`read_flags`] sized them ([`deltas`]). Sums wrap as
+/// an `i32`. O(p) for p points.
 fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>) {
-    let (mut x, mut y, mut at_x, mut at_y) = (0i32, 0i32, 0usize, y_start);
+    let (mut x, mut y, mut at) = (0i32, 0i32, [0, y_start]);
     let base = points.len();
     points.resize(base + flags.len(), [0.0, 0.0]);
     for (point, &flag) in points[base..].iter_mut().zip(flags) {
-        let dx = coordinate(streams, &mut at_x, flag, X_SHORT, X_SAME_OR_POSITIVE);
-        let dy = coordinate(streams, &mut at_y, flag, Y_SHORT, Y_SAME_OR_POSITIVE);
+        let [dx, dy] = deltas(streams, &mut at, flag).unwrap_or([0, 0]);
         (x, y) = (x.wrapping_add(dx), y.wrapping_add(dy));
         *point = [x as f32, y as f32];
     }
 }
 
-/// One coordinate delta from `bytes` at `at`, moving past it: a byte
-/// signed by the same-or-positive bit, else a word, or 0 when that bit
-/// marks it the same. A read past the end of `bytes`, which
-/// [`read_flags`]'s sizes rule out, gives 0. O(1).
+/// The x and y deltas of the point of `flag` from `bytes`, the x delta
+/// at `at[0]` and the y delta at `at[1]`, moving past them: each a byte
+/// signed by its same-or-positive bit when its short bit is set, else 0
+/// when that bit marks it the same, else a word; the four bits are
+/// matched at once. `None` for a read past the end of `bytes`, which
+/// [`read_flags`]'s sizes rule out for the streams they size. O(1).
 #[inline(always)]
-fn coordinate(bytes: &[u8], at: &mut usize, flag: u8, short: u8, same: u8) -> i32 {
-    if flag & short != 0 {
-        let value = i32::from(bytes.get(*at).copied().unwrap_or(0));
+fn deltas(bytes: &[u8], at: &mut [usize; 2], flag: u8) -> Option<[i32; 2]> {
+    let [x, y] = at;
+    let byte = |at: &mut usize| {
+        let value = *bytes.get(*at)?;
         *at += 1;
-        if flag & same != 0 { value } else { -value }
-    } else if flag & same != 0 {
-        0
-    } else {
-        let high = bytes.get(*at).copied().unwrap_or(0);
-        let low = bytes.get(*at + 1).copied().unwrap_or(0);
+        Some(i32::from(value))
+    };
+    let word = |at: &mut usize| {
+        let &[high, low] = bytes.get(*at..*at + 2)? else {
+            return None;
+        };
         *at += 2;
-        i32::from(i16::from_be_bytes([high, low]))
-    }
+        Some(i32::from(i16::from_be_bytes([high, low])))
+    };
+    // Each arm's bits: x short 0x02 and same or positive 0x10, y short
+    // 0x04 and same or positive 0x20.
+    Some(
+        match flag & (X_SHORT | Y_SHORT | X_SAME_OR_POSITIVE | Y_SAME_OR_POSITIVE) {
+            0x00 => [word(x)?, word(y)?],
+            0x02 => [-byte(x)?, word(y)?],
+            0x12 => [byte(x)?, word(y)?],
+            0x10 => [0, word(y)?],
+            0x04 => [word(x)?, -byte(y)?],
+            0x06 => [-byte(x)?, -byte(y)?],
+            0x16 => [byte(x)?, -byte(y)?],
+            0x14 => [0, -byte(y)?],
+            0x24 => [word(x)?, byte(y)?],
+            0x26 => [-byte(x)?, byte(y)?],
+            0x36 => [byte(x)?, byte(y)?],
+            0x34 => [0, byte(y)?],
+            0x20 => [word(x)?, 0],
+            0x22 => [-byte(x)?, 0],
+            0x32 => [byte(x)?, 0],
+            _ => [0, 0],
+        },
+    )
 }
 
 /// Draws the contours of `points`, each with its flag and its point under

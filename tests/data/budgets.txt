@@ -24,7 +24,7 @@ shape-latin x86-64-v3 1212
 shape-devanagari x86-64-v3 5165
 shape-arabic x86-64-v3 2102
 shape-cache-hit x86-64-v3 286
-outline-glyf x86-64-v3 4049 over
+outline-glyf x86-64-v3 3880 over
 outline-cff2 x86-64-v3 46278
 fit-light x86-64-v3 17737
 rebreak x86-64-v3 144
@@ -46,7 +46,7 @@ shape-latin x86-64-v2 1220
 shape-devanagari x86-64-v2 5235
 shape-arabic x86-64-v2 2126
 shape-cache-hit x86-64-v2 285
-outline-glyf x86-64-v2 4032 over
+outline-glyf x86-64-v2 3905 over
 outline-cff2 x86-64-v2 46730
 fit-light x86-64-v2 19040
 rebreak x86-64-v2 144
