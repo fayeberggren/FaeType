@@ -222,8 +222,7 @@ fn area(points: &Points) -> f32 {
 }
 
 /// How a step by `dx` and `dy` runs: 1 rightward or −1 leftward along
-/// the x axis, 2 when it does not move, and 0 otherwise, chosen without
-/// branches. O(1).
+/// the x axis, 2 when it does not move, and 0 otherwise. O(1).
 #[inline(always)]
 fn step(dx: f32, dy: f32) -> i8 {
     let still = dx == 0.0 && dy == 0.0;

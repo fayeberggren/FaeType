@@ -35,9 +35,10 @@ pub const MAX_SUBR_DEPTH: u32 = 10;
 /// The most operators and operands one glyph may execute.
 pub const MAX_OPS: u32 = 200_000;
 
-/// The most regions whose scalars a load keeps for `blend`: a blend of n
-/// values over k regions reads n × (k + 1) operands, which the stack of
-/// [`CFF2_STACK`] holds only for k < 513.
+/// The most regions whose scalars a load keeps for `blend`: a blend of
+/// n ≥ 1 values over k regions reads n × (k + 1) operands, which the stack
+/// of [`CFF2_STACK`] holds only for k ≤ 512; a blend of none reads no
+/// scalar.
 const MAX_BLEND_REGIONS: usize = CFF2_STACK - 1;
 
 /// The table a charstring runs against: its bytes and structure, and for
@@ -444,8 +445,7 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
         // Without regions a blend costs n but leaves the stack as it was.
         self.charge(total as u64)?;
         let base = stack.len - total;
-        // n × (k + 1) operands fit the stack only for k below
-        // MAX_BLEND_REGIONS, whose scalars are kept.
+        // Past MAX_BLEND_REGIONS, n is 0, and no scalar is read.
         let scalars = &self.blend_scalars[..k.min(MAX_BLEND_REGIONS)];
         let (values, deltas) = stack.values[base..stack.len].split_at_mut(n);
         if k > 0 {

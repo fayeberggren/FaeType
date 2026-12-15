@@ -567,8 +567,8 @@ fn stream_sizes(flags: &[u8]) -> (usize, usize) {
 
 /// Appends to `points` a point for each of `flags`, its x from the x
 /// stream at the start of `streams` and its y from the y stream after it,
-/// at `y_start`, as [`stream_sizes`] sized them. Sums wrap as an `i32`, as
-/// release builds always summed them. O(p) for p points.
+/// at `y_start`, as [`stream_sizes`] sized them. Sums wrap as an `i32`.
+/// O(p) for p points.
 fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>) {
     let (mut x, mut y, mut at_x, mut at_y) = (0i32, 0i32, 0usize, y_start);
     let base = points.len();
