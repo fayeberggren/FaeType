@@ -150,11 +150,11 @@ const FULL: u64 = 1 << 63;
 pub struct Found {
     /// The full mark, the character in bits 17 to 37, whether it has a
     /// glyph in bit 16, and the glyph.
-    glyphs: Box<[AtomicU64]>,
+    glyphs: Box<[AtomicU64; 1 << GLYPH_BITS]>,
     /// The full mark, the table in bits 61 and 62, the search in bits 59
     /// and 60, the offset of the searched data in its table in bits 33 to
     /// 58, the glyph in bits 17 to 32, and the 17-bit result.
-    searches: Box<[AtomicU64]>,
+    searches: Box<[AtomicU64; 1 << SEARCH_BITS]>,
 }
 
 impl std::fmt::Debug for Found {
@@ -165,10 +165,13 @@ impl std::fmt::Debug for Found {
 
 impl Default for Found {
     fn default() -> Found {
-        let entries = |bits: u32| (0..1usize << bits).map(|_| AtomicU64::new(0)).collect();
+        fn entries<const N: usize>() -> Box<[AtomicU64; N]> {
+            let entries: Box<[AtomicU64]> = (0..N).map(|_| AtomicU64::new(0)).collect();
+            entries.try_into().expect("N entries")
+        }
         Found {
-            glyphs: entries(GLYPH_BITS),
-            searches: entries(SEARCH_BITS),
+            glyphs: entries(),
+            searches: entries(),
         }
     }
 }
