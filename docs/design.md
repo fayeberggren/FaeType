@@ -666,12 +666,16 @@ One algorithm, two executors, identical output.
    raster pixels are split, so every such product stays below 2²⁹. A cell's
    full cover is the difference of its crossings' covers, each rounded once,
    so covers sum exactly along a row and the winding past a line is whole.
-   Dropping the remainder would put a crossing up to 1/256 px off and one
-   edge's area up to 1/256 of a pixel, more than the reference test's
-   tolerance leaves after 8-bit rounding; with it, each term is off by at most
-   1/65,536 of a pixel. The GPU executor runs one invocation per segment with
-   atomic adds; integer addition is associative, so the result does not
-   depend on order and equals the CPU executor's. O(Σ cells crossed).
+   A cell left of the raster's first column adds to that column, so a
+   segment left of the raster carries its whole cover into it, as the gaps
+   of [sparse strips](#sparse-strips) count it, and a cell right of its last
+   column adds nothing. Dropping the remainder would put a crossing up to
+   1/256 px off and one edge's area up to 1/256 of a pixel, more than the
+   reference test's tolerance leaves after 8-bit rounding; with it, each
+   term is off by at most 1/65,536 of a pixel. The GPU executor runs one
+   invocation per segment with atomic adds; integer addition is
+   associative, so the result does not depend on order and equals the CPU
+   executor's. O(Σ cells crossed).
 4. **Resolve.** Per row, take the prefix sum; coverage is `min(|winding|, 1)`
    for nonzero or the folded value for even-odd, scaled to 8 bits. O(pixels).
    The GPU resolve writes coverage into a storage buffer, four 8-bit texels

@@ -586,7 +586,10 @@ fn entry(xa: i32, ya: i32, xb: i32, yb: i32, y: i32) -> (i32, i32) {
 /// starts or its end where its line ends, so the terms each piece makes 0
 /// are left out: a piece between row boundaries takes r₂ alone, one
 /// between column boundaries r₁ alone, the same for every such piece of
-/// the walk, and a vertical line none. O(c) for c cells crossed.
+/// the walk, and a vertical line none. A cell left of the row's first
+/// column adds to that column, so a line left of the raster carries its
+/// whole cover into it, as on a raster that went on to the left, and a
+/// cell right of its last column adds nothing. O(c) for c cells crossed.
 #[inline(always)]
 pub fn accumulate(walk: &Walk, stride: i32, cells: &mut [i32]) {
     let dy = walk.yb - walk.ya;
@@ -596,7 +599,7 @@ pub fn accumulate(walk: &Walk, stride: i32, cells: &mut [i32]) {
     let dx = walk.xb - walk.xa;
     let row = Row {
         stride,
-        columns: stride.max(0) as u32,
+        columns: stride.max(0),
         inner: (stride.max(1) - 1) as u32,
     };
     match (dx, walk.dir > 0) {
@@ -616,14 +619,14 @@ pub fn accumulate(walk: &Walk, stride: i32, cells: &mut [i32]) {
 #[derive(Clone, Copy)]
 struct Row {
     stride: i32,
-    columns: u32,
+    columns: i32,
     inner: u32,
 }
 
 impl Row {
     /// Adds `area` to column `col` of the row starting at cell `at` and
     /// `rest` to the column after it, or subtracts them for a walk that
-    /// runs up, each unless its column lies outside the job. O(1).
+    /// runs up, each as [`Row::add`] adds it. O(1).
     #[inline(always)]
     fn pair<const DOWN: bool>(self, cells: &mut [i32], at: i32, col: i32, area: i32, rest: i32) {
         let (area, rest) = if DOWN { (area, rest) } else { (-area, -rest) };
@@ -638,11 +641,13 @@ impl Row {
         }
     }
 
-    /// Adds `value` to column `col` of the row starting at cell `at`,
-    /// unless the column lies outside the job. O(1).
+    /// Adds `value` to column `col` of the row starting at cell `at`, to
+    /// its first column when `col` lies left of the job, and nowhere when
+    /// it lies right of it. O(1).
     #[inline(always)]
     fn add(self, cells: &mut [i32], at: i32, col: i32, value: i32) {
-        if (col as u32) < self.columns {
+        let col = col.max(0);
+        if col < self.columns {
             cells[(at + col) as usize] += value;
         }
     }
@@ -1806,6 +1811,39 @@ pub mod tests {
             check(&pair, 48, 40, rule, true);
             // Supersampling keeps a shape without overlaps exact.
             check(&[circle(16.5, 16.0, 12.2, 48, true, 4)], 32, 32, rule, true);
+        }
+    }
+
+    /// A job's lines left of its raster carry their whole cover into its
+    /// first column and those right of it add nothing, so its coverage is
+    /// the exact area of its lines on the plane, single-sampled and
+    /// supersampled.
+    #[test]
+    fn fills_lines_past_either_side_of_the_raster_as_on_the_plane() {
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            for factor in [1, 4] {
+                let at =
+                    |x: f64, y: f64| [(x * 256.0) as i32 * factor, (y * 256.0) as i32 * factor];
+                // Past every side, and wholly left of the raster in its
+                // middle rows.
+                let past = polygon(&[
+                    at(-30.6, 4.2),
+                    at(18.3, -5.1),
+                    at(52.7, 12.4),
+                    at(14.1, 33.8),
+                    at(-9.4, 21.5),
+                    at(-2.2, 16.0),
+                    at(-20.8, 11.3),
+                ]);
+                // A ring whose left side lies past the raster.
+                let ring = [
+                    circle(2.5, 15.3, 12.0, 60, true, factor),
+                    circle(2.5, 15.3, 7.25, 40, false, factor),
+                ];
+                for contours in [vec![past], ring.to_vec()] {
+                    check(&contours, 40, 30, rule, factor == 4);
+                }
+            }
         }
     }
 

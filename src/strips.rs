@@ -600,7 +600,9 @@ mod tests {
             );
             // A polygon reaching past the top and bottom of its raster,
             // whose walks are clipped to its rows, single-sampled and
-            // supersampled, and a triangle wholly above it.
+            // supersampled, a triangle wholly above it, and a polygon
+            // reaching past its left and right sides, wholly left of it in
+            // some tile rows.
             for factor in [1, 4] {
                 let (w, h) = (300 * 256 * factor, 200 * 256 * factor);
                 let mut past = polygon(&[
@@ -613,6 +615,13 @@ mod tests {
                     [10 * 256 * factor, -900 * 256 * factor],
                     [290 * 256 * factor, -300 * 256 * factor],
                     [30 * 256 * factor, -100 * 256 * factor],
+                ]));
+                past.extend(polygon(&[
+                    [-40 * 256 * factor, 20 * 256 * factor],
+                    [w + 25 * 256 * factor, 60 * 256 * factor],
+                    [120 * 256 * factor, 110 * 256 * factor],
+                    [-3 * 256 * factor, 150 * 256 * factor],
+                    [-70 * 256 * factor, 90 * 256 * factor],
                 ]));
                 let supersample = factor == 4;
                 assert_eq!(

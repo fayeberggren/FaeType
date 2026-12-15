@@ -434,14 +434,23 @@ fn matches_the_cpu_on_strips_from_their_gap_windings() {
     eprintln!("gpu strips: {jobs} jobs");
 }
 
-/// Calls `check` on batches of a ring and a bowl too large for an atlas
-/// entry, as strips, each a job from its gap's winding, single-sampled
-/// and supersampled under both fill rules; returns the jobs. O(l + p)
-/// for l lines and p pixels, besides `check`.
+/// Calls `check` on batches of a ring, a bowl, and a polygon reaching past
+/// both sides of its raster, too large for an atlas entry, as strips, each
+/// a job from its gap's winding, single-sampled and supersampled under both
+/// fill rules; returns the jobs. O(l + p) for l lines and p pixels,
+/// besides `check`.
 fn strips(check: Check) -> usize {
     let mut jobs = 0;
     for supersample in [false, true] {
         let factor = if supersample { SUPERSAMPLE as i32 } else { 1 };
+        let at = |x: i32, y: i32| [x * 256 * factor, y * 256 * factor];
+        let past = polygon(&[
+            at(-40, 20),
+            at(325, 60),
+            at(120, 110),
+            at(-3, 150),
+            at(-70, 90),
+        ]);
         let shapes = [
             (
                 [
@@ -453,6 +462,7 @@ fn strips(check: Check) -> usize {
                 280,
             ),
             (bowl(160.0, 20.0, 60.0, 150.5, 200, factor), 320, 180),
+            (past, 300, 180),
         ];
         for rule in [FillRule::NonZero, FillRule::EvenOdd] {
             let mut batch = RasterBatch::default();

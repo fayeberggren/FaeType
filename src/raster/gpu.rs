@@ -400,14 +400,15 @@ fn walk_cells(b: &mut Builder, walk: &WalkValues, cells: &Buffer<i32>) {
         let r3 = round_div(s8 * r8, 16384);
         let area = round_div(rise * width * 4 + r1 - r2 - r3, 8);
         let cover = qfull - state.pfull.get();
-        let index = walk.first_cell + row * walk.stride + col;
-        let within = |col: I32| col.ge(0) & col.lt(walk.stride);
-        b.if_then(within(col), |_| {
-            let _ = cells.atomic_add(index.to_u32_bits(), walk.dir * area);
-        });
-        b.if_then(within(col + 1), |_| {
-            let _ = cells.atomic_add((index + 1).to_u32_bits(), walk.dir * (cover - area));
-        });
+        // A cell left of the job adds to its first column, one right of it
+        // nowhere.
+        let at = walk.first_cell + row * walk.stride;
+        for (col, value) in [(col, area), (col + 1, cover - area)] {
+            let col = col.max(0);
+            b.if_then(col.lt(walk.stride), |_| {
+                let _ = cells.atomic_add((at + col).to_u32_bits(), walk.dir * value);
+            });
+        }
         state.px.set(qx);
         state.pr.set(qr);
         state.py.set(qy);
