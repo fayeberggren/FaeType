@@ -29,8 +29,9 @@ use std::path::{Path, PathBuf};
 use crate::compress::Limits;
 use crate::container::{self, Format};
 use crate::tables::metrics::{self, Head, Header, Os2, Post};
+use crate::tables::name::{self, Names};
 use crate::tables::var::Fvar;
-use crate::tables::{Tag, cmap, name, u16_at, u32_at};
+use crate::tables::{Tag, cmap, u16_at, u32_at};
 
 /// The largest font file discovery reads: WOFF and WOFF2 decoding's
 /// output limit, 256 MiB, above the largest system fonts.
@@ -422,10 +423,11 @@ impl Source {
 }
 
 /// The records of the font file at `path`, of `size` bytes and modified at
-/// `mtime`, its coverage built in `builder`. O(f × t log t + B + s + n)
-/// for f faces of t tables, B bytes read or decoded, bounded by the read
-/// budget and [`MAX_DECODED_FACES`], and the `cmap` walks' s segments and
-/// n code points, bounded by B.
+/// `mtime`, its coverage built in `builder`.
+/// O(f × (t log t + r log r) + B + s + n) for f faces of t tables and r
+/// name records, B bytes read or decoded, bounded by the read budget and
+/// [`MAX_DECODED_FACES`], and the `cmap` walks' s segments and n code
+/// points, bounded by B.
 pub(crate) fn read_file(
     path: &Path,
     size: u64,
@@ -559,7 +561,7 @@ impl Tables<'_> {
 /// The record of the face whose directory is at `offset`, `None` when it
 /// lacks a required table, when its directory, `head`, `hhea`, `hmtx`,
 /// `maxp`, or `loca` is malformed, or when the source's budget runs out.
-/// O(t log t + b + s + n).
+/// O(t log t + r log r + b + s + n).
 fn face(
     source: &mut Source,
     offset: u64,
@@ -631,19 +633,22 @@ fn face(
         return Ok(None);
     }
     let name_table = tables.table(b"name")?;
+    let name_records = name_table
+        .as_deref()
+        .and_then(|table| Names::parse(table).ok());
     let names = |id: u16| {
-        name_table
-            .as_deref()
-            .and_then(|table| name::name(table, id).ok().flatten())
+        name_records
+            .as_ref()
+            .and_then(|records| records.name(id))
             .filter(|name| name.len() <= MAX_NAME_BYTES)
     };
     let mut family_names = Vec::new();
     for id in [name::TYPOGRAPHIC_FAMILY, name::WWS_FAMILY, name::FAMILY] {
         // A record over twice the limit decodes to over the limit: UTF-16
         // takes at most 2 bytes per UTF-8 byte, Mac OS Roman 1.
-        let all = name_table
-            .as_deref()
-            .and_then(|table| name::all(table, id, MAX_NAMES, 2 * MAX_NAME_BYTES).ok())
+        let all = name_records
+            .as_ref()
+            .map(|records| records.all(id, MAX_NAMES, 2 * MAX_NAME_BYTES))
             .unwrap_or_default();
         for string in all {
             if string.len() <= MAX_NAME_BYTES

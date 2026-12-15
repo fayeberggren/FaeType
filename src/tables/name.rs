@@ -44,11 +44,29 @@ pub const TYPOGRAPHIC_SUBFAMILY: u16 = 17;
 pub const WWS_FAMILY: u16 = 21;
 pub const WWS_SUBFAMILY: u16 = 22;
 
-/// The string of name ID `id`: from a Windows Unicode record in US English
-/// first, then any Windows Unicode record, then a Unicode-platform record,
-/// then a Macintosh Roman record in English; `None` when there is none or
-/// the chosen record lies past the table. O(r + l) for r records and the
-/// string's l bytes.
+/// The preference among records of one name ID, lower first, of a record
+/// of `platform`, `encoding`, and `language`: a Windows Unicode record in
+/// US English, then any Windows Unicode record, then a Unicode-platform
+/// record, then a Macintosh Roman record in English; `None` for others.
+fn rank(platform: u16, encoding: u16, language: u16) -> Option<u8> {
+    match (platform, encoding, language) {
+        (3, 1 | 10, 0x409) => Some(0),
+        (3, 1 | 10, _) => Some(1),
+        (0, _, _) => Some(2),
+        (1, 0, 0) => Some(3),
+        _ => None,
+    }
+}
+
+/// Whether a record's string can be decoded: Windows Unicode,
+/// Unicode-platform, and Macintosh Roman records, in any language.
+fn readable(platform: u16, encoding: u16) -> bool {
+    matches!((platform, encoding), (3, 1 | 10) | (0, _) | (1, 0))
+}
+
+/// The string of name ID `id`: from the record of the lowest [`rank`],
+/// the first of them; `None` when there is none or that record lies past
+/// the table. O(r + l) for r records and the string's l bytes.
 pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {
     let mut reader = Reader::new(data);
     let _version = reader.u16()?;
@@ -66,12 +84,8 @@ pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {
         if name_id != id {
             continue;
         }
-        let rank = match (platform, encoding, language) {
-            (3, 1 | 10, 0x409) => 0,
-            (3, 1 | 10, _) => 1,
-            (0, _, _) => 2,
-            (1, 0, 0) => 3,
-            _ => continue,
+        let Some(rank) = rank(platform, encoding, language) else {
+            continue;
         };
         if best.is_none_or(|(rank_so_far, ..)| rank < rank_so_far) {
             best = Some((rank, platform, storage + offset, length));
@@ -85,40 +99,124 @@ pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {
         .map(|bytes| decode(platform, bytes)))
 }
 
-/// The first `max` distinct strings of name ID `id` in the records
-/// [`name`] chooses among, in any language: Windows Unicode,
-/// Unicode-platform, and Macintosh Roman records, in record order. A
-/// record past the table or longer than `max_bytes` is skipped, so a table
-/// of many long overlapping records costs at most r × `max_bytes`.
-/// O(r × b × max) for r records of at most b bytes.
-pub fn all(data: &[u8], id: u16, max: usize, max_bytes: usize) -> Result<Vec<String>> {
-    let mut reader = Reader::new(data);
-    let _version = reader.u16()?;
-    let count = reader.u16()?;
-    let storage = usize::from(reader.u16()?);
-    let mut out: Vec<String> = Vec::new();
-    for _ in 0..count {
-        let platform = reader.u16()?;
-        let encoding = reader.u16()?;
-        let _language = reader.u16()?;
-        let name_id = reader.u16()?;
-        let length = usize::from(reader.u16()?);
-        let start = storage + usize::from(reader.u16()?);
-        let readable = matches!((platform, encoding), (3, 1 | 10) | (0, _) | (1, 0));
-        if name_id != id || !readable || length > max_bytes {
-            continue;
+/// A `name` table's readable records grouped by name ID, so that many
+/// names are found in one pass over the records.
+pub struct Names<'a> {
+    data: &'a [u8],
+    /// The readable records before the first that does not fit the table,
+    /// sorted by name ID and within one ID in record order.
+    records: Vec<Record>,
+    /// Whether a record does not fit the table.
+    truncated: bool,
+}
+
+/// A readable `name` record: its name ID, its [`rank`] (`u8::MAX` for
+/// none), its platform, and where its string lies.
+#[derive(Clone, Copy)]
+struct Record {
+    id: u16,
+    rank: u8,
+    platform: u16,
+    start: usize,
+    length: usize,
+}
+
+impl<'a> Names<'a> {
+    /// The records of the `name` table `data`; an error when its header
+    /// does not fit. O(r log r) for r records.
+    pub fn parse(data: &'a [u8]) -> Result<Names<'a>> {
+        let mut reader = Reader::new(data);
+        let _version = reader.u16()?;
+        let count = reader.u16()?;
+        let storage = usize::from(reader.u16()?);
+        let mut records = Vec::with_capacity(usize::from(count).min(data.len() / 12));
+        let mut truncated = false;
+        let mut next = || -> Result<[u16; 6]> {
+            Ok([
+                reader.u16()?,
+                reader.u16()?,
+                reader.u16()?,
+                reader.u16()?,
+                reader.u16()?,
+                reader.u16()?,
+            ])
+        };
+        for _ in 0..count {
+            let Ok([platform, encoding, language, id, length, offset]) = next() else {
+                truncated = true;
+                break;
+            };
+            if readable(platform, encoding) {
+                records.push(Record {
+                    id,
+                    rank: rank(platform, encoding, language).unwrap_or(u8::MAX),
+                    platform,
+                    start: storage + usize::from(offset),
+                    length: usize::from(length),
+                });
+            }
         }
-        if let Some(bytes) = data.get(start..start + length) {
-            let string = decode(platform, bytes);
-            if !out.contains(&string) {
-                out.push(string);
-                if out.len() >= max {
-                    break;
+        records.sort_by_key(|record| record.id);
+        Ok(Names {
+            data,
+            records,
+            truncated,
+        })
+    }
+
+    /// The readable records of name ID `id`, in record order. O(log r).
+    fn of(&self, id: u16) -> &[Record] {
+        let start = self.records.partition_point(|record| record.id < id);
+        let length = self.records[start..].partition_point(|record| record.id == id);
+        &self.records[start..start + length]
+    }
+
+    /// [`name`]'s string of `id`, `None` also when a record does not fit
+    /// the table. O(log r + k + l) for k records of the ID and the
+    /// string's l bytes.
+    pub fn name(&self, id: u16) -> Option<String> {
+        if self.truncated {
+            return None;
+        }
+        let mut best: Option<&Record> = None;
+        for record in self.of(id) {
+            if record.rank != u8::MAX && best.is_none_or(|best| record.rank < best.rank) {
+                best = Some(record);
+            }
+        }
+        let best = best?;
+        self.data
+            .get(best.start..best.start + best.length)
+            .map(|bytes| decode(best.platform, bytes))
+    }
+
+    /// The first `max` distinct strings of name ID `id` in readable records,
+    /// in record order. A record past the table or longer than `max_bytes`
+    /// is skipped, so a table of many long overlapping records costs at
+    /// most k × `max_bytes`; none when a record that does not fit the table
+    /// comes before the `max`th string. O(log r + k × b × max) for k
+    /// records of the ID of at most b bytes.
+    pub fn all(&self, id: u16, max: usize, max_bytes: usize) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for record in self.of(id) {
+            if record.length > max_bytes {
+                continue;
+            }
+            if let Some(bytes) = self.data.get(record.start..record.start + record.length) {
+                let string = decode(record.platform, bytes);
+                if !out.contains(&string) {
+                    out.push(string);
+                    if out.len() >= max {
+                        return out;
+                    }
                 }
             }
         }
+        if self.truncated {
+            out.clear();
+        }
+        out
     }
-    Ok(out)
 }
 
 /// A record's string: Mac OS Roman bytes on the Macintosh platform, else
@@ -160,14 +258,24 @@ mod tests {
         for (.., bytes) in strings {
             table.bytes(bytes);
         }
-        assert_eq!(name(&table.0, FAMILY), Ok(Some("En".to_owned())));
-        assert_eq!(name(&table.0, SUBFAMILY), Ok(Some("Bold".to_owned())));
-        assert_eq!(name(&table.0, 16), Ok(None));
+        // `Names` finds what `name` does.
+        let both = |table: &[u8], id: u16| {
+            let found = name(table, id).unwrap();
+            assert_eq!(Names::parse(table).unwrap().name(id), found);
+            found
+        };
+        assert_eq!(both(&table.0, FAMILY), Some("En".to_owned()));
+        assert_eq!(both(&table.0, SUBFAMILY), Some("Bold".to_owned()));
+        assert_eq!(both(&table.0, 16), None);
         // Without the English Windows record, French wins over Macintosh.
         table.0[6 + 12 * 2 + 6] = 9;
-        assert_eq!(name(&table.0, FAMILY), Ok(Some("Fr".to_owned())));
+        assert_eq!(both(&table.0, FAMILY), Some("Fr".to_owned()));
         table.0[6 + 12 + 6] = 9;
-        assert_eq!(name(&table.0, FAMILY), Ok(Some("Macé".to_owned())));
+        assert_eq!(both(&table.0, FAMILY), Some("Macé".to_owned()));
+        // A record that does not fit the table fails every name.
+        table.0[2] = 1;
+        assert!(name(&table.0, FAMILY).is_err());
+        assert_eq!(Names::parse(&table.0).unwrap().name(FAMILY), None);
     }
 
     #[test]
@@ -190,19 +298,25 @@ mod tests {
         for (.., bytes) in strings {
             table.bytes(bytes);
         }
+        let names = Names::parse(&table.0).unwrap();
         assert_eq!(
-            all(&table.0, FAMILY, 8, 64),
-            Ok(vec![
-                "Macé".to_owned(),
-                "Fr".to_owned(),
-                "\u{3042}".to_owned()
-            ])
+            names.all(FAMILY, 8, 64),
+            ["Macé".to_owned(), "Fr".to_owned(), "\u{3042}".to_owned()]
         );
-        assert_eq!(all(&table.0, SUBFAMILY, 8, 64), Ok(vec![]));
-        assert!(all(&table.0[..20], FAMILY, 8, 64).is_err());
+        assert!(names.all(SUBFAMILY, 8, 64).is_empty());
+        assert!(Names::parse(&table.0[..4]).is_err());
         // The count and length limits.
-        assert_eq!(all(&table.0, FAMILY, 2, 64).unwrap().len(), 2);
-        assert_eq!(all(&table.0, FAMILY, 8, 2), Ok(vec!["\u{3042}".to_owned()]));
+        assert_eq!(names.all(FAMILY, 2, 64).len(), 2);
+        assert_eq!(names.all(FAMILY, 8, 2), ["\u{3042}".to_owned()]);
+        // A record that does not fit the table, here past 260 the count
+        // claims, ends the strings, unless the count was reached before it.
+        table.0[2] = 1;
+        let truncated = Names::parse(&table.0).unwrap();
+        assert!(truncated.all(FAMILY, 8, 64).is_empty());
+        assert_eq!(
+            truncated.all(FAMILY, 2, 64),
+            ["Macé".to_owned(), "Fr".to_owned()]
+        );
     }
 
     #[test]
