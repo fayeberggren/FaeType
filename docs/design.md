@@ -1097,8 +1097,8 @@ one measured spends on the same glyphs at the same P99, FreeType, HarfBuzz,
 or cairo, rounded up: FæType must match or beat it; where none does, the
 ceiling is the operation's measured minimum work with a margin, or what the
 operation saves. The budgets are not all met. Every row is measured, shaping
-Devanagari and Arabic apart, 21 measurements per x86-64 level: 5 are over
-their ceilings at `x86-64-v3` and 5 at `x86-64-v2`. The Measured columns give each one's
+Devanagari and Arabic apart, 21 measurements per x86-64 level: 4 are over
+their ceilings at `x86-64-v3` and 4 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
 
