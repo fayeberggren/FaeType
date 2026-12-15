@@ -709,16 +709,13 @@ impl<'a> MathGlyphConstruction<'a> {
             return None;
         }
         let at = 4 + 4 * usize::from(index);
-        Some(Variant {
-            glyph: word(self.data, at)?,
-            advance: self.scale.units(word(self.data, at + 2)?),
-        })
+        Some(variant(&self.scale, self.data.get(at..at + 4)?))
     }
 
     /// The size variants, in order. O(1) per variant.
     pub fn variants(&self) -> impl Iterator<Item = Variant> + 'a {
-        let construction = *self;
-        (0..self.variant_count()).filter_map(move |index| construction.variant(index))
+        let scale = self.scale;
+        records(self.data, 4, 4, self.variant_count()).map(move |record| variant(&scale, record))
     }
 
     /// The glyph assembly, `None` when it has none. O(1).
@@ -767,20 +764,44 @@ impl<'a> GlyphAssembly<'a> {
             return None;
         }
         let at = 6 + 10 * usize::from(index);
-        let field = |offset: usize| word(self.data, at + offset);
-        Some(GlyphPart {
-            glyph: field(0)?,
-            start_connector: self.scale.units(field(2)?),
-            end_connector: self.scale.units(field(4)?),
-            full_advance: self.scale.units(field(6)?),
-            extender: field(8)? & 1 != 0,
-        })
+        Some(part(&self.scale, self.data.get(at..at + 10)?))
     }
 
     /// The parts, in order. O(1) per part.
     pub fn parts(&self) -> impl Iterator<Item = GlyphPart> + 'a {
-        let assembly = *self;
-        (0..self.part_count()).filter_map(move |index| assembly.part(index))
+        let scale = self.scale;
+        records(self.data, 6, 10, self.part_count()).map(move |record| part(&scale, record))
+    }
+}
+
+/// The first `count` records of `size` bytes from `at` of `data` that it
+/// holds whole, as reading each in turn until one fails finds them. O(1)
+/// per record.
+fn records(data: &[u8], at: usize, size: usize, count: u16) -> impl Iterator<Item = &[u8]> {
+    data.get(at..)
+        .unwrap_or_default()
+        .chunks_exact(size)
+        .take(usize::from(count))
+}
+
+/// The size variant of the `MathGlyphVariantRecord` `record`, scaled.
+/// O(1).
+fn variant(scale: &Scale, record: &[u8]) -> Variant {
+    Variant {
+        glyph: u16::from_be_bytes([record[0], record[1]]),
+        advance: scale.units(u16::from_be_bytes([record[2], record[3]])),
+    }
+}
+
+/// The part of the `GlyphPart` record `record`, scaled. O(1).
+fn part(scale: &Scale, record: &[u8]) -> GlyphPart {
+    let field = |at: usize| u16::from_be_bytes([record[at], record[at + 1]]);
+    GlyphPart {
+        glyph: field(0),
+        start_connector: scale.units(field(2)),
+        end_connector: scale.units(field(4)),
+        full_advance: scale.units(field(6)),
+        extender: field(8) & 1 != 0,
     }
 }
 
@@ -954,6 +975,18 @@ fn assemble<'a>(
         }
         r
     };
+    // Each kind of joint, read once for the passes below: at most one
+    // before each part and one between an extender's repetitions, so
+    // the 2 × MAX_PARTS entries hold every kind.
+    let mut kinds = [(0.0, 0.0); 2 * MAX_PARTS as usize];
+    let mut count = 0;
+    joints(&assembly, repetitions, |full, joints| {
+        if let Some(kind) = kinds.get_mut(count) {
+            *kind = (full, joints);
+            count += 1;
+        }
+    });
+    let kinds = &kinds[..count];
     let mut shrink = 0.0;
     if maximal(repetitions) < t {
         // At the repetition cap: every joint at the minimum.
@@ -967,22 +1000,21 @@ fn assemble<'a>(
         let needed = advances(repetitions) - t - o * (glyphs(repetitions) - 1.0);
         loop {
             let (mut slack, mut count) = (0.0, 0.0);
-            joints(&assembly, repetitions, |full, joints| {
+            for &(full, joints) in kinds {
                 if full - o > shrink {
                     slack += (full - o) * joints;
                     count += joints;
                 }
-            });
+            }
             if count == 0.0 {
                 break;
             }
             // Never below the last pass's, so rounding cannot bring a
             // stopped joint back.
             let next = ((slack - needed) / count).max(shrink);
-            let mut stopped = false;
-            joints(&assembly, repetitions, |full, _| {
-                stopped |= full - o > shrink && full - o <= next;
-            });
+            let stopped = kinds
+                .iter()
+                .any(|&(full, _)| full - o > shrink && full - o <= next);
             shrink = next;
             if !stopped {
                 break;
@@ -990,9 +1022,9 @@ fn assemble<'a>(
         }
     }
     let mut overlaps = 0.0;
-    joints(&assembly, repetitions, |full, joints| {
+    for &(full, joints) in kinds {
         overlaps += (full - shrink).max(o) * joints;
-    });
+    }
     Some(Assembly {
         assembly,
         repetitions,
@@ -1814,6 +1846,46 @@ mod tests {
                 Stretched::Unchanged
             ));
         }
+    }
+
+    #[test]
+    fn reads_variants_and_parts_only_where_their_records_are_whole() {
+        let scale = Scale {
+            factor: 2.0,
+            ppem: 0,
+            upem: 1000,
+            store: None,
+            scalars: &[],
+        };
+        // Three variants counted, two and a half there.
+        let mut data = Bytes::default();
+        data.u16(0).u16(3).u16(1).u16(100).u16(2).u16(200).u16(3);
+        let construction = MathGlyphConstruction {
+            data: &data.0,
+            scale,
+        };
+        let whole = [(1, 200.0), (2, 400.0)].map(|(glyph, advance)| Variant { glyph, advance });
+        assert_eq!(construction.variants().collect::<Vec<_>>(), whole);
+        assert_eq!(construction.variant(1), Some(whole[1]));
+        assert!(construction.variant(2).is_none());
+        // Three parts counted, two and four fifths there.
+        let mut data = Bytes::default();
+        data.i16(0).u16(0).u16(3);
+        data.u16(4).u16(0).u16(10).u16(30).u16(0);
+        data.u16(5).u16(10).u16(10).u16(20).u16(1);
+        data.u16(6).u16(10).u16(0).u16(30);
+        let assembly = GlyphAssembly {
+            data: &data.0,
+            scale,
+        };
+        let parts: Vec<_> = assembly.parts().collect();
+        assert_eq!(
+            parts.iter().map(|part| part.glyph).collect::<Vec<_>>(),
+            [4, 5]
+        );
+        assert_eq!(assembly.part(1), Some(parts[1]));
+        assert!(parts[1].extender && parts[1].full_advance == 40.0);
+        assert!(assembly.part(2).is_none());
     }
 
     #[test]
