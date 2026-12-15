@@ -388,13 +388,14 @@ pub fn initial_reordering(plan: &IndicPlan, glyphs: &RunGlyphs, t: &Tables, buff
         };
         syllable::insert_dotted_circles(buffer, t, &circle);
     }
+    let mut scratch = Vec::new();
     let mut start = 0;
     for end in syllable::ends(buffer) {
         if matches!(
             kind(&buffer.info[start]),
             Kind::Consonant | Kind::Vowel | Kind::Standalone | Kind::Broken
         ) {
-            reorder::initial(plan, t, buffer, start, end);
+            reorder::initial(plan, t, buffer, start, end, &mut scratch);
         }
         start = end;
     }

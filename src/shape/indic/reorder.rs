@@ -183,10 +183,17 @@ fn attach_marks(buffer: &mut Buffer, start: usize, end: usize, base: usize) {
 /// nuktas after it, and merges the clusters of glyphs the sort moved
 /// across the base; returns the base after the sort, `end` for none.
 /// Pre-base clusters merge in final reordering, once matras have moved
-/// nearer the base. O(syllable log syllable) plus the merges.
-fn sort(plan: &IndicPlan, buffer: &mut Buffer, start: usize, end: usize) -> usize {
-    let mut glyphs: Vec<(GlyphInfo, usize)> =
-        buffer.info[start..end].iter().copied().zip(0..).collect();
+/// nearer the base. `glyphs` is scratch space, which a run's syllables
+/// share. O(syllable log syllable) plus the merges.
+fn sort(
+    plan: &IndicPlan,
+    buffer: &mut Buffer,
+    start: usize,
+    end: usize,
+    glyphs: &mut Vec<(GlyphInfo, usize)>,
+) -> usize {
+    glyphs.clear();
+    glyphs.extend(buffer.info[start..end].iter().copied().zip(0..));
     glyphs.sort_by_key(|(info, _)| position(info));
     let base = glyphs
         .iter()
@@ -250,8 +257,16 @@ fn sort(plan: &IndicPlan, buffer: &mut Buffer, start: usize, end: usize) -> usiz
 /// glyphs back to the consonant before it, as the specifications ask of
 /// consonant + halant + ZWNJ. Syllables are at most
 /// [`MAX_LENGTH`](super::super::syllable::MAX_LENGTH) glyphs and a dotted circle
-/// here. O(syllable² + syllable × lookups × rules).
-pub fn initial(plan: &IndicPlan, t: &Tables, buffer: &mut Buffer, start: usize, end: usize) {
+/// here. `scratch` is space the run's syllables share. O(syllable² +
+/// syllable × lookups × rules).
+pub fn initial(
+    plan: &IndicPlan,
+    t: &Tables,
+    buffer: &mut Buffer,
+    start: usize,
+    end: usize,
+    scratch: &mut Vec<(GlyphInfo, usize)>,
+) {
     // Kannada's legacy Ra + halant + ZWJ asks for reph as Ra + ZWJ +
     // halant does.
     if plan.script == Script::Kannada
@@ -287,7 +302,7 @@ pub fn initial(plan: &IndicPlan, t: &Tables, buffer: &mut Buffer, start: usize, 
         }
     }
     attach_marks(buffer, start, end, base);
-    let base = sort(plan, buffer, start, end);
+    let base = sort(plan, buffer, start, end, scratch);
 
     let masks = plan.masks;
     for info in &mut buffer.info[start..end] {
