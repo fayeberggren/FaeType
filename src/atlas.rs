@@ -5,8 +5,8 @@
 //! An entry is found by its key, which holds what drew it, so a hash
 //! collision is a miss: a path's points, a stroke's centre line and style,
 //! a glyph's face instance, glyph, size, and subpixel phase, a colour
-//! glyph's palette and the text colour its picture reads, or a picture's
-//! image. A key is hashed with the
+//! glyph's palette and the text colour its picture reads, an SVG
+//! document's identity, size, and scale, or a picture's image. A key is hashed with the
 //! cache's random seed and found in a table that compares a bounded number
 //! of keys per lookup (`crate::lookup`), so keys that collide cost misses,
 //! their own and those of keys of nearby homes, never longer lookups. Each page packs entries in shelves per height
@@ -19,11 +19,16 @@
 //! next drawn, never drawn stale. On Linux, a glyph's entry can be filled
 //! from the shared cache (`crate::shared`), which takes the same key.
 
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use super::face::FaceInstance;
 use super::fit::Mode;
 use super::lookup::{Seed, Table};
 use super::raster::{FillRule, Path};
 use super::stroke::Stroked;
+use super::svg::SvgDocument;
 
 /// A page's side in pixels.
 pub const PAGE: u32 = 2048;
@@ -107,8 +112,51 @@ pub enum Key {
         palette: u16,
         foreground: Option<[u32; 4]>,
     },
+    /// The picture `document` draws into `size` device pixels from its
+    /// origin, its CSS pixels scaled by `scale`, the bits of the `f32`
+    /// device pixels per CSS pixel: [`SvgDocument::render`] of that
+    /// uniform scale into the area from (0, 0) of that size.
+    Svg {
+        document: Document,
+        size: [u32; 2],
+        scale: u32,
+    },
     /// A finished color picture, by its image's ID.
     Picture(u64),
+}
+
+/// An SVG document as a key holds it: by identity, the document its clones
+/// share, so comparing keys never walks a document's tree, and two parses
+/// of one file are two documents.
+#[derive(Clone)]
+pub struct Document(pub Arc<SvgDocument>);
+
+impl Document {
+    /// The address of the document, which tells it from any other while
+    /// both live. O(1).
+    fn address(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+}
+
+impl PartialEq for Document {
+    fn eq(&self, other: &Document) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Document {}
+
+impl Hash for Document {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.address());
+    }
+}
+
+impl fmt::Debug for Document {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Document({:#x})", self.address())
+    }
 }
 
 /// The identity a lookup of a key whose fields fit no word takes, and the
@@ -120,8 +168,9 @@ const COMPARED_ENTRY: [u64; 2] = [u64::MAX, 1];
 impl Key {
     /// The key's hash under `seed`, and its identity: its fields and
     /// variant packed in a word, and its path's, stroke's, or face
-    /// instance's address, or its picture's ID; or for a colour glyph,
-    /// whose fields fit no word, [`COMPARED`], which no entry holds. Keys of
+    /// instance's address, or its picture's ID; or for a colour glyph or an
+    /// SVG picture, whose fields fit no word, [`COMPARED`], which no entry
+    /// holds. Keys of
     /// one identity other than that are equal while both live; equal keys that do not share
     /// their path, stroke, or instance differ in it. The hash folds the
     /// fields' word with the path's, stroke's, or instance's own hash or
@@ -159,7 +208,7 @@ impl Key {
                 instance.address() as u64,
             ),
             Key::Picture(id) => (*id, 2 << 62, *id),
-            Key::Color { .. } => return (self.compared_hash(seed), COMPARED),
+            Key::Color { .. } | Key::Svg { .. } => return (self.compared_hash(seed), COMPARED),
         };
         let mut mix = seed.mix();
         mix.pair(own, fields);
@@ -167,7 +216,7 @@ impl Key {
     }
 
     /// The hash under `seed` of a key compared whole: its fields and its
-    /// face instance's own hash. Out of line, so the lookup of a key with
+    /// face instance's own hash or its document's address. Out of line, so the lookup of a key with
     /// an identity keeps its few instructions. O(1).
     #[inline(never)]
     fn compared_hash(&self, seed: &Seed) -> u64 {
@@ -192,6 +241,14 @@ impl Key {
                 );
                 mix.pair(instance.hash(), u64::from(*phase) << 48 | u64::from(*glyph));
             }
+            Key::Svg {
+                document,
+                size,
+                scale,
+            } => mix.pair(
+                document.address() as u64 ^ u64::from(*scale) << 32,
+                u64::from(size[0]) | u64::from(size[1]) << 32,
+            ),
             _ => unreachable!("a key with an identity"),
         }
         mix.finish()
@@ -743,6 +800,44 @@ mod tests {
             ),
         ] {
             assert!(cache.find(&key(stroke, 2.0)).is_none());
+        }
+    }
+
+    /// An SVG picture's key finds the entry of its document, size, and
+    /// scale, and not that of another parse of the same document, or
+    /// another size or scale.
+    #[test]
+    fn finds_an_svg_picture_by_its_document_size_and_scale() {
+        use crate::svg::Limits;
+        let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
+        let parse = || {
+            Document(Arc::new(
+                SvgDocument::parse(bytes, &Limits::DEFAULT).unwrap(),
+            ))
+        };
+        let document = parse();
+        let key = |document: &Document, size, scale: f32| Key::Svg {
+            document: document.clone(),
+            size,
+            scale: scale.to_bits(),
+        };
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        let slot = insert(
+            &mut cache,
+            key(&document, [12, 12], 1.5),
+            Kind::Color,
+            12,
+            12,
+        );
+        assert!(slot.is_some());
+        assert_eq!(cache.find(&key(&document, [12, 12], 1.5)), slot);
+        for other in [
+            key(&parse(), [12, 12], 1.5),
+            key(&document, [12, 13], 1.5),
+            key(&document, [12, 12], 2.0),
+        ] {
+            assert!(cache.find(&other).is_none(), "{other:?}");
         }
     }
 
