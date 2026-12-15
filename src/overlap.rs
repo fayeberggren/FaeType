@@ -793,7 +793,7 @@ mod tests {
     #[test]
     fn flags_outlines_whose_test_passes_its_work_limit() {
         // 2,000 nested squares of alternating direction: clean, but the
-        // sweep passes up to 4,000 active edges at each event.
+        // sweep passes up to 4,000 active chains at each chain.
         let rings: Vec<Vec<[i32; 2]>> = (0..2000)
             .map(|i| square(-2 * i, -2 * i, 4 * i + 1, i % 2 == 0))
             .collect();
@@ -876,6 +876,50 @@ mod tests {
             }
         }
         assert!(met > 20_000 && apart > 10_000, "{met} {apart}");
+    }
+
+    #[test]
+    fn finds_every_crossing_and_touch_of_long_chains() {
+        // Polygons of 20 to 80 points about a circle, rounded to a coarse
+        // grid, with every eighth point moved, one to three that often
+        // touch, cross, or nest: each half of one is a chain long enough
+        // for its walks to find their stretch by binary search.
+        let mut random = Random(0x6a09_e667_f3bc_c909);
+        let (mut met, mut apart) = (0, 0);
+        for _ in 0..3000 {
+            let count = 1 + random.below(3) as usize;
+            let contours: Vec<Vec<[i32; 2]>> = (0..count)
+                .map(|_| {
+                    let n = 20 + random.below(61);
+                    let (cx, cy) = (random.below(40) as f64, random.below(40) as f64);
+                    let radius = 10.0 + random.below(30) as f64;
+                    (0..n)
+                        .map(|i| {
+                            let angle = std::f64::consts::TAU * i as f64 / n as f64;
+                            let wobble = if i % 8 == 0 {
+                                random.below(5) as f64 - 2.0
+                            } else {
+                                0.0
+                            };
+                            let r = radius + wobble;
+                            [
+                                (cx + r * angle.cos()).round() as i32 * 16,
+                                (cy + r * angle.sin()).round() as i32 * 16,
+                            ]
+                        })
+                        .collect()
+                })
+                .collect();
+            let outline = polygons(&contours);
+            let expected = brute(&outline);
+            assert_eq!(crossing_alone(&outline), expected, "{contours:?}");
+            if expected {
+                met += 1;
+            } else {
+                apart += 1;
+            }
+        }
+        assert!(met > 500 && apart > 500, "{met} {apart}");
     }
 
     #[test]
