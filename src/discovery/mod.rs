@@ -232,7 +232,7 @@ impl FontCollection {
                 Err(corrupt) => (Index::default(), CacheState::Discarded(corrupt)),
             },
         };
-        FontCollection::build(options, &old, state, None)
+        FontCollection::build(options, old, state, None)
     }
 
     /// Scans again against this collection's index, reading only files
@@ -241,7 +241,7 @@ impl FontCollection {
     pub fn rescan(&self) -> FontCollection {
         FontCollection::build(
             self.options.clone(),
-            &self.index,
+            self.index.clone(),
             CacheState::Previous,
             Some(self),
         )
@@ -253,7 +253,7 @@ impl FontCollection {
     /// of k family names.
     fn build(
         options: Options,
-        old: &Index,
+        old: Index,
         state: CacheState,
         previous: Option<&FontCollection>,
     ) -> FontCollection {
@@ -271,6 +271,7 @@ impl FontCollection {
         let mut seen = std::collections::HashSet::new();
         roots.retain(|root| seen.insert(root.clone()));
         let accept = |path: &Path| config.select.accepts_path(path);
+        let (old_files, old_directories) = (old.files.len(), old.directories.len());
         let (index, walk) = scan::walk(&roots, old, &accept);
         let mut report = ScanReport {
             walk,
@@ -283,8 +284,8 @@ impl FontCollection {
         // changes its directory's time, so the directory is listed.
         let changed = walk.read > 0
             || walk.listed > 0
-            || index.files.len() != old.files.len()
-            || index.directories.len() != old.directories.len()
+            || index.files.len() != old_files
+            || index.directories.len() != old_directories
             || !matches!(state, CacheState::Loaded | CacheState::Previous);
         if let (Some(dir), true) = (&options.cache, changed) {
             match cache::store(dir, &index) {
