@@ -194,13 +194,7 @@ fn on_the_gpu(batch: &RasterBatch, random: &mut Random) -> (Vec<Vec<u8>>, u64) {
     let [accumulate, resolve] = modules();
     let mut input = Vec::new();
     let tables = batch.words(&mut input);
-    let words = batch
-        .sequences
-        .iter()
-        .map(|sequence| (sequence.cells + sequence.words) as usize)
-        .max()
-        .unwrap_or(0);
-    let mut scratch: Vec<u32> = (0..words).map(|_| random.next() as u32).collect();
+    let mut scratch = scratch_noise(batch, random);
     let mut out = vec![Vec::new(); batch.jobs.len()];
     let mut ran = 0;
     for sequence in &batch.sequences {
@@ -230,6 +224,19 @@ fn on_the_gpu(batch: &RasterBatch, random: &mut Random) -> (Vec<Vec<u8>>, u64) {
         copy_coverage(batch, sequence, &scratch, &mut out);
     }
     (out, ran)
+}
+
+/// The scratch a run of `batch` starts from: just the words its largest
+/// sequence takes, each the next of `random`. O(s + w) for s sequences
+/// and w words.
+fn scratch_noise(batch: &RasterBatch, random: &mut Random) -> Vec<u32> {
+    let words = batch
+        .sequences
+        .iter()
+        .map(|sequence| (sequence.cells + sequence.words) as usize)
+        .max()
+        .unwrap_or(0);
+    (0..words).map(|_| random.next() as u32).collect()
 }
 
 /// Copies each job of `sequence` of `batch` with pixels out of `scratch`

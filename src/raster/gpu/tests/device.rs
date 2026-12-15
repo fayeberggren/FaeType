@@ -344,23 +344,20 @@ impl<'a> Kernels<'a> {
         }
         let mut input = Vec::new();
         let tables = batch.words(&mut input);
-        let words = batch
-            .sequences
-            .iter()
-            .map(|sequence| (sequence.cells + sequence.words) as usize)
-            .max()
-            .unwrap_or(0);
-        let noise: Vec<u32> = (0..words).map(|_| random.next() as u32).collect();
-        let mut buffers = Buffers::new(self.gpu, &input, &noise);
         for sequence in &batch.sequences {
             let plan = plan(sequence, tables);
-            for dispatch in plan.accumulate.clone().chain(plan.resolve.clone()) {
+            for dispatch in plan.accumulate.chain(plan.resolve) {
                 assert!(
                     dispatch.groups <= MAX_DEVICE_GROUPS,
                     "a dispatch of {} workgroups passes {MAX_DEVICE_GROUPS}",
                     dispatch.groups
                 );
             }
+        }
+        let noise = scratch_noise(batch, random);
+        let mut buffers = Buffers::new(self.gpu, &input, &noise);
+        for sequence in &batch.sequences {
+            let plan = plan(sequence, tables);
             let used = 4 * u64::from(sequence.cells + sequence.words);
             buffers.run(self.gpu, |commands, buffers| {
                 if plan.clear > 0 {
