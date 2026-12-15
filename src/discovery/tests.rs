@@ -814,8 +814,51 @@ fn walks_against_a_previous_index_as_from_nothing() {
     assert_eq!((stats.reused, stats.read, stats.listed), (4, 1, 1));
     // The second root removed, after everything else was met unchanged.
     fs::remove_dir_all(&roots[1]).unwrap();
-    let (index, stats) = walked(index);
+    let (mut index, stats) = walked(index);
     assert_eq!((stats.reused, stats.read, index.files.len()), (3, 0, 3));
+    // Times stored before the clock went back to within the racy window of
+    // them: the directory is listed and the file read again, and both are
+    // stored as unverified, to be checked again by the next walk.
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let since = future.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let (dir, path) = (&roots[0], root.path().join("one/a.ttf"));
+    for changed in [dir, &path] {
+        let changed = fs::File::open(changed).unwrap();
+        changed.set_modified(future).unwrap();
+    }
+    let stored = index.directories.iter_mut().find(|d| d.path == *dir);
+    stored.unwrap().mtime = since.as_nanos() as i64;
+    let file = index.files.iter_mut().find(|f| f.path() == path).unwrap();
+    file.mtime = since.as_nanos() as i64;
+    let (index, stats) = walked(index);
+    assert_eq!((stats.reused, stats.read, stats.listed), (2, 1, 1));
+    let stored = index.directories.iter().find(|d| d.path == *dir);
+    assert_eq!(stored.unwrap().mtime, scan::UNVERIFIED);
+    let file = index.files.iter().find(|f| f.path() == path).unwrap();
+    assert_eq!(file.mtime, scan::UNVERIFIED);
+}
+
+/// A start from a cache whose stored time the clock has not yet passed by
+/// the racy window, as after the clock was set back, reads the file again
+/// and writes the cache with the time unverified.
+#[test]
+fn reads_again_from_the_cache_what_the_clock_has_not_passed() {
+    let root = TempDir::new("clock");
+    collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "abc")))]);
+    let path = root.path().join("cache").join(cache::file_name());
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let file = root.path().join("fonts/a.ttf");
+    fs::File::open(&file).unwrap().set_modified(future).unwrap();
+    let mut index = cache::decode(&fs::read(&path).unwrap()).unwrap();
+    let since = future.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    index.files[0].mtime = since.as_nanos() as i64;
+    fs::write(&path, cache::encode(&index)).unwrap();
+    let warm = FontCollection::scan(options(root.path()));
+    assert_eq!(warm.report().cache, CacheState::Loaded);
+    assert_eq!((warm.report().walk.read, warm.report().walk.reused), (1, 0));
+    assert!(warm.report().cache_written);
+    let stored = cache::decode(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored.files[0].mtime, scan::UNVERIFIED);
 }
 
 #[test]

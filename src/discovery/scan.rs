@@ -14,8 +14,10 @@
 //! Timestamps are coarse: a file added in the clock tick its directory
 //! was listed in leaves the directory's time unchanged, and a file written
 //! twice in one tick keeps its time. So a directory or file modified within
-//! [`RACY`] of the walk is stored with the time [`UNVERIFIED`], which no
-//! later time equals, and the next walk lists or reads it again.
+//! [`RACY`] of the walk, or after it, is listed or read whatever time the
+//! previous index stores for it, as after the clock was set back, and is
+//! stored with the time [`UNVERIFIED`], which no later time equals, so that
+//! the next walk lists or reads it again.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -337,8 +339,9 @@ struct Prefix {
 
 /// Walks `roots` against the previous index `old`, reading only new or
 /// changed files; `accept` filters every file and directory below a root.
-/// While each directory and file the walk meets is the next of `old` and
-/// unchanged, it only counts them; from the first that is not, it keeps
+/// While each directory and file the walk meets is the next of `old`,
+/// unchanged and with a time a walk from nothing would keep, it only
+/// counts them; from the first that is not, it keeps
 /// that prefix of `old` and builds the rest after it, moving the entries
 /// of unchanged ones in. O(d + f) directory and file stats for d
 /// directories and f files, plus O(e log e) per listed directory of e
@@ -389,7 +392,9 @@ pub(crate) fn walk(
             let mtime = mtime(&meta);
             let next = same.and_then(|prefix| old.directories.get(prefix.directories));
             let in_prefix = next.is_some_and(|next| {
-                next.path.as_os_str() == dir.as_os_str() && next.mtime == mtime
+                next.path.as_os_str() == dir.as_os_str()
+                    && next.mtime == mtime
+                    && settled(mtime) == mtime
             });
             let entries = match same.as_mut() {
                 Some(prefix) if in_prefix => {
@@ -402,7 +407,7 @@ pub(crate) fn walk(
                         (old_directories, old_files) = split(&mut old, prefix, &mut totals);
                     }
                     match old_directories.take(&dir) {
-                        Some(old) if old.mtime == mtime => old.entries,
+                        Some(old) if old.mtime == mtime && settled(mtime) == mtime => old.entries,
                         _ => match list(&dir) {
                             Some(entries) => {
                                 stats.listed += 1;
@@ -433,7 +438,11 @@ pub(crate) fn walk(
                     Kind::File => {
                         if let Some(prefix) = same.as_mut() {
                             let next = old.files.get(prefix.files);
-                            if next.is_some_and(|file| unchanged(file, &dir, name, accept)) {
+                            let unchanged = |file: &FileEntry| {
+                                settled(file.mtime) == file.mtime
+                                    && unchanged(file, &dir, name, accept)
+                            };
+                            if next.is_some_and(unchanged) {
                                 stats.files += 1;
                                 stats.reused += 1;
                                 prefix.files += 1;
@@ -458,7 +467,8 @@ pub(crate) fn walk(
                     stats.rejected += 1;
                     continue;
                 }
-                let Some((mut file, read)) = visit_file(visit, &mut builder, &mut stats) else {
+                let visited = visit_file(visit, &settled, &mut builder, &mut stats);
+                let Some((mut file, read)) = visited else {
                     continue;
                 };
                 file.mtime = settled(file.mtime);
@@ -534,11 +544,12 @@ fn unchanged(file: &FileEntry, dir: &Path, name: &OsStr, accept: &dyn Fn(&Path) 
 
 /// The entry of the file `visit` names, with its faces when read: its
 /// previous entry, moved, without, when its size and modification time
-/// are unchanged, so that its faces are the previous index's; else its
-/// faces read anew. `None` when it cannot be read. O(as for
-/// [`record::read_file`]) when read.
+/// are unchanged and the time is one `settled` keeps, so that its faces
+/// are the previous index's; else its faces read anew. `None` when it
+/// cannot be read. O(as for [`record::read_file`]) when read.
 fn visit_file(
     visit: Visit,
+    settled: &dyn Fn(i64) -> i64,
     builder: &mut Builder,
     stats: &mut WalkStats,
 ) -> Option<(FileEntry, Option<Vec<FaceRecord>>)> {
@@ -553,7 +564,7 @@ fn visit_file(
     let (size, mtime) = (meta.len(), mtime(&meta));
     if visit
         .old()
-        .is_some_and(|file| file.size == size && file.mtime == mtime)
+        .is_some_and(|file| file.size == size && file.mtime == mtime && settled(mtime) == mtime)
     {
         stats.reused += 1;
         let old = match visit {
