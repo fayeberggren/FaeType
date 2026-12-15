@@ -365,7 +365,7 @@ pub(crate) fn closed_lines<P: Copy>(
     let mut line = |from: [i32; 2], to: [i32; 2]| {
         let extent = |a: i32, b: i32| (i64::from(b) - i64::from(a)).unsigned_abs();
         let (dx, dy) = (extent(from[0], to[0]), extent(from[1], to[1]));
-        long |= (dx | dy) > MAX_EXTENT as u64;
+        long |= dx.max(dy) > MAX_EXTENT as u64;
         work += CROSSING * (1 + dx.div_ceil(UNIT as u64) + dy.div_ceil(UNIT as u64));
         out.push(Line {
             x0: from[0],
@@ -443,7 +443,10 @@ pub fn push_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
 /// pieces.
 #[inline(never)]
 fn split_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
-    let (dx, dy) = (i64::from(b[0] - a[0]), i64::from(b[1] - a[1]));
+    let (dx, dy) = (
+        i64::from(b[0]) - i64::from(a[0]),
+        i64::from(b[1]) - i64::from(a[1]),
+    );
     let limit = i64::from(MAX_EXTENT);
     let pieces = ((dx.abs() + limit - 1) / limit)
         .max((dy.abs() + limit - 1) / limit)
@@ -1873,6 +1876,22 @@ pub mod tests {
                 .iter()
                 .all(|line| (line.x1 - line.x0).abs() <= MAX_EXTENT)
         );
+        // A line whose ends differ by more than 2³¹ units, taken exactly:
+        // 2¹⁴ pieces from end to end.
+        lines.clear();
+        let (a, b) = ([i32::MIN + 5, 0], [i32::MAX - 5, 3]);
+        push_line(&mut lines, a, b);
+        assert_eq!(lines.len(), 1 << 14);
+        assert_eq!((lines[0].x0, lines[0].y0), (a[0], a[1]));
+        let last = lines[lines.len() - 1];
+        assert_eq!((last.x1, last.y1), (b[0], b[1]));
+        for pair in lines.windows(2) {
+            assert_eq!((pair[0].x1, pair[0].y1), (pair[1].x0, pair[1].y0));
+        }
+        assert!(lines.iter().all(|line| {
+            let dx = i64::from(line.x1) - i64::from(line.x0);
+            (0..=i64::from(MAX_EXTENT)).contains(&dx)
+        }));
     }
 
     #[test]
