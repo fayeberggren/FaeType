@@ -198,7 +198,9 @@ pub struct FontCollection {
     config: Config,
     roots: Vec<PathBuf>,
     index: Index,
-    records: Vec<FaceRecord>,
+    /// The index's faces `<selectfont>` keeps, when it rejects any; else
+    /// the index's faces are the collection's.
+    selected: Option<Vec<FaceRecord>>,
     families: Families,
     loaded: Vec<OnceLock<Option<Arc<Face>>>>,
     /// The bytes of the files whose faces are loaded, by path.
@@ -213,7 +215,7 @@ type Shared = Arc<FileBytes>;
 impl std::fmt::Debug for FontCollection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FontCollection")
-            .field("faces", &self.records.len())
+            .field("faces", &self.records().len())
             .field("report", &self.report)
             .finish_non_exhaustive()
     }
@@ -294,21 +296,25 @@ impl FontCollection {
                 Err(error) => report.cache_error = Some(error.to_string()),
             }
         }
-        let mut records = Vec::with_capacity(index.faces.len());
-        for face in &index.faces {
-            if config.select.accepts_face(face) {
-                records.push(face.clone());
-            } else {
-                report.rejected_faces += 1;
-            }
-        }
-        let families = Families::new(&records);
+        let accepted: Vec<bool> = (index.faces.iter())
+            .map(|face| config.select.accepts_face(face))
+            .collect();
+        report.rejected_faces = accepted.iter().filter(|&&accepted| !accepted).count();
+        let selected = (report.rejected_faces > 0).then(|| {
+            let faces = index.faces.iter().zip(&accepted);
+            faces
+                .filter(|&(_, &accepted)| accepted)
+                .map(|(face, _)| face.clone())
+                .collect()
+        });
+        let records: &[FaceRecord] = selected.as_deref().unwrap_or(&index.faces);
+        let families = Families::new(records);
         // Faces already loaded carry over to the records reused from the
         // previous index.
         let carried: HashMap<_, Arc<Face>> = previous
             .map(|previous| {
                 previous
-                    .records
+                    .records()
                     .iter()
                     .zip(&previous.loaded)
                     .filter_map(|(face, loaded)| Some((face.identity(), loaded.get()?.clone()?)))
@@ -330,7 +336,7 @@ impl FontCollection {
             config,
             roots,
             index,
-            records,
+            selected,
             families,
             loaded,
             files: Mutex::new(HashMap::new()),
@@ -344,7 +350,7 @@ impl FontCollection {
     /// scan, or does not parse, the failure logged once. O(file bytes + as
     /// for [`Face::parse`]) once.
     pub fn face(&self, id: FaceId) -> Option<Arc<Face>> {
-        let record = self.records.get(id.0 as usize)?;
+        let record = self.records().get(id.0 as usize)?;
         self.loaded[id.0 as usize]
             .get_or_init(|| {
                 let loaded = self.file_bytes(record).and_then(|bytes| {

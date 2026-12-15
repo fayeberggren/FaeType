@@ -752,7 +752,7 @@ impl FontCollection {
     /// The faces filed under `family`, in collection order. O(log n) for
     /// the family index's n names.
     pub fn family(&self, family: &str) -> &[FaceId] {
-        self.families.get(&self.records, family)
+        self.families.get(self.records(), family)
     }
 
     /// Whether face `id` has not failed to load; CSS treats a face whose
@@ -769,7 +769,7 @@ impl FontCollection {
             faces
                 .iter()
                 .filter(|&&id| self.usable(id))
-                .map(|&id| (id, &self.records[id.0 as usize])),
+                .map(|&id| (id, &self.records()[id.0 as usize])),
             query,
         )
     }
@@ -778,7 +778,7 @@ impl FontCollection {
     /// rendering. O(as for [`rules::substitute`]).
     fn finish(&self, pattern: &Pattern, selected: Selected) -> Match {
         let (face, weight, width, slope) = selected;
-        let record = &self.records[face.0 as usize];
+        let record = &self.records()[face.0 as usize];
         let mut font = Pattern {
             family: record.family_names().map(str::to_owned).collect(),
             weight: Some(rules::fontconfig_weight(weight)),
@@ -960,7 +960,7 @@ impl FontCollection {
                 .enumerate()
                 .collect();
             faces.sort_by_key(|&(order, (face, ..))| {
-                (rank(&self.records[face.0 as usize], tags), order)
+                (rank(&self.records()[face.0 as usize], tags), order)
             });
             faces.into_iter().map(|(_, selected)| selected).collect()
         };
@@ -984,28 +984,28 @@ impl FontCollection {
         let first = steps
             .into_iter()
             .flatten()
-            .find(|(face, ..)| covers(&self.records[face.0 as usize], cluster));
+            .find(|(face, ..)| covers(&self.records()[face.0 as usize], cluster));
         if let Some(selected) = first {
             return Some(self.finish(&pattern, selected));
         }
         // Any face: the best ranked first covering face's family, narrowed
         // by style among its covering faces.
         let (first, _) = self
-            .records
+            .records()
             .iter()
             .enumerate()
             .filter(|&(id, face)| self.usable(FaceId(id as u32)) && covers(face, cluster))
             .min_by_key(|&(id, face)| (rank(face, tags), id))?;
-        let record = &self.records[first];
+        let record = &self.records()[first];
         let name = record.family_names().next();
         let ids = name
-            .map(|name| self.families.get(&self.records, name))
+            .map(|name| self.families.get(self.records(), name))
             .filter(|ids| !ids.is_empty());
         let family: Vec<(FaceId, &FaceRecord)> = match ids {
             Some(ids) => ids
                 .iter()
                 .filter(|&&id| self.usable(id))
-                .map(|&id| (id, &self.records[id.0 as usize]))
+                .map(|&id| (id, &self.records()[id.0 as usize]))
                 .filter(|(_, face)| covers(face, cluster))
                 .collect(),
             None => vec![(FaceId(first as u32), record)],
@@ -1017,7 +1017,12 @@ impl FontCollection {
     /// Every face record the collection holds, in collection order, which
     /// [`FaceId`]s index.
     pub fn faces(&self) -> &[FaceRecord] {
-        &self.records
+        self.records()
+    }
+
+    /// The faces `<selectfont>` keeps, which [`FaceId`]s index.
+    pub(crate) fn records(&self) -> &[FaceRecord] {
+        self.selected.as_deref().unwrap_or(&self.index.faces)
     }
 }
 
