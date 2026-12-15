@@ -124,14 +124,15 @@ pub fn outline(
     work: &mut Work,
 ) -> Result<Info> {
     let (info, phantoms) = load(source, glyph, coords, scratch, work)?;
-    // The mapping adds its offset to each coordinate first, so as the
-    // offset, the shift moves each point as adding it to each would; a
-    // shift of either zero leaves the pen's offset, 0 for every caller.
+    // Each point moves before the pen maps it, so implied points lie
+    // midway between the moved points.
     let shift = -phantoms[0][0];
-    let mut mapping = pen.mapping;
     if shift != 0.0 {
-        mapping.offset = [shift, 0.0];
+        for point in &mut scratch.points {
+            point[0] += shift;
+        }
     }
+    let mapping = pen.mapping;
     let scratch = &mut *scratch;
     let (points, flags) = (&scratch.points[..], &scratch.flags[..]);
     if mapping.keeps(points) {
@@ -1189,6 +1190,54 @@ pub mod tests {
         )
         .unwrap();
         assert_eq!(out[0], Command::Move([30.0, 0.0]));
+    }
+
+    #[test]
+    fn makes_implied_points_from_the_moved_points() {
+        // Glyph 0's off-curve points at x 1297 and 1073 scaled by
+        // 9997/16384 in glyph 1, whose bearing of 252 moves it right by
+        // 252: the implied point between them lies midway between the
+        // moved points, which rounds otherwise than moving their midpoint.
+        let base = simple_glyph(
+            &[vec![
+                (0, 0, true),
+                (1297, 0, false),
+                (1073, 100, false),
+                (0, 100, true),
+            ]],
+            false,
+        );
+        let scaled = composite(&[(0, ARGS_ARE_XY_VALUES | WE_HAVE_A_SCALE, [0, 0], vec![9997])]);
+        let (glyf, loca, mut hmtx) = tables(&[base, scaled]);
+        hmtx[6..8].copy_from_slice(&252i16.to_be_bytes());
+        let source = Source {
+            glyf: &glyf,
+            loca: Loca::new(&loca, false, 2).unwrap(),
+            hmtx: Metrics::new(&hmtx, 2).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+        let mut out = Vec::new();
+        let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+        let mut work = Work::new(MAX_WORK);
+        outline(
+            &source,
+            1,
+            &[],
+            &mut Scratch::default(),
+            &mut pen,
+            &mut work,
+        )
+        .unwrap();
+        let scale = 9997.0 / 16384.0;
+        let (a, b) = (1297.0 * scale + 252.0, 1073.0 * scale + 252.0);
+        let implied = (a + b) * 0.5;
+        assert_ne!(implied, (1297.0 * scale + 1073.0 * scale) * 0.5 + 252.0);
+        assert_eq!(
+            out[1],
+            Command::Quad([a, 0.0], [implied, 100.0 * scale * 0.5])
+        );
     }
 
     #[test]

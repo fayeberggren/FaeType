@@ -82,8 +82,7 @@ pub struct Mapping {
     /// coordinate maps to itself plus 0, as `apply` computes it.
     identity: bool,
     limit: f32,
-    /// A shift in font units: the accent's under `seac`, and a `glyf`
-    /// outline's move to its left phantom point.
+    /// A shift in font units, which `seac` applies to its accent.
     pub offset: Point,
 }
 
