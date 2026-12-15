@@ -346,6 +346,9 @@ pub struct GlyphCache {
     pages: Vec<Page>,
     /// The entries, by their keys' hashes under `seed`.
     entries: Table<Entry>,
+    /// What colour glyphs drew instead of their pictures, by their
+    /// coverage keys' hashes under `seed`.
+    fallbacks: Table<glyph::Fallback>,
     seed: Seed,
     frame: u64,
     cleared: Vec<usize>,

@@ -271,7 +271,6 @@ impl<T> Default for Table<T> {
 }
 
 impl<T> Table<T> {
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.len
     }

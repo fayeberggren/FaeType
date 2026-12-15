@@ -515,11 +515,13 @@ impl Shown {
 }
 
 /// A colour glyph past a limit draws its outline under its own key, found
-/// in the next frame; one that paints nothing draws nothing; one whose
-/// bitmaps all fail without an outline draws `.notdef`'s.
+/// in the next frame, and, where its outline is larger than an entry, its
+/// strips without another attempt at its picture; one that paints nothing
+/// draws nothing, remembered too; one whose bitmaps all fail without an
+/// outline draws `.notdef`'s, under `.notdef`'s key.
 #[test]
 fn colour_glyphs_fall_back_as_the_design_says() {
-    let mut deep = P::Glyph(2, Box::new(P::Solid(0, 0x4000)));
+    let mut deep = P::Glyph(1, Box::new(P::Solid(0, 0x4000)));
     for _ in 0..63 {
         deep = P::Translate(0, 0, Box::new(deep));
     }
@@ -533,16 +535,28 @@ fn colour_glyphs_fall_back_as_the_design_says() {
         outline.clone_pixels(),
         direct_outline(&face, 1, &style(40, 0)).unwrap()
     );
+    assert_eq!(pages.atlas.fallbacks.len(), 1);
     pages.begin_frame();
     let mut scratch = Scratch::default();
     let found = pages
         .atlas
         .glyph(&face, 1, &style(40, 0), &mut scratch, &mut |_, _| true);
     assert!(matches!(found, Drawn::Entry(slot) if Some(slot) == outline.slot));
+    // At 300 px its outline draws as strips, each time from what the cache
+    // remembers: an attempt at the picture would remember it twice.
+    let large = style(1200, 0);
+    for _ in 0..2 {
+        let strips = pages.draw(&face, 1, &large).unwrap();
+        assert_eq!(strips, direct_outline(&face, 1, &large).unwrap());
+        assert_eq!(pages.atlas.fallbacks.len(), 2);
+    }
     // An unbounded graph without a clip box.
-    assert_eq!(pages.draw(&face, 2, &style(40, 0)), None);
+    for _ in 0..2 {
+        assert_eq!(pages.draw(&face, 2, &style(40, 0)), None);
+        assert_eq!(pages.atlas.fallbacks.len(), 3);
+    }
     // A corrupt CBDT image for a glyph without an outline: `.notdef`'s
-    // outline under the glyph's own key.
+    // outline, under its own key.
     let mut corrupt = solid(4, 4, [255, 0, 0]);
     let last = corrupt.len() - 20;
     corrupt[last] ^= 0xff;
@@ -552,14 +566,16 @@ fn colour_glyphs_fall_back_as_the_design_says() {
         vec![(2, format17(4, 4, 0, 4, 4, &corrupt))],
     )];
     let face = instance(cbdt_face(vec![(20, 32, strike)]));
-    let drawn = pages
-        .atlas
-        .glyph(&face, 2, &style(80, 0), &mut scratch, &mut |_, _| true);
-    let Drawn::Outline(outline) = drawn else {
-        panic!("{drawn:?}");
-    };
-    assert_eq!(outline.glyph, 0);
-    assert!(matches!(outline.key(), Key::Glyph { glyph: 2, .. }));
+    for _ in 0..2 {
+        let drawn = pages
+            .atlas
+            .glyph(&face, 2, &style(80, 0), &mut scratch, &mut |_, _| true);
+        let Drawn::Outline(outline) = drawn else {
+            panic!("{drawn:?}");
+        };
+        assert!(matches!(outline.key(), Key::Glyph { glyph: 0, .. }));
+        assert_eq!(pages.atlas.fallbacks.len(), 4);
+    }
 }
 
 /// A picture larger than an entry draws as an image of its own size each
