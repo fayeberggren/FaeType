@@ -337,14 +337,20 @@ fn level() -> (&'static str, &'static str, Vec<&'static str>) {
 const V3_COMMAND: &str = "RUSTFLAGS=\"-C target-cpu=x86-64-v3\" cargo test --release --test \
                           budgets --target-dir target/x86-64-v3";
 
+/// The command that measures the `armv8.2-a` rows: a build with the two
+/// features that set them apart from `armv8-a`, in a target directory of
+/// its own.
+const ARMV8_2_COMMAND: &str = "RUSTFLAGS=\"-C target-feature=+dotprod,+fp16\" cargo test --release \
+                               --test budgets --target-dir target/armv8.2-a";
+
 /// The other level of this build's architecture, which a build for it
 /// measures, and how; `None` where there is none. O(1).
 fn other_level(level: &str) -> Option<(&'static str, &'static str)> {
     match level {
         "x86-64-v2" => Some(("x86-64-v3", V3_COMMAND)),
         "x86-64-v3" => Some(("x86-64-v2", "cargo test --release --test budgets")),
-        "armv8-a" => Some(("armv8.2-a", "a build for it")),
-        "armv8.2-a" => Some(("armv8-a", "a build for it")),
+        "armv8-a" => Some(("armv8.2-a", ARMV8_2_COMMAND)),
+        "armv8.2-a" => Some(("armv8-a", "cargo test --release --test budgets")),
         _ => None,
     }
 }
@@ -571,6 +577,10 @@ fn main() -> ExitCode {
                 continue;
             }
         };
+        if let Err(reason) = counter.trouble() {
+            println!("budgets: not run: {reason}");
+            return ExitCode::SUCCESS;
+        }
         if measured.values.is_empty() {
             println!(
                 "budgets: {}: not run: its data holds no input of its kind",
@@ -643,10 +653,6 @@ fn main() -> ExitCode {
             row.key,
             if over { " over" } else { "" }
         ));
-    }
-    if counter.multiplexed() {
-        println!("budgets: not run: the kernel multiplexed the instruction counter");
-        return ExitCode::SUCCESS;
     }
     println!("budgets: this run's {level} rows for {BUDGET_FILE}:");
     for line in &measured_rows {

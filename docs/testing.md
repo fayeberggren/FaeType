@@ -78,9 +78,13 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release --test budgets --target
 measures `x86-64-v3`, in a target directory of its own so that the
 `x86-64-v2` build stays. It prints each row's P99 with the mean of each part
 of its samples, then the rows of `tests/data/budgets.txt` this run
-measured. In a debug build, or where the kernel refuses or multiplexes the
-instruction counter, it prints `budgets: not run: …` and exits with status
-0. The file holds for the Rust toolchain and C library it names; after an
+measured. In a debug build, where the kernel refuses or multiplexes the instruction
+counter, or where the counter counts nothing on the core it runs on (such as
+a little core of an ARM CPU whose big cores' PMU takes the event: pin the run
+to the big cores with `taskset`), it prints `budgets: not run: …` before any
+row and exits with status 0. On AArch64, the plain build measures `armv8-a`
+and `RUSTFLAGS="-C target-feature=+dotprod,+fp16" cargo test --release --test
+budgets --target-dir target/armv8.2-a` measures `armv8.2-a`. The file holds for the Rust toolchain and C library it names; after an
 update of either, or a change to a measured row's code, run each level's
 command three times, keep each row's highest value, and update the factors
 of design.md's Budgets Measured columns and its Status row.

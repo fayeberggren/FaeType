@@ -146,6 +146,9 @@ pub struct Counter {
     /// Whether any span ran while the kernel multiplexed the counter, which
     /// leaves its count short.
     multiplexed: Cell<bool>,
+    /// Whether any span ran while the counter counted nothing at all, as on
+    /// a core whose PMU does not take the event.
+    stopped: Cell<bool>,
 }
 
 impl Counter {
@@ -157,9 +160,11 @@ impl Counter {
             fd: sys::open()?,
             overhead: 0,
             multiplexed: Cell::new(false),
+            stopped: Cell::new(false),
         };
         sys::read_counter(counter.fd)?;
         counter.overhead = (0..1000).map(|_| counter.count(|| ()).0).min().unwrap_or(0);
+        counter.trouble()?;
         Ok(counter)
     }
 
@@ -168,15 +173,31 @@ impl Counter {
         let before = sys::read_counter(self.fd).expect("the counter read before");
         let result = black_box(f());
         let after = sys::read_counter(self.fd).expect("the counter read after");
-        if after[1] - before[1] != after[2] - before[2] {
+        let (enabled, running) = (after[1] - before[1], after[2] - before[2]);
+        if running == 0 && enabled > 0 {
+            self.stopped.set(true);
+        } else if running != enabled {
             self.multiplexed.set(true);
         }
         ((after[0] - before[0]).saturating_sub(self.overhead), result)
     }
 
-    /// Whether a span ran while the counter was multiplexed.
-    pub fn multiplexed(&self) -> bool {
-        self.multiplexed.get()
+    /// Why the counts so far cannot be trusted, if they cannot: a span ran
+    /// while the counter counted nothing, or while the kernel multiplexed
+    /// it.
+    pub fn trouble(&self) -> Result<(), String> {
+        if self.stopped.get() {
+            return Err(
+                "the instruction counter counted nothing on this CPU; on a CPU with \
+                        cores of more than one kind, run on the cores whose PMU counts \
+                        instructions, such as with taskset"
+                    .into(),
+            );
+        }
+        if self.multiplexed.get() {
+            return Err("the kernel multiplexed the instruction counter".into());
+        }
+        Ok(())
     }
 }
 
