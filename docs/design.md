@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 8 take 1.2 to 5.8 times their ceilings at `x86-64-v3` and 8 take 1.3 to 5.9 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 8 take 1.2 to 5.8 times their ceilings at `x86-64-v3` and 8 take 1.2 to 5.9 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -704,7 +704,7 @@ picture may span 2 em a side; from 3197 px its picture's 2³⁰ pixel operations
 are the smaller. The work counts 8 units (`raster::CROSSING`) for each cell a
 line's walk may cross, at most the rows it spans and the column boundaries it
 crosses, ⌈|dy|⌉ + 1 and ⌈|dx|⌉ pixels by its extents, since walking a cell
-retires about 80 to 100 instructions and resolving one 14 to 33 in the scalar reference and 3 to 15 through the SIMD kernels; and 1 for each cell
+retires about 80 to 100 instructions and resolving one 14 to 33 in the scalar reference and 2 to 15 through the SIMD kernels; and 1 for each cell
 its jobs clear and resolve, 16 a pixel when supersampled: the raster's own when
 both its sides fit an atlas entry, even where it draws as strips, else its
 strips' tiles, with 8 for each line a strip walks, the strips the producer then
@@ -854,9 +854,9 @@ cell buffer and stays scalar.
 |---|---|
 | Choice | `simd::Kernel::chosen`: AVX2 where it and the AVX and SSE levels below it are detected, else SSE4.2 where SSE4.2, SSE4.1, SSSE3, and SSE3 are, else the scalar `raster::resolve`; NEON on AArch64, which the build enables; fixed for the process on first use. Before that, `Kernel::choose` fixes another kernel the CPU runs, as `tests/budgets/` does to measure a lower level's kernel; afterwards it returns false and changes nothing. `CpuRasterizer` resolves through it. A `Kernel` is made only after its detection; `Kernel::supported` lists those the CPU runs, which tests call directly |
 | Resolve | Per row, each vector of 8 cells (AVX2) or 4 (SSE4.2, NEON) takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane. Nonzero coverage is `min(abs(s), FULL)`; even-odd is `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold. A supersampled row adds its 4 subrows' values lane by lane, then each pixel's 4 lanes by horizontal adds. The scale to 8 bits is `(v × 255 + (1 << (k − 1))) >> k`, k = 16, or 20 for a supersampled pixel's 16 values |
-| Empty runs | In the x86 kernels, a whole step of a single-sampled row, 8 cells (AVX2) or 4 (SSE4.2), whose cells are all 0 leaves the sum as it was, so its pixels repeat the coverage of the row's last pixel before them, or of its starting sum; a row's last cells, fewer than a step's, always compute |
+| Empty runs | In the x86 kernels, a whole step of a single-sampled row, 8 cells (AVX2) or 4 (SSE4.2), whose cells are all 0 leaves the sum as it was, so its pixels repeat the coverage of the row's last pixel before them, or of its starting sum; a row's last cells, fewer than a step's, always compute. In a supersampled step, a subrow's vector of cells that are all 0 takes the coverage of the subrow's sum, kept since the sum last moved |
 | Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
-| Tails | A row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped; a single-sampled AVX2 row loads them masked |
+| Tails | A single-sampled row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped, AVX2 loading them masked; a supersampled row's last pixels, fewer than a step's, run two at a time in AVX2, then one at a time, each pixel's subrow one vector of 4 cells |
 | Exactness | The reference's 32-bit arithmetic, wrapping where it wraps, with the additions in another order, which integer addition does not see |
 
 Retired instructions per pixel resolved, over the 62 letters and digits of
@@ -865,15 +865,18 @@ pixel:
 
 | Kernel | 16 px | 16 px, supersampled | 64 px | 64 px, supersampled |
 |---|---|---|---|---|
-| Scalar | 45.7 | 227.7 | 42.1 | 224.1 |
-| SSE4.2 | 18.9 | 92.9 | 8.2 | 72.0 |
-| AVX2 | 14.6 | 74.5 | 6.0 | 50.3 |
+| Scalar | 45.6 | 227.6 | 42.1 | 224.1 |
+| SSE4.2 | 14.7 | 70.3 | 6.8 | 45.9 |
+| AVX2 | 11.7 | 51.3 | 5.3 | 32.0 |
 
-With AVX2, a whole job, its accumulation included, retires 20.7 % fewer at
-16 px, 32.0 % fewer supersampled, and 56.5 % and 60.5 % fewer at 64 px.
-Repeating empty runs saves 26 % to 27 % of resolving the strips of a 512 px
-glyph, whose rows are long and sparse, and costs 6 % to 7 % of a 16 px
-glyph's, whose short rows hold few.
+With AVX2, a whole job, its accumulation included, retires 22.4 % fewer at
+16 px, 36.6 % fewer supersampled, and 57.6 % and 66.5 % fewer at 64 px.
+Repeating empty runs saves 32 % (SSE4.2) and 19 % (AVX2) of resolving the
+strips of the 512 px glyphs of the budgets' Latin sentences, whose rows are
+long and sparse, and costs 7 % and 13 % of a 16 px glyph's, whose short
+rows hold few. Taking empty supersampled vectors' coverage from their
+subrow's sum saves 31 % and 25 % at 64 px and changes 16 px by −2 % and
++2 %.
 
 ### Atlas
 
@@ -1132,7 +1135,7 @@ lowered. What the rows count beyond their names:
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | within (0.6 ×) | within (0.5 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 4.2 × over | 3.6 × over |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 1.5 × over | 1.3 × over |
-| Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 1.7 × over | 1.3 × over |
+| Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 1.6 × over | 1.2 × over |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 2.8 × over | 3.0 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0.9 ×) | within (0.97 ×) |

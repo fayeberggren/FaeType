@@ -5,44 +5,65 @@
 //! lane, which then moves on by the vector's total, so each vector's sums
 //! wait on the one before by a single add. A supersampled row adds its four
 //! subrows' coverage lane by lane, then each pixel's four lanes by
-//! horizontal adds. A row's last cells, fewer than a step's worth, run as
-//! one more step padded with zeros, whose extra lanes are dropped: a
-//! single-sampled AVX2 row loads them masked, the others copy them into a
-//! zeroed block. In a single-sampled row, a whole step whose cells are all
-//! 0 leaves the sum as it was, so its pixels repeat the coverage of the
-//! last pixel before them, or of the row's starting sum; the last step
-//! always computes.
+//! horizontal adds. A single-sampled row's last cells, fewer than a step's
+//! worth, run as one more step padded with zeros, whose extra lanes are
+//! dropped: AVX2 loads them masked, SSE4.2 copies them into a zeroed
+//! block. A supersampled row's last pixels, fewer than a step's, run two
+//! at a time (AVX2), then one, each pixel's subrow 4 cells. A job's rows
+//! run through one loop chosen for its sampling and fill rule.
+//!
+//! Cells that are all 0 leave the sum as it was. In a single-sampled row,
+//! a whole step of them repeats the coverage of the last pixel before them,
+//! or of the row's starting sum; the last step always computes. In a
+//! supersampled step, a subrow's vector of them takes the coverage of the
+//! subrow's sum, kept since the sum last moved.
 
 use std::arch::x86_64::*;
 
-use super::{row, subrows};
+use super::subrows;
 use crate::raster::{FULL, FillRule, Job};
 
 /// [`crate::raster::resolve`] in AVX2. O(p) for p raster pixels.
 #[target_feature(enable = "avx2")]
 pub(super) fn resolve_avx2(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
+    match (job.supersample, job.rule) {
+        (false, FillRule::NonZero) => avx2_job::<false>(job, cells, out, stride),
+        (false, FillRule::EvenOdd) => avx2_job::<true>(job, cells, out, stride),
+        (true, FillRule::NonZero) => avx2_supersampled_job::<false>(job, cells, out, stride),
+        (true, FillRule::EvenOdd) => avx2_supersampled_job::<true>(job, cells, out, stride),
+    }
+}
+
+/// [`resolve_avx2`] of a single-sampled job, under even-odd when
+/// `EVEN_ODD`, else nonzero. O(p) for p raster pixels.
+#[target_feature(enable = "avx2")]
+fn avx2_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
     let start = job.winding * FULL;
-    // The coverage byte of the sum a single-sampled row starts from.
-    let first = |even_odd| {
-        let (zero, mut carry) = (_mm256_setzero_si256(), _mm256_set1_epi32(start));
-        match even_odd {
-            false => avx2_pixels::<false>(zero, &mut carry)[0],
-            true => avx2_pixels::<true>(zero, &mut carry)[0],
-        }
-    };
-    let first = if job.supersample {
-        0
-    } else {
-        first(job.rule == FillRule::EvenOdd)
-    };
-    for y in 0..job.height as usize {
-        let (cells, coverage) = row(job, cells, out, stride, y);
-        match (job.supersample, job.rule) {
-            (false, FillRule::NonZero) => avx2_row::<false>(cells, coverage, start, first),
-            (false, FillRule::EvenOdd) => avx2_row::<true>(cells, coverage, start, first),
-            (true, FillRule::NonZero) => avx2_supersampled_row::<false>(cells, coverage, start),
-            (true, FillRule::EvenOdd) => avx2_supersampled_row::<true>(cells, coverage, start),
-        }
+    // The coverage byte of the sum each row starts from.
+    let zero = _mm256_setzero_si256();
+    let first = avx2_pixels::<EVEN_ODD>(zero, &mut _mm256_set1_epi32(start))[0];
+    let width = job.width as usize;
+    let rows = cells[..width * job.height as usize].chunks_exact(width);
+    for (y, cells) in rows.enumerate() {
+        avx2_row::<EVEN_ODD>(cells, &mut out[y * stride..][..width], start, first);
+    }
+}
+
+/// [`resolve_avx2`] of a supersampled job, under even-odd when
+/// `EVEN_ODD`, else nonzero. O(p) for p raster pixels.
+#[target_feature(enable = "avx2")]
+fn avx2_supersampled_job<const EVEN_ODD: bool>(
+    job: &Job,
+    cells: &[i32],
+    out: &mut [u8],
+    stride: usize,
+) {
+    let start = job.winding * FULL;
+    let width = job.width as usize;
+    let span = width * 16;
+    let rows = cells[..span * job.height as usize].chunks_exact(span);
+    for (y, cells) in rows.enumerate() {
+        avx2_supersampled_row::<EVEN_ODD>(cells, &mut out[y * stride..][..width], start);
     }
 }
 
@@ -54,18 +75,20 @@ pub(super) fn resolve_avx2(job: &Job, cells: &[i32], out: &mut [u8], stride: usi
 #[target_feature(enable = "avx2")]
 fn avx2_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: i32, first: u8) {
     let mut carry = _mm256_set1_epi32(start);
-    let mut last = first;
+    // The last coverage byte, in each byte of a word.
+    let mut last = u64::from(first) * 0x0101_0101_0101_0101;
     let mut chunks = cells.chunks_exact(8);
     let mut bytes = out.chunks_exact_mut(8);
     for (cells, bytes) in (&mut chunks).zip(&mut bytes) {
         let cells = avx2_load(cells);
-        if _mm256_testz_si256(cells, cells) == 0 {
-            let coverage = avx2_pixels::<EVEN_ODD>(cells, &mut carry);
-            last = coverage[7];
-            bytes.copy_from_slice(&coverage);
+        let coverage = if _mm256_testz_si256(cells, cells) == 0 {
+            let coverage = u64::from_le_bytes(avx2_pixels::<EVEN_ODD>(cells, &mut carry));
+            last = (coverage >> 56) * 0x0101_0101_0101_0101;
+            coverage
         } else {
-            bytes.copy_from_slice(&[last; 8]);
-        }
+            last
+        };
+        bytes.copy_from_slice(&coverage.to_le_bytes());
     }
     let rest = chunks.remainder();
     if !rest.is_empty() {
@@ -78,11 +101,12 @@ fn avx2_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: i32, fir
 
 /// The coverage bytes of a supersampled row of `cells`, its four subrows
 /// in turn, one per 4 × 4 cells, into `out`, each subrow's sums starting
-/// from `start`, under even-odd when `EVEN_ODD`, else nonzero. O(n) for n
-/// cells.
+/// from `start`, under even-odd when `EVEN_ODD`, else nonzero: 8 pixels a
+/// step, then 2, then the last one alone. O(n) for n cells.
 #[target_feature(enable = "avx2")]
 fn avx2_supersampled_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: i32) {
     let mut carries = [_mm256_set1_epi32(start); 4];
+    let mut filled = [avx2_fill::<EVEN_ODD>(carries[0]); 4];
     let mut subrows = subrows(cells, 32);
     let mut bytes = out.chunks_exact_mut(8);
     for bytes in &mut bytes {
@@ -90,17 +114,31 @@ fn avx2_supersampled_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], st
             let cells = chunks.next().expect("32 cells per 8 pixels");
             <&[i32; 32]>::try_from(cells).expect("32 cells")
         });
-        bytes.copy_from_slice(&avx2_block::<EVEN_ODD>(block, &mut carries));
+        bytes.copy_from_slice(&avx2_block::<EVEN_ODD>(block, &mut carries, &mut filled));
     }
-    let rest = bytes.into_remainder();
-    if !rest.is_empty() {
-        let mut padded = [[0; 32]; 4];
-        for (padded, chunks) in padded.iter_mut().zip(&subrows) {
-            let cells = chunks.remainder();
-            padded[..cells.len()].copy_from_slice(cells);
+    // The rest, fewer than 8 pixels, 2 a step, each pixel's subrow a half
+    // of a vector.
+    let rest = subrows.each_ref().map(|chunks| chunks.remainder());
+    let mut pairs = rest.map(|cells| cells.chunks_exact(8));
+    let mut bytes = bytes.into_remainder().chunks_exact_mut(2);
+    for bytes in &mut bytes {
+        let mut total = _mm256_setzero_si256();
+        for (cells, carry) in pairs.each_mut().into_iter().zip(&mut carries) {
+            let cells = avx2_load(cells.next().expect("8 cells per 2 pixels"));
+            let coverage = avx2_fill::<EVEN_ODD>(avx2_sums(cells, carry));
+            total = _mm256_add_epi32(total, coverage);
         }
-        let coverage = avx2_block::<EVEN_ODD>(padded.each_ref(), &mut carries);
-        rest.copy_from_slice(&coverage[..rest.len()]);
+        // Each half's sum in its first lane.
+        let sums = _mm256_hadd_epi32(total, total);
+        let sums = _mm256_hadd_epi32(sums, sums);
+        let lanes = avx2_scale::<20>(sums);
+        bytes[0] = _mm256_extract_epi32::<0>(lanes) as u8;
+        bytes[1] = _mm256_extract_epi32::<4>(lanes) as u8;
+    }
+    if let [byte] = bytes.into_remainder() {
+        let mut carries = carries.map(|carry| _mm256_castsi256_si128(carry));
+        let cells = pairs.each_ref().map(|chunks| chunks.remainder());
+        *byte = sse_pixel::<EVEN_ODD>(cells, &mut carries);
     }
 }
 
@@ -113,18 +151,28 @@ fn avx2_pixels<const EVEN_ODD: bool>(cells: __m256i, carry: &mut __m256i) -> [u8
 }
 
 /// The coverage bytes of 8 supersampled pixels from their four subrows' 32
-/// cells each, `carries` holding each subrow's sum before them. O(1).
+/// cells each, `carries` holding each subrow's sum before them and `filled`
+/// its coverage, in every lane. 8 cells that are all 0 leave the sum as it
+/// was, so their coverage is `filled`'s. O(1).
 #[target_feature(enable = "avx2")]
 fn avx2_block<const EVEN_ODD: bool>(
     subrows: [&[i32; 32]; 4],
     carries: &mut [__m256i; 4],
+    filled: &mut [__m256i; 4],
 ) -> [u8; 8] {
     // `totals[k]` sums the subrows' coverage of pixel 2k in its low half
     // and of pixel 2k + 1 in its high half, a lane per cell.
     let mut totals = [_mm256_setzero_si256(); 4];
-    for (cells, carry) in subrows.into_iter().zip(carries) {
+    for ((cells, carry), filled) in subrows.into_iter().zip(carries).zip(filled) {
         for (total, cells) in totals.iter_mut().zip(cells.chunks_exact(8)) {
-            let coverage = avx2_fill::<EVEN_ODD>(avx2_sums(avx2_load(cells), carry));
+            let cells = avx2_load(cells);
+            let coverage = if _mm256_testz_si256(cells, cells) == 0 {
+                let coverage = avx2_fill::<EVEN_ODD>(avx2_sums(cells, carry));
+                *filled = avx2_fill::<EVEN_ODD>(*carry);
+                coverage
+            } else {
+                *filled
+            };
             *total = _mm256_add_epi32(*total, coverage);
         }
     }
@@ -216,28 +264,41 @@ fn avx2_bytes(lanes: __m256i) -> [u8; 8] {
 /// [`crate::raster::resolve`] in SSE4.2. O(p) for p raster pixels.
 #[target_feature(enable = "sse4.2")]
 pub(super) fn resolve_sse42(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
+    match (job.supersample, job.rule) {
+        (false, FillRule::NonZero) => sse_job::<false>(job, cells, out, stride),
+        (false, FillRule::EvenOdd) => sse_job::<true>(job, cells, out, stride),
+        (true, FillRule::NonZero) => sse_supersampled_job::<false>(job, cells, out, stride),
+        (true, FillRule::EvenOdd) => sse_supersampled_job::<true>(job, cells, out, stride),
+    }
+}
+
+/// [`avx2_job`] over 4 lanes. O(p) for p raster pixels.
+#[target_feature(enable = "sse4.2")]
+fn sse_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
     let start = job.winding * FULL;
-    // The coverage byte of the sum a single-sampled row starts from.
-    let first = |even_odd| {
-        let (zero, mut carry) = (_mm_setzero_si128(), _mm_set1_epi32(start));
-        match even_odd {
-            false => sse_pixels::<false>(zero, &mut carry)[0],
-            true => sse_pixels::<true>(zero, &mut carry)[0],
-        }
-    };
-    let first = if job.supersample {
-        0
-    } else {
-        first(job.rule == FillRule::EvenOdd)
-    };
-    for y in 0..job.height as usize {
-        let (cells, coverage) = row(job, cells, out, stride, y);
-        match (job.supersample, job.rule) {
-            (false, FillRule::NonZero) => sse_row::<false>(cells, coverage, start, first),
-            (false, FillRule::EvenOdd) => sse_row::<true>(cells, coverage, start, first),
-            (true, FillRule::NonZero) => sse_supersampled_row::<false>(cells, coverage, start),
-            (true, FillRule::EvenOdd) => sse_supersampled_row::<true>(cells, coverage, start),
-        }
+    let zero = _mm_setzero_si128();
+    let first = sse_pixels::<EVEN_ODD>(zero, &mut _mm_set1_epi32(start))[0];
+    let width = job.width as usize;
+    let rows = cells[..width * job.height as usize].chunks_exact(width);
+    for (y, cells) in rows.enumerate() {
+        sse_row::<EVEN_ODD>(cells, &mut out[y * stride..][..width], start, first);
+    }
+}
+
+/// [`avx2_supersampled_job`] over 4 lanes. O(p) for p raster pixels.
+#[target_feature(enable = "sse4.2")]
+fn sse_supersampled_job<const EVEN_ODD: bool>(
+    job: &Job,
+    cells: &[i32],
+    out: &mut [u8],
+    stride: usize,
+) {
+    let start = job.winding * FULL;
+    let width = job.width as usize;
+    let span = width * 16;
+    let rows = cells[..span * job.height as usize].chunks_exact(span);
+    for (y, cells) in rows.enumerate() {
+        sse_supersampled_row::<EVEN_ODD>(cells, &mut out[y * stride..][..width], start);
     }
 }
 
@@ -245,18 +306,19 @@ pub(super) fn resolve_sse42(job: &Job, cells: &[i32], out: &mut [u8], stride: us
 #[target_feature(enable = "sse4.2")]
 fn sse_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: i32, first: u8) {
     let mut carry = _mm_set1_epi32(start);
-    let mut last = first;
+    let mut last = u32::from(first) * 0x0101_0101;
     let mut chunks = cells.chunks_exact(4);
     let mut bytes = out.chunks_exact_mut(4);
     for (cells, bytes) in (&mut chunks).zip(&mut bytes) {
         let cells = sse_load(cells.try_into().expect("4 cells"));
-        if _mm_testz_si128(cells, cells) == 0 {
-            let coverage = sse_pixels::<EVEN_ODD>(cells, &mut carry);
-            last = coverage[3];
-            bytes.copy_from_slice(&coverage);
+        let coverage = if _mm_testz_si128(cells, cells) == 0 {
+            let coverage = u32::from_le_bytes(sse_pixels::<EVEN_ODD>(cells, &mut carry));
+            last = (coverage >> 24) * 0x0101_0101;
+            coverage
         } else {
-            bytes.copy_from_slice(&[last; 4]);
-        }
+            last
+        };
+        bytes.copy_from_slice(&coverage.to_le_bytes());
     }
     let rest = chunks.remainder();
     if !rest.is_empty() {
@@ -269,11 +331,12 @@ fn sse_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: i32, firs
     }
 }
 
-/// [`avx2_supersampled_row`] over 4 lanes, 4 pixels at a time. O(n) for n
-/// cells.
+/// [`avx2_supersampled_row`] over 4 lanes, 4 pixels a step, then the
+/// rest one at a time. O(n) for n cells.
 #[target_feature(enable = "sse4.2")]
 fn sse_supersampled_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: i32) {
     let mut carries = [_mm_set1_epi32(start); 4];
+    let mut filled = [sse_fill::<EVEN_ODD>(carries[0]); 4];
     let mut subrows = subrows(cells, 16);
     let mut bytes = out.chunks_exact_mut(4);
     for bytes in &mut bytes {
@@ -281,18 +344,30 @@ fn sse_supersampled_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], sta
             let cells = chunks.next().expect("16 cells per 4 pixels");
             <&[i32; 16]>::try_from(cells).expect("16 cells")
         });
-        bytes.copy_from_slice(&sse_block::<EVEN_ODD>(block, &mut carries));
+        bytes.copy_from_slice(&sse_block::<EVEN_ODD>(block, &mut carries, &mut filled));
     }
-    let rest = bytes.into_remainder();
-    if !rest.is_empty() {
-        let mut padded = [[0; 16]; 4];
-        for (padded, chunks) in padded.iter_mut().zip(&subrows) {
-            let cells = chunks.remainder();
-            padded[..cells.len()].copy_from_slice(cells);
-        }
-        let coverage = sse_block::<EVEN_ODD>(padded.each_ref(), &mut carries);
-        rest.copy_from_slice(&coverage[..rest.len()]);
+    let mut rest = subrows.map(|chunks| chunks.remainder().chunks_exact(4));
+    for byte in bytes.into_remainder() {
+        let cells = rest
+            .each_mut()
+            .map(|chunks| chunks.next().expect("4 cells a pixel"));
+        *byte = sse_pixel::<EVEN_ODD>(cells, &mut carries);
     }
+}
+
+/// The coverage byte of one supersampled pixel from its four subrows' 4
+/// cells each, `carries` holding each subrow's sum before them in every
+/// lane. O(1).
+#[target_feature(enable = "sse4.2")]
+fn sse_pixel<const EVEN_ODD: bool>(subrows: [&[i32]; 4], carries: &mut [__m128i; 4]) -> u8 {
+    let mut total = _mm_setzero_si128();
+    for (cells, carry) in subrows.into_iter().zip(carries) {
+        let cells = sse_load(cells.try_into().expect("4 cells"));
+        total = _mm_add_epi32(total, sse_fill::<EVEN_ODD>(sse_sums(cells, carry)));
+    }
+    let sums = _mm_hadd_epi32(total, total);
+    let sum = _mm_hadd_epi32(sums, sums);
+    _mm_cvtsi128_si32(sse_scale::<20>(sum)) as u8
 }
 
 /// The coverage bytes of 4 single-sampled `cells`. O(1).
@@ -303,19 +378,25 @@ fn sse_pixels<const EVEN_ODD: bool>(cells: __m128i, carry: &mut __m128i) -> [u8;
     ))))
 }
 
-/// The coverage bytes of 4 supersampled pixels from their four subrows' 16
-/// cells each, `carries` holding each subrow's sum before them. O(1).
+/// [`avx2_block`] over 4 lanes, 4 pixels. O(1).
 #[target_feature(enable = "sse4.2")]
 fn sse_block<const EVEN_ODD: bool>(
     subrows: [&[i32; 16]; 4],
     carries: &mut [__m128i; 4],
+    filled: &mut [__m128i; 4],
 ) -> [u8; 4] {
     // `totals[k]` sums the subrows' coverage of pixel k, a lane per cell.
     let mut totals = [_mm_setzero_si128(); 4];
-    for (cells, carry) in subrows.into_iter().zip(carries) {
+    for ((cells, carry), filled) in subrows.into_iter().zip(carries).zip(filled) {
         for (total, cells) in totals.iter_mut().zip(cells.chunks_exact(4)) {
             let cells = sse_load(cells.try_into().expect("4 cells"));
-            let coverage = sse_fill::<EVEN_ODD>(sse_sums(cells, carry));
+            let coverage = if _mm_testz_si128(cells, cells) == 0 {
+                let coverage = sse_fill::<EVEN_ODD>(sse_sums(cells, carry));
+                *filled = sse_fill::<EVEN_ODD>(*carry);
+                coverage
+            } else {
+                *filled
+            };
             *total = _mm_add_epi32(*total, coverage);
         }
     }

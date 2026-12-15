@@ -20,7 +20,7 @@ mod x86;
 use std::slice::ChunksExact;
 use std::sync::OnceLock;
 
-use crate::raster::{self, Job, SUPERSAMPLE};
+use crate::raster::{self, Job};
 
 /// The kernel [`Kernel::chosen`] gives: the widest the CPU runs, set on
 /// its first use, unless [`Kernel::choose`] set another first.
@@ -132,6 +132,7 @@ impl Kernel {
 
 /// Pixel row `y` of `job`: its cells, each of its subrows in turn, and the
 /// bytes of `out`, rows `stride` apart, its coverage takes. O(1).
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 fn row<'a>(
     job: &Job,
     cells: &'a [i32],
@@ -139,7 +140,11 @@ fn row<'a>(
     stride: usize,
     y: usize,
 ) -> (&'a [i32], &'a mut [u8]) {
-    let factor = if job.supersample { SUPERSAMPLE } else { 1 } as usize;
+    let factor = if job.supersample {
+        raster::SUPERSAMPLE
+    } else {
+        1
+    } as usize;
     let span = job.stride() as usize * factor;
     let at = y * stride;
     (
