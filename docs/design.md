@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 3 take 1,02 to 1,4 times their ceilings at `x86-64-v3` and 3 take 1,05 to 1,5 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 2 take 1,3 times their ceilings at `x86-64-v3` and 2 take 1,07 to 1,5 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -684,7 +684,10 @@ One algorithm, two executors, identical output.
    term is off by at most 1/65.536 of a pixel. The GPU executor runs one
    invocation per segment with atomic adds; integer addition is
    associative, so the result does not depend on order and equals the CPU
-   executor's. O(Σ cells crossed).
+   executor's. The CPU executor takes the same crossings from each row's
+   distance to the column boundary ahead, a whole number in units of 1/dy
+   that falls by |dx| per unit of rise, so a row that crosses no boundary
+   takes its area from its two distances alone. O(Σ cells crossed).
 4. **Resolve.** Per row, take the prefix sum; coverage is `min(|winding|, 1)`
    for nonzero or the folded value for even-odd, scaled to 8 bits. O(pixels).
    The GPU resolve writes coverage into a storage buffer, four 8-bit texels
@@ -717,7 +720,7 @@ picture may span 2 em a side; from 3.197 px its picture's 2³⁰ pixel operation
 are the smaller. The work counts 8 units (`raster::CROSSING`) for each cell a
 line's walk may cross, at most the rows it spans and the column boundaries it
 crosses, ⌈|dy|⌉ + 1 and ⌈|dx|⌉ pixels by its extents, since walking a cell
-retires about 80 to 100 instructions and resolving one 14 to 33 in the scalar reference and 2 to 15 through the SIMD kernels; and 1 for each cell
+retires about 60 to 80 instructions and resolving one 14 to 33 in the scalar reference and 2 to 15 through the SIMD kernels; and 1 for each cell
 its jobs clear and resolve, 16 a pixel when supersampled: the raster's own when
 both its sides fit an atlas entry, even where it draws as strips, else its
 strips' tiles, with 8 for each line a strip walks, the strips the producer then
@@ -1097,8 +1100,8 @@ one measured spends on the same glyphs at the same P99, FreeType, HarfBuzz,
 or cairo, rounded up: FæType must match or beat it; where none does, the
 ceiling is the operation's measured minimum work with a margin, or what the
 operation saves. The budgets are not all met. Every row is measured, shaping
-Devanagari and Arabic apart, 21 measurements per x86-64 level: 3 are over
-their ceilings at `x86-64-v3` and 3 at `x86-64-v2`. The Measured columns give each one's
+Devanagari and Arabic apart, 21 measurements per x86-64 level: 2 are over
+their ceilings at `x86-64-v3` and 2 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
 
@@ -1167,8 +1170,8 @@ rows count beyond their names:
 | CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,9 ×) | within (0,9 ×) |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,5 ×) | within (0,4 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,9 ×) | within (0,9 ×) |
-| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | 1,02 × over | 1,05 × over |
-| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,4 × over | 1,1 × over |
+| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,9 ×) | within (0,98 ×) |
+| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,3 × over | 1,07 × over |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | 1,3 × over | 1,5 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) |

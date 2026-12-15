@@ -12,7 +12,9 @@
 //! arithmetic is 32-bit: a crossing of a row boundary steps x by the
 //! quotient and remainder of the line's slope over its height, and a
 //! crossing of a column boundary steps y by those over its width, so every
-//! crossing stays exact, a grid position plus a remainder over the extent.
+//! crossing stays exact, a grid position plus a remainder over the extent;
+//! the CPU executor takes the same positions from each row's whole
+//! distance to the column boundary ahead.
 //! A cell's area adds the remainders' shares, cover × remainder ÷ extent,
 //! each rounded to nearest, so it is off by under 0,7 of a 16.16 step;
 //! its full cover is the difference of the crossings' covers, each rounded
@@ -99,7 +101,7 @@ pub fn max_work(size: f32) -> u64 {
 pub const PATH_WORK: u64 = 4;
 
 /// What each cell a line's walk crosses counts beside each cell a job
-/// resolves: walking a cell retires about 80 to 100 instructions, fewer
+/// resolves: walking a cell retires about 60 to 80 instructions, fewer
 /// along longer walks, resolving one 14 (supersampled) to 33 in the scalar
 /// reference and 2 to 15 through the [SIMD kernels](crate::simd).
 pub const CROSSING: u64 = 8;
@@ -721,13 +723,22 @@ impl Row {
     /// runs up, each as [`Row::add`] adds it. O(1).
     #[inline(always)]
     fn pair<const DOWN: bool>(self, cells: &mut [i32], at: i32, col: i32, area: i32, rest: i32) {
-        let (area, rest) = if DOWN { (area, rest) } else { (-area, -rest) };
         if (col as u32) < self.inner {
             let first = (at + col) as u32 as usize;
-            let pair = &mut cells[first..first + 2];
-            pair[0] += area;
-            pair[1] += rest;
+            let Some([left, right]) = cells.get_mut(first..first + 2) else {
+                panic!("a cell pair past the cells");
+            };
+            // An add and a subtraction, which the compiler keeps as two
+            // instructions rather than packing them into a vector.
+            if DOWN {
+                *left += area;
+                *right -= -rest;
+            } else {
+                *left -= area;
+                *right += -rest;
+            }
         } else {
+            let (area, rest) = if DOWN { (area, rest) } else { (-area, -rest) };
             self.add(cells, at, col, area);
             self.add(cells, at, col + 1, rest);
         }
@@ -752,409 +763,536 @@ fn div(n: i32, d: NonZeroU32) -> (i32, i32) {
     ((n / d) as i32, (n % d) as i32)
 }
 
-/// `n` / `d` rounded to nearest, halves up, for `n` ≥ 0. O(1).
-#[inline(always)]
-fn round_up(n: i32, d: NonZeroU32) -> i32 {
-    let (q, r) = div(n, d);
-    q + i32::from(r >= d.get() as i32 - r)
+/// A walk's |dx| or dy, at most [`MAX_EXTENT`], with twice it, so that a
+/// quotient rounded to nearest takes one division.
+#[derive(Clone, Copy)]
+struct Divisor {
+    one: NonZeroU32,
+    two: NonZeroU32,
 }
 
-/// −`m` / `d` rounded to nearest, halves up, for `m` ≥ 0: −⌊m / d⌋, less
-/// one when the remainder is more than half of `d`. O(1).
+impl Divisor {
+    fn new(d: NonZeroU32) -> Divisor {
+        Divisor {
+            one: d,
+            two: d.saturating_mul(NonZeroU32::new(2).expect("2 is not 0")),
+        }
+    }
+
+    #[inline(always)]
+    fn get(self) -> i32 {
+        self.one.get() as i32
+    }
+
+    /// ⌊`n` / d⌋ and the remainder for `n` ≥ 0. O(1).
+    #[inline(always)]
+    fn div(self, n: i32) -> (i32, i32) {
+        div(n, self.one)
+    }
+
+    /// ⌈`m` / d⌉ and the remainder up to it, d ⌈m / d⌉ − m, for `m` ≥ 0:
+    /// the quotient of m + d − 1 and d − 1 less its remainder. O(1).
+    #[inline(always)]
+    fn ceil(self, m: i32) -> (i32, i32) {
+        let (q, r) = div(m + self.get() - 1, self.one);
+        (q, self.get() - 1 - r)
+    }
+
+    /// `n` / d rounded to nearest, halves up, for 0 ≤ `n` ≤ 2³¹ − d:
+    /// ⌊(2n + d) / 2d⌋, the quotient plus one where the remainder is at
+    /// least half of d. O(1).
+    #[inline(always)]
+    fn round_up(self, n: i32) -> i32 {
+        ((2 * n as u32 + self.one.get()) / self.two) as i32
+    }
+
+    /// −`m` / d rounded to nearest, halves up, for 0 ≤ `m` ≤ 2³¹ − d:
+    /// −⌊(2m + d − 1) / 2d⌋, −⌊m / d⌋ less one where the remainder is more
+    /// than half of d. O(1).
+    #[inline(always)]
+    fn round_negative(self, m: i32) -> i32 {
+        -(((2 * m as u32 + self.one.get() - 1) / self.two) as i32)
+    }
+}
+
+/// ⌊(4 dY W + r₁ − r₂ − r₃) / 8⌉, halves up, a piece's area from its
+/// terms ([`accumulate`]). O(1).
 #[inline(always)]
-fn round_negative(m: i32, d: NonZeroU32) -> i32 {
-    let (q, r) = div(m, d);
-    -q - i32::from(r > d.get() as i32 - r)
+fn piece_area(rise: i32, width: i32, r1: i32, r23: i32) -> i32 {
+    (4 * rise * width + r1 - r23 + 4) >> 3
 }
 
 /// [`accumulate`] of a vertical walk from a whole raster unit, `DOWN` when
 /// it runs down: each row's piece adds its rise times the distance to the
-/// right edge, exactly. O(r) for r rows.
+/// right edge, exactly, the same for each whole row. O(r) for r rows.
 #[inline(never)]
 fn vertical<const DOWN: bool>(walk: &Walk, row: Row, cells: &mut [i32]) {
-    let (end, x, mut y) = (walk.end_y, walk.start_x, walk.start_y);
+    let (end, x, y) = (walk.end_y, walk.start_x, walk.start_y);
     let col = x >> 8;
     let width = UNIT * (col + 1) - x;
-    let mut bottom = ((y >> 8) + 1) * UNIT;
     let mut at = (y >> 8) * row.stride;
-    loop {
-        let row_y = bottom.min(end);
-        let rise = row_y - y;
-        row.pair::<DOWN>(cells, at, col, rise * width, rise * (UNIT - width));
-        if row_y >= end {
-            return;
-        }
-        (y, bottom, at) = (row_y, bottom + UNIT, at + row.stride);
+    // The first row, to its bottom or the walk's end.
+    let bottom = ((y >> 8) + 1) * UNIT;
+    let rise = bottom.min(end) - y;
+    row.pair::<DOWN>(cells, at, col, rise * width, rise * (UNIT - width));
+    if bottom >= end {
+        return;
     }
+    // The whole rows after it, then the last, which starts on a row
+    // boundary and ends at the walk's end.
+    let last = (end - 1) & -UNIT;
+    let (area, rest) = (UNIT * width, UNIT * (UNIT - width));
+    for _ in 0..(last - bottom) >> 8 {
+        at += row.stride;
+        row.pair::<DOWN>(cells, at, col, area, rest);
+    }
+    let rise = end - last;
+    row.pair::<DOWN>(
+        cells,
+        at + row.stride,
+        col,
+        rise * width,
+        rise * (UNIT - width),
+    );
 }
 
 /// [`accumulate`] of any other walk, `RIGHT` when its dx ≥ 0 and `DOWN`
-/// when it runs down, row by row from the row's entry, x = `px` + `pr` /
-/// dy at y = `py`: a row it leaves at x = `nx` + `nr` / dy without
-/// crossing a column boundary takes one piece, and one it crosses a piece
-/// from its entry to the first boundary, one a cell wide between each two
-/// boundaries, and one from the last boundary to its exit. A walk at most
-/// as wide as it is high crosses at most one boundary a row. O(c) for c
-/// cells crossed.
+/// when it runs down, row by row. Where the walk enters a row, the
+/// distance d from its point there to the column boundary it moves toward,
+/// in units of 1/dy, is a whole number, since x = `start_x` + `start_r` /
+/// dy and each row moves it by rise × |dx| / dy; it falls by rise × |dx|
+/// over the row, so the row crosses the boundary when it falls below 0,
+/// and the next boundary lies 256 dy further. Each piece's whole x
+/// positions and remainders are the quotient and remainder of a distance
+/// by dy, and a row that crosses no boundary takes its area from the two
+/// distances alone. A row it crosses takes a piece from its entry to the
+/// first boundary, one a cell wide between each two boundaries, and one
+/// from the last boundary to its exit; a walk at most as wide as it is
+/// high crosses at most one boundary a row. Each piece's covers are taken
+/// from the y × 256 of its ends relative to its row's top, which differ
+/// from the absolute ones by the same multiple of 256 at both ends. O(c)
+/// for c cells crossed.
 #[inline(always)]
 fn sloped<const RIGHT: bool, const DOWN: bool>(
     walk: &Walk,
     dx: i32,
     dy: NonZeroU32,
-    row: Row,
-    cells: &mut [i32],
-) {
-    let adx = if RIGHT { dx } else { -dx };
-    if adx as u32 <= dy.get() {
-        steep::<RIGHT, DOWN>(walk, adx, dy, row, cells);
-    } else {
-        shallow::<RIGHT, DOWN>(walk, adx, dy, row, cells);
-    }
-}
-
-/// Where `walk`, `RIGHT` when its dx ≥ 0, of |dx| `adx`, leaves the row
-/// ending at `row_y` that it entered at x = `px` + `pr` / dy, y = `py`:
-/// moved by rise × dx / dy exactly, or its line's end itself. O(1).
-#[inline(always)]
-fn exit<const RIGHT: bool>(
-    walk: &Walk,
-    adx: i32,
-    dy: NonZeroU32,
-    (px, pr, py): (i32, i32, i32),
-    row_y: i32,
-) -> (i32, i32) {
-    if row_y == walk.yb {
-        return (walk.xb, 0);
-    }
-    let dyi = dy.get() as i32;
-    let (q, r) = div((row_y - py) * adx, dy);
-    if RIGHT {
-        let r = pr + r;
-        if r >= dyi {
-            (px + q + 1, r - dyi)
-        } else {
-            (px + q, r)
-        }
-    } else if pr >= r {
-        // x − ⌈rise |dx| / dy⌉, the remainder borrowed from.
-        (px - q, pr - r)
-    } else {
-        (px - q - 1, pr - r + dyi)
-    }
-}
-
-/// Whether a walk, `RIGHT` when its dx ≥ 0, leaving its row at x = `nx` +
-/// `nr` / dy, crosses the column boundary `bx` first. O(1).
-#[inline(always)]
-fn crosses<const RIGHT: bool>(nx: i32, nr: i32, bx: i32) -> bool {
-    if RIGHT {
-        nx > bx || (nx == bx && nr > 0)
-    } else {
-        nx < bx
-    }
-}
-
-/// The piece of a row its walk enters at x = `px` + `pr` / dy and leaves
-/// at x = `nx` + `nr` / dy without crossing a column boundary, `rise`
-/// high, in column `col`: its area, r₂ alone. O(1).
-#[inline(always)]
-fn uncrossed(
-    rise: i32,
-    col: i32,
-    (px, pr): (i32, i32),
-    (nx, nr): (i32, i32),
-    dy: NonZeroU32,
-) -> i32 {
-    let width = 2 * UNIT * (col + 1) - px - nx;
-    let rho = pr + nr;
-    let r2 = if rho == 0 {
-        0
-    } else {
-        round_up(4 * rise * rho, dy)
-    };
-    (8 * rise * width - 2 * r2 + 8) >> 4
-}
-
-/// [`sloped`] of a walk of |dx| `adx` at most its dy, which crosses at most
-/// one column boundary a row: its first row, the whole rows after it, each
-/// leaving x a step of ⌊256 |dx| / dy⌋ and the remainder from where it
-/// entered, and its last row. O(c) for c cells crossed.
-#[inline(never)]
-fn steep<const RIGHT: bool, const DOWN: bool>(
-    walk: &Walk,
-    adx: i32,
-    dy: NonZeroU32,
     rows: Row,
     cells: &mut [i32],
 ) {
-    let end = walk.end_y;
-    let (px, py) = (walk.start_x, walk.start_y);
-    let mut entry = Steep {
-        px,
-        pr: walk.start_r,
-        py,
-        col: px >> 8,
-        at: (py >> 8) * rows.stride,
+    let adx = if RIGHT { dx } else { -dx };
+    let dyi = dy.get() as i32;
+    let col = walk.start_x >> 8;
+    let d = if RIGHT {
+        ((col + 1) * UNIT - walk.start_x) * dyi - walk.start_r
+    } else {
+        (walk.start_x - col * UNIT) * dyi + walk.start_r
     };
-    let first = (((py >> 8) + 1) * UNIT).min(end);
-    let exit_x = exit::<RIGHT>(walk, adx, dy, (entry.px, entry.pr, entry.py), first);
-    entry.row::<RIGHT, DOWN>(first, exit_x, adx, dy, rows, cells);
-    if first >= end {
-        return;
+    let cursor = Cursor {
+        col,
+        at: (walk.start_y >> 8) * rows.stride,
+        d,
+    };
+    let slope = Slope {
+        adx,
+        // Only a walk with a nonzero |dx| crosses a boundary and divides
+        // by it.
+        dx: Divisor::new(NonZeroU32::new(adx as u32).unwrap_or(NonZeroU32::MIN)),
+        dy: Divisor::new(dy),
+    };
+    if adx as u32 <= dy.get() {
+        steep::<RIGHT, DOWN>(walk, cursor, &slope, rows, cells);
+    } else {
+        shallow::<RIGHT, DOWN>(walk, cursor, &slope, rows, cells);
     }
-    // The start of the last row.
-    let last = (end - 1) & -UNIT;
-    if entry.py < last {
-        let dyi = dy.get() as i32;
-        let (q, r) = div(UNIT * adx, dy);
-        while entry.py < last {
-            let exit_x = if RIGHT {
-                let r = entry.pr + r;
-                if r >= dyi {
-                    (entry.px + q + 1, r - dyi)
-                } else {
-                    (entry.px + q, r)
-                }
-            } else if entry.pr >= r {
-                (entry.px - q, entry.pr - r)
-            } else {
-                (entry.px - q - 1, entry.pr - r + dyi)
-            };
-            entry.row::<RIGHT, DOWN>(entry.py + UNIT, exit_x, adx, dy, rows, cells);
-        }
-    }
-    let exit_x = exit::<RIGHT>(walk, adx, dy, (entry.px, entry.pr, entry.py), end);
-    entry.row::<RIGHT, DOWN>(end, exit_x, adx, dy, rows, cells);
 }
 
-/// Where a steep walk enters its row, x = `px` + `pr` / dy at y = `py`,
-/// in column `col` of the row starting at cell `at`.
-struct Steep {
-    px: i32,
-    pr: i32,
-    py: i32,
+/// A walk's place at a row's entry: its column `col`, the row's first cell
+/// `at`, and the distance `d` ≥ 0 in units of 1/dy from its point there to
+/// the column boundary it moves toward.
+#[derive(Clone, Copy)]
+struct Cursor {
     col: i32,
     at: i32,
+    d: i32,
 }
 
-impl Steep {
-    /// Adds the pieces of the row ending at `row_y`, which the walk, of
-    /// |dx| `adx`, leaves at x = `nx` + `nr` / dy, crossing at most one
-    /// column boundary, at y = cy + cs / |dx| from the row's entry, and
-    /// enters the next row there. O(1).
-    #[inline(always)]
-    fn row<const RIGHT: bool, const DOWN: bool>(
-        &mut self,
-        row_y: i32,
-        (nx, nr): (i32, i32),
-        adx: i32,
-        dy: NonZeroU32,
-        rows: Row,
-        cells: &mut [i32],
-    ) {
-        let Steep {
-            px,
-            pr,
-            py,
-            col,
-            at,
-        } = *self;
-        let rise = row_y - py;
-        let bx = if RIGHT { (col + 1) * UNIT } else { col * UNIT };
-        if !crosses::<RIGHT>(nx, nr, bx) {
-            let area = uncrossed(rise, col, (px, pr), (nx, nr), dy);
-            rows.pair::<DOWN>(cells, at, col, area, rise * UNIT - area);
-        } else if let Some(divisor) = NonZeroU32::new(adx as u32) {
-            // The boundary's y from the row's entry, which lies on the walk
-            // exactly; its y × 256, ⌊256 cs / |dx|⌉, and its floor, from
-            // one quotient and remainder.
-            let dyi = dy.get() as i32;
-            let num = if RIGHT {
-                (bx - px) * dyi - pr
-            } else {
-                (px - bx) * dyi + pr
-            };
-            let (rise, cs) = div(num, divisor);
-            let cy = py + rise;
-            let (q, rem) = div(UNIT * cs, divisor);
-            let full = cy * UNIT + q + i32::from(rem >= adx - rem);
-            // From the row's entry to the boundary.
-            let width = 2 * UNIT * (col + 1) - px - bx;
-            let r1 = round_up(4 * cs * width, divisor);
-            let (r2, r3) = if pr == 0 {
-                (0, 0)
-            } else {
-                let r2 = round_up(4 * rise * pr, dy);
-                (r2, (2 * q * div(UNIT * pr, dy).0 + 16384) >> 15)
-            };
-            let area = (2 * (4 * rise * width + r1 - r2 - r3) + 8) >> 4;
-            rows.pair::<DOWN>(cells, at, col, area, full - py * UNIT - area);
-            // From the boundary to the row's exit, ⌊−256 cs / |dx|⌋ there.
-            let col = if RIGHT { col + 1 } else { col - 1 };
-            let s8 = -q - i32::from(rem > 0);
-            let rise = row_y - cy;
-            let width = 2 * UNIT * (col + 1) - bx - nx;
-            let r1 = round_negative(4 * cs * width, divisor);
-            let (r2, r3) = if nr == 0 {
-                (0, 0)
-            } else {
-                let r2 = round_up(4 * rise * nr, dy);
-                (r2, (2 * s8 * div(UNIT * nr, dy).0 + 16384) >> 15)
-            };
-            let area = (2 * (4 * rise * width + r1 - r2 - r3) + 8) >> 4;
-            rows.pair::<DOWN>(cells, at, col, area, row_y * UNIT - full - area);
-            self.col = col;
-        }
-        (self.px, self.pr, self.py) = (nx, nr, row_y);
-        self.at += rows.stride;
+/// A walk's |dx| `adx`, as a divisor `dx` where it is not 0, and its
+/// `dy`.
+#[derive(Clone, Copy)]
+struct Slope {
+    adx: i32,
+    dx: Divisor,
+    dy: Divisor,
+}
+
+/// The rises of `walk`'s rows: the first, to its bottom or the walk's
+/// end; how many whole rows follow it; and the last, which starts on a
+/// row boundary, 0 when the first ends the walk. O(1).
+#[inline(always)]
+fn rises(walk: &Walk) -> (i32, i32, i32) {
+    let (start, end) = (walk.start_y, walk.end_y);
+    let first = (((start >> 8) + 1) * UNIT).min(end);
+    if first >= end {
+        return (first - start, 0, 0);
+    }
+    let last = (end - 1) & -UNIT;
+    (first - start, (last - first) >> 8, end - last)
+}
+
+/// The area of a piece `rise` high that crosses no column boundary,
+/// entering its row `d` and leaving it `exit` from the boundary ahead,
+/// `RIGHT` when its dx ≥ 0: 4 dY W − r₂ = ⌈T / dy − 1/2⌉ for T = 4 dY (W
+/// dy − ρ), which is 4 dY times the distances' sum s, or for a walk to the
+/// left, 4 dY times 512 dy less it. For s = a dy + b, that is 4 dY a +
+/// ⌊(8 dY b + dy − 1) / 2dy⌋, within 32 bits. O(1).
+#[inline(always)]
+fn plain<const RIGHT: bool>(rise: i32, d: i32, exit: i32, slope: &Slope) -> i32 {
+    let (a, b) = slope.dy.div(distances::<RIGHT>(d + exit, slope));
+    let part = (8 * rise * b + slope.dy.get() - 1) as u32 / slope.dy.two;
+    (4 * rise * a + part as i32 + 4) >> 3
+}
+
+/// The sum of a piece's distances to the boundary ahead at its ends,
+/// `sum`, for a walk `RIGHT` when its dx ≥ 0, or 512 dy less it for one to
+/// the left: W dy − ρ for a piece that crosses no boundary. O(1).
+#[inline(always)]
+fn distances<const RIGHT: bool>(sum: i32, slope: &Slope) -> i32 {
+    if RIGHT {
+        sum
+    } else {
+        2 * UNIT * slope.dy.get() - sum
     }
 }
 
-/// [`sloped`] of a walk of |dx| `adx` wider than its dy. The y of each
-/// boundary it crosses, `cy` + `cs` / |dx|, comes from the row's entry at
-/// its first crossing and by a step of ⌊256 dy / |dx|⌋ and the remainder
-/// after. O(c) for c cells crossed.
+/// r₂ + r₃ of a piece between its row's entry or exit at remainder `rem`
+/// over `dy`, `rise` high, and a column boundary at ⌊256σ / |dx|⌋ = `s8`:
+/// 0 when `rem` is. O(1).
+#[inline(always)]
+fn remainder_terms(rise: i32, rem: i32, s8: i32, dy: Divisor) -> i32 {
+    if rem == 0 {
+        return 0;
+    }
+    dy.round_up(4 * rise * rem) + ((2 * s8 * dy.div(UNIT * rem).0 + 16384) >> 15)
+}
+
+/// The y × 256 of a column boundary's crossing `cy` + `cs` / |dx| below its
+/// row's top, ⌊256 cs / |dx|⌉ added, with ⌊256 cs / |dx|⌋ and its
+/// remainder, for |dx| `dx`. O(1).
+#[inline(always)]
+fn crossing(cy: i32, cs: i32, dx: Divisor) -> (i32, i32, i32) {
+    let (q, rem) = dx.div(UNIT * cs);
+    (cy * UNIT + q + i32::from(rem >= dx.get() - rem), q, rem)
+}
+
+/// The area of the piece from a row's entry, `d` from the boundary ahead,
+/// to the boundary, crossed at `cy` + `cs` / |dx| below the row's top with
+/// ⌊256 cs / |dx|⌋ `q`, `RIGHT` when dx ≥ 0. O(1).
+#[inline(always)]
+fn entering<const RIGHT: bool>(d: i32, (cy, cs, q): (i32, i32, i32), slope: &Slope) -> i32 {
+    // W: the boundary less the entry's whole x, or twice a cell less the
+    // entry's whole distance past the left boundary.
+    let (width, pr) = if RIGHT {
+        slope.dy.ceil(d)
+    } else {
+        let (past, pr) = slope.dy.div(d);
+        (2 * UNIT - past, pr)
+    };
+    let r1 = slope.dx.round_up(4 * cs * width);
+    piece_area(cy, width, r1, remainder_terms(cy, pr, q, slope.dy))
+}
+
+/// The area of the piece `rise` high from the last boundary a row crosses,
+/// at `cs` / |dx| past a whole y with ⌊256 cs / |dx|⌋ `q` and its
+/// remainder `rem`, to the row's exit `m` past it, `RIGHT` when dx ≥ 0.
+/// O(1).
+#[inline(always)]
+fn leaving<const RIGHT: bool>(
+    m: i32,
+    rise: i32,
+    (cs, q, rem): (i32, i32, i32),
+    slope: &Slope,
+) -> i32 {
+    // ⌊−256 cs / |dx|⌋ at the boundary, and W: twice a cell less the
+    // exit's whole distance past a right boundary, or the left boundary
+    // less the exit's whole x.
+    let s8 = -q - i32::from(rem > 0);
+    let (width, nr) = if RIGHT {
+        let (past, nr) = slope.dy.div(m);
+        (2 * UNIT - past, nr)
+    } else {
+        slope.dy.ceil(m)
+    };
+    let r1 = slope.dx.round_negative(4 * cs * width);
+    piece_area(rise, width, r1, remainder_terms(rise, nr, s8, slope.dy))
+}
+
+/// The pieces of a row `rise` high that a walk at most as wide as it is
+/// high enters `d` before a column boundary and leaves `m` past it: the
+/// area and the rest of the cover of the piece before the boundary, then
+/// of the piece after it. O(1).
+#[inline(never)]
+fn crossed<const RIGHT: bool>(d: i32, m: i32, rise: i32, slope: &Slope) -> [i32; 4] {
+    // The boundary's y from the row's entry, which lies on the walk
+    // exactly.
+    let (cy, cs) = slope.dx.div(d);
+    let (full, q, rem) = crossing(cy, cs, slope.dx);
+    let first = entering::<RIGHT>(d, (cy, cs, q), slope);
+    let second = leaving::<RIGHT>(m, rise - cy, (cs, q, rem), slope);
+    [first, full - first, second, rise * UNIT - full - second]
+}
+
+/// The fewest whole rows that cross no boundary [`steep`] adds together.
+const PLAIN_RUN: i32 = 4;
+
+/// Adds `walk`, entered at `cursor`, whose rows' rises are `rises`, as one
+/// piece when it is its whole line within one cell: its area 4 dY W / 8,
+/// rounded, with no remainders; whether it was. O(1).
+#[inline(always)]
+fn one_cell<const DOWN: bool>(
+    walk: &Walk,
+    cursor: Cursor,
+    (first, whole, last): (i32, i32, i32),
+    slope: &Slope,
+    rows: Row,
+    cells: &mut [i32],
+) -> bool {
+    let whole_line = walk.start_r == 0 && walk.end_y == walk.yb;
+    if whole != 0 || last != 0 || !whole_line || cursor.d < first * slope.adx {
+        return false;
+    }
+    let width = 2 * UNIT * (cursor.col + 1) - walk.start_x - walk.xb;
+    let area = piece_area(first, width, 0, 0);
+    rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, first * UNIT - area);
+    true
+}
+
+/// [`sloped`] of a walk of |dx| at most its dy, which crosses at most one
+/// column boundary a row. O(c) for c cells crossed.
+#[inline(never)]
+fn steep<const RIGHT: bool, const DOWN: bool>(
+    walk: &Walk,
+    mut cursor: Cursor,
+    slope: &Slope,
+    rows: Row,
+    cells: &mut [i32],
+) {
+    let (first, whole, last) = rises(walk);
+    if one_cell::<DOWN>(walk, cursor, (first, whole, last), slope, rows, cells) {
+        return;
+    }
+    steep_row::<RIGHT, DOWN>(&mut cursor, first, slope, rows, cells);
+    // The whole rows, a run of those that cross no boundary together, as
+    // many as the distance takes steps of 256 |dx|.
+    let step = UNIT * slope.adx;
+    let mut left = whole;
+    while left > 0 {
+        let plain = if step == 0 {
+            left
+        } else {
+            (cursor.d / step).min(left)
+        };
+        if plain >= PLAIN_RUN {
+            plain_rows::<RIGHT, DOWN>(&mut cursor, plain, slope, rows, cells);
+            left -= plain;
+        } else {
+            steep_row::<RIGHT, DOWN>(&mut cursor, UNIT, slope, rows, cells);
+            left -= 1;
+        }
+    }
+    if last > 0 {
+        steep_row::<RIGHT, DOWN>(&mut cursor, last, slope, rows, cells);
+    }
+}
+
+/// Adds the pieces of `count` whole rows of a walk, entered at `cursor`,
+/// that cross no column boundary, and moves it past them. Each row's 4 dY
+/// W − r₂ is ⌊D / 2dy⌋ for D = 2048 s + dy − 1 ([`plain`]), the sum s of
+/// its distances falling by 2 × 256 |dx| a row, or rising to the left, so
+/// D moves by 4.096 × 256 |dx| and its quotient and remainder by 2dy step
+/// by that's, each taken within 32 bits from those of s by dy and of 256
+/// |dx| by 2dy. O(n) for n rows.
+#[inline(never)]
+fn plain_rows<const RIGHT: bool, const DOWN: bool>(
+    cursor: &mut Cursor,
+    count: i32,
+    slope: &Slope,
+    rows: Row,
+    cells: &mut [i32],
+) {
+    let step = UNIT * slope.adx;
+    let (twice, dy) = (slope.dy.two, slope.dy.get());
+    let (a, b) = slope.dy.div(distances::<RIGHT>(2 * cursor.d - step, slope));
+    let (q, mut rem) = div(2048 * b + dy - 1, twice);
+    let mut value = 1024 * a + q;
+    let (q, r) = div(step, twice);
+    let (dq, dr) = div(4096 * r, twice);
+    let dq = 4096 * q + dq;
+    let twice = twice.get() as i32;
+    let (col, mut at) = (cursor.col, cursor.at);
+    for _ in 0..count {
+        let area = (value + 4) >> 3;
+        rows.pair::<DOWN>(cells, at, col, area, FULL - area);
+        at += rows.stride;
+        if RIGHT {
+            (value, rem) = (value - dq, rem - dr);
+            if rem < 0 {
+                (value, rem) = (value - 1, rem + twice);
+            }
+        } else {
+            (value, rem) = (value + dq, rem + dr);
+            if rem >= twice {
+                (value, rem) = (value + 1, rem - twice);
+            }
+        }
+    }
+    cursor.at = at;
+    cursor.d -= count * step;
+}
+
+/// Adds the pieces of a steep walk's row `rise` high, entered at
+/// `cursor`, and moves it to the next row. O(1).
+#[inline(always)]
+fn steep_row<const RIGHT: bool, const DOWN: bool>(
+    cursor: &mut Cursor,
+    rise: i32,
+    slope: &Slope,
+    rows: Row,
+    cells: &mut [i32],
+) {
+    let exit = cursor.d - rise * slope.adx;
+    if exit >= 0 {
+        let area = plain::<RIGHT>(rise, cursor.d, exit, slope);
+        rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, rise * UNIT - area);
+        cursor.d = exit;
+    } else {
+        let [area, rest, next, after] = crossed::<RIGHT>(cursor.d, -exit, rise, slope);
+        rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, rest);
+        let col = if RIGHT {
+            cursor.col + 1
+        } else {
+            cursor.col - 1
+        };
+        rows.pair::<DOWN>(cells, cursor.at, col, next, after);
+        (cursor.col, cursor.d) = (col, exit + UNIT * slope.dy.get());
+    }
+    cursor.at += rows.stride;
+}
+
+/// [`sloped`] of a walk of |dx| wider than its dy. The y of each boundary
+/// a row crosses after its first, `cy` + `cs` / |dx| from the row's top,
+/// comes by a step of ⌊256 dy / |dx|⌋ and the remainder. O(c) for c cells
+/// crossed.
 #[inline(never)]
 fn shallow<const RIGHT: bool, const DOWN: bool>(
     walk: &Walk,
-    adx: i32,
-    dy: NonZeroU32,
-    row: Row,
+    mut cursor: Cursor,
+    slope: &Slope,
+    rows: Row,
     cells: &mut [i32],
 ) {
-    let dyi = dy.get() as i32;
-    let end = walk.end_y;
-    let (mut px, mut pr, mut py) = (walk.start_x, walk.start_r, walk.start_y);
-    let mut col = px >> 8;
-    let mut bx = if RIGHT { (col + 1) * UNIT } else { col * UNIT };
-    let mut at = (py >> 8) * row.stride;
-    let mut row_y = (((py >> 8) + 1) * UNIT).min(end);
-    // The y of the last boundary crossed, `cy` + `cs` / |dx|, and the step
-    // to the next one with the area of a piece a cell wide: σ = cr, or |dx|
-    // less when the crossing's y carries, which takes 1.024 off r₁ exactly
-    // and adds as much to 4 dY W, so all such pieces are alike.
-    let (mut cy, mut cs) = (0, 0);
-    let mut crossed = false;
-    let mut step: Option<Between> = None;
-    loop {
-        let (nx, nr) = exit::<RIGHT>(walk, adx, dy, (px, pr, py), row_y);
-        let rise = row_y - py;
-        if !crosses::<RIGHT>(nx, nr, bx) {
-            let area = uncrossed(rise, col, (px, pr), (nx, nr), dy);
-            row.pair::<DOWN>(cells, at, col, area, rise * UNIT - area);
-        } else {
-            // A walk that crosses a column has a nonzero |dx|.
-            let Some(divisor) = NonZeroU32::new(adx as u32) else {
-                return;
-            };
-            if crossed {
-                (cy, cs) = Between::of(&mut step, dyi, divisor).next(cy, cs, adx);
-            } else {
-                // From the row's entry, which lies on the walk exactly.
-                let num = if RIGHT {
-                    (bx - px) * dyi - pr
-                } else {
-                    (px - bx) * dyi + pr
-                };
-                let (q, r) = div(num, divisor);
-                (cy, cs) = (py + q, r);
-                crossed = true;
-            }
-            // The crossing's y × 256, ⌊256 cs / |dx|⌉, and its floor, from
-            // one quotient and remainder.
-            let (mut q, mut rem) = div(UNIT * cs, divisor);
-            let mut full = cy * UNIT + q + i32::from(rem >= adx - rem);
-            // From the row's entry to the first column boundary.
-            let rise = cy - py;
-            let width = 2 * UNIT * (col + 1) - px - bx;
-            let r1 = round_up(4 * cs * width, divisor);
-            let (r2, r3) = if pr == 0 {
-                (0, 0)
-            } else {
-                let r2 = round_up(4 * rise * pr, dy);
-                (r2, (2 * q * div(UNIT * pr, dy).0 + 16384) >> 15)
-            };
-            let area = (2 * (4 * rise * width + r1 - r2 - r3) + 8) >> 4;
-            row.pair::<DOWN>(cells, at, col, area, full - py * UNIT - area);
-            loop {
-                let (from_x, from_y, from_s) = (bx, cy, cs);
-                // ⌊−256 cs / |dx|⌋ at the boundary left behind.
-                let s8 = -q - i32::from(rem > 0);
-                (col, bx) = if RIGHT {
-                    (col + 1, bx + UNIT)
-                } else {
-                    (col - 1, bx - UNIT)
-                };
-                if !crosses::<RIGHT>(nx, nr, bx) {
-                    // From the last column boundary to the row's exit.
-                    let rise = row_y - from_y;
-                    let width = 2 * UNIT * (col + 1) - from_x - nx;
-                    let r1 = round_negative(4 * from_s * width, divisor);
-                    let (r2, r3) = if nr == 0 {
-                        (0, 0)
-                    } else {
-                        let r2 = round_up(4 * rise * nr, dy);
-                        (r2, (2 * s8 * div(UNIT * nr, dy).0 + 16384) >> 15)
-                    };
-                    let area = (2 * (4 * rise * width + r1 - r2 - r3) + 8) >> 4;
-                    row.pair::<DOWN>(cells, at, col, area, row_y * UNIT - full - area);
-                    break;
-                }
-                // Between column boundaries, a cell wide.
-                let between = Between::of(&mut step, dyi, divisor);
-                (cy, cs) = between.next(cy, cs, adx);
-                let area = between.area;
-                (q, rem) = div(UNIT * cs, divisor);
-                let next = cy * UNIT + q + i32::from(rem >= adx - rem);
-                row.pair::<DOWN>(cells, at, col, area, next - full - area);
-                full = next;
-            }
-        }
-        if row_y >= end {
-            return;
-        }
-        (px, pr, py) = (nx, nr, row_y);
-        (at, row_y) = (at + row.stride, (row_y + UNIT).min(end));
+    let (first, whole, last) = rises(walk);
+    if one_cell::<DOWN>(walk, cursor, (first, whole, last), slope, rows, cells) {
+        return;
+    }
+    let between = Between::new(slope.dy.get(), slope.dx);
+    shallow_row::<RIGHT, DOWN>(&mut cursor, first, between, slope, rows, cells);
+    for _ in 0..whole {
+        shallow_row::<RIGHT, DOWN>(&mut cursor, UNIT, between, slope, rows, cells);
+    }
+    if last > 0 {
+        shallow_row::<RIGHT, DOWN>(&mut cursor, last, between, slope, rows, cells);
     }
 }
 
-/// The step from one column boundary's crossing to the next, ⌊256 dy /
-/// |dx|⌋ and the remainder, and the area of a piece between them.
+/// Adds the pieces of a shallow walk's row `rise` high, entered at
+/// `cursor`, and moves it to the next row. O(k) for the k boundaries the
+/// row crosses.
+#[inline(always)]
+fn shallow_row<const RIGHT: bool, const DOWN: bool>(
+    cursor: &mut Cursor,
+    rise: i32,
+    between: Between,
+    slope: &Slope,
+    rows: Row,
+    cells: &mut [i32],
+) {
+    let span = UNIT * slope.dy.get();
+    let exit = cursor.d - rise * slope.adx;
+    if exit >= 0 {
+        let area = plain::<RIGHT>(rise, cursor.d, exit, slope);
+        rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, rise * UNIT - area);
+        cursor.d = exit;
+    } else {
+        let (cy, cs) = slope.dx.div(cursor.d);
+        let (q, mut rem) = slope.dx.div(UNIT * cs);
+        // The crossing's y × 256, ⌊256 y⌋ = 256 cy + ⌊256 cs / |dx|⌋ with
+        // the remainder `rem`, and ⌊256 y⌉.
+        let adx = slope.adx;
+        let mut floor = cy * UNIT + q;
+        let mut full = floor + i32::from(rem >= adx - rem);
+        let area = entering::<RIGHT>(cursor.d, (cy, cs, q), slope);
+        rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, full - area);
+        // The exit's distance from the next boundary.
+        let mut ahead = exit + span;
+        let mut col = cursor.col;
+        loop {
+            col = if RIGHT { col + 1 } else { col - 1 };
+            if ahead >= 0 {
+                // The last crossing's cy, ⌊256 cs / |dx|⌋, and cs, whose
+                // 256 times is that quotient times |dx| plus the remainder.
+                let (cy, q) = (floor >> 8, floor & (UNIT - 1));
+                let cs = (q * adx + rem) >> 8;
+                let area = leaving::<RIGHT>(span - ahead, rise - cy, (cs, q, rem), slope);
+                rows.pair::<DOWN>(cells, cursor.at, col, area, rise * UNIT - full - area);
+                break;
+            }
+            // Between column boundaries, a cell wide.
+            (floor, rem) = (floor + between.floor, rem + between.rem);
+            if rem >= adx {
+                (floor, rem) = (floor + 1, rem - adx);
+            }
+            let next = floor + i32::from(rem >= adx - rem);
+            rows.pair::<DOWN>(
+                cells,
+                cursor.at,
+                col,
+                between.area,
+                next - full - between.area,
+            );
+            full = next;
+            ahead += span;
+        }
+        (cursor.col, cursor.d) = (col, ahead);
+    }
+    cursor.at += rows.stride;
+}
+
+/// The step from one column boundary's crossing to the next and the area
+/// of a piece between them. The crossings' y moves by 256 dy / |dx|, cq =
+/// ⌊256 dy / |dx|⌋ and the remainder cr, so their 256 y by 256 cq plus 256
+/// cr / |dx|: `floor` = 256 cq + ⌊256 cr / |dx|⌋ and the remainder `rem`,
+/// one more where the remainders' sum reaches |dx|. Every such piece has σ =
+/// cr, or |dx| less when the crossing's y carries, which takes 1.024 off r₁
+/// exactly and adds as much to 4 dY W, so all are alike.
 #[derive(Clone, Copy)]
 struct Between {
-    cq: i32,
-    cr: i32,
+    floor: i32,
+    rem: i32,
     area: i32,
 }
 
 impl Between {
-    /// The step of a line's `dy` and |dx| `divisor`, kept in `step` from
-    /// its first use. O(1).
+    /// The step of a line's `dy` and |dx| `dx`. O(1).
     #[inline(always)]
-    fn of(step: &mut Option<Between>, dy: i32, divisor: NonZeroU32) -> Between {
-        *step.get_or_insert_with(|| Between::new(dy, divisor))
-    }
-
-    /// The step of a line's `dy` and |dx| `divisor`. O(1).
-    #[inline(never)]
-    fn new(dy: i32, divisor: NonZeroU32) -> Between {
-        let (cq, cr) = div(UNIT * dy, divisor);
-        let r1 = round_up(4 * cr * UNIT, divisor);
+    fn new(dy: i32, dx: Divisor) -> Between {
+        let (cq, cr) = dx.div(UNIT * dy);
+        let (q, rem) = dx.div(UNIT * cr);
+        let r1 = dx.round_up(4 * cr * UNIT);
         Between {
-            cq,
-            cr,
-            area: (2 * (4 * cq * UNIT + r1) + 8) >> 4,
-        }
-    }
-
-    /// The crossing after `cy` + `cs` / `adx`. O(1).
-    #[inline(always)]
-    fn next(self, cy: i32, cs: i32, adx: i32) -> (i32, i32) {
-        let (cy, cs) = (cy + self.cq, cs + self.cr);
-        if cs >= adx {
-            (cy + 1, cs - adx)
-        } else {
-            (cy, cs)
+            floor: cq * UNIT + q,
+            rem,
+            area: piece_area(cq, UNIT, r1, 0),
         }
     }
 }
