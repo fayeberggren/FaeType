@@ -20,6 +20,10 @@
 //! phantom point lies at x = 0, as HarfBuzz draws it, which places a glyph
 //! whose `hmtx` bearing differs from its x minimum, or whose deltas move
 //! that point, at its bearing. Instructions are skipped by their length.
+//!
+//! A simple glyph without variations is drawn as its points decode, its
+//! coordinates' sums drawn as they are under the identity transform when
+//! they all lie within the pen's limit, as mapping them would leave them.
 
 use super::super::tables::glyf::{self, Loca};
 use super::super::tables::gvar::Gvar;
@@ -79,8 +83,6 @@ pub struct Scratch {
     points: Vec<Point>,
     flags: Vec<u8>,
     ends: Vec<usize>,
-    /// The points under the pen's mapping, for drawing.
-    mapped: Vec<Point>,
     /// A composite's own points, its component offsets, or an empty
     /// glyph's none, with its phantom points, before deltas.
     own: Vec<Point>,
@@ -110,6 +112,27 @@ struct Budget {
     work: Work,
 }
 
+impl Budget {
+    fn new(work: Work) -> Budget {
+        Budget {
+            visits: 0,
+            overlap: false,
+            components: 0,
+            work,
+        }
+    }
+
+    /// What the load reports of its outline.
+    fn info(&self) -> Info {
+        Info {
+            kind: Kind::Glyf {
+                components: self.components,
+            },
+            overlap_flag: self.overlap,
+        }
+    }
+}
+
 /// Draws `glyph` at normalized `coords` into `pen`, its left phantom
 /// point at x = 0, counting its work into `work` whether it succeeds or
 /// fails, and failing once that passes `work`'s limit. O(min(w, limit))
@@ -122,26 +145,54 @@ pub fn outline(
     pen: &mut Pen,
     work: &mut Work,
 ) -> Result<Info> {
-    let (info, phantoms) = load(source, glyph, coords, scratch, work)?;
-    // Each point moves before the pen maps it, so implied points lie
-    // midway between the moved points.
+    let mut budget = Budget::new(*work);
+    let drawn = draw_glyph(source, glyph, coords, scratch, pen, &mut budget);
+    *work = budget.work;
+    drawn.map(|()| budget.info())
+}
+
+/// Draws `glyph` into `pen`: a simple glyph without variations as it
+/// decodes its points ([`draw_decoded`]), any other from the points its
+/// tree loads ([`draw_loaded`]). O(min(w, limit)).
+fn draw_glyph(
+    source: &Source,
+    glyph: u16,
+    coords: &[i32],
+    scratch: &mut Scratch,
+    pen: &mut Pen,
+    budget: &mut Budget,
+) -> Result<()> {
+    let data = visit(source, glyph, budget)?;
+    if let Some(data) = data.filter(|data| data.contours >= 0 && !varies(source, coords)) {
+        scratch.points.clear();
+        scratch.flags.clear();
+        let (streams, x_size) = read_simple(&data, scratch, budget)?;
+        // Each point moves to the left phantom point before the pen maps
+        // it, so implied points lie midway between the moved points.
+        let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
+        draw_decoded(
+            (streams, x_size),
+            -left,
+            &scratch.flags,
+            &scratch.own_ends,
+            &mut scratch.points,
+            pen,
+        );
+        return Ok(());
+    }
+    scratch.points.clear();
+    scratch.flags.clear();
+    scratch.ends.clear();
+    scratch.path.clear();
+    let phantoms = load_data(source, glyph, data, coords, 0, scratch, budget)?;
     let shift = -phantoms[0][0];
     if shift != 0.0 {
         for point in &mut scratch.points {
             point[0] += shift;
         }
     }
-    let mapping = pen.mapping;
-    let scratch = &mut *scratch;
-    let (points, flags) = (&scratch.points[..], &scratch.flags[..]);
-    if mapping.keeps(points) {
-        draw::<true>((points, points, flags), &scratch.ends, &mapping, pen);
-    } else {
-        mapping.map_all(points, &mut scratch.mapped);
-        let mapped = &scratch.mapped[..];
-        draw::<false>((points, mapped, flags), &scratch.ends, &mapping, pen);
-    }
-    Ok(info)
+    draw_loaded(&scratch.points, &scratch.flags, &scratch.ends, pen);
+    Ok(())
 }
 
 /// The phantom points of `glyph` at `coords`, whose first two give its
@@ -153,40 +204,12 @@ pub fn phantoms(
     coords: &[i32],
     scratch: &mut Scratch,
 ) -> Result<[Point; 4]> {
-    Ok(load(source, glyph, coords, scratch, &mut Work::new(MAX_WORK))?.1)
-}
-
-/// Loads `glyph`'s points into `scratch`, counting into `work`.
-/// O(min(w, limit)).
-fn load(
-    source: &Source,
-    glyph: u16,
-    coords: &[i32],
-    scratch: &mut Scratch,
-    work: &mut Work,
-) -> Result<(Info, [Point; 4])> {
     scratch.points.clear();
     scratch.flags.clear();
     scratch.ends.clear();
     scratch.path.clear();
-    let mut budget = Budget {
-        visits: 0,
-        overlap: false,
-        components: 0,
-        work: *work,
-    };
-    let loaded = load_glyph(source, glyph, coords, 0, scratch, &mut budget);
-    *work = budget.work;
-    let phantoms = loaded?;
-    Ok((
-        Info {
-            kind: Kind::Glyf {
-                components: budget.components,
-            },
-            overlap_flag: budget.overlap,
-        },
-        phantoms,
-    ))
+    let mut budget = Budget::new(Work::new(MAX_WORK));
+    load_glyph(source, glyph, coords, 0, scratch, &mut budget)
 }
 
 /// The default phantom points of `glyph`, whose x min is `x_min` and y max
@@ -256,12 +279,37 @@ fn load_glyph(
     scratch: &mut Scratch,
     budget: &mut Budget,
 ) -> Result<[Point; 4]> {
+    let data = visit(source, glyph, budget)?;
+    load_data(source, glyph, data, coords, depth, scratch, budget)
+}
+
+/// Counts a visit to `glyph` and reads its header, `None` for an empty
+/// glyph. O(1).
+fn visit<'a>(
+    source: &Source<'a>,
+    glyph: u16,
+    budget: &mut Budget,
+) -> Result<Option<glyf::Glyph<'a>>> {
     budget.visits += 1;
     budget.work.charge(1)?;
     if budget.visits > MAX_VISITS {
         return Err(Error::Limit("glyphs visited"));
     }
-    let Some(data) = glyf::glyph(source.glyf, &source.loca, glyph)? else {
+    glyf::glyph(source.glyf, &source.loca, glyph)
+}
+
+/// [`load_glyph`] of `glyph` from its header `data`, read by [`visit`].
+/// O(as for [`load_glyph`]).
+fn load_data(
+    source: &Source,
+    glyph: u16,
+    data: Option<glyf::Glyph>,
+    coords: &[i32],
+    depth: u32,
+    scratch: &mut Scratch,
+    budget: &mut Budget,
+) -> Result<[Point; 4]> {
+    let Some(data) = data else {
         scratch.own.clear();
         scratch.own_ends.clear();
         scratch
@@ -429,6 +477,43 @@ fn simple(
     scratch: &mut Scratch,
     budget: &mut Budget,
 ) -> Result<[Point; 4]> {
+    let base = scratch.points.len();
+    let (streams, x_size) = read_simple(data, scratch, budget)?;
+    let points = &mut scratch.points;
+    decode(&scratch.flags[base..], streams, x_size, points);
+    let total = points.len();
+    let [x_min, _, _, y_max] = data.bounds.map(f32::from);
+    let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
+    if varies(source, coords) {
+        points.extend(phantoms);
+        vary(
+            source,
+            glyph,
+            coords,
+            &mut points[base..],
+            &scratch.own_ends,
+            &mut scratch.deltas,
+            budget,
+        )?;
+        phantoms = phantom_points(points);
+        points.truncate(total);
+    }
+    scratch
+        .ends
+        .extend(scratch.own_ends.iter().map(|&end| base + end));
+    Ok(phantoms)
+}
+
+/// Reads the contour ends of the simple glyph `data` into
+/// `scratch.own_ends`, counted from its first point, and appends its
+/// points' flags to `scratch.flags`, after those of the points already in
+/// `scratch.points`; returns its x and y streams, the y stream after the
+/// x stream's `x_size` bytes. O(c + p) for c contours and p points.
+fn read_simple<'a>(
+    data: &glyf::Glyph<'a>,
+    scratch: &mut Scratch,
+    budget: &mut Budget,
+) -> Result<(&'a [u8], usize)> {
     let contours = data.contours as usize;
     budget.work.charge(contours as u64)?;
     let body = data.body;
@@ -457,7 +542,6 @@ fn simple(
     if at > body.len() {
         return Err(TRUNCATED);
     }
-    let total = base + count;
     scratch.flags.truncate(base);
     let (at, [x_size, y_size]) = read_flags(body, at, count, &mut scratch.flags)?;
     if let Some(first) = scratch.flags.get(base) {
@@ -465,28 +549,7 @@ fn simple(
     }
     // The x stream follows the flags, and the y stream it.
     let streams = body.get(at..at + x_size + y_size).ok_or(TRUNCATED)?;
-    let points = &mut scratch.points;
-    decode(&scratch.flags[base..], streams, x_size, points);
-    let [x_min, _, _, y_max] = data.bounds.map(f32::from);
-    let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
-    if varies(source, coords) {
-        points.extend(phantoms);
-        vary(
-            source,
-            glyph,
-            coords,
-            &mut points[base..],
-            &scratch.own_ends,
-            &mut scratch.deltas,
-            budget,
-        )?;
-        phantoms = phantom_points(points);
-        points.truncate(total);
-    }
-    scratch
-        .ends
-        .extend(scratch.own_ends.iter().map(|&end| base + end));
-    Ok(phantoms)
+    Ok((streams, x_size))
 }
 
 /// Appends the `count` flags of the flag stream of `body` at `at` to
@@ -580,11 +643,11 @@ fn sizes(word: u64, lanes: u64) -> [u32; 2] {
 /// at `y_start`, as [`read_flags`] sized them ([`deltas`]). Sums wrap as
 /// an `i32`. O(p) for p points.
 fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>) {
-    let (mut x, mut y, mut at) = (0i32, 0i32, [0, y_start]);
+    let (mut x, mut y, mut at, mut long) = (0i32, 0i32, [0, y_start], [0, 0]);
     let base = points.len();
     points.resize(base + flags.len(), [0.0, 0.0]);
     for (point, &flag) in points[base..].iter_mut().zip(flags) {
-        let [dx, dy] = deltas(streams, &mut at, flag).unwrap_or([0, 0]);
+        let [dx, dy] = deltas(streams, &mut at, flag, &mut long).unwrap_or([0, 0]);
         (x, y) = (x.wrapping_add(dx), y.wrapping_add(dy));
         *point = [x as f32, y as f32];
     }
@@ -593,41 +656,44 @@ fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>)
 /// The x and y deltas of the point of `flag` from `bytes`, the x delta
 /// at `at[0]` and the y delta at `at[1]`, moving past them: each a byte
 /// signed by its same-or-positive bit when its short bit is set, else 0
-/// when that bit marks it the same, else a word; the four bits are
-/// matched at once. `None` for a read past the end of `bytes`, which
-/// [`read_flags`]'s sizes rule out for the streams they size. O(1).
+/// when that bit marks it the same, else a word, whose magnitude it adds
+/// to the axis's `long`; the four bits are matched at once. `None` for a
+/// read past the end of `bytes`, which [`read_flags`]'s sizes rule out
+/// for the streams they size. O(1).
 #[inline(always)]
-fn deltas(bytes: &[u8], at: &mut [usize; 2], flag: u8) -> Option<[i32; 2]> {
-    let [x, y] = at;
+fn deltas(bytes: &[u8], at: &mut [usize; 2], flag: u8, long: &mut [u64; 2]) -> Option<[i32; 2]> {
+    let ([x, y], [long_x, long_y]) = (at, long);
     let byte = |at: &mut usize| {
         let value = *bytes.get(*at)?;
         *at += 1;
         Some(i32::from(value))
     };
-    let word = |at: &mut usize| {
+    let word = |at: &mut usize, long: &mut u64| {
         let &[high, low] = bytes.get(*at..*at + 2)? else {
             return None;
         };
         *at += 2;
-        Some(i32::from(i16::from_be_bytes([high, low])))
+        let value = i16::from_be_bytes([high, low]);
+        *long += u64::from(value.unsigned_abs());
+        Some(i32::from(value))
     };
     // Each arm's bits: x short 0x02 and same or positive 0x10, y short
     // 0x04 and same or positive 0x20.
     Some(
         match flag & (X_SHORT | Y_SHORT | X_SAME_OR_POSITIVE | Y_SAME_OR_POSITIVE) {
-            0x00 => [word(x)?, word(y)?],
-            0x02 => [-byte(x)?, word(y)?],
-            0x12 => [byte(x)?, word(y)?],
-            0x10 => [0, word(y)?],
-            0x04 => [word(x)?, -byte(y)?],
+            0x00 => [word(x, long_x)?, word(y, long_y)?],
+            0x02 => [-byte(x)?, word(y, long_y)?],
+            0x12 => [byte(x)?, word(y, long_y)?],
+            0x10 => [0, word(y, long_y)?],
+            0x04 => [word(x, long_x)?, -byte(y)?],
             0x06 => [-byte(x)?, -byte(y)?],
             0x16 => [byte(x)?, -byte(y)?],
             0x14 => [0, -byte(y)?],
-            0x24 => [word(x)?, byte(y)?],
+            0x24 => [word(x, long_x)?, byte(y)?],
             0x26 => [-byte(x)?, byte(y)?],
             0x36 => [byte(x)?, byte(y)?],
             0x34 => [0, byte(y)?],
-            0x20 => [word(x)?, 0],
+            0x20 => [word(x, long_x)?, 0],
             0x22 => [-byte(x)?, 0],
             0x32 => [byte(x)?, 0],
             _ => [0, 0],
@@ -635,75 +701,226 @@ fn deltas(bytes: &[u8], at: &mut [usize; 2], flag: u8) -> Option<[i32; 2]> {
     )
 }
 
-/// Draws the contours of `points`, each with its flag and its point under
-/// `mapping` in `mapped`, ending at `ends`, into slots of `pen`: quadratic
-/// curves through each off-curve point, with an on-curve point implied
-/// midway between two off-curve points, starting at the first on-curve
-/// point, or at the midpoint of the last and first points of a contour
-/// that has none. Each implied point is mapped from the midpoint of the
-/// points it lies between, as drawing it through the pen maps it. `KEPT`
-/// when the mapping keeps every point ([`Mapping::keeps`]), whose mapped
-/// points are then `points` themselves. O(p).
-fn draw<const KEPT: bool>(
-    (points, mapped, flags): (&[Point], &[Point], &[u8]),
+/// Draws the contours of `points`, each with its flag, ending at `ends`,
+/// into `pen`: as they are when its mapping keeps them
+/// ([`Mapping::keeps`]), else mapped. O(p) for p points.
+fn draw_loaded(points: &[Point], flags: &[u8], ends: &[usize], pen: &mut Pen) {
+    let mapping = pen.mapping;
+    let kept = mapping.keeps(points);
+    draw(pen, points.len(), ends.len(), |out| {
+        let mut begin = 0;
+        for &end in ends {
+            let (contour, on) = (&points[begin..end], &flags[begin..end]);
+            begin = end;
+            if kept {
+                draw_contour::<true>(contour, on, &mapping, out);
+            } else {
+                draw_contour::<false>(contour, on, &mapping, out);
+            }
+        }
+    });
+}
+
+/// Draws the contours of the simple glyph whose flags are `flags`, whose
+/// contours end at `ends`, and whose points `streams` hold, the y stream
+/// after the x stream's `x_size` bytes, each x moved by `shift`, into
+/// `pen` as it decodes them ([`draw_streams`]). Under the identity, each
+/// point is first drawn as its sums, which is what mapping it gives when
+/// every point lies within the pen's limit: a bound on how far the sums
+/// reach shows that they do, or else every coordinate drawn is checked.
+/// When one does not, the glyph is drawn again, mapped. O(p) for p
+/// points.
+fn draw_decoded(
+    (streams, x_size): (&[u8], usize),
+    shift: i32,
+    flags: &[u8],
     ends: &[usize],
-    mapping: &Mapping,
+    buffer: &mut Vec<Point>,
     pen: &mut Pen,
 ) {
-    // Every point lies in a contour, so a glyph with none draws nothing,
-    // and one with any closes the pen's open contour first, as a move
-    // would.
-    if points.is_empty() {
-        return;
+    let mapping = pen.mapping;
+    if let Some(limit) = mapping.kept_limit() {
+        let mut long = None;
+        let start = draw(pen, flags.len(), ends.len(), |out| {
+            long =
+                draw_streams::<true>((streams, x_size), shift, flags, ends, buffer, &mapping, out);
+        });
+        // A sum moves by at most 255 for each short delta and by its
+        // magnitude for each long one, from the shift for x and 0 for y.
+        let reach = 255 * flags.len() as u64;
+        let limit_units = u64::from(limit as u32);
+        let bounded = long.is_some_and(|[long_x, long_y]| {
+            u64::from(shift.unsigned_abs()) + reach + long_x <= limit_units
+                && reach + long_y <= limit_units
+        });
+        if bounded || pen.drawn_within(start, limit) {
+            return;
+        }
+        pen.keep(start);
+    }
+    draw(pen, flags.len(), ends.len(), |out| {
+        draw_streams::<false>((streams, x_size), shift, flags, ends, buffer, &mapping, out);
+    });
+}
+
+/// Draws the contours of a glyph of `points` points in `contours`
+/// contours into slots of `pen` through `write`, and returns where they
+/// start. Every point lies in a contour, so a glyph with none draws
+/// nothing, and one with any closes the pen's open contour first, as a
+/// move would. O(points + contours) beyond `write`.
+fn draw(
+    pen: &mut Pen,
+    points: usize,
+    contours: usize,
+    write: impl FnOnce(&mut std::slice::IterMut<Command>),
+) -> usize {
+    if points == 0 {
+        return pen.len();
     }
     pen.close();
     let start = pen.len();
     // A contour draws a move, at most a command per point, and a close.
-    let slots = pen.slots(points.len() + 2 * ends.len());
+    let slots = pen.slots(points + 2 * contours);
     let reserved = slots.len();
     let mut out = slots.iter_mut();
-    let mut begin = 0;
-    for &end in ends {
-        let (contour, on) = (&points[begin..end], &flags[begin..end]);
-        let mapped = &mapped[begin..end];
-        begin = end;
-        let Some(&last) = contour.last() else {
-            continue;
-        };
-        match on.iter().position(|&flag| flag & ON_CURVE != 0) {
-            // From an on-curve start the walk ends back at it.
-            Some(first) => {
-                let p = if KEPT { contour[first] } else { mapped[first] };
-                put(&mut out, Command::Move(p));
-                let (after, upto) = (first + 1.., ..=first);
-                let control = walk::<KEPT>(
-                    (&contour[after.clone()], &mapped[after.clone()], &on[after]),
-                    None,
-                    mapping,
-                    &mut out,
-                );
-                walk::<KEPT>(
-                    (&contour[upto], &mapped[upto], &on[upto]),
-                    control,
-                    mapping,
-                    &mut out,
-                );
-            }
-            // From an implied one it takes every point once and curves
-            // back after.
-            None => {
-                let origin = implied::<KEPT>(mapping, last, contour[0]);
-                put(&mut out, Command::Move(origin));
-                let control = walk::<KEPT>((contour, mapped, on), None, mapping, &mut out);
-                if let Some((_, c)) = control {
-                    put(&mut out, Command::Quad(c, origin));
-                }
-            }
-        }
-        put(&mut out, Command::Close);
-    }
+    write(&mut out);
     let unwritten = out.len();
     pen.keep(start + reserved - unwritten);
+    start
+}
+
+/// Decodes the points of the contours whose flags are `flags`, ending at
+/// `ends`, from `streams` ([`deltas`]) and draws each as it decodes into
+/// `out`, as [`draw_contour`] does, and returns each axis's long deltas'
+/// magnitudes summed; `None`, having drawn what came before, for a read
+/// past the streams' end, which their sizes rule out. Under `KEPT` each
+/// point is its sums, the x sum starting at `shift`, which the mapping
+/// keeps; otherwise its sums with x moved by `shift`, then mapped. A
+/// contour that starts off its curve is decoded into `buffer` first.
+/// O(p) for p points.
+fn draw_streams<const KEPT: bool>(
+    (streams, x_size): (&[u8], usize),
+    shift: i32,
+    flags: &[u8],
+    ends: &[usize],
+    buffer: &mut Vec<Point>,
+    mapping: &Mapping,
+    out: &mut std::slice::IterMut<Command>,
+) -> Option<[u64; 2]> {
+    let (mut at, mut long) = ([0, x_size], [0, 0]);
+    let mut sum = [if KEPT { shift } else { 0 }, 0i32];
+    // The point of `flag`, the next one; a macro, so that its sums and
+    // stream positions stay the loop's own variables.
+    macro_rules! point {
+        ($flag:expr) => {{
+            let [dx, dy] = deltas(streams, &mut at, $flag, &mut long)?;
+            sum = [sum[0].wrapping_add(dx), sum[1].wrapping_add(dy)];
+            if KEPT {
+                sum.map(|value| value as f32)
+            } else {
+                [sum[0] as f32 + shift as f32, sum[1] as f32]
+            }
+        }};
+    }
+    let map = |point| if KEPT { point } else { mapping.map(point) };
+    // Midway between two whole points, never −0, a kept implied point is
+    // their midpoint as it is.
+    let implied = |a, b| map(mid(a, b));
+    let mut begin = 0;
+    for &end in ends {
+        let on = &flags[begin..end];
+        begin = end;
+        let Some((&first, rest)) = on.split_first() else {
+            continue;
+        };
+        if first & ON_CURVE == 0 {
+            buffer.clear();
+            for &flag in on {
+                buffer.push(point!(flag));
+            }
+            draw_contour::<KEPT>(buffer, on, mapping, out);
+            continue;
+        }
+        let first = point!(first);
+        let start = map(first);
+        put(out, Command::Move(start));
+        let mut rest = rest.iter();
+        // Each state, a control point pending or none, runs its own loop.
+        'contour: loop {
+            // None pending: on-curve points draw lines until an off-curve
+            // one.
+            let (mut c_point, mut c) = loop {
+                let Some(&flag) = rest.next() else {
+                    put(out, Command::Line(start));
+                    break 'contour;
+                };
+                let point = point!(flag);
+                if flag & ON_CURVE == 0 {
+                    break (point, map(point));
+                }
+                put(out, Command::Line(map(point)));
+            };
+            // An off-curve point pending: the next point ends its curve.
+            loop {
+                let Some(&flag) = rest.next() else {
+                    put(out, Command::Quad(c, start));
+                    break 'contour;
+                };
+                let point = point!(flag);
+                if flag & ON_CURVE != 0 {
+                    put(out, Command::Quad(c, map(point)));
+                    break;
+                }
+                put(out, Command::Quad(c, implied(c_point, point)));
+                (c_point, c) = (point, map(point));
+            }
+        }
+        put(out, Command::Close);
+    }
+    Some(long)
+}
+
+/// Draws the contour of `points`, each with its flag in `on`, into `out`:
+/// quadratic curves through each off-curve point, with an on-curve point
+/// implied midway between two off-curve points, starting at the first
+/// on-curve point, or at the midpoint of the last and first points of a
+/// contour that has none. Each point is mapped by `mapping` as it is
+/// drawn, unless `KEPT`, when the mapping keeps every point
+/// ([`Mapping::keeps`]), whose mapped points are then the points
+/// themselves; each implied point is mapped from the midpoint of the
+/// points it lies between, as drawing it through the pen maps it. O(p)
+/// for p points.
+#[inline(always)]
+fn draw_contour<const KEPT: bool>(
+    points: &[Point],
+    on: &[u8],
+    mapping: &Mapping,
+    out: &mut std::slice::IterMut<Command>,
+) {
+    let Some(&last) = points.last() else {
+        return;
+    };
+    match on.iter().position(|&flag| flag & ON_CURVE != 0) {
+        // From an on-curve start the walk ends back at it.
+        Some(first) => {
+            let p = points[first];
+            put(out, Command::Move(if KEPT { p } else { mapping.map(p) }));
+            let (after, upto) = (first + 1.., ..=first);
+            let control = walk::<KEPT>((&points[after.clone()], &on[after]), None, mapping, out);
+            walk::<KEPT>((&points[upto], &on[upto]), control, mapping, out);
+        }
+        // From an implied one it takes every point once and curves back
+        // after.
+        None => {
+            let origin = implied::<KEPT>(mapping, last, points[0]);
+            put(out, Command::Move(origin));
+            let control = walk::<KEPT>((points, on), None, mapping, out);
+            if let Some((_, c)) = control {
+                put(out, Command::Quad(c, origin));
+            }
+        }
+    }
+    put(out, Command::Close);
 }
 
 /// Writes `command` into the next of the reserved slots `out`. O(1).
@@ -732,22 +949,24 @@ fn implied<const KEPT: bool>(mapping: &Mapping, a: Point, b: Point) -> Point {
     }
 }
 
-/// Draws `points`, each with its point mapped and its flag, after
-/// `control`, the off-curve point pending before them with its mapped
-/// point, and returns the one pending after them; `KEPT` as for
-/// [`draw`]. It runs a loop for each state, with a point pending or
-/// without, so each takes its own branches. O(p).
+/// Draws `points`, each with its flag, after `control`, the off-curve
+/// point pending before them with its mapped point, and returns the one
+/// pending after them; `KEPT` as for [`draw_contour`]. It runs a loop for
+/// each state, with a point pending or without, so each takes its own
+/// branches. O(p).
 #[inline(always)]
 fn walk<const KEPT: bool>(
-    (points, mapped, on): (&[Point], &[Point], &[u8]),
+    (points, on): (&[Point], &[u8]),
     control: Option<(Point, Point)>,
     mapping: &Mapping,
     out: &mut std::slice::IterMut<Command>,
 ) -> Option<(Point, Point)> {
-    let mut rest = points.iter().zip(mapped).zip(on);
+    let mut rest = points.iter().zip(on);
     let mut next = || {
-        rest.next()
-            .map(|((&point, &mapped), &flag)| (point, if KEPT { point } else { mapped }, flag))
+        rest.next().map(|(&point, &flag)| {
+            let mapped = if KEPT { point } else { mapping.map(point) };
+            (point, mapped, flag)
+        })
     };
     let mut pending = control;
     loop {
@@ -1400,6 +1619,49 @@ pub mod tests {
         // A repeated flag without its count, and too few flags.
         assert_eq!(read_flags(&[REPEAT], 0, 3, &mut Vec::new()), Err(TRUNCATED));
         assert_eq!(read_flags(&[0; 4], 0, 5, &mut Vec::new()), Err(TRUNCATED));
+    }
+
+    #[test]
+    fn clamps_points_past_the_limit_under_the_identity() {
+        // At 1.000 units per em the limit is 16.000: the off-curve points
+        // at 20.000 are clamped, and the point implied between them is
+        // their midpoint clamped.
+        let glyph = simple_glyph(
+            &[vec![
+                (0, 0, true),
+                (20000, 0, false),
+                (20000, 100, false),
+                (0, 100, true),
+            ]],
+            false,
+        );
+        let (commands, _) = decode(&[glyph], 0).unwrap();
+        assert_eq!(
+            commands,
+            [
+                Command::Move([0.0, 0.0]),
+                Command::Quad([16000.0, 0.0], [16000.0, 50.0]),
+                Command::Quad([16000.0, 100.0], [0.0, 100.0]),
+                Command::Line([0.0, 0.0]),
+                Command::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_points_within_the_limit_past_the_reach_of_their_deltas() {
+        // Seventy short deltas could reach 17.850 units, past the limit of
+        // 16.000, but the points stay within 700.
+        let points: Vec<_> = (0..70)
+            .map(|index| (10 * index as i16, 10 * (index % 2) as i16, true))
+            .collect();
+        let glyph = simple_glyph(std::slice::from_ref(&points), false);
+        let (commands, _) = decode(&[glyph], 0).unwrap();
+        let point = |&(x, y, _): &(i16, i16, bool)| [f32::from(x), f32::from(y)];
+        let mut expected = vec![Command::Move(point(&points[0]))];
+        expected.extend(points[1..].iter().map(|p| Command::Line(point(p))));
+        expected.extend([Command::Line(point(&points[0])), Command::Close]);
+        assert_eq!(commands, expected);
     }
 
     #[test]
