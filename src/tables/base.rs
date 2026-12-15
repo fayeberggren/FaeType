@@ -20,7 +20,7 @@
 
 use super::layout::{self, offset16};
 use super::var::Store;
-use super::{Error, Result, Tag, from, slice, u16_at, u32_at};
+use super::{Error, Result, TRUNCATED, Tag, from, slice, u16_at, u32_at};
 
 /// The default script's tag, whose record serves a script the table does
 /// not list.
@@ -562,16 +562,8 @@ fn check_coordinate(base: &[u8], at: usize, work: &mut usize) -> Result<()> {
         2 => slice(coordinate, 0, 8).map(|_| ()),
         3 => {
             slice(coordinate, 0, 6)?;
-            let Some(device) = offset16(coordinate, 4)? else {
-                return Ok(());
-            };
-            let start = u16_at(device, 0)?;
-            let end = u16_at(device, 2)?;
-            if let format @ 1..=3 = u16_at(device, 4)? {
-                if start <= end {
-                    let bits = (usize::from(end - start) + 1) << format;
-                    slice(device, 6, 2 * bits.div_ceil(16))?;
-                }
+            if let Some(device) = offset16(coordinate, 4)? {
+                slice(device, 0, layout::device_size(device).ok_or(TRUNCATED)?)?;
             }
             Ok(())
         }
