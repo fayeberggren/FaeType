@@ -18,7 +18,7 @@ Every input from a font file or SVG document is untrusted.
 | Brotli (RFC 7932) | WOFF2 | Context modelling, the static dictionary with transforms, metablocks |
 | CRC-32 | PNG chunks, gzip streams | Slice-by-8 tables |
 | SHA-256 | The golden coverage hashes of the font-corpus tests ([Tests](design.md#tests)) | FIPS 180-4, tested with its published vectors |
-| Adler-32 | zlib streams | Running sums, reduced modulo 65521 every 5552 bytes, the most that cannot overflow 32 bits |
+| Adler-32 | zlib streams | Running sums, reduced modulo 65.521 every 5.552 bytes, the most that cannot overflow 32 bits |
 
 Each decoder implements `decompress(input, output) -> Progress`, reporting
 bytes consumed, bytes produced, and completion. Cost O(input + output).
@@ -29,7 +29,7 @@ bytes consumed, bytes produced, and completion. Cost O(input + output).
 | gzip output of an SVG-in-OpenType document | 16 MiB, the [SVG](design.md#svg) input limit (`Limits::SVG`) |
 | PNG inflate output | Exactly the filtered rows the `IHDR` implies: each row one filter byte plus ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced |
 | Brotli window | 16 MiB, RFC 7932's largest (`Limits::FONT`) |
-| Progressive JPEG coefficients | 64 MiB at two bytes per sample of every component, so a progressive image decodes up to 2²⁵ samples in all, 4096 × 4096 with 4:2:0 colour (48 MiB), while 4:4:4 colour (96 MiB) and four components (128 MiB) at that size fail; sequential images of any allowed size decode |
+| Progressive JPEG coefficients | 64 MiB at two bytes per sample of every component, so a progressive image decodes up to 2²⁵ samples in all, 4.096 × 4.096 with 4:2:0 colour (48 MiB), while 4:4:4 colour (96 MiB) and four components (128 MiB) at that size fail; sequential images of any allowed size decode |
 | JPEG scans | 500, the limit of libjpeg-turbo's `TJFLAG_LIMITSCANS`, so a progressive image's work stays bounded per pixel |
 
 ## Images
@@ -46,7 +46,7 @@ Decoders produce RGBA8 in one of two forms the caller picks:
 | Texture | Colour premultiplied in linear light and then sRGB-encoded, `encode(decode(c) × a)`, with linear alpha | Sampling through an `_SRGB` format yields linear premultiplied colour, and filtering happens in linear light |
 | Straight | Straight sRGB-encoded colour with alpha | The [paint pipeline](design.md#paint-pipeline), which composites SVG pictures in premultiplied sRGB-encoded values and premultiplies in its own space, so no conversion between the two forms loses precision at low alpha |
 
-Untrusted-input limits allow at most 4096 × 4096 pixels per image; the
+Untrusted-input limits allow at most 4.096 × 4.096 pixels per image; the
 paint pipeline adds a per-picture memory cap
 ([Embedded images](design.md#embedded-images)). A corrupt or oversized image
 fails its own decode only. Cost O(compressed bytes + pixels).
