@@ -574,13 +574,31 @@ impl Walk {
             line.x1 - origin[0],
             line.y1 - origin[1],
         ];
-        let (dir, xa, ya, xb, yb) = match y0.cmp(&y1) {
-            std::cmp::Ordering::Less => (1, x0, y0, x1, y1),
-            std::cmp::Ordering::Greater => (-1, x1, y1, x0, y0),
-            std::cmp::Ordering::Equal => return None,
+        let up = y1 < y0;
+        let [xa, ya, xb, yb] = if up {
+            [x1, y1, x0, y0]
+        } else {
+            [x0, y0, x1, y1]
         };
+        let bottom = rows as i32 * UNIT;
+        if ya >= 0 && yb <= bottom {
+            // Within the rows, it is walked whole, unless horizontal.
+            return (ya < yb).then_some(Walk {
+                xa,
+                ya,
+                xb,
+                yb,
+                start_y: ya,
+                start_x: xa,
+                start_r: 0,
+                end_y: yb,
+                dir: if up { -1 } else { 1 },
+            });
+        }
         let start_y = ya.max(0);
-        let end_y = yb.min(rows as i32 * UNIT);
+        let end_y = yb.min(bottom);
+        // A horizontal line has none of its rows: its start at or below
+        // its end.
         if start_y >= end_y {
             return None;
         }
@@ -600,7 +618,7 @@ impl Walk {
             start_x,
             start_r,
             end_y,
-            dir,
+            dir: if up { -1 } else { 1 },
         })
     }
 
@@ -1283,12 +1301,11 @@ impl RasterBatch {
         origin: [i32; 2],
     ) -> usize {
         self.push_with(width, height, rule, supersample, winding, |rows, walks| {
-            walks.reserve(lines.len());
-            for line in lines {
-                if let Some(walk) = Walk::new(line, origin, rows) {
-                    walks.push(walk);
-                }
-            }
+            walks.extend(
+                lines
+                    .iter()
+                    .filter_map(|line| Walk::new(line, origin, rows)),
+            );
         })
     }
 
