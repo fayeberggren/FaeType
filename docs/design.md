@@ -315,8 +315,11 @@ Operations are charged wherever HarfBuzz decrements `max_ops` at
 At a limit the run's remaining glyphs keep their nominal mapping.
 
 Results are cached in a 4 MiB LRU keyed by face instance, size, features,
-script, language, direction, and a hash of the text with its context; each
-entry stores its text, and a hit compares it, so a hash collision is a miss.
+script, language, direction, and the text with its context; a run is found
+by a seeded hash of its text with the nearest 5 bytes of context on each
+side, each entry stores its text and a hit compares it, so a hash collision
+is a miss, and an entry may leave before the least recently used when 16
+entries crowd its home's window.
 Lookup O(run length).
 
 ## Math table
@@ -503,8 +506,8 @@ over one, which truncates it in place, cannot fault the process with
 
 The standard library has no memory mapping or inotify, so discovery and the
 [shared cache](#shared-cache) declare the C library's `mmap`, `munmap`,
-`inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` through `extern "C"`. These calls
-and the [SIMD kernels](#simd-kernels)' loads and dispatch are FæType's only `unsafe` code, each block with its safety comment; parsing
+`inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` through `extern "C"`. These calls,
+the [SIMD kernels](#simd-kernels)' loads and dispatch, and the lookup hash's call to the SSE4.2 CRC32 instruction are FæType's only `unsafe` code, each block with its safety comment; parsing
 stays safe.
 
 ## Shared cache
@@ -756,7 +759,7 @@ With AVX2, a whole job, its accumulation included, retires 9 % fewer at
 | Pages | R8 coverage and RGBA8 colour, premultiplied, 2048 × 2048 each |
 | Packing | Shelves per height class (multiples of 4 px), with a 1 px empty gutter around each entry, so bilinear sampling under a rotation or skew never reads a neighbour; allocation O(shelves in class) |
 | Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB); a new page is allocated only when every page is full |
-| Eviction | At the budget, the least recently used page is cleared whole; entries used in the frame being built are never evicted |
+| Eviction | At the budget, the least recently used page is cleared whole; entries used in the frame being built are never evicted; a lookup table crowded by 16 entries of one home forgets one, whose pixels stay until its page is cleared and which is drawn again into a new slot |
 | Misses | Batched per frame into one pass sequence: clear the accumulation buffer, accumulate (one invocation per segment), resolve per row (with the 4 × 4 downsample for overlap-flagged entries), then copy into the pages, ordered by the dependencies below. A batch that would pass the 16 MiB scratch splits into several sequences in the same frame |
 
 Vulkan orders none of these steps by itself, so the caller records
