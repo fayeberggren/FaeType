@@ -658,7 +658,8 @@ One algorithm, two executors, identical output.
    (t − a)(b − t) / 2 × max |C''| ≤ d (d − 1) M / (8 n²) ≤ tol of the
    curve's, since C'' is d (d − 1) times a convex combination of the second
    differences, so the polyline and the curve lie within 1/16 px of each
-   other. Points are evaluated in `f64` and rounded to the nearest 1/256
+   other. n and the points are computed in `f64`, which adds less than
+   2⁻²⁰ px to that bound, and each point is rounded to the nearest 1/256
    px, at most √2/512 px away. The output is line segments in 24.8 fixed
    point. O(segments).
 3. **Accumulate.** For each segment and each pixel row it crosses, add its

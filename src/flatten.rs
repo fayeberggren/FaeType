@@ -28,11 +28,10 @@
 //! point at the same parameter and each point of a chord within tol of the
 //! curve's: the polyline and the curve lie within tol of each other.
 //!
-//! Points are evaluated in `f64`, within 2⁻²⁰ px of the curve's own within
-//! the coordinate limit, and rounded to the nearest raster unit, at most
-//! √2/512 px away. A curve is flattened with its control points clamped to
-//! the coordinate limit, which a glyph within the raster limit never
-//! reaches.
+//! n and the points are computed in `f64`, which adds less than 2⁻²⁰ px
+//! to that bound within the coordinate limit, and each point is rounded to
+//! the nearest raster unit, at most √2/512 px away. A curve is flattened
+//! with its control points clamped to the coordinate limit.
 
 use super::outline::{Command, Point};
 use super::raster::{Line, UNIT, closed_lines};
