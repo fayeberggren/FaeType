@@ -168,6 +168,9 @@ pub struct State {
     pub positions: Vec<usize>,
     /// The glyphs the run may hold.
     pub digest: Digest,
+    /// Bits that hold every bit of the run's glyphs' masks: a lookup
+    /// whose mask has none of them applies at no glyph.
+    pub masks: u32,
 }
 
 impl Default for State {
@@ -185,6 +188,7 @@ impl Default for State {
             last_base_until: 0,
             positions: Vec::new(),
             digest: Digest::default(),
+            masks: u32::MAX,
         }
     }
 }
@@ -1142,6 +1146,12 @@ pub fn apply_string(context: &mut Context, index: u16) {
     let digest = lookup.digest;
     let props = lookup.props;
     let mask = context.s.lookup_mask;
+    if mask & context.s.masks == 0 {
+        // No glyph has the lookup's feature, so the pass would apply at
+        // none: it ends where the pass would.
+        context.buffer.idx = if gsub { 0 } else { context.buffer.len() };
+        return;
+    }
     let applies = |t: &Tables, info: &GlyphInfo| {
         info.mask & mask != 0 && digest.may_have(info.glyph) && t.check_glyph_property(info, props)
     };

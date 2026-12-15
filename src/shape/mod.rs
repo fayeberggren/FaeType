@@ -635,10 +635,12 @@ fn apply_lookups(
     pause: &mut dyn FnMut(Pause, &Tables, &mut Buffer),
 ) -> accel::Digest {
     let which = t.which;
+    let masks = buffer.info.iter().fold(0, |masks, info| masks | info.mask);
     let mut context = Context {
         t,
         s: State {
             digest,
+            masks,
             ..State::default()
         },
         buffer,
@@ -678,9 +680,11 @@ fn apply_lookups(
             paused = true;
         }
         if paused {
-            // A pause may add glyphs, such as dotted circles.
+            // A pause may add glyphs, such as dotted circles, and set
+            // masks.
             for info in &context.buffer.info {
                 context.s.digest.add(info.glyph);
+                context.s.masks |= info.mask;
             }
         }
     }
