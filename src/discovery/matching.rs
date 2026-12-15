@@ -386,11 +386,28 @@ fn key_bytes(source: &[u8]) -> impl Iterator<Item = u8> + Clone + '_ {
         .map(u8::to_ascii_lowercase)
 }
 
-/// The FNV-1a hash of a key's bytes, which only spreads keys. O(length).
-fn key_hash(key: impl Iterator<Item = u8>) -> u64 {
-    key.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-    })
+/// Each byte with ASCII letters lowercased, as [`key_bytes`] takes it.
+const LOWER: [u8; 256] = {
+    let mut lower = [0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        lower[byte] = (byte as u8).to_ascii_lowercase();
+        byte += 1;
+    }
+    lower
+};
+
+/// The FNV-1a hash of the bytes of the key whose [`key_source`] is
+/// `source`, which only spreads keys: [`key_bytes`] read a byte a step,
+/// lowercased through a table. O(length).
+fn key_hash(source: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for &byte in source {
+        if byte != b' ' {
+            hash = (hash ^ u64::from(LOWER[usize::from(byte)])).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    hash
 }
 
 /// The family index: every family name of every face, by its
@@ -432,7 +449,7 @@ impl Families {
                 // Faces of one family follow one another with its names.
                 let hash = match last {
                     Some((previous, hash)) if previous == name => hash,
-                    _ => key_hash(key_bytes(&key_source(name))),
+                    _ => key_hash(&key_source(name)),
                 };
                 last = Some((name, hash));
                 counts[(hash >> (64 - BUCKET_BITS)) as usize + 1] += 1;
@@ -498,7 +515,7 @@ impl Families {
     /// as only names of equal hashes compare their keys.
     pub fn get(&self, records: &[FaceRecord], name: &str) -> &[FaceId] {
         let query = key_source(name);
-        let query_hash = key_hash(key_bytes(&query));
+        let query_hash = key_hash(&query);
         let order = |&(hash, face, number): &(u64, u32, u32)| {
             hash.cmp(&query_hash).then_with(|| {
                 let mut names = records[face as usize].family_names();
@@ -1042,6 +1059,24 @@ mod tests {
         assert_eq!(family_key(&ascii), folded);
         assert_eq!(family_key("Noto Sans CJK JP"), "notosanscjkjp");
         assert_eq!(family_key("Ärger Sans"), "ärgersans");
+        // The index files a name by the FNV-1a hash of its key's bytes.
+        let fnv = |key: String| {
+            key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            })
+        };
+        for name in [
+            &*ascii,
+            "Noto Sans CJK JP",
+            "NOTO sans cjkJP ",
+            "Ärger Sans",
+        ] {
+            assert_eq!(
+                key_hash(&key_source(name)),
+                fnv(family_key(name)),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]
