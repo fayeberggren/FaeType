@@ -769,6 +769,8 @@ fn walks_against_a_previous_index_as_from_nothing() {
         let (index, stats) = scan::walk(&roots, old, &accept);
         let (fresh, _) = scan::walk(&roots, scan::Index::default(), &accept);
         assert_eq!(index, fresh);
+        // Every walk's index passes the cache decoder's checks.
+        assert!(cache::decode(&cache::encode(&index)).is_ok());
         (index, stats)
     };
     // Sets `relative`'s modification time `step` seconds after a time
