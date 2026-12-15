@@ -13,53 +13,53 @@
 #                               level, a known excess awaiting work
 #
 # A run more than 2 %, or 10 instructions of its row's unit where that
-# is more, above its row fails. Measured with rustc 1.99.0
-# (LLVM 23.1.1) for x86_64-unknown-linux-gnu, against glibc 2.44 as
+# is more, above its row fails. Measured with rustc 1.100.1
+# (LLVM 23.1.5) for x86_64-unknown-linux-gnu, against glibc 2.44 as
 # CachyOS builds it for x86-64-v4.
 
 groups x86-64-v3 avx512bw avx512f avx512vl ermsb
 groups x86-64-v2 avx512bw avx512f avx512vl ermsb
 
-shape-latin x86-64-v3 1204
-shape-devanagari x86-64-v3 5163
-shape-arabic x86-64-v3 2071
+shape-latin x86-64-v3 1212
+shape-devanagari x86-64-v3 5165
+shape-arabic x86-64-v3 2102
 shape-cache-hit x86-64-v3 286
 outline-glyf x86-64-v3 4225 over
-outline-cff2 x86-64-v3 46525 over
+outline-cff2 x86-64-v3 46278 over
 fit-light x86-64-v3 17737
-rebreak x86-64-v3 142
-atlas-hit x86-64-v3 100
-shared-cache-hit x86-64-v3 412
+rebreak x86-64-v3 143
+atlas-hit x86-64-v3 101
+shared-cache-hit x86-64-v3 414
 raster-latin x86-64-v3 63683 over
 raster-flagged x86-64-v3 61900
-overlap-test x86-64-v3 62522 over
-stroke-icon x86-64-v3 228380 over
+overlap-test x86-64-v3 62468 over
+stroke-icon x86-64-v3 228768 over
 strips x86-64-v3 644076 over
 gpu-cpu-side x86-64-v3 10302 over
-paint-emoji x86-64-v3 6869322
+paint-emoji x86-64-v3 6871336
 math-lookup x86-64-v3 185
 math-stretch x86-64-v3 1253
-discovery-cold x86-64-v3 109845
-discovery-warm x86-64-v3 1851898
+discovery-cold x86-64-v3 109864
+discovery-warm x86-64-v3 1853132
 
-shape-latin x86-64-v2 1215
-shape-devanagari x86-64-v2 5237
-shape-arabic x86-64-v2 2095
+shape-latin x86-64-v2 1220
+shape-devanagari x86-64-v2 5235
+shape-arabic x86-64-v2 2126
 shape-cache-hit x86-64-v2 285
 outline-glyf x86-64-v2 4202 over
-outline-cff2 x86-64-v2 46829 over
-fit-light x86-64-v2 19037
-rebreak x86-64-v2 141
-atlas-hit x86-64-v2 100
-shared-cache-hit x86-64-v2 418
+outline-cff2 x86-64-v2 46730 over
+fit-light x86-64-v2 19040
+rebreak x86-64-v2 144
+atlas-hit x86-64-v2 101
+shared-cache-hit x86-64-v2 420
 raster-latin x86-64-v2 66679 over
 raster-flagged x86-64-v2 66207
-overlap-test x86-64-v2 64927 over
-stroke-icon x86-64-v2 241222 over
+overlap-test x86-64-v2 64788 over
+stroke-icon x86-64-v2 241442 over
 strips x86-64-v2 705422 over
 gpu-cpu-side x86-64-v2 10959 over
-paint-emoji x86-64-v2 7178221
+paint-emoji x86-64-v2 7177305
 math-lookup x86-64-v2 194
 math-stretch x86-64-v2 1390
-discovery-cold x86-64-v2 112821
-discovery-warm x86-64-v2 1942946
+discovery-cold x86-64-v2 112813
+discovery-warm x86-64-v2 1942317
