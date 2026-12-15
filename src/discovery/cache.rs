@@ -90,8 +90,9 @@ pub(crate) fn load(dir: &Path) -> Result<Option<Index>, Corrupt> {
     if !meta.is_file() {
         return Err(Corrupt("not a file"));
     }
-    // A file that grows after the check is read only past the limit.
-    let mut data = Vec::new();
+    // A file that grows after the check is read only past the limit; one
+    // of the size the check saw is read without growing the buffer.
+    let mut data = Vec::with_capacity(meta.len().min(MAX_SIZE) as usize + 1);
     fs::File::open(&path)
         .and_then(|file| file.take(MAX_SIZE + 1).read_to_end(&mut data))
         .map_err(|_| Corrupt("unreadable"))?;
