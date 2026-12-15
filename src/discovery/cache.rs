@@ -351,7 +351,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         let entries = reader.count(1 + 1 + 2, entries_left)?;
         entries_left -= entries;
         let names = reader.bytes()?;
-        if names.contains(&b'/') || names.contains(&0) {
+        if holds_either(names, [b'/', 0]) {
             return Err(Corrupt("entry name"));
         }
         let mut ends = Vec::with_capacity(entries);
@@ -601,17 +601,26 @@ fn read_record(
 /// Whether any byte of `bytes` is zero, eight bytes a step. O(n) for n
 /// bytes.
 fn has_zero_byte(bytes: &[u8]) -> bool {
+    holds_either(bytes, [0, 0])
+}
+
+/// Whether any byte of `bytes` is one of `targets`, eight bytes a step.
+/// O(n) for n bytes.
+fn holds_either(bytes: &[u8], targets: [u8; 2]) -> bool {
     const LOW: u64 = 0x0101_0101_0101_0101;
+    let [a, b] = targets.map(|target| u64::from(target) * LOW);
     let mut words = bytes.chunks_exact(8);
     // A word's byte is zero where subtracting one borrows into its top bit
     // and the byte's own top bit is clear; no other byte sets that bit
-    // unless a lower byte of the word is zero.
+    // unless a lower byte of the word is zero. A target's bytes are zero
+    // in the word xored with it.
     let mut found = 0;
     for word in &mut words {
         let word = u64::from_le_bytes(word.try_into().expect("8 bytes"));
-        found |= word.wrapping_sub(LOW) & !word;
+        let (a, b) = (word ^ a, word ^ b);
+        found |= a.wrapping_sub(LOW) & !a | b.wrapping_sub(LOW) & !b;
     }
-    found & LOW << 7 != 0 || words.remainder().contains(&0)
+    found & LOW << 7 != 0 || words.remainder().iter().any(|byte| targets.contains(byte))
 }
 
 /// Whether `at` is a string of `records` of at most [`MAX_NAME_BYTES`].

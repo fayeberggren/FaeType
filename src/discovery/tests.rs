@@ -1278,6 +1278,11 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
     };
     assert!(!rejected(&|i| entry(i, "zz")));
     assert!(rejected(&|i| entry(i, "zz\0")));
+    // Or a slash, which a name never holds either, early or late in a long
+    // name.
+    assert!(rejected(&|i| entry(i, "zz/")));
+    assert!(rejected(&|i| entry(i, "z/zzzzzzzzzzzzzzzz")));
+    assert!(rejected(&|i| entry(i, "zzzzzzzzz\0zzzzzzzz")));
     // Intervals outside their values' ranges, a range without its axis, and
     // a face with neither an italic nor an oblique interval.
     let point = record::Interval::point;
