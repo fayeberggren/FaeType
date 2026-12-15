@@ -584,6 +584,7 @@ fn entry(xa: i32, ya: i32, xb: i32, yb: i32, y: i32) -> (i32, i32) {
 /// are left out: a piece between row boundaries takes r₂ alone, one
 /// between column boundaries r₁ alone, the same for every such piece of
 /// the walk, and a vertical line none. O(c) for c cells crossed.
+#[inline(always)]
 pub fn accumulate(walk: &Walk, stride: i32, cells: &mut [i32]) {
     let dy = walk.yb - walk.ya;
     let Some(dy) = NonZeroU32::new(dy.max(0) as u32) else {
