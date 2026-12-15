@@ -20,12 +20,17 @@
 //! without a clip box must draw nothing, and one abandoned for a picture
 //! past 4096 px a side must reach past it.
 //!
-//! **Variations.** At each axis extreme, or halfway to it where HarfBuzz
-//! cannot instance the extreme into a static font that draws alike
-//! (`tools/colr-instances.lua`), the variable font's glyphs must draw as
-//! HarfBuzz's instance's do, within 6/255 per channel, but for at most
+//! **Variations.** At each axis extreme, the variable font's glyphs must
+//! draw as those of HarfBuzz's static instance there do
+//! (`tools/colr-instances.lua`), within 6/255 per channel, but for at most
 //! 0.5 % of a glyph's pixels, where the instance's rounding of values to
-//! whole units moves an edge or a gradient's stop.
+//! whole units moves an edge or a gradient's stop. Where HarfBuzz cannot
+//! instance an extreme into a font that draws alike because a rotation
+//! passes ±360°, instances at the axis values where each rotated glyph has
+//! turned whole turns back stand in for it: `stand-ins.txt` names, for each
+//! glyph, the instance it is compared with at the extreme, and each such
+//! instance is compared at its own location too. Failing that, the halfway
+//! location is compared instead, and nothing where that fails too.
 //!
 //! **Decoding-work cap.** Every colour glyph of Noto Color Emoji's COLRv1
 //! build, of googlefonts/color-fonts' noto, noto_flags, and twemoji
@@ -1345,7 +1350,9 @@ fn cap(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
 }
 
 /// The variable font at each instanced location against HarfBuzz's
-/// instance. O(i × g) drawings for i instances and g glyphs.
+/// instance, and at each extreme with stand-ins against them for the
+/// glyphs each covers. O((i + s) × g) drawings for i instances, s
+/// stand-ins, and g glyphs.
 fn variations(data: &Path, report: &mut Report) -> Option<String> {
     let dir = data.join("colr-instances");
     let Some(face) = open(&data.join("color-fonts/fonts").join(FONTS[2])) else {
@@ -1362,33 +1369,81 @@ fn variations(data: &Path, report: &mut Report) -> Option<String> {
     }
     for path in files {
         let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let Some((tag, value)) = stem.split_once('=') else {
+        if !stem.contains('=') {
             continue;
-        };
-        let (Ok(tag), Ok(value)) = (<[u8; 4]>::try_from(tag.as_bytes()), value.parse::<f32>())
-        else {
+        }
+        let Some(setting) = location(&stem) else {
             report.failed.push(format!("{stem}: unreadable location"));
             continue;
         };
-        let Some(static_face) = open(&path) else {
-            report
-                .failed
-                .push(format!("{stem}: the instance does not open"));
-            continue;
-        };
-        let varied = FaceInstance::new(face.clone(), &[(Tag(tag), value)]);
-        let instanced = FaceInstance::new(static_face, &[]);
-        for glyph in 0..face.glyph_count {
-            let draw = |instance: &FaceInstance| {
-                color::render(instance, glyph, &STYLE, &mut Scratch::default())
-            };
-            report.check(
-                compare(draw(&varied), draw(&instanced))
-                    .map_err(|e| format!("{stem} glyph {glyph}: {e}")),
-            );
+        let glyphs: Vec<u16> = (0..face.glyph_count).collect();
+        compare_glyphs(&stem, &face, setting, &path, &glyphs, report);
+    }
+    // Each line: an extreme, the instance standing in for it, and the
+    // glyphs it stands in for.
+    let stand_ins = match fs::read_to_string(dir.join("stand-ins.txt")) {
+        Ok(text) => text,
+        Err(error) => {
+            report.failed.push(format!(
+                "target/data/colr-instances/stand-ins.txt: {error}; rerun tools/fetch-data.sh"
+            ));
+            String::new()
+        }
+    };
+    for line in stand_ins.lines() {
+        let mut fields = line.split(' ');
+        let (extreme, stand_in) = (fields.next().unwrap_or(""), fields.next().unwrap_or(""));
+        let glyphs: Result<Vec<u16>, _> = fields.map(str::parse).collect();
+        match (location(extreme), location(stand_in), glyphs) {
+            (Some(setting), Some((tag, _)), Ok(glyphs))
+                if tag == setting.0
+                    && !glyphs.is_empty()
+                    && glyphs.iter().all(|&glyph| glyph < face.glyph_count) =>
+            {
+                let path = dir.join(format!("{stand_in}.ttf"));
+                let label = format!("{extreme} through {stand_in}");
+                compare_glyphs(&label, &face, setting, &path, &glyphs, report);
+            }
+            _ => report.failed.push(format!("{line}: unreadable stand-in")),
         }
     }
     None
+}
+
+/// The axis setting a location `TAG=VALUE` names. O(1).
+fn location(text: &str) -> Option<(Tag, f32)> {
+    let (tag, value) = text.split_once('=')?;
+    let tag = <[u8; 4]>::try_from(tag.as_bytes()).ok()?;
+    Some((Tag(tag), value.parse().ok()?))
+}
+
+/// `glyphs` of the variable font at `setting` against the static instance
+/// at `path`. O(g) drawings for g glyphs.
+fn compare_glyphs(
+    label: &str,
+    face: &Arc<Face>,
+    setting: (Tag, f32),
+    path: &Path,
+    glyphs: &[u16],
+    report: &mut Report,
+) {
+    let Some(static_face) = open(path) else {
+        report
+            .failed
+            .push(format!("{label}: the instance does not open"));
+        return;
+    };
+    let varied = FaceInstance::new(face.clone(), &[setting]);
+    let instanced = FaceInstance::new(static_face, &[]);
+    for &glyph in glyphs {
+        let draw = |instance: &FaceInstance| {
+            color::render(instance, glyph, &STYLE, &mut Scratch::default())
+        };
+        report.check(
+            compare(draw(&varied), draw(&instanced))
+                .map_err(|e| format!("{label} glyph {glyph}: {e}")),
+        );
+    }
 }
 
 /// Whether two drawings agree, pictures over the union of their pixels.
