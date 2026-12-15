@@ -1131,12 +1131,12 @@ lowered. What the rows count beyond their names:
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0.7 ×) | within (0.7 ×) |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0.8 ×) | within (0.8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0.5 ×) | within (0.5 ×) |
-| CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 2.7 × over | 2.2 × over |
+| CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 2.6 × over | 2.1 × over |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | within (0.6 ×) | within (0.5 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 4.2 × over | 3.6 × over |
-| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 1.5 × over | 1.3 × over |
+| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 1.5 × over | 1.2 × over |
 | Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 1.6 × over | 1.2 × over |
-| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 2.8 × over | 3.0 × over |
+| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 2.7 × over | 2.8 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0.9 ×) | within (0.97 ×) |
 | `stretch` to a 10-repetition assembly | 3,000 | — | within (0.4 ×) | within (0.5 ×) |

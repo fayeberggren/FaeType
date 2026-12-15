@@ -13,7 +13,7 @@
 //! repeated points, which would be zero-length lines, are dropped.
 
 use super::outline::{Command, Point};
-use super::raster::{Line, UNIT, push_line};
+use super::raster::{Line, UNIT, closed_lines};
 
 /// The flattening tolerance in device pixels.
 pub const TOLERANCE: f64 = 1.0 / 16.0;
@@ -71,23 +71,7 @@ impl Polygons {
         limit: u64,
     ) -> Option<u64> {
         let at = |[x, y]: [i32; 2]| [(x - origin[0]) * factor, (y - origin[1]) * factor];
-        let mut work = 0u64;
-        for contour in self.contours() {
-            let Some((&start, rest)) = contour.split_first() else {
-                continue;
-            };
-            let start = at(start);
-            let mut from = start;
-            // Each point to the next, the last back to the first.
-            for to in rest.iter().map(|&point| at(point)).chain([start]) {
-                work = work.saturating_add(push_line(out, from, to));
-                if work > limit {
-                    return None;
-                }
-                from = to;
-            }
-        }
-        Some(work)
+        closed_lines(&self.points, &self.ends, at, out, limit)
     }
 }
 

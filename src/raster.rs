@@ -308,23 +308,10 @@ impl Path {
             ]
         };
         let first = out.len();
-        let mut walked = 0u64;
-        for contour in self.contours() {
-            let Some((&start, rest)) = contour.split_first() else {
-                continue;
-            };
-            let start = at(start);
-            let mut from = start;
-            // Each point to the next, the last back to the first.
-            for to in rest.iter().map(|&point| at(point)).chain([start]) {
-                walked = walked.saturating_add(push_line(out, from, to));
-                if walked > limit {
-                    out.truncate(first);
-                    return false;
-                }
-                from = to;
-            }
-        }
+        let Some(walked) = closed_lines(&self.0.points, &self.0.ends, at, out, limit) else {
+            out.truncate(first);
+            return false;
+        };
         let filled = crate::strips::fill_work(
             &out[first..],
             raster.width,
@@ -356,24 +343,100 @@ impl Hash for Path {
     }
 }
 
+/// Appends the lines of the closed polygons of `points`, the contour
+/// ending at each of `ends` in turn, each point to the next and the last
+/// back to the first, at the raster units `at` gives each point, to `out`,
+/// each split within [`MAX_EXTENT`] ([`push_line`]); the work of walking
+/// them, or `None` once it passes `limit`, `out` then holding the lines
+/// up to the one that passed it. O(p + min(n, limit)) for p points and n
+/// lines, twice where a line needs a split.
+pub(crate) fn closed_lines<P: Copy>(
+    points: &[P],
+    ends: &[usize],
+    at: impl Fn(P) -> [i32; 2],
+    out: &mut Vec<Line>,
+    limit: u64,
+) -> Option<u64> {
+    // Most outlines' lines need no split: all of them first, each pushed
+    // whole, then, where one needs a split, again from the first with
+    // the splits.
+    let first = out.len();
+    let (mut work, mut long) = (0u64, false);
+    let mut line = |from: [i32; 2], to: [i32; 2]| {
+        let extent = |a: i32, b: i32| (i64::from(b) - i64::from(a)).unsigned_abs();
+        let (dx, dy) = (extent(from[0], to[0]), extent(from[1], to[1]));
+        long |= (dx | dy) > MAX_EXTENT as u64;
+        work += CROSSING * (1 + dx.div_ceil(UNIT as u64) + dy.div_ceil(UNIT as u64));
+        out.push(Line {
+            x0: from[0],
+            y0: from[1],
+            x1: to[0],
+            y1: to[1],
+        });
+        long || work > limit
+    };
+    let mut start = 0;
+    'contours: for &end in ends {
+        let Some((&head, rest)) = points[start..end].split_first() else {
+            continue;
+        };
+        start = end;
+        let head = at(head);
+        let mut from = head;
+        for &point in rest {
+            let to = at(point);
+            if line(from, to) {
+                break 'contours;
+            }
+            from = to;
+        }
+        if line(from, head) {
+            break;
+        }
+    }
+    if !long {
+        // Its lines are as the splitting pass would leave them.
+        return (work <= limit).then_some(work);
+    }
+    out.truncate(first);
+    let (mut work, mut start) = (0u64, 0);
+    for &end in ends {
+        let Some((&head, rest)) = points[start..end].split_first() else {
+            continue;
+        };
+        start = end;
+        let head = at(head);
+        let mut from = head;
+        for to in rest.iter().map(|&point| at(point)).chain([head]) {
+            work = work.saturating_add(push_line(out, from, to));
+            if work > limit {
+                return None;
+            }
+            from = to;
+        }
+    }
+    Some(work)
+}
+
 /// Appends the line from `a` to `b` to `out`, split into equal pieces,
 /// their ends rounded to nearest, so neither extent of a piece passes
 /// [`MAX_EXTENT`]; returns the work of walking the pieces ([`line_work`]).
 /// O(n) for n pieces.
 #[inline]
 pub fn push_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    if dx.unsigned_abs() > MAX_EXTENT as u32 || dy.unsigned_abs() > MAX_EXTENT as u32 {
+    let extent = |a: i32, b: i32| (i64::from(b) - i64::from(a)).unsigned_abs();
+    let (dx, dy) = (extent(a[0], b[0]), extent(a[1], b[1]));
+    if dx > MAX_EXTENT as u64 || dy > MAX_EXTENT as u64 {
         return split_line(out, a, b);
     }
-    let line = Line {
+    out.push(Line {
         x0: a[0],
         y0: a[1],
         x1: b[0],
         y1: b[1],
-    };
-    out.push(line);
-    line_work(&line)
+    });
+    // `line_work` from the extents.
+    CROSSING * (1 + dx.div_ceil(UNIT as u64) + dy.div_ceil(UNIT as u64))
 }
 
 /// [`push_line`] of a line that takes more than one piece. O(n) for n
