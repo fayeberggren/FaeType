@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 3 take 1,02 to 1,4 times their ceilings at `x86-64-v3` and 4 take 1,01 to 1,5 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 3 take 1,02 to 1,4 times their ceilings at `x86-64-v3` and 3 take 1,05 to 1,5 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -1098,7 +1098,7 @@ or cairo, rounded up: FæType must match or beat it; where none does, the
 ceiling is the operation's measured minimum work with a margin, or what the
 operation saves. The budgets are not all met. Every row is measured, shaping
 Devanagari and Arabic apart, 21 measurements per x86-64 level: 3 are over
-their ceilings at `x86-64-v3` and 4 at `x86-64-v2`. The Measured columns give each one's
+their ceilings at `x86-64-v3` and 3 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
 
@@ -1158,7 +1158,7 @@ rows count beyond their names:
 | Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,8 ×) | within (0,8 ×) |
 | Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,9 ×); Arabic within (0,4 ×) |
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,95 ×) | within (0,95 ×) |
-| Outline load, `glyf`, 40 points | 3.000 | — | within (0,99 ×) | 1,01 × over |
+| Outline load, `glyf`, 40 points | 3.000 | — | within (0,95 ×) | within (0,998 ×) |
 | Outline load, CFF2 with variations | 47.000 | — | within (0,98 ×) | within (0,99 ×) |
 | Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,9 ×) | within (0,95 ×) |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0,7 ×) | within (0,7 ×) |

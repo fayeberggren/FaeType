@@ -852,30 +852,31 @@ fn draw_streams<const KEPT: bool>(
         'contour: loop {
             // None pending: on-curve points draw lines until an off-curve
             // one.
-            let (mut c_point, mut c) = loop {
+            let mut c = loop {
                 let Some(&flag) = rest.next() else {
                     put(out, Command::Line(start));
                     break 'contour;
                 };
                 let point = point!(flag);
                 if flag & ON_CURVE == 0 {
-                    break (point, map(point));
+                    break point;
                 }
                 put(out, Command::Line(map(point)));
             };
-            // An off-curve point pending: the next point ends its curve.
+            // An off-curve point pending, mapped as it is drawn: the next
+            // point ends its curve.
             loop {
                 let Some(&flag) = rest.next() else {
-                    put(out, Command::Quad(c, start));
+                    put(out, Command::Quad(map(c), start));
                     break 'contour;
                 };
                 let point = point!(flag);
                 if flag & ON_CURVE != 0 {
-                    put(out, Command::Quad(c, map(point)));
+                    put(out, Command::Quad(map(c), map(point)));
                     break;
                 }
-                put(out, Command::Quad(c, midway(c_point, point)));
-                (c_point, c) = (point, map(point));
+                put(out, Command::Quad(map(c), midway(c, point)));
+                c = point;
             }
         }
         put(out, Command::Close);
