@@ -34,6 +34,7 @@ pub fn shared_cache_hit(data: &Path, counter: &Counter) -> Result<Measured, Stri
         size: 64,
         phase,
         fit: Mode::None,
+        embedded: false,
     };
     let mut frames: Vec<Vec<Key>> = Vec::new();
     for phase in 0..4 {

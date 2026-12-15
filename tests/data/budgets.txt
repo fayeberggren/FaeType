@@ -27,7 +27,7 @@ outline-glyf x86-64-v3 4225 over
 outline-cff2 x86-64-v3 46525 over
 fit-light x86-64-v3 24677 over
 rebreak x86-64-v3 142
-atlas-hit x86-64-v3 98
+atlas-hit x86-64-v3 100
 shared-cache-hit x86-64-v3 412
 raster-latin x86-64-v3 71792 over
 raster-flagged x86-64-v3 71832
@@ -49,7 +49,7 @@ outline-glyf x86-64-v2 4202 over
 outline-cff2 x86-64-v2 46829 over
 fit-light x86-64-v2 26138 over
 rebreak x86-64-v2 141
-atlas-hit x86-64-v2 98
+atlas-hit x86-64-v2 100
 shared-cache-hit x86-64-v2 418
 raster-latin x86-64-v2 75018 over
 raster-flagged x86-64-v2 76750

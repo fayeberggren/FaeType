@@ -4,8 +4,9 @@
 //!
 //! An entry is found by its key, which holds what drew it, so a hash
 //! collision is a miss: a path's points, a stroke's centre line and style,
-//! a glyph's face instance, glyph, size, and subpixel phase, or a
-//! picture's image. A key is hashed with the
+//! a glyph's face instance, glyph, size, and subpixel phase, a colour
+//! glyph's palette and the text colour its picture reads, or a picture's
+//! image. A key is hashed with the
 //! cache's random seed and found in a table that compares a bounded number
 //! of keys per lookup (`crate::lookup`), so keys that collide cost misses,
 //! their own and those of keys of nearby homes, never longer lookups. Each page packs entries in shelves per height
@@ -63,8 +64,11 @@ impl Kind {
     }
 }
 
-/// What an entry holds, by which a frame finds it again.
+/// What an entry holds, by which a frame finds it again. Its variant is a
+/// byte of its own, which a lookup reads in one load rather than through
+/// the niche of a field.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Key {
     /// A path's coverage under a fill rule at a device scale, as the bits
     /// of the `f32` device pixels per path unit.
@@ -78,28 +82,53 @@ pub enum Key {
     /// outline [`crate::stroke::stroke`] makes of it under that scale.
     Stroke { stroke: Stroked, scale: u32 },
     /// Coverage glyph `glyph` of `instance` at `size` quarter device
-    /// pixels per em, its pen `phase` quarter pixels right of (bits 0 and
-    /// 1) and below (bits 2 and 3) a whole pixel, grid-fitted under `fit`.
+    /// pixels per em, its pen `phase` quarter pixels right of (bits 0
+    /// and 1) and below (bits 2 and 3) a whole pixel, grid-fitted under
+    /// `fit`; `embedded` when the face's `EBDT` strike of exactly that
+    /// size replaces outlines ([`crate::bitmap::EmbeddedBitmap`]), so the
+    /// coverage is the strike's bitmap where the strike holds the glyph.
     Glyph {
         instance: FaceInstance,
         glyph: u16,
         size: u32,
         phase: u8,
         fit: Mode,
+        embedded: bool,
+    },
+    /// Colour glyph `glyph` of `instance` at `size` quarter device pixels
+    /// per em, its pen `phase` as a coverage glyph's, in CPAL `palette`,
+    /// with the bits of the text colour when its picture reads it
+    /// ([`crate::color::ColorPicture::reads_foreground`]).
+    Color {
+        instance: FaceInstance,
+        glyph: u16,
+        size: u32,
+        phase: u8,
+        palette: u16,
+        foreground: Option<[u32; 4]>,
     },
     /// A finished color picture, by its image's ID.
     Picture(u64),
 }
 
+/// The identity a lookup of a key whose fields fit no word takes, and the
+/// one an entry of such a key holds, which differ, so the lookup compares
+/// the key whole: their first word is no other key's.
+const COMPARED: [u64; 2] = [u64::MAX, 0];
+const COMPARED_ENTRY: [u64; 2] = [u64::MAX, 1];
+
 impl Key {
     /// The key's hash under `seed`, and its identity: its fields and
     /// variant packed in a word, and its path's, stroke's, or face
-    /// instance's address, or its picture's ID. Keys of one identity are
-    /// equal while both live; equal keys that do not share their path,
-    /// stroke, or instance differ in it. The hash folds the fields' word
-    /// with the path's, stroke's, or instance's own hash or the picture's
-    /// ID, so keys of two variants may share it, which costs a comparison.
-    /// O(1).
+    /// instance's address, or its picture's ID; or for a colour glyph,
+    /// whose fields fit no word, [`COMPARED`], which no entry holds. Keys of
+    /// one identity other than that are equal while both live; equal keys that do not share
+    /// their path, stroke, or instance differ in it. The hash folds the
+    /// fields' word with the path's, stroke's, or instance's own hash or
+    /// the picture's ID, so keys of two variants may share it, which costs
+    /// a comparison. Inlined, so a find takes the fields straight from the
+    /// key. O(1).
+    #[inline(always)]
     fn lookup(&self, seed: &Seed) -> (u64, [u64; 2]) {
         let (own, fields, shared) = match self {
             Key::Path { path, rule, scale } => (
@@ -118,9 +147,11 @@ impl Key {
                 size,
                 phase,
                 fit,
+                embedded,
             } => (
                 instance.hash(),
                 1 << 62
+                    | u64::from(*embedded) << 60
                     | (*fit as u64) << 56
                     | u64::from(*phase) << 48
                     | u64::from(*size) << 16
@@ -128,10 +159,42 @@ impl Key {
                 instance.address() as u64,
             ),
             Key::Picture(id) => (*id, 2 << 62, *id),
+            Key::Color { .. } => return (self.compared_hash(seed), COMPARED),
         };
         let mut mix = seed.mix();
         mix.pair(own, fields);
         (mix.finish(), [fields, shared])
+    }
+
+    /// The hash under `seed` of a key compared whole: its fields and its
+    /// face instance's own hash. Out of line, so the lookup of a key with
+    /// an identity keeps its few instructions. O(1).
+    #[inline(never)]
+    fn compared_hash(&self, seed: &Seed) -> u64 {
+        let mut mix = seed.mix();
+        match self {
+            Key::Color {
+                instance,
+                glyph,
+                size,
+                phase,
+                palette,
+                foreground,
+            } => {
+                let [r, g, b, a] = foreground.unwrap_or_default();
+                mix.pair(
+                    u64::from(r) | u64::from(g) << 32,
+                    u64::from(b) | u64::from(a) << 32,
+                );
+                mix.pair(
+                    u64::from(*size),
+                    u64::from(*palette) | u64::from(foreground.is_some()) << 16,
+                );
+                mix.pair(instance.hash(), u64::from(*phase) << 48 | u64::from(*glyph));
+            }
+            _ => unreachable!("a key with an identity"),
+        }
+        mix.finish()
     }
 }
 
@@ -249,7 +312,8 @@ impl GlyphCache {
 
     /// The slot of `key`'s entry, its page marked used by this frame. O(k)
     /// for comparing the key with each of the boundedly many entries of its
-    /// hash, which for a path compares its points unless both share them.
+    /// hash, which for a path or a stroke compares its points or commands
+    /// unless both share them.
     pub fn find(&mut self, key: &Key) -> Option<Slot> {
         let (hash, identity) = key.lookup(&self.seed);
         match self.entries.find(hash, |entry| entry.identity == identity) {
@@ -263,9 +327,10 @@ impl GlyphCache {
     }
 
     /// [`GlyphCache::find`] of a key of `hash` that no entry holds with its
-    /// path or face instance shared: an equal one, or a miss. Out of line,
-    /// so that finding a key an entry shares, as a clone of the inserted
-    /// key does, compares words and makes no call. O(k) for comparing the
+    /// path, stroke, or face instance shared, or that is compared whole: an
+    /// equal one, or a miss. Out of line, so that finding a key an entry
+    /// shares, as a clone of the inserted key does, compares words and
+    /// makes no call. O(k) for comparing the
     /// key with each of the boundedly many entries of its hash.
     #[cold]
     #[inline(never)]
@@ -328,7 +393,11 @@ impl GlyphCache {
         self.pages[page].keys.push(key.clone());
         let (hash, identity) = key.lookup(&self.seed);
         let entry = Entry {
-            identity,
+            identity: if identity == COMPARED {
+                COMPARED_ENTRY
+            } else {
+                identity
+            },
             key,
             slot,
         };
@@ -559,6 +628,7 @@ mod tests {
             size,
             phase,
             fit: Mode::None,
+            embedded: false,
         };
         let one = FaceInstance::new(faces[0].clone(), &[]);
         let other = FaceInstance::new(faces[0].clone(), &[]);
@@ -573,6 +643,58 @@ mod tests {
         assert!(cache.find(&key(&other, 3, 68, 1)).is_none());
         assert!(cache.find(&key(&other, 3, 64, 2)).is_none());
         assert!(cache.find(&key(&another_face, 3, 64, 1)).is_none());
+        let refit = |fit, embedded| Key::Glyph {
+            instance: other.clone(),
+            glyph: 3,
+            size: 64,
+            phase: 1,
+            fit,
+            embedded,
+        };
+        assert!(cache.find(&refit(Mode::Light, false)).is_none());
+        assert!(cache.find(&refit(Mode::None, true)).is_none());
+    }
+
+    /// A colour glyph's key finds the entry of an equal one, its instance
+    /// shared or not, and is told apart from another of a different size,
+    /// phase, palette, or text colour, or with a text colour from one
+    /// without, and from the glyph's coverage key.
+    #[test]
+    fn finds_a_colour_glyph_by_its_palette_and_text_colour() {
+        let faces = crate::test_fonts::bundled();
+        let key = |size, phase, palette, foreground: Option<[f32; 4]>| Key::Color {
+            instance: FaceInstance::new(faces[0].clone(), &[]),
+            glyph: 3,
+            size,
+            phase,
+            palette,
+            foreground: foreground.map(|c| c.map(f32::to_bits)),
+        };
+        let red = Some([1.0, 0.0, 0.0, 1.0]);
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        let tinted = insert(&mut cache, key(64, 1, 0, red), Kind::Color, 8, 8);
+        let plain = insert(&mut cache, key(64, 1, 0, None), Kind::Color, 8, 8);
+        assert!(tinted.is_some() && plain.is_some() && tinted != plain);
+        assert_eq!(cache.find(&key(64, 1, 0, red)), tinted);
+        assert_eq!(cache.find(&key(64, 1, 0, None)), plain);
+        for other in [
+            key(68, 1, 0, red),
+            key(64, 2, 0, red),
+            key(64, 1, 1, red),
+            key(64, 1, 0, Some([1.0, 0.0, 0.0, 0.5])),
+            key(64, 1, 0, Some([0.0; 4])),
+            Key::Glyph {
+                instance: FaceInstance::new(faces[0].clone(), &[]),
+                glyph: 3,
+                size: 64,
+                phase: 1,
+                fit: Mode::None,
+                embedded: false,
+            },
+        ] {
+            assert!(cache.find(&other).is_none(), "{other:?}");
+        }
     }
 
     /// A stroke key finds the entry of a stroke of equal commands and

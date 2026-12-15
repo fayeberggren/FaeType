@@ -238,6 +238,7 @@ pub fn atlas_hit(data: &Path, counter: &Counter) -> Result<Measured, String> {
         size: 64,
         phase,
         fit: Mode::None,
+        embedded: false,
     };
     let mut frames: Vec<Vec<Key>> = Vec::new();
     for phase in 0..4 {

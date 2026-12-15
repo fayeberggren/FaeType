@@ -78,6 +78,7 @@ fn key(instance: &FaceInstance, glyph: u16, phase: u8, fit: Mode) -> Key {
         size: SIZE,
         phase,
         fit,
+        embedded: false,
     }
 }
 
@@ -99,6 +100,7 @@ fn private(key: &Key) -> Private {
         size,
         phase,
         fit,
+        ..
     } = key
     else {
         unreachable!("a glyph key")
@@ -549,6 +551,52 @@ fn a_failed_write_is_tried_again_an_interval_later() {
     assert_eq!(cache.publish(), 0);
     cache.begin_frame(INTERVAL);
     assert_eq!(cache.publish(), 1);
+}
+
+/// A glyph key whose `EBDT` strike replaces outlines is neither found nor
+/// inserted, as the strikes of processes that keep outlines hold the same
+/// glyph's outline coverage.
+#[test]
+fn glyphs_of_embedded_bitmap_strikes_are_not_shared() {
+    let dir = TempDir::new("embedded");
+    let (instance, file) = face();
+    let mut cache = SharedCache::open(dir.path()).unwrap();
+    cache.begin_frame(Duration::ZERO);
+    let glyph = glyphs(&instance)[0];
+    let outline = key(&instance, glyph, 0, Mode::None);
+    draw(&mut cache, &file, &outline);
+    let embedded = match outline {
+        Key::Glyph {
+            instance,
+            glyph,
+            size,
+            phase,
+            fit,
+            ..
+        } => Key::Glyph {
+            instance,
+            glyph,
+            size,
+            phase,
+            fit,
+            embedded: true,
+        },
+        _ => unreachable!("a glyph key"),
+    };
+    assert!(cache.find(&file, &embedded).is_none());
+    let drawn = private(&embedded);
+    assert!(
+        cache
+            .insert(
+                &file,
+                &embedded,
+                drawn.width,
+                drawn.height,
+                drawn.origin,
+                &drawn.coverage
+            )
+            .is_none()
+    );
 }
 
 #[test]

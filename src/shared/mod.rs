@@ -574,8 +574,9 @@ fn make_room(dir: &Path, replacing: &str, adding: u64) -> io::Result<()> {
 }
 
 /// A glyph atlas key's strike, glyph, and phase, with its face file;
-/// `None` for another key or a phase past the 16 the atlas uses. O(a) for
-/// a variation axes.
+/// `None` for another key, a phase past the 16 the atlas uses, or a glyph
+/// whose `EBDT` strike replaces outlines, which strikes do not hold. O(a)
+/// for a variation axes.
 fn split(file: &FaceFile, key: &Key) -> Option<(StrikeKey, u16, u8)> {
     let Key::Glyph {
         instance,
@@ -583,11 +584,12 @@ fn split(file: &FaceFile, key: &Key) -> Option<(StrikeKey, u16, u8)> {
         size,
         phase,
         fit,
+        embedded,
     } = key
     else {
         return None;
     };
-    if *phase >= 16 {
+    if *phase >= 16 || *embedded {
         return None;
     }
     let strike = StrikeKey {
@@ -697,7 +699,7 @@ impl SharedCache {
     /// `file`: in its strike's mapping, else among the glyphs inserted;
     /// after a miss, the strike's file is `stat`ed once per frame and a
     /// replaced one mapped and searched. `None` for a miss and for keys
-    /// other than glyphs. O(a + log g + log i) for a variation axes, g
+    /// other than glyphs' outline coverage. O(a + log g + log i) for a variation axes, g
     /// entries, and i inserted glyphs, plus O(g + i log g) when a file is
     /// mapped.
     pub fn find(&mut self, file: &FaceFile, key: &Key) -> Option<Hit> {
