@@ -481,18 +481,24 @@ fn budgets(text: &str) -> Result<Budgets, String> {
     Ok(out)
 }
 
-/// `n` with a comma between each group of three digits, as the design
+/// `n` with a full stop between each group of three digits, as the design
 /// writes budgets. O(digits).
 fn thousands(n: f64) -> String {
     let digits = format!("{}", n.ceil() as u64);
     let mut out = String::new();
     for (index, digit) in digits.chars().enumerate() {
         if index > 0 && (digits.len() - index) % 3 == 0 {
-            out.push(',');
+            out.push('.');
         }
         out.push(digit);
     }
     out
+}
+
+/// `value` to one decimal place, with a decimal comma, as the design writes
+/// percentages. O(1).
+fn decimal(value: f64) -> String {
+    format!("{value:.1}").replace('.', ",")
 }
 
 /// What is wrong with a row's `p99` on `level`, and what is worth noting:
@@ -524,13 +530,13 @@ fn judge(
     }
     match budget {
         Some((value, _)) if p99 > value + (value * TOLERANCE).max(FLOOR) => problems.push(format!(
-            "passes its budget of {} by {:.1} %",
+            "passes its budget of {} by {} %",
             thousands(value),
-            (p99 / value - 1.0) * 100.0
+            decimal((p99 / value - 1.0) * 100.0)
         )),
         Some((value, _)) if p99 < value * (1.0 - IMPROVEMENT) => notes.push(format!(
-            "{:.1} % below its budget of {}, which should be lowered",
-            (1.0 - p99 / value) * 100.0,
+            "{} % below its budget of {}, which should be lowered",
+            decimal((1.0 - p99 / value) * 100.0),
             thousands(value)
         )),
         Some(_) => {}

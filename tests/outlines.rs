@@ -1062,8 +1062,9 @@ fn main() -> ExitCode {
     for (kind, peaks) in [("fill", &peaks.fills), ("stroke", &peaks.strokes)] {
         for peak in peaks {
             let margin = f64::from(1 << 20) / peak.value.max(1) as f64;
+            let margin = format!("{margin:.1}").replace('.', ",");
             println!(
-                "outlines: limits: the heaviest {kind} keeps a margin of {margin:.1} ({})",
+                "outlines: limits: the heaviest {kind} keeps a margin of {margin} ({})",
                 peak.what
             );
         }

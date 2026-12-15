@@ -584,7 +584,7 @@ mod tests {
         // No glyphs, none held; too wide a span, no set.
         assert!(!GlyphSet::new(&mut []).expect("empty").contains(0));
         assert!(GlyphSet::new(&mut [(0, 10), (9000, 9001)]).is_none());
-        let full = GlyphSet::new(&mut [(1, 8192)]).expect("8192 glyphs");
+        let full = GlyphSet::new(&mut [(1, 8192)]).expect("8.192 glyphs");
         assert!(full.contains(1) && full.contains(8192) && !full.contains(0));
         assert_eq!(full.size(), 1024);
         // A lookup tests its set where it has one, else its digest.

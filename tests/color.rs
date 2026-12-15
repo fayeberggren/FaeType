@@ -1532,9 +1532,10 @@ fn compare(
     }
     let total = ((right - left) * (bottom - top)).max(1) as usize;
     if differing * 200 > total && differing > 2 {
+        let off = format!("{:.4}", worst.0).replace('.', ",");
         return Err(format!(
-            "{differing} of {total} pixels differ, by up to {:.4} at ({}, {})",
-            worst.0, worst.1, worst.2
+            "{differing} of {total} pixels differ, by up to {off} at ({}, {})",
+            worst.1, worst.2
         ));
     }
     Ok(())
@@ -1744,7 +1745,8 @@ fn main() -> ExitCode {
     );
     for (share, what) in &shares {
         let margin = f64::from(1 << 20) / (*share).max(1) as f64;
-        println!("color: fills: the heaviest fill keeps a margin of {margin:.1} ({what})");
+        let margin = format!("{margin:.1}").replace('.', ",");
+        println!("color: fills: the heaviest fill keeps a margin of {margin} ({what})");
     }
     for reason in &atlas_not_run {
         println!("color: not run: {reason}");
