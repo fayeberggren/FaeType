@@ -527,6 +527,29 @@ impl Context<'_, '_> {
         applied
     }
 
+    /// Where matching input after the current glyph tests its first
+    /// value, as [`Context::match_input`] steps to it: the glyph there,
+    /// `None` when the lookup's mask or syllable fails it for any value or
+    /// the run ends first, with the glyphs skipped before it, which a
+    /// match charges. `None` when a default-ignorable glyph comes first,
+    /// as the value decides whether it is skipped. O(skipped glyphs).
+    pub fn first_input(&self) -> Option<(Option<u16>, usize)> {
+        let matcher = Matcher::new(self, false);
+        let mut skipped = 0;
+        for info in self.buffer.info.get(self.buffer.idx + 1..).unwrap_or(&[]) {
+            match matcher.may_skip(&self.t, info) {
+                Skip::Yes => skipped += 1,
+                Skip::Maybe => return None,
+                Skip::No => {
+                    let seen = info.mask & matcher.mask != 0
+                        && (matcher.syllable == 0 || info.syllable == matcher.syllable);
+                    return Some((seen.then_some(info.glyph), skipped));
+                }
+            }
+        }
+        Some((None, skipped))
+    }
+
     /// Matches the `count - 1` glyphs of `input` after `idx`, recording
     /// the positions; on a match, the end of the match and the total of
     /// the components of the matched glyphs; otherwise the end of the

@@ -153,6 +153,10 @@ fn ligature(context: &mut Context, data: &[u8]) -> Result<bool> {
     let Some(set) = offset16(data, 6 + 2 * usize::from(index))? else {
         return Ok(false);
     };
+    // Where each ligature's second component is tested, found once: a
+    // ligature whose second component is not there fails there, charged
+    // for the glyphs its match skips before it.
+    let mut ahead = None;
     for i in 0..usize::from(u16_at(set, 0)?) {
         let Some(ligature) = offset16(set, 2 + 2 * i)? else {
             continue;
@@ -173,6 +177,12 @@ fn ligature(context: &mut Context, data: &[u8]) -> Result<bool> {
             continue;
         }
         let components = slice(ligature, 4, 2 * (count - 1))?;
+        if let Some((glyph, skipped)) = *ahead.get_or_insert_with(|| context.first_input()) {
+            if glyph != Some(u16_at(components, 0)?) {
+                context.buffer.charge(skipped);
+                continue;
+            }
+        }
         let input = Sequence {
             kind: Values::Glyphs,
             values: components,
