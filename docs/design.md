@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 11 take 1.2 to 8.9 times their ceilings at `x86-64-v3` and 11 take 1.2 to 9.0 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 11 take 1.1 to 8.9 times their ceilings at `x86-64-v3` and 11 take 1.1 to 9.0 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -979,8 +979,8 @@ lowered. What the rows count beyond their names:
 
 | Operation | Ceiling | `x86-64-v2`, `armv8-a` | Measured, `x86-64-v3` | Measured, `x86-64-v2` |
 |---|---|---|---|---|
-| Shape, Latin with kerning and ligatures | 1,500 per glyph | — | 1.2 × over | 1.2 × over |
-| Shape, Devanagari or Arabic | 6,000 per glyph | — | Devanagari within (0.98 ×); Arabic within (0.4 ×) | Devanagari within (0.99 ×); Arabic within (0.4 ×) |
+| Shape, Latin with kerning and ligatures | 1,500 per glyph | — | 1.1 × over | 1.1 × over |
+| Shape, Devanagari or Arabic | 6,000 per glyph | — | Devanagari within (0.97 ×); Arabic within (0.3 ×) | Devanagari within (0.99 ×); Arabic within (0.4 ×) |
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0.96 ×) | within (0.96 ×) |
 | Outline load, `glyf`, 40 points | 2,500 | — | 1.7 × over | 1.7 × over |
 | Outline load, CFF2 with variations | 8,000 | — | 5.8 × over | 5.9 × over |

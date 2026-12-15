@@ -224,11 +224,11 @@ impl Found {
         self.kept(key, find)
     }
 
-    /// What applying pair adjustment lookup `lookup` of `GPOS` to `first`
-    /// followed by `second` found, from the cache or else from `find`,
-    /// which it keeps; `find`'s alone for a lookup past 1023. O(1)
-    /// besides `find`.
-    pub fn pair(&self, lookup: u16, first: u16, second: u16, find: impl FnOnce() -> u16) -> u16 {
+    /// The 17 bits of what applying pair adjustment lookup `lookup` of
+    /// `GPOS` to `first` followed by `second` found, from the cache or
+    /// else from `find`, which it keeps; `find`'s alone for a lookup past
+    /// 1023. O(1) besides `find`.
+    pub fn pair(&self, lookup: u16, first: u16, second: u16, find: impl FnOnce() -> u32) -> u32 {
         if lookup >> 10 != 0 {
             return find();
         }
@@ -238,7 +238,7 @@ impl Found {
             | u64::from(lookup) << 49
             | u64::from(first) << 33
             | u64::from(second) << 17;
-        self.kept(key, || u32::from(find())) as u16
+        self.kept(key, find)
     }
 
     /// The 17-bit value of search entry `key`, from the cache or else from
@@ -460,8 +460,8 @@ mod tests {
                 value
             })
         };
-        assert_eq!(pair(3, 5, 6, 0x0102), 0x0102);
-        assert_eq!(pair(3, 5, 6, 0), 0x0102);
+        assert_eq!(pair(3, 5, 6, 0x1_0102), 0x1_0102);
+        assert_eq!(pair(3, 5, 6, 0), 0x1_0102);
         assert_eq!(pair(3, 6, 5, 7), 7);
         assert_eq!(pair(4, 5, 6, 8), 8);
         assert_eq!(pair(1024, 5, 6, 9), 9);

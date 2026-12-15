@@ -567,8 +567,9 @@ fn single_and_pair_positioning() {
 
 #[test]
 fn a_pair_lookup_applies_its_first_subtable_that_holds_the_pair() {
-    // Format 1 covers 't' but pairs it with 'v' alone (-20); format 2
-    // after it pairs 't' with 'o' (-30), and 'o' with 'v' (-10).
+    // Format 1 covers 't' but pairs it with 'v' alone (-20); another
+    // pairs it with 'x', moving both (-5, +7); format 2 after them pairs
+    // 't' with 'o' (-30), and 'o' with 'v' (-10).
     let cov = coverage1(&[20]);
     let mut pair1 = Bytes::default();
     pair1
@@ -580,6 +581,15 @@ fn a_pair_lookup_applies_its_first_subtable_that_holds_the_pair() {
         .u16(12 + cov.len() as u16);
     pair1.bytes(&cov);
     pair1.u16(1).u16(22).i16(-20);
+    let mut both = Bytes::default();
+    both.u16(1)
+        .u16(12)
+        .u16(0x0004)
+        .u16(0x0004)
+        .u16(1)
+        .u16(12 + cov.len() as u16);
+    both.bytes(&cov);
+    both.u16(1).u16(24).i16(-5).i16(7);
     let cov_to = coverage1(&[15, 20]);
     let first = classes2(&[(15, 15, 2), (20, 20, 1)]);
     let second = classes2(&[(15, 15, 1), (22, 22, 2)]);
@@ -594,13 +604,13 @@ fn a_pair_lookup_applies_its_first_subtable_that_holds_the_pair() {
     pair2.i16(0).i16(-30).i16(0);
     pair2.i16(0).i16(0).i16(-10);
     pair2.bytes(&cov_to).bytes(&first).bytes(&second);
-    let mut kern = lookup(2, vec![pair1.0, pair2.0]);
+    let mut kern = lookup(2, vec![pair1.0, both.0, pair2.0]);
     kern.flag = 0x0008;
     let gpos = layout_table(&[(b"kern", &[0])], &[], &[kern]);
     let marks = gdef(&[(1, 27, 1), (28, 29, 3)]);
     let face = face(&[(b"GPOS", gpos), (b"GDEF", marks)]);
     let advances = |text| -> Vec<i32> { run(&face, text, &[]).iter().map(|g| g.2).collect() };
-    let [t, o, v] = [20, 15, 22].map(|glyph| i32::from(advance(glyph)));
+    let [t, o, v, x] = [20, 15, 22, 24].map(|glyph| i32::from(advance(glyph)));
     // Twice, as the face's cache keeps what the first time found.
     for _ in 0..2 {
         assert_eq!(advances("tv"), [t - 20, v]);
@@ -608,6 +618,8 @@ fn a_pair_lookup_applies_its_first_subtable_that_holds_the_pair() {
         // A mark the lookup ignores lies between the pair.
         assert_eq!(advances("t\u{323}o"), [t - 30, 0, o]);
         assert_eq!(advances("ot"), [o, t]);
+        // A pair that moves the second glyph too.
+        assert_eq!(advances("txo"), [t - 5, x + 7, o]);
     }
 }
 

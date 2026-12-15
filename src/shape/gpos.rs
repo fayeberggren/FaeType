@@ -204,13 +204,49 @@ fn covers(t: &Tables, data: &[u8], glyph: u16) -> Result<Option<u16>> {
     Ok(t.coverage(coverage, glyph))
 }
 
+/// What a pair adjustment lookup does to a pair of glyphs, as the face's
+/// cache keeps it in 17 bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairOutcome {
+    /// A subtable applies that adds this to the first glyph's advance and
+    /// nothing else, in font units.
+    Advance(i16),
+    /// The subtable that applies, by position from 1, 0 for none, and the
+    /// subtables up to it that cover the first glyph.
+    Subtable { applied: usize, covering: usize },
+}
+
+impl PairOutcome {
+    /// The outcome's 17 bits: the advance with bit 16 set, or the
+    /// subtable and covering count, each below 256, without it.
+    fn encode(self) -> u32 {
+        match self {
+            PairOutcome::Advance(advance) => 0x1_0000 | u32::from(advance as u16),
+            PairOutcome::Subtable { applied, covering } => (applied << 8 | covering) as u32,
+        }
+    }
+
+    fn decode(bits: u32) -> PairOutcome {
+        if bits & 0x1_0000 != 0 {
+            PairOutcome::Advance(bits as u16 as i16)
+        } else {
+            PairOutcome::Subtable {
+                applied: (bits >> 8 & 0xFF) as usize,
+                covering: (bits & 0xFF) as usize,
+            }
+        }
+    }
+}
+
 /// Type 2, applied as a lookup: the first subtable that covers the
 /// current glyph and holds a pair of it and the next glyph the lookup
 /// does not skip, which then moves past the pair. Which subtable that is,
-/// and how many before it cover the current glyph, the face's cache keeps
-/// per pair of glyphs; each covering subtable is charged the glyphs
-/// skipped to the second, as matching per subtable charges them. Whether
-/// it applied. O(subtables × log n), O(log n) for a pair the cache holds.
+/// and how many before it cover the current glyph, or the advance it
+/// adds when that is all it does, the face's cache keeps per pair of
+/// glyphs; each covering subtable is charged the glyphs skipped to the
+/// second, as matching per subtable charges them. Whether it applied.
+/// O(subtables × log n), O(log n) for a pair the cache holds, O(1) for
+/// one it holds the advance of with no glyph between.
 pub fn pair_lookup(context: &mut Context, index: u16, lookup: &LookupInfo) -> bool {
     let idx = context.buffer.idx;
     let first = context.buffer.info[idx].glyph;
@@ -219,8 +255,9 @@ pub fn pair_lookup(context: &mut Context, index: u16, lookup: &LookupInfo) -> bo
     let (second, skipped) = apply::peek_next(&context.t, context.buffer, &matcher, idx, end, None);
     let t = &context.t;
     let data = t.data;
-    // The applying subtable's position plus one, 0 for none, and the
-    // subtables up to it that cover the current glyph.
+    // What the lookup does to `first` followed by `second`, or to `first`
+    // alone, which no subtable pairs, when nothing follows; and the
+    // subtables up to the one that applies that cover `first`.
     let outcome = |second: Option<u16>| {
         let mut covering = 0;
         for (k, subtable) in lookup.subtables.iter().enumerate() {
@@ -233,38 +270,76 @@ pub fn pair_lookup(context: &mut Context, index: u16, lookup: &LookupInfo) -> bo
             };
             covering += 1;
             let found = second.map(|second| pair_values(t, data, index, first, second));
-            if let Some(Ok(Some(_))) = found {
-                return (k + 1, covering);
+            if let Some(Ok(Some(pair))) = found {
+                let outcome = match (pair.format1, pair.format2, pair.values) {
+                    (0x0004, 0, &[high, low, ..]) => {
+                        PairOutcome::Advance(i16::from_be_bytes([high, low]))
+                    }
+                    _ => PairOutcome::Subtable {
+                        applied: k + 1,
+                        covering,
+                    },
+                };
+                return (outcome, covering);
             }
         }
-        (0, covering)
+        let outcome = PairOutcome::Subtable {
+            applied: 0,
+            covering,
+        };
+        (outcome, covering)
     };
-    let (applied, covering) = match second {
+    let (found, covering) = match second {
         Ok(at) if lookup.subtables.len() < 256 => {
             let second = context.buffer.info[at].glyph;
-            let kept = t.found.pair(index, first, second, || {
-                let (applied, covering) = outcome(Some(second));
-                (applied << 8 | covering) as u16
-            });
-            (usize::from(kept >> 8), usize::from(kept & 0xFF))
+            let kept = t
+                .found
+                .pair(index, first, second, || outcome(Some(second)).0.encode());
+            match PairOutcome::decode(kept) {
+                PairOutcome::Subtable { applied, covering } => {
+                    (PairOutcome::Subtable { applied, covering }, covering)
+                }
+                // The cache keeps the advance in place of the count of
+                // covering subtables, which only a skipped glyph's charge
+                // needs.
+                found if skipped > 0 => (found, outcome(Some(second)).1),
+                found => (found, 0),
+            }
         }
         Ok(at) => outcome(Some(context.buffer.info[at].glyph)),
         Err(_) => outcome(None),
     };
     context.buffer.charge(covering * skipped);
-    let (Ok(second), Some(subtable)) = (second, applied.checked_sub(1)) else {
+    let Ok(second) = second else {
         return false;
     };
-    let data = &data[lookup.subtables[subtable].offset as usize..];
-    let second_glyph = context.buffer.info[second].glyph;
-    let Ok(Some(index)) = covers(&context.t, data, first) else {
-        return false;
-    };
-    let Ok(Some(pair)) = pair_values(&context.t, data, index, first, second_glyph) else {
-        return false;
-    };
-    apply_pair(context, pair, second);
-    true
+    match found {
+        PairOutcome::Advance(advance) => {
+            // As `apply_pair` applies an advance of the first glyph alone.
+            let pos = &mut context.buffer.pos[idx];
+            pos.x_advance = pos.x_advance.saturating_add(i32::from(advance));
+            if advance != 0 {
+                context.buffer.unsafe_to_break(idx, second + 1);
+            }
+            context.buffer.idx = second;
+            true
+        }
+        PairOutcome::Subtable { applied, .. } => {
+            let Some(subtable) = applied.checked_sub(1) else {
+                return false;
+            };
+            let data = &data[lookup.subtables[subtable].offset as usize..];
+            let second_glyph = context.buffer.info[second].glyph;
+            let Ok(Some(index)) = covers(&context.t, data, first) else {
+                return false;
+            };
+            let Ok(Some(pair)) = pair_values(&context.t, data, index, first, second_glyph) else {
+                return false;
+            };
+            apply_pair(context, pair, second);
+            true
+        }
+    }
 }
 
 /// Adds `pair`'s values to the current glyph and the one at `second`,
