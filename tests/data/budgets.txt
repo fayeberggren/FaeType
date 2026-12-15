@@ -31,7 +31,7 @@ atlas-hit x86-64-v3 98
 shared-cache-hit x86-64-v3 412
 raster-latin x86-64-v3 71694 over
 raster-flagged x86-64-v3 71832
-overlap-test x86-64-v3 62886 over
+overlap-test x86-64-v3 62522 over
 stroke-icon x86-64-v3 242394 over
 strips x86-64-v3 705936 over
 gpu-cpu-side x86-64-v3 11187 over
@@ -53,7 +53,7 @@ atlas-hit x86-64-v2 98
 shared-cache-hit x86-64-v2 418
 raster-latin x86-64-v2 74801 over
 raster-flagged x86-64-v2 76750
-overlap-test x86-64-v2 64376 over
+overlap-test x86-64-v2 64927 over
 stroke-icon x86-64-v2 258325 over
 strips x86-64-v2 803752 over
 gpu-cpu-side x86-64-v2 11936 over

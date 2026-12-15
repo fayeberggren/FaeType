@@ -135,12 +135,12 @@ pub fn overlaps(outline: &Polygons) -> bool {
 /// step of the binary searches that bound a walk of two long chains and
 /// an edge the walk may pass, a box tested as a container, a chain a
 /// containment ray passes with the steps of its search, and a step of
-/// sorting the contours and taking their windings. It holds at most 24
-/// bytes a point and 8 a contour, and about 56 a chain, which the points
-/// read bound. O(min(s + k
-/// log k + k × a + w + c² + n × k' log s, `limit`)) for s edges, k chains,
-/// at most a whose y extents span one y, the w edges of their walks, c
-/// contours, and n pairs of nested boxes whose outer has k' chains.
+/// sorting the contours and taking their windings. It holds 16 bytes a
+/// point, about 88 a contour, and about 56 a chain, which the points read
+/// bound. O(min(s + k log k + k × a + w + c² + n × k' log s, `limit`)) for
+/// s edges, k chains, at most a whose y extents span one y, the w edges of
+/// their walks, c contours, and n pairs of nested boxes whose outer has k'
+/// chains.
 pub fn overlaps_within(outline: &Polygons, limit: u64) -> (bool, u64) {
     let mut budget = Budget { spent: 0, limit };
     let overlap = test(outline, &mut budget);
@@ -182,7 +182,9 @@ struct Shape {
 ///    points.
 fn shape(outline: &Polygons) -> Option<Shape> {
     let points = outline.points.len();
-    let mut keys = Vec::with_capacity(2 * points);
+    // A contour of n points takes at most 2n + 1 keys: its ring, closed,
+    // and each falling chain copied with the point it shares.
+    let mut keys = Vec::with_capacity(2 * points + outline.ends.len());
     let mut chains: Vec<Chain> = Vec::with_capacity(points.min(64));
     let mut contours = Vec::with_capacity(outline.ends.len());
     for contour in outline.contours() {
@@ -494,12 +496,14 @@ fn walk(ka: &[u64], kb: &[u64], low: bool, high: bool, budget: &mut Budget) -> b
 fn walk_long(ka: &[u64], kb: &[u64], low: bool, high: bool, budget: &mut Budget) -> bool {
     let (na, nb) = (ka.len() - 1, kb.len() - 1);
     let (lo, hi) = (ka[0].max(kb[0]), ka[na].min(kb[nb]));
+    if !budget.charge(2 * u64::from(bits(na as u64) + bits(nb as u64))) {
+        return true;
+    }
     let i = ka[1..].partition_point(|&k| k < lo);
     let j = kb[1..].partition_point(|&k| k < lo);
     let i1 = ka[..na].partition_point(|&k| k <= hi);
     let j1 = kb[..nb].partition_point(|&k| k <= hi);
-    let search = 2 * u64::from(bits(na as u64) + bits(nb as u64));
-    if !budget.charge(search + (i1 - i + j1 - j) as u64) {
+    if !budget.charge((i1 - i + j1 - j) as u64) {
         return true;
     }
     merge(ka, kb, i, j, hi, low, high)
