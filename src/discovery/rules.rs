@@ -359,12 +359,18 @@ impl Select {
     /// Whether a file or directory at `path` stays. O(g × n × m) for g
     /// globs of m bytes over a path of n bytes.
     pub fn accepts_path(&self, path: &Path) -> bool {
-        if self.reject_globs.is_empty() {
+        if !self.filters_paths() {
             return true;
         }
         let path = path.as_os_str().as_encoded_bytes();
         let any = |globs: &[String]| globs.iter().any(|glob| glob_match(glob.as_bytes(), path));
         any(&self.accept_globs) || !any(&self.reject_globs)
+    }
+
+    /// Whether any path can be rejected: only a `<rejectfont>` glob
+    /// rejects one. O(1).
+    pub fn filters_paths(&self) -> bool {
+        !self.reject_globs.is_empty()
     }
 
     /// Whether `face` stays. O(p × v) for the patterns' p elements and the

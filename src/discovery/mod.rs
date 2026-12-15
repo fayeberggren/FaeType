@@ -276,8 +276,12 @@ impl FontCollection {
         let mut seen = std::collections::HashSet::with_capacity(roots.len());
         roots.retain(|root| seen.insert(root.as_os_str().to_owned()));
         let accept = |path: &Path| config.select.accepts_path(path);
+        let accept = config
+            .select
+            .filters_paths()
+            .then_some(&accept as &dyn Fn(&Path) -> bool);
         let (old_files, old_directories) = (old.files.len(), old.directories.len());
-        let (index, walk) = scan::walk(&roots, old, &accept);
+        let (index, walk) = scan::walk(&roots, old, accept);
         let mut report = ScanReport {
             walk,
             cache: state,

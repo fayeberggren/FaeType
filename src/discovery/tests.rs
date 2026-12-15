@@ -766,8 +766,8 @@ fn walks_against_a_previous_index_as_from_nothing() {
     let roots = [root.path().join("one"), root.path().join("two")];
     let accept = |_: &Path| true;
     let walked = |old: scan::Index| {
-        let (index, stats) = scan::walk(&roots, old, &accept);
-        let (fresh, _) = scan::walk(&roots, scan::Index::default(), &accept);
+        let (index, stats) = scan::walk(&roots, old, Some(&accept));
+        let (fresh, _) = scan::walk(&roots, scan::Index::default(), Some(&accept));
         assert_eq!(index, fresh);
         // Every walk's index passes the cache decoder's checks.
         assert!(cache::decode(&cache::encode(&index)).is_ok());
@@ -854,7 +854,7 @@ fn walks_past_entries_it_could_not_index() {
     let fonts = root.path().join("fonts");
     let roots = [fonts.clone()];
     let accept = |path: &Path| !path.ends_with("b.ttf");
-    let walk = |old| scan::walk(&roots, old, &accept);
+    let walk = |old| scan::walk(&roots, old, Some(&accept));
     root.write("fonts/a.ttf", font(&spec("A", "a")));
     root.write("fonts/b.ttf", font(&spec("B", "b")));
     let target = root.write("target.ttf", font(&spec("C", "c")));
@@ -914,11 +914,10 @@ fn walks_reordered_roots_from_their_stored_entries() {
     root.write("one/sub/b.ttf", font(&spec("B", "b")));
     root.write("two/c.ttf", font(&spec("C", "c")));
     age(root.path());
-    let all = |_: &Path| true;
-    let (index, _) = scan::walk(&[one.clone(), two.clone()], scan::Index::default(), &all);
+    let (index, _) = scan::walk(&[one.clone(), two.clone()], scan::Index::default(), None);
     let roots = [two, one];
-    let (again, stats) = scan::walk(&roots, index, &all);
-    let (fresh, _) = scan::walk(&roots, scan::Index::default(), &all);
+    let (again, stats) = scan::walk(&roots, index, None);
+    let (fresh, _) = scan::walk(&roots, scan::Index::default(), None);
     assert_eq!(again, fresh);
     assert_eq!((stats.reused, stats.read, stats.listed), (3, 0, 0));
 }

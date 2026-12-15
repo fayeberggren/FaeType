@@ -345,10 +345,10 @@ struct Prefix {
 }
 
 /// Walks `roots` against the previous index `old`, reading only new or
-/// changed files; `accept` filters every file and directory below a root.
-/// While each directory and file the walk meets is the next of `old`,
-/// unchanged and with a time a walk from nothing would keep, it only
-/// counts them, and passes over one that `old` left out and the walk
+/// changed files; `accept`, when given, filters every file and directory
+/// below a root. While each directory and file the walk meets is the next
+/// of `old`, unchanged and with a time a walk from nothing would keep, it
+/// only counts them, and passes over one that `old` left out and the walk
 /// still leaves out: a directory it cannot list, or a file it rejects,
 /// cannot stat, or finds no longer a file; from the first that is
 /// neither, it keeps that prefix of `old` and builds the rest after it,
@@ -361,8 +361,9 @@ struct Prefix {
 pub(crate) fn walk(
     roots: &[PathBuf],
     mut old: Index,
-    accept: &dyn Fn(&Path) -> bool,
+    accept: Option<&dyn Fn(&Path) -> bool>,
 ) -> (Index, WalkStats) {
+    let accept = |path: &Path| accept.is_none_or(|accept| accept(path));
     // `Some` while the walk has met only `old`'s next entries unchanged;
     // then the prefix kept, `old`'s rest, and what follows the prefix.
     let mut same = Some(Prefix::default());
@@ -578,7 +579,7 @@ fn split(
 /// of entry `name` of `dir`, which `accept` keeps: its path's bytes are
 /// what the walk makes of the entry, and it is a file of the same size
 /// and modification time. O(path length) and a stat.
-fn unchanged(file: &FileEntry, dir: &Path, name: &OsStr, accept: &dyn Fn(&Path) -> bool) -> bool {
+fn unchanged(file: &FileEntry, dir: &Path, name: &OsStr, accept: impl Fn(&Path) -> bool) -> bool {
     let path = file.path();
     is_child(path, dir, name)
         && accept(path)
@@ -591,7 +592,7 @@ fn unchanged(file: &FileEntry, dir: &Path, name: &OsStr, accept: &dyn Fn(&Path) 
 /// its stat fails, as [`visit_file`] counts them, or it is no file.
 /// O(path length) and a stat.
 #[cold]
-fn left_out(path: &Path, accept: &dyn Fn(&Path) -> bool, stats: &mut WalkStats) -> bool {
+fn left_out(path: &Path, accept: impl Fn(&Path) -> bool, stats: &mut WalkStats) -> bool {
     if !accept(path) {
         stats.rejected += 1;
         return true;
