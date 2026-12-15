@@ -490,13 +490,32 @@ fn segments(points: &Points, shallow: f32, zoned: &dyn Fn(f32) -> bool, scratch:
     // An on-curve point in no segment at the glyph's top or bottom where the
     // contour turns back along the y axis, a pointed tip, is a round
     // segment of its own, with the points that coincide with it.
+    let candidate = |(&y, &on): (&f32, &bool), member: u32| {
+        on & ((y - low <= DEPTH) | (high - y <= DEPTH)) & (member == NONE)
+    };
     for (index, contour) in points.contours.iter().enumerate() {
         let (ys, on) = (&points.y[contour.clone()], &points.on[contour.clone()]);
-        for (point, (&y, &on)) in contour.clone().zip(ys.iter().zip(on)) {
-            let extreme = y - low <= DEPTH || high - y <= DEPTH;
-            if !on || !extreme || member[point] != NONE {
-                continue;
-            }
+        // Most contours have none, found without stopping at each point.
+        let all = ys.iter().zip(on).zip(&member[contour.clone()]);
+        if !all.fold(false, |any, (point, &member)| {
+            any | candidate(point, member)
+        }) {
+            continue;
+        }
+        // Each in turn, those coinciding with an earlier one taken with it.
+        let mut from = 0;
+        loop {
+            let members = &member[contour.clone()];
+            let Some(found) = ys[from..]
+                .iter()
+                .zip(&on[from..])
+                .zip(&members[from..])
+                .position(|(point, &member)| candidate(point, member))
+            else {
+                break;
+            };
+            let (point, y) = (contour.start + from + found, ys[from + found]);
+            from += found + 1;
             // The run of points coinciding with it, each examined once.
             let same = |p: usize| points.x[p] == points.x[point] && points.y[p] == points.y[point];
             let (mut first, mut last) = (point, point);
