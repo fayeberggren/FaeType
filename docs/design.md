@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 2 take 1,2 to 1,3 times their ceilings at `x86-64-v3` and 2 take 1,03 to 1,3 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 2 take 1,08 to 1,2 times their ceilings at `x86-64-v3` and 1 takes 1,3 times its ceiling at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -615,7 +615,7 @@ over one, which truncates it in place, cannot fault the process with
 The standard library has no memory mapping or inotify, so discovery and the
 [shared cache](#shared-cache) declare the C library's `mmap`, `munmap`,
 `inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` through `extern "C"`. These calls,
-the [SIMD kernels](#simd-kernels)' loads and dispatch, and the lookup hash's call to the SSE4.2 CRC32 instruction are FæType's only `unsafe` code, each block with its safety comment; parsing
+the [SIMD kernels](#simd-kernels)' loads, stores, and dispatch, and the lookup hash's call to the SSE4.2 CRC32 instruction are FæType's only `unsafe` code, each block with its safety comment; parsing
 stays safe.
 
 ## Shared cache
@@ -882,11 +882,11 @@ cell buffer and stays scalar.
 | Part | Design |
 |---|---|
 | Choice | `simd::Kernel::chosen`: AVX2 where it and the AVX and SSE levels below it are detected, else SSE4.2 where SSE4.2, SSE4.1, SSSE3, and SSE3 are, else the scalar `raster::resolve`; NEON on AArch64, which the build enables; fixed for the process on first use. Before that, `Kernel::choose` fixes another kernel the CPU runs, as `tests/budgets/` does to measure a lower level's kernel; afterwards it returns false and changes nothing. `CpuRasterizer` resolves through it. A `Kernel` is made only after its detection; `Kernel::supported` lists those the CPU runs, which tests call directly |
-| Resolve | Per row, each vector of 8 cells (AVX2) or 4 (SSE4.2, NEON) takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane. Nonzero coverage is `min(abs(s), FULL)`; even-odd is `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold. A supersampled row adds its 4 subrows' values lane by lane, then each pixel's 4 lanes by horizontal adds. The scale to 8 bits is `(v × 255 + (1 << (k − 1))) >> k`, k = 16, or 20 for a supersampled pixel's 16 values |
-| Empty runs | In the x86 kernels, a whole step of a single-sampled row, 8 cells (AVX2) or 4 (SSE4.2), whose cells are all 0 leaves the sum as it was, so its pixels repeat the coverage of the row's last pixel before them, or of its starting sum; a row's last cells, fewer than a step's, always compute. In a supersampled step, a subrow's vector of cells that are all 0 takes the coverage of the subrow's sum, kept since the sum last moved |
-| Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
-| Tails | A single-sampled row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped, AVX2 loading them masked; a supersampled row's last pixels, fewer than a step's, run two at a time in AVX2, each pixel's subrow half a vector, then one at a time, its subrow one vector of 4 cells |
-| Exactness | The reference's 32-bit arithmetic, wrapping where it wraps, with the additions in another order, which integer addition does not see |
+| Resolve | Per row, each vector of 8 cells (AVX2) or 4 (SSE4.2, NEON) takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane. Nonzero coverage is `min(abs(s), FULL)`; even-odd is `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold, which the x86 kernels take as the magnitude of `s`'s low 17 bits, sign-extended. A supersampled row adds its 4 subrows' values lane by lane, then each pixel's 4 lanes by horizontal adds. The scale to 8 bits is `(v × 255 + (1 << (k − 1))) >> k`, k = 16, or 20 for a supersampled pixel's 16 values; at k = 16 the x86 kernels hold each magnitude to 0 to 65.535 by an unsigned saturating pack and take `pavgw(pmulhuw(v, 510), 0)` |
+| Empty runs | In the x86 kernels, 8 cells of a single-sampled row, or 4 (SSE4.2), or a row's last few, that are all 0 leave the sum as it was, so their pixels repeat the coverage of the row's last pixel before them, or of its starting sum; when the first 8 of a step of 16 are, that byte fills all 16, which the second 8 leave when 0 too. A job whose rows fill the output without gaps in whole steps of 16, as every strip's do, runs its rows and steps in two plain loops. In a supersampled step, a subrow's vector of cells that are all 0 takes the coverage of the subrow's sum, kept since the sum last moved |
+| Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`; the x86 single-sampled kernels' saturating packs give the same bytes) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
+| Tails | A single-sampled row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped: AVX2 loads them masked, SSE4.2 builds them from the cells, NEON copies them, and the x86 kernels store their bytes by overlapping stores; a supersampled row's last pixels, fewer than a step's, run two at a time in AVX2, each pixel's subrow half a vector, then one at a time, its subrow one vector of 4 cells |
+| Exactness | The reference's 32-bit arithmetic, wrapping where it wraps, with the additions in another order, which integer addition does not see; the x86 kernels' even-odd fold and single-sampled pack and scale differ from the reference's in form only, giving its byte for every 32-bit sum |
 
 Retired instructions per pixel resolved, over the 62 letters and digits of
 Comic Neue Regular under nonzero, each glyph's raster from its pen at a whole
@@ -895,8 +895,8 @@ pixel:
 | Kernel | 16 px | 16 px, supersampled | 64 px | 64 px, supersampled |
 |---|---|---|---|---|
 | Scalar | 45,6 | 227,6 | 42,1 | 224,1 |
-| SSE4.2 | 14,7 | 70,3 | 6,8 | 45,9 |
-| AVX2 | 11,7 | 51,3 | 5,3 | 32,0 |
+| SSE4.2 | 10,0 | 70,3 | 4,4 | 45,9 |
+| AVX2 | 8,9 | 51,3 | 3,8 | 32,0 |
 
 With AVX2, a whole job, its accumulation included, retires 22,7 % fewer at
 16 px, 36,7 % fewer supersampled, and 57,7 % and 66,5 % fewer at 64 px.
@@ -1101,7 +1101,7 @@ or cairo, rounded up: FæType must match or beat it; where none does, the
 ceiling is the operation's measured minimum work with a margin, or what the
 operation saves. The budgets are not all met. Every row is measured, shaping
 Devanagari and Arabic apart, 21 measurements per x86-64 level: 2 are over
-their ceilings at `x86-64-v3` and 2 at `x86-64-v2`. The Measured columns give each one's
+their ceilings at `x86-64-v3` and 1 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
 
@@ -1171,7 +1171,7 @@ rows count beyond their names:
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,5 ×) | within (0,4 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,9 ×) | within (0,9 ×) |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,9 ×) | within (0,97 ×) |
-| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,3 × over | 1,03 × over |
+| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,08 × over | within (0,9 ×) |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | 1,2 × over | 1,3 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) |
