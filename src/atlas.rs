@@ -3,8 +3,9 @@
 //! cache's, and the passes that fill them.
 //!
 //! An entry is found by its key, which holds what drew it, so a hash
-//! collision is a miss: a path's points, a glyph's face instance, glyph,
-//! size, and subpixel phase, or a picture's image. A key is hashed with the
+//! collision is a miss: a path's points, a stroke's centre line and style,
+//! a glyph's face instance, glyph, size, and subpixel phase, or a
+//! picture's image. A key is hashed with the
 //! cache's random seed and found in a table that compares a bounded number
 //! of keys per lookup (`crate::lookup`), so keys that collide cost misses,
 //! their own and those of keys of nearby homes, never longer lookups. Each page packs entries in shelves per height
@@ -21,6 +22,7 @@ use super::face::FaceInstance;
 use super::fit::Mode;
 use super::lookup::{Seed, Table};
 use super::raster::{FillRule, Path};
+use super::stroke::Stroked;
 
 /// A page's side in pixels.
 pub const PAGE: u32 = 2048;
@@ -71,6 +73,10 @@ pub enum Key {
         rule: FillRule,
         scale: u32,
     },
+    /// A centre-line path's coverage stroked in its style at a device
+    /// scale, as the bits of the `f32` device pixels per path unit: the
+    /// outline [`crate::stroke::stroke`] makes of it under that scale.
+    Stroke { stroke: Stroked, scale: u32 },
     /// Coverage glyph `glyph` of `instance` at `size` quarter device
     /// pixels per em, its pen `phase` quarter pixels right of (bits 0 and
     /// 1) and below (bits 2 and 3) a whole pixel, grid-fitted under `fit`.
@@ -87,18 +93,24 @@ pub enum Key {
 
 impl Key {
     /// The key's hash under `seed`, and its identity: its fields and
-    /// variant packed in a word, and its path's or face instance's
-    /// address, or its picture's ID. Keys of one identity are equal while
-    /// both live; equal keys that do not share their path or instance
-    /// differ in it. The hash folds the fields' word with the path's or
-    /// instance's own hash or the picture's ID, so keys of two variants may
-    /// share it, which costs a comparison. O(1).
+    /// variant packed in a word, and its path's, stroke's, or face
+    /// instance's address, or its picture's ID. Keys of one identity are
+    /// equal while both live; equal keys that do not share their path,
+    /// stroke, or instance differ in it. The hash folds the fields' word
+    /// with the path's, stroke's, or instance's own hash or the picture's
+    /// ID, so keys of two variants may share it, which costs a comparison.
+    /// O(1).
     fn lookup(&self, seed: &Seed) -> (u64, [u64; 2]) {
         let (own, fields, shared) = match self {
             Key::Path { path, rule, scale } => (
                 path.hash(),
                 u64::from(*scale) | (*rule as u64) << 32,
                 path.address() as u64,
+            ),
+            Key::Stroke { stroke, scale } => (
+                stroke.hash(),
+                3 << 62 | u64::from(*scale),
+                stroke.address() as u64,
             ),
             Key::Glyph {
                 instance,
@@ -561,6 +573,55 @@ mod tests {
         assert!(cache.find(&key(&other, 3, 68, 1)).is_none());
         assert!(cache.find(&key(&other, 3, 64, 2)).is_none());
         assert!(cache.find(&key(&another_face, 3, 64, 1)).is_none());
+    }
+
+    /// A stroke key finds the entry of a stroke of equal commands and
+    /// style at the same scale, shared or not; one of another command,
+    /// width, dash pattern, cap, or scale does not.
+    #[test]
+    fn finds_a_stroke_by_its_centre_line_style_and_scale() {
+        use crate::outline::Command;
+        use crate::stroke::{Cap, StrokeStyle};
+        let line = || {
+            vec![
+                Command::Move([0.0, 0.0]),
+                Command::Quad([4.0, 8.0], [8.0, 0.0]),
+            ]
+        };
+        let style = |width: f32, dashes: Vec<f32>| StrokeStyle {
+            width,
+            dashes,
+            ..StrokeStyle::default()
+        };
+        let key = |stroke: Stroked, scale: f32| Key::Stroke {
+            stroke,
+            scale: scale.to_bits(),
+        };
+        let stroke = Stroked::new(line(), style(1.5, vec![2.0, 1.0]));
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        let slot = insert(&mut cache, key(stroke.clone(), 2.0), Kind::Coverage, 9, 9);
+        assert!(slot.is_some());
+        assert_eq!(cache.find(&key(stroke, 2.0)), slot);
+        let equal = Stroked::new(line(), style(1.5, vec![2.0, 1.0]));
+        assert_eq!(cache.find(&key(equal.clone(), 2.0)), slot);
+        assert!(cache.find(&key(equal, 3.0)).is_none());
+        let mut other = line();
+        other[1] = Command::Quad([4.0, 8.5], [8.0, 0.0]);
+        for stroke in [
+            Stroked::new(other, style(1.5, vec![2.0, 1.0])),
+            Stroked::new(line(), style(1.25, vec![2.0, 1.0])),
+            Stroked::new(line(), style(1.5, vec![2.0, 1.0, 2.0])),
+            Stroked::new(
+                line(),
+                StrokeStyle {
+                    cap: Cap::Round,
+                    ..style(1.5, vec![2.0, 1.0])
+                },
+            ),
+        ] {
+            assert!(cache.find(&key(stroke, 2.0)).is_none());
+        }
     }
 
     #[test]

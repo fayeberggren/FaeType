@@ -28,6 +28,8 @@ use super::flatten::{CUBIC_SHARE, cubic_points, quad_points};
 use super::outline::{Command, Transform};
 use super::raster::Path;
 use std::f64::consts::PI;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// The shape at the open ends of a subpath or dash (`stroke-linecap`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +173,104 @@ pub fn stroke(
     let (points, ends) =
         counted_outline(path, style, transform, tolerance, &mut work).unwrap_or_default();
     (Path::from_contours(points, ends, true), work)
+}
+
+/// A centre-line path with the style it is stroked in, as an atlas key
+/// holds a stroke (`crate::atlas::Key::Stroke`). Clones share them; the
+/// hash, taken once, keys the entry, and equality compares the commands
+/// and the style bit for bit, so a hash collision is a miss.
+#[derive(Clone, Debug)]
+pub struct Stroked(Arc<StrokedData>);
+
+#[derive(Debug)]
+struct StrokedData {
+    commands: Vec<Command>,
+    style: StrokeStyle,
+    hash: u64,
+}
+
+impl Stroked {
+    /// `commands` stroked with `style`. O(c + d) for c commands and d
+    /// dash lengths.
+    pub fn new(commands: Vec<Command>, style: StrokeStyle) -> Stroked {
+        // FNV-1a over the words that tell strokes apart.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for word in words(&commands, &style) {
+            for byte in word.to_le_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        Stroked(Arc::new(StrokedData {
+            commands,
+            style,
+            hash,
+        }))
+    }
+
+    pub fn commands(&self) -> &[Command] {
+        &self.0.commands
+    }
+
+    pub fn style(&self) -> &StrokeStyle {
+        &self.0.style
+    }
+
+    pub fn hash(&self) -> u64 {
+        self.0.hash
+    }
+
+    /// The address of the data this stroke and its clones share, which
+    /// tells it from any other stroke while both live. O(1).
+    pub(crate) fn address(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+}
+
+/// The words that tell a stroke of `commands` in `style` apart from any
+/// other, bit for bit: each command's kind and its points' bits, then the
+/// style's fields, its dash count, and its dashes. O(c + d) for c commands
+/// and d dash lengths.
+fn words<'a>(commands: &'a [Command], style: &'a StrokeStyle) -> impl Iterator<Item = u64> + 'a {
+    let point = |[x, y]: [f32; 2]| u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32;
+    let commands = commands.iter().flat_map(move |command| {
+        let (kind, points) = match *command {
+            Command::Move(p) => (0, [p, [0.0; 2], [0.0; 2]]),
+            Command::Line(p) => (1, [p, [0.0; 2], [0.0; 2]]),
+            Command::Quad(c, p) => (2, [c, p, [0.0; 2]]),
+            Command::Cubic(c0, c1, p) => (3, [c0, c1, p]),
+            Command::Close => (4, [[0.0; 2]; 3]),
+        };
+        let used = [0, 1, 2, 3, 0][kind as usize];
+        std::iter::once(kind).chain(points.into_iter().take(used).map(point))
+    });
+    let fields = [
+        u64::from(style.width.to_bits()) | u64::from(style.miter_limit.to_bits()) << 32,
+        u64::from(style.dash_offset.to_bits())
+            | (style.cap as u64) << 32
+            | (style.join as u64) << 40
+            | u64::from(style.non_scaling) << 48,
+        style.dashes.len() as u64,
+    ];
+    let dashes = style.dashes.iter().map(|dash| u64::from(dash.to_bits()));
+    commands.chain(fields).chain(dashes)
+}
+
+impl PartialEq for Stroked {
+    /// O(c + d) unless both share their data.
+    fn eq(&self, other: &Stroked) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.commands.len() == other.0.commands.len()
+                && words(&self.0.commands, &self.0.style)
+                    .eq(words(&other.0.commands, &other.0.style)))
+    }
+}
+
+impl Eq for Stroked {}
+
+impl Hash for Stroked {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.hash);
+    }
 }
 
 /// The contours of the outline [`stroke`] makes, `None` where it is

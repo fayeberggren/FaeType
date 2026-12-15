@@ -50,7 +50,7 @@ configuration.
 | Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, which match the CPU executor bit for bit on the test corpus on an AMD Radeon RX 9070 XT and have run on no other device, the overlap test | — |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans, and drawing them into a caller's buffer on the CPU (`Tiling::draw`) | — |
 | SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; each runs the `tests/simd.rs` corpus byte for byte like the scalar reference, NEON on a Cortex-A76 (RK3588S) | — |
-| Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for foreground colour, stroke style, and SVG pictures by document, size, and scale |
+| Atlas | `atlas` | `GlyphCache`: keys for filled and stroked paths, glyphs, and pictures by image; packing; eviction | Key parts for foreground colour, and SVG pictures by document, size, and scale |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction | — |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement | Drawing them through the atlas and paint pipeline |
 | COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's ops, the face's colour-format preference ending in the bitmap strikes; the CPU executor with every paint, composite mode, and limit | Drawing pictures through the atlas |
@@ -788,7 +788,7 @@ glyph's, whose short rows hold few.
 
 | Part | Design |
 |---|---|
-| Key | Face instance (face plus a hash of normalised coordinates), glyph ID, size in 1/4 px, subpixel phase, grid-fitting mode, and for colour glyphs with foreground-colour paints the text colour; paths, stroked paths among them, by a hash of their segments, the fill rule or stroke style, and the device scale; SVG pictures by document, size, and scale. Each entry stores its segments or document identity and compares it on a hit, as the shaping cache compares its text, so a hash collision is a miss |
+| Key | Face instance (face plus a hash of normalised coordinates), glyph ID, size in 1/4 px, subpixel phase, grid-fitting mode, and for colour glyphs with foreground-colour paints the text colour; paths by a hash of their segments, the fill rule, and the device scale, and stroked paths by a hash of their centre line's commands and their stroke style (`stroke::Stroked`), and the device scale; SVG pictures by document, size, and scale. Each entry stores its segments, centre line and style, or document identity and compares it bit for bit on a hit, as the shaping cache compares its text, so a hash collision is a miss |
 | Pages | R8 coverage and RGBA8 colour, premultiplied, 2048 × 2048 each |
 | Packing | Shelves per height class (multiples of 4 px), with a 1 px empty gutter around each entry, so bilinear sampling under a rotation or skew never reads a neighbour; allocation O(shelves in class) |
 | Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB); a new page is allocated only when every page is full |
@@ -937,7 +937,7 @@ change that regenerates the tables and runs every conformance file.
 | `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; the caller batches the misses it reports |
 | `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor, by a batch's job (`job`) or straight from lines (`fill`) |
 | `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which assembles them into a caller's R8 buffer on the CPU |
-| `stroke(path, style, transform, tolerance) -> (Path, u64)` | [Stroker](#stroker) |
+| `stroke(path, style, transform, tolerance) -> (Path, u64)` | [Stroker](#stroker); `Stroked`, a centre line and its style as an atlas key holds them |
 | `raster::gpu::{Kernel, Push, plan, coverage}` | The GPU executor's SPIR-V modules, push constants, and each sequence's clear, dispatches, and copies |
 | `shared::SharedCache` | The shared cache: `open(dir)`, `begin_frame(now)`, `find(file, key)` and `insert` on atlas glyph keys, `publish`, `close` |
 | `SvgDocument::parse(bytes, limits)`, `size()`, `render(transform, area)` | SVG into an RGBA picture through the paint pipeline |
