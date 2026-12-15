@@ -22,7 +22,8 @@
 //! processes write could fault if one truncated it. It is written to a new
 //! temporary file in the same directory, unique to the process, the
 //! write, and the time, and renamed over the old one, so a reader or a
-//! second writer sees one whole file or the other.
+//! second writer sees one whole file or the other; then the files of
+//! earlier formats in the directory are removed.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -77,7 +78,12 @@ const FILE: usize = 4 + 4 + 8 + 8 + 4 + 1;
 
 /// The cache file's name.
 pub fn file_name() -> String {
-    format!("faces-v{FORMAT}.bin")
+    format_file_name(FORMAT)
+}
+
+/// The name of the cache file of format `format`. O(1).
+fn format_file_name(format: u32) -> String {
+    format!("faces-v{format}.bin")
 }
 
 /// Why a cache file was discarded.
@@ -108,9 +114,10 @@ pub(crate) fn load(dir: &Path) -> Result<Option<Index>, Corrupt> {
     decode(&data).map(Some)
 }
 
-/// Writes `index` to the cache file of `dir`, creating the directory;
-/// an index past what [`load`] accepts is not written. O(n) for n bytes
-/// written.
+/// Writes `index` to the cache file of `dir`, creating the directory, and
+/// then removes the cache files of earlier formats there
+/// ([`remove_earlier_formats`]); an index past what [`load`] accepts is
+/// not written. O(n + FORMAT) for n bytes written.
 pub(crate) fn store(dir: &Path, index: &Index) -> io::Result<()> {
     let entries: usize = index.directories.iter().map(|d| d.entries.len()).sum();
     let data = encode(index);
@@ -156,7 +163,21 @@ pub(crate) fn store(dir: &Path, index: &Index) -> io::Result<()> {
     if renamed.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    renamed
+    renamed?;
+    remove_earlier_formats(dir);
+    Ok(())
+}
+
+/// Removes from `dir` the cache files of the formats before [`FORMAT`],
+/// from the first, 1, each named as [`file_name`] names this one, and
+/// nothing else: not the files of later formats, which a newer version of
+/// the application sharing the directory writes and would write again at
+/// every start. A file it fails to remove stays, for the next write to try
+/// again. O(FORMAT) removals.
+fn remove_earlier_formats(dir: &Path) {
+    for format in 1..FORMAT {
+        let _ = fs::remove_file(dir.join(format_file_name(format)));
+    }
 }
 
 /// The cache file's bytes of `index`: what its records hold, wherever it

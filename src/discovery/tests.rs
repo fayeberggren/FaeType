@@ -1160,6 +1160,37 @@ fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
     assert!(cache::decode(&fs::read(&path).unwrap()).is_ok());
 }
 
+/// Writing the cache removes the cache files of the earlier formats in its
+/// directory, and nothing else there: not a later format's file, nor a
+/// name the cache never takes.
+#[test]
+fn writing_the_cache_removes_earlier_formats_files() {
+    let root = TempDir::new("formats");
+    let name = |format: u32| format!("faces-v{format}.bin");
+    let earlier: Vec<String> = (1..cache::FORMAT).map(name).collect();
+    assert!(!earlier.is_empty());
+    let others = [
+        name(cache::FORMAT + 1),
+        format!("faces-v0{}.bin", cache::FORMAT - 1),
+        format!("{}.bak", name(1)),
+        "faces-v.bin".into(),
+        "other.bin".into(),
+    ];
+    for file in earlier.iter().chain(&others) {
+        root.write(&format!("cache/{file}"), "old");
+    }
+    let fonts = [("a.ttf", font(&spec("Alpha", "a")))];
+    assert!(collection_of(&root, "", &fonts).report().cache_written);
+    let entries = fs::read_dir(root.path().join("cache")).unwrap();
+    let mut left: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let mut expected: Vec<String> = others.into_iter().chain([cache::file_name()]).collect();
+    left.sort();
+    expected.sort();
+    assert_eq!(left, expected);
+}
+
 /// The writer process of `concurrent_cache_writers_leave_one_whole_file`:
 /// with `FAETYPE_TEST_WRITER` naming a test root, it scans the root and
 /// writes the cache file 50 times; without, it does nothing.
