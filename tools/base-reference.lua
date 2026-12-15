@@ -167,7 +167,7 @@ local function read_axis(data, axis)
     return listed
 end
 
--- `list` with each of `extra` not in it appended. O(n × e).
+-- `list` with each of `extra` not in it appended. O(n + e).
 local function with(list, extra)
     local out, seen = {}, {}
     for _, item in ipairs(list) do

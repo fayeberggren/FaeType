@@ -7,7 +7,9 @@
 //!
 //! At each location the reference lists, at a size of the face's units
 //! per em, so that coordinates are font units, for each axis: its baseline
-//! tags and scripts in order; and for each script it lists, `DFLT`, and a
+//! tags and scripts in order, as the reference tool reads them from the
+//! table's bytes, since HarfBuzz has no call that lists them; and for each
+//! script it lists, `DFLT`, and a
 //! script no table lists, each read as HarfBuzz reads a script, from its
 //! own record, else `DFLT`'s: the coordinate of each baseline tag, or its
 //! absence, within the 1/64 unit the reference gives, and the min/max

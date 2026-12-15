@@ -330,7 +330,7 @@ fn runs_align_by_their_dominant_baselines_where_both_faces_give_them() {
     assert_eq!(ys, [b, b, b, b - 40.0, b - 40.0]);
     assert_eq!(line.baselines.dominant, Baseline::Alphabetic);
     assert_eq!(line.baselines.get(Baseline::Hanging), Some(70.0));
-    // Devanagari's 40 px of ascent move up past Latin's 80; its 10 of
+    // Devanagari's 40 px of ascent move up to Latin's 80; its 10 of
     // descent rise above the baseline.
     assert_eq!(
         (line.ascent, line.descent, line.line_gap),

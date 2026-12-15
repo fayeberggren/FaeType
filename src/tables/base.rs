@@ -278,10 +278,11 @@ impl<'a> BaseScript<'a> {
     /// The extents for `language` with `feature` on: each of min and max
     /// from the first that gives it of the language system's
     /// `FeatMinMax` record of the feature, its `MinMax`, the default
-    /// `MinMax`'s record of the feature, and the default `MinMax`, the
-    /// order of the `BASE` chapter's procedure, a null offset giving
-    /// none, so a language system's null coordinate matches the script's
-    /// default. O(log l + log f + r) for l language systems, f features,
+    /// `MinMax`'s record of the feature, and the default `MinMax`, a null
+    /// offset giving none: the `BASE` chapter's procedure puts a language
+    /// system's values before the script's and matches its null
+    /// coordinate to the script's default, and leaves the default's
+    /// feature record against the language system's own values open. O(log l + log f + r) for l language systems, f features,
     /// and the delta set's r regions.
     pub fn min_max(&self, language: Option<Tag>, feature: Option<Tag>) -> MinMax {
         let tables = [

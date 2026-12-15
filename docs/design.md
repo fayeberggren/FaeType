@@ -108,8 +108,11 @@ hinted, and format 3 adds its hinting device delta at the size rounded to
 whole pixels per em, or its VariationIndex delta from the item variation
 store of `BASE` 1.1 itself. Min and max each come from the first that
 gives one of the language system's feature record, its `MinMax`, the
-default `MinMax`'s feature record, and the default `MinMax`, the order of
-the `BASE` chapter's procedure. A table is checked on the face's first
+default `MinMax`'s feature record, and the default `MinMax`: the `BASE`
+chapter's procedure puts a language system's values before the script's
+and lets a null one fall back to the script's, but leaves the default
+`MinMax`'s feature record against a language system's own values open,
+and FæType takes the language system's first. A table is checked on the face's first
 read of it, in O(n) for its n bytes: every subtable within it, `BaseCoord`
 formats 1–3, and at most 64 units of work per byte (at least 2¹⁶), a unit
 per table or record read, which bounds subtables that many records share;
@@ -541,11 +544,13 @@ accents from `dtls`, both through the ordinary shaping path.
    else where its alphabetic baseline meets the table's. A face gives
    hanging and math baselines only through `BASE`, never CSS Inline 3's
    fallback values (A.2), since a guess in one face against a font's
-   value in the other would move text by their difference. So runs
-   without `BASE` data sit on one alphabetic baseline, as CSS Inline 3's
-   `dominant-baseline: auto` sets horizontal text, while a CJK or
-   hanging run aligns by its own baseline where both faces give it,
-   across faces and sizes. A line's ascent and descent are those of its
+   value in the other would move text by their difference. So runs whose
+   faces do not both give their dominant baseline, such as any run
+   between faces without `BASE` other than two CJK faces, which give
+   their ideographic em boxes through their typographic metrics, sit on
+   one alphabetic baseline, as CSS Inline 3's `dominant-baseline: auto`
+   sets all horizontal text, while a CJK or hanging run aligns by its own
+   baseline where both faces give it, across faces and sizes. A line's ascent and descent are those of its
    pieces' faces, each moved by its item's shift, as CSS Inline 3 (5.3)
    adjusts them for the dominant baseline's offset; its baseline is where
    the dominant run's origins sit, and it records the table
@@ -1220,10 +1225,11 @@ lowered. What the rows count beyond their names:
 - **Baselines:** every `BASE` table of HarfBuzz's test fonts (among them
   subsets of Noto Sans CJK, variable in CFF2 and TrueType outlines, Noto
   Serif HK, and Source Sans Pro), at the default location, each named
-  instance, and each axis's extremes, against HarfBuzz's
-  `hb_ot_layout_get_baseline` and `hb_ot_layout_get_font_extents`: the tag
-  and script lists, every baseline's coordinate or absence, and the
-  extents per language.
+  instance, and each axis's extremes: every baseline's coordinate or
+  absence and the extents per language against HarfBuzz's
+  `hb_ot_layout_get_baseline` and `hb_ot_layout_get_font_extents`, and the
+  tag and script lists against the reference tool's own reading of the
+  table's bytes.
 - **Variations:** instances at axis extremes and named instances against
   static masters where a family ships both.
 - **Layout:** UAX #14 and #29 and bidi conformance files; mixed-script

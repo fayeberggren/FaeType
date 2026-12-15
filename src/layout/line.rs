@@ -25,7 +25,8 @@ use super::{Align, StyleSpan};
 pub struct Glyph {
     pub id: u16,
     /// Its origin in pixels from the paragraph's top left, y downward: on
-    /// its line's baseline, moved by the glyph's offset.
+    /// its line's baseline, moved by its item's baseline shift and the
+    /// glyph's offset.
     pub x: f32,
     pub y: f32,
     /// Its advance in pixels.
