@@ -1139,6 +1139,8 @@ impl Job {
 pub struct Sequence {
     pub jobs: Range<u32>,
     pub walks: Range<u32>,
+    /// Its jobs' coverage rows among the batch's, which count each job's
+    /// rows in turn.
     pub rows: Range<u32>,
     /// The cells, which the sequence clears first; its coverage starts
     /// after them.
@@ -1146,24 +1148,25 @@ pub struct Sequence {
     pub words: u32,
 }
 
-/// Segments and jobs for the GPU path: the frame's jobs, their walks, the
-/// job of each coverage row, and the sequences they split into, each
-/// within [`SCRATCH`]. It keeps its allocations across frames.
+/// Segments and jobs for the GPU path: the frame's jobs, their walks, and
+/// the sequences they split into, each within [`SCRATCH`], whose coverage
+/// rows count the jobs' rows in order. It keeps its allocations across
+/// frames.
 #[derive(Debug, Default)]
 pub struct RasterBatch {
     pub jobs: Vec<Job>,
     pub walks: Vec<Walk>,
-    /// Each coverage row's job and its row there, in order.
-    pub rows: Vec<[u32; 2]>,
     pub sequences: Vec<Sequence>,
+    /// The coverage rows of its jobs.
+    rows: u32,
 }
 
 impl RasterBatch {
     pub fn clear(&mut self) {
         self.jobs.clear();
         self.walks.clear();
-        self.rows.clear();
         self.sequences.clear();
+        self.rows = 0;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1173,8 +1176,8 @@ impl RasterBatch {
     /// Adds the job of filling `lines`, moved by −`origin` raster units,
     /// into a `width` × `height` image under `rule`, supersampled when
     /// `supersample`, from `winding`, in the last sequence or, when that
-    /// would pass the scratch, a new one; returns its index. O(l + h) for l
-    /// lines and h rows.
+    /// would pass the scratch, a new one; returns its index. O(l) for l
+    /// lines.
     ///
     /// # Panics
     ///
@@ -1202,7 +1205,7 @@ impl RasterBatch {
 
     /// [`RasterBatch::push`] of a job whose lines are given as `walks`,
     /// each within the job's rows, as a strip's are
-    /// ([`crate::strips::Strip::walks`]). O(w + h) for w walks and h rows.
+    /// ([`crate::strips::Strip::walks`]). O(w) for w walks.
     ///
     /// # Panics
     ///
@@ -1222,7 +1225,7 @@ impl RasterBatch {
     }
 
     /// Adds a job, its walks appended by `walks` given its raster rows.
-    /// O(h) for h rows, besides `walks`.
+    /// O(1) besides `walks`.
     fn push_with(
         &mut self,
         width: u32,
@@ -1253,7 +1256,7 @@ impl RasterBatch {
             (u64::from(sequence.cells) + u64::from(sequence.words) + needed) * 4 <= SCRATCH
         });
         if !fits {
-            let (walks, rows) = (self.walks.len() as u32, self.rows.len() as u32);
+            let (walks, rows) = (self.walks.len() as u32, self.rows);
             self.sequences.push(Sequence {
                 jobs: index..index,
                 walks: walks..walks,
@@ -1271,10 +1274,10 @@ impl RasterBatch {
         let first = self.walks.len() as u32;
         walks(job.rows(), &mut self.walks);
         job.walks = first..self.walks.len() as u32;
-        self.rows.extend((0..height).map(|row| [index, row]));
+        self.rows += height;
         sequence.jobs.end = index + 1;
         sequence.walks.end = self.walks.len() as u32;
-        sequence.rows.end = self.rows.len() as u32;
+        sequence.rows.end = self.rows;
         self.jobs.push(job);
         index as usize
     }
@@ -1289,17 +1292,19 @@ pub struct Tables {
 }
 
 impl RasterBatch {
-    /// Appends the words the kernels read to `out`: the jobs, the rows,
-    /// then the walks; returns where each table starts in `out`. O(j + r +
-    /// w) for its jobs, rows, and walks.
+    /// Appends the words the kernels read to `out`: the jobs, each
+    /// coverage row's job and its row there, then the walks; returns where
+    /// each table starts in `out`. O(j + r + w) for its jobs, coverage
+    /// rows, and walks.
     pub fn words(&self, out: &mut Vec<u32>) -> Tables {
         let jobs = out.len() as u32;
         for job in &self.jobs {
             out.extend(job.words());
         }
+        // Each coverage row's job and its row there, in order.
         let rows = out.len() as u32;
-        for row in &self.rows {
-            out.extend(row);
+        for (index, job) in self.jobs.iter().enumerate() {
+            out.extend((0..job.height).flat_map(|row| [index as u32, row]));
         }
         let walks = out.len() as u32;
         for (index, job) in self.jobs.iter().enumerate() {
@@ -1925,7 +1930,7 @@ pub mod tests {
         assert_eq!(batch.jobs[3].cells, 0);
         assert_eq!(batch.jobs[2].cells, 2 * 1024 * 1024);
         assert_eq!(batch.jobs[1].coverage, 64 * 256);
-        assert_eq!(batch.rows.len(), 4 * 256);
+        assert_eq!(batch.sequences[0].rows, 0..768);
         assert_eq!(batch.sequences[1].rows, 768..1024);
     }
 

@@ -736,9 +736,9 @@ against its picture's 2³⁰, the smaller limit there, the heaviest keeps 4.0 at
 The GPU executor is the batch format and the accumulation and resolve compute
 kernels as SPIR-V 1.5 modules, with their buffer bindings, workgroup sizes,
 and dispatch counts per sequence. `RasterBatch` holds a frame's jobs, walks,
-coverage rows, and sequences, each sequence within the 16 MiB scratch
-(`raster::SCRATCH`), and `RasterBatch::words` lays them out as the kernels
-read them. `raster::gpu::Kernel::spirv` gives each kernel's module, which
+and sequences, each sequence within the 16 MiB scratch (`raster::SCRATCH`),
+and `RasterBatch::words` lays them out, with each coverage row's job and row,
+as the kernels read them. `raster::gpu::Kernel::spirv` gives each kernel's module, which
 FæType's own kernel builder (`shader`) writes from Rust:
 
 | Part | Layout |
@@ -1136,7 +1136,7 @@ lowered. What the rows count beyond their names:
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 4.2 × over | 3.6 × over |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 1.5 × over | 1.2 × over |
 | Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 1.6 × over | 1.2 × over |
-| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 2.7 × over | 2.8 × over |
+| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 2.6 × over | 2.8 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0.9 ×) | within (0.97 ×) |
 | `stretch` to a 10-repetition assembly | 3,000 | — | within (0.4 ×) | within (0.5 ×) |
