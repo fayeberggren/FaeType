@@ -1,13 +1,12 @@
 //! The AArch64 resolve kernel: NEON over 4 lanes, which every AArch64 CPU
 //! has, so the build enables it and the kernel needs no detection.
 //!
-//! As on x86-64, a row's cells are summed a vector at a time: each
-//! vector's inclusive prefix sum by shifted adds, plus the row's sum before
-//! it, held in every lane, which then moves on by the vector's total. A
-//! supersampled row adds its four subrows' coverage lane by lane, then
-//! each pixel's four lanes by pairwise adds. A row's last cells, fewer than
-//! a step's worth, run as one more step padded with zeros, whose extra
-//! lanes are dropped.
+//! A row's cells are summed a vector at a time: each vector's inclusive
+//! prefix sum by shifted adds, plus the row's sum before it, held in every
+//! lane, which then moves on by the vector's total. A supersampled row
+//! adds its four subrows' coverage lane by lane, then each pixel's four
+//! lanes by pairwise adds. A row's last cells, fewer than a step's worth,
+//! run as one more step padded with zeros, whose extra lanes are dropped.
 
 use std::arch::aarch64::*;
 

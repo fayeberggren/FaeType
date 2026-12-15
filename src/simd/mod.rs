@@ -6,13 +6,13 @@
 //!
 //! Each kernel runs the reference's 32-bit integer arithmetic, wrapping
 //! where it wraps and keeping the low byte where it narrows to 8 bits; the
-//! order of its additions differs, which integer addition does not see, and
-//! where the x86 kernels fold even-odd sums and scale single-sampled
-//! coverage by other operations, those give the reference's byte for every
-//! 32-bit sum, so its coverage is the reference's bit for bit. The kernel is chosen
-//! once per process from the CPU's features, unless [`Kernel::choose`]
-//! fixes another the CPU runs first. Accumulation scatters into the cells
-//! and stays scalar.
+//! order of its additions differs, which integer addition does not see,
+//! and where the x86 kernels fold even-odd sums and scale single-sampled
+//! coverage by other operations, those give the reference's byte for
+//! every 32-bit sum, so its coverage is the reference's bit for bit. The
+//! kernel is chosen once per process from the CPU's features, unless
+//! [`Kernel::choose`] fixes another the CPU runs first. Accumulation
+//! scatters into the cells and stays scalar.
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod aarch64;

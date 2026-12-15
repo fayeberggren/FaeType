@@ -102,8 +102,8 @@ pub const PATH_WORK: u64 = 4;
 
 /// What each cell a line's walk crosses counts beside each cell a job
 /// resolves: walking a cell retires about 60 to 80 instructions, fewer
-/// along longer walks, resolving one 14 (supersampled) to 33 in the scalar
-/// reference and 2 to 15 through the [SIMD kernels](crate::simd).
+/// along longer walks, resolving one 14 (supersampled) to 46 in the scalar
+/// reference and 1 to 10 through the [SIMD kernels](crate::simd).
 pub const CROSSING: u64 = 8;
 
 /// The work of walking `line`: [`CROSSING`] for each cell its walk may
@@ -917,9 +917,9 @@ fn vertical<const DOWN: bool>(walk: &Walk, row: Row, cells: &mut [i32]) {
 /// first boundary, one a cell wide between each two boundaries, and one
 /// from the last boundary to its exit; a walk at most as wide as it is
 /// high crosses at most one boundary a row. Each piece's covers are taken
-/// from the y × 256 of its ends relative to its row's top, which differ
-/// from the absolute ones by the same multiple of 256 at both ends. O(c)
-/// for c cells crossed.
+/// from the y × 256 of its ends relative to where the walk enters its row,
+/// which differ from the absolute ones by the same multiple of 256 at both
+/// ends. O(c) for c cells crossed.
 #[inline(always)]
 fn sloped<const RIGHT: bool, const DOWN: bool>(
     walk: &Walk,
@@ -1025,7 +1025,7 @@ fn remainder_terms(rise: i32, rem: i32, s8: i32, dy: Divisor) -> i32 {
 }
 
 /// The y × 256 of a column boundary's crossing `cy` + `cs` / |dx| below its
-/// row's top, ⌊256 cs / |dx|⌉ added, with ⌊256 cs / |dx|⌋ and its
+/// row's entry, ⌊256 cs / |dx|⌉ added, with ⌊256 cs / |dx|⌋ and its
 /// remainder, for |dx| `dx`. O(1).
 #[inline(always)]
 fn crossing(cy: i32, cs: i32, dx: Divisor) -> (i32, i32, i32) {
@@ -1034,7 +1034,7 @@ fn crossing(cy: i32, cs: i32, dx: Divisor) -> (i32, i32, i32) {
 }
 
 /// The area of the piece from a row's entry, `d` from the boundary ahead,
-/// to the boundary, crossed at `cy` + `cs` / |dx| below the row's top with
+/// to the boundary, crossed at `cy` + `cs` / |dx| below the row's entry with
 /// ⌊256 cs / |dx|⌋ `q`, `RIGHT` when dx ≥ 0. O(1).
 #[inline(always)]
 fn entering<const RIGHT: bool>(d: i32, (cy, cs, q): (i32, i32, i32), slope: &Slope) -> i32 {
@@ -1094,8 +1094,9 @@ fn crossed<const RIGHT: bool>(d: i32, m: i32, rise: i32, slope: &Slope) -> [i32;
 const PLAIN_RUN: i32 = 4;
 
 /// Adds `walk`, entered at `cursor`, whose rows' rises are `rises`, as one
-/// piece when it is its whole line within one cell: its area 4 dY W / 8,
-/// rounded, with no remainders; whether it was. O(1).
+/// piece when it lies within one cell from an x without a remainder to its
+/// line's end: its area 4 dY W / 8, rounded, with no remainders; whether
+/// it was. O(1).
 #[inline(always)]
 fn one_cell<const DOWN: bool>(
     walk: &Walk,
@@ -1227,7 +1228,7 @@ fn steep_row<const RIGHT: bool, const DOWN: bool>(
 }
 
 /// [`sloped`] of a walk of |dx| wider than its dy. The y of each boundary
-/// a row crosses after its first, `cy` + `cs` / |dx| from the row's top,
+/// a row crosses after its first, `cy` + `cs` / |dx| below the row's entry,
 /// comes by a step of ⌊256 dy / |dx|⌋ and the remainder. O(c) for c cells
 /// crossed.
 #[inline(never)]
