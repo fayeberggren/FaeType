@@ -6,10 +6,12 @@
 //! to four), and at random coordinates loads the outlines, advances,
 //! rasters, colour glyphs (COLR pictures and colour bitmaps), and `EBDT`
 //! bitmaps of its first glyphs and some random ones, every other glyph
-//! grid-fitted, and reads its metrics, names, character mapping, and
+//! grid-fitted, and reads its metrics, names, character mapping,
 //! `MATH` table (every constant, and the glyph information of random
 //! glyphs, stretched to targets from below their variants to past the
-//! repetition cap), checking that nothing panics, that every raster and
+//! repetition cap), and `BASE` table (every script's baselines and
+//! extents, and the baselines of four scripts), checking that nothing
+//! panics, that every raster and
 //! picture stays within the size it reports, that fitting moves no point
 //! horizontally and none by more than a pixel vertically, and that every
 //! glyph assembly holds the glyphs its repetitions give. A failure
@@ -30,7 +32,10 @@ use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::fit::Mode;
 use faetype::outline::{Command, IDENTITY};
 use faetype::raster::{SUPERSAMPLE, UNIT};
+use faetype::tables::Tag;
+use faetype::tables::base::{self, BaseTable, Baseline};
 use faetype::tables::math::{Axis, Constant, Corner, MathTable, Stretched};
+use faetype::unicode::props::Script;
 
 /// Mutated inputs in all.
 const ITERATIONS: u64 = 20_000;
@@ -126,6 +131,30 @@ fn moved_within_a_pixel(
         }
     }
     Ok(())
+}
+
+/// Reads every baseline and the extents of every script of both axes
+/// of `table`, for no language and a language and feature no table is
+/// likely to name. O(s × (t × log t + log l + log f)) for s scripts, t
+/// baseline tags, l language systems, and f features.
+fn exercise_base(table: &BaseTable) {
+    for axis in [base::Axis::Horizontal, base::Axis::Vertical] {
+        let Some(axis) = table.axis(axis) else {
+            continue;
+        };
+        let tags: Vec<Tag> = axis.baseline_tags().collect();
+        for script in axis.script_tags() {
+            let Some(script) = axis.script(script) else {
+                continue;
+            };
+            let _ = script.default_baseline();
+            for &tag in &tags {
+                let _ = script.baseline(tag);
+            }
+            let _ = script.min_max(None, None);
+            let _ = script.min_max(Some(Tag(*b"RUS ")), Some(Tag(*b"titl")));
+        }
+    }
 }
 
 /// Reads every constant of `math` of `instance`, with `glyphs` glyphs,
@@ -279,6 +308,19 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
         let _ = instance.metrics();
         if let Some(math) = instance.math([1.0, 16.0, 120.0][random.below(3)]) {
             exercise_math(&math, &instance, count, random)?;
+        }
+        let size = [1.0, 16.0, 120.0][random.below(3)];
+        if let Some(table) = instance.base(size) {
+            exercise_base(&table);
+        }
+        for script in [
+            Script::Latin,
+            Script::Han,
+            Script::Devanagari,
+            Script::Common,
+        ] {
+            let baselines = instance.baselines(script, size);
+            let _ = Baseline::ALL.map(|baseline| baselines.get(baseline));
         }
         for c in ['A', 'é', '\u{a0}', '€', '中', '😀', '\u{f041}'] {
             let _ = face.glyph(c);

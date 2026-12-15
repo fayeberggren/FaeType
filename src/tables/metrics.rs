@@ -2,7 +2,7 @@
 //! `vmtx`, `maxp`, `OS/2`, `post`, `VORG`, and `gasp`. Each parses its
 //! fixed fields once; the per-glyph tables are views. O(1) per field.
 
-use super::{Error, Reader, Result, TRUNCATED, i16_at, u16_at};
+use super::{Error, Reader, Result, TRUNCATED, i16_at, u16_at, u32_at};
 
 /// The fields of `head` FæType reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +134,8 @@ pub struct Os2 {
     pub typo_line_gap: Option<i16>,
     pub win_ascent: Option<u16>,
     pub win_descent: Option<u16>,
+    /// `ulCodePageRange1`, from version 1.
+    pub code_pages: Option<u32>,
     pub x_height: Option<i16>,
     pub cap_height: Option<i16>,
 }
@@ -165,6 +167,10 @@ impl Os2 {
             typo_line_gap: i16_at(data, 72).ok(),
             win_ascent: u16_at(data, 74).ok(),
             win_descent: u16_at(data, 76).ok(),
+            code_pages: match version {
+                0 => None,
+                _ => u32_at(data, 78).ok(),
+            },
             x_height: i16_if(86, 2),
             cap_height: i16_if(88, 2),
         })

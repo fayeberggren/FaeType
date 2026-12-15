@@ -39,8 +39,8 @@ configuration.
 | Part | Module | Built | Not built yet |
 |---|---|---|---|
 | Containers | `container` | sfnt, TTC/OTC, WOFF, WOFF2 | — |
-| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix`, `COLR`, `CPAL`, `MATH`, `SVG ` | `BASE` |
-| Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision and grid fitting | — |
+| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix`, `COLR`, `CPAL`, `MATH`, `SVG `, `BASE` | — |
+| Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision and grid fitting, `BASE` and baselines | — |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation | — |
 | Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, Hebrew, Indic, Khmer, Myanmar, and Thai/Lao shapers and the Universal Shaping Engine, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | — |
@@ -94,9 +94,45 @@ an error at its first bad read, never undefined behaviour; parsing contains no
 | Character mapping | `cmap` formats 0, 4, 6, 10, 12, 13, 14 (variation selectors); the best subtable chosen once per face in HarfBuzz's order (3/0 Symbol, which Wingdings-style faces use, then 3/10, 0/6, 0/4, 3/1, 0/3–0/0, and last 1/0 MacRoman, then any other 1/*); a 3/0 subtable maps a code point directly and otherwise, for U+0000–U+00FF only, through U+F000 plus the code point, HarfBuzz's symbol remap, so ASCII text reaches symbol faces; 1/0 is looked up through a Unicode-to-MacRoman translation and other 1/* subtables for ASCII only, as HarfBuzz's `hb-ot-cmap-table.hh` does; 0/5 holds only the format 14 variation sequences |
 | Outlines | `loca`, `glyf`, `CFF ` (Type 2 charstrings, local and global subrs, FDArray/FDSelect, CID-keyed), `CFF2` (`blend`, `vsindex`, item variation store) |
 | Variations | `fvar`, `avar` (versions 1 and 2), `gvar` (shared tuples, private point numbers, IUP inference), `HVAR`, `VVAR`, `MVAR`, `STAT`, item variation stores with delta-set index maps |
-| Layout | `GDEF` (classes, mark sets, ligature carets, variation store), `GSUB`, `GPOS`, `BASE`, `kern` (formats 0 and 2, Apple and Microsoft headers); `JSTF` ignored |
+| Layout | `GDEF` (classes, mark sets, ligature carets, variation store), `GSUB`, `GPOS`, `BASE` (see below), `kern` (formats 0 and 2, Apple and Microsoft headers); `JSTF` ignored |
 | Math | `MATH` (constants, glyph info, variants) |
 | Colour and bitmaps | `COLR` v0 and v1 (paint graph, clip boxes, variable paints), `CPAL`, `SVG `, `CBDT`/`CBLC`, `sbix`, `EBDT`/`EBLC` |
+
+`BASE` (`tables::base`, `FaceInstance::base(size)`) gives, for the
+horizontal and the vertical axis, the baseline tags and, per script, its
+default baseline, its baselines' coordinates, and its min/max extents,
+which a language system's `MinMax` and a feature's `FeatMinMax` record
+override. A coordinate is its `BaseCoord` value scaled by size / units per
+em, unrounded: format 2's contour point is not read, as no outline is
+hinted, and format 3 adds its hinting device delta at the size rounded to
+whole pixels per em, or its VariationIndex delta from the item variation
+store of `BASE` 1.1 itself. Min and max each come from the first that
+gives one of the language system's feature record, its `MinMax`, the
+default `MinMax`'s feature record, and the default `MinMax`, the order of
+the `BASE` chapter's procedure. A table is checked on the face's first
+read of it, in O(n) for its n bytes: every subtable within it, `BaseCoord`
+formats 1–3, and at most 64 units of work per byte (at least 2¹⁶), a unit
+per table or record read, which bounds subtables that many records share;
+a malformed one is ignored for the face.
+
+`FaceInstance::baselines(script, size)` gives a script's baselines for
+horizontal text, each a height in pixels above the glyph origin, or none:
+
+| Baseline (tag) | From |
+|---|---|
+| Any | The `HorizAxis` record of the first of the script's OpenType tags that `BASE` lists, else its `DFLT` record, as HarfBuzz reads a script the table does not list |
+| Alphabetic (`romn`) | Else 0: OpenType lays out a script `BASE` does not list by the font's own coordinates, where CSS Inline 3 puts the alphabetic baseline |
+| Ideographic under and over (`ideo`, `idtp`) | Else 1 em from the other (CSS Inline 3, A.2); else, in a CJK face, one whose `OS/2` code page ranges name a Japanese, Chinese, or Korean code page, its typographic descender and ascender, moved by `MVAR` (OpenType's baseline tag registry) |
+| Ideographic ink over (`icft`) | Else as far below the em box's top as `icfb` lies above its bottom (the registry) |
+| Hanging, ideographic ink under, math (`hang`, `icfb`, `math`) | `BASE` only |
+
+Its dominant baseline, the one the script's glyphs align by, is its own
+record's default baseline, else hanging for Devanagari, Bengali,
+Gurmukhi, and Tibetan, the scripts whose hanging baseline CSS Inline 3
+(A.2) measures; the ideographic em box's bottom for CSS Text 3's block
+scripts (Bopomofo, Han, Hangul, Hiragana, Katakana, Yi), among them those
+whose initial letters CSS Inline 3 aligns by ideographic baselines (Han,
+Hangul, Kana, Yi); and alphabetic otherwise.
 
 `morx`, Apple's glyph metamorphosis table, is read for faces without `GSUB`:
 its rearrangement, contextual, ligature, noncontextual, and insertion
@@ -957,6 +993,7 @@ change that regenerates the tables and runs every conformance file.
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
 | `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, each line's glyph runs (`runs(line)`), whose `glyphs()` places each glyph as it is read, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
 | `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
+| `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#tables) view; a script's baselines for horizontal text and the one it aligns by |
 | `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; `glyph(instance, glyph, style, scratch, create)` draws a glyph in its face's order of preference and `outline` the outline it reports, each giving what the caller fills from lines, uploads, or draws without an entry (`Drawn`); `find_image` and `insert_image` keep images beside the pages by key, within a budget; the caller batches the misses it reports |
 | `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor, by a batch's job (`job`) or straight from lines (`fill`) |
 | `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which assembles them into a caller's R8 buffer on the CPU |
@@ -970,7 +1007,7 @@ change that regenerates the tables and runs every conformance file.
 | Failure | Behaviour |
 |---|---|
 | Malformed font or required table | Face rejected, logged once per file |
-| Malformed optional table (layout, colour, `MATH`), or a `GSUB` or `GPOS` that fails the checks of [shaping](#shaping) | That table ignored for the face, a `GSUB` or `GPOS` whole, as HarfBuzz's sanitizer rejects it; a cursive or anchor-matrix anchor that reads past its data attaches nothing, and a value record's device table that does adds nothing, as HarfBuzz checks those only as it reads them |
+| Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails the checks of [shaping](#shaping) | That table ignored for the face, a `GSUB` or `GPOS` whole, as HarfBuzz's sanitizer rejects it; a cursive or anchor-matrix anchor that reads past its data attaches nothing, and a value record's device table that does adds nothing, as HarfBuzz checks those only as it reads them |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or unfitted |
 | Shaping limit reached | Remaining glyphs keep their nominal mapping |
 | Glyph missing everywhere | `.notdef` of the primary face |
@@ -1236,14 +1273,18 @@ lowered. What the rows count beyond their names:
   seeded with composite trees and subroutine chains that hit each outline
   limit; WOFF/WOFF2; shaping random text with random features; layout
   invariants (every cluster appears once, hit-testing round-trips); COLRv1
-  paint; SVG; strokes with random styles; `MATH` tables; the index cache;
-  strike files; Fontconfig parsing; CPU rasterisation against the `f64`
-  reference. Crash reproducers stay as regression tests.
+  paint; SVG; strokes with random styles; `MATH` and `BASE` tables; the
+  index cache; strike files; Fontconfig parsing; CPU rasterisation against
+  the `f64` reference. Crash reproducers stay as regression tests.
 
 ## Sources
 
 OpenType 1.9 (<https://learn.microsoft.com/en-us/typography/opentype/spec/>),
-including `MATH` (<https://learn.microsoft.com/en-us/typography/opentype/spec/math>);
+including `MATH` (<https://learn.microsoft.com/en-us/typography/opentype/spec/math>),
+`BASE` (<https://learn.microsoft.com/en-us/typography/opentype/spec/base>),
+and the baseline tag registry
+(<https://learn.microsoft.com/en-us/typography/opentype/spec/baselinetags>);
+CSS Inline Layout 3 (<https://www.w3.org/TR/css-inline-3/>);
 the TrueType Reference Manual
 (<https://developer.apple.com/fonts/TrueType-Reference-Manual/>); Adobe
 Technical Notes 5176 and 5177 (CFF, Type 2 charstrings); WOFF2

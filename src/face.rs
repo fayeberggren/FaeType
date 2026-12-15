@@ -8,13 +8,13 @@
 //! malformed `head`, `hhea`, `hmtx`, `maxp`, or outline table rejects the
 //! face, while a malformed optional table (`OS/2`, `post`, `vhea`, `vmtx`,
 //! `VORG`, `cmap`, and the variation tables) is ignored for it, as is a
-//! malformed `MATH` table, checked on the face's first math read. A
-//! [`FaceInstance`] is the face at normalized variation coordinates, with
-//! the region scalars of its item variation stores computed once: its
+//! malformed `MATH` or `BASE` table, checked on the face's first read of
+//! it. A [`FaceInstance`] is the face at normalized variation coordinates,
+//! with the region scalars of its item variation stores computed once: its
 //! metrics, its character coverage through `cmap`, its outlines, its
-//! `MATH` table at a size, and the flattened 24.8 lines the atlas fills
-//! from, which decide whether the entry is supersampled ([overlap
-//! test](super::overlap)).
+//! `MATH` and `BASE` tables and its baselines at a size, and the flattened
+//! 24.8 lines the atlas fills from, which decide whether the entry is
+//! supersampled ([overlap test](super::overlap)).
 
 use std::borrow::Cow;
 use std::fmt;
@@ -33,7 +33,9 @@ use super::outline::{
 use super::overlap;
 use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
 use super::shape::accel::Layout;
+use super::shape::tag::script_tags;
 use super::strips::{self, Tiling};
+use super::tables::base::{self, BaseTable, Baseline, Baselines};
 use super::tables::cff::Cff;
 use super::tables::cmap::{self, Choice, Variant};
 use super::tables::glyf::Loca;
@@ -44,6 +46,7 @@ use super::tables::metrics::{self, Head, Header, Metrics, Os2, Post, Vorg};
 use super::tables::name;
 use super::tables::var::{self, Avar, Axis, Fvar, Mvar, NamedInstance, Stat, Store};
 use super::tables::{Directory, Error, Font, Result, Tag, round};
+use super::unicode::props::Script;
 
 /// How a face's glyphs are stored.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +101,8 @@ pub struct Face {
     layout: OnceLock<Layout>,
     /// Where a valid `MATH` table lies, found on the first math read.
     math: OnceLock<Option<Range<usize>>>,
+    /// Where a valid `BASE` table lies, found on its first read.
+    base: OnceLock<Option<Range<usize>>>,
     /// The `SVG ` table's documents, each parsed on first use.
     svg: OnceLock<crate::color::svg::Documents>,
     /// The forms its glyphs take besides outlines, found on the first
@@ -163,6 +168,7 @@ mod tag {
     pub const GASP: Tag = Tag::new(b"gasp");
     pub const MATH: Tag = Tag::new(b"MATH");
     pub const GDEF: Tag = Tag::new(b"GDEF");
+    pub const BASE: Tag = Tag::new(b"BASE");
 }
 
 impl Face {
@@ -296,6 +302,7 @@ impl Face {
             logged: AtomicBool::new(false),
             layout: OnceLock::new(),
             math: OnceLock::new(),
+            base: OnceLock::new(),
             svg: OnceLock::new(),
             formats: OnceLock::new(),
         })
@@ -407,6 +414,30 @@ impl Face {
         self.bytes(range)
     }
 
+    /// The `BASE` table, `None` when the face has none or a malformed one,
+    /// which is ignored for the face. O(n) on the first call to check its n
+    /// bytes ([`base::check`]), O(1) after.
+    fn base(&self) -> Option<&[u8]> {
+        let range = self.base.get_or_init(|| {
+            let record = self.directory.find(tag::BASE)?;
+            let start = record.offset as usize;
+            let range = start..start + record.length as usize;
+            base::check(&self.data[range.clone()]).ok()?;
+            Some(range)
+        });
+        self.bytes(range)
+    }
+
+    /// Whether the face is a CJK face, as OpenType's baseline tag registry
+    /// asks for its ideographic em box: one whose `OS/2` code page ranges
+    /// name a Japanese, Chinese, or Korean code page (bits 17 to 21:
+    /// 932, 936, 949, 950, and 1361). O(1).
+    fn cjk(&self) -> bool {
+        self.os2
+            .and_then(|os2| os2.code_pages)
+            .is_some_and(|pages| pages & (0x1f << 17) != 0)
+    }
+
     /// The item variation store of `GDEF`, which the VariationIndex tables
     /// of the layout tables and `MATH` index, `None` without a `GDEF` that
     /// parses, as shaping finds it ([`Layout::new`]), or without a valid
@@ -488,6 +519,8 @@ struct Instance {
     /// Region scalars of `GDEF`'s store, for the layout tables' and
     /// `MATH`'s deltas, on first use.
     layout: OnceLock<Vec<f32>>,
+    /// Region scalars of `BASE`'s own store, on first use.
+    base: OnceLock<Vec<f32>>,
     /// Grid fitting's per-face metrics, on the first fitted glyph.
     fit: OnceLock<Globals>,
 }
@@ -595,6 +628,28 @@ pub struct GlyphRaster {
     pub overlap: bool,
 }
 
+/// The baseline `script`'s glyphs align by where `BASE` names none:
+/// hanging for Devanagari, Bengali, Gurmukhi, and Tibetan, whose hanging
+/// baseline CSS Inline 3 (A.2) measures; the ideographic em box's bottom
+/// for CSS Text 3's block scripts (Bopomofo, Han, Hangul, Hiragana,
+/// Katakana, Yi), as CSS Inline 3 aligns initial letters of Han, Hangul,
+/// Kana, and Yi by their ideographic baselines; alphabetic for the rest.
+/// O(1).
+pub fn dominant_baseline(script: Script) -> Baseline {
+    match script {
+        Script::Devanagari | Script::Bengali | Script::Gurmukhi | Script::Tibetan => {
+            Baseline::Hanging
+        }
+        Script::Bopomofo
+        | Script::Han
+        | Script::Hangul
+        | Script::Hiragana
+        | Script::Katakana
+        | Script::Yi => Baseline::IdeographicUnder,
+        _ => Baseline::Alphabetic,
+    }
+}
+
 impl FaceInstance {
     /// `face` at the user coordinates `settings`, unset axes at their
     /// defaults. O(a × s + r × a) for a axes, s settings, and r regions of
@@ -649,6 +704,7 @@ impl FaceInstance {
             mvar,
             cff2,
             layout: OnceLock::new(),
+            base: OnceLock::new(),
             fit: OnceLock::new(),
         }))
     }
@@ -702,6 +758,65 @@ impl FaceInstance {
             store,
             scalars,
         ))
+    }
+
+    /// The face's `BASE` table at the instance and `size` device pixels
+    /// per em ([`BaseTable`]), `None` when the face has none or a
+    /// malformed one. O(n) on the face's first call, which checks the
+    /// table's n bytes, and at a varied instance O(r × a) on its first
+    /// call for the region scalars of the table's own item variation
+    /// store; O(1) after.
+    pub fn base(&self, size: f32) -> Option<BaseTable<'_>> {
+        let face = &self.0.face;
+        let data = face.base()?;
+        let scalars = self
+            .0
+            .base
+            .get_or_init(|| match base::variation_store(data) {
+                Some(store) if self.varied() => store.scalars(&self.0.coords),
+                _ => Vec::new(),
+            });
+        let store = match scalars.as_slice() {
+            [] => None,
+            _ => base::variation_store(data),
+        };
+        Some(BaseTable::new(
+            data,
+            face.head.units_per_em,
+            size,
+            store,
+            scalars,
+        ))
+    }
+
+    /// The face's baselines for horizontal text in `script` at the
+    /// instance and `size` device pixels per em ([`Baselines`]): from the
+    /// `HorizAxis` record of the first of the script's OpenType tags that
+    /// `BASE` lists, else from its `DFLT` record, which gives coordinates
+    /// but not the dominant baseline. Without a record's default
+    /// baseline, the dominant one is the script's ([`dominant_baseline`]).
+    /// A CJK face's ideographic em box defaults to its `OS/2` typographic
+    /// descender and ascender, moved by `MVAR`. O(as for
+    /// [`FaceInstance::base`]) plus O(log s + log t + r) per baseline for
+    /// s scripts, t baseline tags, and a delta set's r regions.
+    pub fn baselines(&self, script: Script, size: f32) -> Baselines {
+        let face = &self.0.face;
+        let axis = self
+            .base(size)
+            .and_then(|table| table.axis(base::Axis::Horizontal));
+        let own = axis.and_then(|axis| {
+            script_tags(script)
+                .into_iter()
+                .find_map(|tag| axis.script(tag))
+        });
+        let default_script = axis.and_then(|axis| axis.script(base::DFLT));
+        let scale = size / f32::from(face.head.units_per_em);
+        let em_box = face.os2.filter(|_| face.cjk()).and_then(|os2| {
+            let bottom = self.vary(os2.typo_descender?, b"hdsc");
+            let top = self.vary(os2.typo_ascender?, b"hasc");
+            Some((bottom * scale, top * scale))
+        });
+        Baselines::new(own, default_script, dominant_baseline(script), size, em_box)
     }
 
     /// The normalized 2.14 coordinates.
@@ -778,15 +893,7 @@ impl FaceInstance {
     /// O(log n + r) per metric.
     pub fn metrics(&self) -> FaceMetrics {
         let face = &self.0.face;
-        let mvar = face
-            .bytes(&face.tables.mvar)
-            .and_then(|t| Mvar::new(t).ok());
-        let delta = |tag: &[u8; 4]| match (&mvar, self.varied()) {
-            (Some(mvar), true) => mvar.delta(Tag::new(tag), &self.0.mvar),
-            _ => 0.0,
-        };
-        let limit = self.limit();
-        let vary = |value: i16, tag: &[u8; 4]| (f32::from(value) + delta(tag)).clamp(-limit, limit);
+        let vary = |value: i16, tag: &[u8; 4]| self.vary(value, tag);
         let typo = face
             .os2
             .filter(|os2| os2.selection & Os2::USE_TYPO_METRICS != 0);
@@ -808,6 +915,22 @@ impl FaceInstance {
                 .and_then(|os2| os2.cap_height)
                 .map(|h| vary(h, b"cpht")),
         }
+    }
+
+    /// The font-wide metric `value`, in font units, moved by `MVAR`'s
+    /// delta for `tag` at the instance and clamped to ±16 em. O(log n +
+    /// r) for n `MVAR` records and r regions.
+    fn vary(&self, value: i16, tag: &[u8; 4]) -> f32 {
+        let face = &self.0.face;
+        let mvar = match self.varied() {
+            true => face
+                .bytes(&face.tables.mvar)
+                .and_then(|t| Mvar::new(t).ok()),
+            false => None,
+        };
+        let delta = mvar.map_or(0.0, |mvar| mvar.delta(Tag::new(tag), &self.0.mvar));
+        let limit = self.limit();
+        (f32::from(value) + delta).clamp(-limit, limit)
     }
 
     fn glyf_source(&self) -> Option<glyf::Source<'_>> {

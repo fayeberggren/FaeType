@@ -10,6 +10,7 @@
 //! the color and bitmap tables are found through [`Font::table`] by the
 //! parts that read them.
 
+pub mod base;
 pub mod cff;
 pub mod cmap;
 pub mod colr;
