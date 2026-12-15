@@ -362,8 +362,8 @@ pub(crate) fn closed_lines<P: Copy>(
 ) -> Option<u64> {
     // Most outlines' lines need no split and stay within the limit: each
     // contour's lines whole, a block at a time and then its closing line,
-    // each followed by their cells and longest extent, so lines past the
-    // limit stop within a block of it.
+    // with their cells and longest extent, so lines past the limit stop
+    // within a block of it.
     const BLOCK: usize = 256;
     let first = out.len();
     // `line_work`'s cells, ⌈d / UNIT⌉ for each extent d, and the longer
@@ -388,28 +388,33 @@ pub(crate) fn closed_lines<P: Copy>(
         start = end;
         let head = at(head);
         let mut from = head;
-        let mut line = |to: [i32; 2]| {
+        // Each point to the next, a block of lines at a time, each line
+        // measured as it is made.
+        let line = |from: &mut [i32; 2], to: [i32; 2], measured: &mut (u64, u32)| {
             let line = Line {
                 x0: from[0],
                 y0: from[1],
                 x1: to[0],
                 y1: to[1],
             };
-            from = to;
+            *from = to;
+            *measured = measure(*measured, &line);
             line
         };
+        let mut measured = (cells, extent);
         for chunk in rest.chunks(BLOCK) {
-            let block = out.len();
-            out.extend(chunk.iter().map(|&point| line(at(point))));
-            (cells, extent) = out[block..].iter().fold((cells, extent), measure);
-            if past(cells, extent, out.len() - first) {
+            out.extend(
+                chunk
+                    .iter()
+                    .map(|&point| line(&mut from, at(point), &mut measured)),
+            );
+            if past(measured.0, measured.1, out.len() - first) {
                 out.truncate(first);
                 return split_lines(points, ends, at, out, limit);
             }
         }
-        let closing = line(head);
-        (cells, extent) = measure((cells, extent), &closing);
-        out.push(closing);
+        out.push(line(&mut from, head, &mut measured));
+        (cells, extent) = measured;
         if past(cells, extent, out.len() - first) {
             out.truncate(first);
             return split_lines(points, ends, at, out, limit);
