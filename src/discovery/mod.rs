@@ -301,17 +301,17 @@ impl FontCollection {
                 report.rejected_faces += 1;
             }
         }
-        let mut families: HashMap<String, Vec<FaceId>> = HashMap::new();
+        let names = records.iter().map(|face| face.family_names.len()).sum();
+        let mut families: HashMap<String, Vec<FaceId>> = HashMap::with_capacity(names);
         for (id, face) in records.iter().enumerate() {
-            let mut keys: Vec<String> = face
-                .family_names
-                .iter()
-                .map(|name| matching::family_key(name))
-                .collect();
-            keys.sort_unstable();
-            keys.dedup();
-            for key in keys {
-                families.entry(key).or_default().push(FaceId(id as u32));
+            let id = FaceId(id as u32);
+            for name in &face.family_names {
+                let faces = families.entry(matching::family_key(name)).or_default();
+                // Names of one face that share a key file it once: its
+                // keys come one after another, and faces in order.
+                if faces.last() != Some(&id) {
+                    faces.push(id);
+                }
             }
         }
         // Faces already loaded carry over to the records reused from the

@@ -1030,7 +1030,7 @@ lowered. What the rows count beyond their names:
 | `MATH` constant or kern lookup | 200 | — | within (0.9 ×) | within (0.97 ×) |
 | `stretch` to a 10-repetition assembly | 3,000 | — | within (0.4 ×) | within (0.5 ×) |
 | Cold discovery scan | 120,000 per face | — | 1.7 × over | 1.7 × over |
-| Warm start (index valid) | 2 × 10⁶ | — | 6.1 × over | 6.2 × over |
+| Warm start (index valid) | 2 × 10⁶ | — | 5.3 × over | 5.3 × over |
 
 ## Tests
 

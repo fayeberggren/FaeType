@@ -360,6 +360,14 @@ fn variations(face: &FaceRecord, weight: f32, width: f32, slope: Chosen) -> Vec<
 /// The key the family index files `name` under: case-folded without
 /// spaces, as Fontconfig compares family names. O(length).
 pub(crate) fn family_key(name: &str) -> String {
+    if name.is_ascii() {
+        // Case folding changes only A to Z among ASCII characters.
+        let mut key = String::with_capacity(name.len());
+        for byte in name.bytes().filter(|&byte| byte != b' ') {
+            key.push(char::from(byte.to_ascii_lowercase()));
+        }
+        return key;
+    }
     case::fold(name, "").chars().filter(|&c| c != ' ').collect()
 }
 
@@ -877,6 +885,18 @@ impl FontCollection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn family_keys_of_ascii_names_fold_as_unicode_does() {
+        let ascii: String = (0..0x80u8).map(char::from).collect();
+        let folded: String = case::fold(&ascii, "")
+            .chars()
+            .filter(|&c| c != ' ')
+            .collect();
+        assert_eq!(family_key(&ascii), folded);
+        assert_eq!(family_key("Noto Sans CJK JP"), "notosanscjkjp");
+        assert_eq!(family_key("Ärger Sans"), "ärgersans");
+    }
 
     #[test]
     fn ranks_by_layout_tables_for_complex_shapers_only() {
