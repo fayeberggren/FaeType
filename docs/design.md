@@ -168,6 +168,9 @@ glyph instructions are never read or run.
 
 ## Containers
 
+A caller may decode only the tables it names (`container::tables`); discovery's
+face records decode WOFF and WOFF2 faces this way.
+
 | Format | Design |
 |---|---|
 | sfnt, TTC/OTC | Table directories, checksums ignored; a collection index selects the face |
