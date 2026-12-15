@@ -1412,22 +1412,36 @@ impl RasterBatch {
     /// each table starts in `out`. O(j + r + w) for its jobs, coverage
     /// rows, and walks.
     pub fn words(&self, out: &mut Vec<u32>) -> Tables {
-        let jobs = out.len() as u32;
-        for job in &self.jobs {
-            out.extend(job.words());
-        }
-        // Each coverage row's job and its row there, in order.
-        let rows = out.len() as u32;
-        for (index, job) in self.jobs.iter().enumerate() {
-            out.extend((0..job.height).flat_map(|row| [index as u32, row]));
-        }
-        let walks = out.len() as u32;
-        for (index, job) in self.jobs.iter().enumerate() {
-            for walk in &self.walks[job.walks.start as usize..job.walks.end as usize] {
-                out.extend(walk.words(index as u32));
+        let walks_of = |job: &Job| &self.walks[job.walks.start as usize..job.walks.end as usize];
+        let rows: usize = self.jobs.iter().map(|job| job.height as usize).sum();
+        let walks: usize = self.jobs.iter().map(|job| walks_of(job).len()).sum();
+        let jobs = out.len();
+        let (rows_at, walks_at) = (
+            jobs + self.jobs.len() * JOB_WORDS,
+            jobs + self.jobs.len() * JOB_WORDS + rows * ROW_WORDS,
+        );
+        // The tables in place, each word written over a zero.
+        out.resize(walks_at + walks * WALK_WORDS, 0);
+        let (job_words, rest) = out[jobs..].split_at_mut(rows_at - jobs);
+        let (row_words, walk_words) = rest.split_at_mut(walks_at - rows_at);
+        let mut row_slots = row_words.chunks_exact_mut(ROW_WORDS);
+        let mut walk_slots = walk_words.chunks_exact_mut(WALK_WORDS);
+        let job_slots = job_words.chunks_exact_mut(JOB_WORDS);
+        for ((index, job), slot) in self.jobs.iter().enumerate().zip(job_slots) {
+            slot.copy_from_slice(&job.words());
+            // Each coverage row's job and its row there, in order.
+            for (row, slot) in (0..job.height).zip(&mut row_slots) {
+                slot.copy_from_slice(&[index as u32, row]);
+            }
+            for (walk, slot) in walks_of(job).iter().zip(&mut walk_slots) {
+                slot.copy_from_slice(&walk.words(index as u32));
             }
         }
-        Tables { jobs, rows, walks }
+        Tables {
+            jobs: jobs as u32,
+            rows: rows_at as u32,
+            walks: walks_at as u32,
+        }
     }
 }
 
