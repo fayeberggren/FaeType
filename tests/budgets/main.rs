@@ -59,14 +59,20 @@ use counter::{Counter, Measured};
 const TOLERANCE: f64 = 0.02;
 
 /// The least a P99 may pass its budget-file value by, in instructions of
-/// its row's unit, for the rows under a thousand instructions, whose 2 %
-/// is a few instructions: over the most such a row moved, in runs of
-/// fourteen builds of master from d831a34 to a43d75b and of four changes
-/// elsewhere in a43d75b's one codegen unit, at both levels. Atlas-hit,
-/// from 100 to 102 between runs over 128 caches, gave 103 and 104 when
-/// `raster::Path` computed its hash lazily; rebreak gave 141 to 144
-/// between builds, 144 after an edit to this file's comments alone.
-const FLOOR: f64 = 10.0;
+/// its row's unit, which binds the rows under 250 instructions, whose 2 %
+/// is less: over the most a row under a thousand instructions moved
+/// between runs and across builds that left its code alone. In 18 to 20
+/// runs at each level of each of fourteen distinct builds, of the commits
+/// from 8c96822 on that change the compiled code, all with 8.192 atlas
+/// caches, and of five edits elsewhere (a longer message in this suite,
+/// comment lines in `src/layout/`, a function nothing calls, and
+/// `raster::Path` hashing lazily, inline or out of line), each row gave
+/// one value per build. Across them, rebreak moved from 143 to 144 at
+/// `x86-64-v2` and from 142 to 144 at `x86-64-v3`, by up to 2 with the
+/// checkout's path alone; math-lookup from 194 to 196 and from 185 to
+/// 186; and atlas-hit from 101 to 103 with the lazy hash. In builds of
+/// master from d831a34 to a43d75b, rebreak moved from 141 to 144.
+const FLOOR: f64 = 5.0;
 
 /// How far below its budget-file value a P99 is reported.
 const IMPROVEMENT: f64 = 0.05;
@@ -533,8 +539,8 @@ fn judge(
 /// of a row of 10⁶ instructions, and [`FLOOR`] of one of 100. O(1).
 fn check_tolerance() -> Result<(), String> {
     let cases = [
-        (110.0, 100.0, true),
-        (111.0, 100.0, false),
+        (105.0, 100.0, true),
+        (106.0, 100.0, false),
         (1_019_999.0, 1e6, true),
         (1_020_001.0, 1e6, false),
     ];

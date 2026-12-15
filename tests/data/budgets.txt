@@ -12,7 +12,7 @@
 #   <row> <level> <p99> [over]  `over`: above the design's ceiling for the
 #                               level, a known excess awaiting work
 #
-# A run more than 2 %, or 10 instructions of its row's unit where that
+# A run more than 2 %, or 5 instructions of its row's unit where that
 # is more, above its row fails. Measured with rustc 1.100.1
 # (LLVM 23.1.5) for x86_64-unknown-linux-gnu, against glibc 2.44 as
 # CachyOS builds it for x86-64-v4.
@@ -27,7 +27,7 @@ shape-cache-hit x86-64-v3 286
 outline-glyf x86-64-v3 4225 over
 outline-cff2 x86-64-v3 46278 over
 fit-light x86-64-v3 17737
-rebreak x86-64-v3 143
+rebreak x86-64-v3 144
 atlas-hit x86-64-v3 101
 shared-cache-hit x86-64-v3 414
 raster-latin x86-64-v3 63683 over
@@ -37,7 +37,7 @@ stroke-icon x86-64-v3 228768 over
 strips x86-64-v3 644076 over
 gpu-cpu-side x86-64-v3 10302 over
 paint-emoji x86-64-v3 6871336
-math-lookup x86-64-v3 185
+math-lookup x86-64-v3 186
 math-stretch x86-64-v3 1253
 discovery-cold x86-64-v3 109864
 discovery-warm x86-64-v3 1853132
@@ -59,7 +59,7 @@ stroke-icon x86-64-v2 241442 over
 strips x86-64-v2 705422 over
 gpu-cpu-side x86-64-v2 10959 over
 paint-emoji x86-64-v2 7177305
-math-lookup x86-64-v2 194
+math-lookup x86-64-v2 196
 math-stretch x86-64-v2 1390
 discovery-cold x86-64-v2 112813
 discovery-warm x86-64-v2 1942317

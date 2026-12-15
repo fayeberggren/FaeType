@@ -1098,15 +1098,15 @@ measured them. `tests/data/budgets.txt` holds each row's result per CPU
 level, with the CPU features outside the level by which a generic glibc
 picks its string and memory code (AVX-512, ERMS), and binds only runs with
 the same features. A run fails when a row passes its file value by more than
-2 % or 10 instructions of its unit, whichever is more, or passes its ceiling
+2 % or 5 instructions of its unit, whichever is more, or passes its ceiling
 for the level, unless the file marks the row `over` at that level: a known
 excess, which each run reports and still gates on its file value. 2 % is over
 four times the most a row of a thousand instructions or more has moved
 between runs and across builds of commits that changed little or none of its
-code (0,44 %); 10 instructions are over the most a row under a thousand has
-moved so, 4 for the atlas hit. A result more than 5 % below its file value
-is reported, for the file to be lowered. What the rows count beyond their
-names:
+code (0,44 %); 5 instructions are over the most a row under a thousand
+instructions has moved so, 3 for the re-break. A result more than 5 %
+below its file value is reported, for the file to be lowered. What the
+rows count beyond their names:
 
 - **Shaping:** a whole sentence as one run, per glyph shaped; the cache hit
   less one instruction per 8 bytes of the run and its context.
@@ -1145,7 +1145,7 @@ names:
 | Sparse-strip fill, 512 px glyph | 400.000 | 600.000 | 1,6 × over | 1,2 × over |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | 2,6 × over | 2,7 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
-| `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,97 ×) |
+| `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) |
 | `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,5 ×) |
 | Cold discovery scan | 120.000 per face | — | within (0,9 ×) | within (0,9 ×) |
 | Warm start (index valid) | 2 × 10⁶ | — | within (0,9 ×) | within (0,97 ×) |
