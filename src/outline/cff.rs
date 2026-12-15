@@ -35,6 +35,11 @@ pub const MAX_SUBR_DEPTH: u32 = 10;
 /// The most operators and operands one glyph may execute.
 pub const MAX_OPS: u32 = 200_000;
 
+/// The most regions whose scalars a load keeps for `blend`: a blend of n
+/// values over k regions reads n × (k + 1) operands, which the stack of
+/// [`CFF2_STACK`] holds only for k < 513.
+const MAX_BLEND_REGIONS: usize = CFF2_STACK - 1;
+
 /// The table a charstring runs against: its bytes and structure, and for
 /// CFF2 its item variation store with the instance's region scalars.
 #[derive(Clone, Copy, Debug)]
@@ -59,8 +64,9 @@ pub fn outline(
 ) -> Result<Info> {
     hints.clear();
     let mut machine = Machine::new(source, glyph, pen, Some(hints), *work)?;
-    let drawn = machine.glyph(glyph);
-    *work = machine.work;
+    let mut stack = Stack::new(source.cff.cff2);
+    let drawn = machine.glyph(&mut stack, glyph);
+    *work = machine.work();
     drawn?;
     let bounds = machine.bounds;
     let valid = machine.hints_valid;
@@ -99,30 +105,91 @@ fn bias(count: u32) -> i32 {
     }
 }
 
-/// How a charstring ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Flow {
-    /// It ran out, or a subroutine returned.
-    Return,
-    /// `endchar`.
-    End,
+/// The operand stack: its values, how many it holds, and the most it may.
+struct Stack {
+    values: [f32; CFF2_STACK],
+    len: usize,
+    limit: usize,
 }
+
+impl Stack {
+    fn new(cff2: bool) -> Stack {
+        Stack {
+            values: [0.0; CFF2_STACK],
+            len: 0,
+            limit: if cff2 { CFF2_STACK } else { CFF_STACK },
+        }
+    }
+
+    /// The operands, bottom first.
+    #[inline(always)]
+    fn args(&self) -> &[f32] {
+        &self.values[..self.len]
+    }
+
+    #[inline(always)]
+    fn push(&mut self, value: f32) -> Result<()> {
+        if self.len >= self.limit {
+            return Err(Error::Limit("charstring operand stack"));
+        }
+        self.values[self.len] = value;
+        self.len += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<f32> {
+        self.len = self.len.checked_sub(1)?;
+        Some(self.values[self.len])
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Removes the bottom operand. O(s) for the s operands.
+    fn remove_first(&mut self) {
+        self.values.copy_within(1..self.len, 0);
+        self.len -= 1;
+    }
+
+    /// The top `N` operands, which must all be there.
+    fn top<const N: usize>(&self) -> Result<[f32; N]> {
+        if self.len < N {
+            return Err(Error::Malformed("charstring operands"));
+        }
+        Ok(self.values[self.len - N..self.len].try_into().expect("N"))
+    }
+}
+
+/// The charstring a subroutine call left, and where it goes on.
+type Frame<'s> = (&'s [u8], usize);
 
 struct Machine<'s, 'p, 'o, 'h> {
     source: &'s Source<'s>,
     pen: &'p mut Pen<'o>,
     hints: Option<&'h mut Hints>,
     hints_valid: bool,
-    stack: Vec<f32>,
-    limit: usize,
     point: Point,
     open: bool,
     stems: usize,
     width_done: bool,
+    /// The operators and operands counted.
     ops: u32,
-    work: Work,
+    /// The work charged besides them: the work's at the start, the
+    /// operands `blend` reads, and the charset entries `seac` may search.
+    charged: u64,
+    work_limit: u64,
+    /// The most operators and operands that may be counted: [`MAX_OPS`],
+    /// or what the work limit leaves past `charged`, whichever is less.
+    cap: u32,
     local: Option<(Index, u32)>,
     vsindex: u16,
+    /// The `vsindex` whose region scalars `blend_scalars` holds, and
+    /// their count.
+    blend_of: Option<(u16, usize)>,
+    blend_scalars: [f32; MAX_BLEND_REGIONS],
     in_seac: bool,
     /// The bounds of the points drawn, x min, y min, x max, y max.
     bounds: Option<[f32; 4]>,
@@ -136,27 +203,43 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
         hints: Option<&'h mut Hints>,
         work: Work,
     ) -> Result<Self> {
-        let cff2 = source.cff.cff2;
         let mut machine = Machine {
             source,
             pen,
             hints,
             hints_valid: true,
-            stack: Vec::with_capacity(if cff2 { CFF2_STACK } else { CFF_STACK }),
-            limit: if cff2 { CFF2_STACK } else { CFF_STACK },
             point: [0.0, 0.0],
             open: false,
             stems: 0,
-            width_done: cff2,
+            width_done: source.cff.cff2,
             ops: 0,
-            work,
+            charged: work.spent,
+            work_limit: work.limit,
+            cap: 0,
             local: None,
             vsindex: 0,
+            blend_of: None,
+            blend_scalars: [0.0; MAX_BLEND_REGIONS],
             in_seac: false,
             bounds: None,
         };
+        machine.cap = machine.cap();
         machine.select(glyph)?;
         Ok(machine)
+    }
+
+    /// The work spent so far.
+    fn work(&self) -> Work {
+        Work {
+            spent: self.charged.saturating_add(u64::from(self.ops)),
+            limit: self.work_limit,
+        }
+    }
+
+    /// The most operators and operands that may be counted. O(1).
+    fn cap(&self) -> u32 {
+        let left = self.work_limit.saturating_sub(self.charged);
+        left.min(u64::from(MAX_OPS)) as u32
     }
 
     /// Takes the local subroutines and default `vsindex` of `glyph`'s font.
@@ -169,27 +252,40 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
     }
 
     /// Runs `glyph`'s charstring from a fresh state.
-    fn glyph(&mut self, glyph: u16) -> Result<()> {
+    fn glyph(&mut self, stack: &mut Stack, glyph: u16) -> Result<()> {
         let code = self.source.cff.charstring(self.source.data, glyph)?;
-        self.run(code, 0)?;
-        Ok(())
-    }
-
-    fn push(&mut self, value: f32) -> Result<()> {
-        if self.stack.len() == self.limit {
-            return Err(Error::Limit("charstring operand stack"));
-        }
-        self.stack.push(value);
-        Ok(())
+        self.run(stack, code)
     }
 
     /// Counts an operator or operand against [`MAX_OPS`] and the work
-    /// limit. O(1).
+    /// limit, failing past either as [`Work::charge`] fails, the work's
+    /// first. O(1).
+    #[inline(always)]
     fn count(&mut self) -> Result<()> {
+        if self.ops < self.cap {
+            self.ops += 1;
+            return Ok(());
+        }
+        self.count_past()
+    }
+
+    /// Counts the operator or operand that passes a limit.
+    #[cold]
+    fn count_past(&mut self) -> Result<()> {
         self.ops += 1;
-        self.work.charge(1)?;
-        if self.ops > MAX_OPS {
-            return Err(Error::Limit("charstring operations"));
+        if self.charged.saturating_add(u64::from(self.ops)) > self.work_limit {
+            return Err(Error::Limit("outline work"));
+        }
+        Err(Error::Limit("charstring operations"))
+    }
+
+    /// Charges `units` of work besides operators and operands, failing
+    /// when that passes the limit. O(1).
+    fn charge(&mut self, units: u64) -> Result<()> {
+        self.charged = self.charged.saturating_add(units);
+        self.cap = self.cap();
+        if self.charged.saturating_add(u64::from(self.ops)) > self.work_limit {
+            return Err(Error::Limit("outline work"));
         }
         Ok(())
     }
@@ -197,23 +293,24 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
     /// Drops the width before the first stack-clearing operator of a CFF
     /// charstring, present when the operands are one more than `expected`
     /// allows, by parity when `pairs`.
-    fn width(&mut self, expected: usize, pairs: bool) {
+    fn width(&mut self, stack: &mut Stack, expected: usize, pairs: bool) {
         if self.width_done {
             return;
         }
         self.width_done = true;
         let extra = if pairs {
-            self.stack.len() % 2 == 1
+            stack.len % 2 == 1
         } else {
-            self.stack.len() > expected
+            stack.len > expected
         };
-        if extra && !self.stack.is_empty() {
-            self.stack.remove(0);
+        if extra && stack.len > 0 {
+            stack.remove_first();
         }
     }
 
     /// Takes `p`, in the charstring's units, into the bounds of the points
     /// drawn, where `seac` moves its accent by the pen's offset.
+    #[inline(always)]
     fn grow(&mut self, p: Point) {
         let [x, y] = [
             p[0] + self.pen.mapping.offset[0],
@@ -236,6 +333,7 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
     }
 
     /// Opens a contour at the current point if none is open.
+    #[inline(always)]
     fn ensure_open(&mut self) {
         if !self.open {
             self.pen.move_to(self.point);
@@ -243,6 +341,7 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
         }
     }
 
+    #[inline(always)]
     fn line_by(&mut self, dx: f32, dy: f32) {
         self.ensure_open();
         self.point = [self.point[0] + dx, self.point[1] + dy];
@@ -250,6 +349,7 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
         self.grow(self.point);
     }
 
+    #[inline(always)]
     fn curve_by(&mut self, d: [f32; 6]) {
         self.ensure_open();
         let [x, y] = self.point;
@@ -271,10 +371,10 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
     }
 
     /// Records the stems of the operands, horizontal ones for `hstem`.
-    fn stems(&mut self, horizontal: bool) {
-        self.width(0, true);
+    fn stems(&mut self, stack: &mut Stack, horizontal: bool) {
+        self.width(stack, 0, true);
         let mut edge = 0.0;
-        for pair in self.stack.chunks_exact(2) {
+        for pair in stack.args().chunks_exact(2) {
             let position = edge + pair[0];
             let width = pair[1];
             edge = position + width;
@@ -291,15 +391,39 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
                 }
             }
         }
-        self.stems += self.stack.len() / 2;
-        self.stack.clear();
+        self.stems += stack.len / 2;
+        stack.clear();
+    }
+
+    /// The region scalars of the item variation data `vsindex` selects,
+    /// looked up once per load and `vsindex`: each region's scalar, 0 for
+    /// one past the instance's; `None` past [`MAX_BLEND_REGIONS`]. O(k)
+    /// for its k regions on the first call, O(1) after.
+    fn blend_scalars(&mut self, store: &Store) -> Result<Option<&[f32]>> {
+        let count = match self.blend_of {
+            Some((of, count)) if of == self.vsindex => count,
+            _ => {
+                let regions = store.data_regions(self.vsindex)?;
+                let count = regions.len() / 2;
+                if count <= MAX_BLEND_REGIONS {
+                    for (scalar, index) in
+                        self.blend_scalars.iter_mut().zip(regions.chunks_exact(2))
+                    {
+                        let index = usize::from(u16::from_be_bytes([index[0], index[1]]));
+                        *scalar = self.source.scalars.get(index).copied().unwrap_or(0.0);
+                    }
+                }
+                self.blend_of = Some((self.vsindex, count));
+                count
+            }
+        };
+        Ok(self.blend_scalars.get(..count))
     }
 
     /// CFF2's `blend`: n values, each followed later by a delta per region
     /// of the selected item variation data, then n. O(n × k) for k regions.
-    fn blend(&mut self) -> Result<()> {
-        let n = self
-            .stack
+    fn blend(&mut self, stack: &mut Stack) -> Result<()> {
+        let n = stack
             .pop()
             .ok_or(Error::Malformed("blend without a count"))?;
         let n = n.max(0.0) as usize;
@@ -307,79 +431,236 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
             .source
             .store
             .ok_or(Error::Malformed("blend without a store"))?;
-        let regions = store.data_regions(self.vsindex)?;
-        let k = regions.len() / 2;
+        let k = match self.blend_scalars(&store)? {
+            Some(scalars) => scalars.len(),
+            None => store.data_regions(self.vsindex)?.len() / 2,
+        };
         let total = n
             .checked_mul(k + 1)
             .ok_or(Error::Malformed("blend count"))?;
-        if total > self.stack.len() {
+        if total > stack.len {
             return Err(Error::Malformed("blend operands"));
         }
         // Without regions a blend costs n but leaves the stack as it was.
-        self.work.charge(total as u64)?;
-        let base = self.stack.len() - total;
-        for value in 0..n {
-            let mut sum = self.stack[base + value];
-            for region in 0..k {
-                let delta = self.stack[base + n + value * k + region];
-                let index = usize::from(u16::from_be_bytes([
-                    regions[2 * region],
-                    regions[2 * region + 1],
-                ]));
-                sum += delta * self.source.scalars.get(index).copied().unwrap_or(0.0);
+        self.charge(total as u64)?;
+        let base = stack.len - total;
+        // n × (k + 1) operands fit the stack only for k below
+        // MAX_BLEND_REGIONS, whose scalars are kept.
+        let scalars = &self.blend_scalars[..k.min(MAX_BLEND_REGIONS)];
+        let (values, deltas) = stack.values[base..stack.len].split_at_mut(n);
+        if k > 0 {
+            for (value, deltas) in values.iter_mut().zip(deltas.chunks_exact(k)) {
+                let mut sum = *value;
+                for (delta, scalar) in deltas.iter().zip(scalars) {
+                    sum += delta * scalar;
+                }
+                *value = sum;
             }
-            self.stack[base + value] = sum;
         }
-        self.stack.truncate(base + n);
+        stack.len = base + n;
         Ok(())
     }
 
-    /// Runs `code`, `depth` subroutines deep. O(o) for its operations.
-    fn run(&mut self, code: &[u8], depth: u32) -> Result<Flow> {
+    /// A path operator `op` (other than a move) over `args`. O(a) for its
+    /// a operands.
+    fn path(&mut self, op: u8, args: &[f32]) {
+        match op {
+            5 => {
+                for pair in args.chunks_exact(2) {
+                    self.line_by(pair[0], pair[1]);
+                }
+            }
+            6 | 7 => {
+                let mut horizontal = op == 6;
+                for &d in args {
+                    if horizontal {
+                        self.line_by(d, 0.0)
+                    } else {
+                        self.line_by(0.0, d)
+                    }
+                    horizontal = !horizontal;
+                }
+            }
+            8 => {
+                for six in args.chunks_exact(6) {
+                    self.curve_by(six.try_into().expect("six"));
+                }
+            }
+            24 => {
+                if args.len() >= 8 {
+                    let curves = (args.len() - 2) / 6;
+                    for six in args[..curves * 6].chunks_exact(6) {
+                        self.curve_by(six.try_into().expect("six"));
+                    }
+                    let rest = &args[curves * 6..];
+                    self.line_by(rest[0], rest[1]);
+                }
+            }
+            25 => {
+                if args.len() >= 8 {
+                    let lines = (args.len() - 6) / 2;
+                    for pair in args[..lines * 2].chunks_exact(2) {
+                        self.line_by(pair[0], pair[1]);
+                    }
+                    let six = &args[lines * 2..lines * 2 + 6];
+                    self.curve_by(six.try_into().expect("six"));
+                }
+            }
+            26 | 27 => {
+                // vvcurveto: dx1? {dya dxb dyb dyc}+; hhcurveto: dy1?
+                // {dxa dxb dyb dxc}+.
+                let mut args = args;
+                let mut first = 0.0;
+                if args.len() % 4 == 1 {
+                    first = args[0];
+                    args = &args[1..];
+                }
+                for four in args.chunks_exact(4) {
+                    let d = if op == 26 {
+                        [first, four[0], four[1], four[2], 0.0, four[3]]
+                    } else {
+                        [four[0], first, four[1], four[2], four[3], 0.0]
+                    };
+                    self.curve_by(d);
+                    first = 0.0;
+                }
+            }
+            _ => {
+                // 30 and 31: curves alternating between starting vertical
+                // and horizontal; the last may take a fifth operand.
+                let mut horizontal = op == 31;
+                let mut index = 0;
+                while index + 4 <= args.len() {
+                    let a = &args[index..index + 4];
+                    let last = if args.len() - index == 5 {
+                        args[index + 4]
+                    } else {
+                        0.0
+                    };
+                    let d = if horizontal {
+                        [a[0], 0.0, a[1], a[2], last, a[3]]
+                    } else {
+                        [0.0, a[0], a[1], a[2], a[3], last]
+                    };
+                    self.curve_by(d);
+                    horizontal = !horizontal;
+                    index += 4;
+                }
+            }
+        }
+    }
+
+    /// The escaped operator `12 op` over `s`, its operands: `dotsection`,
+    /// which does nothing, or a flex as its two curves.
+    fn escape(&mut self, op: u8, s: &[f32]) -> Result<()> {
+        match (op, s.len()) {
+            (0, _) => {}
+            (35, 13) => {
+                self.curve_by(s[0..6].try_into().expect("six"));
+                self.curve_by(s[6..12].try_into().expect("six"));
+            }
+            (34, 7) => {
+                self.curve_by([s[0], 0.0, s[1], s[2], s[3], 0.0]);
+                self.curve_by([s[4], 0.0, s[5], -s[2], s[6], 0.0]);
+            }
+            (36, 9) => {
+                self.curve_by([s[0], s[1], s[2], s[3], s[4], 0.0]);
+                let dy6 = -(s[1] + s[3] + s[7]);
+                self.curve_by([s[5], 0.0, s[6], s[7], s[8], dy6]);
+            }
+            (37, 11) => {
+                let dx: f32 = s[0..10].iter().step_by(2).sum();
+                let dy: f32 = s[1..10].iter().step_by(2).sum();
+                self.curve_by(s[0..6].try_into().expect("six"));
+                let (dx6, dy6) = if dx.abs() > dy.abs() {
+                    (s[10], -dy)
+                } else {
+                    (-dx, s[10])
+                };
+                self.curve_by([s[6], s[7], s[8], s[9], dx6, dy6]);
+            }
+            (34..=37, _) => return Err(Error::Malformed("flex operands")),
+            _ => return Err(Error::Unsupported("charstring operator")),
+        }
+        Ok(())
+    }
+
+    /// Runs the charstring `code` and the subroutines it calls, on a stack
+    /// of the calls' frames, until it runs out or `endchar`. O(o) for its
+    /// operations.
+    fn run(&mut self, stack: &mut Stack, code: &'s [u8]) -> Result<()> {
         let cff2 = self.source.cff.cff2;
-        let mut at = 0;
-        let byte = |at: &mut usize| -> Result<u8> {
-            let value = *code
-                .get(*at)
-                .ok_or(Error::Malformed("charstring truncated"))?;
-            *at += 1;
-            Ok(value)
-        };
-        while at < code.len() {
+        let mut frames: [Frame<'s>; MAX_SUBR_DEPTH as usize] = [(&[], 0); MAX_SUBR_DEPTH as usize];
+        let mut depth = 0;
+        let (mut code, mut at) = (code, 0);
+        let truncated = Error::Malformed("charstring truncated");
+        loop {
+            let Some(&b0) = code.get(at) else {
+                // The charstring ran out: a subroutine returns.
+                if depth == 0 {
+                    return Ok(());
+                }
+                depth -= 1;
+                (code, at) = frames[depth];
+                continue;
+            };
+            if (32..=246).contains(&b0) {
+                // A run of one-byte numbers, each counted and pushed, up to
+                // where either would pass its limit: past it, the next is
+                // counted and pushed alone, and fails as it should.
+                let room = self.cap.saturating_sub(self.ops) as usize;
+                let room = room.min(stack.limit - stack.len);
+                let end = code.len().min(at + room);
+                let slots = &mut stack.values[stack.len..stack.len + (end - at)];
+                let mut taken = 0;
+                for (slot, &byte) in slots.iter_mut().zip(&code[at..end]) {
+                    if !(32..=246).contains(&byte) {
+                        break;
+                    }
+                    *slot = f32::from(i16::from(byte) - 139);
+                    taken += 1;
+                }
+                if taken > 0 {
+                    self.ops += taken as u32;
+                    stack.len += taken;
+                    at += taken;
+                    continue;
+                }
+                self.count()?;
+                stack.push(f32::from(i16::from(b0) - 139))?;
+                at += 1;
+                continue;
+            }
             self.count()?;
-            let b0 = byte(&mut at)?;
+            at += 1;
             match b0 {
                 28 => {
-                    let value = i16::from_be_bytes([byte(&mut at)?, byte(&mut at)?]);
-                    self.push(f32::from(value))?;
+                    let bytes = code.get(at..at + 2).ok_or(truncated)?;
+                    at += 2;
+                    stack.push(f32::from(i16::from_be_bytes([bytes[0], bytes[1]])))?;
                 }
-                32..=246 => self.push(f32::from(i16::from(b0) - 139))?,
-                247..=250 => {
-                    let value = (i32::from(b0) - 247) * 256 + i32::from(byte(&mut at)?) + 108;
-                    self.push(value as f32)?;
-                }
-                251..=254 => {
-                    let value = -(i32::from(b0) - 251) * 256 - i32::from(byte(&mut at)?) - 108;
-                    self.push(value as f32)?;
+                247..=254 => {
+                    let b1 = i32::from(*code.get(at).ok_or(truncated)?);
+                    at += 1;
+                    let magnitude = (i32::from(b0) - 247) % 4 * 256 + b1 + 108;
+                    let value = if b0 < 251 { magnitude } else { -magnitude };
+                    stack.push(value as f32)?;
                 }
                 255 => {
-                    let bytes = [
-                        byte(&mut at)?,
-                        byte(&mut at)?,
-                        byte(&mut at)?,
-                        byte(&mut at)?,
-                    ];
-                    self.push(i32::from_be_bytes(bytes) as f32 / 65536.0)?;
+                    let bytes = code.get(at..at + 4).ok_or(truncated)?;
+                    at += 4;
+                    let value = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    stack.push(value as f32 / 65536.0)?;
                 }
-                1 | 18 => self.stems(true),
-                3 | 23 => self.stems(false),
+                1 | 18 => self.stems(stack, true),
+                3 | 23 => self.stems(stack, false),
                 19 | 20 => {
                     // Operands before a mask are an implied vstem.
-                    if !self.stack.is_empty() {
-                        self.stems(false);
+                    if stack.len > 0 {
+                        self.stems(stack, false);
                     }
-                    self.width(0, true);
-                    self.stack.clear();
+                    self.width(stack, 0, true);
+                    stack.clear();
                     let length = self.stems.div_ceil(8);
                     let mask = code
                         .get(at..at + length)
@@ -395,125 +676,32 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
                     }
                 }
                 21 => {
-                    self.width(2, false);
-                    let [dx, dy] = self.operands::<2>()?;
+                    self.width(stack, 2, false);
+                    let [dx, dy] = stack.top::<2>()?;
                     self.close();
                     self.move_by(dx, dy);
-                    self.stack.clear();
+                    stack.clear();
                 }
                 22 | 4 => {
-                    self.width(1, false);
-                    let [d] = self.operands::<1>()?;
+                    self.width(stack, 1, false);
+                    let [d] = stack.top::<1>()?;
                     self.close();
                     if b0 == 22 {
                         self.move_by(d, 0.0)
                     } else {
                         self.move_by(0.0, d)
                     }
-                    self.stack.clear();
+                    stack.clear();
                 }
-                5 => {
-                    let stack = std::mem::take(&mut self.stack);
-                    for pair in stack.chunks_exact(2) {
-                        self.line_by(pair[0], pair[1]);
-                    }
-                    self.restore(stack);
-                }
-                6 | 7 => {
-                    let stack = std::mem::take(&mut self.stack);
-                    let mut horizontal = b0 == 6;
-                    for &d in &stack {
-                        if horizontal {
-                            self.line_by(d, 0.0)
-                        } else {
-                            self.line_by(0.0, d)
-                        }
-                        horizontal = !horizontal;
-                    }
-                    self.restore(stack);
-                }
-                8 => {
-                    let stack = std::mem::take(&mut self.stack);
-                    for six in stack.chunks_exact(6) {
-                        self.curve_by(six.try_into().expect("six"));
-                    }
-                    self.restore(stack);
-                }
-                24 => {
-                    let stack = std::mem::take(&mut self.stack);
-                    if stack.len() >= 8 {
-                        let curves = (stack.len() - 2) / 6;
-                        for six in stack[..curves * 6].chunks_exact(6) {
-                            self.curve_by(six.try_into().expect("six"));
-                        }
-                        let rest = &stack[curves * 6..];
-                        self.line_by(rest[0], rest[1]);
-                    }
-                    self.restore(stack);
-                }
-                25 => {
-                    let stack = std::mem::take(&mut self.stack);
-                    if stack.len() >= 8 {
-                        let lines = (stack.len() - 6) / 2;
-                        for pair in stack[..lines * 2].chunks_exact(2) {
-                            self.line_by(pair[0], pair[1]);
-                        }
-                        let six = &stack[lines * 2..lines * 2 + 6];
-                        self.curve_by(six.try_into().expect("six"));
-                    }
-                    self.restore(stack);
-                }
-                26 | 27 => {
-                    // vvcurveto: dx1? {dya dxb dyb dyc}+; hhcurveto: dy1?
-                    // {dxa dxb dyb dxc}+.
-                    let stack = std::mem::take(&mut self.stack);
-                    let mut args = &stack[..];
-                    let mut first = 0.0;
-                    if args.len() % 4 == 1 {
-                        first = args[0];
-                        args = &args[1..];
-                    }
-                    for four in args.chunks_exact(4) {
-                        let d = if b0 == 26 {
-                            [first, four[0], four[1], four[2], 0.0, four[3]]
-                        } else {
-                            [four[0], first, four[1], four[2], four[3], 0.0]
-                        };
-                        self.curve_by(d);
-                        first = 0.0;
-                    }
-                    self.restore(stack);
-                }
-                30 | 31 => {
-                    // Curves alternating between starting vertical and
-                    // horizontal; the last may take a fifth operand.
-                    let stack = std::mem::take(&mut self.stack);
-                    let mut horizontal = b0 == 31;
-                    let mut index = 0;
-                    while index + 4 <= stack.len() {
-                        let a = &stack[index..index + 4];
-                        let last = if stack.len() - index == 5 {
-                            stack[index + 4]
-                        } else {
-                            0.0
-                        };
-                        let d = if horizontal {
-                            [a[0], 0.0, a[1], a[2], last, a[3]]
-                        } else {
-                            [0.0, a[0], a[1], a[2], a[3], last]
-                        };
-                        self.curve_by(d);
-                        horizontal = !horizontal;
-                        index += 4;
-                    }
-                    self.restore(stack);
+                5..=8 | 24..=27 | 30 | 31 => {
+                    self.path(b0, stack.args());
+                    stack.clear();
                 }
                 10 | 29 => {
-                    let index = self
-                        .stack
+                    let index = stack
                         .pop()
                         .ok_or(Error::Malformed("callsubr without an index"))?;
-                    if depth + 1 > MAX_SUBR_DEPTH {
+                    if depth + 1 > MAX_SUBR_DEPTH as usize {
                         return Err(Error::Limit("subroutine nesting"));
                     }
                     let subrs = if b0 == 10 {
@@ -527,15 +715,19 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
                     let number =
                         u32::try_from(number).map_err(|_| Error::Malformed("subroutine number"))?;
                     let subr = subrs.get(self.source.data, number)?;
-                    if self.run(subr, depth + 1)? == Flow::End {
-                        return Ok(Flow::End);
-                    }
+                    frames[depth] = (code, at);
+                    depth += 1;
+                    (code, at) = (subr, 0);
                 }
                 11 => {
                     if cff2 {
                         return Err(Error::Malformed("return in CFF2"));
                     }
-                    return Ok(Flow::Return);
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                    depth -= 1;
+                    (code, at) = frames[depth];
                 }
                 14 => {
                     if cff2 {
@@ -544,75 +736,32 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
                     // A width before endchar makes one or five operands.
                     if !self.width_done {
                         self.width_done = true;
-                        if matches!(self.stack.len(), 1 | 5) {
-                            self.stack.remove(0);
+                        if matches!(stack.len, 1 | 5) {
+                            stack.remove_first();
                         }
                     }
-                    if self.stack.len() == 4 {
-                        self.seac()?;
+                    if stack.len == 4 {
+                        self.seac(stack)?;
                     }
-                    self.stack.clear();
+                    stack.clear();
                     self.close();
-                    return Ok(Flow::End);
+                    return Ok(());
                 }
                 15 if cff2 => {
-                    let [index] = self.operands::<1>()?;
+                    let [index] = stack.top::<1>()?;
                     self.vsindex = index.clamp(0.0, 65535.0) as u16;
-                    self.stack.clear();
+                    stack.clear();
                 }
-                16 if cff2 => self.blend()?,
+                16 if cff2 => self.blend(stack)?,
                 12 => {
-                    let b1 = byte(&mut at)?;
-                    let s = std::mem::take(&mut self.stack);
-                    match (b1, s.len()) {
-                        (0, _) => {}
-                        (35, 13) => {
-                            self.curve_by(s[0..6].try_into().expect("six"));
-                            self.curve_by(s[6..12].try_into().expect("six"));
-                        }
-                        (34, 7) => {
-                            self.curve_by([s[0], 0.0, s[1], s[2], s[3], 0.0]);
-                            self.curve_by([s[4], 0.0, s[5], -s[2], s[6], 0.0]);
-                        }
-                        (36, 9) => {
-                            self.curve_by([s[0], s[1], s[2], s[3], s[4], 0.0]);
-                            let dy6 = -(s[1] + s[3] + s[7]);
-                            self.curve_by([s[5], 0.0, s[6], s[7], s[8], dy6]);
-                        }
-                        (37, 11) => {
-                            let dx: f32 = s[0..10].iter().step_by(2).sum();
-                            let dy: f32 = s[1..10].iter().step_by(2).sum();
-                            self.curve_by(s[0..6].try_into().expect("six"));
-                            let (dx6, dy6) = if dx.abs() > dy.abs() {
-                                (s[10], -dy)
-                            } else {
-                                (-dx, s[10])
-                            };
-                            self.curve_by([s[6], s[7], s[8], s[9], dx6, dy6]);
-                        }
-                        (34..=37, _) => return Err(Error::Malformed("flex operands")),
-                        _ => return Err(Error::Unsupported("charstring operator")),
-                    }
-                    self.restore(s);
+                    let b1 = *code.get(at).ok_or(truncated)?;
+                    at += 1;
+                    self.escape(b1, stack.args())?;
+                    stack.clear();
                 }
                 _ => return Err(Error::Malformed("charstring operator")),
             }
         }
-        Ok(Flow::Return)
-    }
-
-    /// Gives the stack back, cleared, keeping its allocation.
-    fn restore(&mut self, mut stack: Vec<f32>) {
-        stack.clear();
-        self.stack = stack;
-    }
-
-    /// The top `N` operands, which must all be there.
-    fn operands<const N: usize>(&self) -> Result<[f32; N]> {
-        if self.stack.len() < N {
-            return Err(Error::Malformed("charstring operands"));
-        }
-        Ok(self.stack[self.stack.len() - N..].try_into().expect("N"))
     }
 
     /// `seac`: the base glyph of Standard Encoding code `bchar`, then the
@@ -620,14 +769,13 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
     /// bchar, achar; a seac inside a seac fails, as in HarfBuzz. O(g + o)
     /// for the charset's g glyphs, which its two lookups may search, and
     /// the o operations of the two components.
-    fn seac(&mut self) -> Result<()> {
+    fn seac(&mut self, stack: &mut Stack) -> Result<()> {
         if self.in_seac {
             return Err(Error::Malformed("seac within seac"));
         }
-        let [adx, ady, bchar, achar] = self.operands::<4>()?;
+        let [adx, ady, bchar, achar] = stack.top::<4>()?;
         // Each glyph lookup may scan the whole charset.
-        self.work
-            .charge(2 * u64::from(self.source.cff.charstrings.count))?;
+        self.charge(2 * u64::from(self.source.cff.charstrings.count))?;
         let code = |value: f32| -> Result<u16> {
             let sid = standard_sid(value.clamp(0.0, 255.0) as u8);
             let glyph = self.source.cff.glyph_of_sid(self.source.data, sid);
@@ -637,7 +785,7 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
             }
         };
         let (base, accent) = (code(bchar)?, code(achar)?);
-        self.stack.clear();
+        stack.clear();
         self.close();
         let saved = (self.local, self.vsindex, self.width_done, self.stems);
         self.in_seac = true;
@@ -648,8 +796,8 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
             self.stems = 0;
             self.pen.mapping.offset = offset;
             let code = self.source.cff.charstring(self.source.data, glyph)?;
-            self.run(code, 0)?;
-            self.stack.clear();
+            self.run(stack, code)?;
+            stack.clear();
             self.close();
         }
         self.pen.mapping.offset = [0.0, 0.0];

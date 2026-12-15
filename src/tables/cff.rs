@@ -67,13 +67,34 @@ impl Index {
         Ok(value)
     }
 
-    /// Object `index`'s bytes. O(1).
+    /// Object `index`'s bytes. Its two offsets are read in one bounds
+    /// check, by their size. O(1).
     pub fn get<'a>(&self, data: &'a [u8], index: u32) -> Result<&'a [u8]> {
         if index >= self.count {
             return Err(Error::Malformed("INDEX object past its count"));
         }
-        let start = self.offset(data, index)?;
-        let end = self.offset(data, index + 1)?;
+        let size = usize::from(self.size);
+        let at = self.offsets as usize + index as usize * size;
+        let pair = slice(data, at, 2 * size)?;
+        let (start, end) = match *pair {
+            [a, b] => (usize::from(a), usize::from(b)),
+            [a, b, c, d] => (
+                usize::from(u16::from_be_bytes([a, b])),
+                usize::from(u16::from_be_bytes([c, d])),
+            ),
+            [a, b, c, d, e, f] => (
+                u32::from_be_bytes([0, a, b, c]) as usize,
+                u32::from_be_bytes([0, d, e, f]) as usize,
+            ),
+            [a, b, c, d, e, f, g, h] => (
+                u32::from_be_bytes([a, b, c, d]) as usize,
+                u32::from_be_bytes([e, f, g, h]) as usize,
+            ),
+            _ => return Err(Error::Malformed("INDEX offset size")),
+        };
+        if start == 0 || end == 0 {
+            return Err(Error::Malformed("INDEX offset 0"));
+        }
         if end < start {
             return Err(Error::Malformed("INDEX offsets out of order"));
         }
