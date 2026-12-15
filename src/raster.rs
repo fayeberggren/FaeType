@@ -741,24 +741,51 @@ impl Row {
     /// runs up, each as [`Row::add`] adds it. O(1).
     #[inline(always)]
     fn pair<const DOWN: bool>(self, cells: &mut [i32], at: i32, col: i32, area: i32, rest: i32) {
+        let (area, rest) = if DOWN { (area, rest) } else { (-area, -rest) };
         if (col as u32) < self.inner {
             let first = (at + col) as u32 as usize;
             let Some([left, right]) = cells.get_mut(first..first + 2) else {
                 panic!("a cell pair past the cells");
             };
-            // An add and a subtraction, which the compiler keeps as two
-            // instructions rather than packing them into a vector.
-            if DOWN {
-                *left += area;
-                *right -= -rest;
-            } else {
-                *left -= area;
-                *right += -rest;
-            }
+            *left += area;
+            *right += rest;
         } else {
-            let (area, rest) = if DOWN { (area, rest) } else { (-area, -rest) };
             self.add(cells, at, col, area);
             self.add(cells, at, col + 1, rest);
+        }
+    }
+
+    /// The two pairs of a row that a walk, `RIGHT` when its dx ≥ 0, crosses
+    /// a column boundary in: `area` to column `col` of the row starting at
+    /// cell `at` and `rest` to the column after it, then `next` to the
+    /// column it crosses into and `after` to the one after that, or each
+    /// subtracted for a walk that runs up, as [`Row::pair`] adds them. Its
+    /// three columns within the row take three adds. O(1).
+    #[inline(always)]
+    fn crossing<const RIGHT: bool, const DOWN: bool>(
+        self,
+        cells: &mut [i32],
+        at: i32,
+        col: i32,
+        [area, rest, next, after]: [i32; 4],
+    ) {
+        let into = if RIGHT { col + 1 } else { col - 1 };
+        let low = if RIGHT { col } else { into };
+        if (low as u32) < self.inner.saturating_sub(1) {
+            let first = (at + low) as u32 as usize;
+            let Some([a, b, c]) = cells.get_mut(first..first + 3) else {
+                panic!("a cell triple past the cells");
+            };
+            let values = if RIGHT {
+                [area, rest + next, after]
+            } else {
+                [next, after + area, rest]
+            };
+            let [x, y, z] = if DOWN { values } else { values.map(|v| -v) };
+            (*a, *b, *c) = (*a + x, *b + y, *c + z);
+        } else {
+            self.pair::<DOWN>(cells, at, col, area, rest);
+            self.pair::<DOWN>(cells, at, into, next, after);
         }
     }
 
@@ -1049,7 +1076,7 @@ fn leaving<const RIGHT: bool>(
 /// high enters `d` before a column boundary and leaves `m` past it: the
 /// area and the rest of the cover of the piece before the boundary, then
 /// of the piece after it. O(1).
-#[inline(never)]
+#[inline(always)]
 fn crossed<const RIGHT: bool>(d: i32, m: i32, rise: i32, slope: &Slope) -> [i32; 4] {
     // The boundary's y from the row's entry, which lies on the walk
     // exactly.
@@ -1184,14 +1211,13 @@ fn steep_row<const RIGHT: bool, const DOWN: bool>(
         rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, rise * UNIT - area);
         cursor.d = exit;
     } else {
-        let [area, rest, next, after] = crossed::<RIGHT>(cursor.d, -exit, rise, slope);
-        rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, rest);
+        let pieces = crossed::<RIGHT>(cursor.d, -exit, rise, slope);
+        rows.crossing::<RIGHT, DOWN>(cells, cursor.at, cursor.col, pieces);
         let col = if RIGHT {
             cursor.col + 1
         } else {
             cursor.col - 1
         };
-        rows.pair::<DOWN>(cells, cursor.at, col, next, after);
         (cursor.col, cursor.d) = (col, exit + UNIT * slope.dy.get());
     }
     cursor.at += rows.stride;
