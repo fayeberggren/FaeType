@@ -1222,7 +1222,10 @@ impl RasterBatch {
     ///
     /// # Panics
     ///
-    /// When the job alone passes the scratch.
+    /// When the job alone passes the scratch; in a debug build, when a walk
+    /// reaches past its rows, as one of a strip pushed with the other
+    /// sampling would, whose cells lie in other jobs' and past the CPU
+    /// executor's.
     pub fn push_walks(
         &mut self,
         width: u32,
@@ -1232,7 +1235,13 @@ impl RasterBatch {
         winding: i32,
         walks: &[Walk],
     ) -> usize {
-        self.push_with(width, height, rule, supersample, winding, |_, out| {
+        self.push_with(width, height, rule, supersample, winding, |rows, out| {
+            debug_assert!(
+                walks.iter().all(|walk| {
+                    walk.start_y >= 0 && i64::from(walk.end_y) <= i64::from(rows) * i64::from(UNIT)
+                }),
+                "a walk reaches past its job's {rows} rows"
+            );
             out.extend_from_slice(walks)
         })
     }
@@ -1962,6 +1971,21 @@ pub mod tests {
         assert_eq!(batch.jobs[1].coverage, 64 * 256);
         assert_eq!(batch.sequences[0].rows, 0..768);
         assert_eq!(batch.sequences[1].rows, 768..1024);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "reaches past its job's 16 rows")]
+    fn refuses_walks_past_their_jobs_rows() {
+        // A supersampled strip's walk, 64 rows high, pushed single-sampled.
+        let line = Line {
+            x0: 0,
+            y0: 0,
+            x1: 300,
+            y1: 64 * 256,
+        };
+        let walk = Walk::new(&line, [0, 0], 64).unwrap();
+        RasterBatch::default().push_walks(16, 16, FillRule::NonZero, false, 0, &[walk]);
     }
 
     #[test]
