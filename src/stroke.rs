@@ -1152,26 +1152,29 @@ impl Outliner {
         }
         let (mut left, mut right) = self.sides();
         let (first, last) = (vertices[0], vertices[n - 1]);
-        let start = first.tangents.map_or(chord(0), |t| t.1);
+        // Each chord is taken once, as the one leaving a vertex and then
+        // the one arriving at the next.
+        let mut before = chord(0);
+        let start = first.tangents.map_or(before, |t| t.1);
         push(&mut left, add(first.p, scale(normal(start), h)));
         push(&mut right, sub(first.p, scale(normal(start), h)));
         let smooth = Shape::Round(self.smooth);
-        if !self.cuts_across(start, chord(0), length(0)) {
-            self.turn(first.p, start, chord(0), smooth, &mut left, &mut right);
+        if !self.cuts_across(start, before, length(0)) {
+            self.turn(first.p, start, before, smooth, &mut left, &mut right);
         }
         for (i, vertex) in vertices.iter().enumerate().take(n - 1).skip(1) {
             if !self.room(left.len() + right.len()) {
                 return;
             }
-            let before = chord(i - 1);
+            let after = chord(i);
             push(&mut left, add(vertex.p, scale(normal(before), h)));
             push(&mut right, sub(vertex.p, scale(normal(before), h)));
-            self.vertex(vertex, before, chord(i), &mut left, &mut right);
+            self.vertex(vertex, before, after, &mut left, &mut right);
+            before = after;
         }
         if !self.room(left.len() + right.len()) {
             return;
         }
-        let before = chord(n - 2);
         let end = last.tangents.map_or(before, |t| t.0);
         if !self.cuts_across(end, before, length(n - 2)) {
             push(&mut left, add(last.p, scale(normal(before), h)));
@@ -1196,16 +1199,23 @@ impl Outliner {
     fn closed(&mut self, vertices: &[Vertex]) {
         let h = self.half;
         let n = vertices.len();
-        let chord = |i: usize| unit(sub(vertices[(i + 1) % n].p, vertices[i].p));
+        let chord = |i: usize| {
+            let next = if i + 1 == n { 0 } else { i + 1 };
+            unit(sub(vertices[next].p, vertices[i].p))
+        };
         let (mut left, mut right) = self.sides();
+        // Each chord is taken once, as the one leaving a vertex and then
+        // the one arriving at the next.
+        let mut before = chord(n - 1);
         for (i, vertex) in vertices.iter().enumerate() {
             if !self.room(left.len() + right.len()) {
                 return;
             }
-            let before = chord((i + n - 1) % n);
+            let after = chord(i);
             push(&mut left, add(vertex.p, scale(normal(before), h)));
             push(&mut right, sub(vertex.p, scale(normal(before), h)));
-            self.vertex(vertex, before, chord(i), &mut left, &mut right);
+            self.vertex(vertex, before, after, &mut left, &mut right);
+            before = after;
         }
         right.reverse();
         self.emit(&left);

@@ -32,7 +32,7 @@ shared-cache-hit x86-64-v3 412
 raster-latin x86-64-v3 64693 over
 raster-flagged x86-64-v3 62374
 overlap-test x86-64-v3 62522 over
-stroke-icon x86-64-v3 232438 over
+stroke-icon x86-64-v3 230040 over
 strips x86-64-v3 647678 over
 gpu-cpu-side x86-64-v3 10273 over
 paint-emoji x86-64-v3 6927944
@@ -54,7 +54,7 @@ shared-cache-hit x86-64-v2 418
 raster-latin x86-64-v2 67404 over
 raster-flagged x86-64-v2 66568
 overlap-test x86-64-v2 64927 over
-stroke-icon x86-64-v2 244189 over
+stroke-icon x86-64-v2 241990 over
 strips x86-64-v2 708662 over
 gpu-cpu-side x86-64-v2 10930 over
 paint-emoji x86-64-v2 7230973
