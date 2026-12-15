@@ -869,8 +869,8 @@ pixel:
 | SSE4.2 | 14.7 | 70.3 | 6.8 | 45.9 |
 | AVX2 | 11.7 | 51.3 | 5.3 | 32.0 |
 
-With AVX2, a whole job, its accumulation included, retires 22.4 % fewer at
-16 px, 36.6 % fewer supersampled, and 57.6 % and 66.5 % fewer at 64 px.
+With AVX2, a whole job, its accumulation included, retires 22.7 % fewer at
+16 px, 36.7 % fewer supersampled, and 57.7 % and 66.5 % fewer at 64 px.
 Repeating empty runs saves 32 % (SSE4.2) and 19 % (AVX2) of resolving the
 strips of the 512 px glyphs of the budgets' Latin sentences, whose rows are
 long and sparse, and costs 7 % and 13 % of a 16 px glyph's, whose short
