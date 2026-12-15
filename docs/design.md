@@ -50,10 +50,10 @@ configuration.
 | Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, which match the CPU executor bit for bit on the test corpus on an AMD Radeon RX 9070 XT and have run on no other device, the overlap test | — |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans, and drawing them into a caller's buffer on the CPU (`Tiling::draw`) | — |
 | SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; each runs the `tests/simd.rs` corpus byte for byte like the scalar reference, NEON on a Cortex-A76 (RK3588S) | — |
-| Atlas | `atlas` | `GlyphCache`: keys for filled and stroked paths, coverage and colour glyphs, SVG pictures, and pictures by image; packing; eviction | — |
+| Atlas | `atlas` | `GlyphCache`: keys for filled and stroked paths, coverage and colour glyphs, SVG pictures, and pictures by image; packing; eviction; glyphs drawn in their face's order of preference (`glyph`, `outline`) | — |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction | — |
-| Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement | Drawing them through the atlas and paint pipeline |
-| COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's ops, the face's colour-format preference ending in the bitmap strikes; the CPU executor with every paint, composite mode, and limit | Drawing pictures through the atlas |
+| Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement; drawn through the atlas, colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages | — |
+| COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's ops, the face's colour-format preference ending in the bitmap strikes; the CPU executor with every paint, composite mode, and limit; pictures drawn through the atlas | — |
 | Stroker | `stroke` | User-space and non-scaling stroking, dashes, joins, caps, zero-length subpaths, limits | — |
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
@@ -793,6 +793,7 @@ glyph's, whose short rows hold few.
 | Packing | Shelves per height class (multiples of 4 px), with a 1 px empty gutter around each entry, so bilinear sampling under a rotation or skew never reads a neighbour; allocation O(shelves in class) |
 | Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB); a new page is allocated only when every page is full |
 | Eviction | At the budget, the least recently used page is cleared whole; entries used in the frame being built are never evicted; a lookup table crowded by 16 entries of one home forgets one, whose pixels stay until its page is cleared and which is drawn again into a new slot |
+| Glyphs | `GlyphCache::glyph` draws a glyph in its face's order of preference ([Colour glyphs](#colour-glyphs)), from the forms the face has, read once per face. It looks for the glyph's colour key without the text colour, then with it, then its coverage key; on a miss it draws the colour presentation into an RGBA8 entry, keyed by the text colour only when the picture reads it, a colour bitmap placed at the whole pixel nearest its position; else, where embedded bitmaps replace outlines at exactly the size and the EBDT strike holds the glyph, the bitmap into an R8 entry, placed likewise; else it reports the outline, which the caller finds in the [shared cache](#shared-cache) by its key or has `GlyphCache::outline` turn into lines for a new entry. A colour glyph over a limit draws its outline, and one whose bitmaps all fail without an outline `.notdef`'s, each under the glyph's own coverage key, so neither is drawn again while its entry lasts; one that paints nothing draws nothing. A picture or bitmap past 256 px a side is drawn on every call as an image of its drawn size, which a caller that draws it again keeps by the glyph and style it asked for, and an outline past it as [sparse strips](#sparse-strips). O(k) per glyph found, for up to three keys compared |
 | Misses | Batched per frame into one pass sequence: clear the accumulation buffer, accumulate (one invocation per segment), resolve per row (with the 4 × 4 downsample for overlap-flagged entries), then copy into the pages, ordered by the dependencies below. A batch that would pass the 16 MiB scratch splits into several sequences in the same frame |
 
 Vulkan orders none of these steps by itself, so the caller records
@@ -822,8 +823,13 @@ evicted entry is rasterised again, never drawn stale.
 | EBDT/EBLC | Monochrome and grey bitmap strikes, used in place of the outline only at a strike's exact ppem and only while Fontconfig's `embeddedbitmap` is true (its default), drawn unscaled; colour bitmaps are unaffected |
 
 When a face has several, the preference is COLRv1, COLRv0, SVG, then bitmap.
-Colour glyphs are drawn by the [paint pipeline](#paint-pipeline) into RGBA
-pages; foreground-colour paints use the run's text colour and are keyed by it.
+COLR and SVG glyphs are drawn by the [paint pipeline](#paint-pipeline), and
+colour bitmaps scaled as above, into RGBA pages
+([Atlas](#atlas)); foreground-colour paints use the run's text colour and are
+keyed by it. A bitmap, colour or EBDT, lies at the whole pixel nearest its
+position from the pen, since an atlas entry starts at a whole pixel. The
+outline that sbix's flags bit 1 asks to draw over the bitmap is not drawn,
+which the sbix chapter leaves optional.
 A picture records whether it may read the text colour: a COLR colour
 reference to the foreground (palette index 0xFFFF), or an SVG `currentColor`
 that resolves to a colour of the text colour's bits, the inherited initial
@@ -839,7 +845,7 @@ mask, or a filter.
 | Part | Design |
 |---|---|
 | Paints | Solid; linear (COLRv1's three-point form, which SVG's two-point form maps to), two-circle radial (the colour of the largest ω with r(ω) ≥ 0 whose circle passes through the point, the cone's tip included, as the COLR chapter's notes and SVG's focal circle place it), and sweep gradients with pad, repeat, and reflect; images, extended by pad, repeat, or reflect |
-| Executor | The scalar CPU executor writes the finished picture as RGBA8 pixels for an atlas slot, which the caller uploads, or above 256 px for an image of its drawn size. A picture rasterises once per size and is cached, so the GPU kernels stay coverage-only; a caller animating scale draws it once at its largest scale |
+| Executor | The scalar CPU executor writes the finished picture as RGBA8 pixels for an atlas slot, which the caller uploads, or above 256 px for an image of its drawn size. A picture of an atlas entry's size rasterises once per key and is cached in the atlas, and the caller keeps a larger one, so the GPU kernels stay coverage-only; a caller animating scale draws it once at its largest scale |
 | Colour space | SVG gradient stops interpolate unpremultiplied in sRGB-encoded values and are premultiplied afterwards, as Chromium and resvg (tiny-skia's `gradient.rs`) do, and groups composite premultiplied in sRGB-encoded values, as SVG's initial `color-interpolation` of `sRGB` states. COLR gradients interpolate premultiplied in linear light, as OpenType's CPAL chapter requires, and COLR composites and blends compute in linear light, as the COLR chapter requires. SVG-in-OpenType gradients interpolate premultiplied, as CPAL requires for the SVG table too, in the space `color-interpolation` selects. Filter primitives run in linear light, SVG's initial `color-interpolation-filters`, or in sRGB-encoded values where that property computes to `sRGB`, primitive by primitive as resvg converts them, since Inkscape writes `sRGB` on its filters. The finished picture converts to the atlas encoding, premultiplied in linear light and then sRGB-encoded ([Codecs](codecs.md)), when written, and blends into the scene in linear light like any image |
 | Composite modes | The Porter–Duff operators (clear, source, destination, the four `over`, `in`, `out`, and `atop` pairs, xor, plus) and the separable and non-separable blend modes of W3C Compositing and Blending Level 1, which COLRv1's composite modes and SVG's `mix-blend-mode` both name |
 | Limits | Group depth ≤ 64; every group layer within the 4096 × 4096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4096 × 4096) is not counted; one picture takes at most 2³⁰ pixel operations (pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, counted before the coverage rasterises); each fill's or clip's coverage takes at most the paint [fill-work limit](#rasterisation) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units for s pixels: a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area; an SVG picture's compilation charges the same 2³⁰ beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, and its strokes' work at 4 units a unit (a dash step retires about 396 instructions, a pixel operation about 102) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 179,628 at 20 px per em and 521,472 at 4096 px (glyphs 254 and 248 of the noto_flags CFF2 build), a 32nd of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it |
@@ -934,7 +940,7 @@ change that regenerates the tables and runs every conformance file.
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
 | `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, each line's glyph runs (`runs(line)`), whose `glyphs()` places each glyph as it is read, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
 | `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
-| `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; the caller batches the misses it reports |
+| `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; `glyph(instance, glyph, style, scratch, create)` draws a glyph in its face's order of preference and `outline` the outline it reports, each giving what the caller fills from lines, uploads, or draws this frame alone (`Drawn`); the caller batches the misses it reports |
 | `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor, by a batch's job (`job`) or straight from lines (`fill`) |
 | `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which assembles them into a caller's R8 buffer on the CPU |
 | `stroke(path, style, transform, tolerance) -> (Path, u64)` | [Stroker](#stroker); `Stroked`, a centre line and its style as an atlas key holds them |
@@ -953,9 +959,9 @@ change that regenerates the tables and runs every conformance file.
 | Glyph missing everywhere | `.notdef` of the primary face |
 | A family-list style whose collection has no face that loads, so no primary face | Its text lays out without glyphs, advance, or line height: lines, cursors, carets, and re-breaking work, and nothing is drawn |
 | Outline over a limit (composite depth, visits, points, decoder work, or charstring operations), a flattening past 2²¹ points (`MAX_FLATTENED`: the heaviest glyph of the test data's real fonts samples 45,518 at 4096 px per em and 547,086 at 2²⁰ px, where its raster spans 648,561 px, within the 2²⁰ px raster side past which a glyph draws nothing), or a fill past its size's [fill-work limit](#rasterisation) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit; `FaceInstance::polygons` returns the error and leaves its polygons as they were |
-| COLR or SVG over limits | Monochrome outline |
+| COLR or SVG over limits | Monochrome outline, one log line naming the glyph each time its picture is abandoned |
 | Stroke past its limits (2¹⁸ vertices, 2²⁰ points, 2²⁰ dash steps), or a stroke's or path's fill past 4 times the [fill-work limit](#rasterisation) of the size it draws at | Empty outline |
-| Atlas full of glyphs used this frame | Remaining coverage glyphs drawn through sparse strips, and remaining colour glyphs from a per-frame image |
+| Atlas full of glyphs used this frame | Remaining coverage glyphs drawn through sparse strips, EBDT bitmaps from a per-frame coverage image, and remaining colour glyphs from a per-frame image |
 | Corrupt index cache | Discarded and rebuilt |
 | Malformed or mismatched shared-cache strike | Ignored; the glyph is rasterised privately |
 
@@ -1145,6 +1151,17 @@ lowered. What the rows count beyond their names:
   match the same cells and coverage bit for bit: on an AMD Radeon RX 9070 XT
   (RADV 26.3.2, Linux 7.3.8), all 180 batches, 7553 jobs, with no kernel log
   message; no other device has run them.
+- **Atlas:** COLRv1, COLRv0, SVG-in-OpenType, CBDT, and sbix glyphs of
+  hand-built faces, at four phases and at their strikes' sizes and scaled,
+  and EBDT bitmaps, draw through the atlas into entries, when inserted and
+  when found a frame later, exactly as rendered directly; keys part text
+  colours a picture reads, sizes, phases, palettes, fitting modes, and the
+  embedded-bitmap setting; a picture or outline past an entry draws on its
+  own; with its pages full and used, a frame draws its last glyphs on their
+  own and keeps every entry it drew, and the next frame evicts. Every colour
+  glyph of Noto Color Emoji's COLRv1 and CBDT builds at 20 px per em, off the
+  pixel grid, is given to upload with its direct render's pixels and origin
+  and is found in its entry the next frame.
 - **Colour glyphs:** googlefonts/color-fonts' COLRv1 test fonts, static and
   variable, with and without a `ClipList`, every glyph at the default and each
   axis extreme, against an `f64` evaluation of the COLR rendering rules of the

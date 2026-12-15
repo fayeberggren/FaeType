@@ -1,0 +1,660 @@
+//! Glyphs drawn through the atlas into pages this test keeps on the CPU:
+//! every colour format, `EBDT` bitmaps, and outlines against their direct
+//! renders, keys kept apart, fallbacks, pictures and outlines larger than
+//! an entry, and eviction around the entries a frame draws.
+
+use std::sync::Arc;
+
+use super::*;
+use crate::atlas::{PAGE, Slot};
+use crate::bitmap::tests::{cbdt_face, format17, sbix_face, small, solid, strikes, variable};
+use crate::color::tests::{P, colr, cpal, face as color_face, svg_table};
+use crate::raster::{CpuRasterizer, rasterize};
+use crate::tables::tests::Bytes;
+
+/// What a glyph shows: texels of `kind`, `width` × `height`, rows from the
+/// top, from `origin` pixels off the pen's whole pixel, and the entry they
+/// lie in, if any.
+#[derive(Debug, PartialEq, Eq)]
+struct Shown {
+    kind: Kind,
+    origin: [i32; 2],
+    width: u32,
+    height: u32,
+    texels: Vec<u8>,
+    slot: Option<Slot>,
+}
+
+impl Shown {
+    /// Itself without its entry, to compare with a direct render.
+    fn pixels(mut self) -> Shown {
+        self.slot = None;
+        self
+    }
+}
+
+fn bytes(kind: Kind) -> usize {
+    match kind {
+        Kind::Coverage => 1,
+        Kind::Color => 4,
+    }
+}
+
+/// The caller's side of an atlas: its pages' texels, filled as each draw
+/// asks, the pages it may add of each kind, and what drawing takes.
+struct Pages {
+    atlas: GlyphCache,
+    texels: Vec<Vec<u8>>,
+    /// The pages of each kind the device makes before it refuses.
+    room: [usize; 2],
+    /// The pages cleared since the frame began.
+    cleared: Vec<usize>,
+    scratch: Scratch,
+    lines: Vec<Line>,
+    cpu: CpuRasterizer,
+}
+
+impl Pages {
+    fn new(room: [usize; 2]) -> Pages {
+        Pages {
+            atlas: GlyphCache::new(),
+            texels: Vec::new(),
+            room,
+            cleared: Vec::new(),
+            scratch: Scratch::default(),
+            lines: Vec::new(),
+            cpu: CpuRasterizer::default(),
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        self.atlas.begin_frame();
+        self.cleared.clear();
+    }
+
+    /// `glyph` of `instance` drawn through the atlas in `style`, its
+    /// outline drawn when it reports one, and what it shows.
+    fn draw(&mut self, instance: &FaceInstance, glyph: u16, style: &GlyphStyle) -> Option<Shown> {
+        let room = self.room;
+        let mut held = [0; 2];
+        for page in 0..self.atlas.pages() {
+            held[usize::from(self.atlas.kind(page) == Kind::Color)] += 1;
+        }
+        let mut added = Vec::new();
+        let mut create = |index: usize, kind: Kind| {
+            let of = usize::from(kind == Kind::Color);
+            let fits = held[of] < room[of];
+            if fits {
+                held[of] += 1;
+                added.push((index, kind));
+            }
+            fits
+        };
+        let atlas = &mut self.atlas;
+        let drawn = match atlas.glyph(instance, glyph, style, &mut self.scratch, &mut create) {
+            Drawn::Outline(outline) => {
+                self.lines.clear();
+                atlas.outline(&outline, &mut self.scratch, &mut self.lines, &mut create)
+            }
+            drawn => drawn,
+        };
+        for (index, kind) in added {
+            assert_eq!(index, self.texels.len());
+            self.texels
+                .push(vec![0; (PAGE * PAGE) as usize * bytes(kind)]);
+        }
+        for &page in self.atlas.cleared() {
+            if !self.cleared.contains(&page) {
+                self.texels[page].fill(0);
+                self.cleared.push(page);
+            }
+        }
+        match drawn {
+            Drawn::Nothing => None,
+            Drawn::Outline(_) => unreachable!("the outline was drawn"),
+            Drawn::Entry(slot) => Some(self.read(slot)),
+            Drawn::Upload { slot, pixels } => {
+                self.write(slot, &pixels);
+                Some(self.read(slot))
+            }
+            Drawn::Rasterise {
+                slot,
+                lines,
+                supersample,
+            } => {
+                let (width, height) = (slot.width, slot.height);
+                let mut out = vec![0; (width * height) as usize];
+                let lines = &self.lines[lines];
+                let rule = FillRule::NonZero;
+                let at = [0, 0];
+                let stride = width as usize;
+                self.cpu.fill(
+                    width,
+                    height,
+                    rule,
+                    supersample,
+                    0,
+                    lines,
+                    at,
+                    &mut out,
+                    stride,
+                );
+                self.write(slot, &out);
+                Some(self.read(slot))
+            }
+            Drawn::Strips(raster) => {
+                let mut out = vec![0; (raster.width * raster.height) as usize];
+                let stride = raster.width as usize;
+                self.scratch.strips().draw(&mut self.cpu, &mut out, stride);
+                Some(Shown {
+                    kind: Kind::Coverage,
+                    origin: [raster.x, raster.y],
+                    width: raster.width,
+                    height: raster.height,
+                    texels: out,
+                    slot: None,
+                })
+            }
+            Drawn::Image(image) => Some(Shown {
+                kind: image.kind,
+                origin: image.origin,
+                width: image.width,
+                height: image.height,
+                texels: image.pixels,
+                slot: None,
+            }),
+        }
+    }
+
+    /// Copies `pixels` into `slot`. O(slot texels).
+    fn write(&mut self, slot: Slot, pixels: &[u8]) {
+        let size = bytes(self.atlas.kind(slot.page));
+        let row = slot.width as usize * size;
+        assert_eq!(pixels.len(), row * slot.height as usize);
+        for (y, line) in pixels.chunks(row).enumerate() {
+            let at = ((slot.y as usize + y) * PAGE as usize + slot.x as usize) * size;
+            self.texels[slot.page][at..at + row].copy_from_slice(line);
+        }
+    }
+
+    /// The texels of `slot`, and the empty gutter around it. O(slot
+    /// texels).
+    fn read(&self, slot: Slot) -> Shown {
+        let kind = self.atlas.kind(slot.page);
+        let size = bytes(kind);
+        let page = &self.texels[slot.page];
+        let texel = |x: u32, y: u32| {
+            let at = (y as usize * PAGE as usize + x as usize) * size;
+            &page[at..at + size]
+        };
+        let mut texels = Vec::new();
+        for y in slot.y..slot.y + slot.height {
+            for x in slot.x..slot.x + slot.width {
+                texels.extend_from_slice(texel(x, y));
+            }
+        }
+        for x in slot.x - 1..=slot.x + slot.width {
+            for y in [slot.y - 1, slot.y + slot.height] {
+                assert!(texel(x, y).iter().all(|&v| v == 0), "a gutter texel");
+            }
+        }
+        for y in slot.y..slot.y + slot.height {
+            for x in [slot.x - 1, slot.x + slot.width] {
+                assert!(texel(x, y).iter().all(|&v| v == 0), "a gutter texel");
+            }
+        }
+        Shown {
+            kind,
+            origin: slot.origin,
+            width: slot.width,
+            height: slot.height,
+            texels,
+            slot: Some(slot),
+        }
+    }
+}
+
+/// A text colour the foreground paints take.
+const FOREGROUND: Color = [0.2, 0.6, 0.9, 0.8];
+
+/// `size` quarter pixels per em at `phase`, unfitted, palette 0, the test
+/// foreground, embedded bitmaps on.
+fn style(size: u32, phase: u8) -> GlyphStyle {
+    GlyphStyle {
+        size,
+        phase,
+        fit: Mode::None,
+        palette: 0,
+        foreground: FOREGROUND,
+        embedded_bitmap: EmbeddedBitmap::default(),
+    }
+}
+
+/// The glyph's colour presentation drawn directly, as the atlas places it.
+fn direct_color(instance: &FaceInstance, glyph: u16, style: &GlyphStyle) -> Option<Shown> {
+    let offset = offset(style.phase);
+    let color_style = color::Style {
+        size: style.size as f32 / 4.0,
+        phase: offset,
+        palette: style.palette,
+        foreground: style.foreground,
+    };
+    let shown = |origin, width, height, texels| Shown {
+        kind: Kind::Color,
+        origin,
+        width,
+        height,
+        texels,
+        slot: None,
+    };
+    match color::render(instance, glyph, &color_style, &mut Scratch::default()).unwrap() {
+        Rendered::Picture(p) => Some(shown(
+            [p.x, p.y],
+            p.picture.width,
+            p.picture.height,
+            p.picture.pixels,
+        )),
+        Rendered::Bitmap(b) => Some(shown(
+            [
+                (offset[0] + b.left).round() as i32,
+                (offset[1] - b.top).round() as i32,
+            ],
+            b.width,
+            b.height,
+            b.pixels,
+        )),
+        other => panic!("glyph {glyph} draws {other:?}"),
+    }
+}
+
+/// The glyph's outline coverage drawn directly by the CPU executor.
+fn direct_outline(instance: &FaceInstance, glyph: u16, style: &GlyphStyle) -> Option<Shown> {
+    let mut lines = Vec::new();
+    let size = style.size as f32 / 4.0;
+    let offset = offset(style.phase);
+    let scratch = &mut Scratch::default();
+    let drawn = instance.raster(glyph, size, offset, style.fit, scratch, &mut lines)?;
+    let raster = drawn.raster;
+    Some(Shown {
+        kind: Kind::Coverage,
+        origin: [raster.x, raster.y],
+        width: raster.width,
+        height: raster.height,
+        texels: rasterize(
+            raster.width,
+            raster.height,
+            FillRule::NonZero,
+            drawn.overlap,
+            &lines,
+        ),
+        slot: None,
+    })
+}
+
+/// Draws each glyph of `glyphs` at each size and phase twice, a frame
+/// apart: the first draw fills a new entry, the second finds it, and both
+/// show what `direct` draws.
+fn same_as_direct(
+    instance: &FaceInstance,
+    glyphs: &[u16],
+    sizes: &[u32],
+    direct: impl Fn(&FaceInstance, u16, &GlyphStyle) -> Option<Shown>,
+) -> usize {
+    let mut pages = Pages::new([8, 4]);
+    let mut drawn = 0;
+    for &glyph in glyphs {
+        for &size in sizes {
+            for phase in [0, 1, 6, 15] {
+                let style = style(size, phase);
+                let expected = direct(instance, glyph, &style)
+                    .unwrap_or_else(|| panic!("glyph {glyph} draws at {size}"));
+                pages.begin_frame();
+                let first = pages.draw(instance, glyph, &style).unwrap();
+                assert!(first.slot.is_some(), "glyph {glyph} at {size} in an entry");
+                pages.begin_frame();
+                let again = pages.draw(instance, glyph, &style).unwrap();
+                assert_eq!(again.slot, first.slot);
+                assert_eq!(first.pixels(), expected, "glyph {glyph} at {size}");
+                assert_eq!(again.pixels(), expected);
+                drawn += 1;
+            }
+        }
+    }
+    drawn
+}
+
+/// A face whose glyph 1 is a blue square of COLRv1, glyph 2 a half-em
+/// square in the text colour at half alpha, and glyph 3 COLRv0's red
+/// square under a half-transparent green one.
+fn colr_face() -> FaceInstance {
+    let table = colr(
+        &[
+            (1, P::Glyph(1, Box::new(P::Solid(2, 0x4000)))),
+            (2, P::Glyph(2, Box::new(P::Solid(0xFFFF, 0x2000)))),
+        ],
+        &[],
+        &[],
+        &[(3, 0, 2)],
+        &[(1, 0), (2, 1)],
+    );
+    color_face(&[(b"COLR", table), (b"CPAL", cpal())])
+}
+
+const SVG_GLYPHS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg">
+  <rect id="glyph1" x="0" y="-1000" width="1000" height="1000"
+        fill="var(--color0, yellow)"/>
+  <g id="glyph3">
+    <rect x="0" y="-1000" width="500" height="1000" fill="currentColor"/>
+    <circle cx="750" cy="-500" r="200" fill="var(--color1)"/>
+  </g>
+</svg>"##;
+
+/// A face whose glyphs 1 and 3 are SVG documents' elements, glyph 3 in the
+/// text colour, and whose glyph 2 has only its outline.
+fn svg_face() -> FaceInstance {
+    let svg = svg_table(&[(1, 1, SVG_GLYPHS), (3, 3, SVG_GLYPHS)]);
+    color_face(&[(b"SVG ", svg), (b"CPAL", cpal())])
+}
+
+fn instance(face: crate::face::Face) -> FaceInstance {
+    FaceInstance::new(Arc::new(face), &[])
+}
+
+/// A face whose glyph 1 is a CBDT strike's 4 × 4 red square at 20 px per
+/// em, 1 px right of the pen and 3 px above the baseline.
+fn cbdt() -> FaceInstance {
+    let red = solid(4, 4, [255, 0, 0]);
+    let strike = vec![variable(1, 17, vec![(1, format17(4, 4, 1, 3, 5, &red))])];
+    instance(cbdt_face(vec![(20, 32, strike)]))
+}
+
+/// A face whose glyph 1 is an sbix strike's 4 × 4 green square at 20 px
+/// per em, offset from its outline's lower left.
+fn sbix() -> FaceInstance {
+    let mut records = vec![None; 8];
+    records[1] = Some(([3, -1], *b"png ", solid(4, 4, [0, 255, 0])));
+    instance(sbix_face(1, &[(20, records)]))
+}
+
+/// A face whose glyph 2, a half-em square, is a 3 × 2 monochrome `EBDT`
+/// bitmap at 12 px per em, and whose glyph 1, a square, has no bitmap.
+fn ebdt() -> FaceInstance {
+    let mut two = Bytes::default();
+    small(&mut two, 3, 2, 1, 2, 4);
+    two.u8(0b1010_0000).u8(0b0100_0000);
+    let strike = vec![variable(1, 1, vec![(2, two.0)])];
+    let (eblc, ebdt) = strikes(2, vec![(12, 1, strike)]);
+    color_face(&[(b"EBDT", ebdt), (b"EBLC", eblc)])
+}
+
+#[test]
+fn every_colour_format_draws_through_the_atlas_as_rendered_directly() {
+    // COLRv1, with and without the text colour, and COLRv0.
+    let drawn = same_as_direct(&colr_face(), &[1, 2, 3], &[40, 81], direct_color);
+    assert_eq!(drawn, 24);
+    // SVG-in-OpenType, with the palette and the text colour.
+    same_as_direct(&svg_face(), &[1, 3], &[40, 97], direct_color);
+    // CBDT and sbix at their strike's size and scaled, placed at the whole
+    // pixel nearest their position.
+    same_as_direct(&cbdt(), &[1], &[80, 120], direct_color);
+    same_as_direct(&sbix(), &[1], &[80, 122], direct_color);
+    // A glyph of a colour face without a colour presentation draws its
+    // outline's coverage.
+    same_as_direct(&svg_face(), &[2], &[40], direct_outline);
+}
+
+#[test]
+fn ebdt_bitmaps_draw_as_coverage_entries_at_their_strike_size() {
+    let face = ebdt();
+    let direct = |instance: &FaceInstance, glyph, style: &GlyphStyle| {
+        let offset = offset(style.phase);
+        let ppem = style.size as f32 / 4.0;
+        let b = bitmap::coverage_glyph(instance.face(), glyph, ppem, style.embedded_bitmap)?;
+        Some(Shown {
+            kind: Kind::Coverage,
+            origin: [
+                (offset[0] + b.left as f32).round() as i32,
+                (offset[1] - b.top as f32).round() as i32,
+            ],
+            width: b.width,
+            height: b.height,
+            texels: b.coverage,
+            slot: None,
+        })
+    };
+    same_as_direct(&face, &[2], &[48], direct);
+    // A glyph without a bitmap, and other sizes, draw outlines.
+    same_as_direct(&face, &[1], &[48], direct_outline);
+    same_as_direct(&face, &[2], &[52, 50], direct_outline);
+    // With the setting off, glyph 2 draws its outline, and glyph 1 its
+    // outline under a key apart from the one where bitmaps replace
+    // outlines.
+    let mut pages = Pages::new([8, 4]);
+    pages.begin_frame();
+    let off = GlyphStyle {
+        embedded_bitmap: EmbeddedBitmap(false),
+        ..style(48, 0)
+    };
+    let bitmap = pages.draw(&face, 2, &style(48, 0)).unwrap();
+    let outline = pages.draw(&face, 2, &off).unwrap();
+    assert_ne!(bitmap.slot, outline.slot);
+    assert_eq!(outline.pixels(), direct_outline(&face, 2, &off).unwrap());
+    let on = pages.draw(&face, 1, &style(48, 0)).unwrap();
+    let outline = pages.draw(&face, 1, &off).unwrap();
+    assert_ne!(on.slot, outline.slot);
+    assert_eq!(on.texels, outline.texels);
+    assert_eq!(pages.draw(&face, 1, &style(48, 0)).unwrap().slot, on.slot);
+}
+
+/// Keys part what draws differently: a glyph that reads the text colour
+/// per colour, one that does not across colours, and every glyph per
+/// size, phase, and fitting mode.
+#[test]
+fn keys_part_text_colours_sizes_phases_and_fitting_modes() {
+    let face = colr_face();
+    let mut pages = Pages::new([8, 4]);
+    pages.begin_frame();
+    let red = GlyphStyle {
+        foreground: [1.0, 0.0, 0.0, 1.0],
+        ..style(40, 0)
+    };
+    let blue = GlyphStyle {
+        foreground: [0.0, 0.0, 1.0, 1.0],
+        ..style(40, 0)
+    };
+    // Glyph 1 ignores the text colour: one entry for both.
+    let plain = pages.draw(&face, 1, &red).unwrap();
+    assert_eq!(pages.draw(&face, 1, &blue).unwrap(), plain);
+    // Glyph 2 reads it: an entry each, each found again.
+    let reds = pages.draw(&face, 2, &red).unwrap();
+    let blues = pages.draw(&face, 2, &blue).unwrap();
+    assert_ne!(reds.slot, blues.slot);
+    assert_ne!(reds.texels, blues.texels);
+    assert_eq!(pages.draw(&face, 2, &red).unwrap(), reds);
+    assert_eq!(pages.draw(&face, 2, &blue).unwrap(), blues);
+    // Sizes and phases.
+    let mut slots = vec![plain.slot];
+    for (size, phase) in [(44, 0), (40, 1), (40, 4)] {
+        let shown = pages.draw(&face, 1, &style(size, phase)).unwrap();
+        assert!(!slots.contains(&shown.slot));
+        slots.push(shown.slot);
+    }
+    // A coverage glyph per fitting mode.
+    let latin = FaceInstance::new(crate::test_fonts::bundled()[2].clone(), &[]);
+    let a = latin.glyph('a').unwrap();
+    let unfitted = pages.draw(&latin, a, &style(64, 0)).unwrap();
+    let light = GlyphStyle {
+        fit: Mode::Light,
+        ..style(64, 0)
+    };
+    let fitted = pages.draw(&latin, a, &light).unwrap();
+    assert_ne!(unfitted.slot, fitted.slot);
+    assert_eq!(
+        fitted.clone_pixels(),
+        direct_outline(&latin, a, &light).unwrap()
+    );
+    assert_eq!(pages.draw(&latin, a, &style(64, 0)).unwrap(), unfitted);
+    // The palette, even one past the face's, which draws as palette 0.
+    let other = GlyphStyle {
+        palette: 1,
+        ..style(40, 0)
+    };
+    let shown = pages.draw(&face, 1, &other).unwrap();
+    assert_ne!(shown.slot, plain.slot);
+    assert_eq!(shown.texels, plain.texels);
+}
+
+impl Shown {
+    fn clone_pixels(&self) -> Shown {
+        Shown {
+            slot: None,
+            texels: self.texels.clone(),
+            ..*self
+        }
+    }
+}
+
+/// A colour glyph past a limit draws its outline under its own key, found
+/// in the next frame; one that paints nothing draws nothing; one whose
+/// bitmaps all fail without an outline draws `.notdef`'s.
+#[test]
+fn colour_glyphs_fall_back_as_the_design_says() {
+    let mut deep = P::Glyph(2, Box::new(P::Solid(0, 0x4000)));
+    for _ in 0..63 {
+        deep = P::Translate(0, 0, Box::new(deep));
+    }
+    let table = colr(&[(1, deep), (2, P::Solid(0, 0x4000))], &[], &[], &[], &[]);
+    let face = color_face(&[(b"COLR", table), (b"CPAL", cpal())]);
+    let mut pages = Pages::new([8, 4]);
+    pages.begin_frame();
+    let outline = pages.draw(&face, 1, &style(40, 0)).unwrap();
+    assert_eq!(outline.kind, Kind::Coverage);
+    assert_eq!(
+        outline.clone_pixels(),
+        direct_outline(&face, 1, &style(40, 0)).unwrap()
+    );
+    pages.begin_frame();
+    let mut scratch = Scratch::default();
+    let found = pages
+        .atlas
+        .glyph(&face, 1, &style(40, 0), &mut scratch, &mut |_, _| true);
+    assert!(matches!(found, Drawn::Entry(slot) if Some(slot) == outline.slot));
+    // An unbounded graph without a clip box.
+    assert_eq!(pages.draw(&face, 2, &style(40, 0)), None);
+    // A corrupt CBDT image for a glyph without an outline: `.notdef`'s
+    // outline under the glyph's own key.
+    let mut corrupt = solid(4, 4, [255, 0, 0]);
+    let last = corrupt.len() - 20;
+    corrupt[last] ^= 0xff;
+    let strike = vec![variable(
+        1,
+        17,
+        vec![(2, format17(4, 4, 0, 4, 4, &corrupt))],
+    )];
+    let face = instance(cbdt_face(vec![(20, 32, strike)]));
+    let drawn = pages
+        .atlas
+        .glyph(&face, 2, &style(80, 0), &mut scratch, &mut |_, _| true);
+    let Drawn::Outline(outline) = drawn else {
+        panic!("{drawn:?}");
+    };
+    assert_eq!(outline.glyph, 0);
+    assert!(matches!(outline.key(), Key::Glyph { glyph: 2, .. }));
+}
+
+/// A picture larger than an entry draws as an image of its own size each
+/// time, and an outline larger than one as strips, never inserted.
+#[test]
+fn pictures_and_outlines_past_an_entry_draw_this_frame_alone() {
+    let face = colr_face();
+    let mut pages = Pages::new([8, 4]);
+    pages.begin_frame();
+    let large = style(1200, 2);
+    for _ in 0..2 {
+        let shown = pages.draw(&face, 1, &large).unwrap();
+        assert_eq!(shown.slot, None);
+        assert_eq!(shown.width, 301);
+        assert_eq!(shown, direct_color(&face, 1, &large).unwrap());
+    }
+    let latin = FaceInstance::new(crate::test_fonts::bundled()[1].clone(), &[]);
+    let large = style(1600, 2);
+    for c in ['W', 'g', '&'] {
+        let glyph = latin.glyph(c).unwrap();
+        let shown = pages.draw(&latin, glyph, &large).unwrap();
+        assert_eq!(shown.slot, None);
+        assert!(shown.width > MAX_ENTRY || shown.height > MAX_ENTRY);
+        assert_eq!(shown, direct_outline(&latin, glyph, &large).unwrap());
+    }
+    assert_eq!(pages.atlas.pages(), 0);
+}
+
+/// With one page of each kind that the frame has filled, a glyph that
+/// finds no room draws this frame alone, a colour glyph as an image and an
+/// outline as strips, and every entry the frame drew stays; the next frame
+/// clears the page for a new entry.
+#[test]
+fn eviction_keeps_the_entries_the_frame_drew() {
+    let face = colr_face();
+    let latin = FaceInstance::new(crate::test_fonts::bundled()[3].clone(), &[]);
+    let glyphs: Vec<u16> = ('A'..='Z')
+        .chain('a'..='z')
+        .filter_map(|c| latin.glyph(c))
+        .collect();
+    let mut pages = Pages::new([1, 1]);
+    pages.begin_frame();
+    // Squares of 250 to 256 px fill the colour page.
+    let mut colour = Vec::new();
+    let image = (0u8..96).find_map(|n| {
+        let style = style(1000, n % 16);
+        let style = GlyphStyle {
+            size: 1000 + u32::from(n / 16) * 4,
+            ..style
+        };
+        let shown = pages.draw(&face, 1, &style).unwrap();
+        if shown.slot.is_none() {
+            return Some((style, shown));
+        }
+        colour.push((style, shown));
+        None
+    });
+    let (full, shown) = image.expect("a full page");
+    assert!(colour.len() >= 49 && shown.width <= MAX_ENTRY && shown.height <= MAX_ENTRY);
+    assert_eq!(shown, direct_color(&face, 1, &full).unwrap());
+    // Glyphs at 220 px fill the coverage page, then draw as strips.
+    let mut coverage = Vec::new();
+    let keys = (0..4).flat_map(|phase| glyphs.iter().map(move |&glyph| (glyph, phase)));
+    let strips = keys.into_iter().find_map(|(glyph, phase)| {
+        let style = style(880, phase);
+        let shown = pages.draw(&latin, glyph, &style)?;
+        if shown.slot.is_none() {
+            return Some((glyph, style, shown));
+        }
+        coverage.push((glyph, style, shown));
+        None
+    });
+    let (glyph, full, shown) = strips.expect("a full page");
+    assert!(shown.width <= MAX_ENTRY && shown.height <= MAX_ENTRY);
+    assert_eq!(shown, direct_outline(&latin, glyph, &full).unwrap());
+    // Every entry drawn this frame is still there, in its slot.
+    for (style, shown) in &colour {
+        assert_eq!(pages.draw(&face, 1, style).as_ref(), Some(shown));
+    }
+    for (glyph, style, shown) in &coverage {
+        assert_eq!(pages.draw(&latin, *glyph, style).as_ref(), Some(shown));
+    }
+    assert_eq!(pages.atlas.cleared(), [0, 1]);
+    // The next frame evicts the colour page for a new entry, and the old
+    // ones are drawn anew.
+    pages.begin_frame();
+    let fresh = style(900, 0);
+    let entry = pages.draw(&face, 1, &fresh).unwrap();
+    let page = colour[0].1.slot.unwrap().page;
+    assert_eq!(entry.slot.unwrap().page, page);
+    assert_eq!(pages.atlas.cleared(), [page]);
+    assert_eq!(entry.pixels(), direct_color(&face, 1, &fresh).unwrap());
+    let refuse = &mut |_, _| false;
+    let drawn = pages
+        .atlas
+        .glyph(&face, 1, &colour[0].0, &mut Scratch::default(), refuse);
+    assert!(matches!(drawn, Drawn::Upload { slot, .. } if slot.page == page));
+}

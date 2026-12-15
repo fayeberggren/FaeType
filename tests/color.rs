@@ -47,6 +47,13 @@
 //! passes 4096 px a side draws no picture and is passed over. It prints
 //! its own count and the least margin at each size.
 //!
+//! **Atlas.** Every colour glyph of Noto Color Emoji's COLRv1 and CBDT
+//! builds, drawn through a `GlyphCache` at 20 px per em with the pen a
+//! quarter pixel right of and half a pixel below the grid, must be given
+//! to upload in a new entry of a colour page with the pixels and origin of
+//! its direct render, a bitmap at the whole pixel nearest its position,
+//! and be found in that entry in the next frame.
+//!
 //! A suite whose data is absent prints "not run".
 
 use std::borrow::Cow;
@@ -56,6 +63,8 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use faetype::atlas::{Drawn, GlyphCache, GlyphStyle, Kind};
+use faetype::bitmap::EmbeddedBitmap;
 use faetype::color::colr::MAX_DECODE_WORK;
 use faetype::color::{self, ColorPicture, Rendered, Style};
 use faetype::face::{Face, FaceInstance, Scratch};
@@ -1528,6 +1537,102 @@ fn compare(
     Ok(())
 }
 
+/// The emoji fonts the atlas check draws.
+const ATLAS_FONTS: [&str; 2] = [
+    "noto-emoji/fonts/Noto-COLRv1.ttf",
+    "noto-emoji/fonts/NotoColorEmoji.ttf",
+];
+
+/// Draws every colour glyph of each of [`ATLAS_FONTS`] through an atlas, a
+/// thread per font, against its direct render: the names of fonts absent.
+/// O(g) renders for g glyphs.
+fn atlas(data: &Path, report: &mut Report) -> Vec<String> {
+    let style = GlyphStyle {
+        size: 80,
+        phase: 1 | 2 << 2,
+        fit: faetype::fit::Mode::None,
+        palette: 0,
+        foreground: FOREGROUND,
+        embedded_bitmap: EmbeddedBitmap::default(),
+    };
+    let direct_style = Style {
+        size: 20.0,
+        ..STYLE
+    };
+    let results = std::thread::scope(|scope| {
+        let workers: Vec<_> = ATLAS_FONTS
+            .iter()
+            .map(|name| {
+                scope.spawn(move || {
+                    let face = open(&data.join(name))?;
+                    let instance = FaceInstance::new(face, &[]);
+                    Some(atlas_font(name, &instance, &style, &direct_style))
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut not_run = Vec::new();
+    for (name, result) in ATLAS_FONTS.iter().zip(results) {
+        match result {
+            Some(font) => {
+                report.passed += font.passed;
+                report.failed.extend(font.failed);
+            }
+            None => not_run.push(format!("atlas: {name} is absent")),
+        }
+    }
+    not_run
+}
+
+/// [`atlas`] of one font. O(g) renders for g glyphs.
+fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &Style) -> Report {
+    let mut report = Report::default();
+    let mut cache = GlyphCache::new();
+    let mut scratch = Scratch::default();
+    let create = &mut |_, kind| kind == Kind::Color;
+    let mut entries = Vec::new();
+    cache.begin_frame();
+    for glyph in 0..instance.face().glyph_count {
+        let expected = match color::render(instance, glyph, direct, &mut scratch) {
+            Ok(Rendered::Picture(p)) => (p.picture.pixels, [p.x, p.y]),
+            Ok(Rendered::Bitmap(b)) => {
+                let origin = [(0.25 + b.left).round() as i32, (0.5 - b.top).round() as i32];
+                (b.pixels, origin)
+            }
+            _ => continue,
+        };
+        let what = format!("{name} glyph {glyph}");
+        report.check(
+            match cache.glyph(instance, glyph, style, &mut scratch, create) {
+                Drawn::Upload { slot, pixels }
+                    if pixels == expected.0 && slot.origin == expected.1 =>
+                {
+                    entries.push((glyph, slot));
+                    Ok(())
+                }
+                Drawn::Upload { .. } => Err(format!("{what}: pixels or origin differ")),
+                _ => Err(format!("{what}: not a new entry")),
+            },
+        );
+    }
+    cache.begin_frame();
+    for (glyph, slot) in entries {
+        report.check(
+            match cache.glyph(instance, glyph, style, &mut scratch, create) {
+                Drawn::Entry(found) if found == slot && cache.kind(slot.page) == Kind::Color => {
+                    Ok(())
+                }
+                _ => Err(format!("{name} glyph {glyph} not found in its entry")),
+            },
+        );
+    }
+    report
+}
+
 fn main() -> ExitCode {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let data = root.join("target/data");
@@ -1535,6 +1640,8 @@ fn main() -> ExitCode {
     let mut not_run = Vec::new();
     not_run.extend(graphs(&data, &mut report));
     not_run.extend(variations(&data, &mut report));
+    let mut atlas_report = Report::default();
+    let atlas_not_run = atlas(&data, &mut atlas_report);
     let mut capped = Report::default();
     let (cap_not_run, heaviest) = cap(&data, &mut capped);
     let mut filled = Report::default();
@@ -1572,7 +1679,20 @@ fn main() -> ExitCode {
         let margin = f64::from(1 << 20) / (*share).max(1) as f64;
         println!("color: fills: the heaviest fill keeps a margin of {margin:.1} ({what})");
     }
-    if report.failed.is_empty() && capped.failed.is_empty() && filled.failed.is_empty() {
+    for reason in &atlas_not_run {
+        println!("color: not run: {reason}");
+    }
+    for failure in atlas_report.failed.iter().take(20) {
+        println!("FAILED: {failure}");
+    }
+    println!(
+        "color: atlas: {} passed, {} failed, {} not run",
+        atlas_report.passed,
+        atlas_report.failed.len(),
+        atlas_not_run.len()
+    );
+    let failed = [&report, &capped, &filled, &atlas_report];
+    if failed.iter().all(|report| report.failed.is_empty()) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

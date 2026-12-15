@@ -100,6 +100,9 @@ pub struct Face {
     math: OnceLock<Option<Range<usize>>>,
     /// The `SVG ` table's documents, each parsed on first use.
     svg: OnceLock<crate::color::svg::Documents>,
+    /// The forms its glyphs take besides outlines, found on the first
+    /// glyph drawn through the atlas.
+    formats: OnceLock<crate::atlas::Formats>,
 }
 
 /// Where the tables outlines and metrics read lie in the face's bytes.
@@ -294,6 +297,7 @@ impl Face {
             layout: OnceLock::new(),
             math: OnceLock::new(),
             svg: OnceLock::new(),
+            formats: OnceLock::new(),
         })
     }
 
@@ -319,6 +323,18 @@ impl Face {
     pub(crate) fn svg_documents(&self) -> &crate::color::svg::Documents {
         self.svg
             .get_or_init(|| crate::color::svg::Documents::new(self.font().table(Tag::new(b"SVG "))))
+    }
+
+    /// The forms the face's glyphs take besides their outlines, found on
+    /// the first call. O(as for [`crate::atlas::Formats`]'s reading) once.
+    pub(crate) fn formats(&self) -> &crate::atlas::Formats {
+        self.formats.get_or_init(|| crate::atlas::Formats::of(self))
+    }
+
+    /// Its number among the faces of the process, which its log lines
+    /// name. O(1).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn axes(&self) -> &[Axis] {
@@ -540,9 +556,16 @@ impl Scratch {
 
     /// The strips of the last [`FaceInstance::raster`] with it, which
     /// counted its fill work: the strip path's for a raster larger than an
-    /// atlas entry, and empty for one that fits an entry or draws nothing.
+    /// atlas entry, and empty for one that fits an entry or draws nothing;
+    /// or those the atlas built since, for a glyph it had no room for
+    /// ([`crate::atlas::Drawn::Strips`]).
     pub fn strips(&self) -> &Tiling {
         &self.tiling
+    }
+
+    /// [`Scratch::strips`], to build. O(1).
+    pub(crate) fn strips_mut(&mut self) -> &mut Tiling {
+        &mut self.tiling
     }
 
     /// The stems the last fitted load placed, each its lower and upper

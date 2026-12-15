@@ -18,6 +18,13 @@
 //! Callers hold keys, not slots, so a dropped entry is filled again when
 //! next drawn, never drawn stale. On Linux, a glyph's entry can be filled
 //! from the shared cache (`crate::shared`), which takes the same key.
+//!
+//! [`GlyphCache::glyph`] draws a glyph through the atlas in its face's
+//! order of preference, its colour presentation or its coverage, and
+//! reports what the caller fills, uploads, or draws this frame alone
+//! ([`Drawn`]).
+
+mod glyph;
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -29,6 +36,8 @@ use super::lookup::{Seed, Table};
 use super::raster::{FillRule, Path};
 use super::stroke::Stroked;
 use super::svg::SvgDocument;
+pub(crate) use glyph::Formats;
+pub use glyph::{Drawn, GlyphStyle, Image, Outline};
 
 /// A page's side in pixels.
 pub const PAGE: u32 = 2048;

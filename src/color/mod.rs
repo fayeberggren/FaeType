@@ -16,7 +16,7 @@
 pub mod colr;
 pub mod svg;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::fmt;
 

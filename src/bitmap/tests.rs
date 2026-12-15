@@ -146,7 +146,7 @@ pub(crate) fn jpeg_gray() -> Vec<u8> {
 }
 
 /// A SmallGlyphMetrics record.
-fn small(out: &mut Bytes, width: u8, height: u8, x: i8, y: i8, advance: u8) {
+pub(crate) fn small(out: &mut Bytes, width: u8, height: u8, x: i8, y: i8, advance: u8) {
     out.u8(height).u8(width).u8(x as u8).u8(y as u8).u8(advance);
 }
 
@@ -248,7 +248,7 @@ pub(crate) fn strikes(major: u16, strikes: Vec<(u8, u8, Vec<Subtable>)>) -> (Vec
 
 /// A face of 8 glyphs, without outlines, holding `strikes` in `CBLC` and
 /// `CBDT`.
-fn cbdt_face(list: Vec<(u8, u8, Vec<Subtable>)>) -> Face {
+pub(crate) fn cbdt_face(list: Vec<(u8, u8, Vec<Subtable>)>) -> Face {
     let (cblc, cbdt) = strikes(3, list);
     face(8, false, vec![(b"CBLC", cblc), (b"CBDT", cbdt)])
 }
@@ -495,7 +495,7 @@ fn caps_the_pixels_and_bytes_a_glyph_decodes() {
 
 /// A face of 8 glyphs with outlines and an `sbix` table of `flags` with
 /// `strikes`.
-fn sbix_face(flags: u16, strikes: &[(u16, Vec<TestRecord>)]) -> Face {
+pub(crate) fn sbix_face(flags: u16, strikes: &[(u16, Vec<TestRecord>)]) -> Face {
     face(8, true, vec![(b"sbix", sbix(flags, 8, strikes))])
 }
 

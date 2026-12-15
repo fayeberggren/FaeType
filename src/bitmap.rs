@@ -467,6 +467,28 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found 
     found
 }
 
+/// The sizes, in pixels per em, at which the face's `EBDT` strikes may
+/// replace outlines ([`coverage_glyph`]): those of its square strikes,
+/// sorted and each once; none without `EBLC` and `EBDT` that parse.
+/// O(s log s) for s strikes.
+pub fn coverage_sizes(face: &Face) -> Vec<u8> {
+    let font = face.font();
+    let (Some(eblc), Some(ebdt)) = (font.table(tag::EBLC), font.table(tag::EBDT)) else {
+        return Vec::new();
+    };
+    let (Ok(eblc), Ok(_)) = (Eblc::parse(eblc), Ebdt::parse(ebdt)) else {
+        return Vec::new();
+    };
+    let mut sizes: Vec<u8> = (0..eblc.strike_count())
+        .filter_map(|index| eblc.strike(index).ok())
+        .filter(|strike| strike.ppem_x == strike.ppem_y)
+        .map(|strike| strike.ppem_x)
+        .collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    sizes
+}
+
 /// `glyph` from the face's `EBDT` strike of exactly `ppem` pixels per em,
 /// when `setting` is on; `None` otherwise, or when no such strike has a
 /// record for it that decodes, the face then drawing its outline.

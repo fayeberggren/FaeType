@@ -808,7 +808,7 @@ fn each_clip_box_lookup_counts_four_deltas() {
 
 /// An `SVG ` table whose records map each glyph range to its document,
 /// records naming one slice sharing its bytes.
-fn svg_table(records: &[(u16, u16, &[u8])]) -> Vec<u8> {
+pub(crate) fn svg_table(records: &[(u16, u16, &[u8])]) -> Vec<u8> {
     let mut t = Bytes::default();
     t.u16(0).u32(10).u32(0);
     t.u16(records.len() as u16);
