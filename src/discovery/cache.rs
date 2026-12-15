@@ -510,6 +510,15 @@ fn read_record(
     if axes.0 & !(Axes::WGHT | Axes::WDTH | Axes::SLNT | Axes::ITAL) != 0 {
         return Err(Corrupt("axes"));
     }
+    let color = ColorFormats(bytes[80]);
+    let formats = ColorFormats::COLR_V0
+        | ColorFormats::COLR_V1
+        | ColorFormats::SVG
+        | ColorFormats::CBDT
+        | ColorFormats::SBIX;
+    if color.0 & !formats != 0 {
+        return Err(Corrupt("colour formats"));
+    }
     let (instances, entries) = list(81, INSTANCE_ENTRY, MAX_INSTANCES)?;
     for entry in entries.chunks_exact(INSTANCE_ENTRY) {
         // A finite `f32` has an exponent other than all ones.
@@ -545,7 +554,7 @@ fn read_record(
         oblique,
         bold: flags & 16 != 0,
         axes,
-        color: ColorFormats(bytes[80]),
+        color,
         morx_only: flags & 4 != 0,
         outlines: flags & 8 != 0,
         records: Arc::clone(&file.records),

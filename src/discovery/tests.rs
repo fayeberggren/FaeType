@@ -1112,6 +1112,8 @@ fn rejects_cache_files_past_the_scan_s_limits() {
         i.faces.insert(0, later);
         i.files[0].faces += 1;
     }));
+    // Colour formats no table gives.
+    assert!(rejected(&|i| i.faces[0].color = ColorFormats(32)));
     // Files whose face counts together pass the index's limit, rejected
     // by the count before their faces are looked for.
     let mut counted = index.clone();
