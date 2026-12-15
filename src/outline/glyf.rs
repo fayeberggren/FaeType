@@ -80,12 +80,17 @@ pub struct Source<'a> {
 /// The buffers outline loads reuse.
 #[derive(Debug, Default)]
 pub struct Scratch {
-    /// The loaded glyph's points, each one's flag byte, whose `ON_CURVE`
-    /// bit drawing reads, and its contours' exclusive ends; the points
-    /// also hold a contour drawn as it decodes that starts off its curve.
+    /// The loaded glyph's points and its contours' exclusive ends; the
+    /// points also hold a contour drawn as it decodes that starts off its
+    /// curve.
     points: Vec<Point>,
-    flags: Vec<u8>,
     ends: Vec<usize>,
+    /// Each loaded point's flag byte at its point's index, whose
+    /// `ON_CURVE` bit drawing reads. Past the flags [`read_flags`] wrote
+    /// last lie at least eight bytes of room for its eight-byte stores;
+    /// the buffer keeps its length from load to load, so it fills only
+    /// as it grows.
+    flags: Vec<u8>,
     /// A composite's own points, its component offsets, or an empty
     /// glyph's none, with its phantom points, before deltas.
     own: Vec<Point>,
@@ -168,15 +173,14 @@ fn draw_glyph(
     let data = visit(source, glyph, budget)?;
     if let Some(data) = data.filter(|data| data.contours >= 0 && !varies(source, coords)) {
         scratch.points.clear();
-        scratch.flags.clear();
-        let (streams, x_size) = read_simple(&data, scratch, budget)?;
+        let (streams, x_size, count) = read_simple(&data, scratch, budget)?;
         // Each point moves to the left phantom point before the pen maps
         // it, so implied points lie midway between the moved points.
         let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
         draw_decoded(
             (streams, x_size),
             -left,
-            &scratch.flags,
+            &scratch.flags[..count],
             &scratch.own_ends,
             &mut scratch.points,
             pen,
@@ -184,7 +188,6 @@ fn draw_glyph(
         return Ok(());
     }
     scratch.points.clear();
-    scratch.flags.clear();
     scratch.ends.clear();
     scratch.path.clear();
     let phantoms = load_data(source, glyph, data, coords, 0, scratch, budget)?;
@@ -194,7 +197,8 @@ fn draw_glyph(
             point[0] += shift;
         }
     }
-    draw_loaded(&scratch.points, &scratch.flags, &scratch.ends, pen);
+    let flags = &scratch.flags[..scratch.points.len()];
+    draw_loaded(&scratch.points, flags, &scratch.ends, pen);
     Ok(())
 }
 
@@ -208,7 +212,6 @@ pub fn phantoms(
     scratch: &mut Scratch,
 ) -> Result<[Point; 4]> {
     scratch.points.clear();
-    scratch.flags.clear();
     scratch.ends.clear();
     scratch.path.clear();
     let mut budget = Budget::new(Work::new(MAX_WORK));
@@ -469,9 +472,9 @@ fn phantom_points(own: &[Point]) -> [Point; 4] {
 }
 
 /// Decodes the simple glyph `glyph`, applies its deltas, appends its
-/// points, flags, and contour ends to `scratch`, and returns its phantom
-/// points. O(c + p + g) for c contours, p points, and g units of `gvar`
-/// work, within the limit.
+/// points and contour ends to `scratch`, its flags at its points'
+/// indices, and returns its phantom points. O(c + p + g) for c contours,
+/// p points, and g units of `gvar` work, within the limit.
 fn simple(
     source: &Source,
     glyph: u16,
@@ -481,9 +484,9 @@ fn simple(
     budget: &mut Budget,
 ) -> Result<[Point; 4]> {
     let base = scratch.points.len();
-    let (streams, x_size) = read_simple(data, scratch, budget)?;
+    let (streams, x_size, count) = read_simple(data, scratch, budget)?;
     let points = &mut scratch.points;
-    decode(&scratch.flags[base..], streams, x_size, points);
+    decode(&scratch.flags[base..base + count], streams, x_size, points);
     let total = points.len();
     let [x_min, _, _, y_max] = data.bounds.map(f32::from);
     let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
@@ -508,15 +511,16 @@ fn simple(
 }
 
 /// Reads the contour ends of the simple glyph `data` into
-/// `scratch.own_ends`, counted from its first point, and appends its
-/// points' flags to `scratch.flags`, after those of the points already in
+/// `scratch.own_ends`, counted from its first point, and its points'
+/// flags into `scratch.flags`, after those of the points already in
 /// `scratch.points`; returns its x and y streams, the y stream after the
-/// x stream's `x_size` bytes. O(c + p) for c contours and p points.
+/// x stream's `x_size` bytes, and its point count. O(c + p) for c
+/// contours and p points.
 fn read_simple<'a>(
     data: &glyf::Glyph<'a>,
     scratch: &mut Scratch,
     budget: &mut Budget,
-) -> Result<(&'a [u8], usize)> {
+) -> Result<(&'a [u8], usize, usize)> {
     let contours = data.contours as usize;
     budget.work.charge(contours as u64)?;
     let body = data.body;
@@ -545,30 +549,32 @@ fn read_simple<'a>(
     if at > body.len() {
         return Err(TRUNCATED);
     }
-    scratch.flags.truncate(base);
-    let (at, [x_size, y_size]) = read_flags(body, at, count, &mut scratch.flags)?;
-    if let Some(first) = scratch.flags.get(base) {
+    let (at, [x_size, y_size]) = read_flags(body, at, base, count, &mut scratch.flags)?;
+    if let Some(first) = scratch.flags[base..base + count].first() {
         budget.overlap |= first & OVERLAP_SIMPLE != 0;
     }
     // The x stream follows the flags, and the y stream it.
     let streams = body.get(at..at + x_size + y_size).ok_or(TRUNCATED)?;
-    Ok((streams, x_size))
+    Ok((streams, x_size, count))
 }
 
-/// Appends the `count` flags of the flag stream of `body` at `at` to
-/// `flags`, each flag with its repeats, and returns where the stream ends
-/// and the sizes of the x and y streams after it ([`sizes`]). O(f) for f
-/// flags.
+/// Writes the `count` flags of the flag stream of `body` at `at` into
+/// `flags` from `base`, each flag with its repeats, `flags` grown to hold
+/// eight bytes past them, and returns where the stream ends and the sizes
+/// of the x and y streams after it ([`sizes`]). O(f) for f flags.
 fn read_flags(
     body: &[u8],
     mut at: usize,
+    base: usize,
     count: usize,
     flags: &mut Vec<u8>,
 ) -> Result<(usize, [usize; 2])> {
-    let base = flags.len();
     // Eight bytes past the flags take the eight-byte stores that pass
-    // them and the read of the last eight.
-    flags.resize(base + count + 8, 0);
+    // them and the read of the last eight; bytes an earlier load left are
+    // written over, so only growing fills.
+    if flags.len() < base + count + 8 {
+        flags.resize(base + count + 8, 0);
+    }
     let expanded = &mut flags[base..];
     let mut filled = 0;
     while filled < count {
@@ -619,7 +625,6 @@ fn read_flags(
     let word = u64::from_le_bytes(rest[..8].try_into().expect("eight flags"));
     let [x, y] = sizes(word, LANES & ((1 << (8 * (count % 8))) - 1));
     total = [total[0] + x, total[1] + y];
-    flags.truncate(base + count);
     Ok((at, total.map(|size| size as usize)))
 }
 
@@ -1718,23 +1723,62 @@ pub mod tests {
             (vec![], 0),
         ];
         for (body, count) in cases {
-            let mut flags = vec![0xff; 3];
-            let (at, [x, y]) = read_flags(&body, 0, count, &mut flags).unwrap();
-            let (want, end) = expected(&body, count).unwrap();
-            assert_eq!(&flags[..3], [0xff; 3]);
-            assert_eq!(flags[3..], want);
-            assert_eq!(at, end);
-            let sum = |short, same| {
-                want.iter()
-                    .map(|&flag| size(flag, short, same))
-                    .sum::<usize>()
-            };
-            assert_eq!(x, sum(X_SHORT, X_SAME_OR_POSITIVE));
-            assert_eq!(y, sum(Y_SHORT, Y_SAME_OR_POSITIVE));
+            // After three flags, into room that grows and into room an
+            // earlier load left.
+            for mut flags in [vec![0xff; 3], vec![0xff; count + 40]] {
+                let (at, [x, y]) = read_flags(&body, 0, 3, count, &mut flags).unwrap();
+                let (want, end) = expected(&body, count).unwrap();
+                assert_eq!(&flags[..3], [0xff; 3]);
+                assert_eq!(flags[3..3 + count], want);
+                assert!(flags.len() >= 3 + count + 8);
+                assert_eq!(at, end);
+                let sum = |short, same| {
+                    want.iter()
+                        .map(|&flag| size(flag, short, same))
+                        .sum::<usize>()
+                };
+                assert_eq!(x, sum(X_SHORT, X_SAME_OR_POSITIVE));
+                assert_eq!(y, sum(Y_SHORT, Y_SAME_OR_POSITIVE));
+            }
         }
         // A repeated flag without its count, and too few flags.
-        assert_eq!(read_flags(&[REPEAT], 0, 3, &mut Vec::new()), Err(TRUNCATED));
-        assert_eq!(read_flags(&[0; 4], 0, 5, &mut Vec::new()), Err(TRUNCATED));
+        assert_eq!(
+            read_flags(&[REPEAT], 0, 0, 3, &mut Vec::new()),
+            Err(TRUNCATED)
+        );
+        assert_eq!(
+            read_flags(&[0; 4], 0, 0, 5, &mut Vec::new()),
+            Err(TRUNCATED)
+        );
+    }
+
+    #[test]
+    fn takes_no_overlap_flag_from_an_earlier_load_for_a_glyph_without_points() {
+        // The flags the first glyph leaves in the scratch start with its
+        // overlap bit; the second glyph, of no contours, has no first
+        // flag to carry one.
+        let triangle = vec![(0, 0, true), (10, 0, true), (0, 10, true)];
+        let glyphs = [simple_glyph(&[triangle], true), simple_glyph(&[], false)];
+        let (glyf, loca, hmtx) = tables(&glyphs);
+        let source = Source {
+            glyf: &glyf,
+            loca: Loca::new(&loca, false, 2).unwrap(),
+            hmtx: Metrics::new(&hmtx, 2).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+        let mut scratch = Scratch::default();
+        let mut overlap = |glyph| {
+            let mut out = Vec::new();
+            let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+            let mut work = Work::new(MAX_WORK);
+            outline(&source, glyph, &[], &mut scratch, &mut pen, &mut work)
+                .unwrap()
+                .overlap_flag
+        };
+        assert!(overlap(0));
+        assert!(!overlap(1));
     }
 
     #[test]
