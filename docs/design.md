@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 14 take 1.5 to 9.0 times their ceilings at `x86-64-v3` and 14 take 1.3 to 9.2 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 14 take 1.2 to 8.9 times their ceilings at `x86-64-v3` and 14 take 1.3 to 9.0 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
