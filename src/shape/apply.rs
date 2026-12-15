@@ -493,16 +493,10 @@ impl Context<'_, '_> {
         self.buffer.random_state
     }
 
-    /// Applies lookup `index` at `idx`: its first subtable that applies,
-    /// past those whose digest rules the glyph out. O(subtables × the
-    /// subtable's work).
-    pub fn apply_at(&mut self, index: u16) -> bool {
-        let Some(lookup) = self.t.lookups.get(usize::from(index)) else {
-            return false;
-        };
-        if !lookup.digest.may_have(self.buffer.cur().glyph) {
-            return false;
-        }
+    /// Applies `lookup`, lookup `index`, at `idx`, whose glyph its digest
+    /// may hold: its first subtable that applies, past those whose digest
+    /// rules the glyph out. O(subtables × the subtable's work).
+    pub fn apply_at(&mut self, index: u16, lookup: &LookupInfo) -> bool {
         let kind = lookup.kind;
         if self.t.which == GPOS && kind == 2 {
             return gpos::pair_lookup(self, index, lookup);
@@ -540,12 +534,15 @@ impl Context<'_, '_> {
         let Some(lookup) = self.t.lookups.get(usize::from(index)) else {
             return false;
         };
+        if !lookup.digest.may_have(self.buffer.cur().glyph) {
+            return false;
+        }
         let saved_props = self.s.lookup_props;
         let saved_index = self.s.lookup_index;
         self.s.lookup_index = index;
         self.s.lookup_props = lookup.props;
         self.s.nesting_left -= 1;
-        let applied = self.apply_at(index);
+        let applied = self.apply_at(index, lookup);
         self.s.nesting_left += 1;
         self.s.lookup_index = saved_index;
         self.s.lookup_props = saved_props;
@@ -1126,7 +1123,7 @@ pub fn apply_string(context: &mut Context, index: u16) {
             if context.buffer.idx >= context.buffer.len() {
                 break;
             }
-            if !context.apply_at(index) {
+            if !context.apply_at(index, lookup) {
                 context.buffer.next_glyph();
             }
         }
@@ -1137,7 +1134,7 @@ pub fn apply_string(context: &mut Context, index: u16) {
         context.buffer.idx = context.buffer.len() - 1;
         loop {
             if applies(&context.t, context.buffer.cur()) {
-                context.apply_at(index);
+                context.apply_at(index, lookup);
             }
             if context.buffer.idx == 0 || !context.buffer.successful {
                 break;
