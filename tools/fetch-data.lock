@@ -67,8 +67,7 @@ harfbuzz         git   6aa278829ef3166e0b26fab3781900b30e168410                 
 # tests of tests/outlines.rs and the WOFF seeds of tests/font_fuzz.rs.
 katex            git   613c3da85b083f602c0d5265da0f735ddb728dbb                          https://github.com/KaTeX/KaTeX  /LICENSE /fonts/
 
-# fontTools 4.68.0, which writes the reference bitmaps, COLR instances, and
-# MATH readings.
+# fontTools 4.68.0, which writes the reference bitmaps and MATH readings.
 fonttools        git   e1013ec2fc99ee864e232259f7a7103ba425a80b                          https://github.com/fonttools/fonttools  /LICENSE /Lib/
 
 # STIX Two Math from the STIX fonts' latest release, 2.13 b171, and Latin

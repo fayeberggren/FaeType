@@ -20,11 +20,12 @@
 //! without a clip box must draw nothing, and one abandoned for a picture
 //! past 4096 px a side must reach past it.
 //!
-//! **Variations.** At each axis extreme that fontTools can instance into
-//! a static font (`tools/colr-instances.py`), the variable font's glyphs
-//! must draw as the instance's do, within 6/255 per channel, but for at
-//! most 0.5 % of a glyph's pixels, where fontTools' rounding of instanced
-//! values to whole units moves an edge or a gradient's stop.
+//! **Variations.** At each axis extreme, or halfway to it where HarfBuzz
+//! cannot instance the extreme into a static font that draws alike
+//! (`tools/colr-instances.lua`), the variable font's glyphs must draw as
+//! HarfBuzz's instance's do, within 6/255 per channel, but for at most
+//! 0.5 % of a glyph's pixels, where the instance's rounding of values to
+//! whole units moves an edge or a gradient's stop.
 //!
 //! **Decoding-work cap.** Every colour glyph of Noto Color Emoji's COLRv1
 //! build, of googlefonts/color-fonts' noto, noto_flags, and twemoji
@@ -1343,7 +1344,7 @@ fn cap(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
     (not_run, heaviest)
 }
 
-/// The variable font at each instanced location against fontTools'
+/// The variable font at each instanced location against HarfBuzz's
 /// instance. O(i × g) drawings for i instances and g glyphs.
 fn variations(data: &Path, report: &mut Report) -> Option<String> {
     let dir = data.join("colr-instances");

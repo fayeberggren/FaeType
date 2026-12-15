@@ -5,7 +5,7 @@
 # fetched JPEG into target/data/djpeg/, the system HarfBuzz library's
 # outlines of the HarfBuzz test fonts and tests/fonts/ into
 # target/data/outlines/, fontTools' reading of the HarfBuzz bitmap fonts'
-# strikes into target/data/bitmaps/, fontTools' instances of the variable
+# strikes into target/data/bitmaps/, HarfBuzz's instances of the variable
 # COLRv1 test font into target/data/colr-instances/, and fontTools' reading
 # of the MATH fonts' tables into target/data/math/.
 # Rerunning fetches only what is missing or pinned differently, and
@@ -16,7 +16,8 @@
 # inputs.
 #
 # Needs git, curl, tar, gzip, libjpeg-turbo's djpeg, Python 3, LuaJIT, and
-# the HarfBuzz library; FæType needs none of them.
+# HarfBuzz 14.2 or later with its subset and raster libraries; FæType
+# needs none of them.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -128,9 +129,7 @@ if [ -f "$data/.changed-harfbuzz" ]; then rm -f "$data/outlines/.done"; fi
 for input in harfbuzz fonttools; do
     if [ -f "$data/.changed-$input" ]; then rm -f "$data/bitmaps/.done"; fi
 done
-for input in color-fonts fonttools; do
-    if [ -f "$data/.changed-$input" ]; then rm -f "$data/colr-instances/.done"; fi
-done
+if [ -f "$data/.changed-color-fonts" ]; then rm -f "$data/colr-instances/.done"; fi
 for input in stix-two lm-math harfbuzz fonttools; do
     if [ -f "$data/.changed-$input" ]; then rm -f "$data/math/.done"; fi
 done
@@ -245,15 +244,16 @@ if [ ! -f "$data/bitmaps/.done" ] && [ -d "$data/harfbuzz" ] && [ -d "$data/font
     : > "$data/bitmaps/.done"
 fi
 
-# fontTools' static instances of the variable COLRv1 test font at each
+# HarfBuzz's static instances of the variable COLRv1 test font at each
 # axis's extremes, which tests/color.rs compares FæType's variable paints
 # with.
-if [ ! -f "$data/colr-instances/.done" ] && [ -d "$data/color-fonts" ] && [ -d "$data/fonttools" ]; then
-    echo "writing COLR instances"
-    rm -rf "$data/colr-instances"
-    python3 -I "$root/tools/colr-instances.py" "$data/fonttools/Lib" \
-        "$data/color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf" "$data/colr-instances"
-    : > "$data/colr-instances/.done"
+if [ -d "$data/color-fonts" ] && harfbuzz_stale colr-instances; then
+    echo "writing COLR instances with HarfBuzz $harfbuzz"
+    rm -rf "$data/colr-instances.part"
+    luajit "$root/tools/colr-instances.lua" \
+        "$data/color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf" \
+        "$data/colr-instances.part"
+    harfbuzz_done colr-instances
 fi
 
 # fontTools' reading of the MATH tables of STIX Two Math, Latin Modern

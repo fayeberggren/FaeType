@@ -15,11 +15,12 @@ codecs' [Tests](codecs.md#tests) state what each suite must establish.
    ```
 
    The script needs `git`, `curl`, `tar`, `gzip`, libjpeg-turbo's `djpeg`,
-   Python 3, LuaJIT, and the HarfBuzz library; FæType needs none of them. To
-   fetch only some inputs, name them, such as `tools/fetch-data.sh ucd
-   harfbuzz`. A rerun fetches only what is missing or pinned differently, and
-   rewrites derived data only then, or, for the data HarfBuzz writes, when
-   the system library's version changes.
+   Python 3, LuaJIT, and HarfBuzz 14.2 or later with its subset and raster
+   libraries; FæType needs none of them. To fetch only some inputs, name
+   them, such as `tools/fetch-data.sh ucd harfbuzz`. A rerun fetches only
+   what is missing or pinned differently, and rewrites derived data only
+   then, or, for the data HarfBuzz writes, when the system library's version
+   changes.
 2. Run every suite of the workspace:
 
    ```sh
@@ -105,7 +106,7 @@ uncleared until a reboot.
 | `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, grid fitting (no horizontal movement, at most 1 px vertically), colour glyphs (COLR pictures and colour bitmaps) and colour presence, EBDT bitmaps, metrics, names, and character mapping, and `MATH` tables with stretching | `tests/fonts/`, then `harfbuzz`, `katex`, and `color-fonts` |
 | `tests/fitting.rs` | Grid fitting of 26 faces at 9–23 ppem: movement limits, whole-pixel stems and zones, validation clamps, repeatability; prints refit rates | `katex`, `harfbuzz`, `tests/fonts/` |
 | `tests/math.rs` | `MATH` constants, glyph info, kern lists, constructions, and device tables against fontTools; `stretch` of parentheses, brackets, braces, radicals, and arrows at 20 sizes against assemblies built from the font data | `stix-two`, `lm-math`, `harfbuzz`, the derived `math` |
-| `tests/color.rs` | COLR glyphs against an `f64` evaluation, the variable font against fontTools' instances, and every colour glyph of the emoji fonts within the decoding-work cap at 20, 256, 1024, and 4096 px, and each of its fills and clips within the paint fill-work limit at ten sizes from 8 to 4096 px | `color-fonts`, the derived `colr-instances`, `noto-emoji` |
+| `tests/color.rs` | COLR glyphs against an `f64` evaluation, the variable font against HarfBuzz's instances, and every colour glyph of the emoji fonts within the decoding-work cap at 20, 256, 1024, and 4096 px, and each of its fills and clips within the paint fill-work limit at ten sizes from 8 to 4096 px | `color-fonts`, the derived `colr-instances`, `noto-emoji` |
 | `tests/svg.rs` | resvg's test documents against its reference images within the tolerance model of design.md's Tests; HarfBuzz's SVG-in-OpenType fonts | `resvg`, `harfbuzz` |
 | `tests/svg_fuzz.rs` | Seeded mutation fuzzing of SVG parsing and drawing | `resvg` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools; strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
@@ -179,7 +180,7 @@ checked against its SHA-256 and unpacked when it is a `.tgz` or `.zip` archive.
 | `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/layout.rs`, `tests/simd.rs`, `tests/budgets/` |
 | `resvg` | linebender/resvg 0.50.0: `crates/resvg/tests/tests/`, `resources/` | MIT or Apache-2.0 | `tests/svg.rs`, `tests/svg_fuzz.rs` |
 | `ms-font-tools` | microsoft/font-tools at `27a31fa6e5ba`: `USE/IndicShapingInvalidCluster.txt`; at `9dcd14bcc9d9`: `USE/IndicSyllabicCategory-Additional.txt`, `USE/IndicPositionalCategory-Additional.txt` | MIT | `src/shape/vowel.rs`'s unit test; `tools/ucd-gen/` |
-| `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/bitmap-reference.py`, `tools/colr-instances.py`, `tools/math-reference.py` |
+| `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/bitmap-reference.py`, `tools/math-reference.py` |
 | `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs`, `tests/budgets/` |
 | `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs`, `tests/budgets/` |
 | `pngsuite` | PngSuite, the full suite, `www.schaik.com/pngsuite/PngSuite-2017jul19.tgz`; it holds no `cICP` images | PngSuite's free-use notice | `tests/images.rs`, `tests/compression.rs`, `tests/codec_fuzz.rs` |
@@ -197,7 +198,7 @@ system library's version differs from the one its `.done` marker records:
 | `djpeg` | Every fetched JPEG decoded with `djpeg -dct int`, its default upsampling, as PNM; a file djpeg rejects gets no reference | libjpeg-turbo's `djpeg` | `tests/images.rs` |
 | `outlines` | HarfBuzz's drawing of every glyph of HarfBuzz's API test fonts and of `tests/fonts/`, at the default location, each named instance, and each axis's extremes | `tools/outline-reference.lua` under LuaJIT, through the system HarfBuzz library | `tests/outlines.rs` |
 | `bitmaps` | fontTools' records of every CBDT and sbix strike of HarfBuzz's API test fonts and in-house shaping fonts | `tools/bitmap-reference.py` under `python3 -I` | `tests/bitmaps.rs` |
-| `colr-instances` | fontTools' static instances of the variable COLRv1 test font at each axis extreme a static font can hold, else halfway | `tools/colr-instances.py` under `python3 -I` | `tests/color.rs` |
+| `colr-instances` | HarfBuzz's static instances of the variable COLRv1 test font at each axis extreme, else halfway, each kept only when HarfBuzz draws every glyph of it as it draws the variable font there | `tools/colr-instances.lua` under LuaJIT, through the system HarfBuzz library and its subset and raster libraries | `tests/color.rs` |
 | `math` | fontTools' reading of the `MATH` tables of STIX Two Math, Latin Modern Math, and HarfBuzz's MATH test fonts, the variable one at its axes' extremes, all at their maxima, and halfway | `tools/math-reference.py` under `python3 -I` | `tests/math.rs` |
 
 The zlib streams of `tests/compression.rs` come from PngSuite's
