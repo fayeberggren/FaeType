@@ -515,12 +515,7 @@ impl Walk {
         let (start_x, start_r) = if start_y == ya {
             (xa, 0)
         } else {
-            let offset = i64::from(start_y - ya) * i64::from(xb - xa);
-            let height = i64::from(yb - ya);
-            (
-                xa + offset.div_euclid(height) as i32,
-                offset.rem_euclid(height) as i32,
-            )
+            entry(xa, ya, xb, yb, start_y)
         };
         Some(Walk {
             xa,
@@ -552,6 +547,20 @@ impl Walk {
             job | up,
         ]
     }
+}
+
+/// The x where the line from (`xa`, `ya`) to (`xb`, `yb`), `ya` < `yb`,
+/// crosses y = `y`, exactly: xa + ⌊(y − ya) dx / dy⌋ and the remainder.
+/// O(1).
+#[cold]
+#[inline(never)]
+fn entry(xa: i32, ya: i32, xb: i32, yb: i32, y: i32) -> (i32, i32) {
+    let offset = i64::from(y - ya) * i64::from(xb - xa);
+    let height = i64::from(yb - ya);
+    (
+        xa + offset.div_euclid(height) as i32,
+        offset.rem_euclid(height) as i32,
+    )
 }
 
 /// Adds `walk`'s signed areas and covers to `cells`, `stride` cells a row:
