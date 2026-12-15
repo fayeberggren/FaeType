@@ -94,12 +94,13 @@ struct Chain {
     high: u32,
 }
 
-/// A contour: its first point, its shoelace area, its chains' range in
-/// the test's chains, its edges of positive length, and the box of its
-/// points in keys' words, empty without edges.
+/// A contour: its first point, its shoelace area, doubled, which reaches
+/// 2⁶³ for a contour round the whole 24.8 range, its chains' range in the
+/// test's chains, its edges of positive length, and the box of its points
+/// in keys' words, empty without edges.
 struct Contour {
     first: Option<P>,
-    area: i64,
+    area: i128,
     chains: (u32, u32),
     edges: u32,
     bounds: [u32; 4],
@@ -322,7 +323,7 @@ fn miswound(shape: &Shape, budget: &mut Budget) -> bool {
     let mut sign = 0;
     for contour in order {
         let base = parent[contour].map_or(0, |parent| winding[parent]);
-        winding[contour] = base + contours[contour].area.signum();
+        winding[contour] = base + contours[contour].area.signum() as i64;
         match winding[contour] {
             0 => {}
             w if w.abs() > 1 => return true,
@@ -336,20 +337,20 @@ fn miswound(shape: &Shape, budget: &mut Budget) -> bool {
 
 /// Appends the monotone chains of `contour`, closed from its last point
 /// back to its first, to `chains`, linked to the chains beside them, and
-/// their keys in rising order to `keys`; its shoelace area and its edges
-/// of positive length, or `None` for a contour of two, which lies on
-/// itself. O(p) for p points.
-fn chain(contour: &[P], keys: &mut Vec<u64>, chains: &mut Vec<Chain>) -> Option<(i64, u32)> {
+/// their keys in rising order to `keys`; its doubled shoelace area and
+/// its edges of positive length, or `None` for a contour of two, which
+/// lies on itself. O(p) for p points.
+fn chain(contour: &[P], keys: &mut Vec<u64>, chains: &mut Vec<Chain>) -> Option<(i128, u32)> {
     let Some((&first, rest)) = contour.split_first() else {
         return Some((0, 0));
     };
-    let mut area = 0i64;
+    let mut area = 0i128;
     let mut from = first;
     for &to in rest {
-        area = area.wrapping_add(cross(from, to));
+        area += i128::from(cross(from, to));
         from = to;
     }
-    area = area.wrapping_add(cross(from, first));
+    area += i128::from(cross(from, first));
     // The ring of distinct consecutive points' keys, at the end of `keys`.
     let base = keys.len();
     let mut last = key(first);
@@ -716,6 +717,21 @@ mod tests {
         ]])));
         // A two-point contour lies on itself.
         assert!(overlaps(&polygons(&[vec![[0, 0], [10, 3]]])));
+    }
+
+    #[test]
+    fn signs_a_contour_round_the_whole_coordinate_range() {
+        // A square from −2³⁰ to 2³⁰, flattening's 24.8 limit, has a doubled
+        // area of 2⁶³: an island inside it the same way winds twice.
+        let edge = 1 << 30;
+        for clockwise in [false, true] {
+            let mut whole = vec![[-edge, -edge], [edge, -edge], [edge, edge], [-edge, edge]];
+            if !clockwise {
+                whole.reverse();
+            }
+            let outline = polygons(&[whole, square(-10, -10, 20, clockwise)]);
+            assert!(overlaps(&outline));
+        }
     }
 
     /// Whether any two edges cross or touch, other than consecutive edges
