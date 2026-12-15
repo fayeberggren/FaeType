@@ -539,21 +539,31 @@ fn read_record(
         return Err(Corrupt("colour formats"));
     }
     let (instances, entries) = list(81, INSTANCE_ENTRY, MAX_INSTANCES)?;
+    // An `f32`'s magnitude orders as its bits without the sign do, which
+    // for an infinity or NaN pass every finite one's.
+    let fixed_max = FIXED_MAX.to_bits();
     for entry in entries.chunks_exact(INSTANCE_ENTRY) {
-        let within = entry[6..].chunks_exact(4).all(|value| {
-            let value = f32::from_le_bytes(value.try_into().expect("4 bytes"));
-            value.abs() <= FIXED_MAX
-        });
-        if !within || !name(name_entry(entry)) {
+        let magnitude = |at: usize| {
+            u32::from_le_bytes(entry[at..at + 4].try_into().expect("4 bytes")) & 0x7fff_ffff
+        };
+        let largest = magnitude(6)
+            .max(magnitude(10))
+            .max(magnitude(14).max(magnitude(18)));
+        if largest > fixed_max || !name(name_entry(entry)) {
             return Err(Corrupt("instance"));
         }
     }
     let (scripts, tags) = list(87, TAG_ENTRY, MAX_SCRIPTS)?;
-    let ascending = (TAG_ENTRY..tags.len())
-        .step_by(TAG_ENTRY)
-        .all(|at| tags[at - TAG_ENTRY..at] < tags[at..at + TAG_ENTRY]);
-    if !ascending {
-        return Err(Corrupt("scripts"));
+    // Tags compare as their bytes do, which big-endian words keep.
+    let mut tag_words = tags
+        .chunks_exact(TAG_ENTRY)
+        .map(|tag| u32::from_be_bytes(tag.try_into().expect("TAG_ENTRY bytes")));
+    let mut previous = tag_words.next();
+    for tag in tag_words {
+        if previous >= Some(tag) {
+            return Err(Corrupt("scripts"));
+        }
+        previous = Some(tag);
     }
     let coverage = Span {
         start: u32_at(93),

@@ -1313,11 +1313,12 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
     // A named instance's value past what `fvar` holds.
     let varied = &index.faces[1];
     assert_eq!(varied.named_instances().len(), 1);
-    let instance = |weight: f32| {
+    // Its value at byte `at` of its entry: weight, width, italic, oblique.
+    let instance = |at: usize, value: f32| {
         let mut records = (*varied.records).clone();
         let mut parts = varied.parts;
         let mut entry = records.bytes(parts.instances).to_vec();
-        entry[6..10].copy_from_slice(&weight.to_le_bytes());
+        entry[at..at + 4].copy_from_slice(&value.to_le_bytes());
         parts.instances = records.push_bytes(&entry);
         record::FaceRecord {
             records: Arc::new(records),
@@ -1325,8 +1326,11 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
             ..varied.clone()
         }
     };
-    assert!(!rejected(&|i| i.faces[1] = instance(-32768.0)));
-    assert!(rejected(&|i| i.faces[1] = instance(32769.0)));
+    assert!(!rejected(&|i| i.faces[1] = instance(6, -32768.0)));
+    assert!(rejected(&|i| i.faces[1] = instance(6, 32769.0)));
+    assert!(rejected(&|i| i.faces[1] = instance(18, -32769.0)));
+    assert!(rejected(&|i| i.faces[1] = instance(10, f32::NAN)));
+    assert!(rejected(&|i| i.faces[1] = instance(14, f32::NEG_INFINITY)));
     // A family name listed twice.
     let alpha = &index.faces[0];
     let twice = {
@@ -1350,6 +1354,25 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
         decoded(&|i| i.faces[0] = twice.clone()),
         Some(Corrupt("family name repeated"))
     );
+    // Script tags out of their order, or repeated.
+    let scripts = |tags: &[&[u8; 4]]| {
+        let mut records = (*alpha.records).clone();
+        let mut parts = alpha.parts;
+        let list: Vec<u8> = tags.iter().flat_map(|tag| **tag).collect();
+        parts.scripts = records.push_bytes(&list);
+        record::FaceRecord {
+            records: Arc::new(records),
+            parts,
+            ..alpha.clone()
+        }
+    };
+    assert!(!rejected(
+        &|i| i.faces[0] = scripts(&[b"DFLT", b"arab", b"latn"])
+    ));
+    assert!(rejected(&|i| i.faces[0] = scripts(&[b"latn", b"arab"])));
+    assert!(rejected(
+        &|i| i.faces[0] = scripts(&[b"arab", b"latn", b"latn"])
+    ));
     // Such a file is discarded and rebuilt.
     let path = root.path().join("cache").join(cache::file_name());
     let mut repeated = index.clone();
