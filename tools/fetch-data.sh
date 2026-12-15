@@ -10,7 +10,8 @@
 # of the MATH fonts' tables into target/data/math/.
 # Rerunning fetches only what is missing or pinned differently, and
 # rewrites the derived data only then, or, for the data HarfBuzz writes,
-# when the system library's version or the tool that writes it changes.
+# when the system library's version, the tool that writes it, or, for the
+# outlines, a file in tests/fonts/ changes.
 #
 # Usage: tools/fetch-data.sh [name...]    with names, fetches only those
 # inputs.
@@ -27,7 +28,7 @@ lock="$root/tools/fetch-data.lock"
 names=" $* "
 changed=0
 
-# The SHA-256 of file $1, in hex.
+# The SHA-256 of file $1, or of standard input for -, in hex.
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | cut -d ' ' -f 1
@@ -197,9 +198,18 @@ if [ ! -f "$data/djpeg/.done" ] && [ -d "$data/libjpeg-turbo" ] && [ -d "$data/j
     : > "$data/djpeg/.done"
 fi
 
+# The SHA-256 of the names and contents of the files directly in
+# directory $1. O(n log n + b) for n files of b bytes.
+directory_sha256() {
+    for file in "$1"/*; do
+        if [ -f "$file" ]; then echo "$(sha256 "$file") ${file##*/}"; fi
+    done | LC_ALL=C sort | sha256 -
+}
+
 # The system HarfBuzz library's version, read through LuaJIT's FFI, or
-# empty without either. Each set HarfBuzz writes records it, and its
-# tool's SHA-256, in its .done marker.
+# empty without either. Each set HarfBuzz writes records it, its tool's
+# SHA-256, and that of the inputs it reads from outside target/data/, in
+# its .done marker.
 harfbuzz=$(luajit -e '
 local ffi = require("ffi")
 ffi.cdef("const char *hb_version_string(void);")
@@ -207,15 +217,17 @@ local found, hb = pcall(ffi.load, "harfbuzz")
 if not found then hb = ffi.load("libharfbuzz.so.0") end
 io.write(ffi.string(hb.hb_version_string()))' 2>/dev/null) || harfbuzz=
 
-# Whether derived set $1, which HarfBuzz writes with tool $2, is absent or
-# was written by another version than the system's or another tool, the
-# stamp a rewrite records taken into $writing before the tool runs.
+# Whether derived set $1, which HarfBuzz writes with tool $2 from inputs
+# outside target/data/ of SHA-256 $3, if any, is absent or was written by
+# another version than the system's, another tool, or from other such
+# inputs, the stamp a rewrite records taken into $writing before the tool
+# runs.
 # Without LuaJIT and HarfBuzz to tell, a set HarfBuzz wrote is kept with a
 # warning, and any other is an error.
 harfbuzz_stale() {
     stamp=$(cat "$data/$1/.done" 2>/dev/null) || stamp=
     if [ -n "$harfbuzz" ]; then
-        writing="harfbuzz $harfbuzz $(sha256 "$2")"
+        writing="harfbuzz $harfbuzz $(sha256 "$2")${3:+ $3}"
         [ "$stamp" != "$writing" ]
         return
     fi
@@ -230,8 +242,8 @@ harfbuzz_stale() {
 }
 
 # Puts derived set $1, written into $1.part, in place, stamped with
-# $writing, the HarfBuzz version and the tool's SHA-256; a write that
-# fails leaves the earlier set.
+# $writing, the HarfBuzz version, the tool's SHA-256, and its other
+# inputs'; a write that fails leaves the earlier set.
 harfbuzz_done() {
     echo "$writing" > "$data/$1.part/.done"
     rm -rf "${data:?}/$1"
@@ -242,7 +254,8 @@ harfbuzz_done() {
 # the default location, the named instances, and the axis extremes, which
 # tests/outlines.rs compares FæType's decoding with.
 tool="$root/tools/outline-reference.lua"
-if [ -d "$data/harfbuzz" ] && harfbuzz_stale outlines "$tool"; then
+if [ -d "$data/harfbuzz" ] \
+    && harfbuzz_stale outlines "$tool" "$(directory_sha256 "$root/tests/fonts")"; then
     echo "writing reference outlines with HarfBuzz $harfbuzz"
     rm -rf "$data/outlines.part"
     luajit "$tool" "$data/outlines.part" \
