@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::flatten::Polygons;
-use faetype::raster::{self, FillRule, Job, Line, RasterBatch, SCRATCH, UNIT, accumulate};
+use faetype::raster::{self, FillRule, Job, Line, RasterBatch, SCRATCH, UNIT, Walk, accumulate};
 use faetype::simd::Kernel;
 use faetype::strips::{TILE, Tiling};
 
@@ -59,6 +59,13 @@ struct Report {
     repeats: usize,
 }
 
+/// A job's lines: lines moved by −an origin in raster units, or a strip's
+/// walks.
+enum Lines<'a> {
+    Moved(&'a [Line], [i32; 2]),
+    Walks(&'a [Walk]),
+}
+
 /// Fills jobs and resolves them through every kernel.
 struct Checker {
     kernels: Vec<Kernel>,
@@ -69,15 +76,14 @@ struct Checker {
 }
 
 impl Checker {
-    /// Accumulates `lines`, moved by −`origin` raster units, into the
-    /// `width` × `height` raster of `job`, supersampled when its
-    /// `supersample`, and resolves it under both rules from each of
-    /// `windings` through every kernel, a case each. O(c + k × w × p) for c
-    /// cells crossed, k kernels, w windings, and p raster pixels.
+    /// Accumulates the walks of `lines` ([`Lines`]) into the `width` ×
+    /// `height` raster of `job`, supersampled when its `supersample`, and
+    /// resolves it under both rules from each of `windings` through every
+    /// kernel, a case each. O(c + k × w × p) for c cells crossed, k
+    /// kernels, w windings, and p raster pixels.
     fn check(
         &mut self,
-        lines: &[Line],
-        origin: [i32; 2],
+        lines: Lines,
         (width, height, supersample): (u32, u32, bool),
         windings: &[i32],
         report: &mut Report,
@@ -91,15 +97,15 @@ impl Checker {
             return;
         }
         self.batch.clear();
-        let index = self.batch.push(
-            width,
-            height,
-            FillRule::NonZero,
-            supersample,
-            0,
-            lines,
-            origin,
-        );
+        let rule = FillRule::NonZero;
+        let index = match lines {
+            Lines::Moved(lines, origin) => {
+                (self.batch).push(width, height, rule, supersample, 0, lines, origin)
+            }
+            Lines::Walks(walks) => {
+                (self.batch).push_walks(width, height, rule, supersample, 0, walks)
+            }
+        };
         let job = self.batch.jobs[index].clone();
         self.cells.clear();
         self.cells
@@ -221,16 +227,15 @@ fn check_file(path: &Path, name: &str, size: f32, checker: &mut Checker, report:
                 }
                 if size != STRIP_SIZE {
                     let job = (width, height, supersample);
-                    checker.check(&lines, [0, 0], job, &[0, -1], report, &what);
+                    let lines = Lines::Moved(&lines, [0, 0]);
+                    checker.check(lines, job, &[0, -1], report, &what);
                     continue;
                 }
                 tiling.build(&lines, width, height, supersample, FillRule::NonZero);
-                let side = TILE as i32 * factor * UNIT;
                 for strip in &tiling.strips {
-                    let lines = &tiling.lines[strip.lines.start as usize..strip.lines.end as usize];
-                    let at = [strip.column as i32 * side, strip.row as i32 * side];
+                    let walks = &tiling.walks[strip.walks.start as usize..strip.walks.end as usize];
                     let job = (strip.tiles * TILE, TILE, supersample);
-                    checker.check(lines, at, job, &[strip.winding], report, &what);
+                    checker.check(Lines::Walks(walks), job, &[strip.winding], report, &what);
                 }
             }
         }

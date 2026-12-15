@@ -459,13 +459,11 @@ fn strips(check: Check) -> usize {
             for (lines, width, height) in &shapes {
                 let mut tiling = Tiling::default();
                 tiling.build(lines, *width, *height, supersample, rule);
-                let side = TILE as i32 * factor * UNIT;
                 assert!(tiling.strips.iter().any(|strip| strip.winding != 0));
                 for strip in &tiling.strips {
-                    let lines = &tiling.lines[strip.lines.start as usize..strip.lines.end as usize];
-                    let origin = [strip.column as i32 * side, strip.row as i32 * side];
+                    let walks = &tiling.walks[strip.walks.start as usize..strip.walks.end as usize];
                     let tiles = strip.tiles * TILE;
-                    batch.push(tiles, TILE, rule, supersample, strip.winding, lines, origin);
+                    batch.push_walks(tiles, TILE, rule, supersample, strip.winding, walks);
                 }
             }
             jobs += batch.jobs.len();
@@ -604,22 +602,11 @@ fn glyphs(face: Arc<Face>, sizes: &[f32], every: u16, check: Check) -> (usize, u
                     [0, 0],
                 );
             } else {
-                let factor = if drawn.overlap { SUPERSAMPLE as i32 } else { 1 };
-                let side = TILE as i32 * factor * UNIT;
                 for strip in &tiling.strips {
-                    let lines = &tiling.lines[strip.lines.start as usize..strip.lines.end as usize];
-                    let origin = [strip.column as i32 * side, strip.row as i32 * side];
+                    let walks = &tiling.walks[strip.walks.start as usize..strip.walks.end as usize];
                     let tiles = strip.tiles * TILE;
                     let rule = FillRule::NonZero;
-                    batch.push(
-                        tiles,
-                        TILE,
-                        rule,
-                        drawn.overlap,
-                        strip.winding,
-                        lines,
-                        origin,
-                    );
+                    batch.push_walks(tiles, TILE, rule, drawn.overlap, strip.winding, walks);
                 }
             }
             if batch.jobs.len() >= 64 {

@@ -421,7 +421,6 @@ pub struct Walk {
     pub end_y: i32,
     /// 1 for a line that runs down, −1 for one that runs up.
     pub dir: i32,
-    pub job: u32,
 }
 
 /// The words of a walk the kernels read.
@@ -429,9 +428,9 @@ pub const WALK_WORDS: usize = 9;
 
 impl Walk {
     /// `line`, moved by −`origin` units, as it is walked within `rows`
-    /// raster rows of job `job`; `None` for a horizontal line or one
-    /// outside the rows. O(1).
-    pub fn new(line: &Line, origin: [i32; 2], rows: u32, job: u32) -> Option<Walk> {
+    /// raster rows of its job; `None` for a horizontal line or one outside
+    /// the rows. O(1).
+    pub fn new(line: &Line, origin: [i32; 2], rows: u32) -> Option<Walk> {
         let [x0, y0, x1, y1] = [
             line.x0 - origin[0],
             line.y0 - origin[1],
@@ -470,13 +469,13 @@ impl Walk {
             start_r,
             end_y,
             dir,
-            job,
         })
     }
 
-    /// The words the kernels read: the coordinates, then the job, with bit
-    /// 31 set for a line that runs up. O(1).
-    pub fn words(&self) -> [u32; WALK_WORDS] {
+    /// The words the kernels read for it as a walk of job `job`: the
+    /// coordinates, then the job, with bit 31 set for a line that runs up.
+    /// O(1).
+    pub fn words(&self, job: u32) -> [u32; WALK_WORDS] {
         let up = if self.dir < 0 { 1 << 31 } else { 0 };
         [
             self.xa as u32,
@@ -487,7 +486,7 @@ impl Walk {
             self.start_x as u32,
             self.start_r as u32,
             self.end_y as u32,
-            self.job | up,
+            job | up,
         ]
     }
 }
@@ -1128,6 +1127,48 @@ impl RasterBatch {
         lines: &[Line],
         origin: [i32; 2],
     ) -> usize {
+        self.push_with(width, height, rule, supersample, winding, |rows, walks| {
+            walks.reserve(lines.len());
+            for line in lines {
+                if let Some(walk) = Walk::new(line, origin, rows) {
+                    walks.push(walk);
+                }
+            }
+        })
+    }
+
+    /// [`RasterBatch::push`] of a job whose lines are given as `walks`,
+    /// each within the job's rows, as a strip's are
+    /// ([`crate::strips::Strip::walks`]). O(w + h) for w walks and h rows.
+    ///
+    /// # Panics
+    ///
+    /// When the job alone passes the scratch.
+    pub fn push_walks(
+        &mut self,
+        width: u32,
+        height: u32,
+        rule: FillRule,
+        supersample: bool,
+        winding: i32,
+        walks: &[Walk],
+    ) -> usize {
+        self.push_with(width, height, rule, supersample, winding, |_, out| {
+            out.extend_from_slice(walks)
+        })
+    }
+
+    /// Adds a job, its walks appended by `walks` given its raster rows.
+    /// O(h) for h rows, besides `walks`.
+    fn push_with(
+        &mut self,
+        width: u32,
+        height: u32,
+        rule: FillRule,
+        supersample: bool,
+        winding: i32,
+        walks: impl FnOnce(u32, &mut Vec<Walk>),
+    ) -> usize {
         let index = self.jobs.len() as u32;
         let mut job = Job {
             width,
@@ -1165,13 +1206,7 @@ impl RasterBatch {
         sequence.cells += job.stride() * job.rows();
         sequence.words += job.out_stride() * height;
         let first = self.walks.len() as u32;
-        let rows = job.rows();
-        self.walks.reserve(lines.len());
-        for line in lines {
-            if let Some(walk) = Walk::new(line, origin, rows, index) {
-                self.walks.push(walk);
-            }
-        }
+        walks(job.rows(), &mut self.walks);
         job.walks = first..self.walks.len() as u32;
         self.rows.extend((0..height).map(|row| [index, row]));
         sequence.jobs.end = index + 1;
@@ -1204,8 +1239,10 @@ impl RasterBatch {
             out.extend(row);
         }
         let walks = out.len() as u32;
-        for walk in &self.walks {
-            out.extend(walk.words());
+        for (index, job) in self.jobs.iter().enumerate() {
+            for walk in &self.walks[job.walks.start as usize..job.walks.end as usize] {
+                out.extend(walk.words(index as u32));
+            }
         }
         Tables { jobs, rows, walks }
     }
@@ -1226,14 +1263,8 @@ impl CpuRasterizer {
     /// cells crossed and p raster pixels.
     pub fn job(&mut self, batch: &RasterBatch, index: usize, out: &mut [u8], stride: usize) {
         let job = &batch.jobs[index];
-        let cells_per_row = job.stride() as i32;
-        self.cells.clear();
-        self.cells
-            .resize(job.stride() as usize * job.rows() as usize, 0);
-        for walk in &batch.walks[job.walks.start as usize..job.walks.end as usize] {
-            accumulate(walk, cells_per_row, &mut self.cells);
-        }
-        crate::simd::Kernel::chosen().resolve(job, &self.cells, out, stride);
+        let walks = &batch.walks[job.walks.start as usize..job.walks.end as usize];
+        self.walks(job, walks, out, stride);
     }
 
     /// Fills `lines`, moved by −`origin` raster units, into a `width` ×
@@ -1276,11 +1307,57 @@ impl CpuRasterizer {
         self.cells
             .resize(job.stride() as usize * job.rows() as usize, 0);
         for line in lines {
-            if let Some(walk) = Walk::new(line, origin, job.rows(), 0) {
+            if let Some(walk) = Walk::new(line, origin, job.rows()) {
                 accumulate(&walk, cells_per_row, &mut self.cells);
             }
         }
         crate::simd::Kernel::chosen().resolve(&job, &self.cells, out, stride);
+    }
+
+    /// [`CpuRasterizer::fill`] of `walks`, each within the job's rows, as a
+    /// strip's are ([`crate::strips::Strip::walks`]). O(c + p) for c cells
+    /// crossed and p raster pixels.
+    ///
+    /// # Panics
+    ///
+    /// As [`CpuRasterizer::fill`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fill_walks(
+        &mut self,
+        width: u32,
+        height: u32,
+        rule: FillRule,
+        supersample: bool,
+        winding: i32,
+        walks: &[Walk],
+        out: &mut [u8],
+        stride: usize,
+    ) {
+        let job = Job {
+            width,
+            height,
+            rule,
+            supersample,
+            winding,
+            walks: 0..0,
+            cells: 0,
+            coverage: 0,
+            sequence: 0,
+        };
+        self.walks(&job, walks, out, stride);
+    }
+
+    /// Accumulates `walks` into `job`'s cells and resolves them into `out`.
+    /// O(c + p) for c cells crossed and p raster pixels.
+    fn walks(&mut self, job: &Job, walks: &[Walk], out: &mut [u8], stride: usize) {
+        let cells_per_row = job.stride() as i32;
+        self.cells.clear();
+        self.cells
+            .resize(job.stride() as usize * job.rows() as usize, 0);
+        for walk in walks {
+            accumulate(walk, cells_per_row, &mut self.cells);
+        }
+        crate::simd::Kernel::chosen().resolve(job, &self.cells, out, stride);
     }
 }
 
@@ -1728,7 +1805,7 @@ pub mod tests {
             x1: 768,
             y1: 1024,
         };
-        let walk = Walk::new(&line, [0, 0], 2, 7).unwrap();
+        let walk = Walk::new(&line, [0, 0], 2).unwrap();
         assert_eq!(
             (walk.start_y, walk.start_x, walk.start_r, walk.end_y),
             (0, 256, 0, 512)
@@ -1740,9 +1817,9 @@ pub mod tests {
             x1: 0,
             y1: -512 + 100,
         };
-        let walk = Walk::new(&up, [0, 100], 2, 7).unwrap();
+        let walk = Walk::new(&up, [0, 100], 2).unwrap();
         assert_eq!((walk.dir, walk.start_x), (-1, 256));
-        assert_eq!(walk.words()[8], 7 | 1 << 31);
+        assert_eq!(walk.words(7)[8], 7 | 1 << 31);
         assert!(
             Walk::new(
                 &Line {
@@ -1752,8 +1829,7 @@ pub mod tests {
                     y1: 5
                 },
                 [0, 0],
-                2,
-                0
+                2
             )
             .is_none()
         );
@@ -1766,8 +1842,7 @@ pub mod tests {
                     y1: 900
                 },
                 [0, 0],
-                2,
-                0
+                2
             )
             .is_none()
         );
@@ -1960,6 +2035,6 @@ pub mod tests {
         lines.truncate(1);
         assert!(!path.lines(1.0, 16.0, true, &mut lines, &mut tiling));
         assert_eq!(lines, [sentinel]);
-        assert!(tiling.strips.is_empty() && tiling.lines.capacity() == 0);
+        assert!(tiling.strips.is_empty() && tiling.walks.capacity() == 0);
     }
 }

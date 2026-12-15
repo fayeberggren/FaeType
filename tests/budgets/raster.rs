@@ -352,22 +352,18 @@ pub fn strips(data: &Path, counter: &Counter) -> Result<Measured, String> {
                     )
                 })?;
                 let tiling = scratch.strips();
-                let factor = if drawn.overlap { SUPERSAMPLE as i32 } else { 1 };
-                let side = TILE as i32 * factor * UNIT;
                 recorder.part("batch", || {
                     batch.clear();
                     for strip in &tiling.strips {
-                        let lines =
-                            &tiling.lines[strip.lines.start as usize..strip.lines.end as usize];
-                        let origin = [strip.column as i32 * side, strip.row as i32 * side];
-                        batch.push(
+                        let walks =
+                            &tiling.walks[strip.walks.start as usize..strip.walks.end as usize];
+                        batch.push_walks(
                             strip.tiles * TILE,
                             TILE,
                             FillRule::NonZero,
                             drawn.overlap,
                             strip.winding,
-                            lines,
-                            origin,
+                            walks,
                         );
                     }
                 });

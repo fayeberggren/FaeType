@@ -29,12 +29,12 @@ fit-light x86-64-v3 24677 over
 rebreak x86-64-v3 142
 atlas-hit x86-64-v3 100
 shared-cache-hit x86-64-v3 412
-raster-latin x86-64-v3 71792 over
-raster-flagged x86-64-v3 71832
+raster-latin x86-64-v3 67280 over
+raster-flagged x86-64-v3 67988
 overlap-test x86-64-v3 62522 over
-stroke-icon x86-64-v3 242394 over
-strips x86-64-v3 705936 over
-gpu-cpu-side x86-64-v3 11187 over
+stroke-icon x86-64-v3 241906 over
+strips x86-64-v3 684989 over
+gpu-cpu-side x86-64-v3 11177 over
 paint-emoji x86-64-v3 9310393
 math-lookup x86-64-v3 185
 math-stretch x86-64-v3 1253
@@ -51,12 +51,12 @@ fit-light x86-64-v2 26138 over
 rebreak x86-64-v2 141
 atlas-hit x86-64-v2 100
 shared-cache-hit x86-64-v2 418
-raster-latin x86-64-v2 75018 over
-raster-flagged x86-64-v2 76750
+raster-latin x86-64-v2 70347 over
+raster-flagged x86-64-v2 72636
 overlap-test x86-64-v2 64927 over
-stroke-icon x86-64-v2 258325 over
-strips x86-64-v2 803752 over
-gpu-cpu-side x86-64-v2 11936 over
+stroke-icon x86-64-v2 257305 over
+strips x86-64-v2 786829 over
+gpu-cpu-side x86-64-v2 11891 over
 paint-emoji x86-64-v2 9780358
 math-lookup x86-64-v2 194
 math-stretch x86-64-v2 1390
