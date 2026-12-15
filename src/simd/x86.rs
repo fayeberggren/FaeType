@@ -8,9 +8,10 @@
 //! horizontal adds. A row's last cells, fewer than a step's worth, run as
 //! one more step padded with zeros, whose extra lanes are dropped: a
 //! single-sampled AVX2 row loads them masked, the others copy them into a
-//! zeroed block. In a single-sampled row, a step whose cells are all 0
-//! leaves the sum as it was, so its pixels repeat the coverage of the last
-//! pixel before them.
+//! zeroed block. In a single-sampled row, a whole step whose cells are all
+//! 0 leaves the sum as it was, so its pixels repeat the coverage of the
+//! last pixel before them, or of the row's starting sum; the last step
+//! always computes.
 
 use std::arch::x86_64::*;
 
@@ -47,9 +48,9 @@ pub(super) fn resolve_avx2(job: &Job, cells: &[i32], out: &mut [u8], stride: usi
 
 /// The coverage bytes of a row of `cells`, one per cell, into `out`, its
 /// sums starting from `start`, whose coverage byte is `first`, under
-/// even-odd when `EVEN_ODD`, else nonzero. 8 cells that are all 0 leave
-/// the sum as it was, so their bytes repeat the coverage of the last cell
-/// before them. O(n) for n cells.
+/// even-odd when `EVEN_ODD`, else nonzero. A whole step of 8 cells that
+/// are all 0 leaves the sum as it was, so its bytes repeat the coverage of
+/// the last cell before them, or `first`. O(n) for n cells.
 #[target_feature(enable = "avx2")]
 fn avx2_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: i32, first: u8) {
     let mut carry = _mm256_set1_epi32(start);
