@@ -206,14 +206,22 @@ impl<'a> Pen<'a> {
         }
     }
 
-    /// `count` slots after the commands, each [`Command::Close`], for a
-    /// decoder that bounds its commands beforehand and closes the pen's
-    /// open contour first, to write whole contours of mapped points into,
-    /// each a store into a slice where a push checks for room;
-    /// [`Pen::keep`] then keeps those it wrote. O(count).
+    /// `count` slots after the commands, each [`Command::Close`], copied
+    /// in a run of them at a time, for a decoder that bounds its commands
+    /// beforehand and closes the pen's open contour first, to write whole
+    /// contours of mapped points into, each a store into a slice where a
+    /// push checks for room; [`Pen::keep`] then keeps those it wrote.
+    /// O(count).
     pub(crate) fn slots(&mut self, count: usize) -> &mut [Command] {
+        const CLOSES: [Command; 64] = [Command::Close; 64];
         let start = self.out.len();
-        self.out.resize(start + count, Command::Close);
+        self.out.reserve(count);
+        let mut left = count;
+        while left > 0 {
+            let copied = left.min(CLOSES.len());
+            self.out.extend_from_slice(&CLOSES[..copied]);
+            left -= copied;
+        }
         &mut self.out[start..]
     }
 
