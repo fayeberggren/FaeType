@@ -758,6 +758,66 @@ fn coverage_agrees_with_the_faces_cmap() {
     }
 }
 
+/// A walk against a previous index keeps what is unchanged and gives what a
+/// walk from nothing gives, whichever entry first differs.
+#[test]
+fn walks_against_a_previous_index_as_from_nothing() {
+    let root = TempDir::new("prefix");
+    let roots = [root.path().join("one"), root.path().join("two")];
+    let accept = |_: &Path| true;
+    let walked = |old: scan::Index| {
+        let (index, stats) = scan::walk(&roots, old, &accept);
+        let (fresh, _) = scan::walk(&roots, scan::Index::default(), &accept);
+        assert_eq!(index, fresh);
+        (index, stats)
+    };
+    // Sets `relative`'s modification time `step` seconds after a time
+    // long past the racy window.
+    let base = SystemTime::now() - Duration::from_secs(600);
+    let set = |relative: &str, step: u64| {
+        let path = root.path().join(relative);
+        let time = base + Duration::from_secs(step);
+        fs::File::open(path).unwrap().set_modified(time).unwrap();
+    };
+    root.write("one/a.ttf", font(&spec("A", "a")));
+    root.write("one/b.ttf", font(&spec("B", "b")));
+    root.write("one/sub/c.ttf", font(&spec("C", "c")));
+    root.write("two/d.ttf", font(&spec("D", "d")));
+    root.write("two/notes.txt", "not a font");
+    for path in [
+        "one/a.ttf",
+        "one/b.ttf",
+        "one/sub/c.ttf",
+        "two/d.ttf",
+        "two/notes.txt",
+        "one/sub",
+        "one",
+        "two",
+    ] {
+        set(path, 0);
+    }
+    let (index, _) = walked(scan::Index::default());
+    // Unchanged.
+    let (index, stats) = walked(index);
+    assert_eq!((stats.reused, stats.read, stats.listed), (5, 0, 0));
+    // A file changed in place after the first.
+    root.write("one/b.ttf", font(&spec("B", "bc")));
+    set("one/b.ttf", 1);
+    let (index, stats) = walked(index);
+    assert_eq!((stats.reused, stats.read, stats.listed), (4, 1, 0));
+    // A file added before every other, and a subdirectory removed.
+    root.write("one/0.ttf", font(&spec("Zero", "z")));
+    set("one/0.ttf", 2);
+    fs::remove_dir_all(root.path().join("one/sub")).unwrap();
+    set("one", 2);
+    let (index, stats) = walked(index);
+    assert_eq!((stats.reused, stats.read, stats.listed), (4, 1, 1));
+    // The second root removed, after everything else was met unchanged.
+    fs::remove_dir_all(&roots[1]).unwrap();
+    let (index, stats) = walked(index);
+    assert_eq!((stats.reused, stats.read, index.files.len()), (3, 0, 3));
+}
+
 #[test]
 fn rescans_read_only_added_and_changed_files() {
     let root = TempDir::new("rescan");

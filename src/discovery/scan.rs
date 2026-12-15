@@ -326,26 +326,36 @@ impl Visit {
     }
 }
 
+/// How much of the previous index a walk keeps unchanged: its first
+/// directories, files, and faces.
+#[derive(Clone, Copy, Debug, Default)]
+struct Prefix {
+    directories: usize,
+    files: usize,
+    faces: usize,
+}
+
 /// Walks `roots` against the previous index `old`, reading only new or
-/// changed files and moving the entries of unchanged ones into the new
-/// index; `accept` filters every file and directory below a root.
-/// O(d + f) directory and file stats for d directories and f files, plus
-/// O(e log e) per listed directory of e entries and the reads of new or
-/// changed files; the previous index's entries are found in
-/// O(path length) each, as [`Previous`] finds them.
+/// changed files; `accept` filters every file and directory below a root.
+/// While each directory and file the walk meets is the next of `old` and
+/// unchanged, it only counts them; from the first that is not, it keeps
+/// that prefix of `old` and builds the rest after it, moving the entries
+/// of unchanged ones in. O(d + f) directory and file stats for d
+/// directories and f files, plus O(e log e) per listed directory of e
+/// entries and the reads of new or changed files; the previous index's
+/// entries are found in O(path length) each, as [`Previous`] finds them.
 pub(crate) fn walk(
     roots: &[PathBuf],
-    old: Index,
+    mut old: Index,
     accept: &dyn Fn(&Path) -> bool,
 ) -> (Index, WalkStats) {
-    let mut index = Index {
-        directories: Vec::with_capacity(old.directories.len()),
-        files: Vec::with_capacity(old.files.len()),
-        faces: Vec::with_capacity(old.faces.len()),
-    };
-    let mut old_directories = Previous::new(old.directories, |dir| &dir.path);
-    let mut old_files = Previous::new(old.files, FileEntry::path);
-    let old_faces = old.faces;
+    // `Some` while the walk has met only `old`'s next entries unchanged;
+    // then the prefix kept, `old`'s rest, and what follows the prefix.
+    let mut same = Some(Prefix::default());
+    let mut kept = Prefix::default();
+    let mut old_directories = Previous::new(Vec::new(), |dir: &Directory| &dir.path);
+    let mut old_files = Previous::new(Vec::new(), FileEntry::path);
+    let mut index = Index::default();
     let mut stats = WalkStats::default();
     let mut visited = HashSet::new();
     let mut builder = Builder::default();
@@ -377,18 +387,34 @@ pub(crate) fn walk(
                 continue;
             }
             let mtime = mtime(&meta);
-            let entries = match old_directories.take(&dir) {
-                Some(old) if old.mtime == mtime => old.entries,
-                _ => match list(&dir) {
-                    Some(entries) => {
-                        stats.listed += 1;
-                        entries
+            let next = same.and_then(|prefix| old.directories.get(prefix.directories));
+            let in_prefix = next.is_some_and(|next| {
+                next.path.as_os_str() == dir.as_os_str() && next.mtime == mtime
+            });
+            let entries = match same.as_mut() {
+                Some(prefix) if in_prefix => {
+                    prefix.directories += 1;
+                    old.directories[prefix.directories - 1].entries.clone()
+                }
+                _ => {
+                    if let Some(prefix) = same.take() {
+                        kept = prefix;
+                        (old_directories, old_files) = split(&mut old, prefix, &mut totals);
                     }
-                    None => {
-                        stats.unreadable += 1;
-                        continue;
+                    match old_directories.take(&dir) {
+                        Some(old) if old.mtime == mtime => old.entries,
+                        _ => match list(&dir) {
+                            Some(entries) => {
+                                stats.listed += 1;
+                                entries
+                            }
+                            None => {
+                                stats.unreadable += 1;
+                                continue;
+                            }
+                        },
                     }
-                },
+                }
             };
             stats.directories += 1;
             let mut subdirectories = Vec::new();
@@ -404,14 +430,29 @@ pub(crate) fn walk(
                         }
                         continue;
                     }
-                    Kind::File => match old_files.next_if(|path| is_child(path, &dir, name)) {
-                        Some(old) => Visit::Next(old),
-                        None => {
-                            let path = dir.join(name);
-                            let old = old_files.take(&path);
-                            Visit::Path(path, old)
+                    Kind::File => {
+                        if let Some(prefix) = same.as_mut() {
+                            let next = old.files.get(prefix.files);
+                            if next.is_some_and(|file| unchanged(file, &dir, name, accept)) {
+                                stats.files += 1;
+                                stats.reused += 1;
+                                prefix.files += 1;
+                                prefix.faces += old.files[prefix.files - 1].faces as usize;
+                                continue;
+                            }
+                            kept = *prefix;
+                            (old_directories, old_files) = split(&mut old, kept, &mut totals);
+                            same = None;
                         }
-                    },
+                        match old_files.next_if(|path| is_child(path, &dir, name)) {
+                            Some(old) => Visit::Next(old),
+                            None => {
+                                let path = dir.join(name);
+                                let old = old_files.take(&path);
+                                Visit::Path(path, old)
+                            }
+                        }
+                    }
                 };
                 if !accept(visit.path()) {
                     stats.rejected += 1;
@@ -423,9 +464,9 @@ pub(crate) fn walk(
                 file.mtime = settled(file.mtime);
                 let faces = match &read {
                     Some(faces) => faces.as_slice(),
-                    None => old_faces.get(file.face_range()).unwrap_or_default(),
+                    None => old.faces.get(file.face_range()).unwrap_or_default(),
                 };
-                file.first_face = index.faces.len() as u32;
+                file.first_face = (kept.faces + index.faces.len()) as u32;
                 for face in faces {
                     if totals.fits(face) {
                         index.faces.push(face.clone());
@@ -433,19 +474,62 @@ pub(crate) fn walk(
                         stats.failed_faces += 1;
                     }
                 }
-                file.faces = index.faces.len() as u32 - file.first_face;
+                file.faces = (kept.faces + index.faces.len()) as u32 - file.first_face;
                 index.files.push(file);
             }
             // Popped in name order, each subtree before the next.
             stack.extend(subdirectories.into_iter().rev());
-            index.directories.push(Directory {
-                path: dir,
-                mtime: settled(mtime),
-                entries,
-            });
+            if !in_prefix {
+                index.directories.push(Directory {
+                    path: dir,
+                    mtime: settled(mtime),
+                    entries,
+                });
+            }
         }
     }
-    (index, stats)
+    // The prefix kept, then what was built after it.
+    let prefix = same.unwrap_or(kept);
+    old.directories.truncate(prefix.directories);
+    old.files.truncate(prefix.files);
+    old.faces.truncate(prefix.faces);
+    old.directories.append(&mut index.directories);
+    old.files.append(&mut index.files);
+    old.faces.append(&mut index.faces);
+    (old, stats)
+}
+
+/// The rest of `old` after `prefix`, to find its directories and files in
+/// as the walk meets them, `old` keeping the prefix, whose faces count
+/// against the index's limits in `totals`. O(p + r) for the prefix's p
+/// faces and the r entries after it.
+fn split(
+    old: &mut Index,
+    prefix: Prefix,
+    totals: &mut Totals,
+) -> (Previous<Directory>, Previous<FileEntry>) {
+    for face in old.faces.get(..prefix.faces).unwrap_or_default() {
+        totals.fits(face);
+    }
+    let directories = old.directories.split_off(prefix.directories);
+    let files = old.files.split_off(prefix.files);
+    (
+        Previous::new(directories, |dir| &dir.path),
+        Previous::new(files, FileEntry::path),
+    )
+}
+
+/// Whether `file`, the previous index's next file, is the unchanged file
+/// of entry `name` of `dir`, which `accept` keeps: its path's bytes are
+/// what the walk makes of the entry, and it is a file of the same size
+/// and modification time. O(path length) and a stat.
+fn unchanged(file: &FileEntry, dir: &Path, name: &OsStr, accept: &dyn Fn(&Path) -> bool) -> bool {
+    let path = file.path();
+    is_child(path, dir, name)
+        && accept(path)
+        && fs::metadata(path).is_ok_and(|meta| {
+            meta.is_file() && meta.len() == file.size && mtime(&meta) == file.mtime
+        })
 }
 
 /// The entry of the file `visit` names, with its faces when read: its
