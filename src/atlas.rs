@@ -731,8 +731,9 @@ mod tests {
     #[test]
     fn finds_a_colour_glyph_by_its_palette_and_text_colour() {
         let faces = crate::test_fonts::bundled();
+        let shared = FaceInstance::new(faces[0].clone(), &[]);
         let key = |size, phase, palette, foreground: Option<[f32; 4]>| Key::Color {
-            instance: FaceInstance::new(faces[0].clone(), &[]),
+            instance: shared.clone(),
             glyph: 3,
             size,
             phase,
@@ -747,6 +748,15 @@ mod tests {
         assert!(tinted.is_some() && plain.is_some() && tinted != plain);
         assert_eq!(cache.find(&key(64, 1, 0, red)), tinted);
         assert_eq!(cache.find(&key(64, 1, 0, None)), plain);
+        let apart = Key::Color {
+            instance: FaceInstance::new(faces[0].clone(), &[]),
+            glyph: 3,
+            size: 64,
+            phase: 1,
+            palette: 0,
+            foreground: None,
+        };
+        assert_eq!(cache.find(&apart), plain);
         for other in [
             key(68, 1, 0, red),
             key(64, 2, 0, red),

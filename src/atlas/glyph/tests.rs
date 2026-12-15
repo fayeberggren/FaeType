@@ -73,7 +73,9 @@ impl Pages {
     }
 
     /// `glyph` of `instance` drawn through the atlas in `style`, its
-    /// outline drawn when it reports one, and what it shows.
+    /// outline drawn when it reports one, and what it shows. O(as for
+    /// [`GlyphCache::glyph`] and [`GlyphCache::outline`], and the pixels
+    /// it shows, plus a page's texels for each page added or cleared).
     fn draw(&mut self, instance: &FaceInstance, glyph: u16, style: &GlyphStyle) -> Option<Shown> {
         let room = self.room;
         let mut held = [0; 2];
@@ -293,7 +295,8 @@ fn direct_outline(instance: &FaceInstance, glyph: u16, style: &GlyphStyle) -> Op
 
 /// Draws each glyph of `glyphs` at each size and phase twice, a frame
 /// apart: the first draw fills a new entry, the second finds it, and both
-/// show what `direct` draws.
+/// show what `direct` draws; how many it drew. O(g × s) draws for g glyphs
+/// and s sizes.
 fn same_as_direct(
     instance: &FaceInstance,
     glyphs: &[u16],
@@ -395,9 +398,21 @@ fn every_colour_format_draws_through_the_atlas_as_rendered_directly() {
     // SVG-in-OpenType, with the palette and the text colour.
     same_as_direct(&svg_face(), &[1, 3], &[40, 97], direct_color);
     // CBDT and sbix at their strike's size and scaled, placed at the whole
-    // pixel nearest their position.
+    // pixel nearest their position: at 20 px, the CBDT square 1 px right
+    // and 3 px up from the pen, the sbix one 5 px right of it, its bottom
+    // edge 5 px below, from its outline's lower left at (2, −4) px and its
+    // offsets of (3, −1) px; a quarter pixel right and down, the same, and
+    // three quarters, a pixel further right and down.
     same_as_direct(&cbdt(), &[1], &[80, 120], direct_color);
     same_as_direct(&sbix(), &[1], &[80, 122], direct_color);
+    let mut pages = Pages::new([8, 4]);
+    pages.begin_frame();
+    for (face, at) in [(cbdt(), [1, -3]), (sbix(), [5, 1])] {
+        for (phase, shift) in [(0, 0), (1 | 1 << 2, 0), (3 | 3 << 2, 1)] {
+            let shown = pages.draw(&face, 1, &style(80, phase)).unwrap();
+            assert_eq!(shown.origin, [at[0] + shift, at[1] + shift]);
+        }
+    }
     // A glyph of a colour face without a colour presentation draws its
     // outline's coverage.
     same_as_direct(&svg_face(), &[2], &[40], direct_outline);
