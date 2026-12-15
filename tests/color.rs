@@ -1481,6 +1481,7 @@ fn compare(
         },
         x: 0,
         y: 0,
+        reads_foreground: false,
     };
     let (pa, pb) = (pa.unwrap_or_else(|| empty.clone()), pb.unwrap_or(empty));
     let at = |p: &ColorPicture, x: i32, y: i32| -> [f64; 4] {

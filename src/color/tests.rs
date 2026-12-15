@@ -334,9 +334,11 @@ fn colour_references_take_the_palette_and_the_foreground() {
     // White at alpha 0.5 × 0.5, premultiplied in linear light.
     let c = (crate::image::color::srgb_encode(0.25) * 255.0).round() as u8;
     assert_eq!(pixel(&p, 5, -5), [c, c, c, 64]);
+    assert!(p.reads_foreground);
     // An entry past the palette is transparent.
     let p = picture(draw(&instance, 2).unwrap());
     assert!(p.picture.pixels.iter().all(|&v| v == 0));
+    assert!(!p.reads_foreground);
 }
 
 #[test]
@@ -946,10 +948,12 @@ fn svg_glyphs_draw_their_element_with_the_palette_and_the_text_colour() {
         (0, -10, 10, 10)
     );
     assert_eq!(pixel(&p, 5, -5), [255, 0, 0, 255]);
+    assert!(!p.reads_foreground);
     // currentColor is the text's colour; palette entry 1 is half
     // transparent green, its alpha multiplying the fill's opacity.
     let p = picture(draw(&instance, 2).unwrap());
     assert_eq!(pixel(&p, 2, -5), [255, 255, 255, 255]);
+    assert!(p.reads_foreground);
     let green = pixel(&p, 7, -5);
     assert_eq!((green[0], green[2], green[3]), (0, 0, 128));
     assert_eq!(draw(&instance, 3), Ok(Rendered::Nothing));
@@ -960,6 +964,34 @@ fn svg_glyphs_draw_their_element_with_the_palette_and_the_text_colour() {
     let p = picture(draw(&instance, 1).unwrap());
     assert_eq!(pixel(&p, 5, -5), [255, 255, 0, 255]);
     assert_eq!(draw(&instance, 3), Ok(Rendered::Absent));
+}
+
+/// A `currentColor` reads the text colour only where `color` keeps its
+/// initial value, the text colour, or takes one of the same bits.
+#[test]
+fn svg_glyphs_read_the_text_colour_only_through_current_color() {
+    let document = br##"<svg xmlns="http://www.w3.org/2000/svg">
+  <g id="glyph1" color="red">
+    <rect x="0" y="-1000" width="1000" height="1000" fill="currentColor"/>
+  </g>
+  <rect id="glyph2" x="0" y="-1000" width="1000" height="1000" fill="#00f"/>
+  <rect id="glyph3" x="0" y="-1000" width="1000" height="1000"
+        fill="var(--color9, currentColor)"/>
+</svg>"##;
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 3, document)])), (b"CPAL", cpal())]);
+    let reads = |glyph, foreground| {
+        let style = Style {
+            foreground,
+            ..STYLE
+        };
+        picture(render(&instance, glyph, &style, &mut Scratch::default()).unwrap()).reads_foreground
+    };
+    let white = [1.0, 1.0, 1.0, 1.0];
+    assert!(!reads(1, white));
+    assert!(reads(1, [1.0, 0.0, 0.0, 1.0]));
+    assert!(!reads(2, white));
+    // A palette variable past the palette takes its fallback.
+    assert!(reads(3, white));
 }
 
 #[test]

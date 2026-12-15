@@ -38,13 +38,17 @@ pub struct Style {
     pub foreground: Color,
 }
 
-/// A drawn colour glyph: its picture, and the device pixel of its
-/// top-left corner relative to the pen's whole pixel, y downward.
+/// A drawn colour glyph: its picture, the device pixel of its top-left
+/// corner relative to the pen's whole pixel, y downward, and whether it
+/// may read the text colour, which the atlas then keys it by: a `COLR`
+/// colour reference to the foreground, or an SVG `currentColor` that
+/// resolves to the text colour, whether or not it reaches a pixel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColorPicture {
     pub picture: Picture,
     pub x: i32,
     pub y: i32,
+    pub reads_foreground: bool,
 }
 
 /// What drawing a glyph's colour presentation gives.

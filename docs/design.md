@@ -824,6 +824,10 @@ evicted entry is rasterised again, never drawn stale.
 When a face has several, the preference is COLRv1, COLRv0, SVG, then bitmap.
 Colour glyphs are drawn by the [paint pipeline](#paint-pipeline) into RGBA
 pages; foreground-colour paints use the run's text colour and are keyed by it.
+A picture records whether it may read the text colour: a COLR colour
+reference to the foreground (palette index 0xFFFF), or an SVG `currentColor`
+that resolves to a colour of the text colour's bits, the inherited initial
+`color` or one equal to it, whether or not that paint reaches a pixel.
 
 ## Paint pipeline
 

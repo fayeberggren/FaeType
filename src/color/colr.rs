@@ -206,6 +206,7 @@ pub fn render(
         picture,
         x: area.x,
         y: area.y,
+        reads_foreground: compiled.reads_foreground,
     }))
 }
 
@@ -287,12 +288,14 @@ pub fn decode_work(
     Ok(compile(instance, glyph, style, scratch)?.map(|compiled| compiled.work))
 }
 
-/// A glyph's compiled paint graph: its ops, what they may paint, and the
-/// decoding work spent.
+/// A glyph's compiled paint graph: its ops, what they may paint, the
+/// decoding work spent, and whether a colour reference took the text
+/// colour.
 struct Compiled {
     ops: Vec<Op>,
     extent: Extent,
     work: u64,
+    reads_foreground: bool,
 }
 
 /// The paint graph of `glyph` compiled in `style`, `None` when the face
@@ -339,6 +342,7 @@ fn compile(
             0
         },
         foreground: style.foreground,
+        reads_foreground: false,
         scratch,
         ops: Vec::new(),
         nodes: 0,
@@ -365,6 +369,7 @@ fn compile(
         ops: compiler.ops,
         extent,
         work: compiler.work,
+        reads_foreground: compiler.reads_foreground,
     }))
 }
 
@@ -378,6 +383,8 @@ struct Compiler<'a, 's> {
     scalars: Vec<f32>,
     palette: u16,
     foreground: Color,
+    /// Whether a colour reference compiled so far took `foreground`.
+    reads_foreground: bool,
     scratch: &'s mut Scratch,
     ops: Vec<Op>,
     nodes: u32,
@@ -684,10 +691,11 @@ impl Compiler<'_, '_> {
     }
 
     /// A colour reference's colour: a palette entry, transparent for one
-    /// past the palette, or the foreground for 0xFFFF, its alpha times the
-    /// reference's clamped to 0 to 1. O(1).
-    fn color(&self, color: ColorIndex) -> Color {
+    /// past the palette, or the foreground for 0xFFFF, which it records,
+    /// its alpha times the reference's clamped to 0 to 1. O(1).
+    fn color(&mut self, color: ColorIndex) -> Color {
         let base = if color.palette_index == FOREGROUND {
+            self.reads_foreground = true;
             self.foreground
         } else {
             match self.cpal.color(self.palette, color.palette_index) {

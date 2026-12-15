@@ -204,6 +204,7 @@ impl SvgDocument {
             palette: Vec::new(),
             foreground: [0.0, 0.0, 0.0, 1.0],
             opentype: false,
+            reads_foreground: Default::default(),
         };
         let viewport = f64::from(area.width) * f64::from(area.height);
         let size = area.width.max(area.height) as f32;
@@ -227,9 +228,10 @@ impl SvgDocument {
     /// `em` units square, with CPAL `palette` and the text's `foreground`
     /// colour, its units mapped to device pixels by `transform`, each fill
     /// and clip within the fill-work limit of the pixels per em it draws
-    /// at ([`paint::max_fill_work`]). Returns the picture and the device
-    /// pixel of its top-left corner, or `None` when there is no such
-    /// element or it draws nothing. O(as for `render`).
+    /// at ([`paint::max_fill_work`]). Returns the picture, the device
+    /// pixel of its top-left corner, and whether a `currentColor` resolved
+    /// to the text colour, or `None` when there is no such element or it
+    /// draws nothing. O(as for `render`).
     pub(crate) fn render_element(
         &self,
         id: &str,
@@ -237,7 +239,7 @@ impl SvgDocument {
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
         transform: &Affine,
-    ) -> Result<Option<(Picture, i32, i32)>, Error> {
+    ) -> Result<Option<(Picture, i32, i32, bool)>, Error> {
         let Some(node) = self.tree.by_id(id) else {
             return Ok(None);
         };
@@ -249,6 +251,7 @@ impl SvgDocument {
             palette,
             foreground,
             opentype: self.opentype,
+            reads_foreground: Default::default(),
         };
         let s = (transform[0] * transform[0] + transform[1] * transform[1]).sqrt()
             * (transform[2] * transform[2] + transform[3] * transform[3]).sqrt();
@@ -281,7 +284,12 @@ impl SvgDocument {
         }
         let (picture, _) =
             paint::execute_spent(&compiled.ops, area, Space::Srgb, size, compiled.work)?;
-        Ok(Some((picture, area.x, area.y)))
+        Ok(Some((
+            picture,
+            area.x,
+            area.y,
+            context.reads_foreground.get(),
+        )))
     }
 }
 

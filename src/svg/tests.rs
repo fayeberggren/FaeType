@@ -576,6 +576,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             palette: Vec::new(),
             foreground: [0.0, 0.0, 0.0, 1.0],
             opentype: false,
+            reads_foreground: Default::default(),
         };
         let root = render::Root::Document;
         render::compile(
@@ -611,6 +612,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
         palette: Vec::new(),
         foreground: [0.0, 0.0, 0.0, 1.0],
         opentype: false,
+        reads_foreground: Default::default(),
     };
     let mut declared = style::Declarations::default();
     assert!(declared.declare("stroke-dasharray", &lengths, false));
@@ -775,7 +777,7 @@ fn opentype_documents_ignore_switch_and_links_and_read_palettes() {
     let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
     let palette = vec![Some([0.0, 0.0, 1.0, 1.0]), Some([0.0, 1.0, 0.0, 1.0])];
     let identity = crate::paint::IDENTITY;
-    let (p, x, y) = document
+    let (p, x, y, _) = document
         .render_element("glyph1", 20.0, palette, [0.0; 4], &identity)
         .unwrap()
         .unwrap();

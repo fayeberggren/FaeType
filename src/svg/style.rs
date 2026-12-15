@@ -26,6 +26,7 @@ use super::units::{self, Cursor, Length};
 use crate::paint::{Color, MaskKind, Mode, Space};
 use crate::raster::FillRule;
 use crate::stroke::{Cap, Join};
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// A colour value as declared.
@@ -756,7 +757,8 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> [f64; 3] {
 
 /// What colours resolve against: the CPAL palette of an SVG-in-OpenType
 /// document, and the initial value of `color`, the text's colour there
-/// and black elsewhere.
+/// and black elsewhere; and whether a `currentColor` has resolved to that
+/// initial value.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Context {
     /// Each CPAL entry, `None` for one that does not read.
@@ -765,6 +767,9 @@ pub(super) struct Context {
     /// Whether gradients interpolate premultiplied, as the OpenType `SVG `
     /// table requires.
     pub opentype: bool,
+    /// Set when a `currentColor` resolves to a colour of `foreground`'s
+    /// bits: the inherited initial value, or a `color` of the same bits.
+    pub reads_foreground: Cell<bool>,
 }
 
 impl Context {
@@ -782,11 +787,17 @@ impl ColorValue {
     }
 
     /// The colour as straight sRGB-encoded RGBA, `current` standing for
-    /// `currentColor`. O(1) per fallback.
+    /// `currentColor`, which the context records when it is the text
+    /// colour. O(1) per fallback.
     pub fn resolve(&self, current: Color, context: &Context) -> Color {
         match self {
             ColorValue::Rgba(c) => *c,
-            ColorValue::Current => current,
+            ColorValue::Current => {
+                if current.map(f32::to_bits) == context.foreground.map(f32::to_bits) {
+                    context.reads_foreground.set(true);
+                }
+                current
+            }
             ColorValue::Palette(index, fallback) => match context.entry(*index) {
                 Some(c) => c,
                 None => fallback

@@ -169,7 +169,12 @@ pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rend
             _ => Error::Svg("SVG document"),
         })?;
     Ok(match drawn {
-        Some((picture, x, y)) => Rendered::Picture(ColorPicture { picture, x, y }),
+        Some((picture, x, y, reads_foreground)) => Rendered::Picture(ColorPicture {
+            picture,
+            x,
+            y,
+            reads_foreground,
+        }),
         None => Rendered::Nothing,
     })
 }
