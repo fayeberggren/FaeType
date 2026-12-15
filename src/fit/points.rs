@@ -178,6 +178,11 @@ pub fn curve_extrema(
     let Some(start) = on.iter().position(|&on| on) else {
         return;
     };
+    // Most contours have none: quadratic ones with on-curve points at
+    // their extrema, which are checked for all their curves at once.
+    if n >= 3 && !possible_extremum(ys, on) {
+        return;
+    }
     // The curve's first point, and the first two of its control points so
     // far.
     let mut from = start;
@@ -233,6 +238,39 @@ pub fn curve_extrema(
     }
 }
 
+/// Whether [`curve_extrema`] may find an extremum in a contour of `ys`
+/// and `on` of three points or more: `false` only when no two control
+/// points follow each other, so that each curve is a line or a quadratic
+/// between the on-curve points around its control point, and no such
+/// quadratic's root, computed as `curve_extrema` computes it, lies
+/// strictly between 0 and 1. Where `curve_extrema` finds no root, a zero
+/// denominator, the quotient is infinite or NaN and lies outside too. The
+/// roots are computed for every point at once, an on-curve point's passed
+/// over, which the compiler vectorises. O(n) for its n points.
+fn possible_extremum(ys: &[f32], on: &[bool]) -> bool {
+    let n = on.len();
+    let mut paired = !on[n - 1] & !on[0];
+    for (&a, &b) in on.iter().zip(&on[1..]) {
+        paired |= !a & !b;
+    }
+    if paired {
+        return true;
+    }
+    // Whether the root of the quadratic from `y0` through control `y1` to
+    // `y2` lies inside it.
+    let inside = |y0: f32, y1: f32, y2: f32| {
+        let t = (y0 - y1) / (y0 - 2.0 * y1 + y2);
+        (t > 0.0) & (t < 1.0)
+    };
+    let mut any = !on[0] & inside(ys[n - 1], ys[0], ys[1]);
+    any |= !on[n - 1] & inside(ys[n - 2], ys[n - 1], ys[0]);
+    let between = ys.iter().zip(&ys[1..]).zip(&ys[2..]);
+    for (((&y0, &y1), &y2), &on) in between.zip(&on[1..]) {
+        any |= !on & inside(y0, y1, y2);
+    }
+    any
+}
+
 /// The y, the sign of the x velocity, and how far beyond the farther end
 /// of the point at `t` of a contour's quadratic (one control point) or
 /// cubic (two) `curve` of `xs` and `ys`, its first point, control points,
@@ -284,5 +322,62 @@ pub fn previous(point: usize, contour: &Range<usize>) -> usize {
         contour.end - 1
     } else {
         point - 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One closed contour through `points`, each `(x, y, on)`.
+    fn contour(points: &[(f32, f32, bool)]) -> Points {
+        let all = 0..points.len();
+        Points {
+            x: points.iter().map(|p| p.0).collect(),
+            y: points.iter().map(|p| p.1).collect(),
+            on: points.iter().map(|p| p.2).collect(),
+            command: vec![0; points.len()],
+            contours: vec![all],
+        }
+    }
+
+    /// The y of each extremum `curve_extrema` finds.
+    fn extrema(points: &Points) -> Vec<f32> {
+        let mut found = Vec::new();
+        curve_extrema(points, &points.contours[0], |y, _, _, _, _| found.push(y));
+        found
+    }
+
+    #[test]
+    fn passes_over_only_quadratic_contours_without_an_extremum() {
+        // A control point in line with its curve's ends, whose root's
+        // denominator is zero, and one between its curve's ends.
+        let flat = contour(&[
+            (0.0, 0.0, true),
+            (50.0, 50.0, false),
+            (100.0, 100.0, true),
+            (50.0, 120.0, false),
+            (0.0, 200.0, true),
+        ]);
+        assert!(!possible_extremum(&flat.y, &flat.on));
+        assert!(extrema(&flat).is_empty());
+        // A control point past both ends of its curve.
+        let round = contour(&[
+            (0.0, 0.0, true),
+            (50.0, 100.0, false),
+            (100.0, 0.0, true),
+            (50.0, -100.0, false),
+        ]);
+        assert!(possible_extremum(&round.y, &round.on));
+        assert_eq!(extrema(&round), [50.0, -50.0]);
+        // Two control points in a row: a cubic, walked whatever its roots.
+        let cubic = contour(&[
+            (0.0, 0.0, true),
+            (0.0, 10.0, false),
+            (100.0, 20.0, false),
+            (100.0, 30.0, true),
+        ]);
+        assert!(possible_extremum(&cubic.y, &cubic.on));
+        assert!(extrema(&cubic).is_empty());
     }
 }
