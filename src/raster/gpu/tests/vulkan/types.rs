@@ -22,8 +22,9 @@ pub const fn api_version(major: u32, minor: u32) -> u32 {
 
 pub const API_VERSION_1_3: u32 = api_version(1, 3);
 
-// Dispatchable handles are pointers to driver objects; each call states
-// its own external synchronization, which the caller keeps.
+// Dispatchable handles are pointers to driver objects. They are neither
+// `Send` nor `Sync`, so a context holding them stays on one thread, which
+// keeps every call's external synchronisation.
 macro_rules! dispatchable {
     ($($name:ident),* $(,)?) => {$(
         #[repr(transparent)]
@@ -33,13 +34,6 @@ macro_rules! dispatchable {
         impl $name {
             pub const NULL: $name = $name(std::ptr::null_mut());
         }
-
-        // SAFETY: the handle is an opaque driver pointer never
-        // dereferenced here; Vulkan allows using it from any thread under
-        // each call's external-synchronization rules.
-        unsafe impl Send for $name {}
-        // SAFETY: as above.
-        unsafe impl Sync for $name {}
     )*};
 }
 
@@ -403,7 +397,7 @@ pub struct PipelineShaderStageCreateInfo {
     pub stage: Flags,
     pub module: ShaderModule,
     pub name: *const c_char,
-    /// `const VkSpecializationInfo*`, null without specialization.
+    /// `const VkSpecializationInfo*`, null without specialisation.
     pub specialization_info: *const c_void,
 }
 

@@ -12,8 +12,11 @@
 //!   submits only to a compute-only queue family, never to the graphics
 //!   queue a compositor renders on. Its queue's `LOW` global priority only
 //!   orders its jobs after others still waiting to reach the hardware.
-//! - It enables `robustBufferAccess`, so no storage-buffer access leaves
-//!   its descriptor's range.
+//! - It enables `robustBufferAccess`, so a storage-buffer access out of
+//!   bounds touches no memory but the bound buffer's.
+//! - It binds the input and scratch buffers for each submission, borrowed
+//!   until it has finished, and checks every fill and copy against its
+//!   buffers' sizes, which robustness does not cover.
 //! - It aborts the process when a submission fails, the device is lost, or
 //!   a submission has not finished [`FENCE_TIMEOUT`] after it started,
 //!   well before amdgpu's 2 s job timeout, and a [`Watchdog`] aborts it
@@ -115,8 +118,8 @@ fn device_numbers(node: &Path) -> Result<(i64, i64), String> {
         return Err(format!("{} is not a character device", node.display()));
     }
     let rdev = metadata.rdev();
-    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
-    let minor = (rdev & 0xff) | ((rdev >> 12) & !0xff);
+    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & 0xffff_f000);
+    let minor = (rdev & 0xff) | ((rdev >> 12) & 0xffff_ff00);
     Ok((major as i64, minor as i64))
 }
 
@@ -363,7 +366,9 @@ impl Gpu {
 
     /// A buffer of `bytes` for `usage` in memory of a type with every
     /// flag of `wanted`, preferring one that also has `preferred`, mapped
-    /// when host-visible. `bytes` is above 0.
+    /// when host-visible, which it must be only together with
+    /// host-coherent. `bytes` is above 0. O(m) for m memory types, besides
+    /// the driver's work.
     pub fn buffer(
         &self,
         bytes: u64,
@@ -417,6 +422,10 @@ impl Gpu {
                 (f.bind_buffer_memory)(device, buffer.buffer, buffer.memory, 0)
             })?;
             if wanted & MEMORY_PROPERTY_HOST_VISIBLE != 0 {
+                assert!(
+                    wanted & MEMORY_PROPERTY_HOST_COHERENT != 0,
+                    "a host-visible buffer is host-coherent"
+                );
                 let mut mapped = std::ptr::null_mut();
                 // SAFETY: host-visible memory, mapped once, whole.
                 check("vkMapMemory", unsafe {
@@ -428,23 +437,23 @@ impl Gpu {
         })
     }
 
-    /// Points the descriptor set at `input` and `scratch`, the first
-    /// `input_bytes` and `scratch_bytes` of each; no submission may be
-    /// pending, as none is between [`Gpu::submit`]s.
-    pub fn bind(
+    /// Points the descriptor set at the whole of `input` and `scratch`,
+    /// records the commands `record` gives into the command buffer with
+    /// the set bound, submits them, and waits for them, so both buffers
+    /// stay borrowed until the device has finished with them; aborts the
+    /// process when the submission fails, the device is lost, or the
+    /// submission has not finished [`FENCE_TIMEOUT`] after it started.
+    pub fn submit(
         &self,
         input: &GpuBuffer,
-        input_bytes: u64,
         scratch: &GpuBuffer,
-        scratch_bytes: u64,
-    ) {
-        assert!(input_bytes <= input.bytes && scratch_bytes <= scratch.bytes);
-        let infos = [(input, input_bytes), (scratch, scratch_bytes)].map(|(buffer, range)| {
-            DescriptorBufferInfo {
-                buffer: buffer.buffer,
-                offset: 0,
-                range,
-            }
+        record: impl FnOnce(&mut Commands),
+    ) -> Result<(), String> {
+        let (device, f) = (self.device, &self.functions);
+        let infos = [input, scratch].map(|buffer| DescriptorBufferInfo {
+            buffer: buffer.buffer,
+            offset: 0,
+            range: buffer.bytes,
         });
         let writes = [INPUT_BINDING.binding, SCRATCH_BINDING.binding]
             .iter()
@@ -458,30 +467,18 @@ impl Gpu {
                 ..Default::default()
             })
             .collect::<Vec<_>>();
-        self.watchdog
-            .guard("vkUpdateDescriptorSets", CALL_LIMIT, || {
-                // SAFETY: the writes and their buffer infos outlive the call,
-                // and no pending submission uses the set.
-                unsafe {
-                    (self.functions.update_descriptor_sets)(
-                        self.device,
-                        writes.len() as u32,
-                        writes.as_ptr(),
-                        0,
-                        std::ptr::null(),
-                    )
-                }
-            });
-    }
-
-    /// Records the commands `record` gives into the command buffer, with
-    /// the descriptor set bound, submits them, and waits for them;
-    /// aborts the process when the submission fails, the device is lost,
-    /// or the submission has not finished [`FENCE_TIMEOUT`] after it
-    /// started.
-    pub fn submit(&self, record: impl FnOnce(&mut Commands)) -> Result<(), String> {
-        let (device, f) = (self.device, &self.functions);
         self.watchdog.guard("recording", CALL_LIMIT, || {
+            // SAFETY: the writes and their buffer infos outlive the call,
+            // and no submission is pending, so none uses the set.
+            unsafe {
+                (f.update_descriptor_sets)(
+                    device,
+                    writes.len() as u32,
+                    writes.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
             // SAFETY: the pool's command buffer is not pending: every
             // submission is waited for.
             check("vkResetCommandPool", unsafe {
@@ -757,7 +754,8 @@ fn compute_family(functions: &InstanceFunctions, physical: PhysicalDevice) -> Op
 
 /// Creates the device on `physical`, with one queue of a compute-only
 /// family at `LOW` global priority, `robustBufferAccess`, and
-/// `synchronization2`; returns it and the family.
+/// `synchronization2`; returns it and the family. O(e + f) for e
+/// extensions and f queue families, besides the driver's work.
 fn device(
     functions: &InstanceFunctions,
     physical: PhysicalDevice,
@@ -896,8 +894,10 @@ pub struct Commands<'a> {
 }
 
 impl Commands<'_> {
-    /// Fills the first `bytes` of `buffer`, a multiple of 4, with zeros.
+    /// Fills the first `bytes` of `buffer`, a multiple of 4 above 0, with
+    /// zeros.
     pub fn fill(&mut self, buffer: &GpuBuffer, bytes: u64) {
+        assert!(bytes > 0 && bytes.is_multiple_of(4) && bytes <= buffer.bytes);
         let gpu = self.gpu;
         // SAFETY: the command buffer is recording; the range lies within
         // the buffer, a transfer destination.
@@ -914,6 +914,7 @@ impl Commands<'_> {
         to: u64,
         bytes: u64,
     ) {
+        assert!(bytes > 0 && from + bytes <= source.bytes && to + bytes <= destination.bytes);
         let gpu = self.gpu;
         let region = BufferCopy {
             src_offset: from,

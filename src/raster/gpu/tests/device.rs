@@ -402,7 +402,7 @@ struct Buffers<'a> {
 
 impl<'a> Buffers<'a> {
     /// The buffers of `input` and of a scratch of `noise.len()` words, at
-    /// least 1, starting as `noise`, bound to the kernels' descriptor set.
+    /// least 1, starting as `noise`. O(w) for w words.
     fn new(gpu: &'a Gpu, input: &[u32], noise: &[u32]) -> Buffers<'a> {
         let bytes = |words: usize| 4 * words.max(1) as u64;
         let device = |bytes: u64, usage: u32| {
@@ -422,7 +422,7 @@ impl<'a> Buffers<'a> {
         let mut upload = host(input_bytes + scratch_bytes, BUFFER_USAGE_TRANSFER_SRC);
         upload.write(0, input);
         upload.write((input_bytes / 4) as usize, noise);
-        let buffers = Buffers {
+        Buffers {
             input: device(
                 input_bytes,
                 BUFFER_USAGE_STORAGE_BUFFER | BUFFER_USAGE_TRANSFER_DST,
@@ -433,17 +433,16 @@ impl<'a> Buffers<'a> {
             ),
             download: host(scratch_bytes, BUFFER_USAGE_TRANSFER_DST),
             upload: Some((upload, input_bytes)),
-        };
-        gpu.bind(&buffers.input, input_bytes, &buffers.scratch, scratch_bytes);
-        buffers
+        }
     }
 
     /// Submits the commands `record` gives, after the uploads in the
-    /// first submission, and waits for them.
+    /// first submission, with the input and scratch bound to the kernels'
+    /// descriptor set, and waits for them.
     fn run(&mut self, gpu: &Gpu, record: impl FnOnce(&mut Commands, &Buffers)) {
         let upload = self.upload.take();
         let buffers = &*self;
-        gpu.submit(|commands| {
+        gpu.submit(&buffers.input, &buffers.scratch, |commands| {
             if let Some((upload, input_bytes)) = &upload {
                 commands.copy(upload, 0, &buffers.input, 0, *input_bytes);
                 let scratch_bytes = buffers.scratch.bytes();
