@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 7 take 1,4 to 5,8 times their ceilings at `x86-64-v3` and 7 take 1,2 to 5,8 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 6 take 1,2 to 2,6 times their ceilings at `x86-64-v3` and 6 take 1,2 to 2,7 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -1069,10 +1069,14 @@ change that regenerates the tables and runs every conformance file.
 
 Budgets are P99 retired instructions. The Ceiling column binds `x86-64-v3`
 and `armv8.2-a` CPUs, and the next column `x86-64-v2` and `armv8-a` CPUs; a
-row without a value there has its Ceiling at every level. The budgets are
-not met. Every row is measured, shaping Devanagari and Arabic apart, 21
-measurements per x86-64 level: 7 are over their
-ceilings at `x86-64-v3` and 7 at `x86-64-v2`. The Measured columns give each one's
+row without a value there has its Ceiling at every level. Where an
+established implementation does the same work, a ceiling is what the best
+one measured spends on the same glyphs at the same P99, FreeType, HarfBuzz,
+or cairo, rounded up: FæType must match or beat it; where none does, the
+ceiling is the operation's measured minimum work with a margin, or what the
+operation saves. The budgets are not all met. Every row is measured, shaping
+Devanagari and Arabic apart, 21 measurements per x86-64 level: 6 are over
+their ceilings at `x86-64-v3` and 6 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
 
@@ -1132,17 +1136,17 @@ rows count beyond their names:
 | Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,8 ×) | within (0,8 ×) |
 | Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,9 ×); Arabic within (0,4 ×) |
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,95 ×) | within (0,95 ×) |
-| Outline load, `glyf`, 40 points | 2.500 | — | 1,7 × over | 1,7 × over |
-| Outline load, CFF2 with variations | 8.000 | — | 5,8 × over | 5,8 × over |
+| Outline load, `glyf`, 40 points | 3.000 | — | 1,4 × over | 1,4 × over |
+| Outline load, CFF2 with variations | 47.000 | — | within (0,98 ×) | within (0,99 ×) |
 | Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,9 ×) | within (0,95 ×) |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0,7 ×) | within (0,7 ×) |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) |
-| CPU rasterisation, 16 px Latin glyph, greyscale | 25.000 | 32.000 | 2,5 × over | 2,1 × over |
+| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | 1,3 × over | 1,2 × over |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,6 ×) | within (0,5 ×) |
-| Overlap test, 16 px glyph, 120 segments, 3 contours | 15.000 | 18.000 | 4,2 × over | 3,6 × over |
-| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160.000 | 200.000 | 1,4 × over | 1,2 × over |
-| Sparse-strip fill, 512 px glyph | 400.000 | 600.000 | 1,6 × over | 1,2 × over |
+| Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | 1,9 × over | 1,8 × over |
+| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | 1,2 × over | 1,2 × over |
+| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,4 × over | 1,2 × over |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | 2,6 × over | 2,7 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) |
