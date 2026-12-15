@@ -220,31 +220,44 @@ fn on_the_gpu(batch: &RasterBatch, random: &mut Random) -> (Vec<Vec<u8>>, u64) {
                     .unwrap_or_else(|error| panic!("{kernel:?} {dispatch:?}: {error}"));
             }
             if kernel == Kernel::Accumulate {
-                accumulates_the_cpu_s_cells(batch, sequence, &scratch);
+                accumulates_the_cpu_s_cells(batch, sequence, &scratch, "the kernel");
             }
         }
-        let bytes: Vec<u8> = scratch.iter().flat_map(|word| word.to_le_bytes()).collect();
-        for index in sequence.jobs.clone() {
-            let Some(copy) = coverage(batch, index as usize) else {
-                continue;
-            };
-            let (width, row_length) = (copy.width as usize, copy.row_length as usize);
-            out[index as usize] = (0..copy.height as usize)
-                .flat_map(|row| {
-                    let start = copy.offset as usize + row * row_length;
-                    bytes[start..start + width].iter().copied()
-                })
-                .collect();
-        }
+        copy_coverage(batch, sequence, &scratch, &mut out);
     }
     (out, ran)
 }
 
-/// Checks the accumulation cells of `sequence` of `batch` in `scratch`
-/// against [`super::super::accumulate`]'s, each a 16.16 sum, so a
-/// difference too small to change a coverage byte shows. O(c + w) for c
-/// cells crossed and w cells.
-fn accumulates_the_cpu_s_cells(batch: &RasterBatch, sequence: &Sequence, scratch: &[u32]) {
+/// Copies each job of `sequence` of `batch` with pixels out of `scratch`
+/// into its entry of `out`, rows `width` bytes apart, as a caller's copies
+/// ([`coverage`]) read it once the sequence's resolution has run. O(w + p)
+/// for w scratch words and p pixels.
+fn copy_coverage(batch: &RasterBatch, sequence: &Sequence, scratch: &[u32], out: &mut [Vec<u8>]) {
+    let bytes: Vec<u8> = scratch.iter().flat_map(|word| word.to_le_bytes()).collect();
+    for index in sequence.jobs.clone() {
+        let Some(copy) = coverage(batch, index as usize) else {
+            continue;
+        };
+        let (width, row_length) = (copy.width as usize, copy.row_length as usize);
+        out[index as usize] = (0..copy.height as usize)
+            .flat_map(|row| {
+                let start = copy.offset as usize + row * row_length;
+                bytes[start..start + width].iter().copied()
+            })
+            .collect();
+    }
+}
+
+/// Checks the accumulation cells of `sequence` of `batch` in `scratch`,
+/// from `who`, against [`super::super::accumulate`]'s, each a 16.16 sum,
+/// so a difference too small to change a coverage byte shows. O(c + w)
+/// for c cells crossed and w cells.
+fn accumulates_the_cpu_s_cells(
+    batch: &RasterBatch,
+    sequence: &Sequence,
+    scratch: &[u32],
+    who: &str,
+) {
     let mut cells = vec![0; sequence.cells as usize];
     for index in sequence.jobs.clone() {
         let job = &batch.jobs[index as usize];
@@ -262,7 +275,7 @@ fn accumulates_the_cpu_s_cells(batch: &RasterBatch, sequence: &Sequence, scratch
             .rfind(|&index| batch.jobs[index as usize].cells as usize <= at)
             .expect("a job holds the cell");
         panic!(
-            "cell {at} of job {job}: {} from the kernel, {} from the CPU",
+            "cell {at} of job {job}: {} from {who}, {} from the CPU",
             scratch[at] as i32, cells[at]
         );
     }
@@ -273,23 +286,35 @@ fn accumulates_the_cpu_s_cells(batch: &RasterBatch, sequence: &Sequence, scratch
 /// returns the instructions the kernels ran. O(i + c + p) for i
 /// instructions run, c cells crossed, and p raster pixels.
 fn matches_the_cpu(batch: &RasterBatch, seed: u64) -> u64 {
+    let (got, ran) = on_the_gpu(batch, &mut Random(seed));
+    same_coverage(batch, &got, &cpu_coverage(batch), "the kernels");
+    ran
+}
+
+/// The CPU executor's coverage of each job of `batch`, rows `width`
+/// bytes apart. O(c + p) for c cells crossed and p raster pixels.
+fn cpu_coverage(batch: &RasterBatch) -> Vec<Vec<u8>> {
     let mut cpu = CpuRasterizer::default();
-    let expected: Vec<Vec<u8>> = (0..batch.jobs.len())
+    (0..batch.jobs.len())
         .map(|index| {
             let job = &batch.jobs[index];
             let mut out = vec![0; job.width as usize * job.height as usize];
             cpu.job(batch, index, &mut out, job.width as usize);
             out
         })
-        .collect();
-    let (got, ran) = on_the_gpu(batch, &mut Random(seed));
-    for (index, (got, expected)) in got.iter().zip(&expected).enumerate() {
+        .collect()
+}
+
+/// Checks each job's coverage `got` from `who` against the CPU's,
+/// `expected`, bit for bit. O(p) for p pixels.
+fn same_coverage(batch: &RasterBatch, got: &[Vec<u8>], expected: &[Vec<u8>], who: &str) {
+    for (index, (got, expected)) in got.iter().zip(expected).enumerate() {
         if got != expected {
             let job = &batch.jobs[index];
             let pixel = got.iter().zip(expected).position(|(a, b)| a != b).unwrap();
             panic!(
                 "job {index}, {} × {} {:?}, supersampled {}, from winding {}: pixel ({}, {}) \
-                 is {} from the kernels, {} from the CPU",
+                 is {} from {who}, {} from the CPU",
                 job.width,
                 job.height,
                 job.rule,
@@ -302,11 +327,26 @@ fn matches_the_cpu(batch: &RasterBatch, seed: u64) -> u64 {
             );
         }
     }
-    ran
 }
+
+/// What the corpora below call on each batch with its seed: a check of
+/// its coverage, returning the instructions the interpreter ran.
+type Check<'a> = &'a mut dyn FnMut(&RasterBatch, u64) -> u64;
 
 #[test]
 fn matches_the_cpu_on_the_raster_tests_shapes() {
+    let batch = shapes();
+    let ran = matches_the_cpu(&batch, SHAPES_SEED);
+    eprintln!("gpu shapes: {} jobs, {ran} instructions", batch.jobs.len());
+}
+
+/// The seed of [`shapes`]' check.
+const SHAPES_SEED: u64 = 1;
+
+/// The raster tests' shapes under both fill rules, single-sampled and
+/// supersampled, from the windings strips' gaps give, and the longest
+/// lines, as one batch. O(l) for l lines.
+fn shapes() -> RasterBatch {
     let mut batch = RasterBatch::default();
     for rule in [FillRule::NonZero, FillRule::EvenOdd] {
         for (radius, n) in [(0.7, 8), (3.3, 24), (20.4, 90), (29.9, 160)] {
@@ -374,14 +414,20 @@ fn matches_the_cpu_on_the_raster_tests_shapes() {
         },
     ];
     batch.push(256, 256, FillRule::NonZero, true, 0, &extremes, [0, 0]);
-    let ran = matches_the_cpu(&batch, 1);
-    eprintln!("gpu shapes: {} jobs, {ran} instructions", batch.jobs.len());
+    batch
 }
 
 #[test]
 fn matches_the_cpu_on_strips_from_their_gap_windings() {
-    // A ring and a bowl too large for an atlas entry, as strips: each a
-    // job from its gap's winding.
+    let jobs = strips(&mut matches_the_cpu);
+    eprintln!("gpu strips: {jobs} jobs");
+}
+
+/// Calls `check` on batches of a ring and a bowl too large for an atlas
+/// entry, as strips, each a job from its gap's winding, single-sampled
+/// and supersampled under both fill rules; returns the jobs. O(l + p)
+/// for l lines and p pixels, besides `check`.
+fn strips(check: Check) -> usize {
     let mut jobs = 0;
     for supersample in [false, true] {
         let factor = if supersample { SUPERSAMPLE as i32 } else { 1 };
@@ -412,10 +458,10 @@ fn matches_the_cpu_on_strips_from_their_gap_windings() {
                 }
             }
             jobs += batch.jobs.len();
-            matches_the_cpu(&batch, 5);
+            check(&batch, 5);
         }
     }
-    eprintln!("gpu strips: {jobs} jobs");
+    jobs
 }
 
 /// A random closed polygon of `n` points within `width` × `height` raster
@@ -434,6 +480,15 @@ fn random_polygon(random: &mut Random, n: usize, width: i32, height: i32) -> Vec
 
 #[test]
 fn matches_the_cpu_on_random_overlapping_contours() {
+    let (jobs, ran) = random_contours(&mut matches_the_cpu);
+    eprintln!("gpu random contours: {jobs} jobs, {ran} instructions");
+}
+
+/// Calls `check` on 60 batches of up to six jobs of random overlapping
+/// contours, of random sizes, sampling, fill rules, and windings, some 0
+/// px wide; returns the jobs and the instructions `check` reports.
+/// O(l + p) for l lines and p pixels, besides `check`.
+fn random_contours(check: Check) -> (usize, u64) {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let (mut jobs, mut ran) = (0, 0);
     for round in 0..60 {
@@ -461,15 +516,24 @@ fn matches_the_cpu_on_random_overlapping_contours() {
             batch.push(width, height, rule, supersample, winding, &lines, [0, 0]);
         }
         jobs += batch.jobs.len();
-        ran += matches_the_cpu(&batch, round + 11);
+        ran += check(&batch, round + 11);
     }
-    eprintln!("gpu random contours: {jobs} jobs, {ran} instructions");
+    (jobs, ran)
 }
 
 #[test]
 fn matches_the_cpu_across_sequences() {
-    // Five supersampled 256 px jobs: the first three fill one sequence,
-    // and the second's coverage starts after its own cells.
+    let ran = matches_the_cpu(&sequences(), SEQUENCES_SEED);
+    eprintln!("gpu sequences: {ran} instructions");
+}
+
+/// The seed of [`sequences`]' check.
+const SEQUENCES_SEED: u64 = 9;
+
+/// A batch of two sequences: five supersampled 256 px jobs, the first
+/// three filling the first sequence, and a small one, so the second
+/// sequence's coverage starts after its own cells. O(l) for l lines.
+fn sequences() -> RasterBatch {
     let mut batch = RasterBatch::default();
     for k in 0..5 {
         let lines = [
@@ -482,17 +546,15 @@ fn matches_the_cpu_across_sequences() {
     let lines = star(6.0, 3.5, 5.0, 1);
     batch.push(13, 7, FillRule::EvenOdd, false, 0, &lines, [0, 0]);
     assert_eq!(batch.sequences.len(), 2);
-    let ran = matches_the_cpu(&batch, 9);
-    eprintln!("gpu sequences: {ran} instructions");
+    batch
 }
 
 /// Pushes every `every`th glyph of `face` at `sizes`, alternately unfitted
 /// and Light, at the phases a glyph's ID picks, onto batches of 64 jobs,
-/// a glyph larger than an atlas entry as its strips, and checks each batch
-/// against the CPU; returns the jobs and the supersampled ones. O(g × s ×
-/// (p + i)) for g glyphs, s sizes, and each glyph's p pixels and i
-/// instructions run.
-fn matches_the_cpu_on_glyphs(face: Arc<Face>, sizes: &[f32], every: u16) -> (usize, usize) {
+/// a glyph larger than an atlas entry as its strips, and calls `check` on
+/// each batch; returns the jobs and the supersampled ones. O(g × s × p)
+/// for g glyphs, s sizes, and each glyph's p pixels, besides `check`.
+fn glyphs(face: Arc<Face>, sizes: &[f32], every: u16, check: Check) -> (usize, usize) {
     let instance = FaceInstance::new(face.clone(), &[]);
     let mut scratch = Scratch::default();
     let mut batch = RasterBatch::default();
@@ -501,7 +563,7 @@ fn matches_the_cpu_on_glyphs(face: Arc<Face>, sizes: &[f32], every: u16) -> (usi
     let mut check = |batch: &mut RasterBatch| {
         jobs += batch.jobs.len();
         supersampled += batch.jobs.iter().filter(|job| job.supersample).count();
-        matches_the_cpu(batch, u64::from(face.glyph_count) + jobs as u64);
+        check(batch, u64::from(face.glyph_count) + jobs as u64);
         batch.clear();
     };
     for (index, &size) in sizes.iter().enumerate() {
@@ -560,15 +622,29 @@ fn matches_the_cpu_on_glyphs(face: Arc<Face>, sizes: &[f32], every: u16) -> (usi
 
 #[test]
 fn matches_the_cpu_on_the_bundled_faces_glyphs() {
+    bundled_glyphs("gpu", &mut matches_the_cpu);
+}
+
+/// Calls `check` on batches of every glyph of each bundled face at 11
+/// and 26.5 px, and prints the jobs after `label`. O(g × p) for g glyphs
+/// of p pixels each, besides `check`.
+fn bundled_glyphs(label: &str, check: Check) {
     for face in crate::test_fonts::bundled() {
-        let (jobs, supersampled) = matches_the_cpu_on_glyphs(face, &[11.0, 26.5], 1);
+        let (jobs, supersampled) = glyphs(face, &[11.0, 26.5], 1, &mut *check);
         assert!(jobs > 100);
-        eprintln!("gpu bundled glyphs: {jobs} jobs, {supersampled} supersampled");
+        eprintln!("{label} bundled glyphs: {jobs} jobs, {supersampled} supersampled");
     }
 }
 
 #[test]
 fn matches_the_cpu_on_the_test_data_s_glyphs() {
+    test_data_glyphs("gpu", &mut matches_the_cpu);
+}
+
+/// Calls `check` on batches of the glyphs of four of the test data's
+/// fonts, and prints the jobs after `label`, or that a font is absent.
+/// O(g × p) for g glyphs of p pixels each, besides `check`.
+fn test_data_glyphs(label: &str, check: Check) {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data");
     // A CFF face, a variable TrueType face whose glyphs take the overlap
     // test, and two TrueType faces: their glyphs at 18 px, Light at 41 px,
@@ -584,14 +660,14 @@ fn matches_the_cpu_on_the_test_data_s_glyphs() {
     ];
     for (path, every) in fonts {
         let Ok(bytes) = std::fs::read(data.join(path)) else {
-            eprintln!("gpu glyphs: not run: target/data/{path} (tools/fetch-data.sh)");
+            eprintln!("{label} glyphs: not run: target/data/{path} (tools/fetch-data.sh)");
             continue;
         };
         let face = Arc::new(Face::parse(bytes.into(), 0).expect("the font parses"));
-        let (jobs, supersampled) = matches_the_cpu_on_glyphs(face.clone(), &[18.0, 41.0], every);
-        let (strips, _) = matches_the_cpu_on_glyphs(face, &[300.0], every * 16);
+        let (jobs, supersampled) = glyphs(face.clone(), &[18.0, 41.0], every, &mut *check);
+        let (strips, _) = glyphs(face, &[300.0], every * 16, &mut *check);
         eprintln!(
-            "gpu glyphs: {path}: {jobs} jobs, {supersampled} supersampled, {strips} at 300 px"
+            "{label} glyphs: {path}: {jobs} jobs, {supersampled} supersampled, {strips} at 300 px"
         );
     }
 }
