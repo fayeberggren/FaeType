@@ -527,7 +527,10 @@ fn segments(points: &Points, shallow: f32, zoned: &dyn Fn(f32) -> bool, scratch:
             }
             let (before, after) = (previous(first, contour), next(last, contour));
             let (rise_before, rise_after) = (points.y[before] - y, points.y[after] - y);
-            let way = (points.x[after] - points.x[before]).signum();
+            // The way along x the contour turns back, none when the
+            // neighbours share an x, which takes no tip.
+            let along = points.x[after] - points.x[before];
+            let way = along.signum();
             let mut free = true;
             let mut p = first;
             loop {
@@ -537,7 +540,7 @@ fn segments(points: &Points, shallow: f32, zoned: &dyn Fn(f32) -> bool, scratch:
                 }
                 p = next(p, contour);
             }
-            let tip = free && before != last && rise_before * rise_after > 0.0 && way != 0.0;
+            let tip = free && before != last && rise_before * rise_after > 0.0 && along != 0.0;
             let mark = if tip { segments.len() as u32 } else { EXAMINED };
             let mut p = first;
             loop {
@@ -1189,6 +1192,37 @@ fn interpolation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tips `segments` takes from the closed contour `xy`, all points
+    /// on the curve: each tip's first point and direction. O(p log p) for
+    /// p points.
+    fn tips(xy: &[(f32, f32)]) -> Vec<(u32, i8)> {
+        let points = Points {
+            x: xy.iter().map(|p| p.0).collect(),
+            y: xy.iter().map(|p| p.1).collect(),
+            on: vec![true; xy.len()],
+            command: (0..xy.len() as u32).collect(),
+            contours: std::iter::once(0..xy.len()).collect(),
+        };
+        let mut scratch = Scratch::default();
+        segments(&points, 0.0, &|_| false, &mut scratch);
+        scratch
+            .segments
+            .iter()
+            .filter(|segment| segment.tip)
+            .map(|segment| (segment.first, segment.dir))
+            .collect()
+    }
+
+    #[test]
+    fn takes_a_tip_only_where_the_contour_turns_back_along_x() {
+        // A pointed top whose neighbours lie left and right of it is a tip.
+        assert_eq!(tips(&[(0.0, 0.0), (50.0, 1000.0), (100.0, 0.0)]).len(), 1);
+        // A needle whose top's neighbours share an x turns back with no way
+        // along x, so it takes no tip, for either sign of the zero.
+        assert!(tips(&[(50.0, 0.0), (50.0, 1000.0), (50.0, 500.0)]).is_empty());
+        assert!(tips(&[(-0.0, 0.0), (0.0, 1000.0), (0.0, 500.0)]).is_empty());
+    }
 
     #[test]
     fn orders_positions_as_a_stable_sort_by_total_order() {
