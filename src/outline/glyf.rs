@@ -926,11 +926,48 @@ fn draw_contour<const KEPT: bool>(
     put(out, Command::Close);
 }
 
-/// Writes `command` into the next of the reserved slots `out`. O(1).
+/// Writes `command` into the next of the reserved slots `out`, each of
+/// its points coordinate by coordinate into a command of its kind: a
+/// point copied whole is first packed into one 64-bit integer, some four
+/// instructions more for each. O(1).
 #[inline(always)]
 fn put(out: &mut std::slice::IterMut<Command>, command: Command) {
-    if let Some(slot) = out.next() {
-        *slot = command;
+    let Some(slot) = out.next() else {
+        return;
+    };
+    let set = |to: &mut Point, [x, y]: Point| {
+        to[0] = x;
+        to[1] = y;
+    };
+    match command {
+        Command::Move(p) => {
+            *slot = Command::Move([0.0; 2]);
+            if let Command::Move(to) = slot {
+                set(to, p);
+            }
+        }
+        Command::Line(p) => {
+            *slot = Command::Line([0.0; 2]);
+            if let Command::Line(to) = slot {
+                set(to, p);
+            }
+        }
+        Command::Quad(c, p) => {
+            *slot = Command::Quad([0.0; 2], [0.0; 2]);
+            if let Command::Quad(to_c, to) = slot {
+                set(to_c, c);
+                set(to, p);
+            }
+        }
+        Command::Cubic(c0, c1, p) => {
+            *slot = Command::Cubic([0.0; 2], [0.0; 2], [0.0; 2]);
+            if let Command::Cubic(to_c0, to_c1, to) = slot {
+                set(to_c0, c0);
+                set(to_c1, c1);
+                set(to, p);
+            }
+        }
+        Command::Close => *slot = Command::Close,
     }
 }
 
