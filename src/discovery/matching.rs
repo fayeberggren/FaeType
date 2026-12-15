@@ -29,7 +29,7 @@
 //! language, or name only one, which would draw Japanese Han with Korean
 //! forms.
 
-use std::sync::Arc;
+use std::borrow::Cow;
 
 use super::record::{Axes, FaceRecord, Interval};
 use super::rules::{self, Pattern};
@@ -360,15 +360,156 @@ fn variations(face: &FaceRecord, weight: f32, width: f32, slope: Chosen) -> Vec<
 /// The key the family index files `name` under: case-folded without
 /// spaces, as Fontconfig compares family names. O(length).
 pub(crate) fn family_key(name: &str) -> String {
+    let key: Vec<u8> = key_bytes(&key_source(name)).collect();
+    // Lowercasing ASCII letters and dropping spaces, which are never part
+    // of a longer character, keep UTF-8 whole, so no byte is replaced.
+    String::from_utf8_lossy(&key).into_owned()
+}
+
+/// What `name`'s key is read from: the name itself when it is ASCII, where
+/// case folding changes only A to Z, else its case folding. O(length).
+fn key_source(name: &str) -> Cow<'_, [u8]> {
     if name.is_ascii() {
-        // Case folding changes only A to Z among ASCII characters.
-        let mut key = String::with_capacity(name.len());
-        for byte in name.bytes().filter(|&byte| byte != b' ') {
-            key.push(char::from(byte.to_ascii_lowercase()));
-        }
-        return key;
+        Cow::Borrowed(name.as_bytes())
+    } else {
+        Cow::Owned(case::fold(name, "").into_bytes())
     }
-    case::fold(name, "").chars().filter(|&c| c != ' ').collect()
+}
+
+/// The bytes of the key whose [`key_source`] is `source`: without spaces,
+/// ASCII letters lowercased, which leaves a case folding as it is. O(1)
+/// per byte read.
+fn key_bytes(source: &[u8]) -> impl Iterator<Item = u8> + Clone + '_ {
+    source
+        .iter()
+        .filter(|&&byte| byte != b' ')
+        .map(u8::to_ascii_lowercase)
+}
+
+/// The FNV-1a hash of a key's bytes, which only spreads keys. O(length).
+fn key_hash(key: impl Iterator<Item = u8>) -> u64 {
+    key.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// The family index: every family name of every face, by its
+/// [`family_key`], sorted by a hash of the key, then by the key, then by
+/// face, so that each key's faces lie together in collection order and a
+/// lookup searches them by halves. It holds where each name lies among
+/// its face's names, and reads the name from the records it was built
+/// from; keys are compared whole, so the hash only spreads them, and
+/// sorting bounds the work whatever names a font gives.
+#[derive(Default)]
+pub(crate) struct Families {
+    /// Per name filed: its key's hash, its face, and its number among its
+    /// face's names.
+    names: Vec<(u64, u32, u32)>,
+    /// Per name filed, its face.
+    faces: Vec<FaceId>,
+}
+
+/// The number of buckets the index's names are first sorted into, by the
+/// top bits of their keys' hashes.
+const BUCKET_BITS: u32 = 11;
+
+impl Families {
+    /// The index of `records`, a face filed once under each key of its
+    /// names. O(n log n + l) for n family names of l bytes, O(n + l)
+    /// expected.
+    pub fn new(records: &[FaceRecord]) -> Families {
+        // Every name in filing order, by face and then among its face's
+        // names, with its face and number, and filed as its key's hash
+        // and its place in that order, which sort as one integer.
+        let count = records.iter().map(|face| face.family_names().len()).sum();
+        let mut names: Vec<&str> = Vec::with_capacity(count);
+        let mut owners: Vec<(u32, u32)> = Vec::with_capacity(count);
+        let mut filed: Vec<u128> = Vec::with_capacity(count);
+        let mut counts = vec![0u32; (1 << BUCKET_BITS) + 1];
+        let mut last = ("", 0);
+        for (id, face) in records.iter().enumerate() {
+            for (number, name) in face.family_names().enumerate() {
+                // Faces of one family follow one another with its names.
+                let hash = if name == last.0 {
+                    last.1
+                } else {
+                    key_hash(key_bytes(&key_source(name)))
+                };
+                last = (name, hash);
+                counts[(hash >> (64 - BUCKET_BITS)) as usize + 1] += 1;
+                filed.push(u128::from(hash) << 64 | names.len() as u128);
+                names.push(name);
+                owners.push((id as u32, number as u32));
+            }
+        }
+        // By the hashes' top bits, then within each bucket in full.
+        for bucket in 1..counts.len() {
+            counts[bucket] += counts[bucket - 1];
+        }
+        let mut sorted = vec![0u128; filed.len()];
+        let mut next = counts.clone();
+        for &name in &filed {
+            let bucket = (name >> (128 - BUCKET_BITS)) as usize;
+            sorted[next[bucket] as usize] = name;
+            next[bucket] += 1;
+        }
+        for bucket in counts.windows(2) {
+            if bucket[1] - bucket[0] > 1 {
+                sorted[bucket[0] as usize..bucket[1] as usize].sort_unstable();
+            }
+        }
+        let hash = |name: u128| (name >> 64) as u64;
+        let name = |at: u128| names[at as u32 as usize];
+        let owner = |at: u128| owners[at as u32 as usize];
+        // Faces of one family mostly give it the same string.
+        let same = |a: u128, b: u128| {
+            name(a) == name(b)
+                || key_bytes(&key_source(name(a))).eq(key_bytes(&key_source(name(b))))
+        };
+        // Keys of one hash in key order, where they differ.
+        let mut run = 0;
+        while run < sorted.len() {
+            let mut end = run + 1;
+            while end < sorted.len() && hash(sorted[end]) == hash(sorted[run]) {
+                end += 1;
+            }
+            let run_names = &mut sorted[run..end];
+            if run_names[1..].iter().any(|&at| !same(at, run_names[0])) {
+                run_names.sort_by(|&a, &b| {
+                    key_bytes(&key_source(name(a)))
+                        .cmp(key_bytes(&key_source(name(b))))
+                        .then(a.cmp(&b))
+                });
+            }
+            run = end;
+        }
+        sorted.dedup_by(|a, b| hash(*a) == hash(*b) && owner(*a).0 == owner(*b).0 && same(*a, *b));
+        Families {
+            names: sorted
+                .iter()
+                .map(|&at| (hash(at), owner(at).0, owner(at).1))
+                .collect(),
+            faces: sorted.iter().map(|&at| FaceId(owner(at).0)).collect(),
+        }
+    }
+
+    /// The faces filed under `name`'s key, in collection order, of the
+    /// index built from `records`. O(log n + l + k) for n names filed, a
+    /// name of l bytes, and k faces.
+    pub fn get(&self, records: &[FaceRecord], name: &str) -> &[FaceId] {
+        let query = key_source(name);
+        let query_hash = key_hash(key_bytes(&query));
+        let order = |&(hash, face, number): &(u64, u32, u32)| {
+            hash.cmp(&query_hash).then_with(|| {
+                let mut names = records[face as usize].family_names();
+                let source = key_source(names.nth(number as usize).unwrap_or_default());
+                key_bytes(&source).cmp(key_bytes(&query))
+            })
+        };
+        let start = self.names.partition_point(|name| order(name).is_lt());
+        let length = self.names[start..].partition_point(|name| order(name).is_eq());
+        &self.faces[start..start + length]
+    }
 }
 
 /// Whether `face` covers every character of `cluster`: default-ignorables
@@ -381,9 +522,9 @@ pub(crate) fn covers(face: &FaceRecord, cluster: &str) -> bool {
             return true;
         }
         if properties.general_category == GeneralCategory::Zs && c != '\u{1680}' {
-            return face.coverage.contains(' ');
+            return face.coverage().contains(' ');
         }
-        face.coverage.contains(c)
+        face.coverage().contains(c)
     })
 }
 
@@ -411,10 +552,7 @@ fn rank(face: &FaceRecord, tags: Option<&[Tag]>) -> u8 {
     };
     if face.morx_only {
         2
-    } else if tags
-        .iter()
-        .any(|tag| face.scripts.binary_search(tag).is_ok())
-    {
+    } else if tags.iter().any(|&tag| face.has_script(tag)) {
         0
     } else {
         1
@@ -612,11 +750,10 @@ impl FontCollection {
         pattern
     }
 
-    /// The faces filed under `family`, in collection order. O(1).
+    /// The faces filed under `family`, in collection order. O(log n) for
+    /// the family index's n names.
     pub fn family(&self, family: &str) -> &[FaceId] {
-        self.families
-            .get(&family_key(family))
-            .map_or(&[], Vec::as_slice)
+        self.families.get(&self.records, family)
     }
 
     /// Whether face `id` has not failed to load; CSS treats a face whose
@@ -633,7 +770,7 @@ impl FontCollection {
             faces
                 .iter()
                 .filter(|&&id| self.usable(id))
-                .map(|&id| (id, &*self.records[id.0 as usize])),
+                .map(|&id| (id, &self.records[id.0 as usize])),
             query,
         )
     }
@@ -644,7 +781,7 @@ impl FontCollection {
         let (face, weight, width, slope) = selected;
         let record = &self.records[face.0 as usize];
         let mut font = Pattern {
-            family: record.family_names.clone(),
+            family: record.family_names().map(str::to_owned).collect(),
             weight: Some(rules::fontconfig_weight(weight)),
             size: pattern.size,
             hint_style: pattern.hint_style.clone(),
@@ -861,15 +998,18 @@ impl FontCollection {
             .filter(|&(id, face)| self.usable(FaceId(id as u32)) && covers(face, cluster))
             .min_by_key(|&(id, face)| (rank(face, tags), id))?;
         let record = &self.records[first];
-        let key = record.family_names.first().map(|name| family_key(name));
-        let family: Vec<(FaceId, &FaceRecord)> = match key.and_then(|key| self.families.get(&key)) {
+        let name = record.family_names().next();
+        let ids = name
+            .map(|name| self.families.get(&self.records, name))
+            .filter(|ids| !ids.is_empty());
+        let family: Vec<(FaceId, &FaceRecord)> = match ids {
             Some(ids) => ids
                 .iter()
                 .filter(|&&id| self.usable(id))
-                .map(|&id| (id, &*self.records[id.0 as usize]))
+                .map(|&id| (id, &self.records[id.0 as usize]))
                 .filter(|(_, face)| covers(face, cluster))
                 .collect(),
-            None => vec![(FaceId(first as u32), &**record)],
+            None => vec![(FaceId(first as u32), record)],
         };
         let selected = select(family.into_iter(), query)?;
         Some(self.finish(&pattern, selected))
@@ -877,7 +1017,7 @@ impl FontCollection {
 
     /// Every face record the collection holds, in collection order, which
     /// [`FaceId`]s index.
-    pub fn faces(&self) -> &[Arc<FaceRecord>] {
+    pub fn faces(&self) -> &[FaceRecord] {
         &self.records
     }
 }

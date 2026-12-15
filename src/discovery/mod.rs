@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 pub use cache::Corrupt;
 pub use config::{Config, Diagnostics, MAX_DEPTH};
+use matching::Families;
 pub use matching::{Chosen, HintStyle, Match, Query, Rendering, Slope};
 pub use record::{
     Axes, ColorFormats, Coverage, FaceRecord, Interval, MAX_FACES, MAX_FILE, NamedStyle,
@@ -197,8 +198,8 @@ pub struct FontCollection {
     config: Config,
     roots: Vec<PathBuf>,
     index: Index,
-    records: Vec<Arc<FaceRecord>>,
-    families: HashMap<String, Vec<FaceId>>,
+    records: Vec<FaceRecord>,
+    families: Families,
     loaded: Vec<OnceLock<Option<Arc<Face>>>>,
     /// The bytes of the files whose faces are loaded, by path.
     files: Mutex<HashMap<PathBuf, Weak<FileBytes>>>,
@@ -249,8 +250,8 @@ impl FontCollection {
 
     /// The collection of a walk against `old`, reusing the faces
     /// `previous` loaded from unchanged files. O(d + f) stats, plus the
-    /// configuration, the reads, the cache file, and O(F × k) for F faces
-    /// of k family names.
+    /// configuration, the reads, the cache file, and the family index,
+    /// O(n log n + l) for n family names of l bytes.
     fn build(
         options: Options,
         old: Index,
@@ -293,36 +294,24 @@ impl FontCollection {
                 Err(error) => report.cache_error = Some(error.to_string()),
             }
         }
-        let mut records = Vec::new();
-        for face in index.files.iter().flat_map(|file| &file.faces) {
+        let mut records = Vec::with_capacity(index.faces.len());
+        for face in &index.faces {
             if config.select.accepts_face(face) {
                 records.push(face.clone());
             } else {
                 report.rejected_faces += 1;
             }
         }
-        let names = records.iter().map(|face| face.family_names.len()).sum();
-        let mut families: HashMap<String, Vec<FaceId>> = HashMap::with_capacity(names);
-        for (id, face) in records.iter().enumerate() {
-            let id = FaceId(id as u32);
-            for name in &face.family_names {
-                let faces = families.entry(matching::family_key(name)).or_default();
-                // Names of one face that share a key file it once: its
-                // keys come one after another, and faces in order.
-                if faces.last() != Some(&id) {
-                    faces.push(id);
-                }
-            }
-        }
+        let families = Families::new(&records);
         // Faces already loaded carry over to the records reused from the
-        // previous index, which are the same allocations.
-        let carried: HashMap<*const FaceRecord, Arc<Face>> = previous
+        // previous index.
+        let carried: HashMap<_, Arc<Face>> = previous
             .map(|previous| {
                 previous
                     .records
                     .iter()
                     .zip(&previous.loaded)
-                    .filter_map(|(face, loaded)| Some((Arc::as_ptr(face), loaded.get()?.clone()?)))
+                    .filter_map(|(face, loaded)| Some((face.identity(), loaded.get()?.clone()?)))
                     .collect()
             })
             .unwrap_or_default();
@@ -330,7 +319,7 @@ impl FontCollection {
             .iter()
             .map(|face| {
                 let cell = OnceLock::new();
-                if let Some(face) = carried.get(&Arc::as_ptr(face)) {
+                if let Some(face) = carried.get(&face.identity()) {
                     let _ = cell.set(Some(face.clone()));
                 }
                 cell
@@ -368,7 +357,7 @@ impl FontCollection {
                             "{}: face {} of {} {reason}",
                             env!("CARGO_PKG_NAME"),
                             record.index,
-                            record.path.display()
+                            record.path().display()
                         );
                         None
                     }
@@ -383,29 +372,30 @@ impl FontCollection {
     /// O(file bytes) when read.
     fn file_bytes(&self, record: &FaceRecord) -> Result<Shared, &'static str> {
         let lock = || self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(bytes) = lock().get(&record.path).and_then(Weak::upgrade) {
+        let path = record.path();
+        if let Some(bytes) = lock().get(path).and_then(Weak::upgrade) {
             return Ok(bytes);
         }
         const CHANGED: &str = "unreadable or changed";
-        let unchanged = fs::metadata(&record.path)
+        let unchanged = fs::metadata(path)
             .is_ok_and(|meta| meta.len() == record.size && scan::mtime(&meta) == record.mtime);
         if !unchanged {
             return Err(CHANGED);
         }
-        let bytes: Shared = if map::package_managed(&record.path) {
-            let mapping = map::Mapping::open(&record.path).map_err(|_| CHANGED)?;
+        let bytes: Shared = if map::package_managed(path) {
+            let mapping = map::Mapping::open(path).map_err(|_| CHANGED)?;
             if mapping.as_ref().len() as u64 != record.size {
                 return Err(CHANGED);
             }
             Arc::new(mapping)
         } else {
-            let data = fs::read(&record.path).map_err(|_| CHANGED)?;
+            let data = fs::read(path).map_err(|_| CHANGED)?;
             if data.len() as u64 != record.size {
                 return Err(CHANGED);
             }
             Arc::new(data)
         };
-        lock().insert(record.path.clone(), Arc::downgrade(&bytes));
+        lock().insert(path.to_owned(), Arc::downgrade(&bytes));
         Ok(bytes)
     }
 

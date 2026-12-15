@@ -2,38 +2,40 @@
 //! `faces-v<FORMAT>.bin` in the cache directory.
 //!
 //! The file is little-endian: the magic `FTfi`, the format, the payload's
-//! length and CRC-32, then the payload, the walked directories with their
-//! entries and the walked files with their face records. Any process of
-//! the user can write it, so it is untrusted input: every count is checked
-//! against the bytes left and against the limit the scan keeps to (faces
-//! per file, names, instances, scripts, pages, and the index's totals)
-//! before anything is allocated, every value is validated as the scan that
-//! wrote it would have made it, and a file that fails any check is
-//! discarded and the index rebuilt. So the decoded index takes memory
-//! linear in the file's size, plus a fixed part per face.
+//! length and [`checksum`], then the payload: the walked directories with
+//! their entries' names in one run of bytes; the face records' [`Records`],
+//! their strings in one run of text and their other variable-length parts
+//! in one run of data; the walked files, each with its path's place in the
+//! data and its face count; and each file's face records in turn, a fixed
+//! number of bytes each ([`FACE`]). Any process of the user can write it,
+//! so it is untrusted input: every count is checked against the bytes left
+//! and against the limit the scan keeps to (faces per file, names,
+//! instances, scripts, pages, and the index's totals) before anything is
+//! allocated, every place in the records is checked to lie within them,
+//! every value is validated as the scan that wrote it would have made it,
+//! and a file that fails any check is discarded and the index rebuilt. So
+//! the decoded index takes memory linear in the file's size.
 //!
-//! The file is read whole into memory, not mapped: decoding copies every
-//! field, so a mapping would save nothing, and a mapping of a file other
+//! The file is read whole into memory, not mapped: the records read their
+//! parts from its text and data in place, and a mapping of a file other
 //! processes write could fault if one truncated it. It is written to a new
 //! temporary file in the same directory, unique to the process, the
 //! write, and the time, and renamed over the old one, so a reader or a
 //! second writer sees one whole file or the other.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::record::{
-    Axes, ColorFormats, Coverage, FaceRecord, Interval, MAX_FACES, MAX_INSTANCES, MAX_NAME_BYTES,
-    MAX_NAMES, MAX_SCRIPTS, NamedStyle,
+    Axes, ColorFormats, Coverage, FaceRecord, INSTANCE_ENTRY, Interval, MAX_FACES, MAX_INSTANCES,
+    MAX_NAME_BYTES, MAX_NAMES, MAX_SCRIPTS, NAME_ENTRY, Parts, Records, Span, Str, TAG_ENTRY,
+    name_entry,
 };
-use super::scan::{Directory, Entry, FileEntry, Index, Kind, Totals};
-use crate::compress::crc32;
-use crate::tables::Tag;
+use super::scan::{Directory, Entries, FileEntry, Index, Kind, Totals};
 
 /// The most directory entries a cache file holds.
 pub const MAX_ENTRIES: usize = 1 << 18;
@@ -42,20 +44,27 @@ pub const MAX_ENTRIES: usize = 1 << 18;
 const MAX_PATH: usize = 4096;
 const MAX_NAME: usize = 255;
 
-/// The most items reserved ahead of reading them.
-const RESERVE: usize = 1024;
-
 /// The cache format, in the file name and the header; a change to what
 /// the file holds increments it.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 3;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 
-/// The header: magic, format, payload length, payload CRC-32.
-const HEADER: usize = 4 + 4 + 8 + 4;
+/// The header: magic, format, payload length, payload checksum.
+const HEADER: usize = 4 + 4 + 8 + 8;
 
 /// The largest cache file read: 256 MiB.
 const MAX_SIZE: u64 = 256 << 20;
+
+/// The bytes of a face record: its index; its six names' places in the
+/// text (start, then length, `u16::MAX` for none); its family name list's
+/// start in the data and count; its weight, width, italic, and oblique
+/// intervals (minimum, then maximum, zeros for none); a byte of flags
+/// (italic present, oblique present, `morx` only, outlines, bold); its
+/// axes; its colour formats; its named instance list's start and count;
+/// its script tags' start and count; and its coverage block's start and
+/// length.
+pub(crate) const FACE: usize = 4 + 6 * 6 + 6 + 4 * 8 + 3 + 6 + 6 + 8;
 
 /// The cache file's name.
 pub fn file_name() -> String {
@@ -140,7 +149,9 @@ pub(crate) fn store(dir: &Path, index: &Index) -> io::Result<()> {
     renamed
 }
 
-/// The cache file's bytes of `index`. O(n).
+/// The cache file's bytes of `index`: what its records hold, wherever it
+/// lies, copied into one text and one data, so equal indexes encode
+/// equally. O(n).
 pub(crate) fn encode(index: &Index) -> Vec<u8> {
     let mut payload = Writer::default();
     payload.u32(index.directories.len() as u32);
@@ -148,106 +159,145 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
         payload.bytes(dir.path.as_os_str().as_bytes());
         payload.i64(dir.mtime);
         payload.u32(dir.entries.len() as u32);
-        for entry in &dir.entries {
-            payload.u8(match entry.kind {
+        payload.bytes(dir.entries.names());
+        for (name, kind) in dir.entries.iter() {
+            payload.u8(match kind {
                 Kind::Directory => 0,
                 Kind::File => 1,
                 Kind::Other => 2,
             });
-            payload.bytes(entry.name.as_bytes());
+            payload.u16(name.len() as u16);
         }
     }
-    payload.u32(index.files.len() as u32);
+    let mut records = Records::default();
+    let mut tables = Writer::default();
+    tables.u32(index.files.len() as u32);
     for file in &index.files {
-        payload.bytes(file.path.as_os_str().as_bytes());
-        payload.u64(file.size);
-        payload.i64(file.mtime);
-        payload.u32(file.faces.len() as u32);
-        for face in &file.faces {
-            record(&mut payload, face);
-        }
+        let path = records.push_bytes(file.path().as_os_str().as_bytes());
+        tables.u32(path.start);
+        tables.u32(path.len);
+        tables.u64(file.size);
+        tables.i64(file.mtime);
+        tables.u32(file.faces);
     }
+    for face in &index.faces {
+        record(&mut tables, &mut records, face);
+    }
+    payload.bytes(records.text.as_bytes());
+    payload.bytes(&records.data);
+    payload.0.extend_from_slice(&tables.0);
     let payload = payload.0;
     let mut out = Vec::with_capacity(HEADER + payload.len());
     out.extend(MAGIC);
     out.extend(FORMAT.to_le_bytes());
     out.extend((payload.len() as u64).to_le_bytes());
-    out.extend(crc32(0, &payload).to_le_bytes());
+    out.extend(checksum(&payload).to_le_bytes());
     out.extend(payload);
     out
 }
 
-/// Writes a face record; its path, size, and time are its file's.
-fn record(out: &mut Writer, face: &FaceRecord) {
+/// The payload's checksum: each 8-byte little-endian word, the last
+/// padded with zeros, is xored into the state, which is then multiplied by
+/// an odd constant and rotated. Each step is a bijection of the state, so
+/// a change to any one word changes the result, and changes to several
+/// leave it alone with odds of 2⁻⁶⁴, at half an instruction a byte. O(n)
+/// for n bytes.
+pub(crate) fn checksum(payload: &[u8]) -> u64 {
+    let step = |state: u64, word: u64| {
+        (state ^ word)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29)
+    };
+    let mut words = payload.chunks_exact(8);
+    let mut state = (&mut words).fold(0x243f_6a88_85a3_08d3, |state, word| {
+        step(state, u64::from_le_bytes(word.try_into().expect("8 bytes")))
+    });
+    let rest = words.remainder();
+    if !rest.is_empty() {
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        state = step(state, u64::from_le_bytes(last));
+    }
+    state
+}
+
+/// Writes `face`'s [`FACE`] bytes to `out`, its parts copied to `records`;
+/// a family name equal to one of its names takes that name's string. Its
+/// path is its file's. O(its parts' bytes).
+fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord) {
+    let str = |out: &mut Writer, at: Str| {
+        out.u32(at.start);
+        out.u16(at.len);
+    };
+    let list = |out: &mut Writer, at: Span, entry: usize| {
+        out.u32(at.start);
+        out.u16((at.len as usize / entry) as u16);
+    };
     out.u32(face.index);
-    for name in [
-        &face.family,
-        &face.subfamily,
-        &face.typographic_family,
-        &face.typographic_subfamily,
-        &face.wws_family,
-        &face.wws_subfamily,
-    ] {
-        match name {
-            Some(name) => {
-                out.u8(1);
-                out.bytes(name.as_bytes());
-            }
-            None => out.u8(0),
-        }
+    let names = [
+        face.family(),
+        face.subfamily(),
+        face.typographic_family(),
+        face.typographic_subfamily(),
+        face.wws_family(),
+        face.wws_subfamily(),
+    ];
+    let names = names.map(|name| name.map_or(Str::NONE, |name| records.push_str(name)));
+    for at in names {
+        str(out, at);
     }
-    out.u32(face.family_names.len() as u32);
-    for name in &face.family_names {
-        out.bytes(name.as_bytes());
+    let mut entries = Vec::with_capacity(NAME_ENTRY * face.family_names().len());
+    for name in face.family_names() {
+        let same = names.iter().find(|&&at| records.str(at) == Some(name));
+        let at = match same {
+            Some(&at) => at,
+            None => records.push_str(name),
+        };
+        entries.extend_from_slice(&at.start.to_le_bytes());
+        entries.extend_from_slice(&at.len.to_le_bytes());
     }
+    let family_names = records.push_bytes(&entries);
+    list(out, family_names, NAME_ENTRY);
     for interval in [
         Some(face.weight),
         Some(face.width),
         face.italic,
         face.oblique,
     ] {
-        match interval {
-            Some(interval) => {
-                out.u8(1);
-                out.f32(interval.min);
-                out.f32(interval.max);
-            }
-            None => out.u8(0),
-        }
+        let interval = interval.unwrap_or(Interval { min: 0.0, max: 0.0 });
+        out.f32(interval.min);
+        out.f32(interval.max);
     }
+    out.u8(u8::from(face.italic.is_some())
+        | u8::from(face.oblique.is_some()) << 1
+        | u8::from(face.morx_only) << 2
+        | u8::from(face.outlines) << 3
+        | u8::from(face.bold) << 4);
     out.u8(face.axes.0);
-    out.u32(face.named_instances.len() as u32);
-    for instance in &face.named_instances {
-        match &instance.name {
-            Some(name) => {
-                out.u8(1);
-                out.bytes(name.as_bytes());
-            }
-            None => out.u8(0),
-        }
+    out.u8(face.color.0);
+    entries.clear();
+    for instance in face.named_instances() {
+        let name = instance
+            .name
+            .map_or(Str::NONE, |name| records.push_str(name));
+        entries.extend_from_slice(&name.start.to_le_bytes());
+        entries.extend_from_slice(&name.len.to_le_bytes());
         for value in [
             instance.weight,
             instance.width,
             instance.italic,
             instance.oblique,
         ] {
-            out.f32(value);
+            entries.extend_from_slice(&value.to_le_bytes());
         }
     }
-    out.u8(face.color.0);
-    out.u8(u8::from(face.morx_only) | u8::from(face.outlines) << 1 | u8::from(face.bold) << 2);
-    out.u32(face.scripts.len() as u32);
-    for tag in &face.scripts {
-        out.0.extend(tag.0);
-    }
-    let pages: Vec<_> = face.coverage.pages().collect();
-    out.u32(pages.len() as u32);
-    for (page, bits) in pages {
-        out.u16(page);
-        for word in bits {
-            out.u64(*word);
-        }
-    }
+    let instances = records.push_bytes(&entries);
+    list(out, instances, INSTANCE_ENTRY);
+    let scripts = records.push_bytes(face.records.bytes(face.parts.scripts));
+    list(out, scripts, TAG_ENTRY);
+    let coverage = records.push_bytes(face.coverage().block());
+    out.u32(coverage.start);
+    out.u32(coverage.len);
 }
 
 /// The index of a cache file's bytes, every field checked. O(n).
@@ -260,12 +310,12 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         return Err(Corrupt("another format"));
     }
     let length = header.u64()?;
-    let checksum = header.u32()?;
+    let sum = header.u64()?;
     let payload = &data[HEADER..];
     if payload.len() as u64 != length {
         return Err(Corrupt("length"));
     }
-    if crc32(0, payload) != checksum {
+    if checksum(payload) != sum {
         return Err(Corrupt("checksum"));
     }
     let mut reader = Reader {
@@ -273,15 +323,23 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         at: 0,
     };
     let mut index = Index::default();
-    // A directory takes at least its path's length, a time, and a count.
-    let count = reader.count(4 + 8 + 4, usize::MAX)?;
+    // A directory takes at least its path's length, a time, a count, and
+    // its names' length.
+    let count = reader.count(4 + 8 + 4 + 4, usize::MAX)?;
+    index.directories.reserve_exact(count);
     let mut entries_left = MAX_ENTRIES;
     for _ in 0..count {
         let path = reader.path()?;
         let mtime = reader.i64()?;
-        let entries = reader.count(1 + 4, entries_left)?;
+        // An entry takes at least a name byte, its kind, and its length.
+        let entries = reader.count(1 + 1 + 2, entries_left)?;
         entries_left -= entries;
-        let mut list: Vec<Entry> = Vec::with_capacity(entries.min(RESERVE));
+        let names = reader.bytes()?;
+        if names.contains(&b'/') {
+            return Err(Corrupt("entry name"));
+        }
+        let mut ends = Vec::with_capacity(entries);
+        let (mut start, mut previous) = (0, None);
         for _ in 0..entries {
             let kind = match reader.u8()? {
                 0 => Kind::Directory,
@@ -291,48 +349,83 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             };
             // As the walk lists them: no `.` names, which it skips, and
             // in strictly ascending order.
-            let name = OsString::from_vec(reader.bytes()?.to_vec());
-            let bytes = name.as_bytes();
-            if bytes.is_empty()
-                || bytes.len() > MAX_NAME
-                || bytes[0] == b'.'
-                || bytes.contains(&b'/')
-                || list.last().is_some_and(|last| last.name >= name)
+            let end = start + usize::from(reader.u16()?);
+            let name = names.get(start..end).ok_or(Corrupt("entry name"))?;
+            if name.first().is_none_or(|&first| first == b'.')
+                || name.len() > MAX_NAME
+                || previous.is_some_and(|previous: &[u8]| previous >= name)
             {
                 return Err(Corrupt("entry name"));
             }
-            list.push(Entry { name, kind });
+            ends.push((end as u32, kind));
+            (start, previous) = (end, Some(name));
         }
+        let entries = Entries::from_parts(names.to_vec(), ends).ok_or(Corrupt("entry names"))?;
         index.directories.push(Directory {
             path,
             mtime,
-            entries: list,
+            entries,
         });
     }
-    let count = reader.count(4 + 8 + 8 + 4, usize::MAX)?;
-    let mut totals = Totals::default();
+    let text = String::from_utf8(reader.bytes()?.to_vec()).map_err(|_| Corrupt("text"))?;
+    let data = reader.bytes()?.to_vec();
+    let records = Arc::new(Records { text, data });
+    // A file takes its path's place, size, time, and face count; the
+    // paths lie one after another from the start of the data.
+    let count = reader.count(4 + 4 + 8 + 8 + 4, usize::MAX)?;
+    index.files.reserve_exact(count);
+    let mut faces = 0;
+    let mut paths_end = 0;
     for _ in 0..count {
-        let path = reader.path()?;
+        let path_at = Span {
+            start: reader.u32()?,
+            len: reader.u32()?,
+        };
+        let path = records.data.get(path_at.range()).unwrap_or_default();
+        if path_at.start != paths_end || path.first() != Some(&b'/') || path.len() >= MAX_PATH {
+            return Err(Corrupt("path"));
+        }
+        paths_end += path_at.len;
         let size = reader.u64()?;
         let mtime = reader.i64()?;
-        let faces = reader.count(MIN_RECORD, MAX_FACES as usize)?;
-        let mut list: Vec<Arc<FaceRecord>> = Vec::with_capacity(faces);
-        for _ in 0..faces {
-            let face = read_record(&mut reader, &path, size, mtime)?;
-            // As a file's faces come: in ascending order, within the
-            // collection limit, and within the index's limits.
-            let ascending = list.last().is_none_or(|last| last.index < face.index);
-            if !ascending || face.index >= MAX_FACES || !totals.fits(&face) {
-                return Err(Corrupt("face"));
-            }
-            list.push(Arc::new(face));
+        let count = reader.u32()?;
+        if count > MAX_FACES {
+            return Err(Corrupt("count"));
         }
         index.files.push(FileEntry {
-            path,
+            records: Arc::clone(&records),
+            path_at,
             size,
             mtime,
-            faces: list,
+            first_face: faces,
+            faces: count,
         });
+        faces += count;
+    }
+    if records.data[..paths_end as usize].contains(&0) {
+        return Err(Corrupt("path"));
+    }
+    let count = faces as usize;
+    if count.saturating_mul(FACE) > reader.data.len() - reader.at {
+        return Err(TRUNCATED);
+    }
+    index.faces.reserve_exact(count);
+    let mut totals = Totals::default();
+    for file in &index.files {
+        let mut last = None;
+        for _ in 0..file.faces {
+            let face = read_record(reader.array()?, &records, file)?;
+            // As a file's faces come: in ascending order, within the
+            // collection limit, and within the index's limits.
+            if last.is_some_and(|last| last >= face.index)
+                || face.index >= MAX_FACES
+                || !totals.fits(&face)
+            {
+                return Err(Corrupt("face"));
+            }
+            last = Some(face.index);
+            index.faces.push(face);
+        }
     }
     if reader.at != payload.len() {
         return Err(Corrupt("trailing bytes"));
@@ -340,127 +433,129 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     Ok(index)
 }
 
-/// The fewest bytes a record takes: its index, six name flags, the family
-/// name count, four interval flags, axes, the instance count, colour,
-/// flags, the script count, and the page count.
-const MIN_RECORD: usize = 4 + 6 + 4 + 4 + 1 + 4 + 1 + 1 + 4 + 4;
-
-/// A face record of the file at `path`. O(its bytes).
+/// The face record of `file` in the [`FACE`] bytes `bytes`, its parts in
+/// `records`: each name a string of at most [`MAX_NAME_BYTES`], at most
+/// [`MAX_NAMES`] family names, [`MAX_INSTANCES`] named instances with
+/// finite values, and [`MAX_SCRIPTS`] script tags in ascending order,
+/// intervals of finite values in order, and a valid [`Coverage`] block.
+/// O(its parts' bytes).
 fn read_record(
-    reader: &mut Reader,
-    path: &Path,
-    size: u64,
-    mtime: i64,
+    bytes: [u8; FACE],
+    records: &Records,
+    file: &FileEntry,
 ) -> Result<FaceRecord, Corrupt> {
-    let index = reader.u32()?;
-    let mut names = [const { None }; 6];
-    for name in &mut names {
-        *name = reader.optional_string()?;
-    }
-    let [
-        family,
-        subfamily,
-        typographic_family,
-        typographic_subfamily,
-        wws_family,
-        wws_subfamily,
-    ] = names;
-    let count = reader.count(4, MAX_NAMES)?;
-    let mut family_names = Vec::with_capacity(count);
-    for _ in 0..count {
-        family_names.push(reader.string()?);
-    }
-    let mut intervals = [None; 4];
-    for interval in &mut intervals {
-        *interval = match reader.u8()? {
-            0 => None,
-            1 => {
-                let (min, max) = (reader.f32()?, reader.f32()?);
-                if !(min.is_finite() && max.is_finite() && min <= max) {
-                    return Err(Corrupt("interval"));
-                }
-                Some(Interval { min, max })
-            }
-            _ => return Err(Corrupt("interval flag")),
+    let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+    let f32_at = |at: usize| f32::from_bits(u32_at(at));
+    let name = |at: Str| at.len == u16::MAX && at.start == 0 || valid_name(records, at);
+    let mut names = [Str::NONE; 6];
+    for (i, at) in names.iter_mut().enumerate() {
+        *at = Str {
+            start: u32_at(4 + 6 * i),
+            len: u16_at(8 + 6 * i),
         };
+        if !name(*at) {
+            return Err(Corrupt("name"));
+        }
     }
-    let [Some(weight), Some(width), italic, oblique] = intervals else {
+    // A list's place: its start and its count of `entry` bytes each.
+    let list = |at: usize, entry: usize, max: usize| -> Result<(Span, &[u8]), Corrupt> {
+        let count = usize::from(u16_at(at + 4));
+        let span = Span {
+            start: u32_at(at),
+            len: (count * entry) as u32,
+        };
+        match records.data.get(span.range()) {
+            Some(bytes) if count <= max => Ok((span, bytes)),
+            _ => Err(Corrupt("list")),
+        }
+    };
+    let (family_names, entries) = list(40, NAME_ENTRY, MAX_NAMES)?;
+    if !entries
+        .chunks_exact(NAME_ENTRY)
+        .all(|entry| valid_name(records, name_entry(entry)))
+    {
+        return Err(Corrupt("family name"));
+    }
+    let flags = bytes[78];
+    let interval = |at: usize, present: bool| -> Result<Option<Interval>, Corrupt> {
+        let (min, max) = (f32_at(at), f32_at(at + 4));
+        match present {
+            true if min.is_finite() && max.is_finite() && min <= max => {
+                Ok(Some(Interval { min, max }))
+            }
+            false if u32_at(at) == 0 && u32_at(at + 4) == 0 => Ok(None),
+            _ => Err(Corrupt("interval")),
+        }
+    };
+    let (Some(weight), Some(width)) = (interval(46, true)?, interval(54, true)?) else {
         return Err(Corrupt("weight or width"));
     };
-    let axes = Axes(reader.u8()?);
+    let italic = interval(62, flags & 1 != 0)?;
+    let oblique = interval(70, flags & 2 != 0)?;
+    if flags > 31 {
+        return Err(Corrupt("flags"));
+    }
+    let axes = Axes(bytes[79]);
     if axes.0 & !(Axes::WGHT | Axes::WDTH | Axes::SLNT | Axes::ITAL) != 0 {
         return Err(Corrupt("axes"));
     }
-    let count = reader.count(1 + 16, MAX_INSTANCES)?;
-    let mut named_instances = Vec::with_capacity(count);
-    for _ in 0..count {
-        let name = reader.optional_string()?;
-        let mut values = [0.0; 4];
-        for value in &mut values {
-            *value = reader.f32()?;
-            if !value.is_finite() {
-                return Err(Corrupt("instance"));
-            }
+    let (instances, entries) = list(81, INSTANCE_ENTRY, MAX_INSTANCES)?;
+    for entry in entries.chunks_exact(INSTANCE_ENTRY) {
+        // A finite `f32` has an exponent other than all ones.
+        let infinite = entry[6..]
+            .chunks_exact(4)
+            .any(|value| value[3] & 0x7f == 0x7f && value[2] & 0x80 != 0);
+        if infinite || !name(name_entry(entry)) {
+            return Err(Corrupt("instance"));
         }
-        let [weight, width, italic, oblique] = values;
-        named_instances.push(NamedStyle {
-            name,
-            weight,
-            width,
-            italic,
-            oblique,
-        });
     }
-    let color = ColorFormats(reader.u8()?);
-    let flags = reader.u8()?;
-    if flags > 7 {
-        return Err(Corrupt("flags"));
-    }
-    let count = reader.count(4, MAX_SCRIPTS)?;
-    let mut scripts = Vec::with_capacity(count);
-    for _ in 0..count {
-        scripts.push(Tag(reader.take(4)?.try_into().expect("4 bytes")));
-    }
-    if scripts.windows(2).any(|pair| pair[0] >= pair[1]) {
+    let (scripts, tags) = list(87, TAG_ENTRY, MAX_SCRIPTS)?;
+    let ascending = (TAG_ENTRY..tags.len())
+        .step_by(TAG_ENTRY)
+        .all(|at| tags[at - TAG_ENTRY..at] < tags[at..at + TAG_ENTRY]);
+    if !ascending {
         return Err(Corrupt("scripts"));
     }
-    // At most one per page of the code space.
-    let count = reader.count(2 + 32, 0x11_0000 / 256)?;
-    let mut pages = Vec::with_capacity(count);
-    for _ in 0..count {
-        let page = reader.u16()?;
-        let mut bits = [0; 4];
-        for word in &mut bits {
-            *word = reader.u64()?;
-        }
-        pages.push((page, bits));
+    let coverage = Span {
+        start: u32_at(93),
+        len: u32_at(97),
+    };
+    match records.data.get(coverage.range()) {
+        Some(block) if Coverage::valid(block) => {}
+        _ => return Err(Corrupt("coverage")),
     }
-    let coverage = Coverage::from_pages(pages).ok_or(Corrupt("coverage"))?;
     Ok(FaceRecord {
-        path: path.to_owned(),
-        index,
-        size,
-        mtime,
-        family,
-        subfamily,
-        typographic_family,
-        typographic_subfamily,
-        wws_family,
-        wws_subfamily,
-        family_names,
+        index: u32_at(0),
+        size: file.size,
+        mtime: file.mtime,
         weight,
         width,
         italic,
         oblique,
+        bold: flags & 16 != 0,
         axes,
-        named_instances,
-        color,
-        scripts,
-        morx_only: flags & 1 != 0,
-        outlines: flags & 2 != 0,
-        bold: flags & 4 != 0,
-        coverage,
+        color: ColorFormats(bytes[80]),
+        morx_only: flags & 4 != 0,
+        outlines: flags & 8 != 0,
+        records: Arc::clone(&file.records),
+        parts: Parts {
+            path: file.path_at,
+            names,
+            family_names,
+            instances,
+            scripts,
+            coverage,
+        },
     })
+}
+
+/// Whether `at` is a string of `records` of at most [`MAX_NAME_BYTES`].
+/// O(1).
+fn valid_name(records: &Records, at: Str) -> bool {
+    records
+        .str(at)
+        .is_some_and(|name| name.len() <= MAX_NAME_BYTES)
 }
 
 /// Little-endian bytes, field by field.
@@ -539,10 +634,6 @@ impl<'a> Reader<'a> {
         Ok(i64::from_le_bytes(self.array()?))
     }
 
-    fn f32(&mut self) -> Result<f32, Corrupt> {
-        Ok(f32::from_bits(self.u32()?))
-    }
-
     /// A count of items of at least `size` bytes each, at most `max` and
     /// checked against the bytes left, so no count allocates more than the
     /// file holds.
@@ -562,29 +653,12 @@ impl<'a> Reader<'a> {
         self.take(length)
     }
 
-    /// A name string of at most [`MAX_NAME_BYTES`].
-    fn string(&mut self) -> Result<String, Corrupt> {
-        let bytes = self.bytes()?;
-        if bytes.len() > MAX_NAME_BYTES {
-            return Err(Corrupt("string length"));
-        }
-        String::from_utf8(bytes.to_vec()).map_err(|_| Corrupt("string"))
-    }
-
-    fn optional_string(&mut self) -> Result<Option<String>, Corrupt> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => self.string().map(Some),
-            _ => Err(Corrupt("string flag")),
-        }
-    }
-
     /// An absolute path within Linux's `PATH_MAX`.
     fn path(&mut self) -> Result<PathBuf, Corrupt> {
         let bytes = self.bytes()?;
         if bytes.first() != Some(&b'/') || bytes.len() >= MAX_PATH || bytes.contains(&0) {
             return Err(Corrupt("path"));
         }
-        Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())))
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
     }
 }

@@ -18,14 +18,15 @@
 //! later time equals, and the next walk lists or reads it again.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use super::record::{self, Builder, FaceRecord, FileError};
+use super::record::{self, Builder, FaceRecord, FileError, Records, Span};
 
 /// The most faces an index holds, and the most coverage pages of all its
 /// faces together: far above any system's fonts, they bound the memory a
@@ -44,7 +45,7 @@ impl Totals {
     /// Whether `face` fits within [`MAX_INDEX_FACES`] and
     /// [`MAX_INDEX_PAGES`], counting it when it does. O(1).
     pub fn fits(&mut self, face: &FaceRecord) -> bool {
-        let pages = self.pages + face.coverage.page_count();
+        let pages = self.pages + face.coverage().page_count();
         if self.faces >= MAX_INDEX_FACES || pages > MAX_INDEX_PAGES {
             return false;
         }
@@ -62,10 +63,55 @@ pub(crate) enum Kind {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Entry {
-    pub name: OsString,
-    pub kind: Kind,
+/// A directory's entries in name order: their names one after another in
+/// one buffer, and where each entry's name ends with its kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Entries {
+    names: Vec<u8>,
+    ends: Vec<(u32, Kind)>,
+}
+
+impl Entries {
+    /// The entries of `names`, one after another, and `ends`, where each
+    /// entry's name ends in them with its kind; `None` when an end is
+    /// before the last or past the names, or the last is not their end.
+    /// O(e) for e entries.
+    pub fn from_parts(names: Vec<u8>, ends: Vec<(u32, Kind)>) -> Option<Entries> {
+        let mut last = 0;
+        for &(end, _) in &ends {
+            if end < last || end as usize > names.len() {
+                return None;
+            }
+            last = end;
+        }
+        (last as usize == names.len()).then_some(Entries { names, ends })
+    }
+
+    /// Adds an entry after the others. O(name length) amortised.
+    pub fn push(&mut self, name: &OsStr, kind: Kind) {
+        self.names.extend_from_slice(name.as_bytes());
+        self.ends.push((self.names.len() as u32, kind));
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// The names one after another.
+    pub fn names(&self) -> &[u8] {
+        &self.names
+    }
+
+    /// Each entry's name and kind, in name order.
+    pub fn iter(&self) -> impl Iterator<Item = (&OsStr, Kind)> {
+        let starts = std::iter::once(0).chain(self.ends.iter().map(|&(end, _)| end));
+        starts.zip(&self.ends).map(|(start, &(end, kind))| {
+            (
+                OsStr::from_bytes(&self.names[start as usize..end as usize]),
+                kind,
+            )
+        })
+    }
 }
 
 /// A walked directory: its modification time and its entries, sorted by
@@ -74,23 +120,50 @@ pub(crate) struct Entry {
 pub(crate) struct Directory {
     pub path: PathBuf,
     pub mtime: i64,
-    pub entries: Vec<Entry>,
+    pub entries: Entries,
 }
 
-/// A walked file, a font or not, and the records of its faces.
-#[derive(Clone, Debug, PartialEq)]
+/// A walked file, a font or not: its path in `records`, which its faces'
+/// records share, its size and time, and where its faces start in its
+/// index's faces and how many it has.
+#[derive(Clone, Debug)]
 pub(crate) struct FileEntry {
-    pub path: PathBuf,
+    pub records: Arc<Records>,
+    pub path_at: Span,
     pub size: u64,
     pub mtime: i64,
-    pub faces: Vec<Arc<FaceRecord>>,
+    pub first_face: u32,
+    pub faces: u32,
 }
 
-/// The walked directories and files, in walk order.
+impl FileEntry {
+    pub fn path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(self.records.bytes(self.path_at)))
+    }
+
+    /// Where its faces lie in its index's faces.
+    pub fn face_range(&self) -> std::ops::Range<usize> {
+        self.first_face as usize..(self.first_face + self.faces) as usize
+    }
+}
+
+/// Files are equal by their paths, sizes, times, and faces' places.
+impl PartialEq for FileEntry {
+    fn eq(&self, other: &FileEntry) -> bool {
+        self.path() == other.path()
+            && self.size == other.size
+            && self.mtime == other.mtime
+            && self.face_range() == other.face_range()
+    }
+}
+
+/// The walked directories and files, in walk order, and the records of the
+/// files' faces, file by file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Index {
     pub directories: Vec<Directory>,
     pub files: Vec<FileEntry>,
+    pub faces: Vec<FaceRecord>,
 }
 
 /// What a walk did.
@@ -134,7 +207,7 @@ pub(crate) fn mtime(meta: &fs::Metadata) -> i64 {
 
 /// The entries of `dir`, sorted by name, without those starting with `.`;
 /// a link takes the kind of what it points to. O(e log e) for e entries.
-fn list(dir: &Path) -> Option<Vec<Entry>> {
+fn list(dir: &Path) -> Option<Entries> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
         let Ok(entry) = entry else {
@@ -154,10 +227,14 @@ fn list(dir: &Path) -> Option<Vec<Entry>> {
             Ok(kind) if kind.is_file() => Kind::File,
             _ => Kind::Other,
         };
-        entries.push(Entry { name, kind });
+        entries.push((name, kind));
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    Some(entries)
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Entries::default();
+    for (name, kind) in &entries {
+        out.push(name, *kind);
+    }
+    Some(out)
 }
 
 /// The previous index's directories or files, each taken at most once: in
@@ -236,7 +313,7 @@ enum Visit {
 impl Visit {
     fn path(&self) -> &Path {
         match self {
-            Visit::Next(file) => &file.path,
+            Visit::Next(file) => file.path(),
             Visit::Path(path, _) => path,
         }
     }
@@ -264,9 +341,11 @@ pub(crate) fn walk(
     let mut index = Index {
         directories: Vec::with_capacity(old.directories.len()),
         files: Vec::with_capacity(old.files.len()),
+        faces: Vec::with_capacity(old.faces.len()),
     };
     let mut old_directories = Previous::new(old.directories, |dir| &dir.path);
-    let mut old_files = Previous::new(old.files, |file| &file.path);
+    let mut old_files = Previous::new(old.files, FileEntry::path);
+    let old_faces = old.faces;
     let mut stats = WalkStats::default();
     let mut visited = HashSet::new();
     let mut builder = Builder::default();
@@ -313,11 +392,11 @@ pub(crate) fn walk(
             };
             stats.directories += 1;
             let mut subdirectories = Vec::new();
-            for entry in &entries {
-                let visit = match entry.kind {
+            for (name, kind) in entries.iter() {
+                let visit = match kind {
                     Kind::Other => continue,
                     Kind::Directory => {
-                        let path = dir.join(&entry.name);
+                        let path = dir.join(name);
                         if accept(&path) {
                             subdirectories.push(path);
                         } else {
@@ -325,28 +404,37 @@ pub(crate) fn walk(
                         }
                         continue;
                     }
-                    Kind::File => {
-                        match old_files.next_if(|path| is_child(path, &dir, &entry.name)) {
-                            Some(old) => Visit::Next(old),
-                            None => {
-                                let path = dir.join(&entry.name);
-                                let old = old_files.take(&path);
-                                Visit::Path(path, old)
-                            }
+                    Kind::File => match old_files.next_if(|path| is_child(path, &dir, name)) {
+                        Some(old) => Visit::Next(old),
+                        None => {
+                            let path = dir.join(name);
+                            let old = old_files.take(&path);
+                            Visit::Path(path, old)
                         }
-                    }
+                    },
                 };
                 if !accept(visit.path()) {
                     stats.rejected += 1;
                     continue;
                 }
-                if let Some(mut file) = visit_file(visit, &mut builder, &mut stats) {
-                    file.mtime = settled(file.mtime);
-                    let faces = file.faces.len();
-                    file.faces.retain(|face| totals.fits(face));
-                    stats.failed_faces += faces - file.faces.len();
-                    index.files.push(file);
+                let Some((mut file, read)) = visit_file(visit, &mut builder, &mut stats) else {
+                    continue;
+                };
+                file.mtime = settled(file.mtime);
+                let faces = match &read {
+                    Some(faces) => faces.as_slice(),
+                    None => old_faces.get(file.face_range()).unwrap_or_default(),
+                };
+                file.first_face = index.faces.len() as u32;
+                for face in faces {
+                    if totals.fits(face) {
+                        index.faces.push(face.clone());
+                    } else {
+                        stats.failed_faces += 1;
+                    }
                 }
+                file.faces = index.faces.len() as u32 - file.first_face;
+                index.files.push(file);
             }
             // Popped in name order, each subtree before the next.
             stack.extend(subdirectories.into_iter().rev());
@@ -360,11 +448,16 @@ pub(crate) fn walk(
     (index, stats)
 }
 
-/// The entry of the file `visit` names: its previous entry, moved, when
-/// its size and modification time are unchanged, else its faces read
-/// anew; `None` when it cannot be read. O(as for [`record::read_file`])
-/// when read.
-fn visit_file(visit: Visit, builder: &mut Builder, stats: &mut WalkStats) -> Option<FileEntry> {
+/// The entry of the file `visit` names, with its faces when read: its
+/// previous entry, moved, without, when its size and modification time
+/// are unchanged, so that its faces are the previous index's; else its
+/// faces read anew. `None` when it cannot be read. O(as for
+/// [`record::read_file`]) when read.
+fn visit_file(
+    visit: Visit,
+    builder: &mut Builder,
+    stats: &mut WalkStats,
+) -> Option<(FileEntry, Option<Vec<FaceRecord>>)> {
     let Ok(meta) = fs::metadata(visit.path()) else {
         stats.unreadable += 1;
         return None;
@@ -379,20 +472,25 @@ fn visit_file(visit: Visit, builder: &mut Builder, stats: &mut WalkStats) -> Opt
         .is_some_and(|file| file.size == size && file.mtime == mtime)
     {
         stats.reused += 1;
-        return match visit {
+        let old = match visit {
             Visit::Next(file) => Some(file),
             Visit::Path(_, old) => old,
         };
+        return old.map(|file| (file, None));
     }
-    let path = match visit {
-        Visit::Next(file) => file.path,
+    let path = match &visit {
+        Visit::Next(file) => file.path(),
         Visit::Path(path, _) => path,
     };
     stats.read += 1;
-    let faces = match record::read_file(&path, size, mtime, builder) {
+    let mut records = Records::default();
+    let path_at = records.push_bytes(path.as_os_str().as_bytes());
+    let read = record::read_file(path, size, mtime, &mut records, path_at, builder);
+    let records = Arc::new(records);
+    let faces = match read {
         Ok(read) => {
             stats.failed_faces += read.failed;
-            read.faces.into_iter().map(Arc::new).collect()
+            read.share(Arc::clone(&records)).faces
         }
         Err(FileError::NotFont | FileError::TooLarge) => {
             stats.not_fonts += 1;
@@ -403,12 +501,15 @@ fn visit_file(visit: Visit, builder: &mut Builder, stats: &mut WalkStats) -> Opt
             return None;
         }
     };
-    Some(FileEntry {
-        path,
+    let file = FileEntry {
+        records,
+        path_at,
         size,
         mtime,
-        faces,
-    })
+        first_face: 0,
+        faces: 0,
+    };
+    Some((file, Some(faces)))
 }
 
 #[cfg(test)]

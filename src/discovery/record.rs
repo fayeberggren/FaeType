@@ -20,11 +20,20 @@
 //! the reads of one file's faces together at most four times its size plus
 //! 16 MiB, so a collection whose faces share one large table cannot make
 //! the scan read it a thousand times.
+//!
+//! A record keeps its fixed-size fields itself and its strings, lists, and
+//! coverage in [`Records`] that the records of its font file share, or
+//! those of the index cache file it was loaded from, where its methods
+//! read them in place: a scan or a warm start makes no allocation per
+//! face.
 
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Arc;
 
 use crate::compress::Limits;
 use crate::container::{self, Format};
@@ -103,10 +112,10 @@ impl Axes {
 }
 
 /// An `fvar` named instance's style.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NamedStyle {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NamedStyle<'a> {
     /// Its subfamily name, from the name ID the instance gives.
-    pub name: Option<String>,
+    pub name: Option<&'a str>,
     pub weight: f32,
     pub width: f32,
     /// Its `ital` value, or the face's italic value at the default.
@@ -116,27 +125,117 @@ pub struct NamedStyle {
     pub oblique: f32,
 }
 
-/// What discovery keeps of a face.
-#[derive(Clone, Debug, PartialEq)]
+/// Where a string lies in its [`Records`]' text: its start and length in
+/// bytes, a length of `u16::MAX` for no string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Str {
+    pub start: u32,
+    pub len: u16,
+}
+
+impl Str {
+    pub const NONE: Str = Str {
+        start: 0,
+        len: u16::MAX,
+    };
+}
+
+/// Where a run of bytes lies in its [`Records`]' data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl Span {
+    pub fn range(self) -> std::ops::Range<usize> {
+        self.start as usize..self.start as usize + self.len as usize
+    }
+}
+
+/// The bytes of a family name list entry (a string's start and length), of
+/// a named instance entry (its name's start and length, then its weight,
+/// width, italic value, and oblique angle as `f32`s), and of a script tag;
+/// all little-endian.
+pub(crate) const NAME_ENTRY: usize = 4 + 2;
+pub(crate) const INSTANCE_ENTRY: usize = 4 + 2 + 4 * 4;
+pub(crate) const TAG_ENTRY: usize = 4;
+
+/// The strings and variable-length parts of face records, which the
+/// records of one font file, or of one index cache file, share: their
+/// strings one after another in `text`, and in `data` their files' paths,
+/// family name and named instance lists, script tags, and [`Coverage`]
+/// blocks.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Records {
+    pub text: String,
+    pub data: Vec<u8>,
+}
+
+impl Records {
+    /// Appends `string`, of at most [`MAX_NAME_BYTES`]. O(its length).
+    pub fn push_str(&mut self, string: &str) -> Str {
+        let start = self.text.len() as u32;
+        self.text.push_str(string);
+        Str {
+            start,
+            len: string.len() as u16,
+        }
+    }
+
+    /// Appends `bytes`. O(their length).
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Span {
+        let start = self.data.len() as u32;
+        self.data.extend_from_slice(bytes);
+        Span {
+            start,
+            len: bytes.len() as u32,
+        }
+    }
+
+    /// The string `at`, `None` for none or one past the text. O(1).
+    pub fn str(&self, at: Str) -> Option<&str> {
+        if at.len == u16::MAX {
+            return None;
+        }
+        let start = at.start as usize;
+        self.text.get(start..start + usize::from(at.len))
+    }
+
+    /// The bytes `at`, none past the data. O(1).
+    pub fn bytes(&self, at: Span) -> &[u8] {
+        self.data.get(at.range()).unwrap_or_default()
+    }
+}
+
+/// Where a face record's variable-length parts lie in its [`Records`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Parts {
+    /// Its file's path.
+    pub path: Span,
+    /// Name IDs 1, 2, 16, 17, 21, and 22.
+    pub names: [Str; 6],
+    /// [`NAME_ENTRY`]s.
+    pub family_names: Span,
+    /// [`INSTANCE_ENTRY`]s.
+    pub instances: Span,
+    /// [`TAG_ENTRY`]s, sorted and distinct.
+    pub scripts: Span,
+    /// A [`Coverage`] block.
+    pub coverage: Span,
+}
+
+/// What discovery keeps of a face: its fixed-size fields, and where the
+/// rest lies in the [`Records`] it shares with the other records of its
+/// font file or index cache file, which its methods read in place.
+#[derive(Clone)]
 pub struct FaceRecord {
-    pub path: PathBuf,
     /// The face's index in its file.
     pub index: u32,
     /// The file's size in bytes and modification time in nanoseconds since
     /// the Unix epoch, when the record was made.
     pub size: u64,
     pub mtime: i64,
-    /// Name IDs 1, 2, 16, 17, 21, and 22 in the record [`name::name`]
-    /// prefers.
-    pub family: Option<String>,
-    pub subfamily: Option<String>,
-    pub typographic_family: Option<String>,
-    pub typographic_subfamily: Option<String>,
-    pub wws_family: Option<String>,
-    pub wws_subfamily: Option<String>,
-    /// Every distinct string of name IDs 16, 21, and 1 in any language,
-    /// in that order: the names the family index finds the face by.
-    pub family_names: Vec<String>,
     /// The CSS weight (1–1000) and width (a percentage) the face supports.
     pub weight: Interval,
     pub width: Interval,
@@ -151,15 +250,187 @@ pub struct FaceRecord {
     pub bold: bool,
     /// The `wght`, `wdth`, `slnt`, and `ital` axes it has.
     pub axes: Axes,
-    pub named_instances: Vec<NamedStyle>,
     pub color: ColorFormats,
-    /// The script tags `GSUB` and `GPOS` list, sorted and distinct.
-    pub scripts: Vec<Tag>,
     /// The face has `morx` and neither `GSUB` nor `GPOS`.
     pub morx_only: bool,
     /// The face has `glyf`, `CFF `, or `CFF2` outlines.
     pub outlines: bool,
-    pub coverage: Coverage,
+    pub(crate) records: Arc<Records>,
+    pub(crate) parts: Parts,
+}
+
+impl FaceRecord {
+    pub fn path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(self.records.bytes(self.parts.path)))
+    }
+
+    /// Name IDs 1, 2, 16, 17, 21, and 22 in the record [`name::name`]
+    /// prefers.
+    pub fn family(&self) -> Option<&str> {
+        self.records.str(self.parts.names[0])
+    }
+
+    pub fn subfamily(&self) -> Option<&str> {
+        self.records.str(self.parts.names[1])
+    }
+
+    pub fn typographic_family(&self) -> Option<&str> {
+        self.records.str(self.parts.names[2])
+    }
+
+    pub fn typographic_subfamily(&self) -> Option<&str> {
+        self.records.str(self.parts.names[3])
+    }
+
+    pub fn wws_family(&self) -> Option<&str> {
+        self.records.str(self.parts.names[4])
+    }
+
+    pub fn wws_subfamily(&self) -> Option<&str> {
+        self.records.str(self.parts.names[5])
+    }
+
+    /// Every distinct string of name IDs 16, 21, and 1 in any language,
+    /// in that order: the names the family index finds the face by.
+    pub fn family_names(&self) -> impl ExactSizeIterator<Item = &str> + Clone {
+        let records = &*self.records;
+        records
+            .bytes(self.parts.family_names)
+            .chunks_exact(NAME_ENTRY)
+            .map(|entry| records.str(name_entry(entry)).unwrap_or_default())
+    }
+
+    /// Its `fvar` named instances' styles.
+    pub fn named_instances(&self) -> impl ExactSizeIterator<Item = NamedStyle<'_>> + Clone {
+        let records = &*self.records;
+        records
+            .bytes(self.parts.instances)
+            .chunks_exact(INSTANCE_ENTRY)
+            .map(|entry| {
+                let value = |at: usize| f32::from_le_bytes(array(&entry[at..]));
+                NamedStyle {
+                    name: records.str(name_entry(entry)),
+                    weight: value(6),
+                    width: value(10),
+                    italic: value(14),
+                    oblique: value(18),
+                }
+            })
+    }
+
+    /// The script tags `GSUB` and `GPOS` list, sorted and distinct.
+    pub fn scripts(&self) -> impl ExactSizeIterator<Item = Tag> + Clone {
+        self.records
+            .bytes(self.parts.scripts)
+            .chunks_exact(TAG_ENTRY)
+            .map(|tag| Tag(array(tag)))
+    }
+
+    /// Whether `GSUB` or `GPOS` lists script `tag`. O(log s) for s tags.
+    pub fn has_script(&self, tag: Tag) -> bool {
+        let tags = self.records.bytes(self.parts.scripts);
+        let (mut low, mut high) = (0, tags.len() / TAG_ENTRY);
+        while low < high {
+            let middle = (low + high) / 2;
+            match Tag(array(&tags[TAG_ENTRY * middle..])).cmp(&tag) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+
+    pub fn coverage(&self) -> Coverage<'_> {
+        Coverage {
+            block: self.records.bytes(self.parts.coverage),
+        }
+    }
+
+    /// What tells this record apart from every other the process holds:
+    /// its records, its file's path in them, and its face index. O(1).
+    pub(crate) fn identity(&self) -> (*const Records, u32, u32) {
+        (
+            Arc::as_ptr(&self.records),
+            self.parts.path.start,
+            self.index,
+        )
+    }
+}
+
+/// The string a [`NAME_ENTRY`] or [`INSTANCE_ENTRY`] starts with. O(1).
+pub(crate) fn name_entry(entry: &[u8]) -> Str {
+    Str {
+        start: u32::from_le_bytes(array(entry)),
+        len: u16::from_le_bytes(array(&entry[4..])),
+    }
+}
+
+/// The first `N` bytes of `bytes`, zeros when it is shorter. O(N).
+fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    bytes
+        .get(..N)
+        .and_then(|bytes| bytes.try_into().ok())
+        .unwrap_or([0; N])
+}
+
+/// Records are equal by what they hold, wherever it lies.
+impl PartialEq for FaceRecord {
+    fn eq(&self, other: &FaceRecord) -> bool {
+        self.index == other.index
+            && self.size == other.size
+            && self.mtime == other.mtime
+            && self.weight == other.weight
+            && self.width == other.width
+            && self.italic == other.italic
+            && self.oblique == other.oblique
+            && self.bold == other.bold
+            && self.axes == other.axes
+            && self.color == other.color
+            && self.morx_only == other.morx_only
+            && self.outlines == other.outlines
+            && self.path() == other.path()
+            && (0..6).all(|i| {
+                self.records.str(self.parts.names[i]) == other.records.str(other.parts.names[i])
+            })
+            && self.family_names().eq(other.family_names())
+            && self.named_instances().eq(other.named_instances())
+            && self.scripts().eq(other.scripts())
+            && self.coverage() == other.coverage()
+    }
+}
+
+impl std::fmt::Debug for FaceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FaceRecord")
+            .field("path", &self.path())
+            .field("index", &self.index)
+            .field("size", &self.size)
+            .field("mtime", &self.mtime)
+            .field("family", &self.family())
+            .field("subfamily", &self.subfamily())
+            .field("typographic_family", &self.typographic_family())
+            .field("typographic_subfamily", &self.typographic_subfamily())
+            .field("wws_family", &self.wws_family())
+            .field("wws_subfamily", &self.wws_subfamily())
+            .field("family_names", &self.family_names().collect::<Vec<_>>())
+            .field("weight", &self.weight)
+            .field("width", &self.width)
+            .field("italic", &self.italic)
+            .field("oblique", &self.oblique)
+            .field("bold", &self.bold)
+            .field("axes", &self.axes)
+            .field(
+                "named_instances",
+                &self.named_instances().collect::<Vec<_>>(),
+            )
+            .field("color", &self.color)
+            .field("scripts", &self.scripts().collect::<Vec<_>>())
+            .field("morx_only", &self.morx_only)
+            .field("outlines", &self.outlines)
+            .field("coverage", &self.coverage())
+            .finish()
+    }
 }
 
 /// Pages of 256 code points in the Unicode code space.
@@ -168,119 +439,141 @@ const PAGES: usize = 0x11_0000 / 256;
 /// 64-bit words of the page presence bitset.
 const WORDS: usize = PAGES / 64;
 
-/// Code point coverage as 256-code-point page bitsets: a bitset of which
-/// pages hold any covered code point, the count of present pages before
-/// each of its words, and one 256-bit set per present page in page order,
-/// so a test takes a fixed number of steps.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Coverage {
-    present: [u64; WORDS],
-    ranks: [u16; WORDS],
-    pages: Vec<[u64; 4]>,
+/// Code point coverage as 256-code-point pages, read in place from a block
+/// of little-endian fields: the count W of the words of the page presence
+/// bitset up to its last non-empty one (a byte), the count P of present
+/// pages (16 bits), the W words, W words marking the present pages that
+/// hold every code point, the count of the other present pages before
+/// each word (16 bits each), and the 256 bits of each of those other pages
+/// in page order. No coverage is an empty block. A test reads a fixed
+/// number of fields.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Coverage<'a> {
+    block: &'a [u8],
 }
 
-impl std::fmt::Debug for Coverage {
+impl std::fmt::Debug for Coverage<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Coverage")
-            .field("pages", &self.pages.len())
+            .field("pages", &self.page_count())
             .field("code_points", &self.len())
             .finish()
     }
 }
 
-impl Default for Coverage {
-    fn default() -> Coverage {
-        Coverage {
-            present: [0; WORDS],
-            ranks: [0; WORDS],
-            pages: Vec::new(),
-        }
+impl<'a> Coverage<'a> {
+    fn u16(&self, at: usize) -> u16 {
+        u16::from_le_bytes(array(self.block.get(at..).unwrap_or_default()))
     }
-}
 
-impl Coverage {
+    fn u64(&self, at: usize) -> u64 {
+        u64::from_le_bytes(array(self.block.get(at..).unwrap_or_default()))
+    }
+
+    fn words(&self) -> usize {
+        usize::from(self.block.first().copied().unwrap_or(0))
+    }
+
     /// Whether `c` is covered. O(1).
     pub fn contains(&self, c: char) -> bool {
         let c = c as usize;
-        let page = c >> 8;
-        let (word, bit) = (page / 64, page % 64);
-        if self.present[word] >> bit & 1 == 0 {
+        let (page, word) = (c >> 8, c >> 14);
+        let words = self.words();
+        if word >= words {
             return false;
         }
-        let rank = usize::from(self.ranks[word])
-            + (self.present[word] & ((1u64 << bit) - 1)).count_ones() as usize;
-        self.pages[rank][(c & 0xff) >> 6] >> (c & 63) & 1 != 0
+        let bit = page % 64;
+        let present = self.u64(3 + 8 * word);
+        let full = self.u64(3 + 8 * words + 8 * word);
+        if present >> bit & 1 == 0 {
+            return false;
+        }
+        if full >> bit & 1 != 0 {
+            return true;
+        }
+        let before = (present & !full & ((1u64 << bit) - 1)).count_ones() as usize;
+        let rank = usize::from(self.u16(3 + 16 * words + 2 * word)) + before;
+        let at = 3 + 18 * words + 32 * rank + 8 * ((c & 0xff) >> 6);
+        self.u64(at) >> (c & 63) & 1 != 0
     }
 
-    /// The number of covered code points. O(p) for p present pages.
+    /// The number of covered code points. O(w + b) for w presence words
+    /// and b pages that do not hold every code point.
     pub fn len(&self) -> usize {
-        self.pages
-            .iter()
-            .flatten()
-            .map(|word| word.count_ones() as usize)
-            .sum()
+        let words = self.words();
+        let full: usize = (0..words)
+            .map(|word| self.u64(3 + 8 * words + 8 * word).count_ones() as usize)
+            .sum();
+        let bits = self.block.get(3 + 18 * words..).unwrap_or_default();
+        256 * full
+            + bits
+                .chunks_exact(8)
+                .map(|word| u64::from_le_bytes(array(word)).count_ones() as usize)
+                .sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
+        self.page_count() == 0
     }
 
     /// The number of pages with a covered code point.
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        usize::from(self.u16(1))
     }
 
-    /// The present pages' numbers and bitsets, in page order. O(W + p) for
-    /// the presence bitset's W = 68 words and p present pages.
-    pub(crate) fn pages(&self) -> impl Iterator<Item = (u16, &[u64; 4])> + '_ {
-        self.present
-            .iter()
-            .enumerate()
-            .flat_map(|(word, &bits)| {
-                let mut rest = bits;
-                std::iter::from_fn(move || {
-                    if rest == 0 {
-                        return None;
-                    }
-                    let bit = rest.trailing_zeros();
-                    rest &= rest - 1;
-                    Some((64 * word as u32 + bit) as u16)
-                })
-            })
-            .zip(&self.pages)
+    /// The block's bytes.
+    pub(crate) fn block(&self) -> &'a [u8] {
+        self.block
     }
 
-    /// Coverage of `pages`, given by page number in ascending order, each
-    /// with a non-empty bitset; `None` for pages out of order or past the
-    /// code space. O(p).
-    pub(crate) fn from_pages(pages: Vec<(u16, [u64; 4])>) -> Option<Coverage> {
-        let mut coverage = Coverage::default();
-        let mut last = None;
-        for (page, bits) in pages {
-            let index = usize::from(page);
-            if index >= PAGES || last.is_some_and(|last| last >= page) || bits == [0; 4] {
-                return None;
+    /// Whether `block` is a coverage block as [`Builder::finish`] writes
+    /// it. O(W + B) for its W words and B pages of bits.
+    pub(crate) fn valid(block: &[u8]) -> bool {
+        let [words, low, high, rest @ ..] = block else {
+            return block.is_empty();
+        };
+        let (words, pages) = (
+            usize::from(*words),
+            usize::from(u16::from_le_bytes([*low, *high])),
+        );
+        if words == 0 || words > WORDS || rest.len() < 18 * words {
+            return false;
+        }
+        let (presence, rest) = rest.split_at(8 * words);
+        let (fulls, rest) = rest.split_at(8 * words);
+        let (ranks, bits) = rest.split_at(2 * words);
+        let (mut total, mut partial, mut last) = (0, 0, 0);
+        for ((present, full), rank) in presence
+            .chunks_exact(8)
+            .zip(fulls.chunks_exact(8))
+            .zip(ranks.chunks_exact(2))
+        {
+            let (present, full) = (
+                u64::from_le_bytes(array(present)),
+                u64::from_le_bytes(array(full)),
+            );
+            if full & !present != 0
+                || usize::from(u16::from_le_bytes([rank[0], rank[1]])) != partial
+            {
+                return false;
             }
-            last = Some(page);
-            coverage.present[index / 64] |= 1 << (index % 64);
-            coverage.pages.push(bits);
+            total += present.count_ones() as usize;
+            partial += (present & !full).count_ones() as usize;
+            last = present;
         }
-        coverage.rank();
-        Some(coverage)
-    }
-
-    /// Fills `ranks` from `present`. O(WORDS).
-    fn rank(&mut self) {
-        let mut total = 0u16;
-        for (rank, word) in self.ranks.iter_mut().zip(self.present) {
-            *rank = total;
-            total += word.count_ones() as u16;
-        }
+        last != 0
+            && total == pages
+            && bits.len() == 32 * partial
+            && bits.chunks_exact(32).all(|page| {
+                let word = |at: usize| u64::from_le_bytes(array(&page[at..]));
+                let (a, b, c, d) = (word(0), word(8), word(16), word(24));
+                a | b | c | d != 0 && a & b & c & d != u64::MAX
+            })
     }
 }
 
 /// A dense coverage bitset reused between faces, which [`Builder::finish`]
-/// packs into a [`Coverage`].
+/// writes out as a [`Coverage`] block.
 pub(crate) struct Builder {
     pages: Vec<[u64; 4]>,
     touched: Vec<u16>,
@@ -326,17 +619,45 @@ impl Builder {
         }
     }
 
-    /// The coverage so far, and the builder emptied. O(t log t) for t
-    /// pages touched.
-    pub fn finish(&mut self) -> Coverage {
+    /// Writes the coverage so far to `data` as a [`Coverage`] block, and
+    /// empties the builder. O(t log t) for t pages touched.
+    pub fn finish(&mut self, data: &mut Vec<u8>) -> Span {
+        let start = data.len();
         self.touched.sort_unstable();
-        let mut pages = Vec::with_capacity(self.touched.len());
-        for &page in &self.touched {
-            let bits = std::mem::take(&mut self.pages[usize::from(page)]);
-            pages.push((page, bits));
+        if let Some(&last) = self.touched.last() {
+            let words = usize::from(last) / 64 + 1;
+            let (mut present, mut full) = ([0u64; WORDS], [0u64; WORDS]);
+            for &page in &self.touched {
+                let (word, bit) = (usize::from(page) / 64, page % 64);
+                present[word] |= 1 << bit;
+                if self.pages[usize::from(page)] == [u64::MAX; 4] {
+                    full[word] |= 1 << bit;
+                }
+            }
+            data.push(words as u8);
+            data.extend_from_slice(&(self.touched.len() as u16).to_le_bytes());
+            for word in present[..words].iter().chain(&full[..words]) {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+            let mut before = 0u16;
+            for (present, full) in present[..words].iter().zip(&full[..words]) {
+                data.extend_from_slice(&before.to_le_bytes());
+                before += (present & !full).count_ones() as u16;
+            }
+            for &page in &self.touched {
+                let bits = std::mem::take(&mut self.pages[usize::from(page)]);
+                if bits != [u64::MAX; 4] {
+                    for word in bits {
+                        data.extend_from_slice(&word.to_le_bytes());
+                    }
+                }
+            }
+            self.touched.clear();
         }
-        self.touched.clear();
-        Coverage::from_pages(pages).expect("pages sorted, distinct, and non-empty")
+        Span {
+            start: start as u32,
+            len: (data.len() - start) as u32,
+        }
     }
 }
 
@@ -361,6 +682,17 @@ impl From<io::Error> for FileError {
 pub struct FileFaces {
     pub faces: Vec<FaceRecord>,
     pub failed: usize,
+}
+
+impl FileFaces {
+    /// The faces with `records`, where their parts lie, shared. O(f) for
+    /// f faces.
+    pub(crate) fn share(mut self, records: Arc<Records>) -> FileFaces {
+        for face in &mut self.faces {
+            face.records = Arc::clone(&records);
+        }
+        self
+    }
 }
 
 /// Where a face's bytes come from: the file, read in place within a budget
@@ -423,7 +755,9 @@ impl Source {
 }
 
 /// The records of the font file at `path`, of `size` bytes and modified at
-/// `mtime`, its coverage built in `builder`.
+/// `mtime`, its coverage built in `builder`, their parts written to
+/// `records`, whose data holds the path at `path_at`; the records read
+/// them once [`FileFaces::share`] gives them `records`.
 /// O(f × (t log t + r log r) + B + s + n) for f faces of t tables and r
 /// name records, B bytes read or decoded, bounded by the read budget and
 /// [`MAX_DECODED_FACES`], and the `cmap` walks' s segments and n code
@@ -432,6 +766,8 @@ pub(crate) fn read_file(
     path: &Path,
     size: u64,
     mtime: i64,
+    records: &mut Records,
+    path_at: Span,
     builder: &mut Builder,
 ) -> Result<FileFaces, FileError> {
     if size > MAX_FILE {
@@ -450,7 +786,8 @@ pub(crate) fn read_file(
     // Records a face; `false` once the budget is spent, which ends the
     // file's faces.
     let mut record = |source: &mut Source, offset: u64, index: u32, out: &mut FileFaces| {
-        match face(source, offset, path, index, size, mtime, builder) {
+        let file = (path_at, size, mtime);
+        match face(source, offset, file, index, records, builder) {
             Ok(Some(face)) => out.faces.push(face),
             Ok(None) => out.failed += 1,
             Err(_) if source.exhausted() => {
@@ -558,17 +895,17 @@ impl Tables<'_> {
     }
 }
 
-/// The record of the face whose directory is at `offset`, `None` when it
-/// lacks a required table, when its directory, `head`, `hhea`, `hmtx`,
-/// `maxp`, or `loca` is malformed, or when the source's budget runs out.
-/// O(t log t + r log r + b + s + n).
+/// The record of the face whose directory is at `offset` of a `file` (its
+/// path's place in `records`, size, and time), its parts written to
+/// `records`; `None` when it lacks a required table, when its directory,
+/// `head`, `hhea`, `hmtx`, `maxp`, or `loca` is malformed, or when the
+/// source's budget runs out. O(t log t + r log r + b + s + n).
 fn face(
     source: &mut Source,
     offset: u64,
-    path: &Path,
+    file: (Span, u64, i64),
     index: u32,
-    size: u64,
-    mtime: i64,
+    records: &mut Records,
     builder: &mut Builder,
 ) -> Result<Option<FaceRecord>, FileError> {
     let end = match source {
@@ -592,18 +929,21 @@ fn face(
     let Some(directory) = source.read(offset + 12, 16 * count)?.map(Cow::into_owned) else {
         return Ok(None);
     };
-    let mut records = Vec::with_capacity(count);
+    let mut entries = Vec::with_capacity(count);
     for entry in directory.chunks_exact(16) {
         let tag = Tag(entry[..4].try_into().expect("16 bytes"));
         let at = u64::from(u32_at(entry, 8).expect("16 bytes"));
         let length = u32_at(entry, 12).expect("16 bytes");
         if at + u64::from(length) <= end {
-            records.push((tag, at, length));
+            entries.push((tag, at, length));
         }
     }
-    records.sort_by_key(|record| record.0);
-    records.dedup_by_key(|record| record.0);
-    let mut tables = Tables { source, records };
+    entries.sort_by_key(|entry| entry.0);
+    entries.dedup_by_key(|entry| entry.0);
+    let mut tables = Tables {
+        source,
+        records: entries,
+    };
     let Some(hhea) = tables.table(b"hhea")?.and_then(|t| Header::parse(&t).ok()) else {
         return Ok(None);
     };
@@ -674,9 +1014,9 @@ fn face(
             cmap::coverage(&table, &choice, glyph_count, |first, last| {
                 builder.add(first, last)
             });
-            builder.finish()
+            builder.finish(&mut records.data)
         }
-        None => Coverage::default(),
+        None => Span::default(),
     };
     let mut scripts = Vec::new();
     for tag in [b"GSUB", b"GPOS"] {
@@ -702,50 +1042,80 @@ fn face(
         color.0 |= ColorFormats::SBIX;
     }
     let style = Style::new(os2.as_ref(), head.mac_style, italic_angle, &fvar);
-    let named_instances = fvar
-        .instances
-        .iter()
-        .take(MAX_INSTANCES)
-        .map(|instance| {
-            let at = |tag: &[u8; 4]| {
-                fvar.axes
-                    .iter()
-                    .position(|axis| axis.tag == Tag::new(tag))
-                    .and_then(|axis| instance.coordinates.get(axis).copied())
-            };
-            NamedStyle {
-                name: names(instance.name),
-                weight: at(b"wght").unwrap_or(style.weight.min),
-                width: at(b"wdth").unwrap_or(style.width.min),
-                italic: at(b"ital").unwrap_or(style.italic.map_or(0.0, |i| i.min)),
-                oblique: at(b"slnt").map_or(style.oblique.map_or(0.0, |o| o.min), |s| -s),
-            }
-        })
-        .collect();
+    // The names, and each family name as the name of the same string.
+    let mut names_at = [Str::NONE; 6];
+    let ids = [
+        name::FAMILY,
+        name::SUBFAMILY,
+        name::TYPOGRAPHIC_FAMILY,
+        name::TYPOGRAPHIC_SUBFAMILY,
+        name::WWS_FAMILY,
+        name::WWS_SUBFAMILY,
+    ];
+    for (at, id) in names_at.iter_mut().zip(ids) {
+        if let Some(name) = names(id) {
+            *at = records.push_str(&name);
+        }
+    }
+    let mut list = Vec::with_capacity(NAME_ENTRY * family_names.len());
+    for name in &family_names {
+        let same = names_at
+            .iter()
+            .find(|&&at| records.str(at) == Some(name.as_str()));
+        let at = match same {
+            Some(&at) => at,
+            None => records.push_str(name),
+        };
+        list.extend_from_slice(&at.start.to_le_bytes());
+        list.extend_from_slice(&at.len.to_le_bytes());
+    }
+    let family_names = records.push_bytes(&list);
+    list.clear();
+    for instance in fvar.instances.iter().take(MAX_INSTANCES) {
+        let at = |tag: &[u8; 4]| {
+            fvar.axes
+                .iter()
+                .position(|axis| axis.tag == Tag::new(tag))
+                .and_then(|axis| instance.coordinates.get(axis).copied())
+        };
+        let name = names(instance.name).map_or(Str::NONE, |name| records.push_str(&name));
+        list.extend_from_slice(&name.start.to_le_bytes());
+        list.extend_from_slice(&name.len.to_le_bytes());
+        for value in [
+            at(b"wght").unwrap_or(style.weight.min),
+            at(b"wdth").unwrap_or(style.width.min),
+            at(b"ital").unwrap_or(style.italic.map_or(0.0, |i| i.min)),
+            at(b"slnt").map_or(style.oblique.map_or(0.0, |o| o.min), |s| -s),
+        ] {
+            list.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let instances = records.push_bytes(&list);
+    let scripts: Vec<u8> = scripts.iter().flat_map(|tag| tag.0).collect();
+    let scripts = records.push_bytes(&scripts);
+    let (path, size, mtime) = file;
     Ok(Some(FaceRecord {
-        path: path.to_owned(),
         index,
         size,
         mtime,
-        family: names(name::FAMILY),
-        subfamily: names(name::SUBFAMILY),
-        typographic_family: names(name::TYPOGRAPHIC_FAMILY),
-        typographic_subfamily: names(name::TYPOGRAPHIC_SUBFAMILY),
-        wws_family: names(name::WWS_FAMILY),
-        wws_subfamily: names(name::WWS_SUBFAMILY),
-        family_names,
         weight: style.weight,
         width: style.width,
         italic: style.italic,
         oblique: style.oblique,
         axes: style.axes,
         bold: style.bold,
-        named_instances,
         color,
         morx_only: tables.has(b"morx") && !tables.has(b"GSUB") && !tables.has(b"GPOS"),
         outlines: tables.has(b"glyf") || tables.has(b"CFF ") || tables.has(b"CFF2"),
-        scripts,
-        coverage,
+        records: Arc::default(),
+        parts: Parts {
+            path,
+            names: names_at,
+            family_names,
+            instances,
+            scripts,
+            coverage,
+        },
     }))
 }
 

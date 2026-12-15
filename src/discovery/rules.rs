@@ -442,18 +442,18 @@ fn fontconfig_slant(face: &FaceRecord) -> Vec<f64> {
 /// O(p × v).
 fn pattern_matches(pattern: &FontPattern, face: &FaceRecord) -> bool {
     pattern.elements.iter().all(|(property, values)| {
-        let names = |names: Vec<&String>| -> Vec<String> {
+        let names = |names: Vec<&str>| -> Vec<String> {
             names.into_iter().map(|name| fold(name, true)).collect()
         };
         values.iter().all(|value| match (property, value) {
             (FontProperty::Family, Value::String(s)) => {
-                names(face.family_names.iter().collect()).contains(&fold(s, true))
+                names(face.family_names().collect()).contains(&fold(s, true))
             }
             (FontProperty::Style, Value::String(s)) => names(
                 [
-                    &face.typographic_subfamily,
-                    &face.subfamily,
-                    &face.wws_subfamily,
+                    face.typographic_subfamily(),
+                    face.subfamily(),
+                    face.wws_subfamily(),
                 ]
                 .into_iter()
                 .flatten()

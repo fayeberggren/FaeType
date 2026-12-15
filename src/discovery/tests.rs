@@ -657,18 +657,19 @@ fn records_names_styles_scripts_colors_and_collections() {
     assert_eq!(faces.len(), 3);
     assert_eq!(collection.report().walk.not_fonts, 1);
     let a = &faces[0];
-    assert_eq!((a.index, a.family.as_deref()), (0, Some("Fam Bold Italic")));
-    assert_eq!(a.typographic_family.as_deref(), Some("Fam"));
-    assert_eq!(a.family_names, ["Fam", "Fam Bold Italic"]);
+    assert_eq!((a.index, a.family()), (0, Some("Fam Bold Italic")));
+    assert_eq!(a.typographic_family(), Some("Fam"));
+    assert!(a.family_names().eq(["Fam", "Fam Bold Italic"]));
     assert_eq!(
         (a.weight, a.width),
         (Interval::point(700.0), Interval::point(75.0))
     );
     assert_eq!((a.italic, a.oblique), (Some(Interval::point(1.0)), None));
-    assert_eq!(a.scripts, [Tag::new(b"cyrl"), Tag::new(b"latn")]);
+    assert!(a.scripts().eq([Tag::new(b"cyrl"), Tag::new(b"latn")]));
+    assert!(a.has_script(Tag::new(b"latn")) && !a.has_script(Tag::new(b"arab")));
     assert!(!a.morx_only && !a.color.any() && !a.outlines);
-    assert!(a.coverage.contains('q') && !a.coverage.contains('Q'));
-    assert_eq!(a.coverage.len(), 26);
+    assert!(a.coverage().contains('q') && !a.coverage().contains('Q'));
+    assert_eq!(a.coverage().len(), 26);
     let b = &faces[1];
     assert_eq!(b.index, 1);
     assert_eq!((b.italic, b.oblique), (None, Some(Interval::point(12.0))));
@@ -697,16 +698,13 @@ fn records_names_styles_scripts_colors_and_collections() {
         })
     );
     assert_eq!(v.axes, Axes(Axes::WGHT | Axes::WDTH | Axes::SLNT));
-    assert_eq!(
-        v.named_instances,
-        [NamedStyle {
-            name: Some("Instance 0".into()),
-            weight: 700.0,
-            width: 75.0,
-            italic: 0.0,
-            oblique: 15.0,
-        }]
-    );
+    assert!(v.named_instances().eq([NamedStyle {
+        name: Some("Instance 0"),
+        weight: 700.0,
+        width: 75.0,
+        italic: 0.0,
+        oblique: 15.0,
+    }]));
     // Both faces of the collection are filed under the typographic name,
     // the first also under its own.
     assert_eq!(collection.family("fam"), [FaceId(0), FaceId(1)]);
@@ -750,10 +748,10 @@ fn coverage_agrees_with_the_faces_cmap() {
         let face = collection.face(FaceId(id as u32)).unwrap();
         for c in (0..0x30000).filter_map(char::from_u32) {
             assert_eq!(
-                record.coverage.contains(c),
+                record.coverage().contains(c),
                 face.glyph(c).is_some(),
                 "{} U+{:04X}",
-                record.path.display(),
+                record.path().display(),
                 c as u32
             );
         }
@@ -796,9 +794,9 @@ fn rescans_read_only_added_and_changed_files() {
     assert!(after.family("Beta").is_empty());
     assert_eq!(after.faces().len(), 2);
     let gamma = &after.faces()[after.family("Gamma")[0].0 as usize];
-    assert!(gamma.coverage.contains('y'));
+    assert!(gamma.coverage().contains('y'));
     let alpha_record = &after.faces()[after.family("Alpha")[0].0 as usize];
-    assert_eq!(alpha_record.coverage.len(), 6);
+    assert_eq!(alpha_record.coverage().len(), 6);
     let reloaded = after.face(after.family("Alpha")[0]).unwrap();
     assert!(!Arc::ptr_eq(&alpha, &reloaded));
     assert_eq!(reloaded.glyph('f'), Some(6));
@@ -963,40 +961,64 @@ fn rejects_cache_files_past_the_scan_s_limits() {
         change(&mut bad);
         cache::decode(&cache::encode(&bad)).is_err()
     };
-    let entry = |name: &str| scan::Entry {
-        name: name.into(),
-        kind: scan::Kind::Directory,
+    let entry = |i: &mut scan::Index, name: &str| {
+        i.directories[0]
+            .entries
+            .push(name.as_ref(), scan::Kind::Directory)
     };
     // Entry names the walk never lists, and entries out of order.
-    assert!(rejected(&|i| i.directories[0].entries.push(entry(".."))));
-    assert!(rejected(&|i| i.directories[0].entries.push(entry("0"))));
-    assert!(rejected(&|i| i.directories[0]
-        .entries
-        .push(entry(&"z".repeat(256)))));
+    assert!(rejected(&|i| entry(i, "..")));
+    assert!(rejected(&|i| entry(i, "0")));
+    assert!(rejected(&|i| entry(i, &"z".repeat(256))));
     assert!(rejected(&|i| {
-        i.directories[0].entries = (0..(1 << 18) + 1)
-            .map(|n| entry(&format!("{n:08}")))
-            .collect()
+        i.directories[0].entries = scan::Entries::default();
+        for n in 0..(1 << 18) + 1 {
+            entry(i, &format!("{n:08}"));
+        }
     }));
     // A path past `PATH_MAX`.
     assert!(rejected(&|i| {
-        i.files[0].path = PathBuf::from(format!("/{}", "x".repeat(5000)))
+        let mut records = record::Records::default();
+        i.files[0].path_at = records.push_bytes(format!("/{}", "x".repeat(5000)).as_bytes());
+        i.files[0].records = Arc::new(records);
     }));
     // Too many faces, and faces out of order.
-    let face = index.files[0].faces[0].clone();
-    assert!(rejected(&|i| i.files[0].faces = vec![face.clone(); 1025]));
+    let face = index.faces[0].clone();
     assert!(rejected(&|i| {
-        let mut later = (*face).clone();
+        i.faces = vec![face.clone(); 1025];
+        i.files[0].faces = 1025;
+    }));
+    assert!(rejected(&|i| {
+        let mut later = face.clone();
         later.index = 5;
-        i.files[0].faces.insert(0, Arc::new(later));
+        i.faces.insert(0, later);
+        i.files[0].faces += 1;
     }));
     // Too many names, and a name past the limit.
-    assert!(rejected(&|i| {
-        Arc::make_mut(&mut i.files[0].faces[0]).family_names = vec!["n".into(); 17]
-    }));
-    assert!(rejected(&|i| {
-        Arc::make_mut(&mut i.files[0].faces[0]).family = Some("x".repeat(300))
-    }));
+    let edited = |edit: &dyn Fn(&mut record::Records, &mut record::Parts)| {
+        let mut records = (*face.records).clone();
+        let mut parts = face.parts;
+        edit(&mut records, &mut parts);
+        record::FaceRecord {
+            records: Arc::new(records),
+            parts,
+            ..face.clone()
+        }
+    };
+    let many = edited(&|records, parts| {
+        let name = records.push_str("n");
+        let mut list = Vec::new();
+        for _ in 0..17 {
+            list.extend(name.start.to_le_bytes());
+            list.extend(name.len.to_le_bytes());
+        }
+        parts.family_names = records.push_bytes(&list);
+    });
+    assert_eq!(many.family_names().len(), 17);
+    assert!(rejected(&|i| i.faces[0] = many.clone()));
+    let long = edited(&|records, parts| parts.names[0] = records.push_str(&"x".repeat(300)));
+    assert_eq!(long.family().map(str::len), Some(300));
+    assert!(rejected(&|i| i.faces[0] = long.clone()));
 }
 
 #[test]
@@ -1044,7 +1066,7 @@ fn selectfont_filters_paths_and_faces() {
     let mut names: Vec<&str> = collection
         .faces()
         .iter()
-        .map(|f| f.family.as_deref().unwrap())
+        .map(|f| f.family().unwrap())
         .collect();
     names.sort();
     assert_eq!(names, ["Bold Keep", "Kept", "Plain"]);
@@ -1085,7 +1107,7 @@ fn outline_and_scalable_patterns_differ_for_colour_faces() {
         let names: Vec<String> = collection
             .faces()
             .iter()
-            .filter_map(|f| f.family.clone())
+            .filter_map(|f| f.family().map(str::to_owned))
             .collect();
         names
     };
@@ -1168,7 +1190,7 @@ fn chosen(faces: &[Spec], query: Query) -> (String, f32, f32, Chosen, Vec<Settin
     let record = &collection.faces()[found.face.0 as usize];
     (
         record
-            .path
+            .path()
             .file_name()
             .unwrap()
             .to_string_lossy()
@@ -1417,9 +1439,9 @@ fn fallback_family(
     };
     let found = collection.fallback(&query, cluster, script, language, emoji)?;
     collection.faces()[found.face.0 as usize]
-        .family_names
-        .first()
-        .cloned()
+        .family_names()
+        .next()
+        .map(str::to_owned)
 }
 
 #[test]
@@ -1532,7 +1554,10 @@ fn falls_back_by_chain_aliases_defaults_and_coverage() {
             .iter()
             .map(|step| {
                 step.iter()
-                    .map(|m| collection.faces()[m.face.0 as usize].family_names[0].clone())
+                    .map(|m| {
+                        let face = &collection.faces()[m.face.0 as usize];
+                        face.family_names().next().unwrap().to_owned()
+                    })
                     .collect()
             })
             .collect()
@@ -1602,7 +1627,7 @@ fn ranks_by_layout_tables_only_for_scripts_with_complex_shapers() {
             ),
         ],
     );
-    assert!(collection.faces()[0].scripts.is_empty());
+    assert_eq!(collection.faces()[0].scripts().len(), 0);
     let pick = |chain: &[&str], cluster: &str, script| {
         fallback_family(&collection, chain, cluster, script, "", false)
     };
@@ -2054,10 +2079,10 @@ fn scans_the_system_fonts() {
     let report = collection.report();
     assert_eq!(report.walk.files, report.walk.read + report.walk.reused);
     for (id, face) in collection.faces().iter().enumerate() {
-        assert!(face.path.is_absolute());
+        assert!(face.path().is_absolute());
         assert!(face.weight.min <= face.weight.max && face.width.min <= face.width.max);
         assert!(face.italic.is_some() || face.oblique.is_some());
-        for name in &face.family_names {
+        for name in face.family_names() {
             assert!(collection.family(name).contains(&FaceId(id as u32)));
         }
     }
@@ -2069,7 +2094,7 @@ fn scans_the_system_fonts() {
             continue;
         };
         for c in (0..0x3000).filter_map(char::from_u32) {
-            assert_eq!(record.coverage.contains(c), face.glyph(c).is_some());
+            assert_eq!(record.coverage().contains(c), face.glyph(c).is_some());
         }
     }
     let warm = FontCollection::scan(options);
@@ -2130,10 +2155,15 @@ fn mutated_fonts_and_configurations_never_panic() {
                 data.truncate(random.below(data.len()));
             }
             fs::write(&path, &data).unwrap();
-            if let Ok(read) = record::read_file(&path, data.len() as u64, 0, &mut builder) {
-                for face in read.faces {
+            let mut records = record::Records::default();
+            let path_at = records.push_bytes(path.as_os_str().as_encoded_bytes());
+            let size = data.len() as u64;
+            let read = record::read_file(&path, size, 0, &mut records, path_at, &mut builder);
+            if let Ok(read) = read {
+                for face in read.share(Arc::new(records)).faces {
                     assert!(face.weight.min <= face.weight.max);
-                    let _ = face.coverage.contains('a');
+                    let _ = face.coverage().contains('a');
+                    let _ = (face.family_names().count(), face.named_instances().count());
                 }
             }
         }
@@ -2214,11 +2244,11 @@ fn records_woff_faces_as_their_sfnt() {
     let faces = collection.faces();
     let at = faces
         .iter()
-        .position(|f| f.path.ends_with("a.woff"))
+        .position(|f| f.path().ends_with("a.woff"))
         .unwrap();
     let (woff, sfnt) = (&faces[at], &faces[1 - at]);
-    assert_eq!(woff.family.as_deref(), Some("Wrapped"));
-    assert_eq!(woff.coverage, sfnt.coverage);
+    assert_eq!(woff.family(), Some("Wrapped"));
+    assert_eq!(woff.coverage(), sfnt.coverage());
     assert_eq!(
         collection.face(FaceId(at as u32)).unwrap().glyph('c'),
         Some(3)
@@ -2272,14 +2302,11 @@ fn bounds_names_and_rejects_short_loca() {
         &[("many.ttf", font(&many)), ("long.ttf", font(&long))],
     );
     let faces = collection.faces();
-    let long = faces
-        .iter()
-        .find(|f| f.family.as_deref() == Some("Long"))
-        .unwrap();
-    assert_eq!(long.typographic_family, None);
-    assert_eq!(long.family_names, ["Long"]);
-    let many = faces.iter().find(|f| f.family_names.len() > 1).unwrap();
-    assert_eq!(many.family_names.len(), record::MAX_NAMES);
+    let long = faces.iter().find(|f| f.family() == Some("Long")).unwrap();
+    assert_eq!(long.typographic_family(), None);
+    assert!(long.family_names().eq(["Long"]));
+    let many = faces.iter().find(|f| f.family_names().len() > 1).unwrap();
+    assert_eq!(many.family_names().len(), record::MAX_NAMES);
     // A `glyf` face whose `loca` is shorter than its glyphs is not
     // recorded.
     let base = font(&spec("Loca", "ab"));
@@ -2300,7 +2327,10 @@ fn bounds_names_and_rejects_short_loca() {
     let data = sfnt(0x0001_0000, &tables);
     let mut builder = record::Builder::default();
     let path = root.write("loca.ttf", &data);
-    let read = record::read_file(&path, data.len() as u64, 0, &mut builder).unwrap();
+    let mut records = record::Records::default();
+    let path_at = records.push_bytes(path.as_os_str().as_encoded_bytes());
+    let size = data.len() as u64;
+    let read = record::read_file(&path, size, 0, &mut records, path_at, &mut builder).unwrap();
     assert_eq!((read.faces.len(), read.failed), (0, 1));
 }
 

@@ -1028,7 +1028,8 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
     let estedad = instance(&found, &[]);
     count += 1;
     let runs = layout.runs(&layout.lines()[0]);
-    let family = &collection.faces()[found.face.0 as usize].family_names[0];
+    let face = &collection.faces()[found.face.0 as usize];
+    let family = face.family_names().next().unwrap_or_default();
     if runs.iter().any(|run| run.face != estedad) || family != "Estedad" {
         failures.push(format!(
             "e with U+0301 in {runs:?}, not {family} {estedad:?}"
