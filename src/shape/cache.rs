@@ -234,6 +234,16 @@ impl ShapeCache {
         run: &Run,
         features: &[Feature],
     ) -> Arc<ShapedRun> {
+        // First, as a lookup that counts the context out does, so that a
+        // range off the text's characters panics whatever the cache holds.
+        let (context, full) = with_context(run);
+        let text = &run.text[context.clone()];
+        // A range that ends before it starts shapes to nothing, and is not
+        // kept. No key matches it: a key's window around it ([`Key::window`])
+        // falls short of the key's text by as much as the range runs back.
+        if run.range.start > run.range.end {
+            return Arc::new(shape(instance, run, features));
+        }
         let slots = &self.slots;
         let found = self.by_hash.find(hash, |&index| {
             let slot = slots[index].as_ref();
@@ -244,13 +254,12 @@ impl ShapeCache {
             return self.slots[index].as_ref().expect("a live slot").run.clone();
         }
         let shaped = Arc::new(shape(instance, run, features));
-        let (context, full) = with_context(run);
         let key = Key {
             instance: instance.clone(),
             fields,
             features: features.to_vec(),
             language: run.language.to_string(),
-            text: run.text[context.clone()].to_string(),
+            text: text.to_string(),
             before: run.range.start - context.start,
             after: context.end - run.range.end,
             full,
@@ -558,6 +567,21 @@ mod tests {
         // Text of another place in its context misses.
         let other_place = cache.shape(&one, &latin("To be", 0..2), &[]);
         assert!(!Arc::ptr_eq(&first, &other_place));
+        check(&cache);
+    }
+
+    /// A run whose range ends before it starts shapes to nothing and is
+    /// not kept, so it is never found.
+    #[test]
+    fn a_reversed_range_misses() {
+        let neue = FaceInstance::new(text::bundled()[2].clone(), &[]);
+        let mut cache = ShapeCache::new();
+        let reversed = || Range { start: 5, end: 3 };
+        let first = cache.shape(&neue, &latin("aaaaaaaa", reversed()), &[]);
+        assert!(first.glyphs.is_empty());
+        let again = cache.shape(&neue, &latin("aaaaaaaa", reversed()), &[]);
+        assert!(!Arc::ptr_eq(&first, &again));
+        assert_eq!(cache.bytes(), 0);
         check(&cache);
     }
 }
