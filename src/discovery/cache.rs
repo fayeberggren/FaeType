@@ -623,29 +623,21 @@ fn read_record(
     })
 }
 
-/// Whether any byte of `bytes` is zero, eight bytes a step. O(n) for n
-/// bytes.
+/// Whether any byte of `bytes` is zero: whether their least is, found by
+/// a fold without an early exit, which the compiler vectorises (with
+/// rustc 1.100, 32 bytes a loop step at x86-64-v2 and 128 at x86-64-v3).
+/// O(n) for n bytes.
 fn has_zero_byte(bytes: &[u8]) -> bool {
-    holds_either(bytes, [0, 0])
+    bytes.iter().fold(u8::MAX, |least, &byte| least.min(byte)) == 0
 }
 
-/// Whether any byte of `bytes` is one of `targets`, eight bytes a step.
-/// O(n) for n bytes.
+/// Whether any byte of `bytes` is one of `targets`: whether the least of
+/// the bytes xored with either target is zero, a fold vectorised as
+/// [`has_zero_byte`]'s is. O(n) for n bytes.
 fn holds_either(bytes: &[u8], targets: [u8; 2]) -> bool {
-    const LOW: u64 = 0x0101_0101_0101_0101;
-    let [a, b] = targets.map(|target| u64::from(target) * LOW);
-    let mut words = bytes.chunks_exact(8);
-    // A word's byte is zero where subtracting one borrows into its top bit
-    // and the byte's own top bit is clear; no other byte sets that bit
-    // unless a lower byte of the word is zero. A target's bytes are zero
-    // in the word xored with it.
-    let mut found = 0;
-    for word in &mut words {
-        let word = u64::from_le_bytes(word.try_into().expect("8 bytes"));
-        let (a, b) = (word ^ a, word ^ b);
-        found |= a.wrapping_sub(LOW) & !a | b.wrapping_sub(LOW) & !b;
-    }
-    found & LOW << 7 != 0 || words.remainder().iter().any(|byte| targets.contains(byte))
+    let [a, b] = targets;
+    let least = |least: u8, &byte: &u8| least.min(byte ^ a).min(byte ^ b);
+    bytes.iter().fold(u8::MAX, least) == 0
 }
 
 /// Whether `at` is a string of `records` of at most [`MAX_NAME_BYTES`],
@@ -766,5 +758,32 @@ impl<'a> Reader<'a> {
             return Err(Corrupt("path"));
         }
         Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both scans find a target at every place in every length to 300
+    /// bytes, through the vectorised loop and the steps after it.
+    #[test]
+    fn scans_find_a_target_anywhere() {
+        for length in 0..300 {
+            let mut bytes = vec![b'a'; length];
+            assert!(!has_zero_byte(&bytes) && !holds_either(&bytes, [b'/', 0]));
+            for at in 0..length {
+                for target in [0, b'/'] {
+                    bytes[at] = target;
+                    assert_eq!(has_zero_byte(&bytes), target == 0, "{length} {at}");
+                    assert!(holds_either(&bytes, [b'/', 0]), "{length} {at}");
+                    assert!(!holds_either(&bytes, *b"bc"), "{length} {at}");
+                }
+                bytes[at] = b'a';
+            }
+            // A byte above every target is none.
+            bytes.fill(0xff);
+            assert!(!has_zero_byte(&bytes) && !holds_either(&bytes, [b'/', 0]));
+        }
     }
 }

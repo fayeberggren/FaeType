@@ -1387,6 +1387,15 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
     assert!(rejected(&|i| entry(i, "zz/")));
     assert!(rejected(&|i| entry(i, "z/zzzzzzzzzzzzzzzz")));
     assert!(rejected(&|i| entry(i, "zzzzzzzzz\0zzzzzzzz")));
+    // A path holding a NUL byte, past the first 128 bytes of the paths.
+    let path = |i: &mut scan::Index, path: &str| {
+        let mut records = record::Records::default();
+        i.files[0].path_at = records.push_bytes(path.as_bytes());
+        i.files[0].records = Arc::new(records);
+    };
+    let long = "x".repeat(200);
+    assert!(!rejected(&|i| path(i, &format!("/{long}.ttf"))));
+    assert!(rejected(&|i| path(i, &format!("/{long}\0.ttf"))));
     // Intervals outside their values' ranges, a range without its axis, and
     // a face with neither an italic nor an oblique interval.
     let point = record::Interval::point;

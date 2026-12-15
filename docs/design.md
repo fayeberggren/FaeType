@@ -1149,7 +1149,7 @@ beyond their names:
 | `MATH` constant or kern lookup | 200 | — | within (0.9 ×) | within (0.97 ×) |
 | `stretch` to a 10-repetition assembly | 3,000 | — | within (0.4 ×) | within (0.5 ×) |
 | Cold discovery scan | 120,000 per face | — | within (0.9 ×) | within (0.9 ×) |
-| Warm start (index valid) | 2 × 10⁶ | — | within (0.9 ×) | within (0.99 ×) |
+| Warm start (index valid) | 2 × 10⁶ | — | within (0.9 ×) | within (0.97 ×) |
 
 ## Tests
 
