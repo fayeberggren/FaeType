@@ -720,10 +720,10 @@ impl FaceInstance {
 
     /// The horizontal advance of `glyph` in font units: `hmtx`'s, plus
     /// `HVAR`'s delta, or else the phantom points' at the instance,
-    /// rounded halves up as HarfBuzz rounds it and clamped to 0 to 16 em,
-    /// 0 where variations take it below, as in HarfBuzz; 0 for a glyph
-    /// past `maxp`'s count. O(1) at the default location,
-    /// else O(r) with `HVAR`, else the glyph's outline load.
+    /// rounded halves up and clamped to 0, as HarfBuzz rounds and clamps
+    /// it, and to 16 em; 0 for a glyph past `maxp`'s count. O(1) at the
+    /// default location, else O(r) with `HVAR`, else the glyph's outline
+    /// load.
     pub fn advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
         self.advances().get(glyph, scratch)
     }

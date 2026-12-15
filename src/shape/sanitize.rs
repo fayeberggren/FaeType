@@ -128,8 +128,9 @@ impl Checker<'_> {
         Some(())
     }
 
-    /// The place the 16-bit offset at `at` gives from `base`, `None`
-    /// within for a null offset. O(1).
+    /// The place the 16-bit offset at `at` gives from `base`:
+    /// `Some(None)` for a null offset, and `None` when it cannot be read.
+    /// O(1).
     fn offset16(&self, base: usize, at: usize) -> Option<Option<usize>> {
         match self.u16(at)? {
             0 => Some(None),
@@ -137,8 +138,9 @@ impl Checker<'_> {
         }
     }
 
-    /// The place the 32-bit offset at `at` gives from `base`, `None`
-    /// within for a null offset. O(1).
+    /// The place the 32-bit offset at `at` gives from `base`:
+    /// `Some(None)` for a null offset, and `None` when it cannot be read.
+    /// O(1).
     fn offset32(&self, base: usize, at: usize) -> Option<Option<usize>> {
         match self.u32(at)? {
             0 => Some(None),
