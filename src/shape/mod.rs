@@ -25,6 +25,7 @@ pub mod khmer;
 pub mod myanmar;
 pub mod normalize;
 pub mod plan;
+pub mod sanitize;
 pub mod syllable;
 pub mod tag;
 #[cfg(test)]

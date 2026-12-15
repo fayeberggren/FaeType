@@ -291,17 +291,33 @@ glyph where these span at most 8.192 glyph IDs in at most 8.192 ranges,
 within 64 KiB per table, and coverage digests (a 3 × 64-bit set of glyph-ID
 hash bits) for the lookup and each subtable, which skip lookups and
 subtables that cannot match a glyph in O(1). A face prepares `GSUB` and
-`GPOS` within the limits HarfBuzz's sanitizer checks a table by
-(`hb-sanitize.hh`), past which HarfBuzz rejects the table and FæType
-ignores it for the face: fewer than 16.384 subtables over all its lookups,
-a lookup listed twice counting twice, and fewer bytes read than 64 per
-byte of the table, at least 16.384 and at most 2³⁰ − 1, where HarfBuzz
-counts the bytes of every array it checks, each subtable's coverages among
-them, and FæType the bytes of the coverage arrays it reads. Preparing a
-table takes O(lookups + table bytes) time and holds at most 16.383
-subtables, 512 KiB. A face keeps what shaping finds in its tables between
-calls, in caches of one atomic word per entry that
-threads share without locks: each character's glyph (512 entries) and, in
+`GPOS` after the checks HarfBuzz's sanitizer makes of a table
+(`hb-sanitize.hh`), as HarfBuzz 15.2.0 makes them, run as a black box;
+where any fails, HarfBuzz rejects the table and FæType ignores it for the
+face:
+
+- Every structure the table reaches lies within it, for the lookup types
+  and formats OpenType 1.9 defines, but the anchors of cursive attachments
+  and anchor matrices and value records' device tables, which HarfBuzz
+  checks only as it reads them. Other types and formats apply nothing and
+  are read no further than their format, as HarfBuzz reads them, except
+  for those HarfBuzz reads beyond OpenType 1.9, such as the 24-bit ones of
+  ISO/IEC 14496-22, which FæType neither applies nor checks.
+- The minor version is at most 1; a context or chained context subtable of
+  format 3 has input; an extension names no extension and an extension
+  lookup's subtables share one type; `size` feature parameters hold a
+  design size, and either nothing else or a range that holds it and a name
+  ID from 256 to 32767; `FeatureVariations` and its substitutions are of
+  major version 1.
+- The checks stay within fewer than 16.384 subtables over all lookups, a
+  lookup listed twice counting twice, and fewer bytes than 64 per byte of
+  the table, at least 16.384 and at most 2³⁰ − 1, counted over every array
+  they check, as HarfBuzz counts them.
+
+Checking and preparing a table take O(lookups + table bytes) time and hold
+at most 16.383 subtables, 512 KiB. A face keeps what shaping finds in its
+tables between calls, in caches of one atomic word per entry that threads
+share without locks: each character's glyph (512 entries) and, in
 4.096 entries, each glyph's coverage index, class, and `GDEF` properties,
 and per pair of glyphs which subtable of a pair adjustment lookup applies,
 or the advance it adds when that is all it does. Untrusted fonts are bounded
@@ -954,7 +970,7 @@ change that regenerates the tables and runs every conformance file.
 | Failure | Behaviour |
 |---|---|
 | Malformed font or required table | Face rejected, logged once per file |
-| Malformed optional table (layout, colour, `MATH`), or a `GSUB` or `GPOS` past the limits [shaping](#shaping) prepares it within | That table ignored for the face; a layout lookup or subtable that reads past its data does not apply, as HarfBuzz's sanitizer neuters it |
+| Malformed optional table (layout, colour, `MATH`), or a `GSUB` or `GPOS` that fails the checks of [shaping](#shaping) | That table ignored for the face, a `GSUB` or `GPOS` whole, as HarfBuzz's sanitizer rejects it; a cursive or anchor-matrix anchor that reads past its data attaches nothing, and a value record's device table that does adds nothing, as HarfBuzz checks those only as it reads them |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or unfitted |
 | Shaping limit reached | Remaining glyphs keep their nominal mapping |
 | Glyph missing everywhere | `.notdef` of the primary face |

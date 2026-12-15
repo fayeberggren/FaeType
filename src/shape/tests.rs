@@ -151,13 +151,13 @@ pub(super) fn face(tables: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
 }
 
 /// A lookup: its type, flag, and subtables.
-struct Lookup {
+pub(super) struct Lookup {
     kind: u16,
-    flag: u16,
+    pub flag: u16,
     subtables: Vec<Vec<u8>>,
 }
 
-fn lookup(kind: u16, subtables: Vec<Vec<u8>>) -> Lookup {
+pub(super) fn lookup(kind: u16, subtables: Vec<Vec<u8>>) -> Lookup {
     Lookup {
         kind,
         flag: 0,
@@ -169,7 +169,7 @@ fn lookup(kind: u16, subtables: Vec<Vec<u8>>) -> Lookup {
 /// language system lists `features` and whose language systems
 /// `languages` list their own, each feature naming its lookups.
 /// O(table bytes).
-fn layout_table(
+pub(super) fn layout_table(
     features: &[(&[u8; 4], &[u16])],
     languages: &[(&[u8; 4], &[usize])],
     lookups: &[Lookup],
@@ -624,7 +624,7 @@ fn a_pair_lookup_applies_its_first_subtable_that_holds_the_pair() {
 }
 
 /// An anchor of format 1.
-fn anchor(x: i16, y: i16) -> Vec<u8> {
+pub(super) fn anchor(x: i16, y: i16) -> Vec<u8> {
     let mut out = Bytes::default();
     out.u16(1).i16(x).i16(y);
     out.0
