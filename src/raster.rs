@@ -127,8 +127,9 @@ pub fn resolve_work(width: u32, height: u32, supersample: bool) -> u64 {
 }
 
 /// How a winding number fills.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FillRule {
+    #[default]
     NonZero,
     EvenOdd,
 }
@@ -1233,6 +1234,48 @@ impl CpuRasterizer {
             accumulate(walk, cells_per_row, &mut self.cells);
         }
         crate::simd::Kernel::chosen().resolve(job, &self.cells, out, stride);
+    }
+
+    /// Fills `lines`, moved by −`origin` raster units, into a `width` ×
+    /// `height` image under `rule`, supersampled when `supersample`, its
+    /// rows' sums starting from `winding`, as a job of those
+    /// ([`RasterBatch::push`]) fills, without a batch or its scratch
+    /// limit; its rows lie `stride` bytes apart in `out`. O(l + c + p) for
+    /// l lines, c cells crossed, and p raster pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill(
+        &mut self,
+        width: u32,
+        height: u32,
+        rule: FillRule,
+        supersample: bool,
+        winding: i32,
+        lines: &[Line],
+        origin: [i32; 2],
+        out: &mut [u8],
+        stride: usize,
+    ) {
+        let job = Job {
+            width,
+            height,
+            rule,
+            supersample,
+            winding,
+            walks: 0..0,
+            cells: 0,
+            coverage: 0,
+            sequence: 0,
+        };
+        let cells_per_row = job.stride() as i32;
+        self.cells.clear();
+        self.cells
+            .resize(job.stride() as usize * job.rows() as usize, 0);
+        for line in lines {
+            if let Some(walk) = Walk::new(line, origin, job.rows(), 0) {
+                accumulate(&walk, cells_per_row, &mut self.cells);
+            }
+        }
+        crate::simd::Kernel::chosen().resolve(&job, &self.cells, out, stride);
     }
 }
 

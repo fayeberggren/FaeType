@@ -48,7 +48,7 @@ configuration.
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
 | Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, which match the CPU executor bit for bit on the test corpus on an AMD Radeon RX 9070 XT and have run on no other device, the overlap test | — |
-| Sparse strips | `strips` | Binning, strips, gap windings, spans | Drawing a path's strips and spans into a caller's buffer on the CPU |
+| Sparse strips | `strips` | Binning, strips, gap windings, spans, and drawing them into a caller's buffer on the CPU (`Tiling::draw`) | — |
 | SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; each runs the `tests/simd.rs` corpus byte for byte like the scalar reference, NEON on a Cortex-A76 (RK3588S) | — |
 | Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for foreground colour, stroke style, and SVG pictures by document, size, and scale |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction | — |
@@ -681,6 +681,7 @@ tests compare the GPU output with, bit for bit.
 | Spans | A gap between strips is touched by no segment, so no segment crosses it and its winding is the same in all of its pixel rows: the sum of the signed crossings of the segments to its left, which the CPU counts in one left-to-right pass per tile row. A filled gap (winding nonzero, or odd under even-odd) becomes one quad of full coverage, or one per tile under a transform that does more than translate. A quad is its box alone, with hard edges, so neighbouring tiles and spans, which share whole edges, split every pixel exactly; an empty pixel around the strips' raster, as an entry's gutter, carries the path's edge past them. O(crossings + spans) |
 | Overlap | An overlap-flagged path accumulates each edge tile as a 64 × 64 block and downsamples it 4 × 4, its strip's prefix sums seeded per subrow from the gap's winding |
 | Strip page | One 2048 × 2048 R8 page (`STRIP_PAGE`), 16,384 tiles (`PAGE_TILES`). When a frame needs more, the caller ends the draws that sample the page, refills it with the next tiles under the write-after-read dependency of the [atlas](#atlas), and continues, so strips never need a second page. A strip that touches no pixel of its pass takes no slots, and one whose job would pass the scratch draws nothing |
+| CPU drawing | `Tiling::draw` fills each strip as one job of the CPU executor from its gap's winding, without the GPU scratch's limit, clipped to the raster, and writes each span at full coverage, into a caller's R8 buffer at its row stride, so a caller without a GPU draws a large glyph or path. Where a strip or span lies, the buffer takes the coverage of filling the whole raster as one job, bit for bit; the pixels between them, which the path leaves uncovered, keep what the buffer held. O(cells crossed + pixels of tiles and spans) |
 
 ### Overlapping contours
 
@@ -930,7 +931,8 @@ change that regenerates the tables and runs every conformance file.
 | `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, each line's glyph runs (`runs(line)`), whose `glyphs()` places each glyph as it is read, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
 | `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
 | `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; the caller batches the misses it reports |
-| `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor |
+| `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor, by a batch's job (`job`) or straight from lines (`fill`) |
+| `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which assembles them into a caller's R8 buffer on the CPU |
 | `stroke(path, style, transform, tolerance) -> (Path, u64)` | [Stroker](#stroker) |
 | `raster::gpu::{Kernel, Push, plan, coverage}` | The GPU executor's SPIR-V modules, push constants, and each sequence's clear, dispatches, and copies |
 | `shared::SharedCache` | The shared cache: `open(dir)`, `begin_frame(now)`, `find(file, key)` and `insert` on atlas glyph keys, `publish`, `close` |
@@ -1102,7 +1104,11 @@ lowered. What the rows count beyond their names:
   clears rasterises within 1/255 per pixel of the reference, and every glyph
   whose reference winding leaves {0, s} is flagged.
 - **Sparse strips:** strips match the atlas path, bit for bit, on shapes with
-  filled interiors between edge tiles, such as a ring and a bowl.
+  filled interiors between edge tiles, such as a ring and a bowl; every
+  printable ASCII glyph of Comic Mono and Comic Neue, Regular and Bold, at
+  300 to 600 px per em, on and off the pixel grid, drawn by `Tiling::draw`,
+  equals its whole raster filled as one job by the scalar reference, bit for
+  bit.
 - **Stroker:** golden outlines for every join, cap, miter-limit cut, dash
   pattern, zero-length subpath, and cusp; a straight stroke's area equals
   length × width within 1/255 per pixel; a stroked circle under scale (8, 1),

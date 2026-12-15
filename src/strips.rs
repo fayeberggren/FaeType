@@ -15,12 +15,14 @@
 //!
 //! [`fill_work`] counts what filling a raster takes in whichever form the
 //! path renderer fills it, so its producers can bound it
-//! ([`crate::raster::max_work`]) before any job runs.
+//! ([`crate::raster::max_work`]) before any job runs. [`Tiling::draw`]
+//! assembles a tiling's strips and spans into a caller's R8 buffer on the
+//! CPU, for a caller without a GPU.
 
 use std::ops::Range;
 
 use super::atlas::MAX_ENTRY;
-use super::raster::{CROSSING, FillRule, Line, SUPERSAMPLE, UNIT, resolve_work};
+use super::raster::{CROSSING, CpuRasterizer, FillRule, Line, SUPERSAMPLE, UNIT, resolve_work};
 
 /// A tile's side in pixels.
 pub const TILE: u32 = 16;
@@ -75,6 +77,12 @@ pub struct Tiling {
     pub spans: Vec<Span>,
     /// Each strip's lines in turn.
     pub lines: Vec<Line>,
+    /// The raster it was built for: its sides in pixels, whether it
+    /// supersamples, and its fill rule.
+    width: u32,
+    height: u32,
+    supersample: bool,
+    rule: FillRule,
     hits: Vec<Hit>,
     sorted: Vec<Hit>,
 }
@@ -90,11 +98,13 @@ fn bits(max: u32) -> u32 {
 }
 
 impl Tiling {
-    /// Empties its strips, spans, and lines, keeping its allocations.
+    /// Empties its strips, spans, and lines, and forgets its raster,
+    /// keeping its allocations.
     pub fn clear(&mut self) {
         self.strips.clear();
         self.spans.clear();
         self.lines.clear();
+        (self.width, self.height) = (0, 0);
     }
 
     /// Tiles `lines`, in raster units relative to the corner of a `width`
@@ -109,10 +119,10 @@ impl Tiling {
         supersample: bool,
         rule: FillRule,
     ) {
-        self.strips.clear();
-        self.spans.clear();
-        self.lines.clear();
+        self.clear();
         self.hits.clear();
+        (self.width, self.height) = (width, height);
+        (self.supersample, self.rule) = (supersample, rule);
         let factor = if supersample { SUPERSAMPLE } else { 1 };
         // A tile's side in raster units, a power of two, so a floor
         // division by it is a shift.
@@ -223,6 +233,69 @@ impl Tiling {
             start = end;
         }
     }
+
+    /// Draws its strips and spans into `out`, the R8 coverage of the raster
+    /// it was built for, its rows `stride` bytes apart from the raster's
+    /// top-left pixel: each strip through `cpu` as one job from its gap's
+    /// winding, clipped to the raster, and each span at full coverage. Where
+    /// a strip or span lies, `out` takes the coverage of filling the whole
+    /// raster as one job, bit for bit; the pixels between them, which the
+    /// path leaves uncovered, are left as they were, so a zeroed `out`
+    /// holds the whole raster's coverage. O(c + p) for c cells its strips'
+    /// lines cross and p pixels of their tiles and its spans.
+    ///
+    /// # Panics
+    ///
+    /// When `stride` is less than the raster's width, or `out` holds fewer
+    /// rows than its height.
+    pub fn draw(&self, cpu: &mut CpuRasterizer, out: &mut [u8], stride: usize) {
+        let (width, height) = (self.width as usize, self.height as usize);
+        if width == 0 || height == 0 {
+            return;
+        }
+        assert!(
+            stride >= width && out.len() >= (height - 1) * stride + width,
+            "a {width} × {height} raster takes rows of at least its width"
+        );
+        let factor = if self.supersample {
+            SUPERSAMPLE as i32
+        } else {
+            1
+        };
+        let side = TILE as i32 * factor * UNIT;
+        let tile = TILE as usize;
+        let mut tiles = Vec::new();
+        for strip in &self.strips {
+            let lines = &self.lines[strip.lines.start as usize..strip.lines.end as usize];
+            let wide = (strip.tiles * TILE) as usize;
+            tiles.clear();
+            tiles.resize(wide * tile, 0);
+            cpu.fill(
+                strip.tiles * TILE,
+                TILE,
+                self.rule,
+                self.supersample,
+                strip.winding,
+                lines,
+                [strip.column as i32 * side, strip.row as i32 * side],
+                &mut tiles,
+                wide,
+            );
+            let (x, y) = (strip.column as usize * tile, strip.row as usize * tile);
+            let columns = wide.min(width - x);
+            for row in 0..tile.min(height - y) {
+                out[(y + row) * stride + x..][..columns]
+                    .copy_from_slice(&tiles[row * wide..][..columns]);
+            }
+        }
+        for span in &self.spans {
+            let (x, y) = (span.column as usize * tile, span.row as usize * tile);
+            let columns = (span.tiles as usize * tile).min(width - x);
+            for row in y..(y + tile).min(height) {
+                out[row * stride + x..][..columns].fill(255);
+            }
+        }
+    }
 }
 
 /// The work of filling `lines`, in raster units from the corner of a
@@ -306,13 +379,12 @@ fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>, bits: u32, last_row: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster::rasterize;
     use crate::raster::tests::{bowl, circle, polygon};
-    use crate::raster::{CpuRasterizer, RasterBatch, rasterize};
 
-    /// The coverage of `lines` drawn as strips and spans, assembled into a
-    /// `width` × `height` image: each strip as its own job from its gap's
-    /// winding, each span solid. O(c + p) for c cells crossed and p raster
-    /// pixels.
+    /// The coverage of `lines` drawn as strips and spans into a zeroed
+    /// `width` × `height` image ([`Tiling::draw`]). O(c + p) for c cells
+    /// crossed and p raster pixels.
     fn assembled(
         lines: &[Line],
         width: u32,
@@ -322,44 +394,8 @@ mod tests {
     ) -> Vec<u8> {
         let mut tiling = Tiling::default();
         tiling.build(lines, width, height, supersample, rule);
-        let factor = if supersample { SUPERSAMPLE as i32 } else { 1 };
-        let side = TILE as i32 * factor * UNIT;
         let mut image = vec![0u8; width as usize * height as usize];
-        let mut batch = RasterBatch::default();
-        let mut cpu = CpuRasterizer::default();
-        for strip in &tiling.strips {
-            batch.clear();
-            let lines = &tiling.lines[strip.lines.start as usize..strip.lines.end as usize];
-            let origin = [strip.column as i32 * side, strip.row as i32 * side];
-            let job = batch.push(
-                strip.tiles * TILE,
-                TILE,
-                rule,
-                supersample,
-                strip.winding,
-                lines,
-                origin,
-            );
-            let stride = (strip.tiles * TILE) as usize;
-            let mut out = vec![0u8; stride * TILE as usize];
-            cpu.job(&batch, job, &mut out, stride);
-            for y in 0..TILE {
-                for x in 0..strip.tiles * TILE {
-                    let (px, py) = (strip.column * TILE + x, strip.row * TILE + y);
-                    if px < width && py < height {
-                        image[(py * width + px) as usize] =
-                            out[(y * strip.tiles * TILE + x) as usize];
-                    }
-                }
-            }
-        }
-        for span in &tiling.spans {
-            for y in span.row * TILE..((span.row + 1) * TILE).min(height) {
-                for x in span.column * TILE..(span.column + span.tiles) * TILE {
-                    image[(y * width + x) as usize] = 255;
-                }
-            }
-        }
+        tiling.draw(&mut CpuRasterizer::default(), &mut image, width as usize);
         image
     }
 
@@ -414,6 +450,85 @@ mod tests {
                 rasterize(380, 300, rule, true, &pair)
             );
         }
+    }
+
+    /// Every printable ASCII glyph of the bundled faces at 300 to 600 px
+    /// per em, its pen on and off the grid, drawn as strips and spans into
+    /// rows wider than its raster equals its whole raster filled as one
+    /// job by the scalar reference, bit for bit, single-sampled and
+    /// supersampled, and leaves the rows' padding as it was.
+    #[test]
+    fn draws_real_glyphs_as_their_whole_raster_fills() {
+        use crate::face::{FaceInstance, Scratch};
+        use crate::fit::Mode;
+        use crate::raster::{Job, Walk, accumulate, resolve};
+        const PAD: usize = 7;
+        let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
+        let (mut cpu, mut tiling, mut cells) =
+            (CpuRasterizer::default(), Tiling::default(), Vec::new());
+        let mut drawn = [0; 2];
+        for face in crate::test_fonts::bundled() {
+            let instance = FaceInstance::new(face, &[]);
+            for glyph in ('!'..='~').filter_map(|c| instance.glyph(c)) {
+                for (size, phase) in [
+                    (300.0, [0.0, 0.0]),
+                    (451.5, [0.25, 0.5]),
+                    (600.0, [0.75, 0.0]),
+                ] {
+                    lines.clear();
+                    let Some(raster) =
+                        instance.raster(glyph, size, phase, Mode::None, &mut scratch, &mut lines)
+                    else {
+                        continue;
+                    };
+                    let (width, height) = (raster.raster.width, raster.raster.height);
+                    let supersample = raster.overlap;
+                    let job = Job {
+                        width,
+                        height,
+                        rule: FillRule::NonZero,
+                        supersample,
+                        winding: 0,
+                        walks: 0..0,
+                        cells: 0,
+                        coverage: 0,
+                        sequence: 0,
+                    };
+                    cells.clear();
+                    cells.resize(job.stride() as usize * job.rows() as usize, 0);
+                    for line in &lines {
+                        if let Some(walk) = Walk::new(line, [0, 0], job.rows(), 0) {
+                            accumulate(&walk, job.stride() as i32, &mut cells);
+                        }
+                    }
+                    let (width, height) = (width as usize, height as usize);
+                    let mut whole = vec![0u8; width * height];
+                    resolve(&job, &cells, &mut whole, width);
+                    tiling.build(
+                        &lines,
+                        job.width,
+                        job.height,
+                        supersample,
+                        FillRule::NonZero,
+                    );
+                    let stride = width + PAD;
+                    let mut strips = vec![0x5a; stride * height];
+                    for row in strips.chunks_mut(stride) {
+                        row[..width].fill(0);
+                    }
+                    tiling.draw(&mut cpu, &mut strips, stride);
+                    for (y, row) in strips.chunks(stride).enumerate() {
+                        assert!(
+                            row[..width] == whole[y * width..][..width],
+                            "glyph {glyph} at {size} px, row {y}"
+                        );
+                        assert!(row[width..].iter().all(|&v| v == 0x5a));
+                    }
+                    drawn[usize::from(supersample)] += 1;
+                }
+            }
+        }
+        assert!(drawn[0] > 0 && drawn[1] > 0, "{drawn:?}");
     }
 
     #[test]
