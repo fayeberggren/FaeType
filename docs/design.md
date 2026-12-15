@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 14 take 1.6 to 9.0 times their ceilings at `x86-64-v3` and 14 take 1.4 to 9.2 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 14 take 1.5 to 9.0 times their ceilings at `x86-64-v3` and 14 take 1.3 to 9.2 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -988,7 +988,7 @@ lowered. What the rows count beyond their names:
 | CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 2.9 × over | 2.3 × over |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | within (0.7 ×) | within (0.5 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 6.5 × over | 5.4 × over |
-| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 1.6 × over | 1.4 × over |
+| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 1.5 × over | 1.3 × over |
 | Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 2.0 × over | 1.5 × over |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 2.8 × over | 3.0 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |

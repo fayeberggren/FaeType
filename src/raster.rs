@@ -181,8 +181,18 @@ impl Path {
     /// The polygons `contours`, each closed from its last point back to its
     /// first; `overlap` sets the overlap flag. O(p) for p points.
     pub fn new(contours: &[Vec<[f32; 2]>], overlap: bool) -> Path {
-        let mut points = Vec::new();
-        let mut ends = Vec::new();
+        let mut points = Vec::with_capacity(contours.iter().map(Vec::len).sum());
+        let mut ends = Vec::with_capacity(contours.len());
+        for contour in contours {
+            points.extend_from_slice(contour);
+            ends.push(points.len());
+        }
+        Path::from_contours(points, ends, overlap)
+    }
+
+    /// [`Path::new`] of the contours of `points` ending at each of `ends`
+    /// in turn. O(p) for p points.
+    pub(crate) fn from_contours(points: Vec<[f32; 2]>, ends: Vec<usize>, overlap: bool) -> Path {
         let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         // FNV-1a over the points' bits, the contour ends, and the flag.
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -191,8 +201,9 @@ impl Path {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
             }
         };
-        for contour in contours {
-            for &[x, y] in contour {
+        let mut start = 0;
+        for &end in &ends {
+            for &[x, y] in &points[start..end] {
                 bounds = [
                     bounds[0].min(x),
                     bounds[1].min(y),
@@ -200,10 +211,9 @@ impl Path {
                     bounds[3].max(y),
                 ];
                 mix(u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32);
-                points.push([x, y]);
             }
-            ends.push(points.len());
-            mix(points.len() as u64);
+            mix(end as u64);
+            start = end;
         }
         mix(u64::from(overlap));
         Path(Arc::new(PathData {

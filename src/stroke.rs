@@ -168,8 +168,9 @@ pub fn stroke(
     tolerance: f64,
 ) -> (Path, u64) {
     let mut work = (path.len() + style.dashes.len()) as u64;
-    let contours = counted_outline(path, style, transform, tolerance, &mut work);
-    (Path::new(&contours.unwrap_or_default(), true), work)
+    let (points, ends) =
+        counted_outline(path, style, transform, tolerance, &mut work).unwrap_or_default();
+    (Path::from_contours(points, ends, true), work)
 }
 
 /// The contours of the outline [`stroke`] makes, `None` where it is
@@ -181,19 +182,26 @@ fn outline(
     transform: &Transform,
     tolerance: f64,
 ) -> Option<Vec<Vec<[f32; 2]>>> {
-    counted_outline(path, style, transform, tolerance, &mut 0)
+    let (points, ends) = counted_outline(path, style, transform, tolerance, &mut 0)?;
+    let mut start = 0;
+    let contours = ends.iter().map(|&end| {
+        let contour = points[start..end].to_vec();
+        start = end;
+        contour
+    });
+    Some(contours.collect())
 }
 
-/// The contours of the outline [`stroke`] makes, `None` where it is
-/// empty, its work but the commands' and the dash lengths' added to
-/// `work`. O(c + s + d + j).
+/// The points of the outline [`stroke`] makes and the end of each of its
+/// contours in them, `None` where it is empty, its work but the commands'
+/// and the dash lengths' added to `work`. O(c + s + d + j).
 fn counted_outline(
     path: &[Command],
     style: &StrokeStyle,
     transform: &Transform,
     tolerance: f64,
     work: &mut u64,
-) -> Option<Vec<Vec<[f32; 2]>>> {
+) -> Option<(Vec<[f32; 2]>, Vec<usize>)> {
     let width = f64::from(style.width);
     if !(width > 0.0 && width.is_finite() && tolerance > 0.0 && tolerance.is_finite()) {
         return None;
@@ -218,10 +226,9 @@ fn counted_outline(
         *work += MAX_VERTICES as u64;
         return None;
     };
-    *work += subpaths
-        .iter()
-        .map(|s| s.vertices.len() as u64)
-        .sum::<u64>();
+    let vertices: usize = subpaths.iter().map(|s| s.vertices.len()).sum();
+    let longest = subpaths.iter().map(|s| s.vertices.len()).max().unwrap_or(0);
+    *work += vertices as u64;
     let pattern = pattern(style);
     if let Some(pattern) = &pattern {
         // NaN, from a length that is not finite, fails it too.
@@ -245,8 +252,11 @@ fn counted_outline(
         round,
         smooth,
         cap_arc: round.turn(-PI),
-        contours: Vec::new(),
-        points: 0,
+        // Room for a few points a vertex, which most strokes take.
+        points: Vec::with_capacity(4 * vertices),
+        ends: Vec::new(),
+        left: Vec::with_capacity(2 * longest + 8),
+        right: Vec::with_capacity(2 * longest + 8),
         step,
         overflow: false,
     };
@@ -263,8 +273,8 @@ fn counted_outline(
         *work += MAX_POINTS as u64;
         return None;
     }
-    *work += outliner.points as u64;
-    finish(&outliner.contours, &after)
+    *work += outliner.points.len() as u64;
+    finish(&outliner.points, &outliner.ends, &after)
 }
 
 /// The transform's largest singular value: how far it stretches a unit
@@ -330,6 +340,19 @@ struct Subpath {
     drawn: bool,
 }
 
+impl Subpath {
+    /// An open subpath of its first point `p`, with room for the few
+    /// vertices most take. O(1).
+    fn starting(p: V) -> Subpath {
+        let mut vertices = Vec::with_capacity(16);
+        vertices.push(Vertex { p, tangents: None });
+        Subpath {
+            vertices,
+            ..Subpath::default()
+        }
+    }
+}
+
 /// The subpaths of `path`, its points under `t`, curves flattened within
 /// `tolerance`, and zero-length segments dropped; `None` once it would
 /// pass [`MAX_VERTICES`], each checked before it is added. O(c + s)
@@ -360,13 +383,7 @@ fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpat
                 subpaths.extend(current.take().filter(|s| s.drawn));
                 start = map(t, p);
                 last = start;
-                current = Some(Subpath {
-                    vertices: vec![Vertex {
-                        p: start,
-                        tangents: None,
-                    }],
-                    ..Subpath::default()
-                });
+                current = Some(Subpath::starting(start));
                 continue;
             }
             Command::Close => {
@@ -383,13 +400,7 @@ fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpat
         };
         // A drawing command outside a subpath opens one at the current
         // point, the start of the last one after a close.
-        let subpath = current.get_or_insert_with(|| Subpath {
-            vertices: vec![Vertex {
-                p: last,
-                tangents: None,
-            }],
-            ..Subpath::default()
-        });
+        let subpath = current.get_or_insert_with(|| Subpath::starting(last));
         subpath.drawn = true;
         let p0 = last;
         last = end;
@@ -837,9 +848,12 @@ struct Outliner {
     smooth: Round,
     /// A round cap's half turn.
     cap_arc: Turn,
-    contours: Vec<Vec<V>>,
-    /// The points in the contours.
-    points: usize,
+    /// The contours' points, and the end of each contour in them.
+    points: Vec<V>,
+    ends: Vec<usize>,
+    /// The sides of the contour being built, kept for the next.
+    left: Vec<V>,
+    right: Vec<V>,
     /// The most points one vertex adds to both sides: its two segment
     /// ends and three turns. A start or an end with its turn and caps, or
     /// a dot, adds no more.
@@ -880,22 +894,23 @@ impl Outliner {
 
     /// Adds `contour`, built within the room [`Outliner::room`] found,
     /// unless it encloses nothing. O(n) for its n points.
-    fn emit(&mut self, mut contour: Vec<V>) {
-        if contour.len() > 1 && contour.first() == contour.last() {
-            contour.pop();
-        }
+    fn emit(&mut self, contour: &[V]) {
+        let contour = match contour {
+            [first, rest @ .., last] if first == last => &contour[..rest.len() + 1],
+            _ => contour,
+        };
         if contour.len() < 3 {
             return;
         }
-        self.points += contour.len();
-        self.contours.push(contour);
+        self.points.extend_from_slice(contour);
+        self.ends.push(self.points.len());
     }
 
     /// Whether the outline has room for one more step after the `pending`
     /// points of the contour being built, noting an overflow when not.
     /// O(1).
     fn room(&mut self, pending: usize) -> bool {
-        self.overflow |= self.points + pending + self.step > MAX_POINTS;
+        self.overflow |= self.points.len() + pending + self.step > MAX_POINTS;
         !self.overflow
     }
 
@@ -1032,10 +1047,10 @@ impl Outliner {
             let d = sub(vertices[i + 1].p, vertices[i].p);
             d[0].hypot(d[1])
         };
-        let (mut left, mut right) = (Vec::new(), Vec::new());
         if !self.room(0) {
             return;
         }
+        let (mut left, mut right) = self.sides();
         let (first, last) = (vertices[0], vertices[n - 1]);
         let start = first.tangents.map_or(chord(0), |t| t.1);
         push(&mut left, add(first.p, scale(normal(start), h)));
@@ -1066,12 +1081,12 @@ impl Outliner {
         push(&mut left, add(last.p, scale(normal(end), h)));
         push(&mut right, sub(last.p, scale(normal(end), h)));
         self.cap(last.p, end, true, &mut left);
-        right.reverse();
-        for p in right {
+        for &p in right.iter().rev() {
             push(&mut left, p);
         }
         self.cap(first.p, start, false, &mut left);
-        self.emit(left);
+        self.emit(&left);
+        (self.left, self.right) = (left, right);
     }
 
     /// Strokes a closed polyline of distinct consecutive points, at least
@@ -1082,7 +1097,7 @@ impl Outliner {
         let h = self.half;
         let n = vertices.len();
         let chord = |i: usize| unit(sub(vertices[(i + 1) % n].p, vertices[i].p));
-        let (mut left, mut right) = (Vec::new(), Vec::new());
+        let (mut left, mut right) = self.sides();
         for (i, vertex) in vertices.iter().enumerate() {
             if !self.room(left.len() + right.len()) {
                 return;
@@ -1093,8 +1108,21 @@ impl Outliner {
             self.vertex(vertex, before, chord(i), &mut left, &mut right);
         }
         right.reverse();
-        self.emit(left);
-        self.emit(right);
+        self.emit(&left);
+        self.emit(&right);
+        (self.left, self.right) = (left, right);
+    }
+
+    /// The emptied side buffers, taken from it until the contour they
+    /// build is emitted. O(1).
+    fn sides(&mut self) -> (Vec<V>, Vec<V>) {
+        let (mut left, mut right) = (
+            std::mem::take(&mut self.left),
+            std::mem::take(&mut self.right),
+        );
+        left.clear();
+        right.clear();
+        (left, right)
     }
 
     /// Strokes a zero-length subpath or dash at `p`: the start and the end
@@ -1106,42 +1134,50 @@ impl Outliner {
             return;
         }
         let side = scale(normal(direction), self.half);
-        let mut start = vec![sub(p, side)];
+        let (mut start, mut end) = self.sides();
+        start.push(sub(p, side));
         self.cap(p, direction, false, &mut start);
         push(&mut start, add(p, side));
-        self.emit(start);
-        let mut end = vec![add(p, side)];
+        self.emit(&start);
+        end.push(add(p, side));
         self.cap(p, direction, true, &mut end);
         push(&mut end, sub(p, side));
-        self.emit(end);
+        self.emit(&end);
+        (self.left, self.right) = (start, end);
     }
 }
 
-/// `contours` under `t` as f32 points, consecutive repeats dropped, and
-/// contours that enclose nothing dropped; `None` when a point is not
+/// The contours of `points` ending at `ends` under `t` as f32 points,
+/// consecutive repeats dropped, and contours that enclose nothing
+/// dropped, with the end of each contour kept; `None` when a point is not
 /// finite. O(p) for p points.
-fn finish(contours: &[Vec<V>], t: &Transform) -> Option<Vec<Vec<[f32; 2]>>> {
+fn finish(points: &[V], ends: &[usize], t: &Transform) -> Option<(Vec<[f32; 2]>, Vec<usize>)> {
     let [a, b, c, d, e, f] = t.map(f64::from);
-    let mut out = Vec::with_capacity(contours.len());
-    for contour in contours {
-        let mut points: Vec<[f32; 2]> = Vec::with_capacity(contour.len());
-        for &[x, y] in contour {
+    let mut out: Vec<[f32; 2]> = Vec::with_capacity(points.len());
+    let mut kept = Vec::with_capacity(ends.len());
+    let mut from = 0;
+    for &end in ends {
+        let first = out.len();
+        for &[x, y] in &points[from..end] {
             let p = [(a * x + c * y + e) as f32, (b * x + d * y + f) as f32];
             if !(p[0].is_finite() && p[1].is_finite()) {
                 return None;
             }
-            if points.last() != Some(&p) {
-                points.push(p);
+            if out.len() == first || out.last() != Some(&p) {
+                out.push(p);
             }
         }
-        if points.len() > 1 && points.first() == points.last() {
-            points.pop();
+        from = end;
+        if out.len() > first + 1 && out[first] == out[out.len() - 1] {
+            out.pop();
         }
-        if points.len() >= 3 {
-            out.push(points);
+        if out.len() >= first + 3 {
+            kept.push(out.len());
+        } else {
+            out.truncate(first);
         }
     }
-    Some(out)
+    Some((out, kept))
 }
 
 #[cfg(test)]
