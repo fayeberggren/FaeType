@@ -199,10 +199,11 @@ if [ ! -f "$data/djpeg/.done" ] && [ -d "$data/libjpeg-turbo" ] && [ -d "$data/j
 fi
 
 # The SHA-256 of the names and contents of the files directly in
-# directory $1. O(n log n + b) for n files of b bytes.
+# directory $1, dotfiles included, as the outline tool lists them. O(n log
+# n + b) for n files of b bytes.
 directory_sha256() {
-    for file in "$1"/*; do
-        if [ -f "$file" ]; then echo "$(sha256 "$file") ${file##*/}"; fi
+    ls -A "$1" | while IFS= read -r name; do
+        if [ -f "$1/$name" ]; then printf '%s %s\n' "$(sha256 "$1/$name")" "$name"; fi
     done | LC_ALL=C sort | sha256 -
 }
 
