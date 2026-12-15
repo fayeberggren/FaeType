@@ -18,6 +18,14 @@
 //! previous index stores for it, as after the clock was set back, and is
 //! stored with the time [`UNVERIFIED`], which no later time equals, so that
 //! the next walk lists or reads it again.
+//!
+//! A file whose stat succeeds but whose read is refused for want of
+//! permission is indexed as unreadable, with no faces, by its size and
+//! status-change time, which a change of its permissions or owner moves as
+//! well as a change of its contents; a walk reads it again only once either
+//! changes, as it does any other file. One whose read fails otherwise,
+//! through an I/O error or the process's limits, such as on open files, is
+//! left out of the index, so the next walk reads it again.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -126,21 +134,42 @@ pub(crate) struct Directory {
 }
 
 /// A walked file, a font or not: its path in `records`, which its faces'
-/// records share, its size and time, and where its faces start in its
-/// index's faces and how many it has.
+/// records share, its size and time, where its faces start in its index's
+/// faces and how many it has, and whether its read was refused, which
+/// leaves it no faces.
 #[derive(Clone, Debug)]
 pub(crate) struct FileEntry {
     pub records: Arc<Records>,
     pub path_at: Span,
     pub size: u64,
+    /// Its modification time, or for an unreadable file its status-change
+    /// time ([`FileEntry::time`]).
     pub mtime: i64,
     pub first_face: u32,
     pub faces: u32,
+    pub unreadable: bool,
 }
 
 impl FileEntry {
     pub fn path(&self) -> &Path {
         Path::new(OsStr::from_bytes(self.records.bytes(self.path_at)))
+    }
+
+    /// The time of `meta` it is indexed by: the modification time, or for
+    /// an unreadable file the status-change time, which a change of its
+    /// permissions or owner moves too. O(1).
+    pub fn time(&self, meta: &fs::Metadata) -> i64 {
+        if self.unreadable {
+            ctime(meta)
+        } else {
+            mtime(meta)
+        }
+    }
+
+    /// Whether `meta`, of its path, is of the file it indexes: a file of
+    /// its size and time. O(1).
+    pub fn matches(&self, meta: &fs::Metadata) -> bool {
+        meta.is_file() && meta.len() == self.size && self.time(meta) == self.mtime
     }
 
     /// Where its faces lie in its index's faces.
@@ -149,14 +178,15 @@ impl FileEntry {
     }
 }
 
-/// Files are equal by their paths, sizes, times, and faces' places. O(l)
-/// for paths of l bytes.
+/// Files are equal by their paths, sizes, times, faces' places, and
+/// whether they could be read. O(l) for paths of l bytes.
 impl PartialEq for FileEntry {
     fn eq(&self, other: &FileEntry) -> bool {
         self.path() == other.path()
             && self.size == other.size
             && self.mtime == other.mtime
             && self.face_range() == other.face_range()
+            && self.unreadable == other.unreadable
     }
 }
 
@@ -187,7 +217,9 @@ pub struct WalkStats {
     /// Faces of font files that could not be recorded, past a file's
     /// limits, or past [`MAX_INDEX_FACES`] or [`MAX_INDEX_PAGES`].
     pub failed_faces: usize,
-    /// Files or directories that could not be read; tried again next walk.
+    /// Files or directories that could not be read: a file whose read was
+    /// refused is tried again once its size or status-change time changes,
+    /// any other by the next walk.
     pub unreadable: usize,
     /// Files and directories a `<selectfont>` glob rejects.
     pub rejected: usize,
@@ -204,7 +236,17 @@ pub(crate) const UNVERIFIED: i64 = i64::MIN;
 /// `meta`'s modification time in nanoseconds since the Unix epoch,
 /// saturating.
 pub(crate) fn mtime(meta: &fs::Metadata) -> i64 {
-    let (seconds, nanos) = (meta.mtime(), meta.mtime_nsec());
+    nanoseconds(meta.mtime(), meta.mtime_nsec())
+}
+
+/// `meta`'s status-change time in nanoseconds since the Unix epoch,
+/// saturating.
+pub(crate) fn ctime(meta: &fs::Metadata) -> i64 {
+    nanoseconds(meta.ctime(), meta.ctime_nsec())
+}
+
+/// `seconds` and `nanos` since the Unix epoch in nanoseconds, saturating.
+fn nanoseconds(seconds: i64, nanos: i64) -> i64 {
     // In 64 bits while the sum fits, as for any time of this era.
     let sum = seconds.checked_mul(1_000_000_000);
     if let Some(sum) = sum.and_then(|sum| sum.checked_add(nanos)) {
@@ -578,14 +620,12 @@ fn split(
 /// Whether `file`, the previous index's next file, is the unchanged file
 /// of entry `name` of `dir`, which `accept` keeps: its path's bytes are
 /// what the walk makes of the entry, and it is a file of the same size
-/// and modification time. O(path length) and a stat.
+/// and time ([`FileEntry::matches`]). O(path length) and a stat.
 fn unchanged(file: &FileEntry, dir: &Path, name: &OsStr, accept: impl Fn(&Path) -> bool) -> bool {
     let path = file.path();
     is_child(path, dir, name)
         && accept(path)
-        && fs::metadata(path).is_ok_and(|meta| {
-            meta.is_file() && meta.len() == file.size && mtime(&meta) == file.mtime
-        })
+        && fs::metadata(path).is_ok_and(|meta| file.matches(&meta))
 }
 
 /// Whether a walk leaves out the file at `path`: `accept` rejects it or
@@ -607,10 +647,12 @@ fn left_out(path: &Path, accept: impl Fn(&Path) -> bool, stats: &mut WalkStats) 
 }
 
 /// The entry of the file `visit` names, with its faces when read: its
-/// previous entry, moved, without, when its size and modification time
-/// are unchanged and the time is one `settled` keeps, so that its faces
-/// are the previous index's; else its faces read anew. `None` when it
-/// cannot be read. O(as for [`record::read_file`]) when read.
+/// previous entry, moved, without, when its size and time are unchanged
+/// ([`FileEntry::matches`]) and the time is one `settled` keeps, so that
+/// its faces are the previous index's; else its faces read anew, none when
+/// its read is refused, which marks it unreadable. `None` when its stat
+/// fails, it is no file, or its read fails otherwise. O(as for
+/// [`record::read_file`]) when read.
 fn visit_file(
     visit: Visit,
     settled: &dyn Fn(i64) -> i64,
@@ -628,7 +670,7 @@ fn visit_file(
     let (size, mtime) = (meta.len(), mtime(&meta));
     if visit
         .old()
-        .is_some_and(|file| file.size == size && file.mtime == mtime && settled(mtime) == mtime)
+        .is_some_and(|file| file.matches(&meta) && settled(file.mtime) == file.mtime)
     {
         stats.reused += 1;
         let old = match visit {
@@ -646,14 +688,18 @@ fn visit_file(
     let path_at = records.push_bytes(path.as_os_str().as_bytes());
     let read = record::read_file(path, size, mtime, &mut records, path_at, builder);
     let records = Arc::new(records);
-    let faces = match read {
+    let (faces, unreadable) = match read {
         Ok(read) => {
             stats.failed_faces += read.failed;
-            read.share(Arc::clone(&records)).faces
+            (read.share(Arc::clone(&records)).faces, false)
         }
         Err(FileError::NotFont | FileError::TooLarge) => {
             stats.not_fonts += 1;
-            Vec::new()
+            (Vec::new(), false)
+        }
+        Err(FileError::Denied) => {
+            stats.unreadable += 1;
+            (Vec::new(), true)
         }
         Err(FileError::Io) => {
             stats.unreadable += 1;
@@ -664,9 +710,10 @@ fn visit_file(
         records,
         path_at,
         size,
-        mtime,
+        mtime: if unreadable { ctime(&meta) } else { mtime },
         first_face: 0,
         faces: 0,
+        unreadable,
     };
     Some((file, Some(faces)))
 }

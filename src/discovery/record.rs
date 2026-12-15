@@ -690,6 +690,11 @@ impl Builder {
 /// Why a file yields no records.
 #[derive(Debug)]
 pub enum FileError {
+    /// Opening or reading it was refused for want of permission, which
+    /// lasts until its permissions, owner, or contents change.
+    Denied,
+    /// Opening or reading it failed otherwise: an I/O error, or the
+    /// process's or the system's limits, which a later walk may not meet.
     Io,
     /// Not a font file by its first bytes.
     NotFont,
@@ -698,8 +703,11 @@ pub enum FileError {
 }
 
 impl From<io::Error> for FileError {
-    fn from(_: io::Error) -> FileError {
-        FileError::Io
+    fn from(error: io::Error) -> FileError {
+        match error.kind() {
+            io::ErrorKind::PermissionDenied => FileError::Denied,
+            _ => FileError::Io,
+        }
     }
 }
 

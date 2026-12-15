@@ -841,12 +841,14 @@ fn walks_against_a_previous_index_as_from_nothing() {
     assert_eq!(file.mtime, scan::UNVERIFIED);
 }
 
-/// Entries a walk leaves out of its index, a rejected file, a link whose
-/// target went, and a file or directory it cannot read, leave a walk
-/// against that index giving it again, and the files and faces a walk from
+/// Entries a walk leaves out of its index (a rejected file, a link whose
+/// target went, and a directory it cannot read) and a file it may not read,
+/// which it indexes as unreadable, leave a walk against that index giving
+/// it again, without reading the file, and the files and faces a walk from
 /// nothing gives, while they stay so; the link's file is read once its
-/// target is back. The unreadable directory comes while the walk still
-/// meets the index in order, the unreadable file after it.
+/// target is back, and the directory's file and the file once they can be
+/// read. The unreadable directory comes while the walk still meets the
+/// index in order, the unreadable file after it.
 #[test]
 fn walks_past_entries_it_could_not_index() {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -869,6 +871,9 @@ fn walks_past_entries_it_could_not_index() {
     fs::set_permissions(&dir, mode(0)).unwrap();
     // Root reads them all the same.
     let locked = fs::File::open(&file).is_err() && fs::read_dir(&dir).is_err();
+    // Past the racy window of the file's status-change time, which no call
+    // sets back, so that a walk trusts it.
+    std::thread::sleep(Duration::from_nanos(scan::RACY as u64 + 100_000_000));
     let (index, _) = walk(scan::Index::default());
     fs::remove_file(&target).unwrap();
     let (index, _) = walk(index);
@@ -879,16 +884,18 @@ fn walks_past_entries_it_could_not_index() {
     let (back, back_stats) = walk(index.clone());
     fs::set_permissions(&file, mode(0o644)).unwrap();
     fs::set_permissions(&dir, mode(0o755)).unwrap();
+    let (opened, opened_stats) = walk(back.clone());
+    let (fresh_opened, _) = walk(scan::Index::default());
     for (again, stats) in &walks {
         assert_eq!(*again, index);
         assert_eq!(
             (again.files.clone(), again.faces.clone()),
             (fresh.files.clone(), fresh.faces.clone())
         );
-        // a, d, and g, then e and f's file when they can be read; c's
-        // target is gone, and e, read again, and f fail when they cannot.
+        // a, d, g, and e, then f's file when it can be read; c's target is
+        // gone, and f fails when it cannot.
         let expected = match locked {
-            true => (3, 1, 0, 1, 3),
+            true => (4, 0, 0, 1, 2),
             false => (5, 0, 0, 1, 1),
         };
         let counts = (
@@ -901,7 +908,17 @@ fn walks_past_entries_it_could_not_index() {
         assert_eq!(counts, expected);
     }
     assert_eq!(back.files.len(), index.files.len() + 1);
-    assert_eq!(back_stats.read, 1 + usize::from(locked));
+    assert_eq!(back_stats.read, 1);
+    // Readable again, e and f's file are read, and give their faces.
+    assert_eq!(opened, fresh_opened);
+    assert_eq!(opened_stats.read, 2 * usize::from(locked));
+    assert!(opened.files.iter().all(|file| !file.unreadable));
+    let families: Vec<_> = opened
+        .faces
+        .iter()
+        .filter_map(|face| face.family())
+        .collect();
+    assert_eq!(families, ["A", "C", "D", "G", "F", "E"]);
 }
 
 /// Roots walked in another order find each directory's stored entries by
@@ -942,6 +959,61 @@ fn reads_again_from_the_cache_what_the_clock_has_not_passed() {
     assert!(warm.report().cache_written);
     let stored = cache::decode(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(stored.files[0].mtime, scan::UNVERIFIED);
+}
+
+/// A font file whose stat succeeds but whose read fails is kept in the
+/// cache as unreadable: a warm start passes over it without reading it or
+/// writing the cache, until a change of its permissions lets a start read
+/// it and record its face.
+#[test]
+fn passes_over_an_unreadable_file_until_it_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new("locked");
+    root.write("fonts/a.ttf", font(&spec("Alpha", "a")));
+    let file = root.write("fonts/b.ttf", font(&spec("Beta", "b")));
+    let dir = root.path().join("fonts");
+    root.write(
+        "etc/fonts.conf",
+        conf(&format!("<dir>{}</dir>", dir.display())),
+    );
+    age(&dir);
+    let mode = |mode| fs::Permissions::from_mode(mode);
+    fs::set_permissions(&file, mode(0)).unwrap();
+    if fs::File::open(&file).is_ok() {
+        // Root reads it all the same.
+        return;
+    }
+    // Within the racy window of its status-change time, it is stored as
+    // unverified, for the next walk to read again.
+    let (racy, _) = scan::walk(std::slice::from_ref(&dir), scan::Index::default(), None);
+    let locked = racy.files.iter().find(|entry| entry.path() == file);
+    assert!(locked.is_some_and(|entry| entry.unreadable && entry.mtime == scan::UNVERIFIED));
+    // Past the window, which no call sets back, a walk trusts the time.
+    std::thread::sleep(Duration::from_nanos(scan::RACY as u64 + 100_000_000));
+    let cold = FontCollection::scan(options(root.path()));
+    let walk = cold.report().walk;
+    assert_eq!((walk.read, walk.unreadable), (2, 1));
+    assert!(cold.report().cache_written);
+    assert!(cold.family("Beta").is_empty());
+    let path = root.path().join("cache").join(cache::file_name());
+    let stored = cache::decode(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored, cold.index);
+    let locked = stored.files.iter().find(|entry| entry.path() == file);
+    assert!(locked.is_some_and(|entry| entry.unreadable && entry.faces == 0));
+    for _ in 0..2 {
+        let warm = FontCollection::scan(options(root.path()));
+        assert_eq!(warm.report().cache, CacheState::Loaded);
+        let walk = warm.report().walk;
+        assert_eq!((walk.read, walk.reused, walk.unreadable), (0, 2, 0));
+        assert!(!warm.report().cache_written);
+        assert_eq!(warm.index, cold.index);
+    }
+    fs::set_permissions(&file, mode(0o644)).unwrap();
+    let opened = FontCollection::scan(options(root.path()));
+    let walk = opened.report().walk;
+    assert_eq!((walk.read, walk.reused, walk.unreadable), (1, 1, 0));
+    assert!(opened.report().cache_written);
+    assert_eq!(opened.family("Beta").len(), 1);
 }
 
 #[test]
@@ -1409,6 +1481,29 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
     assert!(rejected(
         &|i| i.faces[0] = scripts(&[b"arab", b"latn", b"latn"])
     ));
+    // An unreadable file round-trips without faces, but not with them, nor
+    // with a byte other than 0 or 1 for whether it could be read: the last
+    // file's ends the files, before the faces.
+    let unreadable = |i: &mut scan::Index| {
+        let gone = i.files[2].face_range();
+        i.faces.drain(gone);
+        i.files[2].faces = 0;
+        i.files[2].unreadable = true;
+    };
+    let mut locked = index.clone();
+    unreadable(&mut locked);
+    assert_eq!(cache::decode(&cache::encode(&locked)), Ok(locked.clone()));
+    assert_eq!(
+        decoded(&|i| i.files[2].unreadable = true),
+        Some(Corrupt("unreadable file"))
+    );
+    let mut file = cache::encode(&locked);
+    let at = file.len() - cache::FACE * locked.faces.len() - 1;
+    assert_eq!(file[at], 1);
+    file[at] = 2;
+    let sum = cache::checksum(&file[24..]);
+    file[16..24].copy_from_slice(&sum.to_le_bytes());
+    assert_eq!(cache::decode(&file).err(), Some(Corrupt("unreadable file")));
     // Such a file is discarded and rebuilt.
     let path = root.path().join("cache").join(cache::file_name());
     let mut repeated = index.clone();

@@ -6,7 +6,8 @@
 //! their entries' names in one run of bytes; the face records' [`Records`],
 //! their strings in one run of text and their other variable-length parts
 //! in one run of data; the walked files, each with its path's place in the
-//! data and its face count; and each file's face records in turn, a fixed
+//! data, its size, its time, its face count, and whether its read was
+//! refused; and each file's face records in turn, a fixed
 //! number of bytes each ([`FACE`]). Any process of the user can write it,
 //! so it is untrusted input: every count is checked against the bytes left
 //! and against the limit the scan keeps to (faces per file, names,
@@ -46,7 +47,7 @@ const MAX_NAME: usize = 255;
 
 /// The cache format, in the file name and the header; a change to what
 /// the file holds increments it.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 
@@ -68,6 +69,11 @@ const MAX_SIZE: u64 = 256 << 20;
 /// its script tags' start and count; and its coverage block's start and
 /// length.
 pub(crate) const FACE: usize = 4 + 6 * 6 + 6 + 4 * 8 + 3 + 6 + 6 + 8;
+
+/// The bytes of a walked file: its path's start in the data and length,
+/// its size, its time, its face count, and 1 when its read was refused,
+/// else 0.
+const FILE: usize = 4 + 4 + 8 + 8 + 4 + 1;
 
 /// The cache file's name.
 pub fn file_name() -> String {
@@ -183,6 +189,7 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
         tables.u64(file.size);
         tables.i64(file.mtime);
         tables.u32(file.faces);
+        tables.u8(u8::from(file.unreadable));
     }
     for face in &index.faces {
         record(&mut tables, &mut records, face);
@@ -386,14 +393,15 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     let text = String::from_utf8(reader.bytes()?.to_vec()).map_err(|_| Corrupt("text"))?;
     let data = reader.bytes()?.to_vec();
     let records = Arc::new(Records { text, data });
-    // A file takes its path's place, size, time, and face count; the
-    // paths lie one after another from the start of the data.
-    let count = reader.count(4 + 4 + 8 + 8 + 4, usize::MAX)?;
+    // A file takes its path's place, size, time, face count, and whether
+    // its read was refused; the paths lie one after another from the start
+    // of the data.
+    let count = reader.count(FILE, usize::MAX)?;
     index.files.reserve(count.min(RESERVE));
     let mut faces = 0;
     let mut paths_end = 0;
     for _ in 0..count {
-        let file: &[u8; 28] = reader.take(28)?.try_into().expect("28 bytes");
+        let file: &[u8; FILE] = reader.take(FILE)?.try_into().expect("FILE bytes");
         let field = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("4 bytes"));
         let path_at = Span {
             start: field(0),
@@ -410,6 +418,12 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         if count > MAX_FACES {
             return Err(Corrupt("count"));
         }
+        // An unreadable file has no faces.
+        let unreadable = match file[28] {
+            0 => false,
+            1 if count == 0 => true,
+            _ => return Err(Corrupt("unreadable file")),
+        };
         index.files.push(FileEntry {
             records: Arc::clone(&records),
             path_at,
@@ -417,6 +431,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             mtime,
             first_face: faces,
             faces: count,
+            unreadable,
         });
         // The index's limit, before the faces are reserved.
         faces = (faces.checked_add(count))
