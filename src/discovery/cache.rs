@@ -482,19 +482,20 @@ fn read_record(
             return Err(Corrupt("name"));
         }
     }
-    // A list's place: its start and its count of `entry` bytes each.
-    let list = |at: usize, entry: usize, max: usize| -> Result<(Span, &[u8]), Corrupt> {
+    // A list's place: its start and its count of `entry` bytes each;
+    // `None` for one past the data or of more than `max` entries.
+    let list = |at: usize, entry: usize, max: usize| {
         let count = usize::from(u16_at(at + 4));
         let span = Span {
             start: u32_at(at),
             len: (count * entry) as u32,
         };
-        match records.data.get(span.range()) {
-            Some(bytes) if count <= max => Ok((span, bytes)),
-            _ => Err(Corrupt("list")),
-        }
+        let bytes = records.data.get(span.range()).filter(|_| count <= max);
+        bytes.map(|bytes| (span, bytes))
     };
-    let (family_names, entries) = list(40, NAME_ENTRY, MAX_NAMES)?;
+    let Some((family_names, entries)) = list(40, NAME_ENTRY, MAX_NAMES) else {
+        return Err(Corrupt("list"));
+    };
     if !entries
         .chunks_exact(NAME_ENTRY)
         .all(|entry| valid_name(records, name_entry(entry)))
@@ -543,7 +544,9 @@ fn read_record(
     if color.0 & !ColorFormats::ALL != 0 {
         return Err(Corrupt("colour formats"));
     }
-    let (instances, entries) = list(81, INSTANCE_ENTRY, MAX_INSTANCES)?;
+    let Some((instances, entries)) = list(81, INSTANCE_ENTRY, MAX_INSTANCES) else {
+        return Err(Corrupt("list"));
+    };
     // An `f32`'s magnitude orders as its bits without the sign do, which
     // for an infinity or NaN pass every finite one's.
     let fixed_max = FIXED_MAX.to_bits();
@@ -558,7 +561,9 @@ fn read_record(
             return Err(Corrupt("instance"));
         }
     }
-    let (scripts, tags) = list(87, TAG_ENTRY, MAX_SCRIPTS)?;
+    let Some((scripts, tags)) = list(87, TAG_ENTRY, MAX_SCRIPTS) else {
+        return Err(Corrupt("list"));
+    };
     // Tags compare as their bytes do, which big-endian words keep.
     let mut tag_words = tags
         .chunks_exact(TAG_ENTRY)
