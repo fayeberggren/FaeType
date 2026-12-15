@@ -127,10 +127,12 @@ pub fn fit(
         return;
     }
     scratch.points.load(commands);
+    // A value is finite when its magnitude's bits lie below infinity's.
     let finite = |values: &[f32]| {
-        values
-            .iter()
-            .fold(true, |all, value| all & value.is_finite())
+        let most = values.iter().fold(0, |most: u32, value| {
+            most.max(value.to_bits() & 0x7fff_ffff)
+        });
+        most < f32::INFINITY.to_bits()
     };
     if scratch.points.is_empty() || !finite(&scratch.points.x) || !finite(&scratch.points.y) {
         return;

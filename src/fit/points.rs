@@ -42,64 +42,66 @@ impl Points {
         self.command.clear();
         self.command.resize(count, 0);
         self.contours.clear();
-        let mut start = None;
-        let mut at = 0;
-        let put =
-            |points: &mut Points, at: &mut usize, [x, y]: [f32; 2], on: bool, index: usize| {
-                if let (Some(px), Some(py), Some(pon), Some(pc)) = (
-                    points.x.get_mut(*at),
-                    points.y.get_mut(*at),
-                    points.on.get_mut(*at),
-                    points.command.get_mut(*at),
-                ) {
-                    (*px, *py, *pon, *pc) = (x, y, on, index as u32);
-                }
-                *at += 1;
-            };
+        let Points {
+            x,
+            y,
+            on,
+            command,
+            contours,
+        } = self;
+        // Each point's places in the four arrays, in order.
+        let mut places = x
+            .iter_mut()
+            .zip(y.iter_mut())
+            .zip(on.iter_mut())
+            .zip(command.iter_mut());
+        let mut put = |[px, py]: [f32; 2], curve: bool, index: usize| {
+            if let Some((((x, y), on), command)) = places.next() {
+                (*x, *y, *on, *command) = (px, py, curve, index as u32);
+            }
+        };
+        // The open contour's first point, and the next point.
+        let (mut start, mut at) = (None, 0);
         for (index, command) in commands.iter().enumerate() {
             match *command {
                 Command::Move(p) => {
-                    self.finish(&mut start, at);
+                    finish(contours, &mut start, at);
                     start = Some(at);
-                    put(self, &mut at, p, true, index);
+                    put(p, true, index);
+                    at += 1;
                 }
                 Command::Line(p) => {
                     start.get_or_insert(at);
-                    put(self, &mut at, p, true, index);
+                    put(p, true, index);
+                    at += 1;
                 }
                 Command::Quad(c, p) => {
                     start.get_or_insert(at);
-                    put(self, &mut at, c, false, index);
-                    put(self, &mut at, p, true, index);
+                    put(c, false, index);
+                    put(p, true, index);
+                    at += 2;
                 }
                 Command::Cubic(c0, c1, p) => {
                     start.get_or_insert(at);
-                    put(self, &mut at, c0, false, index);
-                    put(self, &mut at, c1, false, index);
-                    put(self, &mut at, p, true, index);
+                    put(c0, false, index);
+                    put(c1, false, index);
+                    put(p, true, index);
+                    at += 3;
                 }
-                Command::Close => self.finish(&mut start, at),
+                Command::Close => finish(contours, &mut start, at),
             }
         }
-        self.finish(&mut start, at);
-    }
-
-    /// Ends the contour from `start`, if any, at point `end`.
-    fn finish(&mut self, start: &mut Option<usize>, end: usize) {
-        if let Some(start) = start.take() {
-            if end > start {
-                self.contours.push(start..end);
-            }
-        }
+        finish(contours, &mut start, at);
     }
 
     /// Writes the points' y coordinates back into the `commands` they were
     /// read from. O(n).
     pub fn store(&self, commands: &mut [Command]) {
-        let mut at = 0;
+        let mut ys = self.y.iter();
         let mut y = |point: &mut [f32; 2]| {
-            point[1] = self.y[at];
-            at += 1;
+            if let Some(&y) = ys.next() {
+                point[1] = y;
+            }
         };
         for command in commands {
             match command {
@@ -155,6 +157,15 @@ impl Points {
             });
         }
         bounds
+    }
+}
+
+/// Ends the contour from `start`, if any, at point `end`. O(1).
+fn finish(contours: &mut Vec<Range<usize>>, start: &mut Option<usize>, end: usize) {
+    if let Some(start) = start.take() {
+        if end > start {
+            contours.push(start..end);
+        }
     }
 }
 
