@@ -753,21 +753,26 @@ cell buffer and stays scalar.
 |---|---|
 | Choice | `simd::Kernel::chosen`: AVX2 where it and the AVX and SSE levels below it are detected, else SSE4.2 where SSE4.2, SSE4.1, SSSE3, and SSE3 are, else the scalar `raster::resolve`; NEON on AArch64, which the build enables; fixed for the process on first use. Before that, `Kernel::choose` fixes another kernel the CPU runs, as `tests/budgets/` does to measure a lower level's kernel; afterwards it returns false and changes nothing. `CpuRasterizer` resolves through it. A `Kernel` is made only after its detection; `Kernel::supported` lists those the CPU runs, which tests call directly |
 | Resolve | Per row, each vector of 8 cells (AVX2) or 4 (SSE4.2, NEON) takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane. Nonzero coverage is `min(abs(s), FULL)`; even-odd is `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold. A supersampled row adds its 4 subrows' values lane by lane, then each pixel's 4 lanes by horizontal adds. The scale to 8 bits is `(v × 255 + (1 << (k − 1))) >> k`, k = 16, or 20 for a supersampled pixel's 16 values |
+| Empty runs | In the x86 kernels, 8 cells (AVX2) or 4 (SSE4.2) of a single-sampled row that are all 0 leave the sum as it was, so their pixels repeat the coverage of the row's last pixel before them, or of its starting sum |
 | Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
 | Tails | A row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped; a single-sampled AVX2 row loads them masked |
 | Exactness | The reference's 32-bit arithmetic, wrapping where it wraps, with the additions in another order, which integer addition does not see |
 
 Retired instructions per pixel resolved, over the 62 letters and digits of
-Comic Neue Regular under nonzero:
+Comic Neue Regular under nonzero, each glyph's raster from its pen at a whole
+pixel:
 
 | Kernel | 16 px | 16 px, supersampled | 64 px | 64 px, supersampled |
 |---|---|---|---|---|
-| Scalar | 35.4 | 228.4 | 33.5 | 225.0 |
-| SSE4.2 | 14.9 | 82.5 | 8.0 | 64.6 |
-| AVX2 | 10.8 | 67.6 | 5.3 | 47.4 |
+| Scalar | 45.7 | 227.7 | 42.1 | 224.1 |
+| SSE4.2 | 18.9 | 92.9 | 8.2 | 72.0 |
+| AVX2 | 14.6 | 74.5 | 6.0 | 50.3 |
 
-With AVX2, a whole job, its accumulation included, retires 9 % fewer at
-16 px, 20 % fewer supersampled, and 35 % and 48 % fewer at 64 px.
+With AVX2, a whole job, its accumulation included, retires 20.7 % fewer at
+16 px, 32.0 % fewer supersampled, and 56.5 % and 60.5 % fewer at 64 px.
+Repeating empty runs saves 26 % to 27 % of resolving the strips of a 512 px
+glyph, whose rows are long and sparse, and costs 6 % to 7 % of a 16 px
+glyph's, whose short rows hold few.
 
 ### Atlas
 
@@ -1010,7 +1015,7 @@ lowered. What the rows count beyond their names:
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | within (0.7 ×) | within (0.5 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 4.2 × over | 3.6 × over |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 1.5 × over | 1.3 × over |
-| Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 1.9 × over | 1.5 × over |
+| Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 1.8 × over | 1.3 × over |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 2.8 × over | 3.0 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0.9 ×) | within (0.97 ×) |
