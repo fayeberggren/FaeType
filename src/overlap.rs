@@ -527,6 +527,10 @@ fn merge(
                 return true;
             }
         }
+        // The edge that ends first gives way to its chain's next. Two that
+        // end at one point meet there, so the walk has returned, unless
+        // they are their chains' last edges, consecutive at the point both
+        // chains end at.
         if b1 < a1 {
             j += 1;
             if j == nb || b1 > hi {
@@ -534,22 +538,6 @@ fn merge(
             }
             (b0, b1) = (b1, kb[j + 1]);
             continue;
-        }
-        if a1 == b1 && j + 1 < nb {
-            // Both end at one point, where the next edge of the second
-            // starts too.
-            let b2 = kb[j + 2];
-            if !apart(a0, a1, b1, b2)
-                && meet(
-                    a0,
-                    a1,
-                    b1,
-                    b2,
-                    [false, high && i == na - 1 && j + 1 == nb - 1],
-                )
-            {
-                return true;
-            }
         }
         i += 1;
         if i == na || a1 > hi {
