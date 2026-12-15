@@ -267,6 +267,47 @@ pub fn face(data: &Path, path: &str) -> Result<Arc<Face>, String> {
         .map_err(|error| format!("target/data/{path}: {error}"))
 }
 
+/// A new directory under the temporary directory, readable by this user
+/// alone and removed with what it holds when dropped: named `prefix` and
+/// 16 hexadecimal digits of a hash of the process, the time, and a count,
+/// so its path has the same length in every run, and created new, never
+/// an entry another process placed first.
+#[cfg(target_os = "linux")]
+pub struct TempDir(pub std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl TempDir {
+    pub fn new(prefix: &str) -> Result<TempDir, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        let nanos = since.map_or(0, |since| since.as_nanos() as u64);
+        let made = MADE.fetch_add(1, Ordering::Relaxed);
+        // FNV-1a of the process, the time, and the count.
+        let unique = [u64::from(std::process::id()), nanos, made]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            });
+        let path = std::env::temp_dir().join(format!("{prefix}{unique:016x}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|error| format!("making {}: {error}", path.display()))?;
+        Ok(TempDir(path))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The level of `docs/design.md`'s Budgets this build targets, from the
 /// target features it was compiled with: `x86-64-v2` as
 /// `.cargo/config.toml` sets it, or `x86-64-v3` under [`V3_COMMAND`]'s

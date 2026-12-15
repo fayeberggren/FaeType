@@ -10,6 +10,7 @@ use faetype::fit::Mode;
 use faetype::raster::{FillRule, rasterize};
 use faetype::shared::{FaceFile, SharedCache};
 
+use crate::TempDir;
 use crate::counter::{Counter, Measured, Recorder};
 use crate::face;
 use crate::outlines::ATLAS_FACE;
@@ -42,11 +43,8 @@ pub fn shared_cache_hit(data: &Path, counter: &Counter) -> Result<Measured, Stri
             frames.push(frame.map(|glyph| key(glyph, phase)).collect());
         }
     }
-    let dir = std::env::temp_dir().join(format!("faetype-budgets-shared-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let measured = measure(&dir, &instance, &file, &frames, counter);
-    let _ = std::fs::remove_dir_all(&dir);
-    measured
+    let dir = TempDir::new("faetype-budgets-shared-")?;
+    measure(&dir.0, &instance, &file, &frames, counter)
 }
 
 fn measure(
