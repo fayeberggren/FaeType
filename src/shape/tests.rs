@@ -845,7 +845,8 @@ fn anchors_that_do_not_fit_attach_nothing() {
     unknown.u16(4).i16(300).i16(700);
     assert_eq!(marked(&unknown.0), [-50 - back, 0]);
     // Cursive attachment of 'a' to 'a' by the exit anchor `exit`, which
-    // ends the table.
+    // ends the table; one that attaches nothing marks nothing unsafe to
+    // break.
     let joined = |exit: &[u8]| {
         let cov = coverage1(&[1]);
         let mut cursive = Bytes::default();
@@ -854,12 +855,23 @@ fn anchors_that_do_not_fit_attach_nothing() {
         cursive.u16(anchors as u16).u16((anchors + 6) as u16);
         cursive.bytes(&cov).bytes(&anchor(0, 0)).bytes(exit);
         let gpos = layout_table(&[(b"curs", &[0])], &[], &[lookup(3, vec![cursive.0])]);
-        run(&face(&[(b"GPOS", gpos)]), "aa", &[])
+        let text = Run {
+            text: "aa",
+            range: 0..2,
+            script: Script::Latin,
+            language: "",
+            direction: Direction::LeftToRight,
+            size: 0,
+        };
+        shape(&face(&[(b"GPOS", gpos)]), &text, &[]).glyphs
     };
-    assert_eq!(joined(&anchor(200, 50))[0].2, 200);
+    let shaped = joined(&anchor(200, 50));
+    assert_eq!(shaped[0].x_advance, 200);
+    assert!(shaped[1].unsafe_to_break);
     let shaped = joined(&anchor(200, 50)[..4]);
-    assert_eq!(shaped[0].2, back);
-    assert_eq!(shaped[1].3, [0, 0]);
+    assert_eq!(shaped[0].x_advance, back);
+    assert_eq!([shaped[1].x_offset, shaped[1].y_offset], [0, 0]);
+    assert!(!shaped.iter().any(|glyph| glyph.unsafe_to_break));
 }
 
 /// A face without `GPOS` whose `kern` table kerns 'a' 'v' by −40.
