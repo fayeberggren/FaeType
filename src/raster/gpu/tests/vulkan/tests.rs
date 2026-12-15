@@ -1,11 +1,441 @@
-//! The watchdog's abort, in a child process of the test binary; it opens
-//! no device.
+//! The bindings' structure layouts and enumerants against `vulkan_core.h`
+//! 1.4.363, from which a C program printed these sizes, alignments,
+//! offsets, and values, and the watchdog's abort, in a child process of
+//! the test binary. None of them opens a device.
 
+use std::mem::{align_of, offset_of, size_of};
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::Watchdog;
+use super::types::*;
+
+#[test]
+fn structure_layouts_match_vulkan_core_h() {
+    assert_eq!((size_of::<Extent3D>(), align_of::<Extent3D>()), (12, 4));
+    assert_eq!(
+        (size_of::<ApplicationInfo>(), align_of::<ApplicationInfo>()),
+        (48, 8)
+    );
+    assert_eq!(offset_of!(ApplicationInfo, application_name), 16);
+    assert_eq!(offset_of!(ApplicationInfo, api_version), 44);
+    assert_eq!(
+        (
+            size_of::<InstanceCreateInfo>(),
+            align_of::<InstanceCreateInfo>()
+        ),
+        (64, 8)
+    );
+    assert_eq!(offset_of!(InstanceCreateInfo, application_info), 24);
+    assert_eq!(offset_of!(InstanceCreateInfo, enabled_extension_names), 56);
+    assert_eq!(
+        (
+            size_of::<ExtensionProperties>(),
+            align_of::<ExtensionProperties>()
+        ),
+        (260, 4)
+    );
+    assert_eq!(offset_of!(ExtensionProperties, spec_version), 256);
+    assert_eq!(
+        (
+            size_of::<PhysicalDeviceProperties>(),
+            align_of::<PhysicalDeviceProperties>()
+        ),
+        (824, 8)
+    );
+    assert_eq!(offset_of!(PhysicalDeviceProperties, device_name), 20);
+    assert_eq!(offset_of!(PhysicalDeviceProperties, limits), 296);
+    assert_eq!(offset_of!(PhysicalDeviceProperties, sparse_properties), 800);
+    assert_eq!(
+        (
+            size_of::<PhysicalDeviceProperties2>(),
+            align_of::<PhysicalDeviceProperties2>()
+        ),
+        (840, 8)
+    );
+    assert_eq!(offset_of!(PhysicalDeviceProperties2, properties), 16);
+    assert_eq!(
+        (
+            size_of::<PhysicalDeviceDrmPropertiesEXT>(),
+            align_of::<PhysicalDeviceDrmPropertiesEXT>()
+        ),
+        (56, 8)
+    );
+    assert_eq!(offset_of!(PhysicalDeviceDrmPropertiesEXT, has_render), 20);
+    assert_eq!(
+        offset_of!(PhysicalDeviceDrmPropertiesEXT, primary_major),
+        24
+    );
+    assert_eq!(offset_of!(PhysicalDeviceDrmPropertiesEXT, render_major), 40);
+    assert_eq!(offset_of!(PhysicalDeviceDrmPropertiesEXT, render_minor), 48);
+    assert_eq!(
+        (
+            size_of::<PhysicalDeviceFeatures2>(),
+            align_of::<PhysicalDeviceFeatures2>()
+        ),
+        (240, 8)
+    );
+    assert_eq!(offset_of!(PhysicalDeviceFeatures2, features), 16);
+    assert_eq!(
+        (
+            size_of::<PhysicalDeviceSynchronization2Features>(),
+            align_of::<PhysicalDeviceSynchronization2Features>()
+        ),
+        (24, 8)
+    );
+    assert_eq!(
+        offset_of!(PhysicalDeviceSynchronization2Features, synchronization2),
+        16
+    );
+    assert_eq!(
+        (
+            size_of::<QueueFamilyProperties>(),
+            align_of::<QueueFamilyProperties>()
+        ),
+        (24, 4)
+    );
+    assert_eq!(offset_of!(QueueFamilyProperties, queue_count), 4);
+    assert_eq!(
+        offset_of!(QueueFamilyProperties, min_image_transfer_granularity),
+        12
+    );
+    assert_eq!(
+        (
+            size_of::<QueueFamilyProperties2>(),
+            align_of::<QueueFamilyProperties2>()
+        ),
+        (40, 8)
+    );
+    assert_eq!(
+        offset_of!(QueueFamilyProperties2, queue_family_properties),
+        16
+    );
+    assert_eq!(
+        (
+            size_of::<QueueFamilyGlobalPriorityProperties>(),
+            align_of::<QueueFamilyGlobalPriorityProperties>()
+        ),
+        (88, 8)
+    );
+    assert_eq!(
+        offset_of!(QueueFamilyGlobalPriorityProperties, priority_count),
+        16
+    );
+    assert_eq!(
+        offset_of!(QueueFamilyGlobalPriorityProperties, priorities),
+        20
+    );
+    assert_eq!((size_of::<MemoryType>(), align_of::<MemoryType>()), (8, 4));
+    assert_eq!((size_of::<MemoryHeap>(), align_of::<MemoryHeap>()), (16, 8));
+    assert_eq!(
+        (
+            size_of::<PhysicalDeviceMemoryProperties>(),
+            align_of::<PhysicalDeviceMemoryProperties>()
+        ),
+        (520, 8)
+    );
+    assert_eq!(
+        offset_of!(PhysicalDeviceMemoryProperties, memory_heap_count),
+        260
+    );
+    assert_eq!(
+        offset_of!(PhysicalDeviceMemoryProperties, memory_heaps),
+        264
+    );
+    assert_eq!(
+        (
+            size_of::<DeviceQueueCreateInfo>(),
+            align_of::<DeviceQueueCreateInfo>()
+        ),
+        (40, 8)
+    );
+    assert_eq!(offset_of!(DeviceQueueCreateInfo, queue_family_index), 20);
+    assert_eq!(offset_of!(DeviceQueueCreateInfo, queue_priorities), 32);
+    assert_eq!(
+        (
+            size_of::<DeviceQueueGlobalPriorityCreateInfo>(),
+            align_of::<DeviceQueueGlobalPriorityCreateInfo>()
+        ),
+        (24, 8)
+    );
+    assert_eq!(
+        offset_of!(DeviceQueueGlobalPriorityCreateInfo, global_priority),
+        16
+    );
+    assert_eq!(
+        (
+            size_of::<DeviceCreateInfo>(),
+            align_of::<DeviceCreateInfo>()
+        ),
+        (72, 8)
+    );
+    assert_eq!(offset_of!(DeviceCreateInfo, queue_create_infos), 24);
+    assert_eq!(offset_of!(DeviceCreateInfo, enabled_extension_names), 56);
+    assert_eq!(offset_of!(DeviceCreateInfo, enabled_features), 64);
+    assert_eq!(
+        (
+            size_of::<BufferCreateInfo>(),
+            align_of::<BufferCreateInfo>()
+        ),
+        (56, 8)
+    );
+    assert_eq!(offset_of!(BufferCreateInfo, size), 24);
+    assert_eq!(offset_of!(BufferCreateInfo, usage), 32);
+    assert_eq!(offset_of!(BufferCreateInfo, queue_family_indices), 48);
+    assert_eq!(
+        (
+            size_of::<MemoryRequirements>(),
+            align_of::<MemoryRequirements>()
+        ),
+        (24, 8)
+    );
+    assert_eq!(offset_of!(MemoryRequirements, memory_type_bits), 16);
+    assert_eq!(
+        (
+            size_of::<MemoryAllocateInfo>(),
+            align_of::<MemoryAllocateInfo>()
+        ),
+        (32, 8)
+    );
+    assert_eq!(offset_of!(MemoryAllocateInfo, memory_type_index), 24);
+    assert_eq!(
+        (
+            size_of::<ShaderModuleCreateInfo>(),
+            align_of::<ShaderModuleCreateInfo>()
+        ),
+        (40, 8)
+    );
+    assert_eq!(offset_of!(ShaderModuleCreateInfo, code_size), 24);
+    assert_eq!(offset_of!(ShaderModuleCreateInfo, code), 32);
+    assert_eq!(
+        (
+            size_of::<DescriptorSetLayoutBinding>(),
+            align_of::<DescriptorSetLayoutBinding>()
+        ),
+        (24, 8)
+    );
+    assert_eq!(offset_of!(DescriptorSetLayoutBinding, stage_flags), 12);
+    assert_eq!(
+        offset_of!(DescriptorSetLayoutBinding, immutable_samplers),
+        16
+    );
+    assert_eq!(
+        (
+            size_of::<DescriptorSetLayoutCreateInfo>(),
+            align_of::<DescriptorSetLayoutCreateInfo>()
+        ),
+        (32, 8)
+    );
+    assert_eq!(offset_of!(DescriptorSetLayoutCreateInfo, bindings), 24);
+    assert_eq!(
+        (
+            size_of::<PushConstantRange>(),
+            align_of::<PushConstantRange>()
+        ),
+        (12, 4)
+    );
+    assert_eq!(offset_of!(PushConstantRange, size), 8);
+    assert_eq!(
+        (
+            size_of::<PipelineLayoutCreateInfo>(),
+            align_of::<PipelineLayoutCreateInfo>()
+        ),
+        (48, 8)
+    );
+    assert_eq!(offset_of!(PipelineLayoutCreateInfo, set_layouts), 24);
+    assert_eq!(
+        offset_of!(PipelineLayoutCreateInfo, push_constant_ranges),
+        40
+    );
+    assert_eq!(
+        (
+            size_of::<PipelineShaderStageCreateInfo>(),
+            align_of::<PipelineShaderStageCreateInfo>()
+        ),
+        (48, 8)
+    );
+    assert_eq!(offset_of!(PipelineShaderStageCreateInfo, module), 24);
+    assert_eq!(offset_of!(PipelineShaderStageCreateInfo, name), 32);
+    assert_eq!(
+        offset_of!(PipelineShaderStageCreateInfo, specialization_info),
+        40
+    );
+    assert_eq!(
+        (
+            size_of::<ComputePipelineCreateInfo>(),
+            align_of::<ComputePipelineCreateInfo>()
+        ),
+        (96, 8)
+    );
+    assert_eq!(offset_of!(ComputePipelineCreateInfo, stage), 24);
+    assert_eq!(offset_of!(ComputePipelineCreateInfo, layout), 72);
+    assert_eq!(
+        offset_of!(ComputePipelineCreateInfo, base_pipeline_index),
+        88
+    );
+    assert_eq!(
+        (
+            size_of::<DescriptorPoolSize>(),
+            align_of::<DescriptorPoolSize>()
+        ),
+        (8, 4)
+    );
+    assert_eq!(
+        (
+            size_of::<DescriptorPoolCreateInfo>(),
+            align_of::<DescriptorPoolCreateInfo>()
+        ),
+        (40, 8)
+    );
+    assert_eq!(offset_of!(DescriptorPoolCreateInfo, max_sets), 20);
+    assert_eq!(offset_of!(DescriptorPoolCreateInfo, pool_sizes), 32);
+    assert_eq!(
+        (
+            size_of::<DescriptorSetAllocateInfo>(),
+            align_of::<DescriptorSetAllocateInfo>()
+        ),
+        (40, 8)
+    );
+    assert_eq!(offset_of!(DescriptorSetAllocateInfo, descriptor_pool), 16);
+    assert_eq!(offset_of!(DescriptorSetAllocateInfo, set_layouts), 32);
+    assert_eq!(
+        (
+            size_of::<DescriptorBufferInfo>(),
+            align_of::<DescriptorBufferInfo>()
+        ),
+        (24, 8)
+    );
+    assert_eq!(offset_of!(DescriptorBufferInfo, range), 16);
+    assert_eq!(
+        (
+            size_of::<WriteDescriptorSet>(),
+            align_of::<WriteDescriptorSet>()
+        ),
+        (64, 8)
+    );
+    assert_eq!(offset_of!(WriteDescriptorSet, dst_set), 16);
+    assert_eq!(offset_of!(WriteDescriptorSet, descriptor_type), 36);
+    assert_eq!(offset_of!(WriteDescriptorSet, buffer_info), 48);
+    assert_eq!(offset_of!(WriteDescriptorSet, texel_buffer_view), 56);
+    assert_eq!(
+        (
+            size_of::<CommandPoolCreateInfo>(),
+            align_of::<CommandPoolCreateInfo>()
+        ),
+        (24, 8)
+    );
+    assert_eq!(offset_of!(CommandPoolCreateInfo, queue_family_index), 20);
+    assert_eq!(
+        (
+            size_of::<CommandBufferAllocateInfo>(),
+            align_of::<CommandBufferAllocateInfo>()
+        ),
+        (32, 8)
+    );
+    assert_eq!(offset_of!(CommandBufferAllocateInfo, level), 24);
+    assert_eq!(
+        offset_of!(CommandBufferAllocateInfo, command_buffer_count),
+        28
+    );
+    assert_eq!(
+        (
+            size_of::<CommandBufferBeginInfo>(),
+            align_of::<CommandBufferBeginInfo>()
+        ),
+        (32, 8)
+    );
+    assert_eq!(offset_of!(CommandBufferBeginInfo, inheritance_info), 24);
+    assert_eq!((size_of::<BufferCopy>(), align_of::<BufferCopy>()), (24, 8));
+    assert_eq!(offset_of!(BufferCopy, size), 16);
+    assert_eq!(
+        (size_of::<MemoryBarrier2>(), align_of::<MemoryBarrier2>()),
+        (48, 8)
+    );
+    assert_eq!(offset_of!(MemoryBarrier2, src_stage_mask), 16);
+    assert_eq!(offset_of!(MemoryBarrier2, dst_access_mask), 40);
+    assert_eq!(
+        (size_of::<DependencyInfo>(), align_of::<DependencyInfo>()),
+        (64, 8)
+    );
+    assert_eq!(offset_of!(DependencyInfo, memory_barrier_count), 20);
+    assert_eq!(offset_of!(DependencyInfo, memory_barriers), 24);
+    assert_eq!(offset_of!(DependencyInfo, image_memory_barriers), 56);
+    assert_eq!(
+        (size_of::<FenceCreateInfo>(), align_of::<FenceCreateInfo>()),
+        (24, 8)
+    );
+    assert_eq!(
+        (
+            size_of::<CommandBufferSubmitInfo>(),
+            align_of::<CommandBufferSubmitInfo>()
+        ),
+        (32, 8)
+    );
+    assert_eq!(offset_of!(CommandBufferSubmitInfo, command_buffer), 16);
+    assert_eq!(offset_of!(CommandBufferSubmitInfo, device_mask), 24);
+    assert_eq!(
+        (size_of::<SubmitInfo2>(), align_of::<SubmitInfo2>()),
+        (64, 8)
+    );
+    assert_eq!(offset_of!(SubmitInfo2, wait_semaphore_info_count), 20);
+    assert_eq!(offset_of!(SubmitInfo2, command_buffer_infos), 40);
+    assert_eq!(offset_of!(SubmitInfo2, signal_semaphore_infos), 56);
+}
+
+#[test]
+fn enumerants_match_vulkan_core_h() {
+    assert_eq!((SUCCESS, TIMEOUT, ERROR_DEVICE_LOST), (0, 2, -4));
+    assert_eq!(QUEUE_GLOBAL_PRIORITY_LOW, 128);
+    assert_eq!(
+        [
+            PIPELINE_STAGE_2_COMPUTE_SHADER,
+            PIPELINE_STAGE_2_HOST,
+            PIPELINE_STAGE_2_ALL_TRANSFER,
+            ACCESS_2_TRANSFER_READ,
+            ACCESS_2_TRANSFER_WRITE,
+            ACCESS_2_HOST_READ,
+            ACCESS_2_SHADER_STORAGE_READ,
+            ACCESS_2_SHADER_STORAGE_WRITE,
+        ],
+        [
+            2048,
+            16384,
+            4096,
+            2048,
+            4096,
+            8192,
+            8_589_934_592,
+            17_179_869_184
+        ]
+    );
+    assert_eq!(
+        [
+            PhysicalDeviceFeatures2::default().s_type,
+            QueueFamilyProperties2::default().s_type,
+            DeviceQueueGlobalPriorityCreateInfo::default().s_type,
+            QueueFamilyGlobalPriorityProperties::default().s_type,
+            MemoryBarrier2::default().s_type,
+            DependencyInfo::default().s_type,
+            SubmitInfo2::default().s_type,
+            CommandBufferSubmitInfo::default().s_type,
+            PhysicalDeviceSynchronization2Features::default().s_type,
+            PhysicalDeviceDrmPropertiesEXT::default().s_type,
+        ],
+        [
+            1_000_059_000,
+            1_000_059_005,
+            1_000_174_000,
+            1_000_388_001,
+            1_000_314_000,
+            1_000_314_003,
+            1_000_314_004,
+            1_000_314_006,
+            1_000_314_007,
+            1_000_353_000
+        ]
+    );
+}
 
 /// The child process of `the_watchdog_aborts_a_call_past_its_deadline`:
 /// with `FAETYPE_TEST_WATCHDOG` set, it makes itself undumpable, so its
