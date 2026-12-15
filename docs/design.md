@@ -1069,11 +1069,11 @@ lowered. What the rows count beyond their names:
   whose deltas HarfBuzz rounds at the scaled size.
 - **Outlines and variations against a reference:** every glyph of HarfBuzz's
   API test fonts and of the test fonts in `tests/fonts/`, at the default
-  location, each named instance, and each axis's extremes, against fontTools'
-  drawing of it, segment by segment, with its advance. Where fontTools and
-  HarfBuzz disagree, FæType follows HarfBuzz, and the test lists each such
-  glyph with its reason. KaTeX's WOFF and WOFF2 fonts decode to their TTF
-  builds' glyphs, advances, and character mapping exactly.
+  location, each named instance, and each axis's extremes, against
+  HarfBuzz's drawing of it, segment by segment, with its advance. Where
+  FæType departs from HarfBuzz, the test lists each such glyph with its
+  reason. KaTeX's WOFF and WOFF2 fonts decode to their TTF builds' glyphs,
+  advances, and character mapping exactly.
 - **Outlines and grid fitting:** Google Fonts and Noto (every script, colour
   emoji in COLRv1 and CBDT forms), the fonts of a default Arch Linux install,
   and fuzz findings, fetched by pinned revision into `target/data/`. Every
@@ -1139,7 +1139,7 @@ lowered. What the rows count beyond their names:
   variable, with and without a `ClipList`, every glyph at the default and each
   axis extreme, against an `f64` evaluation of the COLR rendering rules of the
   [paint pipeline](#paint-pipeline) with the path renderer's coverage
-  computed exactly, and the variable font against fontTools' static
+  computed exactly, and the variable font against HarfBuzz's static
   instances; every colour glyph of Noto Color Emoji's COLRv1 build and
   color-fonts' emoji builds stays within the decoding-work cap at 20, 256,
   1024, and 4096 px.
