@@ -207,32 +207,66 @@ fn segment_map(map: &[u8], value: i32) -> i32 {
     super::round(to(i - 1) as f32 + span / (from(i) - from(i - 1)) as f32) as i32
 }
 
-/// The delta-set index of `index` in a delta-set index map: its entry, or
-/// the last entry past the end, or `index` itself in an empty map, as
-/// outer index × 2¹⁶ + inner index. O(1).
+/// The delta-set index of `index` in a delta-set index map, as
+/// [`IndexMap::get`] gives it. O(1).
 pub fn map_index(map: &[u8], index: u32) -> u32 {
-    let lookup = || -> Result<u32> {
-        let mut reader = Reader::new(map);
-        let format = reader.u8()?;
-        let entry_format = reader.u8()?;
-        let count = if format == 0 {
-            u32::from(reader.u16()?)
-        } else {
-            reader.u32()?
+    IndexMap::new(map).get(index)
+}
+
+/// A delta-set index map with its header read once, for the many lookups
+/// of a varied face's advances.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndexMap<'a> {
+    map: &'a [u8],
+    /// Where the entries start, each entry's bytes, its inner index's
+    /// bits, and the entry count; 0 entries for a header that does not
+    /// fit, which maps every index to itself as an empty map does.
+    entries: usize,
+    size: usize,
+    inner_bits: u32,
+    count: u32,
+}
+
+impl<'a> IndexMap<'a> {
+    /// The map at the start of `map`. O(1).
+    pub(crate) fn new(map: &'a [u8]) -> IndexMap<'a> {
+        let header = || -> Result<(usize, u8, u32)> {
+            let mut reader = Reader::new(map);
+            let format = reader.u8()?;
+            let entry_format = reader.u8()?;
+            let count = if format == 0 {
+                u32::from(reader.u16()?)
+            } else {
+                reader.u32()?
+            };
+            Ok((reader.offset(), entry_format, count))
         };
-        if count == 0 {
-            return Ok(index);
+        let (entries, entry_format, count) = header().unwrap_or((0, 0, 0));
+        IndexMap {
+            map,
+            entries,
+            size: usize::from((entry_format >> 4) & 3) + 1,
+            inner_bits: u32::from(entry_format & 0xf) + 1,
+            count,
         }
-        let size = usize::from((entry_format >> 4) & 3) + 1;
-        let inner_bits = u32::from(entry_format & 0xf) + 1;
-        let at = reader.offset() + size * index.min(count - 1) as usize;
-        let bytes = super::slice(map, at, size)?;
+    }
+
+    /// The delta-set index of `index`: its entry, or the last entry past
+    /// the end, or `index` itself in an empty map or past the map's bytes,
+    /// as outer index × 2¹⁶ + inner index. O(1).
+    pub(crate) fn get(&self, index: u32) -> u32 {
+        if self.count == 0 {
+            return index;
+        }
+        let at = self.entries + self.size * index.min(self.count - 1) as usize;
+        let Ok(bytes) = super::slice(self.map, at, self.size) else {
+            return index;
+        };
         let entry = bytes
             .iter()
             .fold(0u32, |value, &byte| value << 8 | u32::from(byte));
-        Ok((entry >> inner_bits) << 16 | (entry & ((1 << inner_bits) - 1)))
-    };
-    lookup().unwrap_or(index)
+        (entry >> self.inner_bits) << 16 | (entry & ((1 << self.inner_bits) - 1))
+    }
 }
 
 /// An item variation store: its region list and its delta sets.
@@ -267,14 +301,31 @@ impl<'a> Store<'a> {
         })
     }
 
-    /// The scalar of every region at `coords`. O(r × a) for r regions and
-    /// a axes.
+    /// The store at the start of `data`, which [`Store::new`] accepted
+    /// before, as a face that checked it when it opened reads it: without
+    /// checking it again. O(1).
+    pub(crate) fn checked(data: &'a [u8]) -> Store<'a> {
+        debug_assert!(Store::new(data).is_ok());
+        let regions_at = u32_at(data, 2).unwrap_or(0) as usize;
+        Store {
+            data,
+            regions: usize::from(u16_at(data, regions_at + 2).unwrap_or(0)),
+            region_axes: usize::from(u16_at(data, regions_at).unwrap_or(0)),
+            datas: usize::from(u16_at(data, 6).unwrap_or(0)),
+        }
+    }
+
+    /// The scalar of every region at `coords`; a region past the store's
+    /// bytes, which a store [`Store::new`] accepts has none of, scales by
+    /// 0. O(r × a) for r regions and a axes.
     pub fn scalars(&self, coords: &[i32]) -> Vec<f32> {
         let at = u32_at(self.data, 2).unwrap_or(0) as usize + 4;
+        let size = 6 * self.region_axes;
         (0..self.regions)
             .map(|region| {
-                let start = at + 6 * self.region_axes * region;
-                region_scalar(&self.data[start..start + 6 * self.region_axes], coords)
+                let start = at + size * region;
+                let region = self.data.get(start..start + size);
+                region.map_or(0.0, |region| region_scalar(region, coords))
             })
             .collect()
     }
@@ -392,7 +443,7 @@ pub fn axis_scalar(start: i32, peak: i32, end: i32, coord: i32) -> f32 {
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics<'a> {
     pub store: Store<'a>,
-    advance_map: Option<&'a [u8]>,
+    advance_map: Option<IndexMap<'a>>,
 }
 
 impl<'a> Metrics<'a> {
@@ -403,16 +454,32 @@ impl<'a> Metrics<'a> {
         let advance_map = if map_at == 0 {
             None
         } else {
-            Some(from(data, map_at)?)
+            Some(IndexMap::new(from(data, map_at)?))
         };
         Ok(Metrics { store, advance_map })
+    }
+
+    /// The table in `data`, which [`Metrics::new`] accepted before, as a
+    /// face that checked it when it opened reads it: without checking it
+    /// again. O(1).
+    pub(crate) fn checked(data: &'a [u8]) -> Metrics<'a> {
+        debug_assert!(Metrics::new(data).is_ok());
+        let offset = |field: usize| u32_at(data, field).unwrap_or(0) as usize;
+        let part = |at: usize| data.get(at..).unwrap_or_default();
+        Metrics {
+            store: Store::checked(part(offset(4))),
+            advance_map: match offset(8) {
+                0 => None,
+                map => Some(IndexMap::new(part(map))),
+            },
+        }
     }
 
     /// The advance delta of `glyph` under the store's region `scalars`.
     /// O(r) for r regions.
     pub fn advance(&self, glyph: u16, scalars: &[f32]) -> f32 {
-        let index = match self.advance_map {
-            Some(map) => map_index(map, u32::from(glyph)),
+        let index = match &self.advance_map {
+            Some(map) => map.get(u32::from(glyph)),
             None => u32::from(glyph),
         };
         self.store.delta(index, scalars)
@@ -706,6 +773,13 @@ pub mod tests {
         assert_eq!(map_index(&map, 1), 0x13 << 16 | 0xf);
         assert_eq!(map_index(&map, 9), 0x13 << 16 | 0xf);
         assert_eq!(map_index(&[1, 0, 0, 0, 0, 0], 7), 7);
+        // An entry or a header past the map's bytes maps an index to
+        // itself.
+        assert_eq!(map_index(&map[..6], 1), 1);
+        assert_eq!(map_index(&map[..6], 0), 2 << 16 | 5);
+        assert_eq!(map_index(&map[..3], 0), 0);
+        let read = IndexMap::new(&map);
+        assert_eq!((read.get(0), read.get(5)), (2 << 16 | 5, 0x13 << 16 | 0xf));
     }
 
     #[test]

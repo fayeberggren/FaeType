@@ -464,6 +464,12 @@ impl Face {
         Metrics::checked(&self.data[self.tables.hmtx.clone()], self.hhea.metrics)
     }
 
+    /// `HVAR`, checked when the face opened, which keeps it only when it
+    /// passed. O(1).
+    fn hvar(&self) -> Option<var::Metrics<'_>> {
+        self.bytes(&self.tables.hvar).map(var::Metrics::checked)
+    }
+
     fn vmtx(&self) -> Option<Metrics<'_>> {
         Metrics::new(self.bytes(&self.tables.vmtx)?, self.vhea?.metrics).ok()
     }
@@ -526,14 +532,15 @@ struct Instance {
 }
 
 /// What reading an instance's advances needs: its face's `hmtx`, checked
-/// when the face opened, and glyph count, and whether the instance is off
-/// the default location.
+/// when the face opened, and glyph count, whether the instance is off the
+/// default location, and there its face's `HVAR`, also checked then.
 #[derive(Clone, Copy)]
 pub(crate) struct Advances<'a> {
     instance: &'a FaceInstance,
     hmtx: Metrics<'a>,
     glyph_count: u16,
     varied: bool,
+    hvar: Option<var::Metrics<'a>>,
 }
 
 impl Advances<'_> {
@@ -550,7 +557,8 @@ impl Advances<'_> {
         if !self.varied {
             return base;
         }
-        self.instance.varied_advance(glyph, base, scratch)
+        self.instance
+            .varied_advance(glyph, base, self.hvar.as_ref(), scratch)
     }
 }
 
@@ -668,11 +676,7 @@ impl FaceInstance {
                 _ => Vec::new(),
             }
         };
-        let hvar = scalars(
-            face.bytes(&face.tables.hvar)
-                .and_then(|t| var::Metrics::new(t).ok())
-                .map(|m| m.store),
-        );
+        let hvar = scalars(face.hvar().map(|m| m.store));
         let mvar = scalars(
             face.bytes(&face.tables.mvar)
                 .and_then(|t| Mvar::new(t).ok())
@@ -842,33 +846,48 @@ impl FaceInstance {
     /// default location, else O(r) with `HVAR`, else the glyph's outline
     /// load.
     pub fn advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
-        self.advances().get(glyph, scratch)
+        // As [`Advances::get`] reads it, without building the reader whole
+        // for one glyph.
+        let face = &self.0.face;
+        if glyph >= face.glyph_count {
+            return 0.0;
+        }
+        let base = f32::from(face.hmtx().advance(glyph));
+        if !self.varied() {
+            return base;
+        }
+        self.varied_advance(glyph, base, face.hvar().as_ref(), scratch)
     }
 
     /// What reading the instance's advances needs, found once for a
     /// caller that reads many, such as shaping. O(1).
     pub(crate) fn advances(&self) -> Advances<'_> {
         let face = &self.0.face;
+        let varied = self.varied();
         Advances {
             instance: self,
             hmtx: face.hmtx(),
             glyph_count: face.glyph_count,
-            varied: self.varied(),
+            varied,
+            hvar: if varied { face.hvar() } else { None },
         }
     }
 
     /// [`FaceInstance::advance`] of `glyph` away from the default
-    /// location, from its `hmtx` advance `base`, apart so that the default
-    /// location's read stays small. O(r) with `HVAR`, else the glyph's
-    /// outline load.
+    /// location, from its `hmtx` advance `base` and its face's `HVAR`,
+    /// apart so that the default location's read stays small. O(r) with
+    /// `HVAR`, else the glyph's outline load.
     #[inline(never)]
-    fn varied_advance(&self, glyph: u16, base: f32, scratch: &mut Scratch) -> f32 {
+    fn varied_advance(
+        &self,
+        glyph: u16,
+        base: f32,
+        hvar: Option<&var::Metrics>,
+        scratch: &mut Scratch,
+    ) -> f32 {
         let face = &self.0.face;
         let limit = self.limit();
-        if let Some(hvar) = face
-            .bytes(&face.tables.hvar)
-            .and_then(|t| var::Metrics::new(t).ok())
-        {
+        if let Some(hvar) = hvar {
             return (base + round(hvar.advance(glyph, &self.0.hvar))).clamp(0.0, limit);
         }
         if let Outlines::Glyf { .. } = face.outlines {
