@@ -16,9 +16,9 @@
 //! OpenType keeps the layout tables' variation data in `GDEF`. Lengths
 //! are unrounded.
 
-use super::layout::{self, coverage, offset16};
+use super::layout::{self, offset16};
 use super::var::Store;
-use super::{Error, Result, from, i16_at, slice, u16_at};
+use super::{Error, Result, from, slice, u16_at};
 
 /// A length constant of `MathConstants`, in table order: its two `UFWORD`
 /// minimum heights, then its 51 `MathValueRecord`s. The three percentages
@@ -174,6 +174,113 @@ pub enum Axis {
     Horizontal,
 }
 
+/// The big-endian 16-bit word at `at` of `data`, `None` past its end: the
+/// lookups' read, which, unlike [`u16_at`], builds no error to discard.
+/// O(1).
+#[inline]
+fn word(data: &[u8], at: usize) -> Option<u16> {
+    let pair = data.get(at..at.checked_add(2)?)?;
+    Some(u16::from_be_bytes([pair[0], pair[1]]))
+}
+
+/// The data at the 16-bit offset at `at` of `base`, `None` for a null
+/// offset or one past the end, as `offset16(base, at).ok().flatten()`.
+/// O(1).
+#[inline]
+fn subtable(base: &[u8], at: usize) -> Option<&[u8]> {
+    match word(base, at)? {
+        0 => None,
+        offset => base.get(usize::from(offset)..),
+    }
+}
+
+/// A coverage table, its format and count read once for every lookup.
+#[derive(Clone, Copy, Debug)]
+struct Coverage<'a> {
+    /// The table from its first glyph or range, past its format and count.
+    entries: &'a [u8],
+    count: u16,
+    /// Whether it lists ranges (format 2) rather than glyphs (format 1).
+    ranges: bool,
+}
+
+impl<'a> Coverage<'a> {
+    /// The coverage table `data`, `None` in a format other than 1 and 2 or
+    /// without a count, when it covers no glyph. O(1).
+    fn new(data: &'a [u8]) -> Option<Coverage<'a>> {
+        let ranges = match word(data, 0)? {
+            1 => false,
+            2 => true,
+            _ => return None,
+        };
+        Some(Coverage {
+            count: word(data, 2)?,
+            entries: data.get(4..)?,
+            ranges,
+        })
+    }
+
+    /// The coverage index of `glyph`, `None` when it is not covered or the
+    /// table is malformed: [`layout::coverage`]'s binary search, probe for
+    /// probe. The search takes the coverage's fields as arguments, so a
+    /// lookup inlined into another crate passes them in registers rather
+    /// than copying the coverage to memory. O(log c) for c entries.
+    #[inline]
+    fn index(&self, glyph: u16) -> Option<u16> {
+        if self.ranges {
+            range_index(self.entries, self.count, glyph)
+        } else {
+            glyph_index(self.entries, self.count, glyph)
+        }
+    }
+}
+
+/// The index of `glyph` among the first `count` glyphs of `glyphs`
+/// ([`Coverage::index`]). O(log c) for c glyphs.
+fn glyph_index(glyphs: &[u8], count: u16, glyph: u16) -> Option<u16> {
+    // In 32 bits, where (low + high) / 2 is layout::coverage's
+    // low + (high - low) / 2 and an entry's offset provably fits.
+    let (mut low, mut high) = (0u32, u32::from(count));
+    while low < high {
+        let middle = (low + high) / 2;
+        let found = word(glyphs, 2 * middle as usize)?;
+        if found < glyph {
+            low = middle + 1;
+        } else if found > glyph {
+            high = middle;
+        } else {
+            return u16::try_from(middle).ok();
+        }
+    }
+    None
+}
+
+/// The index of `glyph` in the first `count` range records of `ranges`
+/// ([`Coverage::index`]). O(log c) for c ranges.
+fn range_index(ranges: &[u8], count: u16, glyph: u16) -> Option<u16> {
+    // A range's first and last glyphs in one read, first << 16 | last,
+    // above `after` exactly when its first glyph is after `glyph`.
+    let after = u32::from(glyph) << 16 | 0xffff;
+    let (mut low, mut high) = (0u32, u32::from(count));
+    while low < high {
+        let middle = (low + high) / 2;
+        let at = 6 * middle as usize;
+        let range = ranges.get(at..at + 4)?;
+        let glyphs = u32::from_be_bytes([range[0], range[1], range[2], range[3]]);
+        if glyphs > after {
+            high = middle;
+        } else if glyph > glyphs as u16 {
+            low = middle + 1;
+        } else {
+            let start = (glyphs >> 16) as u16;
+            // An index past 16 bits matches nothing, as in HarfBuzz.
+            let index = u32::from(word(ranges, at + 4)?) + u32::from(glyph - start);
+            return u16::try_from(index).ok();
+        }
+    }
+    None
+}
+
 /// What turns the table's values into lengths at a size.
 #[derive(Clone, Copy, Debug)]
 struct Scale<'a> {
@@ -195,30 +302,61 @@ impl Scale<'_> {
     /// The `MathValueRecord` at `at` of `base`, its parent table, whose
     /// start its device offset counts from. O(r) for the delta set's r
     /// regions.
+    #[inline]
     fn value(&self, base: &[u8], at: usize) -> f32 {
-        let value = f32::from(i16_at(base, at).unwrap_or(0));
-        let delta = match u16_at(base, at + 2) {
-            Ok(0) | Err(_) => 0.0,
-            Ok(offset) => from(base, usize::from(offset)).map_or(0.0, |device| {
-                layout::device(
-                    device,
-                    self.ppem,
-                    self.upem,
-                    self.store.as_ref(),
-                    self.scalars,
-                )
-            }),
+        // Both fields in one read; a record the data's end cuts short
+        // keeps the value it holds, without a device table.
+        let (value, offset) = match base.get(at..at + 4) {
+            Some(record) => (
+                i16::from_be_bytes([record[0], record[1]]),
+                u16::from_be_bytes([record[2], record[3]]),
+            ),
+            None => (cut_short(base, at), 0),
         };
-        (value + delta) * self.factor
+        let value = f32::from(value);
+        match offset {
+            0 => value * self.factor,
+            offset => (value + self.device(base, offset)) * self.factor,
+        }
+    }
+
+    /// The delta, in font units, of the device table at `offset` of
+    /// `base`, 0 past its end. Cold, out of the lookups' line: device
+    /// tables are rare, none in Latin Modern Math's `MATH` table and 4 in
+    /// STIX Two Math's. O(r).
+    #[cold]
+    fn device(self, base: &[u8], offset: u16) -> f32 {
+        base.get(usize::from(offset)..).map_or(0.0, |device| {
+            layout::device(
+                device,
+                self.ppem,
+                self.upem,
+                self.store.as_ref(),
+                self.scalars,
+            )
+        })
     }
 }
 
+/// The value of the `MathValueRecord` at `at` of `base` that the data's
+/// end cuts short, 0 when it does not hold the whole value. Cold, as
+/// [`check`] accepts no table with one. O(1).
+#[cold]
+fn cut_short(base: &[u8], at: usize) -> i16 {
+    word(base, at).map_or(0, |value| value as i16)
+}
+
 /// A `MATH` table at a size and variation instance, read through its
-/// [`MathConstants`], [`MathGlyphInfo`], and [`MathVariants`].
+/// [`MathConstants`], [`MathGlyphInfo`], and [`MathVariants`]. It finds
+/// `MathGlyphInfo`'s italics correction, top accent attachment, extended
+/// shape coverage, and kern info tables once for every lookup.
 #[derive(Clone, Copy, Debug)]
 pub struct MathTable<'a> {
     constants: Option<&'a [u8]>,
-    glyph_info: Option<&'a [u8]>,
+    italics: Option<Indexed<'a>>,
+    accents: Option<Indexed<'a>>,
+    extended: Option<Coverage<'a>>,
+    kerns: Option<Indexed<'a>>,
     variants: Option<&'a [u8]>,
     scale: Scale<'a>,
 }
@@ -239,11 +377,17 @@ impl<'a> MathTable<'a> {
         } else {
             0
         };
-        let subtable = |at: usize| offset16(data, at).ok().flatten();
+        let info = subtable(data, 6);
+        let indexed = |at: usize| info.and_then(|info| Indexed::new(info, at));
         MathTable {
-            constants: subtable(4),
-            glyph_info: subtable(6),
-            variants: subtable(8),
+            constants: subtable(data, 4),
+            italics: indexed(0),
+            accents: indexed(2),
+            extended: info
+                .and_then(|info| subtable(info, 4))
+                .and_then(Coverage::new),
+            kerns: indexed(6),
+            variants: subtable(data, 8),
             scale: Scale {
                 factor: size / f32::from(upem),
                 ppem,
@@ -263,16 +407,13 @@ impl<'a> MathTable<'a> {
     }
 
     /// `MathGlyphInfo`, empty when the table has none. O(1).
+    #[inline]
     pub fn glyph_info(&self) -> MathGlyphInfo<'a> {
-        let part = |at: usize| {
-            self.glyph_info
-                .and_then(|info| offset16(info, at).ok().flatten())
-        };
         MathGlyphInfo {
-            italics: part(0),
-            accents: part(2),
-            extended: part(4),
-            kerns: part(6),
+            italics: self.italics,
+            accents: self.accents,
+            extended: self.extended,
+            kerns: self.kerns,
             scale: self.scale,
         }
     }
@@ -334,18 +475,18 @@ pub struct MathConstants<'a> {
 impl MathConstants<'_> {
     /// The percentage scripts scale down by. O(1).
     pub fn script_percent_scale_down(&self) -> i16 {
-        i16_at(self.data, 0).unwrap_or(0)
+        word(self.data, 0).map_or(0, |value| value as i16)
     }
 
     /// The percentage second-level scripts scale down by. O(1).
     pub fn script_script_percent_scale_down(&self) -> i16 {
-        i16_at(self.data, 2).unwrap_or(0)
+        word(self.data, 2).map_or(0, |value| value as i16)
     }
 
     /// The height of a radical degree's bottom, in percent of the
     /// radical's height. O(1).
     pub fn radical_degree_bottom_raise_percent(&self) -> i16 {
-        i16_at(self.data, CONSTANTS_SIZE - 2).unwrap_or(0)
+        word(self.data, CONSTANTS_SIZE - 2).map_or(0, |value| value as i16)
     }
 
     /// The length `constant`. O(r) for its delta set's r regions.
@@ -354,29 +495,54 @@ impl MathConstants<'_> {
         if index < 2 {
             return self
                 .scale
-                .units(u16_at(self.data, 4 + 2 * index).unwrap_or(0));
+                .units(word(self.data, 4 + 2 * index).unwrap_or(0));
         }
         self.scale.value(self.data, FIRST_RECORD + 4 * (index - 2))
     }
 }
 
-/// Where `glyph`'s record lies in `table`, a coverage offset, a count,
-/// and records of `size` bytes: `None` for a glyph the coverage does not
-/// cover, or covers past the count. O(log c) for c covered glyphs.
-fn covered(table: &[u8], glyph: u16, size: usize) -> Option<usize> {
-    let coverage_table = offset16(table, 0).ok().flatten()?;
-    let index = coverage(coverage_table, glyph)?;
-    (index < u16_at(table, 2).ok()?).then_some(4 + size * usize::from(index))
+/// A table of a coverage offset, a count, and records the coverage
+/// indexes: an italics correction, top accent attachment, or kern info
+/// table, with its coverage and count read once for every lookup.
+#[derive(Clone, Copy, Debug)]
+struct Indexed<'a> {
+    /// The table, which its records' offsets count from.
+    table: &'a [u8],
+    coverage: Coverage<'a>,
+    count: u16,
+}
+
+impl<'a> Indexed<'a> {
+    /// The table at the 16-bit offset at `at` of `parent`, `None` when it,
+    /// its coverage, or its count is absent or the coverage's format is
+    /// unknown, when no glyph has a record. O(1).
+    fn new(parent: &'a [u8], at: usize) -> Option<Indexed<'a>> {
+        let table = subtable(parent, at)?;
+        Some(Indexed {
+            table,
+            coverage: Coverage::new(subtable(table, 0)?)?,
+            count: word(table, 2)?,
+        })
+    }
+
+    /// Where `glyph`'s record of `size` bytes lies in the table: `None`
+    /// for a glyph the coverage does not cover, or covers past the count.
+    /// O(log c) for c covered glyphs.
+    #[inline]
+    fn record(&self, glyph: u16, size: usize) -> Option<usize> {
+        let index = self.coverage.index(glyph)?;
+        (index < self.count).then_some(4 + size * usize::from(index))
+    }
 }
 
 /// `MathGlyphInfo`: italics corrections, top accent attachments,
 /// extended shapes, and math kerning.
 #[derive(Clone, Copy, Debug)]
 pub struct MathGlyphInfo<'a> {
-    italics: Option<&'a [u8]>,
-    accents: Option<&'a [u8]>,
-    extended: Option<&'a [u8]>,
-    kerns: Option<&'a [u8]>,
+    italics: Option<Indexed<'a>>,
+    accents: Option<Indexed<'a>>,
+    extended: Option<Coverage<'a>>,
+    kerns: Option<Indexed<'a>>,
     scale: Scale<'a>,
 }
 
@@ -385,7 +551,7 @@ impl<'a> MathGlyphInfo<'a> {
     /// r).
     pub fn italic_correction(&self, glyph: u16) -> f32 {
         self.italics
-            .and_then(|table| Some(self.scale.value(table, covered(table, glyph, 4)?)))
+            .and_then(|italics| Some(self.scale.value(italics.table, italics.record(glyph, 4)?)))
             .unwrap_or(0.0)
     }
 
@@ -394,9 +560,9 @@ impl<'a> MathGlyphInfo<'a> {
     /// [`FaceInstance::advance`](crate::face::FaceInstance::advance) gives
     /// it, scaled. O(log c + r).
     pub fn top_accent_attachment(&self, glyph: u16, advance: f32) -> f32 {
-        if let Some(table) = self.accents {
-            if let Some(at) = covered(table, glyph, 4) {
-                return self.scale.value(table, at);
+        if let Some(accents) = self.accents {
+            if let Some(at) = accents.record(glyph, 4) {
+                return self.scale.value(accents.table, at);
             }
         }
         advance * self.scale.factor / 2.0
@@ -405,28 +571,25 @@ impl<'a> MathGlyphInfo<'a> {
     /// Whether `glyph` is an extended shape. O(log c).
     pub fn is_extended_shape(&self, glyph: u16) -> bool {
         self.extended
-            .is_some_and(|table| coverage(table, glyph).is_some())
+            .is_some_and(|extended| extended.index(glyph).is_some())
     }
 
     /// The kern list of `glyph` at `corner`, `None` when it has none.
     /// O(log c).
+    #[inline]
     pub fn kern(&self, glyph: u16, corner: Corner) -> Option<MathKern<'a>> {
-        let table = self.kerns?;
-        let record = covered(table, glyph, 8)?;
-        let offset = u16_at(table, record + 2 * corner as usize).ok()?;
-        if offset == 0 {
-            return None;
-        }
-        let data = from(table, usize::from(offset)).ok()?;
+        let kerns = self.kerns?;
+        let data = subtable(kerns.table, kerns.record(glyph, 8)? + 2 * corner as usize)?;
         Some(MathKern {
             data,
-            heights: usize::from(u16_at(data, 0).ok()?),
+            heights: word(data, 0)?,
             scale: self.scale,
         })
     }
 
     /// The kern of `glyph` at `corner` for `height`, 0 when it has no kern
     /// list there ([`MathKern::at`]). O(log c + log h × r) for h heights.
+    #[inline]
     pub fn kern_at(&self, glyph: u16, corner: Corner, height: f32) -> f32 {
         self.kern(glyph, corner).map_or(0.0, |kern| kern.at(height))
     }
@@ -437,20 +600,20 @@ impl<'a> MathGlyphInfo<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct MathKern<'a> {
     data: &'a [u8],
-    heights: usize,
+    heights: u16,
     scale: Scale<'a>,
 }
 
 impl MathKern<'_> {
     /// The number of correction heights. O(1).
     pub fn height_count(&self) -> usize {
-        self.heights
+        usize::from(self.heights)
     }
 
     /// Correction height `index`, of [`MathKern::height_count`], 0 past
     /// them. O(r).
     pub fn height(&self, index: usize) -> f32 {
-        if index >= self.heights {
+        if index >= usize::from(self.heights) {
             return 0.0;
         }
         self.scale.value(self.data, 2 + 4 * index)
@@ -458,27 +621,32 @@ impl MathKern<'_> {
 
     /// Kern value `index`, of one more than the heights, 0 past them. O(r).
     pub fn value(&self, index: usize) -> f32 {
-        if index > self.heights {
+        if index > usize::from(self.heights) {
             return 0.0;
         }
-        self.scale.value(self.data, 2 + 4 * (self.heights + index))
+        self.scale
+            .value(self.data, 2 + 4 * (usize::from(self.heights) + index))
     }
 
     /// The kern at `height`: the value after the last correction height
     /// at or below it, by binary search over the heights, so the first
     /// value below the first height and the last at or above the last.
     /// O(log h × r) for h heights.
+    #[inline]
     pub fn at(&self, height: f32) -> f32 {
-        let (mut low, mut high) = (0, self.heights);
+        let (mut low, mut high) = (0, u32::from(self.heights));
         while low < high {
-            let middle = low + (high - low) / 2;
-            if self.height(middle) <= height {
+            let middle = (low + high) / 2;
+            // Height `middle`, of the heights, as `height` reads it.
+            if self.scale.value(self.data, 2 + 4 * middle as usize) <= height {
                 low = middle + 1;
             } else {
                 high = middle;
             }
         }
-        self.value(low)
+        // Value `low`, of one more than the heights, as `value` reads it.
+        let index = u32::from(self.heights) + low;
+        self.scale.value(self.data, 2 + 4 * index as usize)
     }
 }
 
@@ -493,29 +661,22 @@ pub struct MathVariants<'a> {
 impl<'a> MathVariants<'a> {
     /// The least two connecting parts of an assembly overlap. O(1).
     pub fn min_connector_overlap(&self) -> f32 {
-        self.scale.units(u16_at(self.data, 0).unwrap_or(0))
+        self.scale.units(word(self.data, 0).unwrap_or(0))
     }
 
     /// The construction of `glyph` along `axis`, `None` when it has none.
     /// O(log c).
     pub fn construction(&self, glyph: u16, axis: Axis) -> Option<MathGlyphConstruction<'a>> {
-        let vertical = u16_at(self.data, 6).ok()?;
+        let vertical = word(self.data, 6)?;
         let (coverage_at, count, offsets) = match axis {
             Axis::Vertical => (2, vertical, 10),
-            Axis::Horizontal => (
-                4,
-                u16_at(self.data, 8).ok()?,
-                10 + 2 * usize::from(vertical),
-            ),
+            Axis::Horizontal => (4, word(self.data, 8)?, 10 + 2 * usize::from(vertical)),
         };
-        let coverage_table = offset16(self.data, coverage_at).ok().flatten()?;
-        let index = coverage(coverage_table, glyph).filter(|&index| index < count)?;
-        let offset = u16_at(self.data, offsets + 2 * usize::from(index)).ok()?;
-        if offset == 0 {
-            return None;
-        }
+        let index = Coverage::new(subtable(self.data, coverage_at)?)?
+            .index(glyph)
+            .filter(|&index| index < count)?;
         Some(MathGlyphConstruction {
-            data: from(self.data, usize::from(offset)).ok()?,
+            data: subtable(self.data, offsets + 2 * usize::from(index))?,
             scale: self.scale,
         })
     }
@@ -539,7 +700,7 @@ pub struct MathGlyphConstruction<'a> {
 
 impl<'a> MathGlyphConstruction<'a> {
     pub fn variant_count(&self) -> u16 {
-        u16_at(self.data, 2).unwrap_or(0)
+        word(self.data, 2).unwrap_or(0)
     }
 
     /// Size variant `index`. O(1).
@@ -549,8 +710,8 @@ impl<'a> MathGlyphConstruction<'a> {
         }
         let at = 4 + 4 * usize::from(index);
         Some(Variant {
-            glyph: u16_at(self.data, at).ok()?,
-            advance: self.scale.units(u16_at(self.data, at + 2).ok()?),
+            glyph: word(self.data, at)?,
+            advance: self.scale.units(word(self.data, at + 2)?),
         })
     }
 
@@ -563,7 +724,7 @@ impl<'a> MathGlyphConstruction<'a> {
     /// The glyph assembly, `None` when it has none. O(1).
     pub fn assembly(&self) -> Option<GlyphAssembly<'a>> {
         Some(GlyphAssembly {
-            data: offset16(self.data, 0).ok().flatten()?,
+            data: subtable(self.data, 0)?,
             scale: self.scale,
         })
     }
@@ -597,7 +758,7 @@ impl<'a> GlyphAssembly<'a> {
     }
 
     pub fn part_count(&self) -> u16 {
-        u16_at(self.data, 4).unwrap_or(0)
+        word(self.data, 4).unwrap_or(0)
     }
 
     /// Part `index`. O(1).
@@ -606,7 +767,7 @@ impl<'a> GlyphAssembly<'a> {
             return None;
         }
         let at = 6 + 10 * usize::from(index);
-        let field = |offset: usize| u16_at(self.data, at + offset).ok();
+        let field = |offset: usize| word(self.data, at + offset);
         Some(GlyphPart {
             glyph: field(0)?,
             start_connector: self.scale.units(field(2)?),
@@ -1652,6 +1813,36 @@ mod tests {
                 table.stretch(glyph, Axis::Vertical, f32::NAN),
                 Stretched::Unchanged
             ));
+        }
+    }
+
+    #[test]
+    fn searches_coverage_tables_probe_for_probe_as_layout_does() {
+        let mut tables = vec![
+            coverage1(&[2, 5, 9, 14, 20, 27, 35]),
+            coverage1(&[9, 2, 35, 5, 20, 14, 27]),
+            coverage1(&[4, 4, 4, 8, 8]),
+            coverage1(&[]),
+            coverage2(&[(2, 4, 0), (8, 8, 3), (10, 15, 4), (30, 40, 10)]),
+            coverage2(&[(30, 40, 0), (2, 4, 11), (10, 15, 14), (8, 8, 20)]),
+            coverage2(&[(0, 9, 65_530), (10, 12, 1)]),
+            coverage2(&[(2, 4, 0), (20, 10, 3), (30, 40, 4)]),
+            coverage2(&[(40, 65_533, 0), (65_534, 65_535, 70)]),
+            [0, 3, 0, 1, 0, 5].to_vec(),
+        ];
+        // Each table cut short at every length.
+        for whole in tables.clone() {
+            tables.extend((0..whole.len()).map(|length| whole[..length].to_vec()));
+        }
+        for table in &tables {
+            for glyph in (0..=50).chain(65_530..=65_535) {
+                let index = Coverage::new(table).and_then(|coverage| coverage.index(glyph));
+                assert_eq!(
+                    index,
+                    layout::coverage(table, glyph),
+                    "{table:?}, glyph {glyph}"
+                );
+            }
         }
     }
 
