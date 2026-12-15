@@ -10,8 +10,9 @@
 //! Encoding and the charset; collects stem hints (`hstem`, `vstem`, their
 //! `hm` forms, and `hintmask`'s masks) for grid fitting, dropping them for
 //! a negative width other than an edge hint's −20 or −21 or more than 96
-//! stems, and clamping the rest to the glyph's bounds; skips `cntrmask`
-//! and `dotsection`; and evaluates CFF2's `blend` against the instance's
+//! stems, and clamping the rest to the glyph's bounds; skips `cntrmask`,
+//! and `dotsection` with the stack left as it was, as HarfBuzz skips it;
+//! and evaluates CFF2's `blend` against the instance's
 //! region scalars under the item variation data `vsindex` selects. The
 //! deprecated arithmetic and storage operators fail the glyph, as in
 //! HarfBuzz.
@@ -550,11 +551,10 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
         }
     }
 
-    /// The escaped operator `12 op` over `s`, its operands: `dotsection`,
-    /// which does nothing, or a flex as its two curves.
+    /// The escaped operator `12 op` over `s`, its operands: a flex as its
+    /// two curves.
     fn escape(&mut self, op: u8, s: &[f32]) -> Result<()> {
         match (op, s.len()) {
-            (0, _) => {}
             (35, 13) => {
                 self.curve_by(s[0..6].try_into().expect("six"));
                 self.curve_by(s[6..12].try_into().expect("six"));
@@ -756,8 +756,14 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
                 12 => {
                     let b1 = *code.get(at).ok_or(truncated)?;
                     at += 1;
-                    self.escape(b1, stack.args())?;
-                    stack.clear();
+                    // `dotsection` does nothing and leaves its operands to
+                    // the next operator, so a `seac` endchar after it
+                    // composes, as in HarfBuzz; TN 5177 marks it as
+                    // clearing the stack.
+                    if b1 != 0 {
+                        self.escape(b1, stack.args())?;
+                        stack.clear();
+                    }
                 }
                 _ => return Err(Error::Malformed("charstring operator")),
             }
@@ -1181,6 +1187,11 @@ pub mod tests {
         );
         // 6 items, 7 in each component, and two searches of 40 entries.
         assert_eq!(work(&table, false, 1), 6 + 2 * 7 + 2 * 40);
+        // dotsection keeps the operands for endchar, as in HarfBuzz.
+        charstrings[2] = code(&[n(100), n(200), n(65), n(66), vec![12, 0, 14]]);
+        let table = cff1(&charstrings, &[], &[]);
+        let (dotted, _) = run(&table, false, 2, &[]).unwrap();
+        assert_eq!(dotted, commands);
         // A seac naming a code no glyph has fails, its work counted.
         charstrings[1] = code(&[n(100), n(200), n(65), n(193), vec![14]]);
         let table = cff1(&charstrings, &[], &[]);

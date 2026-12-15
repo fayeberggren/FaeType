@@ -73,12 +73,6 @@ const EXCEPTIONS: &[(&str, &[u16], &str)] = &[
         &[],
         NO_METRICS,
     ),
-    (
-        "harfbuzz/cff1_seac_dotsection.otf",
-        &[3],
-        "dotsection clears the stack before endchar, so FæType composes no seac; HarfBuzz \
-         keeps the operands and composes one",
-    ),
 ];
 
 /// A face without tables OpenType requires.
