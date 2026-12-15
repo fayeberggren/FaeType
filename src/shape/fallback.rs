@@ -4,7 +4,7 @@
 //! and combining classes, and the widths of space characters the font
 //! draws with its space glyph.
 
-use crate::face::{Extents, FaceInstance, Scratch};
+use crate::face::{Advances, Extents, FaceInstance, Scratch};
 use crate::tables::kern::Kern;
 use crate::tables::layout::flag;
 use crate::unicode::props::GeneralCategory;
@@ -411,6 +411,8 @@ pub fn kern(t: &Tables, kern: &Kern, buffer: &mut Buffer, mask: u32) {
 /// outlines in.
 pub struct ShapeFont<'a> {
     pub instance: &'a FaceInstance,
+    /// The instance's advances, found once for the run.
+    pub(crate) advances: Advances<'a>,
     /// The direction the run asked for, before any native reversal.
     pub direction: Direction,
     pub scratch: Scratch,
@@ -421,7 +423,7 @@ impl ShapeFont<'_> {
     /// The advance of `glyph` in font units. O(as the instance's
     /// advance).
     pub fn advance(&mut self, glyph: u16) -> i32 {
-        self.instance.advance(glyph, &mut self.scratch) as i32
+        self.advances.get(glyph, &mut self.scratch) as i32
     }
 
     /// The extents of `glyph`. O(the outline's points).

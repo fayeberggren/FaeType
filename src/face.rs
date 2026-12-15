@@ -412,9 +412,9 @@ impl Face {
         )
     }
 
+    /// `hmtx`, checked when the face opened. O(1).
     fn hmtx(&self) -> Metrics<'_> {
-        Metrics::new(&self.data[self.tables.hmtx.clone()], self.hhea.metrics)
-            .expect("checked when the face opened")
+        Metrics::checked(&self.data[self.tables.hmtx.clone()], self.hhea.metrics)
     }
 
     fn vmtx(&self) -> Option<Metrics<'_>> {
@@ -462,6 +462,8 @@ struct Instance {
     face: Arc<Face>,
     /// Normalized 2.14 coordinates, one per axis.
     coords: Vec<i32>,
+    /// Whether any coordinate is off the default.
+    varied: bool,
     hash: u64,
     /// Region scalars of `HVAR`, `MVAR`, and CFF2's stores.
     hvar: Vec<f32>,
@@ -472,6 +474,35 @@ struct Instance {
     layout: OnceLock<Vec<f32>>,
     /// Grid fitting's per-face metrics, on the first fitted glyph.
     fit: OnceLock<Globals>,
+}
+
+/// What reading an instance's advances needs: its face's `hmtx`, checked
+/// when the face opened, and glyph count, and whether the instance is off
+/// the default location.
+#[derive(Clone, Copy)]
+pub(crate) struct Advances<'a> {
+    instance: &'a FaceInstance,
+    hmtx: Metrics<'a>,
+    glyph_count: u16,
+    varied: bool,
+}
+
+impl Advances<'_> {
+    /// The advance of `glyph`, as [`FaceInstance::advance`] gives it.
+    /// O(1) at the default location, else as that.
+    #[inline]
+    pub(crate) fn get(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
+        // A glyph past `maxp`'s count, which `cmap` or a substitution may
+        // name, advances nothing, as in HarfBuzz.
+        if glyph >= self.glyph_count {
+            return 0.0;
+        }
+        let base = f32::from(self.hmtx.advance(glyph));
+        if !self.varied {
+            return base;
+        }
+        self.instance.varied_advance(glyph, base, scratch)
+    }
 }
 
 /// What an outline load reuses.
@@ -589,6 +620,7 @@ impl FaceInstance {
         FaceInstance(Arc::new(Instance {
             face,
             coords,
+            varied,
             hash,
             hvar,
             mvar,
@@ -655,7 +687,7 @@ impl FaceInstance {
     }
 
     fn varied(&self) -> bool {
-        self.0.coords.iter().any(|&coord| coord != 0)
+        self.0.varied
     }
 
     /// The glyph of `c`. O(log s).
@@ -666,19 +698,31 @@ impl FaceInstance {
     /// The horizontal advance of `glyph` in font units: `hmtx`'s, plus
     /// `HVAR`'s delta, or else the phantom points' at the instance,
     /// rounded halves up as HarfBuzz rounds it and clamped to ±16 em; 0
-    /// for a glyph past `maxp`'s count. O(r) with `HVAR`, else the glyph's
-    /// outline load.
+    /// for a glyph past `maxp`'s count. O(1) at the default location,
+    /// else O(r) with `HVAR`, else the glyph's outline load.
     pub fn advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
+        self.advances().get(glyph, scratch)
+    }
+
+    /// What reading the instance's advances needs, found once for a
+    /// caller that reads many, such as shaping. O(1).
+    pub(crate) fn advances(&self) -> Advances<'_> {
         let face = &self.0.face;
-        // A glyph past `maxp`'s count, which `cmap` or a substitution may
-        // name, advances nothing, as in HarfBuzz.
-        if glyph >= face.glyph_count {
-            return 0.0;
+        Advances {
+            instance: self,
+            hmtx: face.hmtx(),
+            glyph_count: face.glyph_count,
+            varied: self.varied(),
         }
-        let base = f32::from(face.hmtx().advance(glyph));
-        if !self.varied() {
-            return base;
-        }
+    }
+
+    /// [`FaceInstance::advance`] of `glyph` away from the default
+    /// location, from its `hmtx` advance `base`, apart so that the default
+    /// location's read stays small. O(r) with `HVAR`, else the glyph's
+    /// outline load.
+    #[inline(never)]
+    fn varied_advance(&self, glyph: u16, base: f32, scratch: &mut Scratch) -> f32 {
+        let face = &self.0.face;
         let limit = self.limit();
         if let Some(hvar) = face
             .bytes(&face.tables.hvar)

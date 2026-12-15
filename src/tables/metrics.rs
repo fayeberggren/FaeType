@@ -93,6 +93,14 @@ impl<'a> Metrics<'a> {
         Ok(Metrics { data, long })
     }
 
+    /// The table of `long` long metrics in `data`, which [`Metrics::new`]
+    /// accepted before, as a face that checked it when it opened reads
+    /// it: without checking it again. O(1).
+    pub(crate) fn checked(data: &'a [u8], long: u16) -> Metrics<'a> {
+        debug_assert!(Metrics::new(data, long).is_ok());
+        Metrics { data, long }
+    }
+
     /// The advance of `glyph`. O(1).
     pub fn advance(&self, glyph: u16) -> u16 {
         let index = glyph.min(self.long - 1);

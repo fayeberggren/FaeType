@@ -208,6 +208,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
         .collect();
     let mut font = ShapeFont {
         instance,
+        advances: instance.advances(),
         direction: run.direction,
         scratch: Scratch::default(),
         upem: i32::from(face.units_per_em()),
