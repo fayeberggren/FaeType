@@ -47,7 +47,7 @@ configuration.
 | Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and the style properties that change shaping; colour and decoration changes that split only glyph runs; styles by face chain or by family list through discovery; breaking with the line limit and its ellipsis; re-breaking from cached runs; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | — |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
-| Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, the overlap test | — |
+| Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, which match the CPU executor bit for bit on the test corpus on an AMD Radeon RX 9070 XT and have run on no other device, the overlap test | — |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans | Drawing a path's strips and spans into a caller's buffer on the CPU |
 | SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; each runs the `tests/simd.rs` corpus byte for byte like the scalar reference, NEON on a Cortex-A76 (RK3588S) | — |
 | Atlas | `atlas` | `GlyphCache`: keys for filled paths, glyphs, and pictures by image; packing; eviction | Key parts for foreground colour, stroke style, and SVG pictures by document, size, and scale |
@@ -1090,8 +1090,13 @@ lowered. What the rows count beyond their names:
   out-of-bounds accesses, and operations Vulkan leaves undefined or poison,
   runs each sequence's plan and matches `CpuRasterizer`'s cells and coverage
   bit for bit on the raster tests' shapes, strips, random overlapping
-  contours, a two-sequence batch, and real glyphs; no device runs the kernels
-  in the tests.
+  contours, a two-sequence batch, and real glyphs. Opt-in device tests
+  ([Testing](testing.md#run-the-gpu-kernels-on-a-device)) record the same
+  plans on a real GPU's compute-only queue, each batch only after the
+  interpreter has run it to its end without an out-of-bounds access, and
+  match the same cells and coverage bit for bit: on an AMD Radeon RX 9070 XT
+  (RADV 26.3.2, Linux 7.3.8), all 180 batches, 7553 jobs, with no kernel log
+  message; no other device has run them.
 - **Colour glyphs:** googlefonts/color-fonts' COLRv1 test fonts, static and
   variable, with and without a `ClipList`, every glyph at the default and each
   axis extreme, against an `f64` evaluation of the COLR rendering rules of the

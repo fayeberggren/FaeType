@@ -32,11 +32,69 @@ To regenerate the committed Unicode and language-tag tables from the fetched
 data, run `cargo run -p ucd-gen`. With `--check`, it writes nothing and fails
 when a committed table differs from what the data gives.
 
+## Run the GPU kernels on a device
+
+Three ignored unit tests run the GPU executor's kernels on a real GPU and
+compare their cells and coverage with the CPU executor's, bit for bit.
+`cargo test` skips them. To run them, name the GPU's DRM render node:
+
+```sh
+FAETYPE_TEST_GPU=/dev/dri/renderD128 cargo test --release --lib raster::gpu::tests::device -- --ignored --test-threads=1
+```
+
+`/sys/class/drm/renderD*/device` links each node to its PCI device. Without
+`FAETYPE_TEST_GPU`, each test prints a line ending in
+`not run: FAETYPE_TEST_GPU names no render node` and passes.
+
+| Test | Runs |
+|---|---|
+| `device_1_runs_kernels_without_loops` | A kernel that does nothing, then one that copies input words and the push constants into the scratch, each with the kernels' bindings between an upload, a clear, and a copy back |
+| `device_2_matches_the_cpu_on_one_small_batch` | Step 1, then one batch of a 16 px and an 8 px job |
+| `device_3_matches_the_cpu_on_the_corpus` | Steps 1 and 2, then every batch of the interpreter tests |
+
+To watch a first run step by step, run one test at a time, in order, by
+appending `--exact raster::gpu::tests::device::<test>`.
+
+The tests need `spirv-val`, which must accept every module they submit.
+They load the Vulkan driver straight from its manifest in
+`/etc/vulkan/icd.d`, `/usr/local/share/vulkan/icd.d`, or
+`/usr/share/vulkan/icd.d`, without the Khronos loader or any layer. The
+device needs Vulkan 1.3, `VK_EXT_physical_device_drm`,
+`VK_KHR_global_priority`, a queue family with compute and without graphics
+that takes `LOW` priority, `robustBufferAccess`, and `synchronization2`.
+
+They bound what they can do to the GPU and the desktop on it:
+
+- The interpreter runs each batch before the device does. The batch goes
+  to the device only when every invocation ends within the interpreter's
+  step limit without an out-of-bounds access, a race, or an operation Vulkan
+  leaves undefined, and matches the CPU. A batch above 2²⁸ interpreted
+  instructions, or a dispatch above 128 workgroups, fails the test before
+  it reaches the device.
+- Work goes to one queue of the compute-only family, never to the graphics
+  queue a compositor renders on. Its `LOW` priority only orders its jobs
+  after others still waiting for the hardware.
+- A submission that has not finished 500 ms after it started, a failed
+  submission, or a lost device aborts the process, and a watchdog thread
+  aborts it when any call into the driver outlives its limit. Nothing in
+  the process can stop a hung job on the GPU: the kernel driver's job
+  timeout resets the queue, 2 s on amdgpu, per queue where the firmware
+  supports it.
+
+Run them cut off from the desktop session, with `WAYLAND_DISPLAY`,
+`WAYLAND_SOCKET`, `DISPLAY`, and `XAUTHORITY` unset, so neither the tests
+nor the driver can reach a display server, and check `journalctl -k` after
+each test. If it shows a new timeout, ring reset, GPU reset, page fault, or
+`MES` failure, stop and reboot before you use the GPU for anything
+demanding: on Linux 7.3's amdgpu the firmware can stay unresponsive after
+a reset that reported success, and a full reset leaves freed video memory
+uncleared until a reboot.
+
 ## Suites
 
 | Suite | Checks | Data |
 |---|---|---|
-| Unit tests (`src/`) | Each module's behaviour; the GPU kernels' SPIR-V through `spirv-val` and an interpreter, against the CPU executor; the shared cache's strike files in temporary directories, with publisher processes and a process that never opens the cache run as child processes of the test binary, the latter watched through inotify | `tests/fonts/`; `harfbuzz` and `katex` where the Test data table names a unit test, printing `not run` when absent |
+| Unit tests (`src/`) | Each module's behaviour; the GPU kernels' SPIR-V through `spirv-val` and an interpreter, against the CPU executor, and, when asked for, on a device ([above](#run-the-gpu-kernels-on-a-device)); the device tests' Vulkan structure layouts and enumerants, driver-manifest reading, and echo kernel, and their watchdog's abort in a child process of the test binary; the shared cache's strike files in temporary directories, with publisher processes and a process that never opens the cache run as child processes of the test binary, the latter watched through inotify | `tests/fonts/`; `harfbuzz` and `katex` where the Test data table names a unit test, printing `not run` when absent |
 | `tests/unicode.rs` | `src/unicode/` against the UCD conformance files | `ucd` |
 | `tests/compression.rs` | DEFLATE, zlib, gzip, and Brotli streams, whole and in pieces | `pngsuite`, `brotli`, the derived `gzip` streams |
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
