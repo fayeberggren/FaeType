@@ -189,6 +189,10 @@ fn span(
     let shift = grid.shift;
     let first = (ya >> shift).max(0);
     let last = (((yb - 1) >> shift) + 1).min(grid.rows as i32);
+    if first >= last {
+        // Above or below the raster's rows, where its x is never taken.
+        return;
+    }
     // x at `y` on the line, exact: xa + ⌊(y − ya) dx / dy⌋ and the
     // remainder, xa at its start and xb at its end.
     let (dx, dy) = (i64::from(xb) - i64::from(xa), i64::from(yb) - i64::from(ya));
@@ -207,7 +211,8 @@ fn span(
     let mut top = (first << shift).max(ya);
     let (mut x, mut r) = x_at(top);
     for row in first..last {
-        let bottom = ((row + 1) << shift).min(yb);
+        // In 64 bits, as a row past the last line's end may pass 2³¹.
+        let bottom = (i64::from(row + 1) << shift).min(i64::from(yb)) as i32;
         let (next, next_r) = x_at(bottom);
         let oy = row << shift;
         hits.push(Hit {
@@ -593,6 +598,28 @@ mod tests {
                 assembled(&bowl, 520, 280, false, rule),
                 rasterize(520, 280, rule, false, &bowl)
             );
+            // A polygon reaching past the top and bottom of its raster,
+            // whose walks are clipped to its rows, single-sampled and
+            // supersampled, and a triangle wholly above it.
+            for factor in [1, 4] {
+                let (w, h) = (300 * 256 * factor, 200 * 256 * factor);
+                let mut past = polygon(&[
+                    [10 * 256 * factor, 50 * 256 * factor],
+                    [150 * 256 * factor, -70 * 256 * factor],
+                    [w - 5 * 256 * factor, 120 * 256 * factor],
+                    [170 * 256 * factor, h + 60 * 256 * factor],
+                ]);
+                past.extend(polygon(&[
+                    [10 * 256 * factor, -900 * 256 * factor],
+                    [290 * 256 * factor, -300 * 256 * factor],
+                    [30 * 256 * factor, -100 * 256 * factor],
+                ]));
+                let supersample = factor == 4;
+                assert_eq!(
+                    assembled(&past, 300, 200, supersample, rule),
+                    rasterize(300, 200, rule, supersample, &past)
+                );
+            }
             // Overlapping circles, supersampled.
             let pair = [
                 circle(130.0, 150.0, 120.0, 200, true, 4),
