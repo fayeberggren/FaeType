@@ -644,20 +644,21 @@ fn sizes(word: u64, lanes: u64) -> [u32; 2] {
 /// at `y_start`, as [`read_flags`] sized them ([`deltas`]). Sums wrap as
 /// an `i32`. O(p) for p points.
 fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>) {
-    let (mut sums, mut at, mut long) = ([0i32; 2], [0, y_start], [0; 2]);
+    let (mut sums, mut long) = ([0i32; 2], [0; 2]);
+    let mut bytes = [streams.iter(), streams[y_start..].iter()];
     let base = points.len();
     points.resize(base + flags.len(), [0.0, 0.0]);
     for (point, &flag) in points[base..].iter_mut().zip(flags) {
         // A read past the streams, which their sizes rule out, leaves the
         // sums as the deltas before it moved them.
-        let _ = deltas(streams, &mut at, flag, &mut long, &mut sums);
+        let _ = deltas(&mut bytes, flag, &mut long, &mut sums);
         *point = sums.map(|sum| sum as f32);
     }
 }
 
-/// Moves `sums`, the x and y sums, by the deltas of the point of `flag`
-/// from `bytes`, the x delta at `at[0]` and the y delta at `at[1]`,
-/// moving past them: each, when its short bit is set, a byte added, or
+/// Moves `sums`, the x and y sums, by the deltas of the point of `flag`,
+/// the x delta from the first of `bytes` and the y delta from the second,
+/// reading past them: each, when its short bit is set, a byte added, or
 /// subtracted when its same-or-positive bit is clear; else none when that
 /// bit marks it the same; else a word added, whose magnitude it adds to
 /// the axis's `long`; the four bits are matched at once. `None`, the sums
@@ -665,23 +666,15 @@ fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>)
 /// which [`read_flags`]'s sizes rule out for the streams they size. O(1).
 #[inline(always)]
 fn deltas<S: Sum>(
-    bytes: &[u8],
-    at: &mut [usize; 2],
+    bytes: &mut [std::slice::Iter<u8>; 2],
     flag: u8,
     long: &mut [u64; 2],
     sums: &mut [S; 2],
 ) -> Option<()> {
-    let ([x, y], [long_x, long_y], [sum_x, sum_y]) = (at, long, sums);
-    let byte = |at: &mut usize| {
-        let value = *bytes.get(*at)?;
-        *at += 1;
-        Some(value)
-    };
-    let word = |at: &mut usize, long: &mut u64| {
-        let &[high, low] = bytes.get(*at..*at + 2)? else {
-            return None;
-        };
-        *at += 2;
+    let ([x, y], [long_x, long_y], [sum_x, sum_y]) = (bytes, long, sums);
+    let byte = |bytes: &mut std::slice::Iter<u8>| bytes.next().copied();
+    let word = |bytes: &mut std::slice::Iter<u8>, long: &mut u64| {
+        let (&high, &low) = (bytes.next()?, bytes.next()?);
         let value = i16::from_be_bytes([high, low]);
         *long += u64::from(value.unsigned_abs());
         Some(value)
@@ -891,7 +884,7 @@ fn draw_streams<const KEPT: bool>(
     mapping: &Mapping,
     out: &mut std::slice::IterMut<Command>,
 ) -> Option<[u64; 2]> {
-    let (mut at, mut long) = ([0, x_size], [0, 0]);
+    let (mut bytes, mut long) = ([streams.iter(), streams[x_size..].iter()], [0, 0]);
     let (mut sums, mut kept) = ([0i32; 2], [shift as f32, 0.0]);
     // The point of `flag`, the next one; a macro, so that its sums and
     // stream positions stay the loop's own variables, which a closure
@@ -899,10 +892,10 @@ fn draw_streams<const KEPT: bool>(
     macro_rules! point {
         ($flag:expr) => {{
             if KEPT {
-                deltas(streams, &mut at, $flag, &mut long, &mut kept)?;
+                deltas(&mut bytes, $flag, &mut long, &mut kept)?;
                 kept
             } else {
-                deltas(streams, &mut at, $flag, &mut long, &mut sums)?;
+                deltas(&mut bytes, $flag, &mut long, &mut sums)?;
                 [sums[0] as f32 + shift as f32, sums[1] as f32]
             }
         }};
