@@ -572,6 +572,29 @@ impl Context<'_, '_> {
         Some((None, skipped))
     }
 
+    /// Whether matching a rule's `input`, `count` glyphs with the first,
+    /// fails at its first value, tested at the glyph [`Context::first_input`]
+    /// found as `ahead`, charged as the match is; `false` when it may
+    /// match. O(log n) for a class or coverage.
+    fn fails_first(
+        &mut self,
+        ahead: Option<(Option<u16>, usize)>,
+        count: usize,
+        input: &Sequence,
+    ) -> bool {
+        let Some((glyph, skipped)) = ahead else {
+            return false;
+        };
+        if input.is_empty() || glyph.is_some_and(|glyph| input.matches_glyph(&self.t, 0, glyph)) {
+            return false;
+        }
+        // A rule too long, or past the budget, is not matched.
+        if count <= MAX_CONTEXT && self.buffer.successful {
+            self.buffer.charge(skipped);
+        }
+        true
+    }
+
     /// Matches the `count - 1` glyphs of `input` after `idx`, recording
     /// the positions; on a match, the end of the match and the total of
     /// the components of the matched glyphs; otherwise the end of the
@@ -929,6 +952,8 @@ impl Context<'_, '_> {
                 else {
                     return Ok(false);
                 };
+                // Where the rules' second glyphs are tested, found once.
+                let mut ahead = None;
                 for r in 0..usize::from(u16_at(set, 0)?) {
                     let Some(rule) = layout::offset16(set, 2 + 2 * r)? else {
                         continue;
@@ -940,7 +965,12 @@ impl Context<'_, '_> {
                     let inputs = glyphs.saturating_sub(1);
                     let values = crate::tables::slice(rule, 4, 2 * inputs)?;
                     let records = crate::tables::slice(rule, 4 + 2 * inputs, 4 * records)?;
-                    if self.context_rule(glyphs, &Sequence { kind, values }, records) {
+                    let input = Sequence { kind, values };
+                    let ahead = *ahead.get_or_insert_with(|| self.first_input());
+                    if self.fails_first(ahead, input.len() + 1, &input) {
+                        continue;
+                    }
+                    if self.context_rule(glyphs, &input, records) {
                         return Ok(true);
                     }
                 }
@@ -998,6 +1028,9 @@ impl Context<'_, '_> {
                 else {
                     return Ok(false);
                 };
+                // Where the rules' second input glyphs are tested, found
+                // once.
+                let mut ahead = None;
                 for r in 0..usize::from(u16_at(set, 0)?) {
                     let Some(rule) = layout::offset16(set, 2 + 2 * r)? else {
                         continue;
@@ -1012,22 +1045,27 @@ impl Context<'_, '_> {
                     let back = array(&mut at, 0)?;
                     let glyphs = usize::from(u16_at(rule, at)?);
                     let input = array(&mut at, 1)?;
-                    let ahead = array(&mut at, 0)?;
+                    let lookahead = array(&mut at, 0)?;
                     let record_count = usize::from(u16_at(rule, at)?);
                     let records = crate::tables::slice(rule, at + 2, 4 * record_count)?;
+                    let input = Sequence {
+                        kind: kinds[1],
+                        values: input,
+                    };
+                    let first = *ahead.get_or_insert_with(|| self.first_input());
+                    if self.fails_first(first, input.len() + 1, &input) {
+                        continue;
+                    }
                     let applied = self.chain_rule(
                         glyphs,
                         &Sequence {
                             kind: kinds[0],
                             values: back,
                         },
-                        &Sequence {
-                            kind: kinds[1],
-                            values: input,
-                        },
+                        &input,
                         &Sequence {
                             kind: kinds[2],
-                            values: ahead,
+                            values: lookahead,
                         },
                         records,
                     );
