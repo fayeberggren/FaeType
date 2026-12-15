@@ -11,9 +11,10 @@
 //! `hm` forms, and `hintmask`'s masks) for grid fitting, dropping them for
 //! a negative width other than an edge hint's −20 or −21 or more than 96
 //! stems, and clamping the rest to the glyph's bounds; skips `cntrmask`,
-//! and `dotsection` with the stack left as it was, as HarfBuzz skips it;
-//! and evaluates CFF2's `blend` against the instance's
-//! region scalars under the item variation data `vsindex` selects. The
+//! and `dotsection`, which leaves the stack as it was in CFF and clears it
+//! in CFF2, as in HarfBuzz; and evaluates CFF2's `blend` against the
+//! instance's region scalars under the item variation data `vsindex`
+//! selects. The
 //! deprecated arithmetic and storage operators fail the glyph, as in
 //! HarfBuzz.
 //!
@@ -756,12 +757,14 @@ impl<'s, 'p, 'o, 'h> Machine<'s, 'p, 'o, 'h> {
                 12 => {
                     let b1 = *code.get(at).ok_or(truncated)?;
                     at += 1;
-                    // `dotsection` does nothing and leaves its operands to
-                    // the next operator, so a `seac` endchar after it
-                    // composes, as in HarfBuzz; TN 5177 marks it as
-                    // clearing the stack.
+                    // `dotsection` does nothing; in CFF it leaves its
+                    // operands to the next operator, so a `seac` endchar
+                    // after it composes, and in CFF2 it clears them, as in
+                    // HarfBuzz. TN 5177 marks it as clearing the stack.
                     if b1 != 0 {
                         self.escape(b1, stack.args())?;
+                        stack.clear();
+                    } else if cff2 {
                         stack.clear();
                     }
                 }
@@ -1187,11 +1190,26 @@ pub mod tests {
         );
         // 6 items, 7 in each component, and two searches of 40 entries.
         assert_eq!(work(&table, false, 1), 6 + 2 * 7 + 2 * 40);
-        // dotsection keeps the operands for endchar, as in HarfBuzz.
+        // dotsection keeps the operands for endchar, as in HarfBuzz; in
+        // CFF2 it clears them, so a line after it takes only the operands
+        // that follow.
         charstrings[2] = code(&[n(100), n(200), n(65), n(66), vec![12, 0, 14]]);
         let table = cff1(&charstrings, &[], &[]);
         let (dotted, _) = run(&table, false, 2, &[]).unwrap();
         assert_eq!(dotted, commands);
+        let line = code(&[
+            n(0),
+            n(0),
+            vec![21],
+            n(100),
+            n(0),
+            vec![12, 0],
+            n(0),
+            n(100),
+            vec![5],
+        ]);
+        let (cleared, _) = run(&cff2(&[vec![], line]), true, 1, &[]).unwrap();
+        assert_eq!(cleared[1], Command::Line([0.0, 100.0]));
         // A seac naming a code no glyph has fails, its work counted.
         charstrings[1] = code(&[n(100), n(200), n(65), n(193), vec![14]]);
         let table = cff1(&charstrings, &[], &[]);
