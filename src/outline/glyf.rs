@@ -616,6 +616,13 @@ fn draw<const KEPT: bool>(
     mapping: &Mapping,
     pen: &mut Pen,
 ) {
+    // Every point lies in a contour, so a glyph with none draws nothing,
+    // and one with any closes the pen's open contour first, as a move
+    // would.
+    if points.is_empty() {
+        return;
+    }
+    pen.close();
     let start = pen.len();
     // A contour draws a move, at most a command per point, and a close.
     let slots = pen.slots(points.len() + 2 * ends.len());
@@ -1237,6 +1244,52 @@ pub mod tests {
         assert_eq!(
             out[1],
             Command::Quad([a, 0.0], [implied, 100.0 * scale * 0.5])
+        );
+    }
+
+    #[test]
+    fn closes_the_pens_open_contour_only_to_draw() {
+        let square = simple_glyph(
+            &[vec![
+                (0, 0, true),
+                (0, 10, true),
+                (10, 10, true),
+                (10, 0, true),
+            ]],
+            false,
+        );
+        let (glyf, loca, hmtx) = tables(&[square, vec![]]);
+        let source = Source {
+            glyf: &glyf,
+            loca: Loca::new(&loca, false, 2).unwrap(),
+            hmtx: Metrics::new(&hmtx, 2).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+        let mut out = Vec::new();
+        let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+        let mut work = Work::new(MAX_WORK);
+        let mut scratch = Scratch::default();
+        // The empty glyph leaves the open contour open; the square closes
+        // it before its own.
+        pen.move_to([5.0, 5.0]);
+        outline(&source, 1, &[], &mut scratch, &mut pen, &mut work).unwrap();
+        assert_eq!(pen.len(), 1);
+        outline(&source, 0, &[], &mut scratch, &mut pen, &mut work).unwrap();
+        pen.close();
+        assert_eq!(
+            out,
+            [
+                Command::Move([5.0, 5.0]),
+                Command::Close,
+                Command::Move([0.0, 0.0]),
+                Command::Line([0.0, 10.0]),
+                Command::Line([10.0, 10.0]),
+                Command::Line([10.0, 0.0]),
+                Command::Line([0.0, 0.0]),
+                Command::Close,
+            ]
         );
     }
 

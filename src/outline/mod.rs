@@ -206,19 +206,18 @@ impl<'a> Pen<'a> {
     }
 
     /// `count` slots after the commands, each [`Command::Close`], for a
-    /// decoder that bounds its commands beforehand to write whole contours
-    /// of mapped points into, each a store into a slice where a push
-    /// checks for room; [`Pen::keep`] then keeps those it wrote. The pen's
-    /// open contour, if any, is closed first. O(count).
-    pub fn slots(&mut self, count: usize) -> &mut [Command] {
-        self.close();
+    /// decoder that bounds its commands beforehand and closes the pen's
+    /// open contour first, to write whole contours of mapped points into,
+    /// each a store into a slice where a push checks for room;
+    /// [`Pen::keep`] then keeps those it wrote. O(count).
+    pub(crate) fn slots(&mut self, count: usize) -> &mut [Command] {
         let start = self.out.len();
         self.out.resize(start + count, Command::Close);
         &mut self.out[start..]
     }
 
     /// Keeps the buffer's first `len` commands. O(1).
-    pub fn keep(&mut self, len: usize) {
+    pub(crate) fn keep(&mut self, len: usize) {
         self.out.truncate(len);
     }
 }
