@@ -2212,28 +2212,24 @@ mod tests {
             let d = sub(w[1], w[0]);
             lengths.push(lengths[lengths.len() - 1] + d[0].hypot(d[1]));
         }
-        // How far an end at `length` may reach past the exact end beyond
-        // the margin: h sin δ where it is too near a vertex to cut across
-        // the curve's direction, else nothing.
-        let reach = |length: f64| {
+        // How far past the exact end the stroke of a dash ending at
+        // `length`, or starting there when `ahead`, may reach beyond the
+        // margin: h sin δ where the dash's own piece of the chord the end
+        // lies on is too short to cut across the curve's direction, δ the
+        // angle between that chord and the direction, else nothing.
+        let reach = |length: f64, ahead: bool| {
             let direction = unit(cubic_at(&cubic, at_length(length)).1);
-            let i = (1..vertices.len() - 1)
-                .min_by(|&a, &b| {
-                    (lengths[a] - length)
-                        .abs()
-                        .total_cmp(&(lengths[b] - length).abs())
-                })
-                .unwrap();
-            let sin = |a: V, b: V| {
-                let c = unit(sub(b, a));
-                (direction[0] * c[1] - direction[1] * c[0]).abs()
-            };
-            let sin = sin(vertices[i - 1], vertices[i]).max(sin(vertices[i], vertices[i + 1]));
-            if h * sin >= 0.5 * (lengths[i] - length).abs() {
-                h * sin
+            let j = (0..vertices.len() - 1)
+                .find(|&j| lengths[j] <= length && length < lengths[j + 1])
+                .unwrap_or(vertices.len() - 2);
+            let chord = unit(sub(vertices[j + 1], vertices[j]));
+            let sin = (direction[0] * chord[1] - direction[1] * chord[0]).abs();
+            let piece = if ahead {
+                lengths[j + 1] - length
             } else {
-                0.0
-            }
+                length - lengths[j]
+            };
+            if h * sin >= 0.5 * piece { h * sin } else { 0.0 }
         };
         // Checks the butt end of `contours` across the curve at the dash
         // length `length`, its stroke behind or ahead of it.
@@ -2241,11 +2237,18 @@ mod tests {
             let t = at_length(length);
             let (point, derivative) = cubic_at(&cubic, t);
             let (along, across) = (unit(derivative), normal(unit(derivative)));
-            let reach = margin + reach(length);
+            // Only the side past the end, which the stroke must not
+            // cover, takes the reach.
+            let past = margin + reach(length, ahead);
+            let (behind, beyond) = if ahead {
+                (past, margin)
+            } else {
+                (margin, past)
+            };
             for i in 0..=20 {
                 let u = -h + margin + (2.0 * (h - margin)) * f64::from(i) / 20.0;
                 let q = add(point, scale(across, u));
-                let (before, after) = (sub(q, scale(along, reach)), add(q, scale(along, reach)));
+                let (before, after) = (sub(q, scale(along, behind)), add(q, scale(along, beyond)));
                 assert_eq!(winding(contours, before) != 0, !ahead, "{length} {u}");
                 assert_eq!(winding(contours, after) != 0, ahead, "{length} {u}");
             }
