@@ -122,34 +122,48 @@ const SEQUENCES: [&[u32]; 103] = [
     &[0x11601, 0x1163A],
 ];
 
-/// The sequences in the order of their first characters, the shortest
-/// first of those that share it, sorted on first use. O(s log s) once
-/// for s sequences.
-fn by_first() -> &'static [&'static [u32]] {
-    static SORTED: OnceLock<Vec<&'static [u32]>> = OnceLock::new();
+/// The script of a sequence: its first character's.
+fn script_of(sequence: &[u32]) -> Option<Script> {
+    char::from_u32(sequence[0]).map(|c| props::get(c).script)
+}
+
+/// The sequences with their scripts, in the order of their scripts and
+/// first characters, the shortest first of those that share both, sorted
+/// on first use. O(s log s) once for s sequences.
+fn sorted() -> &'static [(Script, &'static [u32])] {
+    static SORTED: OnceLock<Vec<(Script, &'static [u32])>> = OnceLock::new();
     SORTED.get_or_init(|| {
-        let mut sorted = SEQUENCES.to_vec();
-        sorted.sort_by_key(|sequence| (sequence[0], sequence.len()));
+        let mut sorted: Vec<(Script, &[u32])> = SEQUENCES
+            .iter()
+            .filter_map(|&sequence| Some((script_of(sequence)?, sequence)))
+            .collect();
+        sorted.sort_by_key(|&(script, sequence)| (script as u16, sequence[0], sequence.len()));
         sorted
     })
 }
 
-/// The shortest sequence of `script` that `infos` start with: a sequence
-/// is of its first character's script. O(log s + the sequences that
-/// start with the first character).
-fn sequence_at(infos: &[GlyphInfo], script: Script) -> Option<&'static [u32]> {
+/// The sequences of `script`, in the order of their first characters.
+/// O(log s).
+fn of_script(script: Script) -> &'static [(Script, &'static [u32])] {
+    let all = sorted();
+    let start = all.partition_point(|&(of, _)| (of as u16) < script as u16);
+    let count = all[start..].partition_point(|&(of, _)| of == script);
+    &all[start..start + count]
+}
+
+/// The shortest of `sequences`, those of one script by first character,
+/// that `infos` start with. O(log s + the sequences that start with the
+/// first character).
+fn sequence_at(
+    sequences: &[(Script, &'static [u32])],
+    infos: &[GlyphInfo],
+) -> Option<&'static [u32]> {
     let first = infos.first()?.codepoint;
-    let sorted = by_first();
-    let start = sorted.partition_point(|sequence| sequence[0] < first);
-    let mut group = sorted[start..]
+    let start = sequences.partition_point(|&(_, sequence)| sequence[0] < first);
+    sequences[start..]
         .iter()
-        .take_while(|sequence| sequence[0] == first)
-        .peekable();
-    group.peek()?;
-    if char::from_u32(first).map(|c| props::get(c).script) != Some(script) {
-        return None;
-    }
-    group
+        .take_while(|&&(_, sequence)| sequence[0] == first)
+        .map(|&(_, sequence)| sequence)
         .find(|sequence| {
             infos.len() >= sequence.len()
                 && infos
@@ -157,7 +171,6 @@ fn sequence_at(infos: &[GlyphInfo], script: Script) -> Option<&'static [u32]> {
                     .zip(sequence.iter())
                     .all(|(info, &c)| info.codepoint == c)
         })
-        .copied()
 }
 
 /// Puts a dotted circle before the last character of each listed
@@ -165,9 +178,10 @@ fn sequence_at(infos: &[GlyphInfo], script: Script) -> Option<&'static [u32]> {
 /// circle takes the cluster and mask of the character after it. O(n ×
 /// (log s + the sequences that start with a character)).
 pub fn insert_dotted_circles(buffer: &mut Buffer, script: Script) {
+    let sequences = of_script(script);
     let count = buffer.len();
-    let Some(first) =
-        (0..count.saturating_sub(1)).find(|&at| sequence_at(&buffer.info[at..], script).is_some())
+    let Some(first) = (0..count.saturating_sub(1))
+        .find(|&at| sequence_at(sequences, &buffer.info[at..]).is_some())
     else {
         // No sequence is in the run: the pass would copy it unchanged.
         return;
@@ -175,7 +189,7 @@ pub fn insert_dotted_circles(buffer: &mut Buffer, script: Script) {
     buffer.clear_output();
     buffer.next_glyphs(first);
     while buffer.idx + 1 < buffer.len() && buffer.successful {
-        let Some(sequence) = sequence_at(&buffer.info[buffer.idx..], script) else {
+        let Some(sequence) = sequence_at(sequences, &buffer.info[buffer.idx..]) else {
             buffer.next_glyph();
             continue;
         };
