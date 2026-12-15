@@ -6,31 +6,38 @@
 //! only 0 and one sign s. On the entry's own 24.8 polygons, with exact
 //! integer arithmetic:
 //!
-//! 1. **Crossings.** A Shamos–Hoey sweep reports whether any two edges
-//!    cross or touch, other than consecutive edges of one contour at their
-//!    shared point. When no two contours' bounding boxes meet, each
-//!    contour is swept alone, for its self-intersections only.
-//! 2. **Nesting.** Without crossings the contours nest. For each pair
-//!    where one bounding box contains the other, a half-open ray cast from
-//!    the inner contour's first point decides containment; a contour's
-//!    parent is its smallest container.
-//! 3. **Winding.** The winding just inside a contour is its parent's plus
+//! 1. **Chains.** Points are ordered by y, then x. Each contour's edges of
+//!    positive length split into monotone chains, the longest runs of
+//!    consecutive edges that all rise in that order or all fall, each kept
+//!    rising. Two edges of one chain share no point but the one consecutive
+//!    edges share, since each spans its own stretch of the order.
+//! 2. **Crossings.** A sweep over the chains' y extents pairs every two
+//!    whose bounding boxes meet, and walks the two together along the
+//!    order, testing each two of their edges whose stretches overlap: a
+//!    point two edges share lies in both stretches, so no two edges that
+//!    meet go untested. Any two that cross or touch, other than consecutive
+//!    edges of one contour at their shared point, set the flag.
+//! 3. **Nesting.** Without crossings the contours nest. For each pair where
+//!    one bounding box contains the other, a half-open ray cast from the
+//!    inner contour's first point decides containment; it crosses at most
+//!    one edge of each chain of the outer, found by binary search. A
+//!    contour's parent is its smallest container.
+//! 4. **Winding.** The winding just inside a contour is its parent's plus
 //!    its orientation, the sign of its shoelace area. The outline overlaps
 //!    unless every such winding is 0 or one sign s.
 //!
-//! The sweep's active list, the box comparisons, and the nesting step
-//! are quadratic at worst, so the test counts its work as it goes, each
-//! part before doing it, and once that would pass its limit answers that
-//! the outline overlaps, which is always safe: a supersampled entry is
-//! exact for any winding.
+//! The sweep's pairs, their walks, and the nesting step are quadratic at
+//! worst, so the test counts its work as it goes, each part before doing
+//! it, and once that would pass its limit answers that the outline
+//! overlaps, which is always safe: a supersampled entry is exact for any
+//! winding.
 
 use super::flatten::Polygons;
 
 /// The most work one overlap test may spend, as [`overlaps_within`]
 /// counts it: 2²⁴. The heaviest glyph of the test data's real fonts at
-/// 4096 px per em, a flag of color-fonts' noto_flags CFF build (glyph
-/// 1042), spends 1,703,340, mostly sorting the 89,526 sweep events of its
-/// 44,763 points.
+/// 4096 px per em, glyph 12056 of color-fonts' noto_flags CFF build,
+/// spends 165,639, about a hundredth of it.
 pub const MAX_WORK: u64 = 1 << 24;
 
 type P = [i32; 2];
@@ -51,88 +58,51 @@ fn within(a: P, b: P, p: P) -> bool {
         && p[1] <= a[1].max(b[1])
 }
 
-/// An edge: its points in contour order, the same ordered left to right
-/// (by x, then y) for the sweep, the least and greatest y of its points,
-/// its contour, and its place among the contour's `count` edges.
-#[derive(Clone, Copy, Debug)]
-struct Edge {
-    start: P,
-    end: P,
-    left: P,
-    right: P,
-    low: i32,
-    high: i32,
-    contour: u32,
-    index: u32,
-    count: u32,
-}
+/// The sign bit of an `i32`, flipped in a key so that its coordinates
+/// compare as unsigned words in the order of the signed values.
+const SIGN: u32 = 1 << 31;
 
-impl Edge {
-    /// The edge from `start` to `end`, which differ. O(1).
-    fn new(start: P, end: P, contour: u32, index: u32, count: u32) -> Edge {
-        let (left, right) = if start < end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        Edge {
-            start,
-            end,
-            left,
-            right,
-            low: start[1].min(end[1]),
-            high: start[1].max(end[1]),
-            contour,
-            index,
-            count,
-        }
-    }
-
-    /// Whether `other` follows or precedes it in its contour, and if so
-    /// their shared point and the two other ends.
-    fn neighbor(&self, other: &Edge) -> Option<(P, P, P)> {
-        if self.contour != other.contour {
-            return None;
-        }
-        let next = |index: u32, count: u32| if index + 1 == count { 0 } else { index + 1 };
-        if next(self.index, self.count) == other.index {
-            Some((self.end, self.start, other.end))
-        } else if next(other.index, other.count) == self.index {
-            Some((other.end, other.start, self.end))
-        } else {
-            None
-        }
-    }
-}
-
-/// Whether two edges cross or touch, other than consecutive edges at their
-/// shared point, which touch elsewhere only when one folds back along the
-/// other; edges whose bounding boxes are apart share no point. O(1).
+/// A point's key: its y in the high word and its x in the low, so keys
+/// compare as the points do in the chains' order, by y, then x. O(1).
 #[inline(always)]
-fn meet(e: &Edge, f: &Edge) -> bool {
-    if e.right[0] < f.left[0] || f.right[0] < e.left[0] || e.high < f.low || f.high < e.low {
-        return false;
-    }
-    if let Some((shared, a, b)) = e.neighbor(f) {
-        // A two-edge contour has each edge before the other: both ends are
-        // shared, and the edges lie on each other.
-        if e.count == 2 {
-            return true;
-        }
-        let along = |k: usize| i64::from(a[k]) - i64::from(shared[k]);
-        let ahead = |k: usize| i64::from(b[k]) - i64::from(shared[k]);
-        return orient(shared, a, b) == 0 && along(0) * ahead(0) + along(1) * ahead(1) > 0;
-    }
-    let (a, b, c, d) = (e.start, e.end, f.start, f.end);
-    let (d1, d2) = (orient(c, d, a), orient(c, d, b));
-    let (d3, d4) = (orient(a, b, c), orient(a, b, d));
-    if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) {
-        return true;
-    }
-    (d1 == 0 && within(c, d, a))
-        || (d2 == 0 && within(c, d, b))
-        || (d3 == 0 && within(a, b, c))
-        || (d4 == 0 && within(a, b, d))
+fn key([x, y]: P) -> u64 {
+    u64::from(y as u32 ^ SIGN) << 32 | u64::from(x as u32 ^ SIGN)
+}
+
+/// The point of `key`. O(1).
+#[inline(always)]
+fn point(key: u64) -> P {
+    [
+        (key as u32 ^ SIGN) as i32,
+        ((key >> 32) as u32 ^ SIGN) as i32,
+    ]
+}
+
+/// A monotone chain: the keys of its points in rising order at
+/// `start..end` of the test's keys, its least and greatest x as keys'
+/// low words, its least and greatest y as their high words, and the
+/// chains of its contour that share its first point and its last.
+#[derive(Clone, Copy, Debug)]
+struct Chain {
+    start: u32,
+    end: u32,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    low: u32,
+    high: u32,
+}
+
+/// A contour: its first point, its shoelace area, its chains' range in
+/// the test's chains, its edges of positive length, and the box of its
+/// points in keys' words, empty without edges.
+struct Contour {
+    first: Option<P>,
+    area: i64,
+    chains: (u32, u32),
+    edges: u32,
+    bounds: [u32; 4],
 }
 
 /// The test's work so far, and the most it may spend.
@@ -159,160 +129,198 @@ pub fn overlaps(outline: &Polygons) -> bool {
 
 /// Whether `outline`'s contours overlap, true too once the test's work
 /// would pass `limit`, and the work it spent, a stopped test's including
-/// the charge that passed the limit. A unit is a point read for the boxes
-/// and the edge counts, a pair of boxes compared, a sweep event and a step
-/// of its sort ([`sweep_cost`]), charged before any edge is built, an
-/// active edge passed at each event, a point of the areas, a box tested
-/// as a container, an edge a ray crosses or passes, and a step of sorting
-/// the contours and taking their windings. It holds 20 bytes a contour
-/// until the sweeps' charge passes, and only then about 72 bytes an edge,
-/// 88 where its events take 128 bits, and 76 a contour. O(min(s log s +
-/// s × a + c² + k × s, `limit`)) for s edges, at most a active at once in
-/// the sweep, c contours, whose bounding boxes are compared pairwise, and
-/// k pairs of nested boxes.
+/// the charge that passed the limit. A unit is a point or a contour read
+/// for the chains and areas, a step of sorting the chains by their least
+/// y ([`sort_cost`]), an active chain the sweep passes at each chain, a
+/// step of the binary searches that bound a walk of two long chains and
+/// an edge the walk may pass, a box tested as a container, a chain a
+/// containment ray passes with the steps of its search, and a step of
+/// sorting the contours and taking their windings. It holds at most 24
+/// bytes a point and 8 a contour, and about 56 a chain, which the points
+/// read bound. O(min(s + k
+/// log k + k × a + w + c² + n × k' log s, `limit`)) for s edges, k chains,
+/// at most a whose y extents span one y, the w edges of their walks, c
+/// contours, and n pairs of nested boxes whose outer has k' chains.
 pub fn overlaps_within(outline: &Polygons, limit: u64) -> (bool, u64) {
     let mut budget = Budget { spent: 0, limit };
     let overlap = test(outline, &mut budget);
     (overlap, budget.spent)
 }
 
+/// The steps of sorting `n` items, counted as n (⌊log₂ n⌋ + 2). O(1).
+fn sort_cost(n: u64) -> u64 {
+    n * (1 + u64::from(bits(n)))
+}
+
+/// The bits a value up to `max` takes. O(1).
+fn bits(max: u64) -> u32 {
+    u64::BITS - max.leading_zeros()
+}
+
 /// [`overlaps_within`]'s test, true once `budget` would pass its limit.
 /// O(as for [`overlaps_within`]).
 fn test(outline: &Polygons, budget: &mut Budget) -> bool {
-    let count = outline.ends.len();
-    // The boxes, and the edges of positive length counted, not yet built:
-    // all of them, and the sweeps of each contour alone.
-    if !budget.charge((outline.points.len() + count) as u64) {
+    if !budget.charge((outline.points.len() + outline.ends.len()) as u64) {
         return true;
     }
-    // Each contour's bounding box and edges.
-    let mut boxes: Vec<([i32; 4], u32)> = Vec::with_capacity(count);
-    let (mut total, mut apart) = (0, 0);
-    for points in outline.contours() {
-        let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-        let mut edges = 0;
-        let mut last = points.last().copied();
-        for &point in points {
-            let [x, y] = point;
+    match shape(outline) {
+        Some(shape) => crossing(&shape, budget) || miswound(&shape, budget),
+        // Two edges, there and back, lie on each other.
+        None => true,
+    }
+}
+
+/// An outline's monotone chains, their keys, and its contours.
+struct Shape {
+    keys: Vec<u64>,
+    chains: Vec<Chain>,
+    contours: Vec<Contour>,
+}
+
+/// 1. The chains of `outline`, with each contour's area and box; `None`
+///    when a contour has two edges, which lie on each other. O(p) for p
+///    points.
+fn shape(outline: &Polygons) -> Option<Shape> {
+    let points = outline.points.len();
+    let mut keys = Vec::with_capacity(2 * points);
+    let mut chains: Vec<Chain> = Vec::with_capacity(points.min(64));
+    let mut contours = Vec::with_capacity(outline.ends.len());
+    for contour in outline.contours() {
+        let first_chain = chains.len() as u32;
+        let (area, edges) = chain(contour, &mut keys, &mut chains)?;
+        let mut bounds = [u32::MAX, u32::MAX, 0, 0];
+        for chain in &chains[first_chain as usize..] {
             bounds = [
-                bounds[0].min(x),
-                bounds[1].min(y),
-                bounds[2].max(x),
-                bounds[3].max(y),
+                bounds[0].min(chain.x0),
+                bounds[1].min(chain.y0),
+                bounds[2].max(chain.x1),
+                bounds[3].max(chain.y1),
             ];
-            edges += u32::from(last != Some(point));
-            last = Some(point);
         }
-        total += u64::from(edges);
-        apart += sweep_cost(u64::from(edges));
-        boxes.push((bounds, edges));
+        contours.push(Contour {
+            first: contour.first().copied(),
+            area,
+            chains: (first_chain, chains.len() as u32),
+            edges,
+            bounds,
+        });
     }
-    // 1. Crossings, all contours together when any two boxes meet.
-    let meets =
-        |a: &[i32; 4], b: &[i32; 4]| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
-    let mut any_meet = false;
-    for i in 0..count {
-        if !budget.charge((count - i - 1) as u64) {
-            return true;
-        }
-        let a = &boxes[i].0;
-        if boxes[i + 1..].iter().any(|(b, _)| meets(a, b)) {
-            any_meet = true;
-            break;
-        }
-    }
-    // The sweeps' events and their sorts, before any edge is built.
-    if !budget.charge(if any_meet { sweep_cost(total) } else { apart }) {
+    Some(Shape {
+        keys,
+        chains,
+        contours,
+    })
+}
+
+/// 2. Whether two edges of `shape` cross or touch, other than consecutive
+///    edges of a contour at their shared point, by a sweep down the
+///    chains' least y that walks each chain with those before it that
+///    reach its y and whose boxes meet its; true too once `budget` would
+///    pass its limit. O(k log k + k × a + w) for k chains, at most a
+///    spanning one y, and the w edges of their walks.
+fn crossing(shape: &Shape, budget: &mut Budget) -> bool {
+    let Shape { keys, chains, .. } = shape;
+    if !budget.charge(sort_cost(chains.len() as u64)) {
         return true;
     }
-    // Each contour's edges in turn, its first point to the next and its
-    // last back to the first, those of no length left out.
-    let mut edges: Vec<Edge> = Vec::with_capacity(total as usize);
-    let mut ranges = Vec::with_capacity(count);
-    for ((contour, points), &(_, n)) in outline.contours().enumerate().zip(&boxes) {
-        let first = edges.len();
-        if let Some(&point) = points.first() {
-            let mut start = point;
-            for &end in points[1..].iter().chain([&point]) {
-                if start != end {
-                    let index = (edges.len() - first) as u32;
-                    edges.push(Edge::new(start, end, contour as u32, index, n));
-                }
-                start = end;
-            }
-        }
-        ranges.push(first..edges.len());
-    }
-    let mut events = Vec::new();
-    if any_meet {
-        if sweep(&edges, &mut events, budget) {
-            return true;
-        }
-    } else if ranges
+    let mut order: Vec<u64> = chains
         .iter()
-        .any(|range| sweep(&edges[range.clone()], &mut events, budget))
-    {
-        return true;
-    }
-    // 2. Nesting: the smallest container of each contour, by area.
-    if !budget.charge(outline.points.len() as u64) {
-        return true;
-    }
-    let areas: Vec<i64> = outline
-        .contours()
-        .map(|points| {
-            let Some(&first) = points.first() else {
-                return 0;
-            };
-            let mut from = first.map(i64::from);
-            let mut area = 0;
-            for &point in points[1..].iter().chain([&first]) {
-                let [x1, y1] = point.map(i64::from);
-                area += from[0] * y1 - x1 * from[1];
-                from = [x1, y1];
-            }
-            area
-        })
+        .enumerate()
+        .map(|(index, chain)| u64::from(chain.y0) << 32 | index as u64)
         .collect();
+    order.sort_unstable();
+    // Each active chain's greatest y, least and greatest x, and index.
+    let mut active: Vec<[u32; 4]> = Vec::with_capacity(chains.len().min(64));
+    for &entry in &order {
+        let index = entry as u32;
+        let chain = chains[index as usize];
+        if !budget.charge(active.len() as u64) {
+            return true;
+        }
+        let mut at = 0;
+        while at < active.len() {
+            let [y1, x0, x1, other] = active[at];
+            if y1 < chain.y0 {
+                active.swap_remove(at);
+                continue;
+            }
+            if x0 <= chain.x1 && chain.x0 <= x1 {
+                let with = &chains[other as usize];
+                let ka = &keys[with.start as usize..with.end as usize];
+                let kb = &keys[chain.start as usize..chain.end as usize];
+                if walk(ka, kb, with.low == index, with.high == index, budget) {
+                    return true;
+                }
+            }
+            at += 1;
+        }
+        active.push([chain.y1, chain.x0, chain.x1, index]);
+    }
+    false
+}
+
+/// 3–4. Whether the windings just inside `shape`'s contours, which nest
+///    without crossings, take a value other than 0 and one sign; true too
+///    once `budget` would pass its limit. O(c² + n × k' log e) for c
+///    contours and n pairs of nested boxes whose outer has k' chains of e
+///    points at most.
+fn miswound(shape: &Shape, budget: &mut Budget) -> bool {
+    let Shape {
+        keys,
+        chains,
+        contours,
+    } = shape;
+    let count = contours.len();
+    // 3. Nesting: the smallest container of each contour, by area.
     let mut parent: Vec<Option<usize>> = vec![None; count];
-    for (inner, points) in outline.contours().enumerate() {
-        let Some(&v) = points.first() else {
+    for (inner, contour) in contours.iter().enumerate() {
+        let Some(v) = contour.first else {
             continue;
         };
         if !budget.charge(count as u64) {
             return true;
         }
-        let b = &boxes[inner].0;
-        for outer in 0..count {
-            let a = &boxes[outer].0;
+        // The inner contour's box; a single point without edges.
+        let b = if contour.edges > 0 {
+            contour.bounds
+        } else {
+            let k = key(v);
+            let [x, y] = [k as u32, (k >> 32) as u32];
+            [x, y, x, y]
+        };
+        for (outer, container) in contours.iter().enumerate() {
+            let a = &container.bounds;
             let contains =
                 outer != inner && a[0] <= b[0] && a[1] <= b[1] && b[2] <= a[2] && b[3] <= a[3];
             if !contains {
                 continue;
             }
-            let ring = &edges[ranges[outer].clone()];
-            if !budget.charge(ring.len() as u64) {
+            let (first, end) = container.chains;
+            let rays = u64::from(end - first) * (1 + u64::from(bits(container.edges.into())));
+            if !budget.charge(rays) {
                 return true;
             }
-            if !inside(ring, v) {
+            if !inside(keys, &chains[first as usize..end as usize], v) {
                 continue;
             }
-            if parent[inner].is_none_or(|current| areas[outer].abs() < areas[current].abs()) {
+            if parent[inner]
+                .is_none_or(|current| container.area.abs() < contours[current].area.abs())
+            {
                 parent[inner] = Some(outer);
             }
         }
     }
-    // 3. Winding, parents first: containers have the larger areas.
-    if !budget.charge(count as u64 * (1 + u64::from(usize::BITS - count.leading_zeros()))) {
+    // 4. Winding, parents first: containers have the larger areas.
+    if !budget.charge(sort_cost(count as u64)) {
         return true;
     }
     let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by_key(|&contour| std::cmp::Reverse(areas[contour].abs()));
+    order.sort_by_key(|&contour| std::cmp::Reverse(contours[contour].area.abs()));
     let mut winding = vec![0i64; count];
     let mut sign = 0;
     for contour in order {
         let base = parent[contour].map_or(0, |parent| winding[parent]);
-        winding[contour] = base + areas[contour].signum();
+        winding[contour] = base + contours[contour].area.signum();
         match winding[contour] {
             0 => {}
             w if w.abs() > 1 => return true,
@@ -324,153 +332,298 @@ fn test(outline: &Polygons, budget: &mut Budget) -> bool {
     false
 }
 
-/// Whether the point `v`, on none of `edges`, lies inside them by the
-/// half-open ray cast to +x. O(e).
-fn inside(edges: &[Edge], v: P) -> bool {
-    let mut crossings = 0;
-    for edge in edges {
-        let (p, q) = (edge.start, edge.end);
-        if (p[1] > v[1]) == (q[1] > v[1]) {
+/// Appends the monotone chains of `contour`, closed from its last point
+/// back to its first, to `chains`, linked to the chains beside them, and
+/// their keys in rising order to `keys`; its shoelace area and its edges
+/// of positive length, or `None` for a contour of two, which lies on
+/// itself. O(p) for p points.
+fn chain(contour: &[P], keys: &mut Vec<u64>, chains: &mut Vec<Chain>) -> Option<(i64, u32)> {
+    let Some((&first, rest)) = contour.split_first() else {
+        return Some((0, 0));
+    };
+    let mut area = 0i64;
+    let mut from = first;
+    for &to in rest {
+        area = area.wrapping_add(cross(from, to));
+        from = to;
+    }
+    area = area.wrapping_add(cross(from, first));
+    // The ring of distinct consecutive points' keys, at the end of `keys`.
+    let base = keys.len();
+    let mut last = key(first);
+    keys.push(last);
+    for &point in rest {
+        let k = key(point);
+        if k != last {
+            keys.push(k);
+            last = k;
+        }
+    }
+    // The last point repeating the first closes on no edge.
+    if keys.len() - base > 1 && keys[base] == last {
+        keys.pop();
+    }
+    let n = keys.len() - base;
+    match n {
+        1 => {
+            keys.truncate(base);
+            return Some((area, 0));
+        }
+        2 => return None,
+        _ => {}
+    }
+    // Turned to start at a point where the direction turns, which a closed
+    // contour has, its edges neither all rising in the order nor all
+    // falling, and closed by that point again.
+    let ring = &mut keys[base..];
+    let first_up = ring[1] > ring[0];
+    let mut turn = 1;
+    while turn < n - 1 && (ring[turn + 1] > ring[turn]) == first_up {
+        turn += 1;
+    }
+    ring.rotate_left(turn);
+    keys.push(keys[base]);
+    // Each run of edges rising alike or falling alike a chain: a rising
+    // one in place, a falling one copied, reversed.
+    let end = keys.len() - 1;
+    let first_chain = chains.len();
+    let rose = keys[base + 1] > keys[base];
+    let mut up = rose;
+    let mut start = base;
+    for at in base + 1..end {
+        let next = keys[at + 1] > keys[at];
+        if next != up {
+            close(keys, chains, start..at + 1, up);
+            (start, up) = (at, next);
+        }
+    }
+    close(keys, chains, start..end + 1, up);
+    // Each chain ends where the next starts: at its last point and the
+    // next's when it rises, else at its first and the next's.
+    let count = chains.len() - first_chain;
+    for j in 0..count {
+        let (this, next) = (
+            first_chain + j,
+            first_chain + if j + 1 == count { 0 } else { j + 1 },
+        );
+        if (j % 2 == 0) == rose {
+            chains[this].high = next as u32;
+            chains[next].high = this as u32;
+        } else {
+            chains[this].low = next as u32;
+            chains[next].low = this as u32;
+        }
+    }
+    Some((area, n as u32))
+}
+
+/// The shoelace term of the edge from `a` to `b`. O(1).
+#[inline(always)]
+fn cross(a: P, b: P) -> i64 {
+    i64::from(a[0]) * i64::from(b[1]) - i64::from(b[0]) * i64::from(a[1])
+}
+
+/// Ends the chain of the keys at `run`, in contour order, rising when
+/// `up`, else copied to the end of `keys` reversed. O(e) for its e edges.
+fn close(keys: &mut Vec<u64>, chains: &mut Vec<Chain>, run: std::ops::Range<usize>, up: bool) {
+    let (start, end) = if up {
+        (run.start, run.end)
+    } else {
+        let start = keys.len();
+        for at in run.rev() {
+            let k = keys[at];
+            keys.push(k);
+        }
+        (start, keys.len())
+    };
+    let points = &keys[start..end];
+    let (mut x0, mut x1) = (u32::MAX, 0);
+    for &k in points {
+        (x0, x1) = (x0.min(k as u32), x1.max(k as u32));
+    }
+    chains.push(Chain {
+        start: start as u32,
+        end: end as u32,
+        x0,
+        x1,
+        y0: (points[0] >> 32) as u32,
+        y1: (points[points.len() - 1] >> 32) as u32,
+        low: 0,
+        high: 0,
+    });
+}
+
+/// The longest chains, in edges together, a walk passes from their first
+/// edges, rather than bounding its stretch by binary search.
+const SHORT: usize = 16;
+
+/// Whether an edge of the chain of keys `ka` meets one of the chain of
+/// keys `kb`, their first edges consecutive in their contour when `low`
+/// and their last when `high`, walking the two together along the order
+/// through the stretch both span and testing each two edges whose
+/// stretches overlap; true too once `budget` would pass its limit. O(log e
+/// + w) for e edges of the two and the w edges the walk passes.
+#[inline(always)]
+fn walk(ka: &[u64], kb: &[u64], low: bool, high: bool, budget: &mut Budget) -> bool {
+    let (na, nb) = (ka.len() - 1, kb.len() - 1);
+    let (lo, hi) = (ka[0].max(kb[0]), ka[na].min(kb[nb]));
+    if lo > hi {
+        return false;
+    }
+    if na + nb > SHORT {
+        return walk_long(ka, kb, low, high, budget);
+    }
+    if !budget.charge((na + nb) as u64) {
+        return true;
+    }
+    // From the first edge of each that reaches `lo`.
+    let mut i = 0;
+    while ka[i + 1] < lo {
+        i += 1;
+    }
+    let mut j = 0;
+    while kb[j + 1] < lo {
+        j += 1;
+    }
+    merge(ka, kb, i, j, hi, low, high)
+}
+
+/// [`walk`] of chains of more than [`SHORT`] edges together, the stretch
+/// both span found by binary search. O(log e + w).
+#[inline(never)]
+fn walk_long(ka: &[u64], kb: &[u64], low: bool, high: bool, budget: &mut Budget) -> bool {
+    let (na, nb) = (ka.len() - 1, kb.len() - 1);
+    let (lo, hi) = (ka[0].max(kb[0]), ka[na].min(kb[nb]));
+    let i = ka[1..].partition_point(|&k| k < lo);
+    let j = kb[1..].partition_point(|&k| k < lo);
+    let i1 = ka[..na].partition_point(|&k| k <= hi);
+    let j1 = kb[..nb].partition_point(|&k| k <= hi);
+    let search = 2 * u64::from(bits(na as u64) + bits(nb as u64));
+    if !budget.charge(search + (i1 - i + j1 - j) as u64) {
+        return true;
+    }
+    merge(ka, kb, i, j, hi, low, high)
+}
+
+/// The walk of [`walk`] from edge `i` of the chain of keys `ka` and edge
+/// `j` of `kb` through the edges that start by `hi`. O(w) for the w edges
+/// it passes.
+#[inline(always)]
+fn merge(
+    ka: &[u64],
+    kb: &[u64],
+    mut i: usize,
+    mut j: usize,
+    hi: u64,
+    low: bool,
+    high: bool,
+) -> bool {
+    let (na, nb) = (ka.len() - 1, kb.len() - 1);
+    let (mut a0, mut a1, mut b0, mut b1) = (ka[i], ka[i + 1], kb[j], kb[j + 1]);
+    loop {
+        if a0 <= b1 && b0 <= a1 && !apart(a0, a1, b0, b1) {
+            let ends = [low && i == 0 && j == 0, high && i == na - 1 && j == nb - 1];
+            if meet(a0, a1, b0, b1, ends) {
+                return true;
+            }
+        }
+        if b1 < a1 {
+            j += 1;
+            if j == nb || b1 > hi {
+                return false;
+            }
+            (b0, b1) = (b1, kb[j + 1]);
             continue;
         }
-        // The crossing's x lies right of v: the sign of orient, by the
-        // edge's direction.
-        let side = orient(p, q, v);
-        if (q[1] > p[1]) == (side > 0) {
-            crossings += 1;
-        }
-    }
-    crossings % 2 == 1
-}
-
-/// The events of a sweep over `edges` edges and the steps of sorting
-/// them: 2e (⌊log₂ 2e⌋ + 1) for e edges, besides the 2e events. O(1).
-fn sweep_cost(edges: u64) -> u64 {
-    let events = 2 * edges;
-    events * (1 + u64::from(u64::BITS - events.leading_zeros()))
-}
-
-/// The bits a value up to `max` takes. O(1).
-fn bits(max: u64) -> u32 {
-    u64::BITS - max.leading_zeros()
-}
-
-/// Whether any two of `edges` meet, by a Shamos–Hoey sweep from left to
-/// right, its events in `events`' allocation: at each event point
-/// insertions come before removals, so edges that only touch there are
-/// still compared; true too once `budget`, which its caller has charged
-/// its events and their sort ([`sweep_cost`]), would pass its limit. Each
-/// event is a key that sorts as its point, by x then y, then whether it is
-/// a removal, then its edge: in 64 bits relative to the edges' least
-/// point where that fits, as for any glyph within an atlas entry, else in
-/// 128. O(s log s + min(s × a, limit)).
-fn sweep(edges: &[Edge], events: &mut Vec<u64>, budget: &mut Budget) -> bool {
-    let Some(first) = edges.first() else {
-        return false;
-    };
-    let (mut x0, mut y0, mut x1, mut y1) = (first.left[0], first.low, first.left[0], first.high);
-    for edge in edges {
-        (x0, x1) = (x0.min(edge.left[0]), x1.max(edge.right[0]));
-        (y0, y1) = (y0.min(edge.low), y1.max(edge.high));
-    }
-    let span = |low: i32, high: i32| (i64::from(high) - i64::from(low)) as u64;
-    let (xbits, ybits) = (bits(span(x0, x1)), bits(span(y0, y1)));
-    let ibits = bits(edges.len() as u64);
-    if xbits + ybits + 1 + ibits <= u64::BITS {
-        let key = |p: P, remove: bool, index: usize| {
-            let x = span(x0, p[0]) << (ybits + 1 + ibits);
-            let y = span(y0, p[1]) << (1 + ibits);
-            x | y | u64::from(remove) << ibits | index as u64
-        };
-        events.clear();
-        events.reserve(2 * edges.len());
-        for (index, edge) in edges.iter().enumerate() {
-            events.push(key(edge.left, false, index));
-            events.push(key(edge.right, true, index));
-        }
-        events.sort_unstable();
-        let mask = (1u64 << ibits) - 1;
-        let order = events
-            .iter()
-            .map(|&key| ((key >> ibits) & 1 == 1, (key & mask) as u32));
-        walk(edges, order, budget)
-    } else {
-        let key = |p: P, remove: bool, index: usize| {
-            let x = u128::from(span(x0, p[0])) << 96;
-            let y = u128::from(span(y0, p[1])) << 64;
-            x | y | u128::from(remove) << 32 | index as u128
-        };
-        let mut wide: Vec<u128> = Vec::with_capacity(2 * edges.len());
-        for (index, edge) in edges.iter().enumerate() {
-            wide.push(key(edge.left, false, index));
-            wide.push(key(edge.right, true, index));
-        }
-        wide.sort_unstable();
-        let order = wide.iter().map(|&key| ((key >> 32) & 1 == 1, key as u32));
-        walk(edges, order, budget)
-    }
-}
-
-/// [`sweep`]'s walk over its events in `order`, each whether it removes
-/// its edge, and the edge. O(e × a) for e events and at most a edges
-/// active at once.
-fn walk(edges: &[Edge], order: impl Iterator<Item = (bool, u32)>, budget: &mut Budget) -> bool {
-    // Active edges from below to above along the sweep line.
-    let mut active: Vec<u32> = Vec::new();
-    for (remove, index) in order {
-        // Finding, inserting, or removing an edge passes the active ones.
-        if !budget.charge(active.len() as u64) {
-            return true;
-        }
-        let edge = &edges[index as usize];
-        if remove {
-            let Some(at) = active.iter().position(|&a| a == index) else {
-                continue;
-            };
-            active.remove(at);
-            if at > 0
-                && at < active.len()
-                && meet(&edges[active[at - 1] as usize], &edges[active[at] as usize])
+        if a1 == b1 && j + 1 < nb {
+            // Both end at one point, where the next edge of the second
+            // starts too.
+            let b2 = kb[j + 2];
+            if !apart(a0, a1, b1, b2)
+                && meet(
+                    a0,
+                    a1,
+                    b1,
+                    b2,
+                    [false, high && i == na - 1 && j + 1 == nb - 1],
+                )
             {
                 return true;
             }
+        }
+        i += 1;
+        if i == na || a1 > hi {
+            return false;
+        }
+        (a0, a1) = (a1, ka[i + 1]);
+    }
+}
+
+/// Whether the edges between keys `a0` and `a1` and between `b0` and `b1`
+/// lie apart in x. O(1).
+#[inline(always)]
+fn apart(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    let (a0, a1, b0, b1) = (a0 as u32, a1 as u32, b0 as u32, b1 as u32);
+    a0.max(a1) < b0.min(b1) || b0.max(b1) < a0.min(a1)
+}
+
+/// Whether the edge between keys `a0` and `a1` and the edge between `b0`
+/// and `b1`, of two chains, cross or touch, other than consecutive edges
+/// at their shared point, which touch elsewhere only when one folds back
+/// along the other: their chains' first edges when `ends[0]`, which share
+/// `a0`, and their last when `ends[1]`, which share `a1`. O(1).
+#[inline(never)]
+fn meet(a0: u64, a1: u64, b0: u64, b1: u64, ends: [bool; 2]) -> bool {
+    if ends[0] {
+        return folds(point(a0), point(a1), point(b1));
+    }
+    if ends[1] {
+        return folds(point(a1), point(a0), point(b0));
+    }
+    crosses(point(a0), point(a1), point(b0), point(b1))
+}
+
+/// Whether the edges from `shared` to `a` and to `b` lie along each other:
+/// collinear, both on one side of it. O(1).
+fn folds(shared: P, a: P, b: P) -> bool {
+    let along = |k: usize| i64::from(a[k]) - i64::from(shared[k]);
+    let ahead = |k: usize| i64::from(b[k]) - i64::from(shared[k]);
+    orient(shared, a, b) == 0 && along(0) * ahead(0) + along(1) * ahead(1) > 0
+}
+
+/// Whether the segments from `a` to `b` and from `c` to `d` cross or
+/// touch. O(1).
+fn crosses(a: P, b: P, c: P, d: P) -> bool {
+    let (d1, d2) = (orient(c, d, a), orient(c, d, b));
+    let (d3, d4) = (orient(a, b, c), orient(a, b, d));
+    if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) {
+        return true;
+    }
+    (d1 == 0 && within(c, d, a))
+        || (d2 == 0 && within(c, d, b))
+        || (d3 == 0 && within(a, b, c))
+        || (d4 == 0 && within(a, b, d))
+}
+
+/// Whether the point `v`, on none of `chains`' edges, lies inside them by
+/// the half-open ray cast to +x: each chain's y rises along it, so at most
+/// one of its edges has one end at or above `v`'s y and the other below,
+/// the one the ray may cross. O(k log e) for k chains of e points at most.
+fn inside(keys: &[u64], chains: &[Chain], v: P) -> bool {
+    let row = v[1] as u32 ^ SIGN;
+    let mut crossings = 0u32;
+    for chain in chains {
+        if chain.y0 > row || chain.y1 <= row {
             continue;
         }
-        let point = edge.left;
-        // Whether active edge `a` lies below the new edge where it starts:
-        // `point` left of `a`, or on its line with the new edge's other end
-        // left of it; collinear ties go by index. An active edge spans the
-        // point's x, so a point above or below all of it is so of its line.
-        let below = |a: u32| -> bool {
-            let other = &edges[a as usize];
-            if point[1] > other.high {
-                return true;
-            }
-            if point[1] < other.low {
-                return false;
-            }
-            let side = orient(other.left, other.right, point);
-            if side != 0 {
-                return side > 0;
-            }
-            let side = orient(other.left, other.right, edge.right);
-            if side != 0 {
-                return side > 0;
-            }
-            a < index
-        };
-        let at = active.partition_point(|&a| below(a));
-        for neighbor in [at.checked_sub(1), (at < active.len()).then_some(at)]
-            .into_iter()
-            .flatten()
-        {
-            if meet(edge, &edges[active[neighbor] as usize]) {
-                return true;
-            }
-        }
-        active.insert(at, index);
+        let points = &keys[chain.start as usize..chain.end as usize];
+        let t = points.partition_point(|&k| (k >> 32) as u32 <= row);
+        // The crossing's x lies right of v when v lies left of the edge
+        // rising from p to q.
+        let (p, q) = (point(points[t - 1]), point(points[t]));
+        crossings += u32::from(orient(p, q, v) > 0);
     }
-    false
+    crossings % 2 == 1
 }
 
 #[cfg(test)]
@@ -573,8 +726,12 @@ mod tests {
         assert!(overlaps(&polygons(&[vec![[0, 0], [10, 3]]])));
     }
 
-    /// Whether any two edges meet, by testing every pair. O(s²).
+    /// Whether any two edges cross or touch, other than consecutive edges
+    /// of a contour at their shared point, which meet only folding back, by
+    /// testing every pair. O(s²).
     fn brute(outline: &Polygons) -> bool {
+        // Each edge of positive length, its contour, its place there, and
+        // the contour's count.
         let mut edges = Vec::new();
         for (contour, points) in outline.contours().enumerate() {
             let n = points.len();
@@ -583,10 +740,22 @@ mod tests {
                 .filter(|(start, end)| start != end)
                 .collect();
             for (index, &(start, end)) in ends.iter().enumerate() {
-                let count = ends.len() as u32;
-                edges.push(Edge::new(start, end, contour as u32, index as u32, count));
+                edges.push((start, end, contour, index, ends.len()));
             }
         }
+        let meet = |e: &(P, P, usize, usize, usize), f: &(P, P, usize, usize, usize)| {
+            let ((a, b, contour, index, count), (c, d, other, at, _)) = (*e, *f);
+            if contour == other && count == 2 {
+                return true;
+            }
+            if contour == other && (index + 1) % count == at {
+                return folds(b, a, d);
+            }
+            if contour == other && (at + 1) % count == index {
+                return folds(a, b, c);
+            }
+            crosses(a, b, c, d)
+        };
         (0..edges.len()).any(|i| (i + 1..edges.len()).any(|j| meet(&edges[i], &edges[j])))
     }
 
@@ -611,11 +780,11 @@ mod tests {
         winding
     }
 
-    /// The most one charge of the test on `outline` may be: its sweeps'
-    /// events and their sorts, or a row of box comparisons or containers.
-    /// O(1).
+    /// The most one charge of the test on `outline` may be: the sort of
+    /// its chains, at most one an edge, or the rays a container's chains
+    /// take, or a row of box comparisons. O(1).
     fn largest_charge(outline: &Polygons) -> u64 {
-        sweep_cost(outline.points.len() as u64).max(outline.ends.len() as u64)
+        sort_cost(outline.points.len() as u64).max(outline.ends.len() as u64)
     }
 
     /// Checks that the test on the clean `outline` passes [`MAX_WORK`]
@@ -652,6 +821,69 @@ mod tests {
             }
         }
         stops_at_the_limit(&polygons(&holes));
+    }
+
+    /// The crossing phase alone: whether any two edges meet, a contour of
+    /// two edges included. O(as for [`crossing`]).
+    fn crossing_alone(outline: &Polygons) -> bool {
+        let mut budget = Budget {
+            spent: 0,
+            limit: u64::MAX,
+        };
+        shape(outline).is_none_or(|shape| crossing(&shape, &mut budget))
+    }
+
+    #[test]
+    fn finds_every_crossing_and_touch_on_a_coarse_grid() {
+        // Contours on a grid of 5 × 5 points, and some with long chains on
+        // one of 64 × 64: shared points, edges along edges, spikes, and
+        // collinear runs are common, as are chains that touch at turns.
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        let (mut met, mut apart) = (0, 0);
+        for case in 0..60_000 {
+            let (side, step, longest) = if case % 4 == 0 {
+                (64, 16, 24)
+            } else {
+                (5, 64, 7)
+            };
+            let count = 1 + random.below(3) as usize;
+            let contours: Vec<Vec<[i32; 2]>> = (0..count)
+                .map(|_| {
+                    let n = 1 + random.below(longest) as usize;
+                    let mut points: Vec<[i32; 2]> = (0..n)
+                        .map(|_| {
+                            [
+                                random.below(side) as i32 * step - 100,
+                                random.below(side) as i32 * step - 70,
+                            ]
+                        })
+                        .collect();
+                    if random.below(2) == 0 {
+                        // Ordered by angle about a grid point: a star,
+                        // simple but for collinear and repeated points.
+                        let c = [
+                            random.below(side) as i32 * step - 100,
+                            random.below(side) as i32 * step - 70,
+                        ];
+                        points.sort_by(|p, q| {
+                            let angle =
+                                |p: &[i32; 2]| f64::from(p[1] - c[1]).atan2(f64::from(p[0] - c[0]));
+                            angle(p).total_cmp(&angle(q))
+                        });
+                    }
+                    points
+                })
+                .collect();
+            let outline = polygons(&contours);
+            let expected = brute(&outline);
+            assert_eq!(crossing_alone(&outline), expected, "{contours:?}");
+            if expected {
+                met += 1;
+            } else {
+                apart += 1;
+            }
+        }
+        assert!(met > 20_000 && apart > 10_000, "{met} {apart}");
     }
 
     #[test]

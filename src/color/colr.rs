@@ -77,9 +77,9 @@ pub const MAX_COMPILED: usize = 16 << 20;
 /// regions per delta set, charged before its paint table decodes, with
 /// four for every clip-box lookup. 2²⁴: the most any glyph of Noto Color
 /// Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags,
-/// twemoji, and test fonts spends is 367,439 at 20 px per em and
-/// 2,776,303 at 4096 px (glyph 2461 of the noto CFF2 build, mostly its
-/// layers' overlap tests), a sixth of the cap.
+/// twemoji, and test fonts spends is 179,628 at 20 px per em and 521,472
+/// at 4096 px (glyph 248 of the noto_flags CFF2 build), a 32nd of the
+/// cap.
 pub const MAX_DECODE_WORK: u64 = 1 << 24;
 
 const COLR: Tag = Tag::new(b"COLR");

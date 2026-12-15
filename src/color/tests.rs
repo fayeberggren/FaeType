@@ -660,22 +660,23 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
     assert_eq!(scratch.work(), MAX_DECODE_WORK - roots as u64 * root + 1);
 }
 
-/// Glyph `circle` of 2,000 points on a circle of radius 3000 units, and
-/// `pair`, a composite of two such circles apart, whose two components
-/// make its overlap test run.
-fn circles() -> Vec<Vec<u8>> {
-    let circle: Vec<(i16, i16, bool)> = (0..2000)
-        .map(|i| {
-            let angle = std::f64::consts::TAU * f64::from(i) / 2000.0;
-            let at = |v: f64| (3000.0 + 3000.0 * v).round() as i16;
-            (at(angle.cos()), at(angle.sin()), true)
-        })
-        .collect();
+/// Glyph `comb`, a sawtooth of 120 teeth 3000 units high, each 20 wide,
+/// over a base 100 units deep, and `pair`, a composite of two such combs
+/// apart, whose two components make its overlap test run: each tooth's
+/// rise and fall is a chain spanning the comb's height, so the sweep
+/// passes nearly every chain at each.
+fn combs() -> Vec<Vec<u8>> {
+    let mut comb: Vec<(i16, i16, bool)> = Vec::new();
+    for tooth in 0..120 {
+        comb.push((20 * tooth, 0, true));
+        comb.push((20 * tooth + 10, 3000, true));
+    }
+    comb.extend([(2400, 0, true), (2400, -100, true), (0, -100, true)]);
     let xy = 0x0002;
     vec![
         vec![],
-        simple_glyph(&[circle], false),
-        composite(&[(1, xy, [0, 0], vec![]), (1, xy, [7000, 0], vec![])]),
+        simple_glyph(&[comb], false),
+        composite(&[(1, xy, [0, 0], vec![]), (1, xy, [3000, 0], vec![])]),
     ]
 }
 
@@ -690,7 +691,7 @@ fn the_overlap_test_runs_once_per_glyph_within_the_cap() {
         (3, P::Layers(0, 255)),
     ];
     let table = colr(&bases, &layers, &[], &[], &[]);
-    let glyphs = circles();
+    let glyphs = combs();
     let instance = face_of(&glyphs, &[(b"COLR", table), (b"CPAL", cpal())]);
     let work = |glyph| {
         colr::decode_work(&instance, glyph, &STYLE, &mut Scratch::default())

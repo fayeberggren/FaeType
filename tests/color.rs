@@ -1165,8 +1165,8 @@ const CAP_FONTS: [&str; 14] = [
 const CAP_SIZES: [f32; 4] = [20.0, 256.0, 1024.0, 4096.0];
 
 /// The margin every real colour glyph keeps under [`MAX_DECODE_WORK`]:
-/// the heaviest, glyph 2461 of color-fonts' noto CFF2 build at 4096 px
-/// per em, spends 2,776,303, a sixth of it.
+/// the heaviest, glyph 248 of color-fonts' noto_flags CFF2 build at 4096
+/// px per em, spends 521,472, a 32nd of it.
 const CAP_MARGIN: u64 = 4;
 
 /// The sizes the fill check draws at, in pixels per em, 2048 to 3584

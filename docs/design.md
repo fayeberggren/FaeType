@@ -694,35 +694,45 @@ each atlas entry when it is created:
 **Overlap test**, on the entry's own flattened 24.8 segments with exact
 integer arithmetic (`i64` orientation tests):
 
-1. **Crossings.** A Shamos–Hoey sweep reports whether any two segments
-   intersect or touch, excluding consecutive segments of one contour at their
-   shared end point; zero-length segments are dropped first. Contour bounding
-   boxes are compared first; when no two intersect, the sweep runs per contour
-   for self-intersections only. Any crossing or touching sets the flag.
-   O(s log s + s · a) for s segments, at most a crossing the sweep line at
-   once.
-2. **Nesting.** Without crossings, contours form a nesting forest. For each
+1. **Chains.** Points are ordered by y, then x. Each contour's segments of
+   positive length split into monotone chains, the longest runs of
+   consecutive segments that all rise in that order or all fall; two
+   segments of one chain share no point but the one consecutive segments
+   share, since each spans its own stretch of the order. A contour of two
+   segments, which lie on each other, sets the flag. O(s) for s segments.
+2. **Crossings.** A sweep down the chains' least y pairs each chain with
+   those before it that reach its y and whose bounding boxes meet its, and
+   walks the two together along the order, testing each two of their
+   segments whose stretches overlap: a point two segments share lies in both
+   stretches, so no pair that meets goes untested. Any two segments that
+   intersect or touch, other than consecutive segments of one contour at
+   their shared end point, set the flag. O(k log k + k · a + w) for k
+   chains, at most a spanning one y, and the w segments the walks pass.
+3. **Nesting.** Without crossings, contours form a nesting forest. For each
    pair where one bounding box contains the other, a half-open ray cast from
-   the inner contour's first vertex decides containment; each contour's
-   parent is its smallest container. O(k · s) for k such pairs.
-3. **Winding.** Each contour's orientation `o` is the sign of its shoelace
+   the inner contour's first vertex decides containment; it crosses at most
+   one segment of each chain of the outer contour, found by binary search.
+   Each contour's parent is its smallest container. O(n · k′ log s) for n
+   such pairs whose outer contour has k′ chains.
+4. **Winding.** Each contour's orientation `o` is the sign of its shoelace
    area; the winding just inside it is `W = W(parent) + o` (0 for a root's
    parent). The flag is set unless every `W` ∈ {0, s} for one `s` ∈ {+1, −1}.
 
-The sweep's active list, the box comparisons, and the nesting step are
-quadratic at worst, so the test counts its work as it goes, each part before
-doing it, the sweeps' events and sorts before any edge is built: a point read,
-a pair of boxes compared, a sweep event, a step of the events' sort, an active
-edge passed at each event, a box tested as a container, an edge a containment
-ray passes, and a step of the windings. Past 2²⁴ units
+The sweep's pairs, their walks, and the nesting step are quadratic at worst,
+so the test counts its work as it goes, each part before doing it: a point or
+contour read for the chains and areas, a step of sorting the chains, an
+active chain the sweep passes at each chain, a step of the binary searches
+that bound a walk of two long chains and a segment the walk may pass, a box
+tested as a container, a chain a containment ray passes with the steps of its
+search, and a step of the windings. Past 2²⁴ units
 (`overlap::MAX_WORK`) it stops and sets the flag, which is always safe, since a
 supersampled entry is exact for any winding. The heaviest glyph of the test
-data's real fonts at 4096 px per em, a flag of color-fonts' noto_flags CFF
-build (glyph 1042), spends 1,703,340, about a tenth of the limit.
+data's real fonts at 4096 px per em, glyph 12056 of color-fonts' noto_flags
+CFF build, spends 165,639, about a hundredth of the limit.
 
-A flagged outline runs steps 3–4 with the device transform scaled by 4 on both
-axes, and each 4 × 4 block of resolved values is averaged into its pixel,
-rounding to nearest, in both executors. Double coverage survives only in
+A flagged outline runs the rasterisation's steps 3–4 with the device
+transform scaled by 4 on both axes, and each 4 × 4 block of resolved values
+is averaged into its pixel, rounding to nearest, in both executors. Double coverage survives only in
 subcells crossed by edges of two contours, at most 1/16 of a pixel per such
 subcell. A flagged entry costs about 4 × the cells crossed and 16 × the
 resolved pixels of an unflagged one, once.
@@ -813,7 +823,7 @@ mask, or a filter.
 | Executor | The scalar CPU executor writes the finished picture as RGBA8 pixels for an atlas slot, which the caller uploads, or above 256 px for an image of its drawn size. A picture rasterises once per size and is cached, so the GPU kernels stay coverage-only; a caller animating scale draws it once at its largest scale |
 | Colour space | SVG gradient stops interpolate unpremultiplied in sRGB-encoded values and are premultiplied afterwards, as Chromium and resvg (tiny-skia's `gradient.rs`) do, and groups composite premultiplied in sRGB-encoded values, as SVG's initial `color-interpolation` of `sRGB` states. COLR gradients interpolate premultiplied in linear light, as OpenType's CPAL chapter requires, and COLR composites and blends compute in linear light, as the COLR chapter requires. SVG-in-OpenType gradients interpolate premultiplied, as CPAL requires for the SVG table too, in the space `color-interpolation` selects. Filter primitives run in linear light, SVG's initial `color-interpolation-filters`, or in sRGB-encoded values where that property computes to `sRGB`, primitive by primitive as resvg converts them, since Inkscape writes `sRGB` on its filters. The finished picture converts to the atlas encoding, premultiplied in linear light and then sRGB-encoded ([Codecs](codecs.md)), when written, and blends into the scene in linear light like any image |
 | Composite modes | The Porter–Duff operators (clear, source, destination, the four `over`, `in`, `out`, and `atop` pairs, xor, plus) and the separable and non-separable blend modes of W3C Compositing and Blending Level 1, which COLRv1's composite modes and SVG's `mix-blend-mode` both name |
-| Limits | Group depth ≤ 64; every group layer within the 4096 × 4096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4096 × 4096) is not counted; one picture takes at most 2³⁰ pixel operations (pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, counted before the coverage rasterises); each fill's or clip's coverage takes at most the paint [fill-work limit](#rasterisation) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units for s pixels: a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area; an SVG picture's compilation charges the same 2³⁰ beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, and its strokes' work at 4 units a unit (a dash step retires about 396 instructions, a pixel operation about 102) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 367,439 at 20 px per em and 2,776,303 at 4096 px, mostly the overlap tests of a CFF2 build's layers, a sixth of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it |
+| Limits | Group depth ≤ 64; every group layer within the 4096 × 4096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4096 × 4096) is not counted; one picture takes at most 2³⁰ pixel operations (pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, counted before the coverage rasterises); each fill's or clip's coverage takes at most the paint [fill-work limit](#rasterisation) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units for s pixels: a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area; an SVG picture's compilation charges the same 2³⁰ beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, and its strokes' work at 4 units a unit (a dash step retires about 396 instructions, a pixel operation about 102) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 179,628 at 20 px per em and 521,472 at 4096 px (glyphs 254 and 248 of the noto_flags CFF2 build), a 32nd of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it |
 | Cost | O(paint operations × covered pixels) per picture, once per size |
 
 ## Stroker
@@ -998,7 +1008,7 @@ lowered. What the rows count beyond their names:
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0.5 ×) | within (0.5 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 2.9 × over | 2.3 × over |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | within (0.7 ×) | within (0.5 ×) |
-| Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 6.5 × over | 5.4 × over |
+| Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 4.2 × over | 3.6 × over |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 160,000 | 200,000 | 1.5 × over | 1.3 × over |
 | Sparse-strip fill, 512 px glyph | 400,000 | 600,000 | 1.9 × over | 1.5 × over |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4,000 per glyph | — | 2.8 × over | 3.0 × over |
