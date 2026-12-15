@@ -35,7 +35,7 @@ use super::record::{
     MAX_NAME_BYTES, MAX_NAMES, MAX_SCRIPTS, NAME_ENTRY, Parts, Records, Span, Str, TAG_ENTRY,
     name_entry,
 };
-use super::scan::{Directory, Entries, FileEntry, Index, Kind, Totals};
+use super::scan::{Directory, Entries, FileEntry, Index, Kind, MAX_INDEX_FACES, Totals};
 
 /// The most directory entries a cache file holds.
 pub const MAX_ENTRIES: usize = 1 << 18;
@@ -52,6 +52,9 @@ const MAGIC: &[u8; 4] = b"FTfi";
 
 /// The header: magic, format, payload length, payload checksum.
 const HEADER: usize = 4 + 4 + 8 + 8;
+
+/// The most directories or files reserved ahead of reading them.
+const RESERVE: usize = 1024;
 
 /// The largest cache file read: 256 MiB.
 const MAX_SIZE: u64 = 256 << 20;
@@ -326,7 +329,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     // A directory takes at least its path's length, a time, a count, and
     // its names' length.
     let count = reader.count(4 + 8 + 4 + 4, usize::MAX)?;
-    index.directories.reserve_exact(count);
+    index.directories.reserve(count.min(RESERVE));
     let mut entries_left = MAX_ENTRIES;
     for _ in 0..count {
         let path = reader.path()?;
@@ -373,7 +376,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     // A file takes its path's place, size, time, and face count; the
     // paths lie one after another from the start of the data.
     let count = reader.count(4 + 4 + 8 + 8 + 4, usize::MAX)?;
-    index.files.reserve_exact(count);
+    index.files.reserve(count.min(RESERVE));
     let mut faces = 0;
     let mut paths_end = 0;
     for _ in 0..count {
@@ -402,7 +405,10 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             first_face: faces,
             faces: count,
         });
-        faces += count;
+        // The index's limit, before the faces are reserved.
+        faces = (faces.checked_add(count))
+            .filter(|&faces| faces as usize <= MAX_INDEX_FACES)
+            .ok_or(Corrupt("count"))?;
     }
     if has_zero_byte(&records.data[..paths_end as usize]) {
         return Err(Corrupt("path"));

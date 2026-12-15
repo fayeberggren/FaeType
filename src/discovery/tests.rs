@@ -914,7 +914,7 @@ fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
         assert!(cache::decode(&data[..length]).is_err(), "length {length}");
     }
     // Flipped bytes fail the checksum or a check; with the checksum
-    // recomputed, they still never panic.
+    // recomputed, they reach the checks and still never panic.
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut random = || {
         state ^= state << 13;
@@ -922,6 +922,7 @@ fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
         state ^= state << 17;
         state
     };
+    let mut checked = 0;
     for _ in 0..2000 {
         let mut bad = data.clone();
         for _ in 0..1 + random() % 4 {
@@ -931,10 +932,11 @@ fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
         if bad != data {
             assert!(cache::decode(&bad).is_err());
         }
-        let checksum = crate::compress::crc32(0, &bad[20..]);
-        bad[16..20].copy_from_slice(&checksum.to_le_bytes());
-        let _ = cache::decode(&bad);
+        let checksum = cache::checksum(&bad[24..]);
+        bad[16..24].copy_from_slice(&checksum.to_le_bytes());
+        checked += usize::from(cache::decode(&bad) != Err(Corrupt("checksum")));
     }
+    assert_eq!(checked, 2000);
     // A corrupt file is discarded and rewritten.
     fs::write(&path, &data[..data.len() / 2]).unwrap();
     let rebuilt = FontCollection::scan(options(root.path()));
@@ -1054,6 +1056,25 @@ fn rejects_cache_files_past_the_scan_s_limits() {
         i.faces.insert(0, later);
         i.files[0].faces += 1;
     }));
+    // Files whose face counts together pass the index's limit, rejected
+    // by the count before their faces are looked for.
+    let mut counted = index.clone();
+    let file = counted.files[0].clone();
+    counted.files = (0..65)
+        .map(|n| {
+            let mut records = record::Records::default();
+            let path_at = records.push_bytes(format!("/fonts/{n:02}.ttf").as_bytes());
+            scan::FileEntry {
+                records: Arc::new(records),
+                path_at,
+                faces: 1024,
+                ..file.clone()
+            }
+        })
+        .collect();
+    counted.faces.clear();
+    let decoded = cache::decode(&cache::encode(&counted));
+    assert_eq!(decoded.err(), Some(Corrupt("count")));
     // Too many names, and a name past the limit.
     let edited = |edit: &dyn Fn(&mut record::Records, &mut record::Parts)| {
         let mut records = (*face.records).clone();
