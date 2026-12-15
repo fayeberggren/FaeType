@@ -17,7 +17,8 @@
 //! frame being built has not used is cleared whole, its entries dropped.
 //! Callers hold keys, not slots, so a dropped entry is filled again when
 //! next drawn, never drawn stale. On Linux, a glyph's entry can be filled
-//! from the shared cache (`crate::shared`), which takes the same key.
+//! from the shared cache (`crate::shared`), which takes the same key,
+//! unless its `EBDT` strike replaces outlines.
 //!
 //! [`GlyphCache::glyph`] draws a glyph through the atlas in its face's
 //! order of preference, its colour presentation or its coverage, and

@@ -241,8 +241,9 @@ impl Tiling {
     /// a strip or span lies, `out` takes the coverage of filling the whole
     /// raster as one job, bit for bit; the pixels between them, which the
     /// path leaves uncovered, are left as they were, so a zeroed `out`
-    /// holds the whole raster's coverage. O(c + p) for c cells its strips'
-    /// lines cross and p pixels of their tiles and its spans.
+    /// holds the whole raster's coverage. O(l + c + p) for l lines of its
+    /// strips, c cells they cross, and p pixels of their tiles and its
+    /// spans.
     ///
     /// # Panics
     ///

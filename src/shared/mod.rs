@@ -698,8 +698,9 @@ impl SharedCache {
     /// The coverage of the glyph atlas key `key`, whose face was read from
     /// `file`: in its strike's mapping, else among the glyphs inserted;
     /// after a miss, the strike's file is `stat`ed once per frame and a
-    /// replaced one mapped and searched. `None` for a miss and for keys
-    /// other than glyphs' outline coverage. O(a + log g + log i) for a variation axes, g
+    /// replaced one mapped and searched. `None` for a miss, for keys other
+    /// than glyphs, and for glyph keys whose `EBDT` strike replaces
+    /// outlines. O(a + log g + log i) for a variation axes, g
     /// entries, and i inserted glyphs, plus O(g + i log g) when a file is
     /// mapped.
     pub fn find(&mut self, file: &FaceFile, key: &Key) -> Option<Hit> {
@@ -721,7 +722,8 @@ impl SharedCache {
     /// `key`, whose face was read from `file`, to publish it: `width ×
     /// height` bytes, `origin` pixels from the pen's whole pixel, as the
     /// atlas's slot takes them. The hit of the glyph, the one already
-    /// mapped or inserted if any; `None` for another key, sides past
+    /// mapped or inserted if any; `None` for a key other than a glyph's, or
+    /// one whose `EBDT` strike replaces outlines, sides past
     /// [`crate::atlas::MAX_ENTRY`] or coverage not of their size, or a
     /// strike whose file and inserted glyphs would pass [`MAX_STRIKE`].
     /// O(a + c + log g + log i) for a variation axes, c coverage bytes, g

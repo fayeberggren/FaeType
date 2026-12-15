@@ -1242,6 +1242,11 @@ impl CpuRasterizer {
     /// ([`RasterBatch::push`]) fills, without a batch or its scratch
     /// limit; its rows lie `stride` bytes apart in `out`. O(l + c + p) for
     /// l lines, c cells crossed, and p raster pixels.
+    ///
+    /// # Panics
+    ///
+    /// When `out` holds fewer than `height` rows of `width` bytes, `stride`
+    /// bytes apart.
     #[allow(clippy::too_many_arguments)]
     pub fn fill(
         &mut self,
