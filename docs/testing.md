@@ -20,7 +20,7 @@ codecs' [Tests](codecs.md#tests) state what each suite must establish.
    them, such as `tools/fetch-data.sh ucd harfbuzz`. A rerun fetches only
    what is missing or pinned differently, and rewrites derived data only
    then, or, for the data HarfBuzz writes, when the system library's version
-   changes.
+   or the tool that writes it changes.
 2. Run every suite of the workspace:
 
    ```sh
@@ -190,7 +190,8 @@ checked against its SHA-256 and unpacked when it is a `.tgz` or `.zip` archive.
 
 The script then writes data derived from the inputs, each set rewritten
 when an input it reads was fetched, and a set HarfBuzz writes also when the
-system library's version differs from the one its `.done` marker records:
+system library's version or its tool's SHA-256 differs from those its
+`.done` marker records:
 
 | Derived | Content | Written by | Used by |
 |---|---|---|---|

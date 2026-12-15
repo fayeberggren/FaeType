@@ -10,7 +10,7 @@
 # of the MATH fonts' tables into target/data/math/.
 # Rerunning fetches only what is missing or pinned differently, and
 # rewrites the derived data only then, or, for the data HarfBuzz writes,
-# when the system library's version changes.
+# when the system library's version or the tool that writes it changes.
 #
 # Usage: tools/fetch-data.sh [name...]    with names, fetches only those
 # inputs.
@@ -185,8 +185,8 @@ if [ ! -f "$data/djpeg/.done" ] && [ -d "$data/libjpeg-turbo" ] && [ -d "$data/j
 fi
 
 # The system HarfBuzz library's version, read through LuaJIT's FFI, or
-# empty without either. Each set HarfBuzz writes records it in its .done
-# marker.
+# empty without either. Each set HarfBuzz writes records it, and its
+# tool's SHA-256, in its .done marker.
 harfbuzz=$(luajit -e '
 local ffi = require("ffi")
 ffi.cdef("const char *hb_version_string(void);")
@@ -194,13 +194,16 @@ local found, hb = pcall(ffi.load, "harfbuzz")
 if not found then hb = ffi.load("libharfbuzz.so.0") end
 io.write(ffi.string(hb.hb_version_string()))' 2>/dev/null) || harfbuzz=
 
-# Whether derived set $1, which HarfBuzz writes, is absent or was written by
-# another version than the system's. Without LuaJIT and HarfBuzz to tell,
-# a set HarfBuzz wrote is kept with a warning, and any other is an error.
+# Whether derived set $1, which HarfBuzz writes with tool $2, is absent or
+# was written by another version than the system's or another tool, the
+# stamp a rewrite records taken into $writing before the tool runs.
+# Without LuaJIT and HarfBuzz to tell, a set HarfBuzz wrote is kept with a
+# warning, and any other is an error.
 harfbuzz_stale() {
     stamp=$(cat "$data/$1/.done" 2>/dev/null) || stamp=
     if [ -n "$harfbuzz" ]; then
-        [ "$stamp" != "harfbuzz $harfbuzz" ]
+        writing="harfbuzz $harfbuzz $(sha256 "$2")"
+        [ "$stamp" != "$writing" ]
         return
     fi
     case "$stamp" in
@@ -213,10 +216,11 @@ harfbuzz_stale() {
     exit 1
 }
 
-# Puts derived set $1, written into $1.part, in place, stamped with the
-# HarfBuzz version; a write that fails leaves the earlier set.
+# Puts derived set $1, written into $1.part, in place, stamped with
+# $writing, the HarfBuzz version and the tool's SHA-256; a write that
+# fails leaves the earlier set.
 harfbuzz_done() {
-    echo "harfbuzz $harfbuzz" > "$data/$1.part/.done"
+    echo "$writing" > "$data/$1.part/.done"
     rm -rf "${data:?}/$1"
     mv "$data/$1.part" "$data/$1"
 }
@@ -224,10 +228,11 @@ harfbuzz_done() {
 # HarfBuzz's outlines of every HarfBuzz test font and tests/fonts/ font, at
 # the default location, the named instances, and the axis extremes, which
 # tests/outlines.rs compares FæType's decoding with.
-if [ -d "$data/harfbuzz" ] && harfbuzz_stale outlines; then
+tool="$root/tools/outline-reference.lua"
+if [ -d "$data/harfbuzz" ] && harfbuzz_stale outlines "$tool"; then
     echo "writing reference outlines with HarfBuzz $harfbuzz"
     rm -rf "$data/outlines.part"
-    luajit "$root/tools/outline-reference.lua" "$data/outlines.part" \
+    luajit "$tool" "$data/outlines.part" \
         "harfbuzz=$data/harfbuzz/test/api/fonts" "bundled=$root/tests/fonts"
     harfbuzz_done outlines
 fi
@@ -247,11 +252,11 @@ fi
 # HarfBuzz's static instances of the variable COLRv1 test font at each
 # axis's extremes, which tests/color.rs compares FæType's variable paints
 # with.
-if [ -d "$data/color-fonts" ] && harfbuzz_stale colr-instances; then
+tool="$root/tools/colr-instances.lua"
+if [ -d "$data/color-fonts" ] && harfbuzz_stale colr-instances "$tool"; then
     echo "writing COLR instances with HarfBuzz $harfbuzz"
     rm -rf "$data/colr-instances.part"
-    luajit "$root/tools/colr-instances.lua" \
-        "$data/color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf" \
+    luajit "$tool" "$data/color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf" \
         "$data/colr-instances.part"
     harfbuzz_done colr-instances
 fi
