@@ -841,6 +841,88 @@ fn walks_against_a_previous_index_as_from_nothing() {
     assert_eq!(file.mtime, scan::UNVERIFIED);
 }
 
+/// Entries a walk leaves out of its index, a rejected file, a link whose
+/// target went, and a file or directory it cannot read, leave a walk
+/// against that index giving it again, and the files and faces a walk from
+/// nothing gives, while they stay so; the link's file is read once its
+/// target is back. The unreadable directory comes while the walk still
+/// meets the index in order, the unreadable file after it.
+#[test]
+fn walks_past_entries_it_could_not_index() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = TempDir::new("unindexed");
+    let fonts = root.path().join("fonts");
+    let roots = [fonts.clone()];
+    let accept = |path: &Path| !path.ends_with("b.ttf");
+    let walk = |old| scan::walk(&roots, old, &accept);
+    root.write("fonts/a.ttf", font(&spec("A", "a")));
+    root.write("fonts/b.ttf", font(&spec("B", "b")));
+    let target = root.write("target.ttf", font(&spec("C", "c")));
+    symlink(&target, fonts.join("c.ttf")).unwrap();
+    root.write("fonts/d.ttf", font(&spec("D", "d")));
+    let file = root.write("fonts/z/e.ttf", font(&spec("E", "e")));
+    root.write("fonts/f/f.ttf", font(&spec("F", "f")));
+    root.write("fonts/g.ttf", font(&spec("G", "g")));
+    age(root.path());
+    let (dir, mode) = (fonts.join("f"), |mode| fs::Permissions::from_mode(mode));
+    fs::set_permissions(&file, mode(0)).unwrap();
+    fs::set_permissions(&dir, mode(0)).unwrap();
+    // Root reads them all the same.
+    let locked = fs::File::open(&file).is_err() && fs::read_dir(&dir).is_err();
+    let (index, _) = walk(scan::Index::default());
+    fs::remove_file(&target).unwrap();
+    let (index, _) = walk(index);
+    let walks: Vec<_> = (0..2).map(|_| walk(index.clone())).collect();
+    let (fresh, _) = walk(scan::Index::default());
+    fs::write(&target, font(&spec("C", "c"))).unwrap();
+    age(&target);
+    let (back, back_stats) = walk(index.clone());
+    fs::set_permissions(&file, mode(0o644)).unwrap();
+    fs::set_permissions(&dir, mode(0o755)).unwrap();
+    for (again, stats) in &walks {
+        assert_eq!(*again, index);
+        assert_eq!(
+            (again.files.clone(), again.faces.clone()),
+            (fresh.files.clone(), fresh.faces.clone())
+        );
+        // a, d, and g, then e and f's file when they can be read; c's
+        // target is gone, and e, read again, and f fail when they cannot.
+        let expected = match locked {
+            true => (3, 1, 0, 1, 3),
+            false => (5, 0, 0, 1, 1),
+        };
+        let counts = (
+            stats.reused,
+            stats.read,
+            stats.listed,
+            stats.rejected,
+            stats.unreadable,
+        );
+        assert_eq!(counts, expected);
+    }
+    assert_eq!(back.files.len(), index.files.len() + 1);
+    assert_eq!(back_stats.read, 1 + usize::from(locked));
+}
+
+/// Roots walked in another order find each directory's stored entries by
+/// path, listing none, and give what a walk from nothing gives.
+#[test]
+fn walks_reordered_roots_from_their_stored_entries() {
+    let root = TempDir::new("reordered");
+    let (one, two) = (root.path().join("one"), root.path().join("two"));
+    root.write("one/a.ttf", font(&spec("A", "a")));
+    root.write("one/sub/b.ttf", font(&spec("B", "b")));
+    root.write("two/c.ttf", font(&spec("C", "c")));
+    age(root.path());
+    let all = |_: &Path| true;
+    let (index, _) = scan::walk(&[one.clone(), two.clone()], scan::Index::default(), &all);
+    let roots = [two, one];
+    let (again, stats) = scan::walk(&roots, index, &all);
+    let (fresh, _) = scan::walk(&roots, scan::Index::default(), &all);
+    assert_eq!(again, fresh);
+    assert_eq!((stats.reused, stats.read, stats.listed), (3, 0, 0));
+}
+
 /// A start from a cache whose stored time the clock has not yet passed by
 /// the racy window, as after the clock was set back, reads the file again
 /// and writes the cache with the time unverified.

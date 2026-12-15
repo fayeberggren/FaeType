@@ -342,12 +342,16 @@ struct Prefix {
 /// changed files; `accept` filters every file and directory below a root.
 /// While each directory and file the walk meets is the next of `old`,
 /// unchanged and with a time a walk from nothing would keep, it only
-/// counts them; from the first that is not, it keeps
-/// that prefix of `old` and builds the rest after it, moving the entries
-/// of unchanged ones in. O(d + f) directory and file stats for d
-/// directories and f files, plus O(e log e) per listed directory of e
-/// entries and the reads of new or changed files; the previous index's
-/// entries are found in O(path length) each, as [`Previous`] finds them.
+/// counts them, and passes over one that `old` left out and the walk
+/// still leaves out: a directory it cannot list, or a file it rejects,
+/// cannot stat, or finds no longer a file; from the first that is
+/// neither, it keeps that prefix of `old` and builds the rest after it,
+/// moving the entries of unchanged ones in. O(d + f) directory and file
+/// stats for d directories and f files, plus O(e log e) per listed
+/// directory of e entries and the reads of new or changed files; the
+/// previous index's entries are found in O(path length) each, as
+/// [`Previous`] finds them, and a directory not next of it in O(d × path
+/// length) while the walk meets it in order.
 pub(crate) fn walk(
     roots: &[PathBuf],
     mut old: Index,
@@ -397,6 +401,23 @@ pub(crate) fn walk(
                     && next.mtime == mtime
                     && settled(mtime) == mtime
             });
+            // A directory `old` does not hold went unindexed, as one that
+            // cannot be listed does: while it still cannot, the walk keeps
+            // the prefix. One it holds later is found by its path.
+            let unindexed = same.is_some_and(|prefix| {
+                next.is_none_or(|next| next.path.as_os_str() != dir.as_os_str())
+                    && !old.directories[prefix.directories..]
+                        .iter()
+                        .any(|old| old.path == dir)
+            });
+            let mut listed = None;
+            if unindexed {
+                listed = list(&dir);
+                if listed.is_none() {
+                    stats.unreadable += 1;
+                    continue;
+                }
+            }
             let entries = match same.as_mut() {
                 Some(prefix) if in_prefix => {
                     prefix.directories += 1;
@@ -407,9 +428,13 @@ pub(crate) fn walk(
                         kept = prefix;
                         (old_directories, old_files) = split(&mut old, prefix, &mut totals);
                     }
-                    match old_directories.take(&dir) {
+                    let previous = match listed {
+                        Some(_) => None,
+                        None => old_directories.take(&dir),
+                    };
+                    match previous {
                         Some(old) if old.mtime == mtime && settled(mtime) == mtime => old.entries,
-                        _ => match list(&dir) {
+                        _ => match listed.or_else(|| list(&dir)) {
                             Some(entries) => {
                                 stats.listed += 1;
                                 entries
@@ -448,6 +473,14 @@ pub(crate) fn walk(
                                 stats.reused += 1;
                                 prefix.files += 1;
                                 prefix.faces += old.files[prefix.files - 1].faces as usize;
+                                continue;
+                            }
+                            // A file `old` does not hold next went unindexed,
+                            // as one rejected or whose stat failed does:
+                            // while it still is, the walk keeps the prefix.
+                            let indexed =
+                                next.is_some_and(|file| is_child(file.path(), &dir, name));
+                            if !indexed && left_out(&dir.join(name), accept, &mut stats) {
                                 continue;
                             }
                             kept = *prefix;
@@ -541,6 +574,24 @@ fn unchanged(file: &FileEntry, dir: &Path, name: &OsStr, accept: &dyn Fn(&Path) 
         && fs::metadata(path).is_ok_and(|meta| {
             meta.is_file() && meta.len() == file.size && mtime(&meta) == file.mtime
         })
+}
+
+/// Whether a walk leaves out the file at `path`: `accept` rejects it or
+/// its stat fails, as [`visit_file`] counts them, or it is no file.
+/// O(path length) and a stat.
+#[cold]
+fn left_out(path: &Path, accept: &dyn Fn(&Path) -> bool, stats: &mut WalkStats) -> bool {
+    if !accept(path) {
+        stats.rejected += 1;
+        return true;
+    }
+    match fs::metadata(path) {
+        Ok(meta) => !meta.is_file(),
+        Err(_) => {
+            stats.unreadable += 1;
+            true
+        }
+    }
 }
 
 /// The entry of the file `visit` names, with its faces when read: its
