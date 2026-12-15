@@ -1134,7 +1134,7 @@ names:
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0.95 ×) | within (0.95 ×) |
 | Outline load, `glyf`, 40 points | 2,500 | — | 1.7 × over | 1.7 × over |
 | Outline load, CFF2 with variations | 8,000 | — | 5.8 × over | 5.9 × over |
-| Light grid fitting, 16 ppem | 20,000 per glyph | — | within (0.9 ×) | within (0.9999 ×) |
+| Light grid fitting, 16 ppem | 20,000 per glyph | — | within (0.9 ×) | within (0.95 ×) |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0.7 ×) | within (0.7 ×) |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0.8 ×) | within (0.8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0.5 ×) | within (0.5 ×) |

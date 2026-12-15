@@ -147,7 +147,12 @@ pub struct Scratch {
     /// curves of every contour.
     steps: Vec<i8>,
     extrema: Vec<Extremum>,
+    /// The segments in order of position ([`by_position`]), and what the
+    /// link search reads of each.
     order: Vec<u32>,
+    spans: Vec<Span>,
+    /// The sort keys of the last [`by_position`].
+    keys: Vec<u64>,
     edges: Vec<Edge>,
     sorted: Vec<u32>,
     original: Vec<f32>,
@@ -179,12 +184,7 @@ fn analyse(
     scratch: &mut Scratch,
 ) {
     segments(points, level, zoned, scratch);
-    link(
-        &mut scratch.segments,
-        &mut scratch.order,
-        units_per_em,
-        level,
-    );
+    link(scratch, units_per_em, level);
 }
 
 /// The heights of the stems `points` draws, in font units, into
@@ -616,54 +616,104 @@ fn segment(
     }
 }
 
+/// A float's bits as a key whose unsigned order is [`f32::total_cmp`]'s.
+/// O(1).
+fn total_key(value: f32) -> u32 {
+    let bits = value.to_bits();
+    if bits >> 31 == 1 {
+        !bits
+    } else {
+        bits | (1 << 31)
+    }
+}
+
+/// Into `order`, the indices `0..` of `positions` in order of position by
+/// [`f32::total_cmp`], equal ones in index order, as a stable sort orders
+/// them: each sorted as one key, the position's above the index, in
+/// `keys`. O(n log n) for n positions.
+fn by_position(positions: impl Iterator<Item = f32>, keys: &mut Vec<u64>, order: &mut Vec<u32>) {
+    keys.clear();
+    keys.extend(
+        positions
+            .enumerate()
+            .map(|(index, pos)| (u64::from(total_key(pos)) << 32) | index as u64),
+    );
+    keys.sort_unstable();
+    order.clear();
+    order.extend(keys.iter().map(|&key| key as u32));
+}
+
+/// What the link search reads of a segment.
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    pos: f32,
+    min: f32,
+    max: f32,
+    dir: i8,
+}
+
 /// Links each segment to its best opposite one across ink, then forms
 /// stems and serifs. O(s log s), each search examining at most 32
 /// candidates.
-fn link(segments: &mut [Segment], order: &mut Vec<u32>, units_per_em: f32, level: f32) {
-    order.clear();
-    order.extend(0..segments.len() as u32);
-    order.sort_by(|&a, &b| {
-        segments[a as usize]
-            .pos
-            .total_cmp(&segments[b as usize].pos)
-    });
+fn link(scratch: &mut Scratch, units_per_em: f32, level: f32) {
+    let Scratch {
+        segments,
+        order,
+        keys,
+        spans,
+        ..
+    } = scratch;
+    by_position(segments.iter().map(|segment| segment.pos), keys, order);
+    spans.clear();
+    spans.extend(order.iter().map(|&index| {
+        let segment = &segments[index as usize];
+        Span {
+            pos: segment.pos,
+            min: segment.min,
+            max: segment.max,
+            dir: segment.dir,
+        }
+    }));
     let (least, penalty) = link_constants(units_per_em);
-    for at in 0..order.len() {
-        let a = segments[order[at] as usize];
-        // Ink above a segment running −1, so its partner lies above.
-        let up = a.dir < 0;
+    let least = least.max(f32::MIN_POSITIVE);
+    for (at, a) in spans.iter().enumerate() {
+        // The best score and its segment, and the candidates examined;
+        // each candidate's look says whether to look further.
         let mut best = (f32::MAX, NONE);
         let mut examined = 0;
-        let mut k = at;
-        loop {
-            if up {
-                k += 1;
-                if k >= order.len() {
-                    break;
-                }
-            } else {
-                if k == 0 {
-                    break;
-                }
-                k -= 1;
-            }
-            let b = &segments[order[k] as usize];
+        let mut consider = |k: usize, best: &mut (f32, u32)| {
+            let b = &spans[k];
             let distance = (b.pos - a.pos).abs();
             if distance >= best.0 || examined == LINK_CANDIDATES {
-                break;
+                return false;
             }
             examined += 1;
             // Ink lies between a segment and its partner, so they differ
             // in position: a segment level with an opposite one meets it
             // across a closed counter.
             if b.dir == a.dir || distance < level {
-                continue;
+                return true;
             }
             let overlap = a.max.min(b.max) - a.min.max(b.min);
-            if overlap >= least.max(f32::MIN_POSITIVE) {
+            if overlap >= least {
                 let score = distance + penalty / overlap;
                 if score < best.0 {
-                    best = (score, order[k]);
+                    *best = (score, order[k]);
+                }
+            }
+            true
+        };
+        // Ink above a segment running −1, so its partner lies above.
+        if a.dir < 0 {
+            for k in at + 1..spans.len() {
+                if !consider(k, &mut best) {
+                    break;
+                }
+            }
+        } else {
+            for k in (0..at).rev() {
+                if !consider(k, &mut best) {
+                    break;
                 }
             }
         }
@@ -683,54 +733,58 @@ fn link(segments: &mut [Segment], order: &mut Vec<u32>, units_per_em: f32, level
     }
 }
 
-/// Groups the segments into edges, sorted by position in `sorted`.
-/// O(s log s).
+/// Groups the segments into edges, sorted by position in `sorted`, from
+/// the link search's order of the segments by position. O(s log s).
 fn edges(scratch: &mut Scratch, threshold: f32) {
     let Scratch {
         segments,
         order,
+        keys,
         edges,
         sorted,
         longest,
         ..
     } = scratch;
     edges.clear();
-    order.clear();
-    order.extend(0..segments.len() as u32);
-    order.sort_by(|&a, &b| {
-        let (a, b) = (&segments[a as usize], &segments[b as usize]);
-        a.dir.cmp(&b.dir).then(a.pos.total_cmp(&b.pos))
-    });
+    debug_assert_eq!(order.len(), segments.len(), "the link search's order");
+    // The segments by direction, then position: the link search's order
+    // by position, one direction a segment can take at a time.
     let mut start_pos = f32::NAN;
-    for &index in order.iter() {
-        let segment = segments[index as usize];
-        let joins = edges.last().is_some_and(|edge: &Edge| {
-            edge.dir == segment.dir && segment.pos - start_pos <= threshold
-        });
-        if !joins {
-            start_pos = segment.pos;
-            edges.push(Edge {
-                pos: segment.pos,
-                dir: segment.dir,
-                round: true,
-                tip: true,
-                link: NONE,
-                serif: NONE,
-                blue: None,
-                fitted: 0.0,
-                done: false,
-                in_stem: false,
+    for dir in [-1, 0, 1] {
+        for &index in order.iter() {
+            let segment = segments[index as usize];
+            if segment.dir != dir {
+                continue;
+            }
+            let joins = edges.last().is_some_and(|edge: &Edge| {
+                edge.dir == segment.dir && segment.pos - start_pos <= threshold
             });
+            if !joins {
+                start_pos = segment.pos;
+                edges.push(Edge {
+                    pos: segment.pos,
+                    dir: segment.dir,
+                    round: true,
+                    tip: true,
+                    link: NONE,
+                    serif: NONE,
+                    blue: None,
+                    fitted: 0.0,
+                    done: false,
+                    in_stem: false,
+                });
+            }
+            let edge = edges.last_mut().expect("pushed");
+            edge.round &= segment.round;
+            edge.tip &= segment.tip;
+            // At its outermost segment, away from the ink.
+            if f32::from(segment.dir) * (segment.pos - edge.pos) > 0.0 {
+                edge.pos = segment.pos;
+            }
+            segments[index as usize].edge = edges.len() as u32 - 1;
         }
-        let edge = edges.last_mut().expect("pushed");
-        edge.round &= segment.round;
-        edge.tip &= segment.tip;
-        // At its outermost segment, away from the ink.
-        if f32::from(segment.dir) * (segment.pos - edge.pos) > 0.0 {
-            edge.pos = segment.pos;
-        }
-        segments[index as usize].edge = edges.len() as u32 - 1;
     }
+    debug_assert!(segments.iter().all(|segment| segment.edge != NONE));
     // Each edge takes the links of its longest linked segment.
     longest.clear();
     longest.resize(edges.len(), (0.0, 0.0));
@@ -750,9 +804,7 @@ fn edges(scratch: &mut Scratch, threshold: f32) {
             edge.serif = NONE;
         }
     }
-    sorted.clear();
-    sorted.extend(0..edges.len() as u32);
-    sorted.sort_by(|&a, &b| edges[a as usize].pos.total_cmp(&edges[b as usize].pos));
+    by_position(edges.iter().map(|edge| edge.pos), keys, sorted);
 }
 
 /// The fitted pixel of the zone of `style` that aligns `edge`, if any.
@@ -1131,5 +1183,34 @@ fn interpolation(
         } else {
             f0 + (y - y0) * (f1 - f0) / (y1 - y0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orders_positions_as_a_stable_sort_by_total_order() {
+        let positions = [
+            f32::NAN,
+            1.0,
+            -0.0,
+            f32::NEG_INFINITY,
+            0.0,
+            -f32::NAN,
+            1.0,
+            -1.0,
+            f32::INFINITY,
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE,
+            -1.0,
+        ];
+        let (mut keys, mut order) = (Vec::new(), Vec::new());
+        by_position(positions.iter().copied(), &mut keys, &mut order);
+        let mut stable: Vec<u32> = (0..positions.len() as u32).collect();
+        stable.sort_by(|&a, &b| positions[a as usize].total_cmp(&positions[b as usize]));
+        assert_eq!(order, stable);
     }
 }

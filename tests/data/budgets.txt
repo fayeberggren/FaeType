@@ -26,7 +26,7 @@ shape-arabic x86-64-v3 2071
 shape-cache-hit x86-64-v3 286
 outline-glyf x86-64-v3 4225 over
 outline-cff2 x86-64-v3 46525 over
-fit-light x86-64-v3 18636
+fit-light x86-64-v3 17737
 rebreak x86-64-v3 142
 atlas-hit x86-64-v3 100
 shared-cache-hit x86-64-v3 412
@@ -48,7 +48,7 @@ shape-arabic x86-64-v2 2095
 shape-cache-hit x86-64-v2 285
 outline-glyf x86-64-v2 4202 over
 outline-cff2 x86-64-v2 46829 over
-fit-light x86-64-v2 19997
+fit-light x86-64-v2 19037
 rebreak x86-64-v2 141
 atlas-hit x86-64-v2 100
 shared-cache-hit x86-64-v2 418
