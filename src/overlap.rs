@@ -37,7 +37,7 @@ use super::flatten::Polygons;
 /// The most work one overlap test may spend, as [`overlaps_within`]
 /// counts it: 2²⁴. The heaviest glyph of the test data's real fonts at
 /// 4.096 px per em, glyph 12056 of color-fonts' noto_flags CFF build,
-/// spends 165.639, about a hundredth of it.
+/// spends 227.432, about a 74th of it.
 pub const MAX_WORK: u64 = 1 << 24;
 
 type P = [i32; 2];

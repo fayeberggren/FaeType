@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 6 take 1,2 to 2,6 times their ceilings at `x86-64-v3` and 6 take 1,2 to 2,7 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 5 take 1,1 to 1,8 times their ceilings at `x86-64-v3` and 5 take 1,1 to 1,7 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -649,10 +649,18 @@ One algorithm, two executors, identical output.
    raster is axis-aligned and the key holds no transform: a caller animating
    scale draws through an offscreen layer, and a rotation or skew samples the
    entry bilinearly through the instance's transform.
-2. **Flatten.** Quadratics are split by the parabola-integral estimate of the
-   subdivision count for a tolerance of 1/16 px; cubics are approximated by
-   quadratics first. The output is line segments in 24.8 fixed point.
-   O(segments).
+2. **Flatten.** A curve of degree d is cut into n = ⌈√(d (d − 1) M /
+   (8 tol))⌉ pieces of equal parameter step, M the largest second
+   difference |Pᵢ₊₂ − 2 Pᵢ₊₁ + Pᵢ| of its control points (Wang's formula)
+   and tol = 1/16 px, and its points at parameters i / n are joined by
+   chords; a quadratic whose points are collinear takes its end alone. On a
+   piece from a to b, the chord's point at parameter t lies within
+   (t − a)(b − t) / 2 × max |C''| ≤ d (d − 1) M / (8 n²) ≤ tol of the
+   curve's, since C'' is d (d − 1) times a convex combination of the second
+   differences, so the polyline and the curve lie within 1/16 px of each
+   other. Points are evaluated in `f64` and rounded to the nearest 1/256
+   px, at most √2/512 px away. The output is line segments in 24.8 fixed
+   point. O(segments).
 3. **Accumulate.** For each segment and each pixel row it crosses, add its
    signed area to the cell it covers and the rest of its signed cover to the
    next cell, as font-rs does, of a 32-bit (16.16) integer buffer. All
@@ -727,10 +735,10 @@ glyph's size):
 | Size, px | 8 | 16 | 32 | 64 | 256 | 1.024 | 4.096 |
 |---|---|---|---|---|---|---|---|
 | Glyph limit | 2.098.176 | 3.149.824 | 5.259.264 | 9.502.720 | 35.651.584 | 152.043.520 | 806.354.944 |
-| Glyph | 13,7 | 19,2 | 18,1 | 14,2 | 8,5 | 8,4 | 10,7 |
-| Stroke, against 4 × the glyph limit | 6,4 | 7,8 | 9,2 | 9,5 | 9,8 | 7,9 | 6,7 |
+| Glyph | 13,7 | 18,7 | 17,9 | 14,2 | 8,5 | 8,4 | 10,7 |
+| Stroke, against 4 × the glyph limit | 6,5 | 8,0 | 9,1 | 9,2 | 8,8 | 6,8 | 5,5 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
-| COLR fill | 14,9 | 20,8 | 27,3 | 31,6 | 25,3 | 8,6 | 11,3 |
+| COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 25,3 | 8,6 | 11,3 |
 
 A COLR fill's work grows with s² until its picture passes 4.096 px a side, so
 the check also draws at 2.048, 3.072, and 3.584 px, keeping 5,8; 4,8; and 4,8.
@@ -833,7 +841,7 @@ search, and a step of the windings. Past 2²⁴ units
 (`overlap::MAX_WORK`) it stops and sets the flag, which is always safe, since a
 supersampled entry is exact for any winding. The heaviest glyph of the test
 data's real fonts at 4.096 px per em, glyph 12056 of color-fonts' noto_flags
-CFF build, spends 165.639, about a hundredth of the limit.
+CFF build, spends 227.432, about a 74th of the limit.
 
 A flagged outline runs the rasterisation's steps 3–4 with the device
 transform scaled by 4 on both axes, and each 4 × 4 block of resolved values
@@ -947,7 +955,7 @@ mask, or a filter.
 | Executor | The scalar CPU executor writes the finished picture as RGBA8 pixels for an atlas slot, which the caller uploads, or above 256 px for an image of its drawn size. A picture rasterises once per key while it is kept: in an atlas entry, or past an entry's size as an image kept beside the pages within the [atlas](#atlas)'s 64 MiB image budget, which `GlyphCache::glyph` keeps for glyphs and a caller keeps for its own pictures, such as SVG documents', through `insert_image`; one the budget has no room for beside this frame's images is drawn again each frame. The GPU kernels stay coverage-only; a caller animating scale draws it once at its largest scale |
 | Colour space | SVG gradient stops interpolate unpremultiplied in sRGB-encoded values and are premultiplied afterwards, as Chromium and resvg (tiny-skia's `gradient.rs`) do, and groups composite premultiplied in sRGB-encoded values, as SVG's initial `color-interpolation` of `sRGB` states. COLR gradients interpolate premultiplied in linear light, as OpenType's CPAL chapter requires, and COLR composites and blends compute in linear light, as the COLR chapter requires. SVG-in-OpenType gradients interpolate premultiplied, as CPAL requires for the SVG table too, in the space `color-interpolation` selects. Filter primitives run in linear light, SVG's initial `color-interpolation-filters`, or in sRGB-encoded values where that property computes to `sRGB`, primitive by primitive as resvg converts them, since Inkscape writes `sRGB` on its filters. The finished picture converts to the atlas encoding, premultiplied in linear light and then sRGB-encoded ([Codecs](codecs.md)), when written, and blends into the scene in linear light like any image |
 | Composite modes | The Porter–Duff operators (clear, source, destination, the four `over`, `in`, `out`, and `atop` pairs, xor, plus) and the separable and non-separable blend modes of W3C Compositing and Blending Level 1, which COLRv1's composite modes and SVG's `mix-blend-mode` both name |
-| Limits | Group depth ≤ 64; every group layer within the 4.096 × 4.096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4.096 × 4.096) is not counted; one picture takes at most 2³⁰ pixel operations (pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, counted before the coverage rasterises); each fill's or clip's coverage takes at most the paint [fill-work limit](#rasterisation) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units for s pixels: a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area; an SVG picture's compilation charges the same 2³⁰ beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, and its strokes' work at 4 units a unit (a dash step retires about 396 instructions, a pixel operation about 102) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 179.628 at 20 px per em and 521.472 at 4.096 px (glyphs 254 and 248 of the noto_flags CFF2 build), a 32nd of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it |
+| Limits | Group depth ≤ 64; every group layer within the 4.096 × 4.096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4.096 × 4.096) is not counted; one picture takes at most 2³⁰ pixel operations (pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, counted before the coverage rasterises); each fill's or clip's coverage takes at most the paint [fill-work limit](#rasterisation) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units for s pixels: a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area; an SVG picture's compilation charges the same 2³⁰ beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, and its strokes' work at 4 units a unit (a dash step retires about 396 instructions, a pixel operation about 102) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 179.775 at 20 px per em and 592.819 at 4.096 px (glyphs 254 and 248 of the noto_flags CFF2 build), a 28th of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it |
 | Cost | O(paint operations × covered pixels) per picture, once per size |
 
 ## Stroker
@@ -964,7 +972,7 @@ centre-line icon paths.
 | Transform and flatten | The path is flattened, dashed, and offset in user space, with the rasteriser's tolerance divided by the transform's largest singular value, and at least 2⁻²² of the path's extent plus half the width, and the finished outline is then transformed to device space, as tiny-skia's `stroke_path` does, so a non-uniform scale or skew shapes the pen and dash lengths stay in user units. `vector-effect: non-scaling-stroke` and the absolute-width mode, for icon strokes that keep their width at every size, instead transform first and offset in device space | O(output segments) |
 | Dashes | `stroke-dasharray` and `stroke-dashoffset` split each polyline by arc length; an odd-length array repeats; an array summing to 0 draws the undashed stroke; lengths are measured along the flattened polyline, and a dash ending inside a curve ends on its chord, across the curve's direction interpolated between the chord's ends; a closed subpath's first and last dashes that meet at its start are one dash, joined there; a pattern of more than 2²⁰ steps gives an empty outline; a zero-length dash takes both caps along the path's direction at its position, the later segment's at a vertex (SVG 2), so it draws a whole dot or square | O(segments + dashes) |
 | Offset | Each polyline segment is offset by ± half the width along its normal; the two sides become one closed contour per open subpath, or two per closed subpath | O(segments) |
-| Joins | The outer side of each vertex gets the join: `miter` (cut to `bevel` past `stroke-miterlimit` × width, default 4), `round` (an arc flattened within tolerance: ⌈θ / (2 acos(1 − tol / r))⌉ segments, or one when r ≤ tol / 2), or `bevel`. The inner side joins through the vertex, so nonzero winding fills overlaps and cusps without self-intersection removal. Vertices inside a curve, and the turns between a curve's tangent and its chords, turn round within the tolerance less the cubics' share; an open end is cut across the path's direction | O(1) per vertex plus arc segments |
+| Joins | The outer side of each vertex gets the join: `miter` (cut to `bevel` past `stroke-miterlimit` × width, default 4), `round` (an arc flattened within tolerance: ⌈θ / (2 acos(1 − tol / r))⌉ segments, or one when r ≤ tol / 2), or `bevel`. The inner side joins through the vertex, so nonzero winding fills overlaps and cusps without self-intersection removal. Vertices inside a curve, which lie on it, and the turns between a curve's tangent and its chords, turn round within the tolerance; an open end is cut across the path's direction | O(1) per vertex plus arc segments |
 | Caps | `butt`, `square` (extends half the width), `round` (half circle); a zero-length subpath draws a dot for `round` and `square` caps and nothing for `butt`, as SVG specifies | O(arc segments) |
 | Degenerate input | A subpath of zero length is found first and gets its cap, oriented along +x as SVG 2 specifies; other zero-length segments are then dropped before offsetting; a width or tolerance that is not positive and finite, non-finite coordinates, or a transform that is not finite or not invertible give an empty outline, as does a stroke past 2¹⁸ flattened vertices or 2²⁰ outline points | O(segments) |
 
@@ -1058,7 +1066,7 @@ change that regenerates the tables and runs every conformance file.
 | Shaping limit reached | Remaining glyphs keep their nominal mapping |
 | Glyph missing everywhere | `.notdef` of the primary face |
 | A family-list style whose collection has no face that loads, so no primary face | Its text lays out without glyphs, advance, or line height: lines, cursors, carets, and re-breaking work, and nothing is drawn |
-| Outline over a limit (composite depth, visits, points, decoder work, or charstring operations), a flattening past 2²¹ points (`MAX_FLATTENED`: the heaviest glyph of the test data's real fonts samples 45.518 at 4.096 px per em and 547.086 at 2²⁰ px, where its raster spans 648.561 px, within the 2²⁰ px raster side past which a glyph draws nothing), or a fill past its size's [fill-work limit](#rasterisation) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit; `FaceInstance::polygons` returns the error and leaves its polygons as they were |
+| Outline over a limit (composite depth, visits, points, decoder work, or charstring operations), a flattening past 2²¹ points (`MAX_FLATTENED`: the heaviest glyph of the test data's real fonts samples 65.101 at 4.096 px per em and 970.705 at 2²⁰ px, where its raster spans 648.561 px, within the 2²⁰ px raster side past which a glyph draws nothing), or a fill past its size's [fill-work limit](#rasterisation) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit; `FaceInstance::polygons` returns the error and leaves its polygons as they were |
 | COLR or SVG over limits | Monochrome coverage: the outline, or the EBDT bitmap that replaces it at a strike's size; one log line names the glyph each time its picture is abandoned, which the atlas then remembers ([Atlas](#atlas)) |
 | Stroke past its limits (2¹⁸ vertices, 2²⁰ points, 2²⁰ dash steps), or a stroke's or path's fill past 4 times the [fill-work limit](#rasterisation) of the size it draws at | Empty outline |
 | Atlas full of glyphs used this frame | Remaining coverage glyphs drawn through sparse strips each frame, and remaining colour glyphs and EBDT bitmaps as images kept beside the pages within their budget, drawn anew each frame only where the budget has no room for them |
@@ -1075,8 +1083,8 @@ one measured spends on the same glyphs at the same P99, FreeType, HarfBuzz,
 or cairo, rounded up: FæType must match or beat it; where none does, the
 ceiling is the operation's measured minimum work with a margin, or what the
 operation saves. The budgets are not all met. Every row is measured, shaping
-Devanagari and Arabic apart, 21 measurements per x86-64 level: 6 are over
-their ceilings at `x86-64-v3` and 6 at `x86-64-v2`. The Measured columns give each one's
+Devanagari and Arabic apart, 21 measurements per x86-64 level: 5 are over
+their ceilings at `x86-64-v3` and 5 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
 
@@ -1142,12 +1150,12 @@ rows count beyond their names:
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0,7 ×) | within (0,7 ×) |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) |
-| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | 1,3 × over | 1,2 × over |
-| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,6 ×) | within (0,5 ×) |
-| Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | 1,9 × over | 1,8 × over |
-| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | 1,2 × over | 1,2 × over |
-| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,4 × over | 1,2 × over |
-| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | 2,6 × over | 2,7 × over |
+| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,996 ×) | within (0,9 ×) |
+| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,5 ×) | within (0,4 ×) |
+| Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | 1,8 × over | 1,7 × over |
+| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | 1,1 × over | 1,1 × over |
+| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,4 × over | 1,1 × over |
+| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | 1,6 × over | 1,7 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) |
 | `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,5 ×) |
@@ -1361,7 +1369,7 @@ follow, and at `6aa278829ef3` whose `src/hb-limits.hh`, `src/OT/glyf/Glyph.hh`,
 and `src/hb-cff-interp-cs-common.hh` give the outline limits and whose
 `src/hb-ot-shaper-use.cc` and `src/hb-ot-shaper-arabic-joining-list.hh` give
 the joining scripts. Prior art: accumulation-buffer coverage (Raph Levien,
-font-rs), parabola flattening (Levien, "Flattening quadratic Béziers"), sparse
+font-rs), curve flattening by Wang's formula, sparse
 strips (Vello), outline-analysis grid fitting (the FreeType autohinter papers).
 Design source: the glyph and Unicode specifications of the Fæheimr project
 (its `docs/plan/crates/glyph.md` and `unicode.md`).

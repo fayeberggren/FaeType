@@ -81,10 +81,10 @@ pub const MAX_WORK: u64 = 1 << 30;
 /// side, 64 s² cells supersampled. From 3.197 px it passes [`MAX_WORK`],
 /// which then bounds a fill instead. The heaviest fill or clip of a COLR
 /// glyph of Noto Color Emoji's and color-fonts' builds takes, at 8, 16,
-/// 32, 64, 256, 1.024, 2.048, 3.072, 3.584, and 4.096 px per em, 141.228,
-/// 152.184, 194.240, 306.472, 1.533.352, 23.453.944, 93.165.520,
-/// 209.195.296, 268.709.592, and 142.986.864, margins of 14,9; 20,8; 27,3;
-/// 31,6; 25,3; 8,6; 5,8; 4,8; 4,8; and 11,3: its work grows with s² until
+/// 32, 64, 256, 1.024, 2.048, 3.072, 3.584, and 4.096 px per em, 141.420,
+/// 156.632, 211.928, 339.008, 1.532.520, 23.451.824, 93.132.496,
+/// 209.106.736, 268.710.696, and 142.978.744, margins of 14,9; 20,2; 25,0;
+/// 28,6; 25,3; 8,6; 5,8; 4,8; 4,8; and 11,3: its work grows with s² until
 /// its picture passes [`MAX_SIDE`] a side, as the largest do at 4.096 px,
 /// and at 3.584 px it is a quarter of [`MAX_WORK`]. O(1).
 pub fn max_fill_work(size: f32) -> u64 {

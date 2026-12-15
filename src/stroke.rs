@@ -24,7 +24,7 @@
 //! capped across the curve's direction there, interpolated between the
 //! directions at the chord's ends.
 
-use super::flatten::{CUBIC_SHARE, cubic_points, quad_points};
+use super::flatten::{cubic_points, quad_points};
 use super::outline::{Command, Transform};
 use super::raster::Path;
 use std::f64::consts::PI;
@@ -340,17 +340,15 @@ fn counted_outline(
     }
     let limit = f64::from(style.miter_limit);
     let round = Round::new(half, tolerance);
-    let smooth = Round::new(half, tolerance * (1.0 - CUBIC_SHARE));
     // A turn adds at most its arc's segments and 3 points; the most arc
-    // segments are a reversal's at the finer tolerance.
-    let step = 3 * (smooth.segments(PI) + 3) + 2;
+    // segments are a reversal's.
+    let step = 3 * (round.segments(PI) + 3) + 2;
     let mut outliner = Outliner {
         half,
         cap: style.cap,
         join: style.join,
         limit: if limit >= 0.0 { limit } else { 4.0 },
         round,
-        smooth,
         cap_arc: round.turn(-PI),
         // Room for a few points a vertex, which most strokes take.
         points: Vec::with_capacity(4 * vertices),
@@ -534,7 +532,7 @@ fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpat
         let complete = match controls {
             [None, _] => push(end),
             [Some(c), None] => quad_points(p0, c, end, tolerance, true, &mut push),
-            [Some(c0), Some(c1)] => cubic_points(p0, c0, c1, end, tolerance, true, &mut push),
+            [Some(c0), Some(c1)] => cubic_points(p0, c0, c1, end, tolerance, &mut push),
         };
         if !complete {
             return None;
@@ -941,11 +939,9 @@ struct Outliner {
     cap: Cap,
     join: Join,
     limit: f64,
-    /// The round joins and caps, flattened within the tolerance.
+    /// The round joins and caps, and the turns inside a curve, whose
+    /// vertices lie on it, flattened within the tolerance.
     round: Round,
-    /// The round joins inside a curve, whose vertices may lie off it by the
-    /// cubics' share of the tolerance, flattened within the rest.
-    smooth: Round,
     /// A round cap's half turn.
     cap_arc: Turn,
     /// The contours' points, and the end of each contour in them.
@@ -1092,7 +1088,7 @@ impl Outliner {
         left: &mut Vec<V>,
         right: &mut Vec<V>,
     ) {
-        let smooth = Shape::Round(self.smooth);
+        let smooth = Shape::Round(self.round);
         match vertex.tangents {
             Some((arriving, leaving)) => {
                 self.turn(vertex.p, chord_in, arriving, smooth, left, right);
@@ -1158,7 +1154,7 @@ impl Outliner {
         let start = first.tangents.map_or(before, |t| t.1);
         push(&mut left, add(first.p, scale(normal(start), h)));
         push(&mut right, sub(first.p, scale(normal(start), h)));
-        let smooth = Shape::Round(self.smooth);
+        let smooth = Shape::Round(self.round);
         if !self.cuts_across(start, before, length(0)) {
             self.turn(first.p, start, before, smooth, &mut left, &mut right);
         }
@@ -2181,7 +2177,10 @@ mod tests {
         // chords turn by about 0,1 radians, so a butt end across a chord
         // would sit up to about 0,1 off the exact end at its corners; cut
         // across the curve's direction, it is within 0,025, the rest the
-        // flattened length's shortfall.
+        // flattened length's shortfall. An end too near a vertex for that,
+        // cut across its chord and turned round to the direction, reaches
+        // past by up to h sin δ for the angle δ between the direction and
+        // the chords there (`Outliner::cuts_across`).
         let (r, tolerance, h) = (50.0, 1.0 / 16.0, 5.0);
         let k = 0.552_284_749_830_793_4 * r;
         let cubic = [[r, 0.0], [r, k], [k, r], [0.0, r]].map(|p: V| p.map(|v| f64::from(v as f32)));
@@ -2202,17 +2201,53 @@ mod tests {
         }
         let at_length = |length: f64| table.iter().find(|e| e.0 >= length).unwrap().1;
         let margin = tolerance + 0.01;
-        // Checks the butt end of `contours` across the curve at parameter
-        // `t`, its stroke behind or ahead of it.
-        let check = |contours: &[Vec<[f32; 2]>], t: f64, ahead: bool, label: f64| {
+        // The flattened vertices and their lengths along the polyline.
+        let vertices: Vec<V> = flatten(&path, &IDENTITY, tolerance).unwrap()[0]
+            .vertices
+            .iter()
+            .map(|v| v.p)
+            .collect();
+        let mut lengths = vec![0.0];
+        for w in vertices.windows(2) {
+            let d = sub(w[1], w[0]);
+            lengths.push(lengths[lengths.len() - 1] + d[0].hypot(d[1]));
+        }
+        // How far an end at `length` may reach past the exact end beyond
+        // the margin: h sin δ where it is too near a vertex to cut across
+        // the curve's direction, else nothing.
+        let reach = |length: f64| {
+            let direction = unit(cubic_at(&cubic, at_length(length)).1);
+            let i = (1..vertices.len() - 1)
+                .min_by(|&a, &b| {
+                    (lengths[a] - length)
+                        .abs()
+                        .total_cmp(&(lengths[b] - length).abs())
+                })
+                .unwrap();
+            let sin = |a: V, b: V| {
+                let c = unit(sub(b, a));
+                (direction[0] * c[1] - direction[1] * c[0]).abs()
+            };
+            let sin = sin(vertices[i - 1], vertices[i]).max(sin(vertices[i], vertices[i + 1]));
+            if h * sin >= 0.5 * (lengths[i] - length).abs() {
+                h * sin
+            } else {
+                0.0
+            }
+        };
+        // Checks the butt end of `contours` across the curve at the dash
+        // length `length`, its stroke behind or ahead of it.
+        let check = |contours: &[Vec<[f32; 2]>], length: f64, ahead: bool| {
+            let t = at_length(length);
             let (point, derivative) = cubic_at(&cubic, t);
             let (along, across) = (unit(derivative), normal(unit(derivative)));
+            let reach = margin + reach(length);
             for i in 0..=20 {
                 let u = -h + margin + (2.0 * (h - margin)) * f64::from(i) / 20.0;
                 let q = add(point, scale(across, u));
-                let (before, after) = (sub(q, scale(along, margin)), add(q, scale(along, margin)));
-                assert_eq!(winding(contours, before) != 0, !ahead, "{label} {u}");
-                assert_eq!(winding(contours, after) != 0, ahead, "{label} {u}");
+                let (before, after) = (sub(q, scale(along, reach)), add(q, scale(along, reach)));
+                assert_eq!(winding(contours, before) != 0, !ahead, "{length} {u}");
+                assert_eq!(winding(contours, after) != 0, ahead, "{length} {u}");
             }
         };
         let whole = StrokeStyle {
@@ -2220,9 +2255,13 @@ mod tests {
             ..StrokeStyle::default()
         };
         let solid = outline(&path, &whole, &IDENTITY, tolerance).unwrap();
-        check(&solid, 0.0, true, 0.0);
-        check(&solid, 1.0, false, 1.0);
-        for length in [7.3, 19.0, 31.7, 44.1, 61.9] {
+        check(&solid, 0.0, true);
+        check(&solid, table[table.len() - 1].0, false);
+        // Lengths along the curve, and just before and after each vertex.
+        let near = lengths[1..lengths.len() - 1]
+            .iter()
+            .flat_map(|&length| [length - 0.005, length + 0.005]);
+        for length in [7.3, 19.0, 31.7, 44.1, 61.9].into_iter().chain(near) {
             // A dash ending at the length, and one starting there.
             let ending = StrokeStyle {
                 dashes: vec![length as f32, 1000.0],
@@ -2234,8 +2273,8 @@ mod tests {
             };
             let ends = outline(&path, &ending, &IDENTITY, tolerance).unwrap();
             let starts = outline(&path, &starting, &IDENTITY, tolerance).unwrap();
-            check(&ends, at_length(length), false, length);
-            check(&starts, at_length(length), true, length);
+            check(&ends, length, false);
+            check(&starts, length, true);
         }
     }
 

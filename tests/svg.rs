@@ -252,7 +252,6 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
             "filters/feColorMatrix/type=saturate",
             "filters/feColorMatrix/without-attributes",
             "filters/feComposite/with-subregion-on-input-1",
-            "filters/feDropShadow/hsla-color",
             "filters/feGaussianBlur/complex-transform",
             "filters/feGaussianBlur/simple-case",
             "filters/feGaussianBlur/small-stdDeviation",
@@ -329,7 +328,7 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
         "resvg measures dashes along curves flattened to half a pixel: its dash ends drift \
          up to 0,27 user units around a circle, the stroker's stay within 0,05 of the exact \
          arc length (even-count's ends located on both pictures)",
-        Some(163),
+        Some(165),
         &[
             "painting/stroke-dasharray/comma-ws-separator",
             "painting/stroke-dasharray/even-count",
@@ -350,7 +349,7 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
          stroke, the stroker's within its tolerance (summed coverage error over the worst \
          pixels against an exact supersampled stroke: M-A 1,93 in resvg, 0,35 here; M-C's mean \
          0,18 in resvg, 0,13 here)",
-        Some(156),
+        Some(157),
         &[
             "painting/stroke-linejoin/arcs",
             "painting/stroke-linejoin/bevel",

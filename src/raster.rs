@@ -78,9 +78,9 @@ pub fn work_size(size: f32) -> u64 {
 /// fits an atlas entry, with s², supersampled 16 s²; the floor covers the
 /// many lines of a detailed glyph at small sizes. The heaviest glyph of the
 /// test data's real fonts takes, at 8, 16, 32, 64, 256, 1.024, and 4.096 px
-/// per em, 152.988, 163.776, 290.208, 667.304, 4.212.016, 18.181.616, and
-/// 75.039.296 (Selawik's glyph 383, overlap-flagged, 2.552 × 2.988 px),
-/// margins of 13,7; 19,2; 18,1; 14,2; 8,5; 8,4; and 10,7. At 16 px a raster
+/// per em, 153.180, 168.480, 293.984, 669.176, 4.215.584, 18.187.120, and
+/// 75.078.880 (Selawik's glyph 383, overlap-flagged, 2.552 × 2.988 px),
+/// margins of 13,7; 18,7; 17,9; 14,2; 8,5; 8,4; and 10,7. At 16 px a raster
 /// just within the limit takes about 4 × 10⁷ instructions to draw, and the
 /// count of one past it stops at the line that passes it, before any job
 /// runs. O(1).
@@ -91,10 +91,11 @@ pub fn max_work(size: f32) -> u64 {
 
 /// How many times [`max_work`] of the size it draws at a path's fill may
 /// take: a stroke's outline has several times the lines of the path it
-/// strokes, and the heaviest stroke of a real glyph, color-fonts'
-/// noto_flags flag (glyph 1042) stroked 1/25 em wide with round joins,
-/// takes 1.306.224 at 8 px per em and 481.766.520 at 4.096, margins of
-/// 6,4 and 6,7, and more at the sizes between.
+/// strokes, and the heaviest stroke of a real glyph's outline, 1/25 em
+/// wide with round joins, takes 1.297.992 at 8 px per em (Noto Color
+/// Emoji's glyph 25574) and 590.094.752 at 4.096 (color-fonts' noto_flags
+/// flag, glyph 1042), margins of 6,5 and 5,5, and more at the sizes
+/// between.
 pub const PATH_WORK: u64 = 4;
 
 /// What each cell a line's walk crosses counts beside each cell a job

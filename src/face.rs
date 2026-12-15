@@ -623,8 +623,8 @@ const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 /// 2²¹, 16 MiB of 24.8 points, sized from the raster limit. A curve's
 /// samples grow with the square root of its size, and the heaviest glyph
 /// of the test data's real fonts, a flag of color-fonts' noto_flags CFF
-/// build (glyph 1042), samples 45.518 points at 4.096 px per em and
-/// 547.086 at 2²⁰, where its raster spans 648.561 px, within
+/// build (glyph 1042), samples 65.101 points at 4.096 px per em and
+/// 970.705 at 2²⁰, where its raster spans 648.561 px, within
 /// [`MAX_RASTER`], beyond which a glyph draws nothing anyway.
 pub const MAX_FLATTENED: usize = 1 << 21;
 

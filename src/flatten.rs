@@ -2,15 +2,37 @@
 //! (`docs/design.md`, Rasterisation, step 2).
 //!
 //! Commands in device pixels become closed polygons of points in 24.8
-//! fixed point, [`UNIT`]s of 1/256 px. A quadratic curve is split by the
-//! parabola-integral estimate of its subdivision count and its points
-//! placed by the integral's inverse, as Raph Levien's "Flattening
-//! quadratic Béziers" does, for a tolerance of 1/16 px; a cubic curve is
-//! first approximated by quadratics within a tenth of that, its pieces
-//! counted from the cubic's third difference, and the quadratics take the
-//! rest; [`quad_points`] and [`cubic_points`] do the same at any
-//! tolerance for the stroker. Each contour is closed implicitly, and
-//! repeated points, which would be zero-length lines, are dropped.
+//! fixed point, [`UNIT`]s of 1/256 px, within [`TOLERANCE`]. A Bézier
+//! curve of degree d is cut into n pieces of equal parameter step,
+//!
+//! n = ⌈√(d (d − 1) M / (8 tol))⌉, M = maxᵢ |Pᵢ₊₂ − 2 Pᵢ₊₁ + Pᵢ|,
+//!
+//! the largest second difference of its control points (Wang's formula),
+//! and its points at parameters i / n are joined by chords;
+//! [`quad_points`] and [`cubic_points`] do the same at any tolerance for
+//! the stroker. Each contour is closed implicitly, and repeated points,
+//! which would be zero-length lines, are dropped.
+//!
+//! **Why each chord stays within tol of its piece.** On a piece from
+//! parameter a to b = a + 1/n, let L(t) be the chord's point at the same
+//! parameter, linear from C(a) to C(b). The difference e(t) = C(t) − L(t)
+//! is 0 at a and b and has e'' = C'', so
+//!
+//! e(t) = −∫ₐᵇ G(t, s) C''(s) ds, G(t, s) = n (min(s, t) − a)(b − max(s, t)) ≥ 0,
+//!
+//! and as ∫ₐᵇ G(t, s) ds = (t − a)(b − t) / 2 ≤ 1 / (8 n²),
+//! |e(t)| ≤ max |C''| / (8 n²). The second derivative of a curve of
+//! degree d is d (d − 1) times a convex combination of its control points'
+//! second differences, so max |C''| ≤ d (d − 1) M, and with n as above
+//! |e(t)| ≤ tol. Each point of a piece is thus within tol of its chord's
+//! point at the same parameter and each point of a chord within tol of the
+//! curve's: the polyline and the curve lie within tol of each other.
+//!
+//! Points are evaluated in `f64`, within 2⁻²⁰ px of the curve's own within
+//! the coordinate limit, and rounded to the nearest raster unit, at most
+//! √2/512 px away. A curve is flattened with its control points clamped to
+//! the coordinate limit, which a glyph within the raster limit never
+//! reaches.
 
 use super::outline::{Command, Point};
 use super::raster::{Line, UNIT, closed_lines};
@@ -18,9 +40,14 @@ use super::raster::{Line, UNIT, closed_lines};
 /// The flattening tolerance in device pixels.
 pub const TOLERANCE: f64 = 1.0 / 16.0;
 
-/// The largest coordinate magnitude kept, in pixels: 2²² px, so 24.8
-/// coordinates and their differences fit 32 bits.
-const LIMIT: f64 = (1 << 22) as f64;
+/// The largest coordinate magnitude kept, in raster units: 2³⁰, 2²² px,
+/// so 24.8 coordinates and their differences fit 32 bits.
+const LIMIT: f64 = (1u32 << 30) as f64;
+
+/// The most pieces one curve is cut into, which a curve within the
+/// coordinate limit, at most about 2¹⁴ pieces at [`TOLERANCE`], never
+/// reaches.
+const MAX_PIECES: usize = 1 << 16;
 
 /// Closed polygons in raster units: their points, and the exclusive end
 /// of each contour in them.
@@ -82,75 +109,118 @@ pub fn flatten(commands: &[Command], out: &mut Polygons) {
 }
 
 /// [`flatten`], stopping once it would sample more than `limit` points,
-/// whether it keeps them or drops them as repeats (as where a curve far
-/// past the coordinate limit clamps to one point), for paths whose size
+/// whether it keeps them or drops them as repeats, for paths whose size
 /// untrusted data sets: the points sampled, `None` when it stopped, `out`
 /// then holding a partial flattening. O(c + min(n, limit)) for c commands
 /// and n points it would sample.
 pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) -> Option<usize> {
     let mut flattener = Flattener {
-        out,
+        points: &mut out.points,
+        ends: &mut out.ends,
         start: [0.0, 0.0],
         current: [0.0, 0.0],
         contour: None,
-        sampled: 0,
-        limit,
+        last: [0, 0],
+        room: limit,
         over: false,
     };
-    for &command in commands {
+    for command in commands {
         if flattener.over {
             return None;
         }
         match command {
             Command::Move(p) => {
                 flattener.end();
-                flattener.begin(p);
+                flattener.begin(units(*p));
             }
             Command::Line(p) => {
                 flattener.ensure();
-                flattener.point(p);
+                let p = units(*p);
+                flattener.current = p;
+                flattener.samples(Pieces::ONE, |_| p, p);
             }
             Command::Quad(c, p) => {
                 flattener.ensure();
-                flattener.quad(flattener.current, c, p, TOLERANCE);
+                flattener.quad(units(*c), units(*p));
             }
             Command::Cubic(c0, c1, p) => {
                 flattener.ensure();
-                flattener.cubic(c0, c1, p);
+                flattener.cubic(units(*c0), units(*c1), units(*p));
             }
             Command::Close => flattener.end(),
         }
     }
     flattener.end();
-    (!flattener.over).then_some(flattener.sampled)
+    (!flattener.over).then_some(limit - flattener.room)
 }
 
 struct Flattener<'a> {
-    out: &'a mut Polygons,
-    start: Point,
-    current: Point,
-    /// The start of the open contour in the points.
+    points: &'a mut Vec<[i32; 2]>,
+    ends: &'a mut Vec<usize>,
+    /// The start of the open contour and the current point, in raster
+    /// units.
+    start: [f64; 2],
+    current: [f64; 2],
+    /// The start of the open contour in the points, and its last point.
     contour: Option<usize>,
-    /// The points sampled, the most it may sample, and whether a sample
-    /// passed that.
-    sampled: usize,
-    limit: usize,
+    last: [i32; 2],
+    /// The samples the limit leaves, and whether a sample passed it.
+    room: usize,
     over: bool,
 }
 
-fn f64s([x, y]: Point) -> [f64; 2] {
-    [f64::from(x), f64::from(y)]
+/// `p`, in pixels, in raster units, each coordinate clamped to
+/// ±[`LIMIT`], NaN taken as 0. O(1).
+#[inline(always)]
+fn units([x, y]: Point) -> [f64; 2] {
+    let unit = f64::from(UNIT);
+    let (x, y) = (f64::from(x) * unit, f64::from(y) * unit);
+    if x.abs() <= LIMIT && y.abs() <= LIMIT {
+        [x, y]
+    } else {
+        clamped([x, y])
+    }
+}
+
+/// [`units`] of a point past the limit or not a number. O(1).
+#[cold]
+#[inline(never)]
+fn clamped(p: [f64; 2]) -> [f64; 2] {
+    p.map(|v| {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(-LIMIT, LIMIT)
+        }
+    })
+}
+
+/// `p`, in raster units within ±2³¹, rounded to whole units, ties to
+/// even: adding 1,5 × 2⁵² puts each coordinate where `f64` steps by 1,
+/// which rounds it, and the low 32 bits of the sum's significand are the
+/// rounded value's two's complement. O(1).
+#[inline(always)]
+fn round(p: [f64; 2]) -> [i32; 2] {
+    const SHIFT: f64 = 6_755_399_441_055_744.0;
+    p.map(|v| (v + SHIFT).to_bits() as i32)
 }
 
 impl Flattener<'_> {
-    fn begin(&mut self, p: Point) {
-        self.contour = Some(self.out.points.len());
+    fn begin(&mut self, p: [f64; 2]) {
+        self.contour = Some(self.points.len());
         self.start = p;
         self.current = p;
-        self.push(f64s(p));
+        if self.room == 0 {
+            self.over = true;
+            return;
+        }
+        self.room -= 1;
+        self.last = round(p);
+        self.points.push(self.last);
     }
 
     /// Opens a contour at the current point if none is open.
+    #[inline(always)]
     fn ensure(&mut self) {
         if self.contour.is_none() {
             self.begin(self.current);
@@ -162,72 +232,169 @@ impl Flattener<'_> {
         let Some(start) = self.contour.take() else {
             return;
         };
-        let points = &mut self.out.points;
+        let points = &mut *self.points;
         if points.len() > start + 1 && points[points.len() - 1] == points[start] {
             points.pop();
         }
         if points.len() > start {
-            self.out.ends.push(points.len());
+            self.ends.push(points.len());
         }
         self.current = self.start;
     }
 
-    /// Adds `p`, in pixels, rounded to raster units, unless it repeats
-    /// the last point of the contour.
-    fn push(&mut self, [x, y]: [f64; 2]) {
-        if self.sampled >= self.limit {
-            self.over = true;
+    /// Flattens the quadratic from the current point through `c` to `p`.
+    /// O(n) for its n segments.
+    fn quad(&mut self, c: [f64; 2], p: [f64; 2]) {
+        let p0 = std::mem::replace(&mut self.current, p);
+        if collinear(p0, c, p) {
+            // Its turning point, if any, encloses nothing.
+            self.samples(Pieces::ONE, |_| p, p);
             return;
         }
-        self.sampled += 1;
-        let unit = |value: f64| (value.clamp(-LIMIT, LIMIT) * f64::from(UNIT)).round() as i32;
-        let point = [unit(x), unit(y)];
-        let start = self.contour.unwrap_or(0);
-        if self.out.points.len() > start && self.out.points.last() == Some(&point) {
-            return;
-        }
-        self.out.points.push(point);
-    }
-
-    fn point(&mut self, p: Point) {
-        self.push(f64s(p));
-        self.current = p;
-    }
-
-    /// Flattens the quadratic from `p0` through `p1` to `p2` within
-    /// `tolerance` px, stopping past the limit. O(n) for its n segments.
-    fn quad(&mut self, p0: Point, p1: Point, p2: Point, tolerance: f64) {
-        quad_points(f64s(p0), f64s(p1), f64s(p2), tolerance, false, &mut |p| {
-            self.push(p);
-            !self.over
-        });
-        self.current = p2;
+        let (pieces, at) = quad_form(p0, c, p, TOLERANCE * f64::from(UNIT));
+        self.samples(pieces, at, p);
     }
 
     /// Flattens the cubic from the current point through `c0` and `c1` to
-    /// `p` within the tolerance, stopping past the limit. O(q + n) for q
-    /// quadratics and n segments.
-    fn cubic(&mut self, c0: Point, c1: Point, p: Point) {
-        let p0 = f64s(self.current);
-        cubic_points(
-            p0,
-            f64s(c0),
-            f64s(c1),
-            f64s(p),
-            TOLERANCE,
-            false,
-            &mut |q| {
-                self.push(q);
-                !self.over
-            },
-        );
-        self.current = p;
+    /// `p`. O(n) for its n segments.
+    fn cubic(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) {
+        let p0 = std::mem::replace(&mut self.current, p);
+        let (pieces, at) = cubic_form(p0, c0, c1, p, TOLERANCE * f64::from(UNIT));
+        self.samples(pieces, at, p);
+    }
+
+    /// Adds to the open contour the points of a curve `at` gives at the
+    /// ends of its `pieces`, in raster units, `end` at the last, each
+    /// rounded and kept unless it repeats the last point; past the limit,
+    /// only those within it, marking the flattening over. O(n) for its n
+    /// pieces.
+    #[inline(always)]
+    fn samples(&mut self, pieces: Pieces, at: impl Fn(f64) -> [f64; 2], end: [f64; 2]) {
+        if self.over {
+            // The contour's first point passed the limit.
+            return;
+        }
+        let n = pieces.count;
+        let taken = if n <= self.room {
+            n
+        } else {
+            self.over = true;
+            self.room
+        };
+        self.room -= taken;
+        let (points, last) = (&mut *self.points, &mut self.last);
+        let mut keep = |point: [i32; 2]| {
+            if point != *last {
+                points.push(point);
+                *last = point;
+            }
+        };
+        // i / n as i × (1 / n), counted in `f64`, as `Pieces::parameters`
+        // gives them.
+        let mut i = 0.0;
+        for _ in 0..taken.min(n - 1) {
+            i += 1.0;
+            keep(round(at(i * pieces.step)));
+        }
+        if taken == n {
+            keep(round(end));
+        }
     }
 }
 
-/// The share of the tolerance a cubic's approximation by quadratics takes;
-/// flattening the quadratics takes the rest.
-pub(crate) const CUBIC_SHARE: f64 = 0.1;
+/// A curve's pieces of equal parameter step: their count n, and the step
+/// 1 / n.
+#[derive(Clone, Copy)]
+struct Pieces {
+    count: usize,
+    step: f64,
+}
+
+impl Pieces {
+    const ONE: Pieces = Pieces {
+        count: 1,
+        step: 1.0,
+    };
+
+    /// The pieces that keep a curve within `tolerance` of its chords,
+    /// n = ⌈√(`factor` M / (8 `tolerance`))⌉ for `factor` = d (d − 1) of a
+    /// curve of degree d whose largest second difference M is √`m2`; at
+    /// least 1 and at most [`MAX_PIECES`]. O(1).
+    #[inline(always)]
+    fn new(m2: f64, factor: f64, tolerance: f64) -> Pieces {
+        let n = (m2.sqrt() * (factor / (8.0 * tolerance))).sqrt().ceil();
+        // NaN, from a tolerance that is not positive, takes one.
+        let n = if n >= MAX_PIECES as f64 {
+            MAX_PIECES as f64
+        } else if n >= 1.0 {
+            n
+        } else {
+            1.0
+        };
+        Pieces {
+            count: n as usize,
+            step: 1.0 / n,
+        }
+    }
+
+    /// The parameters of the ends of the pieces but the last: i / n for i
+    /// from 1 to n − 1, as i × (1 / n). O(n).
+    fn parameters(self) -> impl Iterator<Item = f64> {
+        (1..self.count).map(move |i| i as f64 * self.step)
+    }
+}
+
+/// Whether the quadratic from `p0` through `p1` to `p2` runs along one
+/// line, enclosing nothing. O(1).
+#[inline(always)]
+fn collinear(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]) -> bool {
+    let a = [p0[0] - 2.0 * p1[0] + p2[0], p0[1] - 2.0 * p1[1] + p2[1]];
+    (p2[0] - p0[0]) * a[1] == (p2[1] - p0[1]) * a[0]
+}
+
+/// The pieces that keep the quadratic from `p0` through `p1` to `p2`
+/// within `tolerance` of its chords, and its point at a parameter, from
+/// its power form p0 + t (b + t a). O(1).
+#[inline(always)]
+fn quad_form(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    p2: [f64; 2],
+    tolerance: f64,
+) -> (Pieces, impl Fn(f64) -> [f64; 2]) {
+    let a = [p0[0] - 2.0 * p1[0] + p2[0], p0[1] - 2.0 * p1[1] + p2[1]];
+    let b = [2.0 * (p1[0] - p0[0]), 2.0 * (p1[1] - p0[1])];
+    let pieces = Pieces::new(a[0] * a[0] + a[1] * a[1], 2.0, tolerance);
+    let at = move |t: f64| [p0[0] + t * (b[0] + t * a[0]), p0[1] + t * (b[1] + t * a[1])];
+    (pieces, at)
+}
+
+/// The pieces that keep the cubic from `p0` through `p1` and `p2` to `p3`
+/// within `tolerance` of its chords, and its point at a parameter, from
+/// its power form p0 + t (b + t (c + t d)). O(1).
+#[inline(always)]
+fn cubic_form(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    p2: [f64; 2],
+    p3: [f64; 2],
+    tolerance: f64,
+) -> (Pieces, impl Fn(f64) -> [f64; 2]) {
+    let a0 = [p0[0] - 2.0 * p1[0] + p2[0], p0[1] - 2.0 * p1[1] + p2[1]];
+    let a1 = [p1[0] - 2.0 * p2[0] + p3[0], p1[1] - 2.0 * p2[1] + p3[1]];
+    let (m0, m1) = (a0[0] * a0[0] + a0[1] * a0[1], a1[0] * a1[0] + a1[1] * a1[1]);
+    let pieces = Pieces::new(if m0 > m1 { m0 } else { m1 }, 6.0, tolerance);
+    let b = [3.0 * (p1[0] - p0[0]), 3.0 * (p1[1] - p0[1])];
+    let c = [3.0 * a0[0], 3.0 * a0[1]];
+    let d = [a1[0] - a0[0], a1[1] - a0[1]];
+    let at = move |t: f64| {
+        [
+            p0[0] + t * (b[0] + t * (c[0] + t * d[0])),
+            p0[1] + t * (b[1] + t * (c[1] + t * d[1])),
+        ]
+    };
+    (pieces, at)
+}
 
 /// Passes the points after `p0` of the quadratic from `p0` through `p1` to
 /// `p2`, flattened within `tolerance`, to `emit`, ending with `p2`, until
@@ -243,169 +410,35 @@ pub(crate) fn quad_points(
     turns: bool,
     emit: &mut impl FnMut([f64; 2]) -> bool,
 ) -> bool {
-    let at = |t: f64| {
-        let mt = 1.0 - t;
-        [
-            mt * mt * p0[0] + 2.0 * mt * t * p1[0] + t * t * p2[0],
-            mt * mt * p0[1] + 2.0 * mt * t * p1[1] + t * t * p2[1],
-        ]
-    };
-    let sqrt_tolerance = tolerance.sqrt();
-    let d01 = [p1[0] - p0[0], p1[1] - p0[1]];
-    let d12 = [p2[0] - p1[0], p2[1] - p1[1]];
-    let dd = [d01[0] - d12[0], d01[1] - d12[1]];
-    let cross = (p2[0] - p0[0]) * dd[1] - (p2[1] - p0[1]) * dd[0];
-    let x0 = (d01[0] * dd[0] + d01[1] * dd[1]) / cross;
-    let x2 = (d12[0] * dd[0] + d12[1] * dd[1]) / cross;
-    let scale = (cross / (dd[0].hypot(dd[1]) * (x2 - x0))).abs();
-    let a0 = approx_integral(x0);
-    let a2 = approx_integral(x2);
-    if cross == 0.0 || !scale.is_finite() {
-        // The points are collinear: the curve runs along their line,
-        // turning back where its derivative, d01 − t dd, is zero.
-        let length = dd[0] * dd[0] + dd[1] * dd[1];
-        let t = (d01[0] * dd[0] + d01[1] * dd[1]) / length;
+    let (pieces, at) = quad_form(p0, p1, p2, tolerance);
+    if collinear(p0, p1, p2) {
+        // The curve runs along the points' line, turning back where its
+        // derivative, b + 2 t a, is zero.
+        let a = [p0[0] - 2.0 * p1[0] + p2[0], p0[1] - 2.0 * p1[1] + p2[1]];
+        let b = [2.0 * (p1[0] - p0[0]), 2.0 * (p1[1] - p0[1])];
+        let t = -(b[0] * a[0] + b[1] * a[1]) / (2.0 * (a[0] * a[0] + a[1] * a[1]));
         if turns && t > 0.0 && t < 1.0 && !emit(at(t)) {
             return false;
         }
         return emit(p2);
     }
-    let da = (a2 - a0).abs();
-    let sqrt_scale = scale.sqrt();
-    let estimate = if x0.signum() == x2.signum() {
-        da * sqrt_scale
-    } else {
-        // The curve passes its point of greatest curvature.
-        let x_min = sqrt_tolerance / sqrt_scale;
-        sqrt_tolerance * da / approx_integral(x_min)
-    };
-    let count = ((0.5 * estimate / sqrt_tolerance).ceil() as usize).clamp(1, 1 << 16);
-    if count > 1 {
-        let u0 = approx_inverse_integral(a0);
-        let u2 = approx_inverse_integral(a2);
-        for i in 1..count {
-            let u = approx_inverse_integral(a0 + (a2 - a0) * i as f64 / count as f64);
-            if !emit(at((u - u0) / (u2 - u0))) {
-                return false;
-            }
-        }
-    }
-    emit(p2)
+    pieces.parameters().all(|t| emit(at(t))) && emit(p2)
 }
 
 /// Passes the points after `p0` of the cubic from `p0` through `p1` and
 /// `p2` to `p3`, flattened within `tolerance`, to `emit`, ending with
-/// `p3`, until `emit` returns false; false when it did. The cubic is
-/// approximated by quadratics within [`CUBIC_SHARE`] of the tolerance,
-/// each flattened within the rest, `turns` as [`quad_points`] takes it.
-/// O(q + n) for q quadratics and n segments.
+/// `p3`, until `emit` returns false; false when it did. O(n) for its n
+/// segments.
 pub(crate) fn cubic_points(
     p0: [f64; 2],
     p1: [f64; 2],
     p2: [f64; 2],
     p3: [f64; 2],
     tolerance: f64,
-    turns: bool,
     emit: &mut impl FnMut([f64; 2]) -> bool,
 ) -> bool {
-    let cubic_tolerance = CUBIC_SHARE * tolerance;
-    // The midpoint quadratic of a cubic is within √3/36 × |p3 − 3p2 +
-    // 3p1 − p0| of it, and splitting into n pieces divides that by n³.
-    let third = [
-        p3[0] - 3.0 * p2[0] + 3.0 * p1[0] - p0[0],
-        p3[1] - 3.0 * p2[1] + 3.0 * p1[1] - p0[1],
-    ];
-    let error = 3f64.sqrt() / 36.0 * third[0].hypot(third[1]);
-    let pieces = cube_root_ceiling(error / cubic_tolerance);
-    let at = |t: f64| {
-        let mt = 1.0 - t;
-        let (a, b, c, d) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
-        [
-            a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
-            a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
-        ]
-    };
-    let tangent = |t: f64| {
-        let mt = 1.0 - t;
-        let (a, b, c) = (3.0 * mt * mt, 6.0 * mt * t, 3.0 * t * t);
-        [
-            a * (p1[0] - p0[0]) + b * (p2[0] - p1[0]) + c * (p3[0] - p2[0]),
-            a * (p1[1] - p0[1]) + b * (p2[1] - p1[1]) + c * (p3[1] - p2[1]),
-        ]
-    };
-    let mut start = p0;
-    // Each piece starts where the last ended, with its tangent there.
-    let (mut t0, mut d0) = (0.0, tangent(0.0));
-    for piece in 0..pieces {
-        let t1 = (piece + 1) as f64 / pieces as f64;
-        let end = if piece + 1 == pieces { p3 } else { at(t1) };
-        let step = (t1 - t0) / 3.0;
-        let d1 = tangent(t1);
-        let q1 = [start[0] + step * d0[0], start[1] + step * d0[1]];
-        let q2 = [end[0] - step * d1[0], end[1] - step * d1[1]];
-        let control = [
-            (3.0 * (q1[0] + q2[0]) - start[0] - end[0]) / 4.0,
-            (3.0 * (q1[1] + q2[1]) - start[1] - end[1]) / 4.0,
-        ];
-        if !quad_points(
-            start,
-            control,
-            end,
-            tolerance - cubic_tolerance,
-            turns,
-            emit,
-        ) {
-            return false;
-        }
-        (start, t0, d0) = (end, t1, d1);
-    }
-    true
-}
-
-/// The most quadratics one cubic is approximated by.
-const MAX_PIECES: usize = 1 << 12;
-
-/// `(v.cbrt().ceil() as usize).clamp(1, MAX_PIECES)`, the quadratics of a
-/// cubic whose midpoint error is `v` tolerances, without the cube root,
-/// which takes about 330 instructions, unless `v` lies within a relative
-/// 2⁻⁴⁰ of a cube: elsewhere a cube root within a relative 2⁻⁵⁰ of ∛v, as
-/// any within an ulp is, has the ceiling of ∛v itself, the least n with
-/// n³ ≥ v. O(n) for the result n.
-fn cube_root_ceiling(v: f64) -> usize {
-    // NaN and v ≤ 1 take one, as a cube root of at most 1 does.
-    if v.is_nan() || v <= 1.0 {
-        return 1;
-    }
-    // In f64, exact for n³ ≤ 2³⁶, as usize would overflow on 32-bit
-    // targets.
-    let cube = |n: usize| {
-        let n = n as f64;
-        n * n * n
-    };
-    if v > cube(MAX_PIECES) {
-        return MAX_PIECES;
-    }
-    let mut n = 2;
-    while cube(n) < v {
-        n += 1;
-    }
-    let margin = 1.0 / (1u64 << 40) as f64;
-    if v >= cube(n) * (1.0 - margin) || v <= cube(n - 1) * (1.0 + margin) {
-        return (v.cbrt().ceil() as usize).clamp(1, MAX_PIECES);
-    }
-    n
-}
-
-/// Levien's approximation of the parabola's arc-length integral.
-fn approx_integral(x: f64) -> f64 {
-    const D: f64 = 0.67;
-    x / (1.0 - D + (D.powi(4) + 0.25 * x * x).sqrt().sqrt())
-}
-
-/// Its inverse.
-fn approx_inverse_integral(x: f64) -> f64 {
-    const B: f64 = 0.39;
-    x * (1.0 - B + (B * B + 0.25 * x * x).sqrt())
+    let (pieces, at) = cubic_form(p0, p1, p2, p3, tolerance);
+    pieces.parameters().all(|t| emit(at(t))) && emit(p3)
 }
 
 #[cfg(test)]
@@ -458,18 +491,30 @@ mod tests {
         let n = all.points.len();
         assert_eq!(flatten_within(&commands, &mut exact, n), Some(n));
         assert_eq!(exact, all);
-        // A curve far past the coordinate limit clamps to one point, but
-        // its samples count.
+        // A curve past the coordinate limit is flattened with its control
+        // points clamped to it: these all clamp to one corner, a point
+        // sampled twice.
         let far = [
             Command::Move([1e7, 1e7]),
             Command::Quad([2e7, 9e7], [3e7, 1e7]),
             Command::Close,
         ];
         let mut one = Polygons::default();
-        let sampled = flatten_within(&far, &mut one, usize::MAX).unwrap();
-        assert_eq!(one.points.len(), 1);
+        assert_eq!(flatten_within(&far, &mut one, usize::MAX), Some(2));
+        assert_eq!(one.points, [[1 << 30, 1 << 30]]);
+        // Partly past it, a curve keeps within it, and a point that is
+        // not a number is taken as 0.
+        let partly = [
+            Command::Move([0.0, 0.0]),
+            Command::Quad([1e9, -1e9], [f32::NAN, 5.0]),
+            Command::Close,
+        ];
+        let mut within = Polygons::default();
+        let sampled = flatten_within(&partly, &mut within, usize::MAX).unwrap();
         assert!(sampled > 1000, "{sampled}");
-        assert_eq!(flatten_within(&far, &mut Polygons::default(), 1000), None);
+        assert_eq!(within.points.last(), Some(&[0, 5 * 256]));
+        let [x0, y0, x1, y1] = within.bounds().unwrap();
+        assert!(x0 == 0 && x1 <= 1 << 30 && y0 >= -(1 << 30) && y1 == 5 * 256);
     }
 
     #[test]
@@ -526,41 +571,6 @@ mod tests {
             Command::Close,
         ]);
         assert_eq!(folded.points, [[0, 0], [2560, 0], [2560, 2560], [0, 2560]]);
-    }
-
-    #[test]
-    fn counts_a_cubics_quadratics_as_its_cube_root_does() {
-        let reference = |v: f64| (v.cbrt().ceil() as usize).clamp(1, MAX_PIECES);
-        let mut values = vec![
-            f64::NAN,
-            f64::INFINITY,
-            -1.0,
-            0.0,
-            1.0,
-            1e300,
-            4096f64.powi(3),
-        ];
-        // Each cube, and the values just around it.
-        for n in 1..=MAX_PIECES as u64 + 1 {
-            let cube = (n * n * n) as f64;
-            let mut below = cube;
-            let mut above = cube;
-            for _ in 0..4 {
-                below = below.next_down();
-                above = above.next_up();
-                values.extend([below, above]);
-            }
-            values.extend([cube, cube * (1.0 + 1e-12), cube * (1.0 - 1e-12)]);
-        }
-        // Values spread over the range, as a cubic's errors fall.
-        let mut v = 1e-3;
-        while v < 1e12 {
-            values.push(v);
-            v *= 1.000_37;
-        }
-        for v in values {
-            assert_eq!(cube_root_ceiling(v), reference(v), "{v:e}");
-        }
     }
 
     fn flattened(commands: &[Command]) -> Polygons {
@@ -628,10 +638,10 @@ mod tests {
         };
         let error = deviation(&polygons.points, curve);
         assert!(error <= TOLERANCE + 2.0 / 256.0, "{error}");
-        // A parabola this size needs about 0,5 × its estimate / √tol pieces;
-        // uniform steps in t would need about twice as many.
+        // Its second difference, (0, −200), takes ⌈√(2 × 200 / (8 tol))⌉
+        // = ⌈√800⌉ pieces.
         let segments = polygons.points.len() - 1;
-        assert!((20..=40).contains(&segments), "{segments}");
+        assert_eq!(segments, 29);
     }
 
     #[test]
@@ -652,6 +662,42 @@ mod tests {
         let error = deviation(&polygons.points, curve);
         assert!(error <= TOLERANCE + 2.0 / 256.0, "{error}");
         assert_eq!(*polygons.points.last().unwrap(), [100 * 256, 50 * 256]);
+    }
+
+    #[test]
+    fn keeps_curves_within_the_tolerance_and_its_rounding() {
+        // Quadratics and cubics of control points spread over squares of
+        // 0,5 to 200 px, from a fixed xorshift stream.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        // Rounding to whole units moves a point by at most √2/2 units.
+        let bound = TOLERANCE + 0.5f64.hypot(0.5) / 256.0 + 1e-9;
+        for i in 0..200 {
+            let size = 0.5 * 400f64.powf(next());
+            let mut point = || [(next() * size) as f32, (next() * size) as f32];
+            let p: [Point; 4] = [point(), point(), point(), point()];
+            let q = p.map(|[x, y]| [f64::from(x), f64::from(y)]);
+            let polygons = if i % 2 == 0 {
+                flattened(&[Command::Move(p[0]), Command::Quad(p[1], p[2])])
+            } else {
+                flattened(&[Command::Move(p[0]), Command::Cubic(p[1], p[2], p[3])])
+            };
+            let error = deviation(&polygons.points, |t| {
+                let mt = 1.0 - t;
+                let w = if i % 2 == 0 {
+                    [mt * mt, 2.0 * mt * t, t * t, 0.0]
+                } else {
+                    [mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t]
+                };
+                [0, 1].map(|k| (0..4).map(|j| w[j] * q[j][k]).sum())
+            });
+            assert!(error <= bound, "{i}: {p:?}: {error}");
+        }
     }
 
     #[test]
