@@ -542,16 +542,14 @@ impl<'a> Coverage<'a> {
         let (presence, rest) = rest.split_at(8 * words);
         let (fulls, rest) = rest.split_at(8 * words);
         let (ranks, bits) = rest.split_at(2 * words);
+        let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
         let (mut total, mut partial, mut last) = (0, 0, 0);
         for ((present, full), rank) in presence
             .chunks_exact(8)
             .zip(fulls.chunks_exact(8))
             .zip(ranks.chunks_exact(2))
         {
-            let (present, full) = (
-                u64::from_le_bytes(array(present)),
-                u64::from_le_bytes(array(full)),
-            );
+            let (present, full) = (word(present), word(full));
             if full & !present != 0
                 || usize::from(u16::from_le_bytes([rank[0], rank[1]])) != partial
             {
@@ -565,8 +563,8 @@ impl<'a> Coverage<'a> {
             && total == pages
             && bits.len() == 32 * partial
             && bits.chunks_exact(32).all(|page| {
-                let word = |at: usize| u64::from_le_bytes(array(&page[at..]));
-                let (a, b, c, d) = (word(0), word(8), word(16), word(24));
+                let (a, b) = (word(&page[..8]), word(&page[8..16]));
+                let (c, d) = (word(&page[16..24]), word(&page[24..]));
                 a | b | c | d != 0 && a & b & c & d != u64::MAX
             })
     }

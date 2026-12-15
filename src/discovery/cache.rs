@@ -377,18 +377,20 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     let mut faces = 0;
     let mut paths_end = 0;
     for _ in 0..count {
+        let file: &[u8; 28] = reader.take(28)?.try_into().expect("28 bytes");
+        let field = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("4 bytes"));
         let path_at = Span {
-            start: reader.u32()?,
-            len: reader.u32()?,
+            start: field(0),
+            len: field(4),
         };
         let path = records.data.get(path_at.range()).unwrap_or_default();
         if path_at.start != paths_end || path.first() != Some(&b'/') || path.len() >= MAX_PATH {
             return Err(Corrupt("path"));
         }
         paths_end += path_at.len;
-        let size = reader.u64()?;
-        let mtime = reader.i64()?;
-        let count = reader.u32()?;
+        let size = u64::from_le_bytes(file[8..16].try_into().expect("8 bytes"));
+        let mtime = i64::from_le_bytes(file[16..24].try_into().expect("8 bytes"));
+        let count = field(24);
         if count > MAX_FACES {
             return Err(Corrupt("count"));
         }
@@ -402,7 +404,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         });
         faces += count;
     }
-    if records.data[..paths_end as usize].contains(&0) {
+    if has_zero_byte(&records.data[..paths_end as usize]) {
         return Err(Corrupt("path"));
     }
     let count = faces as usize;
@@ -414,7 +416,8 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     for file in &index.files {
         let mut last = None;
         for _ in 0..file.faces {
-            let face = read_record(reader.array()?, &records, file)?;
+            let bytes = reader.take(FACE)?.try_into().expect("FACE bytes");
+            let face = read_record(bytes, &records, file)?;
             // As a file's faces come: in ascending order, within the
             // collection limit, and within the index's limits.
             if last.is_some_and(|last| last >= face.index)
@@ -440,7 +443,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
 /// intervals of finite values in order, and a valid [`Coverage`] block.
 /// O(its parts' bytes).
 fn read_record(
-    bytes: [u8; FACE],
+    bytes: &[u8; FACE],
     records: &Records,
     file: &FileEntry,
 ) -> Result<FaceRecord, Corrupt> {
@@ -548,6 +551,22 @@ fn read_record(
             coverage,
         },
     })
+}
+
+/// Whether any byte of `bytes` is zero, eight bytes a step. O(n) for n
+/// bytes.
+fn has_zero_byte(bytes: &[u8]) -> bool {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let mut words = bytes.chunks_exact(8);
+    // A word's byte is zero where subtracting one borrows into its top bit
+    // and the byte's own top bit is clear; no other byte sets that bit
+    // unless a lower byte of the word is zero.
+    let mut found = 0;
+    for word in &mut words {
+        let word = u64::from_le_bytes(word.try_into().expect("8 bytes"));
+        found |= word.wrapping_sub(LOW) & !word;
+    }
+    found & LOW << 7 != 0 || words.remainder().contains(&0)
 }
 
 /// Whether `at` is a string of `records` of at most [`MAX_NAME_BYTES`].
