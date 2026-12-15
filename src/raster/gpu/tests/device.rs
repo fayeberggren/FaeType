@@ -1,13 +1,23 @@
-//! Kernels of the coverage kernels' interface on a real GPU. The tests
+//! The coverage kernels on a real GPU, against [`CpuRasterizer`]'s cells
+//! and coverage bit for bit, as the interpreter tests compare them. They
 //! never run in a plain `cargo test`: each is ignored, and runs, when
 //! asked for with `--ignored`, on the device whose DRM render node
 //! `FAETYPE_TEST_GPU` names, printing `not run` without it.
 //!
-//! Step 1 runs kernels without loops: a no-op kernel, then a kernel that
-//! copies input words and the push constants into the scratch, which shows
-//! the words and push constants every later kernel reads arrive intact.
-//! Every module must pass `spirv-val`, and runs on the interpreter before
-//! the device. A submission that has not finished within the context's
+//! Each test runs the steps before its own first, on the same device, so
+//! a device never meets a batch before the kernels without loops have run
+//! and the one small batch has matched: (1) a no-op kernel, then a kernel
+//! that copies input words and the push constants into the scratch, which
+//! shows the words and push constants every later kernel reads arrive
+//! intact; (2) one small batch; (3) the interpreter tests' corpus. Every
+//! module must pass `spirv-val`. Before a batch is submitted, the
+//! interpreter runs the same modules on the same words and push constants
+//! and checks that every invocation ends within its step limit, without an
+//! access out of bounds, a race, or an operation Vulkan leaves undefined,
+//! and that its result matches the CPU's, so the kernels end on every
+//! batch the device takes; the batch must also stay within
+//! [`MAX_INSTRUCTIONS`] and every dispatch within [`MAX_DEVICE_GROUPS`]
+//! workgroups. A submission that has not finished within the context's
 //! fence timeout aborts the process ([`super::vulkan`]).
 
 use std::path::Path;
@@ -15,13 +25,23 @@ use std::path::Path;
 use super::vulkan::{
     ACCESS_2_HOST_READ, ACCESS_2_SHADER_STORAGE_READ, ACCESS_2_SHADER_STORAGE_WRITE,
     ACCESS_2_TRANSFER_READ, ACCESS_2_TRANSFER_WRITE, BUFFER_USAGE_STORAGE_BUFFER,
-    BUFFER_USAGE_TRANSFER_DST, BUFFER_USAGE_TRANSFER_SRC, Commands, Gpu, GpuBuffer,
-    MEMORY_PROPERTY_DEVICE_LOCAL, MEMORY_PROPERTY_HOST_CACHED, MEMORY_PROPERTY_HOST_COHERENT,
-    MEMORY_PROPERTY_HOST_VISIBLE, PIPELINE_STAGE_2_ALL_TRANSFER, PIPELINE_STAGE_2_COMPUTE_SHADER,
-    PIPELINE_STAGE_2_HOST,
+    BUFFER_USAGE_TRANSFER_DST, BUFFER_USAGE_TRANSFER_SRC, Commands, ComputePipeline, Gpu,
+    GpuBuffer, MEMORY_PROPERTY_DEVICE_LOCAL, MEMORY_PROPERTY_HOST_CACHED,
+    MEMORY_PROPERTY_HOST_COHERENT, MEMORY_PROPERTY_HOST_VISIBLE, PIPELINE_STAGE_2_ALL_TRANSFER,
+    PIPELINE_STAGE_2_COMPUTE_SHADER, PIPELINE_STAGE_2_HOST,
 };
 use super::*;
 use crate::shader::{self, Access, tests::spirv_val};
+
+/// The most instructions the interpreter may run for a batch before it
+/// goes to the device: more than twice the corpus's heaviest batch, the
+/// two-sequence one's 115,769,060.
+const MAX_INSTRUCTIONS: u64 = 1 << 28;
+
+/// The most workgroups of one dispatch the device takes, 8192 invocations:
+/// the corpus's largest dispatch has 91, and a dispatch that hung would
+/// hold few of the shader engines a compositor shares.
+const MAX_DEVICE_GROUPS: u32 = 128;
 
 /// The kernels' storage-buffer accesses, reads and atomic adds.
 const STORAGE: u64 = ACCESS_2_SHADER_STORAGE_READ | ACCESS_2_SHADER_STORAGE_WRITE;
@@ -45,6 +65,41 @@ fn device_1_runs_kernels_without_loops() {
         return;
     };
     runs_kernels_without_loops(&gpu);
+}
+
+#[test]
+#[ignore = "runs on a real GPU: see docs/testing.md"]
+fn device_2_matches_the_cpu_on_one_small_batch() {
+    let Some(gpu) = gpu("device small batch") else {
+        return;
+    };
+    runs_kernels_without_loops(&gpu);
+    matches_the_cpu_on_one_small_batch(&Kernels::new(&gpu));
+}
+
+#[test]
+#[ignore = "runs on a real GPU: see docs/testing.md"]
+fn device_3_matches_the_cpu_on_the_corpus() {
+    let Some(gpu) = gpu("device corpus") else {
+        return;
+    };
+    runs_kernels_without_loops(&gpu);
+    let kernels = Kernels::new(&gpu);
+    matches_the_cpu_on_one_small_batch(&kernels);
+    let mut check = |batch: &RasterBatch, seed| kernels.matches_the_cpu(batch, seed);
+    let batch = shapes();
+    check(&batch, SHAPES_SEED);
+    eprintln!("device shapes: {} jobs", batch.jobs.len());
+    eprintln!("device strips: {} jobs", strips(&mut check));
+    eprintln!(
+        "device random contours: {} jobs",
+        random_contours(&mut check).0
+    );
+    let batch = sequences();
+    check(&batch, SEQUENCES_SEED);
+    eprintln!("device sequences: {} jobs", batch.jobs.len());
+    bundled_glyphs("device", &mut check);
+    test_data_glyphs("device", &mut check);
 }
 
 /// Fails unless `spirv-val` accepts `words`, the module of the kernel
@@ -213,6 +268,125 @@ impl Echo {
 fn the_echo_kernel_copies_words_and_push_constants() {
     let echo = Echo::new(&mut Random(5));
     assert_eq!(echo.interpreted(), echo.expected);
+}
+
+/// Step 2: one small batch, a 16 px circle and the 8 px nested squares,
+/// one workgroup of each kernel.
+fn matches_the_cpu_on_one_small_batch(kernels: &Kernels) {
+    let mut batch = RasterBatch::default();
+    let lines = circle(8.25, 7.7, 5.3, 24, true, 1);
+    batch.push(16, 16, FillRule::NonZero, false, 0, &lines, [0, 0]);
+    let outer = polygon(&[[0, 0], [2048, 0], [2048, 2048], [0, 2048]]);
+    let inner = polygon(&[[512, 512], [1536, 512], [1536, 1536], [512, 1536]]);
+    batch.push(
+        8,
+        8,
+        FillRule::EvenOdd,
+        false,
+        0,
+        &[outer, inner].concat(),
+        [0, 0],
+    );
+    kernels.matches_the_cpu(&batch, 2);
+    eprintln!("device small batch: {} jobs", batch.jobs.len());
+}
+
+/// The coverage kernels' pipelines on a device.
+struct Kernels<'a> {
+    gpu: &'a Gpu,
+    accumulate: ComputePipeline<'a>,
+    resolve: ComputePipeline<'a>,
+}
+
+impl<'a> Kernels<'a> {
+    fn new(gpu: &'a Gpu) -> Kernels<'a> {
+        let pipeline = |kernel: Kernel| {
+            let words = kernel.spirv();
+            valid(&format!("{kernel:?}"), &words);
+            gpu.pipeline(&words)
+                .unwrap_or_else(|error| panic!("{kernel:?}: {error}"))
+        };
+        Kernels {
+            gpu,
+            accumulate: pipeline(Kernel::Accumulate),
+            resolve: pipeline(Kernel::Resolve),
+        }
+    }
+
+    /// Checks `batch` on the interpreter, as [`super::matches_the_cpu`]
+    /// does, and only then on the device, against the CPU's cells and
+    /// coverage, bit for bit; returns the instructions the interpreter
+    /// ran. O(i + c + p) for i instructions interpreted, c cells crossed,
+    /// and p pixels, besides the device's work.
+    fn matches_the_cpu(&self, batch: &RasterBatch, seed: u64) -> u64 {
+        let ran = super::matches_the_cpu(batch, seed);
+        assert!(
+            ran <= MAX_INSTRUCTIONS,
+            "a batch of {ran} instructions passes {MAX_INSTRUCTIONS}"
+        );
+        let got = self.on_the_device(batch, &mut Random(seed));
+        same_coverage(batch, &got, &cpu_coverage(batch), "the device");
+        ran
+    }
+
+    /// Each job's coverage from the device, recorded as
+    /// [`super::on_the_gpu`] runs the interpreter and a caller records
+    /// `batch`, with `docs/design.md`'s Atlas dependencies: the uploads of
+    /// the words and of noise into the scratch, then per sequence its
+    /// clear, each kernel's dispatches, and the copy-out of the words it
+    /// takes, one submission per sequence, whose cells are checked
+    /// against the CPU's. O(w + p) for w words and p pixels, besides the
+    /// device's work.
+    fn on_the_device(&self, batch: &RasterBatch, random: &mut Random) -> Vec<Vec<u8>> {
+        let mut out = vec![Vec::new(); batch.jobs.len()];
+        if batch.sequences.is_empty() {
+            return out;
+        }
+        let mut input = Vec::new();
+        let tables = batch.words(&mut input);
+        let words = batch
+            .sequences
+            .iter()
+            .map(|sequence| (sequence.cells + sequence.words) as usize)
+            .max()
+            .unwrap_or(0);
+        let noise: Vec<u32> = (0..words).map(|_| random.next() as u32).collect();
+        let mut buffers = Buffers::new(self.gpu, &input, &noise);
+        for sequence in &batch.sequences {
+            let plan = plan(sequence, tables);
+            for dispatch in plan.accumulate.clone().chain(plan.resolve.clone()) {
+                assert!(
+                    dispatch.groups <= MAX_DEVICE_GROUPS,
+                    "a dispatch of {} workgroups passes {MAX_DEVICE_GROUPS}",
+                    dispatch.groups
+                );
+            }
+            let used = 4 * u64::from(sequence.cells + sequence.words);
+            buffers.run(self.gpu, |commands, buffers| {
+                if plan.clear > 0 {
+                    commands.fill(&buffers.scratch, plan.clear);
+                    clear_to_kernels(commands);
+                }
+                for dispatch in plan.accumulate {
+                    commands.dispatch(&self.accumulate, &dispatch.push.bytes(), dispatch.groups);
+                }
+                commands.barrier(
+                    PIPELINE_STAGE_2_COMPUTE_SHADER,
+                    ACCESS_2_SHADER_STORAGE_WRITE,
+                    PIPELINE_STAGE_2_COMPUTE_SHADER,
+                    STORAGE,
+                );
+                for dispatch in plan.resolve {
+                    commands.dispatch(&self.resolve, &dispatch.push.bytes(), dispatch.groups);
+                }
+                copy_out(commands, buffers, used);
+            });
+            let scratch = buffers.download.read((used / 4) as usize);
+            accumulates_the_cpu_s_cells(batch, sequence, &scratch, "the device");
+            copy_coverage(batch, sequence, &scratch, &mut out);
+        }
+        out
+    }
 }
 
 /// A batch's buffers on the device: its words and the scratch, the

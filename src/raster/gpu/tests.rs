@@ -5,8 +5,8 @@
 //! coverage both: on the raster tests' shapes,
 //! strips with their gap windings, random overlapping contours, a batch of
 //! several sequences, and real glyphs of the bundled faces and of the
-//! test data's fonts. No GPU runs here; [`device`] runs kernels on one
-//! when asked for.
+//! test data's fonts. No GPU runs here; [`device`] runs the kernels on
+//! these batches on one when asked for.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
