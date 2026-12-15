@@ -205,17 +205,28 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
 /// half. The product's carries make how a changed word moves the state
 /// depend on the data, so no change of several words cancels out for
 /// every payload. It detects corruption, not a crafted file; the decoder
-/// checks every value either way. About five instructions per 8 bytes.
-/// O(n) for n bytes.
+/// checks every value either way. It reads four words a loop step, which
+/// saves a move a word at x86-64-v2, whose multiplication keeps its
+/// operands in fixed registers: about four instructions per 8 bytes there
+/// and at x86-64-v3. O(n) for n bytes.
 pub(crate) fn checksum(payload: &[u8]) -> u64 {
     let step = |state: u64, word: u64| {
         let product = u128::from(state ^ word) * 0x9e37_79b9_7f4a_7c15;
         product as u64 ^ (product >> 64) as u64
     };
-    let mut words = payload.chunks_exact(8);
-    let mut state = (&mut words).fold(0x243f_6a88_85a3_08d3, |state, word| {
-        step(state, u64::from_le_bytes(word.try_into().expect("8 bytes")))
-    });
+    let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+    let mut state = 0x243f_6a88_85a3_08d3;
+    let mut blocks = payload.chunks_exact(32);
+    for block in &mut blocks {
+        state = step(state, word(&block[..8]));
+        state = step(state, word(&block[8..16]));
+        state = step(state, word(&block[16..24]));
+        state = step(state, word(&block[24..]));
+    }
+    let mut words = blocks.remainder().chunks_exact(8);
+    for chunk in &mut words {
+        state = step(state, word(chunk));
+    }
     let rest = words.remainder();
     if !rest.is_empty() {
         let mut last = [0; 8];
