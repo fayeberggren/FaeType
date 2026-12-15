@@ -117,7 +117,7 @@ glyph instructions are never read or run.
 |---|---|
 | Counts and offsets | Checked against the table length and the limits stated per table; a count that cannot fit its table rejects that table |
 | `unitsPerEm` | Outside 16–16384 rejects the face |
-| Coordinates, metrics, deltas | After variations, clamped to ±16 × `unitsPerEm` |
+| Coordinates, metrics, deltas | After variations, clamped to ±16 × `unitsPerEm`, and a horizontal advance to 0 to 16 × `unitsPerEm`, as HarfBuzz gives one below 0 as 0 |
 | Stem hints | Positions and widths clamped to the glyph's bounding box; a negative width other than the −20 and −21 of edge (ghost) hints (Adobe TN 5177), or more than 96 stems per glyph, drops the glyph's hints |
 
 ## Containers

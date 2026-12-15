@@ -21,7 +21,8 @@ codecs' [Tests](codecs.md#tests) state what each suite must establish.
    some inputs, name them, such as `tools/fetch-data.sh ucd harfbuzz`. A
    rerun fetches only what is missing or pinned differently, and rewrites
    derived data only then, or, for the data HarfBuzz writes, when the system
-   library's version or the tool that writes it changes.
+   library's version, the tool that writes it, or, for the outlines, a file in
+   `tests/fonts/` changes.
 2. Run every suite of the workspace:
 
    ```sh
@@ -193,8 +194,9 @@ link, refused.
 
 The script then writes data derived from the inputs, each set rewritten
 when an input it reads was fetched, and a set HarfBuzz writes also when the
-system library's version or its tool's SHA-256 differs from those its
-`.done` marker records:
+system library's version or its tool's SHA-256, and for `outlines` the
+SHA-256 of `tests/fonts/`'s files, differs from those its `.done` marker
+records:
 
 | Derived | Content | Written by | Used by |
 |---|---|---|---|
