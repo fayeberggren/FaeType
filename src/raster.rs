@@ -451,9 +451,12 @@ fn split_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
     let pieces = ((dx.abs() + limit - 1) / limit)
         .max((dy.abs() + limit - 1) / limit)
         .max(1);
-    // a + d × i / n, rounded to nearest, halves up.
-    let along =
-        |base: i32, d: i64, i: i64| base + (2 * d * i + pieces).div_euclid(2 * pieces) as i32;
+    // a + d × i / n, rounded to nearest, halves up, summed in i64: the
+    // offset alone can pass i32 when the ends are more than 2³¹ apart, but
+    // the sum lies between the ends, so it fits.
+    let along = |base: i32, d: i64, i: i64| {
+        (i64::from(base) + (2 * d * i + pieces).div_euclid(2 * pieces)) as i32
+    };
     let mut from = a;
     let mut work = 0u64;
     for i in 1..=pieces {
