@@ -21,6 +21,8 @@
 //!
 //! A face whose file is absent prints "not run".
 
+mod common;
+
 use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
@@ -30,6 +32,8 @@ use std::sync::Arc;
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::fit::{self, Glyph, Mode, Points};
 use faetype::outline::{Command, IDENTITY, Kind};
+
+use common::number;
 
 /// The faces, by path under `target/data/`; the CFF ones each have one
 /// Private DICT, so their fitted hints refit against font 0.
@@ -133,9 +137,10 @@ fn zones(
         for (y, fitted, top) in [(low, fitted_low, false), (high, fitted_high, true)] {
             if in_zone(y, top) && !whole(fitted * scale) {
                 return Err(format!(
-                    "{name} {c} at {ppem} ppem: its {} at {y} lands at {} px",
+                    "{name} {c} at {ppem} ppem: its {} at {} lands at {} px",
                     if top { "top" } else { "bottom" },
-                    fitted * scale
+                    number(y),
+                    number(fitted * scale)
                 ));
             }
         }
@@ -191,7 +196,7 @@ fn every_glyph(
             .zip(&after.y)
             .find(|(a, b)| ((*b - *a) * scale).abs() > 1.0 + 1e-3)
         {
-            return Err(format!("{} moved {a} to {b}", at()));
+            return Err(format!("{} moved {} to {}", at(), number(a), number(b)));
         }
         if let Some([low, high]) = stems
             .iter()
@@ -200,7 +205,7 @@ fn every_glyph(
             return Err(format!(
                 "{} placed a stem of {} px",
                 at(),
-                (high - low) * scale
+                number((high - low) * scale)
             ));
         }
         let mut again = fitted.clone();
@@ -265,7 +270,11 @@ fn main() -> ExitCode {
                 Err(failure) => report.failed.push(failure),
             }
         }
-        println!("fitting: {name}: {moved} of {total} analysed glyph sizes move when fitted again");
+        println!(
+            "fitting: {name}: {} of {} analysed glyph sizes move when fitted again",
+            number(moved),
+            number(total)
+        );
     }
     for name in &not_run {
         println!("fitting: not run: {name} is absent");
@@ -275,9 +284,9 @@ fn main() -> ExitCode {
     }
     println!(
         "fitting: {} passed, {} failed, {} not run",
-        report.passed,
-        report.failed.len(),
-        not_run.len()
+        number(report.passed),
+        number(report.failed.len()),
+        number(not_run.len())
     );
     if report.failed.is_empty() {
         ExitCode::SUCCESS

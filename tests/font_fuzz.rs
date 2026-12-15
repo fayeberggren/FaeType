@@ -21,6 +21,8 @@
 //! prints the iteration, which reproduces its input. Missing fetched
 //! corpora print "not run"; the test-font seeds always run.
 
+mod common;
+
 use std::borrow::Cow;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -40,6 +42,8 @@ use faetype::tables::base::{self, BaseTable, Baseline};
 use faetype::tables::math::{Axis, Constant, Corner, MathTable, Stretched};
 use faetype::tables::{Directory, Font};
 use faetype::unicode::props::Script;
+
+use common::number;
 
 /// Mutated inputs in all.
 const ITERATIONS: u64 = 20_000;
@@ -210,7 +214,10 @@ fn exercise_math(
                 let count = assembly.glyphs().count();
                 if count != expected || count == 0 {
                     return Err(format!(
-                        "glyph {glyph}'s assembly to {target} holds {count} glyphs, not {expected}"
+                        "glyph {glyph}'s assembly to {} holds {} glyphs, not {}",
+                        number(target),
+                        number(count),
+                        number(expected)
                     ));
                 }
             }
@@ -270,8 +277,10 @@ fn check_parts(data: &[u8], index: u32) -> Result<(), String> {
             let length = directory.find(table.tag).map(|record| record.length);
             if table.tag != Tag::new(b"glyf") && Some(table.length) != length {
                 return Err(format!(
-                    "face {index}'s {:?} is {} bytes in part, {length:?} whole",
-                    table.tag, table.length
+                    "face {index}'s {:?} is {} bytes in part, {} whole",
+                    table.tag,
+                    number(table.length),
+                    length.map_or_else(|| "absent".into(), number)
                 ));
             }
         }
@@ -332,8 +341,10 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
                 let (width, height) = (p.picture.width as usize, p.picture.height as usize);
                 if p.picture.pixels.len() != 4 * width * height {
                     return Err(format!(
-                        "glyph {glyph}'s {width} × {height} picture holds {} bytes",
-                        p.picture.pixels.len()
+                        "glyph {glyph}'s {} × {} picture holds {} bytes",
+                        number(width),
+                        number(height),
+                        number(p.picture.pixels.len())
                     ));
                 }
             }
@@ -348,8 +359,9 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
                 let loaded = instance.fitted_outline(glyph, size, mode, &mut scratch, &mut fitted);
                 if loaded.is_ok() {
                     let scale = size / f32::from(face.units_per_em());
-                    moved_within_a_pixel(&commands, &fitted, scale)
-                        .map_err(|error| format!("glyph {glyph} at {size} ppem: {error}"))?;
+                    moved_within_a_pixel(&commands, &fitted, scale).map_err(|error| {
+                        format!("glyph {glyph} at {} ppem: {error}", number(size))
+                    })?;
                 }
             }
             if let Some(raster) =
@@ -368,7 +380,9 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
                     .find(|l| !inside(l.x0, l.y0) || !inside(l.x1, l.y1))
                 {
                     return Err(format!(
-                        "glyph {glyph}'s line {line:?} leaves its {width} × {height} raster"
+                        "glyph {glyph}'s line {line:?} leaves its {} × {} raster",
+                        number(width),
+                        number(height)
                     ));
                 }
             }
@@ -462,9 +476,9 @@ fn main() -> ExitCode {
     }
     println!(
         "font_fuzz: {} iterations over {} seeds, {} failed",
-        ITERATIONS,
-        corpus.len(),
-        failed.len()
+        number(ITERATIONS),
+        number(corpus.len()),
+        number(failed.len())
     );
     if failed.is_empty() {
         ExitCode::SUCCESS

@@ -32,6 +32,7 @@ use super::vulkan::{
 };
 use super::*;
 use crate::shader::{self, Access, tests::spirv_val};
+use crate::test_common::number;
 
 /// The most instructions the interpreter may run for a batch before it
 /// goes to the device: more than twice the corpus's heaviest batch, the
@@ -90,15 +91,15 @@ fn device_3_matches_the_cpu_on_the_corpus() {
     let mut check = |batch: &RasterBatch, seed| kernels.matches_the_cpu(batch, seed);
     let batch = shapes();
     check(&batch, SHAPES_SEED);
-    eprintln!("device shapes: {} jobs", batch.jobs.len());
-    eprintln!("device strips: {} jobs", strips(&mut check));
+    eprintln!("device shapes: {} jobs", number(batch.jobs.len()));
+    eprintln!("device strips: {} jobs", number(strips(&mut check)));
     eprintln!(
         "device random contours: {} jobs",
-        random_contours(&mut check).0
+        number(random_contours(&mut check).0)
     );
     let batch = sequences();
     check(&batch, SEQUENCES_SEED);
-    eprintln!("device sequences: {} jobs", batch.jobs.len());
+    eprintln!("device sequences: {} jobs", number(batch.jobs.len()));
     bundled_glyphs("device", &mut check);
     test_data_glyphs("device", &mut check);
 }
@@ -289,7 +290,7 @@ fn matches_the_cpu_on_one_small_batch(kernels: &Kernels) {
         [0, 0],
     );
     kernels.matches_the_cpu(&batch, 2);
-    eprintln!("device small batch: {} jobs", batch.jobs.len());
+    eprintln!("device small batch: {} jobs", number(batch.jobs.len()));
 }
 
 /// The coverage kernels' pipelines on a device.

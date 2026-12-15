@@ -18,6 +18,8 @@
 //!
 //! A suite whose data is absent prints "not run".
 
+mod common;
+
 use std::collections::HashSet;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -31,6 +33,8 @@ use faetype::flatten::Polygons;
 use faetype::raster::{self, FillRule, Job, Line, RasterBatch, SCRATCH, UNIT, Walk, accumulate};
 use faetype::simd::Kernel;
 use faetype::strips::{TILE, Tiling};
+
+use common::number;
 
 /// The sets whose font files the suite reads, within `target/data/`.
 const SETS: [&str; 4] = [
@@ -136,9 +140,11 @@ impl Checker {
                     None => report.passed += 1,
                     Some(kernel) => report.failed.push(format!(
                         "{}: the {} kernel differs from the reference under {rule:?} from \
-                         winding {winding}, {width} × {height} px, supersampled {supersample}",
+                         winding {winding}, {} × {} px, supersampled {supersample}",
                         what(),
-                        kernel.name()
+                        kernel.name(),
+                        number(width),
+                        number(height)
                     )),
                 }
             }
@@ -210,7 +216,7 @@ fn check_file(path: &Path, name: &str, size: f32, checker: &mut Checker, report:
             if width == 0 || height == 0 {
                 continue;
             }
-            let what = || format!("{name} face {index} glyph {glyph} at {size} px");
+            let what = || format!("{name} face {index} glyph {glyph} at {} px", number(size));
             for supersample in [false, true] {
                 let factor = if supersample {
                     raster::SUPERSAMPLE as i32
@@ -306,12 +312,12 @@ fn main() -> ExitCode {
     println!(
         "simd: {} passed, {} failed, {} not run; kernels {}; {} jobs past the scratch and {} \
          repeated glyphs skipped",
-        report.passed,
-        report.failed.len(),
-        not_run.len(),
+        number(report.passed),
+        number(report.failed.len()),
+        number(not_run.len()),
         names.join(", "),
-        report.skipped,
-        report.repeats
+        number(report.skipped),
+        number(report.repeats)
     );
     if report.failed.is_empty() {
         ExitCode::SUCCESS

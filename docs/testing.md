@@ -123,12 +123,14 @@ uncleared until a reboot.
 Every suite in `tests/` and `regenerate.rs` is a `harness = false` target. It
 prints its counts, such as
 `shaping: <passed> passed, <failed> failed, <not run> not run`, or one line
-per conformance file in `tests/unicode.rs`, and exits with a failure status
-when a case fails. When its data is absent, it prints `<suite>: not run: …`,
-naming the missing input, and exits with status 0, so a passing run without
-data shows "not run" rather than a pass count. `tests/shaping.rs` also prints
-one `not run` line per exclusion reason with its count. `tests/font_fuzz.rs`
-always runs its seeds from `tests/fonts/`.
+per conformance file in `tests/unicode.rs`, such as
+`unicode: NormalizationTest.txt: 1.115.081 cases pass`, and exits with a
+failure status when a case fails. Its counts and figures group thousands with
+full stops and take a decimal comma. When its data is absent, it prints
+`<suite>: not run: …`, naming the missing input, and exits with status 0, so
+a passing run without data shows "not run" rather than a pass count.
+`tests/shaping.rs` also prints one `not run` line per exclusion reason with
+its count. `tests/font_fuzz.rs` always runs its seeds from `tests/fonts/`.
 
 Every build of the workspace for x86-64 targets `x86-64-v2`
 (`.cargo/config.toml`). `tests/budgets/` measures the level its build
@@ -142,16 +144,18 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release --test budgets --target
 measures `x86-64-v3`, in a target directory of its own so that the
 `x86-64-v2` build stays. It prints each row's P99 with the mean of each part
 of its samples, then the rows of `tests/data/budgets.txt` this run
-measured. In a debug build, where the kernel refuses or multiplexes the instruction
-counter, or where the counter counts nothing on the core it runs on (such as
-a little core of an ARM CPU whose big cores' PMU takes the event: pin the run
-to the big cores with `taskset`), it prints `budgets: not run: …` before any
-row and exits with status 0. On AArch64, the plain build measures `armv8-a`
-and `RUSTFLAGS="-C target-feature=+dotprod,+fp16" cargo test --release --test
-budgets --target-dir target/armv8.2-a` measures `armv8.2-a`. The file holds for the Rust toolchain and C library it names; after an
-update of either, or a change to a measured row's code, run each level's
-command three times, keep each row's highest value, and update the factors
-of design.md's Budgets Measured columns and its Status row.
+measured, as plain integers to copy into the file. In a debug build, where
+the kernel refuses or multiplexes the instruction counter, or where the
+counter counts nothing on the core it runs on (such as a little core of an
+ARM CPU whose big cores' PMU takes the event: pin the run to the big cores
+with `taskset`), it prints `budgets: not run: …` before any row and exits
+with status 0. On AArch64, the plain build measures `armv8-a` and
+`RUSTFLAGS="-C target-feature=+dotprod,+fp16" cargo test --release --test
+budgets --target-dir target/armv8.2-a` measures `armv8.2-a`. The file holds
+for the Rust toolchain and C library it names; after an update of either,
+or a change to a measured row's code, run each level's command three
+times, keep each row's highest value, and update the factors of design.md's
+Budgets Measured columns and its Status row.
 
 ## Test data
 

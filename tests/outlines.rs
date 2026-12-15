@@ -42,6 +42,8 @@
 //!
 //! A suite whose data is absent prints "not run".
 
+mod common;
+
 use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -60,6 +62,8 @@ use faetype::raster::{self, FillRule};
 use faetype::strips::{self, Tiling};
 use faetype::stroke::{Cap, Join, StrokeStyle, stroke};
 use faetype::tables::Tag;
+
+use common::number;
 
 /// Glyphs the comparison skips, by set and file name, every glyph and the
 /// face's opening for an empty list, each with its reason. Faces with a
@@ -205,8 +209,8 @@ fn same_segments(ours: &[Segment], reference: &[Segment], tolerance: f64) -> Res
     if ours.len() != reference.len() {
         return Err(format!(
             "{} segments against {}",
-            ours.len(),
-            reference.len()
+            number(ours.len()),
+            number(reference.len())
         ));
     }
     let mut used = vec![false; reference.len()];
@@ -366,8 +370,9 @@ fn compare_font(name: &str, font: &[u8], reference: &[ReferenceFace], report: &m
                             Ok(())
                         } else {
                             Err(format!(
-                                "{what}: advance {advance} against {}",
-                                glyph.advance
+                                "{what}: advance {} against {}",
+                                number(advance),
+                                number(glyph.advance)
                             ))
                         }
                     });
@@ -589,8 +594,9 @@ fn containers(data: &Path, report: &mut Report) -> Vec<String> {
                 let count = reference.face().glyph_count;
                 if decoded.face().glyph_count != count {
                     return Err(format!(
-                        "{what}: {} glyphs against {count}",
-                        decoded.face().glyph_count
+                        "{what}: {} glyphs against {}",
+                        number(decoded.face().glyph_count),
+                        number(count)
                     ));
                 }
                 let mut scratch = Scratch::default();
@@ -760,8 +766,10 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
                         Err(format!("{}: over the {limit} limit", what()))
                     }
                     _ if work > MAX_WORK / WORK_MARGIN => Err(format!(
-                        "{}: {work} units of work, within {WORK_MARGIN} times the limit",
-                        what()
+                        "{}: {} units of work, within {} times the limit",
+                        what(),
+                        number(work),
+                        number(WORK_MARGIN)
                     )),
                     _ => Ok(()),
                 });
@@ -785,8 +793,10 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
                 report.check(match sampled {
                     Some(_) => Ok(()),
                     None => Err(format!(
-                        "{}: more than {room} points at {FLATTEN_SIZE} px per em",
-                        what()
+                        "{}: more than {} points at {} px per em",
+                        what(),
+                        number(room),
+                        number(FLATTEN_SIZE)
                     )),
                 });
                 let room = overlap::MAX_WORK / OVERLAP_MARGIN;
@@ -796,8 +806,10 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
                     Ok(())
                 } else {
                     Err(format!(
-                        "{}: {spent} units of overlap-test work at {FLATTEN_SIZE} px per em",
-                        what()
+                        "{}: {} units of overlap-test work at {} px per em",
+                        what(),
+                        number(spent),
+                        number(FLATTEN_SIZE)
                     ))
                 });
                 commands.clear();
@@ -808,7 +820,7 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
                     continue;
                 }
                 for (k, &size) in FILL_SIZES.iter().enumerate() {
-                    let at = || format!("{} at {size} px", what());
+                    let at = || format!("{} at {} px", what(), number(size));
                     report.check(check_fill(
                         &instance,
                         glyph,
@@ -849,7 +861,7 @@ fn check_fill(
     let transform = [scale, 0.0, 0.0, -scale, 0.0, 0.0];
     let info = instance
         .polygons(glyph, transform, scratch, &mut polygons)
-        .map_err(|error| format!("{}: {error} at {size} px per em", what()))?;
+        .map_err(|error| format!("{}: {error} at {} px per em", what(), number(size)))?;
     let Some([x0, y0, x1, y1]) = polygons.bounds() else {
         return Ok(());
     };
@@ -885,8 +897,11 @@ fn check_fill(
     take_share(peak, work, limit, what);
     if work > limit / FILL_MARGIN {
         return Err(format!(
-            "{}: {work} units of fill work at {size} px per em, against {limit}",
-            what()
+            "{}: {} units of fill work at {} px per em, against {}",
+            what(),
+            number(work),
+            number(size),
+            number(limit)
         ));
     }
     lines.clear();
@@ -899,7 +914,11 @@ fn check_fill(
         height,
     };
     if raster != Some(expected) {
-        return Err(format!("{}: rastered as {raster:?} at {size} px", what()));
+        return Err(format!(
+            "{}: rastered as {raster:?} at {} px",
+            what(),
+            number(size)
+        ));
     }
     Ok(())
 }
@@ -936,13 +955,17 @@ fn check_stroke(
     if shape.width == 0 || shape.height == 0 {
         let drawn = |command: &Command| !matches!(command, Command::Move(_) | Command::Close);
         if commands.iter().any(drawn) {
-            return Err(format!("{}: its stroke at {size} px is empty", what()));
+            return Err(format!(
+                "{}: its stroke at {} px is empty",
+                what(),
+                number(size)
+            ));
         }
         return Ok(());
     }
     let (mut lines, mut tiling) = (Vec::new(), Tiling::default());
     if !path.lines(1.0, size, true, &mut lines, &mut tiling) {
-        return Err(format!("{}: stroke at {size} px refused", what()));
+        return Err(format!("{}: stroke at {} px refused", what(), number(size)));
     }
     let walked: u64 = lines.iter().map(raster::line_work).sum();
     let filled = strips::fill_work(
@@ -956,12 +979,15 @@ fn check_stroke(
     let side = shape.width.max(shape.height);
     let (work, limit) = (walked + filled, raster::PATH_WORK * raster::max_work(size));
     take_share(peak, work, limit, &|| {
-        format!("{}, its raster {side} px", what())
+        format!("{}, its raster {} px", what(), number(side))
     });
     if work > limit / STROKE_MARGIN {
         return Err(format!(
-            "{}: stroke at {size} px takes {work}, against {limit}",
-            what()
+            "{}: stroke at {} px takes {}, against {}",
+            what(),
+            number(size),
+            number(work),
+            number(limit)
         ));
     }
     Ok(())
@@ -970,7 +996,9 @@ fn check_stroke(
 /// Takes into `peak` the share of `limit` that `work` is, in 2⁻²⁰.
 fn take_share(peak: &mut Peak, work: u64, limit: u64, what: &impl Fn() -> String) {
     let share = ((u128::from(work) << 20) / u128::from(limit)) as u64;
-    peak.take(share, || format!("{}: {work} of {limit}", what()));
+    peak.take(share, || {
+        format!("{}: {} of {}", what(), number(work), number(limit))
+    });
 }
 
 /// The limits suite, its files shared among the CPUs. O(as for
@@ -1038,33 +1066,33 @@ fn main() -> ExitCode {
     }
     println!(
         "outlines: {} passed, {} failed, {} not run; the overlap test flagged {} glyphs",
-        report.passed,
-        report.failed.len(),
-        not_run.len(),
-        report.flagged
+        number(report.passed),
+        number(report.failed.len()),
+        number(not_run.len()),
+        number(report.flagged)
     );
     println!(
         "outlines: limits: {} passed, {} failed, {} not run",
-        bounded.passed,
-        bounded.failed.len(),
-        limits_not_run.len(),
+        number(bounded.passed),
+        number(bounded.failed.len()),
+        number(limits_not_run.len()),
     );
     println!(
         "outlines: limits: the heaviest load spends {} ({}); the heaviest flattening samples {} \
          points ({}); the heaviest overlap test spends {} ({})",
-        peaks.work.value,
+        number(peaks.work.value),
         peaks.work.what,
-        peaks.points.value,
+        number(peaks.points.value),
         peaks.points.what,
-        peaks.overlap.value,
+        number(peaks.overlap.value),
         peaks.overlap.what
     );
     for (kind, peaks) in [("fill", &peaks.fills), ("stroke", &peaks.strokes)] {
         for peak in peaks {
             let margin = f64::from(1 << 20) / peak.value.max(1) as f64;
-            let margin = format!("{margin:.1}").replace('.', ",");
             println!(
-                "outlines: limits: the heaviest {kind} keeps a margin of {margin} ({})",
+                "outlines: limits: the heaviest {kind} keeps a margin of {} ({})",
+                number(format_args!("{margin:.1}")),
                 peak.what
             );
         }

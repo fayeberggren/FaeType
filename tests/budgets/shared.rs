@@ -11,6 +11,7 @@ use faetype::raster::{FillRule, rasterize};
 use faetype::shared::{FaceFile, SharedCache};
 
 use crate::TempDir;
+use crate::common::number;
 use crate::counter::{Counter, Measured, Recorder};
 use crate::face;
 use crate::outlines::ATLAS_FACE;
@@ -119,7 +120,8 @@ fn measure(
         }
     }
     Ok(recorder.finish(format!(
-        "{hits} hits of the Latin sentences' glyphs in {ATLAS_FACE} at 16 px and 4 phases, \
-         one strike file, {READERS} readers"
+        "{} hits of the Latin sentences' glyphs in {ATLAS_FACE} at 16 px and 4 phases, \
+         one strike file, {READERS} readers",
+        number(hits)
     )))
 }

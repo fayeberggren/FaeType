@@ -13,6 +13,7 @@ use super::*;
 use crate::outline::Setting;
 use crate::tables::Tag;
 use crate::tables::tests::{Bytes, sfnt};
+use crate::test_common::number;
 use crate::unicode::props::Script;
 
 /// A directory under the system's temporary directory, removed on drop.
@@ -2641,9 +2642,9 @@ fn scans_the_system_fonts() {
     }
     eprintln!(
         "system scan: {} faces in {} files, {} directories; config: {:?}",
-        collection.faces().len(),
-        report.walk.files,
-        report.walk.directories,
+        number(collection.faces().len()),
+        number(report.walk.files),
+        number(report.walk.directories),
         collection.config().diagnostics
     );
 }

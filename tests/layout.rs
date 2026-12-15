@@ -10,6 +10,8 @@
 //! builds. Each suite whose data `tools/fetch-data.sh` has not fetched
 //! prints "not run" and passes.
 
+mod common;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -33,6 +35,8 @@ use faetype::tables::base::Baseline;
 use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak};
 use faetype::unicode::{bidi, complex, segment};
 
+use common::number;
+
 /// The most failures a suite lists.
 const SHOWN: usize = 10;
 
@@ -55,7 +59,11 @@ impl Failures {
         if self.count == 0 {
             Ok(summary)
         } else {
-            Err(format!("{} failures, {summary}:{}", self.count, self.shown))
+            Err(format!(
+                "{} failures, {summary}:{}",
+                number(self.count),
+                self.shown
+            ))
         }
     }
 }
@@ -198,7 +206,10 @@ fn invariants(layout: &ParagraphLayout, text: &str) -> Result<(), String> {
                 .flatten()
                 .any(|c| (c.x - p.x).abs() < 1e-3 && c.top == p.top);
             if !same {
-                return Err(format!("{cursor:?} at {} hits {hit:?} at {again:?}", p.x));
+                return Err(format!(
+                    "{cursor:?} at {} hits {hit:?} at {again:?}",
+                    number(p.x)
+                ));
             }
         }
     }
@@ -249,7 +260,8 @@ fn rebreaks(
         let fresh = ParagraphLayout::new(text, spans, width, direction, max_lines, align);
         if *layout != fresh {
             return Err(format!(
-                "re-broken at {width} ({max_lines:?}, {align:?}): {:?}, not {:?}",
+                "re-broken at {} ({max_lines:?}, {align:?}): {:?}, not {:?}",
+                number(width),
                 layout.lines(),
                 fresh.lines()
             ));
@@ -381,7 +393,9 @@ fn line_breaks(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, String>
         }
     }
     Some(failures.finish(format!(
-        "{passed} cases pass, re-broken as new at {rebroken} widths"
+        "{} cases pass, re-broken as new at {} widths",
+        number(passed),
+        number(rebroken)
     )))
 }
 
@@ -402,7 +416,7 @@ fn bidi_case(
     let mut layout =
         ParagraphLayout::new(input, &spans, f32::INFINITY, direction, None, Align::Start);
     let [line] = layout.lines() else {
-        return Err(format!("{} lines", layout.lines().len()));
+        return Err(format!("{} lines", number(layout.lines().len())));
     };
     if line.level.to_string() != level {
         return Err(format!("paragraph level {}", line.level));
@@ -473,7 +487,9 @@ fn bidi_characters(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, Str
         }
     }
     Some(failures.finish(format!(
-        "{passed} cases pass, re-broken as new at {rebroken} widths"
+        "{} cases pass, re-broken as new at {} widths",
+        number(passed),
+        number(rebroken)
     )))
 }
 
@@ -538,7 +554,10 @@ fn fallback(fonts: &Path) -> Option<Result<String, String>> {
         failures.push(format!("visual order {visual:?}"));
     }
     Some(if failures.is_empty() {
-        Ok(format!("{count} clusters in their faces and order"))
+        Ok(format!(
+            "{} clusters in their faces and order",
+            number(count)
+        ))
     } else {
         Err(failures.join("; "))
     })
@@ -577,8 +596,9 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
             let want = glyph.x + caret * scale;
             if (found.x - want).abs() > 1e-2 {
                 failures.push(format!(
-                    "{text:?}: caret {offset} at {}, not {want}",
-                    found.x
+                    "{text:?}: caret {offset} at {}, not {}",
+                    number(found.x),
+                    number(want)
                 ));
             }
             let hit = layout.hit_test(found.x, found.top + found.height / 2.0);
@@ -599,7 +619,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
     );
     let glyphs: Vec<Glyph> = fi.runs(&fi.lines()[0])[0].glyphs().collect();
     if glyphs.len() != 1 {
-        failures.push(format!("Roboto's fi is {} glyphs", glyphs.len()));
+        failures.push(format!("Roboto's fi is {} glyphs", number(glyphs.len())));
     }
     let units = glyphs[0].advance * f32::from(roboto.face().units_per_em()) / 1000.0;
     failures.extend(check(&roboto, "fi", 0, &[(1, units / 2.0)]));
@@ -697,7 +717,7 @@ fn glyph_ys(layout: &ParagraphLayout, text: &str) -> Vec<(char, f32)> {
 /// they differ by more than 10⁻³. O(1).
 fn expect(failures: &mut Vec<String>, what: &str, found: f32, want: f32) {
     if (found - want).abs() > 1e-3 {
-        failures.push(format!("{what}: {found}, not {want}"));
+        failures.push(format!("{what}: {}, not {}", number(found), number(want)));
     }
 }
 
@@ -916,7 +936,7 @@ fn presentation_order(
         }
     }
     Some(if failures.is_empty() {
-        Ok(format!("{} clusters in their faces", cases.len()))
+        Ok(format!("{} clusters in their faces", number(cases.len())))
     } else {
         Err(failures.join("; "))
     })
@@ -1044,9 +1064,12 @@ fn emoji_sequences(
     }
     let newer = sequences.len() - supported.len();
     Some(failures.finish(format!(
-        "{whole} sequences each one colour glyph, {text} with VS15 in their text face, \
-         {joined} unknown ZWJ sequences as their parts; {newer} past emoji \
-         {NOTO_EMOJI_VERSION} not run per build"
+        "{} sequences each one colour glyph, {} with VS15 in their text face, {} unknown \
+         ZWJ sequences as their parts; {} past emoji {NOTO_EMOJI_VERSION} not run per build",
+        number(whole),
+        number(text),
+        number(joined),
+        number(newer)
     )))
 }
 
@@ -1266,12 +1289,15 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         || hit.offset > text.len()
     {
         failures.push(format!(
-            "without faces: {lines} lines, {glyphs} glyphs, then {:?}, {runs} runs, {hit:?}",
+            "without faces: {} lines, {} glyphs, then {:?}, {} runs, {hit:?}",
+            number(lines),
+            number(glyphs),
             layout
                 .lines()
                 .iter()
                 .map(|l| l.range.clone())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            number(runs)
         ));
     }
     // After "Hello " in Open Sans, "world" without a face advances
@@ -1306,7 +1332,10 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_dir);
     Some(if failures.is_empty() {
-        Ok(format!("{count} clusters in the faces discovery matches"))
+        Ok(format!(
+            "{} clusters in the faces discovery matches",
+            number(count)
+        ))
     } else {
         Err(failures.join("; "))
     })

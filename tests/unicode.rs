@@ -3,6 +3,8 @@
 //! `src/unicode/`. A suite missing any of its files prints "not run" with
 //! the file's name and passes.
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -13,6 +15,8 @@ use faetype::unicode::bidi::{self, Paragraph};
 use faetype::unicode::normalize::{self, Form};
 use faetype::unicode::props::BidiClass;
 use faetype::unicode::{case, props, segment};
+
+use common::number;
 
 /// A suite: its files under `ucd/`, the first naming it, and the check that
 /// takes their texts and returns a summary of the cases that pass or the
@@ -56,11 +60,13 @@ impl Failures {
     /// The suite's result after `passed` cases. O(1).
     fn finish(self, passed: usize) -> Result<String, String> {
         if self.count == 0 {
-            Ok(format!("{passed} cases pass"))
+            Ok(format!("{} cases pass", number(passed)))
         } else {
             Err(format!(
-                "{} failures, {passed} passes:{}",
-                self.count, self.shown
+                "{} failures, {} passes:{}",
+                number(self.count),
+                number(passed),
+                self.shown
             ))
         }
     }
@@ -151,21 +157,21 @@ fn untailored(_: &str, _: usize) -> bool {
 fn grapheme_breaks(files: &[String]) -> Result<String, String> {
     let segment = |input: &str| segment::graphemes(input).collect();
     let (passed, _) = boundaries(&files[0], true, segment, untailored)?;
-    Ok(format!("{passed} cases pass"))
+    Ok(format!("{} cases pass", number(passed)))
 }
 
 /// O(file).
 fn word_breaks(files: &[String]) -> Result<String, String> {
     let segment = |input: &str| segment::words(input).collect();
     let (passed, _) = boundaries(&files[0], true, segment, untailored)?;
-    Ok(format!("{passed} cases pass"))
+    Ok(format!("{} cases pass", number(passed)))
 }
 
 /// O(file).
 fn sentence_breaks(files: &[String]) -> Result<String, String> {
     let segment = |input: &str| segment::sentences(input).collect();
     let (passed, _) = boundaries(&files[0], true, segment, untailored)?;
-    Ok(format!("{passed} cases pass"))
+    Ok(format!("{} cases pass", number(passed)))
 }
 
 /// Whether CSS's `normal` removes the break UAX #14 gives at `offset`:
@@ -203,7 +209,9 @@ fn line_breaks(files: &[String]) -> Result<String, String> {
     };
     let (passed, excuses) = boundaries(&files[0], false, segment, css_affix)?;
     Ok(format!(
-        "{passed} cases pass, {excuses} of them without a break CSS's normal forbids"
+        "{} cases pass, {} of them without a break CSS's normal forbids",
+        number(passed),
+        number(excuses)
     ))
 }
 

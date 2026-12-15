@@ -6,11 +6,15 @@
 //! to 64 KiB, and with its output offered in pieces. A corpus that is
 //! absent prints "not run".
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use faetype::compress::{Brotli, Error, Inflate, Limits, Progress};
+
+use common::number;
 
 const UNLIMITED: Limits = Limits {
     output: u64::MAX,
@@ -69,7 +73,10 @@ fn decode(
         written += progress.produced;
         if progress.done {
             if read != input.len() {
-                return Err(format!("{} bytes after the end", input.len() - read));
+                return Err(format!(
+                    "{} bytes after the end",
+                    number(input.len() - read)
+                ));
             }
             output.truncate(written);
             return Ok(output);
@@ -162,7 +169,7 @@ fn zlib_streams(data: &Path, report: &mut Report) {
             let result =
                 decode(|i, o| decoder.decompress(i, o), &stream, 3104, feed).and_then(|rows| {
                     if rows.len() != 3104 {
-                        return Err(format!("{} bytes", rows.len()));
+                        return Err(format!("{} bytes", number(rows.len())));
                     }
                     match &first {
                         Some(expected) if *expected != rows => Err("differs from z00n2c08".into()),
@@ -269,8 +276,8 @@ fn main() -> ExitCode {
     }
     println!(
         "compression: {} passed, {} failed",
-        report.passed,
-        report.failed.len()
+        number(report.passed),
+        number(report.failed.len())
     );
     if report.failed.is_empty() {
         ExitCode::SUCCESS

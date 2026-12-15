@@ -27,6 +27,8 @@
 //!
 //! A suite whose data is absent prints "not run".
 
+mod common;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -39,6 +41,8 @@ use faetype::tables::Tag;
 use faetype::tables::math::{
     Axis, Constant, Corner, MAX_PARTS, MAX_REPETITIONS, MathTable, Stretched,
 };
+
+use common::number;
 
 /// Each font: its reference's set, its path under `target/data/`, and how
 /// many constructions of [`STRETCHED`] it has, so that a font that
@@ -289,7 +293,11 @@ fn close(what: &str, actual: f32, expected: f64, tolerance: f64) -> Result<(), S
     if (f64::from(actual) - expected).abs() <= tolerance {
         Ok(())
     } else {
-        Err(format!("{what} is {actual}, not {expected}"))
+        Err(format!(
+            "{what} is {}, not {}",
+            number(actual),
+            number(expected)
+        ))
     }
 }
 
@@ -309,7 +317,10 @@ fn constants(math: &MathTable, section: &Section, tolerance: f64) -> Result<(), 
         };
     };
     if section.constants.len() != 56 {
-        return Err(format!("{} constants listed", section.constants.len()));
+        return Err(format!(
+            "{} constants listed",
+            number(section.constants.len())
+        ));
     }
     for (name, value) in &section.constants {
         let actual = match name.as_str() {
@@ -379,7 +390,7 @@ fn glyph_info(
             };
             let (heights, values) = expected;
             if kern.height_count() != heights.len() || values.len() != heights.len() + 1 {
-                return Err(format!("{what}: {} heights", kern.height_count()));
+                return Err(format!("{what}: {} heights", number(kern.height_count())));
             }
             for (i, &height) in heights.iter().enumerate() {
                 close(&what, kern.height(i), height, tolerance)?;
@@ -393,7 +404,7 @@ fn glyph_info(
             }
             for probe in probes {
                 close(
-                    &format!("{what} at {probe}"),
+                    &format!("{what} at {}", number(probe)),
                     info.kern_at(glyph, *corner, probe as f32),
                     kern_at(heights, values, probe),
                     tolerance,
@@ -684,14 +695,19 @@ fn compare(stretched: Stretched, expected: &Expected) -> Result<(), String> {
         ) => {
             if assembly.repetitions() != *repetitions {
                 return Err(format!(
-                    "{} repetitions, not {repetitions}",
-                    assembly.repetitions()
+                    "{} repetitions, not {}",
+                    number(assembly.repetitions()),
+                    number(repetitions)
                 ));
             }
             close("the length", assembly.length(), *length, 1e-2)?;
             let actual: Vec<(u16, f32)> = assembly.glyphs().collect();
             if actual.len() != glyphs.len() {
-                return Err(format!("{} glyphs, not {}", actual.len(), glyphs.len()));
+                return Err(format!(
+                    "{} glyphs, not {}",
+                    number(actual.len()),
+                    number(glyphs.len())
+                ));
             }
             for (i, (&(glyph, offset), &(expected_glyph, expected_offset))) in
                 actual.iter().zip(glyphs).enumerate()
@@ -742,9 +758,10 @@ fn stretch(
                 let target = target as f32;
                 report.check(
                     format_args!(
-                        "{name}: U+{:04X} {} at {target}",
+                        "{name}: U+{:04X} {} at {}",
                         u32::from(c),
-                        axis_letter(axis)
+                        axis_letter(axis),
+                        number(target)
                     ),
                     compare(
                         math.stretch(glyph, axis, target),
@@ -758,7 +775,11 @@ fn stretch(
         format_args!("{name}: stretched constructions"),
         match stretched == constructions {
             true => Ok(()),
-            false => Err(format!("{stretched}, not {constructions}")),
+            false => Err(format!(
+                "{}, not {}",
+                number(stretched),
+                number(constructions)
+            )),
         },
     );
 }
@@ -845,9 +866,9 @@ fn main() -> ExitCode {
     }
     println!(
         "math: {} passed, {} failed, {} not run",
-        report.passed,
-        report.failed.len(),
-        report.not_run.len()
+        number(report.passed),
+        number(report.failed.len()),
+        number(report.not_run.len())
     );
     if report.failed.is_empty() {
         ExitCode::SUCCESS

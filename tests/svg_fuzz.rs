@@ -10,6 +10,8 @@
 //! has fetched them, resvg's test documents of at most 16 KiB. A failure
 //! prints the iteration, which reproduces its input.
 
+mod common;
+
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ use std::process::ExitCode;
 
 use faetype::raster::Raster;
 use faetype::svg::{Limits, SvgDocument};
+
+use common::number;
 
 /// Mutated documents drawn.
 const ITERATIONS: u64 = 4000;
@@ -301,9 +305,12 @@ fn main() -> ExitCode {
         println!("svg_fuzz: failed: {failure}");
     }
     println!(
-        "svg_fuzz: {ITERATIONS} iterations over {} seeds ({from_corpus} from resvg), {drawn} drawn, {} failed",
-        seeds.len(),
-        failures.len()
+        "svg_fuzz: {} iterations over {} seeds ({} from resvg), {} drawn, {} failed",
+        number(ITERATIONS),
+        number(seeds.len()),
+        number(from_corpus),
+        number(drawn),
+        number(failures.len())
     );
     if failures.is_empty() {
         ExitCode::SUCCESS

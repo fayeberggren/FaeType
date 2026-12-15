@@ -9,6 +9,7 @@ use faetype::fit::Mode;
 use faetype::outline::IDENTITY;
 use faetype::tables::{Tag, glyf, i16_at, metrics, u16_at};
 
+use crate::common::number;
 use crate::counter::{Counter, Measured, Recorder};
 use crate::face;
 use crate::text::LATIN;
@@ -109,7 +110,8 @@ pub fn outline_glyf(data: &Path, counter: &Counter) -> Result<Measured, String> 
         return Err("no glyph of 40 points".into());
     }
     Ok(recorder.finish(format!(
-        "{count} glyphs of 40 points of {}, {REPETITIONS} loads each",
+        "{} glyphs of 40 points of {}, {REPETITIONS} loads each",
+        number(count),
         GLYF_FACES.join(", ")
     )))
 }
@@ -183,7 +185,8 @@ pub fn outline_cff2(data: &Path, counter: &Counter) -> Result<Measured, String> 
         return Err("no variable CFF2 glyph".into());
     }
     Ok(recorder.finish(format!(
-        "{count} glyphs at named instances and axis extremes of {}, {REPETITIONS} loads each",
+        "{} glyphs at named instances and axis extremes of {}, {REPETITIONS} loads each",
+        number(count),
         CFF2_FACES.join(", ")
     )))
 }
@@ -218,7 +221,8 @@ pub fn fit_light(data: &Path, counter: &Counter) -> Result<Measured, String> {
         }
     }
     Ok(recorder.finish(format!(
-        "{count} glyphs of the Latin sentences in {}, {REPETITIONS} times each",
+        "{} glyphs of the Latin sentences in {}, {REPETITIONS} times each",
+        number(count),
         FIT_FACES.join(", ")
     )))
 }
@@ -275,8 +279,10 @@ pub fn atlas_hit(data: &Path, counter: &Counter) -> Result<Measured, String> {
     }
     Ok(recorder.finish(format!(
         "{} frames of the Latin sentences' glyphs in {ATLAS_FACE} at 16 px and 4 phases, \
-         {entries} entries, in {CACHES} caches",
-        frames.len()
+         {} entries, in {} caches",
+        number(frames.len()),
+        number(entries),
+        number(CACHES)
     )))
 }
 

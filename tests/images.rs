@@ -21,6 +21,8 @@
 //!
 //! A corpus that is absent prints "not run".
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -28,6 +30,8 @@ use std::process::ExitCode;
 
 use faetype::compress::{Inflate, Limits};
 use faetype::image::{Error, Form, jpeg, png};
+
+use common::number;
 
 struct Report {
     passed: usize,
@@ -200,7 +204,11 @@ fn pngsuite(data: &Path, report: &mut Report) {
             Some((width, height, reference)) => (|| {
                 let size = png::size(&file).map_err(|error| error.to_string())?;
                 if (size.width, size.height) != (*width, *height) {
-                    return Err(format!("size {size:?}"));
+                    return Err(format!(
+                        "size {} × {}",
+                        number(size.width),
+                        number(size.height)
+                    ));
                 }
                 let expected = expected_pixels(&file, reference)?;
                 for (form, expected) in [
@@ -340,7 +348,13 @@ fn jpegs(data: &Path, report: &mut Report) {
                             fs::read(data.join("djpeg").join(format!("{name}.pnm"))).unwrap();
                         let (width, height, rgb) = read_pnm(&reference);
                         if (width, height) != (size.width as usize, size.height as usize) {
-                            Err(format!("size {size:?}, djpeg {width} × {height}"))
+                            Err(format!(
+                                "size {} × {}, djpeg {} × {}",
+                                number(size.width),
+                                number(size.height),
+                                number(width),
+                                number(height)
+                            ))
                         } else {
                             let worst = output
                                 .chunks_exact(4)
@@ -381,8 +395,8 @@ fn main() -> ExitCode {
     }
     println!(
         "images: {} passed, {} failed",
-        report.passed,
-        report.failed.len()
+        number(report.passed),
+        number(report.failed.len())
     );
     if report.failed.is_empty() {
         ExitCode::SUCCESS

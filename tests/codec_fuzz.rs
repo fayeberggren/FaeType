@@ -10,6 +10,8 @@
 //! decoder and iteration, which reproduce its input. A corpus that is
 //! absent prints "not run".
 
+mod common;
+
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ use std::process::ExitCode;
 
 use faetype::compress::{Brotli, Error, Inflate, Limits, Progress, crc32};
 use faetype::image::{self, Form, Size, jpeg, png};
+
+use common::number;
 
 /// Mutated inputs per decoder.
 const ITERATIONS: u64 = 3000;
@@ -106,7 +110,7 @@ fn stream(
         output.extend_from_slice(&buffer[..progress.produced]);
         at += progress.consumed;
         if output.len() as u64 > LIMITS.output {
-            panic!("{} bytes past the output limit", output.len());
+            panic!("{} bytes past the output limit", number(output.len()));
         }
         if progress.done || (progress.consumed == 0 && progress.produced == 0 && at == input.len())
         {
@@ -322,9 +326,9 @@ fn main() -> ExitCode {
     }
     println!(
         "codec_fuzz: {} decoders, {} iterations each, {} failed",
-        runs,
-        ITERATIONS,
-        failures.len()
+        number(runs),
+        number(ITERATIONS),
+        number(failures.len())
     );
     if failures.is_empty() {
         ExitCode::SUCCESS

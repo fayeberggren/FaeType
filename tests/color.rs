@@ -59,6 +59,8 @@
 //!
 //! A suite whose data is absent prints "not run".
 
+mod common;
+
 use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
@@ -77,6 +79,8 @@ use faetype::paint;
 use faetype::tables::Tag;
 use faetype::tables::colr::{self, ColorIndex, ColorLine, Colr, Paint};
 use faetype::tables::cpal::Cpal;
+
+use common::number;
 
 const SIZE: f32 = 40.0;
 const PHASE: [f32; 2] = [0.25, 0.5];
@@ -1258,14 +1262,26 @@ fn fills(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest<{ FILL_SIZE
                                         continue;
                                     }
                                     Err(error) => {
-                                        own.check(Err(format!("{} at {size} px: {error}", what())));
+                                        own.check(Err(format!(
+                                            "{} at {} px: {error}",
+                                            what(),
+                                            number(size)
+                                        )));
                                         continue;
                                     }
                                 };
                             let limit = paint::max_fill_work(size);
                             let share = ((u128::from(work) << 20) / u128::from(limit)) as u64;
-                            let candidate =
-                                (share, format!("{} at {size} px: {work} of {limit}", what()));
+                            let candidate = (
+                                share,
+                                format!(
+                                    "{} at {} px: {} of {}",
+                                    what(),
+                                    number(size),
+                                    number(work),
+                                    number(limit)
+                                ),
+                            );
                             if candidate > heaviest[k] {
                                 heaviest[k] = candidate;
                             }
@@ -1273,8 +1289,11 @@ fn fills(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest<{ FILL_SIZE
                                 Ok(())
                             } else {
                                 Err(format!(
-                                    "{} at {size} px: a fill of {work}, against {limit}",
-                                    what()
+                                    "{} at {} px: a fill of {}, against {}",
+                                    what(),
+                                    number(size),
+                                    number(work),
+                                    number(limit)
                                 ))
                             });
                         }
@@ -1334,12 +1353,19 @@ fn cap(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
                                     own.check(if work <= MAX_DECODE_WORK / CAP_MARGIN {
                                         Ok(())
                                     } else {
-                                        Err(format!("{} at {size} px: {work} units", what()))
+                                        Err(format!(
+                                            "{} at {} px: {} units",
+                                            what(),
+                                            number(size),
+                                            number(work)
+                                        ))
                                     });
                                 }
-                                Err(error) => {
-                                    own.check(Err(format!("{} at {size} px: {error}", what())))
-                                }
+                                Err(error) => own.check(Err(format!(
+                                    "{} at {} px: {error}",
+                                    what(),
+                                    number(size)
+                                ))),
                             }
                         }
                     }
@@ -1532,10 +1558,13 @@ fn compare(
     }
     let total = ((right - left) * (bottom - top)).max(1) as usize;
     if differing * 200 > total && differing > 2 {
-        let off = format!("{:.4}", worst.0).replace('.', ",");
         return Err(format!(
-            "{differing} of {total} pixels differ, by up to {off} at ({}, {})",
-            worst.1, worst.2
+            "{} of {} pixels differ, by up to {} at ({}, {})",
+            number(differing),
+            number(total),
+            number(format_args!("{:.4}", worst.0)),
+            worst.1,
+            worst.2
         ));
     }
     Ok(())
@@ -1686,7 +1715,7 @@ fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &
     } else {
         Err(format!(
             "{name}: {} pictures past an entry at 300 px",
-            kept.len()
+            number(kept.len())
         ))
     });
     cache.begin_frame();
@@ -1724,29 +1753,35 @@ fn main() -> ExitCode {
     }
     println!(
         "color: {} passed, {} failed, {} not run",
-        report.passed,
-        report.failed.len(),
-        not_run.len()
+        number(report.passed),
+        number(report.failed.len()),
+        number(not_run.len())
     );
     println!(
         "color: cap: {} passed, {} failed, {} not run",
-        capped.passed,
-        capped.failed.len(),
-        cap_not_run.len()
+        number(capped.passed),
+        number(capped.failed.len()),
+        number(cap_not_run.len())
     );
     for (size, (work, what)) in CAP_SIZES.iter().zip(&heaviest) {
-        println!("color: cap: the heaviest glyph at {size} px spends {work} ({what})");
+        println!(
+            "color: cap: the heaviest glyph at {} px spends {} ({what})",
+            number(size),
+            number(work)
+        );
     }
     println!(
         "color: fills: {} passed, {} failed, {} not run",
-        filled.passed,
-        filled.failed.len(),
-        fills_not_run.len()
+        number(filled.passed),
+        number(filled.failed.len()),
+        number(fills_not_run.len())
     );
     for (share, what) in &shares {
         let margin = f64::from(1 << 20) / (*share).max(1) as f64;
-        let margin = format!("{margin:.1}").replace('.', ",");
-        println!("color: fills: the heaviest fill keeps a margin of {margin} ({what})");
+        println!(
+            "color: fills: the heaviest fill keeps a margin of {} ({what})",
+            number(format_args!("{margin:.1}"))
+        );
     }
     for reason in &atlas_not_run {
         println!("color: not run: {reason}");
@@ -1756,9 +1791,9 @@ fn main() -> ExitCode {
     }
     println!(
         "color: atlas: {} passed, {} failed, {} not run",
-        atlas_report.passed,
-        atlas_report.failed.len(),
-        atlas_not_run.len()
+        number(atlas_report.passed),
+        number(atlas_report.failed.len()),
+        number(atlas_not_run.len())
     );
     let failed = [&report, &capped, &filled, &atlas_report];
     if failed.iter().all(|report| report.failed.is_empty()) {

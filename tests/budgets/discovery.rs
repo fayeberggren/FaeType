@@ -18,6 +18,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use faetype::discovery::{CacheState, Environment, FontCollection, Options};
 
 use crate::TempDir;
+use crate::common::number;
 use crate::counter::{Counter, Measured, Recorder};
 
 /// The font files the rows scan, one path relative to `target/data` per
@@ -104,7 +105,10 @@ fn options(data: &Path) -> Result<(Options, [TempDir; 2]), String> {
 fn what(faces: usize, runs: usize, kind: &str) -> String {
     let files = FONTS.lines().filter(|line| !line.is_empty()).count();
     format!(
-        "{faces} faces of the {files} font files of tests/data/budgets-fonts.txt, {runs} {kind}"
+        "{} faces of the {} font files of tests/data/budgets-fonts.txt, {} {kind}",
+        number(faces),
+        number(files),
+        number(runs)
     )
 }
 
@@ -143,7 +147,8 @@ pub fn warm_start(data: &Path, counter: &Counter) -> Result<Measured, String> {
         if report.cache != CacheState::Loaded || report.walk.read > 0 || report.cache_written {
             return Err(format!(
                 "a warm start's cache was {:?}, read {} files",
-                report.cache, report.walk.read
+                report.cache,
+                number(report.walk.read)
             ));
         }
         recorder.end(1.0);

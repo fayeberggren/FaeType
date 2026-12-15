@@ -23,6 +23,8 @@
 //! variation deltas at the scaled size, so those lines are counted apart.
 //! Without the data the suite prints "not run".
 
+mod common;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -42,6 +44,8 @@ use faetype::tables::cff::{Cff, Index};
 use faetype::tables::layout::Table;
 use faetype::tables::{Tag, u16_at};
 use faetype::unicode::props::{self, Script};
+
+use common::number;
 
 /// Test files not run, each with its reason.
 const EXCLUDED: &[(&str, &str)] = &[
@@ -854,15 +858,16 @@ fn main() -> ExitCode {
     let mut reasons: Vec<_> = skipped.into_iter().collect();
     reasons.sort();
     for (reason, count) in &reasons {
-        println!("shaping: not run: {count} × {reason}");
+        println!("shaping: not run: {} × {reason}", number(count));
     }
     for failure in failed.iter().take(80) {
         println!("FAILED: {failure}");
     }
     println!(
-        "shaping: {passed} passed, {} failed, {} not run",
-        failed.len(),
-        reasons.iter().map(|(_, count)| count).sum::<usize>()
+        "shaping: {} passed, {} failed, {} not run",
+        number(passed),
+        number(failed.len()),
+        number(reasons.iter().map(|(_, count)| count).sum::<usize>())
     );
     if failed.is_empty() {
         ExitCode::SUCCESS

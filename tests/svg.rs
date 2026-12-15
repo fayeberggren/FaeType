@@ -29,6 +29,8 @@
 //! The suite prints one line per category and one per exclusion reason,
 //! and "not run" without its data.
 
+mod common;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
@@ -41,6 +43,8 @@ use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::image::{Form, color, png};
 use faetype::raster::Raster;
 use faetype::svg::{Limits, SvgDocument};
+
+use common::number;
 
 /// Categories the design leaves out, with the reason.
 const EXCLUDED: &[(&str, &str)] = &[
@@ -824,7 +828,7 @@ fn opentype() -> Vec<String> {
         "chromacheck-svg glyph 1",
         opentype_glyph(&path, 1, 16.0).and_then(|(pixels, x, y, w, h)| {
             if (x, y, w, h) != (0, -16, 16, 16) {
-                return Err(format!("placed at {x}, {y}, {w} × {h}"));
+                return Err(format!("placed at {x}, {y}, {} × {}", number(w), number(h)));
             }
             match pixels.chunks_exact(4).find(|p| *p != [0x32, 0, 0, 255]) {
                 Some(p) => Err(format!("a pixel {p:?}")),
@@ -863,8 +867,9 @@ fn opentype() -> Vec<String> {
         );
     }
     println!(
-        "svg: SVG-in-OpenType: {passed} passed, {} failed",
-        failures.len()
+        "svg: SVG-in-OpenType: {} passed, {} failed",
+        number(passed),
+        number(failures.len())
     );
     failures
 }
@@ -992,7 +997,9 @@ fn main() -> ExitCode {
             (Outcome::Failed(count, largest), None) => {
                 entry[3] += 1;
                 failures.push(format!(
-                    "{name}: {count} pixels past the tolerance, at most {largest}"
+                    "{name}: {} pixels past the tolerance, at most {}",
+                    number(count),
+                    number(largest)
                 ));
             }
             (Outcome::Error(reason), None) => {
@@ -1006,17 +1013,22 @@ fn main() -> ExitCode {
         println!(
             "svg: {category}: {} exact, {} within the edge tolerance, {} within two steps, \
              {} failed, {} known, {} not run",
-            counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]
+            number(counts[0]),
+            number(counts[1]),
+            number(counts[2]),
+            number(counts[3]),
+            number(counts[4]),
+            number(counts[5])
         );
         for i in 0..6 {
             totals[i] += counts[i];
         }
     }
     for (reason, count) in &reasons {
-        println!("svg: not run: {count} × {reason}");
+        println!("svg: not run: {} × {reason}", number(count));
     }
     for (reason, count) in &known_reasons {
-        println!("svg: known: {count} × {reason}");
+        println!("svg: known: {} × {reason}", number(count));
     }
     for name in &known_passing {
         println!("svg: listed as known but passes: {name}");
@@ -1027,7 +1039,12 @@ fn main() -> ExitCode {
     println!(
         "svg: {} exact, {} within the edge tolerance, {} within two steps, {} failed, \
          {} known, {} not run",
-        totals[0], totals[1], totals[2], totals[3], totals[4], totals[5]
+        number(totals[0]),
+        number(totals[1]),
+        number(totals[2]),
+        number(totals[3]),
+        number(totals[4]),
+        number(totals[5])
     );
     let opentype_failures = opentype();
     for failure in &opentype_failures {

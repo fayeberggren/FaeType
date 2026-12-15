@@ -26,6 +26,8 @@
 //! partition puts the measured code in, and for the Rust toolchain and C
 //! library that measured them.
 
+#[path = "../common/mod.rs"]
+mod common;
 mod counter;
 #[cfg(target_os = "linux")]
 mod discovery;
@@ -44,6 +46,7 @@ use std::sync::Arc;
 use faetype::face::Face;
 use faetype::simd::Kernel;
 
+use common::number;
 use counter::{Counter, Measured};
 
 /// How far a P99 may pass its budget-file value, Fæheimr's 2 %, or
@@ -481,26 +484,6 @@ fn budgets(text: &str) -> Result<Budgets, String> {
     Ok(out)
 }
 
-/// `n` with a full stop between each group of three digits, as the design
-/// writes budgets. O(digits).
-fn thousands(n: f64) -> String {
-    let digits = format!("{}", n.ceil() as u64);
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
-            out.push('.');
-        }
-        out.push(digit);
-    }
-    out
-}
-
-/// `value` to one decimal place, with a decimal comma, as the design writes
-/// percentages. O(1).
-fn decimal(value: f64) -> String {
-    format!("{value:.1}").replace('.', ",")
-}
-
 /// What is wrong with a row's `p99` on `level`, and what is worth noting:
 /// against its `ceiling`, unless the budget file marks the row over at
 /// some level, `marked`, and against its budget-file value at this level,
@@ -517,11 +500,11 @@ fn judge(
     let (mut problems, mut notes) = (Vec::new(), Vec::new());
     match ceiling {
         Some(ceiling) if p99 > ceiling && !marked => {
-            problems.push(format!("passes its ceiling of {}", thousands(ceiling)));
+            problems.push(format!("passes its ceiling of {}", number(ceiling)));
         }
         Some(ceiling) if p99 > ceiling => notes.push(format!(
             "over its ceiling of {}, marked in {BUDGET_FILE}",
-            thousands(ceiling)
+            number(ceiling)
         )),
         Some(_) if budget.is_some_and(|(_, over)| over) => notes.push(format!(
             "within its ceiling, so {BUDGET_FILE} should not mark it over"
@@ -531,13 +514,13 @@ fn judge(
     match budget {
         Some((value, _)) if p99 > value + (value * TOLERANCE).max(FLOOR) => problems.push(format!(
             "passes its budget of {} by {} %",
-            thousands(value),
-            decimal((p99 / value - 1.0) * 100.0)
+            number(value),
+            number(format_args!("{:.1}", (p99 / value - 1.0) * 100.0))
         )),
         Some((value, _)) if p99 < value * (1.0 - IMPROVEMENT) => notes.push(format!(
             "{} % below its budget of {}, which should be lowered",
-            decimal((1.0 - p99 / value) * 100.0),
-            thousands(value)
+            number(format_args!("{:.1}", (1.0 - p99 / value) * 100.0)),
+            number(value)
         )),
         Some(_) => {}
         None if comparable => notes.push(format!("no {level} value in {BUDGET_FILE}")),
@@ -559,7 +542,9 @@ fn check_tolerance() -> Result<(), String> {
         let (problems, _) = judge(p99, None, false, Some((value, false)), true, "x86-64-v3");
         if problems.is_empty() != passes {
             return Err(format!(
-                "the tolerance takes a P99 of {p99} against {value} wrongly"
+                "the tolerance takes a P99 of {} against {} wrongly",
+                number(p99),
+                number(value)
             ));
         }
     }
@@ -696,7 +681,7 @@ fn main() -> ExitCode {
         let over = ceiling.is_some_and(|ceiling| p99 > ceiling);
         known += usize::from(over && marked);
         let limits = match ceiling {
-            Some(ceiling) => format!("ceiling {}", thousands(ceiling)),
+            Some(ceiling) => format!("ceiling {}", number(ceiling)),
             None if row.ceiling.is_none() => "budget file only".into(),
             None => format!("no ceiling binds {level}"),
         };
@@ -708,7 +693,7 @@ fn main() -> ExitCode {
         println!(
             "budgets: {}: {}{unit} ({limits}): {verdict}{}",
             row.key,
-            thousands(p99),
+            number(p99),
             problems
                 .iter()
                 .chain(&notes)
@@ -718,13 +703,13 @@ fn main() -> ExitCode {
         let parts: Vec<String> = measured
             .parts
             .iter()
-            .map(|(name, mean)| format!("{name} {}", thousands(*mean)))
+            .map(|(name, mean)| format!("{name} {}", number(mean.ceil())))
             .collect();
         println!(
             "    {}: {}, {} samples; mean{unit}: {}",
             row.operation,
             measured.what,
-            measured.values.len(),
+            number(measured.values.len()),
             parts.join(", ")
         );
         if problems.is_empty() {
@@ -743,8 +728,12 @@ fn main() -> ExitCode {
         println!("    {line}");
     }
     println!(
-        "budgets: {passed} passed, {failed} failed, {not_run} not run; {known} over their \
-         ceilings as {BUDGET_FILE} marks"
+        "budgets: {} passed, {} failed, {} not run; {} over their ceilings as \
+         {BUDGET_FILE} marks",
+        number(passed),
+        number(failed),
+        number(not_run),
+        number(known)
     );
     if failed > 0 {
         ExitCode::FAILURE

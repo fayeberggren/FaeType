@@ -29,6 +29,9 @@ pub mod stroke;
 pub mod svg;
 pub mod tables;
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_common;
+#[cfg(test)]
 mod test_fonts;
 pub mod unicode;
 pub mod xml;

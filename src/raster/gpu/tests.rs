@@ -19,6 +19,7 @@ use crate::raster::{CpuRasterizer, FillRule, Line, SUPERSAMPLE, push_line};
 use crate::shader::interpret::{Module, Random};
 use crate::shader::tests::validates;
 use crate::strips::{TILE, Tiling};
+use crate::test_common::number;
 
 mod device;
 mod vulkan;
@@ -348,7 +349,11 @@ type Check<'a> = &'a mut dyn FnMut(&RasterBatch, u64) -> u64;
 fn matches_the_cpu_on_the_raster_tests_shapes() {
     let batch = shapes();
     let ran = matches_the_cpu(&batch, SHAPES_SEED);
-    eprintln!("gpu shapes: {} jobs, {ran} instructions", batch.jobs.len());
+    eprintln!(
+        "gpu shapes: {} jobs, {} instructions",
+        number(batch.jobs.len()),
+        number(ran)
+    );
 }
 
 /// The seed of [`shapes`]' check.
@@ -431,7 +436,7 @@ fn shapes() -> RasterBatch {
 #[test]
 fn matches_the_cpu_on_strips_from_their_gap_windings() {
     let jobs = strips(&mut matches_the_cpu);
-    eprintln!("gpu strips: {jobs} jobs");
+    eprintln!("gpu strips: {} jobs", number(jobs));
 }
 
 /// Calls `check` on batches of a ring, a bowl, and a polygon reaching past
@@ -500,7 +505,11 @@ fn random_polygon(random: &mut Random, n: usize, width: i32, height: i32) -> Vec
 #[test]
 fn matches_the_cpu_on_random_overlapping_contours() {
     let (jobs, ran) = random_contours(&mut matches_the_cpu);
-    eprintln!("gpu random contours: {jobs} jobs, {ran} instructions");
+    eprintln!(
+        "gpu random contours: {} jobs, {} instructions",
+        number(jobs),
+        number(ran)
+    );
 }
 
 /// Calls `check` on 60 batches of up to six jobs of random overlapping
@@ -543,7 +552,7 @@ fn random_contours(check: Check) -> (usize, u64) {
 #[test]
 fn matches_the_cpu_across_sequences() {
     let ran = matches_the_cpu(&sequences(), SEQUENCES_SEED);
-    eprintln!("gpu sequences: {ran} instructions");
+    eprintln!("gpu sequences: {} instructions", number(ran));
 }
 
 /// The seed of [`sequences`]' check.
@@ -640,7 +649,11 @@ fn bundled_glyphs(label: &str, check: Check) {
     for face in crate::test_fonts::bundled() {
         let (jobs, supersampled) = glyphs(face, &[11.0, 26.5], 1, &mut *check);
         assert!(jobs > 100);
-        eprintln!("{label} bundled glyphs: {jobs} jobs, {supersampled} supersampled");
+        eprintln!(
+            "{label} bundled glyphs: {} jobs, {} supersampled",
+            number(jobs),
+            number(supersampled)
+        );
     }
 }
 
@@ -675,7 +688,10 @@ fn test_data_glyphs(label: &str, check: Check) {
         let (jobs, supersampled) = glyphs(face.clone(), &[18.0, 41.0], every, &mut *check);
         let (strips, _) = glyphs(face, &[300.0], every * 16, &mut *check);
         eprintln!(
-            "{label} glyphs: {path}: {jobs} jobs, {supersampled} supersampled, {strips} at 300 px"
+            "{label} glyphs: {path}: {} jobs, {} supersampled, {} at 300 px",
+            number(jobs),
+            number(supersampled),
+            number(strips)
         );
     }
 }

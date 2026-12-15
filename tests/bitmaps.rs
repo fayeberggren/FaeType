@@ -21,6 +21,8 @@
 //!
 //! A suite whose data is absent prints "not run".
 
+mod common;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
@@ -36,6 +38,8 @@ use faetype::tables::eblc::Eblc;
 use faetype::tables::metrics::{self, Metrics};
 use faetype::tables::sbix::{Record, Sbix};
 use faetype::tables::{Directory, Font, Tag};
+
+use common::number;
 
 struct Report {
     passed: usize,
@@ -104,8 +108,12 @@ fn placed(glyph: Color, ppem: f32, candidate: &Candidate) -> Result<(), String> 
     );
     if (glyph.width, glyph.height) != expected {
         return Err(format!(
-            "size {}×{}, expected {expected:?} from the {} ppem strike",
-            glyph.width, glyph.height, candidate.strike
+            "size {}×{}, expected {}×{} from the {} ppem strike",
+            number(glyph.width),
+            number(glyph.height),
+            number(expected.0),
+            number(expected.1),
+            number(candidate.strike)
         ));
     }
     if ppem == candidate.strike && glyph.pixels != candidate.pixels {
@@ -145,7 +153,7 @@ fn draw(name: &str, face: &Face, candidates: &Candidates, report: &mut Report) {
             let largest = list.iter().max_by(|a, b| a.strike.total_cmp(&b.strike));
             let candidate = above.or(largest).expect("a glyph has candidates");
             report.check(
-                format!("{name} glyph {glyph} at {size} ppem"),
+                format!("{name} glyph {glyph} at {} ppem", number(size)),
                 placed(color_glyph(face, glyph, size), size, candidate),
             );
         }
@@ -271,8 +279,8 @@ fn cbdt(name: &str, font: &Font, face: Option<&Face>, refs: &[Vec<&str>], report
             name,
             Err(format!(
                 "{} of fontTools' {} records found",
-                candidates.records,
-                expected.len()
+                number(candidates.records),
+                number(expected.len())
             )),
         );
     }
@@ -349,8 +357,8 @@ fn sbix(name: &str, font: &Font, face: Option<&Face>, refs: &[Vec<&str>], report
             name,
             Err(format!(
                 "{} of fontTools' {} records found",
-                candidates.records,
-                expected.len()
+                number(candidates.records),
+                number(expected.len())
             )),
         );
     }
@@ -448,9 +456,10 @@ fn main() -> ExitCode {
         println!("bitmaps: FAILED {failure}");
     }
     println!(
-        "bitmaps: {} passed, {} failed, {faces} faces drawn",
-        report.passed,
-        report.failed.len()
+        "bitmaps: {} passed, {} failed, {} faces drawn",
+        number(report.passed),
+        number(report.failed.len()),
+        number(faces)
     );
     if report.failed.is_empty() {
         ExitCode::SUCCESS

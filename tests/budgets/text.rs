@@ -14,6 +14,7 @@ use faetype::tables::metrics;
 use faetype::unicode::props::Script;
 use faetype::unicode::segment::graphemes;
 
+use crate::common::number;
 use crate::counter::{Counter, Measured, Recorder};
 use crate::face;
 
@@ -215,8 +216,10 @@ pub fn shape_cache_hit(data: &Path, counter: &Counter) -> Result<Measured, Strin
     }
     let runs: usize = texts.iter().map(|(text, ..)| text.sentences.len()).sum();
     Ok(recorder.finish(format!(
-        "{runs} sentence runs of a Latin, a Devanagari, and an Arabic paragraph, \
-         {REPETITIONS} hits each, in {CACHES} caches"
+        "{} sentence runs of a Latin, a Devanagari, and an Arabic paragraph, \
+         {REPETITIONS} hits each, in {} caches",
+        number(runs),
+        number(CACHES)
     )))
 }
 
@@ -267,7 +270,7 @@ pub fn rebreak(data: &Path, counter: &Counter) -> Result<Measured, String> {
                 recorder.end(count as f64);
             }
         }
-        clusters.push(count.to_string());
+        clusters.push(number(count));
     }
     Ok(recorder.finish(format!(
         "a Latin, a Devanagari, and an Arabic paragraph of {} clusters, at {} widths, \
@@ -336,7 +339,9 @@ pub fn math_lookup(data: &Path, counter: &Counter) -> Result<Measured, String> {
         }
     }
     Ok(recorder.finish(format!(
-        "{constants} constants and {kerns} kern lists of {}, {REPETITIONS} lookups each",
+        "{} constants and {} kern lists of {}, {REPETITIONS} lookups each",
+        number(constants),
+        number(kerns),
         MATH_FACES.join(", ")
     )))
 }
@@ -408,7 +413,8 @@ pub fn math_stretch(data: &Path, counter: &Counter) -> Result<Measured, String> 
         return Err("no construction stretches to 10 repetitions".into());
     }
     Ok(recorder.finish(format!(
-        "{constructions} constructions of {} stretched to 10 repetitions, {REPETITIONS} times each",
+        "{} constructions of {} stretched to 10 repetitions, {REPETITIONS} times each",
+        number(constructions),
         MATH_FACES.join(", ")
     )))
 }

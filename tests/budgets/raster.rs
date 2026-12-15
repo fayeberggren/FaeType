@@ -15,6 +15,7 @@ use faetype::raster::{self, CpuRasterizer, FillRule, Line, RasterBatch, SUPERSAM
 use faetype::strips::{TILE, Tiling};
 use faetype::stroke::{self, Cap, Join, StrokeStyle};
 
+use crate::common::number;
 use crate::counter::{Counter, Measured, Recorder};
 use crate::face;
 use crate::outlines::{glyph_count, latin_glyphs};
@@ -140,9 +141,11 @@ fn latin_rasters(
         ));
     }
     Ok(recorder.finish(format!(
-        "{count} glyphs of the Latin sentences in {} at 4 phases, {REPETITIONS} times each \
-         ({other} glyphs of the other overlap decision left out)",
-        faces.join(", ")
+        "{} glyphs of the Latin sentences in {} at 4 phases, {REPETITIONS} times each \
+         ({} glyphs of the other overlap decision left out)",
+        number(count),
+        faces.join(", "),
+        number(other)
     )))
 }
 
@@ -194,8 +197,9 @@ pub fn overlap_test(data: &Path, counter: &Counter) -> Result<Measured, String> 
         return Err("no glyph of 3 contours and 110 to 130 segments at 16 px".into());
     }
     Ok(recorder.finish(format!(
-        "{count} glyphs of {} with 3 contours and 110 to 130 segments at 16 px, \
+        "{} glyphs of {} with 3 contours and 110 to 130 segments at 16 px, \
          {REPETITIONS} tests each",
+        number(count),
         OVERLAP_FACES.join(", ")
     )))
 }
@@ -322,7 +326,7 @@ pub fn stroke_icon(_data: &Path, counter: &Counter) -> Result<Measured, String> 
     }
     Ok(recorder.finish(format!(
         "a framed circle and check mark, {} commands, at 4 phases, {REPETITIONS} times each",
-        commands.len()
+        number(commands.len())
     )))
 }
 
@@ -387,7 +391,8 @@ pub fn strips(data: &Path, counter: &Counter) -> Result<Measured, String> {
         }
     }
     Ok(recorder.finish(format!(
-        "{count} glyphs of the Latin sentences in {} at 512 px, {REPETITIONS} times each",
+        "{} glyphs of the Latin sentences in {} at 512 px, {REPETITIONS} times each",
+        number(count),
         UNFLAGGED_FACES.join(", ")
     )))
 }
@@ -494,8 +499,9 @@ pub fn gpu_cpu_side(data: &Path, counter: &Counter) -> Result<Measured, String> 
         }
     }
     Ok(recorder.finish(format!(
-        "{frames} frames, each a Latin sentence's distinct glyphs at 16 px and one phase in {}, \
+        "{} frames, each a Latin sentence's distinct glyphs at 16 px and one phase in {}, \
          {REPETITIONS} times each",
+        number(frames),
         UNFLAGGED_FACES.join(", ")
     )))
 }
@@ -531,7 +537,8 @@ pub fn paint_emoji(data: &Path, counter: &Counter) -> Result<Measured, String> {
         return Err(format!("{EMOJI_FACE} draws no picture"));
     }
     Ok(recorder.finish(format!(
-        "{count} colour glyphs of {EMOJI_FACE}, {EMOJI_REPETITIONS} renders each"
+        "{} colour glyphs of {EMOJI_FACE}, {EMOJI_REPETITIONS} renders each",
+        number(count)
     )))
 }
 

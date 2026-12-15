@@ -21,6 +21,8 @@
 //!
 //! A suite whose data is absent prints "not run".
 
+mod common;
+
 use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
@@ -30,6 +32,8 @@ use std::sync::Arc;
 use faetype::face::{Face, FaceInstance};
 use faetype::tables::base::{self, Axis, BaseAxis, BaseScript, BaseTable};
 use faetype::tables::{Directory, Font, Tag};
+
+use common::number;
 
 /// The sets of the reference and the directories of their fonts under
 /// `target/data/`.
@@ -306,17 +310,23 @@ fn main() -> ExitCode {
     if files < MIN_FILES {
         report.check(
             "reference",
-            Err(format!("{files} files, fewer than {MIN_FILES}")),
+            Err(format!(
+                "{} files, fewer than {}",
+                number(files),
+                number(MIN_FILES)
+            )),
         );
     }
     for failure in &report.failed {
         println!("baselines: FAILED {failure}");
     }
     println!(
-        "baselines: {} passed, {} failed, 0 not run, over {files} fonts, {tables} read \
-         through their table directory",
-        report.passed,
-        report.failed.len()
+        "baselines: {} passed, {} failed, 0 not run, over {} fonts, {} read through their \
+         table directory",
+        number(report.passed),
+        number(report.failed.len()),
+        number(files),
+        number(tables)
     );
     if report.failed.is_empty() {
         ExitCode::SUCCESS
