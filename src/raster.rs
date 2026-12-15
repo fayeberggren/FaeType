@@ -653,20 +653,15 @@ impl Walk {
     }
 }
 
-/// Writes `line`, moved by −`origin` units, as a walk of job `job` within
-/// `rows` raster rows ([`Walk::new`]) to `out`, for a line that reaches
-/// past them; whether it has any of their rows. O(1).
+/// `line`, moved by −`origin` units, as a walk of job `job` within `rows`
+/// raster rows ([`Walk::new`]), for a line that reaches past them. O(1).
 #[cold]
 #[inline(never)]
-fn clipped(line: &Line, origin: [i32; 2], rows: u32, job: u32, out: &mut Walk) -> bool {
-    Walk::new(line, origin, rows)
-        .map(|walk| {
-            *out = Walk {
-                tag: walk.tag | job,
-                ..walk
-            }
-        })
-        .is_some()
+fn clipped(line: &Line, origin: [i32; 2], rows: u32, job: u32) -> Option<Walk> {
+    Walk::new(line, origin, rows).map(|walk| Walk {
+        tag: walk.tag | job,
+        ..walk
+    })
 }
 
 /// The x where the line from (`xa`, `ya`) to (`xb`, `yb`), `ya` < `yb`,
@@ -1473,10 +1468,9 @@ impl RasterBatch {
             winding,
             |rows, job, walks| {
                 // A line within the rows is walked whole, as `Walk::new` makes
-                // it, unless horizontal; each is written, and kept unless it is.
+                // it, unless horizontal.
                 let bottom = rows as i32 * UNIT;
-                let mut kept = walks.len();
-                walks.resize(kept + lines.len(), Walk::default());
+                walks.reserve(lines.len());
                 for line in lines {
                     let [x0, y0, x1, y1] = [
                         line.x0 - origin[0],
@@ -1490,25 +1484,24 @@ impl RasterBatch {
                     } else {
                         [x0, y0, x1, y1]
                     };
-                    let walk = &mut walks[kept];
                     if ya >= 0 && yb <= bottom {
-                        *walk = Walk {
-                            xa,
-                            ya,
-                            xb,
-                            yb,
-                            start_y: ya,
-                            start_x: xa,
-                            start_r: 0,
-                            end_y: yb,
-                            tag: job | u32::from(up) << 31,
-                        };
-                        kept += usize::from(ya < yb);
-                    } else {
-                        kept += usize::from(clipped(line, origin, rows, job, walk));
+                        if ya < yb {
+                            walks.push(Walk {
+                                xa,
+                                ya,
+                                xb,
+                                yb,
+                                start_y: ya,
+                                start_x: xa,
+                                start_r: 0,
+                                end_y: yb,
+                                tag: job | u32::from(up) << 31,
+                            });
+                        }
+                    } else if let Some(walk) = clipped(line, origin, rows, job) {
+                        walks.push(walk);
                     }
                 }
-                walks.truncate(kept);
             },
         )
     }
