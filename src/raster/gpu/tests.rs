@@ -19,6 +19,8 @@ use crate::shader::interpret::{Module, Random};
 use crate::shader::tests::validates;
 use crate::strips::{TILE, Tiling};
 
+mod vulkan;
+
 #[test]
 fn emits_coverage_kernels_that_spirv_val_accepts() {
     for (kernel, name) in [
