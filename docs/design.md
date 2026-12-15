@@ -290,7 +290,15 @@ Lookups carry the exact set of glyphs their subtables start at, a bit per
 glyph where these span at most 8.192 glyph IDs in at most 8.192 ranges,
 within 64 KiB per table, and coverage digests (a 3 × 64-bit set of glyph-ID
 hash bits) for the lookup and each subtable, which skip lookups and
-subtables that cannot match a glyph in O(1). A face keeps what shaping finds
+subtables that cannot match a glyph in O(1). A face prepares `GSUB` and
+`GPOS` within the limits HarfBuzz's sanitizer checks a table by
+(`hb-sanitize.hh`), past which HarfBuzz rejects the table and FæType
+ignores it for the face: fewer than 16.384 subtables over all its lookups,
+a lookup listed twice counting twice, and fewer bytes read than 64 per
+byte of the table, at least 16.384 and at most 2³⁰ − 1, where HarfBuzz
+counts every byte it checks and FæType the coverage bytes it reads.
+Preparing a table takes O(lookups + table bytes) time and holds at most
+16.383 subtables, 512 KiB. A face keeps what shaping finds
 in its tables between calls, in caches of one atomic word per entry that
 threads share without locks: each character's glyph (512 entries) and, in
 4.096 entries, each glyph's coverage index, class, and `GDEF` properties,
@@ -932,7 +940,7 @@ change that regenerates the tables and runs every conformance file.
 | Failure | Behaviour |
 |---|---|
 | Malformed font or required table | Face rejected, logged once per file |
-| Malformed optional table (layout, colour, `MATH`) | That table ignored for the face; a layout lookup or subtable that reads past its data does not apply, as HarfBuzz's sanitizer neuters it |
+| Malformed optional table (layout, colour, `MATH`), or a `GSUB` or `GPOS` past the limits [shaping](#shaping) prepares it within | That table ignored for the face; a layout lookup or subtable that reads past its data does not apply, as HarfBuzz's sanitizer neuters it |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or unfitted |
 | Shaping limit reached | Remaining glyphs keep their nominal mapping |
 | Glyph missing everywhere | `.notdef` of the primary face |

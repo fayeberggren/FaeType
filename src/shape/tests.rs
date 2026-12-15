@@ -70,7 +70,7 @@ fn advance(glyph: u16) -> u16 {
 
 /// A face with [`MAP`]'s glyphs, a square outline for every glyph, and
 /// `tables`. O(glyphs + table bytes).
-fn face(tables: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
+pub(super) fn face(tables: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
     let square = simple_glyph(
         &[vec![
             (0, 0, true),
@@ -279,7 +279,7 @@ fn gdef(classes: &[(u16, u16, u16)]) -> Vec<u8> {
 
 /// `text` shaped in `instance` as Latin, left to right, with `features`:
 /// each glyph's ID, cluster, advance, and offset.
-fn run(
+pub(super) fn run(
     instance: &FaceInstance,
     text: &str,
     features: &[Feature],
@@ -309,7 +309,7 @@ fn run_in(
         .collect()
 }
 
-fn glyphs(shaped: &[(u16, u32, i32, [i32; 2])]) -> Vec<u16> {
+pub(super) fn glyphs(shaped: &[(u16, u32, i32, [i32; 2])]) -> Vec<u16> {
     shaped.iter().map(|g| g.0).collect()
 }
 
