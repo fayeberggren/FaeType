@@ -296,70 +296,85 @@ impl Tiling {
     }
 
     /// Merges the sorted hits' touching runs of each tile row into strips,
-    /// their walks moved to each strip's corner, and fills the gaps between
-    /// them, `shift` and `bits` as [`bin`] took them. A gap's winding is the
-    /// covers of the hits left of it summed over the row, divided by a
-    /// tile's side. O(h + s) for h hits and s strips and spans.
+    /// fills the gaps between them, and gathers each strip's walks, moved
+    /// to its corner, `shift` and `bits` as [`bin`] took them. A gap's
+    /// winding is the covers of the hits left of it summed over the row,
+    /// divided by a tile's side. O(h + s) for h hits and s strips and spans.
     fn merge(&mut self, shift: u32, bits: u32) {
-        let Some(head) = self.hits.first() else {
+        let hits = &self.hits[..];
+        let Some(head) = hits.first() else {
             return;
         };
-        let low = (1 << bits) - 1;
-        self.walks.reserve(self.clips.len());
-        // The open strip: its row, first and last columns, first walk, the
-        // covers of the strips before it in its row, and its own.
         let mut open = Open {
-            row: head.key >> bits,
-            first: head.key & low,
+            key: head.key,
             last: head.last,
-            walks: 0,
+            hits: 0,
             before: 0,
             cover: 0,
         };
-        let mut ox = (open.first << shift) as i32;
-        for hit in &self.hits {
-            let (row, first) = (hit.key >> bits, hit.key & low);
-            if row != open.row || first > open.last + 1 {
-                open.close(
+        // The column after the strip closed last: in the open one's row
+        // where it has any covers before it, as a filled gap needs.
+        let mut end = 0;
+        let low = (1 << bits) - 1;
+        // The greatest key in the open strip's row.
+        let mut row_end = open.key | low;
+        for (at, hit) in hits.iter().enumerate() {
+            // A hit past the open strip's row, or past the column after its
+            // last, starts another strip.
+            if hit.key > row_end || hit.key & low > open.last + 1 {
+                end = open.close(
                     shift,
+                    bits,
                     self.rule,
-                    self.walks.len(),
+                    end,
+                    at,
                     &mut self.strips,
                     &mut self.spans,
                 );
-                let before = if row == open.row {
-                    open.before + open.cover
-                } else {
-                    0
-                };
                 open = Open {
-                    row,
-                    first,
+                    key: hit.key,
                     last: hit.last,
-                    walks: self.walks.len() as u32,
-                    before,
+                    hits: at as u32,
+                    before: if hit.key <= row_end {
+                        open.before + open.cover
+                    } else {
+                        0
+                    },
                     cover: 0,
                 };
-                ox = (first << shift) as i32;
+                row_end = hit.key | low;
             }
             open.last = open.last.max(hit.last);
             open.cover += i64::from(hit.cover);
-            if let Some(walk) = self.clips.get(hit.walk as usize) {
-                self.walks.push(Walk {
-                    xa: walk.xa - ox,
-                    xb: walk.xb - ox,
-                    start_x: walk.start_x - ox,
-                    ..*walk
-                });
-            }
         }
         open.close(
             shift,
+            bits,
             self.rule,
-            self.walks.len(),
+            end,
+            hits.len(),
             &mut self.strips,
             &mut self.spans,
         );
+        // Each strip's walks in turn, its range of hits until now.
+        self.walks.reserve(hits.len());
+        for strip in &mut self.strips {
+            let ox = (strip.column << shift) as i32;
+            let start = self.walks.len() as u32;
+            for hit in &hits[strip.walks.start as usize..strip.walks.end as usize] {
+                if let Some(walk) = self.clips.get(hit.walk as usize) {
+                    // Copied once there is room for it, then shifted to
+                    // the strip's corner.
+                    self.walks.extend_from_slice(std::slice::from_ref(walk));
+                    if let Some(walk) = self.walks.last_mut() {
+                        walk.xa -= ox;
+                        walk.xb -= ox;
+                        walk.start_x -= ox;
+                    }
+                }
+            }
+            strip.walks = start..self.walks.len() as u32;
+        }
     }
 
     /// Draws its strips and spans into `out`, the R8 coverage of the raster
@@ -452,47 +467,57 @@ pub fn fill_work(
     CROSSING * tiling.hits.len() as u64 + tiles * resolve_work(TILE, TILE, supersample)
 }
 
-/// A strip as [`Tiling::merge`] gathers it: its tile row, first and last
-/// columns, the start of its walks, and the covers of the hits before it
-/// in its row and of its own, in raster units.
+/// A strip as [`Tiling::merge`] gathers it: its key, its tile row then
+/// first column as [`bin`] keys them, its last column, its first hit, and
+/// the covers of the hits before it in its row and of its own, in raster
+/// units.
 struct Open {
-    row: u32,
-    first: u32,
+    key: u32,
     last: u32,
-    walks: u32,
+    hits: u32,
     before: i64,
     cover: i64,
 }
 
 impl Open {
-    /// Ends it at `walks`, a tile's side `1 << shift` raster units: pushes
-    /// it to `strips`, from the winding of the gap before it, and the gap
-    /// to `spans` when `rule` fills it. O(1).
+    /// Ends it before hit `hits`, a tile's side `1 << shift` raster units
+    /// and its column `bits` bits of its key: pushes it to `strips`, from
+    /// the winding of the gap before it, its range of hits as its walks,
+    /// and the gap, from column `end`, to `spans` when `rule` fills it;
+    /// returns the column after it. O(1).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn close(
         &self,
         shift: u32,
+        bits: u32,
         rule: FillRule,
-        walks: usize,
+        end: u32,
+        hits: usize,
         strips: &mut Vec<Strip>,
         spans: &mut Vec<Span>,
-    ) {
-        let winding = (self.before / (1i64 << shift)) as i32;
-        let before = strips.last().filter(|previous| previous.row == self.row);
-        if let Some(previous) = before.filter(|_| filled(winding, rule)) {
-            let column = previous.column + previous.tiles;
+    ) -> u32 {
+        let (row, first) = (self.key >> bits, self.key & ((1 << bits) - 1));
+        // The covers before it over a tile's side, rounded toward zero as
+        // a division rounds: only a strip after another in its row has
+        // any, so a filled gap has a strip on either side.
+        let tile = 1i64 << shift;
+        let winding = ((self.before + (self.before >> 63 & (tile - 1))) >> shift) as i32;
+        if filled(winding, rule) {
             spans.push(Span {
-                row: self.row,
-                column,
-                tiles: self.first - column,
+                row,
+                column: end,
+                tiles: first - end,
             });
         }
         strips.push(Strip {
-            row: self.row,
-            column: self.first,
-            tiles: self.last - self.first + 1,
+            row,
+            column: first,
+            tiles: self.last - first + 1,
             winding,
-            walks: self.walks..walks as u32,
+            walks: self.hits..hits as u32,
         });
+        self.last + 1
     }
 }
 
@@ -794,6 +819,28 @@ mod tests {
         assert_eq!(runs, [(0, 0, 2), (1, 1, 2), (2, 2, 1)]);
         assert!(tiling.strips.iter().all(|strip| strip.winding == 0));
         assert!(tiling.spans.is_empty());
+    }
+
+    #[test]
+    fn parts_strips_of_rows_that_meet_at_the_last_column() {
+        // 512 px wide, 32 columns, all the bits their keys' columns take:
+        // tile row 0 runs to the last column, past the raster's right
+        // side, and tile row 1 starts at the first, past its left.
+        let line = |x0: i32, y0: i32, x1: i32, y1: i32| Line {
+            x0: x0 * 256,
+            y0: y0 * 256,
+            x1: x1 * 256,
+            y1: y1 * 256,
+        };
+        let lines = [line(100, 5, 600, 6), line(-50, 20, 10, 21)];
+        let mut tiling = Tiling::default();
+        tiling.build(&lines, 512, 48, false, FillRule::NonZero);
+        let strips: Vec<(u32, u32, u32)> = tiling
+            .strips
+            .iter()
+            .map(|strip| (strip.row, strip.column, strip.tiles))
+            .collect();
+        assert_eq!(strips, [(0, 6, 26), (1, 0, 1)]);
     }
 
     #[test]
