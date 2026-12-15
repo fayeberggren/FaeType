@@ -577,11 +577,12 @@ fn meet(a0: u64, a1: u64, b0: u64, b1: u64, ends: [bool; 2]) -> bool {
 }
 
 /// Whether the edges from `shared` to `a` and to `b` lie along each other:
-/// collinear, both on one side of it. O(1).
+/// collinear, and heading the same way along an axis both move along,
+/// compared by sign, as their directions' dot product reaches 2⁶³ in the
+/// 24.8 range. O(1).
 fn folds(shared: P, a: P, b: P) -> bool {
-    let along = |k: usize| i64::from(a[k]) - i64::from(shared[k]);
-    let ahead = |k: usize| i64::from(b[k]) - i64::from(shared[k]);
-    orient(shared, a, b) == 0 && along(0) * ahead(0) + along(1) * ahead(1) > 0
+    let way = |p: P, k: usize| (i64::from(p[k]) - i64::from(shared[k])).signum();
+    orient(shared, a, b) == 0 && way(a, 0) * way(b, 0) + way(a, 1) * way(b, 1) > 0
 }
 
 /// Whether the segments from `a` to `b` and from `c` to `d` cross or
@@ -731,6 +732,28 @@ mod tests {
             }
             let outline = polygons(&[whole, square(-10, -10, 20, clockwise)]);
             assert!(overlaps(&outline));
+        }
+    }
+
+    #[test]
+    fn finds_a_fold_across_the_whole_coordinate_range() {
+        // A spike from one corner of the 24.8 range to the other and back,
+        // whose edges' directions' dot product is 2⁶³, in each order the
+        // contour may run.
+        let edge = 1 << 30;
+        for tail in [
+            [edge, -edge],
+            [-edge, edge],
+            [edge, edge - 1],
+            [-edge + 1, -edge],
+        ] {
+            let mut spike = vec![[-edge, -edge], [edge, edge], [-edge, -edge], tail];
+            for _ in 0..4 {
+                spike.rotate_left(1);
+                assert!(overlaps(&polygons(&[spike.clone()])));
+                let back: Vec<P> = spike.iter().rev().copied().collect();
+                assert!(overlaps(&polygons(&[back])));
+            }
         }
     }
 
