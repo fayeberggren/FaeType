@@ -273,3 +273,42 @@ impl Hints {
 
 /// An axis tag and a user coordinate on it.
 pub type Setting = (Tag, f32);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mapping of a pen under `transform` at 1000 units per em, whose
+    /// limit is 16,000 units.
+    fn mapping(transform: Transform) -> Mapping {
+        Pen::new(&mut Vec::new(), transform, 1000).mapping
+    }
+
+    #[test]
+    fn keeps_exactly_the_points_it_maps_to_themselves() {
+        let bits = |p: Point| p.map(f32::to_bits);
+        let identity = mapping(IDENTITY);
+        let kept = [[16000.0, -16000.0], [0.0, 1.5], [-3.25, 7.0]];
+        assert!(identity.keeps(&kept));
+        for p in kept {
+            assert_eq!(bits(identity.map(p)), bits(p));
+        }
+        // Past the limit, −0, NaN, and infinity each map elsewhere.
+        for p in [
+            [16000.5, 0.0],
+            [0.0, -0.0],
+            [f32::NAN, 0.0],
+            [0.0, f32::INFINITY],
+        ] {
+            assert!(!identity.keeps(&[[1.0, 1.0], p]));
+            assert_ne!(bits(identity.map(p)), bits(p));
+        }
+        // An offset or another transform keeps nothing.
+        let offset = Mapping {
+            offset: [1.0, 0.0],
+            ..identity
+        };
+        assert!(!offset.keeps(&kept));
+        assert!(!mapping([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]).keeps(&kept));
+    }
+}
