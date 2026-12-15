@@ -1,18 +1,19 @@
 //! FæType's outlines against references, from the data `tools/fetch-data.sh`
 //! writes into `target/data/`.
 //!
-//! **Outlines and variations.** fontTools 4.68.0 draws every glyph of the
-//! HarfBuzz API test fonts and of the test fonts at the default
-//! location, each named instance, and each axis's extremes
-//! (`tools/outline-reference.py`, into `target/data/outlines/`). Each face
-//! fontTools opens must open here, and each glyph it draws must decode to
-//! the same contours, compared segment by segment in any order within 1/64
-//! of a font unit at the default location and within 1 unit elsewhere,
-//! where fontTools rounds the bounds that place a varied glyph, and with
-//! the same advance within 1 unit. The glyphs in `EXCEPTIONS` are
-//! skipped, each for its reason: where fontTools and HarfBuzz disagree,
-//! FæType follows HarfBuzz, and each exception was checked against
-//! HarfBuzz 15.0.0's drawing of the glyph.
+//! **Outlines and variations.** The system HarfBuzz library draws every
+//! glyph of the HarfBuzz API test fonts and of the test fonts at the
+//! default location, each named instance, and each axis's extremes
+//! (`tools/outline-reference.lua`, into `target/data/outlines/`). Each face
+//! of which HarfBuzz draws a glyph must open here, and each glyph it draws
+//! must decode to the same contours, compared segment by segment in any
+//! order within 1/64 of a font unit at the default location and within
+//! 1/32 elsewhere, where HarfBuzz's single-precision sums of interpolated
+//! deltas part from FæType's by up to 0.02, and with the same advance,
+//! which both round to whole units. The glyphs in `EXCEPTIONS`, and the
+//! faces whose list is empty, are skipped, and the advances of the glyphs
+//! in `ADVANCE_EXCEPTIONS`, each for its reason: where FæType departs from
+//! HarfBuzz 15.2.0.
 //!
 //! **Overlap test.** Every glyph of the variable faces, at each of those
 //! locations, flattened at 64 px per em, takes the overlap test, which must
@@ -60,61 +61,67 @@ use faetype::strips::{self, Tiling};
 use faetype::stroke::{Cap, Join, StrokeStyle, stroke};
 use faetype::tables::Tag;
 
-/// Glyphs the comparison skips, by set and file name, every glyph for an
-/// empty list, each with its reason. Faces with a `VARC` table, whose
-/// variable composites FæType does not read, are skipped too.
+/// Glyphs the comparison skips, by set and file name, every glyph and the
+/// face's opening for an empty list, each with its reason. Faces with a
+/// `VARC` table, whose variable composites FæType does not read, are
+/// skipped too.
 const EXCEPTIONS: &[(&str, &[u16], &str)] = &[
+    ("harfbuzz/CFF2.vardata-budget.otf", &[], NO_METRICS),
+    ("harfbuzz/cff1_encoding_supplement.otf", &[], NO_METRICS),
     (
-        "harfbuzz/Qahiri-Regular.ttf",
-        &[351, 359, 370, 378, 380, 382, 384],
-        SHIFT,
-    ),
-    ("harfbuzz/nameID.origin.ttf", &[385, 386, 1164], SHIFT),
-    ("harfbuzz/nameID.dup.origin.ttf", &[385, 386, 1164], SHIFT),
-    (
-        "harfbuzz/nameID.override.expected.ttf",
-        &[385, 386, 1164],
-        SHIFT,
-    ),
-    ("harfbuzz/glyphs.ttf", &[6], SHIFT),
-    (
-        "harfbuzz/SourceSansVariable-Roman.modcomp.ttf",
-        &[2, 3, 4],
-        METRICS,
-    ),
-    (
-        "harfbuzz/a80ae54f8ad6577653d6bd370d6a81b37bdd7e79.ttf",
-        &[3, 4, 5],
-        METRICS,
+        "harfbuzz/cff1_encoding_supplement.42,43.otf",
+        &[],
+        NO_METRICS,
     ),
     (
         "harfbuzz/cff1_seac_dotsection.otf",
         &[3],
-        "dotsection clears the stack before endchar, so it composes no seac; fontTools \
+        "dotsection clears the stack before endchar, so FæType composes no seac; HarfBuzz \
          keeps the operands and composes one",
-    ),
-    (
-        "harfbuzz/hvar-long-deltas.ttf",
-        &[0, 1],
-        "HVAR makes a 6 × 10⁹-unit advance, which FæType clamps to ±16 em and fontTools \
-         keeps",
     ),
 ];
 
-/// fontTools draws a composite without the move to its left phantom
-/// point that it gives simple glyphs.
-const SHIFT: &str = "a composite whose bearing differs from its x minimum, which fontTools draws \
-                     unmoved and HarfBuzz moves to its left phantom point";
+/// A face without tables OpenType requires.
+const NO_METRICS: &str = "no hhea or hmtx, and in the cff1 fonts no head either, without which \
+                          FæType rejects the face and HarfBuzz draws it";
 
-/// fontTools ignores `USE_MY_METRICS` in a composite's advance and place.
-const METRICS: &str = "a composite with USE_MY_METRICS components, whose metrics HarfBuzz \
-                       takes and fontTools ignores";
+/// Glyphs whose advances the comparison skips, their outlines still
+/// compared, by set and file name, each with its reason.
+const ADVANCE_EXCEPTIONS: &[(&str, &[u16], &str)] = &[
+    (
+        "harfbuzz/hvar-long-deltas.ttf",
+        &[0, 1],
+        "HVAR makes a 6 × 10⁹-unit advance, which FæType clamps to ±16 em and HarfBuzz gives \
+         as -1",
+    ),
+    (
+        "harfbuzz/SourceSerifVariable-Roman-VVAR.ac.retaingids.ttf",
+        &[2],
+        "HVAR takes the advance below 0 at light weights, where FæType keeps it and HarfBuzz \
+         gives 0",
+    ),
+];
 
 /// Whether glyph `glyph` of `name` is skipped. O(e).
 fn skipped(name: &str, glyph: u16) -> bool {
     EXCEPTIONS
         .iter()
         .any(|(file, glyphs, _)| *file == name && (glyphs.is_empty() || glyphs.contains(&glyph)))
+}
+
+/// Whether every glyph of `name` is skipped, and with them its opening.
+/// O(e).
+fn skipped_face(name: &str) -> bool {
+    EXCEPTIONS
+        .iter()
+        .any(|(file, glyphs, _)| *file == name && glyphs.is_empty())
+}
+
+/// Whether the advance of glyph `glyph` of `name` is skipped. O(e).
+fn advance_skipped(name: &str, glyph: u16) -> bool {
+    ADVANCE_EXCEPTIONS
+        .iter()
+        .any(|(file, glyphs, _)| *file == name && glyphs.contains(&glyph))
 }
 
 #[derive(Default)]
@@ -164,7 +171,7 @@ impl Segment {
 }
 
 /// The shortest line compared, in font units: shorter ones, such as a
-/// closing line fontTools' float sums leave 10⁻¹⁴ units long, are dropped.
+/// closing line float sums leave 10⁻¹⁴ units long, are dropped.
 const MIN_LINE: f64 = 1.0 / 1024.0;
 
 /// The segments of `commands`: each contour closed by a line back to its
@@ -230,8 +237,8 @@ fn same_segments(ours: &[Segment], reference: &[Segment], tolerance: f64) -> Res
     Ok(())
 }
 
-/// One glyph of a reference: its advance, its commands, or fontTools'
-/// error.
+/// One glyph of a reference: its advance, and its commands or that
+/// HarfBuzz has no outline for it.
 struct Glyph {
     id: u16,
     advance: f64,
@@ -245,8 +252,8 @@ struct Location {
     glyphs: Vec<Glyph>,
 }
 
-/// A reference face: its index, whether fontTools opened it, and its
-/// locations.
+/// A reference face: its index, whether HarfBuzz draws none of its
+/// glyphs, and its locations.
 struct ReferenceFace {
     index: u32,
     error: bool,
@@ -329,9 +336,10 @@ fn compare_font(name: &str, font: &[u8], reference: &[ReferenceFace], report: &m
             (Ok(face), _) if face.font().table(Tag::new(b"VARC")).is_some() => continue,
             (Ok(face), _) => Arc::new(face),
             (Err(_), true) => continue,
+            (Err(_), false) if skipped_face(name) => continue,
             (Err(error), false) => {
                 report.check(Err(format!(
-                    "{what}: fontTools opens it, FæType does not: {error}"
+                    "{what}: HarfBuzz draws its glyphs, FæType does not open it: {error}"
                 )));
                 continue;
             }
@@ -350,7 +358,7 @@ fn compare_font(name: &str, font: &[u8], reference: &[ReferenceFace], report: &m
             let tolerance = if location.settings.is_empty() {
                 1.0 / 64.0
             } else {
-                1.0
+                1.0 / 32.0
             };
             let compared = location
                 .glyphs
@@ -368,7 +376,7 @@ fn compare_font(name: &str, font: &[u8], reference: &[ReferenceFace], report: &m
                     })
                     .and_then(|()| {
                         let advance = f64::from(instance.advance(glyph.id, &mut scratch));
-                        if (advance - glyph.advance).abs() <= 1.0 {
+                        if advance == glyph.advance || advance_skipped(name, glyph.id) {
                             Ok(())
                         } else {
                             Err(format!(

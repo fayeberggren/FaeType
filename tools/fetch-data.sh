@@ -2,20 +2,21 @@
 # Fetches the test data that tools/fetch-data.lock pins into target/data/,
 # then writes the data derived from it: gzip streams of the fetched files at
 # every level into target/data/gzip/, libjpeg-turbo's decoding of every
-# fetched JPEG into target/data/djpeg/, fontTools' outlines of the
-# HarfBuzz test fonts and tests/fonts/ into target/data/outlines/,
-# fontTools' reading of the HarfBuzz bitmap fonts' strikes into
-# target/data/bitmaps/, fontTools' instances of the variable COLRv1
-# test font into target/data/colr-instances/, and fontTools' reading of
-# the MATH fonts' tables into target/data/math/.
+# fetched JPEG into target/data/djpeg/, the system HarfBuzz library's
+# outlines of the HarfBuzz test fonts and tests/fonts/ into
+# target/data/outlines/, fontTools' reading of the HarfBuzz bitmap fonts'
+# strikes into target/data/bitmaps/, fontTools' instances of the variable
+# COLRv1 test font into target/data/colr-instances/, and fontTools' reading
+# of the MATH fonts' tables into target/data/math/.
 # Rerunning fetches only what is missing or pinned differently, and
-# rewrites the derived data only then.
+# rewrites the derived data only then, or, for the data HarfBuzz writes,
+# when the system library's version changes.
 #
 # Usage: tools/fetch-data.sh [name...]    with names, fetches only those
 # inputs.
 #
-# Needs git, curl, tar, gzip, libjpeg-turbo's djpeg, and Python 3; the
-# library needs none of them.
+# Needs git, curl, tar, gzip, libjpeg-turbo's djpeg, Python 3, LuaJIT, and
+# the HarfBuzz library; FæType needs none of them.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -123,8 +124,9 @@ done
 for input in libjpeg-turbo jpeg-decoder; do
     if [ -f "$data/.changed-$input" ]; then rm -f "$data/djpeg/.done"; fi
 done
+if [ -f "$data/.changed-harfbuzz" ]; then rm -f "$data/outlines/.done"; fi
 for input in harfbuzz fonttools; do
-    if [ -f "$data/.changed-$input" ]; then rm -f "$data/outlines/.done" "$data/bitmaps/.done"; fi
+    if [ -f "$data/.changed-$input" ]; then rm -f "$data/bitmaps/.done"; fi
 done
 for input in color-fonts fonttools; do
     if [ -f "$data/.changed-$input" ]; then rm -f "$data/colr-instances/.done"; fi
@@ -183,15 +185,52 @@ if [ ! -f "$data/djpeg/.done" ] && [ -d "$data/libjpeg-turbo" ] && [ -d "$data/j
     : > "$data/djpeg/.done"
 fi
 
-# fontTools' outlines of every HarfBuzz test font and tests/fonts/ font, at the
-# default location, the named instances, and the axis extremes, which
+# The system HarfBuzz library's version, read through LuaJIT's FFI, or
+# empty without either. Each set HarfBuzz writes records it in its .done
+# marker.
+harfbuzz=$(luajit -e '
+local ffi = require("ffi")
+ffi.cdef("const char *hb_version_string(void);")
+local found, hb = pcall(ffi.load, "harfbuzz")
+if not found then hb = ffi.load("libharfbuzz.so.0") end
+io.write(ffi.string(hb.hb_version_string()))' 2>/dev/null) || harfbuzz=
+
+# Whether derived set $1, which HarfBuzz writes, is absent or was written by
+# another version than the system's. Without LuaJIT and HarfBuzz to tell,
+# a set HarfBuzz wrote is kept with a warning, and any other is an error.
+harfbuzz_stale() {
+    stamp=$(cat "$data/$1/.done" 2>/dev/null) || stamp=
+    if [ -n "$harfbuzz" ]; then
+        [ "$stamp" != "harfbuzz $harfbuzz" ]
+        return
+    fi
+    case "$stamp" in
+        "harfbuzz "*)
+            echo "keeping $1, written by $stamp: LuaJIT or the HarfBuzz library is missing" >&2
+            return 1
+            ;;
+    esac
+    echo "the $1 references need LuaJIT and the HarfBuzz library" >&2
+    exit 1
+}
+
+# Puts derived set $1, written into $1.part, in place, stamped with the
+# HarfBuzz version; a write that fails leaves the earlier set.
+harfbuzz_done() {
+    echo "harfbuzz $harfbuzz" > "$data/$1.part/.done"
+    rm -rf "${data:?}/$1"
+    mv "$data/$1.part" "$data/$1"
+}
+
+# HarfBuzz's outlines of every HarfBuzz test font and tests/fonts/ font, at
+# the default location, the named instances, and the axis extremes, which
 # tests/outlines.rs compares FæType's decoding with.
-if [ ! -f "$data/outlines/.done" ] && [ -d "$data/harfbuzz" ] && [ -d "$data/fonttools" ]; then
-    echo "writing reference outlines"
-    rm -rf "$data/outlines"
-    python3 -I "$root/tools/outline-reference.py" "$data/fonttools/Lib" "$data/outlines" \
+if [ -d "$data/harfbuzz" ] && harfbuzz_stale outlines; then
+    echo "writing reference outlines with HarfBuzz $harfbuzz"
+    rm -rf "$data/outlines.part"
+    luajit "$root/tools/outline-reference.lua" "$data/outlines.part" \
         "harfbuzz=$data/harfbuzz/test/api/fonts" "bundled=$root/tests/fonts"
-    : > "$data/outlines/.done"
+    harfbuzz_done outlines
 fi
 
 # fontTools' records of every CBDT and sbix strike of the HarfBuzz API test
