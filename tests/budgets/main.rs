@@ -8,7 +8,8 @@
 //! architecture as not run.
 //!
 //! A row fails when its P99 passes its budget-file value by more than
-//! [`TOLERANCE`], or passes its ceiling, unless the budget file marks it
+//! [`TOLERANCE`] or [`FLOOR`] instructions of its unit, whichever is more,
+//! or passes its ceiling, unless the budget file marks it
 //! `over` at the level, or at another where the level has no row: a known
 //! excess awaiting work, which is reported on every run. A P99 more than
 //! [`IMPROVEMENT`] below its budget-file value is reported, for the file to
@@ -45,13 +46,27 @@ use faetype::simd::Kernel;
 
 use counter::{Counter, Measured};
 
-/// How far a P99 may pass its budget-file value, Fæheimr's 2 %: built in
-/// the release profile's one codegen unit, a row's P99 varied by at most
-/// 0.44 % between runs, alone or in the workspace's test run, and across
-/// builds of master from e066213 to fbdd9b3 where its commits changed
-/// little or none of the measured code, with hash seeds and the
-/// allocator's state, which earlier work in the process sets.
+/// How far a P99 may pass its budget-file value, Fæheimr's 2 %, or
+/// [`FLOOR`] where that is more: built in the release profile's one
+/// codegen unit, the P99 of a row of a thousand instructions or more
+/// varied by at most 0,44 % between runs, alone or in the workspace's test
+/// run, and across builds of master from e066213 to fbdd9b3 where its
+/// commits changed little or none of the measured code, with hash seeds
+/// and the allocator's state, which earlier work in the process sets.
 const TOLERANCE: f64 = 0.02;
+
+/// The least a P99 may pass its budget-file value by, in instructions of
+/// its row's unit, for the rows under a thousand instructions, whose 2 %
+/// is a few instructions: over the most such a row moved, in runs of
+/// fourteen builds of master from d831a34 to a43d75b and of four changes
+/// elsewhere in a43d75b's one codegen unit, at both levels. Shape-cache-hit
+/// moved by 7, from 285 to 292, between runs and checkouts, with the
+/// addresses address-space randomisation and the checkout's path give the
+/// process (with randomisation off, every run gave 286); atlas-hit, from
+/// 100 to 102 between runs, gave 103 and 104 when `raster::Path` computed
+/// its hash lazily; rebreak gave 141 to 144 between builds, 144 after an
+/// edit to this file's comments alone.
+const FLOOR: f64 = 10.0;
 
 /// How far below its budget-file value a P99 is reported.
 const IMPROVEMENT: f64 = 0.05;
@@ -510,7 +525,7 @@ fn judge(
         _ => {}
     }
     match budget {
-        Some((value, _)) if p99 > value * (1.0 + TOLERANCE) => problems.push(format!(
+        Some((value, _)) if p99 > value + (value * TOLERANCE).max(FLOOR) => problems.push(format!(
             "passes its budget of {} by {:.1} %",
             thousands(value),
             (p99 / value - 1.0) * 100.0
@@ -527,7 +542,31 @@ fn judge(
     (problems, notes)
 }
 
+/// Checks [`judge`] at the edges of a budget-file value's tolerance: 2 %
+/// of a row of 10⁶ instructions, and [`FLOOR`] of one of 100. O(1).
+fn check_tolerance() -> Result<(), String> {
+    let cases = [
+        (110.0, 100.0, true),
+        (111.0, 100.0, false),
+        (1_019_999.0, 1e6, true),
+        (1_020_001.0, 1e6, false),
+    ];
+    for (p99, value, passes) in cases {
+        let (problems, _) = judge(p99, None, false, Some((value, false)), true, "x86-64-v3");
+        if problems.is_empty() != passes {
+            return Err(format!(
+                "the tolerance takes a P99 of {p99} against {value} wrongly"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    if let Err(error) = check_tolerance() {
+        println!("budgets: {error}");
+        return ExitCode::FAILURE;
+    }
     if cfg!(debug_assertions) {
         println!("budgets: not run: instruction budgets are measured in release builds");
         return ExitCode::SUCCESS;

@@ -1,7 +1,7 @@
 # FæType's instruction budgets (docs/design.md, Budgets): each row's P99
 # of retired user-space instructions, in the unit of its design row, as
 # tests/budgets/ measured it in a release build (one codegen unit) for the
-# row's level, the highest of three runs: x86-64-v2 from the build
+# row's level, the highest of three or more runs: x86-64-v2 from the build
 # .cargo/config.toml sets, x86-64-v3 from a build with
 # RUSTFLAGS="-C target-cpu=x86-64-v3", each resolving through its level's
 # kernel (SSE4.2, AVX2).
@@ -12,7 +12,8 @@
 #   <row> <level> <p99> [over]  `over`: above the design's ceiling for the
 #                               level, a known excess awaiting work
 #
-# A run more than 2 % above its row fails. Measured with rustc 1.99.0
+# A run more than 2 %, or 10 instructions of its row's unit where that
+# is more, above its row fails. Measured with rustc 1.99.0
 # (LLVM 23.1.1) for x86_64-unknown-linux-gnu, against glibc 2.44 as
 # CachyOS builds it for x86-64-v4.
 

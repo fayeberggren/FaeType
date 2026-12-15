@@ -1098,12 +1098,16 @@ measured them. `tests/data/budgets.txt` holds each row's result per CPU
 level, with the CPU features outside the level by which a generic glibc
 picks its string and memory code (AVX-512, ERMS), and binds only runs with
 the same features. A run fails when a row passes its file value by more than
-2 %, over four times the most a row has moved between runs and across builds
-of commits that changed little or none of its code (0.44 %), or passes its
-ceiling for the level, unless the file marks the row `over` at that level: a
-known excess, which each run reports and still gates on its file value. A
-result more than 5 % below its file value is reported, for the file to be
-lowered. What the rows count beyond their names:
+2 % or 10 instructions of its unit, whichever is more, or passes its ceiling
+for the level, unless the file marks the row `over` at that level: a known
+excess, which each run reports and still gates on its file value. 2 % is over
+four times the most a row of a thousand instructions or more has moved
+between runs and across builds of commits that changed little or none of its
+code (0,44 %); 10 instructions are over the most a row under a thousand has
+moved so, 7 for the shaping cache hit, whose cost follows the addresses
+address-space randomisation gives the process. A result more than 5 % below
+its file value is reported, for the file to be lowered. What the rows count
+beyond their names:
 
 - **Shaping:** a whole sentence as one run, per glyph shaped; the cache hit
   less one instruction per 8 bytes of the run and its context.
