@@ -817,19 +817,20 @@ fn walks_against_a_previous_index_as_from_nothing() {
     let (mut index, stats) = walked(index);
     assert_eq!((stats.reused, stats.read, index.files.len()), (3, 0, 3));
     // Times stored before the clock went back to within the racy window of
-    // them: the directory is listed and the file read again, and both are
-    // stored as unverified, to be checked again by the next walk.
+    // them, as the file system keeps them: the directory is listed and the
+    // file read again, and both are stored as unverified, to be checked
+    // again by the next walk.
     let future = SystemTime::now() + Duration::from_secs(3600);
-    let since = future.duration_since(SystemTime::UNIX_EPOCH).unwrap();
     let (dir, path) = (&roots[0], root.path().join("one/a.ttf"));
     for changed in [dir, &path] {
         let changed = fs::File::open(changed).unwrap();
         changed.set_modified(future).unwrap();
     }
+    let kept = |path: &Path| scan::mtime(&fs::metadata(path).unwrap());
     let stored = index.directories.iter_mut().find(|d| d.path == *dir);
-    stored.unwrap().mtime = since.as_nanos() as i64;
+    stored.unwrap().mtime = kept(dir);
     let file = index.files.iter_mut().find(|f| f.path() == path).unwrap();
-    file.mtime = since.as_nanos() as i64;
+    file.mtime = kept(&path);
     let (index, stats) = walked(index);
     assert_eq!((stats.reused, stats.read, stats.listed), (2, 1, 1));
     let stored = index.directories.iter().find(|d| d.path == *dir);
@@ -850,8 +851,7 @@ fn reads_again_from_the_cache_what_the_clock_has_not_passed() {
     let file = root.path().join("fonts/a.ttf");
     fs::File::open(&file).unwrap().set_modified(future).unwrap();
     let mut index = cache::decode(&fs::read(&path).unwrap()).unwrap();
-    let since = future.duration_since(SystemTime::UNIX_EPOCH).unwrap();
-    index.files[0].mtime = since.as_nanos() as i64;
+    index.files[0].mtime = scan::mtime(&fs::metadata(&file).unwrap());
     fs::write(&path, cache::encode(&index)).unwrap();
     let warm = FontCollection::scan(options(root.path()));
     assert_eq!(warm.report().cache, CacheState::Loaded);
