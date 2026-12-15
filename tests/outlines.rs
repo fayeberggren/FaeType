@@ -81,20 +81,12 @@ const NO_METRICS: &str = "no hhea or hmtx, and in the cff1 fonts no head either,
 
 /// Glyphs whose advances the comparison skips, their outlines still
 /// compared, by set and file name, each with its reason.
-const ADVANCE_EXCEPTIONS: &[(&str, &[u16], &str)] = &[
-    (
-        "harfbuzz/hvar-long-deltas.ttf",
-        &[0, 1],
-        "HVAR makes a 6 × 10⁹-unit advance, which FæType clamps to ±16 em and HarfBuzz gives \
+const ADVANCE_EXCEPTIONS: &[(&str, &[u16], &str)] = &[(
+    "harfbuzz/hvar-long-deltas.ttf",
+    &[0, 1],
+    "HVAR makes a 6 × 10⁹-unit advance, which FæType clamps to 16 em and HarfBuzz gives \
          as -1",
-    ),
-    (
-        "harfbuzz/SourceSerifVariable-Roman-VVAR.ac.retaingids.ttf",
-        &[2],
-        "HVAR takes the advance below 0 at light weights, where FæType keeps it and HarfBuzz \
-         gives 0",
-    ),
-];
+)];
 
 /// Whether glyph `glyph` of `name` is skipped. O(e).
 fn skipped(name: &str, glyph: u16) -> bool {

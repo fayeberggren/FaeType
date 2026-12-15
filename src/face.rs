@@ -720,8 +720,9 @@ impl FaceInstance {
 
     /// The horizontal advance of `glyph` in font units: `hmtx`'s, plus
     /// `HVAR`'s delta, or else the phantom points' at the instance,
-    /// rounded halves up as HarfBuzz rounds it and clamped to ±16 em; 0
-    /// for a glyph past `maxp`'s count. O(1) at the default location,
+    /// rounded halves up as HarfBuzz rounds it and clamped to 0 to 16 em,
+    /// 0 where variations take it below, as in HarfBuzz; 0 for a glyph
+    /// past `maxp`'s count. O(1) at the default location,
     /// else O(r) with `HVAR`, else the glyph's outline load.
     pub fn advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
         self.advances().get(glyph, scratch)
@@ -751,14 +752,14 @@ impl FaceInstance {
             .bytes(&face.tables.hvar)
             .and_then(|t| var::Metrics::new(t).ok())
         {
-            return (base + round(hvar.advance(glyph, &self.0.hvar))).clamp(-limit, limit);
+            return (base + round(hvar.advance(glyph, &self.0.hvar))).clamp(0.0, limit);
         }
         if let Outlines::Glyf { .. } = face.outlines {
             if let Some(source) = self.glyf_source() {
                 if let Ok(phantoms) =
                     glyf::phantoms(&source, glyph, &self.0.coords, &mut scratch.glyf)
                 {
-                    return round(phantoms[1][0] - phantoms[0][0]).clamp(-limit, limit);
+                    return round(phantoms[1][0] - phantoms[0][0]).clamp(0.0, limit);
                 }
             }
         }
@@ -1347,6 +1348,11 @@ mod tests {
     /// A face of upem 1000 holding `glyphs`, glyphs 1 to 3 mapped from
     /// 'A', 'B', and 'C'.
     fn font_of(glyphs: &[Vec<u8>]) -> Vec<u8> {
+        font_with(glyphs, Vec::new())
+    }
+
+    /// [`font_of`], with the tables `extra` besides.
+    fn font_with(glyphs: &[Vec<u8>], extra: Vec<(&[u8; 4], Vec<u8>)>) -> Vec<u8> {
         let count = glyphs.len() as u16;
         let (glyf, loca, hmtx) = tables(glyphs);
         let mut head = Bytes::default();
@@ -1385,18 +1391,70 @@ mod tests {
             .u16(1)
             .u16(2)
             .u16(3);
-        sfnt(
-            0x0001_0000,
-            &[
-                (b"cmap", cmap.0),
-                (b"glyf", glyf),
-                (b"head", head.0),
-                (b"hhea", hhea.0),
-                (b"hmtx", hmtx),
-                (b"loca", loca),
-                (b"maxp", maxp.0),
-            ],
-        )
+        let mut tables = vec![
+            (b"cmap", cmap.0),
+            (b"glyf", glyf),
+            (b"head", head.0),
+            (b"hhea", hhea.0),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp.0),
+        ];
+        tables.extend(extra);
+        tables.sort_by_key(|&(tag, _)| *tag);
+        sfnt(0x0001_0000, &tables)
+    }
+
+    #[test]
+    fn varied_advances_stop_at_zero() {
+        // A wght axis from 100 to 900 at 400, and a gvar moving the
+        // square's right phantom point 1000 units left at 900: its 500
+        // advance goes to −500, which HarfBuzz gives as 0.
+        let mut fvar = Bytes::default();
+        fvar.u32(0x0001_0000)
+            .u16(16)
+            .u16(2)
+            .u16(1)
+            .u16(20)
+            .u16(0)
+            .u16(8);
+        fvar.tag(b"wght")
+            .i32(100 << 16)
+            .i32(400 << 16)
+            .i32(900 << 16);
+        fvar.u16(0).u16(256);
+        // Glyph 1's one tuple, peak 1 on the axis, over all 4 points and 4
+        // phantom points: x deltas as words, y deltas zero.
+        let mut deltas = Bytes::default();
+        deltas.u16(1).u16(10).u16(18).u16(0x8000).i16(0x4000);
+        deltas.u8(0x47);
+        for delta in [0, 0, 0, 0, 0, -1000, 0, 0] {
+            deltas.i16(delta);
+        }
+        deltas.u8(0x87);
+        let mut gvar = Bytes::default();
+        gvar.u16(1)
+            .u16(0)
+            .u16(1)
+            .u16(0)
+            .u32(26)
+            .u16(2)
+            .u16(0)
+            .u32(26);
+        gvar.u16(0).u16(0).u16(14).bytes(&deltas.0);
+        let data = font_with(
+            &[vec![], square()],
+            vec![(b"fvar", fvar.0), (b"gvar", gvar.0)],
+        );
+        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+        let at = |weight: f32| {
+            FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), weight)])
+                .advance(1, &mut Scratch::default())
+        };
+        assert_eq!(at(400.0), 500.0);
+        assert_eq!(at(525.0), 250.0);
+        assert_eq!(at(650.0), 0.0);
+        assert_eq!(at(900.0), 0.0);
     }
 
     fn instance(data: Vec<u8>) -> FaceInstance {
