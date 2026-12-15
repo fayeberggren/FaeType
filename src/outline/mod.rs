@@ -75,7 +75,7 @@ pub fn apply(t: &Transform, [x, y]: Point) -> Point {
 
 /// How a pen maps a point: moved by an offset in font units, clamped to
 /// ±`limit` font units, NaN taken as 0, then transformed.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Mapping {
     transform: Transform,
     /// Whether `transform` is [`IDENTITY`] bit for bit, under which a
@@ -118,7 +118,7 @@ impl Mapping {
     /// Whether each of `points` maps to itself: under the identity and an
     /// offset of zero, a coordinate within ±`limit` other than −0 does.
     /// O(p) for p points.
-    pub fn keeps(&self, points: &[Point]) -> bool {
+    pub(crate) fn keeps(&self, points: &[Point]) -> bool {
         if !self.identity || self.offset != [0.0, 0.0] {
             return false;
         }
@@ -134,7 +134,7 @@ impl Mapping {
     }
 
     /// Each of `points` mapped, into `out`. O(p) for p points.
-    pub fn map_all(&self, points: &[Point], out: &mut Vec<Point>) {
+    pub(crate) fn map_all(&self, points: &[Point], out: &mut Vec<Point>) {
         out.clear();
         out.extend(points.iter().map(|&p| self.map(p)));
     }
