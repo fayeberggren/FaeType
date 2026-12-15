@@ -1652,6 +1652,102 @@ pub mod tests {
     }
 
     #[test]
+    fn closes_the_pens_open_contour_once_for_a_glyph_drawn_again_mapped() {
+        // The points past the limit are first drawn as they are, then
+        // drawn again clamped, after the one close of the open contour.
+        let glyph = simple_glyph(
+            &[vec![(0, 0, true), (20000, 0, false), (0, 100, true)]],
+            false,
+        );
+        let (glyf, loca, hmtx) = tables(&[glyph]);
+        let source = Source {
+            glyf: &glyf,
+            loca: Loca::new(&loca, false, 1).unwrap(),
+            hmtx: Metrics::new(&hmtx, 1).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+        let mut out = Vec::new();
+        let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+        pen.move_to([5.0, 5.0]);
+        let mut work = Work::new(MAX_WORK);
+        outline(
+            &source,
+            0,
+            &[],
+            &mut Scratch::default(),
+            &mut pen,
+            &mut work,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            [
+                Command::Move([5.0, 5.0]),
+                Command::Close,
+                Command::Move([0.0, 0.0]),
+                Command::Quad([16000.0, 0.0], [0.0, 100.0]),
+                Command::Line([0.0, 0.0]),
+                Command::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn clamps_the_sums_of_the_most_and_largest_deltas_at_the_largest_shift() {
+        // 65.535 x deltas of −32.768 and a shift of −65.535 to the left
+        // phantom point (a bearing of −32.768, an x minimum of 32.767):
+        // the sums with the shift pass the `i32`'s range, which the sums
+        // alone stay within, and every point lies past the limit of
+        // 16.000, clamped to it.
+        const POINTS: usize = 65_535;
+        let mut glyph = Bytes::default();
+        glyph.i16(1).i16(i16::MAX).i16(0).i16(i16::MAX).i16(0);
+        glyph.u16(POINTS as u16 - 1).u16(0);
+        // Runs of 256 on-curve points whose y repeats, then one of 255.
+        let flag = ON_CURVE | Y_SAME_OR_POSITIVE | REPEAT;
+        for _ in 0..POINTS / 256 {
+            glyph.u8(flag).u8(255);
+        }
+        glyph.u8(flag).u8((POINTS % 256 - 1) as u8);
+        for _ in 0..POINTS {
+            glyph.i16(i16::MIN);
+        }
+        let loca: Vec<u8> = [0u32, glyph.0.len() as u32]
+            .iter()
+            .flat_map(|offset| offset.to_be_bytes())
+            .collect();
+        let hmtx = [500u16.to_be_bytes(), i16::MIN.to_be_bytes()].concat();
+        let source = Source {
+            glyf: &glyph.0,
+            loca: Loca::new(&loca, true, 1).unwrap(),
+            hmtx: Metrics::new(&hmtx, 1).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+        let mut out = Vec::new();
+        let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+        let mut work = Work::new(MAX_WORK);
+        outline(
+            &source,
+            0,
+            &[],
+            &mut Scratch::default(),
+            &mut pen,
+            &mut work,
+        )
+        .unwrap();
+        assert_eq!(work.spent, 1 + 1 + POINTS as u64);
+        let clamped = [-16000.0, 0.0];
+        let mut expected = vec![Command::Move(clamped)];
+        expected.extend(std::iter::repeat_n(Command::Line(clamped), POINTS));
+        expected.push(Command::Close);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
     fn keeps_points_within_the_limit_past_the_reach_of_their_deltas() {
         // Seventy short deltas could reach 17.850 units, past the limit of
         // 16.000, but the points stay within 700.
