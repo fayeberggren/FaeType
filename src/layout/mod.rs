@@ -5,7 +5,8 @@
 //! a family list through discovery, shaped in each item's direction, and
 //! broken into lines, up to a line
 //! limit that ends the last with an ellipsis; each line reordered into
-//! glyph runs, justified, and aligned; then hit-tested from points to
+//! glyph runs, justified, and aligned, its runs set on their baselines
+//! by the paragraph's baseline table; then hit-tested from points to
 //! cursors and from cursors to carets.
 
 mod breaking;
@@ -32,7 +33,11 @@ use faces::{Resolver, SpanFaces};
 pub use hit::{Affinity, Caret, CaretRect, Cursor};
 pub use itemize::Presentation;
 pub use line::{Glyph, GlyphRun, Line};
-use shaped::{Item, Shaped, is_break, pixels, shape_ellipsis, shape_range};
+use shaped::{
+    Item, Shaped, baseline_shift, baseline_table, is_break, pixels, shape_ellipsis, shape_range,
+};
+
+use crate::tables::base::Baselines;
 
 /// How a span's characters are shaped and painted. Spans whose styles
 /// differ only in colour and decoration shape as one, so joining,
@@ -146,6 +151,8 @@ struct Prepared {
     /// breaking reads of them.
     order: Vec<(usize, usize)>,
     reach: breaking::Reach,
+    /// Its baseline table ([`baseline_table`]).
+    baselines: Baselines,
 }
 
 impl PartialEq for ParagraphLayout {
@@ -210,6 +217,11 @@ impl ParagraphLayout {
             let first = items.len();
             let levels = &bidi.levels;
             items.extend(paragraph_items(text, &range, &mut resolver, levels, &flags));
+            let baselines = baseline_table(&items[first..], spans);
+            for item in &mut items[first..] {
+                let own = item.baselines(&spans[item.span].style);
+                item.shift = baseline_shift(&baselines, &own);
+            }
             for (index, item) in items.iter().enumerate().skip(first) {
                 let style = &spans[item.span].style;
                 let piece = item.range.clone();
@@ -233,6 +245,7 @@ impl ParagraphLayout {
                 levels,
                 order,
                 reach,
+                baselines,
             });
         }
         let end_level = paragraphs
@@ -326,6 +339,7 @@ impl ParagraphLayout {
                 level: paragraph.level,
                 uniform: prepared.uniform,
                 empty: empty_metrics(spans, &self.span_faces, range.start),
+                baselines: prepared.baselines,
                 justify,
             };
             let mut cut_from = None;
@@ -354,7 +368,9 @@ impl ParagraphLayout {
                 presentation: Presentation::Text,
                 span,
                 level: paragraph.level,
+                shift: 0.0,
             };
+            ellipsis.shift = baseline_shift(&prepared.baselines, &ellipsis.baselines(style));
             let mut shaped_ellipsis = shape_ellipsis(self.items.len(), &ellipsis, style);
             let room = max_width - shaped_ellipsis.clusters[0].advance;
             pieces.clear();
@@ -394,6 +410,7 @@ impl ParagraphLayout {
                 level: self.end_level,
                 uniform: true,
                 empty: empty_metrics(spans, &self.span_faces, text.len()),
+                baselines: empty_baselines(spans, &self.span_faces, text.len()),
                 justify: None,
             };
             let output = (&mut segments, &mut runs);
@@ -516,6 +533,7 @@ fn paragraph_items(
                 presentation: item.presentation,
                 span,
                 level,
+                shift: 0.0,
             }
         })
         .collect()
@@ -557,6 +575,20 @@ fn empty_metrics(spans: &[StyleSpan], span_faces: &[SpanFaces], at: usize) -> [f
         let scale = pixels(&span.style) / f32::from(face.face().units_per_em().max(1));
         line::metrics(face, scale)
     })
+}
+
+/// The baseline table of an empty line at byte offset `at`, which no
+/// paragraph's items give: the baselines, in Common script, of the face
+/// [`empty_metrics`] takes. O(log spans) plus one
+/// [`FaceInstance::baselines`](crate::face::FaceInstance::baselines).
+fn empty_baselines(spans: &[StyleSpan], span_faces: &[SpanFaces], at: usize) -> Baselines {
+    let index = spans.partition_point(|span| span.range.start <= at);
+    let index = index.saturating_sub(1);
+    let face = span_faces.get(index).and_then(|faces| faces.first.as_ref());
+    match (spans.get(index), face) {
+        (Some(span), Some(face)) => face.baselines(Script::Common, pixels(&span.style)),
+        _ => Baselines::default(),
+    }
 }
 
 #[cfg(test)]

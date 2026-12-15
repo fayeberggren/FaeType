@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::face::FaceInstance;
+use crate::tables::base::Baseline;
 use crate::test_fonts;
 
 /// A size and Comic Mono's advance at it.
@@ -263,6 +264,119 @@ fn spans_of_two_sizes_share_a_line_and_baseline() {
     assert!(glyphs.all(|g| g.y == first.baseline));
 }
 
+/// A face of 1000 units per em, 800 above the baseline and 200 below,
+/// whose `BASE` gives script `script` a hanging baseline at `hang` units,
+/// its dominant one when `dominant`, and the alphabetic baseline at 0;
+/// or no `BASE` without `hang`. It maps no character, so its runs draw
+/// `.notdef`.
+fn hanging_face(script: &[u8; 4], hang: Option<i16>, dominant: bool) -> FaceInstance {
+    use crate::tables::base::tests::{axis, base, coord1, values};
+    let Some(hang) = hang else {
+        return crate::color::tests::face(&[]);
+    };
+    let coords = vec![Some(coord1(hang)), Some(coord1(0))];
+    let record = crate::tables::base::tests::script(
+        Some(values(u16::from(!dominant), coords)),
+        None,
+        vec![],
+    );
+    let table = base(
+        Some(axis(Some(&[b"hang", b"romn"]), vec![(script, record)])),
+        None,
+        None,
+    );
+    crate::color::tests::face(&[(b"BASE", table)])
+}
+
+/// The y of each glyph of `layout`'s first line, and that line. O(glyphs).
+fn glyph_ys(layout: &ParagraphLayout) -> (Vec<f32>, &Line) {
+    let line = &layout.lines()[0];
+    let runs = layout.runs(line);
+    (
+        runs.iter().flat_map(|r| r.glyphs()).map(|g| g.y).collect(),
+        line,
+    )
+}
+
+#[test]
+fn runs_align_by_their_dominant_baselines_where_both_faces_give_them() {
+    // Latin at 100 px, its hanging baseline 70 px up; Devanagari at 50
+    // px, its own 30 px up, moves 40 px up to meet it.
+    let latin = hanging_face(b"latn", Some(700), false);
+    let devanagari = hanging_face(b"dev2", Some(600), true);
+    let text = "ab \u{915}\u{916}";
+    let spans = |first: &FaceInstance, second: &FaceInstance| {
+        [
+            StyleSpan {
+                range: 0..3,
+                style: style(&[first], 100.0),
+            },
+            StyleSpan {
+                range: 3..text.len(),
+                style: style(&[second], 50.0),
+            },
+        ]
+    };
+    let layout = ParagraphLayout::new(
+        text,
+        &spans(&latin, &devanagari),
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    );
+    let (ys, line) = glyph_ys(&layout);
+    let b = line.baseline;
+    assert_eq!(ys, [b, b, b, b - 40.0, b - 40.0]);
+    assert_eq!(line.baselines.dominant, Baseline::Alphabetic);
+    assert_eq!(line.baselines.get(Baseline::Hanging), Some(70.0));
+    // Devanagari's 40 px of ascent move up past Latin's 80; its 10 of
+    // descent rise above the baseline.
+    assert_eq!(
+        (line.ascent, line.descent, line.line_gap),
+        (80.0, 20.0, 9.0)
+    );
+    // Without a hanging baseline in the Latin face, Devanagari keeps to
+    // the alphabetic one.
+    let plain = hanging_face(b"latn", None, false);
+    let layout = ParagraphLayout::new(
+        text,
+        &spans(&plain, &devanagari),
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    );
+    let (ys, line) = glyph_ys(&layout);
+    assert!(ys.iter().all(|&y| y == line.baseline));
+    assert_eq!(line.baselines, Baselines::default());
+    // Devanagari first: its hanging table, by which Latin, aligning by
+    // its alphabetic baseline, does not move.
+    let text = "\u{915}\u{916} ab";
+    let first_devanagari = [
+        StyleSpan {
+            range: 0..7,
+            style: style(&[&devanagari], 50.0),
+        },
+        StyleSpan {
+            range: 7..text.len(),
+            style: style(&[&latin], 100.0),
+        },
+    ];
+    let layout = ParagraphLayout::new(
+        text,
+        &first_devanagari,
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    );
+    let (ys, line) = glyph_ys(&layout);
+    assert!(ys.iter().all(|&y| y == line.baseline));
+    assert_eq!(line.baselines.dominant, Baseline::Hanging);
+    assert_eq!(line.baselines.get(Baseline::Hanging), Some(30.0));
+}
+
 /// `text` in Comic Neue at 1000 px, a pixel per unit, in lines `width`
 /// pixels wide.
 fn neue(text: &str, width: f32) -> ParagraphLayout {
@@ -337,6 +451,7 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
         glyph_x: Vec::new(),
         opportunities: Vec::new(),
         metrics: [0.0; 3],
+        shift: 0.0,
     })];
     let order = breaking::order(&shaped, 0);
     let flags = breaking::flags(text, false);
@@ -483,6 +598,7 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
         presentation: Presentation::Text,
         span: 0,
         level,
+        shift: 0.0,
     });
     // A shaping of `item` without glyphs, a cluster per range, each
     // advancing 1.
@@ -512,6 +628,7 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
             glyph_x: vec![0.0],
             opportunities: vec![0; count + 1],
             metrics: [0.0; 3],
+            shift: 0.0,
         })
     };
     let pieces = [shaped(0, &[0..2, 2..3, 3..4]), shaped(1, &[4..6, 6..8])];
@@ -530,6 +647,7 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
         level: 0,
         uniform: false,
         empty: [0.0; 3],
+        baselines: Default::default(),
         justify: None,
     };
     let broken = Broken {

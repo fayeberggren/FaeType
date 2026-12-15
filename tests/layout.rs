@@ -3,7 +3,8 @@
 //! `ParagraphLayout` in the bundled Comic Mono, which draws what it lacks
 //! as `.notdef`, one glyph per cluster, each case also keeping the layout
 //! invariants (every cluster once, cursors round-trip through carets);
-//! fallback across scripts and ligature carets in HarfBuzz's API test
+//! fallback across scripts, ligature carets, and runs of different
+//! scripts and faces aligned by their baselines in HarfBuzz's API test
 //! fonts; and presentation (UTS #51): face order by presentation, and
 //! UTS #51's `emoji-test.txt` with Noto Color Emoji's COLRv1 and CBDT
 //! builds. Each suite whose data `tools/fetch-data.sh` has not fetched
@@ -28,6 +29,7 @@ use faetype::layout::{
     StyleSpan,
 };
 use faetype::shape::Direction;
+use faetype::tables::base::Baseline;
 use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak};
 use faetype::unicode::{bidi, complex, segment};
 
@@ -679,6 +681,162 @@ fn colour_spans(fonts: &Path) -> Option<Result<String, String>> {
     })
 }
 
+/// Each glyph of a one-line layout with its cluster's first character and
+/// its y, with the line. O(glyphs).
+fn glyph_ys(layout: &ParagraphLayout, text: &str) -> Vec<(char, f32)> {
+    let line = &layout.lines()[0];
+    layout
+        .runs(line)
+        .iter()
+        .flat_map(|run| run.glyphs())
+        .map(|glyph| (text[glyph.cluster..].chars().next().unwrap_or(' '), glyph.y))
+        .collect()
+}
+
+/// Records in `failures` that `what` is `found` rather than `want`, when
+/// they differ by more than 10⁻³. O(1).
+fn expect(failures: &mut Vec<String>, what: &str, found: f32, want: f32) {
+    if (found - want).abs() > 1e-3 {
+        failures.push(format!("{what}: {found}, not {want}"));
+    }
+}
+
+/// Runs of different scripts and faces sharing a line, in HarfBuzz's API
+/// test fonts: Source Sans Pro, whose `BASE` puts the ideographic em box's
+/// bottom 170 units below its baseline; `base.ttf`, whose Han record puts
+/// it 120 below and names it Han's dominant baseline; and Noto Sans Bold,
+/// with Latin and Devanagari and no `BASE`. A Han run after Latin text
+/// moves so its em box's bottom meets Source Sans's, at one size and at
+/// twice it, and the line's ascent and descent follow it; after Han text
+/// the Latin run stays on the baseline, as each run aligns by its own
+/// dominant baseline in the dominant run's table; Devanagari, whose
+/// hanging baseline no face gives, stays on the alphabetic baseline, after
+/// Latin text and before it. O(1).
+fn baselines(fonts: &Path) -> Option<Result<String, String>> {
+    let sans = open(&fonts.join("SourceSansPro-Regular.otf"))?;
+    let han = open(&fonts.join("base.ttf"))?;
+    let noto = open(&fonts.join("NotoSans-Bold.ttf"))?;
+    let mut failures = Vec::new();
+    // Latin first, at 100 px: Han moves 50 units, 5 px, down.
+    let text = "Ab \u{904d}";
+    let layout = ParagraphLayout::new(
+        text,
+        &spans(text, &[&sans, &han], 100.0),
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    );
+    let line = &layout.lines()[0];
+    let table = line.baselines;
+    expect(
+        &mut failures,
+        "Latin first: the table's em box bottom",
+        table.get(Baseline::IdeographicUnder).unwrap_or(f32::NAN),
+        -17.0,
+    );
+    if table.dominant != Baseline::Alphabetic {
+        failures.push(format!("Latin first: dominant {:?}", table.dominant));
+    }
+    for (c, y) in glyph_ys(&layout, text) {
+        let want = if c == '\u{904d}' { 5.0 } else { 0.0 };
+        expect(
+            &mut failures,
+            &format!("Latin first: {c:?}"),
+            y - line.baseline,
+            want,
+        );
+    }
+    // base.ttf's 1160 and 320 units of ascent and descent, moved 5 px
+    // down, pass Source Sans's 984 and 273.
+    expect(&mut failures, "Latin first: ascent", line.ascent, 111.0);
+    expect(&mut failures, "Latin first: descent", line.descent, 37.0);
+    // Han at twice the size: its em box's bottom, 24 px down, moves up to
+    // Source Sans's at 17.
+    let mut two = spans(text, &[&sans, &han], 100.0);
+    two[0].range = 0..3;
+    let mut large = two[0].clone();
+    large.range = 3..text.len();
+    large.style.size = 200.0;
+    two.push(large);
+    let layout = ParagraphLayout::new(text, &two, f32::INFINITY, None, None, Align::Start);
+    let line = &layout.lines()[0];
+    for (c, y) in glyph_ys(&layout, text) {
+        let want = if c == '\u{904d}' { -7.0 } else { 0.0 };
+        expect(
+            &mut failures,
+            &format!("Han at 200 px: {c:?}"),
+            y - line.baseline,
+            want,
+        );
+    }
+    // Han first: its table's em box bottom is base.ttf's, and the Latin
+    // run, aligning by its alphabetic baseline, stays.
+    let text = "\u{904d} Ab";
+    let layout = ParagraphLayout::new(
+        text,
+        &spans(text, &[&sans, &han], 100.0),
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    );
+    let line = &layout.lines()[0];
+    if line.baselines.dominant != Baseline::IdeographicUnder {
+        failures.push(format!("Han first: dominant {:?}", line.baselines.dominant));
+    }
+    expect(
+        &mut failures,
+        "Han first: the table's em box bottom",
+        line.baselines
+            .get(Baseline::IdeographicUnder)
+            .unwrap_or(f32::NAN),
+        -12.0,
+    );
+    for (c, y) in glyph_ys(&layout, text) {
+        if c != ' ' {
+            expect(
+                &mut failures,
+                &format!("Han first: {c:?}"),
+                y - line.baseline,
+                0.0,
+            );
+        }
+    }
+    // Devanagari and Latin, in one face and in two, either first.
+    for (text, chain, dominant) in [
+        ("ab \u{915}\u{93f}", [&noto, &noto], Baseline::Alphabetic),
+        ("\u{915}\u{93f} ab", [&noto, &noto], Baseline::Hanging),
+        ("Ab \u{915}\u{93f}", [&sans, &noto], Baseline::Alphabetic),
+    ] {
+        let layout = ParagraphLayout::new(
+            text,
+            &spans(text, &chain, 100.0),
+            f32::INFINITY,
+            None,
+            None,
+            Align::Start,
+        );
+        let line = &layout.lines()[0];
+        if line.baselines.dominant != dominant || line.baselines.get(Baseline::Hanging).is_some() {
+            failures.push(format!("{text:?}: table {:?}", line.baselines));
+        }
+        for (c, y) in glyph_ys(&layout, text) {
+            expect(
+                &mut failures,
+                &format!("{text:?}: {c:?}"),
+                y - line.baseline,
+                0.0,
+            );
+        }
+    }
+    Some(if failures.is_empty() {
+        Ok("Han after Latin at two sizes, Latin after Han, and Devanagari with Latin on their lines".into())
+    } else {
+        Err(failures.join("; "))
+    })
+}
+
 /// The glyphs of a one-line layout that draw, each with its run's face and
 /// presentation: every glyph but its face's space glyph, which
 /// default-ignorables draw with. O(glyphs).
@@ -1159,12 +1317,13 @@ fn main() -> ExitCode {
     let fonts = root.join("target/data/harfbuzz/test/api/fonts");
     let mono = open(&root.join("tests/fonts/ComicMono.ttf")).expect("Comic Mono opens");
     let neue = open(&root.join("tests/fonts/ComicNeue-Regular.ttf")).expect("Comic Neue opens");
-    let suites: [(&str, Option<Result<String, String>>); 8] = [
+    let suites: [(&str, Option<Result<String, String>>); 9] = [
         ("LineBreakTest.txt", line_breaks(&ucd, &mono)),
         ("BidiCharacterTest.txt", bidi_characters(&ucd, &mono)),
         ("fallback", fallback(&fonts)),
         ("ligature carets", ligature_carets(&fonts)),
         ("colour spans", colour_spans(&fonts)),
+        ("baselines", baselines(&fonts)),
         (
             "presentation order",
             presentation_order(&fonts, &mono, &neue),

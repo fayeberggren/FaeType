@@ -1,15 +1,17 @@
 //! Lines (`docs/design.md`, Paragraph layout, step 4): a broken line's
 //! pieces cut into segments of one piece and bidi level, the segments
-//! reordered by level, justified, and aligned, its metrics from its faces,
-//! and its glyph runs. A line keeps the shaping its segments share, and
-//! places a segment by its left edge and a cluster or glyph in it by the
-//! shaping's sums of advances, so placing a line costs per segment and
-//! run, and positions of clusters and glyphs are derived when read.
+//! reordered by level, justified, and aligned, its metrics from its faces
+//! and their baseline shifts, and its glyph runs. A line keeps the
+//! shaping its segments share, and places a segment by its left edge and
+//! a cluster or glyph in it by the shaping's sums of advances, so placing
+//! a line costs per segment and run, and positions of clusters and glyphs
+//! are derived when read.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::face::FaceInstance;
+use crate::tables::base::Baselines;
 use crate::unicode::bidi;
 use crate::unicode::props;
 
@@ -56,11 +58,12 @@ pub struct GlyphRun {
 }
 
 impl GlyphRun {
-    /// Its glyphs from left to right, each placed in the paragraph; the
+    /// Its glyphs from left to right, each placed in the paragraph, on
+    /// its line's baseline moved up by its item's baseline shift; the
     /// separators that end a line draw none. O(clusters + glyphs).
     pub fn glyphs(&self) -> impl Iterator<Item = Glyph> + '_ {
         let shaped = &*self.segment.shaped;
-        let baseline = self.baseline;
+        let baseline = self.baseline - shaped.shift;
         self.segment
             .placed(self.clusters.clone())
             .filter(|placed| placed.cluster.kind != Kind::Break)
@@ -240,12 +243,19 @@ pub struct Line {
     pub level: u8,
     /// Its top in pixels, with half its line gap above `ascent`.
     pub top: f32,
-    /// Its baseline: `top` plus half the line gap plus `ascent`.
+    /// Its baseline: `top` plus half the line gap plus `ascent`, where the
+    /// glyph origins of its paragraph's dominant run sit.
     pub baseline: f32,
-    /// The largest ascent, descent, and line gap of its faces, in pixels.
+    /// The largest ascent, descent, and line gap of its faces, in pixels,
+    /// each ascent and descent from `baseline`, moved by its item's
+    /// baseline shift.
     pub ascent: f32,
     pub descent: f32,
     pub line_gap: f32,
+    /// Its paragraph's baseline table: the baselines of its dominant run's
+    /// face, each a height in pixels above `baseline`, by which its runs
+    /// align.
+    pub baselines: Baselines,
     /// The left edge of its glyphs in pixels, and their advance width,
     /// with the white space that hangs at its end.
     pub x: f32,
@@ -402,6 +412,8 @@ pub(super) struct Context<'a> {
     pub uniform: bool,
     /// The metrics of a line without glyphs.
     pub empty: [f32; 3],
+    /// The paragraph's baseline table.
+    pub baselines: Baselines,
     /// The width a line that a soft break ends justifies to, if any.
     pub justify: Option<f32>,
 }
@@ -429,12 +441,13 @@ impl Context<'_> {
 /// and a soft break ends it, the space shared equally by the
 /// opportunities between its content clusters and put after each
 /// opportunity's cluster on its logical end's side; its metrics the
-/// largest of its pieces' faces; a glyph run for each part of a segment
-/// in one span (that of a cluster's first character, or for the ellipsis
-/// the span it is shaped in) that draws a glyph. O(pieces + h + segments
-/// × levels + runs × (log spans + log clusters)) for the h clusters that
-/// hang at its end, plus the line's clusters and the bytes of those that
-/// end it for a line of a paragraph that is not uniform.
+/// largest of its pieces' faces', moved by their items' baseline shifts;
+/// a glyph run for each part of a segment in one span (that of a
+/// cluster's first character, or for the ellipsis the span it is shaped
+/// in) that draws a glyph. O(pieces + h + segments × levels + runs × (log
+/// spans + log clusters)) for the h clusters that hang at its end, plus
+/// the line's clusters and the bytes of those that end it for a line of a
+/// paragraph that is not uniform.
 pub(super) fn place(
     context: &Context,
     broken: Broken,
@@ -602,6 +615,7 @@ pub(super) fn place(
         ascent,
         descent,
         line_gap,
+        baselines: context.baselines,
         x: 0.0,
         width: x,
         hard_break: broken.hard,

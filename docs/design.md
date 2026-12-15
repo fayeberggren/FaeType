@@ -44,7 +44,7 @@ configuration.
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection | — |
 | Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation | — |
 | Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, Hebrew, Indic, Khmer, Myanmar, and Thai/Lao shapers and the Universal Shaping Engine, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache | — |
-| Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and the style properties that change shaping; colour and decoration changes that split only glyph runs; styles by face chain or by family list through discovery; breaking with the line limit and its ellipsis; re-breaking from cached runs; reordering, alignment, justification, hit-testing, carets; `ParagraphLayout`, `Style`, `StyleSpan` | — |
+| Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and the style properties that change shaping; colour and decoration changes that split only glyph runs; styles by face chain or by family list through discovery; breaking with the line limit and its ellipsis; re-breaking from cached runs; reordering, alignment, justification, hit-testing, carets; runs aligned by their dominant baselines through `BASE`; `ParagraphLayout`, `Style`, `StyleSpan` | — |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` | — |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
 | Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, which match the CPU executor bit for bit on the test corpus on an AMD Radeon RX 9070 XT and have run on no other device, the overlap test | — |
@@ -520,6 +520,30 @@ accents from `dtls`, both through the ordinary shaping path.
    paragraph's levels are not uniform; the line a line limit cuts walks
    its clusters to the cut, and its pieces for each grapheme boundary it
    tries.
+
+   Runs of different scripts, faces, and sizes share a line by their
+   baselines, in OpenType `BASE`'s model, where one run of one script at
+   one size is dominant and the other runs align to the baselines it
+   defines. A paragraph's dominant run is its first item with a face and
+   a script other than Common, Inherited, and Unknown, else its first
+   item with a face; that face's baselines for that script at that size
+   (`FaceInstance::baselines`, [Tables](#tables)) are the paragraph's
+   baseline table. Each item's glyph origin sits where its own dominant
+   baseline (alphabetic, hanging, or the ideographic em box's bottom,
+   per script) meets the table's same baseline when both faces give it,
+   else where its alphabetic baseline meets the table's. A face gives
+   hanging and math baselines only through `BASE`, never CSS Inline 3's
+   fallback values (A.2), since a guess in one face against a font's
+   value in the other would move text by their difference. So runs
+   without `BASE` data sit on one alphabetic baseline, as CSS Inline 3's
+   `dominant-baseline: auto` sets horizontal text, while a CJK or
+   hanging run aligns by its own baseline where both faces give it,
+   across faces and sizes. A line's ascent and descent are those of its
+   pieces' faces, each moved by its item's shift, as CSS Inline 3 (5.3)
+   adjusts them for the dominant baseline's offset; its baseline is where
+   the dominant run's origins sit, and it records the table
+   (`Line::baselines`). O(items) per paragraph, plus one
+   `FaceInstance::baselines` per item.
 5. **Hit-test** a point to a cursor by binary search over lines, then a
    walk over the line's clusters; a cursor to a caret rectangle, with
    split carets at bidi boundaries. Inside a ligature that spans several
@@ -991,7 +1015,7 @@ change that regenerates the tables and runs every conformance file.
 | `Face`, `FaceInstance` | A parsed face; a face at variation coordinates: metrics, coverage, outlines, rasters, grid-fitting analysis |
 | `Style`, `StyleSpan` | Faces (`Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list, weight, width, slope, and variations), size, features, language, colour, decoration (underline, overline, line-through) |
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
-| `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, each line's glyph runs (`runs(line)`), whose `glyphs()` places each glyph as it is read, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
+| `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, with their metrics and baseline table (`Line::baselines`), each line's glyph runs (`runs(line)`), whose `glyphs()` places each glyph as it is read, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
 | `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#tables) view; a script's baselines for horizontal text and the one it aligns by |
 | `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; `glyph(instance, glyph, style, scratch, create)` draws a glyph in its face's order of preference and `outline` the outline it reports, each giving what the caller fills from lines, uploads, or draws without an entry (`Drawn`); `find_image` and `insert_image` keep images beside the pages by key, within a budget; the caller batches the misses it reports |
@@ -1196,8 +1220,10 @@ lowered. What the rows count beyond their names:
 - **Variations:** instances at axis extremes and named instances against
   static masters where a family ships both.
 - **Layout:** UAX #14 and #29 and bidi conformance files; mixed-script
-  fallback; every fully-qualified sequence of UTS #51 `emoji-test.txt` up to
-  the emoji version each face supports selects the colour face and shapes to
+  fallback; Latin, Han, and Devanagari runs sharing a line by their
+  baselines in fonts with and without `BASE`, at one size and two; every
+  fully-qualified sequence of UTS #51 `emoji-test.txt` up to the emoji
+  version each face supports selects the colour face and shapes to
   one glyph with Noto Color Emoji in COLRv1 and CBDT forms; VS15 sequences select a text face when one
   covers the base; ZWJ sequences a face lacks fall back to their components.
 - **GPU executor:** both kernels pass `spirv-val --target-env vulkan1.2`; a

@@ -12,8 +12,9 @@ use crate::shape::{self, Direction, Feature, Run, ShapedGlyph};
 use crate::unicode::bidi;
 use crate::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Script};
 
-use super::Style;
 use super::itemize::Presentation;
+use super::{Style, StyleSpan};
+use crate::tables::base::Baselines;
 use crate::unicode::segment::graphemes;
 
 /// An item: a range of one face, script, presentation, style span, and
@@ -28,11 +29,56 @@ pub(super) struct Item {
     /// The index of its style span.
     pub span: usize,
     pub level: u8,
+    /// How far in pixels its glyphs' origin sits above its line's
+    /// baseline ([`baseline_shift`]).
+    pub shift: f32,
 }
 
 impl Item {
     pub fn rtl(&self) -> bool {
         self.level % 2 == 1
+    }
+
+    /// Its face's baselines for its script at `style`'s size, the default
+    /// ones without a face. O(as for [`FaceInstance::baselines`]).
+    pub fn baselines(&self, style: &Style) -> Baselines {
+        self.face.as_ref().map_or_else(Baselines::default, |face| {
+            face.baselines(self.script, pixels(style))
+        })
+    }
+}
+
+/// The baseline table of a paragraph whose items are `items`, in `spans`:
+/// the baselines of its dominant run, its first item with a face and a
+/// script other than Common, Inherited, and Unknown, else its first with
+/// a face, at that item's size, as OpenType's `BASE` defines baselines
+/// relative to one run of one script at one size; the default baselines
+/// without a face. O(items) plus one [`FaceInstance::baselines`].
+pub(super) fn baseline_table(items: &[Item], spans: &[StyleSpan]) -> Baselines {
+    let real = |item: &&Item| {
+        !matches!(
+            item.script,
+            Script::Common | Script::Inherited | Script::Unknown
+        )
+    };
+    let with_face = || items.iter().filter(|item| item.face.is_some());
+    with_face()
+        .find(real)
+        .or_else(|| with_face().next())
+        .map_or_else(Baselines::default, |item| {
+            item.baselines(&spans[item.span].style)
+        })
+}
+
+/// How far in pixels above a line's baseline, where `table`, the
+/// paragraph's baseline table, puts its baselines, the glyph origin of a
+/// run with `own` baselines sits: so that its dominant baseline lies on
+/// the table's same baseline when both give it, else its alphabetic
+/// baseline on the table's. O(1).
+pub(super) fn baseline_shift(table: &Baselines, own: &Baselines) -> f32 {
+    match (table.get(own.dominant), own.get(own.dominant)) {
+        (Some(line), Some(run)) => line - run,
+        _ => table.alphabetic() - own.alphabetic(),
     }
 }
 
@@ -102,9 +148,13 @@ pub(super) struct Shaped {
     /// cluster has none here: its opportunity depends on what follows it
     /// on a line.
     pub opportunities: Vec<usize>,
-    /// The ascent, descent, and line gap of its face in pixels, which its
-    /// lines take the largest of; zeros without a face.
+    /// The ascent, descent, and line gap of its face in pixels, the ascent
+    /// and descent moved by its item's shift, which its lines take the
+    /// largest of; zeros without a face.
     pub metrics: [f32; 3],
+    /// Its item's shift: how far its glyphs' origin sits above its line's
+    /// baseline, in pixels.
+    pub shift: f32,
 }
 
 impl Shaped {
@@ -138,9 +188,14 @@ impl Shaped {
             pen += f64::from(glyph.x_advance as f32 * scale);
         }
         glyph_x.push(pen);
+        let shift = item.shift;
         let metrics = item.face.as_ref().map_or([0.0; 3], |face| {
             let m = face.metrics();
-            [m.ascender * scale, -m.descender * scale, m.line_gap * scale]
+            [
+                m.ascender * scale + shift,
+                -m.descender * scale - shift,
+                m.line_gap * scale,
+            ]
         });
         Shaped {
             item: index,
@@ -151,6 +206,7 @@ impl Shaped {
             glyph_x,
             opportunities,
             metrics,
+            shift,
         }
     }
 }
@@ -455,6 +511,7 @@ mod tests {
             presentation: Presentation::Text,
             span: 0,
             level,
+            shift: 0.0,
         };
         let paragraph = 0..text.len();
         for level in [0, 1] {
