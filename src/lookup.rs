@@ -128,11 +128,10 @@ pub struct Seed([u64; 2]);
 impl Seed {
     /// A seed from a new `RandomState`, whose keys the standard library
     /// draws from the system's random source once per thread and varies
-    /// per state. The second word, which multiplies, is odd, so that the
-    /// low half of a product keeps every bit of the other factor. O(1).
+    /// per state. O(1).
     pub fn new() -> Seed {
         let state = RandomState::new();
-        Seed([state.hash_one(0u64), state.hash_one(1u64) | 1])
+        Seed([state.hash_one(0u64), state.hash_one(1u64)])
     }
 
     /// The seed `words`, for tests: a second word equal to the `b` of a
@@ -546,7 +545,7 @@ mod tests {
         let mut random = values(6);
         let (mut structured, mut baseline, mut worst) = (0, 0, 0);
         for round in 0..256 {
-            let seed = Seed::fixed([words.next().unwrap(), words.next().unwrap() | 1]);
+            let seed = Seed::fixed([words.next().unwrap(), words.next().unwrap()]);
             for shift in [0, 16, 40, 48, 50] {
                 let mut table = Table::default();
                 let mut control = Table::default();
