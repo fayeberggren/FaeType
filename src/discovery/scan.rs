@@ -193,12 +193,12 @@ pub struct WalkStats {
     pub rejected: usize,
 }
 
-/// How close to the walk a modification time must be for the walk not to
-/// trust it: 2 s, FAT's timestamp granularity.
+/// How close to the walk a modification time must be, or how far after
+/// it, for the walk not to trust it: 2 s, FAT's timestamp granularity.
 pub(crate) const RACY: i64 = 2_000_000_000;
 
 /// The stored time of a directory or file modified within [`RACY`] of
-/// its walk.
+/// its walk, or after it.
 pub(crate) const UNVERIFIED: i64 = i64::MIN;
 
 /// `meta`'s modification time in nanoseconds since the Unix epoch,
