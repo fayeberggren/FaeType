@@ -644,30 +644,38 @@ fn sizes(word: u64, lanes: u64) -> [u32; 2] {
 /// at `y_start`, as [`read_flags`] sized them ([`deltas`]). Sums wrap as
 /// an `i32`. O(p) for p points.
 fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>) {
-    let (mut x, mut y, mut at, mut long) = (0i32, 0i32, [0, y_start], [0, 0]);
+    let (mut sums, mut at, mut long) = ([0i32; 2], [0, y_start], [0; 2]);
     let base = points.len();
     points.resize(base + flags.len(), [0.0, 0.0]);
     for (point, &flag) in points[base..].iter_mut().zip(flags) {
-        let [dx, dy] = deltas(streams, &mut at, flag, &mut long).unwrap_or([0, 0]);
-        (x, y) = (x.wrapping_add(dx), y.wrapping_add(dy));
-        *point = [x as f32, y as f32];
+        // A read past the streams, which their sizes rule out, leaves the
+        // sums as the deltas before it moved them.
+        let _ = deltas(streams, &mut at, flag, &mut long, &mut sums);
+        *point = sums.map(|sum| sum as f32);
     }
 }
 
-/// The x and y deltas of the point of `flag` from `bytes`, the x delta
-/// at `at[0]` and the y delta at `at[1]`, moving past them: each a byte
-/// signed by its same-or-positive bit when its short bit is set, else 0
-/// when that bit marks it the same, else a word, whose magnitude it adds
-/// to the axis's `long`; the four bits are matched at once. `None` for a
-/// read past the end of `bytes`, which [`read_flags`]'s sizes rule out
-/// for the streams they size. O(1).
+/// Moves `sums`, the x and y sums, by the deltas of the point of `flag`
+/// from `bytes`, the x delta at `at[0]` and the y delta at `at[1]`,
+/// moving past them: each, when its short bit is set, a byte added, or
+/// subtracted when its same-or-positive bit is clear; else none when that
+/// bit marks it the same; else a word added, whose magnitude it adds to
+/// the axis's `long`; the four bits are matched at once. `None`, the sums
+/// moved by the deltas read before, for a read past the end of `bytes`,
+/// which [`read_flags`]'s sizes rule out for the streams they size. O(1).
 #[inline(always)]
-fn deltas(bytes: &[u8], at: &mut [usize; 2], flag: u8, long: &mut [u64; 2]) -> Option<[i32; 2]> {
-    let ([x, y], [long_x, long_y]) = (at, long);
+fn deltas<S: Sum>(
+    bytes: &[u8],
+    at: &mut [usize; 2],
+    flag: u8,
+    long: &mut [u64; 2],
+    sums: &mut [S; 2],
+) -> Option<()> {
+    let ([x, y], [long_x, long_y], [sum_x, sum_y]) = (at, long, sums);
     let byte = |at: &mut usize| {
         let value = *bytes.get(*at)?;
         *at += 1;
-        Some(i32::from(value))
+        Some(value)
     };
     let word = |at: &mut usize, long: &mut u64| {
         let &[high, low] = bytes.get(*at..*at + 2)? else {
@@ -676,30 +684,99 @@ fn deltas(bytes: &[u8], at: &mut [usize; 2], flag: u8, long: &mut [u64; 2]) -> O
         *at += 2;
         let value = i16::from_be_bytes([high, low]);
         *long += u64::from(value.unsigned_abs());
-        Some(i32::from(value))
+        Some(value)
     };
     // Each arm's bits: x short 0x02 and same or positive 0x10, y short
     // 0x04 and same or positive 0x20.
-    Some(
-        match flag & (X_SHORT | Y_SHORT | X_SAME_OR_POSITIVE | Y_SAME_OR_POSITIVE) {
-            0x00 => [word(x, long_x)?, word(y, long_y)?],
-            0x02 => [-byte(x)?, word(y, long_y)?],
-            0x12 => [byte(x)?, word(y, long_y)?],
-            0x10 => [0, word(y, long_y)?],
-            0x04 => [word(x, long_x)?, -byte(y)?],
-            0x06 => [-byte(x)?, -byte(y)?],
-            0x16 => [byte(x)?, -byte(y)?],
-            0x14 => [0, -byte(y)?],
-            0x24 => [word(x, long_x)?, byte(y)?],
-            0x26 => [-byte(x)?, byte(y)?],
-            0x36 => [byte(x)?, byte(y)?],
-            0x34 => [0, byte(y)?],
-            0x20 => [word(x, long_x)?, 0],
-            0x22 => [-byte(x)?, 0],
-            0x32 => [byte(x)?, 0],
-            _ => [0, 0],
-        },
-    )
+    match flag & (X_SHORT | Y_SHORT | X_SAME_OR_POSITIVE | Y_SAME_OR_POSITIVE) {
+        0x00 => {
+            sum_x.add_word(word(x, long_x)?);
+            sum_y.add_word(word(y, long_y)?);
+        }
+        0x02 => {
+            sum_x.sub_byte(byte(x)?);
+            sum_y.add_word(word(y, long_y)?);
+        }
+        0x12 => {
+            sum_x.add_byte(byte(x)?);
+            sum_y.add_word(word(y, long_y)?);
+        }
+        0x10 => sum_y.add_word(word(y, long_y)?),
+        0x04 => {
+            sum_x.add_word(word(x, long_x)?);
+            sum_y.sub_byte(byte(y)?);
+        }
+        0x06 => {
+            sum_x.sub_byte(byte(x)?);
+            sum_y.sub_byte(byte(y)?);
+        }
+        0x16 => {
+            sum_x.add_byte(byte(x)?);
+            sum_y.sub_byte(byte(y)?);
+        }
+        0x14 => sum_y.sub_byte(byte(y)?),
+        0x24 => {
+            sum_x.add_word(word(x, long_x)?);
+            sum_y.add_byte(byte(y)?);
+        }
+        0x26 => {
+            sum_x.sub_byte(byte(x)?);
+            sum_y.add_byte(byte(y)?);
+        }
+        0x36 => {
+            sum_x.add_byte(byte(x)?);
+            sum_y.add_byte(byte(y)?);
+        }
+        0x34 => sum_y.add_byte(byte(y)?),
+        0x20 => sum_x.add_word(word(x, long_x)?),
+        0x22 => sum_x.sub_byte(byte(x)?),
+        0x32 => sum_x.add_byte(byte(x)?),
+        _ => {}
+    }
+    Some(())
+}
+
+/// A coordinate sum that [`deltas`] moves: an `i32`, which wraps, or an
+/// `f32`, which is the `i32` sum exactly while every sum before it lies
+/// within ±2²⁰, since a delta then takes it no further than ±2²⁴.
+trait Sum: Copy {
+    fn add_byte(&mut self, delta: u8);
+    fn sub_byte(&mut self, delta: u8);
+    fn add_word(&mut self, delta: i16);
+}
+
+impl Sum for i32 {
+    #[inline(always)]
+    fn add_byte(&mut self, delta: u8) {
+        *self = self.wrapping_add(i32::from(delta));
+    }
+
+    #[inline(always)]
+    fn sub_byte(&mut self, delta: u8) {
+        *self = self.wrapping_sub(i32::from(delta));
+    }
+
+    #[inline(always)]
+    fn add_word(&mut self, delta: i16) {
+        *self = self.wrapping_add(i32::from(delta));
+    }
+}
+
+impl Sum for f32 {
+    #[inline(always)]
+    fn add_byte(&mut self, delta: u8) {
+        *self += f32::from(delta);
+    }
+
+    #[inline(always)]
+    fn sub_byte(&mut self, delta: u8) {
+        *self -= f32::from(delta);
+    }
+
+    #[inline(always)]
+    fn add_word(&mut self, delta: i16) {
+        *self += f32::from(delta);
+    }
 }
 
 /// Draws the contours of `points`, each with its flag, ending at `ends`,
@@ -799,10 +876,12 @@ fn draw(
 /// magnitudes summed; `None`, having drawn what came before, for a read
 /// past the streams' end, which their sizes rule out. Under `KEPT` each
 /// point is its sums, the x sum starting at `shift`, which the mapping
-/// keeps when they lie within its limit, as the caller checks; otherwise
-/// its sums with x moved by `shift`, then mapped. A
-/// contour that starts off its curve is decoded into `buffer` first.
-/// O(p) for p points.
+/// keeps when they lie within its limit, as the caller checks: summed as
+/// `f32`s, which are the `i32` sums ([`Sum`]) up to the first point past
+/// the pen's limit, at most 16 × 65.535 font units, below 2²⁰, and that
+/// point is drawn, for the caller to find. Otherwise each point is its
+/// `i32` sums with x moved by `shift`, then mapped. A contour that starts
+/// off its curve is decoded into `buffer` first. O(p) for p points.
 fn draw_streams<const KEPT: bool>(
     (streams, x_size): (&[u8], usize),
     shift: i32,
@@ -813,18 +892,18 @@ fn draw_streams<const KEPT: bool>(
     out: &mut std::slice::IterMut<Command>,
 ) -> Option<[u64; 2]> {
     let (mut at, mut long) = ([0, x_size], [0, 0]);
-    let mut sum = [if KEPT { shift } else { 0 }, 0i32];
+    let (mut sums, mut kept) = ([0i32; 2], [shift as f32, 0.0]);
     // The point of `flag`, the next one; a macro, so that its sums and
     // stream positions stay the loop's own variables, which a closure
     // capturing them leaves in memory.
     macro_rules! point {
         ($flag:expr) => {{
-            let [dx, dy] = deltas(streams, &mut at, $flag, &mut long)?;
-            sum = [sum[0].wrapping_add(dx), sum[1].wrapping_add(dy)];
             if KEPT {
-                sum.map(|value| value as f32)
+                deltas(streams, &mut at, $flag, &mut long, &mut kept)?;
+                kept
             } else {
-                [sum[0] as f32 + shift as f32, sum[1] as f32]
+                deltas(streams, &mut at, $flag, &mut long, &mut sums)?;
+                [sums[0] as f32 + shift as f32, sums[1] as f32]
             }
         }};
     }
@@ -1801,6 +1880,42 @@ pub mod tests {
         let mut expected = vec![Command::Move(point(&points[0]))];
         expected.extend(points[1..].iter().map(|p| Command::Line(point(p))));
         expected.extend([Command::Line(point(&points[0])), Command::Close]);
+        assert_eq!(commands, expected);
+    }
+
+    #[test]
+    fn draws_points_back_within_the_limit_exactly_after_sums_past_2_to_the_24() {
+        // 520 x deltas of 32.767 take the sums to 17.038.840, past 2²⁴,
+        // where an `f32` sum rounds; 520 of −32.767 bring them back to 0,
+        // and two more to 1 and 3, within the limit of 16.000.
+        const RISE: usize = 520;
+        let deltas: Vec<i16> = std::iter::once(0)
+            .chain(std::iter::repeat_n(i16::MAX, RISE))
+            .chain(std::iter::repeat_n(-i16::MAX, RISE))
+            .chain([1, 2])
+            .collect();
+        let mut glyph = Bytes::default();
+        glyph.i16(1).i16(0).i16(0).i16(16000).i16(0);
+        glyph.u16(deltas.len() as u16 - 1).u16(0);
+        // On-curve points whose y repeats and whose x is a word, in runs
+        // of at most 256.
+        let flag = ON_CURVE | Y_SAME_OR_POSITIVE | REPEAT;
+        for run in deltas.chunks(256) {
+            glyph.u8(flag).u8(run.len() as u8 - 1);
+        }
+        for &delta in &deltas {
+            glyph.i16(delta);
+        }
+        let (commands, _) = decode(&[glyph.0], 0).unwrap();
+        let mut sum = 0i32;
+        let mut points = deltas.iter().map(|&delta| {
+            sum += i32::from(delta);
+            Command::Line([sum.clamp(-16000, 16000) as f32, 0.0])
+        });
+        let mut expected = vec![Command::Move([0.0, 0.0])];
+        points.next();
+        expected.extend(points);
+        expected.extend([Command::Line([0.0, 0.0]), Command::Close]);
         assert_eq!(commands, expected);
     }
 
