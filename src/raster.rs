@@ -553,10 +553,11 @@ fn split_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
 }
 
 /// A line as accumulation walks it within its job's rows: from its top
-/// (`xa`, `ya`) toward its bottom (`xb`, `yb`), `ya` < `yb`, adding `dir`
-/// times its area, from `start_y`, where its x is `start_x` + `start_r` /
-/// (`yb` − `ya`), to `end_y`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// (`xa`, `ya`) toward its bottom (`xb`, `yb`), `ya` < `yb`, adding its
+/// area, or subtracting it for a line that runs up, from `start_y`, where
+/// its x is `start_x` + `start_r` / (`yb` − `ya`), to `end_y`. Its fields
+/// in order are the words the kernels read for it ([`Walk::words`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Walk {
     pub xa: i32,
     pub ya: i32,
@@ -566,14 +567,18 @@ pub struct Walk {
     pub start_x: i32,
     pub start_r: i32,
     pub end_y: i32,
-    /// 1 for a line that runs down, −1 for one that runs up.
-    pub dir: i32,
+    /// [`Walk::UP`] for a line that runs up; in a batch, with its job in
+    /// the bits below.
+    pub tag: u32,
 }
 
 /// The words of a walk the kernels read.
 pub const WALK_WORDS: usize = 9;
 
 impl Walk {
+    /// The bit of [`Walk::tag`] set for a line that runs up.
+    pub const UP: u32 = 1 << 31;
+
     /// `line`, moved by −`origin` units, as it is walked within `rows`
     /// raster rows of its job; `None` for a horizontal line or one outside
     /// the rows. O(1).
@@ -602,7 +607,7 @@ impl Walk {
                 start_x: xa,
                 start_r: 0,
                 end_y: yb,
-                dir: if up { -1 } else { 1 },
+                tag: if up { Walk::UP } else { 0 },
             });
         }
         let start_y = ya.max(0);
@@ -628,15 +633,12 @@ impl Walk {
             start_x,
             start_r,
             end_y,
-            dir: if up { -1 } else { 1 },
+            tag: if up { Walk::UP } else { 0 },
         })
     }
 
-    /// The words the kernels read for it as a walk of job `job`: the
-    /// coordinates, then the job, with bit 31 set for a line that runs up.
-    /// O(1).
-    pub fn words(&self, job: u32) -> [u32; WALK_WORDS] {
-        let up = if self.dir < 0 { 1 << 31 } else { 0 };
+    /// The words the kernels read for it: its fields in order. O(1).
+    pub fn words(&self) -> [u32; WALK_WORDS] {
         [
             self.xa as u32,
             self.ya as u32,
@@ -646,9 +648,25 @@ impl Walk {
             self.start_x as u32,
             self.start_r as u32,
             self.end_y as u32,
-            job | up,
+            self.tag,
         ]
     }
+}
+
+/// Writes `line`, moved by −`origin` units, as a walk of job `job` within
+/// `rows` raster rows ([`Walk::new`]) to `out`, for a line that reaches
+/// past them; whether it has any of their rows. O(1).
+#[cold]
+#[inline(never)]
+fn clipped(line: &Line, origin: [i32; 2], rows: u32, job: u32, out: &mut Walk) -> bool {
+    Walk::new(line, origin, rows)
+        .map(|walk| {
+            *out = Walk {
+                tag: walk.tag | job,
+                ..walk
+            }
+        })
+        .is_some()
 }
 
 /// The x where the line from (`xa`, `ya`) to (`xb`, `yb`), `ya` < `yb`,
@@ -701,7 +719,7 @@ pub fn accumulate(walk: &Walk, stride: i32, cells: &mut [i32]) {
         columns: stride.max(0),
         inner: (stride.max(1) - 1) as u32,
     };
-    match (dx, walk.dir > 0) {
+    match (dx, walk.tag & Walk::UP == 0) {
         (0, down) if walk.start_r == 0 => match down {
             true => vertical::<true>(walk, row, cells),
             false => vertical::<false>(walk, row, cells),
@@ -1408,6 +1426,7 @@ pub struct Sequence {
 #[derive(Debug, Default)]
 pub struct RasterBatch {
     pub jobs: Vec<Job>,
+    /// Each job's walks in turn, each tagged with its job.
     pub walks: Vec<Walk>,
     pub sequences: Vec<Sequence>,
     /// The coverage rows of its jobs.
@@ -1446,13 +1465,52 @@ impl RasterBatch {
         lines: &[Line],
         origin: [i32; 2],
     ) -> usize {
-        self.push_with(width, height, rule, supersample, winding, |rows, walks| {
-            walks.extend(
-                lines
-                    .iter()
-                    .filter_map(|line| Walk::new(line, origin, rows)),
-            );
-        })
+        self.push_with(
+            width,
+            height,
+            rule,
+            supersample,
+            winding,
+            |rows, job, walks| {
+                // A line within the rows is walked whole, as `Walk::new` makes
+                // it, unless horizontal; each is written, and kept unless it is.
+                let bottom = rows as i32 * UNIT;
+                let mut kept = walks.len();
+                walks.resize(kept + lines.len(), Walk::default());
+                for line in lines {
+                    let [x0, y0, x1, y1] = [
+                        line.x0 - origin[0],
+                        line.y0 - origin[1],
+                        line.x1 - origin[0],
+                        line.y1 - origin[1],
+                    ];
+                    let up = y1 < y0;
+                    let [xa, ya, xb, yb] = if up {
+                        [x1, y1, x0, y0]
+                    } else {
+                        [x0, y0, x1, y1]
+                    };
+                    let walk = &mut walks[kept];
+                    if ya >= 0 && yb <= bottom {
+                        *walk = Walk {
+                            xa,
+                            ya,
+                            xb,
+                            yb,
+                            start_y: ya,
+                            start_x: xa,
+                            start_r: 0,
+                            end_y: yb,
+                            tag: job | u32::from(up) << 31,
+                        };
+                        kept += usize::from(ya < yb);
+                    } else {
+                        kept += usize::from(clipped(line, origin, rows, job, walk));
+                    }
+                }
+                walks.truncate(kept);
+            },
+        )
     }
 
     /// [`RasterBatch::push`] of a job whose lines are given as `walks`,
@@ -1474,19 +1532,30 @@ impl RasterBatch {
         winding: i32,
         walks: &[Walk],
     ) -> usize {
-        self.push_with(width, height, rule, supersample, winding, |rows, out| {
-            debug_assert!(
-                walks.iter().all(|walk| {
-                    walk.start_y >= 0 && i64::from(walk.end_y) <= i64::from(rows) * i64::from(UNIT)
-                }),
-                "a walk reaches past its job's {rows} rows"
-            );
-            out.extend_from_slice(walks)
-        })
+        self.push_with(
+            width,
+            height,
+            rule,
+            supersample,
+            winding,
+            |rows, job, out| {
+                debug_assert!(
+                    walks.iter().all(|walk| {
+                        walk.start_y >= 0
+                            && i64::from(walk.end_y) <= i64::from(rows) * i64::from(UNIT)
+                    }),
+                    "a walk reaches past its job's {rows} rows"
+                );
+                out.extend(walks.iter().map(|walk| Walk {
+                    tag: walk.tag | job,
+                    ..*walk
+                }))
+            },
+        )
     }
 
-    /// Adds a job, its walks appended by `walks` given its raster rows.
-    /// O(1) besides `walks`.
+    /// Adds a job, its walks appended by `walks` given its raster rows and
+    /// its index. O(1) besides `walks`.
     fn push_with(
         &mut self,
         width: u32,
@@ -1494,7 +1563,7 @@ impl RasterBatch {
         rule: FillRule,
         supersample: bool,
         winding: i32,
-        walks: impl FnOnce(u32, &mut Vec<Walk>),
+        walks: impl FnOnce(u32, u32, &mut Vec<Walk>),
     ) -> usize {
         let index = self.jobs.len() as u32;
         let mut job = Job {
@@ -1533,7 +1602,7 @@ impl RasterBatch {
         sequence.cells += job.stride() * job.rows();
         sequence.words += job.out_stride() * height;
         let first = self.walks.len() as u32;
-        walks(job.rows(), &mut self.walks);
+        walks(job.rows(), index, &mut self.walks);
         job.walks = first..self.walks.len() as u32;
         self.rows += height;
         sequence.jobs.end = index + 1;
@@ -1558,20 +1627,17 @@ impl RasterBatch {
     /// each table starts in `out`. O(j + r + w) for its jobs, coverage
     /// rows, and walks.
     pub fn words(&self, out: &mut Vec<u32>) -> Tables {
-        let walks_of = |job: &Job| &self.walks[job.walks.start as usize..job.walks.end as usize];
         let rows: usize = self.jobs.iter().map(|job| job.height as usize).sum();
-        let walks: usize = self.jobs.iter().map(|job| walks_of(job).len()).sum();
         let jobs = out.len();
         let (rows_at, walks_at) = (
             jobs + self.jobs.len() * JOB_WORDS,
             jobs + self.jobs.len() * JOB_WORDS + rows * ROW_WORDS,
         );
         // The tables in place, each word written over a zero.
-        out.resize(walks_at + walks * WALK_WORDS, 0);
+        out.resize(walks_at + self.walks.len() * WALK_WORDS, 0);
         let (job_words, rest) = out[jobs..].split_at_mut(rows_at - jobs);
         let (row_words, walk_words) = rest.split_at_mut(walks_at - rows_at);
         let mut row_slots = row_words.chunks_exact_mut(ROW_WORDS);
-        let mut walk_slots = walk_words.chunks_exact_mut(WALK_WORDS);
         let job_slots = job_words.chunks_exact_mut(JOB_WORDS);
         for ((index, job), slot) in self.jobs.iter().enumerate().zip(job_slots) {
             slot.copy_from_slice(&job.words());
@@ -1579,9 +1645,13 @@ impl RasterBatch {
             for (row, slot) in (0..job.height).zip(&mut row_slots) {
                 slot.copy_from_slice(&[index as u32, row]);
             }
-            for (walk, slot) in walks_of(job).iter().zip(&mut walk_slots) {
-                slot.copy_from_slice(&walk.words(index as u32));
-            }
+        }
+        for (walk, slot) in self
+            .walks
+            .iter()
+            .zip(walk_words.chunks_exact_mut(WALK_WORDS))
+        {
+            slot.copy_from_slice(&walk.words());
         }
         Tables {
             jobs: jobs as u32,
@@ -2211,8 +2281,8 @@ pub mod tests {
             y1: -512 + 100,
         };
         let walk = Walk::new(&up, [0, 100], 2).unwrap();
-        assert_eq!((walk.dir, walk.start_x), (-1, 256));
-        assert_eq!(walk.words(7)[8], 7 | 1 << 31);
+        assert_eq!((walk.tag, walk.start_x), (Walk::UP, 256));
+        assert_eq!(walk.words()[8], 1 << 31);
         assert!(
             Walk::new(
                 &Line {

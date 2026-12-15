@@ -164,7 +164,7 @@ fn bin(lines: &[Line], grid: Grid, hits: &mut Vec<Hit>, clips: &mut Vec<Walk>) {
                 start_x: xa,
                 start_r: 0,
                 end_y: yb - oy,
-                dir,
+                tag: tag(dir),
             });
             continue;
         }
@@ -230,10 +230,16 @@ fn span(
             start_x: x,
             start_r: r,
             end_y: bottom - oy,
-            dir,
+            tag: tag(dir),
         });
         (top, x, r) = (bottom, next, next_r);
     }
+}
+
+/// The [`Walk::tag`] of a line of direction `dir`, −1 for one that runs
+/// up. O(1).
+fn tag(dir: i32) -> u32 {
+    if dir < 0 { Walk::UP } else { 0 }
 }
 
 /// The bits a value up to `max` takes. O(1).
