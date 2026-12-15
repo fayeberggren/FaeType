@@ -282,11 +282,12 @@ pub fn face(data: &Path, path: &str) -> Result<Arc<Face>, String> {
         .map_err(|error| format!("target/data/{path}: {error}"))
 }
 
-/// A new directory under the temporary directory, readable by this user
-/// alone and removed with what it holds when dropped: named `prefix` and
-/// 16 hexadecimal digits of a hash of the process, the time, and a count,
-/// so its path has the same length in every run, and created new, never
-/// an entry another process placed first.
+/// A new directory in `/tmp`, whatever `$TMPDIR` names, readable by this
+/// user alone and removed with what it holds when dropped: named `prefix`
+/// and 16 hexadecimal digits of a hash of the process, the time, and a
+/// count, so its path has the same length in every run on every system,
+/// as discovery spends instructions per byte of its paths, and created
+/// new, never an entry another process placed first.
 #[cfg(target_os = "linux")]
 pub struct TempDir(pub std::path::PathBuf);
 
@@ -307,7 +308,7 @@ impl TempDir {
             .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
                 (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
             });
-        let path = std::env::temp_dir().join(format!("{prefix}{unique:016x}"));
+        let path = Path::new("/tmp").join(format!("{prefix}{unique:016x}"));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)

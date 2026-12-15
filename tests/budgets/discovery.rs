@@ -7,10 +7,9 @@
 //! test data's font directories is not scanned. The scan sees only the set
 //! through a tree of links to its files, laid out as under `target/data`,
 //! and keeps its index cache, in new directories each row makes under
-//! names of fixed length in the temporary directory, so that with one
-//! temporary directory their paths have the same length in every checkout,
-//! run, and CPU level, as discovery spends instructions per byte of its
-//! paths.
+//! names of fixed length in `/tmp` ([`TempDir`]), so that their paths have
+//! the same length in every checkout, run, CPU level, and environment, as
+//! discovery spends instructions per byte of its paths.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,8 +44,8 @@ const WARM_STARTS: usize = 10;
 /// walk trusts it, and the same in every run.
 const TREE_TIME: Duration = Duration::from_secs(1_700_000_000);
 
-/// A tree of links to the set's files in `data` in a new temporary
-/// directory, laid out as under `target/data`, its directories with
+/// A tree of links to the set's files in `data` in a new directory in
+/// `/tmp`, laid out as under `target/data`, its directories with
 /// [`TREE_TIME`]. O(f) for the set's f files.
 fn tree(data: &Path) -> Result<TempDir, String> {
     let files: Vec<&str> = FONTS.lines().filter(|line| !line.is_empty()).collect();
@@ -83,9 +82,9 @@ fn tree(data: &Path) -> Result<TempDir, String> {
 }
 
 /// Options that scan the set through a new tree, without a configuration,
-/// keeping the index cache in the `index` directory of a new temporary
-/// directory, with the tree and that directory, which they need while
-/// they are used. O(f) for the set's f files.
+/// keeping the index cache in the `index` directory of another new
+/// directory in `/tmp`, with the tree and that directory, which they need
+/// while they are used. O(f) for the set's f files.
 fn options(data: &Path) -> Result<(Options, [TempDir; 2]), String> {
     let tree = tree(data)?;
     let cache = TempDir::new("faetype-budgets-cache-")?;
