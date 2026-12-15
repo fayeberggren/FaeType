@@ -701,7 +701,10 @@ fn entry(xa: i32, ya: i32, xb: i32, yb: i32, y: i32) -> (i32, i32) {
 /// the walk, and a vertical line none. A cell left of the row's first
 /// column adds to that column, so a line left of the raster carries its
 /// whole cover into it, as on a raster that went on to the left, and a
-/// cell right of its last column adds nothing. O(c) for c cells crossed.
+/// cell right of its last column adds nothing. A walk whose line passes
+/// [`MAX_EXTENT`] along either axis, which no line split by [`push_line`]
+/// makes, takes products past 32 bits: what it adds is unspecified, but
+/// it ends. O(c) for c cells crossed.
 #[inline(always)]
 pub fn accumulate(walk: &Walk, stride: i32, cells: &mut [i32]) {
     let dy = walk.yb - walk.ya;
@@ -1239,6 +1242,11 @@ fn shallow<const RIGHT: bool, const DOWN: bool>(
     if one_cell::<DOWN>(walk, cursor, (first, whole, last), slope, rows, cells) {
         return;
     }
+    if slope.dy.get() > MAX_EXTENT {
+        // Past the extent, its rows' 256 dy would pass 32 bits and their
+        // crossings never end.
+        return;
+    }
     let between = Between::new(slope.dy.get(), slope.dx);
     shallow_row::<RIGHT, DOWN>(&mut cursor, first, between, slope, rows, cells);
     for _ in 0..whole {
@@ -1469,8 +1477,10 @@ impl RasterBatch {
     /// Adds the job of filling `lines`, moved by −`origin` raster units,
     /// into a `width` × `height` image under `rule`, supersampled when
     /// `supersample`, from `winding`, in the last sequence or, when that
-    /// would pass the scratch, a new one; returns its index. O(l) for l
-    /// lines.
+    /// would pass the scratch, a new one; returns its index. Each line lies
+    /// within [`MAX_EXTENT`] along both axes, as [`push_line`] splits them:
+    /// the executors' arithmetic holds only there ([`accumulate`]). O(l)
+    /// for l lines.
     ///
     /// # Panics
     ///
@@ -2096,6 +2106,23 @@ pub mod tests {
                 255.0 * area
             );
         }
+    }
+
+    #[test]
+    fn ends_a_shallow_walk_past_its_extent() {
+        // A line of 2²⁴ units, which `push_line` would split, wider than
+        // high, through 4 rows: its rows' 256 dy wraps 32 bits, and it ends
+        // at once, adding nothing.
+        let line = Line {
+            x0: 0,
+            y0: -(1 << 23),
+            x1: (1 << 24) + 4096,
+            y1: 1 << 23,
+        };
+        let walk = Walk::new(&line, [0, 0], 4).expect("the line crosses the rows");
+        let mut cells = vec![0; 64 * 4];
+        accumulate(&walk, 64, &mut cells);
+        assert!(cells.iter().all(|&cell| cell == 0));
     }
 
     #[test]
