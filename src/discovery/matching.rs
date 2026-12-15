@@ -426,16 +426,15 @@ impl Families {
         let mut owners: Vec<(u32, u32)> = Vec::with_capacity(count);
         let mut filed: Vec<u128> = Vec::with_capacity(count);
         let mut counts = vec![0u32; (1 << BUCKET_BITS) + 1];
-        let mut last = ("", 0);
+        let mut last: Option<(&str, u64)> = None;
         for (id, face) in records.iter().enumerate() {
             for (number, name) in face.family_names().enumerate() {
                 // Faces of one family follow one another with its names.
-                let hash = if name == last.0 {
-                    last.1
-                } else {
-                    key_hash(key_bytes(&key_source(name)))
+                let hash = match last {
+                    Some((previous, hash)) if previous == name => hash,
+                    _ => key_hash(key_bytes(&key_source(name))),
                 };
-                last = (name, hash);
+                last = Some((name, hash));
                 counts[(hash >> (64 - BUCKET_BITS)) as usize + 1] += 1;
                 filed.push(u128::from(hash) << 64 | names.len() as u128);
                 names.push(name);

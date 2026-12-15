@@ -2401,6 +2401,16 @@ fn bounds_names_and_rejects_short_loca() {
     assert!(long.family_names().eq(["Long"]));
     let many = faces.iter().find(|f| f.family_names().len() > 1).unwrap();
     assert_eq!(many.family_names().len(), record::MAX_NAMES);
+    // An empty family name, the first the index files, is found as any.
+    let empty = Spec {
+        names: vec![(16, String::new())],
+        ..spec("Named", "a")
+    };
+    let root = TempDir::new("empty-name");
+    let collection = collection_of(&root, "", &[("empty.ttf", font(&empty))]);
+    assert!(collection.faces()[0].family_names().eq(["", "Named"]));
+    assert_eq!(collection.family(""), [FaceId(0)]);
+    assert_eq!(collection.family("named"), [FaceId(0)]);
     // A `glyf` face whose `loca` is shorter than its glyphs is not
     // recorded.
     let base = font(&spec("Loca", "ab"));

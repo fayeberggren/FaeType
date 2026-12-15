@@ -38,8 +38,8 @@ gpu-cpu-side x86-64-v3 11187 over
 paint-emoji x86-64-v3 9310393
 math-lookup x86-64-v3 185
 math-stretch x86-64-v3 1253
-discovery-cold x86-64-v3 194811 over
-discovery-warm x86-64-v3 2164672 over
+discovery-cold x86-64-v3 194823 over
+discovery-warm x86-64-v3 2165691 over
 
 shape-latin x86-64-v2 1215
 shape-devanagari x86-64-v2 5237
@@ -60,5 +60,5 @@ gpu-cpu-side x86-64-v2 11936 over
 paint-emoji x86-64-v2 9780358
 math-lookup x86-64-v2 194
 math-stretch x86-64-v2 1390
-discovery-cold x86-64-v2 200142 over
-discovery-warm x86-64-v2 2307500 over
+discovery-cold x86-64-v2 200152 over
+discovery-warm x86-64-v2 2310595 over
