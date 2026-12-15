@@ -14,6 +14,7 @@ pub mod fit;
 pub mod flatten;
 pub mod image;
 pub mod layout;
+mod lookup;
 pub mod outline;
 pub mod overlap;
 pub mod paint;

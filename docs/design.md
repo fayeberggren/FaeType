@@ -924,8 +924,8 @@ Budgets are P99 retired instructions. The Ceiling column binds `x86-64-v3`
 and `armv8.2-a` CPUs, and the next column `x86-64-v2` and `armv8-a` CPUs; a
 row without a value there has its Ceiling at every level. The budgets are
 not met. Every row is measured, shaping Devanagari and Arabic apart, 21
-measurements per x86-64 level: 14 are over their
-ceilings at `x86-64-v3` and 14 at `x86-64-v2`. The Measured columns give each one's
+measurements per x86-64 level: 13 are over their
+ceilings at `x86-64-v3` and 13 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
 
@@ -983,7 +983,7 @@ lowered. What the rows count beyond their names:
 | Outline load, CFF2 with variations | 8,000 | — | 5.8 × over | 5.9 × over |
 | Light grid fitting, 16 ppem | 20,000 per glyph | — | 1.2 × over | 1.3 × over |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0.7 ×) | within (0.7 ×) |
-| Atlas hit (`GlyphCache::find`) | 120 per glyph | — | 4.5 × over | 4.6 × over |
+| Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0.8 ×) | within (0.8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0.6 ×) | within (0.6 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 2.9 × over | 2.3 × over |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | within (0.7 ×) | within (0.5 ×) |

@@ -4,7 +4,10 @@
 //!
 //! An entry is found by its key, which holds what drew it, so a hash
 //! collision is a miss: a path's points, a glyph's face instance, glyph,
-//! size, and subpixel phase, or a picture's image. Each page packs entries in shelves per height
+//! size, and subpixel phase, or a picture's image. A key is hashed with the
+//! cache's random seed and found in a table that compares a bounded number
+//! of keys per lookup (`crate::lookup`), so keys that collide cost misses,
+//! never longer lookups. Each page packs entries in shelves per height
 //! class, multiples of 4 px, left to right, with an empty pixel around
 //! each, so bilinear sampling under a rotation never reads a neighbor.
 //! A page of a kind is added only when no page of that kind has room, up
@@ -14,10 +17,9 @@
 //! next drawn, never drawn stale. On Linux, a glyph's entry can be filled
 //! from the shared cache (`crate::shared`), which takes the same key.
 
-use std::collections::HashMap;
-
 use super::face::FaceInstance;
 use super::fit::Mode;
+use super::lookup::{Seed, Table};
 use super::raster::{FillRule, Path};
 
 /// A page's side in pixels.
@@ -83,6 +85,44 @@ pub enum Key {
     Picture(u64),
 }
 
+impl Key {
+    /// The key's hash under `seed`, and its identity: its fields and
+    /// variant packed in a word, and its path's or face instance's
+    /// address, or its picture's ID. Keys of one identity are equal while
+    /// both live; equal keys that do not share their path or instance
+    /// differ in it. The hash folds the fields' word with the path's or
+    /// instance's own hash or the picture's ID, so keys of two variants may
+    /// share it, which costs a comparison. O(1).
+    fn lookup(&self, seed: &Seed) -> (u64, [u64; 2]) {
+        let (own, fields, shared) = match self {
+            Key::Path { path, rule, scale } => (
+                path.hash(),
+                u64::from(*scale) | (*rule as u64) << 32,
+                path.address() as u64,
+            ),
+            Key::Glyph {
+                instance,
+                glyph,
+                size,
+                phase,
+                fit,
+            } => (
+                instance.hash(),
+                1 << 62
+                    | (*fit as u64) << 56
+                    | u64::from(*phase) << 48
+                    | u64::from(*size) << 16
+                    | u64::from(*glyph),
+                instance.address() as u64,
+            ),
+            Key::Picture(id) => (*id, 2 << 62, *id),
+        };
+        let mut mix = seed.mix();
+        mix.pair(own, fields);
+        (mix.finish(), [fields, shared])
+    }
+}
+
 /// Where an entry lies: its page, its pixels there without the gutter,
 /// and where those pixels start from the point the entry is drawn at, for
 /// a glyph its pen's whole pixel.
@@ -94,6 +134,15 @@ pub struct Slot {
     pub width: u32,
     pub height: u32,
     pub origin: [i32; 2],
+}
+
+/// An entry of the lookup table: its key's identity ([`Key::lookup`]),
+/// the key, and its slot.
+#[derive(Debug)]
+struct Entry {
+    identity: [u64; 2],
+    key: Key,
+    slot: Slot,
 }
 
 /// A row of a page for entries of one height class, filled left to right.
@@ -155,7 +204,9 @@ impl Page {
 #[derive(Debug, Default)]
 pub struct GlyphCache {
     pages: Vec<Page>,
-    entries: HashMap<Key, Slot>,
+    /// The entries, by their keys' hashes under `seed`.
+    entries: Table<Entry>,
+    seed: Seed,
     frame: u64,
     cleared: Vec<usize>,
 }
@@ -186,10 +237,29 @@ impl GlyphCache {
     }
 
     /// The slot of `key`'s entry, its page marked used by this frame. O(k)
-    /// for comparing the key, which for a path compares its points unless
-    /// both share them.
+    /// for comparing the key with each of the boundedly many entries of its
+    /// hash, which for a path compares its points unless both share them.
     pub fn find(&mut self, key: &Key) -> Option<Slot> {
-        let slot = *self.entries.get(key)?;
+        let (hash, identity) = key.lookup(&self.seed);
+        match self.entries.find(hash, |entry| entry.identity == identity) {
+            Some(entry) => {
+                let slot = entry.slot;
+                self.pages[slot.page].used = self.frame;
+                Some(slot)
+            }
+            None => self.find_equal(hash, key),
+        }
+    }
+
+    /// [`GlyphCache::find`] of a key of `hash` that no entry holds with its
+    /// path or face instance shared: an equal one, or a miss. Out of line,
+    /// so that finding a key an entry shares, as a clone of the inserted
+    /// key does, compares words and makes no call. O(k) for comparing the
+    /// key with each of the boundedly many entries of its hash.
+    #[cold]
+    #[inline(never)]
+    fn find_equal(&mut self, hash: u64, key: &Key) -> Option<Slot> {
+        let slot = self.entries.find(hash, |entry| entry.key == *key)?.slot;
         self.pages[slot.page].used = self.frame;
         Some(slot)
     }
@@ -201,8 +271,11 @@ impl GlyphCache {
     /// and says whether it could, while the kind is within its budget, else
     /// in the least recently used page of the kind the frame has not used,
     /// cleared; `None` when every page of the kind is full and used by this
-    /// frame. O(p × s + e) for p pages of s shelves each, and e entries of
-    /// an evicted page.
+    /// frame. An entry of `key` already held is replaced. An entry that
+    /// the lookup table drops for another of its home (`crate::lookup`) is
+    /// a miss from then on, its pixels unused until its page is cleared.
+    /// O(p × s + (1 + e) × k) amortised for p pages of s shelves each, keys
+    /// compared in O(k), and e entries of an evicted page.
     pub fn insert(
         &mut self,
         key: Key,
@@ -242,13 +315,24 @@ impl GlyphCache {
         };
         self.pages[page].used = frame;
         self.pages[page].keys.push(key.clone());
-        self.entries.insert(key, slot);
+        let (hash, identity) = key.lookup(&self.seed);
+        let entry = Entry {
+            identity,
+            key,
+            slot,
+        };
+        match self.entries.find_mut(hash, |held| held.key == entry.key) {
+            Some(held) => *held = entry,
+            None => {
+                self.entries.insert(hash, entry);
+            }
+        }
         Some(slot)
     }
 
     /// Clears the least recently used page of `kind` the frame has not
-    /// used, dropping its entries, and returns it. O(p + e) for p pages and
-    /// e entries of the page.
+    /// used, dropping the entries that lie in it, and returns it. O(p + e ×
+    /// k) for p pages and e entries of the page with keys compared in O(k).
     fn evict(&mut self, kind: Kind) -> Option<usize> {
         let frame = self.frame;
         let index = self
@@ -260,7 +344,11 @@ impl GlyphCache {
             .map(|(index, _)| index)?;
         let page = std::mem::replace(&mut self.pages[index], Page::new(kind, frame));
         for key in &page.keys {
-            self.entries.remove(key);
+            // A key replaced, or dropped and inserted again, may lie in
+            // another page now.
+            let (hash, _) = key.lookup(&self.seed);
+            self.entries
+                .remove(hash, |entry| entry.slot.page == index && entry.key == *key);
         }
         self.cleared.push(index);
         Some(index)
@@ -403,6 +491,77 @@ mod tests {
             .unwrap();
         assert_eq!(slot.page, 0);
         assert!(cache.find(&picture(0)).is_none());
+    }
+
+    /// Keys that all share one hash, as an adversary's would: each find
+    /// returns the key's own slot or a miss, the table holds a bounded
+    /// number of them, and eviction clears only the entries in its page.
+    #[test]
+    fn colliding_keys_find_their_own_slots_or_miss() {
+        use crate::lookup::PROBES;
+        let mut cache = GlyphCache::new();
+        // A picture key's hash multiplies by the seed's second word xored
+        // with the picture variant's tag; with that word the tag, every
+        // picture's hash is 0.
+        cache.seed = Seed::fixed([7, 2 << 62]);
+        assert_eq!(picture(1).lookup(&cache.seed).0, 0);
+        assert_eq!(picture(2).lookup(&cache.seed).0, 0);
+        cache.begin_frame();
+        let mut slots = Vec::new();
+        for id in 0..200 {
+            let key = picture(id);
+            let slot = insert(&mut cache, key.clone(), Kind::Color, 16, 16).unwrap();
+            assert_eq!(cache.find(&key), Some(slot));
+            slots.push((key, slot));
+        }
+        assert_eq!(cache.pages(), 1);
+        assert!(cache.entries.len() <= PROBES);
+        let mut found = 0;
+        for (key, slot) in &slots {
+            if let Some(at) = cache.find(key) {
+                assert_eq!(at, *slot);
+                found += 1;
+            }
+        }
+        assert_eq!(found, cache.entries.len());
+        // A key dropped from page 0 and inserted again into another page
+        // keeps its new entry when page 0 is cleared.
+        let (dropped, _) = slots[100].clone();
+        assert!(cache.find(&dropped).is_none());
+        let again = insert(&mut cache, dropped.clone(), Kind::Coverage, 16, 16).unwrap();
+        assert_eq!(again.page, 1);
+        cache.begin_frame();
+        assert_eq!(cache.evict(Kind::Color), Some(0));
+        assert_eq!(cache.find(&dropped), Some(again));
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    /// A glyph key whose instance equals the inserted key's without being
+    /// shared with it, made anew from the same face, finds the entry; one
+    /// of another glyph, size, phase, or face does not.
+    #[test]
+    fn finds_a_glyph_by_an_equal_instance_not_shared() {
+        let faces = crate::test_fonts::bundled();
+        let key = |instance: &FaceInstance, glyph, size, phase| Key::Glyph {
+            instance: instance.clone(),
+            glyph,
+            size,
+            phase,
+            fit: Mode::None,
+        };
+        let one = FaceInstance::new(faces[0].clone(), &[]);
+        let other = FaceInstance::new(faces[0].clone(), &[]);
+        let another_face = FaceInstance::new(faces[1].clone(), &[]);
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        let slot = insert(&mut cache, key(&one, 3, 64, 1), Kind::Coverage, 8, 8);
+        assert!(slot.is_some());
+        assert_eq!(cache.find(&key(&one, 3, 64, 1)), slot);
+        assert_eq!(cache.find(&key(&other, 3, 64, 1)), slot);
+        assert!(cache.find(&key(&other, 4, 64, 1)).is_none());
+        assert!(cache.find(&key(&other, 3, 68, 1)).is_none());
+        assert!(cache.find(&key(&other, 3, 64, 2)).is_none());
+        assert!(cache.find(&key(&another_face, 3, 64, 1)).is_none());
     }
 
     #[test]

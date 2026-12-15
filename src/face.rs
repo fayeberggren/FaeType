@@ -613,6 +613,19 @@ impl FaceInstance {
         &self.0.face
     }
 
+    /// The fixed-seed hash of the face's identity and the coordinates,
+    /// which the instance's `Hash` writes, for the caches to fold into
+    /// their seeded hashes.
+    pub(crate) fn hash(&self) -> u64 {
+        self.0.hash
+    }
+
+    /// The address of the data this instance and its clones share, which
+    /// tells it from any other instance while both live. O(1).
+    pub(crate) fn address(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+
     /// The face's `MATH` table at the instance and `size` device pixels
     /// per em ([`MathTable`]), `None` when the face has none or a
     /// malformed one. O(n) on the face's first call, which checks the

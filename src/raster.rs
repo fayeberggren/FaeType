@@ -233,6 +233,12 @@ impl Path {
         self.0.hash
     }
 
+    /// The address of the points this path and its clones share, which
+    /// tells it from any other path while both live. O(1).
+    pub(crate) fn address(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+
     /// Each contour's points, in path units.
     pub fn contours(&self) -> impl Iterator<Item = &[[f32; 2]]> {
         let mut start = 0;
