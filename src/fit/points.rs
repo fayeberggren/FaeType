@@ -187,56 +187,35 @@ pub fn curve_extrema(
     let (xs, ys) = (&points.x[contour.clone()], &points.y[contour.clone()]);
     let on = &points.on[contour.clone()];
     let n = on.len();
-    let next = |point: usize| if point + 1 < n { point + 1 } else { 0 };
     let Some(start) = on.iter().position(|&on| on) else {
         return;
     };
+    // The curve's first point, and the first two of its control points so
+    // far.
     let mut from = start;
-    loop {
-        let mut controls = [0; 2];
-        let mut count = 0;
-        let mut to = next(from);
-        while !on[to] && to != from {
+    let (mut controls, mut count) = ([0; 2], 0);
+    // Each point after `start`, cyclically, through `start` again.
+    for k in start + 1..start + n + 1 {
+        let to = if k < n { k } else { k - n };
+        if !on[to] {
             if count < 2 {
                 controls[count] = to;
             }
             count += 1;
-            to = next(to);
+            continue;
         }
-        let x = |p: usize| xs[p];
-        let y = |p: usize| ys[p];
-        // The curve's y and x velocity at t of a quadratic (n = 1) or
-        // cubic (n = 2) with control points `c`.
-        let at = |t: f32, n: usize| -> (f32, f32) {
-            let u = 1.0 - t;
-            if n == 1 {
-                let c = controls[0];
-                let value = u * u * y(from) + 2.0 * u * t * y(c) + t * t * y(to);
-                let velocity = 2.0 * u * (x(c) - x(from)) + 2.0 * t * (x(to) - x(c));
-                (value, velocity)
-            } else {
-                let [c0, c1] = controls;
-                let value = u * u * u * y(from)
-                    + 3.0 * u * u * t * y(c0)
-                    + 3.0 * u * t * t * y(c1)
-                    + t * t * t * y(to);
-                let velocity = 3.0 * u * u * (x(c0) - x(from))
-                    + 6.0 * u * t * (x(c1) - x(c0))
-                    + 3.0 * t * t * (x(to) - x(c1));
-                (value, velocity)
-            }
-        };
-        let mut roots = [f32::NAN; 2];
-        match count {
-            1 => {
-                let (y0, y1, y2) = (y(from), y(controls[0]), y(to));
+        if count == 1 || count == 2 {
+            // Where the curve's y velocity is zero: the roots of its
+            // derivative, NaN where there are none.
+            let mut roots = [f32::NAN; 2];
+            if count == 1 {
+                let (y0, y1, y2) = (ys[from], ys[controls[0]], ys[to]);
                 let denominator = y0 - 2.0 * y1 + y2;
                 if denominator != 0.0 {
                     roots[0] = (y0 - y1) / denominator;
                 }
-            }
-            2 => {
-                let (y0, y1, y2, y3) = (y(from), y(controls[0]), y(controls[1]), y(to));
+            } else {
+                let (y0, y1, y2, y3) = (ys[from], ys[controls[0]], ys[controls[1]], ys[to]);
                 // The roots of the derivative a t² + b t + c, over 3.
                 let a = -y0 + 3.0 * y1 - 3.0 * y2 + y3;
                 let b = 2.0 * (y0 - 2.0 * y1 + y2);
@@ -253,24 +232,53 @@ pub fn curve_extrema(
                     }
                 }
             }
-            _ => {}
-        }
-        for t in roots {
-            if t > 0.0 && t < 1.0 {
-                let (value, velocity) = at(t, count);
-                let (a, b) = (value - y(from), value - y(to));
-                let beyond = a.abs().min(b.abs()) > DEPTH && (a > 0.0) == (b > 0.0);
-                if value.is_finite() && velocity != 0.0 && beyond {
-                    let (first, last) = (contour.start + from, contour.start + to);
-                    each(value, velocity.signum(), a.abs().max(b.abs()), first, last);
+            for t in roots {
+                if t > 0.0 && t < 1.0 {
+                    let curve = (from, controls, count, to);
+                    if let Some((y, way, depth)) = extremum(xs, ys, curve, t) {
+                        each(y, way, depth, contour.start + from, contour.start + to);
+                    }
                 }
             }
         }
-        if to == start || to == from {
-            break;
-        }
-        from = to;
+        (from, count) = (to, 0);
     }
+}
+
+/// The y, the sign of the x velocity, and how far beyond the farther end
+/// of the point at `t` of a contour's quadratic (one control point) or
+/// cubic (two) `curve` of `xs` and `ys`, its first point, control points,
+/// their count, and its last point, when its y is finite, its x velocity
+/// is not zero, and it lies beyond both ends by more than [`DEPTH`]. O(1).
+#[cold]
+fn extremum(
+    xs: &[f32],
+    ys: &[f32],
+    (from, controls, count, to): (usize, [usize; 2], usize, usize),
+    t: f32,
+) -> Option<(f32, f32, f32)> {
+    let (x, y) = (|p: usize| xs[p], |p: usize| ys[p]);
+    let u = 1.0 - t;
+    let (value, velocity) = if count == 1 {
+        let c = controls[0];
+        let value = u * u * y(from) + 2.0 * u * t * y(c) + t * t * y(to);
+        let velocity = 2.0 * u * (x(c) - x(from)) + 2.0 * t * (x(to) - x(c));
+        (value, velocity)
+    } else {
+        let [c0, c1] = controls;
+        let value = u * u * u * y(from)
+            + 3.0 * u * u * t * y(c0)
+            + 3.0 * u * t * t * y(c1)
+            + t * t * t * y(to);
+        let velocity = 3.0 * u * u * (x(c0) - x(from))
+            + 6.0 * u * t * (x(c1) - x(c0))
+            + 3.0 * t * t * (x(to) - x(c1));
+        (value, velocity)
+    };
+    let (a, b) = (value - y(from), value - y(to));
+    let beyond = a.abs().min(b.abs()) > DEPTH && (a > 0.0) == (b > 0.0);
+    (value.is_finite() && velocity != 0.0 && beyond)
+        .then(|| (value, velocity.signum(), a.abs().max(b.abs())))
 }
 
 /// The point after `point` in `contour`, cyclically. O(1).
