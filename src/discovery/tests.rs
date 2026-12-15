@@ -2477,7 +2477,19 @@ fn walks_through_links_once_and_ends_on_cycles() {
 
 #[test]
 fn records_woff_faces_as_their_sfnt() {
-    let data = font(&spec("Wrapped", "abc"));
+    // A face whose record reads every table it can: names, OS/2, post's
+    // angle, fvar, cmap, COLR, and GSUB's and GPOS's scripts.
+    let data = font(&Spec {
+        typographic: Some("Wrapped Family"),
+        // Oblique, at its angle.
+        selection: 1 << 9,
+        italic_angle: -12,
+        scripts: vec![b"arab", b"latn"],
+        colr: true,
+        axes: vec![(b"wght", 100.0, 400.0, 900.0)],
+        instances: vec![(2, vec![700.0])],
+        ..spec("Wrapped", "abc")
+    });
     let directory = crate::tables::Directory::parse(&data, 0).unwrap();
     let records = directory.records();
     let mut woff = Bytes::default();
@@ -2509,11 +2521,79 @@ fn records_woff_faces_as_their_sfnt() {
         .unwrap();
     let (woff, sfnt) = (&faces[at], &faces[1 - at]);
     assert_eq!(woff.family(), Some("Wrapped"));
-    assert_eq!(woff.coverage(), sfnt.coverage());
+    assert_eq!(held(woff), held(sfnt));
     assert_eq!(
         collection.face(FaceId(at as u32)).unwrap().glyph('c'),
         Some(3)
     );
+}
+
+/// What `face`'s record holds but for its file's path, size, and time.
+fn held(face: &FaceRecord) -> String {
+    let names = [
+        face.family(),
+        face.subfamily(),
+        face.typographic_family(),
+        face.typographic_subfamily(),
+        face.wws_family(),
+        face.wws_subfamily(),
+    ];
+    format!(
+        "{} {:?} {:?} {:?} {:?} {} {:?} {:?} {} {} {names:?} {:?} {:?} {:?} {:?}",
+        face.index,
+        face.weight,
+        face.width,
+        face.italic,
+        face.oblique,
+        face.bold,
+        face.axes,
+        face.color,
+        face.morx_only,
+        face.outlines,
+        face.family_names().collect::<Vec<_>>(),
+        face.named_instances().collect::<Vec<_>>(),
+        face.scripts().collect::<Vec<_>>(),
+        face.coverage().block(),
+    )
+}
+
+/// A WOFF or WOFF2 face's record, made from only the tables a record
+/// reads, is the record of the sfnt the whole file decodes to: KaTeX's
+/// builds of both, when fetched.
+#[test]
+fn records_woff_and_woff2_faces_as_their_whole_sfnts() {
+    use std::os::unix::ffi::OsStrExt;
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/katex/fonts");
+    let Ok(entries) = fs::read_dir(&fonts) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = (entries.filter_map(Result::ok))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let extension = path.extension().and_then(|e| e.to_str());
+            matches!(extension, Some("woff" | "woff2"))
+        })
+        .collect();
+    files.sort();
+    assert!(files.len() >= 2);
+    let records = |path: &Path| {
+        let size = fs::metadata(path).unwrap().len();
+        let mut records = record::Records::default();
+        let at = records.push_bytes(path.as_os_str().as_bytes());
+        let mut builder = record::Builder::default();
+        let read = record::read_file(path, size, 0, &mut records, at, &mut builder).unwrap();
+        assert_eq!(read.failed, 0, "{}", path.display());
+        read.share(Arc::new(records)).faces
+    };
+    let root = TempDir::new("whole");
+    for file in &files {
+        let data = fs::read(file).unwrap();
+        let whole = crate::container::open(&data, 0).unwrap();
+        let sfnt = root.write("whole.ttf", &whole.data);
+        let (part, whole) = (records(file), records(&sfnt));
+        assert_eq!(part.len(), 1, "{}", file.display());
+        assert_eq!(held(&part[0]), held(&whole[0]), "{}", file.display());
+    }
 }
 
 #[test]

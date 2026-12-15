@@ -4,11 +4,12 @@
 //!
 //! A font file is read in place for an sfnt or a collection: its header,
 //! each face's table directory, and only the tables a record needs
-//! (`head`, `maxp`, `name`, `OS/2`, `post`'s angle, `fvar`, `cmap`, `COLR`'s
-//! version, and the script lists of `GSUB` and `GPOS`), each a positioned
-//! read checked against the file's length. WOFF and WOFF2 files are read
-//! whole and decoded per face, at most [`MAX_DECODED_FACES`] of them, since
-//! each decodes the whole file again. A file past [`MAX_FILE`] is not read,
+//! (`head`, `hhea`, `maxp`, `name`, `OS/2`, `post`'s angle, `fvar`, `cmap`,
+//! `COLR`'s version, and the script lists of `GSUB` and `GPOS`), each a
+//! positioned read checked against the file's length. WOFF and WOFF2 files
+//! are read whole and decoded per face, only those tables
+//! ([`container::tables`]), at most [`MAX_DECODED_FACES`] faces, since
+//! each decodes the file again. A file past [`MAX_FILE`] is not read,
 //! as [`Face::parse`](crate::face::Face::parse) could not be given it
 //! whole. A face without `head`, `hhea`, `hmtx`, or `maxp`, or whose `head`,
 //! `hhea`, `maxp`, long `hmtx` metrics, or `loca` length are malformed, is
@@ -27,7 +28,6 @@
 //! read them in place: decoding the cache makes no allocation per face or
 //! file.
 
-use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -721,64 +721,52 @@ impl FileFaces {
     }
 }
 
-/// Where a face's bytes come from: the file, read in place within a budget
-/// of bytes, or a decoded sfnt.
-enum Source {
-    File {
-        file: File,
-        length: u64,
-        budget: u64,
-        exhausted: bool,
-    },
-    Memory(Vec<u8>),
+/// A font file read in place, within a budget of bytes.
+struct Source {
+    file: File,
+    length: u64,
+    budget: u64,
+    exhausted: bool,
 }
 
 impl Source {
     /// `length` bytes at `offset`, `None` past the end; an error past the
-    /// budget, which [`Source::exhausted`] then reports. O(length).
-    fn read(&mut self, offset: u64, length: usize) -> io::Result<Option<Cow<'_, [u8]>>> {
-        match self {
-            Source::File {
-                file,
-                length: size,
-                budget,
-                exhausted,
-            } => {
-                if offset
-                    .checked_add(length as u64)
-                    .is_none_or(|end| end > *size)
-                {
-                    return Ok(None);
-                }
-                if length as u64 > *budget {
-                    *exhausted = true;
-                    return Err(io::Error::other("the file's read budget is spent"));
-                }
-                *budget -= length as u64;
-                file.seek(SeekFrom::Start(offset))?;
-                let mut out = vec![0; length];
-                file.read_exact(&mut out)?;
-                Ok(Some(Cow::Owned(out)))
-            }
-            Source::Memory(data) => {
-                let start = usize::try_from(offset).ok();
-                Ok(start
-                    .and_then(|start| data.get(start..start.checked_add(length)?))
-                    .map(Cow::Borrowed))
-            }
+    /// budget, which `exhausted` then records. O(length).
+    fn read(&mut self, offset: u64, length: usize) -> io::Result<Option<Vec<u8>>> {
+        if offset
+            .checked_add(length as u64)
+            .is_none_or(|end| end > self.length)
+        {
+            return Ok(None);
         }
-    }
-
-    fn exhausted(&self) -> bool {
-        matches!(
-            self,
-            Source::File {
-                exhausted: true,
-                ..
-            }
-        )
+        if length as u64 > self.budget {
+            self.exhausted = true;
+            return Err(io::Error::other("the file's read budget is spent"));
+        }
+        self.budget -= length as u64;
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut out = vec![0; length];
+        self.file.read_exact(&mut out)?;
+        Ok(Some(out))
     }
 }
+
+/// The tables a face record reads; of the others it needs only whether
+/// they are present and their lengths, so a WOFF or WOFF2 face decodes
+/// only these.
+const READ: [Tag; 11] = [
+    Tag::new(b"COLR"),
+    Tag::new(b"GPOS"),
+    Tag::new(b"GSUB"),
+    Tag::new(b"OS/2"),
+    Tag::new(b"cmap"),
+    Tag::new(b"fvar"),
+    Tag::new(b"head"),
+    Tag::new(b"hhea"),
+    Tag::new(b"maxp"),
+    Tag::new(b"name"),
+    Tag::new(b"post"),
+];
 
 /// The records of the font file at `path`, of `size` bytes and modified at
 /// `mtime`, its coverage built in `builder`, their parts written to
@@ -800,23 +788,27 @@ pub(crate) fn read_file(
         return Err(FileError::TooLarge);
     }
     let file = File::open(path)?;
-    let mut source = Source::File {
+    let mut source = Source {
         file,
         length: size,
         budget: 4 * size + (16 << 20),
         exhausted: false,
     };
-    let header = source.read(0, 12)?.ok_or(FileError::NotFont)?.into_owned();
+    let header = source.read(0, 12)?.ok_or(FileError::NotFont)?;
     let format = container::format(&header).map_err(|_| FileError::NotFont)?;
     let mut out = FileFaces::default();
-    // Records a face; `false` once the budget is spent, which ends the
-    // file's faces.
+    let file = (path_at, size, mtime);
+    // Records a face read in place; `false` once the budget is spent,
+    // which ends the file's faces.
     let mut record = |source: &mut Source, offset: u64, index: u32, out: &mut FileFaces| {
-        let file = (path_at, size, mtime);
-        match face(source, offset, file, index, records, builder) {
+        let read = directory(source, offset).and_then(|tables| match tables {
+            Some(mut tables) => face(&mut tables, file, index, records, builder),
+            None => Ok(None),
+        });
+        match read {
             Ok(Some(face)) => out.faces.push(face),
             Ok(None) => out.failed += 1,
-            Err(_) if source.exhausted() => {
+            Err(_) if source.exhausted => {
                 out.failed += 1;
                 return Ok(false);
             }
@@ -832,8 +824,7 @@ pub(crate) fn read_file(
             let declared = u32_at(&header, 8).unwrap_or(0);
             let count = declared.min(MAX_FACES);
             out.failed += (declared - count) as usize;
-            let offsets = source.read(12, 4 * count as usize)?.map(Cow::into_owned);
-            let Some(offsets) = offsets else {
+            let Some(offsets) = source.read(12, 4 * count as usize)? else {
                 return Ok(FileFaces {
                     faces: Vec::new(),
                     failed: 1,
@@ -848,10 +839,7 @@ pub(crate) fn read_file(
             }
         }
         Format::Woff | Format::Woff2 => {
-            let data = source
-                .read(0, size as usize)?
-                .ok_or(FileError::NotFont)?
-                .into_owned();
+            let data = source.read(0, size as usize)?.ok_or(FileError::NotFont)?;
             let declared = container::faces(&data).unwrap_or(0);
             let count = declared.min(MAX_DECODED_FACES);
             out.failed += (declared - count) as usize;
@@ -859,13 +847,16 @@ pub(crate) fn read_file(
                 out.failed += 1;
             }
             for index in 0..count {
-                match container::open(&data, index) {
-                    Ok(opened) => {
-                        let offset = opened.offset as u64;
-                        let mut decoded = Source::Memory(opened.data.into_owned());
-                        record(&mut decoded, offset, index, &mut out)?;
+                match container::tables(&data, index, &READ) {
+                    Ok(decoded) if known_version(decoded.flavor) => {
+                        let mut tables = decoded.tables;
+                        tables.dedup_by_key(|table| table.tag);
+                        match face(&mut Tables::Decoded(tables), file, index, records, builder)? {
+                            Some(face) => out.faces.push(face),
+                            None => out.failed += 1,
+                        }
                     }
-                    Err(_) => out.failed += 1,
+                    _ => out.failed += 1,
                 }
             }
         }
@@ -873,86 +864,115 @@ pub(crate) fn read_file(
     Ok(out)
 }
 
-/// A face's table directory: its records sorted by tag, those outside the
-/// source dropped and of two with one tag the first kept, as
-/// [`Directory::parse`](crate::tables::Directory::parse) resolves them.
-struct Tables<'s> {
-    source: &'s mut Source,
-    records: Vec<(Tag, u64, u32)>,
-}
-
-impl Tables<'_> {
-    fn has(&self, tag: &[u8; 4]) -> bool {
-        self.find(tag).is_some()
-    }
-
-    /// Where table `tag` lies, by binary search. O(log t) for t tables.
-    fn find(&self, tag: &[u8; 4]) -> Option<(u64, u32)> {
-        self.records
-            .binary_search_by_key(&Tag::new(tag), |record| record.0)
-            .ok()
-            .map(|index| (self.records[index].1, self.records[index].2))
-    }
-
-    /// Table `tag` whole. O(its length).
-    fn table(&mut self, tag: &[u8; 4]) -> io::Result<Option<Vec<u8>>> {
-        match self.find(tag) {
-            Some((offset, length)) => Ok(self
-                .source
-                .read(offset, length as usize)?
-                .map(Cow::into_owned)),
-            None => Ok(None),
-        }
-    }
-
-    /// `length` bytes from `start` of table `tag`, `None` past its end.
-    /// O(length).
-    fn part(&mut self, tag: &[u8; 4], start: u64, length: usize) -> io::Result<Option<Vec<u8>>> {
-        let Some((offset, table)) = self.find(tag) else {
-            return Ok(None);
-        };
-        if start + length as u64 > u64::from(table) {
-            return Ok(None);
-        }
-        Ok(self
-            .source
-            .read(offset + start, length)?
-            .map(Cow::into_owned))
-    }
-}
-
-/// The record of the face whose directory is at `offset` of a `file` (its
-/// path's place in `records`, size, and time), its parts written to
-/// `records`; `None` when it lacks a required table, when its directory,
-/// `head`, `hhea`, `hmtx`, `maxp`, or `loca` is malformed, or when the
-/// source's budget runs out. O(t log t + r log r + b + s + n).
-fn face(
-    source: &mut Source,
-    offset: u64,
-    file: (Span, u64, i64),
-    index: u32,
-    records: &mut Records,
-    builder: &mut Builder,
-) -> Result<Option<FaceRecord>, FileError> {
-    let end = match source {
-        Source::File { length, .. } => *length,
-        Source::Memory(data) => data.len() as u64,
-    };
-    let Some(header) = source.read(offset, 12)?.map(Cow::into_owned) else {
-        return Ok(None);
-    };
-    let version = u32_at(&header, 0).expect("12 bytes");
-    if ![
+/// Whether `version` is an sfnt's: TrueType's 1.0 or `true`, or `OTTO`.
+fn known_version(version: u32) -> bool {
+    [
         0x0001_0000,
         u32::from_be_bytes(*b"OTTO"),
         u32::from_be_bytes(*b"true"),
     ]
     .contains(&version)
-    {
+}
+
+/// A face's tables, sorted by tag, of two with one tag the first kept, as
+/// [`Directory::parse`](crate::tables::Directory::parse) resolves them:
+/// read in place through its directory's records, those outside the file
+/// dropped, or decoded from a WOFF or WOFF2 file, only the tables of
+/// [`READ`] with their data.
+enum Tables<'s> {
+    File {
+        source: &'s mut Source,
+        records: Vec<(Tag, u64, u32)>,
+    },
+    Decoded(Vec<container::Table<'s>>),
+}
+
+impl Tables<'_> {
+    /// Where table `tag` is in the list, by binary search. O(log t) for t
+    /// tables.
+    fn find(&self, tag: &[u8; 4]) -> Option<usize> {
+        let tag = Tag::new(tag);
+        match self {
+            Tables::File { records, .. } => records.binary_search_by_key(&tag, |r| r.0).ok(),
+            Tables::Decoded(tables) => tables.binary_search_by_key(&tag, |t| t.tag).ok(),
+        }
+    }
+
+    fn has(&self, tag: &[u8; 4]) -> bool {
+        self.find(tag).is_some()
+    }
+
+    /// Table `tag`'s length. O(log t).
+    fn length(&self, tag: &[u8; 4]) -> Option<u32> {
+        let at = self.find(tag)?;
+        Some(match self {
+            Tables::File { records, .. } => records[at].2,
+            Tables::Decoded(tables) => tables[at].length,
+        })
+    }
+
+    /// Table `tag` whole. O(log t + its length).
+    fn table(&mut self, tag: &[u8; 4]) -> io::Result<Option<Vec<u8>>> {
+        let Some(at) = self.find(tag) else {
+            return Ok(None);
+        };
+        let length = match self {
+            Tables::File { records, .. } => records[at].2,
+            Tables::Decoded(tables) => tables[at].length,
+        };
+        self.read(at, tag, 0, length as usize)
+    }
+
+    /// `length` bytes from `start` of table `tag`, `None` past its end.
+    /// O(log t + length).
+    fn part(&mut self, tag: &[u8; 4], start: u64, length: usize) -> io::Result<Option<Vec<u8>>> {
+        match self.find(tag) {
+            Some(at) => self.read(at, tag, start, length),
+            None => Ok(None),
+        }
+    }
+
+    /// `length` bytes from `start` of the table at `at` in the list, `tag`,
+    /// one of [`READ`]; `None` past its end. O(length).
+    fn read(
+        &mut self,
+        at: usize,
+        tag: &[u8; 4],
+        start: u64,
+        length: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        debug_assert!(READ.contains(&Tag::new(tag)), "a table records read");
+        match self {
+            Tables::File { source, records } => {
+                let (_, offset, table) = records[at];
+                if start + length as u64 > u64::from(table) {
+                    return Ok(None);
+                }
+                source.read(offset + start, length)
+            }
+            Tables::Decoded(tables) => {
+                let data = tables[at].data.as_deref().unwrap_or_default();
+                let part = usize::try_from(start)
+                    .ok()
+                    .and_then(|start| data.get(start..)?.get(..length));
+                Ok(part.map(<[u8]>::to_vec))
+            }
+        }
+    }
+}
+
+/// The tables of the face whose directory is at `offset` of `source`;
+/// `None` when it is not an sfnt's or does not fit the file. O(t log t)
+/// for t tables.
+fn directory(source: &mut Source, offset: u64) -> Result<Option<Tables<'_>>, FileError> {
+    let Some(header) = source.read(offset, 12)? else {
+        return Ok(None);
+    };
+    if !known_version(u32_at(&header, 0).expect("12 bytes")) {
         return Ok(None);
     }
     let count = usize::from(u16_at(&header, 4).expect("12 bytes"));
-    let Some(directory) = source.read(offset + 12, 16 * count)?.map(Cow::into_owned) else {
+    let Some(directory) = source.read(offset + 12, 16 * count)? else {
         return Ok(None);
     };
     let mut entries = Vec::with_capacity(count);
@@ -960,24 +980,38 @@ fn face(
         let tag = Tag(entry[..4].try_into().expect("16 bytes"));
         let at = u64::from(u32_at(entry, 8).expect("16 bytes"));
         let length = u32_at(entry, 12).expect("16 bytes");
-        if at + u64::from(length) <= end {
+        if at + u64::from(length) <= source.length {
             entries.push((tag, at, length));
         }
     }
     entries.sort_by_key(|entry| entry.0);
     entries.dedup_by_key(|entry| entry.0);
-    let mut tables = Tables {
+    Ok(Some(Tables::File {
         source,
         records: entries,
-    };
+    }))
+}
+
+/// The record of the face of `tables`, of a `file` (its path's place in
+/// `records`, size, and time), its parts written to `records`; `None`
+/// when it lacks a required table, when its `head`, `hhea`, `hmtx`,
+/// `maxp`, or `loca` is malformed, or when the source's budget runs out.
+/// O(log t + r log r + b + s + n).
+fn face(
+    tables: &mut Tables,
+    file: (Span, u64, i64),
+    index: u32,
+    records: &mut Records,
+    builder: &mut Builder,
+) -> Result<Option<FaceRecord>, FileError> {
     let Some(hhea) = tables.table(b"hhea")?.and_then(|t| Header::parse(&t).ok()) else {
         return Ok(None);
     };
     let long_metrics = 4 * u64::from(hhea.metrics);
     if hhea.metrics == 0
         || tables
-            .find(b"hmtx")
-            .is_none_or(|(_, length)| u64::from(length) < long_metrics)
+            .length(b"hmtx")
+            .is_none_or(|length| u64::from(length) < long_metrics)
     {
         return Ok(None);
     }
@@ -993,8 +1027,8 @@ fn face(
     // `glyf` outlines need a `loca` entry per glyph and one more.
     let loca_entry = if head.long_loca { 4 } else { 2 };
     let loca_short = tables
-        .find(b"loca")
-        .is_some_and(|(_, length)| u64::from(length) < loca_entry * (u64::from(glyph_count) + 1));
+        .length(b"loca")
+        .is_some_and(|length| u64::from(length) < loca_entry * (u64::from(glyph_count) + 1));
     if tables.has(b"glyf") && loca_short {
         return Ok(None);
     }
@@ -1046,7 +1080,7 @@ fn face(
     };
     let mut scripts = Vec::new();
     for tag in [b"GSUB", b"GPOS"] {
-        script_tags(&mut tables, tag, &mut scripts)?;
+        script_tags(tables, tag, &mut scripts)?;
     }
     scripts.sort_unstable();
     scripts.dedup();
