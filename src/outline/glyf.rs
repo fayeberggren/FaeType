@@ -43,7 +43,7 @@ const X_SHORT: u8 = 0x02;
 const Y_SHORT: u8 = 0x04;
 const REPEAT: u8 = 0x08;
 /// [`REPEAT`] in each byte of a word.
-const REPEATS: u64 = 0x0808_0808_0808_0808;
+const REPEATS: u64 = REPEAT as u64 * LANES;
 const X_SAME_OR_POSITIVE: u8 = 0x10;
 const Y_SAME_OR_POSITIVE: u8 = 0x20;
 const OVERLAP_SIMPLE: u8 = 0x40;
@@ -433,10 +433,11 @@ fn simple(
     budget.work.charge(contours as u64)?;
     let body = data.body;
     scratch.own_ends.clear();
+    // Each end lies past the last, the first past 0.
     let mut last = 0usize;
-    for (index, end) in body.chunks_exact(2).take(contours).enumerate() {
+    for end in body.chunks_exact(2).take(contours) {
         let end = usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
-        if end < last || (index > 0 && end == last) {
+        if end <= last {
             return Err(Error::Malformed("contour ends out of order"));
         }
         scratch.own_ends.push(end);
@@ -452,22 +453,20 @@ fn simple(
     }
     budget.work.charge(count as u64)?;
     let instructions = usize::from(u16_at(body, 2 * contours)?);
-    let mut at = 2 * contours + 2 + instructions;
+    let at = 2 * contours + 2 + instructions;
     if at > body.len() {
         return Err(TRUNCATED);
     }
     let total = base + count;
-    scratch.flags.resize(total, 0);
-    let flags = &mut scratch.flags[base..];
-    at = expand(body, at, flags)?;
-    if count > 0 {
-        budget.overlap |= flags[0] & OVERLAP_SIMPLE != 0;
+    scratch.flags.truncate(base);
+    let (at, [x_size, y_size]) = read_flags(body, at, count, &mut scratch.flags)?;
+    if let Some(first) = scratch.flags.get(base) {
+        budget.overlap |= first & OVERLAP_SIMPLE != 0;
     }
     // The x stream follows the flags, and the y stream it.
-    let (x_size, y_size) = stream_sizes(flags);
     let streams = body.get(at..at + x_size + y_size).ok_or(TRUNCATED)?;
     let points = &mut scratch.points;
-    decode(flags, streams, x_size, points);
+    decode(&scratch.flags[base..], streams, x_size, points);
     let [x_min, _, _, y_max] = data.bounds.map(f32::from);
     let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
     if varies(source, coords) {
@@ -490,83 +489,95 @@ fn simple(
     Ok(phantoms)
 }
 
-/// Fills `flags` from the flag stream of `body` at `at`, each flag with
-/// its repeats, and returns where the stream ends. O(f) for f flags.
-fn expand(body: &[u8], mut at: usize, flags: &mut [u8]) -> Result<usize> {
+/// Appends the `count` flags of the flag stream of `body` at `at` to
+/// `flags`, each flag with its repeats, and returns where the stream ends
+/// and the sizes of the x and y streams after it ([`sizes`]). O(f) for f
+/// flags.
+fn read_flags(
+    body: &[u8],
+    mut at: usize,
+    count: usize,
+    flags: &mut Vec<u8>,
+) -> Result<(usize, [usize; 2])> {
+    let base = flags.len();
+    // Eight bytes past the flags take the eight-byte stores that pass
+    // them and the read of the last eight.
+    flags.resize(base + count + 8, 0);
+    let expanded = &mut flags[base..];
     let mut filled = 0;
-    loop {
+    while filled < count {
         // Eight flags at once, kept up to the first that repeats: the
         // bytes copied past it are written again after it.
-        if let (Some(from), Some(to)) = (body.get(at..at + 8), flags.get_mut(filled..filled + 8)) {
+        if let (Some(from), Some(to)) = (body.get(at..at + 8), expanded.get_mut(filled..filled + 8))
+        {
             to.copy_from_slice(from);
             let word = u64::from_le_bytes(from.try_into().expect("eight bytes"));
-            let kept = ((word & REPEATS).trailing_zeros() / 8) as usize;
+            let literal = ((word & REPEATS).trailing_zeros() / 8) as usize;
+            let kept = literal.min(count - filled);
             at += kept;
             filled += kept;
-            if kept == 8 {
+            if kept == 8 || filled == count {
                 continue;
             }
         }
-        let Some(slot) = flags.get_mut(filled) else {
-            break;
-        };
         let flag = *body.get(at).ok_or(TRUNCATED)?;
         at += 1;
-        *slot = flag;
-        filled += 1;
+        let mut end = filled + 1;
         if flag & REPEAT != 0 {
             let repeat = usize::from(*body.get(at).ok_or(TRUNCATED)?);
             at += 1;
-            // Eight at a time where they fit, the bytes past the repeats
-            // written again after them.
-            let end = (filled + repeat).min(flags.len());
-            while filled < end {
-                let Some(eight) = flags.get_mut(filled..filled + 8) else {
-                    flags[filled..end].fill(flag);
-                    break;
-                };
-                eight.fill(flag);
-                filled += 8;
-            }
-            filled = end;
+            end = (end + repeat).min(count);
         }
+        // Eight at a time, the bytes past the repeats written again after
+        // them.
+        let eight = (u64::from(flag) * LANES).to_le_bytes();
+        while filled < end {
+            let Some(to) = expanded.get_mut(filled..filled + 8) else {
+                break;
+            };
+            to.copy_from_slice(&eight);
+            filled += 8;
+        }
+        filled = end;
     }
-    Ok(at)
+    // Eight flags at a time, then the last ones in a word whose lanes
+    // past the count are left out.
+    let mut total = [0, 0];
+    let (eights, rest) = expanded[..count + 8].split_at(count / 8 * 8);
+    for eight in eights.chunks_exact(8) {
+        let word = u64::from_le_bytes(eight.try_into().expect("eight flags"));
+        let [x, y] = sizes(word, LANES);
+        total = [total[0] + x, total[1] + y];
+    }
+    let word = u64::from_le_bytes(rest[..8].try_into().expect("eight flags"));
+    let [x, y] = sizes(word, LANES & ((1 << (8 * (count % 8))) - 1));
+    total = [total[0] + x, total[1] + y];
+    flags.truncate(base + count);
+    Ok((at, total.map(|size| size as usize)))
 }
 
-/// The sizes of the x and y streams of `flags`: a byte for a short
-/// coordinate, none for one the same as the last, and a word otherwise.
-/// Eight flags at a time, each a byte of a word whose short and same bits
-/// are counted. O(f) for f flags.
-fn stream_sizes(flags: &[u8]) -> (usize, usize) {
-    const LOW: u64 = 0x0101_0101_0101_0101;
-    let size = |word: u64, short: u8, same: u8| -> u32 {
-        let short = word >> short.trailing_zeros() & LOW;
-        let same = word >> same.trailing_zeros() & LOW;
-        short.count_ones() + 2 * (!(short | same) & LOW).count_ones()
-    };
-    let (mut x, mut y) = (0, 0);
-    let mut eights = flags.chunks_exact(8);
-    for eight in &mut eights {
-        let word = u64::from_le_bytes(eight.try_into().expect("eight flags"));
-        x += size(word, X_SHORT, X_SAME_OR_POSITIVE);
-        y += size(word, Y_SHORT, Y_SAME_OR_POSITIVE);
-    }
-    // The last flags, padded with flags of short coordinates, which count
-    // one each.
-    let rest = eights.remainder();
-    let mut last = [X_SHORT | Y_SHORT; 8];
-    last[..rest.len()].copy_from_slice(rest);
-    let padding = (8 - rest.len()) as u32;
-    let word = u64::from_le_bytes(last);
-    x += size(word, X_SHORT, X_SAME_OR_POSITIVE) - padding;
-    y += size(word, Y_SHORT, Y_SAME_OR_POSITIVE) - padding;
-    (x as usize, y as usize)
+/// A byte of 1 in each lane of a word.
+const LANES: u64 = 0x0101_0101_0101_0101;
+
+/// The sizes of the x and y streams of the flags in the lanes of `word`
+/// that `lanes` marks with 1, a flag a byte: a byte for a short
+/// coordinate, none for one the same as the last, and a word otherwise,
+/// each axis's short and same bits counted together. O(1).
+#[inline(always)]
+fn sizes(word: u64, lanes: u64) -> [u32; 2] {
+    // Bit 0 of each lane for x, bit 1 for y.
+    let axes = lanes | lanes << 1;
+    let short = word >> X_SHORT.trailing_zeros() & axes;
+    let same = word >> X_SAME_OR_POSITIVE.trailing_zeros() & axes;
+    let long = !(short | same) & axes;
+    let x = (short & lanes).count_ones() + 2 * (long & lanes).count_ones();
+    let both = short.count_ones() + 2 * long.count_ones();
+    [x, both - x]
 }
 
 /// Appends to `points` a point for each of `flags`, its x from the x
 /// stream at the start of `streams` and its y from the y stream after it,
-/// at `y_start`, as [`stream_sizes`] sized them. Sums wrap as an `i32`.
+/// at `y_start`, as [`read_flags`] sized them. Sums wrap as an `i32`.
 /// O(p) for p points.
 fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>) {
     let (mut x, mut y, mut at_x, mut at_y) = (0i32, 0i32, 0usize, y_start);
@@ -583,7 +594,7 @@ fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>)
 /// One coordinate delta from `bytes` at `at`, moving past it: a byte
 /// signed by the same-or-positive bit, else a word, or 0 when that bit
 /// marks it the same. A read past the end of `bytes`, which
-/// [`stream_sizes`] rules out, gives 0. O(1).
+/// [`read_flags`]'s sizes rule out, gives 0. O(1).
 #[inline(always)]
 fn coordinate(bytes: &[u8], at: &mut usize, flag: u8, short: u8, same: u8) -> i32 {
     if flag & short != 0 {
@@ -1290,6 +1301,81 @@ pub mod tests {
                 Command::Close,
             ]
         );
+    }
+
+    #[test]
+    fn expands_flags_with_their_repeats_and_sizes_their_streams() {
+        // Flag at a time, as the specification reads them.
+        let expected = |body: &[u8], count: usize| -> Option<(Vec<u8>, usize)> {
+            let (mut flags, mut at) = (Vec::new(), 0);
+            while flags.len() < count {
+                let flag = *body.get(at)?;
+                at += 1;
+                let mut run = 1;
+                if flag & REPEAT != 0 {
+                    run += usize::from(*body.get(at)?);
+                    at += 1;
+                }
+                flags.extend(std::iter::repeat_n(flag, run.min(count - flags.len())));
+            }
+            Some((flags, at))
+        };
+        let size = |flag: u8, short: u8, same: u8| match (flag & short, flag & same) {
+            (0, 0) => 2,
+            (0, _) => 0,
+            _ => 1,
+        };
+        let repeated =
+            ON_CURVE | X_SHORT | Y_SHORT | X_SAME_OR_POSITIVE | Y_SAME_OR_POSITIVE | REPEAT;
+        let cases: [(Vec<u8>, usize); 6] = [
+            // Literal flags to the end of the data, which no eight bytes
+            // of reach.
+            (vec![ON_CURVE; 20], 20),
+            // Literals, a run of 13 across words, literals, then the
+            // coordinates.
+            (
+                [
+                    &[0x01, 0x03, 0x35][..],
+                    &[repeated, 12, 0x11, 0x23],
+                    &[0; 8],
+                ]
+                .concat(),
+                18,
+            ),
+            // A run past the count, cut to it.
+            (vec![ON_CURVE | REPEAT, 200, 0, 0, 0, 0, 0, 0, 0, 0], 5),
+            // Sixteen flags, two whole words of them.
+            (
+                (0..16)
+                    .map(|index| [0x00, 0x02, 0x14, 0x26][index % 4])
+                    .chain([0; 8])
+                    .collect(),
+                16,
+            ),
+            // A repeated flag as the last byte of a word and its count
+            // in the next.
+            ([&[0x01; 7][..], &[0x0b, 3, 0x30], &[0; 8]].concat(), 12),
+            // No flags.
+            (vec![], 0),
+        ];
+        for (body, count) in cases {
+            let mut flags = vec![0xff; 3];
+            let (at, [x, y]) = read_flags(&body, 0, count, &mut flags).unwrap();
+            let (want, end) = expected(&body, count).unwrap();
+            assert_eq!(&flags[..3], [0xff; 3]);
+            assert_eq!(flags[3..], want);
+            assert_eq!(at, end);
+            let sum = |short, same| {
+                want.iter()
+                    .map(|&flag| size(flag, short, same))
+                    .sum::<usize>()
+            };
+            assert_eq!(x, sum(X_SHORT, X_SAME_OR_POSITIVE));
+            assert_eq!(y, sum(Y_SHORT, Y_SAME_OR_POSITIVE));
+        }
+        // A repeated flag without its count, and too few flags.
+        assert_eq!(read_flags(&[REPEAT], 0, 3, &mut Vec::new()), Err(TRUNCATED));
+        assert_eq!(read_flags(&[0; 4], 0, 5, &mut Vec::new()), Err(TRUNCATED));
     }
 
     #[test]
