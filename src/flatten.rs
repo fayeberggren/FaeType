@@ -470,6 +470,23 @@ mod tests {
     }
 
     #[test]
+    fn stops_lines_of_lone_points_near_their_walking_work() {
+        // 100.000 contours of one point each, a line of one cell apiece,
+        // against a limit of 100 lines' work: the lines stop at the one
+        // that passes it, without making the rest first.
+        let points: Vec<[i32; 2]> = (0..100_000).map(|i| [i % 7 * 10, i % 5 * 10]).collect();
+        let lone = Polygons {
+            ends: (1..=points.len()).collect(),
+            points,
+        };
+        let mut lines = Vec::new();
+        let limit = 100 * crate::raster::CROSSING;
+        assert_eq!(lone.lines_within([0, 0], 1, &mut lines, limit), None);
+        assert_eq!(lines.len(), 101);
+        assert!(lines.capacity() < 1024, "{}", lines.capacity());
+    }
+
+    #[test]
     fn stops_past_its_point_limit() {
         let commands = [
             Command::Move([0.0, 0.0]),

@@ -359,8 +359,9 @@ pub(crate) fn closed_lines<P: Copy>(
     limit: u64,
 ) -> Option<u64> {
     // Most outlines' lines need no split and stay within the limit: each
-    // contour's lines whole, a block at a time, then the block's cells and
-    // longest extent, so lines past the limit stop within a block of it.
+    // contour's lines whole, a block at a time and then its closing line,
+    // each followed by their cells and longest extent, so lines past the
+    // limit stop within a block of it.
     const BLOCK: usize = 256;
     let first = out.len();
     // `line_work`'s cells, ⌈d / UNIT⌉ for each extent d, and the longer
@@ -373,6 +374,10 @@ pub(crate) fn closed_lines<P: Copy>(
         )
     };
     let (mut cells, mut extent) = (0u64, 0u32);
+    // Whether the lines so far need a split or pass the limit.
+    let past = |cells: u64, extent: u32, lines: usize| {
+        extent > MAX_EXTENT as u32 || CROSSING * (lines as u64 + cells) > limit
+    };
     let mut start = 0;
     for &end in ends {
         let Some((&head, rest)) = points[start..end].split_first() else {
@@ -395,8 +400,7 @@ pub(crate) fn closed_lines<P: Copy>(
             let block = out.len();
             out.extend(chunk.iter().map(|&point| line(at(point))));
             (cells, extent) = out[block..].iter().fold((cells, extent), measure);
-            if extent > MAX_EXTENT as u32 || CROSSING * ((out.len() - first) as u64 + cells) > limit
-            {
+            if past(cells, extent, out.len() - first) {
                 out.truncate(first);
                 return split_lines(points, ends, at, out, limit);
             }
@@ -404,13 +408,12 @@ pub(crate) fn closed_lines<P: Copy>(
         let closing = line(head);
         (cells, extent) = measure((cells, extent), &closing);
         out.push(closing);
+        if past(cells, extent, out.len() - first) {
+            out.truncate(first);
+            return split_lines(points, ends, at, out, limit);
+        }
     }
-    let work = CROSSING * ((out.len() - first) as u64 + cells);
-    if extent <= MAX_EXTENT as u32 && work <= limit {
-        return Some(work);
-    }
-    out.truncate(first);
-    split_lines(points, ends, at, out, limit)
+    Some(CROSSING * ((out.len() - first) as u64 + cells))
 }
 
 /// [`closed_lines`] of polygons with a line to split or past the limit.
