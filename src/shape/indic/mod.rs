@@ -20,8 +20,6 @@ pub mod category;
 pub mod machine;
 mod reorder;
 
-use std::collections::HashMap;
-
 use crate::face::Face;
 use crate::tables::Tag;
 use crate::unicode::props::Script;
@@ -357,22 +355,23 @@ fn consonant_position(
 /// positions their forms give them, broken clusters their dotted
 /// circles, and each consonant, vowel, standalone, and broken syllable
 /// is reordered and has its features enabled ([`reorder::initial`]).
-/// O(n + g × lookups × rules + Σ syllable²), for the g distinct
-/// consonant glyphs the font's forms are tested for, each once, and the
-/// syllables' lengths.
+/// O(n log g + g × (g + lookups × rules) + Σ syllable²), for the g
+/// distinct consonant glyphs the font's forms are tested for, each once,
+/// and the syllables' lengths.
 pub fn initial_reordering(plan: &IndicPlan, glyphs: &RunGlyphs, t: &Tables, buffer: &mut Buffer) {
     if let Some(virama) = glyphs.virama {
-        let mut known: HashMap<u16, Position> = HashMap::new();
+        // The positions found, by consonant glyph.
+        let mut known: Vec<(u16, Position)> = Vec::new();
         for i in 0..buffer.len() {
             if position(&buffer.info[i]) != Position::Base {
                 continue;
             }
             let consonant = buffer.info[i].glyph;
-            let found = match known.get(&consonant) {
-                Some(&found) => found,
-                None => {
+            let found = match known.binary_search_by_key(&consonant, |&(glyph, _)| glyph) {
+                Ok(at) => known[at].1,
+                Err(at) => {
                     let found = consonant_position(plan, t, buffer, consonant, virama);
-                    known.insert(consonant, found);
+                    known.insert(at, (consonant, found));
                     found
                 }
             };
