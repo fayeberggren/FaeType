@@ -272,7 +272,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Error::Size => "picture larger than 4096 pixels a side",
+            Error::Size => "picture larger than 4.096 pixels a side",
             Error::Depth => "groups nested deeper than 64",
             Error::Memory => "picture layers and images over 64 MiB",
             Error::Work => "picture over 2^30 pixel operations",

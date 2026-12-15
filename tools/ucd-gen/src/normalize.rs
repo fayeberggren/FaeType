@@ -91,7 +91,7 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
                 "U+{point:04X}'s decompositions or composites overflow a header"
             ));
         }
-        let offset = u16::try_from(pool.len()).map_err(|_| "the pool passed 65,535 entries")?;
+        let offset = u16::try_from(pool.len()).map_err(|_| "the pool passed 65.535 entries")?;
         offsets[point as usize] = offset;
         pool.push(
             canonical.len() as u32

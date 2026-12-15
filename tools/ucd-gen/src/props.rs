@@ -477,7 +477,7 @@ pub fn generate(ucd: &Ucd, header: &str, case: &[u16]) -> Result<String, String>
         let record: Vec<i64> = field_columns.iter().map(|column| column[point]).collect();
         let next = records.len();
         if next > u16::MAX as usize {
-            return Err("more than 65,536 distinct property records".into());
+            return Err("more than 65.536 distinct property records".into());
         }
         let index = *record_index.entry(record.clone()).or_insert_with(|| {
             records.push(record);

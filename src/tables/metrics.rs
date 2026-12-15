@@ -23,7 +23,7 @@ impl Head {
         }
         let units_per_em = u16_at(data, 18)?;
         if !(16..=16384).contains(&units_per_em) {
-            return Err(Error::Malformed("unitsPerEm outside 16–16384"));
+            return Err(Error::Malformed("unitsPerEm outside 16–16.384"));
         }
         let long_loca = match i16_at(data, 50)? {
             0 => false,
