@@ -242,11 +242,21 @@ impl Hasher for Mix {
 /// in order of their homes, over a power of two of buckets at most half
 /// full. The caller compares keys, so the table holds any entry type and
 /// never hashes one itself.
-#[derive(Debug)]
 pub struct Table<T> {
     /// A power of two of buckets, or none before the first insertion.
     buckets: Vec<Option<(u64, T)>>,
     len: usize,
+}
+
+/// The table's length and buckets only, as [`Seed`]'s leaves the seed out:
+/// its entries' hashes would tell which keys collide.
+impl<T> fmt::Debug for Table<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Table")
+            .field("len", &self.len)
+            .field("buckets", &self.buckets.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> Default for Table<T> {

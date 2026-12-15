@@ -138,7 +138,6 @@ pub struct Slot {
 
 /// An entry of the lookup table: its key's identity ([`Key::lookup`]),
 /// the key, and its slot.
-#[derive(Debug)]
 struct Entry {
     identity: [u64; 2],
     key: Key,

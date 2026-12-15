@@ -7,6 +7,7 @@
 //! of keys per lookup (`crate::lookup`), so runs whose keys collide cost
 //! misses, never longer lookups.
 
+use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -95,7 +96,6 @@ impl Key {
 }
 
 /// An entry and its neighbors in recency order.
-#[derive(Debug)]
 struct Slot {
     hash: u64,
     key: Key,
@@ -104,6 +104,20 @@ struct Slot {
     /// Newer and older slots.
     newer: Option<usize>,
     older: Option<usize>,
+}
+
+/// A slot without its hash, which would tell, with the others', which keys
+/// collide under the cache's seed.
+impl fmt::Debug for Slot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Slot")
+            .field("key", &self.key)
+            .field("run", &self.run)
+            .field("bytes", &self.bytes)
+            .field("newer", &self.newer)
+            .field("older", &self.older)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Shaped runs, most recently used first.
