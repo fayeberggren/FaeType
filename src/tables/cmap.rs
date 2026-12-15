@@ -232,7 +232,8 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<Option<u16>
 /// together are exactly those [`glyph`] maps to a glyph below
 /// `glyph_count`: through U+F000 too for a Symbol subtable, through Mac OS
 /// Roman for a 1/0 one, and for ASCII only for another 1/*. Ranges come in
-/// no order and may overlap; consecutive codes come as one range. A format
+/// no order and may overlap; codes the subtable lists one after another
+/// come as one range, but a 1/0 subtable's characters one by one. A format
 /// 4 segment or format 12 or 13 group starting at or below the end of an
 /// earlier one is read only past that end, as [`glyph`]'s binary search
 /// would rarely reach it, so a malformed subtable cannot make the walk

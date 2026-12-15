@@ -24,8 +24,8 @@
 //! A record keeps its fixed-size fields itself and its strings, lists, and
 //! coverage in [`Records`] that the records of its font file share, or
 //! those of the index cache file it was loaded from, where its methods
-//! read them in place: a scan or a warm start makes no allocation per
-//! face.
+//! read them in place: decoding the cache makes no allocation per face or
+//! file.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -374,7 +374,8 @@ fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
         .unwrap_or([0; N])
 }
 
-/// Records are equal by what they hold, wherever it lies.
+/// Records are equal by what they hold, wherever it lies. O(b) for the b
+/// bytes of their parts.
 impl PartialEq for FaceRecord {
     fn eq(&self, other: &FaceRecord) -> bool {
         self.index == other.index

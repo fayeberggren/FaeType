@@ -149,7 +149,8 @@ impl FileEntry {
     }
 }
 
-/// Files are equal by their paths, sizes, times, and faces' places.
+/// Files are equal by their paths, sizes, times, and faces' places. O(l)
+/// for paths of l bytes.
 impl PartialEq for FileEntry {
     fn eq(&self, other: &FileEntry) -> bool {
         self.path() == other.path()

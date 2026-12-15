@@ -493,8 +493,9 @@ impl Families {
     }
 
     /// The faces filed under `name`'s key, in collection order, of the
-    /// index built from `records`. O(log n + l + k) for n names filed, a
-    /// name of l bytes, and k faces.
+    /// index built from `records`. O(l + log n + l log k) for n names
+    /// filed, k of them sharing `name`'s key hash, and names of l bytes,
+    /// as only names of equal hashes compare their keys.
     pub fn get(&self, records: &[FaceRecord], name: &str) -> &[FaceId] {
         let query = key_source(name);
         let query_hash = key_hash(key_bytes(&query));
@@ -749,8 +750,9 @@ impl FontCollection {
         pattern
     }
 
-    /// The faces filed under `family`, in collection order. O(log n) for
-    /// the family index's n names.
+    /// The faces filed under `family`, in collection order. O(l + log n +
+    /// l log k) for the family index's n names, k of them sharing
+    /// `family`'s key hash, and names of l bytes.
     pub fn family(&self, family: &str) -> &[FaceId] {
         self.families.get(self.records(), family)
     }
