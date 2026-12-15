@@ -470,10 +470,6 @@ impl Face {
         self.bytes(&self.tables.hvar).map(var::Metrics::checked)
     }
 
-    fn vmtx(&self) -> Option<Metrics<'_>> {
-        Metrics::new(self.bytes(&self.tables.vmtx)?, self.vhea?.metrics).ok()
-    }
-
     /// Logs an outline failure once per face.
     fn log_once(&self, glyph: u16, error: Error) {
         if !self.logged.swap(true, Ordering::Relaxed) {
@@ -954,20 +950,23 @@ impl FaceInstance {
         (f32::from(value) + delta).clamp(-limit, limit)
     }
 
+    #[inline(always)]
     fn glyf_source(&self) -> Option<glyf::Source<'_>> {
         let face = &self.0.face;
         let Outlines::Glyf { long_loca } = face.outlines else {
             return None;
         };
+        // The face's bytes once, rather than once a table.
+        let data: &[u8] = &face.data;
+        let table = |range: &Option<Range<usize>>| range.clone().map(|range| &data[range]);
+        let vmtx = table(&face.tables.vmtx).zip(face.vhea);
         Some(glyf::Source {
-            glyf: face.bytes(&face.tables.glyf)?,
-            loca: Loca::new(face.bytes(&face.tables.loca)?, long_loca, face.glyph_count).ok()?,
-            hmtx: face.hmtx(),
-            vmtx: face.vmtx(),
+            glyf: table(&face.tables.glyf)?,
+            loca: Loca::new(table(&face.tables.loca)?, long_loca, face.glyph_count).ok()?,
+            hmtx: Metrics::checked(&data[face.tables.hmtx.clone()], face.hhea.metrics),
+            vmtx: vmtx.and_then(|(vmtx, vhea)| Metrics::new(vmtx, vhea.metrics).ok()),
             vertical: (face.hhea.ascender, face.hhea.descender),
-            gvar: face
-                .bytes(&face.tables.gvar)
-                .and_then(|t| Gvar::new(t, face.fvar.axes.len()).ok()),
+            gvar: table(&face.tables.gvar).and_then(|t| Gvar::new(t, face.fvar.axes.len()).ok()),
         })
     }
 
