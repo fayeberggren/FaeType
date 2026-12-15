@@ -887,6 +887,19 @@ fn rescans_read_only_added_and_changed_files() {
     assert_eq!(found.family("Delta").len(), 1);
 }
 
+/// Bit 63 of one word and bit 28 of the next, a change that leaves the
+/// state alone where each step multiplies and rotates, change the checksum.
+#[test]
+fn checksums_two_changed_words_apart() {
+    let bytes = |words: [u64; 2]| words.map(u64::to_le_bytes).concat();
+    let words = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+    let changed = [words[0] ^ 1 << 63, words[1] ^ 1 << 28];
+    assert_ne!(
+        cache::checksum(&bytes(words)),
+        cache::checksum(&bytes(changed))
+    );
+}
+
 #[test]
 fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
     let root = TempDir::new("cache");

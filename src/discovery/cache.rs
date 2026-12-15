@@ -46,7 +46,7 @@ const MAX_NAME: usize = 255;
 
 /// The cache format, in the file name and the header; a change to what
 /// the file holds increments it.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 
@@ -199,17 +199,18 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
     out
 }
 
-/// The payload's checksum: each 8-byte little-endian word, the last
-/// padded with zeros, is xored into the state, which is then multiplied by
-/// an odd constant and rotated. Each step is a bijection of the state, so
-/// a change to any one word changes the result, and changes to several
-/// leave it alone with odds of 2⁻⁶⁴, at half an instruction a byte. O(n)
-/// for n bytes.
+/// The payload's checksum: each 8-byte little-endian word, the last padded
+/// with zeros, is xored into the state, and the 128-bit product of that
+/// and an odd constant becomes the state, its high half xored onto its low
+/// half. The product's carries make how a changed word moves the state
+/// depend on the data, so no change of several words cancels out for
+/// every payload. It detects corruption, not a crafted file; the decoder
+/// checks every value either way. About five instructions per 8 bytes.
+/// O(n) for n bytes.
 pub(crate) fn checksum(payload: &[u8]) -> u64 {
     let step = |state: u64, word: u64| {
-        (state ^ word)
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            .rotate_left(29)
+        let product = u128::from(state ^ word) * 0x9e37_79b9_7f4a_7c15;
+        product as u64 ^ (product >> 64) as u64
     };
     let mut words = payload.chunks_exact(8);
     let mut state = (&mut words).fold(0x243f_6a88_85a3_08d3, |state, word| {
