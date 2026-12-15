@@ -422,6 +422,19 @@ pub fn device(data: &[u8], ppem: u16, upem: u16, store: Option<&Store>, scalars:
     device_delta(data, ppem, upem, store, scalars).unwrap_or(0.0)
 }
 
+/// The bytes of the device or variation index table at the start of
+/// `data`: its 6-byte header, and for a hinting table of format 1, 2, or
+/// 3 its 16-bit words of 2-, 4-, or 8-bit deltas; `None` when its header
+/// does not fit. O(1).
+pub fn device_size(data: &[u8]) -> Option<usize> {
+    let (start, end) = (u16_at(data, 0).ok()?, u16_at(data, 2).ok()?);
+    let words = match u16_at(data, 4).ok()? {
+        format @ 1..=3 if start <= end => usize::from((end - start) >> (4 - format)) + 1,
+        _ => 0,
+    };
+    Some(6 + 2 * words)
+}
+
 /// [`device`], failing on a read past the table. O(r).
 fn device_delta(
     data: &[u8],

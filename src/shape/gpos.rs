@@ -7,7 +7,7 @@
 //! are in font units; an anchor's contour point (format 2) is not read,
 //! as no outline is hinted, so its coordinates apply.
 
-use crate::tables::layout::{flag, offset16};
+use crate::tables::layout::{device_size, flag, offset16};
 use crate::tables::{Result, from, i16_at, round, slice, u16_at};
 
 use super::accel::LookupInfo;
@@ -381,24 +381,36 @@ fn apply_pair(context: &mut Context, pair: PairValues, second: usize) {
 }
 
 /// The anchor at `data`, in font units: its coordinates, with format 3's
-/// device deltas. O(1) plus the deltas.
-fn anchor(context: &Context, data: &[u8]) -> (f32, f32) {
-    let read = || -> Result<(f32, f32)> {
-        let format = u16_at(data, 0)?;
-        let x = f32::from(i16_at(data, 2)?);
-        let y = f32::from(i16_at(data, 4)?);
-        match format {
-            1 | 2 => Ok((x, y)),
-            3 if context.t.use_devices() => {
-                let dx = context.t.device(data, u16_at(data, 6)?);
-                let dy = context.t.device(data, u16_at(data, 8)?);
-                Ok((x + dx, y + dy))
-            }
-            3 => Ok((x, y)),
-            _ => Ok((0.0, 0.0)),
-        }
+/// device deltas, and the origin for a format OpenType does not define;
+/// `None`, so that nothing attaches, when it or a device table of it
+/// does not fit its data, which HarfBuzz checks as it reads it. O(1) plus
+/// the deltas.
+fn anchor(context: &Context, data: &[u8]) -> Option<(f32, f32)> {
+    let size = match u16_at(data, 0).ok()? {
+        1 => 6,
+        2 => 8,
+        3 => 10,
+        _ => return Some((0.0, 0.0)),
     };
-    read().unwrap_or((0.0, 0.0))
+    data.get(..size)?;
+    let x = f32::from(i16_at(data, 2).ok()?);
+    let y = f32::from(i16_at(data, 4).ok()?);
+    if size < 10 {
+        return Some((x, y));
+    }
+    let device = |at: usize| -> Option<f32> {
+        let offset = u16_at(data, at).ok()?;
+        if offset != 0 {
+            let table = data.get(usize::from(offset)..)?;
+            table.get(..device_size(table)?)?;
+        }
+        Some(if context.t.use_devices() {
+            context.t.device(data, offset)
+        } else {
+            0.0
+        })
+    };
+    Some((x + device(6)?, y + device(8)?))
 }
 
 /// Type 3: joins the exit anchor of the glyph before to the current
@@ -435,10 +447,15 @@ fn cursive(context: &mut Context, data: &[u8]) -> Result<bool> {
     if exit == 0 {
         return Ok(false);
     }
+    let at = |offset: u16| {
+        data.get(usize::from(offset)..)
+            .and_then(|at| anchor(context, at))
+    };
+    let (Some((exit_x, exit_y)), Some((entry_x, entry_y))) = (at(exit), at(entry)) else {
+        return Ok(false);
+    };
     let j = idx;
     context.buffer.unsafe_to_break(i, j + 1);
-    let (exit_x, exit_y) = anchor(context, from(data, usize::from(exit))?);
-    let (entry_x, entry_y) = anchor(context, from(data, usize::from(entry))?);
     let direction = context.buffer.direction;
     let pos = &mut context.buffer.pos;
     match direction {
@@ -531,12 +548,16 @@ fn cross_offset(pos: &[Position], mut at: usize) -> i32 {
 }
 
 /// Attaches the current mark to the glyph at `base` by the mark anchor
-/// at `mark_anchor` and the base anchor at `base_anchor`. O(chain).
+/// at `mark_anchor` and the base anchor at `base_anchor`; false, changing
+/// nothing, when either does not fit. O(chain).
 fn attach_mark(context: &mut Context, mark_anchor: &[u8], base_anchor: &[u8], base: usize) -> bool {
+    let (Some((mark_x, mark_y)), Some((base_x, base_y))) =
+        (anchor(context, mark_anchor), anchor(context, base_anchor))
+    else {
+        return false;
+    };
     let idx = context.buffer.idx;
     context.buffer.unsafe_to_break(base, idx + 1);
-    let (mark_x, mark_y) = anchor(context, mark_anchor);
-    let (base_x, base_y) = anchor(context, base_anchor);
     let offset = cross_offset(&context.buffer.pos, base);
     let chain = base as i64 - idx as i64;
     let pos = &mut context.buffer.pos[idx];
@@ -577,9 +598,9 @@ fn mark_array(
     }
     let at = 2 + 4 * usize::from(mark_index);
     let class = u16_at(marks, at)?;
-    // A null anchor offset is an anchor at the origin.
+    // A null anchor offset is HarfBuzz's null anchor, at the origin.
     let mark_anchor = match u16_at(marks, at + 2)? {
-        0 => &[][..],
+        0 => &[0; 6][..],
         offset => from(marks, usize::from(offset))?,
     };
     if row >= anchors.rows || class >= anchors.classes {

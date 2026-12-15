@@ -800,6 +800,68 @@ fn cursive_attachment_joins_exit_to_entry() {
     assert_eq!(shaped[1].3, [0, 50]);
 }
 
+#[test]
+fn anchors_that_do_not_fit_attach_nothing() {
+    // HarfBuzz 15.2.0, run as a black box, attaches no mark by a base
+    // anchor cut short or whose device table is, and joins nothing by a
+    // cursive anchor cut short; an anchor of a format OpenType does not
+    // define is at the origin. Mark-to-base of U+0301 (28) at (50, 0) on
+    // 'a' by the anchor `base`, which ends the table:
+    let marked = |base: &[u8]| {
+        let (marks, bases) = (coverage1(&[28]), coverage1(&[1]));
+        let mut mark_array = Bytes::default();
+        mark_array.u16(1).u16(0).u16(6).bytes(&anchor(50, 0));
+        let at = 12 + marks.len() + bases.len();
+        let mut mark_base = Bytes::default();
+        mark_base
+            .u16(1)
+            .u16(12)
+            .u16((12 + marks.len()) as u16)
+            .u16(1)
+            .u16(at as u16)
+            .u16((at + mark_array.len()) as u16);
+        mark_base.bytes(&marks).bytes(&bases).bytes(&mark_array.0);
+        mark_base.u16(1).u16(4).bytes(base);
+        let gpos = layout_table(&[(b"mark", &[0])], &[], &[lookup(4, vec![mark_base.0])]);
+        let classes = gdef(&[(1, 27, 1), (28, 29, 3)]);
+        run(
+            &face(&[(b"GPOS", gpos), (b"GDEF", classes)]),
+            "a\u{301}",
+            &[],
+        )[1]
+        .3
+    };
+    let back = i32::from(advance(1));
+    assert_eq!(marked(&anchor(300, 700)), [300 - 50 - back, 700]);
+    assert_eq!(marked(&anchor(300, 700)[..4]), [0, 0]);
+    // Format 3 with a device table of sizes 10 to 17, one word of deltas.
+    let mut device = Bytes::default();
+    device.u16(3).i16(300).i16(700).u16(10).u16(0);
+    device.u16(10).u16(17).u16(1);
+    assert_eq!(marked(&device.0), [0, 0]);
+    device.u16(0);
+    assert_eq!(marked(&device.0), [300 - 50 - back, 700]);
+    let mut unknown = Bytes::default();
+    unknown.u16(4).i16(300).i16(700);
+    assert_eq!(marked(&unknown.0), [-50 - back, 0]);
+    // Cursive attachment of 'a' to 'a' by the exit anchor `exit`, which
+    // ends the table.
+    let joined = |exit: &[u8]| {
+        let cov = coverage1(&[1]);
+        let mut cursive = Bytes::default();
+        let anchors = 6 + 4 + cov.len();
+        cursive.u16(1).u16(10).u16(1);
+        cursive.u16(anchors as u16).u16((anchors + 6) as u16);
+        cursive.bytes(&cov).bytes(&anchor(0, 0)).bytes(exit);
+        let gpos = layout_table(&[(b"curs", &[0])], &[], &[lookup(3, vec![cursive.0])]);
+        run(&face(&[(b"GPOS", gpos)]), "aa", &[])
+    };
+    assert_eq!(joined(&anchor(200, 50))[0].2, 200);
+    let shaped = joined(&anchor(200, 50)[..4]);
+    assert_eq!(shaped[0].2, back);
+    assert_eq!(shaped[1].3, [0, 0]);
+}
+
 /// A face without `GPOS` whose `kern` table kerns 'a' 'v' by −40.
 fn kern_table_face() -> FaceInstance {
     let mut pairs = Bytes::default();
