@@ -399,8 +399,10 @@ impl Baselines {
     /// baseline tag registry derives it for a CJK face; the character
     /// face's top as far below the em box's top as its bottom lies above
     /// the em box's bottom (the registry). The dominant baseline is the
-    /// own record's default baseline, else `dominant`. O(log t + r) per
-    /// baseline for t baseline tags and the delta set's r regions.
+    /// record's default baseline, so for a script the table does not list
+    /// the default script's, as OpenType lays such a script out by the
+    /// font-wide information; else `dominant`. O(log t + r) per baseline
+    /// for t baseline tags and the delta set's r regions.
     pub fn new(
         own: Option<BaseScript>,
         default_script: Option<BaseScript>,
@@ -426,7 +428,7 @@ impl Baselines {
         {
             *ink_over = Some(top - (face_bottom - bottom));
         }
-        let dominant = own
+        let dominant = record
             .and_then(|r| r.default_baseline())
             .and_then(Baseline::from_tag)
             .unwrap_or(dominant);
@@ -1238,9 +1240,9 @@ pub(crate) mod tests {
         assert_eq!(han.alphabetic(), 0.0);
         assert_eq!(han.get(Baseline::IdeographicInkUnder), None);
         let dflt_only = Baselines::new(None, dflt, Baseline::Hanging, 1000.0, None);
-        // The default script's record gives values, not the dominant
-        // baseline.
-        assert_eq!(dflt_only.dominant, Baseline::Hanging);
+        // The default script's record gives a script it serves both its
+        // coordinates and its dominant baseline.
+        assert_eq!(dflt_only.dominant, Baseline::IdeographicUnder);
         assert_eq!(dflt_only.get(Baseline::IdeographicInkUnder), Some(-74.0));
         assert_eq!(dflt_only.get(Baseline::IdeographicInkOver), Some(834.0));
         assert_eq!(dflt_only.get(Baseline::Hanging), None);
@@ -1302,10 +1304,10 @@ pub(crate) mod tests {
         assert_eq!(devanagari.dominant, Baseline::Hanging);
         assert_eq!(devanagari.get(Baseline::Hanging), Some(600.0));
         assert_eq!(devanagari.get(Baseline::IdeographicUnder), None);
-        // Cyrillic reads `DFLT`'s coordinates, at half size, keeping its
-        // own dominant baseline.
+        // Cyrillic, which the table does not list, reads `DFLT`'s
+        // coordinates, at half size, and its dominant baseline.
         let cyrillic = instance.baselines(Script::Cyrillic, 500.0);
-        assert_eq!(cyrillic.dominant, Baseline::Alphabetic);
+        assert_eq!(cyrillic.dominant, Baseline::IdeographicUnder);
         assert_eq!(cyrillic.get(Baseline::IdeographicUnder), Some(-60.0));
         assert_eq!(cyrillic.get(Baseline::IdeographicOver), Some(440.0));
         assert_eq!(

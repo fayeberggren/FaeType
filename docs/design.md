@@ -126,13 +126,20 @@ horizontal text, each a height in pixels above the glyph origin, or none:
 | Ideographic ink over (`icft`) | Else as far below the em box's top as `icfb` lies above its bottom (the registry) |
 | Hanging, ideographic ink under, math (`hang`, `icfb`, `math`) | `BASE` only |
 
-Its dominant baseline, the one the script's glyphs align by, is its own
-record's default baseline, else hanging for Devanagari, Bengali,
-Gurmukhi, and Tibetan, the scripts whose hanging baseline CSS Inline 3
-(A.2) measures; the ideographic em box's bottom for CSS Text 3's block
-scripts (Bopomofo, Han, Hangul, Hiragana, Katakana, Yi), among them those
-whose initial letters CSS Inline 3 aligns by ideographic baselines (Han,
-Hangul, Kana, Yi); and alphabetic otherwise.
+Its dominant baseline, the one the script's glyphs align by, is the
+default baseline of the record it reads, so for a script `BASE` does not
+list the `DFLT` record's, the font-wide information OpenType lays such a
+script out by. Without one, it comes from the script. CSS Inline 3 sets no
+dominant baseline per script: its `dominant-baseline: auto` is
+alphabetic for all horizontal text. FæType's choice follows the `BASE`
+chapter's examples, where the hanging baseline is Devanagari's default,
+the ideographic one Han's, and the roman one Latin's and Cyrillic's, and
+the baseline tag registry, whose hanging baseline is that of Tibetan and
+similar scripts: hanging for Devanagari, Bengali, Gurmukhi, and Tibetan,
+the scripts whose hanging baseline CSS Inline 3 (A.2) knows how to
+measure; the ideographic em box's bottom for CSS Text 3's block scripts
+(Bopomofo, Han, Hangul, Hiragana, Katakana, Yi); and alphabetic
+otherwise.
 
 `morx`, Apple's glyph metamorphosis table, is read for faces without `GSUB`:
 its rearrangement, contextual, ligature, noncontextual, and insertion

@@ -628,13 +628,15 @@ pub struct GlyphRaster {
     pub overlap: bool,
 }
 
-/// The baseline `script`'s glyphs align by where `BASE` names none:
+/// The baseline `script`'s glyphs align by where `BASE` names none, as
+/// the `BASE` chapter's examples make the hanging baseline Devanagari's
+/// default, the ideographic one Han's, and the roman one Latin's, and
+/// the baseline tag registry's hanging baseline is that of Tibetan and
+/// similar scripts (CSS Inline 3 sets no dominant baseline per script):
 /// hanging for Devanagari, Bengali, Gurmukhi, and Tibetan, whose hanging
 /// baseline CSS Inline 3 (A.2) measures; the ideographic em box's bottom
 /// for CSS Text 3's block scripts (Bopomofo, Han, Hangul, Hiragana,
-/// Katakana, Yi), as CSS Inline 3 aligns initial letters of Han, Hangul,
-/// Kana, and Yi by their ideographic baselines; alphabetic for the rest.
-/// O(1).
+/// Katakana, Yi); alphabetic for the rest. O(1).
 pub fn dominant_baseline(script: Script) -> Baseline {
     match script {
         Script::Devanagari | Script::Bengali | Script::Gurmukhi | Script::Tibetan => {

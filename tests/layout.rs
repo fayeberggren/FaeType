@@ -708,8 +708,9 @@ fn expect(failures: &mut Vec<String>, what: &str, found: f32, want: f32) {
 /// with Latin and Devanagari and no `BASE`. A Han run after Latin text
 /// moves so its em box's bottom meets Source Sans's, at one size and at
 /// twice it, and the line's ascent and descent follow it; after Han text
-/// the Latin run stays on the baseline, as each run aligns by its own
-/// dominant baseline in the dominant run's table; Devanagari, whose
+/// the Latin run, and the digits Source Sans draws there, stay on the
+/// baseline, as each run aligns by its own dominant baseline in the
+/// dominant run's table; Devanagari, whose
 /// hanging baseline no face gives, stays on the alphabetic baseline, after
 /// Latin text and before it. O(1).
 fn baselines(fonts: &Path) -> Option<Result<String, String>> {
@@ -771,8 +772,11 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
         );
     }
     // Han first: its table's em box bottom is base.ttf's, and the Latin
-    // run, aligning by its alphabetic baseline, stays.
-    let text = "\u{904d} Ab";
+    // run, aligning by its alphabetic baseline, stays, as do the space and
+    // digits after the Han character, of Han script in Source Sans, which
+    // lists no Han record and so aligns them by its DFLT record's
+    // alphabetic baseline.
+    let text = "\u{904d} 12 Ab 12";
     let layout = ParagraphLayout::new(
         text,
         &spans(text, &[&sans, &han], 100.0),
@@ -794,14 +798,12 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
         -12.0,
     );
     for (c, y) in glyph_ys(&layout, text) {
-        if c != ' ' {
-            expect(
-                &mut failures,
-                &format!("Han first: {c:?}"),
-                y - line.baseline,
-                0.0,
-            );
-        }
+        expect(
+            &mut failures,
+            &format!("Han first: {c:?}"),
+            y - line.baseline,
+            0.0,
+        );
     }
     // Devanagari and Latin, in one face and in two, either first.
     for (text, chain, dominant) in [
