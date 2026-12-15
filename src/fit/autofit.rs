@@ -60,7 +60,7 @@
 //!    so at most a pixel.
 
 use super::globals::ScaledStyle;
-use super::points::{DEPTH, Points, next, previous};
+use super::points::{DEPTH, Points, curve_extrema, next, previous};
 use super::{on_grid, place_from, place_stem, round, stem_width, within_a_pixel};
 
 const NONE: u32 = u32::MAX;
@@ -90,7 +90,8 @@ pub struct Segment {
     pub pos: f32,
     min: f32,
     max: f32,
-    /// 1 when the ink lies below it, the top of a feature; −1 above.
+    /// 1 when the ink lies below it, the top of a feature; −1 above; 0
+    /// for a curve or tip whose way along x is not a number.
     pub dir: i8,
     pub round: bool,
     /// A pointed tip, which aligns only to a blue zone.
@@ -202,34 +203,153 @@ pub fn stem_heights(
     }
 }
 
-/// The signed area of `points`' polygon of all its points, positive when
-/// anticlockwise in y-up coordinates. O(p).
-fn area(points: &Points) -> f32 {
-    let mut sum = 0.0;
-    for contour in &points.contours {
-        let (x, y) = (&points.x[contour.clone()], &points.y[contour.clone()]);
-        // Each point with the next, then the last with the first.
-        for (((xi, yi), xj), yj) in x.iter().zip(y).zip(&x[1..]).zip(&y[1..]) {
-            sum += xi * yj - xj * yi;
-        }
-        if let (Some(&xi), Some(&yi), Some(&xj), Some(&yj)) =
-            (x.last(), y.last(), x.first(), y.first())
-        {
-            sum += xi * yj - xj * yi;
-        }
-    }
-    sum / 2.0
-}
-
 /// How a step by `dx` and `dy` runs: 1 rightward or −1 leftward along
 /// the x axis, 2 when it does not move, and 0 otherwise. O(1).
 #[inline(always)]
 fn step(dx: f32, dy: f32) -> i8 {
-    let still = dx == 0.0 && dy == 0.0;
+    let still = (dx == 0.0) & (dy == 0.0);
     let flat = dy.abs() * FLAT_SLOPE <= dx.abs();
     let along = if dx > 0.0 { 1 } else { -1 };
     let way = if flat { along } else { 0 };
     if still { 2 } else { way }
+}
+
+/// The signed area of `points`' polygon of all its points, positive when
+/// anticlockwise in y-up coordinates, and the lowest and highest y of its
+/// on-curve points. O(p).
+fn area_and_bounds(points: &Points) -> (f32, Option<(f32, f32)>) {
+    let mut sum = 0.0;
+    // Each comparison keeps the lower or higher y as `min` and `max` do,
+    // passing over NaN.
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut bound = |y: f32, on: bool| {
+        let (below, above) = if on { (y, y) } else { (low, high) };
+        low = if below < low { below } else { low };
+        high = if above > high { above } else { high };
+    };
+    for contour in &points.contours {
+        let (x, y) = (&points.x[contour.clone()], &points.y[contour.clone()]);
+        let on = &points.on[contour.clone()];
+        // Each point with the next, then the last with the first.
+        let pairs = x.iter().zip(&x[1..]).zip(y.iter().zip(&y[1..]));
+        for (((&x0, &x1), (&y0, &y1)), &on) in pairs.zip(on) {
+            sum += x0 * y1 - x1 * y0;
+            bound(y0, on);
+        }
+        if let (Some(&x0), Some(&y0), Some(&x1), Some(&y1), Some(&on)) =
+            (x.last(), y.last(), x.first(), y.first(), on.last())
+        {
+            sum += x0 * y1 - x1 * y0;
+            bound(y0, on);
+        }
+    }
+    (sum / 2.0, (low <= high).then_some((low, high)))
+}
+
+/// How each step of a contour of `x` and `y` runs ([`step`]) into `ways`,
+/// from each point to the next, then from the last to the first, in a
+/// loop the compiler vectorises. O(n) for its n points.
+fn steps(x: &[f32], y: &[f32], ways: &mut Vec<i8>) {
+    ways.clear();
+    ways.resize(x.len(), 0);
+    let pairs = x.iter().zip(&x[1..]).zip(y.iter().zip(&y[1..]));
+    for (way, ((&x0, &x1), (&y0, &y1))) in ways.iter_mut().zip(pairs) {
+        *way = step(x1 - x0, y1 - y0);
+    }
+    if let (Some(&x0), Some(&y0), Some(&x1), Some(&y1), Some(way)) =
+        (x.last(), y.last(), x.first(), y.first(), ways.last_mut())
+    {
+        *way = step(x1 - x0, y1 - y0);
+    }
+}
+
+/// Takes a point at `x` and `y`, on the curve when `on`, into a run
+/// whose ink lies on side `dir`: its extent along x from `min` to `max`,
+/// and `pos`, its outermost on-curve y away from its ink, NaN before one.
+/// O(1).
+#[inline(always)]
+fn take((x, y, on): (f32, f32, bool), dir: f32, min: &mut f32, max: &mut f32, pos: &mut f32) {
+    *min = min.min(x);
+    *max = max.max(x);
+    if on && (pos.is_nan() || dir * (y - *pos) > 0.0) {
+        *pos = y;
+    }
+}
+
+/// The runs of `contour` of `points`, its index and its points, as
+/// segments onto `segments`, from step `start` of the contour's steps
+/// `ways`: maximal runs of steps one way along the x axis, a still step
+/// joining the run before it, `flip` turning a run's way into the side its
+/// ink lies on. Each point's entry of `member`, the contour's, names the
+/// last segment holding it. O(n) for its n points.
+fn runs(
+    points: &Points,
+    (index, contour): (usize, &std::ops::Range<usize>),
+    (ways, start): (&[i8], usize),
+    flip: i8,
+    segments: &mut Vec<Segment>,
+    member: &mut [u32],
+) {
+    let (x, y) = (&points.x[contour.clone()], &points.y[contour.clone()]);
+    let on = &points.on[contour.clone()];
+    let point = |p: usize| (x[p], y[p], on[p]);
+    let n = ways.len();
+    // The open run: its way, 0 when none is open, its first and last
+    // points, the side its ink lies on, its extent along x, and its
+    // position.
+    let mut way = 0;
+    let (mut first, mut last, mut dir) = (0, 0, 0.0);
+    let (mut min, mut max, mut pos) = (0.0, 0.0, 0.0);
+    let close = |segments: &mut Vec<Segment>,
+                 (first, last): (usize, usize),
+                 way: i8,
+                 (min, max, pos): (f32, f32, f32)| {
+        segments.push(Segment {
+            contour: index as u32,
+            first: (contour.start + first) as u32,
+            last: (contour.start + last) as u32,
+            pos,
+            min,
+            max,
+            dir: way * flip,
+            round: !on[first] && !on[last],
+            tip: false,
+            best: NONE,
+            link: NONE,
+            serif: NONE,
+            edge: NONE,
+        });
+    };
+    // Each step from `start` on, cyclically: from `start` to the last,
+    // then from the first to `start`, from point `k` to the next.
+    for (from, to) in [(start, n), (0, start)] {
+        for (k, &this) in (from..to).zip(&ways[from..to]) {
+            if this == 0 {
+                if way != 0 {
+                    close(segments, (first, last), way, (min, max, pos));
+                    way = 0;
+                }
+                continue;
+            }
+            if this != 2 && this != way {
+                if way != 0 {
+                    close(segments, (first, last), way, (min, max, pos));
+                }
+                (way, first, dir) = (this, k, f32::from(this * flip));
+                (min, max, pos) = (f32::MAX, f32::MIN, f32::NAN);
+                take(point(k), dir, &mut min, &mut max, &mut pos);
+                member[k] = segments.len() as u32;
+            }
+            if way != 0 {
+                last = if k + 1 < n { k + 1 } else { 0 };
+                take(point(last), dir, &mut min, &mut max, &mut pos);
+                member[last] = segments.len() as u32;
+            }
+        }
+    }
+    if way != 0 {
+        close(segments, (first, last), way, (min, max, pos));
+    }
 }
 
 /// The segments of `points` into `scratch.segments`, curves whose
@@ -244,26 +364,18 @@ fn segments(points: &Points, shallow: f32, zoned: &dyn Fn(f32) -> bool, scratch:
         ..
     } = scratch;
     segments.clear();
+    member.clear();
+    member.resize(points.len(), NONE);
+    let (area, mut bounds) = area_and_bounds(points);
     // TrueType's outer contours run clockwise, so their tops run right;
     // PostScript's run the other way.
-    let flip: i8 = if area(points) > 0.0 { -1 } else { 1 };
+    let flip: i8 = if area > 0.0 { -1 } else { 1 };
     for (index, contour) in points.contours.iter().enumerate() {
-        let n = contour.len();
-        if n < 2 {
+        if contour.len() < 2 {
             continue;
         }
-        // How each step runs, from each point to the next, the last to the
-        // first.
         let (x, y) = (&points.x[contour.clone()], &points.y[contour.clone()]);
-        ways.clear();
-        let after = x[1..].iter().zip(&y[1..]);
-        ways.extend(
-            x.iter()
-                .zip(y)
-                .zip(after)
-                .map(|((x0, y0), (x1, y1))| step(x1 - x0, y1 - y0)),
-        );
-        ways.push(step(x[0] - x[n - 1], y[0] - y[n - 1]));
+        steps(x, y, ways);
         let ways = &ways[..];
         // Start at a step that ends any run before it: a turn off the
         // axis, or a reversal along it, the way before the first step
@@ -274,63 +386,40 @@ fn segments(points: &Points, shallow: f32, zoned: &dyn Fn(f32) -> bool, scratch:
             2 => false,
             this => way.replace(this).is_some_and(|before| before != this),
         });
-        let Some(start) = start else {
-            continue;
-        };
-        // A run's first and last points, and its way.
-        let mut run: Option<(usize, usize, i8)> = None;
-        let mut close = |run: &mut Option<(usize, usize, i8)>| {
-            if let Some((first, last, way)) = run.take() {
-                segments.push(segment(points, index, contour, first, last, way * flip));
-            }
-        };
-        for k in (start..n).chain(0..start) {
-            let a = contour.start + k;
-            let b = if k + 1 < n { a + 1 } else { contour.start };
-            match (ways[k], &mut run) {
-                (0, _) => close(&mut run),
-                (2, Some((_, last, _))) => *last = b,
-                (2, None) => {}
-                (this, Some((_, last, way))) if *way == this => *last = b,
-                (this, _) => {
-                    close(&mut run);
-                    run = Some((a, b, this));
-                }
-            }
+        if let Some(start) = start {
+            let member = &mut member[contour.clone()];
+            runs(
+                points,
+                (index, contour),
+                (ways, start),
+                flip,
+                segments,
+                member,
+            );
         }
-        close(&mut run);
     }
+    // The outline's lowest and highest y, of its on-curve points and its
+    // curves' extrema, found once.
+    extrema.clear();
+    for (index, contour) in points.contours.iter().enumerate() {
+        curve_extrema(points, contour, |y, way, depth, first, last| {
+            let (low, high) = bounds.get_or_insert((y, y));
+            (*low, *high) = (low.min(y), high.max(y));
+            extrema.push(Extremum {
+                contour: index as u32,
+                y,
+                way,
+                depth,
+                first: first as u32,
+                last: last as u32,
+            });
+        });
+    }
+    let (low, high) = bounds.unwrap_or((0.0, 0.0));
     // A curve with an extremum inside joins a run of its direction holding
     // one of its points when the extremum lies beyond the run, which then
     // lies at it; a run holding one of its control points takes it in
     // anyway; otherwise the curve is its own segment.
-    member.clear();
-    member.resize(points.len(), NONE);
-    for (index, segment) in segments.iter().enumerate() {
-        let contour = &points.contours[segment.contour as usize];
-        let mut point = segment.first as usize;
-        loop {
-            member[point] = index as u32;
-            if point == segment.last as usize {
-                break;
-            }
-            point = next(point, contour);
-        }
-    }
-    // The outline's lowest and highest y, and its curves' extrema, found
-    // once.
-    extrema.clear();
-    let bounds = points.y_bounds_and_extrema(|contour, y, way, depth, first, last| {
-        extrema.push(Extremum {
-            contour: contour as u32,
-            y,
-            way,
-            depth,
-            first: first as u32,
-            last: last as u32,
-        });
-    });
-    let (low, high) = bounds.unwrap_or((0.0, 0.0));
     for extremum in extrema.iter() {
         let Extremum {
             contour: index,

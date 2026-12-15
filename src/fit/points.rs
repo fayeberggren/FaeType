@@ -131,30 +131,18 @@ impl Points {
     /// The lowest and highest y of the outline the points draw: of its
     /// on-curve points and its curves' extrema. O(n).
     pub fn y_bounds(&self) -> Option<(f32, f32)> {
-        self.y_bounds_and_extrema(|_, _, _, _, _, _| {})
-    }
-
-    /// [`Points::y_bounds`], calling `each` with each extremum's contour
-    /// index and what [`curve_extrema`] gives for it. O(n).
-    pub fn y_bounds_and_extrema(
-        &self,
-        mut each: impl FnMut(usize, f32, f32, f32, usize, usize),
-    ) -> Option<(f32, f32)> {
         let mut bounds: Option<(f32, f32)> = None;
         let mut grow = |y: f32| {
             let (low, high) = bounds.get_or_insert((y, y));
             *low = low.min(y);
             *high = high.max(y);
         };
-        for (index, contour) in self.contours.iter().enumerate() {
+        for contour in &self.contours {
             let (ys, on) = (&self.y[contour.clone()], &self.on[contour.clone()]);
             for (&y, _) in ys.iter().zip(on).filter(|&(_, &on)| on) {
                 grow(y);
             }
-            curve_extrema(self, contour, |y, way, depth, first, last| {
-                grow(y);
-                each(index, y, way, depth, first, last);
-            });
+            curve_extrema(self, contour, |y, _, _, _, _| grow(y));
         }
         bounds
     }
