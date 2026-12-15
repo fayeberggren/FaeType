@@ -1261,6 +1261,37 @@ fn searches_are_kept_only_for_data_that_reaches_the_tables_end() {
 }
 
 #[test]
+fn device_tables_that_do_not_fit_add_nothing() {
+    use super::accel::{Found, GPOS};
+    use super::apply::Tables;
+    use crate::tables::layout::Gdef;
+
+    // HarfBuzz 15.2.0, run as a black box at 12 pixels per em, adds a
+    // value record's device delta only when its whole table fits: sizes
+    // 10 to 25 in 2-bit deltas take two words, the first giving +1 pixel
+    // at 12.
+    let mut data = Bytes::default();
+    data.u16(0).u16(10).u16(25).u16(1).u16(0x0400).u16(0);
+    let found = Found::default();
+    let delta = |data: &[u8]| {
+        let t = Tables {
+            which: GPOS,
+            data,
+            lookups: &[],
+            gdef: Gdef::default(),
+            found: &found,
+            store: None,
+            scalars: &[],
+            ppem: 12,
+            upem: 1000,
+        };
+        t.device(data, 2)
+    };
+    assert_eq!(delta(&data.0), 83.0);
+    assert_eq!(delta(&data.0[..data.len() - 2]), 0.0);
+}
+
+#[test]
 fn would_apply_matches_whole_sequences_with_or_without_context() {
     use super::accel::GSUB;
     use super::apply::Tables;
