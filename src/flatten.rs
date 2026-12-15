@@ -134,9 +134,7 @@ pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) ->
             }
             Command::Line(p) => {
                 flattener.ensure();
-                let p = units(*p);
-                flattener.current = p;
-                flattener.samples(Pieces::ONE, |_| p, p);
+                flattener.line(units(*p));
             }
             Command::Quad(c, p) => {
                 flattener.ensure();
@@ -241,6 +239,26 @@ impl Flattener<'_> {
         self.current = self.start;
     }
 
+    /// Adds the line from the current point to `p`: `p` itself, rounded
+    /// and kept unless it repeats the last point, within the limit. O(1).
+    #[inline(always)]
+    fn line(&mut self, p: [f64; 2]) {
+        self.current = p;
+        if self.over {
+            return;
+        }
+        if self.room == 0 {
+            self.over = true;
+            return;
+        }
+        self.room -= 1;
+        let point = round(p);
+        if point != self.last {
+            self.points.push(point);
+            self.last = point;
+        }
+    }
+
     /// Flattens the quadratic from the current point through `c` to `p`.
     /// O(n) for its n segments.
     fn quad(&mut self, c: [f64; 2], p: [f64; 2]) {
@@ -331,7 +349,7 @@ impl Pieces {
             1.0
         };
         Pieces {
-            count: n as usize,
+            count: n as u32 as usize,
             step: 1.0 / n,
         }
     }
