@@ -14,13 +14,14 @@ codecs' [Tests](codecs.md#tests) state what each suite must establish.
    tools/fetch-data.sh
    ```
 
-   The script needs `git`, `curl`, `tar`, `gzip`, libjpeg-turbo's `djpeg`,
-   Python 3, LuaJIT, and HarfBuzz 14.2 or later with its subset and raster
-   libraries; FæType needs none of them. To fetch only some inputs, name
-   them, such as `tools/fetch-data.sh ucd harfbuzz`. A rerun fetches only
-   what is missing or pinned differently, and rewrites derived data only
-   then, or, for the data HarfBuzz writes, when the system library's version
-   or the tool that writes it changes.
+   The script needs `git`, `curl`, `tar`, libarchive's `bsdtar`, `gzip`,
+   libjpeg-turbo's `djpeg`, LuaJIT, HarfBuzz 14.2 or later with its subset
+   and raster libraries, and Python 3, which runs fontTools for the derived
+   `bitmaps` and `math` sets only; FæType needs none of them. To fetch only
+   some inputs, name them, such as `tools/fetch-data.sh ucd harfbuzz`. A
+   rerun fetches only what is missing or pinned differently, and rewrites
+   derived data only then, or, for the data HarfBuzz writes, when the system
+   library's version or the tool that writes it changes.
 2. Run every suite of the workspace:
 
    ```sh
@@ -167,7 +168,9 @@ Third-party material that FæType contains is listed with its licence in
 `tools/fetch-data.sh` fetches each input that `tools/fetch-data.lock` pins
 into `target/data/<name>/`: a git repository by shallow clone at its pinned
 commit, checked out only at the listed paths, or a single file by `curl`,
-checked against its SHA-256 and unpacked when it is a `.tgz` or `.zip` archive.
+checked against its SHA-256 and unpacked when it is a `.tgz` or `.zip` archive,
+a `.zip` that names a member by an absolute path or through `..`, or holds a
+link, refused.
 
 | Input | Source | Licence | Used by |
 |---|---|---|---|

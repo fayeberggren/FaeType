@@ -15,9 +15,10 @@
 # Usage: tools/fetch-data.sh [name...]    with names, fetches only those
 # inputs.
 #
-# Needs git, curl, tar, gzip, libjpeg-turbo's djpeg, Python 3, LuaJIT, and
-# HarfBuzz 14.2 or later with its subset and raster libraries; FæType
-# needs none of them.
+# Needs git, curl, tar, libarchive's bsdtar, gzip, libjpeg-turbo's djpeg,
+# LuaJIT, HarfBuzz 14.2 or later with its subset and raster libraries, and
+# Python 3, which runs fontTools for the bitmap and MATH references only;
+# FæType needs none of them.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -70,8 +71,9 @@ fetch_git() {
 # Downloads $2 into target/data/$1/, at path $4 or under the URL's name,
 # checks it against SHA-256 $3, and unpacks it there when it is a
 # gzip-compressed tar archive or a zip archive, into a directory cleared of
-# an earlier fetch. The download takes its final name last, so its presence
-# marks a complete fetch.
+# an earlier fetch; a zip archive naming a member by an absolute path or
+# through "..", or holding a link, is refused. The download takes its final
+# name last, so its presence marks a complete fetch.
 fetch_file() {
     dir="$data/$1"
     file="$dir/${4:-$(basename "$2")}"
@@ -92,7 +94,18 @@ fetch_file() {
     fi
     case "$file" in
         *.tgz | *.tar.gz) tar -xzf "$file.part" -C "$dir" ;;
-        *.zip) python3 -I -m zipfile -e "$file.part" "$dir" ;;
+        *.zip)
+            # bsdtar lists names with backslashes as slashes and drive
+            # letters kept; without -P it also refuses such names itself.
+            if bsdtar -tf "$file.part" \
+                | grep -Eq '^([A-Za-z]:)?/|(^|/|^[A-Za-z]:)\.\.(/|$)' \
+                || bsdtar -tvf "$file.part" | grep -q '^[lh]'; then
+                rm -f "$file.part"
+                echo "$1: $2 holds a link or names a member outside its directory" >&2
+                exit 1
+            fi
+            bsdtar -xf "$file.part" -C "$dir"
+            ;;
     esac
     mv "$file.part" "$file"
     changed=1
