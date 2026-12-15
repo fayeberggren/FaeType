@@ -58,7 +58,7 @@ pub struct Span {
 /// there, in a key, its last column, the cover it adds over the row,
 /// signed, in raster units, and its walk's index in [`Tiling`]'s clips,
 /// [`NO_WALK`] for a horizontal line, which has none.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Hit {
     key: u32,
     last: u32,
@@ -291,7 +291,11 @@ impl Tiling {
             bits,
         };
         bin(lines, grid, &mut self.hits, &mut self.clips);
-        radix_sort(&mut self.hits, &mut self.sorted, bits, rows - 1);
+        // The greatest key: all 32 bits past MAX_RASTER a side, where
+        // tile rows and columns pass them and the keys wrap.
+        let max =
+            u32::try_from(u64::from(rows - 1) << bits | u64::from(columns - 1)).unwrap_or(u32::MAX);
+        radix_sort(&mut self.hits, &mut self.sorted, max);
         self.merge(shift, bits);
     }
 
@@ -529,37 +533,61 @@ fn filled(winding: i32, rule: FillRule) -> bool {
     }
 }
 
-/// Sorts `hits` by their keys, row then first column, stably, in the
-/// 8-bit passes of a least-significant-digit radix sort through `scratch`
-/// that the keys take, the column in the low `bits` and rows up to
-/// `last_row`; a pass whose digit all hits share leaves their order. O(n)
-/// for n hits.
-fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>, bits: u32, last_row: u32) {
-    let Some(&any) = hits.first() else {
+/// The most buckets a pass of [`radix_sort`] counts hits in, those of an
+/// 11-bit digit.
+const BUCKETS: usize = 1 << 11;
+
+/// Sorts `hits` by their keys, none past `max`, stably, in a
+/// least-significant-digit radix sort through `scratch`, in the fewest
+/// passes whose digits, of equal width, take at most 8 bits, or up to 11
+/// where their buckets number at most 8 for each hit, so that the counts'
+/// prefix sums cost about what a pass over the hits saves. Only the
+/// buckets up to the greatest digit of a key up to `max` are counted, and
+/// a pass whose digit all the hits share leaves their order. Either vector
+/// may grow, and either may come to hold the other's allocation. O(n) for
+/// n hits: each pass takes O(n + b) for its b buckets, at most 256 or 8
+/// for each hit.
+fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>, max: u32) {
+    let (n, key_bits) = (hits.len(), bits(max));
+    if n < 2 || key_bits == 0 {
         return;
-    };
-    let passes = self::bits(last_row << bits | ((1 << bits) - 1)).div_ceil(8);
-    scratch.clear();
-    scratch.resize(hits.len(), any);
+    }
+    scratch.resize(n, Hit::default());
+    let widest = (8 * n).ilog2().clamp(8, BUCKETS.ilog2());
+    let passes = key_bits.div_ceil(widest);
+    let width = key_bits.div_ceil(passes);
+    // Within the buckets, as its digits are, so counting needs no check.
+    let mask = ((1 << width) - 1) & (BUCKETS as u32 - 1);
+    let mut counts = [0u32; BUCKETS];
     for pass in 0..passes {
-        let shift = pass * 8;
-        let digit = |hit: &Hit| (hit.key >> shift) as u8 as usize;
-        let mut counts = [0usize; 256];
-        for hit in hits.iter() {
+        let shift = pass * width;
+        let digit = |hit: &Hit| ((hit.key >> shift) & mask) as usize;
+        let used = ..(max >> shift).min(mask) as usize + 1;
+        counts[used].fill(0);
+        let (from, to) = (&hits[..], &mut scratch[..]);
+        for hit in from {
             counts[digit(hit)] += 1;
         }
         // All hits share a digit exactly when the first one's counts them
         // all.
-        if counts[digit(&any)] == hits.len() {
+        if counts[digit(&from[0])] as usize == n {
             continue;
         }
+        // Each count becomes the sum of those before it, in fours, which
+        // the compiler unrolls.
         let mut sum = 0;
-        for count in &mut counts {
+        let mut fours = counts[used].chunks_exact_mut(4);
+        for four in &mut fours {
+            for count in four {
+                (*count, sum) = (sum, sum + *count);
+            }
+        }
+        for count in fours.into_remainder() {
             (*count, sum) = (sum, sum + *count);
         }
-        for hit in hits.iter() {
+        for hit in from {
             let at = &mut counts[digit(hit)];
-            scratch[*at] = *hit;
+            to[*at as usize] = *hit;
             *at += 1;
         }
         std::mem::swap(hits, scratch);
@@ -844,6 +872,28 @@ mod tests {
     }
 
     #[test]
+    fn sorts_the_keys_of_a_raster_past_the_largest() {
+        // 400.000 × 2.097.153 px, past MAX_RASTER: 131.073 tile rows and
+        // 25.000 columns, whose keys pass 32 bits; the hits of rows 0 and
+        // 1 still sort within their buckets.
+        let line = |x0: i32, y0: i32, x1: i32, y1: i32| Line {
+            x0: x0 * 256,
+            y0: y0 * 256,
+            x1: x1 * 256,
+            y1: y1 * 256,
+        };
+        let lines = [line(200, 20, 201, 21), line(100, 5, 101, 6)];
+        let mut tiling = Tiling::default();
+        tiling.build(&lines, 400_000, 2_097_153, false, FillRule::NonZero);
+        let strips: Vec<(u32, u32, u32)> = tiling
+            .strips
+            .iter()
+            .map(|strip| (strip.row, strip.column, strip.tiles))
+            .collect();
+        assert_eq!(strips, [(0, 6, 1), (1, 12, 1)]);
+    }
+
+    #[test]
     fn sorts_hits_by_row_then_column() {
         let hit = |row: u32, first: u32, walk| Hit {
             key: row << 9 | first,
@@ -859,7 +909,7 @@ mod tests {
             hit(0, 1, 4),
             hit(0, 7, 5),
         ];
-        radix_sort(&mut hits, &mut Vec::new(), 9, 3);
+        radix_sort(&mut hits, &mut Vec::new(), 3 << 9 | 0x1ff);
         let keys: Vec<(u32, u32, u32)> = hits
             .iter()
             .map(|hit| (hit.key >> 9, hit.key & 0x1ff, hit.walk))
