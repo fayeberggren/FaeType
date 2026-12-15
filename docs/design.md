@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 5 take 1,1 to 1,8 times their ceilings at `x86-64-v3` and 5 take 1,1 to 1,7 times them at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 5 take 1,03 to 1,8 times their ceilings at `x86-64-v3` and 5 take 1,1 to 1,7 times them at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -1150,12 +1150,12 @@ rows count beyond their names:
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0,7 ×) | within (0,7 ×) |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) |
-| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,996 ×) | within (0,9 ×) |
+| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,9 ×) | within (0,9 ×) |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,5 ×) | within (0,4 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | 1,8 × over | 1,7 × over |
-| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | 1,1 × over | 1,1 × over |
+| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | 1,03 × over | 1,1 × over |
 | Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,4 × over | 1,1 × over |
-| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | 1,6 × over | 1,7 × over |
+| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | 1,4 × over | 1,6 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) |
 | `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,5 ×) |

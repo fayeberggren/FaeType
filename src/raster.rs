@@ -350,7 +350,7 @@ impl Hash for Path {
 /// each split within [`MAX_EXTENT`] ([`push_line`]); the work of walking
 /// them, or `None` once it passes `limit`, `out` then holding the lines
 /// up to the one that passed it. O(p + min(n, limit)) for p points and n
-/// lines, twice where a line needs a split.
+/// lines, twice where a line needs a split or the work passes the limit.
 pub(crate) fn closed_lines<P: Copy>(
     points: &[P],
     ends: &[usize],
@@ -358,9 +358,76 @@ pub(crate) fn closed_lines<P: Copy>(
     out: &mut Vec<Line>,
     limit: u64,
 ) -> Option<u64> {
-    // Most outlines' lines need no split: all of them first, each pushed
-    // whole, then, where one needs a split, again from the first with
-    // the splits.
+    // Most outlines' lines need no split and stay within the limit: each
+    // contour's lines whole, a block at a time, then the block's cells and
+    // longest extent, so lines past the limit stop within a block of it.
+    const BLOCK: usize = 256;
+    let first = out.len();
+    // `line_work`'s cells, ⌈d / UNIT⌉ for each extent d, and the longer
+    // extent.
+    let measure = |(cells, extent): (u64, u32), line: &Line| {
+        let (dx, dy) = (line.x0.abs_diff(line.x1), line.y0.abs_diff(line.y1));
+        (
+            cells + u64::from(dx).div_ceil(UNIT as u64) + u64::from(dy).div_ceil(UNIT as u64),
+            extent.max(dx.max(dy)),
+        )
+    };
+    let (mut cells, mut extent) = (0u64, 0u32);
+    let mut start = 0;
+    for &end in ends {
+        let Some((&head, rest)) = points[start..end].split_first() else {
+            continue;
+        };
+        start = end;
+        let head = at(head);
+        let mut from = head;
+        let mut line = |to: [i32; 2]| {
+            let line = Line {
+                x0: from[0],
+                y0: from[1],
+                x1: to[0],
+                y1: to[1],
+            };
+            from = to;
+            line
+        };
+        for chunk in rest.chunks(BLOCK) {
+            let block = out.len();
+            out.extend(chunk.iter().map(|&point| line(at(point))));
+            (cells, extent) = out[block..].iter().fold((cells, extent), measure);
+            if extent > MAX_EXTENT as u32 || CROSSING * ((out.len() - first) as u64 + cells) > limit
+            {
+                out.truncate(first);
+                return split_lines(points, ends, at, out, limit);
+            }
+        }
+        let closing = line(head);
+        (cells, extent) = measure((cells, extent), &closing);
+        out.push(closing);
+    }
+    let work = CROSSING * ((out.len() - first) as u64 + cells);
+    if extent <= MAX_EXTENT as u32 && work <= limit {
+        return Some(work);
+    }
+    out.truncate(first);
+    split_lines(points, ends, at, out, limit)
+}
+
+/// [`closed_lines`] of polygons with a line to split or past the limit.
+/// O(p + min(n, limit)) for p points and n lines, twice where a line
+/// needs a split.
+#[cold]
+#[inline(never)]
+fn split_lines<P: Copy>(
+    points: &[P],
+    ends: &[usize],
+    at: impl Fn(P) -> [i32; 2],
+    out: &mut Vec<Line>,
+    limit: u64,
+) -> Option<u64> {
+    // All lines, each pushed whole, up to the first that needs a split or
+    // passes the limit; then, where one needs a split, again from the
+    // first with the splits.
     let first = out.len();
     let (mut work, mut long) = (0u64, false);
     let mut line = |from: [i32; 2], to: [i32; 2]| {
