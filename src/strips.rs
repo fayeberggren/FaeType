@@ -54,10 +54,16 @@ pub struct Span {
     pub tiles: u32,
 }
 
+/// A tile's side in raster units as a shift, single-sampled and
+/// supersampled: a power of two, so a floor division by it is a shift.
+const TILE_SHIFT: u32 = (TILE * UNIT as u32).trailing_zeros();
+const SUPERSAMPLED_TILE_SHIFT: u32 = (TILE * SUPERSAMPLE * UNIT as u32).trailing_zeros();
+
 /// A line's hit on one tile row: the row then the first column it touches
 /// there, in a key, its last column, the cover it adds over the row,
 /// signed, in raster units, and its walk's index in [`Tiling`]'s clips,
-/// [`NO_WALK`] for a horizontal line, which has none.
+/// its own in the order of binning, [`NO_WALK`] for a horizontal line,
+/// which has none.
 #[derive(Clone, Copy, Debug, Default)]
 struct Hit {
     key: u32,
@@ -85,10 +91,14 @@ pub struct Tiling {
     height: u32,
     supersample: bool,
     rule: FillRule,
+    /// The number of hits binned, the first of `hits` and of `clips`,
+    /// which grow only when they fill and keep their lengths between
+    /// builds; sorting may swap `hits` with `sorted`.
+    count: usize,
     hits: Vec<Hit>,
     sorted: Vec<Hit>,
-    /// Each hit's walk, in the order of binning, relative to its tile
-    /// row's left end.
+    /// Each hit's walk, at its index in the order of binning, relative to
+    /// its tile row's left end; a horizontal line's is left as it was.
     clips: Vec<Walk>,
 }
 
@@ -111,135 +121,211 @@ impl Grid {
         (x >> self.shift).max(0).min(self.columns as i32 - 1) as u32
     }
 
-    /// The key of a hit on tile row `row` from column `first`. O(1).
+    /// The hit on tile row `row` between the columns `a` and `b`, either
+    /// way, adding `cover`, its walk `walk`. O(1).
     #[inline(always)]
-    fn key(self, row: i32, first: u32) -> u32 {
-        (row as u32) << self.bits | first
+    fn hit(self, row: i32, a: u32, b: u32, cover: i32, walk: u32) -> Hit {
+        Hit {
+            key: (row as u32) << self.bits | a.min(b),
+            last: a.max(b),
+            cover,
+            walk,
+        }
     }
 }
 
-/// Appends each of `lines`' hits on the tile rows of `grid` it crosses to
-/// `hits`, and its walk within each row, relative to the row's left end,
-/// to `clips`. Its x where it enters each row is exact, xa + ⌊(y − ya) dx
-/// / dy⌋ and the remainder, as [`Walk::new`] finds where a line enters a
-/// job's rows; its floor finds the same tile as the exact value, and a
-/// row's bottom is the next one's top. O(l + h) for l lines and h hits.
-fn bin(lines: &[Line], grid: Grid, hits: &mut Vec<Hit>, clips: &mut Vec<Walk>) {
-    let shift = grid.shift;
-    let rows = grid.rows as i32;
-    for &Line { x0, y0, x1, y1 } in lines {
-        if y0 == y1 {
-            let row = y0 >> shift;
-            if (0..rows).contains(&row) {
-                hits.push(Hit {
-                    key: grid.key(row, grid.column(x0.min(x1))),
-                    last: grid.column(x0.max(x1)),
-                    cover: 0,
-                    walk: NO_WALK,
-                });
-            }
-            continue;
-        }
-        let (dir, xa, ya, xb, yb) = if y1 > y0 {
-            (1, x0, y0, x1, y1)
-        } else {
-            (-1, x1, y1, x0, y0)
-        };
-        let (first, last) = (ya >> shift, (yb - 1) >> shift);
-        if first == last && (0..rows).contains(&first) {
-            // Within one tile row, its walk the line itself.
-            let oy = first << shift;
-            hits.push(Hit {
-                key: grid.key(first, grid.column(xa.min(xb))),
-                last: grid.column(xa.max(xb)),
-                cover: dir * (yb - ya),
-                walk: clips.len() as u32,
-            });
-            clips.push(Walk {
-                xa,
-                ya: ya - oy,
-                xb,
-                yb: yb - oy,
-                start_y: ya - oy,
-                start_x: xa,
-                start_r: 0,
-                end_y: yb - oy,
-                tag: tag(dir),
-            });
-            continue;
-        }
-        span(xa, ya, xb, yb, dir, grid, hits, clips);
-    }
-}
-
-/// [`bin`] of the line from (`xa`, `ya`) to (`xb`, `yb`), `ya` < `yb`, of
-/// direction `dir`, across the tile rows it crosses. O(h) for its h hits.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn span(
-    xa: i32,
-    ya: i32,
-    xb: i32,
-    yb: i32,
-    dir: i32,
-    grid: Grid,
-    hits: &mut Vec<Hit>,
-    clips: &mut Vec<Walk>,
-) {
-    let shift = grid.shift;
-    let first = (ya >> shift).max(0);
-    let last = (((yb - 1) >> shift) + 1).min(grid.rows as i32);
-    if first >= last {
-        // Above or below the raster's rows, where its x is never taken.
-        return;
-    }
-    // x at `y` on the line, exact: xa + ⌊(y − ya) dx / dy⌋ and the
-    // remainder, xa at its start and xb at its end.
-    let (dx, dy) = (i64::from(xb) - i64::from(xa), i64::from(yb) - i64::from(ya));
-    let x_at = |y: i32| {
-        if y == ya {
-            return (xa, 0);
-        } else if y == yb {
-            return (xb, 0);
-        }
-        let offset = (i64::from(y) - i64::from(ya)) * dx;
-        (
-            xa + offset.div_euclid(dy) as i32,
-            offset.rem_euclid(dy) as i32,
-        )
+/// Writes each of `lines`' hits on the tile rows of `grid` it crosses into
+/// `hits` from the first, in the order of the lines, and its walk within
+/// each row, relative to the row's left end, into `clips` at the hit's
+/// index, growing both as they fill; returns the number of hits. O(l + h)
+/// for l lines and h hits.
+fn bin(lines: &[Line], grid: Grid, hits: &mut Vec<Hit>, clips: &mut Vec<Walk>) -> usize {
+    // With the tile's side, one of the two, a constant, its shifts take
+    // no register.
+    let within = if grid.shift == SUPERSAMPLED_TILE_SHIFT {
+        bin_within::<SUPERSAMPLED_TILE_SHIFT>
+    } else {
+        bin_within::<TILE_SHIFT>
     };
-    let mut top = (first << shift).max(ya);
-    let (mut x, mut r) = x_at(top);
-    for row in first..last {
-        // In 64 bits, as a row past the last line's end may pass 2³¹.
-        let bottom = (i64::from(row + 1) << shift).min(i64::from(yb)) as i32;
-        let (next, next_r) = x_at(bottom);
-        let oy = row << shift;
-        hits.push(Hit {
-            key: grid.key(row, grid.column(x.min(next))),
-            last: grid.column(x.max(next)),
-            cover: dir * (bottom - top),
-            walk: clips.len() as u32,
-        });
-        clips.push(Walk {
-            xa,
-            ya: ya - oy,
-            xb,
-            yb: yb - oy,
-            start_y: top - oy,
-            start_x: x,
-            start_r: r,
-            end_y: bottom - oy,
-            tag: tag(dir),
-        });
-        (top, x, r) = (bottom, next, next_r);
+    let mut at = (0, 0);
+    loop {
+        let room = hits.len().min(clips.len());
+        match within(lines, grid, &mut hits[..room], &mut clips[..room], at) {
+            Ok(n) => return n,
+            Err(full) => at = full,
+        }
+        let len = (2 * room).max(64);
+        hits.resize(hits.len().max(len), Hit::default());
+        clips.resize(clips.len().max(len), Walk::default());
     }
 }
 
-/// The [`Walk::tag`] of a line of direction `dir`, −1 for one that runs
-/// up. O(1).
-fn tag(dir: i32) -> u32 {
-    if dir < 0 { Walk::UP } else { 0 }
+/// [`bin`] of `lines` from line `index` and hit `n` into `hits` and
+/// `clips`, of the same length: the number of hits, or where they filled,
+/// the indices of the line that did not fit and of its first hit. O(l + h)
+/// for l lines and h hits.
+fn bin_within<const SHIFT: u32>(
+    lines: &[Line],
+    grid: Grid,
+    hits: &mut [Hit],
+    clips: &mut [Walk],
+    (mut index, mut n): (usize, usize),
+) -> Result<usize, (usize, usize)> {
+    let grid = Grid {
+        shift: SHIFT,
+        ..grid
+    };
+    let clips = &mut clips[..hits.len()];
+    while let Some(line) = lines.get(index) {
+        let &Line { x0, y0, x1, y1 } = line;
+        let (ya, yb) = (y0.min(y1), y0.max(y1));
+        let row = ya >> SHIFT;
+        if ya == yb || row == (yb - 1) >> SHIFT {
+            // Within one tile row, its walk the line itself, unless it is
+            // horizontal.
+            if (row as u32) < grid.rows {
+                let (Some(hit), Some(clip)) = (hits.get_mut(n), clips.get_mut(n)) else {
+                    return Err((index, n));
+                };
+                let (a, b) = (grid.column(x0), grid.column(x1));
+                let walk = if ya == yb { NO_WALK } else { n as u32 };
+                *hit = grid.hit(row, a, b, y1 - y0, walk);
+                if walk != NO_WALK {
+                    let up = y1 < y0;
+                    let (xa, xb) = if up { (x1, x0) } else { (x0, x1) };
+                    let oy = row << SHIFT;
+                    *clip = Walk {
+                        xa,
+                        ya: ya - oy,
+                        xb,
+                        yb: yb - oy,
+                        start_y: ya - oy,
+                        start_x: xa,
+                        start_r: 0,
+                        end_y: yb - oy,
+                        tag: if up { Walk::UP } else { 0 },
+                    };
+                }
+                n += 1;
+            }
+        } else {
+            // Across the raster's rows it crosses: none above or below
+            // them, where its x is never taken.
+            let first = row.max(0);
+            let last = (((yb - 1) >> SHIFT) + 1).min(grid.rows as i32);
+            if first < last {
+                let end = n + (last - first) as usize;
+                let (Some(into), Some(walks)) = (hits.get_mut(n..end), clips.get_mut(n..end))
+                else {
+                    return Err((index, n));
+                };
+                cross::<SHIFT>(line, first, grid, into, walks, n as u32);
+                n = end;
+            }
+        }
+        index += 1;
+    }
+    Ok(n)
+}
+
+/// The hits of line `line`, which crosses tile rows, on the rows from
+/// `first`, one for each of `hits`, and their walks into `clips`, their
+/// indices from `walk`: from where it enters each row to where it leaves
+/// it. Its x where it enters each row is exact, xa + ⌊(y − ya) dx / dy⌋
+/// and the remainder, as [`Walk::new`] finds where a line enters a job's
+/// rows; its floor finds the same tile as the exact value, and a row's
+/// bottom is the next one's top. O(h) for its h hits.
+#[inline(never)]
+fn cross<const SHIFT: u32>(
+    line: &Line,
+    first: i32,
+    grid: Grid,
+    hits: &mut [Hit],
+    clips: &mut [Walk],
+    walk: u32,
+) {
+    let (xa, ya, xb, yb) = oriented(line);
+    let (dir, tag) = if line.y1 < line.y0 {
+        (-1, Walk::UP)
+    } else {
+        (1, 0)
+    };
+    // First where it enters each row, relative to the row's top, and the
+    // exact x there: the first row at its top end or the raster's top,
+    // each after it at its top. The divisions, kept apart from writing
+    // the hits, leave both loops few values to hold.
+    let top = first << SHIFT;
+    let (y, (x, r)) = if top > ya {
+        (top, x_at(xa, ya, xb, yb, top))
+    } else {
+        (ya, (xa, 0))
+    };
+    let mut rows = clips.iter_mut().zip(first..);
+    if let Some((clip, _)) = rows.next() {
+        (clip.start_y, clip.start_x, clip.start_r) = (y - top, x, r);
+    }
+    for (clip, row) in rows {
+        let (x, r) = x_at(xa, ya, xb, yb, row << SHIFT);
+        (clip.start_y, clip.start_x, clip.start_r) = (0, x, r);
+    }
+    // Where it leaves the last row: at its end, or at the raster's bottom,
+    // in 64 bits, as the row after the raster's last may pass 2³¹.
+    let last = first + clips.len() as i32 - 1;
+    let below = i64::from(last + 1) << SHIFT;
+    let (end_x, end_y) = if below < i64::from(yb) {
+        (x_at(xa, ya, xb, yb, below as i32).0, 1 << SHIFT)
+    } else {
+        (xb, yb - (last << SHIFT))
+    };
+    // Each row's hit, from the x where it enters to where it leaves, the
+    // next row's, and the rest of its walk.
+    let mut column = grid.column(x);
+    for (i, ((hit, row), walk)) in hits.iter_mut().zip(first..).zip(walk..).enumerate() {
+        let (next, bottom) = match clips.get(i + 1) {
+            Some(below) => (below.start_x, 1 << SHIFT),
+            None => (end_x, end_y),
+        };
+        let next_column = grid.column(next);
+        let clip = &mut clips[i];
+        let oy = row << SHIFT;
+        *hit = grid.hit(
+            row,
+            column,
+            next_column,
+            dir * (bottom - clip.start_y),
+            walk,
+        );
+        (clip.xa, clip.ya, clip.xb, clip.yb) = (xa, ya - oy, xb, yb - oy);
+        (clip.end_y, clip.tag) = (bottom, tag);
+        column = next_column;
+    }
+}
+
+/// `line` from its top end to its bottom end, (xa, ya, xb, yb). O(1).
+#[inline(always)]
+fn oriented(&Line { x0, y0, x1, y1 }: &Line) -> (i32, i32, i32, i32) {
+    if y1 < y0 {
+        (x1, y1, x0, y0)
+    } else {
+        (x0, y0, x1, y1)
+    }
+}
+
+/// x at `y` strictly between `ya` and `yb` on the line from (`xa`, `ya`) to
+/// (`xb`, `yb`), exact: xa + ⌊(y − ya) dx / dy⌋ and the remainder. O(1).
+#[inline(always)]
+fn x_at(xa: i32, ya: i32, xb: i32, yb: i32, y: i32) -> (i32, i32) {
+    // dy, at least 1 as ya < yb, taken as at least 1, so the division
+    // checks for neither zero nor overflow.
+    let (dx, dy) = (
+        i64::from(xb) - i64::from(xa),
+        i64::from(ya.abs_diff(yb)).max(1),
+    );
+    let offset = (i64::from(y) - i64::from(ya)) * dx;
+    (
+        (i64::from(xa) + offset.div_euclid(dy)) as i32,
+        offset.rem_euclid(dy) as i32,
+    )
 }
 
 /// The bits a value up to `max` takes. O(1).
@@ -254,8 +340,7 @@ impl Tiling {
         self.strips.clear();
         self.spans.clear();
         self.walks.clear();
-        self.hits.clear();
-        self.clips.clear();
+        self.count = 0;
         (self.width, self.height) = (0, 0);
     }
 
@@ -274,10 +359,11 @@ impl Tiling {
         self.clear();
         (self.width, self.height) = (width, height);
         (self.supersample, self.rule) = (supersample, rule);
-        let factor = if supersample { SUPERSAMPLE } else { 1 };
-        // A tile's side in raster units, a power of two, so a floor
-        // division by it is a shift.
-        let shift = (TILE * factor * UNIT as u32).trailing_zeros();
+        let shift = if supersample {
+            SUPERSAMPLED_TILE_SHIFT
+        } else {
+            TILE_SHIFT
+        };
         let columns = width.div_ceil(TILE);
         let rows = height.div_ceil(TILE);
         if columns == 0 || rows == 0 {
@@ -290,12 +376,12 @@ impl Tiling {
             rows,
             bits,
         };
-        bin(lines, grid, &mut self.hits, &mut self.clips);
+        self.count = bin(lines, grid, &mut self.hits, &mut self.clips);
         // The greatest key: all 32 bits past MAX_RASTER a side, where
         // tile rows and columns pass them and the keys wrap.
         let max =
             u32::try_from(u64::from(rows - 1) << bits | u64::from(columns - 1)).unwrap_or(u32::MAX);
-        radix_sort(&mut self.hits, &mut self.sorted, max);
+        radix_sort(&mut self.hits, &mut self.sorted, self.count, max);
         self.merge(shift, bits);
     }
 
@@ -305,7 +391,7 @@ impl Tiling {
     /// winding is the covers of the hits left of it summed over the row,
     /// divided by a tile's side. O(h + s) for h hits and s strips and spans.
     fn merge(&mut self, shift: u32, bits: u32) {
-        let hits = &self.hits[..];
+        let hits = &self.hits[..self.count];
         let Some(head) = hits.first() else {
             return;
         };
@@ -468,7 +554,7 @@ pub fn fill_work(
         .iter()
         .map(|strip| u64::from(strip.tiles))
         .sum();
-    CROSSING * tiling.hits.len() as u64 + tiles * resolve_work(TILE, TILE, supersample)
+    CROSSING * tiling.count as u64 + tiles * resolve_work(TILE, TILE, supersample)
 }
 
 /// A strip as [`Tiling::merge`] gathers it: its key, its tile row then
@@ -537,22 +623,24 @@ fn filled(winding: i32, rule: FillRule) -> bool {
 /// 11-bit digit.
 const BUCKETS: usize = 1 << 11;
 
-/// Sorts `hits` by their keys, none past `max`, stably, in a
-/// least-significant-digit radix sort through `scratch`, in the fewest
-/// passes whose digits, of equal width, take at most 8 bits, or up to 11
-/// where their buckets number at most 8 for each hit, so that the counts'
-/// prefix sums cost about what a pass over the hits saves. Only the
-/// buckets up to the greatest digit of a key up to `max` are counted, and
-/// a pass whose digit all the hits share leaves their order. Either vector
-/// may grow, and either may come to hold the other's allocation. O(n) for
-/// n hits: each pass takes O(n + b) for its b buckets, at most 256 or 8
-/// for each hit.
-fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>, max: u32) {
-    let (n, key_bits) = (hits.len(), bits(max));
+/// Sorts the first `n` of `hits` by their keys, none past `max`, stably,
+/// in a least-significant-digit radix sort through `scratch`, in the
+/// fewest passes whose digits, of equal width, take at most 8 bits, or up
+/// to 11 where their buckets number at most 8 for each hit, so that the
+/// counts' prefix sums cost about what a pass over the hits saves. Only
+/// the buckets up to the greatest digit of a key up to `max` are counted,
+/// and a pass whose digit all the hits share leaves their order. Either
+/// vector may grow, and either may come to hold the other's allocation.
+/// O(n) for n hits: each pass takes O(n + b) for its b buckets, at most
+/// 256 or 8 for each hit.
+fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>, n: usize, max: u32) {
+    let key_bits = bits(max);
     if n < 2 || key_bits == 0 {
         return;
     }
-    scratch.resize(n, Hit::default());
+    if scratch.len() < n {
+        scratch.resize(n, Hit::default());
+    }
     let widest = (8 * n).ilog2().clamp(8, BUCKETS.ilog2());
     let passes = key_bits.div_ceil(widest);
     let width = key_bits.div_ceil(passes);
@@ -564,7 +652,7 @@ fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>, max: u32) {
         let digit = |hit: &Hit| ((hit.key >> shift) & mask) as usize;
         let used = ..(max >> shift).min(mask) as usize + 1;
         counts[used].fill(0);
-        let (from, to) = (&hits[..], &mut scratch[..]);
+        let (from, to) = (&hits[..n], &mut scratch[..n]);
         for hit in from {
             counts[digit(hit)] += 1;
         }
@@ -909,7 +997,8 @@ mod tests {
             hit(0, 1, 4),
             hit(0, 7, 5),
         ];
-        radix_sort(&mut hits, &mut Vec::new(), 3 << 9 | 0x1ff);
+        let n = hits.len();
+        radix_sort(&mut hits, &mut Vec::new(), n, 3 << 9 | 0x1ff);
         let keys: Vec<(u32, u32, u32)> = hits
             .iter()
             .map(|hit| (hit.key >> 9, hit.key & 0x1ff, hit.walk))
