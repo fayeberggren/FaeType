@@ -5,11 +5,19 @@
 //! at an offset of the file, checksums ignored. WOFF and WOFF2 decode into
 //! a reconstructed sfnt, every table through `src/compress/`, whose total
 //! size is bounded before anything is allocated: from each table's
-//! `origLength` for WOFF, and for WOFF2 from each untransformed table's
-//! `origLength` and, for a transformed `glyf`, from its glyph count and
+//! `origLength` for WOFF, and for WOFF2 from each table's length in the
+//! Brotli stream and, for a transformed `glyf`, from its glyph count and
 //! its streams' sizes, all capped by [`Limits::FONT`]. WOFF2's
 //! `totalSfntSize` is only a reference, as W3C WOFF2 requires, so a
 //! correctly decoded font never fails on it.
+//!
+//! [`tables`] decodes only the tables a caller names of a WOFF or WOFF2
+//! face, listing the others with their lengths: WOFF inflates only those,
+//! and WOFF2 runs its Brotli stream only as far as the last of them ends
+//! and rebuilds a transformed `glyf` and `loca` only for those tables or
+//! a transformed `hmtx`. The directory's checks, and those of what is
+//! decoded, are made as for the whole face, but for WOFF2's limit on the
+//! size of the sfnt the whole face makes, which only [`open`] builds.
 
 mod woff2;
 
@@ -58,6 +66,7 @@ pub struct Opened<'a> {
 /// Face `index` of `data`. O(1) for an sfnt or a collection, O(output
 /// bytes) for WOFF and WOFF2.
 pub fn open(data: &[u8], index: u32) -> Result<Opened<'_>> {
+    let every = |_: Tag| true;
     match format(data)? {
         Format::Sfnt if index == 0 => Ok(Opened {
             data: Cow::Borrowed(data),
@@ -76,35 +85,68 @@ pub fn open(data: &[u8], index: u32) -> Result<Opened<'_>> {
             })
         }
         Format::Woff if index == 0 => Ok(Opened {
-            data: Cow::Owned(woff(data)?),
+            data: Cow::Owned(sfnt(&woff(data, &every)?)?),
             offset: 0,
         }),
         Format::Woff2 => Ok(Opened {
-            data: Cow::Owned(woff2::decode(data, index)?),
+            data: Cow::Owned(sfnt(&woff2::decode(data, index, &every)?)?),
             offset: 0,
         }),
         _ => Err(Error::Malformed("face index past the file")),
     }
 }
 
-/// One table of a reconstructed sfnt: its tag and data.
-pub(crate) struct Table<'a> {
+/// A table of a decoded WOFF or WOFF2 face: its tag, its length, and its
+/// data when it was decoded.
+#[derive(Debug)]
+pub struct Table<'a> {
     pub tag: Tag,
-    pub data: Cow<'a, [u8]>,
+    /// Its length in the face's sfnt: its data's when decoded, or a
+    /// transformed `glyf`'s or `loca`'s when rebuilt for another table,
+    /// else the `origLength` its directory gives: for WOFF2's transformed
+    /// `glyf`, its length in the font before compression, which the rebuilt
+    /// table may differ from (W3C WOFF2, 5.1).
+    pub length: u32,
+    pub data: Option<Cow<'a, [u8]>>,
 }
 
-/// The sfnt of `flavor` holding `tables`, sorted by tag, each 4-byte
-/// aligned, with zero checksums. O(n) for n output bytes.
-pub(crate) fn sfnt(flavor: u32, tables: &mut [Table], bound: u64) -> Result<Vec<u8>> {
-    tables.sort_by_key(|table| table.tag);
+/// A face decoded from a WOFF or WOFF2 file: its sfnt flavor and its
+/// tables in tag order, two of one tag in the order the file lists them.
+#[derive(Debug)]
+pub struct Decoded<'a> {
+    pub flavor: u32,
+    pub tables: Vec<Table<'a>>,
+}
+
+/// Face `index` of the WOFF or WOFF2 file `data`, with only the tables
+/// `wanted` names decoded and the others listed by tag and length.
+/// O(t × w + t log t) for t tables and w wanted, plus the decoded bytes: WOFF's
+/// wanted tables, and WOFF2's stream up to the last wanted table's end,
+/// with `glyf` and `loca` rebuilt when one of them or a transformed `hmtx`
+/// is wanted.
+pub fn tables<'a>(data: &'a [u8], index: u32, wanted: &[Tag]) -> Result<Decoded<'a>> {
+    let wanted = |tag: Tag| wanted.contains(&tag);
+    match format(data)? {
+        Format::Woff if index == 0 => woff(data, &wanted),
+        Format::Woff2 => woff2::decode(data, index, &wanted),
+        Format::Woff => Err(Error::Malformed("face index past the file")),
+        Format::Sfnt | Format::Collection => Err(Error::Malformed("not a WOFF or WOFF2 file")),
+    }
+}
+
+/// The sfnt of `face`, whose every table is decoded, each 4-byte aligned,
+/// with zero checksums; one past [`Limits::FONT`] is not made. O(n) for n
+/// output bytes.
+fn sfnt(face: &Decoded) -> Result<Vec<u8>> {
+    let tables = &face.tables;
     let count = tables.len();
     let size = 12
         + 16 * count as u64
         + tables
             .iter()
-            .map(|t| (t.data.len() as u64).next_multiple_of(4))
+            .map(|t| u64::from(t.length).next_multiple_of(4))
             .sum::<u64>();
-    if size > bound.min(Limits::FONT.output) {
+    if size > Limits::FONT.output {
         return Err(Error::Limit("decoded font size"));
     }
     let mut out = Vec::with_capacity(size as usize);
@@ -116,29 +158,30 @@ pub(crate) fn sfnt(flavor: u32, tables: &mut [Table], bound: u64) -> Result<Vec<
     // The directory's search fields, wrapping as 16-bit fields do for
     // 4096 tables or more; readers ignore them.
     let search = 16usize << power;
-    out.extend(flavor.to_be_bytes());
+    out.extend(face.flavor.to_be_bytes());
     out.extend((count as u16).to_be_bytes());
     out.extend((search as u16).to_be_bytes());
     out.extend((power as u16).to_be_bytes());
     out.extend(((16 * count).wrapping_sub(search) as u16).to_be_bytes());
     let mut offset = 12 + 16 * count;
-    for table in tables.iter() {
+    for table in tables {
         out.extend(table.tag.0);
         out.extend(0u32.to_be_bytes());
         out.extend((offset as u32).to_be_bytes());
-        out.extend((table.data.len() as u32).to_be_bytes());
-        offset += table.data.len().next_multiple_of(4);
+        out.extend(table.length.to_be_bytes());
+        offset += (table.length as usize).next_multiple_of(4);
     }
-    for table in tables.iter() {
-        out.extend(table.data.iter());
+    for table in tables {
+        out.extend(table.data.as_deref().expect("every table decoded"));
         out.resize(out.len().next_multiple_of(4), 0);
     }
     Ok(out)
 }
 
-/// A WOFF file's sfnt: each table inflated as zlib when its compressed
-/// length is below its original one, else stored. O(output bytes).
-fn woff(data: &[u8]) -> Result<Vec<u8>> {
+/// A WOFF file's face, the tables `wanted` holds for decoded: each
+/// inflated as zlib when its compressed length is below its original one,
+/// else stored. O(t log t) for t tables, plus the decoded tables' bytes.
+fn woff<'a>(data: &'a [u8], wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'a>> {
     let mut reader = Reader::at(data, 4)?;
     let flavor = reader.u32()?;
     let _length = reader.u32()?;
@@ -150,12 +193,12 @@ fn woff(data: &[u8]) -> Result<Vec<u8>> {
         let tag = reader.tag()?;
         let offset = reader.u32()? as usize;
         let compressed = reader.u32()? as usize;
-        let original = reader.u32()? as usize;
+        let original = reader.u32()?;
         let _checksum = reader.u32()?;
-        if compressed > original {
+        if compressed > original as usize {
             return Err(Error::Malformed("WOFF table longer compressed"));
         }
-        total += (original as u64).next_multiple_of(4);
+        total += u64::from(original).next_multiple_of(4);
         if total > Limits::FONT.output {
             return Err(Error::Limit("decoded font size"));
         }
@@ -163,25 +206,32 @@ fn woff(data: &[u8]) -> Result<Vec<u8>> {
     }
     let mut tables = Vec::with_capacity(entries.len());
     for (tag, stored, original) in entries {
-        let table = if stored.len() == original {
-            Cow::Borrowed(stored)
+        let table = if !wanted(tag) {
+            None
+        } else if stored.len() == original as usize {
+            Some(Cow::Borrowed(stored))
         } else {
-            let mut out = vec![0; original];
+            let mut out = vec![0; original as usize];
             let mut inflate = Inflate::zlib(Limits {
-                output: original as u64,
+                output: u64::from(original),
                 window: 32 << 10,
             });
             let progress = inflate
                 .decompress(stored, &mut out)
                 .map_err(|_| Error::Malformed("WOFF table stream"))?;
-            if !progress.done || progress.produced != original {
+            if !progress.done || progress.produced != out.len() {
                 return Err(Error::Malformed("WOFF table length"));
             }
-            Cow::Owned(out)
+            Some(Cow::Owned(out))
         };
-        tables.push(Table { tag, data: table });
+        tables.push(Table {
+            tag,
+            length: original,
+            data: table,
+        });
     }
-    sfnt(flavor, &mut tables, total)
+    tables.sort_by_key(|table| table.tag);
+    Ok(Decoded { flavor, tables })
 }
 
 #[cfg(test)]
@@ -261,5 +311,25 @@ pub mod tests {
         let mut bad = woff.0.clone();
         bad[44 + 20 + 8..44 + 20 + 12].copy_from_slice(&40u32.to_be_bytes());
         assert!(open(&bad, 0).is_err());
+        assert!(tables(&bad, 0, &[Tag::new(b"head")]).is_err());
+        // A table not asked for is listed with its length, its stream not
+        // inflated: one that fails only fails the tables that ask for it.
+        let mut corrupt = woff.0.clone();
+        corrupt[first + 4] = 0x79;
+        assert!(open(&corrupt, 0).is_err());
+        assert!(tables(&corrupt, 0, &[Tag::new(b"maxp")]).is_err());
+        let face = tables(&corrupt, 0, &[Tag::new(b"head")]).unwrap();
+        assert_eq!(face.flavor, 0x0001_0000);
+        let listed: Vec<_> = (face.tables.iter())
+            .map(|t| (t.tag, t.length, t.data.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (Tag::new(b"head"), 4, Some(&[9u8, 8, 7, 6][..])),
+                (Tag::new(b"maxp"), 32, None),
+            ]
+        );
+        assert!(tables(&build_sfnt(0x0001_0000, &[]), 0, &[]).is_err());
     }
 }

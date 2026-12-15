@@ -13,8 +13,11 @@
 //! extents, and the baselines of four scripts), checking that nothing
 //! panics, that every raster and
 //! picture stays within the size it reports, that fitting moves no point
-//! horizontally and none by more than a pixel vertically, and that every
-//! glyph assembly holds the glyphs its repetitions give. A failure
+//! horizontally and none by more than a pixel vertically, that every
+//! glyph assembly holds the glyphs its repetitions give, and that a WOFF
+//! or WOFF2 face that decodes whole also decodes in part, listing its
+//! tables at their lengths and giving each one asked for as the whole face
+//! holds it. A failure
 //! prints the iteration, which reproduces its input. Missing fetched
 //! corpora print "not run"; the test-font seeds always run.
 
@@ -27,7 +30,7 @@ use std::sync::Arc;
 
 use faetype::bitmap::{self, EmbeddedBitmap};
 use faetype::color::{self, Rendered, Style};
-use faetype::container;
+use faetype::container::{self, Format};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::fit::Mode;
 use faetype::outline::{Command, IDENTITY};
@@ -35,6 +38,7 @@ use faetype::raster::{SUPERSAMPLE, UNIT};
 use faetype::tables::Tag;
 use faetype::tables::base::{self, BaseTable, Baseline};
 use faetype::tables::math::{Axis, Constant, Corner, MathTable, Stretched};
+use faetype::tables::{Directory, Font};
 use faetype::unicode::props::Script;
 
 /// Mutated inputs in all.
@@ -215,10 +219,74 @@ fn exercise_math(
     Ok(())
 }
 
+/// The tables a WOFF or WOFF2 face is decoded in part for: those
+/// discovery's face records read, and the glyph tables a WOFF2 transform
+/// rebuilds.
+const PARTS: [&[&[u8; 4]]; 2] = [
+    &[
+        b"COLR", b"GPOS", b"GSUB", b"OS/2", b"cmap", b"fvar", b"head", b"hhea", b"maxp", b"name",
+        b"post",
+    ],
+    &[b"glyf", b"hmtx"],
+];
+
+/// Checks that face `index` of the WOFF or WOFF2 file `data`, when it
+/// decodes whole, decodes in part for each of [`PARTS`]: listing the whole
+/// face's tables, of two with one tag the first, each but `glyf`, which a
+/// WOFF2 transform may rebuild at another length, at the whole face's
+/// length, and giving each table asked for as the whole face holds it and
+/// no other. O(output bytes × parts).
+fn check_parts(data: &[u8], index: u32) -> Result<(), String> {
+    let Ok(whole) = container::open(data, index) else {
+        return Ok(());
+    };
+    let directory = Directory::parse(&whole.data, whole.offset)
+        .map_err(|error| format!("face {index}'s decoded directory: {error:?}"))?;
+    let font = Font::new(&whole.data, &directory);
+    for part in PARTS {
+        let wanted: Vec<Tag> = part.iter().map(|tag| Tag::new(tag)).collect();
+        let mut decoded = container::tables(data, index, &wanted)
+            .map_err(|error| format!("face {index} decodes whole but not in part: {error:?}"))?
+            .tables;
+        decoded.dedup_by_key(|table| table.tag);
+        let tags: Vec<Tag> = decoded.iter().map(|table| table.tag).collect();
+        let whole_tags: Vec<Tag> = directory.records().iter().map(|r| r.tag).collect();
+        if tags != whole_tags {
+            return Err(format!(
+                "face {index} lists {tags:?} in part, {whole_tags:?} whole"
+            ));
+        }
+        for table in &decoded {
+            let given = table.data.as_deref();
+            let asked = wanted.contains(&table.tag);
+            if (asked && given != font.table(table.tag)) || (!asked && given.is_some()) {
+                return Err(format!(
+                    "face {index}'s {:?} decoded in part differs from the whole face's",
+                    table.tag
+                ));
+            }
+            // A length is the whole face's, but a WOFF2 glyf not rebuilt
+            // keeps its origLength.
+            let length = directory.find(table.tag).map(|record| record.length);
+            if table.tag != Tag::new(b"glyf") && Some(table.length) != length {
+                return Err(format!(
+                    "face {index}'s {:?} is {} bytes in part, {length:?} whole",
+                    table.tag, table.length
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exercises every face of `data`. O(faces × glyphs tried × their cost).
 fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
     let faces = container::faces(data).unwrap_or(1).min(4);
+    let woff = matches!(container::format(data), Ok(Format::Woff | Format::Woff2));
     for index in 0..faces {
+        if woff {
+            check_parts(data, index)?;
+        }
         let Ok(face) = Face::parse(Cow::Owned(data.to_vec()), index) else {
             continue;
         };
