@@ -648,7 +648,7 @@ const FLATTEN_MARGIN: usize = 32;
 
 /// The margin every real glyph's overlap test keeps under
 /// [`overlap::MAX_WORK`] at [`FLATTEN_SIZE`]: the heaviest, glyph 12056
-/// of color-fonts' noto_flags CFF build, spends 227.432.
+/// of color-fonts' noto_flags CFF build, spends 389.339.
 const OVERLAP_MARGIN: u64 = 8;
 
 /// The sizes every glyph fills at and every glyph's outline is stroked

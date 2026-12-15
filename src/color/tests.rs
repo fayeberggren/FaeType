@@ -664,9 +664,10 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
 
 /// Glyph `comb`, a sawtooth of 120 teeth 3.000 units high, each 20 wide,
 /// over a base 100 units deep, and `pair`, a composite of two such combs
-/// apart, whose two components make its overlap test run: each tooth's
-/// rise and fall is a chain spanning the comb's height, so the sweep
-/// passes nearly every chain at each.
+/// apart, whose two components make its overlap test run: its 486 points
+/// take the uniform grid, and each tooth's rise and fall spans the comb's
+/// height, so each cell lists every edge of the teeth over it, which make
+/// pairs quadratic in their count, 73.860 units of work at 10 px per em.
 fn combs() -> Vec<Vec<u8>> {
     let mut comb: Vec<(i16, i16, bool)> = Vec::new();
     for tooth in 0..120 {
