@@ -515,22 +515,27 @@ fn read_record(
     if axes.0 & !(Axes::WGHT | Axes::WDTH | Axes::SLNT | Axes::ITAL) != 0 {
         return Err(Corrupt("axes"));
     }
-    let interval = |at: usize, present: bool, range: Interval, axis: u8| {
+    // The interval at `at`, `None` unless in order within `range` and a
+    // range only along the face's `axis`.
+    let interval = |at: usize, range: Interval, axis: u8| {
         let (min, max) = (f32_at(at), f32_at(at + 4));
         let fits = range.min <= min && min <= max && max <= range.max;
-        match present {
-            true if fits && (min == max || axes.has(axis)) => Ok(Some(Interval { min, max })),
-            false if u32_at(at) == 0 && u32_at(at + 4) == 0 => Ok(None),
-            _ => Err(Corrupt("interval")),
-        }
+        (fits && (min == max || axes.has(axis))).then_some(Interval { min, max })
     };
-    let weight = interval(46, true, WEIGHT_RANGE, Axes::WGHT)?;
-    let width = interval(54, true, WIDTH_RANGE, Axes::WDTH)?;
-    let (Some(weight), Some(width)) = (weight, width) else {
-        return Err(Corrupt("weight or width"));
+    // A slope interval, present by its flag, else held as zeros: `None`
+    // when neither.
+    let slope = |at: usize, present: bool, range: Interval, axis: u8| match present {
+        true => interval(at, range, axis).map(Some),
+        false => (u32_at(at) == 0 && u32_at(at + 4) == 0).then_some(None),
     };
-    let italic = interval(62, flags & 1 != 0, ITALIC_RANGE, Axes::ITAL)?;
-    let oblique = interval(70, flags & 2 != 0, OBLIQUE_RANGE, Axes::SLNT)?;
+    let weight = interval(46, WEIGHT_RANGE, Axes::WGHT);
+    let width = interval(54, WIDTH_RANGE, Axes::WDTH);
+    let italic = slope(62, flags & 1 != 0, ITALIC_RANGE, Axes::ITAL);
+    let oblique = slope(70, flags & 2 != 0, OBLIQUE_RANGE, Axes::SLNT);
+    let (Some(weight), Some(width), Some(italic), Some(oblique)) = (weight, width, italic, oblique)
+    else {
+        return Err(Corrupt("interval"));
+    };
     if italic.is_none() && oblique.is_none() {
         return Err(Corrupt("slope"));
     }
