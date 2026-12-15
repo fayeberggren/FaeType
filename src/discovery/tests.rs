@@ -1243,6 +1243,38 @@ fn rejects_cache_files_past_the_scan_s_limits() {
     assert!(rejected(&|i| i.faces[0] = long.clone()));
 }
 
+/// A cached name must start and end where characters do, within the text:
+/// the encoder rewrites names, so the file's bytes are changed, under a
+/// checksum made again.
+#[test]
+fn rejects_cache_names_that_split_characters() {
+    let root = TempDir::new("split");
+    collection_of(&root, "", &[("a.ttf", font(&spec("Ärger", "a")))]);
+    let index = FontCollection::scan(options(root.path())).index.clone();
+    let file = cache::encode(&index);
+    let decoded = cache::decode(&file).unwrap();
+    assert_eq!(decoded.faces[0].family(), Some("Ärger"));
+    let start = decoded.faces[0].parts.names[0].start;
+    let text = decoded.files[0].records.text.len() as u32;
+    // The file with its face's subfamily at `start` for `len` bytes; the
+    // face record ends the file, and the checksum follows the magic, the
+    // format, and the payload's length.
+    let named = |start: u32, len: u16| {
+        let mut file = file.clone();
+        let at = file.len() - cache::FACE + 4 + 6;
+        file[at..at + 4].copy_from_slice(&start.to_le_bytes());
+        file[at + 4..at + 6].copy_from_slice(&len.to_le_bytes());
+        let sum = cache::checksum(&file[24..]);
+        file[16..24].copy_from_slice(&sum.to_le_bytes());
+        cache::decode(&file).err()
+    };
+    assert_eq!(named(start, 2), None);
+    assert_eq!(named(start + 2, 4), None);
+    assert_eq!(named(start + 1, 2), Some(Corrupt("name")));
+    assert_eq!(named(start, 1), Some(Corrupt("name")));
+    assert_eq!(named(text - 1, 2), Some(Corrupt("name")));
+}
+
 #[test]
 fn rejects_cache_files_holding_what_a_scan_never_writes() {
     let root = TempDir::new("never");

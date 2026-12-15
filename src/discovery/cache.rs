@@ -628,12 +628,20 @@ fn holds_either(bytes: &[u8], targets: [u8; 2]) -> bool {
     found & LOW << 7 != 0 || words.remainder().iter().any(|byte| targets.contains(byte))
 }
 
-/// Whether `at` is a string of `records` of at most [`MAX_NAME_BYTES`].
-/// O(1).
+/// Whether `at` is a string of `records` of at most [`MAX_NAME_BYTES`],
+/// as [`Records::str`] reads one: within the text, which is UTF-8, and
+/// starting and ending at characters' first bytes or its end. O(1).
+#[inline]
 fn valid_name(records: &Records, at: Str) -> bool {
-    records
-        .str(at)
-        .is_some_and(|name| name.len() <= MAX_NAME_BYTES)
+    let text = records.text.as_bytes();
+    // A sum that cannot overflow, where `usize` has 32 bits too.
+    let end = u64::from(at.start) + u64::from(at.len);
+    // No byte from 0x80 to 0xBF starts a character.
+    let boundary = |at: usize| text.get(at).is_none_or(|&byte| byte as i8 >= -0x40);
+    usize::from(at.len) <= MAX_NAME_BYTES
+        && end <= text.len() as u64
+        && boundary(at.start as usize)
+        && boundary(end as usize)
 }
 
 /// Little-endian bytes, field by field.
