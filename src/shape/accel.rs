@@ -88,8 +88,9 @@ const SET_BYTES: usize = 64 * 1024;
 /// counted twice (`HB_SANITIZE_MAX_SUBTABLES`), and fewer bytes than 64
 /// per byte of the table, at least 16.384 and at most 2³⁰ − 1
 /// (`HB_SANITIZE_MAX_OPS_FACTOR`, `_MIN`, and `_MAX`), where HarfBuzz
-/// counts every byte it checks and this the coverage bytes read. A table
-/// past either is ignored for the face, as HarfBuzz rejects it, so
+/// counts the bytes of every array it checks, each subtable's coverages
+/// among them, and this the bytes of the coverage arrays it reads. A
+/// table past either is ignored for the face, as HarfBuzz rejects it, so
 /// preparing one takes O(lookups + table bytes) time and at most 16.383
 /// subtables' memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,8 +431,8 @@ impl Layout {
 
 /// The lookups of `GSUB` or `GPOS` (`which`) `data`, resolved; `None`
 /// when its header is malformed or preparing it passes `budget`, which it
-/// draws on. O(L + S + C) for L lookups, S subtables, and C coverage
-/// entries, S and C within the budget.
+/// draws on. O(L + S + C log C) for L lookups, S subtables, and C
+/// coverage entries, S and C within the budget.
 fn lookups(
     data: &[u8],
     which: usize,
@@ -446,24 +447,25 @@ fn lookups(
         budget.subtables = budget.subtables.checked_sub(usize::from(count))?;
     }
     let mut sets = SET_BYTES;
-    (0..table.lookup_count())
-        .map(|i| {
-            lookup_info(
-                data,
-                &table,
-                i,
-                which,
-                mark_sets,
-                &mut sets,
-                &mut budget.coverage,
-            )
-        })
-        .collect()
+    let mut lookups = Vec::with_capacity(usize::from(table.lookup_count()));
+    for i in 0..table.lookup_count() {
+        lookups.push(lookup_info(
+            data,
+            &table,
+            i,
+            which,
+            mark_sets,
+            &mut sets,
+            &mut budget.coverage,
+        )?);
+    }
+    Some(lookups)
 }
 
 /// Lookup `index` of `table`, resolved; `None` when reading its
-/// subtables' coverages would use up the `coverage` bytes left, which it
-/// draws on. O(subtables + coverage entries).
+/// subtables' coverages would use up the `coverage_left` bytes, which it
+/// draws on. O(s + c + r log r) for s subtables, c coverage entries, and
+/// the r ≤ 8.193 ranges its set of glyphs gathers.
 fn lookup_info(
     data: &[u8],
     table: &Table,
@@ -471,7 +473,7 @@ fn lookup_info(
     which: usize,
     mark_sets: u16,
     sets: &mut usize,
-    coverage: &mut usize,
+    coverage_left: &mut usize,
 ) -> Option<LookupInfo> {
     let mut info = LookupInfo {
         kind: 0,
@@ -493,6 +495,8 @@ fn lookup_info(
     }
     info.props = props;
     info.kind = lookup.kind;
+    info.subtables
+        .reserve_exact(usize::from(lookup.subtable_count()));
     let extension = if which == GSUB { 7 } else { 9 };
     // The ranges of the glyphs the subtables start at, while every
     // subtable's coverage can be read and they are at most SET_SPAN.
@@ -521,7 +525,14 @@ fn lookup_info(
         }
         let offset = subtable.as_ptr() as usize - data.as_ptr() as usize;
         let mut digest = Digest::default();
-        add_coverage(&mut digest, &mut ranges, coverage, subtable, which, kind)?;
+        add_coverage(
+            &mut digest,
+            &mut ranges,
+            coverage_left,
+            subtable,
+            which,
+            kind,
+        )?;
         info.digest.add_digest(&digest);
         info.subtables.push(Subtable {
             offset: offset as u32,
@@ -538,10 +549,11 @@ fn lookup_info(
 }
 
 /// Adds the glyphs `subtable` may start at to `digest`, all glyphs when
-/// its coverage cannot be read, and their ranges to `ranges`, which
-/// becomes `None` then or past [`SET_SPAN`] ranges; `None`, reading
-/// nothing, when the coverage's bytes would use up the `left` bytes of
-/// coverage, which it draws on. O(coverage entries).
+/// its coverage cannot be read and none for a type or format that
+/// applies nothing, and their ranges to `ranges`, which becomes `None`
+/// for all glyphs or past [`SET_SPAN`] ranges; `None`, reading nothing,
+/// when the coverage's array would use up the `left` bytes of coverage,
+/// which it draws on. O(coverage entries).
 fn add_coverage(
     digest: &mut Digest,
     ranges: &mut Option<Vec<(u16, u16)>>,
@@ -560,21 +572,26 @@ fn add_coverage(
         (GSUB, 6, Some(3)) | (GPOS, 8, Some(3)) => {
             u16_at(2).map(|backtrack| 4 + 2 * usize::from(backtrack) + 2)
         }
-        (_, _, Some(_)) => Some(2),
+        (GSUB, 1 | 5 | 6, Some(1 | 2))
+        | (GSUB, 2 | 3 | 4 | 8, Some(1))
+        | (GPOS, 1 | 2 | 7 | 8, Some(1 | 2))
+        | (GPOS, 3..=6, Some(1)) => Some(2),
+        // Any other type or format applies nothing, so it starts at no
+        // glyph, and HarfBuzz reads nothing of it.
+        (_, _, Some(_)) => return Some(()),
         _ => None,
     };
     let coverage = coverage_at
         .and_then(u16_at)
-        .and_then(|offset| subtable.get(usize::from(offset)..))
-        .filter(|_| matches!(format, Some(1..=3)));
+        .and_then(|offset| subtable.get(usize::from(offset)..));
     let coverage_format = coverage.and_then(|coverage| crate::tables::u16_at(coverage, 0).ok());
     match (coverage, coverage_format) {
         (Some(coverage), Some(coverage_format @ (1 | 2))) => {
-            // The bytes HarfBuzz checks: the format, the count, and the
-            // glyphs or ranges it counts.
+            // The bytes HarfBuzz counts: the array of the glyphs or ranges
+            // the coverage counts.
             let count = usize::from(crate::tables::u16_at(coverage, 2).unwrap_or(0));
             let entry = if coverage_format == 1 { 2 } else { 6 };
-            let bytes = 4 + entry * count;
+            let bytes = entry * count;
             *left = left.checked_sub(bytes).filter(|&left| left > 0)?;
             layout::coverage_ranges(coverage, |first, last| {
                 digest.add_range(first, last);
@@ -656,10 +673,10 @@ mod tests {
     }
 
     /// A `GSUB` without scripts or features whose lookup list names one
-    /// lookup `lookups` times, which names one single substitution
-    /// `subtables` times, whose coverage holds the glyphs below `glyphs`.
-    /// O(lookups + subtables + glyphs).
-    fn shared_gsub(lookups: u16, subtables: u16, glyphs: u16) -> Vec<u8> {
+    /// lookup `lookups` times, which names one single substitution of
+    /// `format` `subtables` times, whose coverage holds the glyphs below
+    /// `glyphs`. O(lookups + subtables + glyphs).
+    fn shared_gsub(lookups: u16, subtables: u16, format: u16, glyphs: u16) -> Vec<u8> {
         let offset = |at: u32| u16::try_from(at).expect("a 16-bit offset");
         let mut out = Bytes::default();
         out.u16(1).u16(0).u16(0).u16(0).u16(10);
@@ -672,7 +689,7 @@ mod tests {
         for _ in 0..subtables {
             out.u16(offset(6 + 2 * u32::from(subtables)));
         }
-        out.u16(1).u16(6).i16(0).u16(1).u16(glyphs);
+        out.u16(format).u16(6).i16(0).u16(1).u16(glyphs);
         for glyph in 0..glyphs {
             out.u16(glyph);
         }
@@ -688,9 +705,9 @@ mod tests {
             (lookups(gsub, GSUB, 0, &mut budget), budget)
         };
         // 128 KiB whose lookup list names one lookup 32.766 times, which
-        // names one subtable 32.764 times: 1,07 × 10⁹ subtables, 31 GiB of
+        // names one subtable 32.764 times: 1,07 × 10⁹ subtables, 32 GiB of
         // them, each a coverage to read.
-        let gsub = shared_gsub(32766, 32764, 1);
+        let gsub = shared_gsub(32766, 32764, 1, 1);
         assert!(gsub.len() < 129 * 1024);
         let table = Table::parse(&gsub).expect("the GSUB parses");
         let listed: usize = (0..table.lookup_count())
@@ -710,9 +727,9 @@ mod tests {
         // 160 KiB of one lookup that names one subtable 16.383 times,
         // within the subtable limit, whose coverage lists 65.535 glyphs:
         // 2,1 × 10⁹ coverage bytes to read.
-        let gsub = shared_gsub(1, 16383, 65535);
+        let gsub = shared_gsub(1, 16383, 1, 65535);
         assert!(gsub.len() < 161 * 1024);
-        let coverage = 4 + 2 * 65535;
+        let coverage = 2 * 65535;
         assert!(16383 * coverage > 2_100_000_000);
         // Ignored where the next coverage would reach 64 bytes per byte of
         // the table.
@@ -728,13 +745,25 @@ mod tests {
         // At HarfBuzz's limit, 16.383 subtables in all, 512 KiB of them,
         // are prepared, and 16.384 are not; a lookup listed twice counts
         // twice.
-        let (prepared, left) = prepare(&shared_gsub(3, 5461, 1));
+        let (prepared, left) = prepare(&shared_gsub(3, 5461, 1, 1));
         let prepared = prepared.expect("16.383 subtables");
         let held: usize = prepared.iter().map(|lookup| lookup.subtables.len()).sum();
-        assert_eq!(held, 16383);
-        assert!(held * entry <= 512 * 1024);
+        let kept: usize = prepared
+            .iter()
+            .map(|lookup| lookup.subtables.capacity())
+            .sum();
+        assert_eq!((held, kept), (16383, 16383));
+        assert!(kept * entry <= 512 * 1024);
         assert_eq!(left.subtables, 0);
-        assert!(prepare(&shared_gsub(2, 8192, 1)).0.is_none());
+        assert!(prepare(&shared_gsub(2, 8192, 1, 1)).0.is_none());
+        // Single substitution format 3, which does not exist, applies
+        // nothing: HarfBuzz reads nothing of it, and it starts at no glyph.
+        let gsub = shared_gsub(1, 16383, 3, 65535);
+        let (prepared, left) = prepare(&gsub);
+        let prepared = prepared.expect("a format that applies nothing");
+        assert_eq!(left.coverage, Budget::new(gsub.len()).coverage);
+        assert_eq!(prepared[0].digest, Digest::default());
+        assert!(!prepared[0].may_have(0));
         // The coverage budget's least and most.
         assert_eq!(Budget::new(10).coverage, 0x4000);
         assert_eq!(Budget::new(usize::MAX).coverage, 0x3FFF_FFFF);

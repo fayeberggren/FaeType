@@ -296,10 +296,11 @@ subtables that cannot match a glyph in O(1). A face prepares `GSUB` and
 ignores it for the face: fewer than 16.384 subtables over all its lookups,
 a lookup listed twice counting twice, and fewer bytes read than 64 per
 byte of the table, at least 16.384 and at most 2³⁰ − 1, where HarfBuzz
-counts every byte it checks and FæType the coverage bytes it reads.
-Preparing a table takes O(lookups + table bytes) time and holds at most
-16.383 subtables, 512 KiB. A face keeps what shaping finds
-in its tables between calls, in caches of one atomic word per entry that
+counts the bytes of every array it checks, each subtable's coverages among
+them, and FæType the bytes of the coverage arrays it reads. Preparing a
+table takes O(lookups + table bytes) time and holds at most 16.383
+subtables, 512 KiB. A face keeps what shaping finds in its tables between
+calls, in caches of one atomic word per entry that
 threads share without locks: each character's glyph (512 entries) and, in
 4.096 entries, each glyph's coverage index, class, and `GDEF` properties,
 and per pair of glyphs which subtable of a pair adjustment lookup applies,
