@@ -192,13 +192,13 @@ fn sort(plan: &IndicPlan, buffer: &mut Buffer, start: usize, end: usize) -> usiz
         .iter()
         .position(|(info, _)| position(info) == Base)
         .unwrap_or(end - start);
-    let left: Vec<usize> = glyphs[..base]
+    let mut left = glyphs[..base]
         .iter()
         .enumerate()
         .filter(|(_, (info, _))| position(info) == BeforeHalf)
-        .map(|(k, _)| k)
-        .collect();
-    if let (Some(&first), Some(&last)) = (left.first(), left.last()) {
+        .map(|(k, _)| k);
+    if let Some(first) = left.next() {
+        let last = left.next_back().unwrap_or(first);
         if first < last {
             glyphs[first..=last].reverse();
             let mut from = first;
@@ -210,8 +210,7 @@ fn sort(plan: &IndicPlan, buffer: &mut Buffer, start: usize, end: usize) -> usiz
             }
         }
     }
-    let origin: Vec<usize> = glyphs.iter().map(|&(_, at)| at).collect();
-    for (k, (info, _)) in glyphs.into_iter().enumerate() {
+    for (k, &(info, _)) in glyphs.iter().enumerate() {
         buffer.info[start + k] = info;
     }
     let base = start + base;
@@ -221,19 +220,20 @@ fn sort(plan: &IndicPlan, buffer: &mut Buffer, start: usize, end: usize) -> usiz
         buffer.merge_clusters(base, end);
     } else {
         // Each cycle of the permutation from the base on merges the
-        // clusters it spans after the base.
-        let mut done = vec![false; end - start];
+        // clusters it spans after the base. A glyph's origin is
+        // forgotten once its cycle is walked, which marks it done.
+        const DONE: usize = usize::MAX;
         for i in base..end {
-            if done[i - start] {
+            if glyphs[i - start].1 == DONE {
                 continue;
             }
             let (mut low, mut high) = (i, i);
-            let mut j = start + origin[i - start];
+            let mut j = start + glyphs[i - start].1;
             while j != i {
                 low = low.min(j);
                 high = high.max(j);
-                done[j - start] = true;
-                j = start + origin[j - start];
+                let origin = std::mem::replace(&mut glyphs[j - start].1, DONE);
+                j = start + origin;
             }
             buffer.merge_clusters(base.max(low), high + 1);
         }
