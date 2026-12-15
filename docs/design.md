@@ -924,8 +924,8 @@ Budgets are P99 retired instructions. The Ceiling column binds `x86-64-v3`
 and `armv8.2-a` CPUs, and the next column `x86-64-v2` and `armv8-a` CPUs; a
 row without a value there has its Ceiling at every level. The budgets are
 not met. Every row is measured, shaping Devanagari and Arabic apart, 21
-measurements per x86-64 level: 13 are over their
-ceilings at `x86-64-v3` and 13 at `x86-64-v2`. The Measured columns give each one's
+measurements per x86-64 level: 12 are over their
+ceilings at `x86-64-v3` and 12 at `x86-64-v2`. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
 
@@ -978,7 +978,7 @@ lowered. What the rows count beyond their names:
 |---|---|---|---|---|
 | Shape, Latin with kerning and ligatures | 1,500 per glyph | — | 2.6 × over | 2.6 × over |
 | Shape, Devanagari or Arabic | 6,000 per glyph | — | Devanagari 3.7 × over; Arabic within (0.5 ×) | Devanagari 3.7 × over; Arabic within (0.5 ×) |
-| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | 2.9 × over | 2.9 × over |
+| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0.96 ×) | within (0.96 ×) |
 | Outline load, `glyf`, 40 points | 2,500 | — | 1.7 × over | 1.7 × over |
 | Outline load, CFF2 with variations | 8,000 | — | 5.8 × over | 5.9 × over |
 | Light grid fitting, 16 ppem | 20,000 per glyph | — | 1.2 × over | 1.3 × over |

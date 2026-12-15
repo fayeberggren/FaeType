@@ -22,7 +22,7 @@ groups x86-64-v2 avx512bw avx512f avx512vl ermsb
 shape-latin x86-64-v3 3884 over
 shape-devanagari x86-64-v3 22018 over
 shape-arabic x86-64-v3 2935
-shape-cache-hit x86-64-v3 857 over
+shape-cache-hit x86-64-v3 289
 outline-glyf x86-64-v3 4241 over
 outline-cff2 x86-64-v3 46525 over
 fit-light x86-64-v3 24677 over
@@ -44,7 +44,7 @@ discovery-warm x86-64-v3 17877222 over
 shape-latin x86-64-v2 3972 over
 shape-devanagari x86-64-v2 22157 over
 shape-arabic x86-64-v2 2970
-shape-cache-hit x86-64-v2 865 over
+shape-cache-hit x86-64-v2 288
 outline-glyf x86-64-v2 4218 over
 outline-cff2 x86-64-v2 46829 over
 fit-light x86-64-v2 26138 over

@@ -1,4 +1,4 @@
-//! Lookup for the in-memory caches (the atlas): a
+//! Lookup for the in-memory caches (the atlas and the shaping cache): a
 //! seeded hash, and a table that holds each entry within a bounded probe
 //! of its home.
 //!
@@ -17,8 +17,9 @@
 //! - Each table's seed comes from the standard library's `RandomState`, so
 //!   which keys share a home differs between tables and processes and
 //!   cannot be chosen without the seed. Only a key part hashed without it, a
-//!   path's points or a face instance's coordinates, can be made to
-//!   collide, and then only the probe bound limits it.
+//!   path's points, a face instance's coordinates, or bytes taken through
+//!   CRC-32C ([`Mix::bytes`]), can be made to collide, and then only the
+//!   probe bound limits it.
 
 use std::collections::hash_map::RandomState;
 use std::fmt;
@@ -47,6 +48,72 @@ fn fold(a: u64, b: u64) -> u64 {
 /// O(1).
 fn spread(state: u64) -> u64 {
     fold(state, 0x9E37_79B9_7F4A_7C15)
+}
+
+/// `bytes`, eight, little-endian.
+fn word(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
+}
+
+/// `rest`, at most 15 bytes, as two words that tell apart every `rest` of
+/// its length: the first and last eight bytes, overlapping, of 8 or more,
+/// and as one word ([`short`]) of fewer. O(1).
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.2"))))]
+fn tail(rest: &[u8]) -> [u64; 2] {
+    let n = rest.len();
+    if n >= 8 {
+        [word(&rest[..8]), word(&rest[n - 8..])]
+    } else {
+        [short(rest), 0]
+    }
+}
+
+/// At most 8 `bytes` as a word, alike only for alike bytes of one length:
+/// the first and last four, overlapping, of 4 to 8, and of 1 to 3, the
+/// first, middle, and last. O(1).
+fn short(bytes: &[u8]) -> u64 {
+    let n = bytes.len();
+    let half = |at: usize| {
+        u64::from(u32::from_le_bytes(
+            bytes[at..at + 4].try_into().expect("four bytes"),
+        ))
+    };
+    if n >= 4 {
+        half(0) | half(n - 4) << 32
+    } else if n > 0 {
+        let byte = |at: usize| u64::from(bytes[at]);
+        byte(0) | byte(n / 2) << 8 | byte(n - 1) << 16
+    } else {
+        0
+    }
+}
+
+/// The CRC-32C of `bytes` read as words, eight bytes each, the last eight
+/// overlapping the word before when their length is not a multiple of 8,
+/// or fewer than 8 as one word ([`short`]), words that with the length tell
+/// every byte apart: eight bytes an instruction, under half a fold's
+/// instructions per byte. CRC is linear, so an adversary can make texts
+/// collide whatever the seed; the table's bound on probes makes that cost
+/// them misses, as for any key part that holds a fixed-seed hash. O(n) for
+/// n bytes.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+#[target_feature(enable = "sse4.2")]
+fn crc32c(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::_mm_crc32_u64 as crc;
+    let n = bytes.len();
+    if n < 8 {
+        return crc(0, short(bytes));
+    }
+    let mut state = 0;
+    let mut words = bytes.chunks_exact(8);
+    for chunk in &mut words {
+        state = crc(state, word(chunk));
+    }
+    if words.remainder().is_empty() {
+        state
+    } else {
+        crc(state, word(&bytes[n - 8..]))
+    }
 }
 
 /// A table's random seed. Its `Debug` form leaves the seed out, so that a
@@ -104,6 +171,38 @@ impl Mix {
     /// Folds in `a` and `b`. O(1).
     pub fn pair(&mut self, a: u64, b: u64) {
         self.state = fold(self.state ^ a, self.key ^ b);
+    }
+
+    /// Folds in `bytes` and their length: through [`crc32c`] on x86-64 with
+    /// SSE4.2, else 16 bytes a fold, the last one to 15 read as two words
+    /// ([`tail`]), which with the length tell every byte apart. O(n) for n
+    /// bytes.
+    pub fn bytes(&mut self, bytes: &[u8]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+        {
+            // SAFETY: the build enables SSE4.2, as the `cfg` above checks,
+            // so every CPU it runs on has the CRC32 instruction.
+            let crc = unsafe { crc32c(bytes) };
+            self.pair(crc, bytes.len() as u64);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
+        self.fold_bytes(bytes);
+    }
+
+    /// [`Mix::bytes`] without the CRC32 instruction: their length, then 16
+    /// bytes a fold, the last one to 15 read as two words ([`tail`]), which
+    /// with the length tell every byte apart. O(n) for n bytes.
+    #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.2"))))]
+    fn fold_bytes(&mut self, bytes: &[u8]) {
+        let key = self.key;
+        let mut state = fold(self.state ^ bytes.len() as u64, key);
+        let mut chunks = bytes.chunks_exact(16);
+        for chunk in &mut chunks {
+            let (a, b) = chunk.split_at(8);
+            state = fold(state ^ word(a), key ^ word(b));
+        }
+        let [a, b] = tail(chunks.remainder());
+        self.state = fold(state ^ a, key ^ b);
     }
 
     /// The hash. O(1).
@@ -483,5 +582,39 @@ mod tests {
             assert!(table.remove(hash, |&(k, _)| k == key).is_some());
             check(&table, &reference);
         }
+    }
+
+    /// Every slice of a text hashes apart from every other, through the
+    /// CRC32 instruction where the build has it and through folds.
+    #[test]
+    fn mixes_tell_lengths_and_bytes_apart() {
+        mix_tells_bytes_apart(|mix, bytes| mix.bytes(bytes));
+        mix_tells_bytes_apart(|mix, bytes| mix.fold_bytes(bytes));
+    }
+
+    fn mix_tells_bytes_apart(take: impl Fn(&mut Mix, &[u8])) {
+        let seed = Seed::new();
+        let of = |bytes: &[u8]| {
+            let mut mix = seed.mix();
+            take(&mut mix, bytes);
+            mix.finish()
+        };
+        let text = b"the quick brown fox jumps over the lazy dog, twice over";
+        let mut seen = HashMap::new();
+        for end in 0..=text.len() {
+            for start in 0..=end {
+                let bytes = &text[start..end];
+                if let Some(other) = seen.insert(of(bytes), bytes) {
+                    assert_eq!(other, bytes);
+                }
+            }
+        }
+        // A zero byte at the end is not the length's.
+        assert_ne!(of(b"ab"), of(b"ab\0"));
+        assert_ne!(of(b""), of(b"\0"));
+        // Another seed hashes otherwise.
+        let mut mix = Seed::new().mix();
+        take(&mut mix, text);
+        assert_ne!(mix.finish(), of(text));
     }
 }

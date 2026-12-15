@@ -182,37 +182,49 @@ fn compared(text: &str, range: &std::ops::Range<usize>) -> usize {
 /// A hit of the shaping cache on each sentence of each script's paragraph,
 /// a run within it with its neighbours as context, less the allowance of
 /// one instruction per 8 bytes of text compared, so that the remainder
-/// meets the per-run part of the ceiling. O(s × r) hits for s sentences
-/// and r repetitions, after s shapings.
+/// meets the per-run part of the ceiling, in each of [`CACHES`] caches:
+/// each has its own hash seed, which sets which runs' entries lie past
+/// their homes. O(c × s × r) hits for c caches, s sentences, and r
+/// repetitions, after c × s shapings.
 pub fn shape_cache_hit(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
-    let mut cache = ShapeCache::new();
-    let mut runs = 0;
+    let mut texts = Vec::new();
     for text in [&LATIN_TEXT, &DEVANAGARI_TEXT, &ARABIC_TEXT] {
         let instance = instances(data, text)?.remove(0);
-        let paragraph = text.sentences.join(" ");
-        let mut start = 0;
-        for sentence in text.sentences {
-            let range = start..start + sentence.len();
-            start = range.end + 1;
-            let bytes = compared(&paragraph, &range) as f64;
-            let run = run(&paragraph, range, text);
-            let shaped = cache.shape(&instance, &run, &[]);
-            for _ in 0..REPETITIONS {
-                let hit = recorder.part("hit before the allowance", || {
-                    cache.shape(&instance, &run, &[])
-                });
-                assert!(Arc::ptr_eq(&hit, &shaped), "a repeated run hits the cache");
-                recorder.end_less(bytes / 8.0);
+        texts.push((text, instance, text.sentences.join(" ")));
+    }
+    for _ in 0..CACHES {
+        let mut cache = ShapeCache::new();
+        for (text, instance, paragraph) in &texts {
+            let mut start = 0;
+            for sentence in text.sentences {
+                let range = start..start + sentence.len();
+                start = range.end + 1;
+                let bytes = compared(paragraph, &range) as f64;
+                let run = run(paragraph, range, text);
+                let shaped = cache.shape(instance, &run, &[]);
+                for _ in 0..REPETITIONS {
+                    let hit = recorder.part("hit before the allowance", || {
+                        cache.shape(instance, &run, &[])
+                    });
+                    assert!(Arc::ptr_eq(&hit, &shaped), "a repeated run hits the cache");
+                    recorder.end_less(bytes / 8.0);
+                }
             }
-            runs += 1;
         }
     }
+    let runs: usize = texts.iter().map(|(text, ..)| text.sentences.len()).sum();
     Ok(recorder.finish(format!(
         "{runs} sentence runs of a Latin, a Devanagari, and an Arabic paragraph, \
-         {REPETITIONS} hits each"
+         {REPETITIONS} hits each, in {CACHES} caches"
     )))
 }
+
+/// The caches the shaping cache row hits in: enough that the share of
+/// them in which the longest run's entry lies past its home, about one in
+/// eight, stays well below the P99's rank among that run's samples, one in
+/// six, where 128 caches crossed it in about one run in twelve.
+const CACHES: usize = 512;
 
 /// The widths in pixels a resized paragraph is broken at, widest first.
 const WIDTHS: [f32; 8] = [720.0, 560.0, 440.0, 360.0, 300.0, 240.0, 180.0, 120.0];
