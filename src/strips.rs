@@ -363,7 +363,7 @@ impl Tiling {
     /// a strip or span lies, `out` takes the coverage of filling the whole
     /// raster as one job, bit for bit; the pixels between them, which the
     /// path leaves uncovered, are left as they were, so a zeroed `out`
-    /// holds the whole raster's coverage. O(l + c + p) for l lines of its
+    /// holds the whole raster's coverage. O(w + c + p) for w walks of its
     /// strips, c cells they cross, and p pixels of their tiles and its
     /// spans.
     ///
@@ -422,7 +422,7 @@ impl Tiling {
 /// ([`MAX_ENTRY`]), even where it draws as strips, which take at most the
 /// walk and 2²⁰ cells more; else the strips `tiling` builds under `rule`
 /// for the strip path to draw, [`CROSSING`] for each line a strip walks
-/// and the cells of the strips' tiles, which hold 84 bytes or so for each
+/// and the cells of the strips' tiles, which hold 104 bytes or so for each
 /// such line. O(1) for a raster that fits an entry, else as for
 /// [`Tiling::build`].
 pub fn fill_work(

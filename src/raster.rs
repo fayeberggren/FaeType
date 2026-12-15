@@ -1398,7 +1398,8 @@ impl CpuRasterizer {
     ///
     /// # Panics
     ///
-    /// As [`CpuRasterizer::fill`].
+    /// As [`CpuRasterizer::fill`], and when a walk reaches past the job's
+    /// rows.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fill_walks(
         &mut self,

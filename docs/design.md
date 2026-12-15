@@ -738,8 +738,8 @@ kernels as SPIR-V 1.5 modules, with their buffer bindings, workgroup sizes,
 and dispatch counts per sequence. `RasterBatch` holds a frame's jobs, walks,
 and sequences, each sequence within the 16 MiB scratch (`raster::SCRATCH`),
 and `RasterBatch::words` lays them out, with each coverage row's job and row,
-as the kernels read them. `raster::gpu::Kernel::spirv` gives each kernel's module, which
-FæType's own kernel builder (`shader`) writes from Rust:
+as the kernels read them. `raster::gpu::Kernel::spirv` gives each kernel's
+module, which FæType's own kernel builder (`shader`) writes from Rust:
 
 | Part | Layout |
 |---|---|
@@ -856,7 +856,7 @@ cell buffer and stays scalar.
 | Resolve | Per row, each vector of 8 cells (AVX2) or 4 (SSE4.2, NEON) takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane. Nonzero coverage is `min(abs(s), FULL)`; even-odd is `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold. A supersampled row adds its 4 subrows' values lane by lane, then each pixel's 4 lanes by horizontal adds. The scale to 8 bits is `(v × 255 + (1 << (k − 1))) >> k`, k = 16, or 20 for a supersampled pixel's 16 values |
 | Empty runs | In the x86 kernels, a whole step of a single-sampled row, 8 cells (AVX2) or 4 (SSE4.2), whose cells are all 0 leaves the sum as it was, so its pixels repeat the coverage of the row's last pixel before them, or of its starting sum; a row's last cells, fewer than a step's, always compute. In a supersampled step, a subrow's vector of cells that are all 0 takes the coverage of the subrow's sum, kept since the sum last moved |
 | Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
-| Tails | A single-sampled row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped, AVX2 loading them masked; a supersampled row's last pixels, fewer than a step's, run two at a time in AVX2, then one at a time, each pixel's subrow one vector of 4 cells |
+| Tails | A single-sampled row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped, AVX2 loading them masked; a supersampled row's last pixels, fewer than a step's, run two at a time in AVX2, each pixel's subrow half a vector, then one at a time, its subrow one vector of 4 cells |
 | Exactness | The reference's 32-bit arithmetic, wrapping where it wraps, with the additions in another order, which integer addition does not see |
 
 Retired instructions per pixel resolved, over the 62 letters and digits of
