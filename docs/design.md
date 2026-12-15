@@ -1006,8 +1006,11 @@ lowered. What the rows count beyond their names:
   glyphs, per glyph: their flattening, lines, and jobs, the batch's words,
   each sequence's dispatch plan with its push constants, and each job's
   copy region (`raster::gpu`).
-- **Discovery:** the cold scan without an index cache, writing it, per face
-  recorded; the warm start with every file and directory unchanged.
+- **Discovery:** the 852 font files `tests/data/budgets-fonts.txt` lists,
+  fetched at pinned commits and none derived, 842 faces, which a tree of
+  links to them alone shows the scan: the cold scan without an index cache,
+  writing it, per face recorded; the warm start with every file and
+  directory unchanged.
 
 | Operation | Ceiling | `x86-64-v2`, `armv8-a` | Measured, `x86-64-v3` | Measured, `x86-64-v2` |
 |---|---|---|---|---|
@@ -1030,7 +1033,7 @@ lowered. What the rows count beyond their names:
 | `MATH` constant or kern lookup | 200 | — | within (0.9 ×) | within (0.97 ×) |
 | `stretch` to a 10-repetition assembly | 3,000 | — | within (0.4 ×) | within (0.5 ×) |
 | Cold discovery scan | 120,000 per face | — | 1.7 × over | 1.7 × over |
-| Warm start (index valid) | 2 × 10⁶ | — | 5.3 × over | 5.3 × over |
+| Warm start (index valid) | 2 × 10⁶ | — | 5.2 × over | 5.3 × over |
 
 ## Tests
 
