@@ -138,8 +138,12 @@ fn wraps_and_truncates_as_the_reference_does() {
         let winding = windings[random.below(windings.len() as u64) as usize];
         let job = job(width, height, rule, random.below(2) == 0, winding);
         let count = job.stride() as usize * job.rows() as usize;
+        // Half the jobs mostly 0, so whole steps of cells that are all 0
+        // start from and repeat extreme sums.
+        let sparse = random.below(2) == 0;
         let cells: Vec<i32> = (0..count)
             .map(|_| match random.below(3) {
+                _ if sparse && random.below(16) != 0 => 0,
                 0 => random.next() as i32,
                 _ => extremes[random.below(extremes.len() as u64) as usize],
             })
