@@ -1544,7 +1544,8 @@ impl RasterBatch {
 
     /// [`RasterBatch::push`] of a job whose lines are given as `walks`,
     /// each within the job's rows, as a strip's are
-    /// ([`crate::strips::Strip::walks`]). O(w) for w walks.
+    /// ([`crate::strips::Strip::walks`]), each tagged with the job, its
+    /// direction kept. O(w) for w walks.
     ///
     /// # Panics
     ///
@@ -1576,7 +1577,7 @@ impl RasterBatch {
                     "a walk reaches past its job's {rows} rows"
                 );
                 out.extend(walks.iter().map(|walk| Walk {
-                    tag: walk.tag | job,
+                    tag: (walk.tag & Walk::UP) | job,
                     ..*walk
                 }))
             },
