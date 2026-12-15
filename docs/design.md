@@ -984,7 +984,7 @@ lowered. What the rows count beyond their names:
 | Light grid fitting, 16 ppem | 20,000 per glyph | — | 1.2 × over | 1.3 × over |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0.7 ×) | within (0.7 ×) |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0.8 ×) | within (0.8 ×) |
-| Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0.6 ×) | within (0.6 ×) |
+| Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0.5 ×) | within (0.5 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 25,000 | 32,000 | 2.9 × over | 2.3 × over |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110,000 | 140,000 | within (0.7 ×) | within (0.5 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 15,000 | 18,000 | 6.5 × over | 5.4 × over |

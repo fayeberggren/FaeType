@@ -44,6 +44,7 @@ use std::time::Duration;
 
 use crate::atlas::Key;
 use crate::discovery::map::Mapping;
+use crate::lookup::Seed;
 use strike::{ENTRY, Entry, HEADER, StrikeKey, Table, Written};
 pub use strike::{FORMAT, MAX_STRIKE};
 
@@ -602,7 +603,12 @@ fn split(file: &FaceFile, key: &Key) -> Option<(StrikeKey, u16, u8)> {
 /// inserted; see the [module](self).
 pub struct SharedCache {
     dir: PathBuf,
-    strikes: HashMap<StrikeKey, Strike>,
+    /// The strikes in use, by a hash of their keys under a seed of the
+    /// cache's own (`crate::lookup`). A key's fields fold into one word
+    /// ([`StrikeKey`]'s `Hash`), so keys can share a hash past the seed only
+    /// where a word does, which their coordinates' fixed-seed hash would
+    /// have to be found for.
+    strikes: HashMap<StrikeKey, Strike, Seed>,
     frame: u64,
     now: Duration,
 }
@@ -657,7 +663,7 @@ impl SharedCache {
         }
         Ok(SharedCache {
             dir: dir.to_path_buf(),
-            strikes: HashMap::new(),
+            strikes: HashMap::default(),
             frame: 0,
             now: Duration::ZERO,
         })

@@ -1,6 +1,7 @@
 //! Lookup for the in-memory caches (the atlas and the shaping cache): a
 //! seeded hash, and a table that holds each entry within a bounded probe
-//! of its home.
+//! of its home. The shared cache's map of strikes takes the hash alone
+//! ([`Seed`] as a `BuildHasher`).
 //!
 //! The caches' keys come from untrusted text and fonts, so their lookups
 //! stay correct and bounded whatever the keys' hashes are:
@@ -23,7 +24,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::fmt;
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hasher};
 
 /// The buckets past its home an entry may lie, plus one: the most keys a
 /// lookup compares. At a load of at most a half, Robin Hood placement
@@ -159,6 +160,15 @@ impl fmt::Debug for Seed {
     }
 }
 
+/// A seed builds a [`Mix`] for each key a standard map hashes.
+impl BuildHasher for Seed {
+    type Hasher = Mix;
+
+    fn build_hasher(&self) -> Mix {
+        self.mix()
+    }
+}
+
 /// A hash being taken: each step folds the state, xored with one word,
 /// into the seed's key, xored with another, through a 128-bit product, and
 /// the hash is the state spread.
@@ -208,6 +218,22 @@ impl Mix {
     /// The hash. O(1).
     pub fn finish(&self) -> u64 {
         spread(self.state)
+    }
+}
+
+/// A [`Mix`] as a standard map's hasher: each word written a fold, other
+/// bytes as [`Mix::bytes`] takes them. O(n) for n bytes written.
+impl Hasher for Mix {
+    fn write(&mut self, bytes: &[u8]) {
+        self.bytes(bytes);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.pair(value, 0);
+    }
+
+    fn finish(&self) -> u64 {
+        Mix::finish(self)
     }
 }
 
@@ -582,6 +608,38 @@ mod tests {
             assert!(table.remove(hash, |&(k, _)| k == key).is_some());
             check(&table, &reference);
         }
+    }
+
+    /// A standard map under a seed finds, replaces, and removes keys as one
+    /// under SipHash does, words written as a fold each and bytes taken as
+    /// [`Mix::bytes`] takes them.
+    #[test]
+    fn a_map_under_a_seed_keeps_every_key() {
+        let mut seeded: HashMap<(u64, String), u64, Seed> = HashMap::default();
+        let mut reference = HashMap::new();
+        for (round, value) in values(7).take(20_000).enumerate() {
+            let key = (value % 3000, format!("{}", value % 7));
+            match round % 4 {
+                3 => assert_eq!(seeded.remove(&key), reference.remove(&key)),
+                _ => assert_eq!(
+                    seeded.insert(key.clone(), value),
+                    reference.insert(key, value)
+                ),
+            }
+        }
+        assert_eq!(seeded.len(), reference.len());
+        for (key, value) in &reference {
+            assert_eq!(seeded.get(key), Some(value));
+        }
+        let seed = Seed::new();
+        let mut mix = seed.mix();
+        mix.pair(5, 0);
+        assert_eq!(seed.hash_one(5u64), mix.finish());
+        let mut mix = seed.mix();
+        mix.bytes(b"abc");
+        let mut hasher = seed.build_hasher();
+        hasher.write(b"abc");
+        assert_eq!(hasher.finish(), mix.finish());
     }
 
     /// Every slice of a text hashes apart from every other, through the
