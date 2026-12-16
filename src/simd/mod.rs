@@ -259,6 +259,39 @@ fn subrows(cells: &[i32], size: usize) -> [ChunksExact<'_, i32>; 4] {
     std::array::from_fn(|sub| cells[sub * span..(sub + 1) * span].chunks_exact(size))
 }
 
+/// Rounds two `f64` coordinates (each within `±2³⁰`) to nearest `i32`, ties
+/// to even, and returns them packed into one `u64` (`x` in the low 32 bits,
+/// `y` in the high 32 bits). O(1).
+#[inline(always)]
+pub(crate) fn round_pack_f64x2(p: [f64; 2]) -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        x86::round_pack_f64x2_sse2(p)
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        aarch64::round_pack_f64x2_neon(p)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
+    {
+        const SHIFT: f64 = 6_755_399_441_055_744.0;
+        let x = (p[0] + SHIFT).to_bits() as u32;
+        let y = (p[1] + SHIFT).to_bits() as u32;
+        u64::from(x) | (u64::from(y) << 32)
+    }
+}
+
 /// Decodes consecutive one-byte CFF/CFF2 integers (`32..=246` -> `-107..=107`)
 /// from `src` into `dst` using the build target's vector instructions,
 /// returning the count decoded before the first non-1-byte byte or slice end.

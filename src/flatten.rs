@@ -114,13 +114,18 @@ pub fn flatten(commands: &[Command], out: &mut Polygons) {
 const FORWARD_MAX: usize = 256;
 
 /// Squared second-difference thresholds in raster units² at [`TOLERANCE`]
-/// (16 raster units): a quadratic with `m2 ≤ QUAD_ONE` takes 1 piece and
-/// with `m2 ≤ QUAD_TWO` takes at most 2; a cubic with `m2 ≤ CUBIC_ONE` takes
-/// 1 piece and with `m2 ≤ CUBIC_TWO` takes at most 2.
+/// (16 raster units): a quadratic with `m2 ≤ QUAD_ONE` takes 1 piece,
+/// `QUAD_TWO` 2, `QUAD_THREE` 3, `QUAD_FOUR` 4; a cubic likewise.
 const QUAD_ONE: f64 = 4_096.0;
 const QUAD_TWO: f64 = 65_536.0;
+const QUAD_THREE: f64 = 331_776.0;
+const QUAD_FOUR: f64 = 1_048_576.0;
 const CUBIC_ONE: f64 = 455.111_111_111_111;
 const CUBIC_TWO: f64 = 7_281.777_777_777_776;
+const CUBIC_THREE: f64 = 36_864.0;
+const CUBIC_FOUR: f64 = 116_508.444_444_444_44;
+const INV_9: f64 = 1.0 / 9.0;
+const INV_27: f64 = 1.0 / 27.0;
 
 /// [`flatten`], stopping once it would sample more than `limit` points,
 /// whether it keeps them or drops them as repeats, for paths whose size
@@ -150,9 +155,9 @@ pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) ->
                     return None;
                 }
                 room -= 1;
-                let pt = round(p);
-                last = pack(pt);
-                points.push(pt);
+                let packed = round_pack(p);
+                last = packed;
+                points.push(unpack(packed));
             }
             Command::Line(p) => {
                 let p = units(p);
@@ -164,7 +169,7 @@ pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) ->
                     return None;
                 }
                 room -= 1;
-                keep(points, &mut last, round(p));
+                keep_f64(points, &mut last, p);
             }
             Command::Quad(c, p) => {
                 let (c, p) = (units(c), units(p));
@@ -197,7 +202,7 @@ pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) ->
 }
 
 /// Flattens one quadratic curve `(p0, p1, p2)` in raster units into `points`
-/// at [`TOLERANCE`], using direct formulas for 1–2 pieces, `f64` forward
+/// at [`TOLERANCE`], using direct formulas for 1–4 pieces, `f64` forward
 /// differencing up to [`FORWARD_MAX`] pieces, and Horner evaluation beyond.
 /// O(min(n, room)) for its n pieces.
 #[inline(always)]
@@ -216,33 +221,72 @@ fn flatten_quad(
             return None;
         }
         *room -= 1;
-        keep(points, last, round(p2));
+        keep_f64(points, last, p2);
         return Some(());
     }
     if m2 <= QUAD_TWO {
+        let mid = [
+            0.25 * (p0[0] + p2[0]) + 0.5 * p1[0],
+            0.25 * (p0[1] + p2[1]) + 0.5 * p1[1],
+        ];
         if *room < 2 {
             if *room == 1 {
-                keep(
-                    points,
-                    last,
-                    round([
-                        0.25 * (p0[0] + p2[0]) + 0.5 * p1[0],
-                        0.25 * (p0[1] + p2[1]) + 0.5 * p1[1],
-                    ]),
-                );
+                keep_f64(points, last, mid);
             }
             return None;
         }
         *room -= 2;
-        keep(
-            points,
-            last,
-            round([
-                0.25 * (p0[0] + p2[0]) + 0.5 * p1[0],
-                0.25 * (p0[1] + p2[1]) + 0.5 * p1[1],
-            ]),
-        );
-        keep(points, last, round(p2));
+        keep_f64(points, last, mid);
+        keep_f64(points, last, p2);
+        return Some(());
+    }
+    if m2 <= QUAD_THREE {
+        let p_1 = [
+            (4.0 * (p0[0] + p1[0]) + p2[0]) * INV_9,
+            (4.0 * (p0[1] + p1[1]) + p2[1]) * INV_9,
+        ];
+        let p_2 = [
+            (p0[0] + 4.0 * (p1[0] + p2[0])) * INV_9,
+            (p0[1] + 4.0 * (p1[1] + p2[1])) * INV_9,
+        ];
+        if *room < 3 {
+            let pts = [p_1, p_2];
+            for &pt in &pts[..(*room).min(2)] {
+                keep_f64(points, last, pt);
+            }
+            return None;
+        }
+        *room -= 3;
+        keep_f64(points, last, p_1);
+        keep_f64(points, last, p_2);
+        keep_f64(points, last, p2);
+        return Some(());
+    }
+    if m2 <= QUAD_FOUR {
+        let p_1 = [
+            (9.0 * p0[0] + 6.0 * p1[0] + p2[0]) * 0.0625,
+            (9.0 * p0[1] + 6.0 * p1[1] + p2[1]) * 0.0625,
+        ];
+        let p_2 = [
+            0.25 * (p0[0] + p2[0]) + 0.5 * p1[0],
+            0.25 * (p0[1] + p2[1]) + 0.5 * p1[1],
+        ];
+        let p_3 = [
+            (p0[0] + 6.0 * p1[0] + 9.0 * p2[0]) * 0.0625,
+            (p0[1] + 6.0 * p1[1] + 9.0 * p2[1]) * 0.0625,
+        ];
+        if *room < 4 {
+            let pts = [p_1, p_2, p_3];
+            for &pt in &pts[..(*room).min(3)] {
+                keep_f64(points, last, pt);
+            }
+            return None;
+        }
+        *room -= 4;
+        keep_f64(points, last, p_1);
+        keep_f64(points, last, p_2);
+        keep_f64(points, last, p_3);
+        keep_f64(points, last, p2);
         return Some(());
     }
     let b = [2.0 * (p1[0] - p0[0]), 2.0 * (p1[1] - p0[1])];
@@ -264,12 +308,12 @@ fn flatten_quad(
         for _ in 0..steps {
             p = [p[0] + dp[0], p[1] + dp[1]];
             dp = [dp[0] + ddp[0], dp[1] + ddp[1]];
-            keep(points, last, round(p));
+            keep_f64(points, last, p);
         }
         if !fit {
             return None;
         }
-        keep(points, last, round(p2));
+        keep_f64(points, last, p2);
         return Some(());
     }
     let at = move |t: f64| [p0[0] + t * (b[0] + t * a[0]), p0[1] + t * (b[1] + t * a[1])];
@@ -277,7 +321,7 @@ fn flatten_quad(
 }
 
 /// Flattens one cubic curve `(p0, p1, p2, p3)` in raster units into `points`
-/// at [`TOLERANCE`], using direct formulas for 1–2 pieces, `f64` forward
+/// at [`TOLERANCE`], using direct formulas for 1–4 pieces, `f64` forward
 /// differencing up to [`FORWARD_MAX`] pieces, and Horner evaluation beyond.
 /// O(min(n, room)) for its n pieces.
 #[inline(always)]
@@ -299,7 +343,7 @@ fn flatten_cubic(
             return None;
         }
         *room -= 1;
-        keep(points, last, round(p3));
+        keep_f64(points, last, p3);
         return Some(());
     }
     if m2 <= CUBIC_TWO {
@@ -309,13 +353,62 @@ fn flatten_cubic(
         ];
         if *room < 2 {
             if *room == 1 {
-                keep(points, last, round(mid));
+                keep_f64(points, last, mid);
             }
             return None;
         }
         *room -= 2;
-        keep(points, last, round(mid));
-        keep(points, last, round(p3));
+        keep_f64(points, last, mid);
+        keep_f64(points, last, p3);
+        return Some(());
+    }
+    if m2 <= CUBIC_THREE {
+        let p_1 = [
+            (8.0 * p0[0] + 12.0 * p1[0] + 6.0 * p2[0] + p3[0]) * INV_27,
+            (8.0 * p0[1] + 12.0 * p1[1] + 6.0 * p2[1] + p3[1]) * INV_27,
+        ];
+        let p_2 = [
+            (p0[0] + 6.0 * p1[0] + 12.0 * p2[0] + 8.0 * p3[0]) * INV_27,
+            (p0[1] + 6.0 * p1[1] + 12.0 * p2[1] + 8.0 * p3[1]) * INV_27,
+        ];
+        if *room < 3 {
+            let pts = [p_1, p_2];
+            for &pt in &pts[..(*room).min(2)] {
+                keep_f64(points, last, pt);
+            }
+            return None;
+        }
+        *room -= 3;
+        keep_f64(points, last, p_1);
+        keep_f64(points, last, p_2);
+        keep_f64(points, last, p3);
+        return Some(());
+    }
+    if m2 <= CUBIC_FOUR {
+        let p_1 = [
+            (27.0 * (p0[0] + p1[0]) + 9.0 * p2[0] + p3[0]) * 0.015625,
+            (27.0 * (p0[1] + p1[1]) + 9.0 * p2[1] + p3[1]) * 0.015625,
+        ];
+        let p_2 = [
+            0.125 * (p0[0] + p3[0] + 3.0 * (p1[0] + p2[0])),
+            0.125 * (p0[1] + p3[1] + 3.0 * (p1[1] + p2[1])),
+        ];
+        let p_3 = [
+            (p0[0] + 9.0 * p1[0] + 27.0 * (p2[0] + p3[0])) * 0.015625,
+            (p0[1] + 9.0 * p1[1] + 27.0 * (p2[1] + p3[1])) * 0.015625,
+        ];
+        if *room < 4 {
+            let pts = [p_1, p_2, p_3];
+            for &pt in &pts[..(*room).min(3)] {
+                keep_f64(points, last, pt);
+            }
+            return None;
+        }
+        *room -= 4;
+        keep_f64(points, last, p_1);
+        keep_f64(points, last, p_2);
+        keep_f64(points, last, p_3);
+        keep_f64(points, last, p3);
         return Some(());
     }
     let b = [3.0 * (p1[0] - p0[0]), 3.0 * (p1[1] - p0[1])];
@@ -344,12 +437,12 @@ fn flatten_cubic(
             p = [p[0] + dp[0], p[1] + dp[1]];
             dp = [dp[0] + ddp[0], dp[1] + ddp[1]];
             ddp = [ddp[0] + dddp[0], ddp[1] + dddp[1]];
-            keep(points, last, round(p));
+            keep_f64(points, last, p);
         }
         if !fit {
             return None;
         }
-        keep(points, last, round(p3));
+        keep_f64(points, last, p3);
         return Some(());
     }
     let at = move |t: f64| {
@@ -361,10 +454,17 @@ fn flatten_cubic(
     samples(points, last, room, pieces, at, p3)
 }
 
-/// Packs a 24.8 point into one `u64` for single-register equality checks. O(1).
+/// Rounds `p` in raster units to `[i32; 2]` (ties to even) packed in one `u64`.
+/// O(1).
 #[inline(always)]
-fn pack(point: [i32; 2]) -> u64 {
-    u64::from(point[0] as u32) | (u64::from(point[1] as u32) << 32)
+fn round_pack(p: [f64; 2]) -> u64 {
+    crate::simd::round_pack_f64x2(p)
+}
+
+/// Unpacks a `u64` returned by [`round_pack`] back into `[i32; 2]`. O(1).
+#[inline(always)]
+fn unpack(packed: u64) -> [i32; 2] {
+    [packed as i32, (packed >> 32) as i32]
 }
 
 /// Opens a contour at the current point `at`, its first point taking a
@@ -380,9 +480,9 @@ fn begin(
 ) -> Option<()> {
     (*open, *start) = (Some(points.len()), at);
     *room = room.checked_sub(1)?;
-    let pt = round(at);
-    *last = pack(pt);
-    points.push(pt);
+    let packed = round_pack(at);
+    *last = packed;
+    points.push(unpack(packed));
     Some(())
 }
 
@@ -398,13 +498,12 @@ fn end_contour(points: &mut Vec<[i32; 2]>, ends: &mut Vec<usize>, first: usize) 
     }
 }
 
-/// Adds `point` to `points` unless it repeats `last`, the last point kept,
-/// which it then becomes. O(1).
+/// Rounds `p` and appends it to `points` unless it repeats `last`. O(1).
 #[inline(always)]
-fn keep(points: &mut Vec<[i32; 2]>, last: &mut u64, point: [i32; 2]) {
-    let packed = pack(point);
+fn keep_f64(points: &mut Vec<[i32; 2]>, last: &mut u64, p: [f64; 2]) {
+    let packed = round_pack(p);
     if packed != *last {
-        points.push(point);
+        points.push(unpack(packed));
         *last = packed;
     }
 }
@@ -433,9 +532,9 @@ fn samples(
     let mut i = 0.0;
     for _ in 1..n {
         i += 1.0;
-        keep(points, last, round(at(i * pieces.step)));
+        keep_f64(points, last, at(i * pieces.step));
     }
-    keep(points, last, round(end));
+    keep_f64(points, last, end);
     Some(())
 }
 
@@ -454,7 +553,7 @@ fn some_samples(
     let mut i = 0.0;
     for _ in 0..room.min(pieces.count - 1) {
         i += 1.0;
-        keep(points, &mut last, round(at(i * pieces.step)));
+        keep_f64(points, &mut last, at(i * pieces.step));
     }
     last
 }
@@ -483,16 +582,6 @@ fn clamped(p: [f64; 2]) -> [f64; 2] {
             v.clamp(-LIMIT, LIMIT)
         }
     })
-}
-
-/// `p`, in raster units within ±2³¹, rounded to whole units, ties to
-/// even: adding 1,5 × 2⁵² puts each coordinate where `f64` steps by 1,
-/// which rounds it, and the low 32 bits of the sum's significand are the
-/// rounded value's two's complement. O(1).
-#[inline(always)]
-fn round(p: [f64; 2]) -> [i32; 2] {
-    const SHIFT: f64 = 6_755_399_441_055_744.0;
-    p.map(|v| (v + SHIFT).to_bits() as i32)
 }
 
 /// A curve's pieces of equal parameter step: their count n, and the step
