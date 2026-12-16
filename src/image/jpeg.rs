@@ -129,7 +129,8 @@ pub fn size(data: &[u8]) -> Result<Size, Error> {
 /// without decoding it, in the first frame header that parses, 0 and 0
 /// when none does: its pixels padded to whole MCUs, which every
 /// component's blocks cover; and the blocks its scans code, each scan's as
-/// [`decode`] walks them, over the scans it accepts. O(bytes).
+/// [`decode`] walks them, over its first 500 scans, a superset of those it
+/// accepts. O(bytes).
 pub fn extent(data: &[u8]) -> (u64, u64) {
     let mut reader = BitReader::new(data, 2);
     let mut frame: Option<Frame> = None;
@@ -163,8 +164,12 @@ pub fn extent(data: &[u8]) -> (u64, u64) {
 /// The blocks a scan whose header is `body` codes in `frame`, as
 /// [`decode_scan`] walks them, at least as many as it decodes: those of
 /// every whole MCU of an interleaved scan, else those of its component's
-/// own extent, 0 for a header it refuses outright. O(c × d) for the c
-/// components the scan names and d of the frame's.
+/// own extent. A header with an invalid component count or length, or
+/// naming no component of the frame, counts 0; one that `decode_scan`
+/// refuses for another reason (a duplicate or unknown component beside
+/// known ones, more than 10 blocks an MCU, an invalid progression or table
+/// slot) still counts the blocks of each known component it names.
+/// O(c × d) for the c components the scan names and d of the frame's.
 fn scan_blocks(frame: &Frame, body: &[u8]) -> u64 {
     let count = usize::from(body.first().copied().unwrap_or(0));
     if !(1..=4).contains(&count) || body.len() != 4 + 2 * count {

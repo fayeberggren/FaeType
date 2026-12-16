@@ -57,9 +57,13 @@ pub fn decode_work(data: &[u8], jpeg: bool, size: Size) -> u64 {
 
 /// The units of [`decode_work`] for each block a JPEG scan codes. Of the
 /// blocks measured, a sequential scan's, decoded and transformed, retires
-/// up to about 3.250 instructions (2.044 with the 5 bits that run every
-/// row of the transform, 3.248 with the 27 that run every row and column),
-/// and a progressive refinement scan's about 890.
+/// 977 to 7.298 instructions (977 with the 2 bits of a lone DC
+/// coefficient, 2.044 with the 5 that run every row of the transform,
+/// 3.248 with the 27 that run every row and column, 7.298 with the 127 of
+/// all 64 coefficients), and a progressive refinement scan's about 880.
+/// With the bits that code it, which [`read_work`] counts a byte at a
+/// time, none takes more than about 440 instructions a unit: 2.044 over
+/// 4 + 5/8 units, 3.248 over 4 + 27/8, 7.298 over 4 + 127/8.
 const SCAN_BLOCK_WORK: u64 = 4;
 
 /// The two RGBA8 forms a decoder writes.
