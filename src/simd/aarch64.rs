@@ -95,12 +95,17 @@ fn neon_rows_clearing<const EVEN_ODD: bool, const STEPS: usize>(
 }
 
 /// The sum `job`'s rows start from, in every lane, and its coverage byte,
-/// in every byte. O(1).
+/// in every byte, matching [`crate::raster::resolve`] bit for bit (including
+/// wrapped `i32::MIN`). O(1).
 #[target_feature(enable = "neon")]
 fn neon_starts<const EVEN_ODD: bool>(job: &Job) -> (int32x4_t, uint8x16_t) {
-    let start = vdupq_n_s32(job.winding * FULL);
-    let first = neon_coverage::<EVEN_ODD>([vdupq_n_s32(0); 2], &mut start.clone());
-    (start, vdupq_lane_u8::<0>(first))
+    let sum = job.winding * FULL;
+    let filled = if EVEN_ODD {
+        sum & FULL != 0
+    } else {
+        sum != 0 && sum != i32::MIN
+    };
+    (vdupq_n_s32(sum), vdupq_n_u8(if filled { 255 } else { 0 }))
 }
 
 /// [`resolve_neon`] of a single-sampled job, under even-odd when
@@ -219,23 +224,50 @@ fn neon_step16<const EVEN_ODD: bool, C: Step>(
                 &mut out[8..],
                 neon_compute8::<EVEN_ODD>([c, d], carry, last),
             );
-            cells.clear(8);
+            neon_clear8(&mut cells, 8);
         }
-    } else {
+    } else if !high {
         neon_store8(
             &mut out[..8],
             neon_compute8::<EVEN_ODD>([a, b], carry, last),
         );
-        cells.clear(0);
-        if high {
-            neon_store8(
-                &mut out[8..],
-                neon_compute8::<EVEN_ODD>([c, d], carry, last),
-            );
-            cells.clear(8);
-        } else {
-            neon_store8(&mut out[8..], vget_low_u8(*last));
-        }
+        neon_clear8(&mut cells, 0);
+        neon_store8(&mut out[8..], vget_low_u8(*last));
+    } else {
+        let low_bytes = neon_coverage::<EVEN_ODD>([a, b], carry);
+        let high_bytes = neon_coverage::<EVEN_ODD>([c, d], carry);
+        let bytes = vcombine_u8(low_bytes, high_bytes);
+        // SAFETY: `out` is 16 writable bytes, and the store takes any
+        // alignment.
+        unsafe { vst1q_u8(out.as_mut_ptr(), bytes) };
+        *last = vdupq_laneq_u8::<15>(bytes);
+        neon_clear16(&mut cells);
+    }
+}
+
+/// Sets the 8 cells at `at` in `cells` to 0 with one NEON store when `cells`
+/// is clearing. O(1).
+#[target_feature(enable = "neon")]
+fn neon_clear8<C: Step>(cells: &mut C, at: usize) {
+    if let Some(slice) = cells.get_mut() {
+        let half: &mut [i32; 8] = (&mut slice[at..at + 8]).try_into().expect("8 cells");
+        let zero = vdupq_n_s32(0);
+        // SAFETY: `half` is 8 writable `i32`s, and the store takes any
+        // alignment.
+        unsafe { vst1q_s32_x2(half.as_mut_ptr(), int32x4x2_t(zero, zero)) };
+    }
+}
+
+/// Sets all 16 cells of `cells` to 0 with one NEON store when `cells` is
+/// clearing. O(1).
+#[target_feature(enable = "neon")]
+fn neon_clear16<C: Step>(cells: &mut C) {
+    if let Some(slice) = cells.get_mut() {
+        let step: &mut [i32; 16] = slice.try_into().expect("16 cells");
+        let zero = vdupq_n_s32(0);
+        // SAFETY: `step` is 16 writable `i32`s, and the store takes any
+        // alignment.
+        unsafe { vst1q_s32_x4(step.as_mut_ptr(), int32x4x4_t(zero, zero, zero, zero)) };
     }
 }
 

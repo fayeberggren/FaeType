@@ -65,13 +65,27 @@ pub(super) fn resolve_clearing_avx2(job: &Job, cells: &mut [i32], out: &mut [u8]
     }
 }
 
+/// The coverage byte of a row's starting winding `sum` (a multiple of
+/// [`FULL`]) in every byte of a 128-bit vector, matching
+/// [`crate::raster::resolve`] bit for bit (including wrapped `i32::MIN`).
+/// O(1).
+#[target_feature(enable = "sse2")]
+fn sse_start_coverage<const EVEN_ODD: bool>(sum: i32) -> __m128i {
+    let filled = if EVEN_ODD {
+        sum & FULL != 0
+    } else {
+        sum != 0 && sum != i32::MIN
+    };
+    _mm_set1_epi8(if filled { -1 } else { 0 })
+}
+
 /// [`resolve_clearing_avx2`] under even-odd when `EVEN_ODD`, else nonzero.
 /// O(p) for p raster pixels.
 #[target_feature(enable = "avx2")]
 fn avx2_job_clearing<const EVEN_ODD: bool>(job: &Job, cells: &mut [i32], out: &mut [u8]) {
-    let start = _mm256_set1_epi32(job.winding * FULL);
-    let first = avx2_coverage::<EVEN_ODD>(_mm256_setzero_si256(), &mut start.clone());
-    let first = _mm_shuffle_epi8(first, _mm_setzero_si128());
+    let sum = job.winding * FULL;
+    let start = _mm256_set1_epi32(sum);
+    let first = sse_start_coverage::<EVEN_ODD>(sum);
     let width = job.width as usize;
     let cells = &mut cells[..width * job.height as usize];
     let out = &mut out[..cells.len()];
@@ -114,10 +128,10 @@ fn avx2_rows_clearing<const EVEN_ODD: bool, const STEPS: usize>(
 /// loops, else each row through [`avx2_row`]. O(p) for p raster pixels.
 #[target_feature(enable = "avx2")]
 fn avx2_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
-    let start = _mm256_set1_epi32(job.winding * FULL);
+    let sum = job.winding * FULL;
+    let start = _mm256_set1_epi32(sum);
     // The coverage byte of the sum each row starts from, in every byte.
-    let first = avx2_coverage::<EVEN_ODD>(_mm256_setzero_si256(), &mut start.clone());
-    let first = _mm_shuffle_epi8(first, _mm_setzero_si128());
+    let first = sse_start_coverage::<EVEN_ODD>(sum);
     let (width, height) = (job.width as usize, job.height as usize);
     let cells = &cells[..width * height];
     if stride == width && width.is_multiple_of(16) {
@@ -485,10 +499,9 @@ pub(super) fn resolve_clearing_sse42(job: &Job, cells: &mut [i32], out: &mut [u8
 /// [`avx2_job_clearing`] over 4 lanes. O(p) for p raster pixels.
 #[target_feature(enable = "sse4.2")]
 fn sse_job_clearing<const EVEN_ODD: bool>(job: &Job, cells: &mut [i32], out: &mut [u8]) {
-    let start = _mm_set1_epi32(job.winding * FULL);
-    let zero = _mm_setzero_si128();
-    let first = sse_coverage::<EVEN_ODD>([zero; 2], &mut start.clone());
-    let first = _mm_shuffle_epi8(first, zero);
+    let sum = job.winding * FULL;
+    let start = _mm_set1_epi32(sum);
+    let first = sse_start_coverage::<EVEN_ODD>(sum);
     let width = job.width as usize;
     let cells = &mut cells[..width * job.height as usize];
     let out = &mut out[..cells.len()];
@@ -524,10 +537,9 @@ fn sse_rows_clearing<const EVEN_ODD: bool, const STEPS: usize>(
 /// [`avx2_job`] over 4 lanes. O(p) for p raster pixels.
 #[target_feature(enable = "sse4.2")]
 fn sse_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
-    let start = _mm_set1_epi32(job.winding * FULL);
-    let zero = _mm_setzero_si128();
-    let first = sse_coverage::<EVEN_ODD>([zero; 2], &mut start.clone());
-    let first = _mm_shuffle_epi8(first, zero);
+    let sum = job.winding * FULL;
+    let start = _mm_set1_epi32(sum);
+    let first = sse_start_coverage::<EVEN_ODD>(sum);
     let (width, height) = (job.width as usize, job.height as usize);
     let cells = &cells[..width * height];
     if stride == width && width.is_multiple_of(16) {
