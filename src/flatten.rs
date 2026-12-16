@@ -409,18 +409,18 @@ fn cubic_form(
 }
 
 /// Passes the points after `p0` of the quadratic from `p0` through `p1` to
-/// `p2`, flattened within `tolerance`, to `emit`, ending with `p2`, until
-/// `emit` returns false; false when it did. With `turns`, a quadratic whose
-/// points are collinear also passes the point where it turns back, if it
-/// does, as a stroke needs; a fill, which encloses no area there, does not.
-/// O(n) for its n segments.
+/// `p2`, flattened within `tolerance`, with their parameters, to `emit`,
+/// ending with `p2` at 1, until `emit` returns false; false when it did.
+/// With `turns`, a quadratic whose points are collinear also passes the
+/// point where it turns back, if it does, as a stroke needs; a fill, which
+/// encloses no area there, does not. O(n) for its n segments.
 pub(crate) fn quad_points(
     p0: [f64; 2],
     p1: [f64; 2],
     p2: [f64; 2],
     tolerance: f64,
     turns: bool,
-    emit: &mut impl FnMut([f64; 2]) -> bool,
+    emit: &mut impl FnMut([f64; 2], f64) -> bool,
 ) -> bool {
     let (pieces, at) = quad_form(p0, p1, p2, tolerance);
     if collinear(p0, p1, p2) {
@@ -429,28 +429,28 @@ pub(crate) fn quad_points(
         let a = [p0[0] - 2.0 * p1[0] + p2[0], p0[1] - 2.0 * p1[1] + p2[1]];
         let b = [2.0 * (p1[0] - p0[0]), 2.0 * (p1[1] - p0[1])];
         let t = -(b[0] * a[0] + b[1] * a[1]) / (2.0 * (a[0] * a[0] + a[1] * a[1]));
-        if turns && t > 0.0 && t < 1.0 && !emit(at(t)) {
+        if turns && t > 0.0 && t < 1.0 && !emit(at(t), t) {
             return false;
         }
-        return emit(p2);
+        return emit(p2, 1.0);
     }
-    pieces.parameters().all(|t| emit(at(t))) && emit(p2)
+    pieces.parameters().all(|t| emit(at(t), t)) && emit(p2, 1.0)
 }
 
 /// Passes the points after `p0` of the cubic from `p0` through `p1` and
-/// `p2` to `p3`, flattened within `tolerance`, to `emit`, ending with
-/// `p3`, until `emit` returns false; false when it did. O(n) for its n
-/// segments.
+/// `p2` to `p3`, flattened within `tolerance`, with their parameters, to
+/// `emit`, ending with `p3` at 1, until `emit` returns false; false when it
+/// did. O(n) for its n segments.
 pub(crate) fn cubic_points(
     p0: [f64; 2],
     p1: [f64; 2],
     p2: [f64; 2],
     p3: [f64; 2],
     tolerance: f64,
-    emit: &mut impl FnMut([f64; 2]) -> bool,
+    emit: &mut impl FnMut([f64; 2], f64) -> bool,
 ) -> bool {
     let (pieces, at) = cubic_form(p0, p1, p2, p3, tolerance);
-    pieces.parameters().all(|t| emit(at(t))) && emit(p3)
+    pieces.parameters().all(|t| emit(at(t), t)) && emit(p3, 1.0)
 }
 
 #[cfg(test)]
@@ -551,8 +551,8 @@ mod tests {
         // Through (10, 0) and back to (5, 0): the curve reaches 20/3 at
         // t = 2/3, where its derivative, d01 − t dd, is zero.
         let mut points = Vec::new();
-        let mut collect = |p| {
-            points.push(p);
+        let mut collect = |p, t| {
+            points.push((p, t));
             true
         };
         assert!(quad_points(
@@ -564,12 +564,14 @@ mod tests {
             &mut collect
         ));
         assert_eq!(points.len(), 2);
-        assert!((points[0][0] - 20.0 / 3.0).abs() < 1e-12, "{points:?}");
-        assert_eq!(points[1], [5.0, 0.0]);
+        let ([x, _], t) = points[0];
+        assert!((x - 20.0 / 3.0).abs() < 1e-12, "{points:?}");
+        assert!((t - 2.0 / 3.0).abs() < 1e-12, "{points:?}");
+        assert_eq!(points[1], ([5.0, 0.0], 1.0));
         // A straight quadratic, with its control point inside, has none.
         points.clear();
-        let mut collect = |p| {
-            points.push(p);
+        let mut collect = |p, t| {
+            points.push((p, t));
             true
         };
         assert!(quad_points(
@@ -580,10 +582,10 @@ mod tests {
             true,
             &mut collect
         ));
-        assert_eq!(points, [[5.0, 5.0]]);
+        assert_eq!(points, [([5.0, 5.0], 1.0)]);
         // A sink that refuses a point stops the curve there.
         let mut taken = 0;
-        let mut refuse = |_| {
+        let mut refuse = |_, _| {
             taken += 1;
             taken < 3
         };

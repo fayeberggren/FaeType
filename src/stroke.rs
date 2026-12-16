@@ -520,7 +520,7 @@ fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpat
         let first = subpath.vertices.len();
         let vertices = &mut subpath.vertices;
         // Stops the curve at the point past the limit.
-        let mut push = |q: V| {
+        let mut push = |q: V, _: f64| {
             if vertices.last().is_some_and(|v| v.p != q) {
                 if points == MAX_VERTICES {
                     return false;
@@ -534,7 +534,7 @@ fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpat
             true
         };
         let complete = match controls {
-            [None, _] => push(end),
+            [None, _] => push(end, 1.0),
             [Some(c), None] => quad_points(p0, c, end, tolerance, true, &mut push),
             [Some(c0), Some(c1)] => cubic_points(p0, c0, c1, end, tolerance, &mut push),
         };
