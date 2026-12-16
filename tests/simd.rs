@@ -10,7 +10,8 @@
 //! each from its gap's winding. Each job resolves under nonzero and
 //! even-odd, an entry's also from winding −1, through every kernel the CPU
 //! runs ([`Kernel::supported`]), which must give the reference's coverage
-//! byte for byte, into rows whose padding and surroundings stay untouched.
+//! byte for byte, into padded rows and into rows without gaps, whose
+//! padding and surroundings stay untouched.
 //! A glyph whose flattening repeats an earlier glyph's of its face, as all
 //! but 257 of the 65.535 of `FDArrayTest65535.otf` do, and a job past the
 //! path renderer's scratch, which the renderer never makes, are counted and
@@ -83,8 +84,9 @@ impl Checker {
     /// Accumulates the walks of `lines` ([`Lines`]) into the `width` ×
     /// `height` raster of `job`, supersampled when its `supersample`, and
     /// resolves it under both rules from each of `windings` through every
-    /// kernel, a case each. O(c + k × w × p) for c cells crossed, k
-    /// kernels, w windings, and p raster pixels.
+    /// kernel, into padded rows and into rows without gaps, a case each.
+    /// O(c + k × w × p) for c cells crossed, k kernels, w windings, and p
+    /// raster pixels.
     fn check(
         &mut self,
         lines: Lines,
@@ -120,35 +122,41 @@ impl Checker {
         for walk in &self.batch.walks {
             accumulate(walk, job.stride() as i32, &mut self.cells);
         }
-        // Rows padded by 3 bytes, from byte 1, so they start unaligned.
-        let stride = width as usize + 3;
-        let len = 1 + (height as usize - 1) * stride + width as usize + 7;
-        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-            for &winding in windings {
-                let job = Job {
-                    rule,
-                    winding,
-                    ..job.clone()
-                };
-                self.expected.clear();
-                self.expected.resize(len, 0xa5);
-                raster::resolve(&job, &self.cells, &mut self.expected[1..], stride);
-                let differs = self.kernels.iter().find(|kernel| {
-                    self.out.clear();
-                    self.out.resize(len, 0xa5);
-                    kernel.resolve(&job, &self.cells, &mut self.out[1..], stride);
-                    self.out != self.expected
-                });
-                match differs {
-                    None => report.passed += 1,
-                    Some(kernel) => report.failed.push(format!(
-                        "{}: the {} kernel differs from the reference under {rule:?} from \
-                         winding {winding}, {} × {} px, supersampled {supersample}",
-                        what(),
-                        kernel.name(),
-                        number(width),
-                        number(height)
-                    )),
+        // Rows padded by 3 bytes and rows without gaps, both from byte 1, so
+        // they start unaligned: the x86 kernels run a single-sampled job
+        // whose rows fill `out` without gaps in whole steps of 16 cells, as
+        // every strip's do, through loops of their own.
+        for stride in [width as usize + 3, width as usize] {
+            let len = 1 + (height as usize - 1) * stride + width as usize + 7;
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                for &winding in windings {
+                    let job = Job {
+                        rule,
+                        winding,
+                        ..job.clone()
+                    };
+                    self.expected.clear();
+                    self.expected.resize(len, 0xa5);
+                    raster::resolve(&job, &self.cells, &mut self.expected[1..], stride);
+                    let differs = self.kernels.iter().find(|kernel| {
+                        self.out.clear();
+                        self.out.resize(len, 0xa5);
+                        kernel.resolve(&job, &self.cells, &mut self.out[1..], stride);
+                        self.out != self.expected
+                    });
+                    match differs {
+                        None => report.passed += 1,
+                        Some(kernel) => report.failed.push(format!(
+                            "{}: the {} kernel differs from the reference under {rule:?} from \
+                             winding {winding}, {} × {} px in rows {} bytes apart, supersampled \
+                             {supersample}",
+                            what(),
+                            kernel.name(),
+                            number(width),
+                            number(height),
+                            number(stride)
+                        )),
+                    }
                 }
             }
         }
