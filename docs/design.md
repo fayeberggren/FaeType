@@ -804,7 +804,8 @@ raster of the test data, of 12 variable and colour families from Google
 Fonts, of Noto Sans CJK SC's variable build, and of a desktop's system fonts
 keeps 1,5 or more under its drain at every size of the table below (glyphs
 1562 and 1563 of Handjet with every axis at an extreme), and the heaviest
-colour picture 1,5 or more under its drain. The largest image of a real
+colour picture 1,46 or more (Noto Color Emoji's COLRv1 build at 8 px). The
+largest image of a real
 colour bitmap font, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes a third
 of the decode drain with its 54.202 bytes; no real font's SVG glyph measured
 embeds an image, and Fontself, which makes bitmap SVG fonts, lets an author

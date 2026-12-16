@@ -770,8 +770,8 @@ pub struct RasterWork {
 
 impl RasterWork {
     /// Its parts in units of fill work, each weighted by what a unit of it
-    /// retires against one of fill work, about 3 instructions: fill + 32 ×
-    /// overlap + 16 × (points + decode). O(1).
+    /// retires against one of fill work, about 3,5 instructions: fill +
+    /// 32 × overlap + 16 × (points + decode). O(1).
     pub fn weighted(&self) -> u64 {
         let other = self.points.saturating_add(self.decode).saturating_mul(16);
         self.fill
