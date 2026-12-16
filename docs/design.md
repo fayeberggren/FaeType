@@ -759,8 +759,8 @@ lets out no more than it adds, so empty glyphs, drawn anew each time,
 cannot make room for heavy ones. A COLR or SVG glyph's picture below
 1.022 px, where its limit still grows, adds 32 for each pixel operation it
 took, its compilation's among them, and at most its limit, to the picture
-level, and lets out 32 for each of a quarter of the limit; one refused
-before any work adds nothing. An SVG glyph or colour bitmap, at every size,
+level, and lets out 32 for each of a quarter of the limit, or no more than
+it adds when it draws nothing. An SVG glyph or colour bitmap, at every size,
 adds 64 for each unit of its images' decoding work
 ([Embedded images](#embedded-images)), which retires 65 to 440
 instructions, to the decode level, and lets out no more than it adds and at

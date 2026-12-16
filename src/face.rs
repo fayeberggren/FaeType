@@ -716,7 +716,8 @@ pub enum Meter {
     /// Each colour picture below 1.022 px per em, where its limit
     /// ([`crate::paint::max_work`]) grows with the size: 32 for each pixel
     /// operation it took, at most its limit, letting out 32 for each of a
-    /// quarter of the limit ([`crate::color::render`]).
+    /// quarter of the limit, or no more than it adds when it draws nothing
+    /// ([`crate::color::render`]).
     Picture,
     /// Each SVG glyph or colour bitmap drawn, at every size: 64 for each
     /// unit of its images' decoding work ([`crate::image::decode_work`]),

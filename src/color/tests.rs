@@ -699,6 +699,31 @@ fn layers_past_the_table_strain_their_face_by_the_work_before_them() {
     assert_eq!(level, 32 * work - limit / 4 * 32);
 }
 
+#[test]
+fn pictures_that_draw_nothing_let_out_no_more_than_they_add() {
+    // Glyph 1's version 0 layers load 120 heavy roots, which draw
+    // nothing; glyph 2's load the empty glyph 1, then run past the
+    // table's records, which no atlas remembers.
+    let count = 120;
+    let mut records: Vec<(u16, u16)> = (0..count).map(|i| (ROOTS + i, 0)).collect();
+    records.push((1, 0));
+    let table = colr(&[], &[], &[], &[(1, 0, count), (2, count, 2)], &records);
+    let instance = face_of(&heavy_glyphs(), &[(b"COLR", table), (b"CPAL", cpal())]);
+    let level = || instance.face().strain(Meter::Picture);
+    assert_eq!(draw(&instance, 1), Ok(Rendered::Nothing));
+    let heavy = level();
+    assert!(heavy > 0);
+    let mut scratch = Scratch::default();
+    for _ in 0..3 {
+        assert_eq!(
+            render(&instance, 2, &STYLE, &mut scratch),
+            Ok(Rendered::Absent)
+        );
+        assert!(scratch.work() > 0);
+        assert_eq!(level(), heavy);
+    }
+}
+
 /// Glyph `comb`, a sawtooth of 120 teeth 3.000 units high, each 20 wide,
 /// over a base 100 units deep, and `pair`, a composite of two such combs
 /// apart, whose two components make its overlap test run: its 486 points

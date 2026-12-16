@@ -152,7 +152,8 @@ pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rend
             &mut spent,
         )
         .map_err(error);
-    super::strain(instance.face(), style.size, spent.work);
+    let pictured = matches!(drawn, Ok(Some(_)));
+    super::strain(instance.face(), style.size, spent.work, pictured);
     instance.face().strain_decoding(spent.decoding);
     Ok(match drawn? {
         Some((picture, x, y, reads_foreground)) => Rendered::Picture(ColorPicture {

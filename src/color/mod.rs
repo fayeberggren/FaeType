@@ -131,14 +131,18 @@ pub fn has_color_glyph(face: &Face, glyph: u16) -> bool {
 /// for each pixel operation of the `work` it took, its compilation's among
 /// them, as far as it got, and at most its limit; letting out 32 for each
 /// of a quarter of the limit, which every real colour picture measured
-/// keeps under. A picture that took no work, refused before it began, is
-/// none. O(1).
-fn strain(face: &Face, size: f32, work: u64) {
+/// keeps under, or, unless it was `drawn`, no more than it adds, so a
+/// glyph that draws nothing, asked for anew each time, cannot make room
+/// for heavy ones. O(1).
+fn strain(face: &Face, size: f32, work: u64, drawn: bool) {
     let limit = paint::max_work(size);
-    if limit >= paint::MAX_WORK || work == 0 {
+    if limit >= paint::MAX_WORK {
         return;
     }
-    face.strain_by(Meter::Picture, 32 * work.min(limit), limit / 4 * 32);
+    let work = 32 * work.min(limit);
+    let drain = limit / 4 * 32;
+    let drain = if drawn { drain } else { drain.min(work) };
+    face.strain_by(Meter::Picture, work, drain);
 }
 
 /// The face's `SVG ` table, when it parses. O(log t + r) for r records.
