@@ -3,52 +3,300 @@
 //!
 //! A row's cells are summed a vector at a time: each vector's inclusive
 //! prefix sum by shifted adds, plus the row's sum before it, held in every
-//! lane, which then moves on by the vector's total. A supersampled row
-//! adds its four subrows' coverage lane by lane, then each pixel's four
-//! lanes by pairwise adds. A row's last cells, fewer than a step's worth,
-//! run as one more step padded with zeros, whose extra lanes are dropped.
+//! lane, which then moves on to the vector's last sum. A single-sampled
+//! row's coverage scales to 8 bits by a multiply and a rounding narrow
+//! shift, 16 cells a step, then 8, then its last cells, padded with zeros
+//! whose lanes are dropped. A job whose rows fill `out` without gaps and
+//! hold whole steps, as every strip's do, runs its rows and their steps in
+//! two plain loops, without slicing each row, and has a clearing resolve
+//! too, which the CPU executor takes: each step sets its halves that are
+//! not all 0 to 0 once read, so the job's cells are 0 afterwards. Rows of
+//! one or two steps, as a strip of one or two tiles has, run their steps
+//! unrolled.
+//!
+//! 8 single-sampled cells that are all 0, or a row's last few, leave the
+//! sum as it was, so they repeat the coverage byte of the cell before them,
+//! or of the row's starting sum; when the first 8 of a step of 16 are 0,
+//! that byte fills all 16, which the second 8 leave when 0 too.
+//!
+//! A supersampled row adds its four subrows' coverage lane by lane, then
+//! each pixel's four lanes by pairwise adds. A row's last pixels, fewer
+//! than a step's worth, run as one more step padded with zeros, whose
+//! extra lanes are dropped.
 
 use std::arch::aarch64::*;
 
-use super::{row, subrows};
+use super::{Step, subrows};
 use crate::raster::{FULL, FillRule, Job};
 
 /// [`crate::raster::resolve`] in NEON. O(p) for p raster pixels.
 #[target_feature(enable = "neon")]
 pub(super) fn resolve_neon(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
-    let start = job.winding * FULL;
-    for y in 0..job.height as usize {
-        let (cells, coverage) = row(job, cells, out, stride, y);
-        match (job.supersample, job.rule) {
-            (false, FillRule::NonZero) => neon_row::<false>(cells, coverage, start),
-            (false, FillRule::EvenOdd) => neon_row::<true>(cells, coverage, start),
-            (true, FillRule::NonZero) => neon_supersampled_row::<false>(cells, coverage, start),
-            (true, FillRule::EvenOdd) => neon_supersampled_row::<true>(cells, coverage, start),
+    match (job.supersample, job.rule) {
+        (false, FillRule::NonZero) => neon_job::<false>(job, cells, out, stride),
+        (false, FillRule::EvenOdd) => neon_job::<true>(job, cells, out, stride),
+        (true, FillRule::NonZero) => neon_supersampled_job::<false>(job, cells, out, stride),
+        (true, FillRule::EvenOdd) => neon_supersampled_job::<true>(job, cells, out, stride),
+    }
+}
+
+/// [`resolve_neon`] of a single-sampled job whose `cells`, its first
+/// width × height, fill whole steps of 16 a row and whose rows lie in
+/// `out` without gaps, leaving those cells 0: each step sets its halves of
+/// 8 that are not all 0 to 0 once read. O(p) for p raster pixels.
+#[target_feature(enable = "neon")]
+pub(super) fn resolve_clearing_neon(job: &Job, cells: &mut [i32], out: &mut [u8]) {
+    match job.rule {
+        FillRule::NonZero => neon_job_clearing::<false>(job, cells, out),
+        FillRule::EvenOdd => neon_job_clearing::<true>(job, cells, out),
+    }
+}
+
+/// [`resolve_clearing_neon`] under even-odd when `EVEN_ODD`, else
+/// nonzero. O(p) for p raster pixels.
+#[target_feature(enable = "neon")]
+fn neon_job_clearing<const EVEN_ODD: bool>(job: &Job, cells: &mut [i32], out: &mut [u8]) {
+    let starts = neon_starts::<EVEN_ODD>(job);
+    let width = job.width as usize;
+    let cells = &mut cells[..width * job.height as usize];
+    let out = &mut out[..cells.len()];
+    // A strip of one or two tiles, as most are, takes each row's steps
+    // unrolled.
+    match width {
+        16 => neon_rows_clearing::<EVEN_ODD, 1>(cells, out, width, starts),
+        32 => neon_rows_clearing::<EVEN_ODD, 2>(cells, out, width, starts),
+        _ => neon_rows_clearing::<EVEN_ODD, 0>(cells, out, width, starts),
+    }
+}
+
+/// [`neon_job_clearing`]'s rows of `width` cells, which is 16 × `STEPS`
+/// unless `STEPS` is 0, each row's sums from `start` and its coverage
+/// before any cell `first`. O(p) for p raster pixels.
+#[target_feature(enable = "neon")]
+fn neon_rows_clearing<const EVEN_ODD: bool, const STEPS: usize>(
+    cells: &mut [i32],
+    out: &mut [u8],
+    width: usize,
+    (start, first): (int32x4_t, uint8x16_t),
+) {
+    debug_assert!(STEPS == 0 || width == 16 * STEPS);
+    let width = if STEPS > 0 { 16 * STEPS } else { width };
+    for (cells, out) in cells
+        .chunks_exact_mut(width)
+        .zip(out.chunks_exact_mut(width))
+    {
+        let (mut carry, mut last) = (start, first);
+        for (cells, bytes) in cells.chunks_exact_mut(16).zip(out.chunks_exact_mut(16)) {
+            neon_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
         }
     }
 }
 
-/// The coverage bytes of a row of `cells`, one per cell, into `out`, its
-/// sums starting from `start`, under even-odd when `EVEN_ODD`, else
-/// nonzero, 8 cells a step. O(n) for n cells.
+/// The sum `job`'s rows start from, in every lane, and its coverage byte,
+/// in every byte. O(1).
 #[target_feature(enable = "neon")]
-fn neon_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: i32) {
-    let mut carry = vdupq_n_s32(start);
-    let mut chunks = cells.chunks_exact(8);
-    let mut bytes = out.chunks_exact_mut(8);
-    for (cells, bytes) in (&mut chunks).zip(&mut bytes) {
-        let cells = cells.try_into().expect("8 cells");
-        bytes.copy_from_slice(&neon_pixels::<EVEN_ODD>(cells, &mut carry));
+fn neon_starts<const EVEN_ODD: bool>(job: &Job) -> (int32x4_t, uint8x16_t) {
+    let start = vdupq_n_s32(job.winding * FULL);
+    let first = neon_coverage::<EVEN_ODD>([vdupq_n_s32(0); 2], &mut start.clone());
+    (start, vdupq_lane_u8::<0>(first))
+}
+
+/// [`resolve_neon`] of a single-sampled job, under even-odd when
+/// `EVEN_ODD`, else nonzero: when its rows fill `out` without gaps and each
+/// holds whole steps of 16 cells, its rows and their steps in two plain
+/// loops, else each row through [`neon_row`]. O(p) for p raster pixels.
+#[target_feature(enable = "neon")]
+fn neon_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
+    let (start, first) = neon_starts::<EVEN_ODD>(job);
+    let (width, height) = (job.width as usize, job.height as usize);
+    let cells = &cells[..width * height];
+    if stride == width && width.is_multiple_of(16) {
+        let rows = out[..cells.len()].chunks_exact_mut(width);
+        for (cells, out) in cells.chunks_exact(width).zip(rows) {
+            let (mut carry, mut last) = (start, first);
+            for (cells, bytes) in cells.chunks_exact(16).zip(out.chunks_exact_mut(16)) {
+                neon_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
+            }
+        }
+    } else {
+        let mut at = 0;
+        for cells in cells.chunks_exact(width) {
+            neon_row::<EVEN_ODD>(cells, &mut out[at..][..width], start, first);
+            at += stride;
+        }
     }
-    let rest = chunks.remainder();
-    if !rest.is_empty() {
+}
+
+/// [`resolve_neon`] of a supersampled job, under even-odd when
+/// `EVEN_ODD`, else nonzero. O(p) for p raster pixels.
+#[target_feature(enable = "neon")]
+fn neon_supersampled_job<const EVEN_ODD: bool>(
+    job: &Job,
+    cells: &[i32],
+    out: &mut [u8],
+    stride: usize,
+) {
+    let start = job.winding * FULL;
+    let width = job.width as usize;
+    let span = width * 16;
+    let mut at = 0;
+    for cells in cells[..span * job.height as usize].chunks_exact(span) {
+        neon_supersampled_row::<EVEN_ODD>(cells, &mut out[at..][..width], start);
+        at += stride;
+    }
+}
+
+/// The coverage bytes of a row of `cells`, one per cell, into `out`, its
+/// sums starting from `start`, whose coverage byte `first` holds in every
+/// byte, under even-odd when `EVEN_ODD`, else nonzero: 16 cells a step,
+/// then 8, then the rest. O(n) for n cells.
+#[target_feature(enable = "neon")]
+fn neon_row<const EVEN_ODD: bool>(
+    cells: &[i32],
+    out: &mut [u8],
+    start: int32x4_t,
+    first: uint8x16_t,
+) {
+    let (mut carry, mut last) = (start, first);
+    let mut steps = cells.chunks_exact(16);
+    let mut bytes = out.chunks_exact_mut(16);
+    for (cells, bytes) in (&mut steps).zip(&mut bytes) {
+        neon_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
+    }
+    let mut cells = steps.remainder();
+    let mut bytes = bytes.into_remainder();
+    if cells.len() >= 8 {
+        let step_bytes;
+        (step_bytes, bytes) = bytes.split_at_mut(8);
+        let step = neon_step8::<EVEN_ODD>(neon_load8(&cells[..8]), &mut carry, &mut last);
+        neon_store8(step_bytes, step);
+        cells = &cells[8..];
+    }
+    if !cells.is_empty() {
         let mut padded = [0; 8];
-        padded[..rest.len()].copy_from_slice(rest);
-        let coverage = neon_pixels::<EVEN_ODD>(&padded, &mut carry);
-        bytes
-            .into_remainder()
-            .copy_from_slice(&coverage[..rest.len()]);
+        padded[..cells.len()].copy_from_slice(cells);
+        let step = neon_step8::<EVEN_ODD>(neon_load8(&padded), &mut carry, &mut last);
+        let mut coverage = [0; 8];
+        neon_store8(&mut coverage, step);
+        bytes.copy_from_slice(&coverage[..bytes.len()]);
     }
+}
+
+/// The coverage bytes of 16 `cells` into `out`, 8 at a time, `carry`
+/// holding the row's sum before them in every lane and then the sum after
+/// them, and `last` the coverage byte of the cell before them in every
+/// byte and then of their last. 8 cells that are all 0 leave the sum as it
+/// was, so they repeat `last`: when the first 8 are, `last` goes into all
+/// 16 bytes, which the second 8, when all 0 too, leave. O(1).
+#[target_feature(enable = "neon")]
+fn neon_step16<const EVEN_ODD: bool, C: Step>(
+    mut cells: C,
+    out: &mut [u8],
+    carry: &mut int32x4_t,
+    last: &mut uint8x16_t,
+) {
+    let out: &mut [u8; 16] = out.try_into().expect("16 bytes");
+    let step: &[i32; 16] = cells.get().try_into().expect("16 cells");
+    // SAFETY: `step` is 16 readable `i32`s, and the load takes any
+    // alignment.
+    let int32x4x4_t(a, b, c, d) = unsafe { vld1q_s32_x4(step.as_ptr()) };
+    // The greater of each pair of lanes of the first 8 cells, then of the
+    // second 8, as two words: each nonzero when its 8 cells are.
+    let any = vpmaxq_u32(
+        vreinterpretq_u32_s32(vorrq_s32(a, b)),
+        vreinterpretq_u32_s32(vorrq_s32(c, d)),
+    );
+    let any = vreinterpretq_u64_u32(any);
+    let (low, high) = (vgetq_lane_u64::<0>(any) != 0, vgetq_lane_u64::<1>(any) != 0);
+    if !low {
+        // SAFETY: `out` is 16 writable bytes, and the store takes any
+        // alignment.
+        unsafe { vst1q_u8(out.as_mut_ptr(), *last) };
+        if high {
+            neon_store8(
+                &mut out[8..],
+                neon_compute8::<EVEN_ODD>([c, d], carry, last),
+            );
+            cells.clear(8);
+        }
+    } else {
+        neon_store8(
+            &mut out[..8],
+            neon_compute8::<EVEN_ODD>([a, b], carry, last),
+        );
+        cells.clear(0);
+        if high {
+            neon_store8(
+                &mut out[8..],
+                neon_compute8::<EVEN_ODD>([c, d], carry, last),
+            );
+            cells.clear(8);
+        } else {
+            neon_store8(&mut out[8..], vget_low_u8(*last));
+        }
+    }
+}
+
+/// The coverage bytes of 8 `cells`, `carry` and `last` as in
+/// [`neon_step16`]: `last`'s when they are all 0. O(1).
+#[target_feature(enable = "neon")]
+fn neon_step8<const EVEN_ODD: bool>(
+    cells: [int32x4_t; 2],
+    carry: &mut int32x4_t,
+    last: &mut uint8x16_t,
+) -> uint8x8_t {
+    let any = vorrq_s32(cells[0], cells[1]);
+    if vmaxvq_u32(vreinterpretq_u32_s32(any)) == 0 {
+        vget_low_u8(*last)
+    } else {
+        neon_compute8::<EVEN_ODD>(cells, carry, last)
+    }
+}
+
+/// [`neon_step8`] of `cells` that are not all 0. O(1).
+#[target_feature(enable = "neon")]
+fn neon_compute8<const EVEN_ODD: bool>(
+    cells: [int32x4_t; 2],
+    carry: &mut int32x4_t,
+    last: &mut uint8x16_t,
+) -> uint8x8_t {
+    let coverage = neon_coverage::<EVEN_ODD>(cells, carry);
+    *last = vdupq_lane_u8::<7>(coverage);
+    coverage
+}
+
+/// The coverage bytes of 8 single-sampled `cells` in two vectors, `carry`
+/// holding the row's sum before them in every lane and then the sum after
+/// them: each lane × 255, rounded to nearest at 16 bits, as the reference
+/// scales it, by a rounding narrow shift, which rounds without wrapping
+/// and so keeps the low 16 bits of the reference's shifted wrapping sum.
+/// O(1).
+#[target_feature(enable = "neon")]
+fn neon_coverage<const EVEN_ODD: bool>(cells: [int32x4_t; 2], carry: &mut int32x4_t) -> uint8x8_t {
+    let low = neon_fill::<EVEN_ODD>(neon_sums(cells[0], carry));
+    let high = neon_fill::<EVEN_ODD>(neon_sums(cells[1], carry));
+    let low = vrshrn_n_s32::<16>(vmulq_n_s32(low, 255));
+    let words = vrshrn_high_n_s32::<16>(low, vmulq_n_s32(high, 255));
+    vreinterpret_u8_s8(vmovn_s16(words))
+}
+
+/// The 8 `cells` in two vectors. O(1).
+#[target_feature(enable = "neon")]
+fn neon_load8(cells: &[i32]) -> [int32x4_t; 2] {
+    let cells: &[i32; 8] = cells.try_into().expect("8 cells");
+    // SAFETY: `cells` is 8 readable `i32`s, and the load takes any
+    // alignment.
+    let int32x4x2_t(low, high) = unsafe { vld1q_s32_x2(cells.as_ptr()) };
+    [low, high]
+}
+
+/// `bytes` into `out`, 8 bytes. O(1).
+#[target_feature(enable = "neon")]
+fn neon_store8(out: &mut [u8], bytes: uint8x8_t) {
+    let out: &mut [u8; 8] = out.try_into().expect("8 bytes");
+    // SAFETY: `out` is 8 writable bytes, and the store takes any
+    // alignment.
+    unsafe { vst1_u8(out.as_mut_ptr(), bytes) }
 }
 
 /// The coverage bytes of a supersampled row of `cells`, its four subrows
@@ -79,15 +327,6 @@ fn neon_supersampled_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], st
     }
 }
 
-/// The coverage bytes of 8 single-sampled `cells`. O(1).
-#[target_feature(enable = "neon")]
-fn neon_pixels<const EVEN_ODD: bool>(cells: &[i32; 8], carry: &mut int32x4_t) -> [u8; 8] {
-    let (low, high) = cells.split_at(4);
-    let low = neon_fill::<EVEN_ODD>(neon_sums(low.try_into().expect("4 cells"), carry));
-    let high = neon_fill::<EVEN_ODD>(neon_sums(high.try_into().expect("4 cells"), carry));
-    neon_bytes(neon_scale::<16>(low), neon_scale::<16>(high))
-}
-
 /// The coverage bytes of 4 supersampled pixels from their four subrows' 16
 /// cells each, `carries` holding each subrow's sum before them. O(1).
 #[target_feature(enable = "neon")]
@@ -99,7 +338,10 @@ fn neon_block<const EVEN_ODD: bool>(
     let mut totals = [vdupq_n_s32(0); 4];
     for (cells, carry) in subrows.into_iter().zip(carries) {
         for (total, cells) in totals.iter_mut().zip(cells.chunks_exact(4)) {
-            let cells = cells.try_into().expect("4 cells");
+            let cells: &[i32; 4] = cells.try_into().expect("4 cells");
+            // SAFETY: `cells` is 4 readable `i32`s, and the load takes any
+            // alignment.
+            let cells = unsafe { vld1q_s32(cells.as_ptr()) };
             *total = vaddq_s32(*total, neon_fill::<EVEN_ODD>(neon_sums(cells, carry)));
         }
     }
@@ -115,14 +357,12 @@ fn neon_block<const EVEN_ODD: bool>(
 /// The row's sums through each of 4 `cells`, `carry` holding the sum
 /// before them in every lane and then the sum after them. O(1).
 #[target_feature(enable = "neon")]
-fn neon_sums(cells: &[i32; 4], carry: &mut int32x4_t) -> int32x4_t {
-    // SAFETY: `cells` is 4 readable, aligned `i32`s.
-    let cells = unsafe { vld1q_s32(cells.as_ptr()) };
+fn neon_sums(cells: int32x4_t, carry: &mut int32x4_t) -> int32x4_t {
     let zero = vdupq_n_s32(0);
     let sums = vaddq_s32(cells, vextq_s32::<3>(zero, cells));
     let sums = vaddq_s32(sums, vextq_s32::<2>(zero, sums));
     let running = vaddq_s32(sums, *carry);
-    *carry = vaddq_s32(*carry, vdupq_laneq_s32::<3>(sums));
+    *carry = vdupq_laneq_s32::<3>(running);
     running
 }
 
@@ -143,8 +383,7 @@ fn neon_fill<const EVEN_ODD: bool>(sums: int32x4_t) -> int32x4_t {
 }
 
 /// Each lane × 255, rounded to nearest at `SHIFT` bits: the scale to 8
-/// bits of a pixel's coverage at 16, and of a supersampled pixel's 16
-/// values at 20. O(1).
+/// bits of a supersampled pixel's 16 values at 20. O(1).
 #[target_feature(enable = "neon")]
 fn neon_scale<const SHIFT: i32>(total: int32x4_t) -> int32x4_t {
     let times = vsubq_s32(vshlq_n_s32::<8>(total), total);

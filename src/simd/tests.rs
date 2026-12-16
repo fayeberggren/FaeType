@@ -138,7 +138,7 @@ fn matches_the_reference_on_fuzzed_cells() {
 }
 
 /// Jobs as strips are, 16 rows of whole steps of 16 cells each, their
-/// rows filling `out` without gaps, from gap windings: the x86 kernels'
+/// rows filling `out` without gaps, from gap windings: the SIMD kernels'
 /// whole-step loops, which the clearing resolve sets each step's halves to
 /// 0 in.
 #[test]

@@ -9,9 +9,10 @@
 //! Each kernel runs the reference's 32-bit integer arithmetic, wrapping
 //! where it wraps and keeping the low byte where it narrows to 8 bits; the
 //! order of its additions differs, which integer addition does not see,
-//! and where the x86 kernels fold even-odd sums and scale single-sampled
-//! coverage by other operations, those give the reference's byte for
-//! every 32-bit sum, so its coverage is the reference's bit for bit. The
+//! and where the x86 kernels fold even-odd sums, and they and NEON scale
+//! single-sampled coverage, by other operations, those give the
+//! reference's byte for every 32-bit sum, so its coverage is the
+//! reference's bit for bit. The
 //! kernel is chosen once per process from the CPU's features, unless
 //! [`Kernel::choose`] fixes another the CPU runs first. Accumulation
 //! scatters into the cells and stays scalar.
@@ -173,27 +174,30 @@ impl Kernel {
     /// of `cells`, 0, as the CPU executor keeps its cells between jobs. A
     /// single-sampled job whose rows fill `out` without gaps and hold whole
     /// steps of 16 cells, as a strip's do, sets each half of a step that
-    /// is not all 0 to 0 as it reads it, in AVX2 and SSE4.2, and the cells
-    /// that are 0 already, most of a strip's, are left; every other job's
-    /// are set to 0 after its resolve. O(p) for p raster pixels.
-    pub(crate) fn resolve_clearing(
-        self,
-        job: &Job,
-        cells: &mut [i32],
-        out: &mut [u8],
-        stride: usize,
-    ) {
+    /// is not all 0 to 0 as it reads it, in AVX2, SSE4.2, and NEON, and the
+    /// cells that are 0 already, most of a strip's, are left; every other
+    /// job's are set to 0 after its resolve. `cells` or `out` too short for
+    /// the job panics, as in [`Kernel::resolve`]. O(p) for p raster pixels.
+    pub fn resolve_clearing(self, job: &Job, cells: &mut [i32], out: &mut [u8], stride: usize) {
         if job.width == 0 || job.height == 0 {
             // No pixels, and no cells.
             return;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "neon")
+        ))]
         if !job.supersample && stride == job.width as usize && job.width.is_multiple_of(16) {
             match self.0 {
+                #[cfg(target_arch = "x86_64")]
                 // SAFETY: as in `Kernel::resolve`.
                 Level::Avx2 => return unsafe { x86::resolve_clearing_avx2(job, cells, out) },
+                #[cfg(target_arch = "x86_64")]
                 // SAFETY: as in `Kernel::resolve`.
                 Level::Sse42 => return unsafe { x86::resolve_clearing_sse42(job, cells, out) },
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                // SAFETY: as in `Kernel::resolve`.
+                Level::Neon => return unsafe { aarch64::resolve_clearing_neon(job, cells, out) },
                 _ => {}
             }
         }
@@ -203,27 +207,46 @@ impl Kernel {
     }
 }
 
-/// Pixel row `y` of `job`: its cells, each of its subrows in turn, and the
-/// bytes of `out`, rows `stride` apart, its coverage takes. O(1).
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-fn row<'a>(
-    job: &Job,
-    cells: &'a [i32],
-    out: &'a mut [u8],
-    stride: usize,
-    y: usize,
-) -> (&'a [i32], &'a mut [u8]) {
-    let factor = if job.supersample {
-        raster::SUPERSAMPLE
-    } else {
-        1
-    } as usize;
-    let span = job.stride() as usize * factor;
-    let at = y * stride;
-    (
-        &cells[y * span..(y + 1) * span],
-        &mut out[at..at + job.width as usize],
-    )
+/// A single-sampled step's 16 cells, which a kernel reads and, when they
+/// are a job's cells to clear, sets to 0 by halves of 8 once read.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+trait Step {
+    fn get(&self) -> &[i32];
+    /// Sets the 8 cells from `at` to 0 if they are to be cleared. O(1).
+    fn clear(&mut self, at: usize);
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+impl Step for &[i32] {
+    #[inline(always)]
+    fn get(&self) -> &[i32] {
+        self
+    }
+
+    #[inline(always)]
+    fn clear(&mut self, _: usize) {}
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+impl Step for &mut [i32] {
+    #[inline(always)]
+    fn get(&self) -> &[i32] {
+        self
+    }
+
+    #[inline(always)]
+    fn clear(&mut self, at: usize) {
+        self[at..at + 8].fill(0);
+    }
 }
 
 /// The four subrows of a supersampled row's `cells`, each in chunks of

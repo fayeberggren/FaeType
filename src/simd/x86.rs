@@ -39,7 +39,7 @@
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
-use super::subrows;
+use super::{Step, subrows};
 use crate::raster::{CROSSING, FULL, FillRule, Job, LINE_BLOCK, Line, MAX_EXTENT, UNIT};
 
 /// [`crate::raster::resolve`] in AVX2. O(p) for p raster pixels.
@@ -50,36 +50,6 @@ pub(super) fn resolve_avx2(job: &Job, cells: &[i32], out: &mut [u8], stride: usi
         (false, FillRule::EvenOdd) => avx2_job::<true>(job, cells, out, stride),
         (true, FillRule::NonZero) => avx2_supersampled_job::<false>(job, cells, out, stride),
         (true, FillRule::EvenOdd) => avx2_supersampled_job::<true>(job, cells, out, stride),
-    }
-}
-
-/// A step's 16 cells, which it reads and, when they are a job's cells to
-/// clear, sets to 0 by halves of 8 once read.
-trait Step {
-    fn get(&self) -> &[i32];
-    /// Sets the 8 cells from `at` to 0 if they are to be cleared. O(1).
-    fn clear(&mut self, at: usize);
-}
-
-impl Step for &[i32] {
-    #[inline(always)]
-    fn get(&self) -> &[i32] {
-        self
-    }
-
-    #[inline(always)]
-    fn clear(&mut self, _: usize) {}
-}
-
-impl Step for &mut [i32] {
-    #[inline(always)]
-    fn get(&self) -> &[i32] {
-        self
-    }
-
-    #[inline(always)]
-    fn clear(&mut self, at: usize) {
-        self[at..at + 8].fill(0);
     }
 }
 

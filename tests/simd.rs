@@ -11,7 +11,10 @@
 //! even-odd, an entry's also from winding −1, through every kernel the CPU
 //! runs ([`Kernel::supported`]), which must give the reference's coverage
 //! byte for byte, into padded rows and into rows without gaps, whose
-//! padding and surroundings stay untouched.
+//! padding and surroundings stay untouched; into rows without gaps, each
+//! kernel's clearing resolve, which the CPU executor takes
+//! ([`Kernel::resolve_clearing`]), of a copy of the cells must give the
+//! same bytes and leave the copy 0.
 //! Each kernel's lines of each glyph's flattening, single-sampled and
 //! supersampled, within no limit and within the fill's, must be the
 //! reference's too ([`Kernel::lines`]).
@@ -79,6 +82,8 @@ struct Checker {
     kernels: Vec<Kernel>,
     batch: RasterBatch,
     cells: Vec<i32>,
+    /// A copy of the cells for a clearing resolve.
+    cleared: Vec<i32>,
     expected: Vec<u8>,
     out: Vec<u8>,
     expected_lines: Vec<Line>,
@@ -133,7 +138,8 @@ impl Checker {
     /// Accumulates the walks of `lines` ([`Lines`]) into the `width` ×
     /// `height` raster of `job`, supersampled when its `supersample`, and
     /// resolves it under both rules from each of `windings` through every
-    /// kernel, into padded rows and into rows without gaps, a case each.
+    /// kernel, into padded rows and into rows without gaps, a case each,
+    /// the latter by each kernel's clearing resolve too.
     /// O(c + k × w × p) for c cells crossed, k kernels, w windings, and p
     /// raster pixels.
     fn check(
@@ -172,7 +178,7 @@ impl Checker {
             accumulate(walk, job.stride() as i32, &mut self.cells);
         }
         // Rows padded by 3 bytes and rows without gaps, both from byte 1, so
-        // they start unaligned: the x86 kernels run a single-sampled job
+        // they start unaligned: the SIMD kernels run a single-sampled job
         // whose rows fill `out` without gaps in whole steps of 16 cells, as
         // every strip's do, through loops of their own.
         for stride in [width as usize + 3, width as usize] {
@@ -187,17 +193,33 @@ impl Checker {
                     self.expected.clear();
                     self.expected.resize(len, 0xa5);
                     raster::resolve(&job, &self.cells, &mut self.expected[1..], stride);
-                    let differs = self.kernels.iter().find(|kernel| {
+                    let differs = self.kernels.iter().find_map(|kernel| {
                         self.out.clear();
                         self.out.resize(len, 0xa5);
                         kernel.resolve(&job, &self.cells, &mut self.out[1..], stride);
-                        self.out != self.expected
+                        if self.out != self.expected {
+                            return Some((kernel, "resolve differs from the reference"));
+                        }
+                        if stride == width as usize {
+                            self.cleared.clone_from(&self.cells);
+                            self.out.fill(0xa5);
+                            let out = &mut self.out[1..];
+                            kernel.resolve_clearing(&job, &mut self.cleared, out, stride);
+                            let left = self.cleared.iter().any(|&cell| cell != 0);
+                            if self.out != self.expected || left {
+                                return Some((
+                                    kernel,
+                                    "clearing resolve differs from the reference or leaves cells",
+                                ));
+                            }
+                        }
+                        None
                     });
                     match differs {
                         None => report.passed += 1,
-                        Some(kernel) => report.failed.push(format!(
-                            "{}: the {} kernel differs from the reference under {rule:?} from \
-                             winding {winding}, {} × {} px in rows {} bytes apart, supersampled \
+                        Some((kernel, failure)) => report.failed.push(format!(
+                            "{}: the {} kernel's {failure} under {rule:?} from winding \
+                             {winding}, {} × {} px in rows {} bytes apart, supersampled \
                              {supersample}",
                             what(),
                             kernel.name(),
@@ -347,6 +369,7 @@ fn main() -> ExitCode {
                     kernels: kernels.clone(),
                     batch: RasterBatch::default(),
                     cells: Vec::new(),
+                    cleared: Vec::new(),
                     expected: Vec::new(),
                     out: Vec::new(),
                     expected_lines: Vec::new(),
