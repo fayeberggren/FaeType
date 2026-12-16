@@ -25,12 +25,13 @@
 //! coordinates' sums drawn as they are under the identity transform when
 //! they all lie within the pen's limit, as mapping them would leave them.
 
+use super::super::flatten::{Flattener, Polygons};
 use super::super::tables::glyf::{self, Loca};
 use super::super::tables::gvar::Gvar;
 use super::super::tables::metrics::Metrics;
 use super::super::tables::{Error, Reader, Result, TRUNCATED};
 use super::variation::{self, Deltas};
-use super::{Command, Info, Kind, Mapping, Pen, Point, Work};
+use super::{Command, FlattenMap, Info, Kind, Mapping, Pen, Point, Work, clamp_finite};
 
 /// The deepest composite nesting.
 pub const MAX_DEPTH: u32 = 16;
@@ -157,6 +158,130 @@ pub fn outline(
     let drawn = draw_glyph(source, glyph, coords, scratch, pen, &mut budget);
     *work = budget.work;
     drawn.map(|()| budget.info())
+}
+
+/// Decodes `glyph` at normalized `coords` and streams its mapped contours
+/// straight into `polygons` within `flatten_limit` sampled points without
+/// buffering [`Command`]s. Returns `(result, finished)` where `finished` is
+/// `None` if flattening exceeded `flatten_limit`. O(min(w, limit)) for its w
+/// outline work units, plus flattening's O(min(s, flatten_limit)).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn outline_flatten(
+    source: &Source,
+    glyph: u16,
+    coords: &[i32],
+    scratch: &mut Scratch,
+    map: FlattenMap,
+    polygons: &mut Polygons,
+    flatten_limit: usize,
+    work: &mut Work,
+) -> (Result<Info>, Option<usize>) {
+    let mut budget = Budget::new(*work);
+    let mut flattener = Flattener::new(polygons, flatten_limit);
+    let drawn = draw_glyph_flatten(
+        source,
+        glyph,
+        coords,
+        scratch,
+        map,
+        &mut flattener,
+        &mut budget,
+    );
+    *work = budget.work;
+    (drawn.map(|()| budget.info()), flattener.finish())
+}
+
+/// Direct-flattening counterpart of [`draw_glyph`]: streams simple unvaried
+/// glyphs directly from their coordinate streams into `flattener`, and loads
+/// composite or varied glyphs before streaming their contours. O(min(w, limit)).
+fn draw_glyph_flatten(
+    source: &Source,
+    glyph: u16,
+    coords: &[i32],
+    scratch: &mut Scratch,
+    map: FlattenMap,
+    flattener: &mut Flattener,
+    budget: &mut Budget,
+) -> Result<()> {
+    let (data, tail) = visit_with_tail(source, glyph, budget)?;
+    if let Some(data) = data.filter(|data| data.contours >= 0 && !varies(source, coords)) {
+        let (streams_at, x_size, y_size, count, contours) =
+            read_simple_at(&data, 0, scratch, budget)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let streams = &data.body[streams_at..streams_at + x_size + y_size];
+        let window: Option<&[u8; 257]> = if x_size + y_size <= 255 {
+            tail.get(streams_at..streams_at + 257)
+                .and_then(|slice| slice.try_into().ok())
+        } else {
+            None
+        };
+        let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
+        let flags = &scratch.flags[..count];
+        let ends = &scratch.own_ends[..contours];
+        if let (Some(buf), Some(units)) = (window, map.premult_units) {
+            draw_streams_window_flatten_fast(
+                buf,
+                x_size as u8,
+                -left,
+                flags,
+                ends,
+                &mut scratch.points,
+                units,
+                map.limit(),
+                flattener,
+            );
+        } else {
+            draw_streams_flatten_general(
+                (streams, x_size),
+                window,
+                -left,
+                flags,
+                ends,
+                &mut scratch.points,
+                map,
+                flattener,
+            );
+        }
+        return Ok(());
+    }
+    draw_complex_flatten(source, glyph, data, coords, scratch, map, flattener, budget)
+}
+
+/// Cold direct-flattening path of [`draw_glyph_flatten`] for empty, composite,
+/// or varied glyphs. O(min(w, limit)).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_complex_flatten(
+    source: &Source,
+    glyph: u16,
+    data: Option<glyf::Glyph>,
+    coords: &[i32],
+    scratch: &mut Scratch,
+    map: FlattenMap,
+    flattener: &mut Flattener,
+    budget: &mut Budget,
+) -> Result<()> {
+    scratch.points.clear();
+    scratch.ends.clear();
+    scratch.path.clear();
+    let phantoms = load_data(source, glyph, data, coords, 0, scratch, budget)?;
+    let shift = -phantoms[0][0];
+    if shift != 0.0 {
+        for point in &mut scratch.points {
+            point[0] += shift;
+        }
+    }
+    let flags = &scratch.flags[..scratch.points.len()];
+    let mut emit = GeneralFlattenEmit { flattener, map };
+    let mut begin = 0;
+    for &end in &scratch.ends {
+        let (contour, on) = (&scratch.points[begin..end], &flags[begin..end]);
+        begin = end;
+        draw_contour_flatten(contour, on, &mut emit);
+    }
+    Ok(())
 }
 
 /// `f32` values of `0u8..=255u8` so `Sum for f32` adds or subtracts a
@@ -972,6 +1097,101 @@ impl Sum for f32 {
     }
 }
 
+/// Destination for direct `glyf`-to-`Flattener` contour streaming.
+trait FlattenEmit {
+    fn map_point(&self, p: Point) -> [f64; 2];
+    fn map_mid(&self, a: Point, b: Point) -> [f64; 2];
+    fn move_to(&mut self, p: [f64; 2]);
+    fn line_to(&mut self, p: [f64; 2]);
+    fn quad_to(&mut self, c: [f64; 2], p: [f64; 2]);
+    fn close(&mut self);
+}
+
+/// [`FlattenEmit`] streaming simple unvaried `glyf` contours straight into a
+/// [`Flattener`] under a diagonal, in-bounds transform with pre-multiplied
+/// raster-unit scale and translation (`[sx*256, sy*256, tx*256, ty*256]`).
+struct FastGlyfFlattenEmit<'a, 'f> {
+    flattener: &'f mut Flattener<'a>,
+    units: [f32; 4],
+    limit: f32,
+}
+
+impl FlattenEmit for FastGlyfFlattenEmit<'_, '_> {
+    #[inline(always)]
+    fn map_point(&self, [x, y]: Point) -> [f64; 2] {
+        let x = clamp_finite(x, self.limit);
+        let y = clamp_finite(y, self.limit);
+        [
+            f64::from(self.units[0] * x + self.units[2]),
+            f64::from(self.units[1] * y + self.units[3]),
+        ]
+    }
+
+    #[inline(always)]
+    fn map_mid(&self, a: Point, b: Point) -> [f64; 2] {
+        self.map_point(mid(a, b))
+    }
+
+    #[inline(always)]
+    fn move_to(&mut self, p: [f64; 2]) {
+        self.flattener.move_to_units(p);
+    }
+
+    #[inline(always)]
+    fn line_to(&mut self, p: [f64; 2]) {
+        self.flattener.line_to_units(p);
+    }
+
+    #[inline(always)]
+    fn quad_to(&mut self, c: [f64; 2], p: [f64; 2]) {
+        self.flattener.quad_to_units(c, p);
+    }
+
+    #[inline(always)]
+    fn close(&mut self) {
+        self.flattener.close();
+    }
+}
+
+/// General [`FlattenEmit`] streaming contours into a [`Flattener`] under any
+/// [`FlattenMap`] (composite, varied, rotated, or extreme-scale glyphs).
+struct GeneralFlattenEmit<'a, 'f> {
+    flattener: &'f mut Flattener<'a>,
+    map: FlattenMap,
+}
+
+impl FlattenEmit for GeneralFlattenEmit<'_, '_> {
+    #[inline(always)]
+    fn map_point(&self, p: Point) -> [f64; 2] {
+        self.map.map_units(p)
+    }
+
+    #[inline(always)]
+    fn map_mid(&self, a: Point, b: Point) -> [f64; 2] {
+        self.map.map_units(mid(a, b))
+    }
+
+    #[inline(always)]
+    fn move_to(&mut self, p: [f64; 2]) {
+        self.flattener.move_to_units(p);
+    }
+
+    #[inline(always)]
+    fn line_to(&mut self, p: [f64; 2]) {
+        self.flattener.line_to_units(p);
+    }
+
+    #[inline(always)]
+    fn quad_to(&mut self, c: [f64; 2], p: [f64; 2]) {
+        self.flattener.quad_to_units(c, p);
+    }
+
+    #[inline(always)]
+    fn close(&mut self) {
+        self.flattener.close();
+    }
+}
+
 /// Draws the contours of `points`, each with its flag, ending at `ends`,
 /// into `pen`: as they are when its mapping keeps them
 /// ([`Mapping::keeps`]), else mapped. O(p) for p points.
@@ -1161,6 +1381,67 @@ fn draw_streams_iter<const KEPT: bool>(
     (long, out.len())
 }
 
+/// Hot zero-copy window path streaming simple unvaried `glyf` points directly
+/// into `flattener` using exact `f32` sums (`x_size + y_size <= 255` implies
+/// `|coord| <= 4.227.326 < 2^24`) and pre-multiplied raster-unit diagonal
+/// mapping. O(p + s) for p points and s flattened samples.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_streams_window_flatten_fast(
+    buf: &[u8; 257],
+    x_size: u8,
+    shift: i32,
+    flags: &[u8],
+    ends: &[usize],
+    buffer: &mut Vec<Point>,
+    units: [f32; 4],
+    limit: f32,
+    flattener: &mut Flattener,
+) {
+    let bytes = WindowStreams {
+        buf,
+        x: 0,
+        y: x_size,
+    };
+    let mut emit = FastGlyfFlattenEmit {
+        flattener,
+        units,
+        limit,
+    };
+    let _ = draw_streams_flatten::<true, _, _>(bytes, shift, flags, ends, buffer, &mut emit);
+}
+
+/// General direct-flattening path for large simple `glyf` glyphs or
+/// non-diagonal/extreme transforms. O(p + s) for p points and s samples.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_streams_flatten_general(
+    (streams, x_size): (&[u8], usize),
+    window: Option<&[u8; 257]>,
+    shift: i32,
+    flags: &[u8],
+    ends: &[usize],
+    buffer: &mut Vec<Point>,
+    map: FlattenMap,
+    flattener: &mut Flattener,
+) {
+    let mut emit = GeneralFlattenEmit { flattener, map };
+    if let Some(buf) = window {
+        let bytes = WindowStreams {
+            buf,
+            x: 0,
+            y: x_size as u8,
+        };
+        let _ = draw_streams_flatten::<true, _, _>(bytes, shift, flags, ends, buffer, &mut emit);
+    } else {
+        let bytes = IterStreams {
+            x: streams.iter(),
+            y: streams[x_size..].iter(),
+        };
+        let _ = draw_streams_flatten::<false, _, _>(bytes, shift, flags, ends, buffer, &mut emit);
+    }
+}
+
 /// Draws the contours of a glyph of `points` points in `contours`
 /// contours into slots of `pen` through `write`, and returns where they
 /// start. Every point lies in a contour, so a glyph with none draws
@@ -1284,6 +1565,81 @@ fn draw_streams<const KEPT: bool, B: StreamPair>(
     Some(long)
 }
 
+/// Direct-flattening counterpart of [`draw_streams`]: decodes contours from
+/// `bytes` and streams mapped raster-unit commands straight into `emit`.
+/// O(p + s) for p points and s flattened samples.
+#[inline(always)]
+fn draw_streams_flatten<const F32_SUMS: bool, B: StreamPair, E: FlattenEmit>(
+    mut bytes: B,
+    shift: i32,
+    flags: &[u8],
+    ends: &[usize],
+    buffer: &mut Vec<Point>,
+    emit: &mut E,
+) -> Option<()> {
+    let mut long = [0.0f32; 2];
+    let (mut sums, mut kept) = ([0i32; 2], [shift as f32, 0.0]);
+    macro_rules! point {
+        ($flag:expr) => {{
+            if F32_SUMS {
+                deltas(&mut bytes, $flag, &mut long, &mut kept)?;
+                kept
+            } else {
+                deltas(&mut bytes, $flag, &mut long, &mut sums)?;
+                [sums[0] as f32 + shift as f32, sums[1] as f32]
+            }
+        }};
+    }
+    let mut begin = 0;
+    for &end in ends {
+        let on = &flags[begin..end];
+        begin = end;
+        let Some((&first, rest)) = on.split_first() else {
+            continue;
+        };
+        if first & ON_CURVE == 0 {
+            buffer.clear();
+            for &flag in on {
+                buffer.push(point!(flag));
+            }
+            draw_contour_flatten(buffer, on, emit);
+            continue;
+        }
+        let first = point!(first);
+        let start = emit.map_point(first);
+        emit.move_to(start);
+        let mut rest = rest.iter();
+        'contour: loop {
+            let mut c = loop {
+                let Some(&flag) = rest.next() else {
+                    emit.line_to(start);
+                    break 'contour;
+                };
+                let point = point!(flag);
+                if flag & ON_CURVE == 0 {
+                    break point;
+                }
+                emit.line_to(emit.map_point(point));
+            };
+            loop {
+                let Some(&flag) = rest.next() else {
+                    emit.quad_to(emit.map_point(c), start);
+                    break 'contour;
+                };
+                let point = point!(flag);
+                if flag & ON_CURVE != 0 {
+                    emit.quad_to(emit.map_point(c), emit.map_point(point));
+                    break;
+                }
+                emit.quad_to(emit.map_point(c), emit.map_mid(c, point));
+                c = point;
+            }
+        }
+        emit.close();
+    }
+    Some(())
+}
+
 /// Draws the contour of `points`, each with its flag in `on`, into `out`:
 /// quadratic curves through each off-curve point, with an on-curve point
 /// implied midway between two off-curve points, starting at the first
@@ -1325,6 +1681,32 @@ fn draw_contour<const KEPT: bool>(
         }
     }
     put(out, Command::Close);
+}
+
+/// Direct-flattening counterpart of [`draw_contour`]. O(p + s) for p points
+/// and s flattened samples.
+#[inline(always)]
+fn draw_contour_flatten<E: FlattenEmit>(points: &[Point], on: &[u8], emit: &mut E) {
+    let Some(&last) = points.last() else {
+        return;
+    };
+    match on.iter().position(|&flag| flag & ON_CURVE != 0) {
+        Some(first) => {
+            emit.move_to(emit.map_point(points[first]));
+            let (after, upto) = (first + 1.., ..=first);
+            let control = walk_flatten((&points[after.clone()], &on[after]), None, emit);
+            walk_flatten((&points[upto], &on[upto]), control, emit);
+        }
+        None => {
+            let origin = emit.map_mid(last, points[0]);
+            emit.move_to(origin);
+            let control = walk_flatten((points, on), None, emit);
+            if let Some((_, c)) = control {
+                emit.quad_to(c, origin);
+            }
+        }
+    }
+    emit.close();
 }
 
 /// Writes `command` into the next of the reserved slots `out`, each of
@@ -1435,6 +1817,42 @@ fn walk<const KEPT: bool>(
                 break Some((point, p));
             }
             put(out, Command::Line(p));
+        };
+    }
+}
+
+/// Direct-flattening counterpart of [`walk`]. O(p + s) for p points and s
+/// flattened samples.
+#[inline(always)]
+fn walk_flatten<E: FlattenEmit>(
+    (points, on): (&[Point], &[u8]),
+    control: Option<(Point, [f64; 2])>,
+    emit: &mut E,
+) -> Option<(Point, [f64; 2])> {
+    let mut rest = points.iter().zip(on);
+    let mut pending = control;
+    loop {
+        if let Some((mut c_point, mut c)) = pending {
+            loop {
+                let Some((&point, &flag)) = rest.next() else {
+                    return Some((c_point, c));
+                };
+                let p = emit.map_point(point);
+                if flag & ON_CURVE != 0 {
+                    emit.quad_to(c, p);
+                    break;
+                }
+                emit.quad_to(c, emit.map_mid(c_point, point));
+                (c_point, c) = (point, p);
+            }
+        }
+        pending = loop {
+            let (&point, &flag) = rest.next()?;
+            let p = emit.map_point(point);
+            if flag & ON_CURVE == 0 {
+                break Some((point, p));
+            }
+            emit.line_to(p);
         };
     }
 }

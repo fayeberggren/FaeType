@@ -12,6 +12,8 @@ pub mod cff;
 pub mod glyf;
 pub mod variation;
 
+use super::flatten::{self, Flattener};
+use super::raster::UNIT;
 use super::tables::{Error, Result, Tag};
 
 /// The most decoder work one outline load may spend, as [`Work`] counts
@@ -267,6 +269,340 @@ impl<'a> Pen<'a> {
             }
         }
         largest <= limit.to_bits()
+    }
+}
+
+/// Destination for decoded CFF/CFF2 outline commands: either a [`Pen`]
+/// recording [`Command`]s or a [`FlattenPen`] streaming directly into
+/// [`Polygons`](super::flatten::Polygons).
+pub(crate) trait Sink {
+    fn offset(&self) -> Point;
+    fn set_offset(&mut self, offset: Point);
+    fn len(&self) -> usize;
+    fn move_to(&mut self, x: f32, y: f32);
+    fn line_to(&mut self, x: f32, y: f32);
+    fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32);
+    fn close(&mut self);
+}
+
+impl Sink for Pen<'_> {
+    #[inline(always)]
+    fn offset(&self) -> Point {
+        self.mapping.offset
+    }
+
+    #[inline(always)]
+    fn set_offset(&mut self, offset: Point) {
+        self.mapping.offset = offset;
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        Pen::len(self)
+    }
+
+    #[inline(always)]
+    fn move_to(&mut self, x: f32, y: f32) {
+        Pen::move_to(self, [x, y]);
+    }
+
+    #[inline(always)]
+    fn line_to(&mut self, x: f32, y: f32) {
+        Pen::line_to(self, [x, y]);
+    }
+
+    #[inline(always)]
+    fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32) {
+        Pen::cubic_to(self, [c0x, c0y], [c1x, c1y], [px, py]);
+    }
+
+    #[inline(always)]
+    fn close(&mut self) {
+        Pen::close(self);
+    }
+}
+
+/// Minimum non-zero magnitude (`2^-70`) for a diagonal transform entry so
+/// pre-multiplying by [`UNIT`] (`256.0`) preserves exact IEEE-754 rounding
+/// for coordinates quantised to multiples of `2^-16` (simple `glyf` and CFF1)
+/// without subnormals.
+const MIN_PREMULT: f32 = f32::from_bits((127 - 70) << 23);
+
+/// Clamps a guaranteed-finite coordinate to `[-limit, limit]` using the
+/// comparison polarity that maps directly to hardware `max`/`min`. O(1).
+#[inline(always)]
+pub(crate) fn clamp_finite(value: f32, limit: f32) -> f32 {
+    let neg = -limit;
+    let v = if value > neg { value } else { neg };
+    if v < limit { v } else { limit }
+}
+
+/// Precomputed transform for direct outline-to-polygons flattening: maps
+/// font-unit points straight into clamped `f64` raster units (`1/256 px`).
+#[derive(Clone, Copy)]
+pub(crate) struct FlattenMap {
+    mapping: Mapping,
+    /// `transform[1]` and `transform[2]` are `+0.0`, so `apply` reduces to
+    /// `[t[0] * x + t[4], t[3] * y + t[5]]`.
+    diagonal: bool,
+    /// Every clamped point maps to finite coordinates within ±4.000.000 px
+    /// (below `flatten::LIMIT / 256`), so scaling by [`UNIT`] needs no clamp.
+    in_bounds: bool,
+    /// Pre-multiplied `[t[0]*256, t[3]*256, t[4]*256, t[5]*256]` for
+    /// `2^-16`-quantised finite coordinates (simple `glyf` and CFF1) when
+    /// `diagonal && in_bounds` and every non-zero entry has magnitude
+    /// `>= MIN_PREMULT`.
+    pub(crate) premult_units: Option<[f32; 4]>,
+}
+
+impl FlattenMap {
+    /// Builds a direct outline-to-raster-unit mapper for `transform` and
+    /// `units_per_em`. O(1).
+    #[inline]
+    pub(crate) fn new(transform: Transform, units_per_em: u16) -> Self {
+        let limit = 16.0 * f32::from(units_per_em);
+        let mapping = Mapping {
+            identity: transform.map(f32::to_bits) == IDENTITY.map(f32::to_bits),
+            transform,
+            limit,
+            offset: [0.0, 0.0],
+        };
+        let diagonal = transform[1].to_bits() == 0 && transform[2].to_bits() == 0;
+        let lim = f64::from(limit);
+        let bound_x = f64::from(transform[0]).abs() * lim
+            + f64::from(transform[2]).abs() * lim
+            + f64::from(transform[4]).abs();
+        let bound_y = f64::from(transform[1]).abs() * lim
+            + f64::from(transform[3]).abs() * lim
+            + f64::from(transform[5]).abs();
+        let in_bounds = bound_x <= 4_000_000.0 && bound_y <= 4_000_000.0;
+        let normal_or_zero = |v: f32| v == 0.0 || v.abs() >= MIN_PREMULT;
+        let premult_units = if diagonal
+            && in_bounds
+            && normal_or_zero(transform[0])
+            && normal_or_zero(transform[3])
+            && normal_or_zero(transform[4])
+            && normal_or_zero(transform[5])
+        {
+            let unit = UNIT as f32;
+            Some([
+                transform[0] * unit,
+                transform[3] * unit,
+                transform[4] * unit,
+                transform[5] * unit,
+            ])
+        } else {
+            None
+        };
+        Self {
+            mapping,
+            diagonal,
+            in_bounds,
+            premult_units,
+        }
+    }
+
+    /// The font-unit coordinate clamp limit (`16 * units_per_em`). O(1).
+    #[inline(always)]
+    pub(crate) fn limit(&self) -> f32 {
+        self.mapping.limit
+    }
+
+    /// Maps a guaranteed-finite `p` under pre-multiplied raster-unit diagonal
+    /// coefficients `[sx*256, sy*256, tx*256, ty*256]`. O(1).
+    #[inline(always)]
+    fn map_units_premult(&self, [x, y]: Point, units: [f32; 4]) -> [f64; 2] {
+        let limit = self.mapping.limit;
+        let x = clamp_finite(x, limit);
+        let y = clamp_finite(y, limit);
+        [
+            f64::from(units[0] * x + units[2]),
+            f64::from(units[1] * y + units[3]),
+        ]
+    }
+
+    /// Maps a guaranteed-finite `p` straight into clamped `f64` raster units
+    /// under diagonal, in-bounds, zero-offset assumptions without pre-multiply.
+    /// O(1).
+    #[inline(always)]
+    fn map_units_diag_finite(&self, [x, y]: Point) -> [f64; 2] {
+        let limit = self.mapping.limit;
+        let x = clamp_finite(x, limit);
+        let y = clamp_finite(y, limit);
+        let t = &self.mapping.transform;
+        let unit = f64::from(UNIT);
+        [
+            f64::from(t[0] * x + t[4]) * unit,
+            f64::from(t[3] * y + t[5]) * unit,
+        ]
+    }
+
+    /// Maps `p` straight into clamped `f64` raster units for any transform,
+    /// offset, or coordinate range. O(1).
+    #[inline(always)]
+    pub(crate) fn map_units(&self, p: Point) -> [f64; 2] {
+        if self.diagonal && self.in_bounds && self.mapping.offset == [0.0, 0.0] {
+            let x = self.mapping.clamp(p[0]);
+            let y = self.mapping.clamp(p[1]);
+            let t = &self.mapping.transform;
+            let unit = f64::from(UNIT);
+            [
+                f64::from(t[0] * x + t[4]) * unit,
+                f64::from(t[3] * y + t[5]) * unit,
+            ]
+        } else {
+            self.map_units_general(p)
+        }
+    }
+
+    /// General fallback of [`FlattenMap::map_units`] for off-diagonal
+    /// transforms (e.g. rotated COLRv1 layers), non-zero offsets, or huge
+    /// scales. O(1).
+    #[inline]
+    fn map_units_general(&self, p: Point) -> [f64; 2] {
+        let mapped = self.mapping.map(p);
+        if self.in_bounds {
+            let unit = f64::from(UNIT);
+            [f64::from(mapped[0]) * unit, f64::from(mapped[1]) * unit]
+        } else {
+            flatten::units(mapped)
+        }
+    }
+}
+
+/// [`Sink`] that maps finite CFF/CFF2 outline commands directly into an owned
+/// [`Flattener`], skipping intermediate [`Command`] buffering. `Q16` is true
+/// for CFF1, whose coordinates are exact multiples of `2^-16` so
+/// pre-multiplied raster-unit diagonal coefficients preserve exact rounding.
+pub(crate) struct FlattenPen<'a, const Q16: bool> {
+    flattener: Flattener<'a>,
+    map: FlattenMap,
+    offset_zero: bool,
+}
+
+impl<'a, const Q16: bool> FlattenPen<'a, Q16> {
+    /// Creates a direct-flattening pen owning `flattener` with `map`. O(1).
+    #[inline(always)]
+    pub(crate) fn new(flattener: Flattener<'a>, map: FlattenMap) -> Self {
+        Self {
+            flattener,
+            map,
+            offset_zero: true,
+        }
+    }
+
+    /// Finishes the owned flattener and returns the sampled point count, or
+    /// `None` if the sample limit was exceeded. O(1).
+    #[inline(always)]
+    pub(crate) fn finish(self) -> Option<usize> {
+        self.flattener.finish()
+    }
+
+    /// Maps one finite CFF/CFF2 point into clamped `f64` raster units. O(1).
+    #[inline(always)]
+    fn map_point(&self, p: Point) -> [f64; 2] {
+        if self.offset_zero {
+            if Q16 {
+                if let Some(units) = self.map.premult_units {
+                    return self.map.map_units_premult(p, units);
+                }
+            }
+            if self.map.diagonal && self.map.in_bounds {
+                return self.map.map_units_diag_finite(p);
+            }
+        }
+        self.map.map_units_general(p)
+    }
+}
+
+impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
+    #[inline(always)]
+    fn offset(&self) -> Point {
+        self.map.mapping.offset
+    }
+
+    #[inline(always)]
+    fn set_offset(&mut self, offset: Point) {
+        self.map.mapping.offset = offset;
+        self.offset_zero = offset == [0.0, 0.0];
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        0
+    }
+
+    #[inline]
+    fn move_to(&mut self, x: f32, y: f32) {
+        if self.flattener.overflowed() {
+            return;
+        }
+        let u = self.map_point([x, y]);
+        self.flattener.move_to_units(u);
+    }
+
+    #[inline]
+    fn line_to(&mut self, x: f32, y: f32) {
+        if self.flattener.overflowed() {
+            return;
+        }
+        let u = self.map_point([x, y]);
+        self.flattener.line_to_units(u);
+    }
+
+    #[inline(never)]
+    fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32) {
+        if self.flattener.overflowed() {
+            return;
+        }
+        let (c0, c1, p) = ([c0x, c0y], [c1x, c1y], [px, py]);
+        let (c0, c1, p) = if self.offset_zero {
+            if Q16 {
+                if let Some(units) = self.map.premult_units {
+                    (
+                        self.map.map_units_premult(c0, units),
+                        self.map.map_units_premult(c1, units),
+                        self.map.map_units_premult(p, units),
+                    )
+                } else if self.map.diagonal && self.map.in_bounds {
+                    (
+                        self.map.map_units_diag_finite(c0),
+                        self.map.map_units_diag_finite(c1),
+                        self.map.map_units_diag_finite(p),
+                    )
+                } else {
+                    (
+                        self.map.map_units_general(c0),
+                        self.map.map_units_general(c1),
+                        self.map.map_units_general(p),
+                    )
+                }
+            } else if self.map.diagonal && self.map.in_bounds {
+                (
+                    self.map.map_units_diag_finite(c0),
+                    self.map.map_units_diag_finite(c1),
+                    self.map.map_units_diag_finite(p),
+                )
+            } else {
+                (
+                    self.map.map_units_general(c0),
+                    self.map.map_units_general(c1),
+                    self.map.map_units_general(p),
+                )
+            }
+        } else {
+            (
+                self.map.map_units_general(c0),
+                self.map.map_units_general(c1),
+                self.map.map_units_general(p),
+            )
+        };
+        self.flattener.cubic_to_units(c0, c1, p);
+    }
+
+    #[inline(always)]
+    fn close(&mut self) {
+        self.flattener.close();
     }
 }
 

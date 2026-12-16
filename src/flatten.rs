@@ -127,6 +127,182 @@ const CUBIC_FOUR: f64 = 116_508.444_444_444_44;
 const INV_9: f64 = 1.0 / 9.0;
 const INV_27: f64 = 1.0 / 27.0;
 
+/// Sentinel for [`Flattener::open`] when no contour is open.
+const CLOSED: usize = usize::MAX;
+
+/// Incremental flattener that accepts commands in clamped `f64` raster units
+/// (`1/256 px`, within ±[`LIMIT`]) and appends polygons to `out` within a
+/// sample `limit`, matching [`flatten_within`] bit for bit.
+pub(crate) struct Flattener<'a> {
+    out: &'a mut Polygons,
+    room: usize,
+    limit: usize,
+    start: [f64; 2],
+    current: [f64; 2],
+    open: usize,
+    last: u64,
+    overflowed: bool,
+}
+
+impl<'a> Flattener<'a> {
+    /// Starts flattening into `out` with at most `limit` sampled points. O(1).
+    #[inline(always)]
+    pub(crate) fn new(out: &'a mut Polygons, limit: usize) -> Self {
+        Self {
+            out,
+            room: limit,
+            limit,
+            start: [0.0, 0.0],
+            current: [0.0, 0.0],
+            open: CLOSED,
+            last: 0,
+            overflowed: false,
+        }
+    }
+
+    /// Whether the sample limit has already been exceeded. O(1).
+    #[inline(always)]
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Starts a new contour at `p` in clamped raster units. O(1).
+    #[inline(always)]
+    pub(crate) fn move_to_units(&mut self, p: [f64; 2]) {
+        if self.overflowed {
+            return;
+        }
+        if self.open != CLOSED {
+            end_contour(&mut self.out.points, &mut self.out.ends, self.open);
+        }
+        self.start = p;
+        self.current = p;
+        self.open = self.out.points.len();
+        if self.room == 0 {
+            self.overflowed = true;
+            return;
+        }
+        self.room -= 1;
+        let packed = round_pack(p);
+        self.last = packed;
+        self.out.points.push(unpack(packed));
+    }
+
+    /// Appends a line to `p` in clamped raster units. O(1).
+    #[inline(always)]
+    pub(crate) fn line_to_units(&mut self, p: [f64; 2]) {
+        if self.overflowed {
+            return;
+        }
+        if self.open == CLOSED && !self.begin_open() {
+            return;
+        }
+        self.current = p;
+        if self.room == 0 {
+            self.overflowed = true;
+            return;
+        }
+        self.room -= 1;
+        keep_f64(&mut self.out.points, &mut self.last, p);
+    }
+
+    /// Appends a quadratic curve through `c` to `p` in clamped raster units.
+    /// O(min(n, room)) for its n pieces.
+    #[inline(always)]
+    pub(crate) fn quad_to_units(&mut self, c: [f64; 2], p: [f64; 2]) {
+        if self.overflowed {
+            return;
+        }
+        if self.open == CLOSED && !self.begin_open() {
+            return;
+        }
+        let p0 = std::mem::replace(&mut self.current, p);
+        if flatten_quad(
+            &mut self.out.points,
+            &mut self.last,
+            &mut self.room,
+            p0,
+            c,
+            p,
+        )
+        .is_none()
+        {
+            self.overflowed = true;
+        }
+    }
+
+    /// Appends a cubic curve through `c0` and `c1` to `p` in clamped raster
+    /// units. O(min(n, room)) for its n pieces.
+    #[inline(always)]
+    pub(crate) fn cubic_to_units(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) {
+        if self.overflowed {
+            return;
+        }
+        if self.open == CLOSED && !self.begin_open() {
+            return;
+        }
+        let p0 = std::mem::replace(&mut self.current, p);
+        if flatten_cubic(
+            &mut self.out.points,
+            &mut self.last,
+            &mut self.room,
+            p0,
+            c0,
+            c1,
+            p,
+        )
+        .is_none()
+        {
+            self.overflowed = true;
+        }
+    }
+
+    /// Closes the current contour, if any. O(1).
+    #[inline(always)]
+    pub(crate) fn close(&mut self) {
+        if self.overflowed {
+            return;
+        }
+        if self.open != CLOSED {
+            let first = self.open;
+            self.open = CLOSED;
+            end_contour(&mut self.out.points, &mut self.out.ends, first);
+            self.current = self.start;
+        }
+    }
+
+    /// Finishes flattening, closing any open contour; returns the number of
+    /// sampled points, or `None` if the limit was exceeded. O(1).
+    #[inline(always)]
+    pub(crate) fn finish(self) -> Option<usize> {
+        if self.overflowed {
+            return None;
+        }
+        if self.open != CLOSED {
+            end_contour(&mut self.out.points, &mut self.out.ends, self.open);
+        }
+        Some(self.limit - self.room)
+    }
+
+    /// Cold path: opens a contour at `self.current` when a drawing command
+    /// arrives without a prior move. O(1).
+    #[cold]
+    #[inline(never)]
+    fn begin_open(&mut self) -> bool {
+        self.open = self.out.points.len();
+        self.start = self.current;
+        if self.room == 0 {
+            self.overflowed = true;
+            return false;
+        }
+        self.room -= 1;
+        let packed = round_pack(self.current);
+        self.last = packed;
+        self.out.points.push(unpack(packed));
+        true
+    }
+}
+
 /// [`flatten`], stopping once it would sample more than `limit` points,
 /// whether it keeps them or drops them as repeats, for paths whose size
 /// untrusted data sets: the points sampled, `None` when it stopped, `out`
@@ -561,7 +737,7 @@ fn some_samples(
 /// `p`, in pixels, in raster units, each coordinate clamped to
 /// ±[`LIMIT`], NaN taken as 0. O(1).
 #[inline(always)]
-fn units([x, y]: Point) -> [f64; 2] {
+pub(crate) fn units([x, y]: Point) -> [f64; 2] {
     let unit = f64::from(UNIT);
     let (x, y) = (f64::from(x) * unit, f64::from(y) * unit);
     if x.abs() <= LIMIT && y.abs() <= LIMIT {

@@ -27,8 +27,8 @@ use super::container::{self, Format};
 use super::fit::{self, Globals, Mode, blues::Blues};
 use super::flatten::{self, Polygons};
 use super::outline::{
-    Command, Hints, IDENTITY, Info, Kind, MAX_WORK, Pen, Point, Setting, Transform, Work, apply,
-    cff, glyf, variation,
+    Command, FlattenMap, Hints, IDENTITY, Info, Kind, MAX_WORK, Pen, Point, Setting, Transform,
+    Work, apply, cff, glyf, variation,
 };
 use super::overlap;
 use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
@@ -1564,6 +1564,9 @@ impl FaceInstance {
         scratch: &mut Scratch,
         polygons: &mut Polygons,
     ) -> (Result<Info>, u64) {
+        if mode == Mode::None {
+            return self.outline_flatten(glyph, transform, limit, scratch, polygons);
+        }
         let mut commands = std::mem::take(&mut scratch.commands);
         commands.clear();
         let mut info = self.draw(glyph, size, mode, transform, scratch, &mut commands);
@@ -1582,6 +1585,91 @@ impl FaceInstance {
         }
         scratch.commands = commands;
         (info, sampled)
+    }
+
+    /// Streams `glyph`'s unfitted outline under `transform` directly into
+    /// `polygons` within [`MAX_WORK`] and `limit` flattened points, skipping
+    /// the intermediate [`Command`] buffer, and returns the points sampled,
+    /// kept or dropped: 0 when the outline fails, and `limit` when the
+    /// flattening does. O(p + min(s, `limit`)) for p outline points and s
+    /// points sampled.
+    fn outline_flatten(
+        &self,
+        glyph: u16,
+        transform: Transform,
+        limit: usize,
+        scratch: &mut Scratch,
+        polygons: &mut Polygons,
+    ) -> (Result<Info>, u64) {
+        let face = &self.0.face;
+        scratch.work = 0;
+        if glyph >= face.glyph_count {
+            return (Err(Error::Malformed("glyph past maxp's count")), 0);
+        }
+        let (points, ends) = (polygons.points.len(), polygons.ends.len());
+        let map = FlattenMap::new(transform, face.head.units_per_em);
+        let mut work = Work::new(MAX_WORK);
+        let (drawn, finished) = match &face.outlines {
+            Outlines::Glyf { .. } => {
+                let source = self.glyf_source().expect("glyf face has glyf tables");
+                let coords: &[i32] = if self.varied() { &self.0.coords } else { &[] };
+                glyf::outline_flatten(
+                    &source,
+                    glyph,
+                    coords,
+                    &mut scratch.glyf,
+                    map,
+                    polygons,
+                    limit,
+                    &mut work,
+                )
+            }
+            Outlines::Cff(cff) | Outlines::Cff2(cff) => {
+                let data = face
+                    .bytes(&face.tables.cff)
+                    .expect("a CFF face has its table");
+                let store = cff
+                    .variation_store(data)
+                    .and_then(|store| Store::new(store).ok());
+                let source = cff::Source {
+                    data,
+                    cff,
+                    store,
+                    scalars: &self.0.cff2,
+                };
+                scratch.hints.clear();
+                cff::outline_flatten(
+                    &source,
+                    glyph,
+                    &mut scratch.cff,
+                    map,
+                    polygons,
+                    limit,
+                    &mut work,
+                )
+            }
+            Outlines::None => (
+                Ok(Info {
+                    kind: Kind::Cff,
+                    overlap_flag: false,
+                }),
+                Some(0),
+            ),
+        };
+        scratch.work = work.spent;
+        match (drawn, finished) {
+            (Ok(info), Some(count)) => (Ok(info), count as u64),
+            (Ok(_), None) => {
+                polygons.points.truncate(points);
+                polygons.ends.truncate(ends);
+                (Err(Error::Limit("flattened points")), limit as u64)
+            }
+            (Err(error), _) => {
+                polygons.points.truncate(points);
+                polygons.ends.truncate(ends);
+                (Err(error), 0)
+            }
+        }
     }
 
     /// Whether the path renderer supersamples `polygons`, the flattening
@@ -2551,5 +2639,95 @@ mod tests {
             .unwrap();
         assert_eq!(a, b);
         assert_ne!(from_woff, from_sfnt);
+    }
+
+    #[test]
+    fn direct_flattening_matches_buffered_outline_plus_flatten_bit_for_bit() {
+        let check_face = |inst: &FaceInstance, glyphs: &[u16], transforms: &[Transform]| {
+            let mut scratch_a = Scratch::default();
+            let mut scratch_b = Scratch::default();
+            let mut commands = Vec::new();
+            let (mut direct, mut buffered) = (Polygons::default(), Polygons::default());
+            for &t in transforms {
+                for &glyph in glyphs {
+                    direct.clear();
+                    buffered.clear();
+                    commands.clear();
+                    let (res_direct, sampled_direct) =
+                        inst.outline_flatten(glyph, t, MAX_FLATTENED, &mut scratch_a, &mut direct);
+                    let work_direct = scratch_a.work();
+                    let res_buf = inst.outline(glyph, t, &mut scratch_b, &mut commands);
+                    let work_buf = scratch_b.work();
+                    let (res_buf, sampled_buf) = match res_buf {
+                        Ok(info) => {
+                            match flatten::flatten_within(&commands, &mut buffered, MAX_FLATTENED) {
+                                Some(count) => (Ok(info), count as u64),
+                                None => {
+                                    buffered.clear();
+                                    (Err(Error::Limit("flattened points")), MAX_FLATTENED as u64)
+                                }
+                            }
+                        }
+                        Err(e) => (Err(e), 0),
+                    };
+                    assert_eq!(res_direct, res_buf, "glyph {glyph} transform {t:?}");
+                    assert_eq!(sampled_direct, sampled_buf, "glyph {glyph} transform {t:?}");
+                    assert_eq!(work_direct, work_buf, "glyph {glyph} transform {t:?}");
+                    assert_eq!(direct, buffered, "glyph {glyph} transform {t:?}");
+                }
+            }
+        };
+        // Synthetic font with simple, composite, and overflow-scale transforms.
+        let synthetic = instance(font());
+        check_face(
+            &synthetic,
+            &[0, 1, 2, 3, 99],
+            &[
+                [0.016, 0.0, 0.0, -0.016, 0.25, 0.0],
+                [0.016, 0.004, -0.004, -0.016, 0.5, -0.25],
+                IDENTITY,
+                [1e-30, 0.0, 0.0, -1e-30, 0.0, 0.0],
+                [1e6, 0.0, 0.0, -1e6, 0.0, 0.0],
+            ],
+        );
+        // Real glyf, CFF1, CFF2 (varied), and varied glyf faces when test data is present.
+        let data_root = std::path::Path::new("target/data");
+        for (rel, coords, max_g) in [
+            ("harfbuzz/test/api/fonts/OpenSans-Regular.ttf", &[][..], 200),
+            (
+                "harfbuzz/test/api/fonts/SourceSansPro-Regular.otf",
+                &[][..],
+                200,
+            ),
+            (
+                "harfbuzz/test/api/fonts/AdobeVFPrototype.abc.otf",
+                &[(Tag::new(b"wght"), 700.0)][..],
+                50,
+            ),
+            (
+                "harfbuzz/test/shape/data/text-rendering-tests/fonts/Selawik-variable.ttf",
+                &[(Tag::new(b"wght"), 700.0)][..],
+                100,
+            ),
+        ] {
+            let path = data_root.join(rel);
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let face = Arc::new(Face::parse(Cow::Owned(bytes), 0).unwrap());
+            let inst = FaceInstance::new(face.clone(), coords);
+            let scale16 = 16.0 / f32::from(face.head.units_per_em);
+            let scale512 = 512.0 / f32::from(face.head.units_per_em);
+            let glyphs: Vec<u16> = (0..face.glyph_count.min(max_g)).collect();
+            check_face(
+                &inst,
+                &glyphs,
+                &[
+                    [scale16, 0.0, 0.0, -scale16, 0.25, 0.0],
+                    [scale16, scale16 * 0.2, -scale16 * 0.2, -scale16, 0.5, 0.75],
+                    [scale512, 0.0, 0.0, -scale512, 0.0, 0.0],
+                ],
+            );
+        }
     }
 }

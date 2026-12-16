@@ -26,10 +26,11 @@
 
 use std::fmt;
 
+use super::super::flatten::{Flattener, Polygons};
 use super::super::tables::cff::{Cff, Index, standard_sid};
 use super::super::tables::var::Store;
 use super::super::tables::{Error, Result, TRUNCATED};
-use super::{Hints, Info, Kind, MAX_STEMS, Pen, Point, Stem, Work};
+use super::{FlattenMap, FlattenPen, Hints, Info, Kind, MAX_STEMS, Pen, Point, Sink, Stem, Work};
 
 /// The operand stack's depth in CFF and in CFF2.
 pub const CFF_STACK: usize = 48;
@@ -139,6 +140,53 @@ pub(crate) fn outline_into(
         } else {
             Kind::Cff
         },
+        overlap_flag: false,
+    })
+}
+
+/// Decodes `glyph` directly into `polygons` within `flatten_limit` sampled
+/// points without buffering intermediate [`Command`](super::Command)s or
+/// collecting stem hints. Returns `(result, finished)` where `finished` is
+/// `None` if flattening exceeded `flatten_limit`. O(min(o + w, limit)).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn outline_flatten(
+    source: &Source,
+    glyph: u16,
+    scratch: &mut Scratch,
+    map: FlattenMap,
+    polygons: &mut Polygons,
+    flatten_limit: usize,
+    work: &mut Work,
+) -> (Result<Info>, Option<usize>) {
+    let flattener = Flattener::new(polygons, flatten_limit);
+    if source.cff.cff2 {
+        let mut pen = FlattenPen::<false>::new(flattener, map);
+        let res = outline_flatten_with::<true, _>(source, glyph, scratch, &mut pen, work);
+        (res, pen.finish())
+    } else {
+        let mut pen = FlattenPen::<true>::new(flattener, map);
+        let res = outline_flatten_with::<false, _>(source, glyph, scratch, &mut pen, work);
+        (res, pen.finish())
+    }
+}
+
+/// Runs CFF (`CFF2 = false`) or CFF2 (`CFF2 = true`) decoding into `pen`
+/// without collecting stem hints. O(min(o + w, limit)).
+fn outline_flatten_with<const CFF2: bool, S: Sink>(
+    source: &Source,
+    glyph: u16,
+    scratch: &mut Scratch,
+    pen: &mut S,
+    work: &mut Work,
+) -> Result<Info> {
+    let mut machine = Machine::new(source, glyph, pen, None, &mut scratch.blend_scalars, *work)?;
+    let (pos, end) = source.cff.charstring_range(source.data, glyph)?;
+    let drawn = machine.run_inner::<CFF2, false>(&mut scratch.values, pos, end);
+    *work = machine.work();
+    drawn?;
+    machine.pen.close();
+    Ok(Info {
+        kind: if CFF2 { Kind::Cff2 } else { Kind::Cff },
         overlap_flag: false,
     })
 }
@@ -372,9 +420,9 @@ fn vsindex_f32(raw: f32) -> u16 {
     raw.clamp(0.0, 65535.0) as u16
 }
 
-struct Machine<'s, 'p, 'o, 'h, 'b> {
+struct Machine<'s, 'p, 'h, 'b, S: Sink> {
     source: &'s Source<'s>,
-    pen: &'p mut Pen<'o>,
+    pen: &'p mut S,
     hints: Option<&'h mut Hints>,
     hints_valid: bool,
     has_hints: bool,
@@ -405,11 +453,11 @@ struct Machine<'s, 'p, 'o, 'h, 'b> {
     bounds: [f32; 4],
 }
 
-impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
+impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     fn new(
         source: &'s Source<'s>,
         glyph: u16,
-        pen: &'p mut Pen<'o>,
+        pen: &'p mut S,
         mut hints: Option<&'h mut Hints>,
         blend_scalars: &'b mut [f32; MAX_BLEND_REGIONS],
         work: Work,
@@ -531,10 +579,8 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
     /// drawn, where `seac` moves its accent by the pen's offset. O(1).
     #[inline(always)]
     fn grow(&mut self, p: Point) {
-        let [x, y] = [
-            p[0] + self.pen.mapping.offset[0],
-            p[1] + self.pen.mapping.offset[1],
-        ];
+        let offset = self.pen.offset();
+        let [x, y] = [p[0] + offset[0], p[1] + offset[1]];
         self.bounds = [
             self.bounds[0].min(x),
             self.bounds[1].min(y),
@@ -545,8 +591,10 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
 
     #[inline(always)]
     fn move_by<const HINTS: bool>(&mut self, dx: f32, dy: f32) {
-        self.point = [self.point[0] + dx, self.point[1] + dy];
-        self.pen.move_to(self.point);
+        let x = self.point[0] + dx;
+        let y = self.point[1] + dy;
+        self.point = [x, y];
+        self.pen.move_to(x, y);
         self.open = true;
         if HINTS && self.has_hints {
             self.grow(self.point);
@@ -557,16 +605,17 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
     #[inline(always)]
     fn ensure_open(&mut self) {
         if !self.open {
-            self.pen.move_to(self.point);
+            self.pen.move_to(self.point[0], self.point[1]);
             self.open = true;
         }
     }
 
     #[inline(always)]
-    fn line_by<const HINTS: bool>(&mut self, dx: f32, dy: f32) {
-        self.ensure_open();
-        self.point = [self.point[0] + dx, self.point[1] + dy];
-        self.pen.line_to(self.point);
+    fn line_by_open<const HINTS: bool>(&mut self, dx: f32, dy: f32) {
+        let x = self.point[0] + dx;
+        let y = self.point[1] + dy;
+        self.point = [x, y];
+        self.pen.line_to(x, y);
         if HINTS && self.has_hints {
             self.grow(self.point);
         }
@@ -575,16 +624,24 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
     #[inline(always)]
     fn curve_by<const HINTS: bool>(&mut self, d: [f32; 6]) {
         self.ensure_open();
+        self.curve_by_open::<HINTS>(d);
+    }
+
+    #[inline(always)]
+    fn curve_by_open<const HINTS: bool>(&mut self, d: [f32; 6]) {
         let [x, y] = self.point;
-        let c0 = [x + d[0], y + d[1]];
-        let c1 = [c0[0] + d[2], c0[1] + d[3]];
-        let end = [c1[0] + d[4], c1[1] + d[5]];
-        self.pen.cubic_to(c0, c1, end);
-        self.point = end;
+        let c0x = x + d[0];
+        let c0y = y + d[1];
+        let c1x = c0x + d[2];
+        let c1y = c0y + d[3];
+        let ex = c1x + d[4];
+        let ey = c1y + d[5];
+        self.pen.cubic_to(c0x, c0y, c1x, c1y, ex, ey);
+        self.point = [ex, ey];
         if HINTS && self.has_hints {
-            self.grow(c0);
-            self.grow(c1);
-            self.grow(end);
+            self.grow([c0x, c0y]);
+            self.grow([c1x, c1y]);
+            self.grow([ex, ey]);
         }
     }
 
@@ -787,44 +844,55 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
     fn path<const HINTS: bool>(&mut self, op: u8, args: &[f32]) {
         match op {
             5 => {
-                for pair in args.chunks_exact(2) {
-                    self.line_by::<HINTS>(pair[0], pair[1]);
+                if args.len() >= 2 {
+                    self.ensure_open();
+                    for pair in args.chunks_exact(2) {
+                        self.line_by_open::<HINTS>(pair[0], pair[1]);
+                    }
                 }
             }
             6 | 7 => {
-                let mut horizontal = op == 6;
-                for &d in args {
-                    if horizontal {
-                        self.line_by::<HINTS>(d, 0.0);
-                    } else {
-                        self.line_by::<HINTS>(0.0, d);
+                if !args.is_empty() {
+                    self.ensure_open();
+                    let mut horizontal = op == 6;
+                    for &d in args {
+                        if horizontal {
+                            self.line_by_open::<HINTS>(d, 0.0);
+                        } else {
+                            self.line_by_open::<HINTS>(0.0, d);
+                        }
+                        horizontal = !horizontal;
                     }
-                    horizontal = !horizontal;
                 }
             }
             8 => {
-                for six in args.chunks_exact(6) {
-                    self.curve_by::<HINTS>(six.try_into().expect("six"));
+                if args.len() >= 6 {
+                    self.ensure_open();
+                    for six in args.chunks_exact(6) {
+                        self.curve_by_open::<HINTS>(six.try_into().expect("six"));
+                    }
                 }
             }
             24 => {
                 if args.len() >= 8 {
+                    self.ensure_open();
                     let curves = (args.len() - 2) / 6;
                     for six in args[..curves * 6].chunks_exact(6) {
-                        self.curve_by::<HINTS>(six.try_into().expect("six"));
+                        self.curve_by_open::<HINTS>(six.try_into().expect("six"));
                     }
                     let rest = &args[curves * 6..];
-                    self.line_by::<HINTS>(rest[0], rest[1]);
+                    self.line_by_open::<HINTS>(rest[0], rest[1]);
                 }
             }
             25 => {
                 if args.len() >= 8 {
+                    self.ensure_open();
                     let lines = (args.len() - 6) / 2;
                     for pair in args[..lines * 2].chunks_exact(2) {
-                        self.line_by::<HINTS>(pair[0], pair[1]);
+                        self.line_by_open::<HINTS>(pair[0], pair[1]);
                     }
                     let six = &args[lines * 2..lines * 2 + 6];
-                    self.curve_by::<HINTS>(six.try_into().expect("six"));
+                    self.curve_by_open::<HINTS>(six.try_into().expect("six"));
                 }
             }
             26 | 27 => {
@@ -836,36 +904,42 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                     first = args[0];
                     args = &args[1..];
                 }
-                for four in args.chunks_exact(4) {
-                    let d = if op == 26 {
-                        [first, four[0], four[1], four[2], 0.0, four[3]]
-                    } else {
-                        [four[0], first, four[1], four[2], four[3], 0.0]
-                    };
-                    self.curve_by::<HINTS>(d);
-                    first = 0.0;
+                if args.len() >= 4 {
+                    self.ensure_open();
+                    for four in args.chunks_exact(4) {
+                        let d = if op == 26 {
+                            [first, four[0], four[1], four[2], 0.0, four[3]]
+                        } else {
+                            [four[0], first, four[1], four[2], four[3], 0.0]
+                        };
+                        self.curve_by_open::<HINTS>(d);
+                        first = 0.0;
+                    }
                 }
             }
             _ => {
                 // 30 and 31: curves alternating between starting vertical
                 // and horizontal; the last may take a fifth operand.
-                let mut horizontal = op == 31;
-                let mut index = 0;
-                while index + 4 <= args.len() {
-                    let a = &args[index..index + 4];
-                    let last = if args.len() - index == 5 {
-                        args[index + 4]
-                    } else {
-                        0.0
-                    };
-                    let d = if horizontal {
-                        [a[0], 0.0, a[1], a[2], last, a[3]]
-                    } else {
-                        [0.0, a[0], a[1], a[2], a[3], last]
-                    };
-                    self.curve_by::<HINTS>(d);
-                    horizontal = !horizontal;
-                    index += 4;
+                if args.len() >= 4 {
+                    self.ensure_open();
+                    let mut horizontal = op == 31;
+                    let mut index = 0;
+                    while index + 4 <= args.len() {
+                        let a = &args[index..index + 4];
+                        let last = if args.len() - index == 5 {
+                            args[index + 4]
+                        } else {
+                            0.0
+                        };
+                        let d = if horizontal {
+                            [a[0], 0.0, a[1], a[2], last, a[3]]
+                        } else {
+                            [0.0, a[0], a[1], a[2], a[3], last]
+                        };
+                        self.curve_by_open::<HINTS>(d);
+                        horizontal = !horizontal;
+                        index += 4;
+                    }
                 }
             }
         }
@@ -936,13 +1010,15 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
             Some((idx, _)) => idx.offsets_2(data),
             None => (&[][..], 0, 0),
         };
-        let local_bias_139 = bias(local_count) - 139;
+        let local_bias = bias(local_count);
+        let local_bias_139 = local_bias - 139;
         let (global_pairs, global_base, global_count) = if !CFF2 {
             self.source.cff.global_subrs.offsets_2(data)
         } else {
             (&[][..], 0, 0)
         };
-        let global_bias_139 = bias(global_count) - 139;
+        let global_bias = bias(global_count);
+        let global_bias_139 = global_bias - 139;
         let truncated = Error::Malformed("charstring truncated");
 
         let result: Result<()> = 'run: loop {
@@ -1155,6 +1231,25 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                     if depth >= MAX_SUBR_DEPTH as usize {
                         break 'run Err(Error::Limit("subroutine nesting"));
                     }
+                    if !CFF2 {
+                        let n = raw.wrapping_add(local_bias);
+                        if n >= 0 {
+                            let at = (n as usize) * 2;
+                            if let Some(pair) = local_pairs.get(at..at + 4) {
+                                let word = u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]);
+                                let start = (word >> 16) as usize;
+                                let sub_end = (word & 0xffff) as usize;
+                                let abs_end = local_base + sub_end;
+                                if start != 0 && sub_end >= start && abs_end <= data.len() {
+                                    frames[depth & 15] = (pos, end);
+                                    depth += 1;
+                                    pos = (local_base + start) as u32;
+                                    end = abs_end as u32;
+                                    continue 'run;
+                                }
+                            }
+                        }
+                    }
                     let (s, e) = match self.call_local_cold(raw) {
                         Ok(r) => r,
                         Err(e) => break 'run Err(e),
@@ -1172,6 +1267,25 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                     let raw = values[stack_len] as i32;
                     if depth >= MAX_SUBR_DEPTH as usize {
                         break 'run Err(Error::Limit("subroutine nesting"));
+                    }
+                    if !CFF2 {
+                        let n = raw.wrapping_add(global_bias);
+                        if n >= 0 {
+                            let at = (n as usize) * 2;
+                            if let Some(pair) = global_pairs.get(at..at + 4) {
+                                let word = u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]);
+                                let start = (word >> 16) as usize;
+                                let sub_end = (word & 0xffff) as usize;
+                                let abs_end = global_base + sub_end;
+                                if start != 0 && sub_end >= start && abs_end <= data.len() {
+                                    frames[depth & 15] = (pos, end);
+                                    depth += 1;
+                                    pos = (global_base + start) as u32;
+                                    end = abs_end as u32;
+                                    continue 'run;
+                                }
+                            }
+                        }
                     }
                     let (s, e) = match self.call_global_cold(raw) {
                         Ok(r) => r,
@@ -1359,12 +1473,12 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
             self.point = [0.0, 0.0];
             self.width_done = false;
             self.stems = 0;
-            self.pen.mapping.offset = offset;
+            self.pen.set_offset(offset);
             let (pos, end) = self.source.cff.charstring_range(self.source.data, glyph)?;
             self.run_inner::<false, HINTS>(values, pos, end)?;
             self.close();
         }
-        self.pen.mapping.offset = [0.0, 0.0];
+        self.pen.set_offset([0.0, 0.0]);
         (self.local, self.vsindex, self.width_done, self.stems) = saved;
         self.in_seac = false;
         Ok(())
