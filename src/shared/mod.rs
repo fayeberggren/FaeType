@@ -23,9 +23,13 @@
 //! [`SharedCache::publish`], called once per frame, writes each strike
 //! holding at least [`PUBLISH_GLYPHS`] inserted glyphs its file lacks, at
 //! most once per [`INTERVAL`], as a new file of the union renamed over
-//! the old one, and closes the strikes not used for [`INTERVAL`];
-//! [`SharedCache::close`] publishes at exit. A file is never written in
-//! place, so a reader keeps the old one whole until it maps the new.
+//! the old one, refreshes the modification time of each strike file the
+//! process maps and used, at most once per [`INTERVAL`], and closes the
+//! strikes not used for [`INTERVAL`]; [`SharedCache::close`] publishes at
+//! exit. A file is never written in place, so a reader keeps the old one
+//! whole until it maps the new. The directory limit deletes the files
+//! with the oldest modification time first, so the strikes least recently
+//! used go first.
 
 mod strike;
 #[cfg(test)]
@@ -40,7 +44,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::atlas::Key;
 use crate::discovery::map::Mapping;
@@ -55,7 +59,8 @@ pub const MAX_DIRECTORY: u64 = 64 << 20;
 pub const PUBLISH_GLYPHS: usize = 32;
 
 /// The least time between two publishes of a strike by one process, and
-/// the time after which a strike not used is closed.
+/// between two refreshes of its file's modification time, and the time
+/// after which a strike not used is closed.
 pub const INTERVAL: Duration = Duration::from_secs(10);
 
 /// A face file's identity, which a strike's key holds: its device, inode,
@@ -275,6 +280,9 @@ struct Strike {
     inserted_bytes: usize,
     /// When the process last tried to publish the strike.
     attempted: Option<Duration>,
+    /// When the process last tried to refresh its file's modification
+    /// time, or published it.
+    touched: Option<Duration>,
     /// When a lookup or insertion last used it.
     used: Duration,
 }
@@ -291,6 +299,7 @@ impl Strike {
             inserted: BTreeMap::new(),
             inserted_bytes: 0,
             attempted: None,
+            touched: None,
             used: now,
         };
         strike.refresh(key);
@@ -328,8 +337,9 @@ impl Strike {
     /// the strike's still, and one that could not be opened is examined
     /// again at the next refresh. A file of the mapping's device and inode
     /// is the file mapped, whose mapping keeps its inode from reuse, and
-    /// is not mapped again for new times. O(g + i log g) for g entries and
-    /// i inserted glyphs, when a file is mapped.
+    /// is not mapped again for a new modification time, which processes
+    /// using the strike refresh ([`Strike::touch`]). O(g + i log g) for g
+    /// entries and i inserted glyphs, when a file is mapped.
     fn refresh(&mut self, key: &StrikeKey) {
         let Ok(meta) = fs::symlink_metadata(&self.path) else {
             self.seen = None;
@@ -376,6 +386,20 @@ impl Strike {
         });
         self.inserted_bytes -= dropped;
         self.mapped = Some(Arc::new(mapped));
+    }
+
+    /// Refreshes the modification time of the strike's file ([`touch`]),
+    /// when the process maps one and has not refreshed or published it
+    /// for [`INTERVAL`], so the directory limit, which deletes the oldest
+    /// first, keeps the strikes in use. A failed refresh waits as long.
+    fn touch(&mut self, now: Duration) {
+        let due = self
+            .touched
+            .is_none_or(|at| now.saturating_sub(at) >= INTERVAL);
+        if self.mapped.is_some() && due {
+            self.touched = Some(now);
+            let _ = touch(&self.path);
+        }
     }
 
     /// Drops the mapping and the inserted glyphs, the file to be examined
@@ -517,6 +541,35 @@ fn write(dir: &Path, path: &Path, name: &str, data: &[u8]) -> io::Result<(Mappin
     written
 }
 
+/// Sets the modification time of the file at `path` to now, from the
+/// system's clock, when it is a regular file of [`HEADER`] to
+/// [`MAX_STRIKE`] bytes, as a reader maps: `lstat`ed, then opened
+/// read-only, without following a link or waiting on a FIFO, as a strike
+/// is for mapping, checked again through its descriptor, and changed
+/// through it (`futimens`), which the file's owner may do whatever the
+/// descriptor's access mode; its contents are left alone. Whichever such
+/// file lies at `path` is refreshed: the one a reader maps, or one a
+/// publisher renamed over it since, which holds the strike's entries too;
+/// a malformed one, which no publisher writes, is refreshed as well and
+/// stays until a publisher replaces it. O(1) plus the kernel's work.
+fn touch(path: &Path) -> io::Result<()> {
+    let flags = OPEN_FLAGS.ok_or(io::ErrorKind::Unsupported)?;
+    let mappable = |meta: &Metadata| {
+        meta.is_file() && (HEADER as u64..=MAX_STRIKE as u64).contains(&meta.len())
+    };
+    if !mappable(&fs::symlink_metadata(path)?) {
+        return Ok(());
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    if !mappable(&file.metadata()?) {
+        return Ok(());
+    }
+    file.set_modified(SystemTime::now())
+}
+
 /// Whether `name` is one the cache writes: a strike's 16 lowercase
 /// hexadecimal digits, or a temporary `.<strike>.<process>.<write>.tmp`.
 /// O(n) for n bytes of the name.
@@ -560,11 +613,11 @@ fn cache_file(entry: &fs::DirEntry, replacing: &str) -> Option<(i64, PathBuf, u6
 }
 
 /// Deletes the cache's files in `dir` other than the strike `replacing`,
-/// oldest modification time first, until they and `adding` more bytes
-/// take at most [`MAX_DIRECTORY`]; files of other names are neither
-/// counted nor deleted, and the cache's are listed only when they pass the
-/// limit. O(e + f log f) for e directory entries and f of them the
-/// cache's files.
+/// oldest modification time first, which a strike's use refreshes
+/// ([`touch`]), until they and `adding` more bytes take at most
+/// [`MAX_DIRECTORY`]; files of other names are neither counted nor
+/// deleted, and the cache's are listed only when they pass the limit. O(e + f log f) for e directory entries
+/// and f of them the cache's files.
 fn make_room(dir: &Path, replacing: &str, adding: u64) -> io::Result<()> {
     let limit = u128::from(MAX_DIRECTORY);
     // Exact sums: a sparse file may claim nearly 2⁶³ bytes.
@@ -791,17 +844,21 @@ impl SharedCache {
 
     /// Publishes each strike that holds at least [`PUBLISH_GLYPHS`]
     /// inserted glyphs its freshest file lacks and that the process has
-    /// not tried to publish for [`INTERVAL`], then closes the strikes not
-    /// used for [`INTERVAL`], their mappings and unpublished glyphs
-    /// dropped, each forgotten once [`INTERVAL`] has passed since its last
-    /// try, so reopening it cannot publish sooner; the strikes written. A
-    /// publisher that would pass [`MAX_DIRECTORY`] first deletes the
-    /// directory's oldest strikes. A failed write leaves the glyphs for
-    /// the next try, unless the strike is closed first. O(s + i) for s
-    /// strikes and i glyphs dropped, plus, per strike due, O(g + i log(g +
-    /// i) + c + e + f log f) for its g entries, i inserted glyphs, and c
-    /// coverage bytes, and the directory's e entries, f of them the
-    /// cache's files.
+    /// not tried to publish for [`INTERVAL`]; refreshes the modification
+    /// time of the file of each strike used within [`INTERVAL`] whose file
+    /// the process maps and has not refreshed or written for [`INTERVAL`];
+    /// then closes the strikes not used for [`INTERVAL`], their mappings
+    /// and unpublished glyphs dropped, each forgotten once [`INTERVAL`] has
+    /// passed since its last try and its last refresh, so reopening it
+    /// cannot publish or refresh sooner; the strikes written. A publisher
+    /// that would pass [`MAX_DIRECTORY`] first deletes the directory's
+    /// strikes of the oldest modification time, those least recently
+    /// used. A failed write leaves the glyphs for the next try, unless the
+    /// strike is closed first. O(s + i) for s strikes and i glyphs
+    /// dropped, plus the kernel's work per refresh, plus, per strike due,
+    /// O(g + i log(g + i) + c + e + f log f) for its g entries, i inserted
+    /// glyphs, and c coverage bytes, and the directory's e entries, f of
+    /// them the cache's files.
     pub fn publish(&mut self) -> usize {
         let (dir, now) = (&self.dir, self.now);
         let mut written = 0;
@@ -812,15 +869,21 @@ impl SharedCache {
                     .is_none_or(|at| now.saturating_sub(at) >= INTERVAL);
             if due {
                 strike.attempted = Some(now);
-                written += usize::from(strike.publish(dir, key));
+                if strike.publish(dir, key) {
+                    // The new file's modification time is now.
+                    strike.touched = Some(now);
+                    written += 1;
+                }
             }
             if now.saturating_sub(strike.used) < INTERVAL {
+                strike.touch(now);
                 return true;
             }
             strike.release();
-            strike
-                .attempted
-                .is_some_and(|at| now.saturating_sub(at) < INTERVAL)
+            [strike.attempted, strike.touched]
+                .into_iter()
+                .flatten()
+                .any(|at| now.saturating_sub(at) < INTERVAL)
         });
         written
     }

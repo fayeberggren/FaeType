@@ -1068,6 +1068,117 @@ fn eviction_sums_huge_sparse_files_exactly() {
 }
 
 #[test]
+fn the_directory_limit_keeps_a_used_strike_over_an_unused_one_written_after_it() {
+    let dir = TempDir::new("used");
+    let (instance, file) = face();
+    let keys: Vec<Key> = glyphs(&instance)[..PUBLISH_GLYPHS]
+        .iter()
+        .map(|&glyph| key(&instance, glyph, 0, Mode::None))
+        .collect();
+    // A strike written an hour ago, then 32 unused strikes of 2 MiB,
+    // sparse, written a second apart after it.
+    let mut writer = SharedCache::open(dir.path()).unwrap();
+    writer.begin_frame(Duration::ZERO);
+    for key in &keys {
+        draw(&mut writer, &file, key);
+    }
+    assert_eq!(writer.close(), 1);
+    let used = strike_path(dir.path(), &strike_key(&instance, &file, Mode::None));
+    let start = SystemTime::now() - Duration::from_secs(3600);
+    fs::File::open(&used).unwrap().set_modified(start).unwrap();
+    let unused = |i: u64| dir.path().join(format!("{i:016x}"));
+    for i in 0..32 {
+        let file = fs::File::create(unused(i)).unwrap();
+        file.set_len(MAX_STRIKE as u64).unwrap();
+        file.set_modified(start + Duration::from_secs(i + 1))
+            .unwrap();
+    }
+    // A process finds a glyph in the old strike, and its frame's publish
+    // refreshes the file's modification time.
+    let mut reader = SharedCache::open(dir.path()).unwrap();
+    reader.begin_frame(Duration::ZERO);
+    assert!(reader.find(&file, &keys[0]).unwrap().mapped());
+    assert_eq!(reader.publish(), 0);
+    let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    assert!(modified(&used) > modified(&unused(31)));
+    // A new strike passes 64 MiB: the oldest unused strike goes, which
+    // leaves room, and the used one stays.
+    let mut publisher = SharedCache::open(dir.path()).unwrap();
+    publisher.begin_frame(Duration::ZERO);
+    for &glyph in &glyphs(&instance)[..PUBLISH_GLYPHS] {
+        draw(
+            &mut publisher,
+            &file,
+            &key(&instance, glyph, 0, Mode::Light),
+        );
+    }
+    assert_eq!(publisher.publish(), 1);
+    assert!(used.exists());
+    assert!(!unused(0).exists());
+    assert!((1..32).all(|i| unused(i).exists()));
+}
+
+#[test]
+fn refreshes_a_used_strike_once_per_interval_and_its_readers_keep_their_mappings() {
+    let dir = TempDir::new("refresh");
+    let (instance, file) = face();
+    let keys: Vec<Key> = glyphs(&instance)[..=PUBLISH_GLYPHS]
+        .iter()
+        .map(|&glyph| key(&instance, glyph, 0, Mode::None))
+        .collect();
+    let mut writer = SharedCache::open(dir.path()).unwrap();
+    writer.begin_frame(Duration::ZERO);
+    for key in &keys[..PUBLISH_GLYPHS] {
+        draw(&mut writer, &file, key);
+    }
+    assert_eq!(writer.close(), 1);
+    let strike = strike_key(&instance, &file, Mode::None);
+    let path = strike_path(dir.path(), &strike);
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    // The owner sets a time through a descriptor opened read-only.
+    let age = || fs::File::open(&path).unwrap().set_modified(old).unwrap();
+    let modified = || fs::metadata(&path).unwrap().modified().unwrap();
+    age();
+    // Two processes map the strike.
+    let mut readers = [(); 2].map(|()| SharedCache::open(dir.path()).unwrap());
+    let mapping = |reader: &SharedCache| reader.strikes[&strike].mapped.clone().unwrap();
+    for reader in &mut readers {
+        reader.begin_frame(Duration::ZERO);
+        assert!(reader.find(&file, &keys[0]).unwrap().mapped());
+    }
+    let mapped = mapping(&readers[1]);
+    // The first one's publish refreshes the file's modification time, at
+    // most once per interval while it uses the strike.
+    let [user, other] = &mut readers;
+    let frame = |reader: &mut SharedCache, at: u64, used: bool, refreshed: bool| {
+        reader.begin_frame(Duration::from_millis(at));
+        if used {
+            assert!(reader.find(&file, &keys[1]).is_some());
+        }
+        assert_eq!(reader.publish(), 0);
+        assert_eq!(modified() > old, refreshed, "{at} ms");
+    };
+    frame(user, 0, false, true);
+    // The other one's miss `stat`s the file, whose new time maps nothing
+    // anew.
+    other.begin_frame(Duration::from_millis(16));
+    assert!(other.find(&file, &keys[PUBLISH_GLYPHS]).is_none());
+    let stamp = Stamp::of(&fs::symlink_metadata(&path).unwrap());
+    assert_eq!(other.strikes[&strike].seen, Some(stamp));
+    assert!(Arc::ptr_eq(&mapping(other), &mapped));
+    age();
+    frame(user, 9_999, true, false);
+    frame(user, 10_000, false, true);
+    age();
+    // Closed 10 s after its last use, the strike is remembered until 10 s
+    // after its last refresh, so used again it is not refreshed sooner.
+    frame(user, 19_999, false, false);
+    assert!(user.strikes[&strike].mapped.is_none());
+    frame(user, 19_999, true, false);
+    frame(user, 20_000, false, true);
+}
+
+#[test]
 fn knows_the_names_the_cache_writes() {
     for name in [
         "0123456789abcdef",
