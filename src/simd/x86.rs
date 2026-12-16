@@ -1149,96 +1149,50 @@ pub(super) fn round_pack_f64x2_sse2(p: [f64; 2]) -> u64 {
     }
 }
 
-/// Decodes consecutive one-byte CFF/CFF2 integers (`32..=246` -> `-107..=107`)
-/// from `src` into `dst` using AVX2 (8 bytes/step) and SSE4.2 (4 bytes/step),
-/// returning the count decoded before the first non-1-byte byte or slice end.
-/// O(n) for n decoded bytes.
+/// Decodes up to 8 consecutive one-byte CFF/CFF2 integers (`32..=246` ->
+/// `-107..=107`) from `src` into `dst` in one AVX2 vector step, returning
+/// the count (`0..=8`) before the first non-1-byte byte. Writes all 8 lanes
+/// of `dst`. O(1).
 #[cfg(target_feature = "avx2")]
 #[inline(always)]
-pub(super) fn cff_decode_1b_avx2(src: &[u8], dst: &mut [f32]) -> usize {
-    let limit = src.len().min(dst.len());
-    let mut i = 0usize;
-    // SAFETY: AVX2 and SSE4.2 are statically enabled by `cfg(target_feature = "avx2")`;
-    // every load reads `8` or `4` bytes within `src[..limit]` via unaligned read and
-    // every store writes `8` or `4` `f32`s within `dst[..limit]`.
+pub(super) fn cff_decode_1b_8_avx2(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
+    // SAFETY: AVX2 is statically enabled by `cfg(target_feature = "avx2")`;
+    // `src` holds 8 readable bytes and `dst` holds 8 writable `f32`s.
     unsafe {
-        if limit >= 8 {
-            let neg139 = _mm256_set1_epi32(-139);
-            let lim107 = _mm256_set1_epi32(107);
-            while i + 8 <= limit {
-                let word = std::ptr::read_unaligned(src.as_ptr().add(i).cast::<i64>());
-                let ints = _mm256_add_epi32(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(word)), neg139);
-                let bad = _mm256_cmpgt_epi32(_mm256_abs_epi32(ints), lim107);
-                let mask = _mm256_movemask_ps(_mm256_castsi256_ps(bad)) as u32;
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_cvtepi32_ps(ints));
-                if mask != 0 {
-                    return i + mask.trailing_zeros() as usize;
-                }
-                i += 8;
-            }
-        }
-        if i + 4 <= limit {
-            let word = std::ptr::read_unaligned(src.as_ptr().add(i).cast::<i32>());
-            let ints = _mm_add_epi32(
-                _mm_cvtepu8_epi32(_mm_cvtsi32_si128(word)),
-                _mm_set1_epi32(-139),
-            );
-            let bad = _mm_cmpgt_epi32(_mm_abs_epi32(ints), _mm_set1_epi32(107));
-            let mask = _mm_movemask_ps(_mm_castsi128_ps(bad)) as u32;
-            _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_cvtepi32_ps(ints));
-            if mask != 0 {
-                return i + mask.trailing_zeros() as usize;
-            }
-            i += 4;
-        }
-        while i < limit {
-            let b = *src.get_unchecked(i);
-            if b.wrapping_sub(32) >= 215 {
-                return i;
-            }
-            *dst.get_unchecked_mut(i) = (i32::from(b) - 139) as f32;
-            i += 1;
-        }
+        let bytes = _mm_loadl_epi64(src.as_ptr().cast());
+        let ints = _mm256_add_epi32(_mm256_cvtepu8_epi32(bytes), _mm256_set1_epi32(-139));
+        let bad = _mm256_cmpgt_epi32(_mm256_abs_epi32(ints), _mm256_set1_epi32(107));
+        let mask = (_mm256_movemask_ps(_mm256_castsi256_ps(bad)) as u32) | 0x100;
+        _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_cvtepi32_ps(ints));
+        mask.trailing_zeros() as usize
     }
-    limit
 }
 
-/// Decodes consecutive one-byte CFF/CFF2 integers (`32..=246` -> `-107..=107`)
-/// from `src` into `dst` using SSE4.2 (4 bytes/step), returning the count
-/// decoded before the first non-1-byte byte or slice end.
-/// O(n) for n decoded bytes.
+/// Decodes up to 8 consecutive one-byte CFF/CFF2 integers (`32..=246` ->
+/// `-107..=107`) from `src` into `dst` using 4-wide SSE4.2 steps, returning
+/// the count (`0..=8`) before the first non-1-byte byte. May write past the
+/// returned count within `dst`. O(1).
 #[cfg(all(target_feature = "sse4.2", not(target_feature = "avx2")))]
 #[inline(always)]
-pub(super) fn cff_decode_1b_sse42(src: &[u8], dst: &mut [f32]) -> usize {
-    let limit = src.len().min(dst.len());
-    let mut i = 0usize;
+pub(super) fn cff_decode_1b_8_sse42(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
     // SAFETY: SSE4.2 is statically enabled by `cfg(target_feature = "sse4.2")`;
-    // every load reads 4 bytes within `src[..limit]` via unaligned read and
-    // every store writes 4 `f32`s within `dst[..limit]`.
+    // `src` holds 8 readable bytes and `dst` holds 8 writable `f32`s.
     unsafe {
-        if limit >= 4 {
-            let neg139 = _mm_set1_epi32(-139);
-            let lim107 = _mm_set1_epi32(107);
-            while i + 4 <= limit {
-                let word = std::ptr::read_unaligned(src.as_ptr().add(i).cast::<i32>());
-                let ints = _mm_add_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(word)), neg139);
-                let bad = _mm_cmpgt_epi32(_mm_abs_epi32(ints), lim107);
-                let mask = _mm_movemask_ps(_mm_castsi128_ps(bad)) as u32;
-                _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_cvtepi32_ps(ints));
-                if mask != 0 {
-                    return i + mask.trailing_zeros() as usize;
-                }
-                i += 4;
-            }
+        let neg139 = _mm_set1_epi32(-139);
+        let lim107 = _mm_set1_epi32(107);
+        let w0 = std::ptr::read_unaligned(src.as_ptr().cast::<i32>());
+        let ints0 = _mm_add_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(w0)), neg139);
+        let bad0 = _mm_cmpgt_epi32(_mm_abs_epi32(ints0), lim107);
+        let mask0 = _mm_movemask_ps(_mm_castsi128_ps(bad0)) as u32;
+        _mm_storeu_ps(dst.as_mut_ptr(), _mm_cvtepi32_ps(ints0));
+        if mask0 != 0 {
+            return mask0.trailing_zeros() as usize;
         }
-        while i < limit {
-            let b = *src.get_unchecked(i);
-            if b.wrapping_sub(32) >= 215 {
-                return i;
-            }
-            *dst.get_unchecked_mut(i) = (i32::from(b) - 139) as f32;
-            i += 1;
-        }
+        let w1 = std::ptr::read_unaligned(src.as_ptr().add(4).cast::<i32>());
+        let ints1 = _mm_add_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(w1)), neg139);
+        let bad1 = _mm_cmpgt_epi32(_mm_abs_epi32(ints1), lim107);
+        let mask1 = (_mm_movemask_ps(_mm_castsi128_ps(bad1)) as u32) | 0x10;
+        _mm_storeu_ps(dst.as_mut_ptr().add(4), _mm_cvtepi32_ps(ints1));
+        4 + mask1.trailing_zeros() as usize
     }
-    limit
 }

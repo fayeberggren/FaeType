@@ -292,16 +292,15 @@ pub(crate) fn round_pack_f64x2(p: [f64; 2]) -> u64 {
     }
 }
 
-/// Decodes consecutive one-byte CFF/CFF2 integers (`32..=246` -> `-107..=107`)
-/// from `src` into `dst` using the build target's vector instructions,
-/// returning the count decoded before the first non-1-byte byte or slice end.
-/// May write into `dst[..src.len().min(dst.len())]` past the returned count.
-/// O(n) for n decoded bytes.
+/// Decodes up to 8 consecutive one-byte CFF/CFF2 integers (`32..=246` ->
+/// `-107..=107`) from `src` into `dst` using the build target's vector
+/// instructions, returning the count (`0..=8`) before the first non-1-byte
+/// byte. May write into `dst` past the returned count. O(1).
 #[inline(always)]
-pub(crate) fn cff_decode_1b(src: &[u8], dst: &mut [f32]) -> usize {
+pub(crate) fn cff_decode_1b_8(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
-        x86::cff_decode_1b_avx2(src, dst)
+        x86::cff_decode_1b_8_avx2(src, dst)
     }
     #[cfg(all(
         target_arch = "x86_64",
@@ -309,7 +308,7 @@ pub(crate) fn cff_decode_1b(src: &[u8], dst: &mut [f32]) -> usize {
         not(target_feature = "avx2")
     ))]
     {
-        x86::cff_decode_1b_sse42(src, dst)
+        x86::cff_decode_1b_8_sse42(src, dst)
     }
     #[cfg(all(
         target_arch = "aarch64",
@@ -317,7 +316,7 @@ pub(crate) fn cff_decode_1b(src: &[u8], dst: &mut [f32]) -> usize {
         target_endian = "little"
     ))]
     {
-        aarch64::cff_decode_1b_neon(src, dst)
+        aarch64::cff_decode_1b_8_neon(src, dst)
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "sse4.2"),
@@ -328,9 +327,8 @@ pub(crate) fn cff_decode_1b(src: &[u8], dst: &mut [f32]) -> usize {
         )
     )))]
     {
-        let limit = src.len().min(dst.len());
         let mut i = 0;
-        while i < limit {
+        while i < 8 {
             let b = src[i];
             if b.wrapping_sub(32) >= 215 {
                 return i;
@@ -338,7 +336,7 @@ pub(crate) fn cff_decode_1b(src: &[u8], dst: &mut [f32]) -> usize {
             dst[i] = (i32::from(b) - 139) as f32;
             i += 1;
         }
-        limit
+        8
     }
 }
 

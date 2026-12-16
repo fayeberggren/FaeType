@@ -53,20 +53,22 @@ impl Index {
         Ok((index, end))
     }
 
-    /// Pre-sliced offset table and 1-based data tail for fast subroutine
-    /// indexing, together with `(count, size)`. Empty slices when the INDEX
-    /// has no objects or falls past `data`. O(1).
-    pub(crate) fn parts<'a>(&self, data: &'a [u8]) -> (&'a [u8], &'a [u8], u32, u8) {
-        if self.count == 0 {
-            return (&[], &[], 0, 0);
+    /// Two-byte offset table slice (`(count + 1) * 2` bytes), 1-based data
+    /// base offset in `data`, and object count when `size == 2 && count > 0`
+    /// and the table fits in `data`; empty slice and zeros otherwise. O(1).
+    #[inline(always)]
+    pub(crate) fn offsets_2<'a>(&self, data: &'a [u8]) -> (&'a [u8], usize, u32) {
+        if self.size == 2 && self.count > 0 {
+            let table_len = (self.count as usize + 1) * 2;
+            let offsets = self.offsets as usize;
+            let base = self.data_base as usize;
+            if base <= data.len() {
+                if let Some(pairs) = data.get(offsets..offsets + table_len) {
+                    return (pairs, base, self.count);
+                }
+            }
         }
-        let table_len = (self.count as usize + 1) * usize::from(self.size);
-        let offsets = self.offsets as usize;
-        let base = self.data_base as usize;
-        match (data.get(offsets..offsets + table_len), data.get(base..)) {
-            (Some(offsets), Some(tail)) => (offsets, tail, self.count, self.size),
-            _ => (&[], &[], 0, 0),
-        }
+        (&[], 0, 0)
     }
 
     fn offset(&self, data: &[u8], index: u32) -> Result<usize> {
@@ -81,9 +83,9 @@ impl Index {
         Ok(value)
     }
 
-    /// Object `index`'s bytes. Its two offsets are read in one bounds
-    /// check, by their size. O(1).
-    pub fn get<'a>(&self, data: &'a [u8], index: u32) -> Result<&'a [u8]> {
+    /// Object `index`'s byte range `(start, end)` within `data`. Its two
+    /// offsets are read in one bounds check, by their size. O(1).
+    pub(crate) fn range(&self, data: &[u8], index: u32) -> Result<(usize, usize)> {
         if index >= self.count {
             return Err(Error::Malformed("INDEX object past its count"));
         }
@@ -112,7 +114,20 @@ impl Index {
         if end < start {
             return Err(Error::Malformed("INDEX offsets out of order"));
         }
-        slice(data, self.data_base as usize + start, end - start)
+        let base = self.data_base as usize;
+        let abs_start = base.checked_add(start).ok_or(TRUNCATED)?;
+        let abs_end = base.checked_add(end).ok_or(TRUNCATED)?;
+        if abs_end > data.len() {
+            return Err(TRUNCATED);
+        }
+        Ok((abs_start, abs_end))
+    }
+
+    /// Object `index`'s bytes. Its two offsets are read in one bounds
+    /// check, by their size. O(1).
+    pub fn get<'a>(&self, data: &'a [u8], index: u32) -> Result<&'a [u8]> {
+        let (start, end) = self.range(data, index)?;
+        Ok(&data[start..end])
     }
 }
 
@@ -576,6 +591,11 @@ impl Cff {
     /// The bytes of `glyph`'s charstring. O(1).
     pub fn charstring<'a>(&self, data: &'a [u8], glyph: u16) -> Result<&'a [u8]> {
         self.charstrings.get(data, u32::from(glyph))
+    }
+
+    /// The byte range `(start, end)` of `glyph`'s charstring in `data`. O(1).
+    pub(crate) fn charstring_range(&self, data: &[u8], glyph: u16) -> Result<(usize, usize)> {
+        self.charstrings.range(data, u32::from(glyph))
     }
 
     /// CFF2's item variation store. O(1).

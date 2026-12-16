@@ -46,16 +46,17 @@ pub const MAX_OPS: u32 = 200_000;
 const MAX_BLEND_REGIONS: usize = CFF2_STACK - 1;
 
 /// Buffers reused across CFF and CFF2 outline loads so each load avoids
-/// zeroing the 513-entry operand stack and 512-entry blend scalar array.
+/// zeroing the operand stack (padded by 8 slots for fixed-width 8-lane
+/// SIMD decoding) and 512-entry blend scalar array.
 pub struct Scratch {
-    values: [f32; CFF2_STACK],
+    values: [f32; CFF2_STACK + 8],
     blend_scalars: [f32; MAX_BLEND_REGIONS],
 }
 
 impl Default for Scratch {
     fn default() -> Scratch {
         Scratch {
-            values: [0.0; CFF2_STACK],
+            values: [0.0; CFF2_STACK + 8],
             blend_scalars: [0.0; MAX_BLEND_REGIONS],
         }
     }
@@ -106,12 +107,12 @@ pub(crate) fn outline_into(
 ) -> Result<Info> {
     let collect_hints = hints.is_some();
     let mut machine = Machine::new(source, glyph, pen, hints, &mut scratch.blend_scalars, *work)?;
-    let code = source.cff.charstring(source.data, glyph)?;
+    let (pos, end) = source.cff.charstring_range(source.data, glyph)?;
     let drawn = match (source.cff.cff2, collect_hints) {
-        (true, true) => machine.run_inner::<true, true>(&mut scratch.values, code),
-        (true, false) => machine.run_inner::<true, false>(&mut scratch.values, code),
-        (false, true) => machine.run_inner::<false, true>(&mut scratch.values, code),
-        (false, false) => machine.run_inner::<false, false>(&mut scratch.values, code),
+        (true, true) => machine.run_inner::<true, true>(&mut scratch.values, pos, end),
+        (true, false) => machine.run_inner::<true, false>(&mut scratch.values, pos, end),
+        (false, true) => machine.run_inner::<false, true>(&mut scratch.values, pos, end),
+        (false, false) => machine.run_inner::<false, false>(&mut scratch.values, pos, end),
     };
     *work = machine.work();
     drawn?;
@@ -154,122 +155,25 @@ fn bias(count: u32) -> i32 {
     }
 }
 
-/// Pre-sliced subroutine INDEX view for O(1) lookup inside `run_inner`
-/// without recomputing bias or `data_start` on every call.
-#[derive(Clone, Copy)]
-struct Subrs<'s> {
-    offsets: &'s [u8],
-    data: &'s [u8],
-    count: u32,
-    bias: i32,
-    size: u8,
-    present: bool,
-}
-
-impl<'s> Subrs<'s> {
-    #[inline(always)]
-    fn new(index: &Index, table: &'s [u8]) -> Subrs<'s> {
-        let (offsets, data, count, size) = index.parts(table);
-        Subrs {
-            offsets,
-            data,
-            count,
-            bias: bias(count),
-            size,
-            present: true,
-        }
+/// Resolves a biased `i32` subroutine operand from `index` to its byte range
+/// `(start, end)` within `data`. Used on cold paths (`size != 2`, absent
+/// local subrs, out-of-range indices, or subr calls not preceded by a 1-byte
+/// operand). O(1).
+#[cold]
+#[inline(never)]
+fn resolve_subr_range(
+    index: Option<&Index>,
+    data: &[u8],
+    raw_index: i32,
+) -> Result<(usize, usize)> {
+    let Some(index) = index else {
+        return Err(Error::Malformed("callsubr without local subrs"));
+    };
+    let number = i64::from(raw_index) + i64::from(bias(index.count));
+    if number < 0 || number >= i64::from(index.count) {
+        return Err(Error::Malformed("subroutine number"));
     }
-
-    #[inline(always)]
-    fn from_option(index: Option<(Index, u32)>, table: &'s [u8]) -> Subrs<'s> {
-        match index {
-            Some((index, _)) => Subrs::new(&index, table),
-            None => Subrs {
-                offsets: &[],
-                data: &[],
-                count: 0,
-                bias: 107,
-                size: 0,
-                present: false,
-            },
-        }
-    }
-
-    /// Two-byte offset table slice (`(count + 1) * 2` bytes) when
-    /// `present && size == 2 && count > 0`, empty otherwise, so the hot
-    /// `callsubr` path resolves an index with one bounds check. O(1).
-    #[inline(always)]
-    fn offsets_2(&self) -> &'s [u8] {
-        if self.present && self.size == 2 && self.count > 0 {
-            let need = (self.count as usize + 1) * 2;
-            if self.offsets.len() >= need {
-                &self.offsets[..need]
-            } else {
-                &[]
-            }
-        } else {
-            &[]
-        }
-    }
-
-    /// Resolves a biased `i32` subroutine operand to its charstring bytes.
-    /// Used on cold paths (`size != 2`, absent subrs, out-of-range indices,
-    /// and global subr calls). O(1).
-    #[cold]
-    #[inline(never)]
-    fn get_i32(&self, raw_index: i32) -> Result<&'s [u8]> {
-        if !self.present {
-            return Err(Error::Malformed("callsubr without local subrs"));
-        }
-        let number = i64::from(raw_index) + i64::from(self.bias);
-        if number < 0 || number >= i64::from(self.count) {
-            return Err(Error::Malformed("subroutine number"));
-        }
-        let idx = number as usize;
-        let (start, end) = if self.size == 2 {
-            let at = 2 * idx;
-            let pair = self.offsets.get(at..at + 4).ok_or(TRUNCATED)?;
-            (
-                usize::from(u16::from_be_bytes([pair[0], pair[1]])),
-                usize::from(u16::from_be_bytes([pair[2], pair[3]])),
-            )
-        } else if self.size == 1 {
-            let pair = self.offsets.get(idx..idx + 2).ok_or(TRUNCATED)?;
-            (usize::from(pair[0]), usize::from(pair[1]))
-        } else {
-            self.wide_bounds(idx)?
-        };
-        if start == 0 || end < start {
-            return Err(Error::Malformed("INDEX offset"));
-        }
-        self.data.get(start..end).ok_or(TRUNCATED)
-    }
-
-    /// Resolves a biased `f32` subroutine operand to its charstring bytes. O(1).
-    #[inline(never)]
-    fn get_f32(&self, raw_index: f32) -> Result<&'s [u8]> {
-        self.get_i32(raw_index as i32)
-    }
-
-    /// Reads 3- or 4-byte offsets for large subroutine INDEXes. O(1).
-    #[cold]
-    #[inline(never)]
-    fn wide_bounds(&self, idx: usize) -> Result<(usize, usize)> {
-        let size = usize::from(self.size);
-        let at = idx * size;
-        let pair = self.offsets.get(at..at + 2 * size).ok_or(TRUNCATED)?;
-        match *pair {
-            [a, b, c, d, e, f] => Ok((
-                u32::from_be_bytes([0, a, b, c]) as usize,
-                u32::from_be_bytes([0, d, e, f]) as usize,
-            )),
-            [a, b, c, d, e, f, g, h] => Ok((
-                u32::from_be_bytes([a, b, c, d]) as usize,
-                u32::from_be_bytes([e, f, g, h]) as usize,
-            )),
-            _ => Err(Error::Malformed("INDEX offset size")),
-        }
-    }
+    index.range(data, number as u32)
 }
 
 /// Applies `blend` deltas to `n` values in-place over `k` regions when only
@@ -438,7 +342,7 @@ fn blend_apply_many(values: &mut [f32], mut deltas: &[f32], scalars: &[f32]) {
 /// Removes the bottom operand from `values[..len]` and returns the new length.
 /// O(s) for s operands.
 #[inline(never)]
-fn remove_first(values: &mut [f32; CFF2_STACK], len: usize) -> usize {
+fn remove_first(values: &mut [f32], len: usize) -> usize {
     values.copy_within(1..len, 0);
     len - 1
 }
@@ -602,7 +506,7 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
     #[inline(always)]
     fn width(
         &mut self,
-        values: &mut [f32; CFF2_STACK],
+        values: &mut [f32],
         stack_len: usize,
         expected: usize,
         pairs: bool,
@@ -697,12 +601,7 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
     /// O(s) for s operands.
     #[cold]
     #[inline(never)]
-    fn stems<const HINTS: bool>(
-        &mut self,
-        values: &mut [f32; CFF2_STACK],
-        stack_len: usize,
-        horizontal: bool,
-    ) {
+    fn stems<const HINTS: bool>(&mut self, values: &mut [f32], stack_len: usize, horizontal: bool) {
         let stack_len = self.width(values, stack_len, 0, true);
         if HINTS {
             let mut edge = 0.0;
@@ -765,18 +664,19 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
         Ok(count)
     }
 
-    /// Handles `hintmask` (19) and `cntrmask` (20), returning the remaining
-    /// charstring bytes after the mask. Caller resets `stack_len = 0`.
+    /// Handles `hintmask` (19) and `cntrmask` (20), returning the updated
+    /// table offset after the mask. Caller resets `stack_len = 0`.
     /// O(s + m) for s implied vstem operands and m mask bytes.
     #[cold]
     #[inline(never)]
     fn hintmask<const CFF2: bool, const HINTS: bool>(
         &mut self,
         b0: u8,
-        values: &mut [f32; CFF2_STACK],
+        values: &mut [f32],
         stack_len: usize,
-        code: &'s [u8],
-    ) -> Result<&'s [u8]> {
+        pos: usize,
+        end: usize,
+    ) -> Result<usize> {
         if stack_len > 0 {
             self.stems::<HINTS>(values, stack_len, false);
         }
@@ -784,9 +684,10 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
             let _ = self.width(values, 0, 0, true);
         }
         let length = self.stems.div_ceil(8);
-        let (mask, rest) = code
-            .split_at_checked(length)
-            .ok_or(Error::Malformed("hintmask truncated"))?;
+        if length > end - pos {
+            return Err(Error::Malformed("hintmask truncated"));
+        }
+        let mask = &self.source.data[pos..pos + length];
         if HINTS && b0 == 19 && !self.in_seac && length <= MAX_STEMS / 8 {
             let mut bytes = [0; MAX_STEMS / 8];
             bytes[..length].copy_from_slice(mask);
@@ -795,7 +696,7 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                 hints.masks.push((command, bytes));
             }
         }
-        Ok(rest)
+        Ok(pos + length)
     }
 
     /// Executes a `blend` operator of `n` values on `values[..stack_len]`,
@@ -805,7 +706,7 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
     #[inline(never)]
     fn do_blend(
         &mut self,
-        values: &mut [f32; CFF2_STACK],
+        values: &mut [f32],
         stack_len: usize,
         n: usize,
         mut rem: u32,
@@ -815,9 +716,17 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
         } else {
             self.load_blend_scalars()?
         };
-        let total = n
-            .checked_mul(k + 1)
-            .ok_or(Error::Malformed("blend count"))?;
+        if n > stack_len {
+            return Err(Error::Malformed("blend operands"));
+        }
+        if k > MAX_BLEND_REGIONS {
+            return if n == 0 {
+                Ok((stack_len, rem))
+            } else {
+                Err(Error::Malformed("blend operands"))
+            };
+        }
+        let total = n * (k + 1);
         if total > stack_len {
             return Err(Error::Malformed("blend operands"));
         }
@@ -849,12 +758,27 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
         Ok((base + n, rem))
     }
 
-    /// Resolves a global subroutine operand out of line for CFF2 charstrings,
-    /// where global subroutines are rare. O(1).
+    /// Resolves a local subroutine operand on the cold path (`size != 2`,
+    /// absent local subrs, out of range, or non-1-byte operand). O(1).
     #[cold]
     #[inline(never)]
-    fn call_global_f32(&self, raw_index: f32) -> Result<&'s [u8]> {
-        Subrs::new(&self.source.cff.global_subrs, self.source.data).get_f32(raw_index)
+    fn call_local_cold(&self, raw_index: i32) -> Result<(usize, usize)> {
+        resolve_subr_range(
+            self.local.as_ref().map(|(idx, _)| idx),
+            self.source.data,
+            raw_index,
+        )
+    }
+
+    /// Resolves a global subroutine operand on the cold path. O(1).
+    #[cold]
+    #[inline(never)]
+    fn call_global_cold(&self, raw_index: i32) -> Result<(usize, usize)> {
+        resolve_subr_range(
+            Some(&self.source.cff.global_subrs),
+            self.source.data,
+            raw_index,
+        )
     }
 
     /// A path operator `op` (other than a move) over `args`. O(a) for its
@@ -983,168 +907,210 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
         Ok(())
     }
 
-    /// Runs the charstring `code` and the subroutines it calls, specialised
-    /// for CFF vs CFF2 and hint collection on vs off. O(o + w) for its o
-    /// operations and w blend/seac work units.
+    /// Runs the charstring at `data[pos..end]` and the subroutines it calls,
+    /// specialised for CFF vs CFF2 and hint collection on vs off. Keeping the
+    /// cursor as `(pos, end)` offsets into the whole table lets even short
+    /// subroutines decode one-byte number runs in one fixed 8-byte SIMD step
+    /// whenever `pos < data.len().saturating_sub(7)`, `stack_len <= stack_cap - 8`,
+    /// and `rem >= 9`. O(o + w) for its o operations and w blend/seac work units.
     #[inline(never)]
     fn run_inner<const CFF2: bool, const HINTS: bool>(
         &mut self,
-        values: &mut [f32; CFF2_STACK],
-        mut code: &'s [u8],
+        values: &mut [f32; CFF2_STACK + 8],
+        pos: usize,
+        end: usize,
     ) -> Result<()> {
+        let data = self.source.data;
+        if data.len() > u32::MAX as usize {
+            return Err(TRUNCATED);
+        }
+        let mut pos = pos as u32;
+        let mut end = end as u32;
         let stack_cap: usize = if CFF2 { CFF2_STACK } else { CFF_STACK };
-        let mut frames: [&'s [u8]; MAX_SUBR_DEPTH as usize] = [&[]; MAX_SUBR_DEPTH as usize];
+        let safe_stack: usize = stack_cap - 8;
+        let mut frames = [(0u32, 0u32); 16];
         let mut depth = 0usize;
         let mut stack_len = 0usize;
         let mut rem = self.cap.saturating_sub(self.ops);
-        let local = Subrs::from_option(self.local, self.source.data);
-        let local_pairs = local.offsets_2();
-        let local_data = local.data;
-        let local_bias_139 = local.bias - 139;
-        let global = if !CFF2 && self.source.cff.global_subrs.count > 0 {
-            Subrs::new(&self.source.cff.global_subrs, self.source.data)
-        } else {
-            Subrs {
-                offsets: &[],
-                data: &[],
-                count: 0,
-                bias: 107,
-                size: 0,
-                present: true,
-            }
+        let (local_pairs, local_base, local_count) = match &self.local {
+            Some((idx, _)) => idx.offsets_2(data),
+            None => (&[][..], 0, 0),
         };
-        let global_pairs = if !CFF2 { global.offsets_2() } else { &[] };
-        let global_data = global.data;
-        let global_bias_139 = global.bias - 139;
+        let local_bias_139 = bias(local_count) - 139;
+        let (global_pairs, global_base, global_count) = if !CFF2 {
+            self.source.cff.global_subrs.offsets_2(data)
+        } else {
+            (&[][..], 0, 0)
+        };
+        let global_bias_139 = bias(global_count) - 139;
         let truncated = Error::Malformed("charstring truncated");
 
         let result: Result<()> = 'run: loop {
-            let Some(&first) = code.first() else {
+            if pos >= end {
                 // The charstring ran out: a subroutine returns.
                 if depth == 0 {
                     break 'run Ok(());
                 }
                 depth -= 1;
-                code = frames[depth];
+                (pos, end) = frames[depth & 15];
                 continue;
-            };
-            let b0 = if first.wrapping_sub(32) < 215 {
-                // A run of one-byte numbers, decoded via SIMD up to the first
-                // non-number or limit.
-                let tail = &mut values[stack_len.min(stack_cap)..stack_cap];
-                let room = tail.len().min(rem as usize).min(code.len());
-                if room == 0 {
-                    if rem == 0 {
-                        return Err(self.count_past(self.cap));
-                    }
+            }
+            let pos_u = pos as usize;
+            let b0 = if let Some(chunk) = (stack_len <= safe_stack && rem >= 9)
+                .then(|| pos_u.checked_add(8).and_then(|hi| data.get(pos_u..hi)))
+                .flatten()
+            {
+                let chunk: &[u8; 8] = chunk.try_into().expect("8");
+                if !CFF2 && chunk[0].wrapping_sub(32) >= 215 {
                     rem -= 1;
-                    break 'run Err(Error::Limit("charstring operand stack"));
-                }
-                let n = crate::simd::cff_decode_1b(&code[..room], &mut tail[..room]);
-                if n < room {
-                    // `n < room <= rem`, so charging all `n` numbers plus
-                    // `stopped` is guaranteed within `rem`.
-                    let stopped = code[n];
-                    let prev = code[n - 1];
-                    rem -= (n + 1) as u32;
-                    code = &code[n + 1..];
-                    if stopped == 10 {
-                        stack_len += n - 1;
-                        if depth >= MAX_SUBR_DEPTH as usize {
-                            break 'run Err(Error::Limit("subroutine nesting"));
-                        }
-                        let at = ((i32::from(prev) + local_bias_139) as u32 as usize) * 2;
-                        if at + 4 <= local_pairs.len() {
-                            let start = usize::from(u16::from_be_bytes([
-                                local_pairs[at],
-                                local_pairs[at + 1],
-                            ]));
-                            let end = usize::from(u16::from_be_bytes([
-                                local_pairs[at + 2],
-                                local_pairs[at + 3],
-                            ]));
-                            if start != 0 && end >= start && end <= local_data.len() {
-                                frames[depth] = code;
-                                depth += 1;
-                                code = &local_data[start..end];
-                                continue 'run;
-                            }
-                        }
-                        let subr = match local.get_i32(i32::from(prev) - 139) {
-                            Ok(subr) => subr,
-                            Err(e) => break 'run Err(e),
-                        };
-                        frames[depth] = code;
-                        depth += 1;
-                        code = subr;
-                        continue 'run;
-                    }
-                    if CFF2 && stopped == 16 {
-                        stack_len += n - 1;
-                        let blend_n = (i32::from(prev) - 139).max(0) as usize;
-                        match self.do_blend(values, stack_len, blend_n, rem) {
-                            Ok((new_len, new_rem)) => {
-                                stack_len = new_len;
-                                rem = new_rem;
-                            }
-                            Err(e) => break 'run Err(e),
-                        }
-                        continue 'run;
-                    }
-                    if !CFF2 && stopped == 29 {
-                        stack_len += n - 1;
-                        if depth >= MAX_SUBR_DEPTH as usize {
-                            break 'run Err(Error::Limit("subroutine nesting"));
-                        }
-                        let at = ((i32::from(prev) + global_bias_139) as u32 as usize) * 2;
-                        if at + 4 <= global_pairs.len() {
-                            let start = usize::from(u16::from_be_bytes([
-                                global_pairs[at],
-                                global_pairs[at + 1],
-                            ]));
-                            let end = usize::from(u16::from_be_bytes([
-                                global_pairs[at + 2],
-                                global_pairs[at + 3],
-                            ]));
-                            if start != 0 && end >= start && end <= global_data.len() {
-                                frames[depth] = code;
-                                depth += 1;
-                                code = &global_data[start..end];
-                                continue 'run;
-                            }
-                        }
-                        let subr = match global.get_i32(i32::from(prev) - 139) {
-                            Ok(subr) => subr,
-                            Err(e) => break 'run Err(e),
-                        };
-                        frames[depth] = code;
-                        depth += 1;
-                        code = subr;
-                        continue 'run;
-                    }
-                    stack_len += n;
-                    stopped
+                    pos += 1;
+                    chunk[0]
                 } else {
-                    rem -= room as u32;
-                    stack_len += room;
-                    code = &code[room..];
-                    continue 'run;
+                    let dst: &mut [f32; 8] = (&mut values[stack_len..stack_len + 8])
+                        .try_into()
+                        .expect("8");
+                    let decoded = crate::simd::cff_decode_1b_8(chunk, dst);
+                    let left = (end - pos) as usize;
+                    if decoded < left {
+                        if decoded < 8 {
+                            rem -= (decoded + 1) as u32;
+                            pos += (decoded + 1) as u32;
+                            let stopped = chunk[decoded];
+                            if decoded > 0 {
+                                let prev = chunk[decoded - 1];
+                                if stopped == 10 {
+                                    stack_len += decoded - 1;
+                                    if depth >= MAX_SUBR_DEPTH as usize {
+                                        break 'run Err(Error::Limit("subroutine nesting"));
+                                    }
+                                    let n = i32::from(prev) + local_bias_139;
+                                    if n >= 0 {
+                                        let at = (n as usize) * 2;
+                                        if let Some(pair) = local_pairs.get(at..at + 4) {
+                                            let word = u32::from_be_bytes([
+                                                pair[0], pair[1], pair[2], pair[3],
+                                            ]);
+                                            let start = (word >> 16) as usize;
+                                            let sub_end = (word & 0xffff) as usize;
+                                            let abs_end = local_base + sub_end;
+                                            if start != 0
+                                                && sub_end >= start
+                                                && abs_end <= data.len()
+                                            {
+                                                frames[depth & 15] = (pos, end);
+                                                depth += 1;
+                                                pos = (local_base + start) as u32;
+                                                end = abs_end as u32;
+                                                continue 'run;
+                                            }
+                                        }
+                                    }
+                                    let (s, e) = match self.call_local_cold(i32::from(prev) - 139) {
+                                        Ok(r) => r,
+                                        Err(e) => break 'run Err(e),
+                                    };
+                                    frames[depth & 15] = (pos, end);
+                                    depth += 1;
+                                    pos = s as u32;
+                                    end = e as u32;
+                                    continue 'run;
+                                }
+                                if CFF2 && stopped == 16 {
+                                    stack_len += decoded - 1;
+                                    let blend_n = (i32::from(prev) - 139).max(0) as usize;
+                                    match self.do_blend(values, stack_len, blend_n, rem) {
+                                        Ok((new_len, new_rem)) => {
+                                            stack_len = new_len;
+                                            rem = new_rem;
+                                        }
+                                        Err(e) => break 'run Err(e),
+                                    }
+                                    continue 'run;
+                                }
+                                if !CFF2 && stopped == 29 {
+                                    stack_len += decoded - 1;
+                                    if depth >= MAX_SUBR_DEPTH as usize {
+                                        break 'run Err(Error::Limit("subroutine nesting"));
+                                    }
+                                    let n = i32::from(prev) + global_bias_139;
+                                    if n >= 0 {
+                                        let at = (n as usize) * 2;
+                                        if let Some(pair) = global_pairs.get(at..at + 4) {
+                                            let word = u32::from_be_bytes([
+                                                pair[0], pair[1], pair[2], pair[3],
+                                            ]);
+                                            let start = (word >> 16) as usize;
+                                            let sub_end = (word & 0xffff) as usize;
+                                            let abs_end = global_base + sub_end;
+                                            if start != 0
+                                                && sub_end >= start
+                                                && abs_end <= data.len()
+                                            {
+                                                frames[depth & 15] = (pos, end);
+                                                depth += 1;
+                                                pos = (global_base + start) as u32;
+                                                end = abs_end as u32;
+                                                continue 'run;
+                                            }
+                                        }
+                                    }
+                                    let (s, e) = match self.call_global_cold(i32::from(prev) - 139)
+                                    {
+                                        Ok(r) => r,
+                                        Err(e) => break 'run Err(e),
+                                    };
+                                    frames[depth & 15] = (pos, end);
+                                    depth += 1;
+                                    pos = s as u32;
+                                    end = e as u32;
+                                    continue 'run;
+                                }
+                                stack_len += decoded;
+                            }
+                            stopped
+                        } else {
+                            rem -= 8;
+                            stack_len += 8;
+                            pos += 8;
+                            continue 'run;
+                        }
+                    } else {
+                        // Run reached `end` of the current charstring or subroutine.
+                        rem -= left as u32;
+                        stack_len += left;
+                        if depth == 0 {
+                            break 'run Ok(());
+                        }
+                        depth -= 1;
+                        (pos, end) = frames[depth & 15];
+                        continue 'run;
+                    }
                 }
             } else {
                 if rem == 0 {
                     return Err(self.count_past(self.cap));
                 }
                 rem -= 1;
-                code = &code[1..];
+                let first = data[pos_u];
+                pos += 1;
+                if first.wrapping_sub(32) < 215 {
+                    if stack_len >= stack_cap {
+                        break 'run Err(Error::Limit("charstring operand stack"));
+                    }
+                    values[stack_len] = (i32::from(first) - 139) as f32;
+                    stack_len += 1;
+                    continue 'run;
+                }
                 first
             };
 
             match b0 {
                 247..=254 => {
-                    let Some((&b1, rest)) = code.split_first() else {
+                    if pos >= end {
                         break 'run Err(truncated);
-                    };
-                    code = rest;
+                    }
+                    let b1 = data[pos as usize];
+                    pos += 1;
                     if stack_len >= stack_cap {
                         break 'run Err(Error::Limit("charstring operand stack"));
                     }
@@ -1154,10 +1120,13 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                     stack_len += 1;
                 }
                 28 => {
-                    let Some((&[hi, lo], rest)) = code.split_first_chunk::<2>() else {
+                    if end - pos < 2 {
                         break 'run Err(truncated);
-                    };
-                    code = rest;
+                    }
+                    let at = pos as usize;
+                    let hi = data[at];
+                    let lo = data[at + 1];
+                    pos += 2;
                     if stack_len >= stack_cap {
                         break 'run Err(Error::Limit("charstring operand stack"));
                     }
@@ -1165,10 +1134,12 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                     stack_len += 1;
                 }
                 255 => {
-                    let Some((&bytes, rest)) = code.split_first_chunk::<4>() else {
+                    if end - pos < 4 {
                         break 'run Err(truncated);
-                    };
-                    code = rest;
+                    }
+                    let at = pos as usize;
+                    let bytes = [data[at], data[at + 1], data[at + 2], data[at + 3]];
+                    pos += 4;
                     if stack_len >= stack_cap {
                         break 'run Err(Error::Limit("charstring operand stack"));
                     }
@@ -1180,41 +1151,36 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                         break 'run Err(Error::Malformed("callsubr without an index"));
                     }
                     stack_len -= 1;
-                    let index = values[stack_len];
+                    let raw = values[stack_len] as i32;
                     if depth >= MAX_SUBR_DEPTH as usize {
                         break 'run Err(Error::Limit("subroutine nesting"));
                     }
-                    let subr = match local.get_f32(index) {
-                        Ok(subr) => subr,
+                    let (s, e) = match self.call_local_cold(raw) {
+                        Ok(r) => r,
                         Err(e) => break 'run Err(e),
                     };
-                    frames[depth] = code;
+                    frames[depth & 15] = (pos, end);
                     depth += 1;
-                    code = subr;
+                    pos = s as u32;
+                    end = e as u32;
                 }
                 29 => {
                     if stack_len == 0 {
                         break 'run Err(Error::Malformed("callsubr without an index"));
                     }
                     stack_len -= 1;
-                    let index = values[stack_len];
+                    let raw = values[stack_len] as i32;
                     if depth >= MAX_SUBR_DEPTH as usize {
                         break 'run Err(Error::Limit("subroutine nesting"));
                     }
-                    let subr = if CFF2 {
-                        match self.call_global_f32(index) {
-                            Ok(subr) => subr,
-                            Err(e) => break 'run Err(e),
-                        }
-                    } else {
-                        match global.get_f32(index) {
-                            Ok(subr) => subr,
-                            Err(e) => break 'run Err(e),
-                        }
+                    let (s, e) = match self.call_global_cold(raw) {
+                        Ok(r) => r,
+                        Err(e) => break 'run Err(e),
                     };
-                    frames[depth] = code;
+                    frames[depth & 15] = (pos, end);
                     depth += 1;
-                    code = subr;
+                    pos = s as u32;
+                    end = e as u32;
                 }
                 16 if CFF2 => {
                     if stack_len == 0 {
@@ -1273,7 +1239,7 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                         break 'run Ok(());
                     }
                     depth -= 1;
-                    code = frames[depth];
+                    (pos, end) = frames[depth & 15];
                 }
                 14 => {
                     if CFF2 {
@@ -1307,13 +1273,19 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                 19 | 20 => {
                     if !HINTS && stack_len == 0 && self.width_done {
                         let length = self.stems.div_ceil(8);
-                        let Some(rest) = code.get(length..) else {
+                        if length > (end - pos) as usize {
                             break 'run Err(Error::Malformed("hintmask truncated"));
-                        };
-                        code = rest;
+                        }
+                        pos += length as u32;
                     } else {
-                        code = match self.hintmask::<CFF2, HINTS>(b0, values, stack_len, code) {
-                            Ok(rest) => rest,
+                        pos = match self.hintmask::<CFF2, HINTS>(
+                            b0,
+                            values,
+                            stack_len,
+                            pos as usize,
+                            end as usize,
+                        ) {
+                            Ok(next) => next as u32,
                             Err(e) => break 'run Err(e),
                         };
                         stack_len = 0;
@@ -1328,10 +1300,11 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                     stack_len = 0;
                 }
                 12 => {
-                    let Some((&b1, rest)) = code.split_first() else {
+                    if pos >= end {
                         break 'run Err(truncated);
-                    };
-                    code = rest;
+                    }
+                    let b1 = data[pos as usize];
+                    pos += 1;
                     // `dotsection` does nothing; in CFF it leaves its
                     // operands to the next operator, so a `seac` endchar
                     // after it composes, and in CFF2 it clears them, as in
@@ -1361,7 +1334,7 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
     #[inline(never)]
     fn seac<const HINTS: bool>(
         &mut self,
-        values: &mut [f32; CFF2_STACK],
+        values: &mut [f32; CFF2_STACK + 8],
         [adx, ady, bchar, achar]: [f32; 4],
     ) -> Result<()> {
         if self.in_seac {
@@ -1387,8 +1360,8 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
             self.width_done = false;
             self.stems = 0;
             self.pen.mapping.offset = offset;
-            let code = self.source.cff.charstring(self.source.data, glyph)?;
-            self.run_inner::<false, HINTS>(values, code)?;
+            let (pos, end) = self.source.cff.charstring_range(self.source.data, glyph)?;
+            self.run_inner::<false, HINTS>(values, pos, end)?;
             self.close();
         }
         self.pen.mapping.offset = [0.0, 0.0];

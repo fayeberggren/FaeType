@@ -466,62 +466,25 @@ pub(super) fn round_pack_f64x2_neon(p: [f64; 2]) -> u64 {
     }
 }
 
-/// Decodes consecutive one-byte CFF/CFF2 integers (`32..=246` -> `-107..=107`)
-/// from `src` into `dst` using NEON (8 and 4 bytes/step), returning the count
-/// decoded before the first non-1-byte byte or slice end.
-/// O(n) for n decoded bytes.
+/// Decodes up to 8 consecutive one-byte CFF/CFF2 integers (`32..=246` ->
+/// `-107..=107`) from `src` into `dst` in one NEON step, returning the count
+/// (`0..=8`) before the first non-1-byte byte. Writes all 8 lanes of `dst`.
+/// O(1).
 #[cfg(target_endian = "little")]
 #[inline(always)]
-pub(super) fn cff_decode_1b_neon(src: &[u8], dst: &mut [f32]) -> usize {
-    let limit = src.len().min(dst.len());
-    let mut i = 0usize;
+pub(super) fn cff_decode_1b_8_neon(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
     // SAFETY: NEON is statically enabled for this module (`cfg(target_feature = "neon")`);
-    // every load reads 8 or 4 bytes within `src[..limit]` and every store writes
-    // 8 or 4 `f32`s within `dst[..limit]`.
+    // `src` holds 8 readable bytes and `dst` holds 8 writable `f32`s.
     unsafe {
-        if limit >= 8 {
-            let v32 = vdup_n_u8(32);
-            let v215 = vdup_n_u8(215);
-            let v139 = vdupq_n_s32(139);
-            while i + 8 <= limit {
-                let bytes = vld1_u8(src.as_ptr().add(i));
-                let bad = vcge_u8(vsub_u8(bytes, v32), v215);
-                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(bad));
-                let u16s = vmovl_u8(bytes);
-                let lo = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(u16s))), v139);
-                let hi = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(u16s))), v139);
-                vst1q_f32(dst.as_mut_ptr().add(i), vcvtq_f32_s32(lo));
-                vst1q_f32(dst.as_mut_ptr().add(i + 4), vcvtq_f32_s32(hi));
-                if mask != 0 {
-                    return i + (mask.trailing_zeros() >> 3) as usize;
-                }
-                i += 8;
-            }
-        }
-        if i + 4 <= limit {
-            let word = std::ptr::read_unaligned(src.as_ptr().add(i).cast::<u32>());
-            let bytes = vreinterpret_u8_u64(vdup_n_u64(u64::from(word)));
-            let bad = vcge_u8(vsub_u8(bytes, vdup_n_u8(32)), vdup_n_u8(215));
-            let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(bad)) & 0xffff_ffff;
-            let u16s = vmovl_u8(bytes);
-            let lo = vsubq_s32(
-                vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(u16s))),
-                vdupq_n_s32(139),
-            );
-            vst1q_f32(dst.as_mut_ptr().add(i), vcvtq_f32_s32(lo));
-            if mask != 0 {
-                return i + (mask.trailing_zeros() >> 3) as usize;
-            }
-            i += 4;
-        }
-        while i < limit {
-            let b = *src.get_unchecked(i);
-            if b.wrapping_sub(32) >= 215 {
-                return i;
-            }
-            *dst.get_unchecked_mut(i) = (i32::from(b) - 139) as f32;
-            i += 1;
-        }
+        let bytes = vld1_u8(src.as_ptr());
+        let bad = vcge_u8(vsub_u8(bytes, vdup_n_u8(32)), vdup_n_u8(215));
+        let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(bad));
+        let u16s = vmovl_u8(bytes);
+        let v139 = vdupq_n_s32(139);
+        let lo = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(u16s))), v139);
+        let hi = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(u16s))), v139);
+        vst1q_f32(dst.as_mut_ptr(), vcvtq_f32_s32(lo));
+        vst1q_f32(dst.as_mut_ptr().add(4), vcvtq_f32_s32(hi));
+        (mask.trailing_zeros() >> 3) as usize
     }
-    limit
 }
