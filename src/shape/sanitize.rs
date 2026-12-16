@@ -33,7 +33,7 @@
 //! ISO/IEC 14496-22, which FæType neither applies nor checks.
 //!
 //! Each check returns `None` where HarfBuzz rejects the table, and draws
-//! on the table's [`Budget`].
+//! on the table's `Budget`.
 
 use crate::tables::layout::{Table, device_size, flag};
 
@@ -67,7 +67,7 @@ impl Budget {
 }
 
 /// Whether `GSUB` or `GPOS` (`which`) `data` passes HarfBuzz's checks
-/// within its [`Budget`]. O(L + n) for L lookups and the n array bytes
+/// within its `Budget`. O(L + n) for L lookups and the n array bytes
 /// the checks read, at most 64 per byte of the table.
 pub fn check(data: &[u8], which: usize) -> bool {
     run(data, which).0

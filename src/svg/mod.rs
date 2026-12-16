@@ -3,12 +3,12 @@
 //! ops at a transform and drawn into an RGBA picture.
 //!
 //! [`SvgDocument::parse`] reads the XML ([`crate::xml`]) and keeps the
-//! SVG elements the renderer draws or references ([`tree`]), their
-//! presentation attributes and `style` declarations ([`style`]), and their
-//! path data ([`path`]). [`SvgDocument::render`] resolves units,
+//! SVG elements the renderer draws or references (`tree`), their
+//! presentation attributes and `style` declarations (`style`), and their
+//! path data (`path`). [`SvgDocument::render`] resolves units,
 //! viewports, `use`, `symbol`, `switch`, transforms, shapes, strokes,
 //! paints, images, opacity, blending, clip paths, masks, and filters
-//! ([`render`]), and runs the ops in sRGB-encoded values, as SVG's
+//! (`render`), and runs the ops in sRGB-encoded values, as SVG's
 //! `color-interpolation` of `sRGB` composites.
 //!
 //! Nothing outside the document is read: a reference to another document

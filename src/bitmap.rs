@@ -5,7 +5,7 @@
 //! [`color_glyph`] draws a glyph from the nearest colour strike at or above
 //! the requested ppem whose record for it decodes, else from the largest
 //! that does, `CBDT` before `sbix`, scaled to the requested size by
-//! [`scale::resize`]. Only PNG (`CBDT` formats 17–19, `sbix` `png `) and
+//! `scale::resize`. Only PNG (`CBDT` formats 17–19, `sbix` `png `) and
 //! JPEG (`sbix` `jpg `) records decode; a `dupe` is followed once, and any
 //! other type (`emjc`, `tiff`, `pdf `, `mask`, the `CBDT` bitmap formats)
 //! is skipped. Each image is untrusted: it decodes through `src/image/`

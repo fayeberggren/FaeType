@@ -161,7 +161,7 @@ impl GlyphCache {
     /// one whose bitmap records all fail without an outline draws
     /// `.notdef`'s, under `.notdef`'s key; one that paints nothing draws
     /// nothing; and the cache remembers each such fallback by the glyph's
-    /// coverage key, at most [`FALLBACKS`] of them, so its picture is not
+    /// coverage key, at most `FALLBACKS` of them, so its picture is not
     /// attempted again meanwhile. A bitmap is placed at the whole pixel
     /// nearest its position. The entry the atlas holds is drawn
     /// ([`Drawn::Entry`]), and an image kept beside the pages is drawn

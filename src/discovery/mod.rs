@@ -9,7 +9,7 @@
 //! runs it on the thread it chooses, and [`FontCollection::rescan`] repeats
 //! it against the collection's index, as a font directory change calls
 //! for, which a [`Watcher`] reports. Faces load on first use: those in
-//! the font directories under `/usr/share` mapped read-only ([`map`]),
+//! the font directories under `/usr/share` mapped read-only (`map`),
 //! every other one read whole into memory, so a file truncated in place
 //! cannot fault the process.
 //!

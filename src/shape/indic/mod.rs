@@ -2,11 +2,11 @@
 //! Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, and Malayalam, as
 //! Microsoft's script development specifications describe it and
 //! HarfBuzz's `hb-ot-shaper-indic.cc` shapes them: each character's
-//! category and position ([`category`]), syllables ([`machine`]) with
+//! category and position ([`category`](mod@category)), syllables ([`machine`]) with
 //! dotted circles in broken ones, base-consonant search, reph and
 //! pre-base forms, and initial reordering before the basic shaping
 //! features, and the final reordering of matras, reph, and pre-base
-//! consonants after them ([`reorder`]). The plan applies the basic
+//! consonants after them (`reorder`). The plan applies the basic
 //! features one stage each and the presentation features together, all
 //! within syllables and with joiners matched as glyphs.
 //!
@@ -354,7 +354,7 @@ fn consonant_position(
 /// Initial reordering, after `locl` and `ccmp`: consonants take the
 /// positions their forms give them, broken clusters their dotted
 /// circles, and each consonant, vowel, standalone, and broken syllable
-/// is reordered and has its features enabled ([`reorder::initial`]).
+/// is reordered and has its features enabled (`reorder::initial`).
 /// O(n log g + g × (g + lookups × rules) + Σ syllable²), for the g
 /// distinct consonant glyphs the font's forms are tested for, each once,
 /// and the syllables' lengths.
@@ -402,7 +402,7 @@ pub fn initial_reordering(plan: &IndicPlan, glyphs: &RunGlyphs, t: &Tables, buff
 }
 
 /// Final reordering, after the basic shaping features, of every
-/// syllable ([`reorder::finish`]). O(Σ syllable²).
+/// syllable (`reorder::finish`). O(Σ syllable²).
 pub fn final_reordering(plan: &IndicPlan, glyphs: &RunGlyphs, buffer: &mut Buffer) {
     let mut start = 0;
     for end in syllable::ends(buffer) {

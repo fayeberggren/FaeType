@@ -4,7 +4,7 @@
 //! except where stated below.
 //!
 //! Sampling factors run from 1 to 4, and each component's ratio to the
-//! largest must be whole, as in libjpeg-turbo; [`upsample`] brings them to
+//! largest must be whole, as in libjpeg-turbo; `upsample` brings them to
 //! full resolution. Three components are YCbCr with a JFIF marker, else as
 //! an Adobe marker's transform says, else RGB when the component IDs are
 //! `R`, `G`, `B`, else YCbCr, as `jdapimin.c` decides; four are CMYK, or

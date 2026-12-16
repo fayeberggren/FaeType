@@ -1,6 +1,6 @@
 //! What fitting measures once per face instance: the script of each glyph
 //! and, for each script the face covers, its blue zones and standard stem
-//! height from its reference characters ([`scripts`]), as the FreeType
+//! height from its reference characters (`scripts`), as the FreeType
 //! auto-hinter's global analysis measures them ("Blue Zones": the median
 //! flat and round extrema of a zone's characters give its reference and
 //! overshoot), and each CFF Private DICT's validated alignment zones; and

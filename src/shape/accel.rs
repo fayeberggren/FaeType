@@ -4,7 +4,7 @@
 //! the `kern` and `morx` tables, and the plans built for the face, so a
 //! shaping call reads them without parsing; and what shaping calls have
 //! found in the face's tables, kept for later calls ([`Found`]). A `GSUB`
-//! or `GPOS` that fails HarfBuzz's checks ([`sanitize`](super::sanitize))
+//! or `GPOS` that fails HarfBuzz's checks ([`sanitize`])
 //! or a malformed `GDEF` header leaves that table out for the face.
 
 use std::ops::Range;
@@ -294,7 +294,7 @@ impl Found {
     /// The 17-bit result of `search` for `glyph` in the data at `offset`
     /// of `table` that reaches the table's end, from the cache or else
     /// from `find`, which it keeps; `find`'s alone for an offset past
-    /// [`OFFSET_BITS`]. O(1) besides `find`.
+    /// `OFFSET_BITS`. O(1) besides `find`.
     pub fn search(
         &self,
         table: usize,

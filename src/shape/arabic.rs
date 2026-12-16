@@ -1,5 +1,5 @@
 //! The Arabic shaper (`docs/design.md`, Shaping), for Arabic and Syriac:
-//! each character's joining form ([`joining`](super::joining)) enables
+//! each character's joining form ([`joining`]) enables
 //! its `isol`, `init`, `medi`, `fina`, `med2`, `fin2`, or `fin3` feature,
 //! which the plan applies in the stages Microsoft's Arabic and Syriac
 //! specifications order, as HarfBuzz's `hb-ot-shaper-arabic.cc` does;

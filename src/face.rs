@@ -621,7 +621,7 @@ const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 /// of the test data's real fonts, a flag of color-fonts' noto_flags CFF
 /// build (glyph 1042), samples 65.101 points at 4.096 px per em and
 /// 970.705 at 2²⁰, where its raster spans 648.561 px, within
-/// [`MAX_RASTER`], beyond which a glyph draws nothing anyway.
+/// `MAX_RASTER`, beyond which a glyph draws nothing anyway.
 pub const MAX_FLATTENED: usize = 1 << 21;
 
 /// A glyph's coverage raster at a size and phase: the whole pixels it

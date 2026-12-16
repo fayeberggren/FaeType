@@ -208,7 +208,7 @@ fn segment_map(map: &[u8], value: i32) -> i32 {
 }
 
 /// The delta-set index of `index` in a delta-set index map, as
-/// [`IndexMap::get`] gives it. O(1).
+/// `IndexMap::get` gives it. O(1).
 pub fn map_index(map: &[u8], index: u32) -> u32 {
     IndexMap::new(map).get(index)
 }

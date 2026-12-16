@@ -9,7 +9,7 @@
 //!
 //! the largest second difference of its control points (Wang's formula),
 //! and its points at parameters i / n are joined by chords;
-//! [`quad_points`] and [`cubic_points`] do the same at any tolerance for
+//! `quad_points` and `cubic_points` do the same at any tolerance for
 //! the stroker. Each contour is closed implicitly, and repeated points,
 //! which would be zero-length lines, are dropped.
 //!

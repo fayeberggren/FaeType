@@ -2,7 +2,7 @@
 //! complex scripts without a shaper of their own and for the Indic
 //! scripts in fonts with `xxx3` tags, as Microsoft's "Creating and
 //! supporting OpenType fonts for the Universal Shaping Engine" describes
-//! it: each character's class ([`category`]); cluster validation
+//! it: each character's class ([`category`](mod@category)); cluster validation
 //! ([`machine`]), with dotted circles in broken clusters; the basic
 //! features one cluster at a time, recording the glyphs `rphf` and `pref`
 //! form; the reordering of reph and of pre-base glyphs after them; for
@@ -127,7 +127,7 @@ fn assign_forms(buffer: &mut Buffer, before: Option<Class>, after: Option<Class>
 }
 
 /// Sets each glyph's joining form and its feature mask, for the scripts
-/// that join ([`assign_forms`]), then its class. O(n log overrides).
+/// that join (`assign_forms`), then its class. O(n log overrides).
 pub fn setup_masks(plan: &Plan, buffer: &mut Buffer, before: Option<Class>, after: Option<Class>) {
     if joins(plan.script) {
         assign_forms(buffer, before, after);
@@ -364,7 +364,7 @@ fn reorder_cluster(buffer: &mut Buffer, start: usize, end: usize) {
     }
 }
 
-/// Reorders every cluster that reorders ([`reorder_cluster`]), after the
+/// Reorders every cluster that reorders (`reorder_cluster`), after the
 /// basic features. O(Σ cluster length × the glyphs moved).
 pub fn reorder(buffer: &mut Buffer) {
     let mut start = 0;

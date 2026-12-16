@@ -64,7 +64,7 @@ fn readable(platform: u16, encoding: u16) -> bool {
     matches!((platform, encoding), (3, 1 | 10) | (0, _) | (1, 0))
 }
 
-/// The string of name ID `id`: from the record of the lowest [`rank`],
+/// The string of name ID `id`: from the record of the lowest `rank`,
 /// the first of them; `None` when there is none or that record lies past
 /// the table. O(r + l) for r records and the string's l bytes.
 pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {

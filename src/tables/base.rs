@@ -463,8 +463,8 @@ fn charge(work: &mut usize, units: usize) -> Result<()> {
 /// lie within it, that its major version is 1, and that every `BaseCoord`
 /// is in format 1, 2, or 3. Values and the order of tags are not checked:
 /// a list out of order finds fewer records by binary search. A table
-/// whose check would spend more than [`WORK_PER_BYTE`] units of work per
-/// byte, or [`MIN_WORK`], each unit a table or record read, fails over a
+/// whose check would spend more than `WORK_PER_BYTE` units of work per
+/// byte, or `MIN_WORK`, each unit a table or record read, fails over a
 /// limit, which bounds the work of subtables that many records share.
 /// O(n) for the table's n bytes.
 pub fn check(data: &[u8]) -> Result<()> {

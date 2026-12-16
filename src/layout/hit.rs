@@ -172,7 +172,7 @@ impl ParagraphLayout {
     /// holds `y`, or the first or last line beyond them, at the cluster
     /// edge or stop nearest `x`, never after the separators that end the
     /// line; upstream at the end of a line a soft break ends.
-    /// O(log lines + clusters in the line), plus [`stops`] of the cluster
+    /// O(log lines + clusters in the line), plus `stops` of the cluster
     /// found.
     pub fn hit_test(&self, x: f32, y: f32) -> Cursor {
         let lines = self.lines();
@@ -227,7 +227,7 @@ impl ParagraphLayout {
     /// primary caret stands at the one whose direction is the paragraph's
     /// (the line's start or end counting as the paragraph's direction),
     /// the secondary at the other. O(log lines + clusters in the line),
-    /// plus [`stops`] of the cluster the offset lies inside.
+    /// plus `stops` of the cluster the offset lies inside.
     pub fn caret(&self, cursor: Cursor) -> Caret {
         let lines = self.lines();
         let offset = cursor.offset.min(self.text.len());

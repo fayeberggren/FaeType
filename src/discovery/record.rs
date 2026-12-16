@@ -253,7 +253,7 @@ pub(crate) struct Parts {
 }
 
 /// What discovery keeps of a face: its fixed-size fields, and where the
-/// rest lies in the [`Records`] it shares with the other records of its
+/// rest lies in the `Records` it shares with the other records of its
 /// font file or index cache file, which its methods read in place.
 #[derive(Clone)]
 pub struct FaceRecord {

@@ -56,7 +56,7 @@ fn number(buffer: &mut Buffer, syllables: &[(usize, u8)]) {
 }
 
 /// Numbers the run's syllables, given as each one's end and kind in
-/// order, as [`number`] does, and marks each unsafe to break inside.
+/// order, as `number` does, and marks each unsafe to break inside.
 /// O(n).
 pub fn setup(buffer: &mut Buffer, syllables: &[(usize, u8)]) {
     number(buffer, syllables);
