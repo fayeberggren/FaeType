@@ -761,10 +761,11 @@ fn accumulate_line(line: &Line, row: &Row, cells: &mut [i32]) {
             let at = (ya >> 8) * row.stride;
             let width = 2 * (left + UNIT) - xa - xb;
             let area = (dy * width + 1) >> 1;
+            let neg_rest = area - dy * UNIT;
             if down {
-                row.pair::<true>(cells, at, col, area, dy * UNIT - area);
+                row.pair::<true>(cells, at, col, area, neg_rest);
             } else {
-                row.pair::<false>(cells, at, col, area, dy * UNIT - area);
+                row.pair::<false>(cells, at, col, area, neg_rest);
             }
             return;
         }
@@ -826,11 +827,24 @@ impl Walked for Whole {
 /// apart. O(c) for c cells crossed.
 #[inline(always)]
 fn walk_cells<W: Walked>(walk: W, down: bool, stride: i32, cells: &mut [i32]) {
-    let Some(stride) = NonZeroU32::new(stride.max(0) as u32) else {
+    if stride <= 0 {
+        return;
+    }
+    let Some(stride) = NonZeroU32::new(stride as u32) else {
         return;
     };
+    walk_cells_with(walk, down, stride, cells);
+}
+
+/// [`walk_cells`] with validated positive `stride`. O(c) for c cells crossed.
+#[inline(always)]
+fn walk_cells_with<W: Walked>(walk: W, down: bool, stride: NonZeroU32, cells: &mut [i32]) {
     let [xa, ya, xb, yb] = walk.ends();
-    let Some(dy) = NonZeroU32::new((yb - ya).max(0) as u32) else {
+    let dy = yb - ya;
+    if dy <= 0 {
+        return;
+    }
+    let Some(dy) = NonZeroU32::new(dy as u32) else {
         return;
     };
     let dx = xb - xa;
@@ -882,51 +896,75 @@ impl Row {
     }
 
     /// Adds `area` to column `col` of the row starting at cell `at` and
-    /// `rest` to the column after it, or subtracts them for a walk that
-    /// runs up, each as [`add_cell`] adds it. O(1).
+    /// subtracts `neg_rest` (i.e. adds `−neg_rest`) from the column after it,
+    /// or with opposite signs for a walk that runs up, each as [`add_cell`]
+    /// adds it. Using opposite ops on the adjacent cells keeps both updates as
+    /// scalar memory adds/subs instead of 64-bit SIMD gather-add-stores. O(1).
     #[inline(always)]
-    fn pair<const DOWN: bool>(self, cells: &mut [i32], at: i32, col: i32, area: i32, rest: i32) {
-        let (area, rest) = if DOWN { (area, rest) } else { (-area, -rest) };
+    fn pair<const DOWN: bool>(
+        self,
+        cells: &mut [i32],
+        at: i32,
+        col: i32,
+        area: i32,
+        neg_rest: i32,
+    ) {
         if (col as u32) < self.inner {
             let first = (at + col) as u32 as usize;
             let Some([left, right]) = cells.get_mut(first..first + 2) else {
                 panic!("a cell pair past the cells");
             };
-            *left += area;
-            *right += rest;
+            if DOWN {
+                *left = left.wrapping_add(area);
+                *right = right.wrapping_sub(neg_rest);
+            } else {
+                *left = left.wrapping_sub(area);
+                *right = right.wrapping_add(neg_rest);
+            }
         } else {
+            let (area, rest) = if DOWN {
+                (area, neg_rest.wrapping_neg())
+            } else {
+                (area.wrapping_neg(), neg_rest)
+            };
             pair_edge(cells, self.stride, at, col, area, rest);
         }
     }
 
-    /// The two pairs of a row that a walk, `RIGHT` when its dx ≥ 0, crosses
-    /// a column boundary in: `area` to column `col` of the row starting at
-    /// cell `at` and `rest` to the column after it, then `next` to the
-    /// column it crosses into and `after` to the one after that, or each
-    /// subtracted for a walk that runs up, as [`Row::pair`] adds them. Its
-    /// three columns within the row take three adds. O(1).
+    /// The three columns of a row that a walk, `RIGHT` when its dx ≥ 0, crosses
+    /// a column boundary in: `x` added to `low`, `neg_y` subtracted from
+    /// `low + 1`, and `z` added to `low + 2`, or with opposite signs for a walk
+    /// that runs up. Alternating add/sub/add keeps all three updates scalar.
+    /// O(1).
     #[inline(always)]
     fn crossing<const RIGHT: bool, const DOWN: bool>(
         self,
         cells: &mut [i32],
         at: i32,
         col: i32,
-        [area, rest, next, after]: [i32; 4],
+        [x, neg_y, z]: [i32; 3],
     ) {
         let low = if RIGHT { col } else { col - 1 };
-        let values = if RIGHT {
-            [area, rest + next, after]
-        } else {
-            [next, after + area, rest]
-        };
-        let [x, y, z] = if DOWN { values } else { values.map(|v| -v) };
         if (low as u32) < self.inner2 {
             let first = (at + low) as u32 as usize;
             let Some([a, b, c]) = cells.get_mut(first..first + 3) else {
                 panic!("a cell triple past the cells");
             };
-            (*a, *b, *c) = (*a + x, *b + y, *c + z);
+            if DOWN {
+                *a = a.wrapping_add(x);
+                *b = b.wrapping_sub(neg_y);
+                *c = c.wrapping_add(z);
+            } else {
+                *a = a.wrapping_sub(x);
+                *b = b.wrapping_add(neg_y);
+                *c = c.wrapping_sub(z);
+            }
         } else {
+            let (x, y, z) = if DOWN {
+                (x, neg_y.wrapping_neg(), z)
+            } else {
+                (x.wrapping_neg(), neg_y, z.wrapping_neg())
+            };
             crossing_edge(cells, self.stride, at, low, x, y, z);
         }
     }
@@ -1050,17 +1088,17 @@ fn vertical<const DOWN: bool, W: Walked>(walk: W, stride: NonZeroU32, cells: &mu
     // The first row, to its bottom or the walk's end.
     let bottom = ((y >> 8) + 1) * UNIT;
     let rise = bottom.min(end) - y;
-    row.pair::<DOWN>(cells, at, col, rise * width, rise * (UNIT - width));
+    row.pair::<DOWN>(cells, at, col, rise * width, rise * (width - UNIT));
     if bottom >= end {
         return;
     }
     // The whole rows after it, then the last, which starts on a row
     // boundary and ends at the walk's end.
     let last = (end - 1) & -UNIT;
-    let (area, rest) = (UNIT * width, UNIT * (UNIT - width));
+    let (area, neg_rest) = (UNIT * width, UNIT * (width - UNIT));
     for _ in 0..(last - bottom) >> 8 {
         at += row.stride;
-        row.pair::<DOWN>(cells, at, col, area, rest);
+        row.pair::<DOWN>(cells, at, col, area, neg_rest);
     }
     let rise = end - last;
     row.pair::<DOWN>(
@@ -1068,7 +1106,7 @@ fn vertical<const DOWN: bool, W: Walked>(walk: W, stride: NonZeroU32, cells: &mu
         at + row.stride,
         col,
         rise * width,
-        rise * (UNIT - width),
+        rise * (width - UNIT),
     );
 }
 
@@ -1219,19 +1257,24 @@ fn leaving<const RIGHT: bool>(
     piece_area(rise, width, r1, remainder_terms(rise, nr, s8, slope.dy))
 }
 
-/// The pieces of a row `rise` high that a walk at most as wide as it is
-/// high enters `d` before a column boundary and leaves `m` past it: the
-/// area and the rest of the cover of the piece before the boundary, then
-/// of the piece after it. O(1).
+/// The three merged cell updates `[x, -y, z]` of a row `rise` high that a walk
+/// enters `d` before a column boundary and leaves `m` past it, ordered from
+/// `low` (`col` when `RIGHT`, else `col - 1`). O(1).
 #[inline(always)]
-fn crossed<const RIGHT: bool>(d: i32, m: i32, rise: i32, slope: &Slope) -> [i32; 4] {
+fn crossed<const RIGHT: bool>(d: i32, m: i32, rise: i32, slope: &Slope) -> [i32; 3] {
     // The boundary's y from the row's entry, which lies on the walk
     // exactly.
     let (cy, cs) = slope.dx.div(d);
     let (full, q, rem) = crossing(cy, cs, slope.dx);
     let first = entering::<RIGHT>(d, (cy, cs, q), slope);
     let second = leaving::<RIGHT>(m, rise - cy, (cs, q, rem), slope);
-    [first, full - first, second, rise * UNIT - full - second]
+    if RIGHT {
+        let fs = full + second;
+        [first, first - fs, rise * UNIT - fs]
+    } else {
+        let rest = full - first;
+        [second, rest + second - rise * UNIT, rest]
+    }
 }
 
 /// The fewest whole rows that cross no boundary [`steep`] adds together.
@@ -1333,23 +1376,24 @@ fn plain_rows<const RIGHT: bool, const DOWN: bool>(
     let inner = (col as u32) < rows.inner;
     for _ in 0..count {
         let area = (value + 4) >> 3;
+        let neg_rest = area - FULL;
         if inner {
-            let (a, r) = if DOWN {
-                (area, FULL - area)
-            } else {
-                (-area, -(FULL - area))
-            };
             let first = (at + col) as u32 as usize;
             let Some([left, right]) = cells.get_mut(first..first + 2) else {
                 panic!("a cell pair past the cells");
             };
-            *left += a;
-            *right += r;
+            if DOWN {
+                *left = left.wrapping_add(area);
+                *right = right.wrapping_sub(neg_rest);
+            } else {
+                *left = left.wrapping_sub(area);
+                *right = right.wrapping_add(neg_rest);
+            }
         } else {
             let (a, r) = if DOWN {
                 (area, FULL - area)
             } else {
-                (-area, -(FULL - area))
+                (-area, neg_rest)
             };
             pair_edge(cells, rows.stride, at, col, a, r);
         }
@@ -1397,7 +1441,7 @@ fn plain_row<const RIGHT: bool, const DOWN: bool>(
 ) {
     let exit = cursor.d - rise * slope.adx;
     let area = plain::<RIGHT>(rise, cursor.d, exit, slope);
-    rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, rise * UNIT - area);
+    rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, area - rise * UNIT);
     cursor.d = exit;
     cursor.at += rows.stride;
 }
@@ -1479,7 +1523,7 @@ fn shallow_row<const RIGHT: bool, const DOWN: bool>(
     let exit = cursor.d - rise * slope.adx;
     if exit >= 0 {
         let area = plain::<RIGHT>(rise, cursor.d, exit, slope);
-        rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, rise * UNIT - area);
+        rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, area - rise * UNIT);
         cursor.d = exit;
     } else {
         // The exit's distance from the next boundary.
@@ -1518,11 +1562,24 @@ fn shallow_row<const RIGHT: bool, const DOWN: bool>(
             // leaving two boundary pairs plus one single-cell delta per extra
             // middle column (only when 3+ boundaries are crossed).
             if RIGHT {
-                rows.pair::<DOWN>(cells, cursor.at, col, enter, full - enter + between.area);
+                rows.pair::<DOWN>(cells, cursor.at, col, enter, enter - full - between.area);
                 col += 2;
-                let last_diff = {
+                r += between.rem;
+                let mut diff = between.floor;
+                if r >= adx {
+                    r -= adx;
+                    diff += 1;
+                }
+                full += diff;
+                ahead += span;
+                let last_diff = if ahead >= 0 {
+                    diff
+                } else {
                     let start = cursor.at as u32 as usize;
                     let row = &mut cells[start..start + rows.stride as usize];
+                    let v = if DOWN { diff } else { -diff };
+                    add_row_cell(row, col, v);
+                    col += 1;
                     loop {
                         r += between.rem;
                         let mut diff = between.floor;
@@ -1553,7 +1610,7 @@ fn shallow_row<const RIGHT: bool, const DOWN: bool>(
                     cursor.at,
                     col,
                     last_diff - between.area + leave,
-                    rise * UNIT - full - leave,
+                    full + leave - rise * UNIT,
                 );
                 (cursor.col, cursor.d) = (col, ahead);
             } else {
@@ -1570,7 +1627,7 @@ fn shallow_row<const RIGHT: bool, const DOWN: bool>(
                     cursor.at,
                     col,
                     enter + diff - between.area,
-                    prev_full - enter,
+                    enter - prev_full,
                 );
                 ahead += span;
                 col -= 1;
@@ -1604,7 +1661,7 @@ fn shallow_row<const RIGHT: bool, const DOWN: bool>(
                     cursor.at,
                     col - 1,
                     leave,
-                    between.area + rise * UNIT - full - leave,
+                    full + leave - between.area - rise * UNIT,
                 );
                 (cursor.col, cursor.d) = (col - 1, ahead);
             }
@@ -2123,8 +2180,13 @@ impl CpuRasterizer {
         if !lines.is_empty() {
             accumulate_lines(lines, cells_per_row, cells);
         }
-        for walk in walks {
-            walk_cells(walk, walk.tag & Walk::UP == 0, cells_per_row, cells);
+        if !walks.is_empty()
+            && cells_per_row > 0
+            && let Some(stride) = NonZeroU32::new(cells_per_row as u32)
+        {
+            for walk in walks {
+                walk_cells_with(walk, walk.tag & Walk::UP == 0, stride, cells);
+            }
         }
         self.resolve(job, out, stride);
     }
