@@ -397,9 +397,14 @@ impl Face {
                 Meter::Picture => "colour pictures",
                 Meter::Decode => "colour glyphs' images",
             };
+            let (verdict, draws) = if state == DEAD {
+                ("dead", "nothing")
+            } else {
+                ("hostile", ".notdef")
+            };
             eprintln!(
-                "{}: face {} is hostile: its {what} filled their bucket to {} \
-                 units, so it draws .notdef from now on",
+                "{}: face {} is {verdict}: its {what} filled their bucket to {} \
+                 units, so it draws {draws} from now on",
                 env!("CARGO_PKG_NAME"),
                 self.id,
                 next
