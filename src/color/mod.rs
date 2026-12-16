@@ -77,7 +77,7 @@ pub enum Rendered {
 /// one: `COLR` version 1, version 0, `SVG `, then the colour bitmap
 /// strikes at `style.size` pixels per em; [`Rendered::Notdef`] for a
 /// hostile face's ([`Face::strain`]). A picture's work strains its face
-/// as [`strain`] counts it. O(as for [`colr::render`], then for
+/// as `strain` counts it. O(as for [`colr::render`], then for
 /// [`svg::render`], then for [`bitmap::color_glyph`]).
 pub fn render(
     instance: &FaceInstance,
