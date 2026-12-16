@@ -699,7 +699,7 @@ impl RasterWork {
     /// without straining its face: 2²⁴ + [`raster::max_work`]. A raster
     /// filling to its limit with the overlap test at its own
     /// ([`FaceInstance::raster`]) passes it from about 24 px per em; one
-    /// whose decoder work alone reaches its limit, below about 360 px; and
+    /// whose decoder work alone reaches its limit, below about 118 px; and
     /// one whose flattening alone does, below about 119 px. O(1).
     pub fn allowance(size: f32) -> u64 {
         (1 << 24) + raster::max_work(size)
@@ -2179,16 +2179,16 @@ mod tests {
         );
         assert_eq!(work.excess(16.0), 0);
         // Decoder work at its limit alone would pass the allowance up to
-        // about 360 px per em; at 16 px 23 such rasters turn a face hostile.
+        // about 118 px per em; at 16 px 79 such rasters turn a face hostile.
         let heavy = RasterWork {
             decode: MAX_WORK,
             ..work
         };
         let excess = heavy.weighted() - RasterWork::allowance(16.0);
         assert_eq!(heavy.excess(16.0), excess);
-        assert_eq!(MAX_STRAIN.div_ceil(excess), 23);
-        assert!(heavy.excess(256.0) > 0);
-        assert_eq!(heavy.excess(1024.0), 0);
+        assert_eq!(MAX_STRAIN.div_ceil(excess), 79);
+        assert!(heavy.excess(100.0) > 0);
+        assert_eq!(heavy.excess(128.0), 0);
         // A fill at its limit with the overlap test at its own passes it
         // at 4.096 px, and strains nothing beyond, where the limits stop
         // growing.

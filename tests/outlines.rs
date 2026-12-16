@@ -643,7 +643,7 @@ const LIMIT_SETS: [&str; 4] = [
 
 /// The margin every real glyph keeps under [`MAX_WORK`]: the heaviest,
 /// glyph 1042 of color-fonts' noto_flags CFF build, spends 48.871.
-const WORK_MARGIN: u64 = 64;
+const WORK_MARGIN: u64 = 32;
 
 /// The size at which every glyph flattens, in pixels per em, and the
 /// margin it keeps there under [`MAX_FLATTENED`]: the heaviest, glyph

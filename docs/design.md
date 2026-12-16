@@ -198,7 +198,7 @@ face records decode WOFF and WOFF2 faces this way.
   [grid fitting](#grid-fitting), `seac` accent composition, and `blend`
   evaluated against the instance's region scalars.
 - Decoder work: each load counts its work as it goes, charging each part
-  before doing it, and fails once that passes 2²² units (`MAX_WORK`), or the
+  before doing it, and fails once that passes 2²¹ units (`MAX_WORK`), or the
   limit a caller gives `FaceInstance::outline_within`. For `glyf` a unit is
   a glyph visited, a component
   record, contour end, or point read, or a point a component's placement
@@ -211,7 +211,9 @@ face records decode WOFF and WOFF2 faces this way.
   HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in
   `target/data/` and of `tests/fonts/`, at each axis extreme and named
   instance, spends 48.871 (color-fonts' noto_flags CFF build, glyph 1042),
-  so the limit leaves 85 times that.
+  so the limit leaves 42 times that; the heaviest measured anywhere,
+  Handjet's glyph 1554 at a corner of its design space, spends 283.321, a
+  7th of it.
 - Variation instance: user coordinates to normalised coordinates in F2Dot14:
   `fvar` defaults, then `avar`'s segment maps, then for `avar` version 2 the
   deltas of its item variation store and a clamp to [−1, 1], in the order of

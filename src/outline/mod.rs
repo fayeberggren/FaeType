@@ -15,9 +15,11 @@ pub mod variation;
 use super::tables::{Error, Result, Tag};
 
 /// The most decoder work one outline load may spend, as [`Work`] counts
-/// it: 2²². The heaviest load of the test data's real fonts, glyph 1042
-/// of color-fonts' noto_flags CFF build, spends 48.871, an 85th of it.
-pub const MAX_WORK: u64 = 1 << 22;
+/// it: 2²¹. The heaviest load measured, glyph 1554 of Handjet's variable
+/// build at a corner of its design space, spends 283.321, a 7th of it;
+/// the test data's heaviest, glyph 1042 of color-fonts' noto_flags CFF
+/// build, 48.871.
+pub const MAX_WORK: u64 = 1 << 21;
 
 /// An outline load's decoder work, counted as the decoder reaches it, and
 /// the most it may spend: for `glyf`, each glyph its tree visits, each
