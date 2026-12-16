@@ -208,6 +208,58 @@ fn bin_within<const SHIFT: u32>(
                 }
                 n += 1;
             }
+        } else if row >= 0 && row + 1 == (yb - 1) >> SHIFT && ((row + 1) as u32) < grid.rows {
+            // Across two tile rows of the raster, as most crossing lines
+            // of a glyph's curves are: as `cross` bins it, inline, from
+            // its exact x where it crosses the rows' boundary.
+            let (Some([hit, next]), Some([clip, below])) =
+                (hits.get_mut(n..n + 2), clips.get_mut(n..n + 2))
+            else {
+                return Err((index, n));
+            };
+            let up = y1 < y0;
+            let (xa, xb) = if up { (x1, x0) } else { (x0, x1) };
+            let (dir, tag) = if up { (-1, Walk::UP) } else { (1, 0) };
+            let (oy, boundary) = (row << SHIFT, (row + 1) << SHIFT);
+            let (x, r) = x_at(xa, ya, xb, yb, boundary);
+            let crossed = grid.column(x);
+            *hit = grid.hit(
+                row,
+                grid.column(xa),
+                crossed,
+                dir * (boundary - ya),
+                n as u32,
+            );
+            *next = grid.hit(
+                row + 1,
+                crossed,
+                grid.column(xb),
+                dir * (yb - boundary),
+                n as u32 + 1,
+            );
+            *clip = Walk {
+                xa,
+                ya: ya - oy,
+                xb,
+                yb: yb - oy,
+                start_y: ya - oy,
+                start_x: xa,
+                start_r: 0,
+                end_y: 1 << SHIFT,
+                tag,
+            };
+            *below = Walk {
+                xa,
+                ya: ya - boundary,
+                xb,
+                yb: yb - boundary,
+                start_y: 0,
+                start_x: x,
+                start_r: r,
+                end_y: yb - boundary,
+                tag,
+            };
+            n += 2;
         } else {
             // Across the raster's rows it crosses: none above or below
             // them, where its x is never taken.

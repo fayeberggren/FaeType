@@ -34,7 +34,7 @@ raster-latin x86-64-v3 43041
 raster-flagged x86-64-v3 43145
 overlap-test x86-64-v3 28890
 stroke-icon x86-64-v3 165745
-strips x86-64-v3 470695 over
+strips x86-64-v3 460686 over
 gpu-cpu-side x86-64-v3 3868
 paint-emoji x86-64-v3 5879905
 math-lookup x86-64-v3 186
@@ -56,7 +56,7 @@ raster-latin x86-64-v2 45382
 raster-flagged x86-64-v2 46098
 overlap-test x86-64-v2 32137
 stroke-icon x86-64-v2 178681
-strips x86-64-v2 511589
+strips x86-64-v2 503309
 gpu-cpu-side x86-64-v2 4324 over
 paint-emoji x86-64-v2 6123129
 math-lookup x86-64-v2 196
