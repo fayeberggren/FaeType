@@ -1032,6 +1032,30 @@ fn svg_glyphs_draw_their_element_with_the_palette_and_the_text_colour() {
     assert_eq!(draw(&instance, 3), Ok(Rendered::Absent));
 }
 
+/// A glyph whose element is a `use` draws what the `use` references, and
+/// one that references itself draws nothing.
+#[test]
+fn svg_glyphs_whose_element_is_a_use_draw_its_target() {
+    let document = br##"<svg xmlns="http://www.w3.org/2000/svg">
+  <defs><rect id="square" x="0" y="-1000" width="1000" height="1000" fill="#00f"/></defs>
+  <use id="glyph1" href="#square"/>
+  <use id="glyph2" href="#square" x="500"/>
+  <use id="glyph3" href="#glyph3"/>
+</svg>"##;
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 3, document)]))]);
+    let p = picture(draw(&instance, 1).unwrap());
+    assert_eq!(
+        (p.x, p.y, p.picture.width, p.picture.height),
+        (0, -10, 10, 10)
+    );
+    assert_eq!(pixel(&p, 5, -5), [0, 0, 255, 255]);
+    // The `use`'s own x moves what it draws.
+    let p = picture(draw(&instance, 2).unwrap());
+    assert_eq!((p.x, p.picture.width), (5, 10));
+    assert_eq!(pixel(&p, 12, -5), [0, 0, 255, 255]);
+    assert_eq!(draw(&instance, 3), Ok(Rendered::Nothing));
+}
+
 /// A `currentColor` reads the text colour only where `color` keeps its
 /// initial value, the text colour, or takes one of the same bits.
 #[test]

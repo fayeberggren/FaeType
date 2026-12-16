@@ -221,9 +221,14 @@ pub(super) fn compile(
         Root::Element(0, em) => compiler.root(&style, transform, [em, em], |c, style, state| {
             c.composite(0, style, state, |c, state| c.children(0, style, state))
         }),
+        // Any other draws as a `use` of it would: an `svg` or `symbol` as a
+        // viewport of its own size. No `use` draws it, so it enters no
+        // reference, and a `use` that is the element enters itself.
         Root::Element(target, em) => {
             compiler.root(&style, transform, [em, em], |c, style, state| {
-                c.reference(target, None, style, state, (None, None))
+                let via = matches!(c.tree.nodes[target].kind, Kind::Svg | Kind::Symbol)
+                    .then_some((None, None));
+                c.element(target, style, state, via)
             })
         }
     };
@@ -705,43 +710,36 @@ impl<'a> Compiler<'a> {
                     return Ok(None);
                 };
                 let size = (length(n, Attr::Width), length(n, Attr::Height));
-                self.reference(target, Some(node), style, state, size)
+                self.reference(target, node, style, state, size)
             }
             Kind::Image => self.image(node, style, state),
             _ => self.shape(node, style, state),
         }
     }
 
-    /// Draws `target` as the content of a `use`, `user` itself when there
-    /// is one, of computed style `style`. O(as for [`Self::element`]).
+    /// Draws `target` as the content of `use` element `user`, of computed
+    /// style `style`; nothing when `user` is already being drawn, a cycle.
+    /// O(as for [`Self::element`]).
     fn reference(
         &mut self,
         target: usize,
-        user: Option<usize>,
+        user: usize,
         style: &Style,
         state: &State,
         size: UseSize,
     ) -> Result<Extent, Error> {
-        if let Some(user) = user
-            && self.refs.contains(&user)
-        {
-            return Ok(None);
-        }
-        let key = user.unwrap_or(target);
-        if !self.enter(key)? {
+        if !self.enter(user)? {
             return Ok(None);
         }
         // A `use` of one of its own ancestors is a cycle.
         let mut cyclic = false;
-        if let Some(user) = user {
-            let mut at = Some(user);
-            while let Some(a) = at {
-                if a == target {
-                    cyclic = true;
-                    break;
-                }
-                at = self.tree.nodes[a].parent;
+        let mut at = Some(user);
+        while let Some(a) = at {
+            if a == target {
+                cyclic = true;
+                break;
             }
+            at = self.tree.nodes[a].parent;
         }
         let result = if cyclic {
             Ok(None)
