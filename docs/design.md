@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 1 takes 1,02 times its ceiling at `x86-64-v3` and 1 takes 1,06 times its ceiling at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 1 takes 1,003 times its ceiling at `x86-64-v3` and 1 takes 1,06 times its ceiling at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -1176,7 +1176,7 @@ rows count beyond their names:
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,4 ×) | within (0,3 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,9 ×) | within (0,9 ×) |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,9 ×) | within (0,9 ×) |
-| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,02 × over | within (0,8 ×) |
+| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,003 × over | within (0,8 ×) |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,9 ×) | 1,06 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) |

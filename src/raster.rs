@@ -1371,24 +1371,26 @@ fn shallow<const RIGHT: bool, const DOWN: bool, W: Walked>(
         // crossings never end.
         return;
     }
-    let between = Between::new(slope.dy.get(), slope.dx);
-    shallow_row::<RIGHT, DOWN>(&mut cursor, first, between, slope, rows, cells);
+    // The step between boundaries, taken once a row crosses two.
+    let mut between = None;
+    shallow_row::<RIGHT, DOWN>(&mut cursor, first, &mut between, slope, rows, cells);
     for _ in 0..whole {
-        shallow_row::<RIGHT, DOWN>(&mut cursor, UNIT, between, slope, rows, cells);
+        shallow_row::<RIGHT, DOWN>(&mut cursor, UNIT, &mut between, slope, rows, cells);
     }
     if last > 0 {
-        shallow_row::<RIGHT, DOWN>(&mut cursor, last, between, slope, rows, cells);
+        shallow_row::<RIGHT, DOWN>(&mut cursor, last, &mut between, slope, rows, cells);
     }
 }
 
 /// Adds the pieces of a shallow walk's row `rise` high, entered at
-/// `cursor`, and moves it to the next row. O(k) for the k boundaries the
-/// row crosses.
+/// `cursor`, and moves it to the next row, taking the walk's step
+/// `between` boundaries the first time a row crosses two. O(k) for the k
+/// boundaries the row crosses.
 #[inline(always)]
 fn shallow_row<const RIGHT: bool, const DOWN: bool>(
     cursor: &mut Cursor,
     rise: i32,
-    between: Between,
+    between: &mut Option<Between>,
     slope: &Slope,
     rows: Row,
     cells: &mut [i32],
@@ -1411,34 +1413,42 @@ fn shallow_row<const RIGHT: bool, const DOWN: bool>(
         rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, full - area);
         // The exit's distance from the next boundary.
         let mut ahead = exit + span;
-        let mut col = cursor.col;
-        loop {
-            col = if RIGHT { col + 1 } else { col - 1 };
-            if ahead >= 0 {
-                // The last crossing's cy, ⌊256 cs / |dx|⌋, and cs, whose
-                // 256 times is that quotient times |dx| plus the remainder.
-                let (cy, q) = (floor >> 8, floor & (UNIT - 1));
-                let cs = (q * adx + rem) >> 8;
-                let area = leaving::<RIGHT>(span - ahead, rise - cy, (cs, q, rem), slope);
-                rows.pair::<DOWN>(cells, cursor.at, col, area, rise * UNIT - full - area);
-                break;
-            }
+        let mut col = if RIGHT {
+            cursor.col + 1
+        } else {
+            cursor.col - 1
+        };
+        if ahead < 0 {
+            let between = *between.get_or_insert_with(|| Between::new(slope.dy.get(), slope.dx));
             // Between column boundaries, a cell wide.
-            (floor, rem) = (floor + between.floor, rem + between.rem);
-            if rem >= adx {
-                (floor, rem) = (floor + 1, rem - adx);
+            loop {
+                (floor, rem) = (floor + between.floor, rem + between.rem);
+                if rem >= adx {
+                    (floor, rem) = (floor + 1, rem - adx);
+                }
+                let next = floor + i32::from(rem >= adx - rem);
+                rows.pair::<DOWN>(
+                    cells,
+                    cursor.at,
+                    col,
+                    between.area,
+                    next - full - between.area,
+                );
+                full = next;
+                ahead += span;
+                col = if RIGHT { col + 1 } else { col - 1 };
+                if ahead >= 0 {
+                    break;
+                }
             }
-            let next = floor + i32::from(rem >= adx - rem);
-            rows.pair::<DOWN>(
-                cells,
-                cursor.at,
-                col,
-                between.area,
-                next - full - between.area,
-            );
-            full = next;
-            ahead += span;
         }
+        // From the last boundary to the row's exit: the last crossing's
+        // cy, ⌊256 cs / |dx|⌋, and cs, whose 256 times is that quotient
+        // times |dx| plus the remainder.
+        let (cy, q) = (floor >> 8, floor & (UNIT - 1));
+        let cs = (q * adx + rem) >> 8;
+        let area = leaving::<RIGHT>(span - ahead, rise - cy, (cs, q, rem), slope);
+        rows.pair::<DOWN>(cells, cursor.at, col, area, rise * UNIT - full - area);
         (cursor.col, cursor.d) = (col, ahead);
     }
     cursor.at += rows.stride;
