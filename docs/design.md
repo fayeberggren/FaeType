@@ -795,9 +795,10 @@ instructions and leave the face dead, and a 4.096 × 4.096 JPEG of 500 scans
 in an SVG glyph would take about 1,2 × 10¹¹, at the 6.937 a pixel measured
 at 2.000 × 2.000. Grid fitting's work is not weighed: under
 `Mode::Light` a glyph of 84.000 points that costs 2,4 × 10⁷ instructions
-unfitted at 16 px costs 5,4 × 10⁷. Pictures from 1.022 px, where real ones
-reach 0,63 of their limit, and the outline loads of `FaceInstance::extents`
-and of variable advances without `HVAR` are not metered. Measured at the
+unfitted at 16 px costs 5,4 × 10⁷. Rasters past 4.096 px, pictures from
+1.022 px, where real ones reach 0,63 of their limit, a colour bitmap's
+scaling, and the outline loads of `FaceInstance::extents` and of variable
+advances without `HVAR` are not metered. Measured at the
 default location, each axis's extremes, every corner of the design space
 (1.024 sampled ones past 10 axes), and each named instance, the heaviest
 raster of the test data, of 12 variable and colour families from Google

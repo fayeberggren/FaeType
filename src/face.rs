@@ -1530,13 +1530,14 @@ impl FaceInstance {
     /// `size`, or whose fill would pass [`raster::max_work`] at `size`
     /// ([`strips::fill_work`], counted before any of its jobs runs) draws
     /// the face's `.notdef`, the failure logged once per face, and nothing
-    /// when `.notdef` fails too. Each call goes into the face's
-    /// [`Meter::Raster`] level; a hostile face draws `.notdef` without
-    /// trying the glyph, flagged [`GlyphRaster::hostile`], and a dead one
-    /// nothing ([`Face::strain`]). O(p log p + s + min(w, c) + min(f, l))
-    /// for p outline points, s ≤ [`RasterWork::max_flattened`] points
-    /// sampled, the overlap test's w units of work and its cap c, the
-    /// fill's f, and the limit l.
+    /// when `.notdef` fails too. Each call at most
+    /// [`crate::paint::MAX_SIDE`] px per em, unless its face is dead, goes
+    /// into the face's [`Meter::Raster`] level; a hostile face draws
+    /// `.notdef` without trying the glyph, flagged
+    /// [`GlyphRaster::hostile`], and a dead one nothing ([`Face::strain`]).
+    /// O(p log p + s + min(w, c) + min(f, l)) for p outline points,
+    /// s ≤ [`RasterWork::max_flattened`] points sampled, the overlap
+    /// test's w units of work and its cap c, the fill's f, and the limit l.
     pub fn raster(
         &self,
         glyph: u16,
