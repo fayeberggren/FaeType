@@ -22,7 +22,8 @@
 //! A single-sampled job whose rows fill `out` without gaps in whole steps,
 //! as every strip's do, has a clearing resolve too, which the CPU executor
 //! takes: each step sets its halves that are not all 0 to 0 once read, so
-//! the job's cells are 0 afterwards.
+//! the job's cells are 0 afterwards. Rows of one or two steps, as a strip
+//! of one or two tiles has, run their steps unrolled.
 //!
 //! Cells that are all 0 leave the sums as they were. In a single-sampled
 //! row, 8 of them, or 4, or a row's last few, repeat the coverage byte of
@@ -103,8 +104,33 @@ fn avx2_job_clearing<const EVEN_ODD: bool>(job: &Job, cells: &mut [i32], out: &m
     let first = _mm_shuffle_epi8(first, _mm_setzero_si128());
     let width = job.width as usize;
     let cells = &mut cells[..width * job.height as usize];
-    let rows = out[..cells.len()].chunks_exact_mut(width);
-    for (cells, out) in cells.chunks_exact_mut(width).zip(rows) {
+    let out = &mut out[..cells.len()];
+    // A strip of one or two tiles, as most are, takes each row's steps
+    // unrolled.
+    let starts = (start, first);
+    match width {
+        16 => avx2_rows_clearing::<EVEN_ODD, 1>(cells, out, width, starts),
+        32 => avx2_rows_clearing::<EVEN_ODD, 2>(cells, out, width, starts),
+        _ => avx2_rows_clearing::<EVEN_ODD, 0>(cells, out, width, starts),
+    }
+}
+
+/// [`avx2_job_clearing`]'s rows of `width` cells, which is 16 × `STEPS`
+/// unless `STEPS` is 0, each row's sums from `start` and its coverage
+/// before any cell `first`. O(p) for p raster pixels.
+#[target_feature(enable = "avx2")]
+fn avx2_rows_clearing<const EVEN_ODD: bool, const STEPS: usize>(
+    cells: &mut [i32],
+    out: &mut [u8],
+    width: usize,
+    (start, first): (__m256i, __m128i),
+) {
+    debug_assert!(STEPS == 0 || width == 16 * STEPS);
+    let width = if STEPS > 0 { 16 * STEPS } else { width };
+    for (cells, out) in cells
+        .chunks_exact_mut(width)
+        .zip(out.chunks_exact_mut(width))
+    {
         let (mut carry, mut last) = (start, first);
         for (cells, bytes) in cells.chunks_exact_mut(16).zip(out.chunks_exact_mut(16)) {
             avx2_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
@@ -470,8 +496,29 @@ fn sse_job_clearing<const EVEN_ODD: bool>(job: &Job, cells: &mut [i32], out: &mu
     let first = _mm_shuffle_epi8(first, zero);
     let width = job.width as usize;
     let cells = &mut cells[..width * job.height as usize];
-    let rows = out[..cells.len()].chunks_exact_mut(width);
-    for (cells, out) in cells.chunks_exact_mut(width).zip(rows) {
+    let out = &mut out[..cells.len()];
+    let starts = (start, first);
+    match width {
+        16 => sse_rows_clearing::<EVEN_ODD, 1>(cells, out, width, starts),
+        32 => sse_rows_clearing::<EVEN_ODD, 2>(cells, out, width, starts),
+        _ => sse_rows_clearing::<EVEN_ODD, 0>(cells, out, width, starts),
+    }
+}
+
+/// [`avx2_rows_clearing`] over 4 lanes. O(p) for p raster pixels.
+#[target_feature(enable = "sse4.2")]
+fn sse_rows_clearing<const EVEN_ODD: bool, const STEPS: usize>(
+    cells: &mut [i32],
+    out: &mut [u8],
+    width: usize,
+    (start, first): (__m128i, __m128i),
+) {
+    debug_assert!(STEPS == 0 || width == 16 * STEPS);
+    let width = if STEPS > 0 { 16 * STEPS } else { width };
+    for (cells, out) in cells
+        .chunks_exact_mut(width)
+        .zip(out.chunks_exact_mut(width))
+    {
         let (mut carry, mut last) = (start, first);
         for (cells, bytes) in cells.chunks_exact_mut(16).zip(out.chunks_exact_mut(16)) {
             sse_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
