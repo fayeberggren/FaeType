@@ -3219,7 +3219,10 @@ mod tests {
         let bounds = grown(&[c], h + 0.5);
         assert_shape(&contours, &inside, (bounds, 0.1), margin, "the loop");
         // Each chord of the last dash, cut as `dash` cuts it, runs forward
-        // along its curve's span.
+        // along its curve's span, the last to the curve's end. Nothing
+        // folds at this width, and a span run backwards finds no normal in
+        // its middle on the chord's side, so the outline alone would not
+        // show one; this does.
         let subpath = &flatten(&path, &IDENTITY, tolerance).unwrap()[0];
         let mut cut = subpath.vertices.clone();
         cut.push(cut[0]);
@@ -3233,6 +3236,7 @@ mod tests {
         for v in &last[..last.len() - 1] {
             assert!(v.span[0] < v.span[1], "{v:?}");
         }
+        assert_eq!(last[last.len() - 2].span[1], 1.0);
     }
 
     #[test]
