@@ -755,7 +755,11 @@ then drawing `.notdef`. Up to 4.096 px each raster, the glyph's and any
 `.notdef` drawn in its place together, adds its weighted work to the raster
 level and lets out 2²³ plus a quarter of the glyph limit (`RasterWork::drain`);
 one that draws nothing lets out no more than it adds, so empty glyphs, drawn
-anew each time, cannot make room for heavy ones. A COLR or SVG glyph's picture
+anew each time, cannot make room for heavy ones. Each outline load of
+`FaceInstance::extents` and of a variable advance without `HVAR` adds its
+decoder work, 16 a unit, to the raster level too, and lets out no more than it
+adds and at most 2²³; a hostile face's extents and varied advances load
+nothing. A COLR or SVG glyph's picture
 below 1.022 px, where its limit still grows, adds 32 for each pixel operation it
 took, its compilation's among them, and at most its limit, to the picture
 level, and lets out 32 for each of a quarter of the limit, or no more than
@@ -798,8 +802,12 @@ padded to 512 pixels, each failing likewise, its 64 MiB, 3,7 × 10¹⁰. Grid
 fitting's work is not weighed: under `Mode::Light` a
 glyph of 84.000 points that costs 2,4 × 10⁷ instructions unfitted at 16 px costs
 5,4 × 10⁷. Rasters past 4.096 px, pictures from 1.022 px, where real ones reach
-0,63 of their limit, a colour bitmap's scaling, and the outline loads of
-`FaceInstance::extents` and of variable advances without `HVAR` are not metered.
+0,63 of their limit, and a colour bitmap's scaling are not metered. The
+heaviest outline load measured, 283.321 units, keeps 1,85 times under the drain
+of an extents' or varied advance's load: a load of 2¹⁹ units, about 1,1 × 10⁷
+instructions, fills nothing, and a composite chain of 131.000 points loading
+1.047.456 units turns its face hostile after 129 extents and 2,9 × 10⁹
+instructions.
 Measured at the default location, each axis's extremes, every corner of the
 design space (1.024 sampled ones past 10 axes), and each named instance, the
 heaviest raster of the test data, of 12 variable and colour families from Google

@@ -30,7 +30,7 @@ use super::super::tables::gvar::Gvar;
 use super::super::tables::metrics::Metrics;
 use super::super::tables::{Error, Reader, Result, TRUNCATED, u16_at};
 use super::variation::{self, Deltas};
-use super::{Command, Info, Kind, MAX_WORK, Mapping, Pen, Point, Work};
+use super::{Command, Info, Kind, Mapping, Pen, Point, Work};
 
 /// The deepest composite nesting.
 pub const MAX_DEPTH: u32 = 16;
@@ -204,18 +204,22 @@ fn draw_glyph(
 
 /// The phantom points of `glyph` at `coords`, whose first two give its
 /// horizontal advance and the last two its vertical one, loaded within
-/// [`MAX_WORK`]. O(min(w, [`MAX_WORK`])) for its w work units.
+/// `work`'s limit, which its spending joins. O(min(w, limit)) for its w
+/// work units.
 pub fn phantoms(
     source: &Source,
     glyph: u16,
     coords: &[i32],
     scratch: &mut Scratch,
+    work: &mut Work,
 ) -> Result<[Point; 4]> {
     scratch.points.clear();
     scratch.ends.clear();
     scratch.path.clear();
-    let mut budget = Budget::new(Work::new(MAX_WORK));
-    load_glyph(source, glyph, coords, 0, scratch, &mut budget)
+    let mut budget = Budget::new(*work);
+    let loaded = load_glyph(source, glyph, coords, 0, scratch, &mut budget);
+    *work = budget.work;
+    loaded
 }
 
 /// The default phantom points of `glyph`, whose x min is `x_min` and y max
@@ -1122,7 +1126,7 @@ fn walk<const KEPT: bool>(
 #[cfg(test)]
 pub mod tests {
     use super::super::super::tables::tests::Bytes;
-    use super::super::IDENTITY;
+    use super::super::{IDENTITY, MAX_WORK};
     use super::*;
 
     /// A simple glyph of `contours`, each points (x, y, on), with its

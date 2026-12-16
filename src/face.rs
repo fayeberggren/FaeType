@@ -703,6 +703,13 @@ impl Scratch {
 /// The largest side of a glyph's raster, as an `i32`.
 const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 
+/// What each outline load outside a raster, of [`FaceInstance::extents`]
+/// or of a varied advance without `HVAR`, lets out of its face's
+/// [`Meter::Raster`] level, at most what it adds: 2²³ units, a quarter of
+/// [`MAX_WORK`] weighted as a raster weighs its load, which the heaviest
+/// load measured, 283.321 units, keeps 1,85 times under.
+const LOAD_DRAIN: u64 = 1 << 23;
+
 /// The most points one glyph's flattening may sample, kept or dropped:
 /// 2²¹, 16 MiB of 24.8 points, sized from the raster limit. A curve's
 /// samples grow with the square root of its size, and the heaviest glyph
@@ -731,7 +738,10 @@ pub enum Meter {
     /// Each outline raster, glyph and `.notdef` fallback together, up to
     /// [`crate::paint::MAX_SIDE`] px per em: its weighted work
     /// ([`RasterWork::weighted`]), letting out [`RasterWork::drain`], or
-    /// no more than its work when it draws nothing.
+    /// no more than its work when it draws nothing; and each outline load
+    /// of [`FaceInstance::extents`] or a varied advance without `HVAR`,
+    /// weighed as a raster's, letting out no more than it adds and at
+    /// most 2²³.
     Raster,
     /// Each colour picture below 1.022 px per em, where its limit
     /// ([`crate::paint::max_work`]) grows with the size: 32 for each pixel
@@ -1036,9 +1046,11 @@ impl FaceInstance {
     /// The horizontal advance of `glyph` in font units: `hmtx`'s, plus
     /// `HVAR`'s delta, or else the phantom points' at the instance,
     /// rounded halves up and clamped to 0, as HarfBuzz rounds and clamps
-    /// it, and to 16 em; 0 for a glyph past `maxp`'s count. O(1) at the
-    /// default location, else O(r) with `HVAR`, else the glyph's outline
-    /// load.
+    /// it, and to 16 em; 0 for a glyph past `maxp`'s count. The phantom
+    /// points' load goes into the face's [`Meter::Raster`] level, and a
+    /// hostile face, which loads no outline, gives `hmtx`'s advance. O(1)
+    /// at the default location, else O(r) with `HVAR`, else the glyph's
+    /// outline load.
     pub fn advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
         // As [`Advances::get`] reads it, without building the reader whole
         // for one glyph.
@@ -1084,16 +1096,35 @@ impl FaceInstance {
         if let Some(hvar) = hvar {
             return (base + round(hvar.advance(glyph, &self.0.hvar))).clamp(0.0, limit);
         }
-        if let Outlines::Glyf { .. } = face.outlines {
-            if let Some(source) = self.glyf_source() {
-                if let Ok(phantoms) =
-                    glyf::phantoms(&source, glyph, &self.0.coords, &mut scratch.glyf)
-                {
-                    return round(phantoms[1][0] - phantoms[0][0]).clamp(0.0, limit);
-                }
+        if let Outlines::Glyf { .. } = face.outlines
+            && !face.hostile()
+            && let Some(source) = self.glyf_source()
+        {
+            let mut work = Work::new(MAX_WORK);
+            let phantoms =
+                glyf::phantoms(&source, glyph, &self.0.coords, &mut scratch.glyf, &mut work);
+            self.strain_load(work.spent);
+            if let Ok(phantoms) = phantoms {
+                return round(phantoms[1][0] - phantoms[0][0]).clamp(0.0, limit);
             }
         }
         base
+    }
+
+    /// Counts the decoder `work` of an outline load outside a raster, of
+    /// [`FaceInstance::extents`] or a varied advance, into the face's
+    /// [`Meter::Raster`] level as a raster weighs its load
+    /// ([`RasterWork::weighted`]), letting out at most what it adds and
+    /// at most [`LOAD_DRAIN`]. O(1).
+    fn strain_load(&self, work: u64) {
+        let weighted = RasterWork {
+            decode: work.min(MAX_WORK),
+            ..RasterWork::default()
+        }
+        .weighted();
+        self.0
+            .face
+            .strain_by(Meter::Raster, weighted, weighted.min(LOAD_DRAIN));
     }
 
     /// The largest metric magnitude after variations: 16 em.
@@ -1385,8 +1416,9 @@ impl FaceInstance {
     /// The extents of `glyph` in font units, as HarfBuzz gives them: for a
     /// `glyf` glyph at the default location, its header's bounds with
     /// `hmtx`'s left side bearing; otherwise the bounds of its outline's
-    /// points, rounded; zero for an empty glyph, `None` when the outline
-    /// fails. O(the outline's points).
+    /// points, rounded, the load going into the face's [`Meter::Raster`]
+    /// level; zero for an empty glyph, `None` when the outline fails or a
+    /// hostile face would load it. O(the outline's points).
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
         let face = &self.0.face;
         if glyph >= face.glyph_count {
@@ -1407,11 +1439,15 @@ impl FaceInstance {
                 }
             };
         }
+        if face.hostile() {
+            return None;
+        }
         let mut commands = std::mem::take(&mut scratch.commands);
         commands.clear();
         let loaded = self
             .outline(glyph, IDENTITY, scratch, &mut commands)
             .is_ok();
+        self.strain_load(scratch.work);
         let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for command in &commands {
             let points: &[[f32; 2]] = match command {
@@ -1829,11 +1865,8 @@ mod tests {
         sfnt(0x0001_0000, &tables)
     }
 
-    #[test]
-    fn varied_advances_stop_at_zero() {
-        // A wght axis from 100 to 900 at 400, and a gvar moving the
-        // square's right phantom point 1.000 units left at 900: its 500
-        // advance goes to −500, which HarfBuzz gives as 0.
+    /// An `fvar` of one axis, wght, from 100 to 900 at 400.
+    fn wght_fvar() -> Vec<u8> {
         let mut fvar = Bytes::default();
         fvar.u32(0x0001_0000)
             .u16(16)
@@ -1847,6 +1880,14 @@ mod tests {
             .i32(400 << 16)
             .i32(900 << 16);
         fvar.u16(0).u16(256);
+        fvar.0
+    }
+
+    #[test]
+    fn varied_advances_stop_at_zero() {
+        // A wght axis from 100 to 900 at 400, and a gvar moving the
+        // square's right phantom point 1.000 units left at 900: its 500
+        // advance goes to −500, which HarfBuzz gives as 0.
         // Glyph 1's one tuple, peak 1 on the axis, over all 4 points and 4
         // phantom points: x deltas as words, y deltas zero.
         let mut deltas = Bytes::default();
@@ -1868,7 +1909,7 @@ mod tests {
         gvar.u16(0).u16(0).u16(14).bytes(&deltas.0);
         let data = font_with(
             &[vec![], square()],
-            vec![(b"fvar", fvar.0), (b"gvar", gvar.0)],
+            vec![(b"fvar", wght_fvar()), (b"gvar", gvar.0)],
         );
         let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
         let at = |weight: f32| {
@@ -1879,6 +1920,43 @@ mod tests {
         assert_eq!(at(525.0), 250.0);
         assert_eq!(at(650.0), 0.0);
         assert_eq!(at(900.0), 0.0);
+    }
+
+    #[test]
+    fn varied_extents_and_advances_strain_their_face_as_outline_loads() {
+        // Glyph 1 a contour of 40.000 points, and glyphs 2 to 16 each the
+        // glyph before as a component, so loading glyph 16 moves each
+        // point 15 times.
+        let points: Vec<(i16, i16, bool)> = (0..40_000)
+            .map(|i| ((i % 1000) as i16, (i / 1000) as i16, true))
+            .collect();
+        let mut glyphs = vec![vec![], simple_glyph(&[points], false)];
+        for glyph in 1..16 {
+            glyphs.push(composite(&[(glyph, 0x0002, [0, 0], vec![])]));
+        }
+        let data = font_with(&glyphs, vec![(b"fvar", wght_fvar())]);
+        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+        let instance = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]);
+        let mut scratch = Scratch::default();
+        let level = || face.strain(Meter::Raster);
+        let advance = f32::from(face.hmtx().advance(16));
+        // A light load lets out all it adds.
+        assert!(instance.extents(1, &mut scratch).is_some());
+        assert_eq!(level(), 0);
+        // A heavy one adds its weight past the drain.
+        assert!(instance.extents(16, &mut scratch).is_some());
+        let weighted = 16 * scratch.work();
+        assert!(weighted > LOAD_DRAIN);
+        assert_eq!(level(), weighted - LOAD_DRAIN);
+        // Its advance's phantom points load it again.
+        assert_eq!(instance.advance(16, &mut scratch), advance);
+        assert!(level() > weighted - LOAD_DRAIN);
+        // A hostile face loads neither: no extents, and hmtx's advance.
+        face.strain_by(Meter::Raster, MAX_STRAIN, 0);
+        let hostile = level();
+        assert_eq!(instance.extents(16, &mut scratch), None);
+        assert_eq!(instance.advance(16, &mut scratch), advance);
+        assert_eq!(level(), hostile);
     }
 
     fn instance(data: Vec<u8>) -> FaceInstance {
