@@ -407,7 +407,8 @@ impl Face {
         }
     }
 
-    /// Adds the `units` of decoding work an SVG glyph's images took ([`crate::image::decode_work`]) to the face's
+    /// Adds the `units` of decoding work an SVG glyph's or colour bitmap's
+    /// images took ([`crate::image::decode_work`]) to the face's
     /// [`Meter::Decode`] level, 64 for each unit past [`MAX_DECODED`].
     /// O(1).
     pub(crate) fn strain_decoding(&self, units: u64) {
@@ -717,10 +718,10 @@ pub enum Meter {
     /// operation it took, at most its limit, letting out 32 for each of a
     /// quarter of the limit ([`crate::color::render`]).
     Picture,
-    /// Each SVG glyph drawn, at every size: 64 for each unit of its
-    /// images' decoding work ([`crate::image::decode_work`]), letting out
-    /// no more than that and at most 64 × [`MAX_DECODED`]
-    /// ([`crate::color::svg::render`]).
+    /// Each SVG glyph or colour bitmap drawn, at every size: 64 for each
+    /// unit of its images' decoding work ([`crate::image::decode_work`]),
+    /// letting out no more than that and at most 64 × [`MAX_DECODED`]
+    /// ([`crate::color::svg::render`], [`crate::bitmap::color_glyph`]).
     Decode,
 }
 
@@ -728,13 +729,13 @@ impl Meter {
     pub const ALL: [Meter; 3] = [Meter::Raster, Meter::Picture, Meter::Decode];
 }
 
-/// The decoding work each SVG glyph drawn lets out of its face's
-/// [`Meter::Decode`] level: 2²¹ units, about 2 × 10⁶ pixels, so a face's
-/// images take at most about 9 × 10⁸ instructions of decoding a glyph
-/// without filling it. The largest image of every real font measured, an
-/// 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes a third of it, and the
-/// largest Fontself, which makes bitmap SVG fonts, lets an author use,
-/// 1.000 × 1.000 pixels, half.
+/// The decoding work each SVG glyph or colour bitmap drawn lets out of its
+/// face's [`Meter::Decode`] level: 2²¹ units, about 2 × 10⁶ pixels, so a
+/// face's images take at most about 9 × 10⁸ instructions of decoding a
+/// glyph without filling it. The largest image of every real font
+/// measured, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes a third of
+/// it, and the largest Fontself, which makes bitmap SVG fonts, lets an
+/// author use, 1.000 × 1.000 pixels, half.
 pub const MAX_DECODED: u64 = 1 << 21;
 
 /// A face's states ([`Face::hostile`]): every glyph drawn; `.notdef` in

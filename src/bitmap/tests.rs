@@ -460,6 +460,7 @@ fn caps_the_pixels_and_bytes_a_glyph_decodes() {
     assert!(decode(&data, false, None, &mut budget).is_some());
     assert_eq!(budget.pixels, 1);
     assert_eq!(budget.bytes, MAX_GLYPH_BYTES - data.len() as u64);
+    assert_eq!(budget.decoding, 4);
     assert!(decode(&data, false, None, &mut budget).is_none());
     assert_eq!(budget.pixels, 1);
     // A failing decode spends its pixels too.
@@ -498,11 +499,11 @@ fn caps_the_pixels_and_bytes_a_glyph_decodes() {
         ),
     ]);
     let within = |pixels: u64| {
-        let budget = Budget {
+        let mut budget = Budget {
             pixels,
             ..unlimited
         };
-        color_glyph_within(&face, 1, 40.0, budget)
+        color_glyph_within(&face, 1, 40.0, &mut budget)
     };
     assert_eq!(within(19), Color::Notdef);
     assert!(matches!(within(20), Color::Bitmap(_)));
@@ -599,6 +600,29 @@ fn draws_sbix_png_jpeg_and_dupe_records_at_their_origins() {
     // Without the flag, no outline over the bitmap.
     let plain = sbix_face(1, &[(20, glyphs(false))]);
     assert!(!drawn(&plain, 1, 20.0).unwrap().outline_over);
+}
+
+#[test]
+fn strains_the_face_by_the_decoding_past_max_decoded() {
+    use crate::face::{MAX_DECODED, Meter};
+    use crate::image::{Size, decode_work};
+    // Glyph 1 is a 2.304 × 2.048 photo, glyph 2 an 8 × 8 one.
+    let mut records = vec![None; 8];
+    records[1] = record([0, 0], b"jpg ", jpeg_gray_of(2304, 2048));
+    records[2] = record([0, 0], b"jpg ", jpeg_gray());
+    let face = sbix_face(1, &[(20, records)]);
+    let level = || face.strain(Meter::Decode);
+    assert!(drawn(&face, 2, 20.0).is_some());
+    assert_eq!(level(), 0);
+    assert!(drawn(&face, 1, 20.0).is_some());
+    let units = decode_work(
+        Size {
+            width: 2304,
+            height: 2048,
+        },
+        1,
+    );
+    assert_eq!(level(), 64 * (units - MAX_DECODED));
 }
 
 #[test]

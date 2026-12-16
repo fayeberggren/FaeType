@@ -13,7 +13,9 @@
 //! most [`MAX_GLYPH_PIXELS`] decoded pixels and [`MAX_GLYPH_BYTES`] bytes
 //! of image data, so strikes sharing one record cannot multiply the work;
 //! an image that fails, passes a limit, or would scale past 4.096 pixels a
-//! side is skipped while the other strikes are still tried. A glyph with
+//! side is skipped while the other strikes are still tried. The decoding
+//! work of the images a glyph tries ([`image::decode_work`]) goes into its
+//! face's decode level ([`crate::face::Meter::Decode`]). A glyph with
 //! records of which none decodes draws its outline, or when it has none,
 //! `.notdef` ([`Color`]).
 //!
@@ -122,17 +124,20 @@ impl Default for EmbeddedBitmap {
     }
 }
 
-/// What one glyph's decoding attempts may still spend.
+/// What one glyph's decoding attempts may still spend, and the decoding
+/// work they took.
 #[derive(Clone, Copy, Debug)]
 struct Budget {
     pixels: u64,
     bytes: u64,
+    decoding: u64,
 }
 
 impl Budget {
     const GLYPH: Budget = Budget {
         pixels: MAX_GLYPH_PIXELS,
         bytes: MAX_GLYPH_BYTES,
+        decoding: 0,
     };
 }
 
@@ -151,17 +156,20 @@ enum Found {
 /// searched, at most [`MAX_GLYPH_BYTES`] bytes b and [`MAX_GLYPH_PIXELS`]
 /// pixels p decoded, and the pixels written, plus a JPEG's scans × pixels.
 pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Color {
-    color_glyph_within(face, glyph, ppem, Budget::GLYPH)
+    let mut budget = Budget::GLYPH;
+    let color = color_glyph_within(face, glyph, ppem, &mut budget);
+    face.strain_decoding(budget.decoding);
+    color
 }
 
 /// [`color_glyph`] within `budget`. O(as for it).
-fn color_glyph_within(face: &Face, glyph: u16, ppem: f32, mut budget: Budget) -> Color {
+fn color_glyph_within(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Color {
     if !(ppem.is_finite() && ppem > 0.0) || glyph >= face.glyph_count {
         return Color::Outline;
     }
     let mut failed = false;
     for table in [cbdt_glyph, sbix_glyph] {
-        match table(face, glyph, ppem, &mut budget) {
+        match table(face, glyph, ppem, budget) {
             Found::Drawn(drawn) => return Color::Bitmap(drawn),
             Found::Failed => failed = true,
             Found::Absent => {}
@@ -173,7 +181,7 @@ fn color_glyph_within(face: &Face, glyph: u16, ppem: f32, mut budget: Budget) ->
     }
     if glyph != 0 {
         for table in [cbdt_glyph, sbix_glyph] {
-            if let Found::Drawn(drawn) = table(face, 0, ppem, &mut budget) {
+            if let Found::Drawn(drawn) = table(face, 0, ppem, budget) {
                 return Color::Bitmap(drawn);
             }
         }
@@ -273,8 +281,9 @@ struct Decoded {
 
 /// Decodes `data` as PNG or JPEG into the texture form, `None` when it
 /// fails, its size differs from `expected`, or it would pass `budget`,
-/// which it spends before decoding: its bytes, then its pixels. O(b + p)
-/// for b bytes and p pixels, and for a JPEG of s scans O(b + s × p).
+/// which it spends before decoding: its bytes, then its pixels and their
+/// decoding work. O(b + p) for b bytes and p pixels, and for a JPEG of s
+/// scans O(b + s × p).
 fn decode(
     data: &[u8],
     jpeg: bool,
@@ -295,6 +304,8 @@ fn decode(
     }
     let pixels = u64::from(size.width) * u64::from(size.height);
     budget.pixels = budget.pixels.checked_sub(pixels)?;
+    let scans = if jpeg { jpeg::scans(data) } else { 0 };
+    budget.decoding += image::decode_work(size, scans);
     let mut out = vec![0; size.bytes()];
     let decoded: std::result::Result<image::Size, image::Error> = if jpeg {
         jpeg::decode(data, Form::Texture, &mut out)
