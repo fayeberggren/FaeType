@@ -1222,8 +1222,9 @@ fn steep<const RIGHT: bool, const DOWN: bool, W: Walked>(
         return;
     }
     steep_row::<RIGHT, DOWN>(&mut cursor, first, slope, rows, cells);
-    // The whole rows, a run of those that cross no boundary together, as
-    // many as the distance takes steps of 256 |dx|.
+    // The whole rows: as many cross no boundary as the distance takes
+    // steps of 256 |dx|, together when they are enough, and the next
+    // crosses one.
     let step = UNIT * slope.adx;
     let mut left = whole;
     while left > 0 {
@@ -1234,9 +1235,14 @@ fn steep<const RIGHT: bool, const DOWN: bool, W: Walked>(
         };
         if plain >= PLAIN_RUN {
             plain_rows::<RIGHT, DOWN>(&mut cursor, plain, slope, rows, cells);
-            left -= plain;
         } else {
-            steep_row::<RIGHT, DOWN>(&mut cursor, UNIT, slope, rows, cells);
+            for _ in 0..plain {
+                plain_row::<RIGHT, DOWN>(&mut cursor, UNIT, slope, rows, cells);
+            }
+        }
+        left -= plain;
+        if left > 0 {
+            crossed_row::<RIGHT, DOWN>(&mut cursor, UNIT, slope, rows, cells);
             left -= 1;
         }
     }
@@ -1300,21 +1306,47 @@ fn steep_row<const RIGHT: bool, const DOWN: bool>(
     rows: Row,
     cells: &mut [i32],
 ) {
-    let exit = cursor.d - rise * slope.adx;
-    if exit >= 0 {
-        let area = plain::<RIGHT>(rise, cursor.d, exit, slope);
-        rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, rise * UNIT - area);
-        cursor.d = exit;
+    if cursor.d - rise * slope.adx >= 0 {
+        plain_row::<RIGHT, DOWN>(cursor, rise, slope, rows, cells);
     } else {
-        let pieces = crossed::<RIGHT>(cursor.d, -exit, rise, slope);
-        rows.crossing::<RIGHT, DOWN>(cells, cursor.at, cursor.col, pieces);
-        let col = if RIGHT {
-            cursor.col + 1
-        } else {
-            cursor.col - 1
-        };
-        (cursor.col, cursor.d) = (col, exit + UNIT * slope.dy.get());
+        crossed_row::<RIGHT, DOWN>(cursor, rise, slope, rows, cells);
     }
+}
+
+/// [`steep_row`] of a row that crosses no column boundary. O(1).
+#[inline(always)]
+fn plain_row<const RIGHT: bool, const DOWN: bool>(
+    cursor: &mut Cursor,
+    rise: i32,
+    slope: &Slope,
+    rows: Row,
+    cells: &mut [i32],
+) {
+    let exit = cursor.d - rise * slope.adx;
+    let area = plain::<RIGHT>(rise, cursor.d, exit, slope);
+    rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, rise * UNIT - area);
+    cursor.d = exit;
+    cursor.at += rows.stride;
+}
+
+/// [`steep_row`] of a row that crosses a column boundary. O(1).
+#[inline(always)]
+fn crossed_row<const RIGHT: bool, const DOWN: bool>(
+    cursor: &mut Cursor,
+    rise: i32,
+    slope: &Slope,
+    rows: Row,
+    cells: &mut [i32],
+) {
+    let exit = cursor.d - rise * slope.adx;
+    let pieces = crossed::<RIGHT>(cursor.d, -exit, rise, slope);
+    rows.crossing::<RIGHT, DOWN>(cells, cursor.at, cursor.col, pieces);
+    let col = if RIGHT {
+        cursor.col + 1
+    } else {
+        cursor.col - 1
+    };
+    (cursor.col, cursor.d) = (col, exit + UNIT * slope.dy.get());
     cursor.at += rows.stride;
 }
 
