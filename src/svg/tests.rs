@@ -694,12 +694,12 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
     };
     // A stroke of zero-length butt dashes draws nothing, but each instance
     // charges its 2 dash lengths resolved, and its 2 commands, 2 dash
-    // lengths, 2 vertices, and 200.004 dash steps stroked, 4 units each.
+    // lengths, 2 vertices, and 200.004 dash steps stroked, 16 units each.
     let dotted = work(
         r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"
               stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##,
     );
-    assert_eq!(dotted, 3 * (2 + 200_010 * 4));
+    assert_eq!(dotted, 3 * (2 + 200_010 * 16));
     // A dash array is resolved and charged only for a stroked shape.
     let lengths = "1 ".repeat(4096);
     let rect = r#"<rect width="10" height="10"/>"#;

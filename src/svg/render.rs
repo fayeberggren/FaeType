@@ -42,11 +42,16 @@ use crate::raster::{FillRule, UNIT};
 use crate::stroke::{self, StrokeStyle};
 
 /// What a unit of a stroke's work ([`stroke::stroke`]) counts against
-/// [`paint::MAX_WORK`]: a dash step that draws nothing retires about 175
-/// instructions along a line and 380 along a circle, and a pixel
-/// operation of a fill about 100; a unit of dashing a curve retires up to
-/// about 550, which this charges up to 1,4 times short.
-const STROKE_UNIT: u64 = 4;
+/// [`paint::MAX_WORK`], measured in retired instructions. A pixel
+/// operation retires 44 to 55 (a solid fill, a group's composite) and up
+/// to 229 (a gradient's fill) beyond the picture's own 177 a pixel, which
+/// no work counts. A unit of a stroke, its outline's points written as polygons
+/// here, retires 88 (one-point subpaths refused past the dash-step limit)
+/// to 634 (dashing curves at about one dash end a measured span, the
+/// heaviest over lines, curves, dashes, joins, caps, folds, and strokes
+/// past a limit), so the charge of 16 × 44 covers each measured unit 1,1
+/// to 8 times.
+const STROKE_UNIT: u64 = 16;
 
 /// What a compilation starts from.
 #[derive(Clone, Copy, Debug, PartialEq)]
