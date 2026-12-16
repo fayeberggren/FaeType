@@ -151,11 +151,11 @@ enum Found {
 }
 
 /// What `glyph` draws as from the face's colour strikes at `ppem` pixels
-/// per em. O(s × (log r + n) + s log s + b + p + k) for s strikes, r index
-/// records per `CBLC` strike, n glyphs of the largest index subtable
-/// searched, at most [`MAX_GLYPH_BYTES`] bytes b and [`MAX_GLYPH_PIXELS`]
-/// pixels p decoded, and the pixels written, plus the k blocks a JPEG's
-/// scans code.
+/// per em. O(s × (log r + n) + b + p + k) for s strikes, r index records
+/// per `CBLC` strike, n glyphs of the largest index subtable searched, at
+/// most [`MAX_GLYPH_BYTES`] bytes b and [`MAX_GLYPH_PIXELS`] pixels p
+/// decoded, and the pixels written, plus the k blocks a JPEG's scans code,
+/// and O(s log s) once a face to order its strikes ([`Strikes`]).
 pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Color {
     let mut budget = Budget::GLYPH;
     let color = color_glyph_within(face, glyph, ppem, &mut budget);
@@ -257,20 +257,92 @@ fn has_outline(font: &Font, face: &Face, glyph: u16) -> bool {
     font.table(tag::CFF).is_some() || font.table(tag::CFF2).is_some()
 }
 
-/// Strike indices in the order to try them for `ppem`: those at or above
-/// it, nearest first, then the rest, largest first; strikes of ppem 0,
-/// which cannot scale, are left out. O(s log s) for s strikes.
-fn strike_order(sizes: impl Iterator<Item = (u32, u16)>, ppem: f32) -> Vec<(u32, u16)> {
-    let mut sizes: Vec<(u32, u16)> = sizes.filter(|&(_, size)| size > 0).collect();
-    // A stable sort keeps the table's order among equal sizes.
-    sizes.sort_by_key(|&(_, size)| {
-        if f32::from(size) >= ppem {
-            (0, i32::from(size))
-        } else {
-            (1, -i32::from(size))
+/// A face's colour strikes that parse, of ppem above 0, which can scale,
+/// ordered by size once for every draw ([`Face::color_strikes`]):
+/// `CBLC`'s when it and `CBDT` parse, and `sbix`'s.
+pub(crate) struct Strikes {
+    cbdt: Sizes,
+    sbix: Sizes,
+}
+
+impl Strikes {
+    /// The face's strikes, ordered. O(s log s) for s strikes.
+    pub(crate) fn of(face: &Face) -> Strikes {
+        let font = face.font();
+        let cbdt = match (font.table(tag::CBLC), font.table(tag::CBDT)) {
+            (Some(cblc), Some(cbdt)) => match (Eblc::parse(cblc), Ebdt::parse(cbdt)) {
+                (Ok(cblc), Ok(_)) => Sizes::new((0..cblc.strike_count()).filter_map(|index| {
+                    let strike = cblc.strike(index).ok()?;
+                    Some((index as u32, u16::from(strike.ppem_y)))
+                })),
+                _ => Sizes::default(),
+            },
+            _ => Sizes::default(),
+        };
+        let sbix = match font
+            .table(tag::SBIX)
+            .map(|data| Sbix::parse(data, face.glyph_count))
+        {
+            Some(Ok(table)) => Sizes::new(
+                (0..table.strike_count())
+                    .filter_map(|index| Some((index as u32, table.strike(index).ok()?.ppem))),
+            ),
+            _ => Sizes::default(),
+        };
+        Strikes { cbdt, sbix }
+    }
+}
+
+/// One table's strikes by size: their indices, sorted by size and then by
+/// their order in the table, and each distinct size with the position of
+/// its first strike among them.
+#[derive(Default)]
+struct Sizes {
+    indices: Box<[u32]>,
+    groups: Box<[(u16, u32)]>,
+}
+
+impl Sizes {
+    /// `strikes`, each an index and its size, without those of size 0.
+    /// O(s log s) for s strikes.
+    fn new(strikes: impl Iterator<Item = (u32, u16)>) -> Sizes {
+        let mut sorted: Vec<(u16, u32)> = strikes
+            .filter(|&(_, size)| size > 0)
+            .map(|(index, size)| (size, index))
+            .collect();
+        sorted.sort_unstable();
+        let mut groups: Vec<(u16, u32)> = Vec::new();
+        for (at, &(size, _)) in sorted.iter().enumerate() {
+            if groups.last().is_none_or(|&(last, _)| last != size) {
+                groups.push((size, at as u32));
+            }
         }
-    });
-    sizes
+        Sizes {
+            indices: sorted.iter().map(|&(_, index)| index).collect(),
+            groups: groups.into(),
+        }
+    }
+
+    /// Strike indices, each with its size, in the order to try them for
+    /// `ppem`: those at or above it, nearest first, then the rest, largest
+    /// first, those of one size in table order. O(log z) to start, then
+    /// O(1) a strike, for z distinct sizes.
+    fn order(&self, ppem: f32) -> impl Iterator<Item = (u32, u16)> + '_ {
+        let split = self
+            .groups
+            .partition_point(|&(size, _)| f32::from(size) < ppem);
+        let groups = (split..self.groups.len()).chain((0..split).rev());
+        groups.flat_map(move |group| {
+            let (size, start) = self.groups[group];
+            let end = self
+                .groups
+                .get(group + 1)
+                .map_or(self.indices.len(), |&(_, next)| next as usize);
+            self.indices[start as usize..end]
+                .iter()
+                .map(move |&index| (index, size))
+        })
+    }
 }
 
 /// An image decoded at its own size.
@@ -344,9 +416,9 @@ fn scaled(decoded: &Decoded, scale: [f32; 2]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width as u32, height as u32, pixels))
 }
 
-/// `glyph` from `CBDT`. O(s × (log r + n) + s log s + b + p) for s
-/// strikes, r index records per strike, n glyphs of the largest index
-/// subtable searched, and b bytes and p pixels decoded.
+/// `glyph` from `CBDT`. O(s × (log r + n) + b + p) for s strikes, r index
+/// records per strike, n glyphs of the largest index subtable searched,
+/// and b bytes and p pixels decoded.
 fn cbdt_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found {
     let font = face.font();
     let (Some(cblc), Some(cbdt)) = (font.table(tag::CBLC), font.table(tag::CBDT)) else {
@@ -355,12 +427,8 @@ fn cbdt_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found 
     let (Ok(cblc), Ok(cbdt)) = (Eblc::parse(cblc), Ebdt::parse(cbdt)) else {
         return Found::Absent;
     };
-    let sizes = (0..cblc.strike_count()).filter_map(|index| {
-        let strike = cblc.strike(index).ok()?;
-        Some((index as u32, u16::from(strike.ppem_y)))
-    });
     let mut found = Found::Absent;
-    for (index, _) in strike_order(sizes, ppem) {
+    for (index, _) in face.color_strikes().cbdt.order(ppem) {
         let strike = cblc.strike(index as usize).expect("ordered strikes parse");
         let location = match cblc.locate(&strike, glyph) {
             Ok(Some(location)) => location,
@@ -414,8 +482,8 @@ fn cbdt_record(
     })
 }
 
-/// `glyph` from `sbix`. O(s log s + b + p) for s strikes, and b bytes and
-/// p pixels decoded.
+/// `glyph` from `sbix`. O(s + b + p) for s strikes, and b bytes and p
+/// pixels decoded.
 fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found {
     let font = face.font();
     let Some(Ok(table)) = font
@@ -424,12 +492,8 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found 
     else {
         return Found::Absent;
     };
-    let sizes = (0..table.strike_count()).filter_map(|index| {
-        let strike = table.strike(index).ok()?;
-        Some((index as u32, strike.ppem))
-    });
     let mut found = Found::Absent;
-    for (index, strike_ppem) in strike_order(sizes, ppem) {
+    for (index, strike_ppem) in face.color_strikes().sbix.order(ppem) {
         let strike = table.strike(index as usize).expect("ordered strikes parse");
         let record = match strike.image(glyph) {
             Ok(Some(record)) => record,

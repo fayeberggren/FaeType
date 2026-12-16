@@ -112,6 +112,9 @@ pub struct Face {
     /// The forms its glyphs take besides outlines, found on the first
     /// glyph drawn through the atlas.
     formats: OnceLock<crate::atlas::Formats>,
+    /// Its colour bitmap strikes by size, ordered on the first colour
+    /// bitmap drawn.
+    strikes: OnceLock<crate::bitmap::Strikes>,
 }
 
 /// Where the tables outlines and metrics read lie in the face's bytes.
@@ -311,6 +314,7 @@ impl Face {
             base: OnceLock::new(),
             svg: OnceLock::new(),
             formats: OnceLock::new(),
+            strikes: OnceLock::new(),
         })
     }
 
@@ -342,6 +346,13 @@ impl Face {
     /// the first call. O(as for [`crate::atlas::Formats`]'s reading) once.
     pub(crate) fn formats(&self) -> &crate::atlas::Formats {
         self.formats.get_or_init(|| crate::atlas::Formats::of(self))
+    }
+
+    /// The face's colour bitmap strikes, ordered by size on the first
+    /// call. O(s log s) once for s strikes.
+    pub(crate) fn color_strikes(&self) -> &crate::bitmap::Strikes {
+        self.strikes
+            .get_or_init(|| crate::bitmap::Strikes::of(self))
     }
 
     /// Its number among the faces of the process, which its log lines

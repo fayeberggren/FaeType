@@ -336,6 +336,49 @@ fn chooses_the_nearest_strike_at_or_above_the_size_else_the_largest() {
 }
 
 #[test]
+fn orders_strikes_once_as_the_nearest_at_or_above_then_the_largest() {
+    // The rule as a stable sort: those at or above ppem, nearest first,
+    // then the rest, largest first, each size's in table order, and those
+    // of size 0 left out.
+    let rule = |strikes: &[(u32, u16)], ppem: f32| {
+        let mut sorted: Vec<(u32, u16)> = strikes
+            .iter()
+            .copied()
+            .filter(|&(_, size)| size > 0)
+            .collect();
+        sorted.sort_by_key(|&(_, size)| {
+            if f32::from(size) >= ppem {
+                (0, i32::from(size))
+            } else {
+                (1, -i32::from(size))
+            }
+        });
+        sorted
+    };
+    const SIZES: [u16; 8] = [0, 8, 16, 16, 20, 32, 64, 160];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    for _ in 0..500 {
+        let count = next(24) as u32;
+        let strikes: Vec<(u32, u16)> = (0..count)
+            .map(|index| (index, SIZES[next(8) as usize]))
+            .collect();
+        let sizes = Sizes::new(strikes.iter().copied());
+        for ppem in [
+            0.5, 7.9, 8.0, 8.1, 16.0, 18.0, 20.0, 31.5, 64.0, 100.0, 160.0, 200.0,
+        ] {
+            let order: Vec<(u32, u16)> = sizes.order(ppem).collect();
+            assert_eq!(order, rule(&strikes, ppem), "{strikes:?} at {ppem}");
+        }
+    }
+}
+
+#[test]
 fn skips_records_that_fail_while_other_strikes_still_draw() {
     let mut corrupt = solid(4, 4, GREEN);
     let last = corrupt.len() - 20;
