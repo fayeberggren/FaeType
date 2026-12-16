@@ -1235,10 +1235,12 @@ fn steep<const RIGHT: bool, const DOWN: bool, W: Walked>(
     let step = UNIT * slope.adx;
     let mut left = whole;
     while left > 0 {
+        // A distance below 0, which only a walk past the extent or with a
+        // remainder past its dy has, crosses at once.
         let plain = if step == 0 {
             left
         } else {
-            (cursor.d / step).min(left)
+            (cursor.d / step).clamp(0, left)
         };
         if plain >= PLAIN_RUN {
             plain_rows::<RIGHT, DOWN>(&mut cursor, plain, slope, rows, cells);
@@ -2318,6 +2320,26 @@ pub mod tests {
                 255.0 * area
             );
         }
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "a walk past the extent overflows, which debug assertions panic on"
+    )]
+    fn ends_a_steep_walk_past_its_extent() {
+        // A line of 2³⁰ units, higher than wide, through 4 rows: its
+        // distances wrap 32 bits and fall below 0, and its walk ends within
+        // its rows.
+        let line = Line {
+            x0: 0,
+            y0: -(1 << 29),
+            x1: 1001,
+            y1: 1 << 29,
+        };
+        let walk = Walk::new(&line, [0, 0], 4).expect("the line crosses the rows");
+        let mut cells = vec![0; 64 * 4];
+        accumulate(&walk, 64, &mut cells);
     }
 
     #[test]
