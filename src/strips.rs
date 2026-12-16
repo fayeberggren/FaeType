@@ -59,11 +59,11 @@ pub struct Span {
 const TILE_SHIFT: u32 = (TILE * UNIT as u32).trailing_zeros();
 const SUPERSAMPLED_TILE_SHIFT: u32 = (TILE * SUPERSAMPLE * UNIT as u32).trailing_zeros();
 
-/// A line's hit on one tile row: the row then the first column it touches
-/// there, in a key, its last column, the cover it adds over the row,
-/// signed, in raster units, and its walk's index in [`Tiling`]'s clips,
-/// its own in the order of binning, [`NO_WALK`] for a horizontal line,
-/// which has none.
+/// A line's hit on one tile row: its dense tile index `row * columns + first`
+/// in `key`, its last tile index `row * columns + last` in `last`, the cover
+/// it adds over the row, signed, in raster units, and its walk's index in
+/// [`Tiling`]'s clips, its own in the order of binning, [`NO_WALK`] for a
+/// horizontal line, which has none.
 #[derive(Clone, Copy, Debug, Default)]
 struct Hit {
     key: u32,
@@ -100,17 +100,18 @@ pub struct Tiling {
     /// Each hit's walk, at its index in the order of binning, relative to
     /// its tile row's left end; a horizontal line's is left as it was.
     clips: Vec<Walk>,
+    /// Reusable bucket counts for [`radix_sort`], avoiding stack zeroing of
+    /// [`BUCKETS`] counters on every build.
+    counts: Vec<u32>,
 }
 
 /// A raster's tiles as binning keys them: `shift` the bits of a tile's
-/// side in raster units, `columns` and `rows` of tiles, and the bits of
-/// the hits' keys a column takes.
+/// side in raster units, and `columns` and `rows` of tiles.
 #[derive(Clone, Copy)]
 struct Grid {
     shift: u32,
     columns: u32,
     rows: u32,
-    bits: u32,
 }
 
 impl Grid {
@@ -125,9 +126,10 @@ impl Grid {
     /// way, adding `cover`, its walk `walk`. O(1).
     #[inline(always)]
     fn hit(self, row: i32, a: u32, b: u32, cover: i32, walk: u32) -> Hit {
+        let base = row as u32 * self.columns;
         Hit {
-            key: (row as u32) << self.bits | a.min(b),
-            last: a.max(b),
+            key: base + a.min(b),
+            last: base + a.max(b),
             cover,
             walk,
         }
@@ -188,9 +190,10 @@ fn bin_within<const SHIFT: u32>(
                     return Err((index, n));
                 };
                 let (a, b) = (grid.column(x0), grid.column(x1));
-                let walk = if ya == yb { NO_WALK } else { n as u32 };
-                *hit = grid.hit(row, a, b, y1 - y0, walk);
-                if walk != NO_WALK {
+                if ya == yb {
+                    *hit = grid.hit(row, a, b, 0, NO_WALK);
+                } else {
+                    *hit = grid.hit(row, a, b, y1 - y0, n as u32);
                     let up = y1 < y0;
                     let (xa, xb) = if up { (x1, x0) } else { (x0, x1) };
                     let oy = row << SHIFT;
@@ -371,7 +374,7 @@ fn x_at(xa: i32, ya: i32, xb: i32, yb: i32, y: i32) -> (i32, i32) {
     // checks for neither zero nor overflow.
     let (dx, dy) = (
         i64::from(xb) - i64::from(xa),
-        i64::from(ya.abs_diff(yb)).max(1),
+        (i64::from(yb) - i64::from(ya)).max(1),
     );
     let offset = (i64::from(y) - i64::from(ya)) * dx;
     (
@@ -435,31 +438,38 @@ impl Tiling {
         if columns == 0 || rows == 0 {
             return;
         }
-        let bits = self::bits(columns - 1);
         let grid = Grid {
             shift,
             columns,
             rows,
-            bits,
         };
         self.count = bin(lines, grid, &mut self.hits, &mut self.clips);
-        // The greatest key: within MAX_RASTER a side, tile rows and
-        // columns take at most 16 bits each, so it fits 32.
-        let max = (rows - 1) << bits | (columns - 1);
-        radix_sort(&mut self.hits, &mut self.sorted, self.count, max);
-        self.merge(shift, bits);
+        // The greatest dense key: within MAX_RASTER a side, at most
+        // 1.024 × 1.024 − 1 (20 bits).
+        let max = rows * columns - 1;
+        radix_sort(
+            &mut self.hits,
+            &mut self.sorted,
+            &mut self.counts,
+            self.count,
+            max,
+        );
+        self.merge(shift, columns);
     }
 
     /// Merges the sorted hits' touching runs of each tile row into strips,
     /// fills the gaps between them, and gathers each strip's walks, moved
-    /// to its corner, `shift` and `bits` as [`bin`] took them. A gap's
+    /// to its corner, `shift` and `columns` as [`bin`] took them. A gap's
     /// winding is the covers of the hits left of it summed over the row,
     /// divided by a tile's side. O(h + s) for h hits and s strips and spans.
-    fn merge(&mut self, shift: u32, bits: u32) {
+    fn merge(&mut self, shift: u32, columns: u32) {
         let hits = &self.hits[..self.count];
         let Some(head) = hits.first() else {
             return;
         };
+        let mut row = head.key / columns;
+        let mut row_start = row * columns;
+        let mut row_end = row_start + columns - 1;
         let mut open = Open {
             key: head.key,
             last: head.last,
@@ -470,41 +480,51 @@ impl Tiling {
         // The column after the strip closed last: in the open one's row
         // where it has any covers before it, as a filled gap needs.
         let mut end = 0;
-        let low = (1 << bits) - 1;
-        // The greatest key in the open strip's row.
-        let mut row_end = open.key | low;
         for (at, hit) in hits.iter().enumerate() {
             // A hit past the open strip's row, or past the column after its
             // last, starts another strip.
-            if hit.key > row_end || hit.key & low > open.last + 1 {
+            if hit.key > row_end || hit.key > open.last + 1 {
                 end = open.close(
                     shift,
-                    bits,
+                    row,
+                    row_start,
                     self.rule,
                     end,
                     at,
                     &mut self.strips,
                     &mut self.spans,
                 );
+                let same_row = hit.key <= row_end;
+                if !same_row {
+                    if hit.key <= row_end + columns {
+                        row += 1;
+                        row_start += columns;
+                        row_end += columns;
+                    } else {
+                        row = hit.key / columns;
+                        row_start = row * columns;
+                        row_end = row_start + columns - 1;
+                    }
+                }
                 open = Open {
                     key: hit.key,
                     last: hit.last,
                     hits: at as u32,
-                    before: if hit.key <= row_end {
+                    before: if same_row {
                         open.before + open.cover
                     } else {
                         0
                     },
                     cover: 0,
                 };
-                row_end = hit.key | low;
             }
             open.last = open.last.max(hit.last);
             open.cover += i64::from(hit.cover);
         }
         open.close(
             shift,
-            bits,
+            row,
+            row_start,
             self.rule,
             end,
             hits.len(),
@@ -513,11 +533,12 @@ impl Tiling {
         );
         // Each strip's walks in turn, its range of hits until now.
         self.walks.reserve(hits.len());
+        let clips = &self.clips[..self.count];
         for strip in &mut self.strips {
             let ox = (strip.column << shift) as i32;
             let start = self.walks.len() as u32;
             for hit in &hits[strip.walks.start as usize..strip.walks.end as usize] {
-                if let Some(walk) = self.clips.get(hit.walk as usize) {
+                if let Some(walk) = clips.get(hit.walk as usize) {
                     // Copied once there is room for it, then shifted to
                     // the strip's corner.
                     self.walks.extend_from_slice(std::slice::from_ref(walk));
@@ -624,10 +645,9 @@ pub fn fill_work(
     CROSSING * tiling.count as u64 + tiles * resolve_work(TILE, TILE, supersample)
 }
 
-/// A strip as [`Tiling::merge`] gathers it: its key, its tile row then
-/// first column as [`bin`] keys them, its last column, its first hit, and
-/// the covers of the hits before it in its row and of its own, in raster
-/// units.
+/// A strip as [`Tiling::merge`] gathers it: its first and last dense keys
+/// (`row * columns + col`) as [`bin`] keys them, its first hit, and the
+/// covers of the hits before it in its row and of its own, in raster units.
 struct Open {
     key: u32,
     last: u32,
@@ -637,24 +657,25 @@ struct Open {
 }
 
 impl Open {
-    /// Ends it before hit `hits`, a tile's side `1 << shift` raster units
-    /// and its column `bits` bits of its key: pushes it to `strips`, from
-    /// the winding of the gap before it, its range of hits as its walks,
-    /// and the gap, from column `end`, to `spans` when `rule` fills it;
-    /// returns the column after it. O(1).
+    /// Ends it before hit `hits`, on tile `row` starting at dense key
+    /// `row_start`, a tile's side `1 << shift` raster units: pushes it to
+    /// `strips`, from the winding of the gap before it, its range of hits as
+    /// its walks, and the gap, from column `end`, to `spans` when `rule`
+    /// fills it; returns the column after it. O(1).
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn close(
         &self,
         shift: u32,
-        bits: u32,
+        row: u32,
+        row_start: u32,
         rule: FillRule,
         end: u32,
         hits: usize,
         strips: &mut Vec<Strip>,
         spans: &mut Vec<Span>,
     ) -> u32 {
-        let (row, first) = (self.key >> bits, self.key & ((1 << bits) - 1));
+        let first = self.key - row_start;
         // The covers before it over a tile's side, rounded toward zero as
         // a division rounds: only a strip after another in its row has
         // any, so a filled gap has a strip on either side.
@@ -670,11 +691,11 @@ impl Open {
         strips.push(Strip {
             row,
             column: first,
-            tiles: self.last - first + 1,
+            tiles: self.last - self.key + 1,
             winding,
             walks: self.hits..hits as u32,
         });
-        self.last + 1
+        self.last - row_start + 1
     }
 }
 
@@ -691,16 +712,22 @@ fn filled(winding: i32, rule: FillRule) -> bool {
 const BUCKETS: usize = 1 << 11;
 
 /// Sorts the first `n` of `hits` by their keys, none past `max`, stably,
-/// in a least-significant-digit radix sort through `scratch`, in the
-/// fewest passes whose digits, of equal width, take at most 8 bits, or up
-/// to 11 where their buckets number at most 8 for each hit, so that the
-/// counts' prefix sums cost about what a pass over the hits saves. Only
-/// the buckets up to the greatest digit of a key up to `max` are counted,
-/// and a pass whose digit all the hits share leaves their order. Either
-/// vector may grow, and either may come to hold the other's allocation.
-/// O(n) for n hits: each pass takes O(n + b) for its b buckets, at most
-/// 256 or 8 for each hit.
-fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>, n: usize, max: u32) {
+/// in a least-significant-digit radix sort through `scratch` and reusable
+/// `counts`, in the fewest passes whose digits, of equal width, take at most
+/// 8 bits, or up to 11 where their buckets number at most 8 for each hit, so
+/// that the counts' prefix sums cost about what a pass over the hits saves.
+/// Only the buckets up to the greatest digit of a key up to `max` are
+/// counted, and a pass whose digit all the hits share leaves their order.
+/// Either vector may grow, and either may come to hold the other's
+/// allocation. O(n) for n hits: each pass takes O(n + b) for its b buckets,
+/// at most 256 or 8 for each hit.
+fn radix_sort(
+    hits: &mut Vec<Hit>,
+    scratch: &mut Vec<Hit>,
+    counts: &mut Vec<u32>,
+    n: usize,
+    max: u32,
+) {
     let key_bits = bits(max);
     if n < 2 || key_bits == 0 {
         return;
@@ -708,30 +735,24 @@ fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>, n: usize, max: u32) {
     if scratch.len() < n {
         scratch.resize(n, Hit::default());
     }
+    if counts.len() < BUCKETS {
+        counts.resize(BUCKETS, 0);
+    }
     let widest = (8 * n).ilog2().clamp(8, BUCKETS.ilog2());
     let passes = key_bits.div_ceil(widest);
-    let width = key_bits.div_ceil(passes);
-    // Within the buckets, as its digits are, so counting needs no check.
-    let mask = ((1 << width) - 1) & (BUCKETS as u32 - 1);
-    let mut counts = [0u32; BUCKETS];
-    for pass in 0..passes {
-        let shift = pass * width;
-        let digit = |hit: &Hit| ((hit.key >> shift) & mask) as usize;
-        let used = ..(max >> shift).min(mask) as usize + 1;
-        counts[used].fill(0);
+    if passes == 1 {
+        let used = max as usize + 1;
+        let buckets = &mut counts[..BUCKETS];
+        buckets[..used].fill(0);
         let (from, to) = (&hits[..n], &mut scratch[..n]);
         for hit in from {
-            counts[digit(hit)] += 1;
+            buckets[hit.key as usize & (BUCKETS - 1)] += 1;
         }
-        // All hits share a digit exactly when the first one's counts them
-        // all.
-        if counts[digit(&from[0])] as usize == n {
-            continue;
+        if buckets[from[0].key as usize & (BUCKETS - 1)] as usize == n {
+            return;
         }
-        // Each count becomes the sum of those before it, in fours, which
-        // the compiler unrolls.
         let mut sum = 0;
-        let mut fours = counts[used].chunks_exact_mut(4);
+        let mut fours = buckets[..used].chunks_exact_mut(4);
         for four in &mut fours {
             for count in four {
                 (*count, sum) = (sum, sum + *count);
@@ -741,7 +762,45 @@ fn radix_sort(hits: &mut Vec<Hit>, scratch: &mut Vec<Hit>, n: usize, max: u32) {
             (*count, sum) = (sum, sum + *count);
         }
         for hit in from {
-            let at = &mut counts[digit(hit)];
+            let at = &mut buckets[hit.key as usize & (BUCKETS - 1)];
+            to[*at as usize] = *hit;
+            *at += 1;
+        }
+        std::mem::swap(hits, scratch);
+        return;
+    }
+    let width = key_bits.div_ceil(passes);
+    // Within the buckets, as its digits are, so counting needs no check.
+    let mask = ((1 << width) - 1) & (BUCKETS as u32 - 1);
+    let buckets = &mut counts[..BUCKETS];
+    for pass in 0..passes {
+        let shift = pass * width;
+        let digit = |hit: &Hit| ((hit.key >> shift) & mask) as usize;
+        let used = ..(max >> shift).min(mask) as usize + 1;
+        buckets[used].fill(0);
+        let (from, to) = (&hits[..n], &mut scratch[..n]);
+        for hit in from {
+            buckets[digit(hit)] += 1;
+        }
+        // All hits share a digit exactly when the first one's counts them
+        // all.
+        if buckets[digit(&from[0])] as usize == n {
+            continue;
+        }
+        // Each count becomes the sum of those before it, in fours, which
+        // the compiler unrolls.
+        let mut sum = 0;
+        let mut fours = buckets[used].chunks_exact_mut(4);
+        for four in &mut fours {
+            for count in four {
+                (*count, sum) = (sum, sum + *count);
+            }
+        }
+        for count in fours.into_remainder() {
+            (*count, sum) = (sum, sum + *count);
+        }
+        for hit in from {
+            let at = &mut buckets[digit(hit)];
             to[*at as usize] = *hit;
             *at += 1;
         }
@@ -1094,7 +1153,13 @@ mod tests {
             hit(0, 7, 5),
         ];
         let n = hits.len();
-        radix_sort(&mut hits, &mut Vec::new(), n, 3 << 9 | 0x1ff);
+        radix_sort(
+            &mut hits,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            n,
+            3 << 9 | 0x1ff,
+        );
         let keys: Vec<(u32, u32, u32)> = hits
             .iter()
             .map(|hit| (hit.key >> 9, hit.key & 0x1ff, hit.walk))
