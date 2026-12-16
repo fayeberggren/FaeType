@@ -725,20 +725,20 @@ fn entry(xa: i32, ya: i32, xb: i32, yb: i32, y: i32) -> (i32, i32) {
 /// it ends. O(c) for c cells crossed.
 #[inline(always)]
 pub fn accumulate(walk: &Walk, stride: i32, cells: &mut [i32]) {
-    walk_cells(walk, walk.tag & Walk::UP == 0, stride, cells);
+    walk_cells(walk, walk.tag & Walk::UP == 0, &Row::new(stride), cells);
 }
 
 /// [`accumulate`] of `line` walked whole ([`Walk::whole`]), as a batch's
 /// line is. O(c) for c cells crossed.
 #[inline(always)]
-fn accumulate_line(line: &Line, stride: i32, cells: &mut [i32]) {
+fn accumulate_line(line: &Line, row: &Row, cells: &mut [i32]) {
     let down = line.y1 >= line.y0;
     let ends = if down {
         [line.x0, line.y0, line.x1, line.y1]
     } else {
         [line.x1, line.y1, line.x0, line.y0]
     };
-    walk_cells(Whole(ends), down, stride, cells);
+    walk_cells(Whole(ends), down, row, cells);
 }
 
 /// Where the walk functions read a walk's fields: a [`Walk`] in memory,
@@ -794,17 +794,12 @@ impl Walked for Whole {
 /// [`accumulate`] of `walk`, `down` when it runs down. O(c) for c cells
 /// crossed.
 #[inline(always)]
-fn walk_cells<W: Walked>(walk: W, down: bool, stride: i32, cells: &mut [i32]) {
+fn walk_cells<W: Walked>(walk: W, down: bool, row: &Row, cells: &mut [i32]) {
     let [xa, ya, xb, yb] = walk.ends();
     let Some(dy) = NonZeroU32::new((yb - ya).max(0) as u32) else {
         return;
     };
     let dx = xb - xa;
-    let row = Row {
-        stride,
-        columns: stride.max(0),
-        inner: (stride.max(1) - 1) as u32,
-    };
     match (dx, down) {
         (0, down) if walk.start()[1] == 0 => match down {
             true => vertical::<true, W>(walk, row, cells),
@@ -827,6 +822,16 @@ struct Row {
 }
 
 impl Row {
+    /// A job's rows `stride` cells apart. O(1).
+    #[inline(always)]
+    fn new(stride: i32) -> Row {
+        Row {
+            stride,
+            columns: stride.max(0),
+            inner: (stride.max(1) - 1) as u32,
+        }
+    }
+
     /// Adds `area` to column `col` of the row starting at cell `at` and
     /// `rest` to the column after it, or subtracts them for a walk that
     /// runs up, each as [`Row::add`] adds it. O(1).
@@ -962,7 +967,8 @@ fn piece_area(rise: i32, width: i32, r1: i32, r23: i32) -> i32 {
 /// it runs down: each row's piece adds its rise times the distance to the
 /// right edge, exactly, the same for each whole row. O(r) for r rows.
 #[inline(never)]
-fn vertical<const DOWN: bool, W: Walked>(walk: W, row: Row, cells: &mut [i32]) {
+fn vertical<const DOWN: bool, W: Walked>(walk: W, row: &Row, cells: &mut [i32]) {
+    let row = *row;
     let [x, _, y] = walk.start();
     let end = walk.end_y();
     let col = x >> 8;
@@ -1014,7 +1020,7 @@ fn sloped<const RIGHT: bool, const DOWN: bool, W: Walked>(
     walk: W,
     dx: i32,
     dy: NonZeroU32,
-    rows: Row,
+    rows: &Row,
     cells: &mut [i32],
 ) {
     let adx = if RIGHT { dx } else { -dx };
@@ -1214,9 +1220,10 @@ fn steep<const RIGHT: bool, const DOWN: bool, W: Walked>(
     walk: W,
     mut cursor: Cursor,
     slope: &Slope,
-    rows: Row,
+    rows: &Row,
     cells: &mut [i32],
 ) {
+    let rows = *rows;
     let (first, whole, last) = rises(walk);
     if one_cell::<DOWN, W>(walk, cursor, (first, whole, last), slope, rows, cells) {
         return;
@@ -1359,9 +1366,10 @@ fn shallow<const RIGHT: bool, const DOWN: bool, W: Walked>(
     walk: W,
     mut cursor: Cursor,
     slope: &Slope,
-    rows: Row,
+    rows: &Row,
     cells: &mut [i32],
 ) {
+    let rows = *rows;
     let (first, whole, last) = rises(walk);
     if one_cell::<DOWN, W>(walk, cursor, (first, whole, last), slope, rows, cells) {
         return;
@@ -1964,8 +1972,9 @@ impl CpuRasterizer {
         if !lines.is_empty() {
             accumulate_lines(lines, cells_per_row, cells);
         }
+        let row = Row::new(cells_per_row);
         for walk in walks {
-            accumulate(walk, cells_per_row, cells);
+            walk_cells(walk, walk.tag & Walk::UP == 0, &row, cells);
         }
         self.resolve(job, out, stride);
     }
@@ -2001,8 +2010,9 @@ impl CpuRasterizer {
 /// crossed.
 #[inline(never)]
 fn accumulate_lines(lines: &[Line], stride: i32, cells: &mut [i32]) {
+    let row = Row::new(stride);
     for line in lines {
-        accumulate_line(line, stride, cells);
+        accumulate_line(line, &row, cells);
     }
 }
 
