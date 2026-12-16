@@ -2343,6 +2343,25 @@ pub mod tests {
     }
 
     #[test]
+    fn starts_from_cleared_cells_after_a_job_that_stopped() {
+        let lines = circle(8.0, 8.0, 6.0, 24, true, 1);
+        let fill = |cpu: &mut CpuRasterizer, out: &mut [u8]| {
+            cpu.fill(16, 16, FillRule::NonZero, false, 0, &lines, [0, 0], out, 16);
+        };
+        // A coverage buffer too short for the job stops it after its
+        // accumulation, its cells not cleared by a resolve.
+        let mut cpu = CpuRasterizer::default();
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fill(&mut cpu, &mut [0; 10]);
+        }));
+        assert!(stopped.is_err());
+        let (mut got, mut expected) = (vec![0; 256], vec![0; 256]);
+        fill(&mut cpu, &mut got);
+        fill(&mut CpuRasterizer::default(), &mut expected);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
     fn ends_a_shallow_walk_past_its_extent() {
         // A line of 2²⁴ units, which `push_line` would split, wider than
         // high, through 4 rows: its rows' 256 dy wraps 32 bits, and it ends
