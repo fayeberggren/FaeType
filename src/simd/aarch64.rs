@@ -20,7 +20,9 @@
 //! that byte fills all 16, which the second 8 leave when 0 too.
 //!
 //! A supersampled row adds its four subrows' coverage lane by lane, then
-//! each pixel's four lanes by pairwise adds. A row's last pixels, fewer
+//! each pixel's four lanes by pairwise adds; a pixel whose cells are all 0
+//! takes 4 times the coverage of its subrows' sums, kept since the sums
+//! last moved. A row's last pixels, fewer
 //! than a step's worth, run as one more step padded with zeros, whose
 //! extra lanes are dropped.
 
@@ -306,6 +308,7 @@ fn neon_store8(out: &mut [u8], bytes: uint8x8_t) {
 #[target_feature(enable = "neon")]
 fn neon_supersampled_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: i32) {
     let mut carries = [vdupq_n_s32(start); 4];
+    let mut filled = vshlq_n_s32::<2>(neon_fill::<EVEN_ODD>(carries[0]));
     let mut subrows = subrows(cells, 16);
     let mut bytes = out.chunks_exact_mut(4);
     for bytes in &mut bytes {
@@ -313,7 +316,7 @@ fn neon_supersampled_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], st
             let cells = chunks.next().expect("16 cells per 4 pixels");
             <&[i32; 16]>::try_from(cells).expect("16 cells")
         });
-        bytes.copy_from_slice(&neon_block::<EVEN_ODD>(block, &mut carries));
+        bytes.copy_from_slice(&neon_block::<EVEN_ODD>(block, &mut carries, &mut filled));
     }
     let rest = bytes.into_remainder();
     if !rest.is_empty() {
@@ -322,28 +325,46 @@ fn neon_supersampled_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], st
             let cells = chunks.remainder();
             padded[..cells.len()].copy_from_slice(cells);
         }
-        let coverage = neon_block::<EVEN_ODD>(padded.each_ref(), &mut carries);
+        let coverage = neon_block::<EVEN_ODD>(padded.each_ref(), &mut carries, &mut filled);
         rest.copy_from_slice(&coverage[..rest.len()]);
     }
 }
 
 /// The coverage bytes of 4 supersampled pixels from their four subrows' 16
-/// cells each, `carries` holding each subrow's sum before them. O(1).
+/// cells each, `carries` holding each subrow's sum before them, and
+/// `filled` the sum of the subrows' coverage of those sums, in every lane:
+/// a pixel whose cells are all 0, which leave the sums as they were, takes
+/// it for each of its four columns. O(1).
 #[target_feature(enable = "neon")]
 fn neon_block<const EVEN_ODD: bool>(
     subrows: [&[i32; 16]; 4],
     carries: &mut [int32x4_t; 4],
+    filled: &mut int32x4_t,
 ) -> [u8; 4] {
-    // `totals[k]` sums the subrows' coverage of pixel k, a lane per cell.
+    // `cells[s][k]`: subrow s's 4 cells of pixel k.
+    let cells = subrows.map(|cells| {
+        // SAFETY: `cells` is 16 readable `i32`s, and the load takes any
+        // alignment.
+        let int32x4x4_t(a, b, c, d) = unsafe { vld1q_s32_x4(cells.as_ptr()) };
+        [a, b, c, d]
+    });
+    // `totals[k]` sums the subrows' coverage of pixel k, a lane per column.
     let mut totals = [vdupq_n_s32(0); 4];
-    for (cells, carry) in subrows.into_iter().zip(carries) {
-        for (total, cells) in totals.iter_mut().zip(cells.chunks_exact(4)) {
-            let cells: &[i32; 4] = cells.try_into().expect("4 cells");
-            // SAFETY: `cells` is 4 readable `i32`s, and the load takes any
-            // alignment.
-            let cells = unsafe { vld1q_s32(cells.as_ptr()) };
-            *total = vaddq_s32(*total, neon_fill::<EVEN_ODD>(neon_sums(cells, carry)));
+    for (k, total) in totals.iter_mut().enumerate() {
+        let any = vorrq_s32(
+            vorrq_s32(cells[0][k], cells[1][k]),
+            vorrq_s32(cells[2][k], cells[3][k]),
+        );
+        if vmaxvq_u32(vreinterpretq_u32_s32(any)) == 0 {
+            *total = *filled;
+            continue;
         }
+        for (subrow, carry) in cells.iter().zip(carries.iter_mut()) {
+            *total = vaddq_s32(*total, neon_fill::<EVEN_ODD>(neon_sums(subrow[k], carry)));
+        }
+        // The last column's lane sums the subrows' coverage of their sums
+        // after the pixel.
+        *filled = vdupq_laneq_s32::<3>(*total);
     }
     let pixels = vpaddq_s32(
         vpaddq_s32(totals[0], totals[1]),
