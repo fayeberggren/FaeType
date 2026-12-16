@@ -741,8 +741,9 @@ fn read_simple_at(
     let contours = data.contours as usize;
     budget.work.charge(contours as u64)?;
     let body = data.body;
-    let header_len = 2 * contours + 2;
-    let header = body.get(..header_len).ok_or(TRUNCATED)?;
+    let Some(ends_bytes) = body.get(..2 * contours) else {
+        return Err(truncated_ends_error(body, contours));
+    };
     if scratch.own_ends.len() < contours {
         scratch.own_ends.resize(contours, 0);
     }
@@ -750,7 +751,7 @@ fn read_simple_at(
     let mut last = 0usize;
     for (slot, end) in scratch.own_ends[..contours]
         .iter_mut()
-        .zip(header[..2 * contours].chunks_exact(2))
+        .zip(ends_bytes.chunks_exact(2))
     {
         let end = usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
         if end <= last {
@@ -764,11 +765,9 @@ fn read_simple_at(
         return Err(Error::Limit("points of a glyph"));
     }
     budget.work.charge(count as u64)?;
-    let instructions = usize::from(u16::from_be_bytes([
-        header[2 * contours],
-        header[2 * contours + 1],
-    ]));
-    let at = header_len + instructions;
+    let instr_bytes = body.get(2 * contours..2 * contours + 2).ok_or(TRUNCATED)?;
+    let instructions = usize::from(u16::from_be_bytes([instr_bytes[0], instr_bytes[1]]));
+    let at = 2 * contours + 2 + instructions;
     if at > body.len() {
         return Err(TRUNCATED);
     }
@@ -781,6 +780,22 @@ fn read_simple_at(
         return Err(TRUNCATED);
     }
     Ok((at, x_size, y_size, count, contours))
+}
+
+/// Returns the error for a simple glyph body shorter than `2 * contours`:
+/// out-of-order ends if the present entries fail ordering first, else
+/// [`TRUNCATED`]. O(c) for c contours.
+#[cold]
+fn truncated_ends_error(body: &[u8], contours: usize) -> Error {
+    let mut last = 0usize;
+    for end in body.chunks_exact(2).take(contours) {
+        let end = usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
+        if end <= last {
+            return Error::Malformed("contour ends out of order");
+        }
+        last = end;
+    }
+    TRUNCATED
 }
 
 /// Writes the `count` flags of the flag stream of `body` at `at` into
@@ -2706,5 +2721,70 @@ pub mod tests {
         let truncated = &simple_glyph(&[vec![(0, 0, true), (0, 1000, true)]], false);
         // Two bytes short, so no padding fills them.
         assert!(decode(&[truncated[..truncated.len() - 2].to_vec()], 0).is_err());
+    }
+
+    #[test]
+    fn checks_contour_order_and_charges_points_before_instruction_length() {
+        // contours = 2, body = 00 05 00 03 (no instruction length): out-of-order
+        // contour ends must report Malformed before checking instruction length.
+        let mut out_of_order = Bytes::default();
+        out_of_order
+            .i16(2)
+            .i16(0)
+            .i16(0)
+            .i16(10)
+            .i16(10)
+            .u16(5)
+            .u16(3);
+        assert_eq!(
+            decode(&[out_of_order.0], 0),
+            Err(Error::Malformed("contour ends out of order"))
+        );
+
+        // contours = 2, body = 00 03 00 05 (all ends present, missing instruction
+        // length): must charge count (6) before failing with TRUNCATED, and fail
+        // with Limit when that charge exceeds the work limit.
+        let mut no_instr = Bytes::default();
+        no_instr.i16(2).i16(0).i16(0).i16(10).i16(10).u16(3).u16(5);
+        let (glyf, loca, hmtx) = tables(&[no_instr.0]);
+        let source = Source {
+            glyf: &glyf,
+            loca: Loca::new(&loca, false, 1).unwrap(),
+            hmtx: Metrics::new(&hmtx, 1).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+
+        let mut out = Vec::new();
+        let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+        let mut work = Work::new(MAX_WORK);
+        assert_eq!(
+            outline(
+                &source,
+                0,
+                &[],
+                &mut Scratch::default(),
+                &mut pen,
+                &mut work,
+            ),
+            Err(TRUNCATED)
+        );
+        // 1 (visit) + 2 (contours) + 6 (points)
+        assert_eq!(work.spent, 9);
+
+        let mut tight = Work::new(8);
+        assert_eq!(
+            outline(
+                &source,
+                0,
+                &[],
+                &mut Scratch::default(),
+                &mut pen,
+                &mut tight,
+            ),
+            Err(Error::Limit("outline work"))
+        );
+        assert_eq!(tight.spent, 9);
     }
 }
