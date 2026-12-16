@@ -367,6 +367,8 @@ fn counted_outline(
         ends: Vec::new(),
         left: Vec::with_capacity(2 * longest + 8),
         right: Vec::with_capacity(2 * longest + 8),
+        fan: Vec::new(),
+        rim: Vec::new(),
         step,
         overflow: false,
     };
@@ -1140,6 +1142,10 @@ struct Outliner {
     /// The sides of the contour being built, kept for the next.
     left: Vec<V>,
     right: Vec<V>,
+    /// A fold's run of crossings and the far ends of its normals, kept
+    /// for the next ([`Outliner::beyond`]).
+    fan: Vec<V>,
+    rim: Vec<V>,
     /// The most points one vertex adds to both sides and the folds before
     /// it: its three turns, and each side's fold of the piece that ends
     /// there. A start or an end with its turn and caps, or a dot, adds no
@@ -1371,7 +1377,8 @@ impl Outliner {
     /// crossing, keeping the triangle short of it, and a contour of the
     /// rectangles' orientation adds the triangle beyond, which the normals
     /// between sweep past the centre of curvature, as SVG 2's stroke, their
-    /// union, holds it. Along a curve, the side its own normals bound is
+    /// union, holds it, one contour for each run of folds of one
+    /// orientation ([`Outliner::beyond`]). Along a curve, the side its own normals bound is
     /// cut further at the curve's normals from points of the chord at equal
     /// steps of its parameter, each cut the same way: ⌈√(e / tol)⌉ steps
     /// for e the distance of the middle normal's far end from its
@@ -1441,6 +1448,14 @@ impl Outliner {
                 continue;
             }
             let mut previous = (from.p, start);
+            // The run of consecutive crossings: their points, the far ends
+            // of the normals about them, and its triangles' orientation.
+            let (mut fan, mut rim) = (std::mem::take(&mut self.fan), std::mem::take(&mut self.rim));
+            let mut positive = false;
+            // The far end of the last normal, which the side takes unless
+            // crossings come on both sides of it: Xₖ, Eₖ₊₁, and Xₖ₊₁ lie
+            // on one normal, so the side between them encloses nothing.
+            let mut pending = None;
             for k in 1..=steps {
                 let next = if k == steps {
                     (to.p, end)
@@ -1450,22 +1465,59 @@ impl Outliner {
                         None => continue,
                     }
                 };
-                if let Some(x) = crossing(previous, next) {
-                    push(side, x);
-                    let (a, b) = (sub(next.1, x), sub(previous.1, x));
-                    let far = if a[0] * b[1] - a[1] * b[0] > 0.0 {
-                        [x, previous.1, next.1]
-                    } else {
-                        [x, next.1, previous.1]
-                    };
-                    self.emit(&far);
+                match crossing(previous, next) {
+                    Some(x) => {
+                        if let Some(far) = pending.take().filter(|_| fan.is_empty()) {
+                            push(side, far);
+                        }
+                        push(side, x);
+                        let (a, b) = (sub(next.1, x), sub(previous.1, x));
+                        let turns = a[0] * b[1] - a[1] * b[0] > 0.0;
+                        if !fan.is_empty() && turns != positive {
+                            self.beyond(&mut fan, &mut rim, positive);
+                        }
+                        if fan.is_empty() {
+                            positive = turns;
+                            rim.push(previous.1);
+                        }
+                        fan.push(x);
+                        rim.push(next.1);
+                    }
+                    None => {
+                        if let Some(far) = pending.take() {
+                            push(side, far);
+                        }
+                        self.beyond(&mut fan, &mut rim, positive);
+                    }
                 }
                 if k < steps {
-                    push(side, next.1);
+                    pending = Some(next.1);
                 }
                 previous = next;
             }
+            self.beyond(&mut fan, &mut rim, positive);
+            (self.fan, self.rim) = (fan, rim);
         }
+    }
+
+    /// Adds the triangles beyond a run of consecutive crossings `fan`, each
+    /// (Xₖ, Eₖ₊₁, Eₖ) for the far ends `rim` of the normals about them, all
+    /// of one orientation, `positive` where it is the other than the
+    /// rectangles', as one contour of the rectangles' orientation, unless
+    /// the run is empty: (X₀ … Xₘ₋₁, Eₘ … E₀), whose winding is their sum,
+    /// since Xₖ and Xₖ₊₁ lie on the normal through Eₖ₊₁. Empties both.
+    /// O(m) for m crossings.
+    fn beyond(&mut self, fan: &mut Vec<V>, rim: &mut Vec<V>, positive: bool) {
+        if fan.is_empty() {
+            return;
+        }
+        fan.extend(rim.iter().rev());
+        if positive {
+            fan.reverse();
+        }
+        self.emit(fan);
+        fan.clear();
+        rim.clear();
     }
 
     /// Appends the points of a cap at `p` along `d` strictly between the
