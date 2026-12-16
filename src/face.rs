@@ -650,6 +650,7 @@ impl Advances<'_> {
 #[derive(Debug, Default)]
 pub struct Scratch {
     glyf: glyf::Scratch,
+    cff: cff::Scratch,
     hints: Hints,
     commands: Vec<Command>,
     polygons: Polygons,
@@ -1240,6 +1241,22 @@ impl FaceInstance {
         out: &mut Vec<Command>,
         limit: u64,
     ) -> Result<Info> {
+        self.outline_with_hints(glyph, transform, true, scratch, out, limit)
+    }
+
+    /// [`FaceInstance::outline_within`], skipping CFF stem-hint collection
+    /// when `collect_hints` is false (as in [`FaceInstance::draw`] under
+    /// [`Mode::None`]). O(min(w, `limit`)).
+    #[inline]
+    fn outline_with_hints(
+        &self,
+        glyph: u16,
+        transform: Transform,
+        collect_hints: bool,
+        scratch: &mut Scratch,
+        out: &mut Vec<Command>,
+        limit: u64,
+    ) -> Result<Info> {
         let face = &self.0.face;
         scratch.work = 0;
         if glyph >= face.glyph_count {
@@ -1273,7 +1290,13 @@ impl FaceInstance {
                     store,
                     scalars: &self.0.cff2,
                 };
-                cff::outline(&source, glyph, &mut scratch.hints, &mut pen, &mut work)
+                let hints = if collect_hints {
+                    Some(&mut scratch.hints)
+                } else {
+                    scratch.hints.clear();
+                    None
+                };
+                cff::outline_into(&source, glyph, hints, &mut scratch.cff, &mut pen, &mut work)
             }
             Outlines::None => Ok(Info {
                 kind: Kind::Cff,
@@ -1413,7 +1436,7 @@ impl FaceInstance {
         out: &mut Vec<Command>,
     ) -> Result<Info> {
         if mode == Mode::None {
-            return self.outline(glyph, transform, scratch, out);
+            return self.outline_with_hints(glyph, transform, false, scratch, out, MAX_WORK);
         }
         let start = out.len();
         let info = self.fitted_outline(glyph, size, mode, scratch, out)?;

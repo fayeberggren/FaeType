@@ -195,8 +195,27 @@ impl<'a> Pen<'a> {
 
     #[inline]
     pub fn cubic_to(&mut self, c0: Point, c1: Point, p: Point) {
-        let map = |p| self.mapping.map(p);
-        self.out.push(Command::Cubic(map(c0), map(c1), map(p)));
+        let command = if self.mapping.identity {
+            let map = |[x, y]: Point| {
+                [
+                    self.mapping.clamp(x + self.mapping.offset[0]) + 0.0,
+                    self.mapping.clamp(y + self.mapping.offset[1]) + 0.0,
+                ]
+            };
+            Command::Cubic(map(c0), map(c1), map(p))
+        } else {
+            let map = |[x, y]: Point| {
+                apply(
+                    &self.mapping.transform,
+                    [
+                        self.mapping.clamp(x + self.mapping.offset[0]),
+                        self.mapping.clamp(y + self.mapping.offset[1]),
+                    ],
+                )
+            };
+            Command::Cubic(map(c0), map(c1), map(p))
+        };
+        self.out.push(command);
     }
 
     /// Closes the open contour, if any.

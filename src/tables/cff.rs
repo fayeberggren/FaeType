@@ -8,12 +8,13 @@
 use super::{Error, Reader, Result, TRUNCATED, from, slice, u16_at, u32_at};
 
 /// An INDEX: `count` objects whose offsets, `size` bytes each, start at
-/// `offsets`.
+/// `offsets`, and whose 1-based object data starts at `data_base + 1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Index {
     pub count: u32,
     size: u8,
     offsets: u32,
+    data_base: u32,
 }
 
 impl Index {
@@ -38,21 +39,34 @@ impl Index {
             .checked_mul(usize::from(size))
             .ok_or(TRUNCATED)?;
         reader.skip(table)?;
+        let data_base = offsets + table - 1;
         let index = Index {
             count,
             size,
-            offsets: offsets as u32,
+            offsets: u32::try_from(offsets).map_err(|_| TRUNCATED)?,
+            data_base: u32::try_from(data_base).map_err(|_| TRUNCATED)?,
         };
-        let end = index.data_start() - 1 + index.offset(data, count)?;
+        let end = data_base + index.offset(data, count)?;
         if end > data.len() {
             return Err(TRUNCATED);
         }
         Ok((index, end))
     }
 
-    /// Where the objects start, the base their 1-based offsets count from.
-    fn data_start(&self) -> usize {
-        self.offsets as usize + (self.count as usize + 1) * usize::from(self.size)
+    /// Pre-sliced offset table and 1-based data tail for fast subroutine
+    /// indexing, together with `(count, size)`. Empty slices when the INDEX
+    /// has no objects or falls past `data`. O(1).
+    pub(crate) fn parts<'a>(&self, data: &'a [u8]) -> (&'a [u8], &'a [u8], u32, u8) {
+        if self.count == 0 {
+            return (&[], &[], 0, 0);
+        }
+        let table_len = (self.count as usize + 1) * usize::from(self.size);
+        let offsets = self.offsets as usize;
+        let base = self.data_base as usize;
+        match (data.get(offsets..offsets + table_len), data.get(base..)) {
+            (Some(offsets), Some(tail)) => (offsets, tail, self.count, self.size),
+            _ => (&[], &[], 0, 0),
+        }
     }
 
     fn offset(&self, data: &[u8], index: u32) -> Result<usize> {
@@ -98,7 +112,7 @@ impl Index {
         if end < start {
             return Err(Error::Malformed("INDEX offsets out of order"));
         }
-        slice(data, self.data_start() - 1 + start, end - start)
+        slice(data, self.data_base as usize + start, end - start)
     }
 }
 
@@ -771,6 +785,7 @@ pub mod tests {
                 count: 10,
                 size: 1,
                 offsets: 0,
+                data_base: 10,
             },
             charset,
             ..Cff::default()
