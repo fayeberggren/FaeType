@@ -197,7 +197,9 @@ impl SvgDocument {
     /// Draws the document into the device pixels `area`, its CSS pixels
     /// mapped to device pixels by `transform`, each fill and clip within
     /// the fill-work limit of the area's longer side
-    /// ([`paint::max_fill_work`]). O(e + s + o × p) for e elements and s
+    /// ([`paint::max_fill_work`]) and the whole picture, its compilation's
+    /// work among it, within that size's picture limit
+    /// ([`paint::max_work`]). O(e + s + o × p) for e elements and s
     /// path segments drawn, and o ops each covering p pixels.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
         let (compiled, size) = self.compile_document(transform, area, false)?;
@@ -269,10 +271,11 @@ impl SvgDocument {
     /// `em` units square, with CPAL `palette` and the text's `foreground`
     /// colour, its units mapped to device pixels by `transform`, each fill
     /// and clip within the fill-work limit of the pixels per em it draws
-    /// at ([`paint::max_fill_work`]). Returns the picture, the device
-    /// pixel of its top-left corner, and whether a `currentColor` resolved
-    /// to the text colour, or `None` when there is no such element or it
-    /// draws nothing. O(as for `render`).
+    /// at ([`paint::max_fill_work`]) and the whole picture within that
+    /// size's picture limit ([`paint::max_work`]). Returns the picture,
+    /// the device pixel of its top-left corner, and whether a
+    /// `currentColor` resolved to the text colour, or `None` when there is
+    /// no such element or it draws nothing. O(as for `render`).
     pub(crate) fn render_element(
         &self,
         id: &str,

@@ -6,7 +6,10 @@
 //! (`auto` taking the image's size) under `preserveAspectRatio`, clipped
 //! to that viewport. An image that fails to decode or passes a limit is
 //! skipped; the decoded images of a picture count toward its
-//! [`MEMORY`](crate::paint::MEMORY), and passing it abandons the picture.
+//! [`MEMORY`](crate::paint::MEMORY), and each image's pixels, as its header
+//! declares them, toward its pixel operations
+//! ([`max_work`](crate::paint::max_work)) before it decodes, whether it
+//! decodes or not; passing either abandons the picture.
 
 use std::sync::Arc;
 
@@ -15,7 +18,7 @@ use super::render::{Compiler, Extent, State, length};
 use super::style::Style;
 use super::tree::Attr;
 use super::units::{self, Axis};
-use crate::image::{Form, jpeg, png};
+use crate::image::{Form, Size, jpeg, png};
 use crate::paint::{self, Extend, Image, ImagePaint, Op, multiply};
 
 /// The bytes of base64 `text`, whitespace skipped and padding optional;
@@ -67,15 +70,20 @@ fn data_uri(href: &str) -> Option<(bool, Vec<u8>)> {
     Some((jpeg, base64(data)?))
 }
 
-/// The image of `data`, `None` when it fails or passes a limit. O(the
-/// decode).
-fn decode(jpeg: bool, data: &[u8]) -> Option<Image> {
-    let size = if jpeg {
+/// The size the header of `data` declares, `None` when it fails or
+/// passes a limit. O(the header).
+fn header(jpeg: bool, data: &[u8]) -> Option<Size> {
+    if jpeg {
         jpeg::size(data)
     } else {
         png::size(data)
     }
-    .ok()?;
+    .ok()
+}
+
+/// The image of `data`, whose header declares `size`, `None` when it
+/// fails or passes a limit. O(the decode).
+fn decode(jpeg: bool, data: &[u8], size: Size) -> Option<Image> {
     let mut pixels = vec![0; size.bytes()];
     let decoded = if jpeg {
         jpeg::decode(data, Form::Straight, &mut pixels)
@@ -93,11 +101,20 @@ impl Compiler<'_> {
         if let Some(image) = self.images.get(&node) {
             return Ok(image.clone());
         }
-        let image = self.tree.nodes[node]
+        let source = self.tree.nodes[node]
             .attribute(Attr::Href)
-            .and_then(data_uri)
-            .and_then(|(jpeg, data)| decode(jpeg, &data))
-            .map(Arc::new);
+            .and_then(data_uri);
+        let image = match source {
+            Some((jpeg, data)) => match header(jpeg, &data) {
+                Some(size) => {
+                    // Decoding passes over its pixels, charged before it runs.
+                    self.spend(u64::from(size.width) * u64::from(size.height))?;
+                    decode(jpeg, &data, size).map(Arc::new)
+                }
+                None => None,
+            },
+            None => None,
+        };
         if let Some(image) = &image {
             self.image_bytes += u64::from(image.width()) * u64::from(image.height()) * 4;
             if self.image_bytes > paint::MEMORY {

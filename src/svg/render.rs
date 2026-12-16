@@ -42,15 +42,15 @@ use crate::raster::{FillRule, UNIT};
 use crate::stroke::{self, StrokeStyle};
 
 /// What a unit of a stroke's work ([`stroke::stroke`]) counts against
-/// [`paint::MAX_WORK`], measured in retired instructions. A pixel
-/// operation retires 44 to 55 (a solid fill, a group's composite) and up
-/// to 229 (a gradient's fill) beyond the picture's own 177 a pixel, which
-/// no work counts. A unit of a stroke, its outline's points written as polygons
-/// here, retires 88 (one-point subpaths refused past the dash-step limit)
-/// to 634 (dashing curves at about one dash end a measured span, the
-/// heaviest over lines, curves, dashes, joins, caps, folds, and strokes
-/// past a limit), so the charge of 16 × 44 covers each measured unit 1,1
-/// to 8 times.
+/// the picture's [`paint::max_work`], measured in retired instructions. A
+/// pixel operation retires 44 to 55 (a solid fill, a group's composite)
+/// and up to 229 (a gradient's fill) beyond the picture's own 177 a pixel,
+/// which its surface's one operation a pixel counts. A unit of a stroke,
+/// its outline's points written as polygons here, retires 88 (one-point
+/// subpaths refused past the dash-step limit) to 634 (dashing curves at
+/// about one dash end a measured span, the heaviest over lines, curves,
+/// dashes, joins, caps, folds, and strokes past a limit), so the charge of
+/// 16 × 44 covers each measured unit 1,1 to 8 times.
 const STROKE_UNIT: u64 = 16;
 
 /// What a compilation starts from.
@@ -69,8 +69,8 @@ pub(super) struct Compiled {
     pub ops: Vec<Op>,
     /// The device pixels it may paint, `[x0, y0, x1, y1]`.
     pub extent: Extent,
-    /// The work its compilation spent against [`paint::MAX_WORK`]
-    /// ([`Compiler::work`]).
+    /// The work its compilation spent against [`paint::max_work`] of
+    /// its size ([`Compiler::work`]).
     pub work: u64,
     /// The fills of its strokes, wherever they draw, when [`compile`]
     /// keeps them; else empty.
@@ -132,15 +132,17 @@ pub(super) struct Compiler<'a> {
     /// The images decoded so far, by element, and their bytes.
     pub images: HashMap<usize, Option<Arc<Image>>>,
     pub image_bytes: u64,
-    /// The work against [`paint::MAX_WORK`] spent so far: the points
-    /// flattening samples, the overlap tests' work, the strokes' at
-    /// [`STROKE_UNIT`] a unit, and the pixel operations of pattern tiles
-    /// and filtered images drawn beforehand.
+    /// The work against [`paint::max_work`] of `size` spent so far: the
+    /// points flattening samples, the overlap tests' work, the strokes' at
+    /// [`STROKE_UNIT`] a unit, the pixels of the images decoded, and the
+    /// pixel operations of pattern tiles and filtered images drawn
+    /// beforehand.
     pub work: u64,
     /// The device area filters regions are measured against.
     pub viewport_area: f64,
-    /// The size the picture draws at, whose fill-work limit its pattern
-    /// tiles and filtered images take too ([`paint::max_fill_work`]).
+    /// The size the picture draws at, whose fill-work and picture limits
+    /// its pattern tiles and filtered images take too
+    /// ([`paint::max_fill_work`], [`paint::max_work`]).
     pub size: f32,
     /// Object bounding boxes by element and viewport.
     bboxes: HashMap<(usize, u64, u64), Option<[f64; 4]>>,
@@ -469,11 +471,11 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Charges `work` against [`paint::MAX_WORK`], shared with the
-    /// picture's own drawing.
-    fn spend(&mut self, work: u64) -> Result<(), Error> {
+    /// Charges `work` against [`paint::max_work`] of the size, shared
+    /// with the picture's own drawing.
+    pub(super) fn spend(&mut self, work: u64) -> Result<(), Error> {
         self.work = self.work.saturating_add(work);
-        if self.work > paint::MAX_WORK {
+        if self.work > paint::max_work(self.size) {
             Err(Error::Paint(paint::Error::Work))
         } else {
             Ok(())
@@ -923,7 +925,7 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         };
         let supersample = rule == FillRule::EvenOdd || {
-            let left = paint::MAX_WORK.saturating_sub(self.work);
+            let left = paint::max_work(self.size).saturating_sub(self.work);
             let (overlap, work) = overlap::overlaps_within(&polygons, overlap::MAX_WORK.min(left));
             self.spend(work)?;
             overlap

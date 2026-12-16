@@ -261,6 +261,20 @@ fn draw(instance: &FaceInstance, glyph: u16) -> std::result::Result<Rendered, Er
     render(instance, glyph, &STYLE, &mut Scratch::default())
 }
 
+/// [`STYLE`] at 256 px per em, where the picture's own limit
+/// ([`crate::paint::max_work`]), 71.303.168, leaves a glyph all of
+/// [`MAX_DECODE_WORK`] and room to draw.
+///
+/// [`MAX_DECODE_WORK`]: crate::color::colr::MAX_DECODE_WORK
+const CAPPED: Style = Style {
+    size: 256.0,
+    ..STYLE
+};
+
+fn draw_capped(instance: &FaceInstance, glyph: u16) -> std::result::Result<Rendered, Error> {
+    render(instance, glyph, &CAPPED, &mut Scratch::default())
+}
+
 fn picture(rendered: Rendered) -> ColorPicture {
     match rendered {
         Rendered::Picture(picture) => picture,
@@ -637,17 +651,17 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
     let table = colr(&bases, &layers, &[], &[], &[]);
     let instance = face_of(&glyphs, &[(b"COLR", table), (b"CPAL", cpal())]);
     for glyph in [1, 3, 5, 7, 8] {
-        assert!(draw(&instance, glyph).is_ok(), "glyph {glyph}");
+        assert!(draw_capped(&instance, glyph).is_ok(), "glyph {glyph}");
     }
     // The roots' loads are all glyph 1 spends; glyph 9 has no COLR
     // presentation.
-    let work = |glyph| colr::decode_work(&instance, glyph, &STYLE, &mut Scratch::default());
+    let work = |glyph| colr::decode_work(&instance, glyph, &CAPPED, &mut Scratch::default());
     assert_eq!(work(1), Ok(Some(roots as u64 * root)));
     assert_eq!(work(2), Err(Error::Graph("decoding work")));
     assert_eq!(work(9), Ok(None));
     for glyph in [2, 4, 6] {
         assert_eq!(
-            draw(&instance, glyph),
+            draw_capped(&instance, glyph),
             Err(Error::Graph("decoding work")),
             "glyph {glyph}"
         );
@@ -656,7 +670,7 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
     // not at the end of its 2¹⁴ visits.
     let mut scratch = Scratch::default();
     assert_eq!(
-        render(&instance, 2, &STYLE, &mut scratch),
+        render(&instance, 2, &CAPPED, &mut scratch),
         Err(Error::Graph("decoding work"))
     );
     assert_eq!(scratch.work(), MAX_DECODE_WORK - roots as u64 * root + 1);
@@ -774,8 +788,11 @@ fn variation_deltas_count_as_decoding_work() {
     ];
     let bases = [(1, P::Layers(0, 255)), (2, P::Layers(255, 2))];
     let (instance, varied) = varied(colr(&bases, &layers, &[], &[], &[]), regions);
-    assert!(draw(&varied, 1).is_ok());
-    assert_eq!(draw(&varied, 2), Err(Error::Graph("decoding work")));
+    assert!(draw_capped(&varied, 1).is_ok());
+    assert_eq!(draw_capped(&varied, 2), Err(Error::Graph("decoding work")));
+    // At 10 px the picture's own limit, 4.296.704, binds first.
+    assert!(crate::paint::max_work(STYLE.size) < MAX_DECODE_WORK / 2);
+    assert_eq!(draw(&varied, 1), Err(Error::Graph("decoding work")));
     // At the default nothing varies, and deltas cost nothing.
     assert!(matches!(draw(&instance, 2), Ok(Rendered::Picture(_))));
 }
@@ -798,11 +815,11 @@ fn each_clip_box_lookup_counts_four_deltas() {
     let table = colr(&bases, &layers, &[(3, 3, [0, 0, 500, 500])], &[], &[]);
     let (instance, varied) = varied(table, regions);
     let work = |instance: &FaceInstance, glyph| {
-        colr::decode_work(instance, glyph, &STYLE, &mut Scratch::default())
+        colr::decode_work(instance, glyph, &CAPPED, &mut Scratch::default())
     };
     assert_eq!(work(&varied, 1), Ok(Some(65 * lookup)));
     assert_eq!(work(&varied, 2), Err(Error::Graph("decoding work")));
-    assert!(matches!(draw(&varied, 1), Ok(Rendered::Picture(_))));
+    assert!(matches!(draw_capped(&varied, 1), Ok(Rendered::Picture(_))));
     // At the default no delta is read.
     assert_eq!(work(&instance, 2), Ok(Some(0)));
 }

@@ -28,9 +28,10 @@
 //! [`MAX_NODES`] paint tables, revisits included, compiles to at most
 //! [`MAX_COMPILED`] bytes of ops, outlines, and flattened points, and
 //! spends at most [`MAX_DECODE_WORK`] on variation deltas and on loading,
-//! transforming, flattening, and testing outlines for overlap; passing a
-//! limit abandons the glyph with an [`Error`], and it draws its
-//! monochrome outline.
+//! transforming, flattening, and testing outlines for overlap, and no more
+//! than its picture may take at its size ([`paint::max_work`]), whose
+//! drawing then takes the rest; passing a limit abandons the glyph with an
+//! [`Error`], and it draws its monochrome outline.
 //!
 //! Without a clip box, a glyph draws only when its graph is bounded:
 //! `PaintGlyph` is, basic fills are not, layers and transforms are when
@@ -79,7 +80,9 @@ pub const MAX_COMPILED: usize = 16 << 20;
 /// Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags,
 /// twemoji, and test fonts spends is 439.911 at 20 px per em (glyph 105 of
 /// the noto_flags CFF2 build) and 1.174.819 at 4.096 px (glyph 2461 of
-/// the noto CFF2 build), a 14th of the cap.
+/// the noto CFF2 build), a 14th of the cap. Up to 110 px per em the
+/// picture's own limit ([`paint::max_work`]) is the smaller, and the
+/// picture's drawing shares it.
 pub const MAX_DECODE_WORK: u64 = 1 << 24;
 
 const COLR: Tag = Tag::new(b"COLR");
@@ -188,7 +191,8 @@ impl Extent {
 /// per colour line, k regions per delta, c outline commands transformed,
 /// n points sampled, o ops, and p pixels each covers, plus each distinct
 /// glyph's outline load and overlap test; the loads, the overlap tests,
-/// the deltas, c, and n stay within [`MAX_DECODE_WORK`].
+/// the deltas, c, and n stay within [`MAX_DECODE_WORK`] and the picture's
+/// limit ([`paint::max_work`]), which the drawing shares.
 pub fn render(
     instance: &FaceInstance,
     glyph: u16,
@@ -201,7 +205,13 @@ pub fn render(
     let Some(area) = picture_area(compiled.extent)? else {
         return Ok(Rendered::Nothing);
     };
-    let picture = paint::execute(&compiled.ops, area, Space::Linear, style.size)?;
+    let (picture, _) = paint::execute_spent(
+        &compiled.ops,
+        area,
+        Space::Linear,
+        style.size,
+        compiled.work,
+    )?;
     Ok(Rendered::Picture(ColorPicture {
         picture,
         x: area.x,
@@ -268,7 +278,13 @@ pub fn picture_work(
         return Ok(None);
     };
     Ok(Some(match picture_area(compiled.extent)? {
-        Some(area) => paint::work(&compiled.ops, area, Space::Linear, style.size, 0)?,
+        Some(area) => paint::work(
+            &compiled.ops,
+            area,
+            Space::Linear,
+            style.size,
+            compiled.work,
+        )?,
         None => 0,
     }))
 }
@@ -371,6 +387,7 @@ fn compile(
         path: Vec::new(),
         outlines: HashMap::new(),
         work: 0,
+        limit: MAX_DECODE_WORK.min(paint::max_work(style.size)),
         delta_cost: match colr.store() {
             Some(store) if !scalars_empty => store.max_regions() as u64,
             _ => 0,
@@ -417,6 +434,9 @@ struct Compiler<'a, 's> {
     /// The decoding work spent: outline loads, transforms, and
     /// flattening, and variation deltas.
     work: u64,
+    /// The most decoding work the glyph may spend: [`MAX_DECODE_WORK`],
+    /// or its picture's limit at its size when that is smaller.
+    limit: u64,
     /// The most one variation delta costs: the store's largest delta set's
     /// regions, 0 at the default.
     delta_cost: u64,
@@ -432,10 +452,10 @@ struct Outline {
 }
 
 impl Compiler<'_, '_> {
-    /// Charges `units` of decoding work against [`MAX_DECODE_WORK`].
+    /// Charges `units` of decoding work against the glyph's limit.
     fn spend(&mut self, units: u64) -> Result<(), Error> {
         self.work += units;
-        if self.work > MAX_DECODE_WORK {
+        if self.work > self.limit {
             Err(Error::Graph("decoding work"))
         } else {
             Ok(())
@@ -754,9 +774,9 @@ impl Compiler<'_, '_> {
     /// covers; `None` when its outline fails. Each glyph's outline loads
     /// once per compilation, in font units, and its overlap test runs on
     /// its first flattening of positive area, each within what is left of
-    /// [`MAX_DECODE_WORK`]; every load's and overlap test's work, every
-    /// visit's commands transformed, and every point sampled count against
-    /// [`MAX_DECODE_WORK`], and the points sampled may not pass what is
+    /// the glyph's decoding limit; every load's and overlap test's work,
+    /// every visit's commands transformed, and every point sampled count
+    /// against it, and the points sampled may not pass what is
     /// left of [`MAX_COMPILED`] either. O(c + n) for c commands and n
     /// points sampled, plus the first load and the first overlap test.
     fn shape(&mut self, glyph: u16, transform: &Affine) -> Result<Option<(Shape, Extent)>, Error> {
@@ -764,9 +784,7 @@ impl Compiler<'_, '_> {
             let mut commands = Vec::new();
             // The load stops once its work passes what is left, which then
             // abandons the glyph, or the most one load may spend.
-            let left = MAX_DECODE_WORK
-                .saturating_sub(self.work)
-                .min(outline::MAX_WORK);
+            let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
             let loaded = self
                 .instance
                 .outline_within(glyph, IDENTITY, self.scratch, &mut commands, left)
@@ -805,7 +823,7 @@ impl Compiler<'_, '_> {
             .collect();
         let mut polygons = Polygons::default();
         let room = MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>();
-        let left = MAX_DECODE_WORK.saturating_sub(self.work);
+        let left = self.limit.saturating_sub(self.work);
         let limit = room.min(usize::try_from(left).unwrap_or(usize::MAX));
         let Some(sampled) = flatten::flatten_within(&commands, &mut polygons, limit) else {
             return Err(Error::Graph(if limit == room {
@@ -838,9 +856,7 @@ impl Compiler<'_, '_> {
             _ if !positive => false,
             Some(overlap) => overlap,
             None => {
-                let left = MAX_DECODE_WORK
-                    .saturating_sub(self.work)
-                    .min(overlap::MAX_WORK);
+                let left = self.limit.saturating_sub(self.work).min(overlap::MAX_WORK);
                 let (overlap, spent) = self.instance.overlap_within(info, &polygons, left);
                 self.spend(spent)?;
                 if let Some(Some(outline)) = self.outlines.get_mut(&glyph) {

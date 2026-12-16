@@ -1011,11 +1011,12 @@ fn limits_abandon_the_picture() {
         execute(&ops, area(1, 1), Space::Linear, SIZE),
         Err(Error::Memory)
     );
-    // 2³⁰ pixel operations: 1.024 whole fills of a 1.024² picture.
+    // 2³⁰ pixel operations: a 1.024² picture's own surface and 1.023
+    // whole fills of it.
     let whole = || fill(Paint::Solid([1.0; 4]));
-    let ops: Vec<Op> = (0..1024).map(|_| whole()).collect();
+    let ops: Vec<Op> = (0..1023).map(|_| whole()).collect();
     assert!(execute(&ops, area(1024, 1024), Space::Linear, SIZE).is_ok());
-    let ops: Vec<Op> = (0..1025).map(|_| whole()).collect();
+    let ops: Vec<Op> = (0..1024).map(|_| whole()).collect();
     assert_eq!(
         execute(&ops, area(1024, 1024), Space::Linear, SIZE),
         Err(Error::Work)
@@ -1156,12 +1157,41 @@ fn images_repeat_and_reflect_past_their_edges() {
 }
 
 #[test]
+fn the_picture_limit_scales_with_its_size() {
+    assert_eq!(max_work(16.0), (1 << 22) + 256 * 1024);
+    assert_eq!(max_work(15.2), max_work(16.0));
+    assert_eq!(max_work(f32::NAN), 1 << 22);
+    assert!(max_work(1021.0) < MAX_WORK);
+    assert_eq!(max_work(1022.0), MAX_WORK);
+    assert_eq!(max_work(1e9), MAX_WORK);
+    // At 16 px a 64² picture takes its own surface and 1.087 whole fills
+    // of it, 4.456.448 pixel operations, and not 1.088; at 1.024 px all.
+    let whole = || fill(Paint::Solid([1.0; 4]));
+    let fills = |n| (0..n).map(|_| whole()).collect::<Vec<Op>>();
+    assert_eq!(1088 * 64 * 64, max_work(16.0));
+    let drawn = |n, size| execute(&fills(n), area(64, 64), Space::Linear, size).map(|_| ());
+    assert_eq!(drawn(1087, 16.0), Ok(()));
+    assert_eq!(drawn(1088, 16.0), Err(Error::Work));
+    assert_eq!(drawn(1088, 1024.0), Ok(()));
+    assert_eq!(
+        work(&fills(1087), area(64, 64), Space::Srgb, 16.0, 0),
+        Ok(max_work(16.0))
+    );
+    // A picture whose own surface passes it draws nothing.
+    assert_eq!(
+        execute(&[], area(4096, 4096), Space::Linear, 16.0).map(|_| ()),
+        Err(Error::Work)
+    );
+}
+
+#[test]
 fn pictures_draw_into_straight_images_within_a_shared_budget() {
     let ops = [fill(Paint::Solid([1.0, 0.5, 0.0, 0.5]))];
     let (image, work) = execute_image(&ops, area(2, 1), Space::Srgb, SIZE, 10).unwrap();
     assert_eq!((image.width(), image.height()), (2, 1));
     assert_eq!(image.pixels, [255, 128, 0, 128, 255, 128, 0, 128]);
-    assert_eq!(work, 12);
+    // The 10 spent, the image's own 2 pixels, and the fill's 2.
+    assert_eq!(work, 14);
     // Work already spent counts against the picture's limit.
     let spent = execute_spent(&ops, area(2, 1), Space::Srgb, SIZE, MAX_WORK - 1);
     assert_eq!(spent.map(|(_, work)| work), Err(Error::Work));
@@ -1230,7 +1260,7 @@ fn counting_takes_the_work_drawing_takes() {
         }
     }
     // Counting stops at the limits drawing stops at.
-    let spent = MAX_WORK - 2000;
+    let spent = max_work(32.0) - 2000;
     assert_eq!(
         work(&ops, area(48, 40), Space::Linear, 32.0, spent),
         Err(Error::Work)

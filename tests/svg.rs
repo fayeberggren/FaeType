@@ -26,14 +26,22 @@
 //! fails the suite. Set `SVG_DIFFS` to a directory to write each
 //! failure's reference and rendering there as PPM files.
 //!
-//! **Strokes.** Every runnable document that strokes, drawn with its
-//! longer side at each of [`STROKE_SIZES`] pixels, must keep each
+//! **Margins.** Every runnable document that strokes, drawn with its
+//! longer side at each of [`MARGIN_SIZES`] pixels, must keep each
 //! stroke's fill work within [`paint::max_fill_work`] of that size /
 //! [`STROKE_MARGIN`] ([`SvgDocument::stroke_work`]), so the limit keeps
 //! that margin over real documents.
 //!
+//! **Pictures.** Every runnable document, drawn the same way at each of
+//! [`MARGIN_SIZES`] pixels, must take at most [`paint::max_work`] of the
+//! size / [`PICTURE_MARGIN`] in all, compilation, surface, and drawing
+//! counted as drawing counts them ([`SvgDocument::picture_work`]), up to
+//! 1.024 px; at 4.096 px, where the limit is its 2³⁰ cap, the heaviest,
+//! and the documents past the limit, are printed only.
+//!
 //! The suite prints one line per category and one per exclusion reason,
-//! the least stroke margin at each size, and "not run" without its data.
+//! the least stroke and picture margins at each size, and "not run"
+//! without its data.
 
 mod common;
 
@@ -701,70 +709,82 @@ fn check(svg: &Path, png: &Path, diffs: Option<&Path>, name: &str) -> Outcome {
     }
 }
 
-/// The sizes, in pixels on a document's longer side, its strokes are
-/// measured at: the margin table's (`docs/design.md`, Rasterisation).
-const STROKE_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
+/// The sizes, in pixels on a document's longer side, its strokes and
+/// pictures are measured at: the margin table's (`docs/design.md`,
+/// Rasterisation).
+const MARGIN_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
 
 /// The margin every stroke's fill work keeps under its limit: the least
-/// is 4,0, at 4.096 px against the picture's [`paint::MAX_WORK`].
+/// is 4,0, at 4.096 px against the picture's limit, its 2³⁰ cap there
+/// ([`paint::max_work`]).
 const STROKE_MARGIN: u64 = 4;
 
-/// The greatest share of [`paint::max_fill_work`] a stroke takes at each
-/// of [`STROKE_SIZES`], in 2⁻²⁰, and where.
-type Heaviest = [(u64, String); STROKE_SIZES.len()];
+/// The margin every picture keeps under [`paint::max_work`] of its size
+/// up to 1.024 px.
+const PICTURE_MARGIN: u64 = 4;
 
-/// What the stroke check found: the checks passed, the strokes over
-/// their margin and the documents abandoned at a limit strokes are
-/// charged against, the documents abandoned at another limit, which
-/// leaves their strokes unmeasured, and the heaviest stroke at each size.
+/// The greatest share of its limit a stroke or a picture takes at each of
+/// [`MARGIN_SIZES`], in 2⁻²⁰, and where.
+type Heaviest = [(u64, String); MARGIN_SIZES.len()];
+
+/// What the stroke or picture check found: the checks passed, the strokes
+/// or pictures over their margin and the documents abandoned at a limit
+/// they are charged against, the documents abandoned at another limit,
+/// which leaves them unmeasured, and the heaviest at each size.
 #[derive(Default)]
-struct Strokes {
+struct Margins {
     passed: usize,
     failed: Vec<String>,
     unmeasured: Vec<String>,
     heaviest: Heaviest,
 }
 
+/// The transform and device area that draw a document of `[w, h]` user
+/// units with its longer side at `size` pixels. O(1).
+fn fitted([w, h]: [f64; 2], size: f32) -> ([f64; 6], Raster) {
+    let scale = f64::from(size) / w.max(h);
+    let side = |v: f64| ((v * scale).round() as u32).max(1);
+    let (width, height) = (side(w), side(h));
+    let transform = [
+        f64::from(width) / w,
+        0.0,
+        0.0,
+        f64::from(height) / h,
+        0.0,
+        0.0,
+    ];
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    (transform, area)
+}
+
 /// The strokes of each of `documents`, named, drawn with their longer
-/// side at each of [`STROKE_SIZES`] pixels, within the smaller of
-/// [`paint::max_fill_work`] of the size and [`paint::MAX_WORK`] /
+/// side at each of [`MARGIN_SIZES`] pixels, within the smaller of
+/// [`paint::max_fill_work`] and [`paint::max_work`] of the size /
 /// [`STROKE_MARGIN`], the documents shared among the CPUs. O(d × z × c)
 /// for d documents, z sizes, and c, a compilation's and its strokes'
 /// count's cost.
-fn strokes(documents: &[(String, PathBuf)]) -> Strokes {
+fn strokes(documents: &[(String, PathBuf)]) -> Margins {
     let next = AtomicUsize::new(0);
-    let merged = Mutex::new(Strokes::default());
+    let merged = Mutex::new(Margins::default());
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(8);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                let mut own = Strokes::default();
+                let mut own = Margins::default();
                 while let Some((name, path)) = documents.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let bytes = fs::read(path).unwrap_or_default();
                     let Ok(document) = SvgDocument::parse(&bytes, &Limits::DEFAULT) else {
                         continue;
                     };
-                    let [w, h] = document.size();
-                    for (k, &size) in STROKE_SIZES.iter().enumerate() {
-                        let scale = f64::from(size) / w.max(h);
-                        let side = |v: f64| ((v * scale).round() as u32).max(1);
-                        let (width, height) = (side(w), side(h));
-                        let transform = [
-                            f64::from(width) / w,
-                            0.0,
-                            0.0,
-                            f64::from(height) / h,
-                            0.0,
-                            0.0,
-                        ];
-                        let area = Raster {
-                            x: 0,
-                            y: 0,
-                            width,
-                            height,
-                        };
+                    for (k, &size) in MARGIN_SIZES.iter().enumerate() {
+                        let (transform, area) = fitted(document.size(), size);
                         let at = || format!("{name} at {} px", number(size));
                         let work = match document.stroke_work(&transform, area) {
                             Ok(work) => work,
@@ -786,12 +806,100 @@ fn strokes(documents: &[(String, PathBuf)]) -> Strokes {
                         if candidate > own.heaviest[k] {
                             own.heaviest[k] = candidate;
                         }
-                        let limit = fill_limit.min(paint::MAX_WORK);
+                        let limit = fill_limit.min(paint::max_work(size));
                         if work <= limit / STROKE_MARGIN {
                             own.passed += 1;
                         } else {
                             own.failed.push(format!(
                                 "{}: a stroke of {}, against {}",
+                                at(),
+                                number(work),
+                                number(limit)
+                            ));
+                        }
+                    }
+                }
+                let mut merged = merged.lock().unwrap();
+                merged.passed += own.passed;
+                merged.failed.extend(own.failed);
+                merged.unmeasured.extend(own.unmeasured);
+                for (all, one) in merged.heaviest.iter_mut().zip(own.heaviest) {
+                    if one > *all {
+                        *all = one;
+                    }
+                }
+            });
+        }
+    });
+    let mut found = merged.into_inner().unwrap();
+    found.failed.sort();
+    found.unmeasured.sort();
+    found
+}
+
+/// Each of `documents`, named, drawn with its longer side at each of
+/// [`MARGIN_SIZES`] pixels, within [`paint::max_work`] of the size /
+/// [`PICTURE_MARGIN`] up to 1.024 px, counted without drawing, the
+/// documents shared among the CPUs: the checks passed, the documents over
+/// their margin or past the limit up to 1.024 px, those abandoned at
+/// another limit, and the heaviest at each size, a document past the
+/// limit at 4.096 px as the greatest share. O(d × z × c) for d documents,
+/// z sizes, and c, a compilation's and its count's cost.
+fn pictures(documents: &[(String, PathBuf)]) -> Margins {
+    let next = AtomicUsize::new(0);
+    let merged = Mutex::new(Margins::default());
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut own = Margins::default();
+                while let Some((name, path)) = documents.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let bytes = fs::read(path).unwrap_or_default();
+                    let Ok(document) = SvgDocument::parse(&bytes, &Limits::DEFAULT) else {
+                        continue;
+                    };
+                    for (k, &size) in MARGIN_SIZES.iter().enumerate() {
+                        let (transform, area) = fitted(document.size(), size);
+                        let at = || format!("{name} at {} px", number(size));
+                        let limit = paint::max_work(size);
+                        let enforced = size <= 1024.0;
+                        let work = match document.picture_work(&transform, area) {
+                            Ok(work) => work,
+                            Err(Error::Paint(paint::Error::Work)) if !enforced => {
+                                let candidate =
+                                    (u64::MAX, format!("{}: over {}", at(), number(limit)));
+                                if candidate > own.heaviest[k] {
+                                    own.heaviest[k] = candidate;
+                                }
+                                continue;
+                            }
+                            Err(error @ Error::Paint(paint::Error::Work)) => {
+                                own.failed.push(format!("{}: {error}", at()));
+                                continue;
+                            }
+                            Err(error) => {
+                                own.unmeasured.push(format!("{}: {error}", at()));
+                                continue;
+                            }
+                        };
+                        let share = ((u128::from(work) << 20) / u128::from(limit)) as u64;
+                        let candidate = (
+                            share,
+                            format!("{}: {} of {}", at(), number(work), number(limit)),
+                        );
+                        if candidate > own.heaviest[k] {
+                            own.heaviest[k] = candidate;
+                        }
+                        if !enforced {
+                            continue;
+                        }
+                        if work <= limit / PICTURE_MARGIN {
+                            own.passed += 1;
+                        } else {
+                            own.failed.push(format!(
+                                "{}: a picture of {}, against {}",
                                 at(),
                                 number(work),
                                 number(limit)
@@ -1197,11 +1305,40 @@ fn main() -> ExitCode {
     for failure in &strokes.failed {
         println!("svg: strokes: failed: {failure}");
     }
+    let documents: Vec<(String, PathBuf)> = runnable
+        .iter()
+        .map(|(name, _, path)| (name.clone(), path.clone()))
+        .collect();
+    let pictures = pictures(&documents);
+    println!(
+        "svg: pictures: {} passed, {} failed, {} unmeasured",
+        number(pictures.passed),
+        number(pictures.failed.len()),
+        number(pictures.unmeasured.len())
+    );
+    for (share, what) in &pictures.heaviest {
+        if *share == u64::MAX {
+            println!("svg: pictures: the heaviest picture passes its limit ({what})");
+            continue;
+        }
+        let margin = f64::from(1 << 20) / (*share).max(1) as f64;
+        println!(
+            "svg: pictures: the heaviest picture keeps a margin of {} ({what})",
+            number(format_args!("{margin:.1}"))
+        );
+    }
+    for document in &pictures.unmeasured {
+        println!("svg: pictures: unmeasured: {document}");
+    }
+    for failure in &pictures.failed {
+        println!("svg: pictures: failed: {failure}");
+    }
     let opentype_failures = opentype();
     for failure in &opentype_failures {
         println!("svg: failed: {failure}");
     }
-    if failures.is_empty() && strokes.failed.is_empty() && opentype_failures.is_empty() {
+    let checks = [&strokes.failed, &pictures.failed, &opentype_failures];
+    if failures.is_empty() && checks.iter().all(|failed| failed.is_empty()) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

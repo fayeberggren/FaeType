@@ -36,9 +36,20 @@
 //! build, of googlefonts/color-fonts' noto, noto_flags, and twemoji
 //! builds in glyf, CFF, and CFF2, and of the test fonts at each axis's
 //! extremes, compiled at each of [`CAP_SIZES`] px per em, must spend at
-//! most [`MAX_DECODE_WORK`] / [`CAP_MARGIN`], so the cap keeps that margin
-//! over real colour fonts. It prints its own count and the heaviest glyph
-//! at each size.
+//! most [`MAX_DECODE_WORK`], or the picture's limit at the size
+//! ([`paint::max_work`]) when that is smaller, / [`CAP_MARGIN`], so the
+//! cap keeps that margin over real colour fonts. It prints its own count
+//! and the heaviest glyph at each size.
+//!
+//! **Picture work.** The same glyphs, and every SVG glyph of HarfBuzz's
+//! SVG-in-OpenType test fonts ([`SVG_FONTS`]), drawn at each of
+//! [`PICTURE_SIZES`] px per em, must take at most [`paint::max_work`] of
+//! the size / [`PICTURE_MARGIN`] in all, compilation, surface, and
+//! drawing counted as drawing counts them ([`paint::work`]), up to
+//! 1.024 px; at 4.096 px, where the limit is its 2³⁰ cap, the heaviest is
+//! printed only. A picture abandoned for its memory or size is counted
+//! apart, as unmeasured. It prints its own count and the least margin at
+//! each size.
 //!
 //! **Fill work.** Every fill and clip of the same glyphs, at each of
 //! [`FILL_SIZES`] px per em, counted within its picture, must take at
@@ -1200,6 +1211,136 @@ const FILL_SIZES: [f32; 10] = [
 ];
 const FILL_MARGIN: u64 = 4;
 
+/// The sizes the picture check draws at, in pixels per em, and the margin
+/// every real picture keeps under [`paint::max_work`] up to 1.024 px.
+const PICTURE_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
+const PICTURE_MARGIN: u64 = 4;
+
+/// HarfBuzz's SVG-in-OpenType test fonts, under `target/data/`, whose
+/// glyphs the picture check draws too.
+const SVG_FONTS: [&str; 4] = [
+    "harfbuzz/test/api/fonts/chromacheck-svg.ttf",
+    "harfbuzz/test/shape/data/text-rendering-tests/fonts/TestSVGgzip.otf",
+    "harfbuzz/test/shape/data/text-rendering-tests/fonts/TestSVGmultiGlyphs.otf",
+    "harfbuzz/test/shape/data/text-rendering-tests/fonts/TestSVGgradientTransform.otf",
+];
+
+/// What the picture check found: its count, the pictures abandoned for
+/// their memory or size, and the greatest share of the limit at each of
+/// [`PICTURE_SIZES`], in 2⁻²⁰, and where.
+#[derive(Default)]
+struct Pictures {
+    report: Report,
+    unmeasured: usize,
+    heaviest: Heaviest<{ PICTURE_SIZES.len() }>,
+}
+
+/// Every picture of [`CAP_FONTS`]' glyphs at each axis extreme and of
+/// [`SVG_FONTS`]' glyphs at each of [`PICTURE_SIZES`] within
+/// [`paint::max_work`] / [`PICTURE_MARGIN`] up to 1.024 px, counted
+/// without drawing, the fonts shared among the CPUs; and the fonts that
+/// are missing. O(f × l × g × s × c) for f fonts, l locations, g glyphs,
+/// s sizes, and c, a compilation's and its count's cost.
+fn pictures(data: &Path) -> (Vec<String>, Pictures) {
+    let (mut not_run, mut jobs) = colour_instances(data);
+    for name in SVG_FONTS {
+        match open(&data.join(name)) {
+            Some(face) => jobs.push((name, FaceInstance::new(face, &[]), Vec::new())),
+            None => not_run.push(format!("{name} is missing")),
+        }
+    }
+    let next = AtomicUsize::new(0);
+    let merged = Mutex::new(Pictures::default());
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut own = Pictures::default();
+                let mut scratch = Scratch::default();
+                while let Some((name, instance, location)) =
+                    jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    for glyph in 0..instance.face().glyph_count {
+                        for (k, &size) in PICTURE_SIZES.iter().enumerate() {
+                            let style = Style { size, ..STYLE };
+                            let work = match color::colr::picture_work(
+                                instance,
+                                glyph,
+                                &style,
+                                &mut scratch,
+                            ) {
+                                Ok(None) => color::svg::picture_work(instance, glyph, &style),
+                                drawn => drawn,
+                            };
+                            let what = || {
+                                format!("{name} at {location:?} glyph {glyph} at {}", number(size))
+                            };
+                            let limit = paint::max_work(size);
+                            let enforced = size <= 1024.0;
+                            match work {
+                                Ok(None) => {}
+                                Ok(Some(work)) => {
+                                    let share =
+                                        ((u128::from(work) << 20) / u128::from(limit)) as u64;
+                                    let candidate = (
+                                        share,
+                                        format!(
+                                            "{} px: {} of {}",
+                                            what(),
+                                            number(work),
+                                            number(limit)
+                                        ),
+                                    );
+                                    if candidate > own.heaviest[k] {
+                                        own.heaviest[k] = candidate;
+                                    }
+                                    if enforced {
+                                        own.report.check(if work <= limit / PICTURE_MARGIN {
+                                            Ok(())
+                                        } else {
+                                            Err(format!(
+                                                "{} px: a picture of {}, against {}",
+                                                what(),
+                                                number(work),
+                                                number(limit)
+                                            ))
+                                        });
+                                    }
+                                }
+                                Err(color::Error::Paint(
+                                    paint::Error::Memory | paint::Error::Size,
+                                )) => own.unmeasured += 1,
+                                Err(color::Error::Paint(paint::Error::Work)) if !enforced => {
+                                    let candidate = (
+                                        u64::MAX,
+                                        format!("{} px: over {}", what(), number(limit)),
+                                    );
+                                    if candidate > own.heaviest[k] {
+                                        own.heaviest[k] = candidate;
+                                    }
+                                }
+                                Err(error) => {
+                                    own.report.check(Err(format!("{} px: {error}", what())));
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut merged = merged.lock().unwrap();
+                merged.report.passed += own.report.passed;
+                merged.report.failed.extend(own.report.failed);
+                merged.unmeasured += own.unmeasured;
+                for (all, one) in merged.heaviest.iter_mut().zip(own.heaviest) {
+                    if one > *all {
+                        *all = one;
+                    }
+                }
+            });
+        }
+    });
+    (not_run, merged.into_inner().unwrap())
+}
+
 /// Faces at a location, each named by its font and the location.
 type Instances = Vec<(&'static str, FaceInstance, Vec<(Tag, f32)>)>;
 
@@ -1350,7 +1491,8 @@ fn cap(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
                                     if candidate > heaviest[k] {
                                         heaviest[k] = candidate;
                                     }
-                                    own.check(if work <= MAX_DECODE_WORK / CAP_MARGIN {
+                                    let cap = MAX_DECODE_WORK.min(paint::max_work(size));
+                                    own.check(if work <= cap / CAP_MARGIN {
                                         Ok(())
                                     } else {
                                         Err(format!(
@@ -1743,12 +1885,20 @@ fn main() -> ExitCode {
     let (cap_not_run, heaviest) = cap(&data, &mut capped);
     let mut filled = Report::default();
     let (fills_not_run, shares) = fills(&data, &mut filled);
+    let (pictures_not_run, pictures) = pictures(&data);
     // The cap and fill checks compile the same fonts, missing alike.
     for reason in not_run.iter().chain(&cap_not_run) {
         println!("color: not run: {reason}");
     }
-    let failures = report.failed.iter().chain(&capped.failed);
-    for failure in failures.chain(&filled.failed).take(60) {
+    for reason in pictures_not_run.iter().filter(|r| !cap_not_run.contains(r)) {
+        println!("color: not run: {reason}");
+    }
+    let failures = report
+        .failed
+        .iter()
+        .chain(&capped.failed)
+        .chain(&filled.failed);
+    for failure in failures.chain(&pictures.report.failed).take(60) {
         println!("FAILED: {failure}");
     }
     println!(
@@ -1783,6 +1933,24 @@ fn main() -> ExitCode {
             number(format_args!("{margin:.1}"))
         );
     }
+    println!(
+        "color: pictures: {} passed, {} failed, {} unmeasured, {} not run",
+        number(pictures.report.passed),
+        number(pictures.report.failed.len()),
+        number(pictures.unmeasured),
+        number(pictures_not_run.len())
+    );
+    for (share, what) in &pictures.heaviest {
+        if *share == u64::MAX {
+            println!("color: pictures: the heaviest picture passes its limit ({what})");
+            continue;
+        }
+        let margin = f64::from(1 << 20) / (*share).max(1) as f64;
+        println!(
+            "color: pictures: the heaviest picture keeps a margin of {} ({what})",
+            number(format_args!("{margin:.1}"))
+        );
+    }
     for reason in &atlas_not_run {
         println!("color: not run: {reason}");
     }
@@ -1795,7 +1963,7 @@ fn main() -> ExitCode {
         number(atlas_report.failed.len()),
         number(atlas_not_run.len())
     );
-    let failed = [&report, &capped, &filled, &atlas_report];
+    let failed = [&report, &capped, &filled, &pictures.report, &atlas_report];
     if failed.iter().all(|report| report.failed.is_empty()) {
         ExitCode::SUCCESS
     } else {

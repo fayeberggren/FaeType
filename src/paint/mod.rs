@@ -26,10 +26,10 @@
 //! at once, their clip coverage, and the decoded images the ops draw total
 //! at most [`MEMORY`] bytes, the picture's own surface not counted; each
 //! fill's and clip's coverage takes at most [`max_fill_work`] of the size
-//! the caller draws at; and the ops take at most [`MAX_WORK`] pixel
-//! operations. Passing a limit abandons the picture with an
-//! [`Error`], which the caller maps to its fallback. Cost O(ops × covered
-//! pixels).
+//! the caller draws at; and the picture takes at most [`max_work`] of
+//! that size in pixel operations, its own surface's pixels among them.
+//! Passing a limit abandons the picture with an [`Error`], which the
+//! caller maps to its fallback. Cost O(ops × covered pixels).
 
 pub mod blend;
 pub mod filter;
@@ -64,29 +64,41 @@ pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
 /// of one picture may take: 64 MiB, a template choice.
 pub const MEMORY: u64 = 64 << 20;
 
-/// The most pixel operations one picture may take, each pixel a fill
-/// shades, a layer clears or composites, or a raster cell its coverage
-/// resolves, and [`CROSSING`] for each cell a coverage line's walk crosses
-/// ([`line_work`]) and for each line each band of coverage rows after the
-/// first sets up, charged before the coverage is rasterized: 2³⁰, a
-/// template choice, about 64 passes over a picture of [`MAX_SIDE`]²
-/// pixels.
+/// The most pixel operations one picture may take at any size, the cap of
+/// [`max_work`]: 2³⁰, a template choice, about 64 passes over a picture of
+/// [`MAX_SIDE`]² pixels.
 pub const MAX_WORK: u64 = 1 << 30;
+
+/// The most pixel operations one picture drawn at `size` may take, each
+/// pixel of its own surface, a pixel a fill shades, a layer clears or
+/// composites, or a raster cell its coverage resolves, and [`CROSSING`]
+/// for each cell a coverage line's walk crosses ([`line_work`]) and for
+/// each line each band of coverage rows after the first sets up, charged
+/// before the coverage is rasterised: 2²² + 2¹⁰ s² for s its
+/// [`crate::raster::work_size`], at most [`MAX_WORK`], which it reaches
+/// from 1.022 px. The floor covers a detailed picture's many line walks at
+/// small sizes, and 2¹⁰ s² is 256 operations a pixel of a picture 2 em a
+/// side. O(1).
+pub fn max_work(size: f32) -> u64 {
+    let s = crate::raster::work_size(size);
+    MAX_WORK.min((1 << 22) + (1 << 10) * s * s)
+}
 
 /// The most work one fill or clip of a picture drawn at `size` may take,
 /// counted before its coverage rasterises: 2²⁰ + 2¹⁷ s + 64 s² for s its
 /// [`crate::raster::work_size`], [`crate::raster::max_work`] of the size
 /// and 48 s² more, since a fill resolves every cell of its bands where a
 /// glyph's large raster draws as strips, and a picture may span 2 em a
-/// side, 64 s² cells supersampled. From 3.197 px it passes [`MAX_WORK`],
-/// which then bounds a fill instead. The heaviest fill or clip of a COLR
-/// glyph of Noto Color Emoji's and color-fonts' builds takes, at 8, 16,
-/// 32, 64, 256, 1.024, 2.048, 3.072, 3.584, and 4.096 px per em, 141.420,
-/// 156.632, 211.928, 339.008, 1.532.520, 23.451.824, 93.132.496,
-/// 209.106.736, 268.710.696, and 142.978.744, margins of 14,9; 20,2; 25,0;
-/// 28,6; 25,3; 8,6; 5,8; 4,8; 4,8; and 11,3: its work grows with s² until
-/// its picture passes [`MAX_SIDE`] a side, as the largest do at 4.096 px,
-/// and at 3.584 px it is a quarter of [`MAX_WORK`]. O(1).
+/// side, 64 s² cells supersampled. From 32 to 105 px and from 3.197 px
+/// it passes the picture's own limit ([`max_work`]), which then bounds a
+/// fill instead. The heaviest fill or clip of a COLR glyph of Noto Color
+/// Emoji's and color-fonts' builds takes, at 8, 16, 32, 64, 256, 1.024,
+/// 2.048, 3.072, 3.584, and 4.096 px per em, 141.420, 156.632, 211.928,
+/// 339.008, 1.532.520, 23.451.824, 93.132.496, 209.106.736, 268.710.696,
+/// and 142.978.744, margins of 14,9; 20,2; 25,0; 28,6; 25,3; 8,6; 5,8;
+/// 4,8; 4,8; and 11,3: its work grows with s² until its picture passes
+/// [`MAX_SIDE`] a side, as the largest do at 4.096 px, and at 3.584 px it
+/// is a quarter of [`MAX_WORK`]. O(1).
 pub fn max_fill_work(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
     crate::raster::max_work(size) + 48 * s * s
@@ -260,7 +272,7 @@ pub enum Error {
     Depth,
     /// The live layers and images pass [`MEMORY`].
     Memory,
-    /// The ops pass [`MAX_WORK`] pixel operations.
+    /// The picture passes its pixel-operation limit ([`max_work`]).
     Work,
     /// A fill's or clip's coverage passes its fill-work limit
     /// ([`max_fill_work`]).
@@ -275,7 +287,7 @@ impl fmt::Display for Error {
             Error::Size => "picture larger than 4.096 pixels a side",
             Error::Depth => "groups nested deeper than 64",
             Error::Memory => "picture layers and images over 64 MiB",
-            Error::Work => "picture over 2^30 pixel operations",
+            Error::Work => "picture over its pixel-operation limit",
             Error::Fill => "picture fill over its fill-work limit",
             Error::Unbalanced => "unbalanced group operations",
         })
@@ -646,6 +658,8 @@ struct Executor {
     live: u64,
     /// The pixel operations taken so far.
     work: u64,
+    /// The most pixel operations the picture may take ([`max_work`]).
+    limit: u64,
     /// The most fill work one fill or clip may take.
     fill_limit: u64,
     raster: Rasterizer,
@@ -656,15 +670,17 @@ struct Executor {
 /// Runs `ops` into a picture of the device pixels `area`, compositing in
 /// `space`, each fill's and clip's coverage within [`max_fill_work`] of
 /// `size`, the size it draws at: the pixels per em of a glyph's picture,
-/// or the longer side of the area another draws in. O(ops × covered
+/// or the longer side of the area another draws in; and the picture, its
+/// area's pixels first, within [`max_work`] of it. O(ops × covered
 /// pixels).
 pub fn execute(ops: &[Op], area: Raster, space: Space, size: f32) -> Result<Picture, Error> {
     execute_spent(ops, area, space, size, 0).map(|(picture, _)| picture)
 }
 
 /// [`execute`] for a picture whose drawing has already taken `spent` of
-/// its [`MAX_WORK`] pixel operations, as an SVG's compilation does,
-/// returning the operations taken in all. O(ops × covered pixels).
+/// its [`max_work`] of `size` in pixel operations, as an SVG's
+/// compilation does, returning the operations taken in all. O(ops ×
+/// covered pixels).
 pub fn execute_spent(
     ops: &[Op],
     area: Raster,
@@ -736,18 +752,21 @@ fn run(
     spent: u64,
     draw: bool,
 ) -> Result<(Layer, u64), Error> {
-    if spent > MAX_WORK {
-        return Err(Error::Work);
-    }
     if area.width > MAX_SIDE || area.height > MAX_SIDE {
         return Err(Error::Size);
+    }
+    let limit = max_work(size);
+    let work = spent.saturating_add(u64::from(area.width) * u64::from(area.height));
+    if work > limit {
+        return Err(Error::Work);
     }
     let extent = Bounds::of(area);
     let mut executor = Executor {
         space,
         layers: vec![Layer::new(extent, Role::Root)],
         live: image_bytes(ops),
-        work: spent,
+        work,
+        limit,
         fill_limit: max_fill_work(size),
         raster: Rasterizer::default(),
         draw,
@@ -868,15 +887,15 @@ impl Executor {
         Ok(())
     }
 
-    /// The pixel operations left of [`MAX_WORK`].
+    /// The pixel operations left of the picture's limit.
     fn left(&self) -> u64 {
-        MAX_WORK.saturating_sub(self.work)
+        self.limit.saturating_sub(self.work)
     }
 
-    /// Charges `operations` pixel operations against [`MAX_WORK`].
+    /// Charges `operations` pixel operations against the picture's limit.
     fn spend(&mut self, operations: u64) -> Result<(), Error> {
         self.work += operations;
-        if self.work > MAX_WORK {
+        if self.work > self.limit {
             Err(Error::Work)
         } else {
             Ok(())
@@ -1000,7 +1019,7 @@ impl Executor {
         }
         .intersect(&parent.extent);
         self.work += region.area();
-        if self.work > MAX_WORK {
+        if self.work > self.limit {
             return Err(Error::Work);
         }
         if !self.draw {
