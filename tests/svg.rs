@@ -326,8 +326,9 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
     ),
     (
         "resvg measures dashes along curves flattened to half a pixel: its dash ends drift \
-         up to 0,27 user units around a circle, the stroker's stay within 0,05 of the exact \
-         arc length (even-count's ends located on both pictures)",
+         up to 0,27 user units around a circle (even-count's ends located on both pictures); \
+         the stroker's lie at the length of the four cubics that draw the circle, which run \
+         1,4 × 10⁻⁴ longer than it, within 0,062 of the circle's own",
         Some(165),
         &[
             "painting/stroke-dasharray/comma-ws-separator",

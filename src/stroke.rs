@@ -29,9 +29,12 @@
 //! that, the side folds over at the crossing and a triangle of the same
 //! orientation adds what its normals sweep beyond it; along a curve, the
 //! side its own normals bound is cut at more of them, as finely as keeps it
-//! within the tolerance. A dash that ends inside a curve ends at the
-//! curve's point nearest its flattened chord's, cut across the curve's own
-//! normal there, which passes through the chord's point.
+//! within the tolerance. Dashes are placed by distance along the path
+//! itself, as SVG 2 places them, each chord inside a curve measured by the
+//! curve's own length over its span, not by the chord's, which falls short
+//! of it by about twice the tolerance a full turn; a dash that ends inside
+//! a curve ends at the curve's point where its length reaches the dash's
+//! distance, cut across the curve's own normal there.
 
 use super::flatten::{cubic_points, quad_points};
 use super::outline::{Command, Transform};
@@ -167,8 +170,9 @@ fn map(t: &Transform, p: [f32; 2]) -> V {
 /// [`MAX_DASH_STEPS`], or [`MAX_POINTS`]. With it comes the work the
 /// stroke took, which each call bounds but a caller stroking untrusted
 /// paths many times sums: a unit a command and a dash length, a vertex
-/// flattened ([`MAX_VERTICES`] for a path past it), a dash step the
-/// pattern may take, counted before dashing and only within
+/// flattened ([`MAX_VERTICES`] for a path past it), a halving of a piece
+/// of a curve measured for its dashes, counted once a span, a dash step
+/// the pattern may take, counted before dashing and only within
 /// [`MAX_DASH_STEPS`], and an outline point ([`MAX_POINTS`] for an outline
 /// past it). O(c + s + d + j) for c commands and dash lengths, s flattened
 /// segments, d dash steps, and j join, cap, and fold segments.
@@ -338,10 +342,22 @@ fn counted_outline(
     let vertices: usize = subpaths.iter().map(|s| s.vertices.len()).sum();
     let longest = subpaths.iter().map(|s| s.vertices.len()).max().unwrap_or(0);
     *work += vertices as u64;
-    let pattern = pattern(style);
-    if let Some(pattern) = &pattern {
+    // The pattern, the distances of the subpaths' vertices along them,
+    // one subpath after another, and the end of each subpath's in them.
+    let dashing = pattern(style).map(|pattern| {
+        let mut along = Vec::with_capacity(vertices + subpaths.len());
+        let ends: Vec<usize> = subpaths
+            .iter()
+            .map(|subpath| {
+                distances(subpath, tolerance, work, &mut along);
+                along.len()
+            })
+            .collect();
+        (pattern, along, ends)
+    });
+    if let Some((pattern, along, ends)) = &dashing {
         // NaN, from a length that is not finite, fails it too.
-        let steps = dash_steps(pattern, &subpaths);
+        let steps = dash_steps(pattern, ends.iter().map(|&end| along[end - 1]));
         if steps.is_nan() || steps > MAX_DASH_STEPS as f64 {
             return None;
         }
@@ -372,9 +388,12 @@ fn counted_outline(
         step,
         overflow: false,
     };
-    for subpath in &subpaths {
-        match &pattern {
-            Some(pattern) => dash(subpath, pattern, &mut outliner),
+    for (index, subpath) in subpaths.iter().enumerate() {
+        match &dashing {
+            Some((pattern, along, ends)) => {
+                let start = if index == 0 { 0 } else { ends[index - 1] };
+                dash(subpath, &along[start..ends[index]], pattern, &mut outliner);
+            }
             None => outliner.subpath(subpath),
         }
         if outliner.overflow {
@@ -558,24 +577,173 @@ fn inflections(c: &[V; 4]) -> ([f64; 2], usize) {
     (out, count)
 }
 
-/// The parameter of the point of the cubic `c` nearest `q`, a point of
-/// its chord at `guess`, within `span`: Newton's method on (B(t) − q) ·
-/// B′(t) = 0 from the guess, whose normal through B(t) passes through q.
-/// Where that equation's slope is not positive, as beside a cusp, it keeps
-/// its last step, within the span. O(1).
-fn nearest(c: &[V; 4], q: V, guess: f64, span: [f64; 2]) -> f64 {
-    let (low, high) = (span[0].min(span[1]), span[0].max(span[1]));
-    let mut t = guess;
-    for _ in 0..4 {
-        let (p, d, dd) = cubic(c, t);
-        let e = sub(p, q);
-        let slope = d[0] * d[0] + d[1] * d[1] + e[0] * dd[0] + e[1] * dd[1];
-        if slope.is_nan() || slope <= 0.0 {
-            break;
-        }
-        t = (t - (e[0] * d[0] + e[1] * d[1]) / slope).clamp(low, high);
+/// The speed of the cubic `c` at a parameter, |B′(t)|, from its
+/// derivative's power form b + 2 c t + 3 d t². Its square cannot
+/// overflow: points are f32 coordinates under an f32 transform, below
+/// 2²⁵⁸, so the derivative stays below 2²⁶⁵. O(1).
+fn speed(c: &[V; 4]) -> impl Fn(f64) -> f64 {
+    let [p0, p1, p2, p3] = *c;
+    let b = scale(sub(p1, p0), 3.0);
+    let c2 = scale(add(sub(p0, scale(p1, 2.0)), p2), 6.0);
+    let d = scale(sub(add(p3, scale(sub(p1, p2), 3.0)), p0), 3.0);
+    move |t| {
+        let v = add(b, scale(add(c2, scale(d, t)), t));
+        (v[0] * v[0] + v[1] * v[1]).sqrt()
     }
-    t
+}
+
+/// The length of the curve of speed `speed` from parameter `a` to `b` by
+/// the 3-point Gauss–Legendre rule, exact where the speed is a polynomial
+/// of degree 5 or less. O(1).
+fn gauss(speed: &impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    // √(3/5): the outer nodes on [−1, 1], weighted 5/9 to the middle's 8/9.
+    const NODE: f64 = 0.774_596_669_241_483_4;
+    let (middle, half) = ((a + b) * 0.5, (b - a) * 0.5);
+    let outer = speed(middle - half * NODE) + speed(middle + half * NODE);
+    half / 9.0 * (5.0 * outer + 8.0 * speed(middle))
+}
+
+/// The most times [`pieces`] halves the pieces of one span, which bounds
+/// its work: the spans about the tips of 200 random needle-sharp
+/// parabolas, where the speed nearly vanishes as the curve turns back,
+/// took at most 19.
+const HALVINGS: usize = 32;
+
+/// How far one span's measured length may stray from the curve's, as a
+/// fraction of the tolerance ([`pieces`]): 2⁻²⁰, so that the at most
+/// [`MAX_VERTICES`] spans of a stroke stray by an estimated quarter of it
+/// in all.
+const SPAN_ERROR: f64 = 1.0 / (1u32 << 20) as f64;
+
+/// Passes the pieces of the curve of speed `speed` over `span`, in order,
+/// with their lengths by the 3-point rule ([`gauss`]), to `visit` until it
+/// returns false, and gives the halvings it took. The span is halved, and
+/// so is a piece again while the rule on it and the sum on its halves
+/// differ by more than its share of [`SPAN_ERROR`] of `tolerance`, each
+/// half taking half its share, at most [`HALVINGS`] times in all; the
+/// pieces are the halves that agree, or, once the halvings run out, the
+/// halves as they are. So the lengths of the at most [`MAX_VERTICES`]
+/// spans of a stroke sum to within an estimated quarter of the tolerance
+/// of its arc length where the halvings suffice: on circles, parabolas,
+/// cubics with inflections, near-cusps, needle-sharp tips, and a line
+/// turning back inside a span, a span's error stayed below 3 × 10⁻⁷ of
+/// the tolerance. O(1).
+fn pieces(
+    speed: &impl Fn(f64) -> f64,
+    span: [f64; 2],
+    tolerance: f64,
+    mut visit: impl FnMut(f64, f64, f64) -> bool,
+) -> usize {
+    let [a, b] = span;
+    // The pieces still to halve, the next last, each with its rule's
+    // length and its share; each halving adds one.
+    let mut pending = [(0.0, 0.0, 0.0, 0.0); HALVINGS + 1];
+    pending[0] = (a, b, gauss(speed, a, b), tolerance * SPAN_ERROR);
+    let (mut count, mut halvings) = (1, 0);
+    while count > 0 {
+        count -= 1;
+        let (a, b, whole, share) = pending[count];
+        let middle = (a + b) * 0.5;
+        let (left, right) = (gauss(speed, a, middle), gauss(speed, middle, b));
+        if (left + right - whole).abs() <= share || halvings == HALVINGS {
+            if !(visit(a, middle, left) && visit(middle, b, right)) {
+                break;
+            }
+        } else {
+            halvings += 1;
+            pending[count] = (middle, b, right, share * 0.5);
+            pending[count + 1] = (a, middle, left, share * 0.5);
+            count += 2;
+        }
+    }
+    halvings
+}
+
+/// The length of the cubic `c` over `span`, its [`pieces`]' sum, and the
+/// halvings it took. O(1).
+fn arc_length(c: &[V; 4], span: [f64; 2], tolerance: f64) -> (f64, usize) {
+    let mut length = 0.0;
+    let halvings = pieces(&speed(c), span, tolerance, |_, _, piece| {
+        length += piece;
+        true
+    });
+    (length, halvings)
+}
+
+/// A span of a cubic measured in its [`pieces`], to find the parameters
+/// at lengths along it.
+struct Measured {
+    curve: [V; 4],
+    /// Each piece's parameters and length, in order: the two halves of
+    /// each piece not halved again, of which there is one more than the
+    /// halvings.
+    pieces: [(f64, f64, f64); 2 * (HALVINGS + 1)],
+    count: usize,
+    tolerance: f64,
+}
+
+impl Measured {
+    /// The pieces of the cubic `c` over `span`. O(1).
+    fn new(c: &[V; 4], span: [f64; 2], tolerance: f64) -> Measured {
+        let mut measured = Measured {
+            curve: *c,
+            pieces: [(0.0, 0.0, 0.0); 2 * (HALVINGS + 1)],
+            count: 0,
+            tolerance,
+        };
+        pieces(&speed(c), span, tolerance, |a, b, length| {
+            measured.pieces[measured.count] = (a, b, length);
+            measured.count += 1;
+            true
+        });
+        measured
+    }
+
+    /// The parameter at `length` along the span from its start, as
+    /// [`arc_length`] measures it, the span's end past its length: in the
+    /// piece the length falls in, Newton's method on the 3-point rule's
+    /// length from the piece's start, from the parameter in proportion,
+    /// halving the piece's range where a step would leave it, until within
+    /// [`SPAN_ERROR`] of the tolerance of the length, or after 64 steps,
+    /// which halving alone takes to reach the parameter's precision. O(1).
+    fn parameter_at(&self, length: f64) -> f64 {
+        let speed = speed(&self.curve);
+        let close = self.tolerance * SPAN_ERROR;
+        let mut reached = 0.0;
+        for &(a, b, piece) in &self.pieces[..self.count] {
+            if reached + piece < length {
+                reached += piece;
+                continue;
+            }
+            let rest = length - reached;
+            let (mut low, mut high) = (a, b);
+            let mut t = if piece > 0.0 {
+                a + (b - a) * (rest / piece)
+            } else {
+                a
+            };
+            for _ in 0..64 {
+                let error = gauss(&speed, a, t) - rest;
+                if error.abs() <= close {
+                    break;
+                }
+                if error < 0.0 {
+                    low = t;
+                } else {
+                    high = t;
+                }
+                let step = t - error / speed(t);
+                // Infinite, where the speed vanishes, it halves too.
+                t = if step > low && step < high {
+                    step
+                } else {
+                    (low + high) * 0.5
+                };
+            }
+            return t;
+        }
+        self.pieces[self.count - 1].1
+    }
 }
 
 /// The subpaths of `path`, its points under `t`, curves flattened within
@@ -797,33 +965,43 @@ fn pattern(style: &StrokeStyle) -> Option<Pattern> {
     })
 }
 
-/// The most steps `pattern` takes over `subpaths`: each takes the
-/// pattern's lengths in turn until it ends. O(n + v) for n lengths and v
-/// vertices.
-fn dash_steps(pattern: &Pattern, subpaths: &[Subpath]) -> f64 {
+/// The most steps `pattern` takes over subpaths of `lengths` ([`distances`]):
+/// each takes the pattern's lengths in turn until it ends. O(s) for s
+/// subpaths.
+fn dash_steps(pattern: &Pattern, lengths: impl Iterator<Item = f64>) -> f64 {
     let count = pattern.lengths.len() as f64;
-    subpaths
-        .iter()
-        .map(|subpath| (length(subpath) / pattern.sum + 2.0) * count)
+    lengths
+        .map(|length| (length / pattern.sum + 2.0) * count)
         .sum()
 }
 
-/// The length of `subpath`, its closing segment included. O(n) for n
-/// vertices.
-fn length(subpath: &Subpath) -> f64 {
+/// Appends to `out` the distance along `subpath` of each of its vertices
+/// from the first, and last its length, its closing segment included, as
+/// SVG 2 measures it, along the path itself: a line's segment by its
+/// chord, and a curve's by the curve's length over its span
+/// ([`arc_length`]), each within an estimated [`SPAN_ERROR`] of
+/// `tolerance`; each halving the curves' lengths take is added to `work`.
+/// O(n) for n vertices.
+fn distances(subpath: &Subpath, tolerance: f64, work: &mut u64, out: &mut Vec<f64>) {
     let vertices = &subpath.vertices;
-    let mut total: f64 = vertices
-        .windows(2)
-        .map(|w| {
-            let d = sub(w[1].p, w[0].p);
-            d[0].hypot(d[1])
-        })
-        .sum();
-    if subpath.closed && vertices.len() > 1 {
-        let d = sub(vertices[0].p, vertices[vertices.len() - 1].p);
-        total += d[0].hypot(d[1]);
+    let closing = (subpath.closed && vertices.len() > 1).then(|| &vertices[0]);
+    let mut total = 0.0;
+    out.push(total);
+    for (from, to) in vertices.iter().zip(vertices.iter().skip(1).chain(closing)) {
+        total += match from.curve {
+            Some(curve) => {
+                let curve = &subpath.curves[curve as usize];
+                let (length, halvings) = arc_length(curve, from.span, tolerance);
+                *work += halvings as u64;
+                length
+            }
+            None => {
+                let d = sub(to.p, from.p);
+                d[0].hypot(d[1])
+            }
+        };
+        out.push(total);
     }
-    total
 }
 
 /// The start and end distances of the dashes along a subpath of `length`,
@@ -858,12 +1036,13 @@ fn positions(length: f64, pattern: &Pattern) -> Vec<(f64, f64)> {
     positions
 }
 
-/// Strokes the dashes of `subpath` under `pattern` into `outliner`. A
-/// closed subpath whose first and last dashes meet at its start joins
-/// them into one dash through the start, with its join, as SVG closes a
-/// subpath with a join; one dash all around draws it undashed. O(n + d +
-/// j) for n vertices, d steps, and j join, cap, and fold segments.
-fn dash(subpath: &Subpath, pattern: &Pattern, outliner: &mut Outliner) {
+/// Strokes the dashes of `subpath` under `pattern` into `outliner`, its
+/// vertices at `distances` along it ([`distances`]). A closed subpath
+/// whose first and last dashes meet at its start joins them into one dash
+/// through the start, with its join, as SVG closes a subpath with a join;
+/// one dash all around draws it undashed. O(n + d + j) for n vertices, d
+/// steps, and j join, cap, and fold segments.
+fn dash(subpath: &Subpath, distances: &[f64], pattern: &Pattern, outliner: &mut Outliner) {
     let mut vertices = subpath.vertices.clone();
     if vertices.len() < 2 {
         if !positions(0.0, pattern).is_empty() {
@@ -874,27 +1053,15 @@ fn dash(subpath: &Subpath, pattern: &Pattern, outliner: &mut Outliner) {
     if subpath.closed {
         vertices.push(vertices[0]);
     }
-    let mut distances = Vec::with_capacity(vertices.len());
-    let mut total = 0.0;
-    distances.push(0.0);
-    for w in vertices.windows(2) {
-        let d = sub(w[1].p, w[0].p);
-        total += d[0].hypot(d[1]);
-        distances.push(total);
-    }
-    let length = total;
+    let length = distances[distances.len() - 1];
     let mut dashes = positions(length, pattern);
     if subpath.closed && dashes == [(0.0, length)] {
         outliner.subpath(subpath);
         return;
     }
     let curves = &subpath.curves;
-    let mut cutter = Cutter {
-        vertices: &vertices,
-        distances: &distances,
-        curves,
-        cursor: 0,
-    };
+    let tolerance = outliner.tolerance;
+    let mut cutter = Cutter::new(&vertices, distances, curves, tolerance);
     // The first dash, to join to the last.
     let wrap = match (dashes.first(), dashes.last()) {
         (Some(&(start, first)), Some(&(_, last)))
@@ -913,12 +1080,7 @@ fn dash(subpath: &Subpath, pattern: &Pattern, outliner: &mut Outliner) {
     for (index, &(start, end)) in dashes.iter().enumerate() {
         let mut piece = cutter.cut(start, end);
         if let (Some(first), true) = (wrap, index + 1 == count) {
-            let mut head = Cutter {
-                vertices: &vertices,
-                distances: &distances,
-                curves,
-                cursor: 0,
-            };
+            let mut head = Cutter::new(&vertices, distances, curves, tolerance);
             // The piece ends at the closing copy of the start; the first
             // dash's start takes its place, with both of its directions and
             // its span as that dash ends it, so it joins there.
@@ -940,18 +1102,42 @@ fn dash(subpath: &Subpath, pattern: &Pattern, outliner: &mut Outliner) {
     }
 }
 
-/// Cuts dashes from a polyline by distance along it, in increasing order.
+/// Cuts dashes from a flattened subpath by distance along the path, in
+/// increasing order.
 struct Cutter<'a> {
     vertices: &'a [Vertex],
-    /// The distance of each vertex from the first.
+    /// The distance of each vertex from the first ([`distances`]).
     distances: &'a [f64],
     /// The curves the vertices refer to.
     curves: &'a [[V; 4]],
+    /// The tolerance the distances are measured within.
+    tolerance: f64,
     /// The segment the last dash ended on.
     cursor: usize,
+    /// The curve's span last cut inside, measured, and its segment, which
+    /// the cuts after it, in increasing order, mostly fall in.
+    measured: Option<(usize, Measured)>,
 }
 
-impl Cutter<'_> {
+impl<'a> Cutter<'a> {
+    /// Cuts from the start of `vertices`, at `distances` along them, of
+    /// `curves`, measured within `tolerance`. O(1).
+    fn new(
+        vertices: &'a [Vertex],
+        distances: &'a [f64],
+        curves: &'a [[V; 4]],
+        tolerance: f64,
+    ) -> Cutter<'a> {
+        Cutter {
+            vertices,
+            distances,
+            curves,
+            tolerance,
+            cursor: 0,
+            measured: None,
+        }
+    }
+
     /// The segment a dash starting at `distance` starts on: the later one
     /// at a vertex. Amortised O(1) over increasing distances.
     fn segment_from(&mut self, distance: f64) -> usize {
@@ -964,14 +1150,15 @@ impl Cutter<'_> {
 
     /// The point at `distance` along segment `segment`, with the path's
     /// directions there: an end vertex within 2⁻⁴⁰ of the segment's far
-    /// end's distance of it, or where the curve's point is the vertex's;
-    /// along a line its point, with its direction; inside a curve the
-    /// curve's point nearest the chord's, whose normal passes through the
-    /// chord's point, with the curve's directions there ([`directions`]),
-    /// the chord's where they vanish, so that the pieces on either side are
-    /// chords of the curve. Its parameter starts the span it leaves along.
-    /// O(1).
-    fn point(&self, segment: usize, distance: f64) -> Vertex {
+    /// end's distance of it, or where the curve's parameter is the
+    /// vertex's; along a line its point, with its direction; inside a
+    /// curve the curve's point at the parameter where its length from the
+    /// vertex reaches the distance ([`Measured::parameter_at`]), its span's
+    /// pieces kept for the next cut, with the curve's
+    /// directions there ([`directions`]), the chord's where they vanish, so
+    /// that the pieces on either side are chords of the curve. Its
+    /// parameter starts the span it leaves along. O(1).
+    fn point(&mut self, segment: usize, distance: f64) -> Vertex {
         let (d0, d1) = (self.distances[segment], self.distances[segment + 1]);
         // Within rounding of the distance, as at a vertex, so that no
         // piece is too short to hold a direction.
@@ -982,16 +1169,21 @@ impl Cutter<'_> {
         if d1 - distance <= near {
             return self.vertices[segment + 1];
         }
-        let f = (distance - d0) / (d1 - d0);
-        let from = &self.vertices[segment];
+        let from = self.vertices[segment];
         let (a, b) = (from.p, self.vertices[segment + 1].p);
-        let q = add(a, scale(sub(b, a), f));
         let chord = unit(sub(b, a));
         let [t0, t1] = from.span;
         let (p, tangents, at) = match from.curve {
             Some(curve) => {
                 let c = &self.curves[curve as usize];
-                let at = nearest(c, q, t0 + (t1 - t0) * f, from.span);
+                if !matches!(&self.measured, Some((s, _)) if *s == segment) {
+                    self.measured = None;
+                }
+                let tolerance = self.tolerance;
+                let (_, measured) = self
+                    .measured
+                    .get_or_insert_with(|| (segment, Measured::new(c, from.span, tolerance)));
+                let at = measured.parameter_at(distance - d0);
                 if at == t0 || at == t1 {
                     return self.vertices[if at == t0 { segment } else { segment + 1 }];
                 }
@@ -1001,7 +1193,10 @@ impl Cutter<'_> {
                     at,
                 )
             }
-            None => (q, (chord, chord), t0),
+            None => {
+                let f = (distance - d0) / (d1 - d0);
+                (add(a, scale(sub(b, a), f)), (chord, chord), t0)
+            }
         };
         Vertex {
             p,
@@ -1036,7 +1231,17 @@ impl Cutter<'_> {
             segment += 1;
             push(self.vertices[segment], &mut out);
         }
-        let last = self.point(segment, end);
+        let mut last = self.point(segment, end);
+        // An end found before the start, as a dash shorter than the
+        // precision its ends are found to may find it, is the start.
+        let first = out[0];
+        if out.len() == 1
+            && !last.corner
+            && last.curve == first.curve
+            && last.span[0] < first.span[0]
+        {
+            last = first;
+        }
         let before = out.len() - 1;
         // A vertex keeps its span to the next, which a corner, whose span
         // starts its own segment, does not hold.
@@ -2608,6 +2813,110 @@ mod tests {
         }
     }
 
+    /// Checks the butt end of `contours` at the cut through `point` across
+    /// `along`, its stroke behind it, or ahead of it when `ahead`: along
+    /// the cut, within half the width `h` less `margin` of the curve, the
+    /// point `margin` on the stroke's side is inside and the one `margin`
+    /// past it outside; where it is not, the offset along the cut. O(p)
+    /// for p outline points.
+    fn cut_within(
+        contours: &[Vec<[f32; 2]>],
+        (point, along): (V, V),
+        h: f64,
+        ahead: bool,
+        margin: f64,
+    ) -> Result<(), f64> {
+        for i in 0..=20 {
+            let u = -h + margin + 2.0 * (h - margin) * f64::from(i) / 20.0;
+            let q = add(point, scale(normal(along), u));
+            let (before, after) = (sub(q, scale(along, margin)), add(q, scale(along, margin)));
+            let (inside, outside) = if ahead {
+                (after, before)
+            } else {
+                (before, after)
+            };
+            if winding(contours, inside) == 0 || winding(contours, outside) != 0 {
+                return Err(u);
+            }
+        }
+        Ok(())
+    }
+
+    /// The length of the cubic `c` between the parameters `from` and `to`,
+    /// a reference for the stroker's: adaptive Simpson's rule on its speed
+    /// from its Bernstein form, each piece halved at least 4 times and
+    /// then until its halves' sum is within 15 times its share of 10⁻¹²
+    /// of the most its speed can be over the range, each half taking half
+    /// its share, at most 50 times. The share outweighs the speed's
+    /// rounding, which grows with the control points, and is far below
+    /// the stroker's. O(k) for k pieces.
+    fn exact_length(c: &[V; 4], from: f64, to: f64) -> f64 {
+        fn halve(
+            speed: &dyn Fn(f64) -> f64,
+            [a, b]: [f64; 2],
+            [fa, fm, fb]: [f64; 3],
+            (whole, share): (f64, f64),
+            depth: u32,
+        ) -> f64 {
+            let m = (a + b) * 0.5;
+            let (fl, fr) = (speed((a + m) * 0.5), speed((m + b) * 0.5));
+            let left = (m - a) / 6.0 * (fa + 4.0 * fl + fm);
+            let right = (b - m) / 6.0 * (fm + 4.0 * fr + fb);
+            let both = left + right;
+            if depth == 50 || (depth >= 4 && (both - whole).abs() <= 15.0 * share) {
+                return both + (both - whole) / 15.0;
+            }
+            let half = share * 0.5;
+            halve(speed, [a, m], [fa, fl, fm], (left, half), depth + 1)
+                + halve(speed, [m, b], [fm, fr, fb], (right, half), depth + 1)
+        }
+        let speed = |t: f64| {
+            let d = cubic_at(c, t).1;
+            d[0].hypot(d[1])
+        };
+        let fastest = c.windows(2).map(|w| {
+            let d = sub(w[1], w[0]);
+            3.0 * d[0].hypot(d[1])
+        });
+        let share = 1e-12 * fastest.fold(0.0, f64::max) * (to - from).abs();
+        let ends = [speed(from), speed((from + to) * 0.5), speed(to)];
+        let whole = (to - from) / 6.0 * (ends[0] + 4.0 * ends[1] + ends[2]);
+        halve(&speed, [from, to], ends, (whole, share), 0)
+    }
+
+    /// The parameter of the cubic `c` at `length` along it from its start,
+    /// by bisection on [`exact_length`], 1 past its length. O(k) for k
+    /// pieces of it.
+    fn exact_parameter(c: &[V; 4], length: f64) -> f64 {
+        let (mut low, mut high, mut reached) = (0.0, 1.0, 0.0);
+        for _ in 0..60 {
+            let middle = (low + high) * 0.5;
+            let piece = exact_length(c, low, middle);
+            if reached + piece < length {
+                (low, reached) = (middle, reached + piece);
+            } else {
+                high = middle;
+            }
+        }
+        (low + high) * 0.5
+    }
+
+    /// The point at `length` along the cubics `cubics`, each starting
+    /// where the last ends, and its unit direction. O(k) for k pieces of
+    /// them.
+    fn exact_at(cubics: &[[V; 4]], length: f64) -> (V, V) {
+        let mut rest = length;
+        for c in cubics {
+            let whole = exact_length(c, 0.0, 1.0);
+            if rest <= whole {
+                let (p, d) = cubic_at(c, exact_parameter(c, rest));
+                return (p, unit(d));
+            }
+            rest -= whole;
+        }
+        panic!("{length} lies past the cubics");
+    }
+
     #[test]
     fn caps_curves_and_their_dashes_across_their_direction() {
         // Circles of radius 6 to 50, flattened at 1/16, stroked 2 to 16
@@ -2617,32 +2926,12 @@ mod tests {
         // corner, 0,25 for half a width of 5, as the chords before an end
         // just past a vertex would. Each end lies within the tolerance of
         // the exact cut, the curve's normal where the dash ends along the
-        // flattened curve, at, just before, and just past every flattened
-        // vertex, the circle's joins among them, and between them.
+        // curve, at, just before, and just past the length of every
+        // flattened vertex along it, the circle's joins among them, and
+        // between them.
         let tolerance = 1.0 / 16.0;
         let margin = tolerance + 0.01;
         let narrow = |p: V| [p[0] as f32, p[1] as f32];
-        // Checks the butt end of `contours` at the cut through `point`
-        // across `along`, its stroke behind it, or ahead of it when
-        // `ahead`: along the cut, within half the width `h` less the
-        // margin of the curve, the margin on the stroke's side is inside
-        // and the margin past it outside.
-        let check = |contours: &[Vec<[f32; 2]>], (point, along): (V, V), h: f64, ahead: bool| {
-            for i in 0..=20 {
-                let u = -h + margin + 2.0 * (h - margin) * f64::from(i) / 20.0;
-                let q = add(point, scale(normal(along), u));
-                let (before, after) = (sub(q, scale(along, margin)), add(q, scale(along, margin)));
-                let (inside, outside) = if ahead {
-                    (after, before)
-                } else {
-                    (before, after)
-                };
-                (winding(contours, inside) != 0 && winding(contours, outside) == 0)
-                    .then_some(())
-                    .ok_or(u)?;
-            }
-            Ok::<(), f64>(())
-        };
         for (radius, h) in [(50.0, 5.0), (20.0, 8.0), (8.0, 1.0), (6.0, 4.5)] {
             let (cubics, path) = circle([0.0, 0.0], radius);
             let whole = StrokeStyle {
@@ -2661,34 +2950,32 @@ mod tests {
                 (p, unit(d))
             };
             let what = |at: f64| format!("radius {radius}, half width {h}, at {at}");
-            check(&solid, at(0.0), h, true).unwrap_or_else(|u| panic!("{} {u}", what(0.0)));
-            check(&solid, at(1.0), h, false).unwrap_or_else(|u| panic!("{} {u}", what(1.0)));
-            // The circle's flattened vertices, back to the first, and their
-            // lengths along it.
-            let mut vertices: Vec<V> = flatten(&path, &IDENTITY, tolerance).unwrap()[0]
+            let check = |contours: &[Vec<[f32; 2]>], cut: (V, V), ahead: bool| {
+                cut_within(contours, cut, h, ahead, margin)
+            };
+            check(&solid, at(0.0), true).unwrap_or_else(|u| panic!("{} {u}", what(0.0)));
+            check(&solid, at(1.0), false).unwrap_or_else(|u| panic!("{} {u}", what(1.0)));
+            // The lengths along the circle of its flattened vertices, back
+            // to the first.
+            let before: Vec<f64> = cubics
+                .iter()
+                .scan(0.0, |sum, c| {
+                    let start = *sum;
+                    *sum += exact_length(c, 0.0, 1.0);
+                    Some(start)
+                })
+                .collect();
+            let total = before[3] + exact_length(&cubics[3], 0.0, 1.0);
+            let subpath = &flatten(&path, &IDENTITY, tolerance).unwrap()[0];
+            let mut lengths: Vec<f64> = subpath
                 .vertices
                 .iter()
-                .map(|v| v.p)
+                .map(|v| {
+                    let curve = v.curve.expect("a curve") as usize;
+                    before[curve] + exact_length(&cubics[curve], 0.0, v.span[0])
+                })
                 .collect();
-            vertices.push(vertices[0]);
-            let mut lengths = vec![0.0];
-            for w in vertices.windows(2) {
-                let d = sub(w[1], w[0]);
-                lengths.push(lengths[lengths.len() - 1] + d[0].hypot(d[1]));
-            }
-            let total = lengths[lengths.len() - 1];
-            // The exact cut of a dash that ends `length` along the
-            // flattened circle: the curve's point nearest the polyline's
-            // there, and its direction.
-            let cut = |length: f64| {
-                let j = lengths.partition_point(|&l| l <= length) - 1;
-                let f = (length - lengths[j]) / (lengths[j + 1] - lengths[j]);
-                let q = add(vertices[j], scale(sub(vertices[j + 1], vertices[j]), f));
-                let nearest = cubics.iter().map(|c| (closest(c, q, (0.0, 1.0)), c));
-                let ((_, t), c) = nearest.min_by(|a, b| a.0.0.total_cmp(&b.0.0)).unwrap();
-                let (p, d) = cubic_at(c, t);
-                (p, unit(d))
-            };
+            lengths.push(total);
             let near = lengths[1..lengths.len() - 1]
                 .iter()
                 .flat_map(|&length| [-0.05, -0.005, 0.0, 0.005, 0.05].map(|o| length + o));
@@ -2710,9 +2997,10 @@ mod tests {
                 };
                 let ends = outline(&path, &ending, &IDENTITY, tolerance).unwrap();
                 let starts = outline(&path, &starting, &IDENTITY, tolerance).unwrap();
-                check(&ends, cut(length), h, false)
+                let cut = exact_at(&cubics, length);
+                check(&ends, cut, false)
                     .unwrap_or_else(|u| panic!("a dash ending {} {u}", what(length)));
-                check(&starts, cut(length), h, true)
+                check(&starts, cut, true)
                     .unwrap_or_else(|u| panic!("a dash starting {} {u}", what(length)));
             }
         }
@@ -3034,8 +3322,8 @@ mod tests {
         // Each takes dashes from its start, to its end, in its middle, and
         // 0,01 and 0,05 long. Each dash lies within the tolerance of the
         // union of the normals between its ends both ways: its ends are cut
-        // across the curve's own normals there, at the curve's point
-        // nearest the flattened curve's at the dash's length along it.
+        // across the curve's own normals there, at the curve's point at the
+        // dash's length along it.
         let tolerance = 1.0 / 16.0;
         let margin = tolerance + 1e-3;
         let (tight, quad) = parabola();
@@ -3066,42 +3354,9 @@ mod tests {
             (cusp, drawn(&cusp), 2.0, true),
         ];
         for (cubic, path, h, cusped) in cases {
-            let vertices: Vec<V> = flatten(&path, &IDENTITY, tolerance).unwrap()[0]
-                .vertices
-                .iter()
-                .map(|v| v.p)
-                .collect();
-            let mut lengths = vec![0.0];
-            for w in vertices.windows(2) {
-                let d = sub(w[1], w[0]);
-                lengths.push(lengths[lengths.len() - 1] + d[0].hypot(d[1]));
-            }
-            let total = lengths[lengths.len() - 1];
-            // The cusp's vertex, the one nearest it, and its length.
-            let at_cusp = (0..vertices.len())
-                .min_by(|&a, &b| {
-                    let (da, db) = (sub(vertices[a], [0.0, 7.5]), sub(vertices[b], [0.0, 7.5]));
-                    da[0].hypot(da[1]).total_cmp(&db[0].hypot(db[1]))
-                })
-                .map(|k| lengths[k])
-                .filter(|_| cusped);
-            // The parameter of the curve's point nearest the polyline's
-            // `length` along it, where a dash's cut there lies, on the
-            // cusp's side the length is on.
-            let parameter = |length: f64| {
-                let j = lengths
-                    .partition_point(|&l| l <= length)
-                    .clamp(1, lengths.len() - 1)
-                    - 1;
-                let f = (length - lengths[j]) / (lengths[j + 1] - lengths[j]);
-                let q = add(vertices[j], scale(sub(vertices[j + 1], vertices[j]), f));
-                let range = match at_cusp {
-                    Some(cusp) if length < cusp => (0.0, 0.5),
-                    Some(_) => (0.5, 1.0),
-                    None => (0.0, 1.0),
-                };
-                closest(&cubic, q, range).1
-            };
+            let total = exact_length(&cubic, 0.0, 1.0);
+            // The cusp's length along the curve, at its parameter 1/2.
+            let at_cusp = cusped.then(|| exact_length(&cubic, 0.0, 0.5));
             let mut spans: Vec<(f64, f64)> = match at_cusp {
                 Some(cusp) => [-0.1, -0.01, 0.001, 0.01, 0.1]
                     .into_iter()
@@ -3125,8 +3380,16 @@ mod tests {
                     vec![0.0, from as f32, (to - from) as f32, 1e4]
                 };
                 let range = (
-                    if from == 0.0 { 0.0 } else { parameter(from) },
-                    if to >= total { 1.0 } else { parameter(to) },
+                    if from == 0.0 {
+                        0.0
+                    } else {
+                        exact_parameter(&cubic, from)
+                    },
+                    if to >= total {
+                        1.0
+                    } else {
+                        exact_parameter(&cubic, to)
+                    },
                 );
                 let style = StrokeStyle {
                     width: 2.0 * h as f32,
@@ -3162,31 +3425,14 @@ mod tests {
         let mut path = drawn(&c);
         path.push(Command::Close);
         let h = 2.0;
-        let vertices: Vec<V> = flatten(&path, &IDENTITY, tolerance).unwrap()[0]
-            .vertices
-            .iter()
-            .map(|v| v.p)
-            .chain([c[0]])
-            .collect();
-        let mut lengths = vec![0.0];
-        for w in vertices.windows(2) {
-            let d = sub(w[1], w[0]);
-            lengths.push(lengths[lengths.len() - 1] + d[0].hypot(d[1]));
-        }
-        let total = lengths[lengths.len() - 1];
+        let total = exact_length(&c, 0.0, 1.0);
         // Dashes from 0 to 0,35 of the length and from 0,75 to its end,
         // which the pattern cuts short there, joined; their ends'
-        // parameters, nearest the polyline's points.
+        // parameters, at their lengths along it.
         let (first, gap) = ((0.35 * total) as f32, (0.4 * total) as f32);
-        let parameter = |length: f64| {
-            let j = lengths.partition_point(|&l| l <= length) - 1;
-            let f = (length - lengths[j]) / (lengths[j + 1] - lengths[j]);
-            let q = add(vertices[j], scale(sub(vertices[j + 1], vertices[j]), f));
-            closest(&c, q, (0.0, 1.0)).1
-        };
         let (to, from) = (
-            parameter(f64::from(first)),
-            parameter(f64::from(first) + f64::from(gap)),
+            exact_parameter(&c, f64::from(first)),
+            exact_parameter(&c, f64::from(first) + f64::from(gap)),
         );
         let style = StrokeStyle {
             width: 2.0 * h as f32,
@@ -3226,17 +3472,200 @@ mod tests {
         let subpath = &flatten(&path, &IDENTITY, tolerance).unwrap()[0];
         let mut cut = subpath.vertices.clone();
         cut.push(cut[0]);
-        let mut cutter = Cutter {
-            vertices: &cut,
-            distances: &lengths,
-            curves: &subpath.curves,
-            cursor: 0,
-        };
-        let last = cutter.cut(f64::from(first) + f64::from(gap), total);
+        let mut lengths = Vec::new();
+        distances(subpath, tolerance, &mut 0, &mut lengths);
+        let mut cutter = Cutter::new(&cut, &lengths, &subpath.curves, tolerance);
+        let end = lengths[lengths.len() - 1];
+        let last = cutter.cut(f64::from(first) + f64::from(gap), end);
         for v in &last[..last.len() - 1] {
             assert!(v.span[0] < v.span[1], "{v:?}");
         }
         assert_eq!(last[last.len() - 2].span[1], 1.0);
+    }
+
+    /// The open path of the cubics `cubics`, each starting where the last
+    /// ends. O(n).
+    fn chained(cubics: &[[V; 4]]) -> Vec<Command> {
+        let narrow = |p: V| [p[0] as f32, p[1] as f32];
+        let mut path = vec![Command::Move(narrow(cubics[0][0]))];
+        path.extend(
+            cubics
+                .iter()
+                .map(|c| Command::Cubic(narrow(c[1]), narrow(c[2]), narrow(c[3]))),
+        );
+        path
+    }
+
+    /// A spiral of `quarters` quarter circles counterclockwise from
+    /// (`radius`, 0), each `step` larger in radius than the last, about a
+    /// centre moved back along the last one's end normal, so that it leaves
+    /// that end along its direction, as cubics, their points the f32
+    /// path's own. O(n) for n quarters.
+    fn spiral(radius: f64, step: f64, quarters: usize) -> Vec<[V; 4]> {
+        let k = 0.552_284_749_830_793_4;
+        let axes = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+        let narrow = |p: V| [p[0] as f32, p[1] as f32].map(f64::from);
+        let mut centre = [0.0, 0.0];
+        let mut cubics: Vec<[V; 4]> = Vec::new();
+        for i in 0..quarters {
+            let r = radius + step * i as f64;
+            let (from, to) = (axes[i % 4], axes[(i + 1) % 4]);
+            let (start, end) = (add(centre, scale(from, r)), add(centre, scale(to, r)));
+            let c = [
+                start,
+                add(start, scale(to, k * r)),
+                add(end, scale(from, k * r)),
+                end,
+            ]
+            .map(narrow);
+            // Each starts where the last ends, as the path does.
+            cubics.push([cubics.last().map_or(c[0], |l| l[3]), c[1], c[2], c[3]]);
+            centre = sub(centre, scale(to, step));
+        }
+        cubics
+    }
+
+    #[test]
+    fn dashes_curves_by_their_own_length_over_turns() {
+        // SVG 2 places dash ends by distance along the path itself. A
+        // curve's chords, flattened within σ of a curve of radius ρ, fall
+        // short of it by about σ / (3ρ) of their length, about 2σ a full
+        // turn whatever the radius, so ends measured along them drift past
+        // the tolerance within a turn: 0,11 a turn at 1/16. Spirals of
+        // quarter circles of radius 6 to 21 and 50 to 65, four turns each;
+        // a wave of parabolas 2,5 in radius at their tips, turning 4,2
+        // times; and a wave of cubics with an inflection each, turning 4,3
+        // times; each 2 wide, so its turns and waves stay apart. Each dash
+        // ending, and each starting, at lengths spread along them lies
+        // within the tolerance of the cut across the curve's normal at its
+        // exact length along the path.
+        let tolerance = 1.0 / 16.0;
+        let margin = tolerance + 0.01;
+        let h = 1.0;
+        let elevated = |[p0, c, p2]: [V; 3]| {
+            let third = |p: V| add(p, scale(sub(c, p), 2.0 / 3.0));
+            [p0, third(p0), third(p2), p2]
+        };
+        let parabolas: Vec<[V; 3]> = (0..12)
+            .map(|i| {
+                let x = 10.0 * f64::from(i);
+                let apex = if i % 2 == 0 { 10.0 } else { -10.0 };
+                [[x, 0.0], [x + 5.0, apex], [x + 10.0, 0.0]]
+            })
+            .collect();
+        let mut waved = vec![Command::Move([0.0, 0.0])];
+        waved.extend(
+            parabolas
+                .iter()
+                .map(|q| Command::Quad([q[1][0] as f32, q[1][1] as f32], [q[2][0] as f32, 0.0])),
+        );
+        let inflected: Vec<[V; 4]> = (0..6)
+            .map(|i| {
+                let x = 24.0 * f64::from(i);
+                [
+                    [x, 0.0],
+                    [x + 8.0, 24.0],
+                    [x + 16.0, -24.0],
+                    [x + 24.0, 0.0],
+                ]
+            })
+            .collect();
+        let cases = [
+            ("the spiral from 6", spiral(6.0, 1.0, 16), None),
+            ("the spiral from 50", spiral(50.0, 1.0, 16), None),
+            (
+                "the parabolas",
+                parabolas.iter().map(|&q| elevated(q)).collect(),
+                Some(waved),
+            ),
+            ("the inflected cubics", inflected, None),
+        ];
+        for (what, cubics, path) in cases {
+            let path = path.unwrap_or_else(|| chained(&cubics));
+            let total: f64 = cubics.iter().map(|c| exact_length(c, 0.0, 1.0)).sum();
+            for i in 0..25 {
+                // The length as the pattern holds it.
+                let length = f64::from((total * (f64::from(i) + 0.37) / 25.0) as f32);
+                let style = |dashes: Vec<f32>| StrokeStyle {
+                    width: 2.0 * h as f32,
+                    dashes,
+                    ..StrokeStyle::default()
+                };
+                let ending = style(vec![length as f32, 1e4]);
+                let starting = style(vec![0.0, length as f32, 1e4, 1e4]);
+                let ends = outline(&path, &ending, &IDENTITY, tolerance).unwrap();
+                let starts = outline(&path, &starting, &IDENTITY, tolerance).unwrap();
+                let cut = exact_at(&cubics, length);
+                cut_within(&ends, cut, h, false, margin).unwrap_or_else(|u| {
+                    panic!("{what}: a dash ending at {length} of {total}: {u}")
+                });
+                cut_within(&starts, cut, h, true, margin).unwrap_or_else(|u| {
+                    panic!("{what}: a dash starting at {length} of {total}: {u}")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn measures_curves_within_a_share_of_the_tolerance() {
+        // Each flattened span's length as `distances` takes it within 2⁻²⁰
+        // of the tolerance of the curve's own, so that the at most 2¹⁸
+        // spans of a stroke sum within a quarter of it, and the length to
+        // the parameter a cut inside it takes within twice that: on
+        // circles of radius 0,005 to 10⁴, where 4 spans or 940 make a
+        // turn; needle-sharp parabolas, whose speed nearly vanishes as
+        // they turn back inside one span, away from its middle, and a
+        // milder one turning at a span's middle; cubics with inflections;
+        // a cusp, and near-cusps, looped and not; a loop smaller than the
+        // tolerance; and a cubic along a line, which turns back inside its
+        // spans, its speed vanishing there. The worst span errs by 2,9 ×
+        // 10⁻⁷ of the tolerance.
+        let tolerance = 1.0 / 16.0;
+        let share = tolerance * SPAN_ERROR;
+        let mut paths: Vec<Vec<Command>> = [0.005, 0.3, 8.0, 1e4]
+            .iter()
+            .map(|&radius| circle([0.0, 0.0], radius).1)
+            .collect();
+        for (control, end) in [
+            ([5.0, 1e5], [10.0, 3e4]),
+            ([-7.0, 3e4], [10.0, -2e3]),
+            ([23.0, 2e5], [10.0, 7e4]),
+            ([5.0, 100.0], [10.0, 0.0]),
+        ] {
+            paths.push(vec![Command::Move([0.0, 0.0]), Command::Quad(control, end)]);
+        }
+        for c in [
+            [[0.0, 0.0], [10.0, 10.0], [0.0, 10.0], [10.0, 20.0]],
+            [[0.0, 0.0], [5.0, 20.0], [5.0, -20.0], [10.0, 0.0]],
+            [[-10.0, 0.0], [10.0, 10.0], [-10.0, 10.0], [10.0, 0.0]],
+            [[-10.0, 0.0], [10.0, 10.1], [-10.0, 10.0], [10.0, 0.0]],
+            [[-10.0, 0.0], [10.0, 9.999], [-10.0, 10.0], [10.0, 0.0]],
+            [[0.0, 0.0], [0.2, 0.2], [-0.1, 0.2], [0.1, 0.0]],
+            [[0.0, 0.0], [100.0, 0.0], [-100.0, 0.0], [1.0, 0.0]],
+        ] {
+            paths.push(drawn(&c));
+        }
+        for path in &paths {
+            for subpath in flatten(path, &IDENTITY, tolerance).unwrap() {
+                for v in &subpath.vertices {
+                    let Some(curve) = v.curve else { continue };
+                    let c = &subpath.curves[curve as usize];
+                    let [t0, t1] = v.span;
+                    let exact = exact_length(c, t0, t1);
+                    let error = (arc_length(c, v.span, tolerance).0 - exact).abs();
+                    assert!(error <= share, "{c:?} over {t0} to {t1}: {error}");
+                    let measured = Measured::new(c, v.span, tolerance);
+                    for f in [0.1, 0.5, 0.93] {
+                        let at = measured.parameter_at(f * exact);
+                        let error = (exact_length(c, t0, at) - f * exact).abs();
+                        assert!(
+                            error <= 2.0 * share,
+                            "{c:?} at {f} of {t0} to {t1}: {error}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -42,9 +42,10 @@ use crate::raster::{FillRule, UNIT};
 use crate::stroke::{self, StrokeStyle};
 
 /// What a unit of a stroke's work ([`stroke::stroke`]) counts against
-/// [`paint::MAX_WORK`]: a dash step that draws nothing retires about 170
-/// instructions along a line and 370 along a circle, a pixel operation of
-/// a fill about 100.
+/// [`paint::MAX_WORK`]: a dash step that draws nothing retires about 175
+/// instructions along a line and 380 along a circle, and a pixel
+/// operation of a fill about 100; a unit of dashing a curve retires up to
+/// about 550, which this charges up to 1,4 times short.
 const STROKE_UNIT: u64 = 4;
 
 /// What a compilation starts from.
