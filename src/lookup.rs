@@ -164,13 +164,19 @@ const FACTOR: u32 = 0x9E37_79B9;
 ///
 /// The polynomial is linear and unseeded, so texts can be made to collide
 /// whatever the seed, and some edits of a text collide as they come: a
-/// change d of a lane's top byte adds d × 2²⁴ times its power, of which
-/// only the power's low 8 bits count, so two such changes at one place of
-/// vectors k apart cancel where d × ([`FACTOR`]ᵏ − 1) is a multiple of
-/// 2⁸, as for a letter's case changed one way in one vector and the other
-/// way in another (d = ±0x20, any k) or two bytes swapped 32 vectors
-/// apart. Each such text costs a miss, never another text's entry, and
-/// the probe bound limits them.
+/// change d of a lane's top byte in vector j adds d × 2²⁴ × [`FACTOR`]ʲ,
+/// of which only the power's low 8 bits count, so changes d₁ and d₂ at
+/// one place of vectors j and k cancel where d₁ × [`FACTOR`]ʲ +
+/// d₂ × [`FACTOR`]ᵏ is a multiple of 2⁸. As [`FACTOR`] is 1 modulo 8, that
+/// holds for any two flips of a top byte's bit 7, a letter's case changed
+/// one way in one vector and the other way in another (d = ±0x20) at any
+/// distance, and two bytes swapped that differ by a multiple of 0x10 an
+/// even number of vectors apart, by a multiple of 4 a multiple of 8
+/// vectors apart, or by anything a multiple of 32 apart. A text that
+/// collides so still finds its own entry, past the other's: a slower hit,
+/// and a miss only where more than [`PROBES`] keys share a home's window.
+/// Texts of fewer than 16 bytes keep every byte ([`tail`]) and never
+/// collide so.
 ///
 /// Inline in every caller, as a call would make a cache's lookup keep its
 /// values on the stack around it. O(n) for n bytes.
