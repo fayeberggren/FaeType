@@ -421,32 +421,129 @@ const fn next_seq<const N: usize>() -> [u8; N] {
     out
 }
 
-/// Inclusive bitwise-OR prefix sum over a single `u64` table slice in place.
-/// O(r) for r rows.
+/// Inclusive bitwise-OR prefix sums over two `[u64; CELLS]` tables up to
+/// index `max` in one 2×-unrolled loop with a single induction variable and
+/// statically proved bounds. O(max).
 #[inline(always)]
-fn prefix_or_u64(rows: &mut [u64]) {
-    let Some((first, rest)) = rows.split_first_mut() else {
+fn prefix_or_pair_64(a: &mut [u64; CELLS], b: &mut [u64; CELLS], max: usize) {
+    let max = max.min(CELLS - 1);
+    if max == 0 {
         return;
-    };
-    let mut acc = *first;
-    for row in rest {
-        acc |= *row;
-        *row = acc;
+    }
+    let (mut va, mut vb) = (a[0], b[0]);
+    let mut i = 1usize;
+    while i < max {
+        va |= a[i];
+        a[i] = va;
+        va |= a[i + 1];
+        a[i + 1] = va;
+        vb |= b[i];
+        b[i] = vb;
+        vb |= b[i + 1];
+        b[i + 1] = vb;
+        i += 2;
+    }
+    if i <= max {
+        va |= a[i];
+        a[i] = va;
+        vb |= b[i];
+        b[i] = vb;
     }
 }
 
-/// Inclusive bitwise-OR prefix sums over all four 64-edge tables of a plane.
+/// Inclusive bitwise-OR prefix sums over four `[u64; CELLS]` tables up to
+/// index `max` in one 2×-unrolled loop with a single induction variable and
+/// statically proved bounds. O(max).
+#[inline(always)]
+fn prefix_or_quad_64(
+    a: &mut [u64; CELLS],
+    b: &mut [u64; CELLS],
+    c: &mut [u64; CELLS],
+    d: &mut [u64; CELLS],
+    max: usize,
+) {
+    let max = max.min(CELLS - 1);
+    if max == 0 {
+        return;
+    }
+    let (mut va, mut vb, mut vc, mut vd) = (a[0], b[0], c[0], d[0]);
+    let mut i = 1usize;
+    while i < max {
+        va |= a[i];
+        a[i] = va;
+        va |= a[i + 1];
+        a[i + 1] = va;
+        vb |= b[i];
+        b[i] = vb;
+        vb |= b[i + 1];
+        b[i + 1] = vb;
+        vc |= c[i];
+        c[i] = vc;
+        vc |= c[i + 1];
+        c[i + 1] = vc;
+        vd |= d[i];
+        d[i] = vd;
+        vd |= d[i + 1];
+        d[i + 1] = vd;
+        i += 2;
+    }
+    if i <= max {
+        va |= a[i];
+        a[i] = va;
+        vb |= b[i];
+        b[i] = vb;
+        vc |= c[i];
+        c[i] = vc;
+        vd |= d[i];
+        d[i] = vd;
+    }
+}
+
+/// Inclusive bitwise-OR prefix sums over all four 64-edge tables of one plane,
+/// fusing the x-tables and y-tables into two loops. O(max_x + max_y).
+#[inline(always)]
+fn prefix_or_one_plane(t: &mut [u64], max_x: usize, max_y: usize) {
+    let (tx, ty) = t.split_at_mut(2 * TABLE_STRIDE);
+    let (x0, x1) = tx.split_at_mut(TABLE_STRIDE);
+    let (y0, y1) = ty.split_at_mut(TABLE_STRIDE);
+    prefix_or_pair_64(
+        (&mut x0[..CELLS]).try_into().expect("CELLS"),
+        (&mut x1[..CELLS]).try_into().expect("CELLS"),
+        max_x,
+    );
+    prefix_or_pair_64(
+        (&mut y0[..CELLS]).try_into().expect("CELLS"),
+        (&mut y1[..CELLS]).try_into().expect("CELLS"),
+        max_y,
+    );
+}
+
+/// Inclusive bitwise-OR prefix sums over all eight 64-edge tables of two
+/// planes, fusing all four x-tables and all four y-tables into two loops.
 /// O(max_x + max_y).
 #[inline(always)]
-fn prefix_or_plane(t: &mut [u64], max_x: usize, max_y: usize) {
-    prefix_or_u64(&mut t[..=max_x]);
-    if max_x > 0 {
-        prefix_or_u64(&mut t[TABLE_STRIDE + 1..=TABLE_STRIDE + max_x]);
-    }
-    prefix_or_u64(&mut t[2 * TABLE_STRIDE..=2 * TABLE_STRIDE + max_y]);
-    if max_y > 0 {
-        prefix_or_u64(&mut t[3 * TABLE_STRIDE + 1..=3 * TABLE_STRIDE + max_y]);
-    }
+fn prefix_or_two_planes(t: &mut [u64], max_x: usize, max_y: usize) {
+    let (p0, p1) = t.split_at_mut(PLANE_STRIDE);
+    let (p0x, p0y) = p0.split_at_mut(2 * TABLE_STRIDE);
+    let (p0_x0, p0_x1) = p0x.split_at_mut(TABLE_STRIDE);
+    let (p0_y0, p0_y1) = p0y.split_at_mut(TABLE_STRIDE);
+    let (p1x, p1y) = p1.split_at_mut(2 * TABLE_STRIDE);
+    let (p1_x0, p1_x1) = p1x.split_at_mut(TABLE_STRIDE);
+    let (p1_y0, p1_y1) = p1y.split_at_mut(TABLE_STRIDE);
+    prefix_or_quad_64(
+        (&mut p0_x0[..CELLS]).try_into().expect("CELLS"),
+        (&mut p0_x1[..CELLS]).try_into().expect("CELLS"),
+        (&mut p1_x0[..CELLS]).try_into().expect("CELLS"),
+        (&mut p1_x1[..CELLS]).try_into().expect("CELLS"),
+        max_x,
+    );
+    prefix_or_quad_64(
+        (&mut p0_y0[..CELLS]).try_into().expect("CELLS"),
+        (&mut p0_y1[..CELLS]).try_into().expect("CELLS"),
+        (&mut p1_y0[..CELLS]).try_into().expect("CELLS"),
+        (&mut p1_y1[..CELLS]).try_into().expect("CELLS"),
+        max_y,
+    );
 }
 
 /// Scatters up to 64 edges' cell spans into plane at `OFF` using native
@@ -690,7 +787,7 @@ fn table_crossing_one_plane(
         &sy0[..scatter],
         &sy1[..scatter],
     );
-    prefix_or_plane(&mut t0[..PLANE_STRIDE], max_x, max_y);
+    prefix_or_one_plane(&mut t0[..PLANE_STRIDE], max_x, max_y);
 
     let mut e0 = 0u64;
     for (c_idx, contour) in contours.iter().enumerate() {
@@ -783,8 +880,7 @@ fn table_crossing_two_planes(
         &sy0[64..p1_end],
         &sy1[64..p1_end],
     );
-    prefix_or_plane(&mut t[..PLANE_STRIDE], max_x, max_y);
-    prefix_or_plane(&mut t[PLANE_STRIDE..2 * PLANE_STRIDE], max_x, max_y);
+    prefix_or_two_planes(&mut t[..2 * PLANE_STRIDE], max_x, max_y);
 
     let mut e0 = 0u64;
     let mut e1 = 0u64;
