@@ -1767,22 +1767,27 @@ impl RasterBatch {
         // The tables in place, each word written over a zero.
         out.resize(walks_at + self.walks.len() * WALK_WORDS, 0);
         let (job_words, rest) = out[jobs..].split_at_mut(rows_at - jobs);
-        let (row_words, rest) = rest.split_at_mut(lines_at - rows_at);
-        let (line_words, walk_words) = rest.split_at_mut(walks_at - lines_at);
-        let mut row_slots = row_words.chunks_exact_mut(ROW_WORDS);
+        let (mut row_words, rest) = rest.split_at_mut(lines_at - rows_at);
+        let (mut line_words, walk_words) = rest.split_at_mut(walks_at - lines_at);
         let job_slots = job_words.chunks_exact_mut(JOB_WORDS);
         for ((index, job), slot) in self.jobs.iter().enumerate().zip(job_slots) {
             slot.copy_from_slice(&job.words());
-            // Each coverage row's job and its row there, in order.
-            for (row, slot) in (0..job.height).zip(&mut row_slots) {
-                slot.copy_from_slice(&[index as u32, row]);
+            // Each coverage row's job and its row there, then each line's
+            // ends and its job, each job's taking the words after the last
+            // job's.
+            let rows;
+            (rows, row_words) =
+                std::mem::take(&mut row_words).split_at_mut(job.height as usize * ROW_WORDS);
+            for (row, slot) in rows.chunks_exact_mut(ROW_WORDS).enumerate() {
+                slot.copy_from_slice(&[index as u32, row as u32]);
             }
-        }
-        // Each line's ends and its job, the jobs' lines lying in turn.
-        let mut line_slots = line_words.chunks_exact_mut(LINE_WORDS);
-        for (index, job) in self.jobs.iter().enumerate() {
             let lines = &self.lines[job.lines.start as usize..job.lines.end as usize];
-            for (&Line { x0, y0, x1, y1 }, slot) in lines.iter().zip(&mut line_slots) {
+            let words;
+            (words, line_words) =
+                std::mem::take(&mut line_words).split_at_mut(lines.len() * LINE_WORDS);
+            for (&Line { x0, y0, x1, y1 }, slot) in
+                lines.iter().zip(words.chunks_exact_mut(LINE_WORDS))
+            {
                 slot.copy_from_slice(&[x0 as u32, y0 as u32, x1 as u32, y1 as u32, index as u32]);
             }
         }
