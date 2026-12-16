@@ -42,8 +42,9 @@ use crate::raster::{FillRule, UNIT};
 use crate::stroke::{self, StrokeStyle};
 
 /// What a unit of a stroke's work ([`stroke::stroke`]) counts against
-/// [`paint::MAX_WORK`]: a dash step that draws nothing retires about 400
-/// instructions, a pixel operation of a fill about 100.
+/// [`paint::MAX_WORK`]: a dash step that draws nothing retires about 170
+/// instructions along a line and 370 along a circle, a pixel operation of
+/// a fill about 100.
 const STROKE_UNIT: u64 = 4;
 
 /// What a compilation starts from.

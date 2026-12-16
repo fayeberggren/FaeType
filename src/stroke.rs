@@ -928,7 +928,11 @@ fn dash(subpath: &Subpath, pattern: &Pattern, outliner: &mut Outliner) {
         if piece.len() > 1 {
             outliner.open(&piece, curves);
         } else {
-            outliner.dot(piece[0].p, cutter.direction(start));
+            // Both caps take SVG 2's direction of the path at the dash's
+            // distance: the leaving one at a vertex, as [`Cutter::point`]
+            // gives it, which at the end of an open subpath is the
+            // arriving one.
+            outliner.dot(piece[0].p, piece[0].tangents.1);
         }
         if outliner.overflow {
             return;
@@ -1009,12 +1013,16 @@ impl Cutter<'_> {
     }
 
     /// The vertices of the dash from `start` to `end`, the polyline's own
-    /// between, with no two consecutive points equal; an end inside a
-    /// segment ends the span of the vertex before it. O(k) for k vertices
-    /// in it, amortised over increasing dashes.
+    /// between, with no two consecutive points equal, the one point at
+    /// `start` for a dash of zero length; an end inside a segment ends the
+    /// span of the vertex before it. O(k) for k vertices in it, amortised
+    /// over increasing dashes.
     fn cut(&mut self, start: f64, end: f64) -> Vec<Vertex> {
         let mut segment = self.segment_from(start);
         let mut out = vec![self.point(segment, start)];
+        if end == start {
+            return out;
+        }
         // Where rounding puts a vertex onto the start's cut, the vertex
         // starts the dash, with its own directions and span.
         let push = |vertex: Vertex, out: &mut Vec<Vertex>| {
@@ -1038,14 +1046,6 @@ impl Cutter<'_> {
         push(last, &mut out);
         self.cursor = segment;
         out
-    }
-
-    /// The direction at `distance`, where the last cut, of zero length,
-    /// lay, which both its caps take: SVG 2's direction of the path at a
-    /// distance, the leaving one at a vertex, as [`Cutter::point`] gives
-    /// it, which at the end of an open subpath is the arriving one. O(1).
-    fn direction(&self, distance: f64) -> V {
-        self.point(self.cursor, distance).tangents.1
     }
 }
 
