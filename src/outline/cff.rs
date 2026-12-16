@@ -1238,11 +1238,19 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                     stack_len = 0;
                 }
                 19 | 20 => {
-                    code = match self.hintmask::<CFF2, HINTS>(b0, values, stack_len, code) {
-                        Ok(rest) => rest,
-                        Err(e) => break 'run Err(e),
-                    };
-                    stack_len = 0;
+                    if !HINTS && stack_len == 0 && self.width_done {
+                        let length = self.stems.div_ceil(8);
+                        let Some(rest) = code.get(length..) else {
+                            break 'run Err(Error::Malformed("hintmask truncated"));
+                        };
+                        code = rest;
+                    } else {
+                        code = match self.hintmask::<CFF2, HINTS>(b0, values, stack_len, code) {
+                            Ok(rest) => rest,
+                            Err(e) => break 'run Err(e),
+                        };
+                        stack_len = 0;
+                    }
                 }
                 15 if CFF2 => {
                     if stack_len < 1 {
