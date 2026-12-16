@@ -252,6 +252,27 @@ pub fn fill_work(
     }))
 }
 
+/// The pixel operations drawing the `COLR` presentation of `glyph` in
+/// `style` takes, as [`render`] compiles and draws it, counted as the
+/// paint pipeline counts them without drawing ([`paint::work`]): 0 when
+/// it draws nothing, `None` when the face has none, and the limit's
+/// [`Error`] when the compilation or the picture passes one. O(as for
+/// [`render`]'s compilation, and each shape's points, lines, and pixels).
+pub fn picture_work(
+    instance: &FaceInstance,
+    glyph: u16,
+    style: &Style,
+    scratch: &mut Scratch,
+) -> Result<Option<u64>, Error> {
+    let Some(compiled) = compile(instance, glyph, style, scratch)? else {
+        return Ok(None);
+    };
+    Ok(Some(match picture_area(compiled.extent)? {
+        Some(area) => paint::work(&compiled.ops, area, Space::Linear, style.size, 0)?,
+        None => 0,
+    }))
+}
+
 /// The face's `COLR` and `CPAL` tables, when both parse: a `COLR` table
 /// without a `CPAL` table is ignored, as the COLR chapter requires. O(log
 /// t) for t tables.

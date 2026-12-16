@@ -217,6 +217,23 @@ impl SvgDocument {
         Ok(paint::fill_work(&compiled.strokes, area))
     }
 
+    /// The pixel operations [`SvgDocument::render`] takes drawing the
+    /// document, its compilation's among them, counted as the paint
+    /// pipeline counts them without drawing ([`paint::work`]), and the
+    /// limit's [`Error`] when the compilation or the picture passes one.
+    /// O(as for `render`'s compilation, and each shape's points, lines, and
+    /// pixels).
+    pub fn picture_work(&self, transform: &Affine, area: Raster) -> Result<u64, Error> {
+        let (compiled, size) = self.compile_document(transform, area, false)?;
+        Ok(paint::work(
+            &compiled.ops,
+            area,
+            Space::Srgb,
+            size,
+            compiled.work,
+        )?)
+    }
+
     /// The document compiled as [`SvgDocument::render`] draws it into
     /// `area`, with its strokes' fills kept when `strokes` is set, and
     /// the size it draws at. O(as for `render`'s compilation).
@@ -264,6 +281,57 @@ impl SvgDocument {
         foreground: paint::Color,
         transform: &Affine,
     ) -> Result<Option<(Picture, i32, i32, bool)>, Error> {
+        let Some((compiled, area, size, reads_foreground)) =
+            self.compile_element(id, em, palette, foreground, transform)?
+        else {
+            return Ok(None);
+        };
+        let (picture, _) =
+            paint::execute_spent(&compiled.ops, area, Space::Srgb, size, compiled.work)?;
+        Ok(Some((picture, area.x, area.y, reads_foreground)))
+    }
+
+    /// The pixel operations [`SvgDocument::render_element`] takes drawing
+    /// the element, its compilation's among them, counted as the paint
+    /// pipeline counts them without drawing ([`paint::work`]), or `None`
+    /// when there is no such element or it draws nothing. O(as for
+    /// `render`'s compilation, and each shape's points, lines, and
+    /// pixels).
+    pub(crate) fn element_work(
+        &self,
+        id: &str,
+        em: f64,
+        palette: Vec<Option<paint::Color>>,
+        foreground: paint::Color,
+        transform: &Affine,
+    ) -> Result<Option<u64>, Error> {
+        let Some((compiled, area, size, _)) =
+            self.compile_element(id, em, palette, foreground, transform)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(paint::work(
+            &compiled.ops,
+            area,
+            Space::Srgb,
+            size,
+            compiled.work,
+        )?))
+    }
+
+    /// The element compiled as [`SvgDocument::render_element`] draws it,
+    /// the device pixels it paints, the size it draws at, and whether a
+    /// `currentColor` resolved to the text colour; `None` when there is no
+    /// such element or it paints no pixel. O(as for `render`'s
+    /// compilation).
+    fn compile_element(
+        &self,
+        id: &str,
+        em: f64,
+        palette: Vec<Option<paint::Color>>,
+        foreground: paint::Color,
+        transform: &Affine,
+    ) -> Result<Option<(render::Compiled, Raster, f32, bool)>, Error> {
         let Some(node) = self.tree.by_id(id) else {
             return Ok(None);
         };
@@ -307,14 +375,7 @@ impl SvgDocument {
         if area.width == 0 || area.height == 0 {
             return Ok(None);
         }
-        let (picture, _) =
-            paint::execute_spent(&compiled.ops, area, Space::Srgb, size, compiled.work)?;
-        Ok(Some((
-            picture,
-            area.x,
-            area.y,
-            context.reads_foreground.get(),
-        )))
+        Ok(Some((compiled, area, size, context.reads_foreground.get())))
     }
 }
 

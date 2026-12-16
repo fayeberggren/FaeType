@@ -1098,13 +1098,13 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     let mut rasterizer = Rasterizer::default();
     let shape = zigzag(40_000);
     assert_eq!(
-        rasterizer.rasterize(&shape, extent, MAX_WORK, max_fill_work(16.0)),
+        rasterizer.rasterize(&shape, extent, MAX_WORK, max_fill_work(16.0), true),
         Err(Error::Fill)
     );
     assert!(rasterizer.lines.len() < 1000, "{}", rasterizer.lines.len());
     assert!(rasterizer.cover.is_empty());
     assert_eq!(
-        rasterizer.rasterize(&shape, extent, 1 << 24, max_fill_work(4096.0)),
+        rasterizer.rasterize(&shape, extent, 1 << 24, max_fill_work(4096.0), true),
         Err(Error::Work)
     );
     // Counted alone, within the picture, it takes what walking it takes
@@ -1165,4 +1165,78 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
     // Work already spent counts against the picture's limit.
     let spent = execute_spent(&ops, area(2, 1), Space::Srgb, SIZE, MAX_WORK - 1);
     assert_eq!(spent.map(|(_, work)| work), Err(Error::Work));
+}
+
+#[test]
+fn counting_takes_the_work_drawing_takes() {
+    let shape = |x0, y0, x1, y1, supersample| Shape {
+        supersample,
+        ..rectangle(x0, y0, x1, y1)
+    };
+    let group = |clip: Option<Shape>, filter: Option<Arc<Filter>>| {
+        Op::Push(Group {
+            opacity: 0.5,
+            mode: Mode::Multiply,
+            clip,
+            filter,
+        })
+    };
+    let blur = |sigma: f64| {
+        Arc::new(Filter {
+            region: [2, 2, 40, 30],
+            primitives: vec![
+                filter::Primitive {
+                    kind: filter::Kind::Blur {
+                        input: filter::Input::Source,
+                        sigma: [sigma, sigma],
+                    },
+                    subregion: [0, 0, 64, 64],
+                    space: Space::Linear,
+                },
+                filter::Primitive {
+                    kind: filter::Kind::Merge {
+                        inputs: vec![filter::Input::Result(0), filter::Input::SourceAlpha],
+                    },
+                    subregion: [4, 4, 30, 30],
+                    space: Space::Srgb,
+                },
+            ],
+        })
+    };
+    let solid = |shape: Option<Shape>| Op::Fill {
+        shape,
+        paint: Paint::Solid([0.2, 0.4, 0.6, 0.8]),
+    };
+    let ops = vec![
+        solid(None),
+        solid(Some(shape(3.5, 4.25, 30.0, 20.5, false))),
+        group(Some(shape(1.0, 1.0, 20.0, 25.0, true)), None),
+        solid(Some(shape(-5.0, 2.0, 70.0, 9.0, true))),
+        Op::Mask(MaskKind::Luminance),
+        solid(Some(shape(0.0, 0.0, 12.0, 12.0, false))),
+        Op::Pop,
+        group(Some(shape(6.0, 6.0, 26.0, 18.0, false)), Some(blur(3.0))),
+        solid(Some(shape(8.0, 8.0, 16.0, 16.0, true))),
+        group(None, Some(blur(0.5))),
+        solid(None),
+        Op::Pop,
+        Op::Pop,
+    ];
+    for space in [Space::Linear, Space::Srgb] {
+        for spent in [0, 1000] {
+            let drawn = execute_spent(&ops, area(48, 40), space, 32.0, spent).map(|(_, w)| w);
+            assert!(drawn.is_ok());
+            assert_eq!(work(&ops, area(48, 40), space, 32.0, spent), drawn);
+        }
+    }
+    // Counting stops at the limits drawing stops at.
+    let spent = MAX_WORK - 2000;
+    assert_eq!(
+        work(&ops, area(48, 40), Space::Linear, 32.0, spent),
+        Err(Error::Work)
+    );
+    assert_eq!(
+        execute_spent(&ops, area(48, 40), Space::Linear, 32.0, spent).map(|(_, w)| w),
+        Err(Error::Work)
+    );
 }

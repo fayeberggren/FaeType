@@ -504,16 +504,18 @@ impl Rasterizer {
     /// pixels it may cover there and the work it took ([`Self::count`]),
     /// `None` when none, the work counted before any band runs:
     /// [`Error::Fill`] past `fill_limit`, else [`Error::Work`] past `left`,
-    /// `cover` then unchanged. O(p + min(l × b + c + r, limit)) for p
-    /// points, l lines, b bands of rows that fit the path renderer's
-    /// scratch, c cells crossed, r raster pixels, and the lesser limit, all
-    /// of which but the points it counts.
+    /// `cover` then unchanged; unless `draw` is set, `cover` is left
+    /// transparent. O(p + min(l × b + c + r, limit)) for p points, l lines,
+    /// b bands of rows that fit the path renderer's scratch, c cells
+    /// crossed, r raster pixels, and the lesser limit, all of which but the
+    /// points it counts; O(p + min(l, limit) + r) unless `draw` is set.
     fn rasterize(
         &mut self,
         shape: &Shape,
         extent: Bounds,
         left: u64,
         fill_limit: u64,
+        draw: bool,
     ) -> Result<Option<(Bounds, u64)>, Error> {
         let over = if fill_limit < left {
             Error::Fill
@@ -534,6 +536,9 @@ impl Rasterizer {
         let (width, height) = (bounds.width(), bounds.height());
         self.cover.clear();
         self.cover.resize(width * height, 0);
+        if !draw {
+            return Ok(Some((bounds, work)));
+        }
         for top in (0..height).step_by(band) {
             let rows = band.min(height - top);
             self.batch.clear();
@@ -644,6 +649,8 @@ struct Executor {
     /// The most fill work one fill or clip may take.
     fill_limit: u64,
     raster: Rasterizer,
+    /// Whether it draws, or only counts the work drawing takes.
+    draw: bool,
 }
 
 /// Runs `ops` into a picture of the device pixels `area`, compositing in
@@ -665,7 +672,7 @@ pub fn execute_spent(
     size: f32,
     spent: u64,
 ) -> Result<(Picture, u64), Error> {
-    let (root, work) = run(ops, area, space, size, spent)?;
+    let (root, work) = run(ops, area, space, size, spent, true)?;
     let picture = Picture {
         width: area.width,
         height: area.height,
@@ -684,7 +691,7 @@ pub fn execute_image(
     size: f32,
     spent: u64,
 ) -> Result<(Image, u64), Error> {
-    let (root, work) = run(ops, area, space, size, spent)?;
+    let (root, work) = run(ops, area, space, size, spent, true)?;
     let mut pixels = Vec::with_capacity(root.pixels.len() * 4);
     for &[r, g, b, a] in &root.pixels {
         let a = fraction(a);
@@ -706,15 +713,28 @@ pub fn execute_image(
     Ok((image, work))
 }
 
+/// The pixel operations [`execute_spent`] takes over `ops`, counted as it
+/// counts them and within the same limits, without drawing: no coverage
+/// is rasterised and no pixel shaded or composited, though a filter still
+/// runs, on its group's transparent layer. O(Σ (p + l + c)) for each
+/// fill's and clip's p points, l lines, and c pixels covered, plus the
+/// pixels of each layer, the root's among them, and each filter's pixel
+/// operations.
+pub fn work(ops: &[Op], area: Raster, space: Space, size: f32, spent: u64) -> Result<u64, Error> {
+    run(ops, area, space, size, spent, false).map(|(_, work)| work)
+}
+
 /// Runs `ops` into the root layer over `area`, drawn at `size` as for
 /// [`execute`], `spent` pixel operations already taken, returning it and
-/// the operations taken in all. O(ops × covered pixels).
+/// the operations taken in all; unless `draw` is set, only counting them
+/// ([`work`]). O(ops × covered pixels).
 fn run(
     ops: &[Op],
     area: Raster,
     space: Space,
     size: f32,
     spent: u64,
+    draw: bool,
 ) -> Result<(Layer, u64), Error> {
     if spent > MAX_WORK {
         return Err(Error::Work);
@@ -730,6 +750,7 @@ fn run(
         work: spent,
         fill_limit: max_fill_work(size),
         raster: Rasterizer::default(),
+        draw,
     };
     if executor.live > MEMORY {
         return Err(Error::Memory);
@@ -795,10 +816,13 @@ impl Executor {
         let bounds = match shape {
             None => extent,
             Some(shape) => {
-                match self
-                    .raster
-                    .rasterize(shape, extent, self.left(), self.fill_limit)?
-                {
+                match self.raster.rasterize(
+                    shape,
+                    extent,
+                    self.left(),
+                    self.fill_limit,
+                    self.draw,
+                )? {
                     Some((bounds, work)) => {
                         self.spend(work)?;
                         bounds
@@ -811,6 +835,11 @@ impl Executor {
             return Ok(());
         }
         self.spend(bounds.area())?;
+        if !self.draw {
+            let layer = self.top();
+            layer.dirty = layer.dirty.union(&bounds);
+            return Ok(());
+        }
         let cover = shape.map(|_| self.raster.cover.as_slice());
         let layer = self.layers.last_mut().expect("the root layer");
         let width = bounds.width();
@@ -890,10 +919,13 @@ impl Executor {
             Some(shape) => {
                 // Coverage within the parent's extent, at most MAX_SIDE²
                 // bytes, charged with the layer below.
-                match self
-                    .raster
-                    .rasterize(shape, parent, self.left(), self.fill_limit)?
-                {
+                match self.raster.rasterize(
+                    shape,
+                    parent,
+                    self.left(),
+                    self.fill_limit,
+                    self.draw,
+                )? {
                     Some((bounds, work)) if group.filter.is_some() => {
                         // A filter reads its whole region: the coverage
                         // spread over it.
@@ -970,6 +1002,10 @@ impl Executor {
         self.work += region.area();
         if self.work > MAX_WORK {
             return Err(Error::Work);
+        }
+        if !self.draw {
+            parent.dirty = parent.dirty.union(&region);
+            return Ok(());
         }
         let opacity = fraction(group.opacity);
         for y in region.y0..region.y1 {

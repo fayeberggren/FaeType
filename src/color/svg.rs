@@ -135,39 +135,19 @@ fn gunzip(data: &[u8], limit: usize) -> Option<Vec<u8>> {
 /// `glyph<N>`. O(r + as for [`SvgDocument::render`]) for the table's r
 /// records, which it checks again, after the document's first parse.
 pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rendered, Error> {
-    let face = instance.face();
-    let font = face.font();
-    let Some(table) = font.table(SVG) else {
+    let Some(element) = element(instance, glyph, style) else {
         return Ok(Rendered::Absent);
     };
-    let Some(document) = Svg::new(table).ok().and_then(|svg| svg.document(glyph)) else {
-        return Ok(Rendered::Absent);
-    };
-    let Some(parsed) = face.svg_documents().get(document) else {
-        return Ok(Rendered::Absent);
-    };
-    let id = format!("glyph{glyph}");
-    if !parsed.has_element(&id) {
-        return Ok(Rendered::Absent);
-    }
-    let palette = palette(font.table(CPAL), style.palette);
-    let em = f64::from(face.units_per_em());
-    let scale = f64::from(style.size) / em;
-    let transform = [
-        scale,
-        0.0,
-        0.0,
-        scale,
-        f64::from(style.phase[0]),
-        f64::from(style.phase[1]),
-    ];
-    let drawn = parsed
-        .render_element(&id, em, palette, style.foreground, &transform)
-        .map_err(|error| match error {
-            crate::svg::Error::Paint(error) => Error::Paint(error),
-            crate::svg::Error::Limit(limit) => Error::Svg(limit),
-            _ => Error::Svg("SVG document"),
-        })?;
+    let drawn = element
+        .document
+        .render_element(
+            &element.id,
+            element.em,
+            element.palette,
+            style.foreground,
+            &element.transform,
+        )
+        .map_err(error)?;
     Ok(match drawn {
         Some((picture, x, y, reads_foreground)) => Rendered::Picture(ColorPicture {
             picture,
@@ -177,6 +157,86 @@ pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rend
         }),
         None => Rendered::Nothing,
     })
+}
+
+/// The pixel operations drawing the SVG presentation of `glyph` in
+/// `style` takes, as [`render`] draws it, counted as the paint pipeline
+/// counts them without drawing ([`crate::paint::work`]): 0 when it draws
+/// nothing, `None` when the face has none, and the limit's [`Error`] when
+/// the compilation or the picture passes one. O(as for [`render`]'s
+/// compilation, and each shape's points, lines, and pixels).
+pub fn picture_work(
+    instance: &FaceInstance,
+    glyph: u16,
+    style: &Style,
+) -> Result<Option<u64>, Error> {
+    let Some(element) = element(instance, glyph, style) else {
+        return Ok(None);
+    };
+    let work = element
+        .document
+        .element_work(
+            &element.id,
+            element.em,
+            element.palette,
+            style.foreground,
+            &element.transform,
+        )
+        .map_err(error)?;
+    Ok(Some(work.unwrap_or(0)))
+}
+
+/// A glyph's element in its parsed document, as [`render`] draws it.
+struct Element {
+    document: Arc<SvgDocument>,
+    /// Its id, `glyph<N>`.
+    id: String,
+    /// The face's units per em.
+    em: f64,
+    palette: Vec<Option<Color>>,
+    /// From font units to device pixels at the style's size and phase.
+    transform: [f64; 6],
+}
+
+/// The element `glyph<N>` of the document the face's `SVG ` table holds
+/// `glyph` in, in `style`, `None` when there is none or its document does
+/// not parse. O(r + as for the document's first parse) for the table's r
+/// records.
+fn element(instance: &FaceInstance, glyph: u16, style: &Style) -> Option<Element> {
+    let face = instance.face();
+    let font = face.font();
+    let document = Svg::new(font.table(SVG)?).ok()?.document(glyph)?;
+    let document = face.svg_documents().get(document)?;
+    let id = format!("glyph{glyph}");
+    if !document.has_element(&id) {
+        return None;
+    }
+    let em = f64::from(face.units_per_em());
+    let scale = f64::from(style.size) / em;
+    Some(Element {
+        document,
+        id,
+        em,
+        palette: palette(font.table(CPAL), style.palette),
+        transform: [
+            scale,
+            0.0,
+            0.0,
+            scale,
+            f64::from(style.phase[0]),
+            f64::from(style.phase[1]),
+        ],
+    })
+}
+
+/// An SVG renderer's error as a colour glyph's: a paint limit's as is, a
+/// compilation limit's by name. O(1).
+fn error(error: crate::svg::Error) -> Error {
+    match error {
+        crate::svg::Error::Paint(error) => Error::Paint(error),
+        crate::svg::Error::Limit(limit) => Error::Svg(limit),
+        _ => Error::Svg("SVG document"),
+    }
 }
 
 /// Every entry of CPAL palette `palette`, palette 0 for one past the
