@@ -23,7 +23,7 @@ use std::ops::Range;
 
 use super::atlas::MAX_ENTRY;
 use super::raster::{
-    CROSSING, CpuRasterizer, FillRule, Line, SUPERSAMPLE, UNIT, Walk, resolve_work,
+    CROSSING, CpuRasterizer, FillRule, Line, MAX_RASTER, SUPERSAMPLE, UNIT, Walk, resolve_work,
 };
 
 /// A tile's side in pixels.
@@ -398,8 +398,14 @@ impl Tiling {
 
     /// Tiles `lines`, in raster units relative to the corner of a `width`
     /// × `height` pixel raster, four times as large when `supersample`,
-    /// into strips and the spans `rule` fills. O(l + h + s) for l lines, h
-    /// tile rows they cross, and s strips and spans.
+    /// into strips and the spans `rule` fills. Each line lies within
+    /// [`MAX_EXTENT`](crate::raster::MAX_EXTENT) along both axes, as the
+    /// path renderer splits them ([`crate::raster::push_line`]): binning's
+    /// arithmetic holds only there. A raster past [`MAX_RASTER`] a side,
+    /// whose tile rows and columns would pass the 16 bits each a hit's key
+    /// holds, takes no strips or spans, so it draws nothing, as a path past
+    /// it draws nothing ([`crate::raster::Path::lines`]). O(l + h + s) for
+    /// l lines, h tile rows they cross, and s strips and spans.
     pub fn build(
         &mut self,
         lines: &[Line],
@@ -409,6 +415,9 @@ impl Tiling {
         rule: FillRule,
     ) {
         self.clear();
+        if width > MAX_RASTER || height > MAX_RASTER {
+            return;
+        }
         (self.width, self.height) = (width, height);
         (self.supersample, self.rule) = (supersample, rule);
         let shift = if supersample {
@@ -429,10 +438,9 @@ impl Tiling {
             bits,
         };
         self.count = bin(lines, grid, &mut self.hits, &mut self.clips);
-        // The greatest key: all 32 bits past MAX_RASTER a side, where
-        // tile rows and columns pass them and the keys wrap.
-        let max =
-            u32::try_from(u64::from(rows - 1) << bits | u64::from(columns - 1)).unwrap_or(u32::MAX);
+        // The greatest key: within MAX_RASTER a side, tile rows and
+        // columns take at most 16 bits each, so it fits 32.
+        let max = (rows - 1) << bits | (columns - 1);
         radix_sort(&mut self.hits, &mut self.sorted, self.count, max);
         self.merge(shift, bits);
     }
@@ -586,8 +594,10 @@ impl Tiling {
 /// walk and 2²⁰ cells more; else the strips `tiling` builds under `rule`
 /// for the strip path to draw, [`CROSSING`] for each line a strip walks
 /// and the cells of the strips' tiles, which hold 104 bytes or so for each
-/// such line. O(1) for a raster that fits an entry, else as for
-/// [`Tiling::build`].
+/// such line; past [`MAX_RASTER`] a side, where [`Tiling::build`] takes no
+/// strips and the raster draws nothing, 0. `lines` lie within
+/// [`MAX_EXTENT`](crate::raster::MAX_EXTENT), as there. O(1) for a raster
+/// that fits an entry, else as for [`Tiling::build`].
 pub fn fill_work(
     lines: &[Line],
     width: u32,
@@ -1013,25 +1023,53 @@ mod tests {
     }
 
     #[test]
-    fn sorts_the_keys_of_a_raster_past_the_largest() {
-        // 400.000 × 2.097.153 px, past MAX_RASTER: 131.073 tile rows and
-        // 25.000 columns, whose keys pass 32 bits; the hits of rows 0 and
-        // 1 still sort within their buckets.
+    fn sorts_the_keys_of_the_largest_raster_and_draws_nothing_past_it() {
         let line = |x0: i32, y0: i32, x1: i32, y1: i32| Line {
             x0: x0 * 256,
             y0: y0 * 256,
             x1: x1 * 256,
             y1: y1 * 256,
         };
-        let lines = [line(200, 20, 201, 21), line(100, 5, 101, 6)];
+        let side = MAX_RASTER as i32;
+        let lines = [
+            line(side - 8, side - 9, side - 7, side - 6),
+            line(200, 20, 201, 21),
+            line(100, 5, 101, 6),
+        ];
+        let strips = |tiling: &Tiling| -> Vec<(u32, u32, u32)> {
+            (tiling.strips.iter())
+                .map(|strip| (strip.row, strip.column, strip.tiles))
+                .collect()
+        };
+        // MAX_RASTER a side: 65.536 tile rows and columns, whose keys take
+        // all 32 bits, the last tile's sorting after the first rows'.
         let mut tiling = Tiling::default();
-        tiling.build(&lines, 400_000, 2_097_153, false, FillRule::NonZero);
-        let strips: Vec<(u32, u32, u32)> = tiling
-            .strips
-            .iter()
-            .map(|strip| (strip.row, strip.column, strip.tiles))
-            .collect();
-        assert_eq!(strips, [(0, 6, 1), (1, 12, 1)]);
+        let last = MAX_RASTER / TILE - 1;
+        for supersample in [false, true] {
+            let factor = if supersample { 4 } else { 1 };
+            let scaled = lines.map(|l| Line {
+                x0: l.x0 * factor,
+                y0: l.y0 * factor,
+                x1: l.x1 * factor,
+                y1: l.y1 * factor,
+            });
+            let (width, height) = (MAX_RASTER, MAX_RASTER);
+            tiling.build(&scaled, width, height, supersample, FillRule::NonZero);
+            assert_eq!(strips(&tiling), [(0, 6, 1), (1, 12, 1), (last, last, 1)]);
+        }
+        // Past it either way, as 400.000 × 2.097.153 px, whose 131.073
+        // tile rows and 25.000 columns would wrap the keys, it takes no
+        // strips or spans and counts no work, so it draws nothing.
+        let mut image = vec![0x5a; 64];
+        for (width, height) in [(400_000, 2_097_153), (MAX_RASTER + 1, 64)] {
+            tiling.build(&lines, width, height, false, FillRule::NonZero);
+            assert!(tiling.strips.is_empty() && tiling.spans.is_empty());
+            tiling.draw(&mut CpuRasterizer::default(), &mut image, 0);
+            let work = fill_work(&lines, width, height, true, FillRule::NonZero, &mut tiling);
+            assert_eq!(work, 0);
+            assert!(tiling.strips.is_empty() && tiling.walks.is_empty());
+        }
+        assert!(image.iter().all(|&v| v == 0x5a));
     }
 
     #[test]
