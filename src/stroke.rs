@@ -14,15 +14,18 @@
 //! on both sides of each segment. At each vertex the outer side gets the
 //! join and the inner side runs through the vertex itself, so the outline
 //! is the sum of one rectangle per segment and one wedge per join, all of
-//! one orientation, and nonzero winding fills their union without removing
-//! self-intersections: the outline is always overlap-flagged. A vertex
+//! one orientation, less what open ends take away (below), and nonzero
+//! winding fills their union without removing self-intersections: the
+//! outline is always overlap-flagged. A vertex
 //! where two path segments meet gets the style's join between their true
 //! tangents; the vertices inside a curve, and the turns between a curve's
 //! tangent and its first or last chord, get round joins, since SVG draws
 //! no join inside a segment and the swept stroke turns there as a round
 //! join does. A dash that ends inside a curve ends on its flattened chord,
 //! capped across the curve's direction there, interpolated between the
-//! directions at the chord's ends.
+//! directions at the chord's ends; what the chords' stroke about an open
+//! end reaches past its cut, off the curve's direction, is taken away by a
+//! contour of the other orientation, which reverses no winding.
 
 use super::flatten::{cubic_points, quad_points};
 use super::outline::{Command, Transform};
@@ -345,6 +348,7 @@ fn counted_outline(
     let step = 3 * (round.segments(PI) + 3) + 2;
     let mut outliner = Outliner {
         half,
+        tolerance,
         cap: style.cap,
         join: style.join,
         limit: if limit >= 0.0 { limit } else { 4.0 },
@@ -747,6 +751,24 @@ fn dash(subpath: &Subpath, pattern: &Pattern, outliner: &mut Outliner) {
     }
 }
 
+/// The path's direction at vertex `i` of the polyline `vertices`, arriving
+/// or `leaving`: its own where it has them, else, inside a curve, the
+/// bisector of its chords, which a reversal, whose bisector vanishes,
+/// replaces by its chord on that side. O(1).
+fn tangent(vertices: &[Vertex], i: usize, leaving: bool) -> V {
+    if let Some((arriving, out)) = vertices[i].tangents {
+        return if leaving { out } else { arriving };
+    }
+    // Only a vertex inside a curve, with chords on both sides, has none.
+    let chord = |i: usize| unit(sub(vertices[i + 1].p, vertices[i].p));
+    let (before, after) = (chord(i - 1), chord(i));
+    let sum = add(before, after);
+    if sum[0].hypot(sum[1]) < 1e-6 {
+        return if leaving { after } else { before };
+    }
+    unit(sum)
+}
+
 /// Cuts dashes from a polyline by distance along it, in increasing order.
 struct Cutter<'a> {
     vertices: &'a [Vertex],
@@ -772,21 +794,10 @@ impl Cutter<'_> {
         unit(sub(self.vertices[segment + 1].p, self.vertices[segment].p))
     }
 
-    /// The path's direction at vertex `i`, arriving or `leaving`: its own
-    /// where it has them, else, inside a curve, the bisector of its chords,
-    /// which a reversal, whose bisector vanishes, replaces by its chord on
-    /// that side. O(1).
+    /// The path's direction at vertex `i`, arriving or `leaving`
+    /// ([`tangent`]). O(1).
     fn tangent(&self, i: usize, leaving: bool) -> V {
-        if let Some((arriving, out)) = self.vertices[i].tangents {
-            return if leaving { out } else { arriving };
-        }
-        // Only a vertex inside a curve, with chords on both sides, has none.
-        let (before, after) = (self.chord(i - 1), self.chord(i));
-        let sum = add(before, after);
-        if sum[0].hypot(sum[1]) < 1e-6 {
-            return if leaving { after } else { before };
-        }
-        unit(sum)
+        tangent(self.vertices, i, leaving)
     }
 
     /// The point at `distance` along segment `segment`, with the path's
@@ -936,6 +947,8 @@ struct Turn {
 struct Outliner {
     /// Half the width.
     half: f64,
+    /// The tolerance it is flattened within.
+    tolerance: f64,
     cap: Cap,
     join: Join,
     limit: f64,
@@ -963,6 +976,31 @@ fn push(out: &mut Vec<V>, p: V) {
     if out.last() != Some(&p) {
         out.push(p);
     }
+}
+
+/// The part of the closed polygon `polygon` where (p − `o`) · `d` ≥ 0, as
+/// Sutherland and Hodgman clip it: each edge's part on that side, and
+/// along the boundary from where the polygon leaves that side to where it
+/// comes back, so a point on that side keeps its winding number and a
+/// point off it has none. O(n) for n points.
+fn clip(polygon: &[V], o: V, d: V) -> Vec<V> {
+    let side = |p: V| (p[0] - o[0]) * d[0] + (p[1] - o[1]) * d[1];
+    let mut out = Vec::with_capacity(polygon.len() + 2);
+    let Some(&last) = polygon.last() else {
+        return out;
+    };
+    let (mut a, mut at_a) = (last, side(last));
+    for &b in polygon {
+        let at_b = side(b);
+        if (at_a >= 0.0) != (at_b >= 0.0) {
+            out.push(add(a, scale(sub(b, a), at_a / (at_a - at_b))));
+        }
+        if at_b >= 0.0 {
+            out.push(b);
+        }
+        (a, at_a) = (b, at_b);
+    }
+    out
 }
 
 impl Outliner {
@@ -1120,21 +1158,136 @@ impl Outliner {
     /// across direction `d` instead of across the chord, leaving its piece
     /// a convex quadrilateral of the rectangles' orientation: when the cut
     /// turns its corners by less than half the segment along it. A curve's
-    /// end so cut is across its tangent, as SVG caps it, where the chord's
-    /// rectangle would reach past a butt cap by up to h sin δ for δ between
-    /// chord and tangent. O(1).
+    /// end so cut is across its tangent, as SVG caps it; cut across the
+    /// chord instead, the chord's rectangle reaches past the cut by up to
+    /// h sin δ for δ between chord and tangent, as the rectangles of the
+    /// chords before it can, which [`Outliner::open`] takes away. O(1).
     fn cuts_across(&self, d: V, chord: V, length: f64) -> bool {
         let cross = d[0] * chord[1] - d[1] * chord[0];
         let dot = d[0] * chord[0] + d[1] * chord[1];
         dot > 0.0 && self.half * cross.abs() < 0.5 * length
     }
 
+    /// The vertices that bound the segments of an open polyline of
+    /// distinct consecutive points, at least two, cut across `start` at its
+    /// first point and across `end` at its last, whose stroke may reach
+    /// past either cut, (k, m): the head, its segments before vertex k, and
+    /// the tail, its segments from vertex m, which share segments where
+    /// k > m. Each grows from its cut over a vertex inside a curve, or a
+    /// vertex of the path whose turn moves the normal's end by at most the
+    /// tolerance, while the path's direction there and the segment past it
+    /// head for the cut within a quarter turn of its direction and the
+    /// vertex lies within half the width of the cut, so that the segment
+    /// may reach the cut. O(k + n − m) for n vertices.
+    fn reach(&self, vertices: &[Vertex], start: V, end: V) -> (usize, usize) {
+        let n = vertices.len();
+        // Whether the walk toward the cut at `cut`, `out` pointing out of
+        // the stroke across it, grows over vertex `i`, arriving there along
+        // the path when `forward`, else against it.
+        let grows = |i: usize, cut: V, out: V, forward: bool| {
+            let vertex = &vertices[i];
+            if let Some((a, b)) = vertex.tangents {
+                let cross = a[0] * b[1] - a[1] * b[0];
+                if !(a[0] * b[0] + a[1] * b[1] > 0.0 && self.half * cross.abs() <= self.tolerance) {
+                    return false;
+                }
+            }
+            let d = tangent(vertices, i, forward);
+            let toward = if forward { d } else { scale(d, -1.0) };
+            // The segment the walk would add, toward the vertex: at a
+            // reversal the path's direction is its neighbour's.
+            let other = if forward { i - 1 } else { i + 1 };
+            let added = sub(vertex.p, vertices[other].p);
+            let ahead = sub(cut, vertex.p);
+            toward[0] * out[0] + toward[1] * out[1] > 0.0
+                && added[0] * out[0] + added[1] * out[1] > 0.0
+                && ahead[0] * out[0] + ahead[1] * out[1] < self.half
+        };
+        let (first, last) = (vertices[0].p, vertices[n - 1].p);
+        let mut tail = n - 2;
+        while tail > 0 && grows(tail, last, end, true) {
+            tail -= 1;
+        }
+        let mut head = 1;
+        while head < n - 1 && grows(head, first, scale(start, -1.0), false) {
+            head += 1;
+        }
+        (head, tail)
+    }
+
+    /// The stroke of the closed polygon `polygon`, a head's or a tail's
+    /// sides closed across their ends ([`Outliner::reach`]), past its cut
+    /// through `cut`, `out` the direction out of the stroke across it,
+    /// reversed: a contour that takes it away. That stroke is the chords',
+    /// off the curve's direction, but for the normals of the head's or
+    /// tail's points, `normals`, each a point and the path's direction
+    /// there, that cross the cut within half the width, as on a curve
+    /// tighter than that, whose stroke goes on past the cut beyond where
+    /// they cross it: the crossing nearest the cut's point on either side
+    /// bounds what is taken away. A normal from within 2⁻¹⁰ of the
+    /// tolerance of the cut crosses it nowhere that rounding leaves
+    /// meaningful, and a neighbour's stands for it. Empty where nothing
+    /// lies past the cut by more than that. O(p + v) for p points and v
+    /// normals.
+    fn past<'a>(
+        &self,
+        polygon: impl Iterator<Item = &'a V> + Clone,
+        (cut, out): (V, V),
+        normals: impl Iterator<Item = (V, V)>,
+    ) -> Vec<V> {
+        let beyond = |p: V| (p[0] - cut[0]) * out[0] + (p[1] - cut[1]) * out[1];
+        let least = self.tolerance / 1024.0;
+        if !polygon.clone().any(|&p| beyond(p) > least) {
+            return Vec::new();
+        }
+        // The nearest crossings along the cut, toward the left of `out`
+        // and the right.
+        let across = normal(out);
+        let (mut right, mut left) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (p, d) in normals {
+            if beyond(p).abs() <= least {
+                continue;
+            }
+            let n = normal(d);
+            // The normal through p meets the cut s along it: infinite where
+            // it runs along the cut, NaN where a reversal left it none.
+            let s = -beyond(p) / (n[0] * out[0] + n[1] * out[1]);
+            if s.is_nan() || s.abs() > self.half {
+                continue;
+            }
+            let at = add(sub(p, cut), scale(n, s));
+            let u = at[0] * across[0] + at[1] * across[1];
+            if u > 0.0 {
+                left = left.min(u);
+            } else {
+                right = right.max(u);
+            }
+        }
+        let polygon: Vec<V> = polygon.copied().collect();
+        let mut past = clip(&polygon, cut, out);
+        if left.is_finite() {
+            past = clip(&past, add(cut, scale(across, left)), scale(across, -1.0));
+        }
+        if right.is_finite() {
+            past = clip(&past, add(cut, scale(across, right)), across);
+        }
+        past.reverse();
+        past
+    }
+
     /// Strokes an open polyline of distinct consecutive points, at least
     /// two, into one contour: the left side forward, the end cap, the
     /// right side back, and the start cap. Each end is cut across the
     /// path's direction there where [`Outliner::cuts_across`] allows, else
-    /// across its chord and turned round to the direction. O(n + j) for n
-    /// vertices and j join and cap segments.
+    /// across its chord and turned round to the direction; the stroke of
+    /// the segments about either end that reaches past its cut, which the
+    /// curve's does not, is taken away by up to one more contour each, of
+    /// the other orientation ([`Outliner::past`]). Where head and tail
+    /// share segments, the start's takes away only what lies behind the
+    /// end's cut too and the end's only what lies ahead of the start's, so
+    /// none is taken twice; what lies past both cuts lies past where they
+    /// cross, the curve's own stroke there. O(n + j) for n vertices and j
+    /// join and cap segments.
     fn open(&mut self, vertices: &[Vertex]) {
         let h = self.half;
         let n = vertices.len();
@@ -1152,6 +1305,11 @@ impl Outliner {
         // the one arriving at the next.
         let mut before = chord(0);
         let start = first.tangents.map_or(before, |t| t.1);
+        let end = last.tangents.map_or(chord(n - 2), |t| t.0);
+        let (head, tail) = self.reach(vertices, start, end);
+        // The sides' lengths through the head's end, across its last
+        // chord, and through the tail's start, across its first.
+        let mut marks = [(0, 0), (1, 1)];
         push(&mut left, add(first.p, scale(normal(start), h)));
         push(&mut right, sub(first.p, scale(normal(start), h)));
         let smooth = Shape::Round(self.round);
@@ -1165,13 +1323,18 @@ impl Outliner {
             let after = chord(i);
             push(&mut left, add(vertex.p, scale(normal(before), h)));
             push(&mut right, sub(vertex.p, scale(normal(before), h)));
+            if i == head {
+                marks[0] = (left.len(), right.len());
+            }
             self.vertex(vertex, before, after, &mut left, &mut right);
+            if i == tail {
+                marks[1] = (left.len(), right.len());
+            }
             before = after;
         }
         if !self.room(left.len() + right.len()) {
             return;
         }
-        let end = last.tangents.map_or(before, |t| t.0);
         if !self.cuts_across(end, before, length(n - 2)) {
             push(&mut left, add(last.p, scale(normal(before), h)));
             push(&mut right, sub(last.p, scale(normal(before), h)));
@@ -1179,12 +1342,51 @@ impl Outliner {
         }
         push(&mut left, add(last.p, scale(normal(end), h)));
         push(&mut right, sub(last.p, scale(normal(end), h)));
+        if head == n - 1 {
+            marks[0] = (left.len(), right.len());
+        }
+        // The head from the start's cut and the tail to the end's, with
+        // the normals of their segments: at each one's middle, its ends'
+        // directions blended, as a cut inside a segment takes them, and at
+        // each vertex past the cut's own.
+        let direction = |i: usize, leaving: bool| match i {
+            0 => start,
+            i if i == n - 1 => end,
+            i => tangent(vertices, i, leaving),
+        };
+        let middle = |i: usize| {
+            let p = scale(add(vertices[i].p, vertices[i + 1].p), 0.5);
+            (p, unit(add(direction(i, true), direction(i + 1, false))))
+        };
+        let behind_start = self.past(
+            (left[..marks[0].0].iter()).chain(right[..marks[0].1].iter().rev()),
+            (first.p, scale(start, -1.0)),
+            (0..head).flat_map(|i| [middle(i), (vertices[i + 1].p, direction(i + 1, false))]),
+        );
+        let beyond_end = self.past(
+            (left[marks[1].0 - 1..].iter()).chain(right[marks[1].1 - 1..].iter().rev()),
+            (last.p, end),
+            (tail..n - 1).flat_map(|i| [(vertices[i].p, direction(i, true)), middle(i)]),
+        );
+        let (behind_start, beyond_end) = if head > tail {
+            (
+                clip(&behind_start, last.p, scale(end, -1.0)),
+                clip(&beyond_end, first.p, start),
+            )
+        } else {
+            (behind_start, beyond_end)
+        };
+        if !self.room(left.len() + right.len() + behind_start.len() + beyond_end.len()) {
+            return;
+        }
         self.cap(last.p, end, true, &mut left);
         for &p in right.iter().rev() {
             push(&mut left, p);
         }
         self.cap(first.p, start, false, &mut left);
         self.emit(&left);
+        self.emit(&behind_start);
+        self.emit(&beyond_end);
         (self.left, self.right) = (left, right);
     }
 
@@ -2173,127 +2375,127 @@ mod tests {
 
     #[test]
     fn caps_curves_and_their_dashes_across_their_direction() {
-        // A quarter circle of radius 50, 10 wide, flattened at 1/16: its
-        // chords turn by about 0,1 radians, so a butt end across a chord
-        // would sit up to about 0,1 off the exact end at its corners; cut
-        // across the curve's direction, it is within 0,025, the rest the
-        // flattened length's shortfall. An end too near a vertex for that,
-        // cut across its chord and turned round to the direction, reaches
-        // past by up to h sin δ for the angle δ between the direction and
-        // the chords there (`Outliner::cuts_across`).
-        let (r, tolerance, h) = (50.0, 1.0 / 16.0, 5.0);
-        let k = 0.552_284_749_830_793_4 * r;
-        let cubic = [[r, 0.0], [r, k], [k, r], [0.0, r]].map(|p: V| p.map(|v| f64::from(v as f32)));
-        let narrow = |p: V| [p[0] as f32, p[1] as f32];
-        let path = [
-            Command::Move(narrow(cubic[0])),
-            Command::Cubic(narrow(cubic[1]), narrow(cubic[2]), narrow(cubic[3])),
-        ];
-        // The parameter at each arc length, by 20.000 chords.
-        let mut table = vec![(0.0, 0.0)];
-        let mut previous = cubic[0];
-        for i in 1..=20_000 {
-            let t = f64::from(i) / 20_000.0;
-            let p = cubic_at(&cubic, t).0;
-            let d = sub(p, previous);
-            table.push((table[i as usize - 1].0 + d[0].hypot(d[1]), t));
-            previous = p;
-        }
-        let at_length = |length: f64| table.iter().find(|e| e.0 >= length).unwrap().1;
+        // Circles of radius 6 to 50, flattened at 1/16, stroked 2 to 16
+        // wide: a chord turns off the curve's direction by up to half its
+        // turn, about 0,05 radians at radius 50, so a butt end across a
+        // chord would reach past the exact cut by up to h sin δ at its
+        // corner, 0,25 for half a width of 5, as the chords before an end
+        // just past a vertex would. Each end lies within the tolerance of
+        // the exact cut, the curve's normal where the dash ends along the
+        // flattened curve, at, just before, and just past every flattened
+        // vertex, the circle's joins among them, and between them.
+        let tolerance = 1.0 / 16.0;
         let margin = tolerance + 0.01;
-        // The flattened vertices and their lengths along the polyline.
-        let vertices: Vec<V> = flatten(&path, &IDENTITY, tolerance).unwrap()[0]
-            .vertices
-            .iter()
-            .map(|v| v.p)
-            .collect();
-        let mut lengths = vec![0.0];
-        for w in vertices.windows(2) {
-            let d = sub(w[1], w[0]);
-            lengths.push(lengths[lengths.len() - 1] + d[0].hypot(d[1]));
-        }
-        // How far past the exact end the stroke of a dash ending at
-        // `length`, or starting there when `ahead`, may reach beyond the
-        // margin: h sin δ where the dash's own piece of the chord the end
-        // lies on is too short to cut across the curve's direction, δ the
-        // angle between that chord and the direction, else nothing.
-        let reach = |length: f64, ahead: bool| {
-            let direction = unit(cubic_at(&cubic, at_length(length)).1);
-            let j = (0..vertices.len() - 1)
-                .find(|&j| lengths[j] <= length && length < lengths[j + 1])
-                .unwrap_or(vertices.len() - 2);
-            let chord = unit(sub(vertices[j + 1], vertices[j]));
-            let sin = (direction[0] * chord[1] - direction[1] * chord[0]).abs();
-            let piece = if ahead {
-                lengths[j + 1] - length
-            } else {
-                length - lengths[j]
-            };
-            if h * sin >= 0.5 * piece { h * sin } else { 0.0 }
-        };
-        // Checks the butt end of `contours` across the curve at the dash
-        // length `length`, its stroke behind or ahead of it.
-        let check = |contours: &[Vec<[f32; 2]>], length: f64, ahead: bool| {
-            let t = at_length(length);
-            let (point, derivative) = cubic_at(&cubic, t);
-            let (along, across) = (unit(derivative), normal(unit(derivative)));
-            // Only the side past the end, which the stroke must not
-            // cover, takes the reach.
-            let past = margin + reach(length, ahead);
-            let (behind, beyond) = if ahead {
-                (past, margin)
-            } else {
-                (margin, past)
-            };
+        let narrow = |p: V| [p[0] as f32, p[1] as f32];
+        // Checks the butt end of `contours` at the cut through `point`
+        // across `along`, its stroke behind it, or ahead of it when
+        // `ahead`: along the cut, within half the width `h` less the
+        // margin of the curve, the margin on the stroke's side is inside
+        // and the margin past it outside.
+        let check = |contours: &[Vec<[f32; 2]>], (point, along): (V, V), h: f64, ahead: bool| {
             for i in 0..=20 {
-                let u = -h + margin + (2.0 * (h - margin)) * f64::from(i) / 20.0;
-                let q = add(point, scale(across, u));
-                let (before, after) = (sub(q, scale(along, behind)), add(q, scale(along, beyond)));
-                assert_eq!(winding(contours, before) != 0, !ahead, "{length} {u}");
-                assert_eq!(winding(contours, after) != 0, ahead, "{length} {u}");
+                let u = -h + margin + 2.0 * (h - margin) * f64::from(i) / 20.0;
+                let q = add(point, scale(normal(along), u));
+                let (before, after) = (sub(q, scale(along, margin)), add(q, scale(along, margin)));
+                let (inside, outside) = if ahead {
+                    (after, before)
+                } else {
+                    (before, after)
+                };
+                (winding(contours, inside) != 0 && winding(contours, outside) == 0)
+                    .then_some(())
+                    .ok_or(u)?;
             }
+            Ok::<(), f64>(())
         };
-        let whole = StrokeStyle {
-            width: 2.0 * h as f32,
-            ..StrokeStyle::default()
-        };
-        let solid = outline(&path, &whole, &IDENTITY, tolerance).unwrap();
-        check(&solid, 0.0, true);
-        check(&solid, table[table.len() - 1].0, false);
-        // Lengths along the curve, and just before and after each vertex.
-        let near = lengths[1..lengths.len() - 1]
-            .iter()
-            .flat_map(|&length| [length - 0.005, length + 0.005]);
-        for length in [7.3, 19.0, 31.7, 44.1, 61.9].into_iter().chain(near) {
-            // A dash ending at the length, and one starting there.
-            let ending = StrokeStyle {
-                dashes: vec![length as f32, 1000.0],
-                ..whole.clone()
+        for (radius, h) in [(50.0, 5.0), (20.0, 8.0), (8.0, 1.0), (6.0, 4.5)] {
+            let (cubics, path) = circle([0.0, 0.0], radius);
+            let whole = StrokeStyle {
+                width: 2.0 * h as f32,
+                ..StrokeStyle::default()
             };
-            let starting = StrokeStyle {
-                dashes: vec![0.0, length as f32, 1000.0, 1000.0],
-                ..ending.clone()
+            // A quarter of it alone, its ends the curve's own.
+            let quarter = cubics[0];
+            let open = [
+                Command::Move(narrow(quarter[0])),
+                Command::Cubic(narrow(quarter[1]), narrow(quarter[2]), narrow(quarter[3])),
+            ];
+            let solid = outline(&open, &whole, &IDENTITY, tolerance).unwrap();
+            let at = |t: f64| {
+                let (p, d) = cubic_at(&quarter, t);
+                (p, unit(d))
             };
-            let ends = outline(&path, &ending, &IDENTITY, tolerance).unwrap();
-            let starts = outline(&path, &starting, &IDENTITY, tolerance).unwrap();
-            check(&ends, length, false);
-            check(&starts, length, true);
+            let what = |at: f64| format!("radius {radius}, half width {h}, at {at}");
+            check(&solid, at(0.0), h, true).unwrap_or_else(|u| panic!("{} {u}", what(0.0)));
+            check(&solid, at(1.0), h, false).unwrap_or_else(|u| panic!("{} {u}", what(1.0)));
+            // The circle's flattened vertices, back to the first, and their
+            // lengths along it.
+            let mut vertices: Vec<V> = flatten(&path, &IDENTITY, tolerance).unwrap()[0]
+                .vertices
+                .iter()
+                .map(|v| v.p)
+                .collect();
+            vertices.push(vertices[0]);
+            let mut lengths = vec![0.0];
+            for w in vertices.windows(2) {
+                let d = sub(w[1], w[0]);
+                lengths.push(lengths[lengths.len() - 1] + d[0].hypot(d[1]));
+            }
+            let total = lengths[lengths.len() - 1];
+            // The exact cut of a dash that ends `length` along the
+            // flattened circle: the curve's point nearest the polyline's
+            // there, and its direction.
+            let cut = |length: f64| {
+                let j = lengths.partition_point(|&l| l <= length) - 1;
+                let f = (length - lengths[j]) / (lengths[j + 1] - lengths[j]);
+                let q = add(vertices[j], scale(sub(vertices[j + 1], vertices[j]), f));
+                let nearest = cubics.iter().map(|c| (closest(c, q, (0.0, 1.0)), c));
+                let ((_, t), c) = nearest.min_by(|a, b| a.0.0.total_cmp(&b.0.0)).unwrap();
+                let (p, d) = cubic_at(c, t);
+                (p, unit(d))
+            };
+            let near = lengths[1..lengths.len() - 1]
+                .iter()
+                .flat_map(|&length| [-0.05, -0.005, 0.0, 0.005, 0.05].map(|o| length + o));
+            let between = lengths.windows(2).map(|w| (w[0] + w[1]) * 0.5);
+            for length in near.chain(between) {
+                // The length as the pattern holds it.
+                let length = f64::from(length as f32);
+                if !(0.1..total - 0.1).contains(&length) {
+                    continue;
+                }
+                // A dash ending at the length, and one starting there.
+                let ending = StrokeStyle {
+                    dashes: vec![length as f32, 1e4],
+                    ..whole.clone()
+                };
+                let starting = StrokeStyle {
+                    dashes: vec![0.0, length as f32, 1e4, 1e4],
+                    ..whole.clone()
+                };
+                let ends = outline(&path, &ending, &IDENTITY, tolerance).unwrap();
+                let starts = outline(&path, &starting, &IDENTITY, tolerance).unwrap();
+                check(&ends, cut(length), h, false)
+                    .unwrap_or_else(|u| panic!("a dash ending {} {u}", what(length)));
+                check(&starts, cut(length), h, true)
+                    .unwrap_or_else(|u| panic!("a dash starting {} {u}", what(length)));
+            }
         }
     }
 
-    /// The distance from `q` to the cubic `c` and the parameter of its
-    /// closest point: the nearest of 200 samples, refined by ternary
-    /// search. O(1).
-    fn closest(c: &[V; 4], q: V) -> (f64, f64) {
+    /// The distance from `q` to the cubic `c` between the parameters
+    /// `range` and the parameter of its closest point there: the nearest
+    /// of 200 samples, refined by ternary search. O(1).
+    fn closest(c: &[V; 4], q: V, (from, to): (f64, f64)) -> (f64, f64) {
         let distance = |t: f64| {
             let d = sub(cubic_at(c, t).0, q);
             d[0].hypot(d[1])
         };
-        let best = (0..=200).min_by(|&a, &b| {
-            distance(f64::from(a) / 200.0).total_cmp(&distance(f64::from(b) / 200.0))
-        });
-        let t = f64::from(best.unwrap()) / 200.0;
-        let (mut low, mut high) = ((t - 0.005).max(0.0), (t + 0.005).min(1.0));
+        let step = (to - from) / 200.0;
+        let at = |i: u32| from + step * f64::from(i);
+        let best = (0..=200).min_by(|&a, &b| distance(at(a)).total_cmp(&distance(at(b))));
+        let t = at(best.unwrap());
+        let (mut low, mut high) = ((t - step).max(from), (t + step).min(to));
         for _ in 0..60 {
             let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
             if distance(a) < distance(b) {
@@ -2329,7 +2531,7 @@ mod tests {
         while y < high[1] {
             let mut x = low[0];
             while x < high[0] {
-                let (distance, t) = closest(c, [x, y]);
+                let (distance, t) = closest(c, [x, y], (0.0, 1.0));
                 if distance > h + margin {
                     assert_eq!(winding(contours, [x, y]), 0, "outside at ({x}, {y})");
                 }
@@ -2388,17 +2590,277 @@ mod tests {
             }
         }
         // A collinear quadratic turns back at x = 20/3, where it is capped
-        // round by the turn.
+        // round by the turn; ending 5/3 back from there, within half the
+        // width of the turn from 3,5 wide on, it keeps the stroke it passed
+        // on its way out.
         let back = [
             Command::Move([0.0, 0.0]),
             Command::Quad([10.0, 0.0], [5.0, 0.0]),
         ];
-        let contours =
-            outline(&back, &style(Cap::Butt, Join::Miter), &IDENTITY, tolerance).unwrap();
         let turn = 20.0 / 3.0;
-        assert_ne!(winding(&contours, [turn + 1.0 - tolerance, 0.0]), 0);
-        assert_ne!(winding(&contours, [turn, 1.0 - tolerance]), 0);
-        assert_eq!(winding(&contours, [turn + 1.0 + tolerance, 0.0]), 0);
+        for width in [2.0, 3.5, 4.0, 6.0] {
+            let h = f64::from(width) * 0.5;
+            let style = StrokeStyle {
+                width,
+                ..style(Cap::Butt, Join::Miter)
+            };
+            let contours = outline(&back, &style, &IDENTITY, tolerance).unwrap();
+            assert_ne!(winding(&contours, [turn + h - tolerance, 0.0]), 0);
+            assert_ne!(winding(&contours, [turn, h - tolerance]), 0);
+            assert_eq!(winding(&contours, [turn + h + tolerance, 0.0]), 0);
+            for i in 1..=20 {
+                let x = 0.25 * f64::from(i);
+                assert_ne!(winding(&contours, [x, 0.0]), 0, "width {width} at {x}");
+                assert_ne!(
+                    winding(&contours, [x, h - tolerance]),
+                    0,
+                    "width {width} at {x}"
+                );
+            }
+        }
+    }
+
+    /// Checks the contours that take stroke away in `contours`, all but
+    /// the first, a dash's own, against SVG 2's ideal stroke of the part of
+    /// the cubic `c` between the parameters `range`, the dash's, the points
+    /// on its normals within half the width `h`: they never reverse the
+    /// dash's winding, and no grid point the dash's contour covers and the
+    /// outline does not lies the tolerance (and a little more) inside that
+    /// stroke, unless it lies as near a cut at
+    /// either end of the part, or nearer than half the width times `skew`,
+    /// the sine of the most a dash end's direction, interpolated along its
+    /// chord, strays from the curve's. A point farther than half the width
+    /// plus that margin from the part is outside. Returns the grid points
+    /// taken away. O(g × (p + s)) for g grid points, p outline points, and
+    /// s samples of the part.
+    fn assert_takes_none_of_the_sweep(
+        c: &[V; 4],
+        range: (f64, f64),
+        (h, skew): (f64, f64),
+        tolerance: f64,
+        contours: &[Vec<[f32; 2]>],
+    ) -> usize {
+        let margin = tolerance + 1e-3;
+        let cuts = [range.0, range.1].map(|t| {
+            let (p, d) = cubic_at(c, t);
+            (p, unit(d))
+        });
+        let off_cuts = |q: V| {
+            (cuts.iter()).all(|&(p, d)| {
+                ((q[0] - p[0]) * d[0] + (q[1] - p[1]) * d[1]).abs() > margin + h * skew
+            })
+        };
+        // Where the normal at t passes q: (q − B(t)) · B′(t) = 0.
+        let foot = |q: V, t: f64| {
+            let (p, d) = cubic_at(c, t);
+            (q[0] - p[0]) * d[0] + (q[1] - p[1]) * d[1]
+        };
+        let (xs, ys) = (c.iter().map(|p| p[0]), c.iter().map(|p| p[1]));
+        let low = [
+            xs.clone().fold(f64::MAX, f64::min),
+            ys.clone().fold(f64::MAX, f64::min),
+        ];
+        let high = [xs.fold(f64::MIN, f64::max), ys.fold(f64::MIN, f64::max)];
+        let (step, mut taken) = (0.1, 0);
+        let mut y = low[1] - h - 1.0;
+        while y < high[1] + h + 1.0 {
+            let mut x = low[0] - h - 1.0;
+            while x < high[0] + h + 1.0 {
+                let q = [x, y];
+                x += step;
+                // Taking away never reverses the dash's winding, and what
+                // stays covered lies within half the width and the margin.
+                let (own, all) = (winding(&contours[..1], q), winding(contours, q));
+                assert!(
+                    own * all >= 0 && all.abs() <= own.abs(),
+                    "{own} to {all} at {q:?}"
+                );
+                if all != 0 {
+                    assert!(closest(c, q, range).0 <= h + margin, "outside at {q:?}");
+                }
+                if own == 0 || all != 0 {
+                    continue;
+                }
+                taken += 1;
+                // Whether a normal of the part, its foot found by
+                // bisection, passes q within half the width.
+                let swept = |q: V| {
+                    let samples = 400;
+                    let at =
+                        |i: u32| range.0 + (range.1 - range.0) * f64::from(i) / f64::from(samples);
+                    (0..samples).any(|i| {
+                        let (mut a, mut b) = (at(i), at(i + 1));
+                        if foot(q, a) * foot(q, b) > 0.0 {
+                            return false;
+                        }
+                        for _ in 0..40 {
+                            let m = (a + b) * 0.5;
+                            if foot(q, a) * foot(q, m) <= 0.0 {
+                                b = m;
+                            } else {
+                                a = m;
+                            }
+                        }
+                        let d = sub(q, cubic_at(c, a).0);
+                        d[0].hypot(d[1]) <= h
+                    })
+                };
+                let ring = (0..8).map(|k| {
+                    let (sin, cos) = (f64::from(k) * PI / 4.0).sin_cos();
+                    add(q, [margin * cos, margin * sin])
+                });
+                assert!(
+                    !(off_cuts(q) && swept(q) && ring.clone().all(swept)),
+                    "taken away at {q:?}, inside the stroke"
+                );
+            }
+            y += step;
+        }
+        taken
+    }
+
+    #[test]
+    fn takes_away_none_of_a_curves_own_sweep() {
+        // An arc of 150° of radius 3, 4 wide, whose normals cross no cut
+        // within half the width, and curves tighter than half the width,
+        // whose dashes' own normals cross beyond the centre of curvature
+        // and past a cut there, where the contours that take away the
+        // stroke past a cut leave theirs: arcs of a quarter and of 150° of
+        // radius 3, 8 and 10 wide, the longer one's dashes past a quarter
+        // turn, where head and tail share segments; the parabola of
+        // `sweeps_a_cusp_and_a_tight_curve_like_svg`,
+        // 2,5 in radius at its tip, 12 wide; and its cusp, 2 and 4 wide,
+        // dashes ending and starting about it. Each takes dashes from its
+        // start, to its end, in its middle, and 0,01 and 0,05 long. The
+        // parabola's curvature changes along a chord, so the direction a
+        // dash end takes, interpolated along its chord, strays from the
+        // curve's by up to 0,035 radians, and an arc's by little; about the
+        // cusp it strays much further, but the crossings of the normals
+        // there keep what is taken within the margin and 0,01 of the exact
+        // cut, inside the parabola's allowance.
+        let tolerance = 1.0 / 16.0;
+        let narrow = |p: V| [p[0] as f32, p[1] as f32];
+        // A cubic arc of radius 3 counterclockwise from +x through `angle`.
+        let arc = |angle: f64| {
+            let (r, k) = (3.0, 4.0 / 3.0 * (angle / 4.0).tan() * 3.0);
+            let (sin, cos) = angle.sin_cos();
+            let end = [r * cos, r * sin];
+            [[r, 0.0], [r, k], add(end, [k * sin, -k * cos]), end].map(|p| narrow(p).map(f64::from))
+        };
+        let tight = [[0.0, 0.0], [5.0, 10.0], [10.0, 0.0]];
+        let elevated = [
+            tight[0],
+            add(tight[0], scale(sub(tight[1], tight[0]), 2.0 / 3.0)),
+            add(tight[2], scale(sub(tight[1], tight[2]), 2.0 / 3.0)),
+            tight[2],
+        ];
+        let cusp = [[-10.0, 0.0], [10.0, 10.0], [-10.0, 10.0], [10.0, 0.0]];
+        let as_cubic = |c: [V; 4]| Command::Cubic(narrow(c[1]), narrow(c[2]), narrow(c[3]));
+        let quad = Command::Quad(narrow(tight[1]), narrow(tight[2]));
+        let cases = [
+            (
+                arc(PI * 5.0 / 6.0),
+                as_cubic(arc(PI * 5.0 / 6.0)),
+                2.0,
+                0.005,
+                false,
+            ),
+            (arc(PI / 2.0), as_cubic(arc(PI / 2.0)), 4.0, 0.005, false),
+            (arc(PI / 2.0), as_cubic(arc(PI / 2.0)), 5.0, 0.005, false),
+            (
+                arc(PI * 5.0 / 6.0),
+                as_cubic(arc(PI * 5.0 / 6.0)),
+                4.0,
+                0.005,
+                false,
+            ),
+            (
+                arc(PI * 5.0 / 6.0),
+                as_cubic(arc(PI * 5.0 / 6.0)),
+                5.0,
+                0.005,
+                false,
+            ),
+            (elevated, quad, 6.0, 0.04, false),
+            (cusp, as_cubic(cusp), 1.0, 0.04, true),
+            (cusp, as_cubic(cusp), 2.0, 0.04, true),
+        ];
+        for (cubic, curve, h, skew, cusped) in cases {
+            let path = [Command::Move(narrow(cubic[0])), curve];
+            let vertices: Vec<V> = flatten(&path, &IDENTITY, tolerance).unwrap()[0]
+                .vertices
+                .iter()
+                .map(|v| v.p)
+                .collect();
+            let mut lengths = vec![0.0];
+            for w in vertices.windows(2) {
+                let d = sub(w[1], w[0]);
+                lengths.push(lengths[lengths.len() - 1] + d[0].hypot(d[1]));
+            }
+            let total = lengths[lengths.len() - 1];
+            // The cusp's vertex, the one nearest it, and its length.
+            let at_cusp = (0..vertices.len())
+                .min_by(|&a, &b| {
+                    let (da, db) = (sub(vertices[a], [0.0, 7.5]), sub(vertices[b], [0.0, 7.5]));
+                    da[0].hypot(da[1]).total_cmp(&db[0].hypot(db[1]))
+                })
+                .map(|k| lengths[k])
+                .filter(|_| cusped);
+            // The parameter of the curve's point nearest the polyline's
+            // `length` along it, where a dash's cut there lies, on the
+            // cusp's side the length is on.
+            let parameter = |length: f64| {
+                let j = lengths
+                    .partition_point(|&l| l <= length)
+                    .clamp(1, lengths.len() - 1)
+                    - 1;
+                let f = (length - lengths[j]) / (lengths[j + 1] - lengths[j]);
+                let q = add(vertices[j], scale(sub(vertices[j + 1], vertices[j]), f));
+                let range = match at_cusp {
+                    Some(cusp) if length < cusp => (0.0, 0.5),
+                    Some(_) => (0.5, 1.0),
+                    None => (0.0, 1.0),
+                };
+                closest(&cubic, q, range).1
+            };
+            let mut spans: Vec<(f64, f64)> = match at_cusp {
+                Some(cusp) => [-0.1, -0.01, 0.001, 0.01, 0.1]
+                    .into_iter()
+                    .flat_map(|d| [(0.0, cusp + d), (cusp + d, total)])
+                    .collect(),
+                None => [0.3, 0.5, 0.7, 0.95].map(|f| (0.0, f * total)).to_vec(),
+            };
+            if at_cusp.is_none() {
+                spans.extend([0.05, 0.3, 0.5, 0.7].map(|f| (f * total, total)));
+                spans.push((0.2 * total, 0.8 * total));
+                for start in [0.4 * total, 0.47 * total] {
+                    spans.extend([(start, start + 0.01), (start, start + 0.05)]);
+                }
+            }
+            let mut taken = 0;
+            for (from, to) in spans {
+                // The lengths as the pattern holds them.
+                let (from, to) = (f64::from(from as f32), f64::from(to as f32));
+                let dashes = if from == 0.0 {
+                    vec![to as f32, 1e4]
+                } else {
+                    vec![0.0, from as f32, (to - from) as f32, 1e4]
+                };
+                let range = (
+                    if from == 0.0 { 0.0 } else { parameter(from) },
+                    if to >= total { 1.0 } else { parameter(to) },
+                );
+                let style = StrokeStyle {
+                    width: 2.0 * h as f32,
+                    dashes,
+                    ..StrokeStyle::default()
+                };
+                let contours = outline(&path, &style, &IDENTITY, tolerance).unwrap();
+                taken +=
+                    assert_takes_none_of_the_sweep(&cubic, range, (h, skew), tolerance, &contours);
+            }
+            assert!(taken > 0, "nothing taken away at half width {h}");
+        }
     }
 
     #[test]
