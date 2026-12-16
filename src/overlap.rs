@@ -123,6 +123,1172 @@ fn test(outline: &Polygons, budget: &mut Budget) -> bool {
     if !budget.charge((outline.points.len() + outline.ends.len()) as u64) {
         return true;
     }
+    if outline.points.len() + outline.ends.len() <= SMALL && outline.ends.len() <= 16 {
+        if let Some(overlap) = test_small_borrowed(outline, budget) {
+            return overlap;
+        }
+    }
+    test_large(outline, budget)
+}
+
+/// Outcome of scanning a contour for consecutive/closing repeats, folds,
+/// and shoelace orientation.
+enum ContourState {
+    Orientation(i32),
+    Repeat,
+    Fold,
+}
+
+/// Compact contour descriptor for the borrowed small-outline path (24 bytes).
+#[derive(Clone, Copy)]
+struct SmallContour {
+    start: u16,
+    end: u16,
+    orientation: i32,
+    bounds: [i32; 4],
+}
+
+impl SmallContour {
+    const ZERO: SmallContour = SmallContour {
+        start: 0,
+        end: 0,
+        orientation: 0,
+        bounds: [0; 4],
+    };
+
+    /// Its edge count. O(1).
+    #[inline(always)]
+    fn edges(self) -> u64 {
+        u64::from(self.end - self.start)
+    }
+}
+
+/// Fast path of [`test`] for outlines of at most [`SMALL`] points and
+/// contour closings and at most 16 contours whose contours have no repeated
+/// consecutive/closing points or lone points (true for every flattened
+/// outline): borrows `outline.points` directly with zero heap allocation.
+/// Returns `None` if a contour has repeats or a lone point so [`test_large`]
+/// handles deduplication. O(as for [`overlaps_within`]).
+fn test_small_borrowed(outline: &Polygons, budget: &mut Budget) -> Option<bool> {
+    let mut contours = [SmallContour::ZERO; 16];
+    let mut contour_len = 0usize;
+    let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    let mut start = 0usize;
+    for &end in &outline.ends {
+        let contour = &outline.points[start..end];
+        let n = contour.len();
+        if n == 0 {
+            start = end;
+            continue;
+        }
+        if n == 1 {
+            return None;
+        }
+        if n == 2 {
+            return if contour[0] == contour[1] {
+                None
+            } else {
+                Some(true)
+            };
+        }
+        // Pass 1: pure min/max bounding box (auto-vectorises with no carry).
+        let cb = contour_bounds(contour);
+        // Pass 2: check consecutive/closing repeats, consecutive-edge folds,
+        // and doubled shoelace area (8-wide i32 path when all cross products
+        // and the midpoint-shifted trapezoid sum stay within i32).
+        let ext_x = cb[2].wrapping_sub(cb[0]) as u32;
+        let ext_y = cb[3].wrapping_sub(cb[1]) as u32;
+        let state = if ext_x <= 32_767
+            && ext_y <= 32_767
+            && u64::from(n as u32) * u64::from(ext_x + 1) * u64::from(ext_y) <= i32::MAX as u64
+        {
+            let mid_x = cb[0].wrapping_add((ext_x >> 1) as i32);
+            contour_orientation_i32(contour, mid_x)
+        } else {
+            contour_orientation_i64(contour)
+        };
+        let orientation = match state {
+            ContourState::Orientation(o) => o,
+            ContourState::Repeat => return None,
+            ContourState::Fold => return Some(true),
+        };
+        bounds = [
+            bounds[0].min(cb[0]),
+            bounds[1].min(cb[1]),
+            bounds[2].max(cb[2]),
+            bounds[3].max(cb[3]),
+        ];
+        contours[contour_len] = SmallContour {
+            start: start as u16,
+            end: end as u16,
+            orientation,
+            bounds: cb,
+        };
+        contour_len += 1;
+        start = end;
+    }
+    let contours = &contours[..contour_len];
+    if contours.is_empty() {
+        return Some(false);
+    }
+    let points = &outline.points[..start];
+    let crossed = table_crossing_borrowed(points, contours, bounds, budget);
+    Some(crossed || miswound_borrowed(points, contours, budget))
+}
+
+/// Axis-aligned bounding box of a non-empty contour. O(n) for n points.
+#[inline(always)]
+fn contour_bounds(contour: &[P]) -> [i32; 4] {
+    let first = contour[0];
+    let mut b = [first[0], first[1], first[0], first[1]];
+    for &p in &contour[1..] {
+        b = [
+            b[0].min(p[0]),
+            b[1].min(p[1]),
+            b[2].max(p[0]),
+            b[3].max(p[1]),
+        ];
+    }
+    b
+}
+
+/// Fast `i32` vectorisable check of repeats, folds, and midpoint-shifted
+/// trapezoid shoelace orientation for a contour (`n >= 3`) whose bounding-box
+/// extents satisfy `ext_x, ext_y <= 32.767` and
+/// `n * (ext_x + 1) * ext_y <= i32::MAX`, so every cross product `dx0 * dy1`
+/// and the entire shifted shoelace sum fit `i32` in any accumulation order
+/// without overflow. Falls back to [`contour_orientation_i64`] only when a
+/// repeat or fold is detected. O(n) for n points.
+#[inline(never)]
+fn contour_orientation_i32(contour: &[P], mid_x: i32) -> ContourState {
+    let n = contour.len();
+    let first = contour[0];
+    let second = contour[1];
+    let last = contour[n - 1];
+    if first == second || first == last {
+        return ContourState::Repeat;
+    }
+    let two_mid = mid_x.wrapping_mul(2);
+    let mut bad = 0i32;
+    let mut area = 0i32;
+    for ((&a, &b), &c) in contour[..n - 2]
+        .iter()
+        .zip(&contour[1..n - 1])
+        .zip(&contour[2..])
+    {
+        let dx0 = b[0].wrapping_sub(a[0]);
+        let dy0 = b[1].wrapping_sub(a[1]);
+        let dx1 = c[0].wrapping_sub(b[0]);
+        let dy1 = c[1].wrapping_sub(b[1]);
+        let col = i32::from(dx0.wrapping_mul(dy1) == dy0.wrapping_mul(dx1));
+        let zero = i32::from((dx1 | dy1) == 0);
+        let opp = ((dx0 ^ dx1) | (dy0 ^ dy1)) >> 31;
+        bad |= col & (zero | opp);
+        let sx = a[0].wrapping_add(b[0]).wrapping_sub(two_mid);
+        area = area.wrapping_add(sx.wrapping_mul(dy0));
+    }
+    if bad != 0 {
+        return contour_orientation_i64(contour);
+    }
+    let prev = contour[n - 2];
+    let dx_prev = last[0].wrapping_sub(prev[0]);
+    let dy_prev = last[1].wrapping_sub(prev[1]);
+    let dx_close = first[0].wrapping_sub(last[0]);
+    let dy_close = first[1].wrapping_sub(last[1]);
+    let dx_first = second[0].wrapping_sub(first[0]);
+    let dy_first = second[1].wrapping_sub(first[1]);
+    if (dx_prev.wrapping_mul(dy_close) == dy_prev.wrapping_mul(dx_close)
+        && ((dx_prev ^ dx_close) | (dy_prev ^ dy_close)) < 0)
+        || (dx_close.wrapping_mul(dy_first) == dy_close.wrapping_mul(dx_first)
+            && ((dx_close ^ dx_first) | (dy_close ^ dy_first)) < 0)
+    {
+        return ContourState::Fold;
+    }
+    area = area.wrapping_add(
+        prev[0]
+            .wrapping_add(last[0])
+            .wrapping_sub(two_mid)
+            .wrapping_mul(dy_prev),
+    );
+    area = area.wrapping_add(
+        last[0]
+            .wrapping_add(first[0])
+            .wrapping_sub(two_mid)
+            .wrapping_mul(dy_close),
+    );
+    ContourState::Orientation(area.signum())
+}
+
+/// Exact `i64` check of a contour (`n >= 3`) for repeated consecutive or
+/// closing points, consecutive-edge folds, and shoelace orientation across
+/// the full ±2³⁰ coordinate range. O(n) for n points.
+#[cold]
+#[inline(never)]
+fn contour_orientation_i64(contour: &[P]) -> ContourState {
+    let n = contour.len();
+    let first = contour[0];
+    let second = contour[1];
+    let last = contour[n - 1];
+    if first == second || first == last {
+        return ContourState::Repeat;
+    }
+    let fx = i64::from(first[0]);
+    let fy = i64::from(first[1]);
+    let mut prev_x = i64::from(second[0]);
+    let mut prev_y = i64::from(second[1]);
+    let dx_first = prev_x - fx;
+    let dy_first = prev_y - fy;
+    let mut dx_prev = dx_first;
+    let mut dy_prev = dy_first;
+    let mut area = (fx + prev_x).wrapping_mul(dy_first);
+    for &p in &contour[2..] {
+        let px = i64::from(p[0]);
+        let py = i64::from(p[1]);
+        let dx = px - prev_x;
+        let dy = py - prev_y;
+        if dx_prev * dy == dy_prev * dx {
+            if (dx | dy) == 0 {
+                return ContourState::Repeat;
+            }
+            if ((dx_prev ^ dx) | (dy_prev ^ dy)) < 0 {
+                return ContourState::Fold;
+            }
+        }
+        area = area.wrapping_add((prev_x + px).wrapping_mul(dy));
+        dx_prev = dx;
+        dy_prev = dy;
+        prev_x = px;
+        prev_y = py;
+    }
+    let dx_close = fx - prev_x;
+    let dy_close = fy - prev_y;
+    if folds_dir(dx_prev, dy_prev, dx_close, dy_close)
+        || folds_dir(dx_close, dy_close, dx_first, dy_first)
+    {
+        return ContourState::Fold;
+    }
+    area = area.wrapping_add((prev_x + fx).wrapping_mul(dy_close));
+    let orientation = if area == i64::MIN {
+        orientation_i128(contour)
+    } else {
+        area.signum() as i32
+    };
+    ContourState::Orientation(orientation)
+}
+
+/// Exact orientation in `i128` for a closed contour (without duplicate
+/// closing point) when its doubled area wraps `i64::MIN`. O(n) for n edges.
+#[cold]
+#[inline(never)]
+fn orientation_i128(contour: &[P]) -> i32 {
+    let mut sum = i128::from(cross(contour[contour.len() - 1], contour[0]));
+    for pair in contour.windows(2) {
+        sum += i128::from(cross(pair[0], pair[1]));
+    }
+    sum.signum() as i32
+}
+
+/// Whether consecutive non-zero edge vectors `(dx0, dy0)` and `(dx1, dy1)`
+/// are collinear and fold back in opposite directions. O(1).
+#[inline(always)]
+fn folds_dir(dx0: i64, dy0: i64, dx1: i64, dy1: i64) -> bool {
+    dx0 * dy1 == dy0 * dx1 && ((dx0 ^ dx1) | (dy0 ^ dy1)) < 0
+}
+
+/// Stride (rows per prefix-OR table) in the small-outline bit-set tables.
+const TABLE_STRIDE: usize = CELLS + 1;
+
+/// Rows in one 64-edge plane (four tables of `TABLE_STRIDE` rows).
+const PLANE_STRIDE: usize = 4 * TABLE_STRIDE;
+
+/// Buffer lengths for one- and two-plane bit-set tables: padded at the tail
+/// so `off + 3 * TABLE_STRIDE + 1 + usize::from(u8)` is statically in bounds
+/// without masking each span byte by `CELLS - 1`. At runtime every span byte
+/// is `< CELLS`, so plane 0 uses `0..PLANE_STRIDE`, plane 1 uses
+/// `PLANE_STRIDE..2 * PLANE_STRIDE`, and the tail is never touched.
+const ONE_PLANE_BUF: usize = 3 * TABLE_STRIDE + 1 + 256;
+const TWO_PLANE_BUF: usize = PLANE_STRIDE + 3 * TABLE_STRIDE + 1 + 256;
+
+/// Pre-filled `next_pt` sequence `[1, 2, ..., N]` so only contour closing
+/// edges need patching. O(N) at compile time.
+const fn next_seq<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = (i + 1) as u8;
+        i += 1;
+    }
+    out
+}
+
+/// Inclusive bitwise-OR prefix sum over a single `u64` table slice in place.
+/// O(r) for r rows.
+#[inline(always)]
+fn prefix_or_u64(rows: &mut [u64]) {
+    let Some((first, rest)) = rows.split_first_mut() else {
+        return;
+    };
+    let mut acc = *first;
+    for row in rest {
+        acc |= *row;
+        *row = acc;
+    }
+}
+
+/// Inclusive bitwise-OR prefix sums over all four 64-edge tables of a plane.
+/// O(max_x + max_y).
+#[inline(always)]
+fn prefix_or_plane(t: &mut [u64], max_x: usize, max_y: usize) {
+    prefix_or_u64(&mut t[..=max_x]);
+    if max_x > 0 {
+        prefix_or_u64(&mut t[TABLE_STRIDE + 1..=TABLE_STRIDE + max_x]);
+    }
+    prefix_or_u64(&mut t[2 * TABLE_STRIDE..=2 * TABLE_STRIDE + max_y]);
+    if max_y > 0 {
+        prefix_or_u64(&mut t[3 * TABLE_STRIDE + 1..=3 * TABLE_STRIDE + max_y]);
+    }
+}
+
+/// Scatters up to 64 edges' cell spans into plane at `OFF` using native
+/// 8-byte indexed addressing without bounds checks or per-lookup masks.
+/// O(s) for s <= 64 edges.
+#[inline(always)]
+fn scatter_plane<const OFF: usize, const LEN: usize>(
+    t: &mut [u64; LEN],
+    sx0: &[u8],
+    sx1: &[u8],
+    sy0: &[u8],
+    sy1: &[u8],
+) {
+    let mut bit = 1u64;
+    for (((&x0, &x1), &y0), &y1) in sx0.iter().zip(sx1).zip(sy0).zip(sy1) {
+        debug_assert!(x0 < CELLS as u8 && x1 < CELLS as u8 && y0 < CELLS as u8 && y1 < CELLS as u8);
+        t[OFF + usize::from(x0)] |= bit;
+        t[OFF + TABLE_STRIDE + 1 + usize::from(x1)] |= bit;
+        t[OFF + 2 * TABLE_STRIDE + usize::from(y0)] |= bit;
+        t[OFF + 3 * TABLE_STRIDE + 1 + usize::from(y1)] |= bit;
+        bit <<= 1;
+    }
+}
+
+/// Bit mask of edges in the plane at `OFF` whose cell spans intersect
+/// `[x0..=x1] × [y0..=y1]`. O(1).
+#[inline(always)]
+fn lookup_plane<const OFF: usize, const LEN: usize>(
+    t: &[u64; LEN],
+    x0: u8,
+    x1: u8,
+    y0: u8,
+    y1: u8,
+) -> u64 {
+    debug_assert!(x0 < CELLS as u8 && x1 < CELLS as u8 && y0 < CELLS as u8 && y1 < CELLS as u8);
+    t[OFF + usize::from(x1)]
+        & t[OFF + 2 * TABLE_STRIDE + usize::from(y1)]
+        & !(t[OFF + TABLE_STRIDE + usize::from(x0)] | t[OFF + 3 * TABLE_STRIDE + usize::from(y0)])
+}
+
+/// Computes per-edge cell spans in SOA arrays (`sx0`, `sx1`, `sy0`, `sy1`)
+/// and closing-edge links (`next_pt`) from `points` and `contours`.
+/// O(n) for n points.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn build_spans_soa<const N: usize>(
+    points: &[P],
+    contours: &[SmallContour],
+    bounds: [i32; 4],
+    sx0: &mut [u8; N],
+    sx1: &mut [u8; N],
+    sy0: &mut [u8; N],
+    sy1: &mut [u8; N],
+    next_pt: &mut [u8; N],
+) -> (usize, usize) {
+    let fit = |extent: i32| u32::BITS - (extent as u32 / CELLS as u32).leading_zeros();
+    let shift_x = fit(bounds[2].wrapping_sub(bounds[0]));
+    let shift_y = fit(bounds[3].wrapping_sub(bounds[1]));
+    let bx = bounds[0];
+    let by = bounds[1];
+    let max_x = (bounds[2].wrapping_sub(bx) as u32 >> shift_x) as usize & (CELLS - 1);
+    let max_y = (bounds[3].wrapping_sub(by) as u32 >> shift_y) as usize & (CELLS - 1);
+
+    let mut cx = [0u8; N];
+    let mut cy = [0u8; N];
+    for ((&p, x), y) in points.iter().zip(&mut cx).zip(&mut cy) {
+        *x = ((p[0].wrapping_sub(bx) as u32 >> shift_x) & (CELLS as u32 - 1)) as u8;
+        *y = ((p[1].wrapping_sub(by) as u32 >> shift_y) & (CELLS as u32 - 1)) as u8;
+    }
+
+    let n = points.len().min(N);
+    let m = n.saturating_sub(1);
+    for (((&a, &b), lo), hi) in cx[..m]
+        .iter()
+        .zip(&cx[1..n])
+        .zip(&mut sx0[..m])
+        .zip(&mut sx1[..m])
+    {
+        *lo = a.min(b);
+        *hi = a.max(b);
+    }
+    for (((&a, &b), lo), hi) in cy[..m]
+        .iter()
+        .zip(&cy[1..n])
+        .zip(&mut sy0[..m])
+        .zip(&mut sy1[..m])
+    {
+        *lo = a.min(b);
+        *hi = a.max(b);
+    }
+
+    for contour in contours {
+        let (start, end) = (contour.start as usize, contour.end as usize);
+        let last = end - 1;
+        let (ax, bx_) = (cx[last], cx[start]);
+        sx0[last] = ax.min(bx_);
+        sx1[last] = ax.max(bx_);
+        let (ay, by_) = (cy[last], cy[start]);
+        sy0[last] = ay.min(by_);
+        sy1[last] = ay.max(by_);
+        next_pt[last] = start as u8;
+    }
+    (max_x, max_y)
+}
+
+/// Collinear/touching endpoint fallback of segment intersection when at least
+/// one orientation determinant is zero. O(1).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn crosses_touch(a: P, b: P, c: P, d: P, d1: i64, d2: i64, d3: i64, d4: i64) -> bool {
+    (d1 == 0 && within(c, d, a))
+        || (d2 == 0 && within(c, d, b))
+        || (d3 == 0 && within(a, b, c))
+        || (d4 == 0 && within(a, b, d))
+}
+
+/// Exact segment intersection test for segments whose bounding boxes already
+/// meet, with the rare collinear/touching fallback out of line. O(1).
+#[inline(always)]
+fn crosses_fast(a: P, b: P, c: P, d: P) -> bool {
+    let (ax, ay) = (i64::from(a[0]), i64::from(a[1]));
+    let (abx, aby) = (i64::from(b[0]) - ax, i64::from(b[1]) - ay);
+    let (cx, cy) = (i64::from(c[0]), i64::from(c[1]));
+    let (dx, dy) = (i64::from(d[0]), i64::from(d[1]));
+    let d3 = abx * (cy - ay) - aby * (cx - ax);
+    let d4 = abx * (dy - ay) - aby * (dx - ax);
+    if d3 != 0 && d4 != 0 && (d3 ^ d4) >= 0 {
+        return false;
+    }
+    let (cdx, cdy) = (dx - cx, dy - cy);
+    let d1 = cdx * (ay - cy) - cdy * (ax - cx);
+    let d2 = cdx * (i64::from(b[1]) - cy) - cdy * (i64::from(b[0]) - cx);
+    if d1 != 0 && d2 != 0 && (d1 ^ d2) >= 0 {
+        return false;
+    }
+    (d1 != 0 && d2 != 0 && d3 != 0 && d4 != 0) || crosses_touch(a, b, c, d, d1, d2, d3, d4)
+}
+
+/// Tests edge `k` against every edge index `BASE + bit` set in `bits` on
+/// borrowed points without duplicate closing vertices, charging `budget`
+/// once per candidate pair. All six arguments fit in registers. O(e) for e
+/// candidate edges.
+#[inline(never)]
+fn meets_any_u64<const BASE: usize, const N: usize>(
+    points: &[P],
+    next_pt: &[u8; N],
+    k: usize,
+    mut bits: u64,
+    budget: &mut Budget,
+) -> bool {
+    let a = points[k];
+    let b = points[usize::from(next_pt[k])];
+    let (ax0, ax1) = (a[0].min(b[0]), a[0].max(b[0]));
+    let (ay0, ay1) = (a[1].min(b[1]), a[1].max(b[1]));
+    let mut spent = budget.spent;
+    let limit = budget.limit;
+    while bits != 0 {
+        let j = BASE + bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        spent = spent.saturating_add(1);
+        if spent > limit {
+            budget.spent = spent;
+            return true;
+        }
+        let c = points[j];
+        let d = points[usize::from(next_pt[j])];
+        if ax0 <= c[0].max(d[0])
+            && c[0].min(d[0]) <= ax1
+            && ay0 <= c[1].max(d[1])
+            && c[1].min(d[1]) <= ay1
+            && crosses_fast(a, b, c, d)
+        {
+            budget.spent = spent;
+            return true;
+        }
+    }
+    budget.spent = spent;
+    false
+}
+
+/// Bit-set crossing test on borrowed points without duplicate closing
+/// vertices. The final two edges (`n - 2`, `n - 1`) are never queried as
+/// earlier non-consecutive edges, so 1 plane of 64-bit rows covers `n <= 66`
+/// and 2 planes cover `n <= 130` with native 8-byte indexed addressing and
+/// register-held `earlier` masks. O(s + q) for s edges and q candidate pairs.
+fn table_crossing_borrowed(
+    points: &[P],
+    contours: &[SmallContour],
+    bounds: [i32; 4],
+    budget: &mut Budget,
+) -> bool {
+    let n = points.len();
+    if n == 0 {
+        return false;
+    }
+    if !budget.charge(8 * n as u64 + 4 * CELLS as u64) {
+        return true;
+    }
+    if n <= 66 {
+        table_crossing_one_plane(points, contours, bounds, budget)
+    } else if n <= 130 {
+        table_crossing_two_planes(points, contours, bounds, budget)
+    } else {
+        table_crossing_words::<4, 256>(points, contours, bounds, budget)
+    }
+}
+
+/// Crossing test for `n <= 66` edges using a single 64-bit plane.
+/// O(s + q) for s edges and q candidate pairs.
+#[inline(never)]
+fn table_crossing_one_plane(
+    points: &[P],
+    contours: &[SmallContour],
+    bounds: [i32; 4],
+    budget: &mut Budget,
+) -> bool {
+    const N: usize = 66;
+    let n = points.len();
+    let mut sx0 = [0u8; N];
+    let mut sx1 = [0u8; N];
+    let mut sy0 = [0u8; N];
+    let mut sy1 = [0u8; N];
+    let mut next_pt = next_seq::<N>();
+    let (max_x, max_y) = build_spans_soa(
+        points,
+        contours,
+        bounds,
+        &mut sx0,
+        &mut sx1,
+        &mut sy0,
+        &mut sy1,
+        &mut next_pt,
+    );
+    let mut t0 = [0u64; ONE_PLANE_BUF];
+    let scatter = n.saturating_sub(2);
+    scatter_plane::<0, ONE_PLANE_BUF>(
+        &mut t0,
+        &sx0[..scatter],
+        &sx1[..scatter],
+        &sy0[..scatter],
+        &sy1[..scatter],
+    );
+    prefix_or_plane(&mut t0[..PLANE_STRIDE], max_x, max_y);
+
+    let mut e0 = 0u64;
+    for (c_idx, contour) in contours.iter().enumerate() {
+        let (start, end) = (contour.start as usize, contour.end as usize);
+        let last_k = end - 1;
+        if c_idx > 0 {
+            for (k, (((&x0, &x1), &y0), &y1)) in (start..start + 2).zip(
+                sx0[start..start + 2]
+                    .iter()
+                    .zip(&sx1[start..start + 2])
+                    .zip(&sy0[start..start + 2])
+                    .zip(&sy1[start..start + 2]),
+            ) {
+                let m = lookup_plane::<0, ONE_PLANE_BUF>(&t0, x0, x1, y0, y1) & e0;
+                if m != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m, budget) {
+                    return true;
+                }
+            }
+        }
+        let mut bit = 1u64 << (start & 63);
+        for (k, (((&x0, &x1), &y0), &y1)) in (start + 2..last_k).zip(
+            sx0[start + 2..last_k]
+                .iter()
+                .zip(&sx1[start + 2..last_k])
+                .zip(&sy0[start + 2..last_k])
+                .zip(&sy1[start + 2..last_k]),
+        ) {
+            e0 |= bit;
+            bit <<= 1;
+            let m = lookup_plane::<0, ONE_PLANE_BUF>(&t0, x0, x1, y0, y1) & e0;
+            if m != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m, budget) {
+                return true;
+            }
+        }
+        e0 |= 1u64 << ((last_k - 2) & 63);
+        let m = lookup_plane::<0, ONE_PLANE_BUF>(
+            &t0,
+            sx0[last_k],
+            sx1[last_k],
+            sy0[last_k],
+            sy1[last_k],
+        ) & (e0 & !(1u64 << (start & 63)));
+        if m != 0 && meets_any_u64::<0, N>(points, &next_pt, last_k, m, budget) {
+            return true;
+        }
+        if c_idx + 1 < contours.len() {
+            e0 |= 3u64 << ((end - 2) & 63);
+        }
+    }
+    false
+}
+
+/// Crossing test for `67 <= n <= 130` edges using two independent 64-bit
+/// planes (`0..PLANE_STRIDE` for edges `0..64`, `PLANE_STRIDE..2 * PLANE_STRIDE`
+/// for edges `64..n - 2`). Edges with `prev < 64` query only plane 0 with
+/// register-held `e0`; later edges have `e0 == u64::MAX` for all non-closing
+/// edges and query both planes with register-held `e1`. O(s + q) for s edges
+/// and q candidate pairs.
+#[inline(never)]
+fn table_crossing_two_planes(
+    points: &[P],
+    contours: &[SmallContour],
+    bounds: [i32; 4],
+    budget: &mut Budget,
+) -> bool {
+    const N: usize = 130;
+    let n = points.len();
+    let mut sx0 = [0u8; N];
+    let mut sx1 = [0u8; N];
+    let mut sy0 = [0u8; N];
+    let mut sy1 = [0u8; N];
+    let mut next_pt = next_seq::<N>();
+    let (max_x, max_y) = build_spans_soa(
+        points,
+        contours,
+        bounds,
+        &mut sx0,
+        &mut sx1,
+        &mut sy0,
+        &mut sy1,
+        &mut next_pt,
+    );
+    let mut t = [0u64; TWO_PLANE_BUF];
+    scatter_plane::<0, TWO_PLANE_BUF>(&mut t, &sx0[..64], &sx1[..64], &sy0[..64], &sy1[..64]);
+    let p1_end = n - 2;
+    scatter_plane::<PLANE_STRIDE, TWO_PLANE_BUF>(
+        &mut t,
+        &sx0[64..p1_end],
+        &sx1[64..p1_end],
+        &sy0[64..p1_end],
+        &sy1[64..p1_end],
+    );
+    prefix_or_plane(&mut t[..PLANE_STRIDE], max_x, max_y);
+    prefix_or_plane(&mut t[PLANE_STRIDE..2 * PLANE_STRIDE], max_x, max_y);
+
+    let mut e0 = 0u64;
+    let mut e1 = 0u64;
+    for (c_idx, contour) in contours.iter().enumerate() {
+        let (start, end) = (contour.start as usize, contour.end as usize);
+        let last_k = end - 1;
+        if c_idx > 0 {
+            if e1 == 0 {
+                for (k, (((&x0, &x1), &y0), &y1)) in (start..start + 2).zip(
+                    sx0[start..start + 2]
+                        .iter()
+                        .zip(&sx1[start..start + 2])
+                        .zip(&sy0[start..start + 2])
+                        .zip(&sy1[start..start + 2]),
+                ) {
+                    let m0 = lookup_plane::<0, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & e0;
+                    if m0 != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m0, budget) {
+                        return true;
+                    }
+                }
+            } else {
+                for (k, (((&x0, &x1), &y0), &y1)) in (start..start + 2).zip(
+                    sx0[start..start + 2]
+                        .iter()
+                        .zip(&sx1[start..start + 2])
+                        .zip(&sy0[start..start + 2])
+                        .zip(&sy1[start..start + 2]),
+                ) {
+                    let m0 = lookup_plane::<0, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & e0;
+                    let m1 = lookup_plane::<PLANE_STRIDE, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & e1;
+                    if (m0 | m1) != 0
+                        && ((m0 != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m0, budget))
+                            || (m1 != 0 && meets_any_u64::<64, N>(points, &next_pt, k, m1, budget)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // First sub-range: prev = k - 2 < 64 (so k < 66), plane 1 is still empty.
+        let split = last_k.min(66);
+        if start + 2 < split {
+            let mut bit = 1u64 << (start & 63);
+            for (k, (((&x0, &x1), &y0), &y1)) in (start + 2..split).zip(
+                sx0[start + 2..split]
+                    .iter()
+                    .zip(&sx1[start + 2..split])
+                    .zip(&sy0[start + 2..split])
+                    .zip(&sy1[start + 2..split]),
+            ) {
+                e0 |= bit;
+                bit <<= 1;
+                let m0 = lookup_plane::<0, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & e0;
+                if m0 != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m0, budget) {
+                    return true;
+                }
+            }
+        }
+
+        // Second sub-range: prev = k - 2 >= 64 (so k >= 66), every edge in
+        // plane 0 (0..64) is already <= k - 2 and non-closing, so e0 is all 1s.
+        let hi_start = (start + 2).max(66);
+        if hi_start < last_k {
+            debug_assert_eq!(e0, u64::MAX);
+            let mut bit = 1u64 << ((hi_start - 2) & 63);
+            for (k, (((&x0, &x1), &y0), &y1)) in (hi_start..last_k).zip(
+                sx0[hi_start..last_k]
+                    .iter()
+                    .zip(&sx1[hi_start..last_k])
+                    .zip(&sy0[hi_start..last_k])
+                    .zip(&sy1[hi_start..last_k]),
+            ) {
+                e1 |= bit;
+                bit <<= 1;
+                let m0 = lookup_plane::<0, TWO_PLANE_BUF>(&t, x0, x1, y0, y1);
+                let m1 = lookup_plane::<PLANE_STRIDE, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & e1;
+                if (m0 | m1) != 0
+                    && ((m0 != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m0, budget))
+                        || (m1 != 0 && meets_any_u64::<64, N>(points, &next_pt, k, m1, budget)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        // Closing edge k = last_k: shares `start` with edge `start`.
+        let prev = last_k - 2;
+        if prev < 64 {
+            e0 |= 1u64 << prev;
+        } else {
+            e1 |= 1u64 << (prev - 64);
+        }
+        let (x0, x1, y0, y1) = (sx0[last_k], sx1[last_k], sy0[last_k], sy1[last_k]);
+        let mask0 = if start < 64 {
+            e0 & !(1u64 << start)
+        } else {
+            e0
+        };
+        let mask1 = if start >= 64 {
+            e1 & !(1u64 << (start - 64))
+        } else {
+            e1
+        };
+        let m0 = lookup_plane::<0, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & mask0;
+        let m1 = if mask1 != 0 {
+            lookup_plane::<PLANE_STRIDE, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & mask1
+        } else {
+            0
+        };
+        if (m0 | m1) != 0
+            && ((m0 != 0 && meets_any_u64::<0, N>(points, &next_pt, last_k, m0, budget))
+                || (m1 != 0 && meets_any_u64::<64, N>(points, &next_pt, last_k, m1, budget)))
+        {
+            return true;
+        }
+
+        if c_idx + 1 < contours.len() {
+            for e in end - 2..end {
+                if e < 64 {
+                    e0 |= 1u64 << e;
+                } else {
+                    e1 |= 1u64 << (e - 64);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inclusive bitwise-OR prefix sum over `rows` in place. O(r × W) for r rows.
+#[inline(always)]
+fn prefix_or<const W: usize>(rows: &mut [[u64; W]]) {
+    let Some((first, rest)) = rows.split_first_mut() else {
+        return;
+    };
+    let mut acc = *first;
+    for row in rest {
+        for (a, r) in acc.iter_mut().zip(row.iter_mut()) {
+            *a |= *r;
+            *r = *a;
+        }
+    }
+}
+
+/// Crossing test for `131..=256` edges using `W`-word (power of two) bit
+/// sets over the [`CELLS`] × [`CELLS`] grid. Out of line so only the chosen
+/// table size is allocated on the stack. O(s × W + q) for s edges and q
+/// candidate pairs.
+#[inline(never)]
+fn table_crossing_words<const W: usize, const N: usize>(
+    points: &[P],
+    contours: &[SmallContour],
+    bounds: [i32; 4],
+    budget: &mut Budget,
+) -> bool {
+    let fit = |extent: i32| u32::BITS - (extent as u32 / CELLS as u32).leading_zeros();
+    let shift_x = fit(bounds[2].wrapping_sub(bounds[0]));
+    let shift_y = fit(bounds[3].wrapping_sub(bounds[1]));
+    let bx = bounds[0];
+    let by = bounds[1];
+    let max_x = (bounds[2].wrapping_sub(bx) as u32 >> shift_x) as usize & (CELLS - 1);
+    let max_y = (bounds[3].wrapping_sub(by) as u32 >> shift_y) as usize & (CELLS - 1);
+
+    // Map each point to its grid cell (x, y) in a tight loop free of table
+    // addressing so the scatter loop below keeps all pointers in registers.
+    let mut cells = [[0u8; 2]; N];
+    for (&p, slot) in points.iter().zip(&mut cells) {
+        *slot = [
+            ((p[0].wrapping_sub(bx) as u32 >> shift_x) & (CELLS as u32 - 1)) as u8,
+            ((p[1].wrapping_sub(by) as u32 >> shift_y) & (CELLS as u32 - 1)) as u8,
+        ];
+    }
+
+    // Flat 4-table buffer so zero-initialisation is a single memset and all
+    // four tables share one base pointer.
+    let mut tables = [[0u64; W]; 4 * TABLE_STRIDE];
+    let mut spans = [[0u8; 4]; N];
+    let mut next_pt = [0u8; N];
+    let max_bits = 64 * W;
+    let w_mask = W - 1;
+    for contour in contours {
+        let (start, end) = (contour.start as usize, contour.end as usize);
+        let c_cells = &cells[start..end];
+        let [fx, fy] = c_cells[0];
+        let (mut px, mut py) = (usize::from(fx), usize::from(fy));
+        let (fx, fy) = (px, py);
+        let last_k = end - 1;
+        // Split edges into 64-edge word chunks so `w` is loop-invariant and
+        // LLVM hoists `tables + 8*w` into one base register across all four
+        // table ORs; edges >= 64*W (at most the last two of the outline) are
+        // never queried as earlier edges so they need no table bits.
+        let mut pos = start;
+        while pos < last_k {
+            let w_raw = pos >> 6;
+            let chunk_end = last_k.min((w_raw + 1) << 6);
+            let rel_start = pos - start;
+            let rel_end = chunk_end - start;
+            if w_raw < W {
+                let w = w_raw & w_mask;
+                let mut bit = 1u64 << (pos & 63);
+                for (((k, &[qx, qy]), span_slot), next_slot) in (pos..chunk_end)
+                    .zip(&c_cells[rel_start + 1..rel_end + 1])
+                    .zip(&mut spans[pos..chunk_end])
+                    .zip(&mut next_pt[pos..chunk_end])
+                {
+                    let (qx, qy) = (usize::from(qx), usize::from(qy));
+                    let (x0, x1) = (px.min(qx), px.max(qx));
+                    let (y0, y1) = (py.min(qy), py.max(qy));
+                    tables[x0 & (CELLS - 1)][w] |= bit;
+                    tables[TABLE_STRIDE + 1 + (x1 & (CELLS - 1))][w] |= bit;
+                    tables[2 * TABLE_STRIDE + (y0 & (CELLS - 1))][w] |= bit;
+                    tables[3 * TABLE_STRIDE + 1 + (y1 & (CELLS - 1))][w] |= bit;
+                    *span_slot = [x0 as u8, x1 as u8, y0 as u8, y1 as u8];
+                    *next_slot = (k + 1) as u8;
+                    bit <<= 1;
+                    px = qx;
+                    py = qy;
+                }
+            } else {
+                for (((k, &[qx, qy]), span_slot), next_slot) in (pos..chunk_end)
+                    .zip(&c_cells[rel_start + 1..rel_end + 1])
+                    .zip(&mut spans[pos..chunk_end])
+                    .zip(&mut next_pt[pos..chunk_end])
+                {
+                    let (qx, qy) = (usize::from(qx), usize::from(qy));
+                    let (x0, x1) = (px.min(qx), px.max(qx));
+                    let (y0, y1) = (py.min(qy), py.max(qy));
+                    *span_slot = [x0 as u8, x1 as u8, y0 as u8, y1 as u8];
+                    *next_slot = (k + 1) as u8;
+                    px = qx;
+                    py = qy;
+                }
+            }
+            pos = chunk_end;
+        }
+        let (x0, x1) = (px.min(fx), px.max(fx));
+        let (y0, y1) = (py.min(fy), py.max(fy));
+        if last_k < max_bits {
+            let w = (last_k >> 6) & w_mask;
+            let bit = 1u64 << (last_k & 63);
+            tables[x0 & (CELLS - 1)][w] |= bit;
+            tables[TABLE_STRIDE + 1 + (x1 & (CELLS - 1))][w] |= bit;
+            tables[2 * TABLE_STRIDE + (y0 & (CELLS - 1))][w] |= bit;
+            tables[3 * TABLE_STRIDE + 1 + (y1 & (CELLS - 1))][w] |= bit;
+        }
+        spans[last_k] = [x0 as u8, x1 as u8, y0 as u8, y1 as u8];
+        next_pt[last_k] = start as u8;
+    }
+
+    prefix_or(&mut tables[..=max_x]);
+    if max_x > 0 {
+        prefix_or(&mut tables[TABLE_STRIDE + 1..=TABLE_STRIDE + max_x]);
+    }
+    prefix_or(&mut tables[2 * TABLE_STRIDE..=2 * TABLE_STRIDE + max_y]);
+    if max_y > 0 {
+        prefix_or(&mut tables[3 * TABLE_STRIDE + 1..=3 * TABLE_STRIDE + max_y]);
+    }
+
+    let mut earlier = [0u64; W];
+    for (c_idx, contour) in contours.iter().enumerate() {
+        let (start, end) = (contour.start as usize, contour.end as usize);
+        if c_idx > 0 {
+            for (k, &span) in (start..start + 2).zip(&spans[start..start + 2]) {
+                if query_edge::<W, N>(points, &next_pt, &tables, &earlier, span, k, None, budget) {
+                    return true;
+                }
+            }
+        }
+        let last_k = end - 1;
+        for (offset, &span) in spans[start + 2..last_k].iter().enumerate() {
+            let prev = start + offset;
+            earlier[(prev >> 6) & w_mask] |= 1u64 << (prev & 63);
+            if query_edge::<W, N>(
+                points,
+                &next_pt,
+                &tables,
+                &earlier,
+                span,
+                prev + 2,
+                None,
+                budget,
+            ) {
+                return true;
+            }
+        }
+        let prev = last_k - 2;
+        earlier[(prev >> 6) & w_mask] |= 1u64 << (prev & 63);
+        if query_edge::<W, N>(
+            points,
+            &next_pt,
+            &tables,
+            &earlier,
+            spans[last_k],
+            last_k,
+            Some(start),
+            budget,
+        ) {
+            return true;
+        }
+        if c_idx + 1 < contours.len() {
+            for e in end - 2..end {
+                earlier[(e >> 6) & w_mask] |= 1u64 << (e & 63);
+            }
+        }
+    }
+    false
+}
+
+/// Intersects the four prefix-OR tables for edge `k`'s `span` against
+/// `earlier`, masking `skip` when present, and tests any candidate pairs.
+/// O(W + q) for q candidate pairs.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn query_edge<const W: usize, const N: usize>(
+    points: &[P],
+    next_pt: &[u8; N],
+    tables: &[[u64; W]; 4 * TABLE_STRIDE],
+    earlier: &[u64; W],
+    span: [u8; 4],
+    k: usize,
+    skip: Option<usize>,
+    budget: &mut Budget,
+) -> bool {
+    let x0 = usize::from(span[0]) & (CELLS - 1);
+    let x1 = usize::from(span[1]) & (CELLS - 1);
+    let y0 = usize::from(span[2]) & (CELLS - 1);
+    let y1 = usize::from(span[3]) & (CELLS - 1);
+    let after_x = &tables[x1];
+    let before_x = &tables[TABLE_STRIDE + x0];
+    let after_y = &tables[2 * TABLE_STRIDE + y1];
+    let before_y = &tables[3 * TABLE_STRIDE + y0];
+    let mut meeting = [0u64; W];
+    let mut any = 0u64;
+    for w in 0..W {
+        let m = after_x[w] & after_y[w] & !(before_x[w] | before_y[w]) & earlier[w];
+        meeting[w] = m;
+        any |= m;
+    }
+    if any == 0 {
+        return false;
+    }
+    if let Some(skip) = skip {
+        meeting[(skip >> 6) & (W - 1)] &= !(1u64 << (skip & 63));
+        any = 0;
+        for &m in &meeting {
+            any |= m;
+        }
+        if any == 0 {
+            return false;
+        }
+    }
+    meets_any_borrowed::<W, N>(points, next_pt, k, &meeting, budget)
+}
+
+/// Tests edge `k` against every earlier edge set in `among` on borrowed
+/// points without duplicate closing vertices, charging `budget` once per
+/// candidate pair. O(e) for e candidate edges.
+#[inline(never)]
+fn meets_any_borrowed<const W: usize, const N: usize>(
+    points: &[P],
+    next_pt: &[u8; N],
+    k: usize,
+    among: &[u64; W],
+    budget: &mut Budget,
+) -> bool {
+    let a = points[k];
+    let b = points[usize::from(next_pt[k])];
+    let (ax0, ax1) = (a[0].min(b[0]), a[0].max(b[0]));
+    let (ay0, ay1) = (a[1].min(b[1]), a[1].max(b[1]));
+    let mut spent = budget.spent;
+    let limit = budget.limit;
+    for (word, &bits_init) in among.iter().enumerate() {
+        let mut bits = bits_init;
+        while bits != 0 {
+            let j = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            spent = spent.saturating_add(1);
+            if spent > limit {
+                budget.spent = spent;
+                return true;
+            }
+            let c = points[j];
+            let d = points[usize::from(next_pt[j])];
+            if ax0 <= c[0].max(d[0])
+                && c[0].min(d[0]) <= ax1
+                && ay0 <= c[1].max(d[1])
+                && c[1].min(d[1]) <= ay1
+                && crosses(a, b, c, d)
+            {
+                budget.spent = spent;
+                return true;
+            }
+        }
+    }
+    budget.spent = spent;
+    false
+}
+
+/// Winding test on borrowed contours without duplicate closing vertices.
+/// O(c² + r) for c contours and r ray-tested edges.
+fn miswound_borrowed(points: &[P], contours: &[SmallContour], budget: &mut Budget) -> bool {
+    let mut sign = 0;
+    for (index, contour) in contours.iter().enumerate() {
+        if !budget.charge(contours.len() as u64) {
+            return true;
+        }
+        let v = points[contour.start as usize];
+        let mut winding = contour.orientation;
+        for (other, around) in contours.iter().enumerate() {
+            let [x0, y0, x1, y1] = around.bounds;
+            if other == index || v[0] < x0 || x1 < v[0] || v[1] < y0 || y1 < v[1] {
+                continue;
+            }
+            if !budget.charge(around.edges()) {
+                return true;
+            }
+            if encloses_open(&points[around.start as usize..around.end as usize], v) {
+                winding += around.orientation;
+            }
+        }
+        match winding {
+            0 => {}
+            w if w.abs() > 1 => return true,
+            w if sign == 0 => sign = w,
+            w if w != sign => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Exact orientation test for an edge that straddles the horizontal ray at
+/// `v[1]`. Kept out of line so [`encloses_open`] never vectorises 64-bit
+/// multiplies across non-straddling edges. O(1).
+#[cold]
+#[inline(never)]
+fn ray_crosses(p: P, q: P, v: P, q_above: bool) -> bool {
+    let (low, high) = if q_above { (p, q) } else { (q, p) };
+    orient(low, high, v) > 0
+}
+
+/// Half-open +x ray test on an open ring (closing edge from last point back
+/// to first): skips monotonic runs on one side of `v[1]` four points at a
+/// time and calls [`ray_crosses`] only when an edge straddles `v[1]`. O(e)
+/// for e edges.
+#[inline(never)]
+fn encloses_open(ring: &[P], v: P) -> bool {
+    let vy = v[1];
+    let n = ring.len();
+    let mut prev = ring[n - 1];
+    let mut above = prev[1] > vy;
+    let mut inside = false;
+    let mut i = 0;
+    while i < n {
+        if above {
+            for chunk in ring[i..].chunks_exact(4) {
+                if chunk[0][1]
+                    .min(chunk[1][1])
+                    .min(chunk[2][1].min(chunk[3][1]))
+                    > vy
+                {
+                    i += 4;
+                } else {
+                    break;
+                }
+            }
+            while i < n && ring[i][1] > vy {
+                i += 1;
+            }
+        } else {
+            for chunk in ring[i..].chunks_exact(4) {
+                if chunk[0][1]
+                    .max(chunk[1][1])
+                    .max(chunk[2][1].max(chunk[3][1]))
+                    <= vy
+                {
+                    i += 4;
+                } else {
+                    break;
+                }
+            }
+            while i < n && ring[i][1] <= vy {
+                i += 1;
+            }
+        }
+        if i == n {
+            break;
+        }
+        let q = ring[i];
+        let p = if i == 0 { prev } else { ring[i - 1] };
+        above = !above;
+        inside ^= ray_crosses(p, q, v, above);
+        prev = q;
+        i += 1;
+    }
+    inside
+}
+
+/// General path of [`test`] for larger outlines or outlines requiring point
+/// deduplication. O(as for [`overlaps_within`]).
+#[cold]
+#[inline(never)]
+fn test_large(outline: &Polygons, budget: &mut Budget) -> bool {
     let Some(shape) = shape(outline) else {
         // Two consecutive edges lie along each other.
         return true;
@@ -433,9 +1599,25 @@ fn meet(a: P, b: P, c: P, d: P) -> bool {
 /// Whether the segments from `a` to `b` and from `c` to `d` cross or
 /// touch. O(1).
 fn crosses(a: P, b: P, c: P, d: P) -> bool {
-    let (d1, d2) = (orient(c, d, a), orient(c, d, b));
-    let (d3, d4) = (orient(a, b, c), orient(a, b, d));
-    if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) {
+    let (cdx, cdy) = (
+        i64::from(d[0]) - i64::from(c[0]),
+        i64::from(d[1]) - i64::from(c[1]),
+    );
+    let d1 = cdx * (i64::from(a[1]) - i64::from(c[1])) - cdy * (i64::from(a[0]) - i64::from(c[0]));
+    let d2 = cdx * (i64::from(b[1]) - i64::from(c[1])) - cdy * (i64::from(b[0]) - i64::from(c[0]));
+    if d1 != 0 && d2 != 0 && (d1 ^ d2) >= 0 {
+        return false;
+    }
+    let (abx, aby) = (
+        i64::from(b[0]) - i64::from(a[0]),
+        i64::from(b[1]) - i64::from(a[1]),
+    );
+    let d3 = abx * (i64::from(c[1]) - i64::from(a[1])) - aby * (i64::from(c[0]) - i64::from(a[0]));
+    let d4 = abx * (i64::from(d[1]) - i64::from(a[1])) - aby * (i64::from(d[0]) - i64::from(a[0]));
+    if d3 != 0 && d4 != 0 && (d3 ^ d4) >= 0 {
+        return false;
+    }
+    if d1 != 0 && d2 != 0 && d3 != 0 && d4 != 0 {
         return true;
     }
     (d1 == 0 && within(c, d, a))
