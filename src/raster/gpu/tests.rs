@@ -64,9 +64,10 @@ fn lays_the_push_constants_out_as_five_words() {
 #[test]
 fn plans_each_sequence_s_clear_and_dispatches() {
     // Four supersampled 256 px jobs: three fit the first sequence, the
-    // fourth starts the second. Each square's two vertical sides lie
-    // within its rows, and the fourth's are also pushed reaching a
-    // pixel above them, clipped into walks.
+    // fourth starts the second. Each square's four sides lie within its
+    // rows, and the fourth's are also pushed reaching a pixel above them:
+    // the sides that do are clipped into walks, and the edge above the
+    // rows, horizontal, goes nowhere.
     let mut batch = RasterBatch::default();
     let square = polygon(&[[0, 0], [1024, 0], [1024, 1024], [0, 1024]]);
     for _ in 0..3 {
@@ -82,12 +83,12 @@ fn plans_each_sequence_s_clear_and_dispatches() {
         &[square, taller].concat(),
         [0, 0],
     );
-    assert_eq!((batch.lines.len(), batch.walks.len()), (8, 2));
+    assert_eq!((batch.lines.len(), batch.walks.len()), (17, 2));
     let mut words = vec![7; 5];
     let tables = batch.words(&mut words);
     assert_eq!(batch.sequences.len(), 2);
     let second = &batch.sequences[1];
-    assert_eq!((second.lines.clone(), second.walks.clone()), (6..8, 0..2));
+    assert_eq!((second.lines.clone(), second.walks.clone()), (12..17, 0..2));
     let plan = plan(second, tables);
     assert_eq!(plan.clear, 4 * u64::from(second.cells));
     let accumulate: Vec<Dispatch> = plan.accumulate.collect();
@@ -102,7 +103,7 @@ fn plans_each_sequence_s_clear_and_dispatches() {
         accumulate,
         [
             Dispatch {
-                push: push(tables.lines + 6 * LINE_WORDS as u32, 2, LINE_WORDS as u32),
+                push: push(tables.lines + 12 * LINE_WORDS as u32, 5, LINE_WORDS as u32),
                 groups: 1,
             },
             Dispatch {
@@ -112,8 +113,8 @@ fn plans_each_sequence_s_clear_and_dispatches() {
         ]
     );
     // Each line's record is its ends and its job, each walk's its words.
-    let line = &words[tables.lines as usize + 6 * LINE_WORDS..][..LINE_WORDS];
-    let first = batch.lines[6];
+    let line = &words[tables.lines as usize + 12 * LINE_WORDS..][..LINE_WORDS];
+    let first = batch.lines[12];
     assert_eq!(
         line,
         [first.x0, first.y0, first.x1, first.y1, 3].map(|word| word as u32)

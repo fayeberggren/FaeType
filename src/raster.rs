@@ -583,8 +583,8 @@ impl Walk {
     /// The bit of [`Walk::tag`] set for a line that runs up.
     pub const UP: u32 = 1 << 31;
 
-    /// `line`, which is not horizontal, walked from end to end, as a
-    /// batch's line within its job's rows is. O(1).
+    /// `line` walked from end to end, as a batch's line within its job's
+    /// rows is, adding nothing when horizontal. O(1).
     #[inline(always)]
     pub fn whole(line: &Line) -> Walk {
         let up = line.y1 < line.y0;
@@ -728,8 +728,8 @@ pub fn accumulate(walk: &Walk, stride: i32, cells: &mut [i32]) {
     walk_cells(walk, walk.tag & Walk::UP == 0, stride, cells);
 }
 
-/// [`accumulate`] of `line`, which is not horizontal, walked whole
-/// ([`Walk::whole`]), as a batch's line is. O(c) for c cells crossed.
+/// [`accumulate`] of `line` walked whole ([`Walk::whole`]), as a batch's
+/// line is. O(c) for c cells crossed.
 #[inline(always)]
 fn accumulate_line(line: &Line, stride: i32, cells: &mut [i32]) {
     let down = line.y1 >= line.y0;
@@ -1551,8 +1551,8 @@ pub struct Sequence {
 pub struct RasterBatch {
     pub jobs: Vec<Job>,
     /// Each job's lines in turn that lie within its rows, moved by its
-    /// origin, none horizontal: each is walked from end to end
-    /// ([`Walk::whole`]).
+    /// origin: each is walked from end to end ([`Walk::whole`]), a
+    /// horizontal one adding nothing.
     pub lines: Vec<Line>,
     /// Each job's walks in turn, each tagged with its job: a strip's, and
     /// its lines that reach past its rows, clipped to them.
@@ -1579,9 +1579,9 @@ impl RasterBatch {
     /// into a `width` × `height` image under `rule`, supersampled when
     /// `supersample`, from `winding`, in the last sequence or, when that
     /// would pass the scratch, a new one; returns its index. A line within
-    /// the job's rows goes to [`RasterBatch::lines`] as it is, one that
-    /// reaches past them to [`RasterBatch::walks`] clipped to them, and a
-    /// horizontal one nowhere. Each line lies within [`MAX_EXTENT`] along
+    /// the job's rows goes to [`RasterBatch::lines`] as it is, and one that
+    /// reaches past them to [`RasterBatch::walks`] clipped to them, unless
+    /// horizontal. Each line lies within [`MAX_EXTENT`] along
     /// both axes, as [`push_line`] splits them: the executors' arithmetic
     /// holds only there ([`accumulate`]). O(l) for l lines.
     ///
@@ -1610,19 +1610,26 @@ impl RasterBatch {
                 // them: the rows' bottom, at most 2³⁰ for a job with
                 // cells, lies below any negative y's bits.
                 let bottom = rows.saturating_mul(UNIT as u32);
-                kept.reserve(lines.len());
+                let within = |line: &Line| {
+                    ((line.y0 - origin[1]) as u32 <= bottom)
+                        & ((line.y1 - origin[1]) as u32 <= bottom)
+                };
+                let moved = |line: &Line| Line {
+                    x0: line.x0 - origin[0],
+                    y0: line.y0 - origin[1],
+                    x1: line.x1 - origin[0],
+                    y1: line.y1 - origin[1],
+                };
+                // A job whose lines all lie within its rows, as an atlas
+                // entry's do, takes them in a pass that checks them and one
+                // that copies them, with no branch per line.
+                if lines.iter().fold(true, |all, line| all & within(line)) {
+                    kept.extend(lines.iter().map(moved));
+                    return;
+                }
                 for line in lines {
-                    let moved = Line {
-                        x0: line.x0 - origin[0],
-                        y0: line.y0 - origin[1],
-                        x1: line.x1 - origin[0],
-                        y1: line.y1 - origin[1],
-                    };
-                    if moved.y0 == moved.y1 {
-                        continue;
-                    }
-                    if moved.y0 as u32 <= bottom && moved.y1 as u32 <= bottom {
-                        kept.push(moved);
+                    if within(line) {
+                        kept.push(moved(line));
                     } else if let Some(walk) = clipped(line, origin, rows, job) {
                         walks.push(walk);
                     }

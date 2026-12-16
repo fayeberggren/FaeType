@@ -36,7 +36,7 @@
 //! `maintenance8` feature Vulkan makes `OpSRem` of a negative operand
 //! poison. Division by a vertical line's zero width divides by 1 instead,
 //! and its results go unused, as SPIR-V leaves a division by zero
-//! undefined.
+//! undefined; a horizontal line adds nothing and is not walked.
 
 use std::ops::Range;
 
@@ -325,7 +325,9 @@ fn accumulate() -> Result<Shader, shader::Error> {
                 first_cell: input.load(job_base).to_i32_bits(),
                 stride: input.load(job_base + 1u32).to_i32_bits(),
             };
-            walk_cells(b, &walk, &cells);
+            // A horizontal line, which a batch's lines may hold, adds
+            // nothing, and its dy of 0 divides nothing.
+            b.if_then(walk.yb.gt(walk.ya), |b| walk_cells(b, &walk, &cells));
         });
     })
 }
