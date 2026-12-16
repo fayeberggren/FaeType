@@ -23,7 +23,10 @@
 //!   cannot be chosen without the seed. Only a key part hashed without it, a
 //!   path's points, a face instance's coordinates, or bytes taken through
 //!   CRC-32C ([`Mix::bytes`]), can be made to collide, and then only the
-//!   probe bound limits it.
+//!   probe bound limits it. No hash leaves the process, so each CPU may
+//!   take bytes its own way.
+//!
+//! A caller compares a key's bytes with [`same_bytes`].
 
 use std::collections::hash_map::RandomState;
 use std::fmt;
@@ -92,38 +95,178 @@ fn short(bytes: &[u8]) -> u64 {
     }
 }
 
-/// The CRC-32C of `bytes` read as words, eight bytes each, the last eight
-/// overlapping the word before when their length is not a multiple of 8,
-/// or fewer than 8 as one word ([`short`]), words that with the length tell
-/// every byte apart: eight bytes an instruction, under half a fold's
-/// instructions per byte. CRC is linear, so an adversary can make texts
-/// collide whatever the seed; the table's bound on probes makes that cost
-/// them misses, as for any key part that holds a fixed-seed hash. O(n) for
-/// n bytes.
+/// `state` with `bytes` and their length folded in under `key`, as
+/// [`Mix::bytes`] takes them without the CRC32 instruction: their length,
+/// then 16 bytes a fold, the last one to 15 read as two words ([`tail`]),
+/// which with the length tell every byte apart. Out of line on AArch64,
+/// where only CPUs without the CRC extension, which ARMv8.1 requires,
+/// take it, and of words, not a [`Mix`], so that its call keeps a
+/// caller's hash in registers. O(n) for n bytes.
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.2"))))]
+#[cfg_attr(target_arch = "aarch64", inline(never))]
+fn fold_bytes(state: u64, key: u64, bytes: &[u8]) -> u64 {
+    let mut state = fold(state ^ bytes.len() as u64, key);
+    let mut chunks = bytes.chunks_exact(16);
+    for chunk in &mut chunks {
+        let (a, b) = chunk.split_at(8);
+        state = fold(state ^ word(a), key ^ word(b));
+    }
+    let [a, b] = tail(chunks.remainder());
+    fold(state ^ a, key ^ b)
+}
+
+/// The CRC-32C of `bytes` read as words, eight bytes each: of 64 bytes or
+/// more, 64 a step, the last step overlapping the one before when their
+/// length is not a multiple of 64, so that a step's own instructions are
+/// few and a tail costs at most one step; of 8 to 63, a word a step, the
+/// last word overlapping the one before when their length is not a
+/// multiple of 8; and of fewer than 8, one word ([`short`]). With the
+/// length, the words tell every byte apart, eight bytes an instruction,
+/// `crc`, under half a fold's instructions per byte. CRC is linear, so an
+/// adversary can make texts collide whatever the seed; the table's bound
+/// on probes makes that cost them misses, as for any key part that holds a
+/// fixed-seed hash. O(n) for n bytes.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse4.2"),
+    target_arch = "aarch64"
+))]
+#[inline(always)]
+fn crc_words(bytes: &[u8], crc: impl Fn(u64, u64) -> u64) -> u64 {
+    let n = bytes.len();
+    // Plain loops, which every caller inlines, as the CRC32 instructions
+    // inline only into code built for them.
+    let step = |mut state, step: &[u8]| {
+        for at in (0..64).step_by(8) {
+            state = crc(state, word(&step[at..at + 8]));
+        }
+        state
+    };
+    let mut state = 0;
+    if n >= 64 {
+        let mut steps = bytes.chunks_exact(64);
+        for chunk in &mut steps {
+            state = step(state, chunk);
+        }
+        if !steps.remainder().is_empty() {
+            state = step(state, &bytes[n - 64..]);
+        }
+    } else if n >= 8 {
+        let mut words = bytes.chunks_exact(8);
+        for chunk in &mut words {
+            state = crc(state, word(chunk));
+        }
+        if !words.remainder().is_empty() {
+            state = crc(state, word(&bytes[n - 8..]));
+        }
+    } else {
+        state = crc(state, short(bytes));
+    }
+    state
+}
+
+/// [`crc_words`] through SSE4.2's CRC32 instruction. O(n) for n bytes.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
 #[target_feature(enable = "sse4.2")]
 fn crc32c(bytes: &[u8]) -> u64 {
-    use std::arch::x86_64::_mm_crc32_u64 as crc;
-    let n = bytes.len();
-    if n < 8 {
-        return crc(0, short(bytes));
+    crc_words(bytes, |state, word| {
+        std::arch::x86_64::_mm_crc32_u64(state, word)
+    })
+}
+
+/// [`crc_words`] through AArch64's CRC32CX instruction, of the CRC
+/// extension, which ARMv8.1 and later require and ARMv8.0 CPUs may have.
+/// O(n) for n bytes.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+#[inline]
+fn crc32c(bytes: &[u8]) -> u64 {
+    crc_words(bytes, |state, word| {
+        u64::from(std::arch::aarch64::__crc32cd(state as u32, word))
+    })
+}
+
+/// Whether `a` and `b` hold the same bytes, as `a == b` tells: on AArch64
+/// in NEON ([`same_bytes_neon`]), where the C library's comparison, which
+/// `==` calls, takes more instructions a byte. O(n) for n bytes.
+#[inline]
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        a.len() == b.len() && same_bytes_neon(a, b)
     }
-    let mut state = 0;
-    let mut words = bytes.chunks_exact(8);
-    for chunk in &mut words {
-        state = crc(state, word(chunk));
-    }
-    if words.remainder().is_empty() {
-        state
-    } else {
-        crc(state, word(&bytes[n - 8..]))
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        a == b
     }
 }
 
-/// A table's random seed. Its `Debug` form leaves the seed out, so that a
-/// log of a cache does not tell which keys collide.
+/// [`same_bytes`] of `a` and `b` of one length in NEON: 64 bytes a step,
+/// or, of fewer than 64, 16, the last step overlapping the one before
+/// when the length is not a multiple of the step, each step's differences
+/// ORed into one vector that is tested once, at the end, as equal keys, a
+/// cache hit's, must be read whole anyway; fewer than 16 bytes as two
+/// words ([`tail`]) each. Inline in every caller, as a call would make a
+/// cache's lookup keep its values on the stack around it, and so without
+/// `#[target_feature]`, which would leave inlining to the compiler. O(n)
+/// for n bytes.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn same_bytes_neon(a: &[u8], b: &[u8]) -> bool {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    if n < 16 {
+        return tail(a) == tail(b);
+    }
+    let b = &b[..n];
+    // SAFETY: the build enables NEON, as the `cfg` above checks, so every
+    // CPU it runs on has it, and each load reads the 16 or 64 bytes of the
+    // array it is given, at any alignment.
+    unsafe {
+        // The differences of 16 bytes, and of 64, lane by lane.
+        let differ16 = |x: &[u8], y: &[u8]| {
+            let (x, y): (&[u8; 16], &[u8; 16]) =
+                (x.try_into().expect("16"), y.try_into().expect("16"));
+            veorq_u8(vld1q_u8(x.as_ptr()), vld1q_u8(y.as_ptr()))
+        };
+        let differ64 = |x: &[u8], y: &[u8]| {
+            let (x, y): (&[u8; 64], &[u8; 64]) =
+                (x.try_into().expect("64"), y.try_into().expect("64"));
+            let (x, y) = (vld1q_u8_x4(x.as_ptr()), vld1q_u8_x4(y.as_ptr()));
+            let low = vorrq_u8(veorq_u8(x.0, y.0), veorq_u8(x.1, y.1));
+            vorrq_u8(low, vorrq_u8(veorq_u8(x.2, y.2), veorq_u8(x.3, y.3)))
+        };
+        let mut differ = vdupq_n_u8(0);
+        if n >= 64 {
+            for (x, y) in a.chunks_exact(64).zip(b.chunks_exact(64)) {
+                differ = vorrq_u8(differ, differ64(x, y));
+            }
+            if !n.is_multiple_of(64) {
+                differ = vorrq_u8(differ, differ64(&a[n - 64..], &b[n - 64..]));
+            }
+        } else {
+            for (x, y) in a.chunks_exact(16).zip(b.chunks_exact(16)) {
+                differ = vorrq_u8(differ, differ16(x, y));
+            }
+            if !n.is_multiple_of(16) {
+                differ = vorrq_u8(differ, differ16(&a[n - 16..], &b[n - 16..]));
+            }
+        }
+        // The greater of each pair of words, the low two lanes, as one word.
+        let words = vreinterpretq_u32_u8(differ);
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u32(vpmaxq_u32(words, words))) == 0
+    }
+}
+
+/// A table's random seed, and on AArch64 whether the CPU has the CRC
+/// extension, detected with the seed, so that every hash under it takes
+/// bytes one way ([`Mix::bytes`]). Its `Debug` form leaves the seed out, so
+/// that a log of a cache does not tell which keys collide.
 #[derive(Clone, Copy)]
-pub struct Seed([u64; 2]);
+pub struct Seed {
+    words: [u64; 2],
+    #[cfg(target_arch = "aarch64")]
+    crc: bool,
+}
 
 impl Seed {
     /// A seed from a new `RandomState`, whose keys the standard library
@@ -131,22 +274,43 @@ impl Seed {
     /// per state. O(1).
     pub fn new() -> Seed {
         let state = RandomState::new();
-        Seed([state.hash_one(0u64), state.hash_one(1u64)])
+        Seed::of([state.hash_one(0u64), state.hash_one(1u64)])
     }
 
     /// The seed `words`, for tests: a second word equal to the `b` of a
     /// hash's last [`Mix::pair`] makes that hash 0, whatever came before.
     #[cfg(test)]
     pub fn fixed(words: [u64; 2]) -> Seed {
-        Seed(words)
+        Seed::of(words)
+    }
+
+    /// The seed `words`, with the CRC extension detected on AArch64. O(1).
+    fn of(words: [u64; 2]) -> Seed {
+        Seed {
+            words,
+            #[cfg(target_arch = "aarch64")]
+            crc: std::arch::is_aarch64_feature_detected!("crc"),
+        }
     }
 
     /// A hash under this seed, nothing folded in yet.
     pub fn mix(&self) -> Mix {
         Mix {
-            state: self.0[0],
-            key: self.0[1],
+            state: self.words[0],
+            key: self.words[1],
+            #[cfg(target_arch = "aarch64")]
+            crc: self.crc,
         }
+    }
+
+    /// Whether the CPU has AArch64's CRC extension, as the seed found,
+    /// which [`Mix::bytes`] then takes bytes through: code built for it,
+    /// `#[target_feature(enable = "crc")]`, takes the instructions in
+    /// place, rather than through a call, around which the code would keep
+    /// its values on the stack.
+    #[cfg(target_arch = "aarch64")]
+    pub fn crc(&self) -> bool {
+        self.crc
     }
 }
 
@@ -177,6 +341,9 @@ impl BuildHasher for Seed {
 pub struct Mix {
     state: u64,
     key: u64,
+    /// The seed's finding of the CRC extension.
+    #[cfg(target_arch = "aarch64")]
+    crc: bool,
 }
 
 impl Mix {
@@ -186,9 +353,10 @@ impl Mix {
     }
 
     /// Folds in `bytes` and their length: through [`crc32c`] on x86-64 with
-    /// SSE4.2, else 16 bytes a fold, the last one to 15 read as two words
-    /// ([`tail`]), which with the length tell every byte apart. O(n) for n
-    /// bytes.
+    /// SSE4.2 and on AArch64 CPUs with the CRC extension, as the seed
+    /// found ([`Mix::crc_bytes`]), else through [`fold_bytes`]. Inline, so
+    /// that a caller's hash keeps its state in registers. O(n) for n bytes.
+    #[inline(always)]
     pub fn bytes(&mut self, bytes: &[u8]) {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
         {
@@ -197,24 +365,26 @@ impl Mix {
             let crc = unsafe { crc32c(bytes) };
             self.pair(crc, bytes.len() as u64);
         }
+        #[cfg(target_arch = "aarch64")]
+        if self.crc {
+            // SAFETY: the CPU has the CRC extension, as the seed detected.
+            unsafe { self.crc_bytes(bytes) };
+            return;
+        }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
-        self.fold_bytes(bytes);
+        {
+            self.state = fold_bytes(self.state, self.key, bytes);
+        }
     }
 
-    /// [`Mix::bytes`] without the CRC32 instruction: their length, then 16
-    /// bytes a fold, the last one to 15 read as two words ([`tail`]), which
-    /// with the length tell every byte apart. O(n) for n bytes.
-    #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.2"))))]
-    fn fold_bytes(&mut self, bytes: &[u8]) {
-        let key = self.key;
-        let mut state = fold(self.state ^ bytes.len() as u64, key);
-        let mut chunks = bytes.chunks_exact(16);
-        for chunk in &mut chunks {
-            let (a, b) = chunk.split_at(8);
-            state = fold(state ^ word(a), key ^ word(b));
-        }
-        let [a, b] = tail(chunks.remainder());
-        self.state = fold(state ^ a, key ^ b);
+    /// [`Mix::bytes`] of a seed that found AArch64's CRC extension: the
+    /// same hash, which code built for the extension ([`Seed::crc`]) takes
+    /// in place, without the check of the seed's finding. O(n) for n bytes.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "crc")]
+    #[inline]
+    pub fn crc_bytes(&mut self, bytes: &[u8]) {
+        self.pair(crc32c(bytes), bytes.len() as u64);
     }
 
     /// The hash. O(1).
@@ -654,11 +824,12 @@ mod tests {
     }
 
     /// Every slice of a text hashes apart from every other, through the
-    /// CRC32 instruction where the build has it and through folds.
+    /// CRC32 instruction where the CPU has it and through folds, slices of
+    /// 64 bytes and more included, which the CRC takes a step at a time.
     #[test]
     fn mixes_tell_lengths_and_bytes_apart() {
         mix_tells_bytes_apart(|mix, bytes| mix.bytes(bytes));
-        mix_tells_bytes_apart(|mix, bytes| mix.fold_bytes(bytes));
+        mix_tells_bytes_apart(|mix, bytes| mix.state = fold_bytes(mix.state, mix.key, bytes));
     }
 
     fn mix_tells_bytes_apart(take: impl Fn(&mut Mix, &[u8])) {
@@ -668,7 +839,8 @@ mod tests {
             take(&mut mix, bytes);
             mix.finish()
         };
-        let text = b"the quick brown fox jumps over the lazy dog, twice over";
+        let text = b"the quick brown fox jumps over the lazy dog, twice over; pack my box with \
+                     five dozen liquor jugs, and how vexingly quick daft zebras jump";
         let mut seen = HashMap::new();
         for end in 0..=text.len() {
             for start in 0..=end {
@@ -685,5 +857,73 @@ mod tests {
         let mut mix = Seed::new().mix();
         take(&mut mix, text);
         assert_ne!(mix.finish(), of(text));
+    }
+
+    /// The CRC32 instructions take every word of [`crc_words`] once, in
+    /// order: their hash of bytes of every length to 300 is the bitwise
+    /// CRC-32C, reflected and without inversions, of the bytes of its
+    /// steps, the last overlapping the one before.
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse4.2"),
+        target_arch = "aarch64"
+    ))]
+    #[test]
+    fn crc_takes_every_word_in_order() {
+        #[cfg(target_arch = "aarch64")]
+        if !std::arch::is_aarch64_feature_detected!("crc") {
+            return;
+        }
+        let reference = |words: &[u64]| {
+            let mut crc = 0u32;
+            for byte in words.iter().flat_map(|word| word.to_le_bytes()) {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = crc >> 1 ^ 0x82F6_3B78 & (crc & 1).wrapping_neg();
+                }
+            }
+            u64::from(crc)
+        };
+        let bytes: Vec<u8> = values(8).take(300).map(|value| value as u8).collect();
+        for n in 0..=bytes.len() {
+            let bytes = &bytes[..n];
+            let (step, last) = if n >= 64 {
+                (64, n - 64)
+            } else {
+                (8, n.max(8) - 8)
+            };
+            let words: Vec<u64> = if n < 8 {
+                vec![short(bytes)]
+            } else {
+                let mut steps: Vec<&[u8]> = bytes.chunks_exact(step).collect();
+                if !n.is_multiple_of(step) {
+                    steps.push(&bytes[last..]);
+                }
+                steps.concat().chunks_exact(8).map(word).collect()
+            };
+            // SAFETY: the build enables SSE4.2, or the CPU has the CRC
+            // extension, as checked above.
+            assert_eq!(unsafe { crc32c(bytes) }, reference(&words), "{n} bytes");
+        }
+    }
+
+    /// Bytes are the same only as `==` tells: copies at every length to 300
+    /// and at unaligned starts, and each with any one byte changed, or one
+    /// byte shorter.
+    #[test]
+    fn same_bytes_agrees_with_equality() {
+        let bytes: Vec<u8> = values(9).take(304).map(|value| value as u8).collect();
+        let copy = bytes[2..].to_vec();
+        for n in 0..=300 {
+            let (a, b) = (&bytes[3..3 + n], &copy[1..1 + n]);
+            assert!(same_bytes(a, b), "{n} bytes");
+            for at in 0..n {
+                let mut changed = b.to_vec();
+                changed[at] ^= 1 << (at % 8);
+                assert!(!same_bytes(a, &changed), "{n} bytes, byte {at} changed");
+            }
+            if n > 0 {
+                assert!(!same_bytes(a, &b[..n - 1]), "{n} bytes and one fewer");
+            }
+        }
     }
 }

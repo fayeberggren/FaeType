@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::face::FaceInstance;
-use crate::lookup::{Seed, Table};
+use crate::lookup::{Mix, Seed, Table, same_bytes};
 use crate::unicode::props::Script;
 
 use super::{CONTEXT, Feature, Run, ShapedGlyph, ShapedRun, shape};
@@ -64,17 +64,29 @@ impl Key {
 
     /// Whether the key's bytes are those of `run`'s text in `window`, of
     /// its language, and of `features`, for a key that fits it
-    /// ([`Key::fit`]). The language, as short as tags mostly are, is
-    /// compared a byte at a time, where a call to the C library's
-    /// comparison costs more. O(t + f) for the t bytes of the text and
-    /// language and f features.
+    /// ([`Key::fit`]). The text is compared through [`same_bytes`], the
+    /// language, as short as tags mostly are, a byte at a time, where a
+    /// call to the C library's comparison costs more, and the features one
+    /// by one, as a call to the slices' comparison would make a hit keep
+    /// its values on the stack around it. O(t + f) for the t bytes of the
+    /// text and language and f features.
+    #[inline(always)]
     fn same_bytes(&self, run: &Run, window: Range<usize>, features: &[Feature]) -> bool {
         let mut language = self.language.bytes().zip(run.language.bytes());
-        run.text.as_bytes().get(window) == Some(self.text.as_bytes())
+        let same = (run.text.as_bytes().get(window))
+            .is_some_and(|text| same_bytes(text, self.text.as_bytes()))
             && self.language.len() == run.language.len()
             && language.all(|(a, b)| a == b)
-            && self.features.len() == features.len()
-            && (features.is_empty() || self.features == features)
+            && self.features.len() == features.len();
+        if !same {
+            return false;
+        }
+        for (a, b) in self.features.iter().zip(features) {
+            if a != b {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether the key is `run`'s of `fields` ([`fields`]) in `instance`
@@ -175,14 +187,24 @@ const _: () = assert!((Script::Unknown as u64) < 1 << 8);
 /// characters they belong to, the run's place in those, its fields, the
 /// instance, and the features. Runs of one text and place in languages of
 /// one length share a hash. Keys that match a run ([`Key::matches`]) hash
-/// alike. O(t + f) for t bytes of text and f features.
-fn key_hash(seed: &Seed, instance: &FaceInstance, run: &Run, features: &[Feature]) -> (u64, u64) {
+/// alike. The text's bytes are taken by `take`, [`Mix::bytes`] or, in code
+/// built for AArch64's CRC extension, [`Mix::crc_bytes`], which hash alike;
+/// inline, so that each build of [`ShapeCache::shape`] takes its own. O(t
+/// + f) for t bytes of text and f features.
+#[inline(always)]
+fn key_hash(
+    seed: &Seed,
+    instance: &FaceInstance,
+    run: &Run,
+    features: &[Feature],
+    take: impl FnOnce(&mut Mix, &[u8]),
+) -> (u64, u64) {
     let bytes = run.text.as_bytes();
     let (start, end) = (run.range.start, run.range.end);
     let from = start.saturating_sub(CONTEXT);
     let to = end.saturating_add(CONTEXT).min(bytes.len());
     let mut mix = seed.mix();
-    mix.bytes(bytes.get(from..to).unwrap_or_default());
+    take(&mut mix, bytes.get(from..to).unwrap_or_default());
     // The run's place in the bytes hashed tells apart runs of one text
     // whose bytes reach the same ends of it.
     let place = start.wrapping_sub(from) | to.wrapping_sub(end) << 8;
@@ -209,15 +231,67 @@ impl ShapeCache {
     }
 
     /// `run` shaped in `instance` with `features`: cached, or shaped and
-    /// kept, the least recently used runs dropped past the budget.
-    /// O(text + key) on a hit, plus [`shape`]'s cost on a miss.
+    /// kept, the least recently used runs dropped past the budget; on
+    /// AArch64, in code built for the CRC extension where the seed found
+    /// it ([`Seed::crc`]), so that the key's hash takes its instructions in
+    /// place, and otherwise in code of its own, so that the choice costs a
+    /// hit no stack frame. O(text + key) on a hit, plus [`shape`]'s cost on
+    /// a miss.
     pub fn shape(
         &mut self,
         instance: &FaceInstance,
         run: &Run,
         features: &[Feature],
     ) -> Arc<ShapedRun> {
-        let (hash, fields) = key_hash(&self.seed, instance, run, features);
+        #[cfg(target_arch = "aarch64")]
+        if self.seed.crc() {
+            // SAFETY: the CPU has the CRC extension, as the seed detected.
+            unsafe { self.shape_crc(instance, run, features) }
+        } else {
+            self.shape_without_crc(instance, run, features)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        self.hit_or_shape(instance, run, features, Mix::bytes)
+    }
+
+    /// [`ShapeCache::shape`] built for AArch64's CRC extension. O(text +
+    /// key) on a hit, plus [`shape`]'s cost on a miss.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "crc")]
+    fn shape_crc(
+        &mut self,
+        instance: &FaceInstance,
+        run: &Run,
+        features: &[Feature],
+    ) -> Arc<ShapedRun> {
+        self.hit_or_shape(instance, run, features, |mix, bytes| mix.crc_bytes(bytes))
+    }
+
+    /// [`ShapeCache::shape`] on AArch64 CPUs without the CRC extension.
+    /// O(text + key) on a hit, plus [`shape`]'s cost on a miss.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn shape_without_crc(
+        &mut self,
+        instance: &FaceInstance,
+        run: &Run,
+        features: &[Feature],
+    ) -> Arc<ShapedRun> {
+        self.hit_or_shape(instance, run, features, Mix::bytes)
+    }
+
+    /// [`ShapeCache::shape`]'s work, inlined into each build of it, the
+    /// text's bytes taken by `take` ([`key_hash`]). O(text + key) on a hit,
+    /// plus [`shape`]'s cost on a miss.
+    #[inline(always)]
+    fn hit_or_shape(
+        &mut self,
+        instance: &FaceInstance,
+        run: &Run,
+        features: &[Feature],
+        take: impl FnOnce(&mut Mix, &[u8]),
+    ) -> Arc<ShapedRun> {
+        let (hash, fields) = key_hash(&self.seed, instance, run, features, take);
         let slots = &self.slots;
         let mut window = None;
         let fitting = self.by_hash.find(hash, |&index| {
@@ -549,7 +623,9 @@ mod tests {
         fn run(text: &str) -> Run<'_> {
             latin(text, 0..text.len())
         }
-        let hash = |cache: &ShapeCache, text: &str| key_hash(&cache.seed, &neue, &run(text), &[]).0;
+        let hash = |cache: &ShapeCache, text: &str| {
+            key_hash(&cache.seed, &neue, &run(text), &[], Mix::bytes).0
+        };
         assert_eq!(hash(&cache, "word 0"), hash(&cache, "word 1"));
         let mut shaped = Vec::new();
         for text in &texts {

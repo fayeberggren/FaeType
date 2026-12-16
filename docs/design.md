@@ -615,7 +615,7 @@ over one, which truncates it in place, cannot fault the process with
 The standard library has no memory mapping or inotify, so discovery and the
 [shared cache](#shared-cache) declare the C library's `mmap`, `munmap`,
 `inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` through `extern "C"`. These calls,
-the [SIMD kernels](#simd-kernels)' loads, stores, and dispatch, and the lookup hash's call to the SSE4.2 CRC32 instruction are FæType's only `unsafe` code, each block with its safety comment; parsing
+the [SIMD kernels](#simd-kernels)' loads, stores, and dispatch, the lookup hash's CRC32 instructions (SSE4.2, AArch64's CRC extension) with the calls that choose them, and the NEON comparison of a cached key's bytes are FæType's only `unsafe` code, each block with its safety comment; parsing
 stays safe.
 
 ## Shared cache
@@ -1172,7 +1172,7 @@ rows count beyond their names:
 |---|---|---|---|---|
 | Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,8 ×) | within (0,8 ×) |
 | Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,9 ×); Arabic within (0,4 ×) |
-| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,96 ×) | within (0,96 ×) |
+| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,9 ×) | within (0,9 ×) |
 | Outline load, `glyf`, 40 points | 3.000 | — | within (0,9 ×) | within (0,96 ×) |
 | Outline load, CFF2 with variations | 47.000 | — | within (0,98 ×) | within (0,99 ×) |
 | Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,9 ×) | within (0,95 ×) |
