@@ -395,19 +395,35 @@ fn folds_dir(dx0: i64, dy0: i64, dx1: i64, dy1: i64) -> bool {
     dx0 * dy1 == dy0 * dx1 && ((dx0 ^ dx1) | (dy0 ^ dy1)) < 0
 }
 
-/// Stride (rows per prefix-OR table) in the small-outline bit-set tables.
+/// Stride (rows per prefix-OR table) in the one-plane bit-set table.
 const TABLE_STRIDE: usize = CELLS + 1;
 
 /// Rows in one 64-edge plane (four tables of `TABLE_STRIDE` rows).
 const PLANE_STRIDE: usize = 4 * TABLE_STRIDE;
 
-/// Buffer lengths for one- and two-plane bit-set tables: padded at the tail
-/// so `off + 3 * TABLE_STRIDE + 1 + usize::from(u8)` is statically in bounds
-/// without masking each span byte by `CELLS - 1`. At runtime every span byte
-/// is `< CELLS`, so plane 0 uses `0..PLANE_STRIDE`, plane 1 uses
-/// `PLANE_STRIDE..2 * PLANE_STRIDE`, and the tail is never touched.
+/// Buffer length for the one-plane bit-set table: padded at the tail so
+/// `3 * TABLE_STRIDE + 1 + usize::from(u8)` is statically in bounds without
+/// masking each span byte by `CELLS - 1`. At runtime every span byte is
+/// `< CELLS`, so plane 0 uses `0..PLANE_STRIDE` and the tail is never touched.
 const ONE_PLANE_BUF: usize = 3 * TABLE_STRIDE + 1 + 256;
-const TWO_PLANE_BUF: usize = PLANE_STRIDE + 3 * TABLE_STRIDE + 1 + 256;
+
+/// Stride in `u64` words per prefix-OR table in the interleaved two-plane
+/// table: each grid coordinate holds `[plane0, plane1]` as two adjacent
+/// `u64` words (16 bytes, so `130 * 8 = 1.040` bytes stays 16-byte aligned).
+const TWO_TABLE_STRIDE: usize = 2 * TABLE_STRIDE;
+
+/// Buffer length in `u64` words for the interleaved two-plane bit-set table:
+/// padded at the tail so `3 * TWO_TABLE_STRIDE + 2 + usize::from(u8) + 1`
+/// (and 128-bit pair loads `[idx, idx + 1]`) are statically in bounds without
+/// masking. Every span byte is `2 * cell <= 126`, so only `0..4 * TWO_TABLE_STRIDE`
+/// is ever touched (5.192 bytes total vs 5.696 bytes for two separate planes).
+const TWO_PLANE_U64_BUF: usize = 3 * TWO_TABLE_STRIDE + 2 + 257;
+
+/// 16-byte-aligned backing buffer for the interleaved two-plane bit-set tables
+/// so 128-bit `[u64; 2]` prefix-OR and lookup operations are aligned on both
+/// x86-64 and AArch64.
+#[repr(align(16))]
+struct TwoPlaneBuf([u64; TWO_PLANE_U64_BUF]);
 
 /// Pre-filled `next_pt` sequence `[1, 2, ..., N]` so only contour closing
 /// edges need patching. O(N) at compile time.
@@ -451,51 +467,49 @@ fn prefix_or_pair_64(a: &mut [u64; CELLS], b: &mut [u64; CELLS], max: usize) {
     }
 }
 
-/// Inclusive bitwise-OR prefix sums over four `[u64; CELLS]` tables up to
-/// index `max` in one 2×-unrolled loop with a single induction variable and
-/// statically proved bounds. O(max).
+/// Inclusive bitwise-OR prefix sums over two interleaved two-plane tables
+/// (`[u64; 2 * CELLS]` each, holding `[plane0, plane1]` at `[2*i, 2*i+1]`)
+/// up to cell `max` in one 2×-unrolled loop so LLVM vectorises each pair to
+/// 128-bit NEON/SSE2 ORs. O(max).
 #[inline(always)]
-fn prefix_or_quad_64(
-    a: &mut [u64; CELLS],
-    b: &mut [u64; CELLS],
-    c: &mut [u64; CELLS],
-    d: &mut [u64; CELLS],
-    max: usize,
-) {
+fn prefix_or_pair_128(a: &mut [u64; 2 * CELLS], b: &mut [u64; 2 * CELLS], max: usize) {
     let max = max.min(CELLS - 1);
     if max == 0 {
         return;
     }
-    let (mut va, mut vb, mut vc, mut vd) = (a[0], b[0], c[0], d[0]);
+    let (mut va0, mut va1) = (a[0], a[1]);
+    let (mut vb0, mut vb1) = (b[0], b[1]);
     let mut i = 1usize;
     while i < max {
-        va |= a[i];
-        a[i] = va;
-        va |= a[i + 1];
-        a[i + 1] = va;
-        vb |= b[i];
-        b[i] = vb;
-        vb |= b[i + 1];
-        b[i + 1] = vb;
-        vc |= c[i];
-        c[i] = vc;
-        vc |= c[i + 1];
-        c[i + 1] = vc;
-        vd |= d[i];
-        d[i] = vd;
-        vd |= d[i + 1];
-        d[i + 1] = vd;
+        let k = i * 2;
+        va0 |= a[k];
+        va1 |= a[k + 1];
+        a[k] = va0;
+        a[k + 1] = va1;
+        va0 |= a[k + 2];
+        va1 |= a[k + 3];
+        a[k + 2] = va0;
+        a[k + 3] = va1;
+        vb0 |= b[k];
+        vb1 |= b[k + 1];
+        b[k] = vb0;
+        b[k + 1] = vb1;
+        vb0 |= b[k + 2];
+        vb1 |= b[k + 3];
+        b[k + 2] = vb0;
+        b[k + 3] = vb1;
         i += 2;
     }
     if i <= max {
-        va |= a[i];
-        a[i] = va;
-        vb |= b[i];
-        b[i] = vb;
-        vc |= c[i];
-        c[i] = vc;
-        vd |= d[i];
-        d[i] = vd;
+        let k = i * 2;
+        va0 |= a[k];
+        va1 |= a[k + 1];
+        a[k] = va0;
+        a[k + 1] = va1;
+        vb0 |= b[k];
+        vb1 |= b[k + 1];
+        b[k] = vb0;
+        b[k + 1] = vb1;
     }
 }
 
@@ -518,35 +532,27 @@ fn prefix_or_one_plane(t: &mut [u64], max_x: usize, max_y: usize) {
     );
 }
 
-/// Inclusive bitwise-OR prefix sums over all eight 64-edge tables of two
-/// planes, fusing all four x-tables and all four y-tables into two loops.
+/// Inclusive bitwise-OR prefix sums over all four interleaved 128-bit tables
+/// of two planes, fusing the x-tables and y-tables into two 128-bit loops.
 /// O(max_x + max_y).
 #[inline(always)]
-fn prefix_or_two_planes(t: &mut [u64], max_x: usize, max_y: usize) {
-    let (p0, p1) = t.split_at_mut(PLANE_STRIDE);
-    let (p0x, p0y) = p0.split_at_mut(2 * TABLE_STRIDE);
-    let (p0_x0, p0_x1) = p0x.split_at_mut(TABLE_STRIDE);
-    let (p0_y0, p0_y1) = p0y.split_at_mut(TABLE_STRIDE);
-    let (p1x, p1y) = p1.split_at_mut(2 * TABLE_STRIDE);
-    let (p1_x0, p1_x1) = p1x.split_at_mut(TABLE_STRIDE);
-    let (p1_y0, p1_y1) = p1y.split_at_mut(TABLE_STRIDE);
-    prefix_or_quad_64(
-        (&mut p0_x0[..CELLS]).try_into().expect("CELLS"),
-        (&mut p0_x1[..CELLS]).try_into().expect("CELLS"),
-        (&mut p1_x0[..CELLS]).try_into().expect("CELLS"),
-        (&mut p1_x1[..CELLS]).try_into().expect("CELLS"),
+fn prefix_or_two_planes_128(t: &mut [u64], max_x: usize, max_y: usize) {
+    let (tx, ty) = t.split_at_mut(2 * TWO_TABLE_STRIDE);
+    let (x0, x1) = tx.split_at_mut(TWO_TABLE_STRIDE);
+    let (y0, y1) = ty.split_at_mut(TWO_TABLE_STRIDE);
+    prefix_or_pair_128(
+        (&mut x0[..2 * CELLS]).try_into().expect("2*CELLS"),
+        (&mut x1[..2 * CELLS]).try_into().expect("2*CELLS"),
         max_x,
     );
-    prefix_or_quad_64(
-        (&mut p0_y0[..CELLS]).try_into().expect("CELLS"),
-        (&mut p0_y1[..CELLS]).try_into().expect("CELLS"),
-        (&mut p1_y0[..CELLS]).try_into().expect("CELLS"),
-        (&mut p1_y1[..CELLS]).try_into().expect("CELLS"),
+    prefix_or_pair_128(
+        (&mut y0[..2 * CELLS]).try_into().expect("2*CELLS"),
+        (&mut y1[..2 * CELLS]).try_into().expect("2*CELLS"),
         max_y,
     );
 }
 
-/// Scatters up to 64 edges' cell spans into plane at `OFF` using native
+/// Scatters up to 64 edges' cell spans into one plane at `OFF` using native
 /// 8-byte indexed addressing without bounds checks or per-lookup masks.
 /// O(s) for s <= 64 edges.
 #[inline(always)]
@@ -568,8 +574,35 @@ fn scatter_plane<const OFF: usize, const LEN: usize>(
     }
 }
 
-/// Bit mask of edges in the plane at `OFF` whose cell spans intersect
-/// `[x0..=x1] × [y0..=y1]`. O(1).
+/// Scatters up to 64 edges' doubled cell spans (`2 * cell`) into lane `LANE`
+/// (0 or 1) of the interleaved two-plane table with native 8-byte indexed
+/// addressing and no bounds checks. O(s) for s <= 64 edges.
+#[inline(always)]
+fn scatter_two_plane_lane<const LANE: usize>(
+    t: &mut [u64; TWO_PLANE_U64_BUF],
+    sx0: &[u8],
+    sx1: &[u8],
+    sy0: &[u8],
+    sy1: &[u8],
+) {
+    let mut bit = 1u64;
+    for (((&x0, &x1), &y0), &y1) in sx0.iter().zip(sx1).zip(sy0).zip(sy1) {
+        debug_assert!(
+            x0 < (2 * CELLS) as u8
+                && x1 < (2 * CELLS) as u8
+                && y0 < (2 * CELLS) as u8
+                && y1 < (2 * CELLS) as u8
+        );
+        t[LANE + usize::from(x0)] |= bit;
+        t[TWO_TABLE_STRIDE + 2 + LANE + usize::from(x1)] |= bit;
+        t[2 * TWO_TABLE_STRIDE + LANE + usize::from(y0)] |= bit;
+        t[3 * TWO_TABLE_STRIDE + 2 + LANE + usize::from(y1)] |= bit;
+        bit <<= 1;
+    }
+}
+
+/// Bit mask of edges in the one-plane table at `OFF` whose cell spans
+/// intersect `[x0..=x1] × [y0..=y1]`. O(1).
 #[inline(always)]
 fn lookup_plane<const OFF: usize, const LEN: usize>(
     t: &[u64; LEN],
@@ -584,12 +617,38 @@ fn lookup_plane<const OFF: usize, const LEN: usize>(
         & !(t[OFF + TABLE_STRIDE + usize::from(x0)] | t[OFF + 3 * TABLE_STRIDE + usize::from(y0)])
 }
 
-/// Computes per-edge cell spans in SOA arrays (`sx0`, `sx1`, `sy0`, `sy1`)
-/// and closing-edge links (`next_pt`) from `points` and `contours`.
-/// O(n) for n points.
+/// Bit mask of plane-0 edges in the interleaved two-plane table for doubled
+/// span indices `[x0..=x1] × [y0..=y1]`. O(1).
+#[inline(always)]
+fn lookup_two_p0(t: &[u64; TWO_PLANE_U64_BUF], x0: u8, x1: u8, y0: u8, y1: u8) -> u64 {
+    t[usize::from(x1)]
+        & t[2 * TWO_TABLE_STRIDE + usize::from(y1)]
+        & !(t[TWO_TABLE_STRIDE + usize::from(x0)] | t[3 * TWO_TABLE_STRIDE + usize::from(y0)])
+}
+
+/// Bit masks `(plane0, plane1)` of edges in the interleaved two-plane table
+/// for doubled span indices `[x0..=x1] × [y0..=y1]`, loaded as four adjacent
+/// 128-bit pairs so LLVM vectorises the four loads and bitwise ops. O(1).
+#[inline(always)]
+fn lookup_two_both(t: &[u64; TWO_PLANE_U64_BUF], x0: u8, x1: u8, y0: u8, y1: u8) -> (u64, u64) {
+    let i_x1 = usize::from(x1);
+    let i_y1 = 2 * TWO_TABLE_STRIDE + usize::from(y1);
+    let i_x0 = TWO_TABLE_STRIDE + usize::from(x0);
+    let i_y0 = 3 * TWO_TABLE_STRIDE + usize::from(y0);
+    let (a0, a1) = (t[i_x1], t[i_x1 + 1]);
+    let (b0, b1) = (t[i_y1], t[i_y1 + 1]);
+    let (c0, c1) = (t[i_x0], t[i_x0 + 1]);
+    let (d0, d1) = (t[i_y0], t[i_y0 + 1]);
+    (a0 & b0 & !(c0 | d0), a1 & b1 & !(c1 | d1))
+}
+
+/// Computes per-edge cell spans in SOA arrays (`sx0`, `sx1`, `sy0`, `sy1`),
+/// shifted left by `INDEX_SHIFT` (`0` for single-plane 8-byte stride, `1` for
+/// interleaved two-plane 16-byte stride), and closing-edge links (`next_pt`)
+/// from `points` and `contours`. O(n) for n points.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn build_spans_soa<const N: usize>(
+fn build_spans_soa<const N: usize, const INDEX_SHIFT: u32>(
     points: &[P],
     contours: &[SmallContour],
     bounds: [i32; 4],
@@ -610,8 +669,10 @@ fn build_spans_soa<const N: usize>(
     let mut cx = [0u8; N];
     let mut cy = [0u8; N];
     for ((&p, x), y) in points.iter().zip(&mut cx).zip(&mut cy) {
-        *x = ((p[0].wrapping_sub(bx) as u32 >> shift_x) & (CELLS as u32 - 1)) as u8;
-        *y = ((p[1].wrapping_sub(by) as u32 >> shift_y) & (CELLS as u32 - 1)) as u8;
+        let cell_x = ((p[0].wrapping_sub(bx) as u32 >> shift_x) & (CELLS as u32 - 1)) as u8;
+        let cell_y = ((p[1].wrapping_sub(by) as u32 >> shift_y) & (CELLS as u32 - 1)) as u8;
+        *x = cell_x << INDEX_SHIFT;
+        *y = cell_y << INDEX_SHIFT;
     }
 
     let n = points.len().min(N);
@@ -683,30 +744,37 @@ fn crosses_fast(a: P, b: P, c: P, d: P) -> bool {
     (d1 != 0 && d2 != 0 && d3 != 0 && d4 != 0) || crosses_touch(a, b, c, d, d1, d2, d3, d4)
 }
 
-/// Tests edge `k` against every edge index `BASE + bit` set in `bits` on
-/// borrowed points without duplicate closing vertices, charging `budget`
-/// once per candidate pair. All six arguments fit in registers. O(e) for e
-/// candidate edges.
-#[inline(never)]
-fn meets_any_u64<const BASE: usize, const N: usize>(
+/// Shared read-only outline references and mutable work budget passed as a
+/// single pointer into [`meets_any_u64`] and [`meets_any_pair`], freeing
+/// caller registers and collapsing two-plane candidate checks into one call.
+struct MeetCtx<'a, const N: usize> {
+    points: &'a [P],
+    next_pt: &'a [u8; N],
+    budget: &'a mut Budget,
+}
+
+/// Tests edge `k` (with precomputed endpoints `a`, `b` and bbox) against every
+/// edge `BASE + bit` set in `bits`. O(e) for e candidate edges.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn test_bits_u64<const BASE: usize, const N: usize>(
     points: &[P],
     next_pt: &[u8; N],
-    k: usize,
+    a: P,
+    b: P,
+    ax0: i32,
+    ax1: i32,
+    ay0: i32,
+    ay1: i32,
     mut bits: u64,
-    budget: &mut Budget,
+    spent: &mut u64,
+    limit: u64,
 ) -> bool {
-    let a = points[k];
-    let b = points[usize::from(next_pt[k])];
-    let (ax0, ax1) = (a[0].min(b[0]), a[0].max(b[0]));
-    let (ay0, ay1) = (a[1].min(b[1]), a[1].max(b[1]));
-    let mut spent = budget.spent;
-    let limit = budget.limit;
     while bits != 0 {
         let j = BASE + bits.trailing_zeros() as usize;
         bits &= bits - 1;
-        spent = spent.saturating_add(1);
-        if spent > limit {
-            budget.spent = spent;
+        *spent = spent.saturating_add(1);
+        if *spent > limit {
             return true;
         }
         let c = points[j];
@@ -717,12 +785,69 @@ fn meets_any_u64<const BASE: usize, const N: usize>(
             && c[1].min(d[1]) <= ay1
             && crosses_fast(a, b, c, d)
         {
-            budget.spent = spent;
             return true;
         }
     }
-    budget.spent = spent;
     false
+}
+
+/// Tests edge `k` against every edge index `BASE + bit` set in `bits` on
+/// borrowed points without duplicate closing vertices, charging `budget`
+/// once per candidate pair. O(e) for e candidate edges.
+#[inline(never)]
+fn meets_any_u64<const BASE: usize, const N: usize>(
+    ctx: &mut MeetCtx<'_, N>,
+    k: usize,
+    bits: u64,
+) -> bool {
+    let points = ctx.points;
+    let next_pt = ctx.next_pt;
+    let a = points[k];
+    let b = points[usize::from(next_pt[k])];
+    let (ax0, ax1) = (a[0].min(b[0]), a[0].max(b[0]));
+    let (ay0, ay1) = (a[1].min(b[1]), a[1].max(b[1]));
+    let mut spent = ctx.budget.spent;
+    let hit = test_bits_u64::<BASE, N>(
+        points,
+        next_pt,
+        a,
+        b,
+        ax0,
+        ax1,
+        ay0,
+        ay1,
+        bits,
+        &mut spent,
+        ctx.budget.limit,
+    );
+    ctx.budget.spent = spent;
+    hit
+}
+
+/// Tests edge `k` against every edge set in plane 0 (`m0`, edges `0..64`) and
+/// plane 1 (`m1`, edges `64..128`) in a single call, computing edge `k`'s
+/// bounding box and charging `budget` once across both planes. O(e) for e
+/// candidate edges.
+#[inline(never)]
+fn meets_any_pair<const N: usize>(ctx: &mut MeetCtx<'_, N>, k: usize, m0: u64, m1: u64) -> bool {
+    let points = ctx.points;
+    let next_pt = ctx.next_pt;
+    let a = points[k];
+    let b = points[usize::from(next_pt[k])];
+    let (ax0, ax1) = (a[0].min(b[0]), a[0].max(b[0]));
+    let (ay0, ay1) = (a[1].min(b[1]), a[1].max(b[1]));
+    let mut spent = ctx.budget.spent;
+    let limit = ctx.budget.limit;
+    let hit = (m0 != 0
+        && test_bits_u64::<0, N>(
+            points, next_pt, a, b, ax0, ax1, ay0, ay1, m0, &mut spent, limit,
+        ))
+        || (m1 != 0
+            && test_bits_u64::<64, N>(
+                points, next_pt, a, b, ax0, ax1, ay0, ay1, m1, &mut spent, limit,
+            ));
+    ctx.budget.spent = spent;
+    hit
 }
 
 /// Bit-set crossing test on borrowed points without duplicate closing
@@ -768,7 +893,7 @@ fn table_crossing_one_plane(
     let mut sy0 = [0u8; N];
     let mut sy1 = [0u8; N];
     let mut next_pt = next_seq::<N>();
-    let (max_x, max_y) = build_spans_soa(
+    let (max_x, max_y) = build_spans_soa::<N, 0>(
         points,
         contours,
         bounds,
@@ -789,6 +914,11 @@ fn table_crossing_one_plane(
     );
     prefix_or_one_plane(&mut t0[..PLANE_STRIDE], max_x, max_y);
 
+    let mut ctx = MeetCtx {
+        points,
+        next_pt: &next_pt,
+        budget,
+    };
     let mut e0 = 0u64;
     for (c_idx, contour) in contours.iter().enumerate() {
         let (start, end) = (contour.start as usize, contour.end as usize);
@@ -802,7 +932,7 @@ fn table_crossing_one_plane(
                     .zip(&sy1[start..start + 2]),
             ) {
                 let m = lookup_plane::<0, ONE_PLANE_BUF>(&t0, x0, x1, y0, y1) & e0;
-                if m != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m, budget) {
+                if m != 0 && meets_any_u64::<0, N>(&mut ctx, k, m) {
                     return true;
                 }
             }
@@ -818,7 +948,7 @@ fn table_crossing_one_plane(
             e0 |= bit;
             bit <<= 1;
             let m = lookup_plane::<0, ONE_PLANE_BUF>(&t0, x0, x1, y0, y1) & e0;
-            if m != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m, budget) {
+            if m != 0 && meets_any_u64::<0, N>(&mut ctx, k, m) {
                 return true;
             }
         }
@@ -830,7 +960,7 @@ fn table_crossing_one_plane(
             sy0[last_k],
             sy1[last_k],
         ) & (e0 & !(1u64 << (start & 63)));
-        if m != 0 && meets_any_u64::<0, N>(points, &next_pt, last_k, m, budget) {
+        if m != 0 && meets_any_u64::<0, N>(&mut ctx, last_k, m) {
             return true;
         }
         if c_idx + 1 < contours.len() {
@@ -840,12 +970,12 @@ fn table_crossing_one_plane(
     false
 }
 
-/// Crossing test for `67 <= n <= 130` edges using two independent 64-bit
-/// planes (`0..PLANE_STRIDE` for edges `0..64`, `PLANE_STRIDE..2 * PLANE_STRIDE`
-/// for edges `64..n - 2`). Edges with `prev < 64` query only plane 0 with
-/// register-held `e0`; later edges have `e0 == u64::MAX` for all non-closing
-/// edges and query both planes with register-held `e1`. O(s + q) for s edges
-/// and q candidate pairs.
+/// Crossing test for `67 <= n <= 130` edges using an interleaved two-plane
+/// 128-bit table (`[plane0, plane1]` adjacent `u64` words per cell, plane 0
+/// for edges `0..64` and plane 1 for edges `64..n - 2`). Edges with `prev < 64`
+/// query only plane 0 with register-held `e0`; later edges have `e0 == u64::MAX`
+/// for all non-closing edges and query both planes via 128-bit adjacent loads
+/// with register-held `e1`. O(s + q) for s edges and q candidate pairs.
 #[inline(never)]
 fn table_crossing_two_planes(
     points: &[P],
@@ -860,7 +990,7 @@ fn table_crossing_two_planes(
     let mut sy0 = [0u8; N];
     let mut sy1 = [0u8; N];
     let mut next_pt = next_seq::<N>();
-    let (max_x, max_y) = build_spans_soa(
+    let (max_x, max_y) = build_spans_soa::<N, 1>(
         points,
         contours,
         bounds,
@@ -870,18 +1000,24 @@ fn table_crossing_two_planes(
         &mut sy1,
         &mut next_pt,
     );
-    let mut t = [0u64; TWO_PLANE_BUF];
-    scatter_plane::<0, TWO_PLANE_BUF>(&mut t, &sx0[..64], &sx1[..64], &sy0[..64], &sy1[..64]);
+    let mut buf = TwoPlaneBuf([0u64; TWO_PLANE_U64_BUF]);
+    let t = &mut buf.0;
+    scatter_two_plane_lane::<0>(t, &sx0[..64], &sx1[..64], &sy0[..64], &sy1[..64]);
     let p1_end = n - 2;
-    scatter_plane::<PLANE_STRIDE, TWO_PLANE_BUF>(
-        &mut t,
+    scatter_two_plane_lane::<1>(
+        t,
         &sx0[64..p1_end],
         &sx1[64..p1_end],
         &sy0[64..p1_end],
         &sy1[64..p1_end],
     );
-    prefix_or_two_planes(&mut t[..2 * PLANE_STRIDE], max_x, max_y);
+    prefix_or_two_planes_128(&mut t[..4 * TWO_TABLE_STRIDE], max_x, max_y);
 
+    let mut ctx = MeetCtx {
+        points,
+        next_pt: &next_pt,
+        budget,
+    };
     let mut e0 = 0u64;
     let mut e1 = 0u64;
     for (c_idx, contour) in contours.iter().enumerate() {
@@ -896,8 +1032,8 @@ fn table_crossing_two_planes(
                         .zip(&sy0[start..start + 2])
                         .zip(&sy1[start..start + 2]),
                 ) {
-                    let m0 = lookup_plane::<0, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & e0;
-                    if m0 != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m0, budget) {
+                    let m0 = lookup_two_p0(t, x0, x1, y0, y1) & e0;
+                    if m0 != 0 && meets_any_u64::<0, N>(&mut ctx, k, m0) {
                         return true;
                     }
                 }
@@ -909,12 +1045,10 @@ fn table_crossing_two_planes(
                         .zip(&sy0[start..start + 2])
                         .zip(&sy1[start..start + 2]),
                 ) {
-                    let m0 = lookup_plane::<0, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & e0;
-                    let m1 = lookup_plane::<PLANE_STRIDE, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & e1;
-                    if (m0 | m1) != 0
-                        && ((m0 != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m0, budget))
-                            || (m1 != 0 && meets_any_u64::<64, N>(points, &next_pt, k, m1, budget)))
-                    {
+                    let (r0, r1) = lookup_two_both(t, x0, x1, y0, y1);
+                    let m0 = r0 & e0;
+                    let m1 = r1 & e1;
+                    if (m0 | m1) != 0 && meets_any_pair(&mut ctx, k, m0, m1) {
                         return true;
                     }
                 }
@@ -934,8 +1068,8 @@ fn table_crossing_two_planes(
             ) {
                 e0 |= bit;
                 bit <<= 1;
-                let m0 = lookup_plane::<0, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & e0;
-                if m0 != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m0, budget) {
+                let m0 = lookup_two_p0(t, x0, x1, y0, y1) & e0;
+                if m0 != 0 && meets_any_u64::<0, N>(&mut ctx, k, m0) {
                     return true;
                 }
             }
@@ -956,12 +1090,10 @@ fn table_crossing_two_planes(
             ) {
                 e1 |= bit;
                 bit <<= 1;
-                let m0 = lookup_plane::<0, TWO_PLANE_BUF>(&t, x0, x1, y0, y1);
-                let m1 = lookup_plane::<PLANE_STRIDE, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & e1;
-                if (m0 | m1) != 0
-                    && ((m0 != 0 && meets_any_u64::<0, N>(points, &next_pt, k, m0, budget))
-                        || (m1 != 0 && meets_any_u64::<64, N>(points, &next_pt, k, m1, budget)))
-                {
+                let (r0, r1) = lookup_two_both(t, x0, x1, y0, y1);
+                let m0 = r0 & e0;
+                let m1 = r1 & e1;
+                if (m0 | m1) != 0 && meets_any_pair(&mut ctx, k, m0, m1) {
                     return true;
                 }
             }
@@ -985,16 +1117,13 @@ fn table_crossing_two_planes(
         } else {
             e1
         };
-        let m0 = lookup_plane::<0, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & mask0;
-        let m1 = if mask1 != 0 {
-            lookup_plane::<PLANE_STRIDE, TWO_PLANE_BUF>(&t, x0, x1, y0, y1) & mask1
+        let (m0, m1) = if mask1 != 0 {
+            let (r0, r1) = lookup_two_both(t, x0, x1, y0, y1);
+            (r0 & mask0, r1 & mask1)
         } else {
-            0
+            (lookup_two_p0(t, x0, x1, y0, y1) & mask0, 0)
         };
-        if (m0 | m1) != 0
-            && ((m0 != 0 && meets_any_u64::<0, N>(points, &next_pt, last_k, m0, budget))
-                || (m1 != 0 && meets_any_u64::<64, N>(points, &next_pt, last_k, m1, budget)))
-        {
+        if (m0 | m1) != 0 && meets_any_pair(&mut ctx, last_k, m0, m1) {
             return true;
         }
 
