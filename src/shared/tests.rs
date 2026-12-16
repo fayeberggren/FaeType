@@ -600,6 +600,41 @@ fn glyphs_of_embedded_bitmap_strikes_are_not_shared() {
 }
 
 #[test]
+fn a_reader_keeps_its_mapping_when_only_the_files_times_change() {
+    let dir = TempDir::new("times");
+    let (instance, file) = face();
+    let keys: Vec<Key> = glyphs(&instance)[..=PUBLISH_GLYPHS]
+        .iter()
+        .map(|&glyph| key(&instance, glyph, 0, Mode::None))
+        .collect();
+    let mut writer = SharedCache::open(dir.path()).unwrap();
+    writer.begin_frame(Duration::ZERO);
+    for key in &keys[..PUBLISH_GLYPHS] {
+        draw(&mut writer, &file, key);
+    }
+    assert_eq!(writer.close(), 1);
+    let strike = strike_key(&instance, &file, Mode::None);
+    let mut reader = SharedCache::open(dir.path()).unwrap();
+    reader.begin_frame(Duration::ZERO);
+    assert!(reader.find(&file, &keys[0]).unwrap().mapped());
+    let mapped = reader.strikes[&strike].mapped.clone().unwrap();
+    // Another process sets the file's modification time; the next
+    // frame's miss `stat`s the file and keeps the mapping.
+    let path = strike_path(dir.path(), &strike);
+    let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(hour_ago)
+        .unwrap();
+    reader.begin_frame(Duration::from_millis(16));
+    assert!(reader.find(&file, &keys[PUBLISH_GLYPHS]).is_none());
+    let strike = &reader.strikes[&strike];
+    let stamp = Stamp::of(&fs::symlink_metadata(&path).unwrap());
+    assert_eq!(strike.seen, Some(stamp));
+    assert!(Arc::ptr_eq(strike.mapped.as_ref().unwrap(), &mapped));
+}
+
+#[test]
 fn a_publisher_counts_only_glyphs_the_freshest_file_lacks() {
     let dir = TempDir::new("freshest");
     let (instance, file) = face();

@@ -101,6 +101,12 @@ struct Stamp {
 }
 
 impl Stamp {
+    /// Whether `other` is the same file, by its device and inode,
+    /// whatever its size and times.
+    fn same_file(&self, other: &Stamp) -> bool {
+        self.device == other.device && self.inode == other.inode
+    }
+
     fn of(meta: &Metadata) -> Stamp {
         Stamp {
             device: meta.dev(),
@@ -143,6 +149,8 @@ const OPEN_FLAGS: Option<i32> = None;
 struct Mapped {
     mapping: Mapping,
     table: Table,
+    /// The file's stamp when it was opened or written.
+    stamp: Stamp,
 }
 
 impl Mapped {
@@ -164,7 +172,11 @@ impl Mapped {
             return Ok((None, stamp));
         }
         let mapping = Mapping::shared(&file, length)?;
-        let mapped = strike::validate(mapping.as_ref(), key).map(|table| Mapped { mapping, table });
+        let mapped = strike::validate(mapping.as_ref(), key).map(|table| Mapped {
+            mapping,
+            table,
+            stamp,
+        });
         Ok((mapped, stamp))
     }
 
@@ -314,8 +326,10 @@ impl Strike {
     /// it is valid and drops the inserted glyphs it holds; a missing or
     /// malformed file leaves the mapping as it was, since its entries are
     /// the strike's still, and one that could not be opened is examined
-    /// again at the next refresh. O(g + i log g) for g entries and i
-    /// inserted glyphs, when a file is mapped.
+    /// again at the next refresh. A file of the mapping's device and inode
+    /// is the file mapped, whose mapping keeps its inode from reuse, and
+    /// is not mapped again for new times. O(g + i log g) for g entries and
+    /// i inserted glyphs, when a file is mapped.
     fn refresh(&mut self, key: &StrikeKey) {
         let Ok(meta) = fs::symlink_metadata(&self.path) else {
             self.seen = None;
@@ -323,6 +337,14 @@ impl Strike {
         };
         let stamp = Stamp::of(&meta);
         if self.seen == Some(stamp) {
+            return;
+        }
+        if self
+            .mapped
+            .as_ref()
+            .is_some_and(|mapped| mapped.stamp.same_file(&stamp))
+        {
+            self.seen = Some(stamp);
             return;
         }
         let length = meta.len() as usize;
@@ -438,7 +460,11 @@ impl Strike {
                 self.inserted_bytes -= glyph.cost();
             }
         }
-        self.mapped = Some(Arc::new(Mapped { mapping, table }));
+        self.mapped = Some(Arc::new(Mapped {
+            mapping,
+            table,
+            stamp,
+        }));
         self.seen = Some(stamp);
         true
     }
