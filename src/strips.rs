@@ -321,7 +321,7 @@ fn cross<const SHIFT: u32>(
         (clip.start_y, clip.start_x, clip.start_r) = (0, x, r);
     }
     // Where it leaves the last row: at its end, or at the raster's bottom,
-    // in 64 bits, as the row after the raster's last may pass 2³¹.
+    // at most 2³⁰ raster units within MAX_RASTER a side.
     let last = first + clips.len() as i32 - 1;
     let below = i64::from(last + 1) << SHIFT;
     let (end_x, end_y) = if below < i64::from(yb) {
