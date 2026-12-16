@@ -425,7 +425,6 @@ struct Machine<'s, 'p, 'h, 'b, S: Sink> {
     pen: &'p mut S,
     hints: Option<&'h mut Hints>,
     hints_valid: bool,
-    has_hints: bool,
     point: Point,
     open: bool,
     stems: usize,
@@ -470,7 +469,6 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
             pen,
             hints,
             hints_valid: true,
-            has_hints: false,
             point: [0.0, 0.0],
             open: false,
             stems: 0,
@@ -596,7 +594,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         self.point = [x, y];
         self.pen.move_to(x, y);
         self.open = true;
-        if HINTS && self.has_hints {
+        if HINTS {
             self.grow(self.point);
         }
     }
@@ -616,7 +614,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         let y = self.point[1] + dy;
         self.point = [x, y];
         self.pen.line_to(x, y);
-        if HINTS && self.has_hints {
+        if HINTS {
             self.grow(self.point);
         }
     }
@@ -638,7 +636,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         let ey = c1y + d[5];
         self.pen.cubic_to(c0x, c0y, c1x, c1y, ex, ey);
         self.point = [ex, ey];
-        if HINTS && self.has_hints {
+        if HINTS {
             self.grow([c0x, c0y]);
             self.grow([c1x, c1y]);
             self.grow([ex, ey]);
@@ -676,7 +674,6 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                             position,
                             width,
                         });
-                        self.has_hints = true;
                     }
                 }
             }
@@ -1311,11 +1308,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     }
                 }
                 5..=8 | 24..=27 | 30 | 31 => {
-                    if HINTS && self.has_hints {
-                        self.path::<true>(b0, &values[..stack_len]);
-                    } else {
-                        self.path::<false>(b0, &values[..stack_len]);
-                    }
+                    self.path::<HINTS>(b0, &values[..stack_len]);
                     stack_len = 0;
                 }
                 21 => {
@@ -1720,6 +1713,32 @@ pub mod tests {
         // Stems are clamped to the glyph's bounds: the first at y 10 lies
         // above the line's y of 5.
         assert_eq!(hints.stems[0].position, 5.0);
+    }
+
+    #[test]
+    fn clamps_stems_declared_after_drawing_to_full_glyph_bounds() {
+        // 0 0 rmoveto 0 100 rlineto 300 50 hstem endchar
+        let glyph = code(&[
+            n(0),
+            n(0),
+            vec![21],
+            n(0),
+            n(100),
+            vec![5],
+            n(300),
+            n(50),
+            vec![1, 14],
+        ]);
+        let table = cff1(&[vec![14], glyph], &[], &[]);
+        let (_, hints) = run(&table, false, 1, &[]).unwrap();
+        assert_eq!(
+            hints.stems,
+            [Stem {
+                horizontal: true,
+                position: 100.0,
+                width: 0.0,
+            }]
+        );
     }
 
     #[test]
