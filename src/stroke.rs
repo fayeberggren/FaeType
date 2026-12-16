@@ -110,10 +110,14 @@ impl Default for StrokeStyle {
 /// 5,5 × 10⁵.
 pub const MAX_POINTS: usize = 1 << 20;
 
-/// The most vertices one stroke may flatten its path to, 20 MiB of them,
-/// each checked before it is added; a path past it gives an empty outline.
-/// A vertex adds 2 points to an undashed outline along a line, about 3
-/// inside a curve, and 5 or 6 at a corner besides its join's arc, so the
+/// The most vertices one stroke may flatten its path to, each checked
+/// before it is added; a path past it gives an empty outline. All its
+/// subpaths' vertices share one list, 20 MiB at most, as their curves share
+/// another, of at most as many (16 MiB), beside an end of 24 bytes for each
+/// subpath (6 MiB), so that a stroke's memory follows its vertices however
+/// many subpaths hold them; dashing copies one subpath's vertices at a
+/// time. A vertex adds 2 points to an undashed outline along a line, about
+/// 3 inside a curve, and 5 or 6 at a corner besides its join's arc, so the
 /// outline of this many takes about [`MAX_POINTS`].
 pub const MAX_VERTICES: usize = MAX_POINTS / 4;
 
@@ -335,19 +339,23 @@ fn counted_outline(
     let half = width * 0.5;
     let extent = path_extent(path, &before)?;
     let tolerance = tolerance.max((extent + half) * PRECISION);
-    let Some(subpaths) = flatten(path, &before, tolerance) else {
+    let Some(flattened) = flatten(path, &before, tolerance) else {
         *work += MAX_VERTICES as u64;
         return None;
     };
-    let vertices: usize = subpaths.iter().map(|s| s.vertices.len()).sum();
-    let longest = subpaths.iter().map(|s| s.vertices.len()).max().unwrap_or(0);
+    let vertices = flattened.vertices.len();
+    let longest = flattened
+        .subpaths()
+        .map(|s| s.vertices.len())
+        .max()
+        .unwrap_or(0);
     *work += vertices as u64;
     // The pattern, the distances of the subpaths' vertices along them,
     // one subpath after another, and the end of each subpath's in them.
     let dashing = pattern(style).map(|pattern| {
-        let mut along = Vec::with_capacity(vertices + subpaths.len());
-        let ends: Vec<usize> = subpaths
-            .iter()
+        let mut along = Vec::with_capacity(vertices + flattened.ends.len());
+        let ends: Vec<usize> = flattened
+            .subpaths()
             .map(|subpath| {
                 distances(subpath, tolerance, work, &mut along);
                 along.len()
@@ -388,7 +396,7 @@ fn counted_outline(
         step,
         overflow: false,
     };
-    for (index, subpath) in subpaths.iter().enumerate() {
+    for (index, subpath) in flattened.subpaths().enumerate() {
         match &dashing {
             Some((pattern, along, ends)) => {
                 let start = if index == 0 { 0 } else { ends[index - 1] };
@@ -472,33 +480,79 @@ struct Vertex {
 }
 
 /// A flattened subpath: its distinct consecutive points, the curves its
-/// vertices refer to, as cubics, whether it is closed, in which case the
-/// closing segment runs from the last vertex to the first, and whether it
-/// draws anything, which a lone move does not.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Subpath {
+/// vertices refer to, as cubics, and whether it is closed, in which case
+/// the closing segment runs from the last vertex to the first.
+#[derive(Clone, Copy, Debug)]
+struct Subpath<'a> {
+    vertices: &'a [Vertex],
+    curves: &'a [[V; 4]],
+    closed: bool,
+}
+
+/// The flattened subpaths of a path, their vertices and their curves each
+/// in one list, a subpath's after the one's before, so that their memory
+/// follows the vertices and curves they hold, however many subpaths share
+/// them: at most [`MAX_VERTICES`] of each.
+#[derive(Debug, Default)]
+struct Flattened {
     vertices: Vec<Vertex>,
     curves: Vec<[V; 4]>,
-    closed: bool,
+    /// Each subpath's end in `vertices` and in `curves`, and whether it is
+    /// closed.
+    ends: Vec<(usize, usize, bool)>,
+}
+
+/// The subpath [`flatten`] is building: where its vertices and curves
+/// start in [`Flattened`], and whether it draws anything, which a lone
+/// move does not.
+struct Open {
+    vertices: usize,
+    curves: usize,
     drawn: bool,
 }
 
-impl Subpath {
-    /// An open subpath of its first point `p`, with room for the few
-    /// vertices most take. O(1).
-    fn starting(p: V) -> Subpath {
-        let mut vertices = Vec::with_capacity(16);
-        vertices.push(Vertex {
+impl Flattened {
+    /// Opens a subpath at its first point `p`. O(1) amortised.
+    fn open(&mut self, p: V) -> Open {
+        let open = Open {
+            vertices: self.vertices.len(),
+            curves: self.curves.len(),
+            drawn: false,
+        };
+        self.vertices.push(Vertex {
             p,
             tangents: ([0.0; 2], [0.0; 2]),
             corner: true,
             curve: None,
             span: [0.0; 2],
         });
-        Subpath {
-            vertices,
-            ..Subpath::default()
+        open
+    }
+
+    /// Ends the subpath `open`, closed or not: kept where it draws, and
+    /// dropped otherwise. O(1).
+    fn end(&mut self, open: Open, closed: bool) {
+        if open.drawn {
+            self.ends
+                .push((self.vertices.len(), self.curves.len(), closed));
+        } else {
+            self.vertices.truncate(open.vertices);
+            self.curves.truncate(open.curves);
         }
+    }
+
+    /// The subpaths, in order. O(1) each.
+    fn subpaths(&self) -> impl Iterator<Item = Subpath<'_>> {
+        let mut from = (0, 0);
+        self.ends.iter().map(move |&(vertices, curves, closed)| {
+            let subpath = Subpath {
+                vertices: &self.vertices[from.0..vertices],
+                curves: &self.curves[from.1..curves],
+                closed,
+            };
+            from = (vertices, curves);
+            subpath
+        })
     }
 }
 
@@ -748,11 +802,12 @@ impl Measured {
 
 /// The subpaths of `path`, its points under `t`, curves flattened within
 /// `tolerance`, and zero-length segments dropped; `None` once it would
-/// pass [`MAX_VERTICES`], each checked before it is added. O(c + s)
-/// for c commands and s segments.
-fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpath>> {
-    let mut subpaths = Vec::new();
-    let mut current: Option<Subpath> = None;
+/// pass [`MAX_VERTICES`], each checked before it is added. A curve is kept
+/// only where it adds a vertex, so the curves are no more than the
+/// vertices. O(c + s) for c commands and s segments.
+fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Flattened> {
+    let mut out = Flattened::default();
+    let mut current: Option<Open> = None;
     // The start of the last subpath and the current point, from the origin
     // of the path's space.
     let mut start = map(t, [0.0, 0.0]);
@@ -773,16 +828,19 @@ fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpat
         }
         let (end, controls): (V, [Option<V>; 2]) = match *command {
             Command::Move(p) => {
-                subpaths.extend(current.take().filter(|s| s.drawn));
+                if let Some(open) = current.take() {
+                    out.end(open, false);
+                }
                 start = map(t, p);
                 last = start;
-                current = Some(Subpath::starting(start));
+                current = Some(out.open(start));
                 continue;
             }
             Command::Close => {
-                if let Some(mut subpath) = current.take() {
-                    close(&mut subpath);
-                    subpaths.push(subpath);
+                if let Some(mut open) = current.take() {
+                    close(&mut out.vertices, open.vertices);
+                    open.drawn = true;
+                    out.end(open, true);
                 }
                 last = start;
                 continue;
@@ -793,8 +851,8 @@ fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpat
         };
         // A drawing command outside a subpath opens one at the current
         // point, the start of the last one after a close.
-        let subpath = current.get_or_insert_with(|| Subpath::starting(last));
-        subpath.drawn = true;
+        let open = current.get_or_insert_with(|| out.open(last));
+        open.drawn = true;
         let p0 = last;
         last = end;
         // The directions at its ends: toward the first control point that
@@ -817,12 +875,10 @@ fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpat
             }
             [Some(c0), Some(c1)] => Some([p0, c0, c1, end]),
         };
-        let index = curve.map(|c| {
-            subpath.curves.push(c);
-            (subpath.curves.len() - 1) as u32
-        });
-        let first = subpath.vertices.len();
-        let vertices = &mut subpath.vertices;
+        // Its index among its subpath's curves once kept.
+        let index = curve.map(|_| (out.curves.len() - open.curves) as u32);
+        let first = out.vertices.len();
+        let vertices = &mut out.vertices;
         // A cubic's inflections and cusps join its points, so that each
         // piece turns one way and its chord lies between its ends'
         // directions; a quadratic turns one way.
@@ -880,9 +936,14 @@ fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpat
         if n == first {
             continue;
         }
+        out.curves.extend(curve);
         let from = &mut vertices[first - 1];
         // A subpath's start has no arriving direction but its leaving one.
-        let arrived = if first == 1 { leaving } else { from.tangents.0 };
+        let arrived = if first == open.vertices + 1 {
+            leaving
+        } else {
+            from.tangents.0
+        };
         from.tangents = (arrived, leaving);
         (from.curve, from.span[0]) = (index, 0.0);
         for k in first - 1..n - 1 {
@@ -898,20 +959,20 @@ fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Vec<Subpat
         let last = vertices.last_mut().expect("a vertex");
         (last.tangents, last.corner) = ((arriving, arriving), true);
     }
-    subpaths.extend(current.filter(|s| s.drawn));
-    Some(subpaths)
+    if let Some(open) = current {
+        out.end(open, false);
+    }
+    Some(out)
 }
 
-/// Closes `subpath` with a line back to its start, unless it ends there,
-/// and gives its start the closing segment's arriving direction. O(1).
-fn close(subpath: &mut Subpath) {
-    subpath.closed = true;
-    subpath.drawn = true;
-    let vertices = &mut subpath.vertices;
-    if vertices.len() < 2 {
+/// Closes the subpath whose vertices start at `first` in `vertices`, the
+/// last ones, with a line back to its start, unless it ends there, and
+/// gives its start the closing segment's arriving direction. O(1).
+fn close(vertices: &mut Vec<Vertex>, first: usize) {
+    if vertices.len() - first < 2 {
         return;
     }
-    let start = vertices[0].p;
+    let start = vertices[first].p;
     let arriving = if vertices[vertices.len() - 1].p == start {
         // The vertex before it keeps the span of the curve that ends there.
         vertices.pop().expect("a vertex").tangents.0
@@ -921,7 +982,7 @@ fn close(subpath: &mut Subpath) {
         (last.tangents.1, last.curve) = (direction, None);
         direction
     };
-    vertices[0].tangents.0 = arriving;
+    vertices[first].tangents.0 = arriving;
 }
 
 /// A valid dash pattern: its lengths, repeated to an even count, their
@@ -982,8 +1043,8 @@ fn dash_steps(pattern: &Pattern, lengths: impl Iterator<Item = f64>) -> f64 {
 /// ([`arc_length`]), each within an estimated [`SPAN_ERROR`] of
 /// `tolerance`; each halving the curves' lengths take is added to `work`.
 /// O(n) for n vertices.
-fn distances(subpath: &Subpath, tolerance: f64, work: &mut u64, out: &mut Vec<f64>) {
-    let vertices = &subpath.vertices;
+fn distances(subpath: Subpath, tolerance: f64, work: &mut u64, out: &mut Vec<f64>) {
+    let vertices = subpath.vertices;
     let closing = (subpath.closed && vertices.len() > 1).then(|| &vertices[0]);
     let mut total = 0.0;
     out.push(total);
@@ -1042,14 +1103,16 @@ fn positions(length: f64, pattern: &Pattern) -> Vec<(f64, f64)> {
 /// through the start, with its join, as SVG closes a subpath with a join;
 /// one dash all around draws it undashed. O(n + d + j) for n vertices, d
 /// steps, and j join, cap, and fold segments.
-fn dash(subpath: &Subpath, distances: &[f64], pattern: &Pattern, outliner: &mut Outliner) {
-    let mut vertices = subpath.vertices.clone();
-    if vertices.len() < 2 {
+fn dash(subpath: Subpath, distances: &[f64], pattern: &Pattern, outliner: &mut Outliner) {
+    if subpath.vertices.len() < 2 {
         if !positions(0.0, pattern).is_empty() {
             outliner.subpath(subpath);
         }
         return;
     }
+    // A closed subpath's vertices end with a copy of its start.
+    let mut vertices = Vec::with_capacity(subpath.vertices.len() + 1);
+    vertices.extend_from_slice(subpath.vertices);
     if subpath.closed {
         vertices.push(vertices[0]);
     }
@@ -1059,7 +1122,7 @@ fn dash(subpath: &Subpath, distances: &[f64], pattern: &Pattern, outliner: &mut 
         outliner.subpath(subpath);
         return;
     }
-    let curves = &subpath.curves;
+    let curves = subpath.curves;
     let tolerance = outliner.tolerance;
     let mut cutter = Cutter::new(&vertices, distances, curves, tolerance);
     // The first dash, to join to the last.
@@ -1085,7 +1148,9 @@ fn dash(subpath: &Subpath, distances: &[f64], pattern: &Pattern, outliner: &mut 
             // dash's start takes its place, with both of its directions and
             // its span as that dash ends it, so it joins there.
             piece.pop();
-            piece.extend(head.cut(0.0, first));
+            let first = head.cut(0.0, first);
+            piece.reserve_exact(first.len());
+            piece.extend(first);
         }
         if piece.len() > 1 {
             outliner.open(&piece, curves);
@@ -1209,15 +1274,22 @@ impl<'a> Cutter<'a> {
 
     /// The vertices of the dash from `start` to `end`, the polyline's own
     /// between, with no two consecutive points equal, the one point at
-    /// `start` for a dash of zero length; an end inside a segment ends the
-    /// span of the vertex before it. O(k) for k vertices in it, amortised
-    /// over increasing dashes.
+    /// `start` for a dash of zero length, in a list of just their room; an
+    /// end inside a segment ends the span of the vertex before it. O(k) for
+    /// k vertices in it, amortised over increasing dashes.
     fn cut(&mut self, start: f64, end: f64) -> Vec<Vertex> {
         let mut segment = self.segment_from(start);
-        let mut out = vec![self.point(segment, start)];
+        let from = self.point(segment, start);
         if end == start {
-            return out;
+            return vec![from];
         }
+        // The segment the end falls on.
+        let mut to = segment;
+        while to + 1 < self.vertices.len() - 1 && self.distances[to + 1] < end {
+            to += 1;
+        }
+        let mut out = Vec::with_capacity(to - segment + 2);
+        out.push(from);
         // Where rounding puts a vertex onto the start's cut, the vertex
         // starts the dash, with its own directions and span.
         let push = |vertex: Vertex, out: &mut Vec<Vertex>| {
@@ -1227,7 +1299,7 @@ impl<'a> Cutter<'a> {
                 out[0] = vertex;
             }
         };
-        while segment + 1 < self.vertices.len() - 1 && self.distances[segment + 1] < end {
+        while segment < to {
             segment += 1;
             push(self.vertices[segment], &mut out);
         }
@@ -1390,15 +1462,15 @@ fn own(chord: V, d: V) -> Option<V> {
 impl Outliner {
     /// Strokes the whole of `subpath`. O(n + j) for n vertices and j join,
     /// cap, and fold segments.
-    fn subpath(&mut self, subpath: &Subpath) {
-        let vertices = &subpath.vertices;
+    fn subpath(&mut self, subpath: Subpath) {
+        let vertices = subpath.vertices;
         if vertices.len() < 2 {
             // A zero-length subpath, oriented along +x.
             self.dot(vertices[0].p, [1.0, 0.0]);
         } else if subpath.closed {
-            self.closed(vertices, &subpath.curves);
+            self.closed(vertices, subpath.curves);
         } else {
-            self.open(vertices, &subpath.curves);
+            self.open(vertices, subpath.curves);
         }
     }
 
@@ -2966,7 +3038,8 @@ mod tests {
                 })
                 .collect();
             let total = before[3] + exact_length(&cubics[3], 0.0, 1.0);
-            let subpath = &flatten(&path, &IDENTITY, tolerance).unwrap()[0];
+            let flattened = flatten(&path, &IDENTITY, tolerance).unwrap();
+            let subpath = flattened.subpaths().next().unwrap();
             let mut lengths: Vec<f64> = subpath
                 .vertices
                 .iter()
@@ -3086,7 +3159,8 @@ mod tests {
         let at_cusp = drawn(&larger);
         let bend = drawn(&[[0.3, 0.7], [1.67, 0.7], [0.3, 3.82], [1.67, 3.82]]);
         for (path, count) in [(&at_cusp, 25), (&bend, 9)] {
-            let points = &flatten(path, &IDENTITY, tolerance).unwrap()[0].vertices;
+            let flattened = flatten(path, &IDENTITY, tolerance).unwrap();
+            let points = flattened.subpaths().next().unwrap().vertices;
             assert_eq!(points.len(), count);
             for w in points.windows(2) {
                 let d = sub(w[1].p, w[0].p);
@@ -3469,12 +3543,13 @@ mod tests {
         // folds at this width, and a span run backwards finds no normal in
         // its middle on the chord's side, so the outline alone would not
         // show one; this does.
-        let subpath = &flatten(&path, &IDENTITY, tolerance).unwrap()[0];
-        let mut cut = subpath.vertices.clone();
+        let flattened = flatten(&path, &IDENTITY, tolerance).unwrap();
+        let subpath = flattened.subpaths().next().unwrap();
+        let mut cut = subpath.vertices.to_vec();
         cut.push(cut[0]);
         let mut lengths = Vec::new();
         distances(subpath, tolerance, &mut 0, &mut lengths);
-        let mut cutter = Cutter::new(&cut, &lengths, &subpath.curves, tolerance);
+        let mut cutter = Cutter::new(&cut, &lengths, subpath.curves, tolerance);
         let end = lengths[lengths.len() - 1];
         let last = cutter.cut(f64::from(first) + f64::from(gap), end);
         for v in &last[..last.len() - 1] {
@@ -3646,8 +3721,8 @@ mod tests {
             paths.push(drawn(&c));
         }
         for path in &paths {
-            for subpath in flatten(path, &IDENTITY, tolerance).unwrap() {
-                for v in &subpath.vertices {
+            for subpath in flatten(path, &IDENTITY, tolerance).unwrap().subpaths() {
+                for v in subpath.vertices {
                     let Some(curve) = v.curve else { continue };
                     let c = &subpath.curves[curve as usize];
                     let [t0, t1] = v.span;
@@ -3704,8 +3779,8 @@ mod tests {
             path.push(Command::Line(narrow(end)));
             // A dash ends `dash` along the line: past the curve's flattened
             // length.
-            let curved: f64 = flatten(&drawn(&c), &IDENTITY, tolerance).unwrap()[0]
-                .vertices
+            let flattened = flatten(&drawn(&c), &IDENTITY, tolerance).unwrap();
+            let curved: f64 = (flattened.subpaths().next().unwrap().vertices)
                 .windows(2)
                 .map(|w| sub(w[1].p, w[0].p)[0].hypot(sub(w[1].p, w[0].p)[1]))
                 .sum();
@@ -4063,5 +4138,126 @@ mod tests {
         }
         // Most inputs stroke something rather than stopping at a check.
         assert!(drawn > 1500, "{drawn}");
+    }
+
+    /// The unit tests' allocator: the system's, counting the bytes each
+    /// thread holds and the most it has held since [`peak_while`] last
+    /// asked. A reallocation counts as holding both blocks at once, as one
+    /// that copies does.
+    struct Counting;
+
+    thread_local! {
+        /// The bytes the thread holds, and the most it has held.
+        static HELD: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    /// Adds `bytes` to what the thread holds. O(1).
+    fn hold(bytes: isize) {
+        // A thread being torn down counts nothing more.
+        let _ = HELD.try_with(|held| {
+            let (now, most) = held.get();
+            held.set((now + bytes, most.max(now + bytes)));
+        });
+    }
+
+    // SAFETY: each method passes its arguments to `System`'s, whose
+    // contract its caller's is, and only counts the bytes of what it gets
+    // back.
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            // SAFETY: as the method's own contract.
+            let block = unsafe { std::alloc::System.alloc(layout) };
+            if !block.is_null() {
+                hold(layout.size() as isize);
+            }
+            block
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            // SAFETY: as the method's own contract.
+            let block = unsafe { std::alloc::System.alloc_zeroed(layout) };
+            if !block.is_null() {
+                hold(layout.size() as isize);
+            }
+            block
+        }
+
+        unsafe fn dealloc(&self, block: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: as the method's own contract.
+            unsafe { std::alloc::System.dealloc(block, layout) };
+            hold(-(layout.size() as isize));
+        }
+
+        unsafe fn realloc(
+            &self,
+            block: *mut u8,
+            layout: std::alloc::Layout,
+            size: usize,
+        ) -> *mut u8 {
+            // SAFETY: as the method's own contract.
+            let moved = unsafe { std::alloc::System.realloc(block, layout, size) };
+            if !moved.is_null() {
+                hold(size as isize);
+                hold(-(layout.size() as isize));
+            }
+            moved
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// What `f` gives, and the most bytes the calling thread held while it
+    /// ran beyond what it held before.
+    fn peak_while<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = HELD.with(|held| {
+            let (now, _) = held.get();
+            held.set((now, now));
+            now
+        });
+        let out = f();
+        let most = HELD.with(|held| held.get().1);
+        (out, (most - before) as usize)
+    }
+
+    #[test]
+    fn holds_its_vertices_by_need_however_many_subpaths() {
+        // What MAX_VERTICES documents a stroke's vertex lists to hold at
+        // most, and the outline's points MAX_POINTS.
+        let lists = MAX_VERTICES
+            * (size_of::<Vertex>() + size_of::<[V; 4]>() + size_of::<(usize, usize, bool)>());
+        let documented = lists + MAX_POINTS * size_of::<V>();
+        assert_eq!(documented, 58 << 20);
+        let at = |i: usize| [(i % 512) as f32, (i / 512) as f32];
+        // 2¹⁸ − 1 closed one-point subpaths, within the vertex limit.
+        let mut dots = Vec::new();
+        for i in 0..MAX_VERTICES - 1 {
+            dots.extend([Command::Move(at(i)), Command::Close]);
+        }
+        // 2¹⁷ − 1 two-point ones.
+        let mut dashes = Vec::new();
+        for i in 0..MAX_VERTICES / 2 - 1 {
+            let p = at(i);
+            dashes.extend([Command::Move(p), Command::Line([p[0] + 0.5, p[1]])]);
+        }
+        // 2²⁰ curves that add no vertex, each turning back to its start
+        // within one piece, before a line: no curve is kept for them.
+        let mut loops = vec![Command::Move([0.0, 0.0])];
+        loops.extend((0..1 << 20).map(|_| Command::Cubic([0.0, 1e-3], [0.0, 1e-3], [0.0, 0.0])));
+        loops.push(Command::Line([1.0, 0.0]));
+        for (name, path, cap, most) in [
+            ("dots", &dots, Cap::Butt, documented),
+            ("dots", &dots, Cap::Round, documented),
+            ("dashes", &dashes, Cap::Butt, documented),
+            ("loops", &loops, Cap::Butt, 1 << 20),
+        ] {
+            let style = StrokeStyle {
+                width: 0.5,
+                cap,
+                ..StrokeStyle::default()
+            };
+            let (_, peak) = peak_while(|| stroke(path, &style, &IDENTITY, 1.0 / 16.0));
+            assert!(peak <= most, "{name}, {cap:?} caps: {peak} bytes");
+        }
     }
 }
