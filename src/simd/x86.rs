@@ -1134,3 +1134,97 @@ fn sse_put(slot: &mut MaybeUninit<Line>, line: __m128i) {
     // in order (`repr(C)`), and the store takes any alignment.
     unsafe { _mm_storeu_si128(slot.as_mut_ptr().cast(), line) }
 }
+
+/// Decodes consecutive one-byte CFF/CFF2 integers (`32..=246` -> `-107..=107`)
+/// from `src` into `dst` using AVX2 (8 bytes/step) and SSE4.2 (4 bytes/step),
+/// returning the count decoded before the first non-1-byte byte or slice end.
+/// O(n) for n decoded bytes.
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+pub(super) fn cff_decode_1b_avx2(src: &[u8], dst: &mut [f32]) -> usize {
+    let limit = src.len().min(dst.len());
+    let mut i = 0usize;
+    // SAFETY: AVX2 and SSE4.2 are statically enabled by `cfg(target_feature = "avx2")`;
+    // every load reads `8` or `4` bytes within `src[..limit]` via unaligned read and
+    // every store writes `8` or `4` `f32`s within `dst[..limit]`.
+    unsafe {
+        if limit >= 8 {
+            let neg139 = _mm256_set1_epi32(-139);
+            let lim107 = _mm256_set1_epi32(107);
+            while i + 8 <= limit {
+                let word = std::ptr::read_unaligned(src.as_ptr().add(i).cast::<i64>());
+                let ints = _mm256_add_epi32(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(word)), neg139);
+                let bad = _mm256_cmpgt_epi32(_mm256_abs_epi32(ints), lim107);
+                let mask = _mm256_movemask_ps(_mm256_castsi256_ps(bad)) as u32;
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_cvtepi32_ps(ints));
+                if mask != 0 {
+                    return i + mask.trailing_zeros() as usize;
+                }
+                i += 8;
+            }
+        }
+        if i + 4 <= limit {
+            let word = std::ptr::read_unaligned(src.as_ptr().add(i).cast::<i32>());
+            let ints = _mm_add_epi32(
+                _mm_cvtepu8_epi32(_mm_cvtsi32_si128(word)),
+                _mm_set1_epi32(-139),
+            );
+            let bad = _mm_cmpgt_epi32(_mm_abs_epi32(ints), _mm_set1_epi32(107));
+            let mask = _mm_movemask_ps(_mm_castsi128_ps(bad)) as u32;
+            _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_cvtepi32_ps(ints));
+            if mask != 0 {
+                return i + mask.trailing_zeros() as usize;
+            }
+            i += 4;
+        }
+        while i < limit {
+            let b = *src.get_unchecked(i);
+            if b.wrapping_sub(32) >= 215 {
+                return i;
+            }
+            *dst.get_unchecked_mut(i) = (i32::from(b) - 139) as f32;
+            i += 1;
+        }
+    }
+    limit
+}
+
+/// Decodes consecutive one-byte CFF/CFF2 integers (`32..=246` -> `-107..=107`)
+/// from `src` into `dst` using SSE4.2 (4 bytes/step), returning the count
+/// decoded before the first non-1-byte byte or slice end.
+/// O(n) for n decoded bytes.
+#[cfg(all(target_feature = "sse4.2", not(target_feature = "avx2")))]
+#[inline(always)]
+pub(super) fn cff_decode_1b_sse42(src: &[u8], dst: &mut [f32]) -> usize {
+    let limit = src.len().min(dst.len());
+    let mut i = 0usize;
+    // SAFETY: SSE4.2 is statically enabled by `cfg(target_feature = "sse4.2")`;
+    // every load reads 4 bytes within `src[..limit]` via unaligned read and
+    // every store writes 4 `f32`s within `dst[..limit]`.
+    unsafe {
+        if limit >= 4 {
+            let neg139 = _mm_set1_epi32(-139);
+            let lim107 = _mm_set1_epi32(107);
+            while i + 4 <= limit {
+                let word = std::ptr::read_unaligned(src.as_ptr().add(i).cast::<i32>());
+                let ints = _mm_add_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(word)), neg139);
+                let bad = _mm_cmpgt_epi32(_mm_abs_epi32(ints), lim107);
+                let mask = _mm_movemask_ps(_mm_castsi128_ps(bad)) as u32;
+                _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_cvtepi32_ps(ints));
+                if mask != 0 {
+                    return i + mask.trailing_zeros() as usize;
+                }
+                i += 4;
+            }
+        }
+        while i < limit {
+            let b = *src.get_unchecked(i);
+            if b.wrapping_sub(32) >= 215 {
+                return i;
+            }
+            *dst.get_unchecked_mut(i) = (i32::from(b) - 139) as f32;
+            i += 1;
+        }
+    }
+    limit
+}

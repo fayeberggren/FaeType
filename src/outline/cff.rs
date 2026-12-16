@@ -45,19 +45,6 @@ pub const MAX_OPS: u32 = 200_000;
 /// scalar.
 const MAX_BLEND_REGIONS: usize = CFF2_STACK - 1;
 
-/// Lookup table for one-byte charstring integers (`32..=246` -> `-107..=107`)
-/// so scalar tail pushes read the `f32` directly without int-to-float
-/// conversion.
-const BYTE_NUM: [f32; 256] = {
-    let mut table = [0.0; 256];
-    let mut b = 32usize;
-    while b <= 246 {
-        table[b] = (b as i32 - 139) as f32;
-        b += 1;
-    }
-    table
-};
-
 /// Buffers reused across CFF and CFF2 outline loads so each load avoids
 /// zeroing the 513-entry operand stack and 512-entry blend scalar array.
 pub struct Scratch {
@@ -208,13 +195,18 @@ impl<'s> Subrs<'s> {
         }
     }
 
-    /// Two-byte offset table slice when `present && size == 2 && count > 0`,
-    /// empty otherwise, so the hot `callsubr` path resolves an index with one
-    /// slice check. O(1).
+    /// Two-byte offset table slice (`(count + 1) * 2` bytes) when
+    /// `present && size == 2 && count > 0`, empty otherwise, so the hot
+    /// `callsubr` path resolves an index with one bounds check. O(1).
     #[inline(always)]
     fn offsets_2(&self) -> &'s [u8] {
         if self.present && self.size == 2 && self.count > 0 {
-            self.offsets
+            let need = (self.count as usize + 1) * 2;
+            if self.offsets.len() >= need {
+                &self.offsets[..need]
+            } else {
+                &[]
+            }
         } else {
             &[]
         }
@@ -277,6 +269,64 @@ impl<'s> Subrs<'s> {
             )),
             _ => Err(Error::Malformed("INDEX offset size")),
         }
+    }
+}
+
+/// Applies `blend` deltas to `n` values in-place over `k` regions when only
+/// the subset `active` of `(region_index, scalar)` pairs has non-zero scalars,
+/// preserving exact left-to-right IEEE-754 multiply-then-add order. O(n × a)
+/// for `a = active.len()`.
+#[inline(always)]
+fn blend_apply_sparse(slice: &mut [f32], n: usize, scalars: &[f32], active: &[(u16, f32)]) {
+    let k = scalars.len();
+    if active.is_empty() {
+        return;
+    }
+    if active.len() >= k || active.len() > 3 {
+        blend_apply(slice, n, scalars);
+        return;
+    }
+    let (values, deltas) = slice.split_at_mut(n);
+    let mut deltas: &[f32] = deltas;
+    match *active {
+        [(i0, s0)] => {
+            let o0 = usize::from(i0);
+            if o0 < k {
+                for v in values {
+                    let (chunk, rest) = deltas.split_at(k);
+                    deltas = rest;
+                    *v += chunk[o0] * s0;
+                }
+            }
+        }
+        [(i0, s0), (i1, s1)] => {
+            let (o0, o1) = (usize::from(i0), usize::from(i1));
+            if o0 < k && o1 < k {
+                for v in values {
+                    let (chunk, rest) = deltas.split_at(k);
+                    deltas = rest;
+                    let mut sum = *v;
+                    sum += chunk[o0] * s0;
+                    sum += chunk[o1] * s1;
+                    *v = sum;
+                }
+            }
+        }
+        [(i0, s0), (i1, s1), (i2, s2)] => {
+            let (o0, o1, o2) = (usize::from(i0), usize::from(i1), usize::from(i2));
+            if o0 < k && o1 < k && o2 < k {
+                for v in values {
+                    let (chunk, rest) = deltas.split_at(k);
+                    deltas = rest;
+                    let mut sum = *v;
+                    sum += chunk[o0] * s0;
+                    sum += chunk[o1] * s1;
+                    sum += chunk[o2] * s2;
+                    *v = sum;
+                }
+            }
+        }
+        _ => blend_apply(slice, n, scalars),
     }
 }
 
@@ -442,7 +492,9 @@ struct Machine<'s, 'p, 'o, 'h, 'b> {
     /// The region count of the current `vsindex` loaded into
     /// `blend_scalars`, or `usize::MAX` if not yet loaded for `vsindex`.
     blend_k: usize,
+    blend_active_k: usize,
     blend_scalars: &'b mut [f32; MAX_BLEND_REGIONS],
+    blend_active: [(u16, f32); 4],
     in_seac: bool,
     /// The bounds of the points drawn, x min, y min, x max, y max; empty
     /// when `bounds[0] > bounds[2]`.
@@ -478,7 +530,9 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
             local: None,
             vsindex: 0,
             blend_k: usize::MAX,
+            blend_active_k: 0,
             blend_scalars,
+            blend_active: [(0, 0.0); 4],
             in_seac: false,
             bounds: [
                 f32::INFINITY,
@@ -675,8 +729,9 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
     }
 
     /// Loads the region scalars of the item variation data `vsindex`
-    /// selects into `self.blend_scalars`, returning its region count.
-    /// O(k) for its k regions.
+    /// selects into `self.blend_scalars` and compacts non-zero regions into
+    /// `self.blend_active`, returning its total region count. O(k) for its k
+    /// regions.
     #[cold]
     #[inline(never)]
     fn load_blend_scalars(&mut self) -> Result<usize> {
@@ -686,13 +741,27 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
             .ok_or(Error::Malformed("blend without a store"))?;
         let regions = store.data_regions(self.vsindex)?;
         let count = regions.len() / 2;
+        let mut active = 0usize;
         if count <= MAX_BLEND_REGIONS {
-            for (scalar, index) in self.blend_scalars.iter_mut().zip(regions.chunks_exact(2)) {
+            for (region_i, (scalar, index)) in self
+                .blend_scalars
+                .iter_mut()
+                .zip(regions.chunks_exact(2))
+                .enumerate()
+            {
                 let index = usize::from(u16::from_be_bytes([index[0], index[1]]));
-                *scalar = self.source.scalars.get(index).copied().unwrap_or(0.0);
+                let s = self.source.scalars.get(index).copied().unwrap_or(0.0);
+                *scalar = s;
+                if s != 0.0 {
+                    if active < self.blend_active.len() {
+                        self.blend_active[active] = (region_i as u16, s);
+                    }
+                    active += 1;
+                }
             }
         }
         self.blend_k = count;
+        self.blend_active_k = active;
         Ok(count)
     }
 
@@ -765,8 +834,17 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
             rem = cap.saturating_sub(ops);
         }
         let base = stack_len - total;
-        if n > 0 && k > 0 {
-            blend_apply(&mut values[base..stack_len], n, &self.blend_scalars[..k]);
+        if n > 0 && self.blend_active_k > 0 {
+            if self.blend_active_k <= 3 && self.blend_active_k < k {
+                blend_apply_sparse(
+                    &mut values[base..stack_len],
+                    n,
+                    &self.blend_scalars[..k],
+                    &self.blend_active[..self.blend_active_k],
+                );
+            } else {
+                blend_apply(&mut values[base..stack_len], n, &self.blend_scalars[..k]);
+            }
         }
         Ok((base + n, rem))
     }
@@ -915,12 +993,12 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
         mut code: &'s [u8],
     ) -> Result<()> {
         let stack_cap: usize = if CFF2 { CFF2_STACK } else { CFF_STACK };
-        let mut frames: [&'s [u8]; 16] = [&[]; 16];
+        let mut frames: [&'s [u8]; MAX_SUBR_DEPTH as usize] = [&[]; MAX_SUBR_DEPTH as usize];
         let mut depth = 0usize;
         let mut stack_len = 0usize;
         let mut rem = self.cap.saturating_sub(self.ops);
         let local = Subrs::from_option(self.local, self.source.data);
-        let local_offsets = local.offsets_2();
+        let local_pairs = local.offsets_2();
         let local_data = local.data;
         let local_bias_139 = local.bias - 139;
         let global = if !CFF2 && self.source.cff.global_subrs.count > 0 {
@@ -935,7 +1013,7 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                 present: true,
             }
         };
-        let global_offsets = if !CFF2 { global.offsets_2() } else { &[] };
+        let global_pairs = if !CFF2 { global.offsets_2() } else { &[] };
         let global_data = global.data;
         let global_bias_139 = global.bias - 139;
         let truncated = Error::Malformed("charstring truncated");
@@ -947,12 +1025,12 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                     break 'run Ok(());
                 }
                 depth -= 1;
-                code = frames[depth & 15];
+                code = frames[depth];
                 continue;
             };
             let b0 = if first.wrapping_sub(32) < 215 {
-                // A run of one-byte numbers, decoded via `BYTE_NUM` up to
-                // the first non-number or limit.
+                // A run of one-byte numbers, decoded via SIMD up to the first
+                // non-number or limit.
                 let tail = &mut values[stack_len.min(stack_cap)..stack_cap];
                 let room = tail.len().min(rem as usize).min(code.len());
                 if room == 0 {
@@ -962,27 +1040,12 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                     rem -= 1;
                     break 'run Err(Error::Limit("charstring operand stack"));
                 }
-                let src = &code[..room];
-                let dst = &mut tail[..room];
-                dst[0] = BYTE_NUM[usize::from(first)];
-                let mut prev = first;
-                let mut n = 1usize;
-                let mut stopped = 0u8;
-                let mut has_op = false;
-                while n < room {
-                    let b = src[n];
-                    if b.wrapping_sub(32) >= 215 {
-                        stopped = b;
-                        has_op = true;
-                        break;
-                    }
-                    dst[n] = BYTE_NUM[usize::from(b)];
-                    prev = b;
-                    n += 1;
-                }
-                if has_op {
+                let n = crate::simd::cff_decode_1b(&code[..room], &mut tail[..room]);
+                if n < room {
                     // `n < room <= rem`, so charging all `n` numbers plus
                     // `stopped` is guaranteed within `rem`.
+                    let stopped = code[n];
+                    let prev = code[n - 1];
                     rem -= (n + 1) as u32;
                     code = &code[n + 1..];
                     if stopped == 10 {
@@ -991,27 +1054,27 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                             break 'run Err(Error::Limit("subroutine nesting"));
                         }
                         let at = ((i32::from(prev) + local_bias_139) as u32 as usize) * 2;
-                        if let Some(&[s0, s1, e0, e1]) =
-                            local_offsets.get(at..).and_then(|s| s.first_chunk::<4>())
-                        {
-                            let start = usize::from(u16::from_be_bytes([s0, s1]));
-                            let end = usize::from(u16::from_be_bytes([e0, e1]));
-                            if start == 0 || end < start {
-                                break 'run Err(Error::Malformed("INDEX offset"));
+                        if at + 4 <= local_pairs.len() {
+                            let start = usize::from(u16::from_be_bytes([
+                                local_pairs[at],
+                                local_pairs[at + 1],
+                            ]));
+                            let end = usize::from(u16::from_be_bytes([
+                                local_pairs[at + 2],
+                                local_pairs[at + 3],
+                            ]));
+                            if start != 0 && end >= start && end <= local_data.len() {
+                                frames[depth] = code;
+                                depth += 1;
+                                code = &local_data[start..end];
+                                continue 'run;
                             }
-                            let Some(subr) = local_data.get(start..end) else {
-                                break 'run Err(TRUNCATED);
-                            };
-                            frames[depth & 15] = code;
-                            depth += 1;
-                            code = subr;
-                            continue 'run;
                         }
                         let subr = match local.get_i32(i32::from(prev) - 139) {
                             Ok(subr) => subr,
                             Err(e) => break 'run Err(e),
                         };
-                        frames[depth & 15] = code;
+                        frames[depth] = code;
                         depth += 1;
                         code = subr;
                         continue 'run;
@@ -1034,27 +1097,27 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                             break 'run Err(Error::Limit("subroutine nesting"));
                         }
                         let at = ((i32::from(prev) + global_bias_139) as u32 as usize) * 2;
-                        if let Some(&[s0, s1, e0, e1]) =
-                            global_offsets.get(at..).and_then(|s| s.first_chunk::<4>())
-                        {
-                            let start = usize::from(u16::from_be_bytes([s0, s1]));
-                            let end = usize::from(u16::from_be_bytes([e0, e1]));
-                            if start == 0 || end < start {
-                                break 'run Err(Error::Malformed("INDEX offset"));
+                        if at + 4 <= global_pairs.len() {
+                            let start = usize::from(u16::from_be_bytes([
+                                global_pairs[at],
+                                global_pairs[at + 1],
+                            ]));
+                            let end = usize::from(u16::from_be_bytes([
+                                global_pairs[at + 2],
+                                global_pairs[at + 3],
+                            ]));
+                            if start != 0 && end >= start && end <= global_data.len() {
+                                frames[depth] = code;
+                                depth += 1;
+                                code = &global_data[start..end];
+                                continue 'run;
                             }
-                            let Some(subr) = global_data.get(start..end) else {
-                                break 'run Err(TRUNCATED);
-                            };
-                            frames[depth & 15] = code;
-                            depth += 1;
-                            code = subr;
-                            continue 'run;
                         }
                         let subr = match global.get_i32(i32::from(prev) - 139) {
                             Ok(subr) => subr,
                             Err(e) => break 'run Err(e),
                         };
-                        frames[depth & 15] = code;
+                        frames[depth] = code;
                         depth += 1;
                         code = subr;
                         continue 'run;
@@ -1125,7 +1188,7 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                         Ok(subr) => subr,
                         Err(e) => break 'run Err(e),
                     };
-                    frames[depth & 15] = code;
+                    frames[depth] = code;
                     depth += 1;
                     code = subr;
                 }
@@ -1149,7 +1212,7 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                             Err(e) => break 'run Err(e),
                         }
                     };
-                    frames[depth & 15] = code;
+                    frames[depth] = code;
                     depth += 1;
                     code = subr;
                 }
@@ -1168,7 +1231,11 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                     }
                 }
                 5..=8 | 24..=27 | 30 | 31 => {
-                    self.path::<HINTS>(b0, &values[..stack_len]);
+                    if HINTS && self.has_hints {
+                        self.path::<true>(b0, &values[..stack_len]);
+                    } else {
+                        self.path::<false>(b0, &values[..stack_len]);
+                    }
                     stack_len = 0;
                 }
                 21 => {
@@ -1206,7 +1273,7 @@ impl<'s, 'p, 'o, 'h, 'b> Machine<'s, 'p, 'o, 'h, 'b> {
                         break 'run Ok(());
                     }
                     depth -= 1;
-                    code = frames[depth & 15];
+                    code = frames[depth];
                 }
                 14 => {
                     if CFF2 {
