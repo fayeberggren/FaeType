@@ -137,8 +137,11 @@ pub enum FillRule {
     EvenOdd,
 }
 
-/// A line from (`x0`, `y0`) to (`x1`, `y1`) in raster units.
+/// A line from (`x0`, `y0`) to (`x1`, `y1`) in raster units, its fields
+/// in order in memory, as the [lines kernel](crate::simd::Kernel::lines)
+/// stores them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct Line {
     pub x0: i32,
     pub y0: i32,
@@ -346,6 +349,12 @@ impl Hash for Path {
     }
 }
 
+/// The lines [`closed_lines`] makes whole between its checks of their
+/// extents and work, so that lines past the limit stop within a block of
+/// it; the [lines kernel](crate::simd::Kernel::lines) checks at most every
+/// 2 × `LINE_BLOCK` + 2 lines.
+pub(crate) const LINE_BLOCK: usize = 256;
+
 /// Appends the lines of the closed polygons of `points`, the contour
 /// ending at each of `ends` in turn, each point to the next and the last
 /// back to the first, at the raster units `at` gives each point, to `out`,
@@ -364,7 +373,7 @@ pub(crate) fn closed_lines<P: Copy>(
     // contour's lines whole, a block at a time and then its closing line,
     // with their cells and longest extent, so lines past the limit stop
     // within a block of it.
-    const BLOCK: usize = 256;
+    const BLOCK: usize = LINE_BLOCK;
     let first = out.len();
     // `line_work`'s cells, ⌈d / UNIT⌉ for each extent d, and the longer
     // extent.
@@ -423,12 +432,12 @@ pub(crate) fn closed_lines<P: Copy>(
     Some(CROSSING * ((out.len() - first) as u64 + cells))
 }
 
-/// [`closed_lines`] of polygons with a line to split or past the limit.
-/// O(p + min(n, limit)) for p points and n lines, twice where a line
-/// needs a split.
+/// [`closed_lines`] of polygons with a line to split or past the limit,
+/// `out` holding none of their lines yet. O(p + min(n, limit)) for p
+/// points and n lines, twice where a line needs a split.
 #[cold]
 #[inline(never)]
-fn split_lines<P: Copy>(
+pub(crate) fn split_lines<P: Copy>(
     points: &[P],
     ends: &[usize],
     at: impl Fn(P) -> [i32; 2],

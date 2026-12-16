@@ -1,4 +1,5 @@
-//! The x86-64 resolve kernels: AVX2 over 8 lanes and SSE4.2 over 4.
+//! The x86-64 resolve kernels, AVX2 over 8 lanes and SSE4.2 over 4, and
+//! the SSE4.2 lines kernel, which both levels run.
 //!
 //! A single-sampled row's cells are summed 8 at a time, one AVX2 vector or
 //! two SSE4.2 vectors: each vector's inclusive prefix sum by shifted adds,
@@ -29,11 +30,16 @@
 //! a step of 16 are 0, that byte fills all 16, which the second 8 leave
 //! when 0 too. In a supersampled row, a group of them takes 4 times the
 //! coverage of its subrows' sums, kept since the sums last moved.
+//!
+//! The lines kernel makes two lines a step from a contour's next two
+//! points in a vector, the line between the steps' vectors aligned from
+//! both, and measures their extents lane by lane ([`lines_sse42`]).
 
 use std::arch::x86_64::*;
+use std::mem::MaybeUninit;
 
 use super::subrows;
-use crate::raster::{FULL, FillRule, Job};
+use crate::raster::{CROSSING, FULL, FillRule, Job, LINE_BLOCK, Line, MAX_EXTENT, UNIT};
 
 /// [`crate::raster::resolve`] in AVX2. O(p) for p raster pixels.
 #[target_feature(enable = "avx2")]
@@ -827,4 +833,231 @@ fn sse_scale(total: __m128i) -> __m128i {
 fn sse_bytes(lanes: __m128i) -> __m128i {
     let low = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
     _mm_shuffle_epi8(lanes, low)
+}
+
+/// [`Kernel::lines`](super::Kernel::lines) in SSE4.2, but for lines that
+/// need a split or pass `limit`: the work of walking them, or `None`,
+/// `out` then as it was, for the reference to make them. Each step loads a
+/// contour's next two points, moved and scaled, as a vector and makes two
+/// lines: the vector before it, its two points, and that vector's second
+/// point to the step's first, aligned from both. Their lanes' differences
+/// are the two lines' extents, which add the cells `line_work` counts and
+/// keep the greatest. A contour's last step takes its first point after
+/// its last pair, and an odd contour's last point before it, its closing
+/// line then a line of its own. The lines are checked after each block of
+/// a contour's steps, after a contour once a block of lines is unchecked,
+/// so at most every 2 × [`LINE_BLOCK`] + 2 lines, and at the end. The
+/// reference checks more often, but as the work and the widest extent
+/// only grow, its outcome is the one all the lines give, which the last
+/// check finds: past the limit or with an extent to split, both take the
+/// reference's splitting path. O(p) for p points.
+#[target_feature(enable = "sse4.2")]
+pub(super) fn lines_sse42(
+    points: &[[i32; 2]],
+    ends: &[usize],
+    origin: [i32; 2],
+    factor: i32,
+    out: &mut Vec<Line>,
+    limit: u64,
+) -> Option<u64> {
+    const STEPS: usize = LINE_BLOCK / 2;
+    let first = out.len();
+    let shift = _mm_setr_epi32(origin[0], origin[1], origin[0], origin[1]);
+    let scale = _mm_set1_epi32(factor);
+    let mut measure = Measure {
+        cells: _mm_setzero_si128(),
+        widest: _mm_setzero_si128(),
+        checked: 0,
+    };
+    // The lines made since the last check.
+    let mut unchecked = 0;
+    let mut start = 0;
+    for &end in ends {
+        let contour = &points[start..end];
+        start = end;
+        let Some(&head) = contour.first() else {
+            continue;
+        };
+        // Its pairs of points, and an odd contour's last point.
+        let (pairs, rest) = contour.split_at(contour.len() & !1);
+        let last = *rest.first().unwrap_or(&head);
+        let tail = _mm_setr_epi32(last[0], last[1], head[0], head[1]);
+        let tail = sse_moved(tail, shift, scale);
+        if let Some((pair, mut pairs)) = pairs.split_first_chunk::<2>() {
+            let mut prev = sse_moved(sse_pair(pair), shift, scale);
+            // A contour past a block makes its steps a block at a time.
+            while pairs.len() > 2 * STEPS {
+                let block;
+                (block, pairs) = pairs.split_at(2 * STEPS);
+                let slots = sse_slots(out, 2 * STEPS);
+                prev = sse_steps(prev, block, slots, (shift, scale), &mut measure);
+                // SAFETY: the steps wrote the lines past its length, within
+                // the room `sse_slots` reserved.
+                unsafe { out.set_len(out.len() + 2 * STEPS) };
+                if measure.past(out.len() - first, limit) {
+                    out.truncate(first);
+                    return None;
+                }
+                unchecked = 0;
+            }
+            let made = pairs.len() + 2;
+            let slots = sse_slots(out, made + rest.len());
+            let (steps, alone) = slots.split_at_mut(made);
+            let (steps, closing) = steps.split_at_mut(made - 2);
+            prev = sse_steps(prev, pairs, steps, (shift, scale), &mut measure);
+            let closing: &mut [_; 2] = closing.try_into().expect("two lines");
+            sse_lines(prev, tail, closing, &mut measure);
+            if let Some(slot) = alone.first_mut() {
+                sse_put(slot, tail);
+                measure.add_alone(tail);
+            }
+            // SAFETY: as above.
+            unsafe { out.set_len(out.len() + made + rest.len()) };
+            unchecked += made + rest.len();
+        } else {
+            sse_put(&mut sse_slots(out, 1)[0], tail);
+            measure.add_alone(tail);
+            // SAFETY: as above.
+            unsafe { out.set_len(out.len() + 1) };
+            unchecked += 1;
+        }
+        if unchecked >= LINE_BLOCK {
+            if measure.past(out.len() - first, limit) {
+                out.truncate(first);
+                return None;
+            }
+            unchecked = 0;
+        }
+    }
+    if measure.past(out.len() - first, limit) {
+        out.truncate(first);
+        return None;
+    }
+    Some(CROSSING * ((out.len() - first) as u64 + measure.checked))
+}
+
+/// What [`lines_sse42`] measures of its lines: each lane's sum of their
+/// cells, ⌈d / `UNIT`⌉ for each extent d, since the last check, at most
+/// 1.024 a line within [`MAX_EXTENT`] and at most 2 × [`LINE_BLOCK`] + 2
+/// lines, so the four lanes' sum, which [`Measure::past`] takes in 32
+/// bits, stays within them; each lane's greatest extent; and the cells
+/// checked.
+struct Measure {
+    cells: __m128i,
+    widest: __m128i,
+    checked: u64,
+}
+
+impl Measure {
+    /// Adds the extents of the lines whose ends are the lanes of `a` and
+    /// `b` lane by lane: their differences, exact in 32 bits unsigned as
+    /// the greater less the lesser. A difference past 2³² − 256 wraps its
+    /// cells, which only a line that passes `MAX_EXTENT`, and so takes the
+    /// reference, has. O(1).
+    #[target_feature(enable = "sse4.2")]
+    fn add(&mut self, a: __m128i, b: __m128i) {
+        let extents = _mm_sub_epi32(_mm_max_epi32(a, b), _mm_min_epi32(a, b));
+        self.add_extents(extents, _mm_set1_epi32(-1));
+    }
+
+    /// Adds the extents of the line whose two ends are `line`'s halves.
+    /// O(1).
+    #[target_feature(enable = "sse4.2")]
+    fn add_alone(&mut self, line: __m128i) {
+        let ends = _mm_shuffle_epi32::<0b01_00_11_10>(line);
+        let extents = _mm_sub_epi32(_mm_max_epi32(line, ends), _mm_min_epi32(line, ends));
+        self.add_extents(extents, _mm_set_epi64x(0, -1));
+    }
+
+    /// Adds `extents`' cells in the lanes `lanes` sets, and their greatest.
+    /// O(1).
+    #[target_feature(enable = "sse4.2")]
+    fn add_extents(&mut self, extents: __m128i, lanes: __m128i) {
+        let rounded = _mm_add_epi32(extents, _mm_set1_epi32(UNIT - 1));
+        let cells = _mm_srli_epi32::<{ UNIT.trailing_zeros() as i32 }>(rounded);
+        let cells = _mm_and_si128(cells, lanes);
+        self.cells = _mm_add_epi32(self.cells, cells);
+        self.widest = _mm_max_epu32(self.widest, extents);
+    }
+
+    /// Whether `lines` lines with the cells measured need a split or pass
+    /// `limit`, the reference's test of them; the lanes' cells move into
+    /// the cells checked. O(1).
+    #[target_feature(enable = "sse4.2")]
+    fn past(&mut self, lines: usize, limit: u64) -> bool {
+        let halves = _mm_add_epi32(self.cells, _mm_shuffle_epi32::<0b01_00_11_10>(self.cells));
+        let sum = _mm_add_epi32(halves, _mm_shuffle_epi32::<0b10_11_00_01>(halves));
+        self.checked += u64::from(_mm_cvtsi128_si32(sum) as u32);
+        self.cells = _mm_setzero_si128();
+        let widest = _mm_max_epu32(self.widest, _mm_shuffle_epi32::<0b01_00_11_10>(self.widest));
+        let widest = _mm_max_epu32(widest, _mm_shuffle_epi32::<0b10_11_00_01>(widest));
+        let extent = _mm_cvtsi128_si32(widest) as u32;
+        extent > MAX_EXTENT as u32 || CROSSING * (lines as u64 + self.checked) > limit
+    }
+}
+
+/// `v`'s points moved by −`shift` and scaled by `scale`, wrapping, as the
+/// reference's 32-bit arithmetic does in a release build. O(1).
+#[target_feature(enable = "sse4.2")]
+fn sse_moved(v: __m128i, shift: __m128i, scale: __m128i) -> __m128i {
+    _mm_mullo_epi32(_mm_sub_epi32(v, shift), scale)
+}
+
+/// Two points in a vector's lanes, x and y of each. O(1).
+#[target_feature(enable = "sse4.2")]
+fn sse_pair(pair: &[[i32; 2]; 2]) -> __m128i {
+    // SAFETY: `pair` is 16 readable bytes, and the load takes any
+    // alignment.
+    unsafe { _mm_loadu_si128(pair.as_ptr().cast()) }
+}
+
+/// The room for `count` lines past `out`'s length, reserved. O(1) besides
+/// a reallocation.
+#[target_feature(enable = "sse4.2")]
+fn sse_slots(out: &mut Vec<Line>, count: usize) -> &mut [MaybeUninit<Line>] {
+    out.reserve(count);
+    &mut out.spare_capacity_mut()[..count]
+}
+
+/// The steps from `prev` through each pair of `points`, moved and scaled
+/// by `(shift, scale)`, their lines into `slots`, two a step, measured;
+/// the last pair's vector, `prev` without any. O(n) for n points.
+#[target_feature(enable = "sse4.2")]
+fn sse_steps(
+    mut prev: __m128i,
+    points: &[[i32; 2]],
+    slots: &mut [MaybeUninit<Line>],
+    (shift, scale): (__m128i, __m128i),
+    measure: &mut Measure,
+) -> __m128i {
+    for (pair, slots) in points.chunks_exact(2).zip(slots.chunks_exact_mut(2)) {
+        let pair = pair.try_into().expect("two points");
+        let next = sse_moved(sse_pair(pair), shift, scale);
+        sse_lines(prev, next, slots.try_into().expect("two lines"), measure);
+        prev = next;
+    }
+    prev
+}
+
+/// The two lines from the points of `prev` and from its second point to
+/// the first of `next` into `slots`, measured. O(1).
+#[target_feature(enable = "sse4.2")]
+fn sse_lines(
+    prev: __m128i,
+    next: __m128i,
+    slots: &mut [MaybeUninit<Line>; 2],
+    measure: &mut Measure,
+) {
+    let second = _mm_alignr_epi8::<8>(next, prev);
+    sse_put(&mut slots[0], prev);
+    sse_put(&mut slots[1], second);
+    measure.add(prev, second);
+}
+
+/// The line whose ends are `line`'s lanes into `slot`. O(1).
+#[target_feature(enable = "sse4.2")]
+fn sse_put(slot: &mut MaybeUninit<Line>, line: __m128i) {
+    // SAFETY: `slot` is a line's 16 writable bytes, its four `i32` fields
+    // in order (`repr(C)`), and the store takes any alignment.
+    unsafe { _mm_storeu_si128(slot.as_mut_ptr().cast(), line) }
 }

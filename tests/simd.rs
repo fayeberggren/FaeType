@@ -12,6 +12,9 @@
 //! runs ([`Kernel::supported`]), which must give the reference's coverage
 //! byte for byte, into padded rows and into rows without gaps, whose
 //! padding and surroundings stay untouched.
+//! Each kernel's lines of each glyph's flattening, single-sampled and
+//! supersampled, within no limit and within the fill's, must be the
+//! reference's too ([`Kernel::lines`]).
 //! A glyph whose flattening repeats an earlier glyph's of its face, as all
 //! but 257 of the 65.535 of `FDArrayTest65535.otf` do, and a job past the
 //! path renderer's scratch, which the renderer never makes, are counted and
@@ -71,16 +74,62 @@ enum Lines<'a> {
     Walks(&'a [Walk]),
 }
 
-/// Fills jobs and resolves them through every kernel.
+/// Makes lines, fills jobs, and resolves them through every kernel.
 struct Checker {
     kernels: Vec<Kernel>,
     batch: RasterBatch,
     cells: Vec<i32>,
     expected: Vec<u8>,
     out: Vec<u8>,
+    expected_lines: Vec<Line>,
+    lines: Vec<Line>,
 }
 
 impl Checker {
+    /// Every kernel's lines of `polygons` from `origin`, scaled by
+    /// `factor`, against the scalar reference's, within no limit and within
+    /// the fill's at `size`: the same lines and the same work, or `None`
+    /// with the same lines. O(k × (p + n)) for k kernels, p points, and n
+    /// lines.
+    fn check_lines(
+        &mut self,
+        polygons: &Polygons,
+        (origin, factor, size): ([i32; 2], i32, f32),
+        report: &mut Report,
+        what: &dyn Fn() -> String,
+    ) {
+        let (points, ends) = (&polygons.points, &polygons.ends);
+        for limit in [u64::MAX, raster::max_work(size)] {
+            let Some((reference, kernels)) = self.kernels.split_first() else {
+                return;
+            };
+            self.expected_lines.clear();
+            let expected = reference.lines(
+                points,
+                ends,
+                origin,
+                factor,
+                &mut self.expected_lines,
+                limit,
+            );
+            let differs = kernels.iter().find(|kernel| {
+                self.lines.clear();
+                let work = kernel.lines(points, ends, origin, factor, &mut self.lines, limit);
+                work != expected || self.lines != self.expected_lines
+            });
+            match differs {
+                None => report.passed += 1,
+                Some(kernel) => report.failed.push(format!(
+                    "{}: the {} kernel's lines differ from the reference's times {factor} within \
+                     {}",
+                    what(),
+                    kernel.name(),
+                    number(limit)
+                )),
+            }
+        }
+    }
+
     /// Accumulates the walks of `lines` ([`Lines`]) into the `width` ×
     /// `height` raster of `job`, supersampled when its `supersample`, and
     /// resolves it under both rules from each of `windings` through every
@@ -234,8 +283,9 @@ fn check_file(path: &Path, name: &str, size: f32, checker: &mut Checker, report:
                 } else {
                     1
                 };
-                lines.clear();
                 let origin = [left * UNIT, top * UNIT];
+                checker.check_lines(&polygons, (origin, factor, size), report, &what);
+                lines.clear();
                 if polygons
                     .lines_within(origin, factor, &mut lines, u64::MAX)
                     .is_none()
@@ -299,6 +349,8 @@ fn main() -> ExitCode {
                     cells: Vec::new(),
                     expected: Vec::new(),
                     out: Vec::new(),
+                    expected_lines: Vec::new(),
+                    lines: Vec::new(),
                 };
                 let mut own = Report::default();
                 while let Some(&(path, size)) = units.get(next.fetch_add(1, Ordering::Relaxed)) {

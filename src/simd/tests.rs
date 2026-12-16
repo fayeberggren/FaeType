@@ -1,7 +1,7 @@
 use super::*;
 use crate::face::{FaceInstance, Scratch};
 use crate::flatten::Polygons;
-use crate::raster::{FULL, FillRule, RasterBatch, UNIT, Walk, accumulate};
+use crate::raster::{FULL, FillRule, Line, RasterBatch, UNIT, Walk, accumulate};
 use crate::test_fonts;
 
 /// A xorshift generator.
@@ -250,6 +250,163 @@ fn matches_the_reference_on_the_test_fonts_glyphs() {
                             check(job, &cells, width as usize + 3, 1);
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Every kernel's lines of `polygons`, moved by −`origin` and scaled by
+/// `factor`, appended after lines already in `out`, against the scalar
+/// reference's: the same lines and the same work, or `None` with the same
+/// lines. O(k × (p + n)) for k kernels, p points, and n lines.
+fn check_lines(polygons: &Polygons, origin: [i32; 2], factor: i32, limit: u64, before: &[Line]) {
+    let lines = |kernel: Kernel| {
+        let mut out = before.to_vec();
+        let (points, ends) = (&polygons.points, &polygons.ends);
+        let work = kernel.lines(points, ends, origin, factor, &mut out, limit);
+        (work, out)
+    };
+    let supported = Kernel::supported();
+    let expected = lines(supported[0]);
+    for &kernel in &supported[1..] {
+        assert!(
+            lines(kernel) == expected,
+            "the {} kernel's lines differ from the reference's of {polygons:?} from {origin:?} \
+             times {factor} within {limit}",
+            kernel.name()
+        );
+    }
+}
+
+/// Contours of 0 to 700 points, so that steps run past the reference's
+/// blocks of 256 lines, each count's parity and the one-point contour
+/// included, their points steps of a pixel or so apart or, in a quarter
+/// of the polygons, now and then far past the extent that needs a split,
+/// so that long contours are kept whole as well as split; at factors and
+/// origins of either sign, within no limit and within one their work
+/// passes at any line.
+#[test]
+fn makes_the_references_lines_of_fuzzed_polygons() {
+    let mut random = Random(0x3c6e_f372_fe94_f82b);
+    for _ in 0..3000 {
+        let mut polygons = Polygons::default();
+        let far = random.below(4) == 0;
+        for _ in 0..random.below(5) {
+            let count = match random.below(8) {
+                0 => 0,
+                1 => 1,
+                2 => 250 + random.below(450),
+                _ => 2 + random.below(14),
+            };
+            let mut point = [random.signed(1 << 16), random.signed(1 << 16)];
+            for _ in 0..count {
+                let step = if far && random.below(64) == 0 {
+                    1 << 20
+                } else {
+                    400
+                };
+                point = [
+                    point[0] + random.signed(step),
+                    point[1] + random.signed(step),
+                ];
+                polygons.points.push(point);
+            }
+            polygons.ends.push(polygons.points.len());
+        }
+        let origin = [random.signed(1 << 20), random.signed(1 << 20)];
+        let factor = [1, 4, 2, -3][random.below(4) as usize];
+        let mut lines = Vec::new();
+        let work = Kernel::supported()[0]
+            .lines(
+                &polygons.points,
+                &polygons.ends,
+                origin,
+                factor,
+                &mut lines,
+                u64::MAX,
+            )
+            .expect("no limit");
+        let limit = match random.below(3) {
+            0 => u64::MAX,
+            _ => random.below(work + 2),
+        };
+        let before = [Line {
+            x0: 1,
+            y0: 2,
+            x1: 3,
+            y1: 4,
+        }];
+        check_lines(
+            &polygons,
+            origin,
+            factor,
+            limit,
+            &before[..random.below(2) as usize],
+        );
+    }
+}
+
+/// The test fonts' glyphs' lines from their rasters' corners,
+/// single-sampled and supersampled, within no limit and within the fill's.
+#[test]
+fn makes_the_references_lines_of_the_test_fonts_glyphs() {
+    let (mut scratch, mut polygons) = (Scratch::default(), Polygons::default());
+    for face in test_fonts::bundled() {
+        let instance = FaceInstance::new(face.clone(), &[]);
+        for size in [9.0, 31.0, 700.0] {
+            let scale = size / f32::from(face.units_per_em());
+            let transform = [scale, 0.0, 0.0, -scale, 0.3, 0.6];
+            for glyph in 0..face.glyph_count {
+                polygons.clear();
+                if instance
+                    .polygons(glyph, transform, &mut scratch, &mut polygons)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Some([x0, y0, ..]) = polygons.bounds() else {
+                    continue;
+                };
+                let origin = [x0.div_euclid(UNIT) * UNIT, y0.div_euclid(UNIT) * UNIT];
+                for factor in [1, 4] {
+                    for limit in [u64::MAX, crate::raster::max_work(size)] {
+                        check_lines(&polygons, origin, factor, limit, &[]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Lines whose extents are `MAX_EXTENT` and one more, in each place of a
+/// step, and limits at their work and one below it, where the reference's
+/// checks turn.
+#[test]
+fn makes_the_references_lines_at_their_limits() {
+    let max = crate::raster::MAX_EXTENT;
+    for extent in [max, max + 1] {
+        for count in 1..8 {
+            for at in 0..count {
+                let mut points: Vec<[i32; 2]> = (0..count as i32).map(|i| [0, 300 * i]).collect();
+                points[at][at % 2] += extent;
+                let polygons = Polygons {
+                    ends: vec![count],
+                    points,
+                };
+                let mut lines = Vec::new();
+                let work = Kernel::supported()[0]
+                    .lines(
+                        &polygons.points,
+                        &polygons.ends,
+                        [0, 0],
+                        1,
+                        &mut lines,
+                        u64::MAX,
+                    )
+                    .expect("no limit");
+                for limit in [u64::MAX, work, work - 1] {
+                    check_lines(&polygons, [0, 0], 1, limit, &[]);
                 }
             }
         }

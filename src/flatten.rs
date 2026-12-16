@@ -34,7 +34,8 @@
 //! with its control points clamped to the coordinate limit.
 
 use super::outline::{Command, Point};
-use super::raster::{Line, UNIT, closed_lines};
+use super::raster::{Line, UNIT};
+use super::simd::Kernel;
 
 /// The flattening tolerance in device pixels.
 pub const TOLERANCE: f64 = 1.0 / 16.0;
@@ -87,8 +88,9 @@ impl Polygons {
     /// the work of walking the lines
     /// ([`line_work`](crate::raster::line_work)) passes `limit`, for edges
     /// whose extent untrusted data sets: that work, `None` when it stopped,
-    /// `out` then holding the lines so far. O(p + min(n, limit)) for p
-    /// points and n lines.
+    /// `out` then holding the lines so far; made through the CPU's
+    /// [lines kernel](crate::simd::Kernel::lines). O(p + min(n, limit)) for
+    /// p points and n lines.
     pub fn lines_within(
         &self,
         origin: [i32; 2],
@@ -96,8 +98,7 @@ impl Polygons {
         out: &mut Vec<Line>,
         limit: u64,
     ) -> Option<u64> {
-        let at = |[x, y]: [i32; 2]| [(x - origin[0]) * factor, (y - origin[1]) * factor];
-        closed_lines(&self.points, &self.ends, at, out, limit)
+        Kernel::chosen().lines(&self.points, &self.ends, origin, factor, out, limit)
     }
 }
 

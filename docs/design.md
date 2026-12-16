@@ -49,7 +49,7 @@ configuration.
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
 | Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, which match the CPU executor bit for bit on the test corpus on an AMD Radeon RX 9070 XT and have run on no other device, the overlap test | — |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans, and drawing them into a caller's buffer on the CPU (`Tiling::draw`) | — |
-| SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; each runs the `tests/simd.rs` corpus byte for byte like the scalar reference, NEON on a Cortex-A76 (RK3588S) | — |
+| SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; the lines kernel in SSE4.2; each runs the `tests/simd.rs` corpus byte for byte like the scalar reference, NEON on a Cortex-A76 (RK3588S) | — |
 | Atlas | `atlas` | `GlyphCache`: keys for filled and stroked paths, coverage and colour glyphs, SVG pictures, and pictures by image; packing; eviction; glyphs drawn in their face's order of preference (`glyph`, `outline`); images kept beside the pages within a budget (`find_image`, `insert_image`) | — |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction | — |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement; drawn through the atlas, colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages | — |
@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 1 takes 1,06 times its ceiling at `x86-64-v2` and none passes its ceiling at `x86-64-v3` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -876,7 +876,9 @@ resolved pixels of an unflagged one, once.
 
 The CPU executor's resolve prefix sum and coverage conversion, and packing
 of 8-bit coverage into the page format, have AVX2, SSE4.2, and NEON kernels
-beside the scalar reference; sparse-strip spans are full coverage, written by
+beside the scalar reference, and making a glyph's lines from its flattened
+points (`Polygons::lines_within`) an SSE4.2 kernel, which both x86 levels
+run; sparse-strip spans are full coverage, written by
 the standard library's fill, which the C library vectorises. The kernel is
 chosen once per process from the CPU's features
 (`std::arch::is_x86_feature_detected!`; NEON is part of every AArch64 CPU),
@@ -886,12 +888,13 @@ cell buffer and stays scalar.
 
 | Part | Design |
 |---|---|
-| Choice | `simd::Kernel::chosen`: AVX2 where it and the AVX and SSE levels below it are detected, else SSE4.2 where SSE4.2, SSE4.1, SSSE3, and SSE3 are, else the scalar `raster::resolve`; NEON on AArch64, which the build enables; fixed for the process on first use. Before that, `Kernel::choose` fixes another kernel the CPU runs, as `tests/budgets/` does to measure a lower level's kernel; afterwards it returns false and changes nothing. `CpuRasterizer` resolves through it. A `Kernel` is made only after its detection; `Kernel::supported` lists those the CPU runs, which tests call directly |
+| Choice | `simd::Kernel::chosen`: AVX2 where it and the AVX and SSE levels below it are detected, else SSE4.2 where SSE4.2, SSE4.1, SSSE3, and SSE3 are, else the scalar `raster::resolve`; NEON on AArch64, which the build enables; fixed for the process on first use. Before that, `Kernel::choose` fixes another kernel the CPU runs, as `tests/budgets/` does to measure a lower level's kernel; afterwards it returns false and changes nothing. `CpuRasterizer` resolves through it, and `Polygons::lines_within` makes lines through it. A `Kernel` is made only after its detection; `Kernel::supported` lists those the CPU runs, which tests call directly |
 | Resolve | Per row, each vector of 8 cells (AVX2) or 4 (SSE4.2, NEON) takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane. Nonzero coverage is `min(abs(s), FULL)`; even-odd is `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold, which the x86 kernels take as the magnitude of `s`'s low 17 bits, sign-extended. An x86 supersampled row transposes each group of 2 pixels (AVX2) or 1 (SSE4.2) so that a vector holds a column of cells, a lane per subrow, moves each subrow's sum on by one add a column, and adds a pixel's columns lane by lane, then its subrows by horizontal adds; NEON adds its 4 subrows' values lane by lane, then each pixel's 4 lanes by pairwise adds. The scale to 8 bits is `(v × 255 + (1 << (k − 1))) >> k`, k = 16, or 20 for a supersampled pixel's 16 values; at k = 16 the x86 kernels hold each magnitude to 0 to 65.535 by an unsigned saturating pack and take `pavgw(pmulhuw(v, 510), 0)` |
 | Empty runs | In the x86 kernels, 8 cells of a single-sampled row, or 4 (SSE4.2), or a row's last few, that are all 0 leave the sum as it was, so their pixels repeat the coverage of the row's last pixel before them, or of its starting sum; when the first 8 of a step of 16 are, that byte fills all 16, which the second 8 leave when 0 too. A job whose rows fill the output without gaps in whole steps of 16, as every strip's do, runs its rows and steps in two plain loops. In a supersampled row, a group whose cells are all 0 takes 4 times its subrows' coverage, kept since their sums last moved |
 | Clearing | `CpuRasterizer` keeps its cells 0 between jobs, so a job needs no clear before it: its resolve (`Kernel::resolve_clearing`) leaves its cells 0. A single-sampled job whose rows fill the output without gaps in whole steps of 16, as every strip's do, sets each half of a step that is not all 0 to 0 as the x86 kernels read it, and leaves the halves that are 0, most of a strip's; every other job's cells are set to 0 after its resolve |
 | Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`; the x86 single-sampled kernels' saturating packs give the same bytes) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
 | Tails | A single-sampled x86 row runs 16 cells a step, then 8, then 4 (SSE4.2). A single-sampled row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped: AVX2 loads them masked, SSE4.2 builds them from the cells, NEON copies them, and the x86 kernels store their bytes by overlapping stores. A supersampled row's last pixels, fewer than a step's, run as one more step: in x86 its missing groups are 0, the last pixel of an odd count half a group (AVX2), their bytes dropped; NEON pads its subrows' cells with zeros |
+| Lines | `Kernel::lines`, at the AVX2 and SSE4.2 levels: two lines a step, each a vector of its two ends. A step loads the contour's next two points as a vector, moved and scaled (`pmulld`), and makes the line of the vector before it and the line from that vector's second point to the step's first, aligned from both (`palignr`); a contour's last step takes its first point, or its last point before its first when its count is odd, and that odd last point then makes the closing line alone. Each lane's extent, the greater less the lesser of its ends, exact in 32 bits, adds ⌈d / 256⌉ to its lane's cells and keeps the greatest. At most every 2 × 256 + 2 lines and at the end, a line past `MAX_EXTENT` or work past the limit hands every line to the scalar reference, whose splitting path makes them; as the work and the widest extent only grow, the reference's outcome is the one the lines as a whole give, so the lines and their work are the reference's bit for bit. The scalar and NEON levels make lines through the reference |
 | Exactness | The reference's 32-bit arithmetic, wrapping where it wraps, with the additions in another order, which integer addition does not see; the x86 kernels' even-odd fold and single-sampled pack and scale differ from the reference's in form only, giving its byte for every 32-bit sum |
 
 Retired instructions per pixel resolved, over the 62 letters and digits of
@@ -1105,9 +1108,9 @@ established implementation does the same work, a ceiling is what the best
 one measured spends on the same glyphs at the same P99, FreeType, HarfBuzz,
 or cairo, rounded up: FæType must match or beat it; where none does, the
 ceiling is the operation's measured minimum work with a margin, or what the
-operation saves. The budgets are not all met. Every row is measured, shaping
-Devanagari and Arabic apart, 21 measurements per x86-64 level: 1 is over
-its ceiling at `x86-64-v2` and none at `x86-64-v3`. The Measured columns give each one's
+operation saves. Every row is measured, shaping Devanagari and Arabic
+apart, 21 measurements per x86-64 level, and none is over its ceiling at
+either level. The Measured columns give each one's
 P99 in `tests/data/budgets.txt` as a multiple of its ceiling at that level.
 The AArch64 levels are not measured.
 
@@ -1119,9 +1122,10 @@ the user-space instructions the measuring thread retires through Linux's
 the row's unit. It measures the level its build targets: `x86-64-v2`, which
 `.cargo/config.toml` sets for the workspace's x86-64 builds, or `x86-64-v3`
 in a build with `RUSTFLAGS="-C target-cpu=x86-64-v3"`, and before any row it
-makes that level's resolve kernel the one the CPU executor uses
-(`simd::Kernel::choose`: SSE4.2 or AVX2), as a CPU of the level runs it,
-whatever wider kernel the measuring CPU could run. The C library is the
+makes that level's kernels the ones the CPU executor resolves through and
+`Polygons::lines_within` makes lines through (`simd::Kernel::choose`: SSE4.2
+or AVX2), as a CPU of the level runs them, whatever wider kernel the
+measuring CPU could run. The C library is the
 measuring system's own build, here CachyOS's glibc 2.44 for x86-64-v4: its
 string, memory, allocation, and maths functions run the same AVX-512 code at
 both levels, as Rust's precompiled standard library runs its x86-64 baseline
@@ -1177,8 +1181,8 @@ rows count beyond their names:
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,4 ×) | within (0,3 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,9 ×) | within (0,9 ×) |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,9 ×) | within (0,9 ×) |
-| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,999 ×) | within (0,8 ×) |
-| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,9 ×) | 1,06 × over |
+| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,997 ×) | within (0,8 ×) |
+| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,9 ×) | within (0,9 ×) |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) |
 | `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,5 ×) |

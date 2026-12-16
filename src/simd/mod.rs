@@ -2,7 +2,9 @@
 //! resolve of a job's accumulated cells, its per-row prefix sums, their
 //! coverage under the fill rule scaled to 8 bits, and that coverage packed
 //! into the job's R8 rows, in AVX2 and SSE4.2 on x86-64 and NEON on
-//! AArch64, beside the scalar reference, [`raster::resolve`].
+//! AArch64, beside the scalar reference, [`raster::resolve`]; and the
+//! lines of a glyph's flattened points ([`Kernel::lines`]) in SSE4.2,
+//! which both x86 levels run, beside the scalar reference.
 //!
 //! Each kernel runs the reference's 32-bit integer arithmetic, wrapping
 //! where it wraps and keeping the low byte where it narrows to 8 bits; the
@@ -22,21 +24,22 @@ mod x86;
 use std::slice::ChunksExact;
 use std::sync::OnceLock;
 
-use crate::raster::{self, Job};
+use crate::raster::{self, Job, Line};
 
 /// The kernel [`Kernel::chosen`] gives: the widest the CPU runs, set on
 /// its first use, unless [`Kernel::choose`] set another first.
 static CHOSEN: OnceLock<Kernel> = OnceLock::new();
 
-/// A resolve kernel the CPU runs. Only [`Kernel::supported`] and
-/// [`Kernel::chosen`] make one, after detecting its instructions, so
-/// holding one proves they are present.
+/// A level of kernels the CPU runs, its resolve and its lines. Only
+/// [`Kernel::supported`] and [`Kernel::chosen`] make one, after detecting
+/// its instructions, so holding one proves they are present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Kernel(Level);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Level {
-    /// [`raster::resolve`], the reference.
+    /// The references: [`raster::resolve`], and `raster::closed_lines`
+    /// for lines.
     Scalar,
     /// SSE4.2 with the SSE4.1, SSSE3, and SSE3 it extends: 4 lanes.
     #[cfg(target_arch = "x86_64")]
@@ -133,6 +136,39 @@ impl Kernel {
 }
 
 impl Kernel {
+    /// Appends the lines of the closed polygons of `points`, the contour
+    /// ending at each of `ends` in turn, moved by −`origin` and scaled by
+    /// `factor`, to `out`, as `Polygons::lines_within` makes them: the
+    /// scalar reference's lines and work, or `None` with the lines it holds
+    /// then, bit for bit. The x86 kernels make two lines a step, each a
+    /// vector of its two ends, and leave lines that need a split or pass
+    /// `limit` to the reference; the scalar and NEON kernels make them
+    /// through the reference. O(p + min(n, limit)) for p points and n
+    /// lines, as there.
+    pub fn lines(
+        self,
+        points: &[[i32; 2]],
+        ends: &[usize],
+        origin: [i32; 2],
+        factor: i32,
+        out: &mut Vec<Line>,
+        limit: u64,
+    ) -> Option<u64> {
+        let moved = |[x, y]: [i32; 2]| [(x - origin[0]) * factor, (y - origin[1]) * factor];
+        match self.0 {
+            #[cfg(target_arch = "x86_64")]
+            Level::Sse42 | Level::Avx2 => {
+                // SAFETY: as in `Kernel::resolve`, each level's detection
+                // includes SSE4.2's.
+                match unsafe { x86::lines_sse42(points, ends, origin, factor, out, limit) } {
+                    Some(work) => Some(work),
+                    None => raster::split_lines(points, ends, moved, out, limit),
+                }
+            }
+            _ => raster::closed_lines(points, ends, moved, out, limit),
+        }
+    }
+
     /// [`Kernel::resolve`], leaving `job`'s cells, the first stride × rows
     /// of `cells`, 0, as the CPU executor keeps its cells between jobs. A
     /// single-sampled job whose rows fill `out` without gaps and hold whole

@@ -333,7 +333,7 @@ impl Drop for TempDir {
 /// The level of `docs/design.md`'s Budgets this build targets, from the
 /// target features it was compiled with: `x86-64-v2` as
 /// `.cargo/config.toml` sets it, or `x86-64-v3` under [`V3_COMMAND`]'s
-/// flags. With it, the resolve kernel a CPU of that level runs, which the
+/// flags. With it, the SIMD kernels a CPU of that level runs, which the
 /// suite chooses before any row, and the features outside the level that
 /// this CPU has by which glibc picks its string and memory code
 /// (`sysdeps/x86_64/multiarch/ifunc-*.h`, `sysdeps/aarch64/multiarch/`),
@@ -599,11 +599,11 @@ fn main() -> ExitCode {
     match Kernel::supported().into_iter().find(|k| k.name() == kernel) {
         Some(chosen) if chosen.choose() => {}
         Some(_) => {
-            println!("budgets: a resolve kernel was chosen before the suite chose {kernel}");
+            println!("budgets: a kernel level was chosen before the suite chose {kernel}");
             return ExitCode::FAILURE;
         }
         None => {
-            println!("budgets: not run: this CPU lacks {level}'s {kernel} resolve kernel");
+            println!("budgets: not run: this CPU lacks {level}'s {kernel} kernels");
             return ExitCode::SUCCESS;
         }
     }
@@ -616,7 +616,7 @@ fn main() -> ExitCode {
         file.len() == groups.len() && file.iter().zip(&groups).all(|(a, b)| a == b)
     });
     println!(
-        "budgets: measuring at {level}, the build's target CPU, with the {kernel} resolve kernel \
+        "budgets: measuring at {level}, the build's target CPU, with the {kernel} kernels \
          and [{}], P99 of retired user-space instructions",
         groups.join(", ")
     );
