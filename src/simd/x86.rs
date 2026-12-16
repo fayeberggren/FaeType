@@ -185,12 +185,13 @@ fn avx2_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: __m256i,
     }
 }
 
-/// The coverage bytes of 16 `cells` into `out`, 8 at a time, `carry`
-/// holding the row's sum before them in every lane and then the sum after
-/// them, and `last` the coverage byte of the cell before them in every
-/// byte and then of their last. 8 cells that are all 0 leave the sum as it
-/// was, so they repeat `last`: when the first 8 are, `last` goes into all
-/// 16 bytes, which the second 8, when all 0 too, leave. O(1).
+/// The coverage bytes of 16 `cells` into `out`, 8 at a time or all 16
+/// together when both halves are non-zero, `carry` holding the row's sum
+/// before them in every lane and then the sum after them, and `last` the
+/// coverage byte of the cell before them in every byte and then of their
+/// last. 8 cells that are all 0 leave the sum as it was, so they repeat
+/// `last`: when the first 8 are, `last` goes into all 16 bytes, which the
+/// second 8, when all 0 too, leave. O(1).
 #[target_feature(enable = "avx2")]
 fn avx2_step16<const EVEN_ODD: bool, C: Step>(
     mut cells: C,
@@ -203,17 +204,41 @@ fn avx2_step16<const EVEN_ODD: bool, C: Step>(
         sse_store(out.try_into().expect("16 bytes"), *last);
         if _mm256_testz_si256(high, high) == 0 {
             avx2_compute8::<EVEN_ODD>(high, &mut out[8..16], carry, last);
-            cells.clear(8);
+            avx2_clear8(&mut cells, 8);
         }
-    } else {
+    } else if _mm256_testz_si256(high, high) != 0 {
         avx2_compute8::<EVEN_ODD>(low, &mut out[..8], carry, last);
-        cells.clear(0);
-        if _mm256_testz_si256(high, high) != 0 {
-            sse_store_start(&mut out[8..16], *last);
-        } else {
-            avx2_compute8::<EVEN_ODD>(high, &mut out[8..16], carry, last);
-            cells.clear(8);
-        }
+        avx2_clear8(&mut cells, 0);
+        sse_store_start(&mut out[8..16], *last);
+    } else {
+        // Both halves are non-zero: pack, scale, and store all 16 pixels
+        // together in 256-bit lanes and update `last` once.
+        let m_low = avx2_magnitudes::<EVEN_ODD>(avx2_sums(low, carry));
+        let m_high = avx2_magnitudes::<EVEN_ODD>(avx2_sums(high, carry));
+        let words = _mm256_packus_epi32(m_low, m_high);
+        let doubled = _mm256_mulhi_epu16(words, _mm256_set1_epi16(510));
+        let scaled = _mm256_avg_epu16(doubled, _mm256_setzero_si256());
+        let bytes = _mm_packus_epi16(
+            _mm256_castsi256_si128(scaled),
+            _mm256_extracti128_si256::<1>(scaled),
+        );
+        let bytes = _mm_shuffle_epi32::<0b11_01_10_00>(bytes);
+        sse_store(out.try_into().expect("16 bytes"), bytes);
+        *last = _mm_shuffle_epi8(bytes, _mm_set1_epi8(15));
+        avx2_clear8(&mut cells, 0);
+        avx2_clear8(&mut cells, 8);
+    }
+}
+
+/// Sets the 8 cells at `at` in `cells` to 0 with one unaligned AVX2 store
+/// when `cells` is clearing. O(1).
+#[target_feature(enable = "avx2")]
+fn avx2_clear8<C: Step>(cells: &mut C, at: usize) {
+    if let Some(slice) = cells.get_mut() {
+        let half: &mut [i32; 8] = (&mut slice[at..at + 8]).try_into().expect("8 cells");
+        // SAFETY: `half` is 32 writable bytes, and the store takes any
+        // alignment.
+        unsafe { _mm256_storeu_si256(half.as_mut_ptr().cast(), _mm256_setzero_si256()) };
     }
 }
 
@@ -589,16 +614,35 @@ fn sse_step16<const EVEN_ODD: bool, C: Step>(
         sse_store(out.try_into().expect("16 bytes"), *last);
         if _mm_testz_si128(high, high) == 0 {
             sse_compute8::<EVEN_ODD>([c, d], &mut out[8..16], carry, last);
-            cells.clear(8);
+            sse_clear8(&mut cells, 8);
         }
-    } else {
+    } else if _mm_testz_si128(high, high) != 0 {
         sse_compute8::<EVEN_ODD>([a, b], &mut out[..8], carry, last);
-        cells.clear(0);
-        if _mm_testz_si128(high, high) != 0 {
-            sse_store_start(&mut out[8..16], *last);
-        } else {
-            sse_compute8::<EVEN_ODD>([c, d], &mut out[8..16], carry, last);
-            cells.clear(8);
+        sse_clear8(&mut cells, 0);
+        sse_store_start(&mut out[8..16], *last);
+    } else {
+        let low_bytes = sse_coverage::<EVEN_ODD>([a, b], carry);
+        let high_bytes = sse_coverage::<EVEN_ODD>([c, d], carry);
+        let bytes = _mm_unpacklo_epi64(low_bytes, high_bytes);
+        sse_store(out.try_into().expect("16 bytes"), bytes);
+        *last = _mm_shuffle_epi8(bytes, _mm_set1_epi8(15));
+        sse_clear8(&mut cells, 0);
+        sse_clear8(&mut cells, 8);
+    }
+}
+
+/// Sets the 8 cells at `at` in `cells` to 0 with two unaligned SSE stores
+/// when `cells` is clearing. O(1).
+#[target_feature(enable = "sse4.2")]
+fn sse_clear8<C: Step>(cells: &mut C, at: usize) {
+    if let Some(slice) = cells.get_mut() {
+        let half: &mut [i32; 8] = (&mut slice[at..at + 8]).try_into().expect("8 cells");
+        let zero = _mm_setzero_si128();
+        // SAFETY: `half` is 32 writable bytes, and each store takes any
+        // alignment.
+        unsafe {
+            _mm_storeu_si128(half.as_mut_ptr().cast(), zero);
+            _mm_storeu_si128(half.as_mut_ptr().add(4).cast(), zero);
         }
     }
 }

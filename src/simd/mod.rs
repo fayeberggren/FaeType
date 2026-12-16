@@ -215,7 +215,12 @@ impl Kernel {
 ))]
 trait Step {
     fn get(&self) -> &[i32];
+    /// Its 16 cells as a mutable slice when they are to be cleared, `None`
+    /// otherwise. O(1).
+    #[cfg(target_arch = "x86_64")]
+    fn get_mut(&mut self) -> Option<&mut [i32]>;
     /// Sets the 8 cells from `at` to 0 if they are to be cleared. O(1).
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     fn clear(&mut self, at: usize);
 }
 
@@ -229,6 +234,13 @@ impl Step for &[i32] {
         self
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn get_mut(&mut self) -> Option<&mut [i32]> {
+        None
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline(always)]
     fn clear(&mut self, _: usize) {}
 }
@@ -243,6 +255,13 @@ impl Step for &mut [i32] {
         self
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn get_mut(&mut self) -> Option<&mut [i32]> {
+        Some(self)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline(always)]
     fn clear(&mut self, at: usize) {
         self[at..at + 8].fill(0);
