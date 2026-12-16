@@ -159,7 +159,9 @@ impl Kernel {
             #[cfg(target_arch = "x86_64")]
             Level::Avx2 => {
                 // SAFETY: as in `Kernel::resolve`, `Avx2` detection includes AVX2.
-                match unsafe { x86::lines_avx2(points, ends, origin, factor, out, limit) } {
+                match unsafe {
+                    dispatch_lines::<x86::Avx2Lines>(points, ends, origin, factor, out, limit)
+                } {
                     Some(work) => Some(work),
                     None => raster::split_lines(points, ends, moved, out, limit),
                 }
@@ -167,7 +169,9 @@ impl Kernel {
             #[cfg(target_arch = "x86_64")]
             Level::Sse42 => {
                 // SAFETY: as in `Kernel::resolve`, `Sse42` detection includes SSE4.2.
-                match unsafe { x86::lines_sse42(points, ends, origin, factor, out, limit) } {
+                match unsafe {
+                    dispatch_lines::<x86::Sse42Lines>(points, ends, origin, factor, out, limit)
+                } {
                     Some(work) => Some(work),
                     None => raster::split_lines(points, ends, moved, out, limit),
                 }
@@ -175,7 +179,9 @@ impl Kernel {
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             Level::Neon => {
                 // SAFETY: `Neon` is built only where NEON is statically enabled.
-                match unsafe { aarch64::lines_neon(points, ends, origin, factor, out, limit) } {
+                match unsafe {
+                    dispatch_lines::<aarch64::NeonLines>(points, ends, origin, factor, out, limit)
+                } {
                     Some(work) => Some(work),
                     None => raster::split_lines(points, ends, moved, out, limit),
                 }
@@ -265,6 +271,230 @@ impl Step for &mut [i32] {
         Some(self)
     }
 }
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+pub(super) use lines::{LinesBackend, drive_lines};
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+mod lines {
+    use std::mem::MaybeUninit;
+
+    use crate::raster::{CROSSING, LINE_BLOCK, Line, MAX_EXTENT};
+
+    /// Per-architecture SIMD backend for [`drive_lines`].
+    ///
+    /// # Safety
+    /// Every `unsafe fn` may assume the backend's required SIMD instructions
+    /// (`AVX2`, `SSE4.2`, or `NEON`) are active on the executing CPU.
+    pub(crate) trait LinesBackend: Sized {
+        /// Points processed per vector step (`4` for AVX2, `2` for SSE4.2 and NEON).
+        const STEP: usize;
+        type Vec: Copy;
+
+        unsafe fn run_mode<const MODE: u8>(
+            points: &[[i32; 2]],
+            ends: &[usize],
+            origin: [i32; 2],
+            factor: i32,
+            out: &mut Vec<Line>,
+            limit: u64,
+        ) -> Option<u64>;
+
+        unsafe fn new(origin: [i32; 2], factor: i32) -> Self;
+        unsafe fn load<const MODE: u8>(&self, chunk: &[[i32; 2]]) -> Self::Vec;
+        unsafe fn emit(
+            &mut self,
+            prev: Self::Vec,
+            next: Self::Vec,
+            slots: &mut [MaybeUninit<Line>],
+        );
+        unsafe fn close_with_tail<const MODE: u8>(
+            &mut self,
+            prev: Self::Vec,
+            rem: &[[i32; 2]],
+            head: [i32; 2],
+            slots: &mut [MaybeUninit<Line>],
+        );
+        unsafe fn emit_tail<const MODE: u8>(
+            &mut self,
+            pts: &[[i32; 2]],
+            head: [i32; 2],
+            slots: &mut [MaybeUninit<Line>],
+        );
+        /// Folds accumulated lane cell counts (resetting them to 0) and
+        /// returns `(cells_sum, max_extent)`. O(1).
+        unsafe fn flush_extents(&mut self) -> (u32, u32);
+    }
+
+    /// Dispatches `B::run_mode` by `factor` (`0`: ×1, `1`: ×4, `2`: general).
+    /// O(p) for p points.
+    #[inline(always)]
+    pub(super) unsafe fn dispatch_lines<B: LinesBackend>(
+        points: &[[i32; 2]],
+        ends: &[usize],
+        origin: [i32; 2],
+        factor: i32,
+        out: &mut Vec<Line>,
+        limit: u64,
+    ) -> Option<u64> {
+        // SAFETY: caller guarantees `B`'s SIMD features are active.
+        unsafe {
+            match factor {
+                1 => B::run_mode::<0>(points, ends, origin, factor, out, limit),
+                4 => B::run_mode::<1>(points, ends, origin, factor, out, limit),
+                _ => B::run_mode::<2>(points, ends, origin, factor, out, limit),
+            }
+        }
+    }
+
+    /// Reserves room for `count` lines past `out`'s length. O(1) amortised.
+    #[inline(always)]
+    fn reserve_slots(out: &mut Vec<Line>, count: usize) -> &mut [MaybeUninit<Line>] {
+        out.reserve(count);
+        &mut out.spare_capacity_mut()[..count]
+    }
+
+    /// Steps `backend` through `points` (a multiple of `B::STEP`) into `slots`,
+    /// returning the final transformed vector. O(n) for n points.
+    #[inline(always)]
+    unsafe fn step_chunks<const MODE: u8, B: LinesBackend>(
+        backend: &mut B,
+        mut prev: B::Vec,
+        points: &[[i32; 2]],
+        slots: &mut [MaybeUninit<Line>],
+    ) -> B::Vec {
+        for (chunk, chunk_slots) in points
+            .chunks_exact(B::STEP)
+            .zip(slots.chunks_exact_mut(B::STEP))
+        {
+            // SAFETY: `chunk` and `chunk_slots` have length `B::STEP`.
+            unsafe {
+                let next = backend.load::<MODE>(chunk);
+                backend.emit(prev, next, chunk_slots);
+                prev = next;
+            }
+        }
+        prev
+    }
+
+    /// Folds `backend`'s accumulated extents into `checked` and reports whether
+    /// any extent passes `MAX_EXTENT` or total work passes `limit`. O(1).
+    #[inline(always)]
+    unsafe fn past<B: LinesBackend>(
+        backend: &mut B,
+        checked: &mut u64,
+        lines: usize,
+        limit: u64,
+    ) -> bool {
+        // SAFETY: `B`'s target features are active.
+        let (cells, widest) = unsafe { backend.flush_extents() };
+        *checked += u64::from(cells);
+        widest > MAX_EXTENT as u32 || CROSSING * (lines as u64 + *checked) > limit
+    }
+
+    /// Shared contour, block, and limit-folding driver for all SIMD lines
+    /// kernels: emits whole contours via `B`, checking extents and `limit`
+    /// after each `LINE_BLOCK` step block, after contours once `LINE_BLOCK`
+    /// lines are unchecked (at most every `2 × LINE_BLOCK + 2 × B::STEP - 2`
+    /// lines), and at the end; returns `None` with `out` restored if any line
+    /// needs splitting or work passes `limit`. O(p) for p points.
+    #[inline(always)]
+    pub(crate) unsafe fn drive_lines<const MODE: u8, B: LinesBackend>(
+        points: &[[i32; 2]],
+        ends: &[usize],
+        origin: [i32; 2],
+        factor: i32,
+        out: &mut Vec<Line>,
+        limit: u64,
+    ) -> Option<u64> {
+        const {
+            assert!(B::STEP.is_power_of_two() && LINE_BLOCK.is_multiple_of(B::STEP));
+        }
+        let first = out.len();
+        // SAFETY: caller (`B::run_mode`) runs under `B`'s target features.
+        let mut backend = unsafe { B::new(origin, factor) };
+        let mut checked = 0u64;
+        let mut unchecked = 0;
+        let mut start = 0;
+        for &end in ends {
+            let contour = &points[start..end];
+            start = end;
+            let Some(&head) = contour.first() else {
+                continue;
+            };
+            let (chunks, rem) = contour.split_at(contour.len() & !(B::STEP - 1));
+            if chunks.len() >= B::STEP {
+                let (first_chunk, mut rest) = chunks.split_at(B::STEP);
+                // SAFETY: `first_chunk` has length `B::STEP`.
+                let mut prev = unsafe { backend.load::<MODE>(first_chunk) };
+                while rest.len() > LINE_BLOCK {
+                    let block;
+                    (block, rest) = rest.split_at(LINE_BLOCK);
+                    let slots = reserve_slots(out, LINE_BLOCK);
+                    // SAFETY: `LINE_BLOCK` is a multiple of `B::STEP`, so
+                    // `step_chunks` initialises all `LINE_BLOCK` slots.
+                    unsafe {
+                        prev = step_chunks::<MODE, B>(&mut backend, prev, block, slots);
+                        out.set_len(out.len() + LINE_BLOCK);
+                        if past(&mut backend, &mut checked, out.len() - first, limit) {
+                            out.truncate(first);
+                            return None;
+                        }
+                    }
+                    unchecked = 0;
+                }
+                let total = rest.len() + B::STEP + rem.len();
+                let slots = reserve_slots(out, total);
+                let (step_slots, closing_slots) = slots.split_at_mut(rest.len());
+                // SAFETY: `rest` and `step_slots` have matching
+                // multiple-of-`STEP` length; `closing_slots` has length
+                // `B::STEP + rem.len()`.
+                unsafe {
+                    prev = step_chunks::<MODE, B>(&mut backend, prev, rest, step_slots);
+                    backend.close_with_tail::<MODE>(prev, rem, head, closing_slots);
+                    out.set_len(out.len() + total);
+                }
+                unchecked += total;
+            } else {
+                let total = contour.len();
+                let slots = reserve_slots(out, total);
+                // SAFETY: `contour` is non-empty with length `< B::STEP`, and
+                // `emit_tail` initialises all `total` reserved slots.
+                unsafe {
+                    backend.emit_tail::<MODE>(contour, head, slots);
+                    out.set_len(out.len() + total);
+                }
+                unchecked += total;
+            }
+            if unchecked >= LINE_BLOCK {
+                // SAFETY: `B`'s target features are active.
+                if unsafe { past(&mut backend, &mut checked, out.len() - first, limit) } {
+                    out.truncate(first);
+                    return None;
+                }
+                unchecked = 0;
+            }
+        }
+        // SAFETY: `B`'s target features are active.
+        if unsafe { past(&mut backend, &mut checked, out.len() - first, limit) } {
+            out.truncate(first);
+            return None;
+        }
+        Some(CROSSING * ((out.len() - first) as u64 + checked))
+    }
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+use lines::dispatch_lines;
 
 /// The four subrows of a supersampled row's `cells`, each in chunks of
 /// `size` cells. O(1).

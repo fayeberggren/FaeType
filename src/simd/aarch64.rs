@@ -29,8 +29,8 @@
 use std::arch::aarch64::*;
 use std::mem::MaybeUninit;
 
-use super::{Step, subrows};
-use crate::raster::{CROSSING, FULL, FillRule, Job, LINE_BLOCK, Line, MAX_EXTENT, UNIT};
+use super::{LinesBackend, Step, drive_lines, subrows};
+use crate::raster::{FULL, FillRule, Job, Line, UNIT};
 
 /// [`crate::raster::resolve`] in NEON. O(p) for p raster pixels.
 #[target_feature(enable = "neon")]
@@ -452,136 +452,19 @@ fn neon_bytes(low: int32x4_t, high: int32x4_t) -> [u8; 8] {
     vget_lane_u64::<0>(vreinterpret_u64_s8(vmovn_s16(halves))).to_le_bytes()
 }
 
-/// [`Kernel::lines`](super::Kernel::lines) in NEON (2 lines per step), but
-/// for lines that need a split or pass `limit`: returns the work of walking
-/// them, or `None` with `out` restored so the reference splits them.
-/// Specialises `factor == 1` and `factor == 4` to avoid 32-bit multiplies.
-/// O(p) for p points.
-#[target_feature(enable = "neon")]
-pub(super) fn lines_neon(
-    points: &[[i32; 2]],
-    ends: &[usize],
-    origin: [i32; 2],
-    factor: i32,
-    out: &mut Vec<Line>,
-    limit: u64,
-) -> Option<u64> {
-    match factor {
-        1 => lines_neon_mode::<0>(points, ends, origin, factor, out, limit),
-        4 => lines_neon_mode::<1>(points, ends, origin, factor, out, limit),
-        _ => lines_neon_mode::<2>(points, ends, origin, factor, out, limit),
-    }
-}
-
-/// [`lines_neon`] specialised for `MODE`: 0 for `factor == 1`, 1 for
-/// `factor == 4`, 2 for any other factor. O(p) for p points.
-#[target_feature(enable = "neon")]
-fn lines_neon_mode<const MODE: u8>(
-    points: &[[i32; 2]],
-    ends: &[usize],
-    origin: [i32; 2],
-    factor: i32,
-    out: &mut Vec<Line>,
-    limit: u64,
-) -> Option<u64> {
-    const _: () = assert!(LINE_BLOCK.is_multiple_of(2));
-    const STEPS: usize = LINE_BLOCK / 2;
-    let first = out.len();
-    let shift_arr = [origin[0], origin[1], origin[0], origin[1]];
-    // SAFETY: `shift_arr` holds 4 contiguous `i32`s.
-    let shift = unsafe { vld1q_s32(shift_arr.as_ptr()) };
-    let scale = vdupq_n_s32(factor);
-    let mut measure = MeasureNeon {
-        cells: vdupq_n_u32(0),
-        widest: vdupq_n_u32(0),
-        checked: 0,
-    };
-    let mut unchecked = 0;
-    let mut start = 0;
-    for &end in ends {
-        let contour = &points[start..end];
-        start = end;
-        let Some(&head) = contour.first() else {
-            continue;
-        };
-        let (pairs, rest) = contour.split_at(contour.len() & !1);
-        let last = *rest.first().unwrap_or(&head);
-        let tail_arr = [last[0], last[1], head[0], head[1]];
-        // SAFETY: `tail_arr` holds 4 contiguous `i32`s.
-        let tail = neon_moved::<MODE>(unsafe { vld1q_s32(tail_arr.as_ptr()) }, shift, scale);
-        if let Some((pair, mut pairs)) = pairs.split_first_chunk::<2>() {
-            let mut prev = neon_moved::<MODE>(neon_pair(pair), shift, scale);
-            while pairs.len() > 2 * STEPS {
-                let block;
-                (block, pairs) = pairs.split_at(2 * STEPS);
-                let slots = neon_slots(out, 2 * STEPS);
-                prev = neon_steps::<MODE>(prev, block, slots, (shift, scale), &mut measure);
-                // SAFETY: `neon_steps` initialised `2 * STEPS` reserved slots.
-                unsafe { out.set_len(out.len() + 2 * STEPS) };
-                if measure.past(out.len() - first, limit) {
-                    out.truncate(first);
-                    return None;
-                }
-                unchecked = 0;
-            }
-            let made = pairs.len() + 2;
-            let slots = neon_slots(out, made + rest.len());
-            let (steps, alone) = slots.split_at_mut(made);
-            let (steps, closing) = steps.split_at_mut(made - 2);
-            prev = neon_steps::<MODE>(prev, pairs, steps, (shift, scale), &mut measure);
-            let closing: &mut [_; 2] = closing.try_into().expect("two lines");
-            neon_lines(prev, tail, closing, &mut measure);
-            if let Some(slot) = alone.first_mut() {
-                neon_put(slot, tail);
-                measure.add_alone(tail);
-            }
-            // SAFETY: all `made + rest.len()` reserved slots were initialised.
-            unsafe { out.set_len(out.len() + made + rest.len()) };
-            unchecked += made + rest.len();
-        } else {
-            neon_put(&mut neon_slots(out, 1)[0], tail);
-            measure.add_alone(tail);
-            // SAFETY: 1 reserved slot was initialised above.
-            unsafe { out.set_len(out.len() + 1) };
-            unchecked += 1;
-        }
-        if unchecked >= LINE_BLOCK {
-            if measure.past(out.len() - first, limit) {
-                out.truncate(first);
-                return None;
-            }
-            unchecked = 0;
-        }
-    }
-    if measure.past(out.len() - first, limit) {
-        out.truncate(first);
-        return None;
-    }
-    Some(CROSSING * ((out.len() - first) as u64 + measure.checked))
-}
-
-/// 4-lane NEON extent and cell accumulator for [`lines_neon`].
-struct MeasureNeon {
+/// NEON backend for [`drive_lines`] (2 lines per step).
+pub(super) struct NeonLines {
+    shift: int32x4_t,
+    scale: int32x4_t,
     cells: uint32x4_t,
     widest: uint32x4_t,
-    checked: u64,
 }
 
-impl MeasureNeon {
-    /// Adds the extents of two lines whose ends lie lane by lane in `a` and `b`.
-    /// O(1).
+impl NeonLines {
+    #[inline]
     #[target_feature(enable = "neon")]
-    fn add(&mut self, a: int32x4_t, b: int32x4_t) {
-        let extents = vreinterpretq_u32_s32(vsubq_s32(vmaxq_s32(a, b), vminq_s32(a, b)));
-        let rounded = vaddq_u32(extents, vdupq_n_u32(UNIT as u32 - 1));
-        let cells = vshrq_n_u32::<{ UNIT.trailing_zeros() as i32 }>(rounded);
-        self.cells = vaddq_u32(self.cells, cells);
-        self.widest = vmaxq_u32(self.widest, extents);
-    }
-
-    /// Adds the extents of one line whose ends are `line`'s two halves. O(1).
-    #[target_feature(enable = "neon")]
-    fn add_alone(&mut self, line: int32x4_t) {
+    fn emit_alone(&mut self, slot: &mut MaybeUninit<Line>, line: int32x4_t) {
+        neon_put(slot, line);
         let ends = vextq_s32::<2>(line, line);
         let extents =
             vreinterpretq_u32_s32(vsubq_s32(vmaxq_s32(line, ends), vminq_s32(line, ends)));
@@ -591,20 +474,119 @@ impl MeasureNeon {
         self.cells = vaddq_u32(self.cells, masked);
         self.widest = vmaxq_u32(self.widest, extents);
     }
+}
 
-    /// Whether `lines` lines with the measured cells need a split or pass
-    /// `limit`, folding the 4 lanes into `checked`. O(1).
+impl LinesBackend for NeonLines {
+    const STEP: usize = 2;
+    type Vec = int32x4_t;
+
     #[target_feature(enable = "neon")]
-    fn past(&mut self, lines: usize, limit: u64) -> bool {
-        self.checked += u64::from(vaddvq_u32(self.cells));
+    unsafe fn run_mode<const MODE: u8>(
+        points: &[[i32; 2]],
+        ends: &[usize],
+        origin: [i32; 2],
+        factor: i32,
+        out: &mut Vec<Line>,
+        limit: u64,
+    ) -> Option<u64> {
+        // SAFETY: NEON is enabled for this module.
+        unsafe { drive_lines::<MODE, Self>(points, ends, origin, factor, out, limit) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn new(origin: [i32; 2], factor: i32) -> Self {
+        let shift_arr = [origin[0], origin[1], origin[0], origin[1]];
+        // SAFETY: `shift_arr` holds 4 contiguous `i32`s.
+        let shift = unsafe { vld1q_s32(shift_arr.as_ptr()) };
+        Self {
+            shift,
+            scale: vdupq_n_s32(factor),
+            cells: vdupq_n_u32(0),
+            widest: vdupq_n_u32(0),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn load<const MODE: u8>(&self, chunk: &[[i32; 2]]) -> int32x4_t {
+        let pair: &[[i32; 2]; 2] = chunk.try_into().expect("two points");
+        // SAFETY: `pair` holds 4 contiguous `i32`s.
+        let v = unsafe { vld1q_s32(pair.as_ptr().cast()) };
+        neon_moved::<MODE>(v, self.shift, self.scale)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn emit(&mut self, prev: int32x4_t, next: int32x4_t, slots: &mut [MaybeUninit<Line>]) {
+        let second = vextq_s32::<2>(prev, next);
+        neon_put(&mut slots[0], prev);
+        neon_put(&mut slots[1], second);
+        let extents =
+            vreinterpretq_u32_s32(vsubq_s32(vmaxq_s32(prev, second), vminq_s32(prev, second)));
+        let rounded = vaddq_u32(extents, vdupq_n_u32(UNIT as u32 - 1));
+        let cells = vshrq_n_u32::<{ UNIT.trailing_zeros() as i32 }>(rounded);
+        self.cells = vaddq_u32(self.cells, cells);
+        self.widest = vmaxq_u32(self.widest, extents);
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn close_with_tail<const MODE: u8>(
+        &mut self,
+        prev: int32x4_t,
+        rem: &[[i32; 2]],
+        head: [i32; 2],
+        slots: &mut [MaybeUninit<Line>],
+    ) {
+        let last = *rem.first().unwrap_or(&head);
+        let tail_arr = [last[0], last[1], head[0], head[1]];
+        // SAFETY: `tail_arr` holds 4 contiguous `i32`s.
+        let tail = neon_moved::<MODE>(
+            unsafe { vld1q_s32(tail_arr.as_ptr()) },
+            self.shift,
+            self.scale,
+        );
+        let (closing, alone) = slots.split_at_mut(2);
+        // SAFETY: NEON is enabled for this module.
+        unsafe { self.emit(prev, tail, closing) };
+        if let Some(slot) = alone.first_mut() {
+            self.emit_alone(slot, tail);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn emit_tail<const MODE: u8>(
+        &mut self,
+        pts: &[[i32; 2]],
+        head: [i32; 2],
+        slots: &mut [MaybeUninit<Line>],
+    ) {
+        if let [r0] = *pts {
+            let tail_arr = [r0[0], r0[1], head[0], head[1]];
+            // SAFETY: `tail_arr` holds 4 contiguous `i32`s.
+            let tail = neon_moved::<MODE>(
+                unsafe { vld1q_s32(tail_arr.as_ptr()) },
+                self.shift,
+                self.scale,
+            );
+            self.emit_alone(&mut slots[0], tail);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn flush_extents(&mut self) -> (u32, u32) {
+        let cells = vaddvq_u32(self.cells);
         self.cells = vdupq_n_u32(0);
-        let extent = vmaxvq_u32(self.widest);
-        extent > MAX_EXTENT as u32 || CROSSING * (lines as u64 + self.checked) > limit
+        (cells, vmaxvq_u32(self.widest))
     }
 }
 
 /// Moves `v`'s two points by −`shift` and scales by `MODE` (0: ×1, 1: ×4,
 /// 2: ×`scale`), wrapping in 32 bits. O(1).
+#[inline]
 #[target_feature(enable = "neon")]
 fn neon_moved<const MODE: u8>(v: int32x4_t, shift: int32x4_t, scale: int32x4_t) -> int32x4_t {
     let d = vsubq_s32(v, shift);
@@ -613,54 +595,6 @@ fn neon_moved<const MODE: u8>(v: int32x4_t, shift: int32x4_t, scale: int32x4_t) 
         1 => vshlq_n_s32::<2>(d),
         _ => vmulq_s32(d, scale),
     }
-}
-
-/// Loads two points into a NEON vector. O(1).
-#[target_feature(enable = "neon")]
-fn neon_pair(pair: &[[i32; 2]; 2]) -> int32x4_t {
-    // SAFETY: `pair` holds 4 contiguous `i32`s.
-    unsafe { vld1q_s32(pair.as_ptr().cast()) }
-}
-
-/// Reserves room for `count` lines past `out`'s length. O(1) amortised.
-#[target_feature(enable = "neon")]
-fn neon_slots(out: &mut Vec<Line>, count: usize) -> &mut [MaybeUninit<Line>] {
-    out.reserve(count);
-    &mut out.spare_capacity_mut()[..count]
-}
-
-/// Steps through 2-point chunks of `points`, writing 2 lines per step into
-/// `slots` and returning the last pair's vector. O(n) for n points.
-#[target_feature(enable = "neon")]
-fn neon_steps<const MODE: u8>(
-    mut prev: int32x4_t,
-    points: &[[i32; 2]],
-    slots: &mut [MaybeUninit<Line>],
-    (shift, scale): (int32x4_t, int32x4_t),
-    measure: &mut MeasureNeon,
-) -> int32x4_t {
-    for (pair, slots) in points.chunks_exact(2).zip(slots.chunks_exact_mut(2)) {
-        let pair = pair.try_into().expect("two points");
-        let next = neon_moved::<MODE>(neon_pair(pair), shift, scale);
-        neon_lines(prev, next, slots.try_into().expect("two lines"), measure);
-        prev = next;
-    }
-    prev
-}
-
-/// Writes the 2 lines from `prev` and from its second point to `next`'s first
-/// into `slots` and measures them. O(1).
-#[target_feature(enable = "neon")]
-fn neon_lines(
-    prev: int32x4_t,
-    next: int32x4_t,
-    slots: &mut [MaybeUninit<Line>; 2],
-    measure: &mut MeasureNeon,
-) {
-    let second = vextq_s32::<2>(prev, next);
-    neon_put(&mut slots[0], prev);
-    neon_put(&mut slots[1], second);
-    measure.add(prev, second);
 }
 
 /// Stores one line's four `i32` coordinates into `slot`. O(1).
