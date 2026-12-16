@@ -86,7 +86,8 @@ fn header(jpeg: bool, data: &[u8]) -> Option<Size> {
 }
 
 /// The image of `data`, whose header declares `size`, `None` when it
-/// fails or passes a limit. O(the decode).
+/// fails or passes a limit. O(b + p + k) for its b bytes, p pixels, and
+/// the k blocks a JPEG's scans code.
 fn decode(jpeg: bool, data: &[u8], size: Size) -> Option<Image> {
     let mut pixels = vec![0; size.bytes()];
     let decoded = if jpeg {
@@ -99,8 +100,9 @@ fn decode(jpeg: bool, data: &[u8], size: Size) -> Option<Image> {
 }
 
 impl Compiler<'_> {
-    /// The decoded image of element `node`, once per picture. O(the
-    /// decode, once).
+    /// The decoded image of element `node`, once per picture. O(h + b + p +
+    /// k) once, for the h bytes of its `href`, the b of its image data, its
+    /// p pixels, and the k blocks a JPEG's scans code.
     fn decoded(&mut self, node: usize) -> Result<Option<Arc<Image>>, Error> {
         if let Some(image) = self.images.get(&node) {
             return Ok(image.clone());

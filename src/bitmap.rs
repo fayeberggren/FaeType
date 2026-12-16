@@ -124,8 +124,8 @@ impl Default for EmbeddedBitmap {
     }
 }
 
-/// What one glyph's decoding attempts may still spend, and the decoding
-/// work they took.
+/// What one glyph's decoding attempts may still spend, and the reading and
+/// decoding work they took.
 #[derive(Clone, Copy, Debug)]
 struct Budget {
     pixels: u64,
