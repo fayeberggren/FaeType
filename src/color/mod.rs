@@ -7,9 +7,9 @@
 //! RGBA picture placed by its bearings; then the colour bitmap strikes,
 //! `CBDT` before `sbix` ([`crate::bitmap`]). A `COLR` table without a
 //! `CPAL` table is ignored, as the COLR chapter requires, and so is a
-//! malformed one. A glyph's picture whose work passes three quarters of
-//! its limit below 1.022 px per em strains its face ([`Face::strain`]),
-//! and a hostile face's glyphs draw as `.notdef`.
+//! malformed one. A glyph's picture below 1.022 px per em goes into its
+//! face's [`Meter::Picture`] level ([`Face::strain`]), and a hostile
+//! face's glyphs draw as `.notdef`.
 //!
 //! [`has_color`] and [`has_color_glyph`] tell whether a face, or one of
 //! its glyphs, has a colour presentation in any of those formats, for
@@ -23,7 +23,7 @@ pub(crate) mod tests;
 use std::fmt;
 
 use crate::bitmap::{self, ColorGlyph};
-use crate::face::{Face, FaceInstance, Scratch};
+use crate::face::{Face, FaceInstance, Meter, Scratch};
 use crate::paint::{self, Color, Picture};
 use crate::tables::Tag;
 use crate::tables::svg::Svg;
@@ -125,23 +125,20 @@ pub fn has_color_glyph(face: &Face, glyph: u16) -> bool {
         || bitmap::has_color_record(face, glyph)
 }
 
-/// Adds a colour picture of `face` drawn at `size` to the face's strain
-/// ([`Face::strain`]): 32 units of fill work for each pixel operation past
-/// three quarters of the picture's limit ([`paint::max_work`]), of the
-/// `work` it took, its compilation's among them, as far as it got, or the
-/// whole limit when `abandoned` for its work or its decoding work; while
-/// the limit grows with the size, below 1.022 px per em. Every real colour
-/// picture measured there keeps within a fifth of its limit. O(1).
-fn strain(face: &Face, size: f32, work: u64, abandoned: Option<&Error>) {
+/// Adds a colour picture of `face` drawn at `size` to the face's
+/// [`Meter::Picture`] level ([`Face::strain`]), while the picture's limit
+/// ([`paint::max_work`]) grows with the size, below 1.022 px per em: 32
+/// for each pixel operation of the `work` it took, its compilation's among
+/// them, as far as it got, and at most its limit; letting out 32 for each
+/// of a quarter of the limit, which every real colour picture measured
+/// keeps under. A picture that took no work, refused before it began, is
+/// none. O(1).
+fn strain(face: &Face, size: f32, work: u64) {
     let limit = paint::max_work(size);
-    if limit >= paint::MAX_WORK {
+    if limit >= paint::MAX_WORK || work == 0 {
         return;
     }
-    let work = match abandoned {
-        Some(Error::Paint(paint::Error::Work) | Error::Graph("decoding work")) => limit,
-        _ => work,
-    };
-    face.strain_by(32 * work.saturating_sub(limit / 4 * 3));
+    face.strain_by(Meter::Picture, 32 * work.min(limit), limit / 4 * 32);
 }
 
 /// The face's `SVG ` table, when it parses. O(log t + r) for r records.

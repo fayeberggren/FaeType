@@ -891,7 +891,8 @@ fn a_hostile_faces_glyphs_draw_notdef_under_its_key() {
     let Drawn::Outline(reported) = drawn else {
         panic!("{drawn:?}");
     };
-    face.face().strain_by(crate::face::MAX_STRAIN + 1);
+    let (meter, past) = (crate::face::Meter::Raster, crate::face::MAX_STRAIN + 1);
+    face.face().strain_by(meter, past, 0);
     pages.lines.clear();
     let drawn = pages.atlas.outline(
         &reported,

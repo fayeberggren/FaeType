@@ -201,13 +201,11 @@ pub fn render(
     scratch: &mut Scratch,
 ) -> Result<Rendered, Error> {
     let (compiled, mut work) = compile(instance, glyph, style, scratch);
-    let strain = |work, abandoned: Option<&Error>| {
-        super::strain(instance.face(), style.size, work, abandoned);
-    };
-    let Some(compiled) = compiled.inspect_err(|error| strain(work, Some(error)))? else {
+    let strain = |work| super::strain(instance.face(), style.size, work);
+    let Some(compiled) = compiled.inspect_err(|_| strain(work))? else {
         // Version 0 layers past the table's records draw nothing, after
         // whatever work came before them.
-        strain(work, None);
+        strain(work);
         return Ok(Rendered::Absent);
     };
     let drawn = picture_area(compiled.extent).and_then(|area| match area {
@@ -218,7 +216,7 @@ pub fn render(
         }
         None => Ok(None),
     });
-    strain(work, drawn.as_ref().err());
+    strain(work);
     let Some((area, picture)) = drawn? else {
         return Ok(Rendered::Nothing);
     };

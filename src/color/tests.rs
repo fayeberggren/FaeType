@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::*;
-use crate::face::{Face, FaceInstance, Scratch};
+use crate::face::{Face, FaceInstance, Meter, Scratch};
 use crate::outline::Command;
 use crate::outline::glyf::tests::{composite, simple_glyph, tables};
 use crate::tables::sbix::tests::sbix;
@@ -649,32 +649,28 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
         (8, P::Layers(heavy as u32 + 510, 255)),
     ];
     let table = colr(&bases, &layers, &[], &[], &[]);
-    // Each refusal strains its face by 8 × the picture's limit at 256 px,
-    // so each draws on a face of its own.
     let fresh = || face_of(&glyphs, &[(b"COLR", table.clone()), (b"CPAL", cpal())]);
     let instance = fresh();
     for glyph in [1, 3, 5, 7, 8] {
         assert!(draw_capped(&instance, glyph).is_ok(), "glyph {glyph}");
     }
-    // Decoding work within its limit, about a quarter of the picture's
-    // there, strains nothing.
-    assert_eq!(instance.face().strain(), 0);
     // The roots' loads are all glyph 1 spends; glyph 9 has no COLR
     // presentation.
     let work = |glyph| colr::decode_work(&instance, glyph, &CAPPED, &mut Scratch::default());
     assert_eq!(work(1), Ok(Some(roots as u64 * root)));
     assert_eq!(work(2), Err(Error::Graph("decoding work")));
     assert_eq!(work(9), Ok(None));
-    let limit = crate::paint::max_work(CAPPED.size);
     for glyph in [2, 4, 6] {
-        let instance = fresh();
         assert_eq!(
             draw_capped(&instance, glyph),
             Err(Error::Graph("decoding work")),
             "glyph {glyph}"
         );
-        assert_eq!(instance.face().strain(), 32 * (limit - limit / 4 * 3));
     }
+    // Decoding work within its limit, or a unit past it, stays under a
+    // quarter of the picture's limit at 256 px, and leaves the strain at 0.
+    assert!(MAX_DECODE_WORK < crate::paint::max_work(CAPPED.size) / 4);
+    assert_eq!(instance.face().strain(Meter::Picture), 0);
     // The load past the cap stops one unit past what the glyph had left,
     // not at the end of its 2¹⁴ visits.
     let mut scratch = Scratch::default();
@@ -696,10 +692,11 @@ fn layers_past_the_table_strain_their_face_by_the_work_before_them() {
     let work = colr::decode_work(&instance, 1, &STYLE, &mut Scratch::default());
     let work = work.unwrap().unwrap();
     let limit = crate::paint::max_work(STYLE.size);
-    assert!(work > limit / 4 * 3 && work < limit, "{work}");
-    assert_eq!(instance.face().strain(), 0);
+    assert!(work > limit / 4 && work < limit, "{work}");
+    assert_eq!(instance.face().strain(Meter::Picture), 0);
     assert_eq!(draw(&instance, 2), Ok(Rendered::Absent));
-    assert_eq!(instance.face().strain(), 32 * (work - limit / 4 * 3));
+    let level = instance.face().strain(Meter::Picture);
+    assert_eq!(level, 32 * work - limit / 4 * 32);
 }
 
 /// Glyph `comb`, a sawtooth of 120 teeth 3.000 units high, each 20 wide,
@@ -814,13 +811,13 @@ fn variation_deltas_count_as_decoding_work() {
     ];
     let bases = [(1, P::Layers(0, 255)), (2, P::Layers(255, 2))];
     let (instance, varied) = varied(colr(&bases, &layers, &[], &[], &[]), regions);
+    // At the default nothing varies, and deltas cost nothing.
+    assert!(matches!(draw(&instance, 2), Ok(Rendered::Picture(_))));
     assert!(draw_capped(&varied, 1).is_ok());
     assert_eq!(draw_capped(&varied, 2), Err(Error::Graph("decoding work")));
     // At 10 px the picture's own limit, 4.296.704, binds first.
     assert!(crate::paint::max_work(STYLE.size) < MAX_DECODE_WORK / 2);
     assert_eq!(draw(&varied, 1), Err(Error::Graph("decoding work")));
-    // At the default nothing varies, and deltas cost nothing.
-    assert!(matches!(draw(&instance, 2), Ok(Rendered::Picture(_))));
 }
 
 #[test]
@@ -1120,15 +1117,15 @@ fn svg_glyphs_over_a_limit_are_abandoned() {
     assert!(matches!(draw(&instance, 1), Err(Error::Paint(_))));
 }
 
-/// A picture strains its face by 32 for each pixel operation past three
-/// quarters of its limit, one abandoned for its work as at the limit and
-/// one refused for another reason by the work it took, and a hostile
-/// face's glyphs draw as `.notdef`.
+/// A picture fills its face's strain by 32 for each pixel operation, at
+/// most its limit, and lets out 32 for each of a quarter of the limit, one
+/// refused for another reason by the work it took, and a hostile face's
+/// glyphs draw as `.notdef`.
 #[test]
 fn heavy_pictures_strain_their_face() {
     // At 10 px per em each rect, 409 em wide, covers 4.090 × 10 px, which
     // its fill shades and resolves: glyph 1's 60 pass the picture's limit
-    // there, glyph 2's 45 its three quarters, and glyph 3 is an em square.
+    // there, glyph 2's 45 a quarter of it, and glyph 3 is an em square.
     // Glyph 4 draws glyph 2's rects, then groups nested one deeper than
     // the paint pipeline allows.
     let rects = |n: usize| r#"<rect x="0" y="-1000" width="409000" height="1000"/>"#.repeat(n);
@@ -1144,19 +1141,20 @@ fn heavy_pictures_strain_their_face() {
         "</g>".repeat(crate::paint::MAX_DEPTH + 1)
     );
     let instance = face(&[(b"SVG ", svg_table(&[(1, 4, document.as_bytes())]))]);
-    let strain = || instance.face().strain();
+    let strain = || instance.face().strain(Meter::Picture);
     let limit = crate::paint::max_work(STYLE.size);
-    let refused = 32 * (limit - limit / 4 * 3);
+    let drain = limit / 4 * 32;
+    let refused = 32 * limit - drain;
     picture(draw(&instance, 3).unwrap());
     assert_eq!(strain(), 0);
-    // A picture past three quarters of its limit strains its face by 32 a
-    // pixel operation past them, as counting without drawing counts.
+    // A picture past a quarter of its limit fills its face's strain by 32
+    // a pixel operation past it, as counting without drawing counts.
     picture(draw(&instance, 2).unwrap());
     let heavy = strain();
     let work = svg::picture_work(&instance, 2, &STYLE).unwrap().unwrap();
-    assert_eq!(heavy, 32 * (work - limit / 4 * 3));
+    assert_eq!(heavy, 32 * work - drain);
     assert!(heavy < refused, "{heavy}");
-    // One its work abandons, by all of its limit's last quarter.
+    // One its work abandons, by its limit.
     assert_eq!(
         draw(&instance, 1),
         Err(Error::Paint(crate::paint::Error::Work))
@@ -1168,14 +1166,16 @@ fn heavy_pictures_strain_their_face() {
         Err(Error::Paint(crate::paint::Error::Depth))
     );
     assert!(strain() - (heavy + refused) >= heavy);
-    instance.face().strain_by(crate::face::MAX_STRAIN);
+    instance
+        .face()
+        .strain_by(Meter::Picture, crate::face::MAX_STRAIN, 0);
     assert_eq!(draw(&instance, 3), Ok(Rendered::Notdef));
-    // A refusal for its size strains nothing.
+    // A refusal for its size, before any work, strains nothing.
     let wide = br#"<svg xmlns="http://www.w3.org/2000/svg">
         <rect id="glyph1" x="0" y="-1000" width="1000000" height="1000"/></svg>"#;
     let instance = face(&[(b"SVG ", svg_table(&[(1, 1, wide)]))]);
     assert!(draw(&instance, 1).is_err());
-    assert_eq!(instance.face().strain(), 0);
+    assert_eq!(instance.face().strain(Meter::Picture), 0);
 }
 
 #[test]

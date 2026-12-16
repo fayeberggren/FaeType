@@ -152,7 +152,7 @@ pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rend
             &mut work,
         )
         .map_err(error);
-    super::strain(instance.face(), style.size, work, drawn.as_ref().err());
+    super::strain(instance.face(), style.size, work);
     Ok(match drawn? {
         Some((picture, x, y, reads_foreground)) => Rendered::Picture(ColorPicture {
             picture,
