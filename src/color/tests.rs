@@ -1207,7 +1207,7 @@ fn heavy_pictures_strain_their_face() {
 fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
     use crate::bitmap::tests::jpeg_gray_of;
     use crate::face::{MAX_DECODED, MAX_STRAIN};
-    use crate::image::{Size, decode_work};
+    use crate::image::{Size, decode_work, read_work};
     use crate::svg::tests::data_uri;
     // Glyph 1 embeds a 2.304 × 2.048 photo, more pixels than a picture at
     // 16 px may take pixel operations; glyph 2 an 8 × 8 one.
@@ -1217,9 +1217,10 @@ fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
             data_uri("jpeg", jpeg)
         )
     };
+    let photo = jpeg_gray_of(2304, 2048);
     let document = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg">{}{}</svg>"#,
-        image(1, &jpeg_gray_of(2304, 2048)),
+        image(1, &photo),
         image(2, &jpeg_gray_of(8, 8))
     );
     let instance = face(&[(b"SVG ", svg_table(&[(1, 2, document.as_bytes())]))]);
@@ -1241,14 +1242,13 @@ fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
             .zip([128, 128, 128, 255])
             .all(|(a, e)| a.abs_diff(e) <= 1)
     );
-    let units = decode_work(
-        Size {
-            width: 2304,
-            height: 2048,
-        },
-        1,
-    );
-    assert_eq!(units, 2304 * 2048 * 17 / 16);
+    let size = Size {
+        width: 2304,
+        height: 2048,
+    };
+    let decoding = decode_work(&photo, true, size);
+    assert_eq!(decoding, 2304 * 2048 * 17 / 16);
+    let units = read_work(data_uri("jpeg", &photo).len()) + decoding;
     let past = 64 * (units - MAX_DECODED);
     assert_eq!(level(), past);
     assert_eq!(MAX_STRAIN.div_ceil(past), 6);

@@ -13,11 +13,11 @@
 //! most [`MAX_GLYPH_PIXELS`] decoded pixels and [`MAX_GLYPH_BYTES`] bytes
 //! of image data, so strikes sharing one record cannot multiply the work;
 //! an image that fails, passes a limit, or would scale past 4.096 pixels a
-//! side is skipped while the other strikes are still tried. The decoding
-//! work of the images a glyph tries ([`image::decode_work`]) goes into its
-//! face's decode level ([`crate::face::Meter::Decode`]). A glyph with
-//! records of which none decodes draws its outline, or when it has none,
-//! `.notdef` ([`Color`]).
+//! side is skipped while the other strikes are still tried. The reading
+//! and decoding work of the images a glyph tries ([`image::read_work`],
+//! [`image::decode_work`]) goes into its face's decode level
+//! ([`crate::face::Meter::Decode`]). A glyph with records of which none
+//! decodes draws its outline, or when it has none, `.notdef` ([`Color`]).
 //!
 //! [`coverage_glyph`] draws an `EBDT` glyph, in place of the outline, only
 //! at a strike's exact ppem and only while [`EmbeddedBitmap`] is on, its
@@ -281,9 +281,9 @@ struct Decoded {
 
 /// Decodes `data` as PNG or JPEG into the texture form, `None` when it
 /// fails, its size differs from `expected`, or it would pass `budget`,
-/// which it spends before decoding: its bytes, then its pixels and their
-/// decoding work. O(b + p) for b bytes and p pixels, and for a JPEG of s
-/// scans O(b + s × p).
+/// which it spends before decoding: its bytes and their reading work, then
+/// its pixels and their decoding work. O(b + p) for b bytes and p pixels,
+/// and for a JPEG of s scans O(b + s × p).
 fn decode(
     data: &[u8],
     jpeg: bool,
@@ -291,6 +291,7 @@ fn decode(
     budget: &mut Budget,
 ) -> Option<Decoded> {
     budget.bytes = budget.bytes.checked_sub(data.len() as u64)?;
+    budget.decoding += image::read_work(data.len());
     let size = if jpeg {
         jpeg::size(data)
     } else {
@@ -304,8 +305,7 @@ fn decode(
     }
     let pixels = u64::from(size.width) * u64::from(size.height);
     budget.pixels = budget.pixels.checked_sub(pixels)?;
-    let scans = if jpeg { jpeg::scans(data) } else { 0 };
-    budget.decoding += image::decode_work(size, scans);
+    budget.decoding += image::decode_work(data, jpeg, size);
     let mut out = vec![0; size.bytes()];
     let decoded: std::result::Result<image::Size, image::Error> = if jpeg {
         jpeg::decode(data, Form::Texture, &mut out)

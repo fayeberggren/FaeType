@@ -761,10 +761,9 @@ cannot make room for heavy ones. A COLR or SVG glyph's picture below
 took, its compilation's among them, and at most its limit, to the picture
 level, and lets out 32 for each of a quarter of the limit, or no more than
 it adds when it draws nothing. An SVG glyph or colour bitmap, at every size,
-adds 64 for each unit of its images' decoding work
-([Embedded images](#embedded-images)), which retires 65 to 440
-instructions, to the decode level, and lets out no more than it adds and at
-most 64 × 2²¹ (`face::MAX_DECODED`). No level
+adds 64 for each unit of its images' reading and decoding work
+([Embedded images](#embedded-images)) to the decode level, and lets out no
+more than it adds and at most 64 × 2²¹ (`face::MAX_DECODED`). No level
 falls below 0. Once one passes 2³⁰ (`face::MAX_STRAIN`) the face is hostile
 for good and logs one line: each glyph but `.notdef` then draws `.notdef`'s
 raster without its own outline being tried (`GlyphRaster::hostile`), a
@@ -780,14 +779,21 @@ glyph of dense points weighing just under the drain costs 2,7 × 10⁷
 instructions a raster at 16 px and 3,1 × 10⁷ at 64 px without filling the
 level, while one whose overlap test reaches its cap turns its face hostile
 after 144 rasters and 2,8 × 10⁹ instructions at 16 px, and after 29 and
-2,6 × 10⁹ at 64 px. A face's SVG glyphs and colour bitmaps likewise decode
-at most 2²¹ units each without filling the decode level: glyphs of a
-1.400 × 1.400 JPEG of noise at full quality take 9,1 × 10⁸ instructions of
-decoding each, 1,25 × 10⁹ an SVG glyph with its base64 text and 1,13 × 10⁹
-a bitmap with its scaling, while a 4.096 × 4.096 JPEG turns its face
-hostile at its second draw, after 9,6 × 10⁹ instructions in an SVG glyph
-and 1,15 × 10¹⁰ in a bitmap, and a 2.000 × 2.000 JPEG of 500 scans at its
-first, after 2,8 × 10¹⁰. Grid fitting's work is not weighed: under
+2,6 × 10⁹ at 64 px. A face's SVG glyphs and colour bitmaps likewise read
+and decode at most 2²¹ units each without filling the decode level: glyphs
+of 2 MB of empty deflate blocks, the heaviest data a byte measured, take
+1,2 × 10⁹ instructions each in a bitmap and 1,0 × 10⁹ in an SVG glyph with
+its base64 text, and glyphs of a 1.430 × 1.430 16-bit PNG converted through
+a `cHRM` matrix 2,4 × 10⁹ and 2,2 × 10⁹, without ever filling it. A
+1.400 × 1.400 JPEG of noise at full quality, 5,7 MB, turns its face hostile
+at its third draw, after 3,4 × 10⁹ instructions in a bitmap and 4,0 × 10⁹
+in an SVG glyph; a 4.096 × 4.096 JPEG at its first, after 5,8 × 10⁹ and
+5,0 × 10⁹; and a 2.000 × 2.000 JPEG of 500 scans at its first, after
+2,8 × 10¹⁰. One draw still takes what its limits allow before its level can
+react: 64 MiB of empty deflate blocks in a bitmap take 3,7 × 10¹⁰
+instructions and leave the face dead, and a 4.096 × 4.096 JPEG of 500 scans
+in an SVG glyph would take about 1,2 × 10¹¹, at the 6.937 a pixel measured
+at 2.000 × 2.000. Grid fitting's work is not weighed: under
 `Mode::Light` a glyph of 84.000 points that costs 2,4 × 10⁷ instructions
 unfitted at 16 px costs 5,4 × 10⁷. Pictures from 1.022 px, where real ones
 reach 0,63 of their limit, and the outline loads of `FaceInstance::extents`
@@ -800,10 +806,12 @@ keeps 1,5 or more under its drain at every size of the table below (glyphs
 1562 and 1563 of Handjet with every axis at an extreme), and the heaviest
 colour picture 1,5 or more under its drain. The largest image of a real
 colour bitmap font, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes a third
-of the decode drain; no real font's SVG glyph embeds an image, and Fontself,
-which makes bitmap SVG fonts, lets an author use 1.000 × 1.000 pixels at
-most, half the drain; and every glyph of the 17 colour bitmap and 4 SVG
-faces of the test data and the desktop's fonts, drawn three times at each
+of the decode drain with its 54.202 bytes; no real font's SVG glyph measured
+embeds an image, and Fontself, which makes bitmap SVG fonts, lets an author
+use 1.000 × 1.000 pixels at most, half the drain, within which its data
+fits, base64 text included, up to about 0,8 bytes of PNG a pixel; and every
+glyph of the 17 colour bitmap and 7 SVG faces of the test data, the
+desktop's fonts, and the Google Fonts families, drawn three times at each
 of 8, 16, 32, 64, and 256 px, and at 1.024 px too in faces of up to 500
 glyphs, leaves every level at 0. So no real font moves a level from 0,
 whatever it draws and however long.
@@ -1152,13 +1160,23 @@ decode or exceeds those limits is skipped while the rest draws. An SVG
 picture's images count toward its 64 MiB [paint limit](#paint-pipeline) as
 their headers declare them, before each decodes, whether it decodes or not,
 and whatever size the picture draws at; passing that limit abandons the
-whole picture. An image's decoding work is a unit for each pixel and a 16th
-more for each of a JPEG's scans, counted from its markers before it decodes
-(`image::decode_work`); an SVG glyph's or colour bitmap's goes into its
-face's decode level ([face strain](#rasterisation)), and an SVG glyph's not
-into its picture's pixel operations.
-Metadata, ICC profiles, and frames after the first have no effect,
-as [Codecs](codecs.md) ignores `iCCP`. Base64 decoding is O(input bytes).
+whole picture. An image's reading and decoding work counts in units
+(`image::read_work`, `image::decode_work`): 256 for each image tried and one
+for each byte of its data, an SVG image's whole `href` with its base64 text,
+whether it then decodes or not; and once its header passes, one for each
+pixel its decoder fills, a JPEG's padded to whole MCUs, and a 16th more a
+pixel for each of a JPEG's scans, both counted from its markers before it
+decodes (`jpeg::extent`). Of the inputs measured, a unit retires at most
+about 600 instructions (558 a byte of empty deflate blocks, 586 a pixel of
+a flat 16-bit interlaced PNG), or up to about 1.100 in a PNG whose `cHRM`
+primaries convert through a matrix, which encodes each channel of each
+pixel with `powf`. An SVG glyph's or
+colour bitmap's units go into its face's decode level
+([face strain](#rasterisation)), and none into a picture's pixel
+operations; a standalone SVG document's images are not metered, but only
+bounded by its picture's 64 MiB, at any size. Metadata, ICC profiles, and
+frames after the first have no effect, as [Codecs](codecs.md) ignores
+`iCCP`. Base64 decoding is O(input bytes).
 
 ## Unicode
 

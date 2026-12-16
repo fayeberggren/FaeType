@@ -31,12 +31,27 @@ impl Size {
     }
 }
 
-/// The work decoding an image of `size` takes, in units of about 65 to
-/// 440 instructions: one for each pixel, and a 16th more for each of a
-/// JPEG's `scans` ([`jpeg::scans`]; 0 for a PNG), each of which passes
-/// over every block it covers. O(1).
-pub fn decode_work(size: Size, scans: usize) -> u64 {
-    let pixels = u64::from(size.width) * u64::from(size.height);
+/// The work of reading `bytes` of image data, whether it then decodes or
+/// not, in the units [`decode_work`] counts: 256 for its set-up, and one
+/// for each byte, which its walks pass over. O(1).
+pub fn read_work(bytes: usize) -> u64 {
+    256 + bytes as u64
+}
+
+/// The work decoding `data`, a JPEG when `jpeg` and else a PNG, whose
+/// header declares `size`, takes beyond [`read_work`]: a unit for each
+/// pixel its decoder fills, a JPEG's padded to whole MCUs, and a 16th more
+/// a pixel for each of a JPEG's scans, each of which passes over every
+/// block it covers ([`jpeg::extent`]). With [`read_work`]'s, a unit
+/// retires at most about 600 instructions of every input measured, or
+/// about 1.100 in a PNG whose `cHRM` primaries convert through a matrix.
+/// O(bytes) for a JPEG, whose markers it walks, else O(1).
+pub fn decode_work(data: &[u8], jpeg: bool, size: Size) -> u64 {
+    let (pixels, scans) = if jpeg {
+        jpeg::extent(data)
+    } else {
+        (u64::from(size.width) * u64::from(size.height), 0)
+    };
     pixels.saturating_add(pixels.saturating_mul(scans as u64) / 16)
 }
 

@@ -460,9 +460,12 @@ fn caps_the_pixels_and_bytes_a_glyph_decodes() {
     assert!(decode(&data, false, None, &mut budget).is_some());
     assert_eq!(budget.pixels, 1);
     assert_eq!(budget.bytes, MAX_GLYPH_BYTES - data.len() as u64);
-    assert_eq!(budget.decoding, 4);
+    let read = crate::image::read_work(data.len());
+    assert_eq!(budget.decoding, read + 4);
+    // One refused for its pixels still takes the work of reading them.
     assert!(decode(&data, false, None, &mut budget).is_none());
     assert_eq!(budget.pixels, 1);
+    assert_eq!(budget.decoding, 2 * read + 4);
     // A failing decode spends its pixels too.
     let mut corrupt = data.clone();
     let at = corrupt.len() - 20;
@@ -481,6 +484,7 @@ fn caps_the_pixels_and_bytes_a_glyph_decodes() {
         ..unlimited
     };
     assert!(decode(&data, false, None, &mut budget).is_none());
+    assert_eq!(budget.decoding, 0);
     // Across strikes: a corrupt 4 × 4 image spends 16 pixels, leaving too
     // few for the 2 × 2 one of the next strike.
     let mut large = solid(4, 4, GREEN);
@@ -605,23 +609,22 @@ fn draws_sbix_png_jpeg_and_dupe_records_at_their_origins() {
 #[test]
 fn strains_the_face_by_the_decoding_past_max_decoded() {
     use crate::face::{MAX_DECODED, Meter};
-    use crate::image::{Size, decode_work};
+    use crate::image::{Size, decode_work, read_work};
     // Glyph 1 is a 2.304 × 2.048 photo, glyph 2 an 8 × 8 one.
+    let photo = jpeg_gray_of(2304, 2048);
     let mut records = vec![None; 8];
-    records[1] = record([0, 0], b"jpg ", jpeg_gray_of(2304, 2048));
+    records[1] = record([0, 0], b"jpg ", photo.clone());
     records[2] = record([0, 0], b"jpg ", jpeg_gray());
     let face = sbix_face(1, &[(20, records)]);
     let level = || face.strain(Meter::Decode);
     assert!(drawn(&face, 2, 20.0).is_some());
     assert_eq!(level(), 0);
     assert!(drawn(&face, 1, 20.0).is_some());
-    let units = decode_work(
-        Size {
-            width: 2304,
-            height: 2048,
-        },
-        1,
-    );
+    let size = Size {
+        width: 2304,
+        height: 2048,
+    };
+    let units = read_work(photo.len()) + decode_work(&photo, true, size);
     assert_eq!(level(), 64 * (units - MAX_DECODED));
 }
 

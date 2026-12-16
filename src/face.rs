@@ -407,10 +407,10 @@ impl Face {
         }
     }
 
-    /// Adds the `units` of decoding work an SVG glyph's or colour bitmap's
-    /// images took ([`crate::image::decode_work`]) to the face's
-    /// [`Meter::Decode`] level, 64 for each unit past [`MAX_DECODED`].
-    /// O(1).
+    /// Adds the `units` of reading and decoding work an SVG glyph's or
+    /// colour bitmap's images took ([`crate::image::read_work`],
+    /// [`crate::image::decode_work`]) to the face's [`Meter::Decode`]
+    /// level, 64 for each unit past [`MAX_DECODED`]. O(1).
     pub(crate) fn strain_decoding(&self, units: u64) {
         let past = units.saturating_sub(MAX_DECODED);
         self.strain_by(Meter::Decode, past.saturating_mul(64), 0);
@@ -697,15 +697,19 @@ const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 pub const MAX_FLATTENED: usize = 1 << 21;
 
 /// The level past which a face is hostile ([`Face::strain`]): 2³⁰ units
-/// of work beyond what the drains let out, about 3,5 × 10⁹ instructions.
+/// of work beyond what the drains let out, about 3,8 × 10⁹ instructions
+/// of rasters or pictures, and 2²⁴ units of decoding past
+/// [`MAX_DECODED`], up to about 10¹⁰ instructions, or 1,9 × 10¹⁰ in PNGs
+/// converted through a `cHRM` matrix ([`crate::image::decode_work`]).
 /// The face draws `.notdef` in place of every glyph from then on, and
 /// rasterises nothing once a level passes twice that, which only a
 /// `.notdef` heavier than its drain, or work already under way, can then
 /// add.
 pub const MAX_STRAIN: u64 = 1 << 30;
 
-/// What a face's levels meter ([`Face::strain`]), each in units of
-/// about 3,5 instructions, as fill work retires them.
+/// What a face's levels meter ([`Face::strain`]): rasters and pictures in
+/// units of about 3,5 instructions, as fill work retires them, and
+/// decoding in 64ths of [`crate::image::decode_work`]'s units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Meter {
     /// Each outline raster, glyph and `.notdef` fallback together, up to
@@ -720,7 +724,8 @@ pub enum Meter {
     /// ([`crate::color::render`]).
     Picture,
     /// Each SVG glyph or colour bitmap drawn, at every size: 64 for each
-    /// unit of its images' decoding work ([`crate::image::decode_work`]),
+    /// unit of its images' reading and decoding work
+    /// ([`crate::image::read_work`], [`crate::image::decode_work`]),
     /// letting out no more than that and at most 64 × [`MAX_DECODED`]
     /// ([`crate::color::svg::render`], [`crate::bitmap::color_glyph`]).
     Decode,
@@ -730,13 +735,15 @@ impl Meter {
     pub const ALL: [Meter; 3] = [Meter::Raster, Meter::Picture, Meter::Decode];
 }
 
-/// The decoding work each SVG glyph or colour bitmap drawn lets out of its
-/// face's [`Meter::Decode`] level: 2²¹ units, about 2 × 10⁶ pixels, so a
-/// face's images take at most about 9 × 10⁸ instructions of decoding a
-/// glyph without filling it. The largest image of every real font
+/// The reading and decoding work each SVG glyph or colour bitmap drawn
+/// lets out of its face's [`Meter::Decode`] level: 2²¹ units, so a face's
+/// images take at most about 1,3 × 10⁹ instructions a glyph without
+/// filling it, or 2,3 × 10⁹ in PNGs converted through a `cHRM` matrix
+/// ([`crate::image::decode_work`]). The largest image of every real font
 /// measured, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes a third of
-/// it, and the largest Fontself, which makes bitmap SVG fonts, lets an
-/// author use, 1.000 × 1.000 pixels, half.
+/// it; the largest Fontself, which makes bitmap SVG fonts, lets an author
+/// use, 1.000 × 1.000 pixels, takes half, and fits within it, base64 text
+/// included, up to about 0,8 bytes of PNG a pixel.
 pub const MAX_DECODED: u64 = 1 << 21;
 
 /// A face's states ([`Face::hostile`]): every glyph drawn; `.notdef` in

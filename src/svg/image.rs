@@ -8,7 +8,8 @@
 //! skipped. Each image's bytes, as its header declares them, count toward
 //! its picture's [`MEMORY`](crate::paint::MEMORY) before it decodes,
 //! whether it decodes or not, and passing that abandons the picture,
-//! whatever size it draws at; its decoding work
+//! whatever size it draws at. The work of reading its `href`, decoded or
+//! not ([`read_work`](crate::image::read_work)), and of decoding it
 //! ([`decode_work`](crate::image::decode_work)) goes into
 //! [`Compiler::decoding`], which an SVG glyph's face meters
 //! ([`crate::face::Meter::Decode`]), and not into the picture's pixel
@@ -104,18 +105,19 @@ impl Compiler<'_> {
         if let Some(image) = self.images.get(&node) {
             return Ok(image.clone());
         }
-        let source = self.tree.nodes[node]
-            .attribute(Attr::Href)
-            .and_then(data_uri);
-        let image = match source {
+        let href = self.tree.nodes[node].attribute(Attr::Href);
+        if let Some(href) = href {
+            let work = image::read_work(href.len());
+            self.decoding = self.decoding.saturating_add(work);
+        }
+        let image = match href.and_then(data_uri) {
             Some((jpeg, data)) => match header(jpeg, &data) {
                 Some(size) => {
                     self.image_bytes += size.bytes() as u64;
                     if self.image_bytes > paint::MEMORY {
                         return Err(Error::Paint(paint::Error::Memory));
                     }
-                    let scans = if jpeg { jpeg::scans(&data) } else { 0 };
-                    let work = image::decode_work(size, scans);
+                    let work = image::decode_work(&data, jpeg, size);
                     self.decoding = self.decoding.saturating_add(work);
                     decode(jpeg, &data, size).map(Arc::new)
                 }

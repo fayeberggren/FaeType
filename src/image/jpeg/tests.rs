@@ -248,6 +248,21 @@ fn chooses_the_color_space_as_libjpeg_turbo() {
 }
 
 #[test]
+fn extent_pads_the_frame_to_whole_mcus() {
+    let file = |width, height, components: &[(u8, u8)]| {
+        let mut file = vec![0xff, 0xd8];
+        push_segment(&mut file, 0xc0, &frame_body(width, height, components));
+        file.extend_from_slice(&[0xff, 0xd9]);
+        file
+    };
+    assert_eq!(extent(&file(9, 9, &[(1, 0x11)])), (16 * 16, 0));
+    // Four components sampled 4 × 4 fill 32 pixels across an image 1
+    // pixel wide.
+    let four = [(1, 0x44), (2, 0x44), (3, 0x44), (4, 0x44)];
+    assert_eq!(extent(&file(1, 4096, &four)), (32 * 4096, 0));
+}
+
+#[test]
 fn limits_scans_and_progressive_memory() {
     // Each refinement raises the DC coefficient's low bit, so the block is
     // 128 + 1/8 → 128.
@@ -258,8 +273,8 @@ fn limits_scans_and_progressive_memory() {
     assert_eq!(decoded(&refinement_scans(501)), Err(Error::LimitExceeded));
     // Counted without decoding, past stuffed bytes, up to one past the
     // limit.
-    assert_eq!(scans(&refinement_scans(7)), 7);
-    assert_eq!(scans(&refinement_scans(600)), MAX_SCANS + 1);
+    assert_eq!(extent(&refinement_scans(7)), (64, 7));
+    assert_eq!(extent(&refinement_scans(600)), (64, MAX_SCANS + 1));
     // 4.096 × 4.096 at 4:2:0 takes 48 MiB of coefficients; at 4:4:4,
     // 96 MiB.
     let mut frame = parse_frame(

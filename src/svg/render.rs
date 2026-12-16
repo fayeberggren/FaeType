@@ -134,8 +134,8 @@ pub(super) struct Compiler<'a> {
     /// [`STROKE_UNIT`] a unit, and the pixel operations of pattern tiles
     /// and filtered images drawn beforehand.
     pub work: u64,
-    /// The decoding work of the images tried so far, as their headers
-    /// declare them ([`crate::image::decode_work`]).
+    /// The reading and decoding work of the images tried so far
+    /// ([`crate::image::read_work`], [`crate::image::decode_work`]).
     pub decoding: u64,
     /// The device area filters regions are measured against.
     pub viewport_area: f64,
@@ -157,7 +157,7 @@ pub(crate) struct Spent {
     /// Its work against [`paint::max_work`] of its size
     /// ([`Compiler::work`]).
     pub work: u64,
-    /// Its images' decoding work ([`Compiler::decoding`]).
+    /// Its images' reading and decoding work ([`Compiler::decoding`]).
     pub decoding: u64,
 }
 
