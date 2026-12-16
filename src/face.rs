@@ -2031,6 +2031,33 @@ mod tests {
     }
 
     #[test]
+    fn a_flattening_past_its_size_s_point_cap_draws_notdef() {
+        // Glyph 2: ten copies of glyph 1's 2.000 arches, each a quadratic
+        // curve 1.000 units wide and 4.000 high, whose flattening at 16 px
+        // per em stays within MAX_FLATTENED but passes the cap there;
+        // .notdef a square.
+        let arches = vec![vec![(0, 0, true), (500, 4000, false), (1000, 0, true)]; 2000];
+        let xy = 0x0002;
+        let ten = composite(&vec![(1, xy, [0, 0], vec![]); 10]);
+        let face = instance(font_of(&[square(), simple_glyph(&arches, false), ten]));
+        let mut scratch = Scratch::default();
+        let at = [0.016, 0.0, 0.0, -0.016, 0.0, 0.0];
+        let mut polygons = Polygons::default();
+        assert!(face.polygons(2, at, &mut scratch, &mut polygons).is_ok());
+        let mut lines = Vec::new();
+        let (drawn, work) =
+            face.raster_lines(2, 16.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines);
+        assert!(matches!(drawn, Err(Error::Limit("flattened points"))));
+        assert_eq!(work.points, RasterWork::max_flattened(16.0) as u64);
+        // The raster draws .notdef's square in its place.
+        lines.clear();
+        let drawn = face
+            .raster(2, 16.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines)
+            .unwrap();
+        assert_eq!([drawn.raster.width, drawn.raster.height], [16, 16]);
+    }
+
+    #[test]
     fn a_fill_whose_strips_pass_the_size_limit_draws_notdef() {
         // Glyph 1: 2.560 squares of 10 units, 250 apart, overlap-flagged,
         // so supersampled: at 64 px per em each takes a 16 px tile of its
