@@ -22,9 +22,10 @@
 //!   which keys share a home differs between tables and processes and
 //!   cannot be chosen without the seed. Only a key part hashed without it, a
 //!   path's points, a face instance's coordinates, or bytes taken through
-//!   CRC-32C ([`Mix::bytes`]), can be made to collide, and then only the
-//!   probe bound limits it. No hash leaves the process, so each CPU may
-//!   take bytes its own way.
+//!   CRC-32C or a polynomial ([`Mix::bytes`]), can be made to collide, and
+//!   the polynomial's also on some edits of a text (`neon_polynomial`);
+//!   then only the probe bound limits it. No hash leaves the process, so
+//!   each CPU may take bytes its own way.
 //!
 //! A caller compares a key's bytes with [`same_bytes`].
 
@@ -95,46 +96,22 @@ fn short(bytes: &[u8]) -> u64 {
     }
 }
 
-/// `state` with `bytes` and their length folded in under `key`, as
-/// [`Mix::bytes`] takes them without the CRC32 instruction: their length,
-/// then 16 bytes a fold, the last one to 15 read as two words ([`tail`]),
-/// which with the length tell every byte apart. Out of line on AArch64,
-/// where only CPUs without the CRC extension, which ARMv8.1 requires,
-/// take it, and of words, not a [`Mix`], so that its call keeps a
-/// caller's hash in registers. O(n) for n bytes.
-#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.2"))))]
-#[cfg_attr(target_arch = "aarch64", inline(never))]
-fn fold_bytes(state: u64, key: u64, bytes: &[u8]) -> u64 {
-    let mut state = fold(state ^ bytes.len() as u64, key);
-    let mut chunks = bytes.chunks_exact(16);
-    for chunk in &mut chunks {
-        let (a, b) = chunk.split_at(8);
-        state = fold(state ^ word(a), key ^ word(b));
-    }
-    let [a, b] = tail(chunks.remainder());
-    fold(state ^ a, key ^ b)
-}
-
-/// The CRC-32C of `bytes` read as words, eight bytes each: of 64 bytes or
-/// more, 64 a step, the last step overlapping the one before when their
-/// length is not a multiple of 64, so that a step's own instructions are
-/// few and a tail costs at most one step; of 8 to 63, a word a step, the
-/// last word overlapping the one before when their length is not a
-/// multiple of 8; and of fewer than 8, one word ([`short`]). With the
-/// length, the words tell every byte apart, eight bytes an instruction,
-/// `crc`, under half a fold's instructions per byte. CRC is linear, so an
-/// adversary can make texts collide whatever the seed; the table's bound
-/// on probes makes that cost them misses, as for any key part that holds a
-/// fixed-seed hash. O(n) for n bytes.
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "sse4.2"),
-    target_arch = "aarch64"
-))]
-#[inline(always)]
-fn crc_words(bytes: &[u8], crc: impl Fn(u64, u64) -> u64) -> u64 {
+/// The CRC-32C of `bytes` read as words, eight bytes each, through SSE4.2's
+/// CRC32 instruction: of 64 bytes or more, 64 a step, the last step
+/// overlapping the one before when their length is not a multiple of 64,
+/// so that a step's own instructions are few and a tail costs at most one
+/// step; of 8 to 63, a word a step, the last word overlapping the one
+/// before when their length is not a multiple of 8; and of fewer than 8,
+/// one word ([`short`]). With the length, the words tell every byte apart,
+/// eight bytes an instruction, under half a fold's instructions per byte.
+/// CRC is linear, so an adversary can make texts collide whatever the
+/// seed; the table's bound on probes makes that cost them misses, as for
+/// any key part that holds a fixed-seed hash. O(n) for n bytes.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+#[target_feature(enable = "sse4.2")]
+fn crc32c(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::_mm_crc32_u64 as crc;
     let n = bytes.len();
-    // Plain loops, which every caller inlines, as the CRC32 instructions
-    // inline only into code built for them.
     let step = |mut state, step: &[u8]| {
         for at in (0..64).step_by(8) {
             state = crc(state, word(&step[at..at + 8]));
@@ -164,29 +141,98 @@ fn crc_words(bytes: &[u8], crc: impl Fn(u64, u64) -> u64) -> u64 {
     state
 }
 
-/// [`crc_words`] through SSE4.2's CRC32 instruction. O(n) for n bytes.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
-#[target_feature(enable = "sse4.2")]
-fn crc32c(bytes: &[u8]) -> u64 {
-    crc_words(bytes, |state, word| {
-        std::arch::x86_64::_mm_crc32_u64(state, word)
-    })
-}
+/// The factor of [`neon_polynomial`]: odd, so that a product by it keeps a
+/// change of a lane a change, and 2³² over the golden ratio.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const FACTOR: u32 = 0x9E37_79B9;
 
-/// [`crc_words`] through AArch64's CRC32CX instruction, of the CRC
-/// extension, which ARMv8.1 and later require and ARMv8.0 CPUs may have.
-/// O(n) for n bytes.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "crc")]
-#[inline]
-fn crc32c(bytes: &[u8]) -> u64 {
-    crc_words(bytes, |state, word| {
-        u64::from(std::arch::aarch64::__crc32cd(state as u32, word))
-    })
+/// `bytes` and their length as a polynomial in [`FACTOR`], lane by lane
+/// modulo 2³² in NEON: the bytes read as vectors of four little-endian
+/// 32-bit lanes, the first vector the constant term and each next one the
+/// term of the next power, then the length, a word in each half. Of
+/// 64 bytes or more, four vectors a step, each into a sum of its own in
+/// powers of [`FACTOR`]⁴, the sums then joined; then a vector a step, the
+/// last overlapping the one before when the length is not a multiple of
+/// 16; of fewer than 16, one vector of two words ([`tail`]). A step adds
+/// each vector times the power it reaches, which the step then raises, so
+/// that its sums stay in place: a 64-byte step is its loads, four
+/// multiply-adds, and a multiply. No byte is read twice at one place of a
+/// vector, where a change of its top bit would add 2³¹ times an odd power
+/// twice, which cancels; so every vector read has a power of its own, by
+/// which a change of one of its bytes stays a change, and with the length,
+/// the lanes tell every byte apart.
+///
+/// The polynomial is linear and unseeded, so texts can be made to collide
+/// whatever the seed, and some edits of a text collide as they come: a
+/// change d of a lane's top byte adds d × 2²⁴ times its power, of which
+/// only the power's low 8 bits count, so two such changes at one place of
+/// vectors k apart cancel where d × ([`FACTOR`]ᵏ − 1) is a multiple of
+/// 2⁸, as for a letter's case changed one way in one vector and the other
+/// way in another (d = ±0x20, any k) or two bytes swapped 32 vectors
+/// apart. Each such text costs a miss, never another text's entry, and
+/// the probe bound limits them.
+///
+/// Inline in every caller, as a call would make a cache's lookup keep its
+/// values on the stack around it. O(n) for n bytes.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn neon_polynomial(bytes: &[u8]) -> [u64; 2] {
+    use std::arch::aarch64::*;
+    let n = bytes.len();
+    // SAFETY: the build enables NEON, as the `cfg` above checks, so every
+    // CPU it runs on has it, and each load reads the 16 or 64 bytes of the
+    // array it is given, at any alignment.
+    unsafe {
+        let factor = vdupq_n_u32(FACTOR);
+        let load16 = |x: &[u8]| {
+            let x: &[u8; 16] = x.try_into().expect("16");
+            vreinterpretq_u32_u8(vld1q_u8(x.as_ptr()))
+        };
+        // The sum so far, the power the next vector reaches, and the bytes
+        // after those summed.
+        let (mut lanes, mut power, rest) = if n < 16 {
+            let [a, b] = tail(bytes);
+            let words = vcombine_u64(vcreate_u64(a), vcreate_u64(b));
+            (vreinterpretq_u32_u64(words), factor, &[][..])
+        } else if n < 64 {
+            (load16(&bytes[..16]), factor, &bytes[16..])
+        } else {
+            let load64 = |x: &[u8]| {
+                let x: &[u8; 64] = x.try_into().expect("64");
+                let x = vld1q_u8_x4(x.as_ptr());
+                [x.0, x.1, x.2, x.3].map(|x| vreinterpretq_u32_u8(x))
+            };
+            let factor4 = vdupq_n_u32(FACTOR.wrapping_pow(4));
+            let mut steps = bytes.chunks_exact(64);
+            let mut sums = load64(steps.next().expect("64 bytes"));
+            let mut power = factor4;
+            for step in &mut steps {
+                for (sum, x) in sums.iter_mut().zip(load64(step)) {
+                    *sum = vmlaq_u32(*sum, x, power);
+                }
+                power = vmulq_u32(power, factor4);
+            }
+            let [a, b, c, d] = sums;
+            let joined = vmlaq_u32(a, vmlaq_u32(b, vmlaq_u32(c, d, factor), factor), factor);
+            (joined, power, steps.remainder())
+        };
+        let mut vectors = rest.chunks_exact(16);
+        for vector in &mut vectors {
+            lanes = vmlaq_u32(lanes, load16(vector), power);
+            power = vmulq_u32(power, factor);
+        }
+        if !vectors.remainder().is_empty() {
+            lanes = vmlaq_u32(lanes, load16(&bytes[n - 16..]), power);
+            power = vmulq_u32(power, factor);
+        }
+        let length = vreinterpretq_u32_u64(vdupq_n_u64(n as u64));
+        let words = vreinterpretq_u64_u32(vmlaq_u32(lanes, length, power));
+        [vgetq_lane_u64::<0>(words), vgetq_lane_u64::<1>(words)]
+    }
 }
 
 /// Whether `a` and `b` hold the same bytes, as `a == b` tells: on AArch64
-/// in NEON ([`same_bytes_neon`]), where the C library's comparison, which
+/// in NEON (`same_bytes_neon`), where the C library's comparison, which
 /// `==` calls, takes more instructions a byte. O(n) for n bytes.
 #[inline]
 pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -257,16 +303,10 @@ fn same_bytes_neon(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
-/// A table's random seed, and on AArch64 whether the CPU has the CRC
-/// extension, detected with the seed, so that every hash under it takes
-/// bytes one way ([`Mix::bytes`]). Its `Debug` form leaves the seed out, so
-/// that a log of a cache does not tell which keys collide.
+/// A table's random seed. Its `Debug` form leaves the seed out, so that a
+/// log of a cache does not tell which keys collide.
 #[derive(Clone, Copy)]
-pub struct Seed {
-    words: [u64; 2],
-    #[cfg(target_arch = "aarch64")]
-    crc: bool,
-}
+pub struct Seed([u64; 2]);
 
 impl Seed {
     /// A seed from a new `RandomState`, whose keys the standard library
@@ -274,43 +314,22 @@ impl Seed {
     /// per state. O(1).
     pub fn new() -> Seed {
         let state = RandomState::new();
-        Seed::of([state.hash_one(0u64), state.hash_one(1u64)])
+        Seed([state.hash_one(0u64), state.hash_one(1u64)])
     }
 
     /// The seed `words`, for tests: a second word equal to the `b` of a
     /// hash's last [`Mix::pair`] makes that hash 0, whatever came before.
     #[cfg(test)]
     pub fn fixed(words: [u64; 2]) -> Seed {
-        Seed::of(words)
-    }
-
-    /// The seed `words`, with the CRC extension detected on AArch64. O(1).
-    fn of(words: [u64; 2]) -> Seed {
-        Seed {
-            words,
-            #[cfg(target_arch = "aarch64")]
-            crc: std::arch::is_aarch64_feature_detected!("crc"),
-        }
+        Seed(words)
     }
 
     /// A hash under this seed, nothing folded in yet.
     pub fn mix(&self) -> Mix {
         Mix {
-            state: self.words[0],
-            key: self.words[1],
-            #[cfg(target_arch = "aarch64")]
-            crc: self.crc,
+            state: self.0[0],
+            key: self.0[1],
         }
-    }
-
-    /// Whether the CPU has AArch64's CRC extension, as the seed found,
-    /// which [`Mix::bytes`] then takes bytes through: code built for it,
-    /// `#[target_feature(enable = "crc")]`, takes the instructions in
-    /// place, rather than through a call, around which the code would keep
-    /// its values on the stack.
-    #[cfg(target_arch = "aarch64")]
-    pub fn crc(&self) -> bool {
-        self.crc
     }
 }
 
@@ -341,9 +360,6 @@ impl BuildHasher for Seed {
 pub struct Mix {
     state: u64,
     key: u64,
-    /// The seed's finding of the CRC extension.
-    #[cfg(target_arch = "aarch64")]
-    crc: bool,
 }
 
 impl Mix {
@@ -352,10 +368,10 @@ impl Mix {
         self.state = fold(self.state ^ a, self.key ^ b);
     }
 
-    /// Folds in `bytes` and their length: through [`crc32c`] on x86-64 with
-    /// SSE4.2 and on AArch64 CPUs with the CRC extension, as the seed
-    /// found ([`Mix::crc_bytes`]), else through [`fold_bytes`]. Inline, so
-    /// that a caller's hash keeps its state in registers. O(n) for n bytes.
+    /// Folds in `bytes` and their length: through `crc32c` on x86-64 with
+    /// SSE4.2, as a polynomial (`neon_polynomial`) on AArch64 with NEON,
+    /// else through folds (`Mix::fold_bytes`). Inline, so that a caller's
+    /// hash keeps its state in registers. O(n) for n bytes.
     #[inline(always)]
     pub fn bytes(&mut self, bytes: &[u8]) {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
@@ -365,26 +381,39 @@ impl Mix {
             let crc = unsafe { crc32c(bytes) };
             self.pair(crc, bytes.len() as u64);
         }
-        #[cfg(target_arch = "aarch64")]
-        if self.crc {
-            // SAFETY: the CPU has the CRC extension, as the seed detected.
-            unsafe { self.crc_bytes(bytes) };
-            return;
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
-            self.state = fold_bytes(self.state, self.key, bytes);
+            let [a, b] = neon_polynomial(bytes);
+            self.pair(a, b);
         }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse4.2"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
+        self.fold_bytes(bytes);
     }
 
-    /// [`Mix::bytes`] of a seed that found AArch64's CRC extension: the
-    /// same hash, which code built for the extension ([`Seed::crc`]) takes
-    /// in place, without the check of the seed's finding. O(n) for n bytes.
-    #[cfg(target_arch = "aarch64")]
-    #[target_feature(enable = "crc")]
-    #[inline]
-    pub fn crc_bytes(&mut self, bytes: &[u8]) {
-        self.pair(crc32c(bytes), bytes.len() as u64);
+    /// [`Mix::bytes`] without the CRC32 instruction or NEON: their length,
+    /// then 16 bytes a fold, the last one to 15 read as two words
+    /// ([`tail`]), which with the length tell every byte apart. O(n) for n
+    /// bytes.
+    #[cfg(any(
+        test,
+        not(any(
+            all(target_arch = "x86_64", target_feature = "sse4.2"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        ))
+    ))]
+    fn fold_bytes(&mut self, bytes: &[u8]) {
+        let key = self.key;
+        let mut state = fold(self.state ^ bytes.len() as u64, key);
+        let mut chunks = bytes.chunks_exact(16);
+        for chunk in &mut chunks {
+            let (a, b) = chunk.split_at(8);
+            state = fold(state ^ word(a), key ^ word(b));
+        }
+        let [a, b] = tail(chunks.remainder());
+        self.state = fold(state ^ a, key ^ b);
     }
 
     /// The hash. O(1).
@@ -824,12 +853,13 @@ mod tests {
     }
 
     /// Every slice of a text hashes apart from every other, through the
-    /// CRC32 instruction where the CPU has it and through folds, slices of
-    /// 64 bytes and more included, which the CRC takes a step at a time.
+    /// CRC32 instruction or NEON where the build has them and through
+    /// folds, slices of 64 bytes and more included, which the CRC and NEON
+    /// take a step at a time.
     #[test]
     fn mixes_tell_lengths_and_bytes_apart() {
         mix_tells_bytes_apart(|mix, bytes| mix.bytes(bytes));
-        mix_tells_bytes_apart(|mix, bytes| mix.state = fold_bytes(mix.state, mix.key, bytes));
+        mix_tells_bytes_apart(|mix, bytes| mix.fold_bytes(bytes));
     }
 
     fn mix_tells_bytes_apart(take: impl Fn(&mut Mix, &[u8])) {
@@ -859,20 +889,13 @@ mod tests {
         assert_ne!(mix.finish(), of(text));
     }
 
-    /// The CRC32 instructions take every word of [`crc_words`] once, in
-    /// order: their hash of bytes of every length to 300 is the bitwise
-    /// CRC-32C, reflected and without inversions, of the bytes of its
-    /// steps, the last overlapping the one before.
-    #[cfg(any(
-        all(target_arch = "x86_64", target_feature = "sse4.2"),
-        target_arch = "aarch64"
-    ))]
+    /// The CRC32 instructions take every word of [`crc32c`] once, in order:
+    /// their hash of bytes of every length to 300 is the bitwise CRC-32C,
+    /// reflected and without inversions, of the bytes of its steps, the
+    /// last overlapping the one before.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
     #[test]
     fn crc_takes_every_word_in_order() {
-        #[cfg(target_arch = "aarch64")]
-        if !std::arch::is_aarch64_feature_detected!("crc") {
-            return;
-        }
         let reference = |words: &[u64]| {
             let mut crc = 0u32;
             for byte in words.iter().flat_map(|word| word.to_le_bytes()) {
@@ -900,9 +923,62 @@ mod tests {
                 }
                 steps.concat().chunks_exact(8).map(word).collect()
             };
-            // SAFETY: the build enables SSE4.2, or the CPU has the CRC
-            // extension, as checked above.
+            // SAFETY: the build enables SSE4.2, as the `cfg` above checks.
             assert_eq!(unsafe { crc32c(bytes) }, reference(&words), "{n} bytes");
+        }
+    }
+
+    /// NEON takes every vector of [`neon_polynomial`] once, in order: its
+    /// lanes of bytes of every length to 300 are the polynomial's, taken a
+    /// vector at a time in scalar arithmetic, the last vector overlapping
+    /// the one before; and a change of any one byte, by 1 or of its top
+    /// bit, changes them.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_takes_every_vector_in_order() {
+        let reference = |bytes: &[u8]| {
+            let n = bytes.len();
+            let mut vectors: Vec<[u8; 16]> = Vec::new();
+            if n < 16 {
+                let [a, b] = tail(bytes);
+                let mut vector = [0; 16];
+                vector[..8].copy_from_slice(&a.to_le_bytes());
+                vector[8..].copy_from_slice(&b.to_le_bytes());
+                vectors.push(vector);
+            } else {
+                let mut chunks = bytes.chunks_exact(16);
+                vectors.extend((&mut chunks).map(|chunk| <[u8; 16]>::try_from(chunk).expect("16")));
+                if !chunks.remainder().is_empty() {
+                    vectors.push(bytes[n - 16..].try_into().expect("16"));
+                }
+            }
+            let mut length = [0; 16];
+            length[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            length[8..].copy_from_slice(&(n as u64).to_le_bytes());
+            vectors.push(length);
+            let mut lanes = [0u32; 4];
+            let mut power = 1u32;
+            for vector in &vectors {
+                for (lane, at) in lanes.iter_mut().zip((0..16).step_by(4)) {
+                    let term = u32::from_le_bytes(vector[at..at + 4].try_into().expect("4"));
+                    *lane = lane.wrapping_add(term.wrapping_mul(power));
+                }
+                power = power.wrapping_mul(FACTOR);
+            }
+            let word = |at: usize| u64::from(lanes[at]) | u64::from(lanes[at + 1]) << 32;
+            [word(0), word(2)]
+        };
+        let mut bytes: Vec<u8> = values(10).take(300).map(|value| value as u8).collect();
+        for n in 0..=bytes.len() {
+            let lanes = neon_polynomial(&bytes[..n]);
+            assert_eq!(lanes, reference(&bytes[..n]), "{n} bytes");
+            for at in 0..n {
+                for change in [1, 0x80] {
+                    bytes[at] ^= change;
+                    assert_ne!(neon_polynomial(&bytes[..n]), lanes, "{n} bytes, {at}");
+                    bytes[at] ^= change;
+                }
+            }
         }
     }
 

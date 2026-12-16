@@ -615,7 +615,7 @@ over one, which truncates it in place, cannot fault the process with
 The standard library has no memory mapping or inotify, so discovery and the
 [shared cache](#shared-cache) declare the C library's `mmap`, `munmap`,
 `inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` through `extern "C"`. These calls,
-the [SIMD kernels](#simd-kernels)' loads, stores, and dispatch, the lookup hash's CRC32 instructions (SSE4.2, AArch64's CRC extension) with the calls that choose them, and the NEON comparison of a cached key's bytes are FæType's only `unsafe` code, each block with its safety comment; parsing
+the [SIMD kernels](#simd-kernels)' loads, stores, and dispatch, the lookup hash's call to the SSE4.2 CRC32 instruction, and its NEON polynomial and comparison of a cached key's bytes on AArch64, are FæType's only `unsafe` code, each block with its safety comment; parsing
 stays safe.
 
 ## Shared cache
