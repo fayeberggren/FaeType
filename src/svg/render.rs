@@ -72,6 +72,9 @@ pub(super) struct Compiled {
     /// The work its compilation spent against [`paint::MAX_WORK`]
     /// ([`Compiler::work`]).
     pub work: u64,
+    /// The fills of its strokes, wherever they draw, when [`compile`]
+    /// keeps them; else empty.
+    pub strokes: Vec<Op>,
 }
 
 /// Device pixels painted, `[x0, y0, x1, y1]`, `None` for none.
@@ -143,11 +146,14 @@ pub(super) struct Compiler<'a> {
     bboxes: HashMap<(usize, u64, u64), Option<[f64; 4]>>,
     /// The elements whose bounding box is being computed.
     measuring: Vec<usize>,
+    /// The fills of the strokes compiled so far, when kept.
+    strokes: Option<Vec<Op>>,
 }
 
 /// Compiles `document` from `root` under `transform`, for a picture drawn
-/// at `size` ([`paint::execute`]). O(e + s + c) for e elements and s path
-/// segments drawn and c compiled bytes.
+/// at `size` ([`paint::execute`]), keeping a copy of its strokes' fills
+/// when `strokes` is set. O(e + s + c) for e elements and s path segments
+/// drawn and c compiled bytes.
 pub(super) fn compile(
     document: &SvgDocument,
     context: &Context,
@@ -155,6 +161,7 @@ pub(super) fn compile(
     transform: &Affine,
     viewport_area: f64,
     size: f32,
+    strokes: bool,
 ) -> Result<Compiled, Error> {
     let tree = &document.tree;
     let mut compiler = Compiler {
@@ -174,6 +181,7 @@ pub(super) fn compile(
         size,
         bboxes: HashMap::new(),
         measuring: Vec::new(),
+        strokes: strokes.then(Vec::new),
     };
     let initial = Style::initial(context);
     let node = &tree.nodes[0];
@@ -183,6 +191,7 @@ pub(super) fn compile(
             ops: Vec::new(),
             extent: None,
             work: 0,
+            strokes: Vec::new(),
         });
     }
     let extent = match root {
@@ -206,6 +215,7 @@ pub(super) fn compile(
         ops: compiler.ops,
         extent,
         work: compiler.work,
+        strokes: compiler.strokes.unwrap_or_default(),
     })
 }
 
@@ -1042,10 +1052,14 @@ impl<'a> Compiler<'a> {
             && let Some((shape, bounds)) =
                 self.stroke_shape(&commands, &stroke_style, &state.transform)?
         {
-            self.emit(Op::Fill {
+            let op = Op::Fill {
                 shape: Some(shape),
                 paint,
-            })?;
+            };
+            if let Some(strokes) = &mut self.strokes {
+                strokes.push(op.clone());
+            }
+            self.emit(op)?;
             extent = union(extent, Some(bounds));
         }
         Ok(extent)

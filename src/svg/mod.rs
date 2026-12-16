@@ -200,6 +200,32 @@ impl SvgDocument {
     /// ([`paint::max_fill_work`]). O(e + s + o × p) for e elements and s
     /// path segments drawn, and o ops each covering p pixels.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
+        let (compiled, size) = self.compile_document(transform, area, false)?;
+        let (picture, _) =
+            paint::execute_spent(&compiled.ops, area, Space::Srgb, size, compiled.work)?;
+        Ok(picture)
+    }
+
+    /// The most fill work any stroke of the document takes as
+    /// [`SvgDocument::render`] draws it, each counted within the device
+    /// pixels `area` as [`paint::fill_work`] counts, wherever it draws,
+    /// without drawing the picture: 0 when it strokes nothing, and the
+    /// limit's [`Error`] when the compilation passes one. O(as for
+    /// `render`'s compilation, and each stroke's points and lines).
+    pub fn stroke_work(&self, transform: &Affine, area: Raster) -> Result<u64, Error> {
+        let (compiled, _) = self.compile_document(transform, area, true)?;
+        Ok(paint::fill_work(&compiled.strokes, area))
+    }
+
+    /// The document compiled as [`SvgDocument::render`] draws it into
+    /// `area`, with its strokes' fills kept when `strokes` is set, and
+    /// the size it draws at. O(as for `render`'s compilation).
+    fn compile_document(
+        &self,
+        transform: &Affine,
+        area: Raster,
+        strokes: bool,
+    ) -> Result<(render::Compiled, f32), Error> {
         let context = Context {
             palette: Vec::new(),
             foreground: [0.0, 0.0, 0.0, 1.0],
@@ -209,10 +235,8 @@ impl SvgDocument {
         let viewport = f64::from(area.width) * f64::from(area.height);
         let size = area.width.max(area.height) as f32;
         let root = render::Root::Document;
-        let compiled = render::compile(self, &context, root, transform, viewport, size)?;
-        let (picture, _) =
-            paint::execute_spent(&compiled.ops, area, Space::Srgb, size, compiled.work)?;
-        Ok(picture)
+        let compiled = render::compile(self, &context, root, transform, viewport, size, strokes)?;
+        Ok((compiled, size))
     }
 
     /// Whether the document has a drawable element with id `id`. O(1)
@@ -264,6 +288,7 @@ impl SvgDocument {
             transform,
             viewport,
             size,
+            false,
         )?;
         let Some([x0, y0, x1, y1]) = compiled.extent else {
             return Ok(None);

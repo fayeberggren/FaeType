@@ -732,9 +732,10 @@ before any job runs; at 16 px per em a raster just within the limit takes about
 path nothing ([Failure modes](#failure-modes)), as either draws nothing past
 2²⁰ px a side, and a paint fill abandons its picture, whose 2³⁰ pixel
 operations take these counts too. The heaviest glyph, stroke, and COLR fill or
-clip of the test data's real fonts keep these margins under their limits
-(strokes of every glyph's outline, 1/25 em wide with round joins, at the
-glyph's size):
+clip of the test data's real fonts, and the heaviest stroke of resvg's test
+documents, keep these margins under their limits (strokes of every glyph's
+outline, 1/25 em wide with round joins, at the glyph's size; each document
+drawn with its longer side at the size):
 
 | Size, px | 8 | 16 | 32 | 64 | 256 | 1.024 | 4.096 |
 |---|---|---|---|---|---|---|---|
@@ -743,11 +744,15 @@ glyph's size):
 | Stroke, against 4 × the glyph limit | 6,5 | 8,0 | 9,1 | 9,2 | 8,8 | 6,8 | 5,5 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 25,3 | 8,6 | 11,3 |
+| SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 12,1 | 6,1 |
 
 A COLR fill's work grows with s² until its picture passes 4.096 px a side, so
 the check also draws at 2.048, 3.072, and 3.584 px, keeping 5,8; 4,8; and 4,8.
 Against its picture's 2³⁰, the smaller limit there, the heaviest keeps 4,0 at
-3.584 px and 7,5 at 4.096.
+3.584 px and 7,5 at 4.096. An SVG stroke always supersamples and resolves every
+cell of its bounds, so the frame most of resvg's documents stroke around the
+whole picture takes 16 units a pixel, 266.379.648 at 4.096 px: a margin of 4,0
+against the picture's 2³⁰ there, which the picture's other work shares.
 
 The GPU executor is the batch format and the accumulation and resolve compute
 kernels as SPIR-V 1.5 modules, with their buffer bindings, workgroup sizes,

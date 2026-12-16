@@ -688,6 +688,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             &crate::paint::IDENTITY,
             400.0,
             20.0,
+            false,
         )
         .unwrap()
         .work
@@ -951,6 +952,35 @@ fn unresolved_palette_variables_without_fallbacks_are_unset() {
         .unwrap()
         .unwrap();
     assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);
+}
+
+#[test]
+fn measures_the_fill_work_of_strokes_alone() {
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: 16,
+    };
+    let work = |body: &str| {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">{body}</svg>"#
+        );
+        SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT)
+            .unwrap()
+            .stroke_work(&crate::paint::IDENTITY, area)
+            .unwrap()
+    };
+    assert_eq!(work(r#"<rect width="16" height="16"/>"#), 0);
+    // A stroked frame supersamples and resolves every cell of its bounds,
+    // 16 units for each of its 16 × 16 pixels, besides its lines' walks;
+    // the fill under it is not counted.
+    let frame = work(r#"<rect x="1" y="1" width="14" height="14" fill="none" stroke="black"/>"#);
+    assert!(frame > 16 * 16 * 16, "{frame}");
+    assert_eq!(
+        work(r#"<rect x="1" y="1" width="14" height="14" stroke="black"/>"#),
+        frame
+    );
 }
 
 #[test]

@@ -26,8 +26,14 @@
 //! fails the suite. Set `SVG_DIFFS` to a directory to write each
 //! failure's reference and rendering there as PPM files.
 //!
+//! **Strokes.** Every runnable document that strokes, drawn with its
+//! longer side at each of [`STROKE_SIZES`] pixels, must keep each
+//! stroke's fill work within [`paint::max_fill_work`] of that size /
+//! [`STROKE_MARGIN`] ([`SvgDocument::stroke_work`]), so the limit keeps
+//! that margin over real documents.
+//!
 //! The suite prints one line per category and one per exclusion reason,
-//! and "not run" without its data.
+//! the least stroke margin at each size, and "not run" without its data.
 
 mod common;
 
@@ -36,13 +42,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use faetype::color::{Rendered, Style, render};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::image::{Form, color, png};
+use faetype::paint;
 use faetype::raster::Raster;
-use faetype::svg::{Limits, SvgDocument};
+use faetype::svg::{Error, Limits, SvgDocument};
 
 use common::number;
 
@@ -693,6 +701,122 @@ fn check(svg: &Path, png: &Path, diffs: Option<&Path>, name: &str) -> Outcome {
     }
 }
 
+/// The sizes, in pixels on a document's longer side, its strokes are
+/// measured at: the margin table's (`docs/design.md`, Rasterisation).
+const STROKE_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
+
+/// The margin every stroke's fill work keeps under its limit: the least
+/// is 4,0, at 4.096 px against the picture's [`paint::MAX_WORK`].
+const STROKE_MARGIN: u64 = 4;
+
+/// The greatest share of [`paint::max_fill_work`] a stroke takes at each
+/// of [`STROKE_SIZES`], in 2⁻²⁰, and where.
+type Heaviest = [(u64, String); STROKE_SIZES.len()];
+
+/// What the stroke check found: the checks passed, the strokes over
+/// their margin and the documents abandoned at a limit strokes are
+/// charged against, the documents abandoned at another limit, which
+/// leaves their strokes unmeasured, and the heaviest stroke at each size.
+#[derive(Default)]
+struct Strokes {
+    passed: usize,
+    failed: Vec<String>,
+    unmeasured: Vec<String>,
+    heaviest: Heaviest,
+}
+
+/// The strokes of each of `documents`, named, drawn with their longer
+/// side at each of [`STROKE_SIZES`] pixels, within the smaller of
+/// [`paint::max_fill_work`] of the size and [`paint::MAX_WORK`] /
+/// [`STROKE_MARGIN`], the documents shared among the CPUs. O(d × z × c)
+/// for d documents, z sizes, and c, a compilation's and its strokes'
+/// count's cost.
+fn strokes(documents: &[(String, PathBuf)]) -> Strokes {
+    let next = AtomicUsize::new(0);
+    let merged = Mutex::new(Strokes::default());
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut own = Strokes::default();
+                while let Some((name, path)) = documents.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let bytes = fs::read(path).unwrap_or_default();
+                    let Ok(document) = SvgDocument::parse(&bytes, &Limits::DEFAULT) else {
+                        continue;
+                    };
+                    let [w, h] = document.size();
+                    for (k, &size) in STROKE_SIZES.iter().enumerate() {
+                        let scale = f64::from(size) / w.max(h);
+                        let side = |v: f64| ((v * scale).round() as u32).max(1);
+                        let (width, height) = (side(w), side(h));
+                        let transform = [
+                            f64::from(width) / w,
+                            0.0,
+                            0.0,
+                            f64::from(height) / h,
+                            0.0,
+                            0.0,
+                        ];
+                        let area = Raster {
+                            x: 0,
+                            y: 0,
+                            width,
+                            height,
+                        };
+                        let at = || format!("{name} at {} px", number(size));
+                        let work = match document.stroke_work(&transform, area) {
+                            Ok(work) => work,
+                            Err(error @ Error::Paint(paint::Error::Fill | paint::Error::Work)) => {
+                                own.failed.push(format!("{}: {error}", at()));
+                                continue;
+                            }
+                            Err(error) => {
+                                own.unmeasured.push(format!("{}: {error}", at()));
+                                continue;
+                            }
+                        };
+                        let fill_limit = paint::max_fill_work(size);
+                        let share = ((u128::from(work) << 20) / u128::from(fill_limit)) as u64;
+                        let candidate = (
+                            share,
+                            format!("{}: {} of {}", at(), number(work), number(fill_limit)),
+                        );
+                        if candidate > own.heaviest[k] {
+                            own.heaviest[k] = candidate;
+                        }
+                        let limit = fill_limit.min(paint::MAX_WORK);
+                        if work <= limit / STROKE_MARGIN {
+                            own.passed += 1;
+                        } else {
+                            own.failed.push(format!(
+                                "{}: a stroke of {}, against {}",
+                                at(),
+                                number(work),
+                                number(limit)
+                            ));
+                        }
+                    }
+                }
+                let mut merged = merged.lock().unwrap();
+                merged.passed += own.passed;
+                merged.failed.extend(own.failed);
+                merged.unmeasured.extend(own.unmeasured);
+                for (all, one) in merged.heaviest.iter_mut().zip(own.heaviest) {
+                    if one > *all {
+                        *all = one;
+                    }
+                }
+            });
+        }
+    });
+    let mut found = merged.into_inner().unwrap();
+    found.failed.sort();
+    found.unmeasured.sort();
+    found
+}
+
 /// Whether the 3 × 3 neighbourhood of pixel (`x`, `y`) of premultiplied
 /// `pixels` spans more than [`STEP`] in a channel. O(1).
 fn on_edge(pixels: &[u8], width: usize, height: usize, x: usize, y: usize) -> bool {
@@ -908,6 +1032,7 @@ fn main() -> ExitCode {
         })
         .collect();
     let mut runnable = Vec::new();
+    let mut stroking = Vec::new();
     for (name, category, path) in &jobs {
         let entry = categories.entry(category.clone()).or_default();
         let prefixed = format!("{name}/");
@@ -945,6 +1070,9 @@ fn main() -> ExitCode {
             entry[5] += 1;
             *reasons.entry(reason).or_default() += 1;
             continue;
+        }
+        if text.contains("stroke") {
+            stroking.push((name.clone(), path.clone()));
         }
         runnable.push((name.clone(), category.clone(), path.clone()));
     }
@@ -1049,11 +1177,31 @@ fn main() -> ExitCode {
         number(totals[4]),
         number(totals[5])
     );
+    let strokes = strokes(&stroking);
+    println!(
+        "svg: strokes: {} passed, {} failed, {} unmeasured",
+        number(strokes.passed),
+        number(strokes.failed.len()),
+        number(strokes.unmeasured.len())
+    );
+    for (share, what) in &strokes.heaviest {
+        let margin = f64::from(1 << 20) / (*share).max(1) as f64;
+        println!(
+            "svg: strokes: the heaviest stroke keeps a margin of {} ({what})",
+            number(format_args!("{margin:.1}"))
+        );
+    }
+    for document in &strokes.unmeasured {
+        println!("svg: strokes: unmeasured: {document}");
+    }
+    for failure in &strokes.failed {
+        println!("svg: strokes: failed: {failure}");
+    }
     let opentype_failures = opentype();
     for failure in &opentype_failures {
         println!("svg: failed: {failure}");
     }
-    if failures.is_empty() && opentype_failures.is_empty() {
+    if failures.is_empty() && strokes.failed.is_empty() && opentype_failures.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
