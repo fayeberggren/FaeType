@@ -1187,14 +1187,23 @@ fn the_picture_limit_scales_with_its_size() {
 #[test]
 fn pictures_draw_into_straight_images_within_a_shared_budget() {
     let ops = [fill(Paint::Solid([1.0, 0.5, 0.0, 0.5]))];
-    let (image, work) = execute_image(&ops, area(2, 1), Space::Srgb, SIZE, 10).unwrap();
+    let mut work = 10;
+    let image = execute_image(&ops, area(2, 1), Space::Srgb, SIZE, &mut work).unwrap();
     assert_eq!((image.width(), image.height()), (2, 1));
     assert_eq!(image.pixels, [255, 128, 0, 128, 255, 128, 0, 128]);
     // The 10 spent, the image's own 2 pixels, and the fill's 2.
     assert_eq!(work, 14);
     // Work already spent counts against the picture's limit.
-    let spent = execute_spent(&ops, area(2, 1), Space::Srgb, SIZE, MAX_WORK - 1);
-    assert_eq!(spent.map(|(_, work)| work), Err(Error::Work));
+    let mut spent = MAX_WORK - 1;
+    let drawn = execute_spent(&ops, area(2, 1), Space::Srgb, SIZE, &mut spent);
+    assert_eq!(drawn.map(|_| ()), Err(Error::Work));
+    // A refused picture still adds what it took: its own 2 pixels and the
+    // fill's 2 before an unbalanced pop.
+    let mut spent = 0;
+    let unbalanced = [ops[0].clone(), Op::Pop];
+    let drawn = execute_spent(&unbalanced, area(2, 1), Space::Srgb, SIZE, &mut spent);
+    assert_eq!(drawn.map(|_| ()), Err(Error::Unbalanced));
+    assert_eq!(spent, 4);
 }
 
 #[test]
@@ -1254,9 +1263,9 @@ fn counting_takes_the_work_drawing_takes() {
     ];
     for space in [Space::Linear, Space::Srgb] {
         for spent in [0, 1000] {
-            let drawn = execute_spent(&ops, area(48, 40), space, 32.0, spent).map(|(_, w)| w);
-            assert!(drawn.is_ok());
-            assert_eq!(work(&ops, area(48, 40), space, 32.0, spent), drawn);
+            let mut drawn = spent;
+            assert!(execute_spent(&ops, area(48, 40), space, 32.0, &mut drawn).is_ok());
+            assert_eq!(work(&ops, area(48, 40), space, 32.0, spent), Ok(drawn));
         }
     }
     // Counting stops at the limits drawing stops at.
@@ -1265,8 +1274,9 @@ fn counting_takes_the_work_drawing_takes() {
         work(&ops, area(48, 40), Space::Linear, 32.0, spent),
         Err(Error::Work)
     );
+    let mut drawn = spent;
     assert_eq!(
-        execute_spent(&ops, area(48, 40), Space::Linear, 32.0, spent).map(|(_, w)| w),
+        execute_spent(&ops, area(48, 40), Space::Linear, 32.0, &mut drawn).map(|_| ()),
         Err(Error::Work)
     );
 }

@@ -132,12 +132,15 @@ fn gunzip(data: &[u8], limit: usize) -> Option<Vec<u8>> {
 /// Draws the SVG presentation of `glyph` of `instance` in `style`:
 /// [`Rendered::Absent`] when the face has no `SVG ` table, no record holds
 /// the glyph, its document does not parse, or it has no element
-/// `glyph<N>`. O(r + as for [`SvgDocument::render`]) for the table's r
-/// records, which it checks again, after the document's first parse.
+/// `glyph<N>`. The work it took, also when refused, strains the face
+/// ([`crate::face::Face::strain`]). O(r + as for
+/// [`SvgDocument::render`]) for the table's r records, which it checks
+/// again, after the document's first parse.
 pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rendered, Error> {
     let Some(element) = element(instance, glyph, style) else {
         return Ok(Rendered::Absent);
     };
+    let mut work = 0;
     let drawn = element
         .document
         .render_element(
@@ -146,9 +149,11 @@ pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rend
             element.palette,
             style.foreground,
             &element.transform,
+            &mut work,
         )
-        .map_err(error)?;
-    Ok(match drawn {
+        .map_err(error);
+    super::strain(instance.face(), style.size, work, drawn.as_ref().err());
+    Ok(match drawn? {
         Some((picture, x, y, reads_foreground)) => Rendered::Picture(ColorPicture {
             picture,
             x,

@@ -674,27 +674,26 @@ struct Executor {
 /// area's pixels first, within [`max_work`] of it. O(ops × covered
 /// pixels).
 pub fn execute(ops: &[Op], area: Raster, space: Space, size: f32) -> Result<Picture, Error> {
-    execute_spent(ops, area, space, size, 0).map(|(picture, _)| picture)
+    execute_spent(ops, area, space, size, &mut 0)
 }
 
 /// [`execute`] for a picture whose drawing has already taken `spent` of
 /// its [`max_work`] of `size` in pixel operations, as an SVG's
-/// compilation does, returning the operations taken in all. O(ops ×
-/// covered pixels).
+/// compilation does, adding those it takes to `spent`, also when it
+/// fails. O(ops × covered pixels).
 pub fn execute_spent(
     ops: &[Op],
     area: Raster,
     space: Space,
     size: f32,
-    spent: u64,
-) -> Result<(Picture, u64), Error> {
-    let (root, work) = run(ops, area, space, size, spent, true)?;
-    let picture = Picture {
+    spent: &mut u64,
+) -> Result<Picture, Error> {
+    let root = run(ops, area, space, size, spent, true)?;
+    Ok(Picture {
         width: area.width,
         height: area.height,
         pixels: encode(&root.pixels, space),
-    };
-    Ok((picture, work))
+    })
 }
 
 /// [`execute_spent`] into an [`Image`], straight sRGB-encoded RGBA8, for
@@ -705,9 +704,9 @@ pub fn execute_image(
     area: Raster,
     space: Space,
     size: f32,
-    spent: u64,
-) -> Result<(Image, u64), Error> {
-    let (root, work) = run(ops, area, space, size, spent, true)?;
+    spent: &mut u64,
+) -> Result<Image, Error> {
+    let root = run(ops, area, space, size, spent, true)?;
     let mut pixels = Vec::with_capacity(root.pixels.len() * 4);
     for &[r, g, b, a] in &root.pixels {
         let a = fraction(a);
@@ -725,8 +724,7 @@ pub fn execute_image(
         pixels.extend(color);
         pixels.push((a * 255.0).round() as u8);
     }
-    let image = Image::new(area.width, area.height, pixels).ok_or(Error::Size)?;
-    Ok((image, work))
+    Image::new(area.width, area.height, pixels).ok_or(Error::Size)
 }
 
 /// The pixel operations [`execute_spent`] takes over `ops`, counted as it
@@ -737,27 +735,28 @@ pub fn execute_image(
 /// pixels of each layer, the root's among them, and each filter's pixel
 /// operations.
 pub fn work(ops: &[Op], area: Raster, space: Space, size: f32, spent: u64) -> Result<u64, Error> {
-    run(ops, area, space, size, spent, false).map(|(_, work)| work)
+    let mut work = spent;
+    run(ops, area, space, size, &mut work, false).map(|_| work)
 }
 
 /// Runs `ops` into the root layer over `area`, drawn at `size` as for
-/// [`execute`], `spent` pixel operations already taken, returning it and
-/// the operations taken in all; unless `draw` is set, only counting them
-/// ([`work`]). O(ops × covered pixels).
+/// [`execute`], adding the pixel operations it takes to `spent`, also
+/// when it fails, and returns the layer; unless `draw` is set, only
+/// counting them ([`work`]). O(ops × covered pixels).
 fn run(
     ops: &[Op],
     area: Raster,
     space: Space,
     size: f32,
-    spent: u64,
+    spent: &mut u64,
     draw: bool,
-) -> Result<(Layer, u64), Error> {
+) -> Result<Layer, Error> {
     if area.width > MAX_SIDE || area.height > MAX_SIDE {
         return Err(Error::Size);
     }
     let limit = max_work(size);
-    let work = spent.saturating_add(u64::from(area.width) * u64::from(area.height));
-    if work > limit {
+    *spent = spent.saturating_add(u64::from(area.width) * u64::from(area.height));
+    if *spent > limit {
         return Err(Error::Work);
     }
     let extent = Bounds::of(area);
@@ -765,41 +764,15 @@ fn run(
         space,
         layers: vec![Layer::new(extent, Role::Root)],
         live: image_bytes(ops),
-        work,
+        work: *spent,
         limit,
         fill_limit: max_fill_work(size),
         raster: Rasterizer::default(),
         draw,
     };
-    if executor.live > MEMORY {
-        return Err(Error::Memory);
-    }
-    let mut depth = 0;
-    for op in ops {
-        match op {
-            Op::Fill { shape, paint } => executor.fill(shape.as_ref(), paint)?,
-            Op::Push(group) => {
-                depth += 1;
-                if depth > MAX_DEPTH {
-                    return Err(Error::Depth);
-                }
-                executor.push(group)?;
-            }
-            Op::Mask(kind) => executor.mask(*kind)?,
-            Op::Pop => {
-                if depth == 0 {
-                    return Err(Error::Unbalanced);
-                }
-                depth -= 1;
-                executor.pop()?;
-            }
-        }
-    }
-    if executor.layers.len() != 1 {
-        return Err(Error::Unbalanced);
-    }
-    let root = executor.layers.pop().expect("the root layer");
-    Ok((root, executor.work))
+    let root = executor.run(ops);
+    *spent = executor.work;
+    root
 }
 
 /// The bytes of the distinct images `ops` draw. O(n log n) for n image
@@ -821,6 +794,39 @@ fn image_bytes(ops: &[Op]) -> u64 {
 }
 
 impl Executor {
+    /// Runs `ops` over the root layer and returns it. O(ops × covered
+    /// pixels).
+    fn run(&mut self, ops: &[Op]) -> Result<Layer, Error> {
+        if self.live > MEMORY {
+            return Err(Error::Memory);
+        }
+        let mut depth = 0;
+        for op in ops {
+            match op {
+                Op::Fill { shape, paint } => self.fill(shape.as_ref(), paint)?,
+                Op::Push(group) => {
+                    depth += 1;
+                    if depth > MAX_DEPTH {
+                        return Err(Error::Depth);
+                    }
+                    self.push(group)?;
+                }
+                Op::Mask(kind) => self.mask(*kind)?,
+                Op::Pop => {
+                    if depth == 0 {
+                        return Err(Error::Unbalanced);
+                    }
+                    depth -= 1;
+                    self.pop()?;
+                }
+            }
+        }
+        if self.layers.len() != 1 {
+            return Err(Error::Unbalanced);
+        }
+        Ok(self.layers.pop().expect("the root layer"))
+    }
+
     fn top(&mut self) -> &mut Layer {
         self.layers.last_mut().expect("the root layer")
     }

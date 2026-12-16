@@ -98,7 +98,8 @@ pub enum Drawn {
 /// A glyph's outline coverage the atlas lacks, as [`GlyphCache::glyph`]
 /// reports it: the [`Key::Glyph`] of the glyph whose outline draws, the
 /// glyph asked for or, for a colour glyph whose bitmaps fail without an
-/// outline, `.notdef`.
+/// outline and for any glyph of a hostile face
+/// ([`crate::face::Face::strain`]), `.notdef`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outline(Key);
 
@@ -162,8 +163,10 @@ impl GlyphCache {
     /// `.notdef`'s, under `.notdef`'s key; one that paints nothing draws
     /// nothing; and the cache remembers each such fallback by the glyph's
     /// coverage key, at most `FALLBACKS` of them, so its picture is not
-    /// attempted again meanwhile. A bitmap is placed at the whole pixel
-    /// nearest its position. The entry the atlas holds is drawn
+    /// attempted again meanwhile. A hostile face ([`Face::strain`]) draws
+    /// `.notdef`'s coverage in place of each glyph the cache does not
+    /// already hold, under `.notdef`'s key. A bitmap is placed at the
+    /// whole pixel nearest its position. The entry the atlas holds is drawn
     /// ([`Drawn::Entry`]), and an image kept beside the pages is drawn
     /// again, or moved into a new entry when it fits one and an insertion
     /// gives it a slot; a picture or bitmap drawn is inserted for the
@@ -233,8 +236,8 @@ impl GlyphCache {
             }
         }
         let offset = offset(phase);
-        let mut drawn = glyph;
-        if formats.color {
+        let mut drawn = if face.hostile() { 0 } else { glyph };
+        if formats.color && drawn == glyph {
             let fallen = match self.fallback(&own) {
                 Some(fallen) => Some(fallen),
                 None => {
@@ -340,7 +343,11 @@ impl GlyphCache {
     /// for the caller to fill from them ([`Drawn::Rasterise`]); or, past
     /// [`MAX_ENTRY`] a side or with every coverage page full and used this
     /// frame, its strips and spans in `scratch` ([`Drawn::Strips`]),
-    /// `lines` left as it was. `create` adds pages, as for
+    /// `lines` left as it was; so is `.notdef` drawn in its place because
+    /// the face turned hostile since [`GlyphCache::glyph`] reported it
+    /// ([`crate::face::GlyphRaster::hostile`]), which takes no entry under
+    /// the glyph's key, the next frame finding `.notdef`'s own. `create`
+    /// adds pages, as for
     /// [`GlyphCache::insert`]. O(as for [`FaceInstance::raster`] and an
     /// insertion, and for building strips when no page has room).
     pub fn outline(
@@ -372,7 +379,12 @@ impl GlyphCache {
             let origin = [raster.x, raster.y];
             let key = outline.0.clone();
             let (width, height) = (raster.width, raster.height);
-            if let Some(slot) = self.insert(key, Kind::Coverage, width, height, origin, create) {
+            let slot = if drawn.hostile {
+                None
+            } else {
+                self.insert(key, Kind::Coverage, width, height, origin, create)
+            };
+            if let Some(slot) = slot {
                 return Drawn::Rasterise {
                     slot,
                     lines: start..lines.len(),

@@ -681,7 +681,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             reads_foreground: Default::default(),
         };
         let root = render::Root::Document;
-        render::compile(
+        let (compiled, work) = render::compile(
             &document,
             &context,
             root,
@@ -689,8 +689,8 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             400.0,
             size,
             false,
-        )
-        .map(|compiled| compiled.work)
+        );
+        compiled.map(|_| work)
     };
     // At 1.024 px the picture may take all of its 2³⁰.
     let work = |body: &str| compile(body, 1024.0).unwrap();
@@ -891,12 +891,12 @@ fn opentype_documents_ignore_switch_and_links_and_read_palettes() {
     let palette = vec![Some([0.0, 0.0, 1.0, 1.0]), Some([0.0, 1.0, 0.0, 1.0])];
     let identity = crate::paint::IDENTITY;
     let (p, x, y, _) = document
-        .render_element("glyph1", 20.0, palette, [0.0; 4], &identity)
+        .render_element("glyph1", 20.0, palette, [0.0; 4], &identity, &mut 0)
         .unwrap()
         .unwrap();
     assert_eq!((x, y, p.width, p.height), (10, 0, 5, 5));
     assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);
-    let other = document.render_element("glyph2", 20.0, Vec::new(), [0.0; 4], &identity);
+    let other = document.render_element("glyph2", 20.0, Vec::new(), [0.0; 4], &identity, &mut 0);
     assert_eq!(other, Ok(None));
 }
 
@@ -958,7 +958,7 @@ fn unresolved_palette_variables_without_fallbacks_are_unset() {
     let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
     let identity = crate::paint::IDENTITY;
     let (p, ..) = document
-        .render_element("glyph1", 20.0, vec![None], [0.0; 4], &identity)
+        .render_element("glyph1", 20.0, vec![None], [0.0; 4], &identity, &mut 0)
         .unwrap()
         .unwrap();
     assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);

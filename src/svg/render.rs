@@ -69,9 +69,6 @@ pub(super) struct Compiled {
     pub ops: Vec<Op>,
     /// The device pixels it may paint, `[x0, y0, x1, y1]`.
     pub extent: Extent,
-    /// The work its compilation spent against [`paint::max_work`] of
-    /// its size ([`Compiler::work`]).
-    pub work: u64,
     /// The fills of its strokes, wherever they draw, when [`compile`]
     /// keeps them; else empty.
     pub strokes: Vec<Op>,
@@ -154,8 +151,10 @@ pub(super) struct Compiler<'a> {
 
 /// Compiles `document` from `root` under `transform`, for a picture drawn
 /// at `size` ([`paint::execute`]), keeping a copy of its strokes' fills
-/// when `strokes` is set. O(e + s + c) for e elements and s path segments
-/// drawn and c compiled bytes.
+/// when `strokes` is set; and the work it spent against
+/// [`paint::max_work`] of that size ([`Compiler::work`]), also when it
+/// fails. O(e + s + c) for e elements and s path segments drawn and c
+/// compiled bytes.
 pub(super) fn compile(
     document: &SvgDocument,
     context: &Context,
@@ -164,7 +163,7 @@ pub(super) fn compile(
     viewport_area: f64,
     size: f32,
     strokes: bool,
-) -> Result<Compiled, Error> {
+) -> (Result<Compiled, Error>, u64) {
     let tree = &document.tree;
     let mut compiler = Compiler {
         tree,
@@ -189,36 +188,36 @@ pub(super) fn compile(
     let node = &tree.nodes[0];
     let style = initial.child(&node.style, false, context);
     if !transform.iter().all(|v| v.is_finite()) {
-        return Ok(Compiled {
+        let empty = Compiled {
             ops: Vec::new(),
             extent: None,
-            work: 0,
             strokes: Vec::new(),
-        });
+        };
+        return (Ok(empty), 0);
     }
     let extent = match root {
         Root::Document => {
             let size = document.size();
             compiler.root(&style, transform, size, |c, style, state| {
                 c.composite(0, style, state, |c, state| c.children(0, style, state))
-            })?
+            })
         }
         // The root as the glyph's element draws as itself, unclipped.
         Root::Element(0, em) => compiler.root(&style, transform, [em, em], |c, style, state| {
             c.composite(0, style, state, |c, state| c.children(0, style, state))
-        })?,
+        }),
         Root::Element(target, em) => {
             compiler.root(&style, transform, [em, em], |c, style, state| {
                 c.reference(target, None, style, state, (None, None))
-            })?
+            })
         }
     };
-    Ok(Compiled {
+    let compiled = extent.map(|extent| Compiled {
         ops: compiler.ops,
         extent,
-        work: compiler.work,
         strokes: compiler.strokes.unwrap_or_default(),
-    })
+    });
+    (compiled, compiler.work)
 }
 
 /// The counts of elements and path segments drawing `start` takes once
@@ -1479,9 +1478,7 @@ impl<'a> Compiler<'a> {
             width: (i64::from(x1) - i64::from(x0)) as u32,
             height: (i64::from(y1) - i64::from(y0)) as u32,
         };
-        let (image, work) =
-            paint::execute_image(ops, area, paint::Space::Srgb, self.size, self.work)?;
-        self.work = work;
+        let image = paint::execute_image(ops, area, paint::Space::Srgb, self.size, &mut self.work)?;
         self.image_bytes += u64::from(image.width()) * u64::from(image.height()) * 4;
         if self.image_bytes > paint::MEMORY {
             return Err(Error::Paint(paint::Error::Memory));

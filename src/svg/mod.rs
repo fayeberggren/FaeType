@@ -202,10 +202,15 @@ impl SvgDocument {
     /// ([`paint::max_work`]). O(e + s + o × p) for e elements and s
     /// path segments drawn, and o ops each covering p pixels.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
-        let (compiled, size) = self.compile_document(transform, area, false)?;
-        let (picture, _) =
-            paint::execute_spent(&compiled.ops, area, Space::Srgb, size, compiled.work)?;
-        Ok(picture)
+        let mut work = 0;
+        let (compiled, size) = self.compile_document(transform, area, false, &mut work)?;
+        Ok(paint::execute_spent(
+            &compiled.ops,
+            area,
+            Space::Srgb,
+            size,
+            &mut work,
+        )?)
     }
 
     /// The most fill work any stroke of the document takes as
@@ -215,7 +220,7 @@ impl SvgDocument {
     /// limit's [`Error`] when the compilation passes one. O(as for
     /// `render`'s compilation, and each stroke's points and lines).
     pub fn stroke_work(&self, transform: &Affine, area: Raster) -> Result<u64, Error> {
-        let (compiled, _) = self.compile_document(transform, area, true)?;
+        let (compiled, _) = self.compile_document(transform, area, true, &mut 0)?;
         Ok(paint::fill_work(&compiled.strokes, area))
     }
 
@@ -226,24 +231,21 @@ impl SvgDocument {
     /// O(as for `render`'s compilation, and each shape's points, lines, and
     /// pixels).
     pub fn picture_work(&self, transform: &Affine, area: Raster) -> Result<u64, Error> {
-        let (compiled, size) = self.compile_document(transform, area, false)?;
-        Ok(paint::work(
-            &compiled.ops,
-            area,
-            Space::Srgb,
-            size,
-            compiled.work,
-        )?)
+        let mut work = 0;
+        let (compiled, size) = self.compile_document(transform, area, false, &mut work)?;
+        Ok(paint::work(&compiled.ops, area, Space::Srgb, size, work)?)
     }
 
     /// The document compiled as [`SvgDocument::render`] draws it into
     /// `area`, with its strokes' fills kept when `strokes` is set, and
-    /// the size it draws at. O(as for `render`'s compilation).
+    /// the size it draws at; the compilation's work into `work`, also when
+    /// it fails. O(as for `render`'s compilation).
     fn compile_document(
         &self,
         transform: &Affine,
         area: Raster,
         strokes: bool,
+        work: &mut u64,
     ) -> Result<(render::Compiled, f32), Error> {
         let context = Context {
             palette: Vec::new(),
@@ -254,8 +256,10 @@ impl SvgDocument {
         let viewport = f64::from(area.width) * f64::from(area.height);
         let size = area.width.max(area.height) as f32;
         let root = render::Root::Document;
-        let compiled = render::compile(self, &context, root, transform, viewport, size, strokes)?;
-        Ok((compiled, size))
+        let (compiled, spent) =
+            render::compile(self, &context, root, transform, viewport, size, strokes);
+        *work = spent;
+        Ok((compiled?, size))
     }
 
     /// Whether the document has a drawable element with id `id`. O(1)
@@ -275,7 +279,9 @@ impl SvgDocument {
     /// size's picture limit ([`paint::max_work`]). Returns the picture,
     /// the device pixel of its top-left corner, and whether a
     /// `currentColor` resolved to the text colour, or `None` when there is
-    /// no such element or it draws nothing. O(as for `render`).
+    /// no such element or it draws nothing; the pixel operations it took,
+    /// its compilation's among them, go into `work`, also when it fails.
+    /// O(as for `render`).
     pub(crate) fn render_element(
         &self,
         id: &str,
@@ -283,14 +289,14 @@ impl SvgDocument {
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
         transform: &Affine,
+        work: &mut u64,
     ) -> Result<Option<(Picture, i32, i32, bool)>, Error> {
         let Some((compiled, area, size, reads_foreground)) =
-            self.compile_element(id, em, palette, foreground, transform)?
+            self.compile_element(id, em, palette, foreground, transform, work)?
         else {
             return Ok(None);
         };
-        let (picture, _) =
-            paint::execute_spent(&compiled.ops, area, Space::Srgb, size, compiled.work)?;
+        let picture = paint::execute_spent(&compiled.ops, area, Space::Srgb, size, work)?;
         Ok(Some((picture, area.x, area.y, reads_foreground)))
     }
 
@@ -308,8 +314,9 @@ impl SvgDocument {
         foreground: paint::Color,
         transform: &Affine,
     ) -> Result<Option<u64>, Error> {
+        let mut work = 0;
         let Some((compiled, area, size, _)) =
-            self.compile_element(id, em, palette, foreground, transform)?
+            self.compile_element(id, em, palette, foreground, transform, &mut work)?
         else {
             return Ok(None);
         };
@@ -318,15 +325,15 @@ impl SvgDocument {
             area,
             Space::Srgb,
             size,
-            compiled.work,
+            work,
         )?))
     }
 
     /// The element compiled as [`SvgDocument::render_element`] draws it,
     /// the device pixels it paints, the size it draws at, and whether a
     /// `currentColor` resolved to the text colour; `None` when there is no
-    /// such element or it paints no pixel. O(as for `render`'s
-    /// compilation).
+    /// such element or it paints no pixel; its work into `work`, also when
+    /// it fails. O(as for `render`'s compilation).
     fn compile_element(
         &self,
         id: &str,
@@ -334,6 +341,7 @@ impl SvgDocument {
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
         transform: &Affine,
+        work: &mut u64,
     ) -> Result<Option<(render::Compiled, Raster, f32, bool)>, Error> {
         let Some(node) = self.tree.by_id(id) else {
             return Ok(None);
@@ -352,7 +360,7 @@ impl SvgDocument {
             * (transform[2] * transform[2] + transform[3] * transform[3]).sqrt();
         let viewport = em * em * s;
         let size = viewport.sqrt() as f32;
-        let compiled = render::compile(
+        let (compiled, spent) = render::compile(
             self,
             &context,
             render::Root::Element(node, em),
@@ -360,7 +368,9 @@ impl SvgDocument {
             viewport,
             size,
             false,
-        )?;
+        );
+        *work = spent;
+        let compiled = compiled?;
         let Some([x0, y0, x1, y1]) = compiled.extent else {
             return Ok(None);
         };
