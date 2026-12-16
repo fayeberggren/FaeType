@@ -1631,7 +1631,7 @@ impl RasterBatch {
     /// into a `width` × `height` image under `rule`, supersampled when
     /// `supersample`, from `winding`, in the last sequence or, when that
     /// would pass the scratch, a new one; returns its index. A line within
-    /// the job's rows goes to [`RasterBatch::lines`] as it is, and one that
+    /// the job's rows goes to [`RasterBatch::lines`], moved, and one that
     /// reaches past them to [`RasterBatch::walks`] clipped to them, unless
     /// horizontal. Each line lies within [`MAX_EXTENT`] along
     /// both axes, as [`push_line`] splits them: the executors' arithmetic
@@ -1874,8 +1874,8 @@ pub struct CpuRasterizer {
 
 impl CpuRasterizer {
     /// Fills job `index` of `batch` into `out`, its `height` rows each
-    /// `stride` bytes apart, `width` bytes of coverage each. O(c + p) for c
-    /// cells crossed and p raster pixels.
+    /// `stride` bytes apart, `width` bytes of coverage each. O(l + c + p)
+    /// for l lines and walks, c cells crossed, and p raster pixels.
     pub fn job(&mut self, batch: &RasterBatch, index: usize, out: &mut [u8], stride: usize) {
         let job = &batch.jobs[index];
         let lines = &batch.lines[job.lines.start as usize..job.lines.end as usize];
@@ -1965,8 +1965,8 @@ impl CpuRasterizer {
     }
 
     /// Accumulates `lines`, each walked whole ([`Walk::whole`]), and
-    /// `walks` into `job`'s cells and resolves them into `out`. O(c + p)
-    /// for c cells crossed and p raster pixels.
+    /// `walks` into `job`'s cells and resolves them into `out`. O(l + c +
+    /// p) for l lines and walks, c cells crossed, and p raster pixels.
     #[inline(always)]
     fn run(&mut self, job: &Job, lines: &[Line], walks: &[Walk], out: &mut [u8], stride: usize) {
         let cells_per_row = job.stride() as i32;

@@ -1,8 +1,8 @@
 //! The GPU executor's coverage kernels (`docs/design.md`, Rasterisation),
 //! as SPIR-V 1.5 compute modules for Vulkan, written with the kernel
-//! builder: accumulation, one invocation per walk, adding each cell's area
-//! and cover with atomic integer adds, and resolution, one invocation per
-//! coverage row, writing four 8-bit values per word. Both read a
+//! builder: accumulation, one invocation per line or walk, adding each
+//! cell's area and cover with atomic integer adds, and resolution, one
+//! invocation per coverage row, writing four 8-bit values per word. Both read a
 //! [`RasterBatch`]'s words and the scratch, and give the CPU executor's
 //! integer results ([`super::accumulate`], [`super::resolve`]) value for
 //! value, so their coverage equals

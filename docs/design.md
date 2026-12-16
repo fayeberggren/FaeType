@@ -753,8 +753,9 @@ The GPU executor is the batch format and the accumulation and resolve compute
 kernels as SPIR-V 1.5 modules, with their buffer bindings, workgroup sizes,
 and dispatch counts per sequence. `RasterBatch` holds a frame's jobs, their
 lines and walks, and sequences, each sequence within the 16 MiB scratch
-(`raster::SCRATCH`): a line within its job's rows as it is, walked from end
-to end, 5 words with its job, as every line of an atlas entry's job is; one
+(`raster::SCRATCH`): a line within its job's rows as it lies there, walked
+from end to end, 5 words with its job, as every line of an atlas entry's job
+is; one
 that reaches past them, and a strip's, as a walk clipped to them, 9 words,
 where it starts and ends added. `RasterBatch::words` lays them out, with
 each coverage row's job and row, as the kernels read them.

@@ -18,9 +18,10 @@
 //! subrows by horizontal adds, 8 or 4 pixels at once. A row's last pixels,
 //! fewer than that, run with the groups past them 0, their bytes dropped.
 //!
-//! A job's clearing resolve, which the CPU executor takes, sets each half
-//! of a whole step that is not all 0 to 0 once read, so its cells are 0
-//! afterwards.
+//! A single-sampled job whose rows fill `out` without gaps in whole steps,
+//! as every strip's do, has a clearing resolve too, which the CPU executor
+//! takes: each step sets its halves that are not all 0 to 0 once read, so
+//! the job's cells are 0 afterwards.
 //!
 //! Cells that are all 0 leave the sums as they were. In a single-sampled
 //! row, 8 of them, or 4, or a row's last few, repeat the coverage byte of

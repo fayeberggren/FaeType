@@ -144,9 +144,9 @@ fn interface_kernel(
 /// scratch read back must hold the noise uploaded but for the cleared
 /// words. Then two workgroups of one that stores input word `first` + x
 /// plus `jobs` and `record` at scratch word `coverage` + x for each
-/// invocation x below `count`: the scratch read back must match the interpreter's and that
-/// rule, so the words and every push constant reach the kernels intact,
-/// and invocations from `count` on write nothing.
+/// invocation x below `count`: the scratch read back must match the
+/// interpreter's and that rule, so the words and every push constant reach
+/// the kernels intact, and invocations from `count` on write nothing.
 fn runs_kernels_without_loops(gpu: &Gpu) {
     let no_op = interface_kernel("no_op", |_, _, _, _| {});
     let pipeline = gpu
