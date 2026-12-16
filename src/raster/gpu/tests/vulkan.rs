@@ -103,7 +103,7 @@ fn check(what: &str, result: ResultCode) -> Result<(), String> {
 fn name_of(bytes: &[c_char]) -> String {
     let bytes: Vec<u8> = bytes
         .iter()
-        .map(|&byte| byte as u8)
+        .map(|&byte| u8::from_ne_bytes(byte.to_ne_bytes()))
         .take_while(|&byte| byte != 0)
         .collect();
     String::from_utf8_lossy(&bytes).into_owned()
