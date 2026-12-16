@@ -1,7 +1,7 @@
 //! `loca` and `glyf`: where each glyph's data lies, and its header. The
 //! outline decoder in `outline::glyf` reads the rest.
 
-use super::{Error, Result, TRUNCATED, slice};
+use super::{Error, Result, TRUNCATED};
 
 /// `loca`: the glyph data offsets, `glyphs + 1` of them.
 #[derive(Clone, Copy, Debug)]
@@ -22,6 +22,12 @@ impl<'a> Loca<'a> {
         Ok(Loca { data, long, glyphs })
     }
 
+    /// A `loca` table that [`Loca::new`] has already checked. O(1).
+    pub(crate) fn checked(data: &'a [u8], long: bool, glyphs: u16) -> Loca<'a> {
+        debug_assert!(Loca::new(data, long, glyphs).is_ok());
+        Loca { data, long, glyphs }
+    }
+
     /// The byte range of `glyph`'s data in `glyf`, empty for an empty
     /// glyph or one whose end comes before its start. O(1).
     pub fn range(&self, glyph: u16) -> Result<std::ops::Range<usize>> {
@@ -31,15 +37,16 @@ impl<'a> Loca<'a> {
         let index = usize::from(glyph);
         let (start, end) = if self.long {
             let at = 4 * index;
-            let bytes: [u8; 8] = slice(self.data, at, 8)?.try_into().expect("8 bytes");
-            let [a, b, c, d, e, f, g, h] = bytes;
+            let bytes = self.data.get(at..at + 8).ok_or(TRUNCATED)?;
+            let [a, b, c, d, e, f, g, h]: [u8; 8] = bytes.try_into().expect("8 bytes");
             (
                 u32::from_be_bytes([a, b, c, d]) as usize,
                 u32::from_be_bytes([e, f, g, h]) as usize,
             )
         } else {
             let at = 2 * index;
-            let [a, b, c, d]: [u8; 4] = slice(self.data, at, 4)?.try_into().expect("4 bytes");
+            let bytes = self.data.get(at..at + 4).ok_or(TRUNCATED)?;
+            let [a, b, c, d]: [u8; 4] = bytes.try_into().expect("4 bytes");
             (
                 2 * usize::from(u16::from_be_bytes([a, b])),
                 2 * usize::from(u16::from_be_bytes([c, d])),

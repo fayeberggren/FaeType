@@ -28,7 +28,7 @@
 use super::super::tables::glyf::{self, Loca};
 use super::super::tables::gvar::Gvar;
 use super::super::tables::metrics::Metrics;
-use super::super::tables::{Error, Reader, Result, TRUNCATED, u16_at};
+use super::super::tables::{Error, Reader, Result, TRUNCATED};
 use super::variation::{self, Deltas};
 use super::{Command, Info, Kind, Mapping, Pen, Point, Work};
 
@@ -159,6 +159,19 @@ pub fn outline(
     drawn.map(|()| budget.info())
 }
 
+/// `f32` values of `0u8..=255u8` so `Sum for f32` adds or subtracts a
+/// short delta in one memory-operand instruction without integer-to-float
+/// conversion (and without SSE's dependency-breaking `xorps` on v2).
+const BYTE_F32: [f32; 256] = {
+    let mut table = [0.0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = i as f32;
+        i += 1;
+    }
+    table
+};
+
 /// Draws `glyph` into `pen`: a simple glyph without variations as it
 /// decodes its points ([`draw_decoded`]), any other from the points its
 /// tree loads ([`draw_loaded`]). O(min(w, limit)).
@@ -170,23 +183,46 @@ fn draw_glyph(
     pen: &mut Pen,
     budget: &mut Budget,
 ) -> Result<()> {
-    let data = visit(source, glyph, budget)?;
+    let (data, tail) = visit_with_tail(source, glyph, budget)?;
     if let Some(data) = data.filter(|data| data.contours >= 0 && !varies(source, coords)) {
-        scratch.points.clear();
-        let (streams, x_size, count) = read_simple(&data, scratch, budget)?;
+        let (streams_at, x_size, y_size, count, contours) =
+            read_simple_at(&data, 0, scratch, budget)?;
+        let streams = &data.body[streams_at..streams_at + x_size + y_size];
+        let window: Option<&[u8; 257]> = if x_size + y_size <= 255 {
+            tail.get(streams_at..streams_at + 257)
+                .and_then(|slice| slice.try_into().ok())
+        } else {
+            None
+        };
         // Each point moves to the left phantom point before the pen maps
         // it, so implied points lie midway between the moved points.
         let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
         draw_decoded(
             (streams, x_size),
+            window,
             -left,
             &scratch.flags[..count],
-            &scratch.own_ends,
+            &scratch.own_ends[..contours],
             &mut scratch.points,
             pen,
         );
         return Ok(());
     }
+    draw_complex(source, glyph, data, coords, scratch, pen, budget)
+}
+
+/// Cold path of [`draw_glyph`] for empty, composite, or varied glyphs.
+/// O(min(w, limit)).
+#[inline(never)]
+fn draw_complex(
+    source: &Source,
+    glyph: u16,
+    data: Option<glyf::Glyph>,
+    coords: &[i32],
+    scratch: &mut Scratch,
+    pen: &mut Pen,
+    budget: &mut Budget,
+) -> Result<()> {
     scratch.points.clear();
     scratch.ends.clear();
     scratch.path.clear();
@@ -306,6 +342,39 @@ fn visit<'a>(
         return Err(Error::Limit("glyphs visited"));
     }
     glyf::glyph(source.glyf, &source.loca, glyph)
+}
+
+/// Counts a visit to `glyph` and returns its header together with the
+/// slice of `source.glyf` starting at its body (empty for an empty glyph),
+/// so a small glyph's coordinate streams can borrow a 257-byte window
+/// directly from the table without copying. O(1).
+#[inline(always)]
+fn visit_with_tail<'a>(
+    source: &Source<'a>,
+    glyph: u16,
+    budget: &mut Budget,
+) -> Result<(Option<glyf::Glyph<'a>>, &'a [u8])> {
+    budget.visits += 1;
+    budget.work.charge(1)?;
+    if budget.visits > MAX_VISITS {
+        return Err(Error::Limit("glyphs visited"));
+    }
+    let range = source.loca.range(glyph)?;
+    if range.is_empty() {
+        return Ok((None, &[]));
+    }
+    let data = source.glyf.get(range.clone()).ok_or(TRUNCATED)?;
+    let (Some(header), Some(body)) = (data.get(..10), data.get(10..)) else {
+        return Err(TRUNCATED);
+    };
+    let field = |at: usize| i16::from_be_bytes([header[at], header[at + 1]]);
+    let parsed = glyf::Glyph {
+        contours: field(0),
+        bounds: [field(2), field(4), field(6), field(8)],
+        body,
+    };
+    let tail = &source.glyf[range.start + 10..];
+    Ok((Some(parsed), tail))
 }
 
 /// [`load_glyph`] of `glyph` from its header `data`, read by [`visit`].
@@ -488,7 +557,7 @@ fn simple(
     budget: &mut Budget,
 ) -> Result<[Point; 4]> {
     let base = scratch.points.len();
-    let (streams, x_size, count) = read_simple(data, scratch, budget)?;
+    let (streams, x_size, count, contours) = read_simple(data, base, scratch, budget)?;
     let points = &mut scratch.points;
     decode(&scratch.flags[base..base + count], streams, x_size, points);
     let total = points.len();
@@ -501,7 +570,7 @@ fn simple(
             glyph,
             coords,
             &mut points[base..],
-            &scratch.own_ends,
+            &scratch.own_ends[..contours],
             &mut scratch.deltas,
             budget,
         )?;
@@ -510,62 +579,89 @@ fn simple(
     }
     scratch
         .ends
-        .extend(scratch.own_ends.iter().map(|&end| base + end));
+        .extend(scratch.own_ends[..contours].iter().map(|&end| base + end));
     Ok(phantoms)
 }
 
 /// Reads the contour ends of the simple glyph `data` into
-/// `scratch.own_ends`, counted from its first point, and its points'
-/// flags into `scratch.flags`, after those of the points already in
-/// `scratch.points`; returns its x and y streams, the y stream after the
-/// x stream's `x_size` bytes, and its point count. O(c + p) for c
-/// contours and p points.
+/// `scratch.own_ends[..contours]`, counted from its first point, and its
+/// points' flags into `scratch.flags`, from `base`; returns its x and y
+/// streams, the y stream after the x stream's `x_size` bytes, its point
+/// count, and its contour count. O(c + p) for c contours and p points.
 fn read_simple<'a>(
     data: &glyf::Glyph<'a>,
+    base: usize,
     scratch: &mut Scratch,
     budget: &mut Budget,
-) -> Result<(&'a [u8], usize, usize)> {
+) -> Result<(&'a [u8], usize, usize, usize)> {
+    let (at, x_size, y_size, count, contours) = read_simple_at(data, base, scratch, budget)?;
+    Ok((
+        &data.body[at..at + x_size + y_size],
+        x_size,
+        count,
+        contours,
+    ))
+}
+
+/// [`read_simple`], returning the streams' byte offset inside `data.body`
+/// together with `(x_size, y_size, count, contours)`. O(c + p) for c
+/// contours and p points.
+#[inline(always)]
+fn read_simple_at(
+    data: &glyf::Glyph<'_>,
+    base: usize,
+    scratch: &mut Scratch,
+    budget: &mut Budget,
+) -> Result<(usize, usize, usize, usize, usize)> {
     let contours = data.contours as usize;
     budget.work.charge(contours as u64)?;
     let body = data.body;
-    scratch.own_ends.clear();
+    let header_len = 2 * contours + 2;
+    let header = body.get(..header_len).ok_or(TRUNCATED)?;
+    if scratch.own_ends.len() < contours {
+        scratch.own_ends.resize(contours, 0);
+    }
     // Each end lies past the last, the first past 0.
     let mut last = 0usize;
-    for end in body.chunks_exact(2).take(contours) {
+    for (slot, end) in scratch.own_ends[..contours]
+        .iter_mut()
+        .zip(header[..2 * contours].chunks_exact(2))
+    {
         let end = usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
         if end <= last {
             return Err(Error::Malformed("contour ends out of order"));
         }
-        scratch.own_ends.push(end);
+        *slot = end;
         last = end;
     }
-    if scratch.own_ends.len() < contours {
-        return Err(TRUNCATED);
-    }
     let count = last;
-    let base = scratch.points.len();
     if base + count > MAX_POINTS {
         return Err(Error::Limit("points of a glyph"));
     }
     budget.work.charge(count as u64)?;
-    let instructions = usize::from(u16_at(body, 2 * contours)?);
-    let at = 2 * contours + 2 + instructions;
+    let instructions = usize::from(u16::from_be_bytes([
+        header[2 * contours],
+        header[2 * contours + 1],
+    ]));
+    let at = header_len + instructions;
     if at > body.len() {
         return Err(TRUNCATED);
     }
     let (at, [x_size, y_size]) = read_flags(body, at, base, count, &mut scratch.flags)?;
-    if let Some(first) = scratch.flags[base..base + count].first() {
-        budget.overlap |= first & OVERLAP_SIMPLE != 0;
+    if count > 0 {
+        budget.overlap |= scratch.flags[base] & OVERLAP_SIMPLE != 0;
     }
     // The x stream follows the flags, and the y stream it.
-    let streams = body.get(at..at + x_size + y_size).ok_or(TRUNCATED)?;
-    Ok((streams, x_size, count))
+    if body.get(at..at + x_size + y_size).is_none() {
+        return Err(TRUNCATED);
+    }
+    Ok((at, x_size, y_size, count, contours))
 }
 
 /// Writes the `count` flags of the flag stream of `body` at `at` into
 /// `flags` from `base`, each flag with its repeats, `flags` grown to hold
 /// eight bytes past them, and returns where the stream ends and the sizes
-/// of the x and y streams after it ([`sizes`]). O(f) for f flags.
+/// of the x and y streams after it. O(f) for f flags.
 fn read_flags(
     body: &[u8],
     mut at: usize,
@@ -617,35 +713,131 @@ fn read_flags(
         }
         filled = end;
     }
-    // Eight flags at a time, then the last ones in a word whose lanes
-    // past the count are left out.
-    let mut total = [0, 0];
-    let (eights, rest) = expanded[..count + 8].split_at(count / 8 * 8);
-    for eight in eights.chunks_exact(8) {
-        let word = u64::from_le_bytes(eight.try_into().expect("eight flags"));
-        let [x, y] = sizes(word, LANES);
-        total = [total[0] + x, total[1] + y];
-    }
-    let word = u64::from_le_bytes(rest[..8].try_into().expect("eight flags"));
-    let [x, y] = sizes(word, LANES & ((1 << (8 * (count % 8))) - 1));
-    total = [total[0] + x, total[1] + y];
-    Ok((at, total.map(|size| size as usize)))
+    Ok((at, stream_sizes(&expanded[..count + 8], count)))
 }
 
-/// The sizes of the x and y streams of the flags in the lanes of `word`
-/// that `lanes` marks with 1, a flag a byte: a byte for a short
-/// coordinate, none for one the same as the last, and a word otherwise,
-/// each axis's short and same bits counted together. O(1).
+/// The x and y stream byte sizes for the first `count` flags of `expanded`
+/// (which has at least eight bytes past `count`), accumulated in 16-byte
+/// vector lanes using two shifts per chunk (`>> 1` and `>> 4`) in batches
+/// of up to 960 flags (60 chunks) so no doubled y byte lane exceeds 240.
+/// O(f) for f flags.
 #[inline(always)]
-fn sizes(word: u64, lanes: u64) -> [u32; 2] {
-    // Bit 0 of each lane for x, bit 1 for y.
-    let axes = lanes | lanes << 1;
-    let short = word >> X_SHORT.trailing_zeros() & axes;
-    let same = word >> X_SAME_OR_POSITIVE.trailing_zeros() & axes;
-    let long = !(short | same) & axes;
-    let x = (short & lanes).count_ones() + 2 * (long & lanes).count_ones();
-    let both = short.count_ones() + 2 * long.count_ones();
-    [x, both - x]
+fn stream_sizes(expanded: &[u8], count: usize) -> [usize; 2] {
+    let (mut total_x, mut total_y) = (0usize, 0usize);
+    let vec_end = count & !15;
+    for batch in expanded[..vec_end].chunks(60 * 16) {
+        let (mut acc_x, mut acc_y2) = ([0u8; 16], [0u8; 16]);
+        for chunk in batch.chunks_exact(16) {
+            for i in 0..16 {
+                let f = chunk[i];
+                let short = (f >> 1) & 3;
+                let long = !(short | (f >> 4)) & 3;
+                acc_x[i] += (short & 1) + ((long & 1) << 1);
+                acc_y2[i] += (short & 2) + ((long & 2) << 1);
+            }
+        }
+        total_x += acc_x.iter().map(|&b| usize::from(b)).sum::<usize>();
+        total_y += acc_y2.iter().map(|&b| usize::from(b)).sum::<usize>() >> 1;
+    }
+    let mut pos = vec_end;
+    if count - pos >= 8 {
+        let word = u64::from_le_bytes(expanded[pos..pos + 8].try_into().expect("eight flags"));
+        let sx = (word >> 1) & LANES;
+        let lx = !(sx | (word >> 4)) & LANES;
+        let sy = (word >> 2) & LANES;
+        let ly = !(sy | (word >> 5)) & LANES;
+        total_x += ((sx + (lx << 1)).wrapping_mul(LANES) >> 56) as usize;
+        total_y += ((sy + (ly << 1)).wrapping_mul(LANES) >> 56) as usize;
+        pos += 8;
+    }
+    let rem = count - pos;
+    if rem != 0 {
+        let word = u64::from_le_bytes(expanded[pos..pos + 8].try_into().expect("eight flags"));
+        let lanes = LANES & ((1u64 << (8 * rem)) - 1);
+        let sx = (word >> 1) & lanes;
+        let lx = !(sx | (word >> 4)) & lanes;
+        let sy = (word >> 2) & lanes;
+        let ly = !(sy | (word >> 5)) & lanes;
+        total_x += ((sx + (lx << 1)).wrapping_mul(LANES) >> 56) as usize;
+        total_y += ((sy + (ly << 1)).wrapping_mul(LANES) >> 56) as usize;
+    }
+    [total_x, total_y]
+}
+
+/// A pair of x and y coordinate delta streams read by [`deltas`].
+trait StreamPair {
+    fn x_byte(&mut self) -> Option<u8>;
+    fn y_byte(&mut self) -> Option<u8>;
+    fn x_word(&mut self) -> Option<i16>;
+    fn y_word(&mut self) -> Option<i16>;
+}
+
+/// General x and y stream iterators sharing one end pointer.
+struct IterStreams<'a> {
+    x: std::slice::Iter<'a, u8>,
+    y: std::slice::Iter<'a, u8>,
+}
+
+impl StreamPair for IterStreams<'_> {
+    #[inline(always)]
+    fn x_byte(&mut self) -> Option<u8> {
+        self.x.next().copied()
+    }
+
+    #[inline(always)]
+    fn y_byte(&mut self) -> Option<u8> {
+        self.y.next().copied()
+    }
+
+    #[inline(always)]
+    fn x_word(&mut self) -> Option<i16> {
+        let (&high, &low) = (self.x.next()?, self.x.next()?);
+        Some(i16::from_be_bytes([high, low]))
+    }
+
+    #[inline(always)]
+    fn y_word(&mut self) -> Option<i16> {
+        let (&high, &low) = (self.y.next()?, self.y.next()?);
+        Some(i16::from_be_bytes([high, low]))
+    }
+}
+
+/// Bounds-check-free x and y cursors into a 257-byte window borrowed
+/// straight from `glyf` (`x_size + y_size <= 255`).
+struct WindowStreams<'a> {
+    buf: &'a [u8; 257],
+    x: u8,
+    y: u8,
+}
+
+impl StreamPair for WindowStreams<'_> {
+    #[inline(always)]
+    fn x_byte(&mut self) -> Option<u8> {
+        let b = self.buf[usize::from(self.x)];
+        self.x = self.x.wrapping_add(1);
+        Some(b)
+    }
+
+    #[inline(always)]
+    fn y_byte(&mut self) -> Option<u8> {
+        let b = self.buf[usize::from(self.y)];
+        self.y = self.y.wrapping_add(1);
+        Some(b)
+    }
+
+    #[inline(always)]
+    fn x_word(&mut self) -> Option<i16> {
+        let i = usize::from(self.x);
+        self.x = self.x.wrapping_add(2);
+        Some(i16::from_be_bytes([self.buf[i], self.buf[i + 1]]))
+    }
+
+    #[inline(always)]
+    fn y_word(&mut self) -> Option<i16> {
+        let i = usize::from(self.y);
+        self.y = self.y.wrapping_add(2);
+        Some(i16::from_be_bytes([self.buf[i], self.buf[i + 1]]))
+    }
 }
 
 /// Appends to `points` a point for each of `flags`, its x from the x
@@ -653,8 +845,11 @@ fn sizes(word: u64, lanes: u64) -> [u32; 2] {
 /// at `y_start`, as [`read_flags`] sized them ([`deltas`]). Sums wrap as
 /// an `i32`. O(p) for p points.
 fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>) {
-    let (mut sums, mut long) = ([0i32; 2], [0; 2]);
-    let mut bytes = [streams.iter(), streams[y_start..].iter()];
+    let (mut sums, mut long) = ([0i32; 2], [0.0f32; 2]);
+    let mut bytes = IterStreams {
+        x: streams.iter(),
+        y: streams[y_start..].iter(),
+    };
     let base = points.len();
     points.resize(base + flags.len(), [0.0, 0.0]);
     for (point, &flag) in points[base..].iter_mut().zip(flags) {
@@ -666,73 +861,67 @@ fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>)
 }
 
 /// Moves `sums`, the x and y sums, by the deltas of the point of `flag`,
-/// the x delta from the first of `bytes` and the y delta from the second,
-/// reading past them: each, when its short bit is set, a byte added, or
-/// subtracted when its same-or-positive bit is clear; else none when that
-/// bit marks it the same; else a word added, whose magnitude it adds to
-/// the axis's `long`; the four bits are matched at once. `None`, the sums
-/// moved by the deltas read before, for a read past the end of `bytes`,
-/// which [`read_flags`]'s sizes rule out for the streams they size. O(1).
+/// reading x and y deltas from `bytes`: each, when its short bit is set, a
+/// byte added, or subtracted when its same-or-positive bit is clear; else
+/// none when that bit marks it the same; else a word added, whose magnitude
+/// it adds to the axis's `long` (tracked in `f32` so it stays in FP
+/// registers and is exact up to 2²⁴, well past the pen's 16 em limit); the
+/// four bits are matched at once. `None`, the sums moved by the deltas read
+/// before, for a read past the end of `bytes`, which [`read_flags`]'s sizes
+/// rule out for the streams they size. O(1).
 #[inline(always)]
-fn deltas<S: Sum>(
-    bytes: &mut [std::slice::Iter<u8>; 2],
+fn deltas<S: Sum, B: StreamPair>(
+    bytes: &mut B,
     flag: u8,
-    long: &mut [u64; 2],
+    long: &mut [f32; 2],
     sums: &mut [S; 2],
 ) -> Option<()> {
-    let ([x, y], [long_x, long_y], [sum_x, sum_y]) = (bytes, long, sums);
-    let byte = |bytes: &mut std::slice::Iter<u8>| bytes.next().copied();
-    let word = |bytes: &mut std::slice::Iter<u8>, long: &mut u64| {
-        let (&high, &low) = (bytes.next()?, bytes.next()?);
-        let value = i16::from_be_bytes([high, low]);
-        *long += u64::from(value.unsigned_abs());
-        Some(value)
-    };
+    let ([long_x, long_y], [sum_x, sum_y]) = (long, sums);
     // Each arm's bits: x short 0x02 and same or positive 0x10, y short
     // 0x04 and same or positive 0x20.
     match flag & (X_SHORT | Y_SHORT | X_SAME_OR_POSITIVE | Y_SAME_OR_POSITIVE) {
         0x00 => {
-            sum_x.add_word(word(x, long_x)?);
-            sum_y.add_word(word(y, long_y)?);
+            sum_x.add_word(bytes.x_word()?, long_x);
+            sum_y.add_word(bytes.y_word()?, long_y);
         }
         0x02 => {
-            sum_x.sub_byte(byte(x)?);
-            sum_y.add_word(word(y, long_y)?);
+            sum_x.sub_byte(bytes.x_byte()?);
+            sum_y.add_word(bytes.y_word()?, long_y);
         }
         0x12 => {
-            sum_x.add_byte(byte(x)?);
-            sum_y.add_word(word(y, long_y)?);
+            sum_x.add_byte(bytes.x_byte()?);
+            sum_y.add_word(bytes.y_word()?, long_y);
         }
-        0x10 => sum_y.add_word(word(y, long_y)?),
+        0x10 => sum_y.add_word(bytes.y_word()?, long_y),
         0x04 => {
-            sum_x.add_word(word(x, long_x)?);
-            sum_y.sub_byte(byte(y)?);
+            sum_x.add_word(bytes.x_word()?, long_x);
+            sum_y.sub_byte(bytes.y_byte()?);
         }
         0x06 => {
-            sum_x.sub_byte(byte(x)?);
-            sum_y.sub_byte(byte(y)?);
+            sum_x.sub_byte(bytes.x_byte()?);
+            sum_y.sub_byte(bytes.y_byte()?);
         }
         0x16 => {
-            sum_x.add_byte(byte(x)?);
-            sum_y.sub_byte(byte(y)?);
+            sum_x.add_byte(bytes.x_byte()?);
+            sum_y.sub_byte(bytes.y_byte()?);
         }
-        0x14 => sum_y.sub_byte(byte(y)?),
+        0x14 => sum_y.sub_byte(bytes.y_byte()?),
         0x24 => {
-            sum_x.add_word(word(x, long_x)?);
-            sum_y.add_byte(byte(y)?);
+            sum_x.add_word(bytes.x_word()?, long_x);
+            sum_y.add_byte(bytes.y_byte()?);
         }
         0x26 => {
-            sum_x.sub_byte(byte(x)?);
-            sum_y.add_byte(byte(y)?);
+            sum_x.sub_byte(bytes.x_byte()?);
+            sum_y.add_byte(bytes.y_byte()?);
         }
         0x36 => {
-            sum_x.add_byte(byte(x)?);
-            sum_y.add_byte(byte(y)?);
+            sum_x.add_byte(bytes.x_byte()?);
+            sum_y.add_byte(bytes.y_byte()?);
         }
-        0x34 => sum_y.add_byte(byte(y)?),
-        0x20 => sum_x.add_word(word(x, long_x)?),
-        0x22 => sum_x.sub_byte(byte(x)?),
-        0x32 => sum_x.add_byte(byte(x)?),
+        0x34 => sum_y.add_byte(bytes.y_byte()?),
+        0x20 => sum_x.add_word(bytes.x_word()?, long_x),
+        0x22 => sum_x.sub_byte(bytes.x_byte()?),
+        0x32 => sum_x.add_byte(bytes.x_byte()?),
         _ => {}
     }
     Some(())
@@ -744,7 +933,7 @@ fn deltas<S: Sum>(
 trait Sum: Copy {
     fn add_byte(&mut self, delta: u8);
     fn sub_byte(&mut self, delta: u8);
-    fn add_word(&mut self, delta: i16);
+    fn add_word(&mut self, delta: i16, long: &mut f32);
 }
 
 impl Sum for i32 {
@@ -759,7 +948,7 @@ impl Sum for i32 {
     }
 
     #[inline(always)]
-    fn add_word(&mut self, delta: i16) {
+    fn add_word(&mut self, delta: i16, _long: &mut f32) {
         *self = self.wrapping_add(i32::from(delta));
     }
 }
@@ -767,17 +956,19 @@ impl Sum for i32 {
 impl Sum for f32 {
     #[inline(always)]
     fn add_byte(&mut self, delta: u8) {
-        *self += f32::from(delta);
+        *self += BYTE_F32[usize::from(delta)];
     }
 
     #[inline(always)]
     fn sub_byte(&mut self, delta: u8) {
-        *self -= f32::from(delta);
+        *self -= BYTE_F32[usize::from(delta)];
     }
 
     #[inline(always)]
-    fn add_word(&mut self, delta: i16) {
-        *self += f32::from(delta);
+    fn add_word(&mut self, delta: i16, long: &mut f32) {
+        let value = f32::from(delta);
+        *self += value;
+        *long += value.abs();
     }
 }
 
@@ -812,6 +1003,7 @@ fn draw_loaded(points: &[Point], flags: &[u8], ends: &[usize], pen: &mut Pen) {
 /// points.
 fn draw_decoded(
     (streams, x_size): (&[u8], usize),
+    window: Option<&[u8; 257]>,
     shift: i32,
     flags: &[u8],
     ends: &[usize],
@@ -822,18 +1014,28 @@ fn draw_decoded(
     // reads none of it, keeps none of it live while it decodes.
     if let Some(limit) = pen.mapping.kept_limit() {
         let mapping = pen.mapping;
-        let mut long = None;
-        let start = draw(pen, flags.len(), ends.len(), |out| {
-            long =
-                draw_streams::<true>((streams, x_size), shift, flags, ends, buffer, &mapping, out);
+        let (start, long) = draw_with(pen, flags.len(), ends.len(), |slots| {
+            if let Some(buf) = window {
+                draw_streams_window_kept(buf, x_size as u8, shift, flags, ends, buffer, slots)
+            } else {
+                draw_streams_iter::<true>(
+                    (streams, x_size),
+                    shift,
+                    flags,
+                    ends,
+                    buffer,
+                    &mapping,
+                    slots,
+                )
+            }
         });
         // A sum moves by at most 255 for each short delta and by its
         // magnitude for each long one, from the shift for x and 0 for y.
-        let reach = 255 * flags.len() as u64;
-        let limit_units = u64::from(limit as u32);
+        // Every term and sum up to 2²⁴ (well past `limit <= 2²⁰`) is exact
+        // in `f32`, and any sum past 2²⁴ stays past `limit`.
+        let reach = 255.0 * (flags.len() as f32);
         let bounded = long.is_some_and(|[long_x, long_y]| {
-            u64::from(shift.unsigned_abs()) + reach + long_x <= limit_units
-                && reach + long_y <= limit_units
+            (shift.unsigned_abs() as f32) + reach + long_x <= limit && reach + long_y <= limit
         });
         if bounded || pen.drawn_within(start, limit) {
             return;
@@ -841,9 +1043,122 @@ fn draw_decoded(
         pen.keep(start);
     }
     let mapping = pen.mapping;
-    draw(pen, flags.len(), ends.len(), |out| {
-        draw_streams::<false>((streams, x_size), shift, flags, ends, buffer, &mapping, out);
+    draw_with(pen, flags.len(), ends.len(), |slots| {
+        if let Some(buf) = window {
+            draw_streams_window_mapped(
+                buf,
+                x_size as u8,
+                shift,
+                flags,
+                ends,
+                buffer,
+                &mapping,
+                slots,
+            )
+        } else {
+            draw_streams_iter::<false>(
+                (streams, x_size),
+                shift,
+                flags,
+                ends,
+                buffer,
+                &mapping,
+                slots,
+            )
+        }
     });
+}
+
+/// [`draw`], passing the reserved slot slice directly so a non-inlined
+/// writer keeps its slice iterator in registers and returns both its
+/// result and the number of unwritten tail slots. O(points + contours)
+/// beyond `write`.
+#[inline(always)]
+fn draw_with<R: Default>(
+    pen: &mut Pen,
+    points: usize,
+    contours: usize,
+    write: impl FnOnce(&mut [Command]) -> (R, usize),
+) -> (usize, R) {
+    if points == 0 {
+        return (pen.len(), R::default());
+    }
+    pen.close();
+    let start = pen.len();
+    let slots = pen.slots(points + 2 * contours);
+    let reserved = slots.len();
+    let (result, unwritten) = write(slots);
+    pen.keep(start + reserved - unwritten);
+    (start, result)
+}
+
+/// Hot zero-copy window path of [`draw_streams`] under the identity
+/// mapping (`KEPT = true`). O(p) for p points.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_streams_window_kept(
+    buf: &[u8; 257],
+    x_size: u8,
+    shift: i32,
+    flags: &[u8],
+    ends: &[usize],
+    buffer: &mut Vec<Point>,
+    slots: &mut [Command],
+) -> (Option<[f32; 2]>, usize) {
+    let bytes = WindowStreams {
+        buf,
+        x: 0,
+        y: x_size,
+    };
+    let mut out = slots.iter_mut();
+    let dummy = Pen::new(&mut Vec::new(), super::IDENTITY, 1).mapping;
+    let long = draw_streams::<true, _>(bytes, shift, flags, ends, buffer, &dummy, &mut out);
+    (long, out.len())
+}
+
+/// Hot zero-copy window path of [`draw_streams`] under a non-identity
+/// transform (`KEPT = false`). O(p) for p points.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_streams_window_mapped(
+    buf: &[u8; 257],
+    x_size: u8,
+    shift: i32,
+    flags: &[u8],
+    ends: &[usize],
+    buffer: &mut Vec<Point>,
+    mapping: &Mapping,
+    slots: &mut [Command],
+) -> (Option<[f32; 2]>, usize) {
+    let bytes = WindowStreams {
+        buf,
+        x: 0,
+        y: x_size,
+    };
+    let mut out = slots.iter_mut();
+    let long = draw_streams::<false, _>(bytes, shift, flags, ends, buffer, mapping, &mut out);
+    (long, out.len())
+}
+
+/// General iterator-stream path of [`draw_streams`] for large glyphs or
+/// glyphs at the end of `glyf`. O(p) for p points.
+#[inline(never)]
+fn draw_streams_iter<const KEPT: bool>(
+    (streams, x_size): (&[u8], usize),
+    shift: i32,
+    flags: &[u8],
+    ends: &[usize],
+    buffer: &mut Vec<Point>,
+    mapping: &Mapping,
+    slots: &mut [Command],
+) -> (Option<[f32; 2]>, usize) {
+    let bytes = IterStreams {
+        x: streams.iter(),
+        y: streams[x_size..].iter(),
+    };
+    let mut out = slots.iter_mut();
+    let long = draw_streams::<KEPT, _>(bytes, shift, flags, ends, buffer, mapping, &mut out);
+    (long, out.len())
 }
 
 /// Draws the contours of a glyph of `points` points in `contours`
@@ -873,7 +1188,7 @@ fn draw(
 }
 
 /// Decodes the points of the contours whose flags are `flags`, ending at
-/// `ends`, from `streams` ([`deltas`]) and draws each as it decodes into
+/// `ends`, from `bytes` ([`deltas`]) and draws each as it decodes into
 /// `out`, as [`draw_contour`] does, and returns each axis's long deltas'
 /// magnitudes summed; `None`, having drawn what came before, for a read
 /// past the streams' end, which their sizes rule out. Under `KEPT` each
@@ -884,16 +1199,17 @@ fn draw(
 /// point is drawn, for the caller to find. Otherwise each point is its
 /// `i32` sums with x moved by `shift`, then mapped. A contour that starts
 /// off its curve is decoded into `buffer` first. O(p) for p points.
-fn draw_streams<const KEPT: bool>(
-    (streams, x_size): (&[u8], usize),
+#[inline(always)]
+fn draw_streams<const KEPT: bool, B: StreamPair>(
+    mut bytes: B,
     shift: i32,
     flags: &[u8],
     ends: &[usize],
     buffer: &mut Vec<Point>,
     mapping: &Mapping,
     out: &mut std::slice::IterMut<Command>,
-) -> Option<[u64; 2]> {
-    let (mut bytes, mut long) = ([streams.iter(), streams[x_size..].iter()], [0, 0]);
+) -> Option<[f32; 2]> {
+    let mut long = [0.0f32; 2];
     let (mut sums, mut kept) = ([0i32; 2], [shift as f32, 0.0]);
     // The point of `flag`, the next one; a macro, so that its sums and
     // stream positions stay the loop's own variables, which a closure

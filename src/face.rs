@@ -52,6 +52,8 @@ use super::unicode::props::Script;
 #[derive(Clone, Debug, PartialEq)]
 enum Outlines {
     Glyf {
+        glyf: Range<usize>,
+        loca: Range<usize>,
         long_loca: bool,
     },
     Cff(Cff),
@@ -121,8 +123,6 @@ pub struct Face {
 #[derive(Clone, Debug, Default)]
 struct Ranges {
     cmap: Option<Range<usize>>,
-    glyf: Option<Range<usize>>,
-    loca: Option<Range<usize>>,
     hmtx: Range<usize>,
     vmtx: Option<Range<usize>>,
     vorg: Option<Range<usize>>,
@@ -275,9 +275,9 @@ impl Face {
         }
         let outlines = if let (Some(glyf), Some(loca)) = (range(tag::GLYF), range(tag::LOCA)) {
             Loca::new(&data[loca.clone()], head.long_loca, glyph_count)?;
-            tables.glyf = Some(glyf);
-            tables.loca = Some(loca);
             Outlines::Glyf {
+                glyf,
+                loca,
                 long_loca: head.long_loca,
             }
         } else if let Some(cff) = range(tag::CFF2) {
@@ -1185,27 +1185,40 @@ impl FaceInstance {
     #[inline(always)]
     fn glyf_source(&self) -> Option<glyf::Source<'_>> {
         let face = &self.0.face;
-        let Outlines::Glyf { long_loca } = face.outlines else {
+        let Outlines::Glyf {
+            glyf,
+            loca,
+            long_loca,
+        } = &face.outlines
+        else {
             return None;
         };
         // The face's bytes once: each reach through `Bytes` matches its
         // kind and may call through `dyn AsRef`.
         let data: &[u8] = &face.data;
         let table = |range: &Option<Range<usize>>| range.clone().map(|range| &data[range]);
-        let vmtx = table(&face.tables.vmtx).zip(face.vhea);
+        let vmtx = face
+            .vhea
+            .and_then(|vhea| Some(Metrics::checked(table(&face.tables.vmtx)?, vhea.metrics)));
+        let gvar = if self.varied() {
+            table(&face.tables.gvar).and_then(|t| Gvar::new(t, face.fvar.axes.len()).ok())
+        } else {
+            None
+        };
         Some(glyf::Source {
-            glyf: table(&face.tables.glyf)?,
-            loca: Loca::new(table(&face.tables.loca)?, long_loca, face.glyph_count).ok()?,
+            glyf: &data[glyf.clone()],
+            loca: Loca::checked(&data[loca.clone()], *long_loca, face.glyph_count),
             hmtx: Metrics::checked(&data[face.tables.hmtx.clone()], face.hhea.metrics),
-            vmtx: vmtx.and_then(|(vmtx, vhea)| Metrics::new(vmtx, vhea.metrics).ok()),
+            vmtx,
             vertical: (face.hhea.ascender, face.hhea.descender),
-            gvar: table(&face.tables.gvar).and_then(|t| Gvar::new(t, face.fvar.axes.len()).ok()),
+            gvar,
         })
     }
 
     /// Draws `glyph` under `transform`, from font units, into `out`, its
     /// CFF stem hints into `hints`, within [`MAX_WORK`] of decoder work.
     /// O(min(w, [`MAX_WORK`])) for the w work units its load would spend.
+    #[inline]
     pub fn outline(
         &self,
         glyph: u16,
@@ -1236,11 +1249,12 @@ impl FaceInstance {
         let mut work = Work::new(limit);
         let drawn = match &face.outlines {
             Outlines::Glyf { .. } => {
-                let source = self.glyf_source().ok_or(Error::Malformed("glyf tables"))?;
+                let source = self.glyf_source().expect("glyf face has glyf tables");
+                let coords: &[i32] = if self.varied() { &self.0.coords } else { &[] };
                 glyf::outline(
                     &source,
                     glyph,
-                    &self.0.coords,
+                    coords,
                     &mut scratch.glyf,
                     &mut pen,
                     &mut work,
