@@ -3,8 +3,10 @@
 # tests/budgets/ measured it in a release build (one codegen unit) for the
 # row's level, the highest of three or more runs: x86-64-v2 from the build
 # .cargo/config.toml sets, x86-64-v3 from a build with
-# RUSTFLAGS="-C target-cpu=x86-64-v3", each resolving through its level's
-# kernel (SSE4.2, AVX2).
+# RUSTFLAGS="-C target-cpu=x86-64-v3", armv8-a from the plain AArch64
+# build, armv8.2-a from a build with
+# RUSTFLAGS="-C target-feature=+dotprod,+fp16", each resolving through
+# its level's kernel (SSE4.2, AVX2, NEON).
 #
 #   groups <level> <feature>... the features outside the level by which
 #                               glibc picks its string and memory code,
@@ -14,11 +16,15 @@
 #
 # A run more than 2 %, or 5 instructions of its row's unit where that
 # is more, above its row fails. Measured with rustc 1.100.1
-# (LLVM 23.1.5) for x86_64-unknown-linux-gnu, against glibc 2.44 as
-# CachyOS builds it for x86-64-v4.
+# (LLVM 23.1.5): for x86_64-unknown-linux-gnu, against glibc 2.44 as
+# CachyOS builds it for x86-64-v4; for aarch64-unknown-linux-gnu,
+# cross-built and linked by aarch64-linux-gnu-gcc 16.2.0, against Debian
+# 13's glibc 2.41 (2.41-12+deb13u6) on a Cortex-A76 core of an RK3588S.
 
 groups x86-64-v3 avx512bw avx512f avx512vl ermsb
 groups x86-64-v2 avx512bw avx512f avx512vl ermsb
+groups armv8.2-a
+groups armv8-a
 
 shape-latin x86-64-v3 1212
 shape-devanagari x86-64-v3 5144
@@ -63,3 +69,47 @@ math-lookup x86-64-v2 196
 math-stretch x86-64-v2 1393
 discovery-cold x86-64-v2 112816
 discovery-warm x86-64-v2 1943357
+
+shape-latin armv8.2-a 1119
+shape-devanagari armv8.2-a 4925
+shape-arabic armv8.2-a 2013
+shape-cache-hit armv8.2-a 289
+outline-glyf armv8.2-a 2644
+outline-cff2 armv8.2-a 41631
+fit-light armv8.2-a 17367
+rebreak armv8.2-a 140
+atlas-hit armv8.2-a 101
+shared-cache-hit armv8.2-a 385
+raster-latin armv8.2-a 35933
+raster-flagged armv8.2-a 38644
+overlap-test armv8.2-a 27423
+stroke-icon armv8.2-a 120974
+strips armv8.2-a 370212
+gpu-cpu-side armv8.2-a 3598
+paint-emoji armv8.2-a 5422783
+math-lookup armv8.2-a 170
+math-stretch armv8.2-a 1511
+discovery-cold armv8.2-a 99943
+discovery-warm armv8.2-a 1966658
+
+shape-latin armv8-a 1119
+shape-devanagari armv8-a 4925
+shape-arabic armv8-a 2013
+shape-cache-hit armv8-a 289
+outline-glyf armv8-a 2636
+outline-cff2 armv8-a 41631
+fit-light armv8-a 17364
+rebreak armv8-a 141
+atlas-hit armv8-a 101
+shared-cache-hit armv8-a 385
+raster-latin armv8-a 35937
+raster-flagged armv8-a 38636
+overlap-test armv8-a 27378
+stroke-icon armv8-a 120642
+strips armv8-a 370204
+gpu-cpu-side armv8-a 3598
+paint-emoji armv8-a 5420838
+math-lookup armv8-a 170
+math-stretch armv8-a 1511
+discovery-cold armv8-a 99925
+discovery-warm armv8-a 1966298

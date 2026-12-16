@@ -157,6 +157,25 @@ or a change to a measured row's code, run each level's command three
 times, keep each row's highest value, and update the factors of design.md's
 Budgets Measured columns and its Status row.
 
+For an ARM machine without a Rust toolchain, build the test executables on
+x86-64 with the AArch64 target and a cross linker, each level in a target
+directory of its own; Cargo prints each executable's path:
+
+```sh
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+cargo test --workspace --release --no-run --target aarch64-unknown-linux-gnu
+RUSTFLAGS="-C target-feature=+dotprod,+fp16" cargo test --workspace --release --no-run --target aarch64-unknown-linux-gnu --target-dir target/armv8.2-a
+```
+
+An executable keeps the absolute paths of the build (`CARGO_MANIFEST_DIR`,
+`CARGO_TARGET_TMPDIR`, and the regeneration test's `CARGO_BIN_EXE_ucd-gen`),
+so copy to the same paths on the ARM machine the checkout with
+`target/data/`, the executables, and from each target directory
+`aarch64-unknown-linux-gnu/release/ucd-gen` and an
+`aarch64-unknown-linux-gnu/tmp/`. Run each executable from its package's
+directory, as Cargo does, pinned to the big cores. Doc tests are not built
+this way.
+
 ## Test data
 
 The repository commits the test fonts, the reference pixels of
