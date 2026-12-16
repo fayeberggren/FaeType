@@ -1180,7 +1180,7 @@ rows count beyond their names:
 | CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,9 ×) | within (0,8 ×) |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,4 ×) | within (0,3 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,9 ×) | within (0,9 ×) |
-| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,9 ×) | within (0,9 ×) |
+| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,7 ×) | within (0,7 ×) |
 | Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,97 ×) | within (0,8 ×) |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,9 ×) | within (0,9 ×) |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
