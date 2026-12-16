@@ -126,38 +126,60 @@ pub fn size(data: &[u8]) -> Result<Size, Error> {
 }
 
 /// What decoding `data` fills and passes over, counted from its markers
-/// without decoding it: the pixels of its first frame padded to whole
-/// MCUs, which every component's blocks cover, 0 when no frame parses;
-/// and the scans it holds before its end-of-image marker, at most one
-/// more than [`decode`] accepts. O(bytes).
-pub fn extent(data: &[u8]) -> (u64, usize) {
+/// without decoding it, in the first frame header that parses, 0 and 0
+/// when none does: its pixels padded to whole MCUs, which every
+/// component's blocks cover; and the blocks its scans code, each scan's as
+/// [`decode`] walks them, over the scans it accepts. O(bytes).
+pub fn extent(data: &[u8]) -> (u64, u64) {
     let mut reader = BitReader::new(data, 2);
-    let (mut padded, mut scans) = (0, 0);
+    let mut frame: Option<Frame> = None;
+    let (mut scans, mut blocks) = (0, 0u64);
     while let Some(marker) = reader.next_marker() {
         let at = reader.position();
         match marker {
             0xd9 => break,
             0xd8 | 0x01 | 0xd0..=0xd7 => continue,
-            0xda => {
-                scans += 1;
-                if scans > MAX_SCANS {
-                    break;
-                }
-            }
             _ => {}
         }
         let Ok(body) = segment(data, at) else {
             break;
         };
-        if padded == 0
-            && starts_frame(marker)
-            && let Ok(frame) = parse_frame(marker, body)
-        {
-            padded = frame.padded();
+        if marker == 0xda {
+            scans += 1;
+            if scans > MAX_SCANS {
+                break;
+            }
+            if let Some(frame) = &frame {
+                blocks = blocks.saturating_add(scan_blocks(frame, body));
+            }
+        } else if frame.is_none() && starts_frame(marker) {
+            frame = parse_frame(marker, body).ok();
         }
         reader = BitReader::new(data, at + 2 + body.len());
     }
-    (padded, scans)
+    (frame.map_or(0, |frame| frame.padded()), blocks)
+}
+
+/// The blocks a scan whose header is `body` codes in `frame`, as
+/// [`decode_scan`] walks them, at least as many as it decodes: those of
+/// every whole MCU of an interleaved scan, else those of its component's
+/// own extent, 0 for a header it refuses outright. O(c × d) for the c
+/// components the scan names and d of the frame's.
+fn scan_blocks(frame: &Frame, body: &[u8]) -> u64 {
+    let count = usize::from(body.first().copied().unwrap_or(0));
+    if !(1..=4).contains(&count) || body.len() != 4 + 2 * count {
+        return 0;
+    }
+    let members = body[1..1 + 2 * count]
+        .chunks_exact(2)
+        .filter_map(|fields| frame.components.iter().find(|c| c.id == fields[0]));
+    let blocks: usize = if count > 1 {
+        let per_mcu: usize = members.map(|c| c.horizontal * c.vertical).sum();
+        per_mcu * frame.mcus_wide * frame.mcus_high
+    } else {
+        members.map(|c| c.coded_wide * c.coded_high).sum()
+    };
+    blocks as u64
 }
 
 /// Whether `marker` starts a frame: SOF0 to SOF15, which leave out DHT,

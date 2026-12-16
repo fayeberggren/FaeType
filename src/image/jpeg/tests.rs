@@ -263,6 +263,35 @@ fn extent_pads_the_frame_to_whole_mcus() {
 }
 
 #[test]
+fn extent_counts_the_blocks_each_scan_codes() {
+    // 17 × 17 at 4:2:0: 2 × 2 MCUs of 16 × 16 pixels.
+    let mut file = vec![0xff, 0xd8];
+    let scan = |file: &mut Vec<u8>, ids: &[u8]| {
+        let mut body = vec![ids.len() as u8];
+        for &id in ids {
+            body.extend_from_slice(&[id, 0x00]);
+        }
+        body.extend_from_slice(&[0, 63, 0]);
+        push_segment(file, 0xda, &body);
+    };
+    // A scan before the frame decodes nothing.
+    scan(&mut file, &[1]);
+    let components = [(1, 0x22), (2, 0x11), (3, 0x11)];
+    push_segment(&mut file, 0xc0, &frame_body(17, 17, &components));
+    // Interleaved: 4 MCUs of 4 + 1 + 1 blocks.
+    scan(&mut file, &[1, 2, 3]);
+    // Alone, a component's own extent: luma 17 × 17 in 3 × 3 blocks,
+    // chroma 9 × 9 in 2 × 2.
+    scan(&mut file, &[1]);
+    scan(&mut file, &[2]);
+    // A component the frame lacks, or a malformed header, decodes nothing.
+    scan(&mut file, &[9]);
+    push_segment(&mut file, 0xda, &[1, 1, 0x00, 0, 63]);
+    file.extend_from_slice(&[0xff, 0xd9]);
+    assert_eq!(extent(&file), (32 * 32, 24 + 9 + 4));
+}
+
+#[test]
 fn limits_scans_and_progressive_memory() {
     // Each refinement raises the DC coefficient's low bit, so the block is
     // 128 + 1/8 → 128.
@@ -271,10 +300,10 @@ fn limits_scans_and_progressive_memory() {
         [128, 128, 128, 255]
     );
     assert_eq!(decoded(&refinement_scans(501)), Err(Error::LimitExceeded));
-    // Counted without decoding, past stuffed bytes, up to one past the
-    // limit.
+    // Each scan's one block counted without decoding, past stuffed bytes,
+    // up to the limit.
     assert_eq!(extent(&refinement_scans(7)), (64, 7));
-    assert_eq!(extent(&refinement_scans(600)), (64, MAX_SCANS + 1));
+    assert_eq!(extent(&refinement_scans(600)), (64, MAX_SCANS as u64));
     // 4.096 × 4.096 at 4:2:0 takes 48 MiB of coefficients; at 4:4:4,
     // 96 MiB.
     let mut frame = parse_frame(

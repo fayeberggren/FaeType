@@ -151,10 +151,11 @@ enum Found {
 }
 
 /// What `glyph` draws as from the face's colour strikes at `ppem` pixels
-/// per em. O(s × (log r + n) + s log s + b + p) for s strikes, r index
+/// per em. O(s × (log r + n) + s log s + b + p + k) for s strikes, r index
 /// records per `CBLC` strike, n glyphs of the largest index subtable
 /// searched, at most [`MAX_GLYPH_BYTES`] bytes b and [`MAX_GLYPH_PIXELS`]
-/// pixels p decoded, and the pixels written, plus a JPEG's scans × pixels.
+/// pixels p decoded, and the pixels written, plus the k blocks a JPEG's
+/// scans code.
 pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Color {
     let mut budget = Budget::GLYPH;
     let color = color_glyph_within(face, glyph, ppem, &mut budget);

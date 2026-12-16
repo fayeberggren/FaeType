@@ -1161,11 +1161,12 @@ whole picture. An image's reading and decoding work counts in units
 (`image::read_work`, `image::decode_work`): 256 for each image tried and one
 for each byte of its data, an SVG image's whole `href` with its base64 text,
 whether it then decodes or not; and once its header passes, one for each
-pixel its decoder fills, a JPEG's padded to whole MCUs, and a 16th more a
-pixel for each of a JPEG's scans, both counted from its markers before it
+pixel its decoder fills, a JPEG's padded to whole MCUs, and 4 for each block
+each of a JPEG's scans codes, both counted from its markers before it
 decodes (`jpeg::extent`). Of the inputs measured, a unit retires at most
 about 600 instructions (558 a byte of empty deflate blocks, 586 a pixel of
-a flat 16-bit interlaced PNG), or up to about 1.100 in a PNG whose `cHRM`
+a flat 16-bit interlaced PNG, 439 a unit of a sequential JPEG that repeats
+500 scans of 4 components), or up to about 1.100 in a PNG whose `cHRM`
 primaries convert through a matrix, which encodes each channel of each pixel
 with `powf`. An SVG glyph's or colour bitmap's units go into its face's decode
 level ([face strain](#rasterisation)), and none into a picture's pixel

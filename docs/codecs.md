@@ -30,7 +30,7 @@ bytes consumed, bytes produced, and completion. Cost O(input + output).
 | PNG inflate output | Exactly the filtered rows the `IHDR` implies: each row one filter byte plus ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced |
 | Brotli window | 16 MiB, RFC 7932's largest (`Limits::FONT`) |
 | Progressive JPEG coefficients | 64 MiB at two bytes per sample of every component, so a progressive image decodes up to 2²⁵ samples in all, 4.096 × 4.096 with 4:2:0 colour (48 MiB), while 4:4:4 colour (96 MiB) and four components (128 MiB) at that size fail; sequential images of any allowed size decode |
-| JPEG scans | 500, the limit of libjpeg-turbo's `TJFLAG_LIMITSCANS`, so a progressive image's work stays bounded per pixel: each scan passes over the blocks it covers, so a 2.000 × 2.000 image of 500 scans takes 6.937 instructions a pixel, against 43 to 465 for baseline images; `jpeg::extent` counts them, and the frame's pixels padded to whole MCUs, from the markers before decoding, for the decoding work an image is charged (`image::decode_work`) |
+| JPEG scans | 500, the limit of libjpeg-turbo's `TJFLAG_LIMITSCANS`, so an image's work stays bounded per pixel: each scan passes over the blocks it codes, so a 2.000 × 2.000 progressive image of 500 scans takes 6.937 instructions a pixel, and a sequential image of 4 components, which transforms every block of each scan, up to 63.884, against 43 to 465 for baseline images; `jpeg::extent` counts the blocks the scans code, and the frame's pixels padded to whole MCUs, from the markers before decoding, for the decoding work an image is charged (`image::decode_work`) |
 
 ## Images
 

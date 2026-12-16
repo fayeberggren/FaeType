@@ -40,20 +40,27 @@ pub fn read_work(bytes: usize) -> u64 {
 
 /// The work decoding `data`, a JPEG when `jpeg` and else a PNG, whose
 /// header declares `size`, takes beyond [`read_work`]: a unit for each
-/// pixel its decoder fills, a JPEG's padded to whole MCUs, and a 16th more
-/// a pixel for each of a JPEG's scans, each of which passes over every
-/// block it covers ([`jpeg::extent`]). With [`read_work`]'s, a unit
-/// retires at most about 600 instructions of every input measured, or
-/// about 1.100 in a PNG whose `cHRM` primaries convert through a matrix.
-/// O(bytes) for a JPEG, whose markers it walks, else O(1).
+/// pixel its decoder fills, a JPEG's padded to whole MCUs, and 4 for each
+/// block each of a JPEG's scans codes ([`jpeg::extent`]). With
+/// [`read_work`]'s, a unit retires at most about 600 instructions of every
+/// input measured, or about 1.100 in a PNG whose `cHRM` primaries convert
+/// through a matrix. O(bytes) for a JPEG, whose markers it walks, else
+/// O(1).
 pub fn decode_work(data: &[u8], jpeg: bool, size: Size) -> u64 {
-    let (pixels, scans) = if jpeg {
-        jpeg::extent(data)
+    if jpeg {
+        let (pixels, blocks) = jpeg::extent(data);
+        pixels.saturating_add(blocks.saturating_mul(SCAN_BLOCK_WORK))
     } else {
-        (u64::from(size.width) * u64::from(size.height), 0)
-    };
-    pixels.saturating_add(pixels.saturating_mul(scans as u64) / 16)
+        u64::from(size.width) * u64::from(size.height)
+    }
 }
+
+/// The units of [`decode_work`] for each block a JPEG scan codes. Of the
+/// blocks measured, a sequential scan's, decoded and transformed, retires
+/// up to about 3.250 instructions (2.044 with the 5 bits that run every
+/// row of the transform, 3.248 with the 27 that run every row and column),
+/// and a progressive refinement scan's about 890.
+const SCAN_BLOCK_WORK: u64 = 4;
 
 /// The two RGBA8 forms a decoder writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
