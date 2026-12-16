@@ -110,60 +110,171 @@ pub fn flatten(commands: &[Command], out: &mut Polygons) {
 /// [`flatten`], stopping once it would sample more than `limit` points,
 /// whether it keeps them or drops them as repeats, for paths whose size
 /// untrusted data sets: the points sampled, `None` when it stopped, `out`
-/// then holding a partial flattening. O(c + min(n, limit)) for c commands
-/// and n points it would sample.
+/// then holding the points sampled within the limit, as the whole
+/// flattening's first. O(c + min(n, limit)) for c commands and n points it
+/// would sample.
 pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) -> Option<usize> {
-    let mut flattener = Flattener {
-        points: &mut out.points,
-        ends: &mut out.ends,
-        start: [0.0, 0.0],
-        current: [0.0, 0.0],
-        contour: None,
-        last: [0, 0],
-        room: limit,
-        over: false,
-    };
+    let Polygons { points, ends } = out;
+    // The samples the limit leaves; the start of the open contour in
+    // raster units and in the points, none when no contour is open; the
+    // current point; and the last point kept: locals that no call takes
+    // the address of, so they stay in registers.
+    let mut room = limit;
+    let (mut start, mut current) = ([0.0, 0.0], [0.0, 0.0]);
+    let mut open = None;
+    let mut last = [0, 0];
     for command in commands {
-        if flattener.over {
-            return None;
-        }
-        match command {
+        match *command {
             Command::Move(p) => {
-                flattener.end();
-                flattener.begin(units(*p));
+                if let Some(first) = open {
+                    end_contour(points, ends, first);
+                }
+                let p = units(p);
+                (start, current, open) = (p, p, Some(points.len()));
+                if room == 0 {
+                    return None;
+                }
+                room -= 1;
+                last = round(p);
+                points.push(last);
             }
             Command::Line(p) => {
-                flattener.ensure();
-                flattener.line(units(*p));
+                let p = units(p);
+                if open.is_none() {
+                    begin(points, &mut open, &mut start, current, &mut room, &mut last)?;
+                }
+                current = p;
+                if room == 0 {
+                    return None;
+                }
+                room -= 1;
+                keep(points, &mut last, round(p));
             }
             Command::Quad(c, p) => {
-                flattener.ensure();
-                flattener.quad(units(*c), units(*p));
+                let (c, p) = (units(c), units(p));
+                if open.is_none() {
+                    begin(points, &mut open, &mut start, current, &mut room, &mut last)?;
+                }
+                let p0 = std::mem::replace(&mut current, p);
+                if collinear(p0, c, p) {
+                    // Its turning point, if any, encloses nothing.
+                    samples(points, &mut last, &mut room, Pieces::ONE, |_| p, p)?;
+                } else {
+                    let (pieces, at) = quad_form(p0, c, p, TOLERANCE * f64::from(UNIT));
+                    samples(points, &mut last, &mut room, pieces, at, p)?;
+                }
             }
             Command::Cubic(c0, c1, p) => {
-                flattener.ensure();
-                flattener.cubic(units(*c0), units(*c1), units(*p));
+                let (c0, c1, p) = (units(c0), units(c1), units(p));
+                if open.is_none() {
+                    begin(points, &mut open, &mut start, current, &mut room, &mut last)?;
+                }
+                let p0 = std::mem::replace(&mut current, p);
+                let (pieces, at) = cubic_form(p0, c0, c1, p, TOLERANCE * f64::from(UNIT));
+                samples(points, &mut last, &mut room, pieces, at, p)?;
             }
-            Command::Close => flattener.end(),
+            Command::Close => {
+                if let Some(first) = open.take() {
+                    end_contour(points, ends, first);
+                    current = start;
+                }
+            }
         }
     }
-    flattener.end();
-    (!flattener.over).then_some(limit - flattener.room)
+    if let Some(first) = open {
+        end_contour(points, ends, first);
+    }
+    Some(limit - room)
 }
 
-struct Flattener<'a> {
-    points: &'a mut Vec<[i32; 2]>,
-    ends: &'a mut Vec<usize>,
-    /// The start of the open contour and the current point, in raster
-    /// units.
-    start: [f64; 2],
-    current: [f64; 2],
-    /// The start of the open contour in the points, and its last point.
-    contour: Option<usize>,
-    last: [i32; 2],
-    /// The samples the limit leaves, and whether a sample passed it.
+/// Opens a contour at the current point `at`, its first point taking a
+/// sample of `room`; `None` past the limit. O(1).
+#[inline(always)]
+fn begin(
+    points: &mut Vec<[i32; 2]>,
+    open: &mut Option<usize>,
+    start: &mut [f64; 2],
+    at: [f64; 2],
+    room: &mut usize,
+    last: &mut [i32; 2],
+) -> Option<()> {
+    (*open, *start) = (Some(points.len()), at);
+    *room = room.checked_sub(1)?;
+    *last = round(at);
+    points.push(*last);
+    Some(())
+}
+
+/// Ends the contour that starts at `first` in `points`, dropping a last
+/// point that repeats its first. O(1).
+#[inline(always)]
+fn end_contour(points: &mut Vec<[i32; 2]>, ends: &mut Vec<usize>, first: usize) {
+    if points.len() > first + 1 && points[points.len() - 1] == points[first] {
+        points.pop();
+    }
+    if points.len() > first {
+        ends.push(points.len());
+    }
+}
+
+/// Adds `point` to `points` unless it repeats `last`, the last point kept,
+/// which it then becomes. O(1).
+#[inline(always)]
+fn keep(points: &mut Vec<[i32; 2]>, last: &mut [i32; 2], point: [i32; 2]) {
+    if point != *last {
+        points.push(point);
+        *last = point;
+    }
+}
+
+/// Adds the points of a curve `at` gives at the ends of its `pieces`, in
+/// raster units, `end` at the last, each rounded and kept unless it
+/// repeats `last`, taking them from `room`; past it, only those within it,
+/// and `None`. O(n) for its n pieces.
+#[inline(always)]
+fn samples(
+    points: &mut Vec<[i32; 2]>,
+    last: &mut [i32; 2],
+    room: &mut usize,
+    pieces: Pieces,
+    at: impl Fn(f64) -> [f64; 2],
+    end: [f64; 2],
+) -> Option<()> {
+    let n = pieces.count;
+    if n > *room {
+        *last = some_samples(points, *last, pieces, at, *room);
+        return None;
+    }
+    *room -= n;
+    // i / n as i × (1 / n), counted in `f64`, as `Pieces::parameters`
+    // gives them.
+    let mut i = 0.0;
+    for _ in 1..n {
+        i += 1.0;
+        keep(points, last, round(at(i * pieces.step)));
+    }
+    keep(points, last, round(end));
+    Some(())
+}
+
+/// [`samples`] of a curve whose `pieces` pass the `room` left: the points
+/// within it, all of them before its end; returns the last point kept.
+/// O(r) for the r points of room.
+#[cold]
+#[inline(never)]
+fn some_samples(
+    points: &mut Vec<[i32; 2]>,
+    mut last: [i32; 2],
+    pieces: Pieces,
+    at: impl Fn(f64) -> [f64; 2],
     room: usize,
-    over: bool,
+) -> [i32; 2] {
+    let mut i = 0.0;
+    for _ in 0..room.min(pieces.count - 1) {
+        i += 1.0;
+        keep(points, &mut last, round(at(i * pieces.step)));
+    }
+    last
 }
 
 /// `p`, in pixels, in raster units, each coordinate clamped to
@@ -200,138 +311,6 @@ fn clamped(p: [f64; 2]) -> [f64; 2] {
 fn round(p: [f64; 2]) -> [i32; 2] {
     const SHIFT: f64 = 6_755_399_441_055_744.0;
     p.map(|v| (v + SHIFT).to_bits() as i32)
-}
-
-impl Flattener<'_> {
-    fn begin(&mut self, p: [f64; 2]) {
-        self.contour = Some(self.points.len());
-        self.start = p;
-        self.current = p;
-        if self.room == 0 {
-            self.over = true;
-            return;
-        }
-        self.room -= 1;
-        self.last = round(p);
-        self.points.push(self.last);
-    }
-
-    /// Opens a contour at the current point if none is open.
-    #[inline(always)]
-    fn ensure(&mut self) {
-        if self.contour.is_none() {
-            self.begin(self.current);
-        }
-    }
-
-    /// Ends the open contour, dropping a last point that repeats its first.
-    fn end(&mut self) {
-        let Some(start) = self.contour.take() else {
-            return;
-        };
-        let points = &mut *self.points;
-        if points.len() > start + 1 && points[points.len() - 1] == points[start] {
-            points.pop();
-        }
-        if points.len() > start {
-            self.ends.push(points.len());
-        }
-        self.current = self.start;
-    }
-
-    /// Adds the line from the current point to `p`: `p` itself, rounded
-    /// and kept unless it repeats the last point, within the limit. O(1).
-    #[inline(always)]
-    fn line(&mut self, p: [f64; 2]) {
-        self.current = p;
-        if self.over {
-            return;
-        }
-        if self.room == 0 {
-            self.over = true;
-            return;
-        }
-        self.room -= 1;
-        let point = round(p);
-        if point != self.last {
-            self.points.push(point);
-            self.last = point;
-        }
-    }
-
-    /// Flattens the quadratic from the current point through `c` to `p`.
-    /// O(n) for its n segments.
-    fn quad(&mut self, c: [f64; 2], p: [f64; 2]) {
-        let p0 = std::mem::replace(&mut self.current, p);
-        if collinear(p0, c, p) {
-            // Its turning point, if any, encloses nothing.
-            self.samples(Pieces::ONE, |_| p, p);
-            return;
-        }
-        let (pieces, at) = quad_form(p0, c, p, TOLERANCE * f64::from(UNIT));
-        self.samples(pieces, at, p);
-    }
-
-    /// Flattens the cubic from the current point through `c0` and `c1` to
-    /// `p`. O(n) for its n segments.
-    fn cubic(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) {
-        let p0 = std::mem::replace(&mut self.current, p);
-        let (pieces, at) = cubic_form(p0, c0, c1, p, TOLERANCE * f64::from(UNIT));
-        self.samples(pieces, at, p);
-    }
-
-    /// Adds to the open contour the points of a curve `at` gives at the
-    /// ends of its `pieces`, in raster units, `end` at the last, each
-    /// rounded and kept unless it repeats the last point; past the limit,
-    /// only those within it, marking the flattening over. O(n) for its n
-    /// pieces.
-    #[inline(always)]
-    fn samples(&mut self, pieces: Pieces, at: impl Fn(f64) -> [f64; 2], end: [f64; 2]) {
-        if self.over {
-            // The contour's first point passed the limit.
-            return;
-        }
-        let n = pieces.count;
-        if n > self.room {
-            self.over = true;
-            self.some_samples(pieces, at);
-            return;
-        }
-        self.room -= n;
-        let (points, last) = (&mut *self.points, &mut self.last);
-        let mut keep = |point: [i32; 2]| {
-            if point != *last {
-                points.push(point);
-                *last = point;
-            }
-        };
-        // i / n as i × (1 / n), counted in `f64`, as `Pieces::parameters`
-        // gives them.
-        let mut i = 0.0;
-        for _ in 1..n {
-            i += 1.0;
-            keep(round(at(i * pieces.step)));
-        }
-        keep(round(end));
-    }
-
-    /// [`Flattener::samples`] of a curve whose `pieces` pass the room left:
-    /// the points within it, all of them before its end. O(r) for the r
-    /// points of room.
-    #[cold]
-    #[inline(never)]
-    fn some_samples(&mut self, pieces: Pieces, at: impl Fn(f64) -> [f64; 2]) {
-        let taken = std::mem::take(&mut self.room);
-        let mut i = 0.0;
-        for _ in 0..taken.min(pieces.count - 1) {
-            i += 1.0;
-            let point = round(at(i * pieces.step));
-            if point != self.last {
-                self.points.push(point);
-                self.last = point;
-            }
-        }
-    }
 }
 
 /// A curve's pieces of equal parameter step: their count n, and the step
