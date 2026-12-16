@@ -941,6 +941,7 @@ fn lines_avx2_mode<const MODE: u8>(
     out: &mut Vec<Line>,
     limit: u64,
 ) -> Option<u64> {
+    const _: () = assert!(LINE_BLOCK.is_multiple_of(4));
     let first = out.len();
     let shift256 = _mm256_setr_epi32(
         origin[0], origin[1], origin[0], origin[1], origin[0], origin[1], origin[0], origin[1],

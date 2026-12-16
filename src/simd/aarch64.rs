@@ -484,6 +484,7 @@ fn lines_neon_mode<const MODE: u8>(
     out: &mut Vec<Line>,
     limit: u64,
 ) -> Option<u64> {
+    const _: () = assert!(LINE_BLOCK.is_multiple_of(2));
     const STEPS: usize = LINE_BLOCK / 2;
     let first = out.len();
     let shift_arr = [origin[0], origin[1], origin[0], origin[1]];
