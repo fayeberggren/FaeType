@@ -120,7 +120,7 @@ fn valid(name: &str, words: &[u32]) {
 /// `spirv-val`.
 fn interface_kernel(
     name: &'static str,
-    body: impl FnOnce(&mut shader::Builder, [U32; 4], shader::Buffer<u32>, shader::Buffer<i32>),
+    body: impl FnOnce(&mut shader::Builder, [U32; 5], shader::Buffer<u32>, shader::Buffer<i32>),
 ) -> Vec<u32> {
     let words = shader::build(name, WORKGROUP, |b| {
         let push = b.push_constants();
@@ -143,8 +143,8 @@ fn interface_kernel(
 /// records. First one workgroup of a kernel that does nothing: the
 /// scratch read back must hold the noise uploaded but for the cleared
 /// words. Then two workgroups of one that stores input word `first` + x
-/// plus `jobs` at scratch word `coverage` + x for each invocation x below
-/// `count`: the scratch read back must match the interpreter's and that
+/// plus `jobs` and `record` at scratch word `coverage` + x for each
+/// invocation x below `count`: the scratch read back must match the interpreter's and that
 /// rule, so the words and every push constant reach the kernels intact,
 /// and invocations from `count` on write nothing.
 fn runs_kernels_without_loops(gpu: &Gpu) {
@@ -194,8 +194,8 @@ fn runs_kernels_without_loops(gpu: &Gpu) {
 const ECHO_GROUPS: u32 = 2;
 
 /// The echo kernel of step 1 and its case: invocation x below `count`
-/// stores input word `first` + x plus `jobs` at scratch word `coverage` +
-/// x, after a clear of the scratch's first 8 words.
+/// stores input word `first` + x plus `jobs` and `record` at scratch word
+/// `coverage` + x, after a clear of the scratch's first 8 words.
 struct Echo {
     words: Vec<u32>,
     push: Push,
@@ -212,10 +212,10 @@ impl Echo {
     fn new(random: &mut Random) -> Echo {
         let words = interface_kernel(
             "echo",
-            |b, [first, count, jobs, coverage], input, scratch| {
+            |b, [first, count, jobs, coverage, record], input, scratch| {
                 let id = b.invocation_x();
                 b.if_then(id.lt(count), |_| {
-                    let word = input.load(first + id) + jobs;
+                    let word = input.load(first + id) + jobs + record;
                     scratch.store(coverage + id, word.to_i32_bits());
                 });
             },
@@ -225,14 +225,16 @@ impl Echo {
             count: 100,
             jobs: 0x9e37_79b9,
             coverage: 20,
+            record: 0x7f4a_7c15,
         };
         let input: Vec<u32> = (0..128).map(|_| random.next() as u32).collect();
         let noise: Vec<u32> = (0..256).map(|_| random.next() as u32).collect();
         let mut expected = noise.clone();
         expected[..8].fill(0);
         for x in 0..push.count as usize {
-            expected[push.coverage as usize + x] =
-                input[push.first as usize + x].wrapping_add(push.jobs);
+            expected[push.coverage as usize + x] = input[push.first as usize + x]
+                .wrapping_add(push.jobs)
+                .wrapping_add(push.record);
         }
         Echo {
             words,

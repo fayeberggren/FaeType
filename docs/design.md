@@ -58,7 +58,7 @@ configuration.
 | SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) | — |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) | — |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) | — |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 2 take 1,05 to 1,2 times their ceilings at `x86-64-v3` and 1 takes 1,3 times its ceiling at `x86-64-v2` ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt`, and its check | Measurements at `armv8.2-a` and `armv8-a`; the budgets themselves: of the 21 measurements at each x86-64 level, which the budget file marks `over` where they fail, 2 take 1,05 to 1,07 times their ceilings at `x86-64-v3` and 1 takes 1,2 times its ceiling at `x86-64-v2` ([Budgets](#budgets)) |
 
 ## Conformance
 
@@ -751,19 +751,23 @@ Against its picture's 2³⁰, the smaller limit there, the heaviest keeps 4,0 at
 
 The GPU executor is the batch format and the accumulation and resolve compute
 kernels as SPIR-V 1.5 modules, with their buffer bindings, workgroup sizes,
-and dispatch counts per sequence. `RasterBatch` holds a frame's jobs, walks,
-and sequences, each sequence within the 16 MiB scratch (`raster::SCRATCH`),
-and `RasterBatch::words` lays them out, with each coverage row's job and row,
-as the kernels read them. `raster::gpu::Kernel::spirv` gives each kernel's
-module, which FæType's own kernel builder (`shader`) writes from Rust:
+and dispatch counts per sequence. `RasterBatch` holds a frame's jobs, their
+lines and walks, and sequences, each sequence within the 16 MiB scratch
+(`raster::SCRATCH`): a line within its job's rows as it is, walked from end
+to end, 5 words with its job, as every line of an atlas entry's job is; one
+that reaches past them, and a strip's, as a walk clipped to them, 9 words,
+where it starts and ends added. `RasterBatch::words` lays them out, with
+each coverage row's job and row, as the kernels read them.
+`raster::gpu::Kernel::spirv` gives each kernel's module, which FæType's own
+kernel builder (`shader`) writes from Rust:
 
 | Part | Layout |
 |---|---|
-| Workgroup | 64 × 1 × 1 invocations (`gpu::WORKGROUP`); invocation x takes the walk or row whose record, 9 or 2 words, starts at word `first` + x times its size, and those from `count` on do nothing |
+| Workgroup | 64 × 1 × 1 invocations (`gpu::WORKGROUP`); invocation x takes the line, walk, or row whose record, of `record` words, 5, 9, or 2, starts at word `first` + x times that, and those from `count` on do nothing |
 | Set 0, binding 0 | Read-only storage buffer of `u32`: the batch's words |
 | Set 0, binding 1 | Read-write storage buffer of `i32`: the scratch, a sequence's cells from word 0, then its coverage |
-| Push constants | 16 bytes (`gpu::Push`): the first walk's or row's word, the count, the job table's word, and the coverage's first scratch word |
-| Per sequence | `gpu::plan`: the bytes of cells to clear, then each kernel's dispatches, split at 65.535 workgroups, Vulkan's least `maxComputeWorkGroupCount[0]`, and needing no dependency among themselves; `gpu::coverage`: each job's byte offset and padded row length in the scratch for the copy, none for a job of no pixels; a strip's tiles lie side by side, each copied into its own slot |
+| Push constants | 20 bytes (`gpu::Push`): the first record's word, the count, the job table's word, the coverage's first scratch word, and the words a record takes, by which the accumulation tells lines from walks |
+| Per sequence | `gpu::plan`: the bytes of cells to clear, then each kernel's dispatches, the accumulation's over the sequence's lines and then its walks, split at 65.535 workgroups, Vulkan's least `maxComputeWorkGroupCount[0]`, and needing no dependency among themselves; `gpu::coverage`: each job's byte offset and padded row length in the scratch for the copy, none for a job of no pixels; a strip's tiles lie side by side, each copied into its own slot |
 
 The kernels compute in 32-bit integers with 32-bit atomic adds on a storage
 buffer, so they need no optional device feature, and divide only
@@ -1172,7 +1176,7 @@ rows count beyond their names:
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,9 ×) | within (0,9 ×) |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,9 ×) | within (0,9 ×) |
 | Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | 1,05 × over | within (0,9 ×) |
-| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | 1,2 × over | 1,3 × over |
+| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | 1,07 × over | 1,2 × over |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) |
 | `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,5 ×) |

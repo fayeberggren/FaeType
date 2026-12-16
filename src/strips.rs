@@ -826,6 +826,7 @@ mod tests {
                         rule: FillRule::NonZero,
                         supersample,
                         winding: 0,
+                        lines: 0..0,
                         walks: 0..0,
                         cells: 0,
                         coverage: 0,

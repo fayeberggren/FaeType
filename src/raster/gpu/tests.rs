@@ -15,7 +15,7 @@ use super::*;
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::fit::Mode;
 use crate::raster::tests::{bowl, circle, polygon, star};
-use crate::raster::{CpuRasterizer, FillRule, Line, SUPERSAMPLE, push_line};
+use crate::raster::{CpuRasterizer, FillRule, Line, SUPERSAMPLE, Walk, push_line};
 use crate::shader::interpret::{Module, Random};
 use crate::shader::tests::validates;
 use crate::strips::{TILE, Tiling};
@@ -37,59 +37,95 @@ fn emits_coverage_kernels_that_spirv_val_accepts() {
 }
 
 #[test]
-fn lays_the_push_constants_out_as_four_words() {
+fn lays_the_push_constants_out_as_five_words() {
     let push = Push {
         first: 1,
         count: 2,
         jobs: 3,
         coverage: 0x0405_0607,
+        record: 9,
     };
     let bytes = push.bytes();
     assert_eq!(bytes[0..4], 1u32.to_ne_bytes());
     assert_eq!(bytes[12..16], 0x0405_0607u32.to_ne_bytes());
+    assert_eq!(bytes[16..20], 9u32.to_ne_bytes());
     assert_eq!(
         [
             std::mem::offset_of!(Push, first),
             std::mem::offset_of!(Push, count),
             std::mem::offset_of!(Push, jobs),
             std::mem::offset_of!(Push, coverage),
+            std::mem::offset_of!(Push, record),
         ],
-        [0, 4, 8, 12]
+        [0, 4, 8, 12, 16]
     );
 }
 
 #[test]
 fn plans_each_sequence_s_clear_and_dispatches() {
     // Four supersampled 256 px jobs: three fit the first sequence, the
-    // fourth starts the second.
+    // fourth starts the second. Each square's two vertical sides lie
+    // within its rows, and the fourth's are also pushed reaching a
+    // pixel above them, clipped into walks.
     let mut batch = RasterBatch::default();
     let square = polygon(&[[0, 0], [1024, 0], [1024, 1024], [0, 1024]]);
-    for _ in 0..4 {
+    for _ in 0..3 {
         batch.push(256, 256, FillRule::NonZero, true, 0, &square, [0, 0]);
     }
+    let taller = polygon(&[[0, -1024], [1024, -1024], [1024, 1024], [0, 1024]]);
+    batch.push(
+        256,
+        256,
+        FillRule::NonZero,
+        true,
+        0,
+        &[square, taller].concat(),
+        [0, 0],
+    );
+    assert_eq!((batch.lines.len(), batch.walks.len()), (8, 2));
     let mut words = vec![7; 5];
     let tables = batch.words(&mut words);
     assert_eq!(batch.sequences.len(), 2);
     let second = &batch.sequences[1];
+    assert_eq!((second.lines.clone(), second.walks.clone()), (6..8, 0..2));
     let plan = plan(second, tables);
     assert_eq!(plan.clear, 4 * u64::from(second.cells));
     let accumulate: Vec<Dispatch> = plan.accumulate.collect();
+    let push = |first, count, record| Push {
+        first,
+        count,
+        jobs: tables.jobs,
+        coverage: second.cells,
+        record,
+    };
     assert_eq!(
         accumulate,
-        [Dispatch {
-            push: Push {
-                first: tables.walks + second.walks.start * WALK_WORDS as u32,
-                count: second.walks.end - second.walks.start,
-                jobs: tables.jobs,
-                coverage: second.cells,
+        [
+            Dispatch {
+                push: push(tables.lines + 6 * LINE_WORDS as u32, 2, LINE_WORDS as u32),
+                groups: 1,
             },
-            groups: 1,
-        }]
+            Dispatch {
+                push: push(tables.walks, 2, WALK_WORDS as u32),
+                groups: 1,
+            }
+        ]
     );
+    // Each line's record is its ends and its job, each walk's its words.
+    let line = &words[tables.lines as usize + 6 * LINE_WORDS..][..LINE_WORDS];
+    let first = batch.lines[6];
+    assert_eq!(
+        line,
+        [first.x0, first.y0, first.x1, first.y1, 3].map(|word| word as u32)
+    );
+    let walk = &words[tables.walks as usize..][..WALK_WORDS];
+    assert_eq!(walk, batch.walks[0].words());
+    assert_eq!(batch.walks[0].tag & !Walk::UP, 3);
     let resolve: Vec<Dispatch> = plan.resolve.collect();
     assert_eq!(resolve.len(), 1);
     assert_eq!(resolve[0].push.first, tables.rows + 768 * ROW_WORDS as u32);
     assert_eq!((resolve[0].push.count, resolve[0].groups), (256, 4));
+    assert_eq!(resolve[0].push.record, ROW_WORDS as u32);
     // The fourth job's coverage follows its sequence's cells.
     let fourth = coverage(&batch, 3);
     assert_eq!(
@@ -112,6 +148,7 @@ fn splits_dispatches_at_the_least_workgroup_count_limit() {
     let most = MAX_GROUPS * WORKGROUP;
     let sequence = Sequence {
         jobs: 0..1,
+        lines: 1..2 + most,
         walks: 3..3 + 2 * most + 5,
         rows: 0..0,
         cells: 12,
@@ -120,22 +157,29 @@ fn splits_dispatches_at_the_least_workgroup_count_limit() {
     let tables = Tables {
         jobs: 1,
         rows: 9,
-        walks: 9,
+        lines: 9,
+        walks: 2_000_000_000,
     };
     let plan = plan(&sequence, tables);
     let dispatches: Vec<Dispatch> = plan.accumulate.collect();
-    let counts: Vec<(u32, u32, u32)> = dispatches
+    let counts: Vec<(u32, u32, u32, u32)> = dispatches
         .iter()
-        .map(|dispatch| (dispatch.push.first, dispatch.push.count, dispatch.groups))
+        .map(|dispatch| {
+            let push = dispatch.push;
+            (push.first, push.count, push.record, dispatch.groups)
+        })
         .collect();
-    let first = 9 + 3 * WALK_WORDS as u32;
-    let step = most * WALK_WORDS as u32;
+    // The lines' dispatches, then the walks'.
+    let (line, walk) = (LINE_WORDS as u32, WALK_WORDS as u32);
+    let (lines, walks) = (9 + line, 2_000_000_000 + 3 * walk);
     assert_eq!(
         counts,
         [
-            (first, most, MAX_GROUPS),
-            (first + step, most, MAX_GROUPS),
-            (first + 2 * step, 5, 1)
+            (lines, most, line, MAX_GROUPS),
+            (lines + most * line, 1, line, 1),
+            (walks, most, walk, MAX_GROUPS),
+            (walks + most * walk, most, walk, MAX_GROUPS),
+            (walks + 2 * most * walk, 5, walk, 1)
         ]
     );
     assert!(
@@ -275,6 +319,9 @@ fn accumulates_the_cpu_s_cells(
         let job = &batch.jobs[index as usize];
         let start = job.cells as usize;
         let own = &mut cells[start..start + (job.stride() * job.rows()) as usize];
+        for line in &batch.lines[job.lines.start as usize..job.lines.end as usize] {
+            super::super::accumulate(&Walk::whole(line), job.stride() as i32, own);
+        }
         for walk in &batch.walks[job.walks.start as usize..job.walks.end as usize] {
             super::super::accumulate(walk, job.stride() as i32, own);
         }

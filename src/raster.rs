@@ -575,9 +575,36 @@ pub struct Walk {
 /// The words of a walk the kernels read.
 pub const WALK_WORDS: usize = 9;
 
+/// The words of a batch's line the kernels read: its ends as the batch
+/// holds them, then its job ([`RasterBatch::lines`]).
+pub const LINE_WORDS: usize = 5;
+
 impl Walk {
     /// The bit of [`Walk::tag`] set for a line that runs up.
     pub const UP: u32 = 1 << 31;
+
+    /// `line`, which is not horizontal, walked from end to end, as a
+    /// batch's line within its job's rows is. O(1).
+    #[inline(always)]
+    pub fn whole(line: &Line) -> Walk {
+        let up = line.y1 < line.y0;
+        let [xa, ya, xb, yb] = if up {
+            [line.x1, line.y1, line.x0, line.y0]
+        } else {
+            [line.x0, line.y0, line.x1, line.y1]
+        };
+        Walk {
+            xa,
+            ya,
+            xb,
+            yb,
+            start_y: ya,
+            start_x: xa,
+            start_r: 0,
+            end_y: yb,
+            tag: if up { Walk::UP } else { 0 },
+        }
+    }
 
     /// `line`, moved by −`origin` units, as it is walked within `rows`
     /// raster rows of its job; `None` for a horizontal line or one outside
@@ -598,17 +625,8 @@ impl Walk {
         let bottom = rows as i32 * UNIT;
         if ya >= 0 && yb <= bottom {
             // Within the rows, it is walked whole, unless horizontal.
-            return (ya < yb).then_some(Walk {
-                xa,
-                ya,
-                xb,
-                yb,
-                start_y: ya,
-                start_x: xa,
-                start_r: 0,
-                end_y: yb,
-                tag: if up { Walk::UP } else { 0 },
-            });
+            let moved = Line { x0, y0, x1, y1 };
+            return (ya < yb).then(|| Walk::whole(&moved));
         }
         let start_y = ya.max(0);
         let end_y = yb.min(bottom);
@@ -707,25 +725,95 @@ fn entry(xa: i32, ya: i32, xb: i32, yb: i32, y: i32) -> (i32, i32) {
 /// it ends. O(c) for c cells crossed.
 #[inline(always)]
 pub fn accumulate(walk: &Walk, stride: i32, cells: &mut [i32]) {
-    let dy = walk.yb - walk.ya;
-    let Some(dy) = NonZeroU32::new(dy.max(0) as u32) else {
+    walk_cells(walk, walk.tag & Walk::UP == 0, stride, cells);
+}
+
+/// [`accumulate`] of `line`, which is not horizontal, walked whole
+/// ([`Walk::whole`]), as a batch's line is. O(c) for c cells crossed.
+#[inline(always)]
+fn accumulate_line(line: &Line, stride: i32, cells: &mut [i32]) {
+    let down = line.y1 >= line.y0;
+    let ends = if down {
+        [line.x0, line.y0, line.x1, line.y1]
+    } else {
+        [line.x1, line.y1, line.x0, line.y0]
+    };
+    walk_cells(Whole(ends), down, stride, cells);
+}
+
+/// Where the walk functions read a walk's fields: a [`Walk`] in memory,
+/// or a line walked whole ([`Whole`]), which needs no walk made for it.
+trait Walked: Copy {
+    /// Its line's top end and bottom end, (`xa`, `ya`, `xb`, `yb`).
+    fn ends(self) -> [i32; 4];
+    /// Where it starts, (`start_x`, `start_r`, `start_y`).
+    fn start(self) -> [i32; 3];
+    /// Where it ends, `end_y`.
+    fn end_y(self) -> i32;
+}
+
+impl Walked for &Walk {
+    #[inline(always)]
+    fn ends(self) -> [i32; 4] {
+        [self.xa, self.ya, self.xb, self.yb]
+    }
+
+    #[inline(always)]
+    fn start(self) -> [i32; 3] {
+        [self.start_x, self.start_r, self.start_y]
+    }
+
+    #[inline(always)]
+    fn end_y(self) -> i32 {
+        self.end_y
+    }
+}
+
+/// A line walked from its top end to its bottom end, (`xa`, `ya`, `xb`,
+/// `yb`): a walk that starts and ends where its line does.
+#[derive(Clone, Copy)]
+struct Whole([i32; 4]);
+
+impl Walked for Whole {
+    #[inline(always)]
+    fn ends(self) -> [i32; 4] {
+        self.0
+    }
+
+    #[inline(always)]
+    fn start(self) -> [i32; 3] {
+        [self.0[0], 0, self.0[1]]
+    }
+
+    #[inline(always)]
+    fn end_y(self) -> i32 {
+        self.0[3]
+    }
+}
+
+/// [`accumulate`] of `walk`, `down` when it runs down. O(c) for c cells
+/// crossed.
+#[inline(always)]
+fn walk_cells<W: Walked>(walk: W, down: bool, stride: i32, cells: &mut [i32]) {
+    let [xa, ya, xb, yb] = walk.ends();
+    let Some(dy) = NonZeroU32::new((yb - ya).max(0) as u32) else {
         return;
     };
-    let dx = walk.xb - walk.xa;
+    let dx = xb - xa;
     let row = Row {
         stride,
         columns: stride.max(0),
         inner: (stride.max(1) - 1) as u32,
     };
-    match (dx, walk.tag & Walk::UP == 0) {
-        (0, down) if walk.start_r == 0 => match down {
-            true => vertical::<true>(walk, row, cells),
-            false => vertical::<false>(walk, row, cells),
+    match (dx, down) {
+        (0, down) if walk.start()[1] == 0 => match down {
+            true => vertical::<true, W>(walk, row, cells),
+            false => vertical::<false, W>(walk, row, cells),
         },
-        (..0, true) => sloped::<false, true>(walk, dx, dy, row, cells),
-        (..0, false) => sloped::<false, false>(walk, dx, dy, row, cells),
-        (_, true) => sloped::<true, true>(walk, dx, dy, row, cells),
-        (_, false) => sloped::<true, false>(walk, dx, dy, row, cells),
+        (..0, true) => sloped::<false, true, W>(walk, dx, dy, row, cells),
+        (..0, false) => sloped::<false, false, W>(walk, dx, dy, row, cells),
+        (_, true) => sloped::<true, true, W>(walk, dx, dy, row, cells),
+        (_, false) => sloped::<true, false, W>(walk, dx, dy, row, cells),
     }
 }
 
@@ -874,8 +962,9 @@ fn piece_area(rise: i32, width: i32, r1: i32, r23: i32) -> i32 {
 /// it runs down: each row's piece adds its rise times the distance to the
 /// right edge, exactly, the same for each whole row. O(r) for r rows.
 #[inline(never)]
-fn vertical<const DOWN: bool>(walk: &Walk, row: Row, cells: &mut [i32]) {
-    let (end, x, y) = (walk.end_y, walk.start_x, walk.start_y);
+fn vertical<const DOWN: bool, W: Walked>(walk: W, row: Row, cells: &mut [i32]) {
+    let [x, _, y] = walk.start();
+    let end = walk.end_y();
     let col = x >> 8;
     let width = UNIT * (col + 1) - x;
     let mut at = (y >> 8) * row.stride;
@@ -921,8 +1010,8 @@ fn vertical<const DOWN: bool>(walk: &Walk, row: Row, cells: &mut [i32]) {
 /// which differ from the absolute ones by the same multiple of 256 at both
 /// ends. O(c) for c cells crossed.
 #[inline(always)]
-fn sloped<const RIGHT: bool, const DOWN: bool>(
-    walk: &Walk,
+fn sloped<const RIGHT: bool, const DOWN: bool, W: Walked>(
+    walk: W,
     dx: i32,
     dy: NonZeroU32,
     rows: Row,
@@ -930,15 +1019,16 @@ fn sloped<const RIGHT: bool, const DOWN: bool>(
 ) {
     let adx = if RIGHT { dx } else { -dx };
     let dyi = dy.get() as i32;
-    let col = walk.start_x >> 8;
+    let [start_x, start_r, start_y] = walk.start();
+    let col = start_x >> 8;
     let d = if RIGHT {
-        ((col + 1) * UNIT - walk.start_x) * dyi - walk.start_r
+        ((col + 1) * UNIT - start_x) * dyi - start_r
     } else {
-        (walk.start_x - col * UNIT) * dyi + walk.start_r
+        (start_x - col * UNIT) * dyi + start_r
     };
     let cursor = Cursor {
         col,
-        at: (walk.start_y >> 8) * rows.stride,
+        at: (start_y >> 8) * rows.stride,
         d,
     };
     let slope = Slope {
@@ -949,9 +1039,9 @@ fn sloped<const RIGHT: bool, const DOWN: bool>(
         dy: Divisor::new(dy),
     };
     if adx as u32 <= dy.get() {
-        steep::<RIGHT, DOWN>(walk, cursor, &slope, rows, cells);
+        steep::<RIGHT, DOWN, W>(walk, cursor, &slope, rows, cells);
     } else {
-        shallow::<RIGHT, DOWN>(walk, cursor, &slope, rows, cells);
+        shallow::<RIGHT, DOWN, W>(walk, cursor, &slope, rows, cells);
     }
 }
 
@@ -978,8 +1068,8 @@ struct Slope {
 /// end; how many whole rows follow it; and the last, which starts on a
 /// row boundary, 0 when the first ends the walk. O(1).
 #[inline(always)]
-fn rises(walk: &Walk) -> (i32, i32, i32) {
-    let (start, end) = (walk.start_y, walk.end_y);
+fn rises<W: Walked>(walk: W) -> (i32, i32, i32) {
+    let (start, end) = (walk.start()[2], walk.end_y());
     let first = (((start >> 8) + 1) * UNIT).min(end);
     if first >= end {
         return (first - start, 0, 0);
@@ -1098,19 +1188,20 @@ const PLAIN_RUN: i32 = 4;
 /// line's end: its area 4 dY W / 8, rounded, with no remainders; whether
 /// it was. O(1).
 #[inline(always)]
-fn one_cell<const DOWN: bool>(
-    walk: &Walk,
+fn one_cell<const DOWN: bool, W: Walked>(
+    walk: W,
     cursor: Cursor,
     (first, whole, last): (i32, i32, i32),
     slope: &Slope,
     rows: Row,
     cells: &mut [i32],
 ) -> bool {
-    let whole_line = walk.start_r == 0 && walk.end_y == walk.yb;
+    let ([_, _, xb, yb], [start_x, start_r, _]) = (walk.ends(), walk.start());
+    let whole_line = start_r == 0 && walk.end_y() == yb;
     if whole != 0 || last != 0 || !whole_line || cursor.d < first * slope.adx {
         return false;
     }
-    let width = 2 * UNIT * (cursor.col + 1) - walk.start_x - walk.xb;
+    let width = 2 * UNIT * (cursor.col + 1) - start_x - xb;
     let area = piece_area(first, width, 0, 0);
     rows.pair::<DOWN>(cells, cursor.at, cursor.col, area, first * UNIT - area);
     true
@@ -1119,15 +1210,15 @@ fn one_cell<const DOWN: bool>(
 /// [`sloped`] of a walk of |dx| at most its dy, which crosses at most one
 /// column boundary a row. O(c) for c cells crossed.
 #[inline(never)]
-fn steep<const RIGHT: bool, const DOWN: bool>(
-    walk: &Walk,
+fn steep<const RIGHT: bool, const DOWN: bool, W: Walked>(
+    walk: W,
     mut cursor: Cursor,
     slope: &Slope,
     rows: Row,
     cells: &mut [i32],
 ) {
     let (first, whole, last) = rises(walk);
-    if one_cell::<DOWN>(walk, cursor, (first, whole, last), slope, rows, cells) {
+    if one_cell::<DOWN, W>(walk, cursor, (first, whole, last), slope, rows, cells) {
         return;
     }
     steep_row::<RIGHT, DOWN>(&mut cursor, first, slope, rows, cells);
@@ -1232,15 +1323,15 @@ fn steep_row<const RIGHT: bool, const DOWN: bool>(
 /// comes by a step of ⌊256 dy / |dx|⌋ and the remainder. O(c) for c cells
 /// crossed.
 #[inline(never)]
-fn shallow<const RIGHT: bool, const DOWN: bool>(
-    walk: &Walk,
+fn shallow<const RIGHT: bool, const DOWN: bool, W: Walked>(
+    walk: W,
     mut cursor: Cursor,
     slope: &Slope,
     rows: Row,
     cells: &mut [i32],
 ) {
     let (first, whole, last) = rises(walk);
-    if one_cell::<DOWN>(walk, cursor, (first, whole, last), slope, rows, cells) {
+    if one_cell::<DOWN, W>(walk, cursor, (first, whole, last), slope, rows, cells) {
         return;
     }
     if slope.dy.get() > MAX_EXTENT {
@@ -1369,8 +1460,9 @@ pub fn fill(sum: i32, rule: FillRule) -> i32 {
 
 /// One job of a batch: a `width` × `height` coverage image filled under
 /// `rule`, supersampled when `supersample`, its rows' sums starting from
-/// `winding`, the gap winding of a strip; its walks; and where its
-/// accumulation cells and coverage words start in its sequence's scratch.
+/// `winding`, the gap winding of a strip; its lines and walks; and where
+/// its accumulation cells and coverage words start in its sequence's
+/// scratch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub width: u32,
@@ -1378,6 +1470,7 @@ pub struct Job {
     pub rule: FillRule,
     pub supersample: bool,
     pub winding: i32,
+    pub lines: Range<u32>,
     pub walks: Range<u32>,
     pub cells: u32,
     pub coverage: u32,
@@ -1439,6 +1532,7 @@ impl Job {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sequence {
     pub jobs: Range<u32>,
+    pub lines: Range<u32>,
     pub walks: Range<u32>,
     /// Its jobs' coverage rows among the batch's, which count each job's
     /// rows in turn.
@@ -1449,14 +1543,19 @@ pub struct Sequence {
     pub words: u32,
 }
 
-/// Segments and jobs for the GPU path: the frame's jobs, their walks, and
-/// the sequences they split into, each within [`SCRATCH`], whose coverage
-/// rows count the jobs' rows in order. It keeps its allocations across
-/// frames.
+/// Segments and jobs for the GPU path: the frame's jobs, their lines and
+/// walks, and the sequences they split into, each within [`SCRATCH`],
+/// whose coverage rows count the jobs' rows in order. It keeps its
+/// allocations across frames.
 #[derive(Debug, Default)]
 pub struct RasterBatch {
     pub jobs: Vec<Job>,
-    /// Each job's walks in turn, each tagged with its job.
+    /// Each job's lines in turn that lie within its rows, moved by its
+    /// origin, none horizontal: each is walked from end to end
+    /// ([`Walk::whole`]).
+    pub lines: Vec<Line>,
+    /// Each job's walks in turn, each tagged with its job: a strip's, and
+    /// its lines that reach past its rows, clipped to them.
     pub walks: Vec<Walk>,
     pub sequences: Vec<Sequence>,
     /// The coverage rows of its jobs.
@@ -1466,6 +1565,7 @@ pub struct RasterBatch {
 impl RasterBatch {
     pub fn clear(&mut self) {
         self.jobs.clear();
+        self.lines.clear();
         self.walks.clear();
         self.sequences.clear();
         self.rows = 0;
@@ -1478,10 +1578,12 @@ impl RasterBatch {
     /// Adds the job of filling `lines`, moved by −`origin` raster units,
     /// into a `width` × `height` image under `rule`, supersampled when
     /// `supersample`, from `winding`, in the last sequence or, when that
-    /// would pass the scratch, a new one; returns its index. Each line lies
-    /// within [`MAX_EXTENT`] along both axes, as [`push_line`] splits them:
-    /// the executors' arithmetic holds only there ([`accumulate`]). O(l)
-    /// for l lines.
+    /// would pass the scratch, a new one; returns its index. A line within
+    /// the job's rows goes to [`RasterBatch::lines`] as it is, one that
+    /// reaches past them to [`RasterBatch::walks`] clipped to them, and a
+    /// horizontal one nowhere. Each line lies within [`MAX_EXTENT`] along
+    /// both axes, as [`push_line`] splits them: the executors' arithmetic
+    /// holds only there ([`accumulate`]). O(l) for l lines.
     ///
     /// # Panics
     ///
@@ -1503,38 +1605,24 @@ impl RasterBatch {
             rule,
             supersample,
             winding,
-            |rows, job, walks| {
-                // A line within the rows is walked whole, as `Walk::new` makes
-                // it, unless horizontal.
-                let bottom = rows as i32 * UNIT;
-                walks.reserve(lines.len());
+            |rows, job, kept, walks| {
+                // Both ends within the rows, as unsigned compares take
+                // them: the rows' bottom, at most 2³⁰ for a job with
+                // cells, lies below any negative y's bits.
+                let bottom = rows.saturating_mul(UNIT as u32);
+                kept.reserve(lines.len());
                 for line in lines {
-                    let [x0, y0, x1, y1] = [
-                        line.x0 - origin[0],
-                        line.y0 - origin[1],
-                        line.x1 - origin[0],
-                        line.y1 - origin[1],
-                    ];
-                    let up = y1 < y0;
-                    let [xa, ya, xb, yb] = if up {
-                        [x1, y1, x0, y0]
-                    } else {
-                        [x0, y0, x1, y1]
+                    let moved = Line {
+                        x0: line.x0 - origin[0],
+                        y0: line.y0 - origin[1],
+                        x1: line.x1 - origin[0],
+                        y1: line.y1 - origin[1],
                     };
-                    if ya >= 0 && yb <= bottom {
-                        if ya < yb {
-                            walks.push(Walk {
-                                xa,
-                                ya,
-                                xb,
-                                yb,
-                                start_y: ya,
-                                start_x: xa,
-                                start_r: 0,
-                                end_y: yb,
-                                tag: job | u32::from(up) << 31,
-                            });
-                        }
+                    if moved.y0 == moved.y1 {
+                        continue;
+                    }
+                    if moved.y0 as u32 <= bottom && moved.y1 as u32 <= bottom {
+                        kept.push(moved);
                     } else if let Some(walk) = clipped(line, origin, rows, job) {
                         walks.push(walk);
                     }
@@ -1569,7 +1657,7 @@ impl RasterBatch {
             rule,
             supersample,
             winding,
-            |rows, job, out| {
+            |rows, job, _, out| {
                 debug_assert!(
                     walks.iter().all(|walk| {
                         walk.start_y >= 0
@@ -1585,8 +1673,8 @@ impl RasterBatch {
         )
     }
 
-    /// Adds a job, its walks appended by `walks` given its raster rows and
-    /// its index. O(1) besides `walks`.
+    /// Adds a job, its lines and walks appended by `add` given its raster
+    /// rows and its index. O(1) besides `add`.
     fn push_with(
         &mut self,
         width: u32,
@@ -1594,7 +1682,7 @@ impl RasterBatch {
         rule: FillRule,
         supersample: bool,
         winding: i32,
-        walks: impl FnOnce(u32, u32, &mut Vec<Walk>),
+        add: impl FnOnce(u32, u32, &mut Vec<Line>, &mut Vec<Walk>),
     ) -> usize {
         let index = self.jobs.len() as u32;
         let mut job = Job {
@@ -1603,6 +1691,7 @@ impl RasterBatch {
             rule,
             supersample,
             winding,
+            lines: 0..0,
             walks: 0..0,
             cells: 0,
             coverage: 0,
@@ -1617,9 +1706,11 @@ impl RasterBatch {
             (u64::from(sequence.cells) + u64::from(sequence.words) + needed) * 4 <= SCRATCH
         });
         if !fits {
-            let (walks, rows) = (self.walks.len() as u32, self.rows);
+            let (lines, walks, rows) =
+                (self.lines.len() as u32, self.walks.len() as u32, self.rows);
             self.sequences.push(Sequence {
                 jobs: index..index,
+                lines: lines..lines,
                 walks: walks..walks,
                 rows: rows..rows,
                 cells: 0,
@@ -1632,11 +1723,13 @@ impl RasterBatch {
         job.coverage = sequence.words;
         sequence.cells += job.stride() * job.rows();
         sequence.words += job.out_stride() * height;
-        let first = self.walks.len() as u32;
-        walks(job.rows(), index, &mut self.walks);
-        job.walks = first..self.walks.len() as u32;
+        let (lines, walks) = (self.lines.len() as u32, self.walks.len() as u32);
+        add(job.rows(), index, &mut self.lines, &mut self.walks);
+        job.lines = lines..self.lines.len() as u32;
+        job.walks = walks..self.walks.len() as u32;
         self.rows += height;
         sequence.jobs.end = index + 1;
+        sequence.lines.end = self.lines.len() as u32;
         sequence.walks.end = self.walks.len() as u32;
         sequence.rows.end = self.rows;
         self.jobs.push(job);
@@ -1649,25 +1742,26 @@ impl RasterBatch {
 pub struct Tables {
     pub jobs: u32,
     pub rows: u32,
+    pub lines: u32,
     pub walks: u32,
 }
 
 impl RasterBatch {
     /// Appends the words the kernels read to `out`: the jobs, each
-    /// coverage row's job and its row there, then the walks; returns where
-    /// each table starts in `out`. O(j + r + w) for its jobs, coverage
-    /// rows, and walks.
+    /// coverage row's job and its row there, the lines, each with its
+    /// job, then the walks; returns where each table starts in `out`.
+    /// O(j + r + l + w) for its jobs, coverage rows, lines, and walks.
     pub fn words(&self, out: &mut Vec<u32>) -> Tables {
         let rows: usize = self.jobs.iter().map(|job| job.height as usize).sum();
         let jobs = out.len();
-        let (rows_at, walks_at) = (
-            jobs + self.jobs.len() * JOB_WORDS,
-            jobs + self.jobs.len() * JOB_WORDS + rows * ROW_WORDS,
-        );
+        let rows_at = jobs + self.jobs.len() * JOB_WORDS;
+        let lines_at = rows_at + rows * ROW_WORDS;
+        let walks_at = lines_at + self.lines.len() * LINE_WORDS;
         // The tables in place, each word written over a zero.
         out.resize(walks_at + self.walks.len() * WALK_WORDS, 0);
         let (job_words, rest) = out[jobs..].split_at_mut(rows_at - jobs);
-        let (row_words, walk_words) = rest.split_at_mut(walks_at - rows_at);
+        let (row_words, rest) = rest.split_at_mut(lines_at - rows_at);
+        let (line_words, walk_words) = rest.split_at_mut(walks_at - lines_at);
         let mut row_slots = row_words.chunks_exact_mut(ROW_WORDS);
         let job_slots = job_words.chunks_exact_mut(JOB_WORDS);
         for ((index, job), slot) in self.jobs.iter().enumerate().zip(job_slots) {
@@ -1675,6 +1769,14 @@ impl RasterBatch {
             // Each coverage row's job and its row there, in order.
             for (row, slot) in (0..job.height).zip(&mut row_slots) {
                 slot.copy_from_slice(&[index as u32, row]);
+            }
+        }
+        // Each line's ends and its job, the jobs' lines lying in turn.
+        let mut line_slots = line_words.chunks_exact_mut(LINE_WORDS);
+        for (index, job) in self.jobs.iter().enumerate() {
+            let lines = &self.lines[job.lines.start as usize..job.lines.end as usize];
+            for (&Line { x0, y0, x1, y1 }, slot) in lines.iter().zip(&mut line_slots) {
+                slot.copy_from_slice(&[x0 as u32, y0 as u32, x1 as u32, y1 as u32, index as u32]);
             }
         }
         for (walk, slot) in self
@@ -1687,6 +1789,7 @@ impl RasterBatch {
         Tables {
             jobs: jobs as u32,
             rows: rows_at as u32,
+            lines: lines_at as u32,
             walks: walks_at as u32,
         }
     }
@@ -1707,8 +1810,9 @@ impl CpuRasterizer {
     /// cells crossed and p raster pixels.
     pub fn job(&mut self, batch: &RasterBatch, index: usize, out: &mut [u8], stride: usize) {
         let job = &batch.jobs[index];
+        let lines = &batch.lines[job.lines.start as usize..job.lines.end as usize];
         let walks = &batch.walks[job.walks.start as usize..job.walks.end as usize];
-        self.walks(job, walks, out, stride);
+        self.run(job, lines, walks, out, stride);
     }
 
     /// Fills `lines`, moved by −`origin` raster units, into a `width` ×
@@ -1741,6 +1845,7 @@ impl CpuRasterizer {
             rule,
             supersample,
             winding,
+            lines: 0..0,
             walks: 0..0,
             cells: 0,
             coverage: 0,
@@ -1784,25 +1889,41 @@ impl CpuRasterizer {
             rule,
             supersample,
             winding,
+            lines: 0..0,
             walks: 0..0,
             cells: 0,
             coverage: 0,
             sequence: 0,
         };
-        self.walks(&job, walks, out, stride);
+        self.run(&job, &[], walks, out, stride);
     }
 
-    /// Accumulates `walks` into `job`'s cells and resolves them into `out`.
-    /// O(c + p) for c cells crossed and p raster pixels.
-    fn walks(&mut self, job: &Job, walks: &[Walk], out: &mut [u8], stride: usize) {
+    /// Accumulates `lines`, each walked whole ([`Walk::whole`]), and
+    /// `walks` into `job`'s cells and resolves them into `out`. O(c + p)
+    /// for c cells crossed and p raster pixels.
+    #[inline(always)]
+    fn run(&mut self, job: &Job, lines: &[Line], walks: &[Walk], out: &mut [u8], stride: usize) {
         let cells_per_row = job.stride() as i32;
         self.cells.clear();
         self.cells
             .resize(job.stride() as usize * job.rows() as usize, 0);
+        if !lines.is_empty() {
+            accumulate_lines(lines, cells_per_row, &mut self.cells);
+        }
         for walk in walks {
             accumulate(walk, cells_per_row, &mut self.cells);
         }
         crate::simd::Kernel::chosen().resolve(job, &self.cells, out, stride);
+    }
+}
+
+/// [`accumulate_line`] of each of `lines`, a job's, `stride` cells a
+/// row, kept apart from the loop over a job's walks. O(c) for c cells
+/// crossed.
+#[inline(never)]
+fn accumulate_lines(lines: &[Line], stride: i32, cells: &mut [i32]) {
+    for line in lines {
+        accumulate_line(line, stride, cells);
     }
 }
 

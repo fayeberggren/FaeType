@@ -15,10 +15,10 @@
 //!
 //! | Part | Layout |
 //! |---|---|
-//! | Workgroup | [`WORKGROUP`] × 1 × 1 invocations; invocation x takes the walk or row whose record starts at word `first` + x × [`WALK_WORDS`] or [`ROW_WORDS`] of the input, and those from `count` on do nothing |
+//! | Workgroup | [`WORKGROUP`] × 1 × 1 invocations; invocation x takes the line, walk, or row whose record starts at word `first` + x × `record` of the input, [`LINE_WORDS`], [`WALK_WORDS`], or [`ROW_WORDS`], and those from `count` on do nothing |
 //! | [`INPUT_BINDING`] | Read-only storage buffer of `u32`: the words [`RasterBatch::words`](super::RasterBatch::words) lays out |
 //! | [`SCRATCH_BINDING`] | Read-write storage buffer of `i32`, [`SCRATCH`](super::SCRATCH) bytes: a sequence's accumulation cells from word 0, then its coverage, four 8-bit values per word, rows padded to whole words |
-//! | Push constants | [`Push`], 16 bytes at offset 0 |
+//! | Push constants | [`Push`], 20 bytes at offset 0 |
 //!
 //! For each sequence of a batch, [`plan`] gives the clear of its cells and
 //! the dispatches of each kernel, and [`coverage`] where each of its jobs'
@@ -40,7 +40,9 @@
 
 use std::ops::Range;
 
-use super::{FULL, JOB_WORDS, ROW_WORDS, RasterBatch, Sequence, Tables, UNIT, WALK_WORDS};
+use super::{
+    FULL, JOB_WORDS, LINE_WORDS, ROW_WORDS, RasterBatch, Sequence, Tables, UNIT, WALK_WORDS,
+};
 use crate::shader::{self, Access, Bool, Buffer, Builder, I32, Shader, U32, Var, select};
 
 /// Invocations per workgroup of both kernels, along x.
@@ -59,24 +61,29 @@ pub const INPUT_BINDING: Binding = Binding { set: 0, binding: 0 };
 /// The scratch.
 pub const SCRATCH_BINDING: Binding = Binding { set: 0, binding: 1 };
 
-/// A kernel's push constants, four `u32` words.
+/// A kernel's push constants, five `u32` words.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Push {
-    /// The word of the dispatch's first walk or row record in the input.
+    /// The word of the dispatch's first line, walk, or row record in the
+    /// input.
     pub first: u32,
-    /// How many walks or rows the dispatch takes.
+    /// How many lines, walks, or rows the dispatch takes.
     pub count: u32,
     /// The word of the batch's first job record in the input.
     pub jobs: u32,
     /// The scratch word where the sequence's coverage starts, after its
     /// cells.
     pub coverage: u32,
+    /// The words of each of the dispatch's records: [`LINE_WORDS`] for a
+    /// batch's lines and [`WALK_WORDS`] for its walks, which the
+    /// accumulation tells apart by it, or [`ROW_WORDS`] for coverage rows.
+    pub record: u32,
 }
 
 /// The size of [`Push`] in bytes, the push-constant range of a pipeline
 /// layout that runs the kernels.
-pub const PUSH_BYTES: u32 = 16;
+pub const PUSH_BYTES: u32 = 20;
 
 const _: () = assert!(size_of::<Push>() == PUSH_BYTES as usize);
 
@@ -85,7 +92,13 @@ impl Push {
     /// order, in the host's byte order.
     pub fn bytes(&self) -> [u8; PUSH_BYTES as usize] {
         let mut out = [0; PUSH_BYTES as usize];
-        let words = [self.first, self.count, self.jobs, self.coverage];
+        let words = [
+            self.first,
+            self.count,
+            self.jobs,
+            self.coverage,
+            self.record,
+        ];
         for (bytes, word) in out.chunks_exact_mut(4).zip(words) {
             bytes.copy_from_slice(&word.to_ne_bytes());
         }
@@ -96,7 +109,7 @@ impl Push {
 /// One of the coverage kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kernel {
-    /// One invocation per walk, adding to the sequence's cells.
+    /// One invocation per line or walk, adding to the sequence's cells.
     Accumulate,
     /// One invocation per coverage row, resolving the cells into coverage.
     Resolve,
@@ -126,16 +139,19 @@ pub struct Dispatch {
     pub groups: u32,
 }
 
-/// The dispatches of one kernel over a sequence's walks or rows, in order,
-/// each of at most [`MAX_GROUPS`] workgroups. They need no dependency
-/// between them: the accumulation's adds are atomic, and the resolution's
-/// rows write disjoint words.
+/// The dispatches of one kernel over a sequence's records, in order, each
+/// of at most [`MAX_GROUPS`] workgroups: the accumulation's over its lines,
+/// then over its walks, and the resolution's over its rows. They need no
+/// dependency between them: the accumulation's adds are atomic, and the
+/// resolution's rows write disjoint words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dispatches {
-    /// The next dispatch's push constants, its count all that is left.
+    /// The next dispatch's push constants, its count all that is left of
+    /// its table's records.
     next: Push,
-    /// The words of each walk or row record.
-    record: u32,
+    /// The push constants of the records of another table that follow
+    /// them, a count of 0 for none.
+    then: Push,
 }
 
 impl Iterator for Dispatches {
@@ -144,11 +160,14 @@ impl Iterator for Dispatches {
     /// O(1).
     fn next(&mut self) -> Option<Dispatch> {
         if self.next.count == 0 {
-            return None;
+            if self.then.count == 0 {
+                return None;
+            }
+            self.next = std::mem::take(&mut self.then);
         }
         let count = self.next.count.min(MAX_GROUPS * WORKGROUP);
         let push = Push { count, ..self.next };
-        self.next.first += count * self.record;
+        self.next.first += count * self.next.record;
         self.next.count -= count;
         Some(Dispatch {
             push,
@@ -165,7 +184,8 @@ pub struct Plan {
     /// clears to 0 first, the sequence's cells; 0, and no clear, when it
     /// has none.
     pub clear: u64,
-    /// The accumulation kernel's dispatches, after the clear.
+    /// The accumulation kernel's dispatches, over the sequence's lines and
+    /// then its walks, after the clear.
     pub accumulate: Dispatches,
     /// The resolution kernel's dispatches, after every accumulation
     /// dispatch; the jobs' coverage ([`coverage`]) is ready for copies
@@ -179,19 +199,23 @@ pub struct Plan {
 /// `maxStorageBufferRange`, which Vulkan lets be as small as 2²⁷ bytes.
 /// O(1).
 pub fn plan(sequence: &Sequence, tables: Tables) -> Plan {
-    let dispatches = |table: u32, records: &Range<u32>, record: usize| Dispatches {
-        next: Push {
-            first: table + records.start * record as u32,
-            count: records.end - records.start,
-            jobs: tables.jobs,
-            coverage: sequence.cells,
-        },
+    let push = |table: u32, records: &Range<u32>, record: usize| Push {
+        first: table + records.start * record as u32,
+        count: records.end - records.start,
+        jobs: tables.jobs,
+        coverage: sequence.cells,
         record: record as u32,
     };
     Plan {
         clear: 4 * u64::from(sequence.cells),
-        accumulate: dispatches(tables.walks, &sequence.walks, WALK_WORDS),
-        resolve: dispatches(tables.rows, &sequence.rows, ROW_WORDS),
+        accumulate: Dispatches {
+            next: push(tables.lines, &sequence.lines, LINE_WORDS),
+            then: push(tables.walks, &sequence.walks, WALK_WORDS),
+        },
+        resolve: Dispatches {
+            next: push(tables.rows, &sequence.rows, ROW_WORDS),
+            then: Push::default(),
+        },
     }
 }
 
@@ -262,7 +286,7 @@ fn advance(x: I32, r: I32, rise: I32, dx: I32, dy: I32) -> (I32, I32) {
 /// The accumulation kernel. O(1): the kernel is fixed.
 fn accumulate() -> Result<Shader, shader::Error> {
     shader::build("coverage_accumulate", WORKGROUP, |b| {
-        let [first, count, jobs, _] = b.push_constants();
+        let [first, count, jobs, _, record] = b.push_constants();
         let input = b.storage::<u32>(INPUT_BINDING.set, INPUT_BINDING.binding, Access::Read);
         let cells = b.storage::<i32>(
             SCRATCH_BINDING.set,
@@ -271,21 +295,32 @@ fn accumulate() -> Result<Shader, shader::Error> {
         );
         let id = b.invocation_x();
         b.if_then(id.lt(count), |b| {
-            let base = first + id * WALK_WORDS as u32;
+            let base = first + id * record;
+            // A walk's record holds where it starts and ends, and its tag;
+            // a line's, its ends as given and its job, walked from its top
+            // end to its bottom end. A line's reads stay within its
+            // record.
+            let clipped = record.eq(WALK_WORDS as u32);
             let word = |k: u32| input.load(base + k).to_i32_bits();
-            let packed = input.load(base + 8u32);
-            let job = packed & 0x7fff_ffffu32;
-            let dir = select((packed >> 31u32).eq(1u32), I32::lit(-1), I32::lit(1));
+            let clip = |k: u32| input.load(select(clipped, base + k, base)).to_i32_bits();
+            let (x0, y0, x1, y1) = (word(0), word(1), word(2), word(3));
+            let packed = input.load(base + select(clipped, U32::lit(8), U32::lit(4)));
+            let swap = !clipped & y1.lt(y0);
+            let (xa, ya) = (select(swap, x1, x0), select(swap, y1, y0));
+            let (xb, yb) = (select(swap, x0, x1), select(swap, y0, y1));
+            let job = select(clipped, packed & 0x7fff_ffffu32, packed);
+            let up = select(clipped, (packed >> 31u32).eq(1u32), swap);
+            let dir = select(up, I32::lit(-1), I32::lit(1));
             let job_base = jobs + job * JOB_WORDS as u32;
             let walk = WalkValues {
-                xa: word(0),
-                ya: word(1),
-                xb: word(2),
-                yb: word(3),
-                start_y: word(4),
-                start_x: word(5),
-                start_r: word(6),
-                end: word(7),
+                xa,
+                ya,
+                xb,
+                yb,
+                start_y: select(clipped, clip(4), ya),
+                start_x: select(clipped, clip(5), xa),
+                start_r: select(clipped, clip(6), I32::lit(0)),
+                end: select(clipped, clip(7), yb),
                 dir,
                 first_cell: input.load(job_base).to_i32_bits(),
                 stride: input.load(job_base + 1u32).to_i32_bits(),
@@ -449,7 +484,7 @@ fn fill(sum: I32, even_odd: Bool) -> I32 {
 /// The resolution kernel. O(1): the kernel is fixed.
 fn resolve() -> Result<Shader, shader::Error> {
     shader::build("coverage_resolve", WORKGROUP, |b| {
-        let [first, count, jobs, coverage] = b.push_constants();
+        let [first, count, jobs, coverage, record] = b.push_constants();
         let input = b.storage::<u32>(INPUT_BINDING.set, INPUT_BINDING.binding, Access::Read);
         let scratch = b.storage::<i32>(
             SCRATCH_BINDING.set,
@@ -458,7 +493,7 @@ fn resolve() -> Result<Shader, shader::Error> {
         );
         let id = b.invocation_x();
         b.if_then(id.lt(count), |b| {
-            let row_base = first + id * ROW_WORDS as u32;
+            let row_base = first + id * record;
             let job = input.load(row_base);
             let y = input.load(row_base + 1u32).to_i32_bits();
             let job_base = jobs + job * JOB_WORDS as u32;

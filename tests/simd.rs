@@ -114,6 +114,9 @@ impl Checker {
         self.cells.clear();
         self.cells
             .resize(job.stride() as usize * job.rows() as usize, 0);
+        for line in &self.batch.lines {
+            accumulate(&Walk::whole(line), job.stride() as i32, &mut self.cells);
+        }
         for walk in &self.batch.walks {
             accumulate(walk, job.stride() as i32, &mut self.cells);
         }

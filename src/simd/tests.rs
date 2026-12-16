@@ -1,7 +1,7 @@
 use super::*;
 use crate::face::{FaceInstance, Scratch};
 use crate::flatten::Polygons;
-use crate::raster::{FULL, FillRule, RasterBatch, UNIT, accumulate};
+use crate::raster::{FULL, FillRule, RasterBatch, UNIT, Walk, accumulate};
 use crate::test_fonts;
 
 /// A xorshift generator.
@@ -25,7 +25,7 @@ impl Random {
     }
 }
 
-/// A job of `width` × `height` pixels without walks.
+/// A job of `width` × `height` pixels without lines or walks.
 fn job(width: u32, height: u32, rule: FillRule, supersample: bool, winding: i32) -> Job {
     Job {
         width,
@@ -33,6 +33,7 @@ fn job(width: u32, height: u32, rule: FillRule, supersample: bool, winding: i32)
         rule,
         supersample,
         winding,
+        lines: 0..0,
         walks: 0..0,
         cells: 0,
         coverage: 0,
@@ -198,6 +199,9 @@ fn matches_the_reference_on_the_test_fonts_glyphs() {
                             let job = &batch.jobs[index];
                             cells.clear();
                             cells.resize(job.stride() as usize * job.rows() as usize, 0);
+                            for line in &batch.lines {
+                                accumulate(&Walk::whole(line), job.stride() as i32, &mut cells);
+                            }
                             for walk in &batch.walks {
                                 accumulate(walk, job.stride() as i32, &mut cells);
                             }
