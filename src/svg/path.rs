@@ -3,10 +3,12 @@
 //!
 //! [`parse`] reads every path command, relative and absolute, implicit
 //! repetitions included; smooth curves reflect the previous segment's last
-//! control point; arcs become cubics, at most a quarter turn each, after
-//! the implementation notes' corrections: an arc to its own start is
-//! dropped, one with a zero radius is a line, radii are made positive and
-//! scaled up uniformly until the ellipse reaches. On an error the path
+//! control point; arcs become cubics, at most a thirty-second of a turn
+//! each ([`ARC_STEP`]), after the implementation notes' corrections: an
+//! arc to its own start is dropped, one with a zero radius is a line,
+//! radii are made positive and scaled up uniformly until the ellipse
+//! reaches. Basic shapes' ellipses and rounded corners become cubics of
+//! at most a sixteenth of a turn ([`SHAPE_STEP`]). On an error the path
 //! keeps the segments before the command that holds it, and a command's
 //! parameter sets before an incomplete one, as SVG 2's error handling
 //! requires; path data that does not start with a move is empty. A
@@ -16,9 +18,32 @@
 use super::units::Cursor;
 use crate::outline::Command;
 
-/// The control-point distance of a cubic quarter circle of radius 1:
-/// 4/3 × tan(π/8).
-const KAPPA: f64 = 0.552_284_749_830_793_4;
+/// The most of a turn one cubic of a path's arc spans: a thirty-second.
+/// A cubic of an arc has its control points 4/3 × tan(θ/4) of the radius
+/// along the arc's directions at its ends, for θ the angle it spans, and
+/// lies outside the ellipse; both its distance from it and how much
+/// longer it runs fall with θ⁶. At a thirty-second each lies within
+/// 1,1 × 10⁻⁹ of the ellipse's larger radius, and the cubics run at most
+/// 4,2 × 10⁻⁹ of it longer a turn (a circle's 5,3 × 10⁻¹⁰ of its length),
+/// before their points round to f32. So the cubics, and a dash end along
+/// an arc placed by their length, stay within the stroker's least
+/// tolerance, 2⁻²² of the path's extent, of SVG 2's at every scale:
+/// within 0,91 of it for one short arc about the tip of the thinnest
+/// ellipse, the worst case, and less for any other; and within 1/16 px
+/// for radii up to 1,4 × 10⁷ px, past the 10⁶ px from the origin where f32
+/// points round by more than that themselves. The excess lengths add up
+/// along a path that winds round many times.
+const ARC_STEP: f64 = std::f64::consts::PI / 16.0;
+
+/// The most of a turn one cubic of a basic shape's ellipse or rounded
+/// corner spans: a sixteenth. Built as for [`ARC_STEP`], each cubic lies
+/// within 6,7 × 10⁻⁸ of the larger radius, and they run at most
+/// 2,7 × 10⁻⁷ of it longer a turn, in any space a transform maps them to.
+/// A shape spans its ellipse's axes, so its extent there is at least √2
+/// times the larger radius: a dash end on it lies within 0,85 of the
+/// stroker's least tolerance of SVG 2's at every scale, and within 1/16 px
+/// for radii up to 2,2 × 10⁵ px.
+const SHAPE_STEP: f64 = std::f64::consts::PI / 8.0;
 
 /// Commands in `f64` before they are written as `f32`.
 struct Writer {
@@ -82,7 +107,7 @@ impl Writer {
 
     /// The elliptical arc from `from` to `to`, as cubics, after SVG 2's
     /// out-of-range corrections and the endpoint-to-centre conversion of
-    /// its implementation notes. O(1): at most four cubics.
+    /// its implementation notes. O(1): at most 32 cubics.
     #[allow(clippy::too_many_arguments)]
     fn arc(
         &mut self,
@@ -142,32 +167,55 @@ impl Writer {
             self.line(to);
             return;
         }
-        let pieces = (delta.abs() / std::f64::consts::FRAC_PI_2 - 1e-9)
-            .ceil()
-            .clamp(1.0, 4.0);
-        let step = delta / pieces;
+        self.turn([cx, cy], [rx, ry], (sin, cos), [start, delta], ARC_STEP, to);
+    }
+
+    /// The arc of the ellipse about `centre` of radii `radii`, its x axis
+    /// turned by the angle of sine and cosine `rotation`, from parameter
+    /// `start` through `delta` radians, at most a turn, to `to`, as equal
+    /// cubics of at most `most` radians each. O(1): at most a turn over
+    /// `most` cubics.
+    fn turn(
+        &mut self,
+        centre: [f64; 2],
+        [rx, ry]: [f64; 2],
+        (sin, cos): (f64, f64),
+        [start, delta]: [f64; 2],
+        most: f64,
+        to: [f64; 2],
+    ) {
+        let turn = std::f64::consts::TAU / most;
+        let pieces = (delta.abs() / most - 1e-9).ceil().clamp(1.0, turn) as usize;
+        if self.counting {
+            self.count += pieces;
+            return;
+        }
+        let step = delta / pieces as f64;
         let k = 4.0 / 3.0 * (step / 4.0).tan();
         let map = |x: f64, y: f64| {
             [
-                cx + rx * cos * x - ry * sin * y,
-                cy + rx * sin * x + ry * cos * y,
+                centre[0] + rx * cos * x - ry * sin * y,
+                centre[1] + rx * sin * x + ry * cos * y,
             ]
         };
-        let mut theta = start;
-        for index in 0..pieces as usize {
-            let next = theta + step;
+        for index in 0..pieces {
+            let theta = start + step * index as f64;
             let (s0, c0) = theta.sin_cos();
-            let (s1, c1) = next.sin_cos();
+            let (s1, c1) = (theta + step).sin_cos();
             let control0 = map(c0 - k * s0, s0 + k * c0);
             let control1 = map(c1 + k * s1, s1 - k * c1);
-            let end = if index + 1 == pieces as usize {
-                to
-            } else {
-                map(c1, s1)
-            };
+            let end = if index + 1 == pieces { to } else { map(c1, s1) };
             self.cubic(control0, control1, end);
-            theta = next;
         }
+    }
+
+    /// The quarter of the axis-aligned ellipse about `centre` of radii
+    /// `radii` from the parameter of `start` quarter turns to the next,
+    /// ending at `to`. O(1).
+    fn quarter(&mut self, centre: [f64; 2], radii: [f64; 2], start: f64, to: [f64; 2]) {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let span = [start * quarter, quarter];
+        self.turn(centre, radii, (0.0, 1.0), span, SHAPE_STEP, to);
     }
 }
 
@@ -399,33 +447,25 @@ pub(super) fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Comm
         writer.close();
         return writer.out;
     }
-    let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     let (right, bottom) = (x + w, y + h);
+    let radii = [rx, ry];
     writer.move_to([x + rx, y]);
     if right - rx > x + rx {
         writer.line([right - rx, y]);
     }
-    writer.cubic([right - rx + kx, y], [right, y + ry - ky], [right, y + ry]);
+    writer.quarter([right - rx, y + ry], radii, -1.0, [right, y + ry]);
     if bottom - ry > y + ry {
         writer.line([right, bottom - ry]);
     }
-    writer.cubic(
-        [right, bottom - ry + ky],
-        [right - rx + kx, bottom],
-        [right - rx, bottom],
-    );
+    writer.quarter([right - rx, bottom - ry], radii, 0.0, [right - rx, bottom]);
     if right - rx > x + rx {
         writer.line([x + rx, bottom]);
     }
-    writer.cubic(
-        [x + rx - kx, bottom],
-        [x, bottom - ry + ky],
-        [x, bottom - ry],
-    );
+    writer.quarter([x + rx, bottom - ry], radii, 1.0, [x, bottom - ry]);
     if bottom - ry > y + ry {
         writer.line([x, y + ry]);
     }
-    writer.cubic([x, y + ry - ky], [x + rx - kx, y], [x + rx, y]);
+    writer.quarter([x + rx, y + ry], radii, 2.0, [x + rx, y]);
     writer.close();
     writer.out
 }
@@ -434,12 +474,12 @@ pub(super) fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Comm
 /// (cx, cy + ry), four quarter arcs. O(1).
 pub(super) fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<Command> {
     let mut writer = Writer::new();
-    let (kx, ky) = (rx * KAPPA, ry * KAPPA);
+    let (centre, radii) = ([cx, cy], [rx, ry]);
     writer.move_to([cx + rx, cy]);
-    writer.cubic([cx + rx, cy + ky], [cx + kx, cy + ry], [cx, cy + ry]);
-    writer.cubic([cx - kx, cy + ry], [cx - rx, cy + ky], [cx - rx, cy]);
-    writer.cubic([cx - rx, cy - ky], [cx - kx, cy - ry], [cx, cy - ry]);
-    writer.cubic([cx + kx, cy - ry], [cx + rx, cy - ky], [cx + rx, cy]);
+    writer.quarter(centre, radii, 0.0, [cx, cy + ry]);
+    writer.quarter(centre, radii, 1.0, [cx - rx, cy]);
+    writer.quarter(centre, radii, 2.0, [cx, cy - ry]);
+    writer.quarter(centre, radii, 3.0, [cx + rx, cy]);
     writer.close();
     writer.out
 }

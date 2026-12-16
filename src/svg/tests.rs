@@ -162,6 +162,99 @@ fn reads_path_data_up_to_its_first_error() {
 }
 
 #[test]
+fn draws_arcs_and_round_shapes_as_cubics_within_the_rounding_of_their_points() {
+    // The cubics of `commands`, each from the point before it, in f64.
+    let cubics = |commands: &[Command]| {
+        let f = |p: [f32; 2]| [f64::from(p[0]), f64::from(p[1])];
+        let mut current = [0.0; 2];
+        let mut out = Vec::new();
+        for command in commands {
+            match *command {
+                Command::Move(p) | Command::Line(p) => current = f(p),
+                Command::Cubic(a, b, p) => {
+                    out.push([current, f(a), f(b), f(p)]);
+                    current = f(p);
+                }
+                Command::Quad(..) | Command::Close => {}
+            }
+        }
+        out
+    };
+    let at = |c: &[[f64; 2]; 4], t: f64| {
+        let u = 1.0 - t;
+        let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+        [0, 1].map(|i| (0..4).map(|j| w[j] * c[j][i]).sum::<f64>())
+    };
+    // A cubic's length by Simpson's rule on its speed over 256 steps.
+    let length = |c: &[[f64; 2]; 4]| {
+        let speed = |t: f64| {
+            let u = 1.0 - t;
+            let w = [
+                -3.0 * u * u,
+                3.0 * u * (u - 2.0 * t),
+                3.0 * t * (2.0 * u - t),
+                3.0 * t * t,
+            ];
+            let d = [0, 1].map(|i| (0..4).map(|j| w[j] * c[j][i]).sum::<f64>());
+            d[0].hypot(d[1])
+        };
+        let n = 256;
+        let h = 1.0 / f64::from(n);
+        (0..n)
+            .map(|i| {
+                let t = f64::from(i) * h;
+                h / 6.0 * (speed(t) + 4.0 * speed(t + h / 2.0) + speed(t + h))
+            })
+            .sum::<f64>()
+    };
+    // The points of a circle of radius 1.000 round to f32 within 3,1 ×
+    // 10⁻⁵ of it, 3,1 × 10⁻⁸ of the radius: the cubics lie within
+    // 2 × 10⁻⁷ of the radius of the circle, and their lengths add up to
+    // its own within 10⁻⁶ of the radius.
+    let r = 1000.0;
+    let check = |commands: &[Command], pieces: usize| {
+        let cubics = cubics(commands);
+        assert_eq!(cubics.len(), pieces);
+        for c in &cubics {
+            for i in 0..=64 {
+                let [x, y] = at(c, f64::from(i) / 64.0);
+                assert!((x.hypot(y) - r).abs() < 2e-7 * r, "{c:?}");
+            }
+        }
+        let total: f64 = cubics.iter().map(length).sum();
+        assert!(
+            (total - std::f64::consts::TAU * r).abs() < 1e-6 * r,
+            "{total}"
+        );
+    };
+    // A circle element: 16 cubics.
+    let circle = path::ellipse(0.0, 0.0, r, r);
+    assert_eq!(circle.len(), 18);
+    check(&circle, 16);
+    // A path's circle of two half arcs: 32.
+    check(
+        &path::parse("M 1000 0 A 1000 1000 0 0 1 -1000 0 A 1000 1000 0 0 1 1000 0"),
+        32,
+    );
+    // Three quarters of an ellipse turned 30° about the origin, from its
+    // parameter 0 to 3π/2: 24 cubics, on it within the points' rounding.
+    let arc = path::parse("M 866.0254037844386 500 A 1000 300 30 1 1 150 -259.8076211353316");
+    let cubics = cubics(&arc);
+    assert_eq!(cubics.len(), 24);
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    for c in &cubics {
+        for i in 0..=64 {
+            let [x, y] = at(c, f64::from(i) / 64.0);
+            let (u, v) = (cos * x + sin * y, -sin * x + cos * y);
+            assert!(((u / 1000.0).hypot(v / 300.0) - 1.0).abs() < 3e-7, "{c:?}");
+        }
+    }
+    // A rounded rect: a move, four sides, four corners of four cubics,
+    // and a close, as the tree counts it.
+    assert_eq!(path::rect(0.0, 0.0, 100.0, 50.0, 10.0, 5.0).len(), 22);
+}
+
+#[test]
 fn fills_shapes_in_their_colours() {
     let p = draw(
         &doc(r##"<rect x="5" y="5" width="10" height="10" fill="#00ff00"/>"##),

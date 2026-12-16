@@ -430,8 +430,10 @@ impl Tree {
         }
         // The most segments a basic shape's outline takes.
         match kind {
-            Kind::Rect => node.segments = 10,
-            Kind::Circle | Kind::Ellipse => node.segments = 6,
+            // A move, four lines, four corners of four cubics, a close.
+            Kind::Rect => node.segments = 22,
+            // A move, four quarters of four cubics, a close.
+            Kind::Circle | Kind::Ellipse => node.segments = 18,
             Kind::Line => node.segments = 2,
             _ => {}
         }
