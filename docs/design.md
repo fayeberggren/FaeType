@@ -790,9 +790,10 @@ in an SVG glyph; a 4.096 × 4.096 JPEG at its first, after 5,8 × 10⁹ and
 5,0 × 10⁹; and a 2.000 × 2.000 JPEG of 500 scans at its first, after
 2,8 × 10¹⁰. One draw still takes what its limits allow before its level can
 react: 64 MiB of empty deflate blocks in a bitmap take 3,7 × 10¹⁰
-instructions and leave the face dead, and a 4.096 × 4.096 JPEG of 500 scans
-in an SVG glyph would take about 1,2 × 10¹¹, at the 6.937 a pixel measured
-at 2.000 × 2.000. Grid fitting's work is not weighed: under `Mode::Light` a
+instructions and leave the face dead, a 4.096 × 4.096 progressive JPEG of
+500 scans, 82 kB, takes 1,2 × 10¹¹, and a bitmap glyph whose strikes hold
+four such images, its 2²⁶ pixels, each failing after its last scan, would
+take about 4,7 × 10¹¹. Grid fitting's work is not weighed: under `Mode::Light` a
 glyph of 84.000 points that costs 2,4 × 10⁷ instructions unfitted at 16 px costs
 5,4 × 10⁷. Rasters past 4.096 px, pictures from 1.022 px, where real ones reach
 0,63 of their limit, a colour bitmap's scaling, and the outline loads of
