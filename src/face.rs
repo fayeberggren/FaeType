@@ -1241,22 +1241,6 @@ impl FaceInstance {
         out: &mut Vec<Command>,
         limit: u64,
     ) -> Result<Info> {
-        self.outline_with_hints(glyph, transform, true, scratch, out, limit)
-    }
-
-    /// [`FaceInstance::outline_within`], skipping CFF stem-hint collection
-    /// when `collect_hints` is false (as in [`FaceInstance::draw`] under
-    /// [`Mode::None`]). O(min(w, `limit`)).
-    #[inline]
-    fn outline_with_hints(
-        &self,
-        glyph: u16,
-        transform: Transform,
-        collect_hints: bool,
-        scratch: &mut Scratch,
-        out: &mut Vec<Command>,
-        limit: u64,
-    ) -> Result<Info> {
         let face = &self.0.face;
         scratch.work = 0;
         if glyph >= face.glyph_count {
@@ -1290,13 +1274,14 @@ impl FaceInstance {
                     store,
                     scalars: &self.0.cff2,
                 };
-                let hints = if collect_hints {
-                    Some(&mut scratch.hints)
-                } else {
-                    scratch.hints.clear();
-                    None
-                };
-                cff::outline_into(&source, glyph, hints, &mut scratch.cff, &mut pen, &mut work)
+                cff::outline_into(
+                    &source,
+                    glyph,
+                    &mut scratch.hints,
+                    &mut scratch.cff,
+                    &mut pen,
+                    &mut work,
+                )
             }
             Outlines::None => Ok(Info {
                 kind: Kind::Cff,
@@ -1436,7 +1421,7 @@ impl FaceInstance {
         out: &mut Vec<Command>,
     ) -> Result<Info> {
         if mode == Mode::None {
-            return self.outline_with_hints(glyph, transform, false, scratch, out, MAX_WORK);
+            return self.outline(glyph, transform, scratch, out);
         }
         let start = out.len();
         let info = self.fitted_outline(glyph, size, mode, scratch, out)?;
@@ -1637,10 +1622,10 @@ impl FaceInstance {
                     store,
                     scalars: &self.0.cff2,
                 };
-                scratch.hints.clear();
                 cff::outline_flatten(
                     &source,
                     glyph,
+                    &mut scratch.hints,
                     &mut scratch.cff,
                     map,
                     polygons,
@@ -2673,6 +2658,11 @@ mod tests {
                     assert_eq!(res_direct, res_buf, "glyph {glyph} transform {t:?}");
                     assert_eq!(sampled_direct, sampled_buf, "glyph {glyph} transform {t:?}");
                     assert_eq!(work_direct, work_buf, "glyph {glyph} transform {t:?}");
+                    assert_eq!(
+                        scratch_a.hints(),
+                        scratch_b.hints(),
+                        "glyph {glyph} transform {t:?}"
+                    );
                     assert_eq!(direct, buffered, "glyph {glyph} transform {t:?}");
                 }
             }
@@ -2729,5 +2719,111 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn mode_none_draw_polygons_and_raster_collect_cff_hints() {
+        use super::super::outline::cff::tests::cff1;
+        // Glyph 1: hstem (0..50), vstem (10..60), hintmask, square contour, hintmask.
+        let n = |v: i32| (v + 139) as u8;
+        let glyph = vec![
+            n(0),
+            n(50),
+            1, // hstem
+            n(10),
+            n(50),
+            3, // vstem
+            19,
+            0b1100_0000, // hintmask at command 0
+            n(0),
+            n(0),
+            21, // rmoveto (command 0)
+            n(100),
+            n(0),
+            5, // rlineto (command 1)
+            19,
+            0b1000_0000, // hintmask at command 2
+            n(0),
+            n(100),
+            5, // rlineto (command 2)
+            n(-100),
+            n(0),
+            5,  // rlineto (command 3)
+            14, // endchar
+        ];
+        let cff = cff1(&[vec![14], glyph], &[], &[]);
+        let mut head = Bytes::default();
+        head.u32(0x0001_0000)
+            .u32(0)
+            .u32(0)
+            .u32(0x5f0f_3cf5)
+            .u16(0)
+            .u16(1000)
+            .bytes(&[0; 16])
+            .i16(0)
+            .i16(0)
+            .i16(1000)
+            .i16(1000)
+            .u16(0)
+            .u16(8)
+            .i16(2)
+            .i16(0)
+            .i16(0);
+        let mut hhea = Bytes::default();
+        hhea.u32(0x0001_0000)
+            .i16(800)
+            .i16(-200)
+            .i16(90)
+            .bytes(&[0; 24])
+            .u16(2);
+        let mut hmtx = Bytes::default();
+        hmtx.u16(500).i16(0).u16(500).i16(0);
+        let mut maxp = Bytes::default();
+        maxp.u32(0x0000_5000).u16(2);
+        let mut cmap = Bytes::default();
+        cmap.u16(0).u16(1).u16(3).u16(1).u32(12);
+        cmap.u16(6).u16(12).u16(0).u16(0x41).u16(1).u16(1);
+        let mut tables = vec![
+            (b"CFF ", cff),
+            (b"cmap", cmap.0),
+            (b"head", head.0),
+            (b"hhea", hhea.0),
+            (b"hmtx", hmtx.0),
+            (b"maxp", maxp.0),
+        ];
+        tables.sort_by_key(|&(tag, _)| *tag);
+        let inst = instance(sfnt(0x4f54_544f, &tables));
+
+        let mut s_outline = Scratch::default();
+        let mut cmds = Vec::new();
+        inst.outline(1, IDENTITY, &mut s_outline, &mut cmds)
+            .unwrap();
+        assert_eq!(s_outline.hints().stems.len(), 2);
+        assert_eq!(s_outline.hints().masks.len(), 2);
+        assert_eq!(s_outline.hints().masks[0].0, 0);
+        assert_eq!(s_outline.hints().masks[1].0, 2);
+
+        let mut s_draw = Scratch::default();
+        cmds.clear();
+        inst.draw(1, 16.0, Mode::None, IDENTITY, &mut s_draw, &mut cmds)
+            .unwrap();
+        assert_eq!(s_draw.hints(), s_outline.hints());
+
+        let mut s_poly = Scratch::default();
+        let mut poly = Polygons::default();
+        inst.polygons(
+            1,
+            [0.016, 0.0, 0.0, -0.016, 0.0, 0.0],
+            &mut s_poly,
+            &mut poly,
+        )
+        .unwrap();
+        assert_eq!(s_poly.hints(), s_outline.hints());
+
+        let mut s_raster = Scratch::default();
+        let mut lines = Vec::new();
+        inst.raster(1, 16.0, [0.0, 0.0], Mode::None, &mut s_raster, &mut lines)
+            .unwrap();
+        assert_eq!(s_raster.hints(), s_outline.hints());
     }
 }

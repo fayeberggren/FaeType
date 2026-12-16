@@ -478,6 +478,8 @@ pub(crate) struct FlattenPen<'a, const Q16: bool> {
     flattener: Flattener<'a>,
     map: FlattenMap,
     offset_zero: bool,
+    commands: usize,
+    open: bool,
 }
 
 impl<'a, const Q16: bool> FlattenPen<'a, Q16> {
@@ -488,6 +490,8 @@ impl<'a, const Q16: bool> FlattenPen<'a, Q16> {
             flattener,
             map,
             offset_zero: true,
+            commands: 0,
+            open: false,
         }
     }
 
@@ -529,11 +533,13 @@ impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
 
     #[inline(always)]
     fn len(&self) -> usize {
-        0
+        self.commands
     }
 
     #[inline]
     fn move_to(&mut self, x: f32, y: f32) {
+        self.commands += 1 + usize::from(self.open);
+        self.open = true;
         if self.flattener.overflowed() {
             return;
         }
@@ -543,6 +549,7 @@ impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
 
     #[inline]
     fn line_to(&mut self, x: f32, y: f32) {
+        self.commands += 1;
         if self.flattener.overflowed() {
             return;
         }
@@ -552,6 +559,7 @@ impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
 
     #[inline(never)]
     fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32) {
+        self.commands += 1;
         if self.flattener.overflowed() {
             return;
         }
@@ -602,6 +610,10 @@ impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
 
     #[inline(always)]
     fn close(&mut self) {
+        if self.open {
+            self.commands += 1;
+            self.open = false;
+        }
         self.flattener.close();
     }
 }

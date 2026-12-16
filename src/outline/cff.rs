@@ -92,66 +92,36 @@ pub fn outline(
     work: &mut Work,
 ) -> Result<Info> {
     let mut scratch = Scratch::default();
-    outline_into(source, glyph, Some(hints), &mut scratch, pen, work)
+    outline_into(source, glyph, hints, &mut scratch, pen, work)
 }
 
 /// [`outline`], reusing `scratch`'s operand stack and blend scalar buffer
-/// across loads and optionally skipping stem-hint collection when `hints`
-/// is `None`. O(min(o + w, limit)).
+/// across loads. O(min(o + w, limit)).
 pub(crate) fn outline_into(
     source: &Source,
     glyph: u16,
-    hints: Option<&mut Hints>,
+    hints: &mut Hints,
     scratch: &mut Scratch,
     pen: &mut Pen,
     work: &mut Work,
 ) -> Result<Info> {
-    let collect_hints = hints.is_some();
-    let mut machine = Machine::new(source, glyph, pen, hints, &mut scratch.blend_scalars, *work)?;
-    let (pos, end) = source.cff.charstring_range(source.data, glyph)?;
-    let drawn = match (source.cff.cff2, collect_hints) {
-        (true, true) => machine.run_inner::<true, true>(&mut scratch.values, pos, end),
-        (true, false) => machine.run_inner::<true, false>(&mut scratch.values, pos, end),
-        (false, true) => machine.run_inner::<false, true>(&mut scratch.values, pos, end),
-        (false, false) => machine.run_inner::<false, false>(&mut scratch.values, pos, end),
-    };
-    *work = machine.work();
-    drawn?;
-    let bounds = machine.bounds;
-    let valid = machine.hints_valid;
-    machine.pen.close();
-    if let Some(hints) = machine.hints.take() {
-        if !valid || hints.stems.len() > MAX_STEMS {
-            hints.clear();
-        } else if bounds[0] <= bounds[2] {
-            let [x0, y0, x1, y1] = bounds;
-            for stem in &mut hints.stems {
-                let (low, high) = if stem.horizontal { (y0, y1) } else { (x0, x1) };
-                stem.position = stem.position.clamp(low, high);
-                if stem.width >= 0.0 {
-                    stem.width = stem.width.min(high - stem.position);
-                }
-            }
-        }
+    if source.cff.cff2 {
+        outline_with::<true, _>(source, glyph, hints, scratch, pen, work)
+    } else {
+        outline_with::<false, _>(source, glyph, hints, scratch, pen, work)
     }
-    Ok(Info {
-        kind: if source.cff.cff2 {
-            Kind::Cff2
-        } else {
-            Kind::Cff
-        },
-        overlap_flag: false,
-    })
 }
 
 /// Decodes `glyph` directly into `polygons` within `flatten_limit` sampled
-/// points without buffering intermediate [`Command`](super::Command)s or
-/// collecting stem hints. Returns `(result, finished)` where `finished` is
-/// `None` if flattening exceeded `flatten_limit`. O(min(o + w, limit)).
+/// points without buffering intermediate [`Command`](super::Command)s,
+/// collecting its stem hints into `hints`. Returns `(result, finished)` where
+/// `finished` is `None` if flattening exceeded `flatten_limit`.
+/// O(min(o + w, limit) + min(s, flatten_limit)) for s sampled points.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn outline_flatten(
     source: &Source,
     glyph: u16,
+    hints: &mut Hints,
     scratch: &mut Scratch,
     map: FlattenMap,
     polygons: &mut Polygons,
@@ -161,30 +131,45 @@ pub(crate) fn outline_flatten(
     let flattener = Flattener::new(polygons, flatten_limit);
     if source.cff.cff2 {
         let mut pen = FlattenPen::<false>::new(flattener, map);
-        let res = outline_flatten_with::<true, _>(source, glyph, scratch, &mut pen, work);
+        let res = outline_with::<true, _>(source, glyph, hints, scratch, &mut pen, work);
         (res, pen.finish())
     } else {
         let mut pen = FlattenPen::<true>::new(flattener, map);
-        let res = outline_flatten_with::<false, _>(source, glyph, scratch, &mut pen, work);
+        let res = outline_with::<false, _>(source, glyph, hints, scratch, &mut pen, work);
         (res, pen.finish())
     }
 }
 
-/// Runs CFF (`CFF2 = false`) or CFF2 (`CFF2 = true`) decoding into `pen`
-/// without collecting stem hints. O(min(o + w, limit)).
-fn outline_flatten_with<const CFF2: bool, S: Sink>(
+/// Runs CFF (`CFF2 = false`) or CFF2 (`CFF2 = true`) decoding into `pen`,
+/// collecting stem hints into `hints`. O(min(o + w, limit) + sink cost).
+fn outline_with<const CFF2: bool, S: Sink>(
     source: &Source,
     glyph: u16,
+    hints: &mut Hints,
     scratch: &mut Scratch,
     pen: &mut S,
     work: &mut Work,
 ) -> Result<Info> {
-    let mut machine = Machine::new(source, glyph, pen, None, &mut scratch.blend_scalars, *work)?;
+    let mut machine = Machine::new(source, glyph, pen, hints, &mut scratch.blend_scalars, *work)?;
     let (pos, end) = source.cff.charstring_range(source.data, glyph)?;
-    let drawn = machine.run_inner::<CFF2, false>(&mut scratch.values, pos, end);
+    let drawn = machine.run_inner::<CFF2>(&mut scratch.values, pos, end);
     *work = machine.work();
     drawn?;
+    let bounds = machine.bounds;
+    let valid = machine.hints_valid;
     machine.pen.close();
+    if !valid || machine.hints.stems.len() > MAX_STEMS {
+        machine.hints.clear();
+    } else if bounds[0] <= bounds[2] {
+        let [x0, y0, x1, y1] = bounds;
+        for stem in &mut machine.hints.stems {
+            let (low, high) = if stem.horizontal { (y0, y1) } else { (x0, x1) };
+            stem.position = stem.position.clamp(low, high);
+            if stem.width >= 0.0 {
+                stem.width = stem.width.min(high - stem.position);
+            }
+        }
+    }
     Ok(Info {
         kind: if CFF2 { Kind::Cff2 } else { Kind::Cff },
         overlap_flag: false,
@@ -423,7 +408,7 @@ fn vsindex_f32(raw: f32) -> u16 {
 struct Machine<'s, 'p, 'h, 'b, S: Sink> {
     source: &'s Source<'s>,
     pen: &'p mut S,
-    hints: Option<&'h mut Hints>,
+    hints: &'h mut Hints,
     hints_valid: bool,
     point: Point,
     open: bool,
@@ -457,13 +442,11 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         source: &'s Source<'s>,
         glyph: u16,
         pen: &'p mut S,
-        mut hints: Option<&'h mut Hints>,
+        hints: &'h mut Hints,
         blend_scalars: &'b mut [f32; MAX_BLEND_REGIONS],
         work: Work,
     ) -> Result<Self> {
-        if let Some(hints) = hints.as_deref_mut() {
-            hints.clear();
-        }
+        hints.clear();
         let mut machine = Machine {
             source,
             pen,
@@ -588,15 +571,13 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     }
 
     #[inline(always)]
-    fn move_by<const HINTS: bool>(&mut self, dx: f32, dy: f32) {
+    fn move_by(&mut self, dx: f32, dy: f32) {
         let x = self.point[0] + dx;
         let y = self.point[1] + dy;
         self.point = [x, y];
         self.pen.move_to(x, y);
         self.open = true;
-        if HINTS {
-            self.grow(self.point);
-        }
+        self.grow(self.point);
     }
 
     /// Opens a contour at the current point if none is open. O(1).
@@ -609,24 +590,22 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     }
 
     #[inline(always)]
-    fn line_by_open<const HINTS: bool>(&mut self, dx: f32, dy: f32) {
+    fn line_by_open(&mut self, dx: f32, dy: f32) {
         let x = self.point[0] + dx;
         let y = self.point[1] + dy;
         self.point = [x, y];
         self.pen.line_to(x, y);
-        if HINTS {
-            self.grow(self.point);
-        }
+        self.grow(self.point);
     }
 
     #[inline(always)]
-    fn curve_by<const HINTS: bool>(&mut self, d: [f32; 6]) {
+    fn curve_by(&mut self, d: [f32; 6]) {
         self.ensure_open();
-        self.curve_by_open::<HINTS>(d);
+        self.curve_by_open(d);
     }
 
     #[inline(always)]
-    fn curve_by_open<const HINTS: bool>(&mut self, d: [f32; 6]) {
+    fn curve_by_open(&mut self, d: [f32; 6]) {
         let [x, y] = self.point;
         let c0x = x + d[0];
         let c0y = y + d[1];
@@ -636,11 +615,9 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         let ey = c1y + d[5];
         self.pen.cubic_to(c0x, c0y, c1x, c1y, ex, ey);
         self.point = [ex, ey];
-        if HINTS {
-            self.grow([c0x, c0y]);
-            self.grow([c1x, c1y]);
-            self.grow([ex, ey]);
-        }
+        self.grow([c0x, c0y]);
+        self.grow([c1x, c1y]);
+        self.grow([ex, ey]);
     }
 
     #[inline(always)]
@@ -656,26 +633,22 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     /// O(s) for s operands.
     #[cold]
     #[inline(never)]
-    fn stems<const HINTS: bool>(&mut self, values: &mut [f32], stack_len: usize, horizontal: bool) {
+    fn stems(&mut self, values: &mut [f32], stack_len: usize, horizontal: bool) {
         let stack_len = self.width(values, stack_len, 0, true);
-        if HINTS {
-            let mut edge = 0.0;
-            for pair in values[..stack_len].chunks_exact(2) {
-                let position = edge + pair[0];
-                let width = pair[1];
-                edge = position + width;
-                if width < 0.0 && width != -20.0 && width != -21.0 {
-                    self.hints_valid = false;
-                }
-                if !self.in_seac {
-                    if let Some(hints) = self.hints.as_deref_mut() {
-                        hints.stems.push(Stem {
-                            horizontal,
-                            position,
-                            width,
-                        });
-                    }
-                }
+        let mut edge = 0.0;
+        for pair in values[..stack_len].chunks_exact(2) {
+            let position = edge + pair[0];
+            let width = pair[1];
+            edge = position + width;
+            if width < 0.0 && width != -20.0 && width != -21.0 {
+                self.hints_valid = false;
+            }
+            if !self.in_seac {
+                self.hints.stems.push(Stem {
+                    horizontal,
+                    position,
+                    width,
+                });
             }
         }
         self.stems += stack_len / 2;
@@ -723,7 +696,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     /// O(s + m) for s implied vstem operands and m mask bytes.
     #[cold]
     #[inline(never)]
-    fn hintmask<const CFF2: bool, const HINTS: bool>(
+    fn hintmask<const CFF2: bool>(
         &mut self,
         b0: u8,
         values: &mut [f32],
@@ -732,7 +705,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         end: usize,
     ) -> Result<usize> {
         if stack_len > 0 {
-            self.stems::<HINTS>(values, stack_len, false);
+            self.stems(values, stack_len, false);
         }
         if !CFF2 {
             let _ = self.width(values, 0, 0, true);
@@ -742,13 +715,11 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
             return Err(Error::Malformed("hintmask truncated"));
         }
         let mask = &self.source.data[pos..pos + length];
-        if HINTS && b0 == 19 && !self.in_seac && length <= MAX_STEMS / 8 {
+        if b0 == 19 && !self.in_seac && length <= MAX_STEMS / 8 {
             let mut bytes = [0; MAX_STEMS / 8];
             bytes[..length].copy_from_slice(mask);
             let command = self.pen.len();
-            if let Some(hints) = self.hints.as_deref_mut() {
-                hints.masks.push((command, bytes));
-            }
+            self.hints.masks.push((command, bytes));
         }
         Ok(pos + length)
     }
@@ -838,13 +809,13 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     /// A path operator `op` (other than a move) over `args`. O(a) for its
     /// a operands.
     #[inline(never)]
-    fn path<const HINTS: bool>(&mut self, op: u8, args: &[f32]) {
+    fn path(&mut self, op: u8, args: &[f32]) {
         match op {
             5 => {
                 if args.len() >= 2 {
                     self.ensure_open();
                     for pair in args.chunks_exact(2) {
-                        self.line_by_open::<HINTS>(pair[0], pair[1]);
+                        self.line_by_open(pair[0], pair[1]);
                     }
                 }
             }
@@ -854,9 +825,9 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     let mut horizontal = op == 6;
                     for &d in args {
                         if horizontal {
-                            self.line_by_open::<HINTS>(d, 0.0);
+                            self.line_by_open(d, 0.0);
                         } else {
-                            self.line_by_open::<HINTS>(0.0, d);
+                            self.line_by_open(0.0, d);
                         }
                         horizontal = !horizontal;
                     }
@@ -866,7 +837,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                 if args.len() >= 6 {
                     self.ensure_open();
                     for six in args.chunks_exact(6) {
-                        self.curve_by_open::<HINTS>(six.try_into().expect("six"));
+                        self.curve_by_open(six.try_into().expect("six"));
                     }
                 }
             }
@@ -875,10 +846,10 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     self.ensure_open();
                     let curves = (args.len() - 2) / 6;
                     for six in args[..curves * 6].chunks_exact(6) {
-                        self.curve_by_open::<HINTS>(six.try_into().expect("six"));
+                        self.curve_by_open(six.try_into().expect("six"));
                     }
                     let rest = &args[curves * 6..];
-                    self.line_by_open::<HINTS>(rest[0], rest[1]);
+                    self.line_by_open(rest[0], rest[1]);
                 }
             }
             25 => {
@@ -886,10 +857,10 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     self.ensure_open();
                     let lines = (args.len() - 6) / 2;
                     for pair in args[..lines * 2].chunks_exact(2) {
-                        self.line_by_open::<HINTS>(pair[0], pair[1]);
+                        self.line_by_open(pair[0], pair[1]);
                     }
                     let six = &args[lines * 2..lines * 2 + 6];
-                    self.curve_by_open::<HINTS>(six.try_into().expect("six"));
+                    self.curve_by_open(six.try_into().expect("six"));
                 }
             }
             26 | 27 => {
@@ -909,7 +880,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                         } else {
                             [four[0], first, four[1], four[2], four[3], 0.0]
                         };
-                        self.curve_by_open::<HINTS>(d);
+                        self.curve_by_open(d);
                         first = 0.0;
                     }
                 }
@@ -933,7 +904,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                         } else {
                             [0.0, a[0], a[1], a[2], a[3], last]
                         };
-                        self.curve_by_open::<HINTS>(d);
+                        self.curve_by_open(d);
                         horizontal = !horizontal;
                         index += 4;
                     }
@@ -946,31 +917,31 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     /// two curves. O(1).
     #[cold]
     #[inline(never)]
-    fn escape<const HINTS: bool>(&mut self, op: u8, s: &[f32]) -> Result<()> {
+    fn escape(&mut self, op: u8, s: &[f32]) -> Result<()> {
         match (op, s.len()) {
             (35, 13) => {
-                self.curve_by::<HINTS>(s[0..6].try_into().expect("six"));
-                self.curve_by::<HINTS>(s[6..12].try_into().expect("six"));
+                self.curve_by(s[0..6].try_into().expect("six"));
+                self.curve_by(s[6..12].try_into().expect("six"));
             }
             (34, 7) => {
-                self.curve_by::<HINTS>([s[0], 0.0, s[1], s[2], s[3], 0.0]);
-                self.curve_by::<HINTS>([s[4], 0.0, s[5], -s[2], s[6], 0.0]);
+                self.curve_by([s[0], 0.0, s[1], s[2], s[3], 0.0]);
+                self.curve_by([s[4], 0.0, s[5], -s[2], s[6], 0.0]);
             }
             (36, 9) => {
-                self.curve_by::<HINTS>([s[0], s[1], s[2], s[3], s[4], 0.0]);
+                self.curve_by([s[0], s[1], s[2], s[3], s[4], 0.0]);
                 let dy6 = -(s[1] + s[3] + s[7]);
-                self.curve_by::<HINTS>([s[5], 0.0, s[6], s[7], s[8], dy6]);
+                self.curve_by([s[5], 0.0, s[6], s[7], s[8], dy6]);
             }
             (37, 11) => {
                 let dx: f32 = s[0..10].iter().step_by(2).sum();
                 let dy: f32 = s[1..10].iter().step_by(2).sum();
-                self.curve_by::<HINTS>(s[0..6].try_into().expect("six"));
+                self.curve_by(s[0..6].try_into().expect("six"));
                 let (dx6, dy6) = if dx.abs() > dy.abs() {
                     (s[10], -dy)
                 } else {
                     (-dx, s[10])
                 };
-                self.curve_by::<HINTS>([s[6], s[7], s[8], s[9], dx6, dy6]);
+                self.curve_by([s[6], s[7], s[8], s[9], dx6, dy6]);
             }
             (34..=37, _) => return Err(Error::Malformed("flex operands")),
             _ => return Err(Error::Unsupported("charstring operator")),
@@ -979,13 +950,13 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     }
 
     /// Runs the charstring at `data[pos..end]` and the subroutines it calls,
-    /// specialised for CFF vs CFF2 and hint collection on vs off. Keeping the
-    /// cursor as `(pos, end)` offsets into the whole table lets even short
-    /// subroutines decode one-byte number runs in one fixed 8-byte SIMD step
-    /// whenever `pos < data.len().saturating_sub(7)`, `stack_len <= stack_cap - 8`,
-    /// and `rem >= 9`. O(o + w) for its o operations and w blend/seac work units.
+    /// specialised for CFF vs CFF2. Keeping the cursor as `(pos, end)` offsets
+    /// into the whole table lets even short subroutines decode one-byte number
+    /// runs in one fixed 8-byte SIMD step whenever
+    /// `pos < data.len().saturating_sub(7)`, `stack_len <= stack_cap - 8`, and
+    /// `rem >= 9`. O(o + w) for its o operations and w blend/seac work units.
     #[inline(never)]
-    fn run_inner<const CFF2: bool, const HINTS: bool>(
+    fn run_inner<const CFF2: bool>(
         &mut self,
         values: &mut [f32; CFF2_STACK + 8],
         pos: usize,
@@ -1308,7 +1279,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     }
                 }
                 5..=8 | 24..=27 | 30 | 31 => {
-                    self.path::<HINTS>(b0, &values[..stack_len]);
+                    self.path(b0, &values[..stack_len]);
                     stack_len = 0;
                 }
                 21 => {
@@ -1320,7 +1291,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     }
                     let dx = values[stack_len - 2];
                     let dy = values[stack_len - 1];
-                    self.move_by::<HINTS>(dx, dy);
+                    self.move_by(dx, dy);
                     stack_len = 0;
                 }
                 22 | 4 => {
@@ -1332,9 +1303,9 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     }
                     let d = values[stack_len - 1];
                     if b0 == 22 {
-                        self.move_by::<HINTS>(d, 0.0);
+                        self.move_by(d, 0.0);
                     } else {
-                        self.move_by::<HINTS>(0.0, d);
+                        self.move_by(0.0, d);
                     }
                     stack_len = 0;
                 }
@@ -1362,7 +1333,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     if stack_len == 4 {
                         self.ops = self.cap - rem;
                         let args: [f32; 4] = values[..4].try_into().expect("4");
-                        self.seac::<HINTS>(values, args)?;
+                        self.seac(values, args)?;
                         self.close();
                         return Ok(());
                     }
@@ -1370,33 +1341,25 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     break 'run Ok(());
                 }
                 1 | 18 => {
-                    self.stems::<HINTS>(values, stack_len, true);
+                    self.stems(values, stack_len, true);
                     stack_len = 0;
                 }
                 3 | 23 => {
-                    self.stems::<HINTS>(values, stack_len, false);
+                    self.stems(values, stack_len, false);
                     stack_len = 0;
                 }
                 19 | 20 => {
-                    if !HINTS && stack_len == 0 && self.width_done {
-                        let length = self.stems.div_ceil(8);
-                        if length > (end - pos) as usize {
-                            break 'run Err(Error::Malformed("hintmask truncated"));
-                        }
-                        pos += length as u32;
-                    } else {
-                        pos = match self.hintmask::<CFF2, HINTS>(
-                            b0,
-                            values,
-                            stack_len,
-                            pos as usize,
-                            end as usize,
-                        ) {
-                            Ok(next) => next as u32,
-                            Err(e) => break 'run Err(e),
-                        };
-                        stack_len = 0;
-                    }
+                    pos = match self.hintmask::<CFF2>(
+                        b0,
+                        values,
+                        stack_len,
+                        pos as usize,
+                        end as usize,
+                    ) {
+                        Ok(next) => next as u32,
+                        Err(e) => break 'run Err(e),
+                    };
+                    stack_len = 0;
                 }
                 15 if CFF2 => {
                     if stack_len < 1 {
@@ -1417,7 +1380,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     // after it composes, and in CFF2 it clears them, as in
                     // HarfBuzz. TN 5177 marks it as clearing the stack.
                     if b1 != 0 {
-                        if let Err(e) = self.escape::<HINTS>(b1, &values[..stack_len]) {
+                        if let Err(e) = self.escape(b1, &values[..stack_len]) {
                             break 'run Err(e);
                         }
                         stack_len = 0;
@@ -1439,7 +1402,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     /// the o operations of the two components.
     #[cold]
     #[inline(never)]
-    fn seac<const HINTS: bool>(
+    fn seac(
         &mut self,
         values: &mut [f32; CFF2_STACK + 8],
         [adx, ady, bchar, achar]: [f32; 4],
@@ -1468,7 +1431,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
             self.stems = 0;
             self.pen.set_offset(offset);
             let (pos, end) = self.source.cff.charstring_range(self.source.data, glyph)?;
-            self.run_inner::<false, HINTS>(values, pos, end)?;
+            self.run_inner::<false>(values, pos, end)?;
             self.close();
         }
         self.pen.set_offset([0.0, 0.0]);
