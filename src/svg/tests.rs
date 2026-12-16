@@ -144,6 +144,15 @@ fn reads_path_data_up_to_its_first_error() {
     assert_eq!(path::parse("M0.6.5"), vec![Command::Move([0.6, 0.5])]);
     let arc = path::parse("M 0 0 a 5 5 0 0110 0");
     assert!(matches!(arc.last(), Some(Command::Cubic(_, _, [x, y])) if *x == 10.0 && *y == 0.0));
+    // The count the segment limit takes is of every command made, the
+    // cubics of curves and arcs included.
+    for d in [
+        "M 0 0 a 5 5 0 0110 0",
+        "M0 0C1 1 2 2 3 3s4 4 5 5Q1 2 3 4z",
+        "M 1 2 3 4 l 1 1 z L 0 0",
+    ] {
+        assert_eq!(path::count(d), path::parse(d).len(), "{d}");
+    }
     // A radius too small to reach is scaled up: a half circle of radius 5.
     let bounds = path::bounds(&path::parse("M 0 0 A 1 1 0 0 1 10 0"), |p| p).unwrap();
     assert!(

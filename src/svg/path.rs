@@ -72,8 +72,7 @@ impl Writer {
     }
 
     fn cubic(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) {
-        self.out
-            .push(Command::Cubic(point(c0), point(c1), point(p)));
+        self.push(Command::Cubic(point(c0), point(c1), point(p)));
     }
 
     fn close(&mut self) {
