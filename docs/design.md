@@ -1335,18 +1335,18 @@ rows count beyond their names:
 | Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,7 ×) | within (0,7 ×) |
 | Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,8 ×); Arabic within (0,3 ×) | Devanagari within (0,8 ×); Arabic within (0,3 ×) |
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,9 ×) | within (0,9 ×) | within (0,96 ×) | within (0,96 ×) |
-| Outline load, `glyf`, 40 points | 3.000 | — | within (0,9 ×) | within (0,96 ×) | within (0,9 ×) | within (0,9 ×) |
-| Outline load, CFF2 with variations | 47.000 | — | within (0,98 ×) | within (0,99 ×) | within (0,9 ×) | within (0,9 ×) |
+| Outline load, `glyf`, 40 points | 3.000 | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
+| Outline load, CFF2 with variations | 47.000 | — | within (0,5 ×) | within (0,6 ×) | within (0,5 ×) | within (0,5 ×) |
 | Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,9 ×) | within (0,95 ×) | within (0,9 ×) | within (0,9 ×) |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0,7 ×) | within (0,7 ×) | within (0,7 ×) | within (0,7 ×) |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
-| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,9 ×) | within (0,8 ×) | within (0,7 ×) | within (0,7 ×) |
-| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,4 ×) | within (0,3 ×) | within (0,4 ×) | within (0,3 ×) |
-| Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,9 ×) | within (0,9 ×) | within (0,8 ×) | within (0,7 ×) |
+| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) |
+| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,3 ×) | within (0,3 ×) | within (0,3 ×) | within (0,2 ×) |
+| Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,4 ×) | within (0,4 ×) | within (0,5 ×) | within (0,4 ×) |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,7 ×) | within (0,7 ×) | within (0,6 ×) | within (0,6 ×) |
-| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,97 ×) | within (0,8 ×) | within (0,8 ×) | within (0,6 ×) |
-| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,9 ×) | within (0,9 ×) | within (0,9 ×) | within (0,9 ×) |
+| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,9 ×) | within (0,7 ×) | within (0,8 ×) | within (0,6 ×) |
+| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,7 ×) | within (0,8 ×) | within (0,7 ×) | within (0,7 ×) |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) | within (0,9 ×) | within (0,9 ×) |
 | `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
