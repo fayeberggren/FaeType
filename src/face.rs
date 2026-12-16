@@ -704,7 +704,7 @@ pub const MAX_FLATTENED: usize = 1 << 21;
 /// The level past which a face is hostile ([`Face::strain`]): 2³⁰ units
 /// of work beyond what the drains let out, about 3,8 × 10⁹ instructions
 /// of rasters or pictures, and 2²⁴ units of decoding past
-/// [`MAX_DECODED`], up to about 10¹⁰ instructions, or 1,9 × 10¹⁰ in PNGs
+/// [`MAX_DECODED`], up to about 10¹⁰ instructions, or 1,1 × 10¹⁰ in PNGs
 /// converted through a `cHRM` matrix ([`crate::image::decode_work`]).
 /// The face draws `.notdef` in place of every glyph from then on, and
 /// rasterises nothing once a level passes twice that, which only a
@@ -743,7 +743,7 @@ impl Meter {
 /// The reading and decoding work each SVG glyph or colour bitmap drawn
 /// lets out of its face's [`Meter::Decode`] level: 2²¹ units, so a face's
 /// images take at most about 1,3 × 10⁹ instructions a glyph without
-/// filling it, or 2,3 × 10⁹ in PNGs converted through a `cHRM` matrix
+/// filling it, or 1,4 × 10⁹ in PNGs converted through a `cHRM` matrix
 /// ([`crate::image::decode_work`]). The largest image of every real font
 /// measured, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes a third of
 /// it; the largest Fontself, which makes bitmap SVG fonts, lets an author

@@ -783,7 +783,7 @@ and decode at most 2²¹ units each without filling the decode level: glyphs
 of 2 MB of empty deflate blocks, the heaviest data a byte measured, take
 1,2 × 10⁹ instructions each in a bitmap and 1,0 × 10⁹ in an SVG glyph with
 its base64 text, and glyphs of a 1.430 × 1.430 16-bit PNG converted through
-a `cHRM` matrix 2,4 × 10⁹ and 2,2 × 10⁹, without ever filling it. A
+a `cHRM` matrix 1,6 × 10⁹ and 1,4 × 10⁹, without ever filling it. A
 1.400 × 1.400 JPEG of noise at full quality, 5,7 MB, turns its face hostile
 at its third draw, after 3,4 × 10⁹ instructions in a bitmap and 4,0 × 10⁹
 in an SVG glyph; a 4.096 × 4.096 JPEG at its first, after 5,8 × 10⁹ and
@@ -1165,16 +1165,17 @@ whether it then decodes or not; and once its header passes, one for each
 pixel its decoder fills, a JPEG's padded to whole MCUs, and 4 for each block
 each of a JPEG's scans codes, both counted from its markers before it
 decodes (`jpeg::extent`). Of the inputs measured, a unit retires at most
-about 600 instructions (558 a byte of empty deflate blocks, 586 a pixel of
-a flat 16-bit interlaced PNG, 439 a unit of a sequential JPEG that repeats
-500 scans of 4 components), or up to about 1.100 in a PNG whose `cHRM`
-primaries convert through a matrix, which encodes each channel of each pixel
-with `powf`. An SVG glyph's or colour bitmap's units go into its face's decode
-level ([face strain](#rasterisation)), and none into a picture's pixel
-operations; a standalone SVG document's images are not metered, but only bounded
-by its picture's 64 MiB, at any size. Metadata, ICC profiles, and frames after
-the first have no effect, as [Codecs](codecs.md) ignores `iCCP`. Base64 decoding
-is O(input bytes).
+about 670 instructions: 668 a pixel of a flat 16-bit interlaced PNG whose
+`cHRM` primaries convert through a matrix, which encodes each channel
+through a table, and else at most about 600 (558 a byte of empty deflate
+blocks, 586 a pixel of a flat 16-bit interlaced PNG, 439 a unit of a
+sequential JPEG that repeats 500 scans of 4 components). An SVG glyph's or
+colour bitmap's units go into its face's decode level ([face
+strain](#rasterisation)), and none into a picture's pixel operations; a
+standalone SVG document's images are not metered, but only bounded by its
+picture's 64 MiB, at any size. Metadata, ICC profiles, and frames after the
+first have no effect, as [Codecs](codecs.md) ignores `iCCP`. Base64
+decoding is O(input bytes).
 
 ## Unicode
 
