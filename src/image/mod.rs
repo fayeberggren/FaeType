@@ -31,6 +31,15 @@ impl Size {
     }
 }
 
+/// The work decoding an image of `size` takes, in units of about 65 to
+/// 440 instructions: one for each pixel, and a 16th more for each of a
+/// JPEG's `scans` ([`jpeg::scans`]; 0 for a PNG), each of which passes
+/// over every block it covers. O(1).
+pub fn decode_work(size: Size, scans: usize) -> u64 {
+    let pixels = u64::from(size.width) * u64::from(size.height);
+    pixels.saturating_add(pixels.saturating_mul(scans as u64) / 16)
+}
+
 /// The two RGBA8 forms a decoder writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {

@@ -742,13 +742,13 @@ path nothing ([Failure modes](#failure-modes)), as either draws nothing past
 counts too.
 
 **Face strain.** Those limits bound each raster and picture, not a face's
-total, so each face also meters its rasters and colour pictures in leaky
-buckets, a level each (`Face::strain`, `face::Meter`), atomic counts its
-instances share. An outline raster weighs each part of its work, at most at
-that part's limit: its fill work at 1, its overlap test's at 32, and its
-decoder work and the points its flattening samples at 16 each
-(`face::RasterWork`), about what a unit of each retires against a unit of
-fill work, 3,5 instructions. In a raster the overlap test stops at an eighth
+total, so each face also meters its rasters, colour pictures, and SVG
+glyphs' images in leaky buckets, a level each (`Face::strain`,
+`face::Meter`), atomic counts its instances share. An outline raster weighs
+each part of its work, at most at that part's limit: its fill work at 1, its
+overlap test's at 32, and its decoder work and the points its flattening
+samples at 16 each (`face::RasterWork`), about what a unit of each retires
+against a unit of fill work, 3,5 instructions. In a raster the overlap test stops at an eighth
 of the glyph limit and at most 2²¹ (`RasterWork::max_overlap`), the entry
 then supersampling, and the flattening at a 16th of it and at most 2²¹
 points (`RasterWork::max_flattened`), the glyph then drawing `.notdef`. Up
@@ -760,15 +760,18 @@ cannot make room for heavy ones. A COLR or SVG glyph's picture below
 1.022 px, where its limit still grows, adds 32 for each pixel operation it
 took, its compilation's among them, and at most its limit, to the picture
 level, and lets out 32 for each of a quarter of the limit; one refused
-before any work adds nothing. No level falls below 0. Once one passes 2³⁰
-(`face::MAX_STRAIN`) the face is hostile for good and logs one line: each
-glyph but `.notdef` then draws `.notdef`'s raster without its own outline
-being tried (`GlyphRaster::hostile`), a colour glyph included; once one
-passes 2³¹, which only a `.notdef` heavier than its drain, or work already
-under way, can add, it rasterises nothing for good, `.notdef` included. The
-atlas and the shared cache never hold the `.notdef` a hostile face draws
-under another glyph's key ([Atlas](#atlas)); entries drawn before the face
-turned stay.
+before any work adds nothing. An SVG glyph, at every size, adds 64 for each
+unit of its images' decoding work ([Embedded images](#embedded-images)),
+which retires 65 to 440 instructions, to the decode level, and lets out no
+more than it adds and at most 64 × 2²¹ (`face::MAX_DECODED`). No level
+falls below 0. Once one passes 2³⁰ (`face::MAX_STRAIN`) the face is hostile
+for good and logs one line: each glyph but `.notdef` then draws `.notdef`'s
+raster without its own outline being tried (`GlyphRaster::hostile`), a
+colour glyph included; once one passes 2³¹, which only a `.notdef` heavier
+than its drain, or work already under way, can add, it rasterises nothing
+for good, `.notdef` included. The atlas and the shared cache never hold the
+`.notdef` a hostile face draws under another glyph's key ([Atlas](#atlas));
+entries drawn before the face turned stay.
 
 So a face's rasters cost at most the drain each, however many it draws,
 beyond 2³⁰ units and one raster at its limits for each thread drawing: a
@@ -776,7 +779,13 @@ glyph of dense points weighing just under the drain costs 2,7 × 10⁷
 instructions a raster at 16 px and 3,1 × 10⁷ at 64 px without filling the
 level, while one whose overlap test reaches its cap turns its face hostile
 after 144 rasters and 2,8 × 10⁹ instructions at 16 px, and after 29 and
-2,6 × 10⁹ at 64 px. Grid fitting's work is not weighed: under
+2,6 × 10⁹ at 64 px. A face's SVG glyphs likewise decode at most 2²¹ units
+each without filling the decode level: glyphs embedding a 1.400 × 1.400
+JPEG of noise at full quality take 9,1 × 10⁸ instructions of decoding each,
+1,25 × 10⁹ with the base64 text, while one embedding a 4.096 × 4.096 JPEG
+turns its face hostile at its second draw, after 9,6 × 10⁹ instructions,
+and one embedding a 2.000 × 2.000 JPEG of 500 scans at its first, after
+2,8 × 10¹⁰. Grid fitting's work is not weighed: under
 `Mode::Light` a glyph of 84.000 points that costs 2,4 × 10⁷ instructions
 unfitted at 16 px costs 5,4 × 10⁷. Pictures from 1.022 px, where real ones
 reach 0,63 of their limit, and the outline loads of `FaceInstance::extents`
@@ -787,8 +796,10 @@ raster of the test data, of 12 variable and colour families from Google
 Fonts, of Noto Sans CJK SC's variable build, and of a desktop's system fonts
 keeps 1,5 or more under its drain at every size of the table below (glyphs
 1562 and 1563 of Handjet with every axis at an extreme), and the heaviest
-colour picture 1,5 or more under its drain, so no real font moves a level
-from 0, whatever it draws and however long.
+colour picture 1,5 or more under its drain; no real font's SVG glyph embeds
+an image, and Fontself, which makes bitmap SVG fonts, lets an author use
+1.000 × 1.000 pixels at most, half the decode drain. So no real font moves a
+level from 0, whatever it draws and however long.
 
 The heaviest glyph, stroke, COLR fill or clip, raster, and colour picture of
 the test data's real fonts, and the heaviest stroke and picture of resvg's
@@ -816,7 +827,7 @@ longer side at the size):
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 12,1 | 6,1 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
 | Colour picture | 5,9 | 6,0 | 6,4 | 6,5 | 7,4 | 8,3 | 2,6 |
-| SVG picture | 98,1 | 92,2 | 50,1 | 21,0 | 14,7 | 15,2 | below 1 |
+| SVG picture | 274,9 | 153,1 | 50,1 | 21,0 | 14,7 | 15,2 | below 1 |
 
 A COLR fill's work grows with s² until its picture passes 4.096 px a side, so
 the check also draws at 2.048, 3.072, and 3.584 px, keeping 5,8; 4,8; and 4,8.
@@ -1067,7 +1078,7 @@ mask, or a filter.
 | Executor | The scalar CPU executor writes the finished picture as RGBA8 pixels for an atlas slot, which the caller uploads, or above 256 px for an image of its drawn size. A picture rasterises once per key while it is kept: in an atlas entry, or past an entry's size as an image kept beside the pages within the [atlas](#atlas)'s 64 MiB image budget, which `GlyphCache::glyph` keeps for glyphs and a caller keeps for its own pictures, such as SVG documents', through `insert_image`; one the budget has no room for beside this frame's images is drawn again each frame. The GPU kernels stay coverage-only; a caller animating scale draws it once at its largest scale |
 | Colour space | SVG gradient stops interpolate unpremultiplied in sRGB-encoded values and are premultiplied afterwards, as Chromium and resvg (tiny-skia's `gradient.rs`) do, and groups composite premultiplied in sRGB-encoded values, as SVG's initial `color-interpolation` of `sRGB` states. COLR gradients interpolate premultiplied in linear light, as OpenType's CPAL chapter requires, and COLR composites and blends compute in linear light, as the COLR chapter requires. SVG-in-OpenType gradients interpolate premultiplied, as CPAL requires for the SVG table too, in the space `color-interpolation` selects. Filter primitives run in linear light, SVG's initial `color-interpolation-filters`, or in sRGB-encoded values where that property computes to `sRGB`, primitive by primitive as resvg converts them, since Inkscape writes `sRGB` on its filters. The finished picture converts to the atlas encoding, premultiplied in linear light and then sRGB-encoded ([Codecs](codecs.md)), when written, and blends into the scene in linear light like any image |
 | Composite modes | The Porter–Duff operators (clear, source, destination, the four `over`, `in`, `out`, and `atop` pairs, xor, plus) and the separable and non-separable blend modes of W3C Compositing and Blending Level 1, which COLRv1's composite modes and SVG's `mix-blend-mode` both name |
-| Limits | Group depth ≤ 64; every group layer within the 4.096 × 4.096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the decoded images of one picture, not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4.096 × 4.096) is not counted; one picture drawn at s pixels, a COLR or SVG glyph's pixels per em or the longer side of an SVG document's area, in whole pixels rounded up, takes at most 2²² + 2¹⁰ s² pixel operations, and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`, margins in [Rasterisation](#rasterisation)): each pixel of its own surface, charged first, pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, counted before the coverage rasterises; each fill's or clip's coverage takes at most the paint [fill-work limit](#rasterisation) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units; an SVG picture's compilation charges the same limit beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, each embedded image's pixels as its header declares them, before it decodes, and its strokes' work at 16 units a unit (in retired instructions, a stroke's unit with its outline written as polygons takes 88 to 634, the heaviest dashing curves at about one dash end a measured span, and a pixel operation 44 to 55 for a solid fill or a group's composite and up to 229 for a gradient's, beyond the picture's own 177 a pixel, so the charge covers each measured stroke unit 1,1 to 8 times) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work, and no more than its picture's limit, which its drawing then shares: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 439.911 at 20 px per em and 1.174.819 at 4.096 px (glyph 105 of the noto_flags CFF2 build and glyph 2461 of the noto CFF2 build), a 14th of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it. A glyph's picture below 1.022 px goes into its face's picture level ([face strain](#rasterisation)) |
+| Limits | Group depth ≤ 64; every group layer within the 4.096 × 4.096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the images of one picture, each counted as its header declares it before it decodes, whether it decodes or not, and not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4.096 × 4.096) is not counted; one picture drawn at s pixels, a COLR or SVG glyph's pixels per em or the longer side of an SVG document's area, in whole pixels rounded up, takes at most 2²² + 2¹⁰ s² pixel operations, and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`, margins in [Rasterisation](#rasterisation)): each pixel of its own surface, charged first, pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, counted before the coverage rasterises; each fill's or clip's coverage takes at most the paint [fill-work limit](#rasterisation) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units; an SVG picture's compilation charges the same limit beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, and its strokes' work at 16 units a unit (in retired instructions, a stroke's unit with its outline written as polygons takes 88 to 634, the heaviest dashing curves at about one dash end a measured span, and a pixel operation 44 to 55 for a solid fill or a group's composite and up to 229 for a gradient's, beyond the picture's own 177 a pixel, so the charge covers each measured stroke unit 1,1 to 8 times) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work, and no more than its picture's limit, which its drawing then shares: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 439.911 at 20 px per em and 1.174.819 at 4.096 px (glyph 105 of the noto_flags CFF2 build and glyph 2461 of the noto CFF2 build), a 14th of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it. A glyph's picture below 1.022 px goes into its face's picture level ([face strain](#rasterisation)) |
 | Cost | O(paint operations × covered pixels) per picture, once per size |
 
 ## Stroker
@@ -1130,10 +1141,15 @@ Bitmaps inside fonts (CBDT, sbix) and SVG documents are pixel data, never code.
 pixels per image, and FæType only samples the result; the images one bitmap
 glyph tries total at most 2²⁶ decoded pixels and 64 MiB, and an image whose
 scaled size would pass 4.096 pixels a side is skipped. An image that fails to
-decode or exceeds those limits is skipped while the rest draws. Its decoded
-pixels also count toward the picture's 64 MiB
-[paint limit](#paint-pipeline), and passing that limit abandons the whole
-picture. Metadata, ICC profiles, and frames after the first have no effect,
+decode or exceeds those limits is skipped while the rest draws. An SVG
+picture's images count toward its 64 MiB [paint limit](#paint-pipeline) as
+their headers declare them, before each decodes, whether it decodes or not,
+and whatever size the picture draws at; passing that limit abandons the
+whole picture. An image's decoding work is a unit for each pixel and a 16th
+more for each of a JPEG's scans, counted from its markers before it decodes
+(`image::decode_work`); an SVG glyph's goes into its face's decode level
+([face strain](#rasterisation)), not into its picture's pixel operations.
+Metadata, ICC profiles, and frames after the first have no effect,
 as [Codecs](codecs.md) ignores `iCCP`. Base64 decoding is O(input bytes).
 
 ## Unicode

@@ -123,6 +123,12 @@ pub(crate) fn solid(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
 
 /// An 8 × 8 baseline grey JPEG of sample 128: one block of DC 0. O(1).
 pub(crate) fn jpeg_gray() -> Vec<u8> {
+    jpeg_gray_of(8, 8)
+}
+
+/// A `width` × `height` baseline grey JPEG of sample 128: every block of
+/// DC 0. O(width × height / 64).
+pub(crate) fn jpeg_gray_of(width: u16, height: u16) -> Vec<u8> {
     let mut file = vec![0xff, 0xd8];
     let mut segment = |marker: u8, body: &[u8]| {
         file.extend_from_slice(&[0xff, marker]);
@@ -132,7 +138,9 @@ pub(crate) fn jpeg_gray() -> Vec<u8> {
     let mut quant = vec![0];
     quant.extend_from_slice(&[1; 64]);
     segment(0xdb, &quant);
-    segment(0xc0, &[8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+    let [h1, h0] = height.to_be_bytes();
+    let [w1, w0] = width.to_be_bytes();
+    segment(0xc0, &[8, h1, h0, w1, w0, 1, 1, 0x11, 0]);
     // One 1-bit code each: DC size 0, AC end of block.
     let mut dc = vec![0x00, 1];
     dc.extend_from_slice(&[0; 15]);
@@ -141,7 +149,14 @@ pub(crate) fn jpeg_gray() -> Vec<u8> {
     dc[0] = 0x10;
     segment(0xc4, &dc);
     segment(0xda, &[1, 1, 0x00, 0, 63, 0]);
-    file.extend_from_slice(&[0b0011_1111, 0xff, 0xd9]);
+    // Two 0 bits a block, the last byte padded with 1 bits.
+    let blocks = usize::from(width.div_ceil(8)) * usize::from(height.div_ceil(8));
+    let bits = 2 * blocks;
+    file.resize(file.len() + bits / 8, 0);
+    if bits % 8 != 0 {
+        file.push(0xff >> (bits % 8));
+    }
+    file.extend_from_slice(&[0xff, 0xd9]);
     file
 }
 

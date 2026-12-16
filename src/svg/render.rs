@@ -131,10 +131,12 @@ pub(super) struct Compiler<'a> {
     pub image_bytes: u64,
     /// The work against [`paint::max_work`] of `size` spent so far: the
     /// points flattening samples, the overlap tests' work, the strokes' at
-    /// [`STROKE_UNIT`] a unit, the pixels of the images decoded, and the
-    /// pixel operations of pattern tiles and filtered images drawn
-    /// beforehand.
+    /// [`STROKE_UNIT`] a unit, and the pixel operations of pattern tiles
+    /// and filtered images drawn beforehand.
     pub work: u64,
+    /// The decoding work of the images tried so far, as their headers
+    /// declare them ([`crate::image::decode_work`]).
+    pub decoding: u64,
     /// The device area filters regions are measured against.
     pub viewport_area: f64,
     /// The size the picture draws at, whose fill-work and picture limits
@@ -149,11 +151,19 @@ pub(super) struct Compiler<'a> {
     strokes: Option<Vec<Op>>,
 }
 
+/// What a compilation spent, also when it failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Spent {
+    /// Its work against [`paint::max_work`] of its size
+    /// ([`Compiler::work`]).
+    pub work: u64,
+    /// Its images' decoding work ([`Compiler::decoding`]).
+    pub decoding: u64,
+}
+
 /// Compiles `document` from `root` under `transform`, for a picture drawn
 /// at `size` ([`paint::execute`]), keeping a copy of its strokes' fills
-/// when `strokes` is set; and the work it spent against
-/// [`paint::max_work`] of that size ([`Compiler::work`]), also when it
-/// fails. O(e + s + c) for e elements and s path segments drawn and c
+/// when `strokes` is set; and what it spent, also when it fails. O(e + s + c) for e elements and s path segments drawn and c
 /// compiled bytes.
 pub(super) fn compile(
     document: &SvgDocument,
@@ -163,7 +173,7 @@ pub(super) fn compile(
     viewport_area: f64,
     size: f32,
     strokes: bool,
-) -> (Result<Compiled, Error>, u64) {
+) -> (Result<Compiled, Error>, Spent) {
     let tree = &document.tree;
     let mut compiler = Compiler {
         tree,
@@ -178,6 +188,7 @@ pub(super) fn compile(
         images: HashMap::new(),
         image_bytes: 0,
         work: 0,
+        decoding: 0,
         viewport_area,
         size,
         bboxes: HashMap::new(),
@@ -193,7 +204,7 @@ pub(super) fn compile(
             extent: None,
             strokes: Vec::new(),
         };
-        return (Ok(empty), 0);
+        return (Ok(empty), Spent::default());
     }
     let extent = match root {
         Root::Document => {
@@ -217,7 +228,11 @@ pub(super) fn compile(
         extent,
         strokes: compiler.strokes.unwrap_or_default(),
     });
-    (compiled, compiler.work)
+    let spent = Spent {
+        work: compiler.work,
+        decoding: compiler.decoding,
+    };
+    (compiled, spent)
 }
 
 /// The counts of elements and path segments drawing `start` takes once

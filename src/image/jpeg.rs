@@ -125,6 +125,32 @@ pub fn size(data: &[u8]) -> Result<Size, Error> {
     }
 }
 
+/// The scans `data` holds before its end-of-image marker, counted without
+/// decoding them, and at most one more than [`decode`] accepts. O(bytes).
+pub fn scans(data: &[u8]) -> usize {
+    let mut reader = BitReader::new(data, 2);
+    let mut scans = 0;
+    while let Some(marker) = reader.next_marker() {
+        let at = reader.position();
+        match marker {
+            0xd9 => break,
+            0xd8 | 0x01 | 0xd0..=0xd7 => continue,
+            0xda => {
+                scans += 1;
+                if scans > MAX_SCANS {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        let Ok(body) = segment(data, at) else {
+            break;
+        };
+        reader = BitReader::new(data, at + 2 + body.len());
+    }
+    scans
+}
+
 impl Frame {
     fn size(&self) -> Size {
         Size {

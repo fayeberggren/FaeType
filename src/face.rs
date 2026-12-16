@@ -98,7 +98,7 @@ pub struct Face {
     /// Whether an outline failure has been logged.
     logged: AtomicBool,
     /// The levels of its buckets, by [`Meter`] ([`Face::strain`]).
-    strain: [AtomicU64; 2],
+    strain: [AtomicU64; 3],
     /// [`OK`], [`HOSTILE`], or [`DEAD`], only ever moving forward.
     state: AtomicU8,
     /// What shaping prepares for the face, on its first run.
@@ -350,9 +350,9 @@ impl Face {
         self.id
     }
 
-    /// The level of the face's bucket for `meter`: each outline raster or
-    /// colour picture drawn adds its work and lets out its
-    /// drain, the level never falling below 0 ([`Meter`]). Every real font
+    /// The level of the face's bucket for `meter`: each event it meters
+    /// adds its work and lets out its drain, the level never falling below
+    /// 0 ([`Meter`]). Every real font
     /// measured leaves each at 0. Once one passes [`MAX_STRAIN`] the face is
     /// hostile for good and draws `.notdef` in place of every glyph, and
     /// once one passes twice that it rasterises nothing for good
@@ -395,6 +395,7 @@ impl Face {
             let what = match meter {
                 Meter::Raster => "outline rasters",
                 Meter::Picture => "colour pictures",
+                Meter::Decode => "colour glyphs' images",
             };
             eprintln!(
                 "{}: face {} is hostile: its {what} filled their bucket to {} \
@@ -404,6 +405,14 @@ impl Face {
                 next
             );
         }
+    }
+
+    /// Adds the `units` of decoding work an SVG glyph's images took ([`crate::image::decode_work`]) to the face's
+    /// [`Meter::Decode`] level, 64 for each unit past [`MAX_DECODED`].
+    /// O(1).
+    pub(crate) fn strain_decoding(&self, units: u64) {
+        let past = units.saturating_sub(MAX_DECODED);
+        self.strain_by(Meter::Decode, past.saturating_mul(64), 0);
     }
 
     pub fn axes(&self) -> &[Axis] {
@@ -708,11 +717,25 @@ pub enum Meter {
     /// operation it took, at most its limit, letting out 32 for each of a
     /// quarter of the limit ([`crate::color::render`]).
     Picture,
+    /// Each SVG glyph drawn, at every size: 64 for each unit of its
+    /// images' decoding work ([`crate::image::decode_work`]), letting out
+    /// no more than that and at most 64 × [`MAX_DECODED`]
+    /// ([`crate::color::svg::render`]).
+    Decode,
 }
 
 impl Meter {
-    pub const ALL: [Meter; 2] = [Meter::Raster, Meter::Picture];
+    pub const ALL: [Meter; 3] = [Meter::Raster, Meter::Picture, Meter::Decode];
 }
+
+/// The decoding work each SVG glyph drawn lets out of its face's
+/// [`Meter::Decode`] level: 2²¹ units, about 2 × 10⁶ pixels, so a face's
+/// images take at most about 9 × 10⁸ instructions of decoding a glyph
+/// without filling it. The largest image of every real font measured, an
+/// 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes a third of it, and the
+/// largest Fontself, which makes bitmap SVG fonts, lets an author use,
+/// 1.000 × 1.000 pixels, half.
+pub const MAX_DECODED: u64 = 1 << 21;
 
 /// A face's states ([`Face::hostile`]): every glyph drawn; `.notdef` in
 /// place of every other glyph, once a level passes [`MAX_STRAIN`]; and no
@@ -2220,7 +2243,7 @@ mod tests {
         let level = |meter| face.face().strain(meter);
         // A real glyph's raster strains nothing.
         assert_eq!(side(draw(1)), Some((10, false)));
-        assert_eq!(Meter::ALL.map(level), [0, 0]);
+        assert_eq!(Meter::ALL.map(level), [0; 3]);
         // At the limit the face still draws its glyphs, each raster letting
         // out its drain.
         strain(Meter::Raster, MAX_STRAIN, 0);

@@ -4,7 +4,7 @@
 
 use super::style::{self, ColorValue};
 use super::*;
-use crate::bitmap::tests::{jpeg_gray, png, solid};
+use crate::bitmap::tests::{jpeg_gray, jpeg_gray_of, png, solid};
 use crate::compress::crc32;
 use crate::outline::Command;
 use crate::paint::Picture;
@@ -522,7 +522,7 @@ fn reads_nothing_outside_the_document() {
 }
 
 /// `data` as a base64 `data:` URI of `kind`.
-fn data_uri(kind: &str, data: &[u8]) -> String {
+pub(crate) fn data_uri(kind: &str, data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = format!("data:image/{kind};base64,");
     for chunk in data.chunks(3) {
@@ -577,6 +577,42 @@ fn draws_embedded_png_and_jpeg_pixels() {
         p.pixels
             .chunks_exact(4)
             .all(|px| px == [128, 128, 128, 255])
+    );
+}
+
+#[test]
+fn decodes_images_larger_than_the_picture_within_its_memory() {
+    // A 2.304 × 2.048 photo draws at 16 px, though its pixels outnumber
+    // the pixel operations the picture may take at that size.
+    let photo = jpeg_gray_of(2304, 2048);
+    assert!(2304 * 2048 > crate::paint::max_work(16.0));
+    let svg = doc(&format!(
+        r#"<image width="16" height="16" href="{}"/>"#,
+        data_uri("jpeg", &photo)
+    ));
+    let p = draw(&svg, 16, 16);
+    assert!(
+        at(&p, 8, 8)
+            .iter()
+            .zip([128, 128, 128, 255])
+            .all(|(a, e)| a.abs_diff(e) <= 1)
+    );
+    // Each image's bytes, as its header declares them, count toward the
+    // picture's memory before it decodes, whether it decodes or not: one
+    // 4.096 × 4.096 frame without a scan, 64 MiB, fails while the rest
+    // draws, and a second abandons the picture.
+    let mut empty = vec![0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0x10, 0, 0x10, 0];
+    empty.extend_from_slice(&[1, 1, 0x11, 0, 0xff, 0xd9]);
+    let image = format!(
+        r#"<image width="20" height="20" href="{}"/>"#,
+        data_uri("jpeg", &empty)
+    );
+    let rect = r#"<rect width="5" height="5"/>"#;
+    let p = draw(&doc(&format!("{image}{rect}")), 20, 20);
+    assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
+    assert_eq!(
+        try_draw(&doc(&format!("{image}{image}{rect}")), 20, 20),
+        Err(Error::Paint(crate::paint::Error::Memory))
     );
 }
 
@@ -681,7 +717,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             reads_foreground: Default::default(),
         };
         let root = render::Root::Document;
-        let (compiled, work) = render::compile(
+        let (compiled, spent) = render::compile(
             &document,
             &context,
             root,
@@ -690,7 +726,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             size,
             false,
         );
-        compiled.map(|_| work)
+        compiled.map(|_| spent.work)
     };
     // At 1.024 px the picture may take all of its 2³⁰.
     let work = |body: &str| compile(body, 1024.0).unwrap();
@@ -890,13 +926,15 @@ fn opentype_documents_ignore_switch_and_links_and_read_palettes() {
     let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
     let palette = vec![Some([0.0, 0.0, 1.0, 1.0]), Some([0.0, 1.0, 0.0, 1.0])];
     let identity = crate::paint::IDENTITY;
+    let mut spent = Spent::default();
     let (p, x, y, _) = document
-        .render_element("glyph1", 20.0, palette, [0.0; 4], &identity, &mut 0)
+        .render_element("glyph1", 20.0, palette, [0.0; 4], &identity, &mut spent)
         .unwrap()
         .unwrap();
     assert_eq!((x, y, p.width, p.height), (10, 0, 5, 5));
     assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);
-    let other = document.render_element("glyph2", 20.0, Vec::new(), [0.0; 4], &identity, &mut 0);
+    let other =
+        document.render_element("glyph2", 20.0, Vec::new(), [0.0; 4], &identity, &mut spent);
     assert_eq!(other, Ok(None));
 }
 
@@ -958,7 +996,14 @@ fn unresolved_palette_variables_without_fallbacks_are_unset() {
     let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
     let identity = crate::paint::IDENTITY;
     let (p, ..) = document
-        .render_element("glyph1", 20.0, vec![None], [0.0; 4], &identity, &mut 0)
+        .render_element(
+            "glyph1",
+            20.0,
+            vec![None],
+            [0.0; 4],
+            &identity,
+            &mut Spent::default(),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);

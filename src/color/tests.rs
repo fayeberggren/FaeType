@@ -1179,6 +1179,57 @@ fn heavy_pictures_strain_their_face() {
 }
 
 #[test]
+fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
+    use crate::bitmap::tests::jpeg_gray_of;
+    use crate::face::{MAX_DECODED, MAX_STRAIN};
+    use crate::image::{Size, decode_work};
+    use crate::svg::tests::data_uri;
+    // Glyph 1 embeds a 2.304 × 2.048 photo, more pixels than a picture at
+    // 16 px may take pixel operations; glyph 2 an 8 × 8 one.
+    let image = |id: u16, jpeg: &[u8]| {
+        format!(
+            r#"<image id="glyph{id}" y="-1000" width="1000" height="1000" href="{}"/>"#,
+            data_uri("jpeg", jpeg)
+        )
+    };
+    let document = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg">{}{}</svg>"#,
+        image(1, &jpeg_gray_of(2304, 2048)),
+        image(2, &jpeg_gray_of(8, 8))
+    );
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 2, document.as_bytes())]))]);
+    let style = Style {
+        size: 16.0,
+        ..STYLE
+    };
+    let draw = |glyph| picture(render(&instance, glyph, &style, &mut Scratch::default()).unwrap());
+    let level = || instance.face().strain(Meter::Decode);
+    // An image under the allowance leaves its face's level at 0.
+    assert_eq!(pixel(&draw(2), 8, -8), [128, 128, 128, 255]);
+    assert_eq!(level(), 0);
+    // A larger one draws at 16 px and fills the level by 64 a unit of
+    // decoding past it, so the face turns hostile at its sixth draw.
+    let p = draw(1);
+    assert!(
+        pixel(&p, 8, -8)
+            .iter()
+            .zip([128, 128, 128, 255])
+            .all(|(a, e)| a.abs_diff(e) <= 1)
+    );
+    let units = decode_work(
+        Size {
+            width: 2304,
+            height: 2048,
+        },
+        1,
+    );
+    assert_eq!(units, 2304 * 2048 * 17 / 16);
+    let past = 64 * (units - MAX_DECODED);
+    assert_eq!(level(), past);
+    assert_eq!(MAX_STRAIN.div_ceil(past), 6);
+}
+
+#[test]
 fn colour_presence_follows_each_format_s_records() {
     let glyphs = |instance: &FaceInstance| -> Vec<bool> {
         (0..4)

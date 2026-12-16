@@ -38,11 +38,13 @@ mod render;
 mod servers;
 pub(crate) mod style;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tree;
 mod units;
 
 use std::fmt;
+
+pub(crate) use render::Spent;
 
 use crate::paint::{self, Affine, Picture, Space};
 use crate::raster::Raster;
@@ -258,7 +260,7 @@ impl SvgDocument {
         let root = render::Root::Document;
         let (compiled, spent) =
             render::compile(self, &context, root, transform, viewport, size, strokes);
-        *work = spent;
+        *work = spent.work;
         Ok((compiled?, size))
     }
 
@@ -280,8 +282,8 @@ impl SvgDocument {
     /// the device pixel of its top-left corner, and whether a
     /// `currentColor` resolved to the text colour, or `None` when there is
     /// no such element or it draws nothing; the pixel operations it took,
-    /// its compilation's among them, go into `work`, also when it fails.
-    /// O(as for `render`).
+    /// its compilation's among them, and its images' decoding go into
+    /// `spent`, also when it fails. O(as for `render`).
     pub(crate) fn render_element(
         &self,
         id: &str,
@@ -289,13 +291,14 @@ impl SvgDocument {
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
         transform: &Affine,
-        work: &mut u64,
+        spent: &mut Spent,
     ) -> Result<Option<(Picture, i32, i32, bool)>, Error> {
         let Some((compiled, area, size, reads_foreground)) =
-            self.compile_element(id, em, palette, foreground, transform, work)?
+            self.compile_element(id, em, palette, foreground, transform, spent)?
         else {
             return Ok(None);
         };
+        let work = &mut spent.work;
         let picture = paint::execute_spent(&compiled.ops, area, Space::Srgb, size, work)?;
         Ok(Some((picture, area.x, area.y, reads_foreground)))
     }
@@ -314,9 +317,9 @@ impl SvgDocument {
         foreground: paint::Color,
         transform: &Affine,
     ) -> Result<Option<u64>, Error> {
-        let mut work = 0;
+        let mut spent = Spent::default();
         let Some((compiled, area, size, _)) =
-            self.compile_element(id, em, palette, foreground, transform, &mut work)?
+            self.compile_element(id, em, palette, foreground, transform, &mut spent)?
         else {
             return Ok(None);
         };
@@ -325,15 +328,15 @@ impl SvgDocument {
             area,
             Space::Srgb,
             size,
-            work,
+            spent.work,
         )?))
     }
 
     /// The element compiled as [`SvgDocument::render_element`] draws it,
     /// the device pixels it paints, the size it draws at, and whether a
     /// `currentColor` resolved to the text colour; `None` when there is no
-    /// such element or it paints no pixel; its work into `work`, also when
-    /// it fails. O(as for `render`'s compilation).
+    /// such element or it paints no pixel; what it spent into `spent`, also
+    /// when it fails. O(as for `render`'s compilation).
     fn compile_element(
         &self,
         id: &str,
@@ -341,7 +344,7 @@ impl SvgDocument {
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
         transform: &Affine,
-        work: &mut u64,
+        spent: &mut Spent,
     ) -> Result<Option<(render::Compiled, Raster, f32, bool)>, Error> {
         let Some(node) = self.tree.by_id(id) else {
             return Ok(None);
@@ -360,7 +363,7 @@ impl SvgDocument {
             * (transform[2] * transform[2] + transform[3] * transform[3]).sqrt();
         let viewport = em * em * s;
         let size = viewport.sqrt() as f32;
-        let (compiled, spent) = render::compile(
+        let (compiled, compiled_spent) = render::compile(
             self,
             &context,
             render::Root::Element(node, em),
@@ -369,7 +372,7 @@ impl SvgDocument {
             size,
             false,
         );
-        *work = spent;
+        *spent = compiled_spent;
         let compiled = compiled?;
         let Some([x0, y0, x1, y1]) = compiled.extent else {
             return Ok(None);

@@ -256,6 +256,10 @@ fn limits_scans_and_progressive_memory() {
         [128, 128, 128, 255]
     );
     assert_eq!(decoded(&refinement_scans(501)), Err(Error::LimitExceeded));
+    // Counted without decoding, past stuffed bytes, up to one past the
+    // limit.
+    assert_eq!(scans(&refinement_scans(7)), 7);
+    assert_eq!(scans(&refinement_scans(600)), MAX_SCANS + 1);
     // 4.096 × 4.096 at 4:2:0 takes 48 MiB of coefficients; at 4:4:4,
     // 96 MiB.
     let mut frame = parse_frame(

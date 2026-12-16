@@ -5,11 +5,14 @@
 //! per element per picture, into its `x`, `y`, `width`, and `height`
 //! (`auto` taking the image's size) under `preserveAspectRatio`, clipped
 //! to that viewport. An image that fails to decode or passes a limit is
-//! skipped; the decoded images of a picture count toward its
-//! [`MEMORY`](crate::paint::MEMORY), and each image's pixels, as its header
-//! declares them, toward its pixel operations
-//! ([`max_work`](crate::paint::max_work)) before it decodes, whether it
-//! decodes or not; passing either abandons the picture.
+//! skipped. Each image's bytes, as its header declares them, count toward
+//! its picture's [`MEMORY`](crate::paint::MEMORY) before it decodes,
+//! whether it decodes or not, and passing that abandons the picture,
+//! whatever size it draws at; its decoding work
+//! ([`decode_work`](crate::image::decode_work)) goes into
+//! [`Compiler::decoding`], which an SVG glyph's face meters
+//! ([`crate::face::Meter::Decode`]), and not into the picture's pixel
+//! operations.
 
 use std::sync::Arc;
 
@@ -18,7 +21,7 @@ use super::render::{Compiler, Extent, State, length};
 use super::style::Style;
 use super::tree::Attr;
 use super::units::{self, Axis};
-use crate::image::{Form, Size, jpeg, png};
+use crate::image::{self, Form, Size, jpeg, png};
 use crate::paint::{self, Extend, Image, ImagePaint, Op, multiply};
 
 /// The bytes of base64 `text`, whitespace skipped and padding optional;
@@ -107,20 +110,19 @@ impl Compiler<'_> {
         let image = match source {
             Some((jpeg, data)) => match header(jpeg, &data) {
                 Some(size) => {
-                    // Decoding passes over its pixels, charged before it runs.
-                    self.spend(u64::from(size.width) * u64::from(size.height))?;
+                    self.image_bytes += size.bytes() as u64;
+                    if self.image_bytes > paint::MEMORY {
+                        return Err(Error::Paint(paint::Error::Memory));
+                    }
+                    let scans = if jpeg { jpeg::scans(&data) } else { 0 };
+                    let work = image::decode_work(size, scans);
+                    self.decoding = self.decoding.saturating_add(work);
                     decode(jpeg, &data, size).map(Arc::new)
                 }
                 None => None,
             },
             None => None,
         };
-        if let Some(image) = &image {
-            self.image_bytes += u64::from(image.width()) * u64::from(image.height()) * 4;
-            if self.image_bytes > paint::MEMORY {
-                return Err(Error::Paint(paint::Error::Memory));
-            }
-        }
         self.images.insert(node, image.clone());
         Ok(image)
     }
