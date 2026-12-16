@@ -826,9 +826,9 @@ impl Walked for Whole {
 /// apart. O(c) for c cells crossed.
 #[inline(always)]
 fn walk_cells<W: Walked>(walk: W, down: bool, stride: i32, cells: &mut [i32]) {
-    if stride <= 0 {
+    let Some(stride) = NonZeroU32::new(stride.max(0) as u32) else {
         return;
-    }
+    };
     let [xa, ya, xb, yb] = walk.ends();
     let Some(dy) = NonZeroU32::new((yb - ya).max(0) as u32) else {
         return;
@@ -843,15 +843,20 @@ fn walk_cells<W: Walked>(walk: W, down: bool, stride: i32, cells: &mut [i32]) {
         return;
     }
     let adx = dx.unsigned_abs();
-    match (dx >= 0, down, adx <= dy.get()) {
-        (true, true, true) => steep::<true, true, W>(walk, adx, dy, stride, cells),
-        (true, false, true) => steep::<true, false, W>(walk, adx, dy, stride, cells),
-        (false, true, true) => steep::<false, true, W>(walk, adx, dy, stride, cells),
-        (false, false, true) => steep::<false, false, W>(walk, adx, dy, stride, cells),
-        (true, true, false) => shallow::<true, true, W>(walk, adx, dy, stride, cells),
-        (true, false, false) => shallow::<true, false, W>(walk, adx, dy, stride, cells),
-        (false, true, false) => shallow::<false, true, W>(walk, adx, dy, stride, cells),
-        (false, false, false) => shallow::<false, false, W>(walk, adx, dy, stride, cells),
+    if adx <= dy.get() {
+        match (dx >= 0, down) {
+            (true, true) => steep::<true, true, W>(walk, adx, dy, stride, cells),
+            (true, false) => steep::<true, false, W>(walk, adx, dy, stride, cells),
+            (false, true) => steep::<false, true, W>(walk, adx, dy, stride, cells),
+            (false, false) => steep::<false, false, W>(walk, adx, dy, stride, cells),
+        }
+    } else if let Some(adx) = NonZeroU32::new(adx) {
+        match (dx >= 0, down) {
+            (true, true) => shallow::<true, true, W>(walk, adx, dy, stride, cells),
+            (true, false) => shallow::<true, false, W>(walk, adx, dy, stride, cells),
+            (false, true) => shallow::<false, true, W>(walk, adx, dy, stride, cells),
+            (false, false) => shallow::<false, false, W>(walk, adx, dy, stride, cells),
+        }
     }
 }
 
@@ -867,10 +872,10 @@ struct Row {
 impl Row {
     /// A job's rows `stride` cells apart. O(1).
     #[inline(always)]
-    fn new(stride: i32) -> Row {
-        let inner = (stride.max(1) - 1) as u32;
+    fn new(stride: NonZeroU32) -> Row {
+        let inner = stride.get() - 1;
         Row {
-            stride,
+            stride: stride.get() as i32,
             inner,
             inner2: inner.saturating_sub(1),
         }
@@ -935,6 +940,18 @@ fn add_cell(cells: &mut [i32], columns: i32, at: i32, col: i32, value: i32) {
     let col = col.max(0);
     if col < columns {
         cells[(at + col) as usize] += value;
+    }
+}
+
+/// Adds `value` to column `col` of one row slice `row` (`!row.is_empty()`),
+/// clamping negative columns to 0 and dropping columns at or past `row.len()`.
+/// O(1).
+#[inline(always)]
+fn add_row_cell(row: &mut [i32], col: i32, value: i32) {
+    if let Some(cell) = row.get_mut(col as u32 as usize) {
+        *cell += value;
+    } else if col < 0 {
+        row[0] += value;
     }
 }
 
@@ -1023,7 +1040,7 @@ fn piece_area(rise: i32, width: i32, r1: i32, r23: i32) -> i32 {
 /// it runs down: each row's piece adds its rise times the distance to the
 /// right edge, exactly, the same for each whole row. O(r) for r rows.
 #[inline(never)]
-fn vertical<const DOWN: bool, W: Walked>(walk: W, stride: i32, cells: &mut [i32]) {
+fn vertical<const DOWN: bool, W: Walked>(walk: W, stride: NonZeroU32, cells: &mut [i32]) {
     let row = Row::new(stride);
     let [x, _, y] = walk.start();
     let end = walk.end_y();
@@ -1157,7 +1174,7 @@ fn remainder_terms(rise: i32, rem: i32, s8: i32, dy: Divisor) -> i32 {
 #[inline(always)]
 fn crossing(cy: i32, cs: i32, dx: Divisor) -> (i32, i32, i32) {
     let (q, rem) = dx.div(UNIT * cs);
-    (cy * UNIT + q + i32::from(rem >= dx.get() - rem), q, rem)
+    (cy * UNIT + q + i32::from(2 * rem >= dx.get()), q, rem)
 }
 
 /// The area of the piece from a row's entry, `d` from the boundary ahead,
@@ -1228,11 +1245,14 @@ fn steep<const RIGHT: bool, const DOWN: bool, W: Walked>(
     walk: W,
     adx: u32,
     dy: NonZeroU32,
-    stride: i32,
+    stride: NonZeroU32,
     cells: &mut [i32],
 ) {
+    if dy.get() > MAX_EXTENT as u32 || adx > MAX_EXTENT as u32 {
+        return;
+    }
     let rows = Row::new(stride);
-    let mut cursor = init_cursor::<RIGHT, W>(walk, dy.get() as i32, stride);
+    let mut cursor = init_cursor::<RIGHT, W>(walk, dy.get() as i32, rows.stride);
     let slope = Slope {
         adx: adx as i32,
         // Only a walk with a nonzero |dx| crosses a boundary and divides
@@ -1410,21 +1430,21 @@ fn crossed_row<const RIGHT: bool, const DOWN: bool>(
 #[inline(never)]
 fn shallow<const RIGHT: bool, const DOWN: bool, W: Walked>(
     walk: W,
-    adx: u32,
+    adx: NonZeroU32,
     dy: NonZeroU32,
-    stride: i32,
+    stride: NonZeroU32,
     cells: &mut [i32],
 ) {
-    if dy.get() > MAX_EXTENT as u32 {
+    if dy.get() > MAX_EXTENT as u32 || adx.get() > MAX_EXTENT as u32 {
         // Past the extent, its rows' 256 dy would pass 32 bits and their
         // crossings never end.
         return;
     }
     let rows = Row::new(stride);
-    let mut cursor = init_cursor::<RIGHT, W>(walk, dy.get() as i32, stride);
+    let mut cursor = init_cursor::<RIGHT, W>(walk, dy.get() as i32, rows.stride);
     let slope = Slope {
-        adx: adx as i32,
-        dx: Divisor::new(NonZeroU32::new(adx).unwrap_or(NonZeroU32::MIN)),
+        adx: adx.get() as i32,
+        dx: Divisor::new(adx),
         dy: Divisor::new(dy),
     };
     // The step between boundaries, taken once a row crosses two.
@@ -1477,13 +1497,19 @@ fn shallow_row<const RIGHT: bool, const DOWN: bool>(
             (cursor.col, cursor.d) = (col, ahead);
         } else {
             let (cy, cs) = slope.dx.div(cursor.d);
-            let (q, mut rem) = slope.dx.div(UNIT * cs);
-            // The crossing's y × 256, ⌊256 y⌋ = 256 cy + ⌊256 cs / |dx|⌋
-            // with the remainder `rem`, and ⌊256 y⌉.
+            let (q, rem) = slope.dx.div(UNIT * cs);
+            // Track the rounded crossing ⌊256 y⌉ directly via a biased
+            // remainder `r = (rem + ⌊|dx|/2⌋) mod |dx|`, so each middle step
+            // needs only one carry check instead of maintaining `floor` and
+            // comparing against `half`.
             let adx = slope.adx;
-            let half = (adx >> 1) + (adx & 1);
-            let mut floor = cy * UNIT + q;
-            let mut full = floor + i32::from(rem >= half);
+            let adx_half = adx >> 1;
+            let mut r = rem + adx_half;
+            let mut full = cy * UNIT + q;
+            if r >= adx {
+                full += 1;
+                r -= adx;
+            }
             let enter = entering::<RIGHT>(cursor.d, (cy, cs, q), slope);
             let between = *between.get_or_insert_with(|| Between::new(slope.dy.get(), slope.dx));
             let mut col = cursor.col;
@@ -1494,21 +1520,30 @@ fn shallow_row<const RIGHT: bool, const DOWN: bool>(
             if RIGHT {
                 rows.pair::<DOWN>(cells, cursor.at, col, enter, full - enter + between.area);
                 col += 2;
-                let last_diff = loop {
-                    (floor, rem) = (floor + between.floor, rem + between.rem);
-                    if rem >= adx {
-                        (floor, rem) = (floor + 1, rem - adx);
+                let last_diff = {
+                    let start = cursor.at as u32 as usize;
+                    let row = &mut cells[start..start + rows.stride as usize];
+                    loop {
+                        r += between.rem;
+                        let mut diff = between.floor;
+                        if r >= adx {
+                            r -= adx;
+                            diff += 1;
+                        }
+                        full += diff;
+                        ahead += span;
+                        if ahead >= 0 {
+                            break diff;
+                        }
+                        let v = if DOWN { diff } else { -diff };
+                        add_row_cell(row, col, v);
+                        col += 1;
                     }
-                    let next = floor + i32::from(rem >= half);
-                    let diff = next - full;
-                    full = next;
-                    ahead += span;
-                    if ahead >= 0 {
-                        break diff;
-                    }
-                    let v = if DOWN { diff } else { -diff };
-                    add_cell(cells, rows.stride, cursor.at, col, v);
-                    col += 1;
+                };
+                let (floor, rem) = if r >= adx_half {
+                    (full, r - adx_half)
+                } else {
+                    (full - 1, r + adx - adx_half)
                 };
                 let (cy, q) = (floor >> 8, floor & (UNIT - 1));
                 let cs = (q * adx + rem) >> 8;
@@ -1522,34 +1557,45 @@ fn shallow_row<const RIGHT: bool, const DOWN: bool>(
                 );
                 (cursor.col, cursor.d) = (col, ahead);
             } else {
-                let mut first = true;
-                loop {
-                    (floor, rem) = (floor + between.floor, rem + between.rem);
-                    if rem >= adx {
-                        (floor, rem) = (floor + 1, rem - adx);
-                    }
-                    let next = floor + i32::from(rem >= half);
-                    let diff = next - full;
-                    full = next;
-                    if first {
-                        rows.pair::<DOWN>(
-                            cells,
-                            cursor.at,
-                            col,
-                            enter + diff - between.area,
-                            full - diff - enter,
-                        );
-                        first = false;
-                    } else {
+                r += between.rem;
+                let mut diff = between.floor;
+                if r >= adx {
+                    r -= adx;
+                    diff += 1;
+                }
+                let prev_full = full;
+                full += diff;
+                rows.pair::<DOWN>(
+                    cells,
+                    cursor.at,
+                    col,
+                    enter + diff - between.area,
+                    prev_full - enter,
+                );
+                ahead += span;
+                col -= 1;
+                if ahead < 0 {
+                    let start = cursor.at as u32 as usize;
+                    let row = &mut cells[start..start + rows.stride as usize];
+                    while ahead < 0 {
+                        r += between.rem;
+                        let mut diff = between.floor;
+                        if r >= adx {
+                            r -= adx;
+                            diff += 1;
+                        }
+                        full += diff;
                         let v = if DOWN { diff } else { -diff };
-                        add_cell(cells, rows.stride, cursor.at, col, v);
-                    }
-                    ahead += span;
-                    col -= 1;
-                    if ahead >= 0 {
-                        break;
+                        add_row_cell(row, col, v);
+                        ahead += span;
+                        col -= 1;
                     }
                 }
+                let (floor, rem) = if r >= adx_half {
+                    (full, r - adx_half)
+                } else {
+                    (full - 1, r + adx - adx_half)
+                };
                 let (cy, q) = (floor >> 8, floor & (UNIT - 1));
                 let cs = (q * adx + rem) >> 8;
                 let leave = leaving::<RIGHT>(span - ahead, rise - cy, (cs, q, rem), slope);
@@ -2114,6 +2160,9 @@ impl CpuRasterizer {
 /// crossed.
 #[inline(never)]
 fn accumulate_lines(lines: &[Line], stride: i32, cells: &mut [i32]) {
+    let Some(stride) = NonZeroU32::new(stride.max(0) as u32) else {
+        return;
+    };
     let row = Row::new(stride);
     for line in lines {
         accumulate_line(line, &row, cells);
