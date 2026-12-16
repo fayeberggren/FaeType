@@ -1,8 +1,8 @@
 //! The coverage kernels on a real GPU, against [`CpuRasterizer`]'s cells
-//! and coverage bit for bit, as the interpreter tests compare them. They
-//! never run in a plain `cargo test`: each is ignored, and runs, when
-//! asked for with `--ignored`, on the device whose DRM render node
-//! `FAETYPE_TEST_GPU` names, printing `not run` without it.
+//! and coverage bit for bit, as the interpreter tests compare them. The
+//! device tests never run in a plain `cargo test`: each is ignored, and
+//! runs, when asked for with `--ignored`, on the device whose DRM render
+//! node `FAETYPE_TEST_GPU` names, printing `not run` without it.
 //!
 //! Each test runs the steps before its own first, on the same device, so
 //! a device never meets a batch before the kernels without loops have run
@@ -31,7 +31,10 @@ use super::vulkan::{
     PIPELINE_STAGE_2_COMPUTE_SHADER, PIPELINE_STAGE_2_HOST,
 };
 use super::*;
-use crate::shader::{self, Access, tests::spirv_val};
+use crate::shader::{
+    self, Access,
+    tests::{spirv_val, validates},
+};
 use crate::test_common::number;
 
 /// The most instructions the interpreter may run for a batch before it
@@ -116,13 +119,12 @@ fn valid(name: &str, words: &[u32]) {
 }
 
 /// The module of a kernel of the coverage kernels' interface built by
-/// `body` from the push constants and both buffers, checked by
-/// `spirv-val`.
+/// `body` from the push constants and both buffers.
 fn interface_kernel(
     name: &'static str,
     body: impl FnOnce(&mut shader::Builder, [U32; 5], shader::Buffer<u32>, shader::Buffer<i32>),
 ) -> Vec<u32> {
-    let words = shader::build(name, WORKGROUP, |b| {
+    shader::build(name, WORKGROUP, |b| {
         let push = b.push_constants();
         let input = b.storage::<u32>(INPUT_BINDING.set, INPUT_BINDING.binding, Access::Read);
         let scratch = b.storage::<i32>(
@@ -133,9 +135,7 @@ fn interface_kernel(
         body(b, push, input, scratch);
     })
     .unwrap_or_else(|error| panic!("{name}: {error:?}"))
-    .spirv();
-    valid(name, &words);
-    words
+    .spirv()
 }
 
 /// Step 1: kernels of the coverage kernels' interface without loops,
@@ -149,6 +149,7 @@ fn interface_kernel(
 /// the kernels intact, and invocations from `count` on write nothing.
 fn runs_kernels_without_loops(gpu: &Gpu) {
     let no_op = interface_kernel("no_op", |_, _, _, _| {});
+    valid("no_op", &no_op);
     let pipeline = gpu
         .pipeline(&no_op)
         .unwrap_or_else(|error| panic!("{error}"));
@@ -171,6 +172,7 @@ fn runs_kernels_without_loops(gpu: &Gpu) {
         echo.expected,
         "the interpreted echo kernel"
     );
+    valid("echo", &echo.words);
     let pipeline = gpu
         .pipeline(&echo.words)
         .unwrap_or_else(|error| panic!("{error}"));
@@ -207,8 +209,8 @@ struct Echo {
 }
 
 impl Echo {
-    /// The kernel, checked by `spirv-val`, with input and noise from
-    /// `random`. O(1): the case is fixed.
+    /// The kernel, with input and noise from `random`. O(1): the case is
+    /// fixed.
     fn new(random: &mut Random) -> Echo {
         let words = interface_kernel(
             "echo",
@@ -271,6 +273,7 @@ impl Echo {
 #[test]
 fn the_echo_kernel_copies_words_and_push_constants() {
     let echo = Echo::new(&mut Random(5));
+    validates("echo", &echo.words);
     assert_eq!(echo.interpreted(), echo.expected);
 }
 
