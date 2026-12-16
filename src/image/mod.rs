@@ -41,15 +41,18 @@ pub fn read_work(bytes: usize) -> u64 {
 /// The work decoding `data`, a JPEG when `jpeg` and else a PNG, whose
 /// header declares `size`, takes beyond [`read_work`]: a unit for each
 /// pixel its decoder fills, a JPEG's padded to whole MCUs, and 4 for each
-/// block each of a JPEG's scans codes ([`jpeg::extent`]). With
-/// [`read_work`]'s, a unit retires at most about 670 instructions of every
-/// input measured, the most in a PNG whose `cHRM` primaries convert through
-/// a matrix, and else at most about 600. O(bytes) for a JPEG, whose markers
-/// it walks, else O(1).
+/// block each of a JPEG's scans codes ([`jpeg::extent`]), so at most 4 a
+/// padded pixel, and none for a JPEG whose scans pass its limits, which
+/// [`jpeg::decode`] refuses before decoding. With [`read_work`]'s, a unit
+/// retires at most about 670 instructions of every input measured, the
+/// most in a PNG whose `cHRM` primaries convert through a matrix, and else
+/// at most about 600. O(bytes) for a JPEG, whose markers it walks, else
+/// O(1).
 pub fn decode_work(data: &[u8], jpeg: bool, size: Size) -> u64 {
     if jpeg {
-        let (pixels, blocks) = jpeg::extent(data);
-        pixels.saturating_add(blocks.saturating_mul(SCAN_BLOCK_WORK))
+        jpeg::extent(data).map_or(0, |(pixels, blocks)| {
+            pixels.saturating_add(blocks.saturating_mul(SCAN_BLOCK_WORK))
+        })
     } else {
         u64::from(size.width) * u64::from(size.height)
     }

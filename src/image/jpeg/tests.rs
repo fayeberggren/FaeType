@@ -31,13 +31,14 @@ fn decoded(file: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 /// An 8 × 8 gray progressive file with `scans` DC refinement scans, each
-/// one bit for its one block. O(scans).
-fn refinement_scans(scans: usize) -> Vec<u8> {
+/// one bit for its one block, its component sampled `sampling`: 0x11 pads
+/// it to 8 × 8 pixels, and 0x44 to an MCU of 32 × 32. O(scans).
+fn refinement_scans(scans: usize, sampling: u8) -> Vec<u8> {
     let mut file = vec![0xff, 0xd8];
     let mut quant = vec![0];
     quant.extend_from_slice(&[1; 64]);
     push_segment(&mut file, 0xdb, &quant);
-    push_segment(&mut file, 0xc2, &frame_body(8, 8, &[(1, 0x11)]));
+    push_segment(&mut file, 0xc2, &frame_body(8, 8, &[(1, sampling)]));
     for _ in 0..scans {
         push_segment(&mut file, 0xda, &[1, 1, 0x00, 0, 0, 0x10]);
         // A 1 bit raises DC by 1, at 1/8 per sample.
@@ -255,11 +256,11 @@ fn extent_pads_the_frame_to_whole_mcus() {
         file.extend_from_slice(&[0xff, 0xd9]);
         file
     };
-    assert_eq!(extent(&file(9, 9, &[(1, 0x11)])), (16 * 16, 0));
+    assert_eq!(extent(&file(9, 9, &[(1, 0x11)])), Some((16 * 16, 0)));
     // Four components sampled 4 × 4 fill 32 pixels across an image 1
     // pixel wide.
     let four = [(1, 0x44), (2, 0x44), (3, 0x44), (4, 0x44)];
-    assert_eq!(extent(&file(1, 4096, &four)), (32 * 4096, 0));
+    assert_eq!(extent(&file(1, 4096, &four)), Some((32 * 4096, 0)));
 }
 
 #[test]
@@ -288,22 +289,69 @@ fn extent_counts_the_blocks_each_scan_codes() {
     scan(&mut file, &[9]);
     push_segment(&mut file, 0xda, &[1, 1, 0x00, 0, 63]);
     file.extend_from_slice(&[0xff, 0xd9]);
-    assert_eq!(extent(&file), (32 * 32, 24 + 9 + 4));
+    assert_eq!(extent(&file), Some((32 * 32, 24 + 9 + 4)));
 }
 
 #[test]
-fn limits_scans_and_progressive_memory() {
+fn limits_scans_their_blocks_and_progressive_memory() {
     // Each refinement raises the DC coefficient's low bit, so the block is
-    // 128 + 1/8 → 128.
+    // 128 + 1/8 → 128. An MCU of 32 × 32 pixels admits 500 scans of the
+    // one block the image covers, and no more.
+    let decodes = |file: &[u8]| decoded(file).map(|pixels| pixels[..4].to_vec());
     assert_eq!(
-        decoded(&refinement_scans(500)).unwrap()[..4],
-        [128, 128, 128, 255]
+        decodes(&refinement_scans(500, 0x44)),
+        Ok(vec![128, 128, 128, 255])
     );
-    assert_eq!(decoded(&refinement_scans(501)), Err(Error::LimitExceeded));
-    // Each scan's one block counted without decoding, past stuffed bytes,
-    // up to the limit.
-    assert_eq!(extent(&refinement_scans(7)), (64, 7));
-    assert_eq!(extent(&refinement_scans(600)), (64, MAX_SCANS as u64));
+    let over = refinement_scans(MAX_SCANS + 1, 0x44);
+    assert_eq!(decodes(&over), Err(Error::LimitExceeded));
+    // 8 × 8 pixels admit 48 blocks.
+    assert_eq!(
+        decodes(&refinement_scans(48, 0x11)),
+        Ok(vec![128, 128, 128, 255])
+    );
+    let dense = refinement_scans(49, 0x11);
+    assert_eq!(decodes(&dense), Err(Error::LimitExceeded));
+    // Each scan's one block counted without decoding, past stuffed bytes;
+    // none past a limit, and the decoding work of reading alone.
+    assert_eq!(extent(&refinement_scans(7, 0x11)), Some((64, 7)));
+    assert_eq!(extent(&refinement_scans(500, 0x44)), Some((32 * 32, 500)));
+    assert_eq!((extent(&over), extent(&dense)), (None, None));
+    let work = |file: &[u8]| crate::image::decode_work(file, true, size(file).unwrap());
+    assert_eq!(work(&refinement_scans(48, 0x11)), 64 + 4 * 48);
+    assert_eq!((work(&over), work(&dense)), (0, 0));
+    // libjpeg's progressive script for four components codes each block 6
+    // times (`jcparam.c`), half the limit: twice over it still passes, and
+    // one block more does not.
+    let mut file = vec![0xff, 0xd8];
+    let cmyk = [(1, 0x11), (2, 0x11), (3, 0x11), (4, 0x11)];
+    push_segment(&mut file, 0xc2, &frame_body(8, 8, &cmyk));
+    let scan = |file: &mut Vec<u8>, ids: &[u8]| {
+        let mut body = vec![ids.len() as u8];
+        for &id in ids {
+            body.extend_from_slice(&[id, 0x00]);
+        }
+        body.extend_from_slice(&[0, 63, 0]);
+        push_segment(file, 0xda, &body);
+    };
+    for _ in 0..2 {
+        // DC first and refinement, each interleaved; four AC passes alone.
+        for _ in 0..2 {
+            scan(&mut file, &[1, 2, 3, 4]);
+        }
+        for _ in 0..4 {
+            for id in 1..=4 {
+                scan(&mut file, &[id]);
+            }
+        }
+    }
+    let ended = |file: &[u8]| {
+        let mut file = file.to_vec();
+        file.extend_from_slice(&[0xff, 0xd9]);
+        file
+    };
+    assert_eq!(extent(&ended(&file)), Some((64, 2 * 24)));
+    scan(&mut file, &[1]);
+    assert_eq!(extent(&ended(&file)), None);
     // 4.096 × 4.096 at 4:2:0 takes 48 MiB of coefficients; at 4:4:4,
     // 96 MiB.
     let mut frame = parse_frame(
@@ -444,13 +492,13 @@ fn rejects_unsupported_and_malformed_files() {
         Err(Error::Corrupt("not a JPEG file"))
     );
     // A scan cut short of its last block, and a file cut off after it.
-    let mut cut = refinement_scans(1);
+    let mut cut = refinement_scans(1, 0x11);
     cut.truncate(cut.len() - 4);
     assert_eq!(
         decoded(&cut),
         Err(Error::Corrupt("entropy-coded data ends early"))
     );
-    let mut cut = refinement_scans(1);
+    let mut cut = refinement_scans(1, 0x11);
     cut.truncate(cut.len() - 2);
     assert_eq!(decoded(&cut), Err(Error::Corrupt("no end-of-image marker")));
 }

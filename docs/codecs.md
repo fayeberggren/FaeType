@@ -6,9 +6,10 @@
 fonts and SVG documents carry. Each decoder works over caller-provided
 buffers and never allocates output on its own. A `Limits` value caps a
 stream's total output and the window memory kept between calls, and the
-image decoders cap dimensions, coefficient memory, and scans, so a
-decompression bomb ends with `LimitExceeded` instead of exhausting memory.
-Every input from a font file or SVG document is untrusted.
+image decoders cap dimensions, coefficient memory, and a JPEG's scans and
+the blocks they code, so a decompression bomb ends with `LimitExceeded`
+instead of exhausting memory. Every input from a font file or SVG document
+is untrusted.
 
 ## Compression
 
@@ -30,7 +31,7 @@ bytes consumed, bytes produced, and completion. Cost O(input + output).
 | PNG inflate output | Exactly the filtered rows the `IHDR` implies: each row one filter byte plus ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced |
 | Brotli window | 16 MiB, RFC 7932's largest (`Limits::FONT`) |
 | Progressive JPEG coefficients | 64 MiB at two bytes per sample of every component, so a progressive image decodes up to 2²⁵ samples in all, 4.096 × 4.096 with 4:2:0 colour (48 MiB), while 4:4:4 colour (96 MiB) and four components (128 MiB) at that size fail; sequential images of any allowed size decode |
-| JPEG scans | 500, the limit of libjpeg-turbo's `TJFLAG_LIMITSCANS`, so an image's work stays bounded per pixel: each scan passes over the blocks it codes, so a 2.000 × 2.000 progressive image of 500 scans takes 6.937 instructions a pixel, and a sequential image of 4 components, which transforms every block of each scan, 30.521 (blocks of a lone DC coefficient) to 228.064 (blocks of all 64), against 43 to 465 for baseline images; `jpeg::extent` counts the blocks the scans code, and the frame's pixels padded to whole MCUs, from the markers before decoding, for the decoding work an image is charged (`image::decode_work`) |
+| JPEG scans | 500, the limit of libjpeg-turbo's `TJFLAG_LIMITSCANS`, coding at most 48 blocks for every 64 of the frame's pixels padded to whole MCUs, so an image's work stays within a few times its pixels: each scan passes over the blocks it codes, and a sequential image's decoder transforms every block of each scan. 48 codes each block of four full-resolution components 12 times, twice the 6 of libjpeg's progressive script for four components (`jcparam.c`), the most of any encoder measured: of the 184 JPEGs measured, those of the test data and those cjpeg, jpegtran, ImageMagick, GraphicsMagick, and libvips encode progressively, libjpeg's script for CMYK codes 24 blocks every 64 pixels, three-component progressive images that decode at most 14, and sequential ones at most 4, each block once. `jpeg::extent` counts the blocks the scans code, and the padded pixels, from the markers before decoding, for the decoding work an image is charged (`image::decode_work`), and `jpeg::decode` refuses an image past either limit before it decodes. A 4.096 × 4.096 sequential image of 4 components whose 12 scans code as many blocks as allowed, each a lone DC coefficient, takes 794 instructions a pixel, against 43 to 465 for baseline images |
 
 ## Images
 

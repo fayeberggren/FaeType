@@ -787,13 +787,15 @@ a `cHRM` matrix 1,6 × 10⁹ and 1,4 × 10⁹, without ever filling it. A
 1.400 × 1.400 JPEG of noise at full quality, 5,7 MB, turns its face hostile
 at its third draw, after 3,4 × 10⁹ instructions in a bitmap and 4,0 × 10⁹
 in an SVG glyph; a 4.096 × 4.096 JPEG at its first, after 5,8 × 10⁹ and
-5,0 × 10⁹; and a 2.000 × 2.000 JPEG of 500 scans at its first, after
-2,8 × 10¹⁰. One draw still takes what its limits allow before its level can
-react: 64 MiB of empty deflate blocks in a bitmap take 3,7 × 10¹⁰
-instructions and leave the face dead, a 4.096 × 4.096 progressive JPEG of
-500 scans, 82 kB, takes 1,2 × 10¹¹, and a bitmap glyph whose strikes hold
-four such images, its 2²⁶ pixels, each failing after its last scan, would
-take about 4,7 × 10¹¹. Grid fitting's work is not weighed: under `Mode::Light` a
+5,0 × 10⁹; and a 4.096 × 4.096 JPEG whose scans code as many blocks as
+[Embedded images](#embedded-images) allow at its first, after 1,5 × 10¹⁰
+and 1,4 × 10¹⁰. One draw still takes what its limits allow before its
+level can react: 64 MiB of empty deflate blocks in a bitmap take
+3,7 × 10¹⁰ instructions and leave the face dead, a bitmap glyph whose
+strikes hold four such JPEGs, its 2²⁶ pixels, each failing after its last
+scan, 4,9 × 10¹⁰, and one whose 86.500 strikes share a 776-byte 1 × 1 JPEG
+padded to 512 pixels, each failing likewise, its 64 MiB, 3,7 × 10¹⁰. Grid
+fitting's work is not weighed: under `Mode::Light` a
 glyph of 84.000 points that costs 2,4 × 10⁷ instructions unfitted at 16 px costs
 5,4 × 10⁷. Rasters past 4.096 px, pictures from 1.022 px, where real ones reach
 0,63 of their limit, a colour bitmap's scaling, and the outline loads of
@@ -1164,18 +1166,21 @@ for each byte of its data, an SVG image's whole `href` with its base64 text,
 whether it then decodes or not; and once its header passes, one for each
 pixel its decoder fills, a JPEG's padded to whole MCUs, and 4 for each block
 each of a JPEG's scans codes, both counted from its markers before it
-decodes (`jpeg::extent`). Of the inputs measured, a unit retires at most
-about 670 instructions: 668 a pixel of a flat 16-bit interlaced PNG whose
-`cHRM` primaries convert through a matrix, which encodes each channel
-through a table, and else at most about 600 (558 a byte of empty deflate
-blocks, 586 a pixel of a flat 16-bit interlaced PNG, 439 a unit of a
-sequential JPEG that repeats 500 scans of 4 components). An SVG glyph's or
-colour bitmap's units go into its face's decode level ([face
-strain](#rasterisation)), and none into a picture's pixel operations; a
-standalone SVG document's images are not metered, but only bounded by its
-picture's 64 MiB, at any size. Metadata, ICC profiles, and frames after the
-first have no effect, as [Codecs](codecs.md) ignores `iCCP`. Base64
-decoding is O(input bytes).
+decodes (`jpeg::extent`). A JPEG whose scans code more than 48 blocks for
+every 64 of its padded pixels, twice the most any encoder measured codes
+([Codecs](codecs.md)), fails before it decodes and counts only its
+reading, so decoding a JPEG counts at most 4 units a padded pixel. Of the
+inputs measured, a unit retires at most about 670 instructions: 668 a pixel
+of a flat 16-bit interlaced PNG whose `cHRM` primaries convert through a
+matrix, which encodes each channel through a table, and else at most about
+600 (558 a byte of empty deflate blocks, 586 a pixel of a flat 16-bit
+interlaced PNG, 380 a unit of a sequential JPEG of 4 components whose 12
+scans each code every block). An SVG glyph's or colour bitmap's units go
+into its face's decode level ([face strain](#rasterisation)), and none into
+a picture's pixel operations; a standalone SVG document's images are not
+metered, but only bounded by its picture's 64 MiB, at any size. Metadata,
+ICC profiles, and frames after the first have no effect, as
+[Codecs](codecs.md) ignores `iCCP`. Base64 decoding is O(input bytes).
 
 ## Unicode
 

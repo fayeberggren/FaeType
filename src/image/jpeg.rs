@@ -15,7 +15,9 @@
 //! Arithmetic coding, lossless and hierarchical processes, and 12-bit
 //! precision are unsupported. A progressive image's coefficients may take
 //! at most 64 MiB, and an image at most 500 scans, the limit of
-//! libjpeg-turbo's `TJFLAG_LIMITSCANS`. A segment's entropy-coded data that
+//! libjpeg-turbo's `TJFLAG_LIMITSCANS`, coding at most 48 blocks in all
+//! for each 64 of its pixels padded to whole MCUs; an image past either
+//! fails before it decodes. A segment's entropy-coded data that
 //! ends before its last block fails the image, as do a missing restart
 //! marker and a file cut off before its end-of-image marker.
 
@@ -36,6 +38,14 @@ const MAX_COEFFICIENT_BYTES: usize = 64 << 20;
 
 /// The most scans an image may have.
 const MAX_SCANS: usize = 500;
+
+/// The most blocks an image's scans may code together for each 64 of its
+/// pixels padded to whole MCUs, so its decoding work stays within a few
+/// times its pixels: 48, each block of four full-resolution components
+/// coded 12 times, twice the 6 of libjpeg's progressive script for four
+/// components (`jcparam.c`, `jpeg_simple_progression`), the most of any
+/// encoder measured.
+const MAX_BLOCKS_PER_64_PIXELS: u64 = 48;
 
 /// The most blocks one MCU of an interleaved scan may hold, libjpeg's
 /// `D_MAX_BLOCKS_IN_MCU`.
@@ -129,9 +139,10 @@ pub fn size(data: &[u8]) -> Result<Size, Error> {
 /// without decoding it, in the first frame header that parses, 0 and 0
 /// when none does: its pixels padded to whole MCUs, which every
 /// component's blocks cover; and the blocks its scans code, each scan's as
-/// [`decode`] walks them, over its first 500 scans, a superset of those it
-/// accepts. O(bytes).
-pub fn extent(data: &[u8]) -> (u64, u64) {
+/// [`decode`] walks them, a superset of those it accepts. `None` when its
+/// scans pass [`within_limits`], which [`decode`] then refuses before
+/// decoding. O(bytes).
+pub fn extent(data: &[u8]) -> Option<(u64, u64)> {
     let mut reader = BitReader::new(data, 2);
     let mut frame: Option<Frame> = None;
     let (mut scans, mut blocks) = (0, 0u64);
@@ -147,18 +158,27 @@ pub fn extent(data: &[u8]) -> (u64, u64) {
         };
         if marker == 0xda {
             scans += 1;
-            if scans > MAX_SCANS {
-                break;
-            }
             if let Some(frame) = &frame {
                 blocks = blocks.saturating_add(scan_blocks(frame, body));
+            }
+            let padded = frame.as_ref().map_or(0, Frame::padded);
+            if !within_limits(scans, blocks, padded) {
+                return None;
             }
         } else if frame.is_none() && starts_frame(marker) {
             frame = parse_frame(marker, body).ok();
         }
         reader = BitReader::new(data, at + 2 + body.len());
     }
-    (frame.map_or(0, |frame| frame.padded()), blocks)
+    Some((frame.map_or(0, |frame| frame.padded()), blocks))
+}
+
+/// Whether `scans` scans coding `blocks` blocks in all stay within
+/// [`MAX_SCANS`] and [`MAX_BLOCKS_PER_64_PIXELS`] of a frame of `padded`
+/// pixels padded to whole MCUs. O(1).
+fn within_limits(scans: usize, blocks: u64, padded: u64) -> bool {
+    scans <= MAX_SCANS
+        && blocks.saturating_mul(64) <= padded.saturating_mul(MAX_BLOCKS_PER_64_PIXELS)
 }
 
 /// The blocks a scan whose header is `body` codes in `frame`, as
@@ -300,11 +320,18 @@ struct Tables {
 }
 
 /// Decodes the image into `output`, at least [`Size::bytes`] long, and
-/// returns its size. JPEG has no alpha, so both forms are the same.
-/// O(compressed bytes + scans × pixels), at most 500 scans.
+/// returns its size. JPEG has no alpha, so both forms are the same. An
+/// image whose scans pass [`within_limits`] fails with
+/// [`Error::LimitExceeded`] before it decodes, as [`extent`] finds, and
+/// each scan is checked again before it decodes. O(compressed bytes +
+/// padded pixels), its scans coding at most 3 blocks for every 4 padded
+/// pixels.
 pub fn decode(data: &[u8], _form: Form, output: &mut [u8]) -> Result<Size, Error> {
     if !data.starts_with(&[0xff, 0xd8]) {
         return Err(Error::Corrupt("not a JPEG file"));
+    }
+    if extent(data).is_none() {
+        return Err(Error::LimitExceeded);
     }
     let mut tables = Tables {
         quant: [None; 4],
@@ -315,7 +342,7 @@ pub fn decode(data: &[u8], _form: Form, output: &mut [u8]) -> Result<Size, Error
         adobe_transform: None,
     };
     let mut frame: Option<Frame> = None;
-    let mut scans = 0;
+    let (mut scans, mut blocks) = (0, 0u64);
     let mut reader = BitReader::new(data, 2);
     let mut ended = false;
     while let Some(marker) = reader.next_marker() {
@@ -358,7 +385,8 @@ pub fn decode(data: &[u8], _form: Form, output: &mut [u8]) -> Result<Size, Error
                     return Err(Error::Corrupt("scan before the frame"));
                 };
                 scans += 1;
-                if scans > MAX_SCANS {
+                blocks = blocks.saturating_add(scan_blocks(frame, body));
+                if !within_limits(scans, blocks, frame.padded()) {
                     return Err(Error::LimitExceeded);
                 }
                 reader = BitReader::new(data, next);

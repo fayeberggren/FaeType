@@ -284,7 +284,7 @@ struct Decoded {
 /// fails, its size differs from `expected`, or it would pass `budget`,
 /// which it spends before decoding: its bytes and their reading work, then
 /// its pixels and their decoding work. O(b + p) for b bytes and p pixels,
-/// and for a JPEG of s scans O(b + s × p).
+/// a JPEG's padded to whole MCUs.
 fn decode(
     data: &[u8],
     jpeg: bool,
