@@ -3,8 +3,8 @@
 //! coverage under the fill rule scaled to 8 bits, and that coverage packed
 //! into the job's R8 rows, in AVX2 and SSE4.2 on x86-64 and NEON on
 //! AArch64, beside the scalar reference, [`raster::resolve`]; and the
-//! lines of a glyph's flattened points ([`Kernel::lines`]) in SSE4.2,
-//! which both x86 levels run, beside the scalar reference.
+//! lines of a glyph's flattened points ([`Kernel::lines`]) in AVX2, SSE4.2,
+//! and NEON, beside the scalar reference.
 //!
 //! Each kernel runs the reference's 32-bit integer arithmetic, wrapping
 //! where it wraps and keeping the low byte where it narrows to 8 bits; the
@@ -141,11 +141,10 @@ impl Kernel {
     /// ending at each of `ends` in turn, moved by −`origin` and scaled by
     /// `factor`, to `out`, as `Polygons::lines_within` makes them: the
     /// scalar reference's lines and work, or `None` with the lines it holds
-    /// then, bit for bit. The x86 kernels make two lines a step, each a
-    /// vector of its two ends, and leave lines that need a split or pass
-    /// `limit` to the reference; the scalar and NEON kernels make them
-    /// through the reference. O(p + min(n, limit)) for p points and n
-    /// lines, as there.
+    /// then, bit for bit. The AVX2 kernel makes four lines a step and the
+    /// SSE4.2 and NEON kernels make two, leaving lines that need a split or
+    /// pass `limit` to the reference; the scalar kernel runs the reference
+    /// directly. O(p + min(n, limit)) for p points and n lines, as there.
     pub fn lines(
         self,
         points: &[[i32; 2]],
@@ -158,15 +157,30 @@ impl Kernel {
         let moved = |[x, y]: [i32; 2]| [(x - origin[0]) * factor, (y - origin[1]) * factor];
         match self.0 {
             #[cfg(target_arch = "x86_64")]
-            Level::Sse42 | Level::Avx2 => {
-                // SAFETY: as in `Kernel::resolve`, each level's detection
-                // includes SSE4.2's.
+            Level::Avx2 => {
+                // SAFETY: as in `Kernel::resolve`, `Avx2` detection includes AVX2.
+                match unsafe { x86::lines_avx2(points, ends, origin, factor, out, limit) } {
+                    Some(work) => Some(work),
+                    None => raster::split_lines(points, ends, moved, out, limit),
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Level::Sse42 => {
+                // SAFETY: as in `Kernel::resolve`, `Sse42` detection includes SSE4.2.
                 match unsafe { x86::lines_sse42(points, ends, origin, factor, out, limit) } {
                     Some(work) => Some(work),
                     None => raster::split_lines(points, ends, moved, out, limit),
                 }
             }
-            _ => raster::closed_lines(points, ends, moved, out, limit),
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Level::Neon => {
+                // SAFETY: `Neon` is built only where NEON is statically enabled.
+                match unsafe { aarch64::lines_neon(points, ends, origin, factor, out, limit) } {
+                    Some(work) => Some(work),
+                    None => raster::split_lines(points, ends, moved, out, limit),
+                }
+            }
+            Level::Scalar => raster::closed_lines(points, ends, moved, out, limit),
         }
     }
 

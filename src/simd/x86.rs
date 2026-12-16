@@ -1,5 +1,5 @@
-//! The x86-64 resolve kernels, AVX2 over 8 lanes and SSE4.2 over 4, and
-//! the SSE4.2 lines kernel, which both levels run.
+//! The x86-64 resolve and lines kernels: AVX2 over 8 resolve lanes and 4
+//! lines per step, and SSE4.2 over 4 resolve lanes and 2 lines per step.
 //!
 //! A single-sampled row's cells are summed 8 at a time, one AVX2 vector or
 //! two SSE4.2 vectors: each vector's inclusive prefix sum by shifted adds,
@@ -32,9 +32,10 @@
 //! when 0 too. In a supersampled row, a group of them takes 4 times the
 //! coverage of its subrows' sums, kept since the sums last moved.
 //!
-//! The lines kernel makes two lines a step from a contour's next two
-//! points in a vector, the line between the steps' vectors aligned from
-//! both, and measures their extents lane by lane ([`lines_sse42`]).
+//! The lines kernels make 4 lines (AVX2, [`lines_avx2`]) or 2 lines
+//! (SSE4.2, [`lines_sse42`]) a step from a contour's next points in a
+//! vector, aligning the connecting lines across consecutive vectors and
+//! measuring their extents lane by lane.
 
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
@@ -908,6 +909,358 @@ fn sse_bytes(lanes: __m128i) -> __m128i {
     _mm_shuffle_epi8(lanes, low)
 }
 
+/// [`Kernel::lines`](super::Kernel::lines) in AVX2 (4 lines per step), but
+/// for lines that need a split or pass `limit`: returns the work of walking
+/// them, or `None` with `out` restored so the reference splits them.
+/// Specialises `factor == 1` (subtract only) and `factor == 4` (shift left
+/// by 2) to avoid 32-bit multiplies. O(p) for p points.
+#[target_feature(enable = "avx2")]
+pub(super) fn lines_avx2(
+    points: &[[i32; 2]],
+    ends: &[usize],
+    origin: [i32; 2],
+    factor: i32,
+    out: &mut Vec<Line>,
+    limit: u64,
+) -> Option<u64> {
+    match factor {
+        1 => lines_avx2_mode::<0>(points, ends, origin, factor, out, limit),
+        4 => lines_avx2_mode::<1>(points, ends, origin, factor, out, limit),
+        _ => lines_avx2_mode::<2>(points, ends, origin, factor, out, limit),
+    }
+}
+
+/// [`lines_avx2`] specialised for `MODE`: 0 for `factor == 1`, 1 for
+/// `factor == 4`, 2 for any other factor. O(p) for p points.
+#[target_feature(enable = "avx2")]
+fn lines_avx2_mode<const MODE: u8>(
+    points: &[[i32; 2]],
+    ends: &[usize],
+    origin: [i32; 2],
+    factor: i32,
+    out: &mut Vec<Line>,
+    limit: u64,
+) -> Option<u64> {
+    let first = out.len();
+    let shift256 = _mm256_setr_epi32(
+        origin[0], origin[1], origin[0], origin[1], origin[0], origin[1], origin[0], origin[1],
+    );
+    let scale256 = _mm256_set1_epi32(factor);
+    let shift128 = _mm256_castsi256_si128(shift256);
+    let scale128 = _mm256_castsi256_si128(scale256);
+    let mut measure = MeasureAvx2 {
+        cells: _mm256_setzero_si256(),
+        widest: _mm256_setzero_si256(),
+        checked: 0,
+    };
+    let mut unchecked = 0;
+    let mut start = 0;
+    for &end in ends {
+        let contour = &points[start..end];
+        start = end;
+        let Some(&head) = contour.first() else {
+            continue;
+        };
+        let (quads, rem) = contour.split_at(contour.len() & !3);
+        if let Some((first_quad, mut quads)) = quads.split_first_chunk::<4>() {
+            let mut prev = avx_moved::<MODE>(avx_quad(first_quad), shift256, scale256);
+            while quads.len() > LINE_BLOCK {
+                let block;
+                (block, quads) = quads.split_at(LINE_BLOCK);
+                let slots = sse_slots(out, LINE_BLOCK);
+                prev = avx_steps::<MODE>(prev, block, slots, (shift256, scale256), &mut measure);
+                // SAFETY: `avx_steps` wrote `LINE_BLOCK` lines into the room
+                // `sse_slots` reserved.
+                unsafe { out.set_len(out.len() + LINE_BLOCK) };
+                if measure.past(out.len() - first, limit) {
+                    out.truncate(first);
+                    return None;
+                }
+                unchecked = 0;
+            }
+            let made = quads.len() + 4;
+            let slots = sse_slots(out, made + rem.len());
+            let (main_slots, rem_slots) = slots.split_at_mut(made);
+            let (step_slots, closing4) = main_slots.split_at_mut(quads.len());
+            prev = avx_steps::<MODE>(prev, quads, step_slots, (shift256, scale256), &mut measure);
+            let next_pt = *rem.first().unwrap_or(&head);
+            let next_v = avx_moved::<MODE>(
+                _mm256_zextsi128_si256(_mm_setr_epi32(next_pt[0], next_pt[1], 0, 0)),
+                shift256,
+                scale256,
+            );
+            avx_lines4(
+                prev,
+                next_v,
+                closing4.try_into().expect("four lines"),
+                &mut measure,
+            );
+            match *rem {
+                [] => {}
+                [r0] => {
+                    let tail = sse_moved_mode::<MODE>(
+                        _mm_setr_epi32(r0[0], r0[1], head[0], head[1]),
+                        shift128,
+                        scale128,
+                    );
+                    sse_put(&mut rem_slots[0], tail);
+                    measure.add_alone(tail);
+                }
+                [r0, r1] => {
+                    let p = sse_moved_mode::<MODE>(
+                        _mm_setr_epi32(r0[0], r0[1], r1[0], r1[1]),
+                        shift128,
+                        scale128,
+                    );
+                    let h = sse_moved_mode::<MODE>(
+                        _mm_setr_epi32(head[0], head[1], 0, 0),
+                        shift128,
+                        scale128,
+                    );
+                    avx_sse_lines2(p, h, rem_slots.try_into().expect("two lines"), &mut measure);
+                }
+                [r0, r1, r2] => {
+                    let p = sse_moved_mode::<MODE>(
+                        _mm_setr_epi32(r0[0], r0[1], r1[0], r1[1]),
+                        shift128,
+                        scale128,
+                    );
+                    let tail = sse_moved_mode::<MODE>(
+                        _mm_setr_epi32(r2[0], r2[1], head[0], head[1]),
+                        shift128,
+                        scale128,
+                    );
+                    avx_sse_lines2(
+                        p,
+                        tail,
+                        (&mut rem_slots[..2]).try_into().expect("two lines"),
+                        &mut measure,
+                    );
+                    sse_put(&mut rem_slots[2], tail);
+                    measure.add_alone(tail);
+                }
+                _ => unreachable!("remainder of split by 4 is at most 3"),
+            }
+            // SAFETY: all `made + rem.len()` slots were initialised above.
+            unsafe { out.set_len(out.len() + made + rem.len()) };
+            unchecked += made + rem.len();
+        } else {
+            match *contour {
+                [p0] => {
+                    let tail = sse_moved_mode::<MODE>(
+                        _mm_setr_epi32(p0[0], p0[1], p0[0], p0[1]),
+                        shift128,
+                        scale128,
+                    );
+                    sse_put(&mut sse_slots(out, 1)[0], tail);
+                    measure.add_alone(tail);
+                    // SAFETY: 1 slot reserved and initialised above.
+                    unsafe { out.set_len(out.len() + 1) };
+                    unchecked += 1;
+                }
+                [p0, p1] => {
+                    let p = sse_moved_mode::<MODE>(
+                        _mm_setr_epi32(p0[0], p0[1], p1[0], p1[1]),
+                        shift128,
+                        scale128,
+                    );
+                    let h = sse_moved_mode::<MODE>(
+                        _mm_setr_epi32(p0[0], p0[1], 0, 0),
+                        shift128,
+                        scale128,
+                    );
+                    let slots = sse_slots(out, 2);
+                    avx_sse_lines2(p, h, slots.try_into().expect("two lines"), &mut measure);
+                    // SAFETY: 2 slots reserved and initialised above.
+                    unsafe { out.set_len(out.len() + 2) };
+                    unchecked += 2;
+                }
+                [p0, p1, p2] => {
+                    let p = sse_moved_mode::<MODE>(
+                        _mm_setr_epi32(p0[0], p0[1], p1[0], p1[1]),
+                        shift128,
+                        scale128,
+                    );
+                    let tail = sse_moved_mode::<MODE>(
+                        _mm_setr_epi32(p2[0], p2[1], p0[0], p0[1]),
+                        shift128,
+                        scale128,
+                    );
+                    let slots = sse_slots(out, 3);
+                    avx_sse_lines2(
+                        p,
+                        tail,
+                        (&mut slots[..2]).try_into().expect("two lines"),
+                        &mut measure,
+                    );
+                    sse_put(&mut slots[2], tail);
+                    measure.add_alone(tail);
+                    // SAFETY: 3 slots reserved and initialised above.
+                    unsafe { out.set_len(out.len() + 3) };
+                    unchecked += 3;
+                }
+                _ => unreachable!("contour length < 4 and non-empty"),
+            }
+        }
+        if unchecked >= LINE_BLOCK {
+            if measure.past(out.len() - first, limit) {
+                out.truncate(first);
+                return None;
+            }
+            unchecked = 0;
+        }
+    }
+    if measure.past(out.len() - first, limit) {
+        out.truncate(first);
+        return None;
+    }
+    Some(CROSSING * ((out.len() - first) as u64 + measure.checked))
+}
+
+/// 8-lane AVX2 extent and cell accumulator for [`lines_avx2`].
+struct MeasureAvx2 {
+    cells: __m256i,
+    widest: __m256i,
+    checked: u64,
+}
+
+impl MeasureAvx2 {
+    /// Adds the extents of 4 lines whose start and end points lie lane by lane
+    /// in `a` and `b`. O(1).
+    #[target_feature(enable = "avx2")]
+    fn add4(&mut self, a: __m256i, b: __m256i) {
+        let extents = _mm256_sub_epi32(_mm256_max_epi32(a, b), _mm256_min_epi32(a, b));
+        let rounded = _mm256_add_epi32(extents, _mm256_set1_epi32(UNIT - 1));
+        let cells = _mm256_srli_epi32::<{ UNIT.trailing_zeros() as i32 }>(rounded);
+        self.cells = _mm256_add_epi32(self.cells, cells);
+        self.widest = _mm256_max_epu32(self.widest, extents);
+    }
+
+    /// Adds the extents of 2 lines whose start and end points lie in `a` and `b`.
+    /// O(1).
+    #[target_feature(enable = "avx2")]
+    fn add2(&mut self, a: __m128i, b: __m128i) {
+        let extents = _mm_sub_epi32(_mm_max_epi32(a, b), _mm_min_epi32(a, b));
+        let rounded = _mm_add_epi32(extents, _mm_set1_epi32(UNIT - 1));
+        let cells = _mm_srli_epi32::<{ UNIT.trailing_zeros() as i32 }>(rounded);
+        self.cells = _mm256_add_epi32(self.cells, _mm256_zextsi128_si256(cells));
+        self.widest = _mm256_max_epu32(self.widest, _mm256_zextsi128_si256(extents));
+    }
+
+    /// Adds the extents of one line whose ends are `line`'s two 64-bit halves.
+    /// O(1).
+    #[target_feature(enable = "avx2")]
+    fn add_alone(&mut self, line: __m128i) {
+        let ends = _mm_shuffle_epi32::<0b01_00_11_10>(line);
+        let extents = _mm_sub_epi32(_mm_max_epi32(line, ends), _mm_min_epi32(line, ends));
+        let rounded = _mm_add_epi32(extents, _mm_set1_epi32(UNIT - 1));
+        let cells = _mm_and_si128(
+            _mm_srli_epi32::<{ UNIT.trailing_zeros() as i32 }>(rounded),
+            _mm_set_epi64x(0, -1),
+        );
+        self.cells = _mm256_add_epi32(self.cells, _mm256_zextsi128_si256(cells));
+        self.widest = _mm256_max_epu32(self.widest, _mm256_zextsi128_si256(extents));
+    }
+
+    /// Whether `lines` lines with the measured cells need a split or pass
+    /// `limit`, folding the 8 vector lanes into `checked`. O(1).
+    #[target_feature(enable = "avx2")]
+    fn past(&mut self, lines: usize, limit: u64) -> bool {
+        let c = _mm_add_epi32(
+            _mm256_castsi256_si128(self.cells),
+            _mm256_extracti128_si256::<1>(self.cells),
+        );
+        let c = _mm_add_epi32(c, _mm_shuffle_epi32::<0b01_00_11_10>(c));
+        let c = _mm_add_epi32(c, _mm_shuffle_epi32::<0b10_11_00_01>(c));
+        self.checked += u64::from(_mm_cvtsi128_si32(c) as u32);
+        self.cells = _mm256_setzero_si256();
+        let w = _mm_max_epu32(
+            _mm256_castsi256_si128(self.widest),
+            _mm256_extracti128_si256::<1>(self.widest),
+        );
+        let w = _mm_max_epu32(w, _mm_shuffle_epi32::<0b01_00_11_10>(w));
+        let w = _mm_max_epu32(w, _mm_shuffle_epi32::<0b10_11_00_01>(w));
+        let extent = _mm_cvtsi128_si32(w) as u32;
+        extent > MAX_EXTENT as u32 || CROSSING * (lines as u64 + self.checked) > limit
+    }
+}
+
+/// Loads four points into an AVX2 vector. O(1).
+#[target_feature(enable = "avx2")]
+fn avx_quad(quad: &[[i32; 2]; 4]) -> __m256i {
+    // SAFETY: `quad` is 32 readable bytes, and the load takes any alignment.
+    unsafe { _mm256_loadu_si256(quad.as_ptr().cast()) }
+}
+
+/// Moves `v`'s four points by −`shift` and scales by `MODE` (0: ×1, 1: ×4,
+/// 2: ×`scale`), wrapping in 32 bits. O(1).
+#[target_feature(enable = "avx2")]
+fn avx_moved<const MODE: u8>(v: __m256i, shift: __m256i, scale: __m256i) -> __m256i {
+    let d = _mm256_sub_epi32(v, shift);
+    match MODE {
+        0 => d,
+        1 => _mm256_slli_epi32::<2>(d),
+        _ => _mm256_mullo_epi32(d, scale),
+    }
+}
+
+/// Steps through 4-point chunks of `points`, writing 4 lines per step into
+/// `slots` and returning the last 4-point vector. O(n) for n points.
+#[target_feature(enable = "avx2")]
+fn avx_steps<const MODE: u8>(
+    mut prev: __m256i,
+    points: &[[i32; 2]],
+    slots: &mut [MaybeUninit<Line>],
+    (shift, scale): (__m256i, __m256i),
+    measure: &mut MeasureAvx2,
+) -> __m256i {
+    for (quad, slots) in points.chunks_exact(4).zip(slots.chunks_exact_mut(4)) {
+        let quad = quad.try_into().expect("four points");
+        let next = avx_moved::<MODE>(avx_quad(quad), shift, scale);
+        avx_lines4(prev, next, slots.try_into().expect("four lines"), measure);
+        prev = next;
+    }
+    prev
+}
+
+/// Writes the 4 lines from `prev = [p0, p1, p2, p3]` to `[p1, p2, p3, p4]`
+/// (where `p4` is `next`'s first point) into `slots` and measures them. O(1).
+#[target_feature(enable = "avx2")]
+fn avx_lines4(
+    prev: __m256i,
+    next: __m256i,
+    slots: &mut [MaybeUninit<Line>; 4],
+    measure: &mut MeasureAvx2,
+) {
+    let mid = _mm256_permute2x128_si256::<0x21>(prev, next);
+    let shifted = _mm256_alignr_epi8::<8>(mid, prev);
+    let u_lo = _mm256_unpacklo_epi64(prev, shifted);
+    let u_hi = _mm256_unpackhi_epi64(prev, shifted);
+    let l01 = _mm256_permute2x128_si256::<0x20>(u_lo, u_hi);
+    let l23 = _mm256_permute2x128_si256::<0x31>(u_lo, u_hi);
+    // SAFETY: `slots` holds 4 contiguous `Line`s (64 bytes), unaligned stores.
+    unsafe {
+        _mm256_storeu_si256(slots.as_mut_ptr().cast(), l01);
+        _mm256_storeu_si256(slots.as_mut_ptr().add(2).cast(), l23);
+    }
+    measure.add4(prev, shifted);
+}
+
+/// Writes 2 remainder lines from `prev` and `next` into `slots` and measures
+/// them into `measure`. O(1).
+#[target_feature(enable = "avx2")]
+fn avx_sse_lines2(
+    prev: __m128i,
+    next: __m128i,
+    slots: &mut [MaybeUninit<Line>; 2],
+    measure: &mut MeasureAvx2,
+) {
+    let second = _mm_alignr_epi8::<8>(next, prev);
+    sse_put(&mut slots[0], prev);
+    sse_put(&mut slots[1], second);
+    measure.add2(prev, second);
+}
+
 /// [`Kernel::lines`](super::Kernel::lines) in SSE4.2, but for lines that
 /// need a split or pass `limit`: the work of walking them, or `None`,
 /// `out` then as it was, for the reference to make them. Each step loads a
@@ -926,6 +1279,24 @@ fn sse_bytes(lanes: __m128i) -> __m128i {
 /// reference's splitting path. O(p) for p points.
 #[target_feature(enable = "sse4.2")]
 pub(super) fn lines_sse42(
+    points: &[[i32; 2]],
+    ends: &[usize],
+    origin: [i32; 2],
+    factor: i32,
+    out: &mut Vec<Line>,
+    limit: u64,
+) -> Option<u64> {
+    match factor {
+        1 => lines_sse42_mode::<0>(points, ends, origin, factor, out, limit),
+        4 => lines_sse42_mode::<1>(points, ends, origin, factor, out, limit),
+        _ => lines_sse42_mode::<2>(points, ends, origin, factor, out, limit),
+    }
+}
+
+/// [`lines_sse42`] specialised for `MODE`: 0 for `factor == 1`, 1 for
+/// `factor == 4`, 2 for any other factor. O(p) for p points.
+#[target_feature(enable = "sse4.2")]
+fn lines_sse42_mode<const MODE: u8>(
     points: &[[i32; 2]],
     ends: &[usize],
     origin: [i32; 2],
@@ -955,15 +1326,15 @@ pub(super) fn lines_sse42(
         let (pairs, rest) = contour.split_at(contour.len() & !1);
         let last = *rest.first().unwrap_or(&head);
         let tail = _mm_setr_epi32(last[0], last[1], head[0], head[1]);
-        let tail = sse_moved(tail, shift, scale);
+        let tail = sse_moved_mode::<MODE>(tail, shift, scale);
         if let Some((pair, mut pairs)) = pairs.split_first_chunk::<2>() {
-            let mut prev = sse_moved(sse_pair(pair), shift, scale);
+            let mut prev = sse_moved_mode::<MODE>(sse_pair(pair), shift, scale);
             // A contour past a block makes its steps a block at a time.
             while pairs.len() > 2 * STEPS {
                 let block;
                 (block, pairs) = pairs.split_at(2 * STEPS);
                 let slots = sse_slots(out, 2 * STEPS);
-                prev = sse_steps(prev, block, slots, (shift, scale), &mut measure);
+                prev = sse_steps::<MODE>(prev, block, slots, (shift, scale), &mut measure);
                 // SAFETY: the steps wrote the lines past its length, within
                 // the room `sse_slots` reserved.
                 unsafe { out.set_len(out.len() + 2 * STEPS) };
@@ -977,7 +1348,7 @@ pub(super) fn lines_sse42(
             let slots = sse_slots(out, made + rest.len());
             let (steps, alone) = slots.split_at_mut(made);
             let (steps, closing) = steps.split_at_mut(made - 2);
-            prev = sse_steps(prev, pairs, steps, (shift, scale), &mut measure);
+            prev = sse_steps::<MODE>(prev, pairs, steps, (shift, scale), &mut measure);
             let closing: &mut [_; 2] = closing.try_into().expect("two lines");
             sse_lines(prev, tail, closing, &mut measure);
             if let Some(slot) = alone.first_mut() {
@@ -1069,11 +1440,17 @@ impl Measure {
     }
 }
 
-/// `v`'s points moved by −`shift` and scaled by `scale`, wrapping, as the
-/// reference's 32-bit arithmetic does in a release build. O(1).
+/// `v`'s points moved by −`shift` and scaled by `MODE` (0: ×1, 1: ×4,
+/// 2: ×`scale`), wrapping, as the reference's 32-bit arithmetic does in a
+/// release build. O(1).
 #[target_feature(enable = "sse4.2")]
-fn sse_moved(v: __m128i, shift: __m128i, scale: __m128i) -> __m128i {
-    _mm_mullo_epi32(_mm_sub_epi32(v, shift), scale)
+fn sse_moved_mode<const MODE: u8>(v: __m128i, shift: __m128i, scale: __m128i) -> __m128i {
+    let d = _mm_sub_epi32(v, shift);
+    match MODE {
+        0 => d,
+        1 => _mm_slli_epi32::<2>(d),
+        _ => _mm_mullo_epi32(d, scale),
+    }
 }
 
 /// Two points in a vector's lanes, x and y of each. O(1).
@@ -1093,10 +1470,10 @@ fn sse_slots(out: &mut Vec<Line>, count: usize) -> &mut [MaybeUninit<Line>] {
 }
 
 /// The steps from `prev` through each pair of `points`, moved and scaled
-/// by `(shift, scale)`, their lines into `slots`, two a step, measured;
-/// the last pair's vector, `prev` without any. O(n) for n points.
+/// by `(shift, scale)` under `MODE`, their lines into `slots`, two a step,
+/// measured; the last pair's vector, `prev` without any. O(n) for n points.
 #[target_feature(enable = "sse4.2")]
-fn sse_steps(
+fn sse_steps<const MODE: u8>(
     mut prev: __m128i,
     points: &[[i32; 2]],
     slots: &mut [MaybeUninit<Line>],
@@ -1105,7 +1482,7 @@ fn sse_steps(
 ) -> __m128i {
     for (pair, slots) in points.chunks_exact(2).zip(slots.chunks_exact_mut(2)) {
         let pair = pair.try_into().expect("two points");
-        let next = sse_moved(sse_pair(pair), shift, scale);
+        let next = sse_moved_mode::<MODE>(sse_pair(pair), shift, scale);
         sse_lines(prev, next, slots.try_into().expect("two lines"), measure);
         prev = next;
     }
