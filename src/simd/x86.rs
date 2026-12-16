@@ -18,6 +18,10 @@
 //! subrows by horizontal adds, 8 or 4 pixels at once. A row's last pixels,
 //! fewer than that, run with the groups past them 0, their bytes dropped.
 //!
+//! A job's clearing resolve, which the CPU executor takes, sets each half
+//! of a whole step that is not all 0 to 0 once read, so its cells are 0
+//! afterwards.
+//!
 //! Cells that are all 0 leave the sums as they were. In a single-sampled
 //! row, 8 of them, or 4, or a row's last few, repeat the coverage byte of
 //! the cell before them, or of the row's starting sum; when the first 8 of
@@ -41,6 +45,66 @@ pub(super) fn resolve_avx2(job: &Job, cells: &[i32], out: &mut [u8], stride: usi
     }
 }
 
+/// A step's 16 cells, which it reads and, when they are a job's cells to
+/// clear, sets to 0 by halves of 8 once read.
+trait Step {
+    fn get(&self) -> &[i32];
+    /// Sets the 8 cells from `at` to 0 if they are to be cleared. O(1).
+    fn clear(&mut self, at: usize);
+}
+
+impl Step for &[i32] {
+    #[inline(always)]
+    fn get(&self) -> &[i32] {
+        self
+    }
+
+    #[inline(always)]
+    fn clear(&mut self, _: usize) {}
+}
+
+impl Step for &mut [i32] {
+    #[inline(always)]
+    fn get(&self) -> &[i32] {
+        self
+    }
+
+    #[inline(always)]
+    fn clear(&mut self, at: usize) {
+        self[at..at + 8].fill(0);
+    }
+}
+
+/// [`resolve_avx2`] of a single-sampled job whose `cells`, its first
+/// width × height, fill whole steps of 16 a row and whose rows lie in
+/// `out` without gaps, leaving those cells 0: each step sets its halves of
+/// 8 that are not all 0 to 0 once read. O(p) for p raster pixels.
+#[target_feature(enable = "avx2")]
+pub(super) fn resolve_clearing_avx2(job: &Job, cells: &mut [i32], out: &mut [u8]) {
+    match job.rule {
+        FillRule::NonZero => avx2_job_clearing::<false>(job, cells, out),
+        FillRule::EvenOdd => avx2_job_clearing::<true>(job, cells, out),
+    }
+}
+
+/// [`resolve_clearing_avx2`] under even-odd when `EVEN_ODD`, else nonzero.
+/// O(p) for p raster pixels.
+#[target_feature(enable = "avx2")]
+fn avx2_job_clearing<const EVEN_ODD: bool>(job: &Job, cells: &mut [i32], out: &mut [u8]) {
+    let start = _mm256_set1_epi32(job.winding * FULL);
+    let first = avx2_coverage::<EVEN_ODD>(_mm256_setzero_si256(), &mut start.clone());
+    let first = _mm_shuffle_epi8(first, _mm_setzero_si128());
+    let width = job.width as usize;
+    let cells = &mut cells[..width * job.height as usize];
+    let rows = out[..cells.len()].chunks_exact_mut(width);
+    for (cells, out) in cells.chunks_exact_mut(width).zip(rows) {
+        let (mut carry, mut last) = (start, first);
+        for (cells, bytes) in cells.chunks_exact_mut(16).zip(out.chunks_exact_mut(16)) {
+            avx2_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
+        }
+    }
+}
+
 /// [`resolve_avx2`] of a single-sampled job, under even-odd when
 /// `EVEN_ODD`, else nonzero: when its rows fill `out` without gaps and each
 /// holds whole steps of 16 cells, its rows and their steps in two plain
@@ -58,7 +122,7 @@ fn avx2_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], stri
         for (cells, out) in cells.chunks_exact(width).zip(rows) {
             let (mut carry, mut last) = (start, first);
             for (cells, bytes) in cells.chunks_exact(16).zip(out.chunks_exact_mut(16)) {
-                avx2_step16::<EVEN_ODD>(cells, bytes, &mut carry, &mut last);
+                avx2_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
             }
         }
     } else {
@@ -100,7 +164,7 @@ fn avx2_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: __m256i,
     let mut steps = cells.chunks_exact(16);
     let mut bytes = out.chunks_exact_mut(16);
     for (cells, bytes) in (&mut steps).zip(&mut bytes) {
-        avx2_step16::<EVEN_ODD>(cells, bytes, &mut carry, &mut last);
+        avx2_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
     }
     let mut cells = steps.remainder();
     if cells.is_empty() {
@@ -125,21 +189,28 @@ fn avx2_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: __m256i,
 /// was, so they repeat `last`: when the first 8 are, `last` goes into all
 /// 16 bytes, which the second 8, when all 0 too, leave. O(1).
 #[target_feature(enable = "avx2")]
-fn avx2_step16<const EVEN_ODD: bool>(
-    cells: &[i32],
+fn avx2_step16<const EVEN_ODD: bool, C: Step>(
+    mut cells: C,
     out: &mut [u8],
     carry: &mut __m256i,
     last: &mut __m128i,
 ) {
-    let (low, high) = (avx2_load(&cells[..8]), avx2_load(&cells[8..16]));
+    let (low, high) = (avx2_load(&cells.get()[..8]), avx2_load(&cells.get()[8..16]));
     if _mm256_testz_si256(low, low) != 0 {
         sse_store(out.try_into().expect("16 bytes"), *last);
         if _mm256_testz_si256(high, high) == 0 {
             avx2_compute8::<EVEN_ODD>(high, &mut out[8..16], carry, last);
+            cells.clear(8);
         }
     } else {
         avx2_compute8::<EVEN_ODD>(low, &mut out[..8], carry, last);
-        avx2_step8::<EVEN_ODD>(high, &mut out[8..16], carry, last);
+        cells.clear(0);
+        if _mm256_testz_si256(high, high) != 0 {
+            sse_store_start(&mut out[8..16], *last);
+        } else {
+            avx2_compute8::<EVEN_ODD>(high, &mut out[8..16], carry, last);
+            cells.clear(8);
+        }
     }
 }
 
@@ -374,6 +445,33 @@ pub(super) fn resolve_sse42(job: &Job, cells: &[i32], out: &mut [u8], stride: us
     }
 }
 
+/// [`resolve_clearing_avx2`] in SSE4.2. O(p) for p raster pixels.
+#[target_feature(enable = "sse4.2")]
+pub(super) fn resolve_clearing_sse42(job: &Job, cells: &mut [i32], out: &mut [u8]) {
+    match job.rule {
+        FillRule::NonZero => sse_job_clearing::<false>(job, cells, out),
+        FillRule::EvenOdd => sse_job_clearing::<true>(job, cells, out),
+    }
+}
+
+/// [`avx2_job_clearing`] over 4 lanes. O(p) for p raster pixels.
+#[target_feature(enable = "sse4.2")]
+fn sse_job_clearing<const EVEN_ODD: bool>(job: &Job, cells: &mut [i32], out: &mut [u8]) {
+    let start = _mm_set1_epi32(job.winding * FULL);
+    let zero = _mm_setzero_si128();
+    let first = sse_coverage::<EVEN_ODD>([zero; 2], &mut start.clone());
+    let first = _mm_shuffle_epi8(first, zero);
+    let width = job.width as usize;
+    let cells = &mut cells[..width * job.height as usize];
+    let rows = out[..cells.len()].chunks_exact_mut(width);
+    for (cells, out) in cells.chunks_exact_mut(width).zip(rows) {
+        let (mut carry, mut last) = (start, first);
+        for (cells, bytes) in cells.chunks_exact_mut(16).zip(out.chunks_exact_mut(16)) {
+            sse_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
+        }
+    }
+}
+
 /// [`avx2_job`] over 4 lanes. O(p) for p raster pixels.
 #[target_feature(enable = "sse4.2")]
 fn sse_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
@@ -388,7 +486,7 @@ fn sse_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], strid
         for (cells, out) in cells.chunks_exact(width).zip(rows) {
             let (mut carry, mut last) = (start, first);
             for (cells, bytes) in cells.chunks_exact(16).zip(out.chunks_exact_mut(16)) {
-                sse_step16::<EVEN_ODD>(cells, bytes, &mut carry, &mut last);
+                sse_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
             }
         }
     } else {
@@ -427,7 +525,7 @@ fn sse_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: __m128i, 
     let mut steps = cells.chunks_exact(16);
     let mut bytes = out.chunks_exact_mut(16);
     for (cells, bytes) in (&mut steps).zip(&mut bytes) {
-        sse_step16::<EVEN_ODD>(cells, bytes, &mut carry, &mut last);
+        sse_step16::<EVEN_ODD, _>(cells, bytes, &mut carry, &mut last);
     }
     let mut cells = steps.remainder();
     if cells.is_empty() {
@@ -455,22 +553,29 @@ fn sse_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], start: __m128i, 
 
 /// [`avx2_step16`] over 4 lanes, 8 cells in two vectors. O(1).
 #[target_feature(enable = "sse4.2")]
-fn sse_step16<const EVEN_ODD: bool>(
-    cells: &[i32],
+fn sse_step16<const EVEN_ODD: bool, C: Step>(
+    mut cells: C,
     out: &mut [u8],
     carry: &mut __m128i,
     last: &mut __m128i,
 ) {
-    let [a, b, c, d] = [0, 4, 8, 12].map(|at| sse_load(&cells[at..at + 4]));
+    let [a, b, c, d] = [0, 4, 8, 12].map(|at| sse_load(&cells.get()[at..at + 4]));
     let (low, high) = (_mm_or_si128(a, b), _mm_or_si128(c, d));
     if _mm_testz_si128(low, low) != 0 {
         sse_store(out.try_into().expect("16 bytes"), *last);
         if _mm_testz_si128(high, high) == 0 {
             sse_compute8::<EVEN_ODD>([c, d], &mut out[8..16], carry, last);
+            cells.clear(8);
         }
     } else {
         sse_compute8::<EVEN_ODD>([a, b], &mut out[..8], carry, last);
-        sse_step8::<EVEN_ODD>([c, d], high, &mut out[8..16], carry, last);
+        cells.clear(0);
+        if _mm_testz_si128(high, high) != 0 {
+            sse_store_start(&mut out[8..16], *last);
+        } else {
+            sse_compute8::<EVEN_ODD>([c, d], &mut out[8..16], carry, last);
+            cells.clear(8);
+        }
     }
 }
 

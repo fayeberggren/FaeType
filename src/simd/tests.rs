@@ -43,18 +43,36 @@ fn job(width: u32, height: u32, rule: FillRule, supersample: bool, winding: i32)
 
 /// Every kernel's resolve of `job`'s `cells` into rows `stride` bytes
 /// apart from byte `offset` of a marked buffer, against the reference's,
-/// the bytes around and between the rows included. O(k × (p + b)) for k
-/// kernels, p raster pixels, and b buffer bytes.
+/// the bytes around and between the rows included; and its clearing
+/// resolve of a copy of them, with cells past the job's, which must give
+/// the same bytes, leave the job's cells 0, and leave the cells past them
+/// as they were. O(k × (p + b)) for k kernels, p raster pixels, and b
+/// buffer bytes.
 fn check(job: &Job, cells: &[i32], stride: usize, offset: usize) {
     let len = offset + (job.height as usize - 1) * stride + job.width as usize + 7;
     let mut expected = vec![0xa5; len];
     raster::resolve(job, cells, &mut expected[offset..], stride);
+    let count = job.stride() as usize * job.rows() as usize;
     for kernel in Kernel::supported() {
         let mut out = vec![0xa5; len];
         kernel.resolve(job, cells, &mut out[offset..], stride);
         assert!(
             out == expected,
             "the {} kernel differs on {job:?}, stride {stride}",
+            kernel.name()
+        );
+        let mut cleared = cells[..count].to_vec();
+        cleared.extend([7; 9]);
+        let mut out = vec![0xa5; len];
+        kernel.resolve_clearing(job, &mut cleared, &mut out[offset..], stride);
+        assert!(
+            out == expected,
+            "the {} kernel's clearing resolve differs on {job:?}, stride {stride}",
+            kernel.name()
+        );
+        assert!(
+            cleared[..count].iter().all(|&cell| cell == 0) && cleared[count..] == [7; 9],
+            "the {} kernel's clearing resolve leaves {job:?}'s cells",
             kernel.name()
         );
     }
@@ -116,6 +134,30 @@ fn matches_the_reference_on_fuzzed_cells() {
         }
         let stride = width as usize + random.below(9) as usize;
         check(&job, &cells[start..], stride, random.below(16) as usize);
+    }
+}
+
+/// Jobs as strips are, 16 rows of whole steps of 16 cells each, their
+/// rows filling `out` without gaps, from gap windings: the x86 kernels'
+/// whole-step loops, which the clearing resolve sets each step's halves to
+/// 0 in.
+#[test]
+fn matches_the_reference_on_fuzzed_strip_jobs() {
+    let mut random = Random(0x5851_f42d_4c95_7f2d);
+    for _ in 0..3000 {
+        let width = 16 * (1 + random.below(4)) as u32;
+        let rule = [FillRule::NonZero, FillRule::EvenOdd][random.below(2) as usize];
+        let job = job(width, 16, rule, false, random.signed(3));
+        let count = job.stride() as usize * job.rows() as usize;
+        // Mostly 0, as a strip's cells are, so whole halves of steps are.
+        let cells: Vec<i32> = (0..count)
+            .map(|_| match random.below(16) {
+                0 => random.signed(2 * FULL),
+                1 => random.signed(3) * FULL,
+                _ => 0,
+            })
+            .collect();
+        check(&job, &cells, width as usize, 0);
     }
 }
 

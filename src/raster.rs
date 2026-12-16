@@ -1842,10 +1842,14 @@ impl RasterBatch {
 /// The executor for the CPU path: the kernels' integer arithmetic, so its
 /// coverage equals theirs bit for bit, resolving through the CPU's
 /// [SIMD kernel](crate::simd::Kernel::chosen). It keeps its cells across
-/// jobs.
+/// jobs, each 0 between them: a job's resolve leaves its cells 0, so the
+/// next needs no clear.
 #[derive(Debug, Default)]
 pub struct CpuRasterizer {
     cells: Vec<i32>,
+    /// Whether a job stopped, by a panic, between its accumulation and the
+    /// end of its resolve, which may leave cells that are not 0.
+    dirty: bool,
 }
 
 impl CpuRasterizer {
@@ -1896,15 +1900,13 @@ impl CpuRasterizer {
             sequence: 0,
         };
         let cells_per_row = job.stride() as i32;
-        self.cells.clear();
-        self.cells
-            .resize(job.stride() as usize * job.rows() as usize, 0);
+        let cells = self.cells(&job);
         for line in lines {
             if let Some(walk) = Walk::new(line, origin, job.rows()) {
-                accumulate(&walk, cells_per_row, &mut self.cells);
+                accumulate(&walk, cells_per_row, cells);
             }
         }
-        crate::simd::Kernel::chosen().resolve(&job, &self.cells, out, stride);
+        self.resolve(&job, out, stride);
     }
 
     /// [`CpuRasterizer::fill`] of `walks`, each within the job's rows, as a
@@ -1948,16 +1950,39 @@ impl CpuRasterizer {
     #[inline(always)]
     fn run(&mut self, job: &Job, lines: &[Line], walks: &[Walk], out: &mut [u8], stride: usize) {
         let cells_per_row = job.stride() as i32;
-        self.cells.clear();
-        self.cells
-            .resize(job.stride() as usize * job.rows() as usize, 0);
+        let cells = self.cells(job);
         if !lines.is_empty() {
-            accumulate_lines(lines, cells_per_row, &mut self.cells);
+            accumulate_lines(lines, cells_per_row, cells);
         }
         for walk in walks {
-            accumulate(walk, cells_per_row, &mut self.cells);
+            accumulate(walk, cells_per_row, cells);
         }
-        crate::simd::Kernel::chosen().resolve(job, &self.cells, out, stride);
+        self.resolve(job, out, stride);
+    }
+
+    /// `job`'s cells, all 0, as many as it takes, marked as in use until
+    /// its resolve. O(1), besides the cells it adds and, after a job that
+    /// stopped, setting every cell to 0.
+    #[inline(always)]
+    fn cells(&mut self, job: &Job) -> &mut [i32] {
+        let count = job.stride() as usize * job.rows() as usize;
+        if self.dirty {
+            self.cells.fill(0);
+        }
+        if self.cells.len() < count {
+            self.cells.resize(count, 0);
+        }
+        self.dirty = true;
+        &mut self.cells[..count]
+    }
+
+    /// Resolves `job`'s accumulated cells into `out`, rows `stride` bytes
+    /// apart, leaving them 0. O(p) for p raster pixels.
+    #[inline(always)]
+    fn resolve(&mut self, job: &Job, out: &mut [u8], stride: usize) {
+        let count = job.stride() as usize * job.rows() as usize;
+        crate::simd::Kernel::chosen().resolve_clearing(job, &mut self.cells[..count], out, stride);
+        self.dirty = false;
     }
 }
 

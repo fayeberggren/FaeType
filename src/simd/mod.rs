@@ -132,6 +132,41 @@ impl Kernel {
     }
 }
 
+impl Kernel {
+    /// [`Kernel::resolve`], leaving `job`'s cells, the first stride × rows
+    /// of `cells`, 0, as the CPU executor keeps its cells between jobs. A
+    /// single-sampled job whose rows fill `out` without gaps and hold whole
+    /// steps of 16 cells, as a strip's do, sets each half of a step that
+    /// is not all 0 to 0 as it reads it, in AVX2 and SSE4.2, and the cells
+    /// that are 0 already, most of a strip's, are left; every other job's
+    /// are set to 0 after its resolve. O(p) for p raster pixels.
+    pub(crate) fn resolve_clearing(
+        self,
+        job: &Job,
+        cells: &mut [i32],
+        out: &mut [u8],
+        stride: usize,
+    ) {
+        if job.width == 0 || job.height == 0 {
+            // No pixels, and no cells.
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !job.supersample && stride == job.width as usize && job.width.is_multiple_of(16) {
+            match self.0 {
+                // SAFETY: as in `Kernel::resolve`.
+                Level::Avx2 => return unsafe { x86::resolve_clearing_avx2(job, cells, out) },
+                // SAFETY: as in `Kernel::resolve`.
+                Level::Sse42 => return unsafe { x86::resolve_clearing_sse42(job, cells, out) },
+                _ => {}
+            }
+        }
+        self.resolve(job, cells, out, stride);
+        let count = job.stride() as usize * job.rows() as usize;
+        cells[..count].fill(0);
+    }
+}
+
 /// Pixel row `y` of `job`: its cells, each of its subrows in turn, and the
 /// bytes of `out`, rows `stride` apart, its coverage takes. O(1).
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
