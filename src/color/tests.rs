@@ -1230,7 +1230,7 @@ fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
     };
     let draw = |glyph| picture(render(&instance, glyph, &style, &mut Scratch::default()).unwrap());
     let level = || instance.face().strain(Meter::Decode);
-    // An image under the allowance leaves its face's level at 0.
+    // An image within MAX_DECODED units leaves its face's level at 0.
     assert_eq!(pixel(&draw(2), 8, -8), [128, 128, 128, 255]);
     assert_eq!(level(), 0);
     // A larger one draws at 16 px and fills the level by 64 a unit of

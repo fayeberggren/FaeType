@@ -126,8 +126,11 @@ pub(super) struct Compiler<'a> {
     /// The referenced elements being drawn, innermost last.
     pub refs: Vec<usize>,
     depth: usize,
-    /// The images decoded so far, by element, and their bytes.
+    /// The images decoded so far, by element.
     pub images: HashMap<usize, Option<Arc<Image>>>,
+    /// The RGBA8 bytes, against [`paint::MEMORY`], of the images tried so
+    /// far, as their headers declare them, and of the filtered regions and
+    /// pattern tiles drawn into images of their own.
     pub image_bytes: u64,
     /// The work against [`paint::max_work`] of `size` spent so far: the
     /// points flattening samples, the overlap tests' work, the strokes' at
@@ -163,8 +166,9 @@ pub(crate) struct Spent {
 
 /// Compiles `document` from `root` under `transform`, for a picture drawn
 /// at `size` ([`paint::execute`]), keeping a copy of its strokes' fills
-/// when `strokes` is set; and what it spent, also when it fails. O(e + s + c) for e elements and s path segments drawn and c
-/// compiled bytes.
+/// when `strokes` is set; and what it spent, also when it fails.
+/// O(e + s + c) for e elements and s path segments drawn and c compiled
+/// bytes.
 pub(super) fn compile(
     document: &SvgDocument,
     context: &Context,

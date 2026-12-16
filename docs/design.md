@@ -718,14 +718,13 @@ glyph's many lines at small sizes. A path takes 4 times that
 (`raster::PATH_WORK`), since a stroke's outline has several times the lines of
 the path it strokes. A paint fill or clip takes 2²⁰ + 2¹⁷ s + 64 s²
 (`paint::max_fill_work`), since it resolves every cell of its bands and a
-picture may span 2 em a side; from 32 to 105 px and from 3.197 px its
-picture's own limit is the smaller. A picture takes at most 2²² + 2¹⁰ s² pixel
-operations in all, and at most 2³⁰, which it reaches from 1.022 px
-(`paint::max_work`): its compilation's work, its own surface's pixels, and
-everything it draws ([Paint pipeline](#paint-pipeline)); the floor covers a
-detailed picture's many line walks at small sizes, and 2¹⁰ s² is 256
-operations a pixel of a picture 2 em a side. The work counts 8 units
-(`raster::CROSSING`) for each cell a
+picture may span 2 em a side; from 32 to 105 px and from 3.197 px its picture's
+own limit is the smaller. A picture takes at most 2²² + 2¹⁰ s² pixel operations
+in all, and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`): its
+compilation's work, its own surface's pixels, and everything it draws ([Paint
+pipeline](#paint-pipeline)); the floor covers a detailed picture's many line
+walks at small sizes, and 2¹⁰ s² is 256 operations a pixel of a picture 2 em a
+side. The work counts 8 units (`raster::CROSSING`) for each cell a
 line's walk may cross, at most the rows it spans and the column boundaries it
 crosses, ⌈|dy|⌉ + 1 and ⌈|dx|⌉ pixels by its extents, since walking a cell
 retires about 60 to 80 instructions and resolving one 14 to 46 in the scalar reference and 1 to 10 through the SIMD kernels; and 1 for each cell
@@ -748,16 +747,16 @@ glyphs' images in leaky buckets, a level each (`Face::strain`,
 each part of its work, at most at that part's limit: its fill work at 1, its
 overlap test's at 32, and its decoder work and the points its flattening
 samples at 16 each (`face::RasterWork`), about what a unit of each retires
-against a unit of fill work, 3,5 instructions. In a raster the overlap test stops at an eighth
-of the glyph limit and at most 2²¹ (`RasterWork::max_overlap`), the entry
-then supersampling, and the flattening at a 16th of it and at most 2²¹
-points (`RasterWork::max_flattened`), the glyph then drawing `.notdef`. Up
-to 4.096 px each raster, the glyph's and any `.notdef` drawn in its place
-together, adds its weighted work to the raster level and lets out 2²³ plus
-a quarter of the glyph limit (`RasterWork::drain`); one that draws nothing
-lets out no more than it adds, so empty glyphs, drawn anew each time,
-cannot make room for heavy ones. A COLR or SVG glyph's picture below
-1.022 px, where its limit still grows, adds 32 for each pixel operation it
+against a unit of fill work, 3,5 instructions. In a raster the overlap test
+stops at an eighth of the glyph limit and at most 2²¹
+(`RasterWork::max_overlap`), the entry then supersampling, and the flattening at
+a 16th of it and at most 2²¹ points (`RasterWork::max_flattened`), the glyph
+then drawing `.notdef`. Up to 4.096 px each raster, the glyph's and any
+`.notdef` drawn in its place together, adds its weighted work to the raster
+level and lets out 2²³ plus a quarter of the glyph limit (`RasterWork::drain`);
+one that draws nothing lets out no more than it adds, so empty glyphs, drawn
+anew each time, cannot make room for heavy ones. A COLR or SVG glyph's picture
+below 1.022 px, where its limit still grows, adds 32 for each pixel operation it
 took, its compilation's among them, and at most its limit, to the picture
 level, and lets out 32 for each of a quarter of the limit, or no more than
 it adds when it draws nothing. An SVG glyph or colour bitmap, at every size,
@@ -793,25 +792,23 @@ in an SVG glyph; a 4.096 × 4.096 JPEG at its first, after 5,8 × 10⁹ and
 react: 64 MiB of empty deflate blocks in a bitmap take 3,7 × 10¹⁰
 instructions and leave the face dead, and a 4.096 × 4.096 JPEG of 500 scans
 in an SVG glyph would take about 1,2 × 10¹¹, at the 6.937 a pixel measured
-at 2.000 × 2.000. Grid fitting's work is not weighed: under
-`Mode::Light` a glyph of 84.000 points that costs 2,4 × 10⁷ instructions
-unfitted at 16 px costs 5,4 × 10⁷. Rasters past 4.096 px, pictures from
-1.022 px, where real ones reach 0,63 of their limit, a colour bitmap's
-scaling, and the outline loads of `FaceInstance::extents` and of variable
-advances without `HVAR` are not metered. Measured at the
-default location, each axis's extremes, every corner of the design space
-(1.024 sampled ones past 10 axes), and each named instance, the heaviest
-raster of the test data, of 12 variable and colour families from Google
+at 2.000 × 2.000. Grid fitting's work is not weighed: under `Mode::Light` a
+glyph of 84.000 points that costs 2,4 × 10⁷ instructions unfitted at 16 px costs
+5,4 × 10⁷. Rasters past 4.096 px, pictures from 1.022 px, where real ones reach
+0,63 of their limit, a colour bitmap's scaling, and the outline loads of
+`FaceInstance::extents` and of variable advances without `HVAR` are not metered.
+Measured at the default location, each axis's extremes, every corner of the
+design space (1.024 sampled ones past 10 axes), and each named instance, the
+heaviest raster of the test data, of 12 variable and colour families from Google
 Fonts, of Noto Sans CJK SC's variable build, and of a desktop's system fonts
-keeps 1,5 or more under its drain at every size of the table below (glyphs
-1562 and 1563 of Handjet with every axis at an extreme), and the heaviest
-colour picture 1,46 or more (Noto Color Emoji's COLRv1 build at 8 px). The
-largest image of a real
-colour bitmap font, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes a third
-of the decode drain with its 54.202 bytes; no real font's SVG glyph measured
-embeds an image, and Fontself, which makes bitmap SVG fonts, lets an author
-use 1.000 × 1.000 pixels at most, half the drain, within which its data
-fits, base64 text included, up to about 0,8 bytes of PNG a pixel; and every
+keeps 1,5 or more under its drain at every size of the table below (glyphs 1562
+and 1563 of Handjet with every axis at an extreme), and the heaviest colour
+picture 1,46 or more (Noto Color Emoji's COLRv1 build at 8 px). The largest
+image of a real colour bitmap font, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`,
+takes a third of the decode drain with its 54.202 bytes; no real font's SVG
+glyph measured embeds an image, and Fontself, which makes bitmap SVG fonts, lets
+an author use 1.000 × 1.000 pixels at most, half the drain, within which its
+data fits, base64 text included, up to about 0,8 bytes of PNG a pixel; and every
 glyph of the 17 colour bitmap and 7 SVG faces of the test data, the
 desktop's fonts, and the Google Fonts families, drawn three times at each
 of 8, 16, 32, 64, and 256 px, and at 1.024 px too in faces of up to 500
@@ -822,11 +819,10 @@ The heaviest glyph, stroke, COLR fill or clip, raster, and colour picture of
 the test data's real fonts, and the heaviest stroke and picture of resvg's
 test documents, keep these margins under their limits (strokes of every
 glyph's outline, 1/25 em wide with round joins, at the glyph's size; a
-raster's overlap test, flattening, and weighted work at the default
-location; colour
-pictures of the COLR fonts the fill check draws and of HarfBuzz's
-SVG-in-OpenType test fonts, counted in all; each document drawn with its
-longer side at the size):
+raster's overlap test, flattening, and weighted work at the default location;
+colour pictures of the COLR fonts the fill check draws and of HarfBuzz's
+SVG-in-OpenType test fonts, counted in all; each document drawn with its longer
+side at the size):
 
 | Size, px | 8 | 16 | 32 | 64 | 256 | 1.024 | 4.096 |
 |---|---|---|---|---|---|---|---|
@@ -851,10 +847,9 @@ the check also draws at 2.048, 3.072, and 3.584 px, keeping 5,8; 4,8; and 4,8.
 Against its picture's limit, 2³⁰ there and the smaller, the heaviest keeps
 4,0 at 3.584 px and 7,5 at 4.096. An SVG stroke always supersamples and
 resolves every cell of its bounds, so the frame most of resvg's documents
-stroke around the whole picture takes 16 units a pixel, 266.379.648 at 4.096
-px: a margin of 4,0 against the picture's 2³⁰ there, which the picture's
-other work shares. A
-picture's limit stops growing at 2³⁰ from 1.022 px, so at 4.096 px the
+stroke around the whole picture takes 16 units a pixel, 266.379.648 at 4.096 px:
+a margin of 4,0 against the picture's 2³⁰ there, which the picture's other work
+shares. A picture's limit stops growing at 2³⁰ from 1.022 px, so at 4.096 px the
 heaviest colour picture measured keeps only 2,6, and two of resvg's
 documents, `shapes/line/no-x2-and-y2-coordinates` and
 `no-x1-and-y1-coordinates`, pass it and draw nothing: each strokes two
@@ -1171,14 +1166,13 @@ pixel for each of a JPEG's scans, both counted from its markers before it
 decodes (`jpeg::extent`). Of the inputs measured, a unit retires at most
 about 600 instructions (558 a byte of empty deflate blocks, 586 a pixel of
 a flat 16-bit interlaced PNG), or up to about 1.100 in a PNG whose `cHRM`
-primaries convert through a matrix, which encodes each channel of each
-pixel with `powf`. An SVG glyph's or
-colour bitmap's units go into its face's decode level
-([face strain](#rasterisation)), and none into a picture's pixel
-operations; a standalone SVG document's images are not metered, but only
-bounded by its picture's 64 MiB, at any size. Metadata, ICC profiles, and
-frames after the first have no effect, as [Codecs](codecs.md) ignores
-`iCCP`. Base64 decoding is O(input bytes).
+primaries convert through a matrix, which encodes each channel of each pixel
+with `powf`. An SVG glyph's or colour bitmap's units go into its face's decode
+level ([face strain](#rasterisation)), and none into a picture's pixel
+operations; a standalone SVG document's images are not metered, but only bounded
+by its picture's 64 MiB, at any size. Metadata, ICC profiles, and frames after
+the first have no effect, as [Codecs](codecs.md) ignores `iCCP`. Base64 decoding
+is O(input bytes).
 
 ## Unicode
 
