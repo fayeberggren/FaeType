@@ -445,8 +445,8 @@ impl Tiling {
         };
         self.count = bin(lines, grid, &mut self.hits, &mut self.clips);
         // The greatest dense key: within MAX_RASTER a side, at most
-        // 1.024 × 1.024 − 1 (20 bits).
-        let max = rows * columns - 1;
+        // 65.536 × 65.536 − 1 (32 bits).
+        let max = (u64::from(rows) * u64::from(columns) - 1) as u32;
         radix_sort(
             &mut self.hits,
             &mut self.sorted,
@@ -469,7 +469,7 @@ impl Tiling {
         };
         let mut row = head.key / columns;
         let mut row_start = row * columns;
-        let mut row_end = row_start + columns - 1;
+        let mut row_end = row_start + (columns - 1);
         let mut open = Open {
             key: head.key,
             last: head.last,
@@ -483,7 +483,7 @@ impl Tiling {
         for (at, hit) in hits.iter().enumerate() {
             // A hit past the open strip's row, or past the column after its
             // last, starts another strip.
-            if hit.key > row_end || hit.key > open.last + 1 {
+            if hit.key > row_end || hit.key > open.last.saturating_add(1) {
                 end = open.close(
                     shift,
                     row,
@@ -496,14 +496,14 @@ impl Tiling {
                 );
                 let same_row = hit.key <= row_end;
                 if !same_row {
-                    if hit.key <= row_end + columns {
+                    if hit.key - row_end <= columns {
                         row += 1;
                         row_start += columns;
                         row_end += columns;
                     } else {
                         row = hit.key / columns;
                         row_start = row * columns;
-                        row_end = row_start + columns - 1;
+                        row_end = row_start + (columns - 1);
                     }
                 }
                 open = Open {
@@ -1097,6 +1097,7 @@ mod tests {
         let side = MAX_RASTER as i32;
         let lines = [
             line(side - 8, side - 9, side - 7, side - 6),
+            line(side - 6, side - 9, side - 5, side - 6),
             line(200, 20, 201, 21),
             line(100, 5, 101, 6),
         ];
