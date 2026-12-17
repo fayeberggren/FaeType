@@ -352,7 +352,8 @@ impl Hash for Path {
 /// The lines [`closed_lines`] makes whole between its checks of their
 /// extents and work, so that lines past the limit stop within a block of
 /// it; the [lines kernel](crate::simd::Kernel::lines) checks at most every
-/// 2 × `LINE_BLOCK` + 2 lines.
+/// 2 × `LINE_BLOCK` + 6 lines (AVX2) or 2 × `LINE_BLOCK` + 2 lines
+/// (SSE4.2, NEON).
 pub(crate) const LINE_BLOCK: usize = 256;
 
 /// Appends the lines of the closed polygons of `points`, the contour
@@ -786,24 +787,11 @@ fn accumulate_whole(
             return;
         }
         if diff_x > i64::from(UNIT) && diff_x <= i64::from(2 * UNIT) {
-            // 1-row, 2-cell moving right: start_r == 0 and end_r == 0, so
-            // both remainder terms vanish and only 4 small `u32` divisions by
-            // `adx` remain.
+            // 1-row, 2-cell moving right: start_r == 0 and end_r == 0.
             let w_enter = left + UNIT - xa;
             let w_leave = xb - (left + UNIT);
-            let adx = (xb - xa) as u32;
-            if let (Some(adx_nz), Some(two_adx)) = (NonZeroU32::new(adx), NonZeroU32::new(adx * 2))
-            {
-                let (cy, cs) = div(w_enter * dy, adx_nz);
-                let (q, rem) = div(UNIT * cs, adx_nz);
-                let full = cy * UNIT + q + i32::from(2 * rem >= adx as i32);
-                let r1_e = ((8 * cs as u32 * w_enter as u32 + adx) / two_adx) as i32;
-                let first = (4 * cy * w_enter + r1_e + 4) >> 3;
-                let w2 = 2 * UNIT - w_leave;
-                let r1_l = -(((8 * cs as u32 * w2 as u32 + adx - 1) / two_adx) as i32);
-                let second = (4 * (dy - cy) * w2 + r1_l + 4) >> 3;
-                let fs = full + second;
-                let pieces = [first, first - fs, dy * UNIT - fs];
+            if let Some(adx) = NonZeroU32::new((xb - xa) as u32) {
+                let pieces = crossed_whole::<true>(dy, w_enter, w_leave, adx);
                 if down {
                     row.crossing::<true, true>(cells, at, col, pieces);
                 } else {
@@ -815,19 +803,8 @@ fn accumulate_whole(
             // 1-row, 2-cell moving left: start_r == 0 and end_r == 0.
             let w_enter = xa - left;
             let w_leave = left - xb;
-            let adx = (xa - xb) as u32;
-            if let (Some(adx_nz), Some(two_adx)) = (NonZeroU32::new(adx), NonZeroU32::new(adx * 2))
-            {
-                let (cy, cs) = div(w_enter * dy, adx_nz);
-                let (q, rem) = div(UNIT * cs, adx_nz);
-                let full = cy * UNIT + q + i32::from(2 * rem >= adx as i32);
-                let w1 = 2 * UNIT - w_enter;
-                let r1_e = ((8 * cs as u32 * w1 as u32 + adx) / two_adx) as i32;
-                let first = (4 * cy * w1 + r1_e + 4) >> 3;
-                let r1_l = -(((8 * cs as u32 * w_leave as u32 + adx - 1) / two_adx) as i32);
-                let second = (4 * (dy - cy) * w_leave + r1_l + 4) >> 3;
-                let rest = full - first;
-                let pieces = [second, rest + second - dy * UNIT, rest];
+            if let Some(adx) = NonZeroU32::new((xa - xb) as u32) {
+                let pieces = crossed_whole::<false>(dy, w_enter, w_leave, adx);
                 if down {
                     row.crossing::<false, true>(cells, at, col, pieces);
                 } else {
@@ -838,8 +815,9 @@ fn accumulate_whole(
         }
     } else if span_y <= 2 * UNIT && (diff_x as u64) <= UNIT as u64 {
         // 2-row, 1-column (right, left, or vertical): zero column crossings,
-        // `s <= 262.144` always fits `u32`, unified signed formula.
-        if let Some(two_dy) = NonZeroU32::new((dy as u32) * 2) {
+        // `s <= 262.144` always fits `plain_small`.
+        if let Some(dy_nz) = NonZeroU32::new(dy as u32) {
+            let dy_div = Divisor::new(dy_nz);
             let col = xa >> 8;
             let at = (ya >> 8) * row.stride;
             let rise1 = top + UNIT - ya;
@@ -848,12 +826,8 @@ fn accumulate_whole(
             let d0 = (left + UNIT - xa) * dy;
             let d1 = d0 - rise1 * dx;
             let d2 = (left + UNIT - xb) * dy;
-            let a1 = ((((8 * rise1 as u32 * (d0 + d1) as u32 + dy as u32 - 1) / two_dy) as i32)
-                + 4)
-                >> 3;
-            let a2 = ((((8 * rise2 as u32 * (d1 + d2) as u32 + dy as u32 - 1) / two_dy) as i32)
-                + 4)
-                >> 3;
+            let a1 = plain_small(rise1, d0 + d1, dy_div);
+            let a2 = plain_small(rise2, d1 + d2, dy_div);
             if down {
                 row.pair::<true>(cells, at, col, a1, a1 - rise1 * UNIT);
                 row.pair::<true>(cells, at + row.stride, col, a2, a2 - rise2 * UNIT);
@@ -935,7 +909,24 @@ fn walk_cells<W: Walked>(walk: W, down: bool, stride: i32, cells: &mut [i32]) {
     walk_cells_with(walk, down, stride, cells);
 }
 
-/// [`walk_cells`] with validated positive `stride`. O(c) for c cells crossed.
+/// [`walk_cells`] with validated positive `stride`, dispatching vertical walks
+/// to [`vertical`] and sloped walks to [`steep`] or [`shallow`].
+///
+/// For any sloped walk (`RIGHT` when dx ≥ 0, `DOWN` when it runs down), walked
+/// row by row: where the walk enters a row, the distance d from its point
+/// there to the column boundary it moves toward, in units of 1/dy, is a whole
+/// number, since x = `start_x` + `start_r` / dy and each row moves it by
+/// rise × |dx| / dy; it falls by rise × |dx| over the row, so the row crosses
+/// the boundary when it falls below 0, and the next boundary lies 256 dy
+/// further. Each piece's whole x positions and remainders are the quotient and
+/// remainder of a distance by dy, and a row that crosses no boundary takes its
+/// area from the two distances alone. A row it crosses takes a piece from its
+/// entry to the first boundary, one a cell wide between each two boundaries,
+/// and one from the last boundary to its exit; a walk at most as wide as it is
+/// high (`steep`) crosses at most one boundary a row. Each piece's covers are
+/// taken from the y × 256 of its ends relative to where the walk enters its
+/// row, which differ from the absolute ones by the same multiple of 256 at
+/// both ends. O(c) for c cells crossed.
 #[inline(always)]
 fn walk_cells_with<W: Walked>(walk: W, down: bool, stride: NonZeroU32, cells: &mut [i32]) {
     let [xa, ya, xb, yb] = walk.ends();
@@ -1092,7 +1083,7 @@ fn add_row_cell(row: &mut [i32], col: i32, value: i32) {
     }
 }
 
-/// Out-of-line-free boundary fallback for [`Row::pair`]. O(1).
+/// Boundary fallback for [`Row::pair`]. O(1).
 #[inline(always)]
 fn pair_edge(cells: &mut [i32], columns: i32, at: i32, col: i32, area: i32, rest: i32) {
     add_cell(cells, columns, at, col, area);
@@ -1261,24 +1252,31 @@ fn rises<W: Walked>(walk: W) -> (i32, i32, i32) {
     (first - start, (last - first) >> 8, end - last)
 }
 
+/// Area of a plain piece `rise` high whose summed right-edge distances
+/// `s = W dy − ρ` fit `8 dY s + dy − 1 < 2³²` (`s < 2.096.000` for
+/// `dy ≤ MAX_EXTENT`), computed in one `u32` division by `2 dy`. O(1).
+#[inline(always)]
+fn plain_small(rise: i32, s: i32, dy: Divisor) -> i32 {
+    let value = ((8 * rise as u32 * s as u32 + dy.one.get() - 1) / dy.two) as i32;
+    (value + 4) >> 3
+}
+
 /// The area of a piece `rise` high that crosses no column boundary,
 /// entering its row `d` and leaving it `exit` from the boundary ahead,
 /// `RIGHT` when its dx ≥ 0: 4 dY W − r₂ = ⌈T / dy − 1/2⌉ for T = 4 dY (W
 /// dy − ρ), which is 4 dY times the distances' sum s, or for a walk to the
 /// left, 4 dY times 512 dy less it. For s < 2.096.000 and dy ≤ `MAX_EXTENT`,
-/// 8 dY s + dy − 1 fits `u32` (≤ 2048 × 2.095.999 + 262.144 < 2³²) and
-/// divides once; otherwise s = a dy + b splits into
+/// [`plain_small`] divides once; otherwise s = a dy + b splits into
 /// 4 dY a + ⌊(8 dY b + dy − 1) / 2dy⌋, within 32 bits. O(1).
 #[inline(always)]
 fn plain<const RIGHT: bool>(rise: i32, d: i32, exit: i32, slope: &Slope) -> i32 {
     let s = distances::<RIGHT>(d + exit, slope);
+    if (s as u32) < 2_096_000 {
+        return plain_small(rise, s, slope.dy);
+    }
     let dy = slope.dy.get();
-    let value = if (s as u32) < 2_096_000 {
-        ((8 * rise as u32 * s as u32 + dy as u32 - 1) / slope.dy.two) as i32
-    } else {
-        let (a, b) = slope.dy.div(s);
-        4 * rise * a + ((8 * rise * b + dy - 1) as u32 / slope.dy.two) as i32
-    };
+    let (a, b) = slope.dy.div(s);
+    let value = 4 * rise * a + ((8 * rise * b + dy - 1) as u32 / slope.dy.two) as i32;
     (value + 4) >> 3
 }
 
@@ -1314,6 +1312,53 @@ fn crossing(cy: i32, cs: i32, dx: Divisor) -> (i32, i32, i32) {
     (cy * UNIT + q + i32::from(2 * rem >= dx.get()), q, rem)
 }
 
+/// Area of an entering piece from an exact whole-unit distance `exact` to a
+/// column boundary crossed at `cy + cs / |dx|`. O(1).
+#[inline(always)]
+fn entering_exact<const RIGHT: bool>(exact: i32, cy: i32, cs: i32, dx: Divisor) -> i32 {
+    let width = if RIGHT { exact } else { 2 * UNIT - exact };
+    piece_area(cy, width, dx.round_up(4 * cs * width), 0)
+}
+
+/// Area of a leaving piece `rise` high from a column boundary at `cs / |dx|`
+/// to an exact whole-unit exit distance `exact`. O(1).
+#[inline(always)]
+fn leaving_exact<const RIGHT: bool>(exact: i32, rise: i32, cs: i32, dx: Divisor) -> i32 {
+    let width = if RIGHT { 2 * UNIT - exact } else { exact };
+    piece_area(rise, width, dx.round_negative(4 * cs * width), 0)
+}
+
+/// Merges the entering area `first`, leaving area `second`, and crossing cover
+/// `full` of a single-crossing row `rise` high into the three cell updates
+/// `[x, -y, z]` ordered from `low` (`col` when `RIGHT`, else `col - 1`). O(1).
+#[inline(always)]
+fn merge_crossed<const RIGHT: bool>(rise: i32, full: i32, first: i32, second: i32) -> [i32; 3] {
+    if RIGHT {
+        let fs = full + second;
+        [first, first - fs, rise * UNIT - fs]
+    } else {
+        let rest = full - first;
+        [second, rest + second - rise * UNIT, rest]
+    }
+}
+
+/// Single-crossing 1-row whole-line updates from whole-unit entry distance
+/// `w_enter`, exit distance `w_leave`, height `dy`, and `|dx| = adx`. O(1).
+#[inline(always)]
+fn crossed_whole<const RIGHT: bool>(
+    dy: i32,
+    w_enter: i32,
+    w_leave: i32,
+    adx: NonZeroU32,
+) -> [i32; 3] {
+    let dx = Divisor::new(adx);
+    let (cy, cs) = dx.div(w_enter * dy);
+    let (full, _, _) = crossing(cy, cs, dx);
+    let first = entering_exact::<RIGHT>(w_enter, cy, cs, dx);
+    let second = leaving_exact::<RIGHT>(w_leave, dy - cy, cs, dx);
+    merge_crossed::<RIGHT>(dy, full, first, second)
+}
+
 /// The area of the piece from a row's entry, `d` from the boundary ahead,
 /// to the boundary, crossed at `cy` + `cs` / |dx| below the row's entry with
 /// ⌊256 cs / |dx|⌋ `q`, `RIGHT` when dx ≥ 0. When `ZERO_REM` is true, `d` is
@@ -1325,10 +1370,7 @@ fn entering<const RIGHT: bool, const ZERO_REM: bool>(
     slope: &Slope,
 ) -> i32 {
     if ZERO_REM {
-        let exact = (d as u32 / slope.dy.one) as i32;
-        let width = if RIGHT { exact } else { 2 * UNIT - exact };
-        let r1 = slope.dx.round_up(4 * cs * width);
-        return piece_area(cy, width, r1, 0);
+        return entering_exact::<RIGHT>((d as u32 / slope.dy.one) as i32, cy, cs, slope.dx);
     }
     // W: the boundary less the entry's whole x, or twice a cell less the
     // entry's whole distance past the left boundary.
@@ -1355,10 +1397,7 @@ fn leaving<const RIGHT: bool, const ZERO_REM: bool>(
     slope: &Slope,
 ) -> i32 {
     if ZERO_REM {
-        let exact = (m as u32 / slope.dy.one) as i32;
-        let width = if RIGHT { 2 * UNIT - exact } else { exact };
-        let r1 = slope.dx.round_negative(4 * cs * width);
-        return piece_area(rise, width, r1, 0);
+        return leaving_exact::<RIGHT>((m as u32 / slope.dy.one) as i32, rise, cs, slope.dx);
     }
     // ⌊−256 cs / |dx|⌋ at the boundary, and W: twice a cell less the
     // exit's whole distance past a right boundary, or the left boundary
@@ -1390,13 +1429,7 @@ fn crossed<const RIGHT: bool, const ZERO_ENTER: bool, const ZERO_LEAVE: bool>(
     let (full, q, rem) = crossing(cy, cs, slope.dx);
     let first = entering::<RIGHT, ZERO_ENTER>(d, (cy, cs, q), slope);
     let second = leaving::<RIGHT, ZERO_LEAVE>(m, rise - cy, (cs, q, rem), slope);
-    if RIGHT {
-        let fs = full + second;
-        [first, first - fs, rise * UNIT - fs]
-    } else {
-        let rest = full - first;
-        [second, rest + second - rise * UNIT, rest]
-    }
+    merge_crossed::<RIGHT>(rise, full, first, second)
 }
 
 /// The fewest whole rows that cross no boundary [`steep`] adds together.
@@ -2705,14 +2738,10 @@ pub mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        debug_assertions,
-        ignore = "a walk past the extent overflows, which debug assertions panic on"
-    )]
     fn ends_a_steep_walk_past_its_extent() {
-        // A line of 2³⁰ units, higher than wide, through 4 rows: its
-        // distances wrap 32 bits and fall below 0, and its walk ends within
-        // its rows.
+        // A line of 2³⁰ units, which `push_line` would split, higher than
+        // wide, through 4 rows: `steep` returns early past `MAX_EXTENT`,
+        // adding nothing.
         let line = Line {
             x0: 0,
             y0: -(1 << 29),
@@ -2722,6 +2751,7 @@ pub mod tests {
         let walk = Walk::new(&line, [0, 0], 4).expect("the line crosses the rows");
         let mut cells = vec![0; 64 * 4];
         accumulate(&walk, 64, &mut cells);
+        assert!(cells.iter().all(|&cell| cell == 0));
     }
 
     #[test]
