@@ -539,9 +539,6 @@ impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
     fn move_to(&mut self, x: f32, y: f32) {
         self.commands += 1 + usize::from(self.open);
         self.open = true;
-        if self.flattener.overflowed() {
-            return;
-        }
         let u = self.map_point([x, y]);
         self.flattener.move_to_units(u);
     }
@@ -549,9 +546,6 @@ impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
     #[inline]
     fn line_to(&mut self, x: f32, y: f32) {
         self.commands += 1;
-        if self.flattener.overflowed() {
-            return;
-        }
         let u = self.map_point([x, y]);
         self.flattener.line_to_units(u);
     }
@@ -559,9 +553,6 @@ impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
     #[inline(never)]
     fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32) {
         self.commands += 1;
-        if self.flattener.overflowed() {
-            return;
-        }
         let (c0, c1, p) = ([c0x, c0y], [c1x, c1y], [px, py]);
         let (c0, c1, p) = if self.offset_zero {
             if Q16 {

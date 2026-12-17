@@ -109,9 +109,10 @@ pub fn flatten(commands: &[Command], out: &mut Polygons) {
 }
 
 /// The most pieces for which [`flatten_within`] evaluates a curve by `f64`
-/// forward differencing before falling back to Horner evaluation: within
-/// 256 steps at ±[`LIMIT`], accumulated `f64` drift stays below 2⁻²⁰ px
-/// (below 2⁻¹² raster units).
+/// forward differencing (used for `5..=FORWARD_MAX` pieces; `2..=4` and
+/// `> FORWARD_MAX` use Horner evaluation via [`samples`]): within 256 steps
+/// at ±[`LIMIT`], accumulated `f64` drift stays below 2⁻²⁰ px (below 2⁻¹²
+/// raster units).
 const FORWARD_MAX: usize = 256;
 
 /// Squared second-difference thresholds in raster units² at [`TOLERANCE`]
@@ -155,18 +156,10 @@ impl<'a> Flattener<'a> {
         }
     }
 
-    /// Whether the sample limit has already been exceeded. O(1).
+    /// Starts a new contour at `p` in clamped raster units; returns `false`
+    /// once the sample limit is exceeded. O(1).
     #[inline(always)]
-    pub(crate) fn overflowed(&self) -> bool {
-        self.overflowed
-    }
-
-    /// Starts a new contour at `p` in clamped raster units. O(1).
-    #[inline(always)]
-    pub(crate) fn move_to_units(&mut self, p: [f64; 2]) {
-        if self.overflowed {
-            return;
-        }
+    pub(crate) fn move_to_units(&mut self, p: [f64; 2]) -> bool {
         if self.open != CLOSED {
             end_contour(&mut self.out.points, &mut self.out.ends, self.open);
         }
@@ -175,41 +168,39 @@ impl<'a> Flattener<'a> {
         self.open = self.out.points.len();
         if self.room == 0 {
             self.overflowed = true;
-            return;
+            return false;
         }
         self.room -= 1;
         let packed = round_pack(p);
         self.last = packed;
         self.out.points.push(unpack(packed));
+        true
     }
 
-    /// Appends a line to `p` in clamped raster units. O(1).
+    /// Appends a line to `p` in clamped raster units; returns `false` once
+    /// the sample limit is exceeded. O(1).
     #[inline(always)]
-    pub(crate) fn line_to_units(&mut self, p: [f64; 2]) {
-        if self.overflowed {
-            return;
-        }
+    pub(crate) fn line_to_units(&mut self, p: [f64; 2]) -> bool {
         if self.open == CLOSED && !self.begin_open() {
-            return;
+            return false;
         }
         self.current = p;
         if self.room == 0 {
             self.overflowed = true;
-            return;
+            return false;
         }
         self.room -= 1;
         keep_f64(&mut self.out.points, &mut self.last, p);
+        true
     }
 
-    /// Appends a quadratic curve through `c` to `p` in clamped raster units.
-    /// O(min(n, room)) for its n pieces.
+    /// Appends a quadratic curve through `c` to `p` in clamped raster units;
+    /// returns `false` once the sample limit is exceeded. O(min(n, room)) for
+    /// its n pieces.
     #[inline(always)]
-    pub(crate) fn quad_to_units(&mut self, c: [f64; 2], p: [f64; 2]) {
-        if self.overflowed {
-            return;
-        }
+    pub(crate) fn quad_to_units(&mut self, c: [f64; 2], p: [f64; 2]) -> bool {
         if self.open == CLOSED && !self.begin_open() {
-            return;
+            return false;
         }
         let p0 = std::mem::replace(&mut self.current, p);
         if flatten_quad(
@@ -223,18 +214,18 @@ impl<'a> Flattener<'a> {
         .is_none()
         {
             self.overflowed = true;
+            return false;
         }
+        true
     }
 
     /// Appends a cubic curve through `c0` and `c1` to `p` in clamped raster
-    /// units. O(min(n, room)) for its n pieces.
+    /// units; returns `false` once the sample limit is exceeded.
+    /// O(min(n, room)) for its n pieces.
     #[inline(always)]
-    pub(crate) fn cubic_to_units(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) {
-        if self.overflowed {
-            return;
-        }
+    pub(crate) fn cubic_to_units(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) -> bool {
         if self.open == CLOSED && !self.begin_open() {
-            return;
+            return false;
         }
         let p0 = std::mem::replace(&mut self.current, p);
         if flatten_cubic(
@@ -249,15 +240,14 @@ impl<'a> Flattener<'a> {
         .is_none()
         {
             self.overflowed = true;
+            return false;
         }
+        true
     }
 
     /// Closes the current contour, if any. O(1).
     #[inline(always)]
     pub(crate) fn close(&mut self) {
-        if self.overflowed {
-            return;
-        }
         if self.open != CLOSED {
             let first = self.open;
             self.open = CLOSED;
@@ -307,14 +297,17 @@ impl<'a> Flattener<'a> {
 pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) -> Option<usize> {
     let mut flattener = Flattener::new(out, limit);
     for command in commands {
-        match *command {
+        let ok = match *command {
             Command::Move(p) => flattener.move_to_units(units(p)),
             Command::Line(p) => flattener.line_to_units(units(p)),
             Command::Quad(c, p) => flattener.quad_to_units(units(c), units(p)),
             Command::Cubic(c0, c1, p) => flattener.cubic_to_units(units(c0), units(c1), units(p)),
-            Command::Close => flattener.close(),
-        }
-        if flattener.overflowed() {
+            Command::Close => {
+                flattener.close();
+                true
+            }
+        };
+        if !ok {
             return None;
         }
     }
@@ -347,22 +340,24 @@ fn curve_pieces(m2: f64, [t2, t3, t4]: [f64; 3], factor: f64) -> Pieces {
 }
 
 /// Reserves `n` samples from `room`, returning `(fit, interior_steps)` where
-/// `interior_steps` is the number of interior points to emit before `end`.
-/// O(1).
+/// `interior_steps` is the number of interior points to emit before `end`;
+/// zeroes `room` when `n` exceeds it so subsequent calls emit nothing. O(1).
 #[inline(always)]
 fn reserve_steps(room: &mut usize, n: usize) -> (bool, usize) {
     if n <= *room {
         *room -= n;
         (true, n - 1)
     } else {
-        (false, (*room).min(n - 1))
+        let steps = (*room).min(n - 1);
+        *room = 0;
+        (false, steps)
     }
 }
 
 /// Flattens one quadratic curve `(p0, p1, p2)` in raster units into `points`
-/// at [`TOLERANCE`], taking a single chord when `n == 1`, `f64` forward
-/// differencing up to [`FORWARD_MAX`] pieces, and Horner evaluation beyond.
-/// O(min(n, room)) for its n pieces.
+/// at [`TOLERANCE`]: a single chord for `n == 1`, Horner evaluation via
+/// [`samples`] for `2..=4` and `> FORWARD_MAX`, and `f64` forward differencing
+/// for `5..=FORWARD_MAX`. O(min(n, room)) for its n pieces.
 #[inline(always)]
 fn flatten_quad(
     points: &mut Vec<[i32; 2]>,
@@ -384,32 +379,32 @@ fn flatten_quad(
     }
     let b = [2.0 * (p1[0] - p0[0]), 2.0 * (p1[1] - p0[1])];
     let pieces = curve_pieces(m2, QUAD_SMALL, 2.0);
-    if pieces.count <= FORWARD_MAX {
-        let (fit, steps) = reserve_steps(room, pieces.count);
-        let h = pieces.step;
-        let h2 = h * h;
-        let ddp = [2.0 * a[0] * h2, 2.0 * a[1] * h2];
-        let mut dp = [b[0] * h + a[0] * h2, b[1] * h + a[1] * h2];
-        let mut p = p0;
-        for _ in 0..steps {
-            p = [p[0] + dp[0], p[1] + dp[1]];
-            dp = [dp[0] + ddp[0], dp[1] + ddp[1]];
-            keep_f64(points, last, p);
-        }
-        if !fit {
-            return None;
-        }
-        keep_f64(points, last, p2);
-        return Some(());
+    if pieces.count <= 4 || pieces.count > FORWARD_MAX {
+        let at = move |t: f64| [p0[0] + t * (b[0] + t * a[0]), p0[1] + t * (b[1] + t * a[1])];
+        return samples(points, last, room, pieces, at, p2);
     }
-    let at = move |t: f64| [p0[0] + t * (b[0] + t * a[0]), p0[1] + t * (b[1] + t * a[1])];
-    samples(points, last, room, pieces, at, p2)
+    let (fit, steps) = reserve_steps(room, pieces.count);
+    let h = pieces.step;
+    let h2 = h * h;
+    let ddp = [2.0 * a[0] * h2, 2.0 * a[1] * h2];
+    let mut dp = [b[0] * h + a[0] * h2, b[1] * h + a[1] * h2];
+    let mut p = p0;
+    for _ in 0..steps {
+        p = [p[0] + dp[0], p[1] + dp[1]];
+        dp = [dp[0] + ddp[0], dp[1] + ddp[1]];
+        keep_f64(points, last, p);
+    }
+    if !fit {
+        return None;
+    }
+    keep_f64(points, last, p2);
+    Some(())
 }
 
 /// Flattens one cubic curve `(p0, p1, p2, p3)` in raster units into `points`
-/// at [`TOLERANCE`], taking a single chord when `n == 1`, `f64` forward
-/// differencing up to [`FORWARD_MAX`] pieces, and Horner evaluation beyond.
-/// O(min(n, room)) for its n pieces.
+/// at [`TOLERANCE`]: a single chord for `n == 1`, Horner evaluation via
+/// [`samples`] for `2..=4` and `> FORWARD_MAX`, and `f64` forward differencing
+/// for `5..=FORWARD_MAX`. O(min(n, room)) for its n pieces.
 #[inline(always)]
 fn flatten_cubic(
     points: &mut Vec<[i32; 2]>,
@@ -436,36 +431,36 @@ fn flatten_cubic(
     let c = [3.0 * a0[0], 3.0 * a0[1]];
     let d = [a1[0] - a0[0], a1[1] - a0[1]];
     let pieces = curve_pieces(m2, CUBIC_SMALL, 6.0);
-    if pieces.count <= FORWARD_MAX {
-        let (fit, steps) = reserve_steps(room, pieces.count);
-        let h = pieces.step;
-        let h2 = h * h;
-        let h3 = h2 * h;
-        let ch2 = [c[0] * h2, c[1] * h2];
-        let dh3 = [d[0] * h3, d[1] * h3];
-        let dddp = [6.0 * dh3[0], 6.0 * dh3[1]];
-        let mut ddp = [2.0 * ch2[0] + dddp[0], 2.0 * ch2[1] + dddp[1]];
-        let mut dp = [b[0] * h + ch2[0] + dh3[0], b[1] * h + ch2[1] + dh3[1]];
-        let mut p = p0;
-        for _ in 0..steps {
-            p = [p[0] + dp[0], p[1] + dp[1]];
-            dp = [dp[0] + ddp[0], dp[1] + ddp[1]];
-            ddp = [ddp[0] + dddp[0], ddp[1] + dddp[1]];
-            keep_f64(points, last, p);
-        }
-        if !fit {
-            return None;
-        }
-        keep_f64(points, last, p3);
-        return Some(());
+    if pieces.count <= 4 || pieces.count > FORWARD_MAX {
+        let at = move |t: f64| {
+            [
+                p0[0] + t * (b[0] + t * (c[0] + t * d[0])),
+                p0[1] + t * (b[1] + t * (c[1] + t * d[1])),
+            ]
+        };
+        return samples(points, last, room, pieces, at, p3);
     }
-    let at = move |t: f64| {
-        [
-            p0[0] + t * (b[0] + t * (c[0] + t * d[0])),
-            p0[1] + t * (b[1] + t * (c[1] + t * d[1])),
-        ]
-    };
-    samples(points, last, room, pieces, at, p3)
+    let (fit, steps) = reserve_steps(room, pieces.count);
+    let h = pieces.step;
+    let h2 = h * h;
+    let h3 = h2 * h;
+    let ch2 = [c[0] * h2, c[1] * h2];
+    let dh3 = [d[0] * h3, d[1] * h3];
+    let dddp = [6.0 * dh3[0], 6.0 * dh3[1]];
+    let mut ddp = [2.0 * ch2[0] + dddp[0], 2.0 * ch2[1] + dddp[1]];
+    let mut dp = [b[0] * h + ch2[0] + dh3[0], b[1] * h + ch2[1] + dh3[1]];
+    let mut p = p0;
+    for _ in 0..steps {
+        p = [p[0] + dp[0], p[1] + dp[1]];
+        dp = [dp[0] + ddp[0], dp[1] + ddp[1]];
+        ddp = [ddp[0] + dddp[0], ddp[1] + dddp[1]];
+        keep_f64(points, last, p);
+    }
+    if !fit {
+        return None;
+    }
+    keep_f64(points, last, p3);
+    Some(())
 }
 
 /// Rounds `p` in raster units to `[i32; 2]` (ties to even) packed in one `u64`.
@@ -519,6 +514,7 @@ fn samples(
     let n = pieces.count;
     if n > *room {
         *last = some_samples(points, *last, pieces, at, *room);
+        *room = 0;
         return None;
     }
     *room -= n;
