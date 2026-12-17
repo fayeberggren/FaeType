@@ -262,10 +262,8 @@ fn resolve_subr_range(
         return Err(Error::Malformed("callsubr without local subrs"));
     };
     let number = i64::from(raw_index) + i64::from(bias(index.count));
-    if number < 0 || number >= i64::from(index.count) {
-        return Err(Error::Malformed("subroutine number"));
-    }
-    index.range(data, number as u32)
+    let number = u32::try_from(number).map_err(|_| Error::Malformed("subroutine number"))?;
+    index.range(data, number)
 }
 
 /// Applies `blend` deltas to `n` values in-place over `k` regions when only
@@ -1377,10 +1375,10 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                 let [x0, y0, x1, y1] = self.bounds;
                 let [ox, oy] = offset;
                 merged = [
-                    merged[0].min(x0 + ox),
-                    merged[1].min(y0 + oy),
-                    merged[2].max(x1 + ox),
-                    merged[3].max(y1 + oy),
+                    fmin(x0 + ox, merged[0]),
+                    fmin(y0 + oy, merged[1]),
+                    fmax(x1 + ox, merged[2]),
+                    fmax(y1 + oy, merged[3]),
                 ];
             }
         }
@@ -1909,5 +1907,23 @@ pub mod tests {
         assert_eq!(failed.map(|_| ()), Err(Error::Limit("outline work")));
         // Past the limit by the last blend's charge at most.
         assert!(spent > MAX_WORK && spent <= MAX_WORK + 512, "{spent}");
+    }
+
+    #[test]
+    fn rejects_negative_and_past_count_subroutine_numbers() {
+        let subrs = [vec![11]];
+        // Biased index -108 + 107 = -1: negative subroutine number.
+        let neg = code(&[n(-108), vec![29, 14]]);
+        // Biased index -106 + 107 = 1 == subrs.len(): past the INDEX count.
+        let past = code(&[n(-106), vec![29, 14]]);
+        let table = cff1(&[vec![14], neg, past], &subrs, &[]);
+        assert_eq!(
+            run(&table, false, 1, &[]).map(|_| ()),
+            Err(Error::Malformed("subroutine number"))
+        );
+        assert_eq!(
+            run(&table, false, 2, &[]).map(|_| ()),
+            Err(Error::Malformed("INDEX object past its count"))
+        );
     }
 }
