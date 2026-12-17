@@ -1109,17 +1109,35 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
         Err(Error::Work)
     );
     // Counted alone, within the picture, it takes what walking it takes
-    // and the cells of its 10 × 1.024 px bounds, one band of rows.
+    // and the cells of its 10 × 1.024 px bounds, one band of rows, less
+    // than its strips, whose tiles cover 16 px a row and whose lines each
+    // cross all 64 tile rows, and 8 for each of those 64 hits a line that
+    // tiling them gathered.
     let op = Op::Fill {
         shape: Some(zigzag(400)),
         paint: Paint::Solid([1.0; 4]),
     };
-    let expected = walked(400) + 10 * 1024 * 16;
-    assert_eq!(fill_work(&[op], area(1024, 1024)), expected);
-    // A picture-wide square, supersampled: its two sides, the horizontal
-    // edges dropped as they cover nothing, each 4.096 raster rows in four
-    // pieces, which each of the four bands after the first, of five of up
-    // to 252 rows, sets up again, and its cells.
+    let banded = walked(400) + 10 * 1024 * 16;
+    assert_eq!(
+        fill_work(&[op], area(1024, 1024)),
+        banded + CROSSING * 400 * 64
+    );
+    // Within a limit its bands fit but tiling them could pass, it does not
+    // tile them, and counts its bands alone.
+    let mut rasterizer = Rasterizer::default();
+    assert!(matches!(
+        rasterizer.count(&zigzag(400), extent, banded),
+        Ok(Some((_, work, Fill::Bands(_)))) if work == banded
+    ));
+    // A picture-wide square, supersampled, fills as strips: the walks of
+    // its two sides, each 4.096 raster rows in four pieces, and of its top
+    // edge, in four pieces too, which strips take though it covers
+    // nothing; 8 for each of their hits on the 64 tile rows, 16 for each
+    // side's piece and one for each of the top's; and the cells of the
+    // strips' tiles, the top row's 64 and the sides' 63 more each. In
+    // bands, of five of up to 252 rows, it would take its sides' walks, 8
+    // for each piece each band after the first sets up again, and every
+    // cell.
     let wide = Shape {
         supersample: true,
         ..rectangle(0.0, 0.0, 1024.0, 1024.0)
@@ -1129,8 +1147,215 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
         paint: Paint::Solid([1.0; 4]),
     };
     let pieces = 2 * 4;
-    let expected = pieces * CROSSING * (1 + 1024) + CROSSING * pieces * (5 - 1) + 1024 * 1024 * 16;
+    let banded = pieces * CROSSING * (1 + 1024) + CROSSING * pieces * (5 - 1) + 1024 * 1024 * 16;
+    let tiles = 64 + 2 * 63;
+    let expected =
+        (pieces + 4) * CROSSING * (1 + 1024) + CROSSING * (pieces * 16 + 4) + tiles * 16 * 16 * 16;
     assert_eq!(fill_work(&[op], area(1024, 1024)), expected);
+    assert!(expected < banded / 19);
+}
+
+/// The coverage of `shape`, supersampled, within `extent` as bands of up
+/// to `band` rows fill it, one job each: its lines within its bounds, as
+/// the rasterizer makes them for bands. O(p + l × b + c + r) for p points,
+/// l lines, b bands, c cells crossed, and r raster pixels.
+fn banded(shape: &Shape, extent: Bounds, band: usize) -> Vec<u8> {
+    let [x0, y0, x1, y1] = shape.polygons.bounds().unwrap();
+    let bounds = Bounds {
+        x0: x0.div_euclid(UNIT),
+        y0: y0.div_euclid(UNIT),
+        x1: -(-x1).div_euclid(UNIT),
+        y1: -(-y1).div_euclid(UNIT),
+    }
+    .intersect(&extent);
+    let (width, height) = (bounds.width(), bounds.height());
+    let unit = f64::from(UNIT * 4);
+    let at = |[x, y]: [i32; 2]| {
+        [
+            f64::from((x - bounds.x0 * UNIT) * 4),
+            f64::from((y - bounds.y0 * UNIT) * 4),
+        ]
+    };
+    let mut lines = Vec::new();
+    for contour in shape.polygons.contours() {
+        for (index, &point) in contour.iter().enumerate() {
+            let next = contour[(index + 1) % contour.len()];
+            let (right, bottom) = (width as f64 * unit, height as f64 * unit);
+            clip_edge(
+                at(point),
+                at(next),
+                right,
+                [0.0, bottom],
+                |from, to, past| {
+                    if !past {
+                        crate::raster::push_line(&mut lines, from, to);
+                    }
+                },
+            );
+        }
+    }
+    let (mut batch, mut executor) = (RasterBatch::default(), CpuRasterizer::default());
+    let mut cover = vec![0; width * height];
+    for top in (0..height).step_by(band) {
+        let rows = band.min(height - top) as u32;
+        batch.clear();
+        let offset = [0, top as i32 * UNIT * 4];
+        batch.push(width as u32, rows, shape.rule, true, 0, &lines, offset);
+        executor.job(&batch, 0, &mut cover[top * width..], width);
+    }
+    cover
+}
+
+#[test]
+fn strips_cover_a_supersampled_fill_as_its_bands_do() {
+    let unit = |v: f64| (v * 256.0).round() as i32;
+    let shape = |contours: &[Vec<[f64; 2]>], rule| {
+        let mut polygons = Polygons::default();
+        for contour in contours {
+            polygons
+                .points
+                .extend(contour.iter().map(|&[x, y]| [unit(x), unit(y)]));
+            polygons.ends.push(polygons.points.len());
+        }
+        Shape {
+            polygons,
+            rule,
+            supersample: true,
+        }
+    };
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    // A frame, its inner edges reversed, whose horizontal edges part the
+    // windings of tile rows 1 and 62 at 20,5 and 979,5 px; a polygon past
+    // every side of the picture; and stars of random points around it.
+    let mut inner = rect(20.5, 20.5, 1003.5, 979.5);
+    inner.reverse();
+    let mut shapes = vec![
+        shape(&[rect(0.5, 0.5, 1023.5, 999.5), inner], FillRule::NonZero),
+        shape(
+            &[vec![
+                [-300.0, -200.0],
+                [1500.0, 90.3],
+                [1300.0, 1300.0],
+                [-80.0, 700.0],
+            ]],
+            FillRule::NonZero,
+        ),
+    ];
+    let mut seed = 0x2545_f491_u32;
+    let mut random = |range: f64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        f64::from(seed % 1_000_000) / 1e6 * range - 200.0
+    };
+    for rule in [FillRule::NonZero, FillRule::EvenOdd, FillRule::EvenOdd] {
+        let star: Vec<[f64; 2]> = (0..31).map(|_| [random(1500.0), random(1400.0)]).collect();
+        shapes.push(shape(&[star], rule));
+    }
+    let extents = [
+        Bounds {
+            x0: 0,
+            y0: 0,
+            x1: 1024,
+            y1: 1000,
+        },
+        Bounds {
+            x0: 3,
+            y0: 5,
+            x1: 1021,
+            y1: 997,
+        },
+        Bounds {
+            x0: -40,
+            y0: 100,
+            x1: 660,
+            y1: 617,
+        },
+        Bounds {
+            x0: 0,
+            y0: 0,
+            x1: 300,
+            y1: 1500,
+        },
+    ];
+    let mut rasterizer = Rasterizer::default();
+    for shape in &shapes {
+        for extent in extents {
+            let Ok(Some((_, _, fill))) = rasterizer.count(shape, extent, u64::MAX) else {
+                panic!("{extent:?} covers part of {shape:?}");
+            };
+            assert_eq!(fill, Fill::Strips, "{extent:?}");
+            rasterizer
+                .rasterize(shape, extent, u64::MAX, u64::MAX, true)
+                .unwrap();
+            for band in [252, 13] {
+                assert!(
+                    rasterizer.cover == banded(shape, extent, band),
+                    "{extent:?}, bands of {band} rows"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn strips_take_no_more_memory_than_a_band_s_scratch() {
+    // A block whose top edge saws up and down in n short lines, each a hit
+    // on one tile row: its strips, the top and bottom rows' 64 tiles and
+    // the sides', count far less than its bands' every cell, but at 2 hits
+    // a line, besides one for each 64 rows its walks count, at 280 bytes
+    // each, its tiling could pass the 16 MiB scratch from about 29.200
+    // lines, so it then keeps bands.
+    let saw = |n: i32| {
+        let mut points: Vec<[i32; 2]> = (0..=n)
+            .map(|i| {
+                let x = i64::from(i) * 1024 * 256 / i64::from(n);
+                [x as i32, 10 * 256 + i % 2 * 64]
+            })
+            .collect();
+        points.extend([[1024 * 256, 1000 * 256], [0, 1000 * 256]]);
+        Shape {
+            polygons: Polygons {
+                ends: vec![points.len()],
+                points,
+            },
+            rule: FillRule::NonZero,
+            supersample: true,
+        }
+    };
+    let extent = Bounds {
+        x0: 0,
+        y0: 0,
+        x1: 1024,
+        y1: 1024,
+    };
+    let mut rasterizer = Rasterizer::default();
+    let mut fill = |n| match rasterizer.count(&saw(n), extent, u64::MAX) {
+        Ok(Some((_, _, fill))) => fill,
+        _ => panic!("the saw of {n} covers the extent"),
+    };
+    assert_eq!(fill(25_000), Fill::Strips);
+    assert!(matches!(fill(35_000), Fill::Bands(_)));
+    // The lines its strips need beyond its bounds count toward that as
+    // they are made: past the extent's right side, a saw of 200.000 short
+    // edges would each make one there, but it stops making them once its
+    // tiling could pass the scratch.
+    let mut shape = Shape {
+        supersample: true,
+        ..rectangle(0.0, 0.0, 1024.0, 1024.0)
+    };
+    let points = &mut shape.polygons.points;
+    points.extend((0..200_000).map(|i| [1100 * 256 + i % 2 * 2560, i]));
+    shape.polygons.ends.push(points.len());
+    assert!(matches!(
+        rasterizer.count(&shape, extent, u64::MAX),
+        Ok(Some((_, _, Fill::Bands(_))))
+    ));
+    assert!(
+        rasterizer.beyond.capacity() < 100_000,
+        "{}",
+        rasterizer.beyond.capacity()
+    );
 }
 
 #[test]

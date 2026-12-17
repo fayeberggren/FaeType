@@ -717,7 +717,7 @@ an atlas entry, with s², supersampled 16 s²; and the floor covers a detailed
 glyph's many lines at small sizes. A path takes 4 times that
 (`raster::PATH_WORK`), since a stroke's outline has several times the lines of
 the path it strokes. A paint fill or clip takes 2²⁰ + 2¹⁷ s + 64 s²
-(`paint::max_fill_work`), since it resolves every cell of its bands and a
+(`paint::max_fill_work`), since it may resolve every cell of its bands and a
 picture may span 2 em a side; from 32 to 105 px and from 3.197 px its picture's
 own limit is the smaller. A picture takes at most 2²² + 2¹⁰ s² pixel operations
 in all, and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`): its
@@ -732,9 +732,18 @@ its jobs clear and resolve, 16 a pixel when supersampled: the raster's own when
 both its sides fit an atlas entry, even where it draws as strips, else its
 strips' tiles, with 8 for each line a strip walks, the strips the producer then
 leaves for the strip path to draw; a paint fill counts its bands' cells, and 8
-for each line each band after the first sets up. Lines are counted as they are
-made, so a refused raster's count stops at the line that passes the limit,
-before any job runs; at 16 px per em a raster just within the limit takes about
+for each line each band after the first sets up, or, supersampled and past an
+atlas entry a side, its sparse strips as a raster's where they count less, with
+the walks of the lines they need beyond its bounds: those below it down to its
+last tile row's bottom, those right of it moved onto its right side, and its
+horizontal edges. It tiles them only while those walks fit its limit and the
+tiling, at most 280 bytes for each of 2 hits a line and one for each tile row a
+walk crosses, fits a band's 16 MiB scratch; only where those walks and 8 for a
+hit a line count less than its bands; and only where bands that fit its limit
+still fit it with 8 for each hit it could bin, since once tiled its bands count
+8 more for each hit the strips binned. Lines are counted as they are made, so
+a refused raster's count stops at the line that passes the limit, before any
+job runs; at 16 px per em a raster just within the limit takes about
 9,5 × 10⁶ instructions to draw. Past it a glyph draws `.notdef` and a stroke or
 path nothing ([Failure modes](#failure-modes)), as either draws nothing past
 2²⁰ px a side, and a paint fill abandons its picture, whose limit takes these
@@ -855,24 +864,23 @@ side at the size):
 | Raster drain | 8.913.152 | 9.176.064 | 9.703.424 | 10.764.288 | 17.301.504 | 46.399.488 | 209.977.344 |
 | Raster | 7,4 | 6,1 | 5,5 | 5,0 | 3,8 | 2,5 | 2,6 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
-| COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 25,3 | 8,6 | 11,3 |
-| SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 12,1 | 6,1 |
+| COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
+| SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 5,9 | 6,0 | 6,4 | 6,5 | 7,4 | 8,3 | 2,6 |
-| SVG picture | 274,9 | 153,1 | 50,1 | 21,0 | 14,7 | 15,2 | below 1 |
+| Colour picture | 5,9 | 6,0 | 6,4 | 6,5 | 7,4 | 8,3 | 10,0 |
+| SVG picture | 274,9 | 153,1 | 50,1 | 21,0 | 14,7 | 60,0 | 9,9 |
 
-A COLR fill's work grows with s² until its picture passes 4.096 px a side, so
-the check also draws at 2.048, 3.072, and 3.584 px, keeping 5,8; 4,8; and 4,8.
-Against its picture's limit, 2³⁰ there and the smaller, the heaviest keeps
-4,0 at 3.584 px and 7,5 at 4.096. An SVG stroke always supersamples and
-resolves every cell of its bounds, so the frame most of resvg's documents
-stroke around the whole picture takes 16 units a pixel, 266.379.648 at 4.096 px:
-a margin of 4,0 against the picture's 2³⁰ there, which the picture's other work
-shares. A picture's limit stops growing at 2³⁰ from 1.022 px, so at 4.096 px the
-heaviest colour picture measured keeps only 2,6, and two of resvg's
-documents, `shapes/line/no-x2-and-y2-coordinates` and
-`no-x1-and-y1-coordinates`, pass it and draw nothing: each strokes two
-diagonal lines besides that frame. The pictures the 64 MiB layer memory
+A COLR fill's work grows with the size until its picture passes 4.096 px a
+side, so the check also draws at 2.048, 3.072, and 3.584 px, keeping 17,9;
+15,3; and 76,2. Against its picture's limit, 2³⁰ there and the smaller, the
+heaviest keeps 63,3 at 3.584 px and 64,2 at 4.096. An SVG stroke always
+supersamples, so past 256 px a side it fills as sparse strips where they count
+less: the frame most of resvg's documents stroke around the whole picture
+counts the cells of the tiles its sides cross, 9.344.352 at 4.096 px, where its
+bands would resolve every cell of its bounds, 266.379.648: a margin of 114,9
+against the picture's 2³⁰ there. A picture's limit stops growing at 2³⁰
+from 1.022 px, and at 4.096 px the heaviest SVG picture measured keeps 9,9 and
+the heaviest colour picture 10,0. The pictures the 64 MiB layer memory
 abandons, most of them from 1.024 px, are not measured.
 
 The GPU executor is the batch format and the accumulation and resolve compute
@@ -919,7 +927,7 @@ tests compare the GPU output with, bit for bit.
 | Spans | A gap between strips is touched by no segment, so no segment crosses it and its winding is the same in all of its pixel rows: the sum of the signed crossings of the segments to its left, which the CPU counts in one left-to-right pass per tile row. A filled gap (winding nonzero, or odd under even-odd) becomes one quad of full coverage, or one per tile under a transform that does more than translate. A quad is its box alone, with hard edges, so neighbouring tiles and spans, which share whole edges, split every pixel exactly; an empty pixel around the strips' raster, as an entry's gutter, carries the path's edge past them. O(crossings + spans) |
 | Overlap | An overlap-flagged path accumulates each edge tile as a 64 × 64 block and downsamples it 4 × 4, its strip's prefix sums seeded per subrow from the gap's winding |
 | Strip page | One 2.048 × 2.048 R8 page (`STRIP_PAGE`), 16.384 tiles (`PAGE_TILES`). When a frame needs more, the caller ends the draws that sample the page, refills it with the next tiles under the write-after-read dependency of the [atlas](#atlas), and continues, so strips never need a second page. A strip that touches no pixel of its pass takes no slots, and one whose job would pass the scratch draws nothing |
-| CPU drawing | `Tiling::draw` fills each strip as one job of the CPU executor from its gap's winding, without the GPU scratch's limit, clipped to the raster, and writes each span at full coverage, into a caller's R8 buffer at its row stride, so a caller without a GPU draws a large glyph or path. Where a strip or span lies, the buffer takes the coverage of filling the whole raster as one job, bit for bit; the pixels between them, which the path leaves uncovered, keep what the buffer held. O(cells crossed + pixels of tiles and spans) |
+| CPU drawing | `Tiling::draw` fills each strip as one job of the CPU executor from its gap's winding, without the GPU scratch's limit, clipped to the raster, and writes each span at full coverage, into a caller's R8 buffer at its row stride, so a caller without a GPU draws a large glyph or path, and the [paint pipeline](#paint-pipeline) a large supersampled fill or clip. Where a strip or span lies, the buffer takes the coverage of filling the whole raster as one job, bit for bit; the pixels between them, which the path leaves uncovered, keep what the buffer held. O(cells crossed + pixels of tiles and spans) |
 
 ### Overlapping contours
 
@@ -1106,10 +1114,10 @@ mask, or a filter.
 | Part | Design |
 |---|---|
 | Paints | Solid; linear (COLRv1's three-point form, which SVG's two-point form maps to), two-circle radial (the colour of the largest ω with r(ω) ≥ 0 whose circle passes through the point, the cone's tip included, as the COLR chapter's notes and SVG's focal circle place it), and sweep gradients with pad, repeat, and reflect; images, extended by pad, repeat, or reflect |
-| Executor | The scalar CPU executor writes the finished picture as RGBA8 pixels for an atlas slot, which the caller uploads, or above 256 px for an image of its drawn size. A picture rasterises once per key while it is kept: in an atlas entry, or past an entry's size as an image kept beside the pages within the [atlas](#atlas)'s 64 MiB image budget, which `GlyphCache::glyph` keeps for glyphs and a caller keeps for its own pictures, such as SVG documents', through `insert_image`; one the budget has no room for beside this frame's images is drawn again each frame. The GPU kernels stay coverage-only; a caller animating scale draws it once at its largest scale |
+| Executor | The scalar CPU executor writes the finished picture as RGBA8 pixels for an atlas slot, which the caller uploads, or above 256 px for an image of its drawn size. Each fill's or clip's coverage rasterises through the path renderer's CPU executor in bands of rows that fit its scratch, or, supersampled and past 256 px a side, as [sparse strips](#sparse-strips) where they count less ([Rasterisation](#rasterisation)), the same coverage bit for bit. A picture rasterises once per key while it is kept: in an atlas entry, or past an entry's size as an image kept beside the pages within the [atlas](#atlas)'s 64 MiB image budget, which `GlyphCache::glyph` keeps for glyphs and a caller keeps for its own pictures, such as SVG documents', through `insert_image`; one the budget has no room for beside this frame's images is drawn again each frame. The GPU kernels stay coverage-only; a caller animating scale draws it once at its largest scale |
 | Colour space | SVG gradient stops interpolate unpremultiplied in sRGB-encoded values and are premultiplied afterwards, as Chromium and resvg (tiny-skia's `gradient.rs`) do, and groups composite premultiplied in sRGB-encoded values, as SVG's initial `color-interpolation` of `sRGB` states. COLR gradients interpolate premultiplied in linear light, as OpenType's CPAL chapter requires, and COLR composites and blends compute in linear light, as the COLR chapter requires. SVG-in-OpenType gradients interpolate premultiplied, as CPAL requires for the SVG table too, in the space `color-interpolation` selects. Filter primitives run in linear light, SVG's initial `color-interpolation-filters`, or in sRGB-encoded values where that property computes to `sRGB`, primitive by primitive as resvg converts them, since Inkscape writes `sRGB` on its filters. The finished picture converts to the atlas encoding, premultiplied in linear light and then sRGB-encoded ([Codecs](codecs.md)), when written, and blends into the scene in linear light like any image |
 | Composite modes | The Porter–Duff operators (clear, source, destination, the four `over`, `in`, `out`, and `atop` pairs, xor, plus) and the separable and non-separable blend modes of W3C Compositing and Blending Level 1, which COLRv1's composite modes and SVG's `mix-blend-mode` both name |
-| Limits | Group depth ≤ 64; every group layer within the 4.096 × 4.096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the images of one picture, each counted as its header declares it before it decodes, whether it decodes or not, and not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4.096 × 4.096) is not counted; one picture drawn at s pixels, a COLR or SVG glyph's pixels per em or the longer side of an SVG document's area, in whole pixels rounded up, takes at most 2²² + 2¹⁰ s² pixel operations, and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`, margins in [Rasterisation](#rasterisation)): each pixel of its own surface, charged first, pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, counted before the coverage rasterises; each fill's or clip's coverage takes at most the paint [fill-work limit](#rasterisation) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units; an SVG picture's compilation charges the same limit beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, and its strokes' work at 16 units a unit (in retired instructions, a stroke's unit with its outline written as polygons takes 88 to 634, the heaviest dashing curves at about one dash end a measured span, and a pixel operation 44 to 55 for a solid fill or a group's composite and up to 229 for a gradient's, beyond the picture's own 177 a pixel, so the charge covers each measured stroke unit 1,1 to 8 times) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work, and no more than its picture's limit, which its drawing then shares: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 439.911 at 20 px per em and 1.174.819 at 4.096 px (glyph 105 of the noto_flags CFF2 build and glyph 2461 of the noto CFF2 build), a 14th of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it. A glyph's picture below 1.022 px goes into its face's picture level ([face strain](#rasterisation)) |
+| Limits | Group depth ≤ 64; every group layer within the 4.096 × 4.096 pixel limit of [Codecs](codecs.md); the group layers alive at once and the images of one picture, each counted as its header declares it before it decodes, whether it decodes or not, and not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4.096 × 4.096) is not counted; one picture drawn at s pixels, a COLR or SVG glyph's pixels per em or the longer side of an SVG document's area, in whole pixels rounded up, takes at most 2²² + 2¹⁰ s² pixel operations, and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`, margins in [Rasterisation](#rasterisation)): each pixel of its own surface, charged first, pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, or each tile row it crosses where the coverage fills as sparse strips, counted before the coverage rasterises; each fill's or clip's coverage takes at most the paint [fill-work limit](#rasterisation) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units; an SVG picture's compilation charges the same limit beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, and its strokes' work at 16 units a unit (in retired instructions, a stroke's unit with its outline written as polygons takes 88 to 634, the heaviest dashing curves at about one dash end a measured span, and a pixel operation 44 to 55 for a solid fill or a group's composite and up to 229 for a gradient's, beyond the picture's own 177 a pixel, so the charge covers each measured stroke unit 1,1 to 8 times) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work, and no more than its picture's limit, which its drawing then shares: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 439.911 at 20 px per em and 1.174.819 at 4.096 px (glyph 105 of the noto_flags CFF2 build and glyph 2461 of the noto CFF2 build), a 14th of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it. A glyph's picture below 1.022 px goes into its face's picture level ([face strain](#rasterisation)) |
 | Cost | O(paint operations × covered pixels) per picture, once per size |
 
 ## Stroker
