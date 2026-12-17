@@ -163,8 +163,8 @@ pub fn outline(
 /// Decodes `glyph` at normalized `coords` and streams its mapped contours
 /// straight into `polygons` within `flatten_limit` sampled points without
 /// buffering [`Command`]s. Returns `(result, finished)` where `finished` is
-/// `None` if flattening exceeded `flatten_limit`. O(min(w, limit)) for its w
-/// outline work units, plus flattening's O(min(s, flatten_limit)).
+/// `None` if flattening exceeded `flatten_limit`. O(min(w, limit) + min(s,
+/// flatten_limit)) for w outline work units and s sampled points.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn outline_flatten(
     source: &Source,
@@ -178,115 +178,17 @@ pub(crate) fn outline_flatten(
 ) -> (Result<Info>, Option<usize>) {
     let mut budget = Budget::new(*work);
     let mut flattener = Flattener::new(polygons, flatten_limit);
-    let drawn = draw_glyph_flatten(
-        source,
-        glyph,
-        coords,
-        scratch,
+    let mut target = FlattenTarget {
+        flattener: &mut flattener,
         map,
-        &mut flattener,
-        &mut budget,
-    );
+    };
+    let drawn = draw_glyph(source, glyph, coords, scratch, &mut target, &mut budget);
     *work = budget.work;
     (drawn.map(|()| budget.info()), flattener.finish())
 }
 
-/// Direct-flattening counterpart of [`draw_glyph`]: streams simple unvaried
-/// glyphs directly from their coordinate streams into `flattener`, and loads
-/// composite or varied glyphs before streaming their contours. O(min(w, limit)).
-fn draw_glyph_flatten(
-    source: &Source,
-    glyph: u16,
-    coords: &[i32],
-    scratch: &mut Scratch,
-    map: FlattenMap,
-    flattener: &mut Flattener,
-    budget: &mut Budget,
-) -> Result<()> {
-    let (data, tail) = visit_with_tail(source, glyph, budget)?;
-    if let Some(data) = data.filter(|data| data.contours >= 0 && !varies(source, coords)) {
-        let (streams_at, x_size, y_size, count, contours) =
-            read_simple_at(&data, 0, scratch, budget)?;
-        if count == 0 {
-            return Ok(());
-        }
-        let streams = &data.body[streams_at..streams_at + x_size + y_size];
-        let window: Option<&[u8; 257]> = if x_size + y_size <= 255 {
-            tail.get(streams_at..streams_at + 257)
-                .and_then(|slice| slice.try_into().ok())
-        } else {
-            None
-        };
-        let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
-        let flags = &scratch.flags[..count];
-        let ends = &scratch.own_ends[..contours];
-        if let (Some(buf), Some(units)) = (window, map.premult_units) {
-            draw_streams_window_flatten_fast(
-                buf,
-                x_size as u8,
-                -left,
-                flags,
-                ends,
-                &mut scratch.points,
-                units,
-                map.limit(),
-                flattener,
-            );
-        } else {
-            draw_streams_flatten_general(
-                (streams, x_size),
-                window,
-                -left,
-                flags,
-                ends,
-                &mut scratch.points,
-                map,
-                flattener,
-            );
-        }
-        return Ok(());
-    }
-    draw_complex_flatten(source, glyph, data, coords, scratch, map, flattener, budget)
-}
-
-/// Cold direct-flattening path of [`draw_glyph_flatten`] for empty, composite,
-/// or varied glyphs. O(min(w, limit)).
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn draw_complex_flatten(
-    source: &Source,
-    glyph: u16,
-    data: Option<glyf::Glyph>,
-    coords: &[i32],
-    scratch: &mut Scratch,
-    map: FlattenMap,
-    flattener: &mut Flattener,
-    budget: &mut Budget,
-) -> Result<()> {
-    scratch.points.clear();
-    scratch.ends.clear();
-    scratch.path.clear();
-    let phantoms = load_data(source, glyph, data, coords, 0, scratch, budget)?;
-    let shift = -phantoms[0][0];
-    if shift != 0.0 {
-        for point in &mut scratch.points {
-            point[0] += shift;
-        }
-    }
-    let flags = &scratch.flags[..scratch.points.len()];
-    let mut emit = GeneralFlattenEmit { flattener, map };
-    let mut begin = 0;
-    for &end in &scratch.ends {
-        let (contour, on) = (&scratch.points[begin..end], &flags[begin..end]);
-        begin = end;
-        draw_contour_flatten(contour, on, &mut emit);
-    }
-    Ok(())
-}
-
 /// `f32` values of `0u8..=255u8` so `Sum for f32` adds or subtracts a
-/// short delta in one memory-operand instruction without integer-to-float
-/// conversion (and without SSE's dependency-breaking `xorps` on v2).
+/// short delta without integer-to-float conversion.
 const BYTE_F32: [f32; 256] = {
     let mut table = [0.0; 256];
     let mut i = 0;
@@ -297,15 +199,39 @@ const BYTE_F32: [f32; 256] = {
     table
 };
 
-/// Draws `glyph` into `pen`: a simple glyph without variations as it
-/// decodes its points ([`draw_decoded`]), any other from the points its
-/// tree loads ([`draw_loaded`]). O(min(w, limit)).
-fn draw_glyph(
+/// High-level sink for [`draw_glyph`]: either a [`Pen`] recording [`Command`]s
+/// or a [`FlattenTarget`] streaming straight into a [`Flattener`].
+trait Target {
+    /// Draws a simple unvaried glyph directly from its coordinate streams.
+    /// O(p) for [`Pen`], O(p + min(s, limit)) for [`FlattenTarget`] with p
+    /// points and s sampled points.
+    fn draw_simple(
+        &mut self,
+        streams: (&[u8], usize),
+        window: Option<&[u8; 257]>,
+        shift: i32,
+        flags: &[u8],
+        ends: &[usize],
+        buffer: &mut Vec<Point>,
+    );
+
+    /// Draws the loaded contours of a composite or varied glyph. O(p) for
+    /// [`Pen`], O(p + min(s, limit)) for [`FlattenTarget`] with p points and
+    /// s sampled points.
+    fn draw_loaded(&mut self, points: &[Point], flags: &[u8], ends: &[usize]);
+}
+
+/// Draws `glyph` into `target`: a simple glyph without variations directly
+/// from its coordinate streams, any other from the points its tree loads.
+/// O(min(w, limit)) for w outline work units, plus the target's drawing or
+/// flattening cost (O(p) for [`Pen`], O(p + min(s, flatten_limit)) for
+/// [`FlattenTarget`] with s sampled points).
+fn draw_glyph<T: Target>(
     source: &Source,
     glyph: u16,
     coords: &[i32],
     scratch: &mut Scratch,
-    pen: &mut Pen,
+    target: &mut T,
     budget: &mut Budget,
 ) -> Result<()> {
     let (data, tail) = visit_with_tail(source, glyph, budget)?;
@@ -319,33 +245,34 @@ fn draw_glyph(
         } else {
             None
         };
-        // Each point moves to the left phantom point before the pen maps
-        // it, so implied points lie midway between the moved points.
+        // Each point moves to the left phantom point before mapping, so
+        // implied points lie midway between the moved points.
         let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
-        draw_decoded(
+        target.draw_simple(
             (streams, x_size),
             window,
             -left,
             &scratch.flags[..count],
             &scratch.own_ends[..contours],
             &mut scratch.points,
-            pen,
         );
         return Ok(());
     }
-    draw_complex(source, glyph, data, coords, scratch, pen, budget)
+    draw_complex(source, glyph, data, coords, scratch, target, budget)
 }
 
 /// Cold path of [`draw_glyph`] for empty, composite, or varied glyphs.
-/// O(min(w, limit)).
+/// O(min(w, limit)) plus the target's drawing or flattening cost (O(p) for
+/// [`Pen`], O(p + min(s, flatten_limit)) for [`FlattenTarget`] with s sampled
+/// points).
 #[inline(never)]
-fn draw_complex(
+fn draw_complex<T: Target>(
     source: &Source,
     glyph: u16,
     data: Option<glyf::Glyph>,
     coords: &[i32],
     scratch: &mut Scratch,
-    pen: &mut Pen,
+    target: &mut T,
     budget: &mut Budget,
 ) -> Result<()> {
     scratch.points.clear();
@@ -359,7 +286,7 @@ fn draw_complex(
         }
     }
     let flags = &scratch.flags[..scratch.points.len()];
-    draw_loaded(&scratch.points, flags, &scratch.ends, pen);
+    target.draw_loaded(&scratch.points, flags, &scratch.ends);
     Ok(())
 }
 
@@ -905,7 +832,9 @@ fn stream_sizes(expanded: &[u8], count: usize) -> [usize; 2] {
 }
 
 /// A pair of x and y coordinate delta streams read by [`deltas`].
-trait StreamPair {
+trait StreamPair: Sized {
+    type Init;
+    fn open(init: Self::Init) -> Self;
     fn x_byte(&mut self) -> Option<u8>;
     fn y_byte(&mut self) -> Option<u8>;
     fn x_word(&mut self) -> Option<i16>;
@@ -918,7 +847,17 @@ struct IterStreams<'a> {
     y: std::slice::Iter<'a, u8>,
 }
 
-impl StreamPair for IterStreams<'_> {
+impl<'a> StreamPair for IterStreams<'a> {
+    type Init = (&'a [u8], usize);
+
+    #[inline(always)]
+    fn open((streams, x_size): Self::Init) -> Self {
+        Self {
+            x: streams.iter(),
+            y: streams[x_size..].iter(),
+        }
+    }
+
     #[inline(always)]
     fn x_byte(&mut self) -> Option<u8> {
         self.x.next().copied()
@@ -950,7 +889,17 @@ struct WindowStreams<'a> {
     y: u8,
 }
 
-impl StreamPair for WindowStreams<'_> {
+impl<'a> StreamPair for WindowStreams<'a> {
+    type Init = (&'a [u8; 257], u8);
+
+    #[inline(always)]
+    fn open((buf, x_size): Self::Init) -> Self {
+        Self {
+            buf,
+            x: 0,
+            y: x_size,
+        }
+    }
     #[inline(always)]
     fn x_byte(&mut self) -> Option<u8> {
         let b = self.buf[usize::from(self.x)];
@@ -1004,11 +953,10 @@ fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>)
 /// reading x and y deltas from `bytes`: each, when its short bit is set, a
 /// byte added, or subtracted when its same-or-positive bit is clear; else
 /// none when that bit marks it the same; else a word added, whose magnitude
-/// it adds to the axis's `long` (tracked in `f32` so it stays in FP
-/// registers and is exact up to 2²⁴, well past the pen's 16 em limit); the
-/// four bits are matched at once. `None`, the sums moved by the deltas read
-/// before, for a read past the end of `bytes`, which [`read_flags`]'s sizes
-/// rule out for the streams they size. O(1).
+/// it adds to the axis's `long` (tracked in `f32`, exact up to 2²⁴, well past
+/// the pen's 16 em limit); the four bits are matched at once. `None`, the sums
+/// moved by the deltas read before, for a read past the end of `bytes`, which
+/// [`read_flags`]'s sizes rule out for the streams they size. O(1).
 #[inline(always)]
 fn deltas<S: Sum, B: StreamPair>(
     bytes: &mut B,
@@ -1112,26 +1060,188 @@ impl Sum for f32 {
     }
 }
 
-/// Destination for direct `glyf`-to-`Flattener` contour streaming.
-trait FlattenEmit {
-    fn map_point(&self, p: Point) -> [f64; 2];
-    fn map_mid(&self, a: Point, b: Point) -> [f64; 2];
-    fn move_to(&mut self, p: [f64; 2]);
-    fn line_to(&mut self, p: [f64; 2]);
-    fn quad_to(&mut self, c: [f64; 2], p: [f64; 2]);
+/// Per-contour command sink for [`draw_streams`], [`draw_contour`], and
+/// [`walk`]: either reserved [`Command`] slots in a [`Pen`] or a [`Flattener`].
+trait Emit: Sized {
+    /// Whether [`draw_streams`] should return the summed magnitudes of 2-byte
+    /// deltas (`Some([long_x, long_y])`); false lets flattening sinks skip the
+    /// extra `abs` + add on long deltas.
+    const TRACK_LONG: bool = false;
+    type Init;
+    type Coord: Copy;
+    type Out;
+
+    /// Constructs the sink from its caller-supplied `init` state. O(1).
+    fn open(init: Self::Init) -> Self;
+    /// Maps one font-unit point into the sink's coordinate space. O(1).
+    fn map_point(&self, p: Point) -> Self::Coord;
+    /// Maps the implied midpoint of `a` and `b` into the sink's coordinate
+    /// space. O(1).
+    fn map_mid(&self, a: Point, b: Point) -> Self::Coord;
+    /// Starts a contour at `p`. O(1).
+    fn move_to(&mut self, p: Self::Coord);
+    /// Appends a line to `p`. O(1).
+    fn line_to(&mut self, p: Self::Coord);
+    /// Appends a quadratic curve through `c` to `p`. O(1) for command slots,
+    /// O(min(s, room)) for a flattening sink sampling s pieces.
+    fn quad_to(&mut self, c: Self::Coord, p: Self::Coord);
+    /// Closes the current contour. O(1).
     fn close(&mut self);
+    /// Finishes the sink, returning unwritten slot count for a pen or `()`. O(1).
+    fn finish(self) -> Self::Out;
 }
 
-/// [`FlattenEmit`] streaming simple unvaried `glyf` contours straight into a
+/// [`Emit`] writing [`Command`]s under the identity mapping when every point
+/// lies within the pen's limit.
+struct KeptPenEmit<'a>(std::slice::IterMut<'a, Command>);
+
+impl<'a> Emit for KeptPenEmit<'a> {
+    const TRACK_LONG: bool = true;
+    type Init = &'a mut [Command];
+    type Coord = Point;
+    type Out = usize;
+
+    #[inline(always)]
+    fn open(slots: Self::Init) -> Self {
+        Self(slots.iter_mut())
+    }
+
+    #[inline(always)]
+    fn map_point(&self, p: Point) -> Point {
+        p
+    }
+
+    #[inline(always)]
+    fn map_mid(&self, a: Point, b: Point) -> Point {
+        mid(a, b)
+    }
+
+    #[inline(always)]
+    fn move_to(&mut self, [x, y]: Point) {
+        if let Some(slot) = self.0.next() {
+            *slot = Command::Move([0.0; 2]);
+            if let Command::Move(to) = slot {
+                to[0] = x;
+                to[1] = y;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn line_to(&mut self, [x, y]: Point) {
+        if let Some(slot) = self.0.next() {
+            *slot = Command::Line([0.0; 2]);
+            if let Command::Line(to) = slot {
+                to[0] = x;
+                to[1] = y;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn quad_to(&mut self, [cx, cy]: Point, [px, py]: Point) {
+        if let Some(slot) = self.0.next() {
+            *slot = Command::Quad([0.0; 2], [0.0; 2]);
+            if let Command::Quad(to_c, to) = slot {
+                to_c[0] = cx;
+                to_c[1] = cy;
+                to[0] = px;
+                to[1] = py;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn close(&mut self) {
+        if let Some(slot) = self.0.next() {
+            *slot = Command::Close;
+        }
+    }
+
+    #[inline(always)]
+    fn finish(self) -> usize {
+        self.0.len()
+    }
+}
+
+/// [`Emit`] writing mapped [`Command`]s into reserved [`Pen`] slots.
+struct MappedPenEmit<'a> {
+    inner: KeptPenEmit<'a>,
+    mapping: Mapping,
+}
+
+impl<'a> Emit for MappedPenEmit<'a> {
+    type Init = (&'a mut [Command], Mapping);
+    type Coord = Point;
+    type Out = usize;
+
+    #[inline(always)]
+    fn open((slots, mapping): Self::Init) -> Self {
+        Self {
+            inner: KeptPenEmit::open(slots),
+            mapping,
+        }
+    }
+
+    #[inline(always)]
+    fn map_point(&self, p: Point) -> Point {
+        self.mapping.map(p)
+    }
+
+    #[inline(always)]
+    fn map_mid(&self, a: Point, b: Point) -> Point {
+        self.mapping.map(mid(a, b))
+    }
+
+    #[inline(always)]
+    fn move_to(&mut self, p: Point) {
+        self.inner.move_to(p);
+    }
+
+    #[inline(always)]
+    fn line_to(&mut self, p: Point) {
+        self.inner.line_to(p);
+    }
+
+    #[inline(always)]
+    fn quad_to(&mut self, c: Point, p: Point) {
+        self.inner.quad_to(c, p);
+    }
+
+    #[inline(always)]
+    fn close(&mut self) {
+        self.inner.close();
+    }
+
+    #[inline(always)]
+    fn finish(self) -> usize {
+        self.inner.finish()
+    }
+}
+
+/// [`Emit`] streaming simple unvaried `glyf` contours straight into a
 /// [`Flattener`] under a diagonal, in-bounds transform with pre-multiplied
 /// raster-unit scale and translation (`[sx*256, sy*256, tx*256, ty*256]`).
-struct FastGlyfFlattenEmit<'a, 'f> {
+struct FastFlattenEmit<'a, 'f> {
     flattener: &'f mut Flattener<'a>,
     units: [f32; 4],
     limit: f32,
 }
 
-impl FlattenEmit for FastGlyfFlattenEmit<'_, '_> {
+impl<'a, 'f> Emit for FastFlattenEmit<'a, 'f> {
+    type Init = (&'f mut Flattener<'a>, [f32; 4], f32);
+    type Coord = [f64; 2];
+    type Out = ();
+
+    #[inline(always)]
+    fn open((flattener, units, limit): Self::Init) -> Self {
+        Self {
+            flattener,
+            units,
+            limit,
+        }
+    }
+
     #[inline(always)]
     fn map_point(&self, [x, y]: Point) -> [f64; 2] {
         let x = clamp_finite(x, self.limit);
@@ -1166,16 +1276,28 @@ impl FlattenEmit for FastGlyfFlattenEmit<'_, '_> {
     fn close(&mut self) {
         self.flattener.close();
     }
+
+    #[inline(always)]
+    fn finish(self) {}
 }
 
-/// General [`FlattenEmit`] streaming contours into a [`Flattener`] under any
+/// General [`Emit`] streaming contours into a [`Flattener`] under any
 /// [`FlattenMap`] (composite, varied, rotated, or extreme-scale glyphs).
 struct GeneralFlattenEmit<'a, 'f> {
     flattener: &'f mut Flattener<'a>,
     map: FlattenMap,
 }
 
-impl FlattenEmit for GeneralFlattenEmit<'_, '_> {
+impl<'a, 'f> Emit for GeneralFlattenEmit<'a, 'f> {
+    type Init = (&'f mut Flattener<'a>, FlattenMap);
+    type Coord = [f64; 2];
+    type Out = ();
+
+    #[inline(always)]
+    fn open((flattener, map): Self::Init) -> Self {
+        Self { flattener, map }
+    }
+
     #[inline(always)]
     fn map_point(&self, p: Point) -> [f64; 2] {
         self.map.map_units(p)
@@ -1205,111 +1327,171 @@ impl FlattenEmit for GeneralFlattenEmit<'_, '_> {
     fn close(&mut self) {
         self.flattener.close();
     }
+
+    #[inline(always)]
+    fn finish(self) {}
 }
 
-/// Draws the contours of `points`, each with its flag, ending at `ends`,
-/// into `pen`: as they are when its mapping keeps them
-/// ([`Mapping::keeps`]), else mapped. O(p) for p points.
-fn draw_loaded(points: &[Point], flags: &[u8], ends: &[usize], pen: &mut Pen) {
-    let mapping = pen.mapping;
-    let kept = mapping.keeps(points);
-    draw(pen, points.len(), ends.len(), |out| {
-        let mut begin = 0;
-        for &end in ends {
-            let (contour, on) = (&points[begin..end], &flags[begin..end]);
-            begin = end;
-            if kept {
-                draw_contour::<true>(contour, on, &mapping, out);
-            } else {
-                draw_contour::<false>(contour, on, &mapping, out);
-            }
-        }
-    });
+/// [`Target`] streaming `glyf` contours straight into a [`Flattener`].
+struct FlattenTarget<'a, 'f> {
+    flattener: &'f mut Flattener<'a>,
+    map: FlattenMap,
 }
 
-/// Draws the contours of the simple glyph whose flags are `flags`, whose
-/// contours end at `ends`, and whose points `streams` hold, the y stream
-/// after the x stream's `x_size` bytes, each x moved by `shift`, into
-/// `pen` as it decodes them ([`draw_streams`]). Under the identity, each
-/// point is first drawn as its sums, which is what mapping it gives when
-/// every point lies within the pen's limit: a bound on how far the sums
-/// reach shows that they do, or else every coordinate drawn is checked.
-/// When one does not, the glyph is drawn again, mapped. O(p) for p
-/// points.
-fn draw_decoded(
-    (streams, x_size): (&[u8], usize),
-    window: Option<&[u8; 257]>,
-    shift: i32,
-    flags: &[u8],
-    ends: &[usize],
-    buffer: &mut Vec<Point>,
-    pen: &mut Pen,
-) {
-    // Each draw takes its own copy of the mapping, so the first, which
-    // reads none of it, keeps none of it live while it decodes.
-    if let Some(limit) = pen.mapping.kept_limit() {
-        let mapping = pen.mapping;
-        let (start, long) = draw_with(pen, flags.len(), ends.len(), |slots| {
-            if let Some(buf) = window {
-                draw_streams_window_kept(buf, x_size as u8, shift, flags, ends, buffer, slots)
-            } else {
-                draw_streams_iter::<true>(
-                    (streams, x_size),
-                    shift,
-                    flags,
-                    ends,
-                    buffer,
-                    &mapping,
-                    slots,
-                )
-            }
-        });
-        // A sum moves by at most 255 for each short delta and by its
-        // magnitude for each long one, from the shift for x and 0 for y.
-        // Every term and sum up to 2²⁴ (well past `limit <= 2²⁰`) is exact
-        // in `f32`, and any sum past 2²⁴ stays past `limit`.
-        let reach = 255.0 * (flags.len() as f32);
-        let bounded = long.is_some_and(|[long_x, long_y]| {
-            (shift.unsigned_abs() as f32) + reach + long_x <= limit && reach + long_y <= limit
-        });
-        if bounded || pen.drawn_within(start, limit) {
+impl Target for FlattenTarget<'_, '_> {
+    fn draw_simple(
+        &mut self,
+        (streams, x_size): (&[u8], usize),
+        window: Option<&[u8; 257]>,
+        shift: i32,
+        flags: &[u8],
+        ends: &[usize],
+        buffer: &mut Vec<Point>,
+    ) {
+        if flags.is_empty() {
             return;
         }
-        pen.keep(start);
-    }
-    let mapping = pen.mapping;
-    draw_with(pen, flags.len(), ends.len(), |slots| {
-        if let Some(buf) = window {
-            draw_streams_window_mapped(
-                buf,
-                x_size as u8,
+        if let (Some(buf), Some(units)) = (window, self.map.premult_units) {
+            let _ = draw_streams::<true, WindowStreams, FastFlattenEmit>(
+                (buf, x_size as u8),
                 shift,
                 flags,
                 ends,
                 buffer,
-                &mapping,
-                slots,
-            )
+                (self.flattener, units, self.map.limit()),
+            );
+        } else if let Some(buf) = window {
+            let _ = draw_streams::<true, WindowStreams, GeneralFlattenEmit>(
+                (buf, x_size as u8),
+                shift,
+                flags,
+                ends,
+                buffer,
+                (self.flattener, self.map),
+            );
         } else {
-            draw_streams_iter::<false>(
+            let _ = draw_streams::<false, IterStreams, GeneralFlattenEmit>(
                 (streams, x_size),
                 shift,
                 flags,
                 ends,
                 buffer,
-                &mapping,
-                slots,
-            )
+                (self.flattener, self.map),
+            );
         }
-    });
+    }
+
+    fn draw_loaded(&mut self, points: &[Point], flags: &[u8], ends: &[usize]) {
+        let mut emit = GeneralFlattenEmit::open((self.flattener, self.map));
+        draw_contours(points, flags, ends, &mut emit);
+    }
 }
 
-/// [`draw`], passing the reserved slot slice directly so a non-inlined
-/// writer keeps its slice iterator in registers and returns both its
-/// result and the number of unwritten tail slots. O(points + contours)
+impl Target for Pen<'_> {
+    fn draw_simple(
+        &mut self,
+        (streams, x_size): (&[u8], usize),
+        window: Option<&[u8; 257]>,
+        shift: i32,
+        flags: &[u8],
+        ends: &[usize],
+        buffer: &mut Vec<Point>,
+    ) {
+        if let Some(limit) = self.mapping.kept_limit() {
+            let (start, long) = draw_slots(self, flags.len(), ends.len(), |slots| {
+                if let Some(buf) = window {
+                    draw_streams::<true, WindowStreams, KeptPenEmit>(
+                        (buf, x_size as u8),
+                        shift,
+                        flags,
+                        ends,
+                        buffer,
+                        slots,
+                    )
+                } else {
+                    draw_streams::<true, IterStreams, KeptPenEmit>(
+                        (streams, x_size),
+                        shift,
+                        flags,
+                        ends,
+                        buffer,
+                        slots,
+                    )
+                }
+            });
+            // A sum moves by at most 255 for each short delta and by its
+            // magnitude for each long one, from the shift for x and 0 for y.
+            // Every term and sum up to 2²⁴ (well past `limit <= 2²⁰`) is exact
+            // in `f32`, and any sum past 2²⁴ stays past `limit`.
+            let reach = 255.0 * (flags.len() as f32);
+            let bounded = long.is_some_and(|[long_x, long_y]| {
+                (shift.unsigned_abs() as f32) + reach + long_x <= limit && reach + long_y <= limit
+            });
+            if bounded || self.drawn_within(start, limit) {
+                return;
+            }
+            self.keep(start);
+        }
+        let mapping = self.mapping;
+        draw_slots(self, flags.len(), ends.len(), |slots| {
+            if let Some(buf) = window {
+                draw_streams::<false, WindowStreams, MappedPenEmit>(
+                    (buf, x_size as u8),
+                    shift,
+                    flags,
+                    ends,
+                    buffer,
+                    (slots, mapping),
+                )
+            } else {
+                draw_streams::<false, IterStreams, MappedPenEmit>(
+                    (streams, x_size),
+                    shift,
+                    flags,
+                    ends,
+                    buffer,
+                    (slots, mapping),
+                )
+            }
+        });
+    }
+
+    fn draw_loaded(&mut self, points: &[Point], flags: &[u8], ends: &[usize]) {
+        let mapping = self.mapping;
+        let kept = mapping.keeps(points);
+        draw_slots(self, points.len(), ends.len(), |slots| {
+            if kept {
+                let mut emit = KeptPenEmit::open(slots);
+                draw_contours(points, flags, ends, &mut emit);
+                ((), emit.finish())
+            } else {
+                let mut emit = MappedPenEmit::open((slots, mapping));
+                draw_contours(points, flags, ends, &mut emit);
+                ((), emit.finish())
+            }
+        });
+    }
+}
+
+/// Draws every contour of `points` and `flags` ending at `ends` into `emit`.
+/// O(p) for command slots, O(p + min(s, limit)) for a flattening sink with s
+/// sampled points.
+#[inline(always)]
+fn draw_contours<E: Emit>(points: &[Point], flags: &[u8], ends: &[usize], emit: &mut E) {
+    let mut begin = 0;
+    for &end in ends {
+        let (contour, on) = (&points[begin..end], &flags[begin..end]);
+        begin = end;
+        draw_contour(contour, on, emit);
+    }
+}
+
+/// Reserves `points + 2 * contours` command slots in `pen` (closing any open
+/// contour first), runs `write` which returns `(result, unwritten)`, keeps
+/// only the written slots, and returns `(start, result)`. O(points + contours)
 /// beyond `write`.
 #[inline(always)]
-fn draw_with<R: Default>(
+fn draw_slots<R: Default>(
     pen: &mut Pen,
     points: usize,
     contours: usize,
@@ -1320,6 +1502,7 @@ fn draw_with<R: Default>(
     }
     pen.close();
     let start = pen.len();
+    // A contour draws a move, at most a command per point, and a close.
     let slots = pen.slots(points + 2 * contours);
     let reserved = slots.len();
     let (result, unwritten) = write(slots);
@@ -1327,280 +1510,41 @@ fn draw_with<R: Default>(
     (start, result)
 }
 
-/// Hot zero-copy window path of [`draw_streams`] under the identity
-/// mapping (`KEPT = true`). O(p) for p points.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn draw_streams_window_kept(
-    buf: &[u8; 257],
-    x_size: u8,
-    shift: i32,
-    flags: &[u8],
-    ends: &[usize],
-    buffer: &mut Vec<Point>,
-    slots: &mut [Command],
-) -> (Option<[f32; 2]>, usize) {
-    let bytes = WindowStreams {
-        buf,
-        x: 0,
-        y: x_size,
-    };
-    let mut out = slots.iter_mut();
-    let dummy = Pen::new(&mut Vec::new(), super::IDENTITY, 1).mapping;
-    let long = draw_streams::<true, _>(bytes, shift, flags, ends, buffer, &dummy, &mut out);
-    (long, out.len())
-}
-
-/// Hot zero-copy window path of [`draw_streams`] under a non-identity
-/// transform (`KEPT = false`). O(p) for p points.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn draw_streams_window_mapped(
-    buf: &[u8; 257],
-    x_size: u8,
-    shift: i32,
-    flags: &[u8],
-    ends: &[usize],
-    buffer: &mut Vec<Point>,
-    mapping: &Mapping,
-    slots: &mut [Command],
-) -> (Option<[f32; 2]>, usize) {
-    let bytes = WindowStreams {
-        buf,
-        x: 0,
-        y: x_size,
-    };
-    let mut out = slots.iter_mut();
-    let long = draw_streams::<false, _>(bytes, shift, flags, ends, buffer, mapping, &mut out);
-    (long, out.len())
-}
-
-/// General iterator-stream path of [`draw_streams`] for large glyphs or
-/// glyphs at the end of `glyf`. O(p) for p points.
-#[inline(never)]
-fn draw_streams_iter<const KEPT: bool>(
-    (streams, x_size): (&[u8], usize),
-    shift: i32,
-    flags: &[u8],
-    ends: &[usize],
-    buffer: &mut Vec<Point>,
-    mapping: &Mapping,
-    slots: &mut [Command],
-) -> (Option<[f32; 2]>, usize) {
-    let bytes = IterStreams {
-        x: streams.iter(),
-        y: streams[x_size..].iter(),
-    };
-    let mut out = slots.iter_mut();
-    let long = draw_streams::<KEPT, _>(bytes, shift, flags, ends, buffer, mapping, &mut out);
-    (long, out.len())
-}
-
-/// Hot zero-copy window path streaming simple unvaried `glyf` points directly
-/// into `flattener` using exact `f32` sums (`x_size + y_size <= 255` implies
-/// `|coord| <= 4.227.326 < 2^24`) and pre-multiplied raster-unit diagonal
-/// mapping. O(p + s) for p points and s flattened samples.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn draw_streams_window_flatten_fast(
-    buf: &[u8; 257],
-    x_size: u8,
-    shift: i32,
-    flags: &[u8],
-    ends: &[usize],
-    buffer: &mut Vec<Point>,
-    units: [f32; 4],
-    limit: f32,
-    flattener: &mut Flattener,
-) {
-    let bytes = WindowStreams {
-        buf,
-        x: 0,
-        y: x_size,
-    };
-    let mut emit = FastGlyfFlattenEmit {
-        flattener,
-        units,
-        limit,
-    };
-    let _ = draw_streams_flatten::<true, _, _>(bytes, shift, flags, ends, buffer, &mut emit);
-}
-
-/// General direct-flattening path for large simple `glyf` glyphs or
-/// non-diagonal/extreme transforms. O(p + s) for p points and s samples.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn draw_streams_flatten_general(
-    (streams, x_size): (&[u8], usize),
-    window: Option<&[u8; 257]>,
-    shift: i32,
-    flags: &[u8],
-    ends: &[usize],
-    buffer: &mut Vec<Point>,
-    map: FlattenMap,
-    flattener: &mut Flattener,
-) {
-    let mut emit = GeneralFlattenEmit { flattener, map };
-    if let Some(buf) = window {
-        let bytes = WindowStreams {
-            buf,
-            x: 0,
-            y: x_size as u8,
-        };
-        let _ = draw_streams_flatten::<true, _, _>(bytes, shift, flags, ends, buffer, &mut emit);
-    } else {
-        let bytes = IterStreams {
-            x: streams.iter(),
-            y: streams[x_size..].iter(),
-        };
-        let _ = draw_streams_flatten::<false, _, _>(bytes, shift, flags, ends, buffer, &mut emit);
-    }
-}
-
-/// Draws the contours of a glyph of `points` points in `contours`
-/// contours into slots of `pen` through `write`, and returns where they
-/// start. Every point lies in a contour, so a glyph with none draws
-/// nothing, and one with any closes the pen's open contour first, as a
-/// move would. O(points + contours) beyond `write`.
-fn draw(
-    pen: &mut Pen,
-    points: usize,
-    contours: usize,
-    write: impl FnOnce(&mut std::slice::IterMut<Command>),
-) -> usize {
-    if points == 0 {
-        return pen.len();
-    }
-    pen.close();
-    let start = pen.len();
-    // A contour draws a move, at most a command per point, and a close.
-    let slots = pen.slots(points + 2 * contours);
-    let reserved = slots.len();
-    let mut out = slots.iter_mut();
-    write(&mut out);
-    let unwritten = out.len();
-    pen.keep(start + reserved - unwritten);
-    start
-}
-
 /// Decodes the points of the contours whose flags are `flags`, ending at
-/// `ends`, from `bytes` ([`deltas`]) and draws each as it decodes into
-/// `out`, as [`draw_contour`] does, and returns each axis's long deltas'
-/// magnitudes summed; `None`, having drawn what came before, for a read
-/// past the streams' end, which their sizes rule out. Under `KEPT` each
-/// point is its sums, the x sum starting at `shift`, which the mapping
-/// keeps when they lie within its limit, as the caller checks: summed as
-/// `f32`s, which are the `i32` sums ([`Sum`]) up to the first point past
-/// the pen's limit, at most 16 × 65.535 font units, below 2²⁰, and that
-/// point is drawn, for the caller to find. Otherwise each point is its
-/// `i32` sums with x moved by `shift`, then mapped. A contour that starts
-/// off its curve is decoded into `buffer` first. O(p) for p points.
-#[inline(always)]
-fn draw_streams<const KEPT: bool, B: StreamPair>(
-    mut bytes: B,
+/// `ends`, from `stream_init` ([`deltas`]) and draws each as it decodes into
+/// `emit_init`, returning `(long_magnitudes, emit.finish())`, where
+/// `long_magnitudes` is `None` on a read past the streams' end (ruled out by
+/// [`read_flags`]). Under `F32_SUMS`, coordinates accumulate in `f32`
+/// starting from `[shift, 0]` (exact up to ±2²⁴); otherwise they accumulate
+/// in wrapping `i32` before adding `shift`. Contours starting off-curve
+/// decode into `buffer` first. O(p) for command slots, O(p + min(s, limit))
+/// for a flattening sink with s sampled points.
+#[inline(never)]
+fn draw_streams<const F32_SUMS: bool, B: StreamPair, E: Emit>(
+    stream_init: B::Init,
     shift: i32,
     flags: &[u8],
     ends: &[usize],
     buffer: &mut Vec<Point>,
-    mapping: &Mapping,
-    out: &mut std::slice::IterMut<Command>,
-) -> Option<[f32; 2]> {
+    emit_init: E::Init,
+) -> (Option<[f32; 2]>, E::Out) {
+    let mut bytes = B::open(stream_init);
+    let mut emit = E::open(emit_init);
     let mut long = [0.0f32; 2];
     let (mut sums, mut kept) = ([0i32; 2], [shift as f32, 0.0]);
-    // The point of `flag`, the next one; a macro, so that its sums and
-    // stream positions stay the loop's own variables, which a closure
-    // capturing them leaves in memory.
     macro_rules! point {
         ($flag:expr) => {{
-            if KEPT {
-                deltas(&mut bytes, $flag, &mut long, &mut kept)?;
-                kept
+            let ok = if F32_SUMS {
+                deltas(&mut bytes, $flag, &mut long, &mut kept)
             } else {
-                deltas(&mut bytes, $flag, &mut long, &mut sums)?;
-                [sums[0] as f32 + shift as f32, sums[1] as f32]
-            }
-        }};
-    }
-    let map = |point| if KEPT { point } else { mapping.map(point) };
-    // Midway between two whole points, never −0, a kept implied point is
-    // their midpoint as it is.
-    let midway = |a, b| map(mid(a, b));
-    let mut begin = 0;
-    for &end in ends {
-        let on = &flags[begin..end];
-        begin = end;
-        let Some((&first, rest)) = on.split_first() else {
-            continue;
-        };
-        if first & ON_CURVE == 0 {
-            buffer.clear();
-            for &flag in on {
-                buffer.push(point!(flag));
-            }
-            draw_contour::<KEPT>(buffer, on, mapping, out);
-            continue;
-        }
-        let first = point!(first);
-        let start = map(first);
-        put(out, Command::Move(start));
-        let mut rest = rest.iter();
-        // Each state, a control point pending or none, runs its own loop.
-        'contour: loop {
-            // None pending: on-curve points draw lines until an off-curve
-            // one.
-            let mut c = loop {
-                let Some(&flag) = rest.next() else {
-                    put(out, Command::Line(start));
-                    break 'contour;
-                };
-                let point = point!(flag);
-                if flag & ON_CURVE == 0 {
-                    break point;
-                }
-                put(out, Command::Line(map(point)));
+                deltas(&mut bytes, $flag, &mut long, &mut sums)
             };
-            // An off-curve point pending, mapped as it is drawn: the next
-            // point ends its curve.
-            loop {
-                let Some(&flag) = rest.next() else {
-                    put(out, Command::Quad(map(c), start));
-                    break 'contour;
-                };
-                let point = point!(flag);
-                if flag & ON_CURVE != 0 {
-                    put(out, Command::Quad(map(c), map(point)));
-                    break;
-                }
-                put(out, Command::Quad(map(c), midway(c, point)));
-                c = point;
+            if ok.is_none() {
+                return (None, emit.finish());
             }
-        }
-        put(out, Command::Close);
-    }
-    Some(long)
-}
-
-/// Direct-flattening counterpart of [`draw_streams`]: decodes contours from
-/// `bytes` and streams mapped raster-unit commands straight into `emit`.
-/// O(p + s) for p points and s flattened samples.
-#[inline(always)]
-fn draw_streams_flatten<const F32_SUMS: bool, B: StreamPair, E: FlattenEmit>(
-    mut bytes: B,
-    shift: i32,
-    flags: &[u8],
-    ends: &[usize],
-    buffer: &mut Vec<Point>,
-    emit: &mut E,
-) -> Option<()> {
-    let mut long = [0.0f32; 2];
-    let (mut sums, mut kept) = ([0i32; 2], [shift as f32, 0.0]);
-    macro_rules! point {
-        ($flag:expr) => {{
             if F32_SUMS {
-                deltas(&mut bytes, $flag, &mut long, &mut kept)?;
                 kept
             } else {
-                deltas(&mut bytes, $flag, &mut long, &mut sums)?;
                 [sums[0] as f32 + shift as f32, sums[1] as f32]
             }
         }};
@@ -1617,14 +1561,16 @@ fn draw_streams_flatten<const F32_SUMS: bool, B: StreamPair, E: FlattenEmit>(
             for &flag in on {
                 buffer.push(point!(flag));
             }
-            draw_contour_flatten(buffer, on, emit);
+            draw_contour(buffer, on, &mut emit);
             continue;
         }
         let first = point!(first);
         let start = emit.map_point(first);
         emit.move_to(start);
         let mut rest = rest.iter();
+        // Each state, a control point pending or none, runs its own loop.
         'contour: loop {
+            // None pending: on-curve points draw lines until an off-curve one.
             let mut c = loop {
                 let Some(&flag) = rest.next() else {
                     emit.line_to(start);
@@ -1636,6 +1582,7 @@ fn draw_streams_flatten<const F32_SUMS: bool, B: StreamPair, E: FlattenEmit>(
                 }
                 emit.line_to(emit.map_point(point));
             };
+            // An off-curve point pending: the next point ends its curve.
             loop {
                 let Some(&flag) = rest.next() else {
                     emit.quad_to(emit.map_point(c), start);
@@ -1652,70 +1599,33 @@ fn draw_streams_flatten<const F32_SUMS: bool, B: StreamPair, E: FlattenEmit>(
         }
         emit.close();
     }
-    Some(())
+    (E::TRACK_LONG.then_some(long), emit.finish())
 }
 
-/// Draws the contour of `points`, each with its flag in `on`, into `out`:
+/// Draws the contour of `points`, each with its flag in `on`, into `emit`:
 /// quadratic curves through each off-curve point, with an on-curve point
 /// implied midway between two off-curve points, starting at the first
 /// on-curve point, or at the midpoint of the last and first points of a
-/// contour that has none. Each point is mapped by `mapping` as it is
-/// drawn, unless `KEPT`, when the mapping keeps every point
-/// ([`Mapping::keeps`]), whose mapped points are then the points
-/// themselves; each implied point is mapped from the midpoint of the
-/// points it lies between, as drawing it through the pen maps it. O(p)
-/// for p points.
+/// contour that has none. O(p) for command slots, O(p + min(s, limit)) for a
+/// flattening sink with s sampled points.
 #[inline(always)]
-fn draw_contour<const KEPT: bool>(
-    points: &[Point],
-    on: &[u8],
-    mapping: &Mapping,
-    out: &mut std::slice::IterMut<Command>,
-) {
+fn draw_contour<E: Emit>(points: &[Point], on: &[u8], emit: &mut E) {
     let Some(&last) = points.last() else {
         return;
     };
     match on.iter().position(|&flag| flag & ON_CURVE != 0) {
         // From an on-curve start the walk ends back at it.
         Some(first) => {
-            let p = points[first];
-            put(out, Command::Move(if KEPT { p } else { mapping.map(p) }));
-            let (after, upto) = (first + 1.., ..=first);
-            let control = walk::<KEPT>((&points[after.clone()], &on[after]), None, mapping, out);
-            walk::<KEPT>((&points[upto], &on[upto]), control, mapping, out);
-        }
-        // From an implied one it takes every point once and curves back
-        // after.
-        None => {
-            let origin = implied::<KEPT>(mapping, last, points[0]);
-            put(out, Command::Move(origin));
-            let control = walk::<KEPT>((points, on), None, mapping, out);
-            if let Some((_, c)) = control {
-                put(out, Command::Quad(c, origin));
-            }
-        }
-    }
-    put(out, Command::Close);
-}
-
-/// Direct-flattening counterpart of [`draw_contour`]. O(p + s) for p points
-/// and s flattened samples.
-#[inline(always)]
-fn draw_contour_flatten<E: FlattenEmit>(points: &[Point], on: &[u8], emit: &mut E) {
-    let Some(&last) = points.last() else {
-        return;
-    };
-    match on.iter().position(|&flag| flag & ON_CURVE != 0) {
-        Some(first) => {
             emit.move_to(emit.map_point(points[first]));
             let (after, upto) = (first + 1.., ..=first);
-            let control = walk_flatten((&points[after.clone()], &on[after]), None, emit);
-            walk_flatten((&points[upto], &on[upto]), control, emit);
+            let control = walk((&points[after.clone()], &on[after]), None, emit);
+            walk((&points[upto], &on[upto]), control, emit);
         }
+        // From an implied one it takes every point once and curves back after.
         None => {
             let origin = emit.map_mid(last, points[0]);
             emit.move_to(origin);
-            let control = walk_flatten((points, on), None, emit);
+            let control = walk((points, on), None, emit);
             if let Some((_, c)) = control {
                 emit.quad_to(c, origin);
             }
@@ -1724,129 +1634,25 @@ fn draw_contour_flatten<E: FlattenEmit>(points: &[Point], on: &[u8], emit: &mut 
     emit.close();
 }
 
-/// Writes `command` into the next of the reserved slots `out`, each of
-/// its points coordinate by coordinate into a command of its kind: a
-/// point copied whole is first packed into one 64-bit integer, some four
-/// instructions more for each. O(1).
-#[inline(always)]
-fn put(out: &mut std::slice::IterMut<Command>, command: Command) {
-    let Some(slot) = out.next() else {
-        return;
-    };
-    let set = |to: &mut Point, [x, y]: Point| {
-        to[0] = x;
-        to[1] = y;
-    };
-    match command {
-        Command::Move(p) => {
-            *slot = Command::Move([0.0; 2]);
-            if let Command::Move(to) = slot {
-                set(to, p);
-            }
-        }
-        Command::Line(p) => {
-            *slot = Command::Line([0.0; 2]);
-            if let Command::Line(to) = slot {
-                set(to, p);
-            }
-        }
-        Command::Quad(c, p) => {
-            *slot = Command::Quad([0.0; 2], [0.0; 2]);
-            if let Command::Quad(to_c, to) = slot {
-                set(to_c, c);
-                set(to, p);
-            }
-        }
-        Command::Cubic(c0, c1, p) => {
-            *slot = Command::Cubic([0.0; 2], [0.0; 2], [0.0; 2]);
-            if let Command::Cubic(to_c0, to_c1, to) = slot {
-                set(to_c0, c0);
-                set(to_c1, c1);
-                set(to, p);
-            }
-        }
-        Command::Close => *slot = Command::Close,
-    }
-}
-
 /// The midpoint of `a` and `b`. O(1).
 fn mid(a: Point, b: Point) -> Point {
     [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
 }
 
-/// The point implied between `a` and `b`, their midpoint under `mapping`;
-/// when the mapping keeps them (`KEPT`), it keeps their midpoint too,
-/// which lies within the limit, and maps it to itself plus 0. O(1).
+/// Draws `points`, each with its flag, after `control`, the off-curve point
+/// pending before them with its mapped coordinate, and returns the one
+/// pending after them. O(p) for command slots, O(p + min(s, limit)) for a
+/// flattening sink with s sampled points.
 #[inline(always)]
-fn implied<const KEPT: bool>(mapping: &Mapping, a: Point, b: Point) -> Point {
-    let [x, y] = mid(a, b);
-    if KEPT {
-        [x + 0.0, y + 0.0]
-    } else {
-        mapping.map([x, y])
-    }
-}
-
-/// Draws `points`, each with its flag, after `control`, the off-curve
-/// point pending before them with its mapped point, and returns the one
-/// pending after them; `KEPT` as for [`draw_contour`]. It runs a loop for
-/// each state, with a point pending or without, so each takes its own
-/// branches. O(p).
-#[inline(always)]
-fn walk<const KEPT: bool>(
+fn walk<E: Emit>(
     (points, on): (&[Point], &[u8]),
-    control: Option<(Point, Point)>,
-    mapping: &Mapping,
-    out: &mut std::slice::IterMut<Command>,
-) -> Option<(Point, Point)> {
+    control: Option<(Point, E::Coord)>,
+    emit: &mut E,
+) -> Option<(Point, E::Coord)> {
     let mut rest = points.iter().zip(on);
-    let mut next = || {
-        rest.next().map(|(&point, &flag)| {
-            let mapped = if KEPT { point } else { mapping.map(point) };
-            (point, mapped, flag)
-        })
-    };
     let mut pending = control;
     loop {
         // An off-curve point pending: the next point ends its curve.
-        if let Some((mut c_point, mut c)) = pending {
-            loop {
-                let Some((point, p, flag)) = next() else {
-                    return Some((c_point, c));
-                };
-                if flag & ON_CURVE != 0 {
-                    put(out, Command::Quad(c, p));
-                    break;
-                }
-                put(
-                    out,
-                    Command::Quad(c, implied::<KEPT>(mapping, c_point, point)),
-                );
-                (c_point, c) = (point, p);
-            }
-        }
-        // None pending: on-curve points draw lines until an off-curve one.
-        pending = loop {
-            let (point, p, flag) = next()?;
-            if flag & ON_CURVE == 0 {
-                break Some((point, p));
-            }
-            put(out, Command::Line(p));
-        };
-    }
-}
-
-/// Direct-flattening counterpart of [`walk`]. O(p + s) for p points and s
-/// flattened samples.
-#[inline(always)]
-fn walk_flatten<E: FlattenEmit>(
-    (points, on): (&[Point], &[u8]),
-    control: Option<(Point, [f64; 2])>,
-    emit: &mut E,
-) -> Option<(Point, [f64; 2])> {
-    let mut rest = points.iter().zip(on);
-    let mut pending = control;
-    loop {
         if let Some((mut c_point, mut c)) = pending {
             loop {
                 let Some((&point, &flag)) = rest.next() else {
@@ -1861,6 +1667,7 @@ fn walk_flatten<E: FlattenEmit>(
                 (c_point, c) = (point, p);
             }
         }
+        // None pending: on-curve points draw lines until an off-curve one.
         pending = loop {
             let (&point, &flag) = rest.next()?;
             let p = emit.map_point(point);
