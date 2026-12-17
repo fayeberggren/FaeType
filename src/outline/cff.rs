@@ -140,8 +140,21 @@ pub(crate) fn outline_flatten(
     }
 }
 
+/// Hardware-min/max helpers for finite/non-NaN bounds: when `b` is never NaN,
+/// a NaN `a` compares false and leaves `b` unchanged. O(1).
+#[inline(always)]
+fn fmin(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+#[inline(always)]
+fn fmax(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
 /// Runs CFF (`CFF2 = false`) or CFF2 (`CFF2 = true`) decoding into `pen`,
-/// collecting stem hints into `hints`. O(min(o + w, limit) + sink cost).
+/// collecting stem hints into `hints`. O(min(o + w, limit)) for [`Pen`],
+/// O(min(o + w, limit) + min(s, flatten_limit)) for [`FlattenPen`] sampling
+/// s points.
 fn outline_with<const CFF2: bool, S: Sink>(
     source: &Source,
     glyph: u16,
@@ -160,13 +173,13 @@ fn outline_with<const CFF2: bool, S: Sink>(
     machine.pen.close();
     if !valid || machine.hints.stems.len() > MAX_STEMS {
         machine.hints.clear();
-    } else if bounds[0] <= bounds[2] {
+    } else if !machine.hints.stems.is_empty() && bounds[0] <= bounds[2] {
         let [x0, y0, x1, y1] = bounds;
         for stem in &mut machine.hints.stems {
             let (low, high) = if stem.horizontal { (y0, y1) } else { (x0, x1) };
-            stem.position = stem.position.clamp(low, high);
+            stem.position = fmin(fmax(stem.position, low), high);
             if stem.width >= 0.0 {
-                stem.width = stem.width.min(high - stem.position);
+                stem.width = fmin(stem.width, high - stem.position);
             }
         }
     }
@@ -174,6 +187,52 @@ fn outline_with<const CFF2: bool, S: Sink>(
         kind: if CFF2 { Kind::Cff2 } else { Kind::Cff },
         overlap_flag: false,
     })
+}
+
+/// Sentinel empty glyph bounding box (`bounds[0] > bounds[2]`).
+const EMPTY_BOUNDS: [f32; 4] = [
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    f32::NEG_INFINITY,
+];
+
+/// Precomputed 2-byte offset fast-lookup view of a subroutine INDEX.
+#[derive(Clone, Copy)]
+struct Subrs<'a> {
+    pairs: &'a [u8],
+    base: usize,
+    bias: i32,
+}
+
+impl<'a> Subrs<'a> {
+    /// Builds a fast-lookup view of `index` within `data`. O(1).
+    #[inline(always)]
+    fn new(index: Option<&Index>, data: &'a [u8]) -> Self {
+        let (pairs, base, count) = index.map_or((&[][..], 0, 0), |idx| idx.offsets_2(data));
+        Self {
+            pairs,
+            base,
+            bias: bias(count),
+        }
+    }
+
+    /// Resolves a biased subroutine index from a 2-byte offset INDEX, or
+    /// `None` to fall back to [`resolve_subr_range`]. O(1).
+    #[inline(always)]
+    fn range_fast(&self, raw_index: i32, data_len: usize) -> Option<(u32, u32)> {
+        let n = raw_index.wrapping_add(self.bias);
+        if n < 0 {
+            return None;
+        }
+        let at = (n as usize) * 2;
+        let pair = self.pairs.get(at..at + 4)?;
+        let word = u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]);
+        let (start, sub_end) = ((word >> 16) as usize, (word & 0xffff) as usize);
+        let abs_end = self.base + sub_end;
+        (start != 0 && sub_end >= start && abs_end <= data_len)
+            .then_some(((self.base + start) as u32, abs_end as u32))
+    }
 }
 
 /// A subroutine's bias, by its INDEX's count. O(1).
@@ -380,25 +439,25 @@ fn remove_first(values: &mut [f32], len: usize) -> usize {
     len - 1
 }
 
-/// Converts a 16.16 fixed-point operand (`255`) out of line so the constant
-/// `1.0 / 65536.0` is not kept live in an XMM register across the interpreter
-/// loop. O(1).
+/// Converts a 16.16 fixed-point operand (`255`) to `f32`. Cold path kept out
+/// of line from the main interpreter loop. O(1).
 #[cold]
 #[inline(never)]
 fn decode_fixed(bytes: [u8; 4]) -> f32 {
     i32::from_be_bytes(bytes) as f32 / 65536.0
 }
 
-/// Converts a non-1-byte `blend` operand count out of line so `f32 -> usize`
-/// clamping constants do not occupy XMM registers in `run_inner`. O(1).
+/// Converts a non-1-byte `blend` operand count to `usize`, clamping negative
+/// values to 0. Cold path kept out of line from the main interpreter loop.
+/// O(1).
 #[cold]
 #[inline(never)]
 fn blend_count_f32(raw: f32) -> usize {
     raw.max(0.0) as usize
 }
 
-/// Converts a `vsindex` operand out of line so `65535.0` does not occupy an
-/// XMM register in `run_inner`. O(1).
+/// Converts a `vsindex` operand to `u16`, clamping to `0..=65535`. Cold path
+/// kept out of line from the main interpreter loop. O(1).
 #[cold]
 #[inline(never)]
 fn vsindex_f32(raw: f32) -> u16 {
@@ -467,12 +526,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
             blend_scalars,
             blend_active: [(0, 0.0); 4],
             in_seac: false,
-            bounds: [
-                f32::INFINITY,
-                f32::INFINITY,
-                f32::NEG_INFINITY,
-                f32::NEG_INFINITY,
-            ],
+            bounds: EMPTY_BOUNDS,
         };
         machine.cap = machine.cap();
         machine.select(glyph)?;
@@ -556,18 +610,12 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         }
     }
 
-    /// Takes `p`, in the charstring's units, into the bounds of the points
-    /// drawn, where `seac` moves its accent by the pen's offset. O(1).
+    /// Takes `(x, y)` into the bounds of the points drawn in the current
+    /// charstring (`seac` shifts its accent's bounds separately). O(1).
     #[inline(always)]
-    fn grow(&mut self, p: Point) {
-        let offset = self.pen.offset();
-        let [x, y] = [p[0] + offset[0], p[1] + offset[1]];
-        self.bounds = [
-            self.bounds[0].min(x),
-            self.bounds[1].min(y),
-            self.bounds[2].max(x),
-            self.bounds[3].max(y),
-        ];
+    fn grow_xy(&mut self, x: f32, y: f32) {
+        let [x0, y0, x1, y1] = self.bounds;
+        self.bounds = [fmin(x, x0), fmin(y, y0), fmax(x, x1), fmax(y, y1)];
     }
 
     #[inline(always)]
@@ -575,9 +623,9 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         let x = self.point[0] + dx;
         let y = self.point[1] + dy;
         self.point = [x, y];
+        self.grow_xy(x, y);
         self.pen.move_to(x, y);
         self.open = true;
-        self.grow(self.point);
     }
 
     /// Opens a contour at the current point if none is open. O(1).
@@ -594,16 +642,21 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         let x = self.point[0] + dx;
         let y = self.point[1] + dy;
         self.point = [x, y];
+        self.grow_xy(x, y);
         self.pen.line_to(x, y);
-        self.grow(self.point);
     }
 
+    /// Emits a relative cubic curve, opening a contour if needed. O(1) for
+    /// [`Pen`], O(min(s, limit)) for [`FlattenPen`] sampling s pieces.
     #[inline(always)]
     fn curve_by(&mut self, d: [f32; 6]) {
         self.ensure_open();
         self.curve_by_open(d);
     }
 
+    /// Emits a relative cubic curve on an already-open contour and expands
+    /// `self.bounds` over its control and end points before invoking the sink.
+    /// O(1) for [`Pen`], O(min(s, limit)) for [`FlattenPen`] sampling s pieces.
     #[inline(always)]
     fn curve_by_open(&mut self, d: [f32; 6]) {
         let [x, y] = self.point;
@@ -613,11 +666,11 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         let c1y = c0y + d[3];
         let ex = c1x + d[4];
         let ey = c1y + d[5];
-        self.pen.cubic_to(c0x, c0y, c1x, c1y, ex, ey);
         self.point = [ex, ey];
-        self.grow([c0x, c0y]);
-        self.grow([c1x, c1y]);
-        self.grow([ex, ey]);
+        self.grow_xy(c0x, c0y);
+        self.grow_xy(c1x, c1y);
+        self.grow_xy(ex, ey);
+        self.pen.cubic_to(c0x, c0y, c1x, c1y, ex, ey);
     }
 
     #[inline(always)]
@@ -631,7 +684,6 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     /// Records the stems of the operands, horizontal ones for `hstem`.
     /// Clears the stack conceptually (caller resets `stack_len = 0`).
     /// O(s) for s operands.
-    #[cold]
     #[inline(never)]
     fn stems(&mut self, values: &mut [f32], stack_len: usize, horizontal: bool) {
         let stack_len = self.width(values, stack_len, 0, true);
@@ -694,7 +746,6 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     /// Handles `hintmask` (19) and `cntrmask` (20), returning the updated
     /// table offset after the mask. Caller resets `stack_len = 0`.
     /// O(s + m) for s implied vstem operands and m mask bytes.
-    #[cold]
     #[inline(never)]
     fn hintmask<const CFF2: bool>(
         &mut self,
@@ -726,7 +777,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
 
     /// Executes a `blend` operator of `n` values on `values[..stack_len]`,
     /// returning the updated `(stack_len, rem)`. Out of line so `run_inner`
-    /// keeps zero blend state or XMM registers live in its main loop.
+    /// keeps variation blending isolated from the main decode loop.
     /// O(n × k) for k regions.
     #[inline(never)]
     fn do_blend(
@@ -783,31 +834,38 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         Ok((base + n, rem))
     }
 
-    /// Resolves a local subroutine operand on the cold path (`size != 2`,
-    /// absent local subrs, out of range, or non-1-byte operand). O(1).
-    #[cold]
-    #[inline(never)]
-    fn call_local_cold(&self, raw_index: i32) -> Result<(usize, usize)> {
-        resolve_subr_range(
-            self.local.as_ref().map(|(idx, _)| idx),
-            self.source.data,
-            raw_index,
-        )
+    /// Resolves a local (`LOCAL = true`) or global (`LOCAL = false`)
+    /// subroutine call at biased `raw_index` under `depth`, checking nesting
+    /// depth, trying the 2-byte offset fast path when `use_fast` is true, and
+    /// falling back to [`resolve_subr_range`] otherwise. O(1).
+    #[inline(always)]
+    fn call_subr<const LOCAL: bool>(
+        &self,
+        fast: &Subrs<'_>,
+        raw_index: i32,
+        depth: usize,
+        use_fast: bool,
+    ) -> Result<(u32, u32)> {
+        if depth >= MAX_SUBR_DEPTH as usize {
+            return Err(Error::Limit("subroutine nesting"));
+        }
+        if use_fast {
+            if let Some(range) = fast.range_fast(raw_index, self.source.data.len()) {
+                return Ok(range);
+            }
+        }
+        let index = if LOCAL {
+            self.local.as_ref().map(|(idx, _)| idx)
+        } else {
+            Some(&self.source.cff.global_subrs)
+        };
+        let (s, e) = resolve_subr_range(index, self.source.data, raw_index)?;
+        Ok((s as u32, e as u32))
     }
 
-    /// Resolves a global subroutine operand on the cold path. O(1).
-    #[cold]
-    #[inline(never)]
-    fn call_global_cold(&self, raw_index: i32) -> Result<(usize, usize)> {
-        resolve_subr_range(
-            Some(&self.source.cff.global_subrs),
-            self.source.data,
-            raw_index,
-        )
-    }
-
-    /// A path operator `op` (other than a move) over `args`. O(a) for its
-    /// a operands.
+    /// A path operator `op` (other than a move) over `args`. O(a) for [`Pen`],
+    /// O(a + min(s, limit)) for [`FlattenPen`] sampling s curve pieces across
+    /// its a operands.
     #[inline(never)]
     fn path(&mut self, op: u8, args: &[f32]) {
         match op {
@@ -914,7 +972,8 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     }
 
     /// The escaped operator `12 op` over `s`, its operands: a flex as its
-    /// two curves. O(1).
+    /// two curves. O(1) for [`Pen`], O(min(p, limit)) for [`FlattenPen`]
+    /// sampling p curve pieces.
     #[cold]
     #[inline(never)]
     fn escape(&mut self, op: u8, s: &[f32]) -> Result<()> {
@@ -954,7 +1013,8 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     /// into the whole table lets even short subroutines decode one-byte number
     /// runs in one fixed 8-byte SIMD step whenever
     /// `pos < data.len().saturating_sub(7)`, `stack_len <= stack_cap - 8`, and
-    /// `rem >= 9`. O(o + w) for its o operations and w blend/seac work units.
+    /// `rem >= 9`. O(min(o + w, limit)) for [`Pen`], O(min(o + w, limit) +
+    /// min(s, flatten_limit)) for [`FlattenPen`] sampling s points.
     #[inline(never)]
     fn run_inner<const CFF2: bool>(
         &mut self,
@@ -974,19 +1034,8 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         let mut depth = 0usize;
         let mut stack_len = 0usize;
         let mut rem = self.cap.saturating_sub(self.ops);
-        let (local_pairs, local_base, local_count) = match &self.local {
-            Some((idx, _)) => idx.offsets_2(data),
-            None => (&[][..], 0, 0),
-        };
-        let local_bias = bias(local_count);
-        let local_bias_139 = local_bias - 139;
-        let (global_pairs, global_base, global_count) = if !CFF2 {
-            self.source.cff.global_subrs.offsets_2(data)
-        } else {
-            (&[][..], 0, 0)
-        };
-        let global_bias = bias(global_count);
-        let global_bias_139 = global_bias - 139;
+        let local_subrs = Subrs::new(self.local.as_ref().map(|(idx, _)| idx), data);
+        let global_subrs = Subrs::new((!CFF2).then_some(&self.source.cff.global_subrs), data);
         let truncated = Error::Malformed("charstring truncated");
 
         let result: Result<()> = 'run: loop {
@@ -1022,42 +1071,23 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                             let stopped = chunk[decoded];
                             if decoded > 0 {
                                 let prev = chunk[decoded - 1];
-                                if stopped == 10 {
+                                if stopped == 10 || (!CFF2 && stopped == 29) {
                                     stack_len += decoded - 1;
-                                    if depth >= MAX_SUBR_DEPTH as usize {
-                                        break 'run Err(Error::Limit("subroutine nesting"));
-                                    }
-                                    let n = i32::from(prev) + local_bias_139;
-                                    if n >= 0 {
-                                        let at = (n as usize) * 2;
-                                        if let Some(pair) = local_pairs.get(at..at + 4) {
-                                            let word = u32::from_be_bytes([
-                                                pair[0], pair[1], pair[2], pair[3],
-                                            ]);
-                                            let start = (word >> 16) as usize;
-                                            let sub_end = (word & 0xffff) as usize;
-                                            let abs_end = local_base + sub_end;
-                                            if start != 0
-                                                && sub_end >= start
-                                                && abs_end <= data.len()
-                                            {
-                                                frames[depth & 15] = (pos, end);
-                                                depth += 1;
-                                                pos = (local_base + start) as u32;
-                                                end = abs_end as u32;
-                                                continue 'run;
-                                            }
-                                        }
-                                    }
-                                    let (s, e) = match self.call_local_cold(i32::from(prev) - 139) {
-                                        Ok(r) => r,
-                                        Err(e) => break 'run Err(e),
+                                    let raw = i32::from(prev) - 139;
+                                    let range = if stopped == 10 {
+                                        self.call_subr::<true>(&local_subrs, raw, depth, true)
+                                    } else {
+                                        self.call_subr::<false>(&global_subrs, raw, depth, true)
                                     };
-                                    frames[depth & 15] = (pos, end);
-                                    depth += 1;
-                                    pos = s as u32;
-                                    end = e as u32;
-                                    continue 'run;
+                                    match range {
+                                        Ok((s, e)) => {
+                                            frames[depth & 15] = (pos, end);
+                                            depth += 1;
+                                            (pos, end) = (s, e);
+                                            continue 'run;
+                                        }
+                                        Err(e) => break 'run Err(e),
+                                    }
                                 }
                                 if CFF2 && stopped == 16 {
                                     stack_len += decoded - 1;
@@ -1069,44 +1099,6 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                                         }
                                         Err(e) => break 'run Err(e),
                                     }
-                                    continue 'run;
-                                }
-                                if !CFF2 && stopped == 29 {
-                                    stack_len += decoded - 1;
-                                    if depth >= MAX_SUBR_DEPTH as usize {
-                                        break 'run Err(Error::Limit("subroutine nesting"));
-                                    }
-                                    let n = i32::from(prev) + global_bias_139;
-                                    if n >= 0 {
-                                        let at = (n as usize) * 2;
-                                        if let Some(pair) = global_pairs.get(at..at + 4) {
-                                            let word = u32::from_be_bytes([
-                                                pair[0], pair[1], pair[2], pair[3],
-                                            ]);
-                                            let start = (word >> 16) as usize;
-                                            let sub_end = (word & 0xffff) as usize;
-                                            let abs_end = global_base + sub_end;
-                                            if start != 0
-                                                && sub_end >= start
-                                                && abs_end <= data.len()
-                                            {
-                                                frames[depth & 15] = (pos, end);
-                                                depth += 1;
-                                                pos = (global_base + start) as u32;
-                                                end = abs_end as u32;
-                                                continue 'run;
-                                            }
-                                        }
-                                    }
-                                    let (s, e) = match self.call_global_cold(i32::from(prev) - 139)
-                                    {
-                                        Ok(r) => r,
-                                        Err(e) => break 'run Err(e),
-                                    };
-                                    frames[depth & 15] = (pos, end);
-                                    depth += 1;
-                                    pos = s as u32;
-                                    end = e as u32;
                                     continue 'run;
                                 }
                                 stack_len += decoded;
@@ -1190,79 +1182,25 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     values[stack_len] = decode_fixed(bytes);
                     stack_len += 1;
                 }
-                10 => {
+                10 | 29 => {
                     if stack_len == 0 {
                         break 'run Err(Error::Malformed("callsubr without an index"));
                     }
                     stack_len -= 1;
                     let raw = values[stack_len] as i32;
-                    if depth >= MAX_SUBR_DEPTH as usize {
-                        break 'run Err(Error::Limit("subroutine nesting"));
-                    }
-                    if !CFF2 {
-                        let n = raw.wrapping_add(local_bias);
-                        if n >= 0 {
-                            let at = (n as usize) * 2;
-                            if let Some(pair) = local_pairs.get(at..at + 4) {
-                                let word = u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]);
-                                let start = (word >> 16) as usize;
-                                let sub_end = (word & 0xffff) as usize;
-                                let abs_end = local_base + sub_end;
-                                if start != 0 && sub_end >= start && abs_end <= data.len() {
-                                    frames[depth & 15] = (pos, end);
-                                    depth += 1;
-                                    pos = (local_base + start) as u32;
-                                    end = abs_end as u32;
-                                    continue 'run;
-                                }
-                            }
-                        }
-                    }
-                    let (s, e) = match self.call_local_cold(raw) {
-                        Ok(r) => r,
-                        Err(e) => break 'run Err(e),
+                    let range = if b0 == 10 {
+                        self.call_subr::<true>(&local_subrs, raw, depth, !CFF2)
+                    } else {
+                        self.call_subr::<false>(&global_subrs, raw, depth, !CFF2)
                     };
-                    frames[depth & 15] = (pos, end);
-                    depth += 1;
-                    pos = s as u32;
-                    end = e as u32;
-                }
-                29 => {
-                    if stack_len == 0 {
-                        break 'run Err(Error::Malformed("callsubr without an index"));
-                    }
-                    stack_len -= 1;
-                    let raw = values[stack_len] as i32;
-                    if depth >= MAX_SUBR_DEPTH as usize {
-                        break 'run Err(Error::Limit("subroutine nesting"));
-                    }
-                    if !CFF2 {
-                        let n = raw.wrapping_add(global_bias);
-                        if n >= 0 {
-                            let at = (n as usize) * 2;
-                            if let Some(pair) = global_pairs.get(at..at + 4) {
-                                let word = u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]);
-                                let start = (word >> 16) as usize;
-                                let sub_end = (word & 0xffff) as usize;
-                                let abs_end = global_base + sub_end;
-                                if start != 0 && sub_end >= start && abs_end <= data.len() {
-                                    frames[depth & 15] = (pos, end);
-                                    depth += 1;
-                                    pos = (global_base + start) as u32;
-                                    end = abs_end as u32;
-                                    continue 'run;
-                                }
-                            }
+                    match range {
+                        Ok((s, e)) => {
+                            frames[depth & 15] = (pos, end);
+                            depth += 1;
+                            (pos, end) = (s, e);
                         }
-                    }
-                    let (s, e) = match self.call_global_cold(raw) {
-                        Ok(r) => r,
                         Err(e) => break 'run Err(e),
-                    };
-                    frames[depth & 15] = (pos, end);
-                    depth += 1;
-                    pos = s as u32;
-                    end = e as u32;
+                    }
                 }
                 16 if CFF2 => {
                     if stack_len == 0 {
@@ -1423,17 +1361,30 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         let (base, accent) = (code(bchar)?, code(achar)?);
         self.close();
         let saved = (self.local, self.vsindex, self.width_done, self.stems);
+        let mut merged = self.bounds;
         self.in_seac = true;
         for (glyph, offset) in [(base, [0.0, 0.0]), (accent, [adx, ady])] {
             self.select(glyph)?;
             self.point = [0.0, 0.0];
             self.width_done = false;
             self.stems = 0;
+            self.bounds = EMPTY_BOUNDS;
             self.pen.set_offset(offset);
             let (pos, end) = self.source.cff.charstring_range(self.source.data, glyph)?;
             self.run_inner::<false>(values, pos, end)?;
             self.close();
+            if self.bounds[0] <= self.bounds[2] {
+                let [x0, y0, x1, y1] = self.bounds;
+                let [ox, oy] = offset;
+                merged = [
+                    merged[0].min(x0 + ox),
+                    merged[1].min(y0 + oy),
+                    merged[2].max(x1 + ox),
+                    merged[3].max(y1 + oy),
+                ];
+            }
         }
+        self.bounds = merged;
         self.pen.set_offset([0.0, 0.0]);
         (self.local, self.vsindex, self.width_done, self.stems) = saved;
         self.in_seac = false;

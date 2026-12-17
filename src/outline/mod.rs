@@ -276,21 +276,25 @@ impl<'a> Pen<'a> {
 /// recording [`Command`]s or a [`FlattenPen`] streaming directly into
 /// [`Polygons`](super::flatten::Polygons).
 pub(crate) trait Sink {
-    fn offset(&self) -> Point;
+    /// Sets the font-unit offset applied to subsequent points (used by `seac`).
+    /// O(1).
     fn set_offset(&mut self, offset: Point);
+    /// Number of commands emitted so far, matching [`Pen::len`] so `hintmask`
+    /// command indices agree across sinks. O(1).
     fn len(&self) -> usize;
+    /// Closes any open contour and starts a new contour at `(x, y)`. O(1).
     fn move_to(&mut self, x: f32, y: f32);
+    /// Appends a line segment to `(x, y)`. O(1).
     fn line_to(&mut self, x: f32, y: f32);
+    /// Appends a cubic curve through `(c0x, c0y)` and `(c1x, c1y)` to
+    /// `(px, py)`. O(1) for [`Pen`], O(min(s, limit)) for [`FlattenPen`]
+    /// sampling s pieces within its point limit.
     fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32);
+    /// Closes the current contour if one is open. O(1).
     fn close(&mut self);
 }
 
 impl Sink for Pen<'_> {
-    #[inline(always)]
-    fn offset(&self) -> Point {
-        self.mapping.offset
-    }
-
     #[inline(always)]
     fn set_offset(&mut self, offset: Point) {
         self.mapping.offset = offset;
@@ -520,11 +524,6 @@ impl<'a, const Q16: bool> FlattenPen<'a, Q16> {
 }
 
 impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
-    #[inline(always)]
-    fn offset(&self) -> Point {
-        self.map.mapping.offset
-    }
-
     #[inline(always)]
     fn set_offset(&mut self, offset: Point) {
         self.map.mapping.offset = offset;
