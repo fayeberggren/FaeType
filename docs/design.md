@@ -1194,7 +1194,7 @@ decodes (`jpeg::extent`). A JPEG whose scans code more than 48 blocks for
 every 64 of its padded pixels, twice the most any encoder measured codes
 ([Codecs](codecs.md)), fails before it decodes and counts only its
 reading, so decoding a JPEG counts at most 4 units a padded pixel. Of the
-inputs measured, a unit retires at most about 670 instructions: 668 a pixel
+inputs measured, a unit retires at most about 670 instructions: 668 a unit
 of a flat 16-bit interlaced PNG whose `cHRM` primaries convert through a
 matrix, which encodes each channel through a table, and else at most about
 600 (558 a byte of empty deflate blocks, 586 a pixel of a flat 16-bit
