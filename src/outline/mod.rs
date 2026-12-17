@@ -272,20 +272,34 @@ impl<'a> Pen<'a> {
     }
 }
 
-/// Destination for decoded CFF/CFF2 outline commands: either a [`Pen`]
-/// recording [`Command`]s or a [`FlattenPen`] streaming directly into
+/// Destination for decoded outline commands (`glyf`, `CFF `, `CFF2`): either a
+/// [`Pen`] (or `glyf`'s pre-reserved command slots) recording [`Command`]s, or
+/// a [`FlattenPen`] streaming mapped points straight into
 /// [`Polygons`](super::flatten::Polygons).
 pub(crate) trait Sink {
     /// Sets the font-unit offset applied to subsequent points (used by `seac`).
     /// O(1).
-    fn set_offset(&mut self, offset: Point);
+    fn set_offset(&mut self, _offset: Point) {}
     /// Number of commands emitted so far, matching [`Pen::len`] so `hintmask`
     /// command indices agree across sinks. O(1).
-    fn len(&self) -> usize;
+    fn len(&self) -> usize {
+        0
+    }
+    /// Midpoint of `(ax, ay)` and `(bx, by)` in font units; identity-kept
+    /// command slots add `+ 0.0` to match [`Mapping::map`]'s canonical zero.
+    /// O(1).
+    #[inline(always)]
+    fn implied_mid(&self, ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32) {
+        ((ax + bx) * 0.5, (ay + by) * 0.5)
+    }
     /// Closes any open contour and starts a new contour at `(x, y)`. O(1).
     fn move_to(&mut self, x: f32, y: f32);
     /// Appends a line segment to `(x, y)`. O(1).
     fn line_to(&mut self, x: f32, y: f32);
+    /// Appends a quadratic curve through `(cx, cy)` to `(px, py)`. O(1) for
+    /// [`Pen`], O(min(s, limit)) for [`FlattenPen`] sampling s pieces within
+    /// its point limit.
+    fn quad_to(&mut self, cx: f32, cy: f32, px: f32, py: f32);
     /// Appends a cubic curve through `(c0x, c0y)` and `(c1x, c1y)` to
     /// `(px, py)`. O(1) for [`Pen`], O(min(s, limit)) for [`FlattenPen`]
     /// sampling s pieces within its point limit.
@@ -316,6 +330,11 @@ impl Sink for Pen<'_> {
     }
 
     #[inline(always)]
+    fn quad_to(&mut self, cx: f32, cy: f32, px: f32, py: f32) {
+        Pen::quad_to(self, [cx, cy], [px, py]);
+    }
+
+    #[inline(always)]
     fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32) {
         Pen::cubic_to(self, [c0x, c0y], [c1x, c1y], [px, py]);
     }
@@ -335,7 +354,7 @@ const MIN_PREMULT: f32 = f32::from_bits((127 - 70) << 23);
 /// Clamps a guaranteed-finite coordinate to `[-limit, limit]` using the
 /// comparison polarity that maps directly to hardware `max`/`min`. O(1).
 #[inline(always)]
-pub(crate) fn clamp_finite(value: f32, limit: f32) -> f32 {
+fn clamp_finite(value: f32, limit: f32) -> f32 {
     let neg = -limit;
     let v = if value > neg { value } else { neg };
     if v < limit { v } else { limit }
@@ -406,12 +425,6 @@ impl FlattenMap {
         }
     }
 
-    /// The font-unit coordinate clamp limit (`16 * units_per_em`). O(1).
-    #[inline(always)]
-    pub(crate) fn limit(&self) -> f32 {
-        self.mapping.limit
-    }
-
     /// Maps a guaranteed-finite `p` under pre-multiplied raster-unit diagonal
     /// coefficients `[sx*256, sy*256, tx*256, ty*256]`. O(1).
     #[inline(always)]
@@ -422,22 +435,6 @@ impl FlattenMap {
         [
             f64::from(units[0] * x + units[2]),
             f64::from(units[1] * y + units[3]),
-        ]
-    }
-
-    /// Maps a guaranteed-finite `p` straight into clamped `f64` raster units
-    /// under diagonal, in-bounds, zero-offset assumptions without pre-multiply.
-    /// O(1).
-    #[inline(always)]
-    fn map_units_diag_finite(&self, [x, y]: Point) -> [f64; 2] {
-        let limit = self.mapping.limit;
-        let x = clamp_finite(x, limit);
-        let y = clamp_finite(y, limit);
-        let t = &self.mapping.transform;
-        let unit = f64::from(UNIT);
-        [
-            f64::from(t[0] * x + t[4]) * unit,
-            f64::from(t[3] * y + t[5]) * unit,
         ]
     }
 
@@ -474,25 +471,36 @@ impl FlattenMap {
     }
 }
 
-/// [`Sink`] that maps finite CFF/CFF2 outline commands directly into an owned
-/// [`Flattener`], skipping intermediate [`Command`] buffering. `Q16` is true
-/// for CFF1, whose coordinates are exact multiples of `2^-16` so
-/// pre-multiplied raster-unit diagonal coefficients preserve exact rounding.
-pub(crate) struct FlattenPen<'a, const Q16: bool> {
+/// [`Sink`] that maps outline commands (`glyf`, `CFF `, `CFF2`) straight into
+/// an owned [`Flattener`], skipping intermediate [`Command`] buffering.
+/// `PREMULT` is true when `map.premult_units` holds exact pre-multiplied
+/// diagonal raster-unit coefficients and coordinates are guaranteed finite
+/// multiples of `2^-16` (simple unvaried `glyf` and CFF1). `COUNT` is true
+/// for CFF/CFF2 (which track command indices for `hintmask` and `seac`
+/// offsets) and false for `glyf` (which needs neither).
+pub(crate) struct FlattenPen<'a, const PREMULT: bool, const COUNT: bool> {
     flattener: Flattener<'a>,
     map: FlattenMap,
+    units: [f32; 4],
     offset_zero: bool,
     commands: usize,
     open: bool,
 }
 
-impl<'a, const Q16: bool> FlattenPen<'a, Q16> {
-    /// Creates a direct-flattening pen owning `flattener` with `map`. O(1).
+impl<'a, const PREMULT: bool, const COUNT: bool> FlattenPen<'a, PREMULT, COUNT> {
+    /// Creates a direct-flattening pen owning `flattener` with `map`. When
+    /// `PREMULT` is true, `map.premult_units` must be `Some`. O(1).
     #[inline(always)]
     pub(crate) fn new(flattener: Flattener<'a>, map: FlattenMap) -> Self {
+        let units = if PREMULT {
+            map.premult_units.expect("PREMULT requires premult_units")
+        } else {
+            [0.0; 4]
+        };
         Self {
             flattener,
             map,
+            units,
             offset_zero: true,
             commands: 0,
             open: false,
@@ -506,28 +514,24 @@ impl<'a, const Q16: bool> FlattenPen<'a, Q16> {
         self.flattener.finish()
     }
 
-    /// Maps one finite CFF/CFF2 point into clamped `f64` raster units. O(1).
+    /// Maps one font-unit point into clamped `f64` raster units. O(1).
     #[inline(always)]
     fn map_point(&self, p: Point) -> [f64; 2] {
-        if self.offset_zero {
-            if Q16 {
-                if let Some(units) = self.map.premult_units {
-                    return self.map.map_units_premult(p, units);
-                }
-            }
-            if self.map.diagonal && self.map.in_bounds {
-                return self.map.map_units_diag_finite(p);
-            }
+        if PREMULT && (!COUNT || self.offset_zero) {
+            self.map.map_units_premult(p, self.units)
+        } else {
+            self.map.map_units(p)
         }
-        self.map.map_units_general(p)
     }
 }
 
-impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
+impl<const PREMULT: bool, const COUNT: bool> Sink for FlattenPen<'_, PREMULT, COUNT> {
     #[inline(always)]
     fn set_offset(&mut self, offset: Point) {
-        self.map.mapping.offset = offset;
-        self.offset_zero = offset == [0.0, 0.0];
+        if COUNT {
+            self.map.mapping.offset = offset;
+            self.offset_zero = offset == [0.0, 0.0];
+        }
     }
 
     #[inline(always)]
@@ -535,72 +539,49 @@ impl<const Q16: bool> Sink for FlattenPen<'_, Q16> {
         self.commands
     }
 
-    #[inline]
+    #[inline(always)]
     fn move_to(&mut self, x: f32, y: f32) {
-        self.commands += 1 + usize::from(self.open);
-        self.open = true;
+        if COUNT {
+            self.commands += 1 + usize::from(self.open);
+            self.open = true;
+        }
         let u = self.map_point([x, y]);
         self.flattener.move_to_units(u);
     }
 
-    #[inline]
+    #[inline(always)]
     fn line_to(&mut self, x: f32, y: f32) {
-        self.commands += 1;
+        if COUNT {
+            self.commands += 1;
+        }
         let u = self.map_point([x, y]);
         self.flattener.line_to_units(u);
     }
 
+    #[inline(always)]
+    fn quad_to(&mut self, cx: f32, cy: f32, px: f32, py: f32) {
+        if COUNT {
+            self.commands += 1;
+        }
+        let c = self.map_point([cx, cy]);
+        let p = self.map_point([px, py]);
+        self.flattener.quad_to_units(c, p);
+    }
+
     #[inline(never)]
     fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32) {
-        self.commands += 1;
-        let (c0, c1, p) = ([c0x, c0y], [c1x, c1y], [px, py]);
-        let (c0, c1, p) = if self.offset_zero {
-            if Q16 {
-                if let Some(units) = self.map.premult_units {
-                    (
-                        self.map.map_units_premult(c0, units),
-                        self.map.map_units_premult(c1, units),
-                        self.map.map_units_premult(p, units),
-                    )
-                } else if self.map.diagonal && self.map.in_bounds {
-                    (
-                        self.map.map_units_diag_finite(c0),
-                        self.map.map_units_diag_finite(c1),
-                        self.map.map_units_diag_finite(p),
-                    )
-                } else {
-                    (
-                        self.map.map_units_general(c0),
-                        self.map.map_units_general(c1),
-                        self.map.map_units_general(p),
-                    )
-                }
-            } else if self.map.diagonal && self.map.in_bounds {
-                (
-                    self.map.map_units_diag_finite(c0),
-                    self.map.map_units_diag_finite(c1),
-                    self.map.map_units_diag_finite(p),
-                )
-            } else {
-                (
-                    self.map.map_units_general(c0),
-                    self.map.map_units_general(c1),
-                    self.map.map_units_general(p),
-                )
-            }
-        } else {
-            (
-                self.map.map_units_general(c0),
-                self.map.map_units_general(c1),
-                self.map.map_units_general(p),
-            )
-        };
+        if COUNT {
+            self.commands += 1;
+        }
+        let c0 = self.map_point([c0x, c0y]);
+        let c1 = self.map_point([c1x, c1y]);
+        let p = self.map_point([px, py]);
         self.flattener.cubic_to_units(c0, c1, p);
     }
 
     #[inline(always)]
     fn close(&mut self) {
-        if self.open {
+        if COUNT && self.open {
             self.commands += 1;
             self.open = false;
         }

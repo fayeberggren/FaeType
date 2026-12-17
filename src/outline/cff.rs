@@ -130,11 +130,15 @@ pub(crate) fn outline_flatten(
 ) -> (Result<Info>, Option<usize>) {
     let flattener = Flattener::new(polygons, flatten_limit);
     if source.cff.cff2 {
-        let mut pen = FlattenPen::<false>::new(flattener, map);
+        let mut pen = FlattenPen::<false, true>::new(flattener, map);
         let res = outline_with::<true, _>(source, glyph, hints, scratch, &mut pen, work);
         (res, pen.finish())
+    } else if map.premult_units.is_some() {
+        let mut pen = FlattenPen::<true, true>::new(flattener, map);
+        let res = outline_with::<false, _>(source, glyph, hints, scratch, &mut pen, work);
+        (res, pen.finish())
     } else {
-        let mut pen = FlattenPen::<true>::new(flattener, map);
+        let mut pen = FlattenPen::<false, true>::new(flattener, map);
         let res = outline_with::<false, _>(source, glyph, hints, scratch, &mut pen, work);
         (res, pen.finish())
     }
