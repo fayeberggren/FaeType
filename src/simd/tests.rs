@@ -412,3 +412,96 @@ fn makes_the_references_lines_at_their_limits() {
         }
     }
 }
+
+/// Compile-time [`round_pack_f64x2`] matches its scalar reference across
+/// half-way ties-to-even, near-half values, signed zeros, `±2³⁰` extremes,
+/// and fuzzed coordinate pairs.
+#[test]
+fn round_pack_f64x2_matches_scalar_reference() {
+    let limit = f64::from(1i32 << 30);
+    let edges = [
+        -limit,
+        -limit + 0.5,
+        -limit + 1.5,
+        -3.5,
+        -2.5,
+        -1.5,
+        -0.5,
+        -0.500_000_000_000_000_1,
+        -0.499_999_999_999_999_94,
+        -0.0,
+        0.0,
+        0.499_999_999_999_999_94,
+        0.5,
+        0.500_000_000_000_000_1,
+        1.5,
+        2.5,
+        3.5,
+        limit - 1.5,
+        limit - 0.5,
+        limit,
+    ];
+    for &x in &edges {
+        for &y in &edges {
+            assert_eq!(
+                round_pack_f64x2([x, y]),
+                round_pack_f64x2_scalar([x, y]),
+                "round_pack_f64x2 mismatch on [{x}, {y}]"
+            );
+        }
+    }
+    let mut random = Random(0x243f_6a88_85a3_08d3);
+    for _ in 0..10_000 {
+        let mut coord = || {
+            let whole = f64::from(random.signed((1 << 30) - 1));
+            let frac = (random.below(16) as f64 - 8.0) / 8.0;
+            (whole + frac).clamp(-limit, limit)
+        };
+        let pair = [coord(), coord()];
+        assert_eq!(
+            round_pack_f64x2(pair),
+            round_pack_f64x2_scalar(pair),
+            "round_pack_f64x2 mismatch on {pair:?}"
+        );
+    }
+}
+
+/// Compile-time [`cff_decode_1b_8`] matches its scalar reference on every
+/// byte value `0..=255` in every lane `0..8`, on full 8-byte runs, and on
+/// fuzzed 8-byte sequences.
+#[test]
+fn cff_decode_1b_8_matches_scalar_reference() {
+    let check_one = |src: &[u8; 8]| {
+        let (mut got, mut expected) = ([f32::NAN; 8], [f32::NAN; 8]);
+        let n_got = cff_decode_1b_8(src, &mut got);
+        let n_exp = cff_decode_1b_8_scalar(src, &mut expected);
+        assert_eq!(n_got, n_exp, "count mismatch on {src:?}");
+        for i in 0..n_exp {
+            assert_eq!(
+                got[i].to_bits(),
+                expected[i].to_bits(),
+                "lane {i} mismatch on {src:?}"
+            );
+        }
+    };
+    for lane in 0..8 {
+        for byte in 0..=255u8 {
+            let mut buf = [32, 139, 246, 100, 200, 33, 245, 138];
+            buf[lane] = byte;
+            check_one(&buf);
+        }
+    }
+    let mut random = Random(0x1319_8a2e_0370_7344);
+    for _ in 0..10_000 {
+        let mut buf = [0u8; 8];
+        let valid_prefix = random.below(9) as usize;
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = if i < valid_prefix {
+                32 + random.below(215) as u8
+            } else {
+                random.next() as u8
+            };
+        }
+        check_one(&buf);
+    }
+}

@@ -49,7 +49,7 @@ configuration.
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` | — |
 | Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, which match the CPU executor bit for bit on the test corpus on an AMD Radeon RX 9070 XT and have run on no other device, the overlap test | — |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans, and drawing them into a caller's buffer on the CPU (`Tiling::draw`) | — |
-| SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; the lines kernel in AVX2, SSE4.2, and NEON; each runs the `tests/simd.rs` corpus byte for byte like the scalar reference, NEON on a Cortex-A76 (RK3588S) | — |
+| SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; the lines kernel in AVX2, SSE4.2, and NEON; compile-time SIMD helpers for coordinate rounding (`round_pack_f64x2`) and CFF one-byte operand decoding (`cff_decode_1b_8`); each matches its scalar reference bit for bit, NEON on a Cortex-A76 (RK3588S) | — |
 | Atlas | `atlas` | `GlyphCache`: keys for filled and stroked paths, coverage and colour glyphs, SVG pictures, and pictures by image; packing; eviction; glyphs drawn in their face's order of preference (`glyph`, `outline`); images kept beside the pages within a budget (`find_image`, `insert_image`) | — |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction | — |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement; drawn through the atlas, colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages | — |
@@ -1017,13 +1017,17 @@ The CPU executor's resolve prefix sum and coverage conversion, and packing
 of 8-bit coverage into the page format, have AVX2, SSE4.2, and NEON kernels
 beside the scalar reference, and making a glyph's lines from its flattened
 points (`Polygons::lines_within`) has AVX2, SSE4.2, and NEON kernels too;
-sparse-strip spans are full coverage, written by
-the standard library's fill, which the C library vectorises. The kernel is
-chosen once per process from the CPU's features
+flattening's coordinate rounding (`round_pack_f64x2`) and CFF/CFF2 one-byte
+operand decoding (`cff_decode_1b_8`) also have compile-time SIMD forms beside
+their scalar fallbacks; sparse-strip spans are full coverage, written by
+the standard library's fill, which the C library vectorises. The runtime
+kernel is chosen once per process from the CPU's features
 (`std::arch::is_x86_feature_detected!`; NEON is part of every AArch64 CPU),
-unless `Kernel::choose` fixes another the CPU runs first. Every kernel is bit-identical to the scalar
-reference, with integer arithmetic throughout. Accumulation scatters into the
-cell buffer and stays scalar.
+unless `Kernel::choose` fixes another the CPU runs first; the two small
+inline helpers are selected at compile time from the build's target
+features. Every kernel and helper is bit-identical to its scalar
+reference, with integer arithmetic throughout the resolve and lines kernels.
+Accumulation scatters into the cell buffer and stays scalar.
 
 | Part | Design |
 |---|---|
@@ -1033,7 +1037,8 @@ cell buffer and stays scalar.
 | Clearing | `CpuRasterizer` keeps its cells 0 between jobs, so a job needs no clear before it: its resolve (`Kernel::resolve_clearing`) leaves its cells 0. A single-sampled job whose rows fill the output without gaps in whole steps of 16, as every strip's do, sets each half of a step that is not all 0 to 0 as the SIMD kernels read it, and leaves the halves that are 0, most of a strip's; one or two steps wide, as a strip of one or two tiles is, each row runs its steps unrolled, without a loop over them; every other job's cells are set to 0 after its resolve |
 | Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`; the x86 single-sampled kernels' saturating packs give the same bytes) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
 | Tails | A single-sampled row runs 16 cells a step, then 8, then 4 (SSE4.2). A single-sampled row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped: AVX2 loads them masked, SSE4.2 builds them from the cells, NEON copies them, and the x86 kernels store their bytes by overlapping stores. A supersampled row's last pixels, fewer than a step's, run as one more step: in x86 its missing groups are 0, the last pixel of an odd count half a group (AVX2), their bytes dropped; NEON pads its subrows' cells with zeros |
-| Lines | `Kernel::lines`, at AVX2 (4 lines a step), SSE4.2 (2 lines a step), and NEON (2 lines a step): each step loads a contour's next points, moved and scaled (specialised for ×1 and ×4 to skip 32-bit multiplies), aligns connecting edges across consecutive vectors (`vpalignr`/`palignr`/`ext`), and accumulates each lane's extent and cell count (`⌈d / 256⌉`). At most every 2 × 256 + 7 lines and at the end, a line past `MAX_EXTENT` or work past the limit hands every line to the scalar reference's splitting path, keeping the lines and work bit-identical to the scalar reference |
+| Lines | `Kernel::lines`, at AVX2 (4 lines a step), SSE4.2 (2 lines a step), and NEON (2 lines a step): each step loads a contour's next points, moved and scaled (specialised for ×1 and ×4 to skip 32-bit multiplies), aligns connecting edges across consecutive vectors (`vpalignr`/`palignr`/`ext`), and accumulates each lane's extent and cell count (`⌈d / 256⌉`). At most every 2 × 256 + 6 lines (AVX2) or 2 × 256 + 2 lines (SSE4.2, NEON) and at the end, a line past `MAX_EXTENT` or work past the limit hands every line to the scalar reference's splitting path, keeping the lines and work bit-identical to the scalar reference |
+| Compile-time helpers | Two small inline helpers are selected at compile time from target features (`cfg(target_feature = ...)`), matching their scalar references bit for bit (verified by unit tests): `round_pack_f64x2` rounds two `f64` raster-unit coordinates (`±2³⁰`) to nearest `i32` (ties to even) and packs them into `u64` via SSE2 (`cvtpd2dq`) on x86-64, NEON (`fcvtns` + `xtn`) on little-endian AArch64, or the IEEE-754 `2⁵² + 2⁵¹` shift elsewhere; `cff_decode_1b_8` decodes up to 8 consecutive 1-byte CFF/CFF2 integers (`32..=246` → `−107..=107`) into `f32` via AVX2 (8-wide when compiled with AVX2), SSE4.2 (two 4-wide steps when compiled with SSE4.2), NEON (8-wide on little-endian AArch64), or a scalar loop elsewhere |
 | Exactness | The reference's 32-bit arithmetic, wrapping where it wraps, with the additions in another order, which integer addition does not see; the x86 kernels' even-odd fold and single-sampled pack and scale, and NEON's single-sampled scale, differ from the reference's in form only, giving its byte for every 32-bit sum |
 
 Retired instructions per pixel resolved, over the 62 letters and digits of

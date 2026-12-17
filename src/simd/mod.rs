@@ -297,6 +297,8 @@ mod lines {
         const STEP: usize;
         type Vec: Copy;
 
+        /// Dispatches [`drive_lines`] under the backend's target features for
+        /// `MODE`. O(p) for p points.
         unsafe fn run_mode<const MODE: u8>(
             points: &[[i32; 2]],
             ends: &[usize],
@@ -306,14 +308,20 @@ mod lines {
             limit: u64,
         ) -> Option<u64>;
 
+        /// Initialises per-call origin, factor, and extent accumulators. O(1).
         unsafe fn new(origin: [i32; 2], factor: i32) -> Self;
+        /// Loads and transforms `B::STEP` points from `chunk`. O(1).
         unsafe fn load<const MODE: u8>(&self, chunk: &[[i32; 2]]) -> Self::Vec;
+        /// Emits `B::STEP` connecting lines from `prev` to `next` into `slots`.
+        /// O(1).
         unsafe fn emit(
             &mut self,
             prev: Self::Vec,
             next: Self::Vec,
             slots: &mut [MaybeUninit<Line>],
         );
+        /// Emits the final vector, `rem` tail points (`rem.len() < B::STEP`),
+        /// and the contour closing line to `head`. O(1).
         unsafe fn close_with_tail<const MODE: u8>(
             &mut self,
             prev: Self::Vec,
@@ -321,6 +329,7 @@ mod lines {
             head: [i32; 2],
             slots: &mut [MaybeUninit<Line>],
         );
+        /// Emits a short contour (`1..B::STEP` points) closing to `head`. O(1).
         unsafe fn emit_tail<const MODE: u8>(
             &mut self,
             pts: &[[i32; 2]],
@@ -503,9 +512,32 @@ fn subrows(cells: &[i32], size: usize) -> [ChunksExact<'_, i32>; 4] {
     std::array::from_fn(|sub| cells[sub * span..(sub + 1) * span].chunks_exact(size))
 }
 
+/// Scalar reference for [`round_pack_f64x2`]: rounds two `f64` values within
+/// `±2³⁰` to nearest `i32` (ties to even) via the IEEE-754 `2⁵² + 2⁵¹` shift
+/// and packs them into one `u64`. O(1).
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
+#[inline(always)]
+fn round_pack_f64x2_scalar(p: [f64; 2]) -> u64 {
+    const SHIFT: f64 = 6_755_399_441_055_744.0;
+    let x = (p[0] + SHIFT).to_bits() as u32;
+    let y = (p[1] + SHIFT).to_bits() as u32;
+    u64::from(x) | (u64::from(y) << 32)
+}
+
 /// Rounds two `f64` coordinates (each within `±2³⁰`) to nearest `i32`, ties
 /// to even, and returns them packed into one `u64` (`x` in the low 32 bits,
-/// `y` in the high 32 bits). O(1).
+/// `y` in the high 32 bits). Chosen at compile time for the build target's
+/// instruction set. O(1).
 #[inline(always)]
 pub(crate) fn round_pack_f64x2(p: [f64; 2]) -> u64 {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -529,17 +561,40 @@ pub(crate) fn round_pack_f64x2(p: [f64; 2]) -> u64 {
         )
     )))]
     {
-        const SHIFT: f64 = 6_755_399_441_055_744.0;
-        let x = (p[0] + SHIFT).to_bits() as u32;
-        let y = (p[1] + SHIFT).to_bits() as u32;
-        u64::from(x) | (u64::from(y) << 32)
+        round_pack_f64x2_scalar(p)
     }
 }
 
+/// Scalar reference for [`cff_decode_1b_8`]. O(1).
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "x86_64", target_feature = "sse4.2"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
+#[inline(always)]
+fn cff_decode_1b_8_scalar(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
+    let mut i = 0;
+    while i < 8 {
+        let b = src[i];
+        if b.wrapping_sub(32) >= 215 {
+            return i;
+        }
+        dst[i] = (i32::from(b) - 139) as f32;
+        i += 1;
+    }
+    8
+}
+
 /// Decodes up to 8 consecutive one-byte CFF/CFF2 integers (`32..=246` ->
-/// `-107..=107`) from `src` into `dst` using the build target's vector
-/// instructions, returning the count (`0..=8`) before the first non-1-byte
-/// byte. May write into `dst` past the returned count. O(1).
+/// `-107..=107`) from `src` into `dst` using the build target's compile-time
+/// vector instructions, returning the count (`0..=8`) before the first
+/// non-1-byte byte. May write into `dst` past the returned count. O(1).
 #[inline(always)]
 pub(crate) fn cff_decode_1b_8(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -571,16 +626,7 @@ pub(crate) fn cff_decode_1b_8(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
         )
     )))]
     {
-        let mut i = 0;
-        while i < 8 {
-            let b = src[i];
-            if b.wrapping_sub(32) >= 215 {
-                return i;
-            }
-            dst[i] = (i32::from(b) - 139) as f32;
-            i += 1;
-        }
-        8
+        cff_decode_1b_8_scalar(src, dst)
     }
 }
 

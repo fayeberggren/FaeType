@@ -410,10 +410,11 @@ impl Tiling {
     /// [`MAX_EXTENT`](crate::raster::MAX_EXTENT) along both axes, as the
     /// path renderer splits them ([`crate::raster::push_line`]): binning's
     /// arithmetic holds only there. A raster past [`MAX_RASTER`] a side,
-    /// whose tile rows and columns would pass the 16 bits each a hit's key
-    /// holds, takes no strips or spans, so it draws nothing, as a path past
-    /// it draws nothing ([`crate::raster::Path::lines`]). O(l + h + s) for
-    /// l lines, h tile rows they cross, and s strips and spans.
+    /// whose tile count (`rows × columns`) would pass the 32 bits a hit's
+    /// dense key holds, takes no strips or spans, so it draws nothing, as a
+    /// path past it draws nothing ([`crate::raster::Path::lines`]).
+    /// O(l + h + s) for l lines, h tile rows they cross, and s strips and
+    /// spans.
     pub fn build(
         &mut self,
         lines: &[Line],
