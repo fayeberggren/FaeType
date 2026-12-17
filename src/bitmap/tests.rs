@@ -87,19 +87,26 @@ fn push_chunk(png: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
     png.extend_from_slice(&crc32(crc32(0, kind), body).to_be_bytes());
 }
 
-/// An 8-bit RGBA PNG of straight `pixels`, its rows unfiltered in one
-/// stored zlib block. O(n).
+/// An 8-bit RGBA PNG of straight `pixels`, its rows unfiltered in stored
+/// zlib blocks of at most 65.535 bytes. O(n).
 pub(crate) fn png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
     let mut rows = Vec::new();
     for row in pixels.chunks(4 * width as usize) {
         rows.push(0);
         rows.extend_from_slice(row);
     }
-    let mut zlib = vec![0x78, 0x01, 1];
-    let length = rows.len() as u16;
-    zlib.extend_from_slice(&length.to_le_bytes());
-    zlib.extend_from_slice(&(!length).to_le_bytes());
-    zlib.extend_from_slice(&rows);
+    let mut blocks: Vec<&[u8]> = rows.chunks(usize::from(u16::MAX)).collect();
+    if blocks.is_empty() {
+        blocks.push(&[]);
+    }
+    let mut zlib = vec![0x78, 0x01];
+    for (i, block) in blocks.iter().enumerate() {
+        zlib.push(u8::from(i + 1 == blocks.len()));
+        let length = block.len() as u16;
+        zlib.extend_from_slice(&length.to_le_bytes());
+        zlib.extend_from_slice(&(!length).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
     zlib.extend_from_slice(&adler32(1, &rows).to_be_bytes());
     let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
     let mut ihdr = Vec::new();

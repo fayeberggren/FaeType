@@ -1279,6 +1279,49 @@ fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
 }
 
 #[test]
+fn max_decoded_fits_glyph_images_of_fontself_s_sizes() {
+    use crate::bitmap::tests::solid;
+    use crate::face::MAX_DECODED;
+    use crate::image::{Size, decode_work, read_work};
+    use crate::svg::tests::data_uri;
+    // An SVG glyph's units for a `side` × `side` PNG of `bytes`, its base64
+    // text included.
+    let units = |bytes: usize, side: u32| {
+        let size = Size {
+            width: side,
+            height: side,
+        };
+        read_work(data_uri("png", &vec![0; bytes]).len()) + decode_work(&[], false, size)
+    };
+    // At Fontself's largest, 1.000 × 1.000, a PNG fits up to 0,82 bytes a
+    // pixel in an SVG glyph, and up to 1,1 in a colour bitmap.
+    assert!(units(822_654, 1000) <= MAX_DECODED);
+    assert!(units(822_655, 1000) > MAX_DECODED);
+    assert_eq!(read_work(1_096_896) + 1_000_000, MAX_DECODED);
+    // At its usual 500 × 500, even an 8-bit PNG stored uncompressed fits, so
+    // its glyph draws without moving the face's level.
+    let image = solid(500, 500, [200, 40, 90]);
+    assert_eq!(units(image.len(), 500), 1_584_470);
+    let document = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><image id="glyph1" y="-1000" width="1000" height="1000" href="{}"/></svg>"#,
+        data_uri("png", &image)
+    );
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 1, document.as_bytes())]))]);
+    let style = Style {
+        size: 16.0,
+        ..STYLE
+    };
+    let p = picture(render(&instance, 1, &style, &mut Scratch::default()).unwrap());
+    assert!(
+        pixel(&p, 8, -8)
+            .iter()
+            .zip([200, 40, 90, 255])
+            .all(|(a, e)| a.abs_diff(e) <= 1)
+    );
+    assert_eq!(instance.face().strain(Meter::Decode), 0);
+}
+
+#[test]
 fn colour_presence_follows_each_format_s_records() {
     let glyphs = |instance: &FaceInstance| -> Vec<bool> {
         (0..4)

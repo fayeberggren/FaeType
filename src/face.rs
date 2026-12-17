@@ -767,9 +767,12 @@ impl Meter {
 /// filling it, or 1,4 × 10⁹ in PNGs converted through a `cHRM` matrix
 /// ([`crate::image::decode_work`]). The largest image of every real font
 /// measured, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes a third of
-/// it; the largest Fontself, which makes bitmap SVG fonts, lets an author
-/// use, 1.000 × 1.000 pixels, takes half, and fits within it, base64 text
-/// included, up to about 0,8 bytes of PNG a pixel.
+/// it. Fontself, which makes bitmap SVG fonts, asks for glyph images of
+/// about 500 × 500 pixels, which fit as 8-bit PNG even stored
+/// uncompressed, and of at most 1.000 × 1.000, which fit up to 0,82 bytes
+/// of PNG a pixel in an SVG glyph, base64 text included, and 1,1 in a
+/// colour bitmap; a photograph with alpha filling that square takes 1,02
+/// to 1,15 (`docs/design.md`, Rasterisation).
 pub const MAX_DECODED: u64 = 1 << 21;
 
 /// A face's states ([`Face::hostile`]): every glyph drawn; `.notdef` in

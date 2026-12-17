@@ -817,10 +817,18 @@ and 1563 of Handjet with every axis at an extreme), and the heaviest colour
 picture 1,46 or more (Noto Color Emoji's COLRv1 build at 8 px). The largest
 image of a real colour bitmap font, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`,
 takes a third of the decode drain with its 54.202 bytes; no real font's SVG
-glyph measured embeds an image, and Fontself, which makes bitmap SVG fonts, lets
-an author use 1.000 × 1.000 pixels at most, half the drain, within which its
-data fits, base64 text included, up to about 0,8 bytes of PNG a pixel; and every
-glyph of the 17 colour bitmap and 7 SVG faces of the test data, the
+glyph measured embeds an image, and no bitmap SVG font of Fontself, which makes
+them, was available to measure. Fontself asks for glyph images of about
+500 × 500 pixels, which fit the drain as 8-bit PNG even stored uncompressed,
+1,32 times under it in an SVG glyph, and of at most 1.000 × 1.000, half the
+drain, which fit up to 0,82 bytes of PNG a pixel in an SVG glyph, base64 text
+included, and 1,1 in a colour bitmap. Two photographs of the test data scaled
+to 1.000 × 1.000 and saved by ImageMagick as 8-bit PNG with alpha keep 1,14
+times or more under it in the shape of a letter covering 69 % of the square,
+but filling the square, at 1,02 and 1,15 bytes a pixel, pass it by up to 1,21
+times in an SVG glyph, whose face then turns hostile after 39 uncached draws
+and 1,8 × 10¹⁰ instructions, and 1,02 times in a colour bitmap, after 331; and
+every glyph of the 17 colour bitmap and 7 SVG faces of the test data, the
 desktop's fonts, and the Google Fonts families, drawn three times at each
 of 8, 16, 32, 64, and 256 px, and at 1.024 px too in faces of up to 500
 glyphs, leaves every level at 0. So no real font moves a level from 0,
