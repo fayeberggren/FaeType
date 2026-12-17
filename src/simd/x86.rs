@@ -922,37 +922,16 @@ pub(super) struct Avx2Lines {
 impl Avx2Lines {
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn add_extents_128(&mut self, extents: __m128i, mask: __m128i) {
-        let rounded = _mm_add_epi32(extents, _mm_set1_epi32(UNIT - 1));
-        let cells = _mm_and_si128(
-            _mm_srli_epi32::<{ UNIT.trailing_zeros() as i32 }>(rounded),
-            mask,
-        );
+    fn fold_128(&mut self, (extents, cells): (__m128i, __m128i)) {
         self.cells = _mm256_add_epi32(self.cells, _mm256_zextsi128_si256(cells));
         self.widest = _mm256_max_epu32(self.widest, _mm256_zextsi128_si256(extents));
     }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn emit_two(&mut self, prev: __m128i, next: __m128i, slots: &mut [MaybeUninit<Line>; 2]) {
-        let second = _mm_alignr_epi8::<8>(next, prev);
-        sse_put(&mut slots[0], prev);
-        sse_put(&mut slots[1], second);
-        let extents = _mm_sub_epi32(_mm_max_epi32(prev, second), _mm_min_epi32(prev, second));
-        self.add_extents_128(extents, _mm_set1_epi32(-1));
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn emit_alone(&mut self, slot: &mut MaybeUninit<Line>, line: __m128i) {
-        sse_put(slot, line);
-        let ends = _mm_shuffle_epi32::<0b01_00_11_10>(line);
-        let extents = _mm_sub_epi32(_mm_max_epi32(line, ends), _mm_min_epi32(line, ends));
-        self.add_extents_128(extents, _mm_set_epi64x(0, -1));
-    }
 }
 
-impl LinesBackend for Avx2Lines {
+// SAFETY: `emit` writes all 4 slots via two 256-bit stores; `close_with_tail`
+// writes 4 slots via `emit` and `rem.len()` slots via `emit_tail`; `emit_tail`
+// writes `pts.len()` slots for every `pts.len() < 4` (and panics otherwise).
+unsafe impl LinesBackend for Avx2Lines {
     const STEP: usize = 4;
     type Vec = __m256i;
 
@@ -1051,6 +1030,7 @@ impl LinesBackend for Avx2Lines {
         head: [i32; 2],
         slots: &mut [MaybeUninit<Line>],
     ) {
+        debug_assert!(pts.len() < 4);
         match *pts {
             [] => {}
             [r0] => {
@@ -1059,7 +1039,7 @@ impl LinesBackend for Avx2Lines {
                     self.shift128,
                     self.scale128,
                 );
-                self.emit_alone(&mut slots[0], tail);
+                self.fold_128(sse_emit_alone(&mut slots[0], tail));
             }
             [r0, r1] => {
                 let p = sse_moved_mode::<MODE>(
@@ -1072,7 +1052,7 @@ impl LinesBackend for Avx2Lines {
                     self.shift128,
                     self.scale128,
                 );
-                self.emit_two(p, h, slots.try_into().expect("two lines"));
+                self.fold_128(sse_emit_two(p, h, slots.try_into().expect("two lines")));
             }
             [r0, r1, r2] => {
                 let p = sse_moved_mode::<MODE>(
@@ -1085,8 +1065,12 @@ impl LinesBackend for Avx2Lines {
                     self.shift128,
                     self.scale128,
                 );
-                self.emit_two(p, tail, (&mut slots[..2]).try_into().expect("two lines"));
-                self.emit_alone(&mut slots[2], tail);
+                self.fold_128(sse_emit_two(
+                    p,
+                    tail,
+                    (&mut slots[..2]).try_into().expect("two lines"),
+                ));
+                self.fold_128(sse_emit_alone(&mut slots[2], tail));
             }
             _ => unreachable!("AVX2 tail length is at most 3"),
         }
@@ -1136,27 +1120,16 @@ pub(super) struct Sse42Lines {
 impl Sse42Lines {
     #[inline]
     #[target_feature(enable = "sse4.2")]
-    fn add_extents(&mut self, extents: __m128i, lanes: __m128i) {
-        let rounded = _mm_add_epi32(extents, _mm_set1_epi32(UNIT - 1));
-        let cells = _mm_and_si128(
-            _mm_srli_epi32::<{ UNIT.trailing_zeros() as i32 }>(rounded),
-            lanes,
-        );
+    fn fold_128(&mut self, (extents, cells): (__m128i, __m128i)) {
         self.cells = _mm_add_epi32(self.cells, cells);
         self.widest = _mm_max_epu32(self.widest, extents);
     }
-
-    #[inline]
-    #[target_feature(enable = "sse4.2")]
-    fn emit_alone(&mut self, slot: &mut MaybeUninit<Line>, line: __m128i) {
-        sse_put(slot, line);
-        let ends = _mm_shuffle_epi32::<0b01_00_11_10>(line);
-        let extents = _mm_sub_epi32(_mm_max_epi32(line, ends), _mm_min_epi32(line, ends));
-        self.add_extents(extents, _mm_set_epi64x(0, -1));
-    }
 }
 
-impl LinesBackend for Sse42Lines {
+// SAFETY: `emit` writes all 2 slots via `sse_emit_two`; `close_with_tail`
+// writes 2 slots via `emit` plus the 3rd slot when `rem.len() == 1`;
+// `emit_tail` writes 0 slots for `[]` and 1 slot for `[r0]` (all `pts.len() < 2`).
+unsafe impl LinesBackend for Sse42Lines {
     const STEP: usize = 2;
     type Vec = __m128i;
 
@@ -1196,11 +1169,11 @@ impl LinesBackend for Sse42Lines {
     #[inline]
     #[target_feature(enable = "sse4.2")]
     unsafe fn emit(&mut self, prev: __m128i, next: __m128i, slots: &mut [MaybeUninit<Line>]) {
-        let second = _mm_alignr_epi8::<8>(next, prev);
-        sse_put(&mut slots[0], prev);
-        sse_put(&mut slots[1], second);
-        let extents = _mm_sub_epi32(_mm_max_epi32(prev, second), _mm_min_epi32(prev, second));
-        self.add_extents(extents, _mm_set1_epi32(-1));
+        self.fold_128(sse_emit_two(
+            prev,
+            next,
+            slots.try_into().expect("two lines"),
+        ));
     }
 
     #[inline]
@@ -1222,7 +1195,7 @@ impl LinesBackend for Sse42Lines {
         // SAFETY: this function enables SSE4.2.
         unsafe { self.emit(prev, tail, closing) };
         if let Some(slot) = alone.first_mut() {
-            self.emit_alone(slot, tail);
+            self.fold_128(sse_emit_alone(slot, tail));
         }
     }
 
@@ -1234,13 +1207,14 @@ impl LinesBackend for Sse42Lines {
         head: [i32; 2],
         slots: &mut [MaybeUninit<Line>],
     ) {
+        debug_assert!(pts.len() < 2);
         if let [r0] = *pts {
             let tail = sse_moved_mode::<MODE>(
                 _mm_setr_epi32(r0[0], r0[1], head[0], head[1]),
                 self.shift,
                 self.scale,
             );
-            self.emit_alone(&mut slots[0], tail);
+            self.fold_128(sse_emit_alone(&mut slots[0], tail));
         }
     }
 
@@ -1279,6 +1253,41 @@ fn sse_put(slot: &mut MaybeUninit<Line>, line: __m128i) {
     // SAFETY: `slot` is a line's 16 writable bytes, its four `i32` fields
     // in order (`repr(C)`), and the store takes any alignment.
     unsafe { _mm_storeu_si128(slot.as_mut_ptr().cast(), line) }
+}
+
+/// Stores two connecting lines from `prev` and `next` into `slots` and returns
+/// `(extents, cell_counts)` across all four coordinate lanes. O(1).
+#[inline]
+#[target_feature(enable = "sse4.2")]
+fn sse_emit_two(
+    prev: __m128i,
+    next: __m128i,
+    slots: &mut [MaybeUninit<Line>; 2],
+) -> (__m128i, __m128i) {
+    let second = _mm_alignr_epi8::<8>(next, prev);
+    sse_put(&mut slots[0], prev);
+    sse_put(&mut slots[1], second);
+    let extents = _mm_sub_epi32(_mm_max_epi32(prev, second), _mm_min_epi32(prev, second));
+    let rounded = _mm_add_epi32(extents, _mm_set1_epi32(UNIT - 1));
+    let cells = _mm_srli_epi32::<{ UNIT.trailing_zeros() as i32 }>(rounded);
+    (extents, cells)
+}
+
+/// Stores one closing line into `slot` and returns `(extents, cell_counts)`
+/// with the high two cell lanes masked to 0 so the line's extents count once.
+/// O(1).
+#[inline]
+#[target_feature(enable = "sse4.2")]
+fn sse_emit_alone(slot: &mut MaybeUninit<Line>, line: __m128i) -> (__m128i, __m128i) {
+    sse_put(slot, line);
+    let ends = _mm_shuffle_epi32::<0b01_00_11_10>(line);
+    let extents = _mm_sub_epi32(_mm_max_epi32(line, ends), _mm_min_epi32(line, ends));
+    let rounded = _mm_add_epi32(extents, _mm_set1_epi32(UNIT - 1));
+    let cells = _mm_and_si128(
+        _mm_srli_epi32::<{ UNIT.trailing_zeros() as i32 }>(rounded),
+        _mm_set_epi64x(0, -1),
+    );
+    (extents, cells)
 }
 
 /// Rounds two `f64` coordinates (each within `±2³⁰`) to nearest `i32` (ties

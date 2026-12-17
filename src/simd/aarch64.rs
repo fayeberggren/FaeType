@@ -476,7 +476,11 @@ impl NeonLines {
     }
 }
 
-impl LinesBackend for NeonLines {
+// SAFETY: `emit` writes all 2 slots via two `neon_put` stores;
+// `close_with_tail` writes 2 slots via `emit` plus the 3rd slot when
+// `rem.len() == 1`; `emit_tail` writes 0 slots for `[]` and 1 slot for `[r0]`
+// (all `pts.len() < 2`).
+unsafe impl LinesBackend for NeonLines {
     const STEP: usize = 2;
     type Vec = int32x4_t;
 
@@ -563,6 +567,7 @@ impl LinesBackend for NeonLines {
         head: [i32; 2],
         slots: &mut [MaybeUninit<Line>],
     ) {
+        debug_assert!(pts.len() < 2);
         if let [r0] = *pts {
             let tail_arr = [r0[0], r0[1], head[0], head[1]];
             // SAFETY: `tail_arr` holds 4 contiguous `i32`s.

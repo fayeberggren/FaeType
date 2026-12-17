@@ -292,7 +292,14 @@ mod lines {
     /// # Safety
     /// Every `unsafe fn` may assume the backend's required SIMD instructions
     /// (`AVX2`, `SSE4.2`, or `NEON`) are active on the executing CPU.
-    pub(crate) trait LinesBackend: Sized {
+    /// Implementors must guarantee the slot-initialisation invariants that
+    /// [`drive_lines`] relies on when advancing `Vec::set_len`:
+    /// - [`emit`](Self::emit) initialises all `Self::STEP` entries of `slots`.
+    /// - [`close_with_tail`](Self::close_with_tail) initialises all
+    ///   `Self::STEP + rem.len()` entries of `slots` for `rem.len() < Self::STEP`.
+    /// - [`emit_tail`](Self::emit_tail) initialises all `pts.len()` entries of
+    ///   `slots` for `pts.len() < Self::STEP`.
+    pub(crate) unsafe trait LinesBackend: Sized {
         /// Points processed per vector step (`4` for AVX2, `2` for SSE4.2 and NEON).
         const STEP: usize;
         type Vec: Copy;
@@ -362,7 +369,9 @@ mod lines {
         }
     }
 
-    /// Reserves room for `count` lines past `out`'s length. O(1) amortised.
+    /// Reserves room for `count` lines past `out`'s length. O(1) when `out`
+    /// has capacity for `count` more lines; O(n) worst case for
+    /// `n = out.len() + count` when reallocating.
     #[inline(always)]
     fn reserve_slots(out: &mut Vec<Line>, count: usize) -> &mut [MaybeUninit<Line>] {
         out.reserve(count);
