@@ -192,7 +192,7 @@ fn test_small_borrowed(outline: &Polygons, budget: &mut Budget) -> Option<bool> 
                 Some(true)
             };
         }
-        // Pass 1: pure min/max bounding box (auto-vectorises with no carry).
+        // Pass 1: pure min/max bounding box over the contour's points.
         let cb = contour_bounds(contour);
         // Pass 2: check consecutive/closing repeats, consecutive-edge folds,
         // and doubled shoelace area (8-wide i32 path when all cross products
@@ -859,8 +859,8 @@ fn miswound_borrowed(points: &[P], contours: &[SmallContour], budget: &mut Budge
 }
 
 /// Exact orientation test for an edge that straddles the horizontal ray at
-/// `v[1]`. Kept out of line so [`encloses_open`] never vectorises 64-bit
-/// multiplies across non-straddling edges. O(1).
+/// `v[1]`. Kept out of line so [`encloses_open`]'s monotonic-run scan stays
+/// free of 64-bit cross products on non-straddling edges. O(1).
 #[cold]
 #[inline(never)]
 fn ray_crosses(p: P, q: P, v: P, q_above: bool) -> bool {
