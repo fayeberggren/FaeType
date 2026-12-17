@@ -668,17 +668,15 @@ fn read_simple_at(
     let contours = data.contours as usize;
     budget.work.charge(contours as u64)?;
     let body = data.body;
-    let Some(ends_bytes) = body.get(..2 * contours) else {
-        return Err(truncated_ends_error(body, contours));
-    };
-    if scratch.own_ends.len() < contours {
-        scratch.own_ends.resize(contours, 0);
+    let present = contours.min(body.len() / 2);
+    if scratch.own_ends.len() < present {
+        scratch.own_ends.resize(present, 0);
     }
     // Each end lies past the last, the first past 0.
     let mut last = 0usize;
-    for (slot, end) in scratch.own_ends[..contours]
+    for (slot, end) in scratch.own_ends[..present]
         .iter_mut()
-        .zip(ends_bytes.chunks_exact(2))
+        .zip(body.chunks_exact(2))
     {
         let end = usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
         if end <= last {
@@ -686,6 +684,9 @@ fn read_simple_at(
         }
         *slot = end;
         last = end;
+    }
+    if present < contours {
+        return Err(TRUNCATED);
     }
     let count = last;
     if base + count > MAX_POINTS {
@@ -707,22 +708,6 @@ fn read_simple_at(
         return Err(TRUNCATED);
     }
     Ok((at, x_size, y_size, count, contours))
-}
-
-/// Returns the error for a simple glyph body shorter than `2 * contours`:
-/// out-of-order ends if the present entries fail ordering first, else
-/// [`TRUNCATED`]. O(c) for c contours.
-#[cold]
-fn truncated_ends_error(body: &[u8], contours: usize) -> Error {
-    let mut last = 0usize;
-    for end in body.chunks_exact(2).take(contours) {
-        let end = usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
-        if end <= last {
-            return Error::Malformed("contour ends out of order");
-        }
-        last = end;
-    }
-    TRUNCATED
 }
 
 /// Writes the `count` flags of the flag stream of `body` at `at` into
@@ -2593,5 +2578,41 @@ pub mod tests {
             Err(Error::Limit("outline work"))
         );
         assert_eq!(tight.spent, 9);
+
+        // contours = 3, body = 00 05 00 03 (truncated ends, but already out of
+        // order): must report Malformed before TRUNCATED.
+        let mut trunc_ooo = Bytes::default();
+        trunc_ooo.i16(3).i16(0).i16(0).i16(10).i16(10).u16(5).u16(3);
+        assert_eq!(
+            decode(&[trunc_ooo.0], 0),
+            Err(Error::Malformed("contour ends out of order"))
+        );
+
+        // contours = 3, body = 00 03 00 05 (valid present ends, missing 3rd):
+        // must report TRUNCATED after charging 1 (visit) + 3 (contours) = 4.
+        let mut trunc_ok = Bytes::default();
+        trunc_ok.i16(3).i16(0).i16(0).i16(10).i16(10).u16(3).u16(5);
+        let (glyf, loca, hmtx) = tables(&[trunc_ok.0]);
+        let source = Source {
+            glyf: &glyf,
+            loca: Loca::new(&loca, false, 1).unwrap(),
+            hmtx: Metrics::new(&hmtx, 1).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+        let mut work = Work::new(MAX_WORK);
+        assert_eq!(
+            outline(
+                &source,
+                0,
+                &[],
+                &mut Scratch::default(),
+                &mut pen,
+                &mut work,
+            ),
+            Err(TRUNCATED)
+        );
+        assert_eq!(work.spent, 4);
     }
 }
