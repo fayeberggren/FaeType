@@ -177,13 +177,14 @@ fn outline_with<const CFF2: bool, S: Sink>(
     machine.pen.close();
     if !valid || machine.hints.stems.len() > MAX_STEMS {
         machine.hints.clear();
-    } else if !machine.hints.stems.is_empty() && bounds[0] <= bounds[2] {
-        let [x0, y0, x1, y1] = bounds;
-        for stem in &mut machine.hints.stems {
-            let (low, high) = if stem.horizontal { (y0, y1) } else { (x0, x1) };
-            stem.position = fmin(fmax(stem.position, low), high);
-            if stem.width >= 0.0 {
-                stem.width = fmin(stem.width, high - stem.position);
+    } else if !machine.hints.stems.is_empty() {
+        if let Some([x0, y0, x1, y1]) = bounds.get() {
+            for stem in &mut machine.hints.stems {
+                let (low, high) = if stem.horizontal { (y0, y1) } else { (x0, x1) };
+                stem.position = fmin(fmax(stem.position, low), high);
+                if stem.width >= 0.0 {
+                    stem.width = fmin(stem.width, high - stem.position);
+                }
             }
         }
     }
@@ -193,13 +194,86 @@ fn outline_with<const CFF2: bool, S: Sink>(
     })
 }
 
-/// Sentinel empty glyph bounding box (`bounds[0] > bounds[2]`).
-const EMPTY_BOUNDS: [f32; 4] = [
-    f32::INFINITY,
-    f32::INFINITY,
-    f32::NEG_INFINITY,
-    f32::NEG_INFINITY,
-];
+/// Axis-aligned bounding box of drawn points stored as `[-x_min, -y_min,
+/// x_max, y_max]` so every lane updates monotonically via [`fmax`]. Empty
+/// when `-bounds[0] > bounds[2]`.
+#[derive(Clone, Copy)]
+struct Bounds([f32; 4]);
+
+impl Bounds {
+    const EMPTY: Self = Self([f32::NEG_INFINITY; 4]);
+
+    /// Expands the box to include `(x, y)`. O(1).
+    #[inline(always)]
+    fn grow(&mut self, x: f32, y: f32) {
+        let [nx0, ny0, x1, y1] = self.0;
+        self.0 = [fmax(-x, nx0), fmax(-y, ny0), fmax(x, x1), fmax(y, y1)];
+    }
+
+    /// Returns `[x_min, y_min, x_max, y_max]` if at least one finite point was
+    /// added. O(1).
+    #[inline(always)]
+    fn get(&self) -> Option<[f32; 4]> {
+        let [nx0, ny0, x1, y1] = self.0;
+        let x0 = -nx0;
+        (x0 <= x1).then_some([x0, -ny0, x1, y1])
+    }
+}
+
+/// Copies a wide `hintmask` (`3..=MAX_STEMS / 8` bytes) into `bytes`. O(m)
+/// for m mask bytes.
+#[cold]
+#[inline(never)]
+fn copy_mask_wide(bytes: &mut [u8; MAX_STEMS / 8], mask: &[u8]) {
+    bytes[..mask.len()].copy_from_slice(mask);
+}
+
+/// Copies a `hintmask` byte slice (`mask.len() <= MAX_STEMS / 8`) into a
+/// zero-padded fixed array. O(m) for m mask bytes.
+#[inline(always)]
+fn copy_mask(mask: &[u8]) -> [u8; MAX_STEMS / 8] {
+    let mut bytes = [0u8; MAX_STEMS / 8];
+    match mask.len() {
+        0 => {}
+        1 => bytes[0] = mask[0],
+        2 => {
+            bytes[0] = mask[0];
+            bytes[1] = mask[1];
+        }
+        _ => copy_mask_wide(&mut bytes, mask),
+    }
+    bytes
+}
+
+/// Emits a relative line on an open contour, updating `point` and `bounds`.
+/// O(1) for [`Pen`] and [`FlattenPen`].
+#[inline(always)]
+fn emit_line<S: Sink>(point: &mut Point, bounds: &mut Bounds, pen: &mut S, dx: f32, dy: f32) {
+    let x = point[0] + dx;
+    let y = point[1] + dy;
+    *point = [x, y];
+    bounds.grow(x, y);
+    pen.line_to(x, y);
+}
+
+/// Emits a relative cubic curve on an open contour, updating `point` and
+/// `bounds`. O(1) for [`Pen`], O(min(s, limit)) for [`FlattenPen`] sampling s
+/// pieces.
+#[inline(always)]
+fn emit_curve<S: Sink>(point: &mut Point, bounds: &mut Bounds, pen: &mut S, d: [f32; 6]) {
+    let [x, y] = *point;
+    let c0x = x + d[0];
+    let c0y = y + d[1];
+    let c1x = c0x + d[2];
+    let c1y = c0y + d[3];
+    let ex = c1x + d[4];
+    let ey = c1y + d[5];
+    *point = [ex, ey];
+    bounds.grow(c0x, c0y);
+    bounds.grow(c1x, c1y);
+    bounds.grow(ex, ey);
+    pen.cubic_to(c0x, c0y, c1x, c1y, ex, ey);
+}
 
 /// Precomputed 2-byte offset fast-lookup view of a subroutine INDEX.
 #[derive(Clone, Copy)]
@@ -474,6 +548,7 @@ struct Machine<'s, 'p, 'h, 'b, S: Sink> {
     point: Point,
     open: bool,
     stems: usize,
+    mask_len: usize,
     width_done: bool,
     /// The operators and operands counted.
     ops: u32,
@@ -493,9 +568,8 @@ struct Machine<'s, 'p, 'h, 'b, S: Sink> {
     blend_scalars: &'b mut [f32; MAX_BLEND_REGIONS],
     blend_active: [(u16, f32); 4],
     in_seac: bool,
-    /// The bounds of the points drawn, x min, y min, x max, y max; empty
-    /// when `bounds[0] > bounds[2]`.
-    bounds: [f32; 4],
+    /// The bounds of the points drawn in the current charstring.
+    bounds: Bounds,
 }
 
 impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
@@ -516,6 +590,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
             point: [0.0, 0.0],
             open: false,
             stems: 0,
+            mask_len: 0,
             width_done: source.cff.cff2,
             ops: 0,
             charged: work.spent,
@@ -528,7 +603,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
             blend_scalars,
             blend_active: [(0, 0.0); 4],
             in_seac: false,
-            bounds: EMPTY_BOUNDS,
+            bounds: Bounds::EMPTY,
         };
         machine.cap = machine.cap();
         machine.select(glyph)?;
@@ -612,20 +687,12 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         }
     }
 
-    /// Takes `(x, y)` into the bounds of the points drawn in the current
-    /// charstring (`seac` shifts its accent's bounds separately). O(1).
-    #[inline(always)]
-    fn grow_xy(&mut self, x: f32, y: f32) {
-        let [x0, y0, x1, y1] = self.bounds;
-        self.bounds = [fmin(x, x0), fmin(y, y0), fmax(x, x1), fmax(y, y1)];
-    }
-
     #[inline(always)]
     fn move_by(&mut self, dx: f32, dy: f32) {
         let x = self.point[0] + dx;
         let y = self.point[1] + dy;
         self.point = [x, y];
-        self.grow_xy(x, y);
+        self.bounds.grow(x, y);
         self.pen.move_to(x, y);
         self.open = true;
     }
@@ -634,45 +701,34 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     #[inline(always)]
     fn ensure_open(&mut self) {
         if !self.open {
-            self.pen.move_to(self.point[0], self.point[1]);
-            self.open = true;
+            self.open_contour();
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn open_contour(&mut self) {
+        self.pen.move_to(self.point[0], self.point[1]);
+        self.open = true;
+    }
+
+    /// Runs `f` on an open contour with local `point` and `bounds` copies
+    /// written back once when `f` returns. O(1) beyond `f`.
     #[inline(always)]
-    fn line_by_open(&mut self, dx: f32, dy: f32) {
-        let x = self.point[0] + dx;
-        let y = self.point[1] + dy;
-        self.point = [x, y];
-        self.grow_xy(x, y);
-        self.pen.line_to(x, y);
+    fn with_open_path(&mut self, f: impl FnOnce(&mut Point, &mut Bounds, &mut S)) {
+        self.ensure_open();
+        let mut point = self.point;
+        let mut bounds = self.bounds;
+        f(&mut point, &mut bounds, self.pen);
+        self.point = point;
+        self.bounds = bounds;
     }
 
     /// Emits a relative cubic curve, opening a contour if needed. O(1) for
     /// [`Pen`], O(min(s, limit)) for [`FlattenPen`] sampling s pieces.
     #[inline(always)]
     fn curve_by(&mut self, d: [f32; 6]) {
-        self.ensure_open();
-        self.curve_by_open(d);
-    }
-
-    /// Emits a relative cubic curve on an already-open contour and expands
-    /// `self.bounds` over its control and end points before invoking the sink.
-    /// O(1) for [`Pen`], O(min(s, limit)) for [`FlattenPen`] sampling s pieces.
-    #[inline(always)]
-    fn curve_by_open(&mut self, d: [f32; 6]) {
-        let [x, y] = self.point;
-        let c0x = x + d[0];
-        let c0y = y + d[1];
-        let c1x = c0x + d[2];
-        let c1y = c0y + d[3];
-        let ex = c1x + d[4];
-        let ey = c1y + d[5];
-        self.point = [ex, ey];
-        self.grow_xy(c0x, c0y);
-        self.grow_xy(c1x, c1y);
-        self.grow_xy(ex, ey);
-        self.pen.cubic_to(c0x, c0y, c1x, c1y, ex, ey);
+        self.with_open_path(|point, bounds, pen| emit_curve(point, bounds, pen, d));
     }
 
     #[inline(always)]
@@ -689,23 +745,36 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     #[inline(never)]
     fn stems(&mut self, values: &mut [f32], stack_len: usize, horizontal: bool) {
         let stack_len = self.width(values, stack_len, 0, true);
-        let mut edge = 0.0;
-        for pair in values[..stack_len].chunks_exact(2) {
-            let position = edge + pair[0];
-            let width = pair[1];
-            edge = position + width;
-            if width < 0.0 && width != -20.0 && width != -21.0 {
-                self.hints_valid = false;
+        let pairs = stack_len / 2;
+        let mut valid = self.hints_valid;
+        if self.in_seac {
+            for pair in values[..stack_len].chunks_exact(2) {
+                let width = pair[1];
+                if width < 0.0 && width != -20.0 && width != -21.0 {
+                    valid = false;
+                }
             }
-            if !self.in_seac {
-                self.hints.stems.push(Stem {
+        } else {
+            let stems = &mut self.hints.stems;
+            stems.reserve(pairs);
+            let mut edge = 0.0;
+            for pair in values[..stack_len].chunks_exact(2) {
+                let position = edge + pair[0];
+                let width = pair[1];
+                edge = position + width;
+                if width < 0.0 && width != -20.0 && width != -21.0 {
+                    valid = false;
+                }
+                stems.push(Stem {
                     horizontal,
                     position,
                     width,
                 });
             }
         }
-        self.stems += stack_len / 2;
+        self.hints_valid = valid;
+        self.stems += pairs;
+        self.mask_len = self.stems.div_ceil(8);
     }
 
     /// Loads the region scalars of the item variation data `vsindex`
@@ -745,9 +814,26 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         Ok(count)
     }
 
-    /// Handles `hintmask` (19) and `cntrmask` (20), returning the updated
-    /// table offset after the mask. Caller resets `stack_len = 0`.
-    /// O(s + m) for s implied vstem operands and m mask bytes.
+    /// Records the mask bytes for `hintmask` (19) or skips them for
+    /// `cntrmask` (20) starting at `pos` within `end`, returning the updated
+    /// offset. O(m) for m mask bytes.
+    #[inline(always)]
+    fn record_mask(&mut self, data: &[u8], b0: u8, pos: usize, end: usize) -> Result<usize> {
+        let length = self.mask_len;
+        if length > end - pos {
+            return Err(Error::Malformed("hintmask truncated"));
+        }
+        if b0 == 19 && !self.in_seac && length <= MAX_STEMS / 8 {
+            let bytes = copy_mask(&data[pos..pos + length]);
+            self.hints.masks.push((self.pen.len(), bytes));
+        }
+        Ok(pos + length)
+    }
+
+    /// Handles `hintmask` (19) and `cntrmask` (20) when implied vstem operands
+    /// or an unconsumed width precede the mask, returning the updated table
+    /// offset. Caller resets `stack_len = 0`. O(s + m) for s implied vstem
+    /// operands and m mask bytes.
     #[inline(never)]
     fn hintmask<const CFF2: bool>(
         &mut self,
@@ -763,18 +849,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         if !CFF2 {
             let _ = self.width(values, 0, 0, true);
         }
-        let length = self.stems.div_ceil(8);
-        if length > end - pos {
-            return Err(Error::Malformed("hintmask truncated"));
-        }
-        let mask = &self.source.data[pos..pos + length];
-        if b0 == 19 && !self.in_seac && length <= MAX_STEMS / 8 {
-            let mut bytes = [0; MAX_STEMS / 8];
-            bytes[..length].copy_from_slice(mask);
-            let command = self.pen.len();
-            self.hints.masks.push((command, bytes));
-        }
-        Ok(pos + length)
+        self.record_mask(self.source.data, b0, pos, end)
     }
 
     /// Executes a `blend` operator of `n` values on `values[..stack_len]`,
@@ -844,6 +919,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
     fn call_subr<const LOCAL: bool>(
         &self,
         fast: &Subrs<'_>,
+        data_len: usize,
         raw_index: i32,
         depth: usize,
         use_fast: bool,
@@ -852,7 +928,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
             return Err(Error::Limit("subroutine nesting"));
         }
         if use_fast {
-            if let Some(range) = fast.range_fast(raw_index, self.source.data.len()) {
+            if let Some(range) = fast.range_fast(raw_index, data_len) {
                 return Ok(range);
             }
         }
@@ -873,54 +949,59 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         match op {
             5 => {
                 if args.len() >= 2 {
-                    self.ensure_open();
-                    for pair in args.chunks_exact(2) {
-                        self.line_by_open(pair[0], pair[1]);
-                    }
+                    self.with_open_path(|point, bounds, pen| {
+                        for pair in args.chunks_exact(2) {
+                            emit_line(point, bounds, pen, pair[0], pair[1]);
+                        }
+                    });
                 }
             }
             6 | 7 => {
                 if !args.is_empty() {
-                    self.ensure_open();
-                    let mut horizontal = op == 6;
-                    for &d in args {
-                        if horizontal {
-                            self.line_by_open(d, 0.0);
-                        } else {
-                            self.line_by_open(0.0, d);
+                    self.with_open_path(|point, bounds, pen| {
+                        let mut horizontal = op == 6;
+                        for &d in args {
+                            if horizontal {
+                                emit_line(point, bounds, pen, d, 0.0);
+                            } else {
+                                emit_line(point, bounds, pen, 0.0, d);
+                            }
+                            horizontal = !horizontal;
                         }
-                        horizontal = !horizontal;
-                    }
+                    });
                 }
             }
             8 => {
                 if args.len() >= 6 {
-                    self.ensure_open();
-                    for six in args.chunks_exact(6) {
-                        self.curve_by_open(six.try_into().expect("six"));
-                    }
+                    self.with_open_path(|point, bounds, pen| {
+                        for six in args.chunks_exact(6) {
+                            emit_curve(point, bounds, pen, six.try_into().expect("six"));
+                        }
+                    });
                 }
             }
             24 => {
                 if args.len() >= 8 {
-                    self.ensure_open();
-                    let curves = (args.len() - 2) / 6;
-                    for six in args[..curves * 6].chunks_exact(6) {
-                        self.curve_by_open(six.try_into().expect("six"));
-                    }
-                    let rest = &args[curves * 6..];
-                    self.line_by_open(rest[0], rest[1]);
+                    self.with_open_path(|point, bounds, pen| {
+                        let curves = (args.len() - 2) / 6;
+                        for six in args[..curves * 6].chunks_exact(6) {
+                            emit_curve(point, bounds, pen, six.try_into().expect("six"));
+                        }
+                        let rest = &args[curves * 6..];
+                        emit_line(point, bounds, pen, rest[0], rest[1]);
+                    });
                 }
             }
             25 => {
                 if args.len() >= 8 {
-                    self.ensure_open();
-                    let lines = (args.len() - 6) / 2;
-                    for pair in args[..lines * 2].chunks_exact(2) {
-                        self.line_by_open(pair[0], pair[1]);
-                    }
-                    let six = &args[lines * 2..lines * 2 + 6];
-                    self.curve_by_open(six.try_into().expect("six"));
+                    self.with_open_path(|point, bounds, pen| {
+                        let lines = (args.len() - 6) / 2;
+                        for pair in args[..lines * 2].chunks_exact(2) {
+                            emit_line(point, bounds, pen, pair[0], pair[1]);
+                        }
+                        let six = &args[lines * 2..lines * 2 + 6];
+                        emit_curve(point, bounds, pen, six.try_into().expect("six"));
+                    });
                 }
             }
             26 | 27 => {
@@ -933,41 +1014,43 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     args = &args[1..];
                 }
                 if args.len() >= 4 {
-                    self.ensure_open();
-                    for four in args.chunks_exact(4) {
-                        let d = if op == 26 {
-                            [first, four[0], four[1], four[2], 0.0, four[3]]
-                        } else {
-                            [four[0], first, four[1], four[2], four[3], 0.0]
-                        };
-                        self.curve_by_open(d);
-                        first = 0.0;
-                    }
+                    self.with_open_path(|point, bounds, pen| {
+                        for four in args.chunks_exact(4) {
+                            let d = if op == 26 {
+                                [first, four[0], four[1], four[2], 0.0, four[3]]
+                            } else {
+                                [four[0], first, four[1], four[2], four[3], 0.0]
+                            };
+                            emit_curve(point, bounds, pen, d);
+                            first = 0.0;
+                        }
+                    });
                 }
             }
             _ => {
                 // 30 and 31: curves alternating between starting vertical
                 // and horizontal; the last may take a fifth operand.
                 if args.len() >= 4 {
-                    self.ensure_open();
-                    let mut horizontal = op == 31;
-                    let mut index = 0;
-                    while index + 4 <= args.len() {
-                        let a = &args[index..index + 4];
-                        let last = if args.len() - index == 5 {
-                            args[index + 4]
-                        } else {
-                            0.0
-                        };
-                        let d = if horizontal {
-                            [a[0], 0.0, a[1], a[2], last, a[3]]
-                        } else {
-                            [0.0, a[0], a[1], a[2], a[3], last]
-                        };
-                        self.curve_by_open(d);
-                        horizontal = !horizontal;
-                        index += 4;
-                    }
+                    self.with_open_path(|point, bounds, pen| {
+                        let mut horizontal = op == 31;
+                        let mut index = 0;
+                        while index + 4 <= args.len() {
+                            let a = &args[index..index + 4];
+                            let last = if args.len() - index == 5 {
+                                args[index + 4]
+                            } else {
+                                0.0
+                            };
+                            let d = if horizontal {
+                                [a[0], 0.0, a[1], a[2], last, a[3]]
+                            } else {
+                                [0.0, a[0], a[1], a[2], a[3], last]
+                            };
+                            emit_curve(point, bounds, pen, d);
+                            horizontal = !horizontal;
+                            index += 4;
+                        }
+                    });
                 }
             }
         }
@@ -1028,6 +1111,7 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         if data.len() > u32::MAX as usize {
             return Err(TRUNCATED);
         }
+        let data_len = data.len();
         let mut pos = pos as u32;
         let mut end = end as u32;
         let stack_cap: usize = if CFF2 { CFF2_STACK } else { CFF_STACK };
@@ -1077,9 +1161,21 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                                     stack_len += decoded - 1;
                                     let raw = i32::from(prev) - 139;
                                     let range = if stopped == 10 {
-                                        self.call_subr::<true>(&local_subrs, raw, depth, true)
+                                        self.call_subr::<true>(
+                                            &local_subrs,
+                                            data_len,
+                                            raw,
+                                            depth,
+                                            true,
+                                        )
                                     } else {
-                                        self.call_subr::<false>(&global_subrs, raw, depth, true)
+                                        self.call_subr::<false>(
+                                            &global_subrs,
+                                            data_len,
+                                            raw,
+                                            depth,
+                                            true,
+                                        )
                                     };
                                     match range {
                                         Ok((s, e)) => {
@@ -1191,9 +1287,9 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     stack_len -= 1;
                     let raw = values[stack_len] as i32;
                     let range = if b0 == 10 {
-                        self.call_subr::<true>(&local_subrs, raw, depth, !CFF2)
+                        self.call_subr::<true>(&local_subrs, data_len, raw, depth, !CFF2)
                     } else {
-                        self.call_subr::<false>(&global_subrs, raw, depth, !CFF2)
+                        self.call_subr::<false>(&global_subrs, data_len, raw, depth, !CFF2)
                     };
                     match range {
                         Ok((s, e)) => {
@@ -1289,13 +1385,12 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
                     stack_len = 0;
                 }
                 19 | 20 => {
-                    pos = match self.hintmask::<CFF2>(
-                        b0,
-                        values,
-                        stack_len,
-                        pos as usize,
-                        end as usize,
-                    ) {
+                    let next = if stack_len == 0 && self.width_done {
+                        self.record_mask(data, b0, pos as usize, end as usize)
+                    } else {
+                        self.hintmask::<CFF2>(b0, values, stack_len, pos as usize, end as usize)
+                    };
+                    pos = match next {
                         Ok(next) => next as u32,
                         Err(e) => break 'run Err(e),
                     };
@@ -1362,7 +1457,13 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
         };
         let (base, accent) = (code(bchar)?, code(achar)?);
         self.close();
-        let saved = (self.local, self.vsindex, self.width_done, self.stems);
+        let saved = (
+            self.local,
+            self.vsindex,
+            self.width_done,
+            self.stems,
+            self.mask_len,
+        );
         let mut merged = self.bounds;
         self.in_seac = true;
         for (glyph, offset) in [(base, [0.0, 0.0]), (accent, [adx, ady])] {
@@ -1370,25 +1471,32 @@ impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
             self.point = [0.0, 0.0];
             self.width_done = false;
             self.stems = 0;
-            self.bounds = EMPTY_BOUNDS;
+            self.mask_len = 0;
+            self.bounds = Bounds::EMPTY;
             self.pen.set_offset(offset);
             let (pos, end) = self.source.cff.charstring_range(self.source.data, glyph)?;
             self.run_inner::<false>(values, pos, end)?;
             self.close();
-            if self.bounds[0] <= self.bounds[2] {
-                let [x0, y0, x1, y1] = self.bounds;
+            if let Some([x0, y0, x1, y1]) = self.bounds.get() {
                 let [ox, oy] = offset;
-                merged = [
-                    fmin(x0 + ox, merged[0]),
-                    fmin(y0 + oy, merged[1]),
-                    fmax(x1 + ox, merged[2]),
-                    fmax(y1 + oy, merged[3]),
+                let [nx0, ny0, mx1, my1] = merged.0;
+                merged.0 = [
+                    fmax(-(x0 + ox), nx0),
+                    fmax(-(y0 + oy), ny0),
+                    fmax(x1 + ox, mx1),
+                    fmax(y1 + oy, my1),
                 ];
             }
         }
         self.bounds = merged;
         self.pen.set_offset([0.0, 0.0]);
-        (self.local, self.vsindex, self.width_done, self.stems) = saved;
+        (
+            self.local,
+            self.vsindex,
+            self.width_done,
+            self.stems,
+            self.mask_len,
+        ) = saved;
         self.in_seac = false;
         Ok(())
     }

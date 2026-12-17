@@ -459,7 +459,8 @@ impl FlattenMap {
     /// General fallback of [`FlattenMap::map_units`] for off-diagonal
     /// transforms (e.g. rotated COLRv1 layers), non-zero offsets, or huge
     /// scales. O(1).
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn map_units_general(&self, p: Point) -> [f64; 2] {
         let mapped = self.mapping.map(p);
         if self.in_bounds {
@@ -517,8 +518,12 @@ impl<'a, const PREMULT: bool, const COUNT: bool> FlattenPen<'a, PREMULT, COUNT> 
     /// Maps one font-unit point into clamped `f64` raster units. O(1).
     #[inline(always)]
     fn map_point(&self, p: Point) -> [f64; 2] {
-        if PREMULT && (!COUNT || self.offset_zero) {
-            self.map.map_units_premult(p, self.units)
+        if PREMULT {
+            if !COUNT || self.offset_zero {
+                self.map.map_units_premult(p, self.units)
+            } else {
+                self.map.map_units_general(p)
+            }
         } else {
             self.map.map_units(p)
         }
@@ -573,9 +578,27 @@ impl<const PREMULT: bool, const COUNT: bool> Sink for FlattenPen<'_, PREMULT, CO
         if COUNT {
             self.commands += 1;
         }
-        let c0 = self.map_point([c0x, c0y]);
-        let c1 = self.map_point([c1x, c1y]);
-        let p = self.map_point([px, py]);
+        let (c0, c1, p) = if PREMULT {
+            if !COUNT || self.offset_zero {
+                (
+                    self.map.map_units_premult([c0x, c0y], self.units),
+                    self.map.map_units_premult([c1x, c1y], self.units),
+                    self.map.map_units_premult([px, py], self.units),
+                )
+            } else {
+                (
+                    self.map.map_units_general([c0x, c0y]),
+                    self.map.map_units_general([c1x, c1y]),
+                    self.map.map_units_general([px, py]),
+                )
+            }
+        } else {
+            (
+                self.map.map_units([c0x, c0y]),
+                self.map.map_units([c1x, c1y]),
+                self.map.map_units([px, py]),
+            )
+        };
         self.flattener.cubic_to_units(c0, c1, p);
     }
 
