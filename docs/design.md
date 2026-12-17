@@ -948,7 +948,9 @@ each atlas entry when it is created:
 | Any other simple `glyf` outline of a face without `fvar` and without the flags, CFF (version 1) | Clear |
 
 **Overlap test**, on the entry's own flattened 24.8 segments with exact
-integer arithmetic (`i64` orientation tests):
+integer arithmetic (`i32` contour orientation and fold checks when bounds
+prove no overflow, `i64` segment intersection and general orientation, `i128`
+when doubled area reaches `i64::MIN`):
 
 1. **Segments.** Each contour's segments of positive length run from each
    point to the next distinct one, and from the last back to the first.
@@ -962,12 +964,13 @@ integer arithmetic (`i64` orientation tests):
    - An outline of at most 256 points, each contour's closing point
      included (`overlap::SMALL`), maps each segment's box to the columns
      and rows of a 64 × 64 grid it spans, and sets the segment's bit in
-     four tables of 256-bit sets: the segments whose spans start at or
-     before each column, those whose spans end before it, and the same for
-     rows, each summed over the columns or rows before it. The earlier
-     segments whose spans meet a segment's in both axes, other than the
-     one before it, are four lookups and a few bitwise operations away, and
-     each is tested exactly. O(s + q) for q such pairs.
+     four tables of bit sets (1, 2, or 4 64-bit words per cell by edge
+     count): the segments whose spans start at or before each column,
+     those whose spans end before it, and the same for rows, each summed
+     over the columns or rows before it. The earlier segments whose spans
+     meet a segment's in both axes, other than the one before it, are four
+     lookups and a few bitwise operations away, and each is tested
+     exactly. O(s + q) for q such pairs.
    - A larger outline lists each segment in every cell of a uniform grid,
      of at most one cell a segment, that its box meets, doubling the cells'
      width while the listings pass four a segment, and tests each two
