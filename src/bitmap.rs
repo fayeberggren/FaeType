@@ -155,7 +155,7 @@ enum Found {
 /// per `CBLC` strike, n glyphs of the largest index subtable searched, at
 /// most [`MAX_GLYPH_BYTES`] bytes b and [`MAX_GLYPH_PIXELS`] pixels p
 /// decoded, and the pixels written, plus the k blocks a JPEG's scans code,
-/// and O(s log s) once a face to order its strikes ([`Strikes`]).
+/// and O(s log s) once a face to order its strikes by size.
 pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Color {
     let mut budget = Budget::GLYPH;
     let color = color_glyph_within(face, glyph, ppem, &mut budget);

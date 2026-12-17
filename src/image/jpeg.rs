@@ -140,8 +140,8 @@ pub fn size(data: &[u8]) -> Result<Size, Error> {
 /// when none does: its pixels padded to whole MCUs, which every
 /// component's blocks cover; and the blocks its scans code, each scan's as
 /// [`decode`] walks them, a superset of those it accepts. `None` when its
-/// scans pass [`within_limits`], which [`decode`] then refuses before
-/// decoding. O(bytes).
+/// scans number over 500 or code over 48 blocks for every 64 padded
+/// pixels, which [`decode`] then refuses before decoding. O(bytes).
 pub fn extent(data: &[u8]) -> Option<(u64, u64)> {
     let mut reader = BitReader::new(data, 2);
     let mut frame: Option<Frame> = None;
@@ -321,8 +321,9 @@ struct Tables {
 
 /// Decodes the image into `output`, at least [`Size::bytes`] long, and
 /// returns its size. JPEG has no alpha, so both forms are the same. An
-/// image whose scans pass [`within_limits`] fails with
-/// [`Error::LimitExceeded`] before it decodes, as [`extent`] finds, and
+/// image whose scans number over 500 or code over 48 blocks for every 64
+/// padded pixels fails with [`Error::LimitExceeded`] before it decodes, as
+/// [`extent`] finds, and
 /// each scan is checked again before it decodes. O(compressed bytes +
 /// padded pixels), its scans coding at most 3 blocks for every 4 padded
 /// pixels.
