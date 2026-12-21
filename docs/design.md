@@ -1554,7 +1554,7 @@ A glyph and a path also draw nothing past 2²⁰ px a side.
 The limits above bound each raster and picture, not all that a face draws. So
 each face also meters its work in three leaky buckets: work fills a bucket, and
 each draw lets some out. A bucket's level is the face's *strain*
-(`Face::strain`, `face::Meter`). The levels are atomic counts that the face's
+(`Face::strain`, `face::Meter`). The strains are atomic counts that the face's
 instances share, and none falls below 0.
 
 | Meter | Filled by | Adds | Lets out |
