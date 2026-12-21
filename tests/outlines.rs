@@ -42,7 +42,7 @@
 //! [`RasterWork::max_flattened`] / [`RASTER_MARGIN`] points, and its
 //! weighted work, its fill, overlap test, points flattened, and decoder
 //! work as [`RasterWork::weighted`] weighs them, within
-//! [`RasterWork::drain`] / [`DRAIN_MARGIN`], and no face's levels move
+//! [`RasterWork::drain`] / [`DRAIN_MARGIN`], and no face's strains move
 //! from 0 ([`Face::strain`]). It prints its own count, the heaviest
 //! glyphs, and the least margin at each size.
 //!

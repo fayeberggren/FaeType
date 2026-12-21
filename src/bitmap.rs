@@ -15,7 +15,7 @@
 //! an image that fails, passes a limit, or would scale past 4.096 pixels a
 //! side is skipped while the other strikes are still tried. The reading
 //! and decoding work of the images a glyph tries ([`image::read_work`],
-//! [`image::decode_work`]) goes into its face's decode level
+//! [`image::decode_work`]) goes into its face's decode strain
 //! ([`crate::face::Meter::Decode`]). A glyph with records of which none
 //! decodes draws its outline, or when it has none, `.notdef` ([`Color`]).
 //!

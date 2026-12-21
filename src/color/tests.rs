@@ -1254,10 +1254,10 @@ fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
     };
     let draw = |glyph| picture(render(&instance, glyph, &style, &mut Scratch::default()).unwrap());
     let level = || instance.face().strain(Meter::Decode);
-    // An image within MAX_DECODED units leaves its face's level at 0.
+    // An image within MAX_DECODED units leaves its face's strain at 0.
     assert_eq!(pixel(&draw(2), 8, -8), [128, 128, 128, 255]);
     assert_eq!(level(), 0);
-    // A larger one draws at 16 px and fills the level by 64 a unit of
+    // A larger one draws at 16 px and raises the strain by 64 a unit of
     // decoding past it, so the face turns hostile at its sixth draw.
     let p = draw(1);
     assert!(
@@ -1299,7 +1299,7 @@ fn max_decoded_fits_glyph_images_of_fontself_s_sizes() {
     assert!(units(822_655, 1000) > MAX_DECODED);
     assert_eq!(read_work(1_096_896) + 1_000_000, MAX_DECODED);
     // At its usual 500 × 500, even an 8-bit PNG stored uncompressed fits, so
-    // its glyph draws without moving the face's level.
+    // its glyph draws without moving the face's strain.
     let image = solid(500, 500, [200, 40, 90]);
     assert_eq!(units(image.len(), 500), 1_584_470);
     let document = format!(

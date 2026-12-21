@@ -8,7 +8,7 @@
 //! `CBDT` before `sbix` ([`crate::bitmap`]). A `COLR` table without a
 //! `CPAL` table is ignored, as the COLR chapter requires, and so is a
 //! malformed one. A glyph's picture below 1.022 px per em goes into its
-//! face's [`Meter::Picture`] level ([`Face::strain`]), and a hostile
+//! face's [`Meter::Picture`] strain ([`Face::strain`]), and a hostile
 //! face's glyphs draw as `.notdef`.
 //!
 //! [`has_color`] and [`has_color_glyph`] tell whether a face, or one of
@@ -126,7 +126,7 @@ pub fn has_color_glyph(face: &Face, glyph: u16) -> bool {
 }
 
 /// Adds a colour picture of `face` drawn at `size` to the face's
-/// [`Meter::Picture`] level ([`Face::strain`]), while the picture's limit
+/// [`Meter::Picture`] strain ([`Face::strain`]), while the picture's limit
 /// ([`paint::max_work`]) grows with the size, below 1.022 px per em: 32
 /// for each pixel operation of the `work` it took, its compilation's among
 /// them, as far as it got, and at most its limit; letting out 32 for each

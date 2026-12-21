@@ -99,7 +99,7 @@ pub struct Face {
     tables: Ranges,
     /// Whether an outline failure has been logged.
     logged: AtomicBool,
-    /// The levels of its buckets, by [`Meter`] ([`Face::strain`]).
+    /// Its strains, by [`Meter`] ([`Face::strain`]).
     strain: [AtomicU64; 3],
     /// [`OK`], [`HOSTILE`], or [`DEAD`], only ever moving forward.
     state: AtomicU8,
@@ -361,9 +361,9 @@ impl Face {
         self.id
     }
 
-    /// The level of the face's bucket for `meter`: each event it meters
-    /// adds its work and lets out its drain, the level never falling below
-    /// 0 ([`Meter`]). Every real font
+    /// The face's strain, how full its bucket for `meter` is: each event it
+    /// meters adds its work and lets out its drain, the strain never
+    /// falling below 0 ([`Meter`]). Every real font
     /// measured leaves each at 0. Once one passes [`MAX_STRAIN`] the face is
     /// hostile for good and draws `.notdef` in place of every glyph, and
     /// once one passes twice that it rasterises nothing for good
@@ -372,16 +372,16 @@ impl Face {
         self.strain[meter as usize].load(Ordering::Relaxed)
     }
 
-    /// Whether one of the face's levels has ever passed [`MAX_STRAIN`].
+    /// Whether one of the face's strains has ever passed [`MAX_STRAIN`].
     /// O(1).
     pub(crate) fn hostile(&self) -> bool {
         self.state.load(Ordering::Relaxed) >= HOSTILE
     }
 
-    /// Adds `work` to the face's level for `meter` and lets out `drain`,
+    /// Adds `work` to the face's strain for `meter` and lets out `drain`,
     /// never below 0; past [`MAX_STRAIN`] the face turns hostile, the
     /// first call to take it there logging one line, and past twice that
-    /// dead. O(1), retried while other threads change the level at once.
+    /// dead. O(1), retried while other threads change the strain at once.
     pub(crate) fn strain_by(&self, meter: Meter, work: u64, drain: u64) {
         let strain = &self.strain[meter as usize];
         let mut level = strain.load(Ordering::Relaxed);
@@ -426,7 +426,7 @@ impl Face {
     /// Adds the `units` of reading and decoding work an SVG glyph's or
     /// colour bitmap's images took ([`crate::image::read_work`],
     /// [`crate::image::decode_work`]) to the face's [`Meter::Decode`]
-    /// level, 64 for each unit past [`MAX_DECODED`]. O(1).
+    /// strain, 64 for each unit past [`MAX_DECODED`]. O(1).
     pub(crate) fn strain_decoding(&self, units: u64) {
         let past = units.saturating_sub(MAX_DECODED);
         self.strain_by(Meter::Decode, past.saturating_mul(64), 0);
@@ -706,7 +706,7 @@ const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 
 /// What each outline load outside a raster, of [`FaceInstance::extents`]
 /// or of a varied advance without `HVAR`, lets out of its face's
-/// [`Meter::Raster`] level, at most what it adds: 2²³ units, a quarter of
+/// [`Meter::Raster`] strain, at most what it adds: 2²³ units, a quarter of
 /// [`MAX_WORK`] weighted as a raster weighs its load, which the heaviest
 /// load measured, 283.321 units, keeps 1,85 times under.
 const LOAD_DRAIN: u64 = 1 << 23;
@@ -720,18 +720,18 @@ const LOAD_DRAIN: u64 = 1 << 23;
 /// `MAX_RASTER`, beyond which a glyph draws nothing anyway.
 pub const MAX_FLATTENED: usize = 1 << 21;
 
-/// The level past which a face is hostile ([`Face::strain`]): 2³⁰ units
+/// The strain past which a face is hostile ([`Face::strain`]): 2³⁰ units
 /// of work beyond what the drains let out, about 3,8 × 10⁹ instructions
 /// of rasters or pictures, and 2²⁴ units of decoding past
 /// [`MAX_DECODED`], up to about 10¹⁰ instructions, or 1,1 × 10¹⁰ in PNGs
 /// converted through a `cHRM` matrix ([`crate::image::decode_work`]).
 /// The face draws `.notdef` in place of every glyph from then on, and
-/// rasterises nothing once a level passes twice that, which only a
+/// rasterises nothing once a strain passes twice that, which only a
 /// `.notdef` heavier than its drain, or work already under way, can then
 /// add.
 pub const MAX_STRAIN: u64 = 1 << 30;
 
-/// What a face's levels meter ([`Face::strain`]): rasters and pictures in
+/// What a face's strains meter ([`Face::strain`]): rasters and pictures in
 /// units of about 3,5 instructions, as fill work retires them, and
 /// decoding in 64ths of [`crate::image::decode_work`]'s units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -763,7 +763,7 @@ impl Meter {
 }
 
 /// The reading and decoding work each SVG glyph or colour bitmap drawn
-/// lets out of its face's [`Meter::Decode`] level: 2²¹ units, so a face's
+/// lets out of its face's [`Meter::Decode`] strain: 2²¹ units, so a face's
 /// images take at most about 1,3 × 10⁹ instructions a glyph without
 /// filling it, or 1,4 × 10⁹ in PNGs converted through a `cHRM` matrix
 /// ([`crate::image::decode_work`]). The largest image of every real font
@@ -777,7 +777,7 @@ impl Meter {
 pub const MAX_DECODED: u64 = 1 << 21;
 
 /// A face's states ([`Face::hostile`]): every glyph drawn; `.notdef` in
-/// place of every other glyph, once a level passes [`MAX_STRAIN`]; and no
+/// place of every other glyph, once a strain passes [`MAX_STRAIN`]; and no
 /// raster at all, once one passes twice that.
 const OK: u8 = 0;
 const HOSTILE: u8 = 1;
@@ -810,7 +810,7 @@ impl RasterWork {
     }
 
     /// What each outline raster at `size` px per em lets out of its
-    /// face's [`Meter::Raster`] level: 2²³ + a quarter of
+    /// face's [`Meter::Raster`] strain: 2²³ + a quarter of
     /// [`raster::max_work`], which the heaviest raster of every real font
     /// measured keeps 1,5 times under, so a face's rasters cost at most
     /// this much each without filling it. O(1).
@@ -1051,7 +1051,7 @@ impl FaceInstance {
     /// `HVAR`'s delta, or else the phantom points' at the instance,
     /// rounded halves up and clamped to 0, as HarfBuzz rounds and clamps
     /// it, and to 16 em; 0 for a glyph past `maxp`'s count. The phantom
-    /// points' load goes into the face's [`Meter::Raster`] level, and a
+    /// points' load goes into the face's [`Meter::Raster`] strain, and a
     /// hostile face, which loads no outline, gives `hmtx`'s advance. O(1)
     /// at the default location, else O(r) with `HVAR`, else the glyph's
     /// outline load.
@@ -1116,7 +1116,7 @@ impl FaceInstance {
 
     /// Counts the decoder `work` of an outline load outside a raster, of
     /// [`FaceInstance::extents`] or a varied advance, into the face's
-    /// [`Meter::Raster`] level as a raster weighs its load
+    /// [`Meter::Raster`] strain as a raster weighs its load
     /// ([`RasterWork::weighted`]), letting out at most what it adds and
     /// at most [`LOAD_DRAIN`]. O(1).
     fn strain_load(&self, work: u64) {
@@ -1441,7 +1441,7 @@ impl FaceInstance {
     /// `glyf` glyph at the default location, its header's bounds with
     /// `hmtx`'s left side bearing; otherwise the bounds of its outline's
     /// points, rounded, the load going into the face's [`Meter::Raster`]
-    /// level; zero for an empty glyph, `None` when the outline fails or a
+    /// strain; zero for an empty glyph, `None` when the outline fails or a
     /// hostile face would load it. O(the outline's points).
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
         let face = &self.0.face;
@@ -1696,7 +1696,7 @@ impl FaceInstance {
     /// the face's `.notdef`, the failure logged once per face, and nothing
     /// when `.notdef` fails too. Each call at most
     /// [`crate::paint::MAX_SIDE`] px per em, unless its face is dead, goes
-    /// into the face's [`Meter::Raster`] level; a hostile face draws
+    /// into the face's [`Meter::Raster`] strain; a hostile face draws
     /// `.notdef` without trying the glyph, flagged
     /// [`GlyphRaster::hostile`], and a dead one nothing ([`Face::strain`]).
     /// O(p log p + s + min(w, c) + min(f, l)) for p outline points,
@@ -2492,7 +2492,7 @@ mod tests {
         strain(Meter::Raster, MAX_STRAIN, 0);
         assert_eq!(side(draw(1)), Some((10, false)));
         assert!(level(Meter::Raster) < MAX_STRAIN);
-        // Past it on any level, .notdef in their place, flagged, and
+        // Past it on any meter, .notdef in their place, flagged, and
         // .notdef itself as ever.
         strain(Meter::Picture, MAX_STRAIN + 1, 0);
         assert!(face.face().hostile());
@@ -2527,7 +2527,7 @@ mod tests {
             raster::max_work(16.0) as usize / 16
         );
         assert_eq!(RasterWork::max_flattened(4096.0), MAX_FLATTENED);
-        // The level never falls below 0.
+        // The strain never falls below 0.
         let instance = instance(font_of(&[square(), Vec::new()]));
         let face = instance.face();
         let level = || face.strain(Meter::Raster);
