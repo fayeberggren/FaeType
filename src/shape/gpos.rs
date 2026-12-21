@@ -649,10 +649,11 @@ fn accept_ligature(info: &[GlyphInfo], idx: usize) -> bool {
 }
 
 /// The base glyph before the current mark, skipping marks and the glyphs
-/// `accept` refuses that `coverage` does not cover. Until the lookup
-/// ends, the base found serves each later mark that no other candidate
-/// precedes, in nested lookups too, whichever attachment type found it,
-/// as HarfBuzz keeps it. O(glyphs searched).
+/// `accept` refuses that `coverage` does not cover; none when the lookup's
+/// mask is off at the first other glyph. Until the lookup ends, what was
+/// found serves each later mark that no other candidate precedes, in
+/// nested lookups too, whichever attachment type found it, as HarfBuzz
+/// keeps it. O(glyphs searched).
 fn find_base(
     context: &mut Context,
     coverage: &[u8],
@@ -675,8 +676,8 @@ fn find_base(
         {
             step = Step::Skip;
         }
-        if step == Step::Match {
-            context.s.last_base = Some(j - 1);
+        if step != Step::Skip {
+            context.s.last_base = (step == Step::Match).then_some(j - 1);
             break;
         }
         j -= 1;

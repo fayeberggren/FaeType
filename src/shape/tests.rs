@@ -764,6 +764,14 @@ fn marks_attach_to_bases_and_to_marks() {
     assert_eq!(shaped[1].3, [300 - 50 - base_advance, -100]);
     let shaped = run(&face, "a\u{301}\u{301}", &[]);
     assert_eq!(shaped[2].3, [300 - 50 + 60 - 50 - base_advance, 700 + 900]);
+    // 'b' takes no marks, and with the feature off there the search for
+    // a base does not go past it to 'a'.
+    let off = Feature {
+        start: 1,
+        end: 2,
+        ..Feature::new(b"mark", 0)
+    };
+    assert_eq!(run(&face, "ab\u{301}", &[off])[2].3, [0, 0]);
 }
 
 #[test]
