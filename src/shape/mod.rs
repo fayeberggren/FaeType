@@ -139,8 +139,8 @@ pub fn native_direction(script: Script) -> Option<Direction> {
 
 /// Shapes `run` in `instance` with `features`, which add to and override
 /// the shaper's own. O(characters × applied lookups), within the run's
-/// operation budget; past it, the glyphs not yet reached keep their
-/// nominal mapping.
+/// glyph and operation limits, past which no further lookup applies and
+/// each glyph stays as the lookups so far left it.
 pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> ShapedRun {
     let face = instance.face();
     if run.range.is_empty() {

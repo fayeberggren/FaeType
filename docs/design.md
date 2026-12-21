@@ -736,7 +736,8 @@ full here too:
 | Glyph buffer | 256 × the run's input length, and never less than 65.536 glyphs |
 | Operations | 4.096 × the run's input length, and never less than 65.536 |
 
-At a limit the run's remaining glyphs keep the glyphs that `cmap` gave them.
+At the glyph or operation limit no further lookup applies, and each glyph stays
+as the lookups so far left it.
 
 Operations are charged wherever HarfBuzz counts down `max_ops`, at its commit
 `6aa278829ef3`:
@@ -2658,7 +2659,7 @@ What FæType does when it cannot draw something as asked:
 | Malformed font or required table | The face is rejected, and logged once per file |
 | Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails the [checks of shaping](#checks-on-gsub-and-gpos) | The table is ignored for the face, a `GSUB` or `GPOS` whole. A cursive or anchor-matrix anchor that reads past its data attaches nothing, and a value record's device table that does adds nothing, since HarfBuzz checks those only as it reads them |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
-| Shaping limit reached | The remaining glyphs keep the glyphs that `cmap` gave them |
+| Shaping's glyph or operation limit reached | No further lookup applies, and each glyph stays as the lookups so far left it |
 | A character that no face has | `.notdef` of the primary face |
 | A family-list style whose collection has no face that loads, so no primary face | Its text lays out without glyphs, advance, or line height. Lines, cursors, carets, and breaking again work, and nothing is drawn |
 | An outline, its flattening, or its fill over a limit (below) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit. `FaceInstance::polygons` returns the error and leaves its polygons as they were |
