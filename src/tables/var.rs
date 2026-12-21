@@ -14,6 +14,10 @@ use super::{Reader, Result, TRUNCATED, Tag, from, u16_at, u32_at};
 /// One in 2.14.
 pub const ONE: i32 = 1 << 14;
 
+/// The most a delta of `avar` version 2 moves a coordinate either way, as
+/// in HarfBuzz: from one end of [−1, 1] to the other.
+const MOST_DELTA: f32 = 2.0 * ONE as f32;
+
 /// A variation axis of `fvar`, its range widened to take in its default.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Axis {
@@ -170,8 +174,8 @@ impl<'a> Avar<'a> {
                     Some(map) => map_index(map, axis as u32),
                     None => axis as u32,
                 };
-                let delta = super::round(store.delta(index, &scalars)) as i32;
-                (coord + delta).clamp(-ONE, ONE)
+                let delta = store.delta(index, &scalars).clamp(-MOST_DELTA, MOST_DELTA);
+                (coord + super::round(delta) as i32).clamp(-ONE, ONE)
             })
             .collect();
         coords.copy_from_slice(&mapped);
@@ -823,5 +827,29 @@ pub mod tests {
         let mut coords = [ONE / 2];
         avar.map(&mut coords);
         assert_eq!(coords, [ONE / 2 - 2048]);
+    }
+
+    #[test]
+    fn limits_an_avar_2_delta_to_2_either_way() {
+        // One axis whose segment map takes 1 to `to`, and whose one region
+        // holds everywhere, with the largest or the smallest 32-bit delta.
+        for (delta, to, mapped) in [
+            (i32::MAX, 16384, ONE),
+            (i32::MIN, 16384, -ONE),
+            (i32::MIN, 28672, -ONE / 4),
+        ] {
+            let mut avar = Bytes::default();
+            avar.u16(2).u16(0).u16(0).u16(1).u16(2);
+            avar.i16(0).i16(0).i16(16384).i16(to);
+            avar.u32(0).u32(26);
+            // The store: its region list 12 bytes on, its one data 22.
+            avar.u16(1).u32(12).u16(1).u32(22);
+            avar.u16(1).u16(1).i16(0).i16(0).i16(0);
+            avar.u16(1).u16(0x8001).u16(1).u16(0).i32(delta);
+            let avar = Avar::new(&avar.0, 1).unwrap();
+            let mut coords = [ONE];
+            avar.map(&mut coords);
+            assert_eq!(coords, [mapped]);
+        }
     }
 }
