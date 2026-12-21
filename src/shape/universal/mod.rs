@@ -13,7 +13,7 @@
 pub mod category;
 pub mod machine;
 
-use crate::unicode::props::{GeneralCategory, Script};
+use crate::unicode::props::Script;
 
 use super::apply::Tables;
 use super::buffer::{Buffer, GlyphInfo, gprops};
@@ -63,7 +63,6 @@ pub fn joins(script: Script) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct UniversalPlan {
     pub rphf: u32,
-    pub pref: u32,
 }
 
 impl UniversalPlan {
@@ -73,17 +72,9 @@ impl UniversalPlan {
         use crate::tables::Tag;
         UniversalPlan {
             rphf: plan.one_mask(Tag::new(b"rphf")),
-            pref: plan.one_mask(Tag::new(b"pref")),
         }
     }
 }
-
-/// Flags in a glyph's `shaper_position`: substituted before the
-/// substitution flags were last cleared, formed by `rphf`, formed by
-/// `pref`.
-const REPLACED: u8 = 0x01;
-const REPH: u8 = 0x02;
-const PREF: u8 = 0x04;
 
 pub fn category(info: &GlyphInfo) -> Category {
     Category::from_u8(info.shaper)
@@ -138,32 +129,22 @@ pub fn setup_masks(plan: &Plan, buffer: &mut Buffer, before: Option<Class>, afte
     for info in &mut buffer.info {
         let category = char::from_u32(info.codepoint).map_or(Category::O, category::category);
         info.shaper = category as u8;
-        info.shaper_position = 0;
     }
 }
 
-/// Whether a cluster of `kind` is reordered and has `rphf` and `pref`
-/// applied: the standard, virama-terminated, and broken ones.
-fn reorders(kind: Kind) -> bool {
-    matches!(kind, Kind::Standard | Kind::ViramaTerminated | Kind::Broken)
-}
-
-/// The machine's view of `info`: its class, and whether it is a mark of
-/// `General_Category` Mn or Mc.
-fn unit(info: &GlyphInfo) -> Unit {
-    Unit {
-        category: category(info),
-        mark: matches!(info.category, GeneralCategory::Mn | GeneralCategory::Mc),
-    }
-}
-
-/// The clusters of `infos`, each one's end and kind. O(n).
-fn syllables(infos: &[GlyphInfo]) -> Vec<(usize, u8)> {
-    let units: Vec<Unit> = infos.iter().map(unit).collect();
-    machine::syllables(&units)
-        .into_iter()
-        .map(|(end, kind)| (end, kind as u8))
-        .collect()
+/// The first character of `infos` in a cluster, and the clusters from
+/// there on: each one's end and kind. O(n).
+fn syllables(infos: &[GlyphInfo]) -> (usize, Vec<(usize, u8)>) {
+    let units: Vec<Unit> = infos
+        .iter()
+        .map(|info| Unit {
+            category: category(info),
+            mark: info.is_mark_category(),
+        })
+        .collect();
+    let (first, clusters) = machine::syllables(&units);
+    let clusters = clusters.into_iter().map(|(end, kind)| (end, kind as u8));
+    (first, clusters.collect())
 }
 
 /// Whether the first cluster of the characters `text` is broken, so it
@@ -179,21 +160,31 @@ pub fn starts_broken_syllable(text: &[u32]) -> bool {
             info
         })
         .collect();
-    syllables(&infos)
+    let (_, clusters) = syllables(&infos);
+    clusters
         .first()
         .is_some_and(|&(_, kind)| kind == Kind::Broken as u8)
 }
 
 /// Validates the run's clusters, the first pause, before any lookup of
 /// the shaper's: numbers them and marks each unsafe to break inside
-/// ([`syllable::setup`]), puts `circle` (when the face has a dotted
-/// circle) at the start of each broken cluster, after a leading repha
-/// ([`syllable::insert_dotted_circles`]), and enables `rphf` on the
-/// first three glyphs of each cluster that reorders, as the
-/// specification scopes it, and `pref` on all of them. O(n).
+/// ([`syllable::setup`]); enables `rphf` on a repha, or on the first
+/// three glyphs of a cluster that starts with none, as the specification
+/// scopes it; and puts `circle` (when the face has a dotted circle) at the
+/// start of each broken cluster, after a leading repha
+/// ([`syllable::insert_dotted_circles`]). O(n).
 pub fn setup_syllables(plan: &UniversalPlan, t: &Tables, circle: Option<u16>, buffer: &mut Buffer) {
-    let found = syllables(&buffer.info);
-    syllable::setup(buffer, &found);
+    let (first, clusters) = syllables(&buffer.info);
+    syllable::setup(buffer, first, &clusters);
+    let mut start = 0;
+    for end in syllable::ends(buffer) {
+        let repha = category(&buffer.info[start]) == Category::R;
+        let scope = if repha { 1 } else { 3 }.min(end - start);
+        for info in &mut buffer.info[start..start + scope] {
+            info.mask |= plan.rphf;
+        }
+        start = end;
+    }
     if let Some(glyph) = circle {
         let circle = DottedCircle {
             glyph,
@@ -204,78 +195,56 @@ pub fn setup_syllables(plan: &UniversalPlan, t: &Tables, circle: Option<u16>, bu
         };
         syllable::insert_dotted_circles(buffer, t, &circle);
     }
-    let mut start = 0;
-    for end in syllable::ends(buffer) {
-        if reorders(kind(&buffer.info[start])) {
-            for (i, info) in buffer.info[start..end].iter_mut().enumerate() {
-                if i < 3 {
-                    info.mask |= plan.rphf;
-                }
-                info.mask |= plan.pref;
-            }
-        }
-        start = end;
-    }
 }
 
-/// Forgets which glyphs were substituted, remembering in their flags
-/// those that were, so the glyphs the next feature forms show: before
-/// `rphf`, and with [`record_rphf`] before `pref`. O(n).
+/// Forgets which glyphs were substituted, so the glyphs the next feature
+/// forms show: before `rphf`, and with [`record_rphf`] before `pref`.
+/// O(n).
 pub fn clear_substituted(buffer: &mut Buffer) {
     for info in &mut buffer.info {
-        if info.substituted() {
-            info.shaper_position |= REPLACED;
-            info.glyph_props &= !gprops::SUBSTITUTED;
-        }
+        info.glyph_props &= !gprops::SUBSTITUTED;
     }
 }
 
-/// Flags in each cluster the first glyph with `mask` that the feature
-/// just applied substituted. O(n).
-fn record(buffer: &mut Buffer, mask: u32, flag: u8) {
-    if mask == 0 {
-        return;
-    }
+/// Gives the first glyph of each cluster that the feature just applied
+/// substituted, of those from its start that `takes` it, the class
+/// `category`. O(n).
+fn record(buffer: &mut Buffer, category: Category, takes: impl Fn(&GlyphInfo) -> bool) {
     let mut start = 0;
     for end in syllable::ends(buffer) {
         if let Some(info) = buffer.info[start..end]
             .iter_mut()
-            .find(|info| info.mask & mask != 0 && info.substituted())
+            .take_while(|info| takes(info))
+            .find(|info| info.substituted())
         {
-            info.shaper_position |= flag;
+            info.shaper = category as u8;
         }
         start = end;
     }
 }
 
-/// Records the glyphs `rphf` formed, which reorder as reph, and clears
-/// the substitution flags again for `pref`. O(n).
+/// Records the glyphs `rphf` formed, which reorder as a repha does, and
+/// clears the substitution flags for `pref`. O(n).
 pub fn record_rphf(plan: &UniversalPlan, buffer: &mut Buffer) {
-    record(buffer, plan.rphf, REPH);
+    record(buffer, Category::R, |info| info.mask & plan.rphf != 0);
     clear_substituted(buffer);
 }
 
-/// Records the glyphs `pref` formed, which reorder before the base, and
-/// restores the substitution flags of the glyphs substituted before.
+/// Records the glyphs `pref` formed, which reorder as pre-base vowels do.
 /// O(n).
-pub fn record_pref(plan: &UniversalPlan, buffer: &mut Buffer) {
-    record(buffer, plan.pref, PREF);
-    for info in &mut buffer.info {
-        if info.shaper_position & REPLACED != 0 {
-            info.glyph_props |= gprops::SUBSTITUTED;
-        }
-    }
+pub fn record_pref(buffer: &mut Buffer) {
+    record(buffer, Category::VPre, |_| true);
 }
 
-/// Whether `info` is an explicit virama: a halant or reordering killer
-/// that no substitution replaced, which reordering does not cross.
+/// Whether `info` is a halant that formed no ligature, which reordering
+/// does not cross.
 fn is_explicit_halant(info: &GlyphInfo) -> bool {
     use Category::*;
-    matches!(category(info), H | HVM | Sk | RK) && !info.substituted()
+    matches!(category(info), H | HVM | IS) && !info.ligated()
 }
 
 /// Whether `info` comes after the full base: a medial, vowel, vowel
-/// modifier, or final.
+/// modifier, final, or final modifier.
 fn is_post_base(info: &GlyphInfo) -> bool {
     use Category::*;
     matches!(
@@ -294,85 +263,60 @@ fn is_post_base(info: &GlyphInfo) -> bool {
             | FAbv
             | FBlw
             | FPst
-            | FM
+            | FMAbv
+            | FMBlw
+            | FMPst
     )
 }
 
-/// Whether `info` is a later piece of a glyph a multiple substitution
-/// split, which stays where the substitution put it: of a split vowel
-/// the font decomposes, only the first piece is the pre-base vowel, as
-/// the specification says ("Split vowel handling").
-fn later_piece(info: &GlyphInfo) -> bool {
-    info.multiplied() && info.lig_comp() != 0
-}
-
 /// Reorders cluster `start..end` after the basic features, as the
-/// specification's "Glyph reordering" orders it, merging the clusters of
-/// the glyphs each move crosses and charging each move, until the
-/// operation budget runs out: a reph (a repha, or the glyph `rphf`
-/// formed) at the start moves after the full base, before the first
-/// glyph that comes after the base or is an explicit virama, else to the
-/// end; then, in passes in the specification's order ("Reordering is
-/// applied in logical order: rphf, pref, VPre, VMPre"), the first glyph
-/// `pref` formed, the pre-base vowels, and the pre-base vowel modifiers,
-/// but the [`later_piece`]s of one, each in turn move before the base,
-/// so each goes before those moved before it, as the conformance data
-/// has two Lepcha pre-base vowels: to the start, or after the last
-/// explicit virama before them, which they do not cross. O((end − start)
-/// × (1 + the glyphs moved)).
+/// specification's "Glyph reordering" does, merging the clusters of the
+/// glyphs each move crosses: a repha, or the glyph `rphf` formed, at the
+/// start moves after the full base, before the first glyph that comes
+/// after the base or is an explicit halant, else to the end; then each
+/// pre-base vowel, glyph `pref` formed, and pre-base vowel modifier moves
+/// to the start, or after the last explicit halant before it, so before
+/// those moved before it. Of a pre-base glyph that a multiple
+/// substitution split only the first piece moves, as the specification
+/// says ("Split vowel handling"). O((end − start)²).
 fn reorder_cluster(buffer: &mut Buffer, start: usize, end: usize) {
-    let first = buffer.info[start];
-    if category(&first) == Category::R || first.shaper_position & REPH != 0 {
+    if category(&buffer.info[start]) == Category::R {
         let to = (start + 1..end)
             .find(|&i| is_post_base(&buffer.info[i]) || is_explicit_halant(&buffer.info[i]))
-            .map_or(end - 1, |i| i - 1);
-        if to > start {
-            buffer.charge(to - start);
-            buffer.merge_clusters(start, to + 1);
-            buffer.info[start..=to].rotate_left(1);
-        }
+            .unwrap_or(end)
+            - 1;
+        buffer.merge_clusters(start, to + 1);
+        buffer.info[start..=to].rotate_left(1);
     }
-    let passes: [fn(&GlyphInfo) -> bool; 3] = [
-        |info| info.shaper_position & PREF != 0,
-        |info| category(info) == Category::VPre && !later_piece(info),
-        |info| category(info) == Category::VMPre && !later_piece(info),
-    ];
-    for (pass, moves) in passes.iter().enumerate() {
-        let mut target = start;
-        for i in start..end {
-            if !buffer.successful {
-                return;
-            }
-            let info = &buffer.info[i];
-            if is_explicit_halant(info) {
-                target = i + 1;
-                continue;
-            }
-            if !moves(info) {
-                continue;
-            }
-            if target < i {
-                buffer.charge(i - target);
-                buffer.merge_clusters(target, i + 1);
-                buffer.info[target..=i].rotate_right(1);
-            }
-            // Only one glyph `pref` formed reorders.
-            if pass == 0 {
-                break;
-            }
+    let mut target = start;
+    for i in start..end {
+        let info = &buffer.info[i];
+        if is_explicit_halant(info) {
+            target = i + 1;
+        } else if matches!(category(info), Category::VPre | Category::VMPre)
+            && info.lig_comp() == 0
+            && target < i
+        {
+            buffer.merge_clusters(target, i + 1);
+            buffer.info[target..=i].rotate_right(1);
         }
     }
 }
 
-/// Reorders every cluster that reorders (`reorder_cluster`), after the
-/// basic features. O(Σ cluster length × the glyphs moved).
+/// Reorders every cluster but numbers, hieroglyphs, and characters
+/// outside any (`reorder_cluster`), after the basic features. O(n ×
+/// [`MAX_LENGTH`](syllable::MAX_LENGTH)).
 pub fn reorder(buffer: &mut Buffer) {
     let mut start = 0;
     for end in syllable::ends(buffer) {
-        if !buffer.successful {
-            break;
-        }
-        if reorders(kind(&buffer.info[start])) {
+        if matches!(
+            kind(&buffer.info[start]),
+            Kind::ViramaTerminated
+                | Kind::SakotTerminated
+                | Kind::Standard
+                | Kind::Symbol
+                | Kind::Broken
+        ) {
             reorder_cluster(buffer, start, end);
         }
         start = end;
@@ -434,15 +378,11 @@ mod tests {
             reordered(cluster(&[R, B, CMBlw, VAbv])),
             (vec![1, 2, 0, 3], vec![0, 0, 0, 3])
         );
-        // An explicit virama stops it; a replaced one does not.
+        // A halant that formed no ligature stops it.
         assert_eq!(reordered(cluster(&[R, B, H, B])).0, [1, 0, 2, 3]);
         let mut joined = cluster(&[R, B, H, B]);
-        joined.info[2].glyph_props |= gprops::SUBSTITUTED;
+        joined.info[2].glyph_props |= gprops::LIGATED;
         assert_eq!(reordered(joined).0, [1, 2, 3, 0]);
-        // A glyph `rphf` formed moves as a repha does.
-        let mut formed = cluster(&[B, B, VBlw]);
-        formed.info[0].shaper_position |= REPH;
-        assert_eq!(reordered(formed).0, [1, 0, 2]);
     }
 
     #[test]
@@ -454,41 +394,21 @@ mod tests {
             (vec![2, 0, 1], vec![0, 0, 0])
         );
         assert_eq!(reordered(cluster(&[B, H, B, VPre])).0, [0, 1, 3, 2]);
-        // The glyph `pref` formed, then the vowel before it, then the
-        // vowel modifier before both.
-        let mut pref = cluster(&[B, MBlw, VPre, VMPre]);
-        pref.info[1].shaper_position |= PREF;
-        assert_eq!(reordered(pref).0, [3, 2, 1, 0]);
-        // A medial before the base moves only when `pref` formed it.
+        // The vowel, then the vowel modifier before it.
+        assert_eq!(reordered(cluster(&[B, MBlw, VPre, VMPre])).0, [3, 2, 0, 1]);
+        // A medial before the base moves only when `pref` formed it,
+        // which makes it a vowel.
         assert_eq!(reordered(cluster(&[B, MPre])).0, [0, 1]);
-        // The glyph `pref` formed moves before the vowel does, so the
-        // vowel goes before it, wherever it stands; only one moves.
-        let mut late = cluster(&[B, VPre, FAbv, FBlw]);
-        late.info[2].shaper_position |= PREF;
-        late.info[3].shaper_position |= PREF;
-        assert_eq!(reordered(late).0, [1, 2, 0, 3]);
     }
 
     #[test]
     fn later_pieces_of_a_split_pre_base_vowel_stay() {
         let mut split = cluster(&[B, VPre, VPre]);
-        split.info[1].glyph_props |= gprops::MULTIPLIED;
-        split.info[2].glyph_props |= gprops::MULTIPLIED;
         split.info[2].set_lig_props_for_mark(0, 1);
         assert_eq!(reordered(split).0, [1, 0, 2]);
         // Two pre-base vowels of their own both move, the later before
         // the earlier.
         assert_eq!(reordered(cluster(&[B, VPre, VPre])).0, [2, 1, 0]);
-    }
-
-    #[test]
-    fn reordering_stops_with_the_operation_budget() {
-        // Each move is charged by the glyphs it crosses; once the budget
-        // is spent, the rest stay.
-        let mut many = cluster(&[B, VPre, VPre, VPre]);
-        many.max_ops = 3;
-        let (glyphs, _) = reordered(many);
-        assert_eq!(glyphs, [2, 1, 0, 3]);
     }
 
     #[test]
@@ -514,10 +434,7 @@ mod tests {
         buffer
     }
 
-    const PLAN: UniversalPlan = UniversalPlan {
-        rphf: 1 << 8,
-        pref: 1 << 9,
-    };
+    const PLAN: UniversalPlan = UniversalPlan { rphf: 1 << 8 };
 
     fn codepoints(buffer: &Buffer) -> Vec<u32> {
         buffer.info.iter().map(|info| info.codepoint).collect()
@@ -536,24 +453,28 @@ mod tests {
             ppem: 0,
             upem: 1000,
         };
-        // Balinese KA + suku, a lone ulu, KA + ZWJ, and ZWJ + ulu: each
-        // broken cluster takes a circle at its start.
-        let mut buffer = classified(&[0x1B13, 0x1B38, 0x1B36, 0x1B13, 0x200D, 0x200D, 0x1B36]);
+        // Balinese KA + suku, a lone ulu, KA + ZWJ, and ulu after them:
+        // the broken cluster takes a circle at its start.
+        let mut buffer = classified(&[0x1B13, 0x1B38, 0x1B36, 0x1B13, 0x200D, 0x1B36]);
         setup_syllables(&PLAN, &t, Some(99), &mut buffer);
         assert_eq!(
             codepoints(&buffer),
-            [
-                0x1B13, 0x1B38, 0x25CC, 0x1B36, 0x1B13, 0x200D, 0x25CC, 0x200D, 0x1B36
-            ]
+            [0x1B13, 0x1B38, 0x25CC, 0x1B36, 0x1B13, 0x200D, 0x1B36]
         );
         assert_eq!(buffer.info[2].glyph, 99);
         assert_eq!(category(&buffer.info[2]), B);
-        // `rphf` on the first three glyphs of each cluster, `pref` on all.
-        let mut buffer = classified(&[0x1B13, 0x1B44, 0x1B13, 0x1B38]);
-        setup_syllables(&PLAN, &t, Some(99), &mut buffer);
-        let both = PLAN.rphf | PLAN.pref;
-        let masks: Vec<u32> = buffer.info.iter().map(|info| info.mask & both).collect();
-        assert_eq!(masks, [both, both, both, PLAN.pref]);
+        // `rphf` on the first three glyphs of each cluster, or on a repha.
+        let rphf = |codepoints: &[u32]| {
+            let mut buffer = classified(codepoints);
+            setup_syllables(&PLAN, &t, Some(99), &mut buffer);
+            let masks = buffer.info.iter().map(|info| info.mask & PLAN.rphf != 0);
+            masks.collect::<Vec<bool>>()
+        };
+        assert_eq!(
+            rphf(&[0x1B13, 0x1B44, 0x1B13, 0x1B38]),
+            [true, true, true, false]
+        );
+        assert_eq!(rphf(&[0x0D4E, 0x0D15, 0x0D3E]), [true, false, false]);
         // A repha alone takes the circle as its base, after it; without a
         // circle in the face, none.
         let mut buffer = classified(&[0x0D4E]);
@@ -568,31 +489,23 @@ mod tests {
     }
 
     #[test]
-    fn substitution_flags_are_cleared_and_restored_around_rphf_and_pref() {
-        let mut buffer = cluster(&[R, B, MBlw]);
+    fn the_glyphs_rphf_and_pref_form_take_the_classes_they_reorder_as() {
+        let mut buffer = cluster(&[B, B, MBlw]);
         for info in &mut buffer.info {
-            info.syllable = 0x11;
-            info.mask = PLAN.rphf | PLAN.pref;
+            info.syllable = 0x12;
+            info.mask = PLAN.rphf;
         }
         // `ccmp` substituted the base.
         buffer.info[1].glyph_props |= gprops::SUBSTITUTED;
         clear_substituted(&mut buffer);
-        assert!(!buffer.info[1].substituted());
         // `rphf` formed the reph.
         buffer.info[0].glyph_props |= gprops::SUBSTITUTED;
         record_rphf(&PLAN, &mut buffer);
-        assert_eq!(buffer.info[0].shaper_position & REPH, REPH);
-        assert!(!buffer.info[0].substituted());
         // `pref` formed the medial.
         buffer.info[2].glyph_props |= gprops::SUBSTITUTED;
-        record_pref(&PLAN, &mut buffer);
-        let flags: Vec<u8> = buffer
-            .info
-            .iter()
-            .map(|info| info.shaper_position & (REPH | PREF))
-            .collect();
-        assert_eq!(flags, [REPH, 0, PREF]);
-        assert!(buffer.info.iter().all(GlyphInfo::substituted));
+        record_pref(&mut buffer);
+        let categories: Vec<Category> = buffer.info.iter().map(category).collect();
+        assert_eq!(categories, [R, B, VPre]);
     }
 
     #[test]

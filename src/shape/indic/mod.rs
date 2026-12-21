@@ -319,7 +319,7 @@ pub fn setup_syllables(buffer: &mut Buffer) {
         .into_iter()
         .map(|(end, kind)| (end, kind as u8))
         .collect();
-    syllable::setup(buffer, &syllables);
+    syllable::setup(buffer, 0, &syllables);
 }
 
 /// The position a consonant's forms give it: below the base when the

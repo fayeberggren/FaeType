@@ -332,11 +332,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
                         universal::record_rphf(universal, buffer);
                     }
                 }
-                (Pause::UniversalRecordPref, _) => {
-                    if let Some(universal) = &plan.universal {
-                        universal::record_pref(universal, buffer);
-                    }
-                }
+                (Pause::UniversalRecordPref, _) => universal::record_pref(buffer),
                 (Pause::UniversalReorder, _) => universal::reorder(buffer),
             };
             digest = apply_lookups(t, &plan, &mut buffer, digest, &mut pause);

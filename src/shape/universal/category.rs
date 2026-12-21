@@ -1,55 +1,39 @@
 //! The Universal Shaping Engine's character classes (`docs/design.md`,
-//! Shaping), derived as Microsoft's specification ("Character
-//! classification") derives them: from `General_Category`,
-//! `Joining_Type`, `Indic_Syllabic_Category`, and
-//! `Indic_Positional_Category`, the two Indic properties as Microsoft's
-//! `IndicSyllabicCategory-Additional.txt` and
-//! `IndicPositionalCategory-Additional.txt` override them
-//! (`src/shape/tables/universal.rs`).
+//! Shaping), derived from `General_Category`, `Joining_Type`,
+//! `Indic_Syllabic_Category`, and `Indic_Positional_Category`, the two
+//! Indic properties as Microsoft's `IndicSyllabicCategory-Additional.txt`
+//! and `IndicPositionalCategory-Additional.txt` override them
+//! (`src/shape/tables/universal.rs`), as Microsoft's specification
+//! ("Character classification") derives them and with HarfBuzz's
+//! refinements of its classes, which the grammar ([`super::machine`])
+//! needs:
 //!
-//! The specification's table leaves a few orders and values open; this
-//! module settles them so:
-//!
-//! - the classes defined by code point (CGJ, WJ, VS, and the generic bases
-//!   U+2015, U+2022, U+25FB–U+25FE) come first, then the joiners by
-//!   syllabic category, as ZWJ's `Joining_Type` C would make it a base;
-//! - the Mongolian free variation selectors U+180B–U+180D and U+180F,
-//!   variation selectors as U+FE00–U+FE0F are, are VS, so they stay in the
-//!   cluster of the letter they select a form of; the Sharada separator
-//!   U+111C8 is a generic base, as the sandhi mark U+111C9 goes with it
-//!   (Unicode's WG2 N4330);
-//! - the Sinhala al-lakuna U+0DCA, which ends the split vowels U+0DDA and
-//!   U+0DDD, is HVM, a halant that may also follow the vowels, and the
-//!   Tai Tham sakot U+1A60 is Sk, a halant that may also stack a
-//!   consonant after them, as the conformance data needs;
-//! - a character of joining type C, D, L, or R is a base, before the
-//!   syllabic categories;
-//! - the syllabic categories decide before the general category, so a
-//!   punctuation mark with a syllabic category (Tibetan's head marks, the
-//!   Mongolian birga) takes it;
-//! - the overrides' `Consonant_Final_Modifier` and `Symbol_Modifier`,
-//!   which the table names no UCD value of, are the classes they are named
-//!   for, CONS_FINAL_MOD (FM) and CONS_MOD; the UCD's
-//!   `Consonant_Initial_Postfixed`, a consonant sign after the initial
-//!   one, which the table does not name, is CONS_MED;
-//! - a positional subclass the table names no row for takes the row whose
-//!   group lists its position: a split vowel's positions group under its
-//!   first part (VAbv for top and bottom or top and right, VPre for left
-//!   and right), an overstruck consonant modifier is below as overstruck
-//!   vowels and vowel modifiers are, and a mark without a position the
-//!   table lists is below; of the two positions no row lists, bottom and
-//!   left is below and top, bottom, and left is before the base, as
-//!   Microsoft's overrides place the Javanese cakra U+A9BF and the
-//!   Myanmar medial ra U+103C, which have them in the UCD.
-//!
-//! Characters the table classes as none of these are IND (BASE_IND) in
-//! the run's own script and O (OTHER) in the Common and Inherited
-//! scripts; both form clusters of their own.
+//! - a default-ignorable mark, such as CGJ or a variation selector, and
+//!   ZWJ share a class the grammar does not read;
+//! - the halants divide into those of `Virama` (H), the invisible
+//!   stackers (IS), the Tai Tham sakot U+1A60 (Sk), and the Sinhala
+//!   al-lakuna U+0DCA (HVM), the last part of the split vowels U+0DDA and
+//!   U+0DDD, which may also follow the vowels;
+//! - the final modifiers divide by position, and the marks of symbols are
+//!   a class of their own;
+//! - `Consonant_Initial_Postfixed`, which the specification does not
+//!   name, is a medial consonant;
+//! - a character of joining type C, D, L, or R is a base, whatever its
+//!   syllabic category but for ZWJ;
+//! - spaces are apart from the other characters outside the classes, which
+//!   are O, symbols and characters of other scripts alike: a space takes no
+//!   marks;
+//! - a split vowel's place is its first part's, and a mark at a place that
+//!   its class has no row for is below;
+//! - the characters of the scripts that shape elsewhere whatever the font
+//!   (Arabic, Syriac, Samaritan, Thai, and Lao) are outside the classes.
 
 use crate::unicode::props::{
     self, GeneralCategory as Gc, IndicPositionalCategory as Ipc, IndicSyllabicCategory as Isc,
     JoiningType, Script,
 };
+
+use super::super::unicode::is_default_ignorable;
 
 #[path = "../tables/universal.rs"]
 mod overrides;
@@ -60,7 +44,7 @@ mod overrides;
 pub enum Syllabic {
     Ucd(Isc),
     ConsonantFinalModifier,
-    /// A mark on a symbol, which the specification classes CONS_MOD.
+    /// A mark on a symbol.
     SymbolModifier,
     /// The specification's extended syllabic categories (ESC) of
     /// hieroglyphic scripts.
@@ -74,65 +58,54 @@ pub enum Syllabic {
     HieroglyphModifier,
 }
 
-/// A character's class, with its positional subclass, as the
-/// specification's sigla name them.
+/// A character's class, with its positional subclass, by the
+/// specification's sigla.
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Category {
-    /// OTHER: Common characters and spaces.
+    /// OTHER: symbols, punctuation, and characters of other scripts.
     O,
     /// BASE.
     B,
+    /// BASE_NUM, a number a number joiner stacks.
+    N,
+    /// BASE_OTHER, a generic base.
+    GB,
+    /// A space, but for the no-break space, a generic base.
+    SP,
+    /// CGJ, the variation selectors, and ZWJ.
     CGJ,
+    ZWNJ,
+    /// The word joiner and the other default-ignorable characters.
+    WJ,
     /// CONS_MOD above and below.
     CMAbv,
     CMBlw,
+    /// CONS_SUB.
+    SUB,
     /// CONS_WITH_STACKER.
     CS,
-    /// CONS_FINAL above, below, and after.
-    FAbv,
-    FBlw,
-    FPst,
-    /// CONS_FINAL_MOD.
-    FM,
-    /// HIEROGLYPH.
-    G,
-    /// BASE_OTHER, a generic base.
-    GB,
+    /// REPHA.
+    R,
     /// HALANT.
     H,
-    /// HIEROGLYPH_MOD.
-    HM,
     /// HALANT_NUM.
     HN,
-    /// HIEROGLYPH_MIRROR.
-    HR,
-    /// BASE_IND.
-    IND,
-    /// HIEROGLYPH_JOINER.
-    J,
+    /// A halant that may also follow the vowels.
+    HVM,
+    /// An invisible stacker.
+    IS,
+    /// The Tai Tham sakot, a halant that may also stack a consonant after
+    /// the vowels.
+    Sk,
+    /// A reordering killer.
+    RK,
     /// CONS_MED above, below, before, and after.
     MAbv,
     MBlw,
     MPre,
     MPst,
-    /// BASE_NUM.
-    N,
-    /// REPHA.
-    R,
-    /// Reordering killer.
-    RK,
-    /// Reserved: unassigned code points.
-    Rsv,
-    /// SYM.
-    S,
-    /// HIEROGLYPH_SEGMENT_BEGIN.
-    SB,
-    /// HIEROGLYPH_SEGMENT_END.
-    SE,
-    /// CONS_SUB.
-    SUB,
     /// VOWEL above, below, before, and after.
     VAbv,
     VBlw,
@@ -143,52 +116,52 @@ pub enum Category {
     VMBlw,
     VMPre,
     VMPst,
-    /// VARIATION_SELECTOR.
-    VS,
-    /// Word joiner.
-    WJ,
-    ZWJ,
-    ZWNJ,
-    /// A halant that may also follow the vowels: the Sinhala al-lakuna,
-    /// the last part of the split vowels U+0DDA and U+0DDD.
-    HVM,
-    /// The Tai Tham sakot, a halant that may also stack a consonant
-    /// after the vowels.
-    Sk,
+    /// CONS_FINAL above, below, and after.
+    FAbv,
+    FBlw,
+    FPst,
+    /// CONS_FINAL_MOD above, below, and without a place.
+    FMAbv,
+    FMBlw,
+    FMPst,
+    /// SYM_MOD above and below.
+    SMAbv,
+    SMBlw,
+    /// HIEROGLYPH, its joiner, mirror, and modifier, and the beginning and
+    /// end of a segment.
+    G,
+    J,
+    HR,
+    HM,
+    SB,
+    SE,
 }
 
 impl Category {
-    const ALL: [Category; 44] = [
+    const ALL: [Category; 45] = [
         Category::O,
         Category::B,
+        Category::N,
+        Category::GB,
+        Category::SP,
         Category::CGJ,
+        Category::ZWNJ,
+        Category::WJ,
         Category::CMAbv,
         Category::CMBlw,
+        Category::SUB,
         Category::CS,
-        Category::FAbv,
-        Category::FBlw,
-        Category::FPst,
-        Category::FM,
-        Category::G,
-        Category::GB,
+        Category::R,
         Category::H,
-        Category::HM,
         Category::HN,
-        Category::HR,
-        Category::IND,
-        Category::J,
+        Category::HVM,
+        Category::IS,
+        Category::Sk,
+        Category::RK,
         Category::MAbv,
         Category::MBlw,
         Category::MPre,
         Category::MPst,
-        Category::N,
-        Category::R,
-        Category::RK,
-        Category::Rsv,
-        Category::S,
-        Category::SB,
-        Category::SE,
-        Category::SUB,
         Category::VAbv,
         Category::VBlw,
         Category::VPre,
@@ -197,12 +170,20 @@ impl Category {
         Category::VMBlw,
         Category::VMPre,
         Category::VMPst,
-        Category::VS,
-        Category::WJ,
-        Category::ZWJ,
-        Category::ZWNJ,
-        Category::HVM,
-        Category::Sk,
+        Category::FAbv,
+        Category::FBlw,
+        Category::FPst,
+        Category::FMAbv,
+        Category::FMBlw,
+        Category::FMPst,
+        Category::SMAbv,
+        Category::SMBlw,
+        Category::G,
+        Category::J,
+        Category::HR,
+        Category::HM,
+        Category::SB,
+        Category::SE,
     ];
 
     /// The category stored as `value`, O for a value of none. O(1).
@@ -223,16 +204,28 @@ fn lookup<T: Copy>(table: &[(u32, u32, T)], u: u32) -> Option<T> {
         .map(|&(_, _, value)| value)
 }
 
-/// The syllabic category of `c`, as the overrides give it. O(log
-/// overrides).
+/// The syllabic category of `c`, as the overrides give it. Vedic tone
+/// marks and Tibetan signs that the UCD places but gives no syllabic
+/// category take their neighbours'. O(log overrides).
 pub fn syllabic(c: char) -> Syllabic {
-    lookup(&overrides::SYLLABIC, c as u32)
-        .unwrap_or(Syllabic::Ucd(props::get(c).indic_syllabic_category))
+    lookup(&overrides::SYLLABIC, c as u32).unwrap_or_else(|| {
+        Syllabic::Ucd(match c as u32 {
+            0x0F18 | 0x0F19 | 0x0F3E | 0x0F3F => Isc::VowelDependent,
+            0x1CE2..=0x1CE8 => Isc::CantillationMark,
+            0x1CED => Isc::ToneMark,
+            _ => props::get(c).indic_syllabic_category,
+        })
+    })
 }
 
-/// The positional category of `c`, as the overrides give it. O(log
-/// overrides).
+/// The positional category of `c`, as the overrides give it. The Grantha
+/// anusvara and visarga and the Tirhuta visarga, which the UCD places
+/// after the base, may come before the marks above it, so they class with
+/// those. O(log overrides).
 pub fn positional(c: char) -> Ipc {
+    if matches!(c, '\u{11302}' | '\u{11303}' | '\u{114C1}') {
+        return Ipc::Top;
+    }
     lookup(&overrides::POSITIONAL, c as u32).unwrap_or(props::get(c).indic_positional_category)
 }
 
@@ -265,11 +258,10 @@ fn place(position: Ipc) -> Place {
     }
 }
 
-/// The class of a mark of `kind`, one of four by place (above, below,
-/// before, after); consonant modifiers have no place before or after the
-/// base in the specification and are kept above or below.
-fn by_place(position: Ipc, kind: [Category; 4]) -> Category {
-    let [above, below, pre, post] = kind;
+/// The class of a mark at `position` among `classes`, those above, below,
+/// before, and after the base. O(1).
+fn by_place(position: Ipc, classes: [Category; 4]) -> Category {
+    let [above, below, pre, post] = classes;
     match place(position) {
         Place::Above => above,
         Place::Below => below,
@@ -278,27 +270,41 @@ fn by_place(position: Ipc, kind: [Category; 4]) -> Category {
     }
 }
 
+/// The class of a final modifier at `position`: one that no place is
+/// given for, such as the Batak and Lepcha ones, follows its cluster.
+/// O(1).
+fn final_modifier(position: Ipc) -> Category {
+    match position {
+        Ipc::NotApplicable => Category::FMPst,
+        _ => by_place(position, [FMAbv, FMBlw, FMBlw, FMBlw]),
+    }
+}
+
+use Category::*;
+
 /// The class of `c`. O(log overrides).
 pub fn category(c: char) -> Category {
-    use Category::*;
     let u = c as u32;
     let properties = props::get(c);
     let gc = properties.general_category;
-    let syllabic = syllabic(c);
+    let ignorable = is_default_ignorable(u);
     let position = positional(c);
     match u {
-        0x034F => return CGJ,
-        0x2060 => return WJ,
-        0xFE00..=0xFE0F | 0x180B..=0x180D | 0x180F => return VS,
-        0x2015 | 0x2022 | 0x25FB..=0x25FE | 0x111C8 => return GB,
         0x0DCA => return HVM,
         0x1A60 => return Sk,
+        _ if ignorable && matches!(gc, Gc::Mn | Gc::Mc | Gc::Me) => return CGJ,
         _ => {}
     }
-    let isc = match syllabic {
+    if matches!(
+        properties.script,
+        Script::Arabic | Script::Syriac | Script::Samaritan | Script::Thai | Script::Lao
+    ) {
+        return O;
+    }
+    let isc = match syllabic(c) {
         Syllabic::Ucd(isc) => isc,
-        Syllabic::ConsonantFinalModifier => return FM,
-        Syllabic::SymbolModifier => return by_place(position, [CMAbv, CMBlw, CMBlw, CMBlw]),
+        Syllabic::ConsonantFinalModifier => return final_modifier(position),
+        Syllabic::SymbolModifier => return by_place(position, [SMAbv, SMBlw, SMBlw, SMBlw]),
         Syllabic::Hieroglyph => return G,
         Syllabic::HieroglyphJoiner => return J,
         Syllabic::HieroglyphMarkBegin | Syllabic::HieroglyphSegmentBegin => return SB,
@@ -306,10 +312,8 @@ pub fn category(c: char) -> Category {
         Syllabic::HieroglyphMirror => return HR,
         Syllabic::HieroglyphModifier => return HM,
     };
-    match isc {
-        Isc::Joiner => return ZWJ,
-        Isc::NonJoiner => return ZWNJ,
-        _ => {}
+    if isc == Isc::Joiner {
+        return CGJ;
     }
     if matches!(
         properties.joining_type,
@@ -335,25 +339,22 @@ pub fn category(c: char) -> Category {
         {
             B
         }
+        Isc::BrahmiJoiningNumber => N,
+        Isc::ConsonantPlaceholder => GB,
+        Isc::NonJoiner => ZWNJ,
         Isc::Nukta | Isc::GeminationMark | Isc::ConsonantKiller => {
             by_place(position, [CMAbv, CMBlw, CMBlw, CMBlw])
         }
+        Isc::ConsonantSubjoined => SUB,
         Isc::ConsonantWithStacker => CS,
-        Isc::ConsonantFinal | Isc::ConsonantSucceedingRepha => {
-            by_place(position, [FAbv, FBlw, FBlw, FPst])
-        }
-        Isc::SyllableModifier => FM,
-        Isc::ConsonantPlaceholder => GB,
-        Isc::Virama | Isc::InvisibleStacker => H,
+        Isc::ConsonantPrecedingRepha | Isc::ConsonantPrefixed => R,
+        Isc::Virama => H,
         Isc::NumberJoiner => HN,
-        Isc::ConsonantDead | Isc::ModifyingLetter => IND,
+        Isc::InvisibleStacker => IS,
+        Isc::ReorderingKiller => RK,
         Isc::ConsonantMedial | Isc::ConsonantInitialPostfixed => {
             by_place(position, [MAbv, MBlw, MPre, MPst])
         }
-        Isc::BrahmiJoiningNumber => N,
-        Isc::ConsonantPrecedingRepha | Isc::ConsonantPrefixed => R,
-        Isc::ReorderingKiller => RK,
-        Isc::ConsonantSubjoined => SUB,
         Isc::Vowel | Isc::VowelDependent | Isc::PureKiller => {
             by_place(position, [VAbv, VBlw, VPre, VPst])
         }
@@ -362,14 +363,17 @@ pub fn category(c: char) -> Category {
         | Isc::CantillationMark
         | Isc::RegisterShifter
         | Isc::Visarga => by_place(position, [VMAbv, VMBlw, VMPre, VMPst]),
-        Isc::Avagraha | Isc::Joiner | Isc::NonJoiner | Isc::Other => match gc {
-            Gc::Po if u != 0x104E => IND,
-            Gc::Cn => Rsv,
-            Gc::So | Gc::Sc if u != 0x25CC => S,
-            Gc::Zs => O,
-            _ if matches!(properties.script, Script::Common | Script::Inherited) => O,
-            _ => IND,
-        },
+        Isc::ConsonantFinal | Isc::ConsonantSucceedingRepha => {
+            by_place(position, [FAbv, FBlw, FBlw, FPst])
+        }
+        Isc::SyllableModifier => final_modifier(position),
+        Isc::Avagraha | Isc::ConsonantDead | Isc::ModifyingLetter | Isc::Joiner | Isc::Other => {
+            match gc {
+                Gc::Zs => SP,
+                _ if ignorable && isc == Isc::Other => WJ,
+                _ => O,
+            }
+        }
     }
 }
 
@@ -383,7 +387,6 @@ mod tests {
 
     #[test]
     fn letters_and_signs_take_their_classes() {
-        use Category::*;
         // Balinese KA, the adeg adeg, taling, and ulu.
         assert_eq!(of(0x1B13), B);
         assert_eq!(of(0x1B44), H);
@@ -402,29 +405,47 @@ mod tests {
         assert_eq!(of(0x0D4E), R);
         assert_eq!(of(0x11052), N);
         assert_eq!(of(0x1107F), HN);
-        // Joining letters are bases; ZWJ, though join-causing, is ZWJ.
+        // Joining letters are bases; ZWJ, though join-causing, is not.
         assert_eq!(of(0x1820), B);
         assert_eq!(of(0x07CA), B);
-        assert_eq!(of(0x200D), ZWJ);
+        assert_eq!(of(0x200D), CGJ);
         assert_eq!(of(0x200C), ZWNJ);
-        // By code point.
+        // The halants, and a stacker without a sign of its own.
+        assert_eq!(of(0x0DCA), HVM);
+        assert_eq!(of(0x1A60), Sk);
+        assert_eq!(of(0x1BAB), IS);
+        // Default-ignorable marks and other characters.
         assert_eq!(of(0x034F), CGJ);
+        assert_eq!(of(0xFE00), CGJ);
+        assert_eq!(of(0x180B), CGJ);
         assert_eq!(of(0x2060), WJ);
-        assert_eq!(of(0xFE00), VS);
+        // A generic base, and the dotted circle, a base.
         assert_eq!(of(0x00A0), GB);
         assert_eq!(of(0x25CC), B);
-        // Lepcha ran, which only the overrides class.
-        assert_eq!(of(0x1C36), FM);
+        // Lepcha ran, which only the overrides class, is above; a Limbu
+        // final modifier is below; a superscript digit has no place.
+        assert_eq!(of(0x1C36), FMAbv);
+        assert_eq!(of(0x193B), FMBlw);
+        assert_eq!(of(0x00B2), FMPst);
+        // Signs without a syllabic category, or placed as others are.
+        assert_eq!(of(0x0F3F), VPre);
+        assert_eq!(of(0x1CE2), VMBlw);
+        assert_eq!(of(0x11302), VMAbv);
+        // Letters that never shape here.
+        assert_eq!(of(0x0628), O);
+        assert_eq!(of(0x0E01), O);
         // Hieroglyphs.
         assert_eq!(of(0x13000), G);
         assert_eq!(of(0x13430), J);
         assert_eq!(of(0x13437), SB);
         assert_eq!(of(0x13438), SE);
-        // Spaces and symbols; unassigned code points.
-        assert_eq!(of(0x0020), O);
-        assert_eq!(of(0x0F15), S);
-        assert_eq!(of(0x0F0B), IND);
-        assert_eq!(of(0x0378), Rsv);
+        // Spaces, and what is outside every class.
+        assert_eq!(of(0x0020), SP);
+        assert_eq!(of(0x3000), SP);
+        assert_eq!(of(0x0F15), O);
+        assert_eq!(of(0x0F0B), O);
+        assert_eq!(of(0x0041), O);
+        assert_eq!(of(0x0378), O);
     }
 
     #[test]

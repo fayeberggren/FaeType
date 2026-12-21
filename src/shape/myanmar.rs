@@ -320,7 +320,7 @@ fn syllables(infos: &[GlyphInfo]) -> Vec<(usize, u8)> {
 /// shaper's. O(n).
 pub fn setup_syllables(buffer: &mut Buffer) {
     let found = syllables(&buffer.info);
-    syllable::setup(buffer, &found);
+    syllable::setup(buffer, 0, &found);
 }
 
 /// Whether the first syllable of the characters `text` is broken, so it

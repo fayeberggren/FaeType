@@ -335,7 +335,7 @@ fn universal_features(builder: &mut Builder, joining: bool) {
     builder.pause_with(Pause::UniversalClearSubstituted);
     builder.add(b"rphf", joiner, 1);
     builder.pause_with(Pause::UniversalRecordRphf);
-    builder.add(b"pref", joiner, 1);
+    builder.enable(b"pref", joiner, 1);
     builder.pause_with(Pause::UniversalRecordPref);
     for tag in BASIC_FEATURES {
         builder.enable(tag, joiner, 1);

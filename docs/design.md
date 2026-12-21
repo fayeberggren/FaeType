@@ -638,11 +638,8 @@ script falls back to:
 
 - Each character's class comes from Unicode data, with the overrides of
   Microsoft's `IndicSyllabicCategory-Additional.txt` and
-  `IndicPositionalCategory-Additional.txt`.
-- Clusters follow Microsoft's grammar, extended as the conformance data needs:
-  a halant after the medials, the consonant signs that follow the base; the
-  Sinhala al-lakuna (its halant) after the vowels; the Tai Tham sakot (its
-  stacking sign) after them; and repeated final modifiers.
+  `IndicPositionalCategory-Additional.txt`, divided as HarfBuzz divides it.
+- Clusters follow Microsoft's grammar as HarfBuzz's extends it.
 - A broken cluster gets a dotted circle, inserted before `locl` and `ccmp`, as
   Microsoft's specification orders its stages. HarfBuzz inserts it at
   reordering, after the basic features.
