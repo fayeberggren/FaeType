@@ -1309,8 +1309,9 @@ keeps no private copy.
 
 ### Publishing
 
-A process publishes a strike when it holds at least 32 inserted glyphs that the
-strike's file lacks, at most once per 10 s per strike, and at exit:
+A process publishes a strike only when it holds at least 32 inserted glyphs that
+the strike's file lacks. It does so at most once per 10 s per strike, and at
+exit however recent the last time was:
 
 1. It checks the file with `stat` and maps a replaced one.
 2. It writes a new file under a temporary name in the directory: the union of
