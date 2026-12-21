@@ -310,24 +310,18 @@ impl Matcher {
 
 /// The next glyph after `idx` before `end` of the input that `matcher`
 /// stops at, `Ok` when it matches, `Err` with the end of the glyphs
-/// examined otherwise; each skipped glyph is charged. O(skipped glyphs).
+/// examined otherwise; the skipped glyphs are charged. O(skipped glyphs).
 pub fn next(
     t: &Tables,
     buffer: &mut Buffer,
     matcher: &Matcher,
-    mut idx: usize,
+    idx: usize,
     end: usize,
     matches: Option<&dyn Fn(&GlyphInfo) -> bool>,
 ) -> std::result::Result<usize, usize> {
-    while idx + 1 < end {
-        idx += 1;
-        match matcher.step(t, &buffer.info[idx], matches) {
-            Step::Match => return Ok(idx),
-            Step::NotMatch => return Err(idx + 1),
-            Step::Skip => buffer.charge(1),
-        }
-    }
-    Err(end)
+    let (found, skipped) = peek_next(t, buffer, matcher, idx, end, matches);
+    buffer.charge_skipped(skipped);
+    found
 }
 
 /// [`next`] without its charge: where it stops, and the glyphs it skips.
@@ -368,19 +362,24 @@ pub fn prev(
     t: &Tables,
     buffer: &mut Buffer,
     matcher: &Matcher,
-    mut idx: usize,
+    start: usize,
     matches: Option<&dyn Fn(&GlyphInfo) -> bool>,
 ) -> std::result::Result<usize, usize> {
-    while idx > 0 {
-        idx -= 1;
-        let step = matcher.step(t, &backtrack(buffer)[idx], matches);
-        match step {
-            Step::Match => return Ok(idx),
-            Step::NotMatch => return Err(idx.max(1) - 1),
-            Step::Skip => buffer.charge(1),
+    let glyphs = backtrack(buffer);
+    let mut idx = start;
+    let (found, skipped) = loop {
+        if idx == 0 {
+            break (Err(0), start);
         }
-    }
-    Err(0)
+        idx -= 1;
+        match matcher.step(t, &glyphs[idx], matches) {
+            Step::Match => break (Ok(idx), start - idx - 1),
+            Step::NotMatch => break (Err(idx.max(1) - 1), start - idx - 1),
+            Step::Skip => {}
+        }
+    };
+    buffer.charge_skipped(skipped);
+    found
 }
 
 /// What the values of a context rule's sequence are.
@@ -597,7 +596,7 @@ impl Context<'_, '_> {
         }
         // A rule too long, or past the budget, is not matched.
         if count <= MAX_CONTEXT && self.buffer.successful {
-            self.buffer.charge(skipped);
+            self.buffer.charge_skipped(skipped);
         }
         true
     }

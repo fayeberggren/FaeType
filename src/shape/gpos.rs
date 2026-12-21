@@ -12,7 +12,10 @@ use crate::tables::{Result, from, i16_at, round, slice, u16_at};
 
 use super::accel::LookupInfo;
 use super::apply::{self, Context, Matcher, Step, Tables};
-use super::buffer::{ATTACH_CURSIVE, ATTACH_MARK, Buffer, Direction, GlyphInfo, Position, scratch};
+use super::buffer::{
+    ATTACH_CURSIVE, ATTACH_MARK, Buffer, Direction, GlyphInfo, Position, SKIPPED_PER_OPERATION,
+    scratch,
+};
 
 /// Applies subtable `data` of lookup type `kind` at the current glyph;
 /// whether it applied. Pair adjustment applies by lookup
@@ -243,8 +246,8 @@ impl PairOutcome {
 /// does not skip, which then moves past the pair. Which subtable that is,
 /// and how many before it cover the current glyph, or the advance it
 /// adds when that is all it does, the face's cache keeps per pair of
-/// glyphs; each covering subtable is charged the glyphs skipped to the
-/// second, as matching per subtable charges them. Whether it applied.
+/// glyphs; the glyphs skipped to the second are charged for each covering
+/// subtable, as matching per subtable charges them. Whether it applied.
 /// O(subtables × log n), O(log n) for a pair the cache holds, O(1) for
 /// one it holds the advance of with no glyph between.
 pub fn pair_lookup(context: &mut Context, index: u16, lookup: &LookupInfo) -> bool {
@@ -309,7 +312,9 @@ pub fn pair_lookup(context: &mut Context, index: u16, lookup: &LookupInfo) -> bo
         Ok(at) => outcome(Some(context.buffer.info[at].glyph)),
         Err(_) => outcome(None),
     };
-    context.buffer.charge(covering * skipped);
+    context
+        .buffer
+        .charge(covering * (skipped / SKIPPED_PER_OPERATION));
     let Ok(second) = second else {
         return false;
     };

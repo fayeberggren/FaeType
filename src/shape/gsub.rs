@@ -179,7 +179,7 @@ fn ligature(context: &mut Context, data: &[u8]) -> Result<bool> {
         let components = slice(ligature, 4, 2 * (count - 1))?;
         if let Some((glyph, skipped)) = *ahead.get_or_insert_with(|| context.first_input()) {
             if glyph != Some(u16_at(components, 0)?) {
-                context.buffer.charge(skipped);
+                context.buffer.charge_skipped(skipped);
                 continue;
             }
         }

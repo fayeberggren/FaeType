@@ -241,6 +241,9 @@ pub struct Position {
     pub attach_type: u8,
 }
 
+/// The glyphs skipped in one search that count as one operation.
+pub const SKIPPED_PER_OPERATION: usize = 32;
+
 /// Attachment types of [`Position::attach_type`].
 pub const ATTACH_MARK: u8 = 1;
 pub const ATTACH_CURSIVE: u8 = 2;
@@ -320,6 +323,13 @@ impl Buffer {
         if self.max_ops < 0 {
             self.successful = false;
         }
+    }
+
+    /// Charges for `count` glyphs a matcher skipped in one search: an
+    /// operation for each full [`SKIPPED_PER_OPERATION`] of them, as
+    /// HarfBuzz does. O(1).
+    pub fn charge_skipped(&mut self, count: usize) {
+        self.charge(count / SKIPPED_PER_OPERATION);
     }
 
     pub fn cur(&self) -> &GlyphInfo {
@@ -1090,6 +1100,12 @@ mod tests {
         assert_eq!(b.max_ops, 524_288);
         b.charge(524_289);
         assert!(!b.successful);
+        // Skipped glyphs count 32 to an operation in each search.
+        let mut b = buffer(&[0]);
+        b.charge_skipped(31);
+        assert_eq!(b.max_ops, 524_288);
+        b.charge_skipped(95);
+        assert_eq!(b.max_ops, 524_286);
         let run = |input| Buffer::new(input, Direction::LeftToRight);
         assert_eq!(run(100).max_ops, 6_553_600);
         assert_eq!(run(100_000).max_ops, 0x3FFF_FFFF);

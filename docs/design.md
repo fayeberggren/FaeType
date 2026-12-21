@@ -786,7 +786,8 @@ Operations are charged wherever HarfBuzz counts down `max_ops`, at its commit
 `6aa278829ef3`:
 
 - per nested lookup, and per glyph that a lookup shifts or moves;
-- per glyph that the matcher skips, and per lookup record it skips;
+- per 32 glyphs that the matcher skips in one search, and per lookup record it
+  skips;
 - a 16th of the run's glyphs per lookup pass;
 - per ligature component walked, and per mark whose ligature ID a ligature
   rewrites;
