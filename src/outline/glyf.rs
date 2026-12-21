@@ -221,7 +221,7 @@ pub(crate) fn outline_flatten(
                 flattener.finish()
             } else if let (Some(buf), true) = (window, map.premult_units.is_some()) {
                 let sink = FlattenPen::<true, false>::new(flattener, map);
-                draw_streams::<true, false, WindowStreams, _>(
+                draw_streams::<true, WindowStreams, _>(
                     (buf, x_size as u8),
                     shift,
                     flags,
@@ -233,7 +233,7 @@ pub(crate) fn outline_flatten(
             } else {
                 let sink = FlattenPen::<false, false>::new(flattener, map);
                 if let Some(buf) = window {
-                    draw_streams::<true, false, WindowStreams, _>(
+                    draw_streams::<true, WindowStreams, _>(
                         (buf, x_size as u8),
                         shift,
                         flags,
@@ -243,7 +243,7 @@ pub(crate) fn outline_flatten(
                     )
                     .1
                 } else {
-                    draw_streams::<false, false, IterStreams, _>(
+                    draw_streams::<false, IterStreams, _>(
                         (streams, x_size),
                         shift,
                         flags,
@@ -1270,7 +1270,7 @@ fn draw_simple_pen(
         let (start, long) = draw_slots(pen, flags.len(), ends.len(), |slots| {
             let sink = SlotSink::new(slots, Keep);
             if let Some(buf) = window {
-                draw_streams::<true, true, WindowStreams, _>(
+                draw_streams::<true, WindowStreams, _>(
                     (buf, x_size as u8),
                     shift,
                     flags,
@@ -1279,7 +1279,7 @@ fn draw_simple_pen(
                     sink,
                 )
             } else {
-                draw_streams::<true, true, IterStreams, _>(
+                draw_streams::<true, IterStreams, _>(
                     (streams, x_size),
                     shift,
                     flags,
@@ -1305,7 +1305,7 @@ fn draw_simple_pen(
     draw_slots(pen, flags.len(), ends.len(), |slots| {
         let sink = SlotSink::new(slots, &mapping);
         let (_, unwritten) = if let Some(buf) = window {
-            draw_streams::<false, false, WindowStreams, _>(
+            draw_streams::<false, WindowStreams, _>(
                 (buf, x_size as u8),
                 shift,
                 flags,
@@ -1314,7 +1314,7 @@ fn draw_simple_pen(
                 sink,
             )
         } else {
-            draw_streams::<false, false, IterStreams, _>(
+            draw_streams::<false, IterStreams, _>(
                 (streams, x_size),
                 shift,
                 flags,
@@ -1385,15 +1385,15 @@ fn draw_slots<R: Default>(
 
 /// Decodes the points of the contours whose flags are `flags`, ending at
 /// `ends`, from `stream_init` ([`deltas`]) and draws each as it decodes into
-/// `sink`, returning the summed magnitudes of 2-byte deltas when `TRACK_LONG`
-/// is true, or `None` on a read past the streams' end (ruled out by
-/// [`read_flags`]). Under `F32_SUMS`, coordinates accumulate in `f32` starting
-/// from `[shift, 0]` (exact up to ±2²⁴); otherwise they accumulate in wrapping
-/// `i32` before adding `shift`. Contours starting off-curve decode into
-/// `buffer` first. O(p) for command slots, O(p + min(s, limit)) for
-/// [`FlattenPen`] with s sampled points.
+/// `sink`, returning the summed magnitudes of 2-byte deltas (under
+/// `F32_SUMS`; zero otherwise), or `None` on a read past the streams' end
+/// (ruled out by [`read_flags`]). Under `F32_SUMS`, coordinates accumulate in
+/// `f32` starting from `[shift, 0]` (exact up to ±2²⁴); otherwise they
+/// accumulate in wrapping `i32` before adding `shift`. Contours starting
+/// off-curve decode into `buffer` first. O(p) for command slots,
+/// O(p + min(s, limit)) for [`FlattenPen`] with s sampled points.
 #[inline(never)]
-fn draw_streams<const F32_SUMS: bool, const TRACK_LONG: bool, B: StreamPair, S: GlyfSink>(
+fn draw_streams<const F32_SUMS: bool, B: StreamPair, S: GlyfSink>(
     stream_init: B::Init,
     shift: i32,
     flags: &[u8],
@@ -1442,7 +1442,7 @@ fn draw_streams<const F32_SUMS: bool, const TRACK_LONG: bool, B: StreamPair, S: 
             }
         }
     }
-    (TRACK_LONG.then_some(decoder.long), sink.into_out())
+    (Some(decoder.long), sink.into_out())
 }
 
 /// Out-of-line contour path for contours starting off-curve, keeping
