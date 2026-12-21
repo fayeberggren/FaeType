@@ -16,6 +16,7 @@ pub mod buffer;
 pub mod cache;
 pub mod fallback;
 pub mod gpos;
+mod grammar;
 pub mod gsub;
 pub mod hangul;
 pub mod hebrew;
