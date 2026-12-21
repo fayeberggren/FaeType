@@ -211,6 +211,13 @@ fn category_override(u: u32) -> Option<Category> {
         // the specifications' syllable modifiers do; the UCD gives them
         // no class.
         0x0953 | 0x0954 => Sm,
+        // Grantha marks that Tamil text uses.
+        0x11301..=0x11303 => Sm,
+        0x1133B | 0x1133C => N,
+        // The Gurmukhi vowel bearers take marks as consonants do.
+        0x0A72 | 0x0A73 => C,
+        // The generic bases of Microsoft's Myanmar specification.
+        0x2015 | 0x2022 | 0x25FB..=0x25FE => Placeholder,
         // Vedic signs, which the specifications include in syllables
         // (their VD), that the UCD gives no class.
         0x1CE2..=0x1CE8 | 0x1CED => A,
@@ -319,11 +326,31 @@ fn matra_position(u: u32, position: Position) -> Position {
     }
 }
 
+/// Whether the character `u` may be part of an Indic syllable: those of
+/// the blocks of the nine scripts, of the Vedic signs, and of the Latin
+/// digits and punctuation, but none of other scripts. O(1).
+fn in_indic_block(u: u32) -> bool {
+    matches!(
+        u,
+        0x0000..=0x00FF
+            | 0x0900..=0x0D7F
+            | 0x1CD0..=0x1CFF
+            | 0x2000..=0x209F
+            | 0xA8E0..=0xA8FF
+            | 0x11B00..=0x11B5F
+            | 0x11DF0..=0x11DFF
+    )
+}
+
 /// The category and position of `c`. O(1).
 pub fn properties(c: char) -> (Category, Position) {
     let u = c as u32;
     let p = props::get(c);
-    let category = category_override(u).unwrap_or_else(|| syllabic(p.indic_syllabic_category));
+    let category = match category_override(u) {
+        Some(category) => category,
+        None if !in_indic_block(u) => Category::X,
+        None => syllabic(p.indic_syllabic_category),
+    };
     let position = match category {
         _ if category.is_consonant() => Position::Base,
         Category::M | Category::MPst => matra_position(u, positional(p.indic_positional_category)),
@@ -369,6 +396,15 @@ mod tests {
         assert_eq!(of(0x0A75), (Cm, Base));
         assert_eq!(of(0x0CF1), (Cs, Base));
         assert_eq!(of(0x0041), (X, End));
+        // Gurmukhi iri; Grantha signs Tamil uses.
+        assert_eq!(of(0x0A72), (C, Base));
+        assert_eq!(of(0x11303), (Sm, Modifier));
+        assert_eq!(of(0x1133C), (N, End));
+        assert_eq!(of(0x2022), (Placeholder, Base));
+        // Letters and signs of other scripts are in no syllable.
+        for u in [0x0D9A, 0x0E47, 0x1000, 0x11315] {
+            assert_eq!(of(u), (X, End), "U+{u:04X}");
+        }
     }
 
     #[test]
