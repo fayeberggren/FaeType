@@ -317,8 +317,8 @@ Third-party material that FæType contains is listed with its licence in
 - a git repository by shallow clone at its pinned commit, checked out only at
   the listed paths;
 - a single file by `curl`, checked against its SHA-256, and unpacked when it is
-  a `.tgz` or `.zip` archive. A `.zip` that names a member by an absolute path or
-  through `..`, or that holds a link, is refused.
+  a `.tgz` or `.zip` archive. A `.zip` that names a member by an absolute path
+  or through `..`, or that holds a link, is refused.
 
 To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 `tools/fetch-data.sh` with its name.

@@ -4,8 +4,8 @@
 
 FæType is a Rust library that turns text and fonts into pixels. It finds and
 parses fonts, shapes and lays out text, draws glyphs, paths, and strokes,
-draws colour glyphs, and renders SVG. It targets Linux first and depends on
-the standard library only.
+draws colour glyphs, and renders SVG (Scalable Vector Graphics). It targets
+Linux first and depends on the standard library only.
 
 Two choices shape the whole design:
 
@@ -36,11 +36,14 @@ where they first appear.
 | Shaping | Turning a run of characters into placed glyphs: joining letters, forming ligatures, placing marks, and kerning, which adjusts the space between two glyphs |
 | Cluster | The characters and glyphs that shaping keeps together as one unit |
 | Variable face | A face whose outlines change along axes such as weight. An instance is the face at one setting of its axes |
+| Delta | An adjustment that a font adds to a value or a point: a variation delta for an instance, a device delta for a size |
 | Fallback | Drawing a character with another face when the chosen one lacks it |
 | Hinting, grid fitting | Hints are data that say how an outline aligns to pixels. Grid fitting moves the outline so that its stems and heights land on pixel edges |
 | Coverage | How much of each pixel a shape covers, 0 to 255 in the finished 8 bits. A face's character coverage is the set of characters it has glyphs for |
 | Atlas | Textures that hold many small drawn glyphs, so that a frame draws text by copying from them |
-| Budget | A limit on the CPU instructions an operation retires, that is, completes |
+| CJK | Chinese, Japanese, and Korean |
+| R8, RGBA8 | Pixel formats: one byte a pixel, for coverage, and four bytes, for red, green, blue, and alpha (opacity) |
+| Retired instructions | The instructions that a CPU completes. FæType measures the cost of CPU work by them, and a budget is a limit on them |
 
 HarfBuzz (shaping), FreeType (glyph rendering), Fontconfig (font discovery),
 and resvg (SVG) are the established implementations that FæType follows or
@@ -51,21 +54,21 @@ measures itself against.
 | Part | Owns | Cost |
 |---|---|---|
 | [Discovery](#discovery) | Font directories, the Fontconfig configuration subset, the face index cache | O(directories + files) per rescan |
-| [Containers](#containers) | The file formats fonts come in: sfnt, TTC/OTC, WOFF, WOFF2 | O(output bytes) |
+| [Containers](#containers) | The file formats fonts come in: single fonts, collections, and the compressed web formats | O(output bytes) |
 | [Tables](#tables) | Zero-copy, bounds-checked readers over font bytes | O(1) per field read |
-| [Outlines](#outlines-and-variations) | The three outline formats `glyf`, CFF, and CFF2, and font variations | O(points) per glyph |
+| [Outlines](#outlines-and-variations) | Font variations, and the three outline formats: TrueType's `glyf`, the Compact Font Format (CFF), and its variable version CFF2 | O(points) per glyph |
 | [Grid fitting](#grid-fitting) | Fitting by CFF and CFF2 stem hints or by analysing the outline | O(points log points) per glyph |
 | [Shaping](#shaping) | The OpenType Layout engine with its script shapers, and Apple's `morx` | O(characters × applied lookups) |
 | [Paragraph layout](#paragraph-layout) | Splitting text into runs, fallback, line breaking, reordering, alignment, hit-testing | Per step |
 | [Math table](#math-table) | OpenType `MATH` constants, glyph information, and stretchy constructions | Per accessor |
 | [Rasterisation](#rasterisation) | One path renderer for glyphs, SVG, and strokes, with a CPU executor and a GPU executor | O(segment crossings + pixels) |
 | [Sparse strips](#sparse-strips) | Large paths, drawn only along their edges and as solid spans between | O(segments + tile rows they cross) |
-| [SIMD kernels](#simd-kernels) | AVX2, SSE4.2, and NEON forms of the CPU executor's resolve and packing loops and of making lines from flattened points | As the scalar loops |
+| [SIMD kernels](#simd-kernels) | Vector-instruction forms of the CPU executor's resolve and packing loops and of making lines from flattened points | As the scalar loops |
 | [Atlas](#atlas) | Entry keys, packing, page eviction | O(shelves in class) per entry |
 | [Shared cache](#shared-cache) | Coverage shared between processes, optional | O(log entries) per lookup |
 | [Stroker](#stroker) | Centre-line paths turned into fill outlines | O(flattened segments + join and cap segments) |
-| [Colour glyphs](#colour-glyphs) | The colour formats COLRv0, COLRv1, SVG-in-OpenType, CBDT/CBLC, and sbix, and the EBDT/EBLC bitmaps | Per format |
-| [Paint pipeline](#paint-pipeline) | Colour pictures from COLR and SVG, drawn on the CPU into RGBA | O(paint operations × covered pixels) |
+| [Colour glyphs](#colour-glyphs) | A font's colour drawings, in the formats COLRv1, COLRv0, SVG-in-OpenType, CBDT/CBLC, and sbix, and its monochrome bitmaps, in EBDT/EBLC. All are named after their tables | Per format |
+| [Paint pipeline](#paint-pipeline) | Colour pictures from COLR and SVG, drawn on the CPU | O(paint operations × covered pixels) |
 | [SVG](#svg) | Parser, style resolution, renderer on the path renderer | O(elements + rasterised area) |
 | [Unicode](#unicode) | Character properties, normalisation, case, segmentation, bidirectional text | O(n) per algorithm |
 
@@ -89,9 +92,9 @@ Each part is built, in the module named here.
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph information, kerning, constructions, `stretch` |
 | Discovery | `discovery` | `FontCollection`: directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching |
 | Rasterisation, CPU | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`), the overlap test |
-| Rasterisation, GPU | `raster::gpu`, `shader` | The accumulation and resolve kernels as SPIR-V 1.5, with their bindings, push constants, and dispatches per sequence. They match the CPU executor bit for bit in the SPIR-V interpreter of the tests. The present kernels have not run on a device |
+| Rasterisation, GPU | `raster::gpu`, `shader` | The accumulation and resolve kernels as SPIR-V 1.5, the binary form of Vulkan shaders, with their bindings, push constants, and dispatches per sequence. They match the CPU executor bit for bit in the SPIR-V interpreter of the tests. The present kernels have not run on a device |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans, and drawing them into a caller's buffer on the CPU (`Tiling::draw`) |
-| SIMD kernels | `simd` | The resolve and lines kernels in AVX2, SSE4.2, and NEON, and two compile-time helpers. Each matches its scalar reference bit for bit, NEON on a Cortex-A76 (RK3588S) |
+| SIMD kernels | `simd` | The resolve and lines kernels in AVX2, SSE4.2, and NEON, and two compile-time helpers. Each matches its scalar reference bit for bit, NEON on an Arm Cortex-A76 core of an RK3588S chip |
 | Atlas | `atlas` | `GlyphCache`: keys, packing, eviction, glyphs drawn in their face's order of preference (`glyph`, `outline`), and images kept beside the pages within a budget (`find_image`, `insert_image`) |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement. The atlas draws colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages |
@@ -108,8 +111,8 @@ Each part is built, in the module named here.
 |---|---|
 | Font data and shaping | OpenType 1.9 and Microsoft's script-development specifications |
 | The cases the shaping test data lists | The data's expected outputs ([Tests](#tests)), over both of the above |
-| A script page of Microsoft's that only repeats the general Indic text | The Unicode Standard's section on that script. So Telugu's reph is Ra + virama + ZWJ (Unicode 18.0 §12.7) |
-| Layout | Unicode's UAX #9 (bidirectional text), UAX #14 (line breaking), UAX #29 (text segmentation), and UTS #51 (emoji), with their conformance files |
+| A script page of Microsoft's that only repeats the general Indic text | The Unicode Standard's section on that script. So Telugu's reph, a Ra written as a mark, is Ra + virama + zero-width joiner (Unicode 18.0 §12.7) |
+| Layout | Unicode's Standard Annexes (UAX) #9 for bidirectional text, #14 for line breaking, and #29 for text segmentation, and its Technical Standard (UTS) #51 for emoji, with their conformance files |
 
 ## Capability levels
 
@@ -117,7 +120,7 @@ FæType's capabilities fall into three levels:
 
 | Capability level | Adds |
 |---|---|
-| 1. Simple scripts and emoji | Containers, tables, outlines and variations, discovery, the shared cache; the OpenType Layout engine with the default and Hangul shapers (Latin, Greek, Cyrillic, CJK, Korean) and `morx`; line breaking; rasterisation with both executors and the SIMD kernels, sparse strips, the stroker, and the atlas; colour emoji from COLRv1, COLRv0, and CBDT/CBLC; the paint pipeline; SVG |
+| 1. Simple scripts and emoji | Containers, tables, outlines and variations, discovery, the shared cache; the OpenType Layout engine with the default and Hangul shapers (Latin, Greek, Cyrillic, and CJK) and `morx`; line breaking; rasterisation with both executors and the SIMD kernels, sparse strips, the stroker, and the atlas; colour emoji from COLRv1, COLRv0, and CBDT/CBLC; the paint pipeline; SVG |
 | 2. Right-to-left | The Arabic and Hebrew shapers, splitting and reordering bidirectional text, mirrored carets and hit-testing |
 | 3. Complex scripts and fine rendering | The Indic, Khmer, Myanmar, and Thai/Lao shapers and the Universal Shaping Engine; [grid fitting](#grid-fitting); SVG-in-OpenType, sbix, and EBDT/EBLC; the `MATH` table |
 
@@ -148,7 +151,7 @@ instructions are never read or run.
 | Counts and offsets | Checked against the table's length and the limits stated per table. A count that cannot fit its table rejects that table |
 | `unitsPerEm` | Outside 16 to 16.384, it rejects the face |
 | Coordinates, metrics, deltas | Clamped after variations to ±16 × `unitsPerEm`, and a horizontal advance to 0 to 16 × `unitsPerEm`, as HarfBuzz gives one below 0 as 0 |
-| Stem hints | Positions and widths are clamped to the glyph's bounding box. A negative width other than the −20 and −21 of edge hints (hints for one edge alone, Adobe TN 5177), or more than 96 stems in a glyph, drops the glyph's hints |
+| Stem hints | Positions and widths are clamped to the glyph's bounding box. A negative width other than the −20 and −21 of edge hints (hints for one edge alone, Adobe Technical Note 5177), or more than 96 stems in a glyph, drops the glyph's hints |
 
 ### `cmap`: characters to glyphs
 
@@ -215,7 +218,7 @@ reads a script the table does not list. Where the record gives no value:
 | Baseline (tag) | Value |
 |---|---|
 | Alphabetic (`romn`) | 0. OpenType lays out a script that `BASE` does not list by the font's own coordinates, where CSS Inline 3 puts the alphabetic baseline |
-| Ideographic under and over (`ideo`, `idtp`), the bottom and top of the box a CJK (Chinese, Japanese, Korean) character fills | 1 em from the other of the two (CSS Inline 3, A.2). Without either, a face whose `OS/2` code page ranges name a Japanese, Chinese, or Korean code page gives its typographic descender and ascender, moved by `MVAR` (OpenType's baseline tag registry) |
+| Ideographic under and over (`ideo`, `idtp`), the bottom and top of the box that a CJK character fills | 1 em from the other of the two (CSS Inline 3, A.2). Without either, a face whose `OS/2` code page ranges name a Japanese, Chinese, or Korean code page gives its typographic descender and ascender, moved by `MVAR` (OpenType's baseline tag registry) |
 | Ideographic ink over (`icft`) | As far below the em box's top as `icfb` lies above its bottom (the registry) |
 | Hanging, ideographic ink under, math (`hang`, `icfb`, `math`) | None |
 
@@ -226,16 +229,16 @@ script out by. Without a default baseline, the script decides:
 
 | Script | Dominant baseline |
 |---|---|
-| Devanagari, Bengali, Gurmukhi, Tibetan | Hanging. CSS Inline 3 (A.2) knows how to measure the hanging baseline of these |
+| Devanagari, Bengali, Gurmukhi, Tibetan | Hanging. CSS Inline 3 (A.2) says how to measure the hanging baseline of these |
 | CSS Text 3's block scripts: Bopomofo, Han, Hangul, Hiragana, Katakana, Yi | The ideographic em box's bottom |
 | Any other | Alphabetic |
 
-CSS Inline 3 sets no dominant baseline per script: its
-`dominant-baseline: auto` is alphabetic for all horizontal text. FæType's
-choice follows two parts of OpenType. The `BASE` chapter's examples make the
-hanging baseline Devanagari's default, the ideographic one Han's, and the
-roman one Latin's and Cyrillic's. The baseline tag registry calls the hanging
-baseline that of Tibetan and similar scripts.
+CSS Inline 3 sets no dominant baseline per script: its `dominant-baseline:
+auto` is alphabetic for all horizontal text. FæType's choice follows two parts
+of OpenType. The `BASE` chapter's examples make the hanging baseline
+Devanagari's default, the ideographic one Han's, and the alphabetic one Latin's
+and Cyrillic's. The baseline tag registry calls the hanging baseline that of
+Tibetan and similar scripts.
 
 ### `morx`: Apple's layout table
 
@@ -269,9 +272,9 @@ records of WOFF and WOFF2 files.
 | Format | Design |
 |---|---|
 | sfnt | The plain layout of TrueType and OpenType files, a directory of tables. Checksums are ignored |
-| TTC/OTC | A collection of sfnt faces. An index selects one |
-| WOFF | Each table compressed by zlib, decompressed into a reconstructed sfnt |
-| WOFF2 | All tables in one Brotli stream, collections included |
+| TTC/OTC | A TrueType or OpenType collection of sfnt faces. An index selects one |
+| WOFF | The Web Open Font Format: each table compressed by zlib, decompressed into a reconstructed sfnt |
+| WOFF2 | Its second version: all tables in one Brotli stream, collections included |
 
 WOFF2 decodes in three parts:
 
@@ -366,7 +369,7 @@ x-height) land on the pixel grid. It uses data only, and never font code.
 
 | Condition | Mode |
 |---|---|
-| Device scale ≥ 1,5, or size ≥ 24 ppem | None. Glyphs are placed at horizontal subpixel positions |
+| Device scale (device pixels per logical pixel) ≥ 1,5, or size ≥ 24 ppem | None. Glyphs are placed at horizontal subpixel positions |
 | Lower density and size < 24 ppem | Light: vertical movement only. Horizontal subpixel positions are kept |
 
 A hint style replaces the size rule below device scale 1,5. It is
@@ -386,13 +389,14 @@ Light mode takes its stems and zones from one of two sources:
 
 | Source | Used for | What it gives |
 |---|---|---|
-| Stem hints | CFF and CFF2 glyphs with usable hints | The charstring's horizontal stems, with `hintmask` selecting the active ones per segment. The alignment zones are the Private DICT's `BlueValues`, `OtherBlues`, `BlueScale`, `BlueShift`, and `BlueFuzz`, clamped to the specification's ranges |
+| Stem hints | CFF and CFF2 glyphs with usable hints | The charstring's horizontal stems, with `hintmask` selecting the active ones per segment. The alignment zones come from the font's hint settings, its Private DICT: `BlueValues`, `OtherBlues`, `BlueScale`, `BlueShift`, and `BlueFuzz`, clamped to the specification's ranges |
 | Outline analysis | `glyf` faces, and CFF glyphs without usable hints | Stems and zones measured from the outlines themselves |
 
 Outline analysis works in two stages:
 
-- **Per face:** it measures standard stem heights and blue zones (baseline,
-  x-height, cap height, ascender, descender) from reference characters of
+- **Per face:** it measures standard stem heights and the alignment zones, which
+  autohinters call blue zones (baseline, x-height, cap height, ascender,
+  descender), from reference characters of
   Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, CJK, and other scripts
   with such zones. The characters are those that the ttfautohint manual
   (1.8.4) lists for FreeType's autofitter, without its clusters and its
@@ -463,7 +467,7 @@ Some shapers differ:
 
 | Shaper | Difference |
 |---|---|
-| Hebrew | After the sort, a meteg or below mark moves between a patah or qamats and the sheva or hiriq after it |
+| Hebrew | After the sort, a meteg or below mark (these are vowel and stress points) moves between a patah or qamats and the sheva or hiriq after it |
 | Indic, Khmer, Myanmar, USE | They decompose wherever the font has the parts, even when it has the composed glyph |
 | Indic | It keeps Devanagari RRA, Bengali RRA and RHA, and Tamil AU whole. It recomposes no split vowel sign. It recomposes Bengali YYA, which Unicode excludes from composition |
 | Khmer | It splits U+17BE, U+17BF, U+17C0, U+17C4, and U+17C5 into U+17C1 and themselves |
@@ -582,8 +586,8 @@ script falls back to:
 - Syllables follow HarfBuzz's grammar, with kinzi, a small NGA written over
   the next consonant. A broken syllable gets a dotted circle.
 - The kinzi moves after the base, and the medial RA before it. Vowels written
-  before the base move to the start, the last typed first. An anusvara moves
-  before below-base vowels.
+  before the base move to the start, the last typed first. An anusvara, a
+  nasal sign, moves before below-base vowels.
 - `rphf`, `pref`, `blwf`, and `pstf` each apply alone, within syllables.
   `pres`, `abvs`, `blws`, and `psts` follow.
 - The advances of marks, by their `GDEF` class, become 0 before `GPOS`.
@@ -594,8 +598,9 @@ script falls back to:
   Microsoft's `IndicSyllabicCategory-Additional.txt` and
   `IndicPositionalCategory-Additional.txt`.
 - Clusters follow Microsoft's grammar, extended as the conformance data needs:
-  a halant after the medials, the Sinhala al-lakuna after the vowels, the Tai
-  Tham sakot stacking after them, and repeated final modifiers.
+  a halant after the medials, the consonant signs that follow the base; the
+  Sinhala al-lakuna (its halant) after the vowels; the Tai Tham sakot (its
+  stacking sign) after them; and repeated final modifiers.
 - A broken cluster gets a dotted circle, inserted before `locl` and `ccmp`, as
   Microsoft's specification orders its stages. HarfBuzz inserts it at
   reordering, after the basic features.
@@ -611,8 +616,8 @@ script falls back to:
 
 **Thai and Lao.**
 
-- SARA AM decomposes into NIKHAHIT and SARA AA, and the NIKHAHIT moves before
-  the above-base marks typed before it.
+- The vowel SARA AM decomposes into its ring NIKHAHIT and its stroke SARA AA.
+  The NIKHAHIT moves before the above-base marks typed before it.
 - Marks sort by modified combining class.
 - Fonts that place marks through Private Use characters are not supported.
 
@@ -634,8 +639,8 @@ them:
 - **A caller's features** (`kern`, `liga`, `dlig`, `smcp`, `tnum`, `ss01`…,
   each for a range of the text) merge with the shaper's defaults.
 - **The language system**, the font's set of features for a script and
-  language, is the one that the run's BCP 47 language tag and its script map
-  to, through HarfBuzz's `hb-ot-tag` tables.
+  language, is the one that the run's language tag (BCP 47, such as `en-GB`)
+  and its script map to, through HarfBuzz's `hb-ot-tag` tables.
 - **`FeatureVariations`** of `GSUB` and `GPOS` 1.1 replace features at the
   instance's coordinates. `rvrn` applies first.
 - **Cursive attachment** honours the `RIGHT_TO_LEFT` lookup flag.
@@ -738,7 +743,7 @@ Operations are charged wherever HarfBuzz counts down `max_ops`, at its commit
 
 - per nested lookup, and per glyph that a lookup shifts or moves;
 - per glyph that the matcher skips, and per lookup record it skips;
-- `len / 16` per lookup pass;
+- a 16th of the run's glyphs per lookup pass;
 - per ligature component walked, and per mark whose ligature ID a ligature
   rewrites;
 - per rule that `would_apply` tests;
@@ -952,17 +957,17 @@ isolate formatters, the characters that X9 removes, and separators.
 
 **Alignment.** Alignment and justification apply next. Justification widens the
 opportunities that shaping chose per cluster: CSS Text 3's word separators, and
-the boundaries next to block-script or wide characters. Line metrics are
-recorded.
+the boundaries next to characters of block scripts (such as Han) or wide ones.
+Line metrics are recorded.
 
 **Hanging white space.** The white space that ends a line hangs past its width,
 as CSS Text 3 hangs spaces, tabs, and other space separators there, where it is
 sure to end the line after reordering too:
 
 - the characters that L1 resets;
-- U+202F, the narrow no-break space, of bidi class CS, in an item at the
-  paragraph's level. Above that level it stays content, even where L2 leaves
-  it at the line's end.
+- U+202F, the narrow no-break space, of bidi class CS (common separator), in an
+  item at the paragraph's level. Above that level it stays content, even where
+  L2 leaves it at the line's end.
 
 **Baselines.** Runs of different scripts, faces, and sizes share a line by
 their baselines, in OpenType `BASE`'s model: one run of one script at one size
@@ -1278,7 +1283,7 @@ A reader accepts a file of at most 2 MiB when:
 Every strike file is untrusted input, bounds-checked as font tables are:
 
 - It is mapped read-only with `MAP_SHARED`. Only a regular file is opened,
-  without following a link or waiting on a FIFO.
+  without following a link or waiting on a FIFO (a named pipe).
 - The entry table is read once, when the file is mapped, into the reader's
   memory. So no later bound depends on bytes that another process could
   change.
@@ -1909,8 +1914,9 @@ fits, and fixes it for the process on first use:
 
 Before that first use, `Kernel::choose` fixes another kernel that the CPU runs,
 as `tests/budgets/` does to measure the kernel of a lower CPU level
-([Budgets](#budgets)). Afterwards it returns false and changes nothing. A `Kernel` is made only after its detection.
-`Kernel::supported` lists those that the CPU runs, which tests call directly.
+([Budgets](#budgets)). Afterwards it returns false and changes nothing. A
+`Kernel` is made only after its detection. `Kernel::supported` lists those that
+the CPU runs, which tests call directly.
 
 **Resolve.** A vector holds 8 cells (AVX2) or 4 (SSE4.2, NEON). A lane is one
 value's place in it, and FULL is a wholly covered pixel's sum.
@@ -2432,9 +2438,9 @@ nothing in them and fetches nothing outside them.
 | Filter | Applies filter primitives (below) |
 
 Ignored are `text` elements, `marker`, `image` elements with any other `href`,
-SMIL and CSS animation, scripts and event attributes, `foreignObject`, `<style>`
-sheets, `xml-stylesheet` instructions, CSS rules and imports, link targets, and
-every reference outside the document.
+SMIL (SVG's own) and CSS animation, scripts and event attributes,
+`foreignObject`, `<style>` sheets, `xml-stylesheet` instructions, CSS rules and
+imports, link targets, and every reference outside the document.
 
 **Style.** Properties come from presentation attributes and from the `style`
 attribute, read as `property: value` declarations. Inkscape writes filters and
@@ -2456,7 +2462,7 @@ properties are read:
 | `var(--colorN, fallback)` in a paint of an SVG-in-OpenType document | Takes CPAL palette entry N, as the OpenType `SVG ` table defines |
 | Any other `var()` | Takes its fallback |
 | A `var()` without a resolvable entry or a fallback | Is unset |
-| ICC colours, and mixed numbers and percentages in comma-separated `rgb()` | Invalid |
+| ICC colours, defined by a colour profile, and mixed numbers and percentages in comma-separated `rgb()` | Invalid |
 
 **Resolve.**
 
@@ -2568,7 +2574,7 @@ every conformance file.
 | Module | Content | Cost |
 |---|---|---|
 | `props` | The properties of a character (below) | O(1), by a two-level table of deduplicated 256-entry blocks |
-| `normalize` | The normalisation forms NFC, NFD, NFKC, and NFKD, with Hangul composed by rule, and a quick check that passes text already in form | O(n) |
+| `normalize` | The normalisation forms NFC and NFD, and their compatibility versions NFKC and NFKD, which also replace variants such as full-width letters. Hangul is composed by rule. A quick check passes text already in form | O(n) |
 | `case` | Full case mapping and folding, with the special casing of Turkic languages and Lithuanian when a language is given | O(n) |
 | `segment` | Grapheme clusters (UAX #29, extended), words, and sentences, and line-break opportunities (UAX #14, tailored as below) | O(n) |
 | `complex` | Line breaking by dictionary for Thai, Lao, Khmer, and Myanmar (below) | O(n × 3) dictionary walks |
@@ -2595,9 +2601,10 @@ every conformance file.
 - In Chinese or Japanese text a break may fall before U+301C and U+30A0.
 
 **Dictionaries.** Each language has a compressed tree of words (a trie) from
-ICU's dictionary sources. The longest match wins, with backtracking limited to
-3 candidates. ICU's LICENSE is in `THIRD-PARTY.txt`, and its third-party notices
-cover the Lao and Burmese dictionaries.
+the dictionary sources of ICU (International Components for Unicode). The
+longest match wins, with backtracking limited to 3 candidates. ICU's LICENSE is
+in `THIRD-PARTY.txt`, and its third-party notices cover the Lao and Burmese
+dictionaries.
 
 ## API
 
@@ -2719,11 +2726,12 @@ system's own build:
 | AArch64 | Debian 13's glibc 2.41, on the Cortex-A76 cores of an RK3588S |
 
 **The budget file.** `tests/data/budgets.txt` holds each row's result per CPU
-level. It also holds the CPU features outside the level by which a generic glibc
-picks its string and memory code (AVX-512 and ERMS on x86-64, SVE on AArch64),
-and binds only runs with the same features. On AArch64, glibc 2.41 also picks by
-MOPS, MTE, the `DC ZVA` block size, and the CPU model, which neither the file nor
-a run records.
+level. It also holds the CPU features outside the level by which a generic
+glibc picks its string and memory code, and binds only runs with the same
+features. They are AVX-512 vectors and ERMS (fast `rep movsb`) on x86-64, and
+SVE (scalable vectors) on AArch64. On AArch64, glibc 2.41 also picks by MOPS
+(memory-copy instructions), MTE (memory tagging), the `DC ZVA` block size, and
+the CPU model, which neither the file nor a run records.
 
 | A row's result | Outcome |
 |---|---|
