@@ -293,13 +293,13 @@ pub struct Buffer {
 
 impl Buffer {
     /// An empty buffer for a run of `input` characters, with HarfBuzz's
-    /// limits: at most max(256 × input, 65.536) glyphs and max(4.096 ×
-    /// input, 65.536) operations. O(1).
+    /// limits: at most max(512 × input, 65.536) glyphs and max(65.536 ×
+    /// input, 524.288) operations, the latter at most 2³⁰ − 1. O(1).
     pub fn new(input: usize, direction: Direction) -> Buffer {
         Buffer {
             successful: true,
-            max_len: (input.saturating_mul(256)).max(65_536),
-            max_ops: (input.saturating_mul(4096)).max(65_536) as i64,
+            max_len: input.saturating_mul(512).max(65_536),
+            max_ops: input.saturating_mul(65_536).clamp(524_288, 0x3FFF_FFFF) as i64,
             direction,
             random_state: 1,
             ..Buffer::default()
@@ -1087,10 +1087,12 @@ mod tests {
     #[test]
     fn the_operation_budget_stops_the_run() {
         let mut b = buffer(&[0]);
-        assert_eq!(b.max_ops, 65_536);
-        b.charge(65_537);
+        assert_eq!(b.max_ops, 524_288);
+        b.charge(524_289);
         assert!(!b.successful);
-        assert_eq!(Buffer::new(100, Direction::LeftToRight).max_ops, 409_600);
-        assert_eq!(Buffer::new(1000, Direction::LeftToRight).max_len, 256_000);
+        let run = |input| Buffer::new(input, Direction::LeftToRight);
+        assert_eq!(run(100).max_ops, 6_553_600);
+        assert_eq!(run(100_000).max_ops, 0x3FFF_FFFF);
+        assert_eq!(run(1000).max_len, 512_000);
     }
 }

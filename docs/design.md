@@ -776,8 +776,8 @@ full here too:
 | Nested contextual lookups | 64 levels |
 | Input sequences and ligature components | Longer than 64 glyphs do not match |
 | Syllables | Longer than 64 glyphs are cut into pieces of 64, and their glyphs merge into one cluster (`HB_MAX_SYLLABLE_LENGTH`) |
-| Glyph buffer | 256 × the run's input length, and never less than 65.536 glyphs |
-| Operations | 4.096 × the run's input length, and never less than 65.536 |
+| Glyph buffer | 512 × the run's input length, and never less than 65.536 glyphs |
+| Operations | 65.536 × the run's input length, never less than 524.288 nor more than 1.073.741.823 |
 
 At the glyph or operation limit no further lookup applies, and each glyph stays
 as the lookups so far left it.
