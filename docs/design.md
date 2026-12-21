@@ -2603,20 +2603,41 @@ cover the Lao and Burmese dictionaries.
 
 | Type | Role |
 |---|---|
-| `FontCollection` | Discovery results and loaded faces, `match_face`, `fallback`, and `fallback_chain`, the faces fallback tries in order; `Send + Sync`, so a caller's thread can build it |
-| `Face`, `FaceInstance` | A parsed face and its strain ([face strain](#rasterisation)); a face at variation coordinates: metrics, coverage, outlines, rasters, grid-fitting analysis |
-| `Style`, `StyleSpan` | Faces (`Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list, weight, width, slope, and variations), size, features, language, colour, decoration (underline, overline, line-through) |
-| `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start; `ShapeCache::shape` is the cached form |
-| `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | Lines, with their metrics and baseline table (`Line::baselines`), each line's glyph runs (`runs(line)`), whose `glyphs()` places each glyph as it is read, `hit_test`, `caret`, and the ellipsis on the last line when `max_lines` cuts the text (`truncated`); `rebreak(max_width, max_lines, align)` breaks the cached items again |
-| `FaceInstance::math(size)` | The [Math table](#math-table) view and `stretch` |
-| `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#tables) view; a script's baselines for horizontal text and the one it aligns by |
-| `GlyphCache` | Atlas management: entry keys, packing, eviction, and the pages a frame clears; `glyph(instance, glyph, style, scratch, create)` draws a glyph in its face's order of preference and `outline` the outline it reports, each giving what the caller fills from lines, uploads, or draws without an entry (`Drawn`); `find_image` and `insert_image` keep images beside the pages by key, within a budget; the caller batches the misses it reports |
-| `RasterBatch`, `CpuRasterizer` | Segments and jobs for the GPU executor; the CPU executor, by a batch's job (`job`) or straight from lines (`fill`) |
-| `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which assembles them into a caller's R8 buffer on the CPU |
-| `stroke(path, style, transform, tolerance) -> (Path, u64)` | [Stroker](#stroker); `Stroked`, a centre line and its style as an atlas key holds them |
-| `raster::gpu::{Kernel, Push, plan, coverage}` | The GPU executor's SPIR-V modules, push constants, and each sequence's clear, dispatches, and copies |
-| `shared::SharedCache` | The shared cache: `open(dir)`, `begin_frame(now)`, `find(file, key)` and `insert` on atlas glyph keys, `publish`, `close` |
-| `SvgDocument::parse(bytes, limits)`, `size()`, `render(transform, area)` | SVG into an RGBA picture through the paint pipeline |
+| `FontCollection` | Discovery's results and the loaded faces. `match_face`, `fallback`, and `fallback_chain`, the faces that fallback tries in order. `Send + Sync`, so a caller's thread can build it |
+| `Face` | A parsed face, and its [strain](#face-strain) |
+| `FaceInstance` | A face at variation coordinates: metrics, coverage, outlines, rasters, and the grid-fitting analysis |
+| `FaceInstance::math(size)` | The [`MATH`](#math-table) view, with `stretch` |
+| `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
+| `Style`, `StyleSpan` | A span's faces, size, features, language, colour, and decoration (underline, overline, line-through). The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
+| `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, and clusters as byte offsets from the run's start. `ShapeCache::shape` is the cached form |
+| `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | A laid-out paragraph (below) |
+| `GlyphCache` | The [atlas](#atlas) (below) |
+| `RasterBatch`, `CpuRasterizer` | The segments and jobs for the GPU executor. The CPU executor, which draws a batch's job (`job`) or straight from lines (`fill`) |
+| `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which draws them into a caller's R8 buffer on the CPU |
+| `stroke(path, style, transform, tolerance) -> (Path, u64)` | The [stroker](#stroker). `Stroked` is a centre line and its style, as an atlas key holds them |
+| `raster::gpu::{Kernel, Push, plan, coverage}` | The [GPU executor](#gpu-executor)'s SPIR-V modules and push constants, and each sequence's clear, dispatches, and copies |
+| `shared::SharedCache` | The [shared cache](#shared-cache): `open(dir)`, `begin_frame(now)`, `find(file, key)` and `insert` on atlas glyph keys, `publish`, and `close` |
+| `SvgDocument::parse(bytes, limits)`, `size()`, `render(transform, area)` | [SVG](#svg) into an RGBA picture through the paint pipeline |
+
+`ParagraphLayout` gives:
+
+- its lines, with their metrics and baseline table (`Line::baselines`);
+- each line's glyph runs (`runs(line)`), whose `glyphs()` places each glyph as
+  it is read;
+- `hit_test` and `caret`;
+- whether `max_lines` cut the text (`truncated`), with the ellipsis on the last
+  line when it did;
+- `rebreak(max_width, max_lines, align)`, which breaks the cached items again.
+
+`GlyphCache` manages the entry keys, packing, eviction, and the pages that a
+frame clears:
+
+- `glyph(instance, glyph, style, scratch, create)` draws a glyph in its face's
+  order of preference, and `outline` draws the outline that it reports. Each
+  says what the caller fills from lines, uploads, or draws without an entry
+  (`Drawn`). The caller batches the misses.
+- `find_image` and `insert_image` keep images beside the pages by key, within a
+  budget.
 
 ## Failure modes
 
