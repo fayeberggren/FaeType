@@ -1145,6 +1145,95 @@ fn a_stretching_mark_takes_at_most_256_glyphs() {
     assert_eq!(stretched(&"z".repeat(600)).len(), 600 + 256);
 }
 
+/// A `morx` of one chain with one subtable of `kind`, applied by default,
+/// whose state machine classes the glyphs from 1 on by `classes`, has a
+/// row of entry indices for each state, and carries `entries` of a state,
+/// flags, and the kind's data; `tables` are the kind's. O(table bytes).
+fn morx(
+    kind: u8,
+    classes: &[u16],
+    rows: &[&[u16]],
+    entries: &[&[u16]],
+    tables: &[Vec<u8>],
+) -> Vec<u8> {
+    let words = |words: &[u16]| {
+        let mut out = Bytes::default();
+        for &word in words {
+            out.u16(word);
+        }
+        out.0
+    };
+    let mut parts = vec![
+        [words(&[8, 1, classes.len() as u16]), words(classes)].concat(),
+        words(&rows.concat()),
+        words(&entries.concat()),
+    ];
+    parts.extend_from_slice(tables);
+    let mut body = Bytes::default();
+    body.u32(rows[0].len() as u32);
+    let mut at = 4 + 4 * parts.len();
+    for part in &parts {
+        body.u32(at as u32);
+        at += part.len();
+    }
+    body.bytes(&parts.concat());
+    let mut out = Bytes::default();
+    out.u16(2).u16(0).u32(1);
+    out.u32(1).u32(16 + 12 + body.len() as u32).u32(0).u32(1);
+    out.u32(12 + body.len() as u32)
+        .u32(0x2000_0000 | u32::from(kind))
+        .u32(1);
+    out.bytes(&body.0);
+    out.0
+}
+
+#[test]
+fn a_ligature_action_that_reads_past_a_table_ends_alone() {
+    const PUSH: u16 = 0x8000;
+    const ACT: u16 = 0x2000;
+    // 'a' then 'b' runs an action whose component is far past the list;
+    // 'a' then 'c' makes 50 from components 0 and 0.
+    let mut actions = Bytes::default();
+    actions
+        .u32(0x9FFF_FFFF)
+        .u32(0x3FFF_FFFF - 2)
+        .u32(0xBFFF_FFFF);
+    let table = morx(
+        2,
+        &[4, 5, 6],
+        &[&[0, 0, 0, 0, 1, 0, 0], &[0; 7], &[0, 0, 0, 0, 1, 2, 3]],
+        &[
+            &[0, 0, 0],
+            &[2, PUSH, 0],
+            &[0, PUSH | ACT, 0],
+            &[0, PUSH | ACT, 1],
+        ],
+        &[actions.0, vec![0, 0], vec![0, 50]],
+    );
+    let shaped = run(&face(&[(b"morx", table)]), "abac", &[]);
+    assert_eq!(glyphs(&shaped), [1, 2, 50]);
+}
+
+#[test]
+fn an_insertion_that_reads_past_the_list_inserts_nothing() {
+    // 'b' inserts, at the mark and after itself, one glyph each, from the
+    // list of one or from past its end.
+    let inserted = |marked: u16, current: u16| {
+        let table = morx(
+            5,
+            &[4, 5],
+            &[&[0, 0, 0, 0, 0, 1], &[0; 6]],
+            &[&[0, 0, 0xFFFF, 0xFFFF], &[0, 0x0021, current, marked]],
+            &[vec![0, 50]],
+        );
+        glyphs(&run(&face(&[(b"morx", table)]), "abb", &[]))
+    };
+    assert_eq!(inserted(0xFFFF, 0), [1, 2, 50, 2, 50]);
+    assert_eq!(inserted(9, 0), [1, 2, 50, 2, 50]);
+    assert_eq!(inserted(0xFFFF, 9), [1, 2, 2]);
+    assert_eq!(inserted(0, 9), [1, 50, 50, 2, 2]);
+}
+
 #[test]
 fn hebrew_composes_presentation_forms_without_mark_positioning() {
     let plain = face(&[]);

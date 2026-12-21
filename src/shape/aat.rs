@@ -449,15 +449,15 @@ impl<'a> Ligature<'a> {
         })
     }
 
-    /// Runs the ligature actions of `entry` over the component stack.
+    /// Runs the ligature actions from `action_index` over the component
+    /// stack, up to the last one or one that reads past a table's end.
     /// O(components × the distance moved).
-    fn perform(&mut self, context: &mut Context, entry: &Entry) -> Result<()> {
+    fn perform(&mut self, context: &mut Context, mut action_index: usize) {
         let end = context.buffer.out_len;
         if self.length == 0 || context.buffer.idx >= context.buffer.len() {
-            return Ok(());
+            return;
         }
         let mut cursor = self.length;
-        let mut action_index = usize::from(u16_at(entry.data, 0)?);
         let mut ligature_index: u32 = 0;
         loop {
             if cursor == 0 {
@@ -467,20 +467,26 @@ impl<'a> Ligature<'a> {
             }
             cursor -= 1;
             if !context.buffer.move_to(self.stack[cursor % MAX_CONTEXT]) {
-                return Ok(());
+                return;
             }
-            let action = u32_at(self.actions, 4 * action_index)?;
+            let Ok(action) = u32_at(self.actions, 4 * action_index) else {
+                break;
+            };
             let mut offset = action & 0x3FFF_FFFF;
             if offset & 0x2000_0000 != 0 {
                 offset |= 0xC000_0000;
             }
             let component = (u32::from(context.buffer.cur().glyph)).wrapping_add(offset);
-            ligature_index = ligature_index
-                .wrapping_add(u32::from(u16_at(self.components, 2 * component as usize)?));
+            let Ok(component) = u16_at(self.components, 2 * component as usize) else {
+                break;
+            };
+            ligature_index = ligature_index.wrapping_add(u32::from(component));
             if action & 0xC000_0000 != 0 {
-                let ligature = u16_at(self.ligatures, 2 * ligature_index as usize)?;
+                let Ok(ligature) = u16_at(self.ligatures, 2 * ligature_index as usize) else {
+                    break;
+                };
                 if !context.replace_glyph(ligature) {
-                    return Ok(());
+                    return;
                 }
                 let ligature_end = self.stack[(self.length - 1) % MAX_CONTEXT] + 1;
                 // Delete the components after this one.
@@ -490,14 +496,14 @@ impl<'a> Ligature<'a> {
                         .buffer
                         .move_to(self.stack[self.length % MAX_CONTEXT])
                     {
-                        return Ok(());
+                        return;
                     }
                     if !context.replace_glyph(DELETED_GLYPH) {
-                        return Ok(());
+                        return;
                     }
                 }
                 if !context.buffer.move_to(ligature_end) {
-                    return Ok(());
+                    return;
                 }
                 let start = self.stack[cursor % MAX_CONTEXT];
                 let out_len = context.buffer.out_len;
@@ -509,7 +515,6 @@ impl<'a> Ligature<'a> {
             }
         }
         context.buffer.move_to(end);
-        Ok(())
     }
 }
 
@@ -537,7 +542,7 @@ impl<'a> Machine<'a> for Ligature<'a> {
             self.length += 1;
         }
         if entry.flags & 0x2000 != 0 {
-            self.perform(context, entry)?;
+            self.perform(context, usize::from(u16_at(entry.data, 0)?));
         }
         Ok(())
     }
@@ -559,13 +564,14 @@ impl<'a> Insertion<'a> {
         })
     }
 
-    /// The `count` glyphs of the insertion list from `start`. O(count).
-    fn list(&self, start: u16, count: u16) -> Result<Vec<u16>> {
-        let bytes = slice(self.glyphs, 2 * usize::from(start), 2 * usize::from(count))?;
-        Ok(bytes
+    /// The `count` glyphs of the insertion list from `start`, none when
+    /// the list ends before them. O(count).
+    fn list(&self, start: u16, count: u16) -> Vec<u16> {
+        slice(self.glyphs, 2 * usize::from(start), 2 * usize::from(count))
+            .unwrap_or_default()
             .chunks_exact(2)
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-            .collect())
+            .collect()
     }
 
     /// Inserts `glyphs` before or after the current glyph. O(glyphs).
@@ -616,7 +622,7 @@ impl<'a> Machine<'a> for Insertion<'a> {
             if context.buffer.max_ops <= 0 {
                 return Ok(());
             }
-            let glyphs = self.list(marked, count)?;
+            let glyphs = self.list(marked, count);
             let end = context.buffer.out_len;
             if !context.buffer.move_to(self.mark) {
                 return Ok(());
@@ -641,7 +647,7 @@ impl<'a> Machine<'a> for Insertion<'a> {
             if context.buffer.max_ops <= 0 {
                 return Ok(());
             }
-            let glyphs = self.list(current, count)?;
+            let glyphs = self.list(current, count);
             let end = context.buffer.out_len;
             if !Insertion::insert(context, &glyphs, flags & 0x0800 != 0) {
                 return Ok(());
