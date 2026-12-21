@@ -2672,74 +2672,86 @@ The limits on an outline glyph are:
 
 ## Budgets
 
-Budgets are P99 retired instructions. The Ceiling column binds `x86-64-v3`
-and `armv8.2-a` CPUs, and the next column `x86-64-v2` and `armv8-a` CPUs; a
-row without a value there has its Ceiling at every level. Where an
-established implementation does the same work, a ceiling is what the best
-one measured spends on the same glyphs at the same P99, FreeType, HarfBuzz,
-or cairo, rounded up: FæType must match or beat it; where none does, the
-ceiling is the operation's measured minimum work with a margin, or what the
-operation saves. Every row is measured, shaping Devanagari and Arabic
-apart, 21 measurements per level, x86-64 and AArch64, and none is over its
-ceiling at any level. The Measured columns give each one's P99 in
-`tests/data/budgets.txt` as a multiple of its ceiling at that level.
+A budget is the most instructions that an operation may retire, at P99: 99 of
+100 samples take no more. Every row of the table at the end of this section is
+measured, shaping Devanagari and Arabic apart. That makes 21 measurements per
+CPU level, x86-64 and AArch64, and none is over its ceiling at any CPU level.
 
-`tests/budgets/` runs each row's operation on the test data's fonts, and the
-stroke row on an icon it draws, in a release build, repeated samples each
-after a run that warms what the operation keeps between calls, and counts
-the user-space instructions the measuring thread retires through Linux's
-`perf_event_open`; a row's result is the nearest-rank P99 of its samples in
-the row's unit. It measures the level its build targets: `x86-64-v2`, which
-`.cargo/config.toml` sets for the workspace's x86-64 builds, or `x86-64-v3`
-in a build with `RUSTFLAGS="-C target-cpu=x86-64-v3"`; `armv8-a`, the plain
-AArch64 build, or `armv8.2-a` in a build with
-`RUSTFLAGS="-C target-feature=+dotprod,+fp16"`; and before any row it
-makes that level's kernels the ones the CPU executor resolves through and
-`Polygons::lines_within` makes lines through (`simd::Kernel::choose`: SSE4.2
-or AVX2, NEON on AArch64), as a CPU of the level runs them, whatever wider
-kernel the measuring CPU could run. The C library is the measuring system's
-own build, here CachyOS's glibc 2.44 for x86-64-v4: its string, memory,
-allocation, and maths functions run the same AVX-512 code at both levels, as
-Rust's precompiled standard library runs its x86-64 baseline code; on
-AArch64 it is Debian 13's glibc 2.41, on the Cortex-A76 cores of an RK3588S.
-The release profile compiles the crate as one codegen unit: with the default
-16, an edit elsewhere in the crate moves a row's count by up to 16 %. The
-counts hold only for the Rust toolchain and C library that
-`tests/data/budgets.txt` names. `tests/data/budgets.txt` holds each row's result per CPU
-level, with the CPU features outside the level by which a generic glibc
-picks its string and memory code (AVX-512 and ERMS on x86-64, SVE on
-AArch64), and binds only runs with the same features; on AArch64, glibc
-2.41 also picks by MOPS, MTE, the `DC ZVA` block size, and the CPU model,
-which neither the file nor a run records. A run fails when a row passes
-its file value by more than
-2 % or 5 instructions of its unit, whichever is more, or passes its ceiling
-for the level, unless the file marks the row `over` at that level: a known
-excess, which each run reports and still gates on its file value. 2 % is over
-four times the most that a row of a thousand instructions or more moves
-between runs, and between builds that change little or none of its code
-(0,44 %); 5 instructions are over the most that a smaller row moves so (3, the
-re-break). A result more than 5 %
-below its file value is reported, for the file to be lowered. What the
-rows count beyond their names:
+**CPU levels.** A CPU level is the set of instructions that a build may use:
 
-- **Shaping:** a whole sentence as one run, per glyph shaped; the cache hit
-  less one instruction per 8 bytes of the run and its context.
-- **Grid fitting:** the fitted load less the plain load of the same glyph.
-- **Re-break:** a laid-out paragraph broken again at each of eight widths
-  in turn, per grapheme cluster of the paragraph.
-- **Atlas hit:** the finds of one drawn sentence, per glyph.
-- **CPU rasterisation and sparse strips:** from glyph ID to coverage: the
-  outline load, flattening, overlap decision, lines, strips, batch, and
-  the CPU executor's fill; a stroked icon from its centre line.
-- **GPU rasterisation, CPU side:** a frame of one sentence's distinct
-  glyphs, per glyph: their flattening, lines, and jobs, the batch's words,
-  each sequence's dispatch plan with its push constants, and each job's
-  copy region (`raster::gpu`).
-- **Discovery:** the 852 font files (842 faces) that
-  `tests/data/budgets-fonts.txt` lists, fetched at pinned commits and none
-  derived, which the scan sees through a tree of links to them alone: the
-  cold scan without an index cache, writing it, per face recorded; the warm
-  start with every file and directory unchanged.
+| CPU level | Build | Kernels |
+|---|---|---|
+| `x86-64-v2` | The workspace's x86-64 builds, by `.cargo/config.toml` | SSE4.2 |
+| `x86-64-v3` | `RUSTFLAGS="-C target-cpu=x86-64-v3"` | AVX2 |
+| `armv8-a` | The plain AArch64 build | NEON |
+| `armv8.2-a` | `RUSTFLAGS="-C target-feature=+dotprod,+fp16"` | NEON |
+
+**Ceilings.** The Ceiling column binds `x86-64-v3` and `armv8.2-a`, and the next
+column `x86-64-v2` and `armv8-a`. A row without a value there has its Ceiling at
+every CPU level.
+
+- Where FreeType, HarfBuzz, or cairo does the same work, the ceiling is what the
+  best one measured spends on the same glyphs at the same P99, rounded up.
+  FæType must match or beat it.
+- Where none does, the ceiling is the operation's measured minimum work with a
+  margin, or what the operation saves.
+
+**How a row is measured.** `tests/budgets/` runs each row's operation in a
+release build on the test data's fonts, and the stroke row on an icon it draws.
+
+- Each sample comes after a run that warms what the operation keeps between
+  calls. It counts the user-space instructions that the measuring thread
+  retires, through Linux's `perf_event_open`.
+- A row's result is the nearest-rank P99 of its samples, in the row's unit.
+- The suite measures the CPU level that its build targets. Before any row it
+  makes the CPU executor and `Polygons::lines_within` use that level's kernels
+  (`simd::Kernel::choose`), whatever wider kernel the measuring CPU could run.
+- The release profile compiles the crate as one codegen unit. With the default
+  16, an edit elsewhere in the crate moves a row's count by up to 16 %.
+
+**What the counts depend on.** They hold only for the Rust toolchain and C
+library that `tests/data/budgets.txt` names. The C library is the measuring
+system's own build:
+
+| Architecture | Measured on |
+|---|---|
+| x86-64 | CachyOS's glibc 2.44 for x86-64-v4. Its string, memory, allocation, and maths functions run the same AVX-512 code at both CPU levels, as Rust's precompiled standard library runs its x86-64 baseline code |
+| AArch64 | Debian 13's glibc 2.41, on the Cortex-A76 cores of an RK3588S |
+
+**The budget file.** `tests/data/budgets.txt` holds each row's result per CPU
+level. It also holds the CPU features outside the level by which a generic glibc
+picks its string and memory code (AVX-512 and ERMS on x86-64, SVE on AArch64),
+and binds only runs with the same features. On AArch64, glibc 2.41 also picks by
+MOPS, MTE, the `DC ZVA` block size, and the CPU model, which neither the file nor
+a run records.
+
+| A row's result | Outcome |
+|---|---|
+| Passes its file value by more than 2 % or 5 instructions of its unit, whichever is more | The run fails |
+| Passes its ceiling for the CPU level | The run fails, unless the file marks the row `over` at that level. That is a known excess, which each run reports and still checks against its file value |
+| Is more than 5 % below its file value | It is reported, for the file to be lowered |
+
+2 % is over four times the most that a row of a thousand instructions or more
+moves between runs, and between builds that change little or none of its code
+(0,44 %). 5 instructions are over the most that a smaller row moves so (3, the
+re-break).
+
+**What the rows count beyond their names:**
+
+| Row | Counts |
+|---|---|
+| Shape | A whole sentence as one run, per glyph shaped |
+| Shaping cache hit | The hit, less one instruction per 8 bytes of the run and its context |
+| Light grid fitting | The fitted load less the plain load of the same glyph |
+| Paragraph re-break | A laid-out paragraph broken again at each of eight widths in turn, per grapheme cluster of the paragraph |
+| Atlas hit | The finds of one drawn sentence, per glyph |
+| CPU rasterisation, sparse-strip fill | From glyph ID to coverage: the outline load, flattening, overlap decision, lines, strips, batch, and the CPU executor's fill. A stroked icon counts from its centre line |
+| GPU rasterisation, CPU-side work | A frame of one sentence's distinct glyphs, per glyph: their flattening, lines, and jobs, the batch's words, each sequence's dispatch plan with its push constants, and each job's copy region (`raster::gpu`) |
+| Cold discovery scan | A scan without an index cache, and writing it, per face recorded. It sees the 852 font files (842 faces) that `tests/data/budgets-fonts.txt` lists, through a tree of links to them alone. They are fetched at pinned commits, and none is derived |
+| Warm start | The same files with every file and directory unchanged |
+
+The Measured columns give each row's P99 in `tests/data/budgets.txt` as a
+multiple of its ceiling at that CPU level:
 
 | Operation | Ceiling | `x86-64-v2`, `armv8-a` | Measured, `x86-64-v3` | Measured, `x86-64-v2` | Measured, `armv8.2-a` | Measured, `armv8-a` |
 |---|---|---|---|---|---|---|
