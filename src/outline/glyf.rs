@@ -232,27 +232,16 @@ pub(crate) fn outline_flatten(
                 .1
             } else {
                 let sink = FlattenPen::<false, false>::new(flattener, map);
-                if let Some(buf) = window {
-                    draw_streams::<true, WindowStreams, _>(
-                        (buf, x_size as u8),
-                        shift,
-                        flags,
-                        ends,
-                        &mut scratch.points,
-                        sink,
-                    )
-                    .1
-                } else {
-                    draw_streams::<false, IterStreams, _>(
-                        (streams, x_size),
-                        shift,
-                        flags,
-                        ends,
-                        &mut scratch.points,
-                        sink,
-                    )
-                    .1
-                }
+                draw_simple_streams::<false, _>(
+                    (streams, x_size),
+                    window,
+                    shift,
+                    flags,
+                    ends,
+                    &mut scratch.points,
+                    sink,
+                )
+                .1
             };
             (Ok(()), finished)
         }
@@ -1269,25 +1258,15 @@ fn draw_simple_pen(
     if let Some(limit) = mapping.kept_limit() {
         let (start, long) = draw_slots(pen, flags.len(), ends.len(), |slots| {
             let sink = SlotSink::new(slots, Keep);
-            if let Some(buf) = window {
-                draw_streams::<true, WindowStreams, _>(
-                    (buf, x_size as u8),
-                    shift,
-                    flags,
-                    ends,
-                    buffer,
-                    sink,
-                )
-            } else {
-                draw_streams::<true, IterStreams, _>(
-                    (streams, x_size),
-                    shift,
-                    flags,
-                    ends,
-                    buffer,
-                    sink,
-                )
-            }
+            draw_simple_streams::<true, _>(
+                (streams, x_size),
+                window,
+                shift,
+                flags,
+                ends,
+                buffer,
+                sink,
+            )
         });
         // A sum moves by at most 255 for each short delta and by its
         // magnitude for each long one, from the shift for x and 0 for y.
@@ -1304,25 +1283,15 @@ fn draw_simple_pen(
     }
     draw_slots(pen, flags.len(), ends.len(), |slots| {
         let sink = SlotSink::new(slots, &mapping);
-        let (_, unwritten) = if let Some(buf) = window {
-            draw_streams::<false, WindowStreams, _>(
-                (buf, x_size as u8),
-                shift,
-                flags,
-                ends,
-                buffer,
-                sink,
-            )
-        } else {
-            draw_streams::<false, IterStreams, _>(
-                (streams, x_size),
-                shift,
-                flags,
-                ends,
-                buffer,
-                sink,
-            )
-        };
+        let (_, unwritten) = draw_simple_streams::<false, _>(
+            (streams, x_size),
+            window,
+            shift,
+            flags,
+            ends,
+            buffer,
+            sink,
+        );
         ((), unwritten)
     });
 }
@@ -1381,6 +1350,42 @@ fn draw_slots<R: Default>(
     let (result, unwritten) = write(slots);
     pen.keep(start + reserved - unwritten);
     (start, result)
+}
+
+/// Draws a simple glyph's coordinate streams, whose first `x_size` bytes are
+/// x's, into `sink` by [`draw_streams`]: from `window` ([`WindowStreams`])
+/// when they have one, whose at most 255 bytes keep every sum and `shift`
+/// within 2²⁴ and so exact in `f32`, else from `streams`, with `F32_SUMS` as
+/// given. O(p) for command slots and p points, O(p + min(s, limit)) for
+/// [`FlattenPen`] with s sampled points.
+#[inline(always)]
+fn draw_simple_streams<const F32_SUMS: bool, S: GlyfSink>(
+    (streams, x_size): (&[u8], usize),
+    window: Option<&[u8; 257]>,
+    shift: i32,
+    flags: &[u8],
+    ends: &[usize],
+    buffer: &mut Vec<Point>,
+    sink: S,
+) -> (Option<[f32; 2]>, S::Out) {
+    match window {
+        Some(window) => draw_streams::<true, WindowStreams, _>(
+            (window, x_size as u8),
+            shift,
+            flags,
+            ends,
+            buffer,
+            sink,
+        ),
+        None => draw_streams::<F32_SUMS, IterStreams, _>(
+            (streams, x_size),
+            shift,
+            flags,
+            ends,
+            buffer,
+            sink,
+        ),
+    }
 }
 
 /// Decodes the points of the contours whose flags are `flags`, ending at
