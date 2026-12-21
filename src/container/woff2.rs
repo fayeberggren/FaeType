@@ -498,14 +498,10 @@ struct Points {
     y: Vec<u8>,
 }
 
-/// `value` in the 16 bits a coordinate and a delta between two have.
-fn coordinate(value: i32) -> Result<i16> {
-    i16::try_from(value).map_err(|_| Error::Malformed("WOFF2 coordinate"))
-}
-
 /// Appends the coordinate that lies `delta` from the last point's to `out`
 /// in the fewest bytes, and returns its bits of the point's flag, of its
-/// axis's `short` and `same`. O(1).
+/// axis's `short` and `same`. A delta past the 16 bits `glyf` holds is
+/// malformed. O(1).
 fn push_delta(out: &mut Vec<u8>, delta: i32, short: u8, same: u8) -> Result<u8> {
     Ok(match delta {
         0 => same,
@@ -514,7 +510,8 @@ fn push_delta(out: &mut Vec<u8>, delta: i32, short: u8, same: u8) -> Result<u8> 
             if delta > 0 { short | same } else { short }
         }
         _ => {
-            out.extend(coordinate(delta)?.to_be_bytes());
+            let delta = i16::try_from(delta).map_err(|_| Error::Malformed("WOFF2 point delta"))?;
+            out.extend(delta.to_be_bytes());
             0
         }
     })
@@ -600,18 +597,18 @@ fn rebuild_glyph(
             points.flags.clear();
             points.x.clear();
             points.y.clear();
-            let (mut x, mut y) = (0i16, 0i16);
-            let mut computed = [i16::MAX, i16::MAX, i16::MIN, i16::MIN];
+            let (mut x, mut y) = (0i32, 0i32);
+            let mut computed = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
             for _ in 0..total {
                 let flag = streams.flags.u8()?;
                 let (dx, dy) = triplet(flag, &mut streams.glyphs)?;
-                x = coordinate(i32::from(x) + dx)?;
-                y = coordinate(i32::from(y) + dy)?;
+                let x_bits = push_delta(&mut points.x, dx, X_SHORT, X_SAME_OR_POSITIVE)?;
+                let y_bits = push_delta(&mut points.y, dy, Y_SHORT, Y_SAME_OR_POSITIVE)?;
+                // 65.535 deltas of 16 bits sum within 32.
+                (x, y) = (x + dx, y + dy);
                 let [x_min, y_min, x_max, y_max] = computed;
                 computed = [x_min.min(x), y_min.min(y), x_max.max(x), y_max.max(y)];
                 let on = if flag & 0x80 == 0 { ON_CURVE } else { 0 };
-                let x_bits = push_delta(&mut points.x, dx, X_SHORT, X_SAME_OR_POSITIVE)?;
-                let y_bits = push_delta(&mut points.y, dy, Y_SHORT, Y_SAME_OR_POSITIVE)?;
                 points.flags.push(on | x_bits | y_bits);
             }
             let overlap = streams.overlap.is_some_and(|bitmap| bit(bitmap, glyph));
@@ -625,7 +622,9 @@ fn rebuild_glyph(
             } else if total == 0 {
                 [0; 4]
             } else {
-                computed
+                // The low 16 bits of each, as `woff2_decompress` stores them:
+                // the x minimum places the outline at its side bearing.
+                computed.map(|value| value as i16)
             };
             push16(glyf, count);
             for value in bounds {
@@ -1033,6 +1032,27 @@ mod tests {
             // Without glyf rebuilt, head and loca's length are as stated.
             assert_eq!(format(&[HEAD]), entries(stated != 0));
         }
+    }
+
+    #[test]
+    fn keeps_points_whose_positions_leave_16_bits() {
+        let rebuild = |deltas: &[Delta]| reconstruct_glyf(&contour_glyphs(0, &[(deltas, 0)]), 4);
+        // Points at 0, 20.000, 40.000, and 20.000 along x, and at the same
+        // below 0 along y.
+        let forth = (20_000, -20_000, true);
+        let rebuilt = rebuild(&[(0, 0, true), forth, forth, (-20_000, 20_000, true)]).unwrap();
+        let loca = glyf::Loca::new(&rebuilt.loca, false, 1).unwrap();
+        let glyph = glyf::glyph(&rebuilt.glyf, &loca, 0).unwrap().unwrap();
+        // The box's 40.000 and −40.000 keep their low 16 bits.
+        assert_eq!(glyph.bounds, [0, 25_536, -25_536, 0]);
+        let (forth, back) = ([0x4e, 0x20], [0xb1, 0xe0]);
+        let coordinates = [forth, forth, back, back, back, forth].concat();
+        assert_eq!(glyph.body[..7], [0, 3, 0, 0, 0x31, 0x09, 2]);
+        assert_eq!(glyph.body[7..19], coordinates);
+        // A delta past 16 bits fits no glyf.
+        assert!(rebuild(&[(-32_768, 32_767, true)]).is_ok());
+        assert!(rebuild(&[(32_768, 0, true)]).is_err());
+        assert!(rebuild(&[(0, -32_769, true)]).is_err());
     }
 
     #[test]
