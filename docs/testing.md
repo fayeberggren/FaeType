@@ -8,6 +8,15 @@ test data from `target/data/`. What each suite must establish is in
 
 ## Run the tests
 
+`tools/fetch-data.sh` needs these tools. FæType itself needs none of them:
+
+| Tool | For |
+|---|---|
+| `git`, `curl`, `tar`, libarchive's `bsdtar`, `gzip` | Fetching and unpacking |
+| libjpeg-turbo's `djpeg` | The JPEG references |
+| LuaJIT, and HarfBuzz 14.2 or later with its subset and raster libraries | The data that HarfBuzz writes |
+| Python 3, which runs fontTools | The derived `bitmaps` and `math` sets only |
+
 1. Fetch the test data into `target/data/`:
 
    ```sh
@@ -27,15 +36,6 @@ test data from `target/data/`. What each suite must establish is in
    SPIRV-Tools' `spirv-val`, when installed, checks the GPU kernels' modules
    under Vulkan 1.2's rules. Without it those checks print
    `spirv-val not run: not installed`.
-
-The script needs these tools. FæType itself needs none of them:
-
-| Tool | For |
-|---|---|
-| `git`, `curl`, `tar`, libarchive's `bsdtar`, `gzip` | Fetching and unpacking |
-| libjpeg-turbo's `djpeg` | The JPEG references |
-| LuaJIT, and HarfBuzz 14.2 or later with its subset and raster libraries | The data that HarfBuzz writes |
-| Python 3, which runs fontTools | The derived `bitmaps` and `math` sets only |
 
 To regenerate the committed Unicode and language-tag tables from the fetched
 data, run `cargo run -p ucd-gen`. With `--check`, it writes nothing and fails
