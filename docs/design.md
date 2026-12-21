@@ -1152,7 +1152,7 @@ files).
 |---|---|
 | A file may not be read for want of permission, though its `stat` succeeds | It is indexed as unreadable, and read again once its size or one of its times changes, as its status-change time does with its permissions |
 | The status-change times are the store's constant too, as in the file system image that composefs mounts for OSTree | Every walk lists such a directory and compares its entries. A file that another of its name and size replaces there goes unseen |
-| Reading a file fails otherwise | The next walk reads it again |
+| Reading a file fails otherwise | The next walk reads it again, and the cache is written for it only once that succeeds |
 | A file or directory was modified within 2 s before a walk, or after it | The next walk checks it again, since coarse timestamps can hide a change |
 | The clock has not yet passed a stored time by 2 s, as after it was set back | The current walk lists the directory or reads the file again |
 

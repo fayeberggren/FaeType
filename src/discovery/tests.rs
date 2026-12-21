@@ -3347,3 +3347,54 @@ fn finds_updates_in_images_with_every_time_constant() {
     start(&["Foo 1.2", "Bar", "Baz"], 1, true);
     scan::tests::IN_IMAGE.set(false);
 }
+
+/// A font whose read fails for a reason its size and times do not show is
+/// tried again by every start, and costs a start from the cache nothing
+/// else: the index it leaves alone is not written again.
+#[test]
+fn retries_a_font_whose_read_fails_without_writing_the_cache() {
+    // A regular file of 4.096 bytes by its stat whose reads fail with
+    // `EINVAL`, since the loopback interface has no speed.
+    let failing = Path::new("/sys/class/net/lo/speed");
+    if !failing.is_file() || fs::read(failing).is_ok() {
+        eprintln!("not run: {} is absent or readable", failing.display());
+        return;
+    }
+    let root = TempDir::new("failing");
+    let link = root.path().join("fonts/b.ttf");
+    fs::create_dir(root.path().join("fonts")).unwrap();
+    std::os::unix::fs::symlink(failing, &link).unwrap();
+    root.write("fonts/a.ttf", font(&spec("Alpha", "a")));
+    root.write("fonts/c.ttf", font(&spec("Gamma", "c")));
+    root.write(
+        "etc/fonts.conf",
+        conf(&format!(
+            "<dir>{}</dir>",
+            root.path().join("fonts").display()
+        )),
+    );
+    let past = SystemTime::now() - Duration::from_secs(60);
+    for path in ["fonts/a.ttf", "fonts/c.ttf", "fonts"] {
+        let path = fs::File::open(root.path().join(path)).unwrap();
+        path.set_modified(past).unwrap();
+    }
+    let cold = FontCollection::scan(options(root.path()));
+    assert_eq!(cold.report().walk.unreadable, 1);
+    assert!(cold.report().cache_written);
+    for _ in 0..2 {
+        let warm = FontCollection::scan(options(root.path()));
+        let walk = warm.report().walk;
+        assert_eq!((walk.read, walk.reused, walk.unreadable), (0, 2, 1));
+        assert!(!warm.report().cache_written);
+    }
+    // Once its file can be read, the font is there.
+    let target = root.write("target.ttf", font(&spec("Beta", "b")));
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(target, &link).unwrap();
+    fs::File::open(root.path().join("fonts"))
+        .and_then(|dir| dir.set_modified(past))
+        .unwrap();
+    let healed = FontCollection::scan(options(root.path()));
+    assert_eq!(healed.family("Beta").len(), 1);
+    assert!(healed.report().cache_written);
+}

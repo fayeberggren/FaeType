@@ -221,8 +221,9 @@ pub struct WalkStats {
     /// and so were listed.
     pub directories: usize,
     pub listed: usize,
-    /// Files walked, those read because they were new or changed, and
-    /// those whose records the previous index gave.
+    /// Files walked, those read because they were new or changed, refused
+    /// reads included but not those that failed otherwise, which leave the
+    /// index alone, and those whose records the previous index gave.
     pub files: usize,
     pub read: usize,
     pub reused: usize,
@@ -723,7 +724,6 @@ fn visit_file(
         Visit::Next(file) => file.path(),
         Visit::Path(path, _) => path,
     };
-    stats.read += 1;
     let mut records = Records::default();
     let path_at = records.push_bytes(path.as_os_str().as_bytes());
     let read = record::read_file(path, size, mtime, &mut records, path_at, builder);
@@ -746,6 +746,7 @@ fn visit_file(
             return None;
         }
     };
+    stats.read += 1;
     // A change of permissions moves the status-change time alone.
     let latest = match unreadable {
         true => mtime.max(ctime(&meta)),
