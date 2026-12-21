@@ -686,7 +686,7 @@ found the base.
 |---|---|---|
 | The `kern` table | The run's `GPOS` language system has no `kern` feature, or the shaper applies no `GPOS` | Default, Arabic, Hebrew, Hangul |
 | Mark positioning from glyph bounds and combining classes | Neither `GPOS` is applied, nor a `kern` table that also moves glyphs across the line | Default, Arabic, Hebrew, Hangul |
-| Widths for missing space glyphs | The font has no glyph for a space character | All |
+| The glyph of U+0020, at the missing space's own width | The font has U+0020 but no glyph for another space character, U+1680 OGHAM SPACE MARK apart | All |
 
 The Indic, Khmer, Myanmar, USE, and Thai shapers take neither of the first
 two, even with `kern` asked for, as in HarfBuzz. A face shaped through `morx`
