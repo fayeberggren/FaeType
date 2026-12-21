@@ -2418,66 +2418,145 @@ caps and nothing for `butt`, as SVG specifies.
 
 ## SVG
 
-| Stage | Design |
-|---|---|
-| Parse | `src/xml/` reader; SVG-namespace elements and attributes into a typed tree; unknown elements, `script`, `foreignObject`, `style`, and event attributes (`on*`) skipped with their subtrees |
-| Style | Presentation attributes, and the `style` attribute read as `property: value` declarations for the same presentation properties only (`fill`, `stroke`, `opacity`, `fill-opacity`, `stroke-*`, `stop-color`, `stop-opacity`, `fill-rule`, `clip-rule`, `clip-path`, `mask`, `mask-type`, `filter`, `flood-color`, `flood-opacity`, `color-interpolation`, `color-interpolation-filters`, `display`, `visibility`, `overflow`, `color`, `mix-blend-mode`, `isolation`, `vector-effect`), since Inkscape writes filters and masks in `style`; in SVG-in-OpenType documents, `var(--colorN, fallback)` in a paint takes CPAL palette entry N, as the OpenType `SVG ` table defines; a declaration wins over the attribute of the same element; inheritance, `currentColor`, `inherit`; no selectors, rules, at-rules, or `@import`; `mix-blend-mode` and `isolation` are read only from `style`; a `var()` outside SVG-in-OpenType takes its fallback, and one without a resolvable entry or a fallback is unset; ICC colours, and mixed numbers and percentages in comma-separated `rgb()`, are invalid |
-| Resolve | Units (px, pt, pc, mm, cm, in, %, em with a 16 px default, ex as half an em), nested `svg` elements as new viewports, `symbol` through `use`, `switch` drawing its first child without conditional attributes, `viewBox` and `preserveAspectRatio`, same-document `#id` references from `use`, gradients, patterns, clips, masks, and filters (depth ≤ 32, cycles rejected); `a` draws its children as a group; transforms; path data (all commands; an arc as cubics of at most a thirty-second of a turn, within 1,1 × 10⁻⁹ of its ellipse's larger radius and running at most 4,2 × 10⁻⁹ of it longer a turn, so each arc within the stroker's least tolerance, 2⁻²² of the path's extent, at every scale; the excess adds up along a path that winds round many times) |
-| Geometry | Basic shapes to paths, an ellipse's quarters and a rounded rect's corners as cubics of at most a sixteenth of a turn, within 6,7 × 10⁻⁸ of the larger radius and running at most 2,7 × 10⁻⁷ of it longer a turn: within the stroker's least tolerance at every scale, since the shape spans its axes; strokes expanded by the stroker |
-| Paint | Solid; linear and radial gradients (spread modes, `gradientTransform`, `href` inheritance); patterns rendered to an image; `image` elements whose `href` is a `data:image/png;base64,` or `data:image/jpeg;base64,` URI drawn into their box with `preserveAspectRatio` |
-| Compositing | Group opacity, `mix-blend-mode`, nested clip paths, luminance and alpha masks, as offscreen layers |
-| Filters | `feGaussianBlur` as resvg computes it, so its reference images apply: five box passes per axis when either σ is at least 2, sized as resvg's `box_blur.rs` sizes them (wₗ = ⌊√(12σ²/5) + 1⌋ made odd; m boxes of wₗ and the rest of wₗ + 2), and otherwise four recursive passes each way per axis with zeros past the region's edges (resvg's `iir_blur.rs`); σ below 0,05 on an axis is 0 and a negative σ disables the blur; offsets are whole device pixels; regions round as resvg rounds them; under a rotation or skew filters run in the space the transform's column lengths scale to and the result draws as an image; primitives outside the list pass their input through; BackgroundImage, BackgroundAlpha, FillPaint, and StrokePaint read as transparent; `feOffset`, `feFlood`, `feComposite`, `feMerge`, `feColorMatrix`, `feBlend`, `feDropShadow` |
+FæType renders static SVG documents: icons, illustrations, and glyphs. It runs
+nothing in them and fetches nothing outside them.
 
-Ignored: `text` elements, `marker`, `image` elements with any other `href`,
-SMIL and CSS animation, scripts and event attributes, `foreignObject`,
-`<style>` sheets, `xml-stylesheet` instructions, CSS rules and imports, link
-targets, and every reference outside the document.
+| Stage | Does |
+|---|---|
+| Parse | Reads SVG-namespace elements and attributes into a typed tree, through `src/xml/`. Unknown elements, `script`, `foreignObject`, `style`, and event attributes (`on*`) are skipped, elements with their subtrees |
+| Style | Gives each element its properties (below) |
+| Resolve | Units, viewports, references, transforms, and path data (below) |
+| Geometry | Turns basic shapes into paths, and strokes into outlines through the [stroker](#stroker) |
+| Paint | Solid colours; linear and radial gradients (spread modes, `gradientTransform`, `href` inheritance); patterns, rendered to an image; and `image` elements whose `href` is a `data:image/png;base64,` or `data:image/jpeg;base64,` URI, drawn into their box with `preserveAspectRatio` |
+| Composite | Group opacity, `mix-blend-mode`, nested clip paths, and luminance and alpha masks, as offscreen layers |
+| Filter | Applies filter primitives (below) |
+
+Ignored are `text` elements, `marker`, `image` elements with any other `href`,
+SMIL and CSS animation, scripts and event attributes, `foreignObject`, `<style>`
+sheets, `xml-stylesheet` instructions, CSS rules and imports, link targets, and
+every reference outside the document.
+
+**Style.** Properties come from presentation attributes and from the `style`
+attribute, read as `property: value` declarations. Inkscape writes filters and
+masks there. There are no selectors, rules, at-rules, or `@import`. These
+properties are read:
+
+- `fill`, `stroke`, `opacity`, `fill-opacity`, `stroke-*`, `stop-color`,
+  `stop-opacity`, `fill-rule`, and `clip-rule`;
+- `clip-path`, `mask`, `mask-type`, `filter`, `flood-color`, and
+  `flood-opacity`;
+- `color`, `color-interpolation`, and `color-interpolation-filters`;
+- `display`, `visibility`, `overflow`, and `vector-effect`;
+- `mix-blend-mode` and `isolation`, only in `style`.
+
+| Case | Rule |
+|---|---|
+| A declaration and an attribute of one element | The declaration wins |
+| Inheritance, `currentColor`, `inherit` | Supported |
+| `var(--colorN, fallback)` in a paint of an SVG-in-OpenType document | Takes CPAL palette entry N, as the OpenType `SVG ` table defines |
+| Any other `var()` | Takes its fallback |
+| A `var()` without a resolvable entry or a fallback | Is unset |
+| ICC colours, and mixed numbers and percentages in comma-separated `rgb()` | Invalid |
+
+**Resolve.**
+
+- **Units:** px, pt, pc, mm, cm, in, %, em with a 16 px default, and ex as half
+  an em.
+- **Viewports:** nested `svg` elements make new ones. `viewBox` and
+  `preserveAspectRatio` apply.
+- **Elements:** `symbol` draws through `use`. `switch` draws its first child
+  without conditional attributes. `a` draws its children as a group.
+- **References:** `#id` in the same document, from `use`, gradients, patterns,
+  clips, masks, and filters, at most 32 deep. Cycles are rejected.
+- **Path data:** all commands. An arc becomes cubics (below).
+
+**Curves for arcs.** Each approximation stays within the stroker's least
+tolerance, 2⁻²² of the path's extent, at every scale:
+
+| Shape | Cubics of at most | Distance from the true curve | Excess length a turn |
+|---|---|---|---|
+| An arc in path data | 1/32 turn | 1,1 × 10⁻⁹ of its ellipse's larger radius | 4,2 × 10⁻⁹ of it. It adds up along a path that winds round many times |
+| An ellipse's quarter, or a rounded rect's corner | 1/16 turn | 6,7 × 10⁻⁸ of the larger radius | 2,7 × 10⁻⁷ of it. The shape spans its axes, so this too stays within the tolerance |
+
+**Filters.** `feGaussianBlur`, `feOffset`, `feFlood`, `feComposite`, `feMerge`,
+`feColorMatrix`, `feBlend`, and `feDropShadow` apply. Any other primitive passes
+its input through. BackgroundImage, BackgroundAlpha, FillPaint, and StrokePaint
+read as transparent.
+
+- `feGaussianBlur` blurs as resvg does, so resvg's reference images apply:
+
+  | σ, the blur's standard deviation | Blur |
+  |---|---|
+  | At least 2 on either axis | Five box passes per axis, sized as resvg's `box_blur.rs` sizes them: wₗ = ⌊√(12σ²/5) + 1⌋ made odd, m boxes of wₗ, and the rest of wₗ + 2 |
+  | Smaller on both | Four recursive passes each way per axis, with zeros past the region's edges (resvg's `iir_blur.rs`) |
+  | Below 0,05 on an axis | 0 on that axis |
+  | Negative | Disabled |
+
+- Offsets are whole device pixels, and regions round as resvg rounds them.
+- Under a rotation or skew, filters run in the space that the transform's
+  column lengths scale to, and the result draws as an image.
 
 | Limit | Value |
 |---|---|
 | Input | 16 MiB, after gunzipping an SVG-in-OpenType document |
-| Elements | 100.000 in the document, and 100.000 instantiated after references expand, each element counted each time it is drawn, with gradient stops and filter primitives |
-| Compiled ops | 64 MiB of ops, outlines, and stops per picture |
+| Elements | 100.000 in the document. Also 100.000 drawn after references expand: each element counts each time it is drawn, with gradient stops and filter primitives |
+| Compiled picture | 64 MiB of ops, outlines, and stops |
 | Nesting | 256, drawn within a 2 MiB thread's stack even unoptimised |
-| Filter region | ≤ 4 × the viewport area |
-| Path segments | 262.144 after `use` references expand, HarfBuzz's `HB_SVG_MAX_PATH_SEGMENTS`, since nested `use` fans out without bound under the element count; each command a shape draws counts: a path's own, each arc's cubics among them, 18 for a circle or ellipse, and 22 for a rect |
-| Entities | The five predefined entities, character references, and internal-subset general entities, which Illustrator writes for its namespaces, nested at most 8 deep, the expanded text at most the input size; external entities are never fetched |
+| Filter region | 4 × the viewport area |
+| Path segments | 262.144 after `use` references expand, HarfBuzz's `HB_SVG_MAX_PATH_SEGMENTS`, since nested `use` can multiply segments without bound under the element count. Each command that a shape draws counts: a path's own, each arc's cubics among them, 18 for a circle or ellipse, and 22 for a rect |
+| Entities | Nested at most 8 deep, their expanded text at most the input size. The five predefined entities, character references, and the general entities that a document defines itself apply. Illustrator writes the last for its namespaces. External entities are never fetched |
 
-A standalone document over a limit is rejected at parse; a picture over a limit
-draws nothing; an SVG-in-OpenType glyph is checked when it draws.
+A standalone document over a limit is rejected at parse. A picture over a limit
+draws nothing. An SVG-in-OpenType glyph is checked when it draws.
 
 ### Embedded images
 
 Bitmaps inside fonts (CBDT, sbix) and SVG documents are pixel data, never code.
-`src/image/` decodes each with untrusted-input limits, at most 4.096 × 4.096
-pixels per image, and FæType only samples the result; the images one bitmap
-glyph tries total at most 2²⁶ decoded pixels and 64 MiB, and an image whose
-scaled size would pass 4.096 pixels a side is skipped. An image that fails to
-decode or exceeds those limits is skipped while the rest draws. An SVG
-picture's images count toward its 64 MiB [paint limit](#paint-pipeline) as
-their headers declare them, before each decodes, whether it decodes or not,
-and whatever size the picture draws at; passing that limit abandons the
-whole picture. An image's reading and decoding work counts in units
-(`image::read_work`, `image::decode_work`): 256 for each image tried and one
-for each byte of its data, an SVG image's whole `href` with its base64 text,
-whether it then decodes or not; and once its header passes, one for each
-pixel its decoder fills, a JPEG's padded to whole MCUs, and 4 for each block
-each of a JPEG's scans codes, both counted from its markers before it
-decodes (`jpeg::extent`). A JPEG whose scans code more than 48 blocks for
-every 64 of its padded pixels, twice the most any encoder measured codes
-([Codecs](codecs.md)), fails before it decodes and counts only its
-reading, so decoding a JPEG counts at most 4 units a padded pixel. Of the
-inputs measured, a unit retires at most about 670 instructions: 668 a unit
-of a flat 16-bit interlaced PNG whose `cHRM` primaries convert through a
-matrix, which encodes each channel through a table, and else at most about
-600 (558 a byte of empty deflate blocks, 586 a pixel of a flat 16-bit
-interlaced PNG, 380 a unit of a sequential JPEG of 4 components whose 12
-scans each code every block). An SVG glyph's or colour bitmap's units go
-into its face's decode level ([face strain](#rasterisation)), and none into
-a picture's pixel operations; a standalone SVG document's images are not
-metered, but only bounded by its picture's 64 MiB, at any size. Metadata,
-ICC profiles, and frames after the first have no effect, as
-[Codecs](codecs.md) ignores `iCCP`. Base64 decoding is O(input bytes).
+`src/image/` decodes each under limits for untrusted input, and FæType only
+samples the result. Metadata, ICC profiles, and frames after the first have no
+effect, as [Codecs](codecs.md) ignores `iCCP`. Decoding base64 takes O(input
+bytes).
+
+| Limit | Past it |
+|---|---|
+| 4.096 × 4.096 pixels an image | The image is skipped, and the rest draws, as for one that fails to decode |
+| 4.096 pixels a side once scaled | The image is skipped |
+| 2²⁶ decoded pixels and 64 MiB for all the images that one bitmap glyph tries | An image that would pass it is skipped |
+| The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images. They count as their headers declare them, before each decodes, whether it decodes or not, and whatever size the picture draws at | The whole picture is abandoned |
+| 48 blocks coded for every 64 padded pixels, over all scans of a JPEG. That is twice the most that any encoder measured codes ([Codecs](codecs.md)) | The JPEG fails before it decodes, and counts only its reading |
+
+A JPEG codes its pixels in blocks of 8 × 8, grouped into MCUs (minimum coded
+units), and may repeat over them in several scans. Its padded pixels are those
+of whole MCUs.
+
+**Reading and decoding work** counts in units (`image::read_work`,
+`image::decode_work`), whether the image then decodes or not:
+
+| Counted | Units |
+|---|---|
+| Each image tried | 256 |
+| Each byte of its data. For an SVG image that is its whole `href`, with its base64 text | 1 |
+| Once its header passes, each pixel that its decoder fills, a JPEG's padded pixels | 1 |
+| Each block that each of a JPEG's scans codes | 4 |
+
+The last two are counted for a JPEG from its markers before it decodes
+(`jpeg::extent`). With the limit of 48 blocks above, decoding a JPEG counts at
+most 4 units a padded pixel.
+
+A unit retires at most about 670 instructions in the inputs measured, and at
+most about 600 outside the first of these:
+
+| Input measured | Instructions a unit |
+|---|---|
+| A flat 16-bit interlaced PNG whose `cHRM` primaries convert through a matrix, which encodes each channel through a table | 668 |
+| A flat 16-bit interlaced PNG | 586 a pixel |
+| Empty deflate blocks | 558 a byte |
+| A sequential JPEG of 4 components whose 12 scans each code every block | 380 |
+
+The units of an SVG glyph's or colour bitmap's images fill its face's decode
+meter ([Face strain](#face-strain)), and none count as a picture's pixel
+operations. A standalone SVG document's images are not metered. Its picture's
+64 MiB bounds them, at any size.
 
 ## Unicode
 
