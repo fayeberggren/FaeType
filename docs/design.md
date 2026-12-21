@@ -1736,14 +1736,65 @@ with it, bit for bit.
 
 ### Sparse strips
 
-| Step | Design |
+A large path touches few of the pixels it spans with an edge. So it is cut into
+tiles of 16 × 16 pixels, and only the tiles that an edge touches are
+rasterised.
+
+| Term | Meaning |
 |---|---|
-| Binning | The CPU flattens the path and records, for each tile row a segment touches, the run of 16 × 16 tiles it touches there, horizontal segments too, since they part windings inside a tile though they add no cover, then sorts the runs by row and column with a radix sort. O(segments + tile rows they cross) |
-| Edge tiles | Every touched tile is an edge tile, and the consecutive edge tiles of a tile row form a strip. An executor accumulates and resolves each strip as an atlas entry is, with one per-row prefix sum running across all its tiles, so cover carries from tile to tile. That sum starts from the winding of the gap before the strip, 0 for the first, so a tile with filled area to its left resolves correctly. The result goes into slots of the strip page, and the caller draws each tile as a quad |
-| Spans | A gap between strips is touched by no segment, so no segment crosses it and its winding is the same in all of its pixel rows: the sum of the signed crossings of the segments to its left, which the CPU counts in one left-to-right pass per tile row. A filled gap (winding nonzero, or odd under even-odd) becomes one quad of full coverage, or one per tile under a transform that does more than translate. A quad is its box alone, with hard edges, so neighbouring tiles and spans, which share whole edges, split every pixel exactly; an empty pixel around the strips' raster, as an entry's gutter, carries the path's edge past them. O(crossings + spans) |
-| Overlap | An overlap-flagged path accumulates each edge tile as a 64 × 64 block and downsamples it 4 × 4, its strip's prefix sums seeded per subrow from the gap's winding |
-| Strip page | One 2.048 × 2.048 R8 page (`STRIP_PAGE`), 16.384 tiles (`PAGE_TILES`). When a frame needs more, the caller ends the draws that sample the page, refills it with the next tiles under the write-after-read dependency of the [atlas](#atlas), and continues, so strips never need a second page. A strip that touches no pixel of its pass takes no slots, and the caller skips one whose job would pass the scratch, since pushing it panics |
-| CPU drawing | `Tiling::draw` fills each strip as one job of the CPU executor from its gap's winding, without the GPU scratch's limit, clipped to the raster, and writes each span at full coverage, into a caller's R8 buffer at its row stride, so a caller without a GPU draws a large glyph or path, and the [paint pipeline](#paint-pipeline) a large supersampled fill or clip. Where a strip or span lies, the buffer takes the coverage of filling the whole raster as one job, bit for bit; the pixels between them, which the path leaves uncovered, keep what the buffer held. O(cells crossed + pixels of tiles and spans) |
+| Edge tile | A tile that a segment touches |
+| Strip | Consecutive edge tiles of one tile row |
+| Gap | The tiles between two strips, which no segment touches |
+| Span | A gap that the path fills |
+
+**Binning.** The CPU flattens the path. For each tile row that a segment
+touches, it records the run of tiles that the segment touches there. That
+includes horizontal segments, which add no cover but part windings inside a
+tile. Then it sorts the runs by row and column with a radix sort. This takes
+O(segments + tile rows they cross).
+
+**Strips.** An executor accumulates and resolves each strip as it does an atlas
+entry. One sum per pixel row runs across all of a strip's tiles, so cover
+carries from tile to tile. The sum starts from the winding of the gap before
+the strip, 0 for the first, so a tile with filled area to its left resolves
+correctly. The result goes into slots of the strip page, and the caller draws
+each tile as a quad.
+
+**Spans.** No segment crosses a gap, so its winding is the same in all of its
+pixel rows: the sum of the signed crossings of the segments to its left. The
+CPU counts it in one left-to-right pass per tile row. A filled gap (winding
+nonzero, or odd under even-odd) becomes one quad of full coverage, or one per
+tile under a transform that does more than translate. This takes O(crossings +
+spans).
+
+**Quads.** A quad is its box alone, with hard edges. So neighbouring tiles and
+spans, which share whole edges, split every pixel exactly. An empty pixel
+around the strips' raster, as the gutter of an atlas entry, carries the path's
+edge past them.
+
+**Overlap.** A path with the [overlap](#overlapping-contours) flag accumulates
+each edge tile as a 64 × 64 block and averages it down 4 × 4. Each cell row's
+sum starts from the gap's winding.
+
+**Strip page.** One 2.048 × 2.048 R8 page (`STRIP_PAGE`) holds 16.384 tiles
+(`PAGE_TILES`). When a frame needs more, the caller ends the draws that sample
+the page, refills it with the next tiles under the write-after-read dependency
+of the [atlas](#atlas), and continues. So strips never need a second page. A
+strip that touches no pixel of its pass takes no slots. The caller skips a
+strip whose job would pass the scratch, since pushing it panics.
+
+**Drawing on the CPU.** `Tiling::draw` draws into a caller's R8 buffer at its
+row stride:
+
+- It fills each strip as one job of the CPU executor from its gap's winding,
+  clipped to the raster, without the GPU scratch's limit. It writes each span at
+  full coverage.
+- So a caller without a GPU draws a large glyph or path with it, and the
+  [paint pipeline](#paint-pipeline) a large supersampled fill or clip.
+- Where a strip or span lies, the buffer takes the coverage of filling the
+  whole raster as one job, bit for bit. The path leaves the pixels between
+  them uncovered, and they keep what the buffer held.
+- It takes O(cells crossed + pixels of tiles and spans).
 
 ### Overlapping contours
 
