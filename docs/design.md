@@ -3007,26 +3007,25 @@ FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's
 
 ## Sources
 
-OpenType 1.9 (<https://learn.microsoft.com/en-us/typography/opentype/spec/>),
-including `MATH` (<https://learn.microsoft.com/en-us/typography/opentype/spec/math>),
-`BASE` (<https://learn.microsoft.com/en-us/typography/opentype/spec/base>),
-and the baseline tag registry
-(<https://learn.microsoft.com/en-us/typography/opentype/spec/baselinetags>);
-CSS Inline Layout 3 (<https://www.w3.org/TR/css-inline-3/>);
-the TrueType Reference Manual
-(<https://developer.apple.com/fonts/TrueType-Reference-Manual/>); Adobe
-Technical Notes 5176 and 5177 (CFF, Type 2 charstrings); WOFF2
-(<https://www.w3.org/TR/WOFF2/>); the Microsoft script-development
-specifications (<https://learn.microsoft.com/en-us/typography/script-development/>);
-SVG 1.1 and SVG 2 (<https://www.w3.org/TR/SVG2/>); Filter Effects 1
-(<https://www.w3.org/TR/filter-effects-1/>); Fontconfig user configuration
-(<https://www.freedesktop.org/software/fontconfig/fontconfig-user.html>);
-UAX #9, #14, #29 and UTS #51; HarfBuzz, whose shapers the shaping rules
-follow, and at `6aa278829ef3` whose `src/hb-limits.hh`, `src/OT/glyf/Glyph.hh`,
-and `src/hb-cff-interp-cs-common.hh` give the outline limits and whose
-`src/hb-ot-shaper-use.cc` and `src/hb-ot-shaper-arabic-joining-list.hh` give
-the joining scripts. Prior art: accumulation-buffer coverage (Raph Levien,
-font-rs), curve flattening by Wang's formula, sparse
-strips (Vello), outline-analysis grid fitting (the FreeType autohinter papers).
-Design source: the glyph and Unicode specifications of the Fæheimr project
-(its `docs/plan/crates/glyph.md` and `unicode.md`).
+| Subject | Source |
+|---|---|
+| Fonts | OpenType 1.9 (<https://learn.microsoft.com/en-us/typography/opentype/spec/>), including `MATH` (<https://learn.microsoft.com/en-us/typography/opentype/spec/math>), `BASE` (<https://learn.microsoft.com/en-us/typography/opentype/spec/base>), and the baseline tag registry (<https://learn.microsoft.com/en-us/typography/opentype/spec/baselinetags>) |
+| TrueType outlines | The TrueType Reference Manual (<https://developer.apple.com/fonts/TrueType-Reference-Manual/>) |
+| CFF and Type 2 charstrings | Adobe Technical Notes 5176 and 5177 |
+| WOFF2 | <https://www.w3.org/TR/WOFF2/> |
+| Script shapers | The Microsoft script-development specifications (<https://learn.microsoft.com/en-us/typography/script-development/>), and HarfBuzz, whose shapers the shaping rules follow |
+| Outline limits | HarfBuzz at `6aa278829ef3`: `src/hb-limits.hh`, `src/OT/glyf/Glyph.hh`, and `src/hb-cff-interp-cs-common.hh` |
+| Joining scripts | HarfBuzz at `6aa278829ef3`: `src/hb-ot-shaper-use.cc` and `src/hb-ot-shaper-arabic-joining-list.hh` |
+| Text | UAX #9, #14, #29, and UTS #51 |
+| Baseline alignment | CSS Inline Layout 3 (<https://www.w3.org/TR/css-inline-3/>) |
+| SVG | SVG 1.1, SVG 2 (<https://www.w3.org/TR/SVG2/>), and Filter Effects 1 (<https://www.w3.org/TR/filter-effects-1/>) |
+| Font configuration | Fontconfig user configuration (<https://www.freedesktop.org/software/fontconfig/fontconfig-user.html>) |
+
+| Technique | From |
+|---|---|
+| Accumulation-buffer coverage | Raph Levien's font-rs |
+| Curve flattening | Wang's formula |
+| Sparse strips | Vello |
+| Outline-analysis grid fitting | The papers on FreeType's autohinter |
+| FæType's own design | The glyph and Unicode specifications of the Fæheimr project (its `docs/plan/crates/glyph.md` and `unicode.md`) |
+
