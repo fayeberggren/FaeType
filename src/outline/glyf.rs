@@ -1574,8 +1574,8 @@ fn draw_contour<S: Sink>(points: &[Point], on: &[u8], sink: &mut S) {
     sink.close();
 }
 
-/// Walks `(flag, point)` pairs produced by `source` after `pending` (only
-/// checked when `START_PENDING` is true), emitting lines and quadratic curves
+/// Walks `(flag, point)` pairs produced by `source` after `pending`, which
+/// must be `None` unless `START_PENDING`, emitting lines and quadratic curves
 /// into `sink`, and returns the off-curve point still pending at the end.
 /// O(p) for command slots, O(p + min(s, limit)) for [`FlattenPen`] with s
 /// sampled points.
@@ -1585,6 +1585,7 @@ fn walk<const START_PENDING: bool, C: ContourSource, S: Sink>(
     pending: Option<Point>,
     sink: &mut S,
 ) -> std::result::Result<Option<Point>, ()> {
+    debug_assert!(START_PENDING || pending.is_none());
     let (mut has_c, mut c) = if START_PENDING {
         match pending {
             Some(c) => (true, c),
