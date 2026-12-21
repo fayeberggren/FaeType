@@ -1,25 +1,25 @@
 //! The instruction budgets of `docs/design.md`'s Budgets: each row's
 //! operation on real fonts from `target/data/`, counted in retired
 //! user-space instructions of this thread ([`counter`]), its samples'
-//! nearest-rank P99 checked against the design's ceiling for the level the
-//! build targets ([`level`]) and against the measured value in
-//! `tests/data/budgets.txt`. A build measures its own level, its resolve
-//! kernel chosen before any row, and prints the other level of its
-//! architecture as not run.
+//! nearest-rank P99 checked against the design's ceiling for the CPU level
+//! the build targets ([`level`]) and against the measured value in
+//! `tests/data/budgets.txt`. A build measures its own CPU level, its
+//! resolve kernel chosen before any row, and prints the other CPU level of
+//! its architecture as not run.
 //!
 //! A row fails when its P99 passes its budget-file value by more than
 //! [`TOLERANCE`] or [`FLOOR`] instructions of its unit, whichever is more,
 //! or passes its ceiling, unless the budget file marks it
-//! `over` at the level, or at another where the level has no row: a known
+//! `over` at the CPU level, or at another where that one has no row: a known
 //! excess awaiting work, which is reported on every run. A P99 more than
 //! [`IMPROVEMENT`] below its budget-file value is reported, for the file to
-//! be lowered. Budget-file values bind only the level and the features they
-//! were measured with.
+//! be lowered. Budget-file values bind only the CPU level and the features
+//! they were measured with.
 //!
 //! Each sample runs after a first run of the same input that warms what
 //! the operation keeps between calls (shaping plans, fitting metrics),
 //! unless the operation is cold by definition (the cold scan). Debug
-//! builds, builds for a level the Budgets table does not bind, a counter
+//! builds, builds for a CPU level the Budgets table does not bind, a counter
 //! the kernel refuses or multiplexes, and absent data print "not run" and
 //! pass. The counts hold only for the release profile's single codegen
 //! unit (`Cargo.toml`) and for the Rust toolchain and C library that
@@ -61,7 +61,7 @@ const TOLERANCE: f64 = 0.02;
 /// its row's unit, which binds the rows under 250 instructions, whose 2 %
 /// is less: over the most a row under a thousand instructions moved
 /// between runs and across builds that left its code alone. In 18 to 20
-/// runs at each level of each of fourteen distinct builds, of the commits
+/// runs at each CPU level of each of fourteen distinct builds, of the commits
 /// from 8c96822 on that change the compiled code, all with 8.192 atlas
 /// caches, and of five edits elsewhere (a longer message in this suite,
 /// comment lines in `src/layout/`, a function nothing calls, and
@@ -329,11 +329,11 @@ impl Drop for TempDir {
     }
 }
 
-/// The level of `docs/design.md`'s Budgets this build targets, from the
+/// The CPU level of `docs/design.md`'s Budgets this build targets, from the
 /// target features it was compiled with: `x86-64-v2` as
 /// `.cargo/config.toml` sets it, or `x86-64-v3` under [`V3_COMMAND`]'s
 /// flags. With it, the SIMD kernels a CPU of that level runs, which the
-/// suite chooses before any row, and the features outside the level that
+/// suite chooses before any row, and the features outside that level that
 /// this CPU has by which glibc picks its string and memory code
 /// (`sysdeps/x86_64/multiarch/ifunc-*.h`, `sysdeps/aarch64/multiarch/`),
 /// which changes the instructions every row retires. O(1).
@@ -405,7 +405,7 @@ const V3_COMMAND: &str = "RUSTFLAGS=\"-C target-cpu=x86-64-v3\" cargo test --rel
 const ARMV8_2_COMMAND: &str = "RUSTFLAGS=\"-C target-feature=+dotprod,+fp16\" cargo test --release \
                                --test budgets --target-dir target/armv8.2-a";
 
-/// The other level of this build's architecture, which a build for it
+/// The other CPU level of this build's architecture, which a build for it
 /// measures, and how; `None` where there is none. O(1).
 fn other_level(level: &str) -> Option<(&'static str, &'static str)> {
     match level {
@@ -427,8 +427,9 @@ fn present(groups: &[(&'static str, bool)]) -> Vec<&'static str> {
         .collect()
 }
 
-/// The ceiling of `row` on `level`: its own on the budget baselines, its
-/// fallback, else its own, on the fallback levels, and none on others.
+/// The ceiling of `row` on the CPU level `level`: its own on the budget
+/// baselines, its fallback, else its own, on the fallback levels, and none
+/// on others.
 fn ceiling(row: &Row, level: &str) -> Option<f64> {
     match level {
         "x86-64-v3" | "armv8.2-a" => row.ceiling,
@@ -437,8 +438,8 @@ fn ceiling(row: &Row, level: &str) -> Option<f64> {
     }
 }
 
-/// The budget file: each level's optional groups, and each row's P99 at a
-/// level with whether it is marked over its ceiling.
+/// The budget file: each CPU level's optional groups, and each row's P99 at
+/// a CPU level with whether it is marked over its ceiling.
 #[derive(Default)]
 struct Budgets {
     groups: Vec<(String, Vec<String>)>,
@@ -447,7 +448,7 @@ struct Budgets {
 
 /// Reads the budget file's lines: `#` comments, `groups <level>
 /// <group>…`, and `<row> <level> <p99> [over]` for a row of [`ROWS`] at a
-/// level the Budgets table binds, once per row and level. O(b × r) for b
+/// CPU level the Budgets table binds, once per row and level. O(b × r) for b
 /// bytes and r rows.
 fn budgets(text: &str) -> Result<Budgets, String> {
     let mut out = Budgets::default();
@@ -489,11 +490,11 @@ fn budgets(text: &str) -> Result<Budgets, String> {
     Ok(out)
 }
 
-/// What is wrong with a row's `p99` on `level`, and what is worth noting:
-/// against its `ceiling`, unless the budget file marks the row over at
-/// some level, `marked`, and against its budget-file value at this level,
-/// `budget`, with whether that row is marked, when `comparable`, measured
-/// with this run's features. O(1).
+/// What is wrong with a row's `p99` on the CPU level `level`, and what is
+/// worth noting: against its `ceiling`, unless the budget file marks the
+/// row over at some level, `marked`, and against its budget-file value at
+/// this level, `budget`, with whether that row is marked, when
+/// `comparable`, measured with this run's features. O(1).
 fn judge(
     p99: f64,
     ceiling: Option<f64>,
@@ -593,8 +594,8 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     };
-    // A CPU of the build's level runs this kernel, whichever wider one this
-    // CPU could run.
+    // A CPU of the build's CPU level runs this kernel, whichever wider one
+    // this CPU could run.
     match Kernel::supported().into_iter().find(|k| k.name() == kernel) {
         Some(chosen) if chosen.choose() => {}
         Some(_) => {
@@ -665,7 +666,8 @@ fn main() -> ExitCode {
         }
         let p99 = measured.p99().ceil();
         let ceiling = ceiling(row, level);
-        // Marked over at this level, or at another where this one has no row.
+        // Marked over at this CPU level, or at another where this one has
+        // no row.
         let at_level = file
             .rows
             .iter()

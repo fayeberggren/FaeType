@@ -304,6 +304,6 @@ fn cache_entries(frames: &[Vec<Key>]) -> usize {
 /// above 101 at `x86-64-v2`, shares whose standard deviations between
 /// runs, 0,075 and 0,033 points, put the P99's 1 % nine or more of them
 /// away. Over 128 caches, whose deviations the square root of the cache
-/// count makes about eight times as large, 7 of 119 runs at the two
+/// count makes about eight times as large, 7 of 119 runs at the two CPU
 /// levels gave 100 or 102.
 const CACHES: usize = 8192;

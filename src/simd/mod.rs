@@ -91,9 +91,9 @@ impl Kernel {
     }
 
     /// Makes this kernel, one the CPU runs, the one [`Kernel::chosen`]
-    /// gives for the rest of the process, as measuring on this CPU what a
-    /// CPU of a lower level runs needs; false, changing nothing, once a
-    /// kernel has been chosen. O(1).
+    /// gives for the rest of the process, as measuring a lower CPU level on
+    /// this CPU needs; false, changing nothing, once a kernel has been
+    /// chosen. O(1).
     pub fn choose(self) -> bool {
         CHOSEN.set(self).is_ok()
     }
