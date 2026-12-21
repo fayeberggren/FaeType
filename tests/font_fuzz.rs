@@ -237,20 +237,36 @@ const PARTS: [&[&[u8; 4]]; 2] = [
     &[b"glyf", b"hmtx"],
 ];
 
+/// Whether `flavor` is an sfnt version, and so opens a directory, here one
+/// of no tables. O(1).
+fn is_sfnt(flavor: u32) -> bool {
+    let mut empty = [0; 12];
+    empty[..4].copy_from_slice(&flavor.to_be_bytes());
+    Directory::parse(&empty, 0).is_ok()
+}
+
 /// Checks that face `index` of the WOFF or WOFF2 file `data`, when it
-/// decodes whole, decodes in part for each of [`PARTS`]: listing the whole
-/// face's tables, of two with one tag the first, each but `glyf`, which a
-/// WOFF2 transform may rebuild at another length, at the whole face's
-/// length, and giving each table asked for as the whole face holds it and
-/// no other. The seeds' `glyf` tables stay well within a short `loca`'s
-/// reach, past which the whole face's `loca` takes longer offsets than a
-/// part lists, as its `head` then says. O(output bytes × parts).
+/// Checks that face `index` of the WOFF or WOFF2 file `data`, when it
+/// decodes whole to an sfnt, decodes in part for each of [`PARTS`]: listing
+/// the whole face's tables, of two with one tag the first, each but `glyf`,
+/// which a WOFF2 transform may rebuild at another length, at the whole
+/// face's length, and giving each table asked for as the whole face holds
+/// it and no other. The seeds' `glyf` tables stay well within a short
+/// `loca`'s reach, past which the whole face's `loca` takes longer offsets
+/// than a part lists, as its `head` then says. O(output bytes × parts).
 fn check_parts(data: &[u8], index: u32) -> Result<(), String> {
     let Ok(whole) = container::open(data, index) else {
         return Ok(());
     };
-    let directory = Directory::parse(&whole.data, whole.offset)
-        .map_err(|error| format!("face {index}'s decoded directory: {error:?}"))?;
+    let directory = match Directory::parse(&whole.data, whole.offset) {
+        Ok(directory) => directory,
+        // The decoded face starts with the flavor the file gives it, and is
+        // refused when mutation made that no sfnt's.
+        Err(_) if container::tables(data, index, &[]).is_ok_and(|face| !is_sfnt(face.flavor)) => {
+            return Ok(());
+        }
+        Err(error) => return Err(format!("face {index}'s decoded directory: {error:?}")),
+    };
     let font = Font::new(&whole.data, &directory);
     for part in PARTS {
         let wanted: Vec<Tag> = part.iter().map(|tag| Tag::new(tag)).collect();
