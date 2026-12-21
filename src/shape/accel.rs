@@ -12,8 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::tables::layout::{self, Gdef, Table, flag};
+use crate::tables::morx::Morx;
 use crate::tables::{Font, Tag};
 
+use super::aat::{self, ClassSet};
 use super::plan::{Plan, PlanKey};
 use super::sanitize;
 
@@ -191,6 +193,14 @@ pub struct LookupTable {
     pub lookups: Vec<LookupInfo>,
 }
 
+/// `morx`, prepared.
+#[derive(Debug)]
+pub struct MorxTable {
+    pub range: Range<usize>,
+    /// The completers of its subtables ([`aat::completers`]).
+    pub completers: Vec<Option<Box<ClassSet>>>,
+}
+
 /// The most plans a face keeps.
 const PLAN_CACHE: usize = 32;
 
@@ -201,7 +211,7 @@ pub struct Layout {
     /// `GSUB`, then `GPOS`.
     pub tables: [Option<LookupTable>; 2],
     pub kern: Option<Range<usize>>,
-    pub morx: Option<Range<usize>>,
+    pub morx: Option<MorxTable>,
     pub found: Found,
     plans: Mutex<Vec<Arc<Plan>>>,
 }
@@ -352,8 +362,9 @@ fn range_of(font: &Font, table: &[u8]) -> Range<usize> {
 }
 
 impl Layout {
-    /// The layout data of `font`. O(L + n) for L lookups and n bytes of
-    /// `GSUB` and `GPOS`, within the budgets of their checks.
+    /// The layout data of `font`. O(L + n + m) for L lookups and n bytes
+    /// of `GSUB` and `GPOS`, within the budgets of their checks, and m
+    /// bytes of `morx`.
     pub fn new(font: &Font) -> Layout {
         let gdef_bytes = font
             .table(Tag::new(b"GDEF"))
@@ -368,11 +379,19 @@ impl Layout {
                 lookups,
             })
         };
+        let tables = [prepare(b"GSUB", GSUB), prepare(b"GPOS", GPOS)];
+        // `morx` shapes a face without `GSUB` alone.
+        let morx = (font.table(Tag::new(b"morx")))
+            .filter(|_| tables[GSUB].is_none())
+            .map(|t| MorxTable {
+                range: range_of(font, t),
+                completers: Morx::parse(t).map_or(Vec::new(), |morx| aat::completers(&morx)),
+            });
         Layout {
             gdef: gdef_bytes.map(|t| range_of(font, t)),
-            tables: [prepare(b"GSUB", GSUB), prepare(b"GPOS", GPOS)],
+            tables,
             kern: font.table(Tag::new(b"kern")).map(|t| range_of(font, t)),
-            morx: font.table(Tag::new(b"morx")).map(|t| range_of(font, t)),
+            morx,
             found: Found::default(),
             plans: Mutex::new(Vec::new()),
         }

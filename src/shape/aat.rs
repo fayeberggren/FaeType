@@ -126,11 +126,84 @@ pub fn is_deleted(info: &GlyphInfo) -> bool {
     info.category == GeneralCategory::Cf && info.uflags & uflag::AAT_DELETED != 0
 }
 
+/// The most classes of a state table whose completers [`completers`]
+/// finds, as in HarfBuzz.
+const SET_CLASSES: usize = 512;
+
+/// A set of a state table's first `SET_CLASSES` classes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClassSet([u64; SET_CLASSES / 64]);
+
+impl ClassSet {
+    fn add(&mut self, class: u16) {
+        self.0[usize::from(class) / 64] |= 1 << (class % 64);
+    }
+
+    fn contains(&self, class: u16) -> bool {
+        self.0[usize::from(class) / 64] >> (class % 64) & 1 != 0
+    }
+}
+
+/// The classes that complete an action in each of `morx`'s subtables, in
+/// order over its chains: those with an action in a state the machine can
+/// reach. `None` for a subtable that may act without a glyph of such a
+/// class, at the end of the text or on a glyph its table does not list,
+/// and for one without a state machine, with a malformed one, or with one
+/// of more than `SET_CLASSES` classes. O(the table's size).
+pub fn completers(morx: &Morx) -> Vec<Option<Box<ClassSet>>> {
+    morx.chains()
+        .flat_map(|chain| chain.subtables())
+        .map(|Subtable { kind, body, .. }| {
+            let classes = match kind {
+                0 => completer_classes(&Rearrangement::new(body).ok()?),
+                1 => completer_classes(&Contextual::new(body).ok()?),
+                2 => completer_classes(&Ligature::new(body).ok()?),
+                5 => completer_classes(&Insertion::new(body).ok()?),
+                _ => None,
+            };
+            classes.map(Box::new)
+        })
+        .collect()
+}
+
+/// The classes that complete an action in `machine`, as [`completers`]
+/// gives them. O(states × classes), which is at most the subtable's size.
+fn completer_classes<'a>(machine: &impl Machine<'a>) -> Option<ClassSet> {
+    let table = machine.table();
+    let classes = u16::try_from(table.class_count()).ok()?;
+    if usize::from(classes) > SET_CLASSES {
+        return None;
+    }
+    let mut completers = ClassSet::default();
+    let mut reached = vec![false; table.state_count()];
+    *reached.get_mut(usize::from(START_OF_TEXT))? = true;
+    let mut states = vec![START_OF_TEXT];
+    while let Some(state) = states.pop() {
+        for class in 0..classes {
+            let entry = table.entry(state, class).ok()?;
+            if machine.is_actionable(&entry) {
+                if matches!(class, class::END_OF_TEXT | class::OUT_OF_BOUNDS) {
+                    return None;
+                }
+                completers.add(class);
+            }
+            let reached = reached.get_mut(usize::from(entry.new_state))?;
+            if !*reached {
+                *reached = true;
+                states.push(entry.new_state);
+            }
+        }
+    }
+    Some(completers)
+}
+
 /// Applies `morx`'s chains with `flags` to the run, which is in logical
-/// order. O(chains × subtables × n), within the operation budget.
+/// order; `completers` are its subtables' ([`completers`]). O(chains ×
+/// subtables × n), within the operation budget.
 pub fn substitute(
     morx: &Morx,
     flags: &[u32],
+    completers: &[Option<Box<ClassSet>>],
     gdef: Gdef,
     found: &Found,
     glyph_count: u16,
@@ -143,18 +216,27 @@ pub fn substitute(
         glyph_count,
     };
     let backward = context.buffer.direction.is_backward();
+    let mut completers = completers.iter().map(Option::as_deref);
     for (chain, &chain_flags) in morx.chains().zip(flags) {
-        apply_chain(&mut context, &chain, chain_flags, backward);
+        apply_chain(&mut context, &chain, &mut completers, chain_flags, backward);
         if !context.buffer.successful {
             return;
         }
     }
 }
 
-/// Applies the chain's enabled horizontal subtables. O(subtables × n).
-fn apply_chain(context: &mut Context, chain: &Chain, flags: u32, backward: bool) {
+/// Applies the chain's enabled horizontal subtables, taking each
+/// subtable's completers off `completers`. O(subtables × n).
+fn apply_chain<'a>(
+    context: &mut Context,
+    chain: &Chain,
+    completers: &mut impl Iterator<Item = Option<&'a ClassSet>>,
+    flags: u32,
+    backward: bool,
+) {
     let mut reversed = false;
     for subtable in chain.subtables() {
+        let completers = completers.next().flatten();
         if subtable.flags & flags == 0 {
             continue;
         }
@@ -174,7 +256,7 @@ fn apply_chain(context: &mut Context, chain: &Chain, flags: u32, backward: bool)
             reversed = reverse;
         }
         // A malformed subtable is skipped.
-        let _ = apply_subtable(context, &subtable);
+        let _ = apply_subtable(context, &subtable, completers);
         if !context.buffer.successful {
             break;
         }
@@ -186,18 +268,54 @@ fn apply_chain(context: &mut Context, chain: &Chain, flags: u32, backward: bool)
 
 /// Applies one subtable. O(n) transitions with their actions, or O(n log
 /// n) for a noncontextual subtable.
-fn apply_subtable(context: &mut Context, subtable: &Subtable) -> Result<()> {
+fn apply_subtable(
+    context: &mut Context,
+    subtable: &Subtable,
+    completers: Option<&ClassSet>,
+) -> Result<()> {
+    let body = subtable.body;
     match subtable.kind {
-        0 => drive(context, &mut Rearrangement::new(subtable.body)?),
-        1 => drive(context, &mut Contextual::new(subtable.body)?),
-        2 => drive(context, &mut Ligature::new(subtable.body)?),
+        0 => run(context, &mut Rearrangement::new(body)?, completers),
+        1 => run(context, &mut Contextual::new(body)?, completers),
+        2 => run(context, &mut Ligature::new(body)?, completers),
         4 => {
-            noncontextual(context, subtable.body);
+            noncontextual(context, body);
             Ok(())
         }
-        5 => drive(context, &mut Insertion::new(subtable.body)?),
+        5 => run(context, &mut Insertion::new(body)?, completers),
         _ => Ok(()),
     }
+}
+
+/// Drives `machine` over the run when one of the run's glyphs sets it off
+/// from its start state and, where its `completers` are known, one
+/// completes an action. O(n log g) for the g glyphs its table lists,
+/// besides the drive.
+fn run<'a>(
+    context: &mut Context,
+    machine: &mut impl Machine<'a>,
+    completers: Option<&ClassSet>,
+) -> Result<()> {
+    let table = machine.table();
+    let sets_off = |class| {
+        table.entry(START_OF_TEXT, class).is_ok_and(|entry| {
+            entry.new_state != START_OF_TEXT
+                || entry.flags & SET_MARK != 0
+                || machine.is_actionable(&entry)
+        })
+    };
+    let (mut set_off, mut completed) = (false, completers.is_none());
+    for info in &context.buffer.info {
+        let Some(class) = table.listed_class(info.glyph, context.glyph_count) else {
+            continue;
+        };
+        set_off = set_off || sets_off(class);
+        completed = completed || completers.is_some_and(|set| set.contains(class));
+        if set_off && completed {
+            return drive(context, machine);
+        }
+    }
+    Ok(())
 }
 
 /// A subtable type's state machine and actions.
@@ -210,6 +328,9 @@ trait Machine<'a> {
     fn transition(&mut self, context: &mut Context, entry: &Entry) -> Result<()>;
 }
 
+/// The entry flag that marks the current glyph, or pushes it as a
+/// ligature's component.
+const SET_MARK: u16 = 0x8000;
 const DONT_ADVANCE: u16 = 0x4000;
 const START_OF_TEXT: u16 = 0;
 
@@ -308,7 +429,7 @@ impl<'a> Machine<'a> for Rearrangement<'a> {
     fn transition(&mut self, context: &mut Context, entry: &Entry) -> Result<()> {
         let buffer = &mut *context.buffer;
         let flags = entry.flags;
-        if flags & 0x8000 != 0 {
+        if flags & SET_MARK != 0 {
             self.start = buffer.idx;
         }
         if flags & 0x2000 != 0 {
@@ -418,7 +539,7 @@ impl<'a> Machine<'a> for Contextual<'a> {
                 context.replace_inplace(at, substitute);
             }
         }
-        if entry.flags & 0x8000 != 0 {
+        if entry.flags & SET_MARK != 0 {
             self.mark_set = true;
             self.mark = idx;
         }
@@ -532,7 +653,7 @@ impl<'a> Machine<'a> for Ligature<'a> {
     }
 
     fn transition(&mut self, context: &mut Context, entry: &Entry) -> Result<()> {
-        if entry.flags & 0x8000 != 0 {
+        if entry.flags & SET_MARK != 0 {
             let out_len = context.buffer.out_len;
             // Never push the same position twice, as after DontAdvance.
             if self.length > 0 && self.stack[(self.length - 1) % MAX_CONTEXT] == out_len {
@@ -610,7 +731,7 @@ impl<'a> Machine<'a> for Insertion<'a> {
         let marked = u16_at(entry.data, 2)?;
         let flags = entry.flags;
         if current == 0xFFFF && marked == 0xFFFF {
-            if flags & 0x8000 != 0 {
+            if flags & SET_MARK != 0 {
                 self.mark = context.buffer.out_len;
             }
             return Ok(());
@@ -638,7 +759,7 @@ impl<'a> Machine<'a> for Insertion<'a> {
                 .buffer
                 .unsafe_to_break_from_outbuffer(self.mark, finish);
         }
-        if flags & 0x8000 != 0 {
+        if flags & SET_MARK != 0 {
             self.mark = mark_location;
         }
         if current != 0xFFFF {

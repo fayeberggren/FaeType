@@ -259,6 +259,12 @@ Typography (AAT). FæType reads it for faces without `GSUB`:
 - Its rearrangement, contextual, ligature, noncontextual, and insertion
   subtables run in order. The operation limit of [shaping](#shaping) that
   bounds `GSUB` bounds each state machine too.
+- As in HarfBuzz, a subtable runs only when the run holds a glyph of its class
+  table that leaves the start state or acts in it. Unless its state machine can
+  act at the end of the text or on a glyph its table does not list, the run
+  must also hold a glyph whose class acts in some state the machine can reach.
+  FæType looks among the glyphs the run holds at that point. HarfBuzz, from
+  four glyphs on, also counts those that earlier subtables replaced.
 - A chain's default flags select the subtables that run, together with its
   language-tag features that match the run's language in `ltag`.
 - OpenType feature tags do not map to AAT feature settings, so the features a
@@ -758,6 +764,7 @@ most 16.383 subtables, in 512 KiB.
 |---|---|
 | For each lookup, the exact set of glyphs that its subtables start at: a bit per glyph, where these span at most 8.192 glyph IDs in at most 8.192 ranges, within 64 KiB per table | Skipping the lookup at a glyph it cannot match |
 | For each lookup and subtable, a coverage digest: 3 × 64 bits of hashed glyph IDs, which can report a glyph it lacks but never miss one it has | Skipping the lookup or subtable in O(1) |
+| For each subtable of `morx` with at most 512 classes, a bit per class whose glyphs can complete an action | Skipping the subtable in a run without such a glyph |
 | Each character's glyph, in 512 entries | Mapping |
 | Each glyph's coverage index, class, and `GDEF` properties, and for each pair of glyphs which subtable of a pair lookup applies, or the advance it adds when that is all it does, in 4.096 entries | Later shaping calls |
 

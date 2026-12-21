@@ -684,7 +684,7 @@ pub fn build(
 
     // `morx` applies only to faces without `GSUB`, which FæType prefers
     // (`docs/design.md`, Tables).
-    let apply_morx = layout.morx.is_some() && tables[GSUB].is_none();
+    let apply_morx = layout.morx.is_some();
     let categorized = categorize(key.script, chosen_script[GSUB]);
     let complex = complex_shaper(key.script, chosen_script[GSUB]);
     // Mark zeroing and fallback positioning follow the script's own

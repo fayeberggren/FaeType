@@ -181,10 +181,8 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
         features: features.to_vec(),
         variations,
     };
-    let morx = layout
-        .morx
-        .clone()
-        .and_then(|range| Morx::parse(&data[range]).ok());
+    let morx = (layout.morx.as_ref())
+        .and_then(|prepared| Some((prepared, Morx::parse(&data[prepared.range.clone()]).ok()?)));
     let plan = layout.plan(&key, || {
         let cross_kern = kern.as_ref().is_some_and(Kern::has_cross_stream);
         let mut plan = plan::build(
@@ -195,7 +193,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
             kern.is_some(),
             cross_kern,
         );
-        if let (true, Some(morx)) = (plan.apply_morx, &morx) {
+        if let (true, Some((_, morx))) = (plan.apply_morx, &morx) {
             let ltag = face.font().table(crate::tables::Tag::new(b"ltag"));
             plan.morx_flags = aat::chain_flags(morx, ltag, &key.language);
         }
@@ -267,10 +265,11 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
         synthesize_glyph_classes(&mut buffer);
     }
     match (&morx, plan.apply_morx) {
-        (Some(morx), true) => {
+        (Some((prepared, morx)), true) => {
             aat::substitute(
                 morx,
                 &plan.morx_flags,
+                &prepared.completers,
                 gdef,
                 &layout.found,
                 face.glyph_count,

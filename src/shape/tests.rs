@@ -1244,6 +1244,55 @@ fn an_insertion_that_reads_past_the_list_inserts_nothing() {
 }
 
 #[test]
+fn a_morx_subtable_runs_for_glyphs_that_set_it_off() {
+    // 'a' has a class of no effect; a glyph without a class, and 'c',
+    // insert 50 after themselves.
+    let table = morx(
+        5,
+        &[4, 1, 5],
+        &[&[0, 1, 0, 0, 0, 1], &[0; 6]],
+        &[&[0, 0, 0xFFFF, 0xFFFF], &[0, 0x0020, 0, 0xFFFF]],
+        &[vec![0, 50]],
+    );
+    let face = face(&[(b"morx", table)]);
+    let shaped = |text: &str| glyphs(&run(&face, text, &[]));
+    assert_eq!(shaped("ad"), [1, 4]);
+    assert_eq!(shaped("ac"), [1, 3, 50]);
+    assert_eq!(shaped("acd"), [1, 3, 50, 4, 50]);
+}
+
+#[test]
+fn a_morx_subtable_without_its_completing_glyph_leaves_breaks_safe() {
+    // 'c' after 'a' becomes 50; any other glyph returns to the start.
+    let table = morx(
+        1,
+        &[4, 1, 5],
+        &[&[0, 0, 0, 0, 1, 0], &[0; 6], &[0, 0, 0, 0, 0, 2]],
+        &[
+            &[0, 0, 0xFFFF, 0xFFFF],
+            &[2, 0, 0xFFFF, 0xFFFF],
+            &[0, 0, 0xFFFF, 0],
+        ],
+        &[[vec![0, 0, 0, 4], vec![0, 8, 0, 3, 0, 1, 0, 50]].concat()],
+    );
+    let face = face(&[(b"morx", table)]);
+    let breaks = |text: &str| -> Vec<bool> {
+        let run = Run {
+            text,
+            range: 0..text.len(),
+            script: Script::Latin,
+            language: "",
+            direction: Direction::LeftToRight,
+            size: 0,
+        };
+        let shaped = shape(&face, &run, &[]).glyphs;
+        shaped.iter().map(|glyph| !glyph.unsafe_to_break).collect()
+    };
+    assert_eq!(breaks("aa"), [true, true]);
+    assert_eq!(breaks("aaac"), [true, false, true, false]);
+}
+
+#[test]
 fn hebrew_composes_presentation_forms_without_mark_positioning() {
     let plain = face(&[]);
     // Shin with shin dot takes U+FB2A, which normalization does not

@@ -188,7 +188,7 @@ impl<'a> Chain<'a> {
 
     /// The subtables in order, ending at the first that does not fit.
     /// O(1) per subtable.
-    pub fn subtables(&self) -> impl Iterator<Item = Subtable<'a>> + 'a {
+    pub fn subtables(&self) -> impl Iterator<Item = Subtable<'a>> + use<'a> {
         let data = self.subtables;
         let mut at = 0usize;
         let mut left = self.subtable_count;
@@ -251,23 +251,35 @@ impl<'a> StateTable<'a> {
         })
     }
 
-    /// The class of `glyph`: deleted, out of bounds, or its lookup's.
-    /// O(log n).
-    pub fn class(&self, glyph: u16, glyph_count: u16) -> u16 {
-        if glyph == DELETED_GLYPH {
-            return class::DELETED_GLYPH;
-        }
-        lookup(self.class_table, glyph, glyph_count).unwrap_or(class::OUT_OF_BOUNDS)
+    /// The number of classes.
+    pub fn class_count(&self) -> u32 {
+        self.classes
     }
 
-    /// The entry of `state` at `class`, a class past the table's read as
-    /// out of bounds. O(1).
+    /// The number of states whose row of entries the table holds.
+    pub fn state_count(&self) -> usize {
+        self.states.len() / (2 * self.classes as usize)
+    }
+
+    /// The class of `glyph`: deleted, its lookup's, or out of bounds.
+    /// O(log n).
+    pub fn class(&self, glyph: u16, glyph_count: u16) -> u16 {
+        self.listed_class(glyph, glyph_count)
+            .unwrap_or(class::OUT_OF_BOUNDS)
+    }
+
+    /// The class of `glyph` when it is deleted or the lookup gives it one
+    /// of the table's classes. O(log n).
+    pub fn listed_class(&self, glyph: u16, glyph_count: u16) -> Option<u16> {
+        if glyph == DELETED_GLYPH {
+            return Some(class::DELETED_GLYPH);
+        }
+        lookup(self.class_table, glyph, glyph_count)
+            .filter(|&class| u32::from(class) < self.classes)
+    }
+
+    /// The entry of `state` at `class`, one of the table's. O(1).
     pub fn entry(&self, state: u16, class: u16) -> Result<Entry<'a>> {
-        let class = if u32::from(class) >= self.classes {
-            u32::from(class::OUT_OF_BOUNDS)
-        } else {
-            u32::from(class)
-        };
         let cell = (u64::from(state) * u64::from(self.classes) + u64::from(class)) as usize;
         let index = usize::from(u16_at(self.states, 2 * cell)?);
         let size = 4 + self.extra;
