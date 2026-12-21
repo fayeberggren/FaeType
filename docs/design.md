@@ -2560,18 +2560,44 @@ operations. A standalone SVG document's images are not metered. Its picture's
 
 ## Unicode
 
-`src/unicode/` holds tables that `tools/ucd-gen/` generates from the pinned
-Unicode Character Database (18.0.0) and commits. Updating the UCD is one
-change that regenerates the tables and runs every conformance file.
+`tools/ucd-gen/` generates the tables of `src/unicode/` from the Unicode
+Character Database (UCD), pinned at 18.0.0, and the repository holds the
+result. Updating the UCD is one change that regenerates the tables and runs
+every conformance file.
 
 | Module | Content | Cost |
 |---|---|---|
-| `props` | General category, script and script extensions, bidi class, `Bidi_Mirroring_Glyph`, `Bidi_Paired_Bracket` and its type, joining type and group, line-break class, grapheme-, word-, and sentence-break classes, `Indic_Conjunct_Break` (UAX #29's rule GB9c), `Default_Ignorable_Code_Point`, East Asian width, emoji properties, Indic syllabic and positional categories, vertical orientation, canonical combining class, case mappings | O(1): two-level trie (256-entry blocks, deduplicated) |
-| `normalize` | NFC, NFD, NFKC, NFKD with algorithmic Hangul composition; quick-check fast path | O(n) |
-| `case` | Full case mapping and folding, with Turkic and Lithuanian special casing when a language is given | O(n) |
-| `segment` | Grapheme clusters (UAX #29, extended), words, sentences; line-break opportunities (UAX #14 with the CSS `line-break: normal` tailorings: class CJ as NS, no break before PO or after PR of East_Asian_Width A, F, or W, and in Chinese or Japanese text a break allowed before U+301C and U+30A0) | O(n) |
-| `complex` | Line breaking for Thai, Lao, Khmer, and Myanmar by dictionary: a compressed word trie per language from ICU's dictionary sources, under ICU's LICENSE in `THIRD-PARTY.txt`, whose third-party notices cover the Lao and Burmese dictionaries; longest match with backtracking limited to 3 candidates | O(n × 3) dictionary walks |
-| `bidi` | UAX #9 with paragraph levels, isolates, bracket pairs, and line reordering (L1–L4) | O(n) per paragraph; bracket pairing O(n) with a 63-entry stack |
+| `props` | The properties of a character (below) | O(1), by a two-level table of deduplicated 256-entry blocks |
+| `normalize` | The normalisation forms NFC, NFD, NFKC, and NFKD, with Hangul composed by rule, and a quick check that passes text already in form | O(n) |
+| `case` | Full case mapping and folding, with the special casing of Turkic languages and Lithuanian when a language is given | O(n) |
+| `segment` | Grapheme clusters (UAX #29, extended), words, and sentences, and line-break opportunities (UAX #14, tailored as below) | O(n) |
+| `complex` | Line breaking by dictionary for Thai, Lao, Khmer, and Myanmar (below) | O(n × 3) dictionary walks |
+| `bidi` | UAX #9: paragraph levels, isolates, bracket pairs, and line reordering (L1–L4) | O(n) per paragraph. Bracket pairing takes O(n) with a 63-entry stack |
+
+**Properties.**
+
+- General category, script, and script extensions
+- Bidi class, `Bidi_Mirroring_Glyph`, and `Bidi_Paired_Bracket` with its type
+- Joining type and group
+- The classes for line, grapheme, word, and sentence breaks, and
+  `Indic_Conjunct_Break` (for UAX #29's rule GB9c)
+- `Default_Ignorable_Code_Point`, East Asian width, emoji properties, and
+  vertical orientation
+- Indic syllabic and positional categories
+- Canonical combining class and case mappings
+
+**Line-break tailoring.** The opportunities are those of CSS
+`line-break: normal`:
+
+- Class CJ (small kana) breaks as class NS, which allows no break before it.
+- No break falls before PO or after PR, the classes of signs such as % and $,
+  when their East_Asian_Width is A, F, or W.
+- In Chinese or Japanese text a break may fall before U+301C and U+30A0.
+
+**Dictionaries.** Each language has a compressed tree of words (a trie) from
+ICU's dictionary sources. The longest match wins, with backtracking limited to
+3 candidates. ICU's LICENSE is in `THIRD-PARTY.txt`, and its third-party notices
+cover the Lao and Burmese dictionaries.
 
 ## API
 
