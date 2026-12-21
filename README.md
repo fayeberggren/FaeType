@@ -4,13 +4,14 @@ FæType is a Rust library that turns text and fonts into pixels, for Linux
 first. It draws glyphs as vector paths and never runs the code that fonts can
 carry. It has no dependencies but the standard library.
 
-It does the whole way from a string to an image:
+It goes the whole way from a string to an image:
 
 - finds the installed fonts and picks one for each character;
-- shapes text, which chooses and places the glyphs of a script such as Arabic
-  or Devanagari, and lays it out in lines, right-to-left text included;
-- draws glyphs, paths, and strokes, on the CPU or through compute kernels for
-  the GPU;
+- shapes text, choosing and placing the glyphs of scripts as different as
+  Latin, Arabic, and Devanagari, and lays it out in lines, right-to-left text
+  included;
+- draws glyphs, paths, and strokes on the CPU, and has compute kernels with
+  which a Vulkan renderer can fill them on the GPU;
 - draws colour emoji and SVG images.
 
 [docs/design.md](docs/design.md) describes the design and what is built.
