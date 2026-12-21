@@ -71,12 +71,20 @@ fn advance(glyph: u16) -> u16 {
 /// A face with [`MAP`]'s glyphs, a square outline for every glyph, and
 /// `tables`. O(glyphs + table bytes).
 pub(super) fn face(tables: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
+    face_between(0, 500, tables)
+}
+
+/// As [`face`], its glyphs' outlines from `bottom` to `top`, at or below
+/// and above the baseline. O(glyphs + table bytes).
+fn face_between(bottom: i16, top: i16, tables: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
     let square = simple_glyph(
         &[vec![
+            (0, bottom, true),
             (0, 0, true),
-            (0, 500, true),
-            (100, 500, true),
+            (0, top, true),
+            (100, top, true),
             (100, 0, true),
+            (100, bottom, true),
         ]],
         false,
     );
@@ -950,6 +958,20 @@ fn marks_without_gpos_are_placed_by_fallback() {
     // Centered: (advance − mark width) / 2 − the base's advance.
     assert_eq!(shaped[1].3[0], (base_advance - 100) / 2 - base_advance);
     assert!(shaped[1].3[1] > 0, "an above mark rises");
+}
+
+#[test]
+fn marks_without_gpos_pile_up_to_the_greatest_position() {
+    // Each mark is 65.534 units tall and sits a gap of 62 above the one
+    // before, so the pile passes 2³¹ units within 32.800 marks.
+    let face = face_between(-32_767, 32_767, &[]);
+    let shaped = run(&face, &format!("a{}", "\u{301}".repeat(32_800)), &[]);
+    assert_eq!(shaped[1].3[1], 65_534 + 62);
+    assert_eq!(shaped[32_800].3[1], i32::MAX);
+    // Below, the marks stop at the least position.
+    let shaped = run(&face, &format!("a{}", "\u{323}".repeat(32_800)), &[]);
+    assert_eq!(shaped[1].3[1], -65_534 - 62);
+    assert!(shaped[32_800].3[1] < -i32::MAX + 65_534);
 }
 
 #[test]

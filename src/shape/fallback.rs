@@ -94,7 +94,13 @@ fn zero_mark_advances(buffer: &mut Buffer, start: usize, end: usize, adjust: boo
     }
 }
 
+/// `value` as a position, the nearest one where it is out of range. O(1).
+fn position(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
 /// Places mark `i` of class `class` against `base`, which grows by it.
+/// O(1).
 fn position_mark(
     buffer: &mut Buffer,
     base: &mut Extents,
@@ -106,22 +112,23 @@ fn position_mark(
     let y_gap = upem / 16;
     let direction = buffer.direction;
     let pos = &mut buffer.pos[i];
-    pos.x_offset = 0;
     pos.y_offset = 0;
-    let center = || base.x_bearing + (base.width - mark.width) / 2 - mark.x_bearing;
-    pos.x_offset = match class {
+    // Where the mark's box starts: at the base's left, over it, or at its
+    // right.
+    let (left, width) = (i64::from(base.x_bearing), i64::from(base.width));
+    let mark_width = i64::from(mark.width);
+    let x = match class {
         ccc::DOUBLE_BELOW | ccc::DOUBLE_ABOVE => match direction {
-            Direction::LeftToRight => base.x_bearing + base.width - mark.width / 2 - mark.x_bearing,
-            Direction::RightToLeft => base.x_bearing - mark.width / 2 - mark.x_bearing,
+            Direction::LeftToRight => left + width - mark_width / 2,
+            Direction::RightToLeft => left - mark_width / 2,
         },
-        ccc::ATTACHED_BELOW_LEFT | ccc::BELOW_LEFT | ccc::ABOVE_LEFT => {
-            base.x_bearing - mark.x_bearing
-        }
+        ccc::ATTACHED_BELOW_LEFT | ccc::BELOW_LEFT | ccc::ABOVE_LEFT => left,
         ccc::ATTACHED_ABOVE_RIGHT | ccc::BELOW_RIGHT | ccc::ABOVE_RIGHT => {
-            base.x_bearing + base.width - mark.width - mark.x_bearing
+            left + width - mark_width
         }
-        _ => center(),
+        _ => left + (width - mark_width) / 2,
     };
+    pos.x_offset = position(x - i64::from(mark.x_bearing));
     match class {
         ccc::DOUBLE_BELOW
         | ccc::BELOW_LEFT
@@ -130,15 +137,16 @@ fn position_mark(
         | ccc::ATTACHED_BELOW_LEFT
         | ccc::ATTACHED_BELOW => {
             if !matches!(class, ccc::ATTACHED_BELOW_LEFT | ccc::ATTACHED_BELOW) {
-                base.height -= y_gap;
+                base.height = base.height.saturating_sub(y_gap);
             }
-            pos.y_offset = base.y_bearing + base.height - mark.y_bearing;
+            let bottom = i64::from(base.y_bearing) + i64::from(base.height);
+            pos.y_offset = position(bottom - i64::from(mark.y_bearing));
             // Never shift up below marks.
             if (y_gap > 0) == (pos.y_offset > 0) {
-                base.height -= pos.y_offset;
+                base.height = base.height.saturating_sub(pos.y_offset);
                 pos.y_offset = 0;
             }
-            base.height += mark.height;
+            base.height = base.height.saturating_add(mark.height);
         }
         ccc::DOUBLE_ABOVE
         | ccc::ABOVE_LEFT
@@ -147,19 +155,20 @@ fn position_mark(
         | ccc::ATTACHED_ABOVE
         | ccc::ATTACHED_ABOVE_RIGHT => {
             if !matches!(class, ccc::ATTACHED_ABOVE | ccc::ATTACHED_ABOVE_RIGHT) {
-                base.y_bearing += y_gap;
-                base.height -= y_gap;
+                base.y_bearing = base.y_bearing.saturating_add(y_gap);
+                base.height = base.height.saturating_sub(y_gap);
             }
-            pos.y_offset = base.y_bearing - mark.y_bearing - mark.height;
+            let mark_bottom = i64::from(mark.y_bearing) + i64::from(mark.height);
+            pos.y_offset = position(i64::from(base.y_bearing) - mark_bottom);
             // Don't shift down above marks too much.
             if (y_gap > 0) != (pos.y_offset > 0) {
                 let correction = -(pos.y_offset / 2);
-                base.y_bearing += correction;
-                base.height -= correction;
-                pos.y_offset += correction;
+                base.y_bearing = base.y_bearing.saturating_add(correction);
+                base.height = base.height.saturating_sub(correction);
+                pos.y_offset = pos.y_offset.saturating_add(correction);
             }
-            base.y_bearing -= mark.height;
-            base.height += mark.height;
+            base.y_bearing = base.y_bearing.saturating_sub(mark.height);
+            base.height = base.height.saturating_add(mark.height);
         }
         _ => {}
     }
@@ -179,7 +188,7 @@ fn position_around_base(
         zero_mark_advances(buffer, base + 1, end, adjust);
         return;
     };
-    base_extents.y_bearing += buffer.pos[base].y_offset;
+    base_extents.y_bearing = (base_extents.y_bearing).saturating_add(buffer.pos[base].y_offset);
     // The advance, not the ink, places marks horizontally.
     base_extents.x_bearing = 0;
     base_extents.width = font.advance(base_glyph);
@@ -217,10 +226,11 @@ fn position_around_base(
                         Direction::LeftToRight => this_component,
                         Direction::RightToLeft => components - 1 - this_component,
                     };
-                    component_extents.x_bearing = (i64::from(component_extents.x_bearing)
-                        + i64::from(slot) * i64::from(component_extents.width)
-                            / i64::from(components))
-                        as i32;
+                    component_extents.x_bearing = position(
+                        i64::from(component_extents.x_bearing)
+                            + i64::from(slot) * i64::from(component_extents.width)
+                                / i64::from(components),
+                    );
                     component_extents.width /= components;
                 }
             }
