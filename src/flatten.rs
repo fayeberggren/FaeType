@@ -118,10 +118,20 @@ const FORWARD_MAX: usize = 256;
 /// Squared second-difference thresholds in raster units² at [`TOLERANCE`]
 /// (16 raster units): a quadratic with `m2 ≤ QUAD_ONE` takes 1 piece, and
 /// `QUAD_SMALL` gives the 2-, 3-, and 4-piece thresholds; a cubic likewise.
-const QUAD_ONE: f64 = 4_096.0;
-const QUAD_SMALL: [f64; 3] = [65_536.0, 331_776.0, 1_048_576.0];
-const CUBIC_ONE: f64 = 455.111_111_111_111;
-const CUBIC_SMALL: [f64; 3] = [7_281.777_777_777_776, 36_864.0, 116_508.444_444_444_44];
+/// Each is the largest `f64` for which [`Pieces::new`] gives that many
+/// pieces, so both give every curve the same count.
+const QUAD_ONE: f64 = f64::from_bits(0x40b0_0000_0000_0003);
+const QUAD_SMALL: [f64; 3] = [
+    f64::from_bits(0x40f0_0000_0000_0003),
+    f64::from_bits(0x4114_4000_0000_0001),
+    f64::from_bits(0x4130_0000_0000_0003),
+];
+const CUBIC_ONE: f64 = f64::from_bits(0x407c_71c7_1c71_c722);
+const CUBIC_SMALL: [f64; 3] = [
+    f64::from_bits(0x40bc_71c7_1c71_c722),
+    f64::from_bits(0x40e2_0000_0000_0000),
+    f64::from_bits(0x40fc_71c7_1c71_c722),
+];
 
 /// Sentinel for [`Flattener::open`] when no contour is open.
 const CLOSED: usize = usize::MAX;
@@ -736,6 +746,24 @@ mod tests {
             work,
             Some(4 * crate::raster::CROSSING * (1 + 16) + crate::raster::CROSSING)
         );
+    }
+
+    #[test]
+    fn gives_curves_at_each_piece_threshold_the_formulas_count() {
+        // Each threshold is the largest squared second difference of its
+        // count: the next f64 up takes one piece more.
+        let tolerance = TOLERANCE * f64::from(UNIT);
+        for (factor, one, small) in [(2.0, QUAD_ONE, QUAD_SMALL), (6.0, CUBIC_ONE, CUBIC_SMALL)] {
+            for (n, threshold) in [one, small[0], small[1], small[2]].into_iter().enumerate() {
+                let next = f64::from_bits(threshold.to_bits() + 1);
+                assert_eq!(Pieces::new(threshold, factor, tolerance).count, n + 1);
+                assert_eq!(Pieces::new(next, factor, tolerance).count, n + 2);
+                if n > 0 {
+                    assert_eq!(curve_pieces(threshold, small, factor).count, n + 1);
+                }
+                assert_eq!(curve_pieces(next, small, factor).count, n + 2);
+            }
+        }
     }
 
     #[test]
