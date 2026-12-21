@@ -257,6 +257,10 @@ pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
             break;
         }
     }
+    if buffer.successful && buffer.out_len != count {
+        // A letter's decomposition may hold marks where the text has none.
+        all_simple = false;
+    }
     buffer.sync();
 
     // Reorder marks.

@@ -21,8 +21,9 @@ use super::{Direction, Feature, Run, shape};
 /// 43–49, Thai KO KAI, MAI EK, NIKHAHIT, and SARA AA to 55–58, Khmer KA,
 /// E, COENG, and RO to 59–62, Myanmar KA, E, and I to 65–67, Telugu KA,
 /// RA, and the virama to 68–70, the Hebrew sheva, patah, and meteg to
-/// 72–74, and the Balinese vowel sign ULU to 75; glyphs 34–39, 50–54,
-/// 63–64, and 71 are unmapped, for substitutions.
+/// 72–74, the Balinese vowel signs ULU and TEDUNG to 75 and 76, and the
+/// Balinese letters LA LENGA and LA LENGA TEDUNG to 77 and 78; glyphs
+/// 34–39, 50–54, 63–64, and 71 are unmapped, for substitutions.
 const MAP: &[(u32, u16)] = &[
     (0x20, 27),
     (0x301, 28),
@@ -59,8 +60,11 @@ const MAP: &[(u32, u16)] = &[
     (0x5B7, 73),
     (0x5BD, 74),
     (0x1B36, 75),
+    (0x1B35, 76),
+    (0x1B0D, 77),
+    (0x1B0E, 78),
 ];
-const GLYPHS: u16 = 76;
+const GLYPHS: u16 = 79;
 
 /// The advance of `glyph`: 100 + 10 × its ID, so tests can tell glyphs
 /// apart by advance.
@@ -945,6 +949,14 @@ fn normalization_composes_where_the_face_has_the_composite() {
     // Marks reorder by combining class: the dot below (220) before the
     // acute (230); a, without a composite, keeps its marks.
     assert_eq!(glyphs(&run(&face, "a\u{301}\u{323}", &[])), [1, 29, 28]);
+}
+
+#[test]
+fn a_letter_without_marks_after_it_recomposes() {
+    // The Universal Shaping Engine decomposes LA LENGA TEDUNG to LA LENGA
+    // and the vowel sign TEDUNG, a mark, though the text holds none.
+    let shaped = run_in(&face(&[]), "\u{1B0E}", Script::Balinese, "", &[]);
+    assert_eq!(glyphs(&shaped), [78]);
 }
 
 #[test]
