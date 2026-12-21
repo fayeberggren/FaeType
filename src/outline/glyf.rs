@@ -1138,6 +1138,9 @@ impl SlotMap for &Mapping {
 }
 
 /// [`Sink`] writing `glyf` commands directly into reserved [`Pen`] slots.
+/// Each command is written with zero points, then its coordinates one by one:
+/// assigning it whole raises the `outline-glyf` budget row on x86-64 by 16 to
+/// 19 %.
 struct SlotSink<'a, M: SlotMap> {
     slots: std::slice::IterMut<'a, Command>,
     map: M,
