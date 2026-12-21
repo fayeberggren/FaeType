@@ -5,10 +5,11 @@
 //! it: each character's class ([`category`](mod@category)); cluster validation
 //! ([`machine`]), with dotted circles in broken clusters; the basic
 //! features one cluster at a time, recording the glyphs `rphf` and `pref`
-//! form; the reordering of reph and of pre-base glyphs after them; for
-//! the scripts that join, the topographical forms the Arabic shaper's
-//! joining states (`ArabicShaping.txt`) give; and the standard
-//! typographic features over the whole run.
+//! form; the reordering of reph and of pre-base glyphs after them; the
+//! topographical forms, which for the scripts that join the Arabic
+//! shaper's joining states (`ArabicShaping.txt`) give, and for the others
+//! the clusters' places in their words; and the standard typographic
+//! features over the whole run.
 
 pub mod category;
 pub mod machine;
@@ -28,15 +29,14 @@ pub const BASIC_FEATURES: [&[u8; 4]; 7] = [
     b"rkrf", b"abvf", b"blwf", b"half", b"pstf", b"vatu", b"cjct",
 ];
 
-/// The topographical features of the scripts that join, applied
-/// together.
+/// The topographical features, applied together.
 pub const TOPOGRAPHICAL_FEATURES: [&[u8; 4]; 4] = [b"isol", b"init", b"medi", b"fina"];
 
 /// The shaper's own standard typographic features, applied with the
 /// common ones over the whole run.
 pub const OTHER_FEATURES: [&[u8; 4]; 5] = [b"abvs", b"blws", b"haln", b"pres", b"psts"];
 
-/// Whether `script` joins as Arabic does (`Joining_Type` in
+/// Whether `script` joins by character, as Arabic does (`Joining_Type` in
 /// `ArabicShaping.txt`), taking topographical forms: Adlam, Chorasmian,
 /// Hanifi Rohingya, Mandaic, Manichaean, Mongolian, N'Ko, Old Uyghur,
 /// Phags-pa, Psalter Pahlavi, and Sogdian. O(1).
@@ -63,6 +63,11 @@ pub fn joins(script: Script) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct UniversalPlan {
     pub rphf: u32,
+    /// The topographical features, in the order of
+    /// [`TOPOGRAPHICAL_FEATURES`], for the forms of clusters: 0 in a script
+    /// that joins by character, for a feature the font lacks, and for one
+    /// asked for over the whole run.
+    pub forms: [u32; 4],
 }
 
 impl UniversalPlan {
@@ -70,8 +75,17 @@ impl UniversalPlan {
     /// features).
     pub fn new(plan: &Plan) -> UniversalPlan {
         use crate::tables::Tag;
+        let mask = |tag: &[u8; 4]| plan.one_mask(Tag::new(tag));
         UniversalPlan {
-            rphf: plan.one_mask(Tag::new(b"rphf")),
+            rphf: mask(b"rphf"),
+            forms: if joins(plan.script) {
+                [0; 4]
+            } else {
+                TOPOGRAPHICAL_FEATURES.map(|tag| match mask(tag) {
+                    mask if mask == plan.global_mask => 0,
+                    mask => mask,
+                })
+            },
         }
     }
 }
@@ -118,7 +132,7 @@ fn assign_forms(buffer: &mut Buffer, before: Option<Class>, after: Option<Class>
 }
 
 /// Sets each glyph's joining form and its feature mask, for the scripts
-/// that join (`assign_forms`), then its class. O(n log overrides).
+/// that join by character (`assign_forms`), then its class. O(n log overrides).
 pub fn setup_masks(plan: &Plan, buffer: &mut Buffer, before: Option<Class>, after: Option<Class>) {
     if joins(plan.script) {
         assign_forms(buffer, before, after);
@@ -170,8 +184,9 @@ pub fn starts_broken_syllable(text: &[u32]) -> bool {
 /// the shaper's: numbers them and marks each unsafe to break inside
 /// ([`syllable::setup`]); enables `rphf` on a repha, or on the first
 /// three glyphs of a cluster that starts with none, as the specification
-/// scopes it; and puts `circle` (when the face has a dotted circle) at the
-/// start of each broken cluster, after a leading repha
+/// scopes it; gives the clusters their forms (`topographical_forms`); and
+/// puts `circle` (when the face has a dotted circle) at the start of each
+/// broken cluster, after a leading repha
 /// ([`syllable::insert_dotted_circles`]). O(n).
 pub fn setup_syllables(plan: &UniversalPlan, t: &Tables, circle: Option<u16>, buffer: &mut Buffer) {
     let (first, clusters) = syllables(&buffer.info);
@@ -185,6 +200,7 @@ pub fn setup_syllables(plan: &UniversalPlan, t: &Tables, circle: Option<u16>, bu
         }
         start = end;
     }
+    topographical_forms(&plan.forms, buffer);
     if let Some(glyph) = circle {
         let circle = DottedCircle {
             glyph,
@@ -194,6 +210,62 @@ pub fn setup_syllables(plan: &UniversalPlan, t: &Tables, circle: Option<u16>, bu
             after: Some(Category::R as u8),
         };
         syllable::insert_dotted_circles(buffer, t, &circle);
+    }
+}
+
+/// Whether the cluster `infos` takes the form of its place in a word:
+/// symbols, hieroglyphs, characters outside any cluster, and the clusters
+/// on a generic base do not. O(1).
+fn takes_form(infos: &[GlyphInfo]) -> bool {
+    let lead = matches!(category(&infos[0]), Category::R | Category::CS);
+    let base = infos.get(usize::from(lead));
+    base.is_none_or(|base| category(base) != Category::GB)
+        && !matches!(
+            kind(&infos[0]),
+            Kind::Symbol | Kind::Hieroglyph | Kind::NonCluster
+        )
+}
+
+/// Gives each cluster its form's mask of `masks`, which are in the order
+/// of [`TOPOGRAPHICAL_FEATURES`], by its place among the clusters next to
+/// each other that take one ([`takes_form`]): the first `init`, the last
+/// `fina`, those between `medi`, and one alone `isol`. A ZWNJ in a
+/// cluster ends the word after it. The text between two clusters that
+/// join is no place to break. O(n).
+fn topographical_forms(masks: &[u32; 4], buffer: &mut Buffer) {
+    let every = masks.iter().fold(0, |every, mask| every | mask);
+    if every == 0 {
+        return;
+    }
+    let [isol, init, medi, fina] = *masks;
+    let give = |infos: &mut [GlyphInfo], mask: u32| {
+        for info in infos {
+            info.mask = info.mask & !every | mask;
+        }
+    };
+    // The start of the cluster before, when it joins this one, and
+    // whether it joins one before it.
+    let mut previous: Option<(usize, bool)> = None;
+    let mut start = 0;
+    for end in syllable::ends(buffer) {
+        let mut joined = None;
+        if takes_form(&buffer.info[start..end]) {
+            if let Some((from, joins)) = previous {
+                buffer.unsafe_to_break(from, end);
+                give(
+                    &mut buffer.info[from..start],
+                    if joins { medi } else { init },
+                );
+            }
+            let form = if previous.is_some() { fina } else { isol };
+            give(&mut buffer.info[start..end], form);
+            let ends_word = |info: &GlyphInfo| category(info) == Category::ZWNJ;
+            if !buffer.info[start..end].iter().any(ends_word) {
+                joined = Some((start, previous.is_some()));
+            }
+        }
+        previous = joined;
+        start = end;
     }
 }
 
@@ -434,7 +506,10 @@ mod tests {
         buffer
     }
 
-    const PLAN: UniversalPlan = UniversalPlan { rphf: 1 << 8 };
+    const PLAN: UniversalPlan = UniversalPlan {
+        rphf: 1 << 8,
+        forms: [1 << 9, 1 << 10, 1 << 11, 1 << 12],
+    };
 
     fn codepoints(buffer: &Buffer) -> Vec<u32> {
         buffer.info.iter().map(|info| info.codepoint).collect()
@@ -486,6 +561,34 @@ mod tests {
         // A run that starts with a lone mark starts broken.
         assert!(starts_broken_syllable(&[0x1B36, 0x1B13]));
         assert!(!starts_broken_syllable(&[0x1B13, 0x1B36]));
+    }
+
+    #[test]
+    fn clusters_take_the_forms_of_their_places() {
+        let forms = |codepoints: &[u32]| {
+            let mut buffer = classified(codepoints);
+            let (first, clusters) = syllables(&buffer.info);
+            syllable::setup(&mut buffer, first, &clusters);
+            topographical_forms(&PLAN.forms, &mut buffer);
+            let masks = buffer.info.iter().map(|info| {
+                let form = PLAN.forms.iter().position(|mask| info.mask & mask != 0);
+                form.map(|form| str::from_utf8(TOPOGRAPHICAL_FEATURES[form]).unwrap())
+            });
+            masks.collect::<Vec<Option<&str>>>()
+        };
+        let [isol, init, medi, fina] = ["isol", "init", "medi", "fina"].map(Some);
+        assert_eq!(forms(&[0x1B13, 0x1B38]), [isol, isol]);
+        assert_eq!(
+            forms(&[0x1B13, 0x1B38, 0x1B13, 0x1B13, 0x1B36]),
+            [init, init, medi, fina, fina]
+        );
+        // Punctuation, a space, and a generic base stand between words; a
+        // ZWNJ ends the one it stands in.
+        assert_eq!(
+            forms(&[0x1B13, 0x1B13, 0x1B5E, 0x1B13, 0x0020, 0x00A0, 0x1B13]),
+            [init, fina, None, isol, None, None, isol]
+        );
+        assert_eq!(forms(&[0x1B13, 0x200C, 0x1B13]), [isol, isol, isol]);
     }
 
     #[test]

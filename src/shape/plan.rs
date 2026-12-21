@@ -316,14 +316,14 @@ fn myanmar_features(builder: &mut Builder) {
 /// `rphf` and `pref` each alone, the glyphs each forms recorded for
 /// reordering; the orthographic unit shaping group `rkrf` … `cjct`
 /// together; reordering; the topographical features `isol`, `init`,
-/// `medi`, and `fina` together, for the scripts that join; then the
-/// standard typographic features with the common ones. The features up
-/// to the basic ones apply one cluster at a time; the topographical ones,
-/// whose forms the joining of neighbouring clusters gives, see across
-/// clusters, as each letter of a joining script is a cluster of its own.
+/// `medi`, and `fina` together; then the standard typographic features
+/// with the common ones. The features up to the basic ones apply one
+/// cluster at a time; the topographical ones, whose forms the joining of
+/// neighbouring clusters gives, see across clusters, as each letter of a
+/// joining script is a cluster of its own.
 /// `akhn`, `rphf`, `pref`, and the basic and standard typographic
 /// features of the shaper match ZWJ as a glyph. O(1).
-fn universal_features(builder: &mut Builder, joining: bool) {
+fn universal_features(builder: &mut Builder) {
     use super::universal::{BASIC_FEATURES, OTHER_FEATURES, TOPOGRAPHICAL_FEATURES};
     let cluster = fflag::PER_SYLLABLE;
     let joiner = fflag::MANUAL_ZWJ | fflag::PER_SYLLABLE;
@@ -341,12 +341,10 @@ fn universal_features(builder: &mut Builder, joining: bool) {
         builder.enable(tag, joiner, 1);
     }
     builder.pause_with(Pause::UniversalReorder);
-    if joining {
-        for tag in TOPOGRAPHICAL_FEATURES {
-            builder.add(tag, 0, 1);
-        }
-        builder.pause();
+    for tag in TOPOGRAPHICAL_FEATURES {
+        builder.add(tag, 0, 1);
     }
+    builder.pause();
     for tag in OTHER_FEATURES {
         builder.enable(tag, fflag::MANUAL_ZWJ, 1);
     }
@@ -740,7 +738,7 @@ pub fn build(
         Shaper::Khmer => khmer_features(&mut builder),
         Shaper::Myanmar => myanmar_features(&mut builder),
         Shaper::Universal => {
-            universal_features(&mut builder, super::universal::joins(key.script));
+            universal_features(&mut builder);
         }
         _ => {}
     }

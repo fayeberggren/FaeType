@@ -652,6 +652,8 @@ script falls back to:
   Sogdian. Their `isol`, `init`, `medi`, and `fina` forms come from joining
   states, as in the Arabic shaper. A Mongolian free variation selector takes
   its letter's form.
+- In every other USE script, a cluster takes those forms by its place in the
+  word, as HarfBuzz gives them.
 
 **Thai and Lao.**
 
