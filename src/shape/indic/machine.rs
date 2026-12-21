@@ -6,7 +6,7 @@
 //! match, the earlier kind first on a tie. Microsoft's specifications
 //! give the consonant, vowel, and standalone grammars ("Find next
 //! syllable in the input"); this grammar extends them as the conformance
-//! data requires: any number of half or subjoined consonants, up to four
+//! data requires: any number of half or subjoined consonants and of
 //! matras, ZWJ or ZWNJ before a syllable modifier, and symbols and broken
 //! clusters, which take marks without forming syllables.
 //!
@@ -21,7 +21,7 @@
 //! halant    = z? H (ZWJ N?)?
 //! matra     = z* (M | SM? MPst) N? H?
 //! modifiers = (z? SM SM? ZWNJ?)? A*
-//! rest      = (halant consonant)* CM? (halant | H ZWNJ | matra{0,4}) modifiers
+//! rest      = (halant consonant)* CM? (halant | H ZWNJ | matra*) modifiers
 //!
 //! consonant syllable = (Repha | CS)? consonant rest
 //! vowel syllable     = reph? V nukta (ZWJ | rest)
@@ -130,11 +130,7 @@ fn rest() -> Grammar {
     seq([
         star(seq([halant(), consonant()])),
         opt(one(&[Cm])),
-        alt([
-            halant(),
-            seq([one(&[H]), one(&[Zwnj])]),
-            seq([opt(matra()), opt(matra()), opt(matra()), opt(matra())]),
-        ]),
+        alt([halant(), seq([one(&[H]), one(&[Zwnj])]), star(matra())]),
         modifiers(),
     ])
 }
@@ -205,15 +201,13 @@ mod tests {
         let mut long = [C, H].repeat(33);
         long.extend([C, M]);
         assert_eq!(kinds(&long), [(68, Kind::Consonant)]);
+        // Any number of matras belong to it.
+        assert_eq!(kinds(&[C, M, M, M, M, M]), [(6, Kind::Consonant)]);
     }
 
     #[test]
     fn marks_without_a_base_are_broken_clusters() {
         assert_eq!(kinds(&[M]), [(1, Kind::Broken)]);
-        assert_eq!(
-            kinds(&[C, M, M, M, M, M]),
-            [(5, Kind::Consonant), (6, Kind::Broken)]
-        );
         assert_eq!(kinds(&[Sm, Sm]), [(2, Kind::Broken)]);
         // A reph without a base takes its marks as a broken cluster.
         assert_eq!(kinds(&[Ra, H, M]), [(3, Kind::Broken)]);
