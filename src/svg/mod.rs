@@ -50,7 +50,7 @@ use crate::paint::{self, Affine, Picture, Space};
 use crate::raster::Raster;
 use style::Context;
 use tree::{Attr, Kind, Tree};
-use units::{Axis, Length};
+use units::Axis;
 
 /// The caps on what one document may cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,23 +176,32 @@ impl SvgDocument {
     }
 
     /// The document's size in CSS pixels: the root's `width` and
-    /// `height`, a percentage or `auto` taking the `viewBox`'s, else 100.
-    /// O(a) for the root's a attributes.
+    /// `height`, a percentage of the `viewBox`'s. A side that is absent,
+    /// malformed, or not positive follows from the other by the
+    /// `viewBox`'s ratio, and takes the `viewBox`'s when neither side is
+    /// given; without a `viewBox`, 100 stands for its sides, which then
+    /// have no ratio. O(a) for the root's a attributes.
     pub fn size(&self) -> [f64; 2] {
         let root = &self.tree.nodes[0];
         let view_box = root.attribute(Attr::ViewBox).and_then(units::view_box);
-        let side = |attr: Attr, index: usize| -> f64 {
-            let fallback = view_box.map_or(100.0, |b| b[index + 2]);
-            match root.attribute(attr).and_then(units::length) {
-                Some(Length {
-                    unit: units::Unit::Percent,
-                    value,
-                }) => fallback * value / 100.0,
-                Some(length) if length.value > 0.0 => length.resolve(Axis::X, [0.0, 0.0]),
-                _ => fallback,
-            }
+        let natural = view_box.map_or([100.0; 2], |b| [b[2], b[3]]);
+        let side = |attr: Attr, axis: Axis| {
+            render::length(root, attr)
+                .map(|length| length.resolve(axis, natural))
+                .filter(|&v| v > 0.0)
         };
-        [side(Attr::Width, 0), side(Attr::Height, 1)]
+        let ratio = view_box
+            .filter(|b| b[2] > 0.0 && b[3] > 0.0)
+            .map(|b| b[3] / b[2]);
+        match (
+            side(Attr::Width, Axis::X),
+            side(Attr::Height, Axis::Y),
+            ratio,
+        ) {
+            (Some(width), None, Some(ratio)) => [width, width * ratio],
+            (None, Some(height), Some(ratio)) => [height / ratio, height],
+            (width, height, _) => [width.unwrap_or(natural[0]), height.unwrap_or(natural[1])],
+        }
     }
 
     /// Draws the document into the device pixels `area`, its CSS pixels

@@ -255,6 +255,35 @@ fn draws_arcs_and_round_shapes_as_cubics_within_the_rounding_of_their_points() {
 }
 
 #[test]
+fn sizes_the_document_by_its_view_box() {
+    let size = |attributes: &str| {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" {attributes}/>"#);
+        SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT)
+            .expect("the document parses")
+            .size()
+    };
+    for (sides, expected) in [
+        ("", [100.0, 200.0]),
+        (r#"width="50" height="50""#, [50.0, 50.0]),
+        // One side gives the other by the ratio.
+        (r#"width="50""#, [50.0, 100.0]),
+        (r#"height="50""#, [25.0, 50.0]),
+        (r#"width="50%""#, [50.0, 100.0]),
+        (r#"width="50" height="100%""#, [50.0, 200.0]),
+        (r#"width="50" height="tall""#, [50.0, 100.0]),
+        (r#"width="-50%" height="50""#, [25.0, 50.0]),
+    ] {
+        assert_eq!(
+            size(&format!(r#"viewBox="0 0 100 200" {sides}"#)),
+            expected,
+            "{sides}"
+        );
+    }
+    assert_eq!(size(r#"width="50""#), [50.0, 100.0]);
+    assert_eq!(size(r#"width="50%" height="30""#), [50.0, 30.0]);
+}
+
+#[test]
 fn fills_shapes_in_their_colours() {
     let p = draw(
         &doc(r##"<rect x="5" y="5" width="10" height="10" fill="#00ff00"/>"##),
