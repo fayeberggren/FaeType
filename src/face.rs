@@ -1006,9 +1006,9 @@ impl FaceInstance {
     /// The face's baselines for horizontal text in `script` at the
     /// instance and `size` device pixels per em ([`Baselines`]): from the
     /// `HorizAxis` record of the first of the script's OpenType tags that
-    /// `BASE` lists, else from its `DFLT` record, which gives coordinates
-    /// but not the dominant baseline. Without a record's default
-    /// baseline, the dominant one is the script's ([`dominant_baseline`]).
+    /// `BASE` lists, else from its `DFLT` record. The dominant baseline is
+    /// that record's default baseline, and without one the script's
+    /// ([`dominant_baseline`]).
     /// A CJK face's ideographic em box defaults to its `OS/2` typographic
     /// descender and ascender, moved by `MVAR`. O(as for
     /// [`FaceInstance::base`]) plus O(log s + log t + r) per baseline for
