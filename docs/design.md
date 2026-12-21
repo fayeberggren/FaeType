@@ -816,138 +816,210 @@ shaping.
 
 ## Paragraph layout
 
-1. **Itemise** by bidi level, script (common and inherited characters take the
-   surrounding script), presentation, face, and the style properties that
-   change shaping (font, size, weight, variations, features, and language).
-   A change of colour or decoration splits only the painted runs, so Arabic
-   joining, ligatures, and kerning continue across it, and a glyph that spans
-   such a change paints in the style of its first character. Each grapheme
-   cluster takes the first face, in its presentation's order of the fallback
-   chain, that covers all its code points in either its NFC or its NFD form,
-   so canonically equivalent text picks the same face. A cluster no face
-   covers takes the first face, in that order, that covers its base
-   character, else the chain's first face, which draws what it lacks as
-   `.notdef`. Every
-   `Default_Ignorable_Code_Point` (ZWJ, ZWNJ,
-   variation selectors, bidi marks and isolates, the soft hyphen, the word
-   joiner, CGJ, and tags) counts as covered by every face, and Unicode spaces
-   (`Zs`) by every face with U+0020, which draws them, except U+1680 OGHAM
-   SPACE MARK, which has a visible glyph, as in HarfBuzz's space fallback.
-   O(characters).
+Layout turns a paragraph and its styles into lines of placed glyphs. It takes
+five steps, each described below:
 
-   | Cluster (UTS #51 properties) | Presentation | Face order |
-   |---|---|---|
-   | An emoji ZWJ, modifier, flag, tag, or keycap sequence; an `Emoji` base followed by VS16 (U+FE0F); or an `Emoji_Presentation` base without VS15 (U+FE0E) | Emoji | Faces with colour glyphs (COLR, SVG, CBDT, sbix) in chain order, then the `emoji` alias's faces, then the rest of the chain |
-   | An `Emoji` base without `Emoji_Presentation` and without VS16, or an `Emoji` base followed by VS15 | Text | The span's first face and the faces without colour glyphs for the base, in chain order, then the rest, so a colour text font chosen first keeps its digits and symbols and an emoji font after it does not take them |
-   | Anything else | Text | Chain order |
+1. Itemise: split the text into runs that shape alike.
+2. Shape each item.
+3. Break the lines.
+4. Reorder and align each line.
+5. Hit-test: turn points into cursors and cursors into carets, on request.
 
-   A face's `cmap` format 14 entry for the base and selector picks the glyph,
-   both for shaping and for the colour test of the text order. A ZWJ
-   sequence that the chosen colour face does not ligate shapes as its
-   visible components with the joiners hidden, the fallback UTS #51
-   describes, and stays in one face. Each glyph run records its
-   presentation.
+| Term | Meaning |
+|---|---|
+| Bidi level | UAX #9's number for a character's direction in bidirectional text: even runs left to right, odd right to left |
+| L1, L2, X9 | Rules of UAX #9. L1 gives the white space that ends a line the paragraph's level, L2 reverses the runs of each level into the order they are drawn in, and X9 removes invisible direction characters |
+| Grapheme cluster | What a reader sees as one character, such as a letter with its accents or an emoji sequence (UAX #29) |
+| NFC, NFD | Unicode's composed and decomposed forms of the same text |
+| VS15, VS16 | The variation selectors U+FE0E and U+FE0F, which ask for a character's text or emoji form |
+| Item | A run of text that shapes as one |
 
-   A style names its faces as a chain of face instances, or as a family
-   list with a weight, width, slope, and variations that
-   [discovery](#discovery) resolves per script and presentation: its
-   chain is fallback's first three steps in rank order (the families, the
-   families the aliases add, and the Linux default), each face at the axis
-   values matching chose and then the style's variations; for emoji
-   presentation the default step, the `emoji` alias and Noto Color Emoji,
-   is the table's `emoji` alias's faces. A cluster that none of them
-   covers takes fallback's last step, any face that covers it, before the
-   face that covers its base. A family list's first face is the one
-   matching gives, else its chain's first, else the first face of the
-   collection that loads; with none, its text has no glyphs (see
-   [Failure modes](#failure-modes)).
-2. **Shape** each item with up to 5 code points of context on each side, as
-   HarfBuzz's pre- and post-context (`CONTEXT_LENGTH`): the context decides
-   Arabic joining and whether a leading mark gets a dotted circle across an
-   item boundary. Lookups see only the item's own glyphs, which suffices
-   because colour and decoration changes do not split items.
-3. **Break** lines greedily at UAX #14 opportunities, with dictionary breaks
-   for Thai, Lao, Khmer, and Myanmar, measuring advances from shaped runs. A
-   break at a glyph flagged unsafe to break, which shaping sets wherever a
-   substitution, ligature, joining form, or kerning pair spans the boundary,
-   as HarfBuzz's `UNSAFE_TO_BREAK` does, reshapes both pieces; elsewhere the
-   glyphs split as they are. A word wider than the line, which has no UAX #14
-   opportunity, breaks at grapheme boundaries, as CSS
-   `overflow-wrap: anywhere` does, so a line overflows only where one
-   grapheme cluster is wider than it. With a
-   line limit, the last line ends with an ellipsis, U+2026 from the fallback
-   chain, after the last grapheme cluster that fits, at the end of the
-   paragraph's own direction. No hyphenation. A layout keeps its shaped
-   items with sums over each paragraph's clusters (advance, content
-   reached, the last opportunity and the next mandatory break before and
-   after each), so a line's end is a binary search, O(lines × log
-   clusters), but a walk over its clusters to the first that overflows
-   where negative advances, which positioning can give, leave the content
-   reached before the line more than its width past its start;
-   re-breaking at another width, line limit, or alignment reshapes only
-   the pieces that a line now cuts at an unsafe break, and the ellipsis,
-   and gives the lines a new layout would.
-4. **Reorder and align** each line: its pieces cut into segments of one
-   bidi level, a cluster taking its first character's level after L1,
-   which the paragraph computes once (a line's end resets to the
-   paragraph's level only the clusters it ends with whose characters L1
-   all resets there: white space, isolate formatters, the characters X9
-   removes, and separators), reordered by L2 whole, a segment's clusters
-   reversed when its level is odd; apply alignment and justification at
-   opportunities chosen per cluster at shaping (CSS Text 3 word
-   separators, and boundaries next to block-script or wide characters),
-   and record line metrics. The white space that ends a line hangs past
-   its width where it surely ends the line after reordering, as CSS
-   Text 3 hangs spaces, tabs, and other space separators there: those L1
-   resets, and U+202F, of class CS, in an item at the paragraph's level;
-   above that level U+202F stays content, even where L2 leaves it at the
-   line's end. A line holds ranges of the layout's segments and glyph
-   runs, each a range of a shaping placed by its left edge, so breaking
-   allocates nothing per line but where it reshapes a piece, a line has
-   no opportunity that fits, or it ends with the ellipsis; a cluster's or
-   glyph's position comes from the shaping's sums of advances and the
-   opportunities before it when read, so placing a line costs per
-   segment and run, O(pieces + h + segments × levels + runs × (log
-   spans + log clusters)) for the h clusters that hang at its end, and
-   per cluster and per byte of the clusters that end it where the
-   paragraph's levels are not uniform; the line a line limit cuts walks
-   its clusters to the cut, and its pieces for each grapheme boundary it
-   tries.
+### Step 1: itemise
 
-   Runs of different scripts, faces, and sizes share a line by their
-   baselines, in OpenType `BASE`'s model, where one run of one script at
-   one size is dominant and the other runs align to the baselines it
-   defines. A paragraph's dominant run is its first item with a face and
-   a script other than Common, Inherited, and Unknown, else its first
-   item with a face; that face's baselines for that script at that size
-   (`FaceInstance::baselines`, [Tables](#tables)) are the paragraph's
-   baseline table. Each item's glyph origin sits where its own dominant
-   baseline (alphabetic, hanging, or the ideographic em box's bottom,
-   per script) meets the table's same baseline when both faces give it,
-   else where its alphabetic baseline meets the table's. A face gives
-   hanging and math baselines only through `BASE`, never CSS Inline 3's
-   fallback values (A.2), since a guess in one face against a font's
-   value in the other would move text by their difference. So runs whose
-   faces do not both give their dominant baseline, such as any run
-   between faces without `BASE` other than two CJK faces, which give
-   their ideographic em boxes through their typographic metrics, sit on
-   one alphabetic baseline, as CSS Inline 3's `dominant-baseline: auto`
-   sets all horizontal text, while a CJK or hanging run aligns by its own
-   baseline where both faces give it, across faces and sizes. A line's ascent and descent are those of its
-   pieces' faces, each moved by its item's shift, as CSS Inline 3 (5.3)
-   adjusts them for the dominant baseline's offset; its baseline is where
-   the dominant run's origins sit, and it records the table
-   (`Line::baselines`). O(items) per paragraph, plus one
-   `FaceInstance::baselines` per item.
-5. **Hit-test** a point to a cursor by binary search over lines, then a
-   walk over the line's clusters; a cursor to a caret rectangle, with
-   split carets at bidi boundaries. Inside a ligature that spans several
-   graphemes, carets come from `GDEF`'s `LigCaretList` (format 2 carets,
-   given as an outline point, divide equally too), else divide the
-   ligature's advance equally. O(log lines + clusters in the line), plus
-   O(b × s + g × (log l + c × r)) for the stops inside the cluster found,
-   of b bytes, s stops, and g glyphs, given l ligatures with carets, c
-   carets, and r regions of a caret's variation delta set.
+The text splits where one of these changes:
+
+- the bidi level;
+- the script, where common and inherited characters, such as punctuation, take
+  the surrounding script;
+- the presentation, emoji or text (below);
+- the face;
+- the style properties that change shaping: font, size, weight, variations,
+  features, and language.
+
+A change of colour or decoration splits only the painted runs, so Arabic
+joining, ligatures, and kerning continue across it. A glyph that spans such a
+change paints in the style of its first character. Itemising takes
+O(characters).
+
+**Presentation.** A cluster's UTS #51 properties decide whether it is drawn as
+emoji or as text, and so the order in which faces are tried for it:
+
+| Cluster | Presentation | Face order |
+|---|---|---|
+| An emoji ZWJ, modifier, flag, tag, or keycap sequence; an `Emoji` base followed by VS16; or an `Emoji_Presentation` base without VS15 | Emoji | 1. Faces with colour glyphs (COLR, SVG, CBDT, sbix), in chain order. 2. The faces of the `emoji` alias. 3. The rest of the chain |
+| An `Emoji` base without `Emoji_Presentation` and without VS16; or an `Emoji` base followed by VS15 | Text | 1. The span's first face and the faces without colour glyphs for the base, in chain order. 2. The rest. So a colour text font chosen first keeps its digits and symbols, and an emoji font after it does not take them |
+| Anything else | Text | Chain order |
+
+- A face's `cmap` format 14 entry for the base and selector picks the glyph,
+  both for shaping and for the colour test of the text order.
+- A ZWJ sequence that the chosen colour face has no ligature for shapes as its
+  visible components with the joiners hidden, the fallback that UTS #51
+  describes, and stays in one face.
+- Each glyph run records its presentation.
+
+**The face of a cluster.** Each grapheme cluster takes the first of these:
+
+1. The first face, in its presentation's order, that covers all its code
+   points in either its NFC or its NFD form. So canonically equivalent text
+   picks the same face.
+2. The first face, in that order, that covers its base character.
+3. The chain's first face, which draws what it lacks as `.notdef`.
+
+Some characters count as covered without a glyph of their own:
+
+| Characters | Counted as covered by |
+|---|---|
+| Every `Default_Ignorable_Code_Point`: ZWJ, ZWNJ, variation selectors, bidi marks and isolates, the soft hyphen, the word joiner, CGJ, and tag characters | Every face |
+| Unicode spaces (`Zs`), except U+1680 OGHAM SPACE MARK, which has a visible glyph | Every face with U+0020, which draws them, as in HarfBuzz's space fallback |
+
+**The chain.** A style names its faces in one of two ways:
+
+- as a chain of face instances;
+- as a family list with a weight, width, slope, and variations, which
+  [discovery](#discovery) resolves per script and presentation.
+
+The chain of a family list is made from discovery's
+[fallback](#discovery) steps:
+
+- Its first three steps, in rank order: the families, the families that the
+  aliases add, and the Linux default. Each face is at the axis values that
+  matching chose, then at the style's variations.
+- For emoji presentation, the default step, which is the `emoji` alias and
+  Noto Color Emoji, gives the faces that the table above calls the `emoji`
+  alias's.
+- A cluster that none of them covers takes the last step, any face that covers
+  it, before the face that covers its base.
+
+A family list's first face is the one that matching gives, else its chain's
+first, else the first face of the collection that loads. With none, its text
+has no glyphs (see [Failure modes](#failure-modes)).
+
+### Step 2: shape
+
+Each item is shaped with up to 5 code points of context on each side, as
+HarfBuzz's pre- and post-context (`CONTEXT_LENGTH`). The context decides
+Arabic joining, and whether a leading mark gets a dotted circle across an item
+boundary. Lookups see only the item's own glyphs. That suffices, because
+changes of colour and decoration do not split items.
+
+### Step 3: break lines
+
+Lines break greedily at the opportunities of UAX #14, with dictionary breaks
+for Thai, Lao, Khmer, and Myanmar, whose words have no spaces between them.
+Advances come from the shaped runs.
+
+| Case | What happens |
+|---|---|
+| The break falls at a glyph flagged unsafe to break | Both pieces are shaped again. Shaping sets the flag wherever a substitution, ligature, joining form, or kerning pair spans the boundary, as HarfBuzz's `UNSAFE_TO_BREAK` |
+| The break falls elsewhere | The glyphs split as they are |
+| A word is wider than the line, and so has no opportunity in it | It breaks at grapheme boundaries, as with CSS `overflow-wrap: anywhere`. So a line overflows only where one grapheme cluster is wider than it |
+| The layout has a line limit, and the text goes on past it | The last line ends with an ellipsis, U+2026 from the fallback chain, after the last grapheme cluster that fits, at the end of the paragraph's own direction |
+
+Words are not hyphenated.
+
+A layout keeps its shaped items, with sums over each paragraph's clusters: the
+advance, the content reached, and the last opportunity and the next mandatory
+break before and after each.
+
+- **Finding a line's end** is a binary search over them, O(lines × log
+  clusters). Positioning can give negative advances. Where these leave the
+  content reached before a line more than the line's width past its start, the
+  search is a walk over its clusters to the first that overflows.
+- **Breaking again** at another width, line limit, or alignment gives the lines
+  that a new layout would. It shapes only the ellipsis and the pieces that a
+  line now cuts at an unsafe break.
+
+### Step 4: reorder and align
+
+**Reordering.** Each line's pieces are cut into segments of one bidi level.
+L2 reorders the segments whole, and a segment's clusters are reversed when its
+level is odd.
+
+A cluster takes its first character's level after L1, which the paragraph
+computes once. At a line's end, L1 gives the paragraph's level only to the
+clusters that end the line and whose characters it resets all: white space,
+isolate formatters, the characters that X9 removes, and separators.
+
+**Alignment.** Alignment and justification apply next. Justification widens the
+opportunities that shaping chose per cluster: CSS Text 3's word separators, and
+the boundaries next to block-script or wide characters. Line metrics are
+recorded.
+
+**Hanging white space.** The white space that ends a line hangs past its width,
+as CSS Text 3 hangs spaces, tabs, and other space separators there, where it is
+sure to end the line after reordering too:
+
+- the characters that L1 resets;
+- U+202F, the narrow no-break space, of bidi class CS, in an item at the
+  paragraph's level. Above that level it stays content, even where L2 leaves
+  it at the line's end.
+
+**Baselines.** Runs of different scripts, faces, and sizes share a line by
+their baselines, in OpenType `BASE`'s model: one run of one script at one size
+is dominant, and the other runs align to the baselines it defines.
+
+- A paragraph's dominant run is its first item with a face and a script other
+  than Common, Inherited, and Unknown, else its first item with a face.
+- That face's baselines for that script at that size
+  (`FaceInstance::baselines`, [`BASE`](#base-baselines)) are the paragraph's
+  baseline table.
+- Each item's own dominant baseline is alphabetic, hanging, or the ideographic
+  em box's bottom, by its script. When both faces give that baseline, the
+  item's glyph origin sits where it meets the table's same baseline. Otherwise
+  it sits where the item's alphabetic baseline meets the table's.
+- A face gives hanging and math baselines only through `BASE`, never through
+  the fallback values of CSS Inline 3 (A.2). A guess in one face against a
+  font's value in the other would move text by their difference.
+
+| Runs | Sit on |
+|---|---|
+| Whose faces do not both give the item's dominant baseline, such as any run between faces without `BASE` | One alphabetic baseline, as CSS Inline 3's `dominant-baseline: auto` sets all horizontal text |
+| CJK or hanging, where both faces give the baseline. Two CJK faces without `BASE` do, as their typographic metrics give their ideographic em boxes | Their own baseline, across faces and sizes |
+
+A line's ascent and descent are those of its pieces' faces, each moved by its
+item's shift, as CSS Inline 3 (5.3) adjusts them for the dominant baseline's
+offset. The line's baseline is where the dominant run's origins sit, and the
+line records the table (`Line::baselines`). This takes O(items) per paragraph,
+plus one `FaceInstance::baselines` per item.
+
+**Cost.** A line holds ranges of the layout's segments and glyph runs, each a
+range of a shaping placed by its left edge. The position of a cluster or glyph
+is worked out when read, from the shaping's sums of advances and the
+opportunities before it. So a line allocates nothing, except where it reshapes
+a piece, has no opportunity that fits, or ends with the ellipsis.
+
+Placing a line costs per segment and run, O(pieces + h + segments × levels +
+runs × (log spans + log clusters)), for the h clusters that hang at its end.
+Where the paragraph's levels are not uniform, it also costs per cluster and per
+byte of the clusters that end the line. The line that a line limit cuts walks
+its clusters to the cut, and its pieces for each grapheme boundary it tries.
+
+### Step 5: hit-test
+
+| From | To | How |
+|---|---|---|
+| A point | A cursor, a place in the text | A binary search over the lines, then a walk over the line's clusters |
+| A cursor | A caret, the rectangle that shows it | One rectangle, or two (split carets) at a boundary between directions |
+
+Inside a ligature that spans several graphemes, the carets come from the
+`LigCaretList` of `GDEF`. Without one, they divide the ligature's advance
+equally, as they do for carets of format 2, which are given as an outline
+point.
+
+The cost is O(log lines + clusters in the line), plus O(b × s + g × (log l +
+c × r)) for the stops inside the cluster found. The cluster has b bytes, s
+stops, and g glyphs. The font gives l ligatures with carets, a ligature c
+carets, and a caret's variation delta set r regions.
 
 ## Discovery
 
