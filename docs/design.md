@@ -67,7 +67,7 @@ measures itself against.
 | [Atlas](#atlas) | Entry keys, packing, page eviction | O(shelves in class) per entry |
 | [Shared cache](#shared-cache) | Coverage shared between processes, optional | O(log entries) per lookup |
 | [Stroker](#stroker) | Centre-line paths turned into fill outlines | O(flattened segments + join and cap segments) |
-| [Colour glyphs](#colour-glyphs) | A font's colour drawings, in the formats COLRv1, COLRv0, SVG-in-OpenType, CBDT/CBLC, and sbix, and its monochrome bitmaps, in EBDT/EBLC. All are named after their tables | Per format |
+| [Colour glyphs](#colour-glyphs) | A font's colour drawings, in the formats COLRv1, COLRv0, SVG-in-OpenType, CBDT/CBLC, and sbix, and its black-and-white and greyscale bitmaps, in EBDT/EBLC. All are named after their tables | Per format |
 | [Paint pipeline](#paint-pipeline) | Colour pictures from COLR and SVG, drawn on the CPU | O(paint operations × covered pixels) |
 | [SVG](#svg) | Parser, style resolution, renderer on the path renderer | O(elements + rasterised area) |
 | [Unicode](#unicode) | Character properties, normalisation, case, segmentation, bidirectional text | O(n) per algorithm |
