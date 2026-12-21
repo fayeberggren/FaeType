@@ -160,9 +160,11 @@ impl GlyphCache {
     /// outlines and the strike holds the glyph, else from its outline. A
     /// colour glyph past a limit draws that coverage, logging one line;
     /// one whose bitmap records all fail without an outline draws
-    /// `.notdef`'s, under `.notdef`'s key; one that paints nothing draws
-    /// nothing; and the cache remembers each such fallback by the glyph's
-    /// coverage key, at most `FALLBACKS` of them, so its picture is not
+    /// `.notdef`'s colour bitmap under the glyph's own colour key, or
+    /// without one `.notdef`'s coverage under `.notdef`'s key; one that
+    /// paints nothing draws nothing; and the cache remembers each fallback
+    /// to coverage or to nothing by the glyph's coverage key, at most
+    /// `FALLBACKS` of them, so its picture is not
     /// attempted again meanwhile. A hostile face ([`Face::strain`]) draws
     /// `.notdef`'s coverage in place of each glyph the cache does not
     /// already hold, under `.notdef`'s key. A bitmap is placed at the

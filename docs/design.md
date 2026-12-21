@@ -2062,7 +2062,7 @@ On a miss it draws the first of these that the glyph has:
 |---|---|
 | Of a hostile face ([Face strain](#face-strain)), on a miss | `.notdef`'s coverage, under `.notdef`'s key. An outline reported before the face turned hostile, which then draws `.notdef` in its place, is given as strips and takes no entry under its own key |
 | Colour, over a limit | Its coverage, the EBDT bitmap or the outline as above, under its own coverage key. One line is logged |
-| Colour, whose bitmaps all fail, without an outline | `.notdef`'s colour bitmap under its own colour key, else `.notdef`'s coverage under `.notdef`'s key |
+| Colour, whose bitmaps all fail, without an outline | `.notdef`'s colour bitmap under the glyph's own colour key, else `.notdef`'s coverage under `.notdef`'s key |
 | That paints nothing | Nothing |
 | A picture or bitmap past 256 px a side, or drawn while every page of its kind is full and used this frame | An image of its drawn size, kept as below |
 | An outline past an entry's size | [Sparse strips](#sparse-strips), each frame |
