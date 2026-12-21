@@ -339,6 +339,8 @@ and y coordinates. A composite glyph places other glyphs, its components:
   bearings and advances, are kept for variations. The outline moves so that
   its left phantom point lies at x = 0, as HarfBuzz draws it.
 - Instructions are skipped by their length field.
+- `VARC` is not read, so its variable composites, which HarfBuzz draws, are
+  left out.
 
 **CFF and CFF2.** An interpreter reads each glyph's charstring, a list of
 drawing operators:
@@ -353,7 +355,8 @@ It collects stem hints (`hstem`, `vstem`, `hintmask`) for
 [grid fitting](#grid-fitting) and skips `cntrmask`. It composes accented glyphs
 from a base glyph and an accent, which four extra operands of `endchar` name
 (`seac` in Type 1 fonts). It evaluates `blend` against the instance's region
-scalars.
+scalars. A CFF charstring that ends without `endchar` draws what it holds, as
+FreeType draws it, where HarfBuzz draws nothing.
 
 In CFF alone, as CFF2 removes them, it evaluates the arithmetic, storage, and
 conditional operators of Adobe Technical Note 5177, such as `add`, `put`, and
@@ -586,7 +589,9 @@ script falls back to:
   `medi`, `fina`), by joining states from Unicode's `ArabicShaping.txt`.
 - The Syriac letter Alaph takes `fin2` or `fin3` by Unicode's rules S2 and S3,
   after any non-joining character.
-- Modifier combining marks (MCM) move to the front of their mark sequence.
+- Modifier combining marks (MCM) move to the front of their mark sequence, by
+  `Modifier_Combining_Mark` of Unicode 18. HarfBuzz's list lacks three of its
+  characters: U+10EF4, U+10EF6, and U+10EF9.
 - `stch` stretches a mark, such as the Syriac Abbreviation Mark, over the text
   it encloses. A mark wider than its text is centred over it.
 
@@ -729,8 +734,12 @@ two, even with `kern` asked for, as in HarfBuzz. A face shaped through `morx`
 follows its script's shaper here too, though `morx` replaces that shaper in
 step 3.
 
-HarfBuzz bounds a colour glyph by its bitmap or `COLR` paint before its
-outline, where FæType takes the outline alone.
+HarfBuzz's bounds for these marks differ from FæType's in three ways:
+
+- A colour glyph's come from its bitmap or `COLR` paint before its outline.
+- An accented CFF glyph's leave out a part that is flat in one axis.
+- A CFF outline's fractional steps are summed in double precision, not single,
+  which can move a bound, rounded outward, by a unit.
 
 ### Checks on `GSUB` and `GPOS`
 
@@ -789,7 +798,8 @@ full here too:
 | Operations | 65.536 × the run's input length, never less than 524.288 nor more than 1.073.741.823 |
 
 At the glyph or operation limit no further lookup applies, and each glyph stays
-as the lookups so far left it.
+as the lookups so far left it. HarfBuzz drops what the lookup it stopped in
+wrote.
 
 A range of more than 255 glyphs is not flagged unsafe to break, as in HarfBuzz.
 HarfBuzz also leaves out short ranges after a lookup has lengthened the run,
