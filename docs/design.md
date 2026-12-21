@@ -586,8 +586,8 @@ script falls back to:
 
 **Hebrew.**
 
-- When the font has no `mark` feature, letters and points compose into the
-  presentation forms, single characters for a letter with its point.
+- When `GPOS` applies no `mark` feature to the run, letters and points compose
+  into the presentation forms, single characters for a letter with its point.
 - After the mark sort, a meteg or below mark (classes 22 and 220) moves when
   it comes right after a sheva or hiriq (10, 14) that follows a patah or
   qamats (17, 18). It moves before the sheva or hiriq and keeps its class, as

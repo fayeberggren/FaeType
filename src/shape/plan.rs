@@ -493,8 +493,8 @@ pub struct Plan {
     pub indic: Option<super::indic::IndicPlan>,
     /// The Universal Shaping Engine's data, for its plans.
     pub universal: Option<super::universal::UniversalPlan>,
-    /// Whether `GSUB` or `GPOS` has a `mark` feature for the language
-    /// system.
+    /// Whether `GPOS` positions the run and `GSUB` or `GPOS` has a `mark`
+    /// feature for the language system.
     pub has_gpos_mark: bool,
     /// The feature flags of each `morx` chain, when `morx` applies.
     pub morx_flags: Vec<u32>,
@@ -1015,8 +1015,6 @@ pub fn build(
     if plan.shaper == Shaper::Universal {
         plan.universal = Some(super::universal::UniversalPlan::new(&plan));
     }
-    plan.has_gpos_mark = plan.one_mask(Tag::new(b"mark")) != 0;
-
     // Who positions: GPOS, else kern, else the fallbacks.
     let has_gpos_kern = plan.feature_index(GPOS, Tag::new(b"kern")).is_some();
     // The Hebrew shaper positions by `GPOS` only when `GPOS` has the
@@ -1024,6 +1022,7 @@ pub fn build(
     let disable_gpos =
         plan.shaper == Shaper::Hebrew && plan.chosen_script[GPOS] != Some(Tag::new(b"hebr"));
     plan.apply_gpos = tables[GPOS].is_some() && !disable_gpos;
+    plan.has_gpos_mark = plan.apply_gpos && plan.one_mask(Tag::new(b"mark")) != 0;
     if (!has_gpos_kern || !plan.apply_gpos) && has_kern {
         plan.apply_kern = script_fallback_position;
     }

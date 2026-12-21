@@ -1105,11 +1105,14 @@ fn hebrew_composes_presentation_forms_without_mark_positioning() {
     let shaped = run_in(&plain, "\u{5E9}\u{5C1}", Script::Latin, "", &[]);
     assert_eq!(glyphs(&shaped), [40, 41]);
     // A `mark` feature, even without lookups, keeps the letter and its
-    // point apart for `GPOS` to place, in visual order right to left.
-    let gpos = layout_table(&[(b"mark", &[])], &[], &[]);
-    let marked = face(&[(b"GPOS", gpos)]);
-    let shaped = run_in(&marked, "\u{5E9}\u{5C1}", Script::Hebrew, "", &[]);
-    assert_eq!(glyphs(&shaped), [41, 40]);
+    // point apart for `GPOS` to place, in visual order right to left, but
+    // not in a `GPOS` without the `hebr` script, which positions nothing.
+    for (script, expected) in [(b"hebr", &[41, 40][..]), (b"latn", &[42])] {
+        let gpos = layout_table_for(script, &[(b"mark", &[])], &[], &[]);
+        let marked = face(&[(b"GPOS", gpos)]);
+        let shaped = run_in(&marked, "\u{5E9}\u{5C1}", Script::Hebrew, "", &[]);
+        assert_eq!(glyphs(&shaped), expected);
+    }
 }
 
 #[test]
