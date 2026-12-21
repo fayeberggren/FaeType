@@ -24,14 +24,14 @@
 
 use std::sync::Arc;
 
-use super::render::{Compiler, State, bbox_units};
+use super::render::{Compiler, State, bbox_units, map_rect};
 use super::style::{self, Paint};
 use super::tree::{Attr, Kind};
 use super::units::{self, Axis, Length};
 use super::{Error, MAX_REFERENCES};
 use crate::paint::{
-    self, Color, ColorLine, Extend, Group, IDENTITY, ImagePaint, Interpolation, Linear, MAX_SIDE,
-    Mode, Op, Radial, Space, Stop, multiply,
+    self, Color, ColorLine, Extend, Group, IDENTITY, Image, ImagePaint, Interpolation, Linear,
+    MAX_SIDE, Mode, Op, Radial, Space, Stop, multiply,
 };
 use crate::raster::Raster;
 
@@ -398,16 +398,23 @@ impl Compiler<'_> {
         let m = multiply(&state.transform, &pattern_transform);
         let sx = m[0].hypot(m[1]);
         let sy = m[2].hypot(m[3]);
-        let side = f64::from(MAX_SIDE);
-        let iw = (tw * sx).ceil().clamp(1.0, side);
-        let ih = (th * sy).ceil().clamp(1.0, side);
-        if !(iw.is_finite() && ih.is_finite()) {
+        if !((tw * sx).is_finite() && (th * sy).is_finite()) {
             return Ok(Server::Nothing);
         }
+        // The tiles the picture shows, counted from this one's corner.
+        let shown = self.area.zip(paint::invert(&m)).map(|(area, inverse)| {
+            let [x0, y0, x1, y1] = map_rect(area, &inverse);
+            [
+                [(x0 - tx) / tw, (x1 - tx) / tw],
+                [(y0 - ty) / th, (y1 - ty) / th],
+            ]
+        });
+        let columns = Window::new(tw * sx, shown.map(|s| s[0]));
+        let rows = Window::new(th * sy, shown.map(|s| s[1]));
         if !self.enter(node)? {
             return Ok(Server::Nothing);
         }
-        let to_image = [iw / tw, 0.0, 0.0, ih / th, 0.0, 0.0];
+        let to_image = [columns.tile / tw, 0.0, 0.0, rows.tile / th, 0.0, 0.0];
         let viewport = match view_box {
             Some(b) => [b[2], b[3]],
             None => state.viewport,
@@ -416,40 +423,142 @@ impl Compiler<'_> {
             transform: multiply(&to_image, &content),
             viewport,
         };
-        let pattern_style = self.tree_style(children_of);
-        let compiled = self.separately(|c| {
-            if opacity < 1.0 {
-                c.emit(Op::Push(Group {
-                    opacity,
-                    mode: Mode::SourceOver,
-                    clip: None,
-                    filter: None,
-                }))?;
-            }
-            c.children(children_of, &pattern_style, &tile_state)?;
-            if opacity < 1.0 {
-                c.emit(Op::Pop)?;
-            }
-            Ok(())
-        });
+        let image = self.tiles(children_of, opacity, &tile_state, [&columns, &rows]);
         self.leave();
-        let (ops, ()) = compiled?;
-        let area = Raster {
-            x: 0,
-            y: 0,
-            width: iw as u32,
-            height: ih as u32,
-        };
-        let image = paint::execute_image(&ops, area, Space::Srgb, self.size, &mut self.work)?;
+        let image = image?;
         self.image_bytes += (image.width() as u64) * (image.height() as u64) * 4;
         if self.image_bytes > paint::MEMORY {
             return Err(Error::Paint(paint::Error::Memory));
         }
-        let transform = multiply(&m, &[tw / iw, 0.0, 0.0, th / ih, tx, ty]);
+        let (sx, sy) = (tw / columns.tile, th / rows.tile);
+        let x = tx + columns.before * tw + columns.start * sx;
+        let y = ty + rows.before * th + rows.start * sy;
         Ok(Server::Paint(paint::Paint::Image(ImagePaint {
             image: Arc::new(image),
-            transform,
+            transform: multiply(&m, &[sx, 0.0, 0.0, sy, x, y]),
             extend: Extend::Repeat,
         })))
+    }
+
+    /// The image of a pattern's tiles within the windows `columns` and
+    /// `rows`, each the children of `node` drawn at `opacity` under
+    /// `state` from its corner. O(the children's compilation and drawing
+    /// for each tile, and the image's pixels).
+    fn tiles(
+        &mut self,
+        node: usize,
+        opacity: f32,
+        state: &State,
+        [columns, rows]: [&Window; 2],
+    ) -> Result<Image, Error> {
+        let style = self.tree_style(node);
+        let (width, height) = (columns.pixels as u32, rows.pixels as u32);
+        let mut parts = Vec::new();
+        let outer = self.area;
+        for (y, [top, bottom]) in rows.tiles() {
+            for (x, [left, right]) in columns.tiles() {
+                let state = State {
+                    transform: multiply(&[1.0, 0.0, 0.0, 1.0, x, y], &state.transform),
+                    viewport: state.viewport,
+                };
+                self.area = Some([left, top, right, bottom]);
+                let (ops, ()) = self.separately(|c| {
+                    if opacity < 1.0 {
+                        c.emit(Op::Push(Group {
+                            opacity,
+                            mode: Mode::SourceOver,
+                            clip: None,
+                            filter: None,
+                        }))?;
+                    }
+                    c.children(node, &style, &state)?;
+                    if opacity < 1.0 {
+                        c.emit(Op::Pop)?;
+                    }
+                    Ok(())
+                })?;
+                let area = Raster {
+                    x: left as i32,
+                    y: top as i32,
+                    width: (right - left) as u32,
+                    height: (bottom - top) as u32,
+                };
+                let part =
+                    paint::execute_image(&ops, area, Space::Srgb, self.size, &mut self.work)?;
+                parts.push((area, part));
+            }
+        }
+        self.area = outer;
+        if parts.len() == 1 {
+            return Ok(parts.remove(0).1);
+        }
+        let mut pixels = vec![0; 4 * width as usize * height as usize];
+        for (area, part) in parts {
+            let rows = part.pixels().chunks_exact(4 * area.width as usize);
+            for (y, row) in (area.y as usize..).zip(rows) {
+                let at = 4 * (y * width as usize + area.x as usize);
+                pixels[at..at + row.len()].copy_from_slice(row);
+            }
+        }
+        Image::new(width, height, pixels).ok_or(Error::Paint(paint::Error::Size))
+    }
+}
+
+/// The pixels a pattern's image holds along one axis of the plane its
+/// tiles fill: a whole tile, which repeats, or of a tile past [`MAX_SIDE`]
+/// the part of the plane that shows.
+struct Window {
+    /// The pixels a tile takes, whole, so that tiles meet between pixels.
+    tile: f64,
+    /// The tiles before the one the window is counted from.
+    before: f64,
+    /// The first pixel, from that tile's corner, and how many.
+    start: f64,
+    pixels: f64,
+}
+
+impl Window {
+    /// The window of a tile that takes `size` pixels at the scale it draws
+    /// at, of which the range `shown`, in tiles, shows, when known. A tile
+    /// past [`MAX_SIDE`] of which more shows than fits, or past 2⁴⁰ pixels,
+    /// whose own a double places to 2⁻¹², takes the pixels that fit. O(1).
+    fn new(size: f64, shown: Option<[f64; 2]>) -> Window {
+        let side = f64::from(MAX_SIDE);
+        let tile = size.ceil().max(1.0);
+        if tile > side
+            && tile <= (1u64 << 40) as f64
+            && let Some([from, to]) = shown
+            && (0.0..1.0).contains(&(to - from))
+        {
+            // A pixel more on either side, which interpolation reads, and
+            // the two its ends round to.
+            let tile = tile.min(((side - 4.0) / (to - from)).floor());
+            let before = from.floor();
+            let start = ((from - before) * tile).floor() - 1.0;
+            let pixels = ((to - before) * tile).ceil() + 1.0 - start;
+            return Window {
+                tile,
+                before,
+                start,
+                pixels,
+            };
+        }
+        let tile = tile.min(side);
+        Window {
+            tile,
+            before: 0.0,
+            start: 0.0,
+            pixels: tile,
+        }
+    }
+
+    /// The pixel each tile in the window starts at, which may lie before
+    /// the window, and the pixels of the window it takes. O(t) for t
+    /// tiles, at most three.
+    fn tiles(&self) -> impl Iterator<Item = (f64, [f64; 2])> {
+        let first = (self.start / self.tile).floor() * self.tile - self.start;
+        std::iter::successors(Some(first), |at| Some(at + self.tile))
+            .take_while(|&at| at < self.pixels)
+            .map(|at| (at, [at.max(0.0), (at + self.tile).min(self.pixels)]))
     }
 }

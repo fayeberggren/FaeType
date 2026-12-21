@@ -665,6 +665,73 @@ fn pattern_tiles_meet_without_seams_between_pixels() {
 }
 
 #[test]
+fn pattern_tiles_past_the_image_limit_draw_at_their_scale() {
+    // Tiles 1.000 units square at 100 pixels a unit, whose corners meet at
+    // the picture's centre: a square at each tile's first corner, and one
+    // at its last corner that lies half a unit past it.
+    let pattern = |transform: &str, opacity: f32| {
+        draw(
+            &doc(&format!(
+                r##"<g transform="translate(10 10) {transform} scale(100)">
+                      <pattern id="p" patternUnits="userSpaceOnUse" width="1000" height="1000">
+                        <rect width=".05" height=".05" fill="#ff0000"/>
+                        <rect x="999.95" y="999.95" width=".5" height=".5" fill="#0000ff"/>
+                      </pattern>
+                      <rect x="-1" y="-1" width="2" height="2" fill="url(#p)"
+                        fill-opacity="{opacity}"/></g>"##
+            )),
+            20,
+            20,
+        )
+    };
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    let p = pattern("", 1.0);
+    for y in 0..20 {
+        for x in 0..20 {
+            let expected = match (x, y) {
+                (5..10, 5..10) => blue,
+                (10..15, 10..15) => red,
+                _ => [0; 4],
+            };
+            assert_eq!(at(&p, x, y), expected, "({x}, {y})");
+        }
+    }
+    let p = pattern("rotate(90)", 0.5);
+    let alpha = [(7, 7), (12, 7), (7, 12), (12, 12)].map(|(x, y)| at(&p, x, y)[3]);
+    assert_eq!(alpha, [0, 128, 128, 0]);
+    // So do tiles far along the plane, farther than a double places.
+    for (x, scale) in [("-1e12", 100.0), ("1e19", 100.0), ("1e300", 1.0)] {
+        let p = draw(
+            &doc(&format!(
+                r##"<g transform="scale({scale})"><pattern id="p" x="{x}" width="5000"
+                      height="5000" patternUnits="userSpaceOnUse">
+                      <rect width="5000" height="5000" fill="#0000ff"/></pattern>
+                    <rect width="20" height="20" fill="url(#p)"/></g>"##
+            )),
+            20,
+            20,
+        );
+        assert_eq!(at(&p, 10, 10), blue, "at {x}, {scale} pixels a unit");
+    }
+    // Under a filter the region it reads shows, which may lie past the
+    // picture: the square at the corner, moved in from 30 pixels left.
+    let p = draw(
+        &doc(
+            r##"<pattern id="p" patternUnits="userSpaceOnUse" x="-30" width="5000" height="5000">
+                 <rect width="5" height="5" fill="#ff0000"/></pattern>
+               <filter id="f" x="0" y="0" width="1" height="1"><feOffset dx="40"/></filter>
+               <rect x="-40" width="60" height="20" fill="url(#p)" filter="url(#f)"/>"##,
+        ),
+        20,
+        20,
+    );
+    assert_eq!(
+        [9, 10, 14, 15].map(|x| at(&p, x, 2)),
+        [[0; 4], red, red, [0; 4]]
+    );
+}
+
+#[test]
 fn spread_methods_repeat_the_whole_gradient_vector() {
     // Stops inside the vector: red up to 0,4, blue from 0,6, over 10 pixels.
     let gradient = |method: &str, stops: &str| {
@@ -1214,7 +1281,12 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             opentype: false,
             reads_foreground: Default::default(),
         };
-        let root = render::Root::Document;
+        let root = render::Root::Document(Raster {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 20,
+        });
         let (compiled, spent) = render::compile(
             &document,
             &context,

@@ -265,7 +265,7 @@ impl SvgDocument {
         };
         let viewport = f64::from(area.width) * f64::from(area.height);
         let size = area.width.max(area.height) as f32;
-        let root = render::Root::Document;
+        let root = render::Root::Document(area);
         let (compiled, spent) =
             render::compile(self, &context, root, transform, viewport, size, strokes);
         *work = spent.work;

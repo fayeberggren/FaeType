@@ -193,6 +193,10 @@ impl Image {
         self.height
     }
 
+    pub(crate) fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
     fn bytes(&self) -> u64 {
         self.pixels.len() as u64
     }

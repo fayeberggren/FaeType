@@ -38,7 +38,7 @@ use crate::overlap;
 use crate::paint::{
     self, Affine, Group, IDENTITY, Image, MaskKind, Mode, Op, Shape, apply, multiply,
 };
-use crate::raster::{FillRule, UNIT};
+use crate::raster::{FillRule, Raster, UNIT};
 use crate::stroke::{self, StrokeStyle};
 
 /// What a unit of a stroke's work ([`stroke::stroke`]) counts against
@@ -56,8 +56,9 @@ const STROKE_UNIT: u64 = 16;
 /// What a compilation starts from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Root {
-    /// The root `svg` element, its viewport its own size.
-    Document,
+    /// The root `svg` element, its viewport its own size, for a picture of
+    /// these device pixels.
+    Document(Raster),
     /// An element drawn as a `use` of it in the root's coordinate system,
     /// the root's viewport this many units square, as SVG-in-OpenType
     /// draws a glyph.
@@ -146,6 +147,10 @@ pub(super) struct Compiler<'a> {
     pub decoding: u64,
     /// The device area filters regions are measured against.
     pub viewport_area: f64,
+    /// The pixels the content compiled now draws into: the picture's, the
+    /// region's of the filter around it, or its pattern image's; `None`
+    /// for a glyph's picture, whose pixels its content decides.
+    pub area: Option<[f64; 4]>,
     /// The size the picture draws at, whose fill-work and picture limits
     /// its pattern tiles and filtered images take too
     /// ([`paint::max_fill_work`], [`paint::max_work`]).
@@ -198,6 +203,7 @@ pub(super) fn compile(
         work: 0,
         decoding: 0,
         viewport_area,
+        area: None,
         size,
         bboxes: HashMap::new(),
         measuring: Vec::new(),
@@ -215,7 +221,10 @@ pub(super) fn compile(
         return (Ok(empty), Spent::default());
     }
     let extent = match root {
-        Root::Document => {
+        Root::Document(area) => {
+            let (x, y) = (f64::from(area.x), f64::from(area.y));
+            let (width, height) = (f64::from(area.width), f64::from(area.height));
+            compiler.area = Some([x, y, x + width, y + height]);
             let size = document.size();
             compiler.root(&style, transform, size, |c, style, state| {
                 c.composite(0, style, state, None, |c, state| {
@@ -1243,9 +1252,9 @@ impl<'a> Compiler<'a> {
                 self.filtered_image(&effects.filters, scaled, *scale, m, content)?
             }
             None => {
-                self.open_filters(&effects.filters)?;
+                let area = self.open_filters(&effects.filters)?;
                 let extent = content(self, state)?;
-                self.close_filters(&effects.filters, extent)?
+                self.close_filters(&effects.filters, area, extent)?
             }
         };
         self.apply_effects(*effects, extent)
@@ -1349,9 +1358,9 @@ impl<'a> Compiler<'a> {
         })))
     }
 
-    /// Opens a group for each of `filters`, the last outermost. O(f) for
-    /// f filters.
-    fn open_filters(&mut self, filters: &[Arc<paint::Filter>]) -> Result<(), Error> {
+    /// Opens a group for each of `filters`, the last outermost, and gives
+    /// the pixels the content around them draws into. O(f) for f filters.
+    fn open_filters(&mut self, filters: &[Arc<paint::Filter>]) -> Result<Option<[f64; 4]>, Error> {
         for filter in filters.iter().rev() {
             self.emit(Op::Push(Group {
                 opacity: 1.0,
@@ -1360,26 +1369,27 @@ impl<'a> Compiler<'a> {
                 filter: Some(filter.clone()),
             }))?;
         }
-        Ok(())
+        let area = self.area;
+        if let Some(filter) = filters.first() {
+            self.area = Some(filter.region.map(f64::from));
+        }
+        Ok(area)
     }
 
-    /// Closes the groups [`Self::open_filters`] opened around content
-    /// painting `extent`, which then paints the last filter's region.
-    /// O(f) for f filters.
+    /// Closes the groups [`Self::open_filters`] opened, giving `area`,
+    /// around content painting `extent`, which then paints the last
+    /// filter's region. O(f) for f filters.
     fn close_filters(
         &mut self,
         filters: &[Arc<paint::Filter>],
+        area: Option<[f64; 4]>,
         mut extent: Extent,
     ) -> Result<Extent, Error> {
+        self.area = area;
         for filter in filters {
             self.emit(Op::Pop)?;
             let [x0, y0, x1, y1] = filter.region;
-            extent = (x1 > x0 && y1 > y0).then_some([
-                f64::from(x0),
-                f64::from(y0),
-                f64::from(x1),
-                f64::from(y1),
-            ]);
+            extent = (x1 > x0 && y1 > y0).then_some(filter.region.map(f64::from));
         }
         Ok(extent)
     }
@@ -1471,9 +1481,9 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         }
         let (ops, _) = self.separately(|c| {
-            c.open_filters(filters)?;
+            let area = c.open_filters(filters)?;
             let extent = content(c, filter_state)?;
-            c.close_filters(filters, extent)
+            c.close_filters(filters, area, extent)
         })?;
         self.draw_filtered(&ops, [x0, y0, x1, y1], scale, m)
     }
@@ -1489,7 +1499,7 @@ impl<'a> Compiler<'a> {
         m: &Affine,
     ) -> Result<Extent, Error> {
         let [x0, y0, x1, y1] = region;
-        let area = crate::raster::Raster {
+        let area = Raster {
             x: x0,
             y: y0,
             width: (i64::from(x1) - i64::from(x0)) as u32,
