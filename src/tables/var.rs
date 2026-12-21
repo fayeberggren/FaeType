@@ -183,32 +183,52 @@ impl<'a> Avar<'a> {
 }
 
 /// `value` through a segment map of `from`, `to` pairs, as HarfBuzz maps
-/// it: outside the first and last mappings and on a mapping, shifted by
-/// its offset, else interpolated and rounded. O(m) for m mappings.
+/// it: on a mapping its `to`, before the first and past the last shifted
+/// as they are, else interpolated and rounded. Fonts repeat a `from`
+/// value, though OpenType forbids it: of three such mappings the middle
+/// one holds at that value, and of another number the one next to the
+/// segment towards the default, or at the default the one that moves it
+/// least. A second mapping of −1 or 1 at its end of the map replaces the
+/// identity mapping there. O(m) for m mappings.
 fn segment_map(map: &[u8], value: i32) -> i32 {
+    let at = |at: usize| i32::from(i16::from_be_bytes([map[at], map[at + 1]]));
+    let from = |index: usize| at(4 * index);
+    let to = |index: usize| at(4 * index + 2);
     let count = map.len() / 4;
-    let from = |index: usize| i32::from(i16::from_be_bytes([map[4 * index], map[4 * index + 1]]));
-    let to = |index: usize| i32::from(i16::from_be_bytes([map[4 * index + 2], map[4 * index + 3]]));
-    match count {
-        0 => return value,
-        1 => return value - from(0) + to(0),
-        _ => {}
+    if count == 0 {
+        return value;
     }
-    if value <= from(0) {
-        return value - from(0) + to(0);
+    let (mut start, mut end) = (0, count);
+    if count > 1 {
+        if [from(0), to(0), from(1)] == [-ONE; 3] {
+            start += 1;
+        }
+        if [from(count - 2), from(count - 1), to(count - 1)] == [ONE; 3] {
+            end -= 1;
+        }
     }
-    let mut i = 1;
-    while i < count - 1 && value > from(i) {
-        i += 1;
+    if let Some(first) = (start..end).find(|&i| from(i) == value) {
+        let last = (first + 1..end)
+            .take_while(|&i| from(i) == value)
+            .last()
+            .unwrap_or(first);
+        return to(if last == first + 2 {
+            first + 1
+        } else if value < 0 || value == 0 && to(last).abs() <= to(first).abs() {
+            last
+        } else {
+            first
+        });
     }
-    if value >= from(i) {
-        return value - from(i) + to(i);
+    let next = (start..end).find(|&i| value < from(i)).unwrap_or(end);
+    if next == start || next == end {
+        let nearest = next.min(end - 1);
+        return value - from(nearest) + to(nearest);
     }
-    if from(i - 1) == from(i) {
-        return to(i - 1);
-    }
-    let span = (to(i) - to(i - 1)) as f32 * (value - from(i - 1)) as f32;
-    super::round(to(i - 1) as f32 + span / (from(i) - from(i - 1)) as f32) as i32
+    let previous = next - 1;
+    let rise = (to(next) - to(previous)) as f32 * (value - from(previous)) as f32;
+    let run = (from(next) - from(previous)) as f32;
+    super::round(to(previous) as f32 + rise / run) as i32
 }
 
 /// The delta-set index of `index` in a delta-set index map, as
@@ -737,6 +757,52 @@ pub mod tests {
         assert_eq!(segment_map(&map, -8192), -8192);
         assert_eq!(segment_map(&[], 77), 77);
         assert_eq!(segment_map(&pairs(&[(0, 100)]), 50), 150);
+    }
+
+    #[test]
+    fn maps_through_repeated_avar_mappings_as_harfbuzz_does() {
+        let map = |pairs: &[[f32; 2]], value: f32| {
+            let map: Vec<u8> = pairs
+                .iter()
+                .flatten()
+                .flat_map(|pair| ((pair * 16384.0) as i16).to_be_bytes())
+                .collect();
+            segment_map(&map, (value * ONE as f32) as i32) as f32 / ONE as f32
+        };
+        let (start, end) = ([-1.0, -1.0], [1.0, 1.0]);
+        // Of three mappings of one coordinate the middle one holds there,
+        // and the segment on either side runs to the nearest.
+        let three = [
+            start,
+            [0.0, 0.0],
+            [0.5, 0.25],
+            [0.5, 0.375],
+            [0.5, 0.75],
+            end,
+        ];
+        assert_eq!(map(&three, 0.5), 0.375);
+        assert_eq!(map(&three, 0.25), 0.125);
+        assert_eq!(map(&three, 0.75), 0.875);
+        // Of two, the one towards the default.
+        let two = [
+            start,
+            [-0.5, -0.75],
+            [-0.5, -0.25],
+            [0.0, 0.0],
+            [0.5, 0.25],
+            [0.5, 0.75],
+            end,
+        ];
+        assert_eq!(map(&two, -0.5), -0.25);
+        assert_eq!(map(&two, 0.5), 0.25);
+        // At the default, the one that moves it least.
+        assert_eq!(map(&[start, [0.0, -0.25], [0.0, 0.125], end], 0.0), 0.125);
+        assert_eq!(map(&[start, [0.0, -0.125], [0.0, 0.25], end], 0.0), -0.125);
+        // A second mapping of −1 or 1 replaces the identity at its end.
+        let ends = [start, [-1.0, -0.5], [0.0, 0.0], [1.0, 0.5], end];
+        assert_eq!(map(&ends, -1.0), -0.5);
+        assert_eq!(map(&ends, 1.0), 0.5);
+        assert_eq!(map(&ends, 0.5), 0.25);
     }
 
     #[test]
