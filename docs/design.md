@@ -47,7 +47,7 @@ configuration.
 | Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and the style properties that change shaping; colour and decoration changes that split only glyph runs; styles by face chain or by family list through discovery; breaking with the line limit and its ellipsis; re-breaking from cached runs; reordering, alignment, justification, hit-testing, carets; runs aligned by their dominant baselines through `BASE`; `ParagraphLayout`, `Style`, `StyleSpan` |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` |
 | Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` |
-| Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, which match the CPU executor bit for bit on the test corpus on an AMD Radeon RX 9070 XT and have run on no other device, the overlap test |
+| Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, which match the CPU executor bit for bit in the SPIR-V interpreter and have not run on a device, the overlap test |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans, and drawing them into a caller's buffer on the CPU (`Tiling::draw`) |
 | SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; the lines kernel in AVX2, SSE4.2, and NEON; compile-time SIMD helpers for coordinate rounding (`round_pack_f64x2`) and CFF one-byte operand decoding (`cff_decode_1b_8`); each matches its scalar reference bit for bit, NEON on a Cortex-A76 (RK3588S) |
 | Atlas | `atlas` | `GlyphCache`: keys for filled and stroked paths, coverage and colour glyphs, SVG pictures, and pictures by image; packing; eviction; glyphs drawn in their face's order of preference (`glyph`, `outline`); images kept beside the pages within a budget (`find_image`, `insert_image`) |
@@ -1478,9 +1478,8 @@ rows count beyond their names:
   ([Testing](testing.md#run-the-gpu-kernels-on-a-device)) record the same
   plans on a real GPU's compute-only queue, each batch only after the
   interpreter has run it to its end without an out-of-bounds access, and
-  match the same cells and coverage bit for bit: on an AMD Radeon RX 9070 XT
-  (RADV 26.3.2, Linux 7.3.8), all 180 batches, 7.553 jobs, with no kernel log
-  message; no other device has run them.
+  compare the same cells and coverage bit for bit. The present kernels have
+  not run on a device.
 - **Atlas:** COLRv1, COLRv0, SVG-in-OpenType, CBDT, and sbix glyphs of
   hand-built faces, at four phases and at their strikes' sizes and scaled,
   and EBDT bitmaps, draw through the atlas into entries, when inserted and
