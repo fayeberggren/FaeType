@@ -746,9 +746,7 @@ fn sse_store_start(out: &mut [u8], bytes: __m128i) {
     let len = out.len();
     if len >= 8 {
         let out: &mut [u8; 8] = (&mut out[..8]).try_into().expect("8 bytes");
-        // As a double, the bytes the two branches of a step store stay in
-        // a vector register where LLVM merges the stores, not moved through
-        // a general one; the store keeps every bit.
+        // Stored as one `f64`, whose store keeps every bit.
         let bytes = _mm_cvtsd_f64(_mm_castsi128_pd(bytes));
         // SAFETY: `out` is 8 writable bytes, and the unaligned write takes
         // any alignment.

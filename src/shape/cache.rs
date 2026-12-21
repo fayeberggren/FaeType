@@ -55,8 +55,7 @@ impl Key {
     /// The key's window around `run` ([`Key::window`]) if the key may be
     /// the run's of `fields` ([`fields`]) in `instance`: all but bytes
     /// compared, with the instance shared, as a clone of the key's is.
-    /// Makes no call, so a probe that compares it keeps its values in
-    /// registers. O(1).
+    /// O(1).
     fn fit(&self, instance: &FaceInstance, run: &Run, fields: u64) -> Option<Range<usize>> {
         let fits = self.fields == fields && self.instance.address() == instance.address();
         if fits { self.window(run) } else { None }
@@ -65,11 +64,9 @@ impl Key {
     /// Whether the key's bytes are those of `run`'s text in `window`, of
     /// its language, and of `features`, for a key that fits it
     /// ([`Key::fit`]). The text is compared through [`same_bytes`], the
-    /// language, as short as tags mostly are, a byte at a time, where a
-    /// call to the C library's comparison costs more, and the features one
-    /// by one, as a call to the slices' comparison would make a hit keep
-    /// its values on the stack around it. O(t + f) for the t bytes of the
-    /// text and language and f features.
+    /// language, mostly a short tag, a byte at a time, and the features one
+    /// by one. O(t + f) for the t bytes of the text and language and f
+    /// features.
     #[inline(always)]
     fn same_bytes(&self, run: &Run, window: Range<usize>, features: &[Feature]) -> bool {
         let mut language = self.language.bytes().zip(run.language.bytes());
@@ -254,9 +251,8 @@ impl ShapeCache {
     /// [`ShapeCache::shape`] of a run of `hash` that the first key fitting
     /// it with its instance shared ([`Key::fit`]) does not match, if any:
     /// a hit on an equal instance not shared, a hit past a fitting key
-    /// whose bytes differ, or a miss. Out of line, so that a hit on a
-    /// shared instance keeps none of its values. O(as for [`shape`]) plus
-    /// O(t) for the t bytes of the key, and O(PROBES + c) per run dropped.
+    /// whose bytes differ, or a miss. O(as for [`shape`]) plus O(t) for the
+    /// t bytes of the key, and O(PROBES + c) per run dropped.
     #[cold]
     #[inline(never)]
     fn find_or_shape(

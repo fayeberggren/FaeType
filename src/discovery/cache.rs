@@ -234,10 +234,9 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
 /// half. The product's carries make how a changed word moves the state
 /// depend on the data, so no change of several words cancels out for
 /// every payload. It detects corruption, not a crafted file; the decoder
-/// checks every value either way. It reads four words a loop step, which
-/// saves a move a word at x86-64-v2, whose multiplication keeps its
-/// operands in fixed registers: about four instructions per 8 bytes there
-/// and at x86-64-v3. O(n) for n bytes.
+/// checks every value either way. At four words a loop step it retires
+/// about four instructions per 8 bytes, at x86-64-v2 and at x86-64-v3.
+/// O(n) for n bytes.
 pub(crate) fn checksum(payload: &[u8]) -> u64 {
     let step = |state: u64, word: u64| {
         let product = u128::from(state ^ word) * 0x9e37_79b9_7f4a_7c15;
@@ -644,17 +643,15 @@ fn read_record(
     })
 }
 
-/// Whether any byte of `bytes` is zero: whether their least is, found by
-/// a fold without an early exit, which the compiler vectorises (with
-/// rustc 1.100, 32 bytes a loop step at x86-64-v2 and 128 at x86-64-v3).
-/// O(n) for n bytes.
+/// Whether any byte of `bytes` is zero: whether their least is. It reads
+/// every byte, whether or not an earlier one is zero. O(n) for n bytes.
 fn has_zero_byte(bytes: &[u8]) -> bool {
     bytes.iter().fold(u8::MAX, |least, &byte| least.min(byte)) == 0
 }
 
 /// Whether any byte of `bytes` is one of `targets`: whether the least of
-/// the bytes xored with either target is zero, a fold vectorised as
-/// [`has_zero_byte`]'s is. O(n) for n bytes.
+/// the bytes xored with either target is zero, over every byte as in
+/// [`has_zero_byte`]. O(n) for n bytes.
 fn holds_either(bytes: &[u8], targets: [u8; 2]) -> bool {
     let [a, b] = targets;
     let least = |least: u8, &byte: &u8| least.min(byte ^ a).min(byte ^ b);
@@ -787,7 +784,7 @@ mod tests {
     use super::*;
 
     /// Both scans find a target at every place in every length to 300
-    /// bytes, through the vectorised loop and the steps after it.
+    /// bytes.
     #[test]
     fn scans_find_a_target_anywhere() {
         for length in 0..300 {

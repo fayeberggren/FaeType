@@ -244,9 +244,9 @@ pub fn curve_extrema(
 /// between the on-curve points around its control point, and no such
 /// quadratic's root, computed as `curve_extrema` computes it, lies
 /// strictly between 0 and 1. Where `curve_extrema` finds no root, a zero
-/// denominator, the quotient is infinite or NaN and lies outside too. The
-/// roots are computed for every point at once, an on-curve point's passed
-/// over, which the compiler vectorises. O(n) for its n points.
+/// denominator, the quotient is infinite or NaN and lies outside too. An
+/// on-curve point's root is computed too, and passed over. O(n) for its n
+/// points.
 fn possible_extremum(ys: &[f32], on: &[bool]) -> bool {
     let n = on.len();
     let mut paired = !on[n - 1] & !on[0];

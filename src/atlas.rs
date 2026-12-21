@@ -190,8 +190,7 @@ impl Key {
     /// their path, stroke, or instance differ in it. The hash folds the
     /// fields' word with the path's, stroke's, or instance's own hash or
     /// the picture's ID, so keys of two variants may share it, which costs
-    /// a comparison. Inlined, so a find takes the fields straight from the
-    /// key. O(1).
+    /// a comparison. O(1).
     #[inline(always)]
     fn lookup(&self, seed: &Seed) -> (u64, [u64; 2]) {
         let (own, fields, shared) = match self {
@@ -231,8 +230,7 @@ impl Key {
     }
 
     /// The hash under `seed` of a key compared whole: its fields and its
-    /// face instance's own hash or its document's address. Out of line, so the lookup of a key with
-    /// an identity keeps its few instructions. O(1).
+    /// face instance's own hash or its document's address. O(1).
     #[inline(never)]
     fn compared_hash(&self, seed: &Seed) -> u64 {
         let mut mix = seed.mix();
@@ -406,10 +404,8 @@ impl GlyphCache {
 
     /// [`GlyphCache::find`] of a key of `hash` that no entry holds with its
     /// path, stroke, or face instance shared, or that is compared whole: an
-    /// equal one, or a miss. Out of line, so that finding a key an entry
-    /// shares, as a clone of the inserted key does, compares words and
-    /// makes no call. O(k) for comparing the
-    /// key with each of the boundedly many entries of its hash.
+    /// equal one, or a miss. O(k) for comparing the key with each of the
+    /// boundedly many entries of its hash.
     #[cold]
     #[inline(never)]
     fn find_equal(&mut self, hash: u64, key: &Key) -> Option<Slot> {

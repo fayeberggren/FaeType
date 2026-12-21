@@ -517,8 +517,7 @@ fn remove_first(values: &mut [f32], len: usize) -> usize {
     len - 1
 }
 
-/// Converts a 16.16 fixed-point operand (`255`) to `f32`. Cold path kept out
-/// of line from the main interpreter loop. O(1).
+/// Converts a 16.16 fixed-point operand (`255`) to `f32`. O(1).
 #[cold]
 #[inline(never)]
 fn decode_fixed(bytes: [u8; 4]) -> f32 {
@@ -526,16 +525,14 @@ fn decode_fixed(bytes: [u8; 4]) -> f32 {
 }
 
 /// Converts a non-1-byte `blend` operand count to `usize`, clamping negative
-/// values to 0. Cold path kept out of line from the main interpreter loop.
-/// O(1).
+/// values to 0. O(1).
 #[cold]
 #[inline(never)]
 fn blend_count_f32(raw: f32) -> usize {
     raw.max(0.0) as usize
 }
 
-/// Converts a `vsindex` operand to `u16`, clamping to `0..=65535`. Cold path
-/// kept out of line from the main interpreter loop. O(1).
+/// Converts a `vsindex` operand to `u16`, clamping to `0..=65535`. O(1).
 #[cold]
 #[inline(never)]
 fn vsindex_f32(raw: f32) -> u16 {
@@ -855,9 +852,7 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
     }
 
     /// Executes a `blend` operator of `n` values on `values[..stack_len]`,
-    /// returning the updated `(stack_len, rem)`. Out of line so `run_inner`
-    /// keeps variation blending isolated from the main decode loop.
-    /// O(n × k) for k regions.
+    /// returning the updated `(stack_len, rem)`. O(n × k) for k regions.
     #[inline(never)]
     fn do_blend(
         &mut self,

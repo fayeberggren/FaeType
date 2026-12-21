@@ -1127,8 +1127,8 @@ fn meet(a: P, b: P, c: P, d: P) -> bool {
         && crosses(a, b, c, d)
 }
 
-/// Whether the segments from `a` to `b` and from `c` to `d` cross or touch,
-/// with the collinear/touching endpoint fallback out of line. O(1).
+/// Whether the segments from `a` to `b` and from `c` to `d` cross or touch.
+/// O(1).
 #[inline(always)]
 fn crosses(a: P, b: P, c: P, d: P) -> bool {
     let (ax, ay) = (i64::from(a[0]), i64::from(a[1]));

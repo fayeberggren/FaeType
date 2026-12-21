@@ -566,10 +566,9 @@ impl Rasterizer {
     /// and how it fills; `None` once its lines' walks pass `limit` or its
     /// tiling could pass the scratch a band takes. It tiles only where
     /// strips may count less, and where bands within `limit` stay within it
-    /// counting the most hits the strips could bin. Kept out of line,
-    /// so that the band path's loop compiles as it would alone. O(p +
-    /// min(l, limit) + h + s) for p points, l lines, h tile rows they
-    /// cross, and s strips and spans.
+    /// counting the most hits the strips could bin. O(p + min(l, limit) +
+    /// h + s) for p points, l lines, h tile rows they cross, and s strips
+    /// and spans.
     #[inline(never)]
     fn count_strips(
         &mut self,

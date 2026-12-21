@@ -222,9 +222,7 @@ impl<'a> Coverage<'a> {
 
     /// The coverage index of `glyph`, `None` when it is not covered or the
     /// table is malformed: [`layout::coverage`]'s binary search, probe for
-    /// probe. The search takes the coverage's fields as arguments, so a
-    /// lookup inlined into another crate passes them in registers rather
-    /// than copying the coverage to memory. O(log c) for c entries.
+    /// probe. O(log c) for c entries.
     #[inline]
     fn index(&self, glyph: u16) -> Option<u16> {
         if self.ranges {
@@ -321,9 +319,8 @@ impl Scale<'_> {
     }
 
     /// The delta, in font units, of the device table at `offset` of
-    /// `base`, 0 past its end. Cold, out of the lookups' line: device
-    /// tables are rare, none in Latin Modern Math's `MATH` table and 4 in
-    /// STIX Two Math's. O(r).
+    /// `base`, 0 past its end. Cold, since device tables are rare: none in
+    /// Latin Modern Math's `MATH` table and 4 in STIX Two Math's. O(r).
     #[cold]
     fn device(self, base: &[u8], offset: u16) -> f32 {
         base.get(usize::from(offset)..).map_or(0.0, |device| {

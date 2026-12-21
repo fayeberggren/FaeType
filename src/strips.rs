@@ -142,8 +142,7 @@ impl Grid {
 /// index, growing both as they fill; returns the number of hits. O(l + h)
 /// for l lines and h hits.
 fn bin(lines: &[Line], grid: Grid, hits: &mut Vec<Hit>, clips: &mut Vec<Walk>) -> usize {
-    // With the tile's side, one of the two, a constant, its shifts take
-    // no register.
+    // The tile's side is one of the two.
     let within = if grid.shift == SUPERSAMPLED_TILE_SHIFT {
         bin_within::<SUPERSAMPLED_TILE_SHIFT>
     } else {
@@ -307,8 +306,7 @@ fn cross<const SHIFT: u32>(
     };
     // First where it enters each row, relative to the row's top, and the
     // exact x there: the first row at its top end or the raster's top,
-    // each after it at its top. The divisions, kept apart from writing
-    // the hits, leave both loops few values to hold.
+    // each after it at its top. The hits are written after.
     let top = first << SHIFT;
     let (y, (x, r)) = if top > ya {
         (top, x_at(xa, ya, xb, yb, top))
@@ -788,8 +786,7 @@ fn radix_sort(
         if buckets[digit(&from[0])] as usize == n {
             continue;
         }
-        // Each count becomes the sum of those before it, in fours, which
-        // the compiler unrolls.
+        // Each count becomes the sum of those before it, in fours.
         let mut sum = 0;
         let mut fours = buckets[used].chunks_exact_mut(4);
         for four in &mut fours {

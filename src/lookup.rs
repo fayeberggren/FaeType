@@ -154,9 +154,8 @@ const FACTOR: u32 = 0x9E37_79B9;
 /// powers of [`FACTOR`]⁴, the sums then joined; then a vector a step, the
 /// last overlapping the one before when the length is not a multiple of
 /// 16; of fewer than 16, one vector of two words ([`tail`]). A step adds
-/// each vector times the power it reaches, which the step then raises, so
-/// that its sums stay in place: a 64-byte step is its loads, four
-/// multiply-adds, and a multiply. No byte is read twice at one place of a
+/// each vector times the power it reaches, which the step then raises: a
+/// 64-byte step is its loads, four multiply-adds, and a multiply. No byte is read twice at one place of a
 /// vector, where a change of its top bit would add 2³¹ times an odd power
 /// twice, which cancels; so every vector read has a power of its own, by
 /// which a change of one of its bytes stays a change, and with the length,
@@ -178,8 +177,7 @@ const FACTOR: u32 = 0x9E37_79B9;
 /// Texts of fewer than 16 bytes keep every byte ([`tail`]) and never
 /// collide so.
 ///
-/// Inline in every caller, as a call would make a cache's lookup keep its
-/// values on the stack around it. O(n) for n bytes.
+/// O(n) for n bytes.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
 fn neon_polynomial(bytes: &[u8]) -> [u64; 2] {
@@ -257,10 +255,7 @@ pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 /// when the length is not a multiple of the step, each step's differences
 /// ORed into one vector that is tested once, at the end, as equal keys, a
 /// cache hit's, must be read whole anyway; fewer than 16 bytes as two
-/// words ([`tail`]) each. Inline in every caller, as a call would make a
-/// cache's lookup keep its values on the stack around it, and so without
-/// `#[target_feature]`, which would leave inlining to the compiler. O(n)
-/// for n bytes.
+/// words ([`tail`]) each. O(n) for n bytes.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
 fn same_bytes_neon(a: &[u8], b: &[u8]) -> bool {
@@ -376,8 +371,7 @@ impl Mix {
 
     /// Folds in `bytes` and their length: through `crc32c` on x86-64 with
     /// SSE4.2, as a polynomial (`neon_polynomial`) on AArch64 with NEON,
-    /// else through folds (`Mix::fold_bytes`). Inline, so that a caller's
-    /// hash keeps its state in registers. O(n) for n bytes.
+    /// else through folds (`Mix::fold_bytes`). O(n) for n bytes.
     #[inline(always)]
     pub fn bytes(&mut self, bytes: &[u8]) {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]

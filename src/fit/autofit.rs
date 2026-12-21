@@ -247,8 +247,8 @@ fn area_and_bounds(points: &Points) -> (f32, Option<(f32, f32)>) {
 }
 
 /// How each step of a contour of `x` and `y` runs ([`step`]) into `ways`,
-/// from each point to the next, then from the last to the first, in a
-/// loop the compiler vectorises. O(n) for its n points.
+/// from each point to the next, then from the last to the first. O(n) for
+/// its n points.
 fn steps(x: &[f32], y: &[f32], ways: &mut Vec<i8>) {
     ways.clear();
     ways.resize(x.len(), 0);
