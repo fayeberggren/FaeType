@@ -30,7 +30,7 @@ where they first appear.
 | Em | The square a font's glyphs are designed on, `unitsPerEm` font units a side. A font size is the size the em is drawn at |
 | px per em, ppem | The em's size in device pixels |
 | Origin and advance | The point a glyph is placed by, and the distance from it to the next glyph's |
-| Baseline | The line that glyphs' origins sit on |
+| Baseline | A line that a script's letters stand on or hang from. The alphabetic one, on which Latin letters stand, is normally at the height of the glyph origin |
 | Script | A writing system, such as Latin or Devanagari |
 | Mark | A character drawn on or around a base character, such as an accent or a vowel sign |
 | Shaping | Turning a run of characters into placed glyphs: joining letters, forming ligatures, placing marks, and kerning, which adjusts the space between two glyphs |
@@ -443,6 +443,7 @@ Shaping takes five steps, each described below:
 | Term | Meaning |
 |---|---|
 | Lookup | One list of a font's layout rules. A `GSUB` lookup replaces glyphs, and a `GPOS` lookup moves them |
+| Coverage table | The list of glyphs that a lookup or a table applies to. A glyph's coverage index is its place in it |
 | Feature | A named set of lookups, such as `liga` (ligatures). Its name is a tag of four characters |
 | Shaper | The code that applies one script's rules: which features, in what order, with what reordering |
 | Combining class | Unicode's number for a mark, by which the marks on one base are sorted |
@@ -451,7 +452,7 @@ Shaping takes five steps, each described below:
 | CGJ | The combining grapheme joiner (U+034F), an invisible character that keeps the marks around it from being reordered |
 | Halant, or virama | A sign that removes a consonant's built-in vowel, so that it joins the next consonant |
 | Matra | A vowel sign, written on any side of its consonant. A split one is written on two sides |
-| Reph | The mark that a Ra + halant at a syllable's start becomes, drawn over the syllable |
+| Reph | The mark that a Ra + halant at a syllable's start becomes, drawn over the syllable, or after it in Kannada and Telugu |
 | Dotted circle | U+25CC ◌, inserted as the base of a sign that lacks one |
 | USE | The Universal Shaping Engine, Microsoft's design for one shaper that serves many scripts |
 
