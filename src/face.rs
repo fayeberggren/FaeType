@@ -1445,11 +1445,12 @@ impl FaceInstance {
     /// glyph flat in one axis, as a line is, has a bearing and size of zero
     /// there, and a varied `glyf` glyph then in the other too; an empty
     /// glyph has zero in both. A flat part of an accented CFF glyph counts,
-    /// where HarfBuzz leaves it out. `None` when the outline fails or a
-    /// hostile face would load it. O(the outline's points).
+    /// where HarfBuzz leaves it out. `None` when the face has no outlines,
+    /// the outline fails, or a hostile face would load it. O(the outline's
+    /// points).
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
         let face = &self.0.face;
-        if glyph >= face.glyph_count {
+        if glyph >= face.glyph_count || matches!(face.outlines, Outlines::None) {
             return None;
         }
         let glyf = matches!(face.outlines, Outlines::Glyf { .. });
@@ -2120,6 +2121,15 @@ mod tests {
             extents.width,
             extents.height,
         ]
+    }
+
+    #[test]
+    fn a_face_without_outlines_gives_no_extents() {
+        // A CFF font whose table directory names no `CFF `.
+        let mut data = cff_font(&[vec![14], vec![14]]);
+        data[12..16].copy_from_slice(b"CFFX");
+        let face = instance(data);
+        assert_eq!(face.extents(1, &mut Scratch::default()), None);
     }
 
     #[test]
