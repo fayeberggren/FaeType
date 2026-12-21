@@ -68,8 +68,7 @@ pub struct Limits {
 
 impl Limits {
     /// The design's limits: 16 MiB, 100.000 elements, 100.000 drawn
-    /// elements, and 262.144 drawn path segments, HarfBuzz's
-    /// `HB_SVG_MAX_PATH_SEGMENTS`.
+    /// elements, and 262.144 drawn path segments.
     pub const DEFAULT: Limits = Limits {
         input: 16 << 20,
         elements: 100_000,

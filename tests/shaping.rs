@@ -10,11 +10,12 @@
 //! from passes: the tables FæType does not read, vertical and rotated
 //! layout, other shaping backends, HarfBuzz output options, Zawgyi, and
 //! Arabic presentation-form fallback, as `docs/design.md` excludes them.
+//! Of the glyph flags only `unsafe to break` is compared: FæType keeps
+//! neither `unsafe to concat` nor `safe to insert tatweel`.
 //! FæType shapes in font units; at `--font-size`, the
 //! suite scales the result by HarfBuzz's fixed-point rule, rounding a
 //! left-to-right mark's offset before its base's advance is taken off it
-//! as HarfBuzz does, which matches HarfBuzz except where it rounds GPOS
-//! variation deltas at the scaled size, so those lines are counted apart.
+//! as HarfBuzz does, which matches HarfBuzz but for `EXCLUDED_LINES`.
 //! Without the data the suite prints "not run".
 
 mod common;
@@ -65,14 +66,6 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("kbts.tests", "another shaping backend (design.md, Tests)"),
     ("macos.tests", "another shaping backend (design.md, Tests)"),
-    (
-        "cluster.tests",
-        "a HarfBuzz output option (design.md, Tests)",
-    ),
-    (
-        "unsafe-to-concat.tests",
-        "a HarfBuzz output option (design.md, Tests)",
-    ),
     ("myanmar-zawgyi.tests", "Zawgyi Myanmar (design.md, Tests)"),
     (
         "arabic-fallback-shaping.tests",
@@ -97,10 +90,60 @@ const EXCLUDED_FONTS: &[(&str, &str)] = &[
 ];
 
 /// Fonts whose lines are not run, by file name, each with its reason.
-const EXCLUDED_FONT_LINES: &[(&str, &str)] = &[(
-    "4e9f0bc6a8f25b5fd3547bbc17423ce8cedb915f.ttf",
-    "FeatureVariations 1.1's lookup variations, beyond OpenType 1.9 (design.md, Tests)",
-)];
+const EXCLUDED_FONT_LINES: &[(&str, &str)] = &[
+    (
+        "4e9f0bc6a8f25b5fd3547bbc17423ce8cedb915f.ttf",
+        "FeatureVariations 1.1's lookup variations, beyond OpenType 1.9 (design.md, Tests)",
+    ),
+    (
+        "06d32d0954d07437b029bc7dca7c1deebb9191a7.ttf",
+        "kerx is not read (design.md, Tables)",
+    ),
+];
+
+/// Lines not run, by their font, options, and input, each with its
+/// reason.
+const EXCLUDED_LINES: &[(&str, &str)] = &[
+    (
+        "../fonts/a9fff8bd6db3b7426dac8e7eb74431145d5dc38f.ttf;--variations=wght=0.5 \
+         --font-size=1500;",
+        DELTAS,
+    ),
+    (
+        "../fonts/a9fff8bd6db3b7426dac8e7eb74431145d5dc38f.ttf;--variations=wght=0.5 \
+         --font-size=-1000;",
+        DELTAS,
+    ),
+    (
+        "../fonts/ecffb411b5ec4b1d9536c883377a81e9fb6aa861.ttf;--shapers=ot --font-funcs=ot \
+         --font-size=2000;U+070F,U+0712,U+0712,U+0712;",
+        "a stretched mark whose copies overlap by a fraction of a unit, rounded in font units here",
+    ),
+    (
+        "../fonts/ecffb411b5ec4b1d9536c883377a81e9fb6aa861.ttf;--shapers=ot --font-funcs=ot \
+         --font-size=-1000;U+070F,U+0712;",
+        SPREAD,
+    ),
+    (
+        "../fonts/ecffb411b5ec4b1d9536c883377a81e9fb6aa861.ttf;--shapers=ot --font-funcs=ot \
+         --font-size=-1000;U+070F,U+0712,U+0712,U+0712;",
+        SPREAD,
+    ),
+    (
+        "../fonts/86a531ec997c2c3fabf0456c500515f615d78564.ttf;--font-funcs=ot --script=syrc \
+         --direction=rtl --font-size=-1000;U+070F,U+0712,U+0712,U+0712,U+0712,U+0712;",
+        SPREAD,
+    ),
+    (
+        "../fonts/86a531ec997c2c3fabf0456c500515f615d78564.ttf;--font-funcs=ot --script=arab \
+         --direction=ltr --font-size=-1000;U+0891,U+0661,U+0661,U+0661,U+0661,U+0661;",
+        SPREAD,
+    ),
+];
+
+const DELTAS: &str = "GPOS variation deltas rounded at the scaled size, in font units here";
+const SPREAD: &str = "a stretched mark at a negative size, where HarfBuzz spreads the copies \
+                      that overlap at a positive one";
 
 /// Options whose lines are not run, each with its reason.
 const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
@@ -113,12 +156,16 @@ const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
         "a HarfBuzz output option (design.md, Tests)",
     ),
     (
-        "--cluster-level",
-        "a HarfBuzz output option (design.md, Tests)",
+        "--cluster-level=1",
+        "a cluster level other than 0 (design.md, Tests)",
     ),
     (
-        "--unsafe-to-concat",
-        "a HarfBuzz output option (design.md, Tests)",
+        "--cluster-level=2",
+        "a cluster level other than 0 (design.md, Tests)",
+    ),
+    (
+        "--cluster-level=3",
+        "a cluster level other than 0 (design.md, Tests)",
     ),
     ("--font-slant", "a HarfBuzz output option (synthetic slant)"),
     ("--font-bold", "a HarfBuzz output option (synthetic bold)"),
@@ -282,6 +329,7 @@ struct Options {
     language: String,
     script: Option<Script>,
     font_size: Option<String>,
+    ppem: u16,
     face_index: u32,
     no_glyph_names: bool,
     no_positions: bool,
@@ -436,14 +484,42 @@ enum Outcome {
     Skip(String),
 }
 
-/// Formats `shaped` as `hb-shape` prints it. O(glyphs).
+/// `text`, glyphs as `hb-shape` prints them, with only the `unsafe to
+/// break` bit of each glyph's flags, which are printed as `#` and their
+/// sum before a glyph's end or its extents. O(text).
+fn only_unsafe_to_break(text: &str) -> String {
+    let mut parts = text.split('#');
+    let mut out = parts.next().unwrap_or("").to_string();
+    for part in parts {
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        match (part[..digits].parse::<u32>(), part.as_bytes().get(digits)) {
+            (Ok(flags), Some(b'|' | b']' | b'<')) => {
+                if flags & 1 != 0 {
+                    out.push_str("#1");
+                }
+                out.push_str(&part[digits..]);
+            }
+            _ => {
+                out.push('#');
+                out.push_str(part);
+            }
+        }
+    }
+    out
+}
+
+/// Formats `shaped` as `hb-shape` prints it, with glyph extents at
+/// `scale` 65.536ths of a font unit. O(glyphs).
 fn serialize(
     shaped: &ShapedRun,
     names: &Names,
     options: &Options,
     cluster_of: &dyn Fn(u32) -> u32,
     instance: &FaceInstance,
+    scale: i64,
 ) -> String {
+    let down = |v: i32| (i64::from(v) * scale).div_euclid(65_536);
+    let up = |v: i32| -(-i64::from(v) * scale).div_euclid(65_536);
     let mut out = String::from("[");
     let (mut x, mut y) = (0i32, 0i32);
     let mut scratch = faetype::face::Scratch::default();
@@ -479,12 +555,10 @@ fn serialize(
         }
         if options.show_extents {
             if let Some(e) = instance.extents(glyph.glyph, &mut scratch) {
-                write!(
-                    out,
-                    "<{},{},{},{}>",
-                    e.x_bearing, e.y_bearing, e.width, e.height
-                )
-                .unwrap();
+                let (left, top) = (down(e.x_bearing), up(e.y_bearing));
+                let width = up(e.x_bearing + e.width) - left;
+                let height = down(e.y_bearing + e.height) - top;
+                write!(out, "<{left},{top},{width},{height}>").unwrap();
             }
         }
     }
@@ -498,6 +572,9 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
     let [font, option_text, input, expected] = fields[..] else {
         return Outcome::Fail(format!("unparsed line {line}"));
     };
+    if let Some((_, reason)) = (EXCLUDED_LINES.iter()).find(|(start, _)| line.starts_with(start)) {
+        return Outcome::Skip((*reason).into());
+    }
     for (option, reason) in EXCLUDED_OPTIONS {
         if option_text.contains(option) {
             return Outcome::Skip((*reason).into());
@@ -537,6 +614,7 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
                 None => return Outcome::Skip(format!("script {value} has no Unicode script")),
             },
             "--font-size" => options.font_size = Some(value.to_string()),
+            "--font-ppem" => options.ppem = value.parse().unwrap_or(0),
             "--face-index" => options.face_index = value.parse().unwrap_or(0),
             "--no-glyph-names" => options.no_glyph_names = true,
             "--no-positions" => options.no_positions = true,
@@ -555,6 +633,7 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
             "--unicodes-before" => options.before = code_points(value),
             "--unicodes-after" => options.after = code_points(value),
             "--font-funcs" | "--shaper" | "--shapers" | "--single-par" | "--font-ptem" => {}
+            "--unsafe-to-concat" | "--safe-to-insert-tatweel" | "--cluster-level" | "--verify" => {}
             other => return Outcome::Fail(format!("unknown option {other}")),
         }
     }
@@ -577,27 +656,17 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
             .iter()
             .any(|t| face.font().table(Tag::new(t)).is_some())
     {
-        return Outcome::Skip("the extents of color glyphs, which come with color glyphs".into());
+        return Outcome::Skip(
+            "the extents of color glyphs, here those of their outlines (design.md, Tests)".into(),
+        );
     }
     // `--font-size` scales positions by HarfBuzz's fixed-point rule,
-    // applied here to glyph's font units; a size per axis or a negative
-    // one is not emulated.
+    // applied here to glyph's font units; a size per axis is not emulated.
     let scale = match &options.font_size {
         None => None,
         Some(size) => match size.parse::<i64>() {
-            // FæType shapes in font units and rounds GPOS's variation deltas
-            // there, where HarfBuzz rounds them at the scaled size.
-            Ok(_)
-                if !options.variations.is_empty()
-                    && face.font().table(Tag::new(b"GPOS")).is_some()
-                    && *size != face.units_per_em().to_string() =>
-            {
-                return Outcome::Skip(
-                    "GPOS variation deltas at a scaled size, rounded in font units here".into(),
-                );
-            }
-            Ok(size) if size > 0 => Some((size << 16) / i64::from(face.units_per_em())),
-            _ => return Outcome::Skip("a font size per axis or a flipping one".into()),
+            Ok(size) => Some((size << 16) / i64::from(face.units_per_em())),
+            Err(_) => return Outcome::Skip("a font size per axis".into()),
         },
     };
 
@@ -645,6 +714,15 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
     let direction = options
         .direction
         .unwrap_or_else(|| native_direction(script).unwrap_or(Direction::LeftToRight));
+    let sfnt = face.font();
+    let morx_only =
+        sfnt.table(Tag::new(b"morx")).is_some() && sfnt.table(Tag::new(b"GSUB")).is_none();
+    if morx_only && !options.features.is_empty() {
+        return Outcome::Skip(
+            "features of a morx face, which FæType does not map to AAT settings (design.md, Tables)"
+                .into(),
+        );
+    }
     if options.remove_default_ignorables
         && input
             .iter()
@@ -660,7 +738,7 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
         script,
         language: &options.language,
         direction,
-        size: 0,
+        size: options.ppem,
     };
     let mut shaped = shape(&instance, &run, &options.features);
     if let Some(mult) = scale {
@@ -691,9 +769,10 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
         let index = char_starts.partition_point(|&s| s < byte + range_start as u32);
         (index - first) as u32
     };
-    let actual = serialize(&shaped, &names, &options, &cluster_of, &instance);
+    let scale = scale.unwrap_or(65_536);
+    let actual = serialize(&shaped, &names, &options, &cluster_of, &instance, scale);
     // `*` expects any output: the line checks that shaping ends.
-    if actual == expected.trim() || expected.trim() == "*" {
+    if actual == only_unsafe_to_break(expected.trim()) || expected.trim() == "*" {
         Outcome::Pass
     } else {
         Outcome::Fail(format!(

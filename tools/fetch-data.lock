@@ -62,7 +62,7 @@ ms-font-tools    file  58153c312c6a14851101d109ce5978c4aa81d09ac8ad97842ab10bb5b
 # standard Macintosh and CFF glyph names that suite prints glyphs by; and
 # its OpenType language tag table and the codes of Windows 3.1's Arabic
 # fonts for tools/ucd-gen/.
-harfbuzz         git   6aa278829ef3166e0b26fab3781900b30e168410                          https://github.com/harfbuzz/harfbuzz  /COPYING /test/api/fonts/ /test/shape/data/ /src/hb-ot-tag-table.hh /src/ArabicPUASimplified.txt /src/ArabicPUATraditional.txt /src/hb-ot-post-macroman.hh /src/hb-ot-cff1-std-str.hh
+harfbuzz         git   ed51d202cfd0c29372d3ee056eb0dc715688a410                          https://github.com/harfbuzz/harfbuzz  /COPYING /test/api/fonts/ /test/shape/data/ /src/hb-ot-tag-table.hh /src/ArabicPUASimplified.txt /src/ArabicPUATraditional.txt /src/hb-ot-post-macroman.hh /src/hb-ot-cff1-std-str.hh
 
 # KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, for the container
 # tests of tests/outlines.rs and the WOFF seeds of tests/font_fuzz.rs.

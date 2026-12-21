@@ -504,8 +504,8 @@ impl<'a> FeatureVariations<'a> {
                 0 => continue,
                 offset => from(set, offset as usize)?,
             };
-            // Only format 1, an axis range; any other format fails, as
-            // in HarfBuzz.
+            // Only format 1, an axis range; any other format, which
+            // OpenType 1.9 does not define, fails.
             if u16_at(condition, 0)? != 1 {
                 return Ok(false);
             }

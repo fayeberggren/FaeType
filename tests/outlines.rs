@@ -77,6 +77,7 @@ use common::number;
 /// skipped too.
 const EXCEPTIONS: &[(&str, &[u16], &str)] = &[
     ("harfbuzz/CFF2.vardata-budget.otf", &[], NO_METRICS),
+    ("harfbuzz/cff1_subr_loop.otf", &[], NO_METRICS),
     ("harfbuzz/cff1_encoding_supplement.otf", &[], NO_METRICS),
     (
         "harfbuzz/cff1_encoding_supplement.42,43.otf",
@@ -86,8 +87,8 @@ const EXCEPTIONS: &[(&str, &[u16], &str)] = &[
 ];
 
 /// A face without tables OpenType requires.
-const NO_METRICS: &str = "no hhea or hmtx, and in the cff1 fonts no head either, without which \
-                          FæType rejects the face and HarfBuzz draws it";
+const NO_METRICS: &str = "no hhea or hmtx, and in the cff1_encoding_supplement fonts no head \
+                          either, without which FæType rejects the face and HarfBuzz draws it";
 
 /// Glyphs whose advances the comparison skips, their outlines still
 /// compared, by set and file name, each with its reason.

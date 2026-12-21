@@ -14,10 +14,11 @@
 //! own record, else `DFLT`'s: the coordinate of each baseline tag, or its
 //! absence, within the 1/64 unit the reference gives, and the min/max
 //! extents for the default language and each language system, both or
-//! neither. A font whose face FæType rejects, such as `base-minmax.ttf`,
-//! which has no `hmtx`, is read through its table directory at its default
-//! location only; every reference file must name a font one of the two
-//! reads, and the reference must hold at least [`MIN_FILES`] files.
+//! neither, but for [`ONE_SIDED`]. A font whose face FæType rejects, such
+//! as `base-minmax.ttf`, which has no `hmtx`, is read through its table
+//! directory at its default location only; every reference file must name a
+//! font one of the two reads, and the reference must hold at least
+//! [`MIN_FILES`] files.
 //!
 //! A suite whose data is absent prints "not run".
 
@@ -46,9 +47,13 @@ const SETS: [(&str, &str); 3] = [
     ),
 ];
 
-/// The fewest reference files: the 12 fonts with `BASE` tables at
+/// The fewest reference files: the 13 fonts with `BASE` tables at
 /// HarfBuzz's pinned commit.
-const MIN_FILES: usize = 12;
+const MIN_FILES: usize = 13;
+
+/// The font whose table gives some languages one extent without the other:
+/// HarfBuzz then gives neither, and FæType the one.
+const ONE_SIDED: &str = "api/base-missing-minmax.ttf";
 
 /// How far a coordinate may differ from the reference's, which HarfBuzz
 /// rounds to 1/64 unit.
@@ -235,13 +240,17 @@ fn compare(name: &str, source: &Source, text: &str, report: &mut Report) -> Resu
                     report.check(at, result);
                 } else {
                     let language = tag(fields[1])?;
-                    let expected = match fields[2] {
-                        "none" => (None, None),
-                        min => (value(min)?, value(fields.get(3).ok_or("a short line")?)?),
-                    };
                     let found = record.map(|r| r.min_max(Some(language), None));
                     let found = found.map_or((None, None), |m| (m.min, m.max));
-                    let result = if same(found.0, expected.0) && same(found.1, expected.1) {
+                    let agrees = match fields[2] {
+                        "none" if name == ONE_SIDED => found.0.is_none() || found.1.is_none(),
+                        "none" => found == (None, None),
+                        min => {
+                            let max = fields.get(3).ok_or("a short line")?;
+                            same(found.0, value(min)?) && same(found.1, value(max)?)
+                        }
+                    };
+                    let result = if agrees {
                         Ok(())
                     } else {
                         Err(format!("found {found:?}"))

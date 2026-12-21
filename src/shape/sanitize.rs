@@ -40,7 +40,7 @@ use crate::tables::layout::{Table, device_size, flag};
 use super::accel::{GPOS, GSUB};
 
 /// What checking a `GSUB` or `GPOS` may read, as HarfBuzz's sanitizer
-/// bounds checking a table (`hb-sanitize.hh` at `6aa278829ef3`): fewer
+/// bounds checking a table (`hb-sanitize.hh` at `ed51d202cfd0`): fewer
 /// than 16.384 subtables over all its lookups, a lookup listed twice
 /// counted twice (`HB_SANITIZE_MAX_SUBTABLES`), and fewer bytes than 64
 /// per byte of the table, at least 16.384 and at most 2³⁰ − 1

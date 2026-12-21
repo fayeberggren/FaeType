@@ -821,7 +821,7 @@ HarfBuzz also leaves out short ranges after a lookup has lengthened the run,
 since it subtracts their output index from an input one.
 
 Operations are charged wherever HarfBuzz counts down `max_ops`, at its commit
-`6aa278829ef3`:
+`ed51d202cfd0`:
 
 - per nested lookup, and per glyph that a lookup shifts or moves;
 - per 32 glyphs that the matcher skips in one search, and per lookup record it
@@ -2628,7 +2628,7 @@ read as transparent.
 | Compiled picture | 64 MiB of ops, outlines, and stops |
 | Nesting | 256, drawn within a 2 MiB thread's stack even unoptimised |
 | Filter region | 4 × the viewport area |
-| Path segments | 262.144 after `use` references expand, HarfBuzz's `HB_SVG_MAX_PATH_SEGMENTS`, since nested `use` can multiply segments without bound under the element count. Each command that a shape draws counts: a path's own, each arc's cubics among them, 18 for a circle or ellipse, and 22 for a rect |
+| Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count. Each command that a shape draws counts: a path's own, each arc's cubics among them, 18 for a circle or ellipse, and 22 for a rect |
 | Entities | Nested at most 8 deep, their expanded text at most the input size. The five predefined entities, character references, and the general entities that a document defines itself apply. Illustrator writes the last for its namespaces. External entities are never fetched |
 
 A standalone document over a limit is rejected at parse. A picture over a limit
@@ -2920,20 +2920,21 @@ with its reason.
 
 | Excluded | Which |
 |---|---|
-| Files for tables that FæType does not read | `aat-kerx`, `aat-trak`, `kern-format1`, `MORT-1` |
-| Files for vertical and rotated layout | `vertical.tests`, `rotation.tests` |
+| Tables that FæType does not read | The files `aat-kerx`, `aat-trak`, `kern-format1`, and `MORT-1`, and the lines of `aat-kern-cross-stream` whose font has `kerx` |
+| Vertical and rotated layout | `vertical.tests`, `rotation.tests`, and lines with a vertical `--direction` |
 | Files for other shaping backends | `coretext`, `directwrite`, `uniscribe`, `graphite2`, `kbts`, `macos.tests` |
-| Files for HarfBuzz output options | `cluster`, `unsafe-to-concat` |
+| Lines at a HarfBuzz cluster level other than 0 | FæType's clusters are those of level 0, HarfBuzz's default |
 | Files for features that FæType does not have | Zawgyi Myanmar, an encoding other than Unicode's (`myanmar-zawgyi.tests`), and Arabic shaping through presentation forms for fonts without layout tables (`arabic-fallback-shaping.tests`) |
-| Lines of other files that use such options | `--shaper=fallback` in `simple.tests`, `--not-found-variation-selector-glyph` in `variation-selectors.tests` |
+| Lines that use other options of HarfBuzz | `--shaper=fallback` in `simple.tests`, `--not-found-variation-selector-glyph` in `variation-selectors.tests` |
 | Files that the suites' own `DISABLED` lists name | All but `CMAP-3.tests`, whose Mac OS Turkish `cmap` FæType maps |
-| Lines for other backends, and for fonts that FæType rejects | — |
+| Lines for other backends, for fonts that FæType rejects, and for features of `morx` faces | — |
 | `FeatureVariations` 1.1's lookup variations | OpenType 1.9 does not define them |
 | Lines that remove default-ignorables present in their input, and the extents of colour glyphs | — |
-| Some lines with a `--font-size` | Those with a size per axis or a negative one, and those of varied faces with `GPOS`, whose deltas HarfBuzz rounds at the scaled size |
+| Eight lines with a `--font-size` | One with a size per axis. Two of a varied face, whose `GPOS` deltas HarfBuzz rounds at the scaled size. Five of a stretched mark, whose copies' overlap it rounds there or, at a negative size, turns into a gap |
 
 FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's
-16.16 scaling of the result.
+16.16 scaling of the result. Of the glyph flags, only unsafe to break is
+compared.
 
 ### Outlines, fitting, and rasterisation
 
@@ -3151,8 +3152,8 @@ FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's
 | CFF and Type 2 charstrings | Adobe Technical Notes 5176 and 5177 |
 | WOFF2 | <https://www.w3.org/TR/WOFF2/> |
 | Script shapers | The Microsoft script-development specifications (<https://learn.microsoft.com/en-us/typography/script-development/>), and HarfBuzz, whose shapers the shaping rules follow |
-| Outline limits | HarfBuzz at `6aa278829ef3`: `src/hb-limits.hh`, `src/OT/glyf/Glyph.hh`, and `src/hb-cff-interp-cs-common.hh` |
-| Joining scripts | HarfBuzz at `6aa278829ef3`: `src/hb-ot-shaper-use.cc` and `src/hb-ot-shaper-arabic-joining-list.hh` |
+| Outline limits | HarfBuzz at `ed51d202cfd0`: `src/hb-limits.hh`, `src/OT/glyf/Glyph.hh`, and `src/hb-cff-interp-cs-common.hh` |
+| Joining scripts | HarfBuzz at `ed51d202cfd0`: `src/hb-ot-shaper-use.cc` and `src/hb-ot-shaper-arabic-joining-list.hh` |
 | Text | UAX #9, #14, #29, and UTS #51 |
 | Baseline alignment | CSS Inline Layout 3 (<https://www.w3.org/TR/css-inline-3/>) |
 | SVG | SVG 1.1, SVG 2 (<https://www.w3.org/TR/SVG2/>), and Filter Effects 1 (<https://www.w3.org/TR/filter-effects-1/>) |
