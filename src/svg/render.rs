@@ -346,13 +346,8 @@ pub(super) fn length(node: &Node, attr: Attr) -> Option<Length> {
 pub(super) fn rectangle(rect: [f64; 4], m: &Affine) -> (Shape, Extent) {
     let [x0, y0, x1, y1] = rect;
     let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(m, p));
-    let limit = f64::from(1 << 22);
-    let unit = |v: f64| (v.clamp(-limit, limit) * f64::from(UNIT)).round() as i32;
-    let points: Vec<[i32; 2]> = corners.iter().map(|p| [unit(p[0]), unit(p[1])]).collect();
-    let polygons = Polygons {
-        points,
-        ends: vec![4],
-    };
+    let mut polygons = Polygons::default();
+    flatten::polygon(corners, &mut polygons);
     let extent = polygons.bounds().and_then(|b| device_extent(&b));
     let shape = Shape {
         polygons,
@@ -371,21 +366,7 @@ fn device_extent(b: &[i32; 4]) -> Extent {
 
 /// The commands under `m`, as `f32` device points. O(c).
 fn transformed(commands: &[Command], m: &Affine) -> Vec<Command> {
-    // Points, control points too, within the 2²² px the flattener keeps,
-    // so an enormous curve does not split into as many pieces as its
-    // unclamped size asks; NaN goes to 0.
-    let limit = f64::from(1 << 22);
-    let at = |p: [f32; 2]| {
-        let [x, y] = apply(m, [f64::from(p[0]), f64::from(p[1])]);
-        let clamp = |v: f64| {
-            if v.is_nan() {
-                0.0
-            } else {
-                v.clamp(-limit, limit) as f32
-            }
-        };
-        [clamp(x), clamp(y)]
-    };
+    let at = |p: [f32; 2]| apply(m, p.map(f64::from)).map(|v| v as f32);
     commands
         .iter()
         .map(|&command| match command {
@@ -986,16 +967,8 @@ impl<'a> Compiler<'a> {
         let (outline, work) = stroke::stroke(commands, style, &t, flatten::TOLERANCE);
         self.spend(work.saturating_mul(STROKE_UNIT))?;
         let mut polygons = Polygons::default();
-        let limit = f64::from(1 << 22);
-        let unit = |v: f32| (f64::from(v).clamp(-limit, limit) * f64::from(UNIT)).round() as i32;
         for contour in outline.contours() {
-            if contour.is_empty() {
-                continue;
-            }
-            polygons
-                .points
-                .extend(contour.iter().map(|&[x, y]| [unit(x), unit(y)]));
-            polygons.ends.push(polygons.points.len());
+            flatten::polygon(contour.iter().map(|p| p.map(f64::from)), &mut polygons);
         }
         self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
         let Some(extent) = polygons.bounds().and_then(|b| device_extent(&b)) else {

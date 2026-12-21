@@ -88,10 +88,6 @@ pub const MAX_DECODE_WORK: u64 = 1 << 24;
 const COLR: Tag = Tag::new(b"COLR");
 const CPAL: Tag = Tag::new(b"CPAL");
 
-/// The largest coordinate magnitude kept, in pixels, as flattening keeps
-/// it.
-const LIMIT: f64 = (1 << 22) as f64;
-
 /// The composite mode of a `CompositeMode` value; an unknown value is
 /// `COMPOSITE_CLEAR`. O(1).
 pub fn mode(value: u8) -> Mode {
@@ -879,13 +875,9 @@ impl Compiler<'_, '_> {
     fn rectangle(&mut self, clip: [f32; 4], transform: &Affine) -> Result<(Shape, Extent), Error> {
         let [x0, y0, x1, y1] = clip.map(f64::from);
         let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(transform, p));
-        let unit = |v: f64| (v.clamp(-LIMIT, LIMIT) * f64::from(UNIT)).round() as i32;
-        let points: Vec<[i32; 2]> = corners.iter().map(|p| [unit(p[0]), unit(p[1])]).collect();
-        self.charge(size_of::<[i32; 2]>() * 4)?;
-        let polygons = Polygons {
-            points,
-            ends: vec![4],
-        };
+        let mut polygons = Polygons::default();
+        flatten::polygon(corners, &mut polygons);
+        self.charge(size_of::<[i32; 2]>() * polygons.points.len())?;
         let extent = match polygons.bounds() {
             Some([x0, y0, x1, y1]) if x1 > x0 && y1 > y0 => {
                 let unit = f64::from(UNIT);

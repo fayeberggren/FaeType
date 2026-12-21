@@ -1629,8 +1629,12 @@ impl FaceInstance {
         scratch: &mut Scratch,
         polygons: &mut Polygons,
     ) -> (Result<Info>, u64) {
-        if mode == Mode::None {
-            return self.outline_flatten(glyph, transform, limit, scratch, polygons);
+        // An outline past the flattener's coordinate limit is cut from its
+        // commands.
+        if mode == Mode::None
+            && let Some(map) = FlattenMap::new(transform, self.0.face.head.units_per_em)
+        {
+            return self.outline_flatten(glyph, map, limit, scratch, polygons);
         }
         let mut commands = std::mem::take(&mut scratch.commands);
         commands.clear();
@@ -1652,7 +1656,7 @@ impl FaceInstance {
         (info, sampled)
     }
 
-    /// Streams `glyph`'s unfitted outline under `transform` directly into
+    /// Streams `glyph`'s unfitted outline under `map` directly into
     /// `polygons` within [`MAX_WORK`] and `limit` flattened points, skipping
     /// the intermediate [`Command`] buffer, and returns the points sampled,
     /// kept or dropped: 0 when the outline fails, and `limit` when the
@@ -1661,7 +1665,7 @@ impl FaceInstance {
     fn outline_flatten(
         &self,
         glyph: u16,
-        transform: Transform,
+        map: FlattenMap,
         limit: usize,
         scratch: &mut Scratch,
         polygons: &mut Polygons,
@@ -1672,7 +1676,6 @@ impl FaceInstance {
             return (Err(Error::Malformed("glyph past maxp's count")), 0);
         }
         let (points, ends) = (polygons.points.len(), polygons.ends.len());
-        let map = FlattenMap::new(transform, face.head.units_per_em);
         let mut work = Work::new(MAX_WORK);
         let (drawn, finished) = match &face.outlines {
             Outlines::Glyf { .. } => {
@@ -2794,8 +2797,15 @@ mod tests {
                     direct.clear();
                     buffered.clear();
                     commands.clear();
-                    let (res_direct, sampled_direct) =
-                        inst.outline_flatten(glyph, t, MAX_FLATTENED, &mut scratch_a, &mut direct);
+                    let (res_direct, sampled_direct) = inst.fitted_polygons(
+                        glyph,
+                        0.0,
+                        Mode::None,
+                        t,
+                        MAX_FLATTENED,
+                        &mut scratch_a,
+                        &mut direct,
+                    );
                     let work_direct = scratch_a.work();
                     let res_buf = inst.outline(glyph, t, &mut scratch_b, &mut commands);
                     let work_buf = scratch_b.work();

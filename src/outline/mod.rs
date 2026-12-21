@@ -12,7 +12,7 @@ pub mod cff;
 pub mod glyf;
 pub mod variation;
 
-use super::flatten::{self, Flattener};
+use super::flatten::Flattener;
 use super::raster::UNIT;
 use super::tables::{Error, Result, Tag};
 
@@ -364,28 +364,27 @@ fn clamp_finite(value: f32, limit: f32) -> f32 {
 }
 
 /// Precomputed transform for direct outline-to-polygons flattening: maps
-/// font-unit points straight into clamped `f64` raster units (`1/256 px`).
+/// font-unit points straight into `f64` raster units (`1/256 px`), each
+/// within ±4.000.000 px and so within the flattener's coordinate limit.
 #[derive(Clone, Copy)]
 pub(crate) struct FlattenMap {
     mapping: Mapping,
     /// `transform[1]` and `transform[2]` are `+0.0`, so `apply` reduces to
     /// `[t[0] * x + t[4], t[3] * y + t[5]]`.
     diagonal: bool,
-    /// Every clamped point maps to finite coordinates within ±4.000.000 px
-    /// (below `flatten::LIMIT / 256`), so scaling by [`UNIT`] needs no clamp.
-    in_bounds: bool,
     /// Pre-multiplied `[t[0]*256, t[3]*256, t[4]*256, t[5]*256]` for
     /// `2^-16`-quantised finite coordinates (simple `glyf` and CFF1) when
-    /// `diagonal && in_bounds` and every non-zero entry has magnitude
+    /// `diagonal` and every non-zero entry has magnitude
     /// `>= MIN_PREMULT`.
     pub(crate) premult_units: Option<[f32; 4]>,
 }
 
 impl FlattenMap {
     /// Builds a direct outline-to-raster-unit mapper for `transform` and
-    /// `units_per_em`. O(1).
+    /// `units_per_em`, `None` when it may map a point past ±4.000.000 px.
+    /// O(1).
     #[inline]
-    pub(crate) fn new(transform: Transform, units_per_em: u16) -> Self {
+    pub(crate) fn new(transform: Transform, units_per_em: u16) -> Option<Self> {
         let limit = 16.0 * f32::from(units_per_em);
         let mapping = Mapping {
             identity: transform.map(f32::to_bits) == IDENTITY.map(f32::to_bits),
@@ -401,10 +400,11 @@ impl FlattenMap {
         let bound_y = f64::from(transform[1]).abs() * lim
             + f64::from(transform[3]).abs() * lim
             + f64::from(transform[5]).abs();
-        let in_bounds = bound_x <= 4_000_000.0 && bound_y <= 4_000_000.0;
+        if !(bound_x <= 4_000_000.0 && bound_y <= 4_000_000.0) {
+            return None;
+        }
         let normal_or_zero = |v: f32| v == 0.0 || v.abs() >= MIN_PREMULT;
         let premult_units = if diagonal
-            && in_bounds
             && normal_or_zero(transform[0])
             && normal_or_zero(transform[3])
             && normal_or_zero(transform[4])
@@ -420,12 +420,11 @@ impl FlattenMap {
         } else {
             None
         };
-        Self {
+        Some(Self {
             mapping,
             diagonal,
-            in_bounds,
             premult_units,
-        }
+        })
     }
 
     /// Maps a guaranteed-finite `p` under pre-multiplied raster-unit diagonal
@@ -441,11 +440,11 @@ impl FlattenMap {
         ]
     }
 
-    /// Maps `p` straight into clamped `f64` raster units for any transform,
-    /// offset, or coordinate range. O(1).
+    /// Maps `p` straight into `f64` raster units for any transform or
+    /// offset. O(1).
     #[inline(always)]
     pub(crate) fn map_units(&self, p: Point) -> [f64; 2] {
-        if self.diagonal && self.in_bounds && self.mapping.offset == [0.0, 0.0] {
+        if self.diagonal && self.mapping.offset == [0.0, 0.0] {
             let x = self.mapping.clamp(p[0]);
             let y = self.mapping.clamp(p[1]);
             let t = &self.mapping.transform;
@@ -460,18 +459,13 @@ impl FlattenMap {
     }
 
     /// General fallback of [`FlattenMap::map_units`] for off-diagonal
-    /// transforms (e.g. rotated COLRv1 layers), non-zero offsets, or huge
-    /// scales. O(1).
+    /// transforms (e.g. rotated COLRv1 layers) or non-zero offsets. O(1).
     #[cold]
     #[inline(never)]
     fn map_units_general(&self, p: Point) -> [f64; 2] {
         let mapped = self.mapping.map(p);
-        if self.in_bounds {
-            let unit = f64::from(UNIT);
-            [f64::from(mapped[0]) * unit, f64::from(mapped[1]) * unit]
-        } else {
-            flatten::units(mapped)
-        }
+        let unit = f64::from(UNIT);
+        [f64::from(mapped[0]) * unit, f64::from(mapped[1]) * unit]
     }
 }
 
@@ -518,7 +512,7 @@ impl<'a, const PREMULT: bool, const COUNT: bool> FlattenPen<'a, PREMULT, COUNT> 
         self.flattener.finish()
     }
 
-    /// Maps one font-unit point into clamped `f64` raster units. O(1).
+    /// Maps one font-unit point into `f64` raster units. O(1).
     #[inline(always)]
     fn map_point(&self, p: Point) -> [f64; 2] {
         if PREMULT {

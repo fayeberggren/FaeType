@@ -585,6 +585,61 @@ fn spread_methods_repeat_the_whole_gradient_vector() {
 }
 
 #[test]
+fn shapes_past_the_coordinate_limit_keep_their_slopes() {
+    let filled = |body: &str, points: [(u32, u32); 4]| {
+        let p = draw(&doc(body), 20, 20);
+        points.map(|(x, y)| at(&p, x, y)[3] == 255)
+    };
+    // The triangle under y = x / 2, its corner far past 2²² px, straight
+    // and as a curve's chord.
+    for size in [1e7, 1e9, 1e30] {
+        assert_eq!(
+            filled(
+                &format!(r#"<path d="M0 0L{size} {}V20H0z"/>"#, size / 2.0),
+                [(1, 4), (16, 9), (16, 5), (8, 2)]
+            ),
+            [true, true, false, false],
+            "{size}"
+        );
+    }
+    // A band along y = x from one far corner to the other: as a stroke, as
+    // a rotated rect, and as a rotated clip of a nested viewport.
+    let band = [(10, 10), (3, 3), (4, 16), (16, 4)];
+    let kept = [true, true, false, false];
+    let far = 16_777_216;
+    assert_eq!(
+        filled(
+            &format!(r#"<path d="M-{far} -{far}L{far} {far}" stroke="black" stroke-width="8"/>"#),
+            band
+        ),
+        kept
+    );
+    let rect = r#"x="-9e6" y="-4" width="18e6" height="8""#;
+    assert_eq!(
+        filled(&format!(r#"<rect {rect} transform="rotate(45)"/>"#), band),
+        kept
+    );
+    assert_eq!(
+        filled(
+            &format!(
+                r#"<g transform="rotate(45)"><svg {rect}>
+                     <circle cx="9e6" cy="4" r="99"/></svg></g>"#
+            ),
+            band
+        ),
+        kept
+    );
+    // A circle whose far side is past the limit runs straight down x = 5.
+    assert_eq!(
+        filled(
+            r#"<circle cx="8000005" cy="10" r="8000000"/>"#,
+            [(6, 1), (18, 18), (4, 1), (3, 18)]
+        ),
+        [true, true, false, false]
+    );
+}
+
+#[test]
 fn composites_opacity_clips_and_masks() {
     let svg = doc(
         r##"<clipPath id="c"><rect width="10" height="20"/><rect x="15" width="5" height="20"/></clipPath>

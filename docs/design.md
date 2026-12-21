@@ -1623,6 +1623,9 @@ fraction, so a unit is 1/256 px. This takes O(segments).
   are collinear takes its end alone.
 - n and the points are computed in `f64`, and each point is rounded to the
   nearest 1/256 px.
+- An outline past ±2²² px is parted where it crosses those lines, and its parts
+  outside them move onto the square that they bound. This keeps every slope and
+  winding inside the square.
 
 The polyline and the curve lie within 1/16 px of each other. On a piece from a
 to b, the distance between the chord's point and the curve's at parameter t is

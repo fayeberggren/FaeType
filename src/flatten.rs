@@ -30,12 +30,18 @@
 //!
 //! n and the points are computed in `f64`, which adds less than 2⁻²⁰ px
 //! to that bound within the coordinate limit, and each point is rounded to
-//! the nearest raster unit, at most √2/512 px away. A curve is flattened
-//! with its control points clamped to the coordinate limit.
+//! the nearest raster unit, at most √2/512 px away. An outline past the
+//! coordinate limit is cut to the square it bounds, which leaves every
+//! slope and winding inside as they were (`limit`).
+
+mod limit;
+
+pub(crate) use limit::polygon;
 
 use super::outline::{Command, Point};
 use super::raster::{Line, UNIT};
 use super::simd::Kernel;
+use limit::Cutter;
 
 /// The flattening tolerance in device pixels.
 pub const TOLERANCE: f64 = 1.0 / 16.0;
@@ -136,7 +142,7 @@ const CUBIC_SMALL: [f64; 3] = [
 /// Sentinel for [`Flattener::open`] when no contour is open.
 const CLOSED: usize = usize::MAX;
 
-/// Incremental flattener that accepts commands in clamped `f64` raster units
+/// Incremental flattener that accepts commands in `f64` raster units
 /// (`1/256 px`, within ±[`LIMIT`]) and appends polygons to `out` within a
 /// sample `limit`, matching [`flatten_within`] bit for bit.
 pub(crate) struct Flattener<'a> {
@@ -166,7 +172,7 @@ impl<'a> Flattener<'a> {
         }
     }
 
-    /// Starts a new contour at `p` in clamped raster units; returns `false`
+    /// Starts a new contour at `p` in raster units; returns `false`
     /// once the sample limit is exceeded. O(1).
     #[inline(always)]
     pub(crate) fn move_to_units(&mut self, p: [f64; 2]) -> bool {
@@ -187,7 +193,7 @@ impl<'a> Flattener<'a> {
         true
     }
 
-    /// Appends a line to `p` in clamped raster units; returns `false` once
+    /// Appends a line to `p` in raster units; returns `false` once
     /// the sample limit is exceeded. O(1).
     #[inline(always)]
     pub(crate) fn line_to_units(&mut self, p: [f64; 2]) -> bool {
@@ -204,7 +210,7 @@ impl<'a> Flattener<'a> {
         true
     }
 
-    /// Appends a quadratic curve through `c` to `p` in clamped raster units;
+    /// Appends a quadratic curve through `c` to `p` in raster units;
     /// returns `false` once the sample limit is exceeded. O(min(n, room)) for
     /// its n pieces.
     #[inline(always)]
@@ -229,8 +235,8 @@ impl<'a> Flattener<'a> {
         true
     }
 
-    /// Appends a cubic curve through `c0` and `c1` to `p` in clamped raster
-    /// units; returns `false` once the sample limit is exceeded.
+    /// Appends a cubic curve through `c0` and `c1` to `p` in raster units;
+    /// returns `false` once the sample limit is exceeded.
     /// O(min(n, room)) for its n pieces.
     #[inline(always)]
     pub(crate) fn cubic_to_units(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) -> bool {
@@ -264,6 +270,21 @@ impl<'a> Flattener<'a> {
             end_contour(&mut self.out.points, &mut self.out.ends, first);
             self.current = self.start;
         }
+    }
+
+    /// Whether a contour is open. O(1).
+    fn is_open(&self) -> bool {
+        self.open != CLOSED
+    }
+
+    /// Counts `points` evaluated beside the sampled ones; returns `false`
+    /// once the sample limit is exceeded. O(1).
+    fn spend(&mut self, points: usize) -> bool {
+        match self.room.checked_sub(points) {
+            Some(room) => self.room = room,
+            None => self.overflowed = true,
+        }
+        !self.overflowed
     }
 
     /// Finishes flattening, closing any open contour; returns the number of
@@ -302,26 +323,60 @@ impl<'a> Flattener<'a> {
 /// whether it keeps them or drops them as repeats, for paths whose size
 /// untrusted data sets: the points sampled, `None` when it stopped, `out`
 /// then holding the points sampled within the limit, as the whole
-/// flattening's first. O(c + min(n, limit)) for c commands and n points it
-/// would sample.
+/// flattening's first. The points include those at which curves past the
+/// coordinate limit are evaluated to find where they cross it. O(c +
+/// min(n, limit)) for c commands and n points it would sample.
 pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) -> Option<usize> {
+    let (points, ends) = (out.points.len(), out.ends.len());
     let mut flattener = Flattener::new(out, limit);
-    for command in commands {
-        let ok = match *command {
-            Command::Move(p) => flattener.move_to_units(units(p)),
-            Command::Line(p) => flattener.line_to_units(units(p)),
-            Command::Quad(c, p) => flattener.quad_to_units(units(c), units(p)),
-            Command::Cubic(c0, c1, p) => flattener.cubic_to_units(units(c0), units(c1), units(p)),
+    let mut draw = |command: &Command| {
+        Some(match *command {
+            Command::Move(p) => flattener.move_to_units(units(p)?),
+            Command::Line(p) => flattener.line_to_units(units(p)?),
+            Command::Quad(c, p) => flattener.quad_to_units(units(c)?, units(p)?),
+            Command::Cubic(c0, c1, p) => {
+                flattener.cubic_to_units(units(c0)?, units(c1)?, units(p)?)
+            }
             Command::Close => {
                 flattener.close();
                 true
             }
+        })
+    };
+    for command in commands {
+        match draw(command) {
+            Some(true) => {}
+            Some(false) => return None,
+            None => {
+                out.points.truncate(points);
+                out.ends.truncate(ends);
+                return cut_within(commands, out, limit);
+            }
+        }
+    }
+    flattener.finish()
+}
+
+/// [`flatten_within`] of commands some of whose points are past the
+/// coordinate limit or not numbers. O(as for [`flatten_within`]).
+#[cold]
+#[inline(never)]
+fn cut_within(commands: &[Command], out: &mut Polygons, limit: usize) -> Option<usize> {
+    let at = |p: Point| scaled(p.map(f64::from));
+    let mut cutter = Cutter::new(Flattener::new(out, limit));
+    for command in commands {
+        let ok = match *command {
+            Command::Move(p) => cutter.move_to(at(p)),
+            Command::Line(p) => cutter.line_to(at(p)),
+            Command::Quad(c, p) => cutter.quad_to(at(c), at(p)),
+            Command::Cubic(c0, c1, p) => cutter.cubic_to(at(c0), at(c1), at(p)),
+            Command::Close => cutter.close(),
         };
         if !ok {
             return None;
         }
     }
-    flattener.finish()
+    cutter.finish()
 }
 
 /// Piece count and step for a curve with `n >= 2`: resolves `2..=4` pieces
@@ -559,29 +614,22 @@ fn some_samples(
     last
 }
 
-/// `p`, in pixels, in raster units, each coordinate clamped to
-/// ±[`LIMIT`], NaN taken as 0. O(1).
+/// `p`, in pixels, in raster units; `None` when a coordinate is past
+/// ±[`LIMIT`] or NaN. O(1).
 #[inline(always)]
-pub(crate) fn units([x, y]: Point) -> [f64; 2] {
+fn units([x, y]: Point) -> Option<[f64; 2]> {
     let unit = f64::from(UNIT);
     let (x, y) = (f64::from(x) * unit, f64::from(y) * unit);
-    if x.abs() <= LIMIT && y.abs() <= LIMIT {
-        [x, y]
-    } else {
-        clamped([x, y])
-    }
+    (x.abs() <= LIMIT && y.abs() <= LIMIT).then_some([x, y])
 }
 
-/// [`units`] of a point past the limit or not a number. O(1).
-#[cold]
-#[inline(never)]
-fn clamped(p: [f64; 2]) -> [f64; 2] {
+/// `p`, in pixels, in raster units, finite: a coordinate past `f32`'s
+/// greatest is taken as that, NaN as 0. O(1).
+fn scaled(p: [f64; 2]) -> [f64; 2] {
+    let greatest = f64::from(f32::MAX);
     p.map(|v| {
-        if v.is_nan() {
-            0.0
-        } else {
-            v.clamp(-LIMIT, LIMIT)
-        }
+        let v = if v.is_nan() { 0.0 } else { v };
+        v.clamp(-greatest, greatest) * f64::from(UNIT)
     })
 }
 
@@ -804,30 +852,32 @@ mod tests {
         let n = all.points.len();
         assert_eq!(flatten_within(&commands, &mut exact, n), Some(n));
         assert_eq!(exact, all);
-        // A curve past the coordinate limit is flattened with its control
-        // points clamped to it: these all clamp to one corner, a point
-        // sampled twice.
+        // A contour beyond one corner of the coordinate limit's square is
+        // that corner, sampled at its start, its curve's end, and its
+        // close.
         let far = [
             Command::Move([1e7, 1e7]),
             Command::Quad([2e7, 9e7], [3e7, 1e7]),
             Command::Close,
         ];
         let mut one = Polygons::default();
-        assert_eq!(flatten_within(&far, &mut one, usize::MAX), Some(2));
+        assert_eq!(flatten_within(&far, &mut one, usize::MAX), Some(3));
         assert_eq!(one.points, [[1 << 30, 1 << 30]]);
-        // Partly past it, a curve keeps within it, and a point that is
-        // not a number is taken as 0.
+        // Partly past it, its slopes stay: the first edge leaves the square
+        // half as high as it is wide. NaN is taken as 0.
         let partly = [
-            Command::Move([0.0, 0.0]),
-            Command::Quad([1e9, -1e9], [f32::NAN, 5.0]),
-            Command::Close,
+            Command::Move([f32::NAN, 0.0]),
+            Command::Line([1e9, 5e8]),
+            Command::Line([0.0, 5.0]),
         ];
         let mut within = Polygons::default();
-        let sampled = flatten_within(&partly, &mut within, usize::MAX).unwrap();
-        assert!(sampled > 1000, "{sampled}");
+        flatten_within(&partly, &mut within, usize::MAX).unwrap();
+        let limit = 1 << 30;
+        assert_eq!(
+            within.points[..3],
+            [[0, 0], [limit, limit / 2], [limit, limit]]
+        );
         assert_eq!(within.points.last(), Some(&[0, 5 * 256]));
-        let [x0, y0, x1, y1] = within.bounds().unwrap();
-        assert!(x0 == 0 && x1 <= 1 << 30 && y0 >= -(1 << 30) && y1 == 5 * 256);
     }
 
     #[test]
