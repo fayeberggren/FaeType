@@ -1046,6 +1046,14 @@ fn a_stretching_mark_is_centred_over_a_shorter_text() {
 }
 
 #[test]
+fn a_stretching_mark_takes_at_most_256_glyphs() {
+    // 300 letters of 360 units take 239 of the repeating glyph of 450,
+    // and 600 would take 479.
+    assert_eq!(stretched(&"z".repeat(300)).len(), 300 + 2 + 239);
+    assert_eq!(stretched(&"z".repeat(600)).len(), 600 + 256);
+}
+
+#[test]
 fn hebrew_composes_presentation_forms_without_mark_positioning() {
     let plain = face(&[]);
     // Shin with shin dot takes U+FB2A, which normalization does not

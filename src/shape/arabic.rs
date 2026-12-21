@@ -114,6 +114,10 @@ fn is_enclosed(info: &GlyphInfo) -> bool {
         )
 }
 
+/// The most glyphs one decomposition stretches to, its own among them,
+/// as HarfBuzz's `STCH_MAX_GLYPHS`.
+const MAX_STRETCH: usize = 256;
+
 /// How one decomposition stretches.
 struct Stretch {
     /// The decomposition's glyphs, and the end of the text it encloses.
@@ -156,8 +160,8 @@ fn fit(total: i64, fixed_width: i64, repeating_width: i64, repeating: i64) -> (i
 }
 
 /// Measures the decomposition at `tiles` against the glyphs after it
-/// that it encloses, and [`fit`]s it to them. O(tiles + enclosed
-/// glyphs).
+/// that it encloses, and [`fit`]s it to them, within [`MAX_STRETCH`]
+/// glyphs. O(tiles + enclosed glyphs).
 fn measure(font: &mut ShapeFont, buffer: &Buffer, tiles: Range<usize>) -> Stretch {
     let (mut fixed_width, mut repeating_width, mut repeating) = (0i64, 0i64, 0i64);
     for info in &buffer.info[tiles.clone()] {
@@ -179,6 +183,8 @@ fn measure(font: &mut ShapeFont, buffer: &Buffer, tiles: Range<usize>) -> Stretc
         enclosed_end += 1;
     }
     let (copies, overlap, lead) = fit(total, fixed_width, repeating_width, repeating);
+    let spare = MAX_STRETCH.saturating_sub(tiles.len()) as i64;
+    let copies = copies.min(spare / repeating.max(1));
     Stretch {
         tiles,
         enclosed_end,
