@@ -281,6 +281,12 @@ impl Matcher {
         Skip::No
     }
 
+    /// Whether `info` is of another syllable than the lookup matches in,
+    /// which ends a search even at a glyph the lookup skips. O(1).
+    fn leaves_syllable(&self, info: &GlyphInfo) -> bool {
+        self.syllable != 0 && info.syllable != self.syllable
+    }
+
     /// The step at `info` for a sought glyph that `matches` tests, or any
     /// glyph when it is `None`. O(log n) plus `matches`.
     pub fn step(
@@ -289,13 +295,14 @@ impl Matcher {
         info: &GlyphInfo,
         matches: Option<&dyn Fn(&GlyphInfo) -> bool>,
     ) -> Step {
+        if self.leaves_syllable(info) {
+            return Step::NotMatch;
+        }
         let skip = self.may_skip(t, info);
         if skip == Skip::Yes {
             return Step::Skip;
         }
-        let matched = if info.mask & self.mask == 0
-            || (self.syllable != 0 && info.syllable != self.syllable)
-        {
+        let matched = if info.mask & self.mask == 0 {
             Some(false)
         } else {
             matches.map(|f| f(info))
@@ -565,12 +572,14 @@ impl Context<'_, '_> {
         let matcher = Matcher::new(self, false);
         let mut skipped = 0;
         for info in self.buffer.info.get(self.buffer.idx + 1..).unwrap_or(&[]) {
+            if matcher.leaves_syllable(info) {
+                break;
+            }
             match matcher.may_skip(&self.t, info) {
                 Skip::Yes => skipped += 1,
                 Skip::Maybe => return None,
                 Skip::No => {
-                    let seen = info.mask & matcher.mask != 0
-                        && (matcher.syllable == 0 || info.syllable == matcher.syllable);
+                    let seen = info.mask & matcher.mask != 0;
                     return Some((seen.then_some(info.glyph), skipped));
                 }
             }

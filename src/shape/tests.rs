@@ -1475,6 +1475,21 @@ fn indic_broken_clusters_take_dotted_circles_and_lookups_keep_to_syllables() {
 }
 
 #[test]
+fn a_lookup_within_syllables_skips_no_glyph_of_another() {
+    // `pres` makes 53 of KA and RA over the marks between them, and SSA
+    // is a mark here. Syllables count from 1 to 15 and over, so the RA
+    // after 14 syllables of SSA has KA's number.
+    let mut ligature = lookup(4, vec![ligatures(43, &[(53, &[45])])]);
+    ligature.flag = 0x0008;
+    let gsub = layout_table_for(b"dev2", &[(b"pres", &[0])], &[], &[ligature]);
+    let face = face(&[(b"GSUB", gsub), (b"GDEF", gdef(&[(44, 44, 3)]))]);
+    let text = format!("\u{915}{}\u{930}", "\u{937}".repeat(14));
+    let mut expected = vec![44; 16];
+    (expected[0], expected[15]) = (43, 45);
+    assert_eq!(ids(&devanagari(&face, &text)), expected);
+}
+
+#[test]
 fn telugu_forms_reph_only_from_ra_virama_zwj() {
     // Unicode's Telugu section (§12.7, "Reph"): modern text writes RA +
     // virama + consonant with RA in full and the consonant subjoined, and
