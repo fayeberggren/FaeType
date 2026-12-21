@@ -420,7 +420,7 @@ dimension taken from it.
 
 | Subtable | Accessors |
 |---|---|
-| `MathConstants` | All 56 constants (script percent scale downs, axis height, fraction, radical, stack, sub- and superscript, limits, accent, overbar and underbar values), scaled by size / units per em, unrounded, with hinting device deltas at the size rounded to whole pixels per em, converted as `GPOS`'s are, and VariationIndex deltas from `GDEF`'s item variation store, as fontTools and HarfBuzz read `MATH`'s |
+| `MathConstants` | All 56 constants: three percentages, unscaled (the two script scale-downs and the radical degree's bottom raise), and 53 lengths (axis height, fraction, radical, stack, sub- and superscript, limits, accent, overbar and underbar values), scaled by size / units per em, unrounded, with hinting device deltas at the size rounded to whole pixels per em, converted as `GPOS`'s are, and VariationIndex deltas from `GDEF`'s item variation store, as fontTools and HarfBuzz read `MATH`'s |
 | `MathGlyphInfo` | Italic correction, top accent attachment (default: half the advance the caller passes), extended-shape coverage, and math kerning: the four corner kern lists with correction heights, `kern_at(glyph, corner, height)` by binary search over the heights |
 | `MathVariants` | `min_connector_overlap`; vertical and horizontal glyph constructions: size variants with advances, and glyph assemblies (parts with start and end connector lengths, full advance, extender flag) |
 
@@ -434,10 +434,11 @@ amount, each stopping at `min_connector_overlap`, until the length equals
 `target`, as the OpenType MATH chapter builds assemblies; where the connectors
 cannot overlap enough, the length stays above `target`. MathML Core's single
 uniform overlap gives other lengths where joints' connectors differ.
-Extenders repeat at most 1.000 times, and an assembly at that cap falls short
-of `target`; an assembly without extenders serves only targets it reaches.
-Otherwise it returns the largest variant, and `Unchanged` for a glyph without
-a construction or a NaN target. O(log constructions + variants + parts²);
+Extenders repeat at most 1.000 times, and an assembly at that cap may fall
+short of `target`; an assembly that no extender lengthens serves only targets
+it reaches. Otherwise it returns the largest variant, and `Unchanged` for a
+glyph without a construction, for a construction with neither a variant nor a
+usable assembly, and for a NaN target. O(log constructions + variants + parts²);
 walking the assembly's glyphs, O(parts × repetitions). Script-style
 alternates come from shaping with the `ssty` feature, and dotless bases for
 accents from `dtls`, both through the ordinary shaping path.
@@ -501,7 +502,8 @@ accents from `dtls`, both through the ordinary shaping path.
    as HarfBuzz's `UNSAFE_TO_BREAK` does, reshapes both pieces; elsewhere the
    glyphs split as they are. A word wider than the line, which has no UAX #14
    opportunity, breaks at grapheme boundaries, as CSS
-   `overflow-wrap: anywhere` does, so wrapped text never overflows. With a
+   `overflow-wrap: anywhere` does, so a line overflows only where one
+   grapheme cluster is wider than it. With a
    line limit, the last line ends with an ellipsis, U+2026 from the fallback
    chain, after the last grapheme cluster that fits, at the end of the
    paragraph's own direction. No hyphenation. A layout keeps its shaped
@@ -586,7 +588,7 @@ Discovery reads Linux font directories and Fontconfig configuration.
 | Configuration | `/etc/fonts/fonts.conf` and its `<include>` tree, at most 16 levels deep, with a deeper include, or one of a file or directory already read anywhere in the tree, as Fontconfig's `_FcConfigParse` skips every file it has loaded, skipped and counted in the diagnostic: `<dir>`, `<alias>` (`prefer`, `accept`, `default`), `<selectfont>` (`acceptfont`, `rejectfont` by glob and pattern), `<match target="pattern">` edits of `family`, `hintstyle`, and `embeddedbitmap`, and `<match target="font">` edits of `hintstyle` and `embeddedbitmap`, tested against the matched face's family, weight, and size; a `<match>` with any other test is skipped whole and counted; for single-valued properties the first value after all edits applies; other elements are counted in a diagnostic |
 | Face record | Path, face index, size and mtime, family and subfamily (name IDs 1, 2, 16, 17, 21, 22), weight, width, and slope (`OS/2`, `fvar` axes and named instances), colour formats, the OpenType script tags its `GSUB` and `GPOS` list and whether it has only AAT `morx`, so fallback ranks faces without opening them, code point coverage as 256-code-point page bitsets |
 | Index cache | `faces-v<format>.bin` in `$XDG_CACHE_HOME/<app>/faetype/` (`$XDG_CACHE_HOME` defaulting to `~/.cache`), with `<app>` from the caller, or in a directory the caller gives: little-endian, bounds-checked as untrusted input and read into memory rather than mapped, since a mapping of a file any process of the user can write could fault on truncation; face records read their strings, lists, and coverage in place; written to a new temporary file and renamed, after which the files of earlier formats (`faces-v1.bin` up to the one before the current) are removed from that directory |
-| Rescan | Walks the font directories recursively, as Fontconfig scans each `<dir>`. Directory mtimes find added and removed entries, and every indexed file's size and mtime are compared, since a file overwritten in place leaves its directory's mtime alone. Parses only new or changed files (directory, `name`, `OS/2`, `fvar`, `cmap`, and the script lists of `GSUB` and `GPOS`); a file whose stat succeeds but whose read is refused for want of permission is indexed as unreadable by its size and its status-change time instead of its mtime, which a change of its permissions moves too, and read again once either changes, and one whose read fails otherwise is read again by the next walk; a directory or file modified within 2 s of a walk, or after it, is checked again by the next, since coarse timestamps can hide a change, and one whose stored time the clock has not yet passed by 2 s, as after the clock was set back, is listed or read again by the current walk. O(directories + files) |
+| Rescan | Walks the font directories recursively, as Fontconfig scans each `<dir>`. Directory mtimes find added and removed entries, and every indexed file's size and mtime are compared, since a file overwritten in place leaves its directory's mtime alone. Parses only new or changed files (directory, `COLR`, `OS/2`, `cmap`, `fvar`, `head`, `hhea`, `maxp`, `name`, `post`, and the script lists of `GSUB` and `GPOS`); a file whose stat succeeds but whose read is refused for want of permission is indexed as unreadable by its size and its status-change time instead of its mtime, which a change of its permissions moves too, and read again once either changes, and one whose read fails otherwise is read again by the next walk; a directory or file modified within 2 s of a walk, or after it, is checked again by the next, since coarse timestamps can hide a change, and one whose stored time the clock has not yet passed by 2 s, as after the clock was set back, is listed or read again by the current walk. O(directories + files) |
 | Matching | Alias list, then CSS-style weight, width, and slope matching. O(faces in family) |
 | Fallback | Per script and language: the caller's chain, then aliases, then the defaults below, then any face covering the cluster. In the alias step, a Han, Kana, Hangul, or Bopomofo run whose row its script or a language chose, not shown with emoji presentation, puts its row's region, in every name form of a style the aliases name, at the first Noto CJK family of that style, before it when it is another region's and after it when it is the run's own; the styles are Sans (`Noto Sans CJK` and the Google Fonts subset `Noto Sans`), Serif (`Noto Serif CJK`, `Noto Serif`), and Sans Mono (`Noto Sans Mono CJK`), compared as family names are. Fontconfig's alias lists name the regions in one order for every language, or name only one. The Simplified Chinese row of a Han run no language names waits for the defaults step, so the aliases' own order comes first, as in Fontconfig. Kana takes the Japanese row, Hangul the Korean, and Bopomofo the Traditional Chinese; in a Chinese tag (`zh`, any language of the `zh` macrolanguage such as `cmn`, `lzh`, `yue`, or `nan`, alone or as `zh`'s extended language, and POSIX locale names with their codeset cut off) a `Hans` or `Hant` script subtag decides before the region (`Hans` SC; `Hant` HK in Hong Kong or Macao, or for Cantonese without a region, else TC), then the region (HK or MO HK, TW TC, others SC), except that Cantonese takes HK. Within each step, for a script that needs a complex shaper (Arabic and Syriac, Hebrew, the Indic scripts, Khmer, Myanmar, Thai and Lao, and the Universal Shaping Engine's scripts), a face whose `GSUB` or `GPOS` lists the run's script ranks first, and a face with only AAT `morx` tables last, since AAT faces get default positioning; for a script the default or Hangul shaper serves, the step's order alone decides, as CSS Fonts 4 § 5.2 asks for shaping data only where the script requires it. Coverage test O(1) per code point |
 
@@ -608,7 +610,7 @@ language, else of the process locale's language, else Simplified Chinese.
 |---|---|---|
 | Warm start | A `FontCollection` loads from a valid index cache within the warm-start budget | Opens the faces it embeds with `Face::bundled` |
 | Scan | Without a valid index, a scan builds a new `FontCollection`; it blocks until done | Runs the scan on its own thread. Until it ends, runs that need a system face draw `.notdef`; then the caller swaps in the new collection and reshapes and repaints the affected paragraphs |
-| Rescan | Watches every font directory and subdirectory through inotify, adding a watch when `IN_CREATE` reports a new directory, behind one file descriptor, and a font directory that does not exist yet through its nearest existing ancestor; a rescan parses only changed files, and also finds the changes in a directory whose watch could not be added | Polls the descriptor in its event loop and runs the rescan on its own thread when it is readable |
+| Rescan | Watches every font directory and subdirectory through inotify, adding a watch when `IN_CREATE` or `IN_MOVED_TO` reports a new directory, behind one file descriptor, and a font directory that does not exist yet through its nearest existing ancestor; a rescan parses only changed files, and also finds the changes in a directory whose watch could not be added | Polls the descriptor in its event loop and runs the rescan on its own thread when it is readable |
 
 Faces in the font directories under `/usr/share`, which only the package
 manager writes, are memory-mapped read-only on 64-bit targets (read into
@@ -621,9 +623,16 @@ over one, which truncates it in place, cannot fault the process with
 
 The standard library has no memory mapping or inotify, so discovery and the
 [shared cache](#shared-cache) declare the C library's `mmap`, `munmap`,
-`inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` through `extern "C"`. These calls,
-the [SIMD kernels](#simd-kernels)' loads, stores, and dispatch, the lookup hash's call to the SSE4.2 CRC32 instruction, and its NEON polynomial and comparison of a cached key's bytes on AArch64, are FæType's only `unsafe` code, each block with its safety comment; parsing
-stays safe.
+`inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` through
+`extern "C"`. Outside tests, FæType's only `unsafe` code is:
+
+- these calls, the ownership of the inotify descriptor, and a mapping's byte
+  slice and its `Send` and `Sync`;
+- the [SIMD kernels](#simd-kernels)' and helpers' loads, stores, and calls;
+- the lookup hash's call to the SSE4.2 CRC32 instruction, and on AArch64 its
+  NEON polynomial and the NEON comparison of a cached key's bytes.
+
+Each block has its safety comment. Parsing stays safe.
 
 ## Shared cache
 
