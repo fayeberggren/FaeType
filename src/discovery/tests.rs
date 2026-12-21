@@ -3098,3 +3098,38 @@ fn watcher_reports_a_missing_root_s_ancestor_replaced() {
         assert_eq!(collection.rescan().family("Beta").len(), 1);
     }
 }
+
+/// A font file and a directory of fonts, neither of which the scan may
+/// read, become readable.
+#[test]
+fn watcher_reports_a_change_of_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new("watch-permissions");
+    let file = root.write("fonts/b.ttf", font(&spec("Beta", "b")));
+    root.write("fonts/sub/c.ttf", font(&spec("Gamma", "c")));
+    let dir = root.path().join("fonts/sub");
+    root.write(
+        "etc/fonts.conf",
+        conf(&format!(
+            "<dir>{}</dir>",
+            root.path().join("fonts").display()
+        )),
+    );
+    age(&root.path().join("fonts"));
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(&file, 0);
+    mode(&dir, 0);
+    let mut collection = FontCollection::scan(options(root.path()));
+    let mut watcher = Watcher::new(&collection).unwrap();
+    for (path, open, family) in [(&file, 0o644, "Beta"), (&dir, 0o755, "Gamma")] {
+        mode(path, open);
+        assert!(watcher.read().unwrap(), "{family}");
+        collection = collection.rescan();
+        assert_eq!(collection.family(family).len(), 1);
+        watcher.update(&collection);
+        // Root reads them all the same.
+        watcher.read().unwrap();
+    }
+}

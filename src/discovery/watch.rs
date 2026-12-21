@@ -64,6 +64,7 @@ pub(crate) const FLAGS: Option<c_int> = Some(0o4000 | 0o2_000_000);
 pub(crate) const FLAGS: Option<c_int> = None;
 
 /// The inotify event bits discovery reads (`<sys/inotify.h>`).
+const IN_ATTRIB: u32 = 0x4;
 const IN_CLOSE_WRITE: u32 = 0x8;
 const IN_MOVED_FROM: u32 = 0x40;
 const IN_MOVED_TO: u32 = 0x80;
@@ -77,9 +78,11 @@ const IN_ONLYDIR: u32 = 0x0100_0000;
 const IN_ISDIR: u32 = 0x4000_0000;
 
 /// What a watch reports: entries added, removed, renamed, or rewritten,
-/// and the directory itself removed or moved. One mask for every role,
-/// since the kernel keeps one mask per directory.
-const MASK: u32 = IN_CLOSE_WRITE
+/// permissions changed, which can make a font readable or no longer so, and
+/// the directory itself removed or moved. One mask for every role, since
+/// the kernel keeps one mask per directory.
+const MASK: u32 = IN_ATTRIB
+    | IN_CLOSE_WRITE
     | IN_MOVED_FROM
     | IN_MOVED_TO
     | IN_CREATE
@@ -258,6 +261,9 @@ impl Watcher {
                 }
                 continue;
             }
+            // An event without a name is of the directory itself, whose
+            // permissions can hide what lies below it: a step to every font
+            // directory under it.
             let name = OsStr::from_bytes(name);
             if let Some((ancestor, roots)) = self.pending.get(&wd) {
                 let step = ancestor.join(name);
