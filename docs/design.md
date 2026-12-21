@@ -11,7 +11,7 @@ It targets Linux first and depends on the standard library only.
 
 | Part | Owns | Cost |
 |---|---|---|
-| [Discovery](#discovery) | Font directories, the Fontconfig configuration subset, the face index cache | O(changed files) per rescan |
+| [Discovery](#discovery) | Font directories, the Fontconfig configuration subset, the face index cache | O(directories + files) per rescan |
 | [Containers](#containers) | sfnt, TTC/OTC, WOFF, WOFF2 | O(output bytes) |
 | [Tables](#tables) | Zero-copy, bounds-checked readers over font bytes | O(1) per field read |
 | [Outlines](#outlines-and-variations) | `glyf` with composites, CFF, CFF2; variations | O(points) per glyph |
@@ -21,7 +21,7 @@ It targets Linux first and depends on the standard library only.
 | [Math table](#math-table) | OpenType `MATH` constants, glyph info, and stretchy constructions | Per accessor |
 | [Rasterisation](#rasterisation) | One path renderer for glyphs, SVG, and strokes: integer area-coverage accumulation, a CPU executor, and a GPU executor | O(segment crossings + pixels) |
 | [Sparse strips](#sparse-strips) | Large paths as sparse strips, their gap windings, and spans | O(segments + tile hits) |
-| [SIMD kernels](#simd-kernels) | AVX2, SSE4.2, and NEON forms of the CPU executor's resolve, span, and packing loops | As the scalar loops |
+| [SIMD kernels](#simd-kernels) | AVX2, SSE4.2, and NEON forms of the CPU executor's resolve and packing loops and of making lines from flattened points | As the scalar loops |
 | [Atlas](#atlas) | Entry keys, shelf packing, page eviction | O(shelves in class) per entry |
 | [Shared cache](#shared-cache) | Coverage shared between processes through strike files, optional | O(log entries) per lookup |
 | [Stroker](#stroker) | Centre-line paths to fill outlines | O(flattened segments + join and cap segments) |
@@ -82,10 +82,11 @@ FæType is built in three levels:
 
 ## Tables
 
-`Font<'a>` borrows the font bytes and resolves the table directory once
-(binary search by tag). Each table type is a view whose accessors check
-offsets against the table length and return `Result`. A malformed font yields
-an error at its first bad read, never undefined behaviour; parsing contains no
+`Directory::parse` reads the table directory once, and `Font<'a>` borrows it
+with the font bytes and finds a table in it by binary search. Each table type
+is a view whose accessors check offsets against the table length and return
+`Result` or `Option`. A malformed font yields an error or `None` at its first
+bad read, never undefined behaviour; parsing contains no
 `unsafe`.
 
 | Group | Tables |
@@ -191,11 +192,11 @@ face records decode WOFF and WOFF2 faces this way.
   offsets; `USE_MY_METRICS` is honoured; phantom points are kept for
   variations; and the outline moves so its left phantom point lies at x = 0,
   as HarfBuzz draws it. Instructions are skipped by their length field.
-- CFF/CFF2: a charstring interpreter with operand stack ≤ 513 (CFF2), subr
-  nesting ≤ 10, at most 200.000 operators and operands per glyph counted
-  across its subroutine calls (HarfBuzz's `HB_CFF_MAX_OPS`), stem hints
-  (`hstem`, `vstem`, `hintmask`, `cntrmask`) collected for
-  [grid fitting](#grid-fitting), `seac` accent composition, and `blend`
+- CFF/CFF2: a charstring interpreter with operand stack ≤ 48 (CFF) or 513
+  (CFF2), subr nesting ≤ 10, at most 200.000 operators and operands per glyph
+  counted across its subroutine calls (HarfBuzz's `HB_CFF_MAX_OPS`), stem
+  hints (`hstem`, `vstem`, `hintmask`) collected for
+  [grid fitting](#grid-fitting) and `cntrmask` skipped, `seac` accent composition, and `blend`
   evaluated against the instance's region scalars.
 - Decoder work: each load counts its work as it goes, charging each part
   before doing it, and fails once that passes 2²¹ units (`MAX_WORK`), or the
@@ -244,8 +245,9 @@ Light mode snaps along the vertical axis only, from one of two sources:
 | Outline analysis | `glyf` faces, and CFF glyphs without usable hints: for Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, CJK, and other blue-zone scripts, per-face analysis measures standard stem heights and blue zones (baseline, x-height, cap height, ascender, descender) from reference characters; per glyph, segments and edges are detected on the outline and linked into stems. The reference characters are those the ttfautohint manual (1.8.4) lists for FreeType's autofitter, clusters and the subscript, superscript, and Khmer-symbol styles left out, plus FæType's own CJK set; Symbol-encoded faces get no script zones. Segments, links, edges, and interpolation follow the published FreeType auto-hinter design (freetype.org/autohinting; Turner and Lemberg, TUGboat 24:3) with FæType's own thresholds, and add curve-extremum segments and pointed tips at a glyph's top and bottom |
 
 Edges snap to blue zones and the pixel grid; strong points move with edges,
-and weak points are interpolated. O(points log points) per glyph, cached per
-face instance and size.
+and weak points are interpolated. O(points log points) per glyph. An instance
+measures its zones and standard stems once (`FaceInstance::fit_globals`), and
+a `Scratch` keeps them scaled for the instance and size it last fitted.
 
 ## Shaping
 
