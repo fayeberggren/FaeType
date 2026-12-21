@@ -1,6 +1,6 @@
 //! FæType: font parsing, text shaping, and the path renderer that fills
 //! glyphs and paths with integer area coverage (see `docs/design.md`,
-//! whose Status table lists the parts not built yet).
+//! whose Status table lists each part and its module).
 
 pub mod atlas;
 pub mod bitmap;

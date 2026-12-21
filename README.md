@@ -8,8 +8,7 @@ FæType builds with `cargo build` and depends on the standard library only.
 `tools/fetch-data.sh` fetches the test data, and
 `cargo test --workspace --release` runs the tests, as
 [docs/testing.md](docs/testing.md) describes.
-[docs/design.md](docs/design.md) describes the design and what is built so
-far.
+[docs/design.md](docs/design.md) describes the design and what is built.
 
 ## Licence
 
