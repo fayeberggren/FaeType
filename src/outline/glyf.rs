@@ -9,17 +9,21 @@
 //! each component record, contour end, and point read, each point a
 //! component's placement moves, and the `gvar` work of every visit.
 //!
-//! A composite places each component by its 2 × 2 transform and its
-//! offset, the offset scaled only under `SCALED_COMPONENT_OFFSET`, or for
-//! a point-matched component (`ARGS_ARE_XY_VALUES` clear) so that the
+//! A composite places each component by its 2 × 2 transform and its offset,
+//! the offset scaled only under `SCALED_COMPONENT_OFFSET`, or for a
+//! point-matched component (`ARGS_ARE_XY_VALUES` clear) so that the
 //! component's point lands on the composite's point of the given number,
 //! counted from the composite's first point, as FreeType and fontTools
-//! count it. A component naming a glyph already on its path is skipped,
-//! as HarfBuzz's decycler skips it. `USE_MY_METRICS` gives the composite
-//! the component's phantom points. The outline is drawn moved so its left
-//! phantom point lies at x = 0, as HarfBuzz draws it, which places a glyph
-//! whose `hmtx` bearing differs from its x minimum, or whose deltas move
-//! that point, at its bearing. Instructions are skipped by their length.
+//! count it. The composite's four phantom points follow the points it has
+//! so far, and the component's follow its own, as OpenType numbers them;
+//! HarfBuzz takes a composite's number past its points for one of the
+//! component's, and FreeType refuses the glyph. A component naming a glyph
+//! already on its path is skipped, as HarfBuzz's decycler skips it.
+//! `USE_MY_METRICS` gives the composite the component's phantom points. The
+//! outline is drawn moved so its left phantom point lies at x = 0, as
+//! HarfBuzz draws it, which places a glyph whose `hmtx` bearing differs
+//! from its x minimum, or whose deltas move that point, at its bearing.
+//! Instructions are skipped by their length.
 //!
 //! A simple glyph without variations is drawn as its points decode, its
 //! coordinates' sums drawn as they are under the identity transform when
@@ -615,21 +619,29 @@ fn load_data(
         let scaled = component.flags & (SCALED_COMPONENT_OFFSET | UNSCALED_COMPONENT_OFFSET)
             == SCALED_COMPONENT_OFFSET;
         let shift = if scaled { transform(offset) } else { offset };
+        let place = |point: Point| {
+            let moved = transform(point);
+            [moved[0] + shift[0], moved[1] + shift[1]]
+        };
         for point in &mut scratch.points[start..] {
-            let moved = transform(*point);
-            *point = [moved[0] + shift[0], moved[1] + shift[1]];
+            *point = place(*point);
         }
         if component.flags & ARGS_ARE_XY_VALUES == 0 {
             // Point matching: the composite's point args[0], counted from
             // its first point, and the component's point args[1].
-            let parent = base + component.args[0] as usize;
-            let child = start + component.args[1] as usize;
-            if parent < start && child < scratch.points.len() {
+            let numbered = |points: &[Point], phantoms: [Point; 4], number: i32| {
+                let number = number as usize;
+                match points.get(number) {
+                    Some(&point) => Some(point),
+                    None => phantoms.get(number - points.len()).copied(),
+                }
+            };
+            let (composite, own) = scratch.points[base..].split_at(start - base);
+            let target = numbered(composite, phantoms, component.args[0]);
+            let point = numbered(own, own_phantoms.map(place), component.args[1]);
+            if let (Some(target), Some(point)) = (target, point) {
                 budget.work.charge(moved)?;
-                let delta = [
-                    scratch.points[parent][0] - scratch.points[child][0],
-                    scratch.points[parent][1] - scratch.points[child][1],
-                ];
+                let delta = [target[0] - point[0], target[1] - point[1]];
                 for point in &mut scratch.points[start..] {
                     point[0] += delta[0];
                     point[1] += delta[1];
@@ -2003,6 +2015,28 @@ pub mod tests {
         assert_eq!(commands[8], Command::Line([115.0, 15.0]));
         let (commands, _) = decode(&glyphs, 2).unwrap();
         assert_eq!(commands[0], Command::Move([50.0, 0.0]));
+    }
+
+    #[test]
+    fn matches_components_by_phantom_points() {
+        // The square, points 0 to 3 and right phantom point 5 at (500, 0),
+        // then itself halved and matched by the two given points.
+        let corners = [(0, 0, true), (0, 10, true), (10, 10, true), (10, 0, true)];
+        let square = simple_glyph(&[corners.to_vec()], false);
+        let second = |points: [i16; 2]| {
+            let pair = composite(&[
+                (0, ARGS_ARE_XY_VALUES, [0, 0], vec![]),
+                (0, WE_HAVE_A_SCALE, points, vec![8192]),
+            ]);
+            decode(&[square.clone(), pair], 1).unwrap().0[6]
+        };
+        // The component's, at (250, 0) once halved, onto (10, 10).
+        assert_eq!(second([2, 5]), Command::Move([-240.0, 10.0]));
+        // Its point 1, at (0, 5), onto the composite's.
+        assert_eq!(second([5, 1]), Command::Move([500.0, -5.0]));
+        // No point has the number 8.
+        assert_eq!(second([8, 1]), Command::Move([0.0, 0.0]));
+        assert_eq!(second([1, 8]), Command::Move([0.0, 0.0]));
     }
 
     #[test]

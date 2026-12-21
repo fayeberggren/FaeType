@@ -310,7 +310,10 @@ and y coordinates. A composite glyph places other glyphs, its components:
 - Offsets and 2 × 2 transforms apply. Offsets are scaled only under
   `SCALED_COMPONENT_OFFSET`, as Microsoft's default leaves them unscaled.
 - A point-matched component (`ARGS_ARE_XY_VALUES` clear) is placed so that its
-  point lands on the parent's.
+  point lands on the parent's. Either may be a phantom point (below), as in
+  OpenType: a glyph's come after its other points, and the parent's after the
+  points it has so far. HarfBuzz takes a parent's number past those points for
+  one of the component's own, and FreeType refuses the glyph.
 - `gvar` deltas apply to component offsets, and `USE_MY_METRICS` is honoured.
 - Each glyph's phantom points, the four extra points that mark its side
   bearings and advances, are kept for variations. The outline moves so that
