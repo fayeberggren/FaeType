@@ -64,13 +64,14 @@ const BROKEN: u8 = 1;
 const NON_MYANMAR: u8 = 2;
 
 /// The Myanmar category of `u`, by the character classes of Microsoft's
-/// specification, with the medial LA apart from HA, and the digits and
-/// the punctuation U+104A and U+104B as generic bases that take marks,
-/// as HarfBuzz has them, and the characters Unicode added
-/// since by their Indic categories: the Shan and Tai Laing letters of
-/// Myanmar Extended-B and Shwe Palaung's of Extended-A as consonants,
-/// U+A9E5 as an above-base vowel, the Tai Laing tones as Pwo tones, and
-/// their digits and Extended-C's as generic bases. O(1).
+/// specification, with the medial LA apart from HA, and the digits,
+/// Latin's too, the punctuation U+104A and U+104B, and the Khamti
+/// logograms as generic bases that take marks, as HarfBuzz has them, and
+/// the characters Unicode added since by their Indic categories: the Shan
+/// and Tai Laing letters of Myanmar Extended-B and Shwe Palaung's of
+/// Extended-A as consonants, U+A9E5 as an above-base vowel, the Tai Laing
+/// tones with the dot below, and their digits and Extended-C's as generic
+/// bases. O(1).
 fn category(u: u32) -> u8 {
     use cat::*;
     match u {
@@ -89,11 +90,12 @@ fn category(u: u32) -> u8 {
         | 0xA9E7..=0xA9EF
         | 0xA9FA..=0xA9FE
         | 0xAA60..=0xAA6F
-        | 0xAA71..=0xAA76
+        | 0xAA71..=0xAA73
         | 0xAA7A
         | 0xAA7E..=0xAA7F => C,
         0x1021..=0x102A | 0x1052..=0x1055 => IV,
-        0x1040..=0x1049
+        0x0030..=0x0039
+        | 0x1040..=0x1049
         | 0x104A
         | 0x104B
         | 0x1090..=0x1099
@@ -113,8 +115,8 @@ fn category(u: u32) -> u8 {
         0x102F | 0x1030 | 0x1058 | 0x1059 => V_BLW,
         0x102B | 0x102C | 0x1056 | 0x1057 | 0x1062 | 0x1067 | 0x1068 | 0x1083 => V_PST,
         0x1032 | 0x1036 => A,
-        0x1037 => DB,
-        0x1063 | 0x1064 | 0x1069..=0x106D | 0xAA7B..=0xAA7D => PT,
+        0x1037 | 0xAA7C | 0xAA7D => DB,
+        0x1063 | 0x1064 | 0x1069..=0x106D | 0xAA7B => PT,
         0x1038 | 0x1087..=0x108D | 0x108F | 0x109A..=0x109C => SM,
         0x00B2 | 0x00B3 | 0x2074 | 0x2082..=0x2084 => SM_PST,
         0xFE00..=0xFE0F => VS,
@@ -510,12 +512,18 @@ mod tests {
         assert_eq!(found(&[0x200C]), [(1, NON_MYANMAR)]);
         // A kinzi without a base is broken, as long as it is longest.
         assert_eq!(found(&[0x1004, 0x103A, 0x1039, 0x102D]), [(4, BROKEN)]);
-        // The section signs take marks.
-        assert_eq!(found(&[0x104A, 0x102D]), [(2, CONSONANT)]);
+        // The section signs, Latin digits, and Khamti logograms take
+        // marks.
+        for base in [0x104A, 0x31, 0xAA74] {
+            assert_eq!(found(&[base, 0x102D]), [(2, CONSONANT)]);
+        }
         // A superscript digit writes a tone after a syllable, and needs
         // none.
         assert_eq!(found(&[0x1000, 0x102D, 0xB2]), [(3, CONSONANT)]);
         assert_eq!(found(&[0xB2, 0x1000]), [(1, NON_MYANMAR), (1, CONSONANT)]);
+        // A Tai Laing tone comes before a post-base vowel, as the dot
+        // below does.
+        assert_eq!(found(&[0x1000, 0xAA7C, 0x102C]), [(3, CONSONANT)]);
     }
 
     #[test]
