@@ -2121,26 +2121,80 @@ evicted entry is rasterised again, never drawn stale.
 
 ## Colour glyphs
 
-| Format | Rendering |
-|---|---|
-| COLRv1 | The paint graph (solid, linear, radial, and sweep gradients with extend modes, glyph clips, transforms, composites with every COLRv1 mode, variable paints) evaluated by the paint pipeline; paint tables nested ≤ 64 deep, ≤ 65.536 paint tables visited per glyph, cycle detection on paint references; a `PaintColrGlyph` is clipped to the referenced glyph's `ClipBox`, as HarfBuzz, FreeType, and Skia do. A glyph without a `ClipBox` whose graph is unbounded under the specification's boundedness rules, `PaintComposite`'s per-mode rules included (`SRC_IN` and `DEST_IN` bounded when either side is, `SRC` and `SRC_OUT` by the source, `DEST` and `DEST_OUT` by the backdrop, `CLEAR` always, the rest when both are), is not drawn, as the specification requires |
-| COLRv0 | Layered solid glyphs |
-| SVG-in-OpenType | Each document parsed once per font (gzip-compressed documents decompressed); the glyph's element rendered by the SVG renderer; a face keeps at most 128 MiB of decoded documents; the glyph's element draws as a `use` in the root's coordinate system with an unclipped em-square viewport, CPAL entries for `var(--colorN)`, and `currentColor` starting as the text colour |
-| CBDT/CBLC, sbix | Bitmap strikes: PNG (CBDT formats 17–19, sbix `png `) and JPEG (sbix `jpg `); sbix `dupe` followed once; the nearest strike at or above the requested size whose record for the glyph decodes, else the largest that does, with mipmapped scaling, since recent Apple Color Emoji stores some strikes in Apple's undocumented `emjc` format, which FæType does not decode. The face orders its strikes by size once, on its first colour bitmap, keeping 4 bytes a strike and 8 for each distinct size, so a draw walks them without sorting. Each bitmap is [embedded image data](#embedded-images); a glyph whose bitmap is in another format or fails to decode uses the face's outline, else `.notdef` |
-| EBDT/EBLC | Monochrome and grey bitmap strikes, used in place of the outline only at a strike's exact ppem and only while Fontconfig's `embeddedbitmap` is true (its default), drawn unscaled; colour bitmaps are unaffected |
+A colour font stores its coloured drawings in one of several formats. When a
+face has several, FæType takes the first that it has in this order:
 
-When a face has several, the preference is COLRv1, COLRv0, SVG, then bitmap.
-COLR and SVG glyphs are drawn by the [paint pipeline](#paint-pipeline), and
-colour bitmaps scaled as above, into RGBA pages
-([Atlas](#atlas)); foreground-colour paints use the run's text colour and are
-keyed by it. A bitmap, colour or EBDT, lies at the whole pixel nearest its
-position from the pen, since an atlas entry starts at a whole pixel. The
-outline that sbix's flags bit 1 asks to draw over the bitmap is not drawn,
-which the sbix chapter leaves optional.
-A picture records whether it may read the text colour: a COLR colour
-reference to the foreground (palette index 0xFFFF), or an SVG `currentColor`
-that resolves to a colour of the text colour's bits, the inherited initial
-`color` or one equal to it, whether or not that paint reaches a pixel.
+| Format | What it holds | Drawn |
+|---|---|---|
+| COLRv1 | A graph of paints | By the [paint pipeline](#paint-pipeline) |
+| COLRv0 | Layers of solid-coloured glyphs | By the paint pipeline |
+| SVG-in-OpenType | SVG documents | By the paint pipeline, through the [SVG](#svg) renderer |
+| CBDT/CBLC, sbix | Bitmaps at fixed sizes (strikes) | Scaled (below) |
+
+The results go into RGBA pages ([Atlas](#atlas)).
+
+EBDT/EBLC holds monochrome and grey strikes, not colour ones. A strike replaces
+the outline only at its exact ppem, and only while Fontconfig's
+`embeddedbitmap` is true, its default. It is drawn unscaled. Colour bitmaps do
+not depend on that setting.
+
+**COLRv1.** The paint pipeline evaluates solid paints; linear, radial, and
+sweep gradients with their extend modes; glyph clips; transforms; composites in
+every COLRv1 mode; and variable paints.
+
+- Paint tables nest at most 64 deep, and a glyph visits at most 65.536. Cycles
+  of paint references are detected.
+- A `PaintColrGlyph` is clipped to the referenced glyph's `ClipBox`, as
+  HarfBuzz, FreeType, and Skia do.
+- A glyph without a `ClipBox` whose graph is unbounded is not drawn, as the
+  specification requires. Its boundedness rules include one per mode of
+  `PaintComposite`:
+
+| Composite mode | Bounded when |
+|---|---|
+| `CLEAR` | Always |
+| `SRC`, `SRC_OUT` | The source is |
+| `DEST`, `DEST_OUT` | The backdrop is |
+| `SRC_IN`, `DEST_IN` | Either is |
+| Any other | Both are |
+
+**SVG-in-OpenType.**
+
+- Each document is parsed once per font, after decompression when it is
+  gzip-compressed. A face keeps at most 128 MiB of decoded documents.
+- The glyph's element draws as a `use` in the root's coordinate system, with an
+  unclipped viewport of one em square.
+- `var(--colorN)` takes the entries of `CPAL`, the font's palettes, and
+  `currentColor` starts as the text colour.
+
+**CBDT/CBLC and sbix.**
+
+- Images are PNG (CBDT formats 17–19, sbix `png `) or JPEG (sbix `jpg `), as
+  [embedded image data](#embedded-images). An sbix `dupe` record, which names
+  another glyph's image, is followed once.
+- The strike is the nearest at or above the requested size whose record for the
+  glyph decodes, else the largest that does. It is scaled through mipmaps,
+  smaller copies halved step by step. Recent Apple Color Emoji stores some
+  strikes in Apple's undocumented `emjc` format, which FæType does not decode.
+- The face orders its strikes by size once, on its first colour bitmap, and
+  keeps 4 bytes a strike and 8 for each distinct size. So a draw walks them
+  without sorting.
+- A glyph whose bitmap is in another format or fails to decode uses the face's
+  outline, else `.notdef`.
+- The outline that bit 1 of sbix's flags asks to draw over the bitmap is not
+  drawn, which the sbix chapter leaves optional.
+
+A bitmap, colour or EBDT, lies at the whole pixel nearest its position from the
+pen, since an atlas entry starts at a whole pixel.
+
+**Text colour.** Paints in the foreground colour use the run's text colour. So
+a picture that may read it is keyed by it, whether or not that paint reaches a
+pixel:
+
+- a COLR picture, when a colour reference names the foreground (palette index
+  0xFFFF);
+- an SVG picture, when a `currentColor` resolves to a colour of the text
+  colour's bits, the inherited initial `color` or one equal to it.
 
 ## Paint pipeline
 
