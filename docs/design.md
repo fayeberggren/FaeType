@@ -500,10 +500,10 @@ does (`SKIP_MAYBE`):
 | ZWJ | Skippable | Skippable |
 | ZWNJ | Skippable only in backtrack and lookahead, the glyphs around the matched ones. So it still blocks a ligature | Skippable |
 | Mongolian free variation selectors (U+180B–U+180D, U+180F), tag characters, and a CGJ that blocks a reordering | Not skippable | Skippable |
-| Any other CGJ | Skippable | Skippable |
+| Any other default-ignorable, such as any other CGJ | Skippable | Skippable |
 
-For the features below the joiner is never skipped, as HarfBuzz's
-manual-joiner flags have it:
+For the features below, HarfBuzz's manual-joiner flags narrow this. A ZWJ is
+stepped over only in backtrack and lookahead, and a ZWNJ nowhere in `GSUB`:
 
 | Shaper | Joiner | Features |
 |---|---|---|
@@ -511,6 +511,7 @@ manual-joiner flags have it:
 | Myanmar | ZWJ | Its own features |
 | Arabic | ZWJ | `ccmp`, `locl`, `rlig`, `rclt`, and `calt` |
 | USE | ZWJ | `akhn`, `rphf`, `pref`, and its basic and other features |
+| All | ZWJ | `mark` and `mkmk`, so no mark attaches across one |
 
 ### Step 3: select the script shaper
 
