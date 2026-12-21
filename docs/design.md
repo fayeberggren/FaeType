@@ -1380,215 +1380,275 @@ stay private.
 
 ## Rasterisation
 
-One algorithm, two executors, identical output.
+One path renderer turns outlines into coverage, how much of each pixel the
+shape covers. It has two executors: one for the CPU (`CpuRasterizer`), and one
+for the GPU, as compute kernels. Both run the same algorithm and give identical
+output.
 
-1. **Outline** at the instance's coordinates, grid-fitted per mode, and
-   transformed to device space with the subpixel offset: 4 horizontal phases,
-   plus 4 vertical phases for text at a fractional vertical position, such as
-   text in a slide animation; laid-out text sits on whole device rows. The
-   raster is axis-aligned and the key holds no transform: a caller animating
-   scale draws through an offscreen layer, and a rotation or skew samples the
-   entry bilinearly through the instance's transform.
-2. **Flatten.** A curve of degree d is cut into n = ⌈√(d (d − 1) M /
-   (8 tol))⌉ pieces of equal parameter step, M the largest second
-   difference |Pᵢ₊₂ − 2 Pᵢ₊₁ + Pᵢ| of its control points (Wang's formula)
-   and tol = 1/16 px, and its points at parameters i / n are joined by
-   chords; a quadratic whose points are collinear takes its end alone. On a
-   piece from a to b, the chord's point at parameter t lies within
-   (t − a)(b − t) / 2 × max |C''| ≤ d (d − 1) M / (8 n²) ≤ tol of the
-   curve's, since C'' is d (d − 1) times a convex combination of the second
-   differences, so the polyline and the curve lie within 1/16 px of each
-   other. n and the points are computed in `f64`, which adds less than
-   2⁻²⁰ px to that bound, and each point is rounded to the nearest 1/256
-   px, at most √2/512 px away. The output is line segments in 24.8 fixed
-   point. O(segments).
-3. **Accumulate.** For each segment and each pixel row it crosses, add its
-   signed area to the cell it covers and the rest of its signed cover to the
-   next cell, as font-rs does, of a 32-bit (16.16) integer buffer. All
-   arithmetic is 32-bit, so no driver needs `shaderInt64`: a segment's
-   crossings of row and column boundaries step as the integer quotient and
-   remainder of its 24.8 slope, a DDA, instead of a product of two
-   coordinates, which reaches 2³⁶ in a supersampled 256 px entry. The DDA
-   keeps each crossing exact, a grid position plus a remainder over the
-   segment's extent, and each area term adds the remainders' shares,
-   cover × remainder ÷ extent rounded to nearest. Lines longer than 1.024
-   raster pixels are split, so every such product stays below 2²⁹. A cell's
-   full cover is the difference of its crossings' covers, each rounded once,
-   so covers sum exactly along a row and the winding past a line is whole.
-   A cell left of the raster's first column adds to that column, so a
-   segment left of the raster carries its whole cover into it, as the gaps
-   of [sparse strips](#sparse-strips) count it, and a cell right of its last
-   column adds nothing. Dropping the remainder would put a crossing up to
-   1/256 px off and one edge's area up to 1/256 of a pixel, more than the
-   reference test's tolerance leaves after 8-bit rounding; with it, each
-   term is off by at most 1/65.536 of a pixel. The GPU executor runs one
-   invocation per segment with atomic adds; integer addition is
-   associative, so the result does not depend on order and equals the CPU
-   executor's. The CPU executor takes the same crossings from each row's
-   distance to the column boundary ahead, a whole number in units of 1/dy
-   that falls by |dx| per unit of rise, so a row that crosses no boundary
-   takes its area from its two distances alone. O(Σ cells crossed).
-4. **Resolve.** Per row, take the prefix sum; coverage is `min(|winding|, 1)`
-   for nonzero or the folded value for even-odd, scaled to 8 bits. O(pixels).
-   The GPU resolve writes coverage into a storage buffer, four 8-bit texels
-   per `u32` with rows padded to 4 bytes, so no 8-bit storage feature is
-   needed. The caller copies it into an R8 page with `vkCmdCopyBufferToImage`,
-   `bufferRowLength` set to the padded width, so no storage-image format
-   feature is needed either. RGBA8 pages take the paint pipeline's CPU
-   pictures, which the caller uploads.
+| Term | Meaning |
+|---|---|
+| Cell | One accumulator of the raster: a pixel, or 1/16 of one when supersampled |
+| Cover | How much of a cell's height a line crosses, positive or negative by its direction |
+| Winding | How many times the outline goes around a point, counted with its direction. The nonzero fill rule fills where it is not 0, and the even-odd rule where it is odd |
+| Walk | Going along a line through the cells it crosses |
+| Supersampled | Drawn at 4 × 4 cells a pixel, then averaged. [Overlapping contours](#overlapping-contours) need it |
+| Job | One raster to fill: an entry of the atlas, a strip, or a band of a paint fill |
+| Scratch | The buffer that holds the cells and the coverage while jobs run, 16 MiB (`raster::SCRATCH`) |
+
+A size decides the path a drawing takes:
 
 | Size | Path |
 |---|---|
-| ≤ 256 px | Rasterised once into an atlas slot, sampled by instanced quads |
+| ≤ 256 px | Rasterised once into an [atlas](#atlas) slot, sampled by instanced quads |
 | > 256 px, or geometry that changes every frame, such as a morphing shape | [Sparse strips](#sparse-strips), drawn each frame |
 
-**Fill work.** Before any job of a glyph's, a path's, or a paint fill's raster
-runs, its producer counts the work of filling it and refuses it past a limit
-that grows with the size s it draws at, in whole pixels rounded up and at most
-4.096 (`raster::work_size`): a glyph's pixels per em, its picture's for a COLR
-or SVG glyph, and for a path or an SVG document the pixels per em of the glyph
-a stroke outlines or the longer side of the area it draws in, never its own
-extent. A glyph takes at most 2²⁰ + 2¹⁷ s + 16 s² units
-(`raster::max_work`): the walks and strips along an outline grow with its
-length, s times its em's; the cells of a raster as large as its em, which fits
-an atlas entry, with s², supersampled 16 s²; and the floor covers a detailed
-glyph's many lines at small sizes. A path takes 4 times that
-(`raster::PATH_WORK`), since a stroke's outline has several times the lines of
-the path it strokes. A paint fill or clip takes 2²⁰ + 2¹⁷ s + 64 s²
-(`paint::max_fill_work`), since it may resolve every cell of its bands and a
-picture may span 2 em a side; from 32 to 105 px and from 3.197 px its picture's
-own limit is the smaller. A picture takes at most 2²² + 2¹⁰ s² pixel operations
-in all, and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`): its
-compilation's work, its own surface's pixels, and everything it draws ([Paint
-pipeline](#paint-pipeline)); the floor covers a detailed picture's many line
-walks at small sizes, and 2¹⁰ s² is 256 operations a pixel of a picture 2 em a
-side. The work counts 8 units (`raster::CROSSING`) for each cell a
-line's walk may cross, at most the rows it spans and the column boundaries it
-crosses, ⌈|dy|⌉ + 1 and ⌈|dx|⌉ pixels by its extents, since walking a cell
-retires about 60 to 80 instructions and resolving one 14 to 46 in the scalar reference and 1 to 10 through the SIMD kernels; and 1 for each cell
-its jobs clear and resolve, 16 a pixel when supersampled: the raster's own when
-both its sides fit an atlas entry, even where it draws as strips, else its
-strips' tiles, with 8 for each line a strip walks, the strips the producer then
-leaves for the strip path to draw; a paint fill counts its bands' cells, and 8
-for each line each band after the first sets up, or, supersampled and past an
-atlas entry a side, its sparse strips as a raster's where they count less, with
-the walks of the lines they need beyond its bounds: those below it down to its
-last tile row's bottom, those right of it moved onto its right side, and its
-horizontal edges. It tiles them only while those walks fit its limit and the
-tiling, at most 280 bytes for each of 2 hits a line and one for each tile row a
-walk crosses, fits a band's 16 MiB scratch; only where those walks and 8 for a
-hit a line count less than its bands; and only where bands that fit its limit
-still fit it with 8 for each hit it could bin, since once tiled its bands count
-8 more for each hit the strips binned. Lines are counted as they are made, so
-a refused raster's count stops at the line that passes the limit, before any
-job runs; at 16 px per em a raster just within the limit takes about
-9,5 × 10⁶ instructions to draw. Past it a glyph draws `.notdef` and a stroke or
-path nothing ([Failure modes](#failure-modes)), as either draws nothing past
-2²⁰ px a side, and a paint fill abandons its picture, whose limit takes these
-counts too.
+### Step 1: outline
 
-**Face strain.** Those limits bound each raster and picture, not a face's
-total, so each face also meters its rasters, colour pictures, and colour
-glyphs' images in leaky buckets, a level each (`Face::strain`,
-`face::Meter`), atomic counts its instances share. An outline raster weighs
-each part of its work, at most at that part's limit: its fill work at 1, its
-overlap test's at 32, and its decoder work and the points its flattening
-samples at 16 each (`face::RasterWork`), about what a unit of each retires
-against a unit of fill work, 3,5 instructions. In a raster the overlap test
-stops at an eighth of the glyph limit and at most 2²¹
-(`RasterWork::max_overlap`), the entry then supersampling, and the flattening at
-a 16th of it and at most 2²¹ points (`RasterWork::max_flattened`), the glyph
-then drawing `.notdef`. Up to 4.096 px each raster, the glyph's and any
-`.notdef` drawn in its place together, adds its weighted work to the raster
-level and lets out 2²³ plus a quarter of the glyph limit (`RasterWork::drain`);
-one that draws nothing lets out no more than it adds, so empty glyphs, drawn
-anew each time, cannot make room for heavy ones. Each outline load of
-`FaceInstance::extents` and of a variable advance without `HVAR` adds its
-decoder work, 16 a unit, to the raster level too, and lets out no more than it
-adds and at most 2²³; a hostile face's extents and varied advances load
-nothing. A COLR or SVG glyph's picture
-below 1.022 px, where its limit still grows, adds 32 for each pixel operation it
-took, its compilation's among them, and at most its limit, to the picture
-level, and lets out 32 for each of a quarter of the limit, or no more than
-it adds when it draws nothing. An SVG glyph or colour bitmap, at every size,
-adds 64 for each unit of its images' reading and decoding work
-([Embedded images](#embedded-images)) to the decode level, and lets out no
-more than it adds and at most 64 × 2²¹ (`face::MAX_DECODED`). No level
-falls below 0. Once one passes 2³⁰ (`face::MAX_STRAIN`) the face is hostile
-for good and logs one line: each glyph but `.notdef` then draws `.notdef`'s
-raster without its own outline being tried (`GlyphRaster::hostile`), a
-colour glyph included; once one passes 2³¹, which only a `.notdef` heavier
-than its drain, or work already under way, can add, it rasterises nothing
-for good, `.notdef` included. The atlas and the shared cache never hold the
-`.notdef` a hostile face draws under another glyph's key ([Atlas](#atlas));
-entries drawn before the face turned stay.
+The glyph's outline is taken at the instance's coordinates, grid-fitted by its
+mode, and moved to device space with its subpixel offset. There are 4
+horizontal phases of that offset. Text at a fractional vertical position, such
+as in a slide animation, has 4 vertical phases too. Laid-out text sits on whole
+device rows.
 
-So a face's rasters cost at most the drain each, however many it draws,
-beyond 2³⁰ units and one raster at its limits for each thread drawing: a
-glyph of dense points weighing just under the drain costs 2,7 × 10⁷
-instructions a raster at 16 px and 3,1 × 10⁷ at 64 px without filling the
-level, while one whose overlap test reaches its cap turns its face hostile
-after 144 rasters and 2,8 × 10⁹ instructions at 16 px, and after 29 and
-2,6 × 10⁹ at 64 px. A face's SVG glyphs and colour bitmaps likewise read
-and decode at most 2²¹ units each without filling the decode level: glyphs
-of 2 MB of empty deflate blocks, the heaviest data a byte measured, take
-1,2 × 10⁹ instructions each in a bitmap and 1,0 × 10⁹ in an SVG glyph with
-its base64 text, and glyphs of a 1.430 × 1.430 16-bit PNG converted through
-a `cHRM` matrix 1,6 × 10⁹ and 1,4 × 10⁹, without ever filling it. A
-1.400 × 1.400 JPEG of noise at full quality, 5,7 MB, turns its face hostile
-at its third draw, after 3,4 × 10⁹ instructions in a bitmap and 4,0 × 10⁹
-in an SVG glyph; a 4.096 × 4.096 JPEG at its first, after 5,8 × 10⁹ and
-5,0 × 10⁹; and a 4.096 × 4.096 JPEG whose scans code as many blocks as
-[Embedded images](#embedded-images) allow at its first, after 1,5 × 10¹⁰
-and 1,4 × 10¹⁰. One draw still takes what its limits allow before its
-level can react: 64 MiB of empty deflate blocks in a bitmap take
-3,7 × 10¹⁰ instructions and leave the face dead, a bitmap glyph whose
-strikes hold four such JPEGs, its 2²⁶ pixels, each failing after its last
-scan, 4,9 × 10¹⁰, and one whose 86.500 strikes share a 776-byte 1 × 1 JPEG
-padded to 512 pixels, each failing likewise, its 64 MiB, 3,7 × 10¹⁰. Grid
-fitting's work is not weighed: under `Mode::Light` a
-glyph of 84.000 points that costs 2,4 × 10⁷ instructions unfitted at 16 px costs
-5,4 × 10⁷. Rasters past 4.096 px, pictures from 1.022 px, where real ones reach
-0,63 of their limit, and a colour bitmap's scaling are not metered. The
-heaviest outline load measured, 283.321 units, keeps 1,85 times under the drain
-of an extents' or varied advance's load: a load of 2¹⁹ units, about 1,1 × 10⁷
-instructions, fills nothing, and a composite chain of 131.000 points loading
-1.047.456 units turns its face hostile after 129 extents and 2,9 × 10⁹
-instructions.
-Measured at the default location, each axis's extremes, every corner of the
-design space (1.024 sampled ones past 10 axes), and each named instance, the
-heaviest raster of the test data, of 12 variable and colour families from Google
-Fonts, of Noto Sans CJK SC's variable build, and of a desktop's system fonts
-keeps 1,5 or more under its drain at every size of the table below (glyphs 1562
-and 1563 of Handjet with every axis at an extreme), and the heaviest colour
-picture 1,46 or more (Noto Color Emoji's COLRv1 build at 8 px). The largest
-image of a real colour bitmap font, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`,
-takes a third of the decode drain with its 54.202 bytes; no real font's SVG
-glyph measured embeds an image, and no bitmap SVG font of Fontself, which makes
-them, was available to measure. Fontself asks for glyph images of about
-500 × 500 pixels, which fit the drain as 8-bit PNG even stored uncompressed,
-1,32 times under it in an SVG glyph, and of at most 1.000 × 1.000, half the
-drain, which fit up to 0,82 bytes of PNG a pixel in an SVG glyph, base64 text
-included, and 1,1 in a colour bitmap. Two photographs of the test data scaled
-to 1.000 × 1.000 and saved by ImageMagick as 8-bit PNG with alpha keep 1,14
-times or more under it in the shape of a letter covering 69 % of the square,
-but filling the square, at 1,02 and 1,15 bytes a pixel, pass it by up to 1,21
-times in an SVG glyph, whose face then turns hostile after 39 uncached draws
-and 1,8 × 10¹⁰ instructions, and 1,02 times in a colour bitmap, after 331; and
-every glyph of the 17 colour bitmap and 7 SVG faces of the test data, the
-desktop's fonts, and the Google Fonts families, drawn three times at each
-of 8, 16, 32, 64, and 256 px, and at 1.024 px too in faces of up to 500
-glyphs, leaves every level at 0. So no real font moves a level from 0,
-whatever it draws and however long.
+The raster is axis-aligned, and its key holds no transform. A caller that
+animates scale draws through an offscreen layer. A rotation or skew samples the
+entry bilinearly through the instance's transform.
 
-The heaviest glyph, stroke, COLR fill or clip, raster, and colour picture of
-the test data's real fonts, and the heaviest stroke and picture of resvg's
-test documents, keep these margins under their limits (strokes of every
-glyph's outline, 1/25 em wide with round joins, at the glyph's size; a
-raster's overlap test, flattening, and weighted work at the default location;
-colour pictures of the COLR fonts the fill check draws and of HarfBuzz's
-SVG-in-OpenType test fonts, counted in all; each document drawn with its longer
-side at the size):
+### Step 2: flatten
+
+Curves become line segments, in 24.8 fixed point: 24 whole bits and 8 bits of
+fraction, so a unit is 1/256 px. This takes O(segments).
+
+- A curve of degree d is cut into n = ⌈√(d (d − 1) M / (8 tol))⌉ pieces of equal
+  parameter step (Wang's formula). M is the largest second difference
+  |Pᵢ₊₂ − 2 Pᵢ₊₁ + Pᵢ| of its control points, and tol = 1/16 px.
+- Its points at parameters i / n are joined by chords. A quadratic whose points
+  are collinear takes its end alone.
+- n and the points are computed in `f64`, and each point is rounded to the
+  nearest 1/256 px.
+
+The polyline and the curve lie within 1/16 px of each other. On a piece from a
+to b, the chord's point at parameter t lies within (t − a)(b − t) / 2 × max
+|C''| ≤ d (d − 1) M / (8 n²) ≤ tol of the curve's, since C'' is d (d − 1) times
+a convex combination of the second differences. Computing in `f64` adds less
+than 2⁻²⁰ px to that bound, and the rounding at most √2/512 px.
+
+### Step 3: accumulate
+
+For each segment and each pixel row it crosses, the executor adds the
+segment's signed area to the cell it covers, and the rest of its cover to the
+next cell, as font-rs does. The cells are 32-bit integers in 16.16 fixed point.
+This takes O(Σ cells crossed).
+
+- **32-bit arithmetic.** No driver needs `shaderInt64`. Multiplying two
+  coordinates would reach 2³⁶ in a supersampled 256 px entry. So a segment's
+  crossings of row and column boundaries step by the whole quotient and the
+  remainder of its slope, a digital differential analyser (DDA).
+- **Exact crossings.** Each crossing is a grid position plus a remainder over
+  the segment's extent, and each area term adds the remainder's share, cover ×
+  remainder ÷ extent, rounded to nearest. So each term is off by at most
+  1/65.536 of a pixel. Dropping the remainder would put a crossing up to
+  1/256 px off and one edge's area up to 1/256 of a pixel, more than the
+  reference test's tolerance leaves after 8-bit rounding.
+- **Split lines.** Lines longer than 1.024 raster pixels are split, so every
+  such product stays below 2²⁹.
+- **Whole winding.** A cell's full cover is the difference of its crossings'
+  covers, each rounded once. So covers sum exactly along a row, and the winding
+  past a line is whole.
+- **Beyond the sides.** A cell left of the raster's first column adds to that
+  column. So a segment left of the raster carries its whole cover into it, as
+  the gaps of [sparse strips](#sparse-strips) count it. A cell right of the
+  last column adds nothing.
+
+The GPU executor runs one invocation per segment with atomic adds. Integer
+addition does not depend on order, so the result equals the CPU executor's.
+The CPU executor takes the same crossings from each row's distance to the
+column boundary ahead, a whole number in units of 1/dy that falls by |dx| per
+unit of rise. A row that crosses no boundary takes its area from its two
+distances alone.
+
+### Step 4: resolve
+
+Each row's cells are summed from the left, and the sum at a cell is its
+winding. Coverage is `min(|winding|, 1)` under the nonzero rule, and the
+winding folded into 0 to 1 under even-odd, scaled to 8 bits. This takes
+O(pixels).
+
+- The GPU resolve writes coverage into a storage buffer, four 8-bit texels per
+  `u32` with rows padded to 4 bytes, so it needs no 8-bit storage feature.
+- The caller copies it into a page of format R8 (one byte a pixel) with
+  `vkCmdCopyBufferToImage`, `bufferRowLength` set to the padded width, so it
+  needs no storage-image format feature either.
+- RGBA8 pages take the paint pipeline's CPU pictures, which the caller uploads.
+
+### Fill work
+
+A hostile font can ask for a raster of any cost. So before any job of a
+glyph's, a path's, or a paint fill's raster runs, its producer counts the work
+of filling it, and refuses it past a limit. The limits grow with the size
+s that it draws at (`raster::work_size`), in whole pixels rounded up and at
+most 4.096:
+
+| Drawn | s |
+|---|---|
+| A glyph | Its pixels per em |
+| A COLR or SVG glyph's picture | The glyph's pixels per em |
+| A stroke of a glyph's outline | The glyph's pixels per em |
+| Any other path, or an SVG document | The longer side of the area it draws in, never its own extent |
+
+| Limit | Units | Why |
+|---|---|---|
+| Glyph (`raster::max_work`) | 2²⁰ + 2¹⁷ s + 16 s² | The walks and strips along an outline grow with its length, s times its em's. The cells of a raster as large as its em grow with s², supersampled 16 s². The floor covers a detailed glyph's many lines at small sizes |
+| Path (`raster::PATH_WORK`) | 4 times the glyph's | A stroke's outline has several times the lines of the path it strokes |
+| Paint fill or clip (`paint::max_fill_work`) | 2²⁰ + 2¹⁷ s + 64 s² | It may resolve every cell of its bands, and a picture may span 2 em a side. From 32 to 105 px and from 3.197 px its picture's own limit is the smaller |
+| Picture (`paint::max_work`) | 2²² + 2¹⁰ s², and at most 2³⁰, which it reaches from 1.022 px | The floor covers a detailed picture's many line walks at small sizes. 2¹⁰ s² is 256 operations a pixel of a picture 2 em a side |
+
+A picture's limit counts its compilation's work, its own surface's pixels, and
+everything it draws, in pixel operations ([Paint pipeline](#paint-pipeline)).
+The others count:
+
+| Counts | For each |
+|---|---|
+| 8 units (`raster::CROSSING`) | Cell that a line's walk may cross, by its extents: ⌈\|dy\|⌉ + 1 rows and ⌈\|dx\|⌉ column boundaries at most. Walking a cell retires about 60 to 80 instructions |
+| 1 unit | Cell that its jobs clear and resolve, 16 a pixel when supersampled. Resolving a cell retires 14 to 46 instructions in the scalar reference and 1 to 10 through the [SIMD kernels](#simd-kernels) |
+
+Which cells its jobs resolve depends on what draws it:
+
+| Drawn as | Cells and lines counted |
+|---|---|
+| A raster with both sides within an atlas entry | The raster's own cells, even where it draws as strips |
+| A larger raster | The cells of its strips' tiles, with 8 units for each line that a strip walks. The producer leaves these strips for the strip path to draw |
+| A paint fill in bands, jobs of as many rows as fit the scratch | Its bands' cells, with 8 units for each line that each band after the first sets up |
+| A paint fill in strips | As a larger raster's strips, with the walks of the lines they need beyond the fill's bounds: those below it down to its last tile row's bottom, those right of it moved onto its right side, and its horizontal edges |
+
+A paint fill draws in strips when it is supersampled, passes an atlas entry a
+side, and counts less so. It is cut into tiles to find out only when:
+
+- those walks fit its limit;
+- the tiling fits a band's 16 MiB scratch. A *hit* is a run of tiles that one
+  line touches in one tile row. The tiling takes at most 280 bytes a hit, for
+  2 hits a line and one for each tile row that a walk crosses;
+- those walks, and 8 units for a hit a line, count less than its bands;
+- bands that fit its limit still fit it with 8 units for each hit it could
+  make. Once the fill is tiled, its bands count 8 units more for each hit made.
+
+Lines are counted as they are made, so the count of a refused raster stops at
+the line that passes the limit, before any job runs. At 16 px per em a raster
+just within the limit takes about 9,5 × 10⁶ instructions to draw.
+
+| Past its limit | Result |
+|---|---|
+| A glyph | Draws `.notdef` ([Failure modes](#failure-modes)) |
+| A stroke or path | Draws nothing |
+| A paint fill | Abandons its picture, whose limit takes these counts too |
+
+A glyph and a path also draw nothing past 2²⁰ px a side.
+
+### Face strain
+
+The limits above bound each raster and picture, not all that a face draws. So
+each face also meters its work in three leaky buckets: work fills a bucket, and
+each draw lets some out. A bucket's level is the face's *strain*
+(`Face::strain`, `face::Meter`). The levels are atomic counts that the face's
+instances share, and none falls below 0.
+
+| Meter | Filled by | Adds | Lets out |
+|---|---|---|---|
+| Raster | Each raster up to 4.096 px, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 2²³ plus a quarter of the glyph limit (`RasterWork::drain`). A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
+| Raster | Each outline load of `FaceInstance::extents`, and of a variable advance without `HVAR` | Its decoder work, 16 a unit | No more than it adds, and at most 2²³ |
+| Picture | A COLR or SVG glyph's picture below 1.022 px, where its limit still grows | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of a quarter of the limit. A picture that draws nothing lets out no more than it adds |
+| Decode | An SVG glyph or colour bitmap, at every size | 64 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | No more than it adds, and at most 64 × 2²¹ (`face::MAX_DECODED`) |
+
+An outline raster weighs each part of its work (`face::RasterWork`), about by
+what a unit of the part retires against a unit of fill work, 3,5 instructions:
+
+| Part | Weight | Stops at | Then |
+|---|---|---|---|
+| Fill work | 1 | The glyph limit | The glyph draws `.notdef` |
+| Overlap test | 32 | An eighth of the glyph limit, and at most 2²¹ (`RasterWork::max_overlap`) | The entry supersamples |
+| Points that flattening samples | 16 | A 16th of the glyph limit, and at most 2²¹ (`RasterWork::max_flattened`) | The glyph draws `.notdef` |
+| Decoder work | 16 | The [decoder's limit](#outlines-and-variations) | The glyph draws `.notdef` |
+
+| Once a strain passes | The face |
+|---|---|
+| 2³⁰ (`face::MAX_STRAIN`) | Is hostile for good, and logs one line. Each glyph but `.notdef`, a colour glyph included, then draws `.notdef`'s raster without its own outline being tried (`GlyphRaster::hostile`). `FaceInstance::extents` and varied advances load nothing |
+| 2³¹ | Rasterises nothing for good, `.notdef` included. Only a `.notdef` heavier than what it lets out, or work already under way, can add that much |
+
+The atlas and the shared cache never hold the `.notdef` that a hostile face
+draws under another glyph's key ([Atlas](#atlas)). Entries drawn before the
+face turned hostile stay.
+
+**What a hostile font can cost.** A face's rasters cost at most what each lets
+out, however many it draws, beyond 2³⁰ units and one raster at its limits for
+each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
+2²¹ units each without raising the decode strain.
+
+| Outline glyphs | Instructions | The face turns hostile |
+|---|---|---|
+| Of dense points, weighing just under what a raster lets out | 2,7 × 10⁷ a raster at 16 px, 3,1 × 10⁷ at 64 px | Never |
+| Whose overlap test reaches its cap, at 16 px | 2,8 × 10⁹ in all | After 144 rasters |
+| The same at 64 px | 2,6 × 10⁹ in all | After 29 rasters |
+| An outline load of 2¹⁹ units, for extents or a varied advance | About 1,1 × 10⁷ a load | Never |
+| A chain of composites, 131.000 points loading 1.047.456 units, for extents | 2,9 × 10⁹ in all | After 129 extents |
+
+| Image glyphs | As a bitmap | In an SVG glyph | The face turns hostile |
+|---|---|---|---|
+| 2 MB of empty deflate blocks, the heaviest data a byte measured, as base64 text in SVG | 1,2 × 10⁹ each | 1,0 × 10⁹ each | Never |
+| A 1.430 × 1.430 16-bit PNG converted through a `cHRM` matrix | 1,6 × 10⁹ each | 1,4 × 10⁹ each | Never |
+| A 1.400 × 1.400 JPEG of noise at full quality, 5,7 MB | 3,4 × 10⁹ in all | 4,0 × 10⁹ in all | At its third draw |
+| A 4.096 × 4.096 JPEG | 5,8 × 10⁹ | 5,0 × 10⁹ | At its first |
+| A 4.096 × 4.096 JPEG whose scans code as many blocks as [Embedded images](#embedded-images) allow | 1,5 × 10¹⁰ | 1,4 × 10¹⁰ | At its first |
+
+One draw still takes what its limits allow before the strain can act:
+
+| Bitmap glyph | Instructions of one draw |
+|---|---|
+| 64 MiB of empty deflate blocks | 3,7 × 10¹⁰, after which the face rasterises nothing |
+| Strikes that hold four of the last JPEGs above, the glyph's 2²⁶ pixels, each failing after its last scan | 4,9 × 10¹⁰ |
+| 86.500 strikes that share a 776-byte 1 × 1 JPEG padded to 512 pixels, the glyph's 64 MiB, each failing after its last scan | 3,7 × 10¹⁰ |
+
+**What is not metered.**
+
+- Grid fitting's work. Under `Mode::Light` a glyph of 84.000 points that costs
+  2,4 × 10⁷ instructions unfitted at 16 px costs 5,4 × 10⁷.
+- Rasters past 4.096 px.
+- Pictures from 1.022 px, where real ones reach 0,63 of their limit.
+- The scaling of a colour bitmap.
+
+**What real fonts do.** No real font measured moves a strain from 0, whatever
+it draws and however long. Every glyph of the 17 colour bitmap and 7 SVG faces
+of the test data, a desktop's system fonts, and the Google Fonts families named
+below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
+1.024 px too in faces of up to 500 glyphs. That left every strain at 0.
+
+| Heaviest | Under what it lets out |
+|---|---|
+| Raster: glyphs 1562 and 1563 of Handjet, with every axis at an extreme | 1,5 times or more, at every size of the table below |
+| Colour picture: Noto Color Emoji's COLRv1 build at 8 px | 1,46 times or more |
+| Outline load: 283.321 units | 1,85 times, of an extents' or varied advance's load |
+| Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
+
+The rasters and pictures are those of the test data, of 12 variable and colour
+families from Google Fonts, of Noto Sans CJK SC's variable build, and of a
+desktop's system fonts. Each was measured at the default location, at each
+axis's extremes, at every corner of the design space (1.024 sampled ones past
+10 axes), and at each named instance.
+
+No real font's SVG glyph measured embeds an image. Fontself, a tool that makes
+bitmap SVG fonts, could not be measured, as no font of its was available. It
+asks for glyph images of about 500 × 500 pixels, and of at most 1.000 × 1.000:
+
+| Glyph image, as 8-bit PNG | Against what the decode meter lets out |
+|---|---|
+| 500 × 500, even stored uncompressed, in an SVG glyph | 1,32 times under |
+| 1.000 × 1.000, which takes half of it for its pixels | Fits up to 0,82 bytes of PNG a pixel in an SVG glyph, base64 text included, and 1,1 in a colour bitmap |
+| Two photographs of the test data scaled to 1.000 × 1.000, saved by ImageMagick with alpha, in the shape of a letter that covers 69 % of the square | 1,14 times or more under |
+| The same filling the square, at 1,02 and 1,15 bytes a pixel | Up to 1,21 times over in an SVG glyph, whose face turns hostile after 39 uncached draws and 1,8 × 10¹⁰ instructions; 1,02 times over in a colour bitmap, after 331 draws |
+
+### Margins of real fonts
+
+This table gives each limit and, below it, how many times the heaviest real
+work fits it:
 
 | Size, px | 8 | 16 | 32 | 64 | 256 | 1.024 | 4.096 |
 |---|---|---|---|---|---|---|---|
@@ -1599,7 +1659,7 @@ side at the size):
 | Raster's overlap test | 12,8 | 9,2 | 13,2 | 19,2 | 19,0 | 11,3 | 5,4 |
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
-| Raster drain | 8.913.152 | 9.176.064 | 9.703.424 | 10.764.288 | 17.301.504 | 46.399.488 | 209.977.344 |
+| Raster drain, what a raster lets out | 8.913.152 | 9.176.064 | 9.703.424 | 10.764.288 | 17.301.504 | 46.399.488 | 209.977.344 |
 | Raster | 7,4 | 6,1 | 5,5 | 5,0 | 3,8 | 2,5 | 2,6 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
@@ -1608,53 +1668,71 @@ side at the size):
 | Colour picture | 5,9 | 6,0 | 6,4 | 6,5 | 7,4 | 8,3 | 10,0 |
 | SVG picture | 274,9 | 153,1 | 50,1 | 21,0 | 14,7 | 60,0 | 9,9 |
 
-A COLR fill's work grows with the size until its picture passes 4.096 px a
-side, so the check also draws at 2.048, 3.072, and 3.584 px, keeping 17,9;
-15,3; and 76,2. Against its picture's limit, 2³⁰ there and the smaller, the
-heaviest keeps 63,3 at 3.584 px and 64,2 at 4.096. An SVG stroke always
-supersamples, so past 256 px a side it fills as sparse strips where they count
-less: the frame most of resvg's documents stroke around the whole picture
-counts the cells of the tiles its sides cross, 9.344.352 at 4.096 px, where its
-bands would resolve every cell of its bounds, 266.379.648: a margin of 114,9
-against the picture's 2³⁰ there. A picture's limit stops growing at 2³⁰
-from 1.022 px, and at 4.096 px the heaviest SVG picture measured keeps 9,9 and
-the heaviest colour picture 10,0. The pictures the 64 MiB layer memory
-abandons, most of them from 1.024 px, are not measured.
+| Row | What was drawn |
+|---|---|
+| Glyph, and a raster's overlap test, flattening, and weighted work | The glyphs of the test data's real fonts, at the default location |
+| Stroke | Every such glyph's outline, 1/25 em wide with round joins, at the glyph's size |
+| COLR fill | The fills and clips of the test data's COLR fonts |
+| Colour picture | The pictures of those COLR fonts and of HarfBuzz's SVG-in-OpenType test fonts, counted in all |
+| SVG stroke, SVG picture | resvg's test documents, each drawn with its longer side at the size |
 
-The GPU executor is the batch format and the accumulation and resolve compute
-kernels as SPIR-V 1.5 modules, with their buffer bindings, workgroup sizes,
-and dispatch counts per sequence. `RasterBatch` holds a frame's jobs, their
-lines and walks, and sequences, each sequence within the 16 MiB scratch
-(`raster::SCRATCH`): a line within its job's rows as it lies there, walked
-from end to end, 5 words with its job, as every line of an atlas entry's job
-is; one
-that reaches past them, and a strip's, as a walk clipped to them, 9 words,
-where it starts and ends added. `RasterBatch::words` lays them out, with
-each coverage row's job and row, as the kernels read them.
-`raster::gpu::Kernel::spirv` gives each kernel's module, which FæType's own
-kernel builder (`shader`) writes from Rust:
+- **COLR fills** grow with the size until their picture passes 4.096 px a side,
+  so 2.048, 3.072, and 3.584 px are measured too, with margins of 17,9; 15,3;
+  and 76,2. Against the picture's limit, 2³⁰ there and the smaller, the heaviest
+  has 63,3 at 3.584 px and 64,2 at 4.096.
+- **SVG strokes** always supersample, so past 256 px a side they fill as sparse
+  strips where these count less. The frame that most of resvg's documents
+  stroke around the whole picture counts the cells of the tiles its sides
+  cross, 9.344.352 at 4.096 px. Its bands would resolve every cell of its
+  bounds, 266.379.648. Against the picture's 2³⁰ there, its margin is 114,9.
+- **Pictures** that the 64 MiB layer memory abandons, most of them from
+  1.024 px, are not measured.
+
+### GPU executor
+
+The GPU executor is two compute kernels, accumulate and resolve, as SPIR-V 1.5
+modules (Vulkan's shader format), with their buffer bindings, workgroup sizes,
+and dispatch counts. FæType's own kernel builder (`shader`) writes them from
+Rust, and `raster::gpu::Kernel::spirv` gives each. FæType does not depend on
+Vulkan. The caller creates the pipelines and buffers, records the clears,
+dispatches, and copies with the dependencies in [Atlas](#atlas), and samples
+the pages.
+
+`RasterBatch` holds a frame's jobs, their lines and walks, and the sequences
+they are split into, each within the scratch. `RasterBatch::words` lays them
+out as the kernels read them, with each coverage row's job and row:
+
+| Record | Holds | Words |
+|---|---|---|
+| Line | A line within its job's rows, as every line of an atlas entry's job is, walked from end to end, and its job | 5 |
+| Walk | A line that reaches past its job's rows, or a strip's line, clipped to them: where the walk starts and ends added | 9 |
+| Row | A row of coverage | 2 |
 
 | Part | Layout |
 |---|---|
-| Workgroup | 64 × 1 × 1 invocations (`gpu::WORKGROUP`); invocation x takes the line, walk, or row whose record, of `record` words, 5, 9, or 2, starts at word `first` + x times that, and those from `count` on do nothing |
+| Workgroup | 64 × 1 × 1 invocations (`gpu::WORKGROUP`). Invocation x takes the record that starts at word `first` + x times the `record` words. Those from `count` on do nothing |
 | Set 0, binding 0 | Read-only storage buffer of `u32`: the batch's words |
 | Set 0, binding 1 | Read-write storage buffer of `i32`: the scratch, a sequence's cells from word 0, then its coverage |
 | Push constants | 20 bytes (`gpu::Push`): the first record's word, the count, the job table's word, the coverage's first scratch word, and the words a record takes, by which the accumulation tells lines from walks |
-| Per sequence | `gpu::plan`: the bytes of cells to clear, then each kernel's dispatches, the accumulation's over the sequence's lines and then its walks, split at 65.535 workgroups, Vulkan's least `maxComputeWorkGroupCount[0]`, and needing no dependency among themselves; `gpu::coverage`: each job's byte offset and padded row length in the scratch for the copy, none for a job of no pixels; a strip's tiles lie side by side, each copied into its own slot |
+| Per sequence, `gpu::plan` | The bytes of cells to clear, then each kernel's dispatches. The accumulation's go over the sequence's lines and then its walks, split at 65.535 workgroups, the least `maxComputeWorkGroupCount[0]` that Vulkan guarantees. They need no dependency among themselves |
+| Per sequence, `gpu::coverage` | For the copy, each job's byte offset and padded row length in the scratch, none for a job of no pixels. A strip's tiles lie side by side, each copied into its own slot |
 
-The kernels compute in 32-bit integers with 32-bit atomic adds on a storage
-buffer, so they need no optional device feature, and divide only
-non-negative values, since SPIR-V states no rounding for `OpSDiv` and Vulkan
-makes `OpSRem` of a negative operand poison without `maintenance8`. A strip
-is a job like an atlas entry, its rows' sums starting from its gap winding,
-so the same two kernels fill both. FæType has no Vulkan dependency: the
-caller creates the pipelines and buffers, records the clears, dispatches,
-and copies with the dependencies in [Atlas](#atlas), and samples the pages. SPIR-V 1.5 needs Vulkan 1.2, and the dependencies need
-Vulkan 1.3 or `VK_KHR_synchronization2`; the atomics take `Device` scope,
-so a device that enables `vulkanMemoryModel` enables
-`vulkanMemoryModelDeviceScope` too. The CPU executor,
-`CpuRasterizer`, resolving through the [SIMD kernels](#simd-kernels), gives the same integer results value for value and is the reference that
-tests compare the GPU output with, bit for bit.
+A strip is a job like an atlas entry, except that its rows' sums start from its
+gap's winding. So the same two kernels fill both.
+
+| What the kernels need | Why |
+|---|---|
+| No optional device feature | They compute in 32-bit integers, with 32-bit atomic adds on a storage buffer |
+| Vulkan 1.2 | SPIR-V 1.5 |
+| Vulkan 1.3 or `VK_KHR_synchronization2` | The dependencies |
+| `vulkanMemoryModelDeviceScope`, on a device that enables `vulkanMemoryModel` | The atomics take `Device` scope |
+
+They divide only non-negative values. SPIR-V states no rounding for `OpSDiv`,
+and Vulkan makes `OpSRem` of a negative operand poison without `maintenance8`.
+
+The CPU executor, which resolves through the [SIMD kernels](#simd-kernels),
+gives the same integer results value for value. Tests compare the GPU output
+with it, bit for bit.
 
 ### Sparse strips
 
