@@ -496,6 +496,73 @@ fn composites_opacity_clips_and_masks() {
 }
 
 #[test]
+fn clips_a_use_in_a_clip_path_by_its_own_clip_and_its_shapes() {
+    // The pixels of row 2 and column 2 a clip path of `body` keeps.
+    let kept = |body: &str| {
+        let p = draw(
+            &doc(&format!(
+                r##"<clipPath id="left"><rect width="10" height="20"/></clipPath>
+                    <clipPath id="top"><rect width="20" height="10"/></clipPath>
+                    <clipPath id="half" clipPathUnits="objectBoundingBox">
+                      <rect width=".5" height="1"/></clipPath>
+                    {body}
+                    <rect width="20" height="20" fill="#00ff00" clip-path="url(#c)"/>"##
+            )),
+            20,
+            20,
+        );
+        [(2, 2), (7, 2), (12, 2), (17, 2), (2, 12), (12, 12)].map(|(x, y)| at(&p, x, y)[3] == 255)
+    };
+    // The shape's own clip path.
+    let target = r##"<defs><rect id="r" width="20" height="20" clip-path="url(#left)"/></defs>"##;
+    assert_eq!(
+        kept(&format!(
+            r##"{target}<clipPath id="c"><use href="#r"/></clipPath>"##
+        )),
+        [true, true, false, false, true, false]
+    );
+    // Both the shape's and the `use`'s.
+    assert_eq!(
+        kept(&format!(
+            r##"{target}<clipPath id="c"><use href="#r" clip-path="url(#top)"/></clipPath>"##
+        )),
+        [true, true, false, false, false, false]
+    );
+    // The shape's takes its user space, which the `use`'s x and its own
+    // transform move, and the `use`'s one that x moves.
+    assert_eq!(
+        kept(
+            r##"<defs><rect id="r" width="20" height="20" transform="translate(5)"
+                  clip-path="url(#left)"/></defs>
+                <clipPath id="c"><use href="#r" x="5"/></clipPath>"##
+        ),
+        [false, false, true, true, false, true]
+    );
+    assert_eq!(
+        kept(
+            r##"<defs><rect id="r" width="20" height="20"/></defs>
+                <clipPath id="c"><use href="#r" x="5" clip-path="url(#left)"/></clipPath>"##
+        ),
+        [false, true, true, false, false, true]
+    );
+    // Each takes the shape's box in its element's user space.
+    assert_eq!(
+        kept(
+            r##"<defs><rect id="r" x="5" width="10" height="20" clip-path="url(#half)"/></defs>
+                <clipPath id="c"><use href="#r" x="-5"/></clipPath>"##
+        ),
+        [true, false, false, false, true, false]
+    );
+    assert_eq!(
+        kept(
+            r##"<defs><rect id="r" width="10" height="20" transform="translate(5)"/></defs>
+                <clipPath id="c"><use href="#r" clip-path="url(#half)"/></clipPath>"##
+        ),
+        [false, true, false, false, false, false]
+    );
+}
+
+#[test]
 fn runs_filters() {
     // A flood over half the region, offset by whole pixels: the offset's
     // subregion is its input's, which clips the moved flood.

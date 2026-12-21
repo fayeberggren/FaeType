@@ -1575,7 +1575,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// The clip path `target`, entered: its children's union, each
-    /// clipped by its own clip path, within its own clip path. O(c + s)
+    /// clipped by its own clip path, and by the referenced shape's when a
+    /// `use`, within its own clip path. O(c + s)
     /// for c children and s segments, plus the nested clip paths.
     fn clip_inner(
         &mut self,
@@ -1600,22 +1601,19 @@ impl<'a> Compiler<'a> {
         if matches!(outer, Clip::Empty) {
             return Ok(Clip::Empty);
         }
-        let mut pieces: Vec<(Shape, Extent, Clip)> = Vec::new();
-        for &child in &clip_node.children {
+        let mut pieces: Vec<(Shape, Extent, Vec<Clip>)> = Vec::new();
+        'children: for &child in &clip_node.children {
             self.count_element()?;
             let c = &tree.nodes[child];
             let child_style = clip_style.child(&c.style, false, self.context);
             if !child_style.display || !child_style.visible {
                 continue;
             }
-            // A `use` must reference a shape directly.
-            // The shape, its transform, its style, and the child's own
-            // user space, which its clip path takes.
-            let (shape_node, local, shape_style, space) = match c.kind {
-                kind if kind.is_shape() => {
-                    let t = own_transform(c, Attr::Transform);
-                    (child, t, child_style.clone(), t)
-                }
+            // The shape, its style, and the user space of the element that
+            // holds it: the clip path's own, or the `use`'s, which must
+            // reference a shape directly.
+            let (shape_node, shape_style, space) = match c.kind {
+                kind if kind.is_shape() => (child, child_style.clone(), m),
                 Kind::Use => {
                     let Some(t) = c
                         .attribute(Attr::Href)
@@ -1625,18 +1623,15 @@ impl<'a> Compiler<'a> {
                     else {
                         continue;
                     };
-                    let x = length(c, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, state.viewport));
-                    let y = length(c, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, state.viewport));
                     let target_style = child_style.child(&tree.nodes[t].style, false, self.context);
                     if !target_style.display || !target_style.visible {
                         continue;
                     }
-                    let space = own_transform(c, Attr::Transform);
-                    let m = multiply(
-                        &multiply(&space, &[1.0, 0.0, 0.0, 1.0, x, y]),
-                        &own_transform(&tree.nodes[t], Attr::Transform),
-                    );
-                    (t, m, target_style, space)
+                    let x = length(c, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, state.viewport));
+                    let y = length(c, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, state.viewport));
+                    let own = own_transform(c, Attr::Transform);
+                    let own = multiply(&own, &[1.0, 0.0, 0.0, 1.0, x, y]);
+                    (t, target_style, multiply(&m, &own))
                 }
                 _ => continue,
             };
@@ -1645,36 +1640,39 @@ impl<'a> Compiler<'a> {
             if commands.is_empty() {
                 continue;
             }
-            let child_m = multiply(&m, &local);
+            let own = own_transform(&tree.nodes[shape_node], Attr::Transform);
+            let shape_m = multiply(&space, &own);
             let Some((shape, bounds)) =
-                self.fill_shape(&commands, &child_m, shape_style.clip_rule)?
+                self.fill_shape(&commands, &shape_m, shape_style.clip_rule)?
             else {
                 continue;
             };
-            // A clip path on the child clips it, in its own user space,
-            // before the union.
-            let own = match &child_style.clip_path {
-                Some(id) => {
-                    let child_state = State {
-                        transform: multiply(&m, &space),
-                        viewport: state.viewport,
-                    };
-                    let to_space = crate::paint::invert(&space).unwrap_or(IDENTITY);
-                    let to_space = multiply(&to_space, &local);
-                    let child_bbox = path::bounds(&commands, |p| apply(&to_space, p));
-                    self.clip(id, child_bbox, &child_state)?
+            // The clip paths on the shape and on the `use` clip it before
+            // the union, each in its element's user space.
+            let mut clips = Vec::new();
+            let on_shape = (&shape_style.clip_path, shape_m, IDENTITY);
+            let on_use = (&child_style.clip_path, space, own);
+            let users = [on_shape, on_use];
+            let users = &users[..if c.kind == Kind::Use { 2 } else { 1 }];
+            for (id, transform, to_user) in users {
+                let Some(id) = id else { continue };
+                let user_state = State {
+                    transform: *transform,
+                    viewport: state.viewport,
+                };
+                let user_bbox = path::bounds(&commands, |p| apply(to_user, p));
+                match self.clip(id, user_bbox, &user_state)? {
+                    Clip::None => {}
+                    Clip::Empty => continue 'children,
+                    clip => clips.push(clip),
                 }
-                None => Clip::None,
-            };
-            if matches!(own, Clip::Empty) {
-                continue;
             }
-            pieces.push((shape, Some(bounds), own));
+            pieces.push((shape, Some(bounds), clips));
         }
         if pieces.is_empty() {
             return Ok(Clip::Empty);
         }
-        if pieces.len() == 1 && matches!(outer, Clip::None) && matches!(pieces[0].2, Clip::None) {
+        if pieces.len() == 1 && matches!(outer, Clip::None) && pieces[0].2.is_empty() {
             let (shape, bounds, _) = pieces.pop().expect("one piece");
             return Ok(Clip::Shape(shape, bounds));
         }
@@ -1701,12 +1699,16 @@ impl<'a> Compiler<'a> {
             }
         };
         let mut body = Vec::new();
-        for (shape, _, own) in pieces {
-            let fill = vec![Op::Fill {
+        for (shape, _, clips) in pieces {
+            let mut piece = vec![Op::Fill {
                 shape: Some(shape),
                 paint: black.clone(),
             }];
-            wrap(&mut body, own, fill);
+            for clip in clips {
+                let content = std::mem::take(&mut piece);
+                wrap(&mut piece, clip, content);
+            }
+            body.append(&mut piece);
         }
         wrap(&mut ops, outer, body);
         self.charge(size_of::<Op>() * ops.len())?;
