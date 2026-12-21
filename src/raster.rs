@@ -270,7 +270,10 @@ impl Path {
             };
         }
         let low = |value: f32| unit(value, scale).div_euclid(UNIT);
-        let high = |value: f32| -(-unit(value, scale)).div_euclid(UNIT);
+        let high = |value: f32| {
+            let units = unit(value, scale);
+            units.div_euclid(UNIT) + i32::from(units.rem_euclid(UNIT) != 0)
+        };
         let (left, top) = (low(x0), low(y0));
         Raster {
             x: left,
@@ -3111,6 +3114,19 @@ pub mod tests {
             path,
             Path::new(&[vec![[1.3, 2.0], [10.0, 2.0], [10.0, 7.9]]], true)
         );
+    }
+
+    #[test]
+    fn rounds_a_path_past_the_least_raster_unit_to_no_pixels() {
+        // Raster units reach −2³¹, 8.388.608 pixels left of the origin,
+        // where points farther left lie too.
+        for right in [-8_388_608.0, -8_900_000.0] {
+            let path = Path::new(&[vec![[-9e6, 0.0], [right, 0.0], [right, 10.0]]], false);
+            let raster = path.raster(1.0);
+            assert_eq!((raster.x, raster.width, raster.height), (-8_388_608, 0, 10));
+            let mut lines = Vec::new();
+            assert!(path.lines(1.0, 16.0, false, &mut lines, &mut Tiling::default()));
+        }
     }
 
     #[test]
