@@ -1,5 +1,5 @@
 //! The Fontconfig configuration subset (`docs/design.md`, Discovery,
-//! Linux), read as Fontconfig 2.15 reads it (`fonts-conf(5)`, `fcxml.c`).
+//! Configuration), read as Fontconfig 2.15 reads it (`fonts-conf(5)`, `fcxml.c`).
 //!
 //! [`Config::load`] reads a root file, `/etc/fonts/fonts.conf` by default,
 //! and its `<include>` tree. An include names a file or a directory, whose

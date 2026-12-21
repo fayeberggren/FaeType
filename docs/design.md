@@ -1023,48 +1023,188 @@ carets, and a caret's variation delta set r regions.
 
 ## Discovery
 
-Discovery reads Linux font directories and Fontconfig configuration.
+Discovery finds the fonts installed on a Linux system: it reads the font
+directories and the configuration of Fontconfig, the library that Linux
+desktops choose fonts with. The result is a `FontCollection`.
 
-| Part | Design |
+### Directories
+
+| Font directory | When its variable is unset |
 |---|---|
-| Directories | `$XDG_DATA_HOME/fonts` (default `~/.local/share/fonts`), `~/.fonts`, `$XDG_DATA_DIRS/fonts` (default `/usr/local/share/fonts` and `/usr/share/fonts`), plus every `<dir>` in Fontconfig configuration |
-| Configuration | `/etc/fonts/fonts.conf` and its `<include>` tree, at most 16 levels deep, with a deeper include, or one of a file or directory already read anywhere in the tree, as Fontconfig's `_FcConfigParse` skips every file it has loaded, skipped and counted in the diagnostic: `<dir>`, `<alias>` (`prefer`, `accept`, `default`), `<selectfont>` (`acceptfont`, `rejectfont` by glob and pattern), `<match target="pattern">` edits of `family`, `hintstyle`, and `embeddedbitmap`, and `<match target="font">` edits of `hintstyle` and `embeddedbitmap`, tested against the matched face's family, weight, and size; a `<match>` with any other test is skipped whole and counted; for single-valued properties the first value after all edits applies; other elements are counted in a diagnostic |
-| Face record | Path, face index, size and mtime, family and subfamily (name IDs 1, 2, 16, 17, 21, 22), weight, width, and slope (`OS/2`, `fvar` axes and named instances), colour formats, the OpenType script tags its `GSUB` and `GPOS` list and whether it has only AAT `morx`, so fallback ranks faces without opening them, code point coverage as 256-code-point page bitsets |
-| Index cache | `faces-v<format>.bin` in `$XDG_CACHE_HOME/<app>/faetype/` (`$XDG_CACHE_HOME` defaulting to `~/.cache`), with `<app>` from the caller, or in a directory the caller gives: little-endian, bounds-checked as untrusted input and read into memory rather than mapped, since a mapping of a file any process of the user can write could fault on truncation; face records read their strings, lists, and coverage in place; written to a new temporary file and renamed, after which the files of earlier formats (`faces-v1.bin` up to the one before the current) are removed from that directory |
-| Rescan | Walks the font directories recursively, as Fontconfig scans each `<dir>`. Directory mtimes find added and removed entries, and every indexed file's size and mtime are compared, since a file overwritten in place leaves its directory's mtime alone. Parses only new or changed files (directory, `COLR`, `OS/2`, `cmap`, `fvar`, `head`, `hhea`, `maxp`, `name`, `post`, and the script lists of `GSUB` and `GPOS`); a file whose stat succeeds but whose read is refused for want of permission is indexed as unreadable by its size and its status-change time instead of its mtime, which a change of its permissions moves too, and read again once either changes, and one whose read fails otherwise is read again by the next walk; a directory or file modified within 2 s of a walk, or after it, is checked again by the next, since coarse timestamps can hide a change, and one whose stored time the clock has not yet passed by 2 s, as after the clock was set back, is listed or read again by the current walk. O(directories + files) |
-| Matching | Alias list, then CSS-style weight, width, and slope matching. O(faces in family) |
-| Fallback | Per script and language: the caller's chain, then aliases, then the defaults below, then any face covering the cluster. In the alias step, a Han, Kana, Hangul, or Bopomofo run whose row its script or a language chose, not shown with emoji presentation, puts its row's region, in every name form of a style the aliases name, at the first Noto CJK family of that style, before it when it is another region's and after it when it is the run's own; the styles are Sans (`Noto Sans CJK` and the Google Fonts subset `Noto Sans`), Serif (`Noto Serif CJK`, `Noto Serif`), and Sans Mono (`Noto Sans Mono CJK`), compared as family names are. Fontconfig's alias lists name the regions in one order for every language, or name only one. The Simplified Chinese row of a Han run no language names waits for the defaults step, so the aliases' own order comes first, as in Fontconfig. Kana takes the Japanese row, Hangul the Korean, and Bopomofo the Traditional Chinese; in a Chinese tag (`zh`, any language of the `zh` macrolanguage such as `cmn`, `lzh`, `yue`, or `nan`, alone or as `zh`'s extended language, and POSIX locale names with their codeset cut off) a `Hans` or `Hant` script subtag decides before the region (`Hans` SC; `Hant` HK in Hong Kong or Macao, or for Cantonese without a region, else TC), then the region (HK or MO HK, TW TC, others SC), except that Cantonese takes HK. Within each step, for a script that needs a complex shaper (Arabic and Syriac, Hebrew, the Indic scripts, Khmer, Myanmar, Thai and Lao, and the Universal Shaping Engine's scripts), a face whose `GSUB` or `GPOS` lists the run's script ranks first, and a face with only AAT `morx` tables last, since AAT faces get default positioning; for a script the default or Hangul shaper serves, the step's order alone decides, as CSS Fonts 4 § 5.2 asks for shaping data only where the script requires it. Coverage test O(1) per code point |
+| `$XDG_DATA_HOME/fonts` | `~/.local/share/fonts` |
+| `~/.fonts` | — |
+| `$XDG_DATA_DIRS/fonts` | `/usr/local/share/fonts` and `/usr/share/fonts` |
+| Every `<dir>` in the Fontconfig configuration | — |
+
+### Configuration
+
+Discovery reads `/etc/fonts/fonts.conf` and the files it includes. These
+elements take effect:
+
+| Element | What is read |
+|---|---|
+| `<dir>` | A font directory |
+| `<alias>` | `prefer`, `accept`, and `default`: families to try for another name |
+| `<selectfont>` | `acceptfont` and `rejectfont`, by glob and by pattern |
+| `<match target="pattern">` | Edits of `family`, `hintstyle`, and `embeddedbitmap`, which allows a font's bitmap strikes |
+| `<match target="font">` | Edits of `hintstyle` and `embeddedbitmap`, tested against the matched face's family, weight, and size |
+
+- A `<match>` with any other test is skipped whole and counted. Any other
+  element is counted in a diagnostic.
+- For a property with a single value, the first value after all edits applies.
+- Includes nest at most 16 levels. A deeper `<include>` is skipped and counted
+  in the diagnostic, and so is one of a file or directory already read
+  anywhere in the tree, as Fontconfig's `_FcConfigParse` skips every file it
+  has loaded.
+
+### Face record
+
+A face record holds what discovery knows of one face, so that fallback ranks
+faces without opening them:
+
+- its path, its index in the file, and the file's size and modification time
+  (mtime);
+- its family and subfamily (name IDs 1, 2, 16, 17, 21, 22);
+- its weight, width, and slope (`OS/2`, and `fvar`'s axes and named instances);
+- its colour formats;
+- the OpenType script tags that its `GSUB` and `GPOS` list, and whether it has
+  only Apple's `morx`;
+- the code points it covers, as bitsets of 256 each.
+
+### Index cache
+
+The face records are kept in a file between runs:
+
+| Subject | Rule |
+|---|---|
+| Place | `faces-v<format>.bin` in `$XDG_CACHE_HOME/<app>/faetype/`, or in a directory the caller gives. The caller gives `<app>` too. `$XDG_CACHE_HOME` defaults to `~/.cache` |
+| Form | Little-endian. Records read their strings, lists, and coverage in place |
+| Reading | Bounds-checked as untrusted input, and read into memory rather than mapped. Any process of the user can write the file, and a mapped file that shrinks faults its reader |
+| Writing | To a new temporary file, which is then renamed. After that, the files of earlier formats (`faces-v1.bin` up to the one before the current) are removed from the directory |
+
+### Rescan
+
+A rescan walks the font directories recursively, as Fontconfig scans each
+`<dir>`, and parses only new and changed files. It takes O(directories +
+files).
+
+- **Added and removed entries** show in a directory's mtime.
+- **Changed files** show in their own size and mtime, which are compared for
+  every indexed file. A file overwritten in place leaves its directory's mtime
+  alone.
+- **What is parsed** is the table directory, `COLR`, `OS/2`, `cmap`, `fvar`,
+  `head`, `hhea`, `maxp`, `name`, `post`, and the script lists of `GSUB` and
+  `GPOS`.
+
+| Case | What the rescan does |
+|---|---|
+| A file may not be read for want of permission, though its `stat` succeeds | It is indexed as unreadable, by its size and its status-change time in place of its mtime, since a change of its permissions moves the former too. It is read again once either changes |
+| Reading a file fails otherwise | The next walk reads it again |
+| A file or directory was modified within 2 s before a walk, or after it | The next walk checks it again, since coarse timestamps can hide a change |
+| The clock has not yet passed a stored time by 2 s, as after it was set back | The current walk lists the directory or reads the file again |
+
+### Matching
+
+A family name goes through the alias list first. Within the family, weight,
+width, and slope are matched as CSS matches them. O(faces in family).
+
+### Fallback
+
+A run's faces are tried in four steps, per script and language:
+
+1. The caller's chain.
+2. The families that the aliases add.
+3. The Linux default of the table below.
+4. Any face that covers the cluster.
+
+Testing coverage takes O(1) per code point.
+
+**Order within a step.** It depends on whether the run's script needs a
+complex shaper (Arabic and Syriac, Hebrew, the Indic scripts, Khmer, Myanmar,
+Thai and Lao, and the scripts of the Universal Shaping Engine):
+
+| Script | Order |
+|---|---|
+| Needs a complex shaper | First the faces whose `GSUB` or `GPOS` lists the run's script. Last the faces with only Apple's `morx`, since these get default positioning |
+| Served by the default or Hangul shaper | The step's own. CSS Fonts 4 § 5.2 asks for shaping data only where the script requires it |
+
+**Linux defaults.**
 
 | Run | Default face |
 |---|---|
 | Simplified Chinese (`zh-Hans`, also `zh-Hans-HK` and `zh-Hans-TW`, `zh-CN`, `zh-SG`) | Noto Sans CJK SC |
-| Traditional Chinese (`zh-Hant`, `zh-TW`) | Noto Sans CJK TC |
+| Traditional Chinese (`zh-Hant`, `zh-TW`), and Bopomofo | Noto Sans CJK TC |
 | Hong Kong Chinese (`zh-HK`, `zh-MO`, `zh-Hant-HK`, `yue`) | Noto Sans CJK HK |
-| Japanese | Noto Sans CJK JP |
-| Korean | Noto Sans CJK KR |
+| Japanese, and Kana | Noto Sans CJK JP |
+| Korean, and Hangul | Noto Sans CJK KR |
 | Emoji presentation | The `emoji` alias, then Noto Color Emoji |
 | Any other script | The `sans-serif` alias |
 
-Han is shared across these languages but drawn differently in each, so a Han
-run takes the row of its language tag, else of the caller's interface
-language, else of the process locale's language, else Simplified Chinese.
+**The row of a Han run.** Chinese, Japanese, and Korean share the Han
+characters but draw them differently. So a Han run takes the row of the first
+of these that names one: its language tag, the caller's interface language, the
+process locale's language. Without any it takes Simplified Chinese.
+
+A tag counts as Chinese when it is `zh`, or any language of the `zh`
+macrolanguage (such as `cmn`, `lzh`, `yue`, or `nan`), alone or as `zh`'s
+extended language. The codeset of a POSIX locale name is cut off. The first
+rule that fits decides:
+
+| Chinese tag | Row |
+|---|---|
+| With `Hans` | SC |
+| With `Hant`, and Hong Kong or Macao | HK |
+| With `Hant`, in Cantonese (`yue`) without a region | HK |
+| With `Hant`, any other | TC |
+| Cantonese | HK |
+| With region HK or MO | HK |
+| With region TW | TC |
+| Any other | SC |
+
+**The region in the alias step.** Fontconfig's alias lists name the CJK regions
+in one order for every language, or name only one region, so Japanese text
+would take Korean forms. The alias step therefore puts the family of the run's
+own region at the first Noto CJK family of each style that the aliases name:
+before that family when it is another region's, and after it when it is the
+run's own. It adds every name form of the style that the aliases name:
+
+| Style | Name forms |
+|---|---|
+| Sans | `Noto Sans CJK`, and the Google Fonts subset `Noto Sans` |
+| Serif | `Noto Serif CJK`, `Noto Serif` |
+| Sans Mono | `Noto Sans Mono CJK` |
+
+The names compare as family names do. This applies to Han, Kana, Hangul, and
+Bopomofo runs without emoji presentation. A Han run whose Simplified Chinese
+row no language chose waits for the defaults step, so the aliases' own order
+comes first, as in Fontconfig.
+
+### Starting and watching
 
 | Step | FæType | Caller |
 |---|---|---|
 | Warm start | A `FontCollection` loads from a valid index cache within the warm-start budget | Opens the faces it embeds with `Face::bundled` |
-| Scan | Without a valid index, a scan builds a new `FontCollection`; it blocks until done | Runs the scan on its own thread. Until it ends, runs that need a system face draw `.notdef`; then the caller swaps in the new collection and reshapes and repaints the affected paragraphs |
-| Rescan | Watches every font directory and subdirectory through inotify, adding a watch when `IN_CREATE` or `IN_MOVED_TO` reports a new directory, behind one file descriptor, and a font directory that does not exist yet through its nearest existing ancestor; a rescan parses only changed files, and also finds the changes in a directory whose watch could not be added | Polls the descriptor in its event loop and runs the rescan on its own thread when it is readable |
+| Scan | Without a valid index, a scan builds a new `FontCollection`. It blocks until done | Runs the scan on its own thread. Until it ends, runs that need a system face draw `.notdef`. Then the caller swaps in the new collection, and reshapes and repaints the affected paragraphs |
+| Rescan | Watches the font directories (below). A rescan parses only changed files | Polls the watch's file descriptor in its event loop, and runs the rescan on its own thread when it is readable |
 
-Faces in the font directories under `/usr/share`, which only the package
-manager writes, are memory-mapped read-only on 64-bit targets (read into
-memory elsewhere), one mapping per file shared by its faces: package managers
-replace those files rather than truncating them. Faces in user- or admin-writable
-directories (`~/.fonts`, `$XDG_DATA_HOME/fonts`, `/usr/local/share/fonts`),
-and faces in every other directory, are read into memory, so copying a file
-over one, which truncates it in place, cannot fault the process with
-`SIGBUS`.
+The watch uses inotify, the kernel's file-change notices, behind one file
+descriptor:
 
-The standard library has no memory mapping or inotify, so discovery and the
+- It covers every font directory and subdirectory, and adds a new directory
+  when `IN_CREATE` or `IN_MOVED_TO` reports it.
+- A font directory that does not exist yet is watched through its nearest
+  existing ancestor.
+- Changes in a directory whose watch could not be added are still found by a
+  rescan.
+
+### Reading font files
+
+| Faces in | Are |
+|---|---|
+| The font directories under `/usr/share`, which only the package manager writes | Memory-mapped read-only on 64-bit targets, one mapping per file, shared by its faces. Elsewhere they are read into memory. Package managers replace those files rather than truncate them |
+| `~/.fonts`, `$XDG_DATA_HOME/fonts`, and `/usr/local/share/fonts`, which users and administrators write, and every other directory | Read into memory. Copying a file over one truncates it in place, which would fault a process that maps it with `SIGBUS` |
+
+The standard library has no memory mapping or inotify. So discovery and the
 [shared cache](#shared-cache) declare the C library's `mmap`, `munmap`,
 `inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` through
 `extern "C"`. Outside tests, FæType's only `unsafe` code is:
