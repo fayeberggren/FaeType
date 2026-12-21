@@ -33,6 +33,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::Instant;
 
 pub use cache::Corrupt;
 pub use config::{Config, Diagnostics, MAX_DEPTH};
@@ -194,6 +195,8 @@ pub struct ScanReport {
 /// The faces discovery found, their family index, and the faces loaded so
 /// far; `Send + Sync`, so a scan on any thread can hand it to others.
 pub struct FontCollection {
+    /// When its scan began.
+    began: Instant,
     options: Options,
     config: Config,
     roots: Vec<PathBuf>,
@@ -260,6 +263,7 @@ impl FontCollection {
         state: CacheState,
         previous: Option<&FontCollection>,
     ) -> FontCollection {
+        let began = Instant::now();
         let environment = &options.environment;
         let config = match &options.config {
             Some(root) => Config::load(root, environment),
@@ -338,6 +342,7 @@ impl FontCollection {
             })
             .collect();
         FontCollection {
+            began,
             options,
             config,
             roots,
@@ -348,6 +353,15 @@ impl FontCollection {
             files: Mutex::new(HashMap::new()),
             report,
         }
+    }
+
+    /// Whether the font directories are as the collection's scan left them,
+    /// as far as a walk that reads no file can tell: one modified within
+    /// [`scan::RACY`] of the scan may have changed since. O(as for
+    /// [`scan::is_current`]).
+    fn is_current(&self) -> bool {
+        let accept = |path: &Path| self.config.select.accepts_path(path);
+        scan::is_current(&self.roots, &self.index, Some(&accept))
     }
 
     /// The face `id`, parsed on first use from its file's bytes, which the

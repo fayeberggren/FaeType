@@ -3434,3 +3434,418 @@ fn writing_the_cache_removes_abandoned_temporaries() {
     expected.sort();
     assert_eq!(left, expected);
 }
+
+/// Whether an event loop finds the inotify descriptor of `inotify` readable.
+/// A read with room for less than an event takes none: it fails with
+/// `EINVAL` where one is queued, and with `EAGAIN` where none is.
+fn readable(inotify: &impl std::os::fd::AsFd) -> bool {
+    use std::io::{self, Read};
+    let descriptor = inotify.as_fd().try_clone_to_owned().unwrap();
+    let error = fs::File::from(descriptor).read(&mut [0]).unwrap_err();
+    match error.kind() {
+        io::ErrorKind::InvalidInput => true,
+        io::ErrorKind::WouldBlock => false,
+        _ => panic!("{error}"),
+    }
+}
+
+/// Whether `watcher` reports a change, as an event loop asks it: read only
+/// when its descriptor is readable.
+fn reported(watcher: &mut Watcher) -> bool {
+    readable(watcher) && watcher.read().unwrap()
+}
+
+/// `collection` once every report of `watcher` is answered with a rescan,
+/// which must be so within five.
+fn settled(mut collection: FontCollection, watcher: &mut Watcher) -> FontCollection {
+    for _ in 0..5 {
+        if !reported(watcher) {
+            return collection;
+        }
+        collection = collection.rescan();
+        watcher.update(&collection);
+    }
+    panic!("the watcher reports without end");
+}
+
+/// A scan of `root` from nothing, without a cache.
+fn scanned_anew(root: &TempDir) -> FontCollection {
+    FontCollection::scan(Options {
+        cache: None,
+        ..options(root.path())
+    })
+}
+
+/// `collection` with the index of a walk against `old` during which `change`
+/// is made: as the walk comes to `fonts/z/z.ttf`, with all else in `fonts`
+/// behind it.
+fn scanned_during(
+    collection: FontCollection,
+    old: scan::Index,
+    change: &dyn Fn(),
+) -> FontCollection {
+    let changed = std::cell::Cell::new(false);
+    let accept = |path: &Path| {
+        if path.ends_with("fonts/z/z.ttf") && !changed.replace(true) {
+            change();
+        }
+        true
+    };
+    let (index, _) = scan::walk(collection.roots(), old, Some(&accept));
+    assert!(changed.get());
+    FontCollection {
+        index,
+        ..collection
+    }
+}
+
+/// Every kind of change, made in every gap between a scan and the watches of
+/// its directories, is reported, or seen by the scan: the collection the
+/// reports lead to is what a scan from nothing finds.
+#[test]
+fn watcher_reports_what_changed_since_the_scan_began() {
+    use std::os::unix::fs::PermissionsExt;
+    type Change = fn(&TempDir);
+    let past = |path: &Path| {
+        let time = SystemTime::now() - Duration::from_secs(60);
+        fs::File::open(path).unwrap().set_modified(time).unwrap();
+    };
+    let changes: [(&str, Change); 11] = [
+        ("a font added", |root| {
+            root.write("fonts/new.ttf", font(&spec("New", "n")));
+        }),
+        ("a font added below", |root| {
+            root.write("fonts/sub/new.ttf", font(&spec("New", "n")));
+        }),
+        ("a font removed", |root| {
+            fs::remove_file(root.path().join("fonts/a.ttf")).unwrap();
+        }),
+        ("a font overwritten, its size and time kept", |root| {
+            let path = root.path().join("fonts/sub/b.ttf");
+            let before = fs::metadata(&path).unwrap();
+            fs::write(&path, font(&spec("Atad", "b"))).unwrap();
+            let file = fs::File::open(&path).unwrap();
+            file.set_modified(before.modified().unwrap()).unwrap();
+            assert_eq!(file.metadata().unwrap().len(), before.len());
+        }),
+        ("a font made readable", |root| {
+            let path = root.path().join("fonts/locked.ttf");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }),
+        ("a directory made readable", |root| {
+            let path = root.path().join("fonts/locked");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }),
+        ("a directory added", |root| {
+            root.write("fonts/new/deep/n.ttf", font(&spec("New", "n")));
+        }),
+        ("a directory renamed", |root| {
+            let fonts = root.path().join("fonts");
+            fs::rename(fonts.join("sub"), fonts.join("moved")).unwrap();
+        }),
+        ("a font directory replaced", |root| {
+            let fonts = root.path().join("fonts");
+            fs::rename(&fonts, root.path().join("away")).unwrap();
+            root.write("fonts/new.ttf", font(&spec("New", "n")));
+        }),
+        ("a missing font directory made", |root| {
+            root.write("home/.fonts/deep/n.ttf", font(&spec("New", "n")));
+        }),
+        ("a font added to another font directory", |root| {
+            root.write("home/.local/share/fonts/n.ttf", font(&spec("New", "n")));
+        }),
+    ];
+    for (what, change) in changes {
+        for gap in 0..5 {
+            let root = TempDir::new("gap");
+            fs::create_dir(root.path().join("home")).unwrap();
+            for (path, family) in [
+                ("a.ttf", "Alpha"),
+                ("sub/b.ttf", "Beta"),
+                ("locked.ttf", "Gamma"),
+                ("locked/d.ttf", "Delta"),
+                ("z/z.ttf", "Zeta"),
+            ] {
+                root.write(&format!("fonts/{path}"), font(&spec(family, "a")));
+            }
+            let lock = |path: &str| {
+                let path = root.path().join(path);
+                past(&path);
+                fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            };
+            lock("fonts/locked.ttf");
+            lock("fonts/locked");
+            for path in ["a.ttf", "sub/b.ttf", "sub", "z/z.ttf", "z", ""] {
+                past(&root.path().join("fonts").join(path));
+            }
+            let dir = root.path().join("fonts");
+            root.write(
+                "etc/fonts.conf",
+                conf(&format!("<dir>{}</dir>", dir.display())),
+            );
+            // A change comes a clock tick after what it changes.
+            std::thread::sleep(Duration::from_millis(20));
+            let change = || change(&root);
+            let scan = || FontCollection::scan(options(root.path()));
+            let rescanned = |watcher: &mut Watcher, collection: &FontCollection| {
+                // A font directory the rescan walks and the watcher has not
+                // watched yet.
+                root.write("home/.local/share/fonts/m.ttf", font(&spec("Mu", "m")));
+                assert!(reported(watcher));
+                collection.rescan()
+            };
+            let (collection, mut watcher) = match gap {
+                // Between a scan and a new watcher.
+                0 => {
+                    let collection = scan();
+                    change();
+                    let watcher = Watcher::new(&collection).unwrap();
+                    (collection, watcher)
+                }
+                // During that scan.
+                1 => {
+                    let collection = scanned_during(scan(), scan::Index::default(), &change);
+                    let watcher = Watcher::new(&collection).unwrap();
+                    (collection, watcher)
+                }
+                // Between a rescan and the update of the watcher.
+                2 => {
+                    let collection = scan();
+                    let mut watcher = Watcher::new(&collection).unwrap();
+                    let collection = rescanned(&mut watcher, &collection);
+                    change();
+                    watcher.update(&collection);
+                    (collection, watcher)
+                }
+                // During that rescan.
+                3 => {
+                    let collection = scan();
+                    let mut watcher = Watcher::new(&collection).unwrap();
+                    let old = collection.index.clone();
+                    let collection = rescanned(&mut watcher, &collection);
+                    let collection = scanned_during(collection, old, &change);
+                    watcher.update(&collection);
+                    (collection, watcher)
+                }
+                // After the update, the ordinary case.
+                _ => {
+                    let collection = scan();
+                    let mut watcher = Watcher::new(&collection).unwrap();
+                    let collection = rescanned(&mut watcher, &collection);
+                    watcher.update(&collection);
+                    change();
+                    (collection, watcher)
+                }
+            };
+            let collection = settled(collection, &mut watcher);
+            let anew = scanned_anew(&root);
+            assert_eq!(collection.faces(), anew.faces(), "{what}, gap {gap}");
+            assert_eq!(watcher.unwatched, 0, "{what}, gap {gap}");
+            // Whatever the gap, the watcher is left watching.
+            root.write("fonts/last.ttf", font(&spec("Last", "l")));
+            let collection = settled(collection, &mut watcher);
+            assert_eq!(collection.family("Last").len(), 1, "{what}, gap {gap}");
+            // So that the test's directory can be removed.
+            for locked in ["fonts/locked", "away/locked"] {
+                let path = root.path().join(locked);
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+}
+
+/// Options whose only font directory is `fonts` in `share`, without a cache.
+fn options_of(share: PathBuf) -> Options {
+    Options {
+        environment: Environment {
+            data_dirs: vec![share],
+            ..Environment::default()
+        },
+        config: None,
+        cache: None,
+        language: String::new(),
+    }
+}
+
+/// The only font directory goes between the scan and the watches, so that
+/// the watcher has none but its ancestor's.
+#[test]
+fn watcher_reports_a_font_directory_gone_before_it_is_watched() {
+    let root = TempDir::new("gone");
+    root.write("share/fonts/a.ttf", font(&spec("Alpha", "a")));
+    let collection = FontCollection::scan(options_of(root.path().join("share")));
+    assert_eq!(collection.faces().len(), 1);
+    fs::remove_dir_all(root.path().join("share")).unwrap();
+    let mut watcher = Watcher::new(&collection).unwrap();
+    let collection = settled(collection, &mut watcher);
+    assert!(collection.faces().is_empty());
+    root.write("share/fonts/b.ttf", font(&spec("Beta", "b")));
+    let collection = settled(collection, &mut watcher);
+    assert_eq!(collection.family("Beta").len(), 1);
+}
+
+/// An index can hold a directory this process may neither list nor watch,
+/// read from a cache that a process with other rights wrote: it is counted
+/// as unwatched, and is no change.
+#[test]
+fn watcher_settles_beside_a_directory_it_may_not_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new("rights");
+    root.write("share/fonts/sub/a.ttf", font(&spec("Alpha", "a")));
+    age(root.path());
+    let mut collection = FontCollection::scan(options_of(root.path().join("share")));
+    let sub = root.path().join("share/fonts/sub");
+    let mode = |mode| fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o311);
+    let directories = &mut collection.index.directories;
+    let held = directories.iter_mut().find(|dir| dir.path == sub).unwrap();
+    held.ctime = scan::ctime(&fs::metadata(&sub).unwrap());
+    let mut watcher = Watcher::new(&collection).unwrap();
+    let collection = settled(collection, &mut watcher);
+    // Root may do either.
+    let listable = fs::read_dir(&sub).is_ok();
+    assert_eq!(watcher.unwatched, usize::from(!listable));
+    assert_eq!(collection.faces().len(), 1);
+    // The directories beside it are watched all the same.
+    root.write("share/fonts/b.ttf", font(&spec("Beta", "b")));
+    let collection = settled(collection, &mut watcher);
+    mode(0o755);
+    assert_eq!(collection.family("Beta").len(), 1);
+}
+
+/// Fonts so new that only reading them could tell whether they changed since
+/// the scan: the watcher, which updates on the caller's own thread, leaves
+/// that to a rescan.
+#[test]
+fn watcher_never_reads_a_font() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let Some(flags) = watch::FLAGS else {
+        return;
+    };
+    let root = TempDir::new("unread");
+    let path = root.write("share/fonts/a.ttf", font(&spec("Alpha", "a")));
+    let collection = FontCollection::scan(options_of(root.path().join("share")));
+    // SAFETY: `inotify_init1` takes flags only and returns a new
+    // descriptor or −1, which is checked.
+    let opened = unsafe {
+        let fd = watch::inotify_init1(flags);
+        assert!(fd >= 0);
+        OwnedFd::from_raw_fd(fd)
+    };
+    const IN_OPEN: u32 = 0x20;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&opened);
+    // SAFETY: the descriptor is open, and `name` is a NUL-terminated path
+    // that outlives the call.
+    assert!(unsafe { watch::inotify_add_watch(fd, name.as_ptr(), IN_OPEN) } >= 0);
+    let mut watcher = Watcher::new(&collection).unwrap();
+    assert!(!readable(&opened));
+    assert!(reported(&mut watcher));
+    let collection = collection.rescan();
+    assert!(readable(&opened));
+    watcher.update(&collection);
+    let collection = settled(collection, &mut watcher);
+    assert_eq!(collection.family("Alpha").len(), 1);
+}
+
+/// Another thread makes the path to a missing font directory step by step
+/// while the watcher looks for its nearest existing ancestor and watches it.
+#[test]
+fn watcher_finds_a_missing_font_directory_made_while_it_looks() {
+    use std::sync::atomic::AtomicBool;
+    for _ in 0..200 {
+        let root = TempDir::new("steps");
+        let share = root.path().join("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t");
+        let collection = FontCollection::scan(options_of(share.clone()));
+        let started = AtomicBool::new(false);
+        let mut watcher = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                started.store(true, Ordering::Release);
+                let mut path = root.path().to_owned();
+                for step in share.strip_prefix(root.path()).unwrap() {
+                    path.push(step);
+                    fs::create_dir(&path).unwrap();
+                }
+            });
+            while !started.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            Watcher::new(&collection).unwrap()
+        });
+        let collection = settled(collection, &mut watcher);
+        assert!(collection.faces().is_empty());
+        fs::create_dir(share.join("fonts")).unwrap();
+        fs::write(share.join("fonts/a.ttf"), font(&spec("Alpha", "a"))).unwrap();
+        let collection = settled(collection, &mut watcher);
+        assert_eq!(collection.faces().len(), 1);
+    }
+}
+
+/// While another thread changes font directories at random, a caller that
+/// answers every report with a rescan begun after it, reading events before,
+/// during, and after rescans, ends with what a scan from nothing finds.
+#[test]
+fn watcher_misses_nothing_whatever_the_order_of_events() {
+    for seed in 1..=8 {
+        let root = TempDir::new("order");
+        fs::create_dir(root.path().join("home")).unwrap();
+        let collection = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
+        let last = std::thread::scope(|scope| {
+            let changes = scope.spawn(|| {
+                let mut random = Random(seed);
+                for step in 0..300 {
+                    change_at_random(&root, &mut random);
+                    if step % 8 == 0 {
+                        std::thread::sleep(Duration::from_micros(random.next() % 2000));
+                    }
+                }
+            });
+            let mut random = Random(seed << 32 | 1);
+            let mut watcher = Watcher::new(&collection).unwrap();
+            let mut collection = collection.rescan();
+            watcher.update(&collection);
+            loop {
+                let ended = changes.is_finished();
+                let mut changed = reported(&mut watcher);
+                if !changed && ended {
+                    break collection;
+                }
+                while std::mem::take(&mut changed) {
+                    collection = collection.rescan();
+                    if random.below(2) == 0 {
+                        changed = reported(&mut watcher);
+                    }
+                    watcher.update(&collection);
+                }
+            }
+        });
+        assert_eq!(last.faces(), scanned_anew(&root).faces(), "seed {seed}");
+    }
+}
+
+/// Makes one of the changes a watcher reports under `root`: a font added,
+/// overwritten, or moved in, or a file or a whole directory removed or
+/// renamed, in or among three font directories.
+fn change_at_random(root: &TempDir, random: &mut Random) {
+    let roots = ["fonts", "home/.fonts", "home/.local/share/fonts"];
+    let directories = ["", "/one", "/two", "/one/deep"];
+    let mut directory = || format!("{}{}", roots[random.below(3)], directories[random.below(4)]);
+    let (dir, other) = (directory(), directory());
+    let name = ["a.ttf", "b.ttf", "c.ttf"][random.below(3)];
+    let families = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+    let data = font(&spec(families[random.below(5)], "a"));
+    let (dir, other) = (root.path().join(dir), root.path().join(other));
+    // Each fails where what it needs is absent, as is its business.
+    let _ = match random.below(8) {
+        0..3 => fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(name), data)),
+        3 => fs::remove_file(dir.join(name)),
+        4 => fs::rename(dir.join(name), other.join("moved.ttf")),
+        5 => fs::rename(&dir, &other),
+        6 => {
+            let outside = root.write("outside.ttf", data);
+            fs::rename(outside, dir.join(name))
+        }
+        _ => fs::remove_dir_all(&dir),
+    };
+}

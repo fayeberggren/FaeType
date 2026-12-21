@@ -1238,7 +1238,7 @@ comes first, as in Fontconfig.
 |---|---|---|
 | Warm start | A `FontCollection` loads from a valid index cache within the warm-start budget | Opens the faces it embeds with `Face::bundled` |
 | Scan | Without a valid index, a scan builds a new `FontCollection`. It blocks until done | Runs the scan on its own thread. Until it ends, runs that need a system face draw `.notdef`. Then the caller swaps in the new collection, and reshapes and repaints the affected paragraphs |
-| Rescan | Watches the font directories (below). A rescan parses only changed files | Polls the watch's file descriptor in its event loop, and runs the rescan on its own thread when it is readable |
+| Rescan | Watches the font directories (below). A rescan parses only changed files | Polls the watch's file descriptor in its event loop. When the watch reports a change, runs a rescan on its own thread and gives the watch the new collection |
 
 The watch uses inotify, the kernel's file-change notices, behind one file
 descriptor:
@@ -1247,6 +1247,11 @@ descriptor:
   when `IN_CREATE` or `IN_MOVED_TO` reports it.
 - A font directory that does not exist yet is watched through its nearest
   existing ancestor.
+- Nothing that changes after a scan began is lost. Once the directories of the
+  scan are watched, they are walked again if any was not watched since before
+  it, and a difference is reported as a change. That walk is on the caller's
+  thread, so it reads no font: one modified too shortly before the scan to tell
+  whether it changed since is reported as a change too.
 - Changes in a directory whose watch could not be added are still found by a
   rescan.
 
@@ -3047,8 +3052,8 @@ FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's
 
 - **Discovery:** synthetic Fontconfig trees (includes, aliases, `selectfont`,
   and `match` edits for patterns and fonts), rescans after added, changed, and
-  removed files, and two processes that write the index cache at once, which
-  the rename keeps whole.
+  removed files, changes in every gap between a scan and its watches, and two
+  processes that write the index cache at once, which the rename keeps whole.
 - **Shared cache:**
   - eight processes that publish the same strike at once leave a valid file,
     whose entries match private rasterisation bit for bit;

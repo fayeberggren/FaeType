@@ -427,9 +427,40 @@ struct Prefix {
 /// in O(d × path length) while the walk meets it in order.
 pub(crate) fn walk(
     roots: &[PathBuf],
-    mut old: Index,
+    old: Index,
     accept: Option<&dyn Fn(&Path) -> bool>,
 ) -> (Index, WalkStats) {
+    let (index, stats, _) = walk_until(roots, old, accept, false);
+    (index, stats)
+}
+
+/// Whether a [`walk`] would keep the whole of `index`, which it goes along
+/// up to the first directory or file it would list anew or read: a new, a
+/// changed, or a missing one, or one with the time [`UNVERIFIED`]. Reads no
+/// file. O(as for [`walk`]) without reads.
+pub(crate) fn is_current(
+    roots: &[PathBuf],
+    index: &Index,
+    accept: Option<&dyn Fn(&Path) -> bool>,
+) -> bool {
+    // Only what a walk builds takes faces from it.
+    let index = Index {
+        directories: index.directories.clone(),
+        files: index.files.clone(),
+        faces: Vec::new(),
+    };
+    walk_until(roots, index, accept, true).2
+}
+
+/// The [`walk`], and whether it kept the whole of `old`; one that is to
+/// `stop` ends where it does not, with neither index nor stats. O(as for
+/// [`walk`]).
+fn walk_until(
+    roots: &[PathBuf],
+    mut old: Index,
+    accept: Option<&dyn Fn(&Path) -> bool>,
+    stop: bool,
+) -> (Index, WalkStats, bool) {
     let accept = |path: &Path| accept.is_none_or(|accept| accept(path));
     // `Some` while the walk has met only `old`'s next entries unchanged;
     // then the prefix kept, `old`'s rest, and what follows the prefix.
@@ -505,6 +536,9 @@ pub(crate) fn walk(
                 }
                 _ => {
                     if let Some(prefix) = same.take() {
+                        if stop {
+                            return Default::default();
+                        }
                         kept = prefix;
                         (old_directories, old_files) = split(&mut old, prefix, &mut totals);
                     }
@@ -574,6 +608,9 @@ pub(crate) fn walk(
                             }
                         }
                         if let Some(prefix) = same.take() {
+                            if stop {
+                                return Default::default();
+                            }
                             kept = prefix;
                             (old_directories, old_files) = split(&mut old, kept, &mut totals);
                         }
@@ -624,6 +661,9 @@ pub(crate) fn walk(
             }
         }
     }
+    let whole = same.is_some_and(|prefix| {
+        prefix.directories == old.directories.len() && prefix.files == old.files.len()
+    });
     // The prefix kept, then what was built after it.
     let prefix = same.unwrap_or(kept);
     old.directories.truncate(prefix.directories);
@@ -632,7 +672,7 @@ pub(crate) fn walk(
     old.directories.append(&mut index.directories);
     old.files.append(&mut index.files);
     old.faces.append(&mut index.faces);
-    (old, stats)
+    (old, stats, whole)
 }
 
 /// The rest of `old` after `prefix`, to find its directories and files in
