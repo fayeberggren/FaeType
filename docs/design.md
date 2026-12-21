@@ -541,7 +541,7 @@ script falls back to:
 | Thai, Lao | Thai | — |
 | Hangul (Korean) | Hangul | — |
 | Balinese, Javanese, Tibetan, Sinhala, Tai Tham, Batak, the joining scripts listed below, and every other USE script | USE | The font uses `DFLT` or `latn` |
-| Latin, Greek, Cyrillic, Armenian, Georgian, CJK, and every script without complex shaping | Default | — |
+| Latin, Greek, Cyrillic, Armenian, Georgian, Chinese, Japanese, and every script without complex shaping | Default | — |
 
 **Arabic.**
 
@@ -627,7 +627,8 @@ script falls back to:
 
 **Thai and Lao.**
 
-- The vowel SARA AM decomposes into its ring NIKHAHIT and its stroke SARA AA.
+- The vowel SARA AM decomposes into the ring NIKHAHIT and the vowel sign SARA
+  AA.
   The NIKHAHIT moves before the above-base marks typed before it.
 - Marks sort by modified combining class.
 - Fonts that place marks through Private Use characters are not supported.
