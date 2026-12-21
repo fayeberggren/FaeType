@@ -20,13 +20,39 @@ pub fn kind(info: &GlyphInfo) -> u8 {
 }
 
 /// The ends of the syllables of `buffer`, each a run of glyphs with one
-/// syllable value. O(n).
+/// syllable value, and of one that lookups or a dotted circle made
+/// longer than [`MAX_LENGTH`] glyphs, of its pieces of that length. O(n).
 pub fn ends(buffer: &Buffer) -> Vec<usize> {
     let mut ends = Vec::new();
     let mut start = 0;
     while start < buffer.len() {
-        start = buffer.group_end(start, |a, b| a.syllable == b.syllable);
+        let limit = (start + MAX_LENGTH).min(buffer.len());
+        let syllable = buffer.info[start].syllable;
+        start = (start + 1..limit)
+            .find(|&i| buffer.info[i].syllable != syllable)
+            .unwrap_or(limit);
         ends.push(start);
+    }
+    ends
+}
+
+/// Cuts each syllable that lookups or a dotted circle made longer than
+/// [`MAX_LENGTH`] glyphs as `number` does, so later lookups take its
+/// pieces for syllables too, and returns the ends of all. O(n).
+pub fn cut(buffer: &mut Buffer) -> Vec<usize> {
+    let ends = ends(buffer);
+    let info = &buffer.info;
+    let is_whole = |end: usize| {
+        info.get(end)
+            .is_none_or(|next| next.syllable != info[end - 1].syllable)
+    };
+    if !ends.iter().all(|&end| is_whole(end)) {
+        let whole: Vec<(usize, u8)> = ends
+            .iter()
+            .filter(|&&end| is_whole(end))
+            .map(|&end| (end, kind(&info[end - 1])))
+            .collect();
+        number(buffer, &whole);
     }
     ends
 }
@@ -109,11 +135,10 @@ fn takes_dotted_circle(info: &GlyphInfo) -> bool {
 /// broken kind, after its leading glyphs of `circle.after`, as the base
 /// its marks lack; its cluster, mask, and syllable are the syllable's
 /// first glyph's, and its glyph class `GDEF`'s, or a base's without one.
-/// Pieces the circle takes over [`MAX_LENGTH`] glyphs are cut again.
-/// Returns whether a circle was inserted. O(n).
-pub fn insert_dotted_circles(buffer: &mut Buffer, t: &Tables, circle: &DottedCircle) -> bool {
+/// O(n).
+pub fn insert_dotted_circles(buffer: &mut Buffer, t: &Tables, circle: &DottedCircle) {
     if !buffer.info.iter().any(|info| kind(info) == circle.broken) {
-        return false;
+        return;
     }
     let mut template = GlyphInfo::new(0x25CC, 0);
     unicode::set_props(&mut template, &mut buffer.scratch);
@@ -127,7 +152,6 @@ pub fn insert_dotted_circles(buffer: &mut Buffer, t: &Tables, circle: &DottedCir
     template.shaper_position = circle.position;
     buffer.clear_output();
     let mut last = None;
-    let mut inserted = false;
     while buffer.idx < buffer.len() && buffer.successful {
         let first = *buffer.cur();
         if last != Some(first.syllable)
@@ -148,28 +172,12 @@ pub fn insert_dotted_circles(buffer: &mut Buffer, t: &Tables, circle: &DottedCir
                 syllable: first.syllable,
                 ..template
             });
-            inserted = true;
         } else {
             last = Some(first.syllable);
             buffer.next_glyph();
         }
     }
     buffer.sync();
-    if inserted && buffer.successful {
-        let ends = ends(buffer);
-        if ends
-            .iter()
-            .scan(0, |start, &end| Some(end - std::mem::replace(start, end)))
-            .any(|len| len > MAX_LENGTH)
-        {
-            let syllables: Vec<(usize, u8)> = ends
-                .iter()
-                .map(|&end| (end, kind(&buffer.info[end - 1])))
-                .collect();
-            number(buffer, &syllables);
-        }
-    }
-    inserted
 }
 
 #[cfg(test)]
@@ -208,6 +216,29 @@ mod tests {
         setup(&mut b, &one_each);
         assert_eq!(b.info[14].syllable >> 4, 15);
         assert_eq!(b.info[15].syllable >> 4, 1);
+        // A syllable that grew is walked in pieces.
+        let mut b = buffer(&[0x61; 130]);
+        assert_eq!(ends(&b), [64, 128, 130]);
+        b.info[100].syllable = 0x11;
+        assert_eq!(ends(&b), [64, 100, 101, 130]);
+    }
+
+    #[test]
+    fn a_grown_syllable_is_cut_into_syllables_of_one_cluster() {
+        // Syllables of 2, 130, and 3 glyphs.
+        let mut b = buffer(&[0x61; 135]);
+        for (i, info) in b.info.iter_mut().enumerate() {
+            info.syllable = [0x11, 0x22, 0x31][usize::from(i >= 2) + usize::from(i >= 132)];
+        }
+        let pieces = [2, 66, 130, 132, 135];
+        assert_eq!(cut(&mut b), pieces);
+        let syllables = pieces.map(|end| b.info[end - 1].syllable);
+        assert_eq!(syllables, [0x11, 0x22, 0x32, 0x42, 0x51]);
+        assert!(b.info[2..132].iter().all(|info| info.cluster == 2));
+        assert_eq!((b.info[1].cluster, b.info[132].cluster), (1, 132));
+        // Cut, the syllables are as they stay.
+        assert_eq!(cut(&mut b), pieces);
+        assert_eq!(pieces.map(|end| b.info[end - 1].syllable), syllables);
     }
 
     #[test]
@@ -245,7 +276,7 @@ mod tests {
             position: 8,
             after: Some(5),
         };
-        assert!(insert_dotted_circles(&mut b, &t, &circle));
+        insert_dotted_circles(&mut b, &t, &circle);
         let glyphs: Vec<(u32, u32, u8)> = b
             .info
             .iter()
@@ -270,7 +301,7 @@ mod tests {
         // A run without broken syllables is left alone.
         let mut b = buffer(&[0x1780]);
         setup(&mut b, &[(1, 0)]);
-        assert!(!insert_dotted_circles(&mut b, &t, &circle));
+        insert_dotted_circles(&mut b, &t, &circle);
         assert_eq!(b.len(), 1);
     }
 }

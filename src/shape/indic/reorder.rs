@@ -255,10 +255,9 @@ fn sort(
 /// after it, and `pref` on the first halant + consonant after the base
 /// the font forms one of; a ZWNJ after the base takes `half` from the
 /// glyphs back to the consonant before it, as the specifications ask of
-/// consonant + halant + ZWNJ. Syllables are at most
-/// [`MAX_LENGTH`](super::super::syllable::MAX_LENGTH) glyphs and a dotted circle
-/// here. `scratch` is space the run's syllables share. O(syllable² +
-/// syllable × lookups × rules).
+/// consonant + halant + ZWNJ. `scratch` is space the run's syllables
+/// share. O(syllable² + syllable × lookups × rules), for a syllable of at
+/// most [`MAX_LENGTH`](super::super::syllable::MAX_LENGTH) glyphs.
 pub fn initial(
     plan: &IndicPlan,
     t: &Tables,
@@ -448,7 +447,7 @@ fn no_half_forms(script: Script) -> bool {
 /// halant before the base that formed no half form (the specifications'
 /// "after last standalone halant glyph"), but not past a halant before
 /// ZWJ, which asks for the half form the matra stays before, and merges
-/// their clusters with the base's; each move is charged. O(syllable²).
+/// their clusters with the base's. O(syllable²).
 fn move_matras(plan: &IndicPlan, buffer: &mut Buffer, start: usize, end: usize, base: &mut usize) {
     if start + 1 >= end || start >= *base {
         return;
@@ -474,13 +473,12 @@ fn move_matras(plan: &IndicPlan, buffer: &mut Buffer, start: usize, end: usize, 
     }
     if start < new && position(&buffer.info[new]) != BeforeHalf {
         let mut i = new;
-        while i > start && buffer.successful {
+        while i > start {
             if position(&buffer.info[i - 1]) == BeforeHalf {
                 let old = i - 1;
                 if old < *base && *base <= new {
                     *base -= 1;
                 }
-                buffer.charge(new - old);
                 buffer.info[old..=new].rotate_left(1);
                 buffer.merge_clusters(new, end.min(*base + 1));
                 new -= 1;
@@ -589,7 +587,6 @@ fn move_pref(plan: &IndicPlan, buffer: &mut Buffer, start: usize, end: usize, ba
     {
         new += 1;
     }
-    buffer.charge(old - new);
     buffer.merge_clusters(new, old + 1);
     buffer.info[new..=old].rotate_right(1);
     if new <= *base && *base < old {
@@ -623,15 +620,11 @@ pub fn finish(
 
     let (mut base, try_pref) = find_final_base(plan, buffer, start, end);
     move_matras(plan, buffer, start, end, &mut base);
-    if !buffer.successful {
-        return;
-    }
 
     let first = buffer.info[start];
     if start + 1 < end && position(&first) == Reph && ((category(&first) == Repha) ^ formed(&first))
     {
         let target = reph_target(plan, buffer, start, end, base);
-        buffer.charge(target - start);
         buffer.merge_clusters(start, target + 1);
         buffer.info[start..=target].rotate_left(1);
         if start < base && base <= target {

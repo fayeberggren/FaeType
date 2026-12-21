@@ -390,7 +390,7 @@ pub fn initial_reordering(plan: &IndicPlan, glyphs: &RunGlyphs, t: &Tables, buff
     }
     let mut scratch = Vec::new();
     let mut start = 0;
-    for end in syllable::ends(buffer) {
+    for end in syllable::cut(buffer) {
         if matches!(
             kind(&buffer.info[start]),
             Kind::Consonant | Kind::Vowel | Kind::Standalone | Kind::Broken

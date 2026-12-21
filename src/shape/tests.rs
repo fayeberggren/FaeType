@@ -1542,11 +1542,34 @@ fn indic_long_broken_clusters_are_cut_with_a_circle_per_piece() {
         );
         shaped.iter().filter(|g| g.0 == 49).count()
     };
-    // 64 Vedic signs are one broken cluster; with its dotted circle it is
-    // cut again, but takes no second circle.
+    // 64 Vedic signs are one broken cluster, which takes one circle,
+    // though the circle makes it long enough to cut.
     assert_eq!(circles(64), 1);
     // 100 are cut into two clusters, each with its circle.
     assert_eq!(circles(100), 2);
+}
+
+#[test]
+fn an_indic_syllable_grown_past_64_glyphs_is_cut_in_one_cluster() {
+    // 32 of a virama and KA after a space are one broken cluster of 64
+    // glyphs, its dotted circle the 65th; the cut is no place to break.
+    let text = format!(" {}", "\u{94D}\u{915}".repeat(32));
+    let plain = devanagari(&face(&[]), &text);
+    assert_eq!(plain.len(), 66);
+    assert!(plain.iter().all(|&(_, cluster)| cluster == 0));
+    // `pres` makes 53 of a virama and KA. The last KA is a piece of its
+    // own, so it is not joined to the virama before it.
+    let gsub = layout_table_for(
+        b"dev2",
+        &[(b"pres", &[0])],
+        &[],
+        &[lookup(4, vec![ligatures(46, &[(53, &[43])])])],
+    );
+    let face = face(&[(b"GSUB", gsub)]);
+    let mut expected = vec![53; 35];
+    (expected[0], expected[1]) = (27, 49);
+    (expected[33], expected[34]) = (46, 43);
+    assert_eq!(ids(&devanagari(&face, &text)), expected);
 }
 
 /// A chained context subtable of format 1 for 'a': input 'a' 'b' and
