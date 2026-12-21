@@ -919,9 +919,9 @@ changes of colour and decoration do not split items.
 
 ### Step 3: break lines
 
-Lines break greedily at the opportunities of UAX #14, with dictionary breaks
-for Thai, Lao, Khmer, and Myanmar, whose words have no spaces between them.
-Advances come from the shaped runs.
+Lines break greedily at the opportunities of UAX #14, the places where a line
+may end, with dictionary breaks for Thai, Lao, Khmer, and Myanmar, whose words
+have no spaces between them. Advances come from the shaped runs.
 
 | Case | What happens |
 |---|---|
@@ -1425,17 +1425,17 @@ Curves become line segments, in 24.8 fixed point: 24 whole bits and 8 bits of
 fraction, so a unit is 1/256 px. This takes O(segments).
 
 - A curve of degree d is cut into n = ⌈√(d (d − 1) M / (8 tol))⌉ pieces of equal
-  parameter step (Wang's formula). M is the largest second difference
-  |Pᵢ₊₂ − 2 Pᵢ₊₁ + Pᵢ| of its control points, and tol = 1/16 px.
+  parameter step (Wang's formula). M is the largest second difference of its
+  control points, |Pᵢ₊₂ − 2 Pᵢ₊₁ + Pᵢ|, and tol = 1/16 px.
 - Its points at parameters i / n are joined by chords. A quadratic whose points
   are collinear takes its end alone.
 - n and the points are computed in `f64`, and each point is rounded to the
   nearest 1/256 px.
 
 The polyline and the curve lie within 1/16 px of each other. On a piece from a
-to b, the chord's point at parameter t lies within (t − a)(b − t) / 2 × max
-|C''| ≤ d (d − 1) M / (8 n²) ≤ tol of the curve's, since C'' is d (d − 1) times
-a convex combination of the second differences. Computing in `f64` adds less
+to b, the distance between the chord's point and the curve's at parameter t is
+at most (t − a)(b − t) / 2 × max |C''| ≤ d (d − 1) M / (8 n²) ≤ tol, since C''
+is d (d − 1) times a convex combination of the second differences. Computing in `f64` adds less
 than 2⁻²⁰ px to that bound, and the rounding at most √2/512 px.
 
 ### Step 3: accumulate
