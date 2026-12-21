@@ -109,9 +109,13 @@ pub(super) struct State {
     pub viewport: [f64; 2],
 }
 
-/// The `width` and `height` a `use` gives the `svg` or `symbol` it
-/// draws.
-type UseSize = (Option<Length>, Option<Length>);
+/// The `width` and `height`, in user units, a `use` gives the `svg` or
+/// `symbol` it draws, each `None` when it leaves the target its own.
+type UseSize = [Option<f64>; 2];
+
+/// What an object bounding box depends on: the element, and the bits of
+/// its viewport's size and of the size a `use` gives it.
+type BoxKey = (usize, [u64; 2], [Option<u64>; 2]);
 
 /// A compilation in progress.
 pub(super) struct Compiler<'a> {
@@ -146,8 +150,8 @@ pub(super) struct Compiler<'a> {
     /// its pattern tiles and filtered images take too
     /// ([`paint::max_fill_work`], [`paint::max_work`]).
     pub size: f32,
-    /// Object bounding boxes by element and viewport.
-    bboxes: HashMap<(usize, u64, u64), Option<[f64; 4]>>,
+    /// Object bounding boxes found so far.
+    bboxes: HashMap<BoxKey, Option<[f64; 4]>>,
     /// The elements whose bounding box is being computed.
     measuring: Vec<usize>,
     /// The fills of the strokes compiled so far, when kept.
@@ -214,12 +218,16 @@ pub(super) fn compile(
         Root::Document => {
             let size = document.size();
             compiler.root(&style, transform, size, |c, style, state| {
-                c.composite(0, style, state, |c, state| c.children(0, style, state))
+                c.composite(0, style, state, None, |c, state| {
+                    c.children(0, style, state)
+                })
             })
         }
         // The root as the glyph's element draws as itself, unclipped.
         Root::Element(0, em) => compiler.root(&style, transform, [em, em], |c, style, state| {
-            c.composite(0, style, state, |c, state| c.children(0, style, state))
+            c.composite(0, style, state, None, |c, state| {
+                c.children(0, style, state)
+            })
         }),
         // Any other draws as a `use` of it would: an `svg` or `symbol` as a
         // viewport of its own size. No `use` draws it, so it enters no
@@ -227,7 +235,7 @@ pub(super) fn compile(
         Root::Element(target, em) => {
             compiler.root(&style, transform, [em, em], |c, style, state| {
                 let via = matches!(c.tree.nodes[target].kind, Kind::Svg | Kind::Symbol)
-                    .then_some((None, None));
+                    .then_some([None, None]);
                 c.element(target, style, state, via)
             })
         }
@@ -666,7 +674,7 @@ impl<'a> Compiler<'a> {
             viewport: state.viewport,
         };
         self.depth += 1;
-        let result = self.composite(node, &style, &inner, |c, state| {
+        let result = self.composite(node, &style, &inner, via_use, |c, state| {
             c.content(node, &style, state, via_use)
         });
         self.depth -= 1;
@@ -709,8 +717,7 @@ impl<'a> Compiler<'a> {
                 else {
                     return Ok(None);
                 };
-                let size = (length(n, Attr::Width), length(n, Attr::Height));
-                self.reference(target, node, style, state, size)
+                self.reference(target, node, style, state)
             }
             Kind::Image => self.image(node, style, state),
             _ => self.shape(node, style, state),
@@ -726,7 +733,6 @@ impl<'a> Compiler<'a> {
         user: usize,
         style: &Style,
         state: &State,
-        size: UseSize,
     ) -> Result<Extent, Error> {
         if !self.enter(user)? {
             return Ok(None);
@@ -744,12 +750,22 @@ impl<'a> Compiler<'a> {
         let result = if cyclic {
             Ok(None)
         } else {
-            let via =
-                matches!(self.tree.nodes[target].kind, Kind::Svg | Kind::Symbol).then_some(size);
+            let via = self.use_size(user, target, state.viewport);
             self.element(target, style, state, via)
         };
         self.leave();
         result
+    }
+
+    /// The size `use` element `user` gives `target` in a viewport, `None`
+    /// when that is neither an `svg` nor a `symbol`. O(l) for the lengths'
+    /// l bytes.
+    fn use_size(&self, user: usize, target: usize, viewport: [f64; 2]) -> Option<UseSize> {
+        let n = &self.tree.nodes[user];
+        matches!(self.tree.nodes[target].kind, Kind::Svg | Kind::Symbol).then(|| {
+            [(Attr::Width, Axis::X), (Attr::Height, Axis::Y)]
+                .map(|(attr, axis)| length(n, attr).map(|l| l.resolve(axis, viewport)))
+        })
     }
 
     /// A nested `svg`, or a `symbol` a `use` draws: a new viewport at
@@ -789,17 +805,18 @@ impl<'a> Compiler<'a> {
         via_use: Option<UseSize>,
     ) -> Option<(State, [f64; 4])> {
         let n = &self.tree.nodes[node];
-        let (use_width, use_height) = via_use.unwrap_or((None, None));
+        let [use_width, use_height] = via_use.unwrap_or_default();
         let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, state.viewport));
         let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, state.viewport));
-        let side = |own: Option<Length>, given: Option<Length>, axis: Axis| {
-            given
-                .or(own)
-                .unwrap_or(Length::percent(100.0))
-                .resolve(axis, state.viewport)
+        let side = |attr: Attr, given: Option<f64>, axis: Axis| {
+            given.unwrap_or_else(|| {
+                length(n, attr)
+                    .unwrap_or(Length::percent(100.0))
+                    .resolve(axis, state.viewport)
+            })
         };
-        let w = side(length(n, Attr::Width), use_width, Axis::X);
-        let h = side(length(n, Attr::Height), use_height, Axis::Y);
+        let w = side(Attr::Width, use_width, Axis::X);
+        let h = side(Attr::Height, use_height, Axis::Y);
         if !(w > 0.0 && h > 0.0) {
             return None;
         }
@@ -1084,14 +1101,27 @@ impl<'a> Compiler<'a> {
     }
 
     /// The object bounding box of `node` of computed style `style` in its
-    /// user space: its geometry's, or for a container the union of its
+    /// user space, drawn by a `use` giving it the size `via_use` when that
+    /// is set: its geometry's, or for a container the union of its
     /// children's mapped by their transforms; `None` when it has none.
-    /// Each element's box is found once per viewport. The recursion through
-    /// containers runs through small frames, each kind's own work in calls
-    /// of their own. O(n × d) for the n elements below it, once, d deep at
-    /// most.
-    pub fn bbox(&mut self, node: usize, style: &Style, viewport: [f64; 2]) -> Option<[f64; 4]> {
-        let key = (node, viewport[0].to_bits(), viewport[1].to_bits());
+    /// Each element's box is found once per viewport and size. The
+    /// recursion through containers runs through small frames, each kind's
+    /// own work in calls of their own. O(n × d) for the n elements below
+    /// it, once, d deep at most.
+    fn bbox(
+        &mut self,
+        node: usize,
+        style: &Style,
+        viewport: [f64; 2],
+        via_use: Option<UseSize>,
+    ) -> Option<[f64; 4]> {
+        let key = (
+            node,
+            viewport.map(f64::to_bits),
+            via_use
+                .unwrap_or_default()
+                .map(|side| side.map(f64::to_bits)),
+        );
         if let Some(b) = self.bboxes.get(&key) {
             return *b;
         }
@@ -1099,14 +1129,20 @@ impl<'a> Compiler<'a> {
             return None;
         }
         self.measuring.push(node);
-        let b = self.measure(node, style, viewport);
+        let b = self.measure(node, style, viewport, via_use);
         self.measuring.pop();
         self.bboxes.insert(key, b);
         b
     }
 
     /// [`Self::bbox`] of `node`, not yet found. O(as for [`Self::bbox`]).
-    fn measure(&mut self, node: usize, style: &Style, viewport: [f64; 2]) -> Option<[f64; 4]> {
+    fn measure(
+        &mut self,
+        node: usize,
+        style: &Style,
+        viewport: [f64; 2],
+        via_use: Option<UseSize>,
+    ) -> Option<[f64; 4]> {
         let n = &self.tree.nodes[node];
         match n.kind {
             // A path past the segment limit cannot draw; it is not parsed.
@@ -1119,8 +1155,12 @@ impl<'a> Compiler<'a> {
                 self.children_bbox(node, style, viewport, &IDENTITY)
             }
             Kind::Svg | Kind::Symbol => {
-                let (inner, m) = self.viewport_box(node, viewport)?;
-                self.children_bbox(node, style, inner, &m)
+                let user = State {
+                    transform: IDENTITY,
+                    viewport,
+                };
+                let (inner, _) = self.viewport_space(node, &user, via_use)?;
+                self.children_bbox(node, style, inner.viewport, &inner.transform)
             }
             Kind::Use => self.use_bbox(node, style, viewport),
             _ => None,
@@ -1130,29 +1170,6 @@ impl<'a> Compiler<'a> {
     /// The box of shape `node`'s geometry. O(c) for c commands.
     fn shape_bbox(&self, node: usize, viewport: [f64; 2]) -> Option<[f64; 4]> {
         path::bounds(&self.geometry(node, viewport), |p| p)
-    }
-
-    /// The viewport `svg` or `symbol` `node` gives its children, as their
-    /// bounding boxes see it: its size or `viewBox`'s, and the transform
-    /// from it; `None` when the `viewBox` cannot fit. O(1).
-    fn viewport_box(&self, node: usize, viewport: [f64; 2]) -> Option<([f64; 2], Affine)> {
-        let n = &self.tree.nodes[node];
-        let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
-        let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
-        let w = length(n, Attr::Width)
-            .unwrap_or(Length::percent(100.0))
-            .resolve(Axis::X, viewport);
-        let h = length(n, Attr::Height)
-            .unwrap_or(Length::percent(100.0))
-            .resolve(Axis::Y, viewport);
-        let ratio = n
-            .attribute(Attr::PreserveAspectRatio)
-            .map(units::aspect_ratio)
-            .unwrap_or_default();
-        match n.attribute(Attr::ViewBox).and_then(units::view_box) {
-            Some(v) => Some(([v[2], v[3]], units::fit(v, ratio, [x, y, w, h])?)),
-            None => Some(([w, h], [1.0, 0.0, 0.0, 1.0, x, y])),
-        }
     }
 
     /// The box of what `use` `node` references, in the use's own user
@@ -1174,7 +1191,8 @@ impl<'a> Compiler<'a> {
         } else {
             IDENTITY
         };
-        self.bbox(target, &target_style, viewport)
+        let via = self.use_size(node, target, viewport);
+        self.bbox(target, &target_style, viewport, via)
             .map(|b| map_rect(b, &m))
     }
 
@@ -1224,11 +1242,12 @@ impl<'a> Compiler<'a> {
             let y = length(c, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
             local = multiply(&local, &[1.0, 0.0, 0.0, 1.0, x, y]);
         }
-        Some((self.bbox(child, &child_style, viewport)?, local))
+        Some((self.bbox(child, &child_style, viewport, None)?, local))
     }
 
-    /// Draws `content` with the compositing `style` asks of `node`: its
-    /// filters, clip path, mask, opacity, blend mode, and isolation. The
+    /// Draws `content` with the compositing `style` asks of `node`, drawn
+    /// at the size `via_use` when a `use` gives it one: its filters, clip
+    /// path, mask, opacity, blend mode, and isolation. The
     /// effects are resolved before and applied after the content, each in
     /// a call of its own, so the content, which may nest 256 elements
     /// deep, draws from a small frame. O(the content and the resources it
@@ -1238,9 +1257,10 @@ impl<'a> Compiler<'a> {
         node: usize,
         style: &Style,
         state: &State,
+        via_use: Option<UseSize>,
         content: impl FnOnce(&mut Self, &State) -> Result<Extent, Error>,
     ) -> Result<Extent, Error> {
-        let effects = match self.effects(node, style, state)? {
+        let effects = match self.effects(node, style, state, via_use)? {
             Effects::Plain => return content(self, state),
             Effects::Hidden => return Ok(None),
             Effects::Apply(effects) => effects,
@@ -1258,9 +1278,16 @@ impl<'a> Compiler<'a> {
         self.apply_effects(*effects, extent)
     }
 
-    /// The effects `style` asks of `node` drawn under `state`, its group's
-    /// ops begun when it has some. O(the resources it references).
-    fn effects(&mut self, node: usize, style: &Style, state: &State) -> Result<Effects, Error> {
+    /// The effects `style` asks of `node` drawn under `state`, at the size
+    /// `via_use` when a `use` gives it one, its group's ops begun when it
+    /// has some. O(the resources it references).
+    fn effects(
+        &mut self,
+        node: usize,
+        style: &Style,
+        state: &State,
+        via_use: Option<UseSize>,
+    ) -> Result<Effects, Error> {
         let kind = self.tree.nodes[node].kind;
         let container = !kind.is_shape() && kind != Kind::Image;
         let opacity = crate::paint::fraction(style.opacity);
@@ -1289,7 +1316,7 @@ impl<'a> Compiler<'a> {
         } else if node == 0 {
             self.children_bbox(0, style, state.viewport, &IDENTITY)
         } else {
-            self.bbox(node, style, state.viewport)
+            self.bbox(node, style, state.viewport, via_use)
         };
         let clip = match &style.clip_path {
             Some(id) => self.clip(id, bbox, state)?,

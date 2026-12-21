@@ -320,6 +320,60 @@ fn draws_use_symbol_and_nested_viewports() {
 }
 
 #[test]
+fn boxes_what_a_use_draws_at_the_size_the_use_gives_it() {
+    // A symbol whose content fills its viewport: 10 × 5 units through the
+    // use, the whole 20 × 20 at its own size. The clip keeps the box's left
+    // half, the mask's region its top half.
+    let defs = r##"<clipPath id="c" clipPathUnits="objectBoundingBox">
+             <rect width=".5" height="1"/></clipPath>
+           <mask id="m" x="0" y="0" width="1" height=".5">
+             <rect width="20" height="20" fill="#fff"/></mask>"##;
+    let filled = |body: &str| {
+        let p = draw(&doc(&format!("{defs}{body}")), 20, 20);
+        [(2, 1), (7, 1), (2, 4), (7, 4)].map(|(x, y)| at(&p, x, y)[3] == 255)
+    };
+    let content = r##"<rect width="100%" height="100%" fill="#00ff00"/>"##;
+    let symbol = format!(r#"<symbol id="s">{content}</symbol>"#);
+    for (effect, expected) in [
+        (r##"clip-path="url(#c)""##, [true, false, true, false]),
+        (r##"mask="url(#m)""##, [true, true, false, false]),
+    ] {
+        let sized = r##"width="10" height="5" href="#s""##;
+        assert_eq!(
+            filled(&format!("{symbol}<use {sized} {effect}/>")),
+            expected,
+            "{effect} on the use"
+        );
+        assert_eq!(
+            filled(&format!("{symbol}<g {effect}><use {sized}/></g>")),
+            expected,
+            "{effect} on its parent"
+        );
+        for kind in ["symbol", "svg"] {
+            assert_eq!(
+                filled(&format!(
+                    r#"<defs><{kind} id="s" {effect}>{content}</{kind}></defs><use {sized}/>"#
+                )),
+                expected,
+                "{effect} on the {kind}"
+            );
+        }
+    }
+    // Two sizes of one symbol have a box each.
+    let p = draw(
+        &doc(&format!(
+            r##"{defs}{symbol}
+               <use width="10" height="5" href="#s" clip-path="url(#c)"/>
+               <use y="10" width="20" height="5" href="#s" clip-path="url(#c)"/>"##
+        )),
+        20,
+        20,
+    );
+    assert_eq!([4, 5].map(|x| at(&p, x, 2)[3]), [255, 0]);
+    assert_eq!([9, 10].map(|x| at(&p, x, 12)[3]), [255, 0]);
+}
+
+#[test]
 fn paints_gradients_and_patterns() {
     let svg = doc(
         r##"<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" x2="20">
