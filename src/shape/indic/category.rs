@@ -307,6 +307,7 @@ fn matra_position(u: u32, position: Position) -> Position {
         Above => match block {
             Block::Oriya => AfterMain,
             Block::Telugu | Block::Kannada => BeforeSubscript,
+            Block::Gurmukhi => AfterPostscript,
             _ => AfterSubscript,
         },
         Below => match block {
@@ -396,9 +397,8 @@ mod tests {
         // Malayalam E before the base, AA after the post-base forms.
         assert_eq!(of(0x0D46).1, BeforeHalf);
         assert_eq!(of(0x0D3E).1, AfterPostscript);
-        // Gurmukhi EE after the subjoined consonants, U and AA after the
-        // post-base ones.
-        assert_eq!(of(0x0A47).1, AfterSubscript);
+        // Gurmukhi EE, U, and AA after the post-base consonants.
+        assert_eq!(of(0x0A47).1, AfterPostscript);
         assert_eq!(of(0x0A41).1, AfterPostscript);
         assert_eq!(of(0x0A3E).1, AfterPostscript);
         assert_eq!(of(0x0A51), (Category::M, Below));
