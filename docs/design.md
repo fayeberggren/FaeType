@@ -332,6 +332,11 @@ from a base glyph and an accent, which four extra operands of `endchar` name
 (`seac` in Type 1 fonts). It evaluates `blend` against the instance's region
 scalars.
 
+In CFF alone, as CFF2 removes them, it evaluates the arithmetic, storage, and
+conditional operators of Adobe Technical Note 5177, such as `add`, `put`, and
+`ifelse`, in 16.16 fixed point as FreeType does. `random` always gives 0,5, so
+that a glyph's outline is the same at every load.
+
 **Variation instances.** A variable face's axes and named instances are in
 `fvar`. An instance turns the caller's coordinates into normalised ones from
 −1 to 1, in Fixed (16.16 fixed point):

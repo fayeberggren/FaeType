@@ -14,9 +14,10 @@
 //! and `dotsection`, which leaves the stack as it was in CFF and clears it
 //! in CFF2, as in HarfBuzz; and evaluates CFF2's `blend` against the
 //! instance's region scalars under the item variation data `vsindex`
-//! selects. The
-//! deprecated arithmetic and storage operators fail the glyph, as in
-//! HarfBuzz.
+//! selects. CFF's arithmetic, storage, and conditional operators compute in
+//! 16.16 as FreeType does (`psintrp.c`), but `random` always gives 0,5, so
+//! that a glyph draws the same each time; CFF2, which removed them, fails
+//! on them.
 //!
 //! A load counts its work as it goes ([`Work`]) and fails once that passes
 //! the caller's limit, before the work it would do: each operator and
@@ -42,6 +43,9 @@ pub const MAX_SUBR_DEPTH: u32 = 10;
 /// The most operators and operands one glyph may execute.
 pub const MAX_OPS: u32 = 200_000;
 
+/// The elements of the array `put` and `get` store operands in.
+const TRANSIENT: usize = 32;
+
 /// The most regions whose scalars a load keeps for `blend`: a blend of
 /// n ≥ 1 values over k regions reads n × (k + 1) operands, which the stack
 /// of [`CFF2_STACK`] holds only for k ≤ 512; a blend of none reads no
@@ -54,6 +58,7 @@ const MAX_BLEND_REGIONS: usize = CFF2_STACK - 1;
 pub struct Scratch {
     values: [f32; CFF2_STACK + 8],
     blend_scalars: [f32; MAX_BLEND_REGIONS],
+    transient: [f32; TRANSIENT],
 }
 
 impl Default for Scratch {
@@ -61,6 +66,7 @@ impl Default for Scratch {
         Scratch {
             values: [0.0; CFF2_STACK + 8],
             blend_scalars: [0.0; MAX_BLEND_REGIONS],
+            transient: [0.0; TRANSIENT],
         }
     }
 }
@@ -157,6 +163,23 @@ fn fmax(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 
+/// One in 16.16.
+const FIXED_ONE: i64 = 1 << 16;
+
+/// The CFF operand `value` in 16.16, and back, saturating. O(1).
+fn to_fixed(value: f32) -> i64 {
+    i64::from((value * 65536.0) as i32)
+}
+fn from_fixed(value: i64) -> f32 {
+    value.clamp(i32::MIN.into(), i32::MAX.into()) as f32 / 65536.0
+}
+
+/// `a / b` rounded to the nearest integer, half away from 0. O(1).
+fn rounded_quotient(a: i64, b: i64) -> i64 {
+    let half = b.abs() / 2 * a.signum();
+    (a + half) / b
+}
+
 /// Runs CFF (`CFF2 = false`) or CFF2 (`CFF2 = true`) decoding into `pen`,
 /// collecting stem hints into `hints`. O(min(o + w, limit)) for [`Pen`],
 /// O(min(o + w, limit) + min(s, flatten_limit)) for [`FlattenPen`] sampling
@@ -169,9 +192,14 @@ fn outline_with<const CFF2: bool, S: CffSink>(
     pen: &mut S,
     work: &mut Work,
 ) -> Result<Info> {
-    let mut machine = Machine::new(source, glyph, pen, hints, &mut scratch.blend_scalars, *work)?;
+    let Scratch {
+        values,
+        blend_scalars,
+        transient,
+    } = scratch;
+    let mut machine = Machine::new(source, glyph, pen, hints, blend_scalars, transient, *work)?;
     let (pos, end) = source.cff.charstring_range(source.data, glyph)?;
-    let drawn = machine.run_inner::<CFF2>(&mut scratch.values, pos, end);
+    let drawn = machine.run_inner::<CFF2>(values, pos, end);
     *work = machine.work();
     drawn?;
     let bounds = machine.bounds;
@@ -566,6 +594,10 @@ struct Machine<'s, 'p, 'h, 'b, S: CffSink> {
     blend_active_k: usize,
     blend_scalars: &'b mut [f32; MAX_BLEND_REGIONS],
     blend_active: [(u16, f32); 4],
+    /// The array of `put` and `get`, whose element i holds what the current
+    /// charstring stored where bit i of `stored` is set.
+    transient: &'b mut [f32; TRANSIENT],
+    stored: u32,
     in_seac: bool,
     /// The bounds of the points drawn in the current charstring.
     bounds: Bounds,
@@ -578,6 +610,7 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         pen: &'p mut S,
         hints: &'h mut Hints,
         blend_scalars: &'b mut [f32; MAX_BLEND_REGIONS],
+        transient: &'b mut [f32; TRANSIENT],
         work: Work,
     ) -> Result<Self> {
         hints.clear();
@@ -601,6 +634,8 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
             blend_active_k: 0,
             blend_scalars,
             blend_active: [(0, 0.0); 4],
+            transient,
+            stored: 0,
             in_seac: false,
             bounds: Bounds::EMPTY,
         };
@@ -1053,6 +1088,118 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         }
     }
 
+    /// The arithmetic, storage, or conditional operator `12 op` over the
+    /// `len` operands of a CFF charstring in `values`: replaces the ones it
+    /// takes by its results, as 16.16 numbers, which saturate, and returns
+    /// how many are left. What TN 5177 leaves undefined is as in FreeType:
+    /// a number over 0 is the largest, the root of a negative one 0, an
+    /// element of the array not stored yet 0, and one outside it neither
+    /// stored nor read; `index` takes the bottom operand for one below it.
+    /// O(n) for the n ≤ [`CFF_STACK`] operands a `roll` moves, O(1) for the
+    /// others.
+    #[cold]
+    #[inline(never)]
+    fn calculate(
+        &mut self,
+        op: u8,
+        values: &mut [f32; CFF2_STACK + 8],
+        len: usize,
+    ) -> Result<usize> {
+        let taken = match op {
+            23 => 0,
+            5 | 9 | 14 | 18 | 21 | 26 | 27 => 1,
+            3 | 4 | 10..=12 | 15 | 20 | 24 | 28..=30 => 2,
+            22 => 4,
+            _ => return Err(Error::Unsupported("charstring operator")),
+        };
+        let missing = Error::Malformed("charstring operands");
+        let Some(left) = len.checked_sub(taken) else {
+            return Err(missing);
+        };
+        if matches!(op, 23 | 27) && len == CFF_STACK {
+            return Err(Error::Limit("charstring operand stack"));
+        }
+        // The operands taken, the first `taken` of them real.
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| to_fixed(values[left + i]));
+        let truth = |is: bool| if is { FIXED_ONE } else { 0 };
+        let result = match op {
+            3 => truth(a != 0 && b != 0),
+            4 => truth(a != 0 || b != 0),
+            5 => truth(a == 0),
+            9 => a.abs(),
+            10 => a + b,
+            11 => a - b,
+            12 if b == 0 => {
+                if a < 0 {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }
+            }
+            12 => rounded_quotient(a * FIXED_ONE, b),
+            14 => -a,
+            15 => truth(a == b),
+            18 => return Ok(left),
+            20 => {
+                let at = b / FIXED_ONE;
+                if (0..TRANSIENT as i64).contains(&at) {
+                    self.transient[at as usize] = values[left];
+                    self.stored |= 1 << at;
+                }
+                return Ok(left);
+            }
+            21 => {
+                let at = a / FIXED_ONE;
+                if !(0..TRANSIENT as i64).contains(&at) {
+                    return Ok(left);
+                }
+                values[left] = if (self.stored >> at) & 1 == 1 {
+                    self.transient[at as usize]
+                } else {
+                    0.0
+                };
+                return Ok(left + 1);
+            }
+            22 => {
+                if c <= d {
+                    a
+                } else {
+                    b
+                }
+            }
+            23 => FIXED_ONE / 2,
+            24 => rounded_quotient(a * b, FIXED_ONE),
+            26 => ((a.max(0) * FIXED_ONE) as f64).sqrt().round() as i64,
+            27 => {
+                values[len] = values[left];
+                return Ok(len + 1);
+            }
+            28 => {
+                values.swap(left, left + 1);
+                return Ok(len);
+            }
+            29 => {
+                // Counted down from the top, which a negative number takes.
+                let down = (b / FIXED_ONE).clamp(0, left as i64);
+                values[left + 1] = values[left - down as usize];
+                return Ok(len);
+            }
+            _ => {
+                let (count, by) = (a / FIXED_ONE, b / FIXED_ONE);
+                if count > left as i64 {
+                    return Err(missing);
+                }
+                if count > 1 {
+                    let from = left - count as usize;
+                    values[from..left].rotate_right(by.rem_euclid(count) as usize);
+                }
+                return Ok(left);
+            }
+        };
+        values[left] = from_fixed(result);
+        Ok(left + 1)
+    }
+
     /// The escaped operator `12 op` over `s`, its operands: a flex as its
     /// two curves. O(1) for [`Pen`], O(min(p, limit)) for [`FlattenPen`]
     /// sampling p curve pieces.
@@ -1411,12 +1558,19 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
                     // operands to the next operator, so a `seac` endchar
                     // after it composes, and in CFF2 it clears them, as in
                     // HarfBuzz. TN 5177 marks it as clearing the stack.
-                    if b1 != 0 {
+                    if b1 == 0 {
+                        if CFF2 {
+                            stack_len = 0;
+                        }
+                    } else if !CFF2 && b1 < 34 {
+                        stack_len = match self.calculate(b1, values, stack_len) {
+                            Ok(len) => len,
+                            Err(e) => break 'run Err(e),
+                        };
+                    } else {
                         if let Err(e) = self.escape(b1, &values[..stack_len]) {
                             break 'run Err(e);
                         }
-                        stack_len = 0;
-                    } else if CFF2 {
                         stack_len = 0;
                     }
                 }
@@ -1469,6 +1623,7 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
             self.width_done = false;
             self.stems = 0;
             self.mask_len = 0;
+            self.stored = 0;
             self.bounds = Bounds::EMPTY;
             self.pen.set_offset(offset);
             let (pos, end) = self.source.cff.charstring_range(self.source.data, glyph)?;
@@ -1919,6 +2074,178 @@ pub mod tests {
         let table = cff1(&charstrings, &[], &[]);
         assert!(run(&table, false, 1, &[]).is_err());
         assert_eq!(work(&table, false, 1), 4 + 1 + 2 * 40);
+    }
+
+    #[test]
+    fn evaluates_arithmetic_storage_and_conditional_operators() {
+        // The `depth` operands `program` leaves, as an rlineto draws them.
+        let stack = |program: &[Vec<u8>], depth: usize| -> Vec<f32> {
+            let pad = if depth % 2 == 1 { n(0) } else { vec![] };
+            let glyph = code(&[n(0), vec![22], code(program), pad, vec![5, 14]]);
+            let table = cff1(&[vec![14], glyph], &[], &[]);
+            let (commands, _) = run(&table, false, 1, &[]).unwrap();
+            let mut at = [0.0, 0.0];
+            let mut steps = Vec::new();
+            for command in &commands {
+                if let &Command::Line([x, y]) = command {
+                    steps.extend([x - at[0], y - at[1]]);
+                    at = [x, y];
+                }
+            }
+            assert_eq!(steps.len(), depth.next_multiple_of(2));
+            steps.truncate(depth);
+            steps
+        };
+        let op = |op: u8| vec![12, op];
+        let fixed = |value: f32| {
+            let bits = ((value * 65536.0) as i32).to_be_bytes();
+            [&[255][..], &bits].concat()
+        };
+        type Case<'a> = (&'a str, &'a [Vec<u8>], &'a [f32]);
+        let cases: [Case; 25] = [
+            ("and", &[n(3), n(0), op(3), n(-1), n(2), op(3)], &[0.0, 1.0]),
+            ("or", &[n(0), n(0), op(4), n(0), n(5), op(4)], &[0.0, 1.0]),
+            ("not", &[n(0), op(5), n(7), op(5)], &[1.0, 0.0]),
+            ("abs", &[n(-60), op(9), n(60), op(9)], &[60.0, 60.0]),
+            ("add", &[n(60), n(-2), op(10)], &[58.0]),
+            ("sub", &[n(60), n(2), op(11)], &[58.0]),
+            ("div", &[n(-2), n(3), op(12)], &[-43691.0 / 65536.0]),
+            // Dividing by 0 gives the largest number, here quartered.
+            (
+                "div by 0",
+                &[n(1), n(0), op(12), fixed(0.25), op(24)],
+                &[8192.0],
+            ),
+            (
+                "negative div by 0",
+                &[n(-1), n(0), op(12), fixed(0.25), op(24)],
+                &[-8192.0],
+            ),
+            ("neg", &[n(60), op(14)], &[-60.0]),
+            ("eq", &[n(5), n(5), op(15), n(5), n(6), op(15)], &[1.0, 0.0]),
+            ("drop", &[n(5), n(7), op(18)], &[5.0]),
+            (
+                "put and get",
+                &[n(60), n(31), op(20), n(31), op(21), n(30), op(21)],
+                &[60.0, 0.0],
+            ),
+            (
+                "put and get outside the array",
+                &[n(9), n(8), n(32), op(20), n(-1), op(21)],
+                &[9.0],
+            ),
+            ("ifelse, less", &[n(60), n(20), n(1), n(2), op(22)], &[60.0]),
+            (
+                "ifelse, equal",
+                &[n(60), n(20), n(2), n(2), op(22)],
+                &[60.0],
+            ),
+            (
+                "ifelse, greater",
+                &[n(60), n(20), n(2), n(1), op(22)],
+                &[20.0],
+            ),
+            ("random", &[op(23), op(23)], &[0.5, 0.5]),
+            ("mul", &[fixed(1.5), n(-3), op(24)], &[-4.5]),
+            (
+                "sqrt",
+                &[n(16), op(26), n(2), op(26), n(-1), op(26)],
+                &[4.0, 92682.0 / 65536.0, 0.0],
+            ),
+            ("dup", &[n(7), op(27), op(24)], &[49.0]),
+            ("exch", &[n(60), n(2), op(28)], &[2.0, 60.0]),
+            (
+                "index",
+                &[
+                    n(10),
+                    n(20),
+                    n(30),
+                    n(1),
+                    op(29),
+                    n(-1),
+                    op(29),
+                    n(9),
+                    op(29),
+                ],
+                &[10.0, 20.0, 30.0, 20.0, 20.0, 10.0],
+            ),
+            (
+                "roll up",
+                &[n(1), n(2), n(3), n(4), n(4), n(5), op(30)],
+                &[4.0, 1.0, 2.0, 3.0],
+            ),
+            (
+                "roll down",
+                &[n(1), n(2), n(3), n(4), n(3), n(-1), op(30)],
+                &[1.0, 3.0, 4.0, 2.0],
+            ),
+        ];
+        for (name, program, left) in cases {
+            assert_eq!(stack(program, left.len()), left, "{name}");
+        }
+    }
+
+    #[test]
+    fn fails_arithmetic_without_its_operands_or_room_and_in_cff2() {
+        let load = |program: &[Vec<u8>]| {
+            let table = cff1(&[vec![14], code(program)], &[], &[]);
+            run(&table, false, 1, &[]).map(|_| ())
+        };
+        let operands = Err(Error::Malformed("charstring operands"));
+        assert_eq!(load(&[n(1), vec![12, 10]]), operands);
+        assert_eq!(load(&[n(1), n(2), n(3), vec![12, 22]]), operands);
+        assert_eq!(load(&[n(1), n(3), n(1), vec![12, 30]]), operands);
+        assert_eq!(load(&[n(0), vec![12, 29]]), operands);
+        let full: Vec<u8> = (0..48).flat_map(|_| n(1)).collect();
+        let depth = Err(Error::Limit("charstring operand stack"));
+        assert_eq!(load(&[full.clone(), vec![12, 27]]), depth);
+        assert_eq!(load(&[full, vec![12, 23]]), depth);
+        // Reserved, and in CFF2 all of them.
+        let unknown = Err(Error::Unsupported("charstring operator"));
+        assert_eq!(load(&[n(1), n(1), vec![12, 13]]), unknown);
+        for op in 1..34 {
+            let glyph = code(&[n(0), n(0), n(1), n(1), vec![12, op]]);
+            let table = cff2(&[vec![], glyph]);
+            assert_eq!(run(&table, true, 1, &[]).map(|_| ()), unknown);
+        }
+    }
+
+    #[test]
+    fn stores_operands_for_one_charstring_only() {
+        // 'A' stores 70 and draws to it; 'B' stores nothing and draws to
+        // what it gets.
+        let mut charstrings = vec![vec![14]; 40];
+        let draw = code(&[n(0), vec![22], n(0), vec![12, 21], n(9), vec![5, 14]]);
+        charstrings[34] = code(&[n(70), n(0), vec![12, 20], draw.clone()]);
+        charstrings[35] = draw;
+        charstrings[1] = code(&[n(0), n(0), n(65), n(66), vec![14]]);
+        let table = cff1(&charstrings, &[], &[]);
+        let cff = Cff::parse(&table, false).unwrap();
+        let source = Source {
+            data: &table,
+            cff: &cff,
+            store: None,
+            scalars: &[],
+        };
+        let mut scratch = Scratch::default();
+        let mut lines = |glyph| -> Vec<Command> {
+            let mut out = Vec::new();
+            outline_into(
+                &source,
+                glyph,
+                &mut Hints::default(),
+                &mut scratch,
+                &mut Pen::new(&mut out, IDENTITY, 1000),
+                &mut Work::new(MAX_WORK),
+            )
+            .unwrap();
+            out.retain(|command| matches!(command, Command::Line(_)));
+            out
+        };
+        let (stored, unset) = (Command::Line([70.0, 9.0]), Command::Line([0.0, 9.0]));
+        assert_eq!(lines(34), [stored]);
+        assert_eq!(lines(35), [unset]);
+        assert_eq!(lines(1), [stored, unset]);
     }
 
     #[test]
