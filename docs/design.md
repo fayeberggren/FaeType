@@ -2199,18 +2199,110 @@ pixel:
 ## Paint pipeline
 
 COLRv1 paint graphs, COLRv0 layers, and [SVG](#svg) documents compile to one
-list of operations: fill a coverage path from the path renderer with a paint,
-and push or pop a group with an opacity, a composite or blend mode, a clip, a
-mask, or a filter.
+list of operations. An operation fills a coverage path from the path renderer
+with a paint, or starts or ends a group. A group has an opacity, a composite or
+blend mode, a clip, a mask, or a filter. A picture takes O(paint operations ×
+covered pixels), once per size.
 
-| Part | Design |
+| Paint | Forms |
 |---|---|
-| Paints | Solid; linear (COLRv1's three-point form, which SVG's two-point form maps to), two-circle radial (the colour of the largest ω with r(ω) ≥ 0 whose circle passes through the point, the cone's tip included, as the COLR chapter's notes and SVG's focal circle place it), and sweep gradients with pad, repeat, and reflect; images, extended by pad, repeat, or reflect |
-| Executor | The scalar CPU executor writes the finished picture as RGBA8 pixels for an atlas slot, which the caller uploads, or above 256 px for an image of its drawn size. Each fill's or clip's coverage rasterises through the path renderer's CPU executor in bands of rows that fit its scratch, or, supersampled and past 256 px a side, as [sparse strips](#sparse-strips) where they count less ([Rasterisation](#rasterisation)), the same coverage bit for bit. A picture rasterises once per key while it is kept: in an atlas entry, or past an entry's size as an image kept beside the pages within the [atlas](#atlas)'s 64 MiB image budget, which `GlyphCache::glyph` keeps for glyphs and a caller keeps for its own pictures, such as SVG documents', through `insert_image`; one the budget has no room for beside this frame's images is drawn again each frame. The GPU kernels stay coverage-only; a caller animating scale draws it once at its largest scale |
-| Colour space | SVG gradient stops interpolate unpremultiplied in sRGB-encoded values and are premultiplied afterwards, as Chromium and resvg (tiny-skia's `gradient.rs`) do, and groups composite premultiplied in sRGB-encoded values, as SVG's initial `color-interpolation` of `sRGB` states. COLR gradients interpolate premultiplied in linear light, as OpenType's CPAL chapter requires, and COLR composites and blends compute in linear light, as the COLR chapter requires. SVG-in-OpenType gradients interpolate premultiplied, as CPAL requires for the SVG table too, in the space `color-interpolation` selects. Filter primitives run in linear light, SVG's initial `color-interpolation-filters`, or in sRGB-encoded values where that property computes to `sRGB`, primitive by primitive as resvg converts them, since Inkscape writes `sRGB` on its filters. The finished picture converts to the atlas encoding, premultiplied in linear light and then sRGB-encoded ([Codecs](codecs.md)), when written, and blends into the scene in linear light like any image |
-| Composite modes | The Porter–Duff operators (clear, source, destination, the four `over`, `in`, `out`, and `atop` pairs, xor, plus) and the separable and non-separable blend modes of W3C Compositing and Blending Level 1, which COLRv1's composite modes and SVG's `mix-blend-mode` both name |
-| Limits | Group depth ≤ 64; every group layer within the 4.096 × 4.096 pixel limit of [Codecs](codecs.md); the group layers alive at once, their clips' coverage at a byte a pixel, and the images of one picture, each image counted as its header declares it before it decodes, whether it decodes or not, and not counting the picture's own output surface, total at most 64 MiB: layers hold premultiplied `f32` colour, 16 bytes a pixel, so 2²² layer pixels, and the picture's own working surface (up to 256 MiB at 4.096 × 4.096) is not counted; one picture drawn at s pixels, a COLR or SVG glyph's pixels per em or the longer side of an SVG document's area, in whole pixels rounded up, takes at most 2²² + 2¹⁰ s² pixel operations, and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`, margins in [Rasterisation](#rasterisation)): each pixel of its own surface, charged first, pixels filled, layers cleared or composited, raster cells resolved, and 8 for each cell a coverage line's walk crosses and for each line each band of coverage rows after the first sets up, or each tile row it crosses where the coverage fills as sparse strips, counted before the coverage rasterises; each fill's or clip's coverage takes at most the paint [fill-work limit](#rasterisation) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units; an SVG picture's compilation charges the same limit beforehand — the points flattening samples, its overlap tests' work, each dash length resolved, and its strokes' work at 16 units a unit (in retired instructions, a stroke's unit with its outline written as polygons takes 88 to 634, the heaviest dashing curves at about one dash end a measured span, and a pixel operation 44 to 55 for a solid fill or a group's composite and up to 229 for a gradient's, beyond the picture's own 177 a pixel, so the charge covers each measured stroke unit 1,1 to 8 times) — and draws its pattern tiles and filtered images within it; a COLR glyph compiles to at most 16 MiB of ops, outline commands, flattened points, and colour stops; and it spends at most 2²⁴ units of decoding work, and no more than its picture's limit, which its drawing then shares: each distinct glyph's outline load once, by its [decoder work](#outlines-and-variations) whether it succeeds or fails, and its [overlap test](#overlapping-contours) once, by its work, each stopping once that passes what the glyph has left; on every visit the commands transformed and the points flattening samples, kept or dropped; and each varied paint field's delta, at the store's most regions per delta set, with four for every clip-box lookup. The most any glyph of Noto Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is 439.911 at 20 px per em and 1.174.819 at 4.096 px (glyph 105 of the noto_flags CFF2 build and glyph 2461 of the noto CFF2 build), a 14th of the cap. A picture that would exceed it is abandoned: a glyph draws its monochrome outline, an SVG draws nothing, and one log line names it. A glyph's picture below 1.022 px goes into its face's picture level ([face strain](#rasterisation)) |
-| Cost | O(paint operations × covered pixels) per picture, once per size |
+| Solid | One colour |
+| Linear gradient | COLRv1's three-point form, to which SVG's two-point form maps. It extends by pad, repeat, or reflect |
+| Radial gradient | Two circles, extended likewise. A point takes the colour of the largest ω with r(ω) ≥ 0 whose circle passes through it, the cone's tip included, as the COLR chapter's notes and SVG's focal circle place it |
+| Sweep gradient | Extended likewise |
+| Image | Extended likewise |
+
+**Composite modes.** COLRv1's composite modes and SVG's `mix-blend-mode` both
+name those of W3C Compositing and Blending Level 1: the Porter–Duff operators
+(clear, source, destination, the four pairs `over`, `in`, `out`, and `atop`,
+xor, and plus) and the separable and non-separable blend modes.
+
+**Executor.** The scalar CPU executor writes the finished picture as RGBA8
+pixels for an atlas slot, or above 256 px for an image of its drawn size. The
+caller uploads it. The GPU kernels draw coverage only.
+
+- Each fill's or clip's coverage is rasterised by the path renderer's CPU
+  executor in bands of rows that fit its scratch. A supersampled one past 256 px
+  a side draws as [sparse strips](#sparse-strips) where they count less
+  ([Fill work](#fill-work)), with the same coverage bit for bit.
+- A picture rasterises once per key while it is kept: in an atlas entry, or
+  past an entry's size as an image within the [atlas](#atlas)'s 64 MiB image
+  budget. `GlyphCache::glyph` keeps those of glyphs. A caller keeps its own,
+  such as those of SVG documents, through `insert_image`. A picture that the
+  budget has no room for beside this frame's images is drawn again each frame.
+- A caller that animates scale draws a picture once at its largest scale.
+
+**Colour space.** Values in linear light are amounts of light, which mix as
+light does. sRGB-encoded values are those that image files and screens hold. A
+*premultiplied* colour is already multiplied by its opacity.
+
+| What | Computed in | Following |
+|---|---|---|
+| Gradient stops, SVG | sRGB-encoded values, unpremultiplied, and premultiplied afterwards | Chromium and resvg (tiny-skia's `gradient.rs`) |
+| Groups, SVG | sRGB-encoded values, premultiplied | SVG's initial `color-interpolation` of `sRGB` |
+| Gradients, COLR | Linear light, premultiplied | OpenType's CPAL chapter |
+| Composites and blends, COLR | Linear light | The COLR chapter |
+| Gradients, SVG-in-OpenType | The space that `color-interpolation` selects, premultiplied | The CPAL chapter, for the SVG table too |
+| Filter primitives | Linear light, SVG's initial `color-interpolation-filters`, or sRGB-encoded values where that property computes to `sRGB`, which Inkscape writes on its filters | resvg, which converts them primitive by primitive |
+| The finished picture | Converted when written, premultiplied in linear light and then sRGB-encoded, and blended into the scene in linear light like any image | The atlas encoding ([Codecs](codecs.md)) |
+
+### Limits of a picture
+
+| Limit | Value |
+|---|---|
+| Group depth | 64 |
+| One group layer | The 4.096 × 4.096 pixels of [Codecs](codecs.md) |
+| Memory of the layers and images alive at once | 64 MiB. It counts the group layers, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels; their clips' coverage at a byte a pixel; and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 |
+| Pixel operations | 2²² + 2¹⁰ s², and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area, in whole pixels rounded up |
+| Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
+| Compiled COLR glyph | 16 MiB of ops, outline commands, flattened points, and colour stops |
+| Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
+
+A picture that would pass a limit is abandoned: a glyph draws its monochrome
+outline, an SVG draws nothing, and one log line names it. A glyph's picture
+below 1.022 px fills its face's picture meter ([Face strain](#face-strain)).
+[Margins of real fonts](#margins-of-real-fonts) gives how far real pictures
+stay under these limits.
+
+**Pixel operations** count the parts below, a fill's coverage before it
+rasterises:
+
+- each pixel of the picture's own surface, charged first;
+- pixels filled, and layers cleared or composited;
+- raster cells resolved;
+- 8 for each cell that a coverage line's walk crosses;
+- 8 for each line that each band of coverage rows after the first sets up, or,
+  where the coverage fills as sparse strips, for each tile row that a line
+  crosses.
+
+**Compiling an SVG picture** charges the same limit beforehand, and the picture
+draws its pattern tiles and filtered images within it. Compiling counts the
+points that flattening samples, its overlap tests' work, each dash length
+resolved, and 16 units for each unit of its strokes' work. That covers each
+measured unit of a stroke 1,1 to 8 times:
+
+| Unit | Retired instructions |
+|---|---|
+| A stroke's unit, with its outline written as polygons | 88 to 634. The heaviest dash curves at about one dash end a measured span |
+| A pixel operation of a solid fill or a group's composite | 44 to 55 |
+| A pixel operation of a gradient | Up to 229 |
+| A pixel of the picture's own | 177 |
+
+**A COLR glyph's decoding work** counts:
+
+- each distinct glyph's outline load once, by its
+  [decoder work](#outlines-and-variations), whether it succeeds or fails;
+- each distinct glyph's [overlap test](#overlapping-contours) once, by its
+  work. The load and the test each stop once they pass what the glyph has left;
+- on every visit, the commands transformed and the points that flattening
+  samples, kept or dropped;
+- each varied paint field's delta, at the most regions per delta set that the
+  store has, with four for every clip-box lookup.
+
+The most that any glyph of Noto Color Emoji's COLRv1 build or of
+googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is
+439.911 units at 20 px per em (glyph 105 of the noto_flags CFF2 build) and
+1.174.819 at 4.096 px (glyph 2461 of the noto CFF2 build), a 14th of the cap.
 
 ## Stroker
 
