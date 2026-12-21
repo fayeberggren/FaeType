@@ -330,7 +330,9 @@ evaluates `blend` against the instance's region scalars.
 `fvar`. An instance turns the caller's coordinates into normalised ones from
 −1 to 1, in F2Dot14 (16-bit fixed point):
 
-1. `fvar`'s defaults fill the axes the caller leaves out.
+1. Each value is clamped to its axis's range in `fvar` and scaled so that the
+   axis's minimum, default, and maximum become −1, 0, and 1. An axis that the
+   caller leaves out is at its default.
 2. `avar`'s segment maps apply.
 3. For `avar` version 2, the deltas of its item variation store apply, and the
    result is clamped to [−1, 1]. The order is that of the avar2 specification
