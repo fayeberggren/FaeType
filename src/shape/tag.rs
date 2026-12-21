@@ -84,13 +84,13 @@ pub fn canonical(language: &str) -> String {
         .collect()
 }
 
-/// The end of the part of `language` before a private-use `x` subtag, and
-/// the private-use part from its `-x-` (or the whole tag when it starts
-/// with `x-`). O(length).
+/// The end of the part of `language` before a private-use `x` subtag (its
+/// start for a tag that starts with `x-`, which names no language), and
+/// the private-use part, from its `x-`. O(length).
 fn private_use(language: &str) -> (usize, Option<&str>) {
     let bytes = language.as_bytes();
     if bytes.starts_with(b"x-") {
-        return (language.len(), Some(language));
+        return (0, Some(language));
     }
     let mut limit = None;
     for s in 1..bytes.len().saturating_sub(1) {
@@ -368,6 +368,8 @@ mod tests {
         assert_eq!(t.languages, [Tag(*b"ANZ ")]);
         // Language subtags after `x` are private use, not languages.
         assert_eq!(languages("fa-x-hbotfar"), [Tag(*b"FAR ")]);
+        assert_eq!(languages("x-tur"), []);
+        assert_eq!(languages("x-en-fonipa"), []);
         // A tag spelling DFLT has its case flipped.
         assert_eq!(tags(Script::Latin, "x-hbscdflt").scripts, [Tag(*b"DFLT")]);
     }
