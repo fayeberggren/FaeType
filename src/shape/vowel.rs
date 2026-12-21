@@ -4,7 +4,9 @@
 //! vowel signs, or signs together, would look like another letter, so
 //! the sequence shows as two and cannot spoof the letter, as the Indic
 //! shapers of Uniscribe and HarfBuzz do. When listed sequences share a
-//! start, the shortest is the one that applies.
+//! start, the shortest is the one that applies. Default-ignorable
+//! characters between the listed ones change nothing, as they draw
+//! nothing.
 
 use std::sync::OnceLock;
 
@@ -151,32 +153,48 @@ fn of_script(script: Script) -> &'static [(Script, &'static [u32])] {
     &all[start..start + count]
 }
 
-/// The shortest of `sequences`, those of one script by first character,
-/// that `infos` start with. O(log s + the sequences that start with the
-/// first character).
-fn sequence_at(
-    sequences: &[(Script, &'static [u32])],
-    infos: &[GlyphInfo],
-) -> Option<&'static [u32]> {
+/// How many of `infos`, from their start on, are default-ignorable.
+/// O(those).
+fn ignorables(infos: &[GlyphInfo]) -> usize {
+    infos
+        .iter()
+        .take_while(|info| info.is_default_ignorable())
+        .count()
+}
+
+/// Where in `infos` the last character of `sequence` is, when they start
+/// with it, whatever default-ignorable characters stand between its
+/// characters. O(sequence + those).
+fn last_of(sequence: &[u32], infos: &[GlyphInfo]) -> Option<usize> {
+    let mut last = 0;
+    for &c in &sequence[1..] {
+        last += 1;
+        last += ignorables(&infos[last..]);
+        if infos.get(last)?.codepoint != c {
+            return None;
+        }
+    }
+    Some(last)
+}
+
+/// Where in `infos` the last character is of the shortest of
+/// `sequences`, those of one script by first character, that `infos`
+/// start with. O(log s + the sequences that start with the first
+/// character × the default-ignorable characters among them).
+fn sequence_at(sequences: &[(Script, &'static [u32])], infos: &[GlyphInfo]) -> Option<usize> {
     let first = infos.first()?.codepoint;
     let start = sequences.partition_point(|&(_, sequence)| sequence[0] < first);
     sequences[start..]
         .iter()
         .take_while(|&&(_, sequence)| sequence[0] == first)
-        .map(|&(_, sequence)| sequence)
-        .find(|sequence| {
-            infos.len() >= sequence.len()
-                && infos
-                    .iter()
-                    .zip(sequence.iter())
-                    .all(|(info, &c)| info.codepoint == c)
-        })
+        .find_map(|&(_, sequence)| last_of(sequence, infos))
 }
 
 /// Puts a dotted circle before the last character of each listed
 /// sequence of `script` in the run, scanning on after the sequence; the
-/// circle takes the cluster and mask of the character after it. O(n ×
-/// (log s + the sequences that start with a character)).
+/// circle takes the cluster and mask of the character after it, and the
+/// sequence is unsafe to break. O(n × (log s + the sequences that start
+/// with a character)).
 pub fn insert_dotted_circles(buffer: &mut Buffer, script: Script) {
     let sequences = of_script(script);
     let count = buffer.len();
@@ -189,16 +207,18 @@ pub fn insert_dotted_circles(buffer: &mut Buffer, script: Script) {
     buffer.clear_output();
     buffer.next_glyphs(first);
     while buffer.idx + 1 < buffer.len() && buffer.successful {
-        let Some(sequence) = sequence_at(sequences, &buffer.info[buffer.idx..]) else {
+        let Some(last) = sequence_at(sequences, &buffer.info[buffer.idx..]) else {
             buffer.next_glyph();
             continue;
         };
-        buffer.next_glyphs(sequence.len() - 1);
+        let start = buffer.out_len;
+        buffer.next_glyphs(last);
         let mut circle = *buffer.cur();
         circle.codepoint = 0x25CC;
         unicode::set_props(&mut circle, &mut buffer.scratch);
         buffer.output_info(circle);
-        buffer.next_glyph();
+        buffer.next_glyphs(1 + ignorables(&buffer.info[buffer.idx + 1..]));
+        buffer.unsafe_to_break_in_outbuffer(start);
     }
     buffer.sync();
 }
@@ -206,7 +226,7 @@ pub fn insert_dotted_circles(buffer: &mut Buffer, script: Script) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shape::buffer::{Direction, GlyphInfo};
+    use crate::shape::buffer::{Direction, GlyphInfo, UNSAFE_TO_BREAK};
     use crate::test_data::not_run;
 
     fn run(text: &[u32]) -> Buffer {
@@ -271,6 +291,34 @@ mod tests {
                 (0x0941, 4)
             ]
         );
+        // A joiner or another default-ignorable character inside the
+        // sequence does not split it, and goes with the character before.
+        let mut buffer = run(&[
+            0x0905, 0x200D, 0x093E, 0x034F, 0x0930, 0x200C, 0x094D, 0x0907,
+        ]);
+        insert_dotted_circles(&mut buffer, Script::Devanagari);
+        assert_eq!(
+            chars(&buffer),
+            [
+                (0x0905, 0),
+                (0x200D, 1),
+                (0x25CC, 2),
+                (0x093E, 2),
+                (0x034F, 3),
+                (0x0930, 4),
+                (0x200C, 5),
+                (0x094D, 6),
+                (0x25CC, 7),
+                (0x0907, 7)
+            ]
+        );
+        let unsafe_clusters: Vec<u32> = buffer
+            .info
+            .iter()
+            .filter(|info| info.mask & UNSAFE_TO_BREAK != 0)
+            .map(|info| info.cluster)
+            .collect();
+        assert_eq!(unsafe_clusters, [1, 2, 2, 3, 5, 6, 7, 7]);
         // Another script's run is left alone.
         let mut buffer = run(&[0x0905, 0x093E]);
         insert_dotted_circles(&mut buffer, Script::Bengali);

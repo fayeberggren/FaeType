@@ -849,6 +849,19 @@ impl Buffer {
         );
     }
 
+    /// Marks the output glyphs from `start` on unsafe to break, however
+    /// many, except those of the smallest cluster. O(range).
+    pub fn unsafe_to_break_in_outbuffer(&mut self, start: usize) {
+        let len = self.out_len - start;
+        if len < 2 {
+            return;
+        }
+        self.charge(len);
+        let infos = &mut self.out_info_mut()[start..];
+        let cluster = infos[0].cluster.min(infos[len - 1].cluster);
+        Self::set_glyph_flags(infos, cluster, UNSAFE_TO_BREAK | UNSAFE_TO_CONCAT);
+    }
+
     /// As [`Buffer::unsafe_to_break`] over output glyphs `start..out_len`
     /// and input glyphs `idx..end`. O(range).
     pub fn unsafe_to_break_from_outbuffer(&mut self, start: usize, end: usize) {
