@@ -2,6 +2,9 @@
 //! glyphs and paths with integer area coverage (see `docs/design.md`,
 //! whose Status table lists each part and its module).
 
+// Messages go through `log`, which never panics.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod atlas;
 pub mod bitmap;
 pub mod color;
@@ -14,6 +17,7 @@ pub mod fit;
 pub mod flatten;
 pub mod image;
 pub mod layout;
+mod log;
 mod lookup;
 pub mod outline;
 pub mod overlap;

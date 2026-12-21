@@ -271,11 +271,10 @@ impl GlyphCache {
                         }
                         Ok(Rendered::Notdef) => Some(Some(0)),
                         Err(error) => {
-                            eprintln!(
-                                "{}: colour glyph {glyph} of face {} draws its coverage: {error}",
-                                env!("CARGO_PKG_NAME"),
-                                face.id(),
-                            );
+                            crate::log::line(format_args!(
+                                "colour glyph {glyph} of face {} draws its coverage: {error}",
+                                face.id()
+                            ));
                             Some(Some(glyph))
                         }
                     };

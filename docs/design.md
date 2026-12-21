@@ -2711,6 +2711,7 @@ What FæType does when it cannot draw something as asked:
 | Atlas full of glyphs used this frame | The remaining coverage glyphs draw through sparse strips each frame. The remaining colour glyphs and EBDT bitmaps draw as images kept beside the pages within their budget, and anew each frame only where the budget has no room for them |
 | Corrupt index cache | Discarded and rebuilt |
 | Malformed or mismatched shared-cache strike | Ignored. The glyph is rasterised privately |
+| Standard error closed or broken, or its disk full | The log line is dropped |
 
 The limits on an outline glyph are:
 

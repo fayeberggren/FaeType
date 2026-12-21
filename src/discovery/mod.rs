@@ -365,12 +365,11 @@ impl FontCollection {
                 match loaded {
                     Ok(face) => Some(Arc::new(face)),
                     Err(reason) => {
-                        eprintln!(
-                            "{}: face {} of {} {reason}",
-                            env!("CARGO_PKG_NAME"),
+                        crate::log::line(format_args!(
+                            "face {} of {} {reason}",
                             record.index,
                             record.path().display()
-                        );
+                        ));
                         None
                     }
                 }

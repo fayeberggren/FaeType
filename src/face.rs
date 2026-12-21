@@ -413,13 +413,11 @@ impl Face {
             } else {
                 ("hostile", ".notdef")
             };
-            eprintln!(
-                "{}: face {} is {verdict}: its {what} filled their bucket to {} \
+            crate::log::line(format_args!(
+                "face {} is {verdict}: its {what} filled their bucket to {next} \
                  units, so it draws {draws} from now on",
-                env!("CARGO_PKG_NAME"),
-                self.id,
-                next
-            );
+                self.id
+            ));
         }
     }
 
@@ -561,11 +559,10 @@ impl Face {
     /// Logs an outline failure once per face.
     fn log_once(&self, glyph: u16, error: Error) {
         if !self.logged.swap(true, Ordering::Relaxed) {
-            eprintln!(
-                "{}: glyph {glyph} of face {} draws .notdef: {error}",
-                env!("CARGO_PKG_NAME"),
+            crate::log::line(format_args!(
+                "glyph {glyph} of face {} draws .notdef: {error}",
                 self.id
-            );
+            ));
         }
     }
 }
