@@ -212,8 +212,8 @@ impl Bounds {
         self.0 = [fmax(-x, nx0), fmax(-y, ny0), fmax(x, x1), fmax(y, y1)];
     }
 
-    /// Returns `[x_min, y_min, x_max, y_max]` if at least one finite point was
-    /// added. O(1).
+    /// Returns `[x_min, y_min, x_max, y_max]` if at least one point whose
+    /// x is not NaN was added. O(1).
     #[inline(always)]
     fn get(&self) -> Option<[f32; 4]> {
         let [nx0, ny0, x1, y1] = self.0;
@@ -1481,13 +1481,8 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
             self.close();
             if let Some([x0, y0, x1, y1]) = self.bounds.get() {
                 let [ox, oy] = offset;
-                let [nx0, ny0, mx1, my1] = merged.0;
-                merged.0 = [
-                    fmax(-(x0 + ox), nx0),
-                    fmax(-(y0 + oy), ny0),
-                    fmax(x1 + ox, mx1),
-                    fmax(y1 + oy, my1),
-                ];
+                merged.grow(x0 + ox, y0 + oy);
+                merged.grow(x1 + ox, y1 + oy);
             }
         }
         self.bounds = merged;
