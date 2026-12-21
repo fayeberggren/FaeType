@@ -103,14 +103,16 @@ fn is_tile(info: &GlyphInfo) -> bool {
     matches!(info.shaper, STCH_FIXED | STCH_REPEATING)
 }
 
-/// Whether a stretching mark encloses a glyph: a letter, mark, or
-/// number, unassigned or private use, or a default-ignorable.
+/// Whether a stretching mark encloses a glyph: a letter other than those
+/// with case, which are of other scripts, a mark, number, or symbol,
+/// unassigned or private use, or a default-ignorable, as HarfBuzz takes
+/// the characters of a word.
 fn is_enclosed(info: &GlyphInfo) -> bool {
     use GeneralCategory::*;
     info.is_default_ignorable()
         || matches!(
             info.category,
-            Cn | Co | Ll | Lm | Lo | Lt | Lu | Mc | Me | Mn | Nd | Nl | No
+            Cn | Co | Lm | Lo | Mc | Me | Mn | Nd | Nl | No | Sc | Sk | Sm | So
         )
 }
 
@@ -311,6 +313,25 @@ mod tests {
         assert_eq!(fit(300, 384, 158, 2), (0, 0, 242));
         // Without repeating glyphs nothing repeats.
         assert_eq!(fit(1000, 384, 0, 0), (0, 0, 616));
+    }
+
+    #[test]
+    fn a_stretching_mark_encloses_a_word() {
+        // Beth, a mark, a number, ZWNJ, and a plus sign; no space, full
+        // stop, or Latin letter.
+        for (u, enclosed) in [
+            (0x0712, true),
+            (0x0732, true),
+            (0x0661, true),
+            (0x200C, true),
+            (0x002B, true),
+            (0x0020, false),
+            (0x0701, false),
+            (0x0041, false),
+            (0x0061, false),
+        ] {
+            assert_eq!(is_enclosed(&marks(&[u]).info[0]), enclosed, "U+{u:04X}");
+        }
     }
 
     #[test]

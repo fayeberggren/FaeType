@@ -1134,23 +1134,24 @@ fn stretched(text: &str) -> Vec<(u16, u32, i32, [i32; 2])> {
 
 #[test]
 fn a_stretching_mark_is_centred_over_a_shorter_text() {
-    let shaped = stretched("b");
-    let b = i32::from(advance(2));
+    let shaped = stretched("\u{5E9}");
+    let letter = i32::from(advance(40));
     let [end, repeated, start] = [34, 35, 34].map(|glyph| i32::from(advance(glyph)));
-    assert_eq!(glyphs(&shaped), [2, 34, 35, 34]);
-    // The pieces stand after 'b' without advances, from right to left.
-    let left = shaped[1].3[0] + b;
-    let right = shaped[3].3[0] + b + start;
+    assert_eq!(glyphs(&shaped), [40, 34, 35, 34]);
+    // The pieces stand after the letter without advances, from right to
+    // left.
+    let left = shaped[1].3[0] + letter;
+    let right = shaped[3].3[0] + letter + start;
     assert_eq!(right - left, start + repeated + end);
-    assert_eq!(left + right, b);
+    assert_eq!(left + right, letter);
 }
 
 #[test]
 fn a_stretching_mark_takes_at_most_256_glyphs() {
-    // 300 letters of 360 units take 239 of the repeating glyph of 450,
-    // and 600 would take 479.
-    assert_eq!(stretched(&"z".repeat(300)).len(), 300 + 2 + 239);
-    assert_eq!(stretched(&"z".repeat(600)).len(), 600 + 256);
+    // 200 letters of 500 units take 221 of the repeating glyph of 450,
+    // and 400 would take 443.
+    assert_eq!(stretched(&"\u{5E9}".repeat(200)).len(), 200 + 2 + 221);
+    assert_eq!(stretched(&"\u{5E9}".repeat(400)).len(), 400 + 256);
 }
 
 /// A `morx` of one chain with one subtable of `kind`, applied by default,
