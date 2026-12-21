@@ -454,10 +454,10 @@ Shaping takes five steps, each described below:
 One letter with its marks can be one character or several, and a font may
 support either form. Normalising takes O(n):
 
-1. Decompose each character into its parts.
+1. Decompose each character that the font has no glyph for, or that marks
+   follow, into parts the font has.
 2. Sort the marks by modified combining class.
-3. Recompose, but only where the font lacks the decomposed glyphs or has the
-   composed one.
+3. Recompose a mark with its base where the font has the composed glyph.
 
 The modified class is Unicode's, changed as HarfBuzz changes it so that marks
 sort in the order fonts expect. The Hebrew, Arabic, Syriac, Telugu, Thai, Lao,
@@ -472,6 +472,7 @@ Some shapers differ:
 | Indic | It keeps Devanagari RRA, Bengali RRA and RHA, and Tamil AU whole. It recomposes no split vowel sign. It recomposes Bengali YYA, which Unicode excludes from composition |
 | Khmer | It splits U+17BE, U+17BF, U+17C0, U+17C4, and U+17C5 into U+17C1 and themselves |
 | USE | It recomposes no split vowel sign |
+| Hangul | It decomposes only what the font has no glyph for, and recomposes nothing, as the shaper composes syllables itself (step 3) |
 
 ### Step 2: map characters to glyphs
 
