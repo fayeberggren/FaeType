@@ -402,20 +402,24 @@ Outline analysis works in two stages:
   (1.8.4) lists for FreeType's autofitter, without its clusters and its
   subscript, superscript, and Khmer-symbol styles, plus FæType's own CJK set.
   Symbol-encoded faces get no script zones.
-- **Per glyph:** it detects segments and edges on the outline and links them
-  into stems.
+- **Per glyph:** it finds the outline's nearly horizontal stretches (segments),
+  links those on opposite sides of the ink into stems, and groups those at one
+  height into edges.
 
 Segments, links, edges, and interpolation follow the published design of
 FreeType's auto-hinter (freetype.org/autohinting; Turner and Lemberg, TUGboat
 24:3), with FæType's own thresholds. FæType adds segments at curve extrema and
 at pointed tips at a glyph's top and bottom.
 
-Edges snap to blue zones and the pixel grid. The outline's points follow:
+Edges snap to blue zones and the pixel grid, and the outline's points follow.
+With stem hints, a point keeps its proportion between the nearest edges of the
+stems active where it is drawn, and one past the outermost edge moves with it.
+With outline analysis:
 
 | Points | Move |
 |---|---|
 | Of a segment | With the segment's edge |
-| Strong: corners and inflections elsewhere | In proportion between the nearest edges below and above |
+| Strong: on-curve points elsewhere where the contour turns by more than about 4,8° | In proportion between the nearest edges below and above, or with the outermost edge when they lie past it |
 | Weak: control points and smooth on-curve points | In proportion between the nearest moved points of their contour, or with the nearer one when they lie outside both |
 
 The cost is O(points log points) per glyph. An instance measures its zones and

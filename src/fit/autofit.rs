@@ -51,7 +51,8 @@
 //!    outside a zone moving from the other, or both placed as a free stem.
 //!    Every edge lands on a whole pixel within a pixel of where it was.
 //! 6. **Points:** a segment's points move with its edge; strong points
-//!    (corners, inflections) take their proportion between the nearest
+//!    (on-curve points where the contour turns by more than arctan(1/12))
+//!    take their proportion between the nearest
 //!    edges below and above, each edge's fitted position taken no lower
 //!    than the ones below it so they keep their order; weak points
 //!    (control points and smooth on-curve points) take theirs between the
