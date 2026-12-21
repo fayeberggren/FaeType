@@ -123,90 +123,142 @@ FæType's capabilities fall into three levels:
 
 ## Tables
 
-`Directory::parse` reads the table directory once, and `Font<'a>` borrows it
-with the font bytes and finds a table in it by binary search. Each table type
-is a view whose accessors check offsets against the table length and return
-`Result` or `Option`. A malformed font yields an error or `None` at its first
-bad read, never undefined behaviour; parsing contains no
-`unsafe`.
+`Directory::parse` reads a face's table directory once, and `Font<'a>` borrows
+it with the font bytes and finds a table in it by binary search. Each table
+type is a view whose accessors check offsets against the table's length and
+return `Result` or `Option`. A malformed font yields an error or `None` at its
+first bad read, never undefined behaviour. Parsing contains no `unsafe`.
 
 | Group | Tables |
 |---|---|
 | Required and metrics | `head`, `hhea`, `hmtx`, `maxp`, `name`, `OS/2`, `post`, `vhea`, `vmtx`, `VORG`, `gasp` |
-| Character mapping | `cmap` formats 0, 4, 6, 10, 12, 13, 14 (variation selectors); the best subtable chosen once per face in HarfBuzz's order (3/0 Symbol, which Wingdings-style faces use, then 3/10, 0/6, 0/4, 3/1, 0/3–0/0, and last 1/0 MacRoman, then any other 1/*); a 3/0 subtable maps a code point directly and otherwise, for U+0000–U+00FF only, through U+F000 plus the code point, HarfBuzz's symbol remap, so ASCII text reaches symbol faces; 1/0 is looked up through a Unicode-to-MacRoman translation and other 1/* subtables for ASCII only, as HarfBuzz's `hb-ot-cmap-table.hh` does; 0/5 holds only the format 14 variation sequences |
-| Outlines | `loca`, `glyf`, `CFF ` (Type 2 charstrings, local and global subrs, FDArray/FDSelect, CID-keyed), `CFF2` (`blend`, `vsindex`, item variation store) |
-| Variations | `fvar`, `avar` (versions 1 and 2), `gvar` (shared tuples, private point numbers, IUP inference), `HVAR`, `VVAR`, `MVAR`, `STAT`, item variation stores with delta-set index maps |
-| Layout | `GDEF` (classes, mark sets, ligature carets, variation store), `GSUB`, `GPOS`, `BASE` (see below), `kern` (formats 0 and 2, Apple and Microsoft headers); `JSTF` ignored |
-| Math | `MATH` (constants, glyph info, variants) |
-| Colour and bitmaps | `COLR` v0 and v1 (paint graph, clip boxes, variable paints), `CPAL`, `SVG `, `CBDT`/`CBLC`, `sbix`, `EBDT`/`EBLC` |
+| Character mapping | `cmap` formats 0, 4, 6, 10, 12, 13, and 14 (below) |
+| Outlines | `loca` and `glyf`; `CFF ` with Type 2 charstrings (the programs that draw its glyphs), local and global subroutines, FDArray and FDSelect (a font's parts and the part each glyph belongs to), and CID-keyed fonts (glyphs numbered by character collection); `CFF2` with `blend`, `vsindex`, and its item variation store |
+| Variations | `fvar`, `avar` versions 1 and 2, `gvar` with shared tuples and private point numbers, `HVAR`, `VVAR`, `MVAR`, `STAT`, and item variation stores (shared tables of deltas) with delta-set index maps |
+| Layout | `GDEF` (glyph classes, mark sets, ligature carets, variation store), `GSUB` (substitution), `GPOS` (positioning), `BASE` (below), and `kern` formats 0 and 2 with Apple's and Microsoft's headers. `JSTF` is ignored |
+| Apple layout | `morx` with `ltag` (below) |
+| Math | `MATH` (constants, glyph information, variants) |
+| Colour and bitmaps | `COLR` versions 0 and 1 (paint graph, clip boxes, variable paints), `CPAL`, `SVG `, `CBDT`/`CBLC`, `sbix`, `EBDT`/`EBLC` |
 
-`BASE` (`tables::base`, `FaceInstance::base(size)`) gives, for the
-horizontal and the vertical axis, the baseline tags and, per script, its
-default baseline, its baselines' coordinates, and its min/max extents,
-which a language system's `MinMax` and a feature's `FeatMinMax` record
-override. A coordinate is its `BaseCoord` value scaled by size / units per
-em, unrounded: format 2's contour point is not read, as no outline is
-hinted, and format 3 adds its hinting device delta at the size rounded to
-whole pixels per em, or its VariationIndex delta from the item variation
-store of `BASE` 1.1 itself. Min and max each come from the first that
-gives one of the language system's feature record, its `MinMax`, the
-default `MinMax`'s feature record, and the default `MinMax`: the `BASE`
-chapter's procedure puts a language system's values before the script's
-and lets a null one fall back to the script's, but leaves the default
-`MinMax`'s feature record against a language system's own values open,
-and FæType takes the language system's first. A table is checked on the face's first
-read of it, in O(n) for its n bytes: every subtable within it, `BaseCoord`
-formats 1–3, and at most 64 units of work per byte (at least 2¹⁶), a unit
-per table or record read, which bounds subtables that many records share;
-a malformed one is ignored for the face.
-
-`FaceInstance::baselines(script, size)` gives a script's baselines for
-horizontal text, each a height in pixels above the glyph origin, or none:
-
-| Baseline (tag) | From |
-|---|---|
-| Any | The `HorizAxis` record of the first of the script's OpenType tags that `BASE` lists, else its `DFLT` record, as HarfBuzz reads a script the table does not list |
-| Alphabetic (`romn`) | Else 0: OpenType lays out a script `BASE` does not list by the font's own coordinates, where CSS Inline 3 puts the alphabetic baseline |
-| Ideographic under and over (`ideo`, `idtp`) | Else 1 em from the other (CSS Inline 3, A.2); else, in a CJK face, one whose `OS/2` code page ranges name a Japanese, Chinese, or Korean code page, its typographic descender and ascender, moved by `MVAR` (OpenType's baseline tag registry) |
-| Ideographic ink over (`icft`) | Else as far below the em box's top as `icfb` lies above its bottom (the registry) |
-| Hanging, ideographic ink under, math (`hang`, `icfb`, `math`) | `BASE` only |
-
-Its dominant baseline, the one the script's glyphs align by, is the
-default baseline of the record it reads, so for a script `BASE` does not
-list the `DFLT` record's, the font-wide information OpenType lays such a
-script out by. Without one, it comes from the script. CSS Inline 3 sets no
-dominant baseline per script: its `dominant-baseline: auto` is
-alphabetic for all horizontal text. FæType's choice follows the `BASE`
-chapter's examples, where the hanging baseline is Devanagari's default,
-the ideographic one Han's, and the roman one Latin's and Cyrillic's, and
-the baseline tag registry, whose hanging baseline is that of Tibetan and
-similar scripts: hanging for Devanagari, Bengali, Gurmukhi, and Tibetan,
-the scripts whose hanging baseline CSS Inline 3 (A.2) knows how to
-measure; the ideographic em box's bottom for CSS Text 3's block scripts
-(Bopomofo, Han, Hangul, Hiragana, Katakana, Yi); and alphabetic
-otherwise.
-
-`morx`, Apple's glyph metamorphosis table, is read for faces without `GSUB`:
-its rearrangement, contextual, ligature, noncontextual, and insertion
-subtables run in order, each state machine bounded by the same operation cap
-as `GSUB`. A chain's default flags, with its language-tag features that the
-run's language matches in `ltag`, select the subtables that run. OpenType
-feature tags do not map to AAT feature settings, so user features leave
-`morx` faces alone. Apple Color Emoji forms its ZWJ, skin-tone, and flag
-sequences through `morx`. A face shaped through `morx` skips the script shaper
-of [shaping](#shaping) step 3, as HarfBuzz replaces any complex shaper for
-such faces, since `morx` does its own reordering. When a face has both
-tables, FæType uses `GSUB`, which it also positions, where HarfBuzz prefers
-`morx`. `kerx` and `trak` are not read, so an AAT-only face is positioned by
-its advances and the fallbacks of [shaping](#shaping) step 5. TrueType instruction tables (`fpgm`, `prep`, `cvt `, `cvar`) and
-glyph instructions are never read or run.
+TrueType's instruction tables (`fpgm`, `prep`, `cvt `, `cvar`) and glyph
+instructions are never read or run.
 
 | Value | Validation |
 |---|---|
-| Counts and offsets | Checked against the table length and the limits stated per table; a count that cannot fit its table rejects that table |
-| `unitsPerEm` | Outside 16–16.384 rejects the face |
-| Coordinates, metrics, deltas | After variations, clamped to ±16 × `unitsPerEm`, and a horizontal advance to 0 to 16 × `unitsPerEm`, as HarfBuzz gives one below 0 as 0 |
-| Stem hints | Positions and widths clamped to the glyph's bounding box; a negative width other than the −20 and −21 of edge (ghost) hints (Adobe TN 5177), or more than 96 stems per glyph, drops the glyph's hints |
+| Counts and offsets | Checked against the table's length and the limits stated per table. A count that cannot fit its table rejects that table |
+| `unitsPerEm` | Outside 16 to 16.384, it rejects the face |
+| Coordinates, metrics, deltas | Clamped after variations to ±16 × `unitsPerEm`, and a horizontal advance to 0 to 16 × `unitsPerEm`, as HarfBuzz gives one below 0 as 0 |
+| Stem hints | Positions and widths are clamped to the glyph's bounding box. A negative width other than the −20 and −21 of edge hints (hints for one edge alone, Adobe TN 5177), or more than 96 stems in a glyph, drops the glyph's hints |
+
+### `cmap`: characters to glyphs
+
+A `cmap` holds several subtables, each named by a platform and an encoding ID.
+A face chooses its best one once, in HarfBuzz's order:
+
+1. 3/0 Symbol, which faces in the style of Wingdings use
+2. 3/10, 0/6, 0/4, 3/1, then 0/3 down to 0/0 (Unicode)
+3. 1/0 MacRoman, then any other 1/*
+
+| Subtable | How a code point is looked up |
+|---|---|
+| 3/0 | Directly. A code point from U+0000 to U+00FF that is not found is looked up again at U+F000 plus itself, HarfBuzz's symbol remap, so ASCII text reaches symbol faces |
+| 1/0 | Through a translation from Unicode to MacRoman |
+| Any other 1/* | For ASCII only, as HarfBuzz's `hb-ot-cmap-table.hh` does |
+| 0/5 | Holds only the format 14 variation sequences, which pick a glyph for a character followed by a variation selector |
+
+### `BASE`: baselines
+
+Scripts sit on different baselines: Latin letters stand on theirs, and
+Devanagari letters hang from theirs. `BASE` gives the heights of each.
+`FaceInstance::base(size)` (`tables::base`) reads, for the horizontal and the
+vertical axis, the baseline tags and, per script:
+
+- its default baseline;
+- its baselines' coordinates;
+- its minimum and maximum extents, which a language system's `MinMax` and a
+  feature's `FeatMinMax` record override.
+
+A coordinate is its `BaseCoord` value × size / units per em, unrounded:
+
+| `BaseCoord` format | Beyond the value |
+|---|---|
+| 1 | Nothing |
+| 2 | Its contour point is not read, as no outline is hinted |
+| 3 | It adds its hinting device delta at the size rounded to whole pixels per em, or its VariationIndex delta from the item variation store of `BASE` 1.1 itself |
+
+The minimum and the maximum extent each come from the first of these that
+gives one:
+
+1. the language system's feature record
+2. the language system's `MinMax`
+3. the default `MinMax`'s feature record
+4. the default `MinMax`
+
+The `BASE` chapter puts a language system's values before the script's, and
+lets an absent one fall back to the script's. It leaves open how the default
+`MinMax`'s feature record ranks against a language system's own values, and
+FæType takes the language system's first.
+
+A face checks the table when it first reads it, in O(n) for its n bytes:
+every subtable lies within it, and every `BaseCoord` is of formats 1 to 3. The
+check counts a unit of work for each table or record it reads, and fails past
+64 units per byte of the table, or past 2¹⁶ for a table under 1 KiB. That
+bounds subtables that many records share. A malformed `BASE` is ignored for
+the face.
+
+`FaceInstance::baselines(script, size)` gives a script's baselines for
+horizontal text, each a height in pixels above the glyph origin, or none. They
+come from the `HorizAxis` record of the first of the script's OpenType tags
+that `BASE` lists, else from its `DFLT` (default script) record, as HarfBuzz
+reads a script the table does not list. Where the record gives no value:
+
+| Baseline (tag) | Value |
+|---|---|
+| Alphabetic (`romn`) | 0. OpenType lays out a script that `BASE` does not list by the font's own coordinates, where CSS Inline 3 puts the alphabetic baseline |
+| Ideographic under and over (`ideo`, `idtp`), the bottom and top of the box a CJK (Chinese, Japanese, Korean) character fills | 1 em from the other of the two (CSS Inline 3, A.2). Without either, a face whose `OS/2` code page ranges name a Japanese, Chinese, or Korean code page gives its typographic descender and ascender, moved by `MVAR` (OpenType's baseline tag registry) |
+| Ideographic ink over (`icft`) | As far below the em box's top as `icfb` lies above its bottom (the registry) |
+| Hanging, ideographic ink under, math (`hang`, `icfb`, `math`) | None |
+
+The dominant baseline is the one a script's glyphs align by. It is the
+default baseline of the record read, so for a script that `BASE` does not
+list it is the `DFLT` record's, the font-wide information OpenType lays such a
+script out by. Without a default baseline, the script decides:
+
+| Script | Dominant baseline |
+|---|---|
+| Devanagari, Bengali, Gurmukhi, Tibetan | Hanging. CSS Inline 3 (A.2) knows how to measure the hanging baseline of these |
+| CSS Text 3's block scripts: Bopomofo, Han, Hangul, Hiragana, Katakana, Yi | The ideographic em box's bottom |
+| Any other | Alphabetic |
+
+CSS Inline 3 sets no dominant baseline per script: its
+`dominant-baseline: auto` is alphabetic for all horizontal text. FæType's
+choice follows two parts of OpenType. The `BASE` chapter's examples make the
+hanging baseline Devanagari's default, the ideographic one Han's, and the
+roman one Latin's and Cyrillic's. The baseline tag registry calls the hanging
+baseline that of Tibetan and similar scripts.
+
+### `morx`: Apple's layout table
+
+Some Apple fonts, Apple Color Emoji among them, have no `GSUB` and describe
+their substitutions in `morx`, the glyph metamorphosis table of Apple Advanced
+Typography (AAT). FæType reads it for faces without `GSUB`:
+
+- Its rearrangement, contextual, ligature, noncontextual, and insertion
+  subtables run in order. The operation limit of [shaping](#shaping) that
+  bounds `GSUB` bounds each state machine too.
+- A chain's default flags select the subtables that run, together with its
+  language-tag features that match the run's language in `ltag`.
+- OpenType feature tags do not map to AAT feature settings, so the features a
+  caller asks for leave `morx` faces alone.
+- Apple Color Emoji forms its joined, skin-tone, and flag emoji through it.
+- It replaces the script shaper of [shaping](#shaping) step 3, as HarfBuzz
+  replaces any complex shaper for such faces, since `morx` does its own
+  reordering.
+
+When a face has both tables, FæType uses `GSUB`, which it also positions,
+where HarfBuzz prefers `morx`. AAT's own positioning tables, `kerx` and
+`trak`, are not read. A face with only AAT tables is positioned by its
+advances and the fallbacks of shaping step 5.
 
 ## Containers
 
