@@ -2653,7 +2653,7 @@ What FæType does when it cannot draw something as asked:
 | Failure | Behaviour |
 |---|---|
 | Malformed font or required table | The face is rejected, and logged once per file |
-| Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails the [checks of shaping](#checks-on-gsub-and-gpos) | The table is ignored for the face, a `GSUB` or `GPOS` whole. An anchor or device table that HarfBuzz checks only as it reads it attaches or adds nothing |
+| Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails the [checks of shaping](#checks-on-gsub-and-gpos) | The table is ignored for the face, a `GSUB` or `GPOS` whole. A cursive or anchor-matrix anchor that reads past its data attaches nothing, and a value record's device table that does adds nothing, since HarfBuzz checks those only as it reads them |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
 | Shaping limit reached | The remaining glyphs keep the glyphs that `cmap` gave them |
 | A character that no face has | `.notdef` of the primary face |
