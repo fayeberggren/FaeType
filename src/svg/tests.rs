@@ -329,6 +329,31 @@ fn cascades_style() {
 }
 
 #[test]
+fn important_declarations_win() {
+    let filled = |attributes: &str| {
+        let svg = doc(&format!(r#"<rect width="20" height="20" {attributes}/>"#));
+        at(&draw(&svg, 20, 20), 5, 5)
+    };
+    let (green, red) = ([0, 255, 0, 255], [255, 0, 0, 255]);
+    for style in [
+        "fill:#0f0 !important;fill:red",
+        "fill:red;fill:#0f0!important;fill:red",
+        "fill:red !important;fill:#0f0 !important",
+        "fill:#0f0 ! important;fill:red",
+        "fill:#0f0 !/**/ImPortant ;fill:red",
+        // One that does not parse is ignored with its importance.
+        "fill:#0f0;fill:bogus !important",
+        "fill:#0f0;fill:red !notable",
+    ] {
+        assert_eq!(filled(&format!(r#"style="{style}""#)), green, "{style}");
+    }
+    // A presentation attribute has no importance to declare.
+    let attribute = r##"fill="#0f0 !important""##;
+    assert_eq!(filled(attribute), [0, 0, 0, 255]);
+    assert_eq!(filled(r#"fill="red" style="fill:lime !""#), red);
+}
+
+#[test]
 fn draws_use_symbol_and_nested_viewports() {
     let svg = doc(
         r##"<defs><symbol id="s" viewBox="0 0 2 2"><rect width="1" height="1"/></symbol></defs>

@@ -3,10 +3,11 @@
 //! their computed values (SVG 2, "Styling"; CSS Color 3 and 4).
 //!
 //! An element's declarations start from its presentation attributes and
-//! then take the `style` attribute's `property: value` declarations, so a
-//! declaration wins over the attribute of the same property; a value that
-//! does not parse, an unknown property, and anything else in `style` is
-//! ignored, `!important` included. A computed style takes each inherited
+//! then take the `style` attribute's `property: value` declarations, the
+//! `!important` ones last, so a declaration wins over the attribute of the
+//! same property and an important one over any other (CSS Cascade); a value
+//! that does not parse, an unknown property, and anything else in `style`
+//! is ignored. A computed style takes each inherited
 //! property from the parent unless declared, each other property from its
 //! initial value, and `inherit` from the parent either way.
 //!
@@ -226,19 +227,25 @@ impl Declarations {
         true
     }
 
-    /// Records the declarations of a `style` attribute, the later of two
-    /// of one property winning. O(l).
+    /// Records the declarations of a `style` attribute, of two of one
+    /// property an `!important` one winning, else the later. O(l).
     pub fn declare_style(&mut self, style: &str, opentype: bool) {
-        for declaration in split_declarations(style) {
-            let Some((name, value)) = declaration.split_once(':') else {
-                continue;
-            };
-            let name = name.trim();
-            let value = value.trim();
-            let value = value
-                .strip_suffix("!important")
-                .map_or(value, |v| v.trim_end());
-            self.declare(name, value, opentype);
+        let declarations = split_declarations(style);
+        for pass in [false, true] {
+            for declaration in &declarations {
+                let Some((name, value)) = declaration.split_once(':') else {
+                    continue;
+                };
+                let (value, important) = match value.rsplit_once('!') {
+                    Some((value, word)) if word.trim().eq_ignore_ascii_case("important") => {
+                        (value, true)
+                    }
+                    _ => (value, false),
+                };
+                if important == pass {
+                    self.declare(name.trim(), value.trim(), opentype);
+                }
+            }
         }
     }
 }

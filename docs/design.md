@@ -2659,6 +2659,7 @@ properties are read:
 | Case | Rule |
 |---|---|
 | A declaration and an attribute of one element | The declaration wins |
+| An `!important` declaration | Wins over the others of its `style` |
 | Inheritance, `currentColor`, `inherit` | Supported |
 | `var(--colorN, fallback)` in a paint of an SVG-in-OpenType document | Takes CPAL palette entry N, as the OpenType `SVG ` table defines |
 | Any other `var()` | Takes its fallback |
