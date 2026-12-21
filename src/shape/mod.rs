@@ -3,10 +3,10 @@
 //! glyphs, through HarfBuzz's pipeline: Unicode properties and clusters,
 //! the script shaper's preprocessing, normalization and glyph mapping,
 //! `GSUB` (or `morx` for a face without it), default advances, `GPOS` (or
-//! `kern` and the fallbacks), and the hiding of default-ignorables. Level
-//! 1 has the default and Hangul shapers, level 2 the Arabic and Hebrew
-//! shapers, and level 3 the Indic, Khmer, Myanmar, and Thai shapers and
-//! the Universal Shaping Engine.
+//! `kern` and the fallbacks), and the hiding of default-ignorables.
+//! Capability level 1 has the default and Hangul shapers, level 2 the
+//! Arabic and Hebrew shapers, and level 3 the Indic, Khmer, Myanmar, and
+//! Thai shapers and the Universal Shaping Engine.
 
 pub mod aat;
 pub mod accel;

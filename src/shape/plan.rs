@@ -44,8 +44,8 @@ impl Feature {
     }
 }
 
-/// The script shapers built: those of levels 1 and 2, and the Indic,
-/// Khmer, Myanmar, and Thai shapers and the Universal Shaping Engine
+/// The script shapers built: those of capability levels 1 and 2, and the
+/// Indic, Khmer, Myanmar, and Thai shapers and the Universal Shaping Engine
 /// of level 3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shaper {
