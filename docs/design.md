@@ -280,7 +280,9 @@ WOFF2 decodes in three parts:
 
 - **Table directory:** known-tag codes stand for common table names.
 - **`glyf` and `loca` transform:** points stored as triplets, bounding boxes,
-  composite streams, and overlap flags are rebuilt into the two tables.
+  composite streams, and overlap flags are rebuilt into the two tables. The
+  points are packed: equal flags in a row take a count, a coordinate within 255
+  of the last point's takes one byte, and an unchanged one takes none.
 - **`hmtx` transform:** the left side bearings it leaves out are rebuilt.
 
 The output is bounded before allocation by the sum of each untransformed

@@ -7,6 +7,9 @@
 
 use std::borrow::Cow;
 
+use super::super::tables::glyf::{
+    ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE, Y_SHORT,
+};
 use super::super::tables::{Error, Reader, Result, Tag, slice};
 use super::{Decoded, Table};
 use crate::compress::{Brotli, Limits};
@@ -362,7 +365,7 @@ fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<(Vec<u8>, Vec<u8>, 
     };
     // Each glyph's header, padding, and instruction length, and per point
     // at most a flag and two words, bound the output before it is made.
-    let bound = 15 * glyphs as u64
+    let bound = 13 * glyphs as u64
         + 2 * points as u64
         + instructions as u64
         + 5 * flags as u64
@@ -373,12 +376,13 @@ fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<(Vec<u8>, Vec<u8>, 
     let mut glyf = Vec::with_capacity(bound as usize);
     let mut loca = Vec::with_capacity(loca_length as usize);
     let mut x_mins = Vec::with_capacity(glyphs);
-    let mut point_buffer: Vec<(i32, i32, bool)> = Vec::new();
+    let mut points = Points::default();
     for glyph in 0..glyphs {
         offset(&mut loca, glyf.len(), long)?;
-        let x_min = rebuild_glyph(&mut streams, glyph, &mut glyf, &mut point_buffer)?;
+        let x_min = rebuild_glyph(&mut streams, glyph, &mut glyf, &mut points)?;
         x_mins.push(x_min);
-        glyf.resize(glyf.len().next_multiple_of(4), 0);
+        // A short loca holds half of each offset.
+        glyf.resize(glyf.len().next_multiple_of(2), 0);
         if glyf.len() as u64 > bound {
             return Err(Error::Malformed("WOFF2 glyf past its bound"));
         }
@@ -453,13 +457,45 @@ fn triplet(flag: u8, reader: &mut Reader) -> Result<(i32, i32)> {
     })
 }
 
-/// Writes `glyph`'s data to `glyf` and returns its x minimum. O(p) for its
-/// p points, or its composite's bytes.
+/// A simple glyph's flags, one a point, and the bytes of its x and of its
+/// y coordinates.
+#[derive(Default)]
+struct Points {
+    flags: Vec<u8>,
+    x: Vec<u8>,
+    y: Vec<u8>,
+}
+
+/// `value` in the 16 bits a coordinate and a delta between two have.
+fn coordinate(value: i32) -> Result<i16> {
+    i16::try_from(value).map_err(|_| Error::Malformed("WOFF2 coordinate"))
+}
+
+/// Appends the coordinate that lies `delta` from the last point's to `out`
+/// in the fewest bytes, and returns its bits of the point's flag, of its
+/// axis's `short` and `same`. O(1).
+fn push_delta(out: &mut Vec<u8>, delta: i32, short: u8, same: u8) -> Result<u8> {
+    Ok(match delta {
+        0 => same,
+        -255..=255 => {
+            out.push(delta.unsigned_abs() as u8);
+            if delta > 0 { short | same } else { short }
+        }
+        _ => {
+            out.extend(coordinate(delta)?.to_be_bytes());
+            0
+        }
+    })
+}
+
+/// Writes `glyph`'s data to `glyf`, a simple glyph's points packed in
+/// `points` first, and returns its x minimum. O(p) for its p points, or
+/// its composite's bytes.
 fn rebuild_glyph(
     streams: &mut Streams,
     glyph: usize,
     glyf: &mut Vec<u8>,
-    points: &mut Vec<(i32, i32, bool)>,
+    points: &mut Points,
 ) -> Result<i16> {
     let contours = streams.contours.i16()?;
     let explicit = bit(streams.box_bitmap, glyph);
@@ -529,41 +565,35 @@ fn rebuild_glyph(
                 }
                 ends.push(total);
             }
-            points.clear();
-            let (mut x, mut y) = (0i32, 0i32);
+            points.flags.clear();
+            points.x.clear();
+            points.y.clear();
+            let (mut x, mut y) = (0i16, 0i16);
+            let mut computed = [i16::MAX, i16::MAX, i16::MIN, i16::MIN];
             for _ in 0..total {
                 let flag = streams.flags.u8()?;
                 let (dx, dy) = triplet(flag, &mut streams.glyphs)?;
-                // Coordinates past 16 bits fit no glyph's box; summing within
-                // them keeps 32 bits from overflowing.
-                let within = |value: i32| (-0x8000..0x8000).contains(&value);
-                (x, y) = (x + dx, y + dy);
-                if !within(x) || !within(y) {
-                    return Err(Error::Malformed("WOFF2 coordinate"));
-                }
-                points.push((x, y, flag & 0x80 == 0));
+                x = coordinate(i32::from(x) + dx)?;
+                y = coordinate(i32::from(y) + dy)?;
+                let [x_min, y_min, x_max, y_max] = computed;
+                computed = [x_min.min(x), y_min.min(y), x_max.max(x), y_max.max(y)];
+                let on = if flag & 0x80 == 0 { ON_CURVE } else { 0 };
+                let x_bits = push_delta(&mut points.x, dx, X_SHORT, X_SAME_OR_POSITIVE)?;
+                let y_bits = push_delta(&mut points.y, dy, Y_SHORT, Y_SAME_OR_POSITIVE)?;
+                points.flags.push(on | x_bits | y_bits);
+            }
+            let overlap = streams.overlap.is_some_and(|bitmap| bit(bitmap, glyph));
+            if let (true, Some(first)) = (overlap, points.flags.first_mut()) {
+                *first |= OVERLAP_SIMPLE;
             }
             let length = u255(&mut streams.glyphs)?;
             let instructions = streams.instructions.bytes(usize::from(length))?;
             let bounds = if explicit {
                 explicit_box(streams)?
-            } else if points.is_empty() {
+            } else if total == 0 {
                 [0; 4]
             } else {
-                let fold = points
-                    .iter()
-                    .fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |b, &(x, y, _)| {
-                        [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
-                    });
-                let narrow = |value: i32| {
-                    i16::try_from(value).map_err(|_| Error::Malformed("WOFF2 coordinate"))
-                };
-                [
-                    narrow(fold[0])?,
-                    narrow(fold[1])?,
-                    narrow(fold[2])?,
-                    narrow(fold[3])?,
-                ]
+                computed
             };
             push16(glyf, count);
             for value in bounds {
@@ -574,24 +604,18 @@ fn rebuild_glyph(
             }
             glyf.extend(length.to_be_bytes());
             glyf.extend(instructions);
-            let overlap = streams.overlap.is_some_and(|bitmap| bit(bitmap, glyph));
-            for (index, &(_, _, on)) in points.iter().enumerate() {
-                let mut flag = u8::from(on);
-                if index == 0 && overlap {
-                    flag |= 0x40;
-                }
-                glyf.push(flag);
-            }
-            for axis in 0..2 {
-                let mut previous = 0;
-                for &(x, y, _) in points.iter() {
-                    let value = if axis == 0 { x } else { y };
-                    let delta = i16::try_from(value - previous)
-                        .map_err(|_| Error::Malformed("WOFF2 coordinate"))?;
-                    glyf.extend(delta.to_be_bytes());
-                    previous = value;
+            // A flag and the count of its repeats, up to 255, take two bytes.
+            // Two equal flags stay apart: as long, and read in fewer steps.
+            let runs = points.flags.chunk_by(|a, b| a == b);
+            for run in runs.flat_map(|run| run.chunks(256)) {
+                if run.len() > 2 {
+                    glyf.extend([run[0] | REPEAT, (run.len() - 1) as u8]);
+                } else {
+                    glyf.extend(run);
                 }
             }
+            glyf.extend(&points.x);
+            glyf.extend(&points.y);
             Ok(bounds[0])
         }
         _ => Err(Error::Malformed("WOFF2 contour count")),
@@ -635,7 +659,11 @@ fn reconstruct_hmtx(data: &[u8], metrics: u16, x_mins: &[i16], length: u32) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::tables::tests::Bytes;
+    use std::sync::Arc;
+
+    use super::super::super::face::{Face, FaceInstance, Scratch};
+    use super::super::super::outline::{IDENTITY, glyf::tests::simple_glyph};
+    use super::super::super::tables::tests::{Bytes, sfnt};
     use super::super::super::tables::{Directory, Font, glyf, metrics::Metrics};
     use super::*;
 
@@ -761,13 +789,179 @@ mod tests {
         assert_eq!(one(127, &[1, 0, 2, 0]), (256, 512));
     }
 
+    /// A transformed `glyf` of `glyphs` glyphs that states `options` and,
+    /// as its `indexFormat`, `format`, and holds `streams`.
+    fn transformed(options: u16, glyphs: usize, format: u16, streams: [&[u8]; 7]) -> Vec<u8> {
+        let mut out = Bytes::default();
+        out.u16(0).u16(options).u16(glyphs as u16).u16(format);
+        for stream in streams {
+            out.u32(stream.len() as u32);
+        }
+        for stream in streams {
+            out.bytes(stream);
+        }
+        out.0
+    }
+
+    /// A point's x and y deltas, and whether it lies on the curve.
+    type Delta = (i32, i32, bool);
+
+    /// The transformed `glyf` of `glyphs`, stating `format` as its
+    /// `indexFormat`: of each its one contour's points, in triplets of two
+    /// words, and how many bytes of instructions it has. No box is given.
+    fn contour_glyphs(format: u16, glyphs: &[(&[Delta], usize)]) -> Vec<u8> {
+        let put = |out: &mut Bytes, value: usize| match value {
+            0..253 => _ = out.u8(value as u8),
+            _ => _ = out.u8(253).u16(value as u16),
+        };
+        let [mut counts, mut flags, mut data] = [(); 3].map(|()| Bytes::default());
+        let mut instructions = 0;
+        for &(deltas, length) in glyphs {
+            put(&mut counts, deltas.len());
+            for &(dx, dy, on) in deltas {
+                flags.u8(124 | u8::from(dx >= 0) | u8::from(dy >= 0) << 1 | u8::from(!on) << 7);
+                data.u16(dx.unsigned_abs() as u16)
+                    .u16(dy.unsigned_abs() as u16);
+            }
+            put(&mut data, length);
+            instructions += length;
+        }
+        transformed(
+            0,
+            glyphs.len(),
+            format,
+            [
+                &[0, 1].repeat(glyphs.len()),
+                &counts.0,
+                &flags.0,
+                &data.0,
+                &[],
+                &vec![0; 4 * glyphs.len().div_ceil(32)],
+                &vec![0; instructions],
+            ],
+        )
+    }
+
+    /// The points of a glyph that takes 28.016 bytes of `glyf` with a flag
+    /// and two words a point, and 16.248 packed: a run of 600 equal flags,
+    /// then deltas on both sides of what one byte holds.
+    fn many_points() -> Vec<(i16, i16, bool)> {
+        const DELTAS: [(i16, i16); 8] = [
+            (0, 300),
+            (255, 0),
+            (-255, -256),
+            (256, 0),
+            (3, 4),
+            (3, 4),
+            (3, 4),
+            (-259, -48),
+        ];
+        let deltas = std::iter::repeat_n((1, 0), 600).chain(DELTAS.repeat(625));
+        let (mut x, mut y) = (0, 0);
+        deltas
+            .enumerate()
+            .map(|(index, (dx, dy))| {
+                (x, y) = (x + dx, y + dy);
+                (x, y, index < 600 || index % 3 > 0)
+            })
+            .collect()
+    }
+
+    /// A face of `glyphs` glyphs, each [`many_points`] in one contour, as
+    /// a WOFF2 file that states a short `loca` and as an sfnt.
+    fn large_face(glyphs: usize) -> [Vec<u8>; 2] {
+        let points = many_points();
+        let mut last = (0, 0);
+        let deltas: Vec<_> = (points.iter())
+            .map(|&(x, y, on)| {
+                let (from_x, from_y) = std::mem::replace(&mut last, (x, y));
+                (i32::from(x - from_x), i32::from(y - from_y), on)
+            })
+            .collect();
+        // As many bytes of instructions as `simple_glyph` gives.
+        let glyf = contour_glyphs(0, &vec![(&deltas[..], 2); glyphs]);
+        let head_of = |format: u8| {
+            let mut head = vec![0; 54];
+            head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+            head[51] = format;
+            head
+        };
+        let mut hhea = vec![0; 36];
+        hhea[35] = 1;
+        let hmtx = vec![0; 4 + 2 * (glyphs - 1)];
+        let maxp = vec![0, 0, 0x50, 0, 0, glyphs as u8];
+        let file = woff2(&[
+            (10, None, 0, glyf),
+            (11, None, 2 * (glyphs as u32 + 1), vec![]),
+            (1, None, 54, head_of(0)),
+            (2, None, 36, hhea.clone()),
+            (3, None, hmtx.len() as u32, hmtx.clone()),
+            (4, None, 6, maxp.clone()),
+        ]);
+        let glyph = simple_glyph(&[points], false);
+        let mut loca = Bytes::default();
+        for index in 0..=glyphs {
+            loca.u32((index * glyph.len()) as u32);
+        }
+        let plain = sfnt(
+            0x0001_0000,
+            &[
+                (b"glyf", glyph.repeat(glyphs)),
+                (b"head", head_of(1)),
+                (b"hhea", hhea),
+                (b"hmtx", hmtx),
+                (b"loca", loca.0),
+                (b"maxp", maxp),
+            ],
+        );
+        [file, plain]
+    }
+
+    /// Whether the faces of two font files draw every glyph alike, drawing
+    /// each.
+    fn draw_alike(files: &[Vec<u8>; 2]) -> bool {
+        let drawn = files.each_ref().map(|file| {
+            let face = Face::parse(Cow::Owned(file.clone()), 0).unwrap();
+            let instance = FaceInstance::new(Arc::new(face), &[]);
+            let mut scratch = Scratch::default();
+            (0..instance.face().glyph_count)
+                .map(|glyph| {
+                    let mut commands = Vec::new();
+                    instance
+                        .outline(glyph, IDENTITY, &mut scratch, &mut commands)
+                        .unwrap();
+                    assert!(!commands.is_empty());
+                    commands
+                })
+                .collect::<Vec<_>>()
+        });
+        drawn[0] == drawn[1]
+    }
+
+    #[test]
+    fn packs_glyphs_that_a_short_loca_reaches_only_packed() {
+        let files = large_face(8);
+        assert!(draw_alike(&files));
+        let face = super::super::open(&files[0], 0).unwrap();
+        let directory = Directory::parse(&face.data, 0).unwrap();
+        let length = |tag| directory.find(tag).unwrap().length;
+        assert_eq!((length(GLYF), length(LOCA)), (8 * 16_248, 2 * 9));
+    }
+
+    #[test]
+    fn rebuilds_a_glyph_that_fills_the_bound() {
+        // A header, an end point, an instruction length, a flag, two words,
+        // and a byte of padding.
+        let glyf = contour_glyphs(0, &[(&[(300, 300, true)], 0)]);
+        assert_eq!(reconstruct_glyf(&glyf, 4).unwrap().0.len(), 20);
+    }
+
     #[test]
     fn rebuilds_a_transformed_glyf_loca_and_hmtx() {
         // Three glyphs: a triangle with a computed box, an empty glyph, and
         // a composite of the triangle with an explicit box; overlap flags
         // on the triangle.
-        let mut streams = Bytes::default();
-        let contours = [1i16, 0, -1];
+        let contours = [0u8, 1, 0, 0, 0xff, 0xff];
         let points = [3u8];
         // Points (0, 0) on, (0, 100) off, (50, 100) on: flags 1 (dy +b),
         // then 10 + ... : dy 100 is flag 1 with data 100; dx 50 is flag 11
@@ -785,28 +979,21 @@ mod tests {
             b.bytes(&bitmap).i16(10).i16(20).i16(60).i16(120);
             b.0
         };
-        streams.u16(0).u16(1).u16(3).u16(0);
-        for size in [
-            6,
-            points.len(),
-            flags.len(),
-            glyph_stream.len(),
-            composite.len(),
-            boxes.len(),
+        let mut glyf = transformed(
+            1,
+            3,
             0,
-        ] {
-            streams.u32(size as u32);
-        }
-        for value in contours {
-            streams.i16(value);
-        }
-        streams
-            .bytes(&points)
-            .bytes(&flags)
-            .bytes(&glyph_stream)
-            .bytes(&composite)
-            .bytes(&boxes);
-        streams.u8(0b1000_0000);
+            [
+                &contours,
+                &points,
+                &flags,
+                &glyph_stream,
+                &composite,
+                &boxes,
+                &[],
+            ],
+        );
+        glyf.push(0b1000_0000);
         let mut hhea = vec![0u8; 36];
         hhea[35] = 2;
         // hmtx: advances 500 and 600, the proportional bearings taken from
@@ -821,7 +1008,7 @@ mod tests {
                 (0x40 | 3, None, 4 * 2 + 2, hmtx.0.clone()),
             ])
         };
-        let file = file_of(streams.0.clone());
+        let file = file_of(glyf.clone());
         let face = super::super::open(&file, 0).unwrap();
         let directory = Directory::parse(&face.data, 0).unwrap();
         let font = Font::new(&face.data, &directory);
@@ -831,8 +1018,9 @@ mod tests {
         let triangle = glyf::glyph(glyf_data, &loca, 0).unwrap().unwrap();
         assert_eq!(triangle.contours, 1);
         assert_eq!(triangle.bounds, [0, 0, 50, 100]);
-        // End point 2, no instructions, flags with the overlap bit first.
-        assert_eq!(&triangle.body[..7], &[0, 2, 0, 0, 0x41, 0x00, 0x01]);
+        // End point 2, no instructions, flags with the overlap bit first,
+        // then the x and y deltas other than 0 as bytes, and padding.
+        assert_eq!(triangle.body, &[0, 2, 0, 0, 0x71, 0x34, 0x33, 50, 100, 0]);
         assert_eq!(glyf::glyph(glyf_data, &loca, 1), Ok(None));
         let composite = glyf::glyph(glyf_data, &loca, 2).unwrap().unwrap();
         assert_eq!(
@@ -867,7 +1055,7 @@ mod tests {
         assert_eq!(part.tables[0].length as usize, glyf_data.len());
         // A glyf transform that fails to rebuild fails only the tables
         // that need it.
-        let mut index_format = streams.0.clone();
+        let mut index_format = glyf;
         index_format[7] = 2;
         let bad = file_of(index_format);
         assert!(super::super::open(&bad, 0).is_err());
