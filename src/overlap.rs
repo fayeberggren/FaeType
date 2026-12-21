@@ -253,7 +253,7 @@ fn contour_bounds(contour: &[P]) -> [i32; 4] {
     b
 }
 
-/// Fast `i32` vectorisable check of repeats, folds, and midpoint-shifted
+/// Fast `i32` check of repeats, folds, and midpoint-shifted
 /// trapezoid shoelace orientation for a contour (`n >= 3`) whose bounding-box
 /// extents satisfy `ext_x, ext_y <= 32.767` and
 /// `n * (ext_x + 1) * ext_y <= i32::MAX`, so every cross product `dx0 * dy1`
@@ -858,9 +858,9 @@ fn miswound_borrowed(points: &[P], contours: &[SmallContour], budget: &mut Budge
     false
 }
 
-/// Exact orientation test for an edge that straddles the horizontal ray at
-/// `v[1]`. Kept out of line so [`encloses_open`]'s monotonic-run scan stays
-/// free of 64-bit cross products on non-straddling edges. O(1).
+/// Whether the +x ray from `v` crosses the edge from `p` to `q`, which must
+/// straddle `v[1]` with `q` above it if `q_above`, else below; false when
+/// `v` lies on the edge. Exact. O(1).
 #[cold]
 #[inline(never)]
 fn ray_crosses(p: P, q: P, v: P, q_above: bool) -> bool {

@@ -355,8 +355,7 @@ impl Sink for Pen<'_> {
 /// without subnormals.
 const MIN_PREMULT: f32 = f32::from_bits((127 - 70) << 23);
 
-/// Clamps a guaranteed-finite coordinate to `[-limit, limit]` using the
-/// comparison polarity that maps directly to hardware `max`/`min`. O(1).
+/// Clamps a finite coordinate to `[-limit, limit]`. O(1).
 #[inline(always)]
 fn clamp_finite(value: f32, limit: f32) -> f32 {
     let neg = -limit;

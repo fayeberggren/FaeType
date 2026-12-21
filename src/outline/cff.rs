@@ -146,8 +146,8 @@ pub(crate) fn outline_flatten(
     }
 }
 
-/// Hardware-min/max helpers for finite/non-NaN bounds: when `b` is never NaN,
-/// a NaN `a` compares false and leaves `b` unchanged. O(1).
+/// The smaller (`fmin`) or larger (`fmax`) of `a` and `b`, or `b` when `a` is
+/// NaN, so a bound `b` that is never NaN stays so. O(1).
 #[inline(always)]
 fn fmin(a: f32, b: f32) -> f32 {
     if a < b { a } else { b }
