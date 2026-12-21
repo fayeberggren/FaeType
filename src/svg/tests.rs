@@ -366,6 +366,43 @@ fn pattern_tiles_meet_without_seams_between_pixels() {
 }
 
 #[test]
+fn spread_methods_repeat_the_whole_gradient_vector() {
+    // Stops inside the vector: red up to 0,4, blue from 0,6, over 10 pixels.
+    let gradient = |method: &str, stops: &str| {
+        draw(
+            &doc(&format!(
+                r##"<linearGradient id="g" gradientUnits="userSpaceOnUse" x2="10"
+                      spreadMethod="{method}">{stops}</linearGradient>
+                    <rect width="20" height="20" fill="url(#g)"/>"##
+            )),
+            20,
+            20,
+        )
+    };
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    let inner = r#"<stop offset=".4" stop-color="red"/><stop offset=".6" stop-color="blue"/>"#;
+    let p = gradient("repeat", inner);
+    assert_eq!([1, 8, 11, 18].map(|x| at(&p, x, 5)), [red, blue, red, blue]);
+    let p = gradient("reflect", inner);
+    assert_eq!([1, 8, 11, 18].map(|x| at(&p, x, 5)), [red, blue, blue, red]);
+    // Coinciding stops part the vector in two colours.
+    let edge = r#"<stop offset=".5" stop-color="red"/><stop offset=".5" stop-color="blue"/>"#;
+    let p = gradient("repeat", edge);
+    assert_eq!([1, 8, 11, 18].map(|x| at(&p, x, 5)), [red, blue, red, blue]);
+    // A radial gradient repeats from its focal circle to its end circle.
+    let p = draw(
+        &doc(&format!(
+            r##"<radialGradient id="g" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="10"
+                  spreadMethod="repeat">{inner}</radialGradient>
+                <rect width="20" height="20" fill="url(#g)"/>"##
+        )),
+        20,
+        20,
+    );
+    assert_eq!([1, 8, 11, 18].map(|x| at(&p, x, 0)), [red, blue, red, blue]);
+}
+
+#[test]
 fn composites_opacity_clips_and_masks() {
     let svg = doc(
         r##"<clipPath id="c"><rect width="10" height="20"/><rect x="15" width="5" height="20"/></clipPath>

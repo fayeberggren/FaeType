@@ -191,6 +191,23 @@ impl Compiler<'_> {
             color[3] *= stop_style.stop_opacity * opacity;
             stops.push(Stop { offset, color });
         }
+        // The pipeline repeats a colour line from its first stop to its last;
+        // a gradient repeats its whole vector, 0 to 1.
+        if extend != Extend::Pad && stops.len() > 1 {
+            let (first, end) = (stops[0], stops[stops.len() - 1]);
+            if first.offset > 0.0 {
+                stops.insert(
+                    0,
+                    Stop {
+                        offset: 0.0,
+                        ..first
+                    },
+                );
+            }
+            if end.offset < 1.0 {
+                stops.push(Stop { offset: 1.0, ..end });
+            }
+        }
         self.charge(std::mem::size_of::<Stop>() * stops.len())?;
         let solid = |stop: &Stop| Ok(Server::Paint(paint::Paint::Solid(stop.color)));
         match stops.len() {
