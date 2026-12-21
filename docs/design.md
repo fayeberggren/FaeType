@@ -1529,7 +1529,7 @@ Which cells its jobs resolve depends on what draws it:
 A paint fill draws in strips when it is supersampled, passes an atlas entry a
 side, and counts less so. It is cut into tiles to find out only when:
 
-- those walks fit its limit;
+- the walks of all its lines, those beyond its bounds included, fit its limit;
 - the tiling fits a band's 16 MiB scratch. A *hit* is a run of tiles that one
   line touches in one tile row. The tiling takes at most 280 bytes a hit, for
   2 hits a line and one for each tile row that a walk crosses;
