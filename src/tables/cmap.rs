@@ -5,9 +5,14 @@
 //! (`hb-ot-cmap-table.hh`): 3/0 Symbol, which Wingdings-style faces use,
 //! then 3/10, 0/6, 0/4, 3/1, 0/3, 0/2, 0/1, 0/0, 1/0 Mac OS Roman, and any
 //! other 1/*. A Symbol subtable maps a code point directly and otherwise,
-//! for U+0000–U+00FF, through U+F000 plus the code point; a 1/0 subtable is
-//! looked up through the character's Mac OS Roman byte, and any other 1/*
-//! for ASCII only. A subtable whose counts do not fit it is passed over.
+//! for U+0000–U+00FF, through U+F000 plus the code point; or, in a face
+//! `OS/2` gives a Windows 3.1 font page, through the private-use code a
+//! Simplified or Traditional Arabic one keeps the character at, and with
+//! another page not at all. A 1/0 subtable is looked up through the
+//! character's Mac OS Roman byte, and any other 1/* for ASCII only. A
+//! subtable whose counts do not fit it is passed over.
+
+mod arabic;
 
 use super::name::to_mac_roman;
 use super::{Error, Reader, Result, TRUNCATED, slice, u16_at, u32_at};
@@ -17,6 +22,8 @@ use super::{Error, Reader, Result, TRUNCATED, slice, u16_at, u32_at};
 pub enum Encoding {
     Unicode,
     Symbol,
+    SimplifiedArabic,
+    TraditionalArabic,
     MacRoman,
     MacAscii,
 }
@@ -40,11 +47,32 @@ pub enum Variant {
     Glyph(u16),
 }
 
-/// The preference of a platform and encoding, lower first; `None` for
-/// ones FæType does not map through.
-fn rank(platform: u16, encoding: u16) -> Option<(u8, Encoding)> {
+/// How a character reaches a 3/0 subtable's codes in a face of `OS/2`'s
+/// `font_page`.
+fn symbol(font_page: u16) -> Encoding {
+    match font_page {
+        0 => Encoding::Symbol,
+        0xb200 => Encoding::SimplifiedArabic,
+        0xb300 => Encoding::TraditionalArabic,
+        _ => Encoding::Unicode,
+    }
+}
+
+/// The characters an Arabic font page keeps at private-use codes, sorted,
+/// each with its code; none for another encoding.
+fn private_codes(how: Encoding) -> &'static [(u16, u16)] {
+    match how {
+        Encoding::SimplifiedArabic => &arabic::SIMPLIFIED,
+        Encoding::TraditionalArabic => &arabic::TRADITIONAL,
+        _ => &[],
+    }
+}
+
+/// The preference of a platform and encoding, lower first, in a face of
+/// `OS/2`'s `font_page`; `None` for ones FæType does not map through.
+fn rank(platform: u16, encoding: u16, font_page: u16) -> Option<(u8, Encoding)> {
     Some(match (platform, encoding) {
-        (3, 0) => (0, Encoding::Symbol),
+        (3, 0) => (0, symbol(font_page)),
         (3, 10) => (1, Encoding::Unicode),
         (0, 6) => (2, Encoding::Unicode),
         (0, 4) => (3, Encoding::Unicode),
@@ -78,8 +106,10 @@ fn check(data: &[u8], offset: usize) -> Result<u16> {
     Ok(format)
 }
 
-/// Chooses the face's subtables. O(r) for r encoding records.
-pub fn choose(data: &[u8]) -> Result<Choice> {
+/// Chooses the subtables of a face of `OS/2`'s `font_page`
+/// ([`Os2::font_page`](super::metrics::Os2::font_page)). O(r) for r
+/// encoding records.
+pub fn choose(data: &[u8], font_page: u16) -> Result<Choice> {
     let mut reader = Reader::new(data);
     let _version = reader.u16()?;
     let count = reader.u16()?;
@@ -104,7 +134,7 @@ pub fn choose(data: &[u8]) -> Result<Choice> {
             }
             continue;
         }
-        let Some((rank, how)) = rank(platform, encoding) else {
+        let Some((rank, how)) = rank(platform, encoding, font_page) else {
             continue;
         };
         if rank < best {
@@ -125,6 +155,13 @@ pub fn glyph(data: &[u8], choice: &Choice, c: u32) -> Option<u16> {
     match how {
         Encoding::Unicode => at(c),
         Encoding::Symbol => at(c).or_else(|| if c <= 0xff { at(0xf000 + c) } else { None }),
+        Encoding::SimplifiedArabic | Encoding::TraditionalArabic => at(c).or_else(|| {
+            let codes = private_codes(how);
+            let index = codes
+                .binary_search_by_key(&c, |&(c, _)| u32::from(c))
+                .ok()?;
+            at(u32::from(codes[index].1))
+        }),
         Encoding::MacRoman => to_mac_roman(char::from_u32(c)?).and_then(|byte| at(u32::from(byte))),
         Encoding::MacAscii => (c < 0x80).then(|| at(c)).flatten(),
     }
@@ -230,23 +267,26 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<Option<u16>
 
 /// Calls `cover` with ranges of characters, first and last inclusive, that
 /// together are exactly those [`glyph`] maps to a glyph below
-/// `glyph_count`: through U+F000 too for a Symbol subtable, through Mac OS
-/// Roman for a 1/0 one, and for ASCII only for another 1/*. Ranges come in
-/// no order and may overlap; codes the subtable lists one after another
-/// come as one range, but a 1/0 subtable's characters one by one. A format
-/// 4 segment or format 12 or 13 group starting at or below the end of an
+/// `glyph_count`: through U+F000 or an Arabic font page's codes too for a
+/// Symbol subtable, through Mac OS Roman for a 1/0 one, and for ASCII only
+/// for another 1/*. Ranges come in no order and may overlap; codes the
+/// subtable lists one after another come as one range, but characters
+/// mapped through Mac OS Roman or a font page one by one. A format 4
+/// segment or format 12 or 13 group starting at or below the end of an
 /// earlier one is read only past that end, as [`glyph`]'s binary search
 /// would rarely reach it, so a malformed subtable cannot make the walk
 /// repeat code points. O(s + n) for s segments or groups and n code points
 /// of formats 0, 6, and 10 and of format 4 segments with glyph arrays;
 /// format 4 segments without one, and format 12 and 13 groups, take O(1)
-/// each.
+/// each, and each of a font page's at most 268 characters O(log s).
 pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl FnMut(u32, u32)) {
     let Some((offset, format, how)) = choice.subtable else {
         return;
     };
     let mut codes = |first: u32, last: u32| match how {
-        Encoding::Unicode => cover(first, last),
+        Encoding::Unicode | Encoding::SimplifiedArabic | Encoding::TraditionalArabic => {
+            cover(first, last);
+        }
         Encoding::Symbol => {
             cover(first, last);
             let (low, high) = (first.max(0xf000), last.min(0xf0ff));
@@ -273,6 +313,12 @@ pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl 
     // A malformed subtable stops the walk at its first bad read.
     let _ = codes_in(data, offset as usize, format, glyph_count, &mut runs);
     runs.finish();
+    for &(c, _) in private_codes(how) {
+        let c = u32::from(c);
+        if glyph(data, choice, c).is_some_and(|glyph| glyph < glyph_count) {
+            cover(c, c);
+        }
+    }
 }
 
 /// Ranges of codes being reported, each joined to the one before when
@@ -604,7 +650,7 @@ mod tests {
             1,
             format4(&[(0x20, 0x7e, -29, &[]), (0xe0, 0xe2, 0, &[7, 0, 9])]),
         )]);
-        let choice = choose(&data).unwrap();
+        let choice = choose(&data, 0).unwrap();
         assert_eq!(choice.subtable.map(|s| s.1), Some(4));
         assert_eq!(glyph(&data, &choice, 0x41), Some(0x41 - 29));
         assert_eq!(glyph(&data, &choice, 0xe0), Some(7));
@@ -623,7 +669,7 @@ mod tests {
             (3, 10, full.clone()),
             (1, 0, low.clone()),
         ]);
-        let choice = choose(&data).unwrap();
+        let choice = choose(&data, 0).unwrap();
         assert_eq!(glyph(&data, &choice, 0x41), Some(5));
         assert_eq!(glyph(&data, &choice, 0x1f601), Some(101));
         assert_eq!(glyph(&data, &choice, 0x1f603), None);
@@ -631,17 +677,17 @@ mod tests {
         let mut broken = full.clone();
         broken[12..16].copy_from_slice(&1000u32.to_be_bytes());
         let data = cmap(&[(3, 1, low.clone()), (3, 10, broken)]);
-        assert_eq!(glyph(&data, &choose(&data).unwrap(), 0x41), Some(0x42));
+        assert_eq!(glyph(&data, &choose(&data, 0).unwrap(), 0x41), Some(0x42));
         // Format 13 maps every code of a group to one glyph.
         let data = cmap(&[(0, 4, format12(&[(0x100, 0x1ff, 3)], 13))]);
-        assert_eq!(glyph(&data, &choose(&data).unwrap(), 0x150), Some(3));
+        assert_eq!(glyph(&data, &choose(&data, 0).unwrap(), 0x150), Some(3));
     }
 
     #[test]
     fn remaps_symbol_and_mac_roman_codes() {
         let symbol = format4(&[(0xf041, 0xf041, 0x10, &[])]);
         let data = cmap(&[(3, 0, symbol), (3, 1, format4(&[(0x42, 0x42, 1, &[])]))]);
-        let choice = choose(&data).unwrap();
+        let choice = choose(&data, 0).unwrap();
         assert_eq!(choice.subtable.map(|s| s.2), Some(Encoding::Symbol));
         assert_eq!(glyph(&data, &choice, 0x41), Some(0xf051));
         assert_eq!(glyph(&data, &choice, 0x42), None);
@@ -652,14 +698,49 @@ mod tests {
         glyphs[0x8e] = 4;
         format0.bytes(&glyphs);
         let data = cmap(&[(1, 0, format0.0.clone())]);
-        let choice = choose(&data).unwrap();
+        let choice = choose(&data, 0).unwrap();
         assert_eq!(glyph(&data, &choice, 'é' as u32), Some(4));
         assert_eq!(glyph(&data, &choice, 0x41), Some(3));
         // Other Macintosh encodings map ASCII only.
         let data = cmap(&[(1, 1, format0.0)]);
-        let choice = choose(&data).unwrap();
+        let choice = choose(&data, 0).unwrap();
         assert_eq!(glyph(&data, &choice, 0x41), Some(3));
         assert_eq!(glyph(&data, &choice, 0x8e), None);
+    }
+
+    #[test]
+    fn maps_symbol_codes_by_the_arabic_font_pages() {
+        // Glyphs 1 and 2 at the codes the Simplified page keeps the space
+        // and alef at, 3 and 4 at the Traditional page's, and 5 at a
+        // space's in the Symbol encoding.
+        let data = cmap(&[(
+            3,
+            0,
+            format4(&[
+                (0xf020, 0xf020, 0, &[5]),
+                (0xf120, 0xf120, 0, &[1]),
+                (0xf141, 0xf141, 0, &[2]),
+                (0xf220, 0xf220, 0, &[3]),
+                (0xf241, 0xf241, 0, &[4]),
+            ]),
+        )]);
+        for (page, space, alef) in [
+            (0, Some(5), None),
+            (0xb200, Some(1), Some(2)),
+            (0xb300, Some(3), Some(4)),
+            // Another page's codes are not known.
+            (0xb100, None, None),
+        ] {
+            let choice = choose(&data, page).unwrap();
+            assert_eq!(glyph(&data, &choice, 0x20), space, "{page:x}");
+            assert_eq!(glyph(&data, &choice, 0x627), alef, "{page:x}");
+            // A code itself maps under each.
+            assert_eq!(glyph(&data, &choice, 0xf141), Some(2), "{page:x}");
+            assert_coverage_agrees(&data, page, 4);
+        }
+        // The page is that of a 3/0 subtable only.
+        let data = cmap(&[(3, 1, format4(&[(0xf120, 0xf120, 0, &[1])]))]);
+        assert_eq!(glyph(&data, &choose(&data, 0xb200).unwrap(), 0x20), None);
     }
 
     #[test]
@@ -691,7 +772,7 @@ mod tests {
         };
         assert_eq!(glyph(&data, &six, 0x31), Some(6));
         assert_eq!(glyph(&data, &six, 0x33), None);
-        let choice = choose(&data).unwrap();
+        let choice = choose(&data, 0).unwrap();
         assert_eq!(choice.subtable.map(|s| s.1), Some(10));
         assert_eq!(glyph(&data, &choice, 0x10001), Some(9));
         assert_eq!(glyph(&data, &choice, 0x10002), None);
@@ -699,8 +780,8 @@ mod tests {
 
     /// Checks that [`coverage`] reports exactly the characters [`glyph`]
     /// maps below `glyph_count`. O(0x110000 × log s).
-    fn assert_coverage_agrees(data: &[u8], glyph_count: u16) {
-        let choice = choose(data).unwrap();
+    fn assert_coverage_agrees(data: &[u8], font_page: u16, glyph_count: u16) {
+        let choice = choose(data, font_page).unwrap();
         let mut covered = vec![false; 0x11_0000];
         coverage(data, &choice, glyph_count, |first, last| {
             assert!(first <= last && last <= 0x10_ffff);
@@ -715,11 +796,11 @@ mod tests {
     #[test]
     fn coverage_lists_what_glyph_maps() {
         let segments = format4(&[(0x20, 0x7e, -29, &[]), (0xe0, 0xe2, 0, &[7, 0, 9])]);
-        assert_coverage_agrees(&cmap(&[(3, 1, segments.clone())]), 0x60);
+        assert_coverage_agrees(&cmap(&[(3, 1, segments.clone())]), 0, 0x60);
         // Consecutive codes come as one range.
         let data = cmap(&[(3, 1, segments.clone())]);
         let mut ranges = Vec::new();
-        coverage(&data, &choose(&data).unwrap(), 0x60, |first, last| {
+        coverage(&data, &choose(&data, 0).unwrap(), 0x60, |first, last| {
             ranges.push((first, last));
         });
         assert_eq!(ranges, [(0x20, 0x7c), (0xe0, 0xe0), (0xe2, 0xe2)]);
@@ -727,36 +808,36 @@ mod tests {
         let mut data = cmap(&[(3, 1, format4(&[(0x41, 0x44, 0, &[5, 6, 7, 8])]))]);
         data.truncate(data.len() - 3);
         let mut ranges = Vec::new();
-        coverage(&data, &choose(&data).unwrap(), 9, |first, last| {
+        coverage(&data, &choose(&data, 0).unwrap(), 9, |first, last| {
             ranges.push((first, last));
         });
         assert_eq!(ranges, [(0x41, 0x42)]);
         // A glyph count of 9 drops glyph 9 and those of 0x5d–0x7e.
-        assert_coverage_agrees(&cmap(&[(3, 1, segments)]), 9);
+        assert_coverage_agrees(&cmap(&[(3, 1, segments)]), 0, 9);
         let groups = format12(&[(0, 5, 0), (0x41, 0x43, 5), (0x1f600, 0x1f6ff, 100)], 12);
-        assert_coverage_agrees(&cmap(&[(3, 10, groups.clone())]), 200);
-        assert_coverage_agrees(&cmap(&[(3, 10, groups)]), 7);
+        assert_coverage_agrees(&cmap(&[(3, 10, groups.clone())]), 0, 200);
+        assert_coverage_agrees(&cmap(&[(3, 10, groups)]), 0, 7);
         let constant = format12(&[(0x100, 0x1ff, 3), (0x300, 0x301, 0)], 13);
-        assert_coverage_agrees(&cmap(&[(0, 4, constant)]), 4);
+        assert_coverage_agrees(&cmap(&[(0, 4, constant)]), 0, 4);
         // A segment whose glyphs wrap past 65.535 to 0 and on.
         let wrapping = format4(&[(0x10, 0x30, -0x20, &[]), (0x31, 0x40, 0x20, &[])]);
-        assert_coverage_agrees(&cmap(&[(3, 1, wrapping.clone())]), u16::MAX);
-        assert_coverage_agrees(&cmap(&[(3, 1, wrapping)]), 0x18);
+        assert_coverage_agrees(&cmap(&[(3, 1, wrapping.clone())]), 0, u16::MAX);
+        assert_coverage_agrees(&cmap(&[(3, 1, wrapping)]), 0, 0x18);
         let symbol = format4(&[(0x2000, 0x2000, 1, &[]), (0xf041, 0xf043, 0x10, &[])]);
-        assert_coverage_agrees(&cmap(&[(3, 0, symbol)]), u16::MAX);
+        assert_coverage_agrees(&cmap(&[(3, 0, symbol)]), 0, u16::MAX);
         let mut format0 = Bytes::default();
         format0.u16(0).u16(262).u16(0);
         let mut glyphs = [0u8; 256];
         glyphs[0x41] = 3;
         glyphs[0x8e] = 4;
         format0.bytes(&glyphs);
-        assert_coverage_agrees(&cmap(&[(1, 0, format0.0.clone())]), 5);
-        assert_coverage_agrees(&cmap(&[(1, 1, format0.0)]), 5);
+        assert_coverage_agrees(&cmap(&[(1, 0, format0.0.clone())]), 0, 5);
+        assert_coverage_agrees(&cmap(&[(1, 1, format0.0)]), 0, 5);
         // Overlapping groups are walked once each past the earlier end.
         let overlapping = format12(&[(0, 0x10_ffff, 1), (0, 0x10_ffff, 1)], 13);
         let data = cmap(&[(3, 10, overlapping)]);
         let mut total = 0u64;
-        coverage(&data, &choose(&data).unwrap(), 2, |first, last| {
+        coverage(&data, &choose(&data, 0).unwrap(), 2, |first, last| {
             total += u64::from(last - first + 1);
         });
         assert_eq!(total, 0x11_0000);
@@ -775,7 +856,7 @@ mod tests {
             (3, 1, format4(&[(0x2600, 0x2605, 0, &[])])),
             (0, 5, format14.0),
         ]);
-        let choice = choose(&data).unwrap();
+        let choice = choose(&data, 0).unwrap();
         assert_eq!(variant(&data, &choice, 0x2604, 0xfe0e), Variant::Default);
         assert_eq!(variant(&data, &choice, 0x2605, 0xfe0e), Variant::NotFound);
         assert_eq!(variant(&data, &choice, 0x2605, 0xfe0f), Variant::Glyph(78));

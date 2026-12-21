@@ -250,7 +250,7 @@ impl Face {
         let cmap_range = range(tag::CMAP);
         let cmap = cmap_range
             .clone()
-            .and_then(|r| cmap::choose(&data[r]).ok())
+            .and_then(|r| cmap::choose(&data[r], os2.map_or(0, |os2| os2.font_page)).ok())
             .unwrap_or_default();
         let fvar = get(tag::FVAR)
             .and_then(|table| Fvar::parse(table).ok())
@@ -1293,9 +1293,10 @@ impl FaceInstance {
 
     /// Grid fitting's metrics of the instance, measured on the first call:
     /// each character `cmap` covers is looked up once, except in a 3/0
-    /// Symbol subtable, whose dingbat faces' glyphs are of no script. O(s +
-    /// c log s + g + the reference glyphs' loads) once for s segments or
-    /// groups, the c codes they span, and g glyphs ([`Globals::new`]).
+    /// subtable of the Symbol encoding, which has no Windows 3.1 font page
+    /// and whose dingbat faces' glyphs are of no script. O(s + c log s + g +
+    /// the reference glyphs' loads) once for s segments or groups, the c
+    /// codes they span, and g glyphs ([`Globals::new`]).
     pub fn fit_globals(&self) -> &Globals {
         self.0.fit.get_or_init(|| {
             let face = &self.0.face;

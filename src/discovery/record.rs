@@ -1078,7 +1078,8 @@ fn face(
         .unwrap_or_default();
     let coverage = match tables.table(b"cmap")? {
         Some(table) => {
-            let choice = cmap::choose(&table).unwrap_or_default();
+            let font_page = os2.map_or(0, |os2| os2.font_page);
+            let choice = cmap::choose(&table, font_page).unwrap_or_default();
             cmap::coverage(&table, &choice, glyph_count, |first, last| {
                 builder.add(first, last)
             });

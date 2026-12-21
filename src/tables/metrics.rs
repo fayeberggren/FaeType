@@ -129,6 +129,9 @@ pub struct Os2 {
     pub weight: u16,
     pub width: u16,
     pub selection: u16,
+    /// The Windows 3.1 font page a version 0 table's `fsSelection` has in
+    /// its high byte, 0 for none.
+    pub font_page: u16,
     pub typo_ascender: Option<i16>,
     pub typo_descender: Option<i16>,
     pub typo_line_gap: Option<i16>,
@@ -158,10 +161,15 @@ impl Os2 {
                 None
             }
         };
+        let selection = u16_at(data, 62)?;
         Ok(Os2 {
             weight: u16_at(data, 4)?,
             width: u16_at(data, 6)?,
-            selection: u16_at(data, 62)?,
+            selection,
+            font_page: match version {
+                0 => selection & 0xff00,
+                _ => 0,
+            },
             typo_ascender: i16_at(data, 68).ok(),
             typo_descender: i16_at(data, 70).ok(),
             typo_line_gap: i16_at(data, 72).ok(),
@@ -350,5 +358,10 @@ mod tests {
         os2.0[1] = 2;
         let parsed = Os2::parse(&os2.0).unwrap();
         assert_eq!((parsed.x_height, parsed.cap_height), (Some(500), Some(700)));
+        // Only version 0 has a font page, here Simplified Arabic.
+        os2.0[62] = 0xb2;
+        assert_eq!(Os2::parse(&os2.0).unwrap().font_page, 0);
+        os2.0[1] = 0;
+        assert_eq!(Os2::parse(&os2.0).unwrap().font_page, 0xb200);
     }
 }

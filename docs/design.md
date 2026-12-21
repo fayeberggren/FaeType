@@ -164,10 +164,20 @@ A face chooses its best one once, in HarfBuzz's order:
 
 | Subtable | How a code point is looked up |
 |---|---|
-| 3/0 | Directly. A code point from U+0000 to U+00FF that is not found is looked up again at U+F000 plus itself, HarfBuzz's symbol remap, so ASCII text reaches symbol faces |
+| 3/0 | Directly. A code point from U+0000 to U+00FF that is not found is looked up again at U+F000 plus itself, HarfBuzz's symbol remap, so ASCII text reaches symbol faces. A font page (below) replaces this second lookup |
 | 1/0 | Through a translation from Unicode to MacRoman |
 | Any other 1/* | For ASCII only, as HarfBuzz's `hb-ot-cmap-table.hh` does |
 | 0/5 | Holds only the format 14 variation sequences, which pick a glyph for a character followed by a variation selector |
+
+**Font pages.** A Hebrew, Arabic, Farsi, or Thai font made for Windows 3.1 names
+its encoding, its font page, in the high byte of `fsSelection` in a version 0
+`OS/2`. As in HarfBuzz, the page decides the second lookup in a 3/0 subtable:
+
+| Font page | Second lookup |
+|---|---|
+| 0, none | At U+F000 plus the code point, as above |
+| 0xB2, Simplified Arabic, and 0xB3, Traditional Arabic | At the private-use code that HarfBuzz's table for the page gives the character (`src/tables/cmap/arabic.rs`) |
+| Any other | None |
 
 ### `BASE`: baselines
 
@@ -421,7 +431,8 @@ Outline analysis works in two stages:
   with such zones. The characters are those that the ttfautohint manual
   (1.8.4) lists for FreeType's autofitter, without its clusters and its
   subscript, superscript, and Khmer-symbol styles, plus FæType's own CJK set.
-  Symbol-encoded faces get no script zones.
+  Symbol faces, those whose best `cmap` subtable is 3/0 without a
+  [font page](#cmap-characters-to-glyphs), get no script zones.
 - **Per glyph:** it finds the outline's nearly horizontal stretches (segments),
   links those on opposite sides of the ink into stems, and groups those at one
   height into edges.
