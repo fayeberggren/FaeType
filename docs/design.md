@@ -258,10 +258,10 @@ Typography (AAT). FæType reads it for faces without `GSUB`:
   replaces any complex shaper for such faces, since `morx` does its own
   reordering.
 
-When a face has both tables, FæType uses `GSUB`, which it also positions,
-where HarfBuzz prefers `morx`. AAT's own positioning tables, `kerx` and
-`trak`, are not read. A face with only AAT tables is positioned by its
-advances and the fallbacks of shaping step 5.
+When a face has both tables, FæType uses `GSUB`, whose glyphs it can position by
+`GPOS`. HarfBuzz prefers `morx`. AAT's own positioning tables, `kerx` and
+`trak`, are not read. A face with only AAT tables is positioned by its advances
+and the fallbacks of shaping step 5.
 
 ## Containers
 
