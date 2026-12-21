@@ -420,165 +420,344 @@ scaled for the instance and size it last fitted.
 
 ## Shaping
 
-1. **Normalise.** Decompose, reorder marks by modified combining class (the
-   canonical class with the Hebrew, Arabic, Syriac, Telugu, Thai, Lao, and
-   Tibetan classes remapped so marks order as fonts expect, and U+1A60,
-   U+0FC6, and U+0F39 moved, as HarfBuzz orders them; the
-   Hebrew shaper then moving a meteg or below mark between a patah or qamats
-   and the sheva or hiriq after it), and
-   recompose only where the font lacks the decomposed glyphs or has the
-   composed one; the Indic, Khmer, and Myanmar shapers and the Universal Shaping
-   Engine decompose wherever the font has the parts, even when it has the
-   composed glyph; the Universal Shaping Engine recomposes no split vowel
-   sign; the Khmer shaper
-   splits U+17BE, U+17BF, U+17C0, U+17C4, and U+17C5 into U+17C1 and
-   themselves; the Indic shaper keeps Devanagari RRA, Bengali RRA and
-   RHA, and Tamil AU whole, recomposes no split vowel sign, and recomposes
-   Bengali YYA, which Unicode excludes from composition. O(n).
-2. **Map** code points to glyphs through `cmap`, with format 14 for variation
-   selectors. At an odd bidi level a character with a `Bidi_Mirroring_Glyph`
-   maps to its mirror when the font has it, and every other character of the
-   run gets the `rtlm` feature, including mirrored characters with no mirror
-   code point such as ∑, as HarfBuzz does. Default-ignorables keep their own
-   glyph through `GSUB` and `GPOS`, and are marked. A skippable joiner matches when
-   it is the glyph a lookup expects and is skipped otherwise, as HarfBuzz's
-   matcher does (`SKIP_MAYBE`): in `GSUB` ZWJ is skippable while matching and
-   ZWNJ only in backtrack and lookahead, so ZWNJ still blocks a ligature, and
-   in `GPOS` both are; the Mongolian free variation selectors
-   (U+180B–U+180D, U+180F), tags, and a CGJ that blocks a reordering are
-   skipped only in `GPOS`, and any other CGJ in `GSUB` too. HarfBuzz's
-   manual-joiner flags turn skipping off: the Indic and Khmer shapers for ZWJ
-   and ZWNJ on their own feature lists, not `locl`, `ccmp`, or the common
-   features, Myanmar for ZWJ on its own, the Arabic shaper for ZWJ on `ccmp`,
-   `locl`, `rlig`, `rclt`, and `calt`, and USE for ZWJ on `akhn`, `rphf`,
-   `pref`, and its basic and other features. After `GPOS`, the
-   default-ignorables that no lookup replaced get no advance and the space
-   glyph, or are removed when the face has none, so emoji ZWJ ligatures,
-   which name the ZWJ glyph as a component, still form.
-3. **Select the script shaper** by HarfBuzz's rules (`hb-ot-shaper.hh`): the
-   Arabic shaper serves Arabic and Syriac in horizontal text when the font's
-   `GSUB` script is other than `DFLT` or the script is Arabic; Indic scripts
-   whose font uses `DFLT` or `latn` take the default shaper and `xxx3` tags
-   USE; Myanmar with `DFLT`, `latn`, or the old `mymr` takes the default
-   shaper; and USE scripts whose font uses `DFLT` or `latn` take the default
-   shaper too:
+Shaping turns a run of characters in one face, script, language, and direction
+into placed glyphs. Runs are horizontal, left to right or right to left.
+Shaping takes five steps, each described below:
 
-   | Shaper | Scripts |
-   |---|---|
-   | Default | Latin, Greek, Cyrillic, Armenian, Georgian, CJK, and every script without complex shaping |
-   | Arabic | Arabic and Syriac: joining states from `ArabicShaping.txt`, `isol`/`init`/`medi`/`fina`, mark reordering (MCM), stretching for the Syriac Abbreviation Mark; `stch` stretching starts an exact fit at the enclosed text's start; the Alaph takes `fin2`/`fin3` by Unicode's rules S2/S3, after any non-joining character |
-   | Hebrew | Composition fallbacks for presentation forms when the font has no `mark` feature; after the mark sort, a meteg or below mark (classes 22 and 220) right after a sheva or hiriq (10, 14) that follows a patah or qamats (17, 18) moves before the sheva or hiriq, keeping its class, as HarfBuzz does (the SBL Hebrew manual has newer engines perform "corrective mark ordering during rendering"); `GPOS` only when it chose the `hebr` script, else `kern` and the fallbacks |
-   | Indic | Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam: dotted circles in vowel sequences that spoof letters (`IndicShapingInvalidCluster.txt`); syllable state machine with dotted circles in broken clusters; base consonant search; reph (Ra + halant, Ra + halant + ZWJ in Telugu, Malayalam's dot reph) and pre-base-reordering forms; pre-base matra reordering; halant forms; the basic features `nukt`…`cjct` one stage each and the presentation features `init`…`haln` together, within syllables, for `dev2`-style and legacy `deva`-style tags; no `liga` unless asked for |
-   | Khmer | Split vowels decomposed; syllables by HarfBuzz's grammar, broken ones with a dotted circle; pre-base vowels and a COENG + RO among the first two subscripts moved to the syllable start; `pref`/`blwf`/`abvf`/`pstf`/`cfar` on the glyphs reordering gives them, in one stage with `locl` and `ccmp` within syllables, then `pres`/`abvs`/`blws`/`psts`; no `liga` unless asked; marks not zeroed |
-   | Myanmar | Syllables by HarfBuzz's grammar with kinzi, broken ones with a dotted circle; kinzi after the base, medial RA before it, pre-base vowels to the start (last typed first), anusvara before below-base vowels; `rphf`/`pref`/`blwf`/`pstf` each alone within syllables, then `pres`/`abvs`/`blws`/`psts`; marks zeroed by `GDEF` before `GPOS` |
-   | Universal Shaping Engine | Balinese, Javanese, Tibetan, Sinhala, Tai Tham, Batak, the joining scripts Adlam, Chorasmian, Hanifi Rohingya, Mandaic, Manichaean, Mongolian, N'Ko, Old Uyghur, Phags-pa, Psalter Pahlavi, and Sogdian, whose `isol`/`init`/`medi`/`fina` masks come from `ArabicShaping.txt` joining states as in the Arabic shaper, a Mongolian free variation selector taking its letter's form, and every other USE script: USE classes from Unicode data with Microsoft's `IndicSyllabicCategory-Additional.txt` and `IndicPositionalCategory-Additional.txt` overrides; cluster validation by Microsoft's grammar, extended as the conformance data needs (a halant after the medials, the Sinhala al-lakuna after the vowels, the Tai Tham sakot stacking after them, repeated final modifiers), with dotted circles in broken clusters, inserted there, before `locl` and `ccmp`, as Microsoft's specification orders its stages (HarfBuzz inserts them at reordering, after the basic features); the vowel constraints of `IndicShapingInvalidCluster.txt`; reph and pre-base reordering after the basic features; marks zeroed before `GPOS` |
-   | Thai, Lao | `sara am` decomposition into NIKHAHIT and SARA AA, the NIKHAHIT moved before the above-base marks typed before it; mark ordering by modified combining classes; no Private Use fallback |
-   | Hangul | Jamo composition and decomposition by font coverage |
+1. Normalise the characters.
+2. Map them to glyphs.
+3. Select the script's shaper.
+4. Apply the font's features.
+5. Fall back where the font lacks positioning.
 
-4. **Apply features** in the shaper's stages: `GSUB` lookups (single,
-   multiple, alternate, ligature, contextual, chained contextual, extension,
-   reverse chained single) with lookup flags (ignore marks, bases, or
-   ligatures; mark filtering sets; mark attachment classes), then `GPOS`
-   lookups (single, pair with class kerning, cursive, mark-to-base,
-   mark-to-ligature, mark-to-mark, contextual, chained, extension) with device
-   and variation deltas. User features (`kern`, `liga`, `dlig`, `smcp`,
-   `tnum`, `ss01`…, with ranges) merge with the shaper's defaults. Features
-   come from the language system that the run's BCP 47 language and script
-   tags map to, through HarfBuzz's `hb-ot-tag` tables, and from `GSUB` and
-   `GPOS` 1.1 `FeatureVariations` for the instance's coordinates, with `rvrn`
-   applied first. Cursive attachment honours the `RIGHT_TO_LEFT` lookup flag,
-   and attachment chains resolve after the last lookup, so marks follow the
-   bases they hang on. A mark's base search skips the later pieces of a
-   multiple substitution that its lookup does not cover, as HarfBuzz's
-   does: mark-to-base only a piece right after the piece before it or after
-   a mark of another ligature ID, mark-to-ligature every later piece, so a
-   mark after the pieces reaches the ligature that took the first; until
-   the lookup ends, the base found serves each later mark that no other
-   candidate precedes, in nested lookups too, whichever attachment type
-   found it. An anchor's contour
-   point (format 2) is not read, since no outline is hinted, so its
-   coordinates apply. Mark advances are zeroed before or after `GPOS` as
-   each shaper sets it, HarfBuzz's zero-width-marks modes. A font without
-   `GDEF` gets glyph classes from Unicode general categories.
-5. **Fall back:** the `kern` table when the run's `GPOS` language system
-   has no `kern` feature or the shaper applies no `GPOS`, for the default,
-   Arabic, Hebrew, and Hangul shapers only, as HarfBuzz has it, not the
-   Indic, Khmer, Myanmar, USE, or Thai shapers, even with `kern` asked for;
-   mark positioning from glyph bounds and combining classes when no `GPOS` is
-   applied and the script's shaper allows it, as HarfBuzz's default, Arabic,
-   Hebrew, and Hangul shapers do, not the Indic, Khmer, Myanmar, USE, or Thai
-   shapers; a face shaped through `morx` follows its script's shaper here
-   too, though `morx` replaces that shaper; space and width
-   fallbacks for missing space glyphs.
+| Term | Meaning |
+|---|---|
+| Lookup | One list of a font's layout rules. A `GSUB` lookup replaces glyphs, and a `GPOS` lookup moves them |
+| Feature | A named set of lookups, such as `liga` (ligatures). Its name is a tag of four characters |
+| Shaper | The code that applies one script's rules: which features, in what order, with what reordering |
+| Combining class | Unicode's number for a mark, by which the marks on one base are sorted |
+| Default-ignorable | A character with no drawing of its own, such as a joiner or a variation selector |
+| ZWJ, ZWNJ | The zero-width joiner (U+200D), which asks its neighbours to join, and the zero-width non-joiner (U+200C), which keeps them apart |
+| CGJ | The combining grapheme joiner (U+034F), an invisible character that keeps the marks around it from being reordered |
+| Halant, or virama | A sign that removes a consonant's built-in vowel, so that it joins the next consonant |
+| Matra | A vowel sign, written on any side of its consonant. A split one is written on two sides |
+| Reph | The mark that a Ra + halant at a syllable's start becomes, drawn over the syllable |
+| Dotted circle | U+25CC ◌, inserted as the base of a sign that lacks one |
+| USE | The Universal Shaping Engine, Microsoft's design for one shaper that serves many scripts |
 
-Lookups carry the exact set of glyphs their subtables start at, a bit per
-glyph where these span at most 8.192 glyph IDs in at most 8.192 ranges,
-within 64 KiB per table, and coverage digests (a 3 × 64-bit set of glyph-ID
-hash bits) for the lookup and each subtable, which skip lookups and
-subtables that cannot match a glyph in O(1). A face prepares `GSUB` and
-`GPOS` after the checks HarfBuzz's sanitizer makes of a table
-(`hb-sanitize.hh`), as HarfBuzz 15.2.0 makes them, run as a black box;
-where any fails, HarfBuzz rejects the table and FæType ignores it for the
-face:
+### Step 1: normalise
 
-- Every structure the table reaches lies within it, for the lookup types
-  and formats OpenType 1.9 defines, but the anchors of cursive attachments
-  and anchor matrices and value records' device tables, which HarfBuzz
-  checks only as it reads them. Other types and formats apply nothing and
-  are read no further than their format, as HarfBuzz reads them, except
-  for those HarfBuzz reads beyond OpenType 1.9, such as the 24-bit ones of
-  ISO/IEC 14496-22, which FæType neither applies nor checks.
-- The minor version is at most 1; a context or chained context subtable of
-  format 3 has input; an extension names no extension and an extension
-  lookup's subtables share one type; `size` feature parameters hold a
-  design size, and either nothing else or a range that holds it and a name
-  ID from 256 to 32767; `FeatureVariations` and its substitutions are of
-  major version 1.
-- The checks stay within fewer than 16.384 subtables over all lookups, a
-  lookup listed twice counting twice, and fewer bytes than 64 per byte of
-  the table, at least 16.384 and at most 2³⁰ − 1, counted over every array
-  they check, a lookup's subtable offsets twice, as HarfBuzz counts them.
+One letter with its marks can be one character or several, and a font may
+support either form. Normalising takes O(n):
 
-Checking and preparing a table take O(lookups + table bytes) time and hold
-at most 16.383 subtables, 512 KiB. A face keeps what shaping finds in its
-tables between calls, in caches of one atomic word per entry that threads
-share without locks: each character's glyph (512 entries) and, in
-4.096 entries, each glyph's coverage index, class, and `GDEF` properties,
-and per pair of glyphs which subtable of a pair adjustment lookup applies,
-or the advance it adds when that is all it does. Untrusted fonts are bounded
-as HarfBuzz bounds them (`hb-limits.hh`), so heavy contextual fonts that
-HarfBuzz shapes in full, such as Nastaliq, shape in full here too:
+1. Decompose each character into its parts.
+2. Sort the marks by modified combining class.
+3. Recompose, but only where the font lacks the decomposed glyphs or has the
+   composed one.
+
+The modified class is Unicode's, changed as HarfBuzz changes it so that marks
+sort in the order fonts expect. The Hebrew, Arabic, Syriac, Telugu, Thai, Lao,
+and Tibetan classes are remapped, and U+1A60, U+0FC6, and U+0F39 are moved.
+
+Some shapers differ:
+
+| Shaper | Difference |
+|---|---|
+| Hebrew | After the sort, a meteg or below mark moves between a patah or qamats and the sheva or hiriq after it |
+| Indic, Khmer, Myanmar, USE | They decompose wherever the font has the parts, even when it has the composed glyph |
+| Indic | It keeps Devanagari RRA, Bengali RRA and RHA, and Tamil AU whole. It recomposes no split vowel sign. It recomposes Bengali YYA, which Unicode excludes from composition |
+| Khmer | It splits U+17BE, U+17BF, U+17C0, U+17C4, and U+17C5 into U+17C1 and themselves |
+| USE | It recomposes no split vowel sign |
+
+### Step 2: map characters to glyphs
+
+`cmap` gives each character's glyph, and its format 14 subtable gives the glyph
+of a character followed by a variation selector.
+
+**Mirroring.** In right-to-left text, at an odd bidi level (see
+[Paragraph layout](#paragraph-layout)), a bracket faces the other way:
+
+- A character with a `Bidi_Mirroring_Glyph` maps to its mirror when the font
+  has it.
+- Every other character of the run gets the `rtlm` feature, as HarfBuzz gives
+  it. That includes mirrored characters with no mirror code point, such as ∑.
+
+**Default-ignorables.** They keep their own glyphs through `GSUB` and `GPOS`,
+and are marked, so an emoji sequence still forms its ligature, which names the
+ZWJ glyph as a component. After `GPOS`, those that no lookup replaced get no
+advance and the space glyph. A face without a space glyph has them removed.
+
+A lookup that meets a skippable default-ignorable matches it when it is the
+glyph the lookup expects, and otherwise steps over it, as HarfBuzz's matcher
+does (`SKIP_MAYBE`):
+
+| Character | In `GSUB` | In `GPOS` |
+|---|---|---|
+| ZWJ | Skippable | Skippable |
+| ZWNJ | Skippable only in backtrack and lookahead, the glyphs around the matched ones. So it still blocks a ligature | Skippable |
+| Mongolian free variation selectors (U+180B–U+180D, U+180F), tag characters, and a CGJ that blocks a reordering | Not skippable | Skippable |
+| Any other CGJ | Skippable | Skippable |
+
+For the features below the joiner is never skipped, as HarfBuzz's
+manual-joiner flags have it:
+
+| Shaper | Joiner | Features |
+|---|---|---|
+| Indic, Khmer | ZWJ and ZWNJ | Their own feature lists, not `locl`, `ccmp`, or the common features |
+| Myanmar | ZWJ | Its own features |
+| Arabic | ZWJ | `ccmp`, `locl`, `rlig`, `rclt`, and `calt` |
+| USE | ZWJ | `akhn`, `rphf`, `pref`, and its basic and other features |
+
+### Step 3: select the script shaper
+
+HarfBuzz's rules (`hb-ot-shaper.hh`) pick the shaper from the run's script and
+from the script tag that `GSUB` offers for it. `DFLT` is a font's default
+script and `latn` its Latin one, which a font without rules for the run's
+script falls back to:
+
+| Script | Shaper | The default shaper serves it instead when |
+|---|---|---|
+| Arabic | Arabic | — |
+| Syriac | Arabic | The font uses `DFLT` |
+| Hebrew | Hebrew | — |
+| Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam | Indic, or USE for a font with a tag ending in 3, such as `dev3` | The font uses `DFLT` or `latn` |
+| Khmer | Khmer | — |
+| Myanmar | Myanmar | The font uses `DFLT`, `latn`, or the old tag `mymr` |
+| Thai, Lao | Thai | — |
+| Hangul (Korean) | Hangul | — |
+| Balinese, Javanese, Tibetan, Sinhala, Tai Tham, Batak, the joining scripts listed below, and every other USE script | USE | The font uses `DFLT` or `latn` |
+| Latin, Greek, Cyrillic, Armenian, Georgian, CJK, and every script without complex shaping | Default | — |
+
+**Arabic.**
+
+- Each letter takes the form that its neighbours ask for (`isol`, `init`,
+  `medi`, `fina`), by joining states from Unicode's `ArabicShaping.txt`.
+- The Syriac letter Alaph takes `fin2` or `fin3` by Unicode's rules S2 and S3,
+  after any non-joining character.
+- Modifier combining marks (MCM) move to the front of their mark sequence.
+- `stch` stretches a mark, such as the Syriac Abbreviation Mark, over the text
+  it encloses. An exact fit starts at the enclosed text's start.
+
+**Hebrew.**
+
+- When the font has no `mark` feature, letters and points compose into the
+  presentation forms, single characters for a letter with its point.
+- After the mark sort, a meteg or below mark (classes 22 and 220) moves when
+  it comes right after a sheva or hiriq (10, 14) that follows a patah or
+  qamats (17, 18). It moves before the sheva or hiriq and keeps its class, as
+  HarfBuzz has it. The SBL Hebrew manual has newer engines perform "corrective
+  mark ordering during rendering".
+- `GPOS` applies only when its `hebr` script was chosen. Otherwise `kern` and
+  the fallbacks of step 5 apply.
+
+**Indic.**
+
+- Vowel sequences that imitate another letter get a dotted circle, by
+  Microsoft's `IndicShapingInvalidCluster.txt`.
+- A state machine finds the syllables. A broken one gets a dotted circle.
+- In each syllable the shaper finds the base consonant, forms the reph and the
+  forms that go before the base, moves the matras written before it, and forms
+  halant forms. The reph comes from Ra + halant, from Ra + halant + ZWJ in
+  Telugu, and from Malayalam's dot reph.
+- The basic features `nukt`…`cjct` apply one stage each, and the presentation
+  features `init`…`haln` together, all within syllables.
+- Both of a font's models are served: new tags such as `dev2`, and old ones
+  such as `deva`.
+- `liga` applies only when asked for.
+
+**Khmer.**
+
+- Split vowels decompose.
+- Syllables follow HarfBuzz's grammar. A broken one gets a dotted circle.
+- Vowels written before the base move to the syllable's start. So does a
+  COENG + RO, the subscript form of RO, when it is among the first two
+  subscripts.
+- `pref`, `blwf`, `abvf`, `pstf`, and `cfar` apply to the glyphs that the
+  reordering gives them, in one stage with `locl` and `ccmp`, within
+  syllables. `pres`, `abvs`, `blws`, and `psts` follow.
+- `liga` applies only when asked for. Marks keep their advances.
+
+**Myanmar.**
+
+- Syllables follow HarfBuzz's grammar, with kinzi, a small NGA written over
+  the next consonant. A broken syllable gets a dotted circle.
+- The kinzi moves after the base, and the medial RA before it. Vowels written
+  before the base move to the start, the last typed first. An anusvara moves
+  before below-base vowels.
+- `rphf`, `pref`, `blwf`, and `pstf` each apply alone, within syllables.
+  `pres`, `abvs`, `blws`, and `psts` follow.
+- The advances of marks, by their `GDEF` class, become 0 before `GPOS`.
+
+**Universal Shaping Engine.**
+
+- Each character's class comes from Unicode data, with the overrides of
+  Microsoft's `IndicSyllabicCategory-Additional.txt` and
+  `IndicPositionalCategory-Additional.txt`.
+- Clusters follow Microsoft's grammar, extended as the conformance data needs:
+  a halant after the medials, the Sinhala al-lakuna after the vowels, the Tai
+  Tham sakot stacking after them, and repeated final modifiers.
+- A broken cluster gets a dotted circle, inserted before `locl` and `ccmp`, as
+  Microsoft's specification orders its stages. HarfBuzz inserts it at
+  reordering, after the basic features.
+- The vowel constraints of `IndicShapingInvalidCluster.txt` apply.
+- The reph and the glyphs that go before the base move after the basic
+  features.
+- The advances of marks become 0 before `GPOS`.
+- Its joining scripts are Adlam, Chorasmian, Hanifi Rohingya, Mandaic,
+  Manichaean, Mongolian, N'Ko, Old Uyghur, Phags-pa, Psalter Pahlavi, and
+  Sogdian. Their `isol`, `init`, `medi`, and `fina` forms come from joining
+  states, as in the Arabic shaper. A Mongolian free variation selector takes
+  its letter's form.
+
+**Thai and Lao.**
+
+- SARA AM decomposes into NIKHAHIT and SARA AA, and the NIKHAHIT moves before
+  the above-base marks typed before it.
+- Marks sort by modified combining class.
+- Fonts that place marks through Private Use characters are not supported.
+
+**Hangul.** The letters of a syllable (jamo) compose into one character, or a
+syllable decomposes into its letters, by what the font covers.
+
+### Step 4: apply the features
+
+The shaper's stages run the `GSUB` lookups first and the `GPOS` lookups after
+them:
+
+| Table | Lookup types |
+|---|---|
+| `GSUB` | Single, multiple, alternate, ligature, contextual, chained contextual, extension, reverse chained single |
+| `GPOS` | Single, pair with class kerning, cursive, mark-to-base, mark-to-ligature, mark-to-mark, contextual, chained contextual, extension, all with device and variation deltas |
+
+- **Lookup flags** apply: ignoring marks, bases, or ligatures, mark filtering
+  sets, and mark attachment classes.
+- **A caller's features** (`kern`, `liga`, `dlig`, `smcp`, `tnum`, `ss01`…,
+  each for a range of the text) merge with the shaper's defaults.
+- **The language system**, the font's set of features for a script and
+  language, is the one that the run's BCP 47 language tag and its script map
+  to, through HarfBuzz's `hb-ot-tag` tables.
+- **`FeatureVariations`** of `GSUB` and `GPOS` 1.1 replace features at the
+  instance's coordinates. `rvrn` applies first.
+- **Cursive attachment** honours the `RIGHT_TO_LEFT` lookup flag.
+- **Attachment chains** resolve after the last lookup, so marks follow the
+  bases they hang on.
+- **An anchor's contour point** (format 2) is not read, since no outline is
+  hinted. Its coordinates apply.
+- **Mark advances** become 0 before `GPOS`, after it, or never, as each shaper
+  sets it (HarfBuzz's zero-width-marks modes).
+- **A font without `GDEF`** gets its glyph classes from Unicode general
+  categories.
+
+**The base of a mark.** A lookup searches backwards for the glyph that a mark
+attaches to. A multiple substitution turns one glyph into several pieces, and
+the search passes over some of them, as HarfBuzz's does, when the lookup does
+not cover them:
+
+| Lookup | Passes over |
+|---|---|
+| Mark-to-base | A later piece right after the piece before it, or after a mark of another ligature ID |
+| Mark-to-ligature | Every later piece |
+
+So a mark after the pieces reaches the ligature that took the first one. Until
+the lookup ends, the base found serves each later mark that no other candidate
+precedes. That holds in nested lookups too, and whichever attachment type
+found the base.
+
+### Step 5: fall back
+
+| Fallback | Applies when | Shapers |
+|---|---|---|
+| The `kern` table | The run's `GPOS` language system has no `kern` feature, or the shaper applies no `GPOS` | Default, Arabic, Hebrew, Hangul |
+| Mark positioning from glyph bounds and combining classes | Neither `GPOS` is applied, nor a `kern` table that also moves glyphs across the line | Default, Arabic, Hebrew, Hangul |
+| Widths for missing space glyphs | The font has no glyph for a space character | All |
+
+The Indic, Khmer, Myanmar, USE, and Thai shapers take neither of the first
+two, even with `kern` asked for, as in HarfBuzz. A face shaped through `morx`
+follows its script's shaper here too, though `morx` replaces that shaper in
+step 3.
+
+### Checks on `GSUB` and `GPOS`
+
+A face prepares `GSUB` and `GPOS` once they pass the checks that HarfBuzz's
+sanitizer makes of a table (`hb-sanitize.hh`). FæType makes them as HarfBuzz
+15.2.0 does when run as a black box. Where any check fails, HarfBuzz rejects
+the table, and FæType ignores it for the face.
+
+| Subject | Check |
+|---|---|
+| Extent | Every structure that the table reaches lies within it, for the lookup types and formats that OpenType 1.9 defines |
+| Version | The minor version is at most 1. `FeatureVariations` and its substitutions are of major version 1 |
+| Context and chained context, format 3 | The subtable has input glyphs |
+| Extension | It names no extension, and one lookup's subtables share one type |
+| `size` feature parameters | They hold a design size, and either nothing else or a range that holds it and a name ID from 256 to 32.767 |
+| Number of subtables | Fewer than 16.384 over all lookups. A lookup listed twice counts twice |
+| Bytes checked | Fewer than 64 per byte of the table. That limit is at least 16.384 and at most 2³⁰ − 1. It counts every array checked, and a lookup's subtable offsets twice, as HarfBuzz counts them |
+
+Two things are outside the extent check:
+
+- The anchors of cursive attachments and of anchor matrices, and the device
+  tables of value records, which HarfBuzz checks only as it reads them.
+- Lookup types and formats that OpenType 1.9 does not define. They apply
+  nothing and are read no further than their format, as HarfBuzz reads them.
+  HarfBuzz also reads some formats beyond OpenType 1.9, such as the 24-bit
+  ones of ISO/IEC 14496-22, which FæType neither applies nor checks.
+
+Checking and preparing a table take O(lookups + table bytes) time and hold at
+most 16.383 subtables, in 512 KiB.
+
+### What a face keeps
+
+| Kept per face | What for |
+|---|---|
+| For each lookup, the exact set of glyphs that its subtables start at: a bit per glyph, where these span at most 8.192 glyph IDs in at most 8.192 ranges, within 64 KiB per table | Skipping the lookup at a glyph it cannot match |
+| For each lookup and subtable, a coverage digest: 3 × 64 bits of hashed glyph IDs, which can report a glyph it lacks but never miss one it has | Skipping the lookup or subtable in O(1) |
+| Each character's glyph, in 512 entries | Mapping |
+| Each glyph's coverage index, class, and `GDEF` properties, and for each pair of glyphs which subtable of a pair lookup applies, or the advance it adds when that is all it does, in 4.096 entries | Later shaping calls |
+
+An entry of the last two is one atomic word, which threads share without
+locks.
+
+### Limits
+
+Untrusted fonts are bounded as HarfBuzz bounds them (`hb-limits.hh`), so heavy
+contextual fonts that HarfBuzz shapes in full, such as Nastaliq ones, shape in
+full here too:
 
 | Limit | Value |
 |---|---|
 | Nested contextual lookups | 64 levels |
 | Input sequences and ligature components | Longer than 64 glyphs do not match |
-| Syllables | Longer than 64 glyphs are cut into pieces of 64, their glyphs merged into one cluster (`HB_MAX_SYLLABLE_LENGTH`) |
+| Syllables | Longer than 64 glyphs are cut into pieces of 64, and their glyphs merge into one cluster (`HB_MAX_SYLLABLE_LENGTH`) |
 | Glyph buffer | 256 × the run's input length, and never less than 65.536 glyphs |
 | Operations | 4.096 × the run's input length, and never less than 65.536 |
 
-Operations are charged wherever HarfBuzz decrements `max_ops` at
+At a limit the run's remaining glyphs keep the glyphs that `cmap` gave them.
+
+Operations are charged wherever HarfBuzz counts down `max_ops`, at its commit
 `6aa278829ef3`:
 
-- per nested lookup, and per glyph a lookup shifts or moves;
-- per glyph the matcher skips, and per lookup record it skips;
+- per nested lookup, and per glyph that a lookup shifts or moves;
+- per glyph that the matcher skips, and per lookup record it skips;
 - `len / 16` per lookup pass;
 - per ligature component walked, and per mark whose ligature ID a ligature
   rewrites;
-- per rule `would_apply` tests;
-- per mark for the attachment chain `GPOS` walks to its base, and per glyph
-  the mark-to-base and mark-to-ligature searches rescan;
+- per rule that `would_apply` tests;
+- per mark for the attachment chain that `GPOS` walks to its base, and per
+  glyph that the mark-to-base and mark-to-ligature searches rescan;
 - per cluster merge, per glyph-flag range, per deletion, and per mask reset.
 
-At a limit the run's remaining glyphs keep their nominal mapping.
+### Shaping cache
 
-Results are cached in a 4 MiB LRU keyed by face instance, size, features,
-script, language, direction, and the text with its context; a run is found
-by a seeded hash of its text with the nearest 5 bytes of context on each
-side, each entry stores its text and a hit compares it, so a hash collision
-is a miss, and an entry may leave before the least recently used when 16
-entries crowd its home's window.
-Lookup O(run length).
+A 4 MiB cache keeps shaped runs. Its key is the face instance, size, features,
+script, language, direction, and the text with its context, the characters
+around the run.
+
+- A run is found by a seeded hash of its text with the nearest 5 bytes of
+  context on each side. A lookup takes O(run length).
+- Each entry stores its text, and a hit compares it, so two texts with one
+  hash cost a miss and never a wrong result.
+- The least recently used run leaves first. An entry may leave earlier when 16
+  entries crowd the window of places where its hash may put it.
 
 ## Math table
 
