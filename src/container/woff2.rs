@@ -330,13 +330,9 @@ struct Rebuilt {
 const SHORT_LOCA: usize = 2 * 0xffff;
 
 /// Whether the transformed `glyf` in `data` states four-byte `loca`
-/// offsets. O(1).
+/// offsets, as every `indexFormat` but 0 does (W3C WOFF2, 5.3). O(1).
 fn long_offsets(data: &[u8]) -> Result<bool> {
-    match u16_at(data, 6)? {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(Error::Malformed("WOFF2 glyf index format")),
-    }
+    Ok(u16_at(data, 6)? != 0)
 }
 
 /// Rebuilds the transformed `glyf` in `data` and its `loca`, `loca_length`
@@ -1019,6 +1015,7 @@ mod tests {
             (8, 0, 1, false),
             (8, 1, 0, true),
             (8, 1, 1, true),
+            (8, 2, 1, true),
             (9, 0, 0, true),
             (9, 0, 1, true),
             (9, 1, 0, true),
