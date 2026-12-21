@@ -113,7 +113,7 @@ for a sequential image the decoder transforms every block of each scan. So the
 limit keeps an image's work within a few times its pixels. 48 codes each block
 of four full-resolution components 12 times, twice the 6 of libjpeg's
 progressive script for four components (`jcparam.c`), the most of any encoder
-measured. Those encoders gave 184 JPEGs: the test data's, and those that cjpeg,
+measured. 184 JPEGs were measured: those of the test data, and those that cjpeg,
 jpegtran, ImageMagick, GraphicsMagick, and libvips encode progressively:
 
 | Image | Blocks for every 64 pixels, at most |
