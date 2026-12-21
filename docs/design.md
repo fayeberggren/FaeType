@@ -1435,8 +1435,8 @@ fraction, so a unit is 1/256 px. This takes O(segments).
 The polyline and the curve lie within 1/16 px of each other. On a piece from a
 to b, the distance between the chord's point and the curve's at parameter t is
 at most (t − a)(b − t) / 2 × max |C''| ≤ d (d − 1) M / (8 n²) ≤ tol, since C''
-is d (d − 1) times a convex combination of the second differences. Computing in `f64` adds less
-than 2⁻²⁰ px to that bound, and the rounding at most √2/512 px.
+is d (d − 1) times a convex combination of the second differences. Computing in
+`f64` adds less than 2⁻²⁰ px to that bound, and the rounding at most √2/512 px.
 
 ### Step 3: accumulate
 
@@ -2017,11 +2017,11 @@ the keys and slots. The caller owns the textures.
 
 | Part | Design |
 |---|---|
-| Pages | R8 pages for coverage and RGBA8 pages, premultiplied, for colour, 2.048 × 2.048 each |
+| Pages | R8 pages for coverage and RGBA8 pages for colour, premultiplied (already multiplied by its opacity), 2.048 × 2.048 each |
 | Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB). A new page is allocated only when every page is full |
 | Packing | In shelves, rows of entries of one height class (multiples of 4 px). Each entry has a 1 px empty gutter around it, so bilinear sampling under a rotation or skew never reads a neighbour. O(shelves in class) |
 | Eviction | At the budget, the least recently used page is cleared whole. Entries used in the frame being built are never evicted |
-| Crowded lookup table | A lookup table crowded by 16 entries of one home forgets one. Its pixels stay until its page is cleared, and it is drawn again into a new slot |
+| Crowded lookup table | A key's hash picks a place in the lookup table, and the entry lies within 16 places from there. When entries crowd those places, the table forgets one. Its pixels stay until its page is cleared, and it is drawn again into a new slot |
 
 **Keys.** What an entry is found by:
 
@@ -2088,8 +2088,8 @@ pictures, such as SVG pictures past an entry's size (`find_image`,
 - **Making room.** The least recently used images that the frame being built
   has not used are dropped. An image is drawn and not kept when it has no
   pixels, does not fit beside the images that this frame used, or passes the
-  budget alone. A lookup table crowded by 16 others at a key's home forgets one
-  of them, as for entries, whichever frame used it.
+  budget alone. When images crowd their places in the lookup table, it forgets
+  one, as for entries, whichever frame used it.
 - **Reuse.** A later frame gets the very image kept (`Arc::ptr_eq`) without
   rendering it. A caller that keeps a `Weak` of it beside its upload keeps the
   upload while the image lives.
@@ -2137,7 +2137,7 @@ face has several, FæType takes the first that it has in this order:
 | SVG-in-OpenType | SVG documents | By the paint pipeline, through the [SVG](#svg) renderer |
 | CBDT/CBLC, sbix | Bitmaps at fixed sizes (strikes) | Scaled (below) |
 
-The results go into RGBA pages ([Atlas](#atlas)).
+The results go into RGBA8 pages ([Atlas](#atlas)).
 
 EBDT/EBLC holds monochrome and grey strikes, not colour ones. A strike replaces
 the outline only at its exact ppem, and only while Fontconfig's
