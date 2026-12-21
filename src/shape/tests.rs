@@ -886,20 +886,62 @@ fn anchors_that_do_not_fit_attach_nothing() {
     assert!(!shaped.iter().any(|glyph| glyph.unsafe_to_break));
 }
 
-/// A face without `GPOS` whose `kern` table kerns 'a' 'v' by −40.
-fn kern_table_face() -> FaceInstance {
-    let mut pairs = Bytes::default();
-    pairs.u16(1).u16(6).u16(0).u16(0);
-    pairs.u16(1).u16(22).i16(-40);
+/// A `kern` table of one format 0 subtable with `coverage`'s flags, its
+/// `pairs` in order.
+fn kern_table(coverage: u8, pairs: &[(u16, u16, i16)]) -> Vec<u8> {
+    let mut body = Bytes::default();
+    body.u16(pairs.len() as u16).u16(0).u16(0).u16(0);
+    for &(left, right, value) in pairs {
+        body.u16(left).u16(right).i16(value);
+    }
     let mut kern = Bytes::default();
     kern.u16(0)
         .u16(1)
         .u16(0)
-        .u16(6 + pairs.len() as u16)
+        .u16(6 + body.len() as u16)
         .u8(0)
-        .u8(1);
-    kern.bytes(&pairs.0);
-    face(&[(b"kern", kern.0)])
+        .u8(coverage);
+    kern.bytes(&body.0);
+    kern.0
+}
+
+/// A face without `GPOS` whose `kern` table kerns 'a' 'v' by −40.
+fn kern_table_face() -> FaceInstance {
+    face(&[(b"kern", kern_table(0x01, &[(1, 22, -40)]))])
+}
+
+#[test]
+fn cross_stream_kerning_carries_until_it_is_reset() {
+    // 'a' 'b' raises 'b' and what follows by 50; 'c' 'd' resets it.
+    let table = kern_table(0x05, &[(1, 2, 50), (3, 4, -0x8000)]);
+    let heights = |face: &FaceInstance, text: &str| -> Vec<i32> {
+        run(face, text, &[]).iter().map(|g| g.3[1]).collect()
+    };
+    let without_gpos = face(&[(b"kern", table.clone())]);
+    assert_eq!(heights(&without_gpos, "abecde"), [0, 50, 50, 50, 0, 0]);
+    // Breaking anywhere would move the glyphs after the break.
+    let run = Run {
+        text: "abecde",
+        range: 0..6,
+        script: Script::Latin,
+        language: "",
+        direction: Direction::LeftToRight,
+        size: 0,
+    };
+    let shaped = shape(&without_gpos, &run, &[]).glyphs;
+    assert!(shaped[1..].iter().all(|glyph| glyph.unsafe_to_break));
+    let text = "ab".repeat(200);
+    let long = Run {
+        text: &text,
+        range: 0..text.len(),
+        ..run
+    };
+    let shaped = shape(&without_gpos, &long, &[]).glyphs;
+    assert!(shaped[1..].iter().all(|glyph| glyph.unsafe_to_break));
+    // Beside `GPOS` the table kerns along the line only.
+    let gpos = layout_table(&[(b"cpsp", &[])], &[], &[]);
+    let with_gpos = face(&[(b"kern", table), (b"GPOS", gpos)]);
+    assert_eq!(heights(&with_gpos, "abecde"), [0; 6]);
 }
 
 #[test]

@@ -339,11 +339,16 @@ pub fn spaces(font: &mut ShapeFont, buffer: &mut Buffer) {
     }
 }
 
+/// The cross-stream value that puts the second glyph of a pair and those
+/// after it back on the line (Apple's `kern`, the coverage flags).
+const CROSS_STREAM_RESET: i32 = -0x8000;
+
 /// Applies the `kern` table's horizontal pair subtables to the glyphs
 /// with `mask`, half of each pair's kerning on each side; cross-stream
-/// subtables offset the second glyph across the line. O(subtables × n ×
-/// log pairs).
-pub fn kern(t: &Tables, kern: &Kern, buffer: &mut Buffer, mask: u32) {
+/// subtables, left out for a run `GPOS` positions too, offset the second
+/// glyph and those after it across the line, up to one the table resets.
+/// O(subtables × n × log pairs).
+pub fn kern(t: &Tables, kern: &Kern, buffer: &mut Buffer, mask: u32, beside_gpos: bool) {
     if mask == 0 {
         return;
     }
@@ -352,6 +357,9 @@ pub fn kern(t: &Tables, kern: &Kern, buffer: &mut Buffer, mask: u32) {
     let mut reversed = false;
     for subtable in kern.subtables() {
         if subtable.variation || !subtable.horizontal || !matches!(subtable.format, 0 | 2) {
+            continue;
+        }
+        if subtable.cross_stream && beside_gpos {
             continue;
         }
         if !seen_cross_stream && subtable.cross_stream {
@@ -395,7 +403,12 @@ pub fn kern(t: &Tables, kern: &Kern, buffer: &mut Buffer, mask: u32) {
             };
             let value = subtable.kerning(buffer.info[idx].glyph, buffer.info[j].glyph);
             if value != 0 {
-                if subtable.cross_stream {
+                if subtable.cross_stream && value == CROSS_STREAM_RESET {
+                    let pos = &mut buffer.pos[j];
+                    pos.attach_type = 0;
+                    pos.attach_chain = 0;
+                    pos.y_offset = 0;
+                } else if subtable.cross_stream {
                     buffer.pos[j].y_offset = value;
                     buffer.scratch |= scratch::HAS_GPOS_ATTACHMENT;
                 } else {
@@ -415,6 +428,10 @@ pub fn kern(t: &Tables, kern: &Kern, buffer: &mut Buffer, mask: u32) {
     }
     if reversed {
         buffer.reverse();
+    }
+    if seen_cross_stream && buffer.scratch & scratch::HAS_GPOS_ATTACHMENT != 0 {
+        // An offset carries past its pair, to any glyph after it.
+        buffer.all_unsafe_to_break();
     }
 }
 

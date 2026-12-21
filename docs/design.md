@@ -715,7 +715,7 @@ found the base.
 
 | Fallback | Applies when | Shapers |
 |---|---|---|
-| The `kern` table | The run's `GPOS` language system has no `kern` feature, or the shaper applies no `GPOS` | Default, Arabic, Hebrew, Hangul |
+| The `kern` table | The run's `GPOS` language system has no `kern` feature, or the shaper applies no `GPOS`. Its subtables that move glyphs across the line apply only in the second case | Default, Arabic, Hebrew, Hangul |
 | Mark positioning from glyph bounds and combining classes | Neither `GPOS` is applied, nor a `kern` table that also moves glyphs across the line | Default, Arabic, Hebrew, Hangul |
 | The glyph of U+0020, at the missing space's own width | The font has U+0020 but no glyph for another space character, U+1680 OGHAM SPACE MARK apart | All |
 

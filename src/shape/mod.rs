@@ -373,7 +373,7 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
                 ppem: run.size,
                 upem: face.units_per_em(),
             };
-            fallback::kern(&t, kern, &mut buffer, plan.kern_mask);
+            fallback::kern(&t, kern, &mut buffer, plan.kern_mask, plan.apply_gpos);
         }
     }
     if plan.zero_marks && plan.shaper.zero_marks() == ZeroMarks::ByGdefLate {

@@ -821,9 +821,20 @@ impl Buffer {
     /// reshape. Ranges over 255 glyphs are not marked, as in HarfBuzz.
     /// O(range).
     pub fn unsafe_to_break(&mut self, start: usize, end: usize) {
-        if end.saturating_sub(start) > 255 {
-            return;
+        if end.saturating_sub(start) <= 255 {
+            self.set_unsafe_to_break(start, end);
         }
+    }
+
+    /// Marks the whole run unsafe to break, however long, except its
+    /// smallest cluster. O(n).
+    pub fn all_unsafe_to_break(&mut self) {
+        self.set_unsafe_to_break(0, self.len());
+    }
+
+    /// Marks glyphs `start..end` of the input unsafe to break, except
+    /// those of the smallest cluster. O(range).
+    fn set_unsafe_to_break(&mut self, start: usize, end: usize) {
         let end = end.min(self.len());
         if end < start + 2 {
             return;
