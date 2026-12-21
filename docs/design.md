@@ -2641,21 +2641,34 @@ frame clears:
 
 ## Failure modes
 
+What FæType does when it cannot draw something as asked:
+
 | Failure | Behaviour |
 |---|---|
-| Malformed font or required table | Face rejected, logged once per file |
-| Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails the checks of [shaping](#shaping) | That table ignored for the face, a `GSUB` or `GPOS` whole, as HarfBuzz's sanitizer rejects it; a cursive or anchor-matrix anchor that reads past its data attaches nothing, and a value record's device table that does adds nothing, as HarfBuzz checks those only as it reads them |
-| Stem hints dropped by validation | The glyph is fitted by outline analysis, or unfitted |
-| Shaping limit reached | Remaining glyphs keep their nominal mapping |
-| Glyph missing everywhere | `.notdef` of the primary face |
-| A family-list style whose collection has no face that loads, so no primary face | Its text lays out without glyphs, advance, or line height: lines, cursors, carets, and re-breaking work, and nothing is drawn |
-| Outline over a limit (composite depth, visits, points, decoder work, or charstring operations), a flattening past 2²¹ points (`MAX_FLATTENED`: the heaviest glyph of the test data's real fonts samples 65.101 at 4.096 px per em and 970.705 at 2²⁰ px, where its raster spans 648.561 px, within the 2²⁰ px raster side past which a glyph draws nothing), and in a raster past a 16th of its size's glyph limit (`RasterWork::max_flattened`), or a fill past its size's [fill-work limit](#rasterisation) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit; `FaceInstance::polygons` returns the error and leaves its polygons as they were |
-| COLR or SVG over limits | Monochrome coverage: the outline, or the EBDT bitmap that replaces it at a strike's size; one log line names the glyph each time its picture is abandoned, which the atlas then remembers ([Atlas](#atlas)) |
-| A face one of whose levels passes 2³⁰ units ([face strain](#rasterisation)) | Hostile for good, logged once: every glyph but `.notdef`, colour glyphs included, draws `.notdef`'s coverage under `.notdef`'s atlas key; once one passes 2³¹ the face rasterises nothing, `.notdef` included |
-| Stroke past its limits (2¹⁸ vertices, 2²⁰ points, 2²⁰ dash steps), or a stroke's or path's fill past 4 times the [fill-work limit](#rasterisation) of the size it draws at | Empty outline |
-| Atlas full of glyphs used this frame | Remaining coverage glyphs drawn through sparse strips each frame, and remaining colour glyphs and EBDT bitmaps as images kept beside the pages within their budget, drawn anew each frame only where the budget has no room for them |
+| Malformed font or required table | The face is rejected, and logged once per file |
+| Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails the [checks of shaping](#checks-on-gsub-and-gpos) | The table is ignored for the face, a `GSUB` or `GPOS` whole. An anchor or device table that HarfBuzz checks only as it reads it attaches or adds nothing |
+| Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
+| Shaping limit reached | The remaining glyphs keep the glyphs that `cmap` gave them |
+| A character that no face has | `.notdef` of the primary face |
+| A family-list style whose collection has no face that loads, so no primary face | Its text lays out without glyphs, advance, or line height. Lines, cursors, carets, and breaking again work, and nothing is drawn |
+| An outline, its flattening, or its fill over a limit (below) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit. `FaceInstance::polygons` returns the error and leaves its polygons as they were |
+| A glyph whose raster passes 2²⁰ px a side | Nothing |
+| COLR or SVG over limits | Monochrome coverage: the outline, or the EBDT bitmap that replaces it at a strike's size. One log line names the glyph each time its picture is abandoned, which the [atlas](#atlas) then remembers |
+| A [face strain](#face-strain) past 2³⁰ units | The face is hostile for good, logged once. Every glyph but `.notdef`, colour glyphs included, draws `.notdef`'s coverage under `.notdef`'s atlas key. Past 2³¹ the face rasterises nothing, `.notdef` included |
+| Stroke past its limits (2¹⁸ vertices, 2²⁰ points, 2²⁰ dash steps), or a stroke's or path's fill past 4 times the [fill-work limit](#fill-work) of the size it draws at | An empty outline |
+| Atlas full of glyphs used this frame | The remaining coverage glyphs draw through sparse strips each frame. The remaining colour glyphs and EBDT bitmaps draw as images kept beside the pages within their budget, and anew each frame only where the budget has no room for them |
 | Corrupt index cache | Discarded and rebuilt |
-| Malformed or mismatched shared-cache strike | Ignored; the glyph is rasterised privately |
+| Malformed or mismatched shared-cache strike | Ignored. The glyph is rasterised privately |
+
+The limits on an outline glyph are:
+
+- composite depth, visits, points, decoder work, and charstring operations
+  ([Outlines and variations](#outlines-and-variations));
+- a flattening of 2²¹ points (`MAX_FLATTENED`), and in a raster a 16th of its
+  size's glyph limit (`RasterWork::max_flattened`). The heaviest glyph of the
+  test data's real fonts samples 65.101 points at 4.096 px per em, and 970.705
+  at 2²⁰ px, where its raster spans 648.561 px;
+- its size's [fill-work limit](#fill-work).
 
 ## Budgets
 
