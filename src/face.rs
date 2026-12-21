@@ -1084,9 +1084,8 @@ impl FaceInstance {
     }
 
     /// [`FaceInstance::advance`] of `glyph` away from the default
-    /// location, from its `hmtx` advance `base` and its face's `HVAR`,
-    /// apart so that the default location's read stays small. O(r) with
-    /// `HVAR`, else the glyph's outline load.
+    /// location, from its `hmtx` advance `base` and its face's `HVAR`.
+    /// O(r) with `HVAR`, else the glyph's outline load.
     #[inline(never)]
     fn varied_advance(
         &self,

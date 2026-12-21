@@ -59,9 +59,7 @@ impl Tables<'_> {
         true
     }
 
-    /// Whether `glyph` is in the mark filtering set of `props`, kept out
-    /// of line so that the per-glyph test of a lookup's pass stays small.
-    /// O(log n).
+    /// Whether `glyph` is in the mark filtering set of `props`. O(log n).
     #[inline(never)]
     fn in_mark_set(&self, glyph: u16, props: u32) -> bool {
         self.gdef.mark_set_covers((props >> 16) as u16, glyph)

@@ -2420,8 +2420,7 @@ impl CpuRasterizer {
 }
 
 /// [`accumulate_line`] of each of `lines`, a job's, `stride` cells a
-/// row, kept apart from the loop over a job's walks. O(c) for c cells
-/// crossed.
+/// row. O(c) for c cells crossed.
 #[inline(never)]
 fn accumulate_lines(lines: &[Line], stride: i32, cells: &mut [i32]) {
     let Some(stride) = NonZeroU32::new(stride.max(0) as u32) else {
