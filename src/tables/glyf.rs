@@ -1,7 +1,25 @@
-//! `loca` and `glyf`: where each glyph's data lies, and its header. The
-//! outline decoder in `outline::glyf` reads the rest.
+//! `loca` and `glyf`: where each glyph's data lies, its header, and the
+//! flags of a simple glyph's points. The outline decoder in
+//! `outline::glyf` reads the rest.
 
 use super::{Error, Result, TRUNCATED};
+
+/// A simple glyph's point flags (OpenType 1.9, `glyf`): the point lies on
+/// the curve.
+pub(crate) const ON_CURVE: u8 = 0x01;
+/// The point's x delta takes one byte, a magnitude; else it takes a word,
+/// or nothing under [`X_SAME_OR_POSITIVE`].
+pub(crate) const X_SHORT: u8 = 0x02;
+/// As [`X_SHORT`], for y.
+pub(crate) const Y_SHORT: u8 = 0x04;
+/// The next byte counts the further points that have this flag.
+pub(crate) const REPEAT: u8 = 0x08;
+/// Under [`X_SHORT`], the x delta is positive; else it is 0.
+pub(crate) const X_SAME_OR_POSITIVE: u8 = 0x10;
+/// As [`X_SAME_OR_POSITIVE`], for y.
+pub(crate) const Y_SAME_OR_POSITIVE: u8 = 0x20;
+/// On the first point: the glyph's contours may overlap.
+pub(crate) const OVERLAP_SIMPLE: u8 = 0x40;
 
 /// `loca`: the glyph data offsets, `glyphs + 1` of them.
 #[derive(Clone, Copy, Debug)]

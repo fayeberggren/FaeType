@@ -26,7 +26,10 @@
 //! they all lie within the pen's limit, as mapping them would leave them.
 
 use super::super::flatten::{Flattener, Polygons};
-use super::super::tables::glyf::{self, Loca};
+use super::super::tables::glyf::{
+    self, Loca, ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE,
+    Y_SHORT,
+};
 use super::super::tables::gvar::Gvar;
 use super::super::tables::metrics::Metrics;
 use super::super::tables::{Error, Reader, Result, TRUNCATED};
@@ -43,17 +46,10 @@ pub const MAX_VISITS: u32 = 16_384;
 /// The most points one top-level glyph may have (`HB_GLYF_MAX_POINTS`).
 pub const MAX_POINTS: usize = 200_000;
 
-const ON_CURVE: u8 = 0x01;
-const X_SHORT: u8 = 0x02;
-const Y_SHORT: u8 = 0x04;
-const REPEAT: u8 = 0x08;
 /// A byte of 1 in each lane of a word.
 const LANES: u64 = 0x0101_0101_0101_0101;
 /// [`REPEAT`] in each byte of a word.
 const REPEATS: u64 = REPEAT as u64 * LANES;
-const X_SAME_OR_POSITIVE: u8 = 0x10;
-const Y_SAME_OR_POSITIVE: u8 = 0x20;
-const OVERLAP_SIMPLE: u8 = 0x40;
 
 const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
 const ARGS_ARE_XY_VALUES: u16 = 0x0002;
