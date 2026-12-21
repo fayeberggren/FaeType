@@ -1882,37 +1882,110 @@ is exact for any winding. The heaviest glyph of the test data's real fonts at
 
 ### SIMD kernels
 
-The CPU executor's resolve prefix sum and coverage conversion, and packing
-of 8-bit coverage into the page format, have AVX2, SSE4.2, and NEON kernels
-beside the scalar reference, and making a glyph's lines from its flattened
-points (`Polygons::lines_within`) has AVX2, SSE4.2, and NEON kernels too;
-flattening's coordinate rounding (`round_pack_f64x2`) and CFF/CFF2 one-byte
-operand decoding (`cff_decode_1b_8`) also have compile-time SIMD forms beside
-their scalar fallbacks; sparse-strip spans are full coverage, written by
-the standard library's fill, which the C library vectorises. The runtime
-kernel is chosen once per process from the CPU's features
-(`std::arch::is_x86_feature_detected!`; NEON is part of every AArch64 CPU),
-unless `Kernel::choose` fixes another the CPU runs first; the two small
-inline helpers are selected at compile time from the build's target
-features. Every kernel and helper is bit-identical to its scalar
-reference, with integer arithmetic throughout the resolve and lines kernels.
-Accumulation scatters into the cell buffer and stays scalar.
+SIMD (single instruction, multiple data) instructions work on several values at
+once. FæType has hand-written kernels for three such instruction sets: AVX2 and
+SSE4.2 on x86-64, and NEON on AArch64. Beside them stands the scalar reference,
+plain Rust. Every kernel and helper gives its scalar reference's result bit for
+bit, and the resolve and lines kernels compute in integers throughout.
 
-| Part | Design |
+| Work | Forms | Chosen |
+|---|---|---|
+| The CPU executor's resolve, row sums and conversion to coverage, with packing into the page format | AVX2, SSE4.2, NEON, scalar | Once per process, from the CPU's features |
+| Making a glyph's lines from its flattened points (`Polygons::lines_within`) | AVX2, SSE4.2, NEON, scalar | With the resolve |
+| Flattening's coordinate rounding (`round_pack_f64x2`), and decoding CFF and CFF2 one-byte operands (`cff_decode_1b_8`) | Small inline helpers, by the build's target features | At compile time |
+
+Accumulation writes to scattered cells and stays scalar. The spans of sparse
+strips are full coverage, written by the standard library's fill.
+
+**Choosing the kernel.** `simd::Kernel::chosen` takes the first of these that
+fits, and fixes it for the process on first use:
+
+| Kernel | Where |
 |---|---|
-| Choice | `simd::Kernel::chosen`: AVX2 where it and the AVX and SSE levels below it are detected, else SSE4.2 where SSE4.2, SSE4.1, SSSE3, and SSE3 are, else the scalar `raster::resolve`; NEON on AArch64, which the build enables; fixed for the process on first use. Before that, `Kernel::choose` fixes another kernel the CPU runs, as `tests/budgets/` does to measure a lower level's kernel; afterwards it returns false and changes nothing. `CpuRasterizer` resolves through it, and `Polygons::lines_within` makes lines through it. A `Kernel` is made only after its detection; `Kernel::supported` lists those the CPU runs, which tests call directly |
-| Resolve | Per row, each vector of 8 cells (AVX2) or 4 (SSE4.2, NEON) takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane. Nonzero coverage is `min(abs(s), FULL)`; even-odd is `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold, which the x86 kernels take as the magnitude of `s`'s low 17 bits, sign-extended. An x86 supersampled row transposes each group of 2 pixels (AVX2) or 1 (SSE4.2) so that a vector holds a column of cells, a lane per subrow, moves each subrow's sum on by one add a column, and adds a pixel's columns lane by lane, then its subrows by horizontal adds; NEON adds its 4 subrows' values lane by lane, then each pixel's 4 lanes by pairwise adds. The scale to 8 bits is `(v × 255 + (1 << (k − 1))) >> k`, k = 16, or 20 for a supersampled pixel's 16 values; at k = 16 the x86 kernels hold each magnitude to 0 to 65.535 by an unsigned saturating pack and take `pavgw(pmulhuw(v, 510), 0)`, and NEON multiplies by 255 and takes a rounding narrow shift (`rshrn`), which rounds without wrapping and so keeps the low 16 bits of the reference's shifted wrapping sum |
-| Empty runs | In every SIMD kernel, 8 cells of a single-sampled row, or 4 (SSE4.2), or a row's last few, that are all 0 leave the sum as it was, so their pixels repeat the coverage of the row's last pixel before them, or of its starting sum; when the first 8 of a step of 16 are, that byte fills all 16, which the second 8 leave when 0 too. A job whose rows fill the output without gaps in whole steps of 16, as every strip's do, runs its rows and steps in two plain loops. In a supersampled row, a group whose cells are all 0, of 2 pixels (AVX2) or 1 (SSE4.2, NEON), takes 4 times its subrows' coverage, kept since their sums last moved |
-| Clearing | `CpuRasterizer` keeps its cells 0 between jobs, so a job needs no clear before it: its resolve (`Kernel::resolve_clearing`) leaves its cells 0. A single-sampled job whose rows fill the output without gaps in whole steps of 16, as every strip's do, sets each half of a step that is not all 0 to 0 as the SIMD kernels read it, and leaves the halves that are 0, most of a strip's; one or two steps wide, as a strip of one or two tiles is, each row runs its steps unrolled, without a loop over them; every other job's cells are set to 0 after its resolve |
-| Packing | Each lane's low byte, which the reference's `as u8` keeps, packed into the row's R8 texels (`pshufb`, `xtn`; the x86 single-sampled kernels' saturating packs give the same bytes) and stored at the caller's row stride; a stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
-| Tails | A single-sampled row runs 16 cells a step, then 8, then 4 (SSE4.2). A single-sampled row's last cells, fewer than a step's, run as one more step padded with zeros, whose extra lanes are dropped: AVX2 loads them masked, SSE4.2 builds them from the cells, NEON copies them, and the x86 kernels store their bytes by overlapping stores. A supersampled row's last pixels, fewer than a step's, run as one more step: in x86 its missing groups are 0, the last pixel of an odd count half a group (AVX2), their bytes dropped; NEON pads its subrows' cells with zeros |
-| Lines | `Kernel::lines`, at AVX2 (4 lines a step), SSE4.2 (2 lines a step), and NEON (2 lines a step): each step loads a contour's next points, moved and scaled (specialised for ×1 and ×4 to skip 32-bit multiplies), aligns connecting edges across consecutive vectors (`vpalignr`/`palignr`/`ext`), and accumulates each lane's extent and cell count (`⌈d / 256⌉`). At most every 2 × 256 + 6 lines (AVX2) or 2 × 256 + 2 lines (SSE4.2, NEON) and at the end, a line past `MAX_EXTENT` or work past the limit hands every line to the scalar reference's splitting path, keeping the lines and work bit-identical to the scalar reference |
-| Compile-time helpers | Two small inline helpers are selected at compile time from target features (`cfg(target_feature = ...)`), matching their scalar references bit for bit (verified by unit tests): `round_pack_f64x2` rounds two `f64` raster-unit coordinates (`±2³⁰`) to nearest `i32` (ties to even) and packs them into `u64` via SSE2 (`cvtpd2dq`) on x86-64, NEON (`fcvtns` + `xtn`) on little-endian AArch64, or the IEEE-754 `2⁵² + 2⁵¹` shift elsewhere; `cff_decode_1b_8` decodes up to 8 consecutive 1-byte CFF/CFF2 integers (`32..=246` → `−107..=107`) into `f32` via AVX2 (8-wide when compiled with AVX2), SSE4.2 (two 4-wide steps when compiled with SSE4.2), NEON (8-wide on little-endian AArch64), or a scalar loop elsewhere |
-| Exactness | The reference's 32-bit arithmetic, wrapping where it wraps, with the additions in another order, which integer addition does not see; the x86 kernels' even-odd fold and single-sampled pack and scale, and NEON's single-sampled scale, differ from the reference's in form only, giving its byte for every 32-bit sum |
+| NEON | Every AArch64 CPU |
+| AVX2 | `std::arch::is_x86_feature_detected!` finds AVX2, AVX, and every SSE feature below it |
+| SSE4.2 | It finds SSE4.2, SSE4.1, SSSE3, and SSE3 |
+| Scalar, `raster::resolve` | Elsewhere |
 
-Retired instructions per pixel resolved, over the 62 letters and digits of
-Comic Neue Regular under nonzero, each glyph's raster from its pen at a whole
-pixel:
+Before that first use, `Kernel::choose` fixes another kernel that the CPU runs,
+as `tests/budgets/` does to measure the kernel of a lower CPU level
+([Budgets](#budgets)). Afterwards it returns false and changes nothing. A `Kernel` is made only after its detection.
+`Kernel::supported` lists those that the CPU runs, which tests call directly.
+
+**Resolve.** A vector holds 8 cells (AVX2) or 4 (SSE4.2, NEON). A lane is one
+value's place in it, and FULL is a wholly covered pixel's sum.
+
+| Part | How |
+|---|---|
+| Row sums | Each vector takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane |
+| Nonzero coverage | `min(abs(s), FULL)` |
+| Even-odd coverage | `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold. The x86 kernels take it as the magnitude of the low 17 bits of `s`, sign-extended |
+| Supersampled row, x86 | Each group of 2 pixels (AVX2) or 1 (SSE4.2) is transposed, so that a vector holds a column of cells, a lane per cell row. Each cell row's sum moves on by one add a column. A pixel's columns are added lane by lane, then its cell rows by horizontal adds |
+| Supersampled row, NEON | The values of the 4 cell rows are added lane by lane, then each pixel's 4 lanes by pairwise adds |
+| Scale to 8 bits | `(v × 255 + (1 << (k − 1))) >> k`, with k = 16, or 20 for a supersampled pixel's 16 values |
+| The scale at k = 16, x86 | An unsigned saturating pack holds each magnitude to 0 to 65.535, and `pavgw(pmulhuw(v, 510), 0)` scales it |
+| The scale at k = 16, NEON | A multiplication by 255 and a rounding narrow shift (`rshrn`), which rounds without wrapping, and so keeps the low 16 bits of the reference's shifted wrapping sum |
+| Packing | Each lane's low byte, which the reference's `as u8` keeps, goes into the row's R8 texels (`pshufb`, `xtn`). The saturating packs of the x86 single-sampled kernels give the same bytes. A row stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
+
+**Runs of empty cells.** Cells that are all 0 leave the sum as it was:
+
+- In a single-sampled row, 8 such cells, or 4 (SSE4.2), or a row's last few,
+  repeat the coverage of the row's last pixel before them, or of its starting
+  sum. When the first 8 of a step of 16 are 0, that byte fills all 16, which
+  the second 8 leave when 0 too.
+- In a supersampled row, a group of 2 pixels (AVX2) or 1 (SSE4.2, NEON) whose
+  cells are all 0 takes 4 times its cell rows' coverage, kept since their sums
+  last moved.
+- A job whose rows fill the output without gaps in whole steps of 16, as every
+  strip's do, runs its rows and steps in two plain loops.
+
+**Clearing.** `CpuRasterizer` keeps its cells 0 between jobs, so a job needs no
+clear before it. Its resolve (`Kernel::resolve_clearing`) leaves its cells 0:
+
+- For a single-sampled job in whole steps of 16, as above, the SIMD kernels set
+  each half of a step that is not all 0 to 0 as they read it, and leave the
+  halves that are 0, most of a strip's.
+- Every other job's cells are set to 0 after its resolve.
+
+**Ends of rows.** A single-sampled row runs 16 cells a step, then 8, then 4
+(SSE4.2). Cells left over run as one more step:
+
+| Row | Its last cells |
+|---|---|
+| Single-sampled | Padded with zeros, whose extra lanes are dropped. AVX2 loads the cells masked, SSE4.2 builds the vector from them, and NEON copies them. The x86 kernels store their bytes by overlapping stores |
+| Supersampled, x86 | The missing groups are 0, as is half a group for the last pixel of an odd count (AVX2). Their bytes are dropped |
+| Supersampled, NEON | The cells of each cell row are padded with zeros |
+
+**Lines.** `Kernel::lines` makes 4 lines a step in AVX2, and 2 in SSE4.2 and
+NEON. Each step:
+
+1. loads a contour's next points, moved and scaled. The forms for ×1 and ×4
+   skip 32-bit multiplications;
+2. aligns the edges that join consecutive vectors (`vpalignr`, `palignr`,
+   `ext`);
+3. adds up each lane's extent and cell count (`⌈d / 256⌉`).
+
+At most every 2 × 256 + 6 lines (AVX2) or 2 × 256 + 2 lines (SSE4.2, NEON), and
+at the end, it checks for a line past `MAX_EXTENT` or work past the limit.
+Either hands every line to the scalar reference's splitting path, which keeps
+the lines and work bit-identical.
+
+**Compile-time helpers.** Unit tests compare each with its scalar reference:
+
+| Helper | Does | Forms |
+|---|---|---|
+| `round_pack_f64x2` | Rounds two `f64` coordinates in raster units (±2³⁰) to the nearest `i32`, ties to even, and packs them into a `u64` | SSE2 (`cvtpd2dq`) on x86-64, NEON (`fcvtns` and `xtn`) on little-endian AArch64, and the IEEE-754 shift by 2⁵² + 2⁵¹ elsewhere |
+| `cff_decode_1b_8` | Decodes up to 8 consecutive one-byte CFF and CFF2 integers (`32..=246` → `−107..=107`) into `f32` | AVX2 (8 at once), SSE4.2 (two steps of 4), NEON (8 at once, little-endian AArch64), and a scalar loop elsewhere |
+
+**Exactness.** The kernels use the reference's 32-bit arithmetic, wrapping where
+it wraps, with the additions in another order, which does not change an integer
+sum. The even-odd fold and the single-sampled pack and scale of the x86
+kernels, and NEON's single-sampled scale, differ from the reference's in form
+only. They give its byte for every 32-bit sum.
+
+**Cost.** Retired instructions per pixel resolved, over the 62 letters and
+digits of Comic Neue Regular under nonzero, each glyph's raster from its pen at
+a whole pixel:
 
 | Kernel | 16 px | 16 px, supersampled | 64 px | 64 px, supersampled |
 |---|---|---|---|---|
@@ -1920,14 +1993,15 @@ pixel:
 | SSE4.2 | 10,0 | 38,4 | 4,4 | 23,3 |
 | AVX2 | 8,9 | 30,0 | 3,8 | 16,8 |
 
-With AVX2, a whole job, its accumulation included, retires 24,2 % fewer at
-16 px, 41,1 % fewer supersampled, and 59,8 % and 72,1 % fewer at 64 px.
-Repeating empty runs saves 28,1 % (SSE4.2) and 26,7 % (AVX2) of resolving
-the strips of the 512 px glyphs of the budgets' Latin sentences, whose rows
-are long and sparse, and costs 10,0 % and 9,8 % of a 16 px glyph's, whose
-short rows hold few. Taking empty supersampled groups' coverage from their
-subrows' sums saves 36,4 % and 31,7 % at 64 px and 7,4 % and 12,0 % at
-16 px.
+| Saving in retired instructions | 16 px | 16 px, supersampled | 64 px | 64 px, supersampled |
+|---|---|---|---|---|
+| A whole job with AVX2, its accumulation included, against scalar | 24,2 % | 41,1 % | 59,8 % | 72,1 % |
+| Taking empty supersampled groups' coverage from their cell rows' sums, SSE4.2 and AVX2 | — | 7,4 % and 12,0 % | — | 36,4 % and 31,7 % |
+
+Repeating runs of empty cells saves 28,1 % (SSE4.2) and 26,7 % (AVX2) of
+resolving the strips of the 512 px glyphs of the budgets' Latin sentences, whose
+rows are long and sparse. It costs 10,0 % and 9,8 % of a 16 px glyph's, whose
+short rows hold few.
 
 ### Atlas
 
