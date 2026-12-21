@@ -1440,9 +1440,10 @@ impl FaceInstance {
     /// The extents of `glyph` in font units, as HarfBuzz gives them: for a
     /// `glyf` glyph at the default location, its header's bounds with
     /// `hmtx`'s left side bearing; otherwise the bounds of its outline's
-    /// points, rounded, the load going into the face's [`Meter::Raster`]
-    /// strain; zero for an empty glyph, `None` when the outline fails or a
-    /// hostile face would load it. O(the outline's points).
+    /// points but the start of a contour that draws nothing, rounded, the
+    /// load going into the face's [`Meter::Raster`] strain; zero for an
+    /// empty glyph, `None` when the outline fails or a hostile face would
+    /// load it. O(the outline's points).
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
         let face = &self.0.face;
         if glyph >= face.glyph_count {
@@ -1473,14 +1474,20 @@ impl FaceInstance {
             .is_ok();
         self.strain_load(scratch.work);
         let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        // The start of a contour nothing is drawn from yet.
+        let mut start = None;
         for command in &commands {
             let points: &[[f32; 2]] = match command {
-                Command::Move(p) | Command::Line(p) => std::slice::from_ref(p),
+                Command::Move(p) => {
+                    start = Some(*p);
+                    continue;
+                }
+                Command::Line(p) => std::slice::from_ref(p),
                 Command::Quad(a, b) => &[*a, *b],
                 Command::Cubic(a, b, c) => &[*a, *b, *c],
-                Command::Close => &[],
+                Command::Close => continue,
             };
-            for &[x, y] in points {
+            for &[x, y] in start.take().iter().chain(points) {
                 bounds = [
                     bounds[0].min(x),
                     bounds[1].min(y),
@@ -2073,6 +2080,34 @@ mod tests {
 
     fn instance(data: Vec<u8>) -> FaceInstance {
         FaceInstance::new(Arc::new(Face::parse(Cow::Owned(data), 0).unwrap()), &[])
+    }
+
+    /// The bearings, width, and height of `glyph`'s extents.
+    fn extents(face: &FaceInstance, glyph: u16) -> [i32; 4] {
+        let extents = face.extents(glyph, &mut Scratch::default()).unwrap();
+        [
+            extents.x_bearing,
+            extents.y_bearing,
+            extents.width,
+            extents.height,
+        ]
+    }
+
+    #[test]
+    fn extents_leave_out_a_move_that_nothing_is_drawn_from() {
+        let n = |v: i32| (v + 139) as u8;
+        // A line from (10, 20) to (40, 60), and a move by (100, 100).
+        let line = [n(10), n(20), 21, n(30), n(40), 5];
+        let away = [n(100), n(100), 21];
+        let face = instance(cff_font(&[
+            vec![14],
+            [&line[..], &away, &[14]].concat(),
+            [&away[..], &line, &[14]].concat(),
+            [&away[..], &[14]].concat(),
+        ]));
+        assert_eq!(extents(&face, 1), [10, 60, 30, -40]);
+        assert_eq!(extents(&face, 2), [110, 160, 30, -40]);
+        assert_eq!(extents(&face, 3), [0; 4]);
     }
 
     #[test]
@@ -2721,9 +2756,57 @@ mod tests {
         }
     }
 
+    /// A CFF font of `glyphs`, charstrings of 1.000 units per em, each 500
+    /// wide, glyph 1 that of A. O(n).
+    fn cff_font(glyphs: &[Vec<u8>]) -> Vec<u8> {
+        use super::super::outline::cff::tests::cff1;
+        let mut head = Bytes::default();
+        head.u32(0x0001_0000)
+            .u32(0)
+            .u32(0)
+            .u32(0x5f0f_3cf5)
+            .u16(0)
+            .u16(1000)
+            .bytes(&[0; 16])
+            .i16(0)
+            .i16(0)
+            .i16(1000)
+            .i16(1000)
+            .u16(0)
+            .u16(8)
+            .i16(2)
+            .i16(0)
+            .i16(0);
+        let mut hhea = Bytes::default();
+        hhea.u32(0x0001_0000)
+            .i16(800)
+            .i16(-200)
+            .i16(90)
+            .bytes(&[0; 24])
+            .u16(glyphs.len() as u16);
+        let mut hmtx = Bytes::default();
+        for _ in glyphs {
+            hmtx.u16(500).i16(0);
+        }
+        let mut maxp = Bytes::default();
+        maxp.u32(0x0000_5000).u16(glyphs.len() as u16);
+        let mut cmap = Bytes::default();
+        cmap.u16(0).u16(1).u16(3).u16(1).u32(12);
+        cmap.u16(6).u16(12).u16(0).u16(0x41).u16(1).u16(1);
+        let mut tables = vec![
+            (b"CFF ", cff1(glyphs, &[], &[])),
+            (b"cmap", cmap.0),
+            (b"head", head.0),
+            (b"hhea", hhea.0),
+            (b"hmtx", hmtx.0),
+            (b"maxp", maxp.0),
+        ];
+        tables.sort_by_key(|&(tag, _)| *tag);
+        sfnt(0x4f54_544f, &tables)
+    }
+
     #[test]
     fn mode_none_draw_polygons_and_raster_collect_cff_hints() {
-        use super::super::outline::cff::tests::cff1;
         // Glyph 1: hstem (0..50), vstem (10..60), hintmask, square contour, hintmask.
         let n = |v: i32| (v + 139) as u8;
         let glyph = vec![
@@ -2751,48 +2834,7 @@ mod tests {
             5,  // rlineto (command 3)
             14, // endchar
         ];
-        let cff = cff1(&[vec![14], glyph], &[], &[]);
-        let mut head = Bytes::default();
-        head.u32(0x0001_0000)
-            .u32(0)
-            .u32(0)
-            .u32(0x5f0f_3cf5)
-            .u16(0)
-            .u16(1000)
-            .bytes(&[0; 16])
-            .i16(0)
-            .i16(0)
-            .i16(1000)
-            .i16(1000)
-            .u16(0)
-            .u16(8)
-            .i16(2)
-            .i16(0)
-            .i16(0);
-        let mut hhea = Bytes::default();
-        hhea.u32(0x0001_0000)
-            .i16(800)
-            .i16(-200)
-            .i16(90)
-            .bytes(&[0; 24])
-            .u16(2);
-        let mut hmtx = Bytes::default();
-        hmtx.u16(500).i16(0).u16(500).i16(0);
-        let mut maxp = Bytes::default();
-        maxp.u32(0x0000_5000).u16(2);
-        let mut cmap = Bytes::default();
-        cmap.u16(0).u16(1).u16(3).u16(1).u32(12);
-        cmap.u16(6).u16(12).u16(0).u16(0x41).u16(1).u16(1);
-        let mut tables = vec![
-            (b"CFF ", cff),
-            (b"cmap", cmap.0),
-            (b"head", head.0),
-            (b"hhea", hhea.0),
-            (b"hmtx", hmtx.0),
-            (b"maxp", maxp.0),
-        ];
-        tables.sort_by_key(|&(tag, _)| *tag);
-        let inst = instance(sfnt(0x4f54_544f, &tables));
+        let inst = instance(cff_font(&[vec![14], glyph]));
 
         let mut s_outline = Scratch::default();
         let mut cmds = Vec::new();
