@@ -796,8 +796,9 @@ The constants are:
 - three percentages, unscaled: the two script scale-downs and the raise of a
   radical's degree;
 - 53 lengths: the axis height, which operators and fraction bars are centred
-  on, and the values for fractions, radicals, stacks, sub- and superscripts,
-  limits, accents, overbars, and underbars.
+  on, the values for fractions, radicals, stacks, sub- and superscripts, limits,
+  accents, overbars, and underbars, the minimum heights of delimited
+  sub-formulas and of display operators, and the leading between formulas.
 
 A length is scaled by size / units per em, unrounded. It includes its hinting
 device deltas at the size rounded to whole pixels per em, converted as those
@@ -805,8 +806,8 @@ of `GPOS` are, and its VariationIndex deltas from the item variation store of
 `GDEF`, as fontTools and HarfBuzz read `MATH`'s.
 
 **Stretching.** `stretch(glyph, axis, target) -> Stretched` finds a form of a
-glyph, such as a bracket, that is `target` long. It returns the first of these
-that exists:
+glyph, such as a bracket, that is at least `target` long, if the font has one.
+It returns the first of these that exists:
 
 1. The first size variant whose advance reaches `target`.
 2. The assembly, when it has at most 64 parts. It takes the fewest
