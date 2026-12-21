@@ -136,7 +136,7 @@ first bad read, never undefined behaviour. Parsing contains no `unsafe`.
 |---|---|
 | Required and metrics | `head`, `hhea`, `hmtx`, `maxp`, `name`, `OS/2`, `post`, `vhea`, `vmtx`, `VORG`, `gasp` |
 | Character mapping | `cmap` formats 0, 4, 6, 10, 12, 13, and 14 (below) |
-| Outlines | `loca` and `glyf`; `CFF ` with Type 2 charstrings (the programs that draw its glyphs), local and global subroutines, FDArray and FDSelect (a font's parts and the part each glyph belongs to), and CID-keyed fonts (glyphs numbered by character collection); `CFF2` with `blend`, `vsindex`, and its item variation store |
+| Outlines | `loca` and `glyf`; `CFF ` with Type 2 charstrings (each glyph's outline as a list of drawing operators), local and global subroutines, FDArray and FDSelect (a font's parts and the part each glyph belongs to), and CID-keyed fonts (glyphs numbered by character collection); `CFF2` with `blend`, `vsindex`, and its item variation store |
 | Variations | `fvar`, `avar` versions 1 and 2, `gvar` with shared tuples and private point numbers, `HVAR`, `VVAR`, `MVAR`, `STAT`, and item variation stores (shared tables of deltas) with delta-set index maps |
 | Layout | `GDEF` (glyph classes, mark sets, ligature carets, variation store), `GSUB` (substitution), `GPOS` (positioning), `BASE` (below), and `kern` formats 0 and 2 with Apple's and Microsoft's headers. `JSTF` is ignored |
 | Apple layout | `morx` with `ltag` (below) |
@@ -313,7 +313,8 @@ and y coordinates. A composite glyph places other glyphs, its components:
   its left phantom point lies at x = 0, as HarfBuzz draws it.
 - Instructions are skipped by their length field.
 
-**CFF and CFF2.** An interpreter runs each glyph's charstring:
+**CFF and CFF2.** An interpreter reads each glyph's charstring, a list of
+drawing operators:
 
 | Limit | Value |
 |---|---|
@@ -322,9 +323,10 @@ and y coordinates. A composite glyph places other glyphs, its components:
 | Operators and operands per glyph, across its subroutine calls | 200.000 (HarfBuzz's `HB_CFF_MAX_OPS`) |
 
 It collects stem hints (`hstem`, `vstem`, `hintmask`) for
-[grid fitting](#grid-fitting) and skips `cntrmask`. It composes accented
-glyphs by `seac`, an old operator that draws a base glyph and an accent. It
-evaluates `blend` against the instance's region scalars.
+[grid fitting](#grid-fitting) and skips `cntrmask`. It composes accented glyphs
+from a base glyph and an accent, which four extra operands of `endchar` name
+(`seac` in Type 1 fonts). It evaluates `blend` against the instance's region
+scalars.
 
 **Variation instances.** A variable face's axes and named instances are in
 `fvar`. An instance turns the caller's coordinates into normalised ones from
