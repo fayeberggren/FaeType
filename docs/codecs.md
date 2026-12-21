@@ -21,8 +21,9 @@ is untrusted.
 | SHA-256 | The golden coverage hashes of the font-corpus tests ([Tests](design.md#tests)) | FIPS 180-4, tested with its published vectors |
 | Adler-32 | zlib streams | Running sums, reduced modulo 65.521 every 5.552 bytes, the most that cannot overflow 32 bits |
 
-Each decoder implements `decompress(input, output) -> Progress`, reporting
-bytes consumed, bytes produced, and completion. Cost O(input + output).
+Each stream decoder's `decompress(input, output)` returns a
+`Result<Progress, Error>` of the bytes consumed, the bytes produced, and
+completion. Cost O(input + output).
 
 | Limit | Value |
 |---|---|

@@ -1395,18 +1395,19 @@ rows count beyond their names:
     `--shaper=fallback`, `variation-selectors.tests`'
     `--not-found-variation-selector-glyph`);
   - the files the suites' own `DISABLED` lists name, the lines for other
-    backends and font backends, fonts FæType rejects, `FeatureVariations`
+    backends, fonts FæType rejects, `FeatureVariations`
     1.1's lookup variations, which OpenType 1.9 does not define, lines whose
     run starts with a mark that `hb-shape` shapes without `--bot`, where
     FæType treats the run as starting its paragraph, unless the Indic, Khmer,
-    or Myanmar shaper gives that mark a dotted circle anyway as the start of a broken cluster,
-    lines that remove
-    default-ignorables present in their input, and the lines of shapers not
-    built yet.
+    or Myanmar shaper or the Universal Shaping Engine gives that mark a dotted
+    circle anyway as the start of a broken cluster, lines that remove
+    default-ignorables present in their input, and the extents of colour
+    glyphs.
 
   FæType shapes in font units, and lines at a `--font-size` take HarfBuzz's
-  16.16 scaling of the result, except those of varied faces with `GPOS`,
-  whose deltas HarfBuzz rounds at the scaled size.
+  16.16 scaling of the result, except lines with a size per axis or a
+  negative one, and those of varied faces with `GPOS`, whose deltas HarfBuzz
+  rounds at the scaled size, which are excluded.
 - **Outlines and variations against a reference:** every glyph of HarfBuzz's
   API test fonts and of the test fonts in `tests/fonts/`, at the default
   location, each named instance, and each axis's extremes, against
