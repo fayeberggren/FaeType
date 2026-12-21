@@ -1135,6 +1135,29 @@ fn hangul_jamo_take_their_features_when_not_composed() {
 }
 
 #[test]
+fn hangul_tone_marks_take_one_dotted_circle() {
+    let face = face(&[]);
+    let circle = (49, i32::from(advance(49)));
+    let shaped = |text: &str| -> Vec<(u16, i32)> {
+        run_in(&face, text, Script::Hangul, "", &[])
+            .iter()
+            .map(|g| (g.0, g.2))
+            .collect()
+    };
+    // The tone mark, unmapped here, goes before its base: the circle a
+    // text that starts with a mark gets, one in the text, or its own.
+    // The circle is a base, so it keeps its advance, and the tone mark
+    // its own, unless it is placed as a mark of the letter before it.
+    let tone = |advance: i32| (0, advance);
+    assert_eq!(shaped("\u{302E}"), [tone(advance(0).into()), circle]);
+    assert_eq!(
+        shaped("\u{25CC}\u{302E}"),
+        [tone(advance(0).into()), circle]
+    );
+    assert_eq!(shaped("a\u{302E}")[1..], [tone(0), circle]);
+}
+
+#[test]
 fn an_empty_run_shapes_to_nothing() {
     let face = face(&[]);
     assert!(run(&face, "", &[]).is_empty());

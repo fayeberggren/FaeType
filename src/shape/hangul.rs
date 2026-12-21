@@ -9,6 +9,7 @@ use crate::face::{FaceInstance, Scratch};
 use super::buffer::Buffer;
 use super::normalize::nominal;
 use super::plan::Plan;
+use super::unicode;
 
 const L_BASE: u32 = 0x1100;
 const V_BASE: u32 = 0x1161;
@@ -19,6 +20,8 @@ const T_COUNT: u32 = 28;
 const S_BASE: u32 = 0xAC00;
 const N_COUNT: u32 = V_COUNT * T_COUNT;
 const S_COUNT: u32 = L_COUNT * N_COUNT;
+
+const DOTTED_CIRCLE: u32 = 0x25CC;
 
 /// The jamo feature kinds a glyph's `shaper` field holds.
 pub const LJMO: u8 = 1;
@@ -58,7 +61,8 @@ fn is_tone(u: u32) -> bool {
 }
 
 /// Composes and decomposes the run's syllables by what the font covers,
-/// before normalization. O(n).
+/// before normalization, and gives a tone mark after neither a syllable
+/// nor a dotted circle a dotted circle of its own. O(n).
 pub fn preprocess(instance: &FaceInstance, scratch: &mut Scratch, buffer: &mut Buffer) {
     let face = instance.face();
     let has = |u: u32| nominal(face, u).is_some();
@@ -82,13 +86,21 @@ pub fn preprocess(instance: &FaceInstance, scratch: &mut Scratch, buffer: &mut B
                     let out = buffer.out_info_mut();
                     out[start..=end].rotate_right(1);
                 }
-            } else if has(0x25CC) {
-                let chars = if zero_width(scratch, u) {
-                    [0x25CC, u]
+            } else if has(DOTTED_CIRCLE) {
+                let (chars, after) = if zero_width(scratch, u) {
+                    ([DOTTED_CIRCLE, u], 2)
                 } else {
-                    [u, 0x25CC]
+                    ([u, DOTTED_CIRCLE], 1)
                 };
                 buffer.replace_chars(1, &chars);
+                if !buffer.successful {
+                    break;
+                }
+                // The circle copied the mark's properties.
+                let mut flags = buffer.scratch;
+                let circle = buffer.out_len - after;
+                unicode::set_props(&mut buffer.out_info_mut()[circle], &mut flags);
+                buffer.scratch = flags;
             } else {
                 buffer.next_glyph();
             }
@@ -183,6 +195,9 @@ pub fn preprocess(instance: &FaceInstance, scratch: &mut Scratch, buffer: &mut B
             if has_glyph {
                 end = start + 1;
             }
+        } else if u == DOTTED_CIRCLE {
+            // Already a base for a tone mark.
+            end = start + 1;
         }
         buffer.next_glyph();
     }
