@@ -189,8 +189,9 @@ fn position_around_base(
         return;
     };
     base_extents.y_bearing = (base_extents.y_bearing).saturating_add(buffer.pos[base].y_offset);
-    // The advance, not the ink, places marks horizontally.
-    base_extents.x_bearing = 0;
+    // The advance from the base's own offset, not the ink, places marks
+    // horizontally.
+    base_extents.x_bearing = buffer.pos[base].x_offset;
     base_extents.width = font.advance(base_glyph);
     let lig_id = buffer.info[base].lig_id();
     let components = i32::from(buffer.info[base].lig_num_comps());

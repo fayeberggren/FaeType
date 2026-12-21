@@ -973,6 +973,16 @@ fn marks_without_gpos_are_placed_by_fallback() {
 }
 
 #[test]
+fn marks_without_gpos_follow_their_kerned_base() {
+    // Kerning moves 'v' 20 units left and takes as much off its advance.
+    let shaped = run(&kern_table_face(), "av\u{301}", &[]);
+    let (base, mark) = (&shaped[1], &shaped[2]);
+    let full_advance = i32::from(advance(22));
+    assert_eq!((base.2, base.3), (full_advance - 20, [-20, 0]));
+    assert_eq!(mark.3[0], -20 + (full_advance - 100) / 2 - base.2);
+}
+
+#[test]
 fn marks_without_gpos_pile_up_to_the_greatest_position() {
     // Each mark is 65.534 units tall and sits a gap of 62 above the one
     // before, so the pile passes 2³¹ units within 32.800 marks.
