@@ -1312,11 +1312,10 @@ own build, here CachyOS's glibc 2.44 for x86-64-v4: its string, memory,
 allocation, and maths functions run the same AVX-512 code at both levels, as
 Rust's precompiled standard library runs its x86-64 baseline code; on
 AArch64 it is Debian 13's glibc 2.41, on the Cortex-A76 cores of an RK3588S.
-The release profile compiles the crate as one codegen unit, so that a row's
-count no longer depends on which unit rustc's partition puts its code in:
-with the default 16 units, commits that left a row's code alone moved it by
-up to 16 %. The counts hold for the Rust toolchain and C library that
-measured them. `tests/data/budgets.txt` holds each row's result per CPU
+The release profile compiles the crate as one codegen unit: with the default
+16, an edit elsewhere in the crate moves a row's count by up to 16 %. The
+counts hold only for the Rust toolchain and C library that
+`tests/data/budgets.txt` names. `tests/data/budgets.txt` holds each row's result per CPU
 level, with the CPU features outside the level by which a generic glibc
 picks its string and memory code (AVX-512 and ERMS on x86-64, SVE on
 AArch64), and binds only runs with the same features; on AArch64, glibc
@@ -1326,10 +1325,10 @@ its file value by more than
 2 % or 5 instructions of its unit, whichever is more, or passes its ceiling
 for the level, unless the file marks the row `over` at that level: a known
 excess, which each run reports and still gates on its file value. 2 % is over
-four times the most a row of a thousand instructions or more has moved
-between runs and across builds of commits that changed little or none of its
-code (0,44 %); 5 instructions are over the most a row under a thousand
-instructions has moved so, 3 for the re-break. A result more than 5 %
+four times the most that a row of a thousand instructions or more moves
+between runs, and between builds that change little or none of its code
+(0,44 %); 5 instructions are over the most that a smaller row moves so (3, the
+re-break). A result more than 5 %
 below its file value is reported, for the file to be lowered. What the
 rows count beyond their names:
 

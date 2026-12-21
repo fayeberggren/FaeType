@@ -21,10 +21,9 @@
 //! unless the operation is cold by definition (the cold scan). Debug
 //! builds, builds for a level the Budgets table does not bind, a counter
 //! the kernel refuses or multiplexes, and absent data print "not run" and
-//! pass. The counts hold for the release profile's single codegen unit
-//! (`Cargo.toml`), in which they no longer depend on which unit rustc's
-//! partition puts the measured code in, and for the Rust toolchain and C
-//! library that measured them.
+//! pass. The counts hold only for the release profile's single codegen
+//! unit (`Cargo.toml`) and for the Rust toolchain and C library that
+//! measured them.
 
 #[path = "../common/mod.rs"]
 mod common;
