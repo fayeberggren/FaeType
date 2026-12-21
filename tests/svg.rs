@@ -326,8 +326,8 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
     ),
     (
         "resvg samples pattern tiles at the nearest texel, moving their content up to half a \
-         pixel; the renderer draws the tile content at its exact position",
-        Some(191),
+         pixel; the renderer interpolates between texels, which keeps it in place",
+        Some(128),
         &[
             "paint-servers/pattern/fractional-tile-size",
             "paint-servers/pattern/out-of-order-referencing",
@@ -336,7 +336,6 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
             "paint-servers/pattern/patternUnits=objectBoundingBox-with-percent",
             "paint-servers/pattern/patternUnits=objectBoundingBox",
             "paint-servers/pattern/patternUnits=userSpaceOnUse-with-percent",
-            "paint-servers/pattern/transform-and-patternTransform",
             "paint-servers/pattern/with-x-and-y",
         ],
     ),

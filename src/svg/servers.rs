@@ -367,23 +367,14 @@ impl Compiler<'_> {
         if !self.enter(node)? {
             return Ok(Server::Nothing);
         }
-        // Under a transform that only scales and moves, the tile's texels
-        // are placed on the device grid: its content draws moved by the
-        // fraction of a pixel its corner falls at, wrapped around the tile.
-        let (corner_x, corner_y) = (m[0] * tx + m[2] * ty + m[4], m[1] * tx + m[3] * ty + m[5]);
-        let aligned = m[1] == 0.0 && m[2] == 0.0 && m[0] > 0.0 && m[3] > 0.0;
-        let (shift_x, shift_y) = if aligned {
-            (
-                (corner_x - corner_x.floor()) * iw / (m[0] * tw),
-                (corner_y - corner_y.floor()) * ih / (m[3] * th),
-            )
-        } else {
-            (0.0, 0.0)
-        };
         let to_image = [iw / tw, 0.0, 0.0, ih / th, 0.0, 0.0];
         let viewport = match view_box {
             Some(b) => [b[2], b[3]],
             None => state.viewport,
+        };
+        let tile_state = State {
+            transform: multiply(&to_image, &content),
+            viewport,
         };
         let pattern_style = self.tree_style(children_of);
         let compiled = self.separately(|c| {
@@ -395,37 +386,7 @@ impl Compiler<'_> {
                     filter: None,
                 }))?;
             }
-            let xs: &[f64] = if shift_x > 0.0 { &[0.0, -1.0] } else { &[0.0] };
-            let ys: &[f64] = if shift_y > 0.0 { &[0.0, -1.0] } else { &[0.0] };
-            let wrapped = xs.len() * ys.len() > 1;
-            for &wrap_y in ys {
-                for &wrap_x in xs {
-                    let (dx, dy) = (shift_x + wrap_x * iw, shift_y + wrap_y * ih);
-                    let tile_state = State {
-                        transform: multiply(
-                            &[1.0, 0.0, 0.0, 1.0, dx, dy],
-                            &multiply(&to_image, &content),
-                        ),
-                        viewport,
-                    };
-                    // Each copy is clipped to its tile; the copies cover
-                    // disjoint pixel fractions, so they add.
-                    if wrapped {
-                        let tile =
-                            super::render::rectangle([dx, dy, dx + iw, dy + ih], &IDENTITY).0;
-                        c.emit(Op::Push(Group {
-                            opacity: 1.0,
-                            mode: Mode::Plus,
-                            clip: Some(tile),
-                            filter: None,
-                        }))?;
-                    }
-                    c.children(children_of, &pattern_style, &tile_state)?;
-                    if wrapped {
-                        c.emit(Op::Pop)?;
-                    }
-                }
-            }
+            c.children(children_of, &pattern_style, &tile_state)?;
             if opacity < 1.0 {
                 c.emit(Op::Pop)?;
             }
@@ -444,18 +405,7 @@ impl Compiler<'_> {
         if self.image_bytes > paint::MEMORY {
             return Err(Error::Paint(paint::Error::Memory));
         }
-        let transform = if aligned {
-            [
-                m[0] * tw / iw,
-                0.0,
-                0.0,
-                m[3] * th / ih,
-                corner_x.floor(),
-                corner_y.floor(),
-            ]
-        } else {
-            multiply(&m, &[tw / iw, 0.0, 0.0, th / ih, tx, ty])
-        };
+        let transform = multiply(&m, &[tw / iw, 0.0, 0.0, th / ih, tx, ty]);
         Ok(Server::Paint(paint::Paint::Image(ImagePaint {
             image: Arc::new(image),
             transform,

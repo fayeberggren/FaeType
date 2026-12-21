@@ -348,6 +348,24 @@ fn paints_gradients_and_patterns() {
 }
 
 #[test]
+fn pattern_tiles_meet_without_seams_between_pixels() {
+    let p = draw(
+        &doc(
+            r##"<pattern id="p" patternUnits="userSpaceOnUse" width="5" height="5">
+                 <rect width="5" height="5" fill="#00ff00"/></pattern>
+               <rect width="20" height="20" fill="url(#p)" transform="translate(.5 .25)"/>"##,
+        ),
+        20,
+        20,
+    );
+    for y in 1..20 {
+        for x in 1..20 {
+            assert_eq!(at(&p, x, y), [0, 255, 0, 255], "({x}, {y})");
+        }
+    }
+}
+
+#[test]
 fn composites_opacity_clips_and_masks() {
     let svg = doc(
         r##"<clipPath id="c"><rect width="10" height="20"/><rect x="15" width="5" height="20"/></clipPath>
