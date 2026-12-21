@@ -761,35 +761,58 @@ around the run.
 
 ## Math table
 
-`MathTable<'a>`, from `FaceInstance::math(size)`, at an instance and a size in
-device pixels per em, is a bounds-checked view of
-`MATH` for a caller's math layout, which applies TeX's rules with every
-dimension taken from it.
+A math font's `MATH` table gives the distances and glyph forms that formulas
+need. `MathTable<'a>`, from `FaceInstance::math(size)`, is a bounds-checked
+view of it at an instance and a size in device pixels per em. FæType does not
+lay out formulas. A caller's math layout does, by TeX's rules, and takes every
+dimension from this table.
 
 | Subtable | Accessors |
 |---|---|
-| `MathConstants` | All 56 constants: three percentages, unscaled (the two script scale-downs and the radical degree's bottom raise), and 53 lengths (axis height, fraction, radical, stack, sub- and superscript, limits, accent, overbar and underbar values), scaled by size / units per em, unrounded, with hinting device deltas at the size rounded to whole pixels per em, converted as `GPOS`'s are, and VariationIndex deltas from `GDEF`'s item variation store, as fontTools and HarfBuzz read `MATH`'s |
-| `MathGlyphInfo` | Italic correction, top accent attachment (default: half the advance the caller passes), extended-shape coverage, and math kerning: the four corner kern lists with correction heights, `kern_at(glyph, corner, height)` by binary search over the heights |
-| `MathVariants` | `min_connector_overlap`; vertical and horizontal glyph constructions: size variants with advances, and glyph assemblies (parts with start and end connector lengths, full advance, extender flag) |
+| `MathConstants` | All 56 constants (below) |
+| `MathGlyphInfo` | The italic correction (the space a slanted glyph needs after it); the top accent attachment, by default half the advance that the caller passes; the coverage of extended shapes; and math kerning. A glyph has a kern list with correction heights for each of its four corners, and `kern_at(glyph, corner, height)` searches the heights in it by halving |
+| `MathVariants` | `min_connector_overlap`, and the vertical and horizontal constructions of a glyph: size variants with their advances, and assemblies. An assembly builds a large glyph from parts, each with its start and end connector lengths, its full advance, and a flag when it is an extender, a part that repeats |
 
-`stretch(glyph, axis, target) -> Stretched` returns the first size variant
-whose advance reaches `target`. Otherwise, when the construction has an
-assembly of at most 64 parts, it returns the assembly with the fewest extender
-repetitions whose maximal length (every joint overlapped by
-`min_connector_overlap`) reaches `target`. Each joint starts from its
-connectors' full overlap, the shorter connector, and all shrink by the same
-amount, each stopping at `min_connector_overlap`, until the length equals
-`target`, as the OpenType MATH chapter builds assemblies; where the connectors
-cannot overlap enough, the length stays above `target`. MathML Core's single
-uniform overlap gives other lengths where joints' connectors differ.
-Extenders repeat at most 1.000 times, and an assembly at that cap may fall
-short of `target`; an assembly that no extender lengthens serves only targets
-it reaches. Otherwise it returns the largest variant, and `Unchanged` for a
-glyph without a construction, for a construction with neither a variant nor a
-usable assembly, and for a NaN target. O(log constructions + variants + parts²);
-walking the assembly's glyphs, O(parts × repetitions). Script-style
-alternates come from shaping with the `ssty` feature, and dotless bases for
-accents from `dtls`, both through the ordinary shaping path.
+The constants are:
+
+- three percentages, unscaled: the two script scale-downs and the raise of a
+  radical's degree;
+- 53 lengths: the axis height, which operators and fraction bars are centred
+  on, and the values for fractions, radicals, stacks, sub- and superscripts,
+  limits, accents, overbars, and underbars.
+
+A length is scaled by size / units per em, unrounded. It includes its hinting
+device deltas at the size rounded to whole pixels per em, converted as those
+of `GPOS` are, and its VariationIndex deltas from the item variation store of
+`GDEF`, as fontTools and HarfBuzz read `MATH`'s.
+
+**Stretching.** `stretch(glyph, axis, target) -> Stretched` finds a form of a
+glyph, such as a bracket, that is `target` long. It returns the first of these
+that exists:
+
+1. The first size variant whose advance reaches `target`.
+2. The assembly, when it has at most 64 parts. It takes the fewest
+   repetitions of its extenders whose maximal length, with every joint
+   overlapped by `min_connector_overlap`, reaches `target`. Extenders repeat at
+   most 1.000 times, so an assembly at that cap may fall short of `target`. An
+   assembly that no extender lengthens serves only the targets it reaches.
+3. The largest variant.
+4. `Unchanged`: for a glyph without a construction, for a construction with
+   neither a variant nor a usable assembly, and for a NaN target.
+
+An assembly shrinks to its target as the OpenType `MATH` chapter builds
+assemblies. Each joint starts from its connectors' full overlap, the length of
+the shorter connector. All shrink by the same amount, each stopping at
+`min_connector_overlap`, until the length equals `target`. Where the connectors
+cannot overlap enough, the length stays above `target`. MathML Core uses one
+overlap for all joints, which gives other lengths where the connectors differ.
+
+`stretch` takes O(log constructions + variants + parts²), and walking the
+assembly's glyphs O(parts × repetitions).
+
+The smaller forms of script-size letters come from shaping with the `ssty`
+feature, and dotless bases for accents from `dtls`, both through ordinary
+shaping.
 
 ## Paragraph layout
 
