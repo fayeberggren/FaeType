@@ -13,11 +13,18 @@
 //!
 //! [`tables`] decodes only the tables a caller names of a WOFF or WOFF2
 //! face, listing the others with their lengths: WOFF inflates only those,
-//! and WOFF2 runs its Brotli stream only as far as the last of them ends
-//! and rebuilds a transformed `glyf` and `loca` only for those tables or
-//! a transformed `hmtx`. The directory's checks, and those of what is
-//! decoded, are made as for the whole face, but for WOFF2's limit on the
-//! size of the sfnt the whole face makes, which only [`open`] builds.
+//! and WOFF2 runs its Brotli stream only as far as the last table read for
+//! them ends and rebuilds a transformed `glyf` and `loca` only for those
+//! tables or a transformed `hmtx`. The directory's checks, and those of
+//! what is decoded, are made as for the whole face, but for WOFF2's limit
+//! on the size of the sfnt the whole face makes, which only [`open`]
+//! builds.
+//!
+//! A WOFF2 `head` beside a transformed `glyf` always gives the offset size
+//! of the `loca` listed with it: the rebuilt one's, whose offsets take four
+//! bytes when two do not reach the end of `glyf`, or, when it is not
+//! rebuilt, the one the transform states. Asking for `head` thus runs the
+//! stream to that `glyf`'s end.
 
 mod woff2;
 
@@ -105,7 +112,8 @@ pub struct Table<'a> {
     /// transformed `glyf`'s or `loca`'s when rebuilt for another table,
     /// else the `origLength` its directory gives: for WOFF2's transformed
     /// `glyf`, its length in the font before compression, which the rebuilt
-    /// table may differ from (W3C WOFF2, 5.1).
+    /// table may differ from (W3C WOFF2, 5.1), as may a `loca` rebuilt with
+    /// longer offsets.
     pub length: u32,
     pub data: Option<Cow<'a, [u8]>>,
 }
@@ -121,9 +129,9 @@ pub struct Decoded<'a> {
 /// Face `index` of the WOFF or WOFF2 file `data`, with only the tables
 /// `wanted` names decoded and the others listed by tag and length.
 /// O(t × w + t log t) for t tables and w wanted, plus the decoded bytes: WOFF's
-/// wanted tables, and WOFF2's stream up to the last wanted table's end,
-/// with `glyf` and `loca` rebuilt when one of them or a transformed `hmtx`
-/// is wanted.
+/// wanted tables, and WOFF2's stream up to the end of the last table read
+/// for them, a transformed `glyf` for `head` among those, with `glyf` and
+/// `loca` rebuilt when one of them or a transformed `hmtx` is wanted.
 pub fn tables<'a>(data: &'a [u8], index: u32, wanted: &[Tag]) -> Result<Decoded<'a>> {
     let wanted = |tag: Tag| wanted.contains(&tag);
     match format(data)? {

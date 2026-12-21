@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use super::super::tables::glyf::{
     ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE, Y_SHORT,
 };
-use super::super::tables::{Error, Reader, Result, Tag, slice};
+use super::super::tables::{Error, Reader, Result, Tag, slice, u16_at};
 use super::{Decoded, Table};
 use crate::compress::{Brotli, Limits};
 
@@ -29,6 +29,7 @@ const GLYF: Tag = Tag::new(b"glyf");
 const LOCA: Tag = Tag::new(b"loca");
 const HMTX: Tag = Tag::new(b"hmtx");
 const HHEA: Tag = Tag::new(b"hhea");
+const HEAD: Tag = Tag::new(b"head");
 
 /// A UIntBase128: up to five bytes of seven bits, most significant first,
 /// without leading zeros or overflow. O(1).
@@ -160,12 +161,14 @@ pub fn faces(data: &[u8]) -> Result<u32> {
 
 /// Face `index` of a WOFF2 file, the tables `wanted` holds decoded: the
 /// Brotli stream runs only as far as the last of them ends, or the last
-/// table rebuilding them reads, unless every table of the file is wanted,
-/// and a transformed `glyf` and `loca` are rebuilt only when one of them
-/// is wanted or a transformed `hmtx` is, whose side bearings they give. A
-/// stream run to its declared end must end there, and one run part way
-/// must not. O(t log t + output bytes) for t tables, calling `wanted` per
-/// table.
+/// table read for them, unless every table of the file is wanted, and a
+/// transformed `glyf` and `loca` are rebuilt only when one of them is
+/// wanted or a transformed `hmtx` is, whose side bearings they give. With
+/// a transformed `glyf`, `head`'s `indexToLocFormat` is the offset size of
+/// the `loca` rebuilt, or else the one the transform states, so `head`
+/// runs the stream to that `glyf`'s end. A stream run to its declared end
+/// must end there, and one run part way must not. O(t log t + output
+/// bytes) for t tables, calling `wanted` per table.
 pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'static>> {
     let header = header(data)?;
     let (flavor, indices) = header
@@ -221,7 +224,7 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
             end = end.max(end_of(index));
         }
     }
-    if let (Some(glyf), true) = (glyf, rebuild) {
+    if let (Some(glyf), true) = (glyf, rebuild || wanted(HEAD)) {
         end = end.max(end_of(glyf));
     }
     // Every table of the file wanted, as for a whole face, runs the stream
@@ -241,12 +244,18 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
     let mut tables: Vec<Table> = Vec::with_capacity(indices.len());
     // The x minimum of each glyph, for an hmtx transform.
     let mut x_mins = Vec::new();
+    // Whether loca's offsets take four bytes, for head.
+    let mut long = match glyf {
+        Some(glyf) if wanted(HEAD) => Some(long_offsets(table(glyf))?),
+        _ => None,
+    };
     if let (Some(glyf), Some(loca)) = (glyf, loca) {
         let mut rebuilt = [None, None];
         if rebuild {
-            let (glyf_data, loca_data, mins) = reconstruct_glyf(table(glyf), entry(loca).original)?;
-            rebuilt = [Some(glyf_data), Some(loca_data)];
-            x_mins = mins;
+            let pair = reconstruct_glyf(table(glyf), entry(loca).original)?;
+            rebuilt = [Some(pair.glyf), Some(pair.loca)];
+            x_mins = pair.x_mins;
+            long = Some(pair.long);
         }
         for ((tag, index), data) in [(GLYF, glyf), (LOCA, loca)].into_iter().zip(rebuilt) {
             tables.push(Table {
@@ -272,7 +281,11 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
                 entry.original,
             )?)
         } else {
-            Some(table(index).to_vec())
+            let mut data = table(index).to_vec();
+            if let (HEAD, Some(long), Some(format)) = (entry.tag, long, data.get_mut(50..52)) {
+                format.copy_from_slice(&u16::from(long).to_be_bytes());
+            }
+            Some(data)
         };
         tables.push(Table {
             tag: entry.tag,
@@ -302,18 +315,42 @@ struct Streams<'a> {
     overlap: Option<&'a [u8]>,
 }
 
-/// Rebuilds `glyf` and `loca`, the latter `loca_length` bytes long, from
-/// the transformed `glyf`, and each glyph's x minimum. O(output bytes).
-fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<(Vec<u8>, Vec<u8>, Vec<i16>)> {
+/// A `glyf` and `loca` rebuilt from their transform.
+struct Rebuilt {
+    glyf: Vec<u8>,
+    loca: Vec<u8>,
+    /// Whether `loca`'s offsets take four bytes.
+    long: bool,
+    /// Each glyph's x minimum.
+    x_mins: Vec<i16>,
+}
+
+/// The longest `glyf` that two-byte `loca` offsets, which count pairs of
+/// bytes, reach the end of.
+const SHORT_LOCA: usize = 2 * 0xffff;
+
+/// Whether the transformed `glyf` in `data` states four-byte `loca`
+/// offsets. O(1).
+fn long_offsets(data: &[u8]) -> Result<bool> {
+    match u16_at(data, 6)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Malformed("WOFF2 glyf index format")),
+    }
+}
+
+/// Rebuilds the transformed `glyf` in `data` and its `loca`, `loca_length`
+/// bytes long before compression. `loca`'s offsets take the size the
+/// transform states, as W3C WOFF2, 5.3, requires, or four bytes when two
+/// do not reach the end of the rebuilt `glyf`, whose flags an encoder may
+/// have packed tighter. O(output bytes).
+fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<Rebuilt> {
+    let long = long_offsets(data)?;
     let mut reader = Reader::new(data);
     reader.skip(2)?;
     let options = reader.u16()?;
     let glyphs = usize::from(reader.u16()?);
-    let long = match reader.u16()? {
-        0 => false,
-        1 => true,
-        _ => return Err(Error::Malformed("WOFF2 glyf index format")),
-    };
+    reader.skip(2)?;
     let mut sizes = [0usize; 7];
     for size in &mut sizes {
         *size = reader.u32()? as usize;
@@ -374,11 +411,11 @@ fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<(Vec<u8>, Vec<u8>, 
         return Err(Error::Limit("decoded font size"));
     }
     let mut glyf = Vec::with_capacity(bound as usize);
-    let mut loca = Vec::with_capacity(loca_length as usize);
+    let mut offsets = Vec::with_capacity(glyphs + 1);
     let mut x_mins = Vec::with_capacity(glyphs);
     let mut points = Points::default();
     for glyph in 0..glyphs {
-        offset(&mut loca, glyf.len(), long)?;
+        offsets.push(glyf.len() as u32);
         let x_min = rebuild_glyph(&mut streams, glyph, &mut glyf, &mut points)?;
         x_mins.push(x_min);
         // A short loca holds half of each offset.
@@ -387,21 +424,20 @@ fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<(Vec<u8>, Vec<u8>, 
             return Err(Error::Malformed("WOFF2 glyf past its bound"));
         }
     }
-    offset(&mut loca, glyf.len(), long)?;
-    Ok((glyf, loca, x_mins))
-}
-
-/// Appends a `loca` offset of `at` bytes.
-fn offset(loca: &mut Vec<u8>, at: usize, long: bool) -> Result<()> {
-    if long {
-        loca.extend((at as u32).to_be_bytes());
+    offsets.push(glyf.len() as u32);
+    let long = long || glyf.len() > SHORT_LOCA;
+    let loca = if long {
+        offsets.iter().flat_map(|at| at.to_be_bytes()).collect()
     } else {
-        if at / 2 > 0xffff {
-            return Err(Error::Malformed("WOFF2 glyf past a short loca"));
-        }
-        loca.extend(((at / 2) as u16).to_be_bytes());
-    }
-    Ok(())
+        let halves = offsets.iter().map(|at| (at / 2) as u16);
+        halves.flat_map(u16::to_be_bytes).collect()
+    };
+    Ok(Rebuilt {
+        glyf,
+        loca,
+        long,
+        x_mins,
+    })
 }
 
 /// Whether bit `index` of a bitmap, most significant bit first, is set.
@@ -663,8 +699,9 @@ mod tests {
 
     use super::super::super::face::{Face, FaceInstance, Scratch};
     use super::super::super::outline::{IDENTITY, glyf::tests::simple_glyph};
+    use super::super::super::tables::metrics::{Head, Metrics};
     use super::super::super::tables::tests::{Bytes, sfnt};
-    use super::super::super::tables::{Directory, Font, glyf, metrics::Metrics};
+    use super::super::super::tables::{Directory, Font, glyf};
     use super::*;
 
     /// A Brotli stream holding `data` in uncompressed meta-blocks, then an
@@ -868,8 +905,9 @@ mod tests {
     }
 
     /// A face of `glyphs` glyphs, each [`many_points`] in one contour, as
-    /// a WOFF2 file that states a short `loca` and as an sfnt.
-    fn large_face(glyphs: usize) -> [Vec<u8>; 2] {
+    /// a WOFF2 file whose transformed `glyf` states `stated` as its
+    /// `indexFormat` and whose `head` gives `head`, and as an sfnt.
+    fn large_face(glyphs: usize, stated: u16, head: u8) -> [Vec<u8>; 2] {
         let points = many_points();
         let mut last = (0, 0);
         let deltas: Vec<_> = (points.iter())
@@ -879,7 +917,7 @@ mod tests {
             })
             .collect();
         // As many bytes of instructions as `simple_glyph` gives.
-        let glyf = contour_glyphs(0, &vec![(&deltas[..], 2); glyphs]);
+        let glyf = contour_glyphs(stated, &vec![(&deltas[..], 2); glyphs]);
         let head_of = |format: u8| {
             let mut head = vec![0; 54];
             head[18..20].copy_from_slice(&1000u16.to_be_bytes());
@@ -890,10 +928,11 @@ mod tests {
         hhea[35] = 1;
         let hmtx = vec![0; 4 + 2 * (glyphs - 1)];
         let maxp = vec![0, 0, 0x50, 0, 0, glyphs as u8];
+        let loca_length = (glyphs + 1) * if stated == 0 { 2 } else { 4 };
         let file = woff2(&[
             (10, None, 0, glyf),
-            (11, None, 2 * (glyphs as u32 + 1), vec![]),
-            (1, None, 54, head_of(0)),
+            (11, None, loca_length as u32, vec![]),
+            (1, None, 54, head_of(head)),
             (2, None, 36, hhea.clone()),
             (3, None, hmtx.len() as u32, hmtx.clone()),
             (4, None, 6, maxp.clone()),
@@ -940,7 +979,7 @@ mod tests {
 
     #[test]
     fn packs_glyphs_that_a_short_loca_reaches_only_packed() {
-        let files = large_face(8);
+        let files = large_face(8, 0, 0);
         assert!(draw_alike(&files));
         let face = super::super::open(&files[0], 0).unwrap();
         let directory = Directory::parse(&face.data, 0).unwrap();
@@ -953,7 +992,50 @@ mod tests {
         // A header, an end point, an instruction length, a flag, two words,
         // and a byte of padding.
         let glyf = contour_glyphs(0, &[(&[(300, 300, true)], 0)]);
-        assert_eq!(reconstruct_glyf(&glyf, 4).unwrap().0.len(), 20);
+        assert_eq!(reconstruct_glyf(&glyf, 4).unwrap().glyf.len(), 20);
+    }
+
+    #[test]
+    fn gives_loca_four_byte_offsets_only_past_the_reach_of_two() {
+        // Each glyph takes 15 bytes and its instructions, and the first is
+        // padded to 65.536 bytes.
+        for (last, end, long) in [(65_519, 131_070, false), (65_521, 131_072, true)] {
+            let point = &[(0, 0, true)][..];
+            let glyf = contour_glyphs(0, &[(point, 65_521), (point, last)]);
+            let rebuilt = reconstruct_glyf(&glyf, 6).unwrap();
+            assert_eq!((rebuilt.glyf.len(), rebuilt.long), (end, long));
+            let loca = glyf::Loca::new(&rebuilt.loca, long, 2).unwrap();
+            assert_eq!(loca.range(1), Ok(65_536..end));
+        }
+    }
+
+    #[test]
+    fn head_gives_the_offset_size_of_the_loca_beside_it() {
+        // Glyphs, the indexFormat the transform states, head's own, and the
+        // rebuilt loca's: as stated, whatever head gave, unless two-byte
+        // offsets do not reach every glyph.
+        for (glyphs, stated, head, long) in [
+            (8, 0, 0, false),
+            (8, 0, 1, false),
+            (8, 1, 0, true),
+            (8, 1, 1, true),
+            (9, 0, 0, true),
+            (9, 0, 1, true),
+            (9, 1, 0, true),
+        ] {
+            let files = large_face(glyphs, stated, head);
+            assert!(draw_alike(&files), "{glyphs} glyphs, {stated}, {head}");
+            let format = |wanted: &[Tag]| {
+                let face = super::super::tables(&files[0], 0, wanted).unwrap();
+                let table = |tag| face.tables.iter().find(|table| table.tag == tag).unwrap();
+                let head = Head::parse(table(HEAD).data.as_deref().unwrap()).unwrap();
+                (head.long_loca, table(LOCA).length as usize)
+            };
+            let entries = |long| (long, (glyphs + 1) * if long { 4 } else { 2 });
+            assert_eq!(format(&[HEAD, GLYF]), entries(long));
+            // Without glyf rebuilt, head and loca's length are as stated.
+            assert_eq!(format(&[HEAD]), entries(stated != 0));
+        }
     }
 
     #[test]

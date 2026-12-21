@@ -242,7 +242,9 @@ const PARTS: [&[&[u8; 4]]; 2] = [
 /// face's tables, of two with one tag the first, each but `glyf`, which a
 /// WOFF2 transform may rebuild at another length, at the whole face's
 /// length, and giving each table asked for as the whole face holds it and
-/// no other. O(output bytes × parts).
+/// no other. The seeds' `glyf` tables stay well within a short `loca`'s
+/// reach, past which the whole face's `loca` takes longer offsets than a
+/// part lists, as its `head` then says. O(output bytes × parts).
 fn check_parts(data: &[u8], index: u32) -> Result<(), String> {
     let Ok(whole) = container::open(data, index) else {
         return Ok(());
