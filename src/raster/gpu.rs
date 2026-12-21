@@ -477,10 +477,9 @@ fn walk_cells(b: &mut Builder, walk: &WalkValues, cells: &Buffer<i32>) {
 /// The coverage of 16.16 winding `sum`, folded for even-odd, else at most
 /// one, as [`super::fill`] gives it.
 fn fill(sum: I32, even_odd: Bool) -> I32 {
-    let magnitude = sum.abs();
-    let folded = magnitude & (2 * FULL - 1);
+    let folded = sum.abs() & (2 * FULL - 1);
     let even = select(folded.gt(FULL), 2 * FULL - folded, folded);
-    select(even_odd, even, magnitude.min(FULL))
+    select(even_odd, even, sum.max(-FULL).min(FULL).abs())
 }
 
 /// The resolution kernel. O(1): the kernel is fixed.

@@ -24,7 +24,8 @@
 //!
 //! Resolution takes each row's prefix sum from the winding left of the
 //! job, folds it by the fill rule, and scales it to 8 bits, averaging each
-//! 4 × 4 block of a supersampled job first.
+//! 4 × 4 block of a supersampled job first. Cells and sums are 32 bits and
+//! wrap, so a winding counts by its remainder modulo 65.536.
 
 pub mod gpu;
 
@@ -1067,7 +1068,8 @@ impl Row {
 fn add_cell(cells: &mut [i32], columns: i32, at: i32, col: i32, value: i32) {
     let col = col.max(0);
     if col < columns {
-        cells[(at + col) as usize] += value;
+        let cell = &mut cells[(at + col) as usize];
+        *cell = cell.wrapping_add(value);
     }
 }
 
@@ -1077,9 +1079,9 @@ fn add_cell(cells: &mut [i32], columns: i32, at: i32, col: i32, value: i32) {
 #[inline(always)]
 fn add_row_cell(row: &mut [i32], col: i32, value: i32) {
     if let Some(cell) = row.get_mut(col as u32 as usize) {
-        *cell += value;
+        *cell = cell.wrapping_add(value);
     } else if col < 0 {
-        row[0] += value;
+        row[0] = row[0].wrapping_add(value);
     }
 }
 
@@ -1896,11 +1898,10 @@ impl Between {
 /// The coverage of 16.16 winding `sum` under `rule`, in 16.16: at most one
 /// for nonzero, folded for even-odd. O(1).
 pub fn fill(sum: i32, rule: FillRule) -> i32 {
-    let magnitude = sum.abs();
     match rule {
-        FillRule::NonZero => magnitude.min(FULL),
+        FillRule::NonZero => sum.clamp(-FULL, FULL).abs(),
         FillRule::EvenOdd => {
-            let folded = magnitude & (2 * FULL - 1);
+            let folded = sum.wrapping_abs() & (2 * FULL - 1);
             if folded > FULL {
                 2 * FULL - folded
             } else {
@@ -1938,6 +1939,12 @@ pub const ROW_WORDS: usize = 2;
 impl Job {
     fn factor(&self) -> u32 {
         if self.supersample { SUPERSAMPLE } else { 1 }
+    }
+
+    /// The 16.16 sum its rows start from, its winding's, wrapped to 32
+    /// bits. O(1).
+    pub(crate) fn start(&self) -> i32 {
+        self.winding.wrapping_mul(FULL)
     }
 
     /// Accumulation cells per row.
@@ -2441,13 +2448,13 @@ pub fn resolve(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
     let factor = job.factor() as usize;
     let cells_per_row = job.stride() as usize;
     for y in 0..job.height as usize {
-        let mut sums = [job.winding * FULL; SUPERSAMPLE as usize];
+        let mut sums = [job.start(); SUPERSAMPLE as usize];
         for x in 0..job.width as usize {
             let mut total = 0;
             for (sub, sum) in sums.iter_mut().enumerate().take(factor) {
                 let row = (y * factor + sub) * cells_per_row + x * factor;
                 for &cell in &cells[row..row + factor] {
-                    *sum += cell;
+                    *sum = sum.wrapping_add(cell);
                     total += fill(*sum, job.rule);
                 }
             }
@@ -2894,6 +2901,27 @@ pub mod tests {
         assert_eq!(fill(3 * FULL / 2, FillRule::EvenOdd), FULL / 2);
         assert_eq!(fill(-3 * FULL, FillRule::EvenOdd), FULL);
         assert_eq!(fill(-3 * FULL, FillRule::NonZero), FULL);
+    }
+
+    #[test]
+    fn fills_a_winding_whose_sum_wraps() {
+        // 32.768 squares, of which the left halves lie inside the raster
+        // and then past its left side: their sum is 2³¹ or −2³¹.
+        for left in [256, -256] {
+            let mut corners = [[left, 0], [768, 0], [768, 256], [left, 256]];
+            for _ in 0..2 {
+                let lines = polygon(&corners).repeat(1 << 15);
+                let nonzero = rasterize(4, 1, FillRule::NonZero, false, &lines);
+                let outside = if left > 0 { 0 } else { 255 };
+                assert_eq!(nonzero, [outside, 255, 255, 0]);
+                let evenodd = rasterize(4, 1, FillRule::EvenOdd, false, &lines);
+                assert_eq!(evenodd, [0; 4]);
+                corners.reverse();
+            }
+        }
+        for sum in [i32::MIN, i32::MIN + 1, i32::MAX] {
+            assert_eq!(fill(sum, FillRule::NonZero), FULL);
+        }
     }
 
     #[test]

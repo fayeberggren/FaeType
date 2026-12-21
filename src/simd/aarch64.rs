@@ -30,7 +30,7 @@ use std::arch::aarch64::*;
 use std::mem::MaybeUninit;
 
 use super::{LinesBackend, Step, drive_lines, subrows};
-use crate::raster::{FULL, FillRule, Job, Line, UNIT};
+use crate::raster::{FULL, FillRule, Job, Line, UNIT, fill};
 
 /// [`crate::raster::resolve`] in NEON. O(p) for p raster pixels.
 #[target_feature(enable = "neon")]
@@ -59,7 +59,7 @@ pub(super) fn resolve_clearing_neon(job: &Job, cells: &mut [i32], out: &mut [u8]
 /// nonzero. O(p) for p raster pixels.
 #[target_feature(enable = "neon")]
 fn neon_job_clearing<const EVEN_ODD: bool>(job: &Job, cells: &mut [i32], out: &mut [u8]) {
-    let starts = neon_starts::<EVEN_ODD>(job);
+    let starts = neon_starts(job);
     let width = job.width as usize;
     let cells = &mut cells[..width * job.height as usize];
     let out = &mut out[..cells.len()];
@@ -95,17 +95,12 @@ fn neon_rows_clearing<const EVEN_ODD: bool, const STEPS: usize>(
     }
 }
 
-/// The sum `job`'s rows start from, in every lane, and its coverage byte,
-/// in every byte, matching [`crate::raster::resolve`] bit for bit (including
-/// wrapped `i32::MIN`). O(1).
+/// The sum `job`'s rows start from, a multiple of [`FULL`], in every lane,
+/// and its coverage byte, in every byte. O(1).
 #[target_feature(enable = "neon")]
-fn neon_starts<const EVEN_ODD: bool>(job: &Job) -> (int32x4_t, uint8x16_t) {
-    let sum = job.winding * FULL;
-    let filled = if EVEN_ODD {
-        sum & FULL != 0
-    } else {
-        sum != 0 && sum != i32::MIN
-    };
+fn neon_starts(job: &Job) -> (int32x4_t, uint8x16_t) {
+    let sum = job.start();
+    let filled = fill(sum, job.rule) != 0;
     (vdupq_n_s32(sum), vdupq_n_u8(if filled { 255 } else { 0 }))
 }
 
@@ -115,7 +110,7 @@ fn neon_starts<const EVEN_ODD: bool>(job: &Job) -> (int32x4_t, uint8x16_t) {
 /// loops, else each row through [`neon_row`]. O(p) for p raster pixels.
 #[target_feature(enable = "neon")]
 fn neon_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
-    let (start, first) = neon_starts::<EVEN_ODD>(job);
+    let (start, first) = neon_starts(job);
     let (width, height) = (job.width as usize, job.height as usize);
     let cells = &cells[..width * height];
     if stride == width && width.is_multiple_of(16) {
@@ -144,7 +139,7 @@ fn neon_supersampled_job<const EVEN_ODD: bool>(
     out: &mut [u8],
     stride: usize,
 ) {
-    let start = job.winding * FULL;
+    let start = job.start();
     let width = job.width as usize;
     let span = width * 16;
     let mut at = 0;
@@ -302,10 +297,8 @@ fn neon_compute8<const EVEN_ODD: bool>(
 
 /// The coverage bytes of 8 single-sampled `cells` in two vectors, `carry`
 /// holding the row's sum before them in every lane and then the sum after
-/// them: each lane × 255, rounded to nearest at 16 bits, as the reference
-/// scales it, by a rounding narrow shift, which rounds without wrapping
-/// and so keeps the low 16 bits of the reference's shifted wrapping sum.
-/// O(1).
+/// them: each lane × 255, rounded to nearest at 16 bits by a rounding
+/// narrow shift. O(1).
 #[target_feature(enable = "neon")]
 fn neon_coverage<const EVEN_ODD: bool>(cells: [int32x4_t; 2], carry: &mut int32x4_t) -> uint8x8_t {
     let low = neon_fill::<EVEN_ODD>(neon_sums(cells[0], carry));
@@ -425,14 +418,14 @@ fn neon_sums(cells: int32x4_t, carry: &mut int32x4_t) -> int32x4_t {
 /// nonzero. O(1).
 #[target_feature(enable = "neon")]
 fn neon_fill<const EVEN_ODD: bool>(sums: int32x4_t) -> int32x4_t {
-    let magnitude = vabsq_s32(sums);
     if EVEN_ODD {
         // Both are on 0 to 2 × FULL, and the lesser is the reference's
         // fold: 2 × FULL − folded past FULL, folded up to it.
-        let folded = vandq_s32(magnitude, vdupq_n_s32(2 * FULL - 1));
+        let folded = vandq_s32(vabsq_s32(sums), vdupq_n_s32(2 * FULL - 1));
         vminq_s32(folded, vsubq_s32(vdupq_n_s32(2 * FULL), folded))
     } else {
-        vminq_s32(magnitude, vdupq_n_s32(FULL))
+        // The magnitude of `i32::MIN` saturates.
+        vminq_s32(vqabsq_s32(sums), vdupq_n_s32(FULL))
     }
 }
 

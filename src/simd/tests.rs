@@ -161,16 +161,11 @@ fn matches_the_reference_on_fuzzed_strip_jobs() {
     }
 }
 
-/// Sums and products past 32 bits, `abs(i32::MIN)`, coverage outside a
-/// byte, and rows that overlap or coincide, where the reference wraps,
-/// keeps a value's low byte, and lets a later row overwrite an earlier
-/// one, and every kernel must do the same.
+/// Sums past 32 bits, `i32::MIN` among them, and rows that overlap or
+/// coincide, where the reference wraps and lets a later row overwrite an
+/// earlier one, and every kernel must do the same.
 #[test]
-#[cfg_attr(
-    debug_assertions,
-    ignore = "the reference panics on overflow under debug assertions"
-)]
-fn wraps_and_truncates_as_the_reference_does() {
+fn wraps_and_overwrites_as_the_reference_does() {
     let mut random = Random(0x2545_f491_4f6c_dd1d);
     let extremes = [i32::MIN, i32::MAX, 1 << 30, -(1 << 30), FULL, -FULL, 0, 0];
     let windings = [0, 1, -1, 1 << 15, -(1 << 15), i32::MAX, i32::MIN];

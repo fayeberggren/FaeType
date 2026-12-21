@@ -2120,14 +2120,14 @@ value's place in it, and FULL is a wholly covered pixel's sum.
 | Part | How |
 |---|---|
 | Row sums | Each vector takes its inclusive prefix sum by shifted adds, plus the row's sum before it, held in every lane |
-| Nonzero coverage | `min(abs(s), FULL)` |
+| Nonzero coverage | `min(abs(s), FULL)`. The magnitude of −2³¹ is taken as unsigned (x86) or saturated (NEON) |
 | Even-odd coverage | `min(f, 2 FULL − f)` for `f = abs(s) & (2 FULL − 1)`, the reference's fold. The x86 kernels take it as the magnitude of the low 17 bits of `s`, sign-extended |
 | Supersampled row, x86 | Each group of 2 pixels (AVX2) or 1 (SSE4.2) is transposed, so that a vector holds a column of cells, a lane per cell row. Each cell row's sum moves on by one add a column. A pixel's columns are added lane by lane, then its cell rows by horizontal adds |
 | Supersampled row, NEON | The values of the 4 cell rows are added lane by lane, then each pixel's 4 lanes by pairwise adds |
 | Scale to 8 bits | `(v × 255 + (1 << (k − 1))) >> k`, with k = 16, or 20 for a supersampled pixel's 16 values |
-| The scale at k = 16, x86 | An unsigned saturating pack holds each magnitude to 0 to 65.535, and `pavgw(pmulhuw(v, 510), 0)` scales it |
-| The scale at k = 16, NEON | A multiplication by 255 and a rounding narrow shift (`rshrn`), which rounds without wrapping, and so keeps the low 16 bits of the reference's shifted wrapping sum |
-| Packing | Each lane's low byte, which the reference's `as u8` keeps, goes into the row's R8 texels (`pshufb`, `xtn`). The saturating packs of the x86 single-sampled kernels give the same bytes. A row stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
+| The scale at k = 16, x86 | An unsigned saturating pack holds each value to 65.535, and `pavgw(pmulhuw(v, 510), 0)` scales it |
+| The scale at k = 16, NEON | A multiplication by 255 and a rounding narrow shift (`rshrn`) |
+| Packing | Each lane's byte goes into the row's R8 texels (`pshufb`, `xtn`). The saturating packs of the x86 single-sampled kernels give the same bytes. A row stride of 4 × `Job::out_stride` bytes into a zeroed buffer gives the GPU resolve's four texels per `u32` |
 
 **Runs of empty cells.** Cells that are all 0 leave the sum as it was:
 
@@ -2179,11 +2179,11 @@ the lines and work bit-identical.
 | `round_pack_f64x2` | Rounds two `f64` coordinates in raster units (±2³⁰) to the nearest `i32`, ties to even, and packs them into a `u64` | SSE2 (`cvtpd2dq`) on x86-64, NEON (`fcvtns` and `xtn`) on little-endian AArch64, and the IEEE-754 shift by 2⁵² + 2⁵¹ elsewhere |
 | `cff_decode_1b_8` | Decodes up to 8 consecutive one-byte CFF and CFF2 integers (`32..=246` → `−107..=107`) into `f32` | AVX2 (8 at once), SSE4.2 (two steps of 4), NEON (8 at once, little-endian AArch64), and a scalar loop elsewhere |
 
-**Exactness.** The kernels use the reference's 32-bit arithmetic, wrapping where
-it wraps, with the additions in another order, which does not change an integer
-sum. The even-odd fold and the single-sampled pack and scale of the x86
-kernels, and NEON's single-sampled scale, differ from the reference's in form
-only. They give its byte for every 32-bit sum.
+**Exactness.** The kernels use the reference's 32-bit arithmetic, with the
+additions in another order, which does not change an integer sum. The sums wrap,
+so a winding counts by its remainder modulo 65.536. The kernels' folds and
+single-sampled scales differ from the reference's in form only. They give its
+byte for every 32-bit sum.
 
 **Cost.** Retired instructions per pixel resolved, over the 62 letters and
 digits of Comic Neue Regular under nonzero, each glyph's raster from its pen at

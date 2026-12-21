@@ -4,9 +4,9 @@
 //! A single-sampled row's cells are summed 8 at a time, one AVX2 vector or
 //! two SSE4.2 vectors: each vector's inclusive prefix sum by shifted adds,
 //! plus the row's sum before it, held in every lane, which then moves on to
-//! the vector's last sum. Their magnitudes, held to 16 bits by an unsigned
-//! saturating pack, scale to 8 bits by a multiply-high and a rounding
-//! average, and pack to bytes. A row runs 16 cells a step, then 8, then 4
+//! the vector's last sum. Their coverage, held to 16 bits by an unsigned
+//! saturating pack, scales to 8 bits by a multiply-high and a rounding
+//! average, and packs to bytes. A row runs 16 cells a step, then 8, then 4
 //! (SSE4.2), then its last cells, which AVX2 loads masked and SSE4.2 builds
 //! from them, their extra lanes 0 and dropped. A job whose rows fill `out`
 //! without gaps and hold whole steps, as every strip's do, runs its rows
@@ -41,7 +41,7 @@ use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
 use super::{LinesBackend, Step, drive_lines, subrows};
-use crate::raster::{FULL, FillRule, Job, Line, UNIT};
+use crate::raster::{FULL, FillRule, Job, Line, UNIT, fill};
 
 /// [`crate::raster::resolve`] in AVX2. O(p) for p raster pixels.
 #[target_feature(enable = "avx2")]
@@ -66,27 +66,23 @@ pub(super) fn resolve_clearing_avx2(job: &Job, cells: &mut [i32], out: &mut [u8]
     }
 }
 
-/// The coverage byte of a row's starting winding `sum` (a multiple of
-/// [`FULL`]) in every byte of a 128-bit vector, matching
-/// [`crate::raster::resolve`] bit for bit (including wrapped `i32::MIN`).
-/// O(1).
+/// The coverage byte of the sum `job`'s rows start from, a multiple of
+/// [`FULL`], in every byte of a 128-bit vector. O(1).
 #[target_feature(enable = "sse2")]
-fn sse_start_coverage<const EVEN_ODD: bool>(sum: i32) -> __m128i {
-    let filled = if EVEN_ODD {
-        sum & FULL != 0
+fn sse_start_coverage(job: &Job) -> __m128i {
+    _mm_set1_epi8(if fill(job.start(), job.rule) != 0 {
+        -1
     } else {
-        sum != 0 && sum != i32::MIN
-    };
-    _mm_set1_epi8(if filled { -1 } else { 0 })
+        0
+    })
 }
 
 /// [`resolve_clearing_avx2`] under even-odd when `EVEN_ODD`, else nonzero.
 /// O(p) for p raster pixels.
 #[target_feature(enable = "avx2")]
 fn avx2_job_clearing<const EVEN_ODD: bool>(job: &Job, cells: &mut [i32], out: &mut [u8]) {
-    let sum = job.winding * FULL;
-    let start = _mm256_set1_epi32(sum);
-    let first = sse_start_coverage::<EVEN_ODD>(sum);
+    let start = _mm256_set1_epi32(job.start());
+    let first = sse_start_coverage(job);
     let width = job.width as usize;
     let cells = &mut cells[..width * job.height as usize];
     let out = &mut out[..cells.len()];
@@ -129,10 +125,8 @@ fn avx2_rows_clearing<const EVEN_ODD: bool, const STEPS: usize>(
 /// loops, else each row through [`avx2_row`]. O(p) for p raster pixels.
 #[target_feature(enable = "avx2")]
 fn avx2_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
-    let sum = job.winding * FULL;
-    let start = _mm256_set1_epi32(sum);
-    // The coverage byte of the sum each row starts from, in every byte.
-    let first = sse_start_coverage::<EVEN_ODD>(sum);
+    let start = _mm256_set1_epi32(job.start());
+    let first = sse_start_coverage(job);
     let (width, height) = (job.width as usize, job.height as usize);
     let cells = &cells[..width * height];
     if stride == width && width.is_multiple_of(16) {
@@ -161,7 +155,7 @@ fn avx2_supersampled_job<const EVEN_ODD: bool>(
     out: &mut [u8],
     stride: usize,
 ) {
-    let start = job.winding * FULL;
+    let start = job.start();
     let width = job.width as usize;
     let span = width * 16;
     let mut at = 0;
@@ -228,9 +222,9 @@ fn avx2_step16<const EVEN_ODD: bool, C: Step>(
     } else {
         // Both halves are non-zero: pack, scale, and store all 16 pixels
         // together in 256-bit lanes and update `last` once.
-        let m_low = avx2_magnitudes::<EVEN_ODD>(avx2_sums(low, carry));
-        let m_high = avx2_magnitudes::<EVEN_ODD>(avx2_sums(high, carry));
-        let words = _mm256_packus_epi32(m_low, m_high);
+        let low = avx2_fill::<EVEN_ODD>(avx2_sums(low, carry));
+        let high = avx2_fill::<EVEN_ODD>(avx2_sums(high, carry));
+        let words = _mm256_packus_epi32(low, high);
         let doubled = _mm256_mulhi_epu16(words, _mm256_set1_epi16(510));
         let scaled = _mm256_avg_epu16(doubled, _mm256_setzero_si256());
         let bytes = _mm_packus_epi16(
@@ -327,10 +321,10 @@ fn avx2_supersampled_row<const EVEN_ODD: bool>(cells: &[i32], out: &mut [u8], st
 /// sum after them. O(1).
 #[target_feature(enable = "avx2")]
 fn avx2_coverage<const EVEN_ODD: bool>(cells: __m256i, carry: &mut __m256i) -> __m128i {
-    let magnitudes = avx2_magnitudes::<EVEN_ODD>(avx2_sums(cells, carry));
+    let coverage = avx2_fill::<EVEN_ODD>(avx2_sums(cells, carry));
     sse_scale_words(_mm_packus_epi32(
-        _mm256_castsi256_si128(magnitudes),
-        _mm256_extracti128_si256::<1>(magnitudes),
+        _mm256_castsi256_si128(coverage),
+        _mm256_extracti128_si256::<1>(coverage),
     ))
 }
 
@@ -425,30 +419,17 @@ fn avx2_sums(cells: __m256i, carry: &mut __m256i) -> __m256i {
 }
 
 /// Each lane's coverage of its 16.16 winding, as [`crate::raster::fill`]
-/// gives it under even-odd when `EVEN_ODD`, else nonzero, before nonzero's
-/// clamp to `FULL`: past it, or `i32::MIN`, whose magnitude wraps, as the
-/// reference's does. O(1).
+/// gives it under even-odd when `EVEN_ODD`, else nonzero. O(1).
 #[target_feature(enable = "avx2")]
-fn avx2_magnitudes<const EVEN_ODD: bool>(sums: __m256i) -> __m256i {
+fn avx2_fill<const EVEN_ODD: bool>(sums: __m256i) -> __m256i {
     if EVEN_ODD {
         // The sum's low 17 bits, sign-extended, lie on −FULL to FULL − 1,
         // and their magnitude is the reference's fold, whose period of
         // 2 × FULL it keeps and which is even.
         _mm256_abs_epi32(_mm256_srai_epi32::<15>(_mm256_slli_epi32::<15>(sums)))
     } else {
-        _mm256_abs_epi32(sums)
-    }
-}
-
-/// Each lane's coverage of its 16.16 winding, as [`crate::raster::fill`]
-/// gives it under even-odd when `EVEN_ODD`, else nonzero. O(1).
-#[target_feature(enable = "avx2")]
-fn avx2_fill<const EVEN_ODD: bool>(sums: __m256i) -> __m256i {
-    let magnitudes = avx2_magnitudes::<EVEN_ODD>(sums);
-    if EVEN_ODD {
-        magnitudes
-    } else {
-        _mm256_min_epi32(magnitudes, _mm256_set1_epi32(FULL))
+        // The magnitude of `i32::MIN` is 2³¹ as an unsigned number.
+        _mm256_min_epu32(_mm256_abs_epi32(sums), _mm256_set1_epi32(FULL))
     }
 }
 
@@ -500,9 +481,8 @@ pub(super) fn resolve_clearing_sse42(job: &Job, cells: &mut [i32], out: &mut [u8
 /// [`avx2_job_clearing`] over 4 lanes. O(p) for p raster pixels.
 #[target_feature(enable = "sse4.2")]
 fn sse_job_clearing<const EVEN_ODD: bool>(job: &Job, cells: &mut [i32], out: &mut [u8]) {
-    let sum = job.winding * FULL;
-    let start = _mm_set1_epi32(sum);
-    let first = sse_start_coverage::<EVEN_ODD>(sum);
+    let start = _mm_set1_epi32(job.start());
+    let first = sse_start_coverage(job);
     let width = job.width as usize;
     let cells = &mut cells[..width * job.height as usize];
     let out = &mut out[..cells.len()];
@@ -538,9 +518,8 @@ fn sse_rows_clearing<const EVEN_ODD: bool, const STEPS: usize>(
 /// [`avx2_job`] over 4 lanes. O(p) for p raster pixels.
 #[target_feature(enable = "sse4.2")]
 fn sse_job<const EVEN_ODD: bool>(job: &Job, cells: &[i32], out: &mut [u8], stride: usize) {
-    let sum = job.winding * FULL;
-    let start = _mm_set1_epi32(sum);
-    let first = sse_start_coverage::<EVEN_ODD>(sum);
+    let start = _mm_set1_epi32(job.start());
+    let first = sse_start_coverage(job);
     let (width, height) = (job.width as usize, job.height as usize);
     let cells = &cells[..width * height];
     if stride == width && width.is_multiple_of(16) {
@@ -568,7 +547,7 @@ fn sse_supersampled_job<const EVEN_ODD: bool>(
     out: &mut [u8],
     stride: usize,
 ) {
-    let start = job.winding * FULL;
+    let start = job.start();
     let width = job.width as usize;
     let span = width * 16;
     let mut at = 0;
@@ -702,8 +681,8 @@ fn sse_step4<const EVEN_ODD: bool>(
     if _mm_testz_si128(cells, cells) != 0 {
         sse_store_start(out, *last);
     } else {
-        let magnitudes = sse_magnitudes::<EVEN_ODD>(sse_sums(cells, carry));
-        let coverage = sse_scale_words(_mm_packus_epi32(magnitudes, magnitudes));
+        let coverage = sse_fill::<EVEN_ODD>(sse_sums(cells, carry));
+        let coverage = sse_scale_words(_mm_packus_epi32(coverage, coverage));
         sse_store_start(out, coverage);
         *last = _mm_shuffle_epi8(coverage, _mm_set1_epi8(3));
     }
@@ -712,17 +691,16 @@ fn sse_step4<const EVEN_ODD: bool>(
 /// [`avx2_coverage`] of 8 cells in two vectors. O(1).
 #[target_feature(enable = "sse4.2")]
 fn sse_coverage<const EVEN_ODD: bool>(cells: [__m128i; 2], carry: &mut __m128i) -> __m128i {
-    let low = sse_magnitudes::<EVEN_ODD>(sse_sums(cells[0], carry));
-    let high = sse_magnitudes::<EVEN_ODD>(sse_sums(cells[1], carry));
+    let low = sse_fill::<EVEN_ODD>(sse_sums(cells[0], carry));
+    let high = sse_fill::<EVEN_ODD>(sse_sums(cells[1], carry));
     sse_scale_words(_mm_packus_epi32(low, high))
 }
 
 /// The coverage bytes of 8 words, each a pixel's coverage on 0 to `FULL`
 /// held to 65.535, in the low 8 bytes and again in the high: the
 /// reference's scale `(v × 255 + 2¹⁵) >> 16`, as ⌊510 v / 2¹⁶⌋ halved,
-/// rounding up, since ⌊(⌊x⌋ + 1) / 2⌋ = ⌊(x + 1) / 2⌋. `FULL`, and the
-/// greater magnitudes nonzero clamps to it, held to 65.535 give its byte,
-/// 255, and `i32::MIN`'s, held to 0, the reference's wrapped 0. O(1).
+/// rounding up, since ⌊(⌊x⌋ + 1) / 2⌋ = ⌊(x + 1) / 2⌋. `FULL` held to
+/// 65.535 gives its byte, 255. O(1).
 #[target_feature(enable = "sse4.2")]
 fn sse_scale_words(words: __m128i) -> __m128i {
     let doubled = _mm_mulhi_epu16(words, _mm_set1_epi16(510));
@@ -870,24 +848,13 @@ fn sse_sums(cells: __m128i, carry: &mut __m128i) -> __m128i {
     running
 }
 
-/// [`avx2_magnitudes`] over 4 lanes. O(1).
-#[target_feature(enable = "sse4.2")]
-fn sse_magnitudes<const EVEN_ODD: bool>(sums: __m128i) -> __m128i {
-    if EVEN_ODD {
-        _mm_abs_epi32(_mm_srai_epi32::<15>(_mm_slli_epi32::<15>(sums)))
-    } else {
-        _mm_abs_epi32(sums)
-    }
-}
-
 /// [`avx2_fill`] over 4 lanes. O(1).
 #[target_feature(enable = "sse4.2")]
 fn sse_fill<const EVEN_ODD: bool>(sums: __m128i) -> __m128i {
-    let magnitudes = sse_magnitudes::<EVEN_ODD>(sums);
     if EVEN_ODD {
-        magnitudes
+        _mm_abs_epi32(_mm_srai_epi32::<15>(_mm_slli_epi32::<15>(sums)))
     } else {
-        _mm_min_epi32(magnitudes, _mm_set1_epi32(FULL))
+        _mm_min_epu32(_mm_abs_epi32(sums), _mm_set1_epi32(FULL))
     }
 }
 

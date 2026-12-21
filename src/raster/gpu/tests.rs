@@ -425,8 +425,8 @@ fn shapes() -> RasterBatch {
         .concat();
         batch.push(80, 72, rule, false, 0, &ring, [0, 0]);
         // The ring cut by the job's edges, from the windings a strip's
-        // gap would give.
-        for winding in [-2, 1] {
+        // gap would give, the last of which makes a sum of −2³¹.
+        for winding in [-2, 1, 1 << 15] {
             batch.push(37, 29, rule, false, winding, &ring, [21 * 256, 17 * 256]);
         }
         let thin = [
