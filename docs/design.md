@@ -835,8 +835,8 @@ shaping.
 
 ## Paragraph layout
 
-Layout turns a paragraph and its styles into lines of placed glyphs. It takes
-five steps, each described below:
+Layout turns a text of one or more paragraphs, with its styles, into lines of
+placed glyphs. It takes five steps, each described below:
 
 1. Itemise: split the text into runs that shape alike.
 2. Shape each item.
