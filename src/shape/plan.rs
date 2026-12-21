@@ -126,9 +126,10 @@ impl Shaper {
     }
 }
 
-/// Whether `script` has a shaper of levels 2 or 3, for the `gsub_script`
-/// the font's `GSUB` chose (`None` for a font without `GSUB` or without
-/// a fitting script), by HarfBuzz's `hb_ot_shaper_categorize`. O(1).
+/// Whether `script` has a shaper of capability level 2 or 3
+/// (`docs/design.md`, Capability levels), for the `gsub_script` the font's
+/// `GSUB` chose (`None` for a font without `GSUB` or without a fitting
+/// script), by HarfBuzz's `hb_ot_shaper_categorize`. O(1).
 pub fn complex_shaper(script: Script, gsub_script: Option<Tag>) -> bool {
     use Script::*;
     let generic = |tag: Option<Tag>| tag == Some(DFLT) || tag == Some(LATN);

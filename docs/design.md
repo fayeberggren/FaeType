@@ -2,83 +2,124 @@
 
 [Codecs](codecs.md) · [Testing](testing.md)
 
-FæType is a Rust library that parses fonts, shapes and lays out text,
-rasterises coverage, strokes paths, draws colour glyphs, and renders SVG.
-Glyphs are vector graphics: their outlines go through the same path renderer
-as SVG paths and strokes, and are cached as coverage. No font code runs:
-FæType reads outlines, layout tables, and hint data, never TrueType bytecode.
-It targets Linux first and depends on the standard library only.
+FæType is a Rust library that turns text and fonts into pixels. It finds and
+parses fonts, shapes and lays out text, draws glyphs, paths, and strokes,
+draws colour glyphs, and renders SVG. It targets Linux first and depends on
+the standard library only.
+
+Two choices shape the whole design:
+
+- **Glyphs are vector graphics.** Their outlines go through the same path
+  renderer as SVG paths and strokes, and the result is cached.
+- **No font code runs.** A TrueType font can carry bytecode that moves its own
+  outline points. FæType reads outlines, layout tables, and hint data, and
+  never that bytecode.
+
+## Terms
+
+These words are used throughout. Each section explains its own further terms
+where they first appear.
+
+| Term | Meaning |
+|---|---|
+| Glyph | One drawing in a font, numbered by its glyph ID. One character can need several glyphs, and one glyph can stand for several characters |
+| `.notdef` | Glyph 0, usually an empty box, drawn for what a font lacks |
+| Face | One design in a font file, such as Noto Sans Bold. A collection file holds several |
+| Table | A named block of a face's data. Its name is a tag of four characters, such as `glyf` |
+| Outline | A glyph's shape: closed contours of lines and curves |
+| Em | The square a font's glyphs are designed on, `unitsPerEm` font units a side. A font size is the size the em is drawn at |
+| px per em, ppem | The em's size in device pixels |
+| Origin and advance | The point a glyph is placed by, and the distance from it to the next glyph's |
+| Baseline | The line that glyphs' origins sit on |
+| Script | A writing system, such as Latin or Devanagari |
+| Mark | A character drawn on or around a base character, such as an accent or a vowel sign |
+| Shaping | Turning a run of characters into placed glyphs: joining letters, forming ligatures, placing marks, and kerning, which adjusts the space between two glyphs |
+| Cluster | The characters and glyphs that shaping keeps together as one unit |
+| Variable face | A face whose outlines change along axes such as weight. An instance is the face at one setting of its axes |
+| Fallback | Drawing a character with another face when the chosen one lacks it |
+| Hinting, grid fitting | Hints are data that say how an outline aligns to pixels. Grid fitting moves the outline so that its stems and heights land on pixel edges |
+| Coverage | How much of each pixel a shape covers, 0 to 255 in the finished 8 bits. A face's character coverage is the set of characters it has glyphs for |
+| Atlas | Textures that hold many small drawn glyphs, so that a frame draws text by copying from them |
+| Budget | A limit on the CPU instructions an operation retires, that is, completes |
+
+HarfBuzz (shaping), FreeType (glyph rendering), Fontconfig (font discovery),
+and resvg (SVG) are the established implementations that FæType follows or
+measures itself against.
+
+## Parts
 
 | Part | Owns | Cost |
 |---|---|---|
 | [Discovery](#discovery) | Font directories, the Fontconfig configuration subset, the face index cache | O(directories + files) per rescan |
-| [Containers](#containers) | sfnt, TTC/OTC, WOFF, WOFF2 | O(output bytes) |
+| [Containers](#containers) | The file formats fonts come in: sfnt, TTC/OTC, WOFF, WOFF2 | O(output bytes) |
 | [Tables](#tables) | Zero-copy, bounds-checked readers over font bytes | O(1) per field read |
-| [Outlines](#outlines-and-variations) | `glyf` with composites, CFF, CFF2; variations | O(points) per glyph |
-| [Grid fitting](#grid-fitting) | CFF/CFF2 stem hints and outline-analysis grid fitting | O(points log points) per glyph |
-| [Shaping](#shaping) | The OpenType Layout engine with its script shapers, and `morx` | O(characters × applied lookups) |
-| [Paragraph layout](#paragraph-layout) | Itemise, fall back, shape, break, reorder, align, hit-test | Per step |
-| [Math table](#math-table) | OpenType `MATH` constants, glyph info, and stretchy constructions | Per accessor |
-| [Rasterisation](#rasterisation) | One path renderer for glyphs, SVG, and strokes: integer area-coverage accumulation, a CPU executor, and a GPU executor | O(segment crossings + pixels) |
-| [Sparse strips](#sparse-strips) | Large paths as sparse strips, their gap windings, and spans | O(segments + tile hits) |
+| [Outlines](#outlines-and-variations) | The three outline formats `glyf`, CFF, and CFF2, and font variations | O(points) per glyph |
+| [Grid fitting](#grid-fitting) | Fitting by CFF and CFF2 stem hints or by analysing the outline | O(points log points) per glyph |
+| [Shaping](#shaping) | The OpenType Layout engine with its script shapers, and Apple's `morx` | O(characters × applied lookups) |
+| [Paragraph layout](#paragraph-layout) | Splitting text into runs, fallback, line breaking, reordering, alignment, hit-testing | Per step |
+| [Math table](#math-table) | OpenType `MATH` constants, glyph information, and stretchy constructions | Per accessor |
+| [Rasterisation](#rasterisation) | One path renderer for glyphs, SVG, and strokes, with a CPU executor and a GPU executor | O(segment crossings + pixels) |
+| [Sparse strips](#sparse-strips) | Large paths, drawn only along their edges and as solid spans between | O(segments + tile rows they cross) |
 | [SIMD kernels](#simd-kernels) | AVX2, SSE4.2, and NEON forms of the CPU executor's resolve and packing loops and of making lines from flattened points | As the scalar loops |
-| [Atlas](#atlas) | Entry keys, shelf packing, page eviction | O(shelves in class) per entry |
-| [Shared cache](#shared-cache) | Coverage shared between processes through strike files, optional | O(log entries) per lookup |
-| [Stroker](#stroker) | Centre-line paths to fill outlines | O(flattened segments + join and cap segments) |
-| [Colour glyphs](#colour-glyphs) | COLRv0/v1, SVG-in-OpenType, CBDT/CBLC, sbix, EBDT/EBLC | Per format |
-| [Paint pipeline](#paint-pipeline) | Colour pictures from COLR and SVG, drawn by a CPU executor into RGBA | O(paint operations × covered pixels) |
+| [Atlas](#atlas) | Entry keys, packing, page eviction | O(shelves in class) per entry |
+| [Shared cache](#shared-cache) | Coverage shared between processes, optional | O(log entries) per lookup |
+| [Stroker](#stroker) | Centre-line paths turned into fill outlines | O(flattened segments + join and cap segments) |
+| [Colour glyphs](#colour-glyphs) | The colour formats COLRv0, COLRv1, SVG-in-OpenType, CBDT/CBLC, and sbix, and the EBDT/EBLC bitmaps | Per format |
+| [Paint pipeline](#paint-pipeline) | Colour pictures from COLR and SVG, drawn on the CPU into RGBA | O(paint operations × covered pixels) |
 | [SVG](#svg) | Parser, style resolution, renderer on the path renderer | O(elements + rasterised area) |
-| [Unicode](#unicode) | Character properties, normalisation, case, segmentation, bidi | O(n) per algorithm |
+| [Unicode](#unicode) | Character properties, normalisation, case, segmentation, bidirectional text | O(n) per algorithm |
 
 `src/compress/` and `src/image/` decode compressed tables and embedded
-bitmaps ([Codecs](codecs.md)), and `src/xml/` reads SVG and Fontconfig
+bitmaps ([Codecs](codecs.md)). `src/xml/` reads SVG and Fontconfig
 configuration.
 
 ## Status
 
+Each part is built, in the module named here.
+
 | Part | Module | Built |
 |---|---|---|
 | Containers | `container` | sfnt, TTC/OTC, WOFF, WOFF2 |
-| Tables | `tables` | Required and metrics tables, `name`, `cmap`, `loca`/`glyf`, `CFF `, `CFF2`, the variation tables, the OpenType Layout common tables with `GDEF`, `kern`, `morx` with `ltag`, `EBLC`/`CBLC`, `EBDT`/`CBDT`, `sbix`, `COLR`, `CPAL`, `MATH`, `SVG `, `BASE` |
-| Faces | `face` | `Face`, `FaceInstance`: metrics, coverage, outlines, glyph rasters with the overlap decision and grid fitting, `BASE` and baselines |
+| Tables | `tables` | The tables that [Tables](#tables) lists |
+| Faces | `face` | `Face` and `FaceInstance`: metrics, coverage, outlines, `BASE` and baselines, and glyph rasters with the overlap decision and grid fitting |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection |
-| Grid fitting | `fit` | Modes, CFF/CFF2 stem hints with alignment zones, outline analysis with per-face zones and stems, snapping and interpolation |
-| Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, the default, Hangul, Arabic, Hebrew, Indic, Khmer, Myanmar, and Thai/Lao shapers and the Universal Shaping Engine, `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache |
-| Paragraph layout | `layout` | Itemisation by script, presentation, face, bidi level, and the style properties that change shaping; colour and decoration changes that split only glyph runs; styles by face chain or by family list through discovery; breaking with the line limit and its ellipsis; re-breaking from cached runs; reordering, alignment, justification, hit-testing, carets; runs aligned by their dominant baselines through `BASE`; `ParagraphLayout`, `Style`, `StyleSpan` |
-| Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph info, kerning, constructions, `stretch` |
-| Discovery | `discovery` | Directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching, `FontCollection` |
-| Rasterisation | `flatten`, `raster`, `raster::gpu`, `shader`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`) with the scalar resolve and its SIMD kernels, the accumulation and resolve kernels as SPIR-V 1.5 with their bindings, push constants, and dispatches per sequence, which match the CPU executor bit for bit in the SPIR-V interpreter and have not run on a device, the overlap test |
+| Grid fitting | `fit` | The modes, stem hints with alignment zones, and outline analysis with per-face zones and stems, snapping, and interpolation |
+| Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, every shaper of [Shaping](#shaping), `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache |
+| Paragraph layout | `layout` | `ParagraphLayout`, `Style`, `StyleSpan`, and every step of [Paragraph layout](#paragraph-layout) |
+| Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph information, kerning, constructions, `stretch` |
+| Discovery | `discovery` | `FontCollection`: directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching |
+| Rasterisation, CPU | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`), the overlap test |
+| Rasterisation, GPU | `raster::gpu`, `shader` | The accumulation and resolve kernels as SPIR-V 1.5, with their bindings, push constants, and dispatches per sequence. They match the CPU executor bit for bit in the SPIR-V interpreter of the tests. The present kernels have not run on a device |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans, and drawing them into a caller's buffer on the CPU (`Tiling::draw`) |
-| SIMD kernels | `simd` | The resolve kernel in AVX2, SSE4.2, and NEON: prefix sums, coverage conversion, and packing into R8 rows; the lines kernel in AVX2, SSE4.2, and NEON; compile-time SIMD helpers for coordinate rounding (`round_pack_f64x2`) and CFF one-byte operand decoding (`cff_decode_1b_8`); each matches its scalar reference bit for bit, NEON on a Cortex-A76 (RK3588S) |
-| Atlas | `atlas` | `GlyphCache`: keys for filled and stroked paths, coverage and colour glyphs, SVG pictures, and pictures by image; packing; eviction; glyphs drawn in their face's order of preference (`glyph`, `outline`); images kept beside the pages within a budget (`find_image`, `insert_image`) |
+| SIMD kernels | `simd` | The resolve and lines kernels in AVX2, SSE4.2, and NEON, and two compile-time helpers. Each matches its scalar reference bit for bit, NEON on a Cortex-A76 (RK3588S) |
+| Atlas | `atlas` | `GlyphCache`: keys, packing, eviction, glyphs drawn in their face's order of preference (`glyph`, `outline`), and images kept beside the pages within a budget (`find_image`, `insert_image`) |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction |
-| Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement; drawn through the atlas, colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages |
-| COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's ops, the face's colour-format preference ending in the bitmap strikes; the CPU executor with every paint, composite mode, and limit; pictures drawn through the atlas |
+| Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement. The atlas draws colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages |
+| COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's operations, the face's colour-format preference, and the CPU executor with every paint, composite mode, and limit |
 | Stroker | `stroke` | User-space and non-scaling stroking, dashes, joins, caps, zero-length subpaths, limits |
-| SVG | `svg` | Parser, style, renderer, filters, SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) |
+| SVG | `svg` | Parser, style, renderer, filters, and SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) |
-| Budgets | `tests/budgets/` | A benchmark of every row whose operation is built, the budget file `tests/data/budgets.txt` with its measurements at all four levels ([Budgets](#budgets)), and its check |
+| Budgets | `tests/budgets/` | A benchmark of every row, its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels ([Budgets](#budgets)) |
 
 ## Conformance
 
-OpenType 1.9 and the Microsoft script-development specifications govern font
-data and shaping. The expected outputs of the shaping test data in
-[Tests](#tests) override both for the cases they list. Where a Microsoft
-script page only repeats the general Indic text, the Unicode Standard's
-script-specific section governs (Telugu reph: Ra + virama + ZWJ, Unicode
-18.0 §12.7). UAX #9, #14, #29, and
-UTS #51 with their conformance files govern layout.
-
-## Capability order
-
-FæType is built in three levels:
-
-| Level | Adds |
+| Subject | What governs it |
 |---|---|
-| 1. Simple scripts and emoji | Containers, tables, outlines and variations, discovery, the shared cache; the OpenType Layout engine with the default and Hangul shapers (Latin, Greek, Cyrillic, CJK, Korean) and `morx`; UAX #14 line breaking; rasterisation with both executors and the SIMD kernels, sparse strips, the stroker, and the atlas; colour emoji from COLRv1, COLRv0, and CBDT/CBLC; the paint pipeline; SVG |
-| 2. Right-to-left | Arabic-family and Hebrew shapers, bidi itemisation and reordering, mirrored caret and hit-testing |
-| 3. Complex scripts and fine rendering | Indic, Khmer, Myanmar, Universal Shaping Engine, and Thai/Lao shapers; [grid fitting](#grid-fitting); SVG-in-OpenType, sbix, and EBDT/EBLC; the `MATH` table |
+| Font data and shaping | OpenType 1.9 and Microsoft's script-development specifications |
+| The cases the shaping test data lists | The data's expected outputs ([Tests](#tests)), over both of the above |
+| A script page of Microsoft's that only repeats the general Indic text | The Unicode Standard's section on that script. So Telugu's reph is Ra + virama + ZWJ (Unicode 18.0 §12.7) |
+| Layout | Unicode's UAX #9 (bidirectional text), UAX #14 (line breaking), UAX #29 (text segmentation), and UTS #51 (emoji), with their conformance files |
+
+## Capability levels
+
+FæType's capabilities fall into three levels:
+
+| Capability level | Adds |
+|---|---|
+| 1. Simple scripts and emoji | Containers, tables, outlines and variations, discovery, the shared cache; the OpenType Layout engine with the default and Hangul shapers (Latin, Greek, Cyrillic, CJK, Korean) and `morx`; line breaking; rasterisation with both executors and the SIMD kernels, sparse strips, the stroker, and the atlas; colour emoji from COLRv1, COLRv0, and CBDT/CBLC; the paint pipeline; SVG |
+| 2. Right-to-left | The Arabic and Hebrew shapers, splitting and reordering bidirectional text, mirrored carets and hit-testing |
+| 3. Complex scripts and fine rendering | The Indic, Khmer, Myanmar, and Thai/Lao shapers and the Universal Shaping Engine; [grid fitting](#grid-fitting); SVG-in-OpenType, sbix, and EBDT/EBLC; the `MATH` table |
 
 ## Tables
 
