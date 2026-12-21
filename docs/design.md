@@ -262,85 +262,161 @@ advances and the fallbacks of shaping step 5.
 
 ## Containers
 
-A caller may decode only the tables it names (`container::tables`); discovery's
-face records decode WOFF and WOFF2 faces this way.
+A font file wraps its tables in one of these containers. A caller may decode
+only the tables it names (`container::tables`), as discovery does for the face
+records of WOFF and WOFF2 files.
 
 | Format | Design |
 |---|---|
-| sfnt, TTC/OTC | Table directories, checksums ignored; a collection index selects the face |
-| WOFF | Per-table zlib decompression into a reconstructed sfnt |
-| WOFF2 | Brotli stream, table directory with known-tag codes, `glyf`/`loca` transform reconstruction (triplet-encoded points, bounding boxes, composite streams, overlap flags), `hmtx` transform; collections; the output bounded before allocation from the table directory, each untransformed table's `origLength`, and for `glyf` and `loca` a bound from `numGlyphs` and the transformed streams' sizes, capped by the limit; `totalSfntSize` is only a reference, as W3C WOFF2 requires, so a mismatch never rejects a correctly decoded font |
+| sfnt | The plain layout of TrueType and OpenType files, a directory of tables. Checksums are ignored |
+| TTC/OTC | A collection of sfnt faces. An index selects one |
+| WOFF | Each table compressed by zlib, decompressed into a reconstructed sfnt |
+| WOFF2 | All tables in one Brotli stream, collections included |
+
+WOFF2 decodes in three parts:
+
+- **Table directory:** known-tag codes stand for common table names.
+- **`glyf` and `loca` transform:** points stored as triplets, bounding boxes,
+  composite streams, and overlap flags are rebuilt into the two tables.
+- **`hmtx` transform:** the left side bearings it leaves out are rebuilt.
+
+The output is bounded before allocation by the sum of each untransformed
+table's `origLength` and, for `glyf` and `loca`, a bound from `numGlyphs` and
+the transformed streams' sizes, capped by the limit of
+[Codecs](codecs.md#compression). `totalSfntSize` is only a reference, as W3C
+WOFF2 requires, so a mismatch never rejects a font that decodes correctly.
 
 ## Outlines and variations
 
-- `glyf`: simple glyphs decoded from the flag, x, and y streams. Composites
-  resolve recursively with depth ≤ 16, ≤ 256 components per composite, and
-  per top-level glyph at most 16.384 glyphs visited and 200.000 points, as
-  HarfBuzz caps them (`HB_MAX_GRAPH_EDGE_COUNT`, `HB_GLYF_MAX_POINTS`). A
-  component that names a glyph already on its path is skipped, as HarfBuzz's
-  decycler skips it. Offsets and 2 × 2 transforms apply, offsets scaled only
-  under `SCALED_COMPONENT_OFFSET` (Microsoft's default leaves them unscaled);
-  point-matched components (`ARGS_ARE_XY_VALUES` clear) are placed so the
-  component's point lands on the parent's; `gvar` deltas apply to component
-  offsets; `USE_MY_METRICS` is honoured; phantom points are kept for
-  variations; and the outline moves so its left phantom point lies at x = 0,
-  as HarfBuzz draws it. Instructions are skipped by their length field.
-- CFF/CFF2: a charstring interpreter with operand stack ≤ 48 (CFF) or 513
-  (CFF2), subr nesting ≤ 10, at most 200.000 operators and operands per glyph
-  counted across its subroutine calls (HarfBuzz's `HB_CFF_MAX_OPS`), stem
-  hints (`hstem`, `vstem`, `hintmask`) collected for
-  [grid fitting](#grid-fitting) and `cntrmask` skipped, `seac` accent composition, and `blend`
-  evaluated against the instance's region scalars.
-- Decoder work: each load counts its work as it goes, charging each part
-  before doing it, and fails once that passes 2²¹ units (`MAX_WORK`), or the
-  limit a caller gives `FaceInstance::outline_within`. For `glyf` a unit is
-  a glyph visited, a component
-  record, contour end, or point read, or a point a component's placement
-  moves (twice when point-matched), and per visit its `gvar` shared point
-  numbers and every tuple header's axes, then each applied tuple's points,
-  over which IUP infers, and listed deltas; for CFF and CFF2, an operator
-  or operand, an operand `blend` reads (a blend without regions reads its
-  operands and leaves them, so only this bounds it), and the charset
-  entries `seac`'s two lookups may search. The heaviest load of the
-  HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in
-  `target/data/` and of `tests/fonts/`, at each axis extreme and named
-  instance, spends 48.871 (color-fonts' noto_flags CFF build, glyph 1042),
-  so the limit leaves 42 times that; the heaviest measured anywhere,
-  Handjet's glyph 1554 at a corner of its design space, spends 283.321, a
-  7th of it.
-- Variation instance: user coordinates to normalised coordinates in F2Dot14:
-  `fvar` defaults, then `avar`'s segment maps, then for `avar` version 2 the
-  deltas of its item variation store and a clamp to [−1, 1], in the order of
-  the avar2 specification (`boring-expansion-spec/avar2.md`), which OpenType
-  1.9.1 does not include yet. Region scalars are computed once per instance
-  and cached; `gvar` deltas apply with IUP for untouched points,
-  O(points × tuples).
-- Outlines are emitted as `move`, `line`, `quad`, `cubic`, and `close`
-  commands into a caller-provided buffer, in font units or under a 2 × 3
-  transform.
+Outlines are emitted as `move`, `line`, `quad`, `cubic`, and `close` commands
+into a buffer the caller provides, in font units or under a 2 × 3 transform.
+
+**`glyf`.** A simple glyph decodes from its streams of flags, x coordinates,
+and y coordinates. A composite glyph places other glyphs, its components:
+
+- Composites resolve recursively, at most 16 deep and at most 256 components
+  each. A top-level glyph visits at most 16.384 glyphs and holds at most
+  200.000 points, HarfBuzz's caps (`HB_MAX_GRAPH_EDGE_COUNT`,
+  `HB_GLYF_MAX_POINTS`).
+- A component that names a glyph already on its path, a cycle, is skipped, as
+  in HarfBuzz.
+- Offsets and 2 × 2 transforms apply. Offsets are scaled only under
+  `SCALED_COMPONENT_OFFSET`, as Microsoft's default leaves them unscaled.
+- A point-matched component (`ARGS_ARE_XY_VALUES` clear) is placed so that its
+  point lands on the parent's.
+- `gvar` deltas apply to component offsets, and `USE_MY_METRICS` is honoured.
+- Each glyph's phantom points, the four extra points that mark its side
+  bearings and advances, are kept for variations. The outline moves so that
+  its left phantom point lies at x = 0, as HarfBuzz draws it.
+- Instructions are skipped by their length field.
+
+**CFF and CFF2.** An interpreter runs each glyph's charstring:
+
+| Limit | Value |
+|---|---|
+| Operand stack | 48 in CFF, 513 in CFF2 |
+| Subroutine nesting | 10 |
+| Operators and operands per glyph, across its subroutine calls | 200.000 (HarfBuzz's `HB_CFF_MAX_OPS`) |
+
+It collects stem hints (`hstem`, `vstem`, `hintmask`) for
+[grid fitting](#grid-fitting) and skips `cntrmask`. It composes accented
+glyphs by `seac`, an old operator that draws a base glyph and an accent. It
+evaluates `blend` against the instance's region scalars.
+
+**Variation instances.** A variable face's axes and named instances are in
+`fvar`. An instance turns the caller's coordinates into normalised ones from
+−1 to 1, in F2Dot14 (16-bit fixed point):
+
+1. `fvar`'s defaults fill the axes the caller leaves out.
+2. `avar`'s segment maps apply.
+3. For `avar` version 2, the deltas of its item variation store apply, and the
+   result is clamped to [−1, 1]. The order is that of the avar2 specification
+   (`boring-expansion-spec/avar2.md`), which OpenType 1.9.1 does not include.
+
+Region scalars, the share of each delta that applies at the coordinates, are
+computed once per instance and cached. `gvar` deltas move points in O(points ×
+tuples), a tuple being one region's set of deltas. Points that a tuple does
+not list are moved by IUP (interpolation of untouched points): each takes its
+movement from its nearest listed neighbours along the contour.
+
+**Decoder work.** Each load counts its work as it goes, charging each part
+before it does it. It fails once the count passes 2²¹ units (`MAX_WORK`), or
+the limit a caller gives `FaceInstance::outline_within`.
+
+| Format | One unit for each |
+|---|---|
+| `glyf` | glyph visited; component record, contour end, and point read; point that a component's placement moves, twice when point-matched |
+| `glyf` with `gvar`, on every visit | shared point number; axis of every tuple header; point of each applied tuple, over which IUP infers; delta listed |
+| CFF and CFF2 | operator and operand; operand that `blend` reads; charset entry that `seac`'s two lookups may search |
+
+A `blend` without regions reads its operands and leaves them, so only this
+count bounds it.
+
+| Heaviest load | Units | The limit is |
+|---|---|---|
+| Of the HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in `target/data/` and of `tests/fonts/`, at each axis extreme and named instance: glyph 1042 of color-fonts' noto_flags CFF build | 48.871 | 42 times that |
+| Measured anywhere: glyph 1554 of Handjet, at a corner of its design space | 283.321 | 7 times that |
 
 ## Grid fitting
 
-Grid fitting moves outline points so stems and alignment zones land on the
-pixel grid, using data only.
+At small sizes and low pixel densities, a stem or a letter's top that ends
+inside a pixel blurs. Grid fitting moves outline points so that stems and
+alignment zones (the heights letters share, such as the baseline and the
+x-height) land on the pixel grid. It uses data only, and never font code.
 
 | Condition | Mode |
 |---|---|
-| Device scale ≥ 1,5, or size ≥ 24 ppem | None; horizontal subpixel positioning |
-| Lower density, size < 24 ppem | Light (vertical only); horizontal subpixel positioning kept |
-| A hint style: Fontconfig's `hintstyle` for the matched face, or one the caller passes, such as GNOME's `font-hinting` when its `font-rendering` is `manual` | Replaces the size rule below device scale 1,5: `none` (`hintnone`) selects none; `slight`, `medium`, and `full` select light. At scale 1,5 and above no fitting applies whatever the hint style, since Fontconfig's stock `10-hinting-slight.conf` sets `hintslight` everywhere and would otherwise make the scale rule unreachable |
+| Device scale ≥ 1,5, or size ≥ 24 ppem | None. Glyphs are placed at horizontal subpixel positions |
+| Lower density and size < 24 ppem | Light: vertical movement only. Horizontal subpixel positions are kept |
 
-Light mode snaps along the vertical axis only, from one of two sources:
+A hint style replaces the size rule below device scale 1,5. It is
+Fontconfig's `hintstyle` for the matched face, or one the caller passes, such
+as GNOME's `font-hinting` when its `font-rendering` is `manual`:
 
-| Source | Use |
+| Hint style | Mode |
 |---|---|
-| CFF/CFF2 stem hints | The charstring's horizontal stems, with `hintmask` selecting the active set per segment, and the Private DICT's `BlueValues`, `OtherBlues`, `BlueScale`, `BlueShift`, and `BlueFuzz` (clamped to the specification's ranges) as alignment zones |
-| Outline analysis | `glyf` faces, and CFF glyphs without usable hints: for Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, CJK, and other blue-zone scripts, per-face analysis measures standard stem heights and blue zones (baseline, x-height, cap height, ascender, descender) from reference characters; per glyph, segments and edges are detected on the outline and linked into stems. The reference characters are those the ttfautohint manual (1.8.4) lists for FreeType's autofitter, clusters and the subscript, superscript, and Khmer-symbol styles left out, plus FæType's own CJK set; Symbol-encoded faces get no script zones. Segments, links, edges, and interpolation follow the published FreeType auto-hinter design (freetype.org/autohinting; Turner and Lemberg, TUGboat 24:3) with FæType's own thresholds, and add curve-extremum segments and pointed tips at a glyph's top and bottom |
+| `none` (`hintnone`) | None |
+| `slight`, `medium`, `full` | Light |
 
-Edges snap to blue zones and the pixel grid; strong points move with edges,
-and weak points are interpolated. O(points log points) per glyph. An instance
-measures its zones and standard stems once (`FaceInstance::fit_globals`), and
-a `Scratch` keeps them scaled for the instance and size it last fitted.
+At scale 1,5 and above no fitting applies whatever the hint style.
+Fontconfig's stock `10-hinting-slight.conf` sets `hintslight` everywhere, and
+would otherwise make the scale rule unreachable.
+
+Light mode takes its stems and zones from one of two sources:
+
+| Source | Used for | What it gives |
+|---|---|---|
+| Stem hints | CFF and CFF2 glyphs with usable hints | The charstring's horizontal stems, with `hintmask` selecting the active ones per segment. The alignment zones are the Private DICT's `BlueValues`, `OtherBlues`, `BlueScale`, `BlueShift`, and `BlueFuzz`, clamped to the specification's ranges |
+| Outline analysis | `glyf` faces, and CFF glyphs without usable hints | Stems and zones measured from the outlines themselves |
+
+Outline analysis works in two stages:
+
+- **Per face:** it measures standard stem heights and blue zones (baseline,
+  x-height, cap height, ascender, descender) from reference characters of
+  Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, CJK, and other scripts
+  with such zones. The characters are those that the ttfautohint manual
+  (1.8.4) lists for FreeType's autofitter, without its clusters and its
+  subscript, superscript, and Khmer-symbol styles, plus FæType's own CJK set.
+  Symbol-encoded faces get no script zones.
+- **Per glyph:** it detects segments and edges on the outline and links them
+  into stems.
+
+Segments, links, edges, and interpolation follow the published design of
+FreeType's auto-hinter (freetype.org/autohinting; Turner and Lemberg, TUGboat
+24:3), with FæType's own thresholds. FæType adds segments at curve extrema and
+at pointed tips at a glyph's top and bottom.
+
+Edges snap to blue zones and the pixel grid. The outline's points follow:
+
+| Points | Move |
+|---|---|
+| Of a segment | With the segment's edge |
+| Strong: corners and inflections elsewhere | In proportion between the nearest edges below and above |
+| Weak: control points and smooth on-curve points | In proportion between the nearest moved points of their contour, or with the nearer one when they lie outside both |
+
+The cost is O(points log points) per glyph. An instance measures its zones and
+standard stems once (`FaceInstance::fit_globals`), and a `Scratch` keeps them
+scaled for the instance and size it last fitted.
 
 ## Shaping
 
