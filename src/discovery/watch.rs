@@ -15,8 +15,9 @@
 //! A directory whose watch could not be added, past the user's watch
 //! limit, is counted in [`Watcher::unwatched`] and still rescanned, since a
 //! rescan walks every directory; any event names the whole set changed,
-//! so a lost event or a full queue costs only a rescan. Entries whose
-//! names start with `.` are ignored, as the walk skips them. Watches are
+//! so a lost event or a full queue costs only a rescan. Entries of a font
+//! directory whose names start with `.` are ignored, as the walk skips them;
+//! steps towards a font directory are not, whatever their names. Watches are
 //! kept by descriptor, which the kernel gives per directory, so a
 //! directory reached by two paths, through a link or after a rename, is
 //! one watch under its latest path.
@@ -255,15 +256,15 @@ impl Watcher {
                 }
                 continue;
             }
-            if name.first() == Some(&b'.') {
-                continue;
-            }
             let name = OsStr::from_bytes(name);
             if let Some((ancestor, roots)) = self.pending.get(&wd) {
                 let step = ancestor.join(name);
                 if roots.iter().any(|root| root.starts_with(&step)) {
                     changed = true;
                 }
+            }
+            if name.as_bytes().first() == Some(&b'.') {
+                continue;
             }
             if let Some(dir) = self.watches.get(&wd) {
                 changed = true;

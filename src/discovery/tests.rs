@@ -3056,3 +3056,22 @@ fn watcher_finds_missing_roots_renamed_directories_and_link_cycles() {
     assert_eq!(watcher.unwatched, 0);
     assert!(!watcher.read().unwrap());
 }
+
+/// `~/.fonts` and `~/.local/share/fonts` appear behind steps whose names
+/// start with `.`, which a walk skips below a font directory only.
+#[test]
+fn watcher_finds_missing_roots_behind_hidden_names() {
+    for created in ["home/.fonts/b.ttf", "home/.local/share/fonts/b.ttf"] {
+        let root = TempDir::new("watch-hidden");
+        fs::create_dir(root.path().join("home")).unwrap();
+        let collection = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
+        let mut watcher = Watcher::new(&collection).unwrap();
+        // Other hidden entries beside them lead to no font directory.
+        root.write("home/.profile", "x");
+        root.write("home/.config/x", "x");
+        assert!(!watcher.read().unwrap());
+        root.write(created, font(&spec("Beta", "b")));
+        assert!(watcher.read().unwrap(), "{created}");
+        assert_eq!(collection.rescan().family("Beta").len(), 1);
+    }
+}
