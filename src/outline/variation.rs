@@ -1,7 +1,8 @@
 //! A variation instance's coordinates, and `gvar` deltas applied with IUP.
 //!
 //! User settings normalize against `fvar`'s axes, unset axes at their
-//! defaults, then pass through `avar` ([`tables::var`](super::super::tables::var)).
+//! defaults, then pass through `avar`, and are rounded to 2.14 last
+//! ([`tables::var`](super::super::tables::var)).
 //! A glyph's `gvar` deltas are summed over its tuples, each scaled by its
 //! scalar at the instance; a tuple that lists only some points infers the
 //! deltas of the others from the nearest listed points before and after
@@ -11,7 +12,7 @@
 
 use super::super::tables::Result;
 use super::super::tables::gvar::Gvar;
-use super::super::tables::var::{Avar, Axis};
+use super::super::tables::var::{Avar, Axis, to_2_14};
 use super::{Point, Setting, Work};
 
 /// The normalized 2.14 coordinates of `settings` on `axes`: an axis the
@@ -33,7 +34,7 @@ pub fn normalize(axes: &[Axis], avar: Option<&Avar>, settings: &[Setting]) -> Ve
     if let Some(avar) = avar {
         avar.map(&mut coords);
     }
-    coords
+    coords.into_iter().map(to_2_14).collect()
 }
 
 /// The buffers delta application reuses.
@@ -318,5 +319,28 @@ mod tests {
         ];
         assert_eq!(normalize(&axes, None, &settings), [8192, -8192]);
         assert_eq!(normalize(&axes, None, &[]), [0, 0]);
+    }
+
+    #[test]
+    fn rounds_coordinates_to_2_14_only_after_avar() {
+        // 100 of 1.000 is 0,1, which a segment map of slope 4 up to 0,25
+        // takes to 0,4, in 2.14 6.554; 0,1 rounded first gives 6.552.
+        let axis = Axis {
+            tag: Tag::new(b"wght"),
+            min: 0.0,
+            default: 0.0,
+            max: 1000.0,
+            hidden: false,
+            name: 0,
+        };
+        let one = 16384;
+        let mut avar = Bytes::default();
+        avar.u16(1).u16(0).u16(0).u16(1).u16(4);
+        for (from, to) in [(-one, -one), (0, 0), (one / 4, one), (one, one)] {
+            avar.i16(from).i16(to);
+        }
+        let avar = Avar::new(&avar.0, 1).unwrap();
+        let settings = [(Tag::new(b"wght"), 100.0)];
+        assert_eq!(normalize(&[axis], Some(&avar), &settings), [6554]);
     }
 }

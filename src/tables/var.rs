@@ -2,21 +2,33 @@
 //! `avar` versions 1 and 2, item variation stores with their delta-set
 //! index maps, `HVAR`, `VVAR`, `MVAR`, and `STAT`.
 //!
-//! Normalized coordinates are 2.14 integers, as HarfBuzz keeps them
-//! (`hb-ot-var-avar-table.hh`, `hb-ot-layout-common.hh`): a user value is
-//! normalized against its axis and rounded to 1/16.384, `avar`'s segment
-//! maps interpolate between those integers, and version 2 then adds the
+//! Normalized coordinates are 2.14 integers, reached through 16.16 ones
+//! as OpenType's "Coordinate scales and normalization" has it and
+//! HarfBuzz computes it (`hb-ot-var-avar-table.hh`): a user value is
+//! normalized against its axis and rounded to 1/65.536, `avar`'s segment
+//! maps interpolate between those integers, version 2 then adds the
 //! rounded deltas of its item variation store, evaluated at the mapped
-//! coordinates, and clamps to [−1, 1], the order of `avar2.md`.
+//! coordinates in 2.14, and clamps to [−1, 1], the order of `avar2.md`,
+//! and [`to_2_14`] rounds the result for every other table. The segment
+//! maps' own result stays as it is, as HarfBuzz and FreeType leave it,
+//! where OpenType clamps it to [−1, 1].
 
 use super::{Reader, Result, TRUNCATED, Tag, from, u16_at, u32_at};
 
 /// One in 2.14.
 pub const ONE: i32 = 1 << 14;
 
+/// One in 16.16.
+const ONE_16_16: i32 = 1 << 16;
+
 /// The most a delta of `avar` version 2 moves a coordinate either way, as
 /// in HarfBuzz: from one end of [−1, 1] to the other.
-const MOST_DELTA: f32 = 2.0 * ONE as f32;
+const MOST_DELTA: f32 = 2.0 * ONE_16_16 as f32;
+
+/// A 16.16 coordinate in 2.14, half rounded up. O(1).
+pub fn to_2_14(coord: i32) -> i32 {
+    (coord + 2) >> 2
+}
 
 /// A variation axis of `fvar`, its range widened to take in its default.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,7 +42,7 @@ pub struct Axis {
 }
 
 impl Axis {
-    /// `value` normalized to 2.14: clamped to the range, then scaled into
+    /// `value` normalized to 16.16: clamped to the range, then scaled into
     /// [−1, 0] or [0, 1] from the default, rounded. O(1).
     pub fn normalize(&self, value: f32) -> i32 {
         let value = value.clamp(self.min, self.max);
@@ -41,7 +53,7 @@ impl Axis {
         } else {
             0.0
         };
-        super::round(scaled * ONE as f32) as i32
+        super::round(scaled * ONE_16_16 as f32) as i32
     }
 }
 
@@ -146,9 +158,9 @@ impl<'a> Avar<'a> {
         Ok(Avar { data, axes, v2 })
     }
 
-    /// Maps `coords` in place through the segment maps, then version 2's
-    /// deltas. O(a × m + r × a) for a axes, m mappings per axis, and r
-    /// regions of version 2's store.
+    /// Maps the 16.16 `coords` in place through the segment maps, then
+    /// version 2's deltas. O(a × m + r × a) for a axes, m mappings per
+    /// axis, and r regions of version 2's store.
     pub fn map(&self, coords: &mut [i32]) {
         let mut at = 8;
         for coord in coords.iter_mut().take(self.axes) {
@@ -165,7 +177,8 @@ impl<'a> Avar<'a> {
         let map = (map_at != 0)
             .then(|| from(self.data, map_at as usize).ok())
             .flatten();
-        let scalars = store.scalars(coords);
+        let rounded: Vec<i32> = coords.iter().copied().map(to_2_14).collect();
+        let scalars = store.scalars(&rounded);
         let mapped: Vec<i32> = coords
             .iter()
             .enumerate()
@@ -174,24 +187,25 @@ impl<'a> Avar<'a> {
                     Some(map) => map_index(map, axis as u32),
                     None => axis as u32,
                 };
-                let delta = store.delta(index, &scalars).clamp(-MOST_DELTA, MOST_DELTA);
-                (coord + super::round(delta) as i32).clamp(-ONE, ONE)
+                let delta = 4.0 * store.delta(index, &scalars);
+                let delta = super::round(delta.clamp(-MOST_DELTA, MOST_DELTA)) as i32;
+                (coord + delta).clamp(-ONE_16_16, ONE_16_16)
             })
             .collect();
         coords.copy_from_slice(&mapped);
     }
 }
 
-/// `value` through a segment map of `from`, `to` pairs, as HarfBuzz maps
-/// it: on a mapping its `to`, before the first and past the last shifted
-/// as they are, else interpolated and rounded. Fonts repeat a `from`
-/// value, though OpenType forbids it: of three such mappings the middle
-/// one holds at that value, and of another number the one next to the
-/// segment towards the default, or at the default the one that moves it
+/// The 16.16 `value` through a segment map of 2.14 `from`, `to` pairs, as
+/// HarfBuzz maps it: on a mapping its `to`, before the first and past the
+/// last shifted as they are, else interpolated and rounded. Fonts repeat a
+/// `from` value, though OpenType forbids it: of three such mappings the
+/// middle one holds at that value, and of another number the one next to
+/// the segment towards the default, or at the default the one that moves it
 /// least. A second mapping of −1 or 1 at its end of the map replaces the
 /// identity mapping there. O(m) for m mappings.
 fn segment_map(map: &[u8], value: i32) -> i32 {
-    let at = |at: usize| i32::from(i16::from_be_bytes([map[at], map[at + 1]]));
+    let at = |at: usize| 4 * i32::from(i16::from_be_bytes([map[at], map[at + 1]]));
     let from = |index: usize| at(4 * index);
     let to = |index: usize| at(4 * index + 2);
     let count = map.len() / 4;
@@ -200,10 +214,10 @@ fn segment_map(map: &[u8], value: i32) -> i32 {
     }
     let (mut start, mut end) = (0, count);
     if count > 1 {
-        if [from(0), to(0), from(1)] == [-ONE; 3] {
+        if [from(0), to(0), from(1)] == [-ONE_16_16; 3] {
             start += 1;
         }
-        if [from(count - 2), from(count - 1), to(count - 1)] == [ONE; 3] {
+        if [from(count - 2), from(count - 1), to(count - 1)] == [ONE_16_16; 3] {
             end -= 1;
         }
     }
@@ -735,10 +749,10 @@ pub mod tests {
             name: 256,
         };
         assert_eq!(axis.normalize(400.0), 0);
-        assert_eq!(axis.normalize(100.0), -ONE);
-        assert_eq!(axis.normalize(50.0), -ONE);
-        assert_eq!(axis.normalize(650.0), ONE / 2);
-        assert_eq!(axis.normalize(700.0), (0.6f32 * 16384.0).round() as i32);
+        assert_eq!(axis.normalize(100.0), -ONE_16_16);
+        assert_eq!(axis.normalize(50.0), -ONE_16_16);
+        assert_eq!(axis.normalize(650.0), ONE_16_16 / 2);
+        assert_eq!(axis.normalize(700.0), 39322);
     }
 
     #[test]
@@ -751,12 +765,14 @@ pub mod tests {
         };
         let map = pairs(&[(-16384, -16384), (0, 0), (8192, 12288), (16384, 16384)]);
         assert_eq!(segment_map(&map, 0), 0);
-        assert_eq!(segment_map(&map, 8192), 12288);
-        assert_eq!(segment_map(&map, 4096), 6144);
-        assert_eq!(segment_map(&map, 12288), 14336);
-        assert_eq!(segment_map(&map, -8192), -8192);
+        assert_eq!(segment_map(&map, 4 * 8192), 4 * 12288);
+        assert_eq!(segment_map(&map, 4 * 4096), 4 * 6144);
+        assert_eq!(segment_map(&map, 4 * 12288), 4 * 14336);
+        assert_eq!(segment_map(&map, 4 * -8192), 4 * -8192);
+        // Between two 2.14 values: 1,5 × 6 on the first slope.
+        assert_eq!(segment_map(&map, 6), 9);
         assert_eq!(segment_map(&[], 77), 77);
-        assert_eq!(segment_map(&pairs(&[(0, 100)]), 50), 150);
+        assert_eq!(segment_map(&pairs(&[(0, 100)]), 50), 450);
     }
 
     #[test]
@@ -767,7 +783,7 @@ pub mod tests {
                 .flatten()
                 .flat_map(|pair| ((pair * 16384.0) as i16).to_be_bytes())
                 .collect();
-            segment_map(&map, (value * ONE as f32) as i32) as f32 / ONE as f32
+            segment_map(&map, (value * 65536.0) as i32) as f32 / 65536.0
         };
         let (start, end) = ([-1.0, -1.0], [1.0, 1.0]);
         // Of three mappings of one coordinate the middle one holds there,
@@ -887,12 +903,12 @@ pub mod tests {
         let store_at = avar.len() + 8;
         avar.u32(0).u32(store_at as u32).bytes(&data);
         let avar = Avar::new(&avar.0, 1).unwrap();
-        let mut coords = [ONE];
+        let mut coords = [ONE_16_16];
         avar.map(&mut coords);
-        assert_eq!(coords, [ONE - 4096]);
-        let mut coords = [ONE / 2];
+        assert_eq!(coords, [ONE_16_16 * 3 / 4]);
+        let mut coords = [ONE_16_16 / 2];
         avar.map(&mut coords);
-        assert_eq!(coords, [ONE / 2 - 2048]);
+        assert_eq!(coords, [ONE_16_16 * 3 / 8]);
     }
 
     #[test]
@@ -900,9 +916,9 @@ pub mod tests {
         // One axis whose segment map takes 1 to `to`, and whose one region
         // holds everywhere, with the largest or the smallest 32-bit delta.
         for (delta, to, mapped) in [
-            (i32::MAX, 16384, ONE),
-            (i32::MIN, 16384, -ONE),
-            (i32::MIN, 28672, -ONE / 4),
+            (i32::MAX, 16384, ONE_16_16),
+            (i32::MIN, 16384, -ONE_16_16),
+            (i32::MIN, 28672, -ONE_16_16 / 4),
         ] {
             let mut avar = Bytes::default();
             avar.u16(2).u16(0).u16(0).u16(1).u16(2);
@@ -913,7 +929,7 @@ pub mod tests {
             avar.u16(1).u16(1).i16(0).i16(0).i16(0);
             avar.u16(1).u16(0x8001).u16(1).u16(0).i32(delta);
             let avar = Avar::new(&avar.0, 1).unwrap();
-            let mut coords = [ONE];
+            let mut coords = [ONE_16_16];
             avar.map(&mut coords);
             assert_eq!(coords, [mapped]);
         }

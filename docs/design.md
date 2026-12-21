@@ -334,15 +334,19 @@ scalars.
 
 **Variation instances.** A variable face's axes and named instances are in
 `fvar`. An instance turns the caller's coordinates into normalised ones from
-−1 to 1, in F2Dot14 (16-bit fixed point):
+−1 to 1, in Fixed (16.16 fixed point):
 
 1. Each value is clamped to its axis's range in `fvar` and scaled so that the
    axis's minimum, default, and maximum become −1, 0, and 1. An axis that the
    caller leaves out is at its default.
-2. `avar`'s segment maps apply.
-3. For `avar` version 2, the deltas of its item variation store apply, and the
-   result is clamped to [−1, 1]. The order is that of the avar2 specification
+2. `avar`'s segment maps apply. OpenType clamps their result to [−1, 1], but
+   HarfBuzz and FreeType leave it as it is, and so does FæType.
+3. For `avar` version 2, the deltas of its item variation store apply, each
+   limited to 2 either way as in HarfBuzz, and the result is clamped to
+   [−1, 1]. The order is that of the avar2 specification
    (`boring-expansion-spec/avar2.md`), which OpenType 1.9.1 does not include.
+4. The result is rounded to F2Dot14 (2.14 fixed point), which every other
+   table takes.
 
 Region scalars, the share of each delta that applies at the coordinates, are
 computed once per instance and cached. `gvar` deltas move points in O(points ×
