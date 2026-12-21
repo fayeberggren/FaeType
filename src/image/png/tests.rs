@@ -313,6 +313,28 @@ fn ignores_ancillary_chunks_with_bad_crcs() {
 }
 
 #[test]
+fn ignores_image_data_past_the_header_s_rows() {
+    let row = [0, 10, 20, 30];
+    let exact = decoded(&png(3, 1, 8, 0, 0, &[], &row), Form::Straight).unwrap();
+    for surplus in [&[7][..], &row, &[0; 700]] {
+        let data = [&row, surplus].concat();
+        let image = decoded(&png(3, 1, 8, 0, 0, &[], &data), Form::Straight);
+        assert_eq!(image.as_ref(), Ok(&exact), "{} bytes more", surplus.len());
+    }
+    // 60 rows of 9, 9, 9, whose first match runs past the first row.
+    let rows = [
+        0x78, 0xda, 0x63, 0xe0, 0xe4, 0xe4, 0x64, 0x18, 0x41, 0x18, 0x00, 0xf8, 0x6e, 0x06, 0x55,
+    ];
+    assert_eq!(
+        decoded(
+            &png(3, 1, 8, 0, 0, &[(b"IDAT", &rows)], &[]),
+            Form::Straight
+        ),
+        Ok([9, 9, 9, 255].repeat(3))
+    );
+}
+
+#[test]
 fn rejects_corrupt_and_oversized_images() {
     let good = png(2, 2, 8, 0, 0, &[], &[0, 1, 2, 0, 3, 4]);
     assert_eq!(
@@ -347,11 +369,6 @@ fn rejects_corrupt_and_oversized_images() {
     assert_eq!(
         decoded(&png(2, 2, 8, 0, 0, &[], &[0, 1, 2]), Form::Straight),
         Err(Error::Corrupt("image data ends early"))
-    );
-    // More data than the header implies passes the inflate limit.
-    assert_eq!(
-        decoded(&png(1, 1, 8, 0, 0, &[], &[0, 1, 2, 3]), Form::Straight),
-        Err(Error::LimitExceeded)
     );
     assert_eq!(
         size(&png(4097, 1, 8, 0, 0, &[], &[])),

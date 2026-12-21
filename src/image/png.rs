@@ -323,8 +323,10 @@ pub fn decode(data: &[u8], form: Form, output: &mut [u8]) -> Result<Size, Error>
     Ok(size)
 }
 
-/// Inflates the concatenated `IDAT` data into exactly `filtered`, the
-/// bytes the header implies. O(compressed bytes + filtered bytes).
+/// Inflates the concatenated `IDAT` data into `filtered`, the bytes the
+/// header implies, and no further: a crop that rewrites the header alone
+/// leaves more, which libpng ignores too. O(compressed bytes + filtered
+/// bytes).
 fn inflate(chunks: &[&[u8]], filtered: &mut [u8]) -> Result<(), Error> {
     let joined: Vec<u8>;
     let stream = if let [only] = chunks {
@@ -334,7 +336,8 @@ fn inflate(chunks: &[&[u8]], filtered: &mut [u8]) -> Result<(), Error> {
         &joined
     };
     let limits = Limits {
-        output: filtered.len() as u64,
+        // `filtered` bounds it.
+        output: u64::MAX,
         window: 32 << 10,
     };
     let progress =
@@ -344,11 +347,11 @@ fn inflate(chunks: &[&[u8]], filtered: &mut [u8]) -> Result<(), Error> {
                 compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
                 compress::Error::LimitExceeded => Error::LimitExceeded,
             })?;
-    if progress.done && progress.produced == filtered.len() {
+    // Input left once `filtered` is full is surplus; a stream cut off
+    // before its end leaves none.
+    let surplus = progress.consumed < stream.len();
+    if progress.produced == filtered.len() && (progress.done || surplus) {
         Ok(())
-    } else if progress.produced == filtered.len() && progress.consumed < stream.len() {
-        // More data than the header implies.
-        Err(Error::LimitExceeded)
     } else {
         Err(Error::Corrupt("image data ends early"))
     }
