@@ -47,6 +47,9 @@ mod cat {
     pub const PT: u8 = 19;
     /// The visarga and Shan tones.
     pub const SM: u8 = 20;
+    /// The superscript and subscript digits that write tones, which are
+    /// spacing and so need no base.
+    pub const SM_PST: u8 = 24;
     /// A variation selector.
     pub const VS: u8 = 21;
     pub const ZWJ: u8 = 22;
@@ -113,6 +116,7 @@ fn category(u: u32) -> u8 {
         0x1037 => DB,
         0x1063 | 0x1064 | 0x1069..=0x106D | 0xAA7B..=0xAA7D => PT,
         0x1038 | 0x1087..=0x108D | 0x108F | 0x109A..=0x109C => SM,
+        0x00B2 | 0x00B3 | 0x2074 | 0x2082..=0x2084 => SM_PST,
         0xFE00..=0xFE0F => VS,
         0x200C => ZWNJ,
         0x200D => ZWJ,
@@ -229,7 +233,7 @@ impl Cursor<'_> {
                 self.eat_all(cat::A);
                 self.eat(cat::DB);
                 self.eat(cat::AS);
-            } else if !self.eat(cat::SM) {
+            } else if !self.eat(cat::SM) && !self.eat(cat::SM_PST) {
                 break;
             }
         }
@@ -269,9 +273,10 @@ fn broken_syllable(infos: &[GlyphInfo], kinzi: bool) -> usize {
 }
 
 /// The length and kind of the syllable at the start of `infos`: the
-/// longest of a consonant syllable, a lone joiner (no Myanmar syllable),
-/// a broken syllable, and one other glyph, the first of them on a tie,
-/// with and without a kinzi, as HarfBuzz's machine matches.
+/// longest of a consonant syllable, a lone joiner or digit that writes a
+/// tone (no Myanmar syllable), a broken syllable, and one other glyph,
+/// the first of them on a tie, with and without a kinzi, as HarfBuzz's
+/// machine matches.
 /// O(syllable).
 fn scan(infos: &[GlyphInfo]) -> (usize, u8) {
     let first = Cursor { infos, at: 0 };
@@ -286,10 +291,10 @@ fn scan(infos: &[GlyphInfo]) -> (usize, u8) {
     } else {
         0
     });
-    let joiner = matches!(first.cat(0), cat::ZWJ | cat::ZWNJ);
+    let alone = matches!(first.cat(0), cat::ZWJ | cat::ZWNJ | cat::SM_PST);
     if consonant >= broken.max(1) {
         (consonant, CONSONANT)
-    } else if broken > 1 || (broken == 1 && !joiner) {
+    } else if broken > 1 || (broken == 1 && !alone) {
         (broken, BROKEN)
     } else {
         (1, NON_MYANMAR)
@@ -507,7 +512,9 @@ mod tests {
         assert_eq!(found(&[0x1004, 0x103A, 0x1039, 0x102D]), [(4, BROKEN)]);
         // The section signs take marks.
         assert_eq!(found(&[0x104A, 0x102D]), [(2, CONSONANT)]);
-        // Superscript two is no Myanmar character.
+        // A superscript digit writes a tone after a syllable, and needs
+        // none.
+        assert_eq!(found(&[0x1000, 0x102D, 0xB2]), [(3, CONSONANT)]);
         assert_eq!(found(&[0xB2, 0x1000]), [(1, NON_MYANMAR), (1, CONSONANT)]);
     }
 

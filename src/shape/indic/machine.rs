@@ -8,19 +8,22 @@
 //! syllable in the input"); this grammar extends them as the conformance
 //! data requires: any number of half or subjoined consonants and of
 //! matras, ZWJ or ZWNJ before a syllable modifier, and symbols and broken
-//! clusters, which take marks without forming syllables.
+//! clusters, which take marks without forming syllables. A spacing
+//! syllable modifier (SmPst) alone is no broken cluster but a character
+//! outside syllables, so it takes no dotted circle.
 //!
 //! The grammar, over [`Category`]:
 //!
 //! ```text
 //! c         = C | Ra
 //! z         = ZWJ | ZWNJ
+//! sm        = SM | SmPst
 //! nukta     = (ZWNJ? RS)? (N N?)?
 //! reph      = Ra H | Repha
 //! consonant = c ZWJ? nukta
 //! halant    = z? H (ZWJ N?)?
-//! matra     = z* (M | SM? MPst) N? H?
-//! modifiers = (z? SM SM? ZWNJ?)? A*
+//! matra     = z* (M | sm? MPst) N? H?
+//! modifiers = (z? sm sm? ZWNJ?)? A*
 //! rest      = (halant consonant)* CM? (halant | H ZWNJ | matra*) modifiers
 //!
 //! consonant syllable = (Repha | CS)? consonant rest
@@ -86,6 +89,10 @@ fn z() -> Grammar {
     one(&[Zwj, Zwnj])
 }
 
+fn sm() -> Grammar {
+    one(&[Sm, SmPst])
+}
+
 fn nukta() -> Grammar {
     seq([
         opt(seq([opt(one(&[Zwnj])), one(&[RegisterShifter])])),
@@ -108,7 +115,7 @@ fn halant() -> Grammar {
 fn matra() -> Grammar {
     seq([
         star(z()),
-        alt([one(&[M]), seq([opt(one(&[Sm])), one(&[MPst])])]),
+        alt([one(&[M]), seq([opt(sm()), one(&[MPst])])]),
         opt(one(&[N])),
         opt(one(&[H])),
     ])
@@ -116,12 +123,7 @@ fn matra() -> Grammar {
 
 fn modifiers() -> Grammar {
     seq([
-        opt(seq([
-            opt(z()),
-            one(&[Sm]),
-            opt(one(&[Sm])),
-            opt(one(&[Zwnj])),
-        ])),
+        opt(seq([opt(z()), sm(), opt(sm()), opt(one(&[Zwnj]))])),
         star(one(&[A])),
     ])
 }
@@ -157,6 +159,7 @@ fn machine() -> &'static Machine {
                 Kind::Symbol,
                 seq([one(&[Symbol]), opt(one(&[N])), modifiers()]),
             ),
+            (Kind::NonIndic, one(&[SmPst])),
             (Kind::Broken, seq([opt(reph()), nukta(), rest()])),
         ];
         Machine::new(
@@ -209,6 +212,9 @@ mod tests {
     fn marks_without_a_base_are_broken_clusters() {
         assert_eq!(kinds(&[M]), [(1, Kind::Broken)]);
         assert_eq!(kinds(&[Sm, Sm]), [(2, Kind::Broken)]);
+        // A spacing modifier needs no base, but may have one.
+        assert_eq!(kinds(&[SmPst]), [(1, Kind::NonIndic)]);
+        assert_eq!(kinds(&[C, M, SmPst]), [(3, Kind::Consonant)]);
         // A reph without a base takes its marks as a broken cluster.
         assert_eq!(kinds(&[Ra, H, M]), [(3, Kind::Broken)]);
         // Joiners alone are no syllable.

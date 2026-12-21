@@ -28,6 +28,9 @@ pub enum Category {
     M,
     /// A syllable modifier: bindu, visarga, and the like.
     Sm,
+    /// A syllable modifier that is spacing, such as the superscript
+    /// digits, and so needs no base.
+    SmPst,
     /// A Vedic accent or tone mark.
     A,
     /// A base for marks that is not a consonant, such as NBSP or a digit.
@@ -50,7 +53,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub(super) const ALL: [Category; 19] = [
+    pub(super) const ALL: [Category; 20] = [
         Category::X,
         Category::C,
         Category::V,
@@ -60,6 +63,7 @@ impl Category {
         Category::Zwj,
         Category::M,
         Category::Sm,
+        Category::SmPst,
         Category::A,
         Category::Placeholder,
         Category::DottedCircle,
@@ -349,12 +353,15 @@ pub fn properties(c: char) -> (Category, Position) {
     let category = match category_override(u) {
         Some(category) => category,
         None if !in_indic_block(u) => Category::X,
-        None => syllabic(p.indic_syllabic_category),
+        None => match syllabic(p.indic_syllabic_category) {
+            Category::Sm if p.indic_positional_category == Ipc::NotApplicable => Category::SmPst,
+            category => category,
+        },
     };
     let position = match category {
         _ if category.is_consonant() => Position::Base,
         Category::M | Category::MPst => matra_position(u, positional(p.indic_positional_category)),
-        Category::Sm | Category::A | Category::Symbol => Position::Modifier,
+        Category::Sm | Category::SmPst | Category::A | Category::Symbol => Position::Modifier,
         Category::RegisterShifter => positional(p.indic_positional_category),
         _ => Position::End,
     };
@@ -396,8 +403,9 @@ mod tests {
         assert_eq!(of(0x0A75), (Cm, Base));
         assert_eq!(of(0x0CF1), (Cs, Base));
         assert_eq!(of(0x0041), (X, End));
-        // Gurmukhi iri; Grantha signs Tamil uses.
+        // Gurmukhi iri; a superscript digit; Grantha signs Tamil uses.
         assert_eq!(of(0x0A72), (C, Base));
+        assert_eq!(of(0x00B2), (SmPst, Modifier));
         assert_eq!(of(0x11303), (Sm, Modifier));
         assert_eq!(of(0x1133C), (N, End));
         assert_eq!(of(0x2022), (Placeholder, Base));
