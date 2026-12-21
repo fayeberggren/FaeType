@@ -156,8 +156,8 @@ sequences through `morx`. A face shaped through `morx` skips the script shaper
 of [shaping](#shaping) step 3, as HarfBuzz replaces any complex shaper for
 such faces, since `morx` does its own reordering. When a face has both
 tables, FæType uses `GSUB`, which it also positions, where HarfBuzz prefers
-`morx`. `kerx` and `trak` are not read, so AAT-only faces get default
-positioning. TrueType instruction tables (`fpgm`, `prep`, `cvt `, `cvar`) and
+`morx`. `kerx` and `trak` are not read, so an AAT-only face is positioned by
+its advances and the fallbacks of [shaping](#shaping) step 5. TrueType instruction tables (`fpgm`, `prep`, `cvt `, `cvar`) and
 glyph instructions are never read or run.
 
 | Value | Validation |
@@ -264,26 +264,28 @@ a `Scratch` keeps them scaled for the instance and size it last fitted.
    sign; the Khmer shaper
    splits U+17BE, U+17BF, U+17C0, U+17C4, and U+17C5 into U+17C1 and
    themselves; the Indic shaper keeps Devanagari RRA, Bengali RRA and
-   RHA, and Tamil AU whole, and recomposes no split vowel sign but Bengali
-   YYA. O(n).
+   RHA, and Tamil AU whole, recomposes no split vowel sign, and recomposes
+   Bengali YYA, which Unicode excludes from composition. O(n).
 2. **Map** code points to glyphs through `cmap`, with format 14 for variation
    selectors. At an odd bidi level a character with a `Bidi_Mirroring_Glyph`
    maps to its mirror when the font has it, and every other character of the
    run gets the `rtlm` feature, including mirrored characters with no mirror
    code point such as ∑, as HarfBuzz does. Default-ignorables keep their own
-   glyph, or the space glyph, and are marked. A skippable joiner matches when
+   glyph through `GSUB` and `GPOS`, and are marked. A skippable joiner matches when
    it is the glyph a lookup expects and is skipped otherwise, as HarfBuzz's
    matcher does (`SKIP_MAYBE`): in `GSUB` ZWJ is skippable while matching and
    ZWNJ only in backtrack and lookahead, so ZWNJ still blocks a ligature, and
-   in `GPOS` both are; CGJ, the Mongolian free variation selectors
-   (U+180B–U+180D, U+180F), and tags are skipped only in `GPOS`. HarfBuzz's
+   in `GPOS` both are; the Mongolian free variation selectors
+   (U+180B–U+180D, U+180F), tags, and a CGJ that blocks a reordering are
+   skipped only in `GPOS`, and any other CGJ in `GSUB` too. HarfBuzz's
    manual-joiner flags turn skipping off: the Indic and Khmer shapers for ZWJ
    and ZWNJ on their own feature lists, not `locl`, `ccmp`, or the common
    features, Myanmar for ZWJ on its own, the Arabic shaper for ZWJ on `ccmp`,
    `locl`, `rlig`, `rclt`, and `calt`, and USE for ZWJ on `akhn`, `rphf`,
-   `pref`, and its basic and other features. After `GSUB` the joiners become
-   zero-width hidden glyphs, so emoji ZWJ ligatures, which name the ZWJ glyph
-   as a component, still form.
+   `pref`, and its basic and other features. After `GPOS`, the
+   default-ignorables that no lookup replaced get no advance and the space
+   glyph, or are removed when the face has none, so emoji ZWJ ligatures,
+   which name the ZWJ glyph as a component, still form.
 3. **Select the script shaper** by HarfBuzz's rules (`hb-ot-shaper.hh`): the
    Arabic shaper serves Arabic and Syriac in horizontal text when the font's
    `GSUB` script is other than `DFLT` or the script is Arabic; Indic scripts
@@ -333,10 +335,11 @@ a `Scratch` keeps them scaled for the instance and size it last fitted.
    has no `kern` feature or the shaper applies no `GPOS`, for the default,
    Arabic, Hebrew, and Hangul shapers only, as HarfBuzz has it, not the
    Indic, Khmer, Myanmar, USE, or Thai shapers, even with `kern` asked for;
-   mark positioning from glyph bounds and combining classes when the face has no
-   `GPOS` and the shaper allows it, as HarfBuzz's default, Arabic, Hebrew, and
-   Hangul shapers do, not the Indic, Khmer, Myanmar, USE, or Thai shapers, nor
-   the plain shaper a `morx` face gets for complex scripts; space and width
+   mark positioning from glyph bounds and combining classes when no `GPOS` is
+   applied and the script's shaper allows it, as HarfBuzz's default, Arabic,
+   Hebrew, and Hangul shapers do, not the Indic, Khmer, Myanmar, USE, or Thai
+   shapers; a face shaped through `morx` follows its script's shaper here
+   too, though `morx` replaces that shaper; space and width
    fallbacks for missing space glyphs.
 
 Lookups carry the exact set of glyphs their subtables start at, a bit per
