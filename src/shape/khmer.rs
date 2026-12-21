@@ -73,7 +73,7 @@ fn category(u: u32) -> u8 {
         0x17C6 | 0x17CB | 0x17CD..=0x17D1 => XGROUP,
         0x17C7 | 0x17C8 | 0x17D3 | 0x17DD => YGROUP,
         0x17D2 => COENG,
-        0x17D9 | 0x17E0..=0x17E9 | 0x17F0..=0x17F9 => PLACEHOLDER,
+        0x17D9 | 0x17E0..=0x17E9 | 0x0030..=0x0039 => PLACEHOLDER,
         0x200C => ZWNJ,
         0x200D => ZWJ,
         0x25CC => DOTTED_CIRCLE,
@@ -423,6 +423,13 @@ mod tests {
                 (vec![0x200C], NON_KHMER),
                 (vec![0x17C9], BROKEN),
             ]
+        );
+        // Latin digits take marks as Khmer ones do; the divination signs
+        // take none.
+        assert_eq!(found(&[0x31, 0x17C9]), [(vec![0x31, 0x17C9], CONSONANT)]);
+        assert_eq!(
+            found(&[0x17F1, 0x17C9]),
+            [(vec![0x17F1], NON_KHMER), (vec![0x17C9], BROKEN)]
         );
         // BATHAMASAT and ATTHACAN come last.
         let word = [0x1780, 0x17C7, 0x17D3];
