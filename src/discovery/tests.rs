@@ -834,11 +834,15 @@ fn walks_against_a_previous_index_as_from_nothing() {
         let changed = fs::File::open(changed).unwrap();
         changed.set_modified(future).unwrap();
     }
-    let kept = |path: &Path| scan::mtime(&fs::metadata(path).unwrap());
+    let kept = |path: &Path| {
+        let meta = fs::metadata(path).unwrap();
+        (scan::mtime(&meta), scan::ctime(&meta))
+    };
     let stored = index.directories.iter_mut().find(|d| d.path == *dir);
-    stored.unwrap().mtime = kept(dir);
+    let stored = stored.unwrap();
+    (stored.mtime, stored.ctime) = kept(dir);
     let file = index.files.iter_mut().find(|f| f.path() == path).unwrap();
-    file.mtime = kept(&path);
+    (file.mtime, file.ctime) = kept(&path);
     let (index, stats) = walked(index);
     assert_eq!((stats.reused, stats.read, stats.listed), (2, 1, 1));
     let stored = index.directories.iter().find(|d| d.path == *dir);
@@ -957,7 +961,9 @@ fn reads_again_from_the_cache_what_the_clock_has_not_passed() {
     let file = root.path().join("fonts/a.ttf");
     fs::File::open(&file).unwrap().set_modified(future).unwrap();
     let mut index = cache::decode(&fs::read(&path).unwrap()).unwrap();
-    index.files[0].mtime = scan::mtime(&fs::metadata(&file).unwrap());
+    let meta = fs::metadata(&file).unwrap();
+    index.files[0].mtime = scan::mtime(&meta);
+    index.files[0].ctime = scan::ctime(&meta);
     fs::write(&path, cache::encode(&index)).unwrap();
     let warm = FontCollection::scan(options(root.path()));
     assert_eq!(warm.report().cache, CacheState::Loaded);
@@ -3228,4 +3234,116 @@ fn finds_the_font_of_a_link_that_pointed_to_nothing() {
     ] {
         assert_eq!(found.family("Beta").len(), 1);
     }
+}
+
+/// Sets the modification time of `path` to one second after the epoch, as
+/// Nix's store does for everything in it; OSTree sets the epoch.
+fn stamp(path: impl AsRef<Path>) {
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    fs::File::open(path).unwrap().set_modified(time).unwrap();
+}
+
+/// Package stores give every file and directory one modification time, so
+/// an update shows only in what else a stat says: a profile's link moves
+/// to another tree, as in Nix, and a file is replaced by one of its size
+/// and time, as between two OSTree deployments.
+#[test]
+fn finds_updates_in_stores_with_constant_times() {
+    let root = TempDir::new("stores");
+    let (profile, fonts) = (
+        root.path().join("profile"),
+        root.path().join("profile/fonts"),
+    );
+    root.write(
+        "etc/fonts.conf",
+        conf(&format!("<dir>{}</dir>", fonts.display())),
+    );
+    // The trees of two updates are made more than a clock tick apart.
+    let tree = |files: &[(&str, &'static str)]| {
+        std::thread::sleep(Duration::from_millis(20));
+        for (path, family) in files {
+            let path = root.write(path, font(&spec(family, "a")));
+            stamp(&path);
+            stamp(path.parent().unwrap());
+        }
+    };
+    tree(&[("1/fonts/a.ttf", "Alpha 1")]);
+    tree(&[("2/fonts/a.ttf", "Alpha 2"), ("2/fonts/b.ttf", "Beta")]);
+    let size = |path: &str| fs::metadata(root.path().join(path)).unwrap().len();
+    assert_eq!(size("1/fonts/a.ttf"), size("2/fonts/a.ttf"));
+    let link = |tree: &str| {
+        let _ = fs::remove_file(&profile);
+        std::os::unix::fs::symlink(root.path().join(tree), &profile).unwrap();
+    };
+    // What a rescan and a start from the cache find, which reads what
+    // changed and then nothing.
+    let found = |collection: &FontCollection, families: &[&str], read: usize| {
+        let rescanned = collection.rescan();
+        assert_eq!(rescanned.report().walk.read, read);
+        let warm = FontCollection::scan(options(root.path()));
+        assert_eq!(warm.report().cache, CacheState::Loaded);
+        assert_eq!((warm.report().walk.read, warm.report().walk.listed), (0, 0));
+        for collection in [&rescanned, &warm] {
+            let faces = collection.faces().iter();
+            let found: Vec<_> = faces.filter_map(|face| face.family()).collect();
+            assert_eq!(found, families);
+        }
+        rescanned
+    };
+    link("1");
+    let collection = FontCollection::scan(options(root.path()));
+    let collection = found(&collection, &["Alpha 1"], 0);
+    link("2");
+    let collection = found(&collection, &["Alpha 2", "Beta"], 2);
+    // In place, the directory's entries staying as they were.
+    tree(&[("new/a.ttf", "Gamma 3")]);
+    let directory = root.path().join("2/fonts");
+    fs::rename(root.path().join("new/a.ttf"), directory.join("a.ttf")).unwrap();
+    stamp(directory);
+    assert_eq!(size("1/fonts/a.ttf"), size("2/fonts/a.ttf"));
+    found(&collection, &["Gamma 3", "Beta"], 1);
+}
+
+/// In an image of a package store, as composefs mounts for OSTree, no time
+/// tells of a change, and a renamed file leaves its directory's inode number
+/// and size as they were too: every start lists the directories, and writes
+/// the cache only when their entries changed.
+#[test]
+fn finds_updates_in_images_with_every_time_constant() {
+    scan::tests::IN_IMAGE.set(true);
+    let root = TempDir::new("image");
+    let fonts = root.path().join("fonts");
+    root.write("fonts/Foo-1.1.ttf", font(&spec("Foo 1.1", "a")));
+    root.write("fonts/sub/Bar.ttf", font(&spec("Bar", "a")));
+    root.write(
+        "etc/fonts.conf",
+        conf(&format!("<dir>{}</dir>", fonts.display())),
+    );
+    let stamped = || {
+        for path in ["sub/Bar.ttf", "sub", ""] {
+            stamp(fonts.join(path));
+        }
+    };
+    let start = |families: &[&str], read, written| {
+        let warm = FontCollection::scan(options(root.path()));
+        let faces = warm.faces().iter();
+        let found: Vec<_> = faces.filter_map(|face| face.family()).collect();
+        assert_eq!(found, families);
+        let report = warm.report();
+        assert_eq!((report.walk.read, report.cache_written), (read, written));
+    };
+    stamp(fonts.join("Foo-1.1.ttf"));
+    stamped();
+    start(&["Foo 1.1", "Bar"], 2, true);
+    start(&["Foo 1.1", "Bar"], 0, false);
+    fs::remove_file(fonts.join("Foo-1.1.ttf")).unwrap();
+    stamp(root.write("fonts/Foo-1.2.ttf", font(&spec("Foo 1.2", "a"))));
+    stamped();
+    start(&["Foo 1.2", "Bar"], 1, true);
+    start(&["Foo 1.2", "Bar"], 0, false);
+    // A directory whose files are what they were, one more among them.
+    stamp(root.write("fonts/sub/Baz.ttf", font(&spec("Baz", "a"))));
+    stamped();
+    start(&["Foo 1.2", "Bar", "Baz"], 1, true);
+    scan::tests::IN_IMAGE.set(false);
 }

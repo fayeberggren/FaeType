@@ -289,8 +289,8 @@ impl FontCollection {
             cache_error: None,
             rejected_faces: 0,
         };
-        // A changed file is read, and an added, removed, or renamed entry
-        // changes its directory's time, so the directory is listed.
+        // A changed file is read, and a directory with an entry added,
+        // removed, or renamed is listed.
         let changed = walk.read > 0
             || walk.listed > 0
             || index.files.len() != old_files
@@ -379,8 +379,10 @@ impl FontCollection {
 
     /// The bytes of `record`'s file: those another face of the file holds,
     /// else the file mapped when it lies under `/usr/share` and read whole
-    /// otherwise, checked against the size and time the scan saw.
-    /// O(file bytes) when read.
+    /// otherwise, checked against the size and modification time the scan
+    /// saw, not the status-change time, which a new hard link to the file
+    /// moves too, as each deployment of OSTree makes. O(file bytes) when
+    /// read.
     fn file_bytes(&self, record: &FaceRecord) -> Result<Shared, &'static str> {
         let lock = || self.files.lock().unwrap_or_else(PoisonError::into_inner);
         let path = record.path();

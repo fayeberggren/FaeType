@@ -6,7 +6,7 @@
 //! their entries' names in one run of bytes; the face records' [`Records`],
 //! their strings in one run of text and their other variable-length parts
 //! in one run of data; the walked files, each with its path's place in the
-//! data, its size, its time, its face count, and whether its read was
+//! data, its size, its times, its face count, and whether its read was
 //! refused; and each file's face records in turn, a fixed
 //! number of bytes each ([`FACE`]). Any process of the user can write it,
 //! so it is untrusted input: every count is checked against the bytes left
@@ -48,7 +48,7 @@ const MAX_NAME: usize = 255;
 
 /// The cache format, in the file name and the header; a change to what
 /// the file holds increments it.
-pub const FORMAT: u32 = 7;
+pub const FORMAT: u32 = 8;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 
@@ -72,9 +72,9 @@ const MAX_SIZE: u64 = 256 << 20;
 pub(crate) const FACE: usize = 4 + 6 * 6 + 6 + 4 * 8 + 3 + 6 + 6 + 8;
 
 /// The bytes of a walked file: its path's start in the data and length,
-/// its size, its time, its face count, and 1 when its read was refused,
-/// else 0.
-const FILE: usize = 4 + 4 + 8 + 8 + 4 + 1;
+/// its size, its modification and status-change times, its face count, and
+/// 1 when its read was refused, else 0.
+const FILE: usize = 4 + 4 + 8 + 8 + 8 + 4 + 1;
 
 /// The cache file's name.
 pub fn file_name() -> String {
@@ -189,6 +189,7 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
     for dir in &index.directories {
         payload.bytes(dir.path.as_os_str().as_bytes());
         payload.i64(dir.mtime);
+        payload.i64(dir.ctime);
         payload.u32(dir.entries.len() as u32);
         payload.bytes(dir.entries.names());
         for (name, kind) in dir.entries.iter() {
@@ -210,6 +211,7 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
         tables.u32(path.len);
         tables.u64(file.size);
         tables.i64(file.mtime);
+        tables.i64(file.ctime);
         tables.u32(file.faces);
         tables.u8(u8::from(file.unreadable));
     }
@@ -367,14 +369,15 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         at: 0,
     };
     let mut index = Index::default();
-    // A directory takes at least its path's length, a time, a count, and
+    // A directory takes at least its path's length, two times, a count, and
     // its names' length.
-    let count = reader.count(4 + 8 + 4 + 4, usize::MAX)?;
+    let count = reader.count(4 + 8 + 8 + 4 + 4, usize::MAX)?;
     index.directories.reserve(count.min(RESERVE));
     let mut entries_left = MAX_ENTRIES;
     for _ in 0..count {
         let path = reader.path()?;
         let mtime = reader.i64()?;
+        let ctime = reader.i64()?;
         // An entry takes at least a name byte, its kind, and its length.
         let entries = reader.count(1 + 1 + 2, entries_left)?;
         entries_left -= entries;
@@ -409,13 +412,14 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         index.directories.push(Directory {
             path,
             mtime,
+            ctime,
             entries,
         });
     }
     let text = String::from_utf8(reader.bytes()?.to_vec()).map_err(|_| Corrupt("text"))?;
     let data = reader.bytes()?.to_vec();
     let records = Arc::new(Records { text, data });
-    // A file takes its path's place, size, time, face count, and whether
+    // A file takes its path's place, size, times, face count, and whether
     // its read was refused; the paths lie one after another from the start
     // of the data.
     let count = reader.count(FILE, usize::MAX)?;
@@ -436,12 +440,13 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         paths_end += path_at.len;
         let size = u64::from_le_bytes(file[8..16].try_into().expect("8 bytes"));
         let mtime = i64::from_le_bytes(file[16..24].try_into().expect("8 bytes"));
-        let count = field(24);
+        let ctime = i64::from_le_bytes(file[24..32].try_into().expect("8 bytes"));
+        let count = field(32);
         if count > MAX_FACES {
             return Err(Corrupt("count"));
         }
         // An unreadable file has no faces.
-        let unreadable = match file[28] {
+        let unreadable = match file[36] {
             0 => false,
             1 if count == 0 => true,
             _ => return Err(Corrupt("unreadable file")),
@@ -451,6 +456,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             path_at,
             size,
             mtime,
+            ctime,
             first_face: faces,
             faces: count,
             unreadable,

@@ -11,7 +11,18 @@
 //! from a file into a directory without a change of the link's directory;
 //! every file is checked by size and modification time, since a file
 //! overwritten in place leaves its directory's time alone, and only new or
-//! changed files are read.
+//! changed files are read. Directories and files are told apart by their
+//! status-change times too, which the kernel moves with every change and no
+//! call sets, since a package store gives every one the same modification
+//! time.
+//!
+//! A file system image of such a store, such as the erofs image a composefs
+//! OSTree deployment mounts, gives that constant for the status-change time
+//! as well ([`is_constant`]). Neither time then tells of a change, nor does
+//! an inode number, which is a place in the image that another entry can
+//! take, and which overlayfs need not keep between mounts. So such a
+//! directory is listed at every walk, and its entries compared; a file
+//! replaced there by one of its name and size is not seen to change.
 //!
 //! Timestamps are coarse: a file added in the clock tick its directory
 //! was listed in leaves the directory's time unchanged, and a file written
@@ -22,12 +33,11 @@
 //! the next walk lists or reads it again.
 //!
 //! A file whose stat succeeds but whose read is refused for want of
-//! permission is indexed as unreadable, with no faces, by its size and
-//! status-change time, which a change of its permissions or owner moves as
-//! well as a change of its contents; a walk reads it again only once either
-//! changes, as it does any other file. One whose read fails otherwise,
-//! through an I/O error or the process's limits, such as on open files, is
-//! left out of the index, so the next walk reads it again.
+//! permission is indexed as unreadable, with no faces; a walk reads it
+//! again only once it changes, as it does any other file, and a change of
+//! its permissions or owner moves its status-change time. One whose read
+//! fails otherwise, through an I/O error or the process's limits, such as
+//! on open files, is left out of the index, so the next walk reads it again.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -128,27 +138,35 @@ impl Entries {
     }
 }
 
-/// A walked directory: its modification time and its entries, sorted by
-/// name.
+/// A walked directory: its modification and status-change times, and its
+/// entries, sorted by name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Directory {
     pub path: PathBuf,
     pub mtime: i64,
+    pub ctime: i64,
     pub entries: Entries,
 }
 
+impl Directory {
+    /// Whether `meta`, of the directory at its path, is of the directory it
+    /// indexes, its entries as they were. O(1).
+    pub fn matches(&self, meta: &fs::Metadata) -> bool {
+        mtime(meta) == self.mtime && ctime(meta) == self.ctime
+    }
+}
+
 /// A walked file, a font or not: its path in `records`, which its faces'
-/// records share, its size and time, where its faces start in its index's
-/// faces and how many it has, and whether its read was refused, which
-/// leaves it no faces.
+/// records share, its size, modification and status-change times, where its
+/// faces start in its index's faces and how many it has, and whether its
+/// read was refused, which leaves it no faces.
 #[derive(Clone, Debug)]
 pub(crate) struct FileEntry {
     pub records: Arc<Records>,
     pub path_at: Span,
     pub size: u64,
-    /// Its modification time, or for an unreadable file its status-change
-    /// time ([`FileEntry::time`]).
     pub mtime: i64,
+    pub ctime: i64,
     pub first_face: u32,
     pub faces: u32,
     pub unreadable: bool,
@@ -159,21 +177,13 @@ impl FileEntry {
         Path::new(OsStr::from_bytes(self.records.bytes(self.path_at)))
     }
 
-    /// The time of `meta` it is indexed by: the modification time, or for
-    /// an unreadable file the status-change time, which a change of its
-    /// permissions or owner moves too. O(1).
-    pub fn time(&self, meta: &fs::Metadata) -> i64 {
-        if self.unreadable {
-            ctime(meta)
-        } else {
-            mtime(meta)
-        }
-    }
-
     /// Whether `meta`, of its path, is of the file it indexes: a file of
-    /// its size and time. O(1).
+    /// its size and times. O(1).
     pub fn matches(&self, meta: &fs::Metadata) -> bool {
-        meta.is_file() && meta.len() == self.size && self.time(meta) == self.mtime
+        meta.is_file()
+            && meta.len() == self.size
+            && mtime(meta) == self.mtime
+            && ctime(meta) == self.ctime
     }
 
     /// Where its faces lie in its index's faces.
@@ -189,6 +199,7 @@ impl PartialEq for FileEntry {
         self.path() == other.path()
             && self.size == other.size
             && self.mtime == other.mtime
+            && self.ctime == other.ctime
             && self.face_range() == other.face_range()
             && self.unreadable == other.unreadable
     }
@@ -206,8 +217,8 @@ pub(crate) struct Index {
 /// What a walk did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WalkStats {
-    /// Directories walked, and those of them listed because they were new
-    /// or their modification time changed.
+    /// Directories walked, and those of them that were new or had changed,
+    /// and so were listed.
     pub directories: usize,
     pub listed: usize,
     /// Files walked, those read because they were new or changed, and
@@ -233,8 +244,9 @@ pub struct WalkStats {
 /// it, for the walk not to trust it: 2 s, FAT's timestamp granularity.
 pub(crate) const RACY: i64 = 2_000_000_000;
 
-/// The stored time of a directory or file modified within [`RACY`] of
-/// its walk, or after it.
+/// The stored modification time of a directory or file modified within
+/// [`RACY`] of its walk, or after it, or whose status changed then where its
+/// read was refused.
 pub(crate) const UNVERIFIED: i64 = i64::MIN;
 
 /// `meta`'s modification time in nanoseconds since the Unix epoch,
@@ -246,7 +258,18 @@ pub(crate) fn mtime(meta: &fs::Metadata) -> i64 {
 /// `meta`'s status-change time in nanoseconds since the Unix epoch,
 /// saturating.
 pub(crate) fn ctime(meta: &fs::Metadata) -> i64 {
+    #[cfg(test)]
+    if tests::IN_IMAGE.get() {
+        return 0;
+    }
     nanoseconds(meta.ctime(), meta.ctime_nsec())
+}
+
+/// Whether a status-change time is the constant that an image of a package
+/// store gives everything in it, and so says nothing of a change: at most
+/// one second after the epoch, Nix's constant; OSTree's is the epoch.
+fn is_constant(ctime: i64) -> bool {
+    ctime <= 1_000_000_000
 }
 
 /// `seconds` and `nanos` since the Unix epoch in nanoseconds, saturating.
@@ -396,11 +419,11 @@ struct Prefix {
 /// the first that is neither, it keeps that prefix of `old` and builds the
 /// rest after it, moving the entries of unchanged ones in. O(d + f)
 /// directory and file stats for d directories and f files, and as many for
-/// the links among them, plus O(e log e) per listed
-/// directory of e entries and the reads of new or changed files; the
-/// previous index's entries are found in O(path length) each, as
-/// [`Previous`] finds them, and a directory not next of it in O(d × path
-/// length) while the walk meets it in order.
+/// the links among them, plus O(e log e) per listed directory of e entries,
+/// one whose times are an image's constant at every walk, and the reads of
+/// new or changed files; the previous index's entries are found in O(path
+/// length) each, as [`Previous`] finds them, and a directory not next of it
+/// in O(d × path length) while the walk meets it in order.
 pub(crate) fn walk(
     roots: &[PathBuf],
     mut old: Index,
@@ -446,11 +469,6 @@ pub(crate) fn walk(
             }
             let mtime = mtime(&meta);
             let next = same.and_then(|prefix| old.directories.get(prefix.directories));
-            let in_prefix = next.is_some_and(|next| {
-                next.path.as_os_str() == dir.as_os_str()
-                    && next.mtime == mtime
-                    && settled(mtime) == mtime
-            });
             // A directory `old` does not hold went unindexed, as one that
             // cannot be listed does: while it still cannot, the walk keeps
             // the prefix. One it holds later is found by its path.
@@ -461,13 +479,21 @@ pub(crate) fn walk(
                         .any(|old| old.path == dir)
             });
             let mut listed = None;
-            if unindexed {
+            if unindexed || is_constant(ctime(&meta)) {
                 listed = list(&dir);
                 if listed.is_none() {
                     stats.unreadable += 1;
                     continue;
                 }
             }
+            let in_prefix = next.is_some_and(|next| {
+                next.path.as_os_str() == dir.as_os_str()
+                    && next.matches(&meta)
+                    && settled(mtime) == mtime
+                    && listed
+                        .as_ref()
+                        .is_none_or(|entries| *entries == next.entries)
+            });
             // A directory of the prefix lends its entries to the walk, which
             // gives them back after: a split keeps the prefix in `old`.
             let lent = same.filter(|_| in_prefix).map(|prefix| prefix.directories);
@@ -486,7 +512,7 @@ pub(crate) fn walk(
                         None => old_directories.take(&dir),
                     };
                     match previous {
-                        Some(old) if old.mtime == mtime && settled(mtime) == mtime => old.entries,
+                        Some(old) if old.matches(&meta) && settled(mtime) == mtime => old.entries,
                         _ => match listed.or_else(|| list(&dir)) {
                             Some(entries) => {
                                 stats.listed += 1;
@@ -568,7 +594,6 @@ pub(crate) fn walk(
                 let Some((mut file, read)) = visited else {
                     continue;
                 };
-                file.mtime = settled(file.mtime);
                 let faces = match &read {
                     Some(faces) => faces.as_slice(),
                     None => old.faces.get(file.face_range()).unwrap_or_default(),
@@ -592,6 +617,7 @@ pub(crate) fn walk(
                 index.directories.push(Directory {
                     path: dir,
                     mtime: settled(mtime),
+                    ctime: ctime(&meta),
                     entries,
                 });
             }
@@ -630,8 +656,8 @@ fn split(
 
 /// Whether `file`, the previous index's next file, is the unchanged file
 /// of entry `name` of `dir`, which `accept` keeps: its path's bytes are
-/// what the walk makes of the entry, and it is a file of the same size
-/// and time ([`FileEntry::matches`]). O(path length) and a stat.
+/// what the walk makes of the entry, and it is the file indexed
+/// ([`FileEntry::matches`]). O(path length) and a stat.
 fn unchanged(file: &FileEntry, dir: &Path, name: &OsStr, accept: impl Fn(&Path) -> bool) -> bool {
     let path = file.path();
     is_child(path, dir, name)
@@ -661,8 +687,8 @@ fn look_at(path: &Path, accept: impl Fn(&Path) -> bool, stats: &mut WalkStats) -
 }
 
 /// The entry of the file `visit` names, with its faces when read: its
-/// previous entry, moved, without, when its size and time are unchanged
-/// ([`FileEntry::matches`]) and the time is one `settled` keeps, so that
+/// previous entry, moved, without, when it is unchanged
+/// ([`FileEntry::matches`]) and its time is one `settled` keeps, so that
 /// its faces are the previous index's; else its faces read anew, none when
 /// its read is refused, which marks it unreadable. `None` when its stat
 /// fails, it is no file, or its read fails otherwise. O(as for
@@ -720,11 +746,20 @@ fn visit_file(
             return None;
         }
     };
+    // A change of permissions moves the status-change time alone.
+    let latest = match unreadable {
+        true => mtime.max(ctime(&meta)),
+        false => mtime,
+    };
     let file = FileEntry {
         records,
         path_at,
         size,
-        mtime: if unreadable { ctime(&meta) } else { mtime },
+        mtime: match settled(latest) {
+            UNVERIFIED => UNVERIFIED,
+            _ => mtime,
+        },
+        ctime: ctime(&meta),
         first_face: 0,
         faces: 0,
         unreadable,
@@ -733,8 +768,14 @@ fn visit_file(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Whether this thread's walks see the status-change times of a
+        /// package store's image, which only root can mount.
+        pub(crate) static IN_IMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     /// The bytes `join` makes, not paths equal component by component,
     /// which the walk finds by path instead.

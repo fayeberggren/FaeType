@@ -1134,19 +1134,24 @@ A rescan walks the font directories recursively, as Fontconfig scans each
 `<dir>`, and parses only new and changed files. It takes O(directories +
 files).
 
-- **Added and removed entries** show in a directory's mtime.
+- **Added and removed entries** show in a directory's mtime and status-change
+  time.
 - **Links** are followed again at every walk, since what a link points to can
   change without its directory.
-- **Changed files** show in their own size and mtime, which are compared for
-  every indexed file. A file overwritten in place leaves its directory's mtime
-  alone.
+- **Changed files** show in their own size, mtime, and status-change time, which
+  are compared for every indexed file. A file overwritten in place leaves its
+  directory's times alone.
+- **Package stores** give everything in them one mtime, Nix one second after the
+  epoch and OSTree the epoch. There only the status-change time tells of an
+  update.
 - **What is parsed** is the table directory, `COLR`, `OS/2`, `cmap`, `fvar`,
   `head`, `hhea`, `maxp`, `name`, `post`, and the script lists of `GSUB` and
   `GPOS`.
 
 | Case | What the rescan does |
 |---|---|
-| A file may not be read for want of permission, though its `stat` succeeds | It is indexed as unreadable, by its size and its status-change time in place of its mtime, since a change of its permissions moves the former too. It is read again once either changes |
+| A file may not be read for want of permission, though its `stat` succeeds | It is indexed as unreadable, and read again once its size or one of its times changes, as its status-change time does with its permissions |
+| The status-change times are the store's constant too, as in the file system image that composefs mounts for OSTree | Every walk lists such a directory and compares its entries. A file that another of its name and size replaces there goes unseen |
 | Reading a file fails otherwise | The next walk reads it again |
 | A file or directory was modified within 2 s before a walk, or after it | The next walk checks it again, since coarse timestamps can hide a change |
 | The clock has not yet passed a stored time by 2 s, as after it was set back | The current walk lists the directory or reads the file again |
