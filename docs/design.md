@@ -2290,7 +2290,7 @@ covers each measured unit of a stroke 1,1 to 8 times:
 
 | Unit | Retired instructions |
 |---|---|
-| A stroke's unit, with its outline written as polygons | 88 to 634. The heaviest dash curves at about one dash end a measured span |
+| A stroke's unit, with its outline written as polygons | 88 to 634. The heaviest strokes are dashed curves, with about one dash end for each measured span |
 | A pixel operation of a solid fill or a group's composite | 44 to 55 |
 | A pixel operation of a gradient | Up to 229 |
 | A pixel of the picture's own | 177 |
@@ -2398,7 +2398,8 @@ a side. The number of steps:
 - The inner side runs through the vertex, so nonzero winding fills overlaps and
   cusps, and no self-intersection needs removing.
 - Each vertex keeps the path's own directions, inside a curve its derivative.
-  The turns between them and its chords turn round within the tolerance.
+  Where a chord's direction differs from the path's at a vertex, the stroke
+  turns from one to the other as a round join does, within the tolerance.
 - On a vertex's inner side, a turn of less than a right angle ends the chord's
   stroke on the curve's own normal. A larger one runs through the vertex.
 - Cubics are flattened through their inflections and cusps, so each chord lies
