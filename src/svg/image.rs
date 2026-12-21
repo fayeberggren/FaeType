@@ -27,12 +27,12 @@ use crate::paint::{self, Extend, Image, ImagePaint, Op, multiply};
 
 /// The bytes of base64 `text`, whitespace skipped and padding optional;
 /// `None` for any other character or a dangling one. O(n).
-pub(super) fn base64(text: &str) -> Option<Vec<u8>> {
+pub(super) fn base64(text: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let mut buffer = 0u32;
     let mut bits = 0;
     let mut padding = false;
-    for byte in text.bytes() {
+    for &byte in text {
         let value = match byte {
             b'A'..=b'Z' => byte - b'A',
             b'a'..=b'z' => byte - b'a' + 26,
@@ -61,7 +61,32 @@ pub(super) fn base64(text: &str) -> Option<Vec<u8>> {
     (bits < 6).then_some(out)
 }
 
-/// The format and data of a supported `data:` URI. O(n).
+/// The bytes of URI `text` with its percent-encoded octets decoded
+/// (RFC 3986, 2.1); a `%` two hexadecimal digits do not follow stands for
+/// itself. O(n).
+fn percent_decoded(text: &str) -> Vec<u8> {
+    let digit = |b: &u8| char::from(*b).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [byte, after @ ..] = rest {
+        rest = after;
+        let octet = match after {
+            [high, low, ..] if *byte == b'%' => digit(high).zip(digit(low)),
+            _ => None,
+        };
+        match octet {
+            Some((high, low)) => {
+                out.push(high << 4 | low);
+                rest = &after[2..];
+            }
+            None => out.push(*byte),
+        }
+    }
+    out
+}
+
+/// The format and data of a supported `data:` URI, whose data is
+/// percent-decoded before its base64 (RFC 2397). O(n).
 fn data_uri(href: &str) -> Option<(bool, Vec<u8>)> {
     let href = href.trim();
     let (head, data) = href.split_once(',')?;
@@ -71,7 +96,7 @@ fn data_uri(href: &str) -> Option<(bool, Vec<u8>)> {
         "data:image/jpeg;base64" => true,
         _ => return None,
     };
-    Some((jpeg, base64(data)?))
+    Some((jpeg, base64(&percent_decoded(data))?))
 }
 
 /// The size the header of `data` declares, `None` when it fails or

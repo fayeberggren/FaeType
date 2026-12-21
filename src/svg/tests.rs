@@ -775,10 +775,10 @@ pub(crate) fn data_uri(kind: &str, data: &[u8]) -> String {
 
 #[test]
 fn decodes_base64() {
-    assert_eq!(image::base64("aGVsbG8=").unwrap(), b"hello");
-    assert_eq!(image::base64("aGVs\n bG8").unwrap(), b"hello");
-    assert_eq!(image::base64("a"), None);
-    assert_eq!(image::base64("a*bc"), None);
+    assert_eq!(image::base64(b"aGVsbG8=").unwrap(), b"hello");
+    assert_eq!(image::base64(b"aGVs\n bG8").unwrap(), b"hello");
+    assert_eq!(image::base64(b"a"), None);
+    assert_eq!(image::base64(b"a*bc"), None);
 }
 
 #[test]
@@ -797,6 +797,28 @@ fn draws_embedded_png_and_jpeg_pixels() {
     for (a, e) in p.pixels.iter().zip(&expected) {
         assert!(a.abs_diff(*e) <= 1, "{:?} {:?}", p.pixels, expected);
     }
+    // The same data with two of three characters percent-encoded, in both
+    // cases of the digits.
+    let uri = data_uri("png", &png(4, 2, &texels));
+    let (head, data) = uri.split_once(',').unwrap();
+    let data: String = data
+        .chars()
+        .enumerate()
+        .map(|(i, c)| match i % 3 {
+            0 => format!("%{:02X}", c as u32),
+            1 => format!("%{:02x}", c as u32),
+            _ => c.to_string(),
+        })
+        .collect();
+    let encoded = |data: &str| {
+        doc(&format!(
+            r#"<image width="4" height="2" href="{head},{data}"/>"#
+        ))
+    };
+    assert_eq!(draw(&encoded(&data), 4, 2).pixels, p.pixels);
+    // A `%` that starts no octet is not base64.
+    let broken = draw(&encoded(&format!("{data}%")), 4, 2);
+    assert!(broken.pixels.iter().all(|&v| v == 0));
     // An 8 × 8 grey JPEG of sample 128.
     let svg = doc(&format!(
         r#"<image width="8" height="8" href="{}"/>"#,
