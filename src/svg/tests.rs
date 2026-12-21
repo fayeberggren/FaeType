@@ -2,7 +2,7 @@
 //! rendering of each feature against hand-computed pixels, the subset the
 //! design leaves out, embedded images, and the limits.
 
-use super::style::{self, ColorValue};
+use super::style::{self, ColorValue, Declarations, Declared, FilterValue, Paint};
 use super::*;
 use crate::bitmap::tests::{jpeg_gray, jpeg_gray_of, png, solid};
 use crate::compress::crc32;
@@ -353,6 +353,64 @@ fn important_declarations_win() {
     let attribute = r##"fill="#0f0 !important""##;
     assert_eq!(filled(attribute), [0, 0, 0, 255]);
     assert_eq!(filled(r#"fill="red" style="fill:lime !""#), red);
+}
+
+#[test]
+fn styles_match_names_and_keywords_in_either_case() {
+    let declared = |style: &str| {
+        let mut declarations = Declarations::default();
+        declarations.declare_style(style, true);
+        declarations
+    };
+    for lower in [
+        "fill:none",
+        "stroke:url(#Id) none",
+        "color:var(--color1, red)",
+        "fill-rule:evenodd",
+        "clip-rule:nonzero",
+        "stroke-linecap:round",
+        "stroke-linejoin:bevel",
+        "stroke-dasharray:none",
+        "stroke-width:2px",
+        "color-interpolation:linearrgb",
+        "color-interpolation-filters:srgb",
+        "visibility:hidden",
+        "clip-path:url('#Id')",
+        "mask:none",
+        "filter:none",
+        "filter:blur(2px)",
+        "display:none",
+        "mix-blend-mode:multiply",
+        "isolation:isolate",
+        "mask-type:alpha",
+        "vector-effect:non-scaling-stroke",
+        "overflow:visible",
+        "opacity:inherit",
+    ] {
+        // Ids and custom properties keep their case.
+        let upper = lower
+            .to_ascii_uppercase()
+            .replace("#ID", "#Id")
+            .replace("--COLOR", "--color");
+        assert_ne!(declared(lower), Declarations::default(), "{lower}");
+        assert_eq!(declared(&upper), declared(lower), "{upper}");
+    }
+    assert_eq!(
+        declared("filter:URL(#a) Url(#B)").filter,
+        Some(Declared::Value(FilterValue::Urls(vec![
+            "a".into(),
+            "B".into()
+        ])))
+    );
+    assert_eq!(
+        declared("fill:Context-Fill").fill,
+        Some(Declared::Value(Paint::None))
+    );
+    // Attribute names are XML's, which do not fold.
+    let p = draw(&doc(r#"<path d="M0 0h20v20H0z" FILL="red"/>"#), 20, 20);
+    assert_eq!(at(&p, 5, 5), [0, 0, 0, 255]);
+    let p = draw(&doc(r#"<path d="M0 0h20v20H0z" fill="NONE"/>"#), 20, 20);
+    assert_eq!(at(&p, 5, 5), [0, 0, 0, 0]);
 }
 
 #[test]

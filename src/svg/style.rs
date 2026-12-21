@@ -7,7 +7,8 @@
 //! `!important` ones last, so a declaration wins over the attribute of the
 //! same property and an important one over any other (CSS Cascade); a value
 //! that does not parse, an unknown property, and anything else in `style`
-//! is ignored. A computed style takes each inherited
+//! is ignored. Property names in `style`, keywords, function names, and
+//! units match in either case; ids and `--colorN` do not. A computed style takes each inherited
 //! property from the parent unless declared, each other property from its
 //! initial value, and `inherit` from the parent either way.
 //!
@@ -110,10 +111,22 @@ pub(super) struct Declarations {
 /// it does not parse. O(l).
 fn declared<T>(value: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Declared<T>> {
     let value = value.trim();
-    if value == "inherit" {
+    if value.eq_ignore_ascii_case("inherit") {
         return Some(Declared::Inherit);
     }
     parse(value).map(Declared::Value)
+}
+
+/// `read`, which matches lower-case keywords, over a value in either case.
+/// O(l).
+fn keyword<T>(read: impl FnOnce(&str) -> Option<T>) -> impl FnOnce(&str) -> Option<T> {
+    move |value| read(&value.to_ascii_lowercase())
+}
+
+/// What follows `prefix`, in either case, at the start of `value`. O(1).
+fn after<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let (start, rest) = value.split_at_checked(prefix.len())?;
+    start.eq_ignore_ascii_case(prefix).then_some(rest)
 }
 
 impl Declarations {
@@ -133,30 +146,36 @@ impl Declarations {
         match name {
             "fill" => set!(fill, paint),
             "fill-opacity" => set!(fill_opacity, opacity),
-            "fill-rule" => set!(fill_rule, fill_rule),
+            "fill-rule" => set!(fill_rule, keyword(fill_rule)),
             "stroke" => set!(stroke, paint),
             "stroke-opacity" => set!(stroke_opacity, opacity),
             "stroke-width" => set!(stroke_width, |v| units::length(v)
                 .filter(|l| l.value >= 0.0)),
-            "stroke-linecap" => set!(stroke_linecap, |v| match v {
-                "butt" => Some(Cap::Butt),
-                "round" => Some(Cap::Round),
-                "square" => Some(Cap::Square),
-                _ => None,
-            }),
-            "stroke-linejoin" => set!(stroke_linejoin, |v| match v {
-                // SVG 2's `miter-clip` and `arcs` fall back to miter.
-                "miter" | "miter-clip" | "arcs" => Some(Join::Miter),
-                "round" => Some(Join::Round),
-                "bevel" => Some(Join::Bevel),
-                _ => None,
-            }),
+            "stroke-linecap" => set!(
+                stroke_linecap,
+                keyword(|v| match v {
+                    "butt" => Some(Cap::Butt),
+                    "round" => Some(Cap::Round),
+                    "square" => Some(Cap::Square),
+                    _ => None,
+                })
+            ),
+            "stroke-linejoin" => set!(
+                stroke_linejoin,
+                keyword(|v| match v {
+                    // SVG 2's `miter-clip` and `arcs` fall back to miter.
+                    "miter" | "miter-clip" | "arcs" => Some(Join::Miter),
+                    "round" => Some(Join::Round),
+                    "bevel" => Some(Join::Bevel),
+                    _ => None,
+                })
+            ),
             "stroke-miterlimit" => set!(stroke_miterlimit, |v| units::number(v)
                 .filter(|&n| n >= 0.0)
                 .map(|n| n as f32)),
             "stroke-dasharray" => set!(stroke_dasharray, dasharray),
             "stroke-dashoffset" => set!(stroke_dashoffset, units::length),
-            "clip-rule" => set!(clip_rule, fill_rule),
+            "clip-rule" => set!(clip_rule, keyword(fill_rule)),
             "color" => {
                 // `currentColor` in `color` is the parent's: inherit.
                 match declared(value, color) {
@@ -167,23 +186,32 @@ impl Declarations {
                     None => {}
                 }
             }
-            "color-interpolation" => set!(color_interpolation, |v| match v {
-                "sRGB" | "auto" => Some(Space::Srgb),
-                "linearRGB" => Some(Space::Linear),
-                _ => None,
-            }),
-            "color-interpolation-filters" => {
-                set!(color_interpolation_filters, |v| match v {
-                    "sRGB" => Some(Space::Srgb),
-                    "linearRGB" | "auto" => Some(Space::Linear),
+            "color-interpolation" => set!(
+                color_interpolation,
+                keyword(|v| match v {
+                    "srgb" | "auto" => Some(Space::Srgb),
+                    "linearrgb" => Some(Space::Linear),
                     _ => None,
                 })
+            ),
+            "color-interpolation-filters" => {
+                set!(
+                    color_interpolation_filters,
+                    keyword(|v| match v {
+                        "srgb" => Some(Space::Srgb),
+                        "linearrgb" | "auto" => Some(Space::Linear),
+                        _ => None,
+                    })
+                )
             }
-            "visibility" => set!(visibility, |v| match v {
-                "visible" => Some(true),
-                "hidden" | "collapse" => Some(false),
-                _ => None,
-            }),
+            "visibility" => set!(
+                visibility,
+                keyword(|v| match v {
+                    "visible" => Some(true),
+                    "hidden" | "collapse" => Some(false),
+                    _ => None,
+                })
+            ),
             "opacity" => set!(opacity, opacity),
             "stop-color" => set!(stop_color, color),
             "stop-opacity" => set!(stop_opacity, opacity),
@@ -192,36 +220,51 @@ impl Declarations {
             "clip-path" => set!(clip_path, reference),
             "mask" => set!(mask, reference),
             "filter" => set!(filter, filter),
-            "display" => set!(display, |v| match v {
-                "none" => Some(false),
-                "inline" | "block" | "inline-block" | "list-item" | "run-in" | "compact"
-                | "marker" | "table" | "inline-table" | "table-row-group"
-                | "table-header-group" | "table-footer-group" | "table-row"
-                | "table-column-group" | "table-column" | "table-cell" | "table-caption"
-                | "flex" | "inline-flex" | "grid" | "inline-grid" | "contents" => Some(true),
-                _ => None,
-            }),
-            "mix-blend-mode" => set!(mix_blend_mode, blend_mode),
-            "isolation" => set!(isolation, |v| match v {
-                "auto" => Some(false),
-                "isolate" => Some(true),
-                _ => None,
-            }),
-            "mask-type" => set!(mask_type, |v| match v {
-                "luminance" => Some(MaskKind::Luminance),
-                "alpha" => Some(MaskKind::Alpha),
-                _ => None,
-            }),
-            "vector-effect" => set!(non_scaling_stroke, |v| match v {
-                "none" => Some(false),
-                "non-scaling-stroke" => Some(true),
-                _ => None,
-            }),
-            "overflow" => set!(overflow_visible, |v| match v {
-                "visible" | "auto" => Some(true),
-                "hidden" | "scroll" | "clip" => Some(false),
-                _ => None,
-            }),
+            "display" => set!(
+                display,
+                keyword(|v| match v {
+                    "none" => Some(false),
+                    "inline" | "block" | "inline-block" | "list-item" | "run-in" | "compact"
+                    | "marker" | "table" | "inline-table" | "table-row-group"
+                    | "table-header-group" | "table-footer-group" | "table-row"
+                    | "table-column-group" | "table-column" | "table-cell" | "table-caption"
+                    | "flex" | "inline-flex" | "grid" | "inline-grid" | "contents" => Some(true),
+                    _ => None,
+                })
+            ),
+            "mix-blend-mode" => set!(mix_blend_mode, keyword(blend_mode)),
+            "isolation" => set!(
+                isolation,
+                keyword(|v| match v {
+                    "auto" => Some(false),
+                    "isolate" => Some(true),
+                    _ => None,
+                })
+            ),
+            "mask-type" => set!(
+                mask_type,
+                keyword(|v| match v {
+                    "luminance" => Some(MaskKind::Luminance),
+                    "alpha" => Some(MaskKind::Alpha),
+                    _ => None,
+                })
+            ),
+            "vector-effect" => set!(
+                non_scaling_stroke,
+                keyword(|v| match v {
+                    "none" => Some(false),
+                    "non-scaling-stroke" => Some(true),
+                    _ => None,
+                })
+            ),
+            "overflow" => set!(
+                overflow_visible,
+                keyword(|v| match v {
+                    "visible" | "auto" => Some(true),
+                    "hidden" | "scroll" | "clip" => Some(false),
+                    _ => None,
+                })
+            ),
             _ => return false,
         }
         true
@@ -243,7 +286,8 @@ impl Declarations {
                     _ => (value, false),
                 };
                 if important == pass {
-                    self.declare(name.trim(), value.trim(), opentype);
+                    let name = name.trim().to_ascii_lowercase();
+                    self.declare(&name, value.trim(), opentype);
                 }
             }
         }
@@ -319,7 +363,7 @@ fn fill_rule(value: &str) -> Option<FillRule> {
 /// A `stroke-dasharray`: `none`, or lengths none of which is negative,
 /// shared by the styles that take it, so inheriting it is O(1). O(l).
 fn dasharray(value: &str) -> Option<Option<Arc<[Length]>>> {
-    if value == "none" {
+    if value.eq_ignore_ascii_case("none") {
         return Some(None);
     }
     let lengths = units::lengths(value)?;
@@ -356,7 +400,7 @@ pub(super) fn blend_mode(value: &str) -> Option<Mode> {
 /// when `value` does not start with a `url()` or it references another
 /// document. O(l).
 pub(super) fn url(value: &str) -> Option<(String, &str)> {
-    let rest = value.strip_prefix("url(")?;
+    let rest = after(value, "url(")?;
     let end = rest.find(')')?;
     let inner = rest[..end].trim();
     let inner = inner
@@ -381,7 +425,7 @@ pub(super) fn href(value: &str) -> Option<&str> {
 
 /// A `clip-path` or `mask`: `none` or a same-document `url()`. O(l).
 fn reference(value: &str) -> Option<Option<String>> {
-    if value == "none" {
+    if value.eq_ignore_ascii_case("none") {
         return Some(None);
     }
     match url(value)? {
@@ -393,13 +437,13 @@ fn reference(value: &str) -> Option<Option<String>> {
 /// A `filter`: `none`, a list of same-document `url()`s, or a list with
 /// filter functions. O(l).
 fn filter(value: &str) -> Option<FilterValue> {
-    if value == "none" {
+    if value.eq_ignore_ascii_case("none") {
         return Some(FilterValue::None);
     }
     let mut ids = Vec::new();
     let mut rest = value.trim();
     while !rest.is_empty() {
-        if rest.starts_with("url(") {
+        if after(rest, "url(").is_some() {
             let (id, after) = url(rest)?;
             ids.push(id);
             rest = after;
@@ -418,7 +462,7 @@ fn filter(value: &str) -> Option<FilterValue> {
                 "saturate",
                 "sepia",
             ];
-            if !FUNCTIONS.contains(&name) {
+            if !FUNCTIONS.iter().any(|f| f.eq_ignore_ascii_case(name)) {
                 return None;
             }
             return Some(FilterValue::Functions);
@@ -429,18 +473,19 @@ fn filter(value: &str) -> Option<FilterValue> {
 
 /// A `fill` or `stroke` value. O(l).
 fn paint(value: &str, opentype: bool) -> Option<Paint> {
-    match value {
-        "none" => return Some(Paint::None),
-        // Context paints, used by markers and `use` content, are not
-        // drawn.
-        "context-fill" | "context-stroke" => return Some(Paint::None),
-        _ => {}
+    // Context paints, used by markers and `use` content, are not drawn.
+    if ["none", "context-fill", "context-stroke"]
+        .iter()
+        .any(|word| word.eq_ignore_ascii_case(value))
+    {
+        return Some(Paint::None);
     }
-    if value.starts_with("url(") {
+    if after(value, "url(").is_some() {
         let (id, rest) = url(value)?;
-        let fallback = match rest {
-            "" | "none" => None,
-            other => Some(color(other, opentype)?),
+        let fallback = if rest.is_empty() || rest.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(color(rest, opentype)?)
         };
         return Some(Paint::Server(id, fallback));
     }
@@ -605,7 +650,7 @@ pub(super) fn color(value: &str, opentype: bool) -> Option<ColorValue> {
     if value.eq_ignore_ascii_case("currentcolor") {
         return Some(ColorValue::Current);
     }
-    if let Some(inner) = value.strip_prefix("var(").and_then(|v| v.strip_suffix(')')) {
+    if let Some(inner) = after(value, "var(").and_then(|v| v.strip_suffix(')')) {
         let (name, fallback) = match inner.split_once(',') {
             Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
             None => (inner.trim(), None),
