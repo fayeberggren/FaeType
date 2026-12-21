@@ -1000,7 +1000,7 @@ is dominant, and the other runs align to the baselines it defines.
 
 | Runs | Sit on |
 |---|---|
-| Whose faces do not both give the item's dominant baseline, such as any run between faces without `BASE` | One alphabetic baseline, as CSS Inline 3's `dominant-baseline: auto` sets all horizontal text |
+| Whose faces do not both give the item's dominant baseline, such as any run between faces without `BASE`, two CJK faces apart | One alphabetic baseline, as CSS Inline 3's `dominant-baseline: auto` sets all horizontal text |
 | CJK or hanging, where both faces give the baseline. Two CJK faces without `BASE` do, as their typographic metrics give their ideographic em boxes | Their own baseline, across faces and sizes |
 
 A line's ascent and descent are those of its pieces' faces, each moved by its
