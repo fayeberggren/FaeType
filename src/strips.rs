@@ -142,7 +142,6 @@ impl Grid {
 /// index, growing both as they fill; returns the number of hits. O(l + h)
 /// for l lines and h hits.
 fn bin(lines: &[Line], grid: Grid, hits: &mut Vec<Hit>, clips: &mut Vec<Walk>) -> usize {
-    // The tile's side is one of the two.
     let within = if grid.shift == SUPERSAMPLED_TILE_SHIFT {
         bin_within::<SUPERSAMPLED_TILE_SHIFT>
     } else {
