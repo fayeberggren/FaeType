@@ -63,7 +63,8 @@ Every suite in `tests/`, and `regenerate.rs`, is its own program
 
 Three ignored unit tests run the GPU executor's kernels on a real GPU and
 compare their cells and coverage with the CPU executor's, bit for bit.
-`cargo test` skips them. To run them, name the GPU's DRM render node:
+`cargo test` skips them. To run them, name the GPU's render node, its device
+file for work without a display:
 
 ```sh
 FAETYPE_TEST_GPU=/dev/dri/renderD128 cargo test --release --lib raster::gpu::tests::device -- --ignored --test-threads=1

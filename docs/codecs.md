@@ -13,8 +13,8 @@ within limits:
 - The image decoders cap dimensions, coefficient memory, and a JPEG's scans and
   the blocks they code.
 
-So a decompression bomb, a small file that expands without end, stops with
-`LimitExceeded` instead of exhausting memory.
+So a decompression bomb, a small file that expands to an enormous size, stops
+with `LimitExceeded` instead of exhausting memory.
 
 ## Compression
 
@@ -77,7 +77,7 @@ image refines its blocks over several scans.
 | Feature | Decoded |
 |---|---|
 | Processes | Baseline, extended sequential (`SOF1`), and progressive, in 8 bits with Huffman coding, and restart markers |
-| Huffman tables | T.81's defaults for a sequential image that defines none, as libjpeg-turbo installs them for Motion JPEG |
+| Huffman tables | The defaults of T.81, the JPEG standard, for a sequential image that defines none, as libjpeg-turbo installs them for Motion JPEG |
 | Components | One (greyscale), three, or four |
 | Sampling | Factors from 1 to 4 whose ratios to the largest are whole numbers, which covers 4:4:4, 4:2:2, 4:2:0, 4:4:0, and 4:1:1. Fractional ratios fail, as in libjpeg-turbo |
 | Upsampling | As libjpeg-turbo's default: its triangle filter for 2:1 ratios, and replication for the others |

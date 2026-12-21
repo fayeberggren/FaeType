@@ -1150,7 +1150,7 @@ characters but draw them differently. So a Han run takes the row of the first
 of these that names one: its language tag, the caller's interface language, the
 process locale's language. Without any it takes Simplified Chinese.
 
-A tag counts as Chinese when it is `zh`, or any language of the `zh`
+A tag counts as Chinese when its language is `zh`, or any language of the `zh`
 macrolanguage (such as `cmn`, `lzh`, `yue`, or `nan`), alone or as `zh`'s
 extended language. The codeset of a POSIX locale name is cut off. The first
 rule that fits decides:
@@ -1245,8 +1245,9 @@ then holds the files itself.
 - A missing directory is made, with its missing parents, at mode 0700.
 - A directory that grants its group or others any access is refused.
 - The runtime directory is a tmpfs, a file system in memory, so the files'
-  pages are shared memory. PSS, the memory figure that divides shared pages
-  among their users, divides them among the processes that map them.
+  pages are shared memory. PSS (proportional set size), the memory figure that
+  divides shared pages among their users, divides them among the processes that
+  map them.
 
 ### Strike file
 
@@ -1610,8 +1611,8 @@ One draw still takes what its limits allow before the strain can act:
 | Bitmap glyph | Instructions of one draw |
 |---|---|
 | 64 MiB of empty deflate blocks | 3,7 × 10¹⁰, after which the face rasterises nothing |
-| Strikes that hold four of the last JPEGs above, the glyph's 2²⁶ pixels, each failing after its last scan | 4,9 × 10¹⁰ |
-| 86.500 strikes that share a 776-byte 1 × 1 JPEG padded to 512 pixels, the glyph's 64 MiB, each failing after its last scan | 3,7 × 10¹⁰ |
+| Strikes that hold four of the last JPEGs above, together the 2²⁶ pixels that one glyph may decode, each failing after its last scan | 4,9 × 10¹⁰ |
+| 86.500 strikes that share a 776-byte 1 × 1 JPEG padded to 512 pixels, together the 64 MiB of image data that one glyph may read, each failing after its last scan | 3,7 × 10¹⁰ |
 
 **What is not metered.**
 
@@ -1623,7 +1624,7 @@ One draw still takes what its limits allow before the strain can act:
 
 **What real fonts do.** No real font measured moves a strain from 0, whatever
 it draws and however long. Every glyph of the 17 colour bitmap and 7 SVG faces
-of the test data, a desktop's system fonts, and the Google Fonts families named
+of the test data, a desktop's system fonts, and the 12 Google Fonts families
 below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 1.024 px too in faces of up to 500 glyphs. That left every strain at 0.
 
@@ -2529,7 +2530,7 @@ bytes).
 |---|---|
 | 4.096 × 4.096 pixels an image | The image is skipped, and the rest draws, as for one that fails to decode |
 | 4.096 pixels a side once scaled | The image is skipped |
-| 2²⁶ decoded pixels and 64 MiB for all the images that one bitmap glyph tries | An image that would pass it is skipped |
+| 2²⁶ decoded pixels and 64 MiB of image data for all the images that one bitmap glyph tries | An image that would pass it is skipped |
 | The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images. They count as their headers declare them, before each decodes, whether it decodes or not, and whatever size the picture draws at | The whole picture is abandoned |
 | 48 blocks coded for every 64 padded pixels, over all scans of a JPEG. That is twice the most that any encoder measured codes ([Codecs](codecs.md)) | The JPEG fails before it decodes, and counts only its reading |
 
