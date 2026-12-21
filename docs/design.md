@@ -582,7 +582,7 @@ script falls back to:
   after any non-joining character.
 - Modifier combining marks (MCM) move to the front of their mark sequence.
 - `stch` stretches a mark, such as the Syriac Abbreviation Mark, over the text
-  it encloses. An exact fit starts at the enclosed text's start.
+  it encloses. A mark wider than its text is centred over it.
 
 **Hebrew.**
 

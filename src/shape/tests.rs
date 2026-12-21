@@ -1004,6 +1004,47 @@ fn default_ignorables_draw_as_the_space_without_width() {
     assert_eq!(shaped[1].2, 0);
 }
 
+/// 'a' and what it encloses, `text`, shaped as Arabic, right to left, in
+/// a face whose `stch` splits 'a' into 34, 35, 34, of which 35 repeats.
+fn stretched(text: &str) -> Vec<(u16, u32, i32, [i32; 2])> {
+    let mut split = Bytes::default();
+    split.u16(1).u16(8).u16(1).u16(14).bytes(&coverage1(&[1]));
+    split.u16(3).u16(34).u16(35).u16(34);
+    let gsub = layout_table_for(
+        b"arab",
+        &[(b"stch", &[0])],
+        &[],
+        &[lookup(2, vec![split.0])],
+    );
+    let text = format!("a{text}");
+    let run = Run {
+        text: &text,
+        range: 0..text.len(),
+        script: Script::Arabic,
+        language: "",
+        direction: Direction::RightToLeft,
+        size: 0,
+    };
+    shape(&face(&[(b"GSUB", gsub)]), &run, &[])
+        .glyphs
+        .iter()
+        .map(|g| (g.glyph, g.cluster, g.x_advance, [g.x_offset, g.y_offset]))
+        .collect()
+}
+
+#[test]
+fn a_stretching_mark_is_centred_over_a_shorter_text() {
+    let shaped = stretched("b");
+    let b = i32::from(advance(2));
+    let [end, repeated, start] = [34, 35, 34].map(|glyph| i32::from(advance(glyph)));
+    assert_eq!(glyphs(&shaped), [2, 34, 35, 34]);
+    // The pieces stand after 'b' without advances, from right to left.
+    let left = shaped[1].3[0] + b;
+    let right = shaped[3].3[0] + b + start;
+    assert_eq!(right - left, start + repeated + end);
+    assert_eq!(left + right, b);
+}
+
 #[test]
 fn hebrew_composes_presentation_forms_without_mark_positioning() {
     let plain = face(&[]);

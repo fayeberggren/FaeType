@@ -123,7 +123,7 @@ struct Stretch {
     repeating: i64,
     copies: i64,
     overlap: i64,
-    remaining: i64,
+    lead: i64,
 }
 
 /// How a decomposition fits `total` units of enclosed text, with fixed
@@ -132,30 +132,27 @@ struct Stretch {
 /// repeating glyph gets beyond its own, as many as fill the text less the
 /// fixed glyphs, and one more when that leaves a gap; how far each copy
 /// after a glyph's first overlaps the one before, to close the gap's
-/// excess; and the width whose half offsets the first glyph: 0 when the
-/// glyphs fill the text exactly, else the text less the fixed glyphs,
-/// negative when they are wider than it. O(1).
+/// excess; and the lead, whose half the first glyph starts before the
+/// text, centring the glyphs over it: how much wider than the text they
+/// are, or, where none can fill it, the text less the fixed glyphs. O(1).
 fn fit(total: i64, fixed_width: i64, repeating_width: i64, repeating: i64) -> (i64, i64, i64) {
-    let mut remaining = total - fixed_width;
+    let remaining = total - fixed_width;
     let mut copies = 0;
     if remaining > repeating_width && repeating_width > 0 {
         copies = remaining / repeating_width - 1;
     }
-    let mut overlap = 0;
     let shortfall = remaining - repeating_width * (copies + 1);
-    if shortfall > 0 && repeating > 0 {
+    if shortfall <= 0 {
+        return (copies, 0, -shortfall);
+    }
+    if repeating > 0 {
         copies += 1;
         let excess = (copies + 1) * repeating_width - remaining;
         if excess > 0 {
-            overlap = excess / (copies * repeating);
-            remaining = 0;
+            return (copies, excess / (copies * repeating), 0);
         }
-    } else if shortfall == 0 {
-        // The registry distributes the fixed glyphs from the start to the
-        // end of the text, so an exact fit starts at its start.
-        remaining = 0;
     }
-    (copies, overlap, remaining)
+    (copies, 0, remaining)
 }
 
 /// Measures the decomposition at `tiles` against the glyphs after it
@@ -181,14 +178,14 @@ fn measure(font: &mut ShapeFont, buffer: &Buffer, tiles: Range<usize>) -> Stretc
         total += i64::from(buffer.pos[enclosed_end].x_advance);
         enclosed_end += 1;
     }
-    let (copies, overlap, remaining) = fit(total, fixed_width, repeating_width, repeating);
+    let (copies, overlap, lead) = fit(total, fixed_width, repeating_width, repeating);
     Stretch {
         tiles,
         enclosed_end,
         repeating,
         copies,
         overlap,
-        remaining,
+        lead,
     }
 }
 
@@ -233,7 +230,11 @@ pub fn stretch(font: &mut ShapeFont, buffer: &mut Buffer) {
     for stretch in &stretches {
         info.extend_from_slice(&buffer.info[next..stretch.tiles.start]);
         pos.extend_from_slice(&buffer.pos[next..stretch.tiles.start]);
-        let mut x_offset = stretch.remaining / 2;
+        let mut x_offset = if backward {
+            stretch.lead / 2
+        } else {
+            -(stretch.lead / 2)
+        };
         for k in stretch.tiles.clone() {
             let width = i64::from(font.advance(buffer.info[k].glyph));
             let repeat = if buffer.info[k].shaper == STCH_REPEATING {
@@ -297,10 +298,11 @@ mod tests {
         // repeating ones 2 × 79.
         // 1.004 units: 3 copies each, overlapping by 2 units.
         assert_eq!(fit(1004, 384, 158, 2), (3, 2, 0));
-        // 858 units fit 2 copies each exactly, from the text's start.
+        // 858 units fit 2 copies each exactly.
         assert_eq!(fit(858, 384, 158, 2), (2, 0, 0));
-        // Fixed glyphs wider than the text centre over it.
-        assert_eq!(fit(300, 384, 158, 2), (0, 0, -84));
+        // Glyphs 542 units wide pass a text of 300 by 242, half of it on
+        // each side.
+        assert_eq!(fit(300, 384, 158, 2), (0, 0, 242));
         // Without repeating glyphs nothing repeats.
         assert_eq!(fit(1000, 384, 0, 0), (0, 0, 616));
     }
