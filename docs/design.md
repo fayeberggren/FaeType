@@ -1798,85 +1798,87 @@ row stride:
 
 ### Overlapping contours
 
-Accumulation sums signed area per cell before the winding rule clamps it, so
-where two contours overlap inside one pixel the doubly covered part counts
-twice and overlap edges come out too dark. Accumulation is exact when the
-winding number over the outline takes only 0 and one sign `s`. Outlines that
-break this are rasterised supersampled, decided by an `overlap` flag stored in
-each atlas entry when it is created:
+A cell's signed areas are summed before the winding rule clamps them. So where
+two contours overlap inside one pixel, the part they both cover counts twice,
+and the edges there come out too dark. Accumulation is exact when the winding
+over the outline takes only the values 0 and s, for one s of +1 or −1. An
+outline that breaks this is rasterised supersampled. Each atlas entry stores
+that decision, its `overlap` flag, when it is created:
 
 | Outline | Flag |
 |---|---|
 | TrueType simple glyph with `OVERLAP_SIMPLE` (bit 6) in its first point flag, or composite with `OVERLAP_COMPOUND` (`0x0400`) on any component | Set |
-| Stroker output | Set: joins and caps overlap by construction |
+| Stroker output, whose joins and caps overlap by construction | Set |
 | SVG path fill with `fill-rule: evenodd` | Set |
 | Any other `glyf` outline of a face with `fvar`, a composite of two or more components, a CFF2 outline, or an SVG path fill with `nonzero` | The overlap test below |
-| A glyph of a face opened with `Face::bundled`, the static bytes a caller embeds | The overlap test below, since embedded faces' flags are not trusted: Comic Mono Bold, made by FontForge's Embolden, has crossing contours in 15 glyphs, among them `K`, `Q`, and `m`, at every flattening density, with no flag set |
-| Any other simple `glyf` outline of a face without `fvar` and without the flags, CFF (version 1) | Clear |
+| A glyph of a face opened with `Face::bundled`, the static bytes that a caller embeds | The overlap test below, since the flags of embedded faces are not trusted. FontForge's Embolden made Comic Mono Bold with crossing contours in 15 glyphs, among them `K`, `Q`, and `m`, at every flattening density, and with no flag set |
+| Any other simple `glyf` outline of a face without `fvar` and without the flags, or CFF version 1 | Clear |
 
-**Overlap test**, on the entry's own flattened 24.8 segments with exact
-integer arithmetic (`i32` contour orientation and fold checks when bounds
-prove no overflow, `i64` segment intersection and general orientation, `i128`
-when doubled area reaches `i64::MIN`):
+A flagged outline runs steps 3 and 4 with the device transform scaled by 4 on
+both axes. Each 4 × 4 block of resolved values is averaged into its pixel,
+rounding to nearest, in both executors. Double coverage survives only in cells
+that the edges of two contours cross, at most 1/16 of a pixel per such cell. A
+flagged entry costs about 4 times the cells crossed and 16 times the resolved
+pixels of an unflagged one, once.
 
-1. **Segments.** Each contour's segments of positive length run from each
-   point to the next distinct one, and from the last back to the first.
-   Two consecutive segments meet beyond their shared point only when one
-   folds back along the other, collinear and heading the same way, which
-   sets the flag, as does a contour of two segments. O(s) for s segments.
-2. **Crossings.** Any two segments that intersect or touch, other than
-   consecutive segments of one contour at their shared end point, set the
-   flag. Only segments whose bounding boxes meet can, and a grid over the
-   outline finds those pairs:
-   - An outline of at most 256 points, each contour's closing point
-     included (`overlap::SMALL`), maps each segment's box to the columns
-     and rows of a 64 × 64 grid it spans, and sets the segment's bit in
-     four tables of bit sets (1, 2, or 4 64-bit words per cell by edge
-     count): the segments whose spans start at or before each column,
-     those whose spans end before it, and the same for rows, each summed
-     over the columns or rows before it. The earlier segments whose spans
-     meet a segment's in both axes, other than the one before it, are four
-     lookups and a few bitwise operations away, and each is tested
-     exactly. O(s + q) for q such pairs.
-   - A larger outline lists each segment in every cell of a uniform grid,
-     of at most one cell a segment, that its box meets, doubling the cells'
-     width while the listings pass four a segment, and tests each two
-     segments listed in one cell, in the cell holding their boxes' common
-     least corner alone. O(g + l + q) for the g cells and l listings of
-     the grids tried and q pairs listed in one cell.
+**The overlap test** runs on the entry's own flattened 24.8 segments with exact
+integers: `i32` for contour orientation and fold checks where the bounds prove
+that they cannot overflow, `i64` for segment intersection and general
+orientation, and `i128` where a doubled area reaches `i64::MIN`.
 
-   Two segments that meet share a point, whose cell both segments' spans
-   hold, so no pair that meets goes untested.
-3. **Winding.** Without crossings, each contour is a simple polygon apart
-   from the others. Its orientation `o` is the sign of its shoelace area,
-   exact even round the whole 24.8 range, where the doubled area is 2⁶³.
-   The winding just inside a contour is `W = o + Σ o(D)` over the other
-   contours D that enclose its first vertex, which a half-open ray cast to
-   +x across D's segments decides for each D whose bounding box holds the
-   vertex. The flag is set unless every `W` ∈ {0, s} for one `s` ∈ {+1,
-   −1}. O(c² + r) for c contours and the r segments the rays pass.
+1. **Segments.** Each contour's segments of positive length run from each point
+   to the next distinct one, and from the last back to the first. Two
+   consecutive segments meet beyond their shared point only when one folds back
+   along the other, collinear and heading the same way. That sets the flag, as
+   does a contour of two segments. O(s) for s segments.
+2. **Crossings.** Any two segments that intersect or touch set the flag, other
+   than consecutive segments of one contour at their shared end point. Only
+   segments whose bounding boxes meet can, and a grid over the outline finds
+   those pairs, each then tested exactly (below).
+3. **Winding.** Without crossings, each contour is a simple polygon apart from
+   the others. Its orientation `o` is the sign of its shoelace area, exact even
+   round the whole 24.8 range, where the doubled area is 2⁶³. The winding just
+   inside a contour is `W = o + Σ o(D)` over the other contours D that enclose
+   its first vertex. A half-open ray cast to +x across D's segments decides
+   that, for each D whose bounding box holds the vertex. The flag is set unless
+   every `W` ∈ {0, s} for one `s` ∈ {+1, −1}. O(c² + r) for c contours and the r
+   segments that the rays pass.
 
-The large grid's pairs and the rays are quadratic at worst, so the test
-counts its work as it goes, each part before doing it: a point or contour
-read; for an outline of at most 256 points, 8 a segment for its table
-entries and lookups, 256 for the tables' sums, and a pair of segments
-whose spans meet, tested exactly; for a larger one, a cell of each grid
-tried, a cell a segment's box meets there, and a pair of segments listed
-in one cell; a contour's box tested for another's first vertex; and a
-segment a containment ray passes. Past 2²⁴ units (`overlap::MAX_WORK`),
-and in a glyph's raster past an eighth of its glyph limit and at most 2²¹
-([face strain](#rasterisation)), it stops and sets the flag, which is always
-safe, since a supersampled entry is exact for any winding. The heaviest
-glyph of the test data's real fonts at 4.096 px per em, glyph 12056 of
-color-fonts' noto_flags CFF build, spends 389.339, about a 43rd of the
-limit and a fifth of a raster's cap.
+Two segments that meet share a point, and both segments' boxes meet the cell
+that holds it, so no pair that meets goes untested. The outline's size decides
+the grid:
 
-A flagged outline runs the rasterisation's steps 3–4 with the device
-transform scaled by 4 on both axes, and each 4 × 4 block of resolved values
-is averaged into its pixel, rounding to nearest, in both executors. Double coverage survives only in
-subcells crossed by edges of two contours, at most 1/16 of a pixel per such
-subcell. A flagged entry costs about 4 × the cells crossed and 16 × the
-resolved pixels of an unflagged one, once.
+- **Up to 256 points**, each contour's closing point included
+  (`overlap::SMALL`), a 64 × 64 grid. Each segment's box maps to the columns
+  and rows it spans, and sets the segment's bit in four tables of bit sets (1,
+  2, or 4 64-bit words per cell by the number of edges). They hold the segments
+  whose spans start at or before each column, those whose spans end before it,
+  and the same for rows, each summed over the columns or rows before it. Four
+  lookups and a few bitwise operations then give the earlier segments whose
+  spans meet a segment's on both axes, other than the one before it. O(s + q)
+  for q such pairs.
+- **Larger**, a uniform grid of at most one cell a segment. Each segment is
+  listed in every cell that its box meets. The cells' width doubles while the
+  listings pass four a segment. Any two segments listed in one cell are tested
+  only in the cell that holds their boxes' common least corner. O(g + l + q)
+  for the g cells and l listings of the grids tried and q pairs listed in one
+  cell.
+
+The large grid's pairs and the rays are quadratic at worst. So the test counts
+its work, each part before doing it:
+
+| Outline | Counted |
+|---|---|
+| Every | A unit for each point and contour read, each contour's box tested for another's first vertex, and each segment that a ray passes |
+| Up to 256 points | 8 units a segment for its table entries and lookups, 256 for the tables' sums, and one for each pair of segments whose spans meet |
+| Larger | A unit for each cell of each grid tried, each cell that a segment's box meets there, and each pair of segments listed in one cell |
+
+Past 2²⁴ units (`overlap::MAX_WORK`) it stops and sets the flag. In a glyph's
+raster it stops past an eighth of its glyph limit, at most 2²¹
+([Face strain](#face-strain)). That is always safe, since a supersampled entry
+is exact for any winding. The heaviest glyph of the test data's real fonts at
+4.096 px per em, glyph 12056 of color-fonts' noto_flags CFF build, spends
+389.339 units, about a 43rd of the limit and a fifth of a raster's cap.
 
 ### SIMD kernels
 
