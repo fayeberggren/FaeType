@@ -3075,3 +3075,26 @@ fn watcher_finds_missing_roots_behind_hidden_names() {
         assert_eq!(collection.rescan().family("Beta").len(), 1);
     }
 }
+
+/// The nearest existing ancestor of a missing font directory is removed or
+/// renamed, and the font directory made under a new one of its name.
+#[test]
+fn watcher_reports_a_missing_root_s_ancestor_replaced() {
+    for renamed in [false, true] {
+        let root = TempDir::new("watch-ancestor");
+        let share = root.path().join("home/.local/share");
+        fs::create_dir_all(&share).unwrap();
+        let collection = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
+        let mut watcher = Watcher::new(&collection).unwrap();
+        match renamed {
+            true => fs::rename(&share, root.path().join("home/.local/old")).unwrap(),
+            false => fs::remove_dir(&share).unwrap(),
+        }
+        assert!(watcher.read().unwrap());
+        let collection = collection.rescan();
+        watcher.update(&collection);
+        root.write("home/.local/share/fonts/b.ttf", font(&spec("Beta", "b")));
+        assert!(watcher.read().unwrap());
+        assert_eq!(collection.rescan().family("Beta").len(), 1);
+    }
+}

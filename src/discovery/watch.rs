@@ -10,7 +10,8 @@
 //! followed, and drops the watches no longer needed. A font directory that
 //! does not exist yet, such as `~/.local/share/fonts` before the first
 //! font is installed, is found through a watch on its nearest existing
-//! ancestor, whose events count only when they name a step towards it.
+//! ancestor, whose events count only when they name a step towards it or
+//! say that the ancestor itself went.
 //!
 //! A directory whose watch could not be added, past the user's watch
 //! limit, is counted in [`Watcher::unwatched`] and still rescanned, since a
@@ -250,8 +251,9 @@ impl Watcher {
             }
             if mask & (IN_MOVE_SELF | IN_DELETE_SELF) != 0 {
                 // Its path is no longer known; the rescan's update adds it
-                // again under the new one.
-                if self.watches.remove(&wd).is_some() {
+                // again under the new one, or watches the ancestor that is
+                // now the nearest to a missing font directory.
+                if self.watches.remove(&wd).is_some() || self.pending.contains_key(&wd) {
                     changed = true;
                 }
                 continue;
