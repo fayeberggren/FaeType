@@ -2065,7 +2065,7 @@ On a miss it draws the first of these that the glyph has:
 | Colour, whose bitmaps all fail, without an outline | `.notdef`'s colour bitmap under the glyph's own colour key, else `.notdef`'s coverage under `.notdef`'s key |
 | That paints nothing | Nothing |
 | A picture or bitmap past 256 px a side, or drawn while every page of its kind is full and used this frame | An image of its drawn size, kept as below |
-| An outline past an entry's size | [Sparse strips](#sparse-strips), each frame |
+| An outline past an entry's size, or drawn while every R8 page is full and used this frame | [Sparse strips](#sparse-strips), each frame |
 
 The cache remembers each colour glyph's fallback by its coverage key, up to
 4.096 before it forgets them all. So the picture is not attempted again
