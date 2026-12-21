@@ -2307,25 +2307,114 @@ googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is
 ## Stroker
 
 `stroke(path, style, transform, tolerance) -> (Path, u64)` turns a centre-line
-path into an overlap-flagged fill outline for nonzero winding. The `u64` is the
-work it took: a unit a command and a dash length, a vertex flattened, a
-halving of a piece of a curve measured for its dashes, counted once a span,
-a dash step counted before dashing, and an outline point, each limit's own
-count for a stroke past it, for callers that stroke untrusted paths many
-times. It serves SVG strokes and a caller's
-centre-line icon paths.
+path into an overlap-flagged fill outline for nonzero winding. It serves SVG
+strokes and a caller's centre-line icon paths. The outline goes to the ordinary
+rasteriser, so stroked and filled paths share coverage, the atlas, and the
+executors.
 
-| Step | Design | Cost |
-|---|---|---|
-| Transform and flatten | The path is flattened, dashed, and offset in user space, with the rasteriser's tolerance divided by the transform's largest singular value, and at least 2⁻²² of the path's extent plus half the width, and the finished outline is then transformed to device space, as tiny-skia's `stroke_path` does, so a non-uniform scale or skew shapes the pen and dash lengths stay in user units. `vector-effect: non-scaling-stroke` and the absolute-width mode, for icon strokes that keep their width at every size, instead transform first and offset in device space | O(output segments) |
-| Dashes | `stroke-dasharray` and `stroke-dashoffset` split each subpath by distance along the path itself, as SVG 2 measures it; an odd-length array repeats; an array summing to 0 draws the undashed stroke; a segment along a line is measured by its chord, and a chord inside a curve by the curve's own length over its span (the chord falls short of it by about twice the tolerance a full turn): the 3-point Gauss–Legendre rule on the curve's speed over the span's halves, each halved again, at most 32 times a span, while the rule on it and the sum on its halves differ by more than its share of 2⁻²⁰ of the tolerance, so the at most 2¹⁸ spans of a stroke measure its length within an estimated quarter of the tolerance (below 3 × 10⁻⁷ of it a span on circles, parabolas, cubics with inflections, near-cusps, needle-sharp tips, and a line turning back inside a span); a dash ending inside a curve ends at the curve's point where that length reaches its distance, found by Newton's method within its piece, across the curve's own direction there; a closed subpath's first and last dashes that meet at its start are one dash, joined there; a pattern of more than 2²⁰ steps gives an empty outline; a zero-length dash takes both caps along the path's direction at its position, the later segment's at a vertex (SVG 2), so it draws a whole dot or square | O(segments + dashes) |
-| Offset | Each polyline segment is offset by ± half the width along its normal, its ends on a curve's inner side along the curve's own normals (Joins); the two sides become one closed contour per open subpath or dash, or two per closed subpath. Where the normals bounding a segment's side cross within half the width, on a curve tighter than that, the side folds over at the crossing and a contour of the segments' orientation adds the triangle beyond it, past the centre of curvature, which SVG 2's stroke, the union of the normals, holds, one contour for each run of folds of one orientation along a side; along a curve, the side its own normals bound is cut at more of them, from points of the chord, into ⌈√(e / tol)⌉ equal parameter steps for e the distance of the middle normal's far end from its neighbours' midpoint, and a fold into at least as many as a round join of the turn between its end normals takes | O(segments + fold steps) |
-| Joins | The outer side of each vertex gets the join: `miter` (cut to `bevel` past `stroke-miterlimit` × width, default 4), `round` (an arc flattened within tolerance: ⌈θ / (2 acos(1 − tol / r))⌉ segments, or one when r ≤ tol / 2), or `bevel`. A join's inner side runs through the vertex, so nonzero winding fills overlaps and cusps without self-intersection removal. Each vertex keeps the path's own directions, a curve's derivative inside it, and the turns between them and its chords turn round within the tolerance; on its inner side, a turn of less than a right angle ends the chord's stroke on the curve's own normal, and a larger one runs through the vertex. Cubics are flattened through their inflections and cusps, so each chord lies between the directions at its ends; at a cusp the curve arrives against its second derivative and leaves along it, turning round through a half disc; an open end is cut across the path's direction | O(1) per vertex plus arc segments |
-| Caps | `butt`, `square` (extends half the width), `round` (half circle); a zero-length subpath draws a dot for `round` and `square` caps and nothing for `butt`, as SVG specifies | O(arc segments) |
-| Degenerate input | A subpath of zero length is found first and gets its cap, oriented along +x as SVG 2 specifies; other zero-length segments are then dropped before offsetting; a width or tolerance that is not positive and finite, non-finite coordinates, or a transform that is not finite or not invertible give an empty outline, as does a stroke past 2¹⁸ flattened vertices or 2²⁰ outline points (16 MiB); all its subpaths' vertices share one list (20 MiB at most) and their curves another (16 MiB), so its memory follows its vertices, however many subpaths hold them | O(segments) |
+| Step | Cost |
+|---|---|
+| Transform and flatten | O(output segments) |
+| Dash | O(segments + dashes) |
+| Offset | O(segments + fold steps) |
+| Join | O(1) per vertex, plus arc segments |
+| Cap | O(arc segments) |
 
-The outline goes to the ordinary rasteriser, so stroked and filled paths share
-coverage, the atlas, and the executors.
+The `u64` is the work that the stroke took, for callers that stroke untrusted
+paths many times. A stroke past a limit gives that limit's own count. It counts
+a unit for each:
+
+- command, dash length, and vertex flattened;
+- halving of a piece of a curve measured for its dashes, once a span;
+- dash step, counted before dashing;
+- outline point.
+
+**Transform and flatten.** The path is flattened, dashed, and offset in user
+space, and the finished outline is then transformed to device space, as
+tiny-skia's `stroke_path` does. So a non-uniform scale or skew shapes the pen,
+and dash lengths stay in user units. The tolerance is the rasteriser's divided
+by the transform's largest singular value, and at least 2⁻²² of the path's
+extent plus half the width. Two modes transform first and offset in device
+space: `vector-effect: non-scaling-stroke`, and the absolute-width mode, for
+icon strokes that keep their width at every size.
+
+**Dashes.** `stroke-dasharray` and `stroke-dashoffset` split each subpath by
+distance along the path itself, as SVG 2 measures it:
+
+- An array of odd length repeats. One that sums to 0 draws the undashed stroke.
+  A pattern of more than 2²⁰ steps gives an empty outline.
+- A zero-length dash takes both caps along the path's direction at its
+  position, at a vertex the later segment's (SVG 2). So it draws a whole dot or
+  square.
+- A closed subpath's first and last dashes that meet at its start are one dash,
+  joined there.
+- A dash that ends inside a curve ends at the curve's point where the curve's
+  length reaches the dash's distance, found by Newton's method within its
+  piece, across the curve's own direction there.
+
+A segment along a line is measured by its chord. A chord inside a curve is
+measured by the curve's own length over its span, since the chord falls short
+of it by about twice the tolerance a full turn. That length is the 3-point
+Gauss–Legendre rule on the curve's speed over the span's halves. Each half is
+halved again, at most 32 times a span, while the rule on it and the sum on its
+halves differ by more than its share of 2⁻²⁰ of the tolerance. So the at most
+2¹⁸ spans of a stroke measure its length within an estimated quarter of the
+tolerance. Measured, the error is below 3 × 10⁻⁷ of the tolerance a span on
+circles, parabolas, cubics with inflections, near-cusps, needle-sharp tips, and
+a line that turns back inside a span.
+
+**Offset.** Each polyline segment is offset by ± half the width along its
+normal. On a curve's inner side its ends lie along the curve's own normals (see
+Joins). The two sides become one closed contour per open subpath or dash, or
+two per closed subpath.
+
+On a curve tighter than half the width, the normals that bound a segment's side
+cross within that distance, and the side folds over at the crossing. SVG 2's
+stroke is the union of the normals, so it holds the triangle beyond the
+crossing, past the centre of curvature. A contour of the segments' orientation
+adds that triangle, one contour for each run of folds of one orientation along
+a side. The number of steps:
+
+| Part | Steps |
+|---|---|
+| A side along a curve that its own normals bound, cut at more of them, from points of the chord | ⌈√(e / tol)⌉ equal parameter steps, for e the distance of the middle normal's far end from its neighbours' midpoint |
+| A fold | At least as many as a round join of the turn between its end normals takes |
+
+**Joins.** The outer side of each vertex gets the join:
+
+| Join | Shape |
+|---|---|
+| `miter` | The sides run on until they meet, cut to `bevel` past `stroke-miterlimit` × width (default 4) |
+| `round` | An arc flattened within the tolerance: ⌈θ / (2 acos(1 − tol / r))⌉ segments, or one when r ≤ tol / 2 |
+| `bevel` | A straight cut |
+
+- The inner side runs through the vertex, so nonzero winding fills overlaps and
+  cusps, and no self-intersection needs removing.
+- Each vertex keeps the path's own directions, inside a curve its derivative.
+  The turns between them and its chords turn round within the tolerance.
+- On a vertex's inner side, a turn of less than a right angle ends the chord's
+  stroke on the curve's own normal. A larger one runs through the vertex.
+- Cubics are flattened through their inflections and cusps, so each chord lies
+  between the directions at its ends. At a cusp the curve arrives against its
+  second derivative and leaves along it, and turns round through a half disc.
+- An open end is cut across the path's direction.
+
+**Caps.** `butt` ends at the point, `square` extends half the width, and `round`
+adds a half circle. A zero-length subpath draws a dot for `round` and `square`
+caps and nothing for `butt`, as SVG specifies.
+
+**Degenerate input.**
+
+- A subpath of zero length is found first and gets its cap, oriented along +x as
+  SVG 2 specifies. Other zero-length segments are then dropped before
+  offsetting.
+- These give an empty outline: a width or tolerance that is not positive and
+  finite, non-finite coordinates, a transform that is not finite or not
+  invertible, and a stroke past 2¹⁸ flattened vertices or 2²⁰ outline points
+  (16 MiB).
+- All of a stroke's subpaths share one list of vertices (20 MiB at most) and
+  one of curves (16 MiB). So its memory follows its vertices, however many
+  subpaths hold them. This takes O(segments).
 
 ## SVG
 
