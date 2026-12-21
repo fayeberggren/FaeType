@@ -23,7 +23,9 @@
 //! temporary file in the same directory, unique to the process, the
 //! write, and the time, and renamed over the old one, so a reader or a
 //! second writer sees one whole file or the other; then the files of
-//! earlier formats in the directory are removed.
+//! earlier formats in the directory are removed. A writer that ends before
+//! the rename leaves its temporary file, which a later write removes
+//! ([`remove_abandoned`]).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -31,6 +33,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::record::{
     Axes, ColorFormats, Coverage, FIXED_MAX, FaceRecord, INSTANCE_ENTRY, ITALIC_RANGE, Interval,
@@ -114,10 +117,17 @@ pub(crate) fn load(dir: &Path) -> Result<Option<Index>, Corrupt> {
     decode(&data).map(Some)
 }
 
-/// Writes `index` to the cache file of `dir`, creating the directory, and
-/// then removes the cache files of earlier formats there
+/// The age past which a temporary file is one whose writer ended: a write
+/// takes seconds, and a writer that was suspended for longer finds its file
+/// gone when it renames it, and fails as on any other error.
+const ABANDONED: Duration = Duration::from_secs(3600);
+
+/// Writes `index` to the cache file of `dir`, creating the directory and
+/// first removing abandoned temporary files there ([`remove_abandoned`]),
+/// and then removes the cache files of earlier formats
 /// ([`remove_earlier_formats`]); an index past what [`load`] accepts is
-/// not written. O(n + FORMAT) for n bytes written.
+/// not written. O(n + e + FORMAT) for n bytes written and e entries of
+/// `dir`.
 pub(crate) fn store(dir: &Path, index: &Index) -> io::Result<()> {
     let entries: usize = index.directories.iter().map(|d| d.entries.len()).sum();
     let data = encode(index);
@@ -128,9 +138,10 @@ pub(crate) fn store(dir: &Path, index: &Index) -> io::Result<()> {
         ));
     }
     fs::create_dir_all(dir)?;
+    remove_abandoned(dir);
     static WRITES: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let mut file = None;
     // A name another process took, such as one of the same number in
@@ -166,6 +177,39 @@ pub(crate) fn store(dir: &Path, index: &Index) -> io::Result<()> {
     renamed?;
     remove_earlier_formats(dir);
     Ok(())
+}
+
+/// Removes from `dir` the temporary files of a cache of any format, as
+/// [`store`] names them, whose modification time is more than
+/// [`ABANDONED`] from now, and nothing else. A file it fails to remove
+/// stays, for the next write to try again. O(e) for e entries of `dir`.
+fn remove_abandoned(dir: &Path) {
+    let now = SystemTime::now();
+    let abandoned = |entry: &fs::DirEntry| {
+        let modified = entry.metadata().and_then(|meta| meta.modified());
+        modified.is_ok_and(|modified| {
+            let age = now.duration_since(modified);
+            age.unwrap_or_else(|later| later.duration()) > ABANDONED
+        })
+    };
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if is_temporary(entry.file_name().as_bytes()) && abandoned(&entry) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether `name` is one [`store`] gives a temporary file, of any format:
+/// `.faces-v<format>.bin.<process>.<write>.<time>.tmp`. O(name length).
+fn is_temporary(name: &[u8]) -> bool {
+    let is_number = |part: &&[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    let name = name.strip_prefix(b".faces-v");
+    let Some(name) = name.and_then(|name| name.strip_suffix(b".tmp")) else {
+        return false;
+    };
+    let parts: Vec<&[u8]> = name.split(|&byte| byte == b'.').collect();
+    matches!(parts[..], [format, b"bin", process, write, time]
+        if [format, process, write, time].iter().all(is_number))
 }
 
 /// Removes from `dir` the cache files of the formats before [`FORMAT`],

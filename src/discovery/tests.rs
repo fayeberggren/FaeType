@@ -3398,3 +3398,39 @@ fn retries_a_font_whose_read_fails_without_writing_the_cache() {
     assert_eq!(healed.family("Beta").len(), 1);
     assert!(healed.report().cache_written);
 }
+
+/// Writing the cache removes the temporaries of writers that ended before
+/// renaming them, and leaves one a writer may still be at.
+#[test]
+fn writing_the_cache_removes_abandoned_temporaries() {
+    let root = TempDir::new("abandoned");
+    let hours = |hours: u64| SystemTime::now() - Duration::from_secs(3600 * hours);
+    let old = [
+        ".faces-v1.bin.7.0.123.tmp",
+        ".faces-v15.bin.99999.0.123.tmp",
+    ];
+    let kept = [
+        ".faces-v5.bin.99999.1.123.tmp",
+        ".faces-vector-notes.tmp",
+        ".faces-v.bin.7.0.123.tmp",
+        ".faces-v5.binary.tmp",
+        "faces-v5.bin.7.0.123.tmp",
+        ".other.tmp",
+    ];
+    for name in old.iter().chain(&kept) {
+        let path = root.write(&format!("cache/{name}"), "x");
+        let time = if *name == kept[0] { hours(0) } else { hours(2) };
+        fs::File::open(path).unwrap().set_modified(time).unwrap();
+    }
+    let fonts = [("a.ttf", font(&spec("Alpha", "a")))];
+    assert!(collection_of(&root, "", &fonts).report().cache_written);
+    let mut left: Vec<_> = fs::read_dir(root.path().join("cache"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    let mut expected = kept.map(String::from).to_vec();
+    expected.push(cache::file_name());
+    expected.sort();
+    assert_eq!(left, expected);
+}

@@ -1126,7 +1126,7 @@ The face records are kept in a file between runs:
 | Place | `faces-v<format>.bin` in `$XDG_CACHE_HOME/<app>/faetype/`, or in a directory the caller gives. The caller gives `<app>` too. `$XDG_CACHE_HOME` defaults to `~/.cache` |
 | Form | Little-endian. Records read their strings, lists, and coverage in place |
 | Reading | Bounds-checked as untrusted input, and read into memory rather than mapped. Any process of the user can write the file, and a mapped file that shrinks faults its reader |
-| Writing | To a new temporary file, which is then renamed. After that, the files of earlier formats (`faces-v1.bin` up to the one before the current) are removed from the directory |
+| Writing | To a new temporary file, which is then renamed. Before that, temporary files more than an hour old, whose writers ended before the rename, are removed from the directory. After it, the files of earlier formats (`faces-v1.bin` up to the one before the current) are removed from the directory |
 
 ### Rescan
 
