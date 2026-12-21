@@ -94,7 +94,7 @@ Each part is built, in the module named here.
 | Rasterisation, CPU | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`), the overlap test |
 | Rasterisation, GPU | `raster::gpu`, `shader` | The accumulation and resolve kernels as SPIR-V 1.5, the binary form of Vulkan shaders, with their bindings, push constants, and dispatches per sequence. They match the CPU executor bit for bit in the SPIR-V interpreter of the tests. The present kernels have not run on a device |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans, and drawing them into a caller's buffer on the CPU (`Tiling::draw`) |
-| SIMD kernels | `simd` | The resolve and lines kernels in AVX2, SSE4.2, and NEON, and two compile-time helpers. Each matches its scalar reference bit for bit, NEON on an Arm Cortex-A76 core of an RK3588S chip |
+| SIMD kernels | `simd` | The resolve and lines kernels in AVX2, SSE4.2, and NEON, and two small helpers chosen at compile time ([SIMD kernels](#simd-kernels)). Each matches its scalar reference bit for bit, NEON on an Arm Cortex-A76 core of an RK3588S chip |
 | Atlas | `atlas` | `GlyphCache`: keys, packing, eviction, glyphs drawn in their face's order of preference (`glyph`, `outline`), and images kept beside the pages within a budget (`find_image`, `insert_image`) |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement. The atlas draws colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages |
@@ -103,7 +103,7 @@ Each part is built, in the module named here.
 | SVG | `svg` | Parser, style, renderer, filters, and SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) |
-| Budgets | `tests/budgets/` | A benchmark of every row, its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels ([Budgets](#budgets)) |
+| Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels |
 
 ## Conformance
 
