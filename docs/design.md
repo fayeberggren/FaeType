@@ -2778,44 +2778,45 @@ multiple of its ceiling at that CPU level:
 
 ## Tests
 
-[Testing](testing.md) lists the suites that exist and how to run them.
+This section says what the tests check. [Testing](testing.md) lists the suites
+and how to run them. The fonts, documents, and expected results of other
+projects serve as data only.
 
-- **Shaping conformance:** the HarfBuzz project's shaping test data
-  (`test/shape/data`: fonts and expected glyph, cluster, and position
-  outputs), used as data only, including the Indic, USE, Khmer, and Myanmar
-  syllable files and the `aots` and `text-rendering-tests` sets. Excluded,
-  each file and line with its reason in the test list:
-  - files for tables FæType does not read (`aat-kerx`, `aat-trak`,
-    `kern-format1`, `MORT-1`), for vertical and rotated layout, for other
-    shaping backends (`coretext`, `directwrite`, `uniscribe`, `graphite2`,
-    `kbts`, `macos.tests`), for HarfBuzz output options (`cluster`,
-    `unsafe-to-concat`), for Zawgyi Myanmar (`myanmar-zawgyi.tests`), and for
-    Arabic presentation-form fallback shaping
-    (`arabic-fallback-shaping.tests`), neither of which FæType implements;
-  - the lines of other files that use such options (`simple.tests`'
-    `--shaper=fallback`, `variation-selectors.tests`'
-    `--not-found-variation-selector-glyph`);
-  - the files the suites' own `DISABLED` lists name, the lines for other
-    backends, fonts FæType rejects, `FeatureVariations`
-    1.1's lookup variations, which OpenType 1.9 does not define, lines whose
-    run starts with a mark that `hb-shape` shapes without `--bot`, where
-    FæType treats the run as starting its paragraph, unless the Indic, Khmer,
-    or Myanmar shaper or the Universal Shaping Engine gives that mark a dotted
-    circle anyway as the start of a broken cluster, lines that remove
-    default-ignorables present in their input, and the extents of colour
-    glyphs.
+### Shaping
 
-  FæType shapes in font units, and lines at a `--font-size` take HarfBuzz's
-  16.16 scaling of the result, except lines with a size per axis or a
-  negative one, and those of varied faces with `GPOS`, whose deltas HarfBuzz
-  rounds at the scaled size, which are excluded.
+The HarfBuzz project's shaping test data (`test/shape/data`) gives fonts and
+the glyphs, clusters, and positions expected of them. It includes the Indic,
+USE, Khmer, and Myanmar syllable files and the `aots` and
+`text-rendering-tests` sets. The test list names each excluded file and line
+with its reason.
+
+| Excluded | Which |
+|---|---|
+| Files for tables that FæType does not read | `aat-kerx`, `aat-trak`, `kern-format1`, `MORT-1` |
+| Files for vertical and rotated layout | `vertical.tests`, `rotation.tests` |
+| Files for other shaping backends | `coretext`, `directwrite`, `uniscribe`, `graphite2`, `kbts`, `macos.tests` |
+| Files for HarfBuzz output options | `cluster`, `unsafe-to-concat` |
+| Files for features that FæType does not have | Zawgyi Myanmar, an encoding other than Unicode's (`myanmar-zawgyi.tests`), and Arabic shaping through presentation forms for fonts without layout tables (`arabic-fallback-shaping.tests`) |
+| Lines of other files that use such options | `--shaper=fallback` in `simple.tests`, `--not-found-variation-selector-glyph` in `variation-selectors.tests` |
+| Files that the suites' own `DISABLED` lists name | — |
+| Lines for other backends, and for fonts that FæType rejects | — |
+| `FeatureVariations` 1.1's lookup variations | OpenType 1.9 does not define them |
+| Lines whose run starts with a mark that `hb-shape` shapes without `--bot`, the start-of-text flag | FæType treats the run as starting its paragraph. The line runs when the Indic, Khmer, or Myanmar shaper or the USE gives that mark a dotted circle anyway, as the start of a broken cluster |
+| Lines that remove default-ignorables present in their input, and the extents of colour glyphs | — |
+| Some lines with a `--font-size` | Those with a size per axis or a negative one, and those of varied faces with `GPOS`, whose deltas HarfBuzz rounds at the scaled size |
+
+FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's
+16.16 scaling of the result.
+
+### Outlines, fitting, and rasterisation
+
 - **Outlines and variations against a reference:** every glyph of HarfBuzz's
   API test fonts and of the test fonts in `tests/fonts/`, at the default
-  location, each named instance, and each axis's extremes, against
-  HarfBuzz's drawing of it, segment by segment, with its advance. Where
-  FæType departs from HarfBuzz, the test lists each such glyph with its
-  reason. KaTeX's WOFF and WOFF2 fonts decode to their TTF builds' glyphs,
-  advances, and character mapping exactly.
+  location, each named instance, and each axis's extremes, against HarfBuzz's
+  drawing of it, segment by segment, with its advance. Where FæType departs
+  from HarfBuzz, the test lists each such glyph with its reason. KaTeX's WOFF
+  and WOFF2 fonts decode to exactly the glyphs, advances, and character mapping
+  of their TTF builds.
 - **Outlines and grid fitting:** Google Fonts and Noto (every script, colour
   emoji in COLRv1 and CBDT forms), the fonts of a default Arch Linux install,
   and fuzz findings, fetched by pinned revision into `target/data/`. Every
@@ -2825,143 +2826,177 @@ multiple of its ceiling at that CPU level:
   for the sample of each script that a person reviews and for every changed
   golden. GPU coverage matches the CPU executor's bit for bit, including at
   the coordinate extremes.
-- **SIMD:** every kernel the test machine's CPU supports, called directly,
-  bit-identical to the scalar reference on the corpus and on fuzzed coverage
-  buffers, on x86-64 and AArch64.
+- **SIMD:** every kernel that the test machine's CPU supports, called directly,
+  gives the scalar reference's result bit for bit, on the corpus and on fuzzed
+  coverage buffers, on x86-64 and AArch64.
 - **Validation:** fonts with out-of-range counts, coordinates, deltas, stem
   hints, and blue values load with the clamping rules applied; a font with
   `fpgm`, `prep`, and glyph instructions renders identically with those tables
   removed.
 - **Rasterisation reference:** an `f64` computation of the exact filled area
-  per pixel from the same flattened segments, by horizontal strips at every
-  row boundary, end point, and intersection, O(s² + strips × s). Unflagged
-  non-overlapping outlines match within 1/255 per pixel; flagged outlines
-  match within 1/255 where no subcell is crossed by two contours' edges, and
-  within 1/255 plus 1/16 per such subcell elsewhere.
+  per pixel from the same flattened segments, by horizontal strips at every row
+  boundary, end point, and intersection, O(s² + strips × s) for s segments.
+
+  | Outlines | Match the reference within |
+  |---|---|
+  | Without overlap, unflagged | 1/255 per pixel |
+  | Flagged, where no cell is crossed by two contours' edges | 1/255 |
+  | Flagged, elsewhere | 1/255 plus 1/16 for each such cell |
+
 - **Overlap test:** against a brute-force O(s²) intersection test and the
   reference's exact winding on random contour sets, each way of finding
   pairs on outlines either side of the size that divides them; every glyph
   of the variable fonts in the corpus at every named instance: a glyph the
   test clears rasterises within 1/255 per pixel of the reference, and every
   glyph whose reference winding leaves {0, s} is flagged.
-- **Sparse strips:** strips match the atlas path, bit for bit, on shapes with
-  filled interiors between edge tiles, such as a ring and a bowl; every
-  printable ASCII glyph of Comic Mono and Comic Neue, Regular and Bold, at
-  300 to 600 px per em, on and off the pixel grid, drawn by `Tiling::draw`,
-  equals its whole raster filled as one job by the scalar reference, bit for
-  bit.
-- **Stroker:** golden outlines for every join, cap, miter-limit cut, dash
-  pattern, zero-length subpath, and cusp; a straight stroke's area equals
-  length × width within 1/255 per pixel; a stroked circle under scale (8, 1),
-  (1, 8), and a shear deviates from the exact transformed offset curve by at
-  most the tolerance in device space; arcs and a parabola tighter than half
-  the width, their dashes, and curves ending in sharp joins lie within the
-  tolerance of SVG 2's stroke, the union of their normals, both ways; dash
-  ends along spirals and waves of parabolas and of cubics with inflections,
-  over four turns, lie within the tolerance of the cut at their exact length
-  along the curve.
-- **Math:** STIX Two Math, Latin Modern Math, and HarfBuzz's MATH test fonts,
-  the variable one at fontTools' instances, against fontTools' reading: every
-  constant, each glyph's italics correction, top accent attachment, extended
-  shape, kern lists, and constructions, and each hinting device table at the
-  sizes it covers; `stretch` results (variant chosen, repetitions, each
-  glyph's offset, length) for parentheses, brackets, braces, radicals, and
-  arrows at 20 target sizes against assemblies built part by part from the
-  font data.
-- **Baselines:** every `BASE` table of HarfBuzz's test fonts (among them
-  subsets of Noto Sans CJK, variable in CFF2 and TrueType outlines, Noto
-  Serif HK, and Source Sans Pro), at the default location, each named
-  instance, and each axis's extremes: every baseline's coordinate or
-  absence and the extents per language against HarfBuzz's
-  `hb_ot_layout_get_baseline` and `hb_ot_layout_get_font_extents`, and the
-  tag and script lists against the reference tool's own reading of the
-  table's bytes.
+- **Sparse strips:** strips match the atlas path bit for bit on shapes with
+  filled interiors between edge tiles, such as a ring and a bowl. Every
+  printable ASCII glyph of Comic Mono and Comic Neue, Regular and Bold, at 300
+  to 600 px per em, on and off the pixel grid, drawn by `Tiling::draw`, equals
+  its whole raster filled as one job by the scalar reference.
 - **Variations:** instances at axis extremes and named instances against
   static masters where a family ships both.
-- **Layout:** UAX #14 and #29 and bidi conformance files; mixed-script
-  fallback; Latin, Han, and Devanagari runs sharing a line by their
-  baselines in fonts with and without `BASE`, at one size and two; every
-  fully-qualified sequence of UTS #51 `emoji-test.txt` up to the emoji
-  version each face supports selects the colour face and shapes to
-  one glyph with Noto Color Emoji in COLRv1 and CBDT forms; VS15 sequences select a text face when one
-  covers the base; ZWJ sequences a face lacks fall back to their components.
-- **GPU executor:** both kernels pass `spirv-val --target-env vulkan1.2`; a
-  test-only interpreter of the emitted SPIR-V, which fails on races,
-  out-of-bounds accesses, and operations Vulkan leaves undefined or poison,
-  runs each sequence's plan and matches `CpuRasterizer`'s cells and coverage
-  bit for bit on the raster tests' shapes, strips, random overlapping
-  contours, a two-sequence batch, and real glyphs. Opt-in device tests
-  ([Testing](testing.md#run-the-gpu-kernels-on-a-device)) record the same
-  plans on a real GPU's compute-only queue, each batch only after the
-  interpreter has run it to its end without an out-of-bounds access, and
-  compare the same cells and coverage bit for bit. The present kernels have
-  not run on a device.
-- **Atlas:** COLRv1, COLRv0, SVG-in-OpenType, CBDT, and sbix glyphs of
-  hand-built faces, at four phases and at their strikes' sizes and scaled,
-  and EBDT bitmaps, draw through the atlas into entries, when inserted and
-  when found a frame later, exactly as rendered directly; keys part text
-  colours a picture reads, sizes, phases, palettes, fitting modes, and the
-  embedded-bitmap setting; a picture or outline past an entry draws on its
-  own; with its pages full and used, a frame draws its last glyphs on their
-  own and keeps every entry it drew, and the next frame evicts. A 300 px
-  picture renders once, and later frames get the very image kept, counted
-  by the renders; with a budget of three images, a fourth drops the least
-  recently used rather than the first kept, an image that does not fit
-  beside this frame's draws without being kept, and the next frame drops
-  the least recently used of the others for it; an image past the budget
-  alone draws each frame without being kept; a picture and an EBDT bitmap
-  kept while the pages were full move into entries, without a render,
-  once a page has room; a caller's SVG picture is found by its key; a
-  table crowded by colliding keys keeps its charges exact. Every colour glyph of
-  Noto Color Emoji's COLRv1 and CBDT builds at 20 px per em, off the pixel
-  grid, is given to upload with its direct render's pixels and origin and
-  is found in its entry the next frame; the first 8 of each whose picture
-  at 300 px passes an entry's size are given as images with their direct
-  renders' pixels and origins, and the next frame gets the same images.
-- **Colour glyphs:** googlefonts/color-fonts' COLRv1 test fonts, static and
-  variable, with and without a `ClipList`, every glyph at the default and each
+- **GPU executor:** both kernels pass `spirv-val --target-env vulkan1.2`. An
+  interpreter of the emitted SPIR-V, built for the tests, runs each sequence's
+  plan and fails on races, out-of-bounds accesses, and operations that Vulkan
+  leaves undefined or poison. It matches `CpuRasterizer`'s cells and coverage
+  bit for bit on the raster tests' shapes, strips, random overlapping contours,
+  a two-sequence batch, and real glyphs. Opt-in device tests
+  ([Testing](testing.md#run-the-gpu-kernels-on-a-device)) record the same plans
+  on a real GPU's compute-only queue, each batch only after the interpreter has
+  run it to its end without an out-of-bounds access, and compare the same cells
+  and coverage bit for bit. The present kernels have not run on a device.
+
+### Stroker
+
+- Golden outlines cover every join, cap, miter-limit cut, dash pattern,
+  zero-length subpath, and cusp.
+- A straight stroke's area equals length × width within 1/255 per pixel.
+- A stroked circle under scale (8, 1), (1, 8), and a shear deviates from the
+  exact transformed offset curve by at most the tolerance in device space.
+- Arcs and a parabola tighter than half the width, their dashes, and curves
+  that end in sharp joins lie within the tolerance of SVG 2's stroke, the union
+  of their normals, both ways.
+- Dash ends along spirals and along waves of parabolas and of cubics with
+  inflections, over four turns, lie within the tolerance of the cut at their
+  exact length along the curve.
+
+### Math and baselines
+
+- **Math:** STIX Two Math, Latin Modern Math, and HarfBuzz's MATH test fonts,
+  the variable one at fontTools' instances, against fontTools' reading of them.
+  It covers every constant, each glyph's italic correction, top accent
+  attachment, extended shape, kern lists, and constructions, and each hinting
+  device table at the sizes it covers.
+- **`stretch`:** the variant chosen, the repetitions, each glyph's offset, and
+  the length, for parentheses, brackets, braces, radicals, and arrows at 20
+  target sizes, against assemblies built part by part from the font data.
+- **Baselines:** every `BASE` table of HarfBuzz's test fonts, at the default
+  location, each named instance, and each axis's extremes. Among the fonts are
+  subsets of Noto Sans CJK, variable in CFF2 and TrueType outlines, Noto Serif
+  HK, and Source Sans Pro. Every baseline's coordinate or absence and the
+  extents per language are compared with HarfBuzz's
+  `hb_ot_layout_get_baseline` and `hb_ot_layout_get_font_extents`, and the tag
+  and script lists with the reference tool's own reading of the table's bytes.
+
+### Layout and Unicode
+
+- **Layout:**
+  - the conformance files of UAX #9, #14, and #29;
+  - fallback across mixed scripts;
+  - Latin, Han, and Devanagari runs that share a line by their baselines, in
+    fonts with and without `BASE`, at one size and two;
+  - every fully-qualified sequence of UTS #51's `emoji-test.txt`, up to the
+    emoji version that each face supports. It selects the colour face, and
+    shapes to one glyph with Noto Color Emoji in COLRv1 and CBDT forms;
+  - VS15 sequences, which select a text face when one covers the base;
+  - ZWJ sequences that a face lacks, which fall back to their components.
+- **Unicode:**
+  - `NormalizationTest.txt`, `GraphemeBreakTest.txt`, `WordBreakTest.txt`,
+    `SentenceBreakTest.txt`, `LineBreakTest.txt`, `BidiTest.txt`, and
+    `BidiCharacterTest.txt`;
+  - every mapping of `CaseFolding.txt`. Folding maps several characters to one,
+    so it is checked directly rather than by a round trip;
+  - segmentation boundaries partition the input, and bidi reordering is a
+    permutation;
+  - regenerating the tables from the same data gives the same tables.
+
+### Colour, SVG, and images
+
+- **Atlas, drawing:** COLRv1, COLRv0, SVG-in-OpenType, CBDT, and sbix glyphs of
+  hand-built faces, at four phases, at their strikes' sizes and scaled, and
+  EBDT bitmaps draw through the atlas exactly as rendered directly, both when
+  inserted and when found a frame later. A picture or outline past an entry
+  draws on its own.
+- **Atlas, keys:** keys tell apart the text colours that a picture reads,
+  sizes, phases, palettes, fitting modes, and the embedded-bitmap setting. A
+  caller's SVG picture is found by its key. A table crowded by colliding keys
+  keeps its charges exact.
+- **Atlas, full pages:** with its pages full and used, a frame draws its last
+  glyphs on their own and keeps every entry it drew, and the next frame evicts.
+  A picture and an EBDT bitmap kept while the pages were full move into
+  entries, without a render, once a page has room.
+- **Atlas, kept images:**
+  - a 300 px picture renders once, counted by the renders, and later frames get
+    the very image kept;
+  - with a budget of three images, a fourth drops the least recently used
+    rather than the first kept;
+  - an image that does not fit beside this frame's draws without being kept,
+    and the next frame drops the least recently used of the others for it;
+  - an image past the budget alone draws each frame without being kept.
+- **Atlas, real fonts:** every colour glyph of Noto Color Emoji's COLRv1 and
+  CBDT builds at 20 px per em, off the pixel grid, is given to upload with its
+  direct render's pixels and origin, and is found in its entry the next frame.
+  The first 8 of each build whose picture at 300 px passes an entry's size are
+  given as images likewise, and the next frame gets the same images.
+- **Colour glyphs:** every glyph of googlefonts/color-fonts' COLRv1 test fonts,
+  static and variable, with and without a `ClipList`, at the default and each
   axis extreme, against an `f64` evaluation of the COLR rendering rules of the
-  [paint pipeline](#paint-pipeline) with the path renderer's coverage
-  computed exactly, and the variable font against HarfBuzz's static
-  instances; every colour glyph of Noto Color Emoji's COLRv1 build and
-  color-fonts' emoji builds stays within the decoding-work cap at 20, 256,
-  1.024, and 4.096 px.
-- **SVG:** the resvg project's test-suite images, used as data, within the
-  supported feature set, compared premultiplied in sRGB-encoded values against
-  the interval resvg's 8-bit storage stands for: within one step, or on
-  antialiased edges (a 3 × 3 neighbourhood spanning more than 8 steps) within
-  64 steps, the bound for resvg's 4 × 4 coverage sampling (tiny-skia's
-  `path_aa.rs`), where one sample row is 4/16 of a pixel's coverage, 64 of 255
-  steps, against the exact coverage computed here; off edges within two steps
-  where resvg chains 8-bit operations; each known difference listed with its
-  reason and a bound; documents with scripts, event
-  attributes, `foreignObject`, `<style>`, unsupported images, and external
-  references render bit for bit like the same documents without those parts,
-  and open no file or connection.
+  [paint pipeline](#paint-pipeline), with the path renderer's coverage computed
+  exactly. The variable font is also compared with HarfBuzz's static instances.
+  Every colour glyph of Noto Color Emoji's COLRv1 build and of color-fonts'
+  emoji builds stays within the decoding-work cap at 20, 256, 1.024, and
+  4.096 px.
+- **SVG:** the images of the resvg project's test suite, within the supported
+  features, compared premultiplied in sRGB-encoded values against the interval
+  that resvg's 8-bit storage stands for:
+
+  | Pixels | Within |
+  |---|---|
+  | Most | One step of 8 bits |
+  | Off edges, where resvg chains 8-bit operations | Two steps |
+  | On antialiased edges, a 3 × 3 neighbourhood that spans more than 8 steps | 64 steps, the bound for resvg's 4 × 4 coverage sampling (tiny-skia's `path_aa.rs`). One of its sample rows is 4/16 of a pixel's coverage, 64 of 255 steps, against the exact coverage computed here |
+
+  Each known difference is listed with its reason and a bound.
+- **SVG, ignored content:** documents with scripts, event attributes,
+  `foreignObject`, `<style>`, unsupported images, and external references render
+  bit for bit like the same documents without those parts, and open no file or
+  connection.
 - **Embedded images:** `data:` PNG and JPEG match reference renderings within
-  one 8-bit step; corrupt, oversized, and decompression-bomb images are
-  skipped while the rest draws.
-- **Bitmap strikes:** sbix `png `, `jpg `, `dupe`, and unsupported formats such
-  as `tiff` falling back to the outline, and CBDT formats 17 to 19, each
+  one 8-bit step. Corrupt, oversized, and decompression-bomb images are skipped
+  while the rest draws.
+- **Bitmap strikes:** sbix `png `, `jpg `, and `dupe`, unsupported formats such
+  as `tiff`, which fall back to the outline, and CBDT formats 17 to 19, each
   against reference pixels.
+
+### Discovery and shared cache
+
 - **Discovery:** synthetic Fontconfig trees (includes, aliases, `selectfont`,
-  `match` edits for patterns and fonts), rescans after added, changed, and
-  removed files, and two processes writing the index cache at once, which the
-  rename keeps whole.
-- **Shared cache:** eight processes publishing the same strike at once leave
-  a valid file whose entries match private rasterisation bit for bit; a
-  reader holding the old mapping across a replacement keeps drawing correct
-  glyphs, and keeps its mapping when only the file's times change;
-  truncated, oversized, wrong-key, and fuzzed strike files are ignored; the
-  directory limit evicts oldest first, and keeps a strike in use, its file
-  refreshed at most once per 10 s, over an unused one written after it; a
-  process that does not open the cache opens no file under its directory.
-- **Unicode:** `NormalizationTest.txt`, `GraphemeBreakTest.txt`,
-  `WordBreakTest.txt`, `SentenceBreakTest.txt`, `LineBreakTest.txt`,
-  `BidiTest.txt` and `BidiCharacterTest.txt`, and every `CaseFolding.txt`
-  mapping reproduced, since folding is many-to-one and cannot round-trip;
-  segmentation boundaries partition the input; bidi reordering is a
-  permutation; regenerating tables from the same data is deterministic.
+  and `match` edits for patterns and fonts), rescans after added, changed, and
+  removed files, and two processes that write the index cache at once, which
+  the rename keeps whole.
+- **Shared cache:**
+  - eight processes that publish the same strike at once leave a valid file,
+    whose entries match private rasterisation bit for bit;
+  - a reader that holds the old mapping across a replacement keeps drawing
+    correct glyphs, and keeps its mapping when only the file's times change;
+  - truncated, oversized, wrong-key, and fuzzed strike files are ignored;
+  - the directory limit evicts oldest first, and keeps a strike in use, its
+    file refreshed at most once per 10 s, over an unused one written after it;
+  - a process that does not open the cache opens no file under its directory.
+
+### Fuzzing
+
 - **Fuzzing:** face open and every outline at random coordinates and modes,
   seeded with composite trees and subroutine chains that hit each outline
   limit; WOFF/WOFF2; shaping random text with random features; layout
