@@ -68,6 +68,65 @@ fn reads_colors() {
         rgba([0.0, 127.0 / 255.0, 0.0, 0.5])
     );
     assert_eq!(
+        style::color("RebeccaPurple", false),
+        rgba([0.4, 0.2, 0.6, 1.0])
+    );
+    for hue in ["90", "90deg", "100grad", "0.25turn", "-270DEG"] {
+        assert_eq!(
+            style::color(&format!("hsl({hue}, 100%, 50%)"), false),
+            rgba([0.5, 1.0, 0.0, 1.0]),
+            "{hue}"
+        );
+        assert_eq!(
+            style::color(&format!("hwb({hue} 20% 40%)"), false),
+            rgba([0.4, 0.6, 0.2, 1.0]),
+            "{hue}"
+        );
+    }
+    assert_eq!(
+        style::color("hsl(3.14159265358979rad 100 25 / .5)", false).map(|c| match c {
+            ColorValue::Rgba(c) => c.map(|v| (v * 1000.0).round()),
+            _ => panic!("{c:?}"),
+        }),
+        Some([0.0, 500.0, 500.0, 500.0])
+    );
+    // Whiteness and blackness past the whole give a grey in their ratio.
+    assert_eq!(
+        style::color("hwb(0 60 180 / 50%)", false),
+        rgba([0.25, 0.25, 0.25, 0.5])
+    );
+    // A whiteness or blackness below 0 counts as it stands.
+    assert_eq!(
+        style::color("hwb(30 -20% 0%)", false),
+        rgba([1.0, 0.4, 0.0, 1.0])
+    );
+    // `none` is 0 in the syntax without commas.
+    assert_eq!(
+        style::color("rgb(none 100% none/none)", false),
+        rgba([0.0, 1.0, 0.0, 0.0])
+    );
+    for invalid in [
+        "rgb(none, 0, 0)",
+        "rgb(0, 0)",
+        "rgb(0, 0, 0,)",
+        "rgb(0, 0, 0, 0, 0)",
+        "rgb(0, 0, 0 / 1)",
+        "rgb(0, 0 0)",
+        "rgb(0 0 0 1)",
+        "rgb(0 0 0 / 1 1)",
+        "rgb(0 0 0 /)",
+        "rgb(0 0 90deg)",
+        "rgb(1px 0 0)",
+        "rgb()",
+        "hsl(90, 100, 50)",
+        "hsl(90%, 100%, 50%)",
+        "hsl(90turns 100% 50%)",
+        "hwb(90, 20%, 40%)",
+        "lch(50% 30 90)",
+    ] {
+        assert_eq!(style::color(invalid, false), None, "{invalid}");
+    }
+    assert_eq!(
         style::color("currentcolor", false),
         Some(ColorValue::Current)
     );

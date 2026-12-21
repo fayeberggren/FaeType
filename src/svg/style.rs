@@ -12,10 +12,11 @@
 //! property from the parent unless declared, each other property from its
 //! initial value, and `inherit` from the parent either way.
 //!
-//! Colours are CSS Color 3's and 4's: the 147 keywords and `transparent`,
-//! hexadecimal forms of three, four, six, and eight digits, `rgb()`,
-//! `rgba()`, `hsl()`, and `hsla()` with commas, `rgb()` channels then all
-//! numbers or all percentages, or with spaces and a slash,
+//! Colours are CSS Color 4's sRGB ones: the 148 named colours and
+//! `transparent`, hexadecimal forms of three, four, six, and eight digits,
+//! `rgb()`, `rgba()`, `hsl()`, and `hsla()` with commas, `rgb()` channels
+//! then all numbers or all percentages, or with spaces and a slash, `hwb()`
+//! with spaces and a slash, hues in degrees or any angle unit,
 //! and `currentColor`, which stays a keyword, as CSS Color 4 computes it,
 //! and takes the colour of the element it paints. In SVG-in-OpenType
 //! documents, `var(--colorN, fallback)` takes CPAL palette entry N, and
@@ -492,8 +493,8 @@ fn paint(value: &str, opentype: bool) -> Option<Paint> {
     color(value, opentype).map(Paint::Color)
 }
 
-/// The 147 CSS colour keywords, sorted, from CSS Color 3's table.
-const KEYWORDS: [(&str, [u8; 3]); 147] = [
+/// CSS Color 4's 148 named colours, sorted, from its table.
+const KEYWORDS: [(&str, [u8; 3]); 148] = [
     ("aliceblue", [0xf0, 0xf8, 0xff]),
     ("antiquewhite", [0xfa, 0xeb, 0xd7]),
     ("aqua", [0x00, 0xff, 0xff]),
@@ -613,6 +614,7 @@ const KEYWORDS: [(&str, [u8; 3]); 147] = [
     ("plum", [0xdd, 0xa0, 0xdd]),
     ("powderblue", [0xb0, 0xe0, 0xe6]),
     ("purple", [0x80, 0x00, 0x80]),
+    ("rebeccapurple", [0x66, 0x33, 0x99]),
     ("red", [0xff, 0x00, 0x00]),
     ("rosybrown", [0xbc, 0x8f, 0x8f]),
     ("royalblue", [0x41, 0x69, 0xe1]),
@@ -700,88 +702,113 @@ fn rgba(value: &str) -> Option<Color> {
         let [r, g, b] = KEYWORDS[index].1;
         return Some([r, g, b].map(|c| f32::from(c) / 255.0)).map(|[r, g, b]| [r, g, b, 1.0]);
     }
-    let open = lower.find('(')?;
-    let name = &lower[..open];
-    let args = lower[open + 1..].strip_suffix(')')?;
-    let args = arguments(args)?;
-    let alpha = |arg: Option<&Length>| -> Option<f32> {
-        Some(match arg {
-            None => 1.0,
-            Some(l) => match l.unit {
-                units::Unit::None => l.value.clamp(0.0, 1.0) as f32,
-                units::Unit::Percent => (l.value / 100.0).clamp(0.0, 1.0) as f32,
-                _ => return None,
-            },
-        })
+    let (name, text) = lower.split_once('(')?;
+    let (components, alpha, legacy) = arguments(text.strip_suffix(')')?)?;
+    // A number of `whole` or a percentage, as a fraction; `none` is 0.
+    let fraction = |component: Component, whole: f64| match component {
+        Component::None => Some(0.0),
+        Component::Number(n) => Some(n / whole),
+        Component::Percent(p) => Some(p / 100.0),
+        Component::Angle(_) => None,
     };
-    // The comma-separated form takes three numbers or three percentages,
-    // never both.
-    let percent = |i: usize| args.get(i).is_some_and(|l| l.unit == units::Unit::Percent);
-    let mixed = lower.contains(',') && !(percent(0) == percent(1) && percent(1) == percent(2));
-    match name {
-        "rgb" | "rgba" if (args.len() == 3 || args.len() == 4) && !mixed => {
-            let channel = |l: &Length| -> Option<f32> {
-                Some(match l.unit {
-                    units::Unit::None => (l.value / 255.0).clamp(0.0, 1.0) as f32,
-                    units::Unit::Percent => (l.value / 100.0).clamp(0.0, 1.0) as f32,
-                    _ => return None,
-                })
-            };
-            Some([
-                channel(&args[0])?,
-                channel(&args[1])?,
-                channel(&args[2])?,
-                alpha(args.get(3))?,
-            ])
-        }
-        "hsl" | "hsla" if args.len() == 3 || args.len() == 4 => {
-            if args[0].unit != units::Unit::None
-                || args[1].unit != units::Unit::Percent
-                || args[2].unit != units::Unit::Percent
-            {
+    let percent = |component: Component| matches!(component, Component::Percent(_));
+    let [r, g, b] = match name {
+        "rgb" | "rgba" => {
+            // The comma-separated form takes three numbers or three
+            // percentages, never both.
+            let percents = components.into_iter().filter(|&c| percent(c)).count();
+            if legacy && percents % 3 != 0 {
                 return None;
             }
-            let h = args[0].value.rem_euclid(360.0) / 360.0;
-            let s = (args[1].value / 100.0).clamp(0.0, 1.0);
-            let l = (args[2].value / 100.0).clamp(0.0, 1.0);
-            let [r, g, b] = hsl_to_rgb(h, s, l);
-            Some([r as f32, g as f32, b as f32, alpha(args.get(3))?])
+            let [r, g, b] = components.map(|c| fraction(c, 255.0));
+            [r?, g?, b?]
         }
-        _ => None,
-    }
+        "hsl" | "hsla" | "hwb" => {
+            let [hue, second, third] = components;
+            // `hwb()` has no comma-separated form, and that of `hsl()`
+            // takes percentages.
+            if legacy && !(name != "hwb" && percent(second) && percent(third)) {
+                return None;
+            }
+            let hue = match hue {
+                Component::None => 0.0,
+                Component::Number(degrees) | Component::Angle(degrees) => {
+                    degrees.rem_euclid(360.0) / 360.0
+                }
+                Component::Percent(_) => return None,
+            };
+            let (second, third) = (fraction(second, 100.0)?, fraction(third, 100.0)?);
+            if name == "hwb" {
+                hwb_to_rgb(hue, second, third)
+            } else {
+                hsl_to_rgb(hue, second.clamp(0.0, 1.0), third.clamp(0.0, 1.0))
+            }
+        }
+        _ => return None,
+    };
+    Some([r, g, b, fraction(alpha, 1.0)?].map(|c| c.clamp(0.0, 1.0) as f32))
 }
 
-/// A colour function's arguments, separated by commas, or by spaces with
-/// the alpha after a slash. O(l).
-fn arguments(text: &str) -> Option<Vec<Length>> {
+/// An argument of a colour function, an angle in degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Component {
+    None,
+    Number(f64),
+    Percent(f64),
+    Angle(f64),
+}
+
+/// The three components and the alpha, 1 without one, of a colour
+/// function's lower-case arguments, and whether commas separate them, the
+/// legacy syntax, which has no `none`; else spaces do and a slash comes
+/// before the alpha (CSS Color 4, "Color Syntax"). O(l).
+fn arguments(text: &str) -> Option<([Component; 3], Component, bool)> {
+    let legacy = text.contains(',');
     let mut cursor = Cursor::new(text);
-    let mut out = Vec::new();
-    let commas = text.contains(',');
-    cursor.skip_space();
-    while !cursor.at_end() {
-        // `deg` on a hue reads as a plain number.
-        let mut length = cursor.length()?;
-        if cursor.bytes[cursor.pos..].starts_with(b"deg") {
-            cursor.pos += 3;
-            length.unit = units::Unit::None;
+    let mut components = [Component::None; 3];
+    for (index, component) in components.iter_mut().enumerate() {
+        if legacy && index > 0 {
+            separator(&mut cursor, b',')?;
         }
-        out.push(length);
-        cursor.skip_space();
-        match cursor.peek() {
-            Some(b',') if commas => {
-                cursor.pos += 1;
-                cursor.skip_space();
-            }
-            Some(b'/') if !commas && out.len() == 3 => {
-                cursor.pos += 1;
-                cursor.skip_space();
-            }
-            None => break,
-            Some(_) if !commas => {}
-            Some(_) => return None,
+        *component = argument(&mut cursor, legacy)?;
+    }
+    let mut alpha = Component::Number(1.0);
+    if !cursor.at_end() {
+        separator(&mut cursor, if legacy { b',' } else { b'/' })?;
+        alpha = argument(&mut cursor, legacy)?;
+    }
+    cursor.at_end().then_some((components, alpha, legacy))
+}
+
+/// Skips the byte `separator`, `None` when another comes. O(1).
+fn separator(cursor: &mut Cursor, separator: u8) -> Option<()> {
+    (cursor.peek() == Some(separator)).then(|| cursor.pos += 1)
+}
+
+/// Reads one argument of [`arguments`] and the space around it. O(l).
+fn argument(cursor: &mut Cursor, legacy: bool) -> Option<Component> {
+    cursor.skip_space();
+    let value = cursor.number();
+    let start = cursor.pos;
+    if value.is_some() && cursor.peek() == Some(b'%') {
+        cursor.pos += 1;
+    } else {
+        while cursor.peek().is_some_and(|b| b.is_ascii_alphanumeric()) {
+            cursor.pos += 1;
         }
     }
-    Some(out)
+    let component = match (value, &cursor.bytes[start..cursor.pos]) {
+        (None, b"none") if !legacy => Component::None,
+        (Some(n), b"") => Component::Number(n),
+        (Some(n), b"%") => Component::Percent(n),
+        (Some(n), b"deg") => Component::Angle(n),
+        (Some(n), b"grad") => Component::Angle(n * 0.9),
+        (Some(n), b"rad") => Component::Angle(n.to_degrees()),
+        (Some(n), b"turn") => Component::Angle(n * 360.0),
+        _ => return None,
+    };
+    cursor.skip_space();
+    Some(component)
 }
 
 /// CSS Color 3's HSL to RGB. O(1).
@@ -805,6 +832,14 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> [f64; 3] {
         }
     };
     [hue(h + 1.0 / 3.0), hue(h), hue(h - 1.0 / 3.0)]
+}
+
+/// CSS Color 4's HWB to RGB. O(1).
+fn hwb_to_rgb(h: f64, w: f64, b: f64) -> [f64; 3] {
+    if w + b >= 1.0 {
+        return [w / (w + b); 3];
+    }
+    hsl_to_rgb(h, 1.0, 0.5).map(|c| c * (1.0 - w - b) + w)
 }
 
 /// What colours resolve against: the CPAL palette of an SVG-in-OpenType
