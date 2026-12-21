@@ -582,27 +582,9 @@ impl<const PREMULT: bool, const COUNT: bool> Sink for FlattenPen<'_, PREMULT, CO
         if COUNT {
             self.commands += 1;
         }
-        let (c0, c1, p) = if PREMULT {
-            if !COUNT || self.offset_zero {
-                (
-                    self.map.map_units_premult([c0x, c0y], self.units),
-                    self.map.map_units_premult([c1x, c1y], self.units),
-                    self.map.map_units_premult([px, py], self.units),
-                )
-            } else {
-                (
-                    self.map.map_units_general([c0x, c0y]),
-                    self.map.map_units_general([c1x, c1y]),
-                    self.map.map_units_general([px, py]),
-                )
-            }
-        } else {
-            (
-                self.map.map_units([c0x, c0y]),
-                self.map.map_units([c1x, c1y]),
-                self.map.map_units([px, py]),
-            )
-        };
+        let c0 = self.map_point([c0x, c0y]);
+        let c1 = self.map_point([c1x, c1y]);
+        let p = self.map_point([px, py]);
         self.flattener.cubic_to_units(c0, c1, p);
     }
 
