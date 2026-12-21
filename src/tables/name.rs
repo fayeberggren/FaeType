@@ -1,5 +1,6 @@
 //! `name`: the face's strings, and the Mac OS Roman encoding that its
-//! Macintosh records and `cmap`'s 1/0 subtables use.
+//! Macintosh records and `cmap`'s 1/0 subtables use, with the Mac OS
+//! Turkish one of the latter's in Turkish.
 
 use super::{Reader, Result};
 
@@ -32,6 +33,28 @@ pub fn from_mac_roman(byte: u8) -> char {
         char::from(byte)
     } else {
         MAC_ROMAN[usize::from(byte - 0x80)]
+    }
+}
+
+/// The characters of the bytes from 0xDA in Mac OS Turkish, which gives
+/// 0xF5 none and is otherwise Mac OS Roman (Apple's `TURKISH.TXT`).
+const TURKISH_LETTERS: [char; 6] = ['Ğ', 'ğ', 'İ', 'ı', 'Ş', 'ş'];
+
+/// The character of Mac OS Turkish byte `byte`, if it has one. O(1).
+pub fn from_mac_turkish(byte: u8) -> Option<char> {
+    match byte {
+        0xda..=0xdf => Some(TURKISH_LETTERS[usize::from(byte - 0xda)]),
+        0xf5 => None,
+        _ => Some(from_mac_roman(byte)),
+    }
+}
+
+/// The Mac OS Turkish byte of `c`, if it has one. O(1): at most the 134
+/// letters and Roman bytes past ASCII are searched.
+pub fn to_mac_turkish(c: char) -> Option<u8> {
+    match TURKISH_LETTERS.iter().position(|&letter| letter == c) {
+        Some(index) => Some(0xda + index as u8),
+        None => to_mac_roman(c).filter(|&byte| from_mac_turkish(byte) == Some(c)),
     }
 }
 

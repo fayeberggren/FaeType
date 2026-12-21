@@ -798,7 +798,8 @@ fn main() -> ExitCode {
         let Ok(entries) = fs::read_dir(&tests) else {
             continue;
         };
-        // The files HarfBuzz itself does not pass, under its reasons.
+        // The files HarfBuzz itself does not pass, under its reasons, but
+        // the one of a Mac OS Turkish `cmap`, which FæType maps.
         let mut disabled = HashMap::new();
         let mut reason = String::new();
         for line in fs::read_to_string(data.join(suite).join("DISABLED"))
@@ -811,6 +812,7 @@ fn main() -> ExitCode {
                 disabled.insert(file.to_string(), reason.clone());
             }
         }
+        disabled.remove("CMAP-3.tests");
         let mut files: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
         files.sort();
         for file in files {

@@ -165,7 +165,7 @@ A face chooses its best one once, in HarfBuzz's order:
 | Subtable | How a code point is looked up |
 |---|---|
 | 3/0 | Directly. A code point from U+0000 to U+00FF that is not found is looked up again at U+F000 plus itself, HarfBuzz's symbol remap, so ASCII text reaches symbol faces. A font page (below) replaces this second lookup |
-| 1/0 | Through a translation from Unicode to MacRoman |
+| 1/0 | Through a translation from Unicode to MacRoman, or to Mac OS Turkish where the subtable's language field is 18, as in OpenType. HarfBuzz ignores that field |
 | Any other 1/* | For ASCII only, as HarfBuzz's `hb-ot-cmap-table.hh` does |
 | 0/5 | Holds only the format 14 variation sequences, which pick a glyph for a character followed by a variation selector |
 
@@ -2850,7 +2850,7 @@ with its reason.
 | Files for HarfBuzz output options | `cluster`, `unsafe-to-concat` |
 | Files for features that FæType does not have | Zawgyi Myanmar, an encoding other than Unicode's (`myanmar-zawgyi.tests`), and Arabic shaping through presentation forms for fonts without layout tables (`arabic-fallback-shaping.tests`) |
 | Lines of other files that use such options | `--shaper=fallback` in `simple.tests`, `--not-found-variation-selector-glyph` in `variation-selectors.tests` |
-| Files that the suites' own `DISABLED` lists name | — |
+| Files that the suites' own `DISABLED` lists name | All but `CMAP-3.tests`, whose Mac OS Turkish `cmap` FæType maps |
 | Lines for other backends, and for fonts that FæType rejects | — |
 | `FeatureVariations` 1.1's lookup variations | OpenType 1.9 does not define them |
 | Lines whose run starts with a mark that `hb-shape` shapes without `--bot`, the start-of-text flag | FæType treats the run as starting its paragraph. The line runs when the Indic, Khmer, or Myanmar shaper or the USE gives that mark a dotted circle anyway, as the start of a broken cluster |

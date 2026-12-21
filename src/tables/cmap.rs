@@ -9,12 +9,14 @@
 //! `OS/2` gives a Windows 3.1 font page, through the private-use code a
 //! Simplified or Traditional Arabic one keeps the character at, and with
 //! another page not at all. A 1/0 subtable is looked up through the
-//! character's Mac OS Roman byte, and any other 1/* for ASCII only. A
+//! character's Mac OS Roman byte, or its Mac OS Turkish one when the
+//! subtable's language field says Turkish, as OpenType's `cmap` chapter has
+//! it where HarfBuzz ignores the field, and any other 1/* for ASCII only. A
 //! subtable whose counts do not fit it is passed over.
 
 mod arabic;
 
-use super::name::to_mac_roman;
+use super::name::{from_mac_roman, from_mac_turkish, to_mac_roman, to_mac_turkish};
 use super::{Error, Reader, Result, TRUNCATED, slice, u16_at, u32_at};
 
 /// How a character reaches the chosen subtable's codes.
@@ -25,8 +27,13 @@ pub enum Encoding {
     SimplifiedArabic,
     TraditionalArabic,
     MacRoman,
+    MacTurkish,
     MacAscii,
 }
+
+/// The language field of a Mac OS Turkish subtable: the Macintosh language
+/// ID of Turkish plus one.
+const TURKISH: u32 = 18;
 
 /// The subtables chosen for a face: offsets from the table's start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,6 +113,15 @@ fn check(data: &[u8], offset: usize) -> Result<u16> {
     Ok(format)
 }
 
+/// The language field of the subtable at `offset`, which [`check`] found
+/// of `format`. O(1).
+fn language(data: &[u8], offset: usize, format: u16) -> Result<u32> {
+    match format {
+        0 | 4 | 6 => u16_at(data, offset + 4).map(u32::from),
+        _ => u32_at(data, offset + 8),
+    }
+}
+
 /// Chooses the subtables of a face of `OS/2`'s `font_page`
 /// ([`Os2::font_page`](super::metrics::Os2::font_page)). O(r) for r
 /// encoding records.
@@ -139,6 +155,9 @@ pub fn choose(data: &[u8], font_page: u16) -> Result<Choice> {
         };
         if rank < best {
             if let Ok(format) = check(data, offset as usize) {
+                let turkish = how == Encoding::MacRoman
+                    && language(data, offset as usize, format) == Ok(TURKISH);
+                let how = if turkish { Encoding::MacTurkish } else { how };
                 best = rank;
                 choice.subtable = Some((offset, format, how));
             }
@@ -163,6 +182,9 @@ pub fn glyph(data: &[u8], choice: &Choice, c: u32) -> Option<u16> {
             at(u32::from(codes[index].1))
         }),
         Encoding::MacRoman => to_mac_roman(char::from_u32(c)?).and_then(|byte| at(u32::from(byte))),
+        Encoding::MacTurkish => {
+            to_mac_turkish(char::from_u32(c)?).and_then(|byte| at(u32::from(byte)))
+        }
         Encoding::MacAscii => (c < 0x80).then(|| at(c)).flatten(),
     }
 }
@@ -268,17 +290,17 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<Option<u16>
 /// Calls `cover` with ranges of characters, first and last inclusive, that
 /// together are exactly those [`glyph`] maps to a glyph below
 /// `glyph_count`: through U+F000 or an Arabic font page's codes too for a
-/// Symbol subtable, through Mac OS Roman for a 1/0 one, and for ASCII only
-/// for another 1/*. Ranges come in no order and may overlap; codes the
-/// subtable lists one after another come as one range, but characters
-/// mapped through Mac OS Roman or a font page one by one. A format 4
-/// segment or format 12 or 13 group starting at or below the end of an
-/// earlier one is read only past that end, as [`glyph`]'s binary search
-/// would rarely reach it, so a malformed subtable cannot make the walk
-/// repeat code points. O(s + n) for s segments or groups and n code points
-/// of formats 0, 6, and 10 and of format 4 segments with glyph arrays;
-/// format 4 segments without one, and format 12 and 13 groups, take O(1)
-/// each, and each of a font page's at most 268 characters O(log s).
+/// Symbol subtable, through Mac OS Roman or Turkish for a 1/0 one, and for
+/// ASCII only for another 1/*. Ranges come in no order and may overlap;
+/// codes the subtable lists one after another come as one range, but
+/// characters mapped through a Mac OS encoding or a font page one by one. A
+/// format 4 segment or format 12 or 13 group starting at or below the end
+/// of an earlier one is read only past that end, as [`glyph`]'s binary
+/// search would rarely reach it, so a malformed subtable cannot make the
+/// walk repeat code points. O(s + n) for s segments or groups and n code
+/// points of formats 0, 6, and 10 and of format 4 segments with glyph
+/// arrays; format 4 segments without one, and format 12 and 13 groups, take
+/// O(1) each, and each of a font page's at most 268 characters O(log s).
 pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl FnMut(u32, u32)) {
     let Some((offset, format, how)) = choice.subtable else {
         return;
@@ -296,8 +318,15 @@ pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl 
         }
         Encoding::MacRoman => {
             for code in first..=last.min(0xff) {
-                let c = u32::from(super::name::from_mac_roman(code as u8));
+                let c = u32::from(from_mac_roman(code as u8));
                 cover(c, c);
+            }
+        }
+        Encoding::MacTurkish => {
+            for code in first..=last.min(0xff) {
+                if let Some(c) = from_mac_turkish(code as u8) {
+                    cover(c.into(), c.into());
+                }
             }
         }
         Encoding::MacAscii => {
@@ -706,6 +735,28 @@ mod tests {
         let choice = choose(&data, 0).unwrap();
         assert_eq!(glyph(&data, &choice, 0x41), Some(3));
         assert_eq!(glyph(&data, &choice, 0x8e), None);
+    }
+
+    #[test]
+    fn maps_a_turkish_mac_roman_subtable_through_mac_turkish() {
+        // Every byte from 0x80 maps to its own glyph.
+        let glyphs: Vec<u8> = (0..=255).map(|b| if b < 0x80 { 0 } else { b }).collect();
+        for (language, mapped) in [
+            (0, [('⁄', 0xda), ('ﬂ', 0xdf), ('ı', 0xf5), ('é', 0x8e)]),
+            (18, [('Ğ', 0xda), ('ş', 0xdf), ('ı', 0xdd), ('é', 0x8e)]),
+        ] {
+            let mut format0 = Bytes::default();
+            format0.u16(0).u16(262).u16(language).bytes(&glyphs);
+            let data = cmap(&[(1, 0, format0.0)]);
+            let choice = choose(&data, 0).unwrap();
+            for (c, code) in mapped {
+                assert_eq!(glyph(&data, &choice, c.into()), Some(code), "{c}");
+            }
+            // Each has the letters of one, and none of the other's.
+            let other = if language == 0 { 'Ğ' } else { '⁄' };
+            assert_eq!(glyph(&data, &choice, other.into()), None);
+            assert_coverage_agrees(&data, 0, u16::MAX);
+        }
     }
 
     #[test]
