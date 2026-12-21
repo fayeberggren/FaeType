@@ -30,7 +30,9 @@ use super::super::flatten::{Flattener, Polygons};
 use super::super::tables::cff::{Cff, Index, standard_sid};
 use super::super::tables::var::Store;
 use super::super::tables::{Error, Result, TRUNCATED};
-use super::{FlattenMap, FlattenPen, Hints, Info, Kind, MAX_STEMS, Pen, Point, Sink, Stem, Work};
+use super::{
+    CffSink, FlattenMap, FlattenPen, Hints, Info, Kind, MAX_STEMS, Pen, Point, Sink, Stem, Work,
+};
 
 /// The operand stack's depth in CFF and in CFF2.
 pub const CFF_STACK: usize = 48;
@@ -159,7 +161,7 @@ fn fmax(a: f32, b: f32) -> f32 {
 /// collecting stem hints into `hints`. O(min(o + w, limit)) for [`Pen`],
 /// O(min(o + w, limit) + min(s, flatten_limit)) for [`FlattenPen`] sampling
 /// s points.
-fn outline_with<const CFF2: bool, S: Sink>(
+fn outline_with<const CFF2: bool, S: CffSink>(
     source: &Source,
     glyph: u16,
     hints: &mut Hints,
@@ -540,7 +542,7 @@ fn vsindex_f32(raw: f32) -> u16 {
     raw.clamp(0.0, 65535.0) as u16
 }
 
-struct Machine<'s, 'p, 'h, 'b, S: Sink> {
+struct Machine<'s, 'p, 'h, 'b, S: CffSink> {
     source: &'s Source<'s>,
     pen: &'p mut S,
     hints: &'h mut Hints,
@@ -572,7 +574,7 @@ struct Machine<'s, 'p, 'h, 'b, S: Sink> {
     bounds: Bounds,
 }
 
-impl<'s, 'p, 'h, 'b, S: Sink> Machine<'s, 'p, 'h, 'b, S> {
+impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
     fn new(
         source: &'s Source<'s>,
         glyph: u16,

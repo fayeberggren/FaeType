@@ -277,14 +277,6 @@ impl<'a> Pen<'a> {
 /// a [`FlattenPen`] streaming mapped points straight into
 /// [`Polygons`](super::flatten::Polygons).
 pub(crate) trait Sink {
-    /// Sets the font-unit offset applied to subsequent points (used by `seac`).
-    /// O(1).
-    fn set_offset(&mut self, _offset: Point) {}
-    /// Number of commands emitted so far, matching [`Pen::len`] so `hintmask`
-    /// command indices agree across sinks. O(1).
-    fn len(&self) -> usize {
-        0
-    }
     /// Midpoint of `(ax, ay)` and `(bx, by)` in font units; identity-kept
     /// command slots add `+ 0.0` to match [`Mapping::map`]'s canonical zero.
     /// O(1).
@@ -308,7 +300,17 @@ pub(crate) trait Sink {
     fn close(&mut self);
 }
 
-impl Sink for Pen<'_> {
+/// A [`Sink`] for CFF and CFF2 outlines, which also offset points (`seac`)
+/// and index commands (`hintmask`).
+pub(crate) trait CffSink: Sink {
+    /// Sets the font-unit offset applied to subsequent points. O(1).
+    fn set_offset(&mut self, offset: Point);
+    /// Number of commands emitted so far, matching [`Pen::len`] so `hintmask`
+    /// command indices agree across sinks. O(1).
+    fn len(&self) -> usize;
+}
+
+impl CffSink for Pen<'_> {
     #[inline(always)]
     fn set_offset(&mut self, offset: Point) {
         self.mapping.offset = offset;
@@ -318,7 +320,9 @@ impl Sink for Pen<'_> {
     fn len(&self) -> usize {
         Pen::len(self)
     }
+}
 
+impl Sink for Pen<'_> {
     #[inline(always)]
     fn move_to(&mut self, x: f32, y: f32) {
         Pen::move_to(self, [x, y]);
@@ -477,8 +481,8 @@ impl FlattenMap {
 /// `PREMULT` is true when `map.premult_units` holds exact pre-multiplied
 /// diagonal raster-unit coefficients and coordinates are guaranteed finite
 /// multiples of `2^-16` (simple unvaried `glyf` and CFF1). `COUNT` is true
-/// for CFF/CFF2 (which track command indices for `hintmask` and `seac`
-/// offsets) and false for `glyf` (which needs neither).
+/// for CFF/CFF2, whose pens are [`CffSink`]s that count commands and offset
+/// points, and false for `glyf`, which needs neither.
 pub(crate) struct FlattenPen<'a, const PREMULT: bool, const COUNT: bool> {
     flattener: Flattener<'a>,
     map: FlattenMap,
@@ -530,20 +534,20 @@ impl<'a, const PREMULT: bool, const COUNT: bool> FlattenPen<'a, PREMULT, COUNT> 
     }
 }
 
-impl<const PREMULT: bool, const COUNT: bool> Sink for FlattenPen<'_, PREMULT, COUNT> {
+impl<const PREMULT: bool> CffSink for FlattenPen<'_, PREMULT, true> {
     #[inline(always)]
     fn set_offset(&mut self, offset: Point) {
-        if COUNT {
-            self.map.mapping.offset = offset;
-            self.offset_zero = offset == [0.0, 0.0];
-        }
+        self.map.mapping.offset = offset;
+        self.offset_zero = offset == [0.0, 0.0];
     }
 
     #[inline(always)]
     fn len(&self) -> usize {
         self.commands
     }
+}
 
+impl<const PREMULT: bool, const COUNT: bool> Sink for FlattenPen<'_, PREMULT, COUNT> {
     #[inline(always)]
     fn move_to(&mut self, x: f32, y: f32) {
         if COUNT {
