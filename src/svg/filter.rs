@@ -317,20 +317,13 @@ impl Compiler<'_> {
                 _ => region,
             };
             // Each side given in primitive units replaces the default's.
-            let given = box_of(
-                length(n, Attr::X).unwrap_or(Length::ZERO),
-                length(n, Attr::Y).unwrap_or(Length::ZERO),
-                length(n, Attr::Width).unwrap_or(Length::ZERO),
-                length(n, Attr::Height).unwrap_or(Length::ZERO),
-                object_primitives,
-            );
-            let pick = |attr: Attr, i: usize| if n.has(attr) { given[i] } else { fallback[i] };
-            let user = [
-                pick(Attr::X, 0),
-                pick(Attr::Y, 1),
-                pick(Attr::Width, 2),
-                pick(Attr::Height, 3),
-            ];
+            let sides = [Attr::X, Attr::Y, Attr::Width, Attr::Height].map(|attr| length(n, attr));
+            let [x, y, w, h] = sides.map(|side| side.unwrap_or(Length::ZERO));
+            let given = box_of(x, y, w, h, object_primitives);
+            let user: [f64; 4] = std::array::from_fn(|i| match sides[i] {
+                Some(_) => given[i],
+                None => fallback[i],
+            });
             let subregion = if user[2] > 0.0 && user[3] > 0.0 {
                 let s = pixels(user, &m);
                 [

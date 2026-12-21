@@ -193,7 +193,7 @@ impl Compiler<'_> {
         };
         let ratio = self.tree.nodes[node]
             .attribute(Attr::PreserveAspectRatio)
-            .map(units::aspect_ratio)
+            .and_then(units::aspect_ratio)
             .unwrap_or_default();
         let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
         let Some(fit) = units::fit([0.0, 0.0, iw, ih], ratio, [x, y, w, h]) else {

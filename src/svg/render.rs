@@ -590,7 +590,7 @@ impl<'a> Compiler<'a> {
         let viewport = [0.0, 0.0, size[0], size[1]];
         let ratio = node
             .attribute(Attr::PreserveAspectRatio)
-            .map(units::aspect_ratio)
+            .and_then(units::aspect_ratio)
             .unwrap_or_default();
         let (fit, inner) = match node.attribute(Attr::ViewBox).and_then(units::view_box) {
             Some(b) => match units::fit(b, ratio, viewport) {
@@ -822,7 +822,7 @@ impl<'a> Compiler<'a> {
         }
         let ratio = n
             .attribute(Attr::PreserveAspectRatio)
-            .map(units::aspect_ratio)
+            .and_then(units::aspect_ratio)
             .unwrap_or_default();
         let (fit, inner) = match n.attribute(Attr::ViewBox).and_then(units::view_box) {
             Some(b) => (units::fit(b, ratio, [x, y, w, h])?, [b[2], b[3]]),

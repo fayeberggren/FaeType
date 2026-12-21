@@ -1,8 +1,9 @@
 //! Paints: solid colours and the paint servers, linear and radial
 //! gradients and patterns (SVG 2, "Paint Servers").
 //!
-//! A server takes the attributes it lacks, and its children when it has
-//! none, from the templates its `href` chain names, the nearest first,
+//! A server takes the attributes it lacks, a malformed one among them, and
+//! its children when it has none, from the templates its `href` chain
+//! names, the nearest first,
 //! linear and radial gradients sharing `gradientUnits`,
 //! `gradientTransform`, `spreadMethod`, and stops; the chain is followed
 //! at most [`MAX_REFERENCES`](super::MAX_REFERENCES) deep and stops at a
@@ -23,7 +24,7 @@
 
 use std::sync::Arc;
 
-use super::render::{Compiler, State, bbox_units, length};
+use super::render::{Compiler, State, bbox_units};
 use super::style::{self, Paint};
 use super::tree::{Attr, Kind};
 use super::units::{self, Axis, Length};
@@ -43,6 +44,16 @@ enum Server {
     /// width or height, so the paint's fallback applies, as for a
     /// reference that does not resolve.
     Unusable,
+}
+
+/// Whether a units attribute selects the object bounding box; `None` for
+/// neither keyword. O(1).
+fn in_box(value: &str) -> Option<bool> {
+    match value {
+        "objectBoundingBox" => Some(true),
+        "userSpaceOnUse" => Some(false),
+        _ => None,
+    }
 }
 
 impl Compiler<'_> {
@@ -117,14 +128,21 @@ impl Compiler<'_> {
         chain
     }
 
-    /// The first value of `attr` along `chain` among elements of `kinds`.
-    /// O(r × a).
-    fn chained<'t>(&'t self, chain: &[usize], attr: Attr, kinds: &[Kind]) -> Option<&'t str> {
+    /// The first value of `attr` that `read` accepts along `chain` among
+    /// elements of `kinds`, a malformed one counting as absent. O(r × (a +
+    /// l)) for values of l bytes.
+    fn chained<T>(
+        &self,
+        chain: &[usize],
+        attr: Attr,
+        kinds: &[Kind],
+        read: impl Fn(&str) -> Option<T>,
+    ) -> Option<T> {
         chain
             .iter()
             .map(|&n| &self.tree.nodes[n])
             .filter(|n| kinds.contains(&n.kind))
-            .find_map(|n| n.attribute(attr))
+            .find_map(|n| n.attribute(attr).and_then(&read))
     }
 
     /// The gradient `node`. O(r² + r × a + d + s) for r ≤ 32 templates, a
@@ -141,17 +159,25 @@ impl Compiler<'_> {
         let kind = tree.nodes[node].kind;
         let chain = self.chain(node, &GRADIENTS);
         let own = [kind];
-        let object =
-            self.chained(&chain, Attr::GradientUnits, &GRADIENTS) != Some("userSpaceOnUse");
+        let object = self
+            .chained(&chain, Attr::GradientUnits, &GRADIENTS, in_box)
+            .unwrap_or(true);
         let gradient_transform = self
-            .chained(&chain, Attr::GradientTransform, &GRADIENTS)
-            .and_then(units::transform)
+            .chained(
+                &chain,
+                Attr::GradientTransform,
+                &GRADIENTS,
+                units::transform,
+            )
             .unwrap_or(IDENTITY);
-        let extend = match self.chained(&chain, Attr::SpreadMethod, &GRADIENTS) {
-            Some("reflect") => Extend::Reflect,
-            Some("repeat") => Extend::Repeat,
-            _ => Extend::Pad,
-        };
+        let extend = self
+            .chained(&chain, Attr::SpreadMethod, &GRADIENTS, |v| match v {
+                "pad" => Some(Extend::Pad),
+                "reflect" => Some(Extend::Reflect),
+                "repeat" => Some(Extend::Repeat),
+                _ => None,
+            })
+            .unwrap_or(Extend::Pad);
         // The stops of the first element of the chain that has any.
         let stop_parent = chain.iter().copied().find(|&n| {
             tree.nodes[n]
@@ -232,14 +258,19 @@ impl Compiler<'_> {
             IDENTITY
         };
         let transform = multiply(&multiply(&state.transform, &units), &gradient_transform);
-        let value = |attr: Attr, axis: Axis, default: Length| -> Option<f64> {
-            let l = self.chained(&chain, attr, &own).and_then(units::length);
-            let l = l.unwrap_or(default);
-            Some(if object {
+        let resolve = |l: Length, axis: Axis| {
+            if object {
                 l.fraction()
             } else {
                 l.resolve(axis, state.viewport)
-            })
+            }
+        };
+        let given = |attr: Attr, axis: Axis| {
+            self.chained(&chain, attr, &own, units::length)
+                .map(|l| resolve(l, axis))
+        };
+        let value = |attr: Attr, axis: Axis, percent: f64| {
+            given(attr, axis).unwrap_or_else(|| resolve(Length::percent(percent), axis))
         };
         let line = ColorLine {
             stops,
@@ -248,13 +279,10 @@ impl Compiler<'_> {
         };
         let last_color = line.stops[line.stops.len() - 1];
         if kind == Kind::LinearGradient {
-            let p0 = [
-                value(Attr::X1, Axis::X, Length::percent(0.0)).unwrap_or(0.0),
-                value(Attr::Y1, Axis::Y, Length::percent(0.0)).unwrap_or(0.0),
-            ];
+            let p0 = [value(Attr::X1, Axis::X, 0.0), value(Attr::Y1, Axis::Y, 0.0)];
             let p1 = [
-                value(Attr::X2, Axis::X, Length::percent(100.0)).unwrap_or(0.0),
-                value(Attr::Y2, Axis::Y, Length::percent(0.0)).unwrap_or(0.0),
+                value(Attr::X2, Axis::X, 100.0),
+                value(Attr::Y2, Axis::Y, 0.0),
             ];
             if p0 == p1 {
                 return solid(&last_color);
@@ -263,19 +291,12 @@ impl Compiler<'_> {
                 p0, p1, line, transform,
             ))));
         }
-        let half = Length::percent(50.0);
-        let cx = value(Attr::Cx, Axis::X, half).unwrap_or(0.0);
-        let cy = value(Attr::Cy, Axis::Y, half).unwrap_or(0.0);
-        let r = value(Attr::R, Axis::Other, half).unwrap_or(0.0);
-        let fx = match self.chained(&chain, Attr::Fx, &own) {
-            Some(_) => value(Attr::Fx, Axis::X, half).unwrap_or(cx),
-            None => cx,
-        };
-        let fy = match self.chained(&chain, Attr::Fy, &own) {
-            Some(_) => value(Attr::Fy, Axis::Y, half).unwrap_or(cy),
-            None => cy,
-        };
-        let fr = value(Attr::Fr, Axis::Other, Length::percent(0.0)).unwrap_or(0.0);
+        let cx = value(Attr::Cx, Axis::X, 50.0);
+        let cy = value(Attr::Cy, Axis::Y, 50.0);
+        let r = value(Attr::R, Axis::Other, 50.0);
+        let fx = given(Attr::Fx, Axis::X).unwrap_or(cx);
+        let fy = given(Attr::Fy, Axis::Y).unwrap_or(cy);
+        let fr = value(Attr::Fr, Axis::Other, 0.0);
         if r < 0.0 || fr < 0.0 {
             return Ok(Server::Nothing);
         }
@@ -304,24 +325,26 @@ impl Compiler<'_> {
         const PATTERNS: [Kind; 1] = [Kind::Pattern];
         let tree = self.tree;
         let chain = self.chain(node, &PATTERNS);
-        let object = self.chained(&chain, Attr::PatternUnits, &PATTERNS) != Some("userSpaceOnUse");
-        let object_content =
-            self.chained(&chain, Attr::PatternContentUnits, &PATTERNS) == Some("objectBoundingBox");
+        let object = self
+            .chained(&chain, Attr::PatternUnits, &PATTERNS, in_box)
+            .unwrap_or(true);
+        let object_content = self
+            .chained(&chain, Attr::PatternContentUnits, &PATTERNS, in_box)
+            .unwrap_or(false);
         let pattern_transform = self
-            .chained(&chain, Attr::PatternTransform, &PATTERNS)
-            .and_then(units::transform)
+            .chained(&chain, Attr::PatternTransform, &PATTERNS, units::transform)
             .unwrap_or(IDENTITY);
-        let view_box = self
-            .chained(&chain, Attr::ViewBox, &PATTERNS)
-            .and_then(units::view_box);
+        let view_box = self.chained(&chain, Attr::ViewBox, &PATTERNS, units::view_box);
         let ratio = self
-            .chained(&chain, Attr::PreserveAspectRatio, &PATTERNS)
-            .map(units::aspect_ratio)
+            .chained(
+                &chain,
+                Attr::PreserveAspectRatio,
+                &PATTERNS,
+                units::aspect_ratio,
+            )
             .unwrap_or_default();
         let get = |attr: Attr| {
-            chain
-                .iter()
-                .find_map(|&n| length(&tree.nodes[n], attr))
+            self.chained(&chain, attr, &PATTERNS, units::length)
                 .unwrap_or(Length::ZERO)
         };
         let (x, y, w, h) = (

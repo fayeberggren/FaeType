@@ -346,16 +346,16 @@ impl Default for AspectRatio {
     }
 }
 
-/// A `preserveAspectRatio` value, the default when malformed. O(l).
-pub(super) fn aspect_ratio(text: &str) -> AspectRatio {
+/// A `preserveAspectRatio` value, `None` when malformed. O(l).
+pub(super) fn aspect_ratio(text: &str) -> Option<AspectRatio> {
     let mut words = text.split_ascii_whitespace();
-    let mut word = words.next();
-    if word == Some("defer") {
-        word = words.next();
+    let mut word = words.next()?;
+    if word == "defer" {
+        word = words.next()?;
     }
     let align = match word {
-        Some("none") => None,
-        Some(name) if name.len() == 8 && name.is_ascii() => {
+        "none" => None,
+        name if name.len() == 8 && name.is_ascii() => {
             let axis = |part: &str| match part {
                 "Min" => Some(Align::Min),
                 "Mid" => Some(Align::Mid),
@@ -363,25 +363,22 @@ pub(super) fn aspect_ratio(text: &str) -> AspectRatio {
                 _ => None,
             };
             let (x, y) = (&name[..4], &name[4..]);
-            match (
-                x.strip_prefix('x').and_then(axis),
-                y.strip_prefix('Y').and_then(axis),
-            ) {
-                (Some(x), Some(y)) => Some((x, y)),
-                _ => return AspectRatio::default(),
-            }
+            Some((
+                x.strip_prefix('x').and_then(axis)?,
+                y.strip_prefix('Y').and_then(axis)?,
+            ))
         }
-        _ => return AspectRatio::default(),
+        _ => return None,
     };
     let slice = match words.next() {
         None | Some("meet") => false,
         Some("slice") => true,
-        Some(_) => return AspectRatio::default(),
+        Some(_) => return None,
     };
-    if words.next().is_some() {
-        return AspectRatio::default();
-    }
-    AspectRatio { align, slice }
+    words
+        .next()
+        .is_none()
+        .then_some(AspectRatio { align, slice })
 }
 
 /// The transform that maps `view_box` into the viewport `[x, y, width,

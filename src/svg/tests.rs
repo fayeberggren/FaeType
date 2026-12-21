@@ -109,12 +109,14 @@ fn reads_lengths_transforms_and_view_boxes() {
     assert_eq!(view_box("0 0 10 -1"), None);
     // xMaxYMid meet of a 10 × 10 box in a 40 × 20 viewport: scale 2,
     // pushed right.
-    let ratio = aspect_ratio("xMaxYMid meet");
+    let ratio = aspect_ratio("xMaxYMid meet").unwrap();
     assert_eq!(
         fit([0.0, 0.0, 10.0, 10.0], ratio, [0.0, 0.0, 40.0, 20.0]),
         Some([2.0, 0.0, 0.0, 2.0, 20.0, 0.0])
     );
-    assert_eq!(aspect_ratio("bogus"), AspectRatio::default());
+    for malformed in ["bogus", "", "defer", "xMidYMid cover", "none meet x"] {
+        assert_eq!(aspect_ratio(malformed), None, "{malformed}");
+    }
 }
 
 #[test]
@@ -453,6 +455,78 @@ fn paints_gradients_and_patterns() {
     assert_eq!(at(&p, 10, 9), [0, 0, 0, 0]);
     assert_eq!(at(&p, 10, 10), [0, 0, 0, 0]);
     assert_eq!(at(&p, 13, 13), [0, 255, 0, 255]);
+}
+
+#[test]
+fn malformed_values_of_paint_servers_and_filters_count_as_absent() {
+    let same = |malformed: &str, absent: &str| {
+        let [malformed, absent] = [malformed, absent].map(|body| draw(&doc(body), 20, 20));
+        assert!(malformed.pixels == absent.pixels);
+        assert!(malformed.pixels.iter().any(|&v| v != 0));
+    };
+    let stops = r#"<stop stop-color="red"/><stop offset="1" stop-color="blue"/>"#;
+    let rect = |id: &str| format!(r#"<rect width="20" height="20" fill="url(#{id})"/>"#);
+    // A focal point falls back to the centre.
+    let radial = |focus: &str| {
+        format!(
+            r#"<radialGradient id="g" cx=".2" cy=".3" {focus}>{stops}</radialGradient>{}"#,
+            rect("g")
+        )
+    };
+    same(&radial(r#"fx="bad" fy="1 2" fr="x""#), &radial(""));
+    // Each attribute falls back to the template's.
+    let linear = |own: &str| {
+        format!(
+            r##"<linearGradient id="t" gradientUnits="userSpaceOnUse" x1="2" x2="8" y2="4"
+                  gradientTransform="rotate(9)" spreadMethod="reflect">{stops}</linearGradient>
+                <linearGradient id="g" href="#t" {own}/>{}"##,
+            rect("g")
+        )
+    };
+    same(
+        &linear(
+            r#"gradientUnits="user" x1="foo" x2="" y2="4 4"
+               gradientTransform="turn(9)" spreadMethod="mirror""#,
+        ),
+        &linear(""),
+    );
+    let focal = |own: &str| {
+        format!(
+            r##"<radialGradient id="t" fx=".7" fy=".6" fr=".1">{stops}</radialGradient>
+                <radialGradient id="g" href="#t" {own}/>{}"##,
+            rect("g")
+        )
+    };
+    same(&focal(r#"fx="bad" fy="bad" fr="bad""#), &focal(""));
+    let pattern = |own: &str| {
+        format!(
+            r##"<pattern id="t" patternUnits="userSpaceOnUse" x="1" width="8" height="6"
+                  patternContentUnits="objectBoundingBox" patternTransform="scale(.5)"
+                  viewBox="0 0 4 4" preserveAspectRatio="xMinYMin slice">
+                  <rect width="2" height="2" fill="red"/></pattern>
+                <pattern id="g" href="#t" {own}/>{}"##,
+            rect("g")
+        )
+    };
+    same(
+        &pattern(
+            r#"patternUnits="user" x="a" width="b" patternContentUnits="box"
+               patternTransform="none" viewBox="0 0 4" preserveAspectRatio="fill""#,
+        ),
+        &pattern(""),
+    );
+    // A primitive's side falls back to the region's.
+    let flood = |sides: &str| {
+        format!(
+            r##"<filter id="f" x="0" y="0" width="1" height="1">
+                  <feFlood flood-color="red" {sides}/></filter>
+                <rect x="4" y="2" width="14" height="16" filter="url(#f)"/>"##
+        )
+    };
+    same(
+        &flood(r#"x="foo" y="4" width="8" height="foo""#),
+        &flood(r#"y="4" width="8""#),
+    );
 }
 
 #[test]
