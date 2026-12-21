@@ -435,6 +435,8 @@ pub struct FeatureMap {
     pub mask: u32,
     /// The mask of value 1.
     pub one_mask: u32,
+    /// Whether the last request for the feature is for the whole run.
+    global: bool,
     auto_zwnj: bool,
     auto_zwj: bool,
     random: bool,
@@ -501,10 +503,13 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The mask and shift of `tag`, (0, 0) when the plan has no bits for
-    /// it. O(log f).
-    pub fn mask(&self, tag: Tag) -> (u32, u32) {
-        self.feature(tag).map_or((0, 0), |f| (f.mask, f.shift))
+    /// The mask and shift that a request for `tag` over part of the run
+    /// sets, (0, 0) when the plan has no bits for it or a later request
+    /// for the whole run supersedes it. O(log f).
+    pub fn range_mask(&self, tag: Tag) -> (u32, u32) {
+        self.feature(tag)
+            .filter(|f| !f.global)
+            .map_or((0, 0), |f| (f.mask, f.shift))
     }
 
     /// The mask of `tag` at value 1. O(log f).
@@ -872,6 +877,7 @@ pub fn build(
             shift,
             mask,
             one_mask: (1u32 << shift) & mask,
+            global: info.flags & fflag::GLOBAL != 0,
             auto_zwnj: info.flags & fflag::MANUAL_ZWNJ == 0,
             auto_zwj: info.flags & fflag::MANUAL_ZWJ == 0,
             random: info.flags & fflag::RANDOM != 0,
@@ -995,7 +1001,7 @@ pub fn build(
     plan.dnom_mask = plan.one_mask(Tag::new(b"dnom"));
     plan.has_frac = plan.frac_mask != 0 || (plan.numr_mask != 0 && plan.dnom_mask != 0);
     plan.rtlm_mask = plan.one_mask(Tag::new(b"rtlm"));
-    plan.kern_mask = plan.mask(Tag::new(b"kern")).0;
+    plan.kern_mask = plan.feature(Tag::new(b"kern")).map_or(0, |f| f.mask);
     plan.calt_mask = plan.one_mask(Tag::new(b"calt"));
     plan.jamo_masks = [
         0,

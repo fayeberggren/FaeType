@@ -388,6 +388,28 @@ fn alternates_follow_the_feature_value() {
 }
 
 #[test]
+fn a_request_for_the_whole_run_supersedes_earlier_ranges() {
+    let gsub = layout_table(
+        &[(b"liga", &[0]), (b"salt", &[1])],
+        &[],
+        &[
+            lookup(1, vec![single(&[1], &[34])]),
+            lookup(1, vec![single(&[2], &[35])]),
+        ],
+    );
+    let face = face(&[(b"GSUB", gsub)]);
+    let ranged = |value: u32| Feature {
+        end: 2,
+        ..Feature::new(b"salt", value)
+    };
+    // The range's value would clear the bit every other feature shares.
+    let features = [ranged(2), Feature::new(b"salt", 1)];
+    assert_eq!(glyphs(&run(&face, "abab", &features)), [34, 35, 34, 35]);
+    let features = [Feature::new(b"salt", 1), ranged(0)];
+    assert_eq!(glyphs(&run(&face, "abab", &features)), [34, 2, 34, 35]);
+}
+
+#[test]
 fn every_bit_of_the_mask_holds_a_feature() {
     // 27 features asked for over a range take a bit each, those between
     // the glyph flags' and the global bit.

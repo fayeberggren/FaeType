@@ -608,7 +608,7 @@ fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature], run: &Run
         _ => {}
     }
     for feature in features.iter().filter(|f| !f.is_global()) {
-        let (mask, shift) = plan.mask(feature.tag);
+        let (mask, shift) = plan.range_mask(feature.tag);
         buffer.set_masks(feature.value << shift, mask, feature.start, feature.end);
     }
 }
