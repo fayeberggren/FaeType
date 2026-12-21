@@ -2005,18 +2005,105 @@ short rows hold few.
 
 ### Atlas
 
+The atlas keeps drawn glyphs, paths, and small pictures in textures, its pages,
+so that a frame copies them instead of drawing them again. `GlyphCache` manages
+the keys and slots. The caller owns the textures.
+
 | Part | Design |
 |---|---|
-| Key | Glyphs by face instance (face plus a hash of normalised coordinates), glyph ID, size in 1/4 px, and subpixel phase; coverage glyphs also by grid-fitting mode and by whether the face's EBDT strike of exactly that size replaces outlines, and colour glyphs by CPAL palette and, when their picture reads it ([Colour glyphs](#colour-glyphs)), the text colour's bits; paths by a hash of their segments, the fill rule, and the device scale, and stroked paths by a hash of their centre line's commands and their stroke style (`stroke::Stroked`), and the device scale; SVG pictures by document identity (`atlas::Document`), their size in device pixels, and the device pixels per CSS pixel; a finished picture by its image's ID (`Key::Picture`). Each entry stores its segments, centre line and style, or document identity and compares it bit for bit on a hit, as the shaping cache compares its text, so a hash collision is a miss |
-| Pages | R8 coverage and RGBA8 colour, premultiplied, 2.048 × 2.048 each |
-| Packing | Shelves per height class (multiples of 4 px), with a 1 px empty gutter around each entry, so bilinear sampling under a rotation or skew never reads a neighbour; allocation O(shelves in class) |
-| Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB); a new page is allocated only when every page is full |
-| Eviction | At the budget, the least recently used page is cleared whole; entries used in the frame being built are never evicted; a lookup table crowded by 16 entries of one home forgets one, whose pixels stay until its page is cleared and which is drawn again into a new slot |
-| Glyphs | `GlyphCache::glyph` draws a glyph in its face's order of preference ([Colour glyphs](#colour-glyphs)), from the forms the face has, read once per face. It looks for the glyph's colour key without the text colour, then with it, then its coverage key, then the images kept beside the pages under the colour keys and, where an EBDT strike replaces outlines at the size, the coverage key; on a miss it draws the colour presentation into an RGBA8 entry, keyed by the text colour only when the picture reads it, a colour bitmap placed at the whole pixel nearest its position; else, where embedded bitmaps replace outlines at exactly the size and the EBDT strike holds the glyph, the bitmap into an R8 entry, placed likewise; else it reports the outline, which the caller finds in the [shared cache](#shared-cache) by its key or has `GlyphCache::outline` turn into lines for a new entry. On a miss, a hostile face's glyph ([face strain](#rasterisation)) draws `.notdef`'s coverage under `.notdef`'s key, and an outline reported before the face turned, which then draws `.notdef` in its place, is given as strips and takes no entry under its own key. A colour glyph over a limit draws its coverage instead, the EBDT bitmap or the outline as above, under its own coverage key, logging one line; one whose bitmaps all fail without an outline draws `.notdef`'s colour bitmap, under its own colour key, else `.notdef`'s coverage, under `.notdef`'s key; one that paints nothing draws nothing. The cache remembers each such fallback by the glyph's coverage key, up to 4.096 before it forgets them all, so the picture is not attempted again meanwhile, even where the coverage takes no entry. A picture or bitmap past 256 px a side, or drawn while every page of its kind is full and used this frame, is given as an image of its drawn size and kept as the next row says, and an outline past an entry as [sparse strips](#sparse-strips), drawn each frame. O(k + log n) per glyph found, for up to nine keys compared among the entries, the kept images, n of them, and the fallbacks |
-| Images | Pictures and EBDT bitmaps that take no entry are kept beside the pages as images of their own (`atlas::Image`), by the same keys: colour glyphs', EBDT glyphs', and those a caller gives its own pictures, such as SVG pictures past an entry's size (`find_image`, `insert_image`). They are charged at most 64 MiB (`atlas::IMAGE_BUDGET`), each its pixels and 512 bytes (`atlas::IMAGE_OVERHEAD`) for its key and bookkeeping, so that many small images are bounded too: 64 MiB is the pixels of the largest image the paint pipeline makes, 4.096 × 4.096 RGBA8, so any one picture can be kept; as much as the pipeline lets one picture's layers and images take while it draws; the pictures of a 3.840 × 2.160 screen twice over. Room for an image is made by dropping the least recently used images that the frame being built has not used; an image that has no pixels, does not fit beside the images this frame used, or passes the budget alone is drawn and not kept. A key whose home in the lookup table is crowded by 16 others makes the table forget one of them, as for entries, whichever frame used it. A later frame gets the very image kept (`Arc::ptr_eq`) without rendering it; a caller that keeps a `Weak` of it beside its upload keeps the upload while the image lives. A kept image that `glyph` finds and that fits an entry moves into one when an insertion gives it a slot, which may add a page or clear the least recently used page this frame has not used; a caller's own images stay images. O(k + log n) per image found for n kept, and O(k + (d + 1) log n) amortised to keep one, d dropped |
-| Misses | Batched per frame into one pass sequence: clear the accumulation buffer, accumulate (one invocation per segment), resolve per row (with the 4 × 4 downsample for overlap-flagged entries), then copy into the pages, ordered by the dependencies below. A batch that would pass the 16 MiB scratch splits into several sequences in the same frame |
+| Pages | R8 pages for coverage and RGBA8 pages, premultiplied, for colour, 2.048 × 2.048 each |
+| Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB). A new page is allocated only when every page is full |
+| Packing | In shelves, rows of entries of one height class (multiples of 4 px). Each entry has a 1 px empty gutter around it, so bilinear sampling under a rotation or skew never reads a neighbour. O(shelves in class) |
+| Eviction | At the budget, the least recently used page is cleared whole. Entries used in the frame being built are never evicted |
+| Crowded lookup table | A lookup table crowded by 16 entries of one home forgets one. Its pixels stay until its page is cleared, and it is drawn again into a new slot |
 
-Vulkan orders none of these steps by itself, so the caller records
+**Keys.** What an entry is found by:
+
+| Entry | Key |
+|---|---|
+| Every glyph | The face instance (the face and a hash of the normalised coordinates), the glyph ID, the size in 1/4 px, and the subpixel phase |
+| A coverage glyph, also | The grid-fitting mode, and whether the face's EBDT strike of exactly that size replaces outlines |
+| A colour glyph, also | The palette of the `CPAL` table and, when its picture reads it ([Colour glyphs](#colour-glyphs)), the text colour's bits |
+| A filled path | A hash of its segments, the fill rule, and the device scale |
+| A stroked path | A hash of its centre line's commands and its stroke style (`stroke::Stroked`), and the device scale |
+| An SVG picture | The document's identity (`atlas::Document`), its size in device pixels, and the device pixels per CSS pixel |
+| A finished picture | Its image's ID (`Key::Picture`) |
+
+Each entry stores its segments, its centre line and style, or its document's
+identity, and compares it bit for bit on a hit, as the shaping cache compares
+its text. So a hash collision is a miss.
+
+**Finding a glyph.** `GlyphCache::glyph` draws a glyph in its face's order of
+preference ([Colour glyphs](#colour-glyphs)), from the forms that the face has,
+read once per face. It looks for these in order:
+
+1. the glyph's colour key without the text colour, then with it;
+2. its coverage key;
+3. the images kept beside the pages (below), under the colour keys and, where
+   an EBDT strike replaces outlines at the size, the coverage key.
+
+On a miss it draws the first of these that the glyph has:
+
+| Form | Result |
+|---|---|
+| A colour presentation | An RGBA8 entry, keyed by the text colour only when the picture reads it. A colour bitmap is placed at the whole pixel nearest its position |
+| A bitmap of the EBDT strike, where embedded bitmaps replace outlines at exactly the size | An R8 entry, placed likewise |
+| An outline | It is reported to the caller, who finds it in the [shared cache](#shared-cache) by its key, or has `GlyphCache::outline` turn it into lines for a new entry |
+
+**Exceptions:**
+
+| Glyph | What is drawn |
+|---|---|
+| Of a hostile face ([Face strain](#face-strain)), on a miss | `.notdef`'s coverage, under `.notdef`'s key. An outline reported before the face turned hostile, which then draws `.notdef` in its place, is given as strips and takes no entry under its own key |
+| Colour, over a limit | Its coverage, the EBDT bitmap or the outline as above, under its own coverage key. One line is logged |
+| Colour, whose bitmaps all fail, without an outline | `.notdef`'s colour bitmap under its own colour key, else `.notdef`'s coverage under `.notdef`'s key |
+| That paints nothing | Nothing |
+| A picture or bitmap past 256 px a side, or drawn while every page of its kind is full and used this frame | An image of its drawn size, kept as below |
+| An outline past an entry's size | [Sparse strips](#sparse-strips), each frame |
+
+The cache remembers each colour glyph's fallback by its coverage key, up to
+4.096 before it forgets them all. So the picture is not attempted again
+meanwhile, even where the coverage takes no entry. Finding a glyph takes O(k +
+log n), for up to nine keys k compared among the entries, the fallbacks, and
+the n kept images.
+
+**Images kept beside the pages.** Pictures and EBDT bitmaps that take no entry
+are kept as images of their own (`atlas::Image`), by the same keys. They are
+colour glyphs', EBDT glyphs', and those that a caller gives for its own
+pictures, such as SVG pictures past an entry's size (`find_image`,
+`insert_image`).
+
+- **Budget.** They are charged at most 64 MiB (`atlas::IMAGE_BUDGET`). Each
+  counts its pixels and 512 bytes (`atlas::IMAGE_OVERHEAD`) for its key and
+  bookkeeping, so many small images are bounded too. 64 MiB holds the largest
+  image that the paint pipeline makes, 4.096 × 4.096 RGBA8, so any one picture
+  can be kept. It is as much as the pipeline lets one picture's layers and
+  images take while it draws, and twice the pictures of a 3.840 × 2.160 screen.
+- **Making room.** The least recently used images that the frame being built
+  has not used are dropped. An image is drawn and not kept when it has no
+  pixels, does not fit beside the images that this frame used, or passes the
+  budget alone. A lookup table crowded by 16 others at a key's home forgets one
+  of them, as for entries, whichever frame used it.
+- **Reuse.** A later frame gets the very image kept (`Arc::ptr_eq`) without
+  rendering it. A caller that keeps a `Weak` of it beside its upload keeps the
+  upload while the image lives.
+- **Moving into the pages.** A kept image that `glyph` finds and that fits an
+  entry moves into one when an insertion gives it a slot. That may add a page,
+  or clear the least recently used page that this frame has not used. A
+  caller's own images stay images.
+- **Cost.** O(k + log n) per image found for n kept, and O(k + (d + 1) log n)
+  amortised to keep one, d dropped.
+
+**Filling the pages.** A frame's misses are batched into one sequence of
+passes:
+
+1. Clear the accumulation buffer.
+2. Accumulate, one invocation per segment.
+3. Resolve per row, averaging 4 × 4 cells for overlap-flagged entries.
+4. Copy into the pages.
+
+A batch that would pass the 16 MiB scratch splits into several sequences in the
+same frame. Vulkan orders none of these steps by itself, so the caller records
 synchronization2 dependencies between them in each sequence. The strip page
 uses the same sequence:
 
@@ -2029,7 +2116,7 @@ uses the same sequence:
 | Copy into the page (transfer write) | This frame's sampling (fragment read), with the layout change back | Read after write |
 | A split sequence's resolve and copy (compute and transfer reads of the scratch buffer) | The next sequence's clear (transfer write) | Write after read |
 
-Callers hold atlas keys, not slots, and resolve slots when they draw, so an
+Callers hold atlas keys, not slots, and look up slots when they draw. So an
 evicted entry is rasterised again, never drawn stale.
 
 ## Colour glyphs
