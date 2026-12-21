@@ -2284,8 +2284,8 @@ rasterises:
 **Compiling an SVG picture** charges the same limit beforehand, and the picture
 draws its pattern tiles and filtered images within it. Compiling counts the
 points that flattening samples, its overlap tests' work, each dash length
-resolved, and 16 units for each unit of its strokes' work. That covers each
-measured unit of a stroke 1,1 to 8 times:
+resolved, and 16 pixel operations for each unit of its strokes' work. That
+covers each measured unit of a stroke 1,1 to 8 times:
 
 | Unit | Retired instructions |
 |---|---|
