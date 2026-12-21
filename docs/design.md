@@ -1220,22 +1220,163 @@ Each block has its safety comment. Parsing stays safe.
 ## Shared cache
 
 The shared cache is optional. It serves callers that run several long-lived
-processes: a glyph is rasterised once per session and its coverage is held
-once in memory. A process that does not open the cache rasterises privately.
-Time comes from the caller: each frame starts at its clock
-(`SharedCache::begin_frame(now)`), which the per-frame and 10 s rules below
-count by.
+processes: they rasterise a glyph once per session and hold its coverage once
+in memory. It keeps *strikes*, a strike being one face's glyphs at one size,
+in files that every process maps. A process that does not open the cache
+rasterises privately.
 
-| Part | Design |
+Time comes from the caller. Each frame starts at its clock
+(`SharedCache::begin_frame(now)`), and the per-frame and 10 s rules below count
+by it. 10 s is the cache's one interval.
+
+### Location
+
+The strike files lie in `$XDG_RUNTIME_DIR/<app>/faetype/strikes-v<format>/`,
+with `<app>` from the caller, or in a directory that the caller gives, which
+then holds the files itself.
+
+- Without either, or when `$XDG_RUNTIME_DIR` is unset, relative, or missing,
+  the cache stays closed.
+- A missing directory is made, with its missing parents, at mode 0700.
+- A directory that grants its group or others any access is refused.
+- The runtime directory is a tmpfs, a file system in memory, so the files'
+  pages are shared memory. PSS, the memory figure that divides shared pages
+  among their users, divides them among the processes that map them.
+
+### Strike file
+
+There is one file per strike. Its key is:
+
+- the face file's identity: device, inode, size, mtime in ns, and face index.
+  The caller gives it (`FaceFile::of(path, index)`), since a face does not
+  know its file;
+- a hash of the instance's normalised coordinates (FNV-1a with a fixed seed);
+- the size in 1/4 px;
+- the grid-fitting mode.
+
+The file name is a 64-bit hash of that key with a fixed seed. The header
+repeats the full key, which a reader compares.
+
+### Layout
+
+| Part of the file | Content |
 |---|---|
-| Location | `$XDG_RUNTIME_DIR/<app>/faetype/strikes-v<format>/`, with `<app>` from the caller, or a directory the caller gives, which holds the strike files itself; without either, or with `$XDG_RUNTIME_DIR` unset, relative, or missing, the cache stays closed. A missing directory is made, with its missing parents, at mode 0700, and one that grants its group or others any access is refused. On the runtime directory's tmpfs the pages are shared memory, and PSS divides them among the processes that map them |
-| Strike file | One file per strike: face file identity (device, inode, size, mtime in ns, face index), instance coordinate hash, size in 1/4 px, grid-fitting mode. The caller gives the face file identity (`FaceFile::of(path, index)`), since a face does not know its file; the coordinate hash is a fixed-seed FNV-1a of the normalised coordinates. The file name is the 64-bit fixed-seed hash of that key; the header repeats the full key, which a reader compares |
-| Layout | Little-endian header (magic `FTst`, format version, key, entry count), an entry table sorted by (glyph ID, subpixel phase) with bounds, bearings, and arena offsets, then the coverage arena, R8 as the atlas's coverage pages hold it. A reader accepts a file of at most 2 MiB whose header holds its key and zero reserved bytes, and whose every entry has a phase below 16, a zero reserved byte, sides of 1 to 256 px, an origin within ±2²³ px, and coverage within the arena, in strictly increasing order, the coverage of all of them, written one after another, fitting 2 MiB. Lookup O(log g) for g entries |
-| Reading | Mapped read-only with `MAP_SHARED`. Every field is bounds-checked as for font tables, because the file is untrusted input, and the entry table is read once, when the file is mapped, into the reader's memory, so no later bound depends on bytes another process could change; a malformed file is ignored, and only a regular file is opened, without following a link or waiting on a FIFO. A glyph is looked up by its atlas key and face file: in the mapping, then among the glyphs the process rasterised and inserted. A glyph key whose EBDT strike replaces outlines is neither looked up nor inserted, since strikes hold the outline coverage that processes with embedded bitmaps off draw. After a miss the reader `stat`s the file at most once per frame per strike and remaps a replaced one, a file of another device or inode than the one it maps, whose mapping keeps that inode from reuse, so new times alone map nothing anew; a missing or malformed replacement leaves the old mapping in use, whose entries still hold for the key, and a file that could not be opened is tried again. A hit keeps the mapping it reads alive. A GPU caller uploads hits into its atlas from the mapping; a CPU caller samples coverage straight from it and keeps no private copy |
-| Publishing | A process holding ≥ 32 inserted glyphs of a strike that its file lacks, `stat`ed and remapped first, writes, at most once per 10 s per strike and at exit, a new file with the union of the file's entries and its own, those that fit 2 MiB in key order, to a temporary name in the directory, then maps it, renames it over the strike, and drops the glyphs written. Readers keep the old inode until they remap, a file is never modified or truncated in place, and an entry lost to a concurrent publisher only costs one rasterisation. A failed write leaves the glyphs for the next try, 10 s later. A strike not used for 10 s is closed, its mapping and unpublished glyphs dropped, and forgotten once 10 s have passed since its last publish and its last refresh (Limits). O(g + i log(g + i) + c + e + f log f) per publish for g entries, i inserted glyphs, c arena bytes, and e directory entries, f of them the cache's files |
-| Limits | 2 MiB per strike, which also bounds the glyphs a process inserts into it; 64 MiB per directory, of the cache's files (16 hexadecimal digits, and the temporaries `.<strike>.<process>.<write>.tmp`): a publisher that would pass it first deletes those with the oldest modification time, temporaries a crashed publisher left among them, and leaves files of other names alone. Each frame's `SharedCache::publish` refreshes the modification time of the file of each strike the process maps and used within 10 s, at most once per 10 s per strike, a publish counting as one, so the oldest modification time marks the least recently used strike to within about 10 s. Access times would not: the kernel records one when a process maps a file, not when it reads coverage through the mapping, and `relatime` and `noatime` mounts record few or none. 10 s is the cache's one interval, after which an unused strike closes, and it bounds each process's refreshes to five system calls (`lstat`, `open`, `fstat`, `futimens`, `close`) per strike it uses every 10 s, none on the lookup path. A refresh opens a regular file of 2 MiB or less at the strike's path read-only, without following a link or waiting on a FIFO, checks it again through the descriptor, and sets its modification time to the system clock through it (`futimens`), which the file's owner may do whatever the descriptor's access mode; it writes no contents. A file a publisher renamed over the one the process maps is refreshed in its place, since it holds the strike's entries too, and so is a malformed one, until a publisher replaces it. Readers keep a deleted strike mapped, so the limit bounds the directory, not the memory of strikes still mapped |
-| Trust | Any process of the user outside a sandbox can write the directory, so every strike is untrusted input whose glyphs its writer chose. A process that draws trusted interface, such as a password prompt or a lock screen, never opens the cache (`SharedCache::open`) and so touches no file in the directory: a poisoned cache cannot change what it shows. A program that writes a strike in place, as FæType never does, changes the coverage its readers draw, and one that truncates it in place faults them with `SIGBUS` |
-| Other memory | Font files under `/usr/share` are already mapped read-only and shared through the page cache, and the face index cache is read into memory; shaping caches stay private |
+| Header, little-endian | The magic `FTst`, the format version, the key, and the entry count |
+| Entry table | Entries sorted by glyph ID and subpixel phase, each with its bounds, bearings, and offset into the arena. A lookup takes O(log g) for g entries |
+| Coverage arena | One byte a pixel, as the atlas's coverage pages hold it |
+
+A reader accepts a file of at most 2 MiB when:
+
+- its header holds the reader's key and zero reserved bytes;
+- every entry has a phase below 16, a zero reserved byte, sides of 1 to
+  256 px, an origin within ±2²³ px, and coverage within the arena;
+- the entries are in strictly increasing order;
+- the coverage of all of them, written one after another, fits 2 MiB.
+
+### Reading
+
+Every strike file is untrusted input, bounds-checked as font tables are:
+
+- It is mapped read-only with `MAP_SHARED`. Only a regular file is opened,
+  without following a link or waiting on a FIFO.
+- The entry table is read once, when the file is mapped, into the reader's
+  memory. So no later bound depends on bytes that another process could
+  change.
+- A malformed file is ignored.
+
+A glyph is looked up by its atlas key and face file, first in the mapping, then
+among the glyphs that this process rasterised and inserted. Strikes hold the
+outline coverage that processes with embedded bitmaps off draw, so a key whose
+EBDT bitmap replaces the outline is neither looked up nor inserted.
+
+After a miss the reader checks the file with `stat`, at most once per frame
+per strike:
+
+| The file | What the reader does |
+|---|---|
+| Has another device or inode than the one mapped | Maps it. The old mapping keeps its inode from being used again, so new times alone cause no new mapping |
+| Was replaced by a missing or malformed one | Keeps the old mapping, whose entries still hold for the key |
+| Could not be opened | Tries again |
+
+A hit keeps the mapping it reads alive. A GPU caller uploads hits into its
+atlas from the mapping. A CPU caller samples coverage straight from it and
+keeps no private copy.
+
+### Publishing
+
+A process publishes a strike when it holds at least 32 inserted glyphs that the
+strike's file lacks, at most once per 10 s per strike, and at exit:
+
+1. It checks the file with `stat` and maps a replaced one.
+2. It writes a new file under a temporary name in the directory: the union of
+   the file's entries and its own, those that fit 2 MiB in key order.
+3. It maps the new file and renames it over the strike.
+4. It drops the glyphs written.
+
+- Readers keep the old inode until they map the new file. A file is never
+  modified or truncated in place.
+- An entry lost to a process that publishes at the same time costs one
+  rasterisation.
+- A failed write leaves the glyphs for the next try, 10 s later.
+- A strike not used for 10 s is closed, and its mapping and unpublished glyphs
+  dropped. It is forgotten once 10 s have passed since its last publish and
+  its last refresh (below).
+
+A publish takes O(g + i log(g + i) + c + e + f log f) for g entries, i
+inserted glyphs, c arena bytes, and e directory entries, f of them the cache's
+files.
+
+### Limits
+
+| Limit | Value |
+|---|---|
+| One strike | 2 MiB, which also bounds the glyphs that a process inserts into it |
+| The directory | 64 MiB of the cache's files. These have names of 16 hexadecimal digits, or `.<strike>.<process>.<write>.tmp` for temporaries |
+
+A publisher that would pass the directory's limit first deletes the cache's
+files with the oldest modification time, temporaries that a crashed publisher
+left among them. It leaves files of other names alone. Readers keep a deleted
+strike mapped, so the limit bounds the directory, not the memory of strikes
+still mapped.
+
+**Refreshing.** So that the oldest modification time marks the least recently
+used strike, to within about 10 s, each frame's `SharedCache::publish`
+refreshes the modification time of each strike file that the process maps and
+used within 10 s:
+
+- It does so at most once per 10 s per strike, and a publish counts as one.
+  That is at most five system calls (`lstat`, `open`, `fstat`, `futimens`,
+  `close`) per strike in use every 10 s, and none during lookups.
+- It opens a regular file of 2 MiB or less at the strike's path read-only,
+  without following a link or waiting on a FIFO, and checks it again through
+  the descriptor. Then it sets the modification time to the system clock with
+  `futimens`, which the file's owner may do whatever the descriptor's access
+  mode. It writes no contents.
+- A file that a publisher renamed over the mapped one is refreshed in its
+  place, since it holds the strike's entries too. So is a malformed one, until
+  a publisher replaces it.
+
+Access times would not serve. The kernel records one when a process maps a
+file, not when it reads coverage through the mapping, and `relatime` and
+`noatime` mounts record few or none.
+
+### Trust
+
+Any process of the user outside a sandbox can write the directory, so whoever
+wrote a strike chose what its glyphs look like.
+
+- A process that draws trusted interface, such as a password prompt or a lock
+  screen, never opens the cache (`SharedCache::open`), and so touches no file
+  in the directory. A poisoned cache cannot change what it shows.
+- A program that writes a strike in place, as FæType never does, changes the
+  coverage that its readers draw. One that truncates a strike in place faults
+  them with `SIGBUS`.
+
+### Other memory
+
+Font files under `/usr/share` are already mapped read-only and shared through
+the page cache. The face index cache is read into memory, and shaping caches
+stay private.
 
 ## Rasterisation
 
