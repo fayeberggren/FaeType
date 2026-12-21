@@ -2,9 +2,9 @@
 
 [Design](design.md) · [Codecs](codecs.md)
 
-FæType's tests are unit tests beside the code and data-driven suites that
-read fetched test data from `target/data/`. [Tests](design.md#tests) and the
-codecs' [Tests](codecs.md#tests) state what each suite must establish.
+FæType has unit tests beside the code, and suites in `tests/` that read fetched
+test data from `target/data/`. What each suite must establish is in
+[Tests](design.md#tests), and for the codecs in [Tests](codecs.md#tests).
 
 ## Run the tests
 
@@ -14,15 +14,10 @@ codecs' [Tests](codecs.md#tests) state what each suite must establish.
    tools/fetch-data.sh
    ```
 
-   The script needs `git`, `curl`, `tar`, libarchive's `bsdtar`, `gzip`,
-   libjpeg-turbo's `djpeg`, LuaJIT, HarfBuzz 14.2 or later with its subset
-   and raster libraries, and Python 3, which runs fontTools for the derived
-   `bitmaps` and `math` sets only; FæType needs none of them. To fetch only
-   some inputs, name them, such as `tools/fetch-data.sh ucd harfbuzz`. A
-   rerun fetches only what is missing or pinned differently, and rewrites
-   derived data only then, or, for the data HarfBuzz writes, when the system
-   library's version, the tool that writes it, or, for the outlines, a file in
-   `tests/fonts/` changes.
+   To fetch only some inputs, name them, such as
+   `tools/fetch-data.sh ucd harfbuzz`. A rerun fetches only what is missing or
+   pinned differently ([Test data](#test-data)).
+
 2. Run every suite of the workspace:
 
    ```sh
@@ -30,12 +25,39 @@ codecs' [Tests](codecs.md#tests) state what each suite must establish.
    ```
 
    SPIRV-Tools' `spirv-val`, when installed, checks the GPU kernels' modules
-   under Vulkan 1.2's rules; without it those checks print
+   under Vulkan 1.2's rules. Without it those checks print
    `spirv-val not run: not installed`.
+
+The script needs these tools. FæType itself needs none of them:
+
+| Tool | For |
+|---|---|
+| `git`, `curl`, `tar`, libarchive's `bsdtar`, `gzip` | Fetching and unpacking |
+| libjpeg-turbo's `djpeg` | The JPEG references |
+| LuaJIT, and HarfBuzz 14.2 or later with its subset and raster libraries | The data that HarfBuzz writes |
+| Python 3, which runs fontTools | The derived `bitmaps` and `math` sets only |
 
 To regenerate the committed Unicode and language-tag tables from the fetched
 data, run `cargo run -p ucd-gen`. With `--check`, it writes nothing and fails
 when a committed table differs from what the data gives.
+
+### Read the results
+
+Every suite in `tests/`, and `regenerate.rs`, is its own program
+(`harness = false`):
+
+- It prints its counts, such as
+  `shaping: <passed> passed, <failed> failed, <not run> not run`.
+  `tests/unicode.rs` prints one line per conformance file, such as
+  `unicode: NormalizationTest.txt: 1.115.081 cases pass`. Counts group thousands
+  with full stops, and figures take a decimal comma.
+- It exits with a failure status when a case fails.
+- When its data is absent, it prints `<suite>: not run: …`, naming the missing
+  input, and exits with status 0. So a passing run without data shows "not run"
+  rather than a pass count.
+- `tests/shaping.rs` also prints one `not run` line per exclusion reason, with
+  its count.
+- `tests/font_fuzz.rs` always runs its seeds from `tests/fonts/`.
 
 ## Run the GPU kernels on a device
 
@@ -60,13 +82,15 @@ FAETYPE_TEST_GPU=/dev/dri/renderD128 cargo test --release --lib raster::gpu::tes
 To watch a first run step by step, run one test at a time, in order, by
 appending `--exact raster::gpu::tests::device::<test>`.
 
-The tests need `spirv-val`, which must accept every module they submit.
-They load the Vulkan driver straight from its manifest in
-`/etc/vulkan/icd.d`, `/usr/local/share/vulkan/icd.d`, or
-`/usr/share/vulkan/icd.d`, without the Khronos loader or any layer. The
-device needs Vulkan 1.3, `VK_EXT_physical_device_drm`,
-`VK_KHR_global_priority`, a queue family with compute and without graphics
-that takes `LOW` priority, `robustBufferAccess`, and `synchronization2`.
+The tests need:
+
+- `spirv-val`, which must accept every module they submit;
+- the Vulkan driver's manifest in `/etc/vulkan/icd.d`,
+  `/usr/local/share/vulkan/icd.d`, or `/usr/share/vulkan/icd.d`. They load the
+  driver straight from it, without the Khronos loader or any layer;
+- a device with Vulkan 1.3, `VK_EXT_physical_device_drm`,
+  `VK_KHR_global_priority`, `robustBufferAccess`, `synchronization2`, and a
+  queue family with compute and without graphics that takes `LOW` priority.
 
 They bound what they can do to the GPU and the desktop on it:
 
@@ -87,94 +111,189 @@ They bound what they can do to the GPU and the desktop on it:
   supports it.
 
 Run them cut off from the desktop session, with `WAYLAND_DISPLAY`,
-`WAYLAND_SOCKET`, `DISPLAY`, and `XAUTHORITY` unset, so neither the tests
-nor the driver can reach a display server, and check `journalctl -k` after
-each test. If it shows a new timeout, ring reset, GPU reset, page fault, or
-`MES` failure, stop and reboot before you use the GPU for anything
-demanding: on Linux 7.3's amdgpu the firmware can stay unresponsive after
-a reset that reported success, and a full reset leaves freed video memory
-uncleared until a reboot.
+`WAYLAND_SOCKET`, `DISPLAY`, and `XAUTHORITY` unset, so that neither the tests
+nor the driver can reach a display server.
+
+Check `journalctl -k` after each test. If it shows a new timeout, ring reset,
+GPU reset, page fault, or `MES` failure (the GPU's scheduling firmware), stop
+and reboot before you use the GPU for anything demanding. On Linux 7.3's amdgpu
+that firmware can stay unresponsive after a reset that reported success, and a
+full reset leaves freed video memory uncleared until a reboot.
 
 ## Suites
 
 | Suite | Checks | Data |
 |---|---|---|
-| Unit tests (`src/`) | Each module's behaviour; the GPU kernels' SPIR-V through `spirv-val` and an interpreter, against the CPU executor, and, when asked for, on a device ([above](#run-the-gpu-kernels-on-a-device)); the device tests' Vulkan structure layouts and enumerants, driver-manifest reading, and echo kernel, and their watchdog's abort in a child process of the test binary; the shared cache's strike files in temporary directories, with publisher processes and a process that never opens the cache run as child processes of the test binary, the latter watched through inotify | `tests/fonts/`; `harfbuzz`, `katex`, `ucd`, and `ms-font-tools` where the Test data table names a unit test; without them, those of the first two print `not run`, and those of the last two pass without a line |
-| `tests/unicode.rs` | `src/unicode/` against the UCD conformance files | `ucd` |
+| Unit tests (`src/`) | Each module's behaviour ([below](#unit-tests)) | `tests/fonts/`, and `harfbuzz`, `katex`, `ucd`, and `ms-font-tools` where the [Test data](#test-data) table names a unit test |
+| `tests/unicode.rs` | `src/unicode/` against the conformance files of the Unicode Character Database (UCD) | `ucd` |
 | `tests/compression.rs` | DEFLATE, zlib, gzip, and Brotli streams, whole and in pieces | `pngsuite`, `brotli`, the derived `gzip` streams |
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
-| `tests/codec_fuzz.rs` | Seeded mutation fuzzing of every decoder, a fixed iteration count each | The codec corpora |
-| `tests/outlines.rs` | Outlines and advances against HarfBuzz, the overlap test against a brute-force test, WOFF and WOFF2 against their TTF builds, and every real glyph within the decoder-work, flattening, overlap-test, and fill-work limits with a margin, filled and stroked at 8 to 4.096 px, each raster's overlap test, flattening, and weighted work within its caps and drain with a margin, and no face's levels moved | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji` |
-| `tests/font_fuzz.rs` | Seeded mutation fuzzing of face opening, outlines, rasters, grid fitting (no horizontal movement, at most 1 px vertically), colour glyphs (COLR pictures and colour bitmaps) and colour presence, EBDT bitmaps, metrics, names, and character mapping, `MATH` tables with stretching, and that a WOFF or WOFF2 face decoded in part (`container::tables`) gives the whole face's tables and lengths, and `BASE` tables with baselines | `tests/fonts/`, then `harfbuzz`, `katex`, and `color-fonts` |
-| `tests/fitting.rs` | Grid fitting of 26 faces at 9–23 ppem: movement limits, whole-pixel stems and zones, validation clamps, repeatability; prints refit rates | `katex`, `harfbuzz`, `tests/fonts/` |
-| `tests/baselines.rs` | `BASE` tables: every baseline's coordinate or absence and the min/max extents per language for each listed script, `DFLT`, and an unlisted script against HarfBuzz, and each axis's baseline tags and scripts against the reference tool's reading of the table, at the default location, the named instances, and the axis extremes | `harfbuzz`, the derived `baselines` |
-| `tests/math.rs` | `MATH` constants, glyph info, kern lists, constructions, and device tables against fontTools; `stretch` of parentheses, brackets, braces, radicals, and arrows at 20 sizes against assemblies built from the font data | `stix-two`, `lm-math`, `harfbuzz`, the derived `math` |
-| `tests/color.rs` | COLR glyphs against an `f64` evaluation, the variable font against HarfBuzz's instances, and every colour glyph of the emoji fonts within the decoding-work cap at 20, 256, 1.024, and 4.096 px, and each of its fills and clips within the paint fill-work limit at ten sizes from 8 to 4.096 px; every picture of those glyphs and of HarfBuzz's SVG-in-OpenType test fonts within the picture's work limit with a margin at 8 to 1.024 px; every colour glyph of Noto Color Emoji's COLRv1 and CBDT builds drawn through the atlas as rendered directly, and the first 8 of each whose 300 px pictures pass an entry kept as images | `color-fonts`, the derived `colr-instances`, `noto-emoji`, `harfbuzz` |
-| `tests/svg.rs` | resvg's test documents against its reference images within the tolerance model of design.md's Tests, every stroke of theirs within the paint fill-work limit with a margin at 8 to 4.096 px, and every one within the picture's work limit with a margin at 8 to 1.024 px; HarfBuzz's SVG-in-OpenType fonts | `resvg`, `harfbuzz` |
-| `tests/svg_fuzz.rs` | Seeded mutation fuzzing of SVG parsing and drawing | `resvg` |
-| `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools; strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
+| `tests/codec_fuzz.rs` | Every decoder on mutated input, from fixed seeds and for a fixed number of iterations each | The codec corpora |
+| `tests/outlines.rs` | Outlines and advances against HarfBuzz, the overlap test against a brute-force test, and WOFF and WOFF2 against their TTF builds. The limits on real glyphs ([below](#real-fonts-against-the-limits)) | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji` |
+| `tests/font_fuzz.rs` | Everything that reads a font, on mutated fonts from fixed seeds ([below](#font-fuzzing)) | `tests/fonts/`, then `harfbuzz`, `katex`, and `color-fonts` |
+| `tests/fitting.rs` | Grid fitting of 26 faces at 9–23 ppem: movement limits, whole-pixel stems and zones, validation clamps, and repeatability. It prints refit rates | `katex`, `harfbuzz`, `tests/fonts/` |
+| `tests/baselines.rs` | `BASE` tables against HarfBuzz and the reference tool's reading of them ([below](#baselines)) | `harfbuzz`, the derived `baselines` |
+| `tests/math.rs` | `MATH` constants, glyph information, kern lists, constructions, and device tables against fontTools. `stretch` of parentheses, brackets, braces, radicals, and arrows at 20 sizes against assemblies built from the font data | `stix-two`, `lm-math`, `harfbuzz`, the derived `math` |
+| `tests/color.rs` | COLR glyphs against an `f64` evaluation, and the variable font against HarfBuzz's instances. The limits on real pictures ([below](#real-fonts-against-the-limits)). Colour glyphs through the atlas ([below](#colour-glyphs-through-the-atlas)) | `color-fonts`, the derived `colr-instances`, `noto-emoji`, `harfbuzz` |
+| `tests/svg.rs` | resvg's test documents against its reference images, within the tolerances of design.md's [Tests](design.md#tests), and against the limits ([below](#real-fonts-against-the-limits)). HarfBuzz's SVG-in-OpenType fonts | `resvg`, `harfbuzz` |
+| `tests/svg_fuzz.rs` | SVG parsing and drawing on mutated documents from fixed seeds | `resvg` |
+| `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools, and strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
 | `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
-| `tests/layout.rs` | Paragraph layout through the UCD's line-break and bidi files, its invariants, fallback, ligature carets; runs of Latin, Han, and Devanagari sharing a line by their baselines; re-breaking at every width, equal to a new layout (`ParagraphLayout ==`); colour spans; presentation order (22 clusters, including a span's own face keeping text-presented emoji characters); UTS #51 `emoji-test.txt` in Noto's COLRv1 and CBDT builds; family-list styles, including a collection with no face that loads and an NFD cluster that discovery's fallback covers in NFC | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
-| `tests/simd.rs` | Every SIMD kernel the CPU runs against the scalar resolve, byte for byte, on every glyph of the corpus, single-sampled and supersampled, under both fill rules, into padded rows and rows without gaps, the latter by its clearing resolve too, which must leave the cells 0: whole jobs at 8 to 160 px, strip jobs from their gap windings at 600 px; and against the scalar lines, line for line with the same work, within no limit and within the fill's | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
-| `tests/budgets/` | Each row of design.md's Budgets: its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts` |
+| `tests/layout.rs` | Paragraph layout ([below](#layout)) | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
+| `tests/simd.rs` | Every SIMD kernel that the CPU runs against the scalar reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
+| `tests/budgets/` | Each row of design.md's [Budgets](design.md#budgets): its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts` |
 | `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `harfbuzz`, `ms-font-tools` |
 | `ucd-gen` unit tests | The generator's parsers and trie | None |
 
-Every suite in `tests/` and `regenerate.rs` is a `harness = false` target. It
-prints its counts, such as
-`shaping: <passed> passed, <failed> failed, <not run> not run`, or one line
-per conformance file in `tests/unicode.rs`, such as
-`unicode: NormalizationTest.txt: 1.115.081 cases pass`, and exits with a
-failure status when a case fails. Its counts and figures group thousands with
-full stops and take a decimal comma. When its data is absent, it prints
-`<suite>: not run: …`, naming the missing input, and exits with status 0, so
-a passing run without data shows "not run" rather than a pass count.
-`tests/shaping.rs` also prints one `not run` line per exclusion reason with
-its count. `tests/font_fuzz.rs` always runs its seeds from `tests/fonts/`.
+### Unit tests
 
-Every build of the workspace for x86-64 targets `x86-64-v2`
-(`.cargo/config.toml`). `tests/budgets/` measures the level its build
-targets and prints the other one as not run: `cargo test --release --test
-budgets` measures `x86-64-v2`, and
+Beyond their module's behaviour, the unit tests check:
 
-```sh
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release --test budgets --target-dir target/x86-64-v3
-```
+- the GPU kernels' SPIR-V through `spirv-val` and an interpreter, against the
+  CPU executor, and, when asked for,
+  [on a device](#run-the-gpu-kernels-on-a-device);
+- the device tests' own parts: their Vulkan structure layouts and enumerants,
+  driver-manifest reading, and echo kernel, and their watchdog's abort, in a
+  child process of the test binary;
+- the shared cache's strike files, in temporary directories. Processes that
+  publish and a process that never opens the cache run as child processes of
+  the test binary, and inotify watches the latter.
 
-measures `x86-64-v3`, in a target directory of its own so that the
-`x86-64-v2` build stays. It prints each row's P99 with the mean of each part
-of its samples, then the rows of `tests/data/budgets.txt` this run
-measured, as plain integers to copy into the file. In a debug build, where
-the kernel refuses or multiplexes the instruction counter, or where the
-counter counts nothing on the core it runs on (such as a little core of an
-ARM CPU whose big cores' PMU takes the event: pin the run to the big cores
-with `taskset`), it prints `budgets: not run: …` before any row and exits
-with status 0. On AArch64, the plain build measures `armv8-a` and
-`RUSTFLAGS="-C target-feature=+dotprod,+fp16" cargo test --release --test
-budgets --target-dir target/armv8.2-a` measures `armv8.2-a`. The file holds
-for the Rust toolchain and C library it names; after an update of either,
-or a change to a measured row's code, run each level's command three
-times, keep each row's highest value, and update the factors of design.md's
-Budgets Measured columns and its Status row.
+Without their data, the unit tests that read `harfbuzz` or `katex` print
+`not run`. Those that read `ucd` or `ms-font-tools` pass without a line.
 
-For an ARM machine without a Rust toolchain, build the test executables on
-x86-64 with the AArch64 target and a cross linker, each level in a target
-directory of its own; Cargo prints each executable's path:
+### Real fonts against the limits
 
-```sh
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-cargo test --workspace --release --no-run --target aarch64-unknown-linux-gnu
-RUSTFLAGS="-C target-feature=+dotprod,+fp16" cargo test --workspace --release --no-run --target aarch64-unknown-linux-gnu --target-dir target/armv8.2-a
-```
+These checks show how far real fonts and documents stay under FæType's limits.
+Each fails when a margin falls below its floor:
 
-An executable keeps the absolute paths of the build (`CARGO_MANIFEST_DIR`,
-`CARGO_TARGET_TMPDIR`, and the regeneration test's `CARGO_BIN_EXE_ucd-gen`),
-so copy to the same paths on the ARM machine the checkout with
-`target/data/`, the executables, and from each target directory
-`aarch64-unknown-linux-gnu/release/ucd-gen` and an
-`aarch64-unknown-linux-gnu/tmp/`. Run each executable from its package's
-directory, as Cargo does, pinned to the big cores. Doc tests are not built
-this way.
+| Suite | What must keep its margin | Sizes, px |
+|---|---|---|
+| `tests/outlines.rs` | Every real glyph under the decoder-work, flattening, overlap-test, and fill-work limits, filled and stroked | 8 to 4.096 |
+| `tests/outlines.rs` | Each raster's overlap test, flattening, and weighted work under its caps and drain. No [face strain](design.md#face-strain) may move | 8 to 4.096 |
+| `tests/color.rs` | Every colour glyph of the emoji fonts under the decoding-work cap | 20, 256, 1.024, and 4.096 |
+| `tests/color.rs` | Each fill and clip of those glyphs under the paint fill-work limit | Ten sizes from 8 to 4.096 |
+| `tests/color.rs` | Every picture of those glyphs and of HarfBuzz's SVG-in-OpenType test fonts under the picture's work limit | 8 to 1.024 |
+| `tests/svg.rs` | Every stroke of resvg's documents under the paint fill-work limit | 8 to 4.096 |
+| `tests/svg.rs` | Every one of those documents under the picture's work limit | 8 to 1.024 |
+
+### Font fuzzing
+
+`tests/font_fuzz.rs` runs these on mutated fonts:
+
+- face opening, metrics, names, and character mapping;
+- outlines, rasters, and grid fitting, which must not move a point
+  horizontally, nor more than 1 px vertically;
+- colour glyphs (COLR pictures and colour bitmaps), whether a face has colour,
+  and EBDT bitmaps;
+- `MATH` tables with stretching, and `BASE` tables with baselines;
+- WOFF and WOFF2 faces decoded in part (`container::tables`), which must give
+  the whole face's tables and lengths.
+
+### Baselines
+
+`tests/baselines.rs` compares every baseline's coordinate or absence, and the
+minimum and maximum extents per language, with HarfBuzz's. It does so for each
+listed script, `DFLT`, and an unlisted script, at the default location, the
+named instances, and the axis extremes. It also compares each axis's baseline
+tags and scripts with the reference tool's reading of the table.
+
+### Colour glyphs through the atlas
+
+`tests/color.rs` draws every colour glyph of Noto Color Emoji's COLRv1 and CBDT
+builds through the atlas, which must give what drawing it directly gives. The
+first 8 of each build whose 300 px pictures pass an atlas entry must be kept as
+images.
+
+### Layout
+
+`tests/layout.rs` checks:
+
+- the UCD's line-break and bidi files, through whole paragraphs;
+- the layout's invariants, and that breaking again at every width equals a new
+  layout (`ParagraphLayout ==`);
+- fallback, ligature carets, and colour spans;
+- runs of Latin, Han, and Devanagari that share a line by their baselines;
+- the order of faces by presentation, in 22 clusters. Among them, a span's own
+  face keeps text-presented emoji characters;
+- UTS #51's `emoji-test.txt` in Noto's COLRv1 and CBDT builds;
+- family-list styles, including a collection with no face that loads, and a
+  decomposed (NFD) cluster that discovery's fallback covers in its composed
+  form (NFC).
+
+### SIMD kernels
+
+`tests/simd.rs` compares each kernel with the scalar reference on every glyph of
+the corpus:
+
+- **Resolve**, byte for byte, single-sampled and supersampled, under both fill
+  rules, into padded rows and rows without gaps. The latter also go through the
+  clearing resolve, which must leave the cells 0. It runs whole jobs at 8 to
+  160 px, and strip jobs from their gap windings at 600 px.
+- **Lines**, line for line with the same work, without a limit and within the
+  fill's.
+
+## Measure the budgets
+
+Every build of the workspace for x86-64 targets the
+[CPU level](design.md#budgets) `x86-64-v2` (`.cargo/config.toml`).
+`tests/budgets/` measures the CPU level that its build targets, and prints the
+other one as not run:
+
+| CPU level | Command |
+|---|---|
+| `x86-64-v2` | `cargo test --release --test budgets` |
+| `x86-64-v3` | `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release --test budgets --target-dir target/x86-64-v3` |
+| `armv8-a`, on AArch64 | `cargo test --release --test budgets` |
+| `armv8.2-a`, on AArch64 | `RUSTFLAGS="-C target-feature=+dotprod,+fp16" cargo test --release --test budgets --target-dir target/armv8.2-a` |
+
+A target directory of its own keeps the other build.
+
+The suite prints each row's P99 with the mean of each part of its samples, then
+the rows of `tests/data/budgets.txt` that this run measured, as plain integers
+to copy into the file. It prints `budgets: not run: …` before any row, and exits
+with status 0:
+
+- in a debug build;
+- where the kernel refuses or multiplexes the instruction counter;
+- where the counter counts nothing on the core it runs on, such as a little
+  core of an ARM CPU whose big cores' counter takes the event. Pin the run to
+  the big cores with `taskset`.
+
+The file holds for the Rust toolchain and C library that it names. After an
+update of either, or a change to a measured row's code:
+
+1. Run each CPU level's command three times.
+2. Keep each row's highest value.
+3. Update the factors of the Measured columns in design.md's
+   [Budgets](design.md#budgets), and the Budgets row of its
+   [Status](design.md#status).
+
+## Test an ARM machine without a Rust toolchain
+
+1. Build the test executables on x86-64 with the AArch64 target and a cross
+   linker, each CPU level in a target directory of its own. Cargo prints each
+   executable's path:
+
+   ```sh
+   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+   cargo test --workspace --release --no-run --target aarch64-unknown-linux-gnu
+   RUSTFLAGS="-C target-feature=+dotprod,+fp16" cargo test --workspace --release --no-run --target aarch64-unknown-linux-gnu --target-dir target/armv8.2-a
+   ```
+
+2. Copy these to the same paths on the ARM machine. An executable keeps the
+   absolute paths of its build (`CARGO_MANIFEST_DIR`, `CARGO_TARGET_TMPDIR`, and
+   the regeneration test's `CARGO_BIN_EXE_ucd-gen`):
+
+   - the checkout with `target/data/`;
+   - the executables;
+   - from each target directory, `aarch64-unknown-linux-gnu/release/ucd-gen` and
+     an `aarch64-unknown-linux-gnu/tmp/`.
+
+3. Run each executable from its package's directory, as Cargo does, pinned to
+   the big cores.
+
+Doc tests are not built this way.
 
 ## Test data
 
@@ -190,12 +309,19 @@ Third-party material that FæType contains is listed with its licence in
 | `tests/fonts/ComicNeue-Regular.ttf`, `ComicNeue-Bold.ttf` | Comic Neue, the same | OFL 1.1 (`tests/fonts/ComicNeue-OFL.txt`) |
 | `tests/data/pngsuite-rgba.gz` | libpng 1.6.59's decoding of every PngSuite image it accepts, the PNG references of `tests/images.rs` | PngSuite's free-use notice |
 
-`tools/fetch-data.sh` fetches each input that `tools/fetch-data.lock` pins
-into `target/data/<name>/`: a git repository by shallow clone at its pinned
-commit, checked out only at the listed paths, or a single file by `curl`,
-checked against its SHA-256 and unpacked when it is a `.tgz` or `.zip` archive,
-a `.zip` that names a member by an absolute path or through `..`, or holds a
-link, refused.
+### Fetched inputs
+
+`tools/fetch-data.sh` fetches each input that `tools/fetch-data.lock` pins into
+`target/data/<name>/`:
+
+- a git repository by shallow clone at its pinned commit, checked out only at
+  the listed paths;
+- a single file by `curl`, checked against its SHA-256, and unpacked when it is
+  a `.tgz` or `.zip` archive. A `.zip` that names a member by an absolute path or
+  through `..`, or that holds a link, is refused.
+
+To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
+`tools/fetch-data.sh` with its name.
 
 | Input | Source | Licence | Used by |
 |---|---|---|---|
@@ -216,11 +342,15 @@ link, refused.
 | `libjpeg-turbo` | libjpeg-turbo `testimages/` | IJG and BSD-3-Clause | `tests/images.rs`, `tests/codec_fuzz.rs` |
 | `jpeg-decoder` | image-rs/jpeg-decoder `tests/reftest/images/`: progressive, restart, greyscale, non-interleaved, RGB, and YCCK files, with their sources in that directory's `README.md` | MIT or Apache 2.0 for the repository; each image as its source states | `tests/images.rs`, `tests/codec_fuzz.rs` |
 
-The script then writes data derived from the inputs, each set rewritten
-when an input it reads was fetched, and a set HarfBuzz writes also when the
-system library's version or its tool's SHA-256, and for `outlines` the
-SHA-256 of `tests/fonts/`'s files, differs from those its `.done` marker
-records:
+### Derived data
+
+The script then writes data derived from the inputs. It rewrites a set when it
+fetched an input that the set reads. A set that HarfBuzz writes is also
+rewritten when one of these differs from what its `.done` marker records:
+
+- the version of the system's HarfBuzz library;
+- the SHA-256 of the tool that writes it;
+- for `outlines`, the SHA-256 of the files in `tests/fonts/`.
 
 | Derived | Content | Written by | Used by |
 |---|---|---|---|
@@ -229,11 +359,17 @@ records:
 | `outlines` | HarfBuzz's drawing of every glyph of HarfBuzz's API test fonts and of `tests/fonts/`, at the default location, each named instance, and each axis's extremes | `tools/outline-reference.lua` under LuaJIT, through the system HarfBuzz library | `tests/outlines.rs` |
 | `baselines` | HarfBuzz's `hb_ot_layout_get_baseline` and `hb_ot_layout_get_font_extents`, with each axis's baseline tags and scripts read from the table, for every HarfBuzz API test font, in-house shaping font, and text-rendering-tests font with a `BASE` table, at the default location, each named instance, and each axis's extremes, in font units to 1/64 | `tools/base-reference.lua` under LuaJIT, through the system HarfBuzz library | `tests/baselines.rs` |
 | `bitmaps` | fontTools' records of every CBDT and sbix strike of HarfBuzz's API test fonts and in-house shaping fonts | `tools/bitmap-reference.py` under `python3 -I` | `tests/bitmaps.rs` |
-| `colr-instances` | HarfBuzz's static instances of the variable COLRv1 test font at each axis extreme, each kept only when HarfBuzz draws every glyph of it as it draws the variable font there; where a rotation past ±360° stops that, instances where each rotated glyph has turned whole turns back, which `stand-ins.txt` pairs with the extreme and the glyphs each stands in for; else halfway, or none where that fails too | `tools/colr-instances.lua` under LuaJIT, through the system HarfBuzz library and its subset and raster libraries | `tests/color.rs` |
+| `colr-instances` | HarfBuzz's static instances of the variable COLRv1 test font at each axis extreme (below) | `tools/colr-instances.lua` under LuaJIT, through the system HarfBuzz library and its subset and raster libraries | `tests/color.rs` |
 | `math` | fontTools' reading of the `MATH` tables of STIX Two Math, Latin Modern Math, and HarfBuzz's MATH test fonts, the variable one at its axes' extremes, all at their maxima, and halfway | `tools/math-reference.py` under `python3 -I` | `tests/math.rs` |
+
+An instance of `colr-instances` is kept only when HarfBuzz draws every glyph of
+it as it draws the variable font there. Where a rotation past ±360° stops that,
+the script tries these in order:
+
+1. Instances where each rotated glyph has turned whole turns back.
+   `stand-ins.txt` pairs them with the extreme and the glyphs that each stands
+   in for.
+2. An instance halfway, or none where that fails too.
 
 The zlib streams of `tests/compression.rs` come from PngSuite's
 compression-level images (`z00`, `z03`, `z06`, `z09`) themselves.
-
-To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
-`tools/fetch-data.sh` with its name.
