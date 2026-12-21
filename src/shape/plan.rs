@@ -830,7 +830,7 @@ pub fn build(
         } else {
             bit_storage(info.max_value).min(MAX_BITS)
         };
-        if info.max_value == 0 || next_bit + bits >= GLOBAL_SHIFT {
+        if info.max_value == 0 || next_bit + bits > GLOBAL_SHIFT {
             continue;
         }
         let mut found = false;

@@ -387,6 +387,34 @@ fn alternates_follow_the_feature_value() {
     assert_eq!(glyphs(&run(&face, "a", &[Feature::new(b"salt", 4)])), [1]);
 }
 
+#[test]
+fn every_bit_of_the_mask_holds_a_feature() {
+    // 27 features asked for over a range take a bit each, those between
+    // the glyph flags' and the global bit.
+    let tags: Vec<[u8; 4]> = (0..27u8)
+        .map(|i| [b's', b'x', b'0' + i / 10, b'0' + i % 10])
+        .collect();
+    let indices: Vec<[u16; 1]> = (0..27).map(|i| [i]).collect();
+    let features: Vec<(&[u8; 4], &[u16])> = tags
+        .iter()
+        .zip(&indices)
+        .map(|(tag, indices)| (tag, &indices[..]))
+        .collect();
+    let lookups: Vec<Lookup> = (1..=27)
+        .map(|glyph| lookup(1, vec![single(&[glyph], &[34])]))
+        .collect();
+    let face = face(&[(b"GSUB", layout_table(&features, &[], &lookups))]);
+    let ranged: Vec<Feature> = tags
+        .iter()
+        .map(|tag| Feature {
+            end: 27,
+            ..Feature::new(tag, 1)
+        })
+        .collect();
+    let shaped = run(&face, "abcdefghijklmnopqrstuvwxyz ", &ranged);
+    assert_eq!(glyphs(&shaped), [34; 27]);
+}
+
 /// A ligature substitution: each of `ligatures` is (glyph, components).
 fn ligatures(first: u16, list: &[(u16, &[u16])]) -> Vec<u8> {
     let mut set = Bytes::default();
