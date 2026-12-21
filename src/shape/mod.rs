@@ -42,7 +42,7 @@ use crate::tables::kern::Kern;
 use crate::tables::layout::{Gdef, Table};
 use crate::tables::morx::Morx;
 use crate::tables::var::Store;
-use crate::unicode::props::{GeneralCategory, Script};
+use crate::unicode::props::{self, GeneralCategory, Script};
 
 use accel::{GPOS, GSUB};
 use apply::{Context, State, Tables};
@@ -310,7 +310,10 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
                     indic::initial_reordering(indic, &glyphs, t, buffer)
                 }
                 (Pause::IndicFinal, Some((indic, glyphs))) => {
-                    indic::final_reordering(indic, &glyphs, buffer)
+                    let before = run.text[..run.range.start].chars().next_back();
+                    let before =
+                        before.map_or(GeneralCategory::Zs, |c| props::get(c).general_category);
+                    indic::final_reordering(indic, &glyphs, buffer, before)
                 }
                 (Pause::IndicSyllables | Pause::IndicInitial | Pause::IndicFinal, None) => {}
                 (Pause::KhmerSyllables, _) => khmer::setup_syllables(buffer),
@@ -544,7 +547,7 @@ fn rotate_chars(buffer: &mut Buffer, plan: &Plan, face: &crate::face::Face, targ
         return;
     }
     for info in &mut buffer.info {
-        let mirror = char::from_u32(info.codepoint).and_then(crate::unicode::props::mirror);
+        let mirror = char::from_u32(info.codepoint).and_then(props::mirror);
         match mirror {
             Some(m) if normalize::nominal(face, m as u32).is_some() => info.codepoint = m as u32,
             _ => info.mask |= plan.rtlm_mask,

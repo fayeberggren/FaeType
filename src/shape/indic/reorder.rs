@@ -602,8 +602,16 @@ fn move_pref(plan: &IndicPlan, buffer: &mut Buffer, start: usize, end: usize, ba
 /// matras, reph (when the font formed it from Ra + halant, or did not
 /// ligate a repha character), and a formed pre-base-reordering
 /// consonant move to their places, and a left matra at a word's start
-/// takes `init`. O(syllable²).
-pub fn finish(plan: &IndicPlan, glyphs: &RunGlyphs, buffer: &mut Buffer, start: usize, end: usize) {
+/// takes `init`, `before` being the category of the character before
+/// the run. O(syllable²).
+pub fn finish(
+    plan: &IndicPlan,
+    glyphs: &RunGlyphs,
+    buffer: &mut Buffer,
+    start: usize,
+    end: usize,
+    before: GeneralCategory,
+) {
     if let Some(virama) = glyphs.virama {
         for info in &mut buffer.info[start..end] {
             if info.glyph == virama && info.ligated() && info.multiplied() {
@@ -640,15 +648,18 @@ pub fn finish(plan: &IndicPlan, glyphs: &RunGlyphs, buffer: &mut Buffer, start: 
         // as the joiners, and unassigned and private-use characters,
         // which may be letters.
         use GeneralCategory::*;
-        let after_letter = start > 0
-            && matches!(
-                buffer.info[start - 1].category,
-                Cf | Cn | Co | Ll | Lm | Lo | Lt | Lu | Mc | Me | Mn
-            );
-        if after_letter {
-            buffer.unsafe_to_break(start - 1, start + 1);
+        let previous = if start > 0 {
+            buffer.info[start - 1].category
         } else {
+            before
+        };
+        if !matches!(
+            previous,
+            Cf | Cn | Co | Ll | Lm | Lo | Lt | Lu | Mc | Me | Mn
+        ) {
             buffer.info[start].mask |= plan.masks.init;
+        } else if start > 0 {
+            buffer.unsafe_to_break(start - 1, start + 1);
         }
     }
 }

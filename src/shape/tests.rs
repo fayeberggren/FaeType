@@ -1323,6 +1323,35 @@ fn indic_matras_move_before_their_consonants() {
 }
 
 #[test]
+fn indic_left_matras_take_init_at_the_start_of_a_word() {
+    let gsub = layout_table_for(
+        b"dev2",
+        &[(b"init", &[0])],
+        &[],
+        &[lookup(1, vec![single(&[47], &[51])])],
+    );
+    let face = face(&[(b"GSUB", gsub)]);
+    let after = |before: &str| -> u16 {
+        let text = format!("{before}\u{915}\u{93F}");
+        let run = Run {
+            text: &text,
+            range: before.len()..text.len(),
+            script: Script::Devanagari,
+            language: "",
+            direction: Direction::LeftToRight,
+            size: 0,
+        };
+        shape(&face, &run, &[]).glyphs[0].glyph
+    };
+    for (before, matra) in [("", 51), (" ", 51), ("1", 51), ("\u{915}", 47), ("a", 47)] {
+        assert_eq!(after(before), matra, "after {before:?}");
+    }
+    // Within a run the glyph before the syllable decides.
+    let shaped = devanagari(&face, "\u{915}\u{93F}\u{915}\u{93F}");
+    assert_eq!(ids(&shaped), [51, 43, 47, 43]);
+}
+
+#[test]
 fn indic_reph_moves_after_its_base() {
     let face = devanagari_face();
     // RA virama KA: reph forms and goes to the syllable's end, in one

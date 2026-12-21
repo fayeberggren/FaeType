@@ -22,7 +22,7 @@ mod reorder;
 
 use crate::face::Face;
 use crate::tables::Tag;
-use crate::unicode::props::Script;
+use crate::unicode::props::{GeneralCategory, Script};
 
 use super::apply::Tables;
 use super::buffer::{Buffer, GlyphInfo};
@@ -402,14 +402,21 @@ pub fn initial_reordering(plan: &IndicPlan, glyphs: &RunGlyphs, t: &Tables, buff
 }
 
 /// Final reordering, after the basic shaping features, of every
-/// syllable (`reorder::finish`). O(Σ syllable²).
-pub fn final_reordering(plan: &IndicPlan, glyphs: &RunGlyphs, buffer: &mut Buffer) {
+/// syllable (`reorder::finish`), `before` being the category of the
+/// character before the run, a space where the text starts.
+/// O(Σ syllable²).
+pub fn final_reordering(
+    plan: &IndicPlan,
+    glyphs: &RunGlyphs,
+    buffer: &mut Buffer,
+    before: GeneralCategory,
+) {
     let mut start = 0;
     for end in syllable::ends(buffer) {
         if !buffer.successful {
             break;
         }
-        reorder::finish(plan, glyphs, buffer, start, end);
+        reorder::finish(plan, glyphs, buffer, start, end, before);
         start = end;
     }
 }
