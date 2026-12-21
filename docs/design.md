@@ -791,6 +791,10 @@ full here too:
 At the glyph or operation limit no further lookup applies, and each glyph stays
 as the lookups so far left it.
 
+A range of more than 255 glyphs is not flagged unsafe to break, as in HarfBuzz.
+HarfBuzz also leaves out short ranges after a lookup has lengthened the run,
+since it subtracts their output index from an input one.
+
 Operations are charged wherever HarfBuzz counts down `max_ops`, at its commit
 `6aa278829ef3`:
 

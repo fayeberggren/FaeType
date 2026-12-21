@@ -873,7 +873,8 @@ impl Buffer {
     }
 
     /// As [`Buffer::unsafe_to_break`] over output glyphs `start..out_len`
-    /// and input glyphs `idx..end`. O(range).
+    /// and input glyphs `idx..end`, whatever the lookups before added to
+    /// the output. O(range).
     pub fn unsafe_to_break_from_outbuffer(&mut self, start: usize, end: usize) {
         if !self.have_output {
             self.unsafe_to_break(start, end);
@@ -1036,6 +1037,18 @@ mod tests {
         b.merge_clusters(2, 4);
         b.sync();
         assert_eq!(glyphs(&b), [(1, 0), (2, 1), (3, 1), (4, 1)]);
+    }
+
+    #[test]
+    fn a_range_is_flagged_after_the_run_grew() {
+        let mut b = buffer(&[0, 1, 2]);
+        b.clear_output();
+        b.next_glyph();
+        assert!(b.replace_glyphs(1, &[5; 4]));
+        b.unsafe_to_break_from_outbuffer(4, 3);
+        b.sync();
+        let flagged = b.info.iter().filter(|i| i.mask & UNSAFE_TO_BREAK != 0);
+        assert!(flagged.map(|i| i.cluster).eq([2]));
     }
 
     #[test]
