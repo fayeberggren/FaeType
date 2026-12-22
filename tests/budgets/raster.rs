@@ -14,13 +14,14 @@ use faetype::overlap::Sweep;
 use faetype::raster::{self, CpuRasterizer, FillRule, Line, RasterBatch, SUPERSAMPLE, UNIT, gpu};
 use faetype::strips::{TILE, Tiling};
 use faetype::stroke::{self, Cap, Join, StrokeStyle};
+use faetype::tables::Tag;
 
 use crate::common::number;
 use crate::counter::Counter;
 use crate::face;
-use crate::outlines::{glyph_count, latin_glyphs};
+use crate::outlines::{glyph_count, glyphs};
 use crate::samples::{Measured, Recorder};
-use crate::text::LATIN;
+use crate::text::{JAPANESE, LATIN};
 
 const REPETITIONS: usize = 10;
 
@@ -37,6 +38,11 @@ const APART_FACES: [&str; 2] = [
 /// A face with overlapping contours in 19 of its 52 Latin letters.
 const OVERLAPPING_FACE: &str =
     "harfbuzz/test/shape/data/text-rendering-tests/fonts/Selawik-variable.ttf";
+
+/// A CFF2 face with a weight axis, whose ideographs are overlapping
+/// strokes, and the weight it is measured at, between its masters.
+const CJK_FACE: &str = "source-han-sans/Variable/OTF/Subset/SourceHanSansJP-VF.otf";
+const CJK_WEIGHT: [(Tag, f32); 1] = [(Tag::new(b"wght"), 500.0)];
 
 /// The faces searched for glyphs of the overlap row's shape.
 const OVERLAP_FACES: [&str; 5] = [
@@ -61,8 +67,8 @@ struct Fill {
 
 /// One sample of `FaceInstance::raster` of `glyph` at `size` px and
 /// `phase`, unfitted, then the CPU executor's fill of its coverage as a
-/// one-job batch; whether it was overlap-flagged, `None` when it covers
-/// nothing. O(as for `FaceInstance::raster` and `CpuRasterizer::job`).
+/// one-job batch; whether it covers anything. O(as for
+/// `FaceInstance::raster` and `CpuRasterizer::job`).
 fn rasterize(
     recorder: &mut Recorder,
     fill: &mut Fill,
@@ -70,9 +76,9 @@ fn rasterize(
     glyph: u16,
     size: f32,
     phase: f32,
-) -> Option<bool> {
+) -> bool {
     fill.lines.clear();
-    let drawn = recorder.part("outline to lines", || {
+    let Some(drawn) = recorder.part("outline to lines", || {
         instance.raster(
             glyph,
             size,
@@ -81,7 +87,9 @@ fn rasterize(
             &mut fill.scratch,
             &mut fill.lines,
         )
-    })?;
+    }) else {
+        return false;
+    };
     let (width, height) = (drawn.raster.width, drawn.raster.height);
     fill.out.resize(width as usize * height as usize, 0);
     recorder.part("batch", || {
@@ -100,33 +108,29 @@ fn rasterize(
     recorder.part("fill", || {
         fill.cpu.job(&fill.batch, 0, &mut fill.out, width as usize)
     });
-    Some(drawn.overlap)
+    true
 }
 
-/// CPU rasterisation at 16 px of each distinct glyph of [`LATIN`] in
-/// `faces` whose overlap decision is `flagged`, at four phases, after a
-/// first raster of each. O(f × g × p × r) rasters for f faces, g glyphs, p
-/// phases, and r repetitions.
-fn latin_rasters(
+/// CPU rasterisation at 16 px of each distinct glyph of `sentences` in
+/// `faces` at `settings`, at four phases, after a first raster of each.
+/// O(f × g × p × r) rasters for f faces, g glyphs, p phases, and r
+/// repetitions.
+fn rasters(
     data: &Path,
     counter: &Counter,
     faces: &[&str],
-    flagged: bool,
+    settings: &[(Tag, f32)],
+    sentences: &[&str],
 ) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
     let mut warm = Recorder::new(counter);
     let mut fill = Fill::default();
-    let (mut count, mut other) = (0, 0);
+    let mut count = 0;
     for path in faces {
-        let instance = FaceInstance::new(face(data, path)?, &[]);
-        for glyph in latin_glyphs(instance.face()) {
-            match rasterize(&mut warm, &mut fill, &instance, glyph, 16.0, 0.0) {
-                None => continue,
-                Some(overlap) if overlap != flagged => {
-                    other += 1;
-                    continue;
-                }
-                Some(_) => {}
+        let instance = FaceInstance::new(face(data, path)?, settings);
+        for glyph in glyphs(instance.face(), sentences) {
+            if !rasterize(&mut warm, &mut fill, &instance, glyph, 16.0, 0.0) {
+                continue;
             }
             for phase in PHASES {
                 for _ in 0..REPETITIONS {
@@ -138,25 +142,25 @@ fn latin_rasters(
         }
     }
     if count == 0 {
-        return Err(format!(
-            "no glyph of {faces:?} with the overlap flag {flagged}"
-        ));
+        return Err(format!("{faces:?} draw no glyph"));
     }
     Ok(recorder.finish(format!(
-        "{} glyphs of the Latin sentences in {} at 4 phases, {REPETITIONS} times each \
-         ({} glyphs of the other overlap decision left out)",
+        "{} glyphs of the sentences in {} at 4 phases, {REPETITIONS} times each",
         number(count),
-        faces.join(", "),
-        number(other)
+        faces.join(", ")
     )))
 }
 
 pub fn raster_latin(data: &Path, counter: &Counter) -> Result<Measured, String> {
-    latin_rasters(data, counter, &APART_FACES, false)
+    rasters(data, counter, &APART_FACES, &[], &LATIN)
 }
 
 pub fn raster_flagged(data: &Path, counter: &Counter) -> Result<Measured, String> {
-    latin_rasters(data, counter, &[OVERLAPPING_FACE], true)
+    rasters(data, counter, &[OVERLAPPING_FACE], &[], &LATIN)
+}
+
+pub fn raster_cjk(data: &Path, counter: &Counter) -> Result<Measured, String> {
+    rasters(data, counter, &[CJK_FACE], &CJK_WEIGHT, &JAPANESE)
 }
 
 /// The transform from `instance`'s font units to `size` device pixels per
@@ -344,7 +348,7 @@ pub fn strips(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut count = 0;
     for path in APART_FACES {
         let instance = FaceInstance::new(face(data, path)?, &[]);
-        for glyph in latin_glyphs(instance.face()) {
+        for glyph in glyphs(instance.face(), &LATIN) {
             let mut sample = |recorder: &mut Recorder| -> Option<usize> {
                 lines.clear();
                 let drawn = recorder.part("outline to strips", || {

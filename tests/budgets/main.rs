@@ -116,7 +116,7 @@ const WARM_START: Result<Measure, &str> = Err("discovery is built for Linux only
 #[cfg(not(target_os = "linux"))]
 const LABEL: Result<Measure, &str> = Err("discovery is built for Linux only");
 
-const ROWS: [Row; 26] = [
+const ROWS: [Row; 27] = [
     Row {
         key: "shape-latin",
         operation: "Shape, Latin with kerning and ligatures",
@@ -244,6 +244,14 @@ const ROWS: [Row; 26] = [
         ceiling: Some(110_000.0),
         fallback: Some(140_000.0),
         measure: Ok(raster::raster_flagged),
+    },
+    Row {
+        key: "raster-cjk",
+        operation: "CPU rasterisation, 16 px glyph of a variable CJK font, greyscale",
+        unit: "",
+        ceiling: None,
+        fallback: None,
+        measure: Ok(raster::raster_cjk),
     },
     Row {
         key: "overlap-test",

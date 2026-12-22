@@ -80,6 +80,10 @@ fonttools        git   e1013ec2fc99ee864e232259f7a7103ba425a80b                 
 stix-two         git   744a22a4dd626cd14d75728aef34fc8ad7c85db0                          https://github.com/stipub/stixfonts  /OFL.txt /fonts/static_otf/STIXTwoMath-Regular.otf
 lm-math          file  aaaa060b4ffc091461e875efb9498b9abfa7c7a48f38eb33882868839903a4f8  https://www.gust.org.pl/projects/e-foundry/lm-math/download/latinmodern-math-1959.zip
 
+# Source Han Sans 2.005's variable CFF2 font of Japanese and its licence,
+# for tests/budgets/.
+source-han-sans  git   a4f7cf94edfb9d7ffbdfc4841de276358bd7e0f2                          https://github.com/adobe-fonts/source-han-sans  /LICENSE.txt /Variable/OTF/Subset/SourceHanSansJP-VF.otf
+
 # googlefonts/color-fonts' COLRv1 test fonts (static and variable, each with
 # and without a ClipList), the generator config and descriptions of their
 # glyphs, for tests/color.rs, and its noto, noto_flags, and twemoji COLRv1

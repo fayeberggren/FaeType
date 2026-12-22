@@ -51,11 +51,11 @@ pub fn glyph_count(face: &Face) -> u16 {
         .unwrap_or(0)
 }
 
-/// The distinct glyphs of [`LATIN`] in `face`, in first use. O(c × g) for
-/// c characters and g distinct glyphs.
-pub fn latin_glyphs(face: &Face) -> Vec<u16> {
+/// The distinct glyphs of `sentences` in `face`, in first use. O(c × g)
+/// for c characters and g distinct glyphs.
+pub fn glyphs(face: &Face, sentences: &[&str]) -> Vec<u16> {
     let mut glyphs = Vec::new();
-    for c in LATIN.iter().flat_map(|sentence| sentence.chars()) {
+    for c in sentences.iter().flat_map(|sentence| sentence.chars()) {
         if let Some(glyph) = face.glyph(c).filter(|glyph| !glyphs.contains(glyph)) {
             glyphs.push(glyph);
         }
@@ -202,7 +202,7 @@ pub fn fit_light(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut count = 0;
     for path in FIT_FACES {
         let instance = FaceInstance::new(face(data, path)?, &[]);
-        for glyph in latin_glyphs(instance.face()) {
+        for glyph in glyphs(instance.face(), &LATIN) {
             let fitted = |scratch: &mut Scratch, commands: &mut Vec<_>| {
                 commands.clear();
                 instance.fitted_outline(glyph, 16.0, Mode::Light, scratch, commands)

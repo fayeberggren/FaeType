@@ -42,6 +42,7 @@ atlas-hit x86-64-v3 101
 shared-cache-hit x86-64-v3 414
 raster-latin x86-64-v3 33214
 raster-flagged x86-64-v3 39838
+raster-cjk x86-64-v3 110660
 overlap-test x86-64-v3 30248
 stroke-icon x86-64-v3 89761
 strips x86-64-v3 414552
@@ -69,6 +70,7 @@ atlas-hit x86-64-v2 101
 shared-cache-hit x86-64-v2 420
 raster-latin x86-64-v2 34365
 raster-flagged x86-64-v2 41912
+raster-cjk x86-64-v2 116458
 overlap-test x86-64-v2 30391
 stroke-icon x86-64-v2 98161
 strips x86-64-v2 450889

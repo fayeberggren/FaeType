@@ -162,7 +162,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/layout.rs` | Paragraph layout ([below](#layout)) | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
 | `tests/simd.rs` | Every SIMD kernel that the CPU runs against the scalar reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
 | `tests/dispatch.rs` | That the paint pipeline's loops over pixels run AVX2 where the CPU has it, in release builds for a lower CPU level, by the instructions they retire | None |
-| `tests/budgets/` | Each row of design.md's [Budgets](design.md#budgets): its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts` |
+| `tests/budgets/` | Each row of design.md's [Budgets](design.md#budgets): its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts`, `source-han-sans` |
 | `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `ms-font-tools`, `languages` |
 | `ucd-gen` unit tests | The generator's parsers, trie, boundary rules, and syllables | None |
 
@@ -544,6 +544,7 @@ To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 | `noto` | Noto at one revision, notofonts/notofonts.github.io at `fbe71b8489db`: `fonts/LICENSE`, and the 215 hinted Regular fonts, `fonts/*/hinted/ttf/*-Regular.ttf` but for the UI variants | OFL 1.1 (`fonts/LICENSE`) | `tests/raster.rs`, `tests/golden/` |
 | `noto-cjk` | Noto Sans KR, a CID-keyed CFF font with stem hints, notofonts/noto-cjk at `f8d157532fbf`: `Sans/SubsetOTF/KR/NotoSansKR-Regular.otf`, `Sans/LICENSE` | OFL 1.1 (`Sans/LICENSE`) | `tests/raster.rs`, `tests/golden/` |
 | `source-sans` | Source Sans 3, upright, adobe-fonts/source-sans at `6ff242b93a9b`: the variable font in CFF2 and TrueType outlines, `VF/SourceSans3VF-Upright.*`, and the static font of each named instance, `OTF/*.otf` and `TTF/*.ttf` | OFL 1.1 (`LICENSE.md`) | `tests/golden/`, `tests/masters.rs` |
+| `source-han-sans` | Source Han Sans 2.005, adobe-fonts/source-han-sans at `a4f7cf94edfb`: `Variable/OTF/Subset/SourceHanSansJP-VF.otf`, `LICENSE.txt` | OFL 1.1 | `tests/budgets/` |
 | `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs`, `tests/outlines.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
 | `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs`, `tests/outlines.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
 | `pngsuite` | PngSuite, the full suite, `www.schaik.com/pngsuite/PngSuite-2017jul19.tgz`; it holds no `cICP` images | PngSuite's free-use notice | `tests/images.rs`, `tests/compression.rs`, `tests/codec_fuzz.rs` |

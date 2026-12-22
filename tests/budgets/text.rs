@@ -50,6 +50,16 @@ pub const ARABIC: [&str; 5] = [
     "ذهب الطلاب إلى المكتبة لقراءة الكتب الجديدة في الصباح.",
 ];
 
+/// Japanese sentences, the first two article 1 of the Universal
+/// Declaration of Human Rights.
+pub const JAPANESE: [&str; 5] = [
+    "すべての人間は、生まれながらにして自由であり、かつ、尊厳と権利とについて平等である。",
+    "人間は、理性と良心とを授けられており、互いに同胞の精神をもって行動しなければならない。",
+    "図書館で学生たちが新しい科学の本を読んでいる。",
+    "昨夜の台風で電車が遅れ、駅は大勢の人で混雑した。",
+    "春には桜が咲き、秋には紅葉が山を赤く染める。",
+];
+
 /// The Latin faces: Noto Sans Bold (`glyf`) and Source Sans Pro (CFF),
 /// both with `GPOS` kerning and `liga`.
 const LATIN_FACES: [&str; 2] = [
