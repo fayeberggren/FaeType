@@ -520,9 +520,10 @@ impl<'a> FeatureVariations<'a> {
         Ok(true)
     }
 
-    /// The alternate table of feature `feature` under record `record`, if
-    /// the record substitutes it; a null offset substitutes a feature
-    /// without lookups, as in HarfBuzz. O(log s) for s substitutions.
+    /// The alternate table of feature `feature` under record `record`, the
+    /// first the record lists for it, in whatever order; a null offset
+    /// substitutes a feature without lookups, as in HarfBuzz. O(s) for s
+    /// substitutions.
     pub fn substitute(&self, record: u32, feature: u16) -> Option<Feature<'a>> {
         let at = 8 + 8 * record as usize + 4;
         let offset = u32_at(self.data, at).ok()?;
@@ -530,21 +531,14 @@ impl<'a> FeatureVariations<'a> {
             return None;
         }
         let table = from(self.data, offset as usize).ok()?;
-        let count = u16_at(table, 4).ok()?;
-        let (mut low, mut high) = (0u16, count);
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let at = 6 + 6 * usize::from(middle);
-            let index = u16_at(table, at).ok()?;
-            match index.cmp(&feature) {
-                std::cmp::Ordering::Less => low = middle + 1,
-                std::cmp::Ordering::Greater => high = middle,
-                std::cmp::Ordering::Equal => {
-                    return match u32_at(table, at + 2).ok()? {
-                        0 => Some(Feature { lookups: &[] }),
-                        alternate => Feature::new(from(table, alternate as usize).ok()?).ok(),
-                    };
-                }
+        let count = usize::from(u16_at(table, 4).ok()?);
+        for i in 0..count {
+            let at = 6 + 6 * i;
+            if u16_at(table, at).ok()? == feature {
+                return match u32_at(table, at + 2).ok()? {
+                    0 => Some(Feature { lookups: &[] }),
+                    alternate => Feature::new(from(table, alternate as usize).ok()?).ok(),
+                };
             }
         }
         None
@@ -757,6 +751,28 @@ pub mod tests {
         assert_eq!(variations.find(&[]), Some(0));
         let substitute = variations.substitute(0, 0).unwrap();
         assert_eq!(substitute.lookups().count(), 0);
+    }
+
+    #[test]
+    fn substitutions_are_found_in_any_order() {
+        // One record without conditions, its substitutions at 16 replacing
+        // features 3, 1, and 4 by the ones at 40, 46, and 52.
+        let mut data = Bytes::default();
+        data.u16(1).u16(0).u32(1).u32(0).u32(16);
+        data.u16(1).u16(0).u16(3);
+        data.u16(3).u32(24).u16(1).u32(30).u16(4).u32(36);
+        for lookup in [7, 8, 9] {
+            data.u16(0).u16(1).u16(lookup);
+        }
+        let variations = FeatureVariations { data: &data.0 };
+        let lookups = |feature| {
+            let substitute = variations.substitute(0, feature)?;
+            Some(substitute.lookups().collect::<Vec<u16>>())
+        };
+        assert_eq!(lookups(3), Some(vec![7]));
+        assert_eq!(lookups(1), Some(vec![8]));
+        assert_eq!(lookups(4), Some(vec![9]));
+        assert_eq!(lookups(2), None);
     }
 
     #[test]
