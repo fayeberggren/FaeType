@@ -422,21 +422,27 @@ pub fn device(data: &[u8], ppem: u16, upem: u16, store: Option<&Store>, scalars:
     device_delta(data, ppem, upem, store, scalars).map_or(0.0, |(delta, _)| delta)
 }
 
-/// The bytes of the device or variation index table at the start of
-/// `data`: its 6-byte header, and for a hinting table of format 1, 2, or
-/// 3 its 16-bit words of 2-, 4-, or 8-bit deltas; `None` when its header
-/// does not fit. O(1).
+/// The format of a variation index table (OpenType, Common table formats,
+/// Device and VariationIndex tables).
+const VARIATION_INDEX: u16 = 0x8000;
+
+/// The bytes of the device or variation index table at the start of `data`:
+/// its header, and for the sizes of a hinting table, 2, 4, or 8 bits each,
+/// whole words; `None` when its header does not fit. O(1).
 pub fn device_size(data: &[u8]) -> Option<usize> {
-    let (start, end) = (u16_at(data, 0).ok()?, u16_at(data, 2).ok()?);
-    let words = match u16_at(data, 4).ok()? {
-        format @ 1..=3 if start <= end => usize::from((end - start) >> (4 - format)) + 1,
+    let (first, last, format) = (word(data, 0)?, word(data, 1)?, word(data, 2)?);
+    let words = match format {
+        1..=3 if first <= last => usize::from(last - first) / (16 >> format) + 1,
         _ => 0,
     };
     Some(6 + 2 * words)
 }
 
-/// [`device`] and the regions summed for it, failing on a read past the
-/// table. O(r).
+/// What a device table or a variation index table at the start of `data` adds,
+/// in font units, and how many regions were summed for it; fails on a read past
+/// the table. A hinting table's pixels turn into font units truncated towards
+/// 0; a size it does not cover, size 0, and a format OpenType does not define
+/// add 0. O(r) for the delta set's r regions.
 pub fn device_delta(
     data: &[u8],
     ppem: u16,
@@ -444,33 +450,19 @@ pub fn device_delta(
     store: Option<&Store>,
     scalars: &[f32],
 ) -> Result<(f32, usize)> {
-    let first = u16_at(data, 0)?;
-    let second = u16_at(data, 2)?;
-    let format = u16_at(data, 4)?;
+    let (first, last, format) = (u16_at(data, 0)?, u16_at(data, 2)?, u16_at(data, 4)?);
     match format {
-        1..=3 => {
-            let (start, end) = (first, second);
-            if ppem == 0 || ppem < start || ppem > end {
-                return Ok((0.0, 0));
-            }
-            let f = u32::from(format);
-            let s = u32::from(ppem - start);
-            let byte = s >> (4 - f);
-            let word = u16_at(data, 6 + 2 * byte as usize)?;
-            let bits = 1u32 << f;
-            let mask = 0xFFFFu32 >> (16 - bits);
-            let shift = 16 - bits * ((s & ((1 << (4 - f)) - 1)) + 1);
-            let mut delta = (u32::from(word) >> shift) & mask;
-            if delta >= (mask + 1) >> 1 {
-                delta = delta.wrapping_sub(mask + 1);
-            }
-            let pixels = delta as i32;
-            // HarfBuzz scales pixels by scale / ppem in integers.
-            let units = i64::from(pixels) * i64::from(upem) / i64::from(ppem);
+        1..=3 if ppem != 0 && (first..=last).contains(&ppem) => {
+            // The deltas follow each other from the header on, each a signed
+            // number of 2^format bits, the byte's highest bits first.
+            let bit = usize::from(ppem - first) << format;
+            let byte = data.get(6 + bit / 8).ok_or(TRUNCATED)?;
+            let pixels = (byte << (bit % 8)) as i8 >> (8 - (1 << format));
+            let units = i32::from(pixels) * i32::from(upem) / i32::from(ppem);
             Ok((units as f32, 0))
         }
-        0x8000 => {
-            let index = u32::from(first) << 16 | u32::from(second);
+        VARIATION_INDEX => {
+            let index = u32::from(first) << 16 | u32::from(last);
             Ok(store.map_or((0.0, 0), |store| store.bounded_delta(index, scalars)))
         }
         _ => Ok((0.0, 0)),
@@ -906,5 +898,41 @@ pub mod tests {
         assert_eq!(device(&data, 15, 1000, None, &[]), -533.0);
         assert_eq!(device(&data, 16, 1000, None, &[]), 0.0);
         assert_eq!(device(&data, 0, 1000, None, &[]), 0.0);
+    }
+
+    #[test]
+    fn device_tables_take_whole_words_of_their_format_s_deltas() {
+        let table = |sizes: [u16; 2], format: u16, deltas: &[u8]| {
+            let mut out = Bytes::default();
+            out.u16(sizes[0]).u16(sizes[1]).u16(format).bytes(deltas);
+            out.0
+        };
+        // Sizes 0 to 8: +1, 0, -1, -2, +1, 0, -1, -2, and +1 in a word of
+        // its own.
+        let bits2 = table([0, 8], 1, &[0x4e, 0x4e, 0x40, 0]);
+        assert_eq!(device_size(&bits2), Some(10));
+        let deltas = [0.0, 0.0, -8.0, -10.0, 4.0, 0.0, -2.0, -4.0, 2.0];
+        for (ppem, delta) in (0..).zip(deltas) {
+            assert_eq!(device(&bits2, ppem, 16, None, &[]), delta);
+        }
+        let bits8 = table([10, 12], 3, &[127, 0x80, 0xff, 0]);
+        assert_eq!(device_size(&bits8), Some(10));
+        assert_eq!(device(&bits8, 10, 10, None, &[]), 127.0);
+        assert_eq!(device(&bits8, 11, 11, None, &[]), -128.0);
+        assert_eq!(device(&bits8, 12, 24, None, &[]), -2.0);
+        // Past the table's end, nothing.
+        assert_eq!(device(&bits8[..8], 12, 24, None, &[]), 0.0);
+        // Sizes out of order and other formats have a header alone.
+        for (sizes, format) in [
+            ([12, 10], 3),
+            ([10, 12], 0),
+            ([10, 12], 4),
+            ([0, 0], 0x8000),
+        ] {
+            let header = table(sizes, format, &[]);
+            assert_eq!(device_size(&header), Some(6));
+            assert_eq!(device(&header, 11, 11, None, &[]), 0.0);
+            assert_eq!(device_size(&header[..5]), None);
+        }
     }
 }
