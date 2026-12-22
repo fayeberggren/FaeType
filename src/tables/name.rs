@@ -1,6 +1,6 @@
 //! `name`: the face's strings, and the Mac OS Roman encoding that its
 //! Macintosh records and `cmap`'s 1/0 subtables use, with the Mac OS
-//! Turkish one of the latter's in Turkish.
+//! Turkish one of those in Turkish.
 
 use super::{Reader, Result};
 
@@ -35,6 +35,9 @@ pub fn from_mac_roman(byte: u8) -> char {
         MAC_ROMAN[usize::from(byte - 0x80)]
     }
 }
+
+/// The Macintosh language ID of Turkish.
+pub const TURKISH: u16 = 17;
 
 /// The characters of the bytes from 0xDA in Mac OS Turkish, which gives
 /// 0xF5 none and is otherwise Mac OS Roman (Apple's `TURKISH.TXT`).
@@ -95,8 +98,9 @@ pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {
     let _version = reader.u16()?;
     let count = reader.u16()?;
     let storage = usize::from(reader.u16()?);
-    // The best record so far: its rank, lower first, and its bytes.
-    let mut best: Option<(u8, u16, usize, usize)> = None;
+    // The best record so far: its rank, lower first, its platform and
+    // language, and its bytes.
+    let mut best: Option<(u8, [u16; 2], usize, usize)> = None;
     for _ in 0..count {
         let platform = reader.u16()?;
         let encoding = reader.u16()?;
@@ -111,15 +115,15 @@ pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {
             continue;
         };
         if best.is_none_or(|(rank_so_far, ..)| rank < rank_so_far) {
-            best = Some((rank, platform, storage + offset, length));
+            best = Some((rank, [platform, language], storage + offset, length));
         }
     }
-    let Some((_, platform, start, length)) = best else {
+    let Some((_, [platform, language], start, length)) = best else {
         return Ok(None);
     };
     Ok(data
         .get(start..start + length)
-        .map(|bytes| decode(platform, bytes)))
+        .map(|bytes| decode(platform, language, bytes)))
 }
 
 /// A `name` table's readable records grouped by name ID, so that many
@@ -134,12 +138,13 @@ pub struct Names<'a> {
 }
 
 /// A readable `name` record: its name ID, its [`rank`] (`u8::MAX` for
-/// none), its platform, and where its string lies.
+/// none), its platform and language, and where its string lies.
 #[derive(Clone, Copy)]
 struct Record {
     id: u16,
     rank: u8,
     platform: u16,
+    language: u16,
     start: usize,
     length: usize,
 }
@@ -174,6 +179,7 @@ impl<'a> Names<'a> {
                     id,
                     rank: rank(platform, encoding, language).unwrap_or(u8::MAX),
                     platform,
+                    language,
                     start: storage + usize::from(offset),
                     length: usize::from(length),
                 });
@@ -210,7 +216,7 @@ impl<'a> Names<'a> {
         let best = best?;
         self.data
             .get(best.start..best.start + best.length)
-            .map(|bytes| decode(best.platform, bytes))
+            .map(|bytes| decode(best.platform, best.language, bytes))
     }
 
     /// The first `max` distinct strings of name ID `id` in readable records,
@@ -226,7 +232,7 @@ impl<'a> Names<'a> {
                 continue;
             }
             if let Some(bytes) = self.data.get(record.start..record.start + record.length) {
-                let string = decode(record.platform, bytes);
+                let string = decode(record.platform, record.language, bytes);
                 if !out.contains(&string) {
                     out.push(string);
                     if out.len() >= max {
@@ -242,18 +248,24 @@ impl<'a> Names<'a> {
     }
 }
 
-/// A record's string: Mac OS Roman bytes on the Macintosh platform, else
-/// UTF-16BE with unpaired surrogates replaced. O(l).
-fn decode(platform: u16, bytes: &[u8]) -> String {
-    if platform == 1 {
-        bytes.iter().map(|&byte| from_mac_roman(byte)).collect()
-    } else {
-        let units = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
-        char::decode_utf16(units)
-            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect()
+/// A record's string: Mac OS Roman bytes on the Macintosh platform, or Mac
+/// OS Turkish ones in Turkish, else UTF-16BE; with what is no character,
+/// an unpaired surrogate or Turkish's 0xF5, replaced. O(l).
+fn decode(platform: u16, language: u16, bytes: &[u8]) -> String {
+    match (platform, language) {
+        (1, TURKISH) => bytes
+            .iter()
+            .map(|&byte| from_mac_turkish(byte).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+        (1, _) => bytes.iter().map(|&byte| from_mac_roman(byte)).collect(),
+        _ => {
+            let units = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect()
+        }
     }
 }
 
@@ -340,6 +352,17 @@ mod tests {
             truncated.all(FAMILY, 2, 64),
             ["Macé".to_owned(), "Fr".to_owned()]
         );
+    }
+
+    #[test]
+    fn reads_macintosh_records_in_turkish_as_mac_turkish() {
+        let mut table = Bytes::default();
+        table.u16(0).u16(1).u16(18);
+        table.u16(1).u16(0).u16(TURKISH).u16(FAMILY);
+        table.u16(6).u16(0).bytes(b"\xdeark\xdd\xf5");
+        let names = Names::parse(&table.0).unwrap();
+        // Mac OS Turkish has no character 0xF5.
+        assert_eq!(names.all(FAMILY, 8, 64), ["Şarkı\u{fffd}"]);
     }
 
     #[test]

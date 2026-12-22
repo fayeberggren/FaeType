@@ -16,7 +16,7 @@
 
 mod arabic;
 
-use super::name::{from_mac_roman, from_mac_turkish, to_mac_roman, to_mac_turkish};
+use super::name::{TURKISH, from_mac_roman, from_mac_turkish, to_mac_roman, to_mac_turkish};
 use super::{Error, Reader, Result, TRUNCATED, slice, u16_at, u32_at};
 
 /// How a character reaches the chosen subtable's codes.
@@ -30,10 +30,6 @@ pub enum Encoding {
     MacTurkish,
     MacAscii,
 }
-
-/// The language field of a Mac OS Turkish subtable: the Macintosh language
-/// ID of Turkish plus one.
-const TURKISH: u32 = 18;
 
 /// The subtables chosen for a face: offsets from the table's start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,8 +151,9 @@ pub fn choose(data: &[u8], font_page: u16) -> Result<Choice> {
         };
         if rank < best {
             if let Ok(format) = check(data, offset as usize) {
+                // The language field is the Macintosh language ID plus one.
                 let turkish = how == Encoding::MacRoman
-                    && language(data, offset as usize, format) == Ok(TURKISH);
+                    && language(data, offset as usize, format) == Ok(u32::from(TURKISH) + 1);
                 let how = if turkish { Encoding::MacTurkish } else { how };
                 best = rank;
                 choice.subtable = Some((offset, format, how));
