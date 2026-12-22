@@ -223,8 +223,9 @@ pub(crate) struct Spent {
 /// Compiles `document` from `root` under `transform`, for a picture drawn
 /// at `size` ([`paint::execute`]), keeping a copy of its strokes' fills
 /// when `strokes` is set; and what it spent, also when it fails.
-/// O(e + s + c) for e elements and s path segments drawn and c compiled
-/// bytes.
+/// O(e + s + w) expected for the e elements and s path segments it draws or
+/// measures, and the bytes and work w it charges ([`Compiler::charge`],
+/// [`Compiler::spend`]).
 pub(super) fn compile(
     document: &SvgDocument,
     context: &Context,
