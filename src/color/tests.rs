@@ -1224,18 +1224,36 @@ fn a_face_reads_at_most_128_mib_of_svg_documents() {
         gzip_run(prefix.as_bytes(), *b"  ", (15 << 20) / 2, end)
     };
     let documents: Vec<Vec<u8>> = (1..=9).map(document).collect();
-    let records: Vec<(u16, u16, &[u8])> = (1..=9)
+    // Glyphs 10 and 11 share a document of 4.000 blocks that hold nothing,
+    // each its 3-bit header and the fixed code's 7-bit end of the block, four
+    // in 5 bytes; 10's lacks its last byte.
+    let mut blocks = gzip_run(
+        br#"<svg xmlns="http://www.w3.org/2000/svg"><rect id="glyph11" x="0" y="-1000"
+             width="1000" height="1000"/></svg>"#,
+        *b"  ",
+        0,
+        b"",
+    );
+    blocks.splice(10..10, [0x02, 0x08, 0x20, 0x80, 0].repeat(1000));
+    let cut = blocks[..blocks.len() - 1].to_vec();
+    let mut records: Vec<(u16, u16, &[u8])> = (1..=9)
         .map(|glyph| (glyph, glyph, documents[glyph as usize - 1].as_slice()))
         .collect();
+    records.extend([(10, 10, cut.as_slice()), (11, 11, blocks.as_slice())]);
     let table = svg_table(&records);
-    let glyphs = vec![vec![]; 10];
+    let glyphs = vec![vec![]; 12];
     // Those that do not parse, and so keep nothing, count as those that do.
+    // The first eight leave room for one of the last two, whose blocks count
+    // 1 KiB each, and not for both.
     let instance = face_of(&glyphs, &[(b"SVG ", table.clone())]);
-    for glyph in 1..=9 {
+    for glyph in [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 9] {
         assert_eq!(draw(&instance, glyph), Ok(Rendered::Absent));
     }
     let other = face_of(&glyphs, &[(b"SVG ", table)]);
-    assert!(matches!(draw(&other, 9), Ok(Rendered::Picture(_))));
+    for glyph in [9, 10, 11] {
+        let absent = draw(&other, glyph) == Ok(Rendered::Absent);
+        assert_eq!(absent, glyph == 10);
+    }
 }
 
 #[test]

@@ -2486,8 +2486,10 @@ every COLRv1 mode; and variable paints.
 
 - Each document is parsed once per font, after decompression when it is
   gzip-compressed. A face reads at most 128 MiB of documents in all, each as it
-  is stored and as it decompresses, and keeps at most 128 MiB of parsed ones,
-  counted as their elements, properties, outline commands, and ids.
+  is stored and as it decompresses, with 1 KiB more for each deflate block of
+  Huffman codes, whose tables take up to 45.000 instructions to build however
+  little it holds. It keeps at most 128 MiB of parsed ones, counted as their
+  elements, properties, outline commands, and ids.
 - The glyph's element draws as a `use` in the root's coordinate system, with an
   unclipped viewport of one em square.
 - `var(--colorN)` takes the entries of `CPAL`, the font's palettes, and

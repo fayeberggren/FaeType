@@ -24,6 +24,7 @@ use std::sync::{Arc, OnceLock};
 use super::{ColorPicture, Error, Rendered, Style};
 use crate::compress::{Inflate, Limits as Inflation};
 use crate::face::FaceInstance;
+use crate::image::DEFLATE_BLOCK_WORK;
 use crate::paint::Color;
 use crate::svg::{Limits, Spent, SvgDocument};
 use crate::tables::Tag;
@@ -35,7 +36,9 @@ const CPAL: Tag = Tag::new(b"CPAL");
 
 /// The bytes one face reads of its documents, each as it is stored and as
 /// it gunzips, whether it then parses or not: 128 MiB, a template choice.
-/// Records may name the same bytes many times over.
+/// Records may name the same bytes many times over. Each deflate block of
+/// Huffman codes counts [`DEFLATE_BLOCK_WORK`] more, since one that holds
+/// nothing takes up to 45.000 instructions.
 pub const MAX_READ: u64 = 128 << 20;
 
 /// The bytes one face keeps of its parsed documents: 128 MiB, a template
@@ -88,9 +91,9 @@ impl Documents {
     }
 
     /// Counts `bytes` more read, `None` past [`MAX_READ`]. O(1).
-    fn read(&self, bytes: usize) -> Option<()> {
-        let before = self.read.fetch_add(bytes as u64, Ordering::Relaxed);
-        (before + bytes as u64 <= MAX_READ).then_some(())
+    fn read(&self, bytes: u64) -> Option<()> {
+        let before = self.read.fetch_add(bytes, Ordering::Relaxed);
+        (before + bytes <= MAX_READ).then_some(())
     }
 
     /// The document `data` holds, gunzipped when gzip-compressed, then
@@ -98,7 +101,7 @@ impl Documents {
     /// [`MAX_KEPT`] among them. O(n) for n decoded bytes, plus the parse.
     fn parse(&self, data: &[u8]) -> Option<SvgDocument> {
         let limits = Limits::DEFAULT;
-        self.read(data.len())?;
+        self.read(data.len() as u64)?;
         let decoded;
         let bytes = if data.starts_with(&[0x1f, 0x8b, 0x08]) {
             decoded = self.gunzip(data, limits.input)?;
@@ -117,18 +120,24 @@ impl Documents {
     }
 
     /// One gzip member, at most `limit` bytes of output, each counted as
-    /// read. O(n).
+    /// read, and its Huffman-coded blocks as [`MAX_READ`] says, also when it
+    /// fails. O(n + m) for n bytes of input and m of output.
     fn gunzip(&self, data: &[u8], limit: usize) -> Option<Vec<u8>> {
+        let left = MAX_READ.saturating_sub(self.read.load(Ordering::Relaxed));
         let mut inflate = Inflate::gzip(Inflation {
             output: limit as u64,
             window: Inflation::SVG.window,
-        });
+        })
+        .with_max_blocks(left / DEFLATE_BLOCK_WORK);
         let mut out = Vec::new();
         let mut buffer = vec![0; 64 << 10];
         let mut at = 0;
         loop {
-            let progress = inflate.decompress(&data[at..], &mut buffer).ok()?;
-            self.read(progress.produced)?;
+            let blocks = inflate.blocks();
+            let progress = inflate.decompress(&data[at..], &mut buffer);
+            self.read(DEFLATE_BLOCK_WORK * (inflate.blocks() - blocks))?;
+            let progress = progress.ok()?;
+            self.read(progress.produced as u64)?;
             out.extend_from_slice(&buffer[..progress.produced]);
             at += progress.consumed;
             if progress.done {

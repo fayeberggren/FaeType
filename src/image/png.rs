@@ -10,7 +10,7 @@
 //! the image when critical, as libpng treats them.
 
 use super::color::{Conversion, chromaticity_matrix, to_texture};
-use super::{Error, Form, Size, Work, check_size};
+use super::{DEFLATE_BLOCK_WORK, Error, Form, Size, Work, check_size};
 use crate::compress::{self, Inflate, Limits, crc32};
 
 #[cfg(test)]
@@ -191,11 +191,9 @@ struct Metadata<'a> {
     cicp_srgb: bool,
 }
 
-/// The [`Work`] of each filtered byte, of each pixel, and of each deflate
-/// block of Huffman codes.
+/// The [`Work`] of each filtered byte and of each pixel.
 const FILTERED_WORK: u64 = 2;
 const PIXEL_WORK: u64 = 2;
-const BLOCK_WORK: u64 = 1 << 10;
 
 /// Decodes the image into `output`, at least [`Size::bytes`] long, as
 /// `form` says, and returns its size, charging `work` for what it takes
@@ -351,9 +349,9 @@ fn inflate(chunks: &[&[u8]], work: &mut Work, filtered: &mut [u8]) -> Result<(),
         output: u64::MAX,
         window: 32 << 10,
     };
-    let mut inflate = Inflate::zlib(limits).with_max_blocks(work.left() / BLOCK_WORK);
+    let mut inflate = Inflate::zlib(limits).with_max_blocks(work.left() / DEFLATE_BLOCK_WORK);
     let progress = inflate.decompress(stream, filtered);
-    work.charge(BLOCK_WORK * inflate.blocks())?;
+    work.charge(DEFLATE_BLOCK_WORK * inflate.blocks())?;
     let progress = progress.map_err(|error| match error {
         compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
         compress::Error::LimitExceeded => Error::LimitExceeded,

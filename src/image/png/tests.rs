@@ -122,10 +122,13 @@ fn charges_rows_pixels_and_huffman_coded_blocks() {
     // the limit fails the image.
     let own = 2 * 5 + 2;
     let empty = empty_blocks(100);
-    assert_eq!(spent(&empty, MAX_WORK), (Ok(()), own + 200 * BLOCK_WORK));
     assert_eq!(
-        spent(&empty, own + 200 * BLOCK_WORK - 1),
-        (Err(Error::LimitExceeded), own + 199 * BLOCK_WORK)
+        spent(&empty, MAX_WORK),
+        (Ok(()), own + 200 * DEFLATE_BLOCK_WORK)
+    );
+    assert_eq!(
+        spent(&empty, own + 200 * DEFLATE_BLOCK_WORK - 1),
+        (Err(Error::LimitExceeded), own + 199 * DEFLATE_BLOCK_WORK)
     );
 }
 
