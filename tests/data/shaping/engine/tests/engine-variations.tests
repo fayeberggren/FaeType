@@ -1,0 +1,13 @@
+# [V1] a font without axes has every coordinate at 0, and its records still count
+../fonts/variation-default.ttf;--show-flags --features=ss01,ss02;U+0061,U+0062,U+0063;[x3=0+800|x2=1+790|x5=2+820]
+../fonts/variation-out.ttf;--show-flags --features=ss01,ss02;U+0061,U+0062,U+0063;[x1=0+780|x2=1+790|x5=2+820]
+# [V1] a null condition set holds, and so does a null condition
+../fonts/variation-null-set.ttf;--show-flags --features=ss01,ss02;U+0061,U+0062,U+0063;[x3=0+800|x2=1+790|x5=2+820]
+../fonts/variation-null-condition.ttf;--show-flags --features=ss01,ss02;U+0061,U+0062,U+0063;[x3=0+800|x2=1+790|x5=2+820]
+# [V1] every condition must hold, and an unknown one does not
+../fonts/variation-two.ttf;--show-flags --features=ss01,ss02;U+0061,U+0062,U+0063;[x1=0+780|x2=1+790|x5=2+820]
+../fonts/variation-unknown.ttf;--show-flags --features=ss01,ss02;U+0061,U+0062,U+0063;[x1=0+780|x2=1+790|x5=2+820]
+# [V2] the first record that holds governs, even when it does not name the feature
+../fonts/variation-first.ttf;--show-flags --features=ss01,ss02;U+0061,U+0062,U+0063;[x1=0+780|x4=1+810|x5=2+820]
+# [V2] its lookups replace the feature's own, by none too
+../fonts/variation-none.ttf;--show-flags --features=ss01,ss02;U+0061,U+0062,U+0063;[x3=0+800|x2=1+790|x5=2+820]

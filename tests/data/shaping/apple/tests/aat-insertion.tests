@@ -1,0 +1,35 @@
+# [MI1] after and before the current glyph; the new glyphs take its cluster
+../fonts/insert-after.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|b=1+520#1|x1=1+690#1|x2=1+700#1|c=2+530]
+../fonts/insert-before.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|x1=1+690#1|x2=1+700#1|b=1+520#1|c=2+530]
+# [MI2] after and before the marked glyph
+../fonts/insert-marked-after.ttf;--show-flags;U+0061,U+0064,U+0062,U+0063;[a=0+510|x1=0+690|x2=0+700|d=1+540#1|b=2+520#1|c=3+530]
+../fonts/insert-marked-before.ttf;--show-flags;U+0061,U+0064,U+0062,U+0063;[x1=0+690|x2=0+700|a=0+510|d=1+540#1|b=2+520#1|c=3+530]
+# [MI3] both lists: marked first
+../fonts/insert-both.ttf;--show-flags;U+0061,U+0064,U+0062,U+0063;[x2=0+700|a=0+510|d=1+540#1|x1=2+690#1|b=2+520#1|c=3+530]
+# [MI4] an index with a count of 0 inserts nothing, but flags from the marked to the current glyph
+../fonts/insert-none.ttf;--show-flags;U+0061,U+0064,U+0062,U+0063;[a=0+510|d=1+540#1|b=2+520#1|c=3+530]
+# [MI5] staying: after inserting before, the first new glyph is next; after inserting after, the same glyph
+../fonts/insert-stay-before.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|x4=1+720#1|x1=1+690#1|x3=1+710#1|b=1+520#1|c=2+530]
+../fonts/insert-stay-after.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|x3=1+710#1|b=1+520#1|x1=1+690#1|c=2+530]
+# [MI6] at the end of the text the new glyphs follow the last glyph and take its cluster
+../fonts/insert-end.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520#1|x1=1+690#1]
+../fonts/insert-end-before.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520#1|x1=1+690#1]
+../fonts/insert-end-marked.ttf;--show-flags;U+0062,U+0061,U+0062;[b=0+520|x1=1+690|a=1+510|b=2+520#1]
+# [MI7] without a mark the first glyph is the marked one
+../fonts/insert-unmarked.ttf;--show-flags;U+0061,U+0063,U+0062;[x1=0+690|a=0+510|c=1+530#1|b=2+520#1]
+# [MI8] a list that reaches past the end of morx inserts nothing
+../fonts/insert-range.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520#1]
+# [MI9] marked insertion and set-mark in one entry: the mark is where the glyph was before the insertion
+../fonts/insert-mark-moves.ttf;--show-flags;U+0061,U+0062,U+0063;[x1=0+690|x2=0+700|a=0+510|b=1+520#1|c=2+530#1]
+../fonts/insert-mark-moves.ttf;--show-flags;U+0061,U+0064,U+0062,U+0064,U+0063;[x1=0+690|a=0+510|x2=1+700#1|d=1+540#1|b=2+520#1|d=3+540#1|c=4+530#1]
+# [MI10] the marked glyph is the current one and the list goes after it: the last new glyph becomes current
+../fonts/insert-mark-current.ttf;--show-flags;U+0061,U+0062;[a=0+510|x1=0+690|x3=0+710|x2=0+700|b=1+520]
+# [MI11] 0xFFFF in a list deletes the glyph beside which it is inserted, and the rest of the list
+../fonts/insert-deleted.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|c=2+530]
+# [MI12] right to left
+../fonts/insert-rtl.ttf;--show-flags;U+05D0,U+05D1,U+05D2;[gimel=2+770|x2=1+700#1|x1=1+690#1|bet=1+760#1|alef=0+750]
+../fonts/insert-rtl-layout.ttf;--show-flags;U+05D0,U+05D1,U+05D2;[gimel=2+770#1|bet=1+760|x1=1+690|x2=1+700|alef=0+750]
+# [MI8] a list that ends in morx, but behind its own subtable, is read on from there
+../fonts/insert-past.ttf;;U+0061,U+0062;[a=0+510|x1=0+690|x2=0+700|.notdef=0+500|b=1+520]
+# [MI13] a glyph inserted beside a mark is a mark too, and is placed as one
+../fonts/insert-mark.ttf;--show-flags;U+0061,U+0301,U+0062;[a=0+510|acute=0@-390,572+0|x1=0@-600,1304+0|b=2+520]

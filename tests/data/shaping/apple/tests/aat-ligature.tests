@@ -1,0 +1,35 @@
+# [ML1] components merge into the first one's place and cluster; glyphs between them stay
+../fonts/ligature.ttf;--show-flags;U+0061,U+0062;[x1=0+690]
+../fonts/ligature.ttf;--show-flags;U+0061,U+0064,U+0062;[x1=0+690|d=0+540]
+../fonts/ligature.ttf;--show-flags;U+0064,U+0061,U+0062,U+0064;[d=0+540|x1=1+690|d=3+540]
+# [ML2] the ligature stays on the stack, as a component of the next
+../fonts/ligature.ttf;--show-flags;U+0061,U+0062,U+0063;[x4=0+720]
+../fonts/ligature.ttf;--show-flags;U+0061,U+0062,U+0064,U+0063;[x4=0+720|d=0+540]
+# [ML3] a list longer than the stack does nothing and empties the stack
+../fonts/ligature.ttf;--show-flags;U+0064,U+0062;[d=0+540|b=1+520#1]
+../fonts/ligature.ttf;--show-flags;U+0064,U+0062,U+0061,U+0062;[d=0+540|b=1+520#1|x1=2+690]
+# [ML4] pushes under a ligature stay, for a later and longer list
+../fonts/ligature-under.ttf;--show-flags;U+0061,U+0061,U+0062;[a=0+510|x1=1+690]
+../fonts/ligature-under.ttf;--show-flags;U+0061,U+0061,U+0062,U+0063;[x2=0+700]
+../fonts/ligature-under.ttf;--show-flags;U+0061,U+0061,U+0062,U+0061,U+0063;[a=0+510|x1=1+690|a=3+510|c=4+530#1]
+# [ML5] two stores in a list: the sum runs on from the first to the second, which deletes the first's ligature
+../fonts/ligature-sum.ttf;--show-flags;U+0061,U+0062;[x3=0+710]
+../fonts/ligature-sum.ttf;--show-flags;U+0061,U+0064,U+0062;[x3=0+710|d=0+540]
+# [ML6] one glyph pushed twice in a row is one component
+../fonts/ligature-twice.ttf;--show-flags;U+0061,U+0062;[x1=0+690]
+../fonts/ligature-twice.ttf;--show-flags;U+0061,U+0061,U+0062;[a=0+510|x1=1+690#1]
+# [ML7] an action at the end of the text does nothing
+../fonts/ligature-end.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520#1]
+# [ML8] lists of 50 and of 100 components
+../fonts/ligature-50.ttf;--no-positions;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0062;[a=0|x1=1|b=51]
+# FæType's own: the stack holds every push (ML8)
+../fonts/ligature-100.ttf;--no-positions;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0062;[a=0|x1=1|b=101]
+# [ML9] a component or a ligature outside the table ends the list; what it had stored stays
+../fonts/ligature-range.ttf;--show-flags;U+0061,U+0062;[a=0+510|x1=1+690#1]
+../fonts/ligature-range.ttf;--show-flags;U+0061,U+0063;[a=0+510|c=1+530#1]
+# [ML10] right to left, and processing from the end
+../fonts/ligature-rtl.ttf;--show-flags;U+05D0,U+05D2,U+05D1,U+05D3;[dalet=3+780|gimel=0+770|x1=0+690]
+../fonts/ligature-rtl-layout.ttf;--show-flags;U+05D1,U+05D2,U+05D0,U+05D3;[dalet=3+780|x1=0+690|gimel=0+770]
+# [ML11] marks on a ligature: no component is remembered; the marks are placed on the whole ligature
+../fonts/ligature-marks.ttf;;U+05D0,U+05B4,U+05D1,U+05B4;[hiriq=0@150,-1704+0|hiriq=0@150,-852+0|x1=0+690]
+../fonts/ligature-marks.ttf;;U+05D0,U+05D1,U+05B4;[hiriq=0@150,-852+0|x1=0+690]

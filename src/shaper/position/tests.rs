@@ -1,16 +1,19 @@
+use std::borrow::Cow;
 use std::fs;
+use std::sync::Arc;
 
 use super::*;
-use crate::face::{FaceInstance, Scratch};
+use crate::face::{Face, FaceInstance, Scratch};
 use crate::shader::interpret::Random;
-use crate::shaper::cases::{shape, with_text};
+use crate::shaper::read::read;
 use crate::shaper::rules::try_at;
 use crate::shaper::tests::recipe;
-use crate::shaper::{Checked, Recipe, Record, Run, hidden};
+use crate::shaper::{Checked, Feature, Recipe, Record, Run, hidden, shape};
+use crate::tables::Tag;
 use crate::tables::layout::glyph_class;
 use crate::test_data::not_run;
 use crate::test_fonts::bundled;
-use crate::unicode::props::Script;
+use crate::unicode::props::{Script, get};
 
 /// At home in a ligature, at a letter.
 fn at_letter(ligature: u16, letter: u8) -> Home {
@@ -105,22 +108,23 @@ fn a_try_reports_what_it_saw_and_added() {
         ("pair-second", "ss02", 0, "aa", (true, Next, 2, 0)),
     ] {
         let data = fs::read(format!("{folder}fonts/{file}.ttf")).expect("the font of a case");
-        let options = format!("--features={feature} --font-ppem={size} --variations=wght=0.5");
-        let text: Vec<char> = text.replace(' ', "\u{200C}").chars().collect();
-        with_text(
-            data,
-            |_| (),
-            &options,
-            &text,
-            |job| {
-                place(job);
-                job.entry = job.recipe.placing;
-                let lookup = job.recipe.entries[usize::from(job.entry)].lookup;
-                let found = try_at(job, lookup, 0, None, 0);
-                let found = (found.matched, found.saw, found.on, found.sum);
-                assert_eq!(found, tried, "{file} {options} {text:?}");
-            },
-        );
+        let instance = instance(data, 0.5);
+        let text = text.replace(' ', "\u{200C}");
+        let run = Run {
+            size,
+            ..run(&text, Direction::LeftToRight)
+        };
+        let features = [Feature::new(feature.as_bytes().try_into().unwrap(), 1)];
+        let (kept, work) = (instance.face().shaping(), Work::of_run(2));
+        let found = kept.with_job(&instance, &run, &features, &work, |job| {
+            read(job);
+            place(job);
+            job.entry = job.recipe.placing;
+            let lookup = job.recipe.entries[usize::from(job.entry)].lookup;
+            try_at(job, lookup, 0, None, 0)
+        });
+        let found = (found.matched, found.saw, found.on, found.sum);
+        assert_eq!(found, tried, "{file} {feature} {size} {text:?}");
     }
 }
 
@@ -392,6 +396,23 @@ fn long_words_follow_each_link_a_few_times() {
     }
 }
 
+fn instance(data: Vec<u8>, weight: f32) -> FaceInstance {
+    let face = Face::parse(Cow::Owned(data), 0).expect("a sound font");
+    FaceInstance::new(Arc::new(face), &[(Tag::new(b"wght"), weight)])
+}
+
+fn run(text: &str, direction: Direction) -> Run<'_> {
+    let first = text.chars().next().expect("a character");
+    Run {
+        text,
+        range: 0..text.len(),
+        script: get(first).script,
+        language: "",
+        direction,
+        size: 0,
+    }
+}
+
 /// The numbers are those of `hb-shape` 15.2.0.
 #[test]
 fn values_and_anchors_vary_with_the_weight() {
@@ -406,27 +427,19 @@ fn values_and_anchors_vary_with_the_weight() {
         (550, [797, 540, 517, 555, 200, 474, 548], [-790, -576]),
         (900, [818, 559, 544, 578, 200, 482, 557], [-759, -545]),
     ] {
-        let shaped = |data: &[u8], text: &str| -> Vec<[i32; 3]> {
-            let options = format!("--features=-ccmp --variations=wght={weight}");
-            let text: Vec<char> = text.chars().collect();
-            with_text(
-                data.to_vec(),
-                |_| (),
-                &options,
-                &text,
-                |job| {
-                    shape(job);
-                    let one =
-                        |glyph: &ShapedGlyph| [glyph.x_advance, glyph.x_offset, glyph.y_offset];
-                    job.placed.iter().map(one).collect()
-                },
-            )
+        let shaped = |data: &[u8], run: Run| -> Vec<[i32; 3]> {
+            let instance = instance(data.to_vec(), weight as f32);
+            let off = [b"ccmp", b"liga", b"rlig"].map(|tag| Feature::new(tag, 0));
+            let shaped = shape(&instance, &run, &off);
+            let one = |glyph: &ShapedGlyph| [glyph.x_advance, glyph.x_offset, glyph.y_offset];
+            shaped.glyphs.iter().map(one).collect()
         };
-        let found = shaped(&mada, "WAVA To");
+        let found = shaped(&mada, run("WAVA To", Direction::LeftToRight));
         assert_eq!(found, pairs.map(|advance| [advance, 0, 0]), "{weight}");
         // A shadda on the letter, and a fatha on that.
-        let found = shaped(&estedad, "\u{628}\u{651}\u{64E}");
+        let text = "\u{628}\u{651}\u{64E}";
+        let found = shaped(&estedad, run(text, Direction::RightToLeft));
         let [shadda, fatha] = marks.map(|y| [0, 892, y]);
-        assert_eq!(found, [[1782, 0, 0], shadda, fatha], "{weight}");
+        assert_eq!(found, [fatha, shadda, [1782, 0, 0]], "{weight}");
     }
 }

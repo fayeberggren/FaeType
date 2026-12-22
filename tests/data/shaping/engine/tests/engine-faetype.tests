@@ -1,0 +1,14 @@
+# [W4] the budget is spent after the run grew: every glyph stays as the lookup left it
+# FæType's own: no glyph is lost, and marks still go to their seats (W4)
+../fonts/spent-longer.ttf;--show-flags --features=ss01,ss02;U+0062,U+0061,U+0062;[b=0+520|x1=1+780|x2=1+790|b=2+520]
+# [W4] the same after the run shrank
+# FæType's own: no glyph is lost, and marks still go to their seats (W4)
+../fonts/spent-shorter.ttf;--show-flags --features=ss01,ss02;U+0062,U+0061,U+0063,U+0062;[b=0+520|x1=1+780|b=3+520]
+# [W4] the budget is spent after a mark was attached: it sits on its seat
+# FæType's own: no glyph is lost, and marks still go to their seats (W4)
+../fonts/spent-attached.ttf;--show-flags --features=ss01;U+0062,U+006D,U+0061;[b=0+520|m=1@-420,700+0#1|a=2+510]
+../fonts/spent-attached.ttf;--show-flags --features=ss02;U+0062,U+006D,U+0061;[b=0+520|m=1@-420,700+0#1|a=2+510]
+# [C6] growth by more than a chain's length, earlier in the same lookup, does not keep it from being flagged
+# FæType's own: a range behind growth is flagged (C6)
+../fonts/flag-after-growth.ttf;--show-flags --features=ss01;U+0061,U+0062,U+0063,U+0064;[x0=0+770|x1=0+780|x2=0+790|x3=0+800|x4=0+810|b=1+520#1|x5=2+820#1|d=3+540#1]
+../fonts/flag-after-growth.ttf;--show-flags --features=ss01;U+0062,U+0063,U+0064;[b=0+520|x5=1+820#1|d=2+540#1]

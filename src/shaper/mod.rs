@@ -1,7 +1,7 @@
 //! The shaper: turns a run of text into placed glyphs, for every script. Here
 //! stand the types that more than one of its parts names.
 
-// Nothing outside this folder calls it yet.
+// Some of it waits for the parts of the scripts, and for what a face keeps.
 #![allow(dead_code)]
 
 mod apple;
@@ -16,6 +16,7 @@ mod read;
 mod recipe;
 mod row;
 mod rules;
+mod run;
 mod substitute;
 mod syllable;
 mod tags;
@@ -23,13 +24,14 @@ mod walk;
 mod work;
 
 #[cfg(test)]
-mod cases;
-#[cfg(test)]
-mod stage;
+mod boxes;
 
 use std::ops::Range;
 use std::sync::OnceLock;
 
+pub use self::read::is_default_ignorable;
+pub(crate) use self::run::Kept;
+pub use self::run::{ShapedRun, shape};
 pub use self::tags::{native_direction, own_shaper, script_tags};
 
 use self::kern::Kerning;
@@ -215,7 +217,8 @@ mod hidden {
     pub const FIXED: u8 = 1 << 2;
     pub const OTHER: u8 = 1 << 3;
     /// `morx` deleted it: it leaves the row when all of `morx` has run, whatever
-    /// stands there by then (D3). Beside that it is what its other bits say.
+    /// stands there by then (D3). Beside that it is what its other bits say. At
+    /// the end also what stays hidden in a font without a space.
     pub const DELETED: u8 = 1 << 4;
 }
 
@@ -449,7 +452,9 @@ struct Part {
     /// What it does to the whole row behind the cut and before every lookup:
     /// before the caller's ranges are laid over its switches, and behind that.
     first: [&'static [Step]; 2],
-    /// What it does to the placed glyphs, before clusters share their flag.
+    /// What it does to the result, before clusters share their flag. The glyphs
+    /// of [`Job::placed`] then stand in the order of the page with their clusters
+    /// and flags, and the row has their records in the same order.
     last: Option<Step>,
 }
 
@@ -637,13 +642,12 @@ impl<'a> Job<'a> {
         let font = instance.face().font();
         let table = |tag| font.table(Tag::new(tag));
         let layout = |tag, lookups: &'a Option<Lookups>| {
-            let (data, lookups) = (table(tag)?, lookups.as_ref()?);
+            let (lookups, data) = (lookups.as_ref()?, table(tag)?);
             Some(Layout { data, lookups })
         };
-        let gdef = table(b"GDEF")
-            .filter(|_| checked.gdef)
-            .and_then(|data| Gdef::parse(data).ok())
-            .unwrap_or_default();
+        let gdef = checked.gdef.then(|| table(b"GDEF")).flatten();
+        let gdef = gdef.and_then(|data| Gdef::parse(data).ok());
+        let gdef = gdef.unwrap_or_default();
         Job {
             instance,
             run,

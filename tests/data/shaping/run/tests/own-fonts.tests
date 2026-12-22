@@ -1,0 +1,84 @@
+# run.md, Scripts and languages
+# GSUB scripts grek (a to B) and latn (a to A): a run in Greek takes grek
+../fonts/scripts-sorted.ttf;--script=grek;U+0061;[gid28=0+600]
+# DFLT with a language system dflt (a to B) and TRK (a to C) besides the default one (a to A)
+../fonts/language-dflt.ttf;--language=en;U+0061;[gid28=0+600]
+../fonts/language-dflt.ttf;--language=tr;U+0061;[gid29=0+600]
+# DFLT without a default language system, TRK alone
+../fonts/language-none.ttf;--language=en;U+0061;[gid1=0+600]
+../fonts/language-none.ttf;--language=tr;U+0061;[gid29=0+600]
+# Two features ccmp in one language system: the first it lists applies, whatever its index
+../fonts/feature-twice.ttf;;U+0061;[gid28=0+600]
+# run.md, Which shaper
+# A GSUB with one script, of the name the file has, or no GSUB (none). Devanagari, Myanmar and Balinese vowel signs that go before the letter show whether the script's own shaper ran; Arabic and Syriac show it by fina
+../fonts/shaper-dflt.ttf;--script=deva;U+0915,U+093F;[gid2=0+600|gid1=0+600]
+../fonts/shaper-DFLT.ttf;--script=deva;U+0915,U+093F;[gid1=0+600|gid2=0+600]
+../fonts/shaper-latn.ttf;--script=deva;U+0915,U+093F;[gid1=0+600|gid2=0+600]
+../fonts/shaper-grek.ttf;--script=deva;U+0915,U+093F;[gid2=0+600|gid1=0+600]
+../fonts/shaper-none.ttf;--script=deva;U+0915,U+093F;[gid2=0+600|gid1=0+600]
+../fonts/shaper-dflt.ttf;--script=mymr;U+1000,U+1031;[gid4=0+600|gid3=0+600]
+../fonts/shaper-DFLT.ttf;--script=mymr;U+1000,U+1031;[gid3=0+600|gid4=0+600]
+../fonts/shaper-latn.ttf;--script=mymr;U+1000,U+1031;[gid3=0+600|gid4=0+600]
+../fonts/shaper-grek.ttf;--script=mymr;U+1000,U+1031;[gid4=0+600|gid3=0+600]
+../fonts/shaper-none.ttf;--script=mymr;U+1000,U+1031;[gid4=0+600|gid3=0+600]
+../fonts/shaper-dflt.ttf;--script=bali;U+1B13,U+1B3E;[gid6=0+600|gid5=0+600]
+../fonts/shaper-DFLT.ttf;--script=bali;U+1B13,U+1B3E;[gid5=0+600|gid6=0+600]
+../fonts/shaper-latn.ttf;--script=bali;U+1B13,U+1B3E;[gid5=0+600|gid6=0+600]
+../fonts/shaper-grek.ttf;--script=bali;U+1B13,U+1B3E;[gid6=0+600|gid5=0+600]
+../fonts/shaper-none.ttf;--script=bali;U+1B13,U+1B3E;[gid6=0+600|gid5=0+600]
+../fonts/shaper-DFLT.ttf;--script=arab;U+0628,U+0628;[gid31=1+600|gid8=0+600]
+../fonts/shaper-dflt.ttf;--script=syrc;U+0710,U+0628,U+0628;[gid31=2+600|gid8=1+600|gid7=0+600]
+../fonts/shaper-DFLT.ttf;--script=syrc;U+0710,U+0628,U+0628;[gid8=2+600|gid8=1+600|gid7=0+600]
+../fonts/shaper-latn.ttf;--script=syrc;U+0710,U+0628,U+0628;[gid31=2+600|gid8=1+600|gid7=0+600]
+# run.md, Features
+# A lookup index past the end of the lookup list
+../fonts/lookup-missing.ttf;;U+0061;[gid27=0+600]
+# Lookup 0 turns A into B, lookup 1 turns a into A. a becomes B only where lookup 1 has an earlier stage
+../fonts/index-order.ttf;--features=ss01;U+0061;[gid27=0+600]
+../fonts/rvrn-first.ttf;;U+0061;[gid28=0+600]
+../fonts/rvrn-first.ttf;--features=-rvrn;U+0061;[gid1=0+600]
+../fonts/required-first.ttf;;U+0061;[gid28=0+600]
+../fonts/required-known.ttf;;U+0061;[gid27=0+600]
+../fonts/required-known.ttf;--features=-liga;U+0061;[gid28=0+600]
+../fonts/user-last.ttf;--features=ss01 --script=khmr;U+0915;[gid28=0+600]
+../fonts/user-last.ttf;--features=ss01 --script=latn;U+0915;[gid27=0+600]
+# One lookup under two features, of which one stays within syllables: the first tag of the two decides
+../fonts/shared-pres-zzzz.ttf;--script=deva;U+0915,U+0915;[gid1=0+600|gid1=1+600]
+../fonts/shared-calt-pres.ttf;--script=deva;U+0915,U+0915;[gid9=0+600]
+../fonts/shared-abvs-calt.ttf;--script=deva;U+0915,U+0915;[gid1=0+600|gid1=1+600]
+../fonts/shared-pres-rclt.ttf;--script=deva;U+0915,U+0915;[gid1=0+600|gid1=1+600]
+../fonts/shared-required-pres.ttf;--script=deva;U+0915,U+0915;[gid9=0+600]
+# run.md, Default ignorables
+# A GPOS lookup moves every glyph by 11, 22 and widens it by 33. The hidden glyph keeps only the 22
+../fonts/ignorable-moved.ttf;;U+0061,U+200D,U+0061;[gid1=0@11,22+633|gid53=0@0,22+0|gid1=2@11,22+633]
+# run.md, Who positions, and the advances of marks
+# A GPOS with no script at all, and one that is malformed
+../fonts/gpos-empty.ttf;;U+0061,U+0301;[gid1=0+600|gid55=0+0]
+../fonts/gpos-bad.ttf;;U+0061,U+0301;[gid1=0+600|gid55=0@-450,-19+0]
+# A kern table with a state machine leaves the advances of marks, one with pairs does not
+../fonts/kern-pairs.ttf;;U+0061,U+0301,U+0062;[gid1=0+575|gid55=0@-425,-19+0|gid2=2@-25,0+575]
+../fonts/kern-pairs.ttf;--unicodes-before=U+0020;U+0301,U+0061;[gid55=0@-300,0+0|gid1=1+600]
+# A kern table that moves glyphs across the line: marks lose their advance and are neither shifted nor placed
+../fonts/kern-cross.ttf;;U+0061,U+0301,U+0061,U+0062;[gid1=0+600|gid55=0+0|gid1=2+600|gid2=3@0,-50+600]
+../fonts/kern-cross.ttf;--script=hebr;U+0061,U+0301,U+0061,U+0062;[gid2=3+600|gid1=2+600|gid55=0+0|gid1=0+600]
+../fonts/kern-cross.ttf;--features=-kern;U+0061,U+0301,U+0061,U+0062;[gid1=0+600|gid55=0+0|gid1=2+600|gid2=3+600]
+# GPOS with kern for DFLT, and with hebr that has none, beside a kern table
+../fonts/gpos-kern.ttf;;U+0061,U+0062;[gid1=0+607|gid2=1+600]
+../fonts/gpos-kern.ttf;--features=-kern;U+0061,U+0062;[gid1=0+600|gid2=1+600]
+../fonts/gpos-kern.ttf;--script=hebr;U+0062,U+0061;[gid1=1+575|gid2=0@-25,0+575]
+# run.md, Fallback positions of marks
+# A ligature of a, b and c that skips marks, in a font without GPOS
+../fonts/ligature-marks.ttf;;U+0061,U+0301,U+0062,U+0063;[gid4=0+600|gid55=0@-650,-19+0]
+../fonts/ligature-marks.ttf;;U+0061,U+0062,U+0301,U+0063;[gid4=0+600|gid55=0@-450,-19+0]
+../fonts/ligature-marks.ttf;;U+0061,U+0062,U+0063,U+0301;[gid4=0+600|gid55=0@-250,-19+0]
+../fonts/ligature-marks.ttf;--script=hebr;U+0061,U+0301,U+0062,U+0063;[gid55=0@350,-19+0|gid4=0+600]
+../fonts/ligature-marks.ttf;--script=hebr;U+0061,U+0062,U+0063,U+0301;[gid55=0@-50,-19+0|gid4=0+600]
+# Marks before any letter: a hidden glyph becomes their base
+../fonts/kern-pairs.ttf;;U+200D,U+0301,U+0061;[gid53=0+0|gid55=0@50,-119+0|gid1=2+600]
+../fonts/kern-pairs.ttf;--unicodes-before=U+0020;U+0301,U+200D,U+0301;[gid55=0@-300,0+0|gid53=0+0|gid55=0@50,-119+0]
+../fonts/kern-pairs.ttf;;U+0061,U+200D,U+0301;[gid1=0+600|gid53=0+0|gid55=0@-450,-19+0]
+# A mark with an empty outline, and a font without outlines
+../fonts/mark-empty.ttf;;U+0061,U+0301,U+0062;[gid1=0+600|gid55=0@-300,562+0|gid2=2+600]
+../fonts/mark-empty.ttf;--script=hebr;U+0061,U+0301,U+0062;[gid2=2+600|gid55=0@300,562+0|gid1=0+600]
+../fonts/no-loca.ttf;;U+0061,U+0301,U+0062;[gid1=0+600|gid55=0@-300,0+0|gid2=2+600]
+../fonts/no-loca.ttf;--script=hebr;U+0061,U+0301,U+0062;[gid2=2+600|gid55=0+0|gid1=0+600]

@@ -1,0 +1,55 @@
+# [MN1] every lookup format; an unlisted glyph stays, 0xFFFF deletes
+../fonts/plain-format-0.ttf;;U+0061,U+0062,U+0063,U+0064;[a=0+510|x1=1+690|x2=2+700|d=3+540]
+../fonts/plain-format-2.ttf;;U+0061,U+0062,U+0063,U+0064;[a=0+510|x1=1+690|x2=2+700|d=3+540]
+../fonts/plain-format-4.ttf;;U+0061,U+0062,U+0063,U+0064;[a=0+510|x1=1+690|x2=2+700|d=3+540]
+../fonts/plain-format-6.ttf;;U+0061,U+0062,U+0063,U+0064;[a=0+510|x1=1+690|x2=2+700|d=3+540]
+../fonts/plain-format-8.ttf;;U+0061,U+0062,U+0063,U+0064;[a=0+510|x1=1+690|x2=2+700|d=3+540]
+../fonts/plain-format-10.ttf;;U+0061,U+0062,U+0063,U+0064;[a=0+510|b=1+520|c=2+530|d=3+540]
+# [S8] a value of 0 is glyph 0: a noncontextual and a contextual subtable, a ligature, a list to insert
+../fonts/plain-zero.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|.notdef=1+500|c=2+530]
+../fonts/plain-zero-contextual.ttf;--show-flags;U+0061,U+0062;[a=0+510|.notdef=1+500#1]
+../fonts/plain-zero-ligature.ttf;--show-flags;U+0061,U+0062;[.notdef=0+500]
+../fonts/plain-zero-insertion.ttf;--show-flags;U+0061,U+0062;[a=0+510|.notdef=0+500|b=1+520]
+# [C1] with glyph classes in GDEF the new glyph's class counts, here a mark; without them the old one's
+../fonts/plain-class.ttf;;U+0062,U+0061;[b=0+520|x1=1+0]
+../fonts/plain-class-none.ttf;;U+0062,U+0061;[b=0+520|x1=1+690]
+../fonts/plain-class-none.ttf;;U+0062,U+0301;[b=0+520|x2=0@-610,582+0]
+# [D1] where the cluster of a deleted glyph goes
+../fonts/plain-delete.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|c=2+530]
+../fonts/plain-delete.ttf;--show-flags;U+0062,U+0061,U+0063;[a=0+510|c=2+530]
+../fonts/plain-delete.ttf;--show-flags;U+0062,U+0062,U+0061,U+0063;[a=0+510|c=3+530]
+../fonts/plain-delete.ttf;--show-flags;U+0061,U+0062;[a=0+510]
+../fonts/plain-delete.ttf;--show-flags;U+0062;[]
+../fonts/plain-delete.ttf;--show-flags;U+0062,U+0062;[]
+# FæType's own: a glyph that `morx` deleted belongs to no group of marks, and flags none
+../fonts/plain-delete.ttf;--show-flags;U+05D0,U+05D1,U+05D2;[gimel=1+770|alef=0+750]
+../fonts/plain-delete.ttf;--show-flags;U+05D1,U+05D0,U+05D2;[gimel=2+770|alef=0+750]
+../fonts/plain-delete.ttf;--show-flags;U+05D0,U+05D2,U+05D1;[gimel=1+770|alef=0+750]
+# [D1] with GPOS in use the glyphs leave before positioning, in the text's order
+../fonts/plain-delete-gpos.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|c=2+537]
+../fonts/plain-delete-gpos.ttf;--show-flags;U+0062,U+0061,U+0063;[a=0+510|c=2+537]
+../fonts/plain-delete-gpos.ttf;--show-flags;U+05D0,U+05D1,U+05D2;[gimel=2+770|alef=0+750]
+../fonts/plain-delete-gpos.ttf;--show-flags;U+05D1,U+05D0,U+05D2;[gimel=2+770|alef=0+750]
+# [D2] without GPOS in use the glyphs leave after positioning: a deleted glyph parts the pair for kerx and kern
+../fonts/plain-delete-kerx.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|c=2+530]
+../fonts/plain-delete-kern.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|c=2+530]
+../fonts/plain-delete-gpos-kern.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+525|c=2@15,0+552#1]
+# [D2] a deleted place is still a mark or hidden when its character was: kern goes past it. With glyph classes a deleted mark is no mark
+../fonts/plain-delete-kern-marks.ttf;--show-flags;U+0061,U+0301,U+0063;[a=0+525|c=2@15,0+545#1]
+../fonts/plain-delete-kern-marks.ttf;--show-flags;U+0061,U+200D,U+0063;[a=0+525|c=2@15,0+545#1]
+../fonts/plain-delete-kern-classes.ttf;--show-flags;U+0061,U+0301,U+0063;[a=0+510|c=2+530]
+../fonts/plain-delete-kern-classes.ttf;--show-flags;U+0061,U+200D,U+0063;[a=0+525|c=2@15,0+545#1]
+# [D2] marks are placed by outlines when the deleted glyphs have left
+../fonts/plain-delete-seat.ttf;--show-flags;U+0061,U+0062,U+0301;[a=0+510|acute=1@-390,572+0#1]
+../fonts/plain-delete-seat.ttf;--show-flags;U+0061,U+0301;[a=0+510|acute=0@-390,572+0]
+../fonts/plain-delete-seat.ttf;--show-flags;U+0062,U+0301;[acute=0+0]
+../fonts/plain-delete-seat.ttf;--show-flags;U+0061,U+05B4,U+0301;[a=0+510|acute=0@-390,572+0]
+# [D3] a deleted place stays deleted, whatever a later subtable writes there or copies from there
+../fonts/plain-delete-revive.ttf;--show-flags;U+0063,U+0061,U+0062;[c=0+530|x2=2+700#1]
+# [D3] the same for a ligature whose first component was deleted
+../fonts/plain-delete-ligature.ttf;--show-flags;U+0063,U+0061,U+0062;[c=0+530]
+# [D4] a default ignorable stays hidden when morx replaces it, and so does what is inserted beside it
+../fonts/plain-ignorable.ttf;--show-flags;U+0061,U+200D,U+0062;[a=0+510|space=0+0|b=2+520]
+../fonts/plain-ignorable-insert.ttf;--show-flags;U+0061,U+200D,U+0062;[a=0+510|space=0+0|space=0+0|b=2+520]
+# [D4] a ligature hides or shows with its first component
+../fonts/plain-ignorable-ligature.ttf;--show-flags;U+0061,U+200D,U+0062;[x1=0+690|b=2+520]

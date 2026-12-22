@@ -34,6 +34,7 @@ use super::overlap::Sweep;
 use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
 use super::shape::accel::Layout;
 use super::shape::tag::script_tags;
+use super::shaper::Kept;
 use super::strips::{self, Tiling};
 use super::tables::base::{self, BaseTable, Baseline, Baselines};
 use super::tables::cff::Cff;
@@ -107,6 +108,8 @@ pub struct Face {
     state: AtomicU8,
     /// What shaping prepares for the face, on its first run.
     layout: OnceLock<Layout>,
+    /// What the shaper keeps for the face, from its first run on.
+    shaping: OnceLock<Kept>,
     /// Where a valid `MATH` table lies, found on the first math read.
     math: OnceLock<Option<Range<usize>>>,
     /// Where a valid `BASE` table lies, found on its first read.
@@ -314,6 +317,7 @@ impl Face {
             strain: Default::default(),
             state: AtomicU8::new(OK),
             layout: OnceLock::new(),
+            shaping: OnceLock::new(),
             math: OnceLock::new(),
             base: OnceLock::new(),
             svg: OnceLock::new(),
@@ -337,6 +341,12 @@ impl Face {
     /// once.
     pub fn layout(&self) -> &Layout {
         self.layout.get_or_init(|| Layout::new(&self.font()))
+    }
+
+    /// What the shaper keeps for the face, with its tables checked on the first
+    /// call. O(lookups + bytes of the tables) once.
+    pub(crate) fn shaping(&self) -> &Kept {
+        self.shaping.get_or_init(|| Kept::new(&self.font()))
     }
 
     /// The face's SVG-in-OpenType documents, each parsed on the first

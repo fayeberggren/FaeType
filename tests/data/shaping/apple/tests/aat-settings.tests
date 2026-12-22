@@ -1,0 +1,4 @@
+# [F7] without a caller's features only the default flags count
+../fonts/settings.ttf;;U+0061,U+0062,U+0063;[x1=0+690|b=1+520|c=2+530]
+# [F9] several chains: each has its own flags, and all run in order
+../fonts/settings-chains.ttf;;U+0061,U+0062;[x1=0+690|x1=1+690]

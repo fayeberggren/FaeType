@@ -1,0 +1,36 @@
+# run.md, Directions; Mirroring; The start of the text
+# Latin asked for right to left: graphemes in reverse, shaped left to right, so the mark follows its base and no ligature forms
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--direction=rtl;U+0042,U+0327,U+0301,U+0066,U+0069,U+0028;[parenright=5+339|i=4+305|f=3+387|B=0+672|uni0327=0@-333,0+0|acutecomb=0@-73,168+0]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--direction=ltr;U+0042,U+0327,U+0301,U+0066,U+0069,U+0028;[B=0+672|uni0327=0@-333,0+0|acutecomb=0@-73,168+0|fi=3+692|parenleft=5+339]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--direction=rtl;U+0041,U+0056,U+0054;[T=2+579|V=1+610|A=0+690]
+# Hebrew asked for left to right: shaped right to left, unless digits and no letters
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/e39391c77a6321c2ac7a2d644de0396470cd4bfe.ttf;--script=hebr --direction=ltr;U+0041,U+0056,U+0078,U+0327;[A=0+701|V=1@-40,0+703|uni0327=2@537,-11+0|x=2+519]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/e39391c77a6321c2ac7a2d644de0396470cd4bfe.ttf;--script=hebr --direction=rtl;U+0041,U+0056,U+0078,U+0327;[uni0327=2@537,-11+0|x=2+519|V=1+703|A=0@-40,0+701]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hebr --direction=ltr --unicodes-before=U+0020;U+0301,U+0302,U+0028;[uni0302=0@169,392+0|acutecomb=0@357,170+0|parenleft=2+339]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hebr --direction=ltr;U+0031,U+2044,U+0032;[one.numr=0+379|fraction=1+130|two.dnom=2+379]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hebr --direction=ltr;U+0061,U+0031,U+2044,U+0032;[a=0+604|one.dnom=1+379|fraction=2+130|two.dnom=3+379]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hebr --direction=ltr;U+0031,U+0301;[one=0+572|acutecomb=0@-98,170+0]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hebr --direction=ltr;U+002E,U+0301;[acutecomb=0@330,-196+0|period=0+285]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hebr --direction=ltr;U+1F1E6,U+0301;[.notdef=0+600|acutecomb=0@-112,170+0]
+# Old Italic and Runic have no direction of their own
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=runr --direction=rtl;U+0066,U+0069;[fi=0+692]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=latn --direction=rtl;U+0066,U+0069;[i=1+305|f=0+387]
+# A mark at the start of the text gets a dotted circle, in its cluster
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--bot;U+0301,U+0041;[uni25CC=0+594|acutecomb=0@-39,-6+0|A=1+690]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--bot;U+0301,U+0302,U+0041;[uni25CC=0+594|acutecomb=0@-39,-6+0|uni0302=0@-298,213+0|A=2+690]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--bot --direction=rtl;U+0301,U+0302,U+0041;[A=2+690|uni25CC=0+594|acutecomb=0@-39,-6+0|uni0302=0@-298,213+0]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--bot --unicodes-before=U+0041;U+0301,U+0041;[acutecomb=0+0|A=1+690]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--bot;U+200D,U+0301;[space=0+0|acutecomb=0+0]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--bot;U+FE00,U+0041;[uni25CC=0+594|space=0+0|A=1+690]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--bot;U+0488;[uni25CC=0+594|uni0488=0@-297,-6+0]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/e39391c77a6321c2ac7a2d644de0396470cd4bfe.ttf;--bot;U+0301,U+0041;[acutecomb=0+0|A=1+741]
+# Joining sees five characters on each side, marks included
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/65984dfce552a785f564422aadf4715fa07795ad.ttf;--unicodes-before=U+0628,U+064E,U+064E,U+064E,U+064E;U+0628;[uniFE90=0+821]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/65984dfce552a785f564422aadf4715fa07795ad.ttf;--unicodes-before=U+0628,U+064E,U+064E,U+064E,U+064E,U+064E;U+0628;[uni0628=0+778]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/65984dfce552a785f564422aadf4715fa07795ad.ttf;--unicodes-after=U+064E,U+064E,U+064E,U+064E,U+0628;U+0628;[uniFE91=0+301]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/65984dfce552a785f564422aadf4715fa07795ad.ttf;--unicodes-after=U+064E,U+064E,U+064E,U+064E,U+064E,U+0628;U+0628;[uni0628=0+778]
+# First clusters: regional indicators pair up side by side, a ZWJ binds only what is before it and a pictograph after it, a ZWNJ and a line feed bind to nothing
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/AdobeBlank2.ttf;--no-glyph-names --no-positions;U+0041,U+1F1E6,U+1F1E6,U+1F1E6,U+0301,U+1F1E6;[1=0|1=1|1=1|1=3|1=3|1=5]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/AdobeBlank2.ttf;--no-glyph-names --no-positions;U+0041,U+200D,U+2B50,U+200D,U+0041;[1=0|1=0|1=0|1=0|1=4]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/AdobeBlank2.ttf;--single-par --no-glyph-names --no-positions;U+0041,U+200C,U+0301,U+000D,U+000A;[1=0|1=1|1=1|1=3|1=4]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/AdobeBlank2.ttf;--no-glyph-names --no-positions;U+0041,U+1F3FB,U+FF9E,U+E0020,U+0903;[1=0|1=0|1=0|1=0|1=0]

@@ -1,0 +1,12 @@
+# run.md, Thai and Lao
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=laoo;U+0E81,U+0EB3;[gid130=0+1000|gid206=0@-1000,0+0|gid179=0+1000]
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=laoo;U+0E81,U+0EC8,U+0EB3;[gid130=0+1000|gid206=0@-1000,0+0|gid201=0@-1000,0+0|gid179=0+1000]
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=laoo;U+0E81,U+0EB4,U+0EC8,U+0EB3;[gid130=0+1000|gid206=0@-1000,0+0|gid181=0@-1000,0+0|gid201=0@-1000,0+0|gid179=0+1000]
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=laoo;U+0EB3;[gid206=0@-1000,0+0|gid179=0+1000]
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=laoo --unicodes-before=U+0020;U+0EC8,U+0EB3;[gid206=0@-1000,0+0|gid201=0@-1000,0+0|gid179=0+1000]
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=laoo;U+0E81,U+0EB3,U+0EC8;[gid130=0+1000|gid206=0@-1000,0+0|gid179=0+1000|gid201=0@-1000,0+0]
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=laoo;U+0E81,U+0EB8,U+0EB3;[gid130=0+1000|gid185=0@-1000,0+0|gid206=0@-1000,0+0|gid179=0+1000]
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=laoo;U+0E81,U+0EB3,U+0EB3;[gid130=0+1000|gid206=0@-1000,0+0|gid179=0+1000|gid206=0@-1000,0+0|gid179=0+1000]
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=laoo;U+0E81,U+0E48,U+0EB3;[gid130=0+1000|gid206=0@-1000,0+0|gid73=0@-1000,0+0|gid179=0+1000]
+# Only the Thai shaper splits SARA AM
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=latn;U+0E81,U+0EB3;[gid130=0+1000|gid180=1+1000]

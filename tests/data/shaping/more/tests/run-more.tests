@@ -1,0 +1,61 @@
+# Languages: a second subtag of three letters counts in place of the first
+../fonts/languages.ttf;--no-positions --language=zh-hak;U+0061;[x4=0]
+../fonts/languages.ttf;--no-positions --language=zh-yue;U+0061;[x3=0]
+../fonts/languages.ttf;--no-positions --language=abcd-hak;U+0061;[x4=0]
+../fonts/languages.ttf;--no-positions --language=en-kor;U+0061;[x2=0]
+../fonts/languages.ttf;--no-positions --language=en-aba;U+0061;[x0=0]
+../fonts/languages.ttf;--no-positions --language=en-1ab;U+0061;[x1=0]
+../fonts/languages.ttf;--no-positions --language=en-us-yue;U+0061;[x1=0]
+../fonts/languages.ttf;--no-positions --language=en-u-kor;U+0061;[x1=0]
+../fonts/languages.ttf;--no-positions --language=qqqq;U+0061;[x0=0]
+../fonts/languages.ttf;--no-positions --language=q;U+0061;[x0=0]
+# Stages: the Default, Hebrew, Thai and Hangul shapers have one stage after rvrn, Arabic more
+../fonts/one-stage.ttf;--no-positions --script=latn;U+0061,U+0063;[x1=0|x1=1]
+../fonts/one-stage.ttf;--no-positions --script=hebr;U+0061,U+0063;[x1=1|x1=0]
+../fonts/one-stage.ttf;--no-positions --script=thai;U+0061,U+0063;[x1=0|x1=1]
+../fonts/one-stage.ttf;--no-positions --script=hang;U+0061,U+0063;[x1=0|x1=1]
+../fonts/one-stage.ttf;--no-positions --script=arab;U+0061,U+0063;[x2=1|x2=0]
+# What a caller asks for: a range for calt reaches Hangul letters, the whole run does not
+../fonts/hangul-calt.ttf;--no-positions;U+1100,U+1161,U+1100;[x3=0|u1161=0|u1100=2]
+../fonts/hangul-calt.ttf;--no-positions --features=calt;U+1100,U+1161,U+1100;[x3=0|u1161=0|u1100=2]
+../fonts/hangul-calt.ttf;--no-positions --features=calt[0:2];U+1100,U+1161,U+1100;[x1=0|x2=0|u1100=2]
+../fonts/hangul-calt.ttf;--no-positions --features=calt[1:3];U+1100,U+1161,U+1100;[x3=0|u1161=0|x1=2]
+# Hangul: a letter outside a syllable has no feature
+../fonts/hangul-calt.ttf;--no-positions;U+1100,U+1100,U+1161;[u1100=0|x3=1|u1161=1]
+# Values: one past the list of alternates changes nothing
+../fonts/alternates.ttf;--no-positions --features=salt=1;U+0061;[x1=0]
+../fonts/alternates.ttf;--no-positions --features=salt=3;U+0061;[x3=0]
+../fonts/alternates.ttf;--no-positions --features=salt=4;U+0061;[a=0]
+../fonts/alternates.ttf;--no-positions --features=salt=256;U+0061;[a=0]
+# FæType's own: a value is any number
+../fonts/alternates.ttf;--no-positions --features=salt=257;U+0061;[a=0]
+# FæType's own: a value is any number
+../fonts/alternates.ttf;--no-positions --features=salt=1000193;U+0061;[a=0]
+# Room: 33 features that differ from glyph to glyph; the one named last is off
+# FæType's own: 32 find room
+../fonts/features-33.ttf;--no-positions --features=f001[0:1]=1,f002[1:2]=1,f003[2:3]=1,f004[3:4]=1,f005[4:5]=1,f006[5:6]=1,f007[6:7]=1,f008[7:8]=1,f009[8:9]=1,f010[9:10]=1,f011[10:11]=1,f012[11:12]=1,f013[12:13]=1,f014[13:14]=1,f015[14:15]=1,f016[15:16]=1,f017[16:17]=1,f018[17:18]=1,f019[18:19]=1,f020[19:20]=1,f021[20:21]=1,f022[21:22]=1,f023[22:23]=1,f024[23:24]=1,f025[24:25]=1,f026[25:26]=1,f027[26:27]=1,f028[27:28]=1,f029[28:29]=1,f030[29:30]=1,f031[30:31]=1,f032[31:32]=1,f033[32:33]=1;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061;[x1=0|x1=1|x1=2|x1=3|x1=4|x1=5|x1=6|x1=7|x1=8|x1=9|x1=10|x1=11|x1=12|x1=13|x1=14|x1=15|x1=16|x1=17|x1=18|x1=19|x1=20|x1=21|x1=22|x1=23|x1=24|x1=25|x1=26|x1=27|x1=28|x1=29|x1=30|x1=31|a=32]
+# Order of marks: classes 14, 16, 19, 21, 23, 30 to 33, 130 and 132
+../fonts/letters.ttf;--no-positions;U+0061,U+05B4,U+05B6;[a=0|u05B6=0|u05B4=0]
+../fonts/letters.ttf;--no-positions;U+0061,U+05B9,U+05BF,U+05BC;[a=0|u05BC=0|u05BF=0|u05B9=0]
+../fonts/letters.ttf;--no-positions;U+0061,U+0650,U+064F,U+064E,U+0651;[a=0|u0651=0|u064E=0|u064F=0|u0650=0]
+../fonts/letters.ttf;--no-positions;U+0061,U+0F72,U+0F74;[a=0|u0F74=0|u0F72=0]
+# Fallback positions of marks: classes 202, 214 and 23, centred and touching
+../fonts/letters.ttf;;U+0061,U+0327;[a=0+510|u0327=0@-1015,-500+0]
+../fonts/letters.ttf;;U+0061,U+1DCE;[a=0+510|u1DCE=0@-1005,500+0]
+../fonts/letters.ttf;;U+0061,U+05BF;[a=0+510|u05BF=0@-805,500+0]
+# Tone marks: one with an advance goes before the syllable, one without stays behind
+../fonts/letters.ttf;--no-positions;U+1100,U+1161,U+302E;[u302E=0|u1100=0|u1161=0]
+../fonts/letters.ttf;--no-positions --script=hang;U+0061,U+302E;[a=0|u302E=0|dotted=0]
+../fonts/letters-narrow.ttf;--no-positions;U+1100,U+1161,U+302E;[u1100=0|u1161=0|u302E=0]
+../fonts/letters-narrow.ttf;--no-positions --script=hang;U+0061,U+302E;[a=0|dotted=0|u302E=0]
+# Thai: the NIKHAHIT goes before the marks above the letter, and stops at one below
+../fonts/letters-narrow.ttf;--no-positions --script=thai;U+0E01,U+0E48,U+0E33;[u0E01=0|u0E4D=0|u0E48=0|u0E32=0]
+../fonts/letters-narrow.ttf;--no-positions --script=thai;U+0E01,U+0E38,U+0E48,U+0E33;[u0E01=0|u0E38=0|u0E4D=0|u0E48=0|u0E32=0]
+../fonts/letters-narrow.ttf;--no-positions --script=thai;U+0E33;[u0E4D=0|u0E32=0]
+../fonts/letters-narrow.ttf;--no-positions --script=thai;U+0061,U+0062,U+0E33;[a=0|b=1|u0E4D=1|u0E32=1]
+# The result: a glyph whose cluster joining lowers loses its own flag
+../fonts/flag-lowered.ttf;--no-positions --show-flags --features=ss01;U+0061,U+006D,U+0062;[a=0|m=1#1|b=2]
+../fonts/flag-lowered.ttf;--no-positions --show-flags --features=ss01,ss02;U+0061,U+006D,U+0062;[x1=0|m=0]
+# The cluster of a removed glyph: it lends its flag along, in a font without a space
+../fonts/flag-lent.ttf;--no-positions --show-flags;U+10900,U+200C,U+10901;[bet=1|alf=0]
+../fonts/flag-lent.ttf;--no-positions --show-flags --features=ss01;U+10900,U+200C,U+10901;[bet=1#1|x1=0]

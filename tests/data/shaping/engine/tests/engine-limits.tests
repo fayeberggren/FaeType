@@ -1,0 +1,9 @@
+# [W3] the budget is spent in a lookup that replaced: that stays, and no later lookup runs, of GPOS either
+../fonts/spent-in-place.ttf;--show-flags --features=ss01,ss02;U+0062,U+0061,U+0062;[b=0+520|x1=1+780|b=2+520]
+../fonts/spent-in-place.ttf;--show-flags --features=ss02;U+0062,U+0061,U+0062;[x3=0+1800|a=1+1510|x3=2+1800]
+# [W3] the same while positioning
+../fonts/spent-positions.ttf;--show-flags --features=ss01,ss02;U+0062,U+0061,U+0062;[b=0+520|a=1+610|b=2+520]
+../fonts/spent-positions.ttf;--show-flags --features=ss02;U+0062,U+0061,U+0062;[b=0+1520|a=1+1510|b=2+1520]
+# [N9] a lookup that calls itself without end keeps no other from positioning
+# FæType's own: the call past the last level does nothing, and the run goes on (N9)
+../fonts/nested-endless-positions.ttf;--show-flags --features=ss01;U+0061,U+0062;[a=0+610|b=1+620]

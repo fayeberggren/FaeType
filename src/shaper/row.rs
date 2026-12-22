@@ -482,16 +482,6 @@ impl<'a> Row<'a> {
         self.slice(0..self.len()).reverse();
     }
 
-    /// Turns the order of the clusters round and leaves each as it is inside,
-    /// for a run asked for against its script. O(glyphs).
-    pub fn turn_clusters(&mut self) {
-        self.turn();
-        let same = |a: &Record, b: &Record| a.cluster == b.cluster;
-        for cluster in self.slice(0..self.len()).chunk_by_mut(same) {
-            cluster.reverse();
-        }
-    }
-
     /// Charges an edit of `records` and forgets what one can change.
     fn edit(&mut self, records: usize) {
         self.work.charge(records);
@@ -1175,16 +1165,11 @@ mod tests {
     }
 
     #[test]
-    fn a_row_turns_whole_or_by_its_clusters() {
+    fn a_row_turns_round() {
         let work = Work::of_run(9);
         let mut row = with_gap(&records("ambnoc"), 2, 3, &work);
-        for (place, cluster) in [0, 0, 2, 2, 2, 5].into_iter().enumerate() {
-            row.record(place).cluster = cluster;
-        }
-        row.turn_clusters();
-        assert_eq!(shown(&row), "c5 b2 n2 o2 a0 m0");
         row.turn();
-        assert_eq!(shown(&row), "m0 a0 o2 n2 b2 c5");
+        assert_eq!(shown(&row), "c5 o4 n3 b2 m1 a0");
     }
 
     #[test]
@@ -1474,11 +1459,6 @@ mod tests {
         fn bit(&mut self, bits: &[u8]) -> u8 {
             let at = self.below(2 * bits.len());
             bits.get(at).copied().unwrap_or(0)
-        }
-
-        fn range(&mut self, length: usize, longest: usize) -> Range<Place> {
-            let start = self.below(length + 1);
-            start..length.min(start + self.below(longest + 1))
         }
 
         fn record(&mut self, cluster: usize) -> Record {

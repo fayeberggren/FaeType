@@ -1,0 +1,15 @@
+# [G1] language records follow the run's language, without feat
+../fonts/language.ttf;--language=tr;U+0061,U+0062,U+0063,U+0064;[x1=0+690|b=1+520|c=2+530|d=3+540]
+../fonts/language.ttf;--language=tr-CY;U+0061,U+0062,U+0063,U+0064;[x1=0+690|b=1+520|c=2+530|d=3+540]
+../fonts/language.ttf;--language=trv;U+0061,U+0062,U+0063,U+0064;[a=0+510|b=1+520|c=2+530|d=3+540]
+../fonts/language.ttf;--language=en-US;U+0061,U+0062,U+0063,U+0064;[a=0+510|x2=1+700|c=2+530|d=3+540]
+../fonts/language.ttf;--language=en-us-posix;U+0061,U+0062,U+0063,U+0064;[a=0+510|x2=1+700|c=2+530|d=3+540]
+../fonts/language.ttf;--language=en;U+0061,U+0062,U+0063,U+0064;[a=0+510|b=1+520|c=2+530|d=3+540]
+../fonts/language.ttf;--language=zh-Hant-TW;U+0061,U+0062,U+0063,U+0064;[a=0+510|b=1+520|x3=2+710|d=3+540]
+../fonts/language.ttf;--language=zh;U+0061,U+0062,U+0063,U+0064;[a=0+510|b=1+520|c=2+530|d=3+540]
+# FæType's own: a tag of any length is compared whole (G1)
+../fonts/language-long.ttf;--language=ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss;U+0061;[x1=0+690]
+../fonts/language-long.ttf;--language=sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss;U+0061;[a=0+510]
+# [G2] a record past the list or with an empty tag does not hold for a run with a language
+../fonts/language-past.ttf;--language=tr;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/language-none.ttf;--language=tr;U+0061,U+0062;[a=0+510|b=1+520]

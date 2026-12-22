@@ -78,6 +78,13 @@ fn characters(text: &str, recipe: &Recipe) -> Vec<Record> {
     characters
 }
 
+/// Whether the character of `code` isn't drawn: Unicode calls it default
+/// ignorable, and it isn't one of the eight that show all the same.
+pub fn is_default_ignorable(code: u32) -> bool {
+    let hides = |c| props::get(c).default_ignorable && hidden_as(c) != 0;
+    char::from_u32(code).is_some_and(hides)
+}
+
 /// What a default-ignorable character is hidden as, a bit of [`hidden`], or 0 if
 /// it is drawn all the same (`run.md`, Default ignorables).
 fn hidden_as(character: char) -> u8 {

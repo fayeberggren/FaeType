@@ -243,12 +243,19 @@ impl Bounds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaper::stage::{Stage, tables};
+    use crate::face::FaceInstance;
+    use crate::shaper::Work;
+    use crate::shaper::boxes::{classes, font, shaped, shaped_within, tables};
 
     /// Each text and what comes of it, as `hb-shape` prints it for this font.
-    fn check(stage: &Stage, cases: &[(&str, &str)]) {
+    fn check(font: &FaceInstance, cases: &[(&str, &str)]) {
         for (text, glyphs) in cases {
-            assert_eq!(stage.shape(text), *glyphs, "{}", text.escape_unicode());
+            assert_eq!(
+                shaped(font, text, &[]),
+                *glyphs,
+                "{}",
+                text.escape_unicode()
+            );
         }
     }
 
@@ -280,7 +287,7 @@ mod tests {
                 "a=0+510|acute=0@-690,562+0|circle=0+900|grave=0@-1595,1124+0",
             ),
         ];
-        check(&Stage::new(tables(&[])), &cases);
+        check(&font(tables(&[])), &cases);
     }
 
     #[test]
@@ -327,7 +334,7 @@ mod tests {
             ),
             ("\u{10900}\u{360}", "double=0@-198,-19+0|alf=0+500"),
         ];
-        check(&Stage::new(tables(&boxes)), &cases);
+        check(&font(tables(&boxes)), &cases);
     }
 
     #[test]
@@ -339,7 +346,7 @@ mod tests {
             ("\u{34F}\u{301}", "space=0+0|acute=0@-870,0+0"),
             ("\u{20DD}\u{301}", "circle=0+900|acute=0@-870,0+0"),
         ];
-        check(&Stage::new(tables(&[])), &cases);
+        check(&font(tables(&[])), &cases);
     }
 
     #[test]
@@ -348,22 +355,21 @@ mod tests {
             "a\u{200C}\u{301}b",
             "a=0+510|space=1+0#1|acute=1@-690,562+0#1|b=3+520",
         )];
-        check(&Stage::new(tables(&[])), &cases);
+        check(&font(tables(&[])), &cases);
     }
 
     #[test]
     fn without_an_outline_for_the_base_the_marks_only_lose_their_advance() {
         let mut tables = tables(&[]);
         tables.retain(|(tag, _)| *tag != b"loca");
-        let mut stage = Stage::new(tables);
         let cases = [
             ("a\u{301}b", "a=0+510|acute=0@-870,0+0|b=2+520"),
             ("\u{10900}\u{301}", "acute=0+0|alf=0+960"),
         ];
-        check(&stage, &cases);
+        check(&font(tables.clone()), &cases);
         // Those too that `GDEF` has as no marks.
-        stage.marks = "m";
-        check(&stage, &cases);
+        tables.push(classes(&[('m', 3)]));
+        check(&font(tables), &cases);
     }
 
     #[test]
@@ -373,10 +379,11 @@ mod tests {
             ('\u{10900}', 599, [0, 0, 599, 500]),
             ('\u{301}', 0, [0, 0, 870, 500]),
         ];
-        let stage = Stage::new(tables(&boxes));
+        let font = font(tables(&boxes));
         let shape = |base: char, letters: &[u8]| {
-            let marks = "\u{301}".repeat(letters.len());
-            stage.shape_with(&format!("{base}{marks}"), "", |row| {
+            let text = format!("{base}{}", "\u{301}".repeat(letters.len()));
+            let work = Work::of_run(text.len());
+            shaped_within(&font, &text, &[], &work, |row| {
                 let home = |letter, letters| Home {
                     ligature: 1,
                     letter,
@@ -446,7 +453,7 @@ mod tests {
             ('\u{323}', 65_535, [-16_383, -16_383, 16_383, 16_383]),
         ];
         let text = format!("a{}", "\u{323}".repeat(70_000));
-        let glyphs = Stage::new(tables(&boxes)).shape(&text);
+        let glyphs = shaped(&font(tables(&boxes)), &text, &[]);
         assert!(glyphs.ends_with(",-2147483648+0"));
     }
 }

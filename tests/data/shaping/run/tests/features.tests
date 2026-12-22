@@ -1,0 +1,64 @@
+# run.md, Features
+# Ranges around a whole-run request: a range after it brings back every range of the tag, a last whole-run request drops them
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt[0:1]=1,salt=0,salt[2:3]=1;U+0061,U+0061,U+0061;[a.one=0+500|a=1+500|a.one=2+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt[0:1]=1,salt=2,salt[2:3]=1;U+0061,U+0061,U+0061;[a.one=0+500|a.two=1+500|a.one=2+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt[0:1]=1,salt=0;U+0061,U+0061,U+0061;[a=0+500|a=1+500|a=2+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt=0,salt[0:1]=1;U+0061,U+0061,U+0061;[a.one=0+500|a=1+500|a=2+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt[0:3]=1,salt[1:2]=0;U+0061,U+0061,U+0061;[a.one=0+500|a=1+500|a.one=2+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt[2:1]=1;U+0061,U+0061,U+0061;[a=0+500|a=1+500|a=2+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt[0:9]=1;U+0061,U+0061,U+0061;[a.one=0+500|a.one=1+500|a.one=2+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt[1:1]=1;U+0061,U+0061,U+0061;[a=0+500|a=1+500|a=2+500]
+# A value past the list of alternates changes nothing
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt=255;U+0061,U+0061,U+0061;[a=0+500|a=1+500|a=2+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt=256;U+0061,U+0061,U+0061;[a=0+500|a=1+500|a=2+500]
+# FæType's own: a value is any number
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt=257;U+0061,U+0061,U+0061;[a=0+500|a=1+500|a=2+500]
+# FæType's own: a value is any number
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=salt[0:1]=258,salt[1:2]=1;U+0061,U+0061,U+0061;[a=0+500|a.one=1+500|a=2+500]
+# A range selects by cluster: one that starts at a mark misses it, one over the base takes its mark along
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--features=smcp[0:1];U+0061,U+0301,U+0061;[aacute.sc=0+594|a=2+604]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--features=smcp[1:2];U+0061,U+0301,U+0061;[aacute=0+604|a=2+604]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--features=smcp[1:3];U+0061,U+0301,U+0061;[aacute=0+604|a.sc=2+594]
+# A glyph with the feature off does not take part in its ligature
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=liga[1:2]=0;U+0066,U+0069,U+0066,U+0069;[f=0+500|i=1+500|f_i=2+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--features=liga[0:1]=0;U+0066,U+0069,U+0066,U+0069;[f=0+500|i=1+500|f_i=2+500]
+# Many features with values: all find room
+# FæType's own: a feature that is on for the whole run with one value takes no room
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/0b6cf55cec832d21a1c1b32936132b64c76778be.ttf;--features=f000=2,f001=2,f002=2,f003=2,f004=2,f005=2,f006=2,f007=2,f008=2,f009=2,f010=2,f011=2,f012=2,f013=2,f014[0:20]=1,f015[0:20]=1;U+E000,U+E001,U+E002,U+E003,U+E004,U+E005,U+E006,U+E007,U+E008,U+E009,U+E00A,U+E00B,U+E00C,U+E00D,U+E00E,U+E00F,U+E010,U+E011,U+E012,U+E013,U+E014,U+E015,U+E016,U+E017,U+E018,U+E019,U+E01A;[b0=0+500|b1=1+500|b2=2+500|b3=3+500|b4=4+500|b5=5+500|b6=6+500|b7=7+500|b8=8+500|b9=9+500|b10=10+500|b11=11+500|b12=12+500|b13=13+500|b14=14+500|b15=15+500|a16=16+500|a17=17+500|a18=18+500|a19=19+500|a20=20+500|a21=21+500|a22=22+500|a23=23+500|a24=24+500|a25=25+500|a26=26+500]
+# FæType's own: 32 find room, whatever their values
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/0b6cf55cec832d21a1c1b32936132b64c76778be.ttf;--features=f000[0:27]=255,f001[0:27]=255,f002[0:27]=255,f003[0:27]=255,f014=1,f015[0:20]=1,f016[0:20]=1,f017[0:20]=1,f018[0:20]=1;U+E000,U+E001,U+E002,U+E003,U+E004,U+E005,U+E006,U+E007,U+E008,U+E009,U+E00A,U+E00B,U+E00C,U+E00D,U+E00E,U+E00F,U+E010,U+E011,U+E012,U+E013,U+E014,U+E015,U+E016,U+E017,U+E018,U+E019,U+E01A;[b0=0+500|b1=1+500|b2=2+500|b3=3+500|a4=4+500|a5=5+500|a6=6+500|a7=7+500|a8=8+500|a9=9+500|a10=10+500|a11=11+500|a12=12+500|a13=13+500|b14=14+500|b15=15+500|b16=16+500|b17=17+500|b18=18+500|a19=19+500|a20=20+500|a21=21+500|a22=22+500|a23=23+500|a24=24+500|a25=25+500|a26=26+500]
+# Indic and Khmer: liga stays off even when asked for
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--script=khmr;U+0066,U+0069;[f=0+500|i=1+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--script=khmr --features=liga;U+0066,U+0069;[f=0+500|i=1+500]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/8f0b8947e8c9bc0c11ac95d91654bd1b769e494a.ttf;--script=khmr --features=liga[0:2]=1;U+0066,U+0069;[f=0+500|i=1+500]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=deva;U+0066,U+0069;[f=0+387|i=1+305]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=deva --features=liga;U+0066,U+0069;[f=0+387|i=1+305]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=latn;U+0066,U+0069;[fi=0+692]
+# rtlm goes to every character of a right-to-left run that has no mirrored character in the font
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--direction=rtl;U+2140,U+0028;[parenright=1+339|summationDoubleStruck.mir=0+620]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--direction=ltr;U+2140,U+0028;[uni2140=0+620|parenleft=1+339]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--direction=ltr --features=rtlm;U+2140,U+0028;[summationDoubleStruck.mir=0+620|parenleft=1+339]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--direction=rtl --features=rtlm=0;U+2140,U+0028;[parenright=1+339|uni2140=0+620]
+# Fractions, with frac, numr and dnom in the font
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--show-flags;U+0031,U+0032,U+2044,U+0033,U+0034;[one.numr=0+379|two.numr=1+379#1|fraction=2+130#1|three.dnom=3+379#1|four.dnom=4+379#1]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--show-flags;U+0031,U+2044,U+0032,U+2044,U+0033;[one.numr=0+379|fraction=1+130#1|two.dnom=2+379#1|fraction=3+130#1|three.dnom=4+379#1]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--show-flags;U+0061,U+0031,U+2044,U+0032,U+0062;[a=0+604|one.numr=1+379|fraction=2+130#1|two.dnom=3+379#1|b=4+633]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--show-flags;U+0031,U+0301,U+2044,U+0033;[one=0+572|acutecomb=0+0|fraction=2+130|three=3+572]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--show-flags;U+0031,U+2044,U+200D,U+0033;[one=0+572|fraction=1+130|space=1+0|three=3+572]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--show-flags;U+00B2,U+2044,U+0033;[uni00B2=0+379|fraction=1+130|three=2+572]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--show-flags;U+0031,U+002F,U+0032;[one=0+572|slash=1+413|two=2+572]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--show-flags;U+2044,U+2044,U+0031;[fraction=0+130|fraction=1+130|one=2+572]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--features=-frac;U+0031,U+2044,U+0032;[one.numr=0+379|fraction=1+130|two.dnom=2+379]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--features=-numr;U+0031,U+2044,U+0032;[one.numr=0+379|fraction=1+130|two.dnom=2+379]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--features=-frac,-numr;U+0031,U+2044,U+0032;[one=0+572|fraction=1+130|two=2+572]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--direction=rtl;U+0031,U+0032,U+2044,U+0033;[three.numr=3+379|fraction=2+130|two.dnom=1+379|one.dnom=0+379]
+../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hebr --direction=rtl;U+0031,U+2044,U+0032;[two.dnom=2+379|fraction=1+130|one.dnom=0+379]
+# rand draws, and flags the whole run; a value that the caller gives picks that alternate
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/5bb74492f5e0ffa1fbb72e4c881be035120b6513.ttf;--no-glyph-names --show-flags;U+0054,U+0055,U+0056,U+0054;[5=0+560|7=1+602#1|10=2+602#1|4=3+560#1]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/5bb74492f5e0ffa1fbb72e4c881be035120b6513.ttf;--no-glyph-names --show-flags --features=rand=1;U+0054,U+0055,U+0056,U+0054;[4=0+560|7=1+602|10=2+602|4=3+560]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/5bb74492f5e0ffa1fbb72e4c881be035120b6513.ttf;--no-glyph-names --show-flags --features=rand[0:1]=0;U+0054,U+0055,U+0056,U+0054;[1=0+560|8=1+602#1|10=2+602#1|4=3+560#1]
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/5bb74492f5e0ffa1fbb72e4c881be035120b6513.ttf;--no-glyph-names --show-flags --features=rand[0:1]=2;U+0054,U+0055,U+0056,U+0054;[5=0+560|8=1+602#1|10=2+602#1|4=3+560#1]
+# FæType's own: a value is any number, and only the default draws
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/5bb74492f5e0ffa1fbb72e4c881be035120b6513.ttf;--no-glyph-names --show-flags --features=rand=255;U+0054,U+0055,U+0056,U+0054;[1=0+560|2=1+602|3=2+602|1=3+560]
+# A required feature stays on
+../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/a59fd13f1525a91cbe529c882e93d9d1fbb80463.ttf;--features=-test;U+0041,U+0042;[gid4=0+1366|gid4=0+1366|gid4=0+1366|gid4=0+1366|gid5=1+1366]

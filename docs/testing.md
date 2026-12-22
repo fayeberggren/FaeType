@@ -56,8 +56,8 @@ Every suite in `tests/`, and `regenerate.rs`, is its own program
 - When its data is absent, it prints `<suite>: not run: …`, naming the missing
   input, and exits with status 0. So a passing run without data shows "not run"
   rather than a pass count.
-- `tests/shaping.rs` also prints one `not run` line per exclusion reason, with
-  its count.
+- `tests/shaping.rs` and `tests/shaper.rs` also print one `not run` line per
+  exclusion reason, with its count.
 - `tests/font_fuzz.rs` always runs its seeds from `tests/fonts/`.
 
 ## Run the GPU kernels on a device
@@ -141,6 +141,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/svg_fuzz.rs` | SVG parsing, drawing, and lists of shapes on mutated documents from fixed seeds | `resvg` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools, and strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
 | `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
+| `tests/shaper.rs` | The same of `faetype::shaper`, also against the cases of `tests/data/shaping/`, and that a run cut before any cluster without `unsafe_to_break` gives the same glyphs | `harfbuzz`, `tests/data/shaping/` |
 | `tests/hostile/` | Shaping with fonts built in code to make it slow: the glyphs and, where the instruction counter opens, that a character retires no more instructions as the text grows or the font asks for more | None |
 | `tests/layout.rs` | Paragraph layout ([below](#layout)) | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
 | `tests/simd.rs` | Every SIMD kernel that the CPU runs against the scalar reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
@@ -334,7 +335,7 @@ Third-party material that FæType contains is listed with its licence in
 | `tests/fonts/ComicNeue-Regular.ttf`, `ComicNeue-Bold.ttf` | Comic Neue, the same | OFL 1.1 (`tests/fonts/ComicNeue-OFL.txt`) |
 | `tests/data/pngsuite-rgba.gz` | libpng 1.6.59's decoding of every PngSuite image it accepts, the PNG references of `tests/images.rs` | PngSuite's free-use notice |
 | `tests/data/languages.txt` | The OpenType language system tags of each language code, worked out from the sources of `languages` apart from `tools/ucd-gen/`, for `src/shaper/tags.rs`'s unit test | As those sources (`THIRD-PARTY.txt`) |
-| `tests/data/shaping/` | Fonts of a few glyphs made to show single rules of shaping, and `.tests` files that give a font, options, a text and the glyphs expected, read by `src/shaper/cases.rs` | FæType's own |
+| `tests/data/shaping/` | Fonts of a few glyphs made to show single rules of shaping, and `.tests` files that give a font, options, a text and the glyphs expected, read by `tests/shaper.rs` | FæType's own |
 
 ### Fetched inputs
 
@@ -355,7 +356,7 @@ To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 | `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs`, `tests/layout.rs`, the unit tests of `src/shape/arabic.rs`, `src/shaper/read.rs`, and `src/shaper/letter.rs` |
 | `emoji` | UTS #51 18.0's `emoji-test.txt`, `unicode.org/Public/18.0.0/emoji/` | Unicode License v3 | `tests/layout.rs` |
 | `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
-| `harfbuzz` | harfbuzz/harfbuzz at `ed51d202cfd0`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/baselines.rs`, `tests/color.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tests/layout.rs`, `tests/fitting.rs`, `tools/ucd-gen/`, `tests/math.rs`, `tests/svg.rs`, `src/raster/gpu/tests.rs`, `src/face.rs`'s unit tests, `src/discovery/tests.rs`, `tests/simd.rs`, `tests/budgets/` |
+| `harfbuzz` | harfbuzz/harfbuzz at `ed51d202cfd0`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/baselines.rs`, `tests/color.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tests/shaper.rs`, `tests/layout.rs`, `tests/fitting.rs`, `tools/ucd-gen/`, `tests/math.rs`, `tests/svg.rs`, `src/raster/gpu/tests.rs`, `src/face.rs`'s unit tests, `src/discovery/tests.rs`, `tests/simd.rs`, `tests/budgets/` |
 | `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs`, `tests/budgets/`, `src/discovery/tests.rs` |
 | `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs`, `tests/simd.rs`, `tests/budgets/` |
 | `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/layout.rs`, `tests/simd.rs`, `tests/budgets/` |

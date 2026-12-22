@@ -206,9 +206,11 @@ mod tests {
     use std::iter::from_fn;
 
     use super::*;
+    use crate::face::FaceInstance;
+    use crate::shaper::Feature;
     use crate::shaper::Work;
-    use crate::shaper::stage::{Stage, glyph};
-    use crate::tables::kern::tests::{classes, pairs, table};
+    use crate::shaper::boxes::{self, Tables, classes, glyph, positions, shaped, shaped_within};
+    use crate::tables::kern::tests::{classes as by_class, pairs, table};
     use crate::tables::layout::glyph_class;
 
     const HORIZONTAL: u8 = 1;
@@ -236,28 +238,52 @@ mod tests {
         ])
     }
 
-    /// A font with these subtables in format 0 under Microsoft's header.
-    fn font(subtables: &[(u8, Vec<u8>)]) -> Stage {
+    /// The font of boxes with the table `kern`.
+    fn kerned(kern: Vec<u8>) -> FaceInstance {
+        with(kern, vec![])
+    }
+
+    fn with(kern: Vec<u8>, more: Tables) -> FaceInstance {
+        let mut tables = boxes::tables(&[]);
+        tables.push((b"kern", kern));
+        tables.extend(more);
+        boxes::font(tables)
+    }
+
+    /// The table with these subtables in format 0 under Microsoft's header.
+    fn listed(subtables: &[(u8, Vec<u8>)]) -> Vec<u8> {
         let list: Vec<_> = subtables
             .iter()
             .map(|(flags, body)| (*flags, 0, body.clone()))
             .collect();
-        Stage::kerned(table(false, &list))
+        table(false, &list)
     }
 
-    /// Each text, the characters that have the feature, and what comes of it,
-    /// as `hb-shape` prints it for this font.
-    fn check(stage: &Stage, cases: &[(&str, &str, &str)]) {
+    fn font(subtables: &[(u8, Vec<u8>)]) -> FaceInstance {
+        kerned(listed(subtables))
+    }
+
+    /// Each text, a 0 for each of its characters that the feature is off at,
+    /// and what comes of it, as `hb-shape` prints it for this font.
+    fn check(font: &FaceInstance, cases: &[(&str, &str, &str)]) {
         for (text, on, glyphs) in cases {
-            let shaped = stage.shape_with(text, on, |_| ());
+            let off = text
+                .char_indices()
+                .zip(on.chars())
+                .filter(|its| its.1 == '0');
+            let off = off.map(|((at, _), _)| Feature {
+                range: Some(at as u32..at as u32 + 1),
+                ..Feature::new(b"kern", 0)
+            });
+            let shaped = shaped(font, text, &off.collect::<Vec<_>>());
             assert_eq!(shaped, *glyphs, "{} {on}", text.escape_unicode());
         }
     }
 
     #[test]
     fn a_value_is_halved_between_both_glyphs_of_the_pair_on_the_page() {
-        let mut stage = font(&[(HORIZONTAL, plain())]);
-        stage.marks = "mnop";
+        let marks = classes(&['m', 'n', 'o', 'p'].map(|c| (c, 3)));
+        let font = with(listed(&[(HORIZONTAL, plain())]), vec![marks]);
         let cases = [
             ("abc", "", "a=0+560|b=1@50,0+567#1|c=2@-2,0+528#1"),
             ("\u{10900}\u{10901}", "", "bet=1+982#1|alf=0@13,0+973"),
@@ -273,19 +299,19 @@ mod tests {
             ("abab", "1100", "a=0+560|b=1@50,0+570#1|a=2+510|b=3+520"),
             ("amb", "011", "a=0+510|m=1@-650,0+0|b=2@20,0+540#1"),
         ];
-        check(&stage, &cases);
+        check(&font, &cases);
     }
 
     #[test]
     fn a_deleted_glyph_stands_between_its_neighbours() {
-        let mut stage = font(&[(HORIZONTAL, plain())]);
-        stage.gpos = true;
+        let font = with(listed(&[(HORIZONTAL, plain())]), vec![positions()]);
         let cases = [
             ("acb", "a=0+510|space=1+0|b=2+520"),
             ("a\u{200D}b", "a=0+560|space=0+0|b=2@50,0+570#1"),
         ];
         for (text, glyphs) in cases {
-            let shaped = stage.shape_with(text, "", |row| row.mark_deleted(1..2));
+            let work = Work::of_run(text.len());
+            let shaped = shaped_within(&font, text, &[], &work, |row| row.mark_deleted(1..2));
             assert_eq!(shaped, glyphs);
         }
     }
@@ -347,8 +373,7 @@ mod tests {
             (he, alf, 40),
             (gaml, bet, -5),
         ]);
-        let mut stage = font(&[(HORIZONTAL, list)]);
-        stage.marks = "\u{10904}";
+        let font = with(listed(&[(HORIZONTAL, list)]), vec![classes(&[(he, 3)])]);
         let three = "\u{10900}\u{10901}\u{10902}";
         let cases = [
             (three, "", "gaml=2+977#1|bet=1@-2,0+980#1|alf=0@13,0+973"),
@@ -362,7 +387,7 @@ mod tests {
             ("\u{10902}\u{10900}", "", "alf=1+990#1|gaml=0@30,0+1010"),
             (three, "101", "gaml=2+980|bet=1+970|alf=0+960"),
         ];
-        check(&stage, &cases);
+        check(&font, &cases);
     }
 
     #[test]
@@ -378,10 +403,12 @@ mod tests {
         check(&stage, &[("ab", "", "a=0+578|b=1@71,0+591#1")]);
         // The bits of Apple's header for variations and for vertical text.
         let subtables = [(0, 0, plain()), (0x20, 0, ab(1000)), (0x80, 0, ab(7))];
-        let stage = Stage::kerned(table(true, &subtables));
-        check(&stage, &[("ab", "", "a=0+560|b=1@50,0+570#1")]);
+        check(
+            &kerned(table(true, &subtables)),
+            &[("ab", "", "a=0+560|b=1@50,0+570#1")],
+        );
         // Format 2, between glyphs 1 and 2.
-        let stage = Stage::kerned(table(false, &[(HORIZONTAL, 2, classes(26, 0))]));
+        let stage = kerned(table(false, &[(HORIZONTAL, 2, by_class(26, 0))]));
         let cases = [
             ("ab", "", "a=0+535|b=1@25,0+545#1"),
             ("aa", "", "a=0+510|a=1+510"),
@@ -394,15 +421,14 @@ mod tests {
 
     #[test]
     fn a_shift_across_the_line_carries_on() {
-        let mut stage = font(&[(HORIZONTAL, plain()), (ACROSS, rows(&[('a', 'b', 33)]))]);
+        let both = listed(&[(HORIZONTAL, plain()), (ACROSS, rows(&[('a', 'b', 33)]))]);
         check(
-            &stage,
+            &kerned(both.clone()),
             &[("abc", "", "a=0+560|b=1@50,33+567#1|c=2@-2,33+528#1")],
         );
         // With `GPOS` it doesn't apply.
-        stage.gpos = true;
         check(
-            &stage,
+            &with(both, vec![positions()]),
             &[("abc", "", "a=0+560|b=1@50,0+567#1|c=2@-2,0+528#1")],
         );
 
@@ -449,22 +475,22 @@ mod tests {
     fn a_table_with_a_fault_does_not_kern() {
         let mut faulty = table(false, &[(HORIZONTAL, 0, plain()), (HORIZONTAL, 0, plain())]);
         check(
-            &Stage::kerned(faulty.clone()),
+            &kerned(faulty.clone()),
             &[("ab", "", "a=0+610|b=1@100,0+620#1")],
         );
         // The length of the first subtable.
         faulty[7] = 20;
-        check(&Stage::kerned(faulty), &[("ab", "", "a=0+510|b=1+520")]);
+        check(&kerned(faulty), &[("ab", "", "a=0+510|b=1+520")]);
     }
 
     #[test]
     fn many_subtables_spend_the_work() {
         let stage = font(&vec![(HORIZONTAL, rows(&[('a', 'b', 2)])); 3000]);
-        assert_eq!(stage.shape("ab"), "a=0+3510|b=1@3000,0+3520#1");
+        assert_eq!(shaped(&stage, "ab", &[]), "a=0+3510|b=1@3000,0+3520#1");
         let work = Work::of_run(2);
         work.charge(560_000 - 8999);
         assert_eq!(
-            stage.shape_within("ab", "", |_| (), &work),
+            shaped_within(&stage, "ab", &[], &work, |_| ()),
             "a=0+510|b=1+520"
         );
         assert!(work.spent());

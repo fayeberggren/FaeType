@@ -112,9 +112,7 @@ impl Question {
         features: &[Feature],
     ) -> Question {
         let tables = tables(instance.face().font());
-        let records = instance.feature_variations(|| {
-            tables.map(|table| table?.feature_variations()?.find(instance.coords()))
-        });
+        let records = records(instance);
         let counts = [checked.gsub.is_some(), checked.gpos.is_some()];
         let languages = language_tags(run.language);
         let systems = [0, 1].map(|its| {
@@ -122,11 +120,6 @@ impl Question {
             System::find(&table, run.script, languages, records[its])
         });
         let shaper = tags::shaper(run.script, systems[0].map(|system| system.tag));
-        let as_asked = || digits_without_letters(&run.text[run.range.clone()]);
-        let shaped = match (native_direction(run.script), run.direction) {
-            (Some(Direction::RightToLeft), asked @ Direction::LeftToRight) if as_asked() => asked,
-            (native, asked) => native.unwrap_or(asked),
-        };
         let mut wishes = Vec::new();
         if !features.is_empty() {
             let picks = checked.gsub.as_ref().is_some_and(|gsub| gsub.has_type_3);
@@ -137,12 +130,31 @@ impl Question {
             shaper,
             script: if default { Script::Common } else { run.script },
             requested: run.direction,
-            shaped,
+            shaped: shaped(run),
             morx,
             systems,
             wishes,
         }
     }
+}
+
+/// The direction that the lookups of `run` go in. O(1), and O(characters) where a
+/// right-to-left script is asked for left to right.
+pub(super) fn shaped(run: &Run) -> Direction {
+    let as_asked = || digits_without_letters(&run.text[run.range.clone()]);
+    match (native_direction(run.script), run.direction) {
+        (Some(Direction::RightToLeft), asked @ Direction::LeftToRight) if as_asked() => asked,
+        (native, asked) => native.unwrap_or(asked),
+    }
+}
+
+/// The records of feature variations that `instance` chooses in `GSUB` and
+/// `GPOS` (V2). O(records) at its first run, then O(1).
+pub(super) fn records(instance: &FaceInstance) -> [Option<u32>; 2] {
+    instance.feature_variations(|| {
+        let tables = tables(instance.face().font());
+        tables.map(|table| table?.feature_variations()?.find(instance.coords()))
+    })
 }
 
 impl System {

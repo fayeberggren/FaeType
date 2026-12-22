@@ -1,0 +1,123 @@
+# Kinds stay with glyphs: a halant in a ligature no longer holds a left matra; split again it does, when it has the virama's glyph
+../fonts/half-none.ttf;--no-positions;U+0915,U+094D,U+0915,U+093F;[u0915=0|u094D=0|u093F=2|u0915=2]
+../fonts/half-ligature.ttf;--no-positions;U+0915,U+094D,U+0915,U+093F;[u093F=0|x1=0|u0915=0]
+# A shaper's features and the caller's: half for the whole run, for a range, and off
+../fonts/half-ligature.ttf;--no-positions;U+0915,U+094D;[u0915=0|u094D=0]
+../fonts/half-ligature.ttf;--no-positions --features=half;U+0915,U+094D;[x1=0]
+../fonts/half-ligature.ttf;--no-positions --features=half[0:1];U+0915,U+094D,U+0915,U+094D;[x1=0|u0915=2|u094D=2]
+../fonts/half-ligature.ttf;--no-positions --features=half=0;U+0915,U+094D,U+0915;[u0915=0|u094D=0|u0915=2]
+../fonts/half-ligature.ttf;--no-positions --features=half[0:9]=0;U+0915,U+094D,U+0915;[x1=0|u0915=2]
+../fonts/half-split.ttf;--no-positions;U+0915,U+094D,U+0915,U+093F;[u0915=0|u094D=0|u093F=2|u0915=2]
+../fonts/half-split-other.ttf;--no-positions;U+0915,U+094D,U+0915,U+093F;[u093F=0|u0915=0|x2=0|u0915=0]
+# The caller's half for the whole run: a ZWNJ takes it from the letter before it, and nothing else
+../fonts/half-zwnj.ttf;--no-positions;U+0915,U+200C,U+094D,U+0915;[x1=0|space=1|u094D=1|x1=3]
+# FæType's own: a ZWNJ takes half and no feature that is on for the whole run
+../fonts/half-zwnj.ttf;--no-positions --features=half;U+0915,U+200C,U+094D,U+0915;[x1=0|space=1|u094D=1|x1=3]
+../fonts/half-zwnj-taken.ttf;--no-positions --features=half;U+0915,U+200C,U+094D,U+0915;[u0915=0|space=1|u094D=1|x1=3]
+# Stages: Myanmar's basic features one after the other within syllables, the others together across them
+../fonts/myanmar-stages.ttf;--no-positions;U+1000,U+1000;[x5=0]
+../fonts/myanmar-inside.ttf;--no-positions;U+1000,U+1000;[u1000=0|u1000=1]
+# Reph: Ra of Bengali, Assamese and Tamil; and any two glyphs that rphf takes
+../fonts/reph-u09B0.ttf;--no-positions;U+09B0,U+09CD,U+0995;[u0995=0|x1=0]
+../fonts/reph-u09B0.ttf;--no-positions;U+0995,U+09CD,U+09B0;[u09B0=0|x2=0]
+../fonts/reph-u09F0.ttf;--no-positions;U+09F0,U+09CD,U+0995;[u0995=0|x1=0]
+../fonts/reph-u09F0.ttf;--no-positions;U+0995,U+09CD,U+09F0;[u09F0=0|x2=0]
+../fonts/reph-u0BB0.ttf;--no-positions;U+0BB0,U+0BCD,U+0B95;[u0B95=0|x1=0]
+../fonts/reph-u0BB0.ttf;--no-positions;U+0B95,U+0BCD,U+0BB0;[u0BB0=0|x2=0]
+# The base: a pref pair that became a ligature goes before it; one that did not holds it
+../fonts/pref-ligature.ttf;--no-positions;U+0D15,U+0D4D,U+0D30,U+0D46;[u0D46=0|x1=0|u0D15=0]
+../fonts/pref-context.ttf;--no-positions;U+0D15,U+0D4D,U+0D30,U+0D46;[u0D15=0|u0D4D=0|u0D46=0|u0D30=0]
+# Reph: Telugu's needs a ZWJ; rphf may take two glyphs or all three
+../fonts/reph-telugu-three.ttf;--no-positions;U+0C30,U+0C4D,U+200D,U+0C15;[u0C15=0|x1=0]
+../fonts/reph-telugu-three.ttf;--no-positions;U+0C30,U+0C4D,U+0C15;[u0C30=0|u0C4D=0|u0C15=2]
+../fonts/reph-telugu-two.ttf;--no-positions;U+0C30,U+0C4D,U+200D,U+0C15;[space=0|u0C15=0|x1=0]
+../fonts/reph-telugu-two.ttf;--no-positions;U+0C30,U+0C4D,U+0C15;[u0C30=0|u0C4D=0|u0C15=2]
+# Moves of USE: what pref replaced goes to the front, or stops behind a plain halant
+../fonts/use-pref.ttf;--no-positions;U+1B13,U+1B44,U+1B13;[x1=0|u1B13=0]
+../fonts/use-pref-stop.ttf;--no-positions;U+1B13,U+1B44,U+1B13;[u1B13=0|u1B44=0|x1=2]
+# Order of Arabic marks: a row of any length is sorted and moved
+../fonts/arabic.ttf;--no-positions;U+0628,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+0654;[u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u0654=0|u0628=0]
+# FæType's own: a row of any length is sorted
+../fonts/arabic.ttf;--no-positions;U+0628,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+0654;[u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u0654=0|u0628=0]
+# Stretching: one, two, three, five and nine letters under a mark of three pieces
+../fonts/stretch.ttf;;U+070F,U+0712;[u0712=1+1180|x3=0@-1775,0+0|x2=0@-975,0+0|x1=0@-185,0+0]
+../fonts/stretch.ttf;;U+070F,U+0712,U+0712;[u0712=2+1180|u0712=1+1180|x3=0@-2365,0+0|x2=0@-1565,0+0|x1=0@-775,0+0]
+../fonts/stretch.ttf;;U+070F,U+0712,U+0712,U+0712;[u0712=3+1180|u0712=2+1180|u0712=1+1180|x3=0@-3540,0+0|x2=0@-2740,0+0|x2=0@-2155,0+0|x2=0@-1570,0+0|x1=0@-780,0+0]
+../fonts/stretch.ttf;;U+070F,U+0712,U+0712,U+0712,U+0712,U+0712;[u0712=5+1180|u0712=4+1180|u0712=3+1180|u0712=2+1180|u0712=1+1180|x3=0@-5900,0+0|x2=0@-5100,0+0|x2=0@-4394,0+0|x2=0@-3688,0+0|x2=0@-2982,0+0|x2=0@-2276,0+0|x2=0@-1570,0+0|x1=0@-780,0+0]
+../fonts/stretch.ttf;;U+070F,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712;[u0712=9+1180|u0712=8+1180|u0712=7+1180|u0712=6+1180|u0712=5+1180|u0712=4+1180|u0712=3+1180|u0712=2+1180|u0712=1+1180|x3=0@-10620,0+0|x2=0@-9820,0+0|x2=0@-9070,0+0|x2=0@-8320,0+0|x2=0@-7570,0+0|x2=0@-6820,0+0|x2=0@-6070,0+0|x2=0@-5320,0+0|x2=0@-4570,0+0|x2=0@-3820,0+0|x2=0@-3070,0+0|x2=0@-2320,0+0|x2=0@-1570,0+0|x1=0@-780,0+0]
+# [S6] USE: a hidden character that a lookup of any stage replaced is drawn
+# FæType's own: a hidden character that was replaced is an ordinary glyph (S6)
+../fonts/use-hidden-rvrn.ttf;--no-positions;U+1B13,U+200D;[u1B13=0|x1=0]
+# FæType's own: a hidden character that was replaced is an ordinary glyph (S6)
+../fonts/use-hidden-locl.ttf;--no-positions;U+1B13,U+200D;[u1B13=0|x1=0]
+# FæType's own: a hidden character that was replaced is an ordinary glyph (S6)
+../fonts/use-hidden-ccmp.ttf;--no-positions;U+1B13,U+200D;[u1B13=0|x1=0]
+# FæType's own: a hidden character that was replaced is an ordinary glyph (S6)
+../fonts/use-hidden-rphf.ttf;--no-positions;U+1B13,U+200D;[u1B13=0|x1=0]
+../fonts/use-hidden-pref.ttf;--no-positions;U+1B13,U+200D;[x1=0|u1B13=0]
+../fonts/use-hidden-blwf.ttf;--no-positions;U+1B13,U+200D;[u1B13=0|x1=0]
+../fonts/use-hidden-pres.ttf;--no-positions;U+1B13,U+200D;[u1B13=0|x1=0]
+../fonts/use-hidden-calt.ttf;--no-positions;U+1B13,U+200D;[u1B13=0|x1=0]
+../fonts/indic-hidden-ccmp.ttf;--no-positions;U+0915,U+200D;[u0915=0|x1=0]
+../fonts/indic-hidden-nukt.ttf;--no-positions;U+0915,U+200D;[u0915=0|x1=0]
+# The cut is made once, before every lookup: a ligature lies in the syllable of its first glyph
+# FæType's own: the syllables are cut before the first lookup
+../fonts/use-cut-rvrn.ttf;--no-positions;U+1B13,U+1B13,U+1B3E;[x1=0|u1B3E=0]
+# FæType's own: the syllables are cut before the first lookup
+../fonts/indic-cut-rvrn.ttf;--no-positions;U+0915,U+0915,U+093F;[x1=0|u093F=0]
+# FæType's own: the syllables are cut before the first lookup
+../fonts/use-cut-ltra.ttf;--no-positions;U+1B13,U+1B13,U+1B3E;[x1=0|u1B3E=0]
+# FæType's own: the syllables are cut before the first lookup
+../fonts/indic-cut-ltra.ttf;--no-positions;U+0915,U+0915,U+093F;[x1=0|u093F=0]
+# FæType's own: the syllables are cut before the first lookup
+../fonts/use-cut-ltrm.ttf;--no-positions;U+1B13,U+1B13,U+1B3E;[x1=0|u1B3E=0]
+# FæType's own: the syllables are cut before the first lookup
+../fonts/indic-cut-ltrm.ttf;--no-positions;U+0915,U+0915,U+093F;[x1=0|u093F=0]
+../fonts/use-cut-ccmp.ttf;--no-positions;U+1B13,U+1B13,U+1B3E;[u1B13=0|u1B3E=1|u1B13=1]
+../fonts/indic-cut-ccmp.ttf;--no-positions;U+0915,U+0915,U+093F;[u0915=0|u093F=1|u0915=1]
+# Two syllables stay two when what stood between them is taken or deleted
+../fonts/cut-taken.ttf;--no-positions;U+0915,U+094D,U+200C,U+0915,U+093F;[u0915=0|x1=0|u093F=3|u0915=3]
+../fonts/cut-deleted.ttf;--no-positions;U+0915,U+094D,U+200C,U+0915,U+093F;[u0915=0|u094D=0|u093F=3|u0915=3]
+../fonts/cut-deleted.ttf;--no-positions;U+0930,U+094D,U+200C,U+0915;[u0930=0|u094D=0|u0915=3]
+../fonts/cut-split.ttf;--no-positions;U+0915,U+094D,U+0915,U+093F;[u0915=0|x3=0|u094D=0|u093F=2|u0915=2|x3=2]
+# USE: the unseen characters at the start of the run are a syllable, which no match leaves
+# FæType's own: a match stays inside its syllable
+../fonts/use-start-cgj.ttf;--no-positions --unicodes-before=U+0020;U+034F,U+1B13;[space=0|u1B13=1]
+../fonts/use-start-cgj.ttf;--no-positions;U+1B13,U+034F,U+1B13;[u1B13=0|space=0|u1B13=2]
+# FæType's own: a match stays inside its syllable
+../fonts/use-start-uFE00.ttf;--no-positions --unicodes-before=U+0020;U+FE00,U+1B13;[space=0|u1B13=1]
+../fonts/use-start-uFE00.ttf;--no-positions;U+1B13,U+FE00,U+1B13;[u1B13=0|space=0|u1B13=2]
+# USE: the circle of a broken syllable is there before the first lookup
+# FæType's own: the circles come before the first lookup
+../fonts/use-circle-rvrn.ttf;--no-positions --unicodes-before=U+0020;U+1B44;[x1=0]
+../fonts/use-circle-rvrn.ttf;--no-positions;U+25CC,U+1B44;[x1=0]
+# FæType's own: the circles come before the first lookup
+../fonts/use-circle-ccmp.ttf;--no-positions --unicodes-before=U+0020;U+1B44;[x1=0]
+../fonts/use-circle-ccmp.ttf;--no-positions;U+25CC,U+1B44;[x1=0]
+# FæType's own: the circles come before the first lookup
+../fonts/use-circle-blwf.ttf;--no-positions --unicodes-before=U+0020;U+1B44;[x1=0]
+../fonts/use-circle-blwf.ttf;--no-positions;U+25CC,U+1B44;[x1=0]
+../fonts/use-circle-pres.ttf;--no-positions;U+1B44;[x1=0]
+# A lookup that skips bases skips a circle of the text, and not one that the shaper put there
+../fonts/circle-skipped.ttf;--no-positions --script=deva;U+0061,U+0941;[a=0|x1=0]
+../fonts/circle-skipped.ttf;--no-positions --script=deva;U+0915,U+0941,U+0061,U+0941;[u0915=0|x2=0|a=0|u0941=0]
+../fonts/circle-skipped.ttf;--no-positions --script=deva;U+0915,U+0941,U+25CC,U+0941;[u0915=0|x3=0|dotted=0]
+../fonts/circle-skipped.ttf;--no-positions --script=deva;U+25CC,U+0941;[dotted=0|u0941=0]
+# Vowel signs: Devanagari's and Bengali's sequences in runs of either script
+../fonts/letters.ttf;--no-positions --script=deva;U+0905,U+093E;[u0905=0|dotted=0|u093E=0]
+# FæType's own: every sequence of the file counts in a run of any of these scripts
+../fonts/letters.ttf;--no-positions --script=beng;U+0905,U+093E;[u0905=0|dotted=0|u093E=0]
+../fonts/letters.ttf;--no-positions --script=beng;U+0985,U+09BE;[u0985=0|dotted=0|u09BE=0]
+# FæType's own: every sequence of the file counts in a run of any of these scripts
+../fonts/letters.ttf;--no-positions --script=deva;U+0985,U+09BE;[u0985=0|dotted=0|u09BE=0]
+# init: where a word goes on it is off, and the boundary is flagged, unless the word goes on from the context
+../fonts/init-bengali.ttf;--no-positions --show-flags;U+0995,U+09BF;[x1=0|u0995=0]
+../fonts/init-bengali.ttf;--no-positions --show-flags;U+0995,U+0995,U+09BF;[u0995=0|u09BF=1#1|u0995=1#1]
+../fonts/init-bengali.ttf;--no-positions --show-flags;U+0020,U+0995,U+09BF;[space=0|x1=1|u0995=1]
+../fonts/init-bengali.ttf;--no-positions --show-flags --unicodes-before=0995;U+0995,U+09BF;[u09BF=0|u0995=0]
+../fonts/init-bengali.ttf;--no-positions --show-flags --unicodes-before=0020;U+0995,U+09BF;[x1=0|u0995=0]
+# Stages: rclt counts where the language system lists it: without lookups, with feature variations that take them away, and off
+../fonts/rclt-none.ttf;--no-positions --script=arab;U+0061;[x2=0]
+../fonts/rclt-empty.ttf;--no-positions --script=arab;U+0061;[x3=0]
+../fonts/rclt-empty.ttf;--no-positions --script=arab --features=rclt=0;U+0061;[x3=0]
+../fonts/rclt-taken.ttf;--no-positions --script=arab;U+0061;[x3=0]

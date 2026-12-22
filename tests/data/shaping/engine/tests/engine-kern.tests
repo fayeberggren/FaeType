@@ -1,0 +1,45 @@
+# [Q2] with a kern feature in GPOS for the run the table is left alone
+# [Q4] a value's halves; the pair in the order it is seen
+../fonts/kern-plain.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+560|b=1@50,0+567#1|c=2@-2,0+528#1]
+../fonts/kern-plain.ttf;--show-flags;U+10900,U+10901;[bet=1+982#1|alf=0@13,0+973]
+../fonts/kern-plain.ttf;--show-flags --features=kern[0:1]=0;U+0062,U+0061;[b=0+520|a=1+510]
+# [Q3] any glyph can be first, a mark too; the second is no mark and not hidden
+../fonts/kern-plain.ttf;--show-flags;U+006D,U+0062;[m=0@-650,0+0|b=1@20,0+540#1]
+../fonts/kern-plain.ttf;--show-flags;U+0061,U+006D,U+0062;[a=0+560|m=1@-630,0+0#1|b=2@50,0+570#1]
+../fonts/kern-plain.ttf;--show-flags;U+0061,U+200D,U+0062;[a=0+560|space=0+0|b=2@50,0+570#1]
+../fonts/kern-plain.ttf;--show-flags;U+006D,U+007A,U+006D,U+0062;[m=0@-630,0+0|z=1+760|m=2@-630,0+0|b=3+520]
+../fonts/kern-plain.ttf;--show-flags;U+0062,U+200D,U+0063;[b=0+517|space=0+0|c=2@-2,0+528#1]
+# [Q3] ... all counted from the left end, in right-to-left text too
+../fonts/kern-leftwards.ttf;--show-flags;U+10900,U+10901,U+10902;[gaml=2+977#1|bet=1@-2,0+980#1|alf=0@13,0+973]
+../fonts/kern-leftwards.ttf;--show-flags;U+10900,U+10904;[he=1+0#1|alf=0@20,0+980]
+../fonts/kern-leftwards.ttf;--show-flags;U+10904,U+10900;[alf=1+960|he=0+0]
+../fonts/kern-leftwards.ttf;--show-flags;U+10900,U+10904,U+10901;[bet=2+982#1|he=1+0#1|alf=0@13,0+973]
+../fonts/kern-leftwards.ttf;--show-flags;U+10902,U+10900;[alf=1+990#1|gaml=0@30,0+1010]
+../fonts/kern-leftwards.ttf;--show-flags --features=kern[1:2]=0;U+10900,U+10901,U+10902;[gaml=2+980|bet=1+970|alf=0+960]
+# [Q3] a second glyph without the feature ends the pair
+../fonts/kern-plain.ttf;--show-flags --features=kern[1:2]=0;U+0061,U+0062,U+0061,U+0062;[a=0+510|b=1+520|a=2+560|b=3@50,0+570#1]
+../fonts/kern-plain.ttf;--show-flags --features=kern=0,kern[0:2]=1;U+0061,U+0062,U+0061,U+0062;[a=0+560|b=1@50,0+570#1|a=2+510|b=3+520]
+../fonts/kern-plain.ttf;--show-flags --features=kern[0:1]=0;U+0061,U+006D,U+0062;[a=0+510|m=1@-650,0+0|b=2@20,0+540#1]
+# [Q2] beside a GPOS without kern, after its lookups
+../fonts/kern-gpos.ttf;--show-flags;U+0061,U+0062;[a=0+1560|b=1@50,0+570#1]
+../fonts/kern-gpos-kern.ttf;--show-flags;U+0061,U+0062;[a=0+1510|b=1+520]
+../fonts/kern-gpos-kern.ttf;--show-flags --features=kern=0;U+0061,U+0062;[a=0+510|b=1+520]
+# [Q5] subtables add up; the bits for minimum and override count for nothing; a vertical one is passed over
+../fonts/kern-bits.ttf;--show-flags;U+0061,U+0062;[a=0+578|b=1@71,0+591#1]
+# [Q5] a subtable across the line only when GPOS does not position the run
+../fonts/kern-cross.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+560|b=1@50,33+567#1|c=2@-2,33+528#1]
+../fonts/kern-cross-gpos.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+560|b=1@50,0+567#1|c=2@-2,0+528#1]
+# [Q5] Apple's header: a subtable with the bit for variations does nothing
+../fonts/kern-variation.ttf;--show-flags;U+0061,U+0062;[a=0+560|b=1@50,0+570#1]
+# [Q6] format 2: byte offsets from the subtable's start
+../fonts/kern-square.ttf;--show-flags;U+0061,U+0062;[a=0+535|b=1@25,0+545#1]
+../fonts/kern-square.ttf;--show-flags;U+0061,U+0061;[a=0+510|a=1+510]
+../fonts/kern-square-second.ttf;--show-flags;U+0061,U+0062;[a=0+540|b=1@30,0+550#1]
+../fonts/kern-square-before.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/kern-square-past.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+# [Q7] the last subtable may be longer than it says, an earlier one may not
+../fonts/kern-length-last.ttf;--show-flags;U+0061,U+0062;[a=0+610|b=1@100,0+620#1]
+../fonts/kern-length-first.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+# [Q7] no length may be less than the header's or pass the table's end: the table is refused
+../fonts/kern-length-none.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/kern-length-past.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
