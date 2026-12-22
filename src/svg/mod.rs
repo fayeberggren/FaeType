@@ -22,7 +22,8 @@
 //! in the document and nested at most 256 deep; at most 100.000 elements
 //! and 262.144 path segments drawn once `use` references expand, counting
 //! each element and segment, gradient stops and filter primitives among
-//! them, each time a reference draws it again; references nested at most 32
+//! them, each time a reference draws it again, and as many measured for
+//! bounding boxes, each once for a viewport; references nested at most 32
 //! deep, a reference closing a cycle drawing nothing; and at most 64 MiB of
 //! compiled ops, outlines, gradient stops, and filter primitives with their
 //! inputs, and as many of outline commands in the document's path data and
@@ -62,9 +63,11 @@ pub struct Limits {
     pub input: usize,
     /// The most elements in the document.
     pub elements: usize,
-    /// The most elements drawn, each time a reference draws it.
+    /// The most elements drawn, each time a reference draws it, and the most
+    /// measured for bounding boxes.
     pub instances: u64,
-    /// The most path segments drawn, each time a reference draws it.
+    /// The most path segments drawn, each time a reference draws it, and the
+    /// most measured for bounding boxes.
     pub segments: u64,
 }
 
@@ -279,7 +282,7 @@ impl SvgDocument {
     pub(crate) fn has_element(&self, id: &str) -> bool {
         self.tree
             .by_id(id)
-            .is_some_and(|node| is_drawable(&self.tree.nodes[node].kind))
+            .is_some_and(|node| self.tree.nodes[node].kind.draws(true))
     }
 
     /// Draws the element with id `id` as SVG-in-OpenType draws a glyph:
@@ -361,7 +364,7 @@ impl SvgDocument {
         let Some(node) = self.tree.by_id(id) else {
             return Ok(None);
         };
-        if !is_drawable(&self.tree.nodes[node].kind) {
+        if !self.tree.nodes[node].kind.draws(true) {
             return Ok(None);
         }
         render::check_instances(self, node)?;
@@ -431,9 +434,4 @@ fn trimmed(picture: &Picture) -> (Picture, [usize; 2]) {
         pixels: held.concat(),
     };
     (picture, [left, top])
-}
-
-/// Whether an element of `kind` draws as a `use` of it. O(1).
-fn is_drawable(kind: &Kind) -> bool {
-    kind.draws() || matches!(kind, Kind::Symbol(_))
 }

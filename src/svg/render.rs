@@ -36,10 +36,10 @@ use std::sync::Arc;
 
 use super::element::{Kind, Region, Sides, Viewport};
 use super::path;
-use super::style::{Context, Style};
+use super::style::{Context, Property, Style};
 use super::tree::{Id, Tree};
 use super::units::{self, Axis, Length};
-use super::{Error, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, SvgDocument};
+use super::{Error, Limits, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, SvgDocument};
 use crate::flatten::{self, Polygons};
 use crate::outline::Command;
 use crate::overlap::Sweep;
@@ -127,6 +127,36 @@ type UseSize = [Option<f64>; 2];
 /// its viewport's size and of the size a `use` gives it.
 type BoxKey = (usize, [u64; 2], [Option<u64>; 2]);
 
+/// The elements and path segments a picture may still take, of
+/// [`Limits::instances`] and [`Limits::segments`].
+struct Room {
+    elements: u64,
+    segments: u64,
+}
+
+impl Room {
+    fn new(limits: &Limits) -> Room {
+        Room {
+            elements: limits.instances,
+            segments: limits.segments,
+        }
+    }
+
+    /// Counts `n` elements. O(1).
+    fn elements(&mut self, n: u64) -> Result<(), Error> {
+        let left = self.elements.checked_sub(n);
+        self.elements = left.ok_or(Error::Limit("elements drawn"))?;
+        Ok(())
+    }
+
+    /// Counts `n` path segments. O(1).
+    fn segments(&mut self, n: u64) -> Result<(), Error> {
+        let left = self.segments.checked_sub(n);
+        self.segments = left.ok_or(Error::Limit("path segments drawn"))?;
+        Ok(())
+    }
+}
+
 /// A compilation in progress.
 pub(super) struct Compiler<'a> {
     pub tree: &'a Tree,
@@ -135,14 +165,15 @@ pub(super) struct Compiler<'a> {
     /// Bytes of ops, outlines, stops, and filters so far, against
     /// [`MAX_COMPILED`].
     bytes: usize,
-    elements: u64,
-    segments: u64,
-    limits: super::Limits,
+    /// What it may still draw, each time a reference repeats it.
+    drawn: Room,
+    /// What it may still measure for bounding boxes, in the same way.
+    measured: Room,
     /// The referenced elements being drawn, innermost last.
     pub refs: Vec<usize>,
     depth: usize,
-    /// The images decoded so far, by element.
-    pub images: HashMap<usize, Option<Arc<Image>>>,
+    /// The images tried so far, by element.
+    pub images: HashMap<usize, Result<Option<Arc<Image>>, Error>>,
     /// The RGBA8 bytes of the images tried so far, as their headers declare
     /// them, and of the filtered regions and pattern tiles drawn into images
     /// of their own, but those only ops already drawn and gone held: both
@@ -170,8 +201,6 @@ pub(super) struct Compiler<'a> {
     pub size: f32,
     /// Object bounding boxes found so far.
     bboxes: HashMap<BoxKey, Option<[f64; 4]>>,
-    /// The elements whose bounding box is being computed.
-    measuring: Vec<usize>,
     /// The fills of the strokes compiled so far, when kept.
     strokes: Option<Vec<Op>>,
     /// The fills' overlap test.
@@ -215,9 +244,8 @@ pub(super) fn compile(
         context,
         ops: Vec::new(),
         bytes: 0,
-        elements: 0,
-        segments: 0,
-        limits: document.limits,
+        drawn: Room::new(&document.limits),
+        measured: Room::new(&document.limits),
         refs: Vec::new(),
         depth: 0,
         images: HashMap::new(),
@@ -229,7 +257,6 @@ pub(super) fn compile(
         cut: false,
         size,
         bboxes: HashMap::new(),
-        measuring: Vec::new(),
         strokes: strokes.then(Vec::new),
         sweep: Sweep::default(),
     };
@@ -302,7 +329,7 @@ pub(super) fn check_instances(document: &SvgDocument, start: usize) -> Result<()
         }
     };
     let own_segments = |node: usize| match &tree.nodes[node].kind {
-        Kind::Shape(shape) => shape.segments() as u64,
+        Kind::Shape(shape) => shape.segments(),
         _ => 0,
     };
     let mut stack = vec![(start, false)];
@@ -595,22 +622,9 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    /// Counts one more element drawn.
+    /// Counts one more element drawn. O(1).
     pub fn count_element(&mut self) -> Result<(), Error> {
-        self.elements += 1;
-        if self.elements > self.limits.instances {
-            return Err(Error::Limit("elements drawn"));
-        }
-        Ok(())
-    }
-
-    /// Counts `n` more path segments drawn.
-    fn count_segments(&mut self, n: usize) -> Result<(), Error> {
-        self.segments += n as u64;
-        if self.segments > self.limits.segments {
-            return Err(Error::Limit("path segments drawn"));
-        }
-        Ok(())
+        self.drawn.elements(1)
     }
 
     /// Enters reference `target`: `false` when it is already being drawn,
@@ -707,8 +721,7 @@ impl<'a> Compiler<'a> {
         via_use: Option<UseSize>,
     ) -> Result<Extent, Error> {
         let n = &self.tree.nodes[node];
-        let drawn_symbol = matches!(n.kind, Kind::Symbol(_)) && via_use.is_some();
-        if !(n.kind.draws() || drawn_symbol) {
+        if !n.kind.draws(via_use.is_some()) {
             return Ok(None);
         }
         self.count_element()?;
@@ -767,8 +780,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Draws what `use` element `user`, of sides `sides` and computed style
-    /// `style`, references; nothing when `user` is already being drawn or is
-    /// inside it, a cycle. O(as for [`Self::element`]).
+    /// `style`, references. O(as for [`Self::element`]).
     fn reference(
         &mut self,
         user: usize,
@@ -776,20 +788,24 @@ impl<'a> Compiler<'a> {
         style: &Style,
         state: &State,
     ) -> Result<Extent, Error> {
-        let Some(target) = self.tree.referenced(user) else {
+        let Some(target) = self.enter_use(user)? else {
             return Ok(None);
         };
-        if !self.enter(user)? {
-            return Ok(None);
-        }
-        let result = if self.tree.contains(target, user) {
-            Ok(None)
-        } else {
-            let [.., width, height] = user_sides(sides, state.viewport);
-            self.element(target, style, state, Some([width, height]))
-        };
+        let [.., width, height] = user_sides(sides, state.viewport);
+        let extent = self.element(target, style, state, Some([width, height]))?;
         self.leave();
-        result
+        Ok(extent)
+    }
+
+    /// Enters `use` element `user` and gives the element it references;
+    /// `None`, entering nothing, when it references none, or is inside it or
+    /// already entered, a cycle. O(as for [`Self::enter`]).
+    fn enter_use(&mut self, user: usize) -> Result<Option<usize>, Error> {
+        let target = self.tree.referenced(user);
+        match target.filter(|&target| !self.tree.contains(target, user)) {
+            Some(target) if self.enter(user)? => Ok(Some(target)),
+            _ => Ok(None),
+        }
     }
 
     /// A nested `svg`, or a `symbol` a `use` draws: a new viewport at
@@ -974,7 +990,7 @@ impl<'a> Compiler<'a> {
         if !style.visible {
             return Ok(None);
         }
-        self.count_segments(shape.segments())?;
+        self.drawn.segments(shape.segments())?;
         let commands = shape.geometry(state.viewport);
         if commands.is_empty() {
             return Ok(None);
@@ -1019,22 +1035,21 @@ impl<'a> Compiler<'a> {
         Ok(extent)
     }
 
-    /// The object bounding box of `node` of computed style `style` in its
-    /// user space, drawn by a `use` giving it the size `via_use` when that
-    /// is set: its geometry's, or for a container the union of its
-    /// children's mapped by their transforms, a `switch`'s only that of the
-    /// one it draws; `None` when it has none.
-    /// Each element's box is found once per viewport and size. The
-    /// recursion through containers runs through small frames, each kind's
-    /// own work in calls of their own. O(n × d) for the n elements below
-    /// it, once, d deep at most.
+    /// The object bounding box of `node` in its user space, drawn by a `use`
+    /// giving it the size `via_use` when that is set: its geometry's, or for
+    /// a container the union of its children's mapped by their transforms, a
+    /// `switch`'s only that of the one it draws; `None` when it has none.
+    /// Each is found once for a viewport and size, whose elements and
+    /// segments count as those drawn do, apart from them. The recursion
+    /// through containers runs through small frames, each kind's own work in
+    /// calls of their own. O(e + s) expected for the e elements and s path
+    /// segments it counts.
     fn bbox(
         &mut self,
         node: usize,
-        style: &Style,
         viewport: [f64; 2],
         via_use: Option<UseSize>,
-    ) -> Option<[f64; 4]> {
+    ) -> Result<Extent, Error> {
         let key = (
             node,
             viewport.map(f64::to_bits),
@@ -1043,46 +1058,43 @@ impl<'a> Compiler<'a> {
                 .map(|side| side.map(f64::to_bits)),
         );
         if let Some(b) = self.bboxes.get(&key) {
-            return *b;
+            return Ok(*b);
         }
-        if self.measuring.contains(&node) || self.measuring.len() >= MAX_NESTING {
-            return None;
-        }
-        self.measuring.push(node);
-        let b = self.measure(node, style, viewport, via_use);
-        self.measuring.pop();
+        let b = self.measure(node, viewport, via_use)?;
         self.bboxes.insert(key, b);
-        b
+        Ok(b)
     }
 
     /// [`Self::bbox`] of `node`, not yet found. O(as for [`Self::bbox`]).
     fn measure(
         &mut self,
         node: usize,
-        style: &Style,
         viewport: [f64; 2],
         via_use: Option<UseSize>,
-    ) -> Option<[f64; 4]> {
+    ) -> Result<Extent, Error> {
         match &self.tree.nodes[node].kind {
-            Kind::Shape(shape) => path::bounds(&shape.geometry(viewport), |p| p),
-            Kind::Image(image) => self
-                .image_rect(node, image, viewport)
-                .map(|r| [r[0], r[1], r[0] + r[2], r[1] + r[3]]),
-            Kind::Group => self.children_bbox(node, style, viewport, &IDENTITY),
-            Kind::Switch(child) => {
-                let (b, local) = self.child_bbox((*child)?, style, viewport)?;
-                Some(map_rect(b, &local))
+            Kind::Shape(shape) => {
+                self.measured.segments(shape.segments())?;
+                Ok(path::bounds(&shape.geometry(viewport), |p| p))
             }
+            Kind::Image(image) => {
+                let rect = self.image_rect(node, image, viewport);
+                Ok(rect.map(|[x, y, w, h]| [x, y, x + w, y + h]))
+            }
+            Kind::Group => self.children_bbox(node, viewport, &IDENTITY),
+            Kind::Switch(Some(child)) => self.drawn_bbox(*child, viewport, None, &IDENTITY),
             Kind::Svg(own) | Kind::Symbol(own) => {
                 let user = State {
                     transform: IDENTITY,
                     viewport,
                 };
-                let (inner, _) = viewport_space(own, &user, via_use)?;
-                self.children_bbox(node, style, inner.viewport, &inner.transform)
+                match viewport_space(own, &user, via_use) {
+                    Some((inner, _)) => self.children_bbox(node, inner.viewport, &inner.transform),
+                    None => Ok(None),
+                }
             }
-            Kind::Use(sides) => self.use_bbox(node, sides, style, viewport),
-            _ => None,
+            Kind::Use(sides) => self.use_bbox(node, sides, viewport),
+            _ => Ok(None),
         }
     }
 
@@ -1093,17 +1105,15 @@ impl<'a> Compiler<'a> {
         &mut self,
         node: usize,
         sides: &Sides,
-        style: &Style,
         viewport: [f64; 2],
-    ) -> Option<[f64; 4]> {
-        let target = self.tree.referenced(node)?;
-        let target_style = style.child(&self.tree.nodes[target].style, self.context);
-        if !target_style.display {
-            return None;
-        }
+    ) -> Result<Extent, Error> {
+        let Some(target) = self.enter_use(node)? else {
+            return Ok(None);
+        };
         let [.., width, height] = user_sides(sides, viewport);
-        self.bbox(target, &target_style, viewport, Some([width, height]))
-            .map(|b| map_rect(b, &self.local(target, viewport)))
+        let b = self.drawn_bbox(target, viewport, Some([width, height]), &IDENTITY)?;
+        self.leave();
+        Ok(b)
     }
 
     /// The union of the boxes of the children of `node`, each under its
@@ -1111,38 +1121,41 @@ impl<'a> Compiler<'a> {
     fn children_bbox(
         &mut self,
         node: usize,
-        style: &Style,
         viewport: [f64; 2],
         m: &Affine,
-    ) -> Option<[f64; 4]> {
-        let mut out: Extent = None;
+    ) -> Result<Extent, Error> {
+        let mut out = None;
         for child in self.tree.children(node) {
-            if let Some((b, local)) = self.child_bbox(child, style, viewport) {
-                out = union(out, Some(map_rect(b, &multiply(m, &local))));
-            }
+            out = union(out, self.drawn_bbox(child, viewport, None, m)?);
         }
-        out
+        Ok(out)
     }
 
-    /// The box of `child` of a container of computed style `style`, in its
-    /// own user space, and its transform into the container's; `None` when
-    /// it draws nothing. O(as for [`Self::bbox`]).
-    fn child_bbox(
+    /// The box of `node`, a container's child or what a `use` giving it the
+    /// size `via_use` references, under its transform and then `m`; `None`
+    /// when it draws nothing. O(p) for its p properties, and as for
+    /// [`Self::bbox`].
+    fn drawn_bbox(
         &mut self,
-        child: usize,
-        style: &Style,
+        node: usize,
         viewport: [f64; 2],
-    ) -> Option<([f64; 4], Affine)> {
-        let c = &self.tree.nodes[child];
-        if !c.kind.draws() {
-            return None;
+        via_use: Option<UseSize>,
+        m: &Affine,
+    ) -> Result<Extent, Error> {
+        self.measured.elements(1)?;
+        let n = &self.tree.nodes[node];
+        // `inherit` takes the display of a parent that draws.
+        let hidden = n.style.contains(&Property::display(Some(false)));
+        if hidden || !n.kind.draws(via_use.is_some()) {
+            return Ok(None);
         }
-        let child_style = style.child(&c.style, self.context);
-        if !child_style.display {
-            return None;
+        if self.depth >= MAX_NESTING {
+            return Err(Error::Limit("element nesting"));
         }
-        let b = self.bbox(child, &child_style, viewport, None)?;
-        Some((b, self.local(child, viewport)))
+        self.depth += 1;
+        let b = self.bbox(node, viewport, via_use)?;
+        self.depth -= 1;
+        Ok(b.map(|b| map_rect(b, &multiply(m, &self.local(node, viewport)))))
     }
 
     /// Draws `content` with the compositing `style` asks of `node`, drawn
@@ -1205,9 +1218,9 @@ impl<'a> Compiler<'a> {
         let bbox = if !needs_bbox {
             None
         } else if node == 0 {
-            self.children_bbox(0, style, state.viewport, &IDENTITY)
+            self.children_bbox(0, state.viewport, &IDENTITY)?
         } else {
-            self.bbox(node, style, state.viewport, via_use)
+            self.bbox(node, state.viewport, via_use)?
         };
         let clip = match style.clip_path {
             Some(id) => self.clip(id, bbox, state)?,
@@ -1562,7 +1575,7 @@ impl<'a> Compiler<'a> {
             let Kind::Shape(shape) = &shape_node.kind else {
                 continue;
             };
-            self.count_segments(shape.segments())?;
+            self.drawn.segments(shape.segments())?;
             let commands = shape.geometry(state.viewport);
             if commands.is_empty() {
                 continue;

@@ -38,9 +38,9 @@ pub(super) enum Shape {
 
 impl Shape {
     /// The path segments its outline makes, at most for a basic shape. O(1).
-    pub fn segments(&self) -> usize {
+    pub fn segments(&self) -> u64 {
         match self {
-            Shape::Path(commands) => commands.len(),
+            Shape::Path(commands) => commands.len() as u64,
             // A move, four lines, four corners of four cubics, a close.
             Shape::Rect(_) => 22,
             // A move, four quarters of four cubics, a close.

@@ -189,7 +189,9 @@ impl<'a> Builder<'a> {
         }
         if let Some(parent) = parent {
             match (&mut self.nodes[parent].kind, &kind) {
-                (Kind::Switch(child @ None), kind) if kind.draws() && !conditional(element) => {
+                (Kind::Switch(child @ None), kind)
+                    if kind.draws(false) && !conditional(element) =>
+                {
                     *child = Some(index);
                 }
                 (Kind::Primitive(primitive), Kind::MergeNode(input)) => {

@@ -273,17 +273,19 @@ impl Kind {
         }))
     }
 
-    /// Whether it draws where it stands. O(1).
-    pub fn draws(&self) -> bool {
-        matches!(
-            self,
+    /// Whether it draws where it stands, or, when `used` is set, where a
+    /// `use` draws it, as a `symbol` does. O(1).
+    pub fn draws(&self, used: bool) -> bool {
+        match self {
             Kind::Svg(_)
-                | Kind::Group
-                | Kind::Switch(_)
-                | Kind::Use(_)
-                | Kind::Shape(_)
-                | Kind::Image(_)
-        )
+            | Kind::Group
+            | Kind::Switch(_)
+            | Kind::Use(_)
+            | Kind::Shape(_)
+            | Kind::Image(_) => true,
+            Kind::Symbol(_) => used,
+            _ => false,
+        }
     }
 }
 

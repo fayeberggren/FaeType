@@ -1770,6 +1770,16 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
         let beside = try_draw(&doc(&format!("{images}{inner}{drawn}")), 20, 20);
         assert_eq!(beside, alone, "{drawn}");
     }
+    // Images that are measured but clipped away abandon nothing.
+    let measured = image.replace(r#" height="20""#, "").repeat(2);
+    let p = draw(
+        &doc(&format!(
+            r##"<clipPath id="c"/><g clip-path="url(#c)">{measured}</g>{rect}"##
+        )),
+        20,
+        20,
+    );
+    assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
 }
 
 #[test]
@@ -1865,6 +1875,62 @@ fn rejects_documents_over_the_limits() {
     assert_eq!(
         SvgDocument::parse(&[0xff, 0xfe], &Limits::DEFAULT),
         Err(Error::Encoding)
+    );
+}
+
+#[test]
+fn counts_what_it_measures_for_bounding_boxes() {
+    // Symbols nested `levels` deep, each drawing the next at two sizes of its
+    // own, so the last at 2^levels, in a group that is measured but, clipped
+    // by an empty clip path, not drawn; in a mask, which parsing does not
+    // count.
+    let measured = |levels: usize, limits: Limits| {
+        let symbols: String = (0..levels)
+            .map(|k| {
+                let next = |size| {
+                    format!(
+                        r##"<use href="#s{}" width="{size}%" height="50%"/>"##,
+                        k + 1
+                    )
+                };
+                format!(
+                    r#"<symbol id="s{k}">{}{}</symbol>"#,
+                    next(50 + k),
+                    next(80 + k)
+                )
+            })
+            .collect();
+        let svg = doc(&format!(
+            r##"<clipPath id="c"/>
+                <defs>{symbols}<symbol id="s{levels}"><rect width="5"/></symbol></defs>
+                <mask id="m"><g clip-path="url(#c)"><use href="#s0"/></g></mask>
+                <rect width="20" height="20" mask="url(#m)"/>"##
+        ));
+        let document = SvgDocument::parse(svg.as_bytes(), &limits).unwrap();
+        let area = Raster {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 20,
+        };
+        document.render(&crate::paint::IDENTITY, area).map(|_| ())
+    };
+    // A use and the symbol it draws for each size, and the last's rects.
+    let elements = Limits {
+        instances: 2 * (2 * 64 - 1) + 64,
+        ..Limits::DEFAULT
+    };
+    assert_eq!(measured(6, elements), Ok(()));
+    assert_eq!(measured(7, elements), Err(Error::Limit("elements drawn")));
+    // Those of the last's rects, and of the masked one.
+    let segments = Limits {
+        segments: 22 * 64 + 22,
+        ..Limits::DEFAULT
+    };
+    assert_eq!(measured(6, segments), Ok(()));
+    assert_eq!(
+        measured(7, segments),
+        Err(Error::Limit("path segments drawn"))
     );
 }
 

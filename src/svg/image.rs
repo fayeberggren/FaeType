@@ -125,31 +125,34 @@ fn decode(jpeg: bool, data: &[u8], size: Size) -> Option<Image> {
 }
 
 impl Compiler<'_> {
-    /// The decoded image of `href`, element `node`'s, once per picture.
-    /// O(h + b + p + k) once, for the h bytes of its `href`, the b of its
-    /// image data, its p pixels, and the k blocks a JPEG's scans code.
-    fn decoded(&mut self, node: usize, href: Option<&str>) -> Result<Option<Arc<Image>>, Error> {
+    /// The decoded image of `own`, element `node`, once per picture, its
+    /// failure included. O(as for [`Self::try_decode`]) once.
+    fn decoded(&mut self, node: usize, own: &element::Image) -> Result<Option<Arc<Image>>, Error> {
         if let Some(image) = self.images.get(&node) {
-            return Ok(image.clone());
+            return image.clone();
         }
-        if let Some(href) = href {
-            let work = image::read_work(href.len());
-            self.decoding = self.decoding.saturating_add(work);
-        }
-        let image = match href.and_then(data_uri) {
-            Some((jpeg, data)) => match header(jpeg, &data) {
-                Some(size) => {
-                    self.hold(size.bytes() as u64)?;
-                    let work = image::decode_work(&data, jpeg, size);
-                    self.decoding = self.decoding.saturating_add(work);
-                    decode(jpeg, &data, size).map(Arc::new)
-                }
-                None => None,
-            },
-            None => None,
-        };
+        let image = own.href.as_deref().map(|href| self.try_decode(href));
+        let image = image.transpose().map(Option::flatten);
         self.images.insert(node, image.clone());
-        Ok(image)
+        image
+    }
+
+    /// The image of `href`, `None` when it is none FæType draws or fails to
+    /// decode. O(h + b + p + k) for the h bytes of `href`, the b of its image
+    /// data, its p pixels, and the k blocks a JPEG's scans code.
+    fn try_decode(&mut self, href: &str) -> Result<Option<Arc<Image>>, Error> {
+        let work = image::read_work(href.len());
+        self.decoding = self.decoding.saturating_add(work);
+        let Some((jpeg, data)) = data_uri(href) else {
+            return Ok(None);
+        };
+        let Some(size) = header(jpeg, &data) else {
+            return Ok(None);
+        };
+        self.hold(size.bytes() as u64)?;
+        let work = image::decode_work(&data, jpeg, size);
+        self.decoding = self.decoding.saturating_add(work);
+        Ok(decode(jpeg, &data, size).map(Arc::new))
     }
 
     /// The viewport `[x, y, width, height]` of image `node`, `own`, in its
@@ -166,7 +169,9 @@ impl Compiler<'_> {
         let (w, h) = match (w, h) {
             (Some(w), Some(h)) => (w, h),
             _ => {
-                let image = self.decoded(node, own.href.as_deref()).ok().flatten()?;
+                // One past the picture's memory abandons it where it draws,
+                // not where it is only measured.
+                let image = self.decoded(node, own).ok()??;
                 let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
                 match (w, h) {
                     (Some(w), None) => (w, w * ih / iw),
@@ -189,7 +194,7 @@ impl Compiler<'_> {
         if !style.visible {
             return Ok(None);
         }
-        let Some(image) = self.decoded(node, own.href.as_deref())? else {
+        let Some(image) = self.decoded(node, own)? else {
             return Ok(None);
         };
         let Some([x, y, w, h]) = self.image_rect(node, own, state.viewport) else {

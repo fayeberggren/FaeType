@@ -2794,11 +2794,11 @@ read as transparent.
 | Limit | Value |
 |---|---|
 | Input | 16 MiB, after gunzipping an SVG-in-OpenType document |
-| Elements | 100.000 in the document. Also 100.000 drawn after references expand: each element counts each time it is drawn, with gradient stops and filter primitives |
+| Elements | 100.000 in the document. Also 100.000 drawn after references expand: each element counts each time it is drawn, with gradient stops and filter primitives. Bounding boxes measure at most as many again, each element once for a viewport |
 | Path data | 64 MiB of outline commands, 28 bytes each, for all the path data and points in the document, drawn or not |
 | Compiled picture | 64 MiB of ops, outlines, stops, and filter primitives with their inputs |
 | Nesting | 256, drawn within a 2 MiB thread's stack even unoptimised |
-| Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count. Each command that a shape draws counts: a path's own, each arc's cubics among them, 18 for a circle or ellipse, and 22 for a rect |
+| Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count, and as many measured for bounding boxes. Each command that a shape draws counts: a path's own, each arc's cubics among them, 18 for a circle or ellipse, and 22 for a rect |
 | Entities | Nested at most 8 deep, their expanded text at most the input size. The five predefined entities, character references, and the general entities that a document defines itself apply. Illustrator writes the last for its namespaces. External entities are never fetched |
 
 A standalone document over a limit is rejected at parse. A picture over a limit
