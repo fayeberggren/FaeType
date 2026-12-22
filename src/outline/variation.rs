@@ -11,6 +11,8 @@
 //! HarfBuzz computes it. Phantom points take explicit deltas only, so a
 //! glyph's metrics read theirs without the others' ([`move_phantoms`]).
 
+use std::ops::Range;
+
 use super::super::tables::Result;
 use super::super::tables::gvar::Gvar;
 use super::super::tables::var::{Avar, Axis, to_2_14};
@@ -43,23 +45,32 @@ pub fn normalize(axes: &[Axis], avar: Option<&Avar>, settings: &[Setting]) -> Ve
 pub struct Deltas {
     /// The summed delta of each point.
     pub total: Vec<Point>,
-    tuple: Vec<Point>,
-    referenced: Vec<bool>,
-    x: Vec<i32>,
-    y: Vec<i32>,
+    /// A tuple's unpacked deltas, before its scalar.
+    x: Vec<f32>,
+    y: Vec<f32>,
+    /// The points a tuple lists, ascending, each with its delta.
+    listed: Vec<Listed>,
+}
+
+/// A point a tuple lists, and its scaled delta.
+#[derive(Clone, Copy, Debug)]
+struct Listed {
+    point: usize,
+    delta: Point,
 }
 
 /// Sums into `deltas.total` the `gvar` deltas of `glyph` at `coords` for
 /// its points `original`, phantom points last, whose contours end at the
-/// exclusive indices `ends`, charging `work` as it goes: the shared point
-/// numbers and the axes of every tuple header, then the points, which IUP
-/// may infer, and the listed deltas and their runs of every tuple applied.
-/// It charges each part before it is done but two: the packed point
-/// numbers, at most 32.767 of them, which it reads with the headers when
-/// shared and with their tuple when private, and the runs, which it counts
-/// as it unpacks a tuple's deltas. It fails once the count passes `work`'s
-/// limit. O(min(m + t × (a + n + l), limit) + m + l) for m shared point
-/// numbers, t tuples, a axes, n points, and l listed deltas per tuple.
+/// ascending exclusive indices `ends`, charging `work` as it goes: the
+/// shared point numbers and the axes of every tuple header, then the
+/// points, which IUP may infer, and the listed deltas and their runs of
+/// every tuple applied. It charges each part before it is done but two: the
+/// packed point numbers, at most 32.767 of them, which it reads with the
+/// headers when shared and with their tuple when private, and the runs,
+/// which it counts as it unpacks a tuple's deltas. It fails once the count
+/// passes `work`'s limit. O(min(m + t × (a + n + l), limit) + m + l) for m
+/// shared point numbers, t tuples, a axes, n points, and l listed deltas
+/// per tuple.
 pub fn gvar(
     gvar: &Gvar,
     glyph: u16,
@@ -70,50 +81,51 @@ pub fn gvar(
     work: &mut Work,
 ) -> Result<()> {
     let count = original.len();
-    deltas.total.clear();
-    deltas.total.resize(count, [0.0, 0.0]);
+    let Deltas {
+        total,
+        x,
+        y,
+        listed,
+    } = deltas;
+    total.clear();
+    total.resize(count, [0.0, 0.0]);
     let Some(mut tuples) = gvar.glyph(glyph)? else {
         return Ok(());
     };
     work.charge(tuples.shared.count as u64 + tuples.len() as u64 * coords.len().max(1) as u64)?;
     while let Some(tuple) = tuples.next(coords)? {
-        let listed = tuple.points.listed(count);
-        work.charge((count + listed) as u64)?;
-        let runs = tuple.deltas(listed, &mut deltas.x, &mut deltas.y)?;
+        let packed = tuple.points.listed(count);
+        work.charge((count + packed) as u64)?;
+        let runs = tuple.deltas(packed, x, y)?;
         work.charge(runs as u64)?;
         let scalar = tuple.scalar;
+        let mut tuple_deltas = x.iter().zip(&*y).map(|(x, y)| [x * scalar, y * scalar]);
         if tuple.points.all() {
-            for (total, (&x, &y)) in deltas.total.iter_mut().zip(deltas.x.iter().zip(&deltas.y)) {
-                total[0] += x as f32 * scalar;
-                total[1] += y as f32 * scalar;
+            for (total, delta) in total.iter_mut().zip(tuple_deltas) {
+                add(total, delta);
             }
             continue;
         }
-        deltas.tuple.clear();
-        deltas.tuple.resize(count, [0.0, 0.0]);
-        deltas.referenced.clear();
-        deltas.referenced.resize(count, false);
-        let mut index = 0;
-        let (x, y) = (&deltas.x, &deltas.y);
-        let (tuple_deltas, referenced) = (&mut deltas.tuple, &mut deltas.referenced);
+        listed.clear();
         tuple.points.each(|point| {
-            if point < count {
-                referenced[point] = true;
-                tuple_deltas[point][0] += x[index] as f32 * scalar;
-                tuple_deltas[point][1] += y[index] as f32 * scalar;
+            let Some(delta) = tuple_deltas.next().filter(|_| point < count) else {
+                return;
+            };
+            // A point listed again takes the sum of its deltas.
+            match listed.last_mut() {
+                Some(last) if last.point == point => add(&mut last.delta, delta),
+                _ => listed.push(Listed { point, delta }),
             }
-            index += 1;
         })?;
-        let mut start = 0;
-        for &end in ends {
-            if end > start && end <= count {
-                infer(original, &mut deltas.tuple, &deltas.referenced, start, end);
-            }
-            start = end;
+        for listed in &*listed {
+            add(&mut total[listed.point], listed.delta);
         }
-        for (total, delta) in deltas.total.iter_mut().zip(&deltas.tuple) {
-            total[0] += delta[0];
-            total[1] += delta[1];
+        let (mut start, mut rest) = (0, &listed[..]);
+        for &end in ends {
+            let (contour, after) =
+                rest.split_at(rest.iter().take_while(|listed| listed.point < end).count());
+            infer(original, total, start..end, contour);
+            (start, rest) = (end, after);
         }
     }
     Ok(())
@@ -153,96 +165,68 @@ pub fn move_phantoms(
         let (deltas, runs) = tuple.phantoms(tuple.points.listed(count), places)?;
         work.charge(runs as u64)?;
         for (total, delta) in total.iter_mut().zip(deltas) {
-            total[0] += delta[0];
-            total[1] += delta[1];
+            add(total, delta);
         }
     }
     for (point, delta) in phantoms.iter_mut().zip(total) {
-        point[0] += delta[0];
-        point[1] += delta[1];
+        add(point, delta);
     }
     Ok(())
 }
 
-/// Infers the deltas of the unreferenced points of the contour from
-/// `start` to the exclusive `end`, gap by gap between referenced points,
-/// as HarfBuzz's `apply_deltas_to_points` does. O(n) for its n points.
-fn infer(original: &[Point], deltas: &mut [Point], referenced: &[bool], start: usize, end: usize) {
-    let length = end - start;
-    let listed = referenced[start..end].iter().filter(|&&r| r).count();
-    if listed == 0 || listed == length {
-        return;
-    }
-    let next = |i: usize| if i + 1 == end { start } else { i + 1 };
-    let mut unreferenced = length - listed;
-    let mut j = start;
-    loop {
-        // The next gap: a referenced point followed by an unreferenced one.
-        let mut i;
-        loop {
-            i = j;
-            j = next(i);
-            if referenced[i] && !referenced[j] {
-                break;
-            }
-        }
-        let prev = i;
-        j = i;
-        loop {
-            i = j;
-            j = next(i);
-            if !referenced[i] && referenced[j] {
-                break;
-            }
-        }
-        let after = j;
-        let mut i = prev;
-        loop {
-            i = next(i);
-            if i == after {
-                break;
-            }
-            for axis in 0..2 {
-                deltas[i][axis] = infer_axis(original, deltas, i, prev, after, axis);
-            }
-            unreferenced -= 1;
-            if unreferenced == 0 {
-                return;
-            }
-        }
-    }
+/// Adds `delta` to `point`. O(1).
+fn add(point: &mut Point, delta: Point) {
+    point[0] += delta[0];
+    point[1] += delta[1];
 }
 
-/// The inferred delta on `axis` of point `target` between referenced
-/// points `prev` and `next`: theirs where it lies at or outside the pair,
-/// else interpolated by its original coordinate. O(1).
-fn infer_axis(
-    original: &[Point],
-    deltas: &[Point],
-    target: usize,
-    prev: usize,
-    next: usize,
-    axis: usize,
-) -> f32 {
-    let value = original[target][axis];
-    let (a, b) = (original[prev][axis], original[next][axis]);
-    let (da, db) = (deltas[prev][axis], deltas[next][axis]);
-    if a == b {
-        return if da == db { da } else { 0.0 };
+/// Adds to `total` the inferred deltas of the points of `contour` that
+/// `listed`, its listed ones, leaves out, gap by gap between one listed
+/// point and the next, as HarfBuzz's `apply_deltas_to_points` does. O(n)
+/// for its n points.
+fn infer(original: &[Point], total: &mut [Point], contour: Range<usize>, listed: &[Listed]) {
+    let (Some(first), Some(last)) = (listed.first(), listed.last()) else {
+        return;
+    };
+    for pair in listed.windows(2) {
+        let gap = pair[0].point + 1..pair[1].point;
+        fill(original, total, &pair[0], &pair[1], gap);
     }
-    if value <= a.min(b) {
-        return if a < b { da } else { db };
+    fill(original, total, last, first, last.point + 1..contour.end);
+    fill(original, total, last, first, contour.start..first.point);
+}
+
+/// Adds to `total` the deltas inferred for the points of `gap`, between
+/// the listed points `prev` and `next`: on each axis theirs where a point
+/// lies at or outside the pair, else interpolated by its original
+/// coordinate. O(n) for n points.
+fn fill(original: &[Point], total: &mut [Point], prev: &Listed, next: &Listed, gap: Range<usize>) {
+    if gap.is_empty() {
+        return;
     }
-    if value >= a.max(b) {
-        return if a > b { da } else { db };
+    for axis in 0..2 {
+        let (a, b) = (original[prev.point][axis], original[next.point][axis]);
+        let (da, db) = (prev.delta[axis], next.delta[axis]);
+        let (low, high) = if a < b { (da, db) } else { (db, da) };
+        for (total, original) in total[gap.clone()].iter_mut().zip(&original[gap.clone()]) {
+            let value = original[axis];
+            total[axis] += if a == b {
+                if da == db { da } else { 0.0 }
+            } else if value <= a.min(b) {
+                low
+            } else if value >= a.max(b) {
+                high
+            } else {
+                da + (value - a) / (b - a) * (db - da)
+            };
+        }
     }
-    da + (value - a) / (b - a) * (db - da)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::tables::Tag;
     use super::super::super::tables::tests::Bytes;
+    use super::super::super::tables::{TRUNCATED, Tag};
     use super::*;
 
     /// A tuple of a test table: its peak, its packed points or `None` for
@@ -340,6 +324,39 @@ mod tests {
         let mut work = Work::new(u64::MAX);
         super::gvar(&gvar, 0, &[16384], &original, &[3], &mut deltas, &mut work).unwrap();
         assert_eq!(deltas.total, [[6.0, -5.0], [7.0, -5.0], [8.0, -4.0]]);
+    }
+
+    #[test]
+    fn infers_the_points_before_the_first_and_after_the_last_listed_one() {
+        // A contour whose points a tuple leaves out, then one it lists the
+        // second point of, twice, and the fourth; it lists a point past the
+        // glyph's too.
+        let x = [0.0, 10.0, 0.0, 10.0, 20.0, 30.0, 40.0];
+        let original = x.map(|x| [x, 0.0]);
+        let listed = Some(vec![4, 0x03, 3, 0, 2, 9]);
+        let table = gvar_table(&[(16384, listed, vec![4, 6, 20, 99], vec![1, 1, 5, 99])]);
+        let gvar = Gvar::new(&table, 1).unwrap();
+        let (mut deltas, mut work) = (Deltas::default(), Work::new(u64::MAX));
+        let ends = [2, 7];
+        super::gvar(&gvar, 0, &[16384], &original, &ends, &mut deltas, &mut work).unwrap();
+        // The listed points share their y but not their y deltas, so the
+        // points between them take none.
+        let y = [0.0, 0.0, 0.0, 2.0, 0.0, 5.0, 0.0];
+        let x = [0.0, 0.0, 10.0, 10.0, 15.0, 20.0, 20.0];
+        assert_eq!(deltas.total, [0, 1, 2, 3, 4, 5, 6].map(|i| [x[i], y[i]]));
+    }
+
+    #[test]
+    fn rejects_a_tuple_whose_deltas_pass_its_end() {
+        let table = gvar_table(&[
+            (16384, None, vec![1, 2], vec![3]),
+            (16384, None, vec![1, 2], vec![3, 4]),
+        ]);
+        let gvar = Gvar::new(&table, 1).unwrap();
+        let (mut deltas, mut work) = (Deltas::default(), Work::new(u64::MAX));
+        let original = [[0.0, 0.0]; 2];
+        let varied = super::gvar(&gvar, 0, &[16384], &original, &[2], &mut deltas, &mut work);
+        assert_eq!(varied, Err(TRUNCATED));
     }
 
     #[test]

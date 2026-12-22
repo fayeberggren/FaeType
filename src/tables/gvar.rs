@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use super::var::axis_scalar;
-use super::{Error, Reader, Result, from, slice, u16_at, u32_at};
+use super::{Error, Reader, Result, TRUNCATED, from, padded, slice, u16_at, u32_at};
 
 const SHARED_POINT_NUMBERS: u16 = 0x8000;
 const COUNT_MASK: u16 = 0x0fff;
@@ -76,7 +76,8 @@ impl<'a> Gvar<'a> {
         let data = slice(self.data, self.array_at + start, end - start)?;
         let mut reader = Reader::new(data);
         let header = reader.u16()?;
-        let serialized = from(data, usize::from(reader.u16()?))?;
+        let serialized_at = usize::from(reader.u16()?);
+        let serialized = from(data, serialized_at)?;
         let (shared, next) = if header & SHARED_POINT_NUMBERS != 0 {
             Points::read(serialized, 0)?
         } else {
@@ -84,7 +85,8 @@ impl<'a> Gvar<'a> {
         };
         Ok(Some(Tuples {
             headers: reader,
-            data: serialized,
+            data: from(self.data, self.array_at + start + serialized_at)?,
+            end: serialized.len(),
             next,
             remaining: header & COUNT_MASK,
             shared,
@@ -98,9 +100,10 @@ impl<'a> Gvar<'a> {
 #[derive(Clone, Debug)]
 pub struct Tuples<'a> {
     headers: Reader<'a>,
-    /// The serialized data: the shared point numbers, if any, then each
-    /// tuple's data.
+    /// The serialized data, the shared point numbers, if any, then each
+    /// tuple's data, up to `end`, and all the table holds after it.
     data: &'a [u8],
+    end: usize,
     /// Where the next tuple's data starts.
     next: usize,
     remaining: u16,
@@ -215,27 +218,34 @@ impl<'a> Points<'a> {
 
 /// One tuple variation: its scalar at the instance, its points, and its
 /// packed x and y deltas.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Tuple<'a> {
     pub scalar: f32,
     pub points: Points<'a>,
     /// Whether `points` are the tuple's own, not [`Tuples::shared`].
     pub private: bool,
-    /// The packed deltas: x deltas, then y deltas.
-    deltas: &'a [u8],
+    /// The glyph's serialized data and all the table holds after it, and
+    /// where in it the packed deltas lie: x deltas, then y deltas.
+    data: &'a [u8],
+    deltas: Range<usize>,
 }
 
 impl Tuple<'_> {
-    /// Unpacks `count` x deltas, then `count` y deltas, into `x` and `y`,
-    /// and returns the number of runs. O(count).
-    pub fn deltas(&self, count: usize, x: &mut Vec<i32>, y: &mut Vec<i32>) -> Result<usize> {
-        let mut runs = 0;
-        let mut reader = Reader::new(self.deltas);
-        for axis in [x, y] {
-            axis.clear();
-            runs += unpack(&mut reader, count, 0..count, |_, delta| axis.push(delta))?;
+    /// Unpacks `count` x deltas, then `count` y deltas, into the start of
+    /// `x` and `y`, which it grows to have room for them, and returns the
+    /// number of runs. O(count).
+    pub fn deltas(&self, count: usize, x: &mut Vec<f32>, y: &mut Vec<f32>) -> Result<usize> {
+        for out in [&mut *x, &mut *y] {
+            if out.len() < count + STEP {
+                out.resize(count + STEP, 0.0);
+            }
         }
-        Ok(runs)
+        let mut axes = [x, y];
+        self.unpack(count, 0..count, |axis, place, _, step| {
+            *axes[axis][place..]
+                .first_chunk_mut()
+                .expect("a step past the deltas") = step;
+        })
     }
 
     /// The scaled deltas of the phantom points at `places` among `listed`
@@ -243,63 +253,93 @@ impl Tuple<'_> {
     /// 0 for a point the tuple leaves out. O(r + k) for r runs of deltas and
     /// k deltas at `places`.
     pub fn phantoms(&self, listed: usize, places: Places) -> Result<([[f32; 2]; 4], usize)> {
-        let mut deltas = [[0.0; 4]; 2];
+        let mut deltas = [[0.0; 2]; 4];
+        let runs = self.unpack(listed, places[0]..places[4], |axis, place, count, step| {
+            for (place, delta) in (place..).zip(&step[..count]) {
+                let point = places[1..4].partition_point(|&start| start <= place);
+                deltas[point][axis] += delta * self.scalar;
+            }
+        })?;
+        Ok((deltas, runs))
+    }
+
+    /// Reads `count` deltas for x, then as many for y, in runs of zeros,
+    /// bytes, words, or longs, and returns the number of runs. It calls
+    /// `each` with the deltas at places `kept`, up to [`STEP`] at a time:
+    /// their axis, the first one's place, their number, and their values,
+    /// after which the rest of the step means nothing. The others it passes
+    /// over a run at a time. O(r + k) for r runs and k deltas kept.
+    fn unpack(
+        &self,
+        count: usize,
+        kept: Range<usize>,
+        mut each: impl FnMut(usize, usize, usize, [f32; STEP]),
+    ) -> Result<usize> {
+        let mut packed = &self.data[self.deltas.start..];
         let mut runs = 0;
-        let mut reader = Reader::new(self.deltas);
-        for axis in &mut deltas {
-            let mut point = 0;
-            runs += unpack(&mut reader, listed, places[0]..places[4], |place, delta| {
-                while place >= places[point + 1] {
-                    point += 1;
-                }
-                axis[point] += delta as f32 * self.scalar;
-            })?;
+        for axis in 0..2 {
+            let mut each = |place, count, step| each(axis, place, count, step);
+            let mut at = 0;
+            while at < count {
+                let (&control, run) = packed.split_first().ok_or(TRUNCATED)?;
+                let end = (at + usize::from(control & 0x3f) + 1).min(count);
+                let places = kept.start.max(at)..kept.end.min(end);
+                let size = match control >> 6 {
+                    0 => widen::<1>(run, at, places, &mut each),
+                    1 => widen::<2>(run, at, places, &mut each),
+                    2 => widen::<0>(run, at, places, &mut each),
+                    _ => widen::<4>(run, at, places, &mut each),
+                };
+                packed = run.get(size * (end - at)..).ok_or(TRUNCATED)?;
+                at = end;
+                runs += 1;
+            }
         }
-        let [x, y] = deltas;
-        Ok((std::array::from_fn(|point| [x[point], y[point]]), runs))
+        if packed.len() < self.data.len() - self.deltas.end {
+            return Err(TRUNCATED);
+        }
+        Ok(runs)
     }
 }
 
-/// Reads `count` packed deltas from `reader`, in runs of zeros, bytes,
-/// words, or longs, and calls `each` with the place and value of those at
-/// places `kept`, passing over the rest of each run at once; returns the
-/// number of runs. O(r + k) for r runs and k deltas kept.
-fn unpack(
-    reader: &mut Reader,
-    count: usize,
-    kept: Range<usize>,
-    mut each: impl FnMut(usize, i32),
-) -> Result<usize> {
-    let (mut at, mut runs) = (0, 0);
-    while at < count {
-        let control = reader.u8()?;
-        let end = (at + usize::from(control & 0x3f) + 1).min(count);
-        let size = match control & 0xc0 {
-            0x80 => 0,
-            0x40 => 2,
-            0xc0 => 4,
-            _ => 1,
+/// How many deltas are decoded at a step.
+const STEP: usize = 8;
+
+/// Calls `each` for the big-endian signed integers at `places` in `run`,
+/// whose first is at `first`, as [`Tuple::unpack`] does, with zeros where
+/// `run` ends sooner, and returns the `N` bytes each takes. O(k) for k
+/// places.
+fn widen<const N: usize>(
+    run: &[u8],
+    first: usize,
+    places: Range<usize>,
+    each: &mut impl FnMut(usize, usize, [f32; STEP]),
+) -> usize {
+    let mut place = places.start;
+    while place < places.end {
+        let at = N * (place - first);
+        let last: [u8; 4 * STEP];
+        let bytes = match run.get(at..at + N * STEP) {
+            Some(bytes) => bytes,
+            None => {
+                last = padded(run, at);
+                &last[..N * STEP]
+            }
         };
-        let run = reader.bytes((end - at) * size)?;
-        let places = kept.start.clamp(at, end)..kept.end.min(end);
-        let run = &run[(places.start - at) * size..];
-        match size {
-            0 => places.for_each(|place| each(place, 0)),
-            1 => (places.zip(run)).for_each(|(place, &byte)| each(place, i32::from(byte as i8))),
-            2 => (places.zip(run.as_chunks().0))
-                .for_each(|(place, &word)| each(place, i32::from(i16::from_be_bytes(word)))),
-            _ => (places.zip(run.as_chunks().0))
-                .for_each(|(place, &long)| each(place, i32::from_be_bytes(long))),
-        }
-        at = end;
-        runs += 1;
+        let step = std::array::from_fn(|i| {
+            let mut long = [0; 4];
+            long[..N].copy_from_slice(&bytes[N * i..N * i + N]);
+            (i64::from(i32::from_be_bytes(long)) >> (32 - 8 * N)) as f32
+        });
+        each(place, STEP.min(places.end - place), step);
+        place += STEP;
     }
-    Ok(runs)
+    N
 }
 
-/// The 2.14 value of axis `axis` in a tuple record's bytes.
-fn coordinate(bytes: &[u8], axis: usize) -> i32 {
-    i32::from(i16::from_be_bytes([bytes[2 * axis], bytes[2 * axis + 1]]))
+/// The 2.14 value at the start of a tuple record's bytes.
+fn coordinate(bytes: &[u8]) -> i32 {
+    i32::from(i16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
 impl<'a> Tuples<'a> {
@@ -312,11 +352,11 @@ impl<'a> Tuples<'a> {
         self.remaining == 0
     }
 
-    /// The next tuple and its scalar at normalized `coords`, passing over
-    /// tuples whose scalar is 0; `None` after the last, or, as in HarfBuzz,
-    /// where the headers run past the glyph's data. O(a) for a axes per
-    /// tuple header read, and O(r) for the r point runs of the tuple
-    /// returned.
+    /// The next tuple and its scalar at normalized `coords`, one for each
+    /// axis, passing over tuples whose scalar is 0; `None` after the last,
+    /// or, as in HarfBuzz, where the headers run past the glyph's data.
+    /// O(a) for a axes per tuple header read, and O(r) for the r point runs
+    /// of the tuple returned.
     pub fn next(&mut self, coords: &[i32]) -> Result<Option<Tuple<'a>>> {
         while self.remaining > 0 {
             self.remaining -= 1;
@@ -328,18 +368,21 @@ impl<'a> Tuples<'a> {
             if scalar == 0.0 {
                 continue;
             }
-            let tuple = slice(self.data, at, size)?;
+            if self.next > self.end {
+                return Err(TRUNCATED);
+            }
             let private = index & PRIVATE_POINT_NUMBERS != 0;
             let (points, deltas_at) = if private {
-                Points::read(tuple, 0)?
+                Points::read(&self.data[..self.next], at)?
             } else {
-                (self.shared, 0)
+                (self.shared, at)
             };
             return Ok(Some(Tuple {
                 scalar,
                 points,
                 private,
-                deltas: from(tuple, deltas_at)?,
+                data: self.data,
+                deltas: deltas_at..self.next,
             }));
         }
         Ok(None)
@@ -350,8 +393,8 @@ impl<'a> Tuples<'a> {
     /// tuple that is not there. O(a) for a axes.
     fn header(&mut self, coords: &[i32]) -> Result<(usize, u16, f32)> {
         let width = 2 * self.axes;
-        let size = usize::from(self.headers.u16()?);
-        let index = self.headers.u16()?;
+        let header = self.headers.u32()?;
+        let (size, index) = ((header >> 16) as usize, header as u16);
         let peak = if index & EMBEDDED_PEAK_TUPLE != 0 {
             Some(self.headers.bytes(width)?)
         } else {
@@ -359,7 +402,7 @@ impl<'a> Tuples<'a> {
             slice(self.peaks, width * shared, width).ok()
         };
         let intermediate = if index & INTERMEDIATE_REGION != 0 {
-            Some((self.headers.bytes(width)?, self.headers.bytes(width)?))
+            Some(self.headers.bytes(2 * width)?.split_at(width))
         } else {
             None
         };
@@ -367,13 +410,16 @@ impl<'a> Tuples<'a> {
             return Ok((size, index, 0.0));
         };
         let mut scalar = 1.0;
-        for axis in 0..self.axes {
-            let peak = coordinate(peak, axis);
+        for (axis, (peak, &coord)) in peak.chunks_exact(2).zip(coords).enumerate() {
+            let peak = coordinate(peak);
             let (start, end) = match intermediate {
-                Some((start, end)) => (coordinate(start, axis), coordinate(end, axis)),
+                Some((starts, ends)) => (
+                    coordinate(&starts[2 * axis..]),
+                    coordinate(&ends[2 * axis..]),
+                ),
                 None => (peak.min(0), peak.max(0)),
             };
-            scalar *= axis_scalar(start, peak, end, coords.get(axis).copied().unwrap_or(0));
+            scalar *= axis_scalar(start, peak, end, coord);
             if scalar == 0.0 {
                 break;
             }
@@ -386,6 +432,37 @@ impl<'a> Tuples<'a> {
 mod tests {
     use super::*;
 
+    /// A delta's axis, place, and value.
+    type Unpacked = (usize, usize, f32);
+
+    /// The deltas at places `kept` of the `count` that `packed` holds for
+    /// each axis, and the number of runs.
+    fn unpacked(packed: &[u8], count: usize, kept: Range<usize>) -> Result<(Vec<Unpacked>, usize)> {
+        let tuple = Tuple {
+            scalar: 1.0,
+            points: Points::ALL,
+            private: false,
+            data: packed,
+            deltas: 0..packed.len(),
+        };
+        let mut out = Vec::new();
+        let runs = tuple.unpack(count, kept, |axis, place, count, step| {
+            out.extend(
+                (place..)
+                    .zip(&step[..count])
+                    .map(|(place, &d)| (axis, place, d)),
+            );
+        })?;
+        Ok((out, runs))
+    }
+
+    /// The deltas `values` of axis `axis`, the first at place `from`.
+    fn listed(axis: usize, from: usize, values: &[f32]) -> impl Iterator<Item = Unpacked> {
+        (from..)
+            .zip(values)
+            .map(move |(place, &value)| (axis, place, value))
+    }
+
     #[test]
     fn unpacks_runs_of_zeros_bytes_words_and_longs() {
         let packed = [
@@ -394,28 +471,60 @@ mod tests {
             0x40, 0x01, 0x00, // one word: 256
             0xc0, 0x00, 0x01, 0x00, 0x00, // one long: 65.536
         ];
-        let unpacked = |bytes, kept| {
-            let mut out = Vec::new();
-            let each = |place, delta| out.push((place, delta));
-            unpack(&mut Reader::new(bytes), 7, kept, each).map(|runs| (runs, out))
-        };
-        let deltas = [
-            (0, 5),
-            (1, -5),
-            (2, 0),
-            (3, 0),
-            (4, 0),
-            (5, 256),
-            (6, 65536),
-        ];
+        let deltas = [5.0, -5.0, 0.0, 0.0, 0.0, 256.0, 65536.0];
+        let both = packed.repeat(2);
         for from in 0..=7 {
             for to in from..=7 {
-                let expected = (4, deltas[from..to].to_vec());
-                assert_eq!(unpacked(&packed, from..to).unwrap(), expected);
+                let kept = &deltas[from..to];
+                let expected = listed(0, from, kept).chain(listed(1, from, kept)).collect();
+                assert_eq!(unpacked(&both, 7, from..to), Ok((expected, 8)));
             }
         }
-        assert!(unpacked(&packed[..4], 0..7).is_err());
-        assert!(unpacked(&packed[..packed.len() - 1], 0..1).is_err());
+        for cut in 0..both.len() {
+            for kept in [0..7, 0..1] {
+                assert_eq!(
+                    unpacked(&both[..cut], 7, kept),
+                    Err(TRUNCATED),
+                    "{cut} bytes"
+                );
+            }
+        }
+        // A run longer than the deltas asked for ends with them.
+        let expected = vec![(0, 0, 5.0), (1, 0, 6.0)];
+        assert_eq!(unpacked(&[0x01, 5, 0x01, 6], 1, 0..1), Ok((expected, 2)));
+    }
+
+    #[test]
+    fn unpacks_runs_of_every_length() {
+        for length in 1..=64 {
+            for (kind, size) in [(0x00, 1), (0x40, 2), (0x80, 0), (0xc0, 4)] {
+                // Values that need all of a run's bytes, of either sign.
+                let value = |i: i32| match size {
+                    0 => 0,
+                    1 => 100 - 3 * i,
+                    2 => 500 * i - 16_000,
+                    _ => 1 << 24 | i << 8 | (i % 2) << 31,
+                };
+                let mut packed = vec![kind | (length - 1) as u8];
+                for i in 0..length {
+                    packed.extend(&value(i).to_be_bytes()[4 - size..]);
+                }
+                // A run of one byte ends each axis, the last the data too.
+                packed.extend([0x00, 0xff]);
+                let values: Vec<f32> = (0..length)
+                    .map(value)
+                    .chain([-1])
+                    .map(|v| v as f32)
+                    .collect();
+                let expected = listed(0, 0, &values).chain(listed(1, 0, &values)).collect();
+                let count = values.len();
+                assert_eq!(
+                    unpacked(&packed.repeat(2), count, 0..count),
+                    Ok((expected, 4)),
+                    "{length} deltas of {size} bytes"
+                );
+            }
+        }
     }
 
     #[test]

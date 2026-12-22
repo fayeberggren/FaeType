@@ -1898,12 +1898,12 @@ each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
 
 | Outline glyphs | Instructions | The face turns hostile |
 |---|---|---|
-| Loading in just under 3 × 2²¹ units, for extents or a raster at 16 px, most in the headers of `gvar` tuples with an intermediate region on the one axis | 9,8 × 10⁸ a load | Never |
+| Loading in just under 3 × 2²¹ units, for extents or a raster at 16 px, most in the headers of `gvar` tuples with an intermediate region on the one axis | 7,4 × 10⁸ a load | Never |
 | Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,0 × 10⁸ a raster | Never |
 | Of 3.300 random curves at 4.096 px, weighing just under what a raster lets out there, coverage on the CPU included | 2,4 × 10⁹ a raster | Never |
 | Of 9.700 such curves, close to the glyph limit | 6,7 × 10⁹ a raster | At its third draw |
-| Phantom points read in just under 2¹⁵ units, for a varied advance: 4.095 tuples that each list three points | 3,9 × 10⁶ a read | Never |
-| Phantom points read in 793.000 units, for a varied advance: 60 tuples for the same 6.553 points, each point number and delta packed as a run of its own | 6,1 × 10⁹ in all | After 89 reads |
+| Phantom points read in just under 2¹⁵ units, for a varied advance: 4.095 tuples that each list three points | 4,3 × 10⁶ a read | Never |
+| Phantom points read in 793.000 units, for a varied advance: 60 tuples that list one phantom point 6.553 times, each point number and delta packed as a run of its own | 8,0 × 10⁹ in all | After 89 reads |
 
 At 16 px a raster's own limits hold it close to what it lets out, but for its
 overlap test, which has none. One at every limit adds 5.512.192 units more

@@ -472,7 +472,6 @@ fn load_glyph(
     let data = glyf::glyph(source.glyf, &source.loca, glyph)?;
     let Some(data) = data else {
         scratch.own.clear();
-        scratch.own_ends.clear();
         scratch
             .own
             .extend(default_phantoms(source, glyph, 0.0, 0.0));
@@ -481,7 +480,7 @@ fn load_glyph(
             glyph,
             coords,
             &mut scratch.own,
-            &scratch.own_ends,
+            &[],
             &mut scratch.deltas,
             budget,
         )?;
@@ -511,15 +510,13 @@ fn load_glyph(
     }
     budget.components += components.len() as u32;
     scratch.own.clear();
-    scratch.own_ends.clear();
-    for (index, component) in components.iter().enumerate() {
+    for component in &components {
         let offset = if component.flags & ARGS_ARE_XY_VALUES != 0 {
             component.args.map(|arg| arg as f32)
         } else {
             [0.0, 0.0]
         };
         scratch.own.push(offset);
-        scratch.own_ends.push(index + 1);
     }
     scratch
         .own
@@ -529,7 +526,7 @@ fn load_glyph(
         glyph,
         coords,
         &mut scratch.own,
-        &scratch.own_ends,
+        &[],
         &mut scratch.deltas,
         budget,
     )?;
