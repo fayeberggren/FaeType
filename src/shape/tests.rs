@@ -688,6 +688,92 @@ fn a_pair_lookup_applies_its_first_subtable_that_holds_the_pair() {
     }
 }
 
+#[test]
+fn no_subtable_follows_the_one_the_budget_ends_in() {
+    use super::accel::{GPOS, GSUB};
+    use super::apply::{Context, State, Tables};
+    use super::buffer::{Buffer, GlyphInfo, Position, gprops};
+    // 'a' before 'c' alone, in the first subtable of each lookup, and
+    // before 'b', in the second, past the marks the lookup ignores.
+    let cov_a = coverage1(&[1]);
+    let reverse = |ahead: u16| {
+        let mut out = Bytes::default();
+        out.u16(1)
+            .u16(14)
+            .u16(0)
+            .u16(1)
+            .u16(14 + cov_a.len() as u16);
+        out.u16(1).u16(50);
+        out.bytes(&cov_a).bytes(&coverage1(&[ahead]));
+        out.0
+    };
+    let pair = |second: u16| {
+        let mut out = Bytes::default();
+        out.u16(1).u16(12).u16(0x0004).u16(0).u16(1);
+        out.u16(12 + cov_a.len() as u16).bytes(&cov_a);
+        out.u16(1).u16(second).i16(-20);
+        out.0
+    };
+    let ignoring_marks = |mut lookup: Lookup| {
+        lookup.flag = 0x0008;
+        layout_table(&[(b"test", &[0])], &[], &[lookup])
+    };
+    let instance = face(&[
+        (
+            b"GSUB",
+            ignoring_marks(lookup(8, [3, 2].map(reverse).to_vec())),
+        ),
+        (
+            b"GPOS",
+            ignoring_marks(lookup(2, [3, 2].map(pair).to_vec())),
+        ),
+    ]);
+    let layout = instance.face().layout();
+    let applied = |which: usize, max_ops: i64| {
+        let prepared = layout.tables[which].as_ref().expect("a table");
+        let t = Tables {
+            which,
+            data: &instance.face().font().data()[prepared.range.clone()],
+            lookups: &prepared.lookups,
+            gdef: Default::default(),
+            found: &layout.found,
+            store: None,
+            scalars: &[],
+            ppem: 0,
+            upem: 1000,
+        };
+        // A search past the 32 marks costs one operation.
+        let mut buffer = Buffer::new(34, Direction::LeftToRight);
+        for glyph in [&[1][..], &[28; 32], &[2]].concat() {
+            let mut info = GlyphInfo::new(u32::from(glyph), 0);
+            (info.glyph, info.mask) = (glyph, 1);
+            info.glyph_props = match glyph {
+                28 => gprops::MARK,
+                _ => gprops::BASE_GLYPH,
+            };
+            buffer.info.push(info);
+            buffer.pos.push(Position::default());
+        }
+        buffer.max_ops = max_ops;
+        let lookup = &t.lookups[0];
+        let s = State {
+            lookup_props: lookup.props,
+            ..State::default()
+        };
+        let mut context = Context {
+            t,
+            s,
+            buffer: &mut buffer,
+        };
+        let applied = context.apply_at(0, lookup);
+        (applied, buffer.info[0].glyph, buffer.pos[0].x_advance)
+    };
+    assert_eq!(applied(GSUB, 1), (true, 50, 0));
+    assert_eq!(applied(GSUB, 0), (false, 1, 0));
+    assert_eq!(applied(GPOS, 1), (true, 1, -20));
+    assert_eq!(applied(GPOS, 0), (false, 1, 0));
+}
+
 /// An anchor of format 1.
 pub(super) fn anchor(x: i16, y: i16) -> Vec<u8> {
     let mut out = Bytes::default();

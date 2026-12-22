@@ -312,9 +312,16 @@ pub fn pair_lookup(context: &mut Context, index: u16, lookup: &LookupInfo) -> bo
         Ok(at) => outcome(Some(context.buffer.info[at].glyph)),
         Err(_) => outcome(None),
     };
-    context
-        .buffer
-        .charge(covering * (skipped / SKIPPED_PER_OPERATION));
+    let cost = skipped / SKIPPED_PER_OPERATION;
+    if cost > 0 && covering > 0 {
+        // Each subtable that covers `first` searches past the skipped
+        // glyphs, and none follows the one the budget ends in.
+        context.buffer.charge((covering - 1) * cost);
+        if !context.buffer.successful {
+            return false;
+        }
+        context.buffer.charge(cost);
+    }
     let Ok(second) = second else {
         return false;
     };

@@ -508,7 +508,8 @@ impl Context<'_, '_> {
 
     /// Applies `lookup`, lookup `index`, at `idx`, whose glyph its digest
     /// may hold: its first subtable that applies, past those whose digest
-    /// rules the glyph out. O(subtables × the subtable's work).
+    /// rules the glyph out, and none past the one the budget ends in.
+    /// O(subtables × the subtable's work).
     pub fn apply_at(&mut self, index: u16, lookup: &LookupInfo) -> bool {
         let kind = lookup.kind;
         if self.t.which == GPOS && kind == 2 {
@@ -528,6 +529,9 @@ impl Context<'_, '_> {
             };
             if applied.unwrap_or(false) {
                 return true;
+            }
+            if !self.buffer.successful {
+                return false;
             }
         }
         false
