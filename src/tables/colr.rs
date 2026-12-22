@@ -213,7 +213,8 @@ impl<'a> Colr<'a> {
     /// The clip box of `glyph`, `[x_min, y_min, x_max, y_max]` in font
     /// units, a variable one moved by its deltas under the store's region
     /// `scalars` and rounded outward; `None` when it has none or its box
-    /// is malformed. O(log c) for c clip records.
+    /// is malformed. O(log c + k) for c clip records and its delta sets' k
+    /// regions.
     pub fn clip_box(&self, glyph: u16, scalars: &[f32]) -> Option<[f32; 4]> {
         let (at, count) = self.clip_list?;
         let records = slice(self.data, at + 5, 7 * count as usize).ok()?;
@@ -487,8 +488,8 @@ impl<'a> Colr<'a> {
         })
     }
 
-    /// The colour line at `offset`, variable when `variable`. O(s) for s
-    /// stops.
+    /// The colour line at `offset`, variable when `variable`. O(s × (k + 1))
+    /// for s stops and their delta sets' k regions.
     fn color_line(&self, offset: usize, variable: bool, scalars: &[f32]) -> Result<ColorLine> {
         let mut r = Reader::at(self.data, offset)?;
         let extend = r.u8()?;

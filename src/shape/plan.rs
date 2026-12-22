@@ -673,8 +673,9 @@ fn language_features(table: &Table, selection: &Selection) -> Vec<(Tag, u16)> {
 }
 
 /// Builds the plan of `key` for a face whose tables are `tables`
-/// (`GSUB` and `GPOS`, parsed) with `layout`'s lookups. O(features ×
-/// lookups log lookups).
+/// (`GSUB` and `GPOS`, parsed) with `layout`'s lookups. O(f log f + stages ×
+/// f + l log l + f × s) for f features, l lookups they take, and s
+/// substitutions of the feature variations that hold.
 pub fn build(
     key: PlanKey,
     layout: &Layout,

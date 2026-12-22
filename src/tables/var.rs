@@ -159,8 +159,8 @@ impl<'a> Avar<'a> {
     }
 
     /// Maps the 16.16 `coords` in place through the segment maps, then
-    /// version 2's deltas. O(a × m + r × a) for a axes, m mappings per
-    /// axis, and r regions of version 2's store.
+    /// version 2's deltas. O(a × (m + r + k)) for a axes, m mappings per
+    /// axis, r regions of version 2's store, and k of a delta set.
     pub fn map(&self, coords: &mut [i32]) {
         let mut at = 8;
         for coord in coords.iter_mut().take(self.axes) {

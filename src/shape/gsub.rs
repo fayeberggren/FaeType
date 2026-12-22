@@ -107,7 +107,8 @@ fn multiple(context: &mut Context, data: &[u8]) -> Result<bool> {
 }
 
 /// Type 3: the alternate the feature's value names, or a random one
-/// under `rand` at its largest value. O(1).
+/// under `rand` at its largest value. O(1), or O(min(n, 255)) under `rand`
+/// for a run of n glyphs, which it marks unsafe to break.
 fn alternate(context: &mut Context, data: &[u8]) -> Result<bool> {
     if u16_at(data, 0)? != 1 {
         return Ok(false);

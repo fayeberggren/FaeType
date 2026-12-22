@@ -203,8 +203,9 @@ fn variation_selector_cluster(face: &Face, buffer: &mut Buffer, end: usize) {
 }
 
 /// Normalizes the run and maps its characters to glyphs, as `plan`'s
-/// shaper asks: in its mode, with its mark reordering. O(n + Σ mark runs²,
-/// each run at most 32 long).
+/// shaper asks: in its mode, with its mark reordering. O(n + Σ mark runs²),
+/// each run at most 32 long, and O(log s) for the s segments of `cmap` for
+/// each character whose glyph the face's cache does not hold.
 pub fn normalize(face: &Face, buffer: &mut Buffer, plan: &Plan) {
     if buffer.is_empty() {
         return;

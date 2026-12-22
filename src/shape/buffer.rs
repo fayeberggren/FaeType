@@ -451,7 +451,7 @@ impl Buffer {
         self.len() - self.idx
     }
 
-    /// A ligature ID: the next of a 3-bit serial, never 0.
+    /// A ligature ID: the next of a 3-bit serial, never 0. O(1).
     pub fn allocate_lig_id(&mut self) -> u8 {
         loop {
             self.serial = self.serial.wrapping_add(1);
@@ -646,7 +646,9 @@ impl Buffer {
     }
 
     /// Moves the input position so `i` glyphs are output, copying input
-    /// forward or rewinding output into the input. O(distance).
+    /// forward or rewinding output into the input. O(distance), and O(the
+    /// glyphs left in the input) more when the rewound ones find no room
+    /// before them, all charged.
     pub fn move_to(&mut self, i: usize) -> bool {
         if !self.have_output {
             self.idx = i;

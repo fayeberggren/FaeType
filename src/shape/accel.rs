@@ -34,6 +34,7 @@ impl Digest {
         masks: [u64::MAX; 3],
     };
 
+    /// Adds `glyph`. O(1).
     pub fn add(&mut self, glyph: u16) {
         for (mask, shift) in self.masks.iter_mut().zip(SHIFTS) {
             *mask |= 1 << ((u32::from(glyph) >> shift) & 63);
@@ -56,6 +57,7 @@ impl Digest {
         }
     }
 
+    /// Whether it may hold `glyph`. O(1).
     #[inline]
     pub fn may_have(&self, glyph: u16) -> bool {
         self.masks
@@ -64,6 +66,7 @@ impl Digest {
             .all(|(mask, shift)| mask & (1 << ((u32::from(glyph) >> shift) & 63)) != 0)
     }
 
+    /// Whether it may hold a glyph that `other` does. O(1).
     pub fn may_intersect(&self, other: &Digest) -> bool {
         self.masks.iter().zip(&other.masks).all(|(a, b)| a & b != 0)
     }
@@ -373,9 +376,9 @@ fn range_of(font: &Font, table: &[u8]) -> Range<usize> {
 }
 
 impl Layout {
-    /// The layout data of `font`. O(L + n + m) for L lookups and n bytes
-    /// of `GSUB` and `GPOS`, within the budgets of their checks, and m
-    /// bytes of `morx`.
+    /// The layout data of `font`. O(L + n + C log C + m) for L lookups, n
+    /// bytes, and C coverage entries of `GSUB` and `GPOS`, within the
+    /// budgets of their checks, and m bytes of `morx`.
     pub fn new(font: &Font) -> Layout {
         let gdef_bytes = font
             .table(Tag::new(b"GDEF"))

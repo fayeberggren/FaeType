@@ -258,8 +258,9 @@ impl PairOutcome {
 /// adds when that is all it does, the face's cache keeps per pair of
 /// glyphs; the glyphs skipped to the second are charged for each covering
 /// subtable, as matching per subtable charges them. Whether it applied.
-/// O(subtables × log n), O(log n) for a pair the cache holds, O(1) for
-/// one it holds the advance of with no glyph between.
+/// O(skipped glyphs), and besides O(subtables × log n), O(log n) for a pair
+/// the cache holds, or O(1) for one it holds the advance of with no glyph
+/// between.
 pub fn pair_lookup(context: &mut Context, index: u16, lookup: &LookupInfo) -> bool {
     let idx = context.buffer.idx;
     let first = context.buffer.info[idx].glyph;
