@@ -3030,8 +3030,10 @@ coefficients pass their [memory](codecs.md#jpeg):
 | PNG, as 16-bit RGBA | 331 million |
 | JPEG, in as many scans as its limits allow | 394 million |
 
-The dearest document measured, of a JPEG of 4 components each coded 12 times,
-takes 2,4 × 10¹⁰ instructions drawn at up to 512 px, and 4,1 × 10¹⁰ at 4.096.
+A document costs what its images take and what its picture does, each up to its
+own limit ([Limits of a picture](#limits-of-a-picture)). The dearest images
+measured, 39 PNGs whose `cHRM` primaries convert through a matrix, take
+1,8 × 10¹⁰ instructions with their drawing at 64 px.
 
 ## Unicode
 
