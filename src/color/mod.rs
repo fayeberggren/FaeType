@@ -135,18 +135,13 @@ pub fn drain(size: f32) -> u64 {
     paint::MAX_WORK.min(3 * ((1 << 20) + (3 << 8) * s * s))
 }
 
-/// Adds a colour picture of `face` drawn at `size` to the face's
-/// [`Meter::Picture`] strain ([`Face::strain`]): 32 for each pixel operation
-/// of the `work` it took, its compilation's among them, as far as it got, and
-/// at most its limit ([`paint::max_work`]); letting out 32 for each that
-/// [`drain`] gives, or, unless it was `drawn`, no more than it adds, so a
-/// glyph that draws nothing, asked for anew each time, cannot make room for
-/// heavy ones. O(1).
+/// Strains `face` by a colour picture of `size`: by the pixel operations of
+/// its `work`, its compilation's among them, as far as it got, and at most
+/// its limit ([`paint::max_work`]), letting out what [`drain`] gives
+/// ([`Face::strain_by`]). O(1).
 fn strain(face: &Face, size: f32, work: u64, drawn: bool) {
-    let work = 32 * work.min(paint::max_work(size));
-    let drain = 32 * drain(size);
-    let drain = if drawn { drain } else { drain.min(work) };
-    face.strain_by(Meter::Picture, work, drain);
+    let work = work.min(paint::max_work(size));
+    face.strain_by(Meter::Picture, work, drain(size), drawn);
 }
 
 /// The face's `SVG ` table, when it parses. O(log t + r) for r records.

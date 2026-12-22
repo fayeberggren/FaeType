@@ -29,7 +29,7 @@ mod scale;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::face::Face;
+use crate::face::{Face, MAX_DECODED, Meter};
 use crate::image::{self, Form, Work, jpeg, png};
 use crate::tables::ebdt::{self, Ebdt, Image};
 use crate::tables::eblc::{self, Eblc, Location};
@@ -136,7 +136,8 @@ enum Found {
 pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Color {
     let mut work = Work::new(image::MAX_WORK);
     let color = color_glyph_within(face, glyph, ppem, &mut work);
-    face.strain_decoding(work.spent());
+    let drawn = matches!(color, Color::Bitmap(_));
+    face.strain_by(Meter::Decode, work.spent(), MAX_DECODED, drawn);
     color
 }
 

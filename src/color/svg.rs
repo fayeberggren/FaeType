@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::{ColorPicture, Error, Rendered, Style};
 use crate::compress::{Inflate, Limits as Inflation};
-use crate::face::FaceInstance;
+use crate::face::{FaceInstance, MAX_DECODED, Meter};
 use crate::image::DEFLATE_BLOCK_WORK;
 use crate::paint::Color;
 use crate::svg::{Limits, Spent, SvgDocument};
@@ -173,9 +173,9 @@ pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rend
             &mut spent,
         )
         .map_err(error);
-    let pictured = matches!(drawn, Ok(Some(_)));
-    super::strain(instance.face(), style.size, spent.work, pictured);
-    instance.face().strain_decoding(spent.decoding);
+    let (face, pictured) = (instance.face(), matches!(drawn, Ok(Some(_))));
+    super::strain(face, style.size, spent.work, pictured);
+    face.strain_by(Meter::Decode, spent.decoding, MAX_DECODED, pictured);
     Ok(match drawn? {
         Some((picture, x, y, reads_foreground)) => Rendered::Picture(ColorPicture {
             picture,

@@ -1364,7 +1364,7 @@ fn heavy_pictures_strain_their_face() {
     assert!(strain() - abandoned >= heavy);
     instance
         .face()
-        .strain_by(Meter::Picture, crate::face::MAX_STRAIN, 0);
+        .strain_by(Meter::Picture, crate::face::MAX_STRAIN / 32, 0, true);
     assert_eq!(draw(&instance, 3), Ok(Rendered::Notdef));
     // A refusal for its size, before any work, strains nothing.
     let wide = br#"<svg xmlns="http://www.w3.org/2000/svg">

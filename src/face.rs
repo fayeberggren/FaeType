@@ -382,12 +382,23 @@ impl Face {
         self.state.load(Ordering::Relaxed) >= HOSTILE
     }
 
-    /// Adds `work` to the face's strain for `meter` and lets out `drain`,
-    /// never below 0; past [`MAX_STRAIN`] the face turns hostile, the
-    /// first call to take it there logging one line, and past twice that
-    /// dead. O(1), retried while other threads change the strain at once.
-    pub(crate) fn strain_by(&self, meter: Meter, work: u64, drain: u64) {
+    /// Adds one draw's `work` to the face's strain for `meter` and lets out
+    /// `drain`, never below 0, or, unless it has `drawn` something, no more
+    /// than it adds, so a glyph that draws nothing, asked for anew each
+    /// time, cannot make room for heavy ones; both in the work's own units,
+    /// which it weighs ([`Meter`]). Past [`MAX_STRAIN`] the face turns
+    /// hostile, the first call to take it there logging one line, and past
+    /// twice that dead. O(1), retried while other threads change the strain
+    /// at once.
+    pub(crate) fn strain_by(&self, meter: Meter, work: u64, drain: u64, drawn: bool) {
         let strain = &self.strain[meter as usize];
+        let drain = if drawn { drain } else { drain.min(work) };
+        let weight = match meter {
+            Meter::Raster => 1,
+            Meter::Picture => 32,
+            Meter::Decode => 16,
+        };
+        let (work, drain) = (work.saturating_mul(weight), drain.saturating_mul(weight));
         let mut level = strain.load(Ordering::Relaxed);
         let next = loop {
             let next = level.saturating_add(work).saturating_sub(drain);
@@ -423,15 +434,6 @@ impl Face {
                 self.id
             ));
         }
-    }
-
-    /// Adds the `units` of reading and decoding work an SVG glyph's or
-    /// colour bitmap's images took ([`crate::image::Work`]) to the face's
-    /// [`Meter::Decode`] strain, 16 for each unit past [`MAX_DECODED`].
-    /// O(1).
-    pub(crate) fn strain_decoding(&self, units: u64) {
-        let past = units.saturating_sub(MAX_DECODED);
-        self.strain_by(Meter::Decode, 16 * past, 0);
     }
 
     pub fn axes(&self) -> &[Axis] {
@@ -773,38 +775,31 @@ pub const MAX_REFERENCE_WORK: u64 = 1 << 25;
 pub const MAX_FLATTENED: usize = 1 << 21;
 
 /// The strain past which a face is hostile ([`Face::strain`]): 2³⁰ units
-/// of work beyond what the drains let out, about 3,8 × 10⁹ instructions
-/// of rasters or pictures, and 2²⁶ units of decoding past
-/// [`MAX_DECODED`], at most about 6 × 10⁹ instructions
-/// ([`crate::image::Work`]). The face draws `.notdef` in place of every
-/// glyph from then on, and rasterises nothing once a strain passes twice
-/// that, which only a `.notdef` heavier than its drain, or work already
-/// under way, can then add.
+/// of about 4 instructions beyond what the drains let out. The face draws
+/// `.notdef` in place of every glyph from then on, and rasterises nothing
+/// once a strain passes twice that, which only a `.notdef` heavier than its
+/// drain, or work already under way, can then add.
 pub const MAX_STRAIN: u64 = 1 << 30;
 
-/// What a face's strains meter ([`Face::strain`]): rasters and pictures in
-/// units of about 3,5 instructions, as fill work retires them, and
-/// decoding in 16ths of [`crate::image::Work`]'s units.
+/// What a face's strains meter ([`Face::strain`]), each in units of about 4
+/// instructions: a raster's of about 3,5, a picture's of 2,6, and an
+/// image's of at most 5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Meter {
     /// Each outline raster, glyph and `.notdef` fallback together, at every
     /// size: its weighted work ([`RasterWork::weighted`]), letting out
-    /// [`RasterWork::drain`], or no more than its work when it draws
-    /// nothing; and each read of phantom points, for a varied advance without
-    /// `HVAR` or a vertical origin without `VORG`, weighed as a raster's
-    /// load, letting out no more than
-    /// it adds and at most 2¹⁹.
+    /// [`RasterWork::drain`]; and each read of phantom points, for a varied
+    /// advance without `HVAR` or a vertical origin without `VORG`, weighed
+    /// as a raster's load, letting out no more than it adds and at most 2¹⁹.
     Raster,
     /// Each colour picture, at every size: 32 for each pixel operation it
     /// took, at most its limit ([`crate::paint::max_work`]), letting out 32
-    /// for each that [`crate::color::drain`] gives, or no more than it adds
-    /// when it draws nothing ([`crate::color::render`]).
+    /// for each that [`crate::color::drain`] gives
+    /// ([`crate::color::render`]).
     Picture,
     /// Each SVG glyph or colour bitmap drawn, at every size: 16 for each
     /// unit of its images' reading and decoding work
-    /// ([`crate::image::Work`]), letting out no more than that and at most
-    /// 16 × [`MAX_DECODED`] ([`crate::color::svg::render`],
-    /// [`crate::bitmap::color_glyph`]).
+    /// ([`crate::image::Work`]), letting out 16 × [`MAX_DECODED`].
     Decode,
 }
 
@@ -1272,7 +1267,7 @@ impl FaceInstance {
         }
         .weighted();
         let face = &self.0.face;
-        face.strain_by(Meter::Raster, read, read.min(PHANTOM_DRAIN));
+        face.strain_by(Meter::Raster, read, PHANTOM_DRAIN, false);
         Some(phantoms)
     }
 
@@ -1927,16 +1922,8 @@ impl FaceInstance {
             });
             notdef.map(|raster| GlyphRaster { hostile, ..raster })
         });
-        // A raster that draws nothing lets out no more than it adds, so
-        // empty glyphs, drawn again each time, cannot drain room for heavy
-        // ones.
         let drain = RasterWork::drain(size);
-        let drain = if drawn.is_some() {
-            drain
-        } else {
-            drain.min(spent)
-        };
-        face.strain_by(Meter::Raster, spent, drain);
+        face.strain_by(Meter::Raster, spent, drain, drawn.is_some());
         drawn
     }
 
@@ -2572,7 +2559,7 @@ mod tests {
         assert_eq!(origins(&face, 900.0), of(1161.0));
         // A hostile face reads none: 1 em, as HarfBuzz gives a glyph whose
         // phantom points it cannot read.
-        face.strain_by(Meter::Raster, MAX_STRAIN + 1, 0);
+        face.strain_by(Meter::Raster, MAX_STRAIN + 1, 0, true);
         assert_eq!(origins(&face, 900.0)[..2], [Some(1000.0); 2]);
         // Without `vmtx` the face has none.
         tables.pop();
@@ -2669,7 +2656,7 @@ mod tests {
         assert_eq!(level(), read - PHANTOM_DRAIN);
         // Such reads turn the face hostile, which then loads neither: no
         // extents, and hmtx's advance.
-        face.strain_by(Meter::Raster, MAX_STRAIN - level(), 0);
+        face.strain_by(Meter::Raster, MAX_STRAIN - level(), 0, true);
         assert!(!face.hostile());
         assert_eq!(instance.advance(17, &mut scratch), advance);
         assert!(face.hostile());
@@ -3133,7 +3120,7 @@ mod tests {
         assert!(2 * 32 * tested > work.weighted(), "{tested}");
         let level =
             |draws: u64| (1 << 29) + draws * work.weighted() - draws * RasterWork::drain(16.0);
-        face.face().strain_by(Meter::Raster, 1 << 29, 0);
+        face.face().strain_by(Meter::Raster, 1 << 29, 0, true);
         for draws in 1..=2 {
             lines.clear();
             let drawn = face
@@ -3155,7 +3142,8 @@ mod tests {
             assert_eq!(work.fitted > 0, mode == Mode::Light);
             // At a strain its drain does not empty.
             let level = || face.face().strain(Meter::Raster);
-            face.face().strain_by(Meter::Raster, MAX_STRAIN / 2, 0);
+            face.face()
+                .strain_by(Meter::Raster, MAX_STRAIN / 2, 0, true);
             let before = level();
             let drawn = face.raster(1, 16.0, at, mode, &mut scratch, &mut lines);
             assert!(drawn.is_some());
@@ -3210,7 +3198,7 @@ mod tests {
             )
         };
         let side = |drawn: Option<GlyphRaster>| drawn.map(|d| (d.raster.width, d.hostile));
-        let strain = |meter, work, drain| face.face().strain_by(meter, work, drain);
+        let strain = |meter, work, drain| face.face().strain_by(meter, work, drain, true);
         let level = |meter| face.face().strain(meter);
         // A real glyph's raster strains nothing.
         assert_eq!(side(draw(1)), Some((10, false)));
@@ -3222,12 +3210,12 @@ mod tests {
         assert!(level(Meter::Raster) < MAX_STRAIN);
         // Past it on any meter, .notdef in their place, flagged, and
         // .notdef itself as ever.
-        strain(Meter::Picture, MAX_STRAIN + 1, 0);
+        strain(Meter::Picture, MAX_STRAIN / 32 + 1, 0);
         assert!(face.face().hostile());
         assert_eq!(side(draw(1)), Some((5, true)));
         assert_eq!(side(draw(0)), Some((5, false)));
         // Draining below the limit leaves it hostile.
-        strain(Meter::Picture, 0, MAX_STRAIN + 1);
+        strain(Meter::Picture, 0, MAX_STRAIN / 32 + 1);
         assert_eq!(level(Meter::Picture), 0);
         assert_eq!(side(draw(1)), Some((5, true)));
         // Past twice the limit it draws nothing, for good.
@@ -3270,11 +3258,14 @@ mod tests {
         let instance = instance(font_of(&[square(), Vec::new()]));
         let face = instance.face();
         let level = || face.strain(Meter::Raster);
-        face.strain_by(Meter::Raster, 10, 4);
+        face.strain_by(Meter::Raster, 10, 4, true);
         assert_eq!(level(), 6);
-        face.strain_by(Meter::Raster, 1, 4);
+        // What draws nothing lets out no more than it adds.
+        face.strain_by(Meter::Raster, 1, 4, false);
+        assert_eq!(level(), 6);
+        face.strain_by(Meter::Raster, 1, 4, true);
         assert_eq!(level(), 3);
-        face.strain_by(Meter::Raster, 0, 4);
+        face.strain_by(Meter::Raster, 0, 4, true);
         assert_eq!(level(), 0);
         // A raster at every one of its limits at 16 px passes the drain
         // there by 5,5 million units without an overlap test, and 195 such
@@ -3292,7 +3283,7 @@ mod tests {
         assert!(heavy.weighted() < RasterWork::drain(4096.0));
         // A raster drains its face at any size, one that draws nothing by no
         // more than it adds.
-        face.strain_by(Meter::Raster, 100, 0);
+        face.strain_by(Meter::Raster, 100, 0, true);
         let mut lines = Vec::new();
         let mut draw = |glyph, size| {
             instance.raster(
@@ -3309,7 +3300,7 @@ mod tests {
         assert!(draw(0, 5000.0).is_some());
         assert_eq!(level(), 0);
         // An empty glyph, glyph 1, lets out no more than it adds.
-        face.strain_by(Meter::Raster, 100, 0);
+        face.strain_by(Meter::Raster, 100, 0, true);
         assert!(draw(1, 16.0).is_none());
         assert_eq!(level(), 100);
     }
