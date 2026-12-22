@@ -524,7 +524,10 @@ impl Window {
     /// whose own a double places to 2⁻¹², takes the pixels that fit. O(1).
     fn new(size: f64, shown: Option<[f64; 2]>) -> Window {
         let side = f64::from(MAX_SIDE);
-        let tile = size.ceil().max(1.0);
+        // Whole pixels that hold the tile but for less than a 256th of one,
+        // to which polygons round: a size past a whole number by the
+        // rounding of its arithmetic takes that number.
+        let tile = (size - 1.0 / 256.0).ceil().max(1.0);
         if tile > side
             && tile <= (1u64 << 40) as f64
             && let Some([from, to]) = shown

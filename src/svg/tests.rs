@@ -759,6 +759,23 @@ fn pattern_tiles_past_the_image_limit_draw_at_their_scale() {
 }
 
 #[test]
+fn pattern_tiles_of_whole_pixels_but_for_rounding_stay_sharp() {
+    // 0,07 × 100 is 7,000000000000001 in doubles.
+    let p = draw(
+        &doc(
+            r##"<pattern id="p" width=".07" height=".07"><path d="M0 0h1v7H0z"/></pattern>
+               <rect width="100" height="100" fill="url(#p)"/>"##,
+        ),
+        20,
+        20,
+    );
+    for x in 0..20 {
+        let expected = if x % 7 == 0 { 255 } else { 0 };
+        assert_eq!(at(&p, x, 10)[3], expected, "column {x}");
+    }
+}
+
+#[test]
 fn spread_methods_repeat_the_whole_gradient_vector() {
     // Stops inside the vector: red up to 0,4, blue from 0,6, over 10 pixels.
     let gradient = |method: &str, stops: &str| {
