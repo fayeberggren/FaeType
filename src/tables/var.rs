@@ -4,14 +4,13 @@
 //!
 //! Normalized coordinates are 2.14 integers, reached through 16.16 ones
 //! as OpenType's "Coordinate scales and normalization" has it and
-//! HarfBuzz computes it (`hb-ot-var-avar-table.hh`): a user value is
-//! normalized against its axis and rounded to 1/65.536, `avar`'s segment
-//! maps interpolate between those integers, version 2 then adds the
-//! rounded deltas of its item variation store, evaluated at the mapped
-//! coordinates in 2.14, and clamps to [−1, 1], the order of `avar2.md`,
-//! and [`to_2_14`] rounds the result for every other table. The segment
-//! maps' own result stays as it is, as HarfBuzz and FreeType leave it,
-//! where OpenType clamps it to [−1, 1].
+//! HarfBuzz computes it: a user value is normalized against its axis and
+//! rounded to 1/65.536, `avar`'s segment maps interpolate between those
+//! integers, version 2 then adds the rounded deltas of its item variation
+//! store, evaluated at the mapped coordinates in 2.14, and clamps to
+//! [−1, 1], the order of `avar2.md`, and [`to_2_14`] rounds the result for
+//! every other table. The segment maps' own result stays as it is, as
+//! HarfBuzz and FreeType leave it, where OpenType clamps it to [−1, 1].
 
 use super::{Reader, Result, TRUNCATED, Tag, from, u16_at, u32_at};
 
@@ -159,8 +158,8 @@ impl<'a> Avar<'a> {
     }
 
     /// Maps the 16.16 `coords` in place through the segment maps, then
-    /// version 2's deltas. O(a × (m + r + k)) for a axes, m mappings per
-    /// axis, r regions of version 2's store, and k of a delta set.
+    /// version 2's deltas. O(a × (log m + r + k)) for a axes, m mappings
+    /// per axis, r regions of version 2's store, and k of a delta set.
     pub fn map(&self, coords: &mut [i32]) {
         let mut at = 8;
         for coord in coords.iter_mut().take(self.axes) {
@@ -197,53 +196,49 @@ impl<'a> Avar<'a> {
     }
 }
 
-/// The 16.16 `value` through a segment map of 2.14 `from`, `to` pairs, as
-/// HarfBuzz maps it: on a mapping its `to`, before the first and past the
-/// last shifted as they are, else interpolated and rounded. Fonts repeat a
-/// `from` value, though OpenType forbids it: of three such mappings the
-/// middle one holds at that value, and of another number the one next to
-/// the segment towards the default, or at the default the one that moves it
-/// least. A second mapping of −1 or 1 at its end of the map replaces the
-/// identity mapping there. O(m) for m mappings.
+/// The 16.16 `value` through a segment map of 2.14 `from`, `to` pairs that
+/// ascend by `from` (OpenType, `avar`, Segment maps record): linear between
+/// two mappings, half rounded up.
+///
+/// Two rules are HarfBuzz's, not OpenType's, which leaves an axis unmapped
+/// where −1, 0, or 1 has no mapping, and lets one that does not ascend be
+/// ignored. Past the first or last mapping, a value moves as far as that one
+/// moves its own coordinate. Where mappings repeat a coordinate, the segment
+/// on either side runs to the nearest of them, and at the coordinate itself
+/// the middle one of three holds; of any other number, the first above 0,
+/// the last below 0, and at 0 the one of these two that moves it less, the
+/// last if they tie. A mapping of −1 to −1 that is the first among them, or
+/// of 1 to 1 that is the last, gives way to the others. O(log m) for m
+/// mappings.
 fn segment_map(map: &[u8], value: i32) -> i32 {
-    let at = |at: usize| 4 * i32::from(i16::from_be_bytes([map[at], map[at + 1]]));
-    let from = |index: usize| at(4 * index);
-    let to = |index: usize| at(4 * index + 2);
-    let count = map.len() / 4;
-    if count == 0 {
-        return value;
-    }
-    let (mut start, mut end) = (0, count);
-    if count > 1 {
-        if [from(0), to(0), from(1)] == [-ONE_16_16; 3] {
-            start += 1;
+    let from = |&[a, b, ..]: &[u8; 4]| 4 * i32::from(i16::from_be_bytes([a, b]));
+    let to = |&[.., c, d]: &[u8; 4]| 4 * i32::from(i16::from_be_bytes([c, d]));
+    let mappings = map.as_chunks::<4>().0;
+    let (below, rest) = mappings.split_at(mappings.partition_point(|m| from(m) < value));
+    let (here, above) = rest.split_at(rest.partition_point(|m| from(m) == value));
+    // −1 to −1 first, or 1 to 1 last.
+    let here = match here {
+        [[0xc0, 0, 0xc0, 0], others @ ..] | [others @ .., [0x40, 0, 0x40, 0]]
+            if !others.is_empty() =>
+        {
+            others
         }
-        if [from(count - 2), from(count - 1), to(count - 1)] == [ONE_16_16; 3] {
-            end -= 1;
+        _ => here,
+    };
+    match (here, below.last(), above.first()) {
+        ([one], ..) | ([_, one, _], ..) => to(one),
+        ([first, .., last], ..) => {
+            let nearer = value == 0 && to(first).abs() < to(last).abs();
+            to(if value > 0 || nearer { first } else { last })
         }
+        ([], Some(a), Some(b)) => {
+            let (run, rise) = (from(b) - from(a), to(b) - to(a));
+            let risen = rise as f32 * (value - from(a)) as f32 / run as f32;
+            super::round(to(a) as f32 + risen) as i32
+        }
+        ([], Some(end), None) | ([], None, Some(end)) => value + to(end) - from(end),
+        ([], None, None) => value,
     }
-    if let Some(first) = (start..end).find(|&i| from(i) == value) {
-        let last = (first + 1..end)
-            .take_while(|&i| from(i) == value)
-            .last()
-            .unwrap_or(first);
-        return to(if last == first + 2 {
-            first + 1
-        } else if value < 0 || value == 0 && to(last).abs() <= to(first).abs() {
-            last
-        } else {
-            first
-        });
-    }
-    let next = (start..end).find(|&i| value < from(i)).unwrap_or(end);
-    if next == start || next == end {
-        let nearest = next.min(end - 1);
-        return value - from(nearest) + to(nearest);
-    }
-    let previous = next - 1;
-    let rise = (to(next) - to(previous)) as f32 * (value - from(previous)) as f32;
-    let run = (from(next) - from(previous)) as f32;
-    super::round(to(previous) as f32 + rise / run) as i32
 }
 
 /// The delta-set index of `index` in a delta-set index map, as
@@ -462,43 +457,36 @@ impl<'a> Store<'a> {
     }
 }
 
-/// The scalar of a region of (start, peak, end) per axis at `coords`, as
-/// HarfBuzz's `VarRegionAxis::evaluate` evaluates it: an axis whose peak
-/// is 0 does not restrict the region; one at coordinate 0 otherwise gives
-/// 0; and one whose triple is out of order or crosses 0 does not
-/// restrict it. O(a) for a axes.
+/// The scalar of a region of (start, peak, end) per axis at `coords`
+/// (OpenType, Font Variations Overview, Algorithm for Interpolation of
+/// Instance Values): the product of its axes' ([`axis_scalar`]), an axis
+/// past `coords` at 0. O(a) for a axes.
 pub fn region_scalar(region: &[u8], coords: &[i32]) -> f32 {
     let mut scalar = 1.0;
-    for (axis, triple) in region.chunks_exact(6).enumerate() {
-        let at = |i: usize| i32::from(i16::from_be_bytes([triple[i], triple[i + 1]]));
-        let coord = coords.get(axis).copied().unwrap_or(0);
-        if coord == 0 && at(2) != 0 {
-            return 0.0;
+    let coords = coords.iter().copied().chain(std::iter::repeat(0));
+    for (&[a, b, c, d, e, f], coord) in region.as_chunks().0.iter().zip(coords) {
+        let [start, peak, end] = [[a, b], [c, d], [e, f]].map(|at| i16::from_be_bytes(at).into());
+        scalar *= axis_scalar(start, peak, end, coord);
+        if scalar == 0.0 {
+            break;
         }
-        let factor = axis_scalar(at(0), at(2), at(4), coord);
-        if factor == 0.0 {
-            return 0.0;
-        }
-        scalar *= factor;
     }
     scalar
 }
 
-/// One axis's factor of a region or tuple scalar. O(1).
+/// One axis's factor of a region or tuple scalar: 1 at `peak`, falling
+/// linearly to 0 at `start` and `end`. An axis whose peak is 0 or whose three
+/// values are out of order or on both sides of 0 does not restrict, but at
+/// coordinate 0 any peak other than 0 gives 0. O(1).
 pub fn axis_scalar(start: i32, peak: i32, end: i32, coord: i32) -> f32 {
-    if peak == 0 || coord == peak {
-        return 1.0;
-    }
-    if start > peak || peak > end || (start < 0 && end > 0) {
-        return 1.0;
-    }
-    if coord <= start || end <= coord {
-        return 0.0;
-    }
-    if coord < peak {
-        (coord - start) as f32 / (peak - start) as f32
+    let ordered = || start <= peak && peak <= end && (start >= 0 || end <= 0);
+    if peak == 0 || coord == peak || (coord != 0 && !ordered()) {
+        1.0
+    } else if coord == 0 || coord <= start || coord >= end {
+        0.0
     } else {
-        (end - coord) as f32 / (end - peak) as f32
+        let edge = if coord < peak { start } else { end };
+        (coord - edge) as f32 / (peak - edge) as f32
     }
 }
 
@@ -827,6 +815,10 @@ pub mod tests {
         assert_eq!(segment_map(&map, 6), 9);
         assert_eq!(segment_map(&[], 77), 77);
         assert_eq!(segment_map(&pairs(&[(0, 100)]), 50), 450);
+        // Halves round up, on either side of 0.
+        let map = pairs(&[(-8192, -12288), (0, 0), (8192, 12288)]);
+        assert_eq!(segment_map(&map, 1), 2);
+        assert_eq!(segment_map(&map, -1), -1);
     }
 
     #[test]
@@ -865,14 +857,29 @@ pub mod tests {
         ];
         assert_eq!(map(&two, -0.5), -0.25);
         assert_eq!(map(&two, 0.5), 0.25);
+        // Of more, the last below the default and the first above it, and the
+        // segments run to the outer two.
+        let four = |at: f32| {
+            let [a, b, c, d] = [0.0, 0.125, 0.25, 0.375].map(|to| [at, to]);
+            [start, a, b, c, d, end]
+        };
+        assert_eq!(map(&four(-0.5), -0.5), 0.375);
+        assert_eq!(map(&four(0.5), 0.5), 0.0);
+        assert_eq!(map(&four(0.0), -0.5), -0.5);
+        assert_eq!(map(&four(0.0), 0.5), 0.6875);
         // At the default, the one that moves it least.
         assert_eq!(map(&[start, [0.0, -0.25], [0.0, 0.125], end], 0.0), 0.125);
         assert_eq!(map(&[start, [0.0, -0.125], [0.0, 0.25], end], 0.0), -0.125);
+        assert_eq!(map(&[start, [0.0, -0.25], [0.0, 0.25], end], 0.0), 0.25);
         // A second mapping of −1 or 1 replaces the identity at its end.
         let ends = [start, [-1.0, -0.5], [0.0, 0.0], [1.0, 0.5], end];
         assert_eq!(map(&ends, -1.0), -0.5);
         assert_eq!(map(&ends, 1.0), 0.5);
         assert_eq!(map(&ends, 0.5), 0.25);
+        let ends = [start, [-1.0, -0.5], [-1.0, -0.25], [0.0, 0.0]];
+        assert_eq!(map(&ends, -1.0), -0.25);
+        let ends = [[0.0, 0.0], [1.0, 0.25], [1.0, 0.5], end];
+        assert_eq!(map(&ends, 1.0), 0.25);
     }
 
     #[test]
@@ -894,12 +901,16 @@ pub mod tests {
         let words = super::tests::store(2, &regions, &[vec![1000, -2000]], true);
         let store = Store::new(&words).unwrap();
         assert_eq!(store.delta(0, &[1.0, 0.5]), 1000.0 - 1000.0);
-        // A region axis at coordinate 0 gives 0, even with a triple that
-        // crosses 0.
+        // An axis at coordinate 0, or past the coordinates, gives 0, even
+        // with a triple that crosses 0, unless its peak is 0.
         assert_eq!(region_scalar(&[0xc0, 0, 0x20, 0, 0x40, 0], &[0]), 0.0);
+        assert_eq!(region_scalar(&[0xc0, 0, 0x20, 0, 0x40, 0], &[]), 0.0);
         assert_eq!(region_scalar(&[0xc0, 0, 0x20, 0, 0x40, 0], &[100]), 1.0);
+        assert_eq!(axis_scalar(100, 50, 200, 0), 0.0);
+        assert_eq!(axis_scalar(-100, 0, 200, 0), 1.0);
         // Out-of-order and zero-crossing triples do not restrict.
         assert_eq!(axis_scalar(100, 50, 200, 7), 1.0);
+        assert_eq!(axis_scalar(100, 300, 200, 7), 1.0);
         assert_eq!(axis_scalar(-100, 50, 200, 7), 1.0);
         assert_eq!(axis_scalar(0, 50, 200, 200), 0.0);
         assert_eq!(axis_scalar(0, 50, 200, 125), 0.5);
