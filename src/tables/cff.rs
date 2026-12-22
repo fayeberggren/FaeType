@@ -5,6 +5,10 @@
 //! and CFF2's item variation store. The charstring interpreter is
 //! `outline::cff`'s.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+use super::var::Store;
 use super::{Error, Reader, Result, TRUNCATED, from, slice, u16_at, u32_at};
 
 /// An INDEX: `count` objects whose offsets, `size` bytes each, start at
@@ -181,13 +185,13 @@ fn real(reader: &mut Reader) -> Result<f64> {
 
 /// Calls `each` with every operator of the DICT `data` and its operands.
 /// CFF2's `blend` in a Private DICT adds to each blended value its deltas,
-/// each times its region's scalar; `regions` gives the scalars of an item
-/// variation data's regions at the instance, zero at the default location,
-/// and `None` where `blend` may not appear. O(n + Σ n_b × k_b) for n bytes
-/// and blends of n_b values over k_b regions.
+/// each times its region's scalar; `blend` gives the item variation store
+/// and its region scalars at the instance, by region, one past their end
+/// being 0, and `None` where `blend` may not appear. O(d) for d bytes: a
+/// blend reads its regions only beside a delta each.
 pub fn dict(
     data: &[u8],
-    regions: &dyn Fn(u16) -> Option<Vec<f32>>,
+    blend: Option<(Store, &[f32])>,
     mut each: impl FnMut(u16, &[f64]) -> Result<()>,
 ) -> Result<()> {
     let mut reader = Reader::new(data);
@@ -210,22 +214,28 @@ pub fn dict(
                 };
                 if op == op::BLEND {
                     // n values, each with a delta per region, then n.
-                    let scalars = regions(vsindex).ok_or(Error::Malformed("DICT blend"))?;
-                    let k = scalars.len();
+                    let (store, scalars) = blend.ok_or(Error::Malformed("DICT blend"))?;
+                    let regions = store
+                        .data_regions(vsindex)
+                        .map_err(|_| Error::Malformed("DICT blend"))?;
+                    let k = regions.len() / 2;
                     let n = operands.pop().unwrap_or(0.0).max(0.0) as usize;
                     let total = n.checked_mul(k + 1).ok_or(TRUNCATED)?;
                     if total > operands.len() {
                         return Err(Error::Malformed("DICT blend operands"));
                     }
                     let base = operands.len() - total;
-                    for value in 0..n {
-                        let at = base + n + value * k;
-                        let delta: f64 = operands[at..at + k]
+                    let (values, deltas) = operands[base..].split_at_mut(n);
+                    for (value, deltas) in values.iter_mut().zip(deltas.chunks_exact(k.max(1))) {
+                        let scalars = regions.chunks_exact(2).map(|region| {
+                            let region = u16::from_be_bytes([region[0], region[1]]);
+                            scalars.get(usize::from(region)).copied().unwrap_or(0.0)
+                        });
+                        *value += deltas
                             .iter()
-                            .zip(&scalars)
-                            .map(|(delta, scalar)| delta * f64::from(*scalar))
-                            .sum();
-                        operands[base + value] += delta;
+                            .zip(scalars)
+                            .map(|(delta, scalar)| delta * f64::from(scalar))
+                            .sum::<f64>();
                     }
                     operands.truncate(base + n);
                     continue;
@@ -245,11 +255,6 @@ pub fn dict(
         operands.push(value);
     }
     Ok(())
-}
-
-/// A DICT where `blend` may not appear.
-fn no_blend(_: u16) -> Option<Vec<f32>> {
-    None
 }
 
 /// The fields of a Private DICT outlines read.
@@ -324,7 +329,10 @@ const MAX_FONTS: u32 = 256;
 
 impl Cff {
     /// The table's structure, with every INDEX and DICT it names checked.
-    /// O(d + f) for d DICT bytes and f fonts.
+    /// Fonts may share a Private DICT, which is read once; one whose
+    /// different Private DICTs hold more bytes than the table, and so
+    /// overlap, is rejected. O(d + f) for the d ≤ 3 × n bytes of its DICTs in
+    /// a table of n bytes, and f fonts.
     pub fn parse(data: &[u8], cff2: bool) -> Result<Cff> {
         let mut reader = Reader::new(data);
         let major = reader.u8()?;
@@ -351,7 +359,7 @@ impl Cff {
         let mut private = None;
         let mut fd_array = None;
         let mut charstring_type = 2.0;
-        dict(top, &no_blend, |op, operands| {
+        dict(top, None, |op, operands| {
             let first = operands.first().copied().unwrap_or(0.0);
             match op {
                 op::CHAR_STRINGS => cff.charstrings = Index::parse(data, offset(first)?, cff2)?.0,
@@ -378,12 +386,11 @@ impl Cff {
         if cff.charstrings.count == 0 {
             return Err(Error::Malformed("CFF without charstrings"));
         }
-        let store = cff.store.and_then(|at| from(data, at as usize).ok());
-        let store = store.and_then(|store| super::var::Store::new(store).ok());
-        let regions = |vsindex: u16| -> Option<Vec<f32>> {
-            Some(vec![0.0; store?.data_regions(vsindex).ok()?.len() / 2])
-        };
-        let regions: &dyn Fn(u16) -> Option<Vec<f32>> = if cff2 { &regions } else { &no_blend };
+        let store = cff
+            .variation_store(data)
+            .and_then(|store| Store::new(store).ok());
+        // At the default location each region's scalar is 0.
+        let blend = store.filter(|_| cff2).map(|store| (store, &[][..]));
         let parse_private = |size: usize, at: usize| -> Result<Private> {
             let dict_data = slice(data, at, size)?;
             let range = |value: usize| u32::try_from(value).map_err(|_| TRUNCATED);
@@ -391,7 +398,7 @@ impl Cff {
                 dict: Some((range(at)?, range(size)?)),
                 ..Private::default()
             };
-            dict(dict_data, regions, |op, operands| {
+            dict(dict_data, blend, |op, operands| {
                 let first = operands.first().copied().unwrap_or(0.0);
                 match op {
                     op::SUBRS => {
@@ -414,17 +421,27 @@ impl Cff {
                 if fonts.count > MAX_FONTS {
                     return Err(Error::Limit("FDArray fonts"));
                 }
+                let mut privates = HashMap::new();
+                let mut unread = data.len();
                 for index in 0..fonts.count {
                     let mut font_private = Private::default();
                     let mut found = None;
-                    dict(fonts.get(data, index)?, &no_blend, |op, operands| {
+                    dict(fonts.get(data, index)?, None, |op, operands| {
                         if op == op::PRIVATE && operands.len() >= 2 {
                             found = Some((offset(operands[0])?, offset(operands[1])?));
                         }
                         Ok(())
                     })?;
                     if let Some((size, at)) = found {
-                        font_private = parse_private(size, at)?;
+                        font_private = match privates.entry((size, at)) {
+                            Entry::Occupied(private) => *private.get(),
+                            Entry::Vacant(private) => {
+                                unread = unread
+                                    .checked_sub(size)
+                                    .ok_or(Error::Limit("Private DICT bytes"))?;
+                                *private.insert(parse_private(size, at)?)
+                            }
+                        };
                     }
                     cff.fonts.push(font_private);
                 }
@@ -541,8 +558,7 @@ impl Cff {
     /// The alignment-zone fields of font `font`'s Private DICT, with CFF2's
     /// blends evaluated at the region scalars `scalars` of the table's item
     /// variation store, indexed by region; empty for a font without a
-    /// Private DICT. O(n + Σ n_b × k_b) for its n bytes and blends of n_b
-    /// values over k_b regions.
+    /// Private DICT. O(d) for its d bytes.
     pub fn hint_values(&self, data: &[u8], font: usize, scalars: &[f32]) -> Result<HintValues> {
         let private = self
             .fonts
@@ -554,24 +570,11 @@ impl Cff {
         };
         let store = self
             .variation_store(data)
-            .and_then(|store| super::var::Store::new(store).ok());
-        let regions = |vsindex: u16| -> Option<Vec<f32>> {
-            let regions = store?.data_regions(vsindex).ok()?;
-            Some(
-                regions
-                    .chunks_exact(2)
-                    .map(|index| {
-                        let index = usize::from(u16::from_be_bytes([index[0], index[1]]));
-                        scalars.get(index).copied().unwrap_or(0.0)
-                    })
-                    .collect(),
-            )
-        };
-        let regions: &dyn Fn(u16) -> Option<Vec<f32>> =
-            if self.cff2 { &regions } else { &no_blend };
+            .and_then(|store| Store::new(store).ok());
+        let blend = store.filter(|_| self.cff2).map(|store| (store, scalars));
         dict(
             slice(data, at as usize, size as usize)?,
-            regions,
+            blend,
             |op, operands| {
                 let first = operands.first().map(|&value| value as f32);
                 match op {
@@ -636,6 +639,7 @@ pub fn standard_sid(code: u8) -> u16 {
 #[cfg(test)]
 pub mod tests {
     use super::super::tests::Bytes;
+    use super::super::var::tests::store;
     use super::*;
 
     /// A CFF INDEX of `objects` with offsets as small as they fit. O(n).
@@ -700,29 +704,105 @@ pub mod tests {
             239, 250, 124, 254, 124, 29, 0, 1, 0x23, 0x45, 30, 0xe2, 0xa2, 0x5f, 12, 7,
         ];
         let mut seen = Vec::new();
-        dict(&data, &no_blend, |op, operands| {
+        dict(&data, None, |op, operands| {
             seen.push((op, operands.to_vec()));
             Ok(())
         })
         .unwrap();
         assert_eq!(seen, [(1207, vec![100.0, 1000.0, -1000.0, 74565.0, -2.25])]);
         // CFF2's blend keeps the defaults: 2 values, 1 region.
+        let store = store(1, &[vec![(0, 16384, 16384)]], &[], false);
+        let store = Store::new(&store).unwrap();
         let blend = [139, 140, 150, 160, 141, 23, 6];
-        let mut seen = Vec::new();
-        dict(&blend, &|_| Some(vec![0.0]), |op, operands| {
-            seen.push((op, operands.to_vec()));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(seen, [(6, vec![0.0, 1.0])]);
+        let blended = |scalars: &[f32]| {
+            let mut seen = Vec::new();
+            dict(&blend, Some((store, scalars)), |op, operands| {
+                seen.push((op, operands.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            seen
+        };
+        assert_eq!(blended(&[]), [(6, vec![0.0, 1.0])]);
         // At an instance, each value adds its delta times the scalar.
-        let mut seen = Vec::new();
-        dict(&blend, &|_| Some(vec![0.5]), |op, operands| {
-            seen.push((op, operands.to_vec()));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(seen, [(6, vec![5.5, 11.5])]);
+        assert_eq!(blended(&[0.5]), [(6, vec![5.5, 11.5])]);
+    }
+
+    /// A CFF2 whose `fonts` name their Private DICTs by offset into and
+    /// length of `private`, with the item variation store `variation`.
+    /// O(n).
+    fn cff2_fonts(fonts: &[(usize, usize)], private: &[u8], variation: &[u8]) -> Vec<u8> {
+        let index2 = |objects: &[Vec<u8>]| {
+            [&(objects.len() as u32).to_be_bytes(), &index(objects)[2..]].concat()
+        };
+        let charstrings = index2(&[vec![]]);
+        let at_store = 5 + 19 + 4 + charstrings.len();
+        let at_private = at_store + 2 + variation.len();
+        let fonts: Vec<Vec<u8>> = fonts
+            .iter()
+            .map(|&(at, size)| [int(size as i32), int((at_private + at) as i32), vec![18]].concat())
+            .collect();
+        let top = [
+            [int(5 + 19 + 4), vec![17]].concat(),
+            [int((at_private + private.len()) as i32), vec![12, 36]].concat(),
+            [int(at_store as i32), vec![24]].concat(),
+        ]
+        .concat();
+        [
+            &[2, 0, 5, 0, 19],
+            &top[..],
+            &[0; 4],
+            &charstrings,
+            &(variation.len() as u16).to_be_bytes(),
+            variation,
+            private,
+            &index2(&fonts),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn reads_each_private_dict_once_and_no_more_bytes_than_the_table_has() {
+        let variation = store(1, &[vec![(0, 16384, 16384)]], &[], false);
+        // A DICT of 9.999 entries `0 vsindex` and then nominalWidthX 7,
+        // which 256 fonts share.
+        let private = [[139, 22].repeat(9_999), vec![146, 21]].concat();
+        let table = cff2_fonts(&[(0, 20_000); 256], &private, &variation);
+        assert!(20_000 * 256 > table.len());
+        let cff = Cff::parse(&table, true).unwrap();
+        assert_eq!(cff.fonts.len(), 256);
+        assert!(cff.fonts.iter().all(|font| font.nominal_width == 7.0));
+        // Two that overlap, together as long as the table, and longer.
+        let overlapping = |size: usize| {
+            let fonts = [(0, 20_000), (20_000 - size, size)];
+            Cff::parse(&cff2_fonts(&fonts, &private, &variation), true).map(|_| ())
+        };
+        let length = cff2_fonts(&[(0, 0); 2], &private, &variation).len();
+        let room = (length - 20_000) / 2 * 2;
+        assert_eq!(overlapping(room), Ok(()));
+        assert_eq!(
+            overlapping(room + 2),
+            Err(Error::Limit("Private DICT bytes"))
+        );
+    }
+
+    #[test]
+    fn reads_regions_only_beside_their_deltas_in_a_dict() {
+        // 65.535 regions: 200.000 blends of no values pass over them, and
+        // one of a value fails without its deltas.
+        let variation = store(1, &vec![vec![(0, 16384, 16384)]; 65_535], &[], false);
+        let store = Store::new(&variation).unwrap();
+        let read = |data: &[u8]| dict(data, Some((store, &[])), |_, _| Ok(()));
+        assert_eq!(read(&[139, 23].repeat(200_000)), Ok(()));
+        assert_eq!(
+            read(&[139, 140, 23]),
+            Err(Error::Malformed("DICT blend operands"))
+        );
+        // Item variation data the store does not have fails either way.
+        assert_eq!(
+            read(&[140, 22, 139, 23]),
+            Err(Error::Malformed("DICT blend"))
+        );
     }
 
     #[test]
