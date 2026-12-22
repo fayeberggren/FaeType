@@ -10,6 +10,7 @@ mod check;
 mod compare;
 mod kern;
 mod ledger;
+mod position;
 mod recipe;
 mod row;
 mod rules;
@@ -29,6 +30,7 @@ use std::sync::OnceLock;
 pub use self::tags::{native_direction, own_shaper, script_tags};
 
 use self::kern::Kerning;
+use self::position::Links;
 use self::row::Row;
 use self::work::Work;
 use crate::face::{FaceInstance, Scratch};
@@ -584,6 +586,8 @@ struct Job<'a> {
     /// The result: from the start of placing on, a glyph for each record, in
     /// the same order.
     placed: Vec<ShapedGlyph>,
+    /// What those glyphs hang and sit on.
+    links: Links<'a>,
     /// For advances and outlines.
     scratch: &'a mut Scratch,
 }
@@ -624,6 +628,7 @@ impl<'a> Job<'a> {
             drawn: 1,
             taken: Vec::new(),
             placed: Vec::new(),
+            links: Links::new(work),
             scratch,
         }
     }
@@ -703,7 +708,7 @@ mod tests {
             (flag::IGNORE_BASE_GLYPHS, None, "b"),
             (flag::IGNORE_LIGATURES, None, "l"),
             (flag::IGNORE_MARKS, None, "mo"),
-            (flag::IGNORE_FLAGS, None, "blmo"),
+            (flag::WHOLE_CLASSES, None, "blmo"),
             (class, None, "o"),
             (0x0300, None, "mo"),
             (set, Some(&marks[..]), "o"),

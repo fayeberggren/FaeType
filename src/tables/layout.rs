@@ -253,7 +253,10 @@ pub mod flag {
     pub const IGNORE_BASE_GLYPHS: u16 = 0x0002;
     pub const IGNORE_LIGATURES: u16 = 0x0004;
     pub const IGNORE_MARKS: u16 = 0x0008;
-    pub const IGNORE_FLAGS: u16 = 0x000E;
+    /// The three before: bases, ligatures and marks, whichever they are.
+    pub const WHOLE_CLASSES: u16 = 0x000E;
+    /// Its name in `src/shape`, with which it goes.
+    pub const IGNORE_FLAGS: u16 = WHOLE_CLASSES;
     pub const USE_MARK_FILTERING_SET: u16 = 0x0010;
     pub const MARK_ATTACHMENT_TYPE: u16 = 0xFF00;
 }

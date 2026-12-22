@@ -846,7 +846,7 @@ mod tests {
             let covers = |glyph: u16| covered.bytes().any(|byte| u16::from(byte) == glyph);
             let mark = row.len() - 1;
             // The flags count for nothing (A5).
-            for flags in [0, flag::IGNORE_FLAGS] {
+            for flags in [0, flag::WHOLE_CLASSES] {
                 let view = view(flags, hidden::ZWJ);
                 let seats = [false, true].map(|kind| row.seat(mark, &view, kind, covers));
                 assert_eq!(seats, [base, ligature], "{text} {pieces} {covered}");

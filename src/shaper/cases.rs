@@ -1,18 +1,31 @@
-//! Runs the cases of `tests/data/shaping` that show lookups of `GSUB`, and
-//! compares glyphs, clusters and flags. What other parts of the shaper do is
-//! here in the shortest form that these small fonts need.
+//! Runs the cases of `tests/data/shaping` that show lookups, and compares all
+//! that the result has, but offsets only where `GPOS` gives them. What other
+//! parts of the shaper do is here in the shortest form that these small fonts
+//! need.
 
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::check::check;
+use super::position::{place, settle};
 use super::rules::try_at;
 use super::*;
 use crate::face::Face;
 use crate::tables::layout::Table;
 use crate::tables::u32_at;
 use crate::unicode::props::{GeneralCategory, get};
+
+/// The features that are on by default, `None` for the one that draws.
+const ON: [(&[u8; 4], Option<u32>); 7] = [
+    (b"calt", Some(1)),
+    (b"ccmp", Some(1)),
+    (b"dist", Some(1)),
+    (b"kern", Some(1)),
+    (b"mark", Some(1)),
+    (b"mkmk", Some(1)),
+    (b"rand", None),
+];
 
 /// The glyphs of the fonts behind `.notdef`, a to z and x0 to x9.
 const NAMED: [&str; 16] = [
@@ -31,13 +44,12 @@ pub(super) fn name(glyph: u16) -> String {
     }
 }
 
-/// What `--features` asks of `GSUB`: a switch for each request, and one for
-/// what is on by default elsewhere.
-fn recipe(gsub: &[u8], requests: &str, characters: usize) -> (Recipe, Vec<u32>) {
+/// What `--features` asks of `GSUB` and `GPOS`: a switch for each request, and
+/// for each feature that is on by default elsewhere.
+fn recipe(tables: [Option<&[u8]>; 2], requests: &str, characters: usize) -> (Recipe, Vec<u32>) {
     // Tag, value or `None` to draw, characters.
     let mut settings: Vec<(Tag, Option<u32>, Range<usize>)> = Vec::new();
-    for tag in [b"calt", b"rand"] {
-        let value = (tag == b"calt").then_some(1);
+    for (tag, value) in ON {
         settings.push((Tag::new(tag), value, 0..characters));
     }
     let named = settings.len();
@@ -72,47 +84,62 @@ fn recipe(gsub: &[u8], requests: &str, characters: usize) -> (Recipe, Vec<u32>) 
         }
     }
 
-    let table = Table::parse(gsub).expect("a sound table");
-    let (mut entries, mut choices) = (Vec::new(), Vec::new());
-    for lookup in 0..table.lookup_count() {
-        let has = |tag: Tag| {
-            (0..table.feature_count()).any(|index| {
-                let feature = table.feature(index).expect("a sound feature");
-                table.feature_tag(index) == Ok(tag) && feature.lookups().any(|own| own == lookup)
-            })
-        };
-        let first = choices.len() as u16;
-        let on = |(_, setting): &(usize, &(Tag, Option<u32>, Range<usize>))| {
-            setting.1 != Some(0) && has(setting.0)
-        };
-        let on: Vec<_> = settings.iter().enumerate().filter(on).collect();
-        for (at, setting) in on
-            .iter()
-            .rev()
-            .filter(|(at, setting)| *at >= named || setting.1.is_none())
-        {
-            choices.push(Choice {
-                switch: 1 << at,
-                alternate: setting.1,
-            });
+    let (mut entries, mut choices, mut placing) = (Vec::new(), Vec::new(), 0);
+    for (positions, data) in tables.into_iter().enumerate() {
+        if positions == 1 {
+            placing = entries.len() as u16;
         }
-        choices.push(Choice {
-            switch: 0,
-            alternate: Some(1),
-        });
-        if !on.is_empty() {
-            entries.push(Entry {
-                lookup,
-                switches: on.iter().map(|(at, _)| 1 << at).sum(),
-                input: hidden::ZWJ | hidden::OTHER,
-                around: hidden::ZWJ | hidden::ZWNJ | hidden::OTHER,
-                inside: false,
-                choices: first..choices.len() as u16,
+        let Some(table) = data.map(|data| Table::parse(data).expect("a sound table")) else {
+            continue;
+        };
+        for lookup in 0..table.lookup_count() {
+            let has = |tag: Tag| {
+                (0..table.feature_count()).any(|index| {
+                    let feature = table.feature(index).expect("a sound feature");
+                    let mut lookups = feature.lookups();
+                    table.feature_tag(index) == Ok(tag) && lookups.any(|own| own == lookup)
+                })
+            };
+            let first = choices.len() as u16;
+            let on = |(_, setting): &(usize, &(Tag, Option<u32>, Range<usize>))| {
+                setting.1 != Some(0) && has(setting.0)
+            };
+            let on: Vec<_> = settings.iter().enumerate().filter(on).collect();
+            for (at, setting) in on
+                .iter()
+                .rev()
+                .filter(|(at, setting)| *at >= named || setting.1.is_none())
+            {
+                choices.push(Choice {
+                    switch: 1 << at,
+                    alternate: setting.1,
+                });
+            }
+            choices.push(Choice {
+                switch: 0,
+                alternate: Some(1),
             });
+            // S5.
+            let marks = |tag: Tag| [b"mark", b"mkmk"].contains(&&tag.0);
+            let (input, around) = match positions {
+                0 => (!(hidden::ZWNJ | hidden::FIXED), !hidden::FIXED),
+                _ if on.iter().any(|(_, setting)| marks(setting.0)) => (!hidden::ZWJ, !0),
+                _ => (!0, !0),
+            };
+            if !on.is_empty() {
+                entries.push(Entry {
+                    lookup,
+                    switches: on.iter().map(|(at, _)| 1 << at).sum(),
+                    input,
+                    around,
+                    inside: false,
+                    choices: first..choices.len() as u16,
+                });
+            }
         }
     }
     let recipe = Recipe {
-        placing: entries.len() as u16,
+        placing,
         entries,
         choices,
         ..tests::recipe()
@@ -120,13 +147,12 @@ fn recipe(gsub: &[u8], requests: &str, characters: usize) -> (Recipe, Vec<u32>) 
     (recipe, switches)
 }
 
-/// Where `GSUB` stands in the font `data`.
-fn gsub(data: &[u8]) -> Range<usize> {
-    let entry = data.windows(4).position(|tag| tag == b"GSUB");
-    let entry = entry.expect("a table");
+/// Where the table `tag` stands in the font `data`.
+fn place_of(data: &[u8], tag: &[u8; 4]) -> Option<Range<usize>> {
+    let entry = data.windows(4).position(|bytes| bytes == tag)?;
     let number = |at| u32_at(data, at).expect("a number") as usize;
     let start = number(entry + 8);
-    start..start + number(entry + 12)
+    Some(start..start + number(entry + 12))
 }
 
 /// The records that `text` is read into, with its characters as clusters.
@@ -173,6 +199,7 @@ fn read(job: &mut Job, text: &[char], switches: &[u32]) {
             character,
             cluster,
             switches: switches[at],
+            advance: UNKNOWN,
             glyph,
             class: class as u8,
             attachment: job.gdef.mark_class(glyph) as u8,
@@ -182,20 +209,20 @@ fn read(job: &mut Job, text: &[char], switches: &[u32]) {
     }
 }
 
-/// Runs each entry over the row (S1).
-fn walk(job: &mut Job) {
-    let Some(gsub) = job.gsub else {
-        return;
-    };
-    for entry in 0..job.recipe.placing {
-        job.entry = entry;
-        let lookup = job.recipe.entries[usize::from(entry)].lookup;
-        let own = gsub.lookups.list[usize::from(lookup)];
+/// Runs `entries` over the row, each over all of it (S1).
+pub(super) fn walk(job: &mut Job, entries: Range<usize>) {
+    for entry in entries {
+        job.entry = entry as u16;
+        let lookup = job.recipe.entries[entry].lookup;
+        let Some(layout) = job.layout() else {
+            return;
+        };
+        let own = layout.lookups.list[usize::from(lookup)];
         let tries = |job: &Job, place| {
             let view = job.input(&own);
             view.is_on(&job.row[place]) && !view.passes(&job.row[place])
         };
-        if own.kind == 8 {
+        if own.kind == 8 && job.entry < job.recipe.placing {
             for place in (0..job.row.len()).rev() {
                 if tries(job, place) {
                     try_at(job, lookup, place, None, 0);
@@ -216,14 +243,16 @@ fn walk(job: &mut Job) {
     }
 }
 
-/// `text` shaped with the face in `data`: glyphs, clusters and flags as the
-/// cases have them. The bytes of `GSUB` go through `damage` once they are checked.
-fn shape(
+/// Calls `then` with a job for the face in `data` and `text`, which it has read
+/// and shapes by `options`. The bytes of the tables go through `damage` once
+/// they are checked.
+pub(super) fn with_text<T>(
     mut data: Vec<u8>,
-    damage: impl FnOnce(&mut [u8]),
+    mut damage: impl FnMut(&mut [u8]),
     options: &str,
     text: &[char],
-) -> Vec<(String, u32, bool)> {
+    then: impl FnOnce(&mut Job) -> T,
+) -> T {
     let option = |name| {
         options
             .split(' ')
@@ -231,75 +260,95 @@ fn shape(
     };
     let read_face = |data: Vec<u8>| Face::parse(Cow::Owned(data), 0).expect("a sound font");
     let checked = check(&read_face(data.clone()).font());
-    let gsub = gsub(&data);
-    let gsub = &mut data[gsub];
-    let (recipe, switches) = recipe(gsub, option("--features=").unwrap_or(""), text.len());
-    damage(gsub);
-    let face = Arc::new(read_face(data));
-    let instance = FaceInstance::new(face, &[]);
+    let places = [b"GSUB", b"GPOS"].map(|tag| place_of(&data, tag));
+    let tables = [0, 1].map(|at| places[at].clone().map(|place| &data[place]));
+    let requests = option("--features=").unwrap_or("");
+    let (mut recipe, switches) = recipe(tables, requests, text.len());
+    for place in places.into_iter().flatten() {
+        damage(&mut data[place]);
+    }
+    let weight = option("--variations=wght=").map(|value| value.parse().expect("a weight"));
+    let settings = weight.map(|weight| (Tag::new(b"wght"), weight));
+    let instance = FaceInstance::new(Arc::new(read_face(data)), settings.as_slice());
+    let native = native_direction(get(text[0]).script).expect("a direction");
+    recipe.shaped = native;
     let run = Run {
         text: "",
         range: 0..0,
         script: Script::Latin,
         language: "",
-        direction: Direction::LeftToRight,
-        size: 0,
+        direction: native,
+        size: option("--font-ppem=").map_or(0, |size| size.parse().expect("a size")),
     };
     let (work, mut scratch) = (Work::of_run(text.len()), Scratch::default());
     let mut job = Job::new(&instance, &run, &[], &checked, &recipe, &work, &mut scratch);
     read(&mut job, text, &switches);
-    let turned = option("--direction=") == Some("rtl");
-    if turned {
+    if native == Direction::LeftToRight && option("--direction=") == Some("rtl") {
         job.row.turn_clusters();
     }
-    walk(&mut job);
+    let result = then(&mut job);
     assert!(job.taken.is_empty());
+    result
+}
 
+/// Shapes what [`with_text`] has read.
+pub(super) fn shape(job: &mut Job) {
+    let placing = usize::from(job.recipe.placing);
+    walk(job, 0..placing);
+    place(job);
+    walk(job, placing..job.recipe.entries.len());
+    settle(job);
+}
+
+/// The result as the cases have it, name=cluster@offset+advance#flag for each
+/// glyph in the order of the page, without offsets if `GPOS` doesn't count.
+fn shown(job: &Job) -> String {
     let records: Vec<Record> = (0..job.row.len()).map(|place| job.row[place]).collect();
-    let same = |a: &Record, b: &Record| a.cluster == b.cluster;
     let mut shown = Vec::new();
-    for cluster in records.chunk_by(same) {
+    for cluster in records.chunk_by(|a, b| a.cluster == b.cluster) {
         let flagged = cluster.iter().any(|record| record.is(history::UNSAFE));
         for record in cluster {
-            let hidden = if record.hidden != 0 {
+            let glyph = &job.placed[shown.len()];
+            let name = if record.hidden != 0 {
                 "space".into()
             } else {
                 name(record.glyph)
             };
-            shown.push((hidden, record.cluster, flagged));
+            let offset = match (glyph.x_offset, glyph.y_offset) {
+                (0, 0) => String::new(),
+                _ if job.gpos.is_none() => String::new(),
+                (x, y) => format!("@{x},{y}"),
+            };
+            let flag = if flagged { "#1" } else { "" };
+            let (cluster, advance) = (record.cluster, glyph.x_advance);
+            shown.push(format!("{name}={cluster}{offset}+{advance}{flag}"));
         }
     }
-    shown
+    if job.recipe.shaped == Direction::RightToLeft {
+        shown.reverse();
+    }
+    format!("[{}]", shown.join("|"))
 }
 
-/// The glyphs of an expected output: name=cluster@offset+advance#flag. The flag
-/// is `None` on a glyph with an offset, where `GPOS` may have set it.
-fn expected(output: &str) -> Vec<(String, u32, Option<bool>)> {
-    let glyphs = output.trim_matches(['[', ']']).split('|');
-    let glyph = |glyph: &str| {
-        let (name, rest) = glyph.split_once('=').expect("a cluster");
-        let end = rest.find(['@', '+']).expect("an advance");
-        (
-            name.to_owned(),
-            rest[..end].parse().expect("a number"),
-            (!rest.contains('@')).then_some(rest.ends_with("#1")),
-        )
-    };
-    glyphs
-        .filter(|glyph| !glyph.is_empty())
-        .map(glyph)
-        .collect()
+/// An expected output without its offsets.
+fn without_offsets(output: &str) -> String {
+    let parts = output.split_inclusive(['@', '+']);
+    let kept = parts.map(|part| match part.strip_suffix('+') {
+        // An offset, if it doesn't follow a cluster.
+        Some(offset) if offset.contains(',') => "+",
+        _ => part.trim_end_matches('@'),
+    });
+    kept.collect()
 }
 
 /// Lines that show what isn't here, by a part of them.
-const LEFT_OUT: [&str; 5] = [
+const LEFT_OUT: [&str; 3] = [
     // The order of marks.
     "/ligature-mn-first.ttf;--show-flags;U+007A,U+0301,U+0323;",
-    // `GPOS`.
-    "/hidden.ttf;--show-flags;U+0071,",
-    "/hidden.ttf;--show-flags;U+0073,",
-    "/member-context-skipped.ttf;--show-flags --features=ss02;",
-    "/rule-resume-positions.",
+    // The width of a space that the font lacks.
+    "/ligature-space.ttf;--show-flags;U+2003,U+0061;",
+    // The advance of a mark that is placed without `GPOS`.
+    "/class-unicode.ttf;--show-flags --features=ss01;U+0062,U+1D165,",
 ];
 
 /// Calls `then` with each line that is shown here: the line, its font, options,
@@ -313,6 +362,9 @@ fn each_case(mut then: impl FnMut(&str, &[u8], &str, &[char], &str)) {
         "engine/tests/engine-replacements",
         "engine/tests/engine-clusters",
         "engine/tests/engine-contexts",
+        "engine/tests/engine-values",
+        "engine/tests/engine-cursive",
+        "engine/tests/engine-marks",
         "rules/tests/rules-letters",
         "rules/tests/rules-nested",
         "rules/tests/rules-formats",
@@ -341,19 +393,27 @@ fn each_case(mut then: impl FnMut(&str, &[u8], &str, &[char], &str)) {
 fn lookups_give_the_glyphs_of_the_cases() {
     let (mut ran, mut wrong) = (0, String::new());
     each_case(|line, data, options, text, output| {
-        let shaped = shape(data.to_vec(), |_| (), options, text);
+        let (shaped, placed) = with_text(
+            data.to_vec(),
+            |_| (),
+            options,
+            text,
+            |job| {
+                shape(job);
+                (shown(job), job.gpos.is_some())
+            },
+        );
         ran += 1;
-        let expected = expected(output);
-        let same = shaped.iter().zip(&expected).all(|(shaped, expected)| {
-            let flag = expected.2.unwrap_or(shaped.2);
-            (&shaped.0, shaped.1, shaped.2) == (&expected.0, expected.1, flag)
-        });
-        if shaped.len() != expected.len() || !same {
-            wrong += &format!("{line}\n    gave {shaped:?}\n");
+        let same = match placed {
+            true => shaped == output,
+            false => shaped == without_offsets(output),
+        };
+        if !same {
+            wrong += &format!("{line}\n    gave {shaped}\n");
         }
     });
     assert!(wrong.is_empty(), "\n{wrong}");
-    assert_eq!(ran, 253);
+    assert_eq!(ran, 413);
 }
 
 #[test]
@@ -367,12 +427,12 @@ fn damaged_lookups_only_give_other_glyphs() {
     };
     each_case(|_, data, options, text, _| {
         for _ in 0..20 {
-            let damage = |gsub: &mut [u8]| {
+            let damage = |table: &mut [u8]| {
                 for _ in 0..4 {
-                    gsub[below(gsub.len())] = [0, 1, 2, 0x7F, 0xFF][below(5)];
+                    table[below(table.len())] = [0, 1, 2, 0x7F, 0xFF][below(5)];
                 }
             };
-            shape(data.to_vec(), damage, options, text);
+            with_text(data.to_vec(), damage, options, text, shape);
         }
     });
 }

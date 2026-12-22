@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use super::compare::Rules;
+use super::position::position;
 use super::substitute::substitute;
 use super::work::LEVELS;
 use super::{Form, Job, Layout, Lookup, Place, Saw, Subtable, Tried};
@@ -41,11 +42,13 @@ pub(super) fn try_at(
         let subtable = subtables.get(only.map_or(at, |only| only[at].into()));
         let glyph = job.row[place].glyph;
         if let Some((data, index)) = subtable.and_then(|subtable| begins(layout, subtable, glyph)) {
-            let saw = tried.saw;
-            tried = apply(job, lookup, data, index, place, level);
-            tried.saw = tried.saw.max(saw);
-            if tried.matched {
-                break;
+            match apply(job, lookup, data, index, place, level) {
+                Ok(applied) => {
+                    let saw = tried.saw.max(applied.saw);
+                    tried = Tried { saw, ..applied };
+                    break;
+                }
+                Err(saw) => tried.saw = tried.saw.max(saw),
             }
         }
     }
@@ -72,7 +75,8 @@ fn begins<'a>(layout: Layout<'a>, subtable: &Subtable, glyph: u16) -> Option<(&'
 }
 
 /// Tries the subtable `data` of `lookup`, whose coverage has the glyph at
-/// `place` at `index`.
+/// `place` at `index`. `Err` if the next one is to be asked. An adjustment by 0
+/// is no match, but none is asked behind it (P3).
 fn apply(
     job: &mut Job,
     lookup: &Lookup,
@@ -80,8 +84,8 @@ fn apply(
     index: u16,
     place: Place,
     level: u8,
-) -> Tried {
-    match (job.entry >= job.recipe.placing, lookup.kind) {
+) -> Result<Tried, Saw> {
+    let tried = match (job.entry >= job.recipe.placing, lookup.kind) {
         (false, 5 | 6) | (true, 7 | 8) => {
             // The chained one is the even one in both tables.
             let chained = lookup.kind.is_multiple_of(2);
@@ -91,18 +95,14 @@ fn apply(
         // N8.
         (false, 8) if level > 0 => nothing(place),
         (false, _) => substitute(job, lookup, data, index, place),
-        (true, _) => position(job, lookup, data, index, place),
+        (true, _) => return position(job, lookup, data, index, place),
+    };
+    if tried.matched {
+        Ok(tried)
+    } else {
+        Err(tried.saw)
     }
 }
-
-/// Types 1 to 6 of `GPOS`.
-#[cfg(not(test))]
-fn position(_: &mut Job, _: &Lookup, _: &[u8], _: u16, place: Place) -> Tried {
-    nothing(place)
-}
-
-#[cfg(test)]
-use tests::position;
 
 /// Uses the first of `rules` that fits at `place` (N1). O(rules), and what
 /// those left and the lookups called cost.
@@ -205,15 +205,6 @@ pub(super) mod tests {
     use super::super::*;
     use super::*;
     use crate::tables::layout::tests::coverage1;
-
-    /// Stands for the lookups of `GPOS`: leaves the type as the glyph's kind.
-    pub fn position(job: &mut Job, lookup: &Lookup, _: &[u8], _: u16, place: Place) -> Tried {
-        job.row.set_kind(place, lookup.kind, 0);
-        Tried {
-            matched: true,
-            ..nothing(place)
-        }
-    }
 
     /// The type and the flags of a lookup, and its subtables, each with the
     /// glyphs that it begins at.
@@ -332,15 +323,18 @@ pub(super) mod tests {
         let lookups: [Written; 3] = [
             (7, 0, &[("a", contexts(&[("b", &[1, 2])]))]),
             (8, 0, &[("a", chain("", "b", "c", &[0, 2]))]),
-            (1, 0, &[("ab", delta(1))]),
+            // Adds 7 to the advance.
+            (1, 0, &[("ab", words(&[1, 0, 4, 7]))]),
         ];
         let work = Work::of_run(9);
-        for (lookup, kinds) in [(0, [0, 1, 0]), (1, [1, 0, 0])] {
+        for (lookup, advances) in [(0, [0, 7, 0]), (1, [7, 0, 0])] {
             with(&lookups, "abc", &work, |job| {
                 job.entry = job.recipe.placing;
+                job.placed = vec![ShapedGlyph::default(); 3];
                 let tried = try_at(job, lookup, 0, None, 0);
                 assert_eq!((tried.matched, tried.on, tried.sum), (true, 2, 0));
-                assert_eq!([0, 1, 2].map(|place| job.row[place].kind), kinds);
+                let found = job.placed.iter().map(|glyph| glyph.x_advance);
+                assert!(found.eq(advances));
                 assert_eq!(glyphs(job), "abc");
             });
         }

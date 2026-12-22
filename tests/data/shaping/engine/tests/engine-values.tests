@@ -1,0 +1,55 @@
+# [P1] the fields along the line and across it: rightwards, leftwards
+../fonts/adjust.ttf;--show-flags --features=ss01;U+0061,U+0062;[a=0@10,20+550|b=1@10,20+560]
+../fonts/adjust.ttf;--show-flags --features=ss01;U+10900,U+10901;[bet=1@10,20+1010|alf=0@10,20+1000]
+# [P2] a device table counts only when the caller gives a size in pixels
+../fonts/adjust.ttf;--show-flags --features=ss02;U+0061;[a=0+610]
+../fonts/adjust.ttf;--show-flags --features=ss02 --font-ppem=10;U+0061;[a=0+710]
+../fonts/adjust.ttf;--show-flags --features=ss02 --font-ppem=40;U+0061;[a=0+610]
+# [P1] the upper byte of a value format is ignored
+../fonts/adjust.ttf;--show-flags --features=ss03;U+0061;[a=0+570]
+# [P1] the first subtable that covers the glyph is the only one
+../fonts/adjust.ttf;--show-flags --features=ss04;U+0061,U+0062;[a=0+515|b=1+570]
+# [P1] a list of values shorter than the coverage leaves the rest
+../fonts/adjust.ttf;--show-flags --features=ss05;U+0061,U+0062;[a=0+580|b=1+520]
+# [P2] a size of 0 is none, also for a device table that begins at 0: nothing moves, and no pair is flagged for it
+../fonts/device-from-0.ttf;--show-flags --features=ss01;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/device-from-0.ttf;--show-flags --features=ss01 --font-ppem=0;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/device-from-0.ttf;--show-flags --features=ss01 --font-ppem=3;U+0061,U+0062;[a=0+843|b=1+520]
+../fonts/device-from-0.ttf;--show-flags --features=ss02;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/device-from-0.ttf;--show-flags --features=ss02 --font-ppem=0;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/device-from-0.ttf;--show-flags --features=ss02 --font-ppem=3;U+0061,U+0062;[a=0+843|b=1+520#1]
+# [P3] a pair found with a value of 0 ends the search; a missing pair or class does not
+../fonts/pair-stop.ttf;--show-flags --features=ss01;U+0061,U+0062,U+0061,U+0063;[a=0+510|b=1+520|a=2+570|c=3+530#1]
+../fonts/pair-stop.ttf;--show-flags --features=ss02;U+0061,U+0062,U+0061,U+0063;[a=0+517|b=1+520#1|a=2+510|c=3+530]
+../fonts/pair-stop.ttf;--show-flags --features=ss03;U+0061,U+0062,U+0061,U+0063;[a=0+560|b=1+520#1|a=2+510|c=3+530]
+# [P4] a second value takes the second glyph out of the next pair
+../fonts/pair-second.ttf;--show-flags --features=ss01;U+0061,U+0061,U+0061,U+0061,U+0062;[a=0+520|a=1+520#1|a=2+520#1|a=3+510#1|b=4+520]
+../fonts/pair-second.ttf;--show-flags --features=ss02;U+0061,U+0061,U+0061,U+0061,U+0062;[a=0+520|a=1+610#1|a=2+520#1|a=3+610#1|b=4+520#1]
+../fonts/pair-second.ttf;--show-flags --features=ss03;U+0061,U+0061,U+0061,U+0061,U+0062;[a=0+520|a=1+510#1|a=2+520#1|a=3+510#1|b=4+520#1]
+# [P4] a next glyph without the feature leaves the first without a pair
+../fonts/pair-second.ttf;--show-flags --features=ss01[0:1],ss01[2:5];U+0061,U+0061,U+0061,U+0061,U+0062;[a=0+510|a=1+510|a=2+520|a=3+510#1|b=4+520]
+# [P4] the second glyph of a pair with a second value begins no pair of another subtable either, even where that value is 0
+../fonts/pair-taken.ttf;--show-flags --features=ss01;U+0062,U+0063;[b=0+620|c=1+530#1]
+../fonts/pair-taken.ttf;--show-flags --features=ss01;U+0061,U+0062,U+0063;[a=0+520|b=1+520#1|c=2+530#1]
+# [P4] a hidden glyph is stepped over as the second of a pair, and can be the first of one
+../fonts/pair-hidden-first.ttf;--show-flags --features=ss01;U+0063,U+200C,U+0062;[c=0+530|space=1+0|b=2+520#1]
+../fonts/pair-hidden-first.ttf;--show-flags --features=ss01;U+0061,U+200C,U+0062;[a=0+510|space=1+0|b=2+520]
+# [P5] what a pair flags: its glyphs, and one more behind when the second has a value
+../fonts/pair-flags.ttf;--show-flags --features=ss01;U+007A,U+0061,U+006D,U+0062,U+0063,U+0064;[z=0+760|a=1+510|m=2+0|b=3+520|c=4+530|d=5+540]
+../fonts/pair-flags.ttf;--show-flags --features=ss02;U+007A,U+0061,U+006D,U+0062,U+0063,U+0064;[z=0+760|a=1+520|m=2+0#1|b=3+520#1|c=4+530|d=5+540]
+../fonts/pair-flags.ttf;--show-flags --features=ss03;U+007A,U+0061,U+006D,U+0062,U+0063,U+0064;[z=0+760|a=1+510|m=2+0#1|b=3+520#1|c=4+530#1|d=5+540]
+../fonts/pair-flags.ttf;--show-flags --features=ss04;U+007A,U+0061,U+006D,U+0062,U+0063,U+0064;[z=0+760|a=1@10,0+510|m=2+0#1|b=3@10,0+520#1|c=4+530#1|d=5+540]
+../fonts/pair-flags.ttf;--show-flags --features=ss05;U+007A,U+0061,U+006D,U+0062,U+0063,U+0064;[z=0+760|a=1+510|m=2+0|b=3+520|c=4+530|d=5+540]
+# [T2] what may lie outside the table: a device table adds 0; a base's anchor is null, and the next subtable is tried; so is a cursive glyph's
+../fonts/outside.ttf;--show-flags --features=ss01 --font-ppem=10;U+0061;[a=0+610]
+../fonts/outside.ttf;--show-flags --features=ss02;U+0061,U+006D;[a=0+510|m=1@-410,700+0#1]
+../fonts/outside.ttf;--show-flags --features=ss03;U+0061,U+0062;[a=0+510|b=1+520]
+# [T2] the own anchor of an attached mark may not: the table falls, with the adjustment of a
+../fonts/outside-mark.ttf;--show-flags;U+0061,U+006D;[a=0+510|m=1@-630,0+0]
+# [P9] halves of variation deltas round up, to the larger number: 0,5, -0,5, 1,5 and -1,5 on an advance of a, b, c and d
+../fonts/round-advance.ttf;--show-flags --variations=wght=0.5;U+0061,U+0062,U+0063,U+0064;[a=0+511|b=1+520|c=2+532|d=3+539]
+# [P9] each lookup rounds its own: twice 0,5 is 2
+../fonts/round-twice.ttf;--show-flags --variations=wght=0.5;U+0061;[a=0+512]
+# [P9] of two anchors the difference is rounded, of one coordinate that coordinate
+../fonts/round-anchors.ttf;--show-flags --variations=wght=0.5;U+0061,U+006D;[a=0+510|m=1@-409,701+0#1]
+../fonts/round-anchors.ttf;--show-flags --variations=wght=0.5;U+0061,U+0062;[a=0+301|b=1@-20,41+500#1]

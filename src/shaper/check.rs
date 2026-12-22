@@ -13,6 +13,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use super::apple::Morx;
+use super::position::width;
 use super::work::Work;
 use super::{Checked, Lookup, Lookups, Subtable};
 use crate::tables::layout::{device_size, flag};
@@ -496,14 +497,14 @@ impl Check {
     /// Passes an adjustment or a pair subtable, of format 1 or 2, but for its
     /// coverage. O(bytes checked).
     fn values(&mut self, data: &[u8], kind: usize, format: usize) -> Option<()> {
-        let one = value(short(data, 4)?);
+        let one = width(short(data, 4)?);
         if kind == 1 {
             return match format {
                 1 => self.pass(data, 6 + one),
                 _ => self.list(data, 8, one).map(drop),
             };
         }
-        let two = value(short(data, 6)?);
+        let two = width(short(data, 6)?);
         self.second |= two != 0;
         if format == 1 {
             return self.each::<2, 2>(data, 10, |check, set| {
@@ -551,11 +552,6 @@ impl Check {
             None => Some(()),
         }
     }
-}
-
-/// The bytes of a value of `format`, whose upper byte says nothing (P1).
-fn value(format: usize) -> usize {
-    2 * (format & 0xFF).count_ones() as usize
 }
 
 #[cfg(test)]
