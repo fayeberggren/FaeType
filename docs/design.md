@@ -835,6 +835,19 @@ Operations are charged wherever HarfBuzz counts down `max_ops`, at its commit
   mark-to-base and mark-to-ligature searches rescan;
 - per cluster merge, per glyph-flag range, per deletion, and per mask reset.
 
+HarfBuzz leaves some work uncounted that a hostile font can draw out for
+minutes. FæType bounds it, so it cuts such a font's run off where HarfBuzz
+would shape on:
+
+| Work | Bound |
+|---|---|
+| The rules or ligatures of a set that a context or ligature lookup reads | 1 operation each, before they are read, and 1 for each value of one whose first value matches |
+| A chained rule alone in its subtable | 1 operation for each of its values, where it has more than 16 |
+
+No real font comes near. In 1.758 font files the longest rule has 15 values.
+Over 69.700 random texts in them, the charges above came to at most 6.132
+operations a character (Noto Sans Grantha), of the 65.536 a run gets for each.
+
 ### Shaping cache
 
 A 4 MiB cache keeps shaped runs. Its key is the face instance, size, features,

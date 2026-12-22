@@ -950,8 +950,11 @@ impl Context<'_, '_> {
         true
     }
 
-    /// Applies a context subtable (`GSUB` type 5, `GPOS` type 7).
-    /// O(rules × match).
+    /// Applies a context subtable (`GSUB` type 5, `GPOS` type 7). A set of
+    /// rules is charged an operation for each before they are read, and a
+    /// rule whose first value matches one for each of its values, which
+    /// HarfBuzz does not charge. O(rules × match), where a match reads the
+    /// rule's values and the glyphs skipped between them.
     pub fn context(&mut self, data: &[u8]) -> Result<bool> {
         let glyph = self.buffer.cur().glyph;
         match u16_at(data, 0)? {
@@ -977,7 +980,12 @@ impl Context<'_, '_> {
                 };
                 // Where the rules' second glyphs are tested, found once.
                 let mut ahead = None;
-                for r in 0..usize::from(u16_at(set, 0)?) {
+                let rules = usize::from(u16_at(set, 0)?);
+                self.buffer.charge(rules);
+                if !self.buffer.successful {
+                    return Ok(false);
+                }
+                for r in 0..rules {
                     let Some(rule) = layout::offset16(set, 2 + 2 * r)? else {
                         continue;
                     };
@@ -992,6 +1000,7 @@ impl Context<'_, '_> {
                     if self.fails_first(&mut ahead, &input) {
                         continue;
                     }
+                    self.buffer.charge(input.len());
                     if self.context_rule(glyphs, &input, records) {
                         return Ok(true);
                     }
@@ -1020,8 +1029,11 @@ impl Context<'_, '_> {
         }
     }
 
-    /// Applies a chained context subtable (`GSUB` type 6, `GPOS` type 8).
-    /// O(rules × match).
+    /// Applies a chained context subtable (`GSUB` type 6, `GPOS` type 8),
+    /// charged as [`Context::context`] is, and a rule that is alone in its
+    /// subtable by [`Buffer::charge_lone_rule`]. O(rules × match), where a
+    /// match reads the rule's values, of which the backtrack and lookahead
+    /// have no other limit, and the glyphs skipped between them.
     pub fn chain_context(&mut self, data: &[u8]) -> Result<bool> {
         let glyph = self.buffer.cur().glyph;
         let format = u16_at(data, 0)?;
@@ -1053,7 +1065,12 @@ impl Context<'_, '_> {
                 // Where the rules' second input glyphs are tested, found
                 // once.
                 let mut ahead = None;
-                for r in 0..usize::from(u16_at(set, 0)?) {
+                let rules = usize::from(u16_at(set, 0)?);
+                self.buffer.charge(rules);
+                if !self.buffer.successful {
+                    return Ok(false);
+                }
+                for r in 0..rules {
                     let Some(rule) = layout::offset16(set, 2 + 2 * r)? else {
                         continue;
                     };
@@ -1077,6 +1094,8 @@ impl Context<'_, '_> {
                     if self.fails_first(&mut ahead, &input) {
                         continue;
                     }
+                    let values = (back.len() + lookahead.len()) / 2 + input.len();
+                    self.buffer.charge(values);
                     let applied = self.chain_rule(
                         glyphs,
                         &Sequence {
@@ -1109,9 +1128,8 @@ impl Context<'_, '_> {
                 let ahead = array(&mut at)?;
                 let record_count = usize::from(u16_at(data, at)?);
                 let records = crate::tables::slice(data, at + 2, 4 * record_count)?;
-                if input.is_empty() {
-                    return Ok(false);
-                }
+                // The three counts take 6 bytes after the format's 2.
+                self.buffer.charge_lone_rule((at - 8) / 2);
                 let first = u16_at(input, 0)?;
                 let covered = data
                     .get(usize::from(first)..)

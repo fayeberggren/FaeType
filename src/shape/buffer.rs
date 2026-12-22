@@ -246,6 +246,11 @@ pub struct Position {
 /// The glyphs skipped in one search that count as one operation.
 pub const SKIPPED_PER_OPERATION: usize = 32;
 
+/// The most values that a chained rule alone in its subtable matches
+/// uncharged. The longest of the 173.258 context rules in 1.758 font files
+/// has 15.
+const LONE_RULE: usize = 16;
+
 /// Attachment types of [`Position::attach_type`].
 pub const ATTACH_MARK: u8 = 1;
 pub const ATTACH_CURSIVE: u8 = 2;
@@ -391,6 +396,15 @@ impl Buffer {
     /// HarfBuzz does. O(1).
     pub fn charge_skipped(&mut self, count: usize) {
         self.charge(count / SKIPPED_PER_OPERATION);
+    }
+
+    /// Charges for matching a chained rule that is alone in its subtable
+    /// against its `count` values: one operation each when they are more
+    /// than `LONE_RULE`, which HarfBuzz does not charge. O(1).
+    pub fn charge_lone_rule(&mut self, count: usize) {
+        if count > LONE_RULE {
+            self.charge(count);
+        }
     }
 
     pub fn cur(&self) -> &GlyphInfo {

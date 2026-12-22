@@ -139,7 +139,8 @@ fn alternate(context: &mut Context, data: &[u8]) -> Result<bool> {
 }
 
 /// Type 4: the first ligature of the current glyph's set whose components
-/// follow. O(ligatures × components).
+/// follow. The set is charged as one of rules is ([`Context::context`]).
+/// O(ligatures × (components + skipped glyphs)).
 fn ligature(context: &mut Context, data: &[u8]) -> Result<bool> {
     if u16_at(data, 0)? != 1 {
         return Ok(false);
@@ -157,31 +158,36 @@ fn ligature(context: &mut Context, data: &[u8]) -> Result<bool> {
     // ligature whose second component is not there fails there, charged
     // for the glyphs its match skips before it.
     let mut ahead = None;
-    for i in 0..usize::from(u16_at(set, 0)?) {
+    let ligatures = usize::from(u16_at(set, 0)?);
+    context.buffer.charge(ligatures);
+    if !context.buffer.successful {
+        return Ok(false);
+    }
+    for i in 0..ligatures {
         let Some(ligature) = offset16(set, 2 + 2 * i)? else {
             continue;
         };
-        if !context.buffer.successful {
-            return Ok(false);
-        }
         let glyph = u16_at(ligature, 0)?;
         let count = usize::from(u16_at(ligature, 2)?);
-        if count == 0 {
+        if count == 0 || count > MAX_CONTEXT {
             continue;
+        }
+        let components = slice(ligature, 4, 2 * (count - 1))?;
+        if count > 1 {
+            if let Some((glyph, skipped)) = *ahead.get_or_insert_with(|| context.first_input()) {
+                if glyph != Some(u16_at(components, 0)?) {
+                    context.buffer.charge_skipped(skipped);
+                    continue;
+                }
+            }
+            context.buffer.charge(count - 1);
+        }
+        if !context.buffer.successful {
+            return Ok(false);
         }
         if count == 1 {
             context.replace_glyph(glyph);
             return Ok(true);
-        }
-        if count > MAX_CONTEXT {
-            continue;
-        }
-        let components = slice(ligature, 4, 2 * (count - 1))?;
-        if let Some((glyph, skipped)) = *ahead.get_or_insert_with(|| context.first_input()) {
-            if glyph != Some(u16_at(components, 0)?) {
-                context.buffer.charge_skipped(skipped);
-                continue;
-            }
         }
         let input = Sequence {
             kind: Values::Glyphs,
@@ -220,6 +226,9 @@ fn reverse_chain(context: &mut Context, data: &[u8]) -> Result<bool> {
     if usize::from(index) >= substitutes.len() / 2 {
         return Ok(false);
     }
+    context
+        .buffer
+        .charge_lone_rule((back.len() + ahead.len()) / 2);
     let kind = Values::Coverages(data);
     let Ok(start) = context.match_backtrack(&Sequence { kind, values: back }) else {
         return Ok(false);
