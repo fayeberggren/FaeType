@@ -17,6 +17,15 @@
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod aarch64;
+#[cfg(any(
+    all(target_arch = "x86_64", any(test, target_feature = "sse4.2")),
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )
+))]
+mod glyf;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -636,6 +645,111 @@ pub(crate) fn cff_decode_1b_8(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
     )))]
     {
         cff_decode_1b_8_scalar(src, dst)
+    }
+}
+
+/// The flags [`glyf_points`] takes at once.
+pub(crate) const GLYF_FLAGS: usize = 32;
+/// The points [`glyf_points`] decodes at once.
+pub(crate) const GLYF_POINTS: usize = 8;
+
+/// Scalar reference for [`glyf_points`]. O(f) for f flags.
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "x86_64", target_feature = "sse4.2"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
+fn glyf_points_scalar(
+    flags: &[u8],
+    bytes: &[u8],
+    at: u32,
+    start: i32,
+    points: &mut [[f32; 2]],
+) -> (u32, u32) {
+    // A point's delta on the axis whose bits its flag, shifted right, holds
+    // in bits 0 and 3, and the bytes it takes.
+    let delta = |flag: u8, at: u32| {
+        let byte = |at: u32| bytes.get(at as usize).copied().unwrap_or(0);
+        match (flag & 1 != 0, flag & 8 != 0) {
+            (true, true) => (i32::from(byte(at)), 1),
+            (true, false) => (-i32::from(byte(at)), 1),
+            (false, true) => (0, 0),
+            (false, false) => (i32::from(i16::from_be_bytes([byte(at), byte(at + 1)])), 2),
+        }
+    };
+    let x_size: u32 = flags.iter().map(|flag| delta(flag >> 1, at).1).sum();
+    let mut at = [at, at + x_size];
+    let (mut sums, mut largest) = ([start, 0i32], 0);
+    for (point, flag) in points.iter_mut().zip(flags) {
+        for axis in 0..2 {
+            let (delta, size) = delta(flag >> (1 + axis), at[axis]);
+            at[axis] += size;
+            sums[axis] = sums[axis].wrapping_add(delta);
+            largest = largest.max(sums[axis].unsigned_abs());
+            point[axis] = sums[axis] as f32;
+        }
+    }
+    (at[1], largest)
+}
+
+/// The points of a simple `glyf` glyph, one for each of `flags`, into
+/// `points`, from the stream of their x deltas at `at` in `bytes`, which
+/// ends where that of their y deltas starts; bytes past the end of `bytes`
+/// read as 0. The x sums start at `start` and the y sums at 0, and they wrap
+/// as an `i32`. Returns where the y stream ends, and the largest magnitude
+/// among the coordinates.
+///
+/// `flags` holds a multiple of [`GLYF_FLAGS`], and `points` a multiple of
+/// [`GLYF_POINTS`] no larger; the flags past the glyph's own mark a delta of
+/// 0 on both axes. Chosen at compile time for the build target's instruction
+/// set. O(f) for f flags.
+#[inline(always)]
+pub(crate) fn glyf_points(
+    flags: &[u8],
+    bytes: &[u8],
+    at: u32,
+    start: i32,
+    points: &mut [[f32; 2]],
+) -> (u32, u32) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: the build enables AVX2.
+        unsafe { x86::glyf_points_avx2(flags, bytes, at, start, points) }
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse4.2",
+        not(target_feature = "avx2")
+    ))]
+    {
+        // SAFETY: the build enables SSE4.2.
+        unsafe { x86::glyf_points_sse42(flags, bytes, at, start, points) }
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: the build enables NEON.
+        unsafe { aarch64::glyf_points_neon(flags, bytes, at, start, points) }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse4.2"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
+    {
+        glyf_points_scalar(flags, bytes, at, start, points)
     }
 }
 

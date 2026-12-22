@@ -520,3 +520,60 @@ fn cff_decode_1b_8_matches_scalar_reference() {
         check_one(&buf);
     }
 }
+
+/// The build's form of [`glyf_points`], and on x86-64 each the CPU
+/// supports, against the scalar reference: random flags of 1 to 70 points,
+/// and streams of random bytes or of the extremes of a word, which end
+/// anywhere.
+#[test]
+fn glyf_points_matches_scalar_reference() {
+    type Form = fn(&[u8], &[u8], u32, i32, &mut [[f32; 2]]) -> (u32, u32);
+    #[allow(unused_mut)]
+    let mut forms: Vec<(&str, Form)> = vec![("the build's", |flags, bytes, at, start, points| {
+        glyf_points(flags, bytes, at, start, points)
+    })];
+    #[cfg(target_arch = "x86_64")]
+    for kernel in Kernel::supported() {
+        match kernel.0 {
+            // SAFETY: the CPU runs the kernels it supports.
+            Level::Sse42 => forms.push(("sse4.2", |flags, bytes, at, start, points| unsafe {
+                x86::glyf_points_sse42(flags, bytes, at, start, points)
+            })),
+            // SAFETY: as above.
+            Level::Avx2 => forms.push(("avx2", |flags, bytes, at, start, points| unsafe {
+                x86::glyf_points_avx2(flags, bytes, at, start, points)
+            })),
+            Level::Scalar => {}
+        }
+    }
+    let bits = |points: &[[f32; 2]]| -> Vec<[u32; 2]> {
+        points.iter().map(|point| point.map(f32::to_bits)).collect()
+    };
+    let mut random = Random(0x4528_21e6_38d0_1377);
+    for count in 1..=70usize {
+        for round in 0..200 {
+            let mut flags: Vec<u8> = (0..count).map(|_| random.next() as u8).collect();
+            flags.resize(count.next_multiple_of(GLYF_FLAGS), 0x30);
+            let at = random.below(20) as u32;
+            // No delta takes more than 2 bytes.
+            let len = random.below(u64::from(at) + 4 * count as u64 + 20) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| match round % 2 {
+                    0 => random.next() as u8,
+                    _ => [0, 0x7f, 0x80, 0xff][random.below(4) as usize],
+                })
+                .collect();
+            let start = [0, -300, 70_000, i32::MAX][random.below(4) as usize];
+            let room = count.next_multiple_of(GLYF_POINTS);
+            let mut expected = vec![[f32::NAN; 2]; room];
+            let read = glyf_points_scalar(&flags, &bytes, at, start, &mut expected);
+            for (name, form) in &forms {
+                let mut points = vec![[f32::NAN; 2]; room];
+                let got = form(&flags, &bytes, at, start, &mut points);
+                let case = || format!("{name}: {flags:?} {bytes:?} at {at}, from {start}");
+                assert_eq!(got, read, "{}", case());
+                assert_eq!(bits(&points), bits(&expected), "{}", case());
+            }
+        }
+    }
+}

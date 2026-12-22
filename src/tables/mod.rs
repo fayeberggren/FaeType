@@ -181,6 +181,18 @@ pub fn from(data: &[u8], offset: usize) -> Result<&[u8]> {
     data.get(offset..).ok_or(TRUNCATED)
 }
 
+/// The `N` bytes at `offset` of `data`, zeros past its end, for a read of a
+/// whole word where one may end sooner. O(N).
+#[cold]
+#[inline(never)]
+pub fn padded<const N: usize>(data: &[u8], offset: usize) -> [u8; N] {
+    let mut bytes = [0; N];
+    for (to, from) in bytes.iter_mut().zip(data.iter().skip(offset)) {
+        *to = *from;
+    }
+    bytes
+}
+
 pub fn u16_at(data: &[u8], offset: usize) -> Result<u16> {
     Reader::at(data, offset)?.u16()
 }

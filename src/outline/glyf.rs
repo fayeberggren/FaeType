@@ -27,18 +27,19 @@
 //! from its x minimum, or whose deltas move that point, at its bearing.
 //! Instructions are skipped by their length.
 //!
-//! A simple glyph without variations is drawn as its points decode, its
-//! coordinates' sums drawn as they are under the identity transform when
-//! they all lie within the pen's limit, as mapping them would leave them.
+//! A simple glyph's flags decode first, then its points, eight a step
+//! (`simd::glyf_points`), and its contours are drawn from them. Under the
+//! identity transform points that all lie within the pen's limit are drawn
+//! as they are, as mapping them would leave them.
 
 use super::super::flatten::{Flattener, Polygons};
+use super::super::simd;
 use super::super::tables::glyf::{
-    self, Loca, ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE,
-    Y_SHORT,
+    self, Loca, ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, Y_SAME_OR_POSITIVE,
 };
 use super::super::tables::gvar::Gvar;
 use super::super::tables::metrics::Metrics;
-use super::super::tables::{Error, Reader, Result, TRUNCATED, u16_at};
+use super::super::tables::{Error, Reader, Result, TRUNCATED, padded, u16_at};
 use super::variation::{self, Deltas};
 use super::{Command, FlattenMap, FlattenPen, Info, Kind, Mapping, Pen, Point, Sink, Work};
 
@@ -51,6 +52,14 @@ pub const MAX_COMPONENTS: usize = 256;
 pub const MAX_VISITS: u32 = 16_384;
 /// The most points one top-level glyph may have (`HB_GLYF_MAX_POINTS`).
 pub const MAX_POINTS: usize = 200_000;
+
+/// The most bytes of a simple glyph whose x sums hold in an `i32` when they
+/// start at the shift that puts its left phantom point at x = 0, which is
+/// 65.535 at most: two bytes move a sum by 2¹⁵ at most.
+const MAX_SHIFTED: usize = 131_068;
+
+/// The flag of a point whose deltas are 0 and take no bytes.
+const SAME: u8 = X_SAME_OR_POSITIVE | Y_SAME_OR_POSITIVE;
 
 /// A byte of 1 in each lane of a word.
 const LANES: u64 = 0x0101_0101_0101_0101;
@@ -88,22 +97,21 @@ pub struct Source<'a> {
 /// The buffers outline loads reuse.
 #[derive(Debug, Default)]
 pub struct Scratch {
-    /// The loaded glyph's points and its contours' exclusive ends; the
-    /// points also hold a contour drawn as it decodes that starts off its
-    /// curve.
+    /// The loaded glyph's points, and its contours' exclusive ends, the
+    /// last of which counts the points. Decoding writes eight points at a
+    /// time, past the last one too.
     points: Vec<Point>,
     ends: Vec<usize>,
     /// Each loaded point's flag byte at its point's index, whose
-    /// `ON_CURVE` bit drawing reads. Past the flags [`read_flags`] wrote
-    /// last lie at least eight bytes of room for its eight-byte stores;
-    /// the buffer keeps its length from load to load, so it fills only
-    /// as it grows.
+    /// `ON_CURVE` bit drawing reads, then room for [`read_flags`] to write
+    /// past them; the buffer keeps its length from load to load, so it
+    /// fills only as it grows.
     flags: Vec<u8>,
     /// A composite's own points, its component offsets, or an empty
     /// glyph's none, with its phantom points, before deltas.
     own: Vec<Point>,
-    /// The exclusive contour ends of the simple glyph last read, or of
-    /// the composite being varied, counted from its first point.
+    /// The exclusive contour ends of the glyph being varied, counted from
+    /// its first point.
     own_ends: Vec<usize>,
     deltas: Deltas,
     /// The glyphs on the path to the one being loaded.
@@ -176,6 +184,16 @@ impl Budget {
         }
     }
 
+    /// Counts a visit to a glyph. O(1).
+    fn visit(&mut self) -> Result<()> {
+        self.visits += 1;
+        self.work.charge(1)?;
+        if self.visits > MAX_VISITS {
+            return Err(Error::Limit("glyphs visited"));
+        }
+        Ok(())
+    }
+
     /// What the load reports of its outline.
     fn info(&self) -> Info {
         Info {
@@ -200,38 +218,22 @@ pub fn outline(
     work: &mut Work,
 ) -> Result<Info> {
     let mut budget = Budget::new(*work);
-    let drawn = match prepare_glyph(source, glyph, coords, scratch, &mut budget) {
-        Ok(PreparedGlyph::Simple {
-            streams,
-            window,
-            shift,
-            count,
-            contours,
-        }) => {
-            draw_simple_pen(
-                pen,
-                streams,
-                window,
-                shift,
-                &scratch.flags[..count],
-                &scratch.own_ends[..contours],
-                &mut scratch.points,
-            );
-            Ok(())
-        }
-        Ok(PreparedGlyph::Loaded) => {
-            draw_loaded_pen(
-                pen,
-                &scratch.points,
-                &scratch.flags[..scratch.points.len()],
-                &scratch.ends,
-            );
-            Ok(())
-        }
-        Err(e) => Err(e),
-    };
+    let loaded = load(source, glyph, coords, scratch, &mut budget);
     *work = budget.work;
-    drawn.map(|()| budget.info())
+    let kept = match loaded? {
+        Some(largest) => pen
+            .mapping
+            .kept_limit()
+            .is_some_and(|limit| largest as f32 <= limit),
+        None => pen.mapping.keeps(&scratch.points),
+    };
+    if kept {
+        draw_slots(pen, Keep, scratch);
+    } else {
+        let mapping = pen.mapping;
+        draw_slots(pen, &mapping, scratch);
+    }
+    Ok(budget.info())
 }
 
 /// Decodes `glyph` at normalized `coords` and streams its mapped contours
@@ -251,140 +253,60 @@ pub(crate) fn outline_flatten(
     work: &mut Work,
 ) -> (Result<Info>, Option<usize>) {
     let mut budget = Budget::new(*work);
-    let flattener = Flattener::new(polygons, flatten_limit);
-    let (drawn, finished) = match prepare_glyph(source, glyph, coords, scratch, &mut budget) {
-        Ok(PreparedGlyph::Simple {
-            streams: (streams, x_size),
-            window,
-            shift,
-            count,
-            contours,
-        }) => {
-            let flags = &scratch.flags[..count];
-            let ends = &scratch.own_ends[..contours];
-            let finished = if flags.is_empty() {
-                flattener.finish()
-            } else if let (Some(buf), true) = (window, map.premult_units.is_some()) {
-                let sink = FlattenPen::<true, false>::new(flattener, map);
-                draw_streams::<true, WindowStreams, _>(
-                    (buf, x_size as u8),
-                    shift,
-                    flags,
-                    ends,
-                    &mut scratch.points,
-                    sink,
-                )
-                .1
-            } else {
-                let sink = FlattenPen::<false, false>::new(flattener, map);
-                draw_simple_streams::<false, _>(
-                    (streams, x_size),
-                    window,
-                    shift,
-                    flags,
-                    ends,
-                    &mut scratch.points,
-                    sink,
-                )
-                .1
-            };
-            (Ok(()), finished)
-        }
-        Ok(PreparedGlyph::Loaded) => {
-            let mut sink = FlattenPen::<false, false>::new(flattener, map);
-            draw_contours(
-                &scratch.points,
-                &scratch.flags[..scratch.points.len()],
-                &scratch.ends,
-                &mut sink,
-            );
-            (Ok(()), sink.finish())
-        }
-        Err(e) => (Err(e), flattener.finish()),
-    };
+    let loaded = load(source, glyph, coords, scratch, &mut budget);
     *work = budget.work;
-    (drawn.map(|()| budget.info()), finished)
+    let flattener = Flattener::new(polygons, flatten_limit);
+    let finished = match loaded {
+        Ok(Some(_)) if map.premult_units.is_some() => {
+            draw_flat(FlattenPen::<true, false>::new(flattener, map), scratch)
+        }
+        Ok(_) => draw_flat(FlattenPen::<false, false>::new(flattener, map), scratch),
+        Err(_) => flattener.finish(),
+    };
+    (loaded.map(|_| budget.info()), finished)
 }
 
-/// `f32` values of `0u8..=255u8` so `Sum for f32` adds or subtracts a
-/// short delta without integer-to-float conversion.
-const BYTE_F32: [f32; 256] = {
-    let mut table = [0.0; 256];
-    let mut i = 0;
-    while i < 256 {
-        table[i] = i as f32;
-        i += 1;
-    }
-    table
-};
-
-/// Decoded header and stream slices of a simple unvaried glyph, or `Loaded`
-/// when `scratch.points`/`scratch.flags`/`scratch.ends` hold a loaded
-/// composite or varied glyph.
-enum PreparedGlyph<'a> {
-    Simple {
-        streams: (&'a [u8], usize),
-        window: Option<&'a [u8; 257]>,
-        shift: i32,
-        count: usize,
-        contours: usize,
-    },
-    Loaded,
-}
-
-/// Prepares `glyph` for drawing: a simple glyph without variations returns its
-/// coordinate stream slices directly; any empty, composite, or varied glyph
-/// loads its shifted points into `scratch`. O(min(w, limit)) for w work units.
+/// Loads `glyph` at normalized `coords` into `scratch`'s points, flags, and
+/// contour ends, moved so that its left phantom point lies at x = 0. For a
+/// simple glyph without variations and of at most [`MAX_SHIFTED`] bytes,
+/// whose coordinates are whole font units, returns the largest magnitude
+/// among them. O(min(w, limit)) for w work units.
 #[inline(always)]
-fn prepare_glyph<'a>(
-    source: &'a Source<'a>,
+fn load(
+    source: &Source,
     glyph: u16,
     coords: &[i32],
     scratch: &mut Scratch,
     budget: &mut Budget,
-) -> Result<PreparedGlyph<'a>> {
-    let (data, tail) = visit_with_tail(source, glyph, budget)?;
-    let simple = data.filter(|data| data.contours >= 0 && source.gvar.is_none());
-    if let Some(data) = simple {
-        let (streams_at, x_size, y_size, count, contours) =
-            read_simple_at(&data, 0, scratch, budget)?;
-        let streams = &data.body[streams_at..streams_at + x_size + y_size];
-        let window: Option<&[u8; 257]> = if x_size + y_size <= 255 {
-            tail.get(streams_at..streams_at + 257)
-                .and_then(|slice| slice.try_into().ok())
-        } else {
-            None
-        };
-        // Each point moves to the left phantom point before mapping, so
-        // implied points lie midway between the moved points.
+) -> Result<Option<u32>> {
+    scratch.ends.clear();
+    if source.gvar.is_none()
+        && let Ok(Some(data)) = glyf::glyph(source.glyf, &source.loca, glyph)
+        && data.contours >= 0
+        && data.body.len() <= MAX_SHIFTED
+    {
+        budget.visit()?;
+        // Each point moves before mapping, so implied points lie midway
+        // between the moved points.
         let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
-        return Ok(PreparedGlyph::Simple {
-            streams: (streams, x_size),
-            window,
-            shift: -left,
-            count,
-            contours,
-        });
+        return read_simple(&data, 0, -left, scratch, budget).map(Some);
     }
-    load_complex(source, glyph, data, coords, scratch, budget)?;
-    Ok(PreparedGlyph::Loaded)
+    load_complex(source, glyph, coords, scratch, budget)?;
+    Ok(None)
 }
 
-/// Cold path of [`prepare_glyph`] for empty, composite, or varied glyphs.
-/// O(min(w, limit)) for w outline work units.
+/// [`load`] for any other glyph. O(min(w, limit)) for w outline work units.
 #[inline(never)]
 fn load_complex(
     source: &Source,
     glyph: u16,
-    data: Option<glyf::Glyph>,
     coords: &[i32],
     scratch: &mut Scratch,
     budget: &mut Budget,
 ) -> Result<()> {
     scratch.points.clear();
-    scratch.ends.clear();
     scratch.path.clear();
-    let phantoms = load_data(source, glyph, data, coords, 0, scratch, budget)?;
+    let phantoms = load_glyph(source, glyph, coords, 0, scratch, budget)?;
     let shift = -phantoms[0][0];
     if shift != 0.0 {
         for point in &mut scratch.points {
@@ -546,69 +468,8 @@ fn load_glyph(
     scratch: &mut Scratch,
     budget: &mut Budget,
 ) -> Result<[Point; 4]> {
-    let data = visit(source, glyph, budget)?;
-    load_data(source, glyph, data, coords, depth, scratch, budget)
-}
-
-/// Counts a visit to `glyph` and reads its header, `None` for an empty
-/// glyph. O(1).
-fn visit<'a>(
-    source: &Source<'a>,
-    glyph: u16,
-    budget: &mut Budget,
-) -> Result<Option<glyf::Glyph<'a>>> {
-    budget.visits += 1;
-    budget.work.charge(1)?;
-    if budget.visits > MAX_VISITS {
-        return Err(Error::Limit("glyphs visited"));
-    }
-    glyf::glyph(source.glyf, &source.loca, glyph)
-}
-
-/// Counts a visit to `glyph` and returns its header together with the
-/// slice of `source.glyf` starting at its body (empty for an empty glyph),
-/// so a small glyph's coordinate streams can borrow a 257-byte window
-/// directly from the table without copying. O(1).
-#[inline(always)]
-fn visit_with_tail<'a>(
-    source: &Source<'a>,
-    glyph: u16,
-    budget: &mut Budget,
-) -> Result<(Option<glyf::Glyph<'a>>, &'a [u8])> {
-    budget.visits += 1;
-    budget.work.charge(1)?;
-    if budget.visits > MAX_VISITS {
-        return Err(Error::Limit("glyphs visited"));
-    }
-    let range = source.loca.range(glyph)?;
-    if range.is_empty() {
-        return Ok((None, &[]));
-    }
-    let data = source.glyf.get(range.clone()).ok_or(TRUNCATED)?;
-    let (Some(header), Some(body)) = (data.get(..10), data.get(10..)) else {
-        return Err(TRUNCATED);
-    };
-    let field = |at: usize| i16::from_be_bytes([header[at], header[at + 1]]);
-    let parsed = glyf::Glyph {
-        contours: field(0),
-        bounds: [field(2), field(4), field(6), field(8)],
-        body,
-    };
-    let tail = &source.glyf[range.start + 10..];
-    Ok((Some(parsed), tail))
-}
-
-/// [`load_glyph`] of `glyph` from its header `data`, read by [`visit`].
-/// O(as for [`load_glyph`]).
-fn load_data(
-    source: &Source,
-    glyph: u16,
-    data: Option<glyf::Glyph>,
-    coords: &[i32],
-    depth: u32,
-    scratch: &mut Scratch,
-    budget: &mut Budget,
-) -> Result<[Point; 4]> {
+    budget.visit()?;
+    let data = glyf::glyph(source.glyf, &source.loca, glyph)?;
     let Some(data) = data else {
         scratch.own.clear();
         scratch.own_ends.clear();
@@ -750,440 +611,147 @@ fn simple(
     scratch: &mut Scratch,
     budget: &mut Budget,
 ) -> Result<[Point; 4]> {
-    let base = scratch.points.len();
-    let (streams, x_size, count, contours) = read_simple(data, base, scratch, budget)?;
+    let (base, first) = (scratch.points.len(), scratch.ends.len());
+    read_simple(data, base, 0, scratch, budget)?;
+    let total = scratch.ends.last().copied().unwrap_or(0);
     let points = &mut scratch.points;
-    decode(&scratch.flags[base..base + count], streams, x_size, points);
-    let total = points.len();
+    points.truncate(total);
     let [x_min, _, _, y_max] = data.bounds.map(f32::from);
     let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
     if source.gvar.is_some() {
         points.extend(phantoms);
+        let own_ends = scratch.ends[first..].iter().map(|&end| end - base);
+        scratch.own_ends.clear();
+        scratch.own_ends.extend(own_ends);
         vary(
             source,
             glyph,
             coords,
             &mut points[base..],
-            &scratch.own_ends[..contours],
+            &scratch.own_ends,
             &mut scratch.deltas,
             budget,
         )?;
         phantoms = phantom_points(points);
         points.truncate(total);
     }
-    scratch
-        .ends
-        .extend(scratch.own_ends[..contours].iter().map(|&end| base + end));
     Ok(phantoms)
 }
 
-/// Reads the contour ends of the simple glyph `data` into
-/// `scratch.own_ends[..contours]`, counted from its first point, and its
-/// points' flags into `scratch.flags`, from `base`; returns its x and y
-/// streams, the y stream after the x stream's `x_size` bytes, its point
-/// count, and its contour count. O(c + p) for c contours and p points.
-fn read_simple<'a>(
-    data: &glyf::Glyph<'a>,
-    base: usize,
-    scratch: &mut Scratch,
-    budget: &mut Budget,
-) -> Result<(&'a [u8], usize, usize, usize)> {
-    let (at, x_size, y_size, count, contours) = read_simple_at(data, base, scratch, budget)?;
-    Ok((
-        &data.body[at..at + x_size + y_size],
-        x_size,
-        count,
-        contours,
-    ))
-}
-
-/// [`read_simple`], returning the streams' byte offset inside `data.body`
-/// together with `(x_size, y_size, count, contours)`. O(c + p) for c
-/// contours and p points.
+/// Decodes the simple glyph `data` into `scratch`: its points, whose x sums
+/// start at `start`, and their flags from index `base`, writing over what
+/// lies past it and up to seven points past the last, and its contours'
+/// ends, counted from index 0, after those there. Returns the largest
+/// magnitude among its coordinates. O(c + p) for c contours and p points.
 #[inline(always)]
-fn read_simple_at(
-    data: &glyf::Glyph<'_>,
+fn read_simple(
+    data: &glyf::Glyph,
     base: usize,
+    start: i32,
     scratch: &mut Scratch,
     budget: &mut Budget,
-) -> Result<(usize, usize, usize, usize, usize)> {
+) -> Result<u32> {
     let contours = data.contours as usize;
     budget.work.charge(contours as u64)?;
     let body = data.body;
-    let present = contours.min(body.len() / 2);
-    if scratch.own_ends.len() < present {
-        scratch.own_ends.resize(present, 0);
-    }
     // Each end lies past the last, the first past 0.
-    let mut last = 0usize;
-    for (slot, end) in scratch.own_ends[..present]
-        .iter_mut()
-        .zip(body.chunks_exact(2))
-    {
-        let end = usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
-        if end <= last {
+    let mut total = base;
+    for end in body.chunks_exact(2).take(contours) {
+        let end = base + usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
+        if end <= total {
             return Err(Error::Malformed("contour ends out of order"));
         }
-        *slot = end;
-        last = end;
+        scratch.ends.push(end);
+        total = end;
     }
-    if present < contours {
+    if body.len() / 2 < contours {
         return Err(TRUNCATED);
     }
-    let count = last;
-    if base + count > MAX_POINTS {
+    if total > MAX_POINTS {
         return Err(Error::Limit("points of a glyph"));
     }
+    let count = total - base;
     budget.work.charge(count as u64)?;
-    let instr_bytes = body.get(2 * contours..2 * contours + 2).ok_or(TRUNCATED)?;
-    let instructions = usize::from(u16::from_be_bytes([instr_bytes[0], instr_bytes[1]]));
+    let length = body.get(2 * contours..2 * contours + 2).ok_or(TRUNCATED)?;
+    let instructions = usize::from(u16::from_be_bytes([length[0], length[1]]));
     let at = 2 * contours + 2 + instructions;
     if at > body.len() {
         return Err(TRUNCATED);
     }
-    let (at, [x_size, y_size]) = read_flags(body, at, base, count, &mut scratch.flags)?;
-    if count > 0 {
-        budget.overlap |= scratch.flags[base] & OVERLAP_SIMPLE != 0;
+    // The flags, the x stream, and the y stream follow one another, and
+    // are found to end past the glyph's data once they are read.
+    let at = read_flags(data.tail, at as u32, base, count, &mut scratch.flags);
+    let flags = &scratch.flags[base..base + count.next_multiple_of(simd::GLYF_FLAGS)];
+    budget.overlap |= flags.first().is_some_and(|flag| flag & OVERLAP_SIMPLE != 0);
+    let room = base + count.next_multiple_of(simd::GLYF_POINTS);
+    if scratch.points.len() < room {
+        scratch.points.resize(room, [0.0, 0.0]);
     }
-    // The x stream follows the flags, and the y stream it.
-    if body.get(at..at + x_size + y_size).is_none() {
+    let points = &mut scratch.points[base..room];
+    let (end, largest) = simd::glyf_points(flags, data.tail, at, start, points);
+    if end as usize > body.len() {
         return Err(TRUNCATED);
     }
-    Ok((at, x_size, y_size, count, contours))
+    Ok(largest)
 }
 
-/// Writes the `count` flags of the flag stream of `body` at `at` into
-/// `flags` from `base`, each flag with its repeats, `flags` grown to hold
-/// eight bytes past them, and returns where the stream ends and the sizes
-/// of the x and y streams after it. O(f) for f flags.
-fn read_flags(
-    body: &[u8],
-    mut at: usize,
-    base: usize,
-    count: usize,
-    flags: &mut Vec<u8>,
-) -> Result<(usize, [usize; 2])> {
-    // Eight bytes past the flags take the eight-byte stores that pass
-    // them and the read of the last eight; bytes an earlier load left are
-    // written over, so only growing fills.
-    if flags.len() < base + count + 8 {
-        flags.resize(base + count + 8, 0);
+/// Writes the `count` flags of the flag stream at `at` in `bytes` into
+/// `flags` from `base`, each flag with its repeats, and after them
+/// [`SAME`] up to a multiple of [`simd::GLYF_FLAGS`], `flags` grown to hold
+/// them. Returns where the stream ends; past the end of `bytes` it reads
+/// zeros. O(f) for f flags.
+#[inline(always)]
+fn read_flags(bytes: &[u8], mut at: u32, base: usize, count: usize, flags: &mut Vec<u8>) -> u32 {
+    // The room past the flags also takes the eight-byte stores that pass
+    // them; bytes an earlier load left are written over.
+    let room = base + count + simd::GLYF_FLAGS;
+    if flags.len() < room {
+        flags.resize(room, SAME);
     }
-    let expanded = &mut flags[base..];
-    let mut filled = 0;
+    let flags = &mut flags[base..];
+    let (count, mut filled) = (count as u32, 0);
     while filled < count {
         // Eight flags at once, kept up to the first that repeats: the
         // bytes copied past it are written again after it.
-        if let (Some(from), Some(to)) = (body.get(at..at + 8), expanded.get_mut(filled..filled + 8))
-        {
-            to.copy_from_slice(from);
-            let word = u64::from_le_bytes(from.try_into().expect("eight bytes"));
-            let literal = ((word & REPEATS).trailing_zeros() / 8) as usize;
-            let kept = literal.min(count - filled);
-            at += kept;
-            filled += kept;
-            if kept == 8 || filled == count {
-                continue;
+        let word = read_word(bytes, at);
+        write_word(flags, filled, word);
+        let literal = (word & REPEATS).trailing_zeros() / 8;
+        at += literal;
+        filled += literal;
+        // The repeating flag and its count, where the word holds both.
+        if literal < 7 && filled < count {
+            let run = word >> (8 * literal);
+            at += 2;
+            let end = filled + 1 + (run >> 8 & 0xff) as u32;
+            while filled < end.min(count) {
+                write_word(flags, filled, (run & 0xff) * LANES);
+                filled += 8;
             }
+            filled = end.min(count);
         }
-        let flag = *body.get(at).ok_or(TRUNCATED)?;
-        at += 1;
-        let mut end = filled + 1;
-        if flag & REPEAT != 0 {
-            let repeat = usize::from(*body.get(at).ok_or(TRUNCATED)?);
-            at += 1;
-            end = (end + repeat).min(count);
-        }
-        // Eight at a time, the bytes past the repeats written again after
-        // them.
-        let eight = (u64::from(flag) * LANES).to_le_bytes();
-        while filled < end {
-            // Never short: eight bytes of room follow the last flag.
-            let Some(to) = expanded.get_mut(filled..filled + 8) else {
-                break;
-            };
-            to.copy_from_slice(&eight);
-            filled += 8;
-        }
-        filled = end;
     }
-    Ok((at, stream_sizes(&expanded[..count + 8], count)))
+    if let Some(rest) = flags.get_mut(count as usize..count as usize + simd::GLYF_FLAGS) {
+        rest.fill(SAME);
+    }
+    // Literal flags past the last are not the glyph's.
+    at - (filled - count)
 }
 
-/// The x and y stream byte sizes for the first `count` flags of `expanded`
-/// (which has at least eight bytes past `count`), accumulated in 16-byte
-/// vector lanes using two shifts per chunk (`>> 1` and `>> 4`) in batches
-/// of up to 960 flags (60 chunks) so no doubled y byte lane exceeds 240.
-/// O(f) for f flags.
+/// The eight bytes of `bytes` at `at`, those past its end 0. O(1).
 #[inline(always)]
-fn stream_sizes(expanded: &[u8], count: usize) -> [usize; 2] {
-    let (mut total_x, mut total_y) = (0usize, 0usize);
-    let vec_end = count & !15;
-    for batch in expanded[..vec_end].chunks(60 * 16) {
-        let (mut acc_x, mut acc_y2) = ([0u8; 16], [0u8; 16]);
-        for chunk in batch.chunks_exact(16) {
-            for i in 0..16 {
-                let f = chunk[i];
-                let short = (f >> 1) & 3;
-                let long = !(short | (f >> 4)) & 3;
-                acc_x[i] += (short & 1) + ((long & 1) << 1);
-                acc_y2[i] += (short & 2) + ((long & 2) << 1);
-            }
-        }
-        total_x += acc_x.iter().map(|&b| usize::from(b)).sum::<usize>();
-        total_y += acc_y2.iter().map(|&b| usize::from(b)).sum::<usize>() >> 1;
-    }
-    let mut pos = vec_end;
-    if count - pos >= 8 {
-        let word = u64::from_le_bytes(expanded[pos..pos + 8].try_into().expect("eight flags"));
-        let sx = (word >> 1) & LANES;
-        let lx = !(sx | (word >> 4)) & LANES;
-        let sy = (word >> 2) & LANES;
-        let ly = !(sy | (word >> 5)) & LANES;
-        total_x += ((sx + (lx << 1)).wrapping_mul(LANES) >> 56) as usize;
-        total_y += ((sy + (ly << 1)).wrapping_mul(LANES) >> 56) as usize;
-        pos += 8;
-    }
-    let rem = count - pos;
-    if rem != 0 {
-        let word = u64::from_le_bytes(expanded[pos..pos + 8].try_into().expect("eight flags"));
-        let lanes = LANES & ((1u64 << (8 * rem)) - 1);
-        let sx = (word >> 1) & lanes;
-        let lx = !(sx | (word >> 4)) & lanes;
-        let sy = (word >> 2) & lanes;
-        let ly = !(sy | (word >> 5)) & lanes;
-        total_x += ((sx + (lx << 1)).wrapping_mul(LANES) >> 56) as usize;
-        total_y += ((sy + (ly << 1)).wrapping_mul(LANES) >> 56) as usize;
-    }
-    [total_x, total_y]
-}
-
-/// A pair of x and y coordinate delta streams read by [`deltas`].
-trait StreamPair: Sized {
-    type Init;
-    fn open(init: Self::Init) -> Self;
-    fn x_byte(&mut self) -> Option<u8>;
-    fn y_byte(&mut self) -> Option<u8>;
-    fn x_word(&mut self) -> Option<i16>;
-    fn y_word(&mut self) -> Option<i16>;
-}
-
-/// General x and y stream iterators sharing one end pointer.
-struct IterStreams<'a> {
-    x: std::slice::Iter<'a, u8>,
-    y: std::slice::Iter<'a, u8>,
-}
-
-impl<'a> StreamPair for IterStreams<'a> {
-    type Init = (&'a [u8], usize);
-
-    #[inline(always)]
-    fn open((streams, x_size): Self::Init) -> Self {
-        Self {
-            x: streams.iter(),
-            y: streams[x_size..].iter(),
-        }
-    }
-
-    #[inline(always)]
-    fn x_byte(&mut self) -> Option<u8> {
-        self.x.next().copied()
-    }
-
-    #[inline(always)]
-    fn y_byte(&mut self) -> Option<u8> {
-        self.y.next().copied()
-    }
-
-    #[inline(always)]
-    fn x_word(&mut self) -> Option<i16> {
-        let (&high, &low) = (self.x.next()?, self.x.next()?);
-        Some(i16::from_be_bytes([high, low]))
-    }
-
-    #[inline(always)]
-    fn y_word(&mut self) -> Option<i16> {
-        let (&high, &low) = (self.y.next()?, self.y.next()?);
-        Some(i16::from_be_bytes([high, low]))
+fn read_word(bytes: &[u8], at: u32) -> u64 {
+    match bytes.get(at as usize..at as usize + 8) {
+        Some(word) => u64::from_le_bytes(word.try_into().expect("eight bytes")),
+        None => u64::from_le_bytes(padded(bytes, at as usize)),
     }
 }
 
-/// Bounds-check-free x and y cursors into a 257-byte window borrowed
-/// straight from `glyf` (`x_size + y_size <= 255`).
-struct WindowStreams<'a> {
-    buf: &'a [u8; 257],
-    x: u8,
-    y: u8,
-}
-
-impl<'a> StreamPair for WindowStreams<'a> {
-    type Init = (&'a [u8; 257], u8);
-
-    #[inline(always)]
-    fn open((buf, x_size): Self::Init) -> Self {
-        Self {
-            buf,
-            x: 0,
-            y: x_size,
-        }
-    }
-    #[inline(always)]
-    fn x_byte(&mut self) -> Option<u8> {
-        let b = self.buf[usize::from(self.x)];
-        self.x = self.x.wrapping_add(1);
-        Some(b)
-    }
-
-    #[inline(always)]
-    fn y_byte(&mut self) -> Option<u8> {
-        let b = self.buf[usize::from(self.y)];
-        self.y = self.y.wrapping_add(1);
-        Some(b)
-    }
-
-    #[inline(always)]
-    fn x_word(&mut self) -> Option<i16> {
-        let i = usize::from(self.x);
-        self.x = self.x.wrapping_add(2);
-        Some(i16::from_be_bytes([self.buf[i], self.buf[i + 1]]))
-    }
-
-    #[inline(always)]
-    fn y_word(&mut self) -> Option<i16> {
-        let i = usize::from(self.y);
-        self.y = self.y.wrapping_add(2);
-        Some(i16::from_be_bytes([self.buf[i], self.buf[i + 1]]))
-    }
-}
-
-/// Appends to `points` a point for each of `flags`, its x from the x
-/// stream at the start of `streams` and its y from the y stream after it,
-/// at `y_start`, as [`read_flags`] sized them ([`deltas`]). Sums wrap as
-/// an `i32`. O(p) for p points.
-fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>) {
-    let (mut sums, mut long) = ([0i32; 2], [0.0f32; 2]);
-    let mut bytes = IterStreams {
-        x: streams.iter(),
-        y: streams[y_start..].iter(),
-    };
-    let base = points.len();
-    points.resize(base + flags.len(), [0.0, 0.0]);
-    for (point, &flag) in points[base..].iter_mut().zip(flags) {
-        // A read past the streams, which their sizes rule out, leaves the
-        // sums as the deltas before it moved them.
-        let _ = deltas(&mut bytes, flag, &mut long, &mut sums);
-        *point = sums.map(|sum| sum as f32);
-    }
-}
-
-/// Moves `sums`, the x and y sums, by the deltas of the point of `flag`,
-/// reading x and y deltas from `bytes`: each, when its short bit is set, a
-/// byte added, or subtracted when its same-or-positive bit is clear; else
-/// none when that bit marks it the same; else a word added, whose magnitude
-/// it adds to the axis's `long` (tracked in `f32`, exact up to 2²⁴, well past
-/// the pen's limit); the four bits are matched at once. `None`, the sums
-/// moved by the deltas read before, for a read past the end of `bytes`, which
-/// [`read_flags`]'s sizes rule out for the streams they size. O(1).
+/// Writes the eight bytes of `word` into `flags` at `at`, if it holds
+/// them. O(1).
 #[inline(always)]
-fn deltas<S: Sum, B: StreamPair>(
-    bytes: &mut B,
-    flag: u8,
-    long: &mut [f32; 2],
-    sums: &mut [S; 2],
-) -> Option<()> {
-    let ([long_x, long_y], [sum_x, sum_y]) = (long, sums);
-    // Each arm's bits: x short 0x02 and same or positive 0x10, y short
-    // 0x04 and same or positive 0x20.
-    match flag & (X_SHORT | Y_SHORT | X_SAME_OR_POSITIVE | Y_SAME_OR_POSITIVE) {
-        0x00 => {
-            sum_x.add_word(bytes.x_word()?, long_x);
-            sum_y.add_word(bytes.y_word()?, long_y);
-        }
-        0x02 => {
-            sum_x.sub_byte(bytes.x_byte()?);
-            sum_y.add_word(bytes.y_word()?, long_y);
-        }
-        0x12 => {
-            sum_x.add_byte(bytes.x_byte()?);
-            sum_y.add_word(bytes.y_word()?, long_y);
-        }
-        0x10 => sum_y.add_word(bytes.y_word()?, long_y),
-        0x04 => {
-            sum_x.add_word(bytes.x_word()?, long_x);
-            sum_y.sub_byte(bytes.y_byte()?);
-        }
-        0x06 => {
-            sum_x.sub_byte(bytes.x_byte()?);
-            sum_y.sub_byte(bytes.y_byte()?);
-        }
-        0x16 => {
-            sum_x.add_byte(bytes.x_byte()?);
-            sum_y.sub_byte(bytes.y_byte()?);
-        }
-        0x14 => sum_y.sub_byte(bytes.y_byte()?),
-        0x24 => {
-            sum_x.add_word(bytes.x_word()?, long_x);
-            sum_y.add_byte(bytes.y_byte()?);
-        }
-        0x26 => {
-            sum_x.sub_byte(bytes.x_byte()?);
-            sum_y.add_byte(bytes.y_byte()?);
-        }
-        0x36 => {
-            sum_x.add_byte(bytes.x_byte()?);
-            sum_y.add_byte(bytes.y_byte()?);
-        }
-        0x34 => sum_y.add_byte(bytes.y_byte()?),
-        0x20 => sum_x.add_word(bytes.x_word()?, long_x),
-        0x22 => sum_x.sub_byte(bytes.x_byte()?),
-        0x32 => sum_x.add_byte(bytes.x_byte()?),
-        _ => {}
-    }
-    Some(())
-}
-
-/// A coordinate sum that [`deltas`] moves: an `i32`, which wraps, or an
-/// `f32`, which is the `i32` sum exactly while every sum before it lies
-/// within ±2²⁰, since a delta then takes it no further than ±2²⁴.
-trait Sum: Copy {
-    fn add_byte(&mut self, delta: u8);
-    fn sub_byte(&mut self, delta: u8);
-    fn add_word(&mut self, delta: i16, long: &mut f32);
-}
-
-impl Sum for i32 {
-    #[inline(always)]
-    fn add_byte(&mut self, delta: u8) {
-        *self = self.wrapping_add(i32::from(delta));
-    }
-
-    #[inline(always)]
-    fn sub_byte(&mut self, delta: u8) {
-        *self = self.wrapping_sub(i32::from(delta));
-    }
-
-    #[inline(always)]
-    fn add_word(&mut self, delta: i16, _long: &mut f32) {
-        *self = self.wrapping_add(i32::from(delta));
-    }
-}
-
-impl Sum for f32 {
-    #[inline(always)]
-    fn add_byte(&mut self, delta: u8) {
-        *self += BYTE_F32[usize::from(delta)];
-    }
-
-    #[inline(always)]
-    fn sub_byte(&mut self, delta: u8) {
-        *self -= BYTE_F32[usize::from(delta)];
-    }
-
-    #[inline(always)]
-    fn add_word(&mut self, delta: i16, long: &mut f32) {
-        let value = f32::from(delta);
-        *self += value;
-        *long += value.abs();
+fn write_word(flags: &mut [u8], at: u32, word: u64) {
+    if let Some(to) = flags.get_mut(at as usize..at as usize + 8) {
+        to.copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -1221,10 +789,10 @@ impl SlotMap for &Mapping {
     }
 }
 
-/// [`Sink`] writing `glyf` commands directly into reserved [`Pen`] slots.
-/// Each command is written with zero points, then its coordinates one by one:
-/// assigning it whole raises the `outline-glyf` budget row on x86-64 by 16 to
-/// 19 %.
+/// [`Sink`] writing `glyf` commands directly into reserved [`Pen`] slots,
+/// each of which holds [`Command::Close`] before. Each command is written
+/// with zero points, then its coordinates one by one: assigning it whole
+/// costs 11 % more instructions a load on x86-64.
 struct SlotSink<'a, M: SlotMap> {
     slots: std::slice::IterMut<'a, Command>,
     map: M,
@@ -1239,6 +807,7 @@ impl<'a, M: SlotMap> SlotSink<'a, M> {
         }
     }
 
+    /// The slots not written. O(1).
     #[inline(always)]
     fn remaining(&self) -> usize {
         self.slots.len()
@@ -1297,424 +866,120 @@ impl<M: SlotMap> Sink for SlotSink<'_, M> {
 
     #[inline(always)]
     fn close(&mut self) {
-        if let Some(slot) = self.slots.next() {
-            *slot = Command::Close;
-        }
+        self.slots.next();
     }
 }
 
-/// Sink consumed by [`draw_streams`] that yields a compact final summary
-/// (`usize` remaining slots or `Option<usize>` flattened sample count).
-trait GlyfSink: Sink {
-    type Out;
-    fn into_out(self) -> Self::Out;
-}
-
-impl<M: SlotMap> GlyfSink for SlotSink<'_, M> {
-    type Out = usize;
-
-    #[inline(always)]
-    fn into_out(self) -> usize {
-        self.slots.len()
-    }
-}
-
-impl<const PREMULT: bool> GlyfSink for FlattenPen<'_, PREMULT, false> {
-    type Out = Option<usize>;
-
-    #[inline(always)]
-    fn into_out(self) -> Option<usize> {
-        self.finish()
-    }
-}
-
-/// Draws a simple unvaried glyph directly from its coordinate streams into
-/// `pen`, trying the identity fast path when `pen`'s mapping keeps points
-/// within its limit. O(p) for p points.
-#[inline(always)]
-fn draw_simple_pen(
-    pen: &mut Pen,
-    (streams, x_size): (&[u8], usize),
-    window: Option<&[u8; 257]>,
-    shift: i32,
-    flags: &[u8],
-    ends: &[usize],
-    buffer: &mut Vec<Point>,
-) {
-    let mapping = pen.mapping;
-    if let Some(limit) = mapping.kept_limit() {
-        let (start, long) = draw_slots(pen, flags.len(), ends.len(), |slots| {
-            let sink = SlotSink::new(slots, Keep);
-            draw_simple_streams::<true, _>(
-                (streams, x_size),
-                window,
-                shift,
-                flags,
-                ends,
-                buffer,
-                sink,
-            )
-        });
-        // A sum moves by at most 255 for each short delta and by its
-        // magnitude for each long one, from the shift for x and 0 for y.
-        // Every term and sum up to 2²⁴ (well past `limit <= 2²⁰`) is exact
-        // in `f32`, and any sum past 2²⁴ stays past `limit`.
-        let reach = 255.0 * (flags.len() as f32);
-        let bounded = long.is_some_and(|[long_x, long_y]| {
-            (shift.unsigned_abs() as f32) + reach + long_x <= limit && reach + long_y <= limit
-        });
-        if bounded || pen.drawn_within(start, limit) {
-            return;
-        }
-        pen.keep(start);
-    }
-    draw_slots(pen, flags.len(), ends.len(), |slots| {
-        let sink = SlotSink::new(slots, &mapping);
-        let (_, unwritten) = draw_simple_streams::<false, _>(
-            (streams, x_size),
-            window,
-            shift,
-            flags,
-            ends,
-            buffer,
-            sink,
-        );
-        ((), unwritten)
-    });
-}
-
-/// Draws the loaded contours of a composite or varied glyph into `pen`. O(p)
-/// for p points.
+/// Draws `scratch`'s contours into `pen`, mapped by `map`. O(p) for p
+/// points.
 #[inline(never)]
-fn draw_loaded_pen(pen: &mut Pen, points: &[Point], flags: &[u8], ends: &[usize]) {
-    let mapping = pen.mapping;
-    let kept = mapping.keeps(points);
-    draw_slots(pen, points.len(), ends.len(), |slots| {
-        if kept {
-            let mut sink = SlotSink::new(slots, Keep);
-            draw_contours(points, flags, ends, &mut sink);
-            ((), sink.remaining())
-        } else {
-            let mut sink = SlotSink::new(slots, &mapping);
-            draw_contours(points, flags, ends, &mut sink);
-            ((), sink.remaining())
-        }
-    });
-}
-
-/// Draws every contour of `points` and `flags` ending at `ends` into `sink`.
-/// O(p) for command slots, O(p + min(s, limit)) for [`FlattenPen`] with s
-/// sampled points.
-#[inline(always)]
-fn draw_contours<S: Sink>(points: &[Point], flags: &[u8], ends: &[usize], sink: &mut S) {
-    let mut begin = 0;
-    for &end in ends {
-        let (contour, on) = (&points[begin..end], &flags[begin..end]);
-        begin = end;
-        draw_contour(contour, on, sink);
-    }
-}
-
-/// Reserves `points + 2 * contours` command slots in `pen` (closing any open
-/// contour first), runs `write` which returns `(result, unwritten)`, keeps
-/// only the written slots, and returns `(start, result)`. O(points + contours)
-/// beyond `write`.
-#[inline(always)]
-fn draw_slots<R: Default>(
-    pen: &mut Pen,
-    points: usize,
-    contours: usize,
-    write: impl FnOnce(&mut [Command]) -> (R, usize),
-) -> (usize, R) {
-    if points == 0 {
-        return (pen.len(), R::default());
-    }
+fn draw_slots<M: SlotMap>(pen: &mut Pen, map: M, scratch: &mut Scratch) {
+    let Some(&count) = scratch.ends.last() else {
+        return;
+    };
     pen.close();
     let start = pen.len();
     // A contour draws a move, at most a command per point, and a close.
-    let slots = pen.slots(points + 2 * contours);
+    let slots = pen.slots(count + 2 * scratch.ends.len());
     let reserved = slots.len();
-    let (result, unwritten) = write(slots);
-    pen.keep(start + reserved - unwritten);
-    (start, result)
+    let mut sink = SlotSink::new(slots, map);
+    draw_contours(scratch, &mut sink);
+    let written = reserved - sink.remaining();
+    pen.keep(start + written);
 }
 
-/// Draws a simple glyph's coordinate streams, whose first `x_size` bytes are
-/// x's, into `sink` by [`draw_streams`]: from `window` ([`WindowStreams`])
-/// when they have one, whose at most 255 bytes keep every sum and `shift`
-/// within 2²⁴ and so exact in `f32`, else from `streams`, with `F32_SUMS` as
-/// given. O(p) for command slots and p points, O(p + min(s, limit)) for
-/// [`FlattenPen`] with s sampled points.
-#[inline(always)]
-fn draw_simple_streams<const F32_SUMS: bool, S: GlyfSink>(
-    (streams, x_size): (&[u8], usize),
-    window: Option<&[u8; 257]>,
-    shift: i32,
-    flags: &[u8],
-    ends: &[usize],
-    buffer: &mut Vec<Point>,
-    sink: S,
-) -> (Option<[f32; 2]>, S::Out) {
-    match window {
-        Some(window) => draw_streams::<true, WindowStreams, _>(
-            (window, x_size as u8),
-            shift,
-            flags,
-            ends,
-            buffer,
-            sink,
-        ),
-        None => draw_streams::<F32_SUMS, IterStreams, _>(
-            (streams, x_size),
-            shift,
-            flags,
-            ends,
-            buffer,
-            sink,
-        ),
-    }
-}
-
-/// Decodes the points of the contours whose flags are `flags`, ending at
-/// `ends`, from `stream_init` ([`deltas`]) and draws each as it decodes into
-/// `sink`, returning the summed magnitudes of 2-byte deltas (under
-/// `F32_SUMS`; zero otherwise), or `None` on a read past the streams' end
-/// (ruled out by [`read_flags`]). Under `F32_SUMS`, coordinates accumulate in
-/// `f32` starting from `[shift, 0]` (exact up to ±2²⁴); otherwise they
-/// accumulate in wrapping `i32` before adding `shift`. Contours starting
-/// off-curve decode into `buffer` first. O(p) for command slots,
-/// O(p + min(s, limit)) for [`FlattenPen`] with s sampled points.
+/// Draws `scratch`'s contours into `sink`, and returns the sampled point
+/// count, or `None` past the sample limit. O(p + min(s, limit)) for p
+/// points and s sampled points.
 #[inline(never)]
-fn draw_streams<const F32_SUMS: bool, B: StreamPair, S: GlyfSink>(
-    stream_init: B::Init,
-    shift: i32,
-    flags: &[u8],
-    ends: &[usize],
-    buffer: &mut Vec<Point>,
-    mut sink: S,
-) -> (Option<[f32; 2]>, S::Out) {
-    let mut decoder = StreamDecoder::<F32_SUMS, B> {
-        bytes: B::open(stream_init),
-        long: [0.0; 2],
-        sums: [0; 2],
-        kept: [shift as f32, 0.0],
-        shift: shift as f32,
-    };
-    let mut begin = 0;
-    for &end in ends {
-        let on = &flags[begin..end];
-        begin = end;
-        let Some((&first, rest)) = on.split_first() else {
-            continue;
-        };
-        if first & ON_CURVE != 0 {
-            let Some(start) = decoder.decode(first) else {
-                return (None, sink.into_out());
-            };
-            sink.move_to(start[0], start[1]);
-            let mut source = StreamContour {
-                rest: rest.iter(),
-                decoder: &mut decoder,
-            };
-            let Ok(pending) = walk::<false, _, _>(&mut source, None, &mut sink) else {
-                return (None, sink.into_out());
-            };
-            match pending {
-                Some(c) => sink.quad_to(c[0], c[1], start[0], start[1]),
-                None => sink.line_to(start[0], start[1]),
-            }
-            sink.close();
-        } else {
-            match draw_off_curve(decoder, on, buffer, sink) {
-                Ok((next_decoder, next_sink)) => {
-                    decoder = next_decoder;
-                    sink = next_sink;
-                }
-                Err(out) => return (None, out),
-            }
-        }
-    }
-    (Some(decoder.long), sink.into_out())
+fn draw_flat<const PREMULT: bool>(
+    mut sink: FlattenPen<'_, PREMULT, false>,
+    scratch: &mut Scratch,
+) -> Option<usize> {
+    draw_contours(scratch, &mut sink);
+    sink.finish()
 }
 
-/// Out-of-line contour path for contours starting off-curve, keeping
-/// `buffer` decoding and [`draw_contour`] separate from [`draw_streams`]'s
-/// on-curve path. O(p) for command slots, O(p + min(s, limit)) for
-/// [`FlattenPen`] with s sampled points.
+/// Draws the contours of `scratch`'s points into `sink`. O(p) for command
+/// slots, O(p + min(s, limit)) for [`FlattenPen`] with s sampled points.
+#[inline(always)]
+fn draw_contours<S: Sink>(scratch: &mut Scratch, sink: &mut S) {
+    let mut begin = 0;
+    for &end in &scratch.ends {
+        let points = &mut scratch.points[begin..end];
+        let flags = &mut scratch.flags[begin..end];
+        begin = end;
+        if flags[0] & ON_CURVE == 0 {
+            start_on_curve(points, flags);
+        }
+        draw_contour(points, flags, sink);
+    }
+}
+
+/// Turns a contour to start at its first point on the curve, if it has
+/// one. O(p) for p points.
 #[cold]
 #[inline(never)]
-fn draw_off_curve<const F32_SUMS: bool, B: StreamPair, S: GlyfSink>(
-    mut decoder: StreamDecoder<F32_SUMS, B>,
-    on: &[u8],
-    buffer: &mut Vec<Point>,
-    mut sink: S,
-) -> std::result::Result<(StreamDecoder<F32_SUMS, B>, S), S::Out> {
-    buffer.clear();
-    for &flag in on {
-        let Some(p) = decoder.decode(flag) else {
-            return Err(sink.into_out());
-        };
-        buffer.push(p);
-    }
-    draw_contour(buffer, on, &mut sink);
-    Ok((decoder, sink))
-}
-
-/// Streaming coordinate decoder shared by [`draw_streams`] and
-/// [`StreamContour`].
-struct StreamDecoder<const F32_SUMS: bool, B: StreamPair> {
-    bytes: B,
-    long: [f32; 2],
-    sums: [i32; 2],
-    kept: [f32; 2],
-    shift: f32,
-}
-
-impl<const F32_SUMS: bool, B: StreamPair> StreamDecoder<F32_SUMS, B> {
-    /// Decodes the next point for `flag`, returning `None` past stream end.
-    /// O(1).
-    #[inline(always)]
-    fn decode(&mut self, flag: u8) -> Option<Point> {
-        if F32_SUMS {
-            deltas(&mut self.bytes, flag, &mut self.long, &mut self.kept)?;
-            Some(self.kept)
-        } else {
-            deltas(&mut self.bytes, flag, &mut self.long, &mut self.sums)?;
-            Some([self.sums[0] as f32 + self.shift, self.sums[1] as f32])
-        }
+fn start_on_curve(points: &mut [Point], flags: &mut [u8]) {
+    if let Some(first) = flags.iter().position(|flag| flag & ON_CURVE != 0) {
+        points.rotate_left(first);
+        flags.rotate_left(first);
     }
 }
 
-/// Source of `(flag, point)` pairs walked by [`walk`].
-trait ContourSource {
-    /// Returns the next `(flag, point)` pair, `None` at contour end, or
-    /// `Some(Err(()))` if a coordinate stream ended early. O(1).
-    fn next_point(&mut self) -> Option<std::result::Result<(u8, Point), ()>>;
-}
-
-struct StreamContour<'a, 'd, const F32_SUMS: bool, B: StreamPair> {
-    rest: std::slice::Iter<'a, u8>,
-    decoder: &'d mut StreamDecoder<F32_SUMS, B>,
-}
-
-impl<const F32_SUMS: bool, B: StreamPair> ContourSource for StreamContour<'_, '_, F32_SUMS, B> {
-    #[inline(always)]
-    fn next_point(&mut self) -> Option<std::result::Result<(u8, Point), ()>> {
-        let &flag = self.rest.next()?;
-        Some(self.decoder.decode(flag).ok_or(()).map(|p| (flag, p)))
-    }
-}
-
-struct SliceContour<'a> {
-    points: std::slice::Iter<'a, Point>,
-    flags: std::slice::Iter<'a, u8>,
-}
-
-impl ContourSource for SliceContour<'_> {
-    #[inline(always)]
-    fn next_point(&mut self) -> Option<std::result::Result<(u8, Point), ()>> {
-        let (&p, &f) = (self.points.next()?, self.flags.next()?);
-        Some(Ok((f, p)))
-    }
-}
-
-/// Draws the contour of `points`, each with its flag in `on`, into `sink`:
-/// quadratic curves through each off-curve point, with an on-curve point
-/// implied midway between two off-curve points, starting at the first
-/// on-curve point, or at the midpoint of the last and first points of a
-/// contour that has none. O(p) for command slots, O(p + min(s, limit)) for
+/// Draws the contour of `points`, at least one, each with its flag, into
+/// `sink`: quadratic curves through each off-curve point, with an on-curve
+/// point implied midway between two off-curve points. Its first point is on
+/// the curve, or none is, and it starts at the midpoint of its last and
+/// first points. O(p) for command slots, O(p + min(s, limit)) for
 /// [`FlattenPen`] with s sampled points.
 #[inline(always)]
-fn draw_contour<S: Sink>(points: &[Point], on: &[u8], sink: &mut S) {
-    let Some(&last) = points.last() else {
-        return;
+fn draw_contour<S: Sink>(points: &[Point], flags: &[u8], sink: &mut S) {
+    let (start, mut next) = if flags[0] & ON_CURVE != 0 {
+        (points[0], 1)
+    } else {
+        let ([ax, ay], [bx, by]) = (points[points.len() - 1], points[0]);
+        let (x, y) = sink.implied_mid(ax, ay, bx, by);
+        ([x, y], 0)
     };
-    match on.iter().position(|&flag| flag & ON_CURVE != 0) {
-        // From an on-curve start the walk ends back at it.
-        Some(first) => {
-            let p = points[first];
-            sink.move_to(p[0], p[1]);
-            let mut after = SliceContour {
-                points: points[first + 1..].iter(),
-                flags: on[first + 1..].iter(),
-            };
-            let control = walk::<false, _, _>(&mut after, None, sink).expect("infallible");
-            let mut upto = SliceContour {
-                points: points[..=first].iter(),
-                flags: on[..=first].iter(),
-            };
-            let _ = walk::<true, _, _>(&mut upto, control, sink).expect("infallible");
-        }
-        // From an implied one it takes every point once and curves back after.
-        None => {
-            let (ox, oy) = sink.implied_mid(last[0], last[1], points[0][0], points[0][1]);
-            sink.move_to(ox, oy);
-            let mut all = SliceContour {
-                points: points.iter(),
-                flags: on.iter(),
-            };
-            if let Some(c) = walk::<false, _, _>(&mut all, None, sink).expect("infallible") {
-                sink.quad_to(c[0], c[1], ox, oy);
+    sink.move_to(start[0], start[1]);
+    'contour: loop {
+        // No control point pending: lines until an off-curve point.
+        let mut c = loop {
+            if next >= points.len() {
+                sink.line_to(start[0], start[1]);
+                break 'contour;
             }
+            let (p, flag) = (points[next], flags[next]);
+            next += 1;
+            if flag & ON_CURVE == 0 {
+                break p;
+            }
+            sink.line_to(p[0], p[1]);
+        };
+        // One pending: curves until an on-curve point.
+        loop {
+            if next >= points.len() {
+                sink.quad_to(c[0], c[1], start[0], start[1]);
+                break 'contour;
+            }
+            let (p, flag) = (points[next], flags[next]);
+            next += 1;
+            if flag & ON_CURVE != 0 {
+                sink.quad_to(c[0], c[1], p[0], p[1]);
+                break;
+            }
+            let (x, y) = sink.implied_mid(c[0], c[1], p[0], p[1]);
+            sink.quad_to(c[0], c[1], x, y);
+            c = p;
         }
     }
     sink.close();
 }
 
-/// Walks `(flag, point)` pairs produced by `source` after `pending`, which
-/// must be `None` unless `START_PENDING`, emitting lines and quadratic curves
-/// into `sink`, and returns the off-curve point still pending at the end.
-/// O(p) for command slots, O(p + min(s, limit)) for [`FlattenPen`] with s
-/// sampled points.
-#[inline(always)]
-fn walk<const START_PENDING: bool, C: ContourSource, S: Sink>(
-    source: &mut C,
-    pending: Option<Point>,
-    sink: &mut S,
-) -> std::result::Result<Option<Point>, ()> {
-    debug_assert!(START_PENDING || pending.is_none());
-    let (mut has_c, mut c) = if START_PENDING {
-        match pending {
-            Some(c) => (true, c),
-            None => (false, [0.0, 0.0]),
-        }
-    } else {
-        (false, [0.0, 0.0])
-    };
-    loop {
-        // None pending: on-curve points draw lines until an off-curve one.
-        if !has_c {
-            c = loop {
-                let Some(item) = source.next_point() else {
-                    return Ok(None);
-                };
-                let (flag, point) = item?;
-                if flag & ON_CURVE == 0 {
-                    break point;
-                }
-                sink.line_to(point[0], point[1]);
-            };
-        }
-        has_c = false;
-        // An off-curve point pending: the next point ends its curve.
-        loop {
-            let Some(item) = source.next_point() else {
-                return Ok(Some(c));
-            };
-            let (flag, point) = item?;
-            if flag & ON_CURVE != 0 {
-                sink.quad_to(c[0], c[1], point[0], point[1]);
-                break;
-            }
-            let (mx, my) = sink.implied_mid(c[0], c[1], point[0], point[1]);
-            sink.quad_to(c[0], c[1], mx, my);
-            c = point;
-        }
-    }
-}
-
 #[cfg(test)]
 pub mod tests {
+    use super::super::super::tables::glyf::{X_SHORT, Y_SHORT};
     use super::super::super::tables::tests::Bytes;
     use super::super::{IDENTITY, MAX_WORK};
     use super::*;
@@ -2325,7 +1590,7 @@ pub mod tests {
     }
 
     #[test]
-    fn expands_flags_with_their_repeats_and_sizes_their_streams() {
+    fn expands_flags_with_their_repeats() {
         // Flag at a time, as the specification reads them.
         let expected = |body: &[u8], count: usize| -> Option<(Vec<u8>, usize)> {
             let (mut flags, mut at) = (Vec::new(), 0);
@@ -2340,11 +1605,6 @@ pub mod tests {
                 flags.extend(std::iter::repeat_n(flag, run.min(count - flags.len())));
             }
             Some((flags, at))
-        };
-        let size = |flag: u8, short: u8, same: u8| match (flag & short, flag & same) {
-            (0, 0) => 2,
-            (0, _) => 0,
-            _ => 1,
         };
         let repeated =
             ON_CURVE | X_SHORT | Y_SHORT | X_SAME_OR_POSITIVE | Y_SAME_OR_POSITIVE | REPEAT;
@@ -2383,30 +1643,20 @@ pub mod tests {
             // After three flags, into room that grows and into room an
             // earlier load left.
             for mut flags in [vec![0xff; 3], vec![0xff; count + 40]] {
-                let (at, [x, y]) = read_flags(&body, 0, 3, count, &mut flags).unwrap();
+                let at = read_flags(&body, 0, 3, count, &mut flags);
                 let (want, end) = expected(&body, count).unwrap();
                 assert_eq!(&flags[..3], [0xff; 3]);
                 assert_eq!(flags[3..3 + count], want);
-                assert!(flags.len() >= 3 + count + 8);
-                assert_eq!(at, end);
-                let sum = |short, same| {
-                    want.iter()
-                        .map(|&flag| size(flag, short, same))
-                        .sum::<usize>()
-                };
-                assert_eq!(x, sum(X_SHORT, X_SAME_OR_POSITIVE));
-                assert_eq!(y, sum(Y_SHORT, Y_SAME_OR_POSITIVE));
+                let steps = count.next_multiple_of(simd::GLYF_FLAGS);
+                let past = &flags[3 + count..3 + steps];
+                assert!(past.iter().all(|&flag| flag == SAME));
+                assert_eq!(at as usize, end);
             }
         }
-        // A repeated flag without its count, and too few flags.
-        assert_eq!(
-            read_flags(&[REPEAT], 0, 0, 3, &mut Vec::new()),
-            Err(TRUNCATED)
-        );
-        assert_eq!(
-            read_flags(&[0; 4], 0, 0, 5, &mut Vec::new()),
-            Err(TRUNCATED)
-        );
+        // A repeated flag without its count, and too few flags, end past
+        // the data.
+        assert!(read_flags(&[REPEAT], 0, 0, 3, &mut Vec::new()) > 1);
+        assert!(read_flags(&[0; 4], 0, 0, 5, &mut Vec::new()) > 4);
     }
 
     #[test]

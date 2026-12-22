@@ -86,16 +86,21 @@ pub struct Glyph<'a> {
     /// x min, y min, x max, y max.
     pub bounds: [i16; 4],
     pub body: &'a [u8],
+    /// The table from `body` on.
+    pub tail: &'a [u8],
 }
 
 /// The data of `glyph`, `None` for an empty glyph. O(1).
+#[inline]
 pub fn glyph<'a>(glyf: &'a [u8], loca: &Loca, glyph: u16) -> Result<Option<Glyph<'a>>> {
     let range = loca.range(glyph)?;
     if range.is_empty() {
         return Ok(None);
     }
-    let data = glyf.get(range).ok_or(TRUNCATED)?;
-    let (Some(header), Some(body)) = (data.get(..10), data.get(10..)) else {
+    let tail = glyf.get(range.start..).ok_or(TRUNCATED)?;
+    let data = tail.get(..range.len()).ok_or(TRUNCATED)?;
+    let (Some((header, body)), Some(tail)) = (data.split_first_chunk::<10>(), tail.get(10..))
+    else {
         return Err(TRUNCATED);
     };
     let field = |at: usize| i16::from_be_bytes([header[at], header[at + 1]]);
@@ -103,6 +108,7 @@ pub fn glyph<'a>(glyf: &'a [u8], loca: &Loca, glyph: u16) -> Result<Option<Glyph
         contours: field(0),
         bounds: [field(2), field(4), field(6), field(8)],
         body,
+        tail,
     }))
 }
 
@@ -126,13 +132,14 @@ mod tests {
         assert!(Loca::new(&short, false, 5).is_err());
         let long: Vec<u8> = [0u32, 14].iter().flat_map(|v| v.to_be_bytes()).collect();
         let loca = Loca::new(&long, true, 1).unwrap();
-        let mut glyf = vec![0, 1, 0xff, 0xf6, 0, 0, 0, 100, 0, 50, 9, 9, 9, 9];
+        let mut glyf = vec![0, 1, 0xff, 0xf6, 0, 0, 0, 100, 0, 50, 9, 9, 9, 9, 7];
         assert_eq!(
             glyph(&glyf, &loca, 0),
             Ok(Some(Glyph {
                 contours: 1,
                 bounds: [-10, 0, 100, 50],
                 body: &[9, 9, 9, 9],
+                tail: &[9, 9, 9, 9, 7],
             }))
         );
         glyf.truncate(13);

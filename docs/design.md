@@ -2210,7 +2210,7 @@ bit, and the resolve and lines kernels compute in integers throughout.
 |---|---|---|
 | The CPU executor's resolve, row sums and conversion to coverage, with packing into the page format | AVX2, SSE4.2, NEON, scalar | Once per process, from the CPU's features |
 | Making a glyph's lines from its flattened points (`Polygons::lines_within`) | AVX2, SSE4.2, NEON, scalar | With the resolve |
-| Flattening's coordinate rounding (`round_pack_f64x2`), and decoding CFF and CFF2 one-byte operands (`cff_decode_1b_8`) | Small inline helpers, by the build's target features | At compile time |
+| Flattening's coordinate rounding (`round_pack_f64x2`), decoding CFF and CFF2 one-byte operands (`cff_decode_1b_8`), and the points of simple `glyf` glyphs (`glyf_points`) | Small inline helpers, by the build's target features | At compile time |
 
 Accumulation writes to scattered cells and stays scalar. The spans of sparse
 strips are full coverage, written by the standard library's fill.
@@ -2295,6 +2295,7 @@ the lines and work bit-identical.
 |---|---|---|
 | `round_pack_f64x2` | Rounds two `f64` coordinates in raster units (±2³⁰) to the nearest `i32`, ties to even, and packs them into a `u64` | SSE2 (`cvtpd2dq`) on x86-64, NEON (`fcvtns` and `xtn`) on little-endian AArch64, and the IEEE-754 shift by 2⁵² + 2⁵¹ elsewhere |
 | `cff_decode_1b_8` | Decodes up to 8 consecutive one-byte CFF and CFF2 integers (`32..=246` → `−107..=107`) into `f32` | AVX2 (8 at once), SSE4.2 (4 at once), NEON (8 at once, little-endian AArch64), and a scalar loop elsewhere |
+| `glyf_points` | Decodes the points of a simple `glyf` glyph from its flags and its two coordinate streams, with the largest magnitude among them, which tells whether the pen clamps any | AVX2 (8 points at once, both axes together), SSE4.2 and NEON (8 at once, an axis at a time, NEON on little-endian AArch64), and a scalar loop elsewhere |
 
 **Exactness.** The kernels use the reference's 32-bit arithmetic, with the
 additions in another order, which does not change an integer sum. The sums wrap,

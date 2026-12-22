@@ -244,31 +244,6 @@ impl<'a> Pen<'a> {
     pub(crate) fn keep(&mut self, len: usize) {
         self.out.truncate(len);
     }
-
-    /// Whether every coordinate of the commands from `start` on lies
-    /// within ±`limit`. O(c) for c commands.
-    pub(crate) fn drawn_within(&self, start: usize, limit: f32) -> bool {
-        let mut largest = 0;
-        let mut take = |[x, y]: Point| {
-            largest = largest.max((x.to_bits() & 0x7fff_ffff).max(y.to_bits() & 0x7fff_ffff));
-        };
-        for command in &self.out[start..] {
-            match *command {
-                Command::Move(p) | Command::Line(p) => take(p),
-                Command::Quad(c, p) => {
-                    take(c);
-                    take(p);
-                }
-                Command::Cubic(c0, c1, p) => {
-                    take(c0);
-                    take(c1);
-                    take(p);
-                }
-                Command::Close => {}
-            }
-        }
-        largest <= limit.to_bits()
-    }
 }
 
 /// Destination for decoded outline commands (`glyf`, `CFF `, `CFF2`): either a
