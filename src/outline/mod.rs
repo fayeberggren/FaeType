@@ -213,7 +213,9 @@ impl<'a> Pen<'a> {
         self.out.push(Command::Quad(c, p));
     }
 
-    #[inline]
+    // Drawn in place rather than by a call, a CFF2 load's curves save it 1 %
+    // of its instructions.
+    #[inline(always)]
     pub fn cubic_to(&mut self, c0: Point, c1: Point, p: Point) {
         let [c0, c1, p] = self.mapping.map_each([c0, c1, p]);
         self.out.push(Command::Cubic(c0, c1, p));
