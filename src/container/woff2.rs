@@ -447,52 +447,76 @@ fn bit(bitmap: &[u8], index: usize) -> bool {
     bitmap[index / 8] & (0x80 >> (index % 8)) != 0
 }
 
+/// How a flag's index encodes a point's deltas: `bytes` of data hold x's
+/// bits and then y's `y_bits`; each value counts from its `base`, on the
+/// side its `sign` gives.
+#[derive(Clone, Copy)]
+struct Triplet {
+    bytes: u8,
+    y_bits: u8,
+    base: [i16; 2],
+    sign: [i8; 2],
+}
+
+/// Row `index` of the triplet encoding table (W3C WOFF2, 5.2). O(1).
+const fn triplet_row(index: i16) -> Triplet {
+    let (bytes, y_bits, base) = match index {
+        0..10 => (1, 8, [0, index / 2 * 256]),
+        10..20 => (1, 0, [(index - 10) / 2 * 256, 0]),
+        20..84 => {
+            let step = (index - 20) / 4;
+            (1, 4, [1 + step / 4 * 16, 1 + step % 4 * 16])
+        }
+        84..120 => {
+            let step = (index - 84) / 4;
+            (2, 8, [1 + step / 3 * 256, 1 + step % 3 * 256])
+        }
+        120..124 => (3, 12, [0, 0]),
+        _ => (4, 16, [0, 0]),
+    };
+    // Bit 0 is the sign of the only delta, or of x with bit 1 for y.
+    let y_bit = if index < 10 { 1 } else { 2 };
+    let sign = [
+        if index & 1 != 0 { 1 } else { -1 },
+        if index & y_bit != 0 { 1 } else { -1 },
+    ];
+    Triplet {
+        bytes,
+        y_bits,
+        base,
+        sign,
+    }
+}
+
+static TRIPLETS: [Triplet; 128] = {
+    let mut rows = [triplet_row(0); 128];
+    let mut index = 1;
+    while index < 128 {
+        rows[index] = triplet_row(index as i16);
+        index += 1;
+    }
+    rows
+};
+
 /// One point's delta from its triplet flag and data. O(1).
+///
+/// Inlined in the loop over a glyph's points, it makes decoding a WOFF2
+/// file cost up to 2 % more instructions.
+#[inline(never)]
 fn triplet(flag: u8, reader: &mut Reader) -> Result<(i32, i32)> {
-    let sign = |positive: bool, value: i32| if positive { value } else { -value };
-    let flag = flag & 0x7f;
-    let byte = |reader: &mut Reader| -> Result<i32> { Ok(i32::from(reader.u8()?)) };
-    Ok(match flag {
-        0..=9 => (
-            0,
-            sign(flag & 1 != 0, i32::from(flag & 14) << 7 | byte(reader)?),
-        ),
-        10..=19 => (
-            sign(
-                flag & 1 != 0,
-                i32::from((flag - 10) & 14) << 7 | byte(reader)?,
-            ),
-            0,
-        ),
-        20..=83 => {
-            let b0 = i32::from(flag - 20);
-            let b1 = byte(reader)?;
-            (
-                sign(flag & 1 != 0, 1 + (b0 & 0x30) + (b1 >> 4)),
-                sign(flag & 2 != 0, 1 + ((b0 & 0x0c) << 2) + (b1 & 0x0f)),
-            )
-        }
-        84..=119 => {
-            let b0 = i32::from(flag - 84);
-            let (b1, b2) = (byte(reader)?, byte(reader)?);
-            (
-                sign(flag & 1 != 0, 1 + ((b0 / 12) << 8) + b1),
-                sign(flag & 2 != 0, 1 + (((b0 % 12) >> 2) << 8) + b2),
-            )
-        }
-        120..=123 => {
-            let (b1, b2, b3) = (byte(reader)?, byte(reader)?, byte(reader)?);
-            (
-                sign(flag & 1 != 0, (b1 << 4) + (b2 >> 4)),
-                sign(flag & 2 != 0, ((b2 & 0x0f) << 8) + b3),
-            )
-        }
-        _ => {
-            let x = i32::from(reader.u16()?);
-            let y = i32::from(reader.u16()?);
-            (sign(flag & 1 != 0, x), sign(flag & 2 != 0, y))
-        }
-    })
+    let row = &TRIPLETS[usize::from(flag & 0x7f)];
+    let data = match row.bytes {
+        1 => reader.u8()?.into(),
+        2 => reader.u16()?.into(),
+        3 => reader.u24()?,
+        _ => reader.u32()?,
+    };
+    let x = data >> row.y_bits;
+    let y = data & ((1 << row.y_bits) - 1);
+    let delta = |axis: usize, value: u32| {
+        (value as i32 + i32::from(row.base[axis])) * i32::from(row.sign[axis])
+    };
+    Ok((delta(0, x), delta(1, y)))
 }
 
 /// A simple glyph's flags, one a point, and the bytes of its x and of its
