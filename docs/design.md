@@ -1052,7 +1052,7 @@ have no spaces between them. Advances come from the shaped runs.
 
 | Case | What happens |
 |---|---|
-| The break falls at a glyph flagged unsafe to break | Both pieces are shaped again. Shaping sets the flag wherever a substitution, ligature, joining form, or kerning pair spans the boundary, as HarfBuzz's `UNSAFE_TO_BREAK` |
+| The break falls at a glyph flagged unsafe to break | Both pieces are shaped again, and the line ends there if it fits as it is then. Shaping sets the flag wherever a substitution, ligature, joining form, or kerning pair spans the boundary, as HarfBuzz's `UNSAFE_TO_BREAK` |
 | The break falls elsewhere | The glyphs split as they are |
 | A word is wider than the line, and so has no opportunity in it | It breaks at grapheme boundaries, as with CSS `overflow-wrap: anywhere`. So a line overflows only where one grapheme cluster is wider than it |
 | The layout has a line limit, and the text goes on past it | The last line ends with an ellipsis, U+2026 from the fallback chain, after the last grapheme cluster that fits, at the end of the paragraph's own direction |
@@ -1060,13 +1060,23 @@ have no spaces between them. Advances come from the shaped runs.
 Words are not hyphenated.
 
 A layout keeps its shaped items, with sums over each paragraph's clusters: the
-advance, the content reached, and the last opportunity and the next mandatory
-break before and after each.
+advance and the content reached before each, and the opportunities, mandatory or
+not, on either side of it.
 
-- **Finding a line's end** is a binary search over them, O(lines × log
-  clusters). Positioning can give negative advances. Where these leave the
-  content reached before a line more than the line's width past its start, the
-  search is a walk over its clusters to the first that overflows.
+- **Finding a line's end** starts with a binary search over them, O(lines × log
+  clusters), for the last end that fits. Where pieces are shaped again there,
+  the line is measured as it is cut, wider or narrower: the search goes back
+  until one fits, or forward while they do.
+- **The work is bounded.** A paragraph measures 32 clusters in this way for each
+  it has. After that, its lines end where the advances of the shaped items put
+  them.
+- **Negative advances**, which positioning can give, can leave the content
+  reached before a line past the line's start. Then the line's clusters are
+  summed, up to twice its width.
+- **A width fits what it was measured from.** Cluster advances are multiples of
+  1/65.536 px, whose sums in `f64` are exact however they are taken. A layout
+  whose lines fit keeps them in every width from the largest that they report
+  (`Line::content_width`) to the one it was broken in.
 - **Breaking again** at another width, line limit, or alignment gives the lines
   that a new layout would. It shapes only the ellipsis and the pieces that a
   line now cuts at an unsafe break.
@@ -1128,14 +1138,13 @@ plus one `FaceInstance::baselines` per item.
 range of a shaping placed by its left edge. The position of a cluster or glyph
 is worked out when read, from the shaping's sums of advances and the
 opportunities before it. So a line allocates nothing, except where it reshapes
-a piece, has no opportunity that fits, ends with the ellipsis, or holds
-segments of several bidi levels.
+a piece, sums its clusters, ends with the ellipsis, or holds segments of several
+bidi levels.
 
 Placing a line costs per segment and run, O(pieces + h + segments +
 runs × (log spans + log clusters)), for the h clusters that hang at its end.
 Where the paragraph's levels are not uniform, it also costs per cluster and per
-byte of the clusters that end the line. The line that a line limit cuts walks
-its clusters to the cut, and its pieces for each grapheme boundary it tries.
+byte of the clusters that end the line.
 
 ### Step 5: hit-test
 

@@ -124,7 +124,7 @@ impl PartialEq for GlyphRun {
 /// piece's first, with whether it has one.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Justify {
-    pub each: f32,
+    pub each: f64,
     pub end: usize,
     pub tail: usize,
     pub opens: bool,
@@ -196,7 +196,7 @@ impl Segment {
 
     /// The justification space after cluster `k`. O(1).
     fn extra(&self, k: usize) -> f32 {
-        self.justify.each * self.opportunities(k..k + 1) as f32
+        (self.justify.each * self.opportunities(k..k + 1) as f64) as f32
     }
 
     /// Cluster `k` placed. O(1).
@@ -204,13 +204,14 @@ impl Segment {
         let shaped = &*self.shaped;
         let (first, end) = (self.clusters.start, self.clusters.end);
         let each = self.justify.each;
-        let x = if self.rtl() {
-            let after = (shaped.cluster_x[end] - shaped.cluster_x[k + 1]) as f32;
-            self.x + after + each * self.opportunities(k + 1..end) as f32
+        let before = if self.rtl() {
+            let after = shaped.cluster_x[end] - shaped.cluster_x[k + 1];
+            after + each * self.opportunities(k + 1..end) as f64
         } else {
-            let before = (shaped.cluster_x[k] - shaped.cluster_x[first]) as f32;
-            self.x + before + each * self.opportunities(first..k) as f32
+            let before = shaped.cluster_x[k] - shaped.cluster_x[first];
+            before + each * self.opportunities(first..k) as f64
         };
+        let x = self.x + before as f32;
         let cluster = &shaped.clusters[k];
         let extra = self.extra(k);
         Placed {
@@ -267,6 +268,8 @@ pub struct Line {
     /// Its glyph runs in the layout's, from left to right
     /// ([`ParagraphLayout::runs`](super::ParagraphLayout::runs)).
     pub(super) runs: Range<usize>,
+    /// [`Line::content_width`].
+    content: f32,
     /// The advance of the white space and separators that hang at its
     /// end: those of the classes L1 resets to the paragraph's level, and
     /// U+202F where its item is at that level, so they sit at its visual
@@ -307,10 +310,14 @@ impl Line {
         self.ascent + self.descent + self.line_gap
     }
 
-    /// The advance of its content, without the white space that hangs at
-    /// its end.
+    /// The width it needs: that of its content, without the white space
+    /// that hangs at its end, or of the room its break was found in where a
+    /// piece shaped again there is narrower; for a justified line, the width
+    /// it fills. In every width from the largest of its lines' to the one it
+    /// was broken in, a layout that overflows neither keeps its lines, laid
+    /// out again or re-broken.
     pub fn content_width(&self) -> f32 {
-        self.width - self.hang
+        self.content
     }
 
     /// Its clusters from left to right, placed, given its `segments`.
@@ -357,7 +364,7 @@ impl Line {
         runs: &mut [GlyphRun],
     ) {
         let rtl = self.level % 2 == 1;
-        let content = self.content_width();
+        let content = self.width - self.hang;
         // The content's left edge from the line's.
         let left = if rtl { self.hang } else { 0.0 };
         let (to_left, to_right) = (-left, width - content - left);
@@ -371,7 +378,9 @@ impl Line {
             Align::Right => to_right,
             Align::Center => (width - content) / 2.0 - left,
         };
-        self.shift(x - self.x, segments, runs);
+        if x != self.x {
+            self.shift(x - self.x, segments, runs);
+        }
     }
 }
 
@@ -383,6 +392,16 @@ impl super::ParagraphLayout {
         line: &Line,
     ) -> impl Iterator<Item = VisualCluster<'a>> + 'a {
         line.clusters(&self.segments[line.segments.clone()])
+    }
+}
+
+/// The least `f32` that is not below `x`. O(1).
+fn round_up(x: f64) -> f32 {
+    let nearest = x as f32;
+    if f64::from(nearest) < x {
+        nearest.next_up()
+    } else {
+        nearest
     }
 }
 
@@ -455,7 +474,7 @@ pub(super) fn place(
 
     // The white space and separators that hang at the end, the last
     // content cluster before them, and where the separators start.
-    let (mut hang, mut content_end, mut breaks) = (0.0, broken.range.end, true);
+    let (mut hang, mut content_end, mut breaks) = (0.0f64, broken.range.end, true);
     let mut last = None;
     'back: for (p, piece) in pieces.iter().enumerate().rev() {
         for k in piece.clusters.clone().rev() {
@@ -464,23 +483,20 @@ pub(super) fn place(
                 last = Some((p, k));
                 break 'back;
             }
-            hang += cluster.advance;
+            hang += f64::from(cluster.advance);
             breaks &= cluster.kind == Kind::Break;
             if breaks {
                 content_end = cluster.range.start;
             }
         }
     }
-    let advance = |piece: &Piece| {
-        let x = &piece.shaped.cluster_x;
-        (x[piece.clusters.end] - x[piece.clusters.start]) as f32
-    };
-    let total: f32 = pieces.iter().map(advance).sum();
-    let content = total - hang;
 
     // A piece's justification: the cluster its clusters take none from,
     // and whether its last cluster opens onto the next piece's first.
     let justify = |p: usize| {
+        if context.justify.is_none() {
+            return Justify::default();
+        }
         let piece = &pieces[p];
         let end = match last {
             Some((q, _)) if p < q => piece.clusters.end,
@@ -562,37 +578,34 @@ pub(super) fn place(
     }
 
     // Justification shares the room equally among the opportunities.
-    if let Some(width) = context
-        .justify
-        .filter(|&width| !broken.hard && content < width)
-    {
-        let count: usize = segments[first_segment..]
-            .iter()
+    let mut needed = round_up(broken.room);
+    if let Some(width) = context.justify.filter(|_| !broken.hard) {
+        let content = pieces.iter().map(Piece::advance).sum::<f64>() - hang;
+        let each_segment = segments[first_segment..].iter();
+        let count: usize = each_segment
             .map(|s| s.opportunities(s.clusters.clone()))
             .sum();
-        let each = if count > 0 {
-            (width - content) / count as f32
-        } else {
-            0.0
-        };
-        for segment in &mut segments[first_segment..] {
-            segment.justify.each = each;
+        let room = f64::from(width) - content;
+        if count > 0 && room > 0.0 {
+            for segment in &mut segments[first_segment..] {
+                segment.justify.each = room / count as f64;
+            }
+            needed = width;
         }
-    }
-    for segment in &mut segments[first_segment..] {
-        let shaped = &segment.shaped;
-        let (first, end) = (segment.clusters.start, segment.clusters.end);
-        segment.width = (shaped.cluster_x[end] - shaped.cluster_x[first]) as f32
-            + segment.justify.each * segment.opportunities(first..end) as f32;
     }
 
     // L2 at segment granularity.
     bidi::reorder(&mut segments[first_segment..], |segment| segment.level);
-    let mut x = 0.0;
+    let mut x = 0.0f64;
     let first_run = all_runs.len();
     for segment in &mut segments[first_segment..] {
-        segment.x = x;
-        x += segment.width;
+        let advances = &segment.shaped.cluster_x;
+        let (first, end) = (segment.clusters.start, segment.clusters.end);
+        let space = segment.justify.each * segment.opportunities(first..end) as f64;
+        let width = advances[end] - advances[first] + space;
+        segment.x = x as f32;
+        segment.width = width as f32;
+        x += width;
         runs_of(context, segment, baseline, all_runs);
     }
     Line {
@@ -605,10 +618,11 @@ pub(super) fn place(
         line_gap,
         baselines: context.baselines,
         x: 0.0,
-        width: x,
+        width: x as f32,
         hard_break: broken.hard,
         runs: first_run..all_runs.len(),
-        hang,
+        content: needed,
+        hang: hang as f32,
         content_end,
         segments: first_segment..segments.len(),
         paragraph: context.paragraph,
@@ -658,7 +672,10 @@ fn runs_of(context: &Context, segment: &Segment, baseline: f32, runs: &mut Vec<G
             let span = spans.partition_point(|span| span.range.end <= start);
             let until = spans[span].range.end;
             let rest = &clusters[at..segment.clusters.end];
-            let end = at + rest.partition_point(|c| c.range.start < until).max(1);
+            let end = match rest.last() {
+                Some(last) if last.range.start < until => segment.clusters.end,
+                _ => at + rest.partition_point(|c| c.range.start < until).max(1),
+            };
             push(at..end, span);
             at = end;
         }

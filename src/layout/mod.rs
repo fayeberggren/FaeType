@@ -26,7 +26,7 @@ use crate::shape::{Direction, Feature};
 use crate::unicode::bidi::{self, Paragraph};
 use crate::unicode::props::Script;
 
-use breaking::{Breaker, Broken, Piece};
+use breaking::{Breaker, Broken};
 pub use faces::Faces;
 #[cfg(target_os = "linux")]
 pub use faces::Families;
@@ -246,7 +246,7 @@ impl ParagraphLayout {
             }
             let uniform = bidi.levels.iter().all(|&level| level == bidi.level);
             let order = breaking::order(&shaped[first..], first);
-            let reach = breaking::Reach::new(&shaped, &order, &flags, range.start);
+            let reach = breaking::Reach::new(text, &shaped, &order, &flags, range.start);
             let levels = if uniform {
                 Vec::new()
             } else {
@@ -306,8 +306,9 @@ impl ParagraphLayout {
     /// runs, as `line::place` places each line; plus O(log spans) per
     /// paragraph for its empty lines' metrics; in paragraphs that are not
     /// uniform, the lines' clusters and the bytes of the clusters that end
-    /// them; `Breaker::truncate` and the ellipsis's shaping on the line a
-    /// line limit cuts; and `Breaker::line`'s reshaping and walks.
+    /// them; the ellipsis's shaping on the line a line limit cuts; and the
+    /// shaping and measuring of `Breaker::fit` and `Breaker::ends`, over a
+    /// paragraph O(c) clusters measured for any font.
     pub fn rebreak(
         &mut self,
         cache: &mut ShapeCache,
@@ -342,14 +343,8 @@ impl ParagraphLayout {
                 level: paragraph.level,
                 flags,
             };
-            let mut breaker = Breaker {
-                cache,
-                source,
-                shaped: &self.shaped,
-                order: &prepared.order,
-                reach: &prepared.reach,
-                max_width,
-            };
+            let clusters = (&prepared.order[..], &prepared.reach);
+            let mut breaker = Breaker::new(cache, source, &self.shaped, clusters, max_width);
             let mut context = line::Context {
                 text,
                 levels: &prepared.levels,
@@ -392,16 +387,9 @@ impl ParagraphLayout {
                 shift: 0.0,
             };
             ellipsis.shift = baseline_shift(&prepared.baselines, &ellipsis.baselines(style));
-            let mut ellipsis = shape_ellipsis(breaker.cache, &Arc::new(ellipsis), style);
-            let room = max_width - ellipsis.clusters[0].advance;
-            let cut = breaker.truncate(start, room, &mut pieces);
-            ellipsis.clusters[0].range = cut..text.len();
-            pieces.push(Piece::whole(ellipsis));
+            let ellipsis = shape_ellipsis(breaker.cache, &Arc::new(ellipsis), style);
+            let broken = breaker.truncate(start, ellipsis, &mut pieces);
             context.justify = None;
-            let broken = Broken {
-                range: start..text.len(),
-                hard: true,
-            };
             let output = (&mut segments, &mut runs);
             let line = line::place(&context, broken, &pieces, top, output);
             top += line.height();
@@ -412,6 +400,7 @@ impl ParagraphLayout {
         if !truncated && lines.len() < limit && text.chars().next_back().is_none_or(is_break) {
             let broken = Broken {
                 range: text.len()..text.len(),
+                room: 0.0,
                 hard: true,
             };
             let context = line::Context {
@@ -466,8 +455,9 @@ impl ParagraphLayout {
         self.runs.get(line.runs.clone()).unwrap_or(&[])
     }
 
-    /// The width lines align in: the maximum width, or the widest line's
-    /// content when that is infinite.
+    /// The width lines align in: the maximum width, or when that is infinite
+    /// the largest [`Line::content_width`], in which the same text keeps its
+    /// lines.
     pub fn width(&self) -> f32 {
         self.width
     }

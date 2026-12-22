@@ -135,7 +135,7 @@ pub(super) struct Cluster {
     pub range: Range<usize>,
     /// Its glyphs in its run's glyphs, which are in visual order.
     pub glyphs: Range<usize>,
-    /// Its advance in pixels.
+    /// Its advance in pixels, on the grid ([`on_grid`]).
     pub advance: f32,
     /// A break before it would shape differently (HarfBuzz's
     /// `UNSAFE_TO_BREAK`).
@@ -162,7 +162,7 @@ pub(super) struct Shaped {
     /// Pixels per font unit.
     pub scale: f32,
     /// The advance of the clusters before each, and of all at the end, in
-    /// `f64`, so a difference of two is as exact as the clusters' own sum.
+    /// `f64`, so a difference of two is the clusters' own sum.
     pub cluster_x: Vec<f64>,
     /// The advance of the glyphs before each, and of all at the end.
     pub glyph_x: Vec<f64>,
@@ -242,6 +242,15 @@ pub(super) fn opens(cluster: &Cluster, next: &Cluster) -> bool {
     cluster.separator || cluster.block || next.block
 }
 
+/// The parts of a pixel cluster advances are multiples of.
+const GRID: f32 = 65_536.0;
+
+/// `advance` rounded to a multiple of 1 / [`GRID`] px, so that in `f64`
+/// sums of advances are exact, whatever their order, up to 2³⁷ px. O(1).
+fn on_grid(advance: f32) -> f32 {
+    (advance * GRID).round_ties_even() / GRID
+}
+
 /// The pixels per em of `style`: its size, up to [`u16::MAX`], the most a
 /// font's tables can be asked for, which keeps every position finite; 0
 /// when it is negative or not finite. O(1).
@@ -308,7 +317,7 @@ pub(super) fn shape_ellipsis(cache: &mut ShapeCache, item: &Arc<Item>, style: &S
         let cluster = Cluster {
             range: item.range.clone(),
             glyphs: 0..run.as_ref().map_or(0, |run| run.glyphs.len()),
-            advance,
+            advance: on_grid(advance),
             unsafe_before: false,
             kind: Kind::Ellipsis,
             separator: false,
@@ -500,6 +509,7 @@ fn clusters(
         let end = out.get(i + 1).map_or(range.end, |next| next.range.start);
         let cluster = &mut out[i];
         cluster.range.end = end;
+        cluster.advance = on_grid(cluster.advance);
         classify(source.text, cluster, at_level);
     }
     out

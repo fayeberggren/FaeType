@@ -504,21 +504,15 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
     let mut cache = ShapeCache::new();
     let order = breaking::order(&shaped, 0);
     let flags = breaking::flags(text, false);
-    let reach = breaking::Reach::new(&shaped, &order, &flags, 0);
-    let mut breaker = Breaker {
-        cache: &mut cache,
-        source: Source {
-            text,
-            spans: &[],
-            paragraph: 0..text.len(),
-            level: 0,
-            flags: &flags,
-        },
-        shaped: &shaped,
-        order: &order,
-        reach: &reach,
-        max_width: 4.0,
+    let reach = breaking::Reach::new(text, &shaped, &order, &flags, 0);
+    let source = Source {
+        text,
+        spans: &[],
+        paragraph: 0..text.len(),
+        level: 0,
+        flags: &flags,
     };
+    let mut breaker = Breaker::new(&mut cache, source, &shaped, (&order, &reach), 4.0);
     let (mut lines, mut first) = (Vec::new(), 0);
     while first < order.len() {
         let (next, broken) = breaker.line(first, &mut Vec::new());
@@ -684,6 +678,7 @@ fn colour_and_decoration_split_only_glyph_runs() {
 
 #[test]
 fn a_reshaped_piece_keeps_the_levels_after_it() {
+    use super::breaking::Piece;
     use super::shaped::{Cluster, Kind};
     // "fix " reshaped as "fi", "x", " ", a cluster fewer than its own
     // shaping's four, then Hebrew: the Hebrew segment still takes level 1,
@@ -742,6 +737,7 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
     };
     let broken = Broken {
         range: 0..text.len(),
+        room: 5.0,
         hard: true,
     };
     let (mut segments, mut runs) = (Vec::new(), Vec::new());
@@ -1479,4 +1475,75 @@ fn a_second_layout_takes_its_shaped_runs_from_the_cache() {
         }
     }
     assert!(reshaped > 60, "{reshaped}");
+}
+
+/// A line: its range and the clusters of its glyphs.
+type Drawn = (Range<usize>, Vec<usize>);
+
+/// Each line of `layout`, and whether a line limit cut it. O(glyphs).
+fn broken(layout: &ParagraphLayout) -> (Vec<Drawn>, bool) {
+    let line = |line: &Line| {
+        let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
+        (line.range.clone(), glyphs.map(|g| g.cluster).collect())
+    };
+    (
+        layout.lines().iter().map(line).collect(),
+        layout.truncated(),
+    )
+}
+
+#[test]
+fn a_layout_keeps_its_lines_in_its_own_width() {
+    // Comic Neue kerns "To", "AV", and "-T", so some lines cut pieces that
+    // are shaped again, narrower or wider; and Hebrew in Comic Mono.
+    let [mono, _, neue, _] = faces();
+    let texts = [
+        "Save file",
+        "Hello world  ",
+        "To be AV-To WAVE-Ta, To-day AVA",
+        "ab \u{5d0}\u{5d1} cd \u{5d2}\u{5d3}\nef  gh",
+    ];
+    let mut cache = ShapeCache::new();
+    let mut wrapped = 0;
+    for text in texts {
+        for step in 0..=24 {
+            let size = 10.0 + step as f32 * 0.85;
+            let spans = [StyleSpan {
+                range: 0..text.len(),
+                style: style(&[&neue, &mono], size),
+            }];
+            let widths = [f32::INFINITY, 1.0, 2.0, 3.1, 4.7, 7.3, 11.9];
+            for width in widths.map(|ems| ems * size) {
+                for max_lines in [None, NonZeroUsize::new(1), NonZeroUsize::new(2)] {
+                    for align in [Align::Start, Align::Justify] {
+                        let mut lay = |width| {
+                            ParagraphLayout::new(
+                                &mut cache, text, &spans, width, None, max_lines, align,
+                            )
+                        };
+                        let mut layout = lay(width);
+                        let contents = layout.lines().iter().map(Line::content_width);
+                        let widest = contents.fold(0.0, f32::max);
+                        if width.is_infinite() {
+                            assert_eq!(layout.width(), widest);
+                        }
+                        // A cluster wider than the width overflows it.
+                        if widest > width {
+                            continue;
+                        }
+                        let again = lay(widest);
+                        assert_eq!(
+                            broken(&again),
+                            broken(&layout),
+                            "{text:?} at {size} in {width}, then {widest}"
+                        );
+                        wrapped += usize::from(again.lines().len() > 2);
+                        layout.rebreak(&mut cache, widest, max_lines, align);
+                        assert!(layout == again);
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrapped > 100, "{wrapped}");
 }
