@@ -1440,19 +1440,20 @@ impl FaceInstance {
     /// The extents of `glyph` in font units, as HarfBuzz gives them: for a
     /// `glyf` glyph at the default location, its header's bounds with
     /// `hmtx`'s left side bearing; otherwise the bounds of its outline's
-    /// points but the start of a contour that draws nothing, rounded, the
-    /// load going into the face's [`Meter::Raster`] strain. A glyph flat in
-    /// one axis, as a line is, has a bearing and size of zero there, and a
-    /// varied `glyf` glyph then in the other too; an empty glyph has zero in
-    /// both. A flat part of an accented CFF glyph counts, where HarfBuzz
-    /// leaves it out. `None` when the outline fails or a hostile face would
-    /// load it. O(the outline's points).
+    /// points but the start of a contour that draws nothing, rounded
+    /// outward, the load going into the face's [`Meter::Raster`] strain. A
+    /// glyph flat in one axis, as a line is, has a bearing and size of zero
+    /// there, and a varied `glyf` glyph then in the other too; an empty
+    /// glyph has zero in both. A flat part of an accented CFF glyph counts,
+    /// where HarfBuzz leaves it out. `None` when the outline fails or a
+    /// hostile face would load it. O(the outline's points).
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
         let face = &self.0.face;
         if glyph >= face.glyph_count {
             return None;
         }
-        if matches!(face.outlines, Outlines::Glyf { .. }) && !self.varied() {
+        let glyf = matches!(face.outlines, Outlines::Glyf { .. });
+        if glyf && !self.varied() {
             let source = self.glyf_source()?;
             return match crate::tables::glyf::glyph(source.glyf, &source.loca, glyph).ok()? {
                 None => Some(Extents::default()),
@@ -1505,17 +1506,17 @@ impl FaceInstance {
         }
         let [x0, y0, x1, y1] = bounds;
         let (wide, high) = (x0 < x1, y0 < y1);
-        if matches!(face.outlines, Outlines::Glyf { .. }) && !(wide && high) {
+        if glyf && !(wide && high) {
             return Some(Extents::default());
         }
         let mut extents = Extents::default();
         if wide {
-            extents.x_bearing = round(x0) as i32;
-            extents.width = round(x1) as i32 - extents.x_bearing;
+            extents.x_bearing = x0.floor() as i32;
+            extents.width = (x1.ceil() as i32).saturating_sub(extents.x_bearing);
         }
         if high {
-            extents.y_bearing = round(y1) as i32;
-            extents.height = round(y0) as i32 - extents.y_bearing;
+            extents.y_bearing = y1.ceil() as i32;
+            extents.height = (y0.floor() as i32).saturating_sub(extents.y_bearing);
         }
         Some(extents)
     }
@@ -2009,17 +2010,16 @@ mod tests {
         fvar.0
     }
 
-    #[test]
-    fn varied_advances_stop_at_zero() {
-        // A wght axis from 100 to 900 at 400, and a gvar moving the
-        // square's right phantom point 1.000 units left at 900: its 500
-        // advance goes to −500, which HarfBuzz gives as 0.
-        // Glyph 1's one tuple, peak 1 on the axis, over all 4 points and 4
-        // phantom points: x deltas as words, y deltas zero.
+    /// A face of the square glyph 1 with a wght axis from 100 to 900 at
+    /// 400, whose `gvar` moves the square's 4 points and 4 phantom points
+    /// by `x` at 900.
+    fn varied_square(x: [i16; 8]) -> Arc<Face> {
+        // One tuple, peak 1 on the axis, over all points: x deltas as
+        // words, y deltas zero.
         let mut deltas = Bytes::default();
         deltas.u16(1).u16(10).u16(18).u16(0x8000).i16(0x4000);
         deltas.u8(0x47);
-        for delta in [0, 0, 0, 0, 0, -1000, 0, 0] {
+        for delta in x {
             deltas.i16(delta);
         }
         deltas.u8(0x87);
@@ -2037,7 +2037,29 @@ mod tests {
             &[vec![], square()],
             vec![(b"fvar", wght_fvar()), (b"gvar", gvar.0)],
         );
-        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+        Arc::new(Face::parse(Cow::Owned(data), 0).unwrap())
+    }
+
+    #[test]
+    fn varied_extents_are_rounded_outward() {
+        // The square half a unit further right.
+        let face = varied_square([1, 1, 1, 1, 0, 0, 0, 0]);
+        let instance = FaceInstance::new(face, &[(Tag::new(b"wght"), 650.0)]);
+        let extents = instance.extents(1, &mut Scratch::default()).unwrap();
+        let whole = Extents {
+            x_bearing: 0,
+            y_bearing: 1000,
+            width: 1001,
+            height: -1000,
+        };
+        assert_eq!(extents, whole);
+    }
+
+    #[test]
+    fn varied_advances_stop_at_zero() {
+        // The square's right phantom point moves 1.000 units left at 900:
+        // its 500 advance goes to −500, which HarfBuzz gives as 0.
+        let face = varied_square([0, 0, 0, 0, 0, -1000, 0, 0]);
         let at = |weight: f32| {
             FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), weight)])
                 .advance(1, &mut Scratch::default())
