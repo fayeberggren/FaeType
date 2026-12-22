@@ -2507,6 +2507,10 @@ every COLRv1 mode; and variable paints.
 - The face orders its strikes by size once, on its first colour bitmap, and
   keeps 4 bytes a strike and 8 for each distinct size. So a draw walks them
   without sorting.
+- Only a table's first 1.024 strikes are read (`tables::MAX_STRIKES`), enough
+  for every size from 1 to 255 px at each of four bit depths. No real font
+  measured has more than 9. So a glyph that no strike draws is not looked for in
+  millions of them at every draw.
 - A glyph whose bitmap is in another format or fails to decode uses the face's
   outline, else `.notdef`.
 - The outline that bit 1 of sbix's flags asks to draw over the bitmap is not

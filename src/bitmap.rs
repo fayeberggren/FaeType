@@ -17,6 +17,9 @@
 //! into the glyph's face's decode strain
 //! ([`crate::face::Meter::Decode`]). A glyph with records of which none
 //! decodes draws its outline, or when it has none, `.notdef` ([`Color`]).
+//! Only a table's first [`MAX_STRIKES`](crate::tables::MAX_STRIKES)
+//! strikes are read, so a draw looks for a glyph that none holds, or that
+//! fails in each, in no more.
 //!
 //! [`coverage_glyph`] draws an `EBDT` glyph, in place of the outline, only
 //! at a strike's exact ppem and only while [`EmbeddedBitmap`] is on, its

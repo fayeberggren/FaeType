@@ -5,7 +5,7 @@
 //! table is accepted at major version 2 or 3, as the CBLC chapter calls its
 //! structures a downward-compatible extension of EBLC's.
 
-use super::{Error, Reader, Result, TRUNCATED, u16_at, u32_at};
+use super::{Error, MAX_STRIKES, Reader, Result, TRUNCATED, u16_at, u32_at};
 
 /// A BitmapSize record is 48 bytes; the header before them 8.
 const SIZE_RECORD: usize = 48;
@@ -108,7 +108,8 @@ pub struct Location {
 }
 
 impl<'a> Eblc<'a> {
-    /// The table in `data`, whose BitmapSize records must fit. O(1).
+    /// The table in `data`, whose BitmapSize records must fit, and those
+    /// past [`MAX_STRIKES`] are not read. O(1).
     pub fn parse(data: &'a [u8]) -> Result<Eblc<'a>> {
         if !matches!(u16_at(data, 0)?, 2 | 3) {
             return Err(Error::Unsupported("EBLC version"));
@@ -117,7 +118,10 @@ impl<'a> Eblc<'a> {
         if strikes > (data.len() - HEADER) / SIZE_RECORD {
             return Err(Error::Malformed("EBLC strikes past the table"));
         }
-        Ok(Eblc { data, strikes })
+        Ok(Eblc {
+            data,
+            strikes: strikes.min(MAX_STRIKES),
+        })
     }
 
     pub fn strike_count(&self) -> usize {

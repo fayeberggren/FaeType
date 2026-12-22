@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use super::*;
 use crate::compress::{adler32, crc32};
 use crate::image::{MAX_WORK, read_work};
+use crate::tables::MAX_STRIKES;
 use crate::tables::eblc::tests::{big, eblc, header};
 use crate::tables::sbix::tests::{TestRecord, sbix};
 use crate::tables::tests::{Bytes, sfnt};
@@ -680,6 +681,28 @@ fn draws_sbix_png_jpeg_and_dupe_records_at_their_origins() {
     // Without the flag, no outline over the bitmap.
     let plain = sbix_face(1, &[(20, glyphs(false))]);
     assert!(!drawn(&plain, 1, 20.0).unwrap().outline_over);
+}
+
+#[test]
+fn looks_for_a_glyph_in_a_table_s_first_1_024_strikes() {
+    let red = solid(2, 2, RED);
+    // Glyph 1 only in the last of `strikes` strikes.
+    let faces = |strikes: usize| {
+        let mut sbix = vec![(20, vec![None; 8]); strikes];
+        sbix[strikes - 1].1[1] = record([0, 0], b"png ", red.clone());
+        let mut cbdt: Vec<_> = (0..strikes).map(|_| (20, 32, Vec::new())).collect();
+        let last = variable(1, 17, vec![(1, format17(2, 2, 0, 2, 2, &red))]);
+        cbdt[strikes - 1].2.push(last);
+        [sbix_face(1, &sbix), cbdt_face(cbdt)]
+    };
+    for face in faces(MAX_STRIKES) {
+        assert!(has_color_record(&face, 1));
+        assert!(drawn(&face, 1, 20.0).is_some());
+    }
+    for face in faces(MAX_STRIKES + 1) {
+        assert!(!has_color_record(&face, 1));
+        assert_eq!(color_glyph(&face, 1, 20.0), Color::Outline);
+    }
 }
 
 #[test]

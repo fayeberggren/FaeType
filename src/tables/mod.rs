@@ -31,6 +31,12 @@ pub mod var;
 
 use std::fmt;
 
+/// The strikes of a bitmap table that are read, its first 1.024, since a
+/// glyph that no strike draws looks for itself in every one: `EBLC` and
+/// `CBLC` hold one for every size from 1 to 255 px at each of four bit
+/// depths within it, and no real font measured has more than 9.
+pub const MAX_STRIKES: usize = 1 << 10;
+
 /// A table or axis tag: four bytes, usually ASCII.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Tag(pub [u8; 4]);

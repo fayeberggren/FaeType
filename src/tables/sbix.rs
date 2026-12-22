@@ -3,7 +3,7 @@
 //! record names the glyph whose record to use instead, and is followed
 //! once: a `dupe` that leads to another `dupe` has no image.
 
-use super::{Error, Reader, Result, TRUNCATED, Tag, u16_at, u32_at};
+use super::{Error, MAX_STRIKES, Reader, Result, TRUNCATED, Tag, u16_at, u32_at};
 
 /// The `dupe` graphic type.
 pub const DUPE: Tag = Tag::new(b"dupe");
@@ -39,7 +39,8 @@ pub struct Record<'a> {
 
 impl<'a> Sbix<'a> {
     /// The table in `data` for a face of `glyphs` glyphs, `maxp`'s count;
-    /// its strike offsets must fit. O(1).
+    /// its strike offsets must fit, and strikes past [`MAX_STRIKES`] are
+    /// not read. O(1).
     pub fn parse(data: &'a [u8], glyphs: u16) -> Result<Sbix<'a>> {
         let mut reader = Reader::new(data);
         if reader.u16()? != 1 {
@@ -53,7 +54,7 @@ impl<'a> Sbix<'a> {
         Ok(Sbix {
             data,
             flags,
-            strikes,
+            strikes: strikes.min(MAX_STRIKES),
             glyphs,
         })
     }
