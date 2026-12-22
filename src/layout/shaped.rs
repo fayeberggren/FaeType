@@ -169,6 +169,23 @@ pub(super) struct Cluster {
     pub inner: bool,
 }
 
+impl Cluster {
+    /// A cluster of `kind` over `range` without glyphs or advance, safe to
+    /// break before, and in no justification class. O(1).
+    pub fn blank(range: Range<usize>, kind: Kind) -> Cluster {
+        Cluster {
+            range,
+            glyphs: 0..0,
+            advance: 0.0,
+            unsafe_before: false,
+            kind,
+            separator: false,
+            block: false,
+            inner: false,
+        }
+    }
+}
+
 /// A shaped item, or a piece of one, with the sums that place any run of
 /// its clusters in constant time.
 #[derive(Clone, Debug)]
@@ -319,17 +336,7 @@ pub(super) fn shape_range(
     };
     if &source.text[range.clone()] == "\t" {
         let scale = size / f32::from(face.face().units_per_em().max(1));
-        let tab = Cluster {
-            range,
-            glyphs: 0..0,
-            advance: 0.0,
-            unsafe_before: false,
-            kind: Kind::Tab,
-            separator: false,
-            block: false,
-            inner: false,
-        };
-        return Shaped::new(item, None, vec![tab], scale);
+        return Shaped::new(item, None, vec![Cluster::blank(range, Kind::Tab)], scale);
     }
     let start = source.paragraph.start;
     let run = Run {
@@ -403,14 +410,9 @@ pub(super) fn shape_ellipsis(cache: &mut ShapeCache, item: &Arc<Item>, style: &S
         .as_ref()
         .map(|face| shape_alone(cache, face, style, "\u{2026}", direction));
     let cluster = Cluster {
-        range: item.range.clone(),
         glyphs: 0..alone.as_ref().map_or(0, |alone| alone.run.glyphs.len()),
         advance: alone.as_ref().map_or(0.0, |alone| alone.advance),
-        unsafe_before: false,
-        kind: Kind::Ellipsis,
-        separator: false,
-        block: false,
-        inner: false,
+        ..Cluster::blank(item.range.clone(), Kind::Ellipsis)
     };
     let scale = alone.as_ref().map_or(0.0, |alone| alone.scale);
     Shaped::new(item, alone.map(|alone| alone.run), vec![cluster], scale)
@@ -422,16 +424,7 @@ pub(super) fn shape_ellipsis(cache: &mut ShapeCache, item: &Arc<Item>, style: &S
 fn faceless(source: &Source, range: &Range<usize>, at_level: bool) -> Vec<Cluster> {
     let starts = range.clone().filter(|&at| source.flag(at) & GRAPHEME != 0);
     let mut out: Vec<Cluster> = starts
-        .map(|start| Cluster {
-            range: start..start,
-            glyphs: 0..0,
-            advance: 0.0,
-            unsafe_before: false,
-            kind: Kind::Content,
-            separator: false,
-            block: false,
-            inner: false,
-        })
+        .map(|start| Cluster::blank(start..start, Kind::Content))
         .collect();
     for i in 0..out.len() {
         let end = out.get(i + 1).map_or(range.end, |next| next.range.start);
@@ -548,28 +541,15 @@ fn clusters(
                 last.unsafe_before |= glyph.unsafe_to_break && start <= last.range.start;
             }
             _ => out.push(Cluster {
-                range: start..start,
                 glyphs: g..g + 1,
                 advance,
                 unsafe_before: glyph.unsafe_to_break,
-                kind: Kind::Content,
-                separator: false,
-                block: false,
-                inner: false,
+                ..Cluster::blank(start..start, Kind::Content)
             }),
         }
     }
     if out.is_empty() && !range.is_empty() {
-        out.push(Cluster {
-            range: range.clone(),
-            glyphs: 0..0,
-            advance: 0.0,
-            unsafe_before: false,
-            kind: Kind::Content,
-            separator: false,
-            block: false,
-            inner: false,
-        });
+        out.push(Cluster::blank(range.clone(), Kind::Content));
     }
     if let Some(first) = out.first_mut() {
         first.range.start = range.start;

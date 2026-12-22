@@ -657,19 +657,16 @@ fn faceless_item(range: Range<usize>, level: u8) -> Arc<Item> {
 /// one by one to break them.
 fn broken_by(text: &str, width: f32, advance: impl Fn(char) -> f32) -> (Vec<&str>, usize) {
     use super::shaped::{Cluster, Kind, Shaped};
-    let cluster = |(at, c): (usize, char)| Cluster {
-        range: at..at + c.len_utf8(),
-        glyphs: 0..0,
-        advance: advance(c),
-        unsafe_before: false,
-        kind: match c {
+    let cluster = |(at, c): (usize, char)| {
+        let kind = match c {
             ' ' => Kind::Space,
             '\u{2028}' => Kind::Break,
             _ => Kind::Content,
-        },
-        separator: c == ' ',
-        block: false,
-        inner: false,
+        };
+        Cluster {
+            advance: advance(c),
+            ..Cluster::blank(at..at + c.len_utf8(), kind)
+        }
     };
     let clusters = text.char_indices().map(cluster).collect();
     let item = faceless_item(0..text.len(), 0);
@@ -897,18 +894,15 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
     let shaped = |item: Arc<Item>, ranges: &[Range<usize>]| {
         let clusters: Vec<Cluster> = ranges
             .iter()
-            .map(|range| Cluster {
-                range: range.clone(),
-                glyphs: 0..0,
-                advance: 1.0,
-                unsafe_before: false,
-                kind: match &text[range.clone()] {
+            .map(|range| {
+                let kind = match &text[range.clone()] {
                     " " => Kind::Space,
                     _ => Kind::Content,
-                },
-                separator: false,
-                block: false,
-                inner: false,
+                };
+                Cluster {
+                    advance: 1.0,
+                    ..Cluster::blank(range.clone(), kind)
+                }
             })
             .collect();
         Piece::whole(Shaped::new(&item, None, clusters, 0.0))
