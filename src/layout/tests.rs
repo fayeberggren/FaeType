@@ -2223,3 +2223,76 @@ fn lines_start_at_the_one_that_holds_a_height() {
 fn an_edit_past_the_text_panics() {
     mono("ab", 9.0).edit(&mut ShapeCache::new(), 1..3, "", &[]);
 }
+
+#[test]
+fn hits_and_carets_are_those_a_walk_over_the_line_finds() {
+    // Clusters of bidi texts that advance nothing or go back, as
+    // positioning can make them.
+    let advances = [0.0, 0.0, -30.0, -0.5, 1.0, 4.5, 9.0, 20.0];
+    let [mono_face, ..] = faces();
+    let styled = Styled::new(&style(&[&mono_face], MONO), None);
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let mut hits = 0;
+    for _ in 0..400 {
+        let count = 1 + random.below(30);
+        let text: String = (0..count).map(|_| random.of(&PIECES)).collect();
+        let text = &text[bidi::paragraphs(&text).next().expect("a paragraph")];
+        let spans = vec![Span {
+            end: text.len(),
+            styled: styled.clone(),
+        }];
+        let cache = &mut ShapeCache::new();
+        let mut paragraph = Paragraph::new(cache, text, spans, None, &mut Itemizer::default());
+        let mut shapes = Shapes::with_capacity(0);
+        for item in &paragraph.shapes.items {
+            let first = shapes.count();
+            for cluster in &paragraph.shapes.clusters[item.shaped.clusters.clone()] {
+                shapes.push(cluster.clone(), random.of(&advances));
+            }
+            let part = item.part(item.range.clone());
+            shapes.push_item(part, first, None, item.shaped.scale);
+        }
+        paragraph.reach = Reach::new(&shapes, &breaking::flags(text, false));
+        paragraph.shapes = shapes;
+        let mut layout = mono("", 1.0);
+        layout.paragraphs = Tree::new(vec![paragraph]);
+        let width = random.of(&[f32::INFINITY, 10.0, 60.0]);
+        layout.rebreak(
+            cache,
+            width,
+            None,
+            random.of(&[Align::Left, Align::Justify]),
+        );
+        for line in layout.lines().filter(|line| !line.range.is_empty()) {
+            let clusters: Vec<_> = line.clusters().collect();
+            let y = line.top + line.height() / 2.0;
+            for _ in 0..20 {
+                let x = random.below(200) as f32 / 2.0 - 30.0;
+                let nearest = clusters.iter().find(|cluster| cluster.right > x);
+                let nearest = nearest.unwrap_or(&clusters[clusters.len() - 1]);
+                let right = (x - nearest.right).abs() < (x - nearest.left).abs();
+                let offset = match right != nearest.rtl {
+                    true => nearest.range.end,
+                    false => nearest.range.start,
+                };
+                let offset = offset.min(line.offset(line.row.content_end));
+                assert_eq!(layout.hit_test(x, y).offset, offset, "{text:?}, {x}");
+                hits += 1;
+            }
+            for cluster in clusters.iter().filter(|c| c.kind != Kind::Break) {
+                let affinity = Affinity::Downstream;
+                let offset = cluster.range.start;
+                let caret = layout.caret(Cursor { offset, affinity });
+                let at = if cluster.rtl {
+                    cluster.right
+                } else {
+                    cluster.left
+                };
+                let carets = [Some(caret.primary), caret.secondary];
+                let near = |caret: &CaretRect| (caret.x - at).abs() <= 1e-3;
+                assert!(carets.iter().flatten().any(near), "{text:?}, {offset}");
+            }
+        }
+    }
+    assert!(hits > 5000, "{hits}");
+}

@@ -1191,11 +1191,13 @@ per byte of the clusters that end the line.
 
 | From | To | How |
 |---|---|---|
-| A point | A cursor, a place in the text | A binary search over the paragraphs and the lines of one, then a walk over the line's clusters |
-| A cursor | A caret, the rectangle that shows it | The same, by offset. One rectangle, or two (split carets) at a boundary between directions |
+| A point | A cursor, a place in the text | A binary search over the paragraphs, the lines of one, and the clusters of each segment of the line |
+| A cursor | A caret, the rectangle that shows it | The same searches, by offset. One rectangle, or two (split carets) at a boundary between directions |
 
 A caret inside a ligature stands between its parts ([step 2](#step-2-shape)).
-The cost is O(log paragraphs + log lines + clusters in the line).
+The cost is O(log paragraphs + log lines + segments × log clusters). A point
+costs log clusters more for each cluster of the line that advances less than
+nothing, since the edges from left to right are in order only between those.
 
 ### Paragraphs and edits
 

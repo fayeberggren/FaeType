@@ -190,6 +190,15 @@ impl<'a> Placed<'a> {
         self.clusters().map(move |at| self.flip(at))
     }
 
+    /// Those of its clusters that advance less than nothing, in logical
+    /// order. O(log b) for the b of its shaping.
+    pub fn backward(&self) -> &'a [usize] {
+        let Range { start, end } = self.clusters();
+        let backward = &self.shapes.backward;
+        let index = |at| backward.partition_point(|&k| k < at);
+        &backward[index(start)..index(end)]
+    }
+
     /// Cluster `k` of its shaping. O(1).
     pub fn cluster(&self, k: usize) -> &'a Cluster {
         &self.shapes.clusters[k]

@@ -243,6 +243,8 @@ pub(super) struct Shapes {
     /// The items' clusters, item after item, then an end mark, whose sums
     /// are those of all of them.
     pub clusters: Vec<Cluster>,
+    /// The clusters that advance less than nothing, in order.
+    pub backward: Vec<usize>,
 }
 
 /// Whether justification may widen the boundary between `cluster` and
@@ -259,6 +261,7 @@ impl Shapes {
         let mut shapes = Shapes {
             items: Vec::new(),
             clusters: Vec::with_capacity(clusters + 1),
+            backward: Vec::new(),
         };
         shapes.clusters.push(Cluster::blank(0..0, Kind::Break));
         shapes
@@ -270,11 +273,12 @@ impl Shapes {
     }
 
     /// Drops the items from `items` on and the clusters from `clusters` on.
-    /// O(items dropped).
+    /// O(1) for each dropped.
     pub fn truncate(&mut self, items: usize, clusters: usize) {
         self.items.truncate(items);
         // The first cluster dropped has the sums of those before it.
         self.clusters.truncate(clusters + 1);
+        while self.backward.pop_if(|&mut at| at >= clusters).is_some() {}
     }
 
     /// The advance of clusters `range` in pixels, exact. O(1).
@@ -315,6 +319,9 @@ impl Shapes {
             opportunities,
             ..Cluster::blank(0..0, Kind::Break)
         });
+        if advance < 0.0 {
+            self.backward.push(at);
+        }
     }
 
     /// Pushes `item`, whose clusters are those from `first` on, with its
