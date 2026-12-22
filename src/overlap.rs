@@ -6,19 +6,24 @@
 //! only 0 and one sign s. On the entry's own 24.8 polygons, with exact
 //! integer arithmetic:
 //!
-//! 1. **Edges.** Each contour's edges of positive length run from each
-//!    point to the next distinct one, and from the last back to the first.
-//!    Two consecutive edges meet beyond the point they share only when one
-//!    folds back along the other, which sets the flag, as does a contour of
-//!    two edges, which lie on each other.
+//! 1. **Edges.** Points that repeat the one before them are dropped, a
+//!    contour's last point being the one before its first, and with them
+//!    contours of a single point. Each contour's edges then run from each
+//!    point to the next, and from the last back to the first. A contour of
+//!    two or three points and area 0 lies on itself, which sets the flag.
 //! 2. **Crossings.** Any two edges that cross or touch, other than
-//!    consecutive ones, set the flag. Only edges whose bounding boxes meet
-//!    can, and a grid over the outline finds those pairs, two ways by size:
-//!    - an outline of at most [`SMALL`] distinct points, each contour's
-//!      closing point included, maps each edge's box to the columns and
-//!      rows of a 64 × 64 grid it spans, and sets the edge's bit in four
-//!      tables of bit sets (1, 2, or 4 64-bit words per cell by edge
-//!      count): the edges whose spans start at or before each column,
+//!    consecutive ones, set the flag. Consecutive edges meet beyond the
+//!    point they share only when one folds back along the other. The far
+//!    end of the shorter one, where its other neighbour meets it, then
+//!    lies on the longer one, and in a contour of four edges or more that
+//!    neighbour is not consecutive to the longer one: those two touch, and
+//!    set the flag. Only edges whose bounding boxes meet can cross or
+//!    touch, and a grid over the outline finds those pairs, two ways by
+//!    size:
+//!    - an outline of at most [`SMALL`] points maps each edge's box to the
+//!      columns and rows of a 64 × 64 grid it spans, and sets the edge's
+//!      bit in four tables of bit sets (1, 2, or 4 64-bit words per cell by
+//!      edge count): the edges whose spans start at or before each column,
 //!      those whose spans end before it, and the same for rows. The
 //!      earlier edges whose spans meet an edge's in both axes, but the
 //!      one before it, are then four lookups and a few bitwise operations
@@ -44,6 +49,8 @@
 //! outline overlaps, which is always safe: a supersampled entry is exact
 //! for any winding.
 
+use std::borrow::Cow;
+
 use super::flatten::Polygons;
 
 /// The most work one overlap test may spend, as [`overlaps_within`]
@@ -52,9 +59,8 @@ use super::flatten::Polygons;
 /// spends 389.339, about a 43rd of it.
 pub const MAX_WORK: u64 = 1 << 24;
 
-/// The most distinct points, each contour's closing point included, of an
-/// outline whose crossings the bit-set tables find, which hold a bit a
-/// point in four 64-bit words.
+/// The most points, repeats dropped, of an outline whose crossings the
+/// bit-set tables find, which hold a bit an edge in four 64-bit words.
 pub const SMALL: usize = 256;
 
 type P = [i32; 2];
@@ -100,15 +106,16 @@ pub fn overlaps(outline: &Polygons) -> bool {
 /// Whether `outline`'s contours overlap, true too once the test's work
 /// would pass `limit`, and the work it spent, a stopped test's including
 /// the charge that passed the limit. A unit is a point or a contour read;
-/// for an outline of at most [`SMALL`] distinct points, 8 an edge for its
-/// four table entries and its four table rows read, 256 for the tables'
-/// sums, and a pair of edges whose spans meet, tested exactly; for a
-/// larger one, a cell of each grid tried, a cell an edge's box meets in
-/// each, and a pair of edges listed in one cell; a contour's box tested
-/// for another's first point; and an edge a containment ray passes. It
-/// holds 8 bytes a point and 36 a contour, about 10 KiB of tables on the
-/// stack for a small outline, and for a larger one 4 bytes a cell and at
-/// most 16 an edge for the grid's lists, which the points read bound.
+/// for an outline of at most [`SMALL`] points once repeats are dropped, 8
+/// an edge for its four table entries and its four table rows read, 256
+/// for the tables' sums, and a pair of edges whose spans meet, tested
+/// exactly; for a larger one, a cell of each grid tried, a cell an edge's
+/// box meets in each, and a pair of edges listed in one cell; a contour's
+/// box tested for another's first point; and an edge a containment ray
+/// passes. It holds 40 bytes a contour, a copy of an outline that has
+/// repeats or a contour of one point, about 16 KiB of tables on the stack
+/// for a small outline, and for a larger one 4 bytes a cell and at most 32
+/// an edge for the grid's lists, which the points read bound.
 /// O(min(p + c + g + l + q + c² + r, `limit`)) for p points, c contours,
 /// the g cells and l listings of the grids tried, the q pairs whose spans
 /// meet or that one cell lists, and r edges the rays pass.
@@ -124,277 +131,148 @@ fn test(outline: &Polygons, budget: &mut Budget) -> bool {
     if !budget.charge((outline.points.len() + outline.ends.len()) as u64) {
         return true;
     }
-    if outline.points.len() + outline.ends.len() <= SMALL && outline.ends.len() <= 16 {
-        if let Some(overlap) = test_small_borrowed(outline, budget) {
-            return overlap;
+    let outline = distinct(outline);
+    let Some(shape) = Shape::new(&outline) else {
+        return true;
+    };
+    let crossed = if shape.points.len() <= SMALL {
+        table_crossing(&shape, budget)
+    } else {
+        grid_crossing(&shape, budget)
+    };
+    crossed || miswound(&shape, budget)
+}
+
+/// `outline` without the points that repeat the one before them, a
+/// contour's last being the one before its first, and without contours of
+/// one point: `outline` itself when it has neither. O(p + c) for p points
+/// and c contours.
+fn distinct(outline: &Polygons) -> Cow<'_, Polygons> {
+    if !outline.contours().any(repeats) {
+        return Cow::Borrowed(outline);
+    }
+    let mut out = Polygons::default();
+    for contour in outline.contours() {
+        let mut ring = contour.to_vec();
+        ring.dedup();
+        if ring.len() > 1 && ring.first() == ring.last() {
+            ring.pop();
+        }
+        if ring.len() > 1 {
+            out.points.append(&mut ring);
+            out.ends.push(out.points.len());
         }
     }
-    test_large(outline, budget)
+    Cow::Owned(out)
 }
 
-/// Outcome of scanning a contour for consecutive/closing repeats, folds,
-/// and shoelace orientation.
-enum ContourState {
-    Orientation(i32),
-    Repeat,
-    Fold,
+/// Whether a point of `contour` repeats the one before it, its last being
+/// the one before its first, as the only one of a contour of one point
+/// repeats itself. O(n) for n points.
+fn repeats(contour: &[P]) -> bool {
+    !contour.is_empty() && contour.first() == contour.last()
+        || contour
+            .windows(2)
+            .fold(false, |repeats, pair| repeats | (pair[0] == pair[1]))
 }
 
-/// Compact contour descriptor for the borrowed small-outline path (24 bytes).
+/// An outline's contours with edges, over its points, none of which
+/// repeats the one before it: edge k runs from point k to the next of its
+/// contour, the last one's to the first; and the box of all of them.
+struct Shape<'a> {
+    points: &'a [P],
+    contours: Vec<Contour>,
+    bounds: [i32; 4],
+}
+
+/// A contour with edges: the range of its points, and so of its edges, in
+/// its shape's, the sign of its shoelace area, and the box of its points.
 #[derive(Clone, Copy)]
-struct SmallContour {
-    start: u16,
-    end: u16,
+struct Contour {
+    start: usize,
+    end: usize,
     orientation: i32,
     bounds: [i32; 4],
 }
 
-impl SmallContour {
-    const ZERO: SmallContour = SmallContour {
-        start: 0,
-        end: 0,
-        orientation: 0,
-        bounds: [0; 4],
-    };
-
-    /// Its edge count. O(1).
-    #[inline(always)]
-    fn edges(self) -> u64 {
-        u64::from(self.end - self.start)
+impl Contour {
+    /// Its edges, each as the points of its shape it runs from and to.
+    /// O(1) an edge.
+    fn edges(&self) -> impl Iterator<Item = [usize; 2]> {
+        let next = |k| if k + 1 == self.end { self.start } else { k + 1 };
+        (self.start..self.end).map(move |k| [k, next(k)])
     }
 }
 
-/// Fast path of [`test`] for outlines of at most [`SMALL`] points and
-/// contour closings and at most 16 contours whose contours have no repeated
-/// consecutive/closing points or lone points (true for every flattened
-/// outline): borrows `outline.points` directly with zero heap allocation.
-/// Returns `None` if a contour has repeats or a lone point so [`test_large`]
-/// handles deduplication. O(as for [`overlaps_within`]).
-fn test_small_borrowed(outline: &Polygons, budget: &mut Budget) -> Option<bool> {
-    let mut contours = [SmallContour::ZERO; 16];
-    let mut contour_len = 0usize;
-    let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-    let mut start = 0usize;
-    for &end in &outline.ends {
-        let contour = &outline.points[start..end];
-        let n = contour.len();
-        if n == 0 {
+impl<'a> Shape<'a> {
+    /// 1. The contours of `outline`, none of whose points repeats the one
+    ///    before it; `None` when one lies on itself, as two points do and
+    ///    three on one line. O(p + c) for p points and c contours.
+    fn new(outline: &'a Polygons) -> Option<Shape<'a>> {
+        let mut contours = Vec::with_capacity(outline.ends.len());
+        let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        let mut start = 0;
+        for &end in &outline.ends {
+            let ring = &outline.points[start..end];
+            if ring.is_empty() {
+                continue;
+            }
+            let orientation = orientation(ring);
+            if ring.len() <= 3 && orientation == 0 {
+                return None;
+            }
+            let b = box_of(ring);
+            bounds = [
+                bounds[0].min(b[0]),
+                bounds[1].min(b[1]),
+                bounds[2].max(b[2]),
+                bounds[3].max(b[3]),
+            ];
+            contours.push(Contour {
+                start,
+                end,
+                orientation,
+                bounds: b,
+            });
             start = end;
-            continue;
         }
-        if n == 1 {
-            return None;
-        }
-        if n == 2 {
-            return if contour[0] == contour[1] {
-                None
-            } else {
-                Some(true)
-            };
-        }
-        // Pass 1: pure min/max bounding box over the contour's points.
-        let cb = contour_bounds(contour);
-        // Pass 2: check consecutive/closing repeats, consecutive-edge folds,
-        // and doubled shoelace area (8-wide i32 path when all cross products
-        // and the midpoint-shifted trapezoid sum stay within i32).
-        let ext_x = cb[2].wrapping_sub(cb[0]) as u32;
-        let ext_y = cb[3].wrapping_sub(cb[1]) as u32;
-        let state = if ext_x <= 32_767
-            && ext_y <= 32_767
-            && u64::from(n as u32) * u64::from(ext_x + 1) * u64::from(ext_y) <= i32::MAX as u64
-        {
-            let mid_x = cb[0].wrapping_add((ext_x >> 1) as i32);
-            contour_orientation_i32(contour, mid_x)
-        } else {
-            contour_orientation_i64(contour)
-        };
-        let orientation = match state {
-            ContourState::Orientation(o) => o,
-            ContourState::Repeat => return None,
-            ContourState::Fold => return Some(true),
-        };
-        bounds = [
-            bounds[0].min(cb[0]),
-            bounds[1].min(cb[1]),
-            bounds[2].max(cb[2]),
-            bounds[3].max(cb[3]),
-        ];
-        contours[contour_len] = SmallContour {
-            start: start as u16,
-            end: end as u16,
-            orientation,
-            bounds: cb,
-        };
-        contour_len += 1;
-        start = end;
+        Some(Shape {
+            points: &outline.points[..start],
+            contours,
+            bounds,
+        })
     }
-    let contours = &contours[..contour_len];
-    if contours.is_empty() {
-        return Some(false);
-    }
-    let points = &outline.points[..start];
-    let crossed = table_crossing_borrowed(points, contours, bounds, budget);
-    Some(crossed || miswound_borrowed(points, contours, budget))
 }
 
-/// Axis-aligned bounding box of a non-empty contour. O(n) for n points.
+/// The box of the points of `ring`, as [x0, y0, x1, y1]. O(n) for n points.
+fn box_of(ring: &[P]) -> [i32; 4] {
+    ring.iter().fold(
+        [i32::MAX, i32::MAX, i32::MIN, i32::MIN],
+        |[x0, y0, x1, y1], &[x, y]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+    )
+}
+
+/// The sign of the shoelace area of `ring`, exact when it is simple or has
+/// at most three points. O(n) for n points.
+fn orientation(ring: &[P]) -> i32 {
+    let closing = cross(ring[ring.len() - 1], ring[0]);
+    let terms = ring.windows(2).map(|pair| cross(pair[0], pair[1]));
+    match terms.clone().fold(closing, i64::wrapping_add) {
+        // A simple ring's doubled area, within ±2⁶³ in the 24.8 range,
+        // wraps to i64::MIN at either end.
+        i64::MIN => (i128::from(closing) + terms.map(i128::from).sum::<i128>()).signum() as i32,
+        area => area.signum() as i32,
+    }
+}
+
+/// The shoelace term of the edge from `a` to `b`. O(1).
 #[inline(always)]
-fn contour_bounds(contour: &[P]) -> [i32; 4] {
-    let first = contour[0];
-    let mut b = [first[0], first[1], first[0], first[1]];
-    for &p in &contour[1..] {
-        b = [
-            b[0].min(p[0]),
-            b[1].min(p[1]),
-            b[2].max(p[0]),
-            b[3].max(p[1]),
-        ];
-    }
-    b
+fn cross(a: P, b: P) -> i64 {
+    i64::from(a[0]) * i64::from(b[1]) - i64::from(b[0]) * i64::from(a[1])
 }
 
-/// Fast `i32` check of repeats, folds, and midpoint-shifted
-/// trapezoid shoelace orientation for a contour (`n >= 3`) whose bounding-box
-/// extents satisfy `ext_x, ext_y <= 32.767` and
-/// `n * (ext_x + 1) * ext_y <= i32::MAX`, so every cross product `dx0 * dy1`
-/// and the entire shifted shoelace sum fit `i32` in any accumulation order
-/// without overflow. Falls back to [`contour_orientation_i64`] only when a
-/// repeat or fold is detected. O(n) for n points.
-#[inline(never)]
-fn contour_orientation_i32(contour: &[P], mid_x: i32) -> ContourState {
-    let n = contour.len();
-    let first = contour[0];
-    let second = contour[1];
-    let last = contour[n - 1];
-    if first == second || first == last {
-        return ContourState::Repeat;
-    }
-    let two_mid = mid_x.wrapping_mul(2);
-    let mut bad = 0i32;
-    let mut area = 0i32;
-    for ((&a, &b), &c) in contour[..n - 2]
-        .iter()
-        .zip(&contour[1..n - 1])
-        .zip(&contour[2..])
-    {
-        let dx0 = b[0].wrapping_sub(a[0]);
-        let dy0 = b[1].wrapping_sub(a[1]);
-        let dx1 = c[0].wrapping_sub(b[0]);
-        let dy1 = c[1].wrapping_sub(b[1]);
-        let col = i32::from(dx0.wrapping_mul(dy1) == dy0.wrapping_mul(dx1));
-        let zero = i32::from((dx1 | dy1) == 0);
-        let opp = ((dx0 ^ dx1) | (dy0 ^ dy1)) >> 31;
-        bad |= col & (zero | opp);
-        let sx = a[0].wrapping_add(b[0]).wrapping_sub(two_mid);
-        area = area.wrapping_add(sx.wrapping_mul(dy0));
-    }
-    if bad != 0 {
-        return contour_orientation_i64(contour);
-    }
-    let prev = contour[n - 2];
-    let dx_prev = last[0].wrapping_sub(prev[0]);
-    let dy_prev = last[1].wrapping_sub(prev[1]);
-    let dx_close = first[0].wrapping_sub(last[0]);
-    let dy_close = first[1].wrapping_sub(last[1]);
-    let dx_first = second[0].wrapping_sub(first[0]);
-    let dy_first = second[1].wrapping_sub(first[1]);
-    if (dx_prev.wrapping_mul(dy_close) == dy_prev.wrapping_mul(dx_close)
-        && ((dx_prev ^ dx_close) | (dy_prev ^ dy_close)) < 0)
-        || (dx_close.wrapping_mul(dy_first) == dy_close.wrapping_mul(dx_first)
-            && ((dx_close ^ dx_first) | (dy_close ^ dy_first)) < 0)
-    {
-        return ContourState::Fold;
-    }
-    area = area.wrapping_add(
-        prev[0]
-            .wrapping_add(last[0])
-            .wrapping_sub(two_mid)
-            .wrapping_mul(dy_prev),
-    );
-    area = area.wrapping_add(
-        last[0]
-            .wrapping_add(first[0])
-            .wrapping_sub(two_mid)
-            .wrapping_mul(dy_close),
-    );
-    ContourState::Orientation(area.signum())
-}
-
-/// Exact `i64` check of a contour (`n >= 3`) for repeated consecutive or
-/// closing points, consecutive-edge folds, and shoelace orientation across
-/// the full ±2³⁰ coordinate range. O(n) for n points.
-#[cold]
-#[inline(never)]
-fn contour_orientation_i64(contour: &[P]) -> ContourState {
-    let n = contour.len();
-    let first = contour[0];
-    let second = contour[1];
-    let last = contour[n - 1];
-    if first == second || first == last {
-        return ContourState::Repeat;
-    }
-    let fx = i64::from(first[0]);
-    let fy = i64::from(first[1]);
-    let mut prev_x = i64::from(second[0]);
-    let mut prev_y = i64::from(second[1]);
-    let dx_first = prev_x - fx;
-    let dy_first = prev_y - fy;
-    let mut dx_prev = dx_first;
-    let mut dy_prev = dy_first;
-    let mut area = (fx + prev_x).wrapping_mul(dy_first);
-    for &p in &contour[2..] {
-        let px = i64::from(p[0]);
-        let py = i64::from(p[1]);
-        let dx = px - prev_x;
-        let dy = py - prev_y;
-        if dx_prev * dy == dy_prev * dx {
-            if (dx | dy) == 0 {
-                return ContourState::Repeat;
-            }
-            if ((dx_prev ^ dx) | (dy_prev ^ dy)) < 0 {
-                return ContourState::Fold;
-            }
-        }
-        area = area.wrapping_add((prev_x + px).wrapping_mul(dy));
-        dx_prev = dx;
-        dy_prev = dy;
-        prev_x = px;
-        prev_y = py;
-    }
-    let dx_close = fx - prev_x;
-    let dy_close = fy - prev_y;
-    if folds_dir(dx_prev, dy_prev, dx_close, dy_close)
-        || folds_dir(dx_close, dy_close, dx_first, dy_first)
-    {
-        return ContourState::Fold;
-    }
-    area = area.wrapping_add((prev_x + fx).wrapping_mul(dy_close));
-    let orientation = if area == i64::MIN {
-        orientation_i128(contour)
-    } else {
-        area.signum() as i32
-    };
-    ContourState::Orientation(orientation)
-}
-
-/// Exact orientation in `i128` for a closed contour (without duplicate
-/// closing point) when its doubled area wraps `i64::MIN`. O(n) for n edges.
-#[cold]
-#[inline(never)]
-fn orientation_i128(contour: &[P]) -> i32 {
-    let mut sum = i128::from(cross(contour[contour.len() - 1], contour[0]));
-    for pair in contour.windows(2) {
-        sum += i128::from(cross(pair[0], pair[1]));
-    }
-    sum.signum() as i32
-}
-
-/// Whether consecutive non-zero edge vectors `(dx0, dy0)` and `(dx1, dy1)`
-/// are collinear and fold back in opposite directions. O(1).
-#[inline(always)]
-fn folds_dir(dx0: i64, dy0: i64, dx1: i64, dy1: i64) -> bool {
-    dx0 * dy1 == dy0 * dx1 && ((dx0 ^ dx1) | (dy0 ^ dy1)) < 0
-}
+/// The bit-set tables' columns and rows.
+const CELLS: usize = 64;
 
 /// Stride (rows per prefix-OR table) in the bit-set tables.
 const TABLE_STRIDE: usize = CELLS + 1;
@@ -424,36 +302,16 @@ const fn next_seq<const N: usize>() -> [u8; N] {
     out
 }
 
-/// Sets bit `index` (`index < 64 * W`) in a `W`-word bit set. O(W).
+/// Sets bit `index` (`index < 64 * W`) in a `W`-word bit set. O(1).
 #[inline(always)]
 fn set_bit<const W: usize>(words: &mut [u64; W], index: usize) {
-    let bit = 1u64 << (index & 63);
-    if W == 1 {
-        words[0] |= bit;
-        return;
-    }
-    let word = index >> 6;
-    for (w, slot) in words.iter_mut().enumerate() {
-        if w == word {
-            *slot |= bit;
-        }
-    }
+    words[index >> 6] |= 1 << (index & 63);
 }
 
-/// Clears bit `index` (`index < 64 * W`) in a `W`-word bit set. O(W).
+/// Clears bit `index` (`index < 64 * W`) in a `W`-word bit set. O(1).
 #[inline(always)]
 fn clear_bit<const W: usize>(words: &mut [u64; W], index: usize) {
-    let mask = !(1u64 << (index & 63));
-    if W == 1 {
-        words[0] &= mask;
-        return;
-    }
-    let word = index >> 6;
-    for (w, slot) in words.iter_mut().enumerate() {
-        if w == word {
-            *slot &= mask;
-        }
-    }
+    words[index >> 6] &= !(1 << (index & 63));
 }
 
 /// Inclusive bitwise-OR prefix sums over two flat `W`-word-per-cell tables
@@ -525,20 +383,22 @@ fn lookup_words<const W: usize, const STEP: usize, const LEN: usize>(
 
 /// Computes per-edge 64 × 64 cell spans in SOA arrays (`sx0`, `sx1`, `sy0`,
 /// `sy1`), shifted left by `SHIFT` (`1` for `W = 2`, `0` otherwise), and
-/// closing-edge links (`next_pt`) from `points` and `contours`, returning
-/// `(max_x, max_y)`. O(n) for n points.
+/// closing-edge links (`next_pt`) from `shape`, returning `(max_x, max_y)`.
+/// O(n) for n points.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn build_spans_soa<const N: usize, const SHIFT: u32>(
-    points: &[P],
-    contours: &[SmallContour],
-    bounds: [i32; 4],
+    shape: &Shape,
     sx0: &mut [u8; N],
     sx1: &mut [u8; N],
     sy0: &mut [u8; N],
     sy1: &mut [u8; N],
     next_pt: &mut [u8; N],
 ) -> (usize, usize) {
+    let Shape {
+        points,
+        contours,
+        bounds,
+    } = shape;
     let fit = |extent: i32| u32::BITS - (extent as u32 / CELLS as u32).leading_zeros();
     let shift_x = fit(bounds[2].wrapping_sub(bounds[0]));
     let shift_y = fit(bounds[3].wrapping_sub(bounds[1]));
@@ -578,7 +438,7 @@ fn build_spans_soa<const N: usize, const SHIFT: u32>(
     }
 
     for contour in contours {
-        let (start, end) = (contour.start as usize, contour.end as usize);
+        let (start, end) = (contour.start, contour.end);
         let last = end - 1;
         let (ax, bx_) = (cx[last], cx[start]);
         sx0[last] = ax.min(bx_);
@@ -611,61 +471,37 @@ struct MeetCtx<'a, const N: usize> {
     budget: &'a mut Budget,
 }
 
-/// Tests edge `k` against every earlier edge set in `among` on borrowed points
-/// without duplicate closing vertices, charging `budget` once per candidate
-/// pair. O(W + e) for e candidate edges.
+/// Tests edge `k` against every earlier edge set in `among`, charging
+/// `budget` once per candidate pair. O(W + e) for e candidate edges.
 #[inline(never)]
 fn meets_any_words<const W: usize, const N: usize>(
     ctx: &mut MeetCtx<'_, N>,
     k: usize,
     among: [u64; W],
 ) -> bool {
-    let points = ctx.points;
-    let next_pt = ctx.next_pt;
-    let a = points[k];
-    let b = points[usize::from(next_pt[k])];
-    let (ax0, ax1) = (a[0].min(b[0]), a[0].max(b[0]));
-    let (ay0, ay1) = (a[1].min(b[1]), a[1].max(b[1]));
-    let mut spent = ctx.budget.spent;
-    let limit = ctx.budget.limit;
+    let edge = |k: usize| (ctx.points[k], ctx.points[usize::from(ctx.next_pt[k])]);
+    let (a, b) = edge(k);
     for (word, mut bits) in among.into_iter().enumerate() {
         while bits != 0 {
-            let j = word * 64 + bits.trailing_zeros() as usize;
+            let (c, d) = edge(word * 64 + bits.trailing_zeros() as usize);
             bits &= bits - 1;
-            spent = spent.saturating_add(1);
-            if spent > limit {
-                ctx.budget.spent = spent;
-                return true;
-            }
-            let c = points[j];
-            let d = points[usize::from(next_pt[j])];
-            if ax0 <= c[0].max(d[0])
-                && c[0].min(d[0]) <= ax1
-                && ay0 <= c[1].max(d[1])
-                && c[1].min(d[1]) <= ay1
-                && crosses(a, b, c, d)
-            {
-                ctx.budget.spent = spent;
+            if !ctx.budget.charge(1) || meet(a, b, c, d) {
                 return true;
             }
         }
     }
-    ctx.budget.spent = spent;
     false
 }
 
-/// Bit-set crossing test on borrowed points without duplicate closing
-/// vertices. The final two edges (`n - 2`, `n - 1`) are never queried as
-/// earlier non-consecutive edges, so 1, 2, or 4 64-bit planes cover
-/// `n <= 66`, `n <= 130`, and `n <= 256` respectively. O(s × W + q) for s
-/// edges, W planes, and q candidate pairs.
-fn table_crossing_borrowed(
-    points: &[P],
-    contours: &[SmallContour],
-    bounds: [i32; 4],
-    budget: &mut Budget,
-) -> bool {
-    let n = points.len();
+/// 2. Whether two edges of `shape`, of at most [`SMALL`] points, cross or
+///    touch, other than consecutive edges, by the bit-set tables; true too
+///    once `budget` would pass its limit. The final two edges (`n - 2`,
+///    `n - 1`) are never queried as earlier non-consecutive edges, so 1, 2,
+///    or 4 64-bit planes cover `n <= 66`, `n <= 130`, and `n <= 256`
+///    respectively. O(s × W + q) for s edges, W planes, and q candidate
+///    pairs.
+fn table_crossing(shape: &Shape, budget: &mut Budget) -> bool {
+    let n = shape.points.len();
     if n == 0 {
         return false;
     }
@@ -673,15 +509,11 @@ fn table_crossing_borrowed(
         return true;
     }
     if n <= 66 {
-        table_crossing_planes::<1, 66, 0, 1, { table_buf_len(1) }>(points, contours, bounds, budget)
+        table_crossing_planes::<1, 66, 0, 1, { table_buf_len(1) }>(shape, budget)
     } else if n <= 130 {
-        table_crossing_planes::<2, 130, 1, 1, { table_buf_len(2) }>(
-            points, contours, bounds, budget,
-        )
+        table_crossing_planes::<2, 130, 1, 1, { table_buf_len(2) }>(shape, budget)
     } else {
-        table_crossing_planes::<4, 256, 0, 4, { table_buf_len(4) }>(
-            points, contours, bounds, budget,
-        )
+        table_crossing_planes::<4, 256, 0, 4, { table_buf_len(4) }>(shape, budget)
     }
 }
 
@@ -697,31 +529,24 @@ fn table_crossing_planes<
     const STEP: usize,
     const LEN: usize,
 >(
-    points: &[P],
-    contours: &[SmallContour],
-    bounds: [i32; 4],
+    shape: &Shape,
     budget: &mut Budget,
 ) -> bool {
     const {
         assert!(STEP << SHIFT == W);
         assert!(LEN >= table_buf_len(W));
     }
+    let Shape {
+        points, contours, ..
+    } = shape;
     let n = points.len();
     let mut sx0 = [0u8; N];
     let mut sx1 = [0u8; N];
     let mut sy0 = [0u8; N];
     let mut sy1 = [0u8; N];
     let mut next_pt = next_seq::<N>();
-    let (max_x, max_y) = build_spans_soa::<N, SHIFT>(
-        points,
-        contours,
-        bounds,
-        &mut sx0,
-        &mut sx1,
-        &mut sy0,
-        &mut sy1,
-        &mut next_pt,
-    );
+    let (max_x, max_y) =
+        build_spans_soa::<N, SHIFT>(shape, &mut sx0, &mut sx1, &mut sy0, &mut sy1, &mut next_pt);
 
     let stride = TABLE_STRIDE * W;
     let mut buf = TableBuf([0u64; LEN]);
@@ -761,7 +586,7 @@ fn table_crossing_planes<
     };
     let mut earlier = [0u64; W];
     for (c_idx, contour) in contours.iter().enumerate() {
-        let (start, end) = (contour.start as usize, contour.end as usize);
+        let (start, end) = (contour.start, contour.end);
         let last_k = end - 1;
         if c_idx > 0 {
             for (k, (((&x0, &x1), &y0), &y1)) in (start..start + 2).zip(
@@ -825,297 +650,6 @@ fn table_crossing_planes<
     false
 }
 
-/// Winding test on borrowed contours without duplicate closing vertices.
-/// O(c² + r) for c contours and r ray-tested edges.
-fn miswound_borrowed(points: &[P], contours: &[SmallContour], budget: &mut Budget) -> bool {
-    let mut sign = 0;
-    for (index, contour) in contours.iter().enumerate() {
-        if !budget.charge(contours.len() as u64) {
-            return true;
-        }
-        let v = points[contour.start as usize];
-        let mut winding = contour.orientation;
-        for (other, around) in contours.iter().enumerate() {
-            let [x0, y0, x1, y1] = around.bounds;
-            if other == index || v[0] < x0 || x1 < v[0] || v[1] < y0 || y1 < v[1] {
-                continue;
-            }
-            if !budget.charge(around.edges()) {
-                return true;
-            }
-            if encloses_open(&points[around.start as usize..around.end as usize], v) {
-                winding += around.orientation;
-            }
-        }
-        match winding {
-            0 => {}
-            w if w.abs() > 1 => return true,
-            w if sign == 0 => sign = w,
-            w if w != sign => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Whether the +x ray from `v` crosses the edge from `p` to `q`, which must
-/// straddle `v[1]` with `q` above it if `q_above`, else below; false when
-/// `v` lies on the edge. Exact. O(1).
-#[cold]
-#[inline(never)]
-fn ray_crosses(p: P, q: P, v: P, q_above: bool) -> bool {
-    let (low, high) = if q_above { (p, q) } else { (q, p) };
-    orient(low, high, v) > 0
-}
-
-/// Half-open +x ray test on an open ring (closing edge from last point back
-/// to first): skips monotonic runs on one side of `v[1]` four points at a
-/// time and calls [`ray_crosses`] only when an edge straddles `v[1]`. O(e)
-/// for e edges.
-#[inline(never)]
-fn encloses_open(ring: &[P], v: P) -> bool {
-    let vy = v[1];
-    let n = ring.len();
-    let mut prev = ring[n - 1];
-    let mut above = prev[1] > vy;
-    let mut inside = false;
-    let mut i = 0;
-    while i < n {
-        if above {
-            for chunk in ring[i..].chunks_exact(4) {
-                if chunk[0][1]
-                    .min(chunk[1][1])
-                    .min(chunk[2][1].min(chunk[3][1]))
-                    > vy
-                {
-                    i += 4;
-                } else {
-                    break;
-                }
-            }
-            while i < n && ring[i][1] > vy {
-                i += 1;
-            }
-        } else {
-            for chunk in ring[i..].chunks_exact(4) {
-                if chunk[0][1]
-                    .max(chunk[1][1])
-                    .max(chunk[2][1].max(chunk[3][1]))
-                    <= vy
-                {
-                    i += 4;
-                } else {
-                    break;
-                }
-            }
-            while i < n && ring[i][1] <= vy {
-                i += 1;
-            }
-        }
-        if i == n {
-            break;
-        }
-        let q = ring[i];
-        let p = if i == 0 { prev } else { ring[i - 1] };
-        above = !above;
-        inside ^= ray_crosses(p, q, v, above);
-        prev = q;
-        i += 1;
-    }
-    inside
-}
-
-/// General path of [`test`] for larger outlines or outlines requiring point
-/// deduplication. O(as for [`overlaps_within`]).
-#[cold]
-#[inline(never)]
-fn test_large(outline: &Polygons, budget: &mut Budget) -> bool {
-    let Some(shape) = shape(outline) else {
-        // Two consecutive edges lie along each other.
-        return true;
-    };
-    let crossed = if shape.points.len() <= SMALL {
-        table_crossing(&shape, budget)
-    } else {
-        grid_crossing(&shape, budget)
-    };
-    crossed || miswound(&shape, budget)
-}
-
-/// An outline's contours with edges: each one's distinct consecutive
-/// points, closed by its first point again, one after another in
-/// `points`, so that edge k runs from point k to point k + 1; and the box
-/// of all of them.
-struct Shape {
-    points: Vec<P>,
-    contours: Vec<Contour>,
-    bounds: [i32; 4],
-}
-
-/// A contour with edges: their range `start..end` in its shape's points,
-/// the point at `end` closing it, the sign of its shoelace area, and the
-/// box of its points.
-#[derive(Clone, Copy)]
-struct Contour {
-    start: u32,
-    end: u32,
-    orientation: i32,
-    bounds: [i32; 4],
-}
-
-impl Contour {
-    /// Its edges. O(1).
-    fn edges(&self) -> u64 {
-        u64::from(self.end - self.start)
-    }
-}
-
-/// 1. The contours of `outline` with edges, each with its orientation and
-///    box; `None` when two consecutive edges lie along each other, as a
-///    contour's two edges do. O(p) for p points.
-fn shape(outline: &Polygons) -> Option<Shape> {
-    let mut points = Vec::with_capacity(outline.points.len() + outline.ends.len());
-    let mut contours = Vec::with_capacity(outline.ends.len());
-    let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-    for contour in outline.contours() {
-        let Some(contour) = ring(contour, &mut points)? else {
-            continue;
-        };
-        let b = contour.bounds;
-        bounds = [
-            bounds[0].min(b[0]),
-            bounds[1].min(b[1]),
-            bounds[2].max(b[2]),
-            bounds[3].max(b[3]),
-        ];
-        contours.push(contour);
-    }
-    Some(Shape {
-        points,
-        contours,
-        bounds,
-    })
-}
-
-/// Appends the distinct consecutive points of `contour`, closed from its
-/// last point back to its first, to `points`, and its first again: the
-/// contour, `None` inside when it has no edges; `None` when two
-/// consecutive edges lie along each other. O(p) for p points.
-fn ring(contour: &[P], points: &mut Vec<P>) -> Option<Option<Contour>> {
-    let Some((&first, rest)) = contour.split_first() else {
-        return Some(None);
-    };
-    let start = points.len();
-    let repeats = contour
-        .windows(2)
-        .fold(false, |repeats, pair| repeats | (pair[0] == pair[1]));
-    if repeats {
-        let mut last = first;
-        points.push(first);
-        for &point in rest {
-            if point != last {
-                points.push(point);
-                last = point;
-            }
-        }
-    } else {
-        points.extend_from_slice(contour);
-    }
-    // The last point repeating the first closes on no edge.
-    if points.len() - start > 1 && points[points.len() - 1] == first {
-        points.pop();
-    }
-    let n = points.len() - start;
-    if n < 3 {
-        // One point has no edges; two have two, which lie on each other.
-        points.truncate(start);
-        return (n < 2).then_some(None);
-    }
-    points.push(first);
-    let ring = &points[start..];
-    let mut area = cross(ring[n - 1], first);
-    let mut folded = folds(first, ring[n - 1], ring[1]);
-    for corner in ring.windows(3) {
-        let [back, at, ahead] = [corner[0], corner[1], corner[2]];
-        folded |= folds(at, back, ahead);
-        area = area.wrapping_add(cross(back, at));
-    }
-    if folded {
-        return None;
-    }
-    // A simple contour's doubled area, within ±2⁶³ in the 24.8 range,
-    // wraps to i64::MIN at either end.
-    let orientation = match area {
-        i64::MIN => ring[..n]
-            .iter()
-            .zip(&ring[1..])
-            .map(|(&a, &b)| i128::from(cross(a, b)))
-            .sum::<i128>()
-            .signum() as i32,
-        area => area.signum() as i32,
-    };
-    let mut bounds = [first[0], first[1], first[0], first[1]];
-    for &[x, y] in &ring[1..n] {
-        bounds = [
-            bounds[0].min(x),
-            bounds[1].min(y),
-            bounds[2].max(x),
-            bounds[3].max(y),
-        ];
-    }
-    Some(Some(Contour {
-        start: start as u32,
-        end: (start + n) as u32,
-        orientation,
-        bounds,
-    }))
-}
-
-/// The shoelace term of the edge from `a` to `b`. O(1).
-#[inline(always)]
-fn cross(a: P, b: P) -> i64 {
-    i64::from(a[0]) * i64::from(b[1]) - i64::from(b[0]) * i64::from(a[1])
-}
-
-/// Whether the edges from `shared` to `a` and to `b` lie along each other:
-/// collinear, and heading the same way along an axis both move along,
-/// compared by sign, as their directions' dot product reaches 2⁶³ in the
-/// 24.8 range. O(1).
-#[inline(always)]
-fn folds(shared: P, a: P, b: P) -> bool {
-    let way = |p: P, k: usize| (i64::from(p[k]) - i64::from(shared[k])).signum();
-    orient(shared, a, b) == 0 && way(a, 0) * way(b, 0) + way(a, 1) * way(b, 1) > 0
-}
-
-/// The bit-set tables' columns and rows.
-const CELLS: usize = 64;
-
-/// 2. Whether two edges of `shape`, of at most [`SMALL`] points (closing
-///    duplicates included), cross or touch, other than consecutive edges, by
-///    stripping the duplicate closing vertices onto the stack and delegating
-///    to [`table_crossing_borrowed`]; true too once `budget` would pass its
-///    limit. O(s × W + q) for s edges, W planes, and q candidate pairs.
-fn table_crossing(shape: &Shape, budget: &mut Budget) -> bool {
-    let mut pts = [[0i32; 2]; SMALL];
-    let mut contours = [SmallContour::ZERO; SMALL / 3 + 1];
-    let mut pt_len = 0usize;
-    let mut c_len = 0usize;
-    for c in &shape.contours {
-        let slice = &shape.points[c.start as usize..c.end as usize];
-        let start = pt_len;
-        pts[start..start + slice.len()].copy_from_slice(slice);
-        pt_len += slice.len();
-        contours[c_len] = SmallContour {
-            start: start as u16,
-            end: pt_len as u16,
-            orientation: c.orientation,
-            bounds: c.bounds,
-        };
-        c_len += 1;
-    }
-    table_crossing_borrowed(&pts[..pt_len], &contours[..c_len], shape.bounds, budget)
-}
-
 /// Whether the segments from `a` to `b` and from `c` to `d` cross or
 /// touch: their boxes meet, and they do. O(1).
 #[inline(always)]
@@ -1131,18 +665,11 @@ fn meet(a: P, b: P, c: P, d: P) -> bool {
 /// O(1).
 #[inline(always)]
 fn crosses(a: P, b: P, c: P, d: P) -> bool {
-    let (ax, ay) = (i64::from(a[0]), i64::from(a[1]));
-    let (abx, aby) = (i64::from(b[0]) - ax, i64::from(b[1]) - ay);
-    let (cx, cy) = (i64::from(c[0]), i64::from(c[1]));
-    let (dx, dy) = (i64::from(d[0]), i64::from(d[1]));
-    let d3 = abx * (cy - ay) - aby * (cx - ax);
-    let d4 = abx * (dy - ay) - aby * (dx - ax);
+    let (d3, d4) = (orient(a, b, c), orient(a, b, d));
     if d3 != 0 && d4 != 0 && (d3 ^ d4) >= 0 {
         return false;
     }
-    let (cdx, cdy) = (dx - cx, dy - cy);
-    let d1 = cdx * (ay - cy) - cdy * (ax - cx);
-    let d2 = cdx * (i64::from(b[1]) - cy) - cdy * (i64::from(b[0]) - cx);
+    let (d1, d2) = (orient(c, d, a), orient(c, d, b));
     if d1 != 0 && d2 != 0 && (d1 ^ d2) >= 0 {
         return false;
     }
@@ -1194,7 +721,7 @@ fn grid_crossing(shape: &Shape, budget: &mut Budget) -> bool {
         contours,
         bounds,
     } = shape;
-    let count = (points.len() - contours.len()) as u64;
+    let count = points.len() as u64;
     if count == 0 {
         return false;
     }
@@ -1232,16 +759,15 @@ fn grid_crossing(shape: &Shape, budget: &mut Budget) -> bool {
         end += *slot;
         *slot = end;
     }
-    // Each cell's edges at `ends[cell]..ends[cell + 1]`, once placed.
-    let mut lists = vec![0u32; end as usize];
-    for contour in contours {
-        for k in contour.start..contour.end {
-            let [x0, y0, x1, y1] = grid.cells(points[k as usize], points[k as usize + 1]);
-            for y in y0..=y1 {
-                for cell in y * grid.columns + x0..=y * grid.columns + x1 {
-                    ends[cell] -= 1;
-                    lists[ends[cell] as usize] = k;
-                }
+    // Each cell's edges, as the points they run from and to, at
+    // `ends[cell]..ends[cell + 1]`, once placed.
+    let mut lists = vec![[0u32; 2]; end as usize];
+    for edge in contours.iter().flat_map(Contour::edges) {
+        let [x0, y0, x1, y1] = grid.cells(points[edge[0]], points[edge[1]]);
+        for y in y0..=y1 {
+            for cell in y * grid.columns + x0..=y * grid.columns + x1 {
+                ends[cell] -= 1;
+                lists[ends[cell] as usize] = edge.map(|k| k as u32);
             }
         }
     }
@@ -1255,7 +781,7 @@ fn grid_crossing(shape: &Shape, budget: &mut Budget) -> bool {
                     return true;
                 }
                 for &b in &list[..at] {
-                    if meet_here(shape, &grid, [x, y], a.min(b), a.max(b)) {
+                    if meet_here(points, &grid, [x, y], a, b) {
                         return true;
                     }
                 }
@@ -1278,51 +804,41 @@ fn count_cells(
     budget: &mut Budget,
 ) -> Option<bool> {
     let mut listed = 0u64;
-    for contour in &shape.contours {
-        let ring = &shape.points[contour.start as usize..=contour.end as usize];
-        for edge in ring.windows(2) {
-            let [x0, y0, x1, y1] = grid.cells(edge[0], edge[1]);
-            let cells = ((x1 - x0 + 1) * (y1 - y0 + 1)) as u64;
-            listed += cells;
-            if listed > most {
-                return Some(false);
-            }
-            if !budget.charge(cells) {
-                return None;
-            }
-            for y in y0..=y1 {
-                for count in &mut ends[y * grid.columns + x0..=y * grid.columns + x1] {
-                    *count += 1;
-                }
+    for [from, to] in shape.contours.iter().flat_map(Contour::edges) {
+        let [x0, y0, x1, y1] = grid.cells(shape.points[from], shape.points[to]);
+        let cells = ((x1 - x0 + 1) * (y1 - y0 + 1)) as u64;
+        listed += cells;
+        if listed > most {
+            return Some(false);
+        }
+        if !budget.charge(cells) {
+            return None;
+        }
+        for y in y0..=y1 {
+            for count in &mut ends[y * grid.columns + x0..=y * grid.columns + x1] {
+                *count += 1;
             }
         }
     }
     Some(true)
 }
 
-/// Whether edges `a` and `b`, `a` the earlier, of `shape`, listed in cell
-/// `at` of `grid`, cross or touch there: tested in the cell that holds
-/// their boxes' common least corner alone, and when not consecutive.
-/// O(log c) for c contours.
+/// Whether the edges `a` and `b`, each as the ones of `points` it runs from
+/// and to, listed in cell `at` of `grid`, cross or touch there: tested in
+/// the cell that holds their boxes' common least corner alone, and when not
+/// consecutive. O(1).
 #[inline(always)]
-fn meet_here(shape: &Shape, grid: &Grid, at: [usize; 2], a: u32, b: u32) -> bool {
-    let points = &shape.points;
-    let (p, q) = (points[a as usize], points[a as usize + 1]);
-    let (r, s) = (points[b as usize], points[b as usize + 1]);
+fn meet_here(points: &[P], grid: &Grid, at: [usize; 2], a: [u32; 2], b: [u32; 2]) -> bool {
+    if a[1] == b[0] || b[1] == a[0] {
+        return false;
+    }
+    let [p, q] = a.map(|k| points[k as usize]);
+    let [r, s] = b.map(|k| points[k as usize]);
     let corner = [
         p[0].min(q[0]).max(r[0].min(s[0])),
         p[1].min(q[1]).max(r[1].min(s[1])),
     ];
-    if b == a + 1 || grid.at(corner[0], 0) != at[0] || grid.at(corner[1], 1) != at[1] {
-        return false;
-    }
-    if !meet(p, q, r, s) {
-        return false;
-    }
-    // A contour's last edge and its first share its first point.
-    let contour = shape.contours.partition_point(|c| c.end <= b);
-    let ring = shape.contours[contour];
-    !(a == ring.start && b + 1 == ring.end)
+    grid.at(corner[0], 0) == at[0] && grid.at(corner[1], 1) == at[1] && meet(p, q, r, s)
 }
 
 /// 3. Whether the windings just inside `shape`'s contours, simple and
@@ -1334,48 +850,52 @@ fn miswound(shape: &Shape, budget: &mut Budget) -> bool {
     let Shape {
         points, contours, ..
     } = shape;
-    let mut sign = 0;
+    // The first winding other than 0. A contour that no other encloses winds
+    // its own ±1, so a winding past ±1 never goes without one it differs
+    // from.
+    let mut first = 0;
     for (index, contour) in contours.iter().enumerate() {
         if !budget.charge(contours.len() as u64) {
             return true;
         }
-        let v = points[contour.start as usize];
+        let v = points[contour.start];
         let mut winding = contour.orientation;
         for (other, around) in contours.iter().enumerate() {
             let [x0, y0, x1, y1] = around.bounds;
             if other == index || v[0] < x0 || x1 < v[0] || v[1] < y0 || y1 < v[1] {
                 continue;
             }
-            if !budget.charge(around.edges()) {
+            let ring = &points[around.start..around.end];
+            if !budget.charge(ring.len() as u64) {
                 return true;
             }
-            if encloses(&points[around.start as usize..=around.end as usize], v) {
+            if encloses(ring, v) {
                 winding += around.orientation;
             }
         }
-        match winding {
-            0 => {}
-            w if w.abs() > 1 => return true,
-            w if sign == 0 => sign = w,
-            w if w != sign => return true,
-            _ => {}
+        if first == 0 {
+            first = winding;
+        }
+        if winding != 0 && winding != first {
+            return true;
         }
     }
     false
 }
 
-/// Whether the point `v`, on none of the edges of the closed ring of
-/// points `ring`, lies inside it by the half-open ray cast to +x: an edge
-/// with one end at or below `v`'s y and the other above crosses it right
-/// of `v` when `v` lies left of the edge rising. O(e) for e edges.
+/// Whether the point `v`, on none of the edges of `ring`, lies inside it by
+/// the half-open ray cast to +x: an edge with one end at or below `v`'s y
+/// and the other above crosses it right of `v` when `v` lies left of the
+/// edge rising. O(e) for e edges.
 fn encloses(ring: &[P], v: P) -> bool {
     let mut inside = false;
-    for edge in ring.windows(2) {
-        let (p, q) = (edge[0], edge[1]);
+    let mut p = ring[ring.len() - 1];
+    for &q in ring {
         if (p[1] > v[1]) != (q[1] > v[1]) {
             let (low, high) = if p[1] < q[1] { (p, q) } else { (q, p) };
             inside ^= orient(low, high, v) > 0;
         }
+        p = q;
     }
     inside
 }
@@ -1776,7 +1296,8 @@ mod tests {
         let flagged = crossed || miswinds(&rings);
         let (found, _) = overlaps_within(outline, u64::MAX);
         assert_eq!(found, flagged, "{outline:?}");
-        if let Some(shape) = shape(outline) {
+        let distinct = distinct(outline);
+        if let Some(shape) = Shape::new(&distinct) {
             let mut budget = Budget {
                 spent: 0,
                 limit: u64::MAX,

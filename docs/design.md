@@ -1671,8 +1671,8 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 
 | Heaviest | Under what it lets out |
 |---|---|
-| Raster: glyphs 1562 and 1563 of Handjet, with every axis at an extreme | 1,5 times or more, at every size of the table below |
-| Colour picture: Noto Color Emoji's COLRv1 build at 8 px | 1,46 times or more |
+| Raster: glyphs 1554 and 1562 of Handjet, with every axis at an extreme | 1,5 times or more, at every size of the table below |
+| Colour picture: glyph 254 of color-fonts' noto_flags CFF2 build at 8 px | 1,22 times or more |
 | Outline load: 283.321 units | 1,85 times, of an extents' or varied advance's load |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
 
@@ -1708,12 +1708,12 @@ work fits it:
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
 | Raster drain, what a raster lets out | 8.913.152 | 9.176.064 | 9.703.424 | 10.764.288 | 17.301.504 | 46.399.488 | 209.977.344 |
-| Raster | 7,4 | 6,1 | 5,5 | 5,0 | 3,8 | 2,5 | 2,6 |
+| Raster | 7,4 | 6,1 | 5,5 | 4,2 | 3,8 | 2,5 | 2,6 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 5,9 | 6,0 | 6,4 | 6,5 | 7,4 | 8,3 | 10,0 |
+| Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,4 | 8,3 | 10,0 |
 | SVG picture | 274,9 | 153,1 | 50,1 | 21,0 | 14,7 | 60,0 | 9,9 |
 
 | Row | What was drawn |
@@ -1870,19 +1870,21 @@ flagged entry costs about 4 times the cells crossed and 16 times the resolved
 pixels of an unflagged one, once.
 
 **The overlap test** runs on the entry's own flattened 24.8 segments with exact
-integers: `i32` for contour orientation and fold checks where the bounds prove
-that they cannot overflow, `i64` for segment intersection and general
-orientation, and `i128` where a doubled area reaches `i64::MIN`.
+integers: `i64`, and `i128` where a doubled area reaches `i64::MIN`.
 
-1. **Segments.** Each contour's segments of positive length run from each point
-   to the next distinct one, and from the last back to the first. Two
-   consecutive segments meet beyond their shared point only when one folds back
-   along the other, collinear and heading the same way. That sets the flag, as
-   does a contour of two segments. O(s) for s segments.
+1. **Segments.** Points that repeat the one before them are dropped, a
+   contour's last point counting as the one before its first. So are contours
+   of a single point. Each contour's segments then run from each point to the
+   next, and from the last back to the first. A contour of two or three points
+   whose area is 0 lies on itself, which sets the flag. O(p) for p points.
 2. **Crossings.** Any two segments that intersect or touch set the flag, other
-   than consecutive segments of one contour at their shared end point. Only
-   segments whose bounding boxes meet can, and a grid over the outline finds
-   those pairs, each then tested exactly (below).
+   than consecutive segments of one contour. Only segments whose bounding boxes
+   meet can, and a grid over the outline finds those pairs, each then tested
+   exactly (below). Consecutive segments meet beyond their shared point only
+   when one folds back along the other. The far end of the shorter one, where
+   its other neighbour meets it, then lies on the longer one. In a contour of
+   four segments or more, that neighbour is not consecutive to the longer one,
+   so those two touch and set the flag.
 3. **Winding.** Without crossings, each contour is a simple polygon apart from
    the others. Its orientation `o` is the sign of its shoelace area, exact even
    round the whole 24.8 range, where the doubled area is 2⁶³. The winding just
@@ -1896,15 +1898,14 @@ Two segments that meet share a point, and both segments' boxes meet the cell
 that holds it, so no pair that meets goes untested. The outline's size decides
 the grid:
 
-- **Up to 256 points**, each contour's closing point included
-  (`overlap::SMALL`), a 64 × 64 grid. Each segment's box maps to the columns
-  and rows it spans, and sets the segment's bit in four tables of bit sets (1,
-  2, or 4 64-bit words per cell by the number of edges). They hold the segments
-  whose spans start at or before each column, those whose spans end before it,
-  and the same for rows, each summed over the columns or rows before it. Four
-  lookups and a few bitwise operations then give the earlier segments whose
-  spans meet a segment's on both axes, other than the one before it. O(s + q)
-  for q such pairs.
+- **Up to 256 points** (`overlap::SMALL`), a 64 × 64 grid. Each segment's box
+  maps to the columns and rows it spans, and sets the segment's bit in four
+  tables of bit sets (1, 2, or 4 64-bit words per cell by the number of edges).
+  They hold the segments whose spans start at or before each column, those
+  whose spans end before it, and the same for rows, each summed over the
+  columns or rows before it. Four lookups and a few bitwise operations then
+  give the earlier segments whose spans meet a segment's on both axes, other
+  than the one before it. O(s + q) for q such pairs.
 - **Larger**, a uniform grid of at most one cell a segment. Each segment is
   listed in every cell that its box meets. The cells' width doubles while the
   listings pass four a segment. Any two segments listed in one cell are tested
