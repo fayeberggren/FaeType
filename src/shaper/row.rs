@@ -1,57 +1,582 @@
 //! The row: a run's glyphs while its lookups work on them. It lends its
 //! records only to be read, so nothing but this file changes a glyph or moves
 //! a record; what others may write has a function here.
+//!
+//! Clusters rise along the row, or fall where the run is shaped against its
+//! script. Every function but [`Row::arrange`] keeps that order.
 
 use std::ops::{Index, Range};
 
 use super::work::Work;
-use super::{Place, Record};
-use crate::tables::layout::Gdef;
+use super::{Home, Place, Record, Seen, UNKNOWN, View, history};
+use crate::tables::layout::{Gdef, glyph_class};
 
 /// A run's glyphs in the order of the lookups.
 pub(super) struct Row<'a> {
+    /// In order, but for `room` free ones before the glyph at `gap`. The gap
+    /// goes along with the edits, so a pass moves each record once.
     records: Vec<Record>,
+    gap: Place,
+    room: usize,
+    /// Where `next` and `before` stop.
+    stretch: Range<Place>,
+    /// How many ligatures have a number.
+    ligatures: u16,
+    /// Marks and hidden characters that a mark last stepped over on the way to
+    /// its seat, under a view with this `pass`.
+    stepped: Range<Place>,
+    pass: u8,
+    flagged: Flagged,
     /// Gives a replaced glyph its classes (G4).
     gdef: Gdef<'a>,
     /// Each edit is charged.
     work: &'a Work,
 }
 
+/// The range flagged last.
+struct Flagged {
+    places: Range<Place>,
+    /// Its lowest cluster, and the first glyph of it.
+    lowest: u32,
+    low: Place,
+}
+
+impl Flagged {
+    const NONE: Flagged = Flagged {
+        places: 0..0,
+        lowest: u32::MAX,
+        low: 0,
+    };
+}
+
 impl<'a> Row<'a> {
     pub fn new(gdef: Gdef<'a>, work: &'a Work) -> Row<'a> {
         Row {
             records: Vec::new(),
+            gap: 0,
+            room: 0,
+            stretch: 0..0,
+            ligatures: 0,
+            stepped: 0..0,
+            pass: 0,
+            flagged: Flagged::NONE,
             gdef,
             work,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.records.len() - self.room
     }
 
     /// Puts `record` at the end, for reading.
     pub fn push(&mut self, record: Record) {
         self.records.push(record);
+        self.stretch.end += 1;
+    }
+
+    /// Shuts the lookups up in `places`, a unit. Until [`Row::widen`], edit
+    /// nothing outside.
+    pub fn narrow(&mut self, places: Range<Place>) {
+        self.stretch = places;
+    }
+
+    pub fn widen(&mut self) {
+        self.stretch = 0..self.len();
+    }
+
+    /// The places for the lookups to go through: all, or those left by
+    /// [`Row::narrow`]. Its end moves with each edit.
+    pub fn stretch(&self) -> Range<Place> {
+        self.stretch.clone()
+    }
+
+    /// The first glyph behind `from` that the flags don't pass over, if it lies
+    /// in the same syllable where the view asks for that (S7). O(passed over).
+    #[inline]
+    pub fn next(&self, from: Place, view: &View) -> Seen {
+        self.first_seen(from, view, from + 1..self.stretch.end)
+    }
+
+    /// The first one before `from`, as [`Row::next`].
+    #[inline]
+    pub fn before(&self, from: Place, view: &View) -> Seen {
+        self.first_seen(from, view, (self.stretch.start..from).rev())
+    }
+
+    /// The first of `places`, those on one side of `from`. O(passed over).
+    #[inline(always)]
+    fn first_seen(&self, from: Place, view: &View, places: impl Iterator<Item = Place>) -> Seen {
+        for place in places {
+            let record = &self[place];
+            if view.inside && record.syllable != self[from].syllable {
+                break;
+            }
+            // Most lookups have no flags, and then nothing is passed over.
+            if view.flags == 0 || !view.passes(record) {
+                return Seen::At {
+                    place,
+                    may_pass: view.may_pass(record),
+                    on: view.is_on(record),
+                };
+            }
+            self.work.pass(1);
+        }
+        Seen::End
+    }
+
+    /// The glyph that a mark is put on by a subtable of type 5, if
+    /// `to_ligature`, or of type 4 (A3 to A5). `covers` tells which bases or
+    /// ligatures the subtable has. A pass costs O(marks and hidden characters),
+    /// and for each mark the later pieces that it goes past.
+    pub fn seat(
+        &mut self,
+        mark: Place,
+        view: &View,
+        to_ligature: bool,
+        covers: impl Fn(u16) -> bool,
+    ) -> Option<Place> {
+        if self.pass != view.pass {
+            (self.pass, self.stepped) = (view.pass, 0..0);
+        }
+        let mut place = self.step_over(mark, view);
+        self.stepped = place..mark;
+        while place > self.stretch.start {
+            place -= 1;
+            let record = &self[place];
+            if !view.is_on(record) {
+                return None;
+            }
+            let later = record.is(history::PIECE) && record.home.letter > 0;
+            let passed = later && (to_ligature || self.follows_its_piece(place));
+            if !passed || covers(record.glyph) {
+                return Some(place);
+            }
+            place = self.step_over(place, view);
+        }
+        None
+    }
+
+    /// Where the unbroken row of marks and hidden characters before `place`
+    /// begins. O(that row, less what is known).
+    fn step_over(&self, mut place: Place, view: &View) -> Place {
+        loop {
+            if place == self.stepped.end {
+                place = self.stepped.start;
+            }
+            if place <= self.stretch.start {
+                return place;
+            }
+            let record = &self[place - 1];
+            if !record.is_mark() && !view.may_pass(record) {
+                return place;
+            }
+            place -= 1;
+            self.work.pass(1);
+        }
+    }
+
+    /// Whether the later piece at `place` stands directly behind the piece with
+    /// the number before its own, and this one is no mark.
+    fn follows_its_piece(&self, place: Place) -> bool {
+        place > 0 && {
+            let before = &self[place - 1];
+            let number = before.is(history::PIECE).then_some(before.home.letter);
+            !before.is_mark() && number == Some(self[place].home.letter - 1)
+        }
     }
 
     /// Turns the switches `off` off at `place`, and then `on` on.
     pub fn switch(&mut self, place: Place, off: u32, on: u32) {
-        let switches = &mut self.records[place].switches;
+        let switches = &mut self.record(place).switches;
         *switches = *switches & !off | on;
     }
 
     /// Gives the glyph at `place` another kind and rank, for a script.
     pub fn set_kind(&mut self, place: Place, kind: u8, rank: u8) {
-        let record = &mut self.records[place];
+        let record = self.record(place);
         (record.kind, record.rank) = (kind, rank);
     }
 
     /// Makes `places` a syllable of a number and a type, for the cut.
     /// O(places).
     pub fn set_syllable(&mut self, places: Range<Place>, number: u8, syllable_type: u8) {
-        for record in &mut self.records[places] {
+        for place in places {
+            let record = self.record(place);
             (record.syllable, record.syllable_type) = (number, syllable_type);
+        }
+    }
+
+    pub fn set_home(&mut self, place: Place, home: Home) {
+        self.record(place).home = home;
+    }
+
+    /// The number for a new ligature: from 1, and again from 1 after 65.535.
+    pub fn number_ligature(&mut self) -> u16 {
+        self.ligatures = self.ligatures.checked_add(1).unwrap_or(1);
+        self.ligatures
+    }
+
+    /// Takes [`history::REPLACED`] from `places`, so that a script can ask what
+    /// the next lookups replace. O(places).
+    pub fn forget_replaced(&mut self, places: Range<Place>) {
+        for place in places {
+            self.record(place).history &= !history::REPLACED;
+        }
+    }
+
+    /// Flags what a rule that applies takes in, from the glyph `from` through
+    /// `to`, or the last one if the row ends before (C5). Call it before the
+    /// rule's first edit.
+    pub fn took(&mut self, from: Place, to: Place) {
+        self.flag(from..self.len().min(to + 1));
+    }
+
+    /// Says that a break within `places` is unsafe: on each glyph whose cluster
+    /// isn't the lowest there. O(places), but if they begin where the last ones
+    /// did, O(those not yet seen, and those of a cluster that was the lowest).
+    pub fn flag(&mut self, places: Range<Place>) {
+        if places.start != self.flagged.places.start {
+            self.flagged = Flagged {
+                places: places.start..places.start,
+                low: places.start,
+                lowest: u32::MAX,
+            };
+        }
+        let new = self.flagged.places.end..places.end;
+        let mut visited = new.len();
+        for place in new {
+            let cluster = self[place].cluster;
+            if cluster > self.flagged.lowest {
+                self.record(place).history |= history::UNSAFE;
+            } else if cluster < self.flagged.lowest {
+                // All before `low` have the flag already.
+                visited += place - self.flagged.low;
+                for higher in self.flagged.low..place {
+                    self.record(higher).history |= history::UNSAFE;
+                }
+                (self.flagged.low, self.flagged.lowest) = (place, cluster);
+            }
+            self.flagged.places.end = place + 1;
+        }
+        self.work.charge(visited);
+    }
+
+    /// Joins `places`: all take the lowest cluster there, with the glyphs beside
+    /// them that share that of the first or the last one (C1). O(places +
+    /// glyphs whose cluster falls).
+    pub fn one_cluster(&mut self, places: Range<Place>) {
+        self.edit(places.len());
+        let Some(lowest) = self.lowest(places.clone()) else {
+            return;
+        };
+        let before = self.sharing_before(places.start, lowest);
+        let behind = self.sharing_behind(places.end - 1, lowest);
+        self.lower(before..behind, lowest, 0);
+    }
+
+    /// The lowest cluster of `places`. O(places).
+    fn lowest(&self, places: Range<Place>) -> Option<u32> {
+        places.map(|place| self[place].cluster).min()
+    }
+
+    /// Where the unbroken row of glyphs that share the cluster of the one at
+    /// `place` begins, or `place` if that is `lowest` already. O(that row).
+    fn sharing_before(&self, mut place: Place, lowest: u32) -> Place {
+        let cluster = self[place].cluster;
+        while cluster > lowest && place > 0 && self[place - 1].cluster == cluster {
+            place -= 1;
+        }
+        place
+    }
+
+    /// Behind which glyph that row ends, as [`Row::sharing_before`].
+    fn sharing_behind(&self, mut place: Place, lowest: u32) -> Place {
+        let cluster = self[place].cluster;
+        place += 1;
+        while cluster > lowest && place < self.len() && self[place].cluster == cluster {
+            place += 1;
+        }
+        place
+    }
+
+    /// Lowers the clusters of `places` to `cluster`. A glyph whose cluster falls
+    /// loses its flag (C3) for `flag`. O(places).
+    fn lower(&mut self, places: Range<Place>, cluster: u32, flag: u8) {
+        self.work.charge(places.len());
+        for place in places {
+            let record = self.record(place);
+            if record.cluster > cluster {
+                record.cluster = cluster;
+                record.history = record.history & !history::UNSAFE | flag;
+            }
+        }
+    }
+
+    /// Puts `glyph` at `place`, as a lookup of `GSUB` that replaces one glyph by
+    /// one.
+    pub fn change(&mut self, place: Place, glyph: u16) {
+        self.edit(1);
+        self.replace(place, glyph, self[place].class);
+    }
+
+    /// Puts `glyph` at `place`, as `morx` does: what is hidden stays so (D4).
+    pub fn set_glyph(&mut self, place: Place, glyph: u16) {
+        self.edit(1);
+        self.write(place, glyph, self[place].class);
+    }
+
+    /// Puts `glyphs` in the place of the one at `place`: none deletes it, one is
+    /// as [`Row::change`], and several are its pieces (R4, A3, L10). False if
+    /// the run may not grow so far, and then nothing has changed.
+    /// O(glyphs) in a pass.
+    pub fn split(&mut self, place: Place, glyphs: impl ExactSizeIterator<Item = u16>) -> bool {
+        let old = self[place];
+        let class = match u16::from(old.class) {
+            glyph_class::LIGATURE => glyph_class::BASE as u8,
+            _ => old.class,
+        };
+        match glyphs.len() {
+            0 => self.delete(place..place + 1),
+            1 => glyphs.for_each(|glyph| self.change(place, glyph)),
+            count if !self.open(place + 1, count - 1) => return false,
+            _ => {
+                for (number, glyph) in glyphs.enumerate() {
+                    *self.record(place + number) = old;
+                    let piece = self.replace(place + number, glyph, class);
+                    piece.history |= history::PIECE;
+                    if old.home.ligature == 0 {
+                        piece.home.letter = number.min(255) as u8;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Makes the glyphs at `taken`, two or more and in order, one: `glyph`, in
+    /// the place of the first (L1). `class` is for a font without glyph classes.
+    /// O(from the first to the last + glyphs whose cluster falls).
+    pub fn join(&mut self, taken: &[Place], glyph: u16, class: u8, home: Home) {
+        let [first, rest @ ..] = taken else {
+            return;
+        };
+        let last = rest.last().unwrap_or(first);
+        self.one_cluster(*first..last + 1);
+        let ligature = self.replace(*first, glyph, class);
+        ligature.home = home;
+        ligature.advance = UNKNOWN;
+        ligature.history |= history::FROM_LIGATURE;
+        ligature.history &= !(history::PIECE | history::SPACE);
+        for (gone, place) in rest.iter().enumerate() {
+            self.close(place - gone..place - gone + 1);
+        }
+    }
+
+    /// Takes `places` out, one after the other, and hands their clusters on
+    /// (C2). O(places + glyphs whose cluster falls), so take out side by side
+    /// what stands so.
+    pub fn delete(&mut self, places: Range<Place>) {
+        self.edit(places.len());
+        if places.start > 0 {
+            let before = self[places.start - 1].cluster;
+            let (mut cluster, mut flag) = (before, 0);
+            for place in places.clone() {
+                let gone = &self[place];
+                let shared = place + 1 < self.len() && self[place + 1].cluster == gone.cluster;
+                if !shared && gone.cluster < cluster {
+                    (cluster, flag) = (gone.cluster, gone.history & history::UNSAFE);
+                }
+            }
+            let from = self.sharing_before(places.start - 1, cluster);
+            self.lower(from..places.start, cluster, flag);
+        } else if places.end < self.len() {
+            let lowest = self.lowest(places.clone()).unwrap_or(u32::MAX);
+            let to = self.sharing_behind(places.end, lowest);
+            self.lower(places.end..to, lowest, 0);
+        }
+        self.close(places);
+    }
+
+    /// Puts `glyphs` before the one at `place`, in all else copies of the one at
+    /// `like`, as `morx` does (MI1). False as [`Row::split`]. O(glyphs) in a
+    /// pass.
+    pub fn insert(
+        &mut self,
+        place: Place,
+        like: Place,
+        glyphs: impl ExactSizeIterator<Item = u16>,
+    ) -> bool {
+        let like = self[like];
+        let opened = self.open(place, glyphs.len());
+        if opened {
+            for (i, glyph) in glyphs.enumerate() {
+                *self.record(place + i) = like;
+                self.write(place + i, glyph, like.class);
+            }
+        }
+        opened
+    }
+
+    /// Puts the dotted circle of a broken syllable before the glyph at `place`,
+    /// in the cluster and with the features of the one at `first`. It has no
+    /// class, whatever `GDEF` says. False as [`Row::split`]. O(1) in a pass.
+    pub fn insert_circle(&mut self, place: Place, first: Place, glyph: u16) -> bool {
+        let first = self[first];
+        let opened = self.open(place, 1);
+        if opened {
+            *self.record(place) = Record {
+                character: '\u{25CC}',
+                cluster: first.cluster,
+                switches: first.switches,
+                advance: UNKNOWN,
+                glyph,
+                syllable: first.syllable,
+                syllable_type: first.syllable_type,
+                history: history::CIRCLE | first.history & history::UNSAFE,
+                ..Record::default()
+            };
+        }
+        opened
+    }
+
+    /// Sorts `places` by rank, equal ones as they stand. The clusters go along:
+    /// join what this mixes. O(p log p) for p places.
+    pub fn arrange(&mut self, places: Range<Place>) {
+        self.edit(places.len());
+        self.slice(places).sort_by_key(|record| record.rank);
+    }
+
+    /// Moves the first `count` of `places` behind the others. All that they
+    /// cross joins, and so do they. O(places + glyphs whose cluster falls).
+    pub fn rotate(&mut self, places: Range<Place>, count: usize) {
+        if count > 0 && count < places.len() {
+            self.one_cluster(places.clone());
+            self.slice(places).rotate_left(count);
+        }
+    }
+
+    /// Turns the row round, for the order of the page. O(glyphs).
+    pub fn turn(&mut self) {
+        self.edit(self.len());
+        self.slice(0..self.len()).reverse();
+    }
+
+    /// Turns the order of the clusters round and leaves each as it is inside,
+    /// for a run asked for against its script. O(glyphs).
+    pub fn turn_clusters(&mut self) {
+        self.turn();
+        let same = |a: &Record, b: &Record| a.cluster == b.cluster;
+        for cluster in self.slice(0..self.len()).chunk_by_mut(same) {
+            cluster.reverse();
+        }
+    }
+
+    /// Charges an edit of `records` and forgets what one can change.
+    fn edit(&mut self, records: usize) {
+        self.work.charge(records);
+        self.stepped = 0..0;
+        self.flagged = Flagged::NONE;
+    }
+
+    /// Writes `glyph` at `place` for a lookup of `GSUB`. In a font without glyph
+    /// classes it has `class` (G4). O(log classes).
+    fn replace(&mut self, place: Place, glyph: u16, class: u8) -> &mut Record {
+        let record = self.write(place, glyph, class);
+        record.hidden = 0;
+        record.history |= history::REPLACED;
+        record
+    }
+
+    /// Writes `glyph` at `place`, and all that goes with it. O(log classes).
+    fn write(&mut self, place: Place, glyph: u16, class: u8) -> &mut Record {
+        let at = self.at(place);
+        let (gdef, record) = (&self.gdef, &mut self.records[at]);
+        let of = |class: u16| u8::try_from(class).unwrap_or(0);
+        let classes = gdef.has_glyph_classes();
+        record.glyph = glyph;
+        record.class = if classes {
+            of(gdef.glyph_class(glyph))
+        } else {
+            class
+        };
+        record.attachment = match classes && record.is_mark() {
+            true => of(gdef.mark_class(glyph)),
+            false => 0,
+        };
+        if !record.is(history::SPACE) {
+            record.advance = UNKNOWN;
+        }
+        record.sum = 0;
+        record.history &= !(history::AS_READ | history::CIRCLE | history::INERT);
+        record
+    }
+
+    /// Opens `count` places before the glyph at `place`, to be written at once.
+    /// False if the run may not grow so far. O(count + records moved).
+    fn open(&mut self, place: Place, count: usize) -> bool {
+        if !self.work.allows(self.len() + count) {
+            return false;
+        }
+        self.edit(count);
+        self.shift(place);
+        if self.room < count {
+            // Half of what is moved, so that a pass which splits and splits
+            // moves no more records than it makes.
+            let rest = place + self.room..self.records.len();
+            let more = (count - self.room).max(rest.len() / 2);
+            self.records.resize(rest.end + more, Record::default());
+            self.records.copy_within(rest.clone(), rest.start + more);
+            self.work.charge(rest.len());
+            self.room += more;
+        }
+        self.gap += count;
+        self.room -= count;
+        self.stretch.end += count;
+        true
+    }
+
+    /// Gives `places` to the gap. O(records moved).
+    fn close(&mut self, places: Range<Place>) {
+        self.shift(places.start);
+        self.room += places.len();
+        self.stretch.end -= places.len();
+    }
+
+    /// Moves the gap before the glyph at `place`. O(records between).
+    fn shift(&mut self, place: Place) {
+        if self.room > 0 && place != self.gap {
+            let (from, to) = match place < self.gap {
+                true => (place..self.gap, place + self.room),
+                false => (self.gap + self.room..place + self.room, self.gap),
+            };
+            self.work.charge(from.len());
+            self.records.copy_within(from, to);
+        }
+        self.gap = place;
+    }
+
+    /// The records of `places` side by side. O(1), or O(places) if the gap lies
+    /// among them.
+    fn slice(&mut self, places: Range<Place>) -> &mut [Record] {
+        if places.start < self.gap && self.gap < places.end {
+            self.shift(places.end);
+        }
+        let start = self.at(places.start);
+        &mut self.records[start..start + places.len()]
+    }
+
+    fn record(&mut self, place: Place) -> &mut Record {
+        let at = self.at(place);
+        &mut self.records[at]
+    }
+
+    /// Where in `records` the glyph at `place` stands.
+    fn at(&self, place: Place) -> usize {
+        if place < self.gap {
+            place
+        } else {
+            place + self.room
         }
     }
 }
@@ -60,13 +585,94 @@ impl Index<Place> for Row<'_> {
     type Output = Record;
 
     fn index(&self, place: Place) -> &Record {
-        &self.records[place]
+        &self.records[self.at(place)]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shaper::hidden;
+    use crate::tables::layout::flag;
+    use crate::tables::layout::tests::classes2;
+    use crate::tables::tests::Bytes;
+
+    const BASE: u8 = glyph_class::BASE as u8;
+    const LIGATURE: u8 = glyph_class::LIGATURE as u8;
+    const MARK: u8 = glyph_class::MARK as u8;
+
+    /// Sees everything and steps over what `pass` says.
+    fn view(flags: u16, pass: u8) -> View<'static> {
+        View {
+            flags,
+            marks: None,
+            pass,
+            inside: false,
+            switches: 0,
+        }
+    }
+
+    /// A row of one record for each byte of `text`, with that byte as its glyph
+    /// and character, its place as its cluster, and a class: marks are m to p,
+    /// L is a ligature, digits have none, and all else is a base. A `+` is a ZWJ
+    /// without a class.
+    fn records(text: &str) -> Vec<Record> {
+        let record = |(place, byte): (usize, u8)| Record {
+            character: byte.into(),
+            cluster: place as u32,
+            advance: 500,
+            glyph: byte.into(),
+            class: match byte {
+                b'm'..=b'p' => MARK,
+                b'L' => LIGATURE,
+                b'0'..=b'9' | b'+' => 0,
+                _ => BASE,
+            },
+            hidden: if byte == b'+' { hidden::ZWJ } else { 0 },
+            history: history::AS_READ | history::INERT,
+            ..Record::default()
+        };
+        text.bytes().enumerate().map(record).collect()
+    }
+
+    /// `records` with the gap before `gap`, of `room` places.
+    fn with_gap<'a>(records: &[Record], gap: Place, room: usize, work: &'a Work) -> Row<'a> {
+        let mut row = Row::new(Gdef::default(), work);
+        for (place, &record) in records.iter().enumerate() {
+            if place == gap {
+                row.records.resize(gap + room, Record::default());
+            }
+            row.push(record);
+        }
+        row.records.resize(records.len() + room, Record::default());
+        (row.gap, row.room) = (gap, room);
+        row
+    }
+
+    fn row<'a>(text: &str, work: &'a Work) -> Row<'a> {
+        with_gap(&records(text), 0, 0, work)
+    }
+
+    fn all(row: &Row) -> Vec<Record> {
+        (0..row.len()).map(|place| row[place]).collect()
+    }
+
+    /// Glyphs with their clusters, and `!` where a break is unsafe.
+    fn shown(row: &Row) -> String {
+        let one = |r: Record| {
+            let flag = if r.is(history::UNSAFE) { "!" } else { "" };
+            format!("{}{}{flag}", char::from(r.glyph as u8), r.cluster)
+        };
+        all(row).into_iter().map(one).collect::<Vec<_>>().join(" ")
+    }
+
+    fn at(place: Place) -> Seen {
+        Seen::At {
+            place,
+            may_pass: false,
+            on: true,
+        }
+    }
 
     #[test]
     fn the_row_lends_what_was_written() {
@@ -87,5 +693,1021 @@ mod tests {
         assert_eq!((row[1].kind, row[1].rank, row[2].kind), (5, 6, 0));
         let syllables = [0, 1, 2].map(|i| (row[i].syllable, row[i].syllable_type));
         assert_eq!(syllables, [(0, 0), (255, 2), (255, 2)]);
+        row.change(1, 9);
+        row.change(2, 9);
+        row.forget_replaced(0..2);
+        assert!(!row[1].is(history::REPLACED) && row[2].is(history::REPLACED));
+        assert_eq!((row.number_ligature(), row.number_ligature()), (1, 2));
+        row.ligatures = u16::MAX;
+        assert_eq!(row.number_ligature(), 1);
+    }
+
+    #[test]
+    fn neighbours_are_the_next_that_the_flags_leave() {
+        let work = Work::of_run(9);
+        let row = row("amLnb", &work);
+        let marks = view(flag::IGNORE_MARKS, 0);
+        // S2.
+        assert_eq!(row.next(0, &marks), at(2));
+        assert_eq!((row.next(2, &marks), row.before(2, &marks)), (at(4), at(0)));
+        assert_eq!(
+            (row.next(4, &marks), row.before(0, &marks)),
+            (Seen::End, Seen::End)
+        );
+        assert_eq!(
+            (row.next(0, &view(0, 0)), row.before(4, &view(0, 0))),
+            (at(1), at(3))
+        );
+        let only_marks = view(flag::IGNORE_BASE_GLYPHS | flag::IGNORE_LIGATURES, 0);
+        assert_eq!(
+            (row.next(3, &only_marks), row.before(3, &only_marks)),
+            (Seen::End, at(1))
+        );
+        // Marks of another attachment class than 7.
+        assert_eq!(row.next(0, &view(7 << 8, 0)), at(2));
+    }
+
+    #[test]
+    fn a_hidden_neighbour_and_one_without_the_feature_are_told_of() {
+        let work = Work::of_run(9);
+        let mut row = row("a+b", &work);
+        row.switch(2, 0, 0b10);
+        let mut view = view(0, hidden::ZWJ);
+        view.switches = 0b10;
+        // S5, S4: the caller decides whether it takes them.
+        let of = |place, may_pass, on| Seen::At {
+            place,
+            may_pass,
+            on,
+        };
+        assert_eq!(row.next(0, &view), of(1, true, false));
+        assert_eq!(row.next(1, &view), of(2, false, true));
+        assert_eq!(row.before(1, &view), of(0, false, false));
+        view.pass = hidden::ZWNJ;
+        assert_eq!(row.next(0, &view), of(1, false, false));
+    }
+
+    #[test]
+    fn a_match_that_keeps_to_syllables_ends_at_the_next_one() {
+        let work = Work::of_run(9);
+        let mut row = row("abmc", &work);
+        row.set_syllable(0..2, 255, 1);
+        row.set_syllable(2..4, 0, 1);
+        // S7: a glyph that is passed over ends it too.
+        let mut view = view(flag::IGNORE_MARKS, 0);
+        assert_eq!((row.next(1, &view), row.before(3, &view)), (at(3), at(1)));
+        view.inside = true;
+        assert_eq!((row.next(0, &view), row.next(1, &view)), (at(1), Seen::End));
+        assert_eq!(
+            (row.before(1, &view), row.before(3, &view)),
+            (at(0), Seen::End)
+        );
+    }
+
+    #[test]
+    fn a_narrowed_row_ends_with_its_stretch() {
+        let work = Work::of_run(9);
+        let mut row = row("abcde", &work);
+        let all = view(0, 0);
+        row.narrow(1..4);
+        assert_eq!(
+            (row.next(3, &all), row.before(1, &all)),
+            (Seen::End, Seen::End)
+        );
+        assert_eq!((row.next(1, &all), row.before(3, &all)), (at(2), at(2)));
+        assert!(row.split(3, b"xyz".map(u16::from).into_iter()));
+        row.delete(2..3);
+        assert_eq!((row.stretch(), row.next(4, &all)), (1..5, Seen::End));
+        // C2 looks at the glyph before the unit.
+        row.delete(1..5);
+        assert_eq!((shown(&row).as_str(), row.stretch()), ("a0 e4", 1..1));
+        row.widen();
+        assert_eq!((row.stretch(), row.next(0, &all)), (0..2, at(1)));
+    }
+
+    /// `row` with the pieces that `numbers` names, `.` for what is none.
+    fn number_pieces(row: &mut Row, numbers: &str) {
+        for (place, number) in numbers.bytes().enumerate() {
+            if number != b'.' {
+                let record = row.record(place);
+                record.history |= history::PIECE;
+                record.home.letter = number - b'0';
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_is_put_on_the_nearest_glyph_that_no_rule_steps_over() {
+        // Text, numbers of pieces, glyphs that the subtable covers beside the
+        // first pieces; the seats that types 4 and 5 find for the last glyph.
+        for (text, pieces, covered, base, ligature) in [
+            // A5: marks and hidden characters, and nothing else.
+            ("abm", "...", "", Some(1), Some(1)),
+            ("anm", "...", "", Some(0), Some(0)),
+            ("a+m", "...", "", Some(0), Some(0)),
+            ("nm", "..", "", None, None),
+            ("m", ".", "", None, None),
+            ("a1m", "...", "", Some(1), Some(1)),
+            // A3: later pieces side by side, and all others.
+            ("xyzm", "012.", "", Some(0), Some(0)),
+            ("xyzm", "012.", "y", Some(1), Some(1)),
+            ("xnym", "0.1.", "", Some(2), Some(0)),
+            ("xnym", "012.", "", Some(2), Some(0)),
+            ("axym", "..1.", "", Some(2), Some(1)),
+            ("xym", ".1.", "", Some(1), Some(0)),
+            // Of a piece that was split again: 0, 0, 1 and 0, 1, 1.
+            ("xyzm", "001.", "", Some(1), Some(1)),
+            ("xyzm", "011.", "", Some(2), Some(0)),
+            // Of a ligature, and at home at its second letter.
+            ("xyzm", "000.", "", Some(2), Some(2)),
+            ("Lxym", ".22.", "", Some(2), Some(0)),
+        ] {
+            let work = Work::of_run(9);
+            let mut row = row(text, &work);
+            number_pieces(&mut row, pieces);
+            let covers = |glyph: u16| covered.bytes().any(|byte| u16::from(byte) == glyph);
+            let mark = row.len() - 1;
+            // The flags count for nothing (A5).
+            for flags in [0, flag::IGNORE_FLAGS] {
+                let view = view(flags, hidden::ZWJ);
+                let seats = [false, true].map(|kind| row.seat(mark, &view, kind, covers));
+                assert_eq!(seats, [base, ligature], "{text} {pieces} {covered}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_glyph_that_may_not_be_stepped_over_is_the_seat() {
+        let work = Work::of_run(9);
+        let mut row = row("a+nm", &work);
+        // S5: under `mark` a ZWJ, but not one that `GDEF` calls a mark.
+        assert_eq!(
+            row.seat(3, &view(0, hidden::OTHER), false, |_| true),
+            Some(1)
+        );
+        assert_eq!(row.seat(3, &view(0, hidden::ZWJ), false, |_| true), Some(0));
+        assert_eq!(
+            row.seat(3, &view(0, hidden::OTHER), false, |_| true),
+            Some(1)
+        );
+        row.edit(0);
+        row.record(1).class = MARK;
+        assert_eq!(
+            row.seat(3, &view(0, hidden::OTHER), false, |_| true),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_glyph_without_the_feature_ends_the_search_for_a_seat() {
+        let work = Work::of_run(9);
+        let mut row = row("xy+nm", &work);
+        number_pieces(&mut row, "01...");
+        let mut view = view(0, hidden::ZWJ);
+        view.switches = 1;
+        row.switch(0, 0, 1);
+        // A5: the later piece ends it, the hidden glyph and the mark don't.
+        assert_eq!(row.seat(4, &view, true, |_| false), None);
+        row.switch(1, 0, 1);
+        assert_eq!(row.seat(4, &view, true, |_| false), Some(0));
+        row.switch(0, 1, 0);
+        assert_eq!(row.seat(4, &view, true, |_| false), None);
+    }
+
+    #[test]
+    fn joining_takes_in_the_clusters_at_both_ends() {
+        let of = |clusters: [u32; 6], places: Range<Place>| {
+            let work = Work::of_run(9);
+            let mut row = row("abcdef", &work);
+            for (place, cluster) in clusters.into_iter().enumerate() {
+                row.record(place).cluster = cluster;
+                row.record(place).history |= history::UNSAFE;
+            }
+            row.one_cluster(places);
+            shown(&row)
+        };
+        // C1 and C3: whose cluster falls loses its flag.
+        assert_eq!(of([0, 1, 2, 2, 2, 3], 1..3), "a0! b1! c1 d1 e1 f3!");
+        assert_eq!(of([3, 2, 2, 2, 1, 0], 3..5), "a3! b1 c1 d1 e1! f0!");
+        // The first has the lowest already, so nothing before it changes.
+        assert_eq!(of([1, 1, 2, 3, 3, 3], 1..4), "a1! b1! c1 d1 e1 f1");
+        assert_eq!(of([0, 1, 1, 1, 1, 2], 2..4), "a0! b1! c1! d1! e1! f2!");
+        assert_eq!(of([0, 1, 2, 3, 4, 5], 2..2), "a0! b1! c2! d3! e4! f5!");
+        // Signs that a script moved lie out of order until it joins them.
+        assert_eq!(of([4, 6, 2, 6, 6, 7], 1..4), "a4! b2 c2! d2 e2 f7!");
+    }
+
+    #[test]
+    fn a_glyph_that_leaves_hands_its_cluster_on() {
+        let of = |clusters: [u32; 5], unsafe_ones: &[Place], places: Range<Place>| {
+            let work = Work::of_run(9);
+            let mut row = row("abcde", &work);
+            for (place, cluster) in clusters.into_iter().enumerate() {
+                row.record(place).cluster = cluster;
+            }
+            for &place in unsafe_ones {
+                row.record(place).history |= history::UNSAFE;
+            }
+            row.delete(places);
+            shown(&row)
+        };
+        // C2: the next one shares it, or the one before has a lower one.
+        assert_eq!(of([0, 1, 1, 2, 3], &[1], 1..2), "a0 c1 d2 e3");
+        assert_eq!(of([0, 1, 2, 3, 4], &[2], 2..3), "a0 b1 d3 e4");
+        // The one before takes it with its flag, and all of its cluster do.
+        assert_eq!(of([4, 3, 3, 2, 1], &[3], 3..4), "a4 b2! c2! e1");
+        assert_eq!(of([4, 3, 3, 2, 1], &[0, 1], 3..4), "a4! b2 c2 e1");
+        assert_eq!(of([4, 3, 2, 1, 1], &[2], 2..4), "a4 b2! e1");
+        assert_eq!(of([4, 3, 2, 1, 0], &[2], 2..4), "a4 b1 e0");
+        // The first one's goes to the next cluster, whose flag goes (C3).
+        assert_eq!(of([0, 1, 1, 2, 3], &[1, 3], 0..1), "b0 c0 d2! e3");
+        assert_eq!(of([4, 3, 2, 1, 0], &[1], 0..1), "b3! c2 d1 e0");
+        assert_eq!(of([0, 1, 2, 2, 3], &[], 0..2), "c0 d0 e3");
+        assert_eq!(of([0, 1, 2, 3, 4], &[], 3..5), "a0 b1 c2");
+        assert_eq!(of([0, 1, 2, 3, 4], &[], 0..5), "");
+    }
+
+    #[test]
+    fn what_a_rule_took_in_is_flagged_but_for_its_lowest_cluster() {
+        let work = Work::of_run(9);
+        let mut row = row("abcd", &work);
+        row.took(1, 2);
+        assert_eq!(shown(&row), "a0 b1 c2! d3");
+        // C5: a pair with a second value names one more, if there is one.
+        row.took(2, 4);
+        assert_eq!(shown(&row), "a0 b1 c2! d3!");
+        row.flag(0..2);
+        assert_eq!(shown(&row), "a0 b1! c2! d3!");
+        row.flag(3..3);
+        assert_eq!(shown(&row), "a0 b1! c2! d3!");
+    }
+
+    /// Glyph 1 is a base, 2 a ligature, 3 a mark of attachment class 7, 4 one of
+    /// 256, and 5 has the class 257.
+    fn gdef(classes: bool) -> Vec<u8> {
+        let glyphs = classes2(&[(1, 1, 1), (2, 2, 2), (3, 4, 3), (5, 5, 257)]);
+        let mut table = Bytes::default();
+        table.u16(1).u16(0).u16(if classes { 12 } else { 0 }).u16(0);
+        table.u16(0).u16(12 + glyphs.len() as u16).bytes(&glyphs);
+        table.bytes(&classes2(&[(3, 3, 7), (4, 4, 256)]));
+        table.0
+    }
+
+    #[test]
+    fn a_replaced_glyph_has_the_class_of_gdef_or_that_of_the_old_one() {
+        let work = Work::of_run(9);
+        let read = Record {
+            cluster: 5,
+            switches: 0b11,
+            advance: 600,
+            sum: -20,
+            glyph: 9,
+            class: MARK,
+            hidden: hidden::ZWJ,
+            kind: 4,
+            history: history::AS_READ | history::INERT | history::CIRCLE | history::UNSAFE,
+            ..Record::default()
+        };
+        for classes in [true, false] {
+            let table = gdef(classes);
+            let gdef = Gdef::parse(&table).expect("a sound table");
+            let mut row = Row::new(gdef, &work);
+            row.push(read);
+            let expected = [
+                (1, BASE, 0),
+                (2, LIGATURE, 0),
+                (3, MARK, 7),
+                (4, MARK, 0),
+                (5, 0, 0),
+            ];
+            for (glyph, class, attachment) in expected {
+                row.change(0, glyph);
+                // G4, G3, G5, S6.
+                let (class, attachment) = if classes {
+                    (class, attachment)
+                } else {
+                    (MARK, 0)
+                };
+                let expected = Record {
+                    advance: UNKNOWN,
+                    sum: 0,
+                    glyph,
+                    class,
+                    attachment,
+                    hidden: 0,
+                    history: history::UNSAFE | history::REPLACED,
+                    ..read
+                };
+                assert_eq!(row[0], expected);
+            }
+            // D4: `morx` leaves a hidden character hidden.
+            *row.record(0) = read;
+            row.set_glyph(0, 1);
+            assert_eq!((row[0].hidden, row[0].glyph), (hidden::ZWJ, 1));
+            assert_eq!(row[0].history, history::UNSAFE);
+        }
+    }
+
+    #[test]
+    fn a_glyph_becomes_pieces_with_numbers_of_their_own() {
+        let work = Work::of_run(9);
+        let mut row = row("aLb", &work);
+        row.record(1).history |= history::UNSAFE | history::FROM_LIGATURE;
+        row.record(1).switches = 0b101;
+        // L1, A3; without classes the pieces of a ligature are bases (G4).
+        assert!(row.split(1, b"xyz".map(u16::from).into_iter()));
+        assert_eq!(shown(&row), "a0 x1! y1! z1! b2");
+        for place in 1..4 {
+            let piece = row[place];
+            assert_eq!(
+                (piece.class, piece.switches, piece.advance),
+                (BASE, 0b101, UNKNOWN)
+            );
+            assert_eq!(
+                piece.home,
+                Home {
+                    letter: place as u8 - 1,
+                    ..Home::default()
+                }
+            );
+            let came =
+                history::FROM_LIGATURE | history::REPLACED | history::PIECE | history::UNSAFE;
+            assert_eq!(piece.history, came);
+        }
+        // A piece's pieces count from 0 anew.
+        assert!(row.split(2, b"vw".map(u16::from).into_iter()));
+        assert_eq!(
+            [1, 2, 3, 4].map(|place| row[place].home.letter),
+            [0, 0, 1, 2]
+        );
+        // One glyph is no piece, and none deletes (R4).
+        assert!(row.split(0, [u16::from(b'c')].into_iter()));
+        assert!(!row[0].is(history::PIECE) && row[0].is(history::REPLACED));
+        assert!(row.split(5, [].into_iter()));
+        assert_eq!(shown(&row), "c0 x1! v1! w1! z1!");
+        // L10: pieces of a ligature, or of what is at home in one, stay that.
+        for home in [(3, 0, 2), (3, 2, 0)] {
+            let (ligature, letter, letters) = home;
+            let home = Home {
+                ligature,
+                letter,
+                letters,
+            };
+            row.set_home(0, home);
+            assert!(row.split(0, b"de".map(u16::from).into_iter()));
+            assert_eq!((row[0].home, row[1].home), (home, home));
+        }
+        // L8: from the 256th on they have the last number.
+        assert!(row.split(0, (0..300).map(|_| 1)));
+        assert_eq!((row[254].home.letter, row[299].home.letter), (2, 2));
+        row.set_home(0, Home::default());
+        assert!(row.split(0, (0..300).map(|_| 1)));
+        assert_eq!(
+            [254, 255, 299].map(|place| row[place].home.letter),
+            [254, 255, 255]
+        );
+    }
+
+    #[test]
+    fn a_ligature_stands_first_and_what_it_stepped_over_follows() {
+        let work = Work::of_run(9);
+        let mut row = row("zfmnigz", &work);
+        row.record(1).history |= history::UNSAFE | history::PIECE | history::SPACE;
+        row.record(4).history |= history::UNSAFE;
+        row.record(1).switches = 0b1;
+        let home = Home {
+            ligature: 1,
+            letter: 0,
+            letters: 3,
+        };
+        row.join(&[1, 4, 5], b'F'.into(), LIGATURE, home);
+        assert_eq!(shown(&row), "z0 F1! m1 n1 z6");
+        let ligature = row[1];
+        assert_eq!(
+            (ligature.home, ligature.class, ligature.switches),
+            (home, LIGATURE, 1)
+        );
+        assert_eq!((ligature.character, ligature.advance), ('f', UNKNOWN));
+        // G5: ligating ends a piece and the width of a missing space.
+        let came = history::UNSAFE | history::REPLACED | history::FROM_LIGATURE;
+        assert_eq!(ligature.history, came);
+        // The rest is as it was.
+        assert_eq!((row[2].home, row[2].advance), (Home::default(), 500));
+    }
+
+    #[test]
+    fn a_missing_space_keeps_its_width_until_it_ligates() {
+        let work = Work::of_run(9);
+        let mut row = row("sb", &work);
+        row.record(0).history = history::SPACE;
+        row.change(0, 1);
+        assert_eq!(row[0].advance, 500);
+        assert!(row.split(0, [2, 3].into_iter()));
+        assert_eq!((row[0].advance, row[1].advance), (500, 500));
+        row.join(&[1, 2], 4, LIGATURE, Home::default());
+        assert_eq!((row[0].advance, row[1].advance), (500, UNKNOWN));
+    }
+
+    #[test]
+    fn an_inserted_circle_goes_with_the_first_glyph() {
+        let work = Work::of_run(9);
+        let mut row = row("arb", &work);
+        row.switch(1, 0, 0b11);
+        row.set_syllable(1..3, 7, 2);
+        row.flag(0..2);
+        // Behind a repha.
+        assert!(row.insert_circle(2, 1, b'o'.into()));
+        assert_eq!(shown(&row), "a0 r1! o1! b2");
+        let circle = row[2];
+        assert_eq!((circle.class, circle.switches), (0, 0b11));
+        assert_eq!((circle.syllable, circle.syllable_type), (7, 2));
+        assert_eq!((circle.character, circle.advance), ('\u{25CC}', UNKNOWN));
+        assert!(circle.is(history::CIRCLE) && !circle.is(history::AS_READ));
+        // A lookup that replaces it makes it an ordinary glyph.
+        row.change(2, 1);
+        assert!(!row[2].is(history::CIRCLE));
+    }
+
+    #[test]
+    fn inserted_glyphs_are_copies_of_the_one_beside_them() {
+        let work = Work::of_run(9);
+        let mut row = row("a+b", &work);
+        assert!(row.insert(1, 1, b"xy".map(u16::from).into_iter()));
+        assert!(row.insert(1, 0, b"z".map(u16::from).into_iter()));
+        assert!(row.insert(0, 0, [].into_iter()));
+        assert_eq!(shown(&row), "a0 z0 x1 y1 +1 b2");
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|place| row[place].hidden),
+            [0, 0, 1, 1, 1]
+        );
+        assert_eq!(
+            (row[1].character, row[1].class, row[1].advance),
+            ('a', BASE, UNKNOWN)
+        );
+    }
+
+    #[test]
+    fn a_script_sorts_by_rank_and_moves_across_clusters() {
+        let work = Work::of_run(9);
+        let mut row = row("abcdef", &work);
+        for (place, rank) in [1, 3, 2, 1, 2, 0].into_iter().enumerate() {
+            row.set_kind(place, 0, rank);
+        }
+        row.arrange(0..5);
+        assert_eq!(shown(&row), "a0 d3 c2 e4 b1 f5");
+        row.one_cluster(0..5);
+        row.rotate(1..3, 0);
+        row.rotate(1..3, 2);
+        row.rotate(4..6, 1);
+        assert_eq!(shown(&row), "a0 d0 c0 e0 f0 b0");
+        let mut row = self::row("abcdef", &work);
+        row.rotate(1..5, 3);
+        assert_eq!(shown(&row), "a0 e1 b1 c1 d1 f5");
+    }
+
+    #[test]
+    fn a_row_turns_whole_or_by_its_clusters() {
+        let work = Work::of_run(9);
+        let mut row = with_gap(&records("ambnoc"), 2, 3, &work);
+        for (place, cluster) in [0, 0, 2, 2, 2, 5].into_iter().enumerate() {
+            row.record(place).cluster = cluster;
+        }
+        row.turn_clusters();
+        assert_eq!(shown(&row), "c5 b2 n2 o2 a0 m0");
+        row.turn();
+        assert_eq!(shown(&row), "m0 a0 o2 n2 b2 c5");
+    }
+
+    #[test]
+    fn an_edit_past_the_limit_changes_nothing() {
+        // 10.400 glyphs for one character.
+        let work = Work::of_run(1);
+        let mut row = row("ab", &work);
+        assert!(row.split(0, (0..10_399).map(|_| 1)));
+        let before = all(&row);
+        assert_eq!(before.len(), 10_400);
+        assert!(!row.split(5, [1, 2].into_iter()));
+        assert!(work.spent());
+        // Nothing grows any more, but what ends a run goes on (W3).
+        assert!(!row.insert_circle(0, 0, 1));
+        assert!(!row.insert(0, 0, [7].into_iter()));
+        assert!(!row.split(0, [1, 2].into_iter()));
+        assert_eq!(all(&row), before);
+        row.change(0, 3);
+        row.delete(1..10_400);
+        assert_eq!((row.len(), row[0].glyph), (1, 3));
+    }
+
+    /// The row by the words of the specification: a plain vector.
+    #[derive(Clone)]
+    struct Slow(Vec<Record>);
+
+    impl Slow {
+        fn lowest(&self, places: Range<Place>) -> u32 {
+            let clusters = self.0[places].iter().map(|record| record.cluster);
+            clusters.min().expect("a glyph")
+        }
+
+        /// Gives `cluster` to `place` and all glyphs beside it, on either side,
+        /// that share its own.
+        fn fall(&mut self, place: Place, cluster: u32) {
+            let old = self.0[place].cluster;
+            if cluster < old {
+                self.0[place].cluster = cluster;
+                self.0[place].history &= !history::UNSAFE;
+                for beside in [place.wrapping_sub(1), place + 1] {
+                    if self
+                        .0
+                        .get(beside)
+                        .is_some_and(|record| record.cluster == old)
+                    {
+                        self.fall(beside, cluster);
+                    }
+                }
+            }
+        }
+
+        fn one_cluster(&mut self, places: Range<Place>) {
+            if !places.is_empty() {
+                let lowest = self.lowest(places.clone());
+                self.fall(places.start, lowest);
+                self.fall(places.end - 1, lowest);
+                for record in &mut self.0[places] {
+                    if record.cluster > lowest {
+                        record.cluster = lowest;
+                        record.history &= !history::UNSAFE;
+                    }
+                }
+            }
+        }
+
+        fn flag(&mut self, places: Range<Place>) {
+            for place in places.clone() {
+                if self.0[place].cluster != self.lowest(places.clone()) {
+                    self.0[place].history |= history::UNSAFE;
+                }
+            }
+        }
+
+        fn delete(&mut self, places: Range<Place>) {
+            for _ in places.clone() {
+                let gone = self.0.remove(places.start);
+                let next = self.0.get(places.start).map(|record| record.cluster);
+                if next == Some(gone.cluster) {
+                    continue;
+                }
+                if places.start == 0 && next.is_some() {
+                    self.fall(0, gone.cluster);
+                } else if places.start > 0 {
+                    let before = self.0[places.start - 1].cluster;
+                    let staying = self.0[..places.start].iter_mut().rev();
+                    for record in staying.take_while(|record| record.cluster == before) {
+                        if gone.cluster < before {
+                            record.cluster = gone.cluster;
+                            record.history &= !history::UNSAFE;
+                            record.history |= gone.history & history::UNSAFE;
+                        }
+                    }
+                }
+            }
+        }
+
+        fn replaced(old: Record, glyph: u16, came: u8, ended: u8) -> Record {
+            let ended = ended | history::AS_READ | history::INERT | history::CIRCLE;
+            Record {
+                glyph,
+                hidden: 0,
+                sum: 0,
+                advance: if old.is(history::SPACE) {
+                    old.advance
+                } else {
+                    UNKNOWN
+                },
+                history: old.history & !ended | came | history::REPLACED,
+                ..old
+            }
+        }
+
+        fn split(&mut self, place: Place, glyphs: &[u16]) {
+            if glyphs.is_empty() {
+                return self.delete(place..place + 1);
+            }
+            let old = self.0.remove(place);
+            for (number, &glyph) in glyphs.iter().enumerate().rev() {
+                let mut piece = Slow::replaced(old, glyph, 0, 0);
+                if glyphs.len() > 1 {
+                    piece.history |= history::PIECE;
+                    if old.home.ligature == 0 {
+                        piece.home = Home {
+                            letter: number as u8,
+                            ..Home::default()
+                        };
+                    }
+                    if old.class == LIGATURE {
+                        piece.class = BASE;
+                    }
+                }
+                self.0.insert(place, piece);
+            }
+        }
+
+        fn join(&mut self, taken: &[Place], glyph: u16, class: u8, home: Home) {
+            self.one_cluster(taken[0]..taken[taken.len() - 1] + 1);
+            let ended = history::PIECE | history::SPACE;
+            let ligature = Slow::replaced(self.0[taken[0]], glyph, history::FROM_LIGATURE, ended);
+            self.0[taken[0]] = Record {
+                class,
+                home,
+                advance: UNKNOWN,
+                ..ligature
+            };
+            for &place in taken[1..].iter().rev() {
+                self.0.remove(place);
+            }
+        }
+
+        /// The first glyph of `places` that isn't passed over.
+        fn seen(&self, from: Place, view: &View, places: impl Iterator<Item = Place>) -> Seen {
+            for place in places {
+                let record = &self.0[place];
+                if view.inside && record.syllable != self.0[from].syllable {
+                    return Seen::End;
+                }
+                if !view.passes(record) {
+                    let (may_pass, on) = (view.may_pass(record), view.is_on(record));
+                    return Seen::At {
+                        place,
+                        may_pass,
+                        on,
+                    };
+                }
+            }
+            Seen::End
+        }
+
+        fn seat(
+            &self,
+            places: Range<Place>,
+            view: &View,
+            to_ligature: bool,
+            covers: impl Fn(u16) -> bool,
+        ) -> Option<Place> {
+            for place in places.rev() {
+                let record = &self.0[place];
+                if record.is_mark() || view.may_pass(record) {
+                    continue;
+                }
+                if !view.is_on(record) {
+                    return None;
+                }
+                let number =
+                    |record: &Record| record.is(history::PIECE).then_some(record.home.letter);
+                let later = number(record).filter(|&number| number > 0 && !covers(record.glyph));
+                let before = place
+                    .checked_sub(1)
+                    .filter(|&before| !self.0[before].is_mark())
+                    .and_then(|before| number(&self.0[before]));
+                match later {
+                    Some(_) if to_ligature => {}
+                    Some(number) if before == Some(number - 1) => {}
+                    _ => return Some(place),
+                }
+            }
+            None
+        }
+    }
+
+    /// All rows of `length` numbers below `below`.
+    fn numbers(length: usize, below: u32) -> impl Iterator<Item = Vec<u32>> {
+        (0..below.pow(length as u32)).map(move |mut n| {
+            let mut digit = || (n % below, n /= below).0;
+            (0..length).map(|_| digit()).collect()
+        })
+    }
+
+    /// All ranges of `0..length`, the empty ones too.
+    fn ranges(length: usize) -> impl Iterator<Item = Range<Place>> {
+        (0..=length).flat_map(move |start| (start..=length).map(move |end| start..end))
+    }
+
+    #[test]
+    fn edits_of_all_short_rows_equal_those_of_a_plain_vector() {
+        let home = Home {
+            ligature: 1,
+            letter: 0,
+            letters: 2,
+        };
+        for length in 1..=4 {
+            for (clusters, flags) in
+                numbers(length, 3).flat_map(|c| (0..1 << length).map(move |f| (c.clone(), f)))
+            {
+                let mut records = records(&"aLmb"[..length]);
+                for (place, record) in records.iter_mut().enumerate() {
+                    record.cluster = clusters[place];
+                    record.history |= if flags >> place & 1 == 0 {
+                        0
+                    } else {
+                        history::UNSAFE
+                    };
+                }
+                let ordered = clusters.is_sorted() || clusters.iter().rev().is_sorted();
+                let check = |edit: &dyn Fn(&mut Row), slow: &dyn Fn(&mut Slow)| {
+                    let mut expected = Slow(records.clone());
+                    slow(&mut expected);
+                    for (gap, room) in (0..=length).flat_map(|gap| [(gap, 0), (gap, 2)]) {
+                        let work = Work::of_run(9);
+                        let mut row = with_gap(&records, gap, room, &work);
+                        edit(&mut row);
+                        assert_eq!(all(&row), expected.0, "{records:?}, gap {gap}, {room}");
+                        assert_eq!(row.stretch(), 0..row.len());
+                    }
+                };
+                for places in ranges(length) {
+                    let of = || places.clone();
+                    check(&|row| row.one_cluster(of()), &|slow| slow.one_cluster(of()));
+                    check(&|row| row.flag(of()), &|slow| slow.flag(of()));
+                    if ordered || places.len() == 1 {
+                        check(&|row| row.delete(of()), &|slow| slow.delete(of()));
+                    }
+                }
+                for place in 0..length {
+                    for glyphs in [&[][..], &[7], &[7, 8], &[7, 8, 9, 7]] {
+                        check(
+                            &|row| assert!(row.split(place, glyphs.iter().copied())),
+                            &|slow| slow.split(place, glyphs),
+                        );
+                    }
+                }
+                for taken in 0u32..1 << length {
+                    let taken: Vec<Place> = (0..length).filter(|i| taken >> i & 1 != 0).collect();
+                    if taken.len() > 1 {
+                        check(&|row| row.join(&taken, 7, LIGATURE, home), &|slow| {
+                            slow.join(&taken, 7, LIGATURE, home)
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// A xorshift generator.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+
+        /// One of `bits`, or none half of the time.
+        fn bit(&mut self, bits: &[u8]) -> u8 {
+            let at = self.below(2 * bits.len());
+            bits.get(at).copied().unwrap_or(0)
+        }
+
+        fn range(&mut self, length: usize, longest: usize) -> Range<Place> {
+            let start = self.below(length + 1);
+            start..length.min(start + self.below(longest + 1))
+        }
+
+        fn record(&mut self, cluster: usize) -> Record {
+            Record {
+                cluster: cluster as u32,
+                switches: 1 << self.below(2),
+                advance: 500,
+                glyph: self.below(9) as u16,
+                class: self.bit(&[BASE, LIGATURE, MARK, MARK, MARK]),
+                hidden: self.bit(&[hidden::ZWJ, hidden::OTHER, 0, 0, 0]),
+                rank: self.below(4) as u8,
+                syllable: (cluster / 8) as u8,
+                history: self.bit(&[history::PIECE]) | self.bit(&[history::UNSAFE, history::SPACE]),
+                home: Home {
+                    letter: self.below(3) as u8,
+                    ..Home::default()
+                },
+                ..Record::default()
+            }
+        }
+    }
+
+    #[test]
+    fn random_edits_of_long_rows_equal_those_of_a_plain_vector() {
+        for seed in 1..=40 {
+            let mut random = Random(0x9E37_79B9_7F4A_7C15 ^ seed);
+            let work = Work::of_run(10_000);
+            let mut row = Row::new(Gdef::default(), &work);
+            let mut cluster = 0;
+            for place in 0..200 {
+                cluster += random.below(3) / 2;
+                let falls = seed % 2 == 0;
+                row.push(random.record(if falls { 200 - cluster } else { cluster }));
+                assert_eq!(row.len(), place + 1);
+            }
+            let mut slow = Slow(all(&row));
+            // Where each round's edits and marks are, so that they go through
+            // the row as a pass does.
+            let mut place = 0;
+            for _ in 0..600 {
+                place = if place + 1 < row.len() {
+                    place + random.below(4)
+                } else {
+                    0
+                };
+                place = place.min(row.len() - 1);
+                let near = place..row.len().min(place + 1 + random.below(6));
+                let glyphs: Vec<u16> = (0..random.below(4) as u16).collect();
+                match random.below(14) {
+                    0 => {
+                        row.one_cluster(near.clone());
+                        slow.one_cluster(near);
+                    }
+                    1 | 2 => {
+                        // Marks of one letter, or a range that grows.
+                        for end in near.clone() {
+                            row.took(near.start, end + 1);
+                            slow.flag(near.start..slow.0.len().min(end + 2));
+                        }
+                    }
+                    3 => {
+                        assert!(row.split(place, glyphs.iter().copied()));
+                        slow.split(place, &glyphs);
+                    }
+                    4 if near.len() > 1 => {
+                        let mut taken = vec![place];
+                        taken.extend((place + 1..near.end - 1).filter(|_| random.below(2) == 0));
+                        taken.push(near.end - 1);
+                        row.join(&taken, 5, MARK, Home::default());
+                        slow.join(&taken, 5, MARK, Home::default());
+                    }
+                    5 => {
+                        row.delete(near.clone());
+                        slow.delete(near);
+                    }
+                    6 => {
+                        row.change(place, 8);
+                        slow.split(place, &[8]);
+                    }
+                    7 => {
+                        assert!(row.insert(place, place, glyphs.iter().copied()));
+                        for &glyph in glyphs.iter().rev() {
+                            let mut copy = Slow::replaced(slow.0[place], glyph, 0, 0);
+                            copy.history &= !history::REPLACED;
+                            copy.history |= slow.0[place].history & history::REPLACED;
+                            copy.hidden = slow.0[place].hidden;
+                            slow.0.insert(place, copy);
+                        }
+                    }
+                    8 => {
+                        row.one_cluster(near.clone());
+                        slow.one_cluster(near.clone());
+                        row.arrange(near.clone());
+                        slow.0[near].sort_by_key(|record| record.rank);
+                    }
+                    9 => {
+                        let count = random.below(near.len() + 1);
+                        row.rotate(near.clone(), count);
+                        if count > 0 && count < near.len() {
+                            slow.one_cluster(near.clone());
+                        }
+                        slow.0[near].rotate_left(count);
+                    }
+                    _ => {
+                        let mut view = view(random.below(16) as u16, random.below(16) as u8);
+                        view.inside = random.below(2) == 0;
+                        view.switches = random.below(4) as u32;
+                        let stretch = place - random.below(place + 1)..near.end;
+                        row.narrow(stretch.clone());
+                        let before = slow.seen(place, &view, (stretch.start..place).rev());
+                        assert_eq!(row.before(place, &view), before);
+                        let next = slow.seen(place, &view, place + 1..stretch.end);
+                        assert_eq!(row.next(place, &view), next);
+                        for mark in near {
+                            for kind in [false, true] {
+                                let covers = |glyph| glyph == 3;
+                                let seat = slow.seat(stretch.start..mark, &view, kind, covers);
+                                assert_eq!(row.seat(mark, &view, kind, covers), seat);
+                            }
+                        }
+                        row.widen();
+                    }
+                }
+                assert_eq!(all(&row), slow.0);
+                for record in slow.0.len()..100 {
+                    row.push(slow.0[record % 7]);
+                    slow.0.push(slow.0[record % 7]);
+                }
+            }
+        }
+    }
+
+    /// Works at a place and gives the next one.
+    type Edit<'e> = &'e dyn Fn(&mut Row, Place) -> Place;
+
+    /// The work of a pass over `records` for each glyph it went through or made.
+    fn cost(records: &[Record], edit: Edit) -> f64 {
+        let work = Work::of_run(records.len());
+        let mut row = with_gap(records, 0, 0, &work);
+        let (before, mut place) = (work.left(), 0);
+        while place < row.len() {
+            place = edit(&mut row, place);
+        }
+        let glyphs = records.len() + row.len();
+        (before - work.left()) as f64 / 16.0 / glyphs as f64
+    }
+
+    #[test]
+    fn a_pass_costs_no_more_a_glyph_in_a_long_row() {
+        let rising = records(&"ab".repeat(5000));
+        let falling = |mut records: Vec<Record>| {
+            let last = records.len() as u32 - 1;
+            records
+                .iter_mut()
+                .for_each(|r| r.cluster = last - r.cluster);
+            records
+        };
+        let edits: [Edit; 5] = [
+            &|row, place| {
+                row.change(place, 1);
+                place + 1
+            },
+            &|row, place| {
+                assert!(row.split(place, [1, 2, 3].into_iter()));
+                place + 3
+            },
+            &|row, place| {
+                row.join(&[place, place + 1], 1, LIGATURE, Home::default());
+                place + 1
+            },
+            &|row, place| {
+                row.delete(place..place + 1);
+                place + 1
+            },
+            // A ligature, two pieces and a deleted glyph in turn.
+            &|row, place| {
+                assert!(row.split(place, [1, 2].into_iter()));
+                if place + 3 < row.len() {
+                    row.join(&[place + 1, place + 2], 1, LIGATURE, Home::default());
+                    row.delete(place + 2..place + 3);
+                }
+                place + 2
+            },
+        ];
+        for (at, edit) in edits.into_iter().enumerate() {
+            assert!(
+                cost(&rising, edit) < 6.0,
+                "edit {at}: {}",
+                cost(&rising, edit)
+            );
+            assert!(cost(&falling(rising.clone()), edit) < 6.0, "edit {at}");
+        }
+        // A cluster that grows by a glyph at a time, at its end or its start.
+        let falling = falling(rising.clone());
+        let end = cost(&rising, &|row, place| {
+            row.one_cluster(place..row.len().min(place + 2));
+            place + 1
+        });
+        let start = cost(&falling, &|row, place| {
+            let last = row.len() - place;
+            row.one_cluster(last.saturating_sub(2)..last);
+            place + 1
+        });
+        // A row that nothing stays of but its first glyph, whose cluster falls.
+        let shrink = cost(&falling, &|row, place| {
+            row.delete(place + 1..row.len());
+            place + 1
+        });
+        assert!(end.max(start).max(shrink) < 6.0, "{end} {start} {shrink}");
+    }
+
+    #[test]
+    fn many_marks_on_one_letter_cost_the_same_each() {
+        // Marks with a cluster of their own, and ones in that of a joiner.
+        let own = records(&("a".to_owned() + &"n".repeat(10_000)));
+        let mut joined = records(&("a+".to_owned() + &"n".repeat(10_000)));
+        joined[2..].iter_mut().for_each(|record| record.cluster = 1);
+        let mut falling = own.clone();
+        falling
+            .iter_mut()
+            .for_each(|r| r.cluster = 10_000 - r.cluster);
+        for records in [own, joined, falling] {
+            let last = records.len() - 1;
+            let view = view(0, hidden::ZWJ);
+            let cost = cost(&records, &|row, place| {
+                if place > 1 {
+                    // Two subtables, of which the second has the letter.
+                    let seats = [false, true].map(|kind| row.seat(place, &view, kind, |_| false));
+                    assert_eq!(seats, [Some(0); 2]);
+                    row.took(0, place);
+                }
+                if place == last {
+                    let flagged = all(row).iter().filter(|r| r.is(history::UNSAFE)).count();
+                    assert!(flagged >= last - 1);
+                }
+                place + 1
+            });
+            assert!(cost < 3.0, "{cost}");
+        }
     }
 }

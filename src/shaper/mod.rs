@@ -174,7 +174,7 @@ mod history {
     /// A lookup of `GSUB` replaced it, since a script last cleared this.
     pub const REPLACED: u8 = 1 << 1;
     /// It came from a ligature of two or more parts (G5).
-    pub const LIGATED: u8 = 1 << 2;
+    pub const FROM_LIGATURE: u8 = 1 << 2;
     /// It came from one glyph that became several (G5).
     pub const PIECE: u8 = 1 << 3;
     /// A break before it is unsafe.

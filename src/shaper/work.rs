@@ -64,6 +64,12 @@ impl Work {
     pub fn spent(&self) -> bool {
         self.left.get() == 0
     }
+
+    /// The sixteenths left, for tests of what a pass costs.
+    #[cfg(test)]
+    pub fn left(&self) -> u64 {
+        self.left.get()
+    }
 }
 
 #[cfg(test)]
