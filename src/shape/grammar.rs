@@ -211,10 +211,13 @@ impl Automaton {
     }
 }
 
-/// The automata of a shaper's kinds of syllable.
+/// The automata of a shaper's kinds of syllable, at most 32.
 pub struct Machine {
     /// Each kind's value and automaton, in order of preference.
     kinds: Vec<(u8, Automaton)>,
+    /// The kinds a syllable starting with each category may be of, by the
+    /// category's value: a bit for each, by its place in `kinds`.
+    starts: [u32; 64],
     /// The kind of a character no grammar matches.
     other: u8,
     loops: u64,
@@ -225,11 +228,21 @@ impl Machine {
     /// kind of a character that none matches. O(Σ s × g) for grammars of
     /// s states and g parts.
     pub fn new(kinds: &[(u8, Grammar)], other: u8, loops: u64) -> Machine {
+        let kinds: Vec<(u8, Automaton)> = kinds
+            .iter()
+            .map(|(kind, grammar)| (*kind, Automaton::new(grammar)))
+            .collect();
+        let mut starts = [0; 64];
+        for (category, starts) in starts.iter_mut().enumerate() {
+            for (place, (_, automaton)) in kinds.iter().enumerate() {
+                if automaton.first & automaton.takes[category] != 0 {
+                    *starts |= 1 << place;
+                }
+            }
+        }
         Machine {
-            kinds: kinds
-                .iter()
-                .map(|(kind, grammar)| (*kind, Automaton::new(grammar)))
-                .collect(),
+            kinds,
+            starts,
             other,
             loops,
         }
@@ -247,15 +260,18 @@ impl Machine {
                 p
             };
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(count);
         let mut at = 0;
         while at < count {
             let mut best = None;
-            for (kind, automaton) in &self.kinds {
+            let mut starts = self.starts[usize::from(categories[at])];
+            while starts != 0 {
+                let (kind, automaton) = &self.kinds[starts.trailing_zeros() as usize];
                 let end = automaton.longest(categories, self.loops, &after_loops, at);
                 if end > best.map(|(end, _)| end) {
                     best = end.map(|end| (end, *kind));
                 }
+                starts &= starts - 1;
             }
             let (end, kind) = best.unwrap_or((at + 1, self.other));
             out.push((end, kind));

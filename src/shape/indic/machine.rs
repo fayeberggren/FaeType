@@ -170,15 +170,10 @@ fn machine() -> &'static Machine {
     })
 }
 
-/// The syllables of `categories`: each one's end and kind, in order,
-/// covering every position. O(n).
-pub fn syllables(categories: &[Category]) -> Vec<(usize, Kind)> {
-    let values: Vec<u8> = categories.iter().map(|&category| category as u8).collect();
-    machine()
-        .syllables(&values)
-        .into_iter()
-        .map(|(end, kind)| (end, Kind::from_u8(kind)))
-        .collect()
+/// The syllables of `categories`, values of [`Category`]: each one's end
+/// and [`Kind`], in order, covering every position. O(n).
+pub fn syllables(categories: &[u8]) -> Vec<(usize, u8)> {
+    machine().syllables(categories)
 }
 
 #[cfg(test)]
@@ -186,7 +181,11 @@ mod tests {
     use super::*;
 
     fn kinds(categories: &[Category]) -> Vec<(usize, Kind)> {
-        syllables(categories)
+        let values: Vec<u8> = categories.iter().map(|&category| category as u8).collect();
+        let found = syllables(&values).into_iter();
+        found
+            .map(|(end, kind)| (end, Kind::from_u8(kind)))
+            .collect()
     }
 
     #[test]

@@ -314,12 +314,8 @@ pub fn setup_masks(buffer: &mut Buffer) {
 /// Finds the run's syllables and marks each unsafe to break inside: the
 /// first pause, before any lookup of the shaper's. O(n).
 pub fn setup_syllables(buffer: &mut Buffer) {
-    let categories: Vec<Category> = buffer.info.iter().map(category).collect();
-    let syllables: Vec<(usize, u8)> = machine::syllables(&categories)
-        .into_iter()
-        .map(|(end, kind)| (end, kind as u8))
-        .collect();
-    syllable::setup(buffer, 0, &syllables);
+    let categories: Vec<u8> = buffer.info.iter().map(|i| category(i) as u8).collect();
+    syllable::setup(buffer, 0, &machine::syllables(&categories));
 }
 
 /// The position a consonant's forms give it: below the base when the

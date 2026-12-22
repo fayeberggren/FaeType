@@ -456,14 +456,14 @@ fn gsub_script(face: &Face, script: Script, language: &str) -> Option<Tag> {
 /// Whether `input` starts with a broken cluster of the Indic shaper's
 /// syllables, which takes a dotted circle wherever it stands. O(input).
 fn starts_broken_cluster(input: &[u32]) -> bool {
-    let categories: Vec<category::Category> = input
+    let categories: Vec<u8> = input
         .iter()
         .filter_map(|&u| char::from_u32(u))
-        .map(|c| category::properties(c).0)
+        .map(|c| category::properties(c).0 as u8)
         .collect();
     machine::syllables(&categories)
         .first()
-        .is_some_and(|&(_, kind)| kind == machine::Kind::Broken)
+        .is_some_and(|&(_, kind)| kind == machine::Kind::Broken as u8)
 }
 
 /// How a line ended.
