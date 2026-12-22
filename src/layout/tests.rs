@@ -1267,3 +1267,42 @@ fn grapheme_clusters_stay_whole() {
     }
     assert!(checked > 10_000, "{checked}");
 }
+
+#[test]
+fn every_size_gives_finite_positions() {
+    let [mono, ..] = faces();
+    let text = "ab \u{5d0}\u{5d1} cd ef\ngh";
+    let sizes = [1e4, 65_535.0, 1e6, 1e30, 1e37, f32::MAX];
+    let widths = [0.0, 1e6, f32::MAX, f32::INFINITY];
+    let aligns = [Align::Start, Align::Center, Align::End, Align::Justify];
+    for size in sizes {
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: style(&[&mono], size),
+        }];
+        for width in widths {
+            for align in aligns {
+                for max_lines in [None, NonZeroUsize::new(2)] {
+                    let layout = ParagraphLayout::new(text, &spans, width, None, max_lines, align);
+                    let mut values = vec![layout.width(), layout.height()];
+                    for line in layout.lines() {
+                        values.extend([line.x, line.width, line.content_width()]);
+                        values.extend([line.top, line.baseline, line.height()]);
+                        for run in layout.runs(line) {
+                            assert!(run.size <= 65_535.0);
+                            values.extend(run.glyphs().flat_map(|g| [g.x, g.y, g.advance]));
+                        }
+                    }
+                    for offset in 0..=text.len() {
+                        let affinity = Affinity::Downstream;
+                        values.push(layout.caret(Cursor { offset, affinity }).primary.x);
+                    }
+                    assert!(
+                        values.iter().all(|value| value.is_finite()),
+                        "{size} {width} {align:?}: {values:?}"
+                    );
+                }
+            }
+        }
+    }
+}

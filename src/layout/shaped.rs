@@ -240,11 +240,12 @@ pub(super) fn opens(cluster: &Cluster, next: &Cluster) -> bool {
     cluster.separator || cluster.block || next.block
 }
 
-/// The pixels per em of `style`: its size, or 0 when that is negative or
-/// not finite. O(1).
+/// The pixels per em of `style`: its size, up to [`u16::MAX`], the most a
+/// font's tables can be asked for, which keeps every position finite; 0
+/// when it is negative or not finite. O(1).
 pub(super) fn pixels(style: &Style) -> f32 {
     if style.size.is_finite() && style.size > 0.0 {
-        style.size
+        style.size.min(f32::from(u16::MAX))
     } else {
         0.0
     }
@@ -280,7 +281,7 @@ pub(super) fn shape_range(
         } else {
             Direction::LeftToRight
         },
-        size: size.round().min(f32::from(u16::MAX)) as u16,
+        size: size.round() as u16,
     };
     let features: Vec<Feature> = style
         .features
@@ -327,7 +328,7 @@ pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped
         } else {
             Direction::LeftToRight
         },
-        size: size.round().min(f32::from(u16::MAX)) as u16,
+        size: size.round() as u16,
     };
     let shaped = shape::shape(face, &run, &[]);
     let scale = size / f32::from(shaped.units_per_em.max(1));

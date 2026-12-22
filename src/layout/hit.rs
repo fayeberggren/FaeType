@@ -58,7 +58,7 @@ fn lig_carets(face: &FaceInstance, glyph: u16, size: f32) -> Option<Vec<f32>> {
     let data = face.face();
     let range = data.layout().gdef.clone()?;
     let gdef = Gdef::parse(data.font().data().get(range)?).ok()?;
-    let ppem = size.round().min(f32::from(u16::MAX)) as u16;
+    let ppem = size.round() as u16;
     gdef.lig_carets(glyph, ppem, data.units_per_em(), face.layout_scalars())
 }
 

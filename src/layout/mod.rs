@@ -49,7 +49,8 @@ pub struct Style {
     /// A fallback chain of face instances, or a family list that
     /// discovery resolves to one.
     pub faces: Faces,
-    /// Pixels per em; a negative or non-finite size lays out as 0.
+    /// Pixels per em; a size over 65.535 lays out as 65.535, a negative or
+    /// non-finite one as 0.
     pub size: f32,
     /// Features for the whole span; their ranges are ignored.
     pub features: Vec<Feature>,
