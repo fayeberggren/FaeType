@@ -187,19 +187,21 @@ fn unit(value: f32, scale: f32) -> i32 {
 
 impl Path {
     /// The polygons `contours`, each closed from its last point back to its
-    /// first; `overlap` sets the overlap flag. O(p) for p points.
+    /// first, a NaN coordinate taken as 0; `overlap` sets the overlap flag.
+    /// O(p) for p points.
     pub fn new(contours: &[Vec<[f32; 2]>], overlap: bool) -> Path {
         let mut points = Vec::with_capacity(contours.iter().map(Vec::len).sum());
         let mut ends = Vec::with_capacity(contours.len());
         for contour in contours {
-            points.extend_from_slice(contour);
+            let number = |v: f32| if v.is_nan() { 0.0 } else { v };
+            points.extend(contour.iter().map(|p| p.map(number)));
             ends.push(points.len());
         }
         Path::from_contours(points, ends, overlap)
     }
 
     /// [`Path::new`] of the contours of `points` ending at each of `ends`
-    /// in turn. O(p) for p points.
+    /// in turn, none of whose coordinates is NaN. O(p) for p points.
     pub(crate) fn from_contours(points: Vec<[f32; 2]>, ends: Vec<usize>, overlap: bool) -> Path {
         let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         // FNV-1a over the points' bits, the contour ends, and the flag.
@@ -3126,6 +3128,19 @@ pub mod tests {
             assert_eq!((raster.x, raster.width, raster.height), (-8_388_608, 0, 10));
             let mut lines = Vec::new();
             assert!(path.lines(1.0, 16.0, false, &mut lines, &mut Tiling::default()));
+        }
+    }
+
+    #[test]
+    fn takes_a_nan_coordinate_of_a_path_as_0() {
+        for (x, supersample) in [(3e6, true), (-9e6, false)] {
+            let path =
+                |last: f32| Path::new(&[vec![[x, 0.0], [x + 10.0, 0.0], [last, 10.0]]], false);
+            assert_eq!(path(f32::NAN), path(0.0));
+            // The path spans more pixels than a raster may.
+            let mut lines = Vec::new();
+            let tiling = &mut Tiling::default();
+            assert!(!path(f32::NAN).lines(1.0, 16.0, supersample, &mut lines, tiling));
         }
     }
 
