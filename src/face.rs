@@ -779,6 +779,11 @@ pub const MAX_FLATTENED: usize = 1 << 21;
 /// drain, or work already under way, can then add.
 pub const MAX_STRAIN: u64 = 1 << 30;
 
+/// The fill work that a refused fill counts for each of its lines in each
+/// row of tiles ([`Tiling::hits`]), which counting it takes at most 206
+/// instructions for.
+const COUNTED: u64 = 64;
+
 /// What a face's strains meter ([`Face::strain`]), each in units of about 4
 /// instructions: a raster's of about 3,5, a picture's of 2,6, and an
 /// image's of at most 5.
@@ -835,7 +840,8 @@ pub struct RasterWork {
     pub overlap: u64,
     /// Its grid fitting's work under [`Mode::Light`] ([`fit::fit`]).
     pub fitted: u64,
-    /// Its fill work ([`RasterWork::max_fill`]).
+    /// Its fill work ([`RasterWork::max_fill`]), or for a fill past its
+    /// limit, which is not made, what counting it took.
     pub fill: u64,
 }
 
@@ -2007,8 +2013,9 @@ impl FaceInstance {
     /// an error when filling them would pass [`RasterWork::max_fill`], or
     /// walking them [`raster::max_work`], which `scratch` counts for a
     /// raster larger than an atlas entry; the overlap test's and the fill's
-    /// work into `work`, the latter at most its limit. O(s + k log k +
-    /// min(f, l)) for s points, k of them extrema of their contours, the
+    /// work into `work`, for a refused fill only what counting it took, none
+    /// beside its points' where walking alone passes the limit. O(s + k log
+    /// k + min(f, l)) for s points, k of them extrema of their contours, the
     /// fill's f units of work, and the limit l.
     fn fill(
         &self,
@@ -2043,9 +2050,9 @@ impl FaceInstance {
         let factor = if overlap { SUPERSAMPLE as i32 } else { 1 };
         let start = lines.len();
         let over = Error::Limit("fill work");
-        work.fill = raster::max_work(size);
+        let walks = raster::max_work(size);
         let walked = polygons
-            .lines_within([left * UNIT, top * UNIT], factor, lines, work.fill)
+            .lines_within([left * UNIT, top * UNIT], factor, lines, walks)
             .ok_or(over)?;
         let filled = strips::fill_work(
             &lines[start..],
@@ -2055,11 +2062,12 @@ impl FaceInstance {
             FillRule::NonZero,
             &mut scratch.tiling,
         );
-        work.fill = limit.min(walked + filled);
         if walked + filled > limit {
+            work.fill = COUNTED * scratch.tiling.hits() as u64;
             scratch.tiling = Tiling::default();
             return Err(over);
         }
+        work.fill = walked + filled;
         Ok(Some(GlyphRaster {
             raster,
             overlap,
@@ -3197,16 +3205,17 @@ mod tests {
         let (fill, width) = draw(1, 65536.0);
         assert!(fill > raster::max_work(4096.0) && width > 60_000);
         // Walking 400 there passes the walks' limit, a 16th of the fill's, so
-        // .notdef draws.
-        assert_eq!(draw(3, 65536.0).0, raster::max_work(4096.0));
+        // .notdef draws, and no fill is counted.
+        assert_eq!(draw(3, 65536.0).0, 0);
         assert_eq!(face.strain(Meter::Raster), 0);
-        // At 6.000 px 800 pass the limit there, so .notdef draws, and the
-        // third such draw turns the face hostile.
+        // At 6.000 px 800 pass the limit there, so .notdef draws each time,
+        // and only counting them goes into the strain, which a raster lets
+        // out.
         for _ in 0..3 {
-            assert!(!face.hostile());
-            assert_eq!(draw(2, 6000.0), (RasterWork::max_fill(6000.0), 6000));
+            let (counted, width) = draw(2, 6000.0);
+            assert!(counted > 800 * COUNTED && counted < RasterWork::drain(6000.0) / 100);
+            assert_eq!((width, face.strain(Meter::Raster)), (6000, 0));
         }
-        assert!(face.hostile());
     }
 
     #[test]

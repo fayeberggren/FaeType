@@ -1882,6 +1882,9 @@ what a unit of the part retires against a unit of fill work, 3,5 instructions:
 | Decoder work | 16 | The [decoder's limit](#outlines-and-variations) | The glyph draws `.notdef` |
 | Grid fitting under `Mode::Light`: 1 for each point and 8 for each segment of an analysed outline, or 3 for each point and 5 for each 32 stem edges or fewer that a CFF hint mask chooses among | 64 | No limit of its own, since the decoder's bounds the points and hint masks | — |
 
+A refused fill is never made, so it weighs only what counting it took: 64 for
+each line in each row of tiles.
+
 | Once a strain passes | The face |
 |---|---|
 | 2³⁰ (`face::MAX_STRAIN`) | Is hostile for good, and logs one line. Each glyph but `.notdef`, a colour glyph included, then draws `.notdef`'s raster without its own outline being tried (`GlyphRaster::hostile`). `FaceInstance::extents`, varied advances, and vertical origins load nothing |
