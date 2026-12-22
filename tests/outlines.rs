@@ -9,8 +9,9 @@
 //! must decode to the same contours, compared segment by segment in any
 //! order within 1/64 of a font unit at the default location and within
 //! 1/32 elsewhere, where HarfBuzz's single-precision sums of interpolated
-//! deltas part from FæType's by up to 0,02, and with the same advance,
-//! which both round to whole units. The glyphs in `EXCEPTIONS`, and the
+//! deltas part from FæType's by up to 0,02, and with the same advance and
+//! vertical origin, which both round to whole units, and none where
+//! HarfBuzz makes an origin up. The glyphs in `EXCEPTIONS`, and the
 //! faces whose list is empty, are skipped, and the advances of the glyphs
 //! in `ADVANCE_EXCEPTIONS`, each for its reason: where FæType departs from
 //! HarfBuzz 15.2.0.
@@ -232,11 +233,12 @@ fn same_segments(ours: &[Segment], reference: &[Segment], tolerance: f64) -> Res
     Ok(())
 }
 
-/// One glyph of a reference: its advance, and its commands or that
-/// HarfBuzz has no outline for it.
+/// One glyph of a reference: its advance, its vertical origin when its
+/// face has them, and its commands or that HarfBuzz has no outline for it.
 struct Glyph {
     id: u16,
     advance: f64,
+    origin: Option<f64>,
     commands: Vec<Command>,
     error: bool,
 }
@@ -288,9 +290,15 @@ fn parse_reference(text: &str) -> Vec<ReferenceFace> {
                 location.glyphs.push(Glyph {
                     id,
                     advance,
+                    origin: None,
                     commands: Vec::new(),
                     error: false,
                 });
+            }
+            "origin" => {
+                let location = faces.last_mut().unwrap().locations.last_mut().unwrap();
+                location.glyphs.last_mut().unwrap().origin =
+                    Some(words.next().unwrap().parse().unwrap());
             }
             "error" => {
                 let face = faces.last_mut().unwrap();
@@ -378,6 +386,17 @@ fn compare_font(name: &str, font: &[u8], reference: &[ReferenceFace], report: &m
                                 "{what}: advance {} against {}",
                                 number(advance),
                                 number(glyph.advance)
+                            ))
+                        }
+                    })
+                    .and_then(|()| {
+                        let origin = instance.vertical_origin(glyph.id, &mut scratch);
+                        if origin.map(f64::from) == glyph.origin {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{what}: vertical origin {origin:?} against {:?}",
+                                glyph.origin
                             ))
                         }
                     });

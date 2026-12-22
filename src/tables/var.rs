@@ -502,8 +502,7 @@ pub fn axis_scalar(start: i32, peak: i32, end: i32, coord: i32) -> f32 {
     }
 }
 
-/// `HVAR` or `VVAR`: advance deltas through the store, by a map or by
-/// glyph.
+/// `HVAR`: advance deltas through the store, by a map or by glyph.
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics<'a> {
     pub store: Store<'a>,
@@ -547,6 +546,35 @@ impl<'a> Metrics<'a> {
             None => u32::from(glyph),
         };
         self.store.bounded_delta(index, scalars).0
+    }
+}
+
+/// `VVAR`: deltas of `VORG`'s vertical origins through the store, by the
+/// table's map for them.
+#[derive(Clone, Copy, Debug)]
+pub struct Origins<'a> {
+    pub store: Store<'a>,
+    /// `None` when the table leaves the origins where they are.
+    map: Option<IndexMap<'a>>,
+}
+
+impl<'a> Origins<'a> {
+    /// O(1).
+    pub fn new(data: &'a [u8]) -> Result<Origins<'a>> {
+        let store = Store::new(from(data, u32_at(data, 4)? as usize)?)?;
+        let map = match u32_at(data, 20)? as usize {
+            0 => None,
+            at => Some(IndexMap::new(from(data, at)?)),
+        };
+        Ok(Origins { store, map })
+    }
+
+    /// The vertical origin's delta of `glyph` under the store's region
+    /// `scalars`. O(r) for r regions.
+    pub fn delta(&self, glyph: u16, scalars: &[f32]) -> f32 {
+        self.map.map_or(0.0, |map| {
+            self.store.delta(map.get(u32::from(glyph)), scalars)
+        })
     }
 }
 

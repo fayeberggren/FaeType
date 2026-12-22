@@ -341,6 +341,7 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
             commands.clear();
             let _ = instance.outline(glyph, IDENTITY, &mut scratch, &mut commands);
             let _ = instance.advance(glyph, &mut scratch);
+            let _ = instance.vertical_origin(glyph, &mut scratch);
             lines.clear();
             let size = [1.0, 7.5, 16.0, 31.25, 120.0][random.below(5)];
             let phase = [random.below(4) as f32 / 4.0, random.below(4) as f32 / 4.0];
@@ -427,7 +428,6 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
         let _ = face.name(1);
         let _ = face.stat();
         let _ = face.gasp(12);
-        let _ = face.vertical_origin(1);
     }
     Ok(())
 }

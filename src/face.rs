@@ -274,7 +274,7 @@ impl Face {
             tables.avar = optional(tag::AVAR, &|t| Avar::new(t, axes).is_ok());
             tables.gvar = optional(tag::GVAR, &|t| Gvar::new(t, axes).is_ok());
             tables.hvar = optional(tag::HVAR, &|t| var::Metrics::new(t).is_ok());
-            tables.vvar = optional(tag::VVAR, &|t| var::Metrics::new(t).is_ok());
+            tables.vvar = optional(tag::VVAR, &|t| var::Origins::new(t).is_ok());
             tables.mvar = optional(tag::MVAR, &|t| Mvar::new(t).is_ok());
         }
         let outlines = if let (Some(glyf), Some(loca)) = (range(tag::GLYF), range(tag::LOCA)) {
@@ -540,15 +540,6 @@ impl Face {
             .and_then(|store| Store::new(store).ok())
     }
 
-    /// The vertical origin of a CFF `glyph` from `VORG`. O(log r).
-    pub fn vertical_origin(&self, glyph: u16) -> Option<i16> {
-        Some(
-            Vorg::new(self.bytes(&self.tables.vorg)?)
-                .ok()?
-                .origin(glyph),
-        )
-    }
-
     /// `hmtx`, checked when the face opened. O(1).
     fn hmtx(&self) -> Metrics<'_> {
         Metrics::checked(&self.data[self.tables.hmtx.clone()], self.hhea.metrics)
@@ -620,6 +611,8 @@ struct Instance {
     deltas: OnceLock<Deltas>,
     /// Region scalars of `BASE`'s own store, on first use.
     base: OnceLock<Vec<f32>>,
+    /// Region scalars of `VVAR`'s store, on first use.
+    vvar: OnceLock<Vec<f32>>,
     /// Grid fitting's per-face metrics, on the first fitted glyph.
     fit: OnceLock<Globals>,
 }
@@ -747,11 +740,12 @@ impl Scratch {
 /// The largest side of a glyph's raster, as an `i32`.
 const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 
-/// What each outline load outside a raster, of [`FaceInstance::extents`]
-/// or of a varied advance without `HVAR`, lets out of its face's
-/// [`Meter::Raster`] strain, at most what it adds: 2²³ units, a quarter of
-/// [`MAX_WORK`] weighted as a raster weighs its load, which the heaviest
-/// load measured, 283.321 units, keeps 1,85 times under.
+/// What each outline load outside a raster, of [`FaceInstance::extents`],
+/// of a varied advance without `HVAR`, or of a vertical origin without
+/// `VORG`, lets out of its face's [`Meter::Raster`] strain, at most what
+/// it adds: 2²³ units, a quarter of [`MAX_WORK`] weighted as a raster
+/// weighs its load, which the heaviest load measured, 283.321 units, keeps
+/// 1,85 times under.
 const LOAD_DRAIN: u64 = 1 << 23;
 
 /// The most points one glyph's flattening may sample, kept or dropped:
@@ -783,9 +777,9 @@ pub enum Meter {
     /// [`crate::paint::MAX_SIDE`] px per em: its weighted work
     /// ([`RasterWork::weighted`]), letting out [`RasterWork::drain`], or
     /// no more than its work when it draws nothing; and each outline load
-    /// of [`FaceInstance::extents`] or a varied advance without `HVAR`,
-    /// weighed as a raster's, letting out no more than it adds and at
-    /// most 2²³.
+    /// of [`FaceInstance::extents`], a varied advance without `HVAR`, or a
+    /// vertical origin without `VORG`, weighed as a raster's, letting out
+    /// no more than it adds and at most 2²³.
     Raster,
     /// Each colour picture below 1.022 px per em, where its limit
     /// ([`crate::paint::max_work`]) grows with the size: 32 for each pixel
@@ -960,6 +954,7 @@ impl FaceInstance {
             variations: OnceLock::new(),
             deltas: OnceLock::new(),
             base: OnceLock::new(),
+            vvar: OnceLock::new(),
             fit: OnceLock::new(),
         }))
     }
@@ -1151,6 +1146,55 @@ impl FaceInstance {
         self.varied_advance(glyph, base, face.hvar().as_ref(), scratch)
     }
 
+    /// The vertical origin of `glyph` in font units, where vertical text
+    /// takes it from: its height over the horizontal baseline, as HarfBuzz
+    /// reads it, clamped as [`FaceInstance::metrics`] are. It is `VORG`'s,
+    /// plus `VVAR`'s delta for it; or else, in a `glyf` face with `vmtx`,
+    /// the glyph's top
+    /// phantom point at the instance, whose load goes into the face's
+    /// [`Meter::Raster`] strain, 1 em where the load fails or a hostile
+    /// face loads none, and 0 for a glyph past `maxp`'s count. Each is
+    /// rounded halves up. `None` for any other face, whose glyphs HarfBuzz
+    /// centres on its line by their extents. O(log g + r) with `VORG` for
+    /// its g records and a delta set's r regions, plus O(r × a) on the
+    /// instance's first call for a axes; else the glyph's outline load.
+    pub fn vertical_origin(&self, glyph: u16, scratch: &mut Scratch) -> Option<f32> {
+        let face = &self.0.face;
+        let origin = if let Some(vorg) = face.bytes(&face.tables.vorg) {
+            f32::from(Vorg::new(vorg).ok()?.origin(glyph)) + round(self.origin_delta(glyph))
+        } else if !matches!(face.outlines, Outlines::Glyf { .. }) || face.tables.vmtx.is_none() {
+            return None;
+        } else if glyph >= face.glyph_count {
+            0.0
+        } else {
+            match self.phantoms(glyph, scratch) {
+                Some([_, _, top, _]) => round(top[1]),
+                None => f32::from(face.head.units_per_em),
+            }
+        };
+        let limit = self.limit();
+        Some(origin.clamp(-limit, limit))
+    }
+
+    /// `VVAR`'s delta of `glyph`'s vertical origin at the instance, 0
+    /// without the table. O(as for [`FaceInstance::vertical_origin`]).
+    fn origin_delta(&self, glyph: u16) -> f32 {
+        let face = &self.0.face;
+        let vvar = face
+            .bytes(&face.tables.vvar)
+            .and_then(|t| var::Origins::new(t).ok());
+        match vvar {
+            Some(vvar) if self.varied() => {
+                let scalars = self
+                    .0
+                    .vvar
+                    .get_or_init(|| vvar.store.scalars(&self.0.coords));
+                vvar.delta(glyph, scalars)
+            }
+            _ => 0.0,
+        }
+    }
+
     /// What reading the instance's advances needs, found once for a
     /// caller that reads many, such as shaping. O(1).
     pub(crate) fn advances(&self) -> Advances<'_> {
@@ -1177,33 +1221,39 @@ impl FaceInstance {
         hvar: Option<&var::Metrics>,
         scratch: &mut Scratch,
     ) -> f32 {
-        let face = &self.0.face;
         let limit = self.limit();
         if let Some(hvar) = hvar {
             let deltas = self.0.deltas.get_or_init(Deltas::default);
             let delta = deltas.get(glyph, || round(hvar.advance(glyph, &self.0.hvar)));
             return (base + delta).clamp(0.0, limit);
         }
-        if let Outlines::Glyf { .. } = face.outlines
-            && !face.hostile()
-            && let Some(source) = self.glyf_source()
-        {
-            let mut work = Work::new(MAX_WORK);
-            let phantoms =
-                glyf::phantoms(&source, glyph, &self.0.coords, &mut scratch.glyf, &mut work);
-            self.strain_load(work.spent);
-            if let Ok(phantoms) = phantoms {
-                return round(phantoms[1][0] - phantoms[0][0]).clamp(0.0, limit);
-            }
+        match self.phantoms(glyph, scratch) {
+            Some([left, right, ..]) => round(right[0] - left[0]).clamp(0.0, limit),
+            None => base,
         }
-        base
+    }
+
+    /// The phantom points of a `glyf` `glyph` at the instance: its left,
+    /// right, top, and bottom. Their load goes into the face's
+    /// [`Meter::Raster`] strain; `None` where it fails, or for a hostile
+    /// face, which loads none. O(the glyph's outline load).
+    fn phantoms(&self, glyph: u16, scratch: &mut Scratch) -> Option<[Point; 4]> {
+        if self.0.face.hostile() {
+            return None;
+        }
+        let source = self.glyf_source()?;
+        let mut work = Work::new(MAX_WORK);
+        let coords = &self.0.coords;
+        let phantoms = glyf::phantoms(&source, glyph, coords, &mut scratch.glyf, &mut work);
+        self.strain_load(work.spent);
+        phantoms.ok()
     }
 
     /// Counts the decoder `work` of an outline load outside a raster, of
-    /// [`FaceInstance::extents`] or a varied advance, into the face's
-    /// [`Meter::Raster`] strain as a raster weighs its load
-    /// ([`RasterWork::weighted`]), letting out at most what it adds and
-    /// at most [`LOAD_DRAIN`]. O(1).
+    /// [`FaceInstance::extents`], a varied advance, or a vertical origin,
+    /// into the face's [`Meter::Raster`] strain as a raster weighs its
+    /// load ([`RasterWork::weighted`]), letting out at most what it adds
+    /// and at most [`LOAD_DRAIN`]. O(1).
     fn strain_load(&self, work: u64) {
         let weighted = RasterWork {
             decode: work.min(MAX_WORK),
@@ -1995,6 +2045,7 @@ impl fmt::Debug for FaceInstance {
 mod tests {
     use super::super::outline::glyf::tests::{composite, simple_glyph, tables};
     use super::super::tables::tests::{Bytes, sfnt};
+    use super::super::tables::var::tests::store;
     use super::*;
 
     /// A face of upem 1.000: an empty `.notdef`, a square, a composite of
@@ -2102,18 +2153,24 @@ mod tests {
         fvar.0
     }
 
-    /// A `gvar` of one axis that moves glyph 1's 4 points and 4 phantom
-    /// points by `x` at the axis's end.
-    fn gvar_moving(x: [i16; 8]) -> Vec<u8> {
-        // One tuple, peak 1 on the axis, over all points: x deltas as
-        // words, y deltas zero.
+    /// A `gvar` for [`wght_fvar`], a `.notdef`, and a square: at 900 it
+    /// moves the square's 4 points and 4 phantom points by `by` along x,
+    /// or y when `vertical`.
+    fn gvar_moving(by: [i16; 8], vertical: bool) -> Vec<u8> {
+        // One tuple, peak 1 on the axis, over all points: deltas as words
+        // on one axis, zero on the other.
         let mut deltas = Bytes::default();
         deltas.u16(1).u16(10).u16(18).u16(0x8000).i16(0x4000);
+        if vertical {
+            deltas.u8(0x87);
+        }
         deltas.u8(0x47);
-        for delta in x {
+        for delta in by {
             deltas.i16(delta);
         }
-        deltas.u8(0x87);
+        if !vertical {
+            deltas.u8(0x87);
+        }
         let mut gvar = Bytes::default();
         gvar.u16(1)
             .u16(0)
@@ -2131,7 +2188,7 @@ mod tests {
     /// 400, whose `gvar` moves the square's 4 points and 4 phantom points
     /// by `x` at 900.
     fn varied_square(x: [i16; 8]) -> Arc<Face> {
-        let tables = vec![(b"fvar", wght_fvar()), (b"gvar", gvar_moving(x))];
+        let tables = vec![(b"fvar", wght_fvar()), (b"gvar", gvar_moving(x, false))];
         let data = font_with(&[vec![], square()], tables);
         Arc::new(Face::parse(Cow::Owned(data), 0).unwrap())
     }
@@ -2176,7 +2233,7 @@ mod tests {
         hmtx.u16(500).i16(0).u16(23_550).i16(50);
         let tables = vec![
             (b"fvar", wght_fvar()),
-            (b"gvar", gvar_moving([0, 0, 100, 100, 0, 100, 0, 0])),
+            (b"gvar", gvar_moving([0, 0, 100, 100, 0, 100, 0, 0], false)),
             (b"hmtx", hmtx.0),
         ];
         let data = font_with(&[vec![], hyphens], tables);
@@ -2190,6 +2247,88 @@ mod tests {
                 .unwrap();
             assert!(drawn.contains(&Command::Line([23_500.0 + longer, 300.0])));
         }
+    }
+
+    /// The vertical origins of `face`'s glyphs 0 to 2 at `weight`.
+    fn origins(face: &Arc<Face>, weight: f32) -> [Option<f32>; 3] {
+        let instance = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), weight)]);
+        [0, 1, 2].map(|glyph| instance.vertical_origin(glyph, &mut Scratch::default()))
+    }
+
+    #[test]
+    fn vertical_origins_come_from_vorg_moved_by_vvar() {
+        // `.notdef` at the default 880, moved by 100 at 900, and the square
+        // at 900, moved by −41. HarfBuzz 15.2.0 gives the same.
+        let mut vorg = Bytes::default();
+        vorg.u16(1).u16(0).i16(880).u16(1).u16(1).i16(900);
+        let region = vec![(0, 0x4000, 0x4000)];
+        let store = |regions: usize, rows: &[Vec<i32>]| {
+            store(1, &vec![region.clone(); regions], rows, true)
+        };
+        let vvar = |store: &[u8], mapped: bool| {
+            let mut vvar = Bytes::default();
+            let map = if mapped { 24 + store.len() as u32 } else { 0 };
+            vvar.u32(0x0001_0000).u32(24).u32(0).u32(0).u32(0).u32(map);
+            // Format 0: two entries of a byte, one bit of it the row.
+            vvar.bytes(store).u8(0).u8(0).u16(2).u8(0).u8(1);
+            vvar.0
+        };
+        let face = |vorg: Vec<u8>, vvar: Vec<u8>| {
+            let tables = vec![(b"fvar", wght_fvar()), (b"VORG", vorg), (b"VVAR", vvar)];
+            let data = font_with(&[vec![], square()], tables);
+            Arc::new(Face::parse(Cow::Owned(data), 0).unwrap())
+        };
+        let moved = store(1, &[vec![100], vec![-41]]);
+        let mapped = face(vorg.0.clone(), vvar(&moved, true));
+        assert_eq!(origins(&mapped, 400.0)[..2], [Some(880.0), Some(900.0)]);
+        // At half, −20,5 rounds up.
+        assert_eq!(origins(&mapped, 650.0)[..2], [Some(930.0), Some(880.0)]);
+        assert_eq!(origins(&mapped, 900.0)[..2], [Some(980.0), Some(859.0)]);
+        // Without a map for them, the origins stay.
+        let unmapped = face(vorg.0.clone(), vvar(&moved, false));
+        assert_eq!(origins(&unmapped, 900.0)[..2], [Some(880.0), Some(900.0)]);
+        // They stop at 65.535, where HarfBuzz lets them go on.
+        let far = store(3, &[vec![32_767; 3], vec![-32_768; 3]]);
+        let far = face(vorg.0, vvar(&far, true));
+        let ends = [Some(65_535.0), Some(-65_535.0)];
+        assert_eq!(origins(&far, 900.0)[..2], ends);
+    }
+
+    #[test]
+    fn vertical_origins_without_vorg_are_the_top_phantom_points() {
+        // The square's top at 1.000 and its top side bearing of 120, moved
+        // by 41 at 900. HarfBuzz 15.2.0 gives the same, and 0 past
+        // `maxp`'s count.
+        let mut vhea = Bytes::default();
+        vhea.u32(0x0001_1000)
+            .i16(500)
+            .i16(-500)
+            .bytes(&[0; 26])
+            .u16(2);
+        let mut vmtx = Bytes::default();
+        vmtx.u16(1000).i16(880).u16(1000).i16(120);
+        let mut tables = vec![
+            (b"fvar", wght_fvar()),
+            (b"gvar", gvar_moving([0, 0, 0, 0, 0, 0, 41, 0], true)),
+            (b"vhea", vhea.0),
+            (b"vmtx", vmtx.0),
+        ];
+        let glyphs = [vec![], square()];
+        let data = font_with(&glyphs, tables.clone());
+        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+        let of = |square: f32| [Some(880.0), Some(square), Some(0.0)];
+        assert_eq!(origins(&face, 400.0), of(1120.0));
+        assert_eq!(origins(&face, 650.0), of(1141.0));
+        assert_eq!(origins(&face, 900.0), of(1161.0));
+        // A hostile face loads no outline: 1 em, as HarfBuzz gives a glyph
+        // whose load fails.
+        face.strain_by(Meter::Raster, MAX_STRAIN + 1, 0);
+        assert_eq!(origins(&face, 900.0)[..2], [Some(1000.0); 2]);
+        // Without `vmtx` the face has none.
+        tables.pop();
+        let data = font_with(&glyphs, tables);
+        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+        assert_eq!(origins(&face, 900.0), [None; 3]);
     }
 
     #[test]

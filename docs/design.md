@@ -150,7 +150,7 @@ instructions are never read or run.
 |---|---|
 | Counts and offsets | Checked against the table's length and the limits stated per table. A count that cannot fit its table rejects that table |
 | `unitsPerEm` | Outside 16 to 16.384, it rejects the face |
-| Outline points, the metrics of `FaceInstance::metrics`, and `CFF`'s alignment zones | Clamped after variations to ±65.535 units, so that no 16-bit value is cut, or to ±16 × `unitsPerEm` where that is more (`outline::limit`) |
+| Outline points, the metrics of `FaceInstance::metrics`, vertical origins, and `CFF`'s alignment zones | Clamped after variations to ±65.535 units, so that no 16-bit value is cut, or to ±16 × `unitsPerEm` where that is more (`outline::limit`) |
 | Advances from `hmtx` | Clamped after variations to 0 and the same limit, as HarfBuzz gives one below 0 as 0 |
 | Values of `GPOS`, `kern`, `MATH`, and `BASE`, and the bounds in a `glyf` glyph's header | Not clamped, as in HarfBuzz. Each is a 16-bit number of font units plus its deltas. Scaled values are floating-point |
 | An embedded bitmap's own bearings, origin offsets, and advance | Not clamped. Each is at most a 16-bit number of strike pixels |
@@ -389,6 +389,16 @@ computed once per instance and cached. `gvar` deltas move points in O(points ×
 tuples), a tuple being one region's set of deltas. Points that a tuple does
 not list are moved by IUP (interpolation of untouched points): each takes its
 movement from its nearest listed neighbours along the contour.
+
+**Glyph metrics.** These come from the tables at the instance, rounded to whole
+units:
+
+| Metric | Source | Without it |
+|---|---|---|
+| Advance (`FaceInstance::advance`) | `hmtx`, moved by `HVAR` | Away from the default location, the distance between the left and right phantom points |
+| Vertical origin (`FaceInstance::vertical_origin`), the height that vertical text hangs the glyph from | `VORG`, moved by `VVAR`'s vertical-origin map | In a `glyf` face with `vmtx`, the top phantom point. Any other face gives none |
+
+FæType gives no vertical advance, so nothing reads `VVAR`'s advance heights.
 
 **Decoder work.** Each load counts its work as it goes, charging each part
 before it does it. It fails once the count passes 2²¹ units (`MAX_WORK`), or
@@ -1826,7 +1836,7 @@ instances share, and none falls below 0.
 | Meter | Filled by | Adds | Lets out |
 |---|---|---|---|
 | Raster | Each raster up to 4.096 px, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 2²³ plus a quarter of the glyph limit (`RasterWork::drain`). A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
-| Raster | Each outline load of `FaceInstance::extents`, and of a variable advance without `HVAR` | Its decoder work, 16 a unit | No more than it adds, and at most 2²³ |
+| Raster | Each outline load of `FaceInstance::extents`, of a variable advance without `HVAR`, and of a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2²³ |
 | Picture | A COLR or SVG glyph's picture below 1.022 px, where its limit still grows | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of a quarter of the limit. A picture that draws nothing lets out no more than it adds |
 | Decode | An SVG glyph or colour bitmap, at every size | 64 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | No more than it adds, and at most 64 × 2²¹ (`face::MAX_DECODED`) |
 
@@ -1842,7 +1852,7 @@ what a unit of the part retires against a unit of fill work, 3,5 instructions:
 
 | Once a strain passes | The face |
 |---|---|
-| 2³⁰ (`face::MAX_STRAIN`) | Is hostile for good, and logs one line. Each glyph but `.notdef`, a colour glyph included, then draws `.notdef`'s raster without its own outline being tried (`GlyphRaster::hostile`). `FaceInstance::extents` and varied advances load nothing |
+| 2³⁰ (`face::MAX_STRAIN`) | Is hostile for good, and logs one line. Each glyph but `.notdef`, a colour glyph included, then draws `.notdef`'s raster without its own outline being tried (`GlyphRaster::hostile`). `FaceInstance::extents`, varied advances, and vertical origins load nothing |
 | 2³¹ | Rasterises nothing for good, `.notdef` included. Only a `.notdef` heavier than what it lets out, or work already under way, can add that much |
 
 The atlas and the shared cache never hold the `.notdef` that a hostile face
@@ -3176,10 +3186,10 @@ compared.
 - **Outlines and variations against a reference:** every glyph of HarfBuzz's
   API test fonts and of the test fonts in `tests/fonts/`, at the default
   location, each named instance, and each axis's extremes, against HarfBuzz's
-  drawing of it, segment by segment, with its advance. Where FæType departs
-  from HarfBuzz, the test lists each such glyph with its reason. KaTeX's WOFF
-  and WOFF2 fonts decode to exactly the glyphs, advances, and character mapping
-  of their TTF builds.
+  drawing of it, segment by segment, with its advance and vertical origin. Where
+  FæType departs from HarfBuzz, the test lists each such glyph with its reason.
+  KaTeX's WOFF and WOFF2 fonts decode to exactly the glyphs, advances, and
+  character mapping of their TTF builds.
 - **Outlines and grid fitting:** Google Fonts and Noto (every script, colour
   emoji in COLRv1 and CBDT forms), the fonts of a default Arch Linux install,
   and fuzz findings, fetched by pinned revision into `target/data/`. Every

@@ -5,14 +5,17 @@
 -- For each TrueType or OpenType file in each directory DIR, at most 1 MiB,
 -- writes OUT/NAME/<file name>.txt: for each face, at the default location,
 -- at each named instance, and at each axis's minimum and maximum with the
--- others at their defaults, every glyph's advance and its outline in font
--- units, components decomposed, as the system HarfBuzz library's own font
+-- others at their defaults, every glyph's advance, its vertical origin
+-- where the face's tables give one, and its outline in font units,
+-- components decomposed, as the system HarfBuzz library's own font
 -- functions draw it at that location. Lines:
 --
 --     face INDEX
 --     location TAG=VALUE ...      (user coordinates, each tag's four bytes in
 --                                 hex; none at the default)
 --     glyph ID ADVANCE
+--     origin Y                    (a face with VORG, or with vmtx and glyf;
+--                                 HarfBuzz makes up any other's)
 --     M x y | L x y | Q x1 y1 x y | C x1 y1 x2 y2 x y | Z
 --     error MESSAGE               (HarfBuzz has no outline for the glyph)
 --
@@ -53,15 +56,18 @@ typedef void (*hb_draw_close_path_func_t)(hb_draw_funcs_t *, void *, hb_draw_sta
 const char *hb_version_string(void);
 hb_blob_t *hb_blob_create_from_file_or_fail(const char *file_name);
 void hb_blob_destroy(hb_blob_t *blob);
+unsigned int hb_blob_get_length(hb_blob_t *blob);
 unsigned int hb_face_count(hb_blob_t *blob);
 hb_face_t *hb_face_create(hb_blob_t *blob, unsigned int index);
 void hb_face_destroy(hb_face_t *face);
 unsigned int hb_face_get_glyph_count(const hb_face_t *face);
+hb_blob_t *hb_face_reference_table(const hb_face_t *face, uint32_t tag);
 hb_font_t *hb_font_create(hb_face_t *face);
 void hb_font_destroy(hb_font_t *font);
 void hb_font_set_variations(hb_font_t *font, const hb_variation_t *variations,
     unsigned int variations_length);
 int32_t hb_font_get_glyph_h_advance(hb_font_t *font, uint32_t glyph);
+int hb_font_get_glyph_v_origin(hb_font_t *font, uint32_t glyph, int32_t *x, int32_t *y);
 int hb_font_draw_glyph_or_fail(hb_font_t *font, uint32_t glyph, hb_draw_funcs_t *dfuncs,
     void *draw_data);
 unsigned int hb_ot_var_get_axis_count(hb_face_t *face);
@@ -175,6 +181,15 @@ local function locations(face)
     return found
 end
 
+-- Whether `face` has the table `tag`. O(1).
+local function has_table(face, tag)
+    local a, b, c, d = tag:byte(1, 4)
+    local blob = hb.hb_face_reference_table(face, ((a * 256 + b) * 256 + c) * 256 + d)
+    local length = hb.hb_blob_get_length(blob)
+    hb.hb_blob_destroy(blob)
+    return length > 0
+end
+
 -- Appends every glyph of `face` at every location to `out`, or an error
 -- line when HarfBuzz draws none of its glyphs. O(l × g × s) for l
 -- locations, g glyphs, and s segments per glyph.
@@ -183,6 +198,9 @@ local function dump_face(face, out)
     local font = hb.hb_font_create(face)
     local drawn = false
     local start = #out
+    local origins = has_table(face, "VORG")
+        or has_table(face, "vmtx") and has_table(face, "glyf")
+    local x, y = ffi.new("int32_t[1]"), ffi.new("int32_t[1]")
     for _, location in ipairs(locations(face)) do
         local settings = {}
         local variations = ffi.new("hb_variation_t[?]", math.max(#location, 1))
@@ -198,6 +216,10 @@ local function dump_face(face, out)
             local outline = hb.hb_font_draw_glyph_or_fail(font, glyph, draw_funcs, nil) ~= 0
             out[#out + 1] = "glyph " .. glyph .. " "
                 .. number(hb.hb_font_get_glyph_h_advance(font, glyph))
+            if origins then
+                hb.hb_font_get_glyph_v_origin(font, glyph, x, y)
+                out[#out + 1] = "origin " .. y[0]
+            end
             if outline then
                 drawn = true
                 for _, line in ipairs(lines) do
