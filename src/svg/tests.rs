@@ -1867,6 +1867,20 @@ fn rejects_documents_over_the_limits() {
         Err(Error::Limit("path segments drawn"))
     );
     assert!(SvgDocument::parse(doc(&body).as_bytes(), &Limits::DEFAULT).is_ok());
+    // An SVG-in-OpenType document's glyphs count as they draw: `r2` draws 100
+    // rects, each in a use, and `r3` ten times that.
+    let limits = Limits {
+        instances: 1000,
+        ..Limits::DEFAULT
+    };
+    let document = SvgDocument::parse_as(doc(&body).as_bytes(), &limits, true).unwrap();
+    let glyph = |id: &str| {
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let work = document.element_work(id, 20.0, Vec::new(), black, &crate::paint::IDENTITY);
+        work.map(|_| ())
+    };
+    assert_eq!(glyph("r2"), Ok(()));
+    assert_eq!(glyph("r3"), Err(Error::Limit("elements drawn")));
     // Path data is kept as outline commands, at most 64 MiB of them, whether
     // it draws or not: 100.000 arcs of 24 cubics come to 64,1 MiB from 1,5 MB.
     let arcs = |n: usize| {

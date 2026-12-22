@@ -2802,7 +2802,8 @@ read as transparent.
 | Entities | Nested at most 8 deep, their expanded text at most the input size. The five predefined entities, character references, and the general entities that a document defines itself apply. Illustrator writes the last for its namespaces. External entities are never fetched |
 
 A standalone document over a limit is rejected at parse. A picture over a limit
-draws nothing. An SVG-in-OpenType glyph is checked when it draws.
+draws nothing. An SVG-in-OpenType document's elements and path segments drawn
+count only as a glyph of it draws.
 
 ### Embedded images
 

@@ -29,9 +29,9 @@
 //! inputs, and as many of outline commands in the document's path data and
 //! points, drawn or not. A document over a limit at parse is rejected, and a
 //! picture over one at render is abandoned with an [`Error`], drawing
-//! nothing, as are the paint pipeline's own limits; an SVG-in-OpenType
-//! document is checked against the drawn elements and segments when one of
-//! its glyphs draws, since its root is not drawn.
+//! nothing, as are the paint pipeline's own limits. Parsing counts the
+//! elements and segments that the root draws; an SVG-in-OpenType document's
+//! is not drawn, so its glyphs' count only as they draw.
 
 mod element;
 mod filter;
@@ -150,9 +150,9 @@ pub struct SvgDocument {
 }
 
 impl SvgDocument {
-    /// Parses `bytes`, rejecting a document over `limits`. O(n + e +
-    /// b log a) for n input bytes, b of them attribute names, e elements
-    /// drawn once references expand, and at most a attributes an element.
+    /// Parses `bytes`, rejecting a document over `limits`. O(n + c +
+    /// b log a) expected for n input bytes, b of them attribute names, at
+    /// most a attributes an element, and c outline commands of path data.
     pub fn parse(bytes: &[u8], limits: &Limits) -> Result<SvgDocument, Error> {
         SvgDocument::parse_as(bytes, limits, false)
     }
@@ -171,15 +171,14 @@ impl SvgDocument {
         let root = crate::xml::parse_within(text, limits.elements).map_err(Error::Xml)?;
         let tree = Tree::build(&root, opentype)?;
         drop(root);
-        let document = SvgDocument {
+        if !opentype {
+            render::check_instances(&tree, limits)?;
+        }
+        Ok(SvgDocument {
             tree,
             limits: *limits,
             opentype,
-        };
-        if !opentype {
-            render::check_instances(&document, 0)?;
-        }
-        Ok(document)
+        })
     }
 
     /// The document's size in CSS pixels: the root's `width` and
@@ -277,8 +276,8 @@ impl SvgDocument {
         Ok((compiled?, size))
     }
 
-    /// Whether the document has a drawable element with id `id`. O(1)
-    /// expected.
+    /// Whether the document has a drawable element with id `id`. O(l)
+    /// expected for its l bytes.
     pub(crate) fn has_element(&self, id: &str) -> bool {
         self.tree
             .by_id(id)
@@ -367,7 +366,6 @@ impl SvgDocument {
         if !self.tree.nodes[node].kind.draws(true) {
             return Ok(None);
         }
-        render::check_instances(self, node)?;
         let context = Context {
             palette,
             foreground,

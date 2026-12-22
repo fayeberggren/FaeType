@@ -289,66 +289,47 @@ pub(super) fn compile(
     (compiled, spent)
 }
 
-/// The counts of elements and path segments drawing `start` takes once
-/// `use` references expand, checked against the document's limits; a
-/// `use` on a cycle counts nothing. O(n + r) expected for the n elements
-/// and r references reachable from `start`, each counted once.
-pub(super) fn check_instances(document: &SvgDocument, start: usize) -> Result<(), Error> {
-    const NEW: u8 = 0;
-    const BUSY: u8 = 1;
-    const DONE: u8 = 2;
-    let tree = &document.tree;
-    // Marks and costs of the elements reached, absent ones new.
-    let mut cost: HashMap<usize, (u64, u64)> = HashMap::new();
-    let mut mark: HashMap<usize, u8> = HashMap::new();
-    let dependencies = |node: usize| -> Vec<usize> {
-        match tree.nodes[node].kind {
-            Kind::Svg(_) | Kind::Symbol(_) | Kind::Group | Kind::Switch(_) => {
-                tree.children(node).collect()
-            }
-            Kind::Use(_) => tree.referenced(node).into_iter().collect(),
-            _ => Vec::new(),
-        }
+/// Checks the elements and path segments drawing `tree` takes once `use`
+/// references expand against `limits`, a `use` on a cycle referencing
+/// nothing. O(n) for the n elements of the document, each counted once.
+pub(super) fn check_instances(tree: &Tree, limits: &Limits) -> Result<(), Error> {
+    // What draws with `node`: its children, or what it references.
+    let parts = |node: usize| {
+        let kind = &tree.nodes[node].kind;
+        let container = matches!(
+            kind,
+            Kind::Svg(_) | Kind::Symbol(_) | Kind::Group | Kind::Switch(_)
+        );
+        let children = container.then(|| tree.children(node));
+        let target = matches!(kind, Kind::Use(_)).then(|| tree.referenced(node));
+        children.into_iter().flatten().chain(target.flatten())
     };
-    let own_segments = |node: usize| match &tree.nodes[node].kind {
-        Kind::Shape(shape) => shape.segments(),
-        _ => 0,
-    };
-    let mut stack = vec![(start, false)];
-    while let Some((node, expanded)) = stack.pop() {
-        let state = |mark: &HashMap<usize, u8>, n: usize| mark.get(&n).copied().unwrap_or(NEW);
-        if !expanded {
-            if state(&mark, node) != NEW {
-                continue;
+    // The elements and segments of each element reached, none while those of
+    // its parts are counted.
+    let mut costs: Vec<Option<[u64; 2]>> = vec![None; tree.nodes.len()];
+    let mut stack = vec![(0, false)];
+    while let Some((node, counted)) = stack.pop() {
+        if counted {
+            let segments = match &tree.nodes[node].kind {
+                Kind::Shape(shape) => shape.segments(),
+                _ => 0,
+            };
+            let mut cost = [1, segments];
+            for part in parts(node) {
+                let part = costs[part].unwrap_or_default();
+                cost = std::array::from_fn(|i| cost[i].saturating_add(part[i]));
             }
-            mark.insert(node, BUSY);
+            costs[node] = Some(cost);
+        } else if costs[node].is_none() {
+            costs[node] = Some([0; 2]);
             stack.push((node, true));
-            for d in dependencies(node) {
-                if state(&mark, d) == NEW {
-                    stack.push((d, false));
-                }
-            }
-        } else {
-            let mut total = (1u64, own_segments(node));
-            for d in dependencies(node) {
-                if state(&mark, d) == DONE {
-                    let (e, s) = cost[&d];
-                    total.0 = total.0.saturating_add(e);
-                    total.1 = total.1.saturating_add(s);
-                }
-            }
-            cost.insert(node, total);
-            mark.insert(node, DONE);
+            stack.extend(parts(node).map(|part| (part, false)));
         }
     }
-    let (elements, segments) = cost[&start];
-    if elements > document.limits.instances {
-        return Err(Error::Limit("elements drawn"));
-    }
-    if segments > document.limits.segments {
-        return Err(Error::Limit("path segments drawn"));
-    }
-    Ok(())
+    let [elements, segments] = costs[0].unwrap_or_default();
+    let mut room = Room::new(limits);
+    room.elements(elements)?;
+    room.segments(segments)
 }
 
 /// `sides` in user units of a viewport of size `viewport`. O(1).
