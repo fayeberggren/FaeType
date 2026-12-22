@@ -186,45 +186,48 @@ fn add(point: &mut Point, delta: Point) {
     point[1] += delta[1];
 }
 
-/// Adds to `total` the inferred deltas of the points of `contour` that
-/// `listed`, its listed ones, leaves out, gap by gap between one listed
-/// point and the next, as HarfBuzz's `apply_deltas_to_points` does. O(n)
-/// for its n points.
+/// Adds to `total` the deltas of the points of `contour` that `listed`, its
+/// listed ones in ascending order, leaves out (OpenType, `gvar`, Inferred
+/// deltas for un-referenced point numbers): each gap's from the listed points
+/// at its two ends, where the last of the contour comes before the first.
+/// O(n) for the contour's n points.
 fn infer(original: &[Point], total: &mut [Point], contour: Range<usize>, listed: &[Listed]) {
-    let (Some(first), Some(last)) = (listed.first(), listed.last()) else {
+    let (Some(first), Some(mut before)) = (listed.first(), listed.last()) else {
         return;
     };
-    for pair in listed.windows(2) {
-        let gap = pair[0].point + 1..pair[1].point;
-        fill(original, total, &pair[0], &pair[1], gap);
+    let mut start = contour.start;
+    let gaps = listed.iter().map(|after| (after, after.point));
+    for (after, end) in gaps.chain([(first, contour.end)]) {
+        if start < end {
+            let [x, y] = [0, 1].map(|axis| {
+                let [a, b] = [before, after].map(|at| (original[at.point][axis], at.delta[axis]));
+                inferred(a, b)
+            });
+            for (total, point) in total[start..end].iter_mut().zip(&original[start..end]) {
+                add(total, [x(point[0]), y(point[1])]);
+            }
+        }
+        (before, start) = (after, end + 1);
     }
-    fill(original, total, last, first, last.point + 1..contour.end);
-    fill(original, total, last, first, contour.start..first.point);
 }
 
-/// Adds to `total` the deltas inferred for the points of `gap`, between
-/// the listed points `prev` and `next`: on each axis theirs where a point
-/// lies at or outside the pair, else interpolated by its original
-/// coordinate. O(n) for n points.
-fn fill(original: &[Point], total: &mut [Point], prev: &Listed, next: &Listed, gap: Range<usize>) {
-    if gap.is_empty() {
-        return;
+/// The delta, on one axis, of a point at a coordinate between two listed
+/// points, each given by its coordinate and its delta: that of the nearer one
+/// outside their coordinates, and linear between them. Two at one coordinate
+/// give their delta if they share it, else 0. O(1).
+fn inferred(a: (f32, f32), b: (f32, f32)) -> impl Fn(f32) -> f32 {
+    let (mut low, mut high) = if a.0 < b.0 { (a, b) } else { (b, a) };
+    if low.0 == high.0 && low.1 != high.1 {
+        (low.1, high.1) = (0.0, 0.0);
     }
-    for axis in 0..2 {
-        let (a, b) = (original[prev.point][axis], original[next.point][axis]);
-        let (da, db) = (prev.delta[axis], next.delta[axis]);
-        let (low, high) = if a < b { (da, db) } else { (db, da) };
-        for (total, original) in total[gap.clone()].iter_mut().zip(&original[gap.clone()]) {
-            let value = original[axis];
-            total[axis] += if a == b {
-                if da == db { da } else { 0.0 }
-            } else if value <= a.min(b) {
-                low
-            } else if value >= a.max(b) {
-                high
-            } else {
-                da + (value - a) / (b - a) * (db - da)
-            };
+    let slope = (high.1 - low.1) / (high.0 - low.0);
+    move |at| {
+        if at <= low.0 {
+            low.1
+        } else if at >= high.0 {
+            high.1
+        } else {
+            low.1 + (at - low.0) * slope
         }
     }
 }
@@ -350,6 +353,18 @@ mod tests {
         let y = [0.0, 0.0, 0.0, 2.0, 0.0, 5.0, 0.0];
         let x = [0.0, 0.0, 10.0, 10.0, 15.0, 20.0, 20.0];
         assert_eq!(deltas.total, [0, 1, 2, 3, 4, 5, 6].map(|i| [x[i], y[i]]));
+    }
+
+    #[test]
+    fn infers_in_proportion_to_the_distance_from_either_listed_point() {
+        // Point 1 lies three quarters of the way to point 0, in the gap after
+        // it, and point 3 a quarter, in the gap before it.
+        let original = [40.0, 30.0, 0.0, 10.0].map(|x| [x, 0.0]);
+        let table = gvar_table(&[(16384, Some(vec![2, 0x01, 0, 2]), vec![8, 0], vec![0, 0])]);
+        let gvar = Gvar::new(&table, 1).unwrap();
+        let (mut deltas, mut work) = (Deltas::default(), Work::new(u64::MAX));
+        super::gvar(&gvar, 0, &[16384], &original, &[4], &mut deltas, &mut work).unwrap();
+        assert_eq!(deltas.total, [8.0, 6.0, 0.0, 2.0].map(|x| [x, 0.0]));
     }
 
     #[test]
