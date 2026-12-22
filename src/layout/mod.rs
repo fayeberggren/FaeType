@@ -234,7 +234,7 @@ impl ParagraphLayout {
                 .filter(|span| !span.range.is_empty())
                 .all(|span| chinese_or_japanese(&span.style.language));
             let flags = breaking::flags(&text[range.clone()], cj);
-            let items = paragraph_items(text, &range, &mut resolver, &bidi.levels, &flags);
+            let items = itemize::items(text, &range, &bidi.levels, &flags, &mut resolver);
             let baselines = baseline_table(&items, spans);
             let source = Source {
                 text,
@@ -490,78 +490,6 @@ fn byte_levels(text: &str, bidi: &Paragraph) -> Vec<u8> {
         levels[offset..offset + c.len_utf8()].fill(level);
     }
     levels
-}
-
-/// The items of the bidi paragraph `text[paragraph]`, whose characters have
-/// `levels` and which has the break `flags`: each tab alone, and between
-/// them its runs of one level and of style spans that shape alike, between
-/// mandatory breaks, so no cluster holds one, each grapheme cluster whole at
-/// its first character's level and in its span, itemised by script,
-/// presentation, and face, each item taking the first span of its run, its
-/// faces from `resolver`. O(n × faces + s × (faces + features)) for s spans,
-/// the second from comparing styles at each span change, plus the resolver's
-/// work.
-fn paragraph_items(
-    text: &str,
-    paragraph: &Range<usize>,
-    resolver: &mut Resolver,
-    levels: &[u8],
-    flags: &[u8],
-) -> Vec<Item> {
-    let spans = resolver.spans();
-    let local = &text[paragraph.clone()];
-    let mut runs: Vec<(Range<usize>, usize, u8)> = Vec::new();
-    let mut span = spans.partition_point(|span| span.range.end <= paragraph.start);
-    // Whether the current span shapes like the last run's first span.
-    let (mut previous, mut alike) = (usize::MAX, false);
-    let mut after_tab = false;
-    for ((offset, c), &level) in local.char_indices().zip(levels) {
-        let end = offset + c.len_utf8();
-        if flags[offset] & breaking::GRAPHEME == 0 {
-            if let Some((range, ..)) = runs.last_mut() {
-                range.end = end;
-            }
-            continue;
-        }
-        while spans[span].range.end <= paragraph.start + offset {
-            span += 1;
-        }
-        if span != previous {
-            previous = span;
-            alike = runs
-                .last()
-                .is_some_and(|&(_, first, _)| spans[first].style.shapes_like(&spans[span].style));
-        }
-        let mandatory = flags[offset] & breaking::MANDATORY != 0;
-        let apart = mandatory || after_tab || c == '\t';
-        after_tab = c == '\t';
-        match runs.last_mut() {
-            Some((range, _, l)) if alike && *l == level && !apart => range.end = end,
-            _ => {
-                runs.push((offset..end, span, level));
-                alike = true;
-            }
-        }
-    }
-    let ranges: Vec<(Range<usize>, usize)> = runs
-        .iter()
-        .map(|(range, span, _)| (range.clone(), *span))
-        .collect();
-    itemize::itemize_runs(local, flags, &ranges, resolver)
-        .into_iter()
-        .map(|(run, item)| {
-            let (_, span, level) = runs[run];
-            Item {
-                range: paragraph.start + item.range.start..paragraph.start + item.range.end,
-                face: item.face,
-                script: item.script,
-                presentation: item.presentation,
-                span,
-                level,
-                shift: 0.0,
-            }
-        })
-        .collect()
 }
 
 /// Checks that `spans` partition `text` in order on character boundaries
