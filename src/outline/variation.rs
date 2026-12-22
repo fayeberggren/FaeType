@@ -51,14 +51,15 @@ pub struct Deltas {
 
 /// Sums into `deltas.total` the `gvar` deltas of `glyph` at `coords` for
 /// its points `original`, phantom points last, whose contours end at the
-/// exclusive indices `ends`, charging `work` as it goes, each part before
-/// it is done but the packed point numbers, at most 32.767 of them, which
-/// it reads with the headers when shared and with their tuple when
-/// private: the shared point numbers and the axes of every tuple header,
-/// then the points, which IUP may infer, and the listed deltas of every
-/// tuple applied; it fails once that passes `work`'s limit. O(min(m + t ×
-/// (a + n + l), limit) + m + l) for m shared point numbers, t tuples, a
-/// axes, n points, and l listed deltas per tuple.
+/// exclusive indices `ends`, charging `work` as it goes: the shared point
+/// numbers and the axes of every tuple header, then the points, which IUP
+/// may infer, and the listed deltas and their runs of every tuple applied.
+/// It charges each part before it is done but two: the packed point
+/// numbers, at most 32.767 of them, which it reads with the headers when
+/// shared and with their tuple when private, and the runs, which it counts
+/// as it unpacks a tuple's deltas. It fails once the count passes `work`'s
+/// limit. O(min(m + t × (a + n + l), limit) + m + l) for m shared point
+/// numbers, t tuples, a axes, n points, and l listed deltas per tuple.
 pub fn gvar(
     gvar: &Gvar,
     glyph: u16,
@@ -78,7 +79,8 @@ pub fn gvar(
     while let Some(tuple) = tuples.next(coords)? {
         let listed = tuple.points.listed(count);
         work.charge((count + listed) as u64)?;
-        tuple.deltas(listed, &mut deltas.x, &mut deltas.y)?;
+        let runs = tuple.deltas(listed, &mut deltas.x, &mut deltas.y)?;
+        work.charge(runs as u64)?;
         let scalar = tuple.scalar;
         if tuple.points.all() {
             for (total, (&x, &y)) in deltas.total.iter_mut().zip(deltas.x.iter().zip(&deltas.y)) {
@@ -306,8 +308,9 @@ mod tests {
         let mut deltas = Deltas::default();
         let mut work = Work::new(u64::MAX);
         super::gvar(&gvar, 0, &[16384], &original, &[4], &mut deltas, &mut work).unwrap();
-        // One header of one axis, and a tuple of 5 points listing 2.
-        assert_eq!(work.spent, 1 + 5 + 2);
+        // One header of one axis, and a tuple of 5 points listing 2, with a
+        // run of deltas on each axis.
+        assert_eq!(work.spent, 1 + 5 + 2 + 2);
         assert_eq!(deltas.total[0], [10.0, 4.0]);
         assert_eq!(deltas.total[1], [20.0, 4.0]);
         assert_eq!(deltas.total[2], [30.0, 4.0]);
@@ -322,7 +325,7 @@ mod tests {
         super::gvar(&gvar, 0, &[-8192], &original, &[4], &mut deltas, &mut work).unwrap();
         assert!(deltas.total.iter().all(|d| *d == [0.0, 0.0]));
         // A header read and no tuple applied.
-        assert_eq!(work.spent, 2 * 8 + 1);
+        assert_eq!(work.spent, 2 * 10 + 1);
     }
 
     #[test]

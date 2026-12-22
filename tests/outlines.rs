@@ -666,7 +666,7 @@ const LIMIT_SETS: [&str; 4] = [
 
 /// The margin every real glyph keeps under [`MAX_WORK`]: the heaviest,
 /// glyph 1 of HarfBuzz's BitcountInk.H.ttf inside its design space, spends
-/// 305.700.
+/// 342.484.
 const WORK_MARGIN: u64 = 16;
 
 /// The size at which every glyph flattens, in pixels per em, and the

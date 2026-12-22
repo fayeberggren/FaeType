@@ -432,7 +432,7 @@ or the limit a caller gives `FaceInstance::outline_within`.
 | Format | One unit for each |
 |---|---|
 | `glyf` | glyph visited; 6 units for each component record read; contour end and point read; point that a component's placement moves, twice when point-matched |
-| `glyf` with `gvar`, on every visit | shared point number; axis of every tuple header; point of each applied tuple, over which IUP infers; delta listed |
+| `glyf` with `gvar`, on every visit | shared point number; axis of every tuple header; point of each applied tuple, over which IUP infers; delta listed; run of its deltas, charged once they are read |
 | Phantom points alone | glyph read on the way to them; 6 units for each component record there; shared point number; axis of every tuple header; point number of an applied tuple's own; run of its deltas, charged once they are read |
 | CFF and CFF2 | operator and operand; operand that `blend` reads; charset entry that `seac`'s two lookups may search |
 
@@ -444,8 +444,8 @@ tuples apply, and not at the axes' ends:
 
 | Heaviest load | Units | The limit is |
 |---|---|---|
-| Of the HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in `target/data/` and of `tests/fonts/`, at each axis extreme, named instance, and 16 places inside each design space: glyph 1 of HarfBuzz's `BitcountInk.H.ttf` | 305.700 | 20 times that |
-| Found in [searching](#face-strain) variable fonts' design spaces: glyph 1554 of Handjet, at `wght` 100, `ELGR` 1,35, and `ELSH` 15,5 | 3.083.491 | 2,04 times that |
+| Of the HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in `target/data/` and of `tests/fonts/`, at each axis extreme, named instance, and 16 places inside each design space: glyph 1 of HarfBuzz's `BitcountInk.H.ttf` | 342.484 | 18 times that |
+| Found in [searching](#face-strain) variable fonts' design spaces: glyph 1554 of Handjet, at `wght` 100, `ELGR` 1,35, and `ELSH` 15,5 | 3.247.831 | 1,94 times that |
 
 ## Grid fitting
 
@@ -1898,7 +1898,7 @@ each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
 
 | Outline glyphs | Instructions | The face turns hostile |
 |---|---|---|
-| Loading in just under 3 × 2²¹ units, for extents or a raster at 16 px, most in `gvar` point numbers and deltas each packed as a run of its own | 1,5 × 10⁹ a load | Never |
+| Loading in just under 3 × 2²¹ units, for extents or a raster at 16 px, most in the headers of `gvar` tuples with an intermediate region on the one axis | 9,8 × 10⁸ a load | Never |
 | Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,0 × 10⁸ a raster | Never |
 | Of 3.300 random curves at 4.096 px, weighing just under what a raster lets out there, coverage on the CPU included | 2,4 × 10⁹ a raster | Never |
 | Of 9.700 such curves, close to the glyph limit | 6,7 × 10⁹ a raster | At its third draw |
@@ -1942,7 +1942,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 
 | Heaviest | Under what it lets out |
 |---|---|
-| Raster: glyph 1563 of Handjet at 4.096 px, at `wght` 900, `ELGR` 1,34, and `ELSH` 13 | 1,58 times, and 2,0 or more at each smaller size of the table below |
+| Raster: glyph 1563 of Handjet at 4.096 px, at `wght` 900, `ELGR` 1,34, and `ELSH` 13 | 1,57 times, and 1,9 or more at each smaller size of the table below |
 | Colour picture: glyph 254 of color-fonts' noto_flags CFF2 build at 8 px | 1,22 times or more |
 | Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.237 units | 3,98 times |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
@@ -1983,7 +1983,7 @@ work fits it:
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
 | Raster drain, what a raster lets out | 101.187.840 | 101.450.752 | 101.978.112 | 103.038.976 | 109.576.192 | 138.674.176 | 302.252.032 |
-| Raster | 20,1 | 20,2 | 20,2 | 20,3 | 19,0 | 7,4 | 3,9 |
+| Raster | 18,0 | 18,0 | 18,1 | 18,2 | 17,3 | 7,4 | 3,9 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |

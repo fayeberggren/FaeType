@@ -1910,7 +1910,8 @@ pub mod tests {
         let gvar = gvar_table(1, 2, &[2, 0x01, 0, 2], &[0x01, 1, 1, 0x01, 1, 1]);
         let read = 1 + 1 + 4;
         // The 2 shared point numbers and 2 one-axis headers, then each
-        // tuple's 4 points and 4 phantom points, and its 2 listed deltas.
+        // tuple's 4 points and 4 phantom points, its 2 listed deltas, and
+        // their run on each axis.
         let (drawn, work) = decode_varied(
             std::slice::from_ref(&square),
             Some(&gvar),
@@ -1918,9 +1919,15 @@ pub mod tests {
             0,
             MAX_WORK,
         );
-        assert_eq!(work, read + 2 + 2 + 2 * (8 + 2));
+        assert_eq!(work, read + 2 + 2 + 2 * (8 + 2 + 2));
         let (commands, _) = drawn.unwrap();
         assert_eq!(commands[0], Command::Move([2.0, 2.0]));
+        // Each delta packed as a run of its own.
+        let single = gvar_table(1, 2, &[2, 0x01, 0, 2], &[0, 1, 0, 1, 0, 1, 0, 1]);
+        let squares = std::slice::from_ref(&square);
+        let (same, work) = decode_varied(squares, Some(&single), &[16384], 0, MAX_WORK);
+        assert_eq!(work, read + 2 + 2 + 2 * (8 + 2 + 4));
+        assert_eq!(same.unwrap().0, commands);
         // Where no tuple applies, the shared numbers and headers still
         // count.
         let (_, work) = decode_varied(&[square], Some(&gvar), &[-16384], 0, MAX_WORK);

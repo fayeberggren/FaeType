@@ -226,15 +226,16 @@ pub struct Tuple<'a> {
 }
 
 impl Tuple<'_> {
-    /// Unpacks `count` x deltas, then `count` y deltas, into `x` and `y`.
-    /// O(count).
-    pub fn deltas(&self, count: usize, x: &mut Vec<i32>, y: &mut Vec<i32>) -> Result<()> {
+    /// Unpacks `count` x deltas, then `count` y deltas, into `x` and `y`,
+    /// and returns the number of runs. O(count).
+    pub fn deltas(&self, count: usize, x: &mut Vec<i32>, y: &mut Vec<i32>) -> Result<usize> {
+        let mut runs = 0;
         let mut reader = Reader::new(self.deltas);
         for axis in [x, y] {
             axis.clear();
-            unpack(&mut reader, count, 0..count, |_, delta| axis.push(delta))?;
+            runs += unpack(&mut reader, count, 0..count, |_, delta| axis.push(delta))?;
         }
-        Ok(())
+        Ok(runs)
     }
 
     /// The scaled deltas of the phantom points at `places` among `listed`

@@ -17,7 +17,7 @@ use super::raster::UNIT;
 use super::tables::{Error, Result, Tag};
 
 /// The most decoder work one outline load may spend, as [`Work`] counts
-/// it: 3 × 2²¹, 2,04 times the 3.083.491 of the heaviest load found in
+/// it: 3 × 2²¹, 1,94 times the 3.247.831 of the heaviest load found in
 /// searching variable fonts' design spaces: glyph 1554 of Handjet at
 /// `wght` 100, `ELGR` 1,35, and `ELSH` 15,5, where more of its tuples apply
 /// than at any corner.
