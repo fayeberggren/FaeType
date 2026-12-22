@@ -300,7 +300,7 @@ pub(super) mod tests {
 
     /// The ligatures of one glyph, each with the parts behind the first and a
     /// digit for what it becomes.
-    fn ligatures(rules: &[(&str, u8)]) -> Vec<u8> {
+    pub fn ligatures(rules: &[(&str, u8)]) -> Vec<u8> {
         let ligature = |&(parts, becomes): &(&str, u8)| {
             let mut out = Bytes::default();
             out.u16(becomes.into()).u16(parts.len() as u16 + 1);

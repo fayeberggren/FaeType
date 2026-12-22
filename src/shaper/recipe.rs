@@ -20,7 +20,7 @@ use crate::unicode::props::{GeneralCategory, Script, get};
 pub(super) static DEFAULT: Part = plain(Shaper::Default);
 pub(super) static HEBREW: Part = plain(Shaper::Hebrew);
 
-const fn plain(shaper: Shaper) -> Part {
+pub(super) const fn plain(shaper: Shaper) -> Part {
     Part {
         shaper,
         stages: &[],
@@ -29,7 +29,7 @@ const fn plain(shaper: Shaper) -> Part {
         goes_on: |_| false,
         rewrite: None,
         automaton: None,
-        first: &[],
+        first: [&[]; 2],
         last: None,
     }
 }
@@ -532,7 +532,9 @@ impl Recipe {
             recipe.enter(number == 1, &named, &wants, picks);
         }
         let mut entries = recipe.entries.iter();
-        if let Some(first) = entries.position(|entry| entry.inside) {
+        let apart = question.requested == question.shaped
+            && recipe.choices.iter().all(|its| its.alternate.is_some());
+        if let Some(first) = entries.position(|entry| entry.inside && apart) {
             let more = entries.take_while(|entry| entry.inside).count();
             recipe.units = first as u16..(first + 1 + more) as u16;
         }
@@ -621,10 +623,10 @@ impl Recipe {
 }
 
 /// Sets the switches of the fractions, and those of the caller's ranges over
-/// all that the script has set so far. It stands behind the first steps of the
-/// part and before every other step and entry, while clusters rise, or fall in
-/// a run that is shaped against the direction asked for. O(glyphs + requests ×
-/// log glyphs + glyphs in each range).
+/// all that the script has set so far. It stands between the two rows of
+/// [`Part::first`], while clusters rise, or fall in a run that is shaped against
+/// the direction asked for. O(glyphs + requests × log glyphs + glyphs in each
+/// range).
 pub(super) fn settle(job: &mut Job) {
     fractions(job);
     let rises = job.run.direction == job.recipe.shaped;
@@ -1005,6 +1007,19 @@ mod tests {
             recipe.steps.iter().map(|step| step.0).collect::<Vec<_>>(),
             [4, 7]
         );
+        // No units against the script's direction, nor where an entry draws.
+        let against = font.recipe(&run(Script::Devanagari, "", RTL), "", &SYLLABIC);
+        assert_eq!((&against.entries[4].inside, against.units), (&true, 0..0));
+        let systems: &Systems = &[(b"DFLT", b"dflt", None, &[0, 1])];
+        let features: [(&[u8; 4], &[u16]); 2] = [(b"locl", &[0]), (b"rand", &[1])];
+        let draws = open(vec![(b"GSUB", layout(systems, &features, &[1, 3], &[]))]);
+        for (asked, units) in [("", 0..0), ("rand=1", 1..2)] {
+            let recipe = draws.recipe(&run(Script::Devanagari, "", LTR), asked, &SYLLABIC);
+            assert_eq!(
+                (entries(&recipe).as_str(), recipe.units),
+                ("1 | 0i | /", units)
+            );
+        }
         // Without any table the steps remain.
         let recipe = open(vec![]).recipe(&run(Script::Devanagari, "", LTR), "", &SYLLABIC);
         assert_eq!((entries(&recipe).as_str(), recipe.units), ("| | /", 0..0));

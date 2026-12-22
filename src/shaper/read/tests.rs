@@ -135,7 +135,7 @@ fn part(shaper: Shaper) -> Part {
         goes_on: |_| false,
         rewrite: None,
         automaton: None,
-        first: &[],
+        first: [&[]; 2],
         last: None,
     }
 }

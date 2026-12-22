@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::check::check;
 use super::position::{place, settle};
-use super::rules::try_at;
+use super::walk::walk;
 use super::*;
 use crate::face::Face;
 use crate::tables::layout::Table;
@@ -209,40 +209,6 @@ fn read(job: &mut Job, text: &[char], switches: &[u32]) {
     }
 }
 
-/// Runs `entries` over the row, each over all of it (S1).
-pub(super) fn walk(job: &mut Job, entries: Range<usize>) {
-    for entry in entries {
-        job.entry = entry as u16;
-        let lookup = job.recipe.entries[entry].lookup;
-        let Some(layout) = job.layout() else {
-            return;
-        };
-        let own = layout.lookups.list[usize::from(lookup)];
-        let tries = |job: &Job, place| {
-            let view = job.input(&own);
-            view.is_on(&job.row[place]) && !view.passes(&job.row[place])
-        };
-        if own.kind == 8 && job.entry < job.recipe.placing {
-            for place in (0..job.row.len()).rev() {
-                if tries(job, place) {
-                    try_at(job, lookup, place, None, 0);
-                }
-            }
-            continue;
-        }
-        let mut place = 0;
-        while place < job.row.len() {
-            place = match tries(job, place) {
-                true => {
-                    let tried = try_at(job, lookup, place, None, 0);
-                    if tried.matched { tried.on } else { place + 1 }
-                }
-                false => place + 1,
-            };
-        }
-    }
-}
-
 /// Calls `then` with a job for the face in `data` and `text`, which it has read
 /// and shapes by `options`. The bytes of the tables go through `damage` once
 /// they are checked.
@@ -293,10 +259,10 @@ pub(super) fn with_text<T>(
 
 /// Shapes what [`with_text`] has read.
 pub(super) fn shape(job: &mut Job) {
-    let placing = usize::from(job.recipe.placing);
+    let placing = job.recipe.placing;
     walk(job, 0..placing);
     place(job);
-    walk(job, placing..job.recipe.entries.len());
+    walk(job, placing..job.recipe.entries.len() as u16);
     settle(job);
 }
 

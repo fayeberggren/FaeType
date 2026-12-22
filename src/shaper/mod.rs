@@ -19,6 +19,7 @@ mod rules;
 mod substitute;
 mod syllable;
 mod tags;
+mod walk;
 mod work;
 
 #[cfg(test)]
@@ -445,8 +446,9 @@ struct Part {
     rewrite: Option<fn(&mut Job, &mut Vec<Record>)>,
     /// How its syllables are cut, if it has any.
     automaton: Option<&'static Automaton>,
-    /// What it does to the whole row behind the cut, before every lookup.
-    first: &'static [Step],
+    /// What it does to the whole row behind the cut and before every lookup:
+    /// before the caller's ranges are laid over its switches, and behind that.
+    first: [&'static [Step]; 2],
     /// What it does to the placed glyphs, before clusters share their flag.
     last: Option<Step>,
 }
@@ -506,7 +508,9 @@ struct Recipe {
     /// The number of `GPOS`'s first entry, behind all of `GSUB`'s.
     placing: u16,
     /// The entries that stay inside a syllable, from the first one up to the
-    /// next that doesn't.
+    /// next that doesn't, which can run through one syllable after the other.
+    /// None if that shows: where an entry draws, and in a run shaped against its
+    /// script, as there a deletion reaches the glyph before (C2).
     units: Range<u16>,
     /// Each step behind the first ones, before the entry of its number.
     steps: Vec<(u16, Step)>,

@@ -68,7 +68,11 @@ fn nothing(place: Place) -> Tried {
 
 /// The bytes of `subtable` from its start on, and the index of `glyph` in its
 /// coverage. `None` if it doesn't begin there. O(log glyphs).
-fn begins<'a>(layout: Layout<'a>, subtable: &Subtable, glyph: u16) -> Option<(&'a [u8], u16)> {
+pub(super) fn begins<'a>(
+    layout: Layout<'a>,
+    subtable: &Subtable,
+    glyph: u16,
+) -> Option<(&'a [u8], u16)> {
     let covered = from(layout.data, subtable.coverage?.get() as usize).ok()?;
     let index = coverage(covered, glyph)?;
     Some((from(layout.data, subtable.at as usize).ok()?, index))
@@ -128,6 +132,9 @@ fn context(job: &mut Job, lookup: &Lookup, rules: Rules, place: Place, level: u8
 /// lie in the row. O(records × positions), and what the lookups cost.
 fn call(job: &mut Job, records: &[u8], start: usize, level: u8) -> Place {
     let mut end = job.taken.last().map_or(0, |last| last + 1);
+    let inside = job.recipe.entries[usize::from(job.entry)].inside;
+    let first = job.taken.get(start).filter(|_| inside);
+    let own = first.map(|&first| job.row[first].syllable);
     for record in records.chunks_exact(4) {
         // N9.
         if level == LEVELS || !job.work.charge(1) {
@@ -154,11 +161,11 @@ fn call(job: &mut Job, records: &[u8], start: usize, level: u8) -> Place {
             taken.drain(behind..taken.len().min(behind + fewer));
             taken[behind..].iter_mut().for_each(|later| *later -= fewer);
             end = place.max(end.saturating_sub(fewer));
-            // The glyph may have been the last one of the row.
-            let last = job.row.stretch().end;
-            if taken.last().is_some_and(|&later| later >= last) {
-                taken.pop();
-            }
+            // The glyph may have been the last one of the row, or of the
+            // syllable that the rule keeps to.
+            let (row, last) = (&job.row, job.row.stretch().end);
+            let leaves = |later| later >= last || own.is_some_and(|own| row[later].syllable != own);
+            taken.pop_if(|later| leaves(*later));
         } else {
             continue;
         }
@@ -208,11 +215,11 @@ pub(super) mod tests {
 
     /// The type and the flags of a lookup, and its subtables, each with the
     /// glyphs that it begins at.
-    type Written<'a> = (u8, u16, &'a [(&'a str, Vec<u8>)]);
+    pub type Written<'a> = (u8, u16, &'a [(&'a str, Vec<u8>)]);
 
     /// Calls `then` with a job whose two tables both hold `lookups`, as
     /// [`with_tables`].
-    fn with(lookups: &[Written], text: &str, work: &Work, then: impl FnOnce(&mut Job)) {
+    pub fn with(lookups: &[Written], text: &str, work: &Work, then: impl FnOnce(&mut Job)) {
         let (mut data, mut found) = (vec![0; 2], Lookups::default());
         for &(kind, flags, subtables) in lookups {
             let first = found.subtables.len() as u32;
@@ -242,7 +249,7 @@ pub(super) mod tests {
 
     /// A context by glyph with these rules for its only first glyph: the glyphs
     /// behind that, and the records.
-    fn contexts(rules: &[(&str, &[u16])]) -> Vec<u8> {
+    pub fn contexts(rules: &[(&str, &[u16])]) -> Vec<u8> {
         let rule = |&(input, records): &(&str, &[u16])| {
             let mut numbers = vec![input.len() as u16 + 1, records.len() as u16 / 2];
             numbers.extend(input.bytes().map(u16::from));
@@ -254,7 +261,7 @@ pub(super) mod tests {
     }
 
     /// Adds `more` to its glyphs.
-    fn delta(more: u16) -> Vec<u8> {
+    pub fn delta(more: u16) -> Vec<u8> {
         words(&[1, 0, more])
     }
 
@@ -316,6 +323,23 @@ pub(super) mod tests {
             let glyphs = usize::from(LEVELS) + 1;
             assert_eq!((job.row.len(), tried.on), (glyphs, glyphs));
         });
+    }
+
+    #[test]
+    fn a_record_finds_no_glyph_of_another_syllable() {
+        // The first record deletes the last glyph of the input.
+        let lookups: [Written; 3] = [
+            (5, 0, &[("a", contexts(&[("b", &[1, 1, 1, 2])]))]),
+            (2, 0, &[("b", listing(&[1, 0], &[array(&[])]))]),
+            (1, 0, &[("c", delta(1))]),
+        ];
+        let work = Work::of_run(9);
+        for (text, becomes) in [("abc", "ad"), ("ab|c", "ac"), ("ab", "a")] {
+            with(&lookups, text, &work, |job| {
+                assert_eq!(try_at(job, 0, 0, None, 0).on, 1);
+                assert_eq!(glyphs(job), becomes);
+            });
+        }
     }
 
     #[test]
