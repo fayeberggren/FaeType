@@ -543,25 +543,23 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found 
     found
 }
 
-/// The sizes, in pixels per em, at which the face's `EBDT` strikes may
-/// replace outlines ([`coverage_glyph`]): those of its square strikes,
-/// sorted and each once; none without `EBLC` and `EBDT` that parse.
-/// O(s log s) for s strikes.
-pub fn coverage_sizes(face: &Face) -> Vec<u8> {
+/// Whether, by size in pixels per em, the face's `EBDT` strikes may replace
+/// outlines ([`coverage_glyph`]): at the sizes of its square strikes; at
+/// none without `EBLC` and `EBDT` that parse. O(s) for s strikes.
+pub fn coverage_sizes(face: &Face) -> [bool; 256] {
+    let mut sizes = [false; 256];
     let font = face.font();
     let (Some(eblc), Some(ebdt)) = (font.table(tag::EBLC), font.table(tag::EBDT)) else {
-        return Vec::new();
+        return sizes;
     };
     let (Ok(eblc), Ok(_)) = (Eblc::parse(eblc), Ebdt::parse(ebdt)) else {
-        return Vec::new();
+        return sizes;
     };
-    let mut sizes: Vec<u8> = (0..eblc.strike_count())
-        .filter_map(|index| eblc.strike(index).ok())
-        .filter(|strike| strike.ppem_x == strike.ppem_y)
-        .map(|strike| strike.ppem_x)
-        .collect();
-    sizes.sort_unstable();
-    sizes.dedup();
+    for strike in (0..eblc.strike_count()).filter_map(|index| eblc.strike(index).ok()) {
+        if strike.ppem_x == strike.ppem_y {
+            sizes[usize::from(strike.ppem_x)] = true;
+        }
+    }
     sizes
 }
 

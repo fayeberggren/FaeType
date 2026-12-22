@@ -765,6 +765,8 @@ fn draws_ebdt_glyphs_only_at_their_strike_size_while_enabled() {
             }],
         ),
     ]);
+    let sizes = coverage_sizes(&face);
+    assert!((0..256).all(|ppem| sizes[ppem] == [12, 16].contains(&ppem)));
     let on = EmbeddedBitmap::default();
     let glyph = coverage_glyph(&face, 1, 12.0, on).unwrap();
     assert_eq!(

@@ -124,13 +124,13 @@ pub(super) struct Fallback {
 const FALLBACKS: usize = 4096;
 
 /// The forms a face's glyphs take besides their outlines: whether it has
-/// a colour presentation in any format, and the sizes, in pixels per em,
-/// of its square `EBDT` strikes, which replace outlines at exactly those
-/// sizes.
+/// a colour presentation in any format, and by size, in pixels per em,
+/// whether it has a square `EBDT` strike, which replaces outlines at
+/// exactly that size.
 #[derive(Debug)]
 pub(crate) struct Formats {
     color: bool,
-    ebdt: Vec<u8>,
+    ebdt: [bool; 256],
 }
 
 impl Formats {
@@ -197,7 +197,7 @@ impl GlyphCache {
         let ppem = style.size / 4;
         let embedded = style.embedded_bitmap.0
             && style.size.is_multiple_of(4)
-            && u8::try_from(ppem).is_ok_and(|ppem| formats.ebdt.contains(&ppem));
+            && formats.ebdt.get(ppem as usize) == Some(&true);
         let color = |foreground: Option<Color>| Key::Color {
             instance: instance.clone(),
             glyph,
