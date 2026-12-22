@@ -30,7 +30,7 @@ use super::outline::{
     Command, FlattenMap, Hints, IDENTITY, Info, Kind, MAX_WORK, Pen, Point, Setting, Transform,
     Work, apply, cff, glyf, variation,
 };
-use super::overlap;
+use super::overlap::Sweep;
 use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
 use super::shape::accel::Layout;
 use super::shape::tag::script_tags;
@@ -702,6 +702,7 @@ pub struct Scratch {
     scaled: Option<(Weak<Instance>, u32, fit::Scaled)>,
     /// The last outline load's decoder work.
     work: u64,
+    sweep: Sweep,
     /// The strips of the last raster larger than an atlas entry.
     tiling: Tiling,
 }
@@ -835,7 +836,7 @@ pub struct RasterWork {
     pub decode: u64,
     /// The points its flattening sampled, kept or dropped.
     pub points: u64,
-    /// Its overlap test's work ([`overlap::overlaps_within`]).
+    /// Its overlap test's work ([`Sweep::overlaps`]).
     pub overlap: u64,
     /// Its fill work ([`raster::max_work`]).
     pub fill: u64,
@@ -1736,19 +1737,25 @@ impl FaceInstance {
 
     /// Whether the path renderer supersamples `polygons`, the flattening
     /// of an outline `info` describes: the [overlap flag](super::overlap)
-    /// of its entry. O(as for [`overlap::overlaps`]) when the overlap test
+    /// of its entry. O(as for [`Sweep::overlaps`]) when the overlap test
     /// decides it, else O(1).
     pub fn overlap(&self, info: Info, polygons: &Polygons) -> bool {
-        self.overlap_within(info, polygons, u64::MAX).0
+        self.overlap_within(info, polygons, u64::MAX, &mut Scratch::default())
+            .0
     }
 
     /// [`FaceInstance::overlap`] with the overlap test within `limit`
-    /// ([`overlap::overlaps_within`]), and the work the test spent, 0 when
-    /// it does not run. O(as for [`overlap::overlaps_within`]) when it
-    /// runs, else O(1).
-    pub fn overlap_within(&self, info: Info, polygons: &Polygons, limit: u64) -> (bool, u64) {
+    /// ([`Sweep::overlaps`]), and the work the test spent, 0 when it does
+    /// not run. O(as for [`Sweep::overlaps`]) when it runs, else O(1).
+    pub fn overlap_within(
+        &self,
+        info: Info,
+        polygons: &Polygons,
+        limit: u64,
+        scratch: &mut Scratch,
+    ) -> (bool, u64) {
         let face = &self.0.face;
-        let test = || overlap::overlaps_within(polygons, limit);
+        let mut test = || scratch.sweep.overlaps(polygons, limit);
         match info.kind {
             _ if face.bundled => test(),
             Kind::Glyf { .. } if info.overlap_flag => (true, 0),
@@ -1863,9 +1870,8 @@ impl FaceInstance {
             points,
             ..RasterWork::default()
         };
-        let drawn = info.and_then(|info| {
-            self.fill(info, &polygons, size, &mut scratch.tiling, lines, &mut work)
-        });
+        let drawn =
+            info.and_then(|info| self.fill(info, &polygons, size, scratch, lines, &mut work));
         scratch.polygons = polygons;
         (drawn, work)
     }
@@ -1873,7 +1879,7 @@ impl FaceInstance {
     /// The coverage lines and raster of `polygons`, the flattening of an
     /// outline `info` describes, at `size` px per em, appended to `lines`;
     /// an error when filling them would pass [`raster::max_work`], which
-    /// `tiling` counts for a raster larger than an atlas entry; the overlap
+    /// `scratch` counts for a raster larger than an atlas entry; the overlap
     /// test's and the fill's work into `work`, the latter at most its
     /// limit. O(s + k log k + min(f, l)) for s points, k of them extrema of
     /// their contours, the fill's f units of work, and the limit l.
@@ -1882,11 +1888,11 @@ impl FaceInstance {
         info: Info,
         polygons: &Polygons,
         size: f32,
-        tiling: &mut Tiling,
+        scratch: &mut Scratch,
         lines: &mut Vec<Line>,
         work: &mut RasterWork,
     ) -> Result<Option<GlyphRaster>> {
-        tiling.clear();
+        scratch.tiling.clear();
         let Some([x0, y0, x1, y1]) = polygons.bounds() else {
             return Ok(None);
         };
@@ -1905,7 +1911,7 @@ impl FaceInstance {
             height: (bottom - top) as u32,
         };
         let limit = raster::max_work(size);
-        let (overlap, tested) = self.overlap_within(info, polygons, u64::MAX);
+        let (overlap, tested) = self.overlap_within(info, polygons, u64::MAX, scratch);
         work.overlap = tested;
         let factor = if overlap { SUPERSAMPLE as i32 } else { 1 };
         let start = lines.len();
@@ -1920,10 +1926,10 @@ impl FaceInstance {
             raster.height,
             overlap,
             FillRule::NonZero,
-            tiling,
+            &mut scratch.tiling,
         );
         if walked + filled > limit {
-            *tiling = Tiling::default();
+            scratch.tiling = Tiling::default();
             return Err(over);
         }
         work.fill = walked + filled;
@@ -2558,7 +2564,7 @@ mod tests {
     #[test]
     fn a_heavy_overlap_test_decides_exactly_and_strains_the_face() {
         // Glyph 1: 5.600 squares of 20 units, 40 apart, 80 a row; glyph 2 a
-        // composite of two of them apart, so it takes the overlap test.
+        // composite of three of them apart, so it takes the overlap test.
         let squares: Vec<Vec<(i16, i16, bool)>> = (0..5600i16)
             .map(|k| {
                 let (x, y) = (40 * (k % 80), 40 * (k / 80));
@@ -2571,14 +2577,15 @@ mod tests {
             })
             .collect();
         let xy = 0x0002;
-        let pair = composite(&[(1, xy, [0, 0], vec![]), (1, xy, [0, 2900], vec![])]);
-        let face = instance(font_of(&[square(), simple_glyph(&squares, false), pair]));
+        let three = [0, 2900, 5800].map(|y| (1, xy, [0, y], vec![]));
+        let glyphs = [square(), simple_glyph(&squares, false), composite(&three)];
+        let face = instance(font_of(&glyphs));
         let mut scratch = Scratch::default();
         let mut polygons = Polygons::default();
         let at = [0.016, 0.0, 0.0, -0.016, 0.0, 0.0];
         let info = face.polygons(2, at, &mut scratch, &mut polygons).unwrap();
-        let (overlaps, tested) = face.overlap_within(info, &polygons, u64::MAX);
-        assert!(!overlaps && polygons.points.len() == 44_800);
+        let (overlaps, tested) = face.overlap_within(info, &polygons, u64::MAX, &mut scratch);
+        assert!(!overlaps && polygons.points.len() == 67_200);
         // Its 32 units of fill work a unit pass the raster's drain, so the
         // glyph draws exactly, and strains its face each time.
         assert!(32 * tested > RasterWork::drain(16.0), "{tested}");

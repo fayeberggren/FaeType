@@ -5,10 +5,9 @@
 //! Accumulation is exact when the winding number over the outline takes
 //! only 0 and one sign s. On the entry's own 24.8 polygons, with exact
 //! integer arithmetic, the test takes each contour's edges, from each point
-//! to the next and from the last back to the first, once the points that
-//! repeat the one before them are dropped, a contour's last point being the
-//! one before its first, and with them contours of a single point. The
-//! outline overlaps when
+//! to the next and from the last back to the first, leaving out those of no
+//! length, and with them contours of a single place. The outline overlaps
+//! when
 //!
 //! - two edges share a point, crossing, touching, or lying on each other,
 //!   other than the one point where one ends and the next begins; or
@@ -62,13 +61,31 @@
 //! tested over all the time they were neighbours before they part. In any
 //! order the chains alternate, and every index the sweep follows stays
 //! within its chain.
-
-mod tree;
+//!
+//! **The tree** is a relaxed AVL tree, which insertions balance and
+//! removals leave alone (Sen, Tarjan, and Kim, *Deletion Without
+//! Rebalancing in Binary Search Trees*, 2016,
+//! <https://doi.org/10.1145/2903142>). Each opener in it has a rank,
+//! greater than its children's, where a missing child's is −1. The greatest
+//! rank grows in insertions alone, and reaches r only once φʳ or more were
+//! made, φ = (1 + √5) / 2: so whatever order an outline asks for, after i
+//! insertions the tree is at most 1 + log_φ i openers high.
 
 use super::flatten::Polygons;
-use tree::{LEFT, NONE, RIGHT, Tree};
 
 type P = [i32; 2];
+
+/// No chain: what lies beyond the outermost chains on the line, and where
+/// an opener lacks a child. The root is its left child.
+const NONE: u32 = 0;
+
+/// The sides of a chain, as indices.
+const LEFT: usize = 0;
+const RIGHT: usize = 1;
+
+/// The most points of an outline whose buffers stay with a [`Sweep`],
+/// about 2 MB. A hostile glyph may flatten into 2²¹.
+const KEPT: usize = 1 << 14;
 
 /// The point `[x, y]` as one number, which grows with y, then with x. O(1).
 #[inline(always)]
@@ -81,21 +98,34 @@ fn key([x, y]: P) -> i64 {
 /// coordinates. O(1).
 #[inline(always)]
 fn side(a: i64, b: i64, c: i64) -> i64 {
-    let from_a = |p: i64| {
-        (
-            i64::from(p as u32) - i64::from(a as u32),
-            (p >> 32) - (a >> 32),
-        )
-    };
-    let ((bx, by), (cx, cy)) = (from_a(b), from_a(c));
-    bx * cy - by * cx
+    // The difference of two keys is that of their x + 2³² that of their y,
+    // and the terms of 2³² cancel.
+    let rise = |p: i64| (p >> 32) - (a >> 32);
+    let term = |p: i64, q: i64| p.wrapping_sub(a).wrapping_mul(rise(q));
+    term(b, c).wrapping_sub(term(c, b))
+}
+
+/// Where the points from `at` on stop rising, or falling. O(r) for r of
+/// them.
+#[inline(always)]
+fn run<const RISING: bool>(points: &[i64], at: usize) -> usize {
+    let turns = |(a, b): (&i64, &i64)| if RISING { a > b } else { a < b };
+    let mut edges = points[at..].iter().zip(&points[at + 1..]);
+    let last = points.len() - 1 - at;
+    at + edges.position(turns).unwrap_or(last)
+}
+
+/// What to add to a point's index for the next one up `chain`. O(1).
+#[inline(always)]
+fn up(chain: u32) -> u32 {
+    (chain % 2 * 2).wrapping_sub(1)
 }
 
 /// A run of a contour's edges between a lowest point and a highest. Chains
 /// 2j and 2j + 1, from j = 1 on, are the two that start at one lowest
 /// point: the contour falls along the even one and rises along the odd one.
-/// Chain 0 stands for [`NONE`], left of the leftmost chain on the line and
-/// right of the rightmost, and 1 is not used.
+/// Chain 0 is [`NONE`], and 1 is not used.
+#[derive(Clone, Copy, Debug, Default)]
 struct Chain {
     /// The chains beside it on the line.
     beside: [u32; 2],
@@ -103,140 +133,151 @@ struct Chain {
     /// has been tested.
     tested: [u32; 2],
     /// The upper end of the edge that a search last compared, or its
-    /// second point until one has.
+    /// second place until one has.
     found: u32,
+    /// Where it hangs in the tree while it is an opener on the line.
+    parent: u32,
+    child: [u32; 2],
+    /// Greater there than its children's, where a missing one's is −1.
+    rank: i32,
 }
 
 /// An extremum of a contour, and the two chains that start or end there,
 /// in the order of the contour: the falling one first where they start, the
 /// rising one where they end.
+#[derive(Debug)]
 struct Event {
     at: i64,
     chains: [u32; 2],
 }
 
-/// A sweep over an outline.
-#[derive(Default)]
-struct Sweep {
-    /// Each chain's points in turn as [`key`]s, from its lowest up.
+/// The overlap test, and the buffers it reuses.
+#[derive(Debug, Default)]
+pub struct Sweep {
+    /// Each contour's points in turn as [`key`]s, from a highest one round
+    /// to it again.
     points: Vec<i64>,
     chains: Vec<Chain>,
     events: Vec<Event>,
-    /// The openers on the line, each as the half of its number.
-    openers: Tree,
     /// The parity of the openers' numbers, once a chain has started.
     outer: Option<u32>,
     work: u64,
 }
 
-/// Whether `outline`'s contours overlap. O(n + k log k) for n points, k of
-/// them extrema of their contours in y.
-pub fn overlaps(outline: &Polygons) -> bool {
-    overlaps_within(outline, u64::MAX).0
-}
-
-/// Whether the contours of `outline`, of fewer than 2³⁰ points, overlap,
-/// true too once the test's work passes `limit`, where it stops; and the
-/// work it took. A unit is a point or a contour read, a quarter of an
-/// extremum sorted and then started or ended, a chain compared with a
-/// lowest point, an edge a search passes on it, two edges of neighbours
-/// compared, or a step that balances the tree. O(as for [`overlaps`]).
-pub fn overlaps_within(outline: &Polygons, limit: u64) -> (bool, u64) {
-    let (n, c) = (outline.points.len(), outline.ends.len());
-    let mut sweep = Sweep {
-        points: Vec::with_capacity(n + n / 2),
-        chains: Vec::with_capacity(n / 2 + 2),
-        events: Vec::with_capacity(n / 2),
-        ..Sweep::default()
-    };
-    // `NONE`, and the one not used.
-    for _ in 0..2 {
-        sweep.chain([].iter());
-    }
-    let mut ring = Vec::new();
-    for contour in outline.contours() {
-        sweep.lay(contour, &mut ring);
-    }
-    sweep.openers = Tree::new(sweep.chains.len() / 2);
-    let mut events = std::mem::take(&mut sweep.events);
-    events.sort_unstable_by_key(|event| event.at);
-    sweep.work = (n + c + 4 * events.len()) as u64;
-    let mut last = None;
-    for event in &events {
-        let met = if event.chains[0] % 2 == 0 {
-            sweep.start(event)
-        } else {
-            sweep.end(event)
-        };
-        if met || last == Some(event.at) || sweep.work > limit {
-            return (true, sweep.work);
-        }
-        last = Some(event.at);
-    }
-    (false, sweep.work)
-}
-
 impl Sweep {
-    /// Lays out `contour`'s chains and extrema, without the points that
-    /// repeat the one before them; `ring` is room to work in. O(n) for n
-    /// points.
-    fn lay(&mut self, contour: &[P], ring: &mut Vec<i64>) {
-        ring.clear();
-        ring.reserve(2 * contour.len());
-        ring.extend(contour.iter().map(|&point| key(point)));
-        ring.dedup();
-        // The last point is the one before the first, and before itself
-        // when it is alone.
-        if ring.first() == ring.last() {
-            ring.pop();
+    /// Whether the contours of `outline`, of fewer than 2³⁰ points, overlap,
+    /// true too once the test's work passes `limit`, where it stops; and
+    /// the work it took. A unit is a point or a contour, a quarter of an
+    /// extremum, an opener that a search compares, or a step that
+    /// balances the tree. O(n + k log k) for n points, k of them extrema of
+    /// their contours.
+    pub fn overlaps(&mut self, outline: &Polygons, limit: u64) -> (bool, u64) {
+        self.points.clear();
+        self.events.clear();
+        self.chains.clear();
+        // `NONE`, and the one not used.
+        self.chains.push(Chain {
+            rank: -1,
+            ..Chain::default()
+        });
+        self.chains.push(Chain::default());
+        self.outer = None;
+        for contour in outline.contours() {
+            self.lay(contour);
         }
-        let n = ring.len();
-        let highest = |&at: &usize| ring[at] > ring[(at + 1) % n].max(ring[(at + n - 1) % n]);
-        let Some(start) = (0..n).find(highest) else {
+        let mut events = std::mem::take(&mut self.events);
+        self.work = (outline.points.len() + outline.ends.len() + 4 * events.len()) as u64;
+        let overlap = self.sweep(&mut events, limit);
+        self.events = events;
+        let work = self.work;
+        if outline.points.len() > KEPT {
+            *self = Sweep::default();
+        }
+        (overlap, work)
+    }
+
+    /// Lays out `contour`'s chains and extrema. Points that repeat the one
+    /// before them stay inside a chain, or past its highest place, where no
+    /// test takes them for an edge. O(n) for n points.
+    fn lay(&mut self, contour: &[P]) {
+        let Some(&first) = contour.first() else {
             return;
         };
-        // From a highest point round to it again.
-        ring.extend_from_within(..=start);
-        let mut rest = &ring[start..];
+        let base = self.points.len();
+        self.points.extend(contour.iter().map(|&point| key(point)));
+        self.points.push(key(first));
+        // Climb to a highest point, on from the first or else back from it.
+        let mut high = run::<true>(&self.points, base);
+        if self.points[high] == self.points[base] {
+            high = self.points.len() - 1;
+            while high > base && self.points[high - 1] >= self.points[high] {
+                high -= 1;
+            }
+        }
+        self.points.extend_from_within(base + 1..=high);
+        let points = &self.points[..];
         let first = self.chains.len() as u32;
-        while rest.len() > 1 {
-            let low = rest.windows(2).take_while(|edge| edge[0] > edge[1]).count();
-            let (fall, rise) = (&rest[..=low], &rest[low..]);
-            let high = rise.windows(2).take_while(|edge| edge[0] < edge[1]).count();
-            rest = &rise[high..];
-            let falling = self.chain(fall.iter().rev());
-            let rising = self.chain(rise[..=high].iter());
-            let next = if rest.len() > 1 { rising + 1 } else { first };
+        while high + 1 < points.len() {
+            let low = run::<false>(points, high);
+            if low + 1 == points.len() {
+                // All its points lie at one place.
+                return;
+            }
+            high = run::<true>(points, low);
+            let mut second = low - 1;
+            while points[second] == points[low] {
+                second -= 1;
+            }
+            let falling = self.chains.len() as u32;
+            let chain = |second| Chain {
+                tested: [second; 2],
+                found: second,
+                ..Chain::default()
+            };
+            self.chains
+                .extend([chain(second as u32), chain(low as u32 + 1)]);
+            let next = if high + 1 < points.len() {
+                falling + 2
+            } else {
+                first
+            };
             self.events.extend([
                 Event {
-                    at: rise[0],
-                    chains: [falling, rising],
+                    at: points[low],
+                    chains: [falling, falling + 1],
                 },
                 Event {
-                    at: rest[0],
-                    chains: [rising, next],
+                    at: points[high],
+                    chains: [falling + 1, next],
                 },
             ]);
         }
     }
 
-    /// Lays out the chain of `points`, given from its lowest up: its
-    /// number. O(n) for n points.
-    fn chain<'a>(&mut self, points: impl Iterator<Item = &'a i64>) -> u32 {
-        let second = self.points.len() as u32 + 1;
-        self.points.extend(points);
-        self.chains.push(Chain {
-            beside: [NONE; 2],
-            tested: [second; 2],
-            found: second,
-        });
-        self.chains.len() as u32 - 1
+    /// Takes `events` in order: true once one shows an overlap or the work
+    /// passes `limit`. O(k log k) for k events, and O(1) amortised for each
+    /// point.
+    fn sweep(&mut self, events: &mut [Event], limit: u64) -> bool {
+        events.sort_unstable_by_key(|event| event.at);
+        let mut last = i64::MIN;
+        for event in events {
+            let overlap = if event.chains[0] % 2 == 0 {
+                self.start(event)
+            } else {
+                self.end(event)
+            };
+            if overlap || last == event.at || self.work > limit {
+                return true;
+            }
+            last = event.at;
+        }
+        false
     }
 
     /// Starts the two chains of a lowest point: true when they start in one
     /// direction, a chain passes through the point, the two chains around
-    /// it meet up to there, or the chains no longer alternate. O(log k) for
-    /// k chains, and O(1) amortised for each edge it passes.
+    /// it meet up to there, or the chains no longer alternate. O(log k)
+    /// amortised for k chains, and O(1) amortised for each edge it passes.
     fn start(&mut self, event: &Event) -> bool {
         let Event { at, chains } = *event;
         let [falling, rising] =
@@ -250,20 +291,20 @@ impl Sweep {
         } else {
             chains
         };
-        let outer = *self.outer.get_or_insert(pair[LEFT] % 2);
         let mut around = [NONE; 2];
         let (mut parent, mut way) = (NONE, LEFT);
-        let mut node = self.openers.root();
+        let mut node = self.chains[NONE as usize].child[LEFT];
         while node != NONE {
-            let opener = 2 * node + outer;
-            let turn = self.turn(opener, at);
+            let turn = self.turn(node, at);
             if turn == 0 {
                 return true;
             }
             way = if turn > 0 { LEFT } else { RIGHT };
-            around[1 - way] = opener;
-            (parent, node) = (node, self.openers.child(node, way));
+            around[1 - way] = node;
+            (parent, node) = (node, self.chains[node as usize].child[way]);
+            self.work += 1;
         }
+        let outer = *self.outer.get_or_insert(pair[LEFT] % 2);
         let mut opens = outer;
         if around[LEFT] != NONE {
             // One closer lies between the two openers.
@@ -283,14 +324,16 @@ impl Sweep {
             return true;
         }
         // Their new neighbours start here.
-        for (side, chain) in [(RIGHT, around[LEFT]), (LEFT, around[RIGHT])] {
-            let chain = &mut self.chains[chain as usize];
-            chain.tested[side] = chain.found;
+        for side in [LEFT, RIGHT] {
+            let chain = &mut self.chains[around[side] as usize];
+            chain.tested[1 - side] = chain.found;
         }
         self.link(around[LEFT], pair[LEFT]);
         self.link(pair[LEFT], pair[RIGHT]);
         self.link(pair[RIGHT], around[RIGHT]);
-        self.work += self.openers.insert(pair[LEFT] / 2, parent, way);
+        let opener = pair[usize::from(opens != outer)];
+        self.hang(parent, way, opener);
+        self.balance(opener);
         false
     }
 
@@ -299,14 +342,14 @@ impl Sweep {
     /// edge it passes.
     #[inline(always)]
     fn turn(&mut self, chain: u32, at: i64) -> i64 {
-        let found = &mut self.chains[chain as usize].found;
-        self.work += 1;
-        while self.points[*found as usize] < at {
-            *found += 1;
-            self.work += 1;
+        let (found, up) = (&mut self.chains[chain as usize].found, up(chain));
+        let mut high = *found;
+        while self.points[high as usize] < at {
+            high = high.wrapping_add(up);
         }
-        let high = *found as usize;
-        side(self.points[high - 1], self.points[high], at)
+        *found = high;
+        let low = high.wrapping_sub(up);
+        side(self.points[low as usize], self.points[high as usize], at)
     }
 
     /// Ends the two chains of a highest point: true when they are not
@@ -340,14 +383,8 @@ impl Sweep {
             return true;
         }
         self.link(around[LEFT], around[RIGHT]);
-        self.openers.remove(opener / 2, next / 2);
+        self.remove(opener, next);
         false
-    }
-
-    /// Makes `left` and `right` neighbours. O(1).
-    fn link(&mut self, left: u32, right: u32) {
-        self.chains[left as usize].beside[RIGHT] = right;
-        self.chains[right as usize].beside[LEFT] = left;
     }
 
     /// Whether `left` and `right`, neighbours or [`NONE`], share a point,
@@ -361,39 +398,127 @@ impl Sweep {
             return false;
         }
         let points = &self.points[..];
+        // Of two neighbours one falls and one rises, so what goes up the
+        // one goes down the other.
+        let up = up(left);
         let mut l = self.chains[left as usize].tested[RIGHT];
         let mut r = self.chains[right as usize].tested[LEFT];
-        let (mut low_l, mut high_l) = (points[l as usize - 1], points[l as usize]);
-        let (mut low_r, mut high_r) = (points[r as usize - 1], points[r as usize]);
-        let mut tests = 0;
+        let (mut low_l, mut high_l) = (points[l.wrapping_sub(up) as usize], points[l as usize]);
+        let (mut low_r, mut high_r) = (points[r.wrapping_add(up) as usize], points[r as usize]);
+        // A point beside both ends of an edge needs no cross product.
         let met = loop {
-            tests += 1;
             if high_l < high_r {
-                if side(low_r, high_r, high_l) <= 0 {
+                let least = (low_r as u32).min(high_r as u32);
+                if high_l as u32 >= least && side(low_r, high_r, high_l) <= 0 {
                     break true;
                 }
                 if high_l >= until {
                     break false;
                 }
-                l += 1;
+                l = l.wrapping_add(up);
                 (low_l, high_l) = (high_l, points[l as usize]);
             } else if high_r < high_l {
-                if side(low_l, high_l, high_r) >= 0 {
+                let most = (low_l as u32).max(high_l as u32);
+                if high_r as u32 <= most && side(low_l, high_l, high_r) >= 0 {
                     break true;
                 }
                 if high_r >= until {
                     break false;
                 }
-                r += 1;
+                r = r.wrapping_sub(up);
                 (low_r, high_r) = (high_r, points[r as usize]);
             } else {
                 break high_l <= until;
             }
         };
-        self.work += tests;
         self.chains[left as usize].tested[RIGHT] = l;
         self.chains[right as usize].tested[LEFT] = r;
         met
+    }
+
+    /// Makes `left` and `right` neighbours. O(1).
+    #[inline(always)]
+    fn link(&mut self, left: u32, right: u32) {
+        self.chains[left as usize].beside[RIGHT] = right;
+        self.chains[right as usize].beside[LEFT] = left;
+    }
+
+    /// Hangs the opener `child` on `side` of `parent`. O(1).
+    #[inline(always)]
+    fn hang(&mut self, parent: u32, side: usize, child: u32) {
+        self.chains[parent as usize].child[side] = child;
+        self.chains[child as usize].parent = parent;
+    }
+
+    /// The side of its parent that `opener` hangs on. O(1).
+    #[inline(always)]
+    fn way(&self, opener: u32) -> usize {
+        let parent = self.chains[opener as usize].parent;
+        usize::from(self.chains[parent as usize].child[RIGHT] == opener)
+    }
+
+    /// Takes `opener` out of the tree, before `next` on the line. When it
+    /// has two children, `next` lies below it, without a left child, and
+    /// takes its place. O(1).
+    fn remove(&mut self, opener: u32, next: u32) {
+        let (way, chain) = (self.way(opener), self.chains[opener as usize]);
+        let [left, right] = chain.child;
+        if left == NONE || right == NONE {
+            self.hang(chain.parent, way, left.max(right));
+            return;
+        }
+        if next != right {
+            let below = self.chains[next as usize];
+            self.hang(below.parent, LEFT, below.child[RIGHT]);
+            self.hang(next, RIGHT, right);
+        }
+        self.hang(next, LEFT, left);
+        self.chains[next as usize].rank = chain.rank;
+        self.hang(chain.parent, way, next);
+    }
+
+    /// Balances the tree over `opener`, whose rank has just grown, perhaps
+    /// to its parent's. O(log i) after i insertions, O(1) amortised.
+    fn balance(&mut self, mut opener: u32) {
+        loop {
+            let Chain { parent, rank, .. } = self.chains[opener as usize];
+            if parent == NONE || self.chains[parent as usize].rank > rank {
+                return;
+            }
+            self.work += 1;
+            let way = self.way(opener);
+            let other = self.chains[parent as usize].child[1 - way];
+            if self.chains[other as usize].rank == rank - 1 {
+                self.chains[parent as usize].rank += 1;
+                opener = parent;
+                continue;
+            }
+            self.chains[parent as usize].rank -= 1;
+            let inner = self.chains[opener as usize].child[1 - way];
+            if self.chains[inner as usize].rank == rank - 1 {
+                self.chains[inner as usize].rank += 1;
+                self.chains[opener as usize].rank -= 1;
+                self.rotate(inner);
+                self.rotate(inner);
+            } else {
+                self.rotate(opener);
+            }
+            return;
+        }
+    }
+
+    /// Turns `opener` and its parent over: the parent becomes its child,
+    /// and takes the child that lay between them. O(1).
+    fn rotate(&mut self, opener: u32) {
+        let (parent, way) = (self.chains[opener as usize].parent, self.way(opener));
+        let between = self.chains[opener as usize].child[1 - way];
+        self.hang(
+            self.chains[parent as usize].parent,
+            self.way(parent),
+            opener,
+        );
+        self.hang(parent, way, between);
+        self.hang(opener, 1 - way, parent);
     }
 }
 
@@ -415,6 +540,22 @@ mod tests {
         fn below(&mut self, bound: u64) -> i64 {
             (self.next() % bound) as i64
         }
+    }
+
+    thread_local! {
+        /// The sweep that a test's outlines share: what one leaves behind
+        /// must not reach the next.
+        static SWEEP: std::cell::RefCell<Sweep> = std::cell::RefCell::default();
+    }
+
+    /// [`Sweep::overlaps`] with the test's sweep. O(as for it).
+    fn overlaps_within(outline: &Polygons, limit: u64) -> (bool, u64) {
+        SWEEP.with_borrow_mut(|sweep| sweep.overlaps(outline, limit))
+    }
+
+    /// Whether `outline`'s contours overlap. O(as for [`Sweep::overlaps`]).
+    fn overlaps(outline: &Polygons) -> bool {
+        overlaps_within(outline, u64::MAX).0
     }
 
     fn polygons(contours: &[Vec<[i32; 2]>]) -> Polygons {
@@ -525,6 +666,22 @@ mod tests {
     }
 
     #[test]
+    fn flags_a_corner_touch_wherever_it_comes_in_order() {
+        // Two squares that share only the highest point of one and the
+        // lowest of the other, over 0 to 200 squares, each two extrema.
+        let mut squares: Vec<_> = (0..200).map(|i| square(0, 20 * i, 10, true)).collect();
+        for below in (0..=squares.len()).rev() {
+            squares.truncate(below);
+            for [one, other] in [[true, true], [true, false], [false, true], [false, false]] {
+                let y = 20 * below as i32;
+                squares.extend([square(0, y, 10, one), square(10, y + 10, 10, other)]);
+                assert!(overlaps(&polygons(&squares)), "over {below} squares");
+                squares.truncate(below);
+            }
+        }
+    }
+
+    #[test]
     fn signs_a_contour_round_the_whole_coordinate_range() {
         // A square from −2³⁰ to 2³⁰, flattening's 24.8 limit: an island
         // inside it the same way winds twice, and a hole does not.
@@ -564,40 +721,60 @@ mod tests {
         }
     }
 
-    #[test]
-    fn counts_each_part_of_its_work() {
-        // Squares one above the other. For each, four points and a contour
-        // read, and two extrema. Nothing else is open when it starts, so it
-        // takes no search and no balancing. Where its two chains end they
-        // are tested against each other: at each of its two other corners,
-        // and at the highest itself.
-        let column: Vec<_> = (0..40).map(|i| square(0, 20 * i, 10, false)).collect();
-        let work = overlaps_within(&polygons(&column), u64::MAX);
-        let alone = 4 + 1 + 4 * 2 + 3;
-        assert_eq!(work, (false, 40 * alone));
-        // Two squares side by side: the search for the second compares it
-        // with both chains of the first, passing the first's lower right
-        // corner, and one step balances the two openers. The first's right
-        // side and the second's left are tested against each other once,
-        // where the first ends.
-        let two = polygons(&[square(0, 0, 10, false), square(20, 0, 10, false)]);
-        let work = overlaps_within(&two, u64::MAX);
-        assert_eq!(work, (false, 2 * alone + (2 + 1) + 1 + 1));
+    /// The work a sweep of `outline`, with `extrema` lowest and highest
+    /// points, takes for its size alone, without its tree's. O(1).
+    fn flat_work(outline: &Polygons, extrema: usize) -> u64 {
+        (outline.points.len() + outline.ends.len() + 4 * extrema) as u64
     }
 
-    /// The most work the test of an outline of `points` points in
-    /// `contours` contours, `extrema` of its points lowest or highest, may
-    /// take, by the sweep's counts: each point read, passed by searches
-    /// once, and tested against the neighbour on each side once; each
-    /// contour read; for each extremum 4 units, and 2 tests that pass no
-    /// point; and for each two chains that start a search as deep as the
-    /// tree gets, the closer it ends at, and 4 steps that balance the tree.
-    /// O(1).
-    fn most_work(points: usize, contours: usize, extrema: usize) -> u64 {
-        let golden = (1.0 + 5f64.sqrt()) / 2.0;
-        let starts = extrema / 2;
-        let depth = 1 + (starts as f64).log(golden) as usize;
-        (4 * points + contours + 6 * extrema + starts * (depth + 1 + 4)) as u64
+    #[test]
+    fn counts_each_part_of_its_work() {
+        // Squares one above the other: nothing else is open when one
+        // starts, so its search compares it with nothing.
+        let column: Vec<_> = (0..40).map(|i| square(0, 20 * i, 10, false)).collect();
+        let outline = polygons(&column);
+        let flat = flat_work(&outline, 80);
+        assert_eq!(flat, 40 * (4 + 1 + 4 * 2));
+        assert_eq!(overlaps_within(&outline, u64::MAX), (false, flat));
+        // Two squares side by side: the search for the second compares it
+        // with the first's opener, and one step balances the two.
+        let two = polygons(&[square(0, 0, 10, false), square(20, 0, 10, false)]);
+        let work = overlaps_within(&two, u64::MAX);
+        assert_eq!(work, (false, flat_work(&two, 4) + 1 + 1));
+    }
+
+    #[test]
+    fn the_tree_stays_level_wherever_contours_start() {
+        // 4.096 spikes that start one after the other, all of them open at
+        // once or 32 at a time: each at the right end of those there, at
+        // the left end, at either in turn, in the middle, and anywhere. A
+        // tree of 4.096 is at least 13 high, so a search and its balancing
+        // take little more than that.
+        const SPIKES: i32 = 4096;
+        let mut random = Random(0x1f83_d9ab_fb41_bd6b);
+        let mut anywhere: Vec<i32> = (0..SPIKES).collect();
+        for i in (1..anywhere.len()).rev() {
+            anywhere.swap(i, random.below(i as u64 + 1) as usize);
+        }
+        let turn = |i: i32| if i % 2 == 0 { i } else { -i };
+        for (height, most) in [(SPIKES, 16), (32, 9)] {
+            for (name, place) in [
+                ("right", &(|i| i) as &dyn Fn(i32) -> i32),
+                ("left", &|i| -i),
+                ("ends", &turn),
+                ("middle", &|i| turn(SPIKES - i)),
+                ("anywhere", &|i| anywhere[i as usize]),
+            ] {
+                let spike = |i| {
+                    let (x, top) = (4 * place(i), 4 * (i + height));
+                    vec![[x, 4 * i], [x + 2, top + 1], [x, top + 1]]
+                };
+                let outline = polygons(&(0..SPIKES).map(spike).collect::<Vec<_>>());
+                let (flagged, work) = overlaps_within(&outline, u64::MAX);
+                let each = (work - flat_work(&outline, 2 * SPIKES as usize)) / SPIKES as u64;
+                assert!(!flagged && each <= most, "{name}, {height} open: {each}");
+            }
+        }
     }
 
     #[test]
@@ -631,7 +808,7 @@ mod tests {
         ] {
             let outline = polygons(&contours);
             let (flagged, work) = overlaps_within(&outline, u64::MAX);
-            let most = most_work(outline.points.len(), contours.len(), extrema);
+            let most = flat_work(&outline, extrema) + 8 * extrema as u64;
             assert!(!flagged && work <= most, "{work} of {most}");
             // The last contour's third point moved onto its first, and
             // the last contour turned round: each flaw is found.
@@ -646,6 +823,17 @@ mod tests {
             assert!(with(touching));
             let turned = with(last.iter().rev().copied().collect());
             assert_eq!(turned, contours.len() > 1);
+        }
+    }
+
+    #[test]
+    fn a_sweep_frees_its_buffers_after_a_huge_outline() {
+        let mut sweep = Sweep::default();
+        for (points, kept) in [(KEPT, true), (KEPT + 1, false)] {
+            let zigzag = (0..points as i32 - 2).map(|k| [k, k % 2]);
+            let contour = zigzag.chain([[points as i32, -9], [-1, -9]]).collect();
+            assert!(!sweep.overlaps(&polygons(&[contour]), u64::MAX).0);
+            assert_eq!(sweep.points.capacity() > 0, kept);
         }
     }
 

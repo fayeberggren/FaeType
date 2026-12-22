@@ -777,18 +777,18 @@ fn pictures_that_draw_nothing_let_out_no_more_than_they_add() {
     }
 }
 
-/// Glyph `comb`, a sawtooth of 380 teeth 3.000 units high, each 20 wide,
+/// Glyph `comb`, a sawtooth of 390 teeth 3.000 units high, each 20 wide,
 /// over a base 100 units deep, and `pair`, a composite of two such combs
 /// apart, whose two components make its overlap test run: nearly every one
-/// of its 1.526 points is a lowest or a highest of its contour, and the
-/// test takes 19.483 units of work at 10 px per em.
+/// of its 1.566 points is a lowest or a highest of its contour, and the
+/// test takes 16.901 units of work at 10 px per em.
 fn combs() -> Vec<Vec<u8>> {
     let mut comb: Vec<(i16, i16, bool)> = Vec::new();
-    for tooth in 0..380 {
+    for tooth in 0..390 {
         comb.push((20 * tooth, 0, true));
         comb.push((20 * tooth + 10, 3000, true));
     }
-    comb.extend([(7600, 0, true), (7600, -100, true), (0, -100, true)]);
+    comb.extend([(7800, 0, true), (7800, -100, true), (0, -100, true)]);
     let xy = 0x0002;
     vec![
         vec![],
@@ -830,7 +830,7 @@ fn the_overlap_test_runs_once_per_glyph_within_the_cap() {
     let mut polygons = crate::flatten::Polygons::default();
     let sampled = crate::flatten::flatten_within(&commands, &mut polygons, usize::MAX).unwrap();
     let visit = (commands.len() + sampled) as u64;
-    let (flagged, test) = plain.overlap_within(info, &polygons, u64::MAX);
+    let (flagged, test) = plain.overlap_within(info, &polygons, u64::MAX, &mut scratch);
     assert!(!flagged && test > visit, "{test}");
     // The test is charged on the first visit only.
     assert_eq!(work(1), load + visit + test);

@@ -10,7 +10,7 @@ use faetype::face::{FaceInstance, MAX_FLATTENED, Scratch};
 use faetype::fit::Mode;
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, Transform};
-use faetype::overlap;
+use faetype::overlap::Sweep;
 use faetype::raster::{self, CpuRasterizer, FillRule, Line, RasterBatch, SUPERSAMPLE, UNIT, gpu};
 use faetype::strips::{TILE, Tiling};
 use faetype::stroke::{self, Cap, Join, StrokeStyle};
@@ -165,13 +165,13 @@ fn device(instance: &FaceInstance, size: f32, phase: f32) -> Transform {
     [scale, 0.0, 0.0, -scale, phase, 0.0]
 }
 
-/// `overlap::overlaps` on the 16 px flattening of every glyph of five real
+/// `Sweep::overlaps` on the 16 px flattening of every glyph of five real
 /// faces with 3 contours and 110 to 130 segments. O(f × g) flattenings for
 /// f faces of g glyphs each, and O(n × r) tests of the n glyphs chosen for
 /// r repetitions.
 pub fn overlap_test(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
-    let mut scratch = Scratch::default();
+    let (mut scratch, mut sweep) = (Scratch::default(), Sweep::default());
     let mut polygons = Polygons::default();
     let mut count = 0;
     for path in OVERLAP_FACES {
@@ -188,7 +188,7 @@ pub fn overlap_test(data: &Path, counter: &Counter) -> Result<Measured, String> 
                 continue;
             }
             for _ in 0..REPETITIONS {
-                recorder.part("overlap test", || overlap::overlaps(&polygons));
+                recorder.part("overlap test", || sweep.overlaps(&polygons, u64::MAX));
                 recorder.end(1.0);
             }
             count += 1;

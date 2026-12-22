@@ -40,7 +40,7 @@ use super::units::{self, Axis, Length};
 use super::{Error, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, SvgDocument, path};
 use crate::flatten::{self, Polygons};
 use crate::outline::Command;
-use crate::overlap;
+use crate::overlap::Sweep;
 use crate::paint::filter::runs_whole;
 use crate::paint::{
     self, Affine, Group, IDENTITY, Image, MaskKind, Mode, Op, Shape, apply, multiply,
@@ -172,6 +172,8 @@ pub(super) struct Compiler<'a> {
     measuring: Vec<usize>,
     /// The fills of the strokes compiled so far, when kept.
     strokes: Option<Vec<Op>>,
+    /// The fills' overlap test.
+    sweep: Sweep,
 }
 
 /// What a compilation spent, also when it failed.
@@ -227,6 +229,7 @@ pub(super) fn compile(
         bboxes: HashMap::new(),
         measuring: Vec::new(),
         strokes: strokes.then(Vec::new),
+        sweep: Sweep::default(),
     };
     let initial = Style::initial(context);
     let node = &tree.nodes[0];
@@ -1004,7 +1007,7 @@ impl<'a> Compiler<'a> {
         };
         let supersample = rule == FillRule::EvenOdd || {
             let left = paint::max_work(self.size).saturating_sub(self.work);
-            let (overlap, work) = overlap::overlaps_within(&polygons, left);
+            let (overlap, work) = self.sweep.overlaps(&polygons, left);
             self.spend(work)?;
             overlap
         };

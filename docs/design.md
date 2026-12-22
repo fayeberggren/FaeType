@@ -1786,8 +1786,8 @@ each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
 | Outline glyphs | Instructions | The face turns hostile |
 |---|---|---|
 | Of dense points, weighing just under what a raster lets out | 2,7 × 10⁷ a raster at 16 px, 3,1 × 10⁷ at 64 px | Never |
-| Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,5 × 10⁹ in all | After 12 rasters |
-| The same at 64 px | 2,3 × 10⁹ in all | After 11 rasters |
+| Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,8 × 10⁹ in all | After 14 rasters |
+| The same at 64 px | 2,6 × 10⁹ in all | After 13 rasters |
 | An outline load of 2¹⁹ units, for extents or a varied advance | About 1,1 × 10⁷ a load | Never |
 | A chain of composites, 131.000 points loading 1.047.456 units, for extents | 2,9 × 10⁹ in all | After 129 extents |
 
@@ -1863,7 +1863,7 @@ work fits it:
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 5,9 | 6,0 | 6,7 | 7,5 | 7,8 | 8,5 | 2,9 |
+| Colour picture | 5,9 | 6,0 | 6,7 | 7,6 | 7,8 | 8,5 | 2,9 |
 | SVG picture | 89,8 | 52,0 | 27,2 | 16,0 | 13,6 | 20,5 | 1,2 |
 
 | Row | What was drawn |
@@ -2027,10 +2027,9 @@ pixels of an unflagged one, once.
 **The overlap test** runs on the entry's own flattened 24.8 segments with exact
 `i64` integers.
 
-Points that repeat the one before them are dropped first, a contour's last point
-counting as the one before its first. So are contours of a single point. Each
-contour's segments then run from each point to the next, and from the last back
-to the first. The flag is set when either holds:
+Each contour's segments run from each point to the next, and from the last back
+to the first. Those of no length do not count, nor do contours whose points all
+lie at one place. The flag is set when either holds:
 
 - Two segments share a point other than the one where one ends and the next
   begins. They cross, touch, or lie on each other, as two that fold back do.
@@ -2052,9 +2051,10 @@ to its greatest, meeting points of one y from left to right:
   neighbours on the line, or on a chain and the lowest point of two that start.
   Each two neighbours are tested against each other for as long as they are
   neighbours, so each point is tested against the chain on its left and the one
-  on its right, once each. Two chains that start are compared with the chains
-  that a search for their place passes, which include any that runs through
-  their point.
+  on its right, once each. A point beside both ends of the segment at its height
+  needs two comparisons, and only the others a cross product. Two chains that
+  start are compared with the chains that a search for their place passes, which
+  include any that runs through their point.
 - **Search.** Each chain is linked to its two neighbours, and a binary search
   tree holds the openers. Insertions balance it as an AVL tree, and removals
   leave it alone. After i insertions its height is at most 1 + log_φ i,
@@ -2062,13 +2062,15 @@ to its greatest, meeting points of one y from left to right:
   ([Sen, Tarjan, and Kim](https://doi.org/10.1145/2903142)).
 
 The test takes O(n + k log k) for n points, k of them extrema. At 8.000 points
-it retires 54 instructions a point for a circle, 245 for a page of letters, and
-810 for a comb, whose points are nearly all extrema.
+it retires 33 instructions a point for a circle, 220 for a page of letters, and
+790 for a comb, whose points are nearly all extrema. Its buffers, of up to 136
+bytes a point, stay with the caller's `Scratch` from glyph to glyph, and with an
+SVG picture's compiler from fill to fill, but for those of an outline of more
+than 16.384 points, which it frees.
 
-It counts its work: a unit for each point and contour read, 4 for each extremum,
-and one for each chain that a search compares, each segment the search passes on
-it, each comparison of two neighbours' segments, and each step that balances the
-tree. A glyph's raster weighs that work in its [face's strain](#face-strain). A
+It counts its work: a unit for each point and contour, 4 for each extremum, and
+one for each opener that a search compares and each step that balances the tree.
+A glyph's raster weighs that work in its [face's strain](#face-strain). A
 picture counts it against its own limit, and stops the sweep past what is left.
 
 ### SIMD kernels
@@ -2559,8 +2561,8 @@ That covers each measured unit of a stroke 1,1 to 8 times:
 
 The most that any glyph of Noto Color Emoji's COLRv1 build or of
 googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is
-166.502 units at 20 px per em (glyph 254 of the noto_flags CFF2 build) and
-407.065 at 4.096 px (its glyph 248), a 41st of the cap.
+162.322 units at 20 px per em and 337.758 at 4.096 px, a 49th of the cap, both
+by glyph 254 of the noto_flags CFF2 build.
 
 ## Stroker
 
@@ -2939,8 +2941,8 @@ The limits on an outline glyph are:
 A budget is the most instructions that an operation may retire, at P99: 99 of
 100 samples take no more. Every row of the table at the end of this section is
 measured, shaping Devanagari and Arabic apart. That makes 21 measurements per
-CPU level, x86-64 and AArch64. Only the overlap test is over its ceiling, at
-both x86-64 levels. On AArch64 it has no measurement.
+CPU level, x86-64 and AArch64, but for the overlap test on AArch64, which has
+none. Each is within its ceiling.
 
 **CPU levels.** A CPU level is the set of instructions that a build may use:
 
@@ -3032,7 +3034,7 @@ multiple of its ceiling at that CPU level:
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,3 ×) | within (0,3 ×) | within (0,3 ×) | within (0,2 ×) |
-| Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | over (1,14 ×) | over (1,01 ×) | not measured | not measured |
+| Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,9 ×) | within (0,8 ×) | not measured | not measured |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,7 ×) | within (0,7 ×) | within (0,6 ×) | within (0,6 ×) |
 | Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,9 ×) | within (0,7 ×) | within (0,8 ×) | within (0,6 ×) |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,7 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
@@ -3113,11 +3115,10 @@ compared.
   winding, on every contour of up to five points of a 3 × 3 grid and on random
   contour sets of up to 600 points. Some of these have their points at the ends
   of the 24.8 range and about 0, where only exact products give the right signs.
-  The sweep's tree keeps its order, and its height within its bound, wherever
-  nodes come and go. Every glyph of the variable fonts in the corpus is tested
-  at every named instance too: a glyph the test clears rasterises within 1/255
-  per pixel of the reference, and every glyph whose reference winding leaves {0,
-  s} is flagged.
+  The sweep's tree stays level wherever chains start and end. Every glyph of the
+  variable fonts in the corpus is tested at every named instance too: a glyph
+  the test clears rasterises within 1/255 per pixel of the reference, and every
+  glyph whose reference winding leaves {0, s} is flagged.
 - **Sparse strips:** strips match the atlas path bit for bit on shapes with
   filled interiors between edge tiles, such as a ring and a bowl. Every
   printable ASCII glyph of Comic Mono and Comic Neue, Regular and Bold, at 300

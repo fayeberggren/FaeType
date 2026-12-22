@@ -71,17 +71,17 @@ pub const MAX_COMPILED: usize = 16 << 20;
 /// The most decoding work one glyph may spend: each distinct glyph's
 /// outline load, by its decoder work ([`Scratch::work`]) whether it
 /// succeeds or fails, and its overlap test, once, by its work
-/// ([`crate::overlap::overlaps_within`]), each stopping once that passes
+/// ([`crate::overlap::Sweep::overlaps`]), each stopping once that passes
 /// what is left; on every visit the commands transformed and the points
 /// the flattening samples; and each varied field's delta, at the store's
 /// most regions per delta set, charged before its paint table decodes,
 /// with four for every clip-box lookup. 2²⁴: the most any glyph of Noto
 /// Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto,
-/// noto_flags, twemoji, and test fonts spends is 166.502 at 20 px per em
-/// (glyph 254 of the noto_flags CFF2 build) and 407.065 at 4.096 px (its
-/// glyph 248), a 41st of the cap. Up to 110 px per em the picture's own
-/// limit ([`paint::max_work`]) is the smaller, and the picture's drawing
-/// shares it.
+/// noto_flags, twemoji, and test fonts spends is 162.322 at 20 px per em
+/// and 337.758 at 4.096 px, a 49th of the cap, both by glyph 254 of the
+/// noto_flags CFF2 build. Up to 110 px per em the picture's own limit
+/// ([`paint::max_work`]) is the smaller, and the picture's drawing shares
+/// it.
 pub const MAX_DECODE_WORK: u64 = 1 << 24;
 
 const COLR: Tag = Tag::new(b"COLR");
@@ -870,7 +870,9 @@ impl Compiler<'_, '_> {
             Some(overlap) => overlap,
             None => {
                 let left = self.limit.saturating_sub(self.work);
-                let (overlap, spent) = self.instance.overlap_within(info, &polygons, left);
+                let (overlap, spent) =
+                    self.instance
+                        .overlap_within(info, &polygons, left, self.scratch);
                 self.spend(spent)?;
                 if let Some(Some(outline)) = self.outlines.get_mut(&glyph) {
                     outline.overlap = Some(overlap);

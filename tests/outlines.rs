@@ -61,7 +61,7 @@ use faetype::face::{Face, FaceInstance, MAX_FLATTENED, Meter, RasterWork, Scratc
 use faetype::fit::Mode;
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
-use faetype::overlap;
+use faetype::overlap::Sweep;
 use faetype::raster::{self, FillRule};
 use faetype::strips::{self, Tiling};
 use faetype::stroke::{Cap, Join, StrokeStyle, stroke};
@@ -510,7 +510,7 @@ fn brute_force_overlap(polygons: &Polygons) -> bool {
 fn check_overlaps(what: &str, instance: &FaceInstance, report: &mut Report) {
     let face = instance.face();
     let scale = 64.0 / f32::from(face.units_per_em());
-    let mut scratch = Scratch::default();
+    let (mut scratch, mut sweep) = (Scratch::default(), Sweep::default());
     let (mut commands, mut polygons) = (Vec::new(), Polygons::default());
     for glyph in 0..face.glyph_count {
         commands.clear();
@@ -523,7 +523,10 @@ fn check_overlaps(what: &str, instance: &FaceInstance, report: &mut Report) {
         }
         polygons.clear();
         flatten::flatten(&commands, &mut polygons);
-        let (fast, slow) = (overlap::overlaps(&polygons), brute_force_overlap(&polygons));
+        let (fast, slow) = (
+            sweep.overlaps(&polygons, u64::MAX).0,
+            brute_force_overlap(&polygons),
+        );
         report.flagged += usize::from(fast);
         report.check(if fast == slow {
             Ok(())
@@ -904,7 +907,7 @@ fn check_fill(
     if width == 0 || height == 0 {
         return Ok(());
     }
-    let (overlap, tested) = instance.overlap_within(info, &polygons, u64::MAX);
+    let (overlap, tested) = instance.overlap_within(info, &polygons, u64::MAX, scratch);
     let factor = if overlap {
         raster::SUPERSAMPLE as i32
     } else {
