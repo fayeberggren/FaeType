@@ -1769,6 +1769,49 @@ fn takes_globs_as_written_unless_they_start_with_dots() {
     }
 }
 
+/// Which patterns reject a variable face: those that leave Fontconfig
+/// nothing it lists the face as, its default values, its ranges, and its
+/// named instances.
+#[test]
+fn a_variable_face_stays_while_fontconfig_lists_any_of_it() {
+    let variable = Spec {
+        axes: vec![(b"wght", 100.0, 400.0, 900.0)],
+        instances: vec![(256, vec![400.0]), (257, vec![700.0])],
+        ..spec("Vary", "a")
+    };
+    let fonts = [("vary.ttf", font(&variable))];
+    let element = |name: &str, value: &str| {
+        format!("<pattern><patelt name=\"{name}\">{value}</patelt></pattern>")
+    };
+    let ranges = element("variable", "<bool>true</bool>");
+    let points = element("variable", "<bool>false</bool>");
+    let bold = element("weight", "<const>bold</const>");
+    let style = element("style", "<string>Instance 1</string>");
+    let family = element("family", "<string>Vary</string>");
+    for (rejected, accepted, stays) in [
+        (&ranges, "", true),
+        (&points, "", true),
+        (&format!("{ranges}{points}"), "", false),
+        (&bold, "", true),
+        (&format!("{bold}{ranges}"), "", true),
+        (&style, "", true),
+        (&family, "", false),
+        (&family, &*style, true),
+        (&family, &*ranges, true),
+        (&element("width", "<int>100</int>"), "", false),
+        (&element("slant", "<const>roman</const>"), "", false),
+        (&element("slant", "<const>italic</const>"), "", true),
+    ] {
+        let root = TempDir::new("variable");
+        let body = format!(
+            "<selectfont><rejectfont>{rejected}</rejectfont>
+             <acceptfont>{accepted}</acceptfont></selectfont>"
+        );
+        let faces = collection_of(&root, &body, &fonts).faces().len();
+        assert_eq!(faces, usize::from(stays), "{body}");
+    }
+}
+
 #[test]
 fn outline_and_scalable_patterns_differ_for_colour_faces() {
     let colour = Spec {

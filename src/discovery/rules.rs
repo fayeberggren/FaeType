@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::matching::Name;
-use super::record::FaceRecord;
+use super::record::{FaceRecord, Interval, NamedStyle};
 use crate::lookup::Seed;
 use crate::unicode::case;
 
@@ -424,15 +424,31 @@ impl Select {
         !self.reject_globs.is_empty()
     }
 
-    /// Whether `face` stays. O(p × v) for the patterns' p elements and the
-    /// face's v values.
+    /// Whether `face` stays: whether Fontconfig keeps anything it lists
+    /// the face as. O(p × (v + i)) for the patterns' p elements and the
+    /// face's v values and i named instances.
     pub fn accepts_face(&self, face: &FaceRecord) -> bool {
         if self.reject_patterns.is_empty() {
             return true;
         }
-        let any = |patterns: &[FontPattern]| patterns.iter().any(|p| pattern_matches(p, face));
-        any(&self.accept_patterns) || !any(&self.reject_patterns)
+        let accepts = |listed: Listed| {
+            let matches = |pattern| pattern_matches(pattern, face, listed);
+            let rejected = self.reject_patterns.iter().any(matches);
+            !rejected || self.accept_patterns.iter().any(matches)
+        };
+        accepts(Listed::Default)
+            || face.axes.0 != 0 && accepts(Listed::Ranges)
+            || (face.named_instances()).any(|instance| accepts(Listed::Named(instance)))
     }
+}
+
+/// What Fontconfig lists a face as: every face at its default values, and a
+/// variable one also over its axes' ranges and as each named instance.
+#[derive(Clone, Copy)]
+enum Listed<'a> {
+    Default,
+    Ranges,
+    Named(NamedStyle<'a>),
 }
 
 /// Fontconfig's weight of CSS weight `weight`: that of `thin` up to 100, of
@@ -495,38 +511,50 @@ fn fontconfig_slant(face: &FaceRecord) -> Vec<f64> {
     out
 }
 
-/// Whether `face` has every element of `pattern`, as Fontconfig's
-/// listing comparison finds it: strings equal ignoring case and blanks,
-/// numbers equal or within a variable face's range, booleans equal.
-/// O(p × v).
-fn pattern_matches(pattern: &FontPattern, face: &FaceRecord) -> bool {
+/// Whether `face`, `listed` so, has every element of `pattern`, as
+/// Fontconfig's listing comparison finds it: strings equal ignoring case and
+/// blanks, numbers and booleans equal. No number equals a range, nor the
+/// default on an axis, which records leave out. O(p × v).
+fn pattern_matches(pattern: &FontPattern, face: &FaceRecord, listed: Listed) -> bool {
     pattern.elements.iter().all(|(property, values)| {
         values.iter().all(|value| match (property, value) {
             (FontProperty::Family, Value::String(s)) => {
                 face.family_names().any(|name| Name::new(name) == *s)
             }
-            (FontProperty::Style, Value::String(s)) => [
-                face.typographic_subfamily(),
-                face.subfamily(),
-                face.wws_subfamily(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|name| Name::new(name) == *s),
+            (FontProperty::Style, Value::String(s)) => {
+                let names = match listed {
+                    Listed::Default => [
+                        face.typographic_subfamily(),
+                        face.subfamily(),
+                        face.wws_subfamily(),
+                    ],
+                    Listed::Ranges => [None; 3],
+                    Listed::Named(instance) => [instance.name, None, None],
+                };
+                names
+                    .into_iter()
+                    .flatten()
+                    .any(|name| Name::new(name) == *s)
+            }
             (FontProperty::Weight, Value::Number(n)) => {
-                let (low, high) = (
-                    fontconfig_weight(face.weight.min),
-                    fontconfig_weight(face.weight.max),
-                );
-                low <= *n && *n <= high
+                let weight = match listed {
+                    Listed::Named(instance) => Interval::point(instance.weight),
+                    _ => face.weight,
+                };
+                [weight.min, weight.max].map(fontconfig_weight) == [*n; 2]
             }
-            (FontProperty::Width, Value::Number(n)) => {
-                let (low, high) = fontconfig_width(face);
-                low <= *n && *n <= high
-            }
-            (FontProperty::Slant, Value::Number(n)) => fontconfig_slant(face).contains(n),
+            (FontProperty::Width, Value::Number(n)) => match listed {
+                Listed::Named(instance) => f64::from(instance.width) == *n,
+                _ => fontconfig_width(face) == (*n, *n),
+            },
+            (FontProperty::Slant, Value::Number(n)) => match listed {
+                Listed::Named(instance) if instance.italic >= 1.0 => *n == 100.0,
+                Listed::Named(instance) if instance.oblique != 0.0 => *n == 110.0,
+                Listed::Named(_) => *n == 0.0,
+                _ => fontconfig_slant(face).contains(n),
+            },
             (FontProperty::Color, Value::Bool(b)) => face.color.any() == *b,
-            (FontProperty::Variable, Value::Bool(b)) => (face.axes.0 != 0) == *b,
+            (FontProperty::Variable, Value::Bool(b)) => matches!(listed, Listed::Ranges) == *b,
             // Fontconfig's `outline` is a scalable outline face; its
             // `scalable` also takes colour faces.
             (FontProperty::Outline, Value::Bool(b)) => face.outlines == *b,

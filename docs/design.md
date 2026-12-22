@@ -1226,6 +1226,9 @@ elements take effect:
 - An `<alias>` that names several families, or a `<test>` with several values,
   applies where any of them is there, but under `qual="all"` only the last
   counts. Fontconfig, whose manual gives one, always goes by the last.
+- A pattern of `<selectfont>` rejects a variable face only when it leaves
+  nothing that Fontconfig lists the face as: its default values, its axes'
+  ranges, and each of its named instances. Otherwise the whole face stays.
 - Includes nest at most 16 levels. A deeper `<include>` is skipped and counted
   in the diagnostic, and so is one of a file or directory already read
   anywhere in the tree, as Fontconfig skips every file it has loaded.
