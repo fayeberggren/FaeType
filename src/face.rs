@@ -1102,8 +1102,8 @@ impl FaceInstance {
         let default_script = axis.and_then(|axis| axis.script(base::DFLT));
         let scale = size / f32::from(face.head.units_per_em);
         let em_box = face.os2.filter(|_| face.cjk()).and_then(|os2| {
-            let bottom = self.vary(os2.typo_descender?, b"hdsc");
-            let top = self.vary(os2.typo_ascender?, b"hasc");
+            let bottom = self.descender(os2.typo_descender?);
+            let top = self.ascender(os2.typo_ascender?);
             Some((bottom * scale, top * scale))
         });
         Baselines::new(own, default_script, dominant_baseline(script), size, em_box)
@@ -1273,8 +1273,9 @@ impl FaceInstance {
     /// The metrics at the instance: ascender, descender, and line gap from
     /// `hhea`, or `OS/2`'s typographic ones under `USE_TYPO_METRICS`, and
     /// x-height and cap height from `OS/2`, each moved by `MVAR`'s delta
-    /// and clamped to ±65.535 units, or ±16 em where that is more.
-    /// O(log n + r) per metric.
+    /// and clamped to ±65.535 units, or ±16 em where that is more. The
+    /// ascender is never negative and the descender never positive, whatever
+    /// sign the font gives them, as in HarfBuzz. O(log n + r) per metric.
     pub fn metrics(&self) -> FaceMetrics {
         let face = &self.0.face;
         let vary = |value: i16, tag: &[u8; 4]| self.vary(value, tag);
@@ -1287,8 +1288,8 @@ impl FaceInstance {
             typo.unwrap_or((face.hhea.ascender, face.hhea.descender, face.hhea.line_gap));
         FaceMetrics {
             units_per_em: face.head.units_per_em,
-            ascender: vary(ascender, b"hasc"),
-            descender: vary(descender, b"hdsc"),
+            ascender: self.ascender(ascender),
+            descender: self.descender(descender),
             line_gap: vary(line_gap, b"hlgp"),
             x_height: face
                 .os2
@@ -1299,6 +1300,19 @@ impl FaceInstance {
                 .and_then(|os2| os2.cap_height)
                 .map(|h| vary(h, b"cpht")),
         }
+    }
+
+    /// The ascender the font gives as `value` at the instance: its
+    /// magnitude, as HarfBuzz takes it. O(as [`FaceInstance::vary`]).
+    fn ascender(&self, value: i16) -> f32 {
+        self.vary(value, b"hasc").abs()
+    }
+
+    /// The descender the font gives as `value` at the instance: below the
+    /// baseline by its magnitude, as HarfBuzz takes it, since some fonts
+    /// give it as a depth. O(as [`FaceInstance::vary`]).
+    fn descender(&self, value: i16) -> f32 {
+        -self.vary(value, b"hdsc").abs()
     }
 
     /// The font-wide metric `value`, in font units, moved by `MVAR`'s
@@ -2247,6 +2261,41 @@ mod tests {
                 .unwrap();
             assert!(drawn.contains(&Command::Line([23_500.0 + longer, 300.0])));
         }
+    }
+
+    #[test]
+    fn ascenders_rise_and_descenders_fall_whatever_their_sign() {
+        // An ascender of −800, a descender of 200, and OS/2's typographic
+        // 880 and 120 in a Japanese face. HarfBuzz 15.2.0 gives an
+        // ascender's magnitude, and the negative of a descender's.
+        let mut hhea = Bytes::default();
+        hhea.u32(0x0001_0000)
+            .i16(-800)
+            .i16(200)
+            .i16(-90)
+            .bytes(&[0; 24])
+            .u16(2);
+        let os2 = |selection: u16| {
+            let mut os2 = Bytes::default();
+            os2.u16(1).i16(500).u16(400).u16(5).bytes(&[0; 54]);
+            os2.u16(selection).u16(0).u16(0);
+            os2.i16(880).i16(120).i16(0).u16(880).u16(120);
+            os2.u32(1 << 17).u32(0);
+            os2.0
+        };
+        let face = |selection: u16| {
+            let tables = vec![(b"hhea", hhea.0.clone()), (b"OS/2", os2(selection))];
+            instance(font_with(&[vec![], square()], tables))
+        };
+        let metrics = |selection: u16| {
+            let metrics = face(selection).metrics();
+            (metrics.ascender, metrics.descender, metrics.line_gap)
+        };
+        assert_eq!(metrics(0), (800.0, -200.0, -90.0));
+        assert_eq!(metrics(Os2::USE_TYPO_METRICS), (880.0, -120.0, 0.0));
+        // The ideographic em box takes the same descender.
+        let baselines = face(0).baselines(Script::Han, 1000.0);
+        assert_eq!(baselines.get(Baseline::IdeographicUnder), Some(-120.0));
     }
 
     /// The vertical origins of `face`'s glyphs 0 to 2 at `weight`.
