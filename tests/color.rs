@@ -808,12 +808,17 @@ impl Evaluation<'_> {
         }
     }
 
-    /// Base glyph `glyph`'s graph from `root`, clipped to its clip box.
+    /// Base glyph `glyph`'s graph from `root`, clipped to its clip box, but
+    /// for an upright one around all the graph paints.
     fn glyph(&mut self, glyph: u16, root: usize, m: Affine) -> Samples {
         let mut out = self.paint(root, m);
         if let Some(b) = self.colr.clip_box(glyph, &self.scalars) {
-            let coverage = self.rectangle_coverage(b, &m);
-            Self::scale(&mut out, &coverage);
+            let (around, upright) = box_reach(b, &m);
+            let reach = self.reach(root, m);
+            if !upright || reach != reach.intersect(around) {
+                let coverage = self.rectangle_coverage(b, &m);
+                Self::scale(&mut out, &coverage);
+            }
         }
         out
     }
@@ -885,14 +890,7 @@ impl Evaluation<'_> {
         let reach = self.reach(root, m);
         match self.colr.clip_box(glyph, &self.scalars) {
             None => reach,
-            Some([x0, y0, x1, y1]) => {
-                let corners =
-                    [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(&m, p.map(f64::from)));
-                let (xs, ys) = (corners.map(|p| p[0]), corners.map(|p| p[1]));
-                let min = |v: [f64; 4]| v.into_iter().fold(f64::MAX, f64::min);
-                let max = |v: [f64; 4]| v.into_iter().fold(f64::MIN, f64::max);
-                reach.intersect(Reach::Rect([min(xs), min(ys), max(xs), max(ys)]))
-            }
+            Some(b) => reach.intersect(box_reach(b, &m).0),
         }
     }
 
@@ -943,6 +941,22 @@ impl Evaluation<'_> {
         self.path.pop();
         result
     }
+}
+
+/// The rectangle around the clip box `b` under `m`, its corners on 1/256 px
+/// as outlines' points are, and whether the box is that rectangle.
+fn box_reach([x0, y0, x1, y1]: [f32; 4], m: &Affine) -> (Reach, bool) {
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+        .map(|p| apply(m, p.map(f64::from)).map(|v| (v * 256.0).round() / 256.0));
+    let [xs, ys] = [0, 1].map(|axis| {
+        let values = corners.map(|p| p[axis]);
+        let min = values.into_iter().fold(f64::MAX, f64::min);
+        [min, values.into_iter().fold(f64::MIN, f64::max)]
+    });
+    let upright = corners
+        .iter()
+        .all(|p| xs.contains(&p[0]) && ys.contains(&p[1]));
+    (Reach::Rect([xs[0], ys[0], xs[1], ys[1]]), upright)
 }
 
 /// Premultiplied linear RGBA of atlas-encoded bytes.

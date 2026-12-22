@@ -434,6 +434,21 @@ fn a_clip_box_clips_the_glyph() {
 }
 
 #[test]
+fn a_clip_box_around_an_outline_leaves_its_edges_as_they_are() {
+    // Glyph 2 of the face covers 5 × 5 px from half a pixel up, boxed by
+    // itself, by more, and half a pixel short of its right side.
+    let boxes = [[0, 250, 500, 750], [-100, 0, 1000, 1000], [0, 0, 450, 1000]];
+    let edges = [[128, 255], [128, 255], [64, 128]];
+    for (clip, edge) in boxes.into_iter().zip(edges) {
+        let table = colr(&[(1, glyph_fill(2, 0))], &[], &[(1, 1, clip)], &[], &[]);
+        let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+        let p = picture(draw(&instance, 1).unwrap());
+        assert_eq!(pixel(&p, 2, -3)[3], 128, "{clip:?}");
+        assert_eq!([-3, -5].map(|y| pixel(&p, 4, y)[3]), edge, "{clip:?}");
+    }
+}
+
+#[test]
 fn a_glyph_far_past_the_coordinate_limit_draws_as_a_near_one_does() {
     // The unit square as a band across the clip box, turned by 20°, its
     // ends 150 px and 4,5 × 10⁹ px away, past where `f32` places pixels.

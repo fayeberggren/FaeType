@@ -293,6 +293,23 @@ impl Shape {
             1
         }
     }
+
+    /// Whether it is an upright rectangle around `[x0, y0, x1, y1]`, in
+    /// device pixels, which covers all of that whole. O(1).
+    pub(crate) fn surrounds(&self, [x0, y0, x1, y1]: [f64; 4]) -> bool {
+        let ([a, b, c, d], 1) = (&self.polygons.points[..], self.polygons.ends.len()) else {
+            return false;
+        };
+        let upright = |[a, b, c, d]: [&[i32; 2]; 4]| {
+            a[0] == b[0] && b[1] == c[1] && c[0] == d[0] && d[1] == a[1]
+        };
+        let within = |axis: usize, from: f64, to: f64| {
+            let (low, high) = (a[axis].min(c[axis]), a[axis].max(c[axis]));
+            let unit = f64::from(UNIT);
+            f64::from(low) <= from * unit && to * unit <= f64::from(high)
+        };
+        (upright([a, b, c, d]) || upright([b, c, d, a])) && within(0, x0, x1) && within(1, y0, y1)
+    }
 }
 
 impl Group {

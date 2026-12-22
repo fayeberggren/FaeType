@@ -18,7 +18,9 @@
 //! `COMPOSITE_CLEAR`; a `PaintColrGlyph` draws the referenced glyph's
 //! graph, clipped to that glyph's clip box when it has one, as the root's
 //! clip box clips the whole glyph and as HarfBuzz, FreeType, and Skia do,
-//! which the test fonts' nested clip boxes rely on.
+//! which the test fonts' nested clip boxes rely on. An upright clip box
+//! around all the graph paints clips nothing: the edge pixels it shares
+//! with an outline would take the coverage of both.
 //!
 //! A paint table that is malformed, of an unknown format, references a
 //! missing glyph, layer, or base glyph, or is already on the path from the
@@ -543,7 +545,13 @@ impl Compiler<'_, '_> {
         match self.colr.clip_box(glyph, &self.scalars) {
             Some(clip) => {
                 let (shape, bounds) = self.rectangle(clip, &transform)?;
+                let mark = self.ops.len();
                 let extent = self.clipped(shape, |c| c.node(root, transform, depth))?;
+                if let (Some(Op::Push(group)), Extent::Rect(painted)) =
+                    (self.ops.get_mut(mark), extent)
+                {
+                    group.clip.take_if(|clip| clip.surrounds(painted));
+                }
                 Ok(extent.intersect(bounds))
             }
             None => self.node(root, transform, depth),
