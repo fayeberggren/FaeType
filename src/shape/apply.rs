@@ -167,6 +167,8 @@ pub struct State {
     /// search for it has run, so marks after one base search once.
     pub last_base: Option<usize>,
     pub last_base_until: usize,
+    /// How far the glyphs that marks attach to lie across the line.
+    pub cross_offsets: gpos::CrossOffsets,
     /// The positions of the glyphs the last input match took.
     pub positions: Vec<usize>,
     /// The glyphs the run may hold.
@@ -189,6 +191,7 @@ impl Default for State {
             nesting_left: MAX_NESTING,
             last_base: None,
             last_base_until: 0,
+            cross_offsets: gpos::CrossOffsets::default(),
             positions: Vec::new(),
             digest: Digest::default(),
             masks: u32::MAX,

@@ -98,6 +98,16 @@ fn covered(context: &Context, data: &[u8]) -> Result<Option<u16>> {
     Ok(context.t.coverage(coverage, context.buffer.cur().glyph))
 }
 
+/// Moves the glyph at `at` to `pos`, of the same attachment, and forgets
+/// the offsets kept through it when it moves across the line. O(1), but
+/// for the offsets forgotten.
+fn set_position(context: &mut Context, at: usize, pos: Position) {
+    if pos.y_offset != context.buffer.pos[at].y_offset {
+        context.s.cross_offsets.moved(at);
+    }
+    context.buffer.pos[at] = pos;
+}
+
 /// Type 1. O(1).
 fn single(context: &mut Context, data: &[u8]) -> Result<bool> {
     let Some(index) = covered(context, data)? else {
@@ -117,7 +127,7 @@ fn single(context: &mut Context, data: &[u8]) -> Result<bool> {
     let idx = context.buffer.idx;
     let mut pos = context.buffer.pos[idx];
     apply_value(context, data, format, values, &mut pos);
-    context.buffer.pos[idx] = pos;
+    set_position(context, idx, pos);
     context.buffer.idx += 1;
     Ok(true)
 }
@@ -379,8 +389,8 @@ fn apply_pair(context: &mut Context, pair: PairValues, second: usize) {
             &pair.values[len1..],
             &mut second_pos,
         );
-    context.buffer.pos[idx] = first_pos;
-    context.buffer.pos[second] = second_pos;
+    set_position(context, idx, first_pos);
+    set_position(context, second, second_pos);
     if applied_first || applied_second {
         context.buffer.unsafe_to_break(idx, second + 1);
     }
@@ -490,6 +500,7 @@ fn cursive(context: &mut Context, data: &[u8]) -> Result<bool> {
         std::mem::swap(&mut child, &mut parent);
         y_offset = y_offset.saturating_neg();
     }
+    context.s.cross_offsets.forget();
     reverse_cursive_minor_offset(pos, child, parent, 0);
     let chain = parent as i64 - child as i64;
     if let Ok(chain) = i16::try_from(chain) {
@@ -538,30 +549,91 @@ fn reverse_cursive_minor_offset(pos: &mut [Position], i: usize, new_parent: usiz
     pos[j].attach_type = kind;
 }
 
-/// The cross-stream offset of the glyph at `at` through its cursive
-/// chain. O(chain length).
-fn cross_offset(pos: &[Position], mut at: usize) -> i32 {
-    let mut offset = pos[at].y_offset;
-    let mut count = 1;
-    while count < pos.len() && pos[at].attach_type & ATTACH_CURSIVE != 0 {
-        let chain = pos[at].attach_chain;
-        if chain == 0 {
-            break;
-        }
-        let parent = at as i64 + i64::from(chain);
-        if parent < 0 || parent as usize >= pos.len() {
-            break;
-        }
-        at = parent as usize;
-        offset = offset.saturating_add(pos[at].y_offset);
-        count += 1;
+/// The glyph the one at `at` joins by a cursive attachment. O(1).
+fn joined_to(pos: &[Position], at: usize) -> Option<usize> {
+    let chain = pos[at].attach_chain;
+    if chain == 0 || pos[at].attach_type & ATTACH_CURSIVE == 0 {
+        return None;
     }
-    offset
+    at.checked_add_signed(isize::from(chain))
+        .filter(|&parent| parent < pos.len())
+}
+
+/// How far glyphs of cursive chains lie across the line, each the sum of
+/// its own offset and those of the glyphs its chain leads to: kept from
+/// one mark to the next, so that the marks of a joined word walk its chain
+/// once between them.
+#[derive(Clone, Debug, Default)]
+pub struct CrossOffsets {
+    /// The offset of each glyph in `kept`; none before the first chain.
+    offsets: Vec<Option<i32>>,
+    /// The glyphs whose offsets are kept. Every glyph the chain of one of
+    /// them leads to is one of them.
+    kept: Vec<usize>,
+}
+
+impl CrossOffsets {
+    /// The offset of the glyph at `at`, and how many glyphs of its chain
+    /// were read for it, 0 when it joins none. O(the glyphs of the chain
+    /// not kept yet), and O(n) for the first chain of a run of n glyphs.
+    fn find(&mut self, pos: &[Position], at: usize) -> (i32, usize) {
+        if joined_to(pos, at).is_none() {
+            return (pos[at].y_offset, 0);
+        }
+        self.offsets.resize(pos.len(), None);
+        let first = self.kept.len();
+        let mut glyph = at;
+        let mut circle = false;
+        let mut offset = loop {
+            if let Some(offset) = self.offsets[glyph] {
+                break offset;
+            }
+            self.kept.push(glyph);
+            let Some(parent) = joined_to(pos, glyph) else {
+                break 0;
+            };
+            // As many glyphs as the run has, when the chain runs in a
+            // circle, as in HarfBuzz.
+            if self.kept.len() - first == pos.len() {
+                circle = true;
+                break 0;
+            }
+            glyph = parent;
+        };
+        let read = self.kept.len() - first;
+        for &glyph in self.kept[first..].iter().rev() {
+            offset = pos[glyph].y_offset.saturating_add(offset);
+            if !circle {
+                self.offsets[glyph] = Some(offset);
+            }
+        }
+        if circle {
+            self.kept.truncate(first);
+        }
+        (offset, read)
+    }
+
+    /// Forgets the offsets when the glyph at `at`, which moves across the
+    /// line or attaches anew, is part of one. O(1), or O(offsets kept).
+    fn moved(&mut self, at: usize) {
+        if self.offsets.get(at).is_some_and(Option::is_some) {
+            self.forget();
+        }
+    }
+
+    /// Forgets every offset. O(offsets kept).
+    fn forget(&mut self) {
+        for glyph in self.kept.drain(..) {
+            self.offsets[glyph] = None;
+        }
+    }
 }
 
 /// Attaches the current mark to the glyph at `base` by the mark anchor
 /// at `mark_anchor` and the base anchor at `base_anchor`; false, changing
-/// nothing, when either does not fit. O(chain).
+/// nothing, when either does not fit. The glyphs of the base's cursive
+/// chain read for it are charged. O(the glyphs of that chain whose offsets
+/// are not kept).
 fn attach_mark(context: &mut Context, mark_anchor: &[u8], base_anchor: &[u8], base: usize) -> bool {
     let (Some((mark_x, mark_y)), Some((base_x, base_y))) =
         (anchor(context, mark_anchor), anchor(context, base_anchor))
@@ -570,7 +642,9 @@ fn attach_mark(context: &mut Context, mark_anchor: &[u8], base_anchor: &[u8], ba
     };
     let idx = context.buffer.idx;
     context.buffer.unsafe_to_break(base, idx + 1);
-    let offset = cross_offset(&context.buffer.pos, base);
+    let (offset, read) = context.s.cross_offsets.find(&context.buffer.pos, base);
+    context.buffer.charge(read);
+    context.s.cross_offsets.moved(idx);
     let chain = base as i64 - idx as i64;
     let pos = &mut context.buffer.pos[idx];
     if let Ok(chain) = i16::try_from(chain) {
@@ -596,7 +670,7 @@ struct Matrix<'a> {
 
 /// Attaches the current mark, of index `mark_index` in the mark array at
 /// `marks`, to `base` by its class's anchor in row `row` of `anchors`;
-/// false when the base has no such anchor. O(1).
+/// false when the base has no such anchor. O(1) besides [`attach_mark`].
 fn mark_array(
     context: &mut Context,
     marks: &[u8],
@@ -697,7 +771,7 @@ fn find_base(
     context.s.last_base
 }
 
-/// Type 4. O(base search).
+/// Type 4. O(base search) besides [`attach_mark`].
 fn mark_base(context: &mut Context, data: &[u8]) -> Result<bool> {
     if u16_at(data, 0)? != 1 {
         return Ok(false);
@@ -728,7 +802,7 @@ fn mark_base(context: &mut Context, data: &[u8]) -> Result<bool> {
 }
 
 /// Type 5: the mark attaches to its own component of the ligature, or
-/// the last. O(base search).
+/// the last. O(base search) besides [`attach_mark`].
 fn mark_ligature(context: &mut Context, data: &[u8]) -> Result<bool> {
     if u16_at(data, 0)? != 1 {
         return Ok(false);
@@ -773,7 +847,7 @@ fn mark_ligature(context: &mut Context, data: &[u8]) -> Result<bool> {
 }
 
 /// Type 6: the mark attaches to the mark before it of the same base or
-/// ligature component. O(skipped glyphs).
+/// ligature component. O(skipped glyphs) besides [`attach_mark`].
 fn mark_mark(context: &mut Context, data: &[u8]) -> Result<bool> {
     if u16_at(data, 0)? != 1 {
         return Ok(false);

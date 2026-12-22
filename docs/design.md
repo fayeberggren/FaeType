@@ -843,6 +843,7 @@ would shape on:
 |---|---|
 | The rules or ligatures of a set that a context or ligature lookup reads | 1 operation each, before they are read, and 1 for each value of one whose first value matches |
 | A chained rule alone in its subtable | 1 operation for each of its values, where it has more than 16 |
+| The cursive chain read for how far a mark's base lies off the line | 1 operation a glyph, and none for one read before, until an attachment or a value changes the chain |
 
 No real font comes near. In 1.758 font files the longest rule has 15 values.
 Over 69.700 random texts in them, the charges above came to at most 6.132
