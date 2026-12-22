@@ -312,9 +312,8 @@ pub fn extension(data: &[u8]) -> Result<(u16, &[u8])> {
     Ok((kind, from(data, offset)?))
 }
 
-/// The 16-bit value at word `index` of `data`, bytes `2 × index` on.
-/// Coverage and class tables keep every value at an even offset, so their
-/// searches read words, each checked against the table's end alone. O(1).
+/// The 16-bit value at word `index` of `data`, bytes `2 × index` on, as
+/// coverage and class tables keep every value at an even offset. O(1).
 fn word(data: &[u8], index: usize) -> Option<u16> {
     let bytes = data.get(2 * index..2 * index + 2)?;
     Some(u16::from_be_bytes([bytes[0], bytes[1]]))
@@ -322,13 +321,15 @@ fn word(data: &[u8], index: usize) -> Option<u16> {
 
 /// The coverage index of `glyph`, `None` when it is not covered or the
 /// table is malformed. O(log n).
+#[inline]
 pub fn coverage(data: &[u8], glyph: u16) -> Option<u16> {
     match word(data, 0)? {
         1 => {
-            let (mut low, mut high) = (0, usize::from(word(data, 1)?));
+            let (count, glyphs) = records(data)?;
+            let (mut low, mut high) = (0, count);
             while low < high {
                 let middle = (low + high) / 2;
-                let found = word(data, 2 + middle)?;
+                let found = u16::from_be_bytes(*glyphs.get(middle)?);
                 if found < glyph {
                     low = middle + 1;
                 } else if found > glyph {
@@ -349,22 +350,31 @@ pub fn coverage(data: &[u8], glyph: u16) -> Option<u16> {
     }
 }
 
+/// The records of `N` bytes that stand behind a format and their number: that
+/// number, and those that the table has room for. O(1).
+#[inline]
+fn records<const N: usize>(data: &[u8]) -> Option<(usize, &[[u8; N]])> {
+    let (&[_, _, high, low], records) = data.split_first_chunk()?;
+    let count = u16::from_be_bytes([high, low]);
+    Some((count.into(), records.as_chunks().0))
+}
+
 /// The range record of a coverage or class format 2 table that may
 /// contain `glyph`: (start, end, value). O(log n).
+#[inline]
 fn find_range(data: &[u8], glyph: u16) -> Option<(u16, u16, u16)> {
-    let (mut low, mut high) = (0, usize::from(word(data, 1)?));
+    let (count, ranges) = records(data)?;
+    let (mut low, mut high) = (0, count);
     while low < high {
         let middle = (low + high) / 2;
-        let at = 2 + 3 * middle;
-        let bounds = data.get(2 * at..2 * at + 4)?;
-        let start = u16::from_be_bytes([bounds[0], bounds[1]]);
-        let end = u16::from_be_bytes([bounds[2], bounds[3]]);
+        let &[a, b, c, d, e, f] = ranges.get(middle)?;
+        let [start, end, value] = [[a, b], [c, d], [e, f]].map(u16::from_be_bytes);
         if glyph < start {
             high = middle;
         } else if glyph > end {
             low = middle + 1;
         } else {
-            return Some((start, end, word(data, at + 2)?));
+            return Some((start, end, value));
         }
     }
     None
