@@ -23,38 +23,20 @@ use crate::shape::cache::ShapeCache;
 use crate::shape::unicode::is_default_ignorable;
 use crate::unicode::complex;
 use crate::unicode::props::{self, LineBreak};
-use crate::unicode::segment::{graphemes, line_breaks};
+use crate::unicode::segment;
+pub(super) use crate::unicode::segment::{BREAK, GRAPHEME, MANDATORY};
 
 use super::shaped::{Cluster, Kind, Shaped, Source, is_space, shape_range};
 use super::tabs::TabStops;
 
-/// A grapheme cluster boundary.
-pub(super) const GRAPHEME: u8 = 1;
-/// A line break opportunity.
-pub(super) const BREAK: u8 = 2;
-/// A mandatory line break.
-pub(super) const MANDATORY: u8 = 4;
-
 /// The break flags of each byte offset of a paragraph's `text`, from 0 to
-/// its length: its grapheme boundaries, its UAX #14 opportunities under
-/// [`line_breaks`]' tailoring for Chinese or Japanese, its dictionary
-/// breaks, and which breaks are mandatory. A soft hyphen, with the marks on
-/// it (LB9), gives none after it, as with CSS `hyphens: none`: a word that
-/// broke there would need the hyphen it stands for. O(n) plus
-/// [`complex::breaks`]' dictionary walks.
+/// its length: those of [`segment::flags`], with its dictionary breaks. A soft
+/// hyphen, with the marks on it (LB9), gives none after it, as with CSS
+/// `hyphens: none`: a word that broke there would need the hyphen it stands
+/// for. O(n) plus [`complex::breaks`]' dictionary walks.
 pub(super) fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
-    let mut flags = vec![0u8; text.len() + 1];
-    for at in graphemes(text) {
-        flags[at] |= GRAPHEME;
-    }
-    flags[text.len()] |= GRAPHEME;
-    for opportunity in line_breaks(text, chinese_or_japanese) {
-        flags[opportunity.offset] |= BREAK;
-        if opportunity.mandatory {
-            flags[opportunity.offset] |= MANDATORY;
-        }
-    }
-    complex::breaks(text, |at| flags[at] |= BREAK);
+    let mut flags = segment::flags(text, chinese_or_japanese);
+    complex::breaks(text, &mut flags);
     for (at, hyphen) in text.match_indices('\u{ad}') {
         let after = at + hyphen.len();
         let class = |c: &char| props::get(*c).line_break;

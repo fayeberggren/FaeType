@@ -107,12 +107,12 @@ fn in_run(c: char, script: Script) -> bool {
     }
 }
 
-/// Emits, in increasing order, the byte offset of every dictionary word
-/// boundary inside each run of Thai, Lao, Khmer, or Myanmar text, never at
-/// a run's ends, which UAX #14 decides, and never before a combining mark.
-/// O(n × 3) dictionary walks, each O(w × a) for words of at most w
-/// characters over an alphabet of a.
-pub fn breaks(text: &str, mut emit: impl FnMut(usize)) {
+/// Adds to `flags`, the [`segment::flags`] of `text`, a line break opportunity
+/// at every dictionary word boundary inside each run of Thai, Lao, Khmer, or
+/// Myanmar text, never at a run's ends, which UAX #14 decides, and never
+/// before a combining mark. O(n × 3) dictionary walks, each O(w × a) for
+/// words of at most w characters over an alphabet of a.
+pub fn breaks(text: &str, flags: &mut [u8]) {
     let mut chars = text.char_indices().peekable();
     while let Some((start, c)) = chars.next() {
         let properties = props::get(c);
@@ -131,41 +131,31 @@ pub fn breaks(text: &str, mut emit: impl FnMut(usize)) {
             end = at + next.len_utf8();
             chars.next();
         }
-        break_run(dictionary, text, start..end, &mut emit);
+        break_run(dictionary, text, start..end, flags);
     }
 }
 
 /// Breaks one run. O(r × 3 × w × a) for r bytes, words of at most w
 /// characters, and an alphabet of a.
-fn break_run(
-    dictionary: Dictionary,
-    text: &str,
-    run: std::ops::Range<usize>,
-    emit: &mut impl FnMut(usize),
-) {
-    let mut boundary = vec![false; run.len() + 1];
-    for offset in segment::graphemes(&text[run.clone()]) {
-        boundary[offset] = true;
-    }
-    // The first cluster boundary at or after `offset` that is before no
-    // combining mark, or the run's end.
-    let settle = |mut offset: usize| loop {
-        while !boundary[offset - run.start] {
-            offset += 1;
-        }
-        let mark = text[offset..run.end].chars().next().is_some_and(|c| {
+fn break_run(dictionary: Dictionary, text: &str, run: std::ops::Range<usize>, flags: &mut [u8]) {
+    let mark = |offset: usize| {
+        text[offset..].chars().next().is_some_and(|c| {
             matches!(
                 props::get(c).general_category,
                 GeneralCategory::Mn | GeneralCategory::Mc | GeneralCategory::Me
             )
-        });
-        if !mark {
-            return offset;
-        }
-        offset += 1;
+        })
     };
     let mut position = run.start;
     while position < run.end {
+        // The first cluster boundary at or after `offset` that is before no
+        // combining mark, or the run's end.
+        let settle = |mut offset: usize| {
+            while offset < run.end && (flags[offset] & segment::GRAPHEME == 0 || mark(offset)) {
+                offset += 1;
+            }
+            offset
+        };
         let mut longest = [0usize; CANDIDATES];
         let mut found = 0;
         dictionary.prefixes(text, position, run.end, |end| {
@@ -193,7 +183,7 @@ fn break_run(
             followed.unwrap_or_else(|| settle(longest[CANDIDATES - 1]))
         };
         if next < run.end {
-            emit(next);
+            flags[next] |= segment::BREAK;
         }
         position = next;
     }
@@ -204,12 +194,15 @@ mod tests {
     use super::*;
 
     fn split(text: &str) -> Vec<&str> {
+        let mut flags = segment::flags(text, false);
+        flags.iter_mut().for_each(|flag| *flag &= !segment::BREAK);
+        breaks(text, &mut flags);
         let mut pieces = Vec::new();
         let mut start = 0;
-        breaks(text, |offset| {
+        for offset in (0..text.len()).filter(|&at| flags[at] & segment::BREAK != 0) {
             pieces.push(&text[start..offset]);
             start = offset;
-        });
+        }
         pieces.push(&text[start..]);
         pieces
     }

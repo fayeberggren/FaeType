@@ -342,9 +342,10 @@ fn line_break_case(
         .copied()
         .filter(|&at| at > 0 && !css_affix(input, at))
         .collect();
-    complex::breaks(input, |at| {
-        allowed.insert(at);
-    });
+    let uax = segment::flags(input, false);
+    let mut flags = uax.clone();
+    complex::breaks(input, &mut flags);
+    allowed.extend((0..len).filter(|&at| flags[at] != uax[at]));
     let class = |c: char| props::get(c).line_break;
     let mark = |c: char| matches!(class(c), LineBreak::CM | LineBreak::ZWJ);
     allowed.retain(|&at| !input[..at].trim_end_matches(mark).ends_with('\u{ad}'));
