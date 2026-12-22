@@ -18,20 +18,21 @@ use super::tables::{Error, Result, Tag};
 
 /// The most decoder work one outline load may spend, as [`Work`] counts
 /// it: 2²¹. The heaviest load measured, glyph 1554 of Handjet's variable
-/// build at a corner of its design space, spends 283.321, a 7th of it;
+/// build at a corner of its design space, spends 283.771, a 7th of it;
 /// the test data's heaviest, glyph 1042 of color-fonts' noto_flags CFF
 /// build, 48.871.
 pub const MAX_WORK: u64 = 1 << 21;
 
 /// An outline load's decoder work, counted as the decoder reaches it, and
-/// the most it may spend: for `glyf`, each glyph its tree visits, each
-/// component record, contour end, and point it reads, each point a
-/// component's placement moves, and its `gvar` work
+/// the most it may spend: for `glyf`, each glyph its tree visits, six
+/// units for each component record it reads, each contour end and point it
+/// reads, each point a component's placement moves, and its `gvar` work
 /// ([`variation::gvar`]); for CFF and CFF2, each charstring operator and
 /// operand executed, each operand `blend` reads, and the charset entries
 /// `seac`'s lookups may search. Phantom points read without their outline
-/// ([`glyf::phantoms`]) count each glyph and component record on the way
-/// and their `gvar` work ([`variation::move_phantoms`]).
+/// ([`glyf::phantoms`]) count each glyph on the way, six units for each
+/// component record there, and their `gvar` work
+/// ([`variation::move_phantoms`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Work {
     pub spent: u64,

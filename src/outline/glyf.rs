@@ -6,8 +6,9 @@
 //!
 //! A load counts its work as it goes ([`Work`]) and fails once that passes
 //! the caller's limit, before the work it would do: each glyph visited,
-//! each component record, contour end, and point read, each point a
-//! component's placement moves, and the `gvar` work of every visit.
+//! six units for each component record read, each contour end and point
+//! read, each point a component's placement moves, and the `gvar` work of
+//! every visit.
 //!
 //! A composite places each component by its 2 × 2 transform and its offset,
 //! the offset scaled only under `SCALED_COMPONENT_OFFSET`, or for a
@@ -66,6 +67,10 @@ const USE_MY_METRICS: u16 = 0x0200;
 const OVERLAP_COMPOUND: u16 = 0x0400;
 const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
 const UNSCALED_COMPONENT_OFFSET: u16 = 0x1000;
+
+/// The [`Work`] of reading a component record and finding its glyph on the
+/// path: up to 330 instructions, where a unit stands for 56.
+const RECORD: u64 = 6;
 
 /// The tables a `glyf` outline reads.
 #[derive(Clone, Copy, Debug)]
@@ -466,7 +471,7 @@ fn metrics_component(
     let mut reader = Reader::new(data.body);
     let (mut count, mut metrics) = (0, None);
     loop {
-        work.charge(1)?;
+        work.charge(RECORD)?;
         let Ok(Component { flags, glyph, .. }) = Component::read(&mut reader) else {
             return Ok((count, metrics));
         };
@@ -633,7 +638,7 @@ fn load_data(
     let mut components = Vec::new();
     let mut reader = Reader::new(data.body);
     loop {
-        budget.work.charge(1)?;
+        budget.work.charge(RECORD)?;
         let component = Component::read(&mut reader)?;
         if components.len() == MAX_COMPONENTS {
             return Err(Error::Limit("components of a composite"));
@@ -1964,7 +1969,36 @@ pub mod tests {
         // Without variations the tree loads, at its visits and records.
         let (loaded, work) = decode_varied(&tree, None, &[16384], 13, MAX_WORK);
         assert!(loaded.is_ok());
-        assert_eq!(work, (1 << 14) - 1 + (1 << 14) - 2);
+        assert_eq!(work, (1 << 14) - 1 + RECORD * ((1 << 14) - 2));
+    }
+
+    #[test]
+    fn charges_records_of_skipped_components_as_any_others() {
+        // The most records a composite may have, each of the composite
+        // itself, which its path skips.
+        let own = (0, ARGS_ARE_XY_VALUES | USE_MY_METRICS, [0, 0], vec![]);
+        let glyphs = [composite(&vec![own; MAX_COMPONENTS])];
+        let whole = 1 + RECORD * MAX_COMPONENTS as u64;
+        let (loaded, work) = decode_work(&glyphs, 0);
+        assert!(loaded.is_ok());
+        assert_eq!(work, whole);
+        // A limit of one unit less stops the last record's read.
+        let (failed, work) = decode_varied(&glyphs, None, &[], 0, whole - 1);
+        assert_eq!(failed.map(|_| ()), Err(Error::Limit("outline work")));
+        assert_eq!(work, whole);
+        // Its metrics are read at the same work.
+        let (glyf, loca, hmtx) = tables(&glyphs);
+        let source = Source {
+            glyf: &glyf,
+            loca: Loca::new(&loca, false, 1).unwrap(),
+            hmtx: Metrics::new(&hmtx, 1).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+        let mut work = Work::new(whole);
+        assert!(phantoms(&source, 0, &[], &mut Scratch::default(), &mut work).is_ok());
+        assert_eq!(work.spent, whole);
     }
 
     #[test]
@@ -1991,13 +2025,13 @@ pub mod tests {
         let pair = composite(&[(0, xy, [0, 0], vec![]), (0, xy, [20, 0], vec![])]);
         assert_eq!(
             decode_work(&[square.clone(), pair], 1).1,
-            3 + 2 + 2 * (1 + 4 + 4)
+            3 + 2 * RECORD + 2 * (1 + 4 + 4)
         );
         // A point-matched component's points move twice.
         let matched = composite(&[(0, xy, [0, 0], vec![]), (0, 0, [2, 0], vec![])]);
         assert_eq!(
             decode_work(&[square, matched], 1).1,
-            3 + 2 + 2 * (1 + 4) + 4 + 2 * 4
+            3 + 2 * RECORD + 2 * (1 + 4) + 4 + 2 * 4
         );
     }
 

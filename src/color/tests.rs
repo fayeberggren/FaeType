@@ -663,8 +663,8 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
     };
     let (root_ok, root) = load(ROOTS, &mut commands);
     assert!(root_ok && commands.is_empty());
-    // 2¹⁴ glyphs visited and 2¹⁴ − 1 component records read.
-    assert_eq!(root, (1 << 15) - 1);
+    // 2¹⁴ glyphs visited and 2¹⁴ − 1 component records read, at 6 units.
+    assert_eq!(root, (1 << 14) + 6 * ((1 << 14) - 1));
     let (failing_ok, failing) = load(FAILING, &mut commands);
     assert!(!failing_ok && failing > 1 << 14, "{failing}");
     let (_, dense) = load(DENSE, &mut commands);
@@ -724,21 +724,22 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
     // quarter of the picture's limit at 256 px, and leaves the strain at 0.
     assert!(MAX_DECODE_WORK < crate::paint::max_work(CAPPED.size) / 4);
     assert_eq!(instance.face().strain(Meter::Picture), 0);
-    // The load past the cap stops one unit past what the glyph had left,
-    // not at the end of its 2¹⁴ visits.
+    // The load past the cap stops within a record past what the glyph had
+    // left, not at the end of its 2¹⁴ visits.
     let mut scratch = Scratch::default();
     assert_eq!(
         render(&fresh(), 2, &CAPPED, &mut scratch),
         Err(Error::Graph("decoding work"))
     );
-    assert_eq!(scratch.work(), MAX_DECODE_WORK - roots as u64 * root + 1);
+    let left = MAX_DECODE_WORK - roots as u64 * root;
+    assert!((left + 1..=left + 6).contains(&scratch.work()));
 }
 
 #[test]
 fn layers_past_the_table_strain_their_face_by_the_work_before_them() {
-    // Glyph 1's version 0 layers load 120 heavy roots; glyph 2's load the
+    // Glyph 1's version 0 layers load 34 heavy roots; glyph 2's load the
     // same roots, then run past the table's records.
-    let count = 120;
+    let count = 34;
     let records: Vec<(u16, u16)> = (0..count).map(|i| (ROOTS + i, 0)).collect();
     let table = colr(&[], &[], &[], &[(1, 0, count), (2, 0, count + 1)], &records);
     let instance = face_of(&heavy_glyphs(), &[(b"COLR", table), (b"CPAL", cpal())]);
@@ -754,10 +755,10 @@ fn layers_past_the_table_strain_their_face_by_the_work_before_them() {
 
 #[test]
 fn pictures_that_draw_nothing_let_out_no_more_than_they_add() {
-    // Glyph 1's version 0 layers load 120 heavy roots, which draw
+    // Glyph 1's version 0 layers load 34 heavy roots, which draw
     // nothing; glyph 2's load the empty glyph 1, then run past the
     // table's records, which no atlas remembers.
-    let count = 120;
+    let count = 34;
     let mut records: Vec<(u16, u16)> = (0..count).map(|i| (ROOTS + i, 0)).collect();
     records.push((1, 0));
     let table = colr(&[], &[], &[], &[(1, 0, count), (2, count, 2)], &records);

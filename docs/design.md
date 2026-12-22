@@ -431,9 +431,9 @@ the limit a caller gives `FaceInstance::outline_within`.
 
 | Format | One unit for each |
 |---|---|
-| `glyf` | glyph visited; component record, contour end, and point read; point that a component's placement moves, twice when point-matched |
+| `glyf` | glyph visited; 6 units for each component record read; contour end and point read; point that a component's placement moves, twice when point-matched |
 | `glyf` with `gvar`, on every visit | shared point number; axis of every tuple header; point of each applied tuple, over which IUP infers; delta listed |
-| Phantom points alone | glyph and component record read on the way to them; shared point number; axis of every tuple header; point number of an applied tuple's own; run of its deltas, charged once they are read |
+| Phantom points alone | glyph read on the way to them; 6 units for each component record there; shared point number; axis of every tuple header; point number of an applied tuple's own; run of its deltas, charged once they are read |
 | CFF and CFF2 | operator and operand; operand that `blend` reads; charset entry that `seac`'s two lookups may search |
 
 A `blend` without regions reads its operands and leaves them, so only this
@@ -442,7 +442,7 @@ count bounds it.
 | Heaviest load | Units | The limit is |
 |---|---|---|
 | Of the HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in `target/data/` and of `tests/fonts/`, at each axis extreme and named instance: glyph 1042 of color-fonts' noto_flags CFF build | 48.871 | 42 times that |
-| Measured anywhere: glyph 1554 of Handjet, at a corner of its design space | 283.321 | 7 times that |
+| Measured anywhere: glyph 1554 of Handjet, at a corner of its design space | 283.771 | 7 times that |
 
 ## Grid fitting
 
@@ -1935,7 +1935,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 |---|---|
 | Raster: glyphs 1554 and 1562 of Handjet, with every axis at an extreme | 1,5 times or more, at every size of the table below |
 | Colour picture: glyph 254 of color-fonts' noto_flags CFF2 build at 8 px | 1,22 times or more |
-| Outline load: 283.321 units | 1,85 times, of an extents' load |
+| Outline load: 283.771 units | 1,85 times, of an extents' load |
 | Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.237 units | 3,98 times |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
 

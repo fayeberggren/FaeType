@@ -743,7 +743,7 @@ const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 /// What each outline load outside a raster, of [`FaceInstance::extents`],
 /// lets out of its face's [`Meter::Raster`] strain, at most what it adds:
 /// 2²³ units, a quarter of [`MAX_WORK`] weighted as a raster weighs its
-/// load, which the heaviest load measured, 283.321 units, keeps 1,85 times
+/// load, which the heaviest load measured, 283.771 units, keeps 1,85 times
 /// under.
 const LOAD_DRAIN: u64 = 1 << 23;
 
@@ -2806,22 +2806,22 @@ mod tests {
         let face = instance(font());
         let mut scratch = Scratch::default();
         let mut out = Vec::new();
-        // The composite: 3 visits, 2 records, and each square's contour
-        // end and 4 points, read and then moved into place.
+        // The composite: 3 visits, 2 records of 6 units, and each square's
+        // contour end and 4 points, read and then moved into place.
         face.outline(2, IDENTITY, &mut scratch, &mut out).unwrap();
-        assert_eq!(scratch.work(), 3 + 2 + 2 * (1 + 4 + 4));
+        assert_eq!(scratch.work(), 3 + 2 * 6 + 2 * (1 + 4 + 4));
         // A glyph past maxp's count costs nothing, whatever came before.
         assert!(face.outline(9, IDENTITY, &mut scratch, &mut out).is_err());
         assert_eq!(scratch.work(), 0);
-        // Within 10, the load fails on moving the first square, its work
-        // 3 + 1 + 1 + 4 + 4 by then.
+        // Within 20, the load fails on moving the first square, its work
+        // 1 + 2 × 6 + 1 + 1 + 4 + 4 by then.
         assert_eq!(
-            face.outline_within(2, IDENTITY, &mut scratch, &mut out, 10),
+            face.outline_within(2, IDENTITY, &mut scratch, &mut out, 20),
             Err(Error::Limit("outline work"))
         );
-        assert_eq!(scratch.work(), 13);
+        assert_eq!(scratch.work(), 23);
         assert!(
-            face.outline_within(2, IDENTITY, &mut scratch, &mut out, 23)
+            face.outline_within(2, IDENTITY, &mut scratch, &mut out, 33)
                 .is_ok()
         );
     }
