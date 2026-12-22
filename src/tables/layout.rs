@@ -515,27 +515,35 @@ impl<'a> FeatureVariations<'a> {
     }
 
     /// The alternate table of feature `feature` under record `record`, the
-    /// first the record lists for it, in whatever order; a null offset
-    /// substitutes a feature without lookups, as in HarfBuzz. O(s) for s
+    /// first the record lists for it, in whatever order. O(s) for s
     /// substitutions.
     pub fn substitute(&self, record: u32, feature: u16) -> Option<Feature<'a>> {
+        self.substitutions(record)
+            .find(|&(index, _)| index == feature)?
+            .1
+    }
+
+    /// The features that record `record` replaces, in its order, each with
+    /// its alternate table; `None` for one that doesn't fit. A null offset
+    /// stands for a feature without lookups. O(1) per substitution.
+    pub fn substitutions(
+        &self,
+        record: u32,
+    ) -> impl Iterator<Item = (u16, Option<Feature<'a>>)> + use<'a> {
         let at = 8 + 8 * record as usize + 4;
-        let offset = u32_at(self.data, at).ok()?;
-        if offset == 0 {
-            return None;
-        }
-        let table = from(self.data, offset as usize).ok()?;
-        let count = usize::from(u16_at(table, 4).ok()?);
-        for i in 0..count {
+        let table = match u32_at(self.data, at) {
+            Ok(offset) if offset != 0 => from(self.data, offset as usize).unwrap_or(&[]),
+            _ => &[],
+        };
+        let count = usize::from(u16_at(table, 4).unwrap_or(0));
+        (0..count).map_while(move |i| {
             let at = 6 + 6 * i;
-            if u16_at(table, at).ok()? == feature {
-                return match u32_at(table, at + 2).ok()? {
-                    0 => Some(Feature { lookups: &[] }),
-                    alternate => Feature::new(from(table, alternate as usize).ok()?).ok(),
-                };
-            }
-        }
-        None
+            let alternate = match u32_at(table, at + 2).ok()? {
+                0 => Some(Feature { lookups: &[] }),
+                offset => from(table, offset as usize).and_then(Feature::new).ok(),
+            };
+            Some((u16_at(table, at).ok()?, alternate))
+        })
     }
 }
 

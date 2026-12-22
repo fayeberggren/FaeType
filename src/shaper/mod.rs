@@ -6,6 +6,7 @@
 
 mod check;
 mod ledger;
+mod recipe;
 mod row;
 mod syllable;
 mod tags;
@@ -379,8 +380,9 @@ enum Shaper {
 /// A script's part in shaping, a constant.
 struct Part {
     shaper: Shaper,
-    /// What it asks of `GSUB` behind the features that come first for every
-    /// run. The features of `run.md` that it doesn't name join its last stage.
+    /// What it asks of `GSUB` behind `rvrn`. The features of the direction,
+    /// fractions and `rand` join the first stage, and all others that it
+    /// doesn't name the last. None is as one without features.
     stages: &'static [Stage],
     /// Features that are always on or never, whatever the caller sets.
     fixed: &'static [(&'static [u8; 4], bool)],
@@ -407,14 +409,24 @@ struct Stage {
 }
 
 /// Features that a stage asks for in one way.
+#[derive(Clone, Copy)]
 struct Ask {
     tags: &'static [&'static [u8; 4]],
     /// Whether a match stays inside a syllable.
     inside: bool,
     joiners: Joiners,
-    /// Whether they are on for the whole run, and not by switches that the
-    /// script sets.
-    whole: bool,
+    reach: Reach,
+}
+
+/// Where a feature is on if the caller doesn't set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    Whole,
+    /// Where the script switches it on.
+    Picked,
+    /// Everywhere but where the script switches it off. All ranges of the
+    /// caller's count, before a request for the whole run too.
+    AllBut,
 }
 
 /// How `GSUB` takes joiners under a feature (`clusters-of-letters.md`, Stages).
@@ -434,6 +446,7 @@ struct Recipe {
     part: &'static Part,
     /// The script's own shaper, also where `morx` serves the run (T7).
     shaper: Shaper,
+    /// Common if the part is the Default one, which serves many.
     script: Script,
     /// The script tag that `GSUB` chose.
     tag: Option<Tag>,
@@ -449,8 +462,9 @@ struct Recipe {
     /// Each step behind the first ones, before the entry of its number.
     steps: Vec<(u16, Step)>,
     choices: Vec<Choice>,
-    /// The features that are on in the run, for each value. A script's or the
-    /// general one comes before a caller's of the same tag.
+    /// The features that are on in the run, for each value, sorted by tag. Of
+    /// one tag the value outside the caller's ranges comes first. A required
+    /// feature has the tag 0.
     settings: Vec<Setting>,
     /// The switches that each glyph is read with.
     start: u32,
@@ -467,10 +481,23 @@ struct Recipe {
 }
 
 impl Recipe {
-    /// The first setting of `tag`, or `None` if the font lacks the feature or
-    /// it is off for the whole run. O(settings).
+    /// Where the settings of `tag` stand. O(log settings).
+    fn places_of(&self, tag: Tag) -> Range<usize> {
+        let start = self.settings.partition_point(|setting| setting.tag < tag);
+        start..self.settings.partition_point(|setting| setting.tag <= tag)
+    }
+
+    /// The settings of `tag`, none if the font lacks the feature or it is off
+    /// for the whole run. O(log settings).
+    fn settings_of(&self, tag: Tag) -> &[Setting] {
+        &self.settings[self.places_of(tag)]
+    }
+
+    /// The first of them, whose switch the script sets. O(log settings).
     fn setting(&self, tag: &[u8; 4]) -> Option<&Setting> {
-        self.settings.iter().find(|setting| setting.tag.0 == *tag)
+        let tag = Tag::new(tag);
+        let first = self.settings.partition_point(|setting| setting.tag < tag);
+        self.settings.get(first).filter(|its| its.tag == tag)
     }
 }
 
@@ -478,6 +505,7 @@ impl Recipe {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Setting {
     tag: Tag,
+    /// The highest number for a `rand` that draws.
     value: u32,
     /// Its bit of [`Record::switches`], or 0 if it is on at every glyph.
     switch: u32,
@@ -713,19 +741,6 @@ mod tests {
         }
     }
 
-    /// The Default part.
-    static PART: Part = Part {
-        shaper: Shaper::Default,
-        stages: &[],
-        fixed: &[],
-        kind: |_| [0; 2],
-        goes_on: |_| false,
-        rewrite: None,
-        automaton: None,
-        first: &[],
-        last: None,
-    };
-
     /// A recipe of two entries for lookup 0, one of each table.
     fn recipe() -> Recipe {
         let entry = |inside, switches| Entry {
@@ -743,7 +758,7 @@ mod tests {
             entries: 0..1,
         };
         Recipe {
-            part: &PART,
+            part: &recipe::DEFAULT,
             shaper: Shaper::Default,
             script: Script::Latin,
             tag: None,
@@ -823,11 +838,11 @@ mod tests {
     #[test]
     fn a_setting_is_found_by_its_tag() {
         let recipe = recipe();
-        assert_eq!(
-            recipe.setting(b"half").map(|setting| setting.value),
-            Some(1)
-        );
-        assert_eq!(recipe.setting(b"pref"), None);
+        let first = recipe.setting(b"half").map(|setting| setting.value);
+        assert_eq!(first, Some(1));
+        assert_eq!(recipe.settings_of(Tag::new(b"half")).len(), 2);
+        assert_eq!(recipe.setting(b"haln"), None);
+        assert_eq!(recipe.setting(b"abvm"), None);
     }
 
     #[test]
