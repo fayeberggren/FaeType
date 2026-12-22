@@ -18,7 +18,7 @@ It goes the whole way from a string to an image:
 
 ## Building and testing
 
-You need Rust 1.87 or later. `cargo build` builds FæType.
+You need Rust 1.88 or later. `cargo build` builds FæType.
 
 To run the tests, fetch the test data with `tools/fetch-data.sh`, then run
 `cargo test --workspace --release`. [docs/testing.md](docs/testing.md) lists the
