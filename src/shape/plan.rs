@@ -210,11 +210,12 @@ fn categorize(script: Script, gsub_script: Option<Tag>) -> Shaper {
 /// Adds the Arabic shaper's features in their stages, as HarfBuzz's
 /// Arabic shaper orders them after Microsoft's Arabic and Syriac
 /// specifications: `stch`, with the direction and fraction features,
-/// then `ccmp` and `locl`, each joining form alone, `rlig`, `rclt` and
-/// `calt`, and `mset`. `ccmp`, `locl`, `rlig`, `rclt`, and `calt` treat
-/// ZWJ as a glyph to match, so it breaks their ligatures as ZWNJ does, as
+/// then `ccmp` and `locl`, each joining form alone, `rlig`, `calt`, and
+/// `liga`, `clig`, and `mset` with the common features, whose stage `calt`
+/// shares when the language system has `rclt` (`has_rclt`). All but `stch`
+/// match ZWJ as a glyph, so it breaks their ligatures as ZWNJ does, as
 /// Unicode asks of Arabic. Returns the stage of `stch`. O(1).
-fn arabic_features(builder: &mut Builder, script: Script) -> usize {
+fn arabic_features(builder: &mut Builder, script: Script, has_rclt: bool) -> usize {
     use super::joining::FEATURES;
     builder.enable(b"stch", 0, 1);
     let stch_stage = builder.stage[GSUB];
@@ -223,7 +224,7 @@ fn arabic_features(builder: &mut Builder, script: Script) -> usize {
     builder.enable(b"locl", fflag::MANUAL_ZWJ, 1);
     builder.pause();
     for tag in FEATURES {
-        builder.add(tag, 0, 1);
+        builder.add(tag, fflag::MANUAL_ZWJ, 1);
         builder.pause();
     }
     builder.enable(b"rlig", fflag::MANUAL_ZWJ, 1);
@@ -232,10 +233,13 @@ fn arabic_features(builder: &mut Builder, script: Script) -> usize {
     if script == Script::Arabic {
         builder.pause();
     }
-    builder.enable(b"rclt", fflag::MANUAL_ZWJ, 1);
     builder.enable(b"calt", fflag::MANUAL_ZWJ, 1);
-    builder.pause();
-    builder.enable(b"mset", 0, 1);
+    if !has_rclt {
+        builder.pause();
+    }
+    for tag in [b"liga", b"clig", b"mset"] {
+        builder.enable(tag, fflag::MANUAL_ZWJ, 1);
+    }
     stch_stage
 }
 
@@ -689,6 +693,20 @@ pub fn build(
         },
     });
     let chosen_script = [selections[0].chosen, selections[1].chosen];
+    let language_systems = [0, 1].map(|i| match &tables[i] {
+        Some(table) => {
+            let required = selections[i]
+                .script
+                .and_then(|s| table.script(s).ok())
+                .and_then(|s| s.language(selections[i].language).ok())
+                .map_or(0xFFFF, |l| l.required);
+            let required = (required != 0xFFFF)
+                .then(|| Some((required, table.feature_tag(required).ok()?)))
+                .flatten();
+            (language_features(table, &selections[i]), required)
+        }
+        None => (Vec::new(), None),
+    });
 
     // `morx` applies only to faces without `GSUB`, which FæType prefers
     // (`docs/design.md`, Tables).
@@ -734,7 +752,14 @@ pub fn build(
                 builder.add(tag, 0, 1);
             }
         }
-        Shaper::Arabic => stch_stage = Some(arabic_features(&mut builder, key.script)),
+        Shaper::Arabic => {
+            let has_rclt = language_systems.iter().any(|(features, _)| {
+                features
+                    .binary_search_by_key(&Tag::new(b"rclt"), |&(tag, _)| tag)
+                    .is_ok()
+            });
+            stch_stage = Some(arabic_features(&mut builder, key.script, has_rclt));
+        }
         Shaper::Indic => indic_features(&mut builder),
         Shaper::Khmer => khmer_features(&mut builder),
         Shaper::Myanmar => myanmar_features(&mut builder),
@@ -807,21 +832,6 @@ pub fn build(
             _ => merged.push(info),
         }
     }
-
-    let language_systems = [0, 1].map(|i| match &tables[i] {
-        Some(table) => {
-            let required = selections[i]
-                .script
-                .and_then(|s| table.script(s).ok())
-                .and_then(|s| s.language(selections[i].language).ok())
-                .map_or(0xFFFF, |l| l.required);
-            let required = (required != 0xFFFF)
-                .then(|| Some((required, table.feature_tag(required).ok()?)))
-                .flatten();
-            (language_features(table, &selections[i]), required)
-        }
-        None => (Vec::new(), None),
-    });
 
     // Allocate bits.
     let mut global_mask = GLOBAL_MASK;

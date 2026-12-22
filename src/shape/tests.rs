@@ -21,9 +21,10 @@ use super::{Direction, Feature, Run, shape};
 /// 43–49, Thai KO KAI, MAI EK, NIKHAHIT, and SARA AA to 55–58, Khmer KA,
 /// E, COENG, and RO to 59–62, Myanmar KA, E, and I to 65–67, Telugu KA,
 /// RA, and the virama to 68–70, the Hebrew sheva, patah, and meteg to
-/// 72–74, the Balinese vowel signs ULU and TEDUNG to 75 and 76, and the
-/// Balinese letters LA LENGA and LA LENGA TEDUNG to 77 and 78; glyphs
-/// 34–39, 50–54, 63–64, and 71 are unmapped, for substitutions.
+/// 72–74, the Balinese vowel signs ULU and TEDUNG to 75 and 76, the
+/// Balinese letters LA LENGA and LA LENGA TEDUNG to 77 and 78, and the
+/// Arabic BEH to 79; glyphs 34–39, 50–54, 63–64, and 71 are unmapped, for
+/// substitutions.
 const MAP: &[(u32, u16)] = &[
     (0x20, 27),
     (0x301, 28),
@@ -63,8 +64,9 @@ const MAP: &[(u32, u16)] = &[
     (0x1B35, 76),
     (0x1B0D, 77),
     (0x1B0E, 78),
+    (0x628, 79),
 ];
-const GLYPHS: u16 = 79;
+const GLYPHS: u16 = 80;
 
 /// The advance of `glyph`: 100 + 10 × its ID, so tests can tell glyphs
 /// apart by advance.
@@ -1104,21 +1106,16 @@ fn default_ignorables_draw_as_the_space_without_width() {
     assert_eq!(shaped[1].2, 0);
 }
 
-/// 'a' and what it encloses, `text`, shaped as Arabic, right to left, in
-/// a face whose `stch` splits 'a' into 34, 35, 34, of which 35 repeats.
-fn stretched(text: &str) -> Vec<(u16, u32, i32, [i32; 2])> {
-    let mut split = Bytes::default();
-    split.u16(1).u16(8).u16(1).u16(14).bytes(&coverage1(&[1]));
-    split.u16(3).u16(34).u16(35).u16(34);
-    let gsub = layout_table_for(
-        b"arab",
-        &[(b"stch", &[0])],
-        &[],
-        &[lookup(2, vec![split.0])],
-    );
-    let text = format!("a{text}");
+/// `text` shaped as Arabic, right to left, in a face whose `GSUB` has
+/// `features` and `lookups`, as [`run`] gives it.
+fn arabic(
+    text: &str,
+    features: &[(&[u8; 4], &[u16])],
+    lookups: &[Lookup],
+) -> Vec<(u16, u32, i32, [i32; 2])> {
+    let gsub = layout_table_for(b"arab", features, &[], lookups);
     let run = Run {
-        text: &text,
+        text,
         range: 0..text.len(),
         script: Script::Arabic,
         language: "",
@@ -1130,6 +1127,65 @@ fn stretched(text: &str) -> Vec<(u16, u32, i32, [i32; 2])> {
         .iter()
         .map(|g| (g.glyph, g.cluster, g.x_advance, [g.x_offset, g.y_offset]))
         .collect()
+}
+
+#[test]
+fn a_zwj_breaks_the_ligatures_of_the_arabic_shapers_own_features() {
+    let ligates = |tag, text| {
+        let pair = lookup(4, vec![ligatures(79, &[(34, &[79])])]);
+        glyphs(&arabic(text, &[(tag, &[0])], &[pair])).contains(&34)
+    };
+    for (tag, blocks) in [
+        (b"ccmp", true),
+        (b"locl", true),
+        (b"medi", true),
+        (b"rlig", true),
+        (b"calt", true),
+        (b"liga", true),
+        (b"clig", true),
+        (b"mset", true),
+        (b"rclt", false),
+        (b"curs", false),
+    ] {
+        // The inner two of four letters are medial.
+        let (joined, apart) = if tag == b"medi" {
+            (
+                "\u{628}\u{628}\u{628}\u{628}",
+                "\u{628}\u{628}\u{200D}\u{628}\u{628}",
+            )
+        } else {
+            ("\u{628}\u{628}", "\u{628}\u{200D}\u{628}")
+        };
+        assert!(ligates(tag, joined), "{}", tag.escape_ascii());
+        assert_eq!(!ligates(tag, apart), blocks, "{}", tag.escape_ascii());
+    }
+}
+
+#[test]
+fn arabic_calt_precedes_liga_in_a_font_without_rclt() {
+    // `liga` ligates two letters, and `calt`, a later lookup, replaces
+    // each letter.
+    let lookups = [
+        lookup(4, vec![ligatures(79, &[(34, &[79])])]),
+        lookup(1, vec![single(&[79], &[35])]),
+    ];
+    let features: [(&[u8; 4], &[u16]); 3] = [(b"calt", &[1]), (b"liga", &[0]), (b"rclt", &[])];
+    let shaped = |features| glyphs(&arabic("\u{628}\u{628}", features, &lookups));
+    assert_eq!(shaped(&features[..2]), [35, 35]);
+    assert_eq!(shaped(&features), [34]);
+}
+
+/// 'a' and what it encloses, `text`, shaped as Arabic, right to left, in
+/// a face whose `stch` splits 'a' into 34, 35, 34, of which 35 repeats.
+fn stretched(text: &str) -> Vec<(u16, u32, i32, [i32; 2])> {
+    let mut split = Bytes::default();
+    split.u16(1).u16(8).u16(1).u16(14).bytes(&coverage1(&[1]));
+    split.u16(3).u16(34).u16(35).u16(34);
+    arabic(
+        &format!("a{text}"),
+        &[(b"stch", &[0])],
+        &[lookup(2, vec![split.0])],
+    )
 }
 
 #[test]

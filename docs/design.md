@@ -559,7 +559,7 @@ stepped over only in backtrack and lookahead, and a ZWNJ nowhere in `GSUB`:
 |---|---|---|
 | Indic, Khmer | ZWJ and ZWNJ | Their own feature lists, not `locl`, `ccmp`, or the common features |
 | Myanmar | ZWJ | Its own features |
-| Arabic | ZWJ | `ccmp`, `locl`, `rlig`, `rclt`, and `calt` |
+| Arabic | ZWJ | `ccmp`, `locl`, the joining forms, `rlig`, `calt`, `liga`, `clig`, and `mset` |
 | USE | ZWJ | `akhn`, `rphf`, `pref`, and its basic and other features |
 | All | ZWJ | `mark` and `mkmk`, so no mark attaches across one |
 
