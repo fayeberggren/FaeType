@@ -157,9 +157,10 @@ fn convert(c: [f32; 4], from: Space, to: Space) -> [f32; 4] {
 
 impl Executor {
     /// Runs `filter` on `source`, the group's content over `extent` in the
-    /// picture's space, returning the filtered content over `extent`.
-    /// O(Σ primitives' pixel operations), each O(p) for the p pixels of
-    /// the extent, a blur O(p) per pass.
+    /// picture's space, returning the filtered content over `extent`, or
+    /// no pixels where the executor only counts. O(Σ primitives' pixel
+    /// operations), each O(p) for the p pixels of the extent, a blur O(p)
+    /// per pass; O(n + i) for n primitives of i inputs where it counts.
     pub(super) fn run_filter(
         &mut self,
         filter: &Filter,
@@ -173,7 +174,7 @@ impl Executor {
         };
         let count = filter.primitives.len();
         if count == 0 {
-            return Ok(vec![[0.0; 4]; frame.area()]);
+            return Ok(vec![[0.0; 4]; if self.draw { frame.area() } else { 0 }]);
         }
         // Each result's last reader, itself when none reads it; the last
         // primitive's is kept.
@@ -202,9 +203,13 @@ impl Executor {
                 self.spend(frame.area() as u64)?;
                 self.charge(frame.bytes())?;
                 held += frame.bytes();
-                let mut image = self.primitive(primitive, index, &results, source, frame)?;
-                clip_to(&mut image, primitive.subregion, frame);
-                results[index] = Some(image);
+                results[index] = Some(if self.draw {
+                    let mut image = self.primitive(primitive, index, &results, source, frame)?;
+                    clip_to(&mut image, primitive.subregion, frame);
+                    image
+                } else {
+                    self.count(primitive, frame)?
+                });
                 for &i in &frees[index] {
                     if results[i].take().is_some() {
                         self.live -= frame.bytes();
@@ -226,6 +231,23 @@ impl Executor {
             .into_iter()
             .map(|p| convert(p, image.space, space))
             .collect())
+    }
+
+    /// Charges what [`Self::primitive`] does for `primitive`, giving an
+    /// image without pixels. O(i) for its i inputs.
+    fn count(&mut self, primitive: &Primitive, frame: Frame) -> Result<Image, Error> {
+        self.charge(3 * frame.bytes())?;
+        for _ in inputs(&primitive.kind) {
+            self.spend(frame.area() as u64)?;
+        }
+        if let Kind::Blur { sigma, .. } | Kind::DropShadow { sigma, .. } = primitive.kind {
+            self.blur(&mut [], sigma, frame)?;
+        }
+        self.live -= 3 * frame.bytes();
+        Ok(Image {
+            pixels: Vec::new(),
+            space: primitive.space,
+        })
     }
 
     /// The input `input` of primitive `index` in `space`. O(p).
@@ -413,8 +435,9 @@ impl Executor {
         Ok(image)
     }
 
-    /// Blurs `pixels` over `frame` by σ per axis, as resvg does. O(p) per
-    /// pass: 5 box passes per axis, or 8 recursive passes per axis.
+    /// Blurs `pixels` over `frame` by σ per axis, as resvg does, or only
+    /// charges it where the executor counts. O(p) per pass: 5 box passes
+    /// per axis, or 8 recursive passes per axis.
     fn blur(
         &mut self,
         pixels: &mut [[f32; 4]],
@@ -434,6 +457,9 @@ impl Executor {
         let area = frame.area() as u64;
         if sx >= 2.0 || sy >= 2.0 {
             self.spend(10 * area)?;
+            if !self.draw {
+                return Ok(());
+            }
             let (rx, ry) = (box_radii(sx as f32), box_radii(sy as f32));
             let mut line = Vec::new();
             for step in 0..5 {
@@ -449,7 +475,9 @@ impl Executor {
             }
         } else {
             self.spend(16 * area)?;
-            iir_blur(pixels, frame.width, frame.height, sx, sy);
+            if self.draw {
+                iir_blur(pixels, frame.width, frame.height, sx, sy);
+            }
         }
         Ok(())
     }

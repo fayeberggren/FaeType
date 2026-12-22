@@ -1467,6 +1467,49 @@ fn counting_takes_the_work_drawing_takes() {
             ],
         })
     };
+    // A primitive of each other kind.
+    let (input, input2) = (filter::Input::Source, filter::Input::Result(0));
+    let color = [0.9, 0.1, 0.3, 0.5];
+    let kinds = [
+        filter::Kind::Transparent,
+        filter::Kind::Flood { color },
+        filter::Kind::Pass { input },
+        filter::Kind::Offset {
+            input,
+            offset: [3, -2],
+        },
+        filter::Kind::ColorMatrix {
+            input,
+            matrix: [0.25; 20],
+        },
+        filter::Kind::Blend {
+            input,
+            input2,
+            mode: Mode::Screen,
+        },
+        filter::Kind::Composite {
+            input,
+            input2,
+            operator: filter::Operator::Arithmetic([0.5; 4]),
+        },
+        filter::Kind::DropShadow {
+            input,
+            sigma: [1.0, 4.0],
+            offset: [2, 2],
+            color,
+        },
+    ];
+    let others = Arc::new(Filter {
+        region: [2, 2, 40, 30],
+        primitives: kinds
+            .into_iter()
+            .map(|kind| filter::Primitive {
+                kind,
+                subregion: [4, 4, 30, 30],
+                space: Space::Linear,
+            })
+            .collect(),
+    });
     let solid = |shape: Option<Shape>| Op::Fill {
         shape,
         paint: Paint::Solid([0.2, 0.4, 0.6, 0.8]),
@@ -1474,6 +1517,8 @@ fn counting_takes_the_work_drawing_takes() {
     let ops = vec![
         solid(None),
         solid(Some(shape(3.5, 4.25, 30.0, 20.5, false))),
+        group(None, Some(others)),
+        Op::Pop,
         group(Some(shape(1.0, 1.0, 20.0, 25.0, true)), None),
         solid(Some(shape(-5.0, 2.0, 70.0, 9.0, true))),
         Op::Mask(MaskKind::Luminance),
@@ -1492,6 +1537,9 @@ fn counting_takes_the_work_drawing_takes() {
             assert!(execute_spent(&ops, area(48, 40), space, 32.0, &mut drawn).is_ok());
             assert_eq!(work(&ops, area(48, 40), space, 32.0, spent), Ok(drawn));
         }
+        // It holds no pixels, however many the picture has.
+        let root = super::run(&ops, area(48, 40), space, 32.0, &mut 0, false).unwrap();
+        assert_eq!(root.pixels.capacity(), 0);
     }
     // Counting stops at the limits drawing stops at.
     let spent = max_work(32.0) - 2000;

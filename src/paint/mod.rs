@@ -389,7 +389,8 @@ impl Bounds {
 enum Role {
     /// The picture's surface.
     Root,
-    /// A group's content, with its clip's coverage over the layer.
+    /// A group's content, with its clip's coverage over the layer, empty
+    /// where the executor only counts.
     Group(Group, Option<Vec<u8>>),
     /// The mask of the group below it.
     Mask(MaskKind),
@@ -399,7 +400,8 @@ enum Role {
 struct Layer {
     /// The pixels it holds.
     extent: Bounds,
-    /// Premultiplied colour, `extent`'s rows top to bottom.
+    /// Premultiplied colour, `extent`'s rows top to bottom, or none where
+    /// the executor only counts.
     pixels: Vec<[f32; 4]>,
     /// The pixels drawn so far, within `extent`.
     dirty: Bounds,
@@ -407,23 +409,21 @@ struct Layer {
 }
 
 impl Layer {
-    /// A transparent layer over `extent`. O(p) for its p pixels.
-    fn new(extent: Bounds, role: Role) -> Layer {
+    /// A transparent layer over `extent`, holding its pixels where `draw`
+    /// is set. O(p) for those p pixels.
+    fn new(extent: Bounds, role: Role, draw: bool) -> Layer {
         Layer {
             extent,
-            pixels: vec![[0.0; 4]; extent.area() as usize],
+            pixels: vec![[0.0; 4]; if draw { extent.area() as usize } else { 0 }],
             dirty: Bounds::EMPTY,
             role,
         }
     }
 
-    /// The bytes it takes, its clip's coverage included.
+    /// The bytes it takes to draw, its clip's coverage included. O(1).
     fn bytes(&self) -> u64 {
-        let clip = match &self.role {
-            Role::Group(_, Some(clip)) => clip.len() as u64,
-            _ => 0,
-        };
-        self.extent.area() * 16 + clip
+        let clip = u64::from(matches!(self.role, Role::Group(_, Some(_))));
+        self.extent.area() * (16 + clip)
     }
 
     /// The index of device pixel (`x`, `y`) in its pixels, which must lie
@@ -671,15 +671,14 @@ impl Rasterizer {
     /// pixels it may cover there and the work it took ([`Self::count`]),
     /// `None` when none, the work counted before any band runs:
     /// [`Error::Fill`] past `fill_limit`, else [`Error::Work`] past `left`,
-    /// `cover` then unchanged; unless `draw` is set, `cover` is left
-    /// transparent. In bands, O(p + min(l × b + c + r, limit)) for p points,
-    /// l lines, b bands of rows that fit the path renderer's scratch, c
-    /// cells crossed, r raster pixels, and the lesser limit, all of which
-    /// but the points it counts; as strips, O(p + min(l + h + s + c + t,
-    /// limit) + r) for h tile rows the lines cross, s strips and spans, and
-    /// t raster pixels of the strips' tiles, all of which but the points
-    /// and the r pixels it zeroes it counts; O(p + min(l + h + s, limit) +
-    /// r) unless `draw` is set.
+    /// `cover` then unchanged, as it also is unless `draw` is set. In bands,
+    /// O(p + min(l × b + c + r, limit)) for p points, l lines, b bands of
+    /// rows that fit the path renderer's scratch, c cells crossed, r raster
+    /// pixels, and the lesser limit, all of which but the points it counts;
+    /// as strips, O(p + min(l + h + s + c + t, limit) + r) for h tile rows
+    /// the lines cross, s strips and spans, and t raster pixels of the
+    /// strips' tiles, all of which but the points and the r pixels it zeroes
+    /// it counts; O(p + min(l + h + s, limit)) unless `draw` is set.
     fn rasterize(
         &mut self,
         shape: &Shape,
@@ -699,6 +698,9 @@ impl Rasterizer {
         else {
             return Ok(None);
         };
+        if !draw {
+            return Ok(Some((bounds, work)));
+        }
         let factor = if shape.supersample {
             crate::raster::SUPERSAMPLE as i32
         } else {
@@ -707,9 +709,6 @@ impl Rasterizer {
         let (width, height) = (bounds.width(), bounds.height());
         self.cover.clear();
         self.cover.resize(width * height, 0);
-        if !draw {
-            return Ok(Some((bounds, work)));
-        }
         match fill {
             // The coverage of filling the bounds as one job, which the
             // zeroed cover keeps where neither a strip nor a span lies.
@@ -909,11 +908,10 @@ pub fn execute_image(
 
 /// The pixel operations [`execute_spent`] takes over `ops`, counted as it
 /// counts them and within the same limits, without drawing: no coverage
-/// is rasterised and no pixel shaded or composited, though a filter still
-/// runs, on its group's transparent layer. O(Σ (p + l + c)) for each
-/// fill's and clip's p points, l lines, and c pixels covered, plus the
-/// pixels of each layer, the root's among them, and each filter's pixel
-/// operations.
+/// is rasterised, no layer's pixels held, and no filter run. O(Σ (p + l +
+/// h + s)) for each fill's and clip's p points and l lines, and the h tile
+/// rows its lines cross and s strips and spans where it may fill as
+/// strips, plus the primitives and inputs of each filter.
 pub fn work(ops: &[Op], area: Raster, space: Space, size: f32, spent: u64) -> Result<u64, Error> {
     let mut work = spent;
     run(ops, area, space, size, &mut work, false).map(|_| work)
@@ -942,7 +940,7 @@ fn run(
     let extent = Bounds::of(area);
     let mut executor = Executor {
         space,
-        layers: vec![Layer::new(extent, Role::Root)],
+        layers: vec![Layer::new(extent, Role::Root, draw)],
         live: image_bytes(ops),
         work: *spent,
         limit,
@@ -1135,14 +1133,16 @@ impl Executor {
                         // A filter reads its whole region: the coverage
                         // spread over it.
                         self.spend(work + parent.area())?;
-                        let mut cover = vec![0; parent.area() as usize];
-                        let width = bounds.width();
-                        for y in bounds.y0..bounds.y1 {
-                            let from = (y - bounds.y0) as usize * width;
-                            let to = (y - parent.y0) as usize * parent.width()
-                                + (bounds.x0 - parent.x0) as usize;
-                            cover[to..to + width]
-                                .copy_from_slice(&self.raster.cover[from..from + width]);
+                        let mut cover = Vec::new();
+                        if self.draw {
+                            cover.resize(parent.area() as usize, 0);
+                            let left = (bounds.x0 - parent.x0) as usize;
+                            let rows = cover.chunks_exact_mut(parent.width());
+                            let own = self.raster.cover.chunks_exact(bounds.width());
+                            let top = (bounds.y0 - parent.y0) as usize;
+                            for (row, own) in rows.skip(top).zip(own) {
+                                row[left..left + own.len()].copy_from_slice(own);
+                            }
                         }
                         (parent, Some(cover))
                     }
@@ -1155,12 +1155,11 @@ impl Executor {
             }
         };
         self.spend(extent.area())?;
-        let bytes = extent.area() * 16 + clip.as_ref().map_or(0, |c| c.len() as u64);
-        self.charge(bytes)?;
+        self.charge(extent.area() * (16 + u64::from(clip.is_some())))?;
         let mut group = group.clone();
         group.clip = None;
         self.layers
-            .push(Layer::new(extent, Role::Group(group, clip)));
+            .push(Layer::new(extent, Role::Group(group, clip), self.draw));
         Ok(())
     }
 
@@ -1173,7 +1172,8 @@ impl Executor {
         let extent = top.extent;
         self.spend(extent.area())?;
         self.charge(extent.area() * 16)?;
-        self.layers.push(Layer::new(extent, Role::Mask(kind)));
+        self.layers
+            .push(Layer::new(extent, Role::Mask(kind), self.draw));
         Ok(())
     }
 

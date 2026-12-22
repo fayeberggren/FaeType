@@ -238,8 +238,7 @@ impl SvgDocument {
     /// document, its compilation's among them, counted as the paint
     /// pipeline counts them without drawing ([`paint::work`]), and the
     /// limit's [`Error`] when the compilation or the picture passes one.
-    /// O(as for `render`'s compilation, and each shape's points, lines, and
-    /// pixels).
+    /// O(as for `render`'s compilation and for [`paint::work`]).
     pub fn picture_work(&self, transform: &Affine, area: Raster) -> Result<u64, Error> {
         let mut work = 0;
         let (compiled, size) = self.compile_document(transform, area, false, &mut work)?;
@@ -315,8 +314,7 @@ impl SvgDocument {
     /// the element, its compilation's among them, counted as the paint
     /// pipeline counts them without drawing ([`paint::work`]), or `None`
     /// when there is no such element or it draws nothing. O(as for
-    /// `render`'s compilation, and each shape's points, lines, and
-    /// pixels).
+    /// `render`'s compilation and for [`paint::work`]).
     pub(crate) fn element_work(
         &self,
         id: &str,

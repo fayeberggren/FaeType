@@ -171,7 +171,7 @@ pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rend
 /// counts them without drawing ([`crate::paint::work`]): 0 when it draws
 /// nothing, `None` when the face has none, and the limit's [`Error`] when
 /// the compilation or the picture passes one. O(as for [`render`]'s
-/// compilation, and each shape's points, lines, and pixels).
+/// compilation and for [`crate::paint::work`]).
 pub fn picture_work(
     instance: &FaceInstance,
     glyph: u16,

@@ -271,7 +271,7 @@ pub fn fill_work(
 /// paint pipeline counts them without drawing ([`paint::work`]): 0 when
 /// it draws nothing, `None` when the face has none, and the limit's
 /// [`Error`] when the compilation or the picture passes one. O(as for
-/// [`render`]'s compilation, and each shape's points, lines, and pixels).
+/// [`render`]'s compilation and for [`paint::work`]).
 pub fn picture_work(
     instance: &FaceInstance,
     glyph: u16,
