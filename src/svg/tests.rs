@@ -2,7 +2,7 @@
 //! rendering of each feature against hand-computed pixels, the subset the
 //! design leaves out, embedded images, and the limits.
 
-use super::style::{self, ColorValue, Declarations, Declared, FilterValue, Paint};
+use super::style::{self, ColorValue, Declarations, Declared, FilterValue, Literal, Paint};
 use super::*;
 use crate::bitmap::tests::{jpeg_gray, jpeg_gray_of, png, solid};
 use crate::compress::crc32;
@@ -41,7 +41,7 @@ fn doc(body: &str) -> String {
 
 #[test]
 fn reads_colors() {
-    let rgba = |c: [f32; 4]| Some(ColorValue::Rgba(c));
+    let rgba = |c: [f32; 4]| Some(ColorValue::from(Literal::Rgba(c)));
     assert_eq!(style::color("red", false), rgba([1.0, 0.0, 0.0, 1.0]));
     assert_eq!(style::color("ReD", false), rgba([1.0, 0.0, 0.0, 1.0]));
     assert_eq!(
@@ -84,8 +84,8 @@ fn reads_colors() {
         );
     }
     assert_eq!(
-        style::color("hsl(3.14159265358979rad 100 25 / .5)", false).map(|c| match c {
-            ColorValue::Rgba(c) => c.map(|v| (v * 1000.0).round()),
+        style::color("hsl(3.14159265358979rad 100 25 / .5)", false).map(|c| match c.literal {
+            Some(Literal::Rgba(c)) => c.map(|v| (v * 1000.0).round()),
             _ => panic!("{c:?}"),
         }),
         Some([0.0, 500.0, 500.0, 500.0])
@@ -128,24 +128,44 @@ fn reads_colors() {
     }
     assert_eq!(
         style::color("currentcolor", false),
-        Some(ColorValue::Current)
+        Some(Literal::Current.into())
     );
     // Palette entries only in SVG-in-OpenType documents.
+    let palette = |entries: &[u16], literal| {
+        Some(ColorValue {
+            entries: (!entries.is_empty()).then(|| entries.into()),
+            literal,
+        })
+    };
+    let red = Some(Literal::Rgba([1.0, 0.0, 0.0, 1.0]));
+    assert_eq!(style::color("var(--color2, red)", true), palette(&[2], red));
     assert_eq!(
-        style::color("var(--color2, red)", true),
-        Some(ColorValue::Palette(
-            Some(2),
-            Some(Box::new(ColorValue::Rgba([1.0, 0.0, 0.0, 1.0])))
-        ))
+        style::color("var(--color2, var(--a, VAR( --color0 ,red) ) )", true),
+        palette(&[2, 0], red)
     );
+    assert_eq!(style::color("var(--color2)", false), palette(&[], None));
+    assert_eq!(style::color("var(--color02)", true), palette(&[], None));
+    assert_eq!(style::color("var(--color2, var(a, red))", true), None);
+    // At most 32 entries.
+    let nested = |n: usize| format!("{}red{}", "var(--color1,".repeat(n), ")".repeat(n));
     assert_eq!(
-        style::color("var(--color2)", false),
-        Some(ColorValue::Palette(None, None))
+        style::color(&nested(32), true),
+        palette(&[1; 32], red),
+        "32 entries"
     );
-    assert_eq!(
-        style::color("var(--color02)", true),
-        Some(ColorValue::Palette(None, None))
-    );
+    assert_eq!(style::color(&nested(33), true), None, "33 entries");
+}
+
+/// A `var()` in the fallback of another, 100.000 deep, takes no stack to
+/// read, copy, resolve, or drop: a call for each level would pass the
+/// thread's.
+#[test]
+fn reads_variables_nested_to_any_depth() {
+    let red = format!("{}red{}", "var(--a,".repeat(100_000), ")".repeat(100_000));
+    let svg = doc(&format!(
+        r#"<g fill="{red}" style="stroke:{red}"><rect width="20" height="20"/></g>"#
+    ));
+    assert_eq!(at(&draw(&svg, 20, 20), 10, 10), [255, 0, 0, 255]);
 }
 
 #[test]
@@ -2074,7 +2094,8 @@ fn a_negative_deviation_disables_the_blur() {
 #[test]
 fn unresolved_palette_variables_without_fallbacks_are_unset() {
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
-        <g id="glyph1" fill="#00ff00"><rect width="5" height="5" fill="var(--color9)"/></g></svg>"##;
+        <g id="glyph1" fill="#00ff00"><rect width="5" height="5" fill="var(--color9)"/>
+          <rect x="5" width="5" height="5" fill="var(--color9, var(--color8))"/></g></svg>"##;
     let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
     let identity = crate::paint::IDENTITY;
     let (p, ..) = document
@@ -2089,6 +2110,7 @@ fn unresolved_palette_variables_without_fallbacks_are_unset() {
         .unwrap()
         .unwrap();
     assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);
+    assert_eq!(at(&p, 7, 2), [0, 255, 0, 255]);
 }
 
 #[test]

@@ -2719,6 +2719,7 @@ properties are read:
 | `var(--colorN, fallback)` in a paint of an SVG-in-OpenType document | Takes CPAL palette entry N, as the OpenType `SVG ` table defines |
 | Any other `var()` | Takes its fallback |
 | A `var()` without a resolvable entry or a fallback | Is unset |
+| A colour whose `var()`s, nested in one another's fallbacks, name over 32 palette entries | Invalid |
 | ICC colours, defined by a colour profile, and mixed numbers and percentages in comma-separated `rgb()` | Invalid |
 
 **Resolve.**

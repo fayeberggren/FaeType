@@ -21,9 +21,9 @@
 //! and takes the colour of the element it paints. In SVG-in-OpenType
 //! documents, `var(--colorN, fallback)` takes CPAL palette entry N, and
 //! any other `var()` its fallback, as the OpenType `SVG ` table defines;
-//! elsewhere every `var()` takes its fallback. A reference to another
-//! document (a `url()` not starting with `#`) is ignored with its
-//! declaration.
+//! elsewhere every `var()` takes its fallback, which may hold another
+//! `var()`, to any depth. A reference to another document (a `url()` not
+//! starting with `#`) is ignored with its declaration.
 
 use super::units::{self, Cursor, Length};
 use crate::paint::{Color, MaskKind, Mode, Space};
@@ -32,17 +32,41 @@ use crate::stroke::{Cap, Join};
 use std::cell::Cell;
 use std::sync::Arc;
 
-/// A colour value as declared.
+const BLACK: Color = [0.0, 0.0, 0.0, 1.0];
+
+/// The most palette entries one colour names, by `var(--colorN, fallback)`
+/// nested in one another's fallbacks; one that names more is invalid.
+const MAX_ENTRIES: usize = 32;
+
+/// A colour value as declared: the first of its palette entries the context
+/// has, else its literal.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum ColorValue {
+pub(super) struct ColorValue {
+    /// The entries its `var(--colorN)`s name, the outermost first, `None`
+    /// for none.
+    pub entries: Option<Arc<[u16]>>,
+    /// The value without a `var()`, or the innermost `var()`'s fallback;
+    /// without one, an inherited property takes its parent's value, as an
+    /// unset declaration does, and another its initial black.
+    pub literal: Option<Literal>,
+}
+
+/// A colour value that is no `var()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Literal {
     /// Straight sRGB-encoded RGBA.
     Rgba(Color),
     /// `currentColor`.
     Current,
-    /// `var(--colorN, fallback)`: palette entry N, else the fallback;
-    /// without one, an inherited property takes its parent's value, as an
-    /// unset declaration does, and another its initial black.
-    Palette(Option<u16>, Option<Box<ColorValue>>),
+}
+
+impl From<Literal> for ColorValue {
+    fn from(literal: Literal) -> ColorValue {
+        ColorValue {
+            entries: None,
+            literal: Some(literal),
+        }
+    }
 }
 
 /// A `fill` or `stroke` value.
@@ -180,7 +204,7 @@ impl Declarations {
             "color" => {
                 // `currentColor` in `color` is the parent's: inherit.
                 match declared(value, color) {
-                    Some(Declared::Value(ColorValue::Current)) => {
+                    Some(Declared::Value(v)) if v == Literal::Current.into() => {
                         self.color = Some(Declared::Inherit);
                     }
                     Some(v) => self.color = Some(v),
@@ -646,13 +670,14 @@ const KEYWORDS: [(&str, [u8; 3]); 148] = [
 ];
 
 /// A colour value; `opentype` reads `var(--colorN)` as palette entry N.
-/// O(l).
+/// O(l), and flat however deep fallbacks nest.
 pub(super) fn color(value: &str, opentype: bool) -> Option<ColorValue> {
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("currentcolor") {
-        return Some(ColorValue::Current);
-    }
-    if let Some(inner) = after(value, "var(").and_then(|v| v.strip_suffix(')')) {
+    let mut entries = Vec::new();
+    let mut value = Some(value.trim());
+    while let Some(inner) = value
+        .and_then(|v| after(v, "var("))
+        .and_then(|v| v.strip_suffix(')'))
+    {
         let (name, fallback) = match inner.split_once(',') {
             Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
             None => (inner.trim(), None),
@@ -660,21 +685,31 @@ pub(super) fn color(value: &str, opentype: bool) -> Option<ColorValue> {
         if !name.starts_with("--") {
             return None;
         }
-        let index = if opentype {
-            name.strip_prefix("--color")
-                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                .filter(|n| n.len() == 1 || !n.starts_with('0'))
-                .and_then(|n| n.parse::<u16>().ok())
-        } else {
-            None
-        };
-        let fallback = match fallback {
-            Some(f) => Some(Box::new(color(f, opentype)?)),
-            None => None,
-        };
-        return Some(ColorValue::Palette(index, fallback));
+        if opentype {
+            entries.extend(palette_entry(name));
+        }
+        value = fallback;
     }
-    rgba(value).map(ColorValue::Rgba)
+    if entries.len() > MAX_ENTRIES {
+        return None;
+    }
+    let literal = match value {
+        Some(value) if value.eq_ignore_ascii_case("currentcolor") => Some(Literal::Current),
+        Some(value) => Some(Literal::Rgba(rgba(value)?)),
+        None => None,
+    };
+    Some(ColorValue {
+        entries: (!entries.is_empty()).then(|| entries.into()),
+        literal,
+    })
+}
+
+/// The palette entry variable `name` stands for, N of `--colorN`. O(l).
+fn palette_entry(name: &str) -> Option<u16> {
+    name.strip_prefix("--color")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|n| n.len() == 1 || !n.starts_with('0'))
+        .and_then(|n| n.parse().ok())
 }
 
 /// An sRGB colour that is not `currentColor` or a variable. O(l).
@@ -859,38 +894,37 @@ pub(super) struct Context {
     pub reads_foreground: Cell<bool>,
 }
 
-impl Context {
-    /// Palette entry `index`, `None` without one. O(1).
-    pub fn entry(&self, index: Option<u16>) -> Option<Color> {
-        index.and_then(|i| self.palette.get(usize::from(i)).copied().flatten())
-    }
-}
-
 impl ColorValue {
-    /// Whether it is a `var()` without a fallback whose entry does not
-    /// resolve, which makes its declaration unset. O(1).
+    /// The first of its palette entries that `context` has. O(1), of at
+    /// most [`MAX_ENTRIES`].
+    fn entry(&self, context: &Context) -> Option<Color> {
+        let palette = &context.palette;
+        let mut entries = self.entries.iter().flat_map(|entries| entries.iter());
+        entries.find_map(|&entry| palette.get(usize::from(entry)).copied().flatten())
+    }
+
+    /// Whether no `var()` of it resolves and none has a fallback, which
+    /// makes its declaration unset. O(1).
     fn unset(&self, context: &Context) -> bool {
-        matches!(self, ColorValue::Palette(index, None) if context.entry(*index).is_none())
+        self.literal.is_none() && self.entry(context).is_none()
     }
 
     /// The colour as straight sRGB-encoded RGBA, `current` standing for
     /// `currentColor`, which the context records when it is the text
-    /// colour. O(1) per fallback.
+    /// colour. O(1).
     pub fn resolve(&self, current: Color, context: &Context) -> Color {
-        match self {
-            ColorValue::Rgba(c) => *c,
-            ColorValue::Current => {
+        if let Some(color) = self.entry(context) {
+            return color;
+        }
+        match self.literal {
+            Some(Literal::Rgba(color)) => color,
+            Some(Literal::Current) => {
                 if current.map(f32::to_bits) == context.foreground.map(f32::to_bits) {
                     context.reads_foreground.set(true);
                 }
                 current
             }
-            ColorValue::Palette(index, fallback) => match context.entry(*index) {
-                Some(c) => c,
-                None => fallback
-                    .as_ref()
-                    .map_or([0.0, 0.0, 0.0, 1.0], |f| f.resolve(current, context)),
-            },
+            None => BLACK,
         }
     }
 }
@@ -936,7 +970,7 @@ impl Style {
     /// the context's foreground.
     pub fn initial(context: &Context) -> Style {
         Style {
-            fill: Paint::Color(ColorValue::Rgba([0.0, 0.0, 0.0, 1.0])),
+            fill: Paint::Color(Literal::Rgba(BLACK).into()),
             fill_opacity: 1.0,
             fill_rule: FillRule::NonZero,
             stroke: Paint::None,
@@ -953,9 +987,9 @@ impl Style {
             color_interpolation_filters: Space::Linear,
             visible: true,
             opacity: 1.0,
-            stop_color: ColorValue::Rgba([0.0, 0.0, 0.0, 1.0]),
+            stop_color: Literal::Rgba(BLACK).into(),
             stop_opacity: 1.0,
-            flood_color: ColorValue::Rgba([0.0, 0.0, 0.0, 1.0]),
+            flood_color: Literal::Rgba(BLACK).into(),
             flood_opacity: 1.0,
             clip_path: None,
             mask: None,
