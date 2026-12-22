@@ -15,8 +15,84 @@
 //! drawing command after a close starts its subpath at the closed one's
 //! start, written as an explicit move.
 
-use super::units::Cursor;
+use std::borrow::Cow;
+
+use super::element::Sides;
+use super::units::{Axis, Cursor, Length};
 use crate::outline::Command;
+
+/// A shape's geometry as its attributes give it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Shape {
+    /// A `path`, `polyline`, or `polygon`.
+    Path(Box<[Command]>),
+    /// A `rect`: its sides, and `rx` and `ry`.
+    Rect(Box<(Sides, [Option<Length>; 2])>),
+    /// A `circle`: `cx`, `cy`, and `r`.
+    Circle(Box<[Length; 3]>),
+    /// An `ellipse`: `cx` and `cy`, and `rx` and `ry`.
+    Ellipse(Box<([Length; 2], [Option<Length>; 2])>),
+    /// A `line`: `x1`, `y1`, `x2`, and `y2`.
+    Line(Box<[Length; 4]>),
+}
+
+impl Shape {
+    /// The path segments its outline makes, at most for a basic shape. O(1).
+    pub fn segments(&self) -> usize {
+        match self {
+            Shape::Path(commands) => commands.len(),
+            // A move, four lines, four corners of four cubics, a close.
+            Shape::Rect(_) => 22,
+            // A move, four quarters of four cubics, a close.
+            Shape::Circle(_) | Shape::Ellipse(_) => 18,
+            Shape::Line(_) => 2,
+        }
+    }
+
+    /// Its outline in user space under a viewport of size `viewport`, empty
+    /// when it draws nothing. O(1).
+    pub fn geometry(&self, viewport: [f64; 2]) -> Cow<'_, [Command]> {
+        let point =
+            |[x, y]: [Length; 2]| [x.resolve(Axis::X, viewport), y.resolve(Axis::Y, viewport)];
+        // A radius that is absent or negative is `auto`, the other one's.
+        let radii = |[rx, ry]: [Option<Length>; 2]| {
+            let rx = rx
+                .map(|r| r.resolve(Axis::X, viewport))
+                .filter(|&r| r >= 0.0);
+            let ry = ry
+                .map(|r| r.resolve(Axis::Y, viewport))
+                .filter(|&r| r >= 0.0);
+            [rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0)]
+        };
+        let commands = match self {
+            Shape::Path(commands) => return Cow::Borrowed(commands),
+            Shape::Rect(rect) => {
+                let (sides, corner) = &**rect;
+                let [x, y, width, height] = sides.map(|side| side.unwrap_or(Length::ZERO));
+                let ([x, y], [w, h]) = (point([x, y]), point([width, height]));
+                if !(w > 0.0 && h > 0.0) {
+                    return Cow::default();
+                }
+                let [rx, ry] = radii(*corner);
+                self::rect(x, y, w, h, rx.min(w / 2.0), ry.min(h / 2.0))
+            }
+            Shape::Circle(circle) => {
+                let [cx, cy, r] = **circle;
+                let ([cx, cy], r) = (point([cx, cy]), r.resolve(Axis::Other, viewport));
+                ellipse(cx, cy, r, r)
+            }
+            Shape::Ellipse(shape) => {
+                let ([cx, cy], [rx, ry]) = (point(shape.0), radii(shape.1));
+                ellipse(cx, cy, rx, ry)
+            }
+            Shape::Line(line) => {
+                let [x1, y1, x2, y2] = **line;
+                polyline([point([x1, y1]), point([x2, y2])], false)
+            }
+        };
+        Cow::Owned(commands)
+    }
+}
 
 /// The most of a turn one cubic of a path's arc spans: a thirty-second.
 /// A cubic of an arc has its control points 4/3 × tan(θ/4) of the radius
@@ -46,11 +122,9 @@ const ARC_STEP: f64 = std::f64::consts::PI / 16.0;
 const SHAPE_STEP: f64 = std::f64::consts::PI / 8.0;
 
 /// Commands in `f64` before they are written as `f32`.
+#[derive(Default)]
 struct Writer {
     out: Vec<Command>,
-    /// The commands written, kept in `out` unless only counting.
-    count: usize,
-    counting: bool,
     /// Whether the last command closed a subpath.
     closed: bool,
 }
@@ -66,24 +140,8 @@ fn point(p: [f64; 2]) -> [f32; 2] {
 }
 
 impl Writer {
-    fn new() -> Writer {
-        Writer {
-            out: Vec::new(),
-            count: 0,
-            counting: false,
-            closed: false,
-        }
-    }
-
-    fn push(&mut self, command: Command) {
-        self.count += 1;
-        if !self.counting {
-            self.out.push(command);
-        }
-    }
-
     fn move_to(&mut self, p: [f64; 2]) {
-        self.push(Command::Move(point(p)));
+        self.out.push(Command::Move(point(p)));
         self.closed = false;
     }
 
@@ -95,19 +153,20 @@ impl Writer {
     }
 
     fn line(&mut self, p: [f64; 2]) {
-        self.push(Command::Line(point(p)));
+        self.out.push(Command::Line(point(p)));
     }
 
     fn quad(&mut self, c: [f64; 2], p: [f64; 2]) {
-        self.push(Command::Quad(point(c), point(p)));
+        self.out.push(Command::Quad(point(c), point(p)));
     }
 
     fn cubic(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) {
-        self.push(Command::Cubic(point(c0), point(c1), point(p)));
+        self.out
+            .push(Command::Cubic(point(c0), point(c1), point(p)));
     }
 
     fn close(&mut self) {
-        self.push(Command::Close);
+        self.out.push(Command::Close);
         self.closed = true;
     }
 
@@ -192,10 +251,6 @@ impl Writer {
     ) {
         let turn = std::f64::consts::TAU / most;
         let pieces = (delta.abs() / most - 1e-9).ceil().clamp(1.0, turn) as usize;
-        if self.counting {
-            self.count += pieces;
-            return;
-        }
         let step = delta / pieces as f64;
         let k = 4.0 / 3.0 * (step / 4.0).tan();
         let map = |x: f64, y: f64| {
@@ -238,24 +293,20 @@ fn flag(cursor: &mut Cursor) -> Option<bool> {
     Some(value)
 }
 
-/// The commands of path data `d`, up to its first error. O(l) for l
-/// bytes.
-pub(super) fn parse(d: &str) -> Vec<Command> {
-    read(d, false).out
+/// Reads two numbers. O(l).
+fn pair(cursor: &mut Cursor) -> Option<[f64; 2]> {
+    let x = cursor.number()?;
+    cursor.skip_comma();
+    let y = cursor.number()?;
+    cursor.skip_comma();
+    Some([x, y])
 }
 
-/// The number of commands [`parse`] makes of `d`, without keeping them.
-/// O(l).
-pub(super) fn count(d: &str) -> usize {
-    read(d, true).count
-}
-
-/// Reads path data `d` into a writer that keeps its commands unless
-/// `counting`. O(l).
-fn read(d: &str, counting: bool) -> Writer {
+/// The commands of path data `d`, up to its first error or until they are
+/// more than `most`. O(l) for l bytes read.
+pub(super) fn parse(d: &str, most: usize) -> Vec<Command> {
     let mut cursor = Cursor::new(d);
-    let mut writer = Writer::new();
-    writer.counting = counting;
+    let mut writer = Writer::default();
     let mut current = [0.0, 0.0];
     let mut start = [0.0, 0.0];
     // The last control point of the previous segment if it was a cubic or
@@ -263,8 +314,7 @@ fn read(d: &str, counting: bool) -> Writer {
     let mut last_cubic: Option<[f64; 2]> = None;
     let mut last_quad: Option<[f64; 2]> = None;
     let mut command: Option<u8> = None;
-    cursor.skip_space();
-    loop {
+    while writer.out.len() <= most {
         cursor.skip_space();
         let Some(byte) = cursor.peek() else {
             break;
@@ -279,18 +329,12 @@ fn read(d: &str, counting: bool) -> Writer {
         let Some(c) = command else {
             break;
         };
-        if writer.count == 0 && !matches!(c, b'M' | b'm') {
+        if writer.out.is_empty() && !matches!(c, b'M' | b'm') {
             break;
         }
         let relative = c.is_ascii_lowercase();
         let base = if relative { current } else { [0.0, 0.0] };
-        let pair = |cursor: &mut Cursor| -> Option<[f64; 2]> {
-            let x = cursor.number()?;
-            cursor.skip_comma();
-            let y = cursor.number()?;
-            cursor.skip_comma();
-            Some([base[0] + x, base[1] + y])
-        };
+        let pair = |cursor: &mut Cursor| pair(cursor).map(|[x, y]| [base[0] + x, base[1] + y]);
         let single = |cursor: &mut Cursor| -> Option<f64> {
             let v = cursor.number()?;
             cursor.skip_comma();
@@ -437,14 +481,14 @@ fn read(d: &str, counting: bool) -> Writer {
             cursor.skip_space();
         }
     }
-    writer
+    writer.out
 }
 
 /// A rectangle with corner radii `rx` and `ry`, already clamped to half
 /// its sides, as SVG 2's equivalent path: clockwise from (x + rx, y).
 /// O(1).
 pub(super) fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Command> {
-    let mut writer = Writer::new();
+    let mut writer = Writer::default();
     if rx <= 0.0 || ry <= 0.0 {
         writer.move_to([x, y]);
         writer.line([x + w, y]);
@@ -477,9 +521,12 @@ pub(super) fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Comm
 }
 
 /// An ellipse as SVG 2's equivalent path: from (cx + rx, cy) through
-/// (cx, cy + ry), four quarter arcs. O(1).
+/// (cx, cy + ry), four quarter arcs; nothing without both radii. O(1).
 pub(super) fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<Command> {
-    let mut writer = Writer::new();
+    if !(rx > 0.0 && ry > 0.0) {
+        return Vec::new();
+    }
+    let mut writer = Writer::default();
     let (centre, radii) = ([cx, cy], [rx, ry]);
     writer.move_to([cx + rx, cy]);
     writer.quarter(centre, radii, 0.0, [cx, cy + ry]);
@@ -490,17 +537,19 @@ pub(super) fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<Command> {
     writer.out
 }
 
-/// A polyline through `points`, closed for a polygon; an odd last number
-/// is dropped, and fewer than two points draw nothing. O(n).
-pub(super) fn polyline(points: &[f64], closed: bool) -> Vec<Command> {
-    let mut writer = Writer::new();
-    let pairs: Vec<[f64; 2]> = points.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
-    if pairs.len() < 2 {
-        return Vec::new();
+/// Lines through `points`, closed for a polygon; fewer than two points draw
+/// nothing. O(n) for n points.
+pub(super) fn polyline(points: impl IntoIterator<Item = [f64; 2]>, closed: bool) -> Vec<Command> {
+    let mut writer = Writer::default();
+    for p in points {
+        if writer.out.is_empty() {
+            writer.move_to(p);
+        } else {
+            writer.line(p);
+        }
     }
-    writer.move_to(pairs[0]);
-    for &p in &pairs[1..] {
-        writer.line(p);
+    if writer.out.len() < 2 {
+        return Vec::new();
     }
     if closed {
         writer.close();
@@ -508,16 +557,12 @@ pub(super) fn polyline(points: &[f64], closed: bool) -> Vec<Command> {
     writer.out
 }
 
-/// The numbers of a `points` attribute up to its first error. O(l).
-pub(super) fn points(text: &str) -> Vec<f64> {
+/// The points of a `points` attribute up to its first error, an odd last
+/// number dropped. O(l) for all.
+pub(super) fn points(text: &str) -> impl Iterator<Item = [f64; 2]> {
     let mut cursor = Cursor::new(text);
-    let mut out = Vec::new();
     cursor.skip_space();
-    while let Some(v) = cursor.number() {
-        out.push(v);
-        cursor.skip_comma();
-    }
-    out
+    std::iter::from_fn(move || pair(&mut cursor))
 }
 
 /// The tight bounding box `[x0, y0, x1, y1]` of `commands` mapped by

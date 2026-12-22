@@ -34,10 +34,12 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::Arc;
 
+use super::element::{Kind, Region, Sides, Viewport};
+use super::path;
 use super::style::{Context, Style};
-use super::tree::{Attr, Kind, Node, Tree};
+use super::tree::{Id, Tree};
 use super::units::{self, Axis, Length};
-use super::{Error, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, SvgDocument, path};
+use super::{Error, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, SvgDocument};
 use crate::flatten::{self, Polygons};
 use crate::outline::Command;
 use crate::overlap::Sweep;
@@ -233,7 +235,7 @@ pub(super) fn compile(
     };
     let initial = Style::initial(context);
     let node = &tree.nodes[0];
-    let style = initial.child(&node.style.0, context);
+    let style = initial.child(&node.style, context);
     if !transform.iter().all(|v| v.is_finite()) {
         let empty = Compiled {
             ops: Vec::new(),
@@ -262,9 +264,7 @@ pub(super) fn compile(
         // reference, and a `use` that is the element enters itself.
         Root::Element(target, em) => {
             compiler.root(&style, transform, [em, em], |c, style, state| {
-                let via = matches!(c.tree.nodes[target].kind, Kind::Svg | Kind::Symbol)
-                    .then_some([None, None]);
-                c.element(target, style, state, via)
+                c.element(target, style, state, Some([None, None]))
             })
         }
     };
@@ -293,19 +293,18 @@ pub(super) fn check_instances(document: &SvgDocument, start: usize) -> Result<()
     let mut cost: HashMap<usize, (u64, u64)> = HashMap::new();
     let mut mark: HashMap<usize, u8> = HashMap::new();
     let dependencies = |node: usize| -> Vec<usize> {
-        let n = &tree.nodes[node];
-        match n.kind {
-            Kind::Svg | Kind::G | Kind::A | Kind::Switch | Kind::Symbol => n.children.clone(),
-            Kind::Use => n
-                .attribute(Attr::Href)
-                .and_then(super::style::href)
-                .and_then(|id| tree.by_id(id))
-                .into_iter()
-                .collect(),
+        match tree.nodes[node].kind {
+            Kind::Svg(_) | Kind::Symbol(_) | Kind::Group | Kind::Switch(_) => {
+                tree.children(node).collect()
+            }
+            Kind::Use(_) => tree.referenced(node).into_iter().collect(),
             _ => Vec::new(),
         }
     };
-    let own_segments = |n: &Node| u64::from(n.segments);
+    let own_segments = |node: usize| match &tree.nodes[node].kind {
+        Kind::Shape(shape) => shape.segments() as u64,
+        _ => 0,
+    };
     let mut stack = vec![(start, false)];
     while let Some((node, expanded)) = stack.pop() {
         let state = |mark: &HashMap<usize, u8>, n: usize| mark.get(&n).copied().unwrap_or(NEW);
@@ -321,7 +320,7 @@ pub(super) fn check_instances(document: &SvgDocument, start: usize) -> Result<()
                 }
             }
         } else {
-            let mut total = (1u64, own_segments(&tree.nodes[node]));
+            let mut total = (1u64, own_segments(node));
             for d in dependencies(node) {
                 if state(&mark, d) == DONE {
                     let (e, s) = cost[&d];
@@ -343,25 +342,31 @@ pub(super) fn check_instances(document: &SvgDocument, start: usize) -> Result<()
     Ok(())
 }
 
-/// The kinds whose `transform` attribute applies.
-fn transformable(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::G | Kind::A | Kind::Switch | Kind::Use | Kind::Image | Kind::Svg
-    ) || kind.is_shape()
+/// `sides` in user units of a viewport of size `viewport`. O(1).
+pub(super) fn user_sides(sides: &Sides, viewport: [f64; 2]) -> [Option<f64>; 4] {
+    let axes = [Axis::X, Axis::Y, Axis::X, Axis::Y];
+    std::array::from_fn(|i| sides[i].map(|side| side.resolve(axes[i], viewport)))
 }
 
-/// The `transform` attribute of `node`, the identity when absent or
-/// malformed. O(l).
-pub(super) fn own_transform(node: &Node, attr: Attr) -> Affine {
-    node.attribute(attr)
-        .and_then(units::transform)
-        .unwrap_or(IDENTITY)
-}
-
-/// A length attribute, `None` when absent or malformed. O(l).
-pub(super) fn length(node: &Node, attr: Attr) -> Option<Length> {
-    node.attribute(attr).and_then(units::length)
+/// The rectangle `[x, y, width, height]` of `sides` in user space: in units
+/// of the object bounding box `units` maps ([`bbox_units`]), else of a
+/// viewport of size `viewport`. O(1).
+pub(super) fn region(sides: [Length; 4], units: Option<Affine>, viewport: [f64; 2]) -> [f64; 4] {
+    match units {
+        Some(m) => {
+            let [x, y, w, h] = sides.map(|side| side.fraction());
+            [m[4] + x * m[0], m[5] + y * m[3], w * m[0], h * m[3]]
+        }
+        None => {
+            let [x, y, w, h] = sides;
+            [
+                x.resolve(Axis::X, viewport),
+                y.resolve(Axis::Y, viewport),
+                w.resolve(Axis::X, viewport),
+                h.resolve(Axis::Y, viewport),
+            ]
+        }
+    }
 }
 
 /// A rectangle as a shape: its corners under `m`. O(1).
@@ -423,6 +428,34 @@ pub(super) fn bbox_units(bbox: Option<[f64; 4]>) -> Option<Affine> {
     let [x0, y0, x1, y1] = bbox?;
     let (w, h) = (x1 - x0, y1 - y0);
     (w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()).then_some([w, 0.0, 0.0, h, x0, y0])
+}
+
+/// The space the children of `viewport` draw in under `state`, and its
+/// rectangle `[x, y, width, height]` in the parent's user space; `None` when
+/// it is empty or its `viewBox` cannot fit. O(1).
+fn viewport_space(
+    viewport: &Viewport,
+    state: &State,
+    via_use: Option<UseSize>,
+) -> Option<(State, [f64; 4])> {
+    let [x, y, own_width, own_height] = user_sides(&viewport.sides, state.viewport);
+    let [use_width, use_height] = via_use.unwrap_or_default();
+    // A side neither gives is 100 %.
+    let (x, y) = (x.unwrap_or(0.0), y.unwrap_or(0.0));
+    let w = use_width.or(own_width).unwrap_or(state.viewport[0]);
+    let h = use_height.or(own_height).unwrap_or(state.viewport[1]);
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let (fit, inner) = match viewport.view_box {
+        Some(b) => (units::fit(b, viewport.ratio, [x, y, w, h])?, [b[2], b[3]]),
+        None => ([1.0, 0.0, 0.0, 1.0, x, y], [w, h]),
+    };
+    let content = State {
+        transform: multiply(&state.transform, &fit),
+        viewport: inner,
+    };
+    Some((content, [x, y, w, h]))
 }
 
 /// A clip path resolved for one element.
@@ -610,7 +643,7 @@ impl<'a> Compiler<'a> {
         }
         let mut style = Style::initial(self.context);
         for &n in chain.iter().rev() {
-            style = style.child(&self.tree.nodes[n].style.0, self.context);
+            style = style.child(&self.tree.nodes[n].style, self.context);
         }
         style
     }
@@ -625,13 +658,11 @@ impl<'a> Compiler<'a> {
         body: impl FnOnce(&mut Self, &Style, &State) -> Result<Extent, Error>,
     ) -> Result<Extent, Error> {
         let node = &self.tree.nodes[0];
-        let viewport = [0.0, 0.0, size[0], size[1]];
-        let ratio = node
-            .attribute(Attr::PreserveAspectRatio)
-            .and_then(units::aspect_ratio)
-            .unwrap_or_default();
-        let (fit, inner) = match node.attribute(Attr::ViewBox).and_then(units::view_box) {
-            Some(b) => match units::fit(b, ratio, viewport) {
+        let Kind::Svg(root) = &node.kind else {
+            return Ok(None);
+        };
+        let (fit, inner) = match root.view_box {
+            Some(b) => match units::fit(b, root.ratio, [0.0, 0.0, size[0], size[1]]) {
                 Some(m) => (m, [b[2], b[3]]),
                 None => return Ok(None),
             },
@@ -641,10 +672,7 @@ impl<'a> Compiler<'a> {
         // its centre (CSS Transforms 1).
         let (cx, cy) = (size[0] / 2.0, size[1] / 2.0);
         let own = multiply(
-            &multiply(
-                &[1.0, 0.0, 0.0, 1.0, cx, cy],
-                &own_transform(node, Attr::Transform),
-            ),
+            &multiply(&[1.0, 0.0, 0.0, 1.0, cx, cy], &node.transform),
             &[1.0, 0.0, 0.0, 1.0, -cx, -cy],
         );
         let m = multiply(&multiply(transform, &own), &fit);
@@ -661,8 +689,7 @@ impl<'a> Compiler<'a> {
     /// Draws the children of `node` in order. O(as for each child).
     pub fn children(&mut self, node: usize, style: &Style, state: &State) -> Result<Extent, Error> {
         let mut extent = None;
-        let tree = self.tree;
-        for &child in &tree.nodes[node].children {
+        for child in self.tree.children(node) {
             extent = union(extent, self.element(child, style, state, None)?);
         }
         Ok(extent)
@@ -680,35 +707,20 @@ impl<'a> Compiler<'a> {
         via_use: Option<UseSize>,
     ) -> Result<Extent, Error> {
         let n = &self.tree.nodes[node];
-        let kind = n.kind;
-        let drawable = matches!(
-            kind,
-            Kind::Svg | Kind::G | Kind::A | Kind::Switch | Kind::Use | Kind::Image
-        ) || kind.is_shape()
-            || (kind == Kind::Symbol && via_use.is_some());
-        if !drawable {
+        let drawn_symbol = matches!(n.kind, Kind::Symbol(_)) && via_use.is_some();
+        if !(n.kind.draws() || drawn_symbol) {
             return Ok(None);
         }
         self.count_element()?;
         if self.depth >= MAX_NESTING {
             return Err(Error::Limit("element nesting"));
         }
-        let style = parent.child(&n.style.0, self.context);
+        let style = parent.child(&n.style, self.context);
         if !style.display {
             return Ok(None);
         }
-        let mut local = if transformable(kind) {
-            own_transform(n, Attr::Transform)
-        } else {
-            IDENTITY
-        };
-        if kind == Kind::Use {
-            let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, state.viewport));
-            let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, state.viewport));
-            local = multiply(&local, &[1.0, 0.0, 0.0, 1.0, x, y]);
-        }
         let inner = State {
-            transform: multiply(&state.transform, &local),
+            transform: multiply(&state.transform, &self.local(node, state.viewport)),
             viewport: state.viewport,
         };
         self.depth += 1;
@@ -728,85 +740,56 @@ impl<'a> Compiler<'a> {
         state: &State,
         via_use: Option<UseSize>,
     ) -> Result<Extent, Error> {
-        let n = &self.tree.nodes[node];
-        match n.kind {
-            Kind::G | Kind::A => self.children(node, style, state),
-            Kind::Switch => match self.chosen(node) {
-                Some(child) => self.element(child, style, state, None),
-                None => Ok(None),
-            },
-            Kind::Svg | Kind::Symbol => self.viewport(node, style, state, via_use),
-            Kind::Use => {
-                let Some(target) = n
-                    .attribute(Attr::Href)
-                    .and_then(super::style::href)
-                    .and_then(|id| self.tree.by_id(id))
-                else {
-                    return Ok(None);
-                };
-                self.reference(target, node, style, state)
+        match &self.tree.nodes[node].kind {
+            Kind::Group => self.children(node, style, state),
+            Kind::Switch(Some(child)) => self.element(*child, style, state, None),
+            Kind::Svg(viewport) | Kind::Symbol(viewport) => {
+                self.viewport(node, viewport, style, state, via_use)
             }
-            Kind::Image => self.image(node, style, state),
-            _ => self.shape(node, style, state),
+            Kind::Use(sides) => self.reference(node, sides, style, state),
+            Kind::Image(image) => self.image(node, image, style, state),
+            Kind::Shape(shape) => self.shape(shape, style, state),
+            _ => Ok(None),
         }
     }
 
-    /// The child `switch` `node` draws: its first that draws at all and has
-    /// no conditional attribute. O(c × a) for c children of a attributes.
-    fn chosen(&self, node: usize) -> Option<usize> {
-        let nodes = &self.tree.nodes;
-        nodes[node].children.iter().copied().find(|&child| {
-            let c = &nodes[child];
-            super::is_drawable(c.kind)
-                && c.kind != Kind::Symbol
-                && !c.has(Attr::RequiredFeatures)
-                && !c.has(Attr::RequiredExtensions)
-                && !c.has(Attr::SystemLanguage)
-        })
+    /// The transform of `node` into its parent's user space, a `use`'s `x`
+    /// and `y` included. O(1).
+    fn local(&self, node: usize, viewport: [f64; 2]) -> Affine {
+        let n = &self.tree.nodes[node];
+        match &n.kind {
+            Kind::Use(sides) => {
+                let [x, y, ..] = user_sides(sides, viewport).map(|side| side.unwrap_or(0.0));
+                multiply(&n.transform, &[1.0, 0.0, 0.0, 1.0, x, y])
+            }
+            _ => n.transform,
+        }
     }
 
-    /// Draws `target` as the content of `use` element `user`, of computed
-    /// style `style`; nothing when `user` is already being drawn, a cycle.
-    /// O(as for [`Self::element`]).
+    /// Draws what `use` element `user`, of sides `sides` and computed style
+    /// `style`, references; nothing when `user` is already being drawn or is
+    /// inside it, a cycle. O(as for [`Self::element`]).
     fn reference(
         &mut self,
-        target: usize,
         user: usize,
+        sides: &Sides,
         style: &Style,
         state: &State,
     ) -> Result<Extent, Error> {
+        let Some(target) = self.tree.referenced(user) else {
+            return Ok(None);
+        };
         if !self.enter(user)? {
             return Ok(None);
         }
-        // A `use` of one of its own ancestors is a cycle.
-        let mut cyclic = false;
-        let mut at = Some(user);
-        while let Some(a) = at {
-            if a == target {
-                cyclic = true;
-                break;
-            }
-            at = self.tree.nodes[a].parent;
-        }
-        let result = if cyclic {
+        let result = if self.tree.contains(target, user) {
             Ok(None)
         } else {
-            let via = self.use_size(user, target, state.viewport);
-            self.element(target, style, state, via)
+            let [.., width, height] = user_sides(sides, state.viewport);
+            self.element(target, style, state, Some([width, height]))
         };
         self.leave();
         result
-    }
-
-    /// The size `use` element `user` gives `target` in a viewport, `None`
-    /// when that is neither an `svg` nor a `symbol`. O(l) for the lengths'
-    /// l bytes.
-    fn use_size(&self, user: usize, target: usize, viewport: [f64; 2]) -> Option<UseSize> {
-        let n = &self.tree.nodes[user];
-        matches!(self.tree.nodes[target].kind, Kind::Svg | Kind::Symbol).then(|| {
-            [(Attr::Width, Axis::X), (Attr::Height, Axis::Y)]
-                .map(|(attr, axis)| length(n, attr).map(|l| l.resolve(axis, viewport)))
-        })
     }
 
     /// A nested `svg`, or a `symbol` a `use` draws: a new viewport at
@@ -818,11 +801,12 @@ impl<'a> Compiler<'a> {
     fn viewport(
         &mut self,
         node: usize,
+        viewport: &Viewport,
         style: &Style,
         state: &State,
         via_use: Option<UseSize>,
     ) -> Result<Extent, Error> {
-        let Some((content, rect)) = self.viewport_space(node, state, via_use) else {
+        let Some((content, rect)) = viewport_space(viewport, state, via_use) else {
             return Ok(None);
         };
         if style.overflow_visible {
@@ -833,47 +817,6 @@ impl<'a> Compiler<'a> {
         };
         let extent = self.children(node, style, &content)?;
         self.close_viewport(*clip, extent)
-    }
-
-    /// The space the children of viewport `node` draw in under `state`,
-    /// and the viewport's rectangle `[x, y, width, height]` in the parent's
-    /// user space; `None` when it is empty or its `viewBox` cannot fit.
-    /// O(1).
-    fn viewport_space(
-        &self,
-        node: usize,
-        state: &State,
-        via_use: Option<UseSize>,
-    ) -> Option<(State, [f64; 4])> {
-        let n = &self.tree.nodes[node];
-        let [use_width, use_height] = via_use.unwrap_or_default();
-        let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, state.viewport));
-        let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, state.viewport));
-        let side = |attr: Attr, given: Option<f64>, axis: Axis| {
-            given.unwrap_or_else(|| {
-                length(n, attr)
-                    .unwrap_or(Length::percent(100.0))
-                    .resolve(axis, state.viewport)
-            })
-        };
-        let w = side(Attr::Width, use_width, Axis::X);
-        let h = side(Attr::Height, use_height, Axis::Y);
-        if !(w > 0.0 && h > 0.0) {
-            return None;
-        }
-        let ratio = n
-            .attribute(Attr::PreserveAspectRatio)
-            .and_then(units::aspect_ratio)
-            .unwrap_or_default();
-        let (fit, inner) = match n.attribute(Attr::ViewBox).and_then(units::view_box) {
-            Some(b) => (units::fit(b, ratio, [x, y, w, h])?, [b[2], b[3]]),
-            None => ([1.0, 0.0, 0.0, 1.0, x, y], [w, h]),
-        };
-        let content = State {
-            transform: multiply(&state.transform, &fit),
-            viewport: inner,
-        };
-        Some((content, [x, y, w, h]))
     }
 
     /// Opens the group clipping a viewport to `rect`, `[x, y, width,
@@ -917,59 +860,6 @@ impl<'a> Compiler<'a> {
         });
         self.emit(Op::Pop)?;
         Ok(intersect(extent, bounds))
-    }
-
-    /// The geometry of shape `node` in its user space, empty when it draws
-    /// nothing. O(c) for c commands.
-    pub fn geometry(&self, node: usize, viewport: [f64; 2]) -> Vec<Command> {
-        let n = &self.tree.nodes[node];
-        let get = |attr: Attr, axis: Axis| length(n, attr).map(|l| l.resolve(axis, viewport));
-        let at = |attr: Attr, axis: Axis| get(attr, axis).unwrap_or(0.0);
-        match n.kind {
-            Kind::Path | Kind::Polyline | Kind::Polygon => n.geometry(),
-            Kind::Rect => {
-                let (x, y) = (at(Attr::X, Axis::X), at(Attr::Y, Axis::Y));
-                let (w, h) = (at(Attr::Width, Axis::X), at(Attr::Height, Axis::Y));
-                if !(w > 0.0 && h > 0.0) {
-                    return Vec::new();
-                }
-                // `auto` takes the other radius; a negative one is auto.
-                let rx = get(Attr::Rx, Axis::X).filter(|&v| v >= 0.0);
-                let ry = get(Attr::Ry, Axis::Y).filter(|&v| v >= 0.0);
-                let (rx, ry) = match (rx, ry) {
-                    (None, None) => (0.0, 0.0),
-                    (Some(r), None) | (None, Some(r)) => (r, r),
-                    (Some(rx), Some(ry)) => (rx, ry),
-                };
-                path::rect(x, y, w, h, rx.min(w / 2.0), ry.min(h / 2.0))
-            }
-            Kind::Circle => {
-                let r = at(Attr::R, Axis::Other);
-                if r.is_nan() || r <= 0.0 {
-                    return Vec::new();
-                }
-                path::ellipse(at(Attr::Cx, Axis::X), at(Attr::Cy, Axis::Y), r, r)
-            }
-            Kind::Ellipse => {
-                let rx = get(Attr::Rx, Axis::X).filter(|&v| v >= 0.0);
-                let ry = get(Attr::Ry, Axis::Y).filter(|&v| v >= 0.0);
-                let (rx, ry) = match (rx, ry) {
-                    (Some(rx), Some(ry)) => (rx, ry),
-                    (Some(r), None) | (None, Some(r)) => (r, r),
-                    (None, None) => return Vec::new(),
-                };
-                if !(rx > 0.0 && ry > 0.0) {
-                    return Vec::new();
-                }
-                path::ellipse(at(Attr::Cx, Axis::X), at(Attr::Cy, Axis::Y), rx, ry)
-            }
-            Kind::Line => {
-                let [x1, x2] = [Attr::X1, Attr::X2].map(|attr| at(attr, Axis::X));
-                let [y1, y2] = [Attr::Y1, Attr::Y2].map(|attr| at(attr, Axis::Y));
-                path::polyline(&[x1, y1, x2, y2], false)
-            }
-            _ => Vec::new(),
-        }
     }
 
     /// The fill of `commands`, in user space, under `m`, with `rule`;
@@ -1074,14 +964,18 @@ impl<'a> Compiler<'a> {
         }))
     }
 
-    /// Fills and strokes shape `node`. O(as for its geometry, fill, and
-    /// stroke).
-    fn shape(&mut self, node: usize, style: &Style, state: &State) -> Result<Extent, Error> {
+    /// Fills and strokes `shape`. O(as for its fill and stroke).
+    fn shape(
+        &mut self,
+        shape: &path::Shape,
+        style: &Style,
+        state: &State,
+    ) -> Result<Extent, Error> {
         if !style.visible {
             return Ok(None);
         }
-        self.count_segments(self.tree.nodes[node].segments as usize)?;
-        let commands = self.geometry(node, state.viewport);
+        self.count_segments(shape.segments())?;
+        let commands = shape.geometry(state.viewport);
         if commands.is_empty() {
             return Ok(None);
         }
@@ -1169,60 +1063,48 @@ impl<'a> Compiler<'a> {
         viewport: [f64; 2],
         via_use: Option<UseSize>,
     ) -> Option<[f64; 4]> {
-        let n = &self.tree.nodes[node];
-        match n.kind {
-            // A path past the segment limit cannot draw; it is not parsed.
-            kind if kind.is_shape() && u64::from(n.segments) > self.limits.segments => None,
-            kind if kind.is_shape() => self.shape_bbox(node, viewport),
-            Kind::Image => self
-                .image_rect(node, viewport)
+        match &self.tree.nodes[node].kind {
+            Kind::Shape(shape) => path::bounds(&shape.geometry(viewport), |p| p),
+            Kind::Image(image) => self
+                .image_rect(node, image, viewport)
                 .map(|r| [r[0], r[1], r[0] + r[2], r[1] + r[3]]),
-            Kind::G | Kind::A => self.children_bbox(node, style, viewport, &IDENTITY),
-            Kind::Switch => {
-                let child = self.chosen(node)?;
-                let (b, local) = self.child_bbox(child, style, viewport)?;
+            Kind::Group => self.children_bbox(node, style, viewport, &IDENTITY),
+            Kind::Switch(child) => {
+                let (b, local) = self.child_bbox((*child)?, style, viewport)?;
                 Some(map_rect(b, &local))
             }
-            Kind::Svg | Kind::Symbol => {
+            Kind::Svg(own) | Kind::Symbol(own) => {
                 let user = State {
                     transform: IDENTITY,
                     viewport,
                 };
-                let (inner, _) = self.viewport_space(node, &user, via_use)?;
+                let (inner, _) = viewport_space(own, &user, via_use)?;
                 self.children_bbox(node, style, inner.viewport, &inner.transform)
             }
-            Kind::Use => self.use_bbox(node, style, viewport),
+            Kind::Use(sides) => self.use_bbox(node, sides, style, viewport),
             _ => None,
         }
     }
 
-    /// The box of shape `node`'s geometry. O(c) for c commands.
-    fn shape_bbox(&self, node: usize, viewport: [f64; 2]) -> Option<[f64; 4]> {
-        path::bounds(&self.geometry(node, viewport), |p| p)
-    }
-
-    /// The box of what `use` `node` references, in the use's own user
-    /// space, which its translation by x and y already maps, as SVG 2
-    /// appends it to the use's transform. O(as for [`Self::bbox`]).
-    fn use_bbox(&mut self, node: usize, style: &Style, viewport: [f64; 2]) -> Option<[f64; 4]> {
-        let tree = self.tree;
-        let target = tree.nodes[node]
-            .attribute(Attr::Href)
-            .and_then(super::style::href)
-            .and_then(|id| tree.by_id(id))?;
-        let t = &tree.nodes[target];
-        let target_style = style.child(&t.style.0, self.context);
+    /// The box of what `use` `node` of sides `sides` references, in the
+    /// use's own user space, which its translation by x and y already maps,
+    /// as SVG 2 appends it to the use's transform. O(as for [`Self::bbox`]).
+    fn use_bbox(
+        &mut self,
+        node: usize,
+        sides: &Sides,
+        style: &Style,
+        viewport: [f64; 2],
+    ) -> Option<[f64; 4]> {
+        let target = self.tree.referenced(node)?;
+        let t = &self.tree.nodes[target];
+        let target_style = style.child(&t.style, self.context);
         if !target_style.display {
             return None;
         }
-        let m = if transformable(t.kind) {
-            own_transform(t, Attr::Transform)
-        } else {
-            IDENTITY
-        };
-        let via = self.use_size(node, target, viewport);
-        self.bbox(target, &target_style, viewport, via)
-            .map(|b| map_rect(b, &m))
+        let [.., width, height] = user_sides(sides, viewport);
+        self.bbox(target, &target_style, viewport, Some([width, height]))
+            .map(|b| map_rect(b, &t.transform))
     }
 
     /// The union of the boxes of the children of `node`, each under its
@@ -1234,9 +1116,8 @@ impl<'a> Compiler<'a> {
         viewport: [f64; 2],
         m: &Affine,
     ) -> Option<[f64; 4]> {
-        let tree = self.tree;
         let mut out: Extent = None;
-        for &child in &tree.nodes[node].children {
+        for child in self.tree.children(node) {
             if let Some((b, local)) = self.child_bbox(child, style, viewport) {
                 out = union(out, Some(map_rect(b, &multiply(m, &local))));
             }
@@ -1254,33 +1135,23 @@ impl<'a> Compiler<'a> {
         viewport: [f64; 2],
     ) -> Option<([f64; 4], Affine)> {
         let c = &self.tree.nodes[child];
-        if !super::is_drawable(c.kind) || c.kind == Kind::Symbol {
+        if !c.kind.draws() {
             return None;
         }
-        let child_style = style.child(&c.style.0, self.context);
+        let child_style = style.child(&c.style, self.context);
         if !child_style.display {
             return None;
         }
-        let mut local = if transformable(c.kind) {
-            own_transform(c, Attr::Transform)
-        } else {
-            IDENTITY
-        };
-        if c.kind == Kind::Use {
-            let x = length(c, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
-            let y = length(c, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
-            local = multiply(&local, &[1.0, 0.0, 0.0, 1.0, x, y]);
-        }
-        Some((self.bbox(child, &child_style, viewport, None)?, local))
+        let b = self.bbox(child, &child_style, viewport, None)?;
+        Some((b, self.local(child, viewport)))
     }
 
     /// Draws `content` with the compositing `style` asks of `node`, drawn
     /// at the size `via_use` when a `use` gives it one: its filters, clip
-    /// path, mask, opacity, blend mode, and isolation. The
-    /// effects are resolved before and applied after the content, each in
-    /// a call of its own, so the content, which may nest 256 elements
-    /// deep, draws from a small frame. O(the content and the resources it
-    /// references).
+    /// path, mask, opacity, blend mode, and isolation. The effects are
+    /// resolved before and applied after the content, each in a call of its
+    /// own, so the content, which may nest 256 elements deep, draws from a
+    /// small frame. O(the content and the resources it references).
     fn composite(
         &mut self,
         node: usize,
@@ -1313,27 +1184,23 @@ impl<'a> Compiler<'a> {
         state: &State,
         via_use: Option<UseSize>,
     ) -> Result<Effects, Error> {
-        let kind = self.tree.nodes[node].kind;
-        let container = !kind.is_shape() && kind != Kind::Image;
+        let container = !matches!(self.tree.nodes[node].kind, Kind::Shape(_) | Kind::Image(_));
         let opacity = crate::paint::fraction(style.opacity);
         let isolate = container && style.isolation;
-        let filter_ids = match &style.filter {
-            super::style::FilterValue::Urls(ids) if !ids.is_empty() => Some(ids.clone()),
-            _ => None,
-        };
         if opacity >= 1.0
             && style.mix_blend_mode == Mode::SourceOver
             && !isolate
             && style.clip_path.is_none()
             && style.mask.is_none()
-            && filter_ids.is_none()
+            && style.filter.is_none()
         {
             return Ok(Effects::Plain);
         }
         if opacity <= 0.0 {
             return Ok(Effects::Hidden);
         }
-        let needs_bbox = style.clip_path.is_some() || style.mask.is_some() || filter_ids.is_some();
+        let needs_bbox =
+            style.clip_path.is_some() || style.mask.is_some() || style.filter.is_some();
         // The root's effects apply after its viewBox mapping, in the space
         // of its content.
         let bbox = if !needs_bbox {
@@ -1343,14 +1210,14 @@ impl<'a> Compiler<'a> {
         } else {
             self.bbox(node, style, state.viewport, via_use)
         };
-        let clip = match &style.clip_path {
+        let clip = match style.clip_path {
             Some(id) => self.clip(id, bbox, state)?,
             None => Clip::None,
         };
         if matches!(clip, Clip::Empty) {
             return Ok(Effects::Hidden);
         }
-        let mask = match &style.mask {
+        let mask = match style.mask {
             Some(id) => match self.mask(id, bbox, state)? {
                 Masking::Apply(kind, ops, bounds) => Some((kind, ops, bounds)),
                 Masking::None => None,
@@ -1372,7 +1239,7 @@ impl<'a> Compiler<'a> {
         } else {
             *state
         };
-        let filters = match &filter_ids {
+        let filters = match &style.filter {
             Some(ids) => match self.filters(ids, bbox, &filter_state)? {
                 Filters::None => Vec::new(),
                 Filters::Hidden => return Ok(Effects::Hidden),
@@ -1617,11 +1484,10 @@ impl<'a> Compiler<'a> {
 
     /// The clip path `id` for an element of object bounding box `bbox`.
     /// O(its children and nested clip paths).
-    fn clip(&mut self, id: &str, bbox: Option<[f64; 4]>, state: &State) -> Result<Clip, Error> {
-        let Some(target) = self
-            .tree
-            .by_id(id)
-            .filter(|&t| self.tree.nodes[t].kind == Kind::ClipPath)
+    fn clip(&mut self, id: Id, bbox: Option<[f64; 4]>, state: &State) -> Result<Clip, Error> {
+        let target = self.tree.target(id);
+        let Some((target, &Kind::ClipPath(in_box))) =
+            target.map(|target| (target, &self.tree.nodes[target].kind))
         else {
             return Ok(Clip::None);
         };
@@ -1629,32 +1495,33 @@ impl<'a> Compiler<'a> {
         if !self.enter(target)? {
             return Ok(Clip::None);
         }
-        let result = self.clip_inner(target, bbox, state);
+        let result = self.clip_inner(target, in_box, bbox, state);
         self.leave();
         result
     }
 
-    /// The clip path `target`, entered: its children's union, each
-    /// clipped by its own clip path, and by the referenced shape's when a
-    /// `use`, within its own clip path. O(c + s)
-    /// for c children and s segments, plus the nested clip paths.
+    /// The clip path `target`, its content in units of `bbox` when `in_box`
+    /// is set, entered: its children's union, each clipped by its own clip
+    /// path, and by the referenced shape's when a `use`, within its own clip
+    /// path. O(c + s) for c children and s segments, plus the nested clip
+    /// paths.
     fn clip_inner(
         &mut self,
         target: usize,
+        in_box: bool,
         bbox: Option<[f64; 4]>,
         state: &State,
     ) -> Result<Clip, Error> {
         let tree = self.tree;
-        let clip_node = &tree.nodes[target];
         let clip_style = self.tree_style(target);
-        let mut m = multiply(&state.transform, &own_transform(clip_node, Attr::Transform));
-        if clip_node.attribute(Attr::ClipPathUnits) == Some("objectBoundingBox") {
+        let mut m = multiply(&state.transform, &tree.nodes[target].transform);
+        if in_box {
             match bbox_units(bbox) {
                 Some(b) => m = multiply(&m, &b),
                 None => return Ok(Clip::Empty),
             }
         }
-        let outer = match &clip_style.clip_path {
+        let outer = match clip_style.clip_path {
             Some(id) => self.clip(id, bbox, state)?,
             None => Clip::None,
         };
@@ -1662,45 +1529,46 @@ impl<'a> Compiler<'a> {
             return Ok(Clip::Empty);
         }
         let mut pieces: Vec<(Shape, Extent, Vec<Clip>)> = Vec::new();
-        'children: for &child in &clip_node.children {
+        'children: for child in tree.children(target) {
             self.count_element()?;
             let c = &tree.nodes[child];
-            let child_style = clip_style.child(&c.style.0, self.context);
+            let child_style = clip_style.child(&c.style, self.context);
             if !child_style.display || !child_style.visible {
                 continue;
             }
-            // The shape, its style, and the user space of the element that
-            // holds it: the clip path's own, or the `use`'s, which must
-            // reference a shape directly.
-            let (shape_node, shape_style, space) = match c.kind {
-                kind if kind.is_shape() => (child, child_style.clone(), m),
-                Kind::Use => {
-                    let Some(t) = c
-                        .attribute(Attr::Href)
-                        .and_then(super::style::href)
-                        .and_then(|id| tree.by_id(id))
-                        .filter(|&t| tree.nodes[t].kind.is_shape())
-                    else {
+            // The shape element, its style, and the clip path and user space
+            // of the element that holds it: the clip path's own space, or the
+            // `use`'s, which must reference a shape directly.
+            let (shape_node, shape_style, use_clip, space) = match c.kind {
+                Kind::Shape(_) => (c, child_style, None, m),
+                Kind::Use(_) => {
+                    let Some(target) = tree.referenced(child) else {
                         continue;
                     };
-                    let target_style = child_style.child(&tree.nodes[t].style.0, self.context);
+                    let target = &tree.nodes[target];
+                    let target_style = child_style.child(&target.style, self.context);
                     if !target_style.display || !target_style.visible {
                         continue;
                     }
-                    let x = length(c, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, state.viewport));
-                    let y = length(c, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, state.viewport));
-                    let own = own_transform(c, Attr::Transform);
-                    let own = multiply(&own, &[1.0, 0.0, 0.0, 1.0, x, y]);
-                    (t, target_style, multiply(&m, &own))
+                    let own = self.local(child, state.viewport);
+                    (
+                        target,
+                        target_style,
+                        child_style.clip_path,
+                        multiply(&m, &own),
+                    )
                 }
                 _ => continue,
             };
-            self.count_segments(tree.nodes[shape_node].segments as usize)?;
-            let commands = self.geometry(shape_node, state.viewport);
+            let Kind::Shape(shape) = &shape_node.kind else {
+                continue;
+            };
+            self.count_segments(shape.segments())?;
+            let commands = shape.geometry(state.viewport);
             if commands.is_empty() {
                 continue;
             }
-            let own = own_transform(&tree.nodes[shape_node], Attr::Transform);
+            let own = shape_node.transform;
             let shape_m = multiply(&space, &own);
             let Some((shape, bounds)) =
                 self.fill_shape(&commands, &shape_m, shape_style.clip_rule)?
@@ -1710,17 +1578,15 @@ impl<'a> Compiler<'a> {
             // The clip paths on the shape and on the `use` clip it before
             // the union, each in its element's user space.
             let mut clips = Vec::new();
-            let on_shape = (&shape_style.clip_path, shape_m, IDENTITY);
-            let on_use = (&child_style.clip_path, space, own);
-            let users = [on_shape, on_use];
-            let users = &users[..if c.kind == Kind::Use { 2 } else { 1 }];
-            for (id, transform, to_user) in users {
+            let on_shape = (shape_style.clip_path, shape_m, IDENTITY);
+            let on_use = (use_clip, space, own);
+            for (id, transform, to_user) in [on_shape, on_use] {
                 let Some(id) = id else { continue };
                 let user_state = State {
-                    transform: *transform,
+                    transform,
                     viewport: state.viewport,
                 };
-                let user_bbox = path::bounds(&commands, |p| apply(to_user, p));
+                let user_bbox = path::bounds(&commands, |p| apply(&to_user, p));
                 match self.clip(id, user_bbox, &user_state)? {
                     Clip::None => {}
                     Clip::Empty => continue 'children,
@@ -1777,78 +1643,49 @@ impl<'a> Compiler<'a> {
 
     /// The mask `id` for an element of object bounding box `bbox`.
     /// O(its content).
-    fn mask(&mut self, id: &str, bbox: Option<[f64; 4]>, state: &State) -> Result<Masking, Error> {
-        let Some(target) = self
-            .tree
-            .by_id(id)
-            .filter(|&t| self.tree.nodes[t].kind == Kind::Mask)
-        else {
+    fn mask(&mut self, id: Id, bbox: Option<[f64; 4]>, state: &State) -> Result<Masking, Error> {
+        let tree = self.tree;
+        let target = tree.target(id);
+        let Some((target, Kind::Mask(mask))) = target.map(|t| (t, &tree.nodes[t].kind)) else {
             return Ok(Masking::Hidden);
         };
         // A reference on a cycle is dropped.
         if !self.enter(target)? {
             return Ok(Masking::None);
         }
-        let result = self.mask_inner(target, bbox, state);
+        let result = self.mask_inner(target, mask, bbox, state);
         self.leave();
         result
     }
 
-    /// The mask `target`, entered: its region, its content, and its own
-    /// mask. O(the content drawn).
+    /// The mask `target`, entered: `mask`, its region, its content, and its
+    /// own mask. O(the content drawn).
     fn mask_inner(
         &mut self,
         target: usize,
+        mask: &Region,
         bbox: Option<[f64; 4]>,
         state: &State,
     ) -> Result<Masking, Error> {
-        let tree = self.tree;
-        let mask_node = &tree.nodes[target];
         let mask_style = self.tree_style(target);
-        let units = |attr: Attr, default_bbox: bool| match mask_node.attribute(attr) {
-            Some("userSpaceOnUse") => false,
-            Some("objectBoundingBox") => true,
-            _ => default_bbox,
-        };
-        let region_bbox = units(Attr::MaskUnits, true);
-        let content_bbox = units(Attr::MaskContentUnits, false);
-        let x = length(mask_node, Attr::X).unwrap_or(Length::percent(-10.0));
-        let y = length(mask_node, Attr::Y).unwrap_or(Length::percent(-10.0));
-        let w = length(mask_node, Attr::Width).unwrap_or(Length::percent(120.0));
-        let h = length(mask_node, Attr::Height).unwrap_or(Length::percent(120.0));
-        let rect = if region_bbox {
-            let Some([bx, by, bw, bh]) = bbox_units(bbox).map(|m| [m[4], m[5], m[0], m[3]]) else {
-                return Ok(Masking::Hidden);
-            };
-            [
-                bx + x.fraction() * bw,
-                by + y.fraction() * bh,
-                w.fraction() * bw,
-                h.fraction() * bh,
-            ]
-        } else {
-            [
-                x.resolve(Axis::X, state.viewport),
-                y.resolve(Axis::Y, state.viewport),
-                w.resolve(Axis::X, state.viewport),
-                h.resolve(Axis::Y, state.viewport),
-            ]
-        };
+        let units = bbox_units(bbox);
+        if (mask.in_box || mask.content_in_box) && units.is_none() {
+            return Ok(Masking::Hidden);
+        }
+        let units_of = |in_box: bool| units.filter(|_| in_box);
+        let rect = region(mask.sides, units_of(mask.in_box), state.viewport);
         if !(rect[2] > 0.0 && rect[3] > 0.0) {
             return Ok(Masking::Hidden);
         }
         let mut content = *state;
-        if content_bbox {
-            match bbox_units(bbox) {
-                Some(b) => content.transform = multiply(&state.transform, &b),
-                None => return Ok(Masking::Hidden),
-            }
+        if let Some(b) = units_of(mask.content_in_box) {
+            content.transform = multiply(&state.transform, &b);
         }
         let (clip, bounds) = rectangle(
             [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]],
             &state.transform,
         );
-        let nested = match &mask_style.mask {
+        let nested = match mask_style.mask {
             Some(id) => match self.mask(id, bbox, state)? {
                 Masking::Apply(kind, ops, _) => Some((kind, ops)),
                 Masking::None => None,

@@ -2,7 +2,8 @@
 //! rendering of each feature against hand-computed pixels, the subset the
 //! design leaves out, embedded images, and the limits.
 
-use super::style::{self, ColorValue, Declarations, FilterValue, Literal, Paint, Property};
+use super::style::{self, ColorValue, Declarations, Literal, Paint, Property};
+use super::tree::Reader;
 use super::*;
 use crate::bitmap::tests::{jpeg_gray, jpeg_gray_of, png, solid};
 use crate::compress::crc32;
@@ -198,9 +199,14 @@ fn reads_lengths_transforms_and_view_boxes() {
     }
 }
 
+/// The commands of path data `d`.
+fn outline(d: &str) -> Vec<Command> {
+    path::parse(d, usize::MAX)
+}
+
 #[test]
 fn reads_path_data_up_to_its_first_error() {
-    let commands = path::parse("M 1 2 3 4 l 1 1 z L 0 0 H 5 v 1");
+    let commands = outline("M 1 2 3 4 l 1 1 z L 0 0 H 5 v 1");
     assert_eq!(
         commands,
         vec![
@@ -217,25 +223,16 @@ fn reads_path_data_up_to_its_first_error() {
     );
     // An incomplete parameter set ends the path after the complete ones.
     assert_eq!(
-        path::parse("M 10,10 L 20,20,30"),
+        outline("M 10,10 L 20,20,30"),
         vec![Command::Move([10.0, 10.0]), Command::Line([20.0, 20.0])]
     );
-    assert!(path::parse("L 1 1").is_empty());
+    assert!(outline("L 1 1").is_empty());
     // Numbers run together, and arc flags need no separators.
-    assert_eq!(path::parse("M0.6.5"), vec![Command::Move([0.6, 0.5])]);
-    let arc = path::parse("M 0 0 a 5 5 0 0110 0");
+    assert_eq!(outline("M0.6.5"), vec![Command::Move([0.6, 0.5])]);
+    let arc = outline("M 0 0 a 5 5 0 0110 0");
     assert!(matches!(arc.last(), Some(Command::Cubic(_, _, [x, y])) if *x == 10.0 && *y == 0.0));
-    // The count the segment limit takes is of every command made, the
-    // cubics of curves and arcs included.
-    for d in [
-        "M 0 0 a 5 5 0 0110 0",
-        "M0 0C1 1 2 2 3 3s4 4 5 5Q1 2 3 4z",
-        "M 1 2 3 4 l 1 1 z L 0 0",
-    ] {
-        assert_eq!(path::count(d), path::parse(d).len(), "{d}");
-    }
     // A radius too small to reach is scaled up: a half circle of radius 5.
-    let bounds = path::bounds(&path::parse("M 0 0 A 1 1 0 0 1 10 0"), |p| p).unwrap();
+    let bounds = path::bounds(&outline("M 0 0 A 1 1 0 0 1 10 0"), |p| p).unwrap();
     assert!(
         (bounds[1] + 5.0).abs() < 0.01 && bounds[3].abs() < 1e-6,
         "{bounds:?}"
@@ -314,12 +311,12 @@ fn draws_arcs_and_round_shapes_as_cubics_within_the_rounding_of_their_points() {
     check(&circle, 16);
     // A path's circle of two half arcs: 32.
     check(
-        &path::parse("M 1000 0 A 1000 1000 0 0 1 -1000 0 A 1000 1000 0 0 1 1000 0"),
+        &outline("M 1000 0 A 1000 1000 0 0 1 -1000 0 A 1000 1000 0 0 1 1000 0"),
         32,
     );
     // Three quarters of an ellipse turned 30° about the origin, from its
     // parameter 0 to 3π/2: 24 cubics, on it within the points' rounding.
-    let arc = path::parse("M 866.0254037844386 500 A 1000 300 30 1 1 150 -259.8076211353316");
+    let arc = outline("M 866.0254037844386 500 A 1000 300 30 1 1 150 -259.8076211353316");
     let cubics = cubics(&arc);
     assert_eq!(cubics.len(), 24);
     let (sin, cos) = 30f64.to_radians().sin_cos();
@@ -436,9 +433,10 @@ fn important_declarations_win() {
 
 #[test]
 fn styles_match_names_and_keywords_in_either_case() {
-    let declared = |style: &str| {
+    let mut reader = Reader::new(true);
+    let mut declared = |style: &str| {
         let mut declarations = Declarations::default();
-        declarations.declare_style(style, true);
+        declarations.declare_style(style, &mut reader);
         declarations
     };
     for lower in [
@@ -474,11 +472,12 @@ fn styles_match_names_and_keywords_in_either_case() {
         assert_ne!(declared(lower), Declarations::default(), "{lower}");
         assert_eq!(declared(&upper), declared(lower), "{upper}");
     }
-    let urls = FilterValue::Urls(vec!["a".into(), "B".into()]);
+    let both = declared("filter:none; fill:Context-Fill; filter:URL(#a) Url(#B)").0;
+    let urls = ["a", "B"].map(|name| reader.ids.id(name));
     assert_eq!(
-        declared("filter:none; fill:Context-Fill; filter:URL(#a) Url(#B)").0,
+        both,
         [
-            Property::filter(Some(urls)),
+            Property::filter(Some(Some(urls.into()))),
             Property::fill(Some(Paint::None))
         ],
         "each property once"
@@ -1833,6 +1832,18 @@ fn rejects_documents_over_the_limits() {
         Err(Error::Limit("path segments drawn"))
     );
     assert!(SvgDocument::parse(doc(&body).as_bytes(), &Limits::DEFAULT).is_ok());
+    // Path data is kept as outline commands, at most 64 MiB of them, whether
+    // it draws or not: 100.000 arcs of 24 cubics come to 64,1 MiB from 1,5 MB.
+    let arcs = |n: usize| {
+        let arc = "a1 1 0 1 0 1 1 ".repeat(n);
+        SvgDocument::parse(
+            doc(&format!(r#"<defs><path d="M0 0{arc}"/></defs>"#)).as_bytes(),
+            &Limits::DEFAULT,
+        )
+        .map(|_| ())
+    };
+    assert_eq!(arcs(99_000), Ok(()));
+    assert_eq!(arcs(100_000), Err(Error::Limit("path data")));
     // Not an SVG root, or not UTF-8.
     assert_eq!(
         SvgDocument::parse(b"<svg/>", &Limits::DEFAULT),
@@ -1906,7 +1917,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
         reads_foreground: Default::default(),
     };
     let mut declared = Declarations::default();
-    declared.declare("stroke-dasharray", &lengths, false);
+    declared.declare("stroke-dasharray", &lengths, &mut Reader::new(false));
     let parent = style::Style::initial(&context).child(&declared.0, &context);
     let child = parent.child(&[], &context);
     let (Some(a), Some(b)) = (&parent.stroke_dasharray, &child.stroke_dasharray) else {

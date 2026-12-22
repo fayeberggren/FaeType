@@ -17,10 +17,10 @@
 
 use std::sync::Arc;
 
-use super::render::{Compiler, Extent, State, length};
+use super::element;
+use super::render::{Compiler, Extent, State, user_sides};
 use super::style::Style;
-use super::tree::Attr;
-use super::units::{self, Axis};
+use super::units;
 use super::{Error, path};
 use crate::image::{self, Form, Size, jpeg, png};
 use crate::paint::{self, Extend, Image, ImagePaint, Op, multiply};
@@ -125,14 +125,13 @@ fn decode(jpeg: bool, data: &[u8], size: Size) -> Option<Image> {
 }
 
 impl Compiler<'_> {
-    /// The decoded image of element `node`, once per picture. O(h + b + p +
-    /// k) once, for the h bytes of its `href`, the b of its image data, its
-    /// p pixels, and the k blocks a JPEG's scans code.
-    fn decoded(&mut self, node: usize) -> Result<Option<Arc<Image>>, Error> {
+    /// The decoded image of `href`, element `node`'s, once per picture.
+    /// O(h + b + p + k) once, for the h bytes of its `href`, the b of its
+    /// image data, its p pixels, and the k blocks a JPEG's scans code.
+    fn decoded(&mut self, node: usize, href: Option<&str>) -> Result<Option<Arc<Image>>, Error> {
         if let Some(image) = self.images.get(&node) {
             return Ok(image.clone());
         }
-        let href = self.tree.nodes[node].attribute(Attr::Href);
         if let Some(href) = href {
             let work = image::read_work(href.len());
             self.decoding = self.decoding.saturating_add(work);
@@ -153,19 +152,21 @@ impl Compiler<'_> {
         Ok(image)
     }
 
-    /// The viewport `[x, y, width, height]` of image `node` in its user
-    /// space, `auto` sides taking the image's own; `None` when it draws
+    /// The viewport `[x, y, width, height]` of image `node`, `own`, in its
+    /// user space, `auto` sides taking the image's own; `None` when it draws
     /// nothing. O(as for the decode).
-    pub fn image_rect(&mut self, node: usize, viewport: [f64; 2]) -> Option<[f64; 4]> {
-        let n = &self.tree.nodes[node];
-        let x = length(n, Attr::X).map_or(0.0, |l| l.resolve(Axis::X, viewport));
-        let y = length(n, Attr::Y).map_or(0.0, |l| l.resolve(Axis::Y, viewport));
-        let w = length(n, Attr::Width).map(|l| l.resolve(Axis::X, viewport));
-        let h = length(n, Attr::Height).map(|l| l.resolve(Axis::Y, viewport));
+    pub fn image_rect(
+        &mut self,
+        node: usize,
+        own: &element::Image,
+        viewport: [f64; 2],
+    ) -> Option<[f64; 4]> {
+        let [x, y, w, h] = user_sides(&own.sides, viewport);
+        let (x, y) = (x.unwrap_or(0.0), y.unwrap_or(0.0));
         let (w, h) = match (w, h) {
             (Some(w), Some(h)) => (w, h),
             _ => {
-                let image = self.decoded(node).ok().flatten()?;
+                let image = self.decoded(node, own.href.as_deref()).ok().flatten()?;
                 let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
                 match (w, h) {
                     (Some(w), None) => (w, w * ih / iw),
@@ -177,23 +178,25 @@ impl Compiler<'_> {
         (w > 0.0 && h > 0.0).then_some([x, y, w, h])
     }
 
-    /// Draws image `node`. O(the decode, once).
-    pub fn image(&mut self, node: usize, style: &Style, state: &State) -> Result<Extent, Error> {
+    /// Draws image `node`, `own`. O(the decode, once).
+    pub fn image(
+        &mut self,
+        node: usize,
+        own: &element::Image,
+        style: &Style,
+        state: &State,
+    ) -> Result<Extent, Error> {
         if !style.visible {
             return Ok(None);
         }
-        let Some(image) = self.decoded(node)? else {
+        let Some(image) = self.decoded(node, own.href.as_deref())? else {
             return Ok(None);
         };
-        let Some([x, y, w, h]) = self.image_rect(node, state.viewport) else {
+        let Some([x, y, w, h]) = self.image_rect(node, own, state.viewport) else {
             return Ok(None);
         };
-        let ratio = self.tree.nodes[node]
-            .attribute(Attr::PreserveAspectRatio)
-            .and_then(units::aspect_ratio)
-            .unwrap_or_default();
         let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
-        let Some(fit) = units::fit([0.0, 0.0, iw, ih], ratio, [x, y, w, h]) else {
+        let Some(fit) = units::fit([0.0, 0.0, iw, ih], own.ratio, [x, y, w, h]) else {
             return Ok(None);
         };
         // The drawn image within its viewport.
@@ -204,7 +207,7 @@ impl Compiler<'_> {
             return Ok(None);
         }
         let [x0, y0, x1, y1] = rect;
-        let outline = path::polyline(&[x0, y0, x1, y0, x1, y1, x0, y1], true);
+        let outline = path::polyline([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], true);
         let Some((mut shape, bounds)) =
             self.fill_shape(&outline, &state.transform, crate::raster::FillRule::NonZero)?
         else {

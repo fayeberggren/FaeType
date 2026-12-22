@@ -20,13 +20,15 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
+use std::collections::HashMap;
+
 use super::Error;
-use super::render::{Compiler, Filters, State, bbox_units, length, map_rect};
-use super::style::blend_mode;
-use super::tree::{Attr, Kind, Node};
-use super::units::{self, Axis, Length};
-use crate::paint::filter::{Filter, Input, Kind as Primitive, Operator, Primitive as Step};
-use crate::paint::{Affine, Mode, apply};
+use super::element::{Effect, In, Kind, Region};
+use super::render::{Compiler, Filters, State, bbox_units, map_rect, region};
+use super::tree::Id;
+use super::units::Length;
+use crate::paint::filter::{Filter, Input, Kind as Primitive, Primitive as Step};
+use crate::paint::{Affine, apply};
 
 /// The device pixels of a user-space rectangle `[x, y, w, h]` under `m`,
 /// as resvg rounds its regions: the bounding box's corner rounded down
@@ -43,33 +45,25 @@ fn pixels(rect: [f64; 4], m: &Affine) -> [i32; 4] {
     [x, y, x.saturating_add(w), y.saturating_add(h)]
 }
 
-/// A number attribute, `default` when absent or malformed. O(l).
-fn number(node: &Node, attr: Attr, default: f64) -> f64 {
-    node.attribute(attr)
-        .and_then(units::number)
-        .unwrap_or(default)
-}
-
 impl Compiler<'_> {
     /// The filters `ids` name, for an element of object bounding box
-    /// `bbox`. O(d + p × i) per filter for its d ancestors, p primitives,
-    /// and i inputs, each input name found among the earlier results.
+    /// `bbox`. O(d + p + i) expected per filter for its d ancestors, p
+    /// primitives, and i inputs.
     pub fn filters(
         &mut self,
-        ids: &[String],
+        ids: &[Id],
         bbox: Option<[f64; 4]>,
         state: &State,
     ) -> Result<Filters, Error> {
         let mut out = Vec::new();
-        for id in ids {
-            let Some(target) = self
-                .tree
-                .by_id(id)
-                .filter(|&t| self.tree.nodes[t].kind == Kind::Filter)
+        for &id in ids {
+            let target = self.tree.target(id);
+            let Some((target, Kind::Filter(filter))) =
+                target.map(|t| (t, &self.tree.nodes[t].kind))
             else {
                 return Ok(Filters::None);
             };
-            match self.filter(target, bbox, state)? {
+            match self.filter(target, filter, bbox, state)? {
                 Some(filter) => out.push(Arc::new(filter)),
                 None => return Ok(Filters::Hidden),
             }
@@ -77,215 +71,118 @@ impl Compiler<'_> {
         Ok(Filters::Apply(out))
     }
 
-    /// The filter `node`; `None` when it hides the element: no
+    /// The filter `node`, `filter`; `None` when it hides the element: no
     /// primitives, an empty region, or object-bounding-box units without
-    /// a box. O(d + p × i).
+    /// a box. O(d + p + i) expected.
     fn filter(
         &mut self,
         node: usize,
+        filter: &Region,
         bbox: Option<[f64; 4]>,
         state: &State,
     ) -> Result<Option<Filter>, Error> {
         let tree = self.tree;
-        let filter = &tree.nodes[node];
-        let primitives: Vec<usize> = filter
-            .children
-            .iter()
-            .copied()
-            .filter(|&c| tree.nodes[c].kind.is_primitive())
-            .collect();
-        if primitives.is_empty() {
-            return Ok(None);
-        }
-        let object = filter.attribute(Attr::FilterUnits) != Some("userSpaceOnUse");
-        let object_primitives = filter.attribute(Attr::PrimitiveUnits) == Some("objectBoundingBox");
         let units = bbox_units(bbox);
-        if (object || object_primitives) && units.is_none() {
+        if (filter.in_box || filter.content_in_box) && units.is_none() {
             return Ok(None);
         }
-        let box_of = |x: Length, y: Length, w: Length, h: Length, in_box: bool| -> [f64; 4] {
-            match units {
-                Some(m) if in_box => [
-                    m[4] + x.fraction() * m[0],
-                    m[5] + y.fraction() * m[3],
-                    w.fraction() * m[0],
-                    h.fraction() * m[3],
-                ],
-                _ => [
-                    x.resolve(Axis::X, state.viewport),
-                    y.resolve(Axis::Y, state.viewport),
-                    w.resolve(Axis::X, state.viewport),
-                    h.resolve(Axis::Y, state.viewport),
-                ],
-            }
-        };
-        let region = box_of(
-            length(filter, Attr::X).unwrap_or(Length::percent(-10.0)),
-            length(filter, Attr::Y).unwrap_or(Length::percent(-10.0)),
-            length(filter, Attr::Width).unwrap_or(Length::percent(120.0)),
-            length(filter, Attr::Height).unwrap_or(Length::percent(120.0)),
-            object,
-        );
-        if !(region[2] > 0.0 && region[3] > 0.0) {
+        let units_of = |in_box: bool| units.filter(|_| in_box);
+        let whole = region(filter.sides, units_of(filter.in_box), state.viewport);
+        if !(whole[2] > 0.0 && whole[3] > 0.0) {
             return Ok(None);
         }
         let m = state.transform;
-        let device = pixels(region, &m);
+        let device = pixels(whole, &m);
         // Lengths in primitive units: user units, or fractions of the box.
-        let (scale_x, scale_y) = match units {
-            Some(b) if object_primitives => (b[0], b[3]),
-            _ => (1.0, 1.0),
+        let content_units = units_of(filter.content_in_box);
+        let [scale_x, scale_y] = content_units.map_or([1.0; 2], |b| [b[0], b[3]]);
+        let [column_x, column_y] = [m[0].hypot(m[1]), m[2].hypot(m[3])];
+        let sigma = |[x, y]: [f64; 2]| [x * scale_x * column_x, y * scale_y * column_y];
+        let offset = |[dx, dy]: [f64; 2]| {
+            let by = [dx * scale_x, dy * scale_y];
+            let v = apply(&[m[0], m[1], m[2], m[3], 0.0, 0.0], by);
+            let limit = f64::from(1 << 24);
+            v.map(|v| v.clamp(-limit, limit) as i32)
         };
-        let column_x = m[0].hypot(m[1]);
-        let column_y = m[2].hypot(m[3]);
         let mut steps: Vec<Step> = Vec::new();
-        let mut names: Vec<Option<String>> = Vec::new();
+        // The last primitive so far of each result name.
+        let mut results: HashMap<Id, usize> = HashMap::new();
         let mut subregions: Vec<[f64; 4]> = Vec::new();
         let filter_style = self.tree_style(node);
-        for &p in &primitives {
+        for child in tree.children(node) {
+            let n = &tree.nodes[child];
+            let Kind::Primitive(primitive) = &n.kind else {
+                continue;
+            };
             self.count_element()?;
             self.charge(size_of::<Step>())?;
-            let n = &tree.nodes[p];
-            let style = filter_style.child(&n.style.0, self.context);
-            let input_of = |attr: Attr, steps: &[Step], names: &[Option<String>]| -> Input {
-                let previous = || {
-                    if steps.is_empty() {
-                        Input::Source
-                    } else {
-                        Input::Result(steps.len() - 1)
-                    }
-                };
-                match n.attribute(attr).map(str::trim) {
-                    None | Some("") => previous(),
-                    Some("SourceGraphic") => Input::Source,
-                    Some("SourceAlpha") => Input::SourceAlpha,
-                    Some("BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint") => {
-                        Input::Result(usize::MAX)
-                    }
-                    Some(name) => match names.iter().rposition(|r| r.as_deref() == Some(name)) {
-                        Some(i) => Input::Result(i),
-                        None => previous(),
-                    },
-                }
+            let style = filter_style.child(&n.style, self.context);
+            let previous = match steps.len() {
+                0 => Input::Source,
+                n => Input::Result(n - 1),
             };
-            let sigma = |default: f64| -> [f64; 2] {
-                let values = n.attribute(Attr::StdDeviation).and_then(units::numbers);
-                let [x, y] = match values.as_deref() {
-                    Some([v]) => [*v, *v],
-                    Some([x, y]) => [*x, *y],
-                    _ => [default, default],
-                };
-                // A negative value disables the blur: the result is the
-                // input.
-                if x < 0.0 || y < 0.0 {
-                    return [0.0, 0.0];
-                }
-                [x * scale_x * column_x, y * scale_y * column_y]
-            };
-            let offset = |default: f64| -> [i32; 2] {
-                let dx = number(n, Attr::Dx, default) * scale_x;
-                let dy = number(n, Attr::Dy, default) * scale_y;
-                let v = apply(&[m[0], m[1], m[2], m[3], 0.0, 0.0], [dx, dy]);
-                let limit = f64::from(1 << 24);
-                [
-                    v[0].clamp(-limit, limit) as i32,
-                    v[1].clamp(-limit, limit) as i32,
-                ]
+            let resolve = |input: &In| match input {
+                In::Previous => previous,
+                In::Source => Input::Source,
+                In::SourceAlpha => Input::SourceAlpha,
+                In::Transparent => Input::Result(usize::MAX),
+                In::Result(name) => results.get(name).map_or(previous, |&i| Input::Result(i)),
             };
             let flood = || {
                 let mut c = style.flood_color.resolve(style.color, self.context);
                 c[3] *= style.flood_opacity;
                 c
             };
-            let kind = match n.kind {
-                Kind::FeGaussianBlur => Primitive::Blur {
-                    input: input_of(Attr::In, &steps, &names),
-                    sigma: sigma(0.0),
+            let kind = match &primitive.effect {
+                Effect::Blur { input, deviation } => Primitive::Blur {
+                    input: resolve(input),
+                    sigma: sigma(*deviation),
                 },
-                Kind::FeOffset => Primitive::Offset {
-                    input: input_of(Attr::In, &steps, &names),
-                    offset: offset(0.0),
+                Effect::Offset { input, offset: by } => Primitive::Offset {
+                    input: resolve(input),
+                    offset: offset(*by),
                 },
-                Kind::FeDropShadow => Primitive::DropShadow {
-                    input: input_of(Attr::In, &steps, &names),
-                    sigma: sigma(2.0),
-                    offset: offset(2.0),
+                Effect::DropShadow {
+                    input,
+                    deviation,
+                    offset: by,
+                } => Primitive::DropShadow {
+                    input: resolve(input),
+                    sigma: sigma(*deviation),
+                    offset: offset(*by),
                     color: flood(),
                 },
-                Kind::FeFlood => Primitive::Flood { color: flood() },
-                Kind::FeComposite => {
-                    let operator = match n.attribute(Attr::Operator).map(str::trim) {
-                        Some("in") => Operator::Mode(Mode::SourceIn),
-                        Some("out") => Operator::Mode(Mode::SourceOut),
-                        Some("atop") => Operator::Mode(Mode::SourceAtop),
-                        Some("xor") => Operator::Mode(Mode::Xor),
-                        Some("lighter") => Operator::Mode(Mode::Plus),
-                        Some("arithmetic") => Operator::Arithmetic([
-                            number(n, Attr::K1, 0.0) as f32,
-                            number(n, Attr::K2, 0.0) as f32,
-                            number(n, Attr::K3, 0.0) as f32,
-                            number(n, Attr::K4, 0.0) as f32,
-                        ]),
-                        _ => Operator::Mode(Mode::SourceOver),
-                    };
-                    Primitive::Composite {
-                        input: input_of(Attr::In, &steps, &names),
-                        input2: input_of(Attr::In2, &steps, &names),
-                        operator,
+                Effect::Flood => Primitive::Flood { color: flood() },
+                Effect::Composite {
+                    input,
+                    input2,
+                    operator,
+                } => Primitive::Composite {
+                    input: resolve(input),
+                    input2: resolve(input2),
+                    operator: *operator,
+                },
+                Effect::Merge(inputs) => {
+                    self.charge(size_of::<Input>() * inputs.len())?;
+                    Primitive::Merge {
+                        inputs: inputs.iter().map(resolve).collect(),
                     }
                 }
-                Kind::FeMerge => {
-                    let mut inputs = Vec::new();
-                    for &child in &n.children {
-                        let c = &tree.nodes[child];
-                        if c.kind != Kind::FeMergeNode {
-                            continue;
-                        }
-                        let input = match c.attribute(Attr::In).map(str::trim) {
-                            None | Some("") => {
-                                if steps.is_empty() {
-                                    Input::Source
-                                } else {
-                                    Input::Result(steps.len() - 1)
-                                }
-                            }
-                            Some("SourceGraphic") => Input::Source,
-                            Some("SourceAlpha") => Input::SourceAlpha,
-                            Some(
-                                "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint",
-                            ) => Input::Result(usize::MAX),
-                            Some(name) => {
-                                match names.iter().rposition(|r| r.as_deref() == Some(name)) {
-                                    Some(i) => Input::Result(i),
-                                    None => {
-                                        if steps.is_empty() {
-                                            Input::Source
-                                        } else {
-                                            Input::Result(steps.len() - 1)
-                                        }
-                                    }
-                                }
-                            }
-                        };
-                        self.charge(size_of::<Input>())?;
-                        inputs.push(input);
-                    }
-                    Primitive::Merge { inputs }
-                }
-                Kind::FeColorMatrix => Primitive::ColorMatrix {
-                    input: input_of(Attr::In, &steps, &names),
-                    matrix: color_matrix(n),
+                Effect::ColorMatrix { input, matrix } => Primitive::ColorMatrix {
+                    input: resolve(input),
+                    matrix: *matrix,
                 },
-                Kind::FeBlend => Primitive::Blend {
-                    input: input_of(Attr::In, &steps, &names),
-                    input2: input_of(Attr::In2, &steps, &names),
-                    mode: n
-                        .attribute(Attr::Mode)
-                        .and_then(|v| blend_mode(v.trim()))
-                        .unwrap_or(Mode::SourceOver),
+                Effect::Blend {
+                    input,
+                    input2,
+                    mode,
+                } => Primitive::Blend {
+                    input: resolve(input),
+                    input2: resolve(input2),
+                    mode: *mode,
                 },
-                _ => Primitive::Pass {
-                    input: input_of(Attr::In, &steps, &names),
+                Effect::Pass { input } => Primitive::Pass {
+                    input: resolve(input),
                 },
             };
             // The default subregion, `[x, y, w, h]` in user space: the
@@ -312,12 +209,12 @@ impl Compiler<'_> {
             }
             let fallback = match default {
                 Some(d) if !standard => d,
-                _ => region,
+                _ => whole,
             };
             // Each side given in primitive units replaces the default's.
-            let sides = [Attr::X, Attr::Y, Attr::Width, Attr::Height].map(|attr| length(n, attr));
-            let [x, y, w, h] = sides.map(|side| side.unwrap_or(Length::ZERO));
-            let given = box_of(x, y, w, h, object_primitives);
+            let sides = primitive.sides;
+            let given = sides.map(|side| side.unwrap_or(Length::ZERO));
+            let given = region(given, content_units, state.viewport);
             let user: [f64; 4] = std::array::from_fn(|i| match sides[i] {
                 Some(_) => given[i],
                 None => fallback[i],
@@ -339,7 +236,12 @@ impl Compiler<'_> {
                 subregion,
                 space: style.color_interpolation_filters,
             });
-            names.push(n.attribute(Attr::Result).map(|r| r.trim().to_owned()));
+            if let Some(name) = primitive.result {
+                results.insert(name, steps.len() - 1);
+            }
+        }
+        if steps.is_empty() {
+            return Ok(None);
         }
         Ok(Some(Filter {
             region: device,
@@ -361,90 +263,5 @@ fn primitive_inputs(kind: &Primitive) -> Vec<Input> {
         }
         Primitive::Merge { inputs } => inputs.clone(),
         Primitive::Flood { .. } | Primitive::Transparent => Vec::new(),
-    }
-}
-
-/// The matrix of an `feColorMatrix`, the identity when its values do not
-/// fit its type; a `type` that does not parse is the initial `matrix`.
-/// O(l).
-fn color_matrix(node: &Node) -> [f32; 20] {
-    const IDENTITY: [f32; 20] = [
-        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-        1.0, 0.0,
-    ];
-    let values = node.attribute(Attr::Values).and_then(units::numbers);
-    match node
-        .attribute(Attr::Type)
-        .map(str::trim)
-        .unwrap_or("matrix")
-    {
-        "saturate" => {
-            let s = match values.as_deref() {
-                None => 1.0,
-                Some([s]) => *s as f32,
-                Some(_) => return IDENTITY,
-            };
-            [
-                0.213 + 0.787 * s,
-                0.715 - 0.715 * s,
-                0.072 - 0.072 * s,
-                0.0,
-                0.0,
-                0.213 - 0.213 * s,
-                0.715 + 0.285 * s,
-                0.072 - 0.072 * s,
-                0.0,
-                0.0,
-                0.213 - 0.213 * s,
-                0.715 - 0.715 * s,
-                0.072 + 0.928 * s,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-            ]
-        }
-        "hueRotate" => {
-            let degrees = match values.as_deref() {
-                None => 0.0,
-                Some([a]) => *a,
-                Some(_) => return IDENTITY,
-            };
-            let (sin, cos) = degrees.to_radians().sin_cos();
-            let (s, c) = (sin as f32, cos as f32);
-            [
-                0.213 + c * 0.787 - s * 0.213,
-                0.715 - c * 0.715 - s * 0.715,
-                0.072 - c * 0.072 + s * 0.928,
-                0.0,
-                0.0,
-                0.213 - c * 0.213 + s * 0.143,
-                0.715 + c * 0.285 + s * 0.140,
-                0.072 - c * 0.072 - s * 0.283,
-                0.0,
-                0.0,
-                0.213 - c * 0.213 - s * 0.787,
-                0.715 - c * 0.715 + s * 0.715,
-                0.072 + c * 0.928 + s * 0.072,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-            ]
-        }
-        "luminanceToAlpha" => [
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2126,
-            0.7152, 0.0722, 0.0, 0.0,
-        ],
-        _ => match values {
-            Some(v) if v.len() == 20 => std::array::from_fn(|i| v[i] as f32),
-            _ => IDENTITY,
-        },
     }
 }

@@ -139,6 +139,17 @@ pub(super) fn length(text: &str) -> Option<Length> {
     cursor.at_end().then_some(value)
 }
 
+/// A number or a percentage as a proportion, clamped to 0 to 1. O(l).
+pub(super) fn proportion(text: &str) -> Option<f32> {
+    let length = length(text)?;
+    let v = match length.unit {
+        Unit::None => length.value,
+        Unit::Percent => length.value / 100.0,
+        _ => return None,
+    };
+    Some(v.clamp(0.0, 1.0) as f32)
+}
+
 /// A list of numbers separated by whitespace and commas, `None` when an
 /// item is not one. O(l).
 pub(super) fn numbers(text: &str) -> Option<Vec<f64>> {

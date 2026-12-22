@@ -8,9 +8,10 @@
 //! same property and an important one over any other (CSS Cascade); a value
 //! that does not parse, an unknown property, and anything else in `style`
 //! is ignored. Property names in `style`, keywords, function names, and
-//! units match in either case; ids and `--colorN` do not. A computed style takes each inherited
-//! property from the parent unless declared, each other property from its
-//! initial value, and `inherit` from the parent either way.
+//! units match in either case; ids and `--colorN` do not. A computed style
+//! takes each inherited property from the parent unless declared, each other
+//! property from its initial value, and `inherit` from the parent either
+//! way.
 //!
 //! Colours are CSS Color 4's sRGB ones: the 148 named colours and
 //! `transparent`, hexadecimal forms of three, four, six, and eight digits,
@@ -25,6 +26,7 @@
 //! `var()`, to any depth. A reference to another document (a `url()` not
 //! starting with `#`) is ignored with its declaration.
 
+use super::tree::{Id, Reader};
 use super::units::{self, Cursor, Length};
 use crate::paint::{Color, MaskKind, Mode, Space};
 use crate::raster::FillRule;
@@ -77,18 +79,7 @@ pub(super) enum Paint {
     Color(ColorValue),
     /// A paint server by id, with the fallback used when it does not
     /// resolve: `None` for no paint.
-    Server(String, Option<ColorValue>),
-}
-
-/// A `filter` value.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum FilterValue {
-    None,
-    /// `url(#id)` references, applied in order.
-    Urls(Vec<String>),
-    /// A list with a filter function, which the renderer does not
-    /// implement: the element draws unfiltered.
-    Functions,
+    Server(Id, Option<ColorValue>),
 }
 
 /// What `$start` names of a property's parent's value and its initial one.
@@ -104,8 +95,7 @@ macro_rules! start {
 /// The properties beside `color`, one a row: the name, the field of
 /// [`Style`] and variant of [`Property`] it has, its type and initial value,
 /// whether an element that does not declare it takes its parent's value
-/// (`inherited`) or the initial one (`own`), and what reads its value, the
-/// second argument being whether the document is an SVG-in-OpenType one.
+/// (`inherited`) or the initial one (`own`), and what reads its value.
 macro_rules! properties {
     ($($name:literal $field:ident: $type:ty = $initial:expr, $start:ident, $read:expr;)*) => {
         /// A property an element declares, `None` for `inherit`.
@@ -119,18 +109,18 @@ macro_rules! properties {
         impl Property {
             /// The declaration of property `name` as `value`, `None` for an
             /// unknown one or a value that does not parse. O(l).
-            fn read(name: &str, value: &str, opentype: bool) -> Option<Property> {
+            fn read(name: &str, value: &str, reader: &mut Reader) -> Option<Property> {
                 let value = value.trim();
                 let inherit = value.eq_ignore_ascii_case("inherit");
                 match name {
                     "color" if inherit => Some(Property::color(None)),
                     // `currentColor` in `color` is the parent's: inherit.
-                    "color" => color(value, opentype)
+                    "color" => color(value, reader.opentype)
                         .map(|v| Property::color(Some(v).filter(|v| *v != Literal::Current.into()))),
                     $($name if inherit => Some(Property::$field(None)),
                     $name => {
-                        let read: fn(&str, bool) -> Option<$type> = $read;
-                        read(value, opentype).map(|v| Property::$field(Some(v)))
+                        let read: fn(&str, &mut Reader) -> Option<$type> = $read;
+                        read(value, reader).map(|v| Property::$field(Some(v)))
                     })*
                     _ => None,
                 }
@@ -180,10 +170,10 @@ macro_rules! properties {
 
 properties! {
     "fill" fill: Paint = Paint::Color(Literal::Rgba(BLACK).into()), inherited, paint;
-    "fill-opacity" fill_opacity: f32 = 1.0, inherited, |v, _| opacity(v);
+    "fill-opacity" fill_opacity: f32 = 1.0, inherited, |v, _| units::proportion(v);
     "fill-rule" fill_rule: FillRule = FillRule::NonZero, inherited, |v, _| fill_rule(v);
     "stroke" stroke: Paint = Paint::None, inherited, paint;
-    "stroke-opacity" stroke_opacity: f32 = 1.0, inherited, |v, _| opacity(v);
+    "stroke-opacity" stroke_opacity: f32 = 1.0, inherited, |v, _| units::proportion(v);
     "stroke-width" stroke_width: Length = Length::user(1.0), inherited,
         |v, _| units::length(v).filter(|l| l.value >= 0.0);
     "stroke-linecap" stroke_linecap: Cap = Cap::Butt, inherited,
@@ -216,14 +206,19 @@ properties! {
         ]);
     "visibility" visible: bool = true, inherited,
         |v, _| keyword(v, &[("visible", true), ("hidden", false), ("collapse", false)]);
-    "opacity" opacity: f32 = 1.0, own, |v, _| opacity(v);
-    "stop-color" stop_color: ColorValue = Literal::Rgba(BLACK).into(), own, color;
-    "stop-opacity" stop_opacity: f32 = 1.0, own, |v, _| opacity(v);
-    "flood-color" flood_color: ColorValue = Literal::Rgba(BLACK).into(), own, color;
-    "flood-opacity" flood_opacity: f32 = 1.0, own, |v, _| opacity(v);
-    "clip-path" clip_path: Option<String> = None, own, |v, _| reference(v);
-    "mask" mask: Option<String> = None, own, |v, _| reference(v);
-    "filter" filter: FilterValue = FilterValue::None, own, |v, _| filter(v);
+    "opacity" opacity: f32 = 1.0, own, |v, _| units::proportion(v);
+    "stop-color" stop_color: ColorValue = Literal::Rgba(BLACK).into(), own,
+        |v, reader| color(v, reader.opentype);
+    "stop-opacity" stop_opacity: f32 = 1.0, own, |v, _| units::proportion(v);
+    "flood-color" flood_color: ColorValue = Literal::Rgba(BLACK).into(), own,
+        |v, reader| color(v, reader.opentype);
+    "flood-opacity" flood_opacity: f32 = 1.0, own, |v, _| units::proportion(v);
+    "clip-path" clip_path: Option<Id> = None, own, reference;
+    "mask" mask: Option<Id> = None, own, reference;
+    // The filters, applied in order; `None` for none, and for a list with a
+    // filter function, which the renderer does not implement: the element
+    // draws unfiltered.
+    "filter" filter: Option<Arc<[Id]>> = None, own, filter;
     "display" display: bool = true, own, |v, _| display(&v.to_ascii_lowercase());
     "mix-blend-mode" mix_blend_mode: Mode = Mode::SourceOver, own,
         |v, _| blend_mode(&v.to_ascii_lowercase());
@@ -273,17 +268,16 @@ impl Declarations {
     }
 
     /// Records `name: value`, ignoring an unknown property or a value that
-    /// does not parse; `opentype` reads `var(--colorN)` as palette entry N.
-    /// O(l).
-    pub fn declare(&mut self, name: &str, value: &str, opentype: bool) {
-        if let Some(property) = Property::read(name, value, opentype) {
+    /// does not parse. O(l).
+    pub fn declare(&mut self, name: &str, value: &str, reader: &mut Reader) {
+        if let Some(property) = Property::read(name, value, reader) {
             self.set(property);
         }
     }
 
     /// Records the declarations of a `style` attribute, of two of one
     /// property an `!important` one winning, else the later. O(l).
-    pub fn declare_style(&mut self, style: &str, opentype: bool) {
+    pub fn declare_style(&mut self, style: &str, reader: &mut Reader) {
         let declarations = split_declarations(style);
         for pass in [false, true] {
             for declaration in &declarations {
@@ -298,7 +292,7 @@ impl Declarations {
                 };
                 if important == pass {
                     let name = name.trim().to_ascii_lowercase();
-                    self.declare(&name, value.trim(), opentype);
+                    self.declare(&name, value, reader);
                 }
             }
         }
@@ -365,17 +359,6 @@ fn split_declarations(style: &str) -> Vec<String> {
     out
 }
 
-/// An opacity: a number or a percentage, clamped to 0 to 1. O(l).
-fn opacity(value: &str) -> Option<f32> {
-    let length = units::length(value)?;
-    let v = match length.unit {
-        units::Unit::None => length.value,
-        units::Unit::Percent => length.value / 100.0,
-        _ => return None,
-    };
-    Some(v.clamp(0.0, 1.0) as f32)
-}
-
 /// A `fill-rule` or `clip-rule`. O(1).
 fn fill_rule(value: &str) -> Option<FillRule> {
     let words = [
@@ -437,7 +420,7 @@ pub(super) fn blend_mode(value: &str) -> Option<Mode> {
 /// The id of a same-document `url(#id)`, with what follows it; `None`
 /// when `value` does not start with a `url()` or it references another
 /// document. O(l).
-pub(super) fn url(value: &str) -> Option<(String, &str)> {
+fn url(value: &str) -> Option<(&str, &str)> {
     let rest = after(value, "url(")?;
     let end = rest.find(')')?;
     let inner = rest[..end].trim();
@@ -451,7 +434,7 @@ pub(super) fn url(value: &str) -> Option<(String, &str)> {
     if id.is_empty() {
         return None;
     }
-    Some((id.to_owned(), rest[end + 1..].trim()))
+    Some((id, rest[end + 1..].trim()))
 }
 
 /// The id of an `href` to an element of the same document: `#id`.
@@ -462,28 +445,28 @@ pub(super) fn href(value: &str) -> Option<&str> {
 }
 
 /// A `clip-path` or `mask`: `none` or a same-document `url()`. O(l).
-fn reference(value: &str) -> Option<Option<String>> {
+fn reference(value: &str, reader: &mut Reader) -> Option<Option<Id>> {
     if value.eq_ignore_ascii_case("none") {
         return Some(None);
     }
     match url(value)? {
-        (id, "") => Some(Some(id)),
+        (id, "") => Some(Some(reader.ids.id(id))),
         _ => None,
     }
 }
 
 /// A `filter`: `none`, a list of same-document `url()`s, or a list with
-/// filter functions. O(l).
-fn filter(value: &str) -> Option<FilterValue> {
+/// filter functions, read as none. O(l).
+fn filter(value: &str, reader: &mut Reader) -> Option<Option<Arc<[Id]>>> {
     if value.eq_ignore_ascii_case("none") {
-        return Some(FilterValue::None);
+        return Some(None);
     }
     let mut ids = Vec::new();
     let mut rest = value.trim();
     while !rest.is_empty() {
         if after(rest, "url(").is_some() {
             let (id, after) = url(rest)?;
-            ids.push(id);
+            ids.push(reader.ids.id(id));
             rest = after;
         } else {
             let open = rest.find('(')?;
@@ -503,14 +486,14 @@ fn filter(value: &str) -> Option<FilterValue> {
             if !FUNCTIONS.iter().any(|f| f.eq_ignore_ascii_case(name)) {
                 return None;
             }
-            return Some(FilterValue::Functions);
+            return Some(None);
         }
     }
-    Some(FilterValue::Urls(ids))
+    Some((!ids.is_empty()).then(|| ids.into()))
 }
 
 /// A `fill` or `stroke` value. O(l).
-fn paint(value: &str, opentype: bool) -> Option<Paint> {
+fn paint(value: &str, reader: &mut Reader) -> Option<Paint> {
     // Context paints, used by markers and `use` content, are not drawn.
     if ["none", "context-fill", "context-stroke"]
         .iter()
@@ -523,11 +506,11 @@ fn paint(value: &str, opentype: bool) -> Option<Paint> {
         let fallback = if rest.is_empty() || rest.eq_ignore_ascii_case("none") {
             None
         } else {
-            Some(color(rest, opentype)?)
+            Some(color(rest, reader.opentype)?)
         };
-        return Some(Paint::Server(id, fallback));
+        return Some(Paint::Server(reader.ids.id(id), fallback));
     }
-    color(value, opentype).map(Paint::Color)
+    color(value, reader.opentype).map(Paint::Color)
 }
 
 /// CSS Color 4's 148 named colours, sorted, from its table.

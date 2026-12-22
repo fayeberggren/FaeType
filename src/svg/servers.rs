@@ -3,17 +3,16 @@
 //!
 //! A server takes the attributes it lacks, a malformed one among them, and
 //! its children when it has none, from the templates its `href` chain
-//! names, the nearest first,
-//! linear and radial gradients sharing `gradientUnits`,
-//! `gradientTransform`, `spreadMethod`, and stops; the chain is followed
-//! at most [`MAX_REFERENCES`](super::MAX_REFERENCES) deep and stops at a
-//! cycle. Stop offsets are clamped to 0 to 1 and to at least the previous
-//! offset; no stops paint nothing and one paints its colour; a linear
-//! gradient whose ends coincide, or a radial one of zero radius, paints
-//! its last stop's colour. A radial gradient is the two-circle gradient
-//! from the focal circle (`fx`, `fy`, `fr`) to the end circle, as SVG 2
-//! draws it. Object-bounding-box units on a box without width or height
-//! paint nothing.
+//! names, the nearest first, linear and radial gradients sharing
+//! `gradientUnits`, `gradientTransform`, `spreadMethod`, and stops; the
+//! chain is followed at most [`MAX_REFERENCES`](super::MAX_REFERENCES) deep
+//! and stops at a cycle. Stop offsets are clamped to 0 to 1 and to at least
+//! the previous offset; no stops paint nothing and one paints its colour; a
+//! linear gradient whose ends coincide, or a radial one of zero radius,
+//! paints its last stop's colour. A radial gradient is the two-circle
+//! gradient from the focal circle (`fx`, `fy`, `fr`) to the end circle, as
+//! SVG 2 draws it. Object-bounding-box units on a box without width or
+//! height paint nothing.
 //!
 //! A pattern's tile renders once per fill into an image at the device
 //! resolution of its transform's scale, at most 4.096 pixels a side, its
@@ -28,9 +27,10 @@
 
 use std::sync::Arc;
 
-use super::render::{Compiler, State, bbox_units, map_rect};
-use super::style::{self, Paint};
-use super::tree::{Attr, Kind};
+use super::element::{Kind, Pattern};
+use super::render::{Compiler, State, bbox_units, map_rect, region};
+use super::style::Paint;
+use super::tree::Tree;
 use super::units::{self, Axis, Length};
 use super::{Error, MAX_REFERENCES};
 use crate::paint::{
@@ -44,20 +44,35 @@ enum Server {
     Paint(paint::Paint),
     /// It paints nothing.
     Nothing,
-    /// It cannot apply, its object-bounding-box units on a box without
-    /// width or height, so the paint's fallback applies, as for a
-    /// reference that does not resolve.
+    /// The paint's fallback applies: the reference does not resolve, or its
+    /// object-bounding-box units are on a box without width or height.
     Unusable,
 }
 
-/// Whether a units attribute selects the object bounding box; `None` for
-/// neither keyword. O(1).
-fn in_box(value: &str) -> Option<bool> {
-    match value {
-        "objectBoundingBox" => Some(true),
-        "userSpaceOnUse" => Some(false),
-        _ => None,
+/// The `href` chain of server `node`: itself, then each template of the same
+/// sort, which `of` gives, at most [`MAX_REFERENCES`] long, ending at a
+/// cycle. O(r²) for r ≤ 32 templates.
+fn chain<'a, T>(
+    tree: &'a Tree,
+    node: usize,
+    of: impl Fn(&'a Kind) -> Option<&'a T>,
+) -> Vec<(usize, &'a T)> {
+    let mut chain = Vec::new();
+    let mut next = Some(node);
+    while let Some(at) = next
+        && chain.len() < MAX_REFERENCES
+        && chain.iter().all(|&(node, _)| node != at)
+        && let Some(server) = of(&tree.nodes[at].kind)
+    {
+        chain.push((at, server));
+        next = tree.referenced(at);
     }
+    chain
+}
+
+/// The first value `read` finds along `chain`. O(r) for r servers.
+fn first<T, V>(chain: &[(usize, &T)], read: impl Fn(&T) -> Option<V>) -> Option<V> {
+    chain.iter().find_map(|(_, server)| read(server))
 }
 
 impl Compiler<'_> {
@@ -82,21 +97,11 @@ impl Compiler<'_> {
             Paint::None => Ok(None),
             Paint::Color(value) => Ok(Some(solid(value.resolve(current, self.context)))),
             Paint::Server(id, fallback) => {
-                let target = self.tree.by_id(id).filter(|&t| {
-                    matches!(
-                        self.tree.nodes[t].kind,
-                        Kind::LinearGradient | Kind::RadialGradient | Kind::Pattern
-                    )
-                });
-                let Some(target) = target else {
-                    return Ok(fallback
-                        .as_ref()
-                        .map(|f| solid(f.resolve(current, self.context))));
-                };
-                let server = if self.tree.nodes[target].kind == Kind::Pattern {
-                    self.pattern(target, opacity, bbox, state)?
-                } else {
-                    self.gradient(target, opacity, bbox, state)?
+                let target = self.tree.target(*id);
+                let server = match target.map(|t| (t, &self.tree.nodes[t].kind)) {
+                    Some((node, Kind::Pattern(_))) => self.pattern(node, opacity, bbox, state)?,
+                    Some((node, Kind::Gradient(_))) => self.gradient(node, opacity, bbox, state)?,
+                    _ => Server::Unusable,
                 };
                 Ok(match server {
                     Server::Paint(paint) => Some(paint),
@@ -109,48 +114,8 @@ impl Compiler<'_> {
         }
     }
 
-    /// The `href` chain of server `node`: itself, then each template of a
-    /// kind in `kinds`, at most [`MAX_REFERENCES`] long, ending at a
-    /// cycle. O(r²) for r ≤ 32 templates.
-    fn chain(&self, node: usize, kinds: &[Kind]) -> Vec<usize> {
-        let mut chain = vec![node];
-        let mut at = node;
-        while chain.len() < MAX_REFERENCES {
-            let next = self.tree.nodes[at]
-                .attribute(Attr::Href)
-                .and_then(style::href)
-                .and_then(|id| self.tree.by_id(id))
-                .filter(|&t| kinds.contains(&self.tree.nodes[t].kind));
-            match next {
-                Some(next) if !chain.contains(&next) => {
-                    chain.push(next);
-                    at = next;
-                }
-                _ => break,
-            }
-        }
-        chain
-    }
-
-    /// The first value of `attr` that `read` accepts along `chain` among
-    /// elements of `kinds`, a malformed one counting as absent. O(r × (a +
-    /// l)) for values of l bytes.
-    fn chained<T>(
-        &self,
-        chain: &[usize],
-        attr: Attr,
-        kinds: &[Kind],
-        read: impl Fn(&str) -> Option<T>,
-    ) -> Option<T> {
-        chain
-            .iter()
-            .map(|&n| &self.tree.nodes[n])
-            .filter(|n| kinds.contains(&n.kind))
-            .find_map(|n| n.attribute(attr).and_then(&read))
-    }
-
-    /// The gradient `node`. O(r² + r × a + d + s) for r ≤ 32 templates, a
-    /// attributes, the stops' parent d deep, and s stops.
+    /// The gradient `node`. O(r² + d + s) for r ≤ 32 templates, the stops'
+    /// parent d deep, and s stops.
     fn gradient(
         &mut self,
         node: usize,
@@ -158,63 +123,34 @@ impl Compiler<'_> {
         bbox: Option<[f64; 4]>,
         state: &State,
     ) -> Result<Server, Error> {
-        const GRADIENTS: [Kind; 2] = [Kind::LinearGradient, Kind::RadialGradient];
         let tree = self.tree;
-        let kind = tree.nodes[node].kind;
-        let chain = self.chain(node, &GRADIENTS);
-        let own = [kind];
-        let object = self
-            .chained(&chain, Attr::GradientUnits, &GRADIENTS, in_box)
-            .unwrap_or(true);
-        let gradient_transform = self
-            .chained(
-                &chain,
-                Attr::GradientTransform,
-                &GRADIENTS,
-                units::transform,
-            )
-            .unwrap_or(IDENTITY);
-        let extend = self
-            .chained(&chain, Attr::SpreadMethod, &GRADIENTS, |v| match v {
-                "pad" => Some(Extend::Pad),
-                "reflect" => Some(Extend::Reflect),
-                "repeat" => Some(Extend::Repeat),
-                _ => None,
-            })
-            .unwrap_or(Extend::Pad);
-        // The stops of the first element of the chain that has any.
-        let stop_parent = chain.iter().copied().find(|&n| {
-            tree.nodes[n]
-                .children
-                .iter()
-                .any(|&c| tree.nodes[c].kind == Kind::Stop)
+        let chain = chain(tree, node, |kind| match kind {
+            Kind::Gradient(gradient) => Some(&**gradient),
+            _ => None,
         });
-        let Some(stop_parent) = stop_parent else {
+        let object = first(&chain, |g| g.in_box).unwrap_or(true);
+        let gradient_transform = first(&chain, |g| g.transform).unwrap_or(IDENTITY);
+        let extend = first(&chain, |g| g.spread).unwrap_or(Extend::Pad);
+        // The stops of the first element of the chain that has any.
+        let has_stops = |n| {
+            tree.children(n)
+                .any(|c| matches!(tree.nodes[c].kind, Kind::Stop(_)))
+        };
+        let Some(&(stop_parent, _)) = chain.iter().find(|&&(n, _)| has_stops(n)) else {
             return Ok(Server::Nothing);
         };
         let mut stops = Vec::new();
         let mut last = 0.0f32;
         let parent_style = self.tree_style(stop_parent);
-        for &child in &tree.nodes[stop_parent].children {
+        for child in tree.children(stop_parent) {
             let c = &tree.nodes[child];
-            if c.kind != Kind::Stop {
+            let Kind::Stop(offset) = c.kind else {
                 continue;
-            }
-            self.count_element()?;
-            let offset = match c.attribute(Attr::Offset).and_then(units::length) {
-                Some(Length {
-                    unit: units::Unit::Percent,
-                    value,
-                }) => value / 100.0,
-                Some(Length {
-                    unit: units::Unit::None,
-                    value,
-                }) => value,
-                _ => 0.0,
             };
-            let offset = (offset.clamp(0.0, 1.0) as f32).max(last);
+            self.count_element()?;
+            let offset = offset.max(last);
             last = offset;
-            let stop_style = parent_style.child(&c.style.0, self.context);
+            let stop_style = parent_style.child(&c.style, self.context);
             let mut color = stop_style
                 .stop_color
                 .resolve(stop_style.color, self.context);
@@ -238,7 +174,7 @@ impl Compiler<'_> {
                 stops.push(Stop { offset: 1.0, ..end });
             }
         }
-        self.charge(std::mem::size_of::<Stop>() * stops.len())?;
+        self.charge(size_of::<Stop>() * stops.len())?;
         let solid = |stop: &Stop| Ok(Server::Paint(paint::Paint::Solid(stop.color)));
         match stops.len() {
             0 => return Ok(Server::Nothing),
@@ -269,12 +205,14 @@ impl Compiler<'_> {
                 l.resolve(axis, state.viewport)
             }
         };
-        let given = |attr: Attr, axis: Axis| {
-            self.chained(&chain, attr, &own, units::length)
+        // A gradient's lengths come from those of its own sort alone.
+        let radial = chain[0].1.radial;
+        let given = |index: usize, axis: Axis| {
+            first(&chain, |g| g.lengths[index].filter(|_| g.radial == radial))
                 .map(|l| resolve(l, axis))
         };
-        let value = |attr: Attr, axis: Axis, percent: f64| {
-            given(attr, axis).unwrap_or_else(|| resolve(Length::percent(percent), axis))
+        let value = |index: usize, axis: Axis, percent: f64| {
+            given(index, axis).unwrap_or_else(|| resolve(Length::percent(percent), axis))
         };
         let line = ColorLine {
             stops,
@@ -282,12 +220,9 @@ impl Compiler<'_> {
             interpolation,
         };
         let last_color = line.stops[line.stops.len() - 1];
-        if kind == Kind::LinearGradient {
-            let p0 = [value(Attr::X1, Axis::X, 0.0), value(Attr::Y1, Axis::Y, 0.0)];
-            let p1 = [
-                value(Attr::X2, Axis::X, 100.0),
-                value(Attr::Y2, Axis::Y, 0.0),
-            ];
+        if !radial {
+            let p0 = [value(0, Axis::X, 0.0), value(1, Axis::Y, 0.0)];
+            let p1 = [value(2, Axis::X, 100.0), value(3, Axis::Y, 0.0)];
             if p0 == p1 {
                 return solid(&last_color);
             }
@@ -295,12 +230,12 @@ impl Compiler<'_> {
                 p0, p1, line, transform,
             ))));
         }
-        let cx = value(Attr::Cx, Axis::X, 50.0);
-        let cy = value(Attr::Cy, Axis::Y, 50.0);
-        let r = value(Attr::R, Axis::Other, 50.0);
-        let fx = given(Attr::Fx, Axis::X).unwrap_or(cx);
-        let fy = given(Attr::Fy, Axis::Y).unwrap_or(cy);
-        let fr = value(Attr::Fr, Axis::Other, 0.0);
+        let cx = value(0, Axis::X, 50.0);
+        let cy = value(1, Axis::Y, 50.0);
+        let r = value(2, Axis::Other, 50.0);
+        let fx = given(3, Axis::X).unwrap_or(cx);
+        let fy = given(4, Axis::Y).unwrap_or(cy);
+        let fr = value(5, Axis::Other, 0.0);
         if r < 0.0 || fr < 0.0 {
             return Ok(Server::Nothing);
         }
@@ -317,8 +252,8 @@ impl Compiler<'_> {
         })))
     }
 
-    /// The pattern `node`, its tile drawn at `opacity`. O(r × a) plus the
-    /// tile's compilation and drawing.
+    /// The pattern `node`, its tile drawn at `opacity`. O(r²) for r ≤ 32
+    /// templates, plus the tile's compilation and drawing.
     fn pattern(
         &mut self,
         node: usize,
@@ -326,56 +261,24 @@ impl Compiler<'_> {
         bbox: Option<[f64; 4]>,
         state: &State,
     ) -> Result<Server, Error> {
-        const PATTERNS: [Kind; 1] = [Kind::Pattern];
         let tree = self.tree;
-        let chain = self.chain(node, &PATTERNS);
-        let object = self
-            .chained(&chain, Attr::PatternUnits, &PATTERNS, in_box)
-            .unwrap_or(true);
-        let object_content = self
-            .chained(&chain, Attr::PatternContentUnits, &PATTERNS, in_box)
-            .unwrap_or(false);
-        let pattern_transform = self
-            .chained(&chain, Attr::PatternTransform, &PATTERNS, units::transform)
-            .unwrap_or(IDENTITY);
-        let view_box = self.chained(&chain, Attr::ViewBox, &PATTERNS, units::view_box);
-        let ratio = self
-            .chained(
-                &chain,
-                Attr::PreserveAspectRatio,
-                &PATTERNS,
-                units::aspect_ratio,
-            )
-            .unwrap_or_default();
-        let get = |attr: Attr| {
-            self.chained(&chain, attr, &PATTERNS, units::length)
-                .unwrap_or(Length::ZERO)
-        };
-        let (x, y, w, h) = (
-            get(Attr::X),
-            get(Attr::Y),
-            get(Attr::Width),
-            get(Attr::Height),
-        );
+        let chain = chain(tree, node, |kind| match kind {
+            Kind::Pattern(pattern) => Some(&**pattern),
+            _ => None,
+        });
+        let object = first(&chain, |p| p.in_box).unwrap_or(true);
+        let object_content = first(&chain, |p| p.content_in_box).unwrap_or(false);
+        let pattern_transform = first(&chain, |p| p.transform).unwrap_or(IDENTITY);
+        let view_box = first(&chain, |p| p.view_box);
+        let ratio = first(&chain, |p| p.ratio).unwrap_or_default();
+        let sides = std::array::from_fn(|i| {
+            first(&chain, |p: &Pattern| p.sides[i]).unwrap_or(Length::ZERO)
+        });
         let units = bbox_units(bbox);
-        let rect = if object {
-            let Some(m) = units else {
-                return Ok(Server::Unusable);
-            };
-            [
-                m[4] + x.fraction() * m[0],
-                m[5] + y.fraction() * m[3],
-                w.fraction() * m[0],
-                h.fraction() * m[3],
-            ]
-        } else {
-            [
-                x.resolve(Axis::X, state.viewport),
-                y.resolve(Axis::Y, state.viewport),
-                w.resolve(Axis::X, state.viewport),
-                h.resolve(Axis::Y, state.viewport),
-            ]
-        };
+        if object && units.is_none() {
+            return Ok(Server::Unusable);
+        }
+        let rect = region(sides, units.filter(|_| object), state.viewport);
         let [tx, ty, tw, th] = rect;
         if !(tw > 0.0 && th > 0.0 && tw.is_finite() && th.is_finite()) {
             return Ok(Server::Nothing);
@@ -392,11 +295,8 @@ impl Compiler<'_> {
             },
             None => IDENTITY,
         };
-        let children_of = chain
-            .iter()
-            .copied()
-            .find(|&n| !tree.nodes[n].children.is_empty());
-        let Some(children_of) = children_of else {
+        let mut chain = chain.iter().map(|&(n, _)| n);
+        let Some(children_of) = chain.find(|&n| tree.children(n).next().is_some()) else {
             return Ok(Server::Nothing);
         };
         let m = multiply(&state.transform, &pattern_transform);

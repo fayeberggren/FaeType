@@ -3,13 +3,14 @@
 //! ops at a transform and drawn into an RGBA picture.
 //!
 //! [`SvgDocument::parse`] reads the XML ([`crate::xml`]) and keeps the
-//! SVG elements the renderer draws or references (`tree`), their
-//! presentation attributes and `style` declarations (`style`), and their
-//! path data (`path`). [`SvgDocument::render`] resolves units,
-//! viewports, `use`, `symbol`, `switch`, transforms, shapes, strokes,
-//! paints, images, opacity, blending, clip paths, masks, and filters
-//! (`render`), and runs the ops in sRGB-encoded values, as SVG's
-//! `color-interpolation` of `sRGB` composites.
+//! SVG elements the renderer draws or references (`tree`), with their
+//! attributes' values (`element`), among them the outlines of path data
+//! (`path`), and the properties they declare (`style`).
+//! [`SvgDocument::render`] resolves units, viewports, `use`, `symbol`,
+//! `switch`, transforms, shapes, strokes, paints, images, opacity, blending,
+//! clip paths, masks, and filters (`render`), and runs the ops in
+//! sRGB-encoded values, as SVG's `color-interpolation` of `sRGB`
+//! composites.
 //!
 //! Nothing outside the document is read: a reference to another document
 //! is ignored, and an `image` draws only a `data:image/png;base64,` or
@@ -24,13 +25,14 @@
 //! them, each time a reference draws it again; references nested at most 32
 //! deep, a reference closing a cycle drawing nothing; and at most 64 MiB of
 //! compiled ops, outlines, gradient stops, and filter primitives with their
-//! inputs. Path data is kept as text and parsed where it draws. A document
-//! over a limit at parse is rejected, and a picture over one at render is
-//! abandoned with an [`Error`], drawing nothing, as are the paint
-//! pipeline's own limits; an SVG-in-OpenType document is checked against
-//! the drawn elements and segments when one of its glyphs draws, since its
-//! root is not drawn.
+//! inputs, and as many of outline commands in the document's path data and
+//! points, drawn or not. A document over a limit at parse is rejected, and a
+//! picture over one at render is abandoned with an [`Error`], drawing
+//! nothing, as are the paint pipeline's own limits; an SVG-in-OpenType
+//! document is checked against the drawn elements and segments when one of
+//! its glyphs draws, since its root is not drawn.
 
+mod element;
 mod filter;
 mod image;
 mod path;
@@ -48,9 +50,9 @@ pub(crate) use render::Spent;
 
 use crate::paint::{self, Affine, Picture, Space};
 use crate::raster::Raster;
+use element::Kind;
 use style::Context;
-use tree::{Attr, Kind, Tree};
-use units::Axis;
+use tree::Tree;
 
 /// The caps on what one document may cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +93,9 @@ pub const MAX_REFERENCES: usize = 32;
 pub const MAX_NESTING: usize = crate::xml::MAX_DEPTH;
 
 /// The bytes of ops, outlines, gradient stops, and filter primitives with
-/// their inputs one picture may compile to: 64 MiB, a template choice.
+/// their inputs one picture may compile to, and those of the outline
+/// commands one document's path data and points may come to: 64 MiB, a
+/// template choice.
 pub const MAX_COMPILED: usize = 64 << 20;
 
 /// Why a document was rejected or a picture abandoned.
@@ -162,7 +166,7 @@ impl SvgDocument {
         }
         let text = std::str::from_utf8(bytes).map_err(|_| Error::Encoding)?;
         let root = crate::xml::parse_within(text, limits.elements).map_err(Error::Xml)?;
-        let tree = Tree::build(&root, opentype).map_err(|_| Error::NotSvg)?;
+        let tree = Tree::build(&root, opentype)?;
         drop(root);
         let document = SvgDocument {
             tree,
@@ -180,22 +184,20 @@ impl SvgDocument {
     /// malformed, or not positive follows from the other by the
     /// `viewBox`'s ratio, and takes the `viewBox`'s when neither side is
     /// given; without a `viewBox`, 100 stands for its sides, which then
-    /// have no ratio. O(a) for the root's a attributes.
+    /// have no ratio. O(1).
     pub fn size(&self) -> [f64; 2] {
-        let root = &self.tree.nodes[0];
-        let view_box = root.attribute(Attr::ViewBox).and_then(units::view_box);
-        let natural = view_box.map_or([100.0; 2], |b| [b[2], b[3]]);
-        let side = |attr: Attr, axis: Axis| {
-            render::length(root, attr)
-                .map(|length| length.resolve(axis, natural))
-                .filter(|&v| v > 0.0)
+        let Kind::Svg(root) = &self.tree.nodes[0].kind else {
+            return [100.0; 2];
         };
+        let view_box = root.view_box;
+        let natural = view_box.map_or([100.0; 2], |b| [b[2], b[3]]);
+        let [.., width, height] = render::user_sides(&root.sides, natural);
         let ratio = view_box
             .filter(|b| b[2] > 0.0 && b[3] > 0.0)
             .map(|b| b[3] / b[2]);
         match (
-            side(Attr::Width, Axis::X),
-            side(Attr::Height, Axis::Y),
+            width.filter(|&v| v > 0.0),
+            height.filter(|&v| v > 0.0),
             ratio,
         ) {
             (Some(width), None, Some(ratio)) => [width, width * ratio],
@@ -277,7 +279,7 @@ impl SvgDocument {
     pub(crate) fn has_element(&self, id: &str) -> bool {
         self.tree
             .by_id(id)
-            .is_some_and(|node| is_drawable(self.tree.nodes[node].kind))
+            .is_some_and(|node| is_drawable(&self.tree.nodes[node].kind))
     }
 
     /// Draws the element with id `id` as SVG-in-OpenType draws a glyph:
@@ -359,7 +361,7 @@ impl SvgDocument {
         let Some(node) = self.tree.by_id(id) else {
             return Ok(None);
         };
-        if !is_drawable(self.tree.nodes[node].kind) {
+        if !is_drawable(&self.tree.nodes[node].kind) {
             return Ok(None);
         }
         render::check_instances(self, node)?;
@@ -431,11 +433,7 @@ fn trimmed(picture: &Picture) -> (Picture, [usize; 2]) {
     (picture, [left, top])
 }
 
-/// Whether an element of `kind` draws when rendered directly or through
-/// `use`.
-fn is_drawable(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::Svg | Kind::G | Kind::Use | Kind::Switch | Kind::A | Kind::Image | Kind::Symbol
-    ) || kind.is_shape()
+/// Whether an element of `kind` draws as a `use` of it. O(1).
+fn is_drawable(kind: &Kind) -> bool {
+    kind.draws() || matches!(kind, Kind::Symbol(_))
 }
