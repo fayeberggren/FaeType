@@ -146,7 +146,7 @@ impl Compiler<'_> {
             self.count_element()?;
             self.charge(size_of::<Step>())?;
             let n = &tree.nodes[p];
-            let style = filter_style.child(&n.style, false, self.context);
+            let style = filter_style.child(&n.style.0, self.context);
             let input_of = |attr: Attr, steps: &[Step], names: &[Option<String>]| -> Input {
                 let previous = || {
                     if steps.is_empty() {

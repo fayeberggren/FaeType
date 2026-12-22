@@ -233,7 +233,7 @@ pub(super) fn compile(
     };
     let initial = Style::initial(context);
     let node = &tree.nodes[0];
-    let style = initial.child(&node.style, false, context);
+    let style = initial.child(&node.style.0, context);
     if !transform.iter().all(|v| v.is_finite()) {
         let empty = Compiled {
             ops: Vec::new(),
@@ -349,12 +349,6 @@ fn transformable(kind: Kind) -> bool {
         kind,
         Kind::G | Kind::A | Kind::Switch | Kind::Use | Kind::Image | Kind::Svg
     ) || kind.is_shape()
-}
-
-/// Whether an element of `kind` establishes a viewport, so its initial
-/// `overflow` is hidden.
-fn hides_overflow(kind: Kind) -> bool {
-    matches!(kind, Kind::Svg | Kind::Symbol | Kind::Image | Kind::Pattern)
 }
 
 /// The `transform` attribute of `node`, the identity when absent or
@@ -616,12 +610,7 @@ impl<'a> Compiler<'a> {
         }
         let mut style = Style::initial(self.context);
         for &n in chain.iter().rev() {
-            let n = &self.tree.nodes[n];
-            style = style.child(
-                &n.style,
-                hides_overflow(n.kind) && n.parent.is_some(),
-                self.context,
-            );
+            style = style.child(&self.tree.nodes[n].style.0, self.context);
         }
         style
     }
@@ -704,7 +693,7 @@ impl<'a> Compiler<'a> {
         if self.depth >= MAX_NESTING {
             return Err(Error::Limit("element nesting"));
         }
-        let style = parent.child(&n.style, hides_overflow(kind), self.context);
+        let style = parent.child(&n.style.0, self.context);
         if !style.display {
             return Ok(None);
         }
@@ -1222,7 +1211,7 @@ impl<'a> Compiler<'a> {
             .and_then(super::style::href)
             .and_then(|id| tree.by_id(id))?;
         let t = &tree.nodes[target];
-        let target_style = style.child(&t.style, hides_overflow(t.kind), self.context);
+        let target_style = style.child(&t.style.0, self.context);
         if !target_style.display {
             return None;
         }
@@ -1268,7 +1257,7 @@ impl<'a> Compiler<'a> {
         if !super::is_drawable(c.kind) || c.kind == Kind::Symbol {
             return None;
         }
-        let child_style = style.child(&c.style, hides_overflow(c.kind), self.context);
+        let child_style = style.child(&c.style.0, self.context);
         if !child_style.display {
             return None;
         }
@@ -1676,7 +1665,7 @@ impl<'a> Compiler<'a> {
         'children: for &child in &clip_node.children {
             self.count_element()?;
             let c = &tree.nodes[child];
-            let child_style = clip_style.child(&c.style, false, self.context);
+            let child_style = clip_style.child(&c.style.0, self.context);
             if !child_style.display || !child_style.visible {
                 continue;
             }
@@ -1694,7 +1683,7 @@ impl<'a> Compiler<'a> {
                     else {
                         continue;
                     };
-                    let target_style = child_style.child(&tree.nodes[t].style, false, self.context);
+                    let target_style = child_style.child(&tree.nodes[t].style.0, self.context);
                     if !target_style.display || !target_style.visible {
                         continue;
                     }

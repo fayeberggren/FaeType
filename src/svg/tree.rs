@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use super::path;
-use super::style::Declarations;
+use super::style::{Declarations, Property};
 use crate::outline::Command;
 use crate::xml;
 
@@ -414,6 +414,13 @@ impl Tree {
             data: String::new(),
             segments: 0,
         };
+        // A viewport clips its overflow unless it says otherwise, but for the
+        // root's (SVG 2, "User Agent Stylesheet").
+        if parent.is_some()
+            && matches!(kind, Kind::Svg | Kind::Symbol | Kind::Image | Kind::Pattern)
+        {
+            node.style.set(Property::overflow_visible(Some(false)));
+        }
         let mut style = None;
         let mut xlink_href = None;
         for attribute in &element.attributes {

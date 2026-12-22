@@ -2,7 +2,7 @@
 //! rendering of each feature against hand-computed pixels, the subset the
 //! design leaves out, embedded images, and the limits.
 
-use super::style::{self, ColorValue, Declarations, Declared, FilterValue, Literal, Paint};
+use super::style::{self, ColorValue, Declarations, FilterValue, Literal, Paint, Property};
 use super::*;
 use crate::bitmap::tests::{jpeg_gray, jpeg_gray_of, png, solid};
 use crate::compress::crc32;
@@ -474,16 +474,14 @@ fn styles_match_names_and_keywords_in_either_case() {
         assert_ne!(declared(lower), Declarations::default(), "{lower}");
         assert_eq!(declared(&upper), declared(lower), "{upper}");
     }
+    let urls = FilterValue::Urls(vec!["a".into(), "B".into()]);
     assert_eq!(
-        declared("filter:URL(#a) Url(#B)").filter,
-        Some(Declared::Value(FilterValue::Urls(vec![
-            "a".into(),
-            "B".into()
-        ])))
-    );
-    assert_eq!(
-        declared("fill:Context-Fill").fill,
-        Some(Declared::Value(Paint::None))
+        declared("filter:none; fill:Context-Fill; filter:URL(#a) Url(#B)").0,
+        [
+            Property::filter(Some(urls)),
+            Property::fill(Some(Paint::None))
+        ],
+        "each property once"
     );
     // Attribute names are XML's, which do not fold.
     let p = draw(&doc(r#"<path d="M0 0h20v20H0z" FILL="red"/>"#), 20, 20);
@@ -1907,10 +1905,10 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
         opentype: false,
         reads_foreground: Default::default(),
     };
-    let mut declared = style::Declarations::default();
-    assert!(declared.declare("stroke-dasharray", &lengths, false));
-    let parent = style::Style::initial(&context).child(&declared, false, &context);
-    let child = parent.child(&style::Declarations::default(), false, &context);
+    let mut declared = Declarations::default();
+    declared.declare("stroke-dasharray", &lengths, false);
+    let parent = style::Style::initial(&context).child(&declared.0, &context);
+    let child = parent.child(&[], &context);
     let (Some(a), Some(b)) = (&parent.stroke_dasharray, &child.stroke_dasharray) else {
         panic!("no dash array");
     };

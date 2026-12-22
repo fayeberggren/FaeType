@@ -214,7 +214,7 @@ impl Compiler<'_> {
             };
             let offset = (offset.clamp(0.0, 1.0) as f32).max(last);
             last = offset;
-            let stop_style = parent_style.child(&c.style, false, self.context);
+            let stop_style = parent_style.child(&c.style.0, self.context);
             let mut color = stop_style
                 .stop_color
                 .resolve(stop_style.color, self.context);

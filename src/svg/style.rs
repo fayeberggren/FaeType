@@ -30,6 +30,7 @@ use crate::paint::{Color, MaskKind, Mode, Space};
 use crate::raster::FillRule;
 use crate::stroke::{Cap, Join};
 use std::cell::Cell;
+use std::mem::discriminant;
 use std::sync::Arc;
 
 const BLACK: Color = [0.0, 0.0, 0.0, 1.0];
@@ -90,209 +91,194 @@ pub(super) enum FilterValue {
     Functions,
 }
 
-/// A property's declared value.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Declared<T> {
-    Value(T),
-    Inherit,
+/// What `$start` names of a property's parent's value and its initial one.
+macro_rules! start {
+    (inherited, $parent:expr, $initial:expr) => {
+        $parent
+    };
+    (own, $parent:expr, $initial:expr) => {
+        $initial
+    };
 }
 
-/// The declared properties of an element.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Declarations {
-    pub fill: Option<Declared<Paint>>,
-    pub fill_opacity: Option<Declared<f32>>,
-    pub fill_rule: Option<Declared<FillRule>>,
-    pub stroke: Option<Declared<Paint>>,
-    pub stroke_opacity: Option<Declared<f32>>,
-    pub stroke_width: Option<Declared<Length>>,
-    pub stroke_linecap: Option<Declared<Cap>>,
-    pub stroke_linejoin: Option<Declared<Join>>,
-    pub stroke_miterlimit: Option<Declared<f32>>,
-    pub stroke_dasharray: Option<Declared<Option<Arc<[Length]>>>>,
-    pub stroke_dashoffset: Option<Declared<Length>>,
-    pub clip_rule: Option<Declared<FillRule>>,
-    pub color: Option<Declared<ColorValue>>,
-    pub color_interpolation: Option<Declared<Space>>,
-    pub color_interpolation_filters: Option<Declared<Space>>,
-    pub visibility: Option<Declared<bool>>,
-    pub opacity: Option<Declared<f32>>,
-    pub stop_color: Option<Declared<ColorValue>>,
-    pub stop_opacity: Option<Declared<f32>>,
-    pub flood_color: Option<Declared<ColorValue>>,
-    pub flood_opacity: Option<Declared<f32>>,
-    pub clip_path: Option<Declared<Option<String>>>,
-    pub mask: Option<Declared<Option<String>>>,
-    pub filter: Option<Declared<FilterValue>>,
-    pub display: Option<Declared<bool>>,
-    pub mix_blend_mode: Option<Declared<Mode>>,
-    pub isolation: Option<Declared<bool>>,
-    pub mask_type: Option<Declared<MaskKind>>,
-    pub non_scaling_stroke: Option<Declared<bool>>,
-    pub overflow_visible: Option<Declared<bool>>,
+/// The properties beside `color`, one a row: the name, the field of
+/// [`Style`] and variant of [`Property`] it has, its type and initial value,
+/// whether an element that does not declare it takes its parent's value
+/// (`inherited`) or the initial one (`own`), and what reads its value, the
+/// second argument being whether the document is an SVG-in-OpenType one.
+macro_rules! properties {
+    ($($name:literal $field:ident: $type:ty = $initial:expr, $start:ident, $read:expr;)*) => {
+        /// A property an element declares, `None` for `inherit`.
+        #[derive(Clone, Debug, PartialEq)]
+        #[allow(non_camel_case_types)]
+        pub(super) enum Property {
+            color(Option<ColorValue>),
+            $($field(Option<$type>),)*
+        }
+
+        impl Property {
+            /// The declaration of property `name` as `value`, `None` for an
+            /// unknown one or a value that does not parse. O(l).
+            fn read(name: &str, value: &str, opentype: bool) -> Option<Property> {
+                let value = value.trim();
+                let inherit = value.eq_ignore_ascii_case("inherit");
+                match name {
+                    "color" if inherit => Some(Property::color(None)),
+                    // `currentColor` in `color` is the parent's: inherit.
+                    "color" => color(value, opentype)
+                        .map(|v| Property::color(Some(v).filter(|v| *v != Literal::Current.into()))),
+                    $($name if inherit => Some(Property::$field(None)),
+                    $name => {
+                        let read: fn(&str, bool) -> Option<$type> = $read;
+                        read(value, opentype).map(|v| Property::$field(Some(v)))
+                    })*
+                    _ => None,
+                }
+            }
+        }
+
+        /// An element's computed style.
+        #[derive(Clone, Debug, PartialEq)]
+        pub(super) struct Style {
+            /// The resolved `color`.
+            pub color: Color,
+            $(pub $field: $type,)*
+        }
+
+        impl Style {
+            /// The style of the root's parent: every initial value, `color`
+            /// being the context's foreground. O(1).
+            pub fn initial(context: &Context) -> Style {
+                Style {
+                    color: context.foreground,
+                    $($field: $initial,)*
+                }
+            }
+
+            /// The computed style of an element that declares `declared` and
+            /// whose parent's computed style is `self`. O(1), for the most
+            /// properties there are.
+            pub fn child(&self, declared: &[Property], context: &Context) -> Style {
+                let mut style = Style {
+                    color: self.color,
+                    $($field: start!($start, self.$field.clone(), $initial),)*
+                };
+                for property in declared.iter().filter(|p| !p.unset(context)) {
+                    match property {
+                        Property::color(Some(v)) => style.color = v.resolve(self.color, context),
+                        Property::color(None) => {}
+                        $(Property::$field(v) => {
+                            style.$field = v.clone().unwrap_or_else(|| self.$field.clone());
+                        })*
+                    }
+                }
+                style
+            }
+        }
+    };
 }
 
-/// The value as declared, `inherit` or one `parse` accepts; `None` when
-/// it does not parse. O(l).
-fn declared<T>(value: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Declared<T>> {
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("inherit") {
-        return Some(Declared::Inherit);
+properties! {
+    "fill" fill: Paint = Paint::Color(Literal::Rgba(BLACK).into()), inherited, paint;
+    "fill-opacity" fill_opacity: f32 = 1.0, inherited, |v, _| opacity(v);
+    "fill-rule" fill_rule: FillRule = FillRule::NonZero, inherited, |v, _| fill_rule(v);
+    "stroke" stroke: Paint = Paint::None, inherited, paint;
+    "stroke-opacity" stroke_opacity: f32 = 1.0, inherited, |v, _| opacity(v);
+    "stroke-width" stroke_width: Length = Length::user(1.0), inherited,
+        |v, _| units::length(v).filter(|l| l.value >= 0.0);
+    "stroke-linecap" stroke_linecap: Cap = Cap::Butt, inherited,
+        |v, _| keyword(v, &[("butt", Cap::Butt), ("round", Cap::Round), ("square", Cap::Square)]);
+    // SVG 2's `miter-clip` and `arcs` fall back to miter.
+    "stroke-linejoin" stroke_linejoin: Join = Join::Miter, inherited, |v, _| keyword(v, &[
+        ("miter", Join::Miter),
+        ("miter-clip", Join::Miter),
+        ("arcs", Join::Miter),
+        ("round", Join::Round),
+        ("bevel", Join::Bevel),
+    ]);
+    "stroke-miterlimit" stroke_miterlimit: f32 = 4.0, inherited,
+        |v, _| units::number(v).filter(|&n| n >= 0.0).map(|n| n as f32);
+    "stroke-dasharray" stroke_dasharray: Option<Arc<[Length]>> = None, inherited,
+        |v, _| dasharray(v);
+    "stroke-dashoffset" stroke_dashoffset: Length = Length::ZERO, inherited,
+        |v, _| units::length(v);
+    "clip-rule" clip_rule: FillRule = FillRule::NonZero, inherited, |v, _| fill_rule(v);
+    "color-interpolation" color_interpolation: Space = Space::Srgb, inherited, |v, _| keyword(v, &[
+        ("srgb", Space::Srgb),
+        ("auto", Space::Srgb),
+        ("linearrgb", Space::Linear),
+    ]);
+    "color-interpolation-filters" color_interpolation_filters: Space = Space::Linear, inherited,
+        |v, _| keyword(v, &[
+            ("srgb", Space::Srgb),
+            ("auto", Space::Linear),
+            ("linearrgb", Space::Linear),
+        ]);
+    "visibility" visible: bool = true, inherited,
+        |v, _| keyword(v, &[("visible", true), ("hidden", false), ("collapse", false)]);
+    "opacity" opacity: f32 = 1.0, own, |v, _| opacity(v);
+    "stop-color" stop_color: ColorValue = Literal::Rgba(BLACK).into(), own, color;
+    "stop-opacity" stop_opacity: f32 = 1.0, own, |v, _| opacity(v);
+    "flood-color" flood_color: ColorValue = Literal::Rgba(BLACK).into(), own, color;
+    "flood-opacity" flood_opacity: f32 = 1.0, own, |v, _| opacity(v);
+    "clip-path" clip_path: Option<String> = None, own, |v, _| reference(v);
+    "mask" mask: Option<String> = None, own, |v, _| reference(v);
+    "filter" filter: FilterValue = FilterValue::None, own, |v, _| filter(v);
+    "display" display: bool = true, own, |v, _| display(&v.to_ascii_lowercase());
+    "mix-blend-mode" mix_blend_mode: Mode = Mode::SourceOver, own,
+        |v, _| blend_mode(&v.to_ascii_lowercase());
+    "isolation" isolation: bool = false, own,
+        |v, _| keyword(v, &[("auto", false), ("isolate", true)]);
+    "mask-type" mask_type: MaskKind = MaskKind::Luminance, own,
+        |v, _| keyword(v, &[("luminance", MaskKind::Luminance), ("alpha", MaskKind::Alpha)]);
+    "vector-effect" non_scaling_stroke: bool = false, own,
+        |v, _| keyword(v, &[("none", false), ("non-scaling-stroke", true)]);
+    "overflow" overflow_visible: bool = true, own, |v, _| keyword(v, &[
+        ("visible", true),
+        ("auto", true),
+        ("hidden", false),
+        ("scroll", false),
+        ("clip", false),
+    ]);
+}
+
+impl Property {
+    /// Whether it is a colour of which no `var()` resolves and none has a
+    /// fallback, which makes its declaration unset. O(1).
+    fn unset(&self, context: &Context) -> bool {
+        match self {
+            Property::color(Some(v))
+            | Property::fill(Some(Paint::Color(v)))
+            | Property::stroke(Some(Paint::Color(v)))
+            | Property::stop_color(Some(v))
+            | Property::flood_color(Some(v)) => v.literal.is_none() && v.entry(context).is_none(),
+            _ => false,
+        }
     }
-    parse(value).map(Declared::Value)
 }
 
-/// `read`, which matches lower-case keywords, over a value in either case.
-/// O(l).
-fn keyword<T>(read: impl FnOnce(&str) -> Option<T>) -> impl FnOnce(&str) -> Option<T> {
-    move |value| read(&value.to_ascii_lowercase())
-}
-
-/// What follows `prefix`, in either case, at the start of `value`. O(1).
-fn after<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    let (start, rest) = value.split_at_checked(prefix.len())?;
-    start.eq_ignore_ascii_case(prefix).then_some(rest)
-}
+/// The properties an element declares, each once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Declarations(pub Vec<Property>);
 
 impl Declarations {
-    /// Records `name: value`, ignoring an unknown property or a value
-    /// that does not parse; `opentype` reads `var(--colorN)` as palette
-    /// entry N. Whether `name` is a property of the list. O(l).
-    pub fn declare(&mut self, name: &str, value: &str, opentype: bool) -> bool {
-        let color = |v: &str| color(v, opentype);
-        let paint = |v: &str| paint(v, opentype);
-        macro_rules! set {
-            ($field:ident, $parse:expr) => {{
-                if let Some(v) = declared(value, $parse) {
-                    self.$field = Some(v);
-                }
-            }};
+    /// Records `property` in place of an earlier declaration of it. O(1),
+    /// for the most properties there are.
+    pub fn set(&mut self, property: Property) {
+        let same = |p: &&mut Property| discriminant::<Property>(p) == discriminant(&property);
+        match self.0.iter_mut().find(same) {
+            Some(earlier) => *earlier = property,
+            None => self.0.push(property),
         }
-        match name {
-            "fill" => set!(fill, paint),
-            "fill-opacity" => set!(fill_opacity, opacity),
-            "fill-rule" => set!(fill_rule, keyword(fill_rule)),
-            "stroke" => set!(stroke, paint),
-            "stroke-opacity" => set!(stroke_opacity, opacity),
-            "stroke-width" => set!(stroke_width, |v| units::length(v)
-                .filter(|l| l.value >= 0.0)),
-            "stroke-linecap" => set!(
-                stroke_linecap,
-                keyword(|v| match v {
-                    "butt" => Some(Cap::Butt),
-                    "round" => Some(Cap::Round),
-                    "square" => Some(Cap::Square),
-                    _ => None,
-                })
-            ),
-            "stroke-linejoin" => set!(
-                stroke_linejoin,
-                keyword(|v| match v {
-                    // SVG 2's `miter-clip` and `arcs` fall back to miter.
-                    "miter" | "miter-clip" | "arcs" => Some(Join::Miter),
-                    "round" => Some(Join::Round),
-                    "bevel" => Some(Join::Bevel),
-                    _ => None,
-                })
-            ),
-            "stroke-miterlimit" => set!(stroke_miterlimit, |v| units::number(v)
-                .filter(|&n| n >= 0.0)
-                .map(|n| n as f32)),
-            "stroke-dasharray" => set!(stroke_dasharray, dasharray),
-            "stroke-dashoffset" => set!(stroke_dashoffset, units::length),
-            "clip-rule" => set!(clip_rule, keyword(fill_rule)),
-            "color" => {
-                // `currentColor` in `color` is the parent's: inherit.
-                match declared(value, color) {
-                    Some(Declared::Value(v)) if v == Literal::Current.into() => {
-                        self.color = Some(Declared::Inherit);
-                    }
-                    Some(v) => self.color = Some(v),
-                    None => {}
-                }
-            }
-            "color-interpolation" => set!(
-                color_interpolation,
-                keyword(|v| match v {
-                    "srgb" | "auto" => Some(Space::Srgb),
-                    "linearrgb" => Some(Space::Linear),
-                    _ => None,
-                })
-            ),
-            "color-interpolation-filters" => {
-                set!(
-                    color_interpolation_filters,
-                    keyword(|v| match v {
-                        "srgb" => Some(Space::Srgb),
-                        "linearrgb" | "auto" => Some(Space::Linear),
-                        _ => None,
-                    })
-                )
-            }
-            "visibility" => set!(
-                visibility,
-                keyword(|v| match v {
-                    "visible" => Some(true),
-                    "hidden" | "collapse" => Some(false),
-                    _ => None,
-                })
-            ),
-            "opacity" => set!(opacity, opacity),
-            "stop-color" => set!(stop_color, color),
-            "stop-opacity" => set!(stop_opacity, opacity),
-            "flood-color" => set!(flood_color, color),
-            "flood-opacity" => set!(flood_opacity, opacity),
-            "clip-path" => set!(clip_path, reference),
-            "mask" => set!(mask, reference),
-            "filter" => set!(filter, filter),
-            "display" => set!(
-                display,
-                keyword(|v| match v {
-                    "none" => Some(false),
-                    "inline" | "block" | "inline-block" | "list-item" | "run-in" | "compact"
-                    | "marker" | "table" | "inline-table" | "table-row-group"
-                    | "table-header-group" | "table-footer-group" | "table-row"
-                    | "table-column-group" | "table-column" | "table-cell" | "table-caption"
-                    | "flex" | "inline-flex" | "grid" | "inline-grid" | "contents" => Some(true),
-                    _ => None,
-                })
-            ),
-            "mix-blend-mode" => set!(mix_blend_mode, keyword(blend_mode)),
-            "isolation" => set!(
-                isolation,
-                keyword(|v| match v {
-                    "auto" => Some(false),
-                    "isolate" => Some(true),
-                    _ => None,
-                })
-            ),
-            "mask-type" => set!(
-                mask_type,
-                keyword(|v| match v {
-                    "luminance" => Some(MaskKind::Luminance),
-                    "alpha" => Some(MaskKind::Alpha),
-                    _ => None,
-                })
-            ),
-            "vector-effect" => set!(
-                non_scaling_stroke,
-                keyword(|v| match v {
-                    "none" => Some(false),
-                    "non-scaling-stroke" => Some(true),
-                    _ => None,
-                })
-            ),
-            "overflow" => set!(
-                overflow_visible,
-                keyword(|v| match v {
-                    "visible" | "auto" => Some(true),
-                    "hidden" | "scroll" | "clip" => Some(false),
-                    _ => None,
-                })
-            ),
-            _ => return false,
+    }
+
+    /// Records `name: value`, ignoring an unknown property or a value that
+    /// does not parse; `opentype` reads `var(--colorN)` as palette entry N.
+    /// O(l).
+    pub fn declare(&mut self, name: &str, value: &str, opentype: bool) {
+        if let Some(property) = Property::read(name, value, opentype) {
+            self.set(property);
         }
-        true
     }
 
     /// Records the declarations of a `style` attribute, of two of one
@@ -317,6 +303,19 @@ impl Declarations {
             }
         }
     }
+}
+
+/// The value of keyword `value` in `words`, in either case. O(l) for l
+/// bytes of words.
+fn keyword<T: Copy>(value: &str, words: &[(&str, T)]) -> Option<T> {
+    let word = words.iter().find(|(w, _)| w.eq_ignore_ascii_case(value));
+    word.map(|(_, value)| *value)
+}
+
+/// What follows `prefix`, in either case, at the start of `value`. O(1).
+fn after<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let (start, rest) = value.split_at_checked(prefix.len())?;
+    start.eq_ignore_ascii_case(prefix).then_some(rest)
 }
 
 /// The declarations of a `style` value, split at semicolons outside
@@ -377,10 +376,24 @@ fn opacity(value: &str) -> Option<f32> {
     Some(v.clamp(0.0, 1.0) as f32)
 }
 
+/// A `fill-rule` or `clip-rule`. O(1).
 fn fill_rule(value: &str) -> Option<FillRule> {
+    let words = [
+        ("nonzero", FillRule::NonZero),
+        ("evenodd", FillRule::EvenOdd),
+    ];
+    keyword(value, &words)
+}
+
+/// Whether a lower-case `display` draws the element. O(1).
+fn display(value: &str) -> Option<bool> {
     match value {
-        "nonzero" => Some(FillRule::NonZero),
-        "evenodd" => Some(FillRule::EvenOdd),
+        "none" => Some(false),
+        "inline" | "block" | "inline-block" | "list-item" | "run-in" | "compact" | "marker"
+        | "table" | "inline-table" | "table-row-group" | "table-header-group"
+        | "table-footer-group" | "table-row" | "table-column-group" | "table-column"
+        | "table-cell" | "table-caption" | "flex" | "inline-flex" | "grid" | "inline-grid"
+        | "contents" => Some(true),
         _ => None,
     }
 }
@@ -398,7 +411,7 @@ fn dasharray(value: &str) -> Option<Option<Arc<[Length]>>> {
     Some(Some(lengths.into()))
 }
 
-/// A mix-blend-mode keyword. O(1).
+/// A lower-case `mix-blend-mode`. O(1).
 pub(super) fn blend_mode(value: &str) -> Option<Mode> {
     Some(match value {
         "normal" => Mode::SourceOver,
@@ -903,12 +916,6 @@ impl ColorValue {
         entries.find_map(|&entry| palette.get(usize::from(entry)).copied().flatten())
     }
 
-    /// Whether no `var()` of it resolves and none has a fallback, which
-    /// makes its declaration unset. O(1).
-    fn unset(&self, context: &Context) -> bool {
-        self.literal.is_none() && self.entry(context).is_none()
-    }
-
     /// The colour as straight sRGB-encoded RGBA, `current` standing for
     /// `currentColor`, which the context records when it is the text
     /// colour. O(1).
@@ -925,152 +932,6 @@ impl ColorValue {
                 current
             }
             None => BLACK,
-        }
-    }
-}
-
-/// An element's computed style.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Style {
-    pub fill: Paint,
-    pub fill_opacity: f32,
-    pub fill_rule: FillRule,
-    pub stroke: Paint,
-    pub stroke_opacity: f32,
-    pub stroke_width: Length,
-    pub stroke_linecap: Cap,
-    pub stroke_linejoin: Join,
-    pub stroke_miterlimit: f32,
-    pub stroke_dasharray: Option<Arc<[Length]>>,
-    pub stroke_dashoffset: Length,
-    pub clip_rule: FillRule,
-    /// The resolved `color`.
-    pub color: Color,
-    pub color_interpolation: Space,
-    pub color_interpolation_filters: Space,
-    pub visible: bool,
-    pub opacity: f32,
-    pub stop_color: ColorValue,
-    pub stop_opacity: f32,
-    pub flood_color: ColorValue,
-    pub flood_opacity: f32,
-    pub clip_path: Option<String>,
-    pub mask: Option<String>,
-    pub filter: FilterValue,
-    pub display: bool,
-    pub mix_blend_mode: Mode,
-    pub isolation: bool,
-    pub mask_type: MaskKind,
-    pub non_scaling_stroke: bool,
-    pub overflow_visible: bool,
-}
-
-impl Style {
-    /// The style of the root's parent: every initial value, `color` being
-    /// the context's foreground.
-    pub fn initial(context: &Context) -> Style {
-        Style {
-            fill: Paint::Color(Literal::Rgba(BLACK).into()),
-            fill_opacity: 1.0,
-            fill_rule: FillRule::NonZero,
-            stroke: Paint::None,
-            stroke_opacity: 1.0,
-            stroke_width: Length::user(1.0),
-            stroke_linecap: Cap::Butt,
-            stroke_linejoin: Join::Miter,
-            stroke_miterlimit: 4.0,
-            stroke_dasharray: None,
-            stroke_dashoffset: Length::ZERO,
-            clip_rule: FillRule::NonZero,
-            color: context.foreground,
-            color_interpolation: Space::Srgb,
-            color_interpolation_filters: Space::Linear,
-            visible: true,
-            opacity: 1.0,
-            stop_color: Literal::Rgba(BLACK).into(),
-            stop_opacity: 1.0,
-            flood_color: Literal::Rgba(BLACK).into(),
-            flood_opacity: 1.0,
-            clip_path: None,
-            mask: None,
-            filter: FilterValue::None,
-            display: true,
-            mix_blend_mode: Mode::SourceOver,
-            isolation: false,
-            mask_type: MaskKind::Luminance,
-            non_scaling_stroke: false,
-            overflow_visible: true,
-        }
-    }
-
-    /// The computed style of an element with `declared` properties whose
-    /// parent's computed style is `self`; its initial `overflow` is hidden
-    /// when `hides_overflow`, as for viewport-establishing elements.
-    /// O(declared values).
-    pub fn child(&self, declared: &Declarations, hides_overflow: bool, context: &Context) -> Style {
-        let initial = Style::initial(context);
-        macro_rules! inherited {
-            ($field:ident) => {
-                match &declared.$field {
-                    Some(Declared::Value(v)) => v.clone(),
-                    Some(Declared::Inherit) | None => self.$field.clone(),
-                }
-            };
-        }
-        macro_rules! own {
-            ($field:ident, $initial:expr) => {
-                match &declared.$field {
-                    Some(Declared::Value(v)) => v.clone(),
-                    Some(Declared::Inherit) => self.$field.clone(),
-                    None => $initial,
-                }
-            };
-        }
-        let color = match &declared.color {
-            Some(Declared::Value(v)) if !v.unset(context) => v.resolve(self.color, context),
-            _ => self.color,
-        };
-        // A paint of an unresolved var() without a fallback is unset:
-        // inherited.
-        let paint = |declared: &Option<Declared<Paint>>, parent: &Paint| match declared {
-            Some(Declared::Value(Paint::Color(v))) if v.unset(context) => parent.clone(),
-            Some(Declared::Value(v)) => v.clone(),
-            Some(Declared::Inherit) | None => parent.clone(),
-        };
-        Style {
-            fill: paint(&declared.fill, &self.fill),
-            fill_opacity: inherited!(fill_opacity),
-            fill_rule: inherited!(fill_rule),
-            stroke: paint(&declared.stroke, &self.stroke),
-            stroke_opacity: inherited!(stroke_opacity),
-            stroke_width: inherited!(stroke_width),
-            stroke_linecap: inherited!(stroke_linecap),
-            stroke_linejoin: inherited!(stroke_linejoin),
-            stroke_miterlimit: inherited!(stroke_miterlimit),
-            stroke_dasharray: inherited!(stroke_dasharray),
-            stroke_dashoffset: inherited!(stroke_dashoffset),
-            clip_rule: inherited!(clip_rule),
-            color,
-            color_interpolation: inherited!(color_interpolation),
-            color_interpolation_filters: inherited!(color_interpolation_filters),
-            visible: match &declared.visibility {
-                Some(Declared::Value(v)) => *v,
-                _ => self.visible,
-            },
-            opacity: own!(opacity, initial.opacity),
-            stop_color: own!(stop_color, initial.stop_color),
-            stop_opacity: own!(stop_opacity, initial.stop_opacity),
-            flood_color: own!(flood_color, initial.flood_color),
-            flood_opacity: own!(flood_opacity, initial.flood_opacity),
-            clip_path: own!(clip_path, None),
-            mask: own!(mask, None),
-            filter: own!(filter, FilterValue::None),
-            display: own!(display, true),
-            mix_blend_mode: own!(mix_blend_mode, Mode::SourceOver),
-            isolation: own!(isolation, false),
-            mask_type: own!(mask_type, MaskKind::Luminance),
-            non_scaling_stroke: own!(non_scaling_stroke, false),
-            overflow_visible: own!(overflow_visible, !hides_overflow),
         }
     }
 }
