@@ -1739,18 +1739,34 @@ fn selectfont_filters_paths_and_faces() {
     let report = collection.report();
     // ugly/drop.ttf, uglier/, and face.otf by glob; three faces by pattern.
     assert_eq!((report.walk.rejected, report.rejected_faces), (3, 3));
-    // A relative glob is anchored at the current directory, as
-    // Fontconfig does it.
-    let config = Config::parse(
-        &conf("<selectfont><rejectfont><glob>*.pcf</glob></rejectfont></selectfont>"),
-        &root.path().join("x.conf"),
-        &environment(root.path()),
-    );
+}
+
+/// A path each glob rejects and one it keeps, as Fontconfig 2.18.4 does.
+#[test]
+fn takes_globs_as_written_unless_they_start_with_dots() {
     let cwd = std::env::current_dir().unwrap();
-    assert_eq!(
-        config.select.reject_globs,
-        [cwd.join("*.pcf").to_string_lossy().into_owned()]
-    );
+    let beside = |path: &str| cwd.parent().unwrap().join(path);
+    let far = |path: &str| Path::new("/far").join(path);
+    for (glob, rejected, kept) in [
+        ("*.pcf.gz", far("a/b.pcf.gz"), far("a/b.pcf")),
+        ("*/Adwaita*", far("Adwaita/a.ttf"), far("a/b.ttf")),
+        ("./*.ttf", far("a.ttf"), far("a.otf")),
+        ("x/../*.ttf", far("a.ttf"), far("a.otf")),
+        ("*/x/../b/*", far("b/a.ttf"), far("x/a.ttf")),
+        ("/far//./a.ttf", far("a.ttf"), far("b.ttf")),
+        ("../*.ttf", beside("a.ttf"), far("a.ttf")),
+        ("a.ttf", "a.ttf".into(), cwd.join("a.ttf")),
+    ] {
+        let config = Config::parse(
+            &conf(&format!(
+                "<selectfont><rejectfont><glob>{glob}</glob></rejectfont></selectfont>"
+            )),
+            Path::new("/etc/fonts/x.conf"),
+            &environment(Path::new("/")),
+        );
+        assert!(!config.select.accepts_path(&rejected), "{glob}");
+        assert!(config.select.accepts_path(&kept), "{glob}");
+    }
 }
 
 #[test]

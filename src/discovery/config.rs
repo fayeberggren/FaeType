@@ -120,16 +120,21 @@ impl Config {
     }
 }
 
-/// `path` made absolute against the current directory and cleaned of `.`
-/// and `..` components lexically, as Fontconfig cleans one. O(length).
+/// `path` made absolute against the current directory, and [`clean`].
+/// O(length).
 pub(crate) fn absolute(path: &Path) -> PathBuf {
     let cwd = || std::env::current_dir().ok();
-    let joined = match path.is_relative().then(cwd).flatten() {
-        Some(cwd) => cwd.join(path),
-        None => path.to_owned(),
-    };
+    match path.is_relative().then(cwd).flatten() {
+        Some(cwd) => clean(&cwd.join(path)),
+        None => clean(path),
+    }
+}
+
+/// `path` without `.` and `..` components, taken out lexically, as
+/// Fontconfig cleans one. O(length).
+fn clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for component in joined.components() {
+    for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -643,17 +648,22 @@ impl Loader<'_> {
             for selector in list.elements() {
                 match selector.name.as_str() {
                     "glob" => {
-                        // As Fontconfig takes it: `~` expanded, then made
-                        // absolute against the current directory and
-                        // cleaned, so a relative glob such as `*.pcf.gz`
-                        // matches only below that directory.
+                        // As Fontconfig takes it: `~` expanded, then
+                        // cleaned. A path matches a glob whole, so
+                        // `*.pcf.gz` matches in every directory, and only
+                        // a glob that starts with `..` is relative to the
+                        // current one.
                         let content = text(selector);
                         let Some(glob) =
                             expand_home(content.trim(), self.environment.home.as_deref())
                         else {
                             continue;
                         };
-                        let glob = absolute(&glob).to_string_lossy().into_owned();
+                        let glob = match glob.starts_with("..") {
+                            true => absolute(&glob),
+                            false => clean(&glob),
+                        };
+                        let glob = glob.to_string_lossy().into_owned();
                         let select = &mut self.config.select;
                         match accept {
                             true => select.accept_globs.push(glob),
