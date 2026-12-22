@@ -118,11 +118,19 @@ impl Shaper {
         }
     }
 
+    /// Whether the shaper kerns by the `kern` table and places marks by
+    /// their combining classes where `GPOS` does not, as HarfBuzz's
+    /// shaper of the same scripts does.
     pub fn fallback_position(self) -> bool {
-        !matches!(
-            self,
-            Shaper::Khmer | Shaper::Myanmar | Shaper::Thai | Shaper::Dumber
-        )
+        match self {
+            Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Hangul => true,
+            Shaper::Indic
+            | Shaper::Khmer
+            | Shaper::Myanmar
+            | Shaper::Thai
+            | Shaper::Universal
+            | Shaper::Dumber => false,
+        }
     }
 }
 
@@ -685,19 +693,12 @@ pub fn build(
     // `morx` applies only to faces without `GSUB`, which FæType prefers
     // (`docs/design.md`, Tables).
     let apply_morx = layout.morx.is_some();
-    let categorized = categorize(key.script, chosen_script[GSUB]);
-    let complex = complex_shaper(key.script, chosen_script[GSUB]);
     // Mark zeroing and fallback positioning follow the script's own
-    // shaper, even when `morx` replaces it; of the complex shapers, the
-    // Arabic and Hebrew ones position marks by fallback and kern by the
-    // `kern` table, as HarfBuzz's do.
+    // shaper, even when `morx` replaces it, as in HarfBuzz.
+    let categorized = categorize(key.script, chosen_script[GSUB]);
     let script_zero_marks = categorized.zero_marks() != ZeroMarks::None;
-    let script_fallback_position = if complex {
-        matches!(key.script, Script::Arabic | Script::Syriac | Script::Hebrew)
-    } else {
-        categorized.fallback_position()
-    };
-    let shaper = if apply_morx && (categorized != Shaper::Default || complex) {
+    let script_fallback_position = categorized.fallback_position();
+    let shaper = if apply_morx && categorized != Shaper::Default {
         Shaper::Dumber
     } else {
         categorized
