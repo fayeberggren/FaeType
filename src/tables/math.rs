@@ -194,91 +194,6 @@ fn subtable(base: &[u8], at: usize) -> Option<&[u8]> {
     }
 }
 
-/// A coverage table, its format and count read once for every lookup.
-#[derive(Clone, Copy, Debug)]
-struct Coverage<'a> {
-    /// The table from its first glyph or range, past its format and count.
-    entries: &'a [u8],
-    count: u16,
-    /// Whether it lists ranges (format 2) rather than glyphs (format 1).
-    ranges: bool,
-}
-
-impl<'a> Coverage<'a> {
-    /// The coverage table `data`, `None` in a format other than 1 and 2 or
-    /// without a count, when it covers no glyph. O(1).
-    fn new(data: &'a [u8]) -> Option<Coverage<'a>> {
-        let ranges = match word(data, 0)? {
-            1 => false,
-            2 => true,
-            _ => return None,
-        };
-        Some(Coverage {
-            count: word(data, 2)?,
-            entries: data.get(4..)?,
-            ranges,
-        })
-    }
-
-    /// The coverage index of `glyph`, `None` when it is not covered or the
-    /// table is malformed: [`layout::coverage`]'s binary search, probe for
-    /// probe. O(log c) for c entries.
-    #[inline]
-    fn index(&self, glyph: u16) -> Option<u16> {
-        if self.ranges {
-            range_index(self.entries, self.count, glyph)
-        } else {
-            glyph_index(self.entries, self.count, glyph)
-        }
-    }
-}
-
-/// The index of `glyph` among the first `count` glyphs of `glyphs`
-/// ([`Coverage::index`]). O(log c) for c glyphs.
-fn glyph_index(glyphs: &[u8], count: u16, glyph: u16) -> Option<u16> {
-    // In 32 bits, where (low + high) / 2 is layout::coverage's
-    // low + (high - low) / 2 and an entry's offset provably fits.
-    let (mut low, mut high) = (0u32, u32::from(count));
-    while low < high {
-        let middle = (low + high) / 2;
-        let found = word(glyphs, 2 * middle as usize)?;
-        if found < glyph {
-            low = middle + 1;
-        } else if found > glyph {
-            high = middle;
-        } else {
-            return u16::try_from(middle).ok();
-        }
-    }
-    None
-}
-
-/// The index of `glyph` in the first `count` range records of `ranges`
-/// ([`Coverage::index`]). O(log c) for c ranges.
-fn range_index(ranges: &[u8], count: u16, glyph: u16) -> Option<u16> {
-    // A range's first and last glyphs in one read, first << 16 | last,
-    // above `after` exactly when its first glyph is after `glyph`.
-    let after = u32::from(glyph) << 16 | 0xffff;
-    let (mut low, mut high) = (0u32, u32::from(count));
-    while low < high {
-        let middle = (low + high) / 2;
-        let at = 6 * middle as usize;
-        let range = ranges.get(at..at + 4)?;
-        let glyphs = u32::from_be_bytes([range[0], range[1], range[2], range[3]]);
-        if glyphs > after {
-            high = middle;
-        } else if glyph > glyphs as u16 {
-            low = middle + 1;
-        } else {
-            let start = (glyphs >> 16) as u16;
-            // An index past 16 bits matches nothing, as in HarfBuzz.
-            let index = u32::from(word(ranges, at + 4)?) + u32::from(glyph - start);
-            return u16::try_from(index).ok();
-        }
-    }
-    None
-}
-
 /// What turns the table's values into lengths at a size.
 #[derive(Clone, Copy, Debug)]
 struct Scale<'a> {
@@ -352,7 +267,7 @@ pub struct MathTable<'a> {
     constants: Option<&'a [u8]>,
     italics: Option<Indexed<'a>>,
     accents: Option<Indexed<'a>>,
-    extended: Option<Coverage<'a>>,
+    extended: Option<&'a [u8]>,
     kerns: Option<Indexed<'a>>,
     variants: Option<&'a [u8]>,
     scale: Scale<'a>,
@@ -380,9 +295,7 @@ impl<'a> MathTable<'a> {
             constants: subtable(data, 4),
             italics: indexed(0),
             accents: indexed(2),
-            extended: info
-                .and_then(|info| subtable(info, 4))
-                .and_then(Coverage::new),
+            extended: info.and_then(|info| subtable(info, 4)),
             kerns: indexed(6),
             variants: subtable(data, 8),
             scale: Scale {
@@ -500,24 +413,23 @@ impl MathConstants<'_> {
 
 /// A table of a coverage offset, a count, and records the coverage
 /// indexes: an italics correction, top accent attachment, or kern info
-/// table, with its coverage and count read once for every lookup.
+/// table, with its coverage and count found once for every lookup.
 #[derive(Clone, Copy, Debug)]
 struct Indexed<'a> {
     /// The table, which its records' offsets count from.
     table: &'a [u8],
-    coverage: Coverage<'a>,
+    coverage: &'a [u8],
     count: u16,
 }
 
 impl<'a> Indexed<'a> {
     /// The table at the 16-bit offset at `at` of `parent`, `None` when it,
-    /// its coverage, or its count is absent or the coverage's format is
-    /// unknown, when no glyph has a record. O(1).
+    /// its coverage, or its count is absent, when no glyph has a record. O(1).
     fn new(parent: &'a [u8], at: usize) -> Option<Indexed<'a>> {
         let table = subtable(parent, at)?;
         Some(Indexed {
             table,
-            coverage: Coverage::new(subtable(table, 0)?)?,
+            coverage: subtable(table, 0)?,
             count: word(table, 2)?,
         })
     }
@@ -527,7 +439,7 @@ impl<'a> Indexed<'a> {
     /// O(log c) for c covered glyphs.
     #[inline]
     fn record(&self, glyph: u16, size: usize) -> Option<usize> {
-        let index = self.coverage.index(glyph)?;
+        let index = layout::coverage(self.coverage, glyph)?;
         (index < self.count).then_some(4 + size * usize::from(index))
     }
 }
@@ -538,7 +450,7 @@ impl<'a> Indexed<'a> {
 pub struct MathGlyphInfo<'a> {
     italics: Option<Indexed<'a>>,
     accents: Option<Indexed<'a>>,
-    extended: Option<Coverage<'a>>,
+    extended: Option<&'a [u8]>,
     kerns: Option<Indexed<'a>>,
     scale: Scale<'a>,
 }
@@ -568,7 +480,7 @@ impl<'a> MathGlyphInfo<'a> {
     /// Whether `glyph` is an extended shape. O(log c).
     pub fn is_extended_shape(&self, glyph: u16) -> bool {
         self.extended
-            .is_some_and(|extended| extended.index(glyph).is_some())
+            .is_some_and(|extended| layout::coverage(extended, glyph).is_some())
     }
 
     /// The kern list of `glyph` at `corner`, `None` when it has none.
@@ -669,8 +581,7 @@ impl<'a> MathVariants<'a> {
             Axis::Vertical => (2, vertical, 10),
             Axis::Horizontal => (4, word(self.data, 8)?, 10 + 2 * usize::from(vertical)),
         };
-        let index = Coverage::new(subtable(self.data, coverage_at)?)?
-            .index(glyph)
+        let index = layout::coverage(subtable(self.data, coverage_at)?, glyph)
             .filter(|&index| index < count)?;
         Some(MathGlyphConstruction {
             data: subtable(self.data, offsets + 2 * usize::from(index))?,
@@ -1883,36 +1794,6 @@ mod tests {
         assert_eq!(assembly.part(1), Some(parts[1]));
         assert!(parts[1].extender && parts[1].full_advance == 40.0);
         assert!(assembly.part(2).is_none());
-    }
-
-    #[test]
-    fn searches_coverage_tables_probe_for_probe_as_layout_does() {
-        let mut tables = vec![
-            coverage1(&[2, 5, 9, 14, 20, 27, 35]),
-            coverage1(&[9, 2, 35, 5, 20, 14, 27]),
-            coverage1(&[4, 4, 4, 8, 8]),
-            coverage1(&[]),
-            coverage2(&[(2, 4, 0), (8, 8, 3), (10, 15, 4), (30, 40, 10)]),
-            coverage2(&[(30, 40, 0), (2, 4, 11), (10, 15, 14), (8, 8, 20)]),
-            coverage2(&[(0, 9, 65_530), (10, 12, 1)]),
-            coverage2(&[(2, 4, 0), (20, 10, 3), (30, 40, 4)]),
-            coverage2(&[(40, 65_533, 0), (65_534, 65_535, 70)]),
-            [0, 3, 0, 1, 0, 5].to_vec(),
-        ];
-        // Each table cut short at every length.
-        for whole in tables.clone() {
-            tables.extend((0..whole.len()).map(|length| whole[..length].to_vec()));
-        }
-        for table in &tables {
-            for glyph in (0..=50).chain(65_530..=65_535) {
-                let index = Coverage::new(table).and_then(|coverage| coverage.index(glyph));
-                assert_eq!(
-                    index,
-                    layout::coverage(table, glyph),
-                    "{table:?}, glyph {glyph}"
-                );
-            }
-        }
     }
 
     #[test]
