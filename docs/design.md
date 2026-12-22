@@ -1135,6 +1135,8 @@ A rescan walks the font directories recursively, as Fontconfig scans each
 files).
 
 - **Added and removed entries** show in a directory's mtime.
+- **Links** are followed again at every walk, since what a link points to can
+  change without its directory.
 - **Changed files** show in their own size and mtime, which are compared for
   every indexed file. A file overwritten in place leaves its directory's mtime
   alone.

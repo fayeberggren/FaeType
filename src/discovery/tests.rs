@@ -3133,3 +3133,99 @@ fn watcher_reports_a_change_of_permissions() {
         watcher.read().unwrap();
     }
 }
+
+/// Links whose targets appear, turn from a file to a directory and back, or
+/// go, none of which changes the links' directory: every walk against a
+/// previous index gives what a walk from nothing gives.
+#[test]
+fn walks_links_to_what_they_point_to_now() {
+    use std::os::unix::fs::symlink;
+    let root = TempDir::new("links-now");
+    let (fonts, store) = (root.path().join("fonts"), root.path().join("store"));
+    root.write("fonts/b.ttf", font(&spec("B", "b")));
+    root.write("fonts/sub/d.ttf", font(&spec("D", "d")));
+    for name in ["a", "c", "sub/e"] {
+        symlink(store.join(name), fonts.join(name)).unwrap();
+    }
+    for path in ["fonts/b.ttf", "fonts/sub/d.ttf", "fonts/sub", "fonts"] {
+        let past = SystemTime::now() - Duration::from_secs(60);
+        let path = fs::File::open(root.path().join(path)).unwrap();
+        path.set_modified(past).unwrap();
+    }
+    let roots = [fonts.clone()];
+    let mut index = scan::Index::default();
+    let mut walked = |families: &[&str]| {
+        let (again, stats) = scan::walk(&roots, std::mem::take(&mut index), None);
+        let (fresh, _) = scan::walk(&roots, scan::Index::default(), None);
+        assert_eq!(again, fresh);
+        assert!(cache::decode(&cache::encode(&again)).is_ok());
+        let found: Vec<_> = again
+            .faces
+            .iter()
+            .filter_map(|face| face.family())
+            .collect();
+        assert_eq!(found, families);
+        index = again;
+        stats
+    };
+    walked(&["B", "D"]);
+    // Nothing is listed or read again while the links dangle.
+    let stats = walked(&["B", "D"]);
+    assert_eq!((stats.listed, stats.read, stats.unreadable), (0, 0, 3));
+    for name in ["a", "c", "sub/e"] {
+        let family: &'static str = match name {
+            "a" => "A",
+            "c" => "C",
+            _ => "E",
+        };
+        let path = root.write(&format!("store/{name}"), font(&spec(family, "x")));
+        age(&path);
+    }
+    let stats = walked(&["A", "B", "C", "D", "E"]);
+    assert_eq!((stats.listed, stats.read, stats.unreadable), (0, 3, 0));
+    let stats = walked(&["A", "B", "C", "D", "E"]);
+    assert_eq!((stats.listed, stats.read, stats.reused), (0, 0, 5));
+    for (name, family) in [("a", "Dir A"), ("c", "Dir C")] {
+        fs::remove_file(store.join(name)).unwrap();
+        root.write(&format!("store/{name}/x.ttf"), font(&spec(family, "x")));
+        age(&store.join(name));
+    }
+    let stats = walked(&["B", "Dir A", "Dir C", "D", "E"]);
+    assert_eq!((stats.listed, stats.read, stats.reused), (2, 2, 3));
+    fs::remove_dir_all(store.join("a")).unwrap();
+    root.write("store/a", font(&spec("A", "x")));
+    fs::remove_dir_all(store.join("c")).unwrap();
+    walked(&["A", "B", "D", "E"]);
+}
+
+/// A link to nothing gives its font once its target is there, to a rescan
+/// and to a start from the cache.
+#[test]
+fn finds_the_font_of_a_link_that_pointed_to_nothing() {
+    let root = TempDir::new("dangling");
+    let link = root.path().join("fonts/b.ttf");
+    fs::create_dir(root.path().join("fonts")).unwrap();
+    std::os::unix::fs::symlink(root.path().join("store/b.ttf"), &link).unwrap();
+    root.write("fonts/a.ttf", font(&spec("Alpha", "a")));
+    root.write(
+        "etc/fonts.conf",
+        conf(&format!(
+            "<dir>{}</dir>",
+            root.path().join("fonts").display()
+        )),
+    );
+    let past = SystemTime::now() - Duration::from_secs(60);
+    for path in ["fonts/a.ttf", "fonts"] {
+        let path = fs::File::open(root.path().join(path)).unwrap();
+        path.set_modified(past).unwrap();
+    }
+    let collection = FontCollection::scan(options(root.path()));
+    assert_eq!(collection.faces().len(), 1);
+    root.write("store/b.ttf", font(&spec("Beta", "b")));
+    for found in [
+        collection.rescan(),
+        FontCollection::scan(options(root.path())),
+    ] {
+        assert_eq!(found.family("Beta").len(), 1);
+    }
+}

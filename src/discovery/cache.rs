@@ -48,7 +48,7 @@ const MAX_NAME: usize = 255;
 
 /// The cache format, in the file name and the header; a change to what
 /// the file holds increments it.
-pub const FORMAT: u32 = 6;
+pub const FORMAT: u32 = 7;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 
@@ -196,6 +196,7 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
                 Kind::Directory => 0,
                 Kind::File => 1,
                 Kind::Other => 2,
+                Kind::Link => 3,
             });
             payload.u16(name.len() as u16);
         }
@@ -388,6 +389,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
                 0 => Kind::Directory,
                 1 => Kind::File,
                 2 => Kind::Other,
+                3 => Kind::Link,
                 _ => return Err(Corrupt("entry kind")),
             };
             // As the walk lists them: no `.` names, which it skips, and

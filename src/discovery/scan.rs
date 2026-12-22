@@ -6,10 +6,12 @@
 //! followed, and a directory reached twice, through a link or as a second
 //! root inside a first, is walked once. A directory whose modification
 //! time matches the previous [`Index`] keeps its listed entries, since
-//! adding, removing, or renaming an entry changes it; every file is
-//! checked by size and modification time, since a file overwritten in
-//! place leaves its directory's time alone, and only new or changed files
-//! are read.
+//! adding, removing, or renaming an entry changes it, but every link among
+//! them is followed again, since what it points to can appear, go, or turn
+//! from a file into a directory without a change of the link's directory;
+//! every file is checked by size and modification time, since a file
+//! overwritten in place leaves its directory's time alone, and only new or
+//! changed files are read.
 //!
 //! Timestamps are coarse: a file added in the clock tick its directory
 //! was listed in leaves the directory's time unchanged, and a file written
@@ -65,11 +67,13 @@ impl Totals {
     }
 }
 
-/// What a directory entry was when its directory was listed.
+/// What a directory entry was when its directory was listed: a link itself,
+/// not what it pointed to then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Directory,
     File,
+    Link,
     Other,
 }
 
@@ -217,9 +221,9 @@ pub struct WalkStats {
     /// Faces of font files that could not be recorded, past a file's
     /// limits, or past `MAX_INDEX_FACES` or `MAX_INDEX_PAGES`.
     pub failed_faces: usize,
-    /// Files or directories that could not be read: a file whose read was
-    /// refused is tried again once its size or status-change time changes,
-    /// any other by the next walk.
+    /// Files or directories that could not be read, and links to nothing: a
+    /// file whose read was refused is tried again once its size or
+    /// status-change time changes, any other by the next walk.
     pub unreadable: usize,
     /// Files and directories a `<selectfont>` glob rejects.
     pub rejected: usize,
@@ -256,8 +260,8 @@ fn nanoseconds(seconds: i64, nanos: i64) -> i64 {
     i64::try_from(sum).unwrap_or(if sum < 0 { i64::MIN } else { i64::MAX })
 }
 
-/// The entries of `dir`, sorted by name, without those starting with `.`;
-/// a link takes the kind of what it points to. O(e log e) for e entries.
+/// The entries of `dir`, sorted by name, without those starting with `.`.
+/// O(e log e) for e entries.
 fn list(dir: &Path) -> Option<Entries> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
@@ -269,11 +273,7 @@ fn list(dir: &Path) -> Option<Entries> {
             continue;
         }
         let kind = match entry.file_type() {
-            Ok(kind) if kind.is_symlink() => match fs::metadata(entry.path()) {
-                Ok(meta) if meta.is_dir() => Kind::Directory,
-                Ok(meta) if meta.is_file() => Kind::File,
-                _ => Kind::Other,
-            },
+            Ok(kind) if kind.is_symlink() => Kind::Link,
             Ok(kind) if kind.is_dir() => Kind::Directory,
             Ok(kind) if kind.is_file() => Kind::File,
             _ => Kind::Other,
@@ -391,11 +391,12 @@ struct Prefix {
 /// below a root. While each directory and file the walk meets is the next
 /// of `old`, unchanged and with a time a walk from nothing would keep, it
 /// only counts them, and passes over one that `old` left out and the walk
-/// still leaves out: a directory it cannot list, or a file it rejects,
-/// cannot stat, or finds no longer a file; from the first that is
-/// neither, it keeps that prefix of `old` and builds the rest after it,
-/// moving the entries of unchanged ones in. O(d + f) directory and file
-/// stats for d directories and f files, plus O(e log e) per listed
+/// still leaves out: a directory it cannot list, or a file or link it
+/// rejects, cannot stat, or finds to be neither file nor directory; from
+/// the first that is neither, it keeps that prefix of `old` and builds the
+/// rest after it, moving the entries of unchanged ones in. O(d + f)
+/// directory and file stats for d directories and f files, and as many for
+/// the links among them, plus O(e log e) per listed
 /// directory of e entries and the reads of new or changed files; the
 /// previous index's entries are found in O(path length) each, as
 /// [`Previous`] finds them, and a directory not next of it in O(d × path
@@ -513,7 +514,9 @@ pub(crate) fn walk(
                         }
                         continue;
                     }
-                    Kind::File => {
+                    Kind::File | Kind::Link => {
+                        // A link can point to anything by now.
+                        let mut look = kind == Kind::Link;
                         if let Some(prefix) = same.as_mut() {
                             let next = old.files.get(prefix.files);
                             let unchanged = |file: &FileEntry| {
@@ -530,14 +533,22 @@ pub(crate) fn walk(
                             // A file `old` does not hold next went unindexed,
                             // as one rejected or whose stat failed does:
                             // while it still is, the walk keeps the prefix.
-                            let indexed =
-                                next.is_some_and(|file| is_child(file.path(), &dir, name));
-                            if !indexed && left_out(&dir.join(name), accept, &mut stats) {
-                                continue;
+                            look |= !next.is_some_and(|file| is_child(file.path(), &dir, name));
+                        }
+                        if look {
+                            let path = dir.join(name);
+                            match look_at(&path, accept, &mut stats) {
+                                Some(Kind::File) => {}
+                                Some(Kind::Directory) => {
+                                    subdirectories.push(path);
+                                    continue;
+                                }
+                                _ => continue,
                             }
-                            kept = *prefix;
+                        }
+                        if let Some(prefix) = same.take() {
+                            kept = prefix;
                             (old_directories, old_files) = split(&mut old, kept, &mut totals);
-                            same = None;
                         }
                         match old_files.next_if(|path| is_child(path, &dir, name)) {
                             Some(old) => Visit::Next(old),
@@ -628,20 +639,23 @@ fn unchanged(file: &FileEntry, dir: &Path, name: &OsStr, accept: impl Fn(&Path) 
         && fs::metadata(path).is_ok_and(|meta| file.matches(&meta))
 }
 
-/// Whether a walk leaves out the file at `path`: `accept` rejects it or
-/// its stat fails, as [`visit_file`] counts them, or it is no file.
-/// O(path length) and a stat.
+/// What lies at `path` now, following a link: a directory, a file, or
+/// neither; `None` when a walk leaves it out, since `accept` rejects it or
+/// its stat fails, as [`visit_file`] counts them. O(path length) and a
+/// stat.
 #[cold]
-fn left_out(path: &Path, accept: impl Fn(&Path) -> bool, stats: &mut WalkStats) -> bool {
+fn look_at(path: &Path, accept: impl Fn(&Path) -> bool, stats: &mut WalkStats) -> Option<Kind> {
     if !accept(path) {
         stats.rejected += 1;
-        return true;
+        return None;
     }
     match fs::metadata(path) {
-        Ok(meta) => !meta.is_file(),
+        Ok(meta) if meta.is_dir() => Some(Kind::Directory),
+        Ok(meta) if meta.is_file() => Some(Kind::File),
+        Ok(_) => Some(Kind::Other),
         Err(_) => {
             stats.unreadable += 1;
-            true
+            None
         }
     }
 }
