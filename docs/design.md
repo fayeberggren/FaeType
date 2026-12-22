@@ -508,6 +508,9 @@ support either form. Normalising takes O(n):
 2. Sort the marks by modified combining class.
 3. Recompose a mark with its base where the font has the composed glyph.
 
+A base whose marks include a variation selector stays undecomposed, and so do
+they. More than 32 marks in a row are not sorted.
+
 The modified class is Unicode's, changed as HarfBuzz changes it so that marks
 sort in the order fonts expect. The Hebrew, Arabic, Syriac, Telugu, Thai, Lao,
 and Tibetan classes are remapped, and U+1A60, U+0FC6, and U+0F39 are moved.
