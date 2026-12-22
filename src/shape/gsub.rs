@@ -8,7 +8,7 @@ use crate::tables::layout::offset16;
 use crate::tables::{Result, slice, u16_at};
 
 use super::apply::{Context, MAX_CONTEXT, MAX_NESTING, Sequence, Tables, Values};
-use super::buffer::gprops;
+use super::buffer::{Buffer, gprops};
 use super::plan::MAX_VALUE;
 
 /// Applies subtable `data` of lookup type `kind` at the current glyph;
@@ -245,14 +245,16 @@ fn reverse_chain(context: &mut Context, data: &[u8]) -> Result<bool> {
 /// has: a single, multiple, alternate, or reverse chained substitution of
 /// one covered glyph, a ligature of exactly these glyphs, or a context
 /// rule whose input is exactly them, without backtrack or lookahead when
-/// `zero_context`. Lookup flags do not apply. Adds the rules tried to
-/// `rules`. O(subtables × rules × glyphs).
+/// `zero_context`. Lookup flags do not apply. As in HarfBuzz, the lookup is
+/// charged one operation and one for each subtable, and a set of rules one
+/// for each, all before they are read, and past the budget nothing would
+/// apply. O(subtables + rules × glyphs), within the operation budget.
 pub fn would_apply(
     t: &Tables,
+    buffer: &mut Buffer,
     index: u16,
     glyphs: &[u16],
     zero_context: bool,
-    rules: &mut usize,
 ) -> bool {
     let Some(lookup) = t.lookups.get(usize::from(index)) else {
         return false;
@@ -260,29 +262,31 @@ pub fn would_apply(
     let Some(&first) = glyphs.first() else {
         return false;
     };
-    // By the digests alone: every subtable is tested where the lookup's
-    // digest lets the glyph through, whatever its own digest or the
-    // lookup's set of glyphs, as a context rule of format 3 counts toward
-    // `rules` before its coverage is read.
+    // By the digest alone, whatever the lookup's set of glyphs, since the
+    // charge follows it.
     if !lookup.digest.may_have(first) {
+        return false;
+    }
+    buffer.charge(1 + lookup.subtables.len());
+    if !buffer.successful {
         return false;
     }
     lookup.subtables.iter().any(|subtable| {
         let Some(data) = t.data.get(subtable.offset as usize..) else {
             return false;
         };
-        would_apply_subtable(t, lookup.kind, data, glyphs, zero_context, rules).unwrap_or(false)
+        would_apply_subtable(t, buffer, lookup.kind, data, glyphs, zero_context).unwrap_or(false)
     })
 }
 
 /// [`would_apply`] for one subtable of type `kind`. O(rules × glyphs).
 fn would_apply_subtable(
     t: &Tables,
+    buffer: &mut Buffer,
     kind: u16,
     data: &[u8],
     glyphs: &[u16],
     zero_context: bool,
-    rules: &mut usize,
 ) -> Result<bool> {
     let format = u16_at(data, 0)?;
     let coverage_index = |data: &[u8], at: usize| -> Result<Option<u16>> {
@@ -301,8 +305,12 @@ fn would_apply_subtable(
             let Some(set) = offset16(data, 6 + 2 * usize::from(index))? else {
                 return Ok(false);
             };
-            for i in 0..usize::from(u16_at(set, 0)?) {
-                *rules += 1;
+            let ligatures = usize::from(u16_at(set, 0)?);
+            buffer.charge(ligatures);
+            if !buffer.successful {
+                return Ok(false);
+            }
+            for i in 0..ligatures {
                 let Some(ligature) = offset16(set, 2 + 2 * i)? else {
                     continue;
                 };
@@ -343,8 +351,12 @@ fn would_apply_subtable(
             let Some(set) = offset16(data, sets_at + 2 + 2 * usize::from(set_index))? else {
                 return Ok(false);
             };
-            for r in 0..usize::from(u16_at(set, 0)?) {
-                *rules += 1;
+            let rules = usize::from(u16_at(set, 0)?);
+            buffer.charge(rules);
+            if !buffer.successful {
+                return Ok(false);
+            }
+            for r in 0..rules {
                 let Some(rule) = offset16(set, 2 + 2 * r)? else {
                     continue;
                 };
@@ -380,7 +392,6 @@ fn would_apply_subtable(
             Ok(false)
         }
         (5, 3) => {
-            *rules += 1;
             let count = usize::from(u16_at(data, 2)?);
             if count != glyphs.len() {
                 return Ok(false);
@@ -396,7 +407,6 @@ fn would_apply_subtable(
                 .all(|(k, &glyph)| input.matches_glyph(t, k, glyph)))
         }
         (6, 3) => {
-            *rules += 1;
             let back = usize::from(u16_at(data, 2)?);
             let input_at = 4 + 2 * back;
             let count = usize::from(u16_at(data, input_at)?);

@@ -226,8 +226,9 @@ impl IndicPlan {
     }
 
     /// Whether `feature`'s lookups would substitute `glyphs` as they are,
-    /// without context when the plan asks; each rule tried is charged.
-    /// O(lookups × rules).
+    /// without context when the plan asks; none would past the operation
+    /// budget, which each lookup and its rules are charged to
+    /// ([`gsub::would_apply`]). O(lookups × rules), within the budget.
     fn would_substitute(
         &self,
         feature: &WouldSubstitute,
@@ -235,13 +236,9 @@ impl IndicPlan {
         buffer: &mut Buffer,
         glyphs: &[u16],
     ) -> bool {
-        let mut rules = 0;
-        let found = feature
-            .lookups
-            .iter()
-            .any(|&lookup| gsub::would_apply(t, lookup, glyphs, self.zero_context, &mut rules));
-        buffer.charge(rules);
-        found
+        buffer.successful
+            && (feature.lookups.iter())
+                .any(|&lookup| gsub::would_apply(t, buffer, lookup, glyphs, self.zero_context))
     }
 }
 

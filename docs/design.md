@@ -829,7 +829,8 @@ Operations are charged wherever HarfBuzz counts down `max_ops`, at its commit
 - a 16th of the run's glyphs per lookup pass;
 - per ligature component walked, and per mark whose ligature ID a ligature
   rewrites;
-- per rule that `would_apply` tests;
+- where a shaper asks which forms a font has (`would_apply`), per lookup, per
+  subtable, and per rule or ligature of a set, all before they are read;
 - per mark for the glyphs from it to its base, and per glyph that the
   mark-to-base and mark-to-ligature searches rescan;
 - per cluster merge, per glyph-flag range, per deletion, and per mask reset.

@@ -1965,6 +1965,7 @@ fn device_tables_that_do_not_fit_add_nothing() {
 fn would_apply_matches_whole_sequences_with_or_without_context() {
     use super::accel::GSUB;
     use super::apply::Tables;
+    use super::buffer::Buffer;
     use super::gsub::would_apply;
     // Context format 3: 'a' 'b'.
     let mut context = Bytes::default();
@@ -2016,9 +2017,9 @@ fn would_apply_matches_whole_sequences_with_or_without_context() {
         ppem: 0,
         upem: 1000,
     };
-    let mut rules = 0;
+    let mut buffer = Buffer::new(1, Direction::LeftToRight);
     let mut would = |lookup: u16, glyphs: &[u16], zero_context: bool| {
-        would_apply(&t, lookup, glyphs, zero_context, &mut rules)
+        would_apply(&t, &mut buffer, lookup, glyphs, zero_context)
     };
     // The ligature of exactly its components.
     assert!(would(0, &[1, 2, 3], true));
@@ -2038,12 +2039,6 @@ fn would_apply_matches_whole_sequences_with_or_without_context() {
     assert!(would(5, &[2], true));
     assert!(!would(5, &[2, 2], true));
     assert!(!would(5, &[1], true));
-    assert!(rules > 0);
-    // Where the lookup's digest lets a glyph through, each format 3 rule
-    // counts, whether its coverage holds the glyph or not.
-    let mut counted = 0;
-    assert!(!would_apply(&t, 6, &[65, 2], true, &mut counted));
-    assert_eq!(counted, 2);
 }
 
 #[test]
