@@ -2380,6 +2380,8 @@ every COLRv1 mode; and variable paints.
   unclipped viewport of one em square.
 - `var(--colorN)` takes the entries of `CPAL`, the font's palettes, and
   `currentColor` starts as the text colour.
+- The picture keeps only the rows and columns that it paints: a narrow blur's
+  values run on for up to 118 px around it, and show in at most 15.
 
 **CBDT/CBLC and sbix.**
 

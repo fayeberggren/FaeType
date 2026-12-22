@@ -286,12 +286,13 @@ impl SvgDocument {
     /// colour, its units mapped to device pixels by `transform`, each fill
     /// and clip within the fill-work limit of the pixels per em it draws
     /// at ([`paint::max_fill_work`]) and the whole picture within that
-    /// size's picture limit ([`paint::max_work`]). Returns the picture,
-    /// the device pixel of its top-left corner, and whether a
-    /// `currentColor` resolved to the text colour, or `None` when there is
-    /// no such element or it draws nothing; the pixel operations it took,
-    /// its compilation's among them, and its images' decoding go into
-    /// `spent`, also when it fails. O(as for `render`).
+    /// size's picture limit ([`paint::max_work`]). Returns the picture
+    /// within the pixels it paints, the device pixel of its top-left
+    /// corner, and whether a `currentColor` resolved to the text colour, or
+    /// `None` when there is no such element or it draws nothing whatever its
+    /// colours are; the pixel operations it took, its compilation's among
+    /// them, and its images' decoding go into `spent`, also when it fails.
+    /// O(as for `render`).
     pub(crate) fn render_element(
         &self,
         id: &str,
@@ -308,7 +309,9 @@ impl SvgDocument {
         };
         let work = &mut spent.work;
         let picture = paint::execute_spent(&compiled.ops, area, Space::Srgb, size, work)?;
-        Ok(Some((picture, area.x, area.y, reads_foreground)))
+        let (picture, [left, top]) = trimmed(&picture);
+        let (x, y) = (area.x + left as i32, area.y + top as i32);
+        Ok(Some((picture, x, y, reads_foreground)))
     }
 
     /// The pixel operations [`SvgDocument::render_element`] takes drawing
@@ -398,6 +401,34 @@ impl SvgDocument {
         }
         Ok(Some((compiled, area, size, context.reads_foreground.get())))
     }
+}
+
+/// `picture` without the clear columns and rows at its sides, such as those
+/// a blur's values fade out in, and how many were left of it and above it;
+/// one that is clear throughout keeps a pixel. O(p) for its p pixels.
+fn trimmed(picture: &Picture) -> (Picture, [usize; 2]) {
+    let rows = || picture.pixels.chunks_exact(4 * picture.width as usize);
+    let paints = |pixel: &[u8]| pixel != [0; 4];
+    let [mut left, mut top, mut right, mut bottom] = [usize::MAX, usize::MAX, 0, 0];
+    for (y, row) in rows().enumerate() {
+        let mut pixels = row.chunks_exact(4);
+        if let Some(first) = pixels.position(paints) {
+            let last = pixels.rposition(paints).map_or(first, |x| first + 1 + x);
+            (left, right) = (left.min(first), right.max(last + 1));
+            (top, bottom) = (top.min(y), y + 1);
+        }
+    }
+    if bottom == 0 {
+        [left, top, right, bottom] = [0, 0, 1, 1];
+    }
+    let held = rows().take(bottom).skip(top);
+    let held: Vec<&[u8]> = held.map(|row| &row[4 * left..4 * right]).collect();
+    let picture = Picture {
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+        pixels: held.concat(),
+    };
+    (picture, [left, top])
 }
 
 /// Whether an element of `kind` draws when rendered directly or through

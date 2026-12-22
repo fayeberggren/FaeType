@@ -474,6 +474,27 @@ fn ebdt_bitmaps_draw_as_coverage_entries_at_their_strike_size() {
     assert_eq!(pages.draw(&face, 1, &style(48, 0)).unwrap().slot, on.slot);
 }
 
+/// A glyph that the text colour leaves clear, as in a text that fades in,
+/// draws once the colour shows.
+#[test]
+fn a_picture_that_the_text_colour_leaves_clear_draws_in_another() {
+    let document = br##"<svg xmlns="http://www.w3.org/2000/svg">
+        <rect id="glyph1" y="-1000" width="1000" height="1000" fill="currentColor"/></svg>"##;
+    let svg = svg_table(&[(1, 1, document)]);
+    let face = color_face(&[(b"SVG ", svg), (b"CPAL", cpal())]);
+    let mut pages = Pages::new([8, 4]);
+    pages.begin_frame();
+    let mut paints = |alpha: f32| {
+        let style = GlyphStyle {
+            foreground: [0.0, 0.0, 0.0, alpha],
+            ..style(40, 0)
+        };
+        let shown = pages.draw(&face, 1, &style).unwrap();
+        shown.texels.iter().any(|&texel| texel != 0)
+    };
+    assert_eq!([0.0, 0.001, 1.0].map(&mut paints), [false, false, true]);
+}
+
 /// Keys part what draws differently: a glyph that reads the text colour
 /// per colour, one that does not across colours, and every glyph per
 /// size, phase, and fitting mode.

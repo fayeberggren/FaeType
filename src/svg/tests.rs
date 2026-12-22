@@ -1350,6 +1350,54 @@ fn draws_a_part_of_a_filtered_picture_as_the_whole_shows_it() {
 }
 
 #[test]
+fn a_glyph_s_picture_holds_the_pixels_a_filter_paints() {
+    let draw = |sigma: f64, region: &str, body: &str| {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><filter id="f" {region}>
+                 <feGaussianBlur stdDeviation="{sigma}"/></filter><g id="glyph1">{body}</g></svg>"##
+        );
+        let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
+        let (identity, spent) = (crate::paint::IDENTITY, &mut Spent::default());
+        let glyph = document.render_element("glyph1", 64.0, Vec::new(), [0.0; 4], &identity, spent);
+        glyph.unwrap().map(|(picture, x, y, _)| (picture, x, y))
+    };
+    let square = r##"<rect x="20" y="18" width="24" height="24" fill="#08f" filter="url(#f)"/>"##;
+    // Regions of 3 and of 20 boxes a side, 72 and 480 px.
+    let near = r#"x="-1" y="-1" width="3" height="3""#;
+    let far = r#"x="-9.5" y="-9.5" width="20" height="20""#;
+    // Boxes, whose five of 3 reach 5 px, and recursive passes, which run
+    // on for 118 px but show in fewer.
+    for (sigma, reach) in [(2.0, 5), (1.99, 15), (0.8, 7)] {
+        let (picture, x, y) = draw(sigma, far, square).unwrap();
+        assert!(
+            Some((picture.clone(), x, y)) == draw(sigma, near, square),
+            "σ {sigma}"
+        );
+        let (width, height) = (picture.width as i32, picture.height as i32);
+        assert!(
+            x >= 20 - reach && x + width <= 44 + reach,
+            "σ {sigma}: {x}, {width}"
+        );
+        assert!(
+            y >= 18 - reach && y + height <= 42 + reach,
+            "σ {sigma}: {y}, {height}"
+        );
+        // Each side paints.
+        let paints = |x: i32, y: i32| at(&picture, x as u32, y as u32) != [0; 4];
+        assert!((0..width).any(|x| paints(x, 0)) && (0..width).any(|x| paints(x, height - 1)));
+        assert!((0..height).any(|y| paints(0, y)) && (0..height).any(|y| paints(width - 1, y)));
+    }
+    // Under a rotation, the image it draws as holds the same.
+    let turn = format!(r#"<g transform="rotate(30 32 30)">{square}</g>"#);
+    let (turned, ..) = draw(2.0, far, &turn).unwrap();
+    assert!(turned.width < 64 && turned.height < 64);
+    // One that its colours leave clear draws, as others may paint it.
+    let clear = square.replace("#08f", "#0000");
+    let (picture, ..) = draw(2.0, far, &clear).unwrap();
+    assert_eq!((picture.width, picture.pixels), (1, vec![0; 4]));
+}
+
+#[test]
 fn box_blur_sizes_follow_resvg() {
     // σ = 2: ⌊√(48/5) + 1⌋ = 4, odd 3; m = round((48 − 45 − 60 − 15) /
     // −16), 4,5 rounded to 5, so five boxes of 3.
