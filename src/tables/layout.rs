@@ -468,7 +468,9 @@ fn device_delta(
             Ok((i64::from(pixels) * i64::from(upem) / i64::from(ppem)) as f32)
         }
         0x8000 => match store {
-            Some(store) => Ok(store.delta(u32::from(first) << 16 | u32::from(second), scalars)),
+            Some(store) => {
+                Ok(store.bounded_delta(u32::from(first) << 16 | u32::from(second), scalars))
+            }
             None => Ok(0.0),
         },
         _ => Ok(0.0),

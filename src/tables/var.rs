@@ -308,6 +308,10 @@ impl<'a> IndexMap<'a> {
     }
 }
 
+/// The most regions of a delta set that [`Store::bounded_delta`] reads. The
+/// fonts of the tests and those installed here have up to 84.
+const MAX_REGIONS: usize = 1024;
+
 /// An item variation store: its region list and its delta sets.
 #[derive(Clone, Copy, Debug)]
 pub struct Store<'a> {
@@ -373,10 +377,20 @@ impl<'a> Store<'a> {
     /// region `scalars`; 0 for an index past the store, or 0xFFFFFFFF, the
     /// index of no variation. O(r) for the delta set's r regions.
     pub fn delta(&self, index: u32, scalars: &[f32]) -> f32 {
-        self.delta_set(index, scalars).unwrap_or(0.0)
+        self.delta_set(index, scalars, usize::MAX).unwrap_or(0.0)
     }
 
-    fn delta_set(&self, index: u32, scalars: &[f32]) -> Result<f32> {
+    /// [`Store::delta`] for what shaping reads again and again without
+    /// counting it, advances and the values of lookups: 0 for a delta set of
+    /// more than `MAX_REGIONS`. O(r) for the delta set's r regions, at
+    /// most as many.
+    pub fn bounded_delta(&self, index: u32, scalars: &[f32]) -> f32 {
+        self.delta_set(index, scalars, MAX_REGIONS).unwrap_or(0.0)
+    }
+
+    /// [`Store::delta`], an error where the delta set does not fit or has
+    /// more than `most` regions. O(r) for its r regions.
+    fn delta_set(&self, index: u32, scalars: &[f32], most: usize) -> Result<f32> {
         let outer = (index >> 16) as usize;
         if index == u32::MAX || outer >= self.datas {
             return Ok(0.0);
@@ -386,6 +400,9 @@ impl<'a> Store<'a> {
         let items = u32::from(reader.u16()?);
         let word_delta_count = reader.u16()?;
         let region_count = usize::from(reader.u16()?);
+        if region_count > most {
+            return Err(super::Error::Limit("regions of a delta set"));
+        }
         let region_indices = reader.bytes(2 * region_count)?;
         let inner = index & 0xffff;
         if inner >= items {
@@ -514,14 +531,14 @@ impl<'a> Metrics<'a> {
         }
     }
 
-    /// The advance delta of `glyph` under the store's region `scalars`.
-    /// O(r) for r regions.
+    /// The advance delta of `glyph` under the store's region `scalars`
+    /// ([`Store::bounded_delta`]). O(r) for r regions.
     pub fn advance(&self, glyph: u16, scalars: &[f32]) -> f32 {
         let index = match &self.advance_map {
             Some(map) => map.get(u32::from(glyph)),
             None => u32::from(glyph),
         };
-        self.store.delta(index, scalars)
+        self.store.bounded_delta(index, scalars)
     }
 }
 
@@ -850,6 +867,23 @@ pub mod tests {
         assert_eq!(axis_scalar(-100, 50, 200, 7), 1.0);
         assert_eq!(axis_scalar(0, 50, 200, 200), 0.0);
         assert_eq!(axis_scalar(0, 50, 200, 125), 0.5);
+    }
+
+    #[test]
+    fn a_bounded_delta_reads_no_more_than_1024_regions() {
+        let delta = |regions: usize| {
+            let data = store(
+                1,
+                &vec![vec![(0, 16384, 16384)]; regions],
+                &[vec![1; regions]],
+                false,
+            );
+            let store = Store::new(&data).unwrap();
+            let scalars = vec![1.0; regions];
+            (store.bounded_delta(0, &scalars), store.delta(0, &scalars))
+        };
+        assert_eq!(delta(MAX_REGIONS), (1024.0, 1024.0));
+        assert_eq!(delta(MAX_REGIONS + 1), (0.0, 1025.0));
     }
 
     #[test]
