@@ -44,6 +44,7 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::ops::Range;
 
 use super::{ColorPicture, Error, Rendered, Style};
 use crate::face::{Face, FaceInstance, Scratch};
@@ -383,6 +384,8 @@ fn compile(
         bytes: 0,
         path: Vec::new(),
         outlines: HashMap::new(),
+        commands: Vec::new(),
+        polygons: Polygons::default(),
         work: 0,
         limit: MAX_DECODE_WORK.min(paint::max_work(style.size)),
         delta_cost: match colr.store() {
@@ -425,8 +428,12 @@ struct Compiler<'a, 's> {
     bytes: usize,
     /// The paint tables from the root to the current one.
     path: Vec<usize>,
-    /// Each glyph's outline loaded so far, `None` for one that fails.
+    /// Each glyph's outline loaded so far, `None` for one that fails, and
+    /// the commands of them all.
     outlines: HashMap<u16, Option<Outline>>,
+    commands: Vec<Command>,
+    /// Room to flatten an outline in.
+    polygons: Polygons,
     /// The decoding work spent: outline loads, transforms, and
     /// flattening, and variation deltas.
     work: u64,
@@ -440,8 +447,8 @@ struct Compiler<'a, 's> {
 
 /// A glyph's outline as a compilation keeps it.
 struct Outline {
-    /// In font units.
-    commands: Vec<Command>,
+    /// Its commands among the compilation's, in font units.
+    commands: Range<usize>,
     /// The magnitudes its points' x and y reach.
     reach: Point,
     info: Info,
@@ -793,19 +800,20 @@ impl Compiler<'_, '_> {
     /// points sampled, plus the first load and the first overlap test.
     fn shape(&mut self, glyph: u16, transform: &Affine) -> Result<Option<(Shape, Extent)>, Error> {
         if !self.outlines.contains_key(&glyph) {
-            let mut commands = Vec::new();
+            let start = self.commands.len();
             // The load stops once its work passes what is left, which then
             // abandons the glyph, or the most one load may spend.
             let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
             let loaded = self
                 .instance
-                .outline_within(glyph, IDENTITY, self.scratch, &mut commands, left)
+                .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
                 .ok();
             // The decoder's work, whether the load succeeded or failed.
             self.spend(self.scratch.work())?;
+            let commands = start..self.commands.len();
             self.charge(size_of::<Command>() * commands.len())?;
             let outline = loaded.map(|info| Outline {
-                reach: reach(&commands),
+                reach: reach(&self.commands[commands.clone()]),
                 commands,
                 info,
                 overlap: None,
@@ -815,16 +823,15 @@ impl Compiler<'_, '_> {
         let Some(kept) = &self.outlines[&glyph] else {
             return Ok(None);
         };
-        let (info, overlap, count) = (kept.info, kept.overlap, kept.commands.len());
+        let (info, overlap, commands) = (kept.info, kept.overlap, kept.commands.clone());
+        let [x, y] = kept.reach;
         // Each visit transforms the commands and samples their flattening
         // anew.
-        self.spend(count as u64)?;
-        let kept = self.outlines[&glyph].as_ref().expect("a loaded outline");
+        self.spend(commands.len() as u64)?;
         // As the pen transforms each point: the same arithmetic in f32, but
         // for an outline whose sums' terms may pass 2²² px, which f32 rounds
         // to half pixels and more, however near the sums come to 0.
         let t = transform.map(|v| v as f32);
-        let [x, y] = kept.reach;
         let near = [0, 1].iter().all(|&axis| {
             t[axis].abs() * x + t[axis + 2].abs() * y + t[axis + 4].abs() <= (1 << 22) as f32
         });
@@ -835,12 +842,12 @@ impl Compiler<'_, '_> {
                 apply(transform, p.map(f64::from))
             }
         };
-        let mut polygons = Polygons::default();
         let room = MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>();
         let left = self.limit.saturating_sub(self.work);
         let limit = room.min(usize::try_from(left).unwrap_or(usize::MAX));
-        let Some(sampled) = flatten::flatten_mapped(&kept.commands, at, &mut polygons, limit)
-        else {
+        self.polygons.clear();
+        let outline = &self.commands[commands];
+        let Some(sampled) = flatten::flatten_mapped(outline, at, &mut self.polygons, limit) else {
             return Err(Error::Graph(if limit == room {
                 "compiled size"
             } else {
@@ -848,6 +855,7 @@ impl Compiler<'_, '_> {
             }));
         };
         self.spend(sampled as u64)?;
+        let polygons = self.polygons.clone();
         self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
         let extent = match polygons.bounds() {
             Some([x0, y0, x1, y1]) => {
