@@ -191,9 +191,10 @@ const _: () = assert!((Script::Unknown as u64) < 1 << 8);
 /// run's text with the nearest [`CONTEXT`] bytes on each side, or all of
 /// the text's there when fewer, which lie in its context whatever
 /// characters they belong to, the run's place in those, its fields, the
-/// instance, and the features. Runs of one text and place in languages of
-/// one length share a hash. Keys that match a run ([`Key::matches`]) hash
-/// alike. O(t + f) for t bytes of text and f features.
+/// instance, and the features. Runs of one text and place share a hash
+/// where only their languages differ, in languages of one length, or their
+/// contexts, past those bytes. Keys that match a run ([`Key::matches`])
+/// hash alike. O(t + f) for t bytes of text and f features.
 fn key_hash(seed: &Seed, instance: &FaceInstance, run: &Run, features: &[Feature]) -> (u64, u64) {
     let bytes = run.text.as_bytes();
     let (start, end) = (run.range.start, run.range.end);
@@ -503,54 +504,69 @@ mod tests {
     }
 
     /// A run hits exactly when its text with up to [`CONTEXT`] characters
-    /// on each side, and its place in that, are those of a run kept before,
+    /// on each side, and its place in that, are those of a run still kept,
     /// as counting the characters out on every lookup would decide, over
-    /// texts of characters of one to four bytes.
+    /// texts of characters of one to four bytes. A run is kept until a
+    /// table of the runs' hashes drops it, which depends on the seed: a
+    /// random one drops few runs, mostly none, and one that hashes all runs
+    /// without context alike drops some for certain.
     #[test]
     fn hits_exactly_runs_of_equal_text_and_context() {
         let neue = FaceInstance::new(text::bundled()[2].clone(), &[]);
         let alphabet = ['a', 'b', 'é', 'ж', '€', '中', '𝄞'];
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let mut random = |n: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % n as u64) as usize
-        };
-        let mut cache = ShapeCache::new();
-        let mut kept: Vec<((String, usize, usize), Arc<ShapedRun>)> = Vec::new();
-        let (mut hits, mut misses) = (0, 0);
-        for _ in 0..3000 {
-            let length = random(15) + 1;
-            let chars: Vec<char> = (0..length)
-                .map(|_| alphabet[random(2) * random(7)])
-                .collect();
-            let text: String = chars.iter().collect();
-            let first = random(length);
-            let last = first + 1 + random((length - first).min(3));
-            let offset = |c: usize| chars[..c].iter().map(|ch| ch.len_utf8()).sum::<usize>();
-            let from = first.saturating_sub(CONTEXT);
-            let to = (last + CONTEXT).min(length);
-            let reference = (
-                chars[from..to].iter().collect::<String>(),
-                offset(first) - offset(from),
-                offset(last) - offset(from),
-            );
-            let shaped = cache.shape(&neue, &latin(&text, offset(first)..offset(last)), &[]);
-            match kept.iter().find(|(key, _)| *key == reference) {
-                Some((_, earlier)) => {
-                    assert!(Arc::ptr_eq(earlier, &shaped), "{reference:?} in {text:?}");
+        for (seed, drops) in [(Seed::new(), 0..50), (Seed::fixed([7, 0]), 1..3000)] {
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            let mut random = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            let mut cache = ShapeCache::new();
+            cache.seed = seed;
+            let mut table = Table::default();
+            // Each miss's run, and its reference while the table holds it.
+            let (mut kept, mut runs) = (Vec::new(), Vec::new());
+            let (mut hits, mut dropped) = (0, 0);
+            for _ in 0..3000 {
+                let length = random(15) + 1;
+                let chars: Vec<char> = (0..length)
+                    .map(|_| alphabet[random(2) * random(7)])
+                    .collect();
+                let text: String = chars.iter().collect();
+                let first = random(length);
+                let last = first + 1 + random((length - first).min(3));
+                let offset = |c: usize| chars[..c].iter().map(|ch| ch.len_utf8()).sum::<usize>();
+                let from = first.saturating_sub(CONTEXT);
+                let to = (last + CONTEXT).min(length);
+                let reference = Some((
+                    chars[from..to].iter().collect::<String>(),
+                    offset(first) - offset(from),
+                    offset(last) - offset(from),
+                ));
+                let run = latin(&text, offset(first)..offset(last));
+                let shaped = cache.shape(&neue, &run, &[]);
+                let earlier = runs.iter().position(|other| Arc::ptr_eq(other, &shaped));
+                let equal = kept.iter().position(|key| *key == reference);
+                assert_eq!(earlier, equal, "{reference:?} in {text:?}");
+                if equal.is_some() {
                     hits += 1;
+                    continue;
                 }
-                None => {
-                    assert!(kept.iter().all(|(_, other)| !Arc::ptr_eq(other, &shaped)));
-                    kept.push((reference, shaped));
-                    misses += 1;
+                let hash = key_hash(&cache.seed, &neue, &run, &[]).0;
+                let left = table.insert(hash, runs.len());
+                kept.push(reference);
+                runs.push(shaped);
+                if let Some(left) = left {
+                    kept[left] = None;
+                    dropped += 1;
                 }
             }
+            let misses = runs.len();
+            assert!(hits > 200 && misses > 200, "{hits} hits, {misses} misses");
+            assert!(drops.contains(&dropped), "{dropped} dropped");
+            check(&cache);
         }
-        assert!(hits > 200 && misses > 200, "{hits} hits, {misses} misses");
-        check(&cache);
     }
 
     /// Runs that all share one hash, as an adversary's could: each shaping
