@@ -506,15 +506,45 @@ struct Applied {
     mode: Mode,
     clip: Clip,
     mask: Option<(MaskKind, Vec<Op>, Extent)>,
-    filters: Vec<Arc<paint::Filter>>,
-    /// Under a rotation, skew, or flip with filters: the scaled space they
-    /// run in, its scale, and the device transform.
-    scaled: Option<(State, [f64; 2], Affine)>,
+    filtering: Option<Filtering>,
+    /// What the content draws under: the element's own state, or its filters'
+    /// scaled space.
+    state: State,
     /// The op that becomes the group's push.
     mark: usize,
     /// The op that becomes the push of the group the clip's mask applies
     /// to, under the mask, when the element has both.
     nested: Option<usize>,
+}
+
+/// The filters opened around an element's content.
+struct Filtering {
+    /// The first applied first.
+    filters: Vec<Arc<paint::Filter>>,
+    /// Whether one reads its whole region, whatever [`Compiler::area`] is.
+    whole: bool,
+    outer: Outer,
+    /// The image the filtered content draws into, when it takes one.
+    image: Option<FilteredImage>,
+}
+
+/// An image filtered content draws into, in a space that only scales.
+struct FilteredImage {
+    /// From that space to device pixels.
+    placed: Affine,
+    /// The pixels of the space whose place the picture shows.
+    shown: [i32; 4],
+    /// The ops, and [`Compiler::drawn_bytes`], before it.
+    ops: Vec<Op>,
+    drawn_bytes: u64,
+    outer: Outer,
+}
+
+/// [`Compiler::area`] and [`Compiler::cut`] outside content that draws into
+/// pixels of its own.
+pub(super) struct Outer {
+    area: Option<[f64; 4]>,
+    cut: bool,
 }
 
 /// A viewport's clip, opened around its children.
@@ -1152,9 +1182,9 @@ impl<'a> Compiler<'a> {
     /// Draws `content` with the compositing `style` asks of `node`, drawn
     /// at the size `via_use` when a `use` gives it one: its filters, clip
     /// path, mask, opacity, blend mode, and isolation. The effects are
-    /// resolved before and applied after the content, each in a call of its
-    /// own, so the content, which may nest 256 elements deep, draws from a
-    /// small frame. O(the content and the resources it references).
+    /// opened before and closed after the content, each in a call of its own,
+    /// so the content, which may nest 256 elements deep, draws from a small
+    /// frame. O(the content and the resources it references).
     fn composite(
         &mut self,
         node: usize,
@@ -1168,18 +1198,13 @@ impl<'a> Compiler<'a> {
             Effects::Hidden => return Ok(None),
             Effects::Apply(effects) => effects,
         };
-        let extent = match &effects.scaled {
-            Some((scaled, scale, m)) => {
-                self.filtered_image(&effects.filters, scaled, *scale, m, content)?
-            }
-            None => self.filtered(&effects.filters, state, content)?,
-        };
+        let extent = content(self, &effects.state)?;
         self.apply_effects(*effects, extent)
     }
 
     /// The effects `style` asks of `node` drawn under `state`, at the size
-    /// `via_use` when a `use` gives it one, its group's ops begun when it
-    /// has some. O(the resources it references).
+    /// `via_use` when a `use` gives it one, its group's ops begun and its
+    /// filters opened when it has some. O(the resources it references).
     fn effects(
         &mut self,
         node: usize,
@@ -1234,13 +1259,12 @@ impl<'a> Compiler<'a> {
         let m = state.transform;
         let (sx, sy) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
         let complex = m[1] != 0.0 || m[2] != 0.0 || m[0] <= 0.0 || m[3] <= 0.0;
-        let filter_state = if complex {
-            State {
-                transform: [sx, 0.0, 0.0, sy, 0.0, 0.0],
-                viewport: state.viewport,
-            }
-        } else {
-            *state
+        let filter_state = State {
+            transform: match complex {
+                true => [sx, 0.0, 0.0, sy, 0.0, 0.0],
+                false => m,
+            },
+            viewport: state.viewport,
         };
         let filters = match &style.filter {
             Some(ids) => match self.filters(ids, bbox, &filter_state)? {
@@ -1258,31 +1282,51 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
-        let scaled = (complex && !filters.is_empty()).then_some((filter_state, [sx, sy], m));
+        let (filtering, state) = if filters.is_empty() {
+            (None, *state)
+        } else {
+            // The rest of the transform: the device transform with its
+            // columns' lengths divided out.
+            let rest = [m[0] / sx, m[1] / sx, m[2] / sy, m[3] / sy, m[4], m[5]];
+            let filtering = self.open_filters(filters, complex.then_some(rest))?;
+            if filtering.is_none() {
+                self.ops.truncate(mark);
+                return Ok(Effects::Hidden);
+            }
+            (filtering, filter_state)
+        };
         Ok(Effects::Apply(Box::new(Applied {
             opacity,
             mode: style.mix_blend_mode,
             clip,
             mask,
-            filters,
-            scaled,
+            filtering,
+            state,
             mark,
             nested,
         })))
     }
 
-    /// Draws `content` under `state`, filtered by `filters`, the last
-    /// outermost, for the extent of that one's result
-    /// ([`paint::Filter::extent`]). O(the content, and the filters'
-    /// primitives and inputs).
-    fn filtered(
+    /// Opens `filters` around content, the last outermost, in an image
+    /// placed by `placed` when that is set; `None` when the picture shows
+    /// none of it. O(f) for f filters.
+    fn open_filters(
         &mut self,
-        filters: &[Arc<paint::Filter>],
-        state: &State,
-        content: impl FnOnce(&mut Self, &State) -> Result<Extent, Error>,
-    ) -> Result<Extent, Error> {
+        filters: Vec<Arc<paint::Filter>>,
+        placed: Option<Affine>,
+    ) -> Result<Option<Filtering>, Error> {
+        let image = match placed {
+            Some(placed) => {
+                let region = filters[filters.len() - 1].region;
+                let image = self.open_image(region, placed);
+                if image.is_none() {
+                    return Ok(None);
+                }
+                image
+            }
+            None => None,
+        };
         let mut area = self.area;
-        // Whether one reads its whole region, whatever `area` is.
         let mut whole = false;
         for filter in filters.iter().rev() {
             whole |= runs_whole(filter.region, self.size);
@@ -1298,9 +1342,21 @@ impl<'a> Compiler<'a> {
                 filter: Some(filter.clone()),
             }))?;
         }
-        let (mut extent, cut) = self.within(area, |c| content(c, state))?;
-        self.cut |= cut && !whole;
-        for filter in filters {
+        Ok(Some(Filtering {
+            filters,
+            whole,
+            outer: self.narrow(area),
+            image,
+        }))
+    }
+
+    /// Closes the filters of `filtering` around content painting `extent`,
+    /// for the extent of the last one's result ([`paint::Filter::extent`]).
+    /// O(the filters' primitives and inputs, and as for the image).
+    fn close_filters(&mut self, filtering: Filtering, mut extent: Extent) -> Result<Extent, Error> {
+        let cut = self.widen(filtering.outer);
+        self.cut |= cut && !filtering.whole;
+        for filter in &filtering.filters {
             self.emit(Op::Pop)?;
             let [x0, y0, x1, y1] = extent.unwrap_or_default();
             let source = [x0.floor(), y0.floor(), x1.ceil(), y1.ceil()].map(|v| v as i32);
@@ -1308,37 +1364,104 @@ impl<'a> Compiler<'a> {
             extent =
                 (result[2] > result[0] && result[3] > result[1]).then_some(result.map(f64::from));
         }
+        match filtering.image {
+            Some(image) => self.close_image(image, extent),
+            None => Ok(extent),
+        }
+    }
+
+    /// Begins an image of filtered content, the outermost filter's region
+    /// `region` in a space `placed` maps to device pixels; `None` when the
+    /// picture shows none of it. O(1).
+    fn open_image(&mut self, region: [i32; 4], placed: Affine) -> Option<FilteredImage> {
+        // The pixels whose place under `placed` the ops' own pixels show.
+        let shown = match (self.area, paint::invert(&placed)) {
+            _ if runs_whole(region, self.size) => region,
+            (None, _) => region,
+            (Some(area), Some(inverse)) => {
+                self.cut = true;
+                sampled(map_rect(area, &inverse), region)
+            }
+            (Some(_), None) => return None,
+        };
+        (shown[2] > shown[0] && shown[3] > shown[1]).then(|| FilteredImage {
+            placed,
+            shown,
+            ops: std::mem::take(&mut self.ops),
+            drawn_bytes: self.drawn_bytes,
+            outer: self.narrow(Some(shown.map(f64::from))),
+        })
+    }
+
+    /// Draws the ops since `image` began, painting `extent`, into an image
+    /// that then fills their place. O(the ops and the image's pixels).
+    fn close_image(&mut self, image: FilteredImage, extent: Extent) -> Result<Extent, Error> {
+        self.widen(image.outer);
+        let ops = std::mem::replace(&mut self.ops, image.ops);
+        let inner = self.drawn_bytes - image.drawn_bytes;
+        let region = extent.map_or([0; 4], |painted| sampled(painted, image.shown));
+        let [x0, y0, x1, y1] = region;
+        let mut extent = None;
+        if x1 > x0 && y1 > y0 {
+            let area = Raster {
+                x: x0,
+                y: y0,
+                width: (i64::from(x1) - i64::from(x0)) as u32,
+                height: (i64::from(y1) - i64::from(y0)) as u32,
+            };
+            let mut pixels = self.blank(area.width, area.height)?;
+            self.draw_ahead(&ops, area, pixels.rows_mut([0, 0]))?;
+            let corner = [1.0, 0.0, 0.0, 1.0, f64::from(x0), f64::from(y0)];
+            let shape;
+            (shape, extent) = rectangle(region.map(f64::from), &image.placed);
+            self.emit(Op::Fill {
+                shape: Some(shape),
+                paint: paint::Paint::Image(paint::ImagePaint {
+                    image: Arc::new(pixels),
+                    transform: multiply(&image.placed, &corner),
+                    extend: paint::Extend::Pad,
+                }),
+            })?;
+        }
+        self.drawn_bytes -= inner;
         Ok(extent)
     }
 
-    /// Compiles `body` as content that draws into the pixels `area`, and
-    /// gives whether its ops draw no others ([`Self::cut`]). O(as for
-    /// `body`).
-    pub fn within<T>(
-        &mut self,
-        area: Option<[f64; 4]>,
-        body: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<(T, bool), Error> {
-        let area = std::mem::replace(&mut self.area, area);
-        let cut = std::mem::take(&mut self.cut);
-        let value = body(self)?;
-        self.area = area;
-        Ok((value, std::mem::replace(&mut self.cut, cut)))
+    /// Begins content that draws into the pixels `area`, until
+    /// [`Self::widen`]. O(1).
+    pub fn narrow(&mut self, area: Option<[f64; 4]>) -> Outer {
+        Outer {
+            area: std::mem::replace(&mut self.area, area),
+            cut: std::mem::take(&mut self.cut),
+        }
     }
 
-    /// Closes the group `effects` opened around content painting `extent`:
-    /// its clip, mask, opacity, and blend mode, or nothing when the content
-    /// paints nothing. O(the clip's and the mask's ops).
-    fn apply_effects(&mut self, effects: Applied, mut extent: Extent) -> Result<Extent, Error> {
+    /// Ends content begun inside `outer`, and gives whether its ops draw no
+    /// other pixels than its area's ([`Self::cut`]). O(1).
+    pub fn widen(&mut self, outer: Outer) -> bool {
+        self.area = outer.area;
+        std::mem::replace(&mut self.cut, outer.cut)
+    }
+
+    /// Closes the filters and the group `effects` opened around content
+    /// painting `extent`: the group's clip, mask, opacity, and blend mode, or
+    /// nothing when the content paints nothing. O(as for the filters, and the
+    /// clip's and the mask's ops).
+    fn apply_effects(&mut self, effects: Applied, extent: Extent) -> Result<Extent, Error> {
         let Applied {
             opacity,
             mode,
             clip,
             mask,
+            filtering,
             mark,
             nested,
             ..
         } = effects;
+        let mut extent = match filtering {
+            Some(filtering) => self.close_filters(filtering, extent)?,
+            None => extent,
+        };
         let Some(painted) = extent else {
             self.ops.truncate(mark);
             return Ok(None);
@@ -1393,83 +1516,6 @@ impl<'a> Compiler<'a> {
             clip: Some(group_clip.unwrap_or_else(|| bounds_clip(painted))),
             filter: None,
         });
-        Ok(extent)
-    }
-
-    /// Draws `content` filtered by `filters` in the scaled space
-    /// `filter_state`, whose scale is `scale`, as an image placed by the
-    /// rest of the device transform `m`. O(the content, the filters, and
-    /// the image's pixels).
-    fn filtered_image(
-        &mut self,
-        filters: &[Arc<paint::Filter>],
-        filter_state: &State,
-        scale: [f64; 2],
-        m: &Affine,
-        content: impl FnOnce(&mut Self, &State) -> Result<Extent, Error>,
-    ) -> Result<Extent, Error> {
-        // The rest of the transform: the device transform with its
-        // columns' lengths divided out.
-        let [sx, sy] = scale;
-        let rest = [m[0] / sx, m[1] / sx, m[2] / sy, m[3] / sy, m[4], m[5]];
-        let empty = |[x0, y0, x1, y1]: [i32; 4]| x1 <= x0 || y1 <= y0;
-        let region = filters[filters.len() - 1].region;
-        // The pixels whose place under `rest` the ops' own pixels show.
-        let shown = match (self.area, paint::invert(&rest)) {
-            _ if runs_whole(region, self.size) => region,
-            (None, _) => region,
-            (Some(area), Some(inverse)) => {
-                self.cut = true;
-                sampled(map_rect(area, &inverse), region)
-            }
-            (Some(_), None) => [0; 4],
-        };
-        if empty(shown) {
-            return Ok(None);
-        }
-        let outer = self.drawn_bytes;
-        let ((ops, painted), _) = self.within(Some(shown.map(f64::from)), |c| {
-            c.separately(|c| c.filtered(filters, filter_state, content))
-        })?;
-        let inner = self.drawn_bytes - outer;
-        let region = painted.map_or([0; 4], |painted| sampled(painted, shown));
-        let extent = if empty(region) {
-            None
-        } else {
-            self.draw_filtered(&ops, region, &rest)?
-        };
-        self.drawn_bytes -= inner;
-        Ok(extent)
-    }
-
-    /// Draws `ops`, filtered content in the space `rest` places in device
-    /// pixels, into an image of the pixels `region` of that space, which
-    /// then fills their place. O(the ops and the image's pixels).
-    fn draw_filtered(
-        &mut self,
-        ops: &[Op],
-        region: [i32; 4],
-        rest: &Affine,
-    ) -> Result<Extent, Error> {
-        let [x0, y0, x1, y1] = region;
-        let area = Raster {
-            x: x0,
-            y: y0,
-            width: (i64::from(x1) - i64::from(x0)) as u32,
-            height: (i64::from(y1) - i64::from(y0)) as u32,
-        };
-        let mut image = self.blank(area.width, area.height)?;
-        self.draw_ahead(ops, area, image.rows_mut([0, 0]))?;
-        let (shape, extent) = rectangle(region.map(f64::from), rest);
-        let corner = [1.0, 0.0, 0.0, 1.0, f64::from(x0), f64::from(y0)];
-        self.emit(Op::Fill {
-            shape: Some(shape),
-            paint: paint::Paint::Image(paint::ImagePaint {
-                image: Arc::new(image),
-                transform: multiply(rest, &corner),
-                extend: paint::Extend::Pad,
-            }),
-        })?;
         Ok(extent)
     }
 

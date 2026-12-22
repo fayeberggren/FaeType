@@ -430,8 +430,9 @@ impl Compiler<'_> {
             }
             Ok(())
         };
-        let ((ops, ()), cut) = self.within(Some(area), |c| c.separately(children))?;
-        Ok((ops, cut))
+        let outer = self.narrow(Some(area));
+        let (ops, ()) = self.separately(children)?;
+        Ok((ops, self.widen(outer)))
     }
 }
 
