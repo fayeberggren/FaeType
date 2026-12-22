@@ -102,13 +102,18 @@ What the components mean:
 
 | Limit | Value |
 |---|---|
-| Scans | 500 |
+| Scans | One for a sequential image whose first scan names every component, else 500 |
 | Blocks that the scans code | 48 for every 64 of the frame's pixels, padded to whole MCUs |
 | Coefficients of a progressive image | 64 MiB, at two bytes per sample of every component, so 2²⁵ samples in all. A mask of each block's non-zero coefficients adds a 16th |
 
 At 4.096 × 4.096 a progressive image with 4:2:0 colour (48 MiB) decodes, and one
 with 4:4:4 colour (96 MiB) or four components (128 MiB) fails. A sequential
 image of any allowed size decodes.
+
+**Why some images have one scan.** Where the first scan of a sequential image
+names every component, it holds the whole image, and `djpeg` too expects the
+image to end after it. An image whose first scan names fewer codes the others in
+further scans, and a progressive one may always go on.
 
 **Why the blocks are limited.** Each scan passes over the blocks it codes, and
 for a sequential image the decoder transforms every block of each scan. So the
@@ -126,10 +131,10 @@ GraphicsMagick, and libvips encode progressively:
 
 `jpeg::decode` counts the blocks and the padded pixels from the markers before
 it decodes, charges the image's work for them (`image::Work`), and refuses an
-image past a limit there. A 4.096 × 4.096 sequential image of 4 components whose 12 scans code
-as many blocks as allowed, each a lone DC coefficient (a block's average),
-takes 218 instructions a pixel, against 6 to 226 for the test data's baseline
-images of 32 × 32 pixels and more.
+image past a limit there. A 1.704 × 1.704 sequential image of 4 components,
+whose first scan codes one of them and whose others then code every block 12
+times, takes 1.155 instructions a pixel, against 6 to 226 for the test data's
+baseline images of 32 × 32 pixels and more.
 
 ## Tests
 

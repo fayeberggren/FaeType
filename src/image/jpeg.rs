@@ -16,9 +16,10 @@
 //! progressive image's coefficients may take at most 64 MiB, and an image
 //! at most 500 scans, coding at most 48 blocks in all for each 64 of its
 //! pixels padded to whole MCUs; an image past either fails before it
-//! decodes. A segment's entropy-coded data that ends before its last block
-//! fails the image, as do a missing restart marker and a file cut off
-//! before its end-of-image marker.
+//! decodes, as does a sequential one with a scan after a first that names
+//! every component. A segment's entropy-coded data that ends before its
+//! last block fails the image, as do a missing restart marker and a file
+//! cut off before its end-of-image marker.
 
 mod entropy;
 mod idct;
@@ -148,13 +149,12 @@ pub fn size(data: &[u8]) -> Result<Size, Error> {
 /// without decoding it, in the first frame header that parses, 0 and 0
 /// when none does: its pixels padded to whole MCUs, which every
 /// component's blocks cover; and the blocks its scans code, each scan's as
-/// [`decode`] walks them, a superset of those it accepts. `None` when its
-/// scans number over 500 or code over 48 blocks for every 64 padded
-/// pixels, which [`decode`] then refuses before decoding. O(bytes).
-fn extent(data: &[u8]) -> Option<(u64, u64)> {
+/// [`decode`] walks them, a superset of those it accepts. Fails when
+/// [`Scans::add`] refuses a scan. O(bytes).
+fn extent(data: &[u8]) -> Result<(u64, u64), Error> {
     let mut reader = BitReader::new(data, 2);
     let mut frame: Option<Frame> = None;
-    let (mut scans, mut blocks) = (0, 0u64);
+    let mut scans = Scans::default();
     while let Some(marker) = reader.next_marker() {
         let at = reader.position();
         match marker {
@@ -166,28 +166,50 @@ fn extent(data: &[u8]) -> Option<(u64, u64)> {
             break;
         };
         if marker == 0xda {
-            scans += 1;
             if let Some(frame) = &frame {
-                blocks = blocks.saturating_add(scan_blocks(frame, body));
-            }
-            let padded = frame.as_ref().map_or(0, Frame::padded);
-            if !within_limits(scans, blocks, padded) {
-                return None;
+                scans.add(frame, body)?;
             }
         } else if frame.is_none() && starts_frame(marker) {
             frame = parse_frame(marker, body).ok();
         }
         reader = BitReader::new(data, at + 2 + body.len());
     }
-    Some((frame.map_or(0, |frame| frame.padded()), blocks))
+    Ok((frame.map_or(0, |frame| frame.padded()), scans.blocks))
 }
 
-/// Whether `scans` scans coding `blocks` blocks in all stay within
-/// [`MAX_SCANS`] and [`MAX_BLOCKS_PER_64_PIXELS`] of a frame of `padded`
-/// pixels padded to whole MCUs. O(1).
-fn within_limits(scans: usize, blocks: u64, padded: u64) -> bool {
-    scans <= MAX_SCANS
-        && blocks.saturating_mul(64) <= padded.saturating_mul(MAX_BLOCKS_PER_64_PIXELS)
+/// The scans of a frame passed so far.
+#[derive(Default)]
+struct Scans {
+    count: usize,
+    /// The blocks they code.
+    blocks: u64,
+    /// Whether the frame is sequential and its first scan names as many
+    /// components as it has, which ends the image.
+    complete: bool,
+}
+
+impl Scans {
+    /// Counts the next scan of `frame`, whose header is `body`. Fails when
+    /// the scans before it complete the image, as djpeg does: a sequential
+    /// image has further scans only after a first that names fewer
+    /// components than the frame, while a progressive one always may. Fails
+    /// too when it passes [`MAX_SCANS`], or codes blocks past
+    /// [`MAX_BLOCKS_PER_64_PIXELS`]. O(c × d) for the c components the scan
+    /// names and d of the frame's.
+    fn add(&mut self, frame: &Frame, body: &[u8]) -> Result<(), Error> {
+        if self.complete {
+            return Err(Error::Corrupt("scan after a complete sequential image"));
+        }
+        self.count += 1;
+        self.blocks = self.blocks.saturating_add(scan_blocks(frame, body));
+        let most = frame.padded().saturating_mul(MAX_BLOCKS_PER_64_PIXELS);
+        if self.count > MAX_SCANS || self.blocks.saturating_mul(64) > most {
+            return Err(Error::LimitExceeded);
+        }
+        let named = usize::from(body.first().copied().unwrap_or(0));
+        self.complete = self.count == 1 && !frame.progressive && named >= frame.components.len();
+        Ok(())
+    }
 }
 
 /// The blocks a scan whose header is `body` codes in `frame`, as
@@ -331,18 +353,18 @@ struct Tables {
 /// Decodes the image into `output`, at least [`Size::bytes`] long, and
 /// returns its size. JPEG has no alpha, so both forms are the same. An
 /// image whose scans number over 500 or code over 48 blocks for every 64
-/// padded pixels fails with [`Error::LimitExceeded`] before it decodes, as
-/// `extent` finds, and each scan is checked again before it decodes; so
-/// does one whose padded pixels and coded blocks take more than `work` has
-/// left, beyond [`read_work`](super::read_work), which it charges for them.
-/// O(compressed bytes +
-/// padded pixels), its scans coding at most 3 blocks for every 4 padded
-/// pixels.
+/// padded pixels fails with [`Error::LimitExceeded`] before it decodes, and
+/// a sequential one with a scan after a first that names every component
+/// with [`Error::Corrupt`], as `extent` finds, and each scan is checked
+/// again before it decodes. So does one fail whose padded pixels and coded
+/// blocks take more than `work` has left, which it charges for them, beyond
+/// [`read_work`](super::read_work). O(compressed bytes + padded pixels),
+/// its scans coding at most 3 blocks for every 4 padded pixels.
 pub fn decode(data: &[u8], _form: Form, work: &mut Work, output: &mut [u8]) -> Result<Size, Error> {
     if !data.starts_with(&[0xff, 0xd8]) {
         return Err(Error::Corrupt("not a JPEG file"));
     }
-    let (padded, coded) = extent(data).ok_or(Error::LimitExceeded)?;
+    let (padded, coded) = extent(data)?;
     work.charge(PIXEL_WORK * padded + BLOCK_WORK * coded)?;
     let mut tables = Tables {
         quant: [None; 4],
@@ -353,7 +375,7 @@ pub fn decode(data: &[u8], _form: Form, work: &mut Work, output: &mut [u8]) -> R
         adobe_transform: None,
     };
     let mut frame: Option<Frame> = None;
-    let (mut scans, mut blocks) = (0, 0u64);
+    let mut scans = Scans::default();
     let mut reader = BitReader::new(data, 2);
     let mut ended = false;
     while let Some(marker) = reader.next_marker() {
@@ -395,11 +417,7 @@ pub fn decode(data: &[u8], _form: Form, work: &mut Work, output: &mut [u8]) -> R
                 let Some(frame) = frame.as_mut() else {
                     return Err(Error::Corrupt("scan before the frame"));
                 };
-                scans += 1;
-                blocks = blocks.saturating_add(scan_blocks(frame, body));
-                if !within_limits(scans, blocks, frame.padded()) {
-                    return Err(Error::LimitExceeded);
-                }
+                scans.add(frame, body)?;
                 reader = BitReader::new(data, next);
                 decode_scan(frame, &mut tables, body, &mut reader)?;
                 continue;
@@ -414,7 +432,7 @@ pub fn decode(data: &[u8], _form: Form, work: &mut Work, output: &mut [u8]) -> R
     let Some(mut frame) = frame else {
         return Err(Error::Corrupt("no frame header"));
     };
-    if scans == 0 {
+    if scans.count == 0 {
         return Err(Error::Corrupt("no scan"));
     }
     if !ended {
