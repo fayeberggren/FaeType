@@ -700,7 +700,10 @@ them:
   language, is the one that the run's language tag (BCP 47, such as `en-GB`)
   and its script map to, through HarfBuzz's `hb-ot-tag` tables.
 - **`FeatureVariations`** of `GSUB` and `GPOS` 1.1 replace features at the
-  instance's coordinates. `rvrn` applies first.
+  instance's coordinates. `rvrn` applies first. A condition is a range of one
+  axis, format 1, the only one that OpenType 1.9 defines. A condition of any
+  other format does not hold, as the specification asks. HarfBuzz also
+  evaluates formats 2 to 5.
 - **Cursive attachment** honours the `RIGHT_TO_LEFT` lookup flag.
 - **Attachment chains** resolve after the last lookup, so marks follow the
   bases they hang on.
