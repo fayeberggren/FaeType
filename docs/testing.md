@@ -184,6 +184,7 @@ decoder work at the axes' extremes and named instances as well:
 
 | Suite | What must keep its margin | Sizes, px |
 |---|---|---|
+| `tests/outlines.rs` | Each script's reference characters for grid fitting under their decoder-work limit | |
 | `tests/outlines.rs` | Every real glyph under the decoder-work, flattening, and fill-work limits, filled and stroked | 8 to 4.096 |
 | `tests/outlines.rs` | Each raster's flattening under its cap, and its weighted work under its drain, what it lets out of its [face's strain](design.md#face-strain). No face's strain may move | 8 to 4.096 |
 | `tests/color.rs` | Every colour glyph of the emoji fonts, and of the variable COLR fonts at each axis's extremes and 16 places inside each design space, under the decoding-work cap | 20, 256, 1.024, and 4.096 |

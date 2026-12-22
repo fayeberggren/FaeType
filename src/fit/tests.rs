@@ -281,7 +281,7 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
     // Without zones, an "E"-like glyph of three bars and a stem lands
     // every edge on the grid.
     let globals = empty_globals(Vec::new());
-    let scaled = globals.scaled(0.011);
+    let style = ScaledStyle::default();
     let mut commands = rectangles(&[
         (0.0, 0.0, 400.0, 70.0),
         (0.0, 215.0, 380.0, 283.0),
@@ -292,12 +292,12 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
     let work = fit(
         &mut commands,
         Glyph {
-            id: 0,
             kind: Kind::Glyf { components: 0 },
             hints: None,
         },
         &globals,
-        &scaled,
+        0.011,
+        || &style,
         &mut scratch,
     );
     // One unit of work for each point, and 8 for each of its 8 sides
@@ -316,12 +316,12 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
     fit(
         &mut again,
         Glyph {
-            id: 0,
             kind: Kind::Glyf { components: 0 },
             hints: None,
         },
         &globals,
-        &scaled,
+        0.011,
+        || &style,
         &mut scratch,
     );
     assert_eq!(again, commands);
@@ -329,7 +329,7 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
 
 /// Globals of a face of 1.000 units per em with no characters.
 fn empty_globals(blues: Vec<Blues>) -> Globals {
-    Globals::new(1000, 1, |_| {}, &|_| None, &mut |_, _| false, blues)
+    Globals::new(1000, 1, |_| {}, blues)
 }
 
 #[test]
@@ -337,7 +337,6 @@ fn fits_cff_stems_by_their_masks_and_zones() {
     let blues = Blues::new(&values(&[-15.0, 0.0, 480.0, 495.0], &[]), 16_000.0);
     let globals = empty_globals(vec![blues]);
     let scale = 0.013;
-    let scaled = globals.scaled(scale);
     // A bar from 0 to 60 and one from 410 to 488 under the first mask,
     // and a top edge hint at 300 under the second, which the last
     // contour's points follow.
@@ -360,12 +359,12 @@ fn fits_cff_stems_by_their_masks_and_zones() {
     let work = fit(
         &mut commands,
         Glyph {
-            id: 0,
             kind: Kind::Cff,
             hints: Some((&mut hints, 0)),
         },
         &globals,
-        &scaled,
+        scale,
+        || unreachable!("a hinted glyph needs no zones"),
         &mut scratch,
     );
     // Three units of work a point, and five for the 5 edges each of the
@@ -393,12 +392,12 @@ fn fits_cff_stems_by_their_masks_and_zones() {
     fit(
         &mut again,
         Glyph {
-            id: 0,
             kind: Kind::Cff,
             hints: Some((&mut fitted, 0)),
         },
         &globals,
-        &scaled,
+        scale,
+        || unreachable!("a hinted glyph needs no zones"),
         &mut scratch,
     );
     for (a, b) in ys(&commands).iter().zip(ys(&again)) {
@@ -413,31 +412,39 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
     // at 460 and the baseline at 0, and a bar from 450 to 470: at 20 ppem
     // its lower edge lies on pixel 9 and its upper edge in the x-height
     // zone, fitted to pixel 9 as well.
-    let mut load = |_: u16, commands: &mut Vec<Command>| {
+    let globals = Globals::new(1000, 3, |visit| visit(u32::from('x'), 1), Vec::new());
+    let mut loads = 0;
+    let mut load = |c, commands: &mut Vec<Command>| {
         commands.extend(rectangles(&[(0.0, 0.0, 500.0, 460.0)]));
-        true
+        loads += u32::from(c == 'x');
+        c == 'x'
     };
-    let globals = Globals::new(
-        1000,
-        3,
-        |visit| visit(u32::from('x'), 1),
-        &|c| (c == 'x').then_some(1),
-        &mut load,
-        Vec::new(),
-    );
+    // Glyph 2, which no character maps to, takes the face's main script.
+    let latin = globals.script_of(2);
+    // The scripts that share the reference characters' work are counted.
+    let each = |visit: &mut dyn FnMut(u32, u16)| {
+        "xωжשע"
+            .chars()
+            .zip(0..)
+            .for_each(|(c, id)| visit(u32::from(c), id));
+    };
+    assert_eq!(Globals::new(1000, 5, each, Vec::new()).covered(), 4);
     let scale = 0.02;
-    let scaled = globals.scaled(scale);
+    let style = globals.style(latin, &mut load).scaled(scale);
+    assert_eq!(globals.style(latin, &mut load).zones.len(), 2);
+    // One load measures both zones, and the second call takes none.
+    assert_eq!(loads, 1);
     let mut commands = rectangles(&[(0.0, 450.0, 400.0, 470.0)]);
     let mut scratch = Scratch::default();
     fit(
         &mut commands,
         Glyph {
-            id: 2,
             kind: Kind::Glyf { components: 0 },
             hints: None,
         },
         &globals,
-        &scaled,
+        scale,
+        || &style,
         &mut scratch,
     );
     let (low, high) = bounds(&commands);
@@ -452,7 +459,6 @@ fn snaps_a_bottom_edge_hint_into_its_zone() {
     let blues = Blues::new(&values(&[-15.0, 0.0, 480.0, 495.0], &[]), 16_000.0);
     let globals = empty_globals(vec![blues]);
     let scale = 0.013;
-    let scaled = globals.scaled(scale);
     let mut commands = rectangles(&[(0.0, -10.0, 300.0, 300.0)]);
     let mut hints = Hints {
         stems: vec![Stem {
@@ -465,12 +471,12 @@ fn snaps_a_bottom_edge_hint_into_its_zone() {
     fit(
         &mut commands,
         Glyph {
-            id: 0,
             kind: Kind::Cff,
             hints: Some((&mut hints, 0)),
         },
         &globals,
-        &scaled,
+        scale,
+        || unreachable!("a hinted glyph needs no zones"),
         &mut Scratch::default(),
     );
     assert_eq!(bounds(&commands).0, 0.0);
@@ -490,16 +496,16 @@ fn fits_contours_of_coincident_points_in_linear_time() {
     commands.push(Command::Close);
     commands.extend(rectangles(&[(0.0, 0.0, 400.0, 70.0)]));
     let globals = empty_globals(Vec::new());
-    let scaled = globals.scaled(0.016);
+    let style = ScaledStyle::default();
     fit(
         &mut commands,
         Glyph {
-            id: 0,
             kind: Kind::Glyf { components: 0 },
             hints: None,
         },
         &globals,
-        &scaled,
+        0.016,
+        || &style,
         &mut Scratch::default(),
     );
     assert!(ys(&commands).iter().all(|y| y.is_finite()));
@@ -574,24 +580,24 @@ fn fits_random_outlines_and_hints_within_a_pixel() {
             hints.masks.push((at, mask));
         }
         hints.masks.sort_by_key(|mask| mask.0);
+        let mut id = u16::MAX;
         let (glyph, globals) = if iteration % 2 == 0 {
             let glyph = Glyph {
-                id: 0,
                 kind: Kind::Cff,
                 hints: Some((&mut hints, 0)),
             };
             (glyph, &cff_globals)
         } else {
-            let id = random.below(u64::from(instance.face().glyph_count) + 2) as u16;
+            id = random.below(u64::from(instance.face().glyph_count) + 2) as u16;
             let glyph = Glyph {
-                id,
                 kind: Kind::Glyf { components: 0 },
                 hints: None,
             };
             (glyph, globals)
         };
-        let scaled = globals.scaled(scale);
-        fit(&mut commands, glyph, globals, &scaled, &mut scratch);
+        let style = instance.fit_style(id).scaled(scale);
+        let style = || &style;
+        fit(&mut commands, glyph, globals, scale, style, &mut scratch);
         for (a, b) in original.iter().zip(ys(&commands)) {
             assert!(
                 ((b - a) * scale).abs() <= 1.0 + 1e-3,

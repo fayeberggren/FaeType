@@ -13,8 +13,8 @@
 //!   `hintmask` makes active where they are drawn.
 //! - Any other glyph is analysed ([`autofit`]): segments and edges are
 //!   found on the outline and linked into stems, and fitted against the
-//!   per-face blue zones and standard stem heights ([`globals`]) of the
-//!   glyph's script; strong points move with the edges and weak points
+//!   blue zones and standard stem heights ([`globals`]) of the glyph's
+//!   script; strong points move with the edges and weak points
 //!   are interpolated.
 //!
 //! The method follows the published FreeType auto-hinter design (David
@@ -36,7 +36,7 @@ mod scripts;
 #[cfg(test)]
 mod tests;
 
-pub use globals::{Globals, Scaled};
+pub use globals::{Globals, ScaledStyle, Style};
 pub use points::Points;
 
 use super::outline::{Command, Hints, Kind};
@@ -103,30 +103,30 @@ impl Scratch {
 /// The glyph a fit applies to: how its outline was stored, and for a CFF
 /// or CFF2 glyph its stem hints and the index of its Private DICT.
 pub struct Glyph<'a> {
-    pub id: u16,
     pub kind: Kind,
     pub hints: Option<(&'a mut Hints, usize)>,
 }
 
-/// Fits `commands`, an outline in font units of `glyph`, at `scaled`'s
-/// size: by the glyph's CFF stem hints when it has horizontal ones, which
-/// are then rewritten to their fitted positions, and else by outline
-/// analysis against `globals`; an outline with a coordinate that is not
-/// finite is left alone. Only y coordinates change. Returns its work in
+/// Fits `commands`, an outline in font units of `glyph`, at `scale` pixels
+/// per font unit: by the glyph's CFF stem hints when it has horizontal
+/// ones, which are then rewritten to their fitted positions, and else by
+/// outline analysis against `style`, its script's at that size, which is
+/// asked for only then; an outline with a coordinate that is not finite is
+/// left alone. Only y coordinates change. Returns its work in
 /// units of at most about 210 instructions of the outlines measured:
 /// for an analysed outline one for each point and 8 for each segment, and
 /// for a hinted one 3 for each point and 5 for each 32 stem edges or fewer
 /// a hint mask chooses among. O(p log p) for p points, plus O(m × h) for m
 /// hint masks over h ≤ 96 stems.
-pub fn fit(
+pub fn fit<'a>(
     commands: &mut [Command],
     glyph: Glyph,
     globals: &Globals,
-    scaled: &Scaled,
+    scale: f32,
+    style: impl FnOnce() -> &'a ScaledStyle,
     scratch: &mut Scratch,
 ) -> u64 {
     scratch.stems.clear();
-    let scale = scaled.scale();
     if !(scale.is_finite() && scale > 0.0) {
         return 0;
     }
@@ -159,7 +159,7 @@ pub fn fit(
             let segments = autofit::fit(
                 &mut scratch.points,
                 globals.units_per_em(),
-                scaled.style(globals.style_of(glyph.id)),
+                style(),
                 scale,
                 &mut scratch.autofit,
                 &mut scratch.stems,

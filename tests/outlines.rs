@@ -42,10 +42,11 @@
 //! weighted work, its fill, overlap test, points flattened, decoder
 //! work, and grid fitting as [`RasterWork::weighted`] weighs them, within
 //! [`RasterWork::drain`] / [`DRAIN_MARGIN`], and no face's strains move
-//! from 0 ([`Face::strain`]). The reference glyphs of each location's
-//! fitting metrics load within [`MAX_REFERENCE_WORK`] /
-//! [`REFERENCE_MARGIN`] of decoder work together. It prints its own count,
-//! the heaviest glyphs, and the least margin at each size.
+//! from 0 ([`Face::strain`]). The reference characters that grid fitting
+//! measures a script by load within [`FaceInstance::reference_limit`] /
+//! [`REFERENCE_MARGIN`] of decoder work together at each location. It
+//! prints its own count, the heaviest glyphs, and the least margin at each
+//! size.
 //!
 //! A suite whose data is absent prints "not run".
 
@@ -62,10 +63,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use faetype::face::{
-    Face, FaceInstance, GlyphRaster, MAX_FLATTENED, MAX_REFERENCE_WORK, Meter, RasterWork, Scratch,
-};
-use faetype::fit::{Globals, Mode};
+use faetype::face::{Face, FaceInstance, GlyphRaster, MAX_FLATTENED, Meter, RasterWork, Scratch};
+use faetype::fit::Mode;
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
 use faetype::overlap::Sweep;
@@ -699,9 +698,9 @@ const RASTER_MARGIN: u64 = 4;
 const DRAIN_MARGIN: u64 = 2;
 const STROKE_WIDTH: f32 = 1.0 / 25.0;
 
-/// The margin each face's reference glyphs keep under
-/// [`MAX_REFERENCE_WORK`] at each location, at least 205 now.
-const REFERENCE_MARGIN: u64 = 32;
+/// The margin each script's reference characters keep under
+/// [`FaceInstance::reference_limit`] at each location, at least 195 now.
+const REFERENCE_MARGIN: u64 = 128;
 
 /// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
 /// the TTFs' copies. O(f log f) for f files.
@@ -784,28 +783,24 @@ fn locations(face: &Face) -> (Vec<Vec<(Tag, f32)>>, usize) {
     (locations, inside)
 }
 
-/// The decoder work the reference glyphs of `instance` take together, for
-/// a face of the character mapping `mapped`. O(as for [`Globals::new`]).
-fn reference_work(instance: &FaceInstance, mapped: &[(char, u16)], scratch: &mut Scratch) -> u64 {
-    let face = instance.face();
-    let mut work = 0;
-    Globals::new(
-        face.units_per_em(),
-        face.glyph_count,
-        |visit| {
-            for &(c, glyph) in mapped {
-                visit(u32::from(c), glyph);
-            }
-        },
-        &|c| instance.glyph(c),
-        &mut |glyph, commands| {
+/// The most decoder work the reference characters of one of `instance`'s
+/// scripts take. O(g) for g glyphs, and those characters' loads.
+fn reference_work(instance: &FaceInstance, scratch: &mut Scratch) -> u64 {
+    let globals = instance.fit_globals();
+    let mut most = 0;
+    for glyph in 0..instance.face().glyph_count {
+        let mut work = 0;
+        globals.style(globals.script_of(glyph), &mut |c, commands| {
+            let Some(glyph) = instance.glyph(c) else {
+                return false;
+            };
             let loaded = instance.outline(glyph, IDENTITY, scratch, commands);
             work += scratch.work();
             loaded.is_ok()
-        },
-        Vec::new(),
-    );
-    work
+        });
+        most = most.max(work);
+    }
+    most
 }
 
 /// Every glyph of `path`'s faces, named `name`, at each location within
@@ -828,19 +823,16 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
         let face = Arc::new(face);
         let scale = FLATTEN_SIZE / f32::from(face.units_per_em());
         let (locations, inside) = locations(&face);
-        let mapped: Vec<(char, u16)> = ('\0'..=char::MAX)
-            .filter_map(|c| Some((c, face.glyph(c)?)))
-            .collect();
         for (place, location) in locations.iter().enumerate() {
             let instance = FaceInstance::new(face.clone(), location);
-            let references = reference_work(&instance, &mapped, &mut scratch);
+            let references = reference_work(&instance, &mut scratch);
             let at = || format!("{name} face {index} at {location:?}");
             peaks.references.take(references, at);
-            report.check(if references <= MAX_REFERENCE_WORK / REFERENCE_MARGIN {
+            report.check(if references <= instance.reference_limit() / REFERENCE_MARGIN {
                 Ok(())
             } else {
                 Err(format!(
-                    "{}: {} units of reference glyphs, within {} times the limit",
+                    "{}: {} units for a script's reference characters, within {} times the limit",
                     at(),
                     number(references),
                     number(REFERENCE_MARGIN)
@@ -1235,8 +1227,8 @@ fn main() -> ExitCode {
         number(limits_not_run.len()),
     );
     println!(
-        "outlines: limits: the heaviest load spends {} ({}); the heaviest reference glyphs spend {} \
-         ({}); the heaviest flattening samples {} points ({})",
+        "outlines: limits: the heaviest load spends {} ({}); the heaviest script's reference \
+         characters spend {} ({}); the heaviest flattening samples {} points ({})",
         number(peaks.work.value),
         peaks.work.what,
         number(peaks.references.value),

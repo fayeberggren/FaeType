@@ -106,7 +106,6 @@ fn zones(
     let size = ppem as f32;
     let scale = size / units_per_em;
     let reach = units_per_em / 40.0;
-    let globals = instance.fit_globals();
     let (mut plain, mut out) = (Vec::new(), Vec::new());
     for c in ZONE_LETTERS.chars() {
         let Some(glyph) = instance.glyph(c) else {
@@ -124,7 +123,7 @@ fn zones(
         else {
             continue;
         };
-        let zones = &globals.styles()[globals.style_of(glyph)].zones;
+        let zones = &instance.fit_style(glyph).zones;
         let in_zone = |y: f32, top: bool| {
             zones.iter().any(|zone| {
                 let (a, b) = (
@@ -160,7 +159,6 @@ fn every_glyph(
     let size = ppem as f32;
     let scale = size / f32::from(instance.face().units_per_em());
     let globals = instance.fit_globals();
-    let scaled = globals.scaled(scale);
     let mut fit_scratch = fit::Scratch::default();
     let (mut plain, mut fitted, mut reloaded) = (Vec::new(), Vec::new(), Vec::new());
     let (mut moved, mut total) = (0, 0);
@@ -211,16 +209,17 @@ fn every_glyph(
         let mut again = fitted.clone();
         let mut hints = hints;
         let cff = matches!(info.kind, Kind::Cff | Kind::Cff2);
+        let style = instance.fit_style(glyph).scaled(scale);
         let hinted = cff && hints.stems.iter().any(|stem| stem.horizontal);
         fit::fit(
             &mut again,
             Glyph {
-                id: glyph,
                 kind: info.kind,
                 hints: cff.then_some((&mut hints, 0)),
             },
             globals,
-            &scaled,
+            scale,
+            || &style,
             &mut fit_scratch,
         );
         let refit = points(&again);

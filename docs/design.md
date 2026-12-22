@@ -482,13 +482,13 @@ Light mode takes its stems and zones from one of two sources:
 
 Outline analysis works in two stages:
 
-- **Per face:** it measures standard stem heights and the alignment zones, which
-  autohinters call blue zones (baseline, x-height, cap height, ascender,
-  descender), from reference characters of
-  Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, CJK, and other scripts
-  with such zones. The characters are those that the ttfautohint manual
-  (1.8.4) lists for FreeType's autofitter, without its clusters and its
-  subscript, superscript, and Khmer-symbol styles, plus FæType's own CJK set.
+- **Per script:** it measures standard stem heights and the alignment zones,
+  which autohinters call blue zones (baseline, x-height, cap height, ascender,
+  descender), from reference characters of Latin, Greek, Cyrillic, Hebrew,
+  Arabic, Devanagari, CJK, and other scripts with such zones. The characters
+  are those that the ttfautohint manual (1.8.4) lists for FreeType's
+  autofitter, without its clusters and its subscript, superscript, and
+  Khmer-symbol styles, plus FæType's own CJK set.
   Symbol faces, those whose best `cmap` subtable is 3/0 without a
   [font page](#cmap-characters-to-glyphs), get no script zones.
 - **Per glyph:** it finds the outline's nearly horizontal stretches (segments),
@@ -511,12 +511,17 @@ With outline analysis:
 | Strong: on-curve points elsewhere where the contour turns by more than about 4,8° | In proportion between the nearest edges below and above, or with the outermost edge when they lie past it |
 | Weak: control points and smooth on-curve points | In proportion between the nearest moved points of their contour, or with the nearer one when they lie outside both |
 
-The cost is O(points log points) per glyph. An instance measures its zones and
-standard stems once (`FaceInstance::fit_globals`), and a `Scratch` keeps them
-scaled for the instance and size it last fitted. The reference characters'
-glyphs load within 2²⁵ units of [decoder work](#outlines-and-variations)
-together (`MAX_REFERENCE_WORK`). A character past that counts as one that the
-face lacks.
+The cost is O(points log points) per glyph. An instance measures a script when
+it first analyses an outline of it (`FaceInstance::fit_style`), loading each of
+the script's reference characters once. A `Scratch` keeps the zones and stem
+scaled for the instance, size, and script it last fitted.
+
+The reference characters load within 2²⁸ units of
+[decoder work](#outlines-and-variations) an instance (`MAX_REFERENCE_WORK`),
+shared evenly among the scripts that the face covers, a quarter each at most. A
+character past its script's share counts as one that the face lacks. The heaviest
+found in [searching](#face-strain) are those of Handjet's Armenian. They take
+31.143.119 units, 1,4 times less than the share of Handjet's six scripts.
 
 ## Shaping
 
@@ -1949,6 +1954,12 @@ face hostile:
 
 **What is not metered.**
 
+- The loads of a script's reference characters ([Grid fitting](#grid-fitting)),
+  when an instance first analyses an outline of the script. They cost up to
+  7,9 × 10⁹ instructions a script and 4 times that an instance, and 7,6 × 10⁸
+  for the heaviest real script, Handjet's Armenian. Each setting of a variable
+  face's axes is an instance of its own and pays them again, so a hostile face
+  costs that much for each new setting it draws at.
 - The scaling of a colour bitmap.
 
 **What real fonts do.** No real font measured moves a strain from 0, whatever
