@@ -64,7 +64,7 @@ measures itself against.
 | [Rasterisation](#rasterisation) | One path renderer for glyphs, SVG, and strokes, with a CPU executor and a GPU executor | O(segment crossings + pixels) |
 | [Sparse strips](#sparse-strips) | Large paths, drawn only along their edges and as solid spans between | O(segments + tile rows they cross) |
 | [SIMD kernels](#simd-kernels) | Vector-instruction forms of the CPU executor's resolve and packing loops and of making lines from flattened points | As the scalar loops |
-| [Atlas](#atlas) | Entry keys, packing, page eviction | O(shelves in class) per entry |
+| [Atlas](#atlas) | Entry keys, packing, page eviction | O(pages), at most 8, per entry |
 | [Shared cache](#shared-cache) | Coverage shared between processes, optional | O(log entries) per lookup |
 | [Stroker](#stroker) | Centre-line paths turned into fill outlines | O(flattened segments + join and cap segments) |
 | [Colour glyphs](#colour-glyphs) | A font's colour drawings, in the formats COLRv1, COLRv0, SVG-in-OpenType, CBDT/CBLC, and sbix, and its black-and-white and greyscale bitmaps, in EBDT/EBLC. All are named after their tables | Per format |
@@ -2084,9 +2084,16 @@ the keys and slots. The caller owns the textures.
 |---|---|
 | Pages | R8 pages for coverage and RGBA8 pages for colour, premultiplied (already multiplied by its opacity), 2.048 × 2.048 each |
 | Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB). A new page is allocated only when every page is full |
-| Packing | In shelves, rows of entries of one height class (multiples of 4 px). Each entry has a 1 px empty gutter around it, so bilinear sampling under a rotation or skew never reads a neighbour. O(shelves in class) |
-| Eviction | At the budget, the least recently used page is cleared whole. Entries used in the frame being built are never evicted |
+| Packing | In shelves, rows of entries of one height class (multiples of 4 px). Each entry has a 1 px empty gutter around it, so bilinear sampling under a rotation or skew never reads a neighbour. Each class of a page fills one shelf at a time, and an entry goes into the first page whose shelf of its class has room for it, or that has rows for a new one. O(p) for the p pages of its kind |
+| Eviction | At the budget, the least recently used page is cleared whole. Entries used in the frame being built are never evicted. The page's entries are found no longer from then on, and each later insertion takes two such entries out of the lookup table. So clearing a page costs O(p), and the table never holds more entries than the pages have held at once. Of n that it holds when a page is cleared, that page's are gone n insertions later, and with them their keys' hold on faces and documents |
 | Crowded lookup table | A key's hash picks a place in the lookup table, and the entry lies within 16 places from there. When entries crowd those places, the table forgets one. Its pixels stay until its page is cleared, and it is drawn again into a new slot |
+
+An entry too wide for its class's shelf leaves the end of that shelf empty,
+which costs little. Eight pages filled with Latin text at nine sizes from 11 to
+96 px and CJK at six from 13 to 48 px hold 0,7 % fewer glyphs than if every
+shelf were searched for room. Latin text at 13, 16, and 24 px fills 81 % of the
+rows it takes, 90 % with 3.000 CJK characters at 16 and 24 px beside it, and
+emoji at 20, 32, and 64 px fill 91 %.
 
 **Keys.** What an entry is found by:
 
@@ -3014,6 +3021,10 @@ FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's
   glyphs on their own and keeps every entry it drew, and the next frame evicts.
   A picture and an EBDT bitmap kept while the pages were full move into
   entries, without a render, once a page has room.
+- **Atlas, cleared pages:** over thousands of insertions of random sizes that
+  clear pages again and again, a key finds the slot last given for it until
+  that slot's page is cleared and nothing from then on, and no two entries of a
+  page overlap. The lookup table holds no more entries than the pages have held.
 - **Atlas, kept images:**
   - a 300 px picture renders once, counted by the renders, and later frames get
     the very image kept;
