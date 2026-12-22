@@ -2510,8 +2510,8 @@ covers each measured unit of a stroke 1,1 to 8 times:
 
 The most that any glyph of Noto Color Emoji's COLRv1 build or of
 googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is
-439.911 units at 20 px per em (glyph 105 of the noto_flags CFF2 build) and
-1.174.819 at 4.096 px (glyph 2461 of the noto CFF2 build), a 14th of the cap.
+574.688 units at 20 px per em and 1.395.546 at 4.096 px, a 12th of the cap, both
+by glyph 254 of the noto_flags CFF2 build.
 
 ## Stroker
 
