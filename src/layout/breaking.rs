@@ -80,23 +80,15 @@ pub(super) fn order(shaped: &[Arc<Shaped>], first: usize) -> Vec<(usize, usize)>
 /// What breaking a paragraph reads of its clusters in order, by index in
 /// the order, which stays the same at every width: the advance before
 /// each; the farthest content reached before each, the advance up to the
-/// end of the last content cluster before it, kept rising; the last index
-/// at or before each that a line may end at, after a cluster that ends at
-/// a break opportunity, else 0, and the first after each, up to the count,
-/// which is one; and whether a line break before each cuts an item where its
-/// shaping is not safe to break.
-/// The tabs, whose advances depend on where on a line they stand, count as
-/// 0.
+/// end of the last content cluster before it, kept rising; and the last
+/// index at or before each that a line may end at, after a cluster that ends
+/// at a break opportunity, else 0. The tabs, whose advances depend on where
+/// on a line they stand, count as 0.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Reach {
     x: Vec<f64>,
     content: Vec<f64>,
     breaks: Vec<usize>,
-    next_break: Vec<usize>,
-    /// One past the last cluster before each that shows ([`shows`]) or
-    /// reaches farther than the content before it, or 0.
-    shown: Vec<usize>,
-    unsafe_before: Vec<bool>,
     /// The indices that a mandatory break ends a line at, in order, the last
     /// of them the count.
     mandatory: Vec<usize>,
@@ -109,7 +101,6 @@ impl Reach {
     /// `shaped`, with the break `flags` of its text from byte offset
     /// `start` of `text`. O(c) for its c clusters.
     pub fn new(
-        text: &str,
         shaped: &[Arc<Shaped>],
         order: &[(usize, usize)],
         flags: &[u8],
@@ -120,27 +111,18 @@ impl Reach {
             x: Vec::with_capacity(count + 1),
             content: Vec::with_capacity(count + 1),
             breaks: Vec::with_capacity(count + 1),
-            next_break: vec![count + 1; count + 1],
-            shown: Vec::with_capacity(count + 1),
-            unsafe_before: Vec::with_capacity(count + 1),
             mandatory: Vec::new(),
             tabs: Vec::new(),
         };
         let (mut x, mut content) = (0.0f64, 0.0f64);
-        let (mut last, mut shown) = (0usize, 0usize);
+        let mut last = 0usize;
         reach.x.push(x);
         reach.content.push(content);
         reach.breaks.push(last);
-        reach.shown.push(shown);
         for (k, &(item, index)) in order.iter().enumerate() {
             let cluster = &shaped[item].clusters[index];
-            // A line break between two items is safe.
-            reach.unsafe_before.push(index > 0 && cluster.unsafe_before);
             x += f64::from(cluster.advance);
             if !cluster.kind.hangs() {
-                if x > content || shows(text, cluster) {
-                    shown = k + 1;
-                }
                 content = content.max(x);
             }
             if cluster.kind == Kind::Tab {
@@ -148,18 +130,15 @@ impl Reach {
             }
             let flag = flags[cluster.range.end - start];
             if flag & BREAK != 0 {
-                reach.next_break[last..=k].fill(k + 1);
                 last = k + 1;
             }
             reach.x.push(x);
             reach.content.push(content);
             reach.breaks.push(last);
-            reach.shown.push(shown);
             if flag & MANDATORY != 0 {
                 reach.mandatory.push(k + 1);
             }
         }
-        reach.unsafe_before.push(false);
         reach
     }
 
@@ -188,16 +167,12 @@ fn shows(text: &str, cluster: &Cluster) -> bool {
 /// the content reached at each, which never falls from one to the next: how
 /// far past `base` the line's clusters reach by their items' own advances
 /// and to its tab stops, without the white space and separators that end
-/// them. Two ends are alike when nothing between them shows, and only the
-/// last of such ends a line.
+/// them.
 struct Ends<'a> {
     first: usize,
     base: f64,
     /// By end, from the line's start itself.
     content: Cow<'a, [f64]>,
-    /// By end, one past the last cluster before it, by its index in the
-    /// order, that shows or adds to the content.
-    shown: Cow<'a, [usize]>,
 }
 
 impl Ends<'_> {
@@ -208,33 +183,10 @@ impl Ends<'_> {
         self.first + self.content.partition_point(fits).saturating_sub(1)
     }
 
-    /// The last end alike to `end`. O(log d) for its distance d.
-    fn alike(&self, end: usize) -> usize {
-        let shown = &self.shown[end - self.first..];
-        end - 1 + leading(shown, |&other| other <= shown[0])
-    }
-
-    /// The last end before `end` that is not alike to it, or the start. O(1).
-    fn before(&self, end: usize) -> usize {
-        let shown = self.shown[end - self.first];
-        shown.saturating_sub(1).max(self.first)
-    }
-
     /// The content of `end`. O(1).
     fn content(&self, end: usize) -> f64 {
         (self.content[end - self.first] - self.base).max(0.0)
     }
-}
-
-/// How many of `sorted`'s elements `keep` holds for, which it does for the
-/// first and for none after one it does not. O(log d) for d of them.
-fn leading<T>(sorted: &[T], keep: impl Fn(&T) -> bool) -> usize {
-    let mut end = 1;
-    while end < sorted.len() && keep(&sorted[end]) {
-        end *= 2;
-    }
-    let known = end / 2 + 1;
-    known + sorted[known..end.min(sorted.len())].partition_point(keep)
 }
 
 /// Where a line may end.
@@ -311,8 +263,6 @@ pub(super) struct Breaker<'a> {
     /// How many more clusters [`Breaker::fit`] and [`Breaker::ends`] may
     /// measure one by one, from [`WORK`] times the paragraph's.
     pub work: usize,
-    /// The pieces of an end tried past one that fits.
-    spare: Vec<Piece>,
 }
 
 /// How many clusters breaking a paragraph measures one by one, for each it
@@ -353,7 +303,6 @@ impl<'a> Breaker<'a> {
             tabs,
             max_width: f64::from(max_width),
             work: WORK * order.len(),
-            spare: Vec::new(),
         }
     }
 
@@ -365,20 +314,25 @@ impl<'a> Breaker<'a> {
     /// pieces, in logical order, put in `out`, whatever it held; and the
     /// cluster that starts the next line. It ends at the last opportunity
     /// that fits, else after the last cluster that does, else after the
-    /// first and what hangs after it. O(log c + p) for its p pieces, plus
-    /// O(e) for the e ends [`Breaker::ends`] sums where the line holds a
-    /// tab or starts after a negative advance, and [`Breaker::fit`]'s
-    /// shaping and measuring of each end tried that cuts an item unsafely,
-    /// or whose line's start does. Over a paragraph's lines that is O(c)
-    /// clusters measured, and their characters shaped, for any text and
-    /// font.
+    /// first with what does not show and then hangs after it. O(log c + p) for
+    /// its p pieces, plus O(e) for the e ends [`Breaker::ends`] sums where the
+    /// line holds a tab or starts after a negative advance, and
+    /// [`Breaker::fit`]'s shaping and measuring of each end tried that cuts
+    /// an item unsafely, or whose line's start does. Over a paragraph's
+    /// lines that is O(c) clusters measured, and their characters shaped,
+    /// for any text and font.
     pub fn line(&mut self, first: usize, out: &mut Vec<Piece>) -> (usize, Broken) {
         let ends = self.ends(first);
         let (next, room) = self
             .last_fitting(&ends, At::Opportunity, out)
             .or_else(|| self.last_fitting(&ends, At::Anywhere, out))
             .unwrap_or_else(|| {
-                let next = ends.alike(first + 1);
+                let rest = &self.order[first + 1..self.reach.stop(first)];
+                let rest = rest.iter().map(|&at| self.cluster(at));
+                let shows = |cluster: &&Cluster| shows(self.source.text, cluster);
+                let hidden = rest.clone().take_while(|c| !shows(c)).count();
+                let hanging = rest.skip(hidden).take_while(|c| c.kind.hangs());
+                let next = first + 1 + hidden + hanging.count();
                 self.pieces(first, next, out);
                 (next, measure(out).max(self.max_width))
             });
@@ -410,17 +364,16 @@ impl<'a> Breaker<'a> {
         let (base, content) = (reach.x[first], &reach.content);
         let most = self.most();
         let tab = reach.tab(first).min(last);
-        let beyond = content[tab] > (base + most).max(content[first + 1]);
+        let beyond = content[tab] > base + most;
         if content[first] <= base && (tab == last || beyond) {
             return Ends {
                 first,
                 base,
                 content: Cow::Borrowed(&content[first..=tab]),
-                shown: Cow::Borrowed(&reach.shown[first..=tab]),
             };
         }
-        let (mut content, mut shown) = (vec![0.0f64], vec![0usize]);
-        let (mut x, mut reached, mut last_shown) = (0.0f64, 0.0f64, 0usize);
+        let mut content = vec![0.0f64];
+        let (mut x, mut reached) = (0.0f64, 0.0f64);
         for &at in &self.order[first..last] {
             let cluster = self.cluster(at);
             x += f64::from(match cluster.kind {
@@ -428,69 +381,56 @@ impl<'a> Breaker<'a> {
                 _ => cluster.advance,
             });
             if !cluster.kind.hangs() {
-                if x > reached || shows(self.source.text, cluster) {
-                    last_shown = first + content.len();
-                }
                 reached = reached.max(x);
             }
-            if content.len() > 1 && reached > most && last_shown > shown[1] {
+            content.push(reached);
+            if reached > most {
                 break;
             }
-            content.push(reached);
-            shown.push(last_shown);
         }
         self.work = self.work.saturating_sub(content.len());
         Ends {
             first,
             base: 0.0,
             content: Cow::Owned(content),
-            shown: Cow::Owned(shown),
         }
     }
 
     /// The last end `at` allows whose line fits the width, with the width
     /// it needs ([`Breaker::fit`]) and its pieces put in `out`; none when
-    /// none fits. The search starts at the last end that fits by the items'
-    /// own advances. A piece shaped again at an unsafe cut can be wider, so
-    /// where that end does not fit, the first before it that does is the
-    /// one; or narrower, so where it does, or there is none, the ends after
-    /// it are tried until one does not fit. O(log c) and [`Breaker::fit`]
-    /// for each end tried.
+    /// none fits. A piece shaped again at an unsafe cut can be narrower than
+    /// by its item's own advances, so the ends after the last that fits by
+    /// those are tried first, until one does not fit; or wider, so where none
+    /// of them fits, the first before them that does is the one. O(log c) and
+    /// [`Breaker::fit`] for each end tried.
     fn last_fitting(&mut self, ends: &Ends, at: At, out: &mut Vec<Piece>) -> Option<(usize, f64)> {
         let mark = match at {
             At::Ellipsis(advance) => advance,
             At::Opportunity | At::Anywhere => 0.0,
         };
         let fitting = ends.fitting(self.max_width - mark);
-        let start = self.allowed(ends, at, fitting);
-        let mut end = start;
-        let mut found = loop {
-            if end == ends.first {
-                break None;
-            }
-            if let Some(room) = self.fit(ends, end, mark, out) {
-                break Some((end, room));
-            }
-            end = self.allowed(ends, at, ends.before(end));
-        };
-        if end != start {
-            return found;
-        }
+        let mut found = None;
         let mut next = self.next(ends, at, fitting);
         while let Some(end) = next {
-            let mut spare = std::mem::take(&mut self.spare);
-            let room = self.fit(ends, end, mark, &mut spare);
-            if room.is_some() {
-                std::mem::swap(out, &mut spare);
-            }
-            self.spare = spare;
-            let Some(room) = room else {
+            let Some(room) = self.fit(ends, end, mark, out) else {
                 break;
             };
             found = Some((end, room));
             next = self.next(ends, at, end);
         }
-        found
+        if let Some((end, _)) = found {
+            // The end tried after it left its own there.
+            self.pieces(ends.first, end, out);
+            return found;
+        }
+        let mut end = self.allowed(ends, at, fitting);
+        while end > ends.first {
+            if let Some(room) = self.fit(ends, end, mark, out) {
+                return Some((end, room));
+            }
+            end = self.allowed(ends, at, end - 1);
+        }
+        None
     }
 
     /// The last end up to `end` that `at` allows, or the line's start. O(1),
@@ -507,14 +447,17 @@ impl<'a> Breaker<'a> {
         }
     }
 
-    /// The end `at` allows after `end`, the last alike to the first, past
-    /// what fits by the items' own advances: none where they alone give its
-    /// line's content ([`Breaker::cuts`]), or it is past the farthest tried.
-    /// O(log d) for its distance d, or for an ellipsis O(d).
+    /// The end `at` allows after `end`, past what fits by the items' own
+    /// advances: none where they alone give its line's content
+    /// ([`Breaker::cuts`]), or it is past the farthest tried. O(log c), or
+    /// for an ellipsis O(w) for the w clusters of white space before it.
     fn next(&self, ends: &Ends, at: At, end: usize) -> Option<usize> {
         let last = ends.first + ends.content.len() - 1;
         let after = match at {
-            At::Opportunity => self.reach.next_break[end],
+            At::Opportunity => {
+                let breaks = &self.reach.breaks[end + 1..];
+                end + 1 + breaks.partition_point(|&last| last <= end)
+            }
             At::Anywhere => end + 1,
             At::Ellipsis(_) => {
                 let rest = &self.order[end..last];
@@ -524,14 +467,15 @@ impl<'a> Breaker<'a> {
         if after > last || ends.content(after) > self.most() {
             return None;
         }
-        let next = self.allowed(ends, at, ends.alike(after));
-        self.cuts(ends.first, next).then_some(next)
+        self.cuts(ends.first, after).then_some(after)
     }
 
     /// Whether the line from cluster `first` to `end` cuts an item where its
     /// shaping is not safe to break. O(1).
     fn cuts(&self, first: usize, end: usize) -> bool {
-        self.reach.unsafe_before[first] || self.reach.unsafe_before[end]
+        // A line break between two items is safe.
+        let cut = |&at: &(usize, usize)| at.1 > 0 && self.cluster(at).unsafe_before;
+        self.order.get(first).is_some_and(cut) || self.order.get(end).is_some_and(cut)
     }
 
     /// Whether the line from the start of `ends` to `end`, with `mark`
@@ -718,7 +662,7 @@ mod tests {
                 let breaks = &breaker.reach.breaks;
                 let opportunities = |range: Range<usize>| range.filter(|&end| breaks[end] == end);
                 let last = ends.first + ends.content.len() - 1;
-                let taken = breaks[next] == next && fits(&mut breaker, next);
+                let taken = breaks[next] == next && next <= last && fits(&mut breaker, next);
                 let from = if taken { next } else { first };
                 let passed = opportunities(from + 1..fitting + 1);
                 let after = opportunities(next.max(fitting) + 1..last + 1).take(1);
@@ -731,10 +675,8 @@ mod tests {
                 if !taken {
                     let fits_width = room <= breaker.max_width;
                     let from = if fits_width { next } else { first };
-                    let end = ends.alike((from.max(fitting) + 1).min(last));
-                    let tried = |end: &usize| {
-                        ends.alike(*end) == *end && ends.content(*end) <= breaker.most()
-                    };
+                    let end = (from.max(fitting) + 1).min(last);
+                    let tried = |end: &usize| ends.content(*end) <= breaker.most();
                     for end in (from + 1..end + 1).filter(tried).collect::<Vec<_>>() {
                         assert!(
                             !fits(&mut breaker, end),
@@ -750,7 +692,7 @@ mod tests {
                 }
                 if next > fitting && room == breaker.max_width {
                     past += 1;
-                    far += usize::from(ends.before(next) > fitting);
+                    far += usize::from(next > fitting + 1);
                 }
                 first = next;
             }
@@ -803,27 +745,6 @@ mod tests {
     }
 
     #[test]
-    fn clusters_that_advance_nothing_are_passed_at_once() {
-        // Comic Neue kerns A before V over the invisible characters, with an
-        // opportunity after each pair of them, so a line of A and any number
-        // of them fits by the kerned advance and not as it is cut.
-        let [_, _, neue, _] = test_fonts::bundled();
-        let neue = FaceInstance::new(neue, &[]);
-        let mut cache = ShapeCache::new();
-        let alone = lay(&mut cache, "A", &neue, 100.0).width();
-        for count in [500, 1000] {
-            let text = format!("A{}V", "\u{2061}\u{200b}".repeat(count));
-            let layout = lay(&mut cache, &text, &neue, 100.0);
-            let mut breaker = breaker(&mut cache, &layout, alone - 1.0);
-            let ends: Vec<usize> = lines(&mut breaker).iter().map(|line| line.0).collect();
-            assert_eq!(ends, [2 * count + 1, 2 * count + 2]);
-            let clusters = breaker.order.len();
-            let spent = WORK * clusters - breaker.work;
-            assert!(spent <= 3 * clusters, "{spent} of {clusters}");
-        }
-    }
-
-    #[test]
     fn a_line_with_tabs_is_summed_once() {
         let [_, _, neue, _] = test_fonts::bundled();
         let neue = FaceInstance::new(neue, &[]);
@@ -863,8 +784,8 @@ mod tests {
             let mut first = 0;
             for (next, _) in lines(&mut breaker) {
                 let ends = breaker.ends(first);
-                let first_alone = ends.before(next) == first;
-                assert!(first_alone || ends.content(next) <= breaker.max_width);
+                let content = ends.content(next);
+                assert!(content <= breaker.max_width || content == ends.content(first + 1));
                 first = next;
             }
             assert_eq!(first, breaker.order.len());

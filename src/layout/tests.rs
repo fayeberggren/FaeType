@@ -664,7 +664,7 @@ fn broken_by(text: &str, width: f32, advance: impl Fn(char) -> f32) -> (Vec<&str
     let mut cache = ShapeCache::new();
     let order = breaking::order(&shaped, 0);
     let flags = breaking::flags(text, false);
-    let reach = breaking::Reach::new(text, &shaped, &order, &flags, 0);
+    let reach = breaking::Reach::new(&shaped, &order, &flags, 0);
     let source = Source {
         text,
         spans: &[],

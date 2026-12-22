@@ -257,7 +257,7 @@ impl ParagraphLayout {
             }
             let uniform = bidi.levels.iter().all(|&level| level == bidi.level);
             let order = breaking::order(&shaped[first..], first);
-            let reach = breaking::Reach::new(text, &shaped, &order, &flags, range.start);
+            let reach = breaking::Reach::new(&shaped, &order, &flags, range.start);
             let levels = if uniform {
                 Vec::new()
             } else {

@@ -1092,8 +1092,8 @@ Every other control draws its face's glyph or `.notdef`, visible as CSS Text 3
 (4) asks.
 
 A layout keeps its shaped items, with sums over each paragraph's clusters: the
-advance and the content reached before each, and the opportunities, mandatory or
-not, on either side of it.
+advance, the content reached, and the last opportunity before each. It also
+lists the mandatory breaks and the tabs.
 
 - **Finding a line's end** starts with a binary search over them, O(lines × log
   clusters), for the last end that fits. Where pieces are shaped again there,
