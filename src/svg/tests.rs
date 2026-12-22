@@ -842,6 +842,13 @@ fn parts_of_pattern_tiles_take_the_work_of_what_they_show() {
     let within = tile("p", 50, 180, &full("q"))
         + &tile("q", 5, 500, &(full("r") + &shadows))
         + &tile("r", 930, 1000, &halves);
+    // Dashes whose compilation for each part, as each shows its own pixels
+    // of the tile beside them, would pass it.
+    let ring =
+        r##"<circle cx="60" cy="60" r="90" fill="none" stroke="#000" stroke-dasharray="2 1"/>"##;
+    let disc = r##"<circle cx="80" cy="80" r="70"/>"##;
+    let dashed =
+        tile("p", 50, 180, &(full("q") + &ring.repeat(64) + disc)) + &tile("q", 0, 180, blue);
     let (clear, black) = ([0; 4], [0, 0, 0, 255]);
     let (sea, red) = ([0, 0, 255, 255], [255, 0, 0, 255]);
     for (tiles, corners) in [
@@ -850,6 +857,7 @@ fn parts_of_pattern_tiles_take_the_work_of_what_they_show() {
         (beside, [red, sea]),
         (grouped, [red, sea]),
         (within, [red, sea]),
+        (dashed, [sea, sea]),
     ] {
         let (work, drawn) = picture(&tiles);
         assert!(work.unwrap() < 11_700_000, "{tiles}");

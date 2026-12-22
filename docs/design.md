@@ -2546,8 +2546,9 @@ rasterises:
 
 **Compiling an SVG picture** charges the same limit beforehand, and the picture
 draws its pattern tiles and filtered images within it. Where parts of up to four
-of a pattern's tiles show, each draws alone. Their content compiles once, or for
-each part where it draws an image that holds only what one part shows. Compiling
+of a pattern's tiles show, each draws alone. Their content compiles once, or,
+where the tile has over four times the parts' pixels, for each part whose images
+hold only what it shows. Compiling
 counts the points that flattening samples, its overlap tests' work, each dash
 length resolved, and 16 pixel operations for each unit of its strokes' work.
 That covers each measured unit of a stroke 1,1 to 8 times:

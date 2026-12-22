@@ -444,12 +444,14 @@ impl Compiler<'_> {
     /// The image of a pattern's tiles within the windows `columns` and
     /// `rows`, each the children of `node` drawn at `opacity` under
     /// `state` from its corner. It counts against the picture's memory
-    /// before any of them draws. The first part's ops, from the tile's
-    /// corner, draw all parts, unless they draw no other pixels
-    /// ([`Compiler::cut`]) or the tile is so large that polygons, which
-    /// reach 2²² pixels, may not reach every part from its corner: then each
-    /// part has its own. O(the children's compilation, and drawing for each
-    /// part, at most four, or both for each, and the image's pixels).
+    /// before any of them draws. The ops of a whole tile, or of what one
+    /// tile shows, draw all parts where they cover at most four times the
+    /// parts' pixels. Past that the first part's do, unless they draw no
+    /// other pixels ([`Compiler::cut`]) or the tile is so large that
+    /// polygons, which reach 2²² pixels, may not reach every part from its
+    /// corner: then each part has its own. O(the children's compilation, and
+    /// drawing for each part, at most four, or both for each, and the
+    /// image's pixels).
     fn tiles(
         &mut self,
         node: usize,
@@ -463,6 +465,13 @@ impl Compiler<'_> {
         let outer = self.drawn_bytes;
         // The ops that draw every part, once compiled.
         let mut shared = None;
+        let ([left, right], [top, bottom]) = (columns.of_tile(), rows.of_tile());
+        if near && (right - left) * (bottom - top) <= 4.0 * columns.pixels * rows.pixels {
+            shared = Some(
+                self.tile(node, opacity, state, [left, top, right, bottom])?
+                    .0,
+            );
+        }
         for (y, [top, bottom]) in rows.tiles() {
             for (x, [left, right]) in columns.tiles() {
                 // Where the tile's corner lies as it draws, and the part.
@@ -579,6 +588,16 @@ impl Window {
             before: 0.0,
             start: 0.0,
             pixels: tile,
+        }
+    }
+
+    /// The pixels of a tile that hold every part of one in the window, from
+    /// its corner: those of the only one, or all. O(1).
+    fn of_tile(&self) -> [f64; 2] {
+        let mut tiles = self.tiles();
+        match (tiles.next(), tiles.next()) {
+            (Some((at, [from, to])), None) => [from - at, to - at],
+            _ => [0.0, self.tile],
         }
     }
 
