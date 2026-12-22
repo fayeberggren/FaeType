@@ -28,11 +28,11 @@
 //!
 //! **Limits.** Every glyph of every face of the HarfBuzz, KaTeX,
 //! color-fonts, and Noto Color Emoji font files and of `tests/fonts/`, at
-//! the default location, each axis's extremes,
-//! and each named instance, must load within [`MAX_WORK`] /
-//! [`WORK_MARGIN`] of decoder work, and at the default location flatten
-//! at [`FLATTEN_SIZE`] px per em within [`MAX_FLATTENED`] /
-//! [`FLATTEN_MARGIN`] points; and at each of
+//! the default location, each axis's extremes, each named instance, and
+//! [`INSIDE`] places spread over the inside of the design space, must load
+//! within [`MAX_WORK`] / [`WORK_MARGIN`] of decoder work, and at the
+//! default location and those inside flatten at [`FLATTEN_SIZE`] px per em
+//! within [`MAX_FLATTENED`] / [`FLATTEN_MARGIN`] points; and at each of
 //! [`FILL_SIZES`] px per em fill within [`raster::max_work`] /
 //! [`FILL_MARGIN`], drawing itself and not `.notdef`, and stroked, as a
 //! path drawn at that size, within [`raster::PATH_WORK`] ×
@@ -67,6 +67,7 @@ use faetype::raster::{self, FillRule};
 use faetype::strips::{self, Tiling};
 use faetype::stroke::{Cap, Join, StrokeStyle, stroke};
 use faetype::tables::Tag;
+use faetype::tables::var::Axis;
 
 use common::number;
 
@@ -664,8 +665,9 @@ const LIMIT_SETS: [&str; 4] = [
 ];
 
 /// The margin every real glyph keeps under [`MAX_WORK`]: the heaviest,
-/// glyph 1042 of color-fonts' noto_flags CFF build, spends 48.871.
-const WORK_MARGIN: u64 = 32;
+/// glyph 1 of HarfBuzz's BitcountInk.H.ttf inside its design space, spends
+/// 305.700.
+const WORK_MARGIN: u64 = 16;
 
 /// The size at which every glyph flattens, in pixels per em, and the
 /// margin it keeps there under [`MAX_FLATTENED`]: the heaviest, glyph
@@ -676,7 +678,7 @@ const FLATTEN_MARGIN: usize = 32;
 /// The sizes every glyph fills at and every glyph's outline is stroked
 /// at, in pixels per em; the margin each glyph's fill keeps under
 /// [`raster::max_work`] there, and each stroke's under
-/// [`raster::PATH_WORK`] times that, at least 8,4 and 6,3 now; and
+/// [`raster::PATH_WORK`] times that, at least 8,0 and 6,3 now; and
 /// the strokes' width in ems.
 const FILL_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
 const FILL_MARGIN: u64 = 4;
@@ -688,7 +690,7 @@ const STROKE_MARGIN: u64 = 2;
 const RASTER_MARGIN: u64 = 4;
 
 /// The margin each glyph's raster keeps under [`RasterWork::drain`] at
-/// each of [`FILL_SIZES`], at least 2,5 now.
+/// each of [`FILL_SIZES`], at least 3,9 now.
 const DRAIN_MARGIN: u64 = 2;
 const STROKE_WIDTH: f32 = 1.0 / 25.0;
 
@@ -751,27 +753,49 @@ struct Peaks {
     rasters: [Peak; FILL_SIZES.len()],
 }
 
-/// The default location, each axis's extremes, and each named instance
-/// of `face`. O(a × n) for a axes and n named instances.
-fn locations(face: &Face) -> Vec<Vec<(Tag, f32)>> {
+/// The places inside each variable face's design space the limits suite
+/// loads and draws at.
+const INSIDE: usize = 16;
+
+/// The default location and, for a variable face, [`INSIDE`] places spread
+/// evenly over its design space; then each axis's extremes and each named
+/// instance; and how many come before those. Along axis i of a, the
+/// places step by g⁻ⁱ of its range, i from 1, for the g with gᵃ⁺¹ = g + 1:
+/// the additive recurrence that generalises the golden ratio's. O(a × n)
+/// for n named instances.
+fn locations(face: &Face) -> (Vec<Vec<(Tag, f32)>>, usize) {
+    let axes = face.axes();
     let mut locations = vec![Vec::new()];
-    for axis in face.axes() {
+    if !axes.is_empty() {
+        let power = 1.0 / (axes.len() as f32 + 1.0);
+        let g = (0..32).fold(1.0f32, |g, _| (g + 1.0).powf(power));
+        for place in 1..=INSIDE {
+            let at = |(i, axis): (usize, &Axis)| {
+                let part = (0.5 + place as f32 / g.powi(i as i32 + 1)).fract();
+                (axis.tag, axis.min + (axis.max - axis.min) * part)
+            };
+            locations.push(axes.iter().enumerate().map(at).collect());
+        }
+    }
+    let inside = locations.len();
+    for axis in axes {
         locations.push(vec![(axis.tag, axis.min)]);
         locations.push(vec![(axis.tag, axis.max)]);
     }
     for instance in face.named_instances() {
-        let settings = face.axes().iter().map(|axis| axis.tag);
+        let settings = axes.iter().map(|axis| axis.tag);
         locations.push(settings.zip(instance.coordinates.iter().copied()).collect());
     }
-    locations
+    (locations, inside)
 }
 
 /// Every glyph of `path`'s faces, named `name`, at each location within
-/// the decoder-work limit, and at the default location flattened at
-/// [`FLATTEN_SIZE`], and filled and stroked at each of [`FILL_SIZES`]
-/// ([`check_fill`], [`check_stroke`]). O(f × l × g × w + f × g × (n + z ×
-/// r)) for f faces, l locations, g glyphs, w work units each, n points
-/// sampled, z sizes, and r, a fill's and a stroke's cost.
+/// the decoder-work limit, and at the default location and those inside
+/// flattened at [`FLATTEN_SIZE`], and filled and stroked at each of
+/// [`FILL_SIZES`] ([`check_fill`], [`check_stroke`]).
+/// O(f × l × g × (w + n + z × r)) for f faces, l locations, g glyphs, w
+/// work units each, n points sampled, z sizes, and r, a fill's and a
+/// stroke's cost.
 fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks) {
     let data = fs::read(path).unwrap();
     let faces = faetype::container::faces(&data).unwrap_or(1);
@@ -784,8 +808,9 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
         };
         let face = Arc::new(face);
         let scale = FLATTEN_SIZE / f32::from(face.units_per_em());
-        for location in locations(&face) {
-            let instance = FaceInstance::new(face.clone(), &location);
+        let (locations, inside) = locations(&face);
+        for (place, location) in locations.iter().enumerate() {
+            let instance = FaceInstance::new(face.clone(), location);
             for glyph in 0..face.glyph_count {
                 commands.clear();
                 let loaded = instance.outline(glyph, IDENTITY, &mut scratch, &mut commands);
@@ -804,7 +829,7 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
                     )),
                     _ => Ok(()),
                 });
-                if loaded.is_err() || !location.is_empty() {
+                if loaded.is_err() || place >= inside {
                     continue;
                 }
                 commands.clear();

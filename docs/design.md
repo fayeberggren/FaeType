@@ -426,8 +426,8 @@ cut short, but others in these malformed glyphs:
 | `USE_MY_METRICS` in a loop that the glyph is not part of | Takes the loop's last glyph | Takes its first |
 
 **Decoder work.** Each load counts its work as it goes, charging each part
-before it does it. It fails once the count passes 2²¹ units (`MAX_WORK`), or
-the limit a caller gives `FaceInstance::outline_within`.
+before it does it. It fails once the count passes 3 × 2²¹ units (`MAX_WORK`),
+or the limit a caller gives `FaceInstance::outline_within`.
 
 | Format | One unit for each |
 |---|---|
@@ -439,10 +439,13 @@ the limit a caller gives `FaceInstance::outline_within`.
 A `blend` without regions reads its operands and leaves them, so only this
 count bounds it.
 
+A glyph's heaviest load lies inside its face's design space, where the most
+tuples apply, and not at the axes' ends:
+
 | Heaviest load | Units | The limit is |
 |---|---|---|
-| Of the HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in `target/data/` and of `tests/fonts/`, at each axis extreme and named instance: glyph 1042 of color-fonts' noto_flags CFF build | 48.871 | 42 times that |
-| Measured anywhere: glyph 1554 of Handjet, at a corner of its design space | 283.771 | 7 times that |
+| Of the HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in `target/data/` and of `tests/fonts/`, at each axis extreme, named instance, and 16 places inside each design space: glyph 1 of HarfBuzz's `BitcountInk.H.ttf` | 305.700 | 20 times that |
+| Found in [searching](#face-strain) variable fonts' design spaces: glyph 1554 of Handjet, at `wght` 100, `ELGR` 1,35, and `ELSH` 15,5 | 3.083.491 | 2,04 times that |
 
 ## Grid fitting
 
@@ -1861,11 +1864,13 @@ instances share, and none falls below 0.
 
 | Meter | Filled by | Adds | Lets out |
 |---|---|---|---|
-| Raster | Each raster up to 4.096 px, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 2²³ plus a quarter of the glyph limit (`RasterWork::drain`). A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
-| Raster | Each outline load of `FaceInstance::extents` | Its decoder work, 16 a unit | No more than it adds, and at most 2²³ |
+| Raster | Each raster up to 4.096 px, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, which an outline load at its limit weighs, plus a quarter of the glyph limit (`RasterWork::drain`). A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
 | Raster | Each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2¹⁹, the weight of 2¹⁵ units |
 | Picture | A COLR or SVG glyph's picture below 1.022 px, where its limit still grows | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of a quarter of the limit. A picture that draws nothing lets out no more than it adds |
 | Decode | An SVG glyph or colour bitmap, at every size | 64 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | No more than it adds, and at most 64 × 2²¹ (`face::MAX_DECODED`) |
+
+An outline load of `FaceInstance::extents` fills no bucket, as it weighs no
+more than any raster lets out.
 
 An outline raster weighs each part of its work (`face::RasterWork`), about by
 what a unit of the part retires against a unit of fill work, 3,5 instructions:
@@ -1893,13 +1898,17 @@ each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
 
 | Outline glyphs | Instructions | The face turns hostile |
 |---|---|---|
-| Of dense points, weighing just under what a raster lets out | 2,7 × 10⁷ a raster at 16 px, 3,1 × 10⁷ at 64 px | Never |
-| Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,8 × 10⁹ in all | After 14 rasters |
-| The same at 64 px | 2,6 × 10⁹ in all | After 13 rasters |
-| An outline load of 2¹⁹ units, for extents | About 1,1 × 10⁷ a load | Never |
+| Loading in just under 3 × 2²¹ units, for extents or a raster at 16 px, most in `gvar` point numbers and deltas each packed as a run of its own | 1,5 × 10⁹ a load | Never |
+| Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,0 × 10⁸ a raster | Never |
+| Of 3.300 random curves at 4.096 px, weighing just under what a raster lets out there, coverage on the CPU included | 2,4 × 10⁹ a raster | Never |
+| Of 9.700 such curves, close to the glyph limit | 6,7 × 10⁹ a raster | At its third draw |
 | Phantom points read in just under 2¹⁵ units, for a varied advance: 4.095 tuples that each list three points | 3,9 × 10⁶ a read | Never |
 | Phantom points read in 793.000 units, for a varied advance: 60 tuples for the same 6.553 points, each point number and delta packed as a run of its own | 6,1 × 10⁹ in all | After 89 reads |
-| A chain of composites, 131.000 points loading 1.047.456 units, for extents | 2,9 × 10⁹ in all | After 129 extents |
+
+At 16 px a raster's own limits hold it close to what it lets out, but for its
+overlap test, which has none. One at every limit adds 5.512.192 units more
+without that test, and its face turns hostile after 195. With the combs' test,
+of 2.477.304 units, it adds 84.785.920 more, and its face turns hostile after 13.
 
 | Image glyphs | As a bitmap | In an SVG glyph | The face turns hostile |
 |---|---|---|---|
@@ -1933,17 +1942,22 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 
 | Heaviest | Under what it lets out |
 |---|---|
-| Raster: glyphs 1554 and 1562 of Handjet, with every axis at an extreme | 1,5 times or more, at every size of the table below |
+| Raster: glyph 1563 of Handjet at 4.096 px, at `wght` 900, `ELGR` 1,34, and `ELSH` 13 | 1,58 times, and 2,0 or more at each smaller size of the table below |
 | Colour picture: glyph 254 of color-fonts' noto_flags CFF2 build at 8 px | 1,22 times or more |
-| Outline load: 283.771 units | 1,85 times, of an extents' load |
 | Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.237 units | 3,98 times |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
 
-The rasters and pictures are those of the test data, of 12 variable and colour
-families from Google Fonts, of Noto Sans CJK SC's variable build, and of a
-desktop's system fonts. Each was measured at the default location, at each
-axis's extremes, at every corner of the design space (1.024 sampled ones past
-10 axes), and at each named instance.
+The pictures are those of the test data, of 12 variable and colour families
+from Google Fonts, of Noto Sans CJK SC's variable build, and of a desktop's
+system fonts. Each was measured at the default location, at each axis's
+extremes, at every corner of the design space (1.024 sampled ones past 10
+axes), and at each named instance.
+
+The heaviest outline loads, reads, and rasters lie inside design spaces, so
+those of 174 variable fonts were searched: the test data's, a desktop's, and
+Google Fonts families with unusual axes. Every glyph was weighed at the places
+above and at random ones. The settings of the heaviest were then moved axis by
+axis for as long as that made them heavier.
 
 No real font's SVG glyph measured embeds an image. Fontself, a tool that makes
 bitmap SVG fonts, could not be measured, as no font of its was available. It
@@ -1964,12 +1978,12 @@ work fits it:
 | Size, px | 8 | 16 | 32 | 64 | 256 | 1.024 | 4.096 |
 |---|---|---|---|---|---|---|---|
 | Glyph limit | 2.098.176 | 3.149.824 | 5.259.264 | 9.502.720 | 35.651.584 | 152.043.520 | 806.354.944 |
-| Glyph | 13,7 | 18,7 | 17,9 | 14,2 | 8,5 | 8,4 | 10,7 |
+| Glyph | 13,7 | 18,7 | 17,5 | 13,3 | 8,0 | 8,2 | 10,6 |
 | Stroke, against 4 × the glyph limit | 6,4 | 7,9 | 8,9 | 9,1 | 9,3 | 7,5 | 6,3 |
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
-| Raster drain, what a raster lets out | 8.913.152 | 9.176.064 | 9.703.424 | 10.764.288 | 17.301.504 | 46.399.488 | 209.977.344 |
-| Raster | 6,0 | 6,0 | 5,8 | 5,5 | 4,0 | 2,5 | 2,8 |
+| Raster drain, what a raster lets out | 101.187.840 | 101.450.752 | 101.978.112 | 103.038.976 | 109.576.192 | 138.674.176 | 302.252.032 |
+| Raster | 20,1 | 20,2 | 20,2 | 20,3 | 19,0 | 7,4 | 3,9 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
@@ -1979,7 +1993,7 @@ work fits it:
 
 | Row | What was drawn |
 |---|---|
-| Glyph, and a raster's flattening and weighted work | The glyphs of the test data's real fonts, at the default location |
+| Glyph, and a raster's flattening and weighted work | The glyphs of the test data's real fonts, at the default location and 16 places inside each design space |
 | Stroke | Every such glyph's outline, 1/25 em wide with round joins, at the glyph's size |
 | COLR fill | The fills and clips of the test data's COLR fonts |
 | Colour picture | The pictures of those COLR fonts and of HarfBuzz's SVG-in-OpenType test fonts, counted in all |

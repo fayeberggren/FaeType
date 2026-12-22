@@ -740,15 +740,9 @@ impl Scratch {
 /// The largest side of a glyph's raster, as an `i32`.
 const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 
-/// What each outline load outside a raster, of [`FaceInstance::extents`],
-/// lets out of its face's [`Meter::Raster`] strain, at most what it adds:
-/// 2²³ units, a quarter of [`MAX_WORK`] weighted as a raster weighs its
-/// load, which the heaviest load measured, 283.771 units, keeps 1,85 times
-/// under.
-const LOAD_DRAIN: u64 = 1 << 23;
-
-/// [`LOAD_DRAIN`] for each read of phantom points, for a varied advance
-/// without `HVAR` or a vertical origin without `VORG`: 2¹⁹ units, 2¹⁵ of
+/// What each read of phantom points, for a varied advance without `HVAR` or
+/// a vertical origin without `VORG`, lets out of its face's
+/// [`Meter::Raster`] strain, at most what it adds: 2¹⁹ units, 2¹⁵ of
 /// decoder work. The heaviest read of the real fonts measured, of glyph 380
 /// of Geist Pixel, had it no `HVAR`, takes 8.237.
 const PHANTOM_DRAIN: u64 = 1 << 19;
@@ -781,11 +775,10 @@ pub enum Meter {
     /// Each outline raster, glyph and `.notdef` fallback together, up to
     /// [`crate::paint::MAX_SIDE`] px per em: its weighted work
     /// ([`RasterWork::weighted`]), letting out [`RasterWork::drain`], or
-    /// no more than its work when it draws nothing; and each outline load
-    /// of [`FaceInstance::extents`] and read of phantom points, for a
-    /// varied advance without `HVAR` or a vertical origin without `VORG`,
-    /// weighed as a raster's load, letting out no more than it adds and at
-    /// most 2²³, or 2¹⁹ for phantom points.
+    /// no more than its work when it draws nothing; and each read of phantom
+    /// points, for a varied advance without `HVAR` or a vertical origin
+    /// without `VORG`, weighed as a raster's load, letting out no more than
+    /// it adds and at most 2¹⁹.
     Raster,
     /// Each colour picture below 1.022 px per em, where its limit
     /// ([`crate::paint::max_work`]) grows with the size: 32 for each pixel
@@ -854,12 +847,13 @@ impl RasterWork {
     }
 
     /// What each outline raster at `size` px per em lets out of its
-    /// face's [`Meter::Raster`] strain: 2²³ + a quarter of
-    /// [`raster::max_work`], which the heaviest raster of every real font
-    /// measured keeps 1,5 times under, so a face's rasters cost at most
-    /// this much each without filling it. O(1).
+    /// face's [`Meter::Raster`] strain: the weight of an outline load at its
+    /// limit, 16 × [`MAX_WORK`], + a quarter of [`raster::max_work`]. The
+    /// heaviest raster found in searching variable fonts' design spaces
+    /// keeps 1,5 times under it, so a face's rasters cost at most this much
+    /// each without filling it. O(1).
     pub fn drain(size: f32) -> u64 {
-        (1 << 23) + raster::max_work(size) / 4
+        16 * MAX_WORK + raster::max_work(size) / 4
     }
 
     /// The most points an outline raster's flattening at `size` px per em
@@ -1256,24 +1250,14 @@ impl FaceInstance {
         let mut work = Work::new(MAX_WORK);
         let coords = &self.0.coords;
         let phantoms = glyf::phantoms(&source, glyph, coords, &mut scratch.glyf, &mut work);
-        self.strain_load(work.spent, PHANTOM_DRAIN);
-        Some(phantoms)
-    }
-
-    /// Counts the decoder `work` of an outline load outside a raster, of
-    /// [`FaceInstance::extents`], or of a read of phantom points into the
-    /// face's [`Meter::Raster`] strain as a raster weighs its load
-    /// ([`RasterWork::weighted`]), letting out at most what it adds and at
-    /// most `drain`. O(1).
-    fn strain_load(&self, work: u64, drain: u64) {
-        let weighted = RasterWork {
-            decode: work.min(MAX_WORK),
+        let read = RasterWork {
+            decode: work.spent.min(MAX_WORK),
             ..RasterWork::default()
         }
         .weighted();
-        self.0
-            .face
-            .strain_by(Meter::Raster, weighted, weighted.min(drain));
+        let face = &self.0.face;
+        face.strain_by(Meter::Raster, read, read.min(PHANTOM_DRAIN));
+        Some(phantoms)
     }
 
     /// The largest metric magnitude after variations.
@@ -1601,9 +1585,8 @@ impl FaceInstance {
     /// gives them for a glyph it draws from its outline: for a `glyf` glyph
     /// at the default location, its header's bounds with `hmtx`'s left side
     /// bearing; otherwise the bounds of its outline's points but the start
-    /// of a contour that draws nothing, rounded outward, the load going
-    /// into the face's [`Meter::Raster`] strain. A glyph flat in one axis,
-    /// as a line is, has a bearing and size of zero there, and a varied
+    /// of a contour that draws nothing, rounded outward. A glyph flat in one
+    /// axis, as a line is, has a bearing and size of zero there, and a varied
     /// `glyf` glyph then in the other too; an empty glyph has zero in both.
     /// A flat part of an accented CFF glyph counts, where HarfBuzz leaves
     /// it out. A bitmap or colour picture that the glyph draws as does not
@@ -1639,7 +1622,6 @@ impl FaceInstance {
         let loaded = self
             .outline(glyph, IDENTITY, scratch, &mut commands)
             .is_ok();
-        self.strain_load(scratch.work, LOAD_DRAIN);
         let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         // The start of a contour nothing is drawn from yet.
         let mut start = None;
@@ -2573,7 +2555,7 @@ mod tests {
     }
 
     #[test]
-    fn heavy_varied_extents_and_advances_strain_their_face() {
+    fn heavy_varied_advances_strain_their_face_and_extents_do_not() {
         // Glyph 1 a contour of 40.000 points, and glyphs 2 to 16 each the
         // glyph before as a component, so loading glyph 16 moves each
         // point 15 times. Glyph 17 claims as many points, and 28 tuples
@@ -2608,27 +2590,21 @@ mod tests {
         let mut scratch = Scratch::default();
         let level = || face.strain(Meter::Raster);
         let advance = f32::from(face.hmtx().advance(16));
-        // A light load lets out all it adds.
-        assert!(instance.extents(1, &mut scratch).is_some());
-        assert_eq!(level(), 0);
-        // A heavy one adds its weight past the drain.
         assert!(instance.extents(16, &mut scratch).is_some());
-        let weighted = 16 * scratch.work();
-        assert!(weighted > LOAD_DRAIN);
-        assert_eq!(level(), weighted - LOAD_DRAIN);
-        // Its advance reads its phantom points alone, which is light.
+        assert!(16 * scratch.work() > PHANTOM_DRAIN);
+        // Its advance reads its phantom points alone, which is light and
+        // lets out all it adds.
         assert_eq!(instance.advance(16, &mut scratch), advance);
-        assert_eq!(level(), weighted - LOAD_DRAIN);
+        assert_eq!(level(), 0);
         // Glyph 17's pass over the deltas of its other points: a visit, 28
         // axes, and the runs of 28 tuples.
         assert_eq!(instance.advance(17, &mut scratch), advance);
         let read = 16 * (1 + 28 + 28 * 2 * zeros.len() as u64);
         assert!(read > PHANTOM_DRAIN);
-        let after = weighted - LOAD_DRAIN + read - PHANTOM_DRAIN;
-        assert_eq!(level(), after);
-        // Such reads turn the face hostile, which then reads neither: no
+        assert_eq!(level(), read - PHANTOM_DRAIN);
+        // Such reads turn the face hostile, which then loads neither: no
         // extents, and hmtx's advance.
-        face.strain_by(Meter::Raster, MAX_STRAIN - after, 0);
+        face.strain_by(Meter::Raster, MAX_STRAIN - level(), 0);
         assert!(!face.hostile());
         assert_eq!(instance.advance(17, &mut scratch), advance);
         assert!(face.hostile());
@@ -2636,6 +2612,38 @@ mod tests {
         assert_eq!(instance.extents(16, &mut scratch), None);
         assert_eq!(instance.advance(16, &mut scratch), advance);
         assert_eq!(level(), hostile);
+    }
+
+    #[test]
+    fn a_load_as_heavy_as_a_real_one_draws_and_strains_nothing() {
+        // Glyph 1 a contour of 65.000 points, glyphs 2 to 15 each the glyph
+        // before as a component, and glyph 16 three of the last, so loading
+        // it moves each of its 195.000 points 15 times.
+        let points: Vec<(i16, i16, bool)> = (0..65_000)
+            .map(|i| ((i % 1000) as i16, (i / 1000) as i16, true))
+            .collect();
+        let part = |glyph, y| (glyph, 0x0002, [0, y], vec![]);
+        let mut glyphs = vec![vec![], simple_glyph(&[points], false)];
+        for glyph in 1..15 {
+            glyphs.push(composite(&[part(glyph, 0)]));
+        }
+        glyphs.push(composite(&[part(15, 0), part(15, 100), part(15, 200)]));
+        let data = font_with(&glyphs, vec![(b"fvar", wght_fvar())]);
+        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+        let instance = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]);
+        let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
+        let at = [0.0, 0.0];
+        for _ in 0..3 {
+            lines.clear();
+            let drawn = instance.raster(16, 64.0, at, Mode::None, &mut scratch, &mut lines);
+            // Not .notdef, which is empty.
+            assert!(drawn.is_some());
+            // More than Handjet's glyph 1554 takes at `wght` 100, `ELGR`
+            // 1,35, and `ELSH` 15,5.
+            assert!(scratch.work() > 3_083_041);
+            assert_eq!(face.strain(Meter::Raster), 0);
+        }
+        assert!(instance.extents(16, &mut scratch).is_some());
     }
 
     fn instance(data: Vec<u8>) -> FaceInstance {
@@ -3028,7 +3036,7 @@ mod tests {
     }
 
     #[test]
-    fn a_heavy_overlap_test_decides_exactly_and_strains_the_face() {
+    fn a_heavy_overlap_test_decides_exactly_and_counts_in_the_strain() {
         // Glyph 1: 5.600 squares of 20 units, 40 apart, 80 a row; glyph 2 a
         // composite of three of them apart, so it takes the overlap test.
         let squares: Vec<Vec<(i16, i16, bool)>> = (0..5600i16)
@@ -3052,24 +3060,23 @@ mod tests {
         let info = face.polygons(2, at, &mut scratch, &mut polygons).unwrap();
         let (overlaps, tested) = face.overlap_within(info, &polygons, u64::MAX, &mut scratch);
         assert!(!overlaps && polygons.points.len() == 67_200);
-        // Its 32 units of fill work a unit pass the raster's drain, so the
-        // glyph draws exactly, and strains its face each time.
-        assert!(32 * tested > RasterWork::drain(16.0), "{tested}");
-        let mut lines = Vec::new();
-        let mut draw = || {
+        let (at, mut lines) = ([0.0, 0.0], Vec::new());
+        let (_, work) = face.raster_lines(2, 16.0, at, Mode::None, &mut scratch, &mut lines);
+        assert_eq!(work.overlap, tested);
+        // The test is most of the raster's weight, by which each draw, less
+        // the drain, moves the strain.
+        assert!(2 * 32 * tested > work.weighted(), "{tested}");
+        let level =
+            |draws: u64| (1 << 29) + draws * work.weighted() - draws * RasterWork::drain(16.0);
+        face.face().strain_by(Meter::Raster, 1 << 29, 0);
+        for draws in 1..=2 {
             lines.clear();
-            let (_, work) =
-                face.raster_lines(2, 16.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines);
-            assert_eq!(work.overlap, tested);
             let drawn = face
-                .raster(2, 16.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines)
+                .raster(2, 16.0, at, Mode::None, &mut scratch, &mut lines)
                 .unwrap();
             assert!(!drawn.overlap && !drawn.hostile);
-            work.weighted() - RasterWork::drain(16.0)
-        };
-        let excess = draw();
-        assert_eq!(draw(), excess);
-        assert_eq!(face.face().strain(Meter::Raster), 2 * excess);
+            assert_eq!(face.face().strain(Meter::Raster), level(draws));
+        }
     }
 
     #[test]
@@ -3132,10 +3139,15 @@ mod tests {
             fill: 4,
         };
         assert_eq!(work.weighted(), 4 + 32 * 3 + 16 * (2 + 1));
-        assert_eq!(
-            RasterWork::drain(16.0),
-            (1 << 23) + raster::max_work(16.0) / 4
-        );
+        // An outline load at its limit, + a quarter of the fill's.
+        let load = RasterWork {
+            decode: MAX_WORK,
+            ..RasterWork::default()
+        };
+        for size in [16.0, 4096.0] {
+            let drain = load.weighted() + raster::max_work(size) / 4;
+            assert_eq!(RasterWork::drain(size), drain);
+        }
         assert_eq!(
             RasterWork::max_flattened(16.0),
             raster::max_work(16.0) as usize / 16
@@ -3152,7 +3164,7 @@ mod tests {
         face.strain_by(Meter::Raster, 0, 4);
         assert_eq!(level(), 0);
         // A raster at every one of its limits at 16 px passes the drain
-        // there by 30,7 million units without an overlap test, and 36 such
+        // there by 5,5 million units without an overlap test, and 195 such
         // rasters turn a face hostile; at 4.096 px it stays within it.
         let heavy = RasterWork {
             decode: MAX_WORK,
@@ -3161,8 +3173,8 @@ mod tests {
             fill: raster::max_work(16.0),
         };
         let excess = heavy.weighted() - RasterWork::drain(16.0);
-        assert_eq!(excess, 30_678_016);
-        assert_eq!(MAX_STRAIN.div_ceil(excess), 36);
+        assert_eq!(excess, 5_512_192);
+        assert_eq!(MAX_STRAIN.div_ceil(excess), 195);
         assert!(heavy.weighted() < RasterWork::drain(4096.0));
         // A raster drains its face up to 4.096 px, and beyond leaves it.
         face.strain_by(Meter::Raster, 100, 0);

@@ -17,11 +17,11 @@ use super::raster::UNIT;
 use super::tables::{Error, Result, Tag};
 
 /// The most decoder work one outline load may spend, as [`Work`] counts
-/// it: 2²¹. The heaviest load measured, glyph 1554 of Handjet's variable
-/// build at a corner of its design space, spends 283.771, a 7th of it;
-/// the test data's heaviest, glyph 1042 of color-fonts' noto_flags CFF
-/// build, 48.871.
-pub const MAX_WORK: u64 = 1 << 21;
+/// it: 3 × 2²¹, 2,04 times the 3.083.491 of the heaviest load found in
+/// searching variable fonts' design spaces: glyph 1554 of Handjet at
+/// `wght` 100, `ELGR` 1,35, and `ELSH` 15,5, where more of its tuples apply
+/// than at any corner.
+pub const MAX_WORK: u64 = 3 << 21;
 
 /// An outline load's decoder work, counted as the decoder reaches it, and
 /// the most it may spend: for `glyf`, each glyph its tree visits, six

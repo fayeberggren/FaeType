@@ -170,7 +170,9 @@ unit test prints, such as `spirv-val not run`. To see those lines too, add
 ### Real fonts against the limits
 
 These checks show how far real fonts and documents stay under FæType's limits.
-Each fails when a margin falls below its floor:
+Each fails when a margin falls below its floor. `tests/outlines.rs` checks at
+the default location and at 16 places inside each design space, and the
+decoder work at the axes' extremes and named instances as well:
 
 | Suite | What must keep its margin | Sizes, px |
 |---|---|---|
