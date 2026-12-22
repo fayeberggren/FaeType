@@ -1736,6 +1736,21 @@ fn indic_reph_moves_after_its_base() {
 }
 
 #[test]
+fn a_zwnj_before_the_base_takes_the_half_form_from_the_consonant_before_it() {
+    // `half` makes 52 of any KA before the base.
+    let half = lookup(1, vec![single(&[43], &[52])]);
+    let gsub = layout_table_for(b"dev2", &[(b"half", &[0])], &[], &[half]);
+    let face = face(&[(b"GSUB", gsub)]);
+    // KA virama SSA, and KA virama KA ZWNJ virama SSA.
+    let shaped = |text| ids(&devanagari(&face, text));
+    assert_eq!(shaped("\u{915}\u{94D}\u{937}"), [52, 46, 44]);
+    assert_eq!(
+        shaped("\u{915}\u{94D}\u{915}\u{200C}\u{94D}\u{937}"),
+        [52, 46, 43, 27, 46, 44]
+    );
+}
+
+#[test]
 fn indic_broken_clusters_take_dotted_circles_and_lookups_keep_to_syllables() {
     let face = devanagari_face();
     // An I after a space has no base: it takes a dotted circle and goes

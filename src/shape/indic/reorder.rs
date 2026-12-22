@@ -253,11 +253,11 @@ fn sort(
 /// reph, `half` (with `blwf` where the script forms below-base forms
 /// before the base too) before the base, `blwf`, `abvf`, and `pstf`
 /// after it, and `pref` on the first halant + consonant after the base
-/// the font forms one of; a ZWNJ after the base takes `half` from the
-/// glyphs back to the consonant before it, as the specifications ask of
-/// consonant + halant + ZWNJ. `scratch` is space the run's syllables
-/// share. O(syllable² + syllable × lookups × rules), for a syllable of at
-/// most [`MAX_LENGTH`](super::super::syllable::MAX_LENGTH) glyphs.
+/// the font forms one of; a ZWNJ takes `half` from the glyphs back to the
+/// consonant before it, as the specifications ask of consonant + halant +
+/// ZWNJ. `scratch` is space the run's syllables share. O(syllable² +
+/// syllable × lookups × rules), for a syllable of at most
+/// [`MAX_LENGTH`](super::super::syllable::MAX_LENGTH) glyphs.
 pub fn initial(
     plan: &IndicPlan,
     t: &Tables,
@@ -345,17 +345,12 @@ pub fn initial(
             }
         }
     }
-    for i in after..end {
-        if is_joiner(&buffer.info[i]) && category(&buffer.info[i]) == Zwnj {
-            let mut j = i;
-            loop {
-                j -= 1;
-                buffer.info[j].mask &= !masks.half;
-                if j <= start || is_consonant(&buffer.info[j]) {
-                    break;
-                }
-            }
+    let mut before_zwnj = false;
+    for info in buffer.info[start..end].iter_mut().rev() {
+        if before_zwnj {
+            info.mask &= !masks.half;
         }
+        before_zwnj = is(info, &[Zwnj]) || before_zwnj && !is_consonant(info);
     }
 }
 
