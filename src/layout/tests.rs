@@ -574,6 +574,19 @@ fn a_break_inside_a_ligature_draws_its_characters() {
 }
 
 #[test]
+fn a_line_that_overflows_once_the_work_is_spent_says_so() {
+    // Sixty letters draw as one as wide as each, so a line of a few of them
+    // that ends inside another has room by its own advance alone, and takes
+    // most of the work to find that out.
+    let face = ligature_face(&['a'], &[1; 60], None);
+    let layout = small(&"a".repeat(2400), &face, 39.0, None);
+    assert!(layout.lines().iter().any(|line| line.width > 39.0));
+    for line in layout.lines() {
+        assert!(line.content_width() >= line.width);
+    }
+}
+
+#[test]
 fn a_ligature_right_to_left_stands_over_its_parts() {
     let text = "\u{5d0}\u{5dc}\u{5d1}";
     let letters = ['\u{5d0}', '\u{5dc}', '\u{5d1}'];

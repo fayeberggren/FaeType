@@ -485,22 +485,28 @@ impl<'a> Breaker<'a> {
     /// any width from that to this one the line ends at `end` too. O(1)
     /// where it does not, else O(p) for its p pieces, tabs or not; where an
     /// end cuts an item unsafely, always that, the shaping of the pieces
-    /// cut, and the measuring of the line's clusters, until `work` is spent
-    /// and the items' own advances decide.
+    /// cut, and the measuring of the line's clusters. Once `work` is spent,
+    /// the items' own advances decide, and the width needed is the line's
+    /// or, where its pieces are wider, theirs.
     fn fit(&mut self, ends: &Ends, end: usize, mark: f64, out: &mut Vec<Piece>) -> Option<f64> {
         let first = ends.first;
         let own = ends.content(end) + mark;
-        let safe = !self.cuts(first, end);
-        if safe || self.work == 0 {
-            return (own <= self.max_width).then(|| {
-                self.pieces(first, end, out);
-                if safe { own } else { self.max_width }
-            });
+        let (safe, spent) = (!self.cuts(first, end), self.work == 0);
+        if (safe || spent) && own > self.max_width {
+            return None;
+        }
+        self.pieces(first, end, out);
+        let least = if spent {
+            self.max_width
+        } else {
+            own.min(self.max_width)
+        };
+        if safe {
+            return Some(least);
         }
         self.work = self.work.saturating_sub(end - first);
-        self.pieces(first, end, out);
         let content = measure(out) + mark;
-        (content <= self.max_width).then(|| content.max(own).min(self.max_width))
+        (spent || content <= self.max_width).then(|| content.max(least))
     }
 
     /// The last line of a layout its line limit cuts, which starts at byte

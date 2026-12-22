@@ -1067,7 +1067,7 @@ have no spaces between them. Advances come from the shaped runs.
 |---|---|
 | The break falls at a glyph flagged unsafe to break | Both pieces are shaped again, and the line ends there if it fits as it is then. Shaping sets the flag wherever a substitution, ligature, joining form, or kerning pair spans the boundary, as HarfBuzz's `UNSAFE_TO_BREAK` |
 | The break falls elsewhere | The glyphs split as they are |
-| A word is wider than the line, and so has no opportunity in it | It breaks at grapheme boundaries, as with CSS `overflow-wrap: anywhere`. So a line overflows only where one grapheme cluster is wider than it |
+| A word is wider than the line, and so has no opportunity in it | It breaks at grapheme boundaries, as with CSS `overflow-wrap: anywhere`. So a line overflows only where one grapheme cluster is wider than it, or where the work below has run out |
 | The layout has a line limit, and the text goes on past it | The last line ends with an ellipsis, U+2026 from the fallback chain, after the last grapheme cluster that fits, at the end of the paragraph's own direction |
 
 Words are not hyphenated: a soft hyphen draws nothing and is no place to break,
@@ -1101,14 +1101,15 @@ lists the mandatory breaks and the tabs.
   until one fits, or forward while they do.
 - **The work is bounded.** A paragraph measures 32 clusters in this way for each
   it has. After that, its lines end where the advances of the shaped items put
-  them.
+  them. Such a line overflows where its pieces, shaped again, are wider, and
+  `Line::content_width` gives their width.
 - **Tabs, and negative advances**, which positioning can give, make a line's
   content depend on where the line starts. Its clusters are then summed once, up
   to twice its width.
 - **A width fits what it was measured from.** Cluster advances are multiples of
   1/65.536 px, whose sums in `f64` are exact however they are taken. A layout
-  whose lines fit keeps them in every width from the largest that they report
-  (`Line::content_width`) to the one it was broken in.
+  whose lines fit keeps them, unless the work runs out, in every width from the
+  largest that they report (`Line::content_width`) to the one it was broken in.
 - **Breaking again** at another width, line limit, or alignment gives the lines
   that a new layout would. It shapes only the ellipsis and the pieces that a
   line now cuts at an unsafe break.

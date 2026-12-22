@@ -340,7 +340,8 @@ impl Line {
     /// piece shaped again there is narrower; for a justified line, the width
     /// it fills. In every width from the largest of its lines' to the one it
     /// was broken in, a layout that overflows neither keeps its lines, laid
-    /// out again or re-broken.
+    /// out again or re-broken, unless measuring them runs out of work
+    /// (`docs/design.md`, Paragraph layout, step 3).
     pub fn content_width(&self) -> f32 {
         self.content
     }
