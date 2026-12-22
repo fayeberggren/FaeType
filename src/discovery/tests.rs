@@ -1660,6 +1660,19 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
     let sum = cache::checksum(&file[24..]);
     file[16..24].copy_from_slice(&sum.to_le_bytes());
     assert_eq!(cache::decode(&file).err(), Some(Corrupt("unreadable file")));
+    // A part of the last face of another length than its bytes in the data:
+    // its family names, instances, scripts, and coverage, by the place of
+    // its count or length in the record.
+    for place in [40, 77, 79, 81] {
+        for change in [1u8, 0xff] {
+            let mut file = cache::encode(&index);
+            let at = file.len() - cache::FACE + place;
+            file[at] = file[at].wrapping_add(change);
+            let sum = cache::checksum(&file[24..]);
+            file[16..24].copy_from_slice(&sum.to_le_bytes());
+            assert!(cache::decode(&file).is_err(), "{place} {change}");
+        }
+    }
     // Such a file is discarded and rebuilt.
     let path = root.path().join("cache").join(cache::file_name());
     let mut repeated = index.clone();

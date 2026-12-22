@@ -3,19 +3,21 @@
 //!
 //! The file is little-endian: the magic `FTfi`, the format, the payload's
 //! length and [`checksum`], then the payload: the walked directories with
-//! their entries' names in one run of bytes; the face records' [`Records`],
-//! their strings in one run of text and their other variable-length parts
-//! in one run of data; the walked files, each with its path's place in the
-//! data, its size, its times, its face count, and whether its read was
-//! refused; and each file's face records in turn, a fixed
-//! number of bytes each ([`FACE`]). Any process of the user can write it,
-//! so it is untrusted input: every count is checked against the bytes left
-//! and against the limit the scan keeps to (faces per file, names,
-//! instances, scripts, pages, and the index's totals) before anything is
-//! allocated, every place in the records is checked to lie within them,
-//! every value is validated as the scan that wrote it would have made it,
-//! and a file that fails any check is discarded and the index rebuilt. So
-//! the decoded index takes memory linear in the file's size.
+//! their entries' names in one run of bytes; the face records'
+//! [`Records`], their strings in one run of text and, in one run of data,
+//! the files' paths and then each face's lists and coverage in turn; the
+//! walked files, each with its path's length, its size, its times, its
+//! face count, and whether its read was refused; and each file's face
+//! records in turn, a fixed number of bytes each ([`FACE`]). The data's
+//! parts are told by their lengths alone, so that no two faces can share
+//! one. Any process of the user can write it, so it is untrusted input:
+//! every count is checked against the bytes left and against the limit the
+//! scan keeps to (faces per file, names, instances, scripts, pages, and
+//! the index's totals) before anything is allocated, every place in the
+//! records is checked to lie within them, every value is validated as the
+//! scan that wrote it would have made it, and a file that fails any check
+//! is discarded and the index rebuilt. So the decoded index takes memory
+//! linear in the file's size.
 //!
 //! The file is read whole into memory, not mapped: the records read their
 //! parts from its text and data in place, and a mapping of a file other
@@ -51,7 +53,7 @@ const MAX_NAME: usize = 255;
 
 /// The cache format, in the file name and the header; a change to what
 /// the file holds increments it.
-pub const FORMAT: u32 = 8;
+pub const FORMAT: u32 = 9;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 
@@ -65,19 +67,18 @@ const RESERVE: usize = 1024;
 const MAX_SIZE: u64 = 256 << 20;
 
 /// The bytes of a face record: its index; its six names' places in the
-/// text (start, then length, `u16::MAX` for none); its family name list's
-/// start in the data and count; its weight, width, italic, and oblique
-/// intervals (minimum, then maximum, zeros for none); a byte of flags
-/// (italic present, oblique present, `morx` only, outlines, bold); its
-/// axes; its colour formats; its named instance list's start and count;
-/// its script tags' start and count; and its coverage block's start and
+/// text (start, then length, `u16::MAX` for none); its count of family
+/// names; its weight, width, italic, and oblique intervals (minimum, then
+/// maximum, zeros for none); a byte of flags (italic present, oblique
+/// present, `morx` only, outlines, bold); its axes; its colour formats; its
+/// counts of named instances and of script tags; and its coverage block's
 /// length.
-pub(crate) const FACE: usize = 4 + 6 * 6 + 6 + 4 * 8 + 3 + 6 + 6 + 8;
+pub(crate) const FACE: usize = 4 + 6 * 6 + 2 + 4 * 8 + 3 + 2 + 2 + 4;
 
-/// The bytes of a walked file: its path's start in the data and length,
-/// its size, its modification and status-change times, its face count, and
-/// 1 when its read was refused, else 0.
-const FILE: usize = 4 + 4 + 8 + 8 + 8 + 4 + 1;
+/// The bytes of a walked file: its path's length, its size, its
+/// modification and status-change times, its face count, and 1 when its
+/// read was refused, else 0.
+const FILE: usize = 4 + 8 + 8 + 8 + 4 + 1;
 
 /// The cache file's name.
 pub fn file_name() -> String {
@@ -251,7 +252,6 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
     tables.u32(index.files.len() as u32);
     for file in &index.files {
         let path = records.push_bytes(file.path().as_os_str().as_bytes());
-        tables.u32(path.start);
         tables.u32(path.len);
         tables.u64(file.size);
         tables.i64(file.mtime);
@@ -319,9 +319,8 @@ fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord) {
         out.u32(at.start);
         out.u16(at.len);
     };
-    let list = |out: &mut Writer, at: Span, entry: usize| {
-        out.u32(at.start);
-        out.u16((at.len as usize / entry) as u16);
+    let count = |out: &mut Writer, list: Span, entry: usize| {
+        out.u16((list.len as usize / entry) as u16);
     };
     out.u32(face.index);
     let names = [
@@ -347,7 +346,7 @@ fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord) {
         entries.extend_from_slice(&at.len.to_le_bytes());
     }
     let family_names = records.push_bytes(&entries);
-    list(out, family_names, NAME_ENTRY);
+    count(out, family_names, NAME_ENTRY);
     for interval in [
         Some(face.weight),
         Some(face.width),
@@ -382,15 +381,16 @@ fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord) {
         }
     }
     let instances = records.push_bytes(&entries);
-    list(out, instances, INSTANCE_ENTRY);
+    count(out, instances, INSTANCE_ENTRY);
     let scripts = records.push_bytes(face.records.bytes(face.parts.scripts));
-    list(out, scripts, TAG_ENTRY);
+    count(out, scripts, TAG_ENTRY);
     let coverage = records.push_bytes(face.coverage().block());
-    out.u32(coverage.start);
     out.u32(coverage.len);
 }
 
-/// The index of a cache file's bytes, every field checked. O(n).
+/// The index of a cache file's bytes, every field checked. O(n) for n
+/// bytes: no two faces share a part, and each pair of a face's family names,
+/// at most [`MAX_NAMES`] of [`MAX_NAME_BYTES`], is compared.
 pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     let mut header = Reader { data, at: 0 };
     if header.take(4)? != MAGIC {
@@ -463,7 +463,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     let text = String::from_utf8(reader.bytes()?.to_vec()).map_err(|_| Corrupt("text"))?;
     let data = reader.bytes()?.to_vec();
     let records = Arc::new(Records { text, data });
-    // A file takes its path's place, size, times, face count, and whether
+    // A file takes its path's length, size, times, face count, and whether
     // its read was refused; the paths lie one after another from the start
     // of the data.
     let count = reader.count(FILE, usize::MAX)?;
@@ -474,23 +474,23 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         let file: &[u8; FILE] = reader.take(FILE)?.try_into().expect("FILE bytes");
         let field = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("4 bytes"));
         let path_at = Span {
-            start: field(0),
-            len: field(4),
+            start: paths_end,
+            len: field(0),
         };
         let path = records.data.get(path_at.range()).unwrap_or_default();
-        if path_at.start != paths_end || path.first() != Some(&b'/') || path.len() >= MAX_PATH {
+        if path.first() != Some(&b'/') || path.len() >= MAX_PATH {
             return Err(Corrupt("path"));
         }
         paths_end += path_at.len;
-        let size = u64::from_le_bytes(file[8..16].try_into().expect("8 bytes"));
-        let mtime = i64::from_le_bytes(file[16..24].try_into().expect("8 bytes"));
-        let ctime = i64::from_le_bytes(file[24..32].try_into().expect("8 bytes"));
-        let count = field(32);
+        let size = u64::from_le_bytes(file[4..12].try_into().expect("8 bytes"));
+        let mtime = i64::from_le_bytes(file[12..20].try_into().expect("8 bytes"));
+        let ctime = i64::from_le_bytes(file[20..28].try_into().expect("8 bytes"));
+        let count = field(28);
         if count > MAX_FACES {
             return Err(Corrupt("count"));
         }
         // An unreadable file has no faces.
-        let unreadable = match file[36] {
+        let unreadable = match file[32] {
             0 => false,
             1 if count == 0 => true,
             _ => return Err(Corrupt("unreadable file")),
@@ -519,11 +519,13 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     }
     index.faces.reserve_exact(count);
     let mut totals = Totals::default();
+    let mut parts_end = paths_end;
     for file in &index.files {
         let mut last = None;
         for _ in 0..file.faces {
             let bytes = reader.take(FACE)?.try_into().expect("FACE bytes");
-            let face = read_record(bytes, &records, file)?;
+            let face = read_record(bytes, &records, parts_end, file)?;
+            parts_end = face.parts.coverage.range().end as u32;
             // As a file's faces come: in ascending order, within the
             // collection limit, and within the index's limits.
             if last.is_some_and(|last| last >= face.index)
@@ -536,14 +538,15 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             index.faces.push(face);
         }
     }
-    if reader.at != payload.len() {
+    if reader.at != payload.len() || parts_end as usize != records.data.len() {
         return Err(Corrupt("trailing bytes"));
     }
     Ok(index)
 }
 
-/// The face record of `file` in the [`FACE`] bytes `bytes`, its parts in
-/// `records`, as the scan makes one: each name a string of at most
+/// The face record of `file` in the [`FACE`] bytes `bytes`, its strings in
+/// `records`, and its lists and then its coverage in their data from
+/// `start` on, as the scan makes one: each name a string of at most
 /// [`MAX_NAME_BYTES`], at most [`MAX_NAMES`] family names, none repeated,
 /// [`MAX_INSTANCES`] named instances with values within ±[`FIXED_MAX`],
 /// and [`MAX_SCRIPTS`] script tags in ascending order; intervals in order
@@ -553,6 +556,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
 fn read_record(
     bytes: &[u8; FACE],
     records: &Records,
+    start: u32,
     file: &FileEntry,
 ) -> Result<FaceRecord, Corrupt> {
     let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
@@ -569,16 +573,20 @@ fn read_record(
             return Err(Corrupt("name"));
         }
     }
-    // A list's place: its start and its count of `entry` bytes each;
-    // `None` for one past the data or of more than `max` entries.
-    let list = |at: usize, entry: usize, max: usize| {
-        let count = usize::from(u16_at(at + 4));
-        let span = Span {
-            start: u32_at(at),
-            len: (count * entry) as u32,
-        };
-        let bytes = records.data.get(span.range()).filter(|_| count <= max);
-        bytes.map(|bytes| (span, bytes))
+    // The place and the bytes of the next part, `len` long; `None` past the
+    // data.
+    let mut end = start;
+    let mut part = |len: u32| {
+        let place = Span { start: end, len };
+        let bytes = records.data.get(place.range())?;
+        end = place.range().end as u32;
+        Some((place, bytes))
+    };
+    // Those of a list of `entry` bytes each, its count at `at`; `None` for
+    // one of more than `max` entries, too.
+    let mut list = |at: usize, entry: usize, max: usize| {
+        let count = usize::from(u16_at(at));
+        part((count * entry) as u32).filter(|_| count <= max)
     };
     let Some((family_names, entries)) = list(40, NAME_ENTRY, MAX_NAMES) else {
         return Err(Corrupt("list"));
@@ -595,11 +603,11 @@ fn read_record(
     if (1..count).any(|i| (0..i).any(|j| same(family(i), family(j)))) {
         return Err(Corrupt("family name repeated"));
     }
-    let flags = bytes[78];
+    let flags = bytes[74];
     if flags > 31 {
         return Err(Corrupt("flags"));
     }
-    let axes = Axes(bytes[79]);
+    let axes = Axes(bytes[75]);
     if axes.0 & !(Axes::WGHT | Axes::WDTH | Axes::SLNT | Axes::ITAL) != 0 {
         return Err(Corrupt("axes"));
     }
@@ -616,10 +624,10 @@ fn read_record(
         true => interval(at, range, axis).map(Some),
         false => (u32_at(at) == 0 && u32_at(at + 4) == 0).then_some(None),
     };
-    let weight = interval(46, WEIGHT_RANGE, Axes::WGHT);
-    let width = interval(54, WIDTH_RANGE, Axes::WDTH);
-    let italic = slope(62, flags & 1 != 0, ITALIC_RANGE, Axes::ITAL);
-    let oblique = slope(70, flags & 2 != 0, OBLIQUE_RANGE, Axes::SLNT);
+    let weight = interval(42, WEIGHT_RANGE, Axes::WGHT);
+    let width = interval(50, WIDTH_RANGE, Axes::WDTH);
+    let italic = slope(58, flags & 1 != 0, ITALIC_RANGE, Axes::ITAL);
+    let oblique = slope(66, flags & 2 != 0, OBLIQUE_RANGE, Axes::SLNT);
     let (Some(weight), Some(width), Some(italic), Some(oblique)) = (weight, width, italic, oblique)
     else {
         return Err(Corrupt("interval"));
@@ -627,11 +635,11 @@ fn read_record(
     if italic.is_none() && oblique.is_none() {
         return Err(Corrupt("slope"));
     }
-    let color = ColorFormats(bytes[80]);
+    let color = ColorFormats(bytes[76]);
     if color.0 & !ColorFormats::ALL != 0 {
         return Err(Corrupt("colour formats"));
     }
-    let Some((instances, entries)) = list(81, INSTANCE_ENTRY, MAX_INSTANCES) else {
+    let Some((instances, entries)) = list(77, INSTANCE_ENTRY, MAX_INSTANCES) else {
         return Err(Corrupt("list"));
     };
     // An `f32`'s magnitude orders as its bits without the sign do, which
@@ -648,7 +656,7 @@ fn read_record(
             return Err(Corrupt("instance"));
         }
     }
-    let Some((scripts, tags)) = list(87, TAG_ENTRY, MAX_SCRIPTS) else {
+    let Some((scripts, tags)) = list(79, TAG_ENTRY, MAX_SCRIPTS) else {
         return Err(Corrupt("list"));
     };
     // Tags compare as their bytes do, which big-endian words keep.
@@ -662,14 +670,10 @@ fn read_record(
         }
         previous = Some(tag);
     }
-    let coverage = Span {
-        start: u32_at(93),
-        len: u32_at(97),
-    };
-    match records.data.get(coverage.range()) {
-        Some(block) if Coverage::valid(block) => {}
+    let coverage = match part(u32_at(81)) {
+        Some((place, block)) if Coverage::valid(block) => place,
         _ => return Err(Corrupt("coverage")),
-    }
+    };
     Ok(FaceRecord {
         index: u32_at(0),
         size: file.size,
