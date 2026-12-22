@@ -103,6 +103,15 @@ fn removed(class: BidiClass) -> bool {
     matches!(class, RLE | LRE | RLO | LRO | PDF | BN)
 }
 
+/// Whether a character of this class can put one of a paragraph at level 0
+/// on a higher level: those written right to left, Arabic numbers (I1), and
+/// what opens an embedding, override, or isolate (X2–X5c). Without them W7
+/// makes every European number L, and all characters stay at level 0. O(1).
+fn raises(class: BidiClass) -> bool {
+    use BidiClass::*;
+    matches!(class, R | AL | AN | LRE | RLE | LRO | RLO) || isolate_initiator(class)
+}
+
 fn isolate_initiator(class: BidiClass) -> bool {
     matches!(class, BidiClass::LRI | BidiClass::RLI | BidiClass::FSI)
 }
@@ -146,18 +155,22 @@ impl Paragraph {
     /// level P2 and P3 find when `None`. O(n).
     pub fn new(text: &str, level: Option<u8>) -> Paragraph {
         let mut classes = Vec::with_capacity(text.len());
-        let mut brackets = Vec::with_capacity(text.len());
-        for c in text.chars() {
-            let properties = props::get(c);
-            classes.push(properties.bidi_class);
-            brackets.push(match properties.bracket_type {
-                BracketType::None => Bracket::None,
-                BracketType::Open => Bracket::Open(canonical(c)),
-                BracketType::Close => Bracket::Close(canonical(
-                    props::paired_bracket(c).expect("a closing bracket's pair"),
-                )),
-            });
+        classes.extend(text.chars().map(|c| props::get(c).bidi_class));
+        if level != Some(1) && !classes.iter().any(|&class| raises(class)) {
+            return Paragraph {
+                level: 0,
+                levels: vec![0; classes.len()],
+                classes,
+            };
         }
+        let bracket = |c| match props::get(c).bracket_type {
+            BracketType::None => Bracket::None,
+            BracketType::Open => Bracket::Open(canonical(c)),
+            BracketType::Close => Bracket::Close(canonical(
+                props::paired_bracket(c).expect("a closing bracket's pair"),
+            )),
+        };
+        let brackets: Vec<Bracket> = text.chars().map(bracket).collect();
         Paragraph::resolve(classes, &brackets, level)
     }
 
@@ -766,6 +779,29 @@ mod tests {
         // P2 skips isolates.
         assert_eq!(levels(&[RLI, R, PDI, L], None).0, 0);
         assert_eq!(levels(&[R, L], Some(0)).0, 0);
+    }
+
+    #[test]
+    fn classes_that_raise_no_level_leave_every_character_at_0() {
+        let flat = [L, EN, ES, ET, CS, NSM, BN, B, S, WS, ON, PDF, PDI];
+        assert!(!flat.into_iter().any(raises));
+        // Every text of up to four such classes.
+        let mut texts: Vec<Vec<BidiClass>> = vec![Vec::new()];
+        for from in [0, 1, 14, 183] {
+            let last = texts[from..].iter();
+            let longer: Vec<_> = last
+                .flat_map(|text| flat.map(|class| [&text[..], &[class]].concat()))
+                .collect();
+            texts.extend(longer);
+        }
+        assert_eq!(texts.len(), 30_941);
+        for text in texts {
+            for level in [None, Some(0)] {
+                let paragraph = Paragraph::from_classes(&text, level);
+                assert_eq!(paragraph.level, 0, "{text:?}");
+                assert!(paragraph.levels.iter().all(|&level| level == 0), "{text:?}");
+            }
+        }
     }
 
     #[test]
