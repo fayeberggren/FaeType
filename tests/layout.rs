@@ -27,8 +27,8 @@ use faetype::face::{Face, FaceInstance};
 #[cfg(target_os = "linux")]
 use faetype::layout::Families;
 use faetype::layout::{
-    Affinity, Align, Cursor, Decoration, Faces, Glyph, ParagraphLayout, Presentation, Style,
-    StyleSpan,
+    Affinity, Align, Cursor, Decoration, Faces, Glyph, GlyphRun, Line, ParagraphLayout,
+    Presentation, Style, StyleSpan,
 };
 use faetype::shape::Direction;
 use faetype::shape::cache::ShapeCache;
@@ -111,6 +111,11 @@ fn spans(text: &str, faces: &[&FaceInstance], size: f32) -> Vec<StyleSpan> {
     }]
 }
 
+/// The first line of `layout`.
+fn first(layout: &ParagraphLayout) -> Line<'_> {
+    layout.lines().next().expect("a layout has a line")
+}
+
 /// Whether a line break that `LineBreakTest.txt` expects before `offset`
 /// is one CSS's `line-break: normal` forbids, as `tests/unicode.rs`
 /// excuses it: before a wide or ambiguous PO or after such a PR. O(n).
@@ -162,9 +167,8 @@ fn invariants(layout: &ParagraphLayout, text: &str) -> Result<(), String> {
             return Err(format!("line {:?} does not start at {at}", line.range));
         }
         at = line.range.end;
-        let mut clusters: Vec<usize> = layout
-            .runs(line)
-            .iter()
+        let mut clusters: Vec<usize> = line
+            .runs()
             .flat_map(|run| run.glyphs())
             .map(|glyph| glyph.cluster)
             .collect();
@@ -242,7 +246,7 @@ fn rebreaks(
     spans: &[StyleSpan],
     direction: Option<Direction>,
 ) -> Result<usize, String> {
-    let total: f32 = layout.lines().iter().map(|line| line.width).sum();
+    let total: f32 = layout.lines().map(|line| line.width).sum();
     let steps = (2.0 * total / MONO_ADVANCE).round() as usize + 2;
     for step in (0..=steps).rev().chain([usize::MAX]) {
         let width = match step {
@@ -268,8 +272,8 @@ fn rebreaks(
             return Err(format!(
                 "re-broken at {} ({max_lines:?}, {align:?}): {:?}, not {:?}",
                 number(width),
-                layout.lines(),
-                fresh.lines()
+                layout.lines().collect::<Vec<_>>(),
+                fresh.lines().collect::<Vec<_>>()
             ));
         }
     }
@@ -312,7 +316,6 @@ fn line_break_case(
     );
     let ends: BTreeSet<usize> = free
         .lines()
-        .iter()
         .map(|line| line.range.end)
         .filter(|&at| at < len)
         .collect();
@@ -321,12 +324,7 @@ fn line_break_case(
     }
     // Each cluster's advance, by its first byte, and the cluster starts.
     let mut advances: BTreeMap<usize, f32> = BTreeMap::new();
-    for glyph in free
-        .lines()
-        .iter()
-        .flat_map(|l| free.runs(l))
-        .flat_map(|r| r.glyphs())
-    {
+    for glyph in free.lines().flat_map(|l| l.runs()).flat_map(|r| r.glyphs()) {
         *advances.entry(glyph.cluster).or_default() += glyph.advance;
     }
     let mut starts: BTreeSet<usize> = advances.keys().copied().collect();
@@ -397,7 +395,7 @@ fn line_break_case(
             }
         }
     }
-    let ends: BTreeSet<usize> = wrapped.lines().iter().map(|line| line.range.end).collect();
+    let ends: BTreeSet<usize> = wrapped.lines().map(|line| line.range.end).collect();
     if let Some(missed) = forced.iter().find(|at| !ends.contains(at)) {
         return Err(format!("no line ends at the mandatory break {missed}"));
     }
@@ -464,15 +462,15 @@ fn bidi_case(
         None,
         Align::Start,
     );
-    let [line] = layout.lines() else {
-        return Err(format!("{} lines", number(layout.lines().len())));
-    };
+    let line = first(&layout);
+    if layout.line_count() != 1 {
+        return Err(format!("{} lines", number(layout.line_count())));
+    }
     if line.level.to_string() != level {
         return Err(format!("paragraph level {}", line.level));
     }
-    let mut glyphs: Vec<usize> = layout
-        .runs(line)
-        .iter()
+    let mut glyphs: Vec<usize> = line
+        .runs()
         .flat_map(|run| run.glyphs())
         .map(|glyph| glyph.cluster)
         .collect();
@@ -564,18 +562,18 @@ fn fallback(fonts: &Path) -> Option<Result<String, String>> {
         None,
         Align::Start,
     );
-    let [line] = layout.lines() else {
+    if layout.line_count() != 1 {
         return Some(Err("more than one line".into()));
-    };
+    }
     let mut failures = Vec::new();
     let mut order = Vec::new();
     let mut last_cluster = None;
-    for run in layout.runs(line) {
+    for run in first(&layout).runs() {
         for glyph in run.glyphs() {
             let c = text[glyph.cluster..].chars().next().expect("a cluster");
-            let face = if run.face == latin {
+            let face = if *run.face == latin {
                 "latin"
-            } else if run.face == arabic {
+            } else if *run.face == arabic {
                 "arabic"
             } else {
                 "japanese"
@@ -637,8 +635,8 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
             None,
             Align::Start,
         );
-        let line = &layout.lines()[0];
-        let Some(glyph) = layout.runs(line)[0].glyphs().find(|g| g.cluster == start) else {
+        let mut glyphs = first(&layout).runs().flat_map(|run| run.glyphs());
+        let Some(glyph) = glyphs.find(|g| g.cluster == start) else {
             failures.push(format!("{text:?}: no cluster at {start}"));
             return failures;
         };
@@ -673,7 +671,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
         None,
         Align::Start,
     );
-    let glyphs: Vec<Glyph> = fi.runs(&fi.lines()[0])[0].glyphs().collect();
+    let glyphs: Vec<Glyph> = first(&fi).runs().flat_map(|run| run.glyphs()).collect();
     if glyphs.len() != 1 {
         failures.push(format!("Roboto's fi is {} glyphs", number(glyphs.len())));
     }
@@ -714,13 +712,13 @@ fn colour_spans(fonts: &Path) -> Option<Result<String, String>> {
     let mut failures = Vec::new();
     for (face, text, ranges, runs) in cases {
         let whole = one_line(text, &[face]);
-        let colours = [[0.0, 0.0, 0.0, 1.0], [0.8, 0.1, 0.1, 1.0]];
         let spans: Vec<StyleSpan> = ranges
             .iter()
             .enumerate()
             .map(|(index, range)| {
                 let mut style = spans(text, &[face], 20.0).remove(0).style;
-                style.color = colours[index % 2];
+                // Its red says which span a run draws.
+                style.color[0] = index as f32;
                 StyleSpan {
                     range: range.clone(),
                     style,
@@ -737,8 +735,7 @@ fn colour_spans(fonts: &Path) -> Option<Result<String, String>> {
             Align::Start,
         );
         let glyphs = |layout: &ParagraphLayout| -> Vec<(u16, u32, usize)> {
-            let line = &layout.lines()[0];
-            let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
+            let glyphs = first(layout).runs().flat_map(|run| run.glyphs());
             glyphs.map(|g| (g.id, g.x.to_bits(), g.cluster)).collect()
         };
         if glyphs(&split) != glyphs(&whole) {
@@ -746,12 +743,11 @@ fn colour_spans(fonts: &Path) -> Option<Result<String, String>> {
         }
         // Each run's span and clusters: Mada draws some letters as a base
         // and its dots, two glyphs of one cluster.
-        let found: Vec<(usize, usize)> = split
-            .runs(&split.lines()[0])
-            .iter()
+        let found: Vec<(usize, usize)> = first(&split)
+            .runs()
             .map(|run| {
                 let clusters: BTreeSet<usize> = run.glyphs().map(|g| g.cluster).collect();
-                (run.span, clusters.len())
+                (run.style.color[0] as usize, clusters.len())
             })
             .collect();
         if found != runs {
@@ -768,10 +764,8 @@ fn colour_spans(fonts: &Path) -> Option<Result<String, String>> {
 /// Each glyph of a one-line layout with its cluster's first character and
 /// its y, with the line. O(glyphs).
 fn glyph_ys(layout: &ParagraphLayout, text: &str) -> Vec<(char, f32)> {
-    let line = &layout.lines()[0];
-    layout
-        .runs(line)
-        .iter()
+    first(layout)
+        .runs()
         .flat_map(|run| run.glyphs())
         .map(|glyph| (text[glyph.cluster..].chars().next().unwrap_or(' '), glyph.y))
         .collect()
@@ -813,7 +807,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
         None,
         Align::Start,
     );
-    let line = &layout.lines()[0];
+    let line = first(&layout);
     let table = line.baselines;
     expect(
         &mut failures,
@@ -854,7 +848,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
         None,
         Align::Start,
     );
-    let line = &layout.lines()[0];
+    let line = first(&layout);
     for (c, y) in glyph_ys(&layout, text) {
         let want = if c == '\u{904d}' { -7.0 } else { 0.0 };
         expect(
@@ -879,7 +873,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
         None,
         Align::Start,
     );
-    let line = &layout.lines()[0];
+    let line = first(&layout);
     if line.baselines.dominant != Baseline::IdeographicUnder {
         failures.push(format!("Han first: dominant {:?}", line.baselines.dominant));
     }
@@ -914,7 +908,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
             None,
             Align::Start,
         );
-        let line = &layout.lines()[0];
+        let line = first(&layout);
         if line.baselines.dominant != dominant || line.baselines.get(Baseline::Hanging).is_some() {
             failures.push(format!("{text:?}: table {:?}", line.baselines));
         }
@@ -938,15 +932,13 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
 /// presentation: every glyph but its face's space glyph, which
 /// default-ignorables draw with. O(glyphs).
 fn drawn(layout: &ParagraphLayout) -> Vec<(FaceInstance, Presentation, u16)> {
-    let line = &layout.lines()[0];
-    layout
-        .runs(line)
-        .iter()
+    first(layout)
+        .runs()
         .flat_map(|run| {
             let space = run.face.glyph(' ');
             run.glyphs()
                 .filter(move |glyph| Some(glyph.id) != space)
-                .map(|glyph| (run.face.clone(), run.presentation, glyph.id))
+                .map(move |glyph| (run.face.clone(), run.presentation, glyph.id))
         })
         .collect()
 }
@@ -1254,7 +1246,7 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         let layout = lay(text, style(&["Open Sans"], 400.0, Vec::new(), language));
         let query = Query::family("Open Sans");
         let starts: BTreeSet<usize> = segment::graphemes(text).collect();
-        for run in layout.runs(&layout.lines()[0]) {
+        for run in first(&layout).runs() {
             for glyph in run.glyphs() {
                 let end = starts.range(glyph.cluster + 1..).next().copied();
                 let cluster = &text[glyph.cluster..end.unwrap_or(text.len())];
@@ -1284,11 +1276,7 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         let found = collection.match_face(&query)?;
         let want = instance(&found, &variations);
         count += 1;
-        if layout
-            .runs(&layout.lines()[0])
-            .iter()
-            .any(|run| run.face != want)
-        {
+        if first(&layout).runs().any(|run| *run.face != want) {
             failures.push(format!("Estedad with {variations:?}"));
         }
     }
@@ -1301,10 +1289,10 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
     let found = collection.fallback(&nothing, "\u{e9}", Script::Latin, "", false)?;
     let estedad = instance(&found, &[]);
     count += 1;
-    let runs = layout.runs(&layout.lines()[0]);
+    let runs: Vec<GlyphRun> = first(&layout).runs().collect();
     let face = &collection.faces()[found.face.0 as usize];
     let family = face.family_names().next().unwrap_or_default();
-    if runs.iter().any(|run| run.face != estedad) || family != "Estedad" {
+    if runs.iter().any(|run| *run.face != estedad) || family != "Estedad" {
         failures.push(format!(
             "e with U+0301 in {runs:?}, not {family} {estedad:?}"
         ));
@@ -1326,10 +1314,10 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
     ] {
         let layout = lay(text, style(&["Open Sans"], 400.0, Vec::new(), ""));
         count += 1;
-        let runs = layout.runs(&layout.lines()[0]);
+        let runs: Vec<GlyphRun> = first(&layout).runs().collect();
         if runs
             .iter()
-            .any(|run| &run.face != face || run.presentation != presentation)
+            .any(|run| run.face != face || run.presentation != presentation)
         {
             failures.push(format!("{text:?}: {runs:?}"));
         }
@@ -1362,13 +1350,8 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         Align::Justify,
     );
     count += 1;
-    let lines = layout.lines().len();
-    let glyphs: usize = layout
-        .lines()
-        .iter()
-        .flat_map(|l| layout.runs(l))
-        .map(|r| r.len())
-        .sum();
+    let lines = layout.line_count();
+    let glyphs: usize = layout.lines().flat_map(|l| l.runs()).map(|r| r.len()).sum();
     layout.rebreak(&mut ShapeCache::new(), f32::INFINITY, None, Align::Center);
     let cursor = Cursor {
         offset: 6,
@@ -1376,26 +1359,14 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
     };
     let caret = layout.caret(cursor).primary;
     let hit = layout.hit_test(caret.x, caret.top);
-    let runs = layout
-        .lines()
-        .iter()
-        .map(|l| layout.runs(l).len())
-        .sum::<usize>();
-    if lines != 1
-        || glyphs != 0
-        || layout.lines().len() != 2
-        || runs != 0
-        || hit.offset > text.len()
+    let runs = layout.lines().flat_map(|l| l.runs()).count();
+    if lines != 1 || glyphs != 0 || layout.line_count() != 2 || runs != 0 || hit.offset > text.len()
     {
         failures.push(format!(
             "without faces: {} lines, {} glyphs, then {:?}, {} runs, {hit:?}",
             number(lines),
             number(glyphs),
-            layout
-                .lines()
-                .iter()
-                .map(|l| l.range.clone())
-                .collect::<Vec<_>>(),
+            layout.lines().map(|l| l.range.clone()).collect::<Vec<_>>(),
             number(runs)
         ));
     }

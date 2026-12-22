@@ -951,6 +951,9 @@ placed glyphs. It takes five steps, each described below:
 4. Reorder and align each line.
 5. Hit-test: turn points into cursors and cursors into carets, on request.
 
+[An edit](#paragraphs-and-edits) of the text takes the first four again for the
+paragraphs that it touches, and no others.
+
 | Term | Meaning |
 |---|---|
 | Bidi level | UAX #9's number for a character's direction in bidirectional text: even runs left to right, odd right to left |
@@ -1001,7 +1004,8 @@ emoji or as text, and so the order in which faces are tried for it:
 2. The first face, in that order, that covers its base character.
 3. The chain's first face, which draws what it lacks as `.notdef`.
 
-A paragraph seeks it once for each distinct cluster of a style and script.
+An edit seeks it once for each distinct cluster of a script, in styles that
+share their faces and language, of the text that it lays out.
 
 A cluster of characters that shaping hides, such as a soft hyphen, a word
 joiner, or a bidi mark, is asked for no face. It stays in the item of the
@@ -1093,9 +1097,9 @@ as with CSS `hyphens: none`.
 Every other control draws its face's glyph or `.notdef`, visible as CSS Text 3
 (4) asks.
 
-A layout keeps its shaped items, with sums over each paragraph's clusters: the
+Each paragraph keeps its shaped items, with sums over its clusters: the
 advance, the content reached, and the last opportunity before each. It also
-lists the mandatory breaks and the tabs.
+lists its mandatory breaks and its tabs.
 
 - **Finding a line's end** starts with a binary search over them, O(lines × log
   clusters), for the last end that fits. Where pieces are shaped again there,
@@ -1121,9 +1125,9 @@ lists the mandatory breaks and the tabs.
 
 ### Step 4: reorder and align
 
-**Reordering.** Each line's pieces are cut into segments of one bidi level.
-L2 reorders the segments whole, and a segment's clusters are reversed when its
-level is odd.
+**Reordering.** Each line's pieces are cut into segments of one bidi level and
+one style, which its glyph runs draw. L2 reorders the segments whole, and a
+segment's clusters are reversed when its level is odd.
 
 A cluster takes its first character's level after L1, which the paragraph
 computes once. At a line's end, L1 gives the paragraph's level only to the
@@ -1172,27 +1176,56 @@ offset. The line's baseline is where the dominant run's origins sit, and the
 line records the table (`Line::baselines`). This takes O(items) per paragraph,
 plus one `FaceInstance::baselines` per item.
 
-**Cost.** A line holds ranges of the layout's segments and glyph runs, each a
-range of a shaping placed by its left edge. The position of a cluster or glyph
-is worked out when read, from the shaping's sums of advances and the
-opportunities before it. So a line allocates nothing, except where it reshapes
-a piece, sums its clusters, ends with the ellipsis, or holds segments of several
-bidi levels.
+**Cost.** A line holds a range of its paragraph's segments, each a range of a
+shaping placed by its left edge. The position of a cluster or glyph is worked
+out when read, from the shaping's sums of advances and the opportunities before
+it. So a line allocates nothing, except where it reshapes a piece, sums its
+clusters, ends with the ellipsis, or holds segments of several bidi levels.
 
-Placing a line costs per segment and run, O(pieces + h + segments +
-runs × (log spans + log clusters)), for the h clusters that hang at its end.
-Where the paragraph's levels are not uniform, it also costs per cluster and per
-byte of the clusters that end the line.
+Placing a line costs per segment, O(pieces + h + segments × (log spans +
+log levels + log clusters)), for the h clusters that hang at its end and the
+paragraph's runs of one level. Where those have several levels, it also costs
+per byte of the clusters that end the line.
 
 ### Step 5: hit-test
 
 | From | To | How |
 |---|---|---|
-| A point | A cursor, a place in the text | A binary search over the lines, then a walk over the line's clusters |
-| A cursor | A caret, the rectangle that shows it | One rectangle, or two (split carets) at a boundary between directions |
+| A point | A cursor, a place in the text | A binary search over the paragraphs and the lines of one, then a walk over the line's clusters |
+| A cursor | A caret, the rectangle that shows it | The same, by offset. One rectangle, or two (split carets) at a boundary between directions |
 
 A caret inside a ligature stands between its parts ([step 2](#step-2-shape)).
-The cost is O(log lines + clusters in the line).
+The cost is O(log paragraphs + log lines + clusters in the line).
+
+### Paragraphs and edits
+
+`ParagraphLayout::edit` replaces a range of the text by another text in its own
+styles. A new layout is the edit of an empty text, so there is one way to lay a
+text out.
+
+- **Independent paragraphs.** A paragraph of UAX #9 (P1) holds all that its
+  lines come from: its text, styles, levels, breaks, and shaped items. Its
+  offsets and heights count from its own start. So a change elsewhere leaves it
+  as it is.
+- **What an edit lays out:** the paragraphs from the one that holds the
+  character before the range to the one that holds the character after it, whole.
+  A separator typed or deleted parts or joins them.
+- **Where a paragraph lies.** A layout holds its paragraphs in a balanced binary
+  tree (a treap), whose every node sums the bytes, lines, and height under it.
+  So the paragraph at an offset or a height is found, and an edited one replaced,
+  in O(log paragraphs), expected over the tree's random priorities.
+- **The result is that of a new layout** of the text, bit for bit, whatever edits
+  led to it. A layout depends on the style of each character, and spans that
+  meet in one style count as one. An empty last line, which has no character,
+  takes the last style typed there, else that of the text before it.
+- **What breaks every line again,** from the shaped items: an edit under a line
+  limit, since any paragraph may then hold the last line; and where paragraphs
+  that it does not touch have tabs, one that changes the text's first style,
+  which the tab stops come from.
+- **What to draw again:** the heights that an edit returns, those of the
+  paragraphs that it lays out, or all where it breaks every line again or
+  changes the width that lines align in, which without a maximum width is that
+  of the widest. What lies below has moved by the change of the layout's height.
 
 ## Discovery
 
@@ -2919,7 +2952,7 @@ dictionaries.
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
 | `Style`, `StyleSpan` | A span's faces, size, features, language, colour, and decoration (underline, overline, line-through). The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, and clusters as byte offsets from the run's start. `ShapeCache::shape` is the cached form |
-| `ParagraphLayout::new(cache, text, spans, max_width, direction, max_lines, align)` | A paragraph laid out through your `ShapeCache` (below) |
+| `ParagraphLayout::new(cache, text, spans, max_width, direction, max_lines, align)` | A text of one or more paragraphs laid out through your `ShapeCache` (below) |
 | `GlyphCache` | The [atlas](#atlas) (below) |
 | `RasterBatch`, `CpuRasterizer` | The segments and jobs for the GPU executor. The CPU executor, which draws a batch's job (`job`) or straight from lines (`fill`) |
 | `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which draws them into a caller's R8 buffer on the CPU |
@@ -2930,9 +2963,15 @@ dictionaries.
 
 `ParagraphLayout` gives:
 
-- its lines, with their metrics and baseline table (`Line::baselines`);
-- each line's glyph runs (`runs(line)`), whose `glyphs()` places each glyph as
-  it is read, and whose `x()` and `width()` say where to draw a decoration;
+- its `lines()`, or those from a height down (`lines_from(y)`), with their
+  metrics and baseline table (`Line::baselines`), and their number
+  (`line_count()`);
+- each line's glyph runs (`Line::runs`), with their style, whose `glyphs()`
+  places each glyph as it is read, and whose `x()` and `width()` say where to
+  draw a decoration;
+- `edit(cache, range, text, spans)`, which replaces a range of the text, lays
+  out only the [paragraphs it touches](#paragraphs-and-edits), and returns the
+  heights to draw again;
 - `hit_test` and `caret`;
 - whether `max_lines` cut the text (`truncated`), with the ellipsis on the last
   line when it did;
@@ -3220,6 +3259,7 @@ compared.
 
 - **Layout:**
   - the conformance files of UAX #9, #14, and #29;
+  - random edits, each of which leaves the layout that its text has when new;
   - fallback across mixed scripts;
   - Latin, Han, and Devanagari runs that share a line by their baselines, in
     fonts with and without `BASE`, at one size and two;

@@ -28,7 +28,7 @@ use crate::face::FaceInstance;
 use crate::outline::Setting;
 use crate::unicode::props::Script;
 
-use super::StyleSpan;
+use super::Style;
 use super::itemize::Presentation;
 
 /// Where a style's faces come from.
@@ -88,58 +88,77 @@ impl ColourGlyphs {
     }
 }
 
-/// A span's faces that breaking reads: its first face, whose metrics an
+/// A style's faces that breaking reads: its first face, whose metrics an
 /// empty line takes and which draws what no face covers, and the face
 /// that draws its ellipsis; neither for a family list whose collection
 /// has no face that loads.
 #[derive(Clone, Debug)]
-pub(super) struct SpanFaces {
+pub(super) struct StyleFaces {
     pub first: Option<FaceInstance>,
     pub ellipsis: Option<FaceInstance>,
 }
 
-/// The chains of a layout's styles, resolved as clusters ask for them; a
-/// family list's come from its collection, which keeps them.
-pub(super) struct Resolver<'a> {
-    spans: &'a [StyleSpan],
-    /// By span, script, and presentation; a chain style's under its span
-    /// alone.
-    chains: HashMap<(usize, Script, Presentation), (Arc<Chain>, ColourGlyphs)>,
-    /// Each span's faces breaking reads, as resolved so far.
-    resolved: Vec<Option<SpanFaces>>,
+/// A style of a layout's text, with its faces, which it shares with the
+/// styles before it that name the same ones in the same language.
+#[derive(Clone, Debug)]
+pub(super) struct Styled {
+    pub style: Style,
+    pub faces: Arc<StyleFaces>,
 }
 
-impl<'a> Resolver<'a> {
-    pub fn new(spans: &'a [StyleSpan]) -> Resolver<'a> {
-        Resolver {
-            spans,
-            chains: HashMap::new(),
-            resolved: vec![None; spans.len()],
-        }
+impl Styled {
+    /// `style`, with the faces of `previous` where its own are the same,
+    /// else resolved. O(faces + families + language) to compare them, plus
+    /// [`Resolver::style_faces`].
+    pub fn new(style: &Style, previous: Option<&Styled>) -> Arc<Styled> {
+        let alike = |previous: &&Styled| {
+            previous.style.faces == style.faces && previous.style.language == style.language
+        };
+        let faces = previous
+            .filter(alike)
+            .map(|previous| previous.faces.clone());
+        Arc::new(Styled {
+            faces: faces.unwrap_or_else(|| Arc::new(Resolver::default().style_faces(style))),
+            style: style.clone(),
+        })
     }
+}
 
-    /// The spans whose styles it resolves.
-    pub fn spans(&self) -> &'a [StyleSpan] {
-        self.spans
-    }
+/// A part of a paragraph's text in one style: from the end of the span
+/// before it, or the paragraph's start, up to byte offset `end`.
+#[derive(Clone, Debug)]
+pub(super) struct Span {
+    pub end: usize,
+    pub styled: Arc<Styled>,
+}
 
-    /// The chain span `span`'s style gives a cluster of `script` in
-    /// `presentation`, and its colour tests. O(1) after its first request,
-    /// which costs [`FontCollection::chain`] for a family list.
+/// The chains of a layout's styles, with their colour tests, resolved as
+/// clusters ask for them; a family list's come from its collection, which
+/// keeps them. By the style's address, which it keeps while the resolver
+/// lives, script, and presentation; a chain style's under its address alone.
+#[derive(Default)]
+pub(super) struct Resolver(
+    HashMap<(*const Style, Script, Presentation), (Arc<Chain>, ColourGlyphs)>,
+);
+
+impl Resolver {
+    /// The chain `style` gives a cluster of `script` in `presentation`, and
+    /// its colour tests. O(1) after its first request, which costs
+    /// [`FontCollection::chain`] for a family list.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn chain(
         &mut self,
-        span: usize,
+        style: &Style,
         script: Script,
         presentation: Presentation,
     ) -> &(Arc<Chain>, ColourGlyphs) {
-        let style = &self.spans[span].style;
+        let address: *const Style = style;
         let key = match style.faces {
-            Faces::Chain(_) => (span, Script::Common, Presentation::Text),
+            Faces::Chain(_) => (address, Script::Common, Presentation::Text),
             #[cfg(target_os = "linux")]
-            Faces::Families(_) => (span, script, presentation),
+            Faces::Families(_) => (address, script, presentation),
         };
-        self.chains.entry(key).or_insert_with(|| {
+        self.0.entry(key).or_insert_with(|| {
             let chain = match &style.faces {
                 Faces::Chain(chain) => {
                     let first = chain.first().cloned();
@@ -160,11 +179,11 @@ impl<'a> Resolver<'a> {
     }
 
     /// The face discovery's last fallback step gives `cluster`, of `script`,
-    /// which span `span`'s chain does not cover; `None` for a chain style.
-    /// O(as for [`FontCollection::beyond`]).
+    /// which `style`'s chain does not cover; `None` for a chain style. O(as
+    /// for [`FontCollection::beyond`]).
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    pub fn beyond(&self, span: usize, cluster: &str, script: Script) -> Option<FaceInstance> {
-        match &self.spans[span].style.faces {
+    pub fn beyond(&self, style: &Style, cluster: &str, script: Script) -> Option<FaceInstance> {
+        match &style.faces {
             Faces::Chain(_) => None,
             #[cfg(target_os = "linux")]
             Faces::Families(Families {
@@ -175,22 +194,18 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The faces breaking reads for span `span`: its first face, and the
-    /// face of its ellipsis, the first of its text chain with U+2026, else
-    /// for a family list the face discovery's last fallback step gives it,
-    /// else the first face. O(1) after the first request, which costs
-    /// O(chain) and [`Resolver::chain`].
-    pub fn span_faces(&mut self, span: usize) -> &SpanFaces {
-        if self.resolved[span].is_none() {
-            let (chain, _) = self.chain(span, Script::Common, Presentation::Text);
-            let first = chain.first.clone();
-            let mut faces = chain.faces.iter();
-            let found = faces.find(|face| face.glyph('\u{2026}').is_some()).cloned();
-            let ellipsis = found
-                .or_else(|| self.beyond(span, "\u{2026}", Script::Common))
-                .or_else(|| first.clone());
-            self.resolved[span] = Some(SpanFaces { first, ellipsis });
-        }
-        self.resolved[span].as_ref().expect("resolved above")
+    /// The faces breaking reads for `style`: its first face, and the face of
+    /// its ellipsis, the first of its text chain with U+2026, else for a
+    /// family list the face discovery's last fallback step gives it, else the
+    /// first face. O(chain) and [`Resolver::chain`].
+    fn style_faces(&mut self, style: &Style) -> StyleFaces {
+        let (chain, _) = self.chain(style, Script::Common, Presentation::Text);
+        let first = chain.first.clone();
+        let mut faces = chain.faces.iter();
+        let found = faces.find(|face| face.glyph('\u{2026}').is_some()).cloned();
+        let ellipsis = found
+            .or_else(|| self.beyond(style, "\u{2026}", Script::Common))
+            .or_else(|| first.clone());
+        StyleFaces { first, ellipsis }
     }
 }

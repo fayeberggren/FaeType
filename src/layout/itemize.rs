@@ -27,7 +27,7 @@
 //! cluster's script and presentation ([`super::faces`]).
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::sync::Arc;
 
 use crate::face::FaceInstance;
 use crate::lookup::Seed;
@@ -37,8 +37,8 @@ use crate::unicode::normalize::{self, Form};
 use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script};
 
 use super::breaking::{GRAPHEME, MANDATORY};
-use super::faces::Resolver;
-use super::shaped::{Item, is_break};
+use super::faces::{Resolver, Span, StyleFaces, Styled};
+use super::shaped::{Item, Shaped, is_break};
 
 /// U+FE0E VARIATION SELECTOR-15, the text presentation selector.
 const VS15: char = '\u{FE0E}';
@@ -186,18 +186,19 @@ fn base_glyph(face: &FaceInstance, base: char, selector: Option<char>) -> Option
     }
 }
 
-/// The face of a grapheme cluster of `script` in span `span` and its
+/// The face of a grapheme cluster of `script` in the style `styled` and its
 /// presentation: the first face, in the cluster's order of the chain the
 /// resolver gives, that covers it whole in either form; else, for a
 /// family list, the face discovery's last fallback step gives it; else
-/// the first in that order that covers its base; else the span's first
-/// face, if it has one. O(faces × (cluster + log faces)), plus [`color::has_color_glyph`]
-/// once per chain for each face with colour glyphs and each base glyph of
-/// an emoji character in text presentation, and the resolver's work.
+/// the first in that order that covers its base; else the style's first
+/// face, if it has one. O(faces × (cluster + log faces)), plus
+/// [`crate::color::has_color_glyph`] once per chain for each face with colour
+/// glyphs and each base glyph of an emoji character in text presentation, and
+/// the resolver's work.
 fn face_of(
     cluster: &str,
     resolver: &mut Resolver,
-    span: usize,
+    styled: &Styled,
     script: Script,
 ) -> (Option<FaceInstance>, Presentation) {
     let order = order(cluster);
@@ -207,12 +208,9 @@ fn face_of(
     let selector = chars
         .next()
         .filter(|&c| matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'));
-    // The span's first face keeps its glyphs in the text order.
-    let first = match order {
-        Order::Text => resolver.span_faces(span).first.clone(),
-        Order::Emoji | Order::Chain => None,
-    };
-    let (chain, colour_glyphs) = resolver.chain(span, script, presentation);
+    // The style's first face keeps its glyphs in the text order.
+    let (style, first) = (&styled.style, styled.faces.first.as_ref());
+    let (chain, colour_glyphs) = resolver.chain(style, script, presentation);
     let faces = &chain.faces;
     // Both orders keep chain order within each group.
     let ranked: Vec<&FaceInstance> = match order {
@@ -236,7 +234,7 @@ fn face_of(
                 .map(|(index, face)| {
                     let glyph = base_glyph(face, base, selector);
                     let drawn = chain.colour[index]
-                        && Some(face) != first.as_ref()
+                        && Some(face) != first
                         && glyph.is_some_and(|glyph| colour_glyphs.has(index, face, glyph));
                     (drawn, face)
                 })
@@ -263,141 +261,160 @@ fn face_of(
         .find(|face| covers(face, base))
         .map(|&face| face.clone());
     let face = resolver
-        .beyond(span, cluster, script)
+        .beyond(style, cluster, script)
         .or(covering_base)
-        .or_else(|| resolver.span_faces(span).first.clone());
+        .or_else(|| first.cloned());
     (face, presentation)
 }
 
-/// The items of the bidi paragraph `text[paragraph]`, whose characters have
-/// `levels` and which has the break `flags`: its grapheme clusters, each
-/// whole at its first character's level and in its span, joined while they
-/// keep one script, presentation, and face within a run of one level and of
-/// style spans that shape alike, between mandatory breaks, so no cluster
-/// holds one; and each tab alone. An item takes the first span of its run,
-/// and its faces from `resolver`. A cluster's script is its first
-/// character's; common and inherited characters take the script before them,
-/// else the first after them, across the runs, and `Common` where the
-/// paragraph has no other. O(n + k × f + s × (faces + features)) for n
-/// characters, s spans, the second from comparing styles at each span change,
-/// and k distinct clusters of a run's span and script, whose faces `face_of`
-/// finds once each in O(f).
-pub(super) fn items(
-    text: &str,
-    paragraph: &Range<usize>,
-    levels: &[u8],
-    flags: &[u8],
-    resolver: &mut Resolver,
-) -> Vec<Item> {
-    let spans = resolver.spans();
-    let local = &text[paragraph.clone()];
-    let own = |c: char| {
-        let script = props::get(c).script;
-        let none = matches!(script, Script::Common | Script::Inherited | Script::Unknown);
-        (!none).then_some(script)
-    };
-    let mut script = local.chars().find_map(own).unwrap_or(Script::Common);
-    let mut items: Vec<Item> = Vec::new();
-    // The current span, and whether it shapes like the run's first, `first`.
-    let mut span = spans.partition_point(|span| span.range.end <= paragraph.start);
-    let (mut first, mut alike) = (span, false);
-    let mut after_tab = false;
-    // Whether shaping hides all of the run so far.
-    let mut blank = false;
-    // The faces found for the clusters of each span and script.
-    let mut faces: HashMap<_, HashMap<&str, _, Seed>, Seed> = HashMap::default();
-    let mut key = (first, script);
-    let mut found = faces.entry(key).or_default();
-    let mut chars = local.char_indices().zip(levels).peekable();
-    while let Some(((start, c), &level)) = chars.next() {
-        script = own(c).unwrap_or(script);
-        let cluster_script = script;
-        let mut end = start + c.len_utf8();
-        while let Some(((at, c), _)) = chars.next_if(|((at, _), _)| flags[*at] & GRAPHEME == 0) {
+/// The face and presentation of each cluster of one script in styles that
+/// share their faces, by its text, as [`face_of`] found them.
+type Found<'a> = HashMap<&'a str, (Option<FaceInstance>, Presentation), Seed>;
+
+/// Itemises the paragraphs of a text, and keeps what it found for their
+/// clusters: by the address of their style's faces, which its spans keep
+/// meanwhile, and their script.
+#[derive(Default)]
+pub(super) struct Itemizer<'a> {
+    resolver: Resolver,
+    found: HashMap<(*const StyleFaces, Script), Found<'a>, Seed>,
+}
+
+impl<'a> Itemizer<'a> {
+    /// The items of the bidi paragraph `text` in `spans`, whose characters have
+    /// `levels` and which has the break `flags`: its grapheme clusters, each
+    /// whole at its first character's level and in its span, joined while they
+    /// keep one script, presentation, and face within a run of one level and of
+    /// style spans that shape alike, between mandatory breaks, so no cluster
+    /// holds one; and each tab alone. An item takes the first span of its run,
+    /// and its faces from that one's style. A cluster's script is its first
+    /// character's; common and inherited characters take the script before them,
+    /// else the first after them, across the runs, and `Common` where the
+    /// paragraph has no other. O(n + s × (faces + features) + k × f) for n
+    /// characters, s spans, whose styles are compared at each change, and k
+    /// distinct clusters of a style's faces and a script, for each of which
+    /// [`face_of`] finds a face once, in O(f).
+    pub fn items(
+        &mut self,
+        text: &'a str,
+        spans: &[Span],
+        levels: &[u8],
+        flags: &[u8],
+    ) -> Vec<Item> {
+        let Itemizer { resolver, found } = self;
+        let own = |c: char| {
+            let script = props::get(c).script;
+            let none = matches!(script, Script::Common | Script::Inherited | Script::Unknown);
+            (!none).then_some(script)
+        };
+        let mut script = text.chars().find_map(own).unwrap_or(Script::Common);
+        let mut items: Vec<Item> = Vec::new();
+        // The current span, and whether it shapes like the run's first, `first`.
+        let (mut span, mut first, mut alike) = (0, 0, false);
+        let mut after_tab = false;
+        // Whether shaping hides all of the run so far.
+        let mut blank = false;
+        let Some(Span { styled, .. }) = spans.first() else {
+            return items;
+        };
+        // What is found for the clusters of the run's first span and a script.
+        let mut key = (Arc::as_ptr(&styled.faces), script);
+        let mut known = found.entry(key).or_default();
+        let mut chars = text.char_indices().zip(levels).peekable();
+        while let Some(((start, c), &level)) = chars.next() {
             script = own(c).unwrap_or(script);
-            end = at + c.len_utf8();
-        }
-        let cluster = &local[start..end];
-        let end = paragraph.start + end;
-        if spans[span].range.end <= paragraph.start + start {
-            while spans[span].range.end <= paragraph.start + start {
-                span += 1;
-            }
-            alike = spans[first].style.shapes_like(&spans[span].style);
-        }
-        let apart = after_tab || c == '\t' || flags[start] & MANDATORY != 0;
-        after_tab = c == '\t';
-        let run = items.last().filter(|last| last.level == level);
-        let joins = run.is_some() && alike && !apart;
-        if !joins {
-            (first, alike) = (span, true);
-        }
-        let hidden = cluster.chars().all(|c| is_default_ignorable(u32::from(c)));
-        if joins && hidden && !blank {
-            items.last_mut().expect("the run's").range.end = end;
-            continue;
-        }
-        if key != (first, cluster_script) {
-            key = (first, cluster_script);
-            found = faces.entry(key).or_default();
-        }
-        let (face, presentation) = found
-            .entry(cluster)
-            .or_insert_with(|| face_of(cluster, resolver, first, cluster_script));
-        match items.last_mut().filter(|_| joins) {
-            Some(last)
-                if last.face == *face
-                    && last.script == cluster_script
-                    && last.presentation == *presentation =>
+            let cluster_script = script;
+            let mut end = start + c.len_utf8();
+            while let Some(((at, c), _)) = chars.next_if(|((at, _), _)| flags[*at] & GRAPHEME == 0)
             {
-                last.range.end = end;
+                script = own(c).unwrap_or(script);
+                end = at + c.len_utf8();
             }
-            last => {
-                let start = match last {
-                    Some(last) if blank => {
-                        let start = last.range.start;
-                        items.pop();
-                        start
-                    }
-                    _ => paragraph.start + start,
-                };
-                items.push(Item {
-                    range: start..end,
-                    face: face.clone(),
-                    script: cluster_script,
-                    presentation: *presentation,
-                    span: first,
-                    level,
-                    shift: 0.0,
-                });
+            let cluster = &text[start..end];
+            if spans[span].end <= start {
+                while spans[span].end <= start {
+                    span += 1;
+                }
+                let [first, next] = [first, span].map(|span| &spans[span].styled.style);
+                alike = first.shapes_like(next);
             }
+            let apart = after_tab || c == '\t' || flags[start] & MANDATORY != 0;
+            after_tab = c == '\t';
+            let run = items.last().filter(|last| last.level == level);
+            let joins = run.is_some() && alike && !apart;
+            if !joins {
+                (first, alike) = (span, true);
+            }
+            let hidden = cluster.chars().all(|c| is_default_ignorable(u32::from(c)));
+            if joins && hidden && !blank {
+                items.last_mut().expect("the run's").range.end = end;
+                continue;
+            }
+            let styled = &spans[first].styled;
+            if key != (Arc::as_ptr(&styled.faces), cluster_script) {
+                key = (Arc::as_ptr(&styled.faces), cluster_script);
+                known = found.entry(key).or_default();
+            }
+            let (face, presentation) = known
+                .entry(cluster)
+                .or_insert_with(|| face_of(cluster, resolver, styled, cluster_script));
+            match items.last_mut().filter(|_| joins) {
+                Some(last)
+                    if last.face == *face
+                        && last.script == cluster_script
+                        && last.presentation == *presentation =>
+                {
+                    last.range.end = end;
+                }
+                last => {
+                    let start = match last {
+                        Some(last) if blank => {
+                            let start = last.range.start;
+                            items.pop();
+                            start
+                        }
+                        _ => start,
+                    };
+                    items.push(Item {
+                        range: start..end,
+                        face: face.clone(),
+                        script: cluster_script,
+                        presentation: *presentation,
+                        span: first,
+                        level,
+                        shift: 0.0,
+                        shaped: Shaped::default(),
+                    });
+                }
+            }
+            blank = hidden;
         }
-        blank = hidden;
+        items
     }
-    items
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::*;
     use crate::layout::breaking::flags;
     use crate::layout::tests::mapping;
-    use crate::layout::{Decoration, Faces, Style, StyleSpan};
+    use crate::layout::{Decoration, Faces, Style};
     use crate::test_fonts as text;
 
-    /// A span over `range` in `faces`.
-    fn span(range: Range<usize>, faces: &[&FaceInstance]) -> StyleSpan {
-        StyleSpan {
-            range,
-            style: Style {
-                faces: Faces::Chain(faces.iter().map(|&face| face.clone()).collect()),
-                size: 16.0,
-                features: Vec::new(),
-                language: String::new(),
-                color: [0.0, 0.0, 0.0, 1.0],
-                decoration: Decoration::default(),
-            },
-        }
+    /// A span up to `end` in `faces`.
+    fn span(end: usize, faces: &[&FaceInstance]) -> Span {
+        let style = Style {
+            faces: Faces::Chain(faces.iter().map(|&face| face.clone()).collect()),
+            size: 16.0,
+            features: Vec::new(),
+            language: String::new(),
+            color: [0.0, 0.0, 0.0, 1.0],
+            decoration: Decoration::default(),
+        };
+        let styled = Styled::new(&style, None);
+        Span { end, styled }
     }
 
     /// The items of `text` at level 0, whose spans are `runs`, each a range
@@ -407,13 +424,11 @@ mod tests {
         text: &str,
         runs: &[(Range<usize>, &[&FaceInstance])],
     ) -> Vec<(usize, Item, usize)> {
-        let spans: Vec<StyleSpan> = runs
-            .iter()
-            .map(|(range, faces)| span(range.clone(), faces))
-            .collect();
+        let spans = runs.iter().map(|(range, faces)| span(range.end, faces));
+        let spans: Vec<Span> = spans.collect();
         let (levels, flags) = (vec![0; text.len()], flags(text, false));
-        let mut resolver = Resolver::new(&spans);
-        items(text, &(0..text.len()), &levels, &flags, &mut resolver)
+        Itemizer::default()
+            .items(text, &spans, &levels, &flags)
             .into_iter()
             .map(|item| {
                 let mut chain = runs[item.span].1.iter();

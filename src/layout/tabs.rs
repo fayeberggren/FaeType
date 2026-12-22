@@ -19,7 +19,7 @@ use super::shaped::{pixels, shape_alone};
 const SPACES: f64 = 8.0;
 
 /// The tab stops of a layout's lines: none where text has no advance.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct TabStops {
     /// The distance in pixels between two stops.
     every: f64,

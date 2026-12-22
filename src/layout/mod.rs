@@ -7,15 +7,18 @@
 //! limit that ends the last with an ellipsis; each line reordered into
 //! glyph runs, justified, and aligned, its runs set on their baselines
 //! by the paragraph's baseline table; then hit-tested from points to
-//! cursors and from cursors to carets.
+//! cursors and from cursors to carets. A layout holds its paragraphs in a
+//! tree, so an edit lays out again only those it touches.
 
 mod breaking;
 mod faces;
 mod hit;
 mod itemize;
 mod line;
+mod paragraph;
 mod shaped;
 mod tabs;
+mod tree;
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -24,30 +27,27 @@ use std::sync::Arc;
 use crate::paint::Color;
 use crate::shape::cache::ShapeCache;
 use crate::shape::{Direction, Feature};
-use crate::unicode::bidi::{self, Paragraph};
-use crate::unicode::props::Script;
+use crate::unicode::bidi;
 
-use breaking::{Breaker, Broken};
 pub use faces::Faces;
 #[cfg(target_os = "linux")]
 pub use faces::Families;
-use faces::{Resolver, SpanFaces};
+use faces::{Span, Styled};
 pub use hit::{Affinity, Caret, CaretRect, Cursor};
+use itemize::Itemizer;
 pub use itemize::Presentation;
+use line::Row;
 pub use line::{Glyph, GlyphRun, Line};
-use shaped::{
-    Item, Shaped, Source, baseline_shift, baseline_table, is_break, pixels, shape_ellipsis,
-    shape_range,
-};
-
-use crate::tables::base::Baselines;
+use paragraph::{Measure, Paragraph};
+use shaped::pixels;
 use tabs::TabStops;
+use tree::{Extent, Tree};
 
 /// How a span's characters are shaped and painted. Spans whose styles
 /// differ only in colour and decoration shape as one, so joining,
 /// ligatures, and kerning continue across them; they split only glyph
 /// runs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     /// A fallback chain of face instances, or a family list that
     /// discovery resolves to one.
@@ -70,16 +70,11 @@ impl Style {
     /// most in colour, decoration, and the feature ranges shaping ignores.
     /// O(faces + families + features + language).
     fn shapes_like(&self, other: &Style) -> bool {
-        let settings = |style: &Style| {
-            style
-                .features
-                .iter()
-                .map(|f| (f.tag, f.value))
-                .collect::<Vec<_>>()
-        };
+        let same = |(a, b): (&Feature, &Feature)| (a.tag, a.value) == (b.tag, b.value);
         self.faces == other.faces
             && pixels(self) == pixels(other)
-            && settings(self) == settings(other)
+            && self.features.len() == other.features.len()
+            && self.features.iter().zip(&other.features).all(same)
             && self.language == other.language
     }
 }
@@ -116,68 +111,121 @@ pub enum Align {
     Justify,
 }
 
-/// A laid out paragraph: its lines from the top, in pixels from its top
-/// left, y downward, and the shaped items they are broken from, which
-/// [`ParagraphLayout::rebreak`] breaks again. Two layouts are equal when
-/// they place the same lines, clusters, and glyphs.
+/// A laid out text of one or more paragraphs: its lines from the top, in
+/// pixels from its top left, y downward. [`ParagraphLayout::edit`] changes
+/// its text, and [`ParagraphLayout::rebreak`] its lines. Two layouts are
+/// equal when they place the same lines, clusters, and glyphs.
 #[derive(Clone, Debug)]
 pub struct ParagraphLayout {
-    text: String,
-    spans: Vec<StyleSpan>,
-    /// The faces breaking reads for each span.
-    span_faces: Vec<SpanFaces>,
-    tabs: TabStops,
-    /// The bidi paragraphs, in order, and their items' shaping.
-    paragraphs: Vec<Prepared>,
-    shaped: Vec<Arc<Shaped>>,
-    /// The level of the empty line after a final separator.
-    end_level: u8,
-    lines: Vec<Line>,
-    /// The lines' segments and glyph runs, each line's a range of them.
-    segments: Vec<line::Segment>,
-    runs: Vec<GlyphRun>,
-    width: f32,
-    height: f32,
+    /// Its bidi paragraphs, at least one, the only one that may be empty.
+    paragraphs: Tree,
+    /// The level they all take, if any.
+    base: Option<u8>,
+    measure: Measure,
+    max_lines: Option<NonZeroUsize>,
+    align: Align,
     truncated: bool,
 }
 
-/// A bidi paragraph, itemised and shaped.
-#[derive(Clone, Debug)]
-struct Prepared {
-    range: Range<usize>,
-    bidi: Paragraph,
-    /// [`breaking::flags`] of its text.
-    flags: Vec<u8>,
-    /// Whether all its characters sit at its level.
-    uniform: bool,
-    /// When not, the level of each of its bytes ([`byte_levels`]).
-    levels: Vec<u8>,
-    /// Its clusters in logical order ([`breaking::order`]), and what
-    /// breaking reads of them.
-    order: Vec<(usize, usize)>,
-    reach: breaking::Reach,
-    /// Its baseline table ([`baseline_table`]).
-    baselines: Baselines,
-}
-
 impl PartialEq for ParagraphLayout {
-    /// Whether both place the same lines, segments, and glyph runs in the
+    /// Whether both place the same lines, clusters, and glyph runs in the
     /// same width and height. O(lines + clusters + glyphs) of the lines.
     fn eq(&self, other: &ParagraphLayout) -> bool {
-        self.lines == other.lines
-            && self.segments == other.segments
-            && self.runs == other.runs
-            && self.width == other.width
-            && self.height == other.height
+        self.lines().eq(other.lines())
+            && self.width() == other.width()
+            && self.height() == other.height()
             && self.truncated == other.truncated
     }
 }
 
-/// Whether BCP 47 `language` is Chinese or Japanese, for line breaking's
-/// tailoring. O(tag length).
-fn chinese_or_japanese(language: &str) -> bool {
-    let primary = language.split(['-', '_']).next().unwrap_or("");
-    primary.eq_ignore_ascii_case("zh") || primary.eq_ignore_ascii_case("ja")
+/// A text put together from parts of paragraphs and new text, with its
+/// spans, as a [`Paragraph`] has them.
+#[derive(Default)]
+struct Draft {
+    text: String,
+    spans: Vec<Span>,
+}
+
+impl Draft {
+    /// Gives the text after the last span the style `styled`: as one with
+    /// that span where the styles are the same, and in place of it where it
+    /// is empty. O(faces + families + features + language).
+    fn style(&mut self, styled: &Arc<Styled>) {
+        let end = self.text.len();
+        let before = self.spans.len().checked_sub(2);
+        let start = before.map_or(0, |before| self.spans[before].end);
+        self.spans.pop_if(|last| last.end == start);
+        match self.spans.last_mut() {
+            Some(last)
+                if Arc::ptr_eq(&last.styled, styled) || last.styled.style == styled.style =>
+            {
+                last.end = end;
+            }
+            _ => self.spans.push(Span {
+                end,
+                styled: styled.clone(),
+            }),
+        }
+    }
+
+    /// Adds bytes `range` of `paragraph` in their styles; at its end, the
+    /// empty line after it keeps its own. O(range + spans).
+    fn part(&mut self, paragraph: &Paragraph, range: Range<usize>) {
+        let mut start = 0;
+        for span in &paragraph.spans {
+            if start <= range.end && span.end >= range.start {
+                self.text += &paragraph.text[start.max(range.start)..span.end.min(range.end)];
+                self.style(&span.styled);
+            }
+            start = span.end;
+        }
+    }
+
+    /// Adds `text` in `spans`, which partition it. O(n + s × (faces +
+    /// families + features + language)) for n bytes and s spans, plus
+    /// [`Styled::new`] for each style.
+    fn new_text(&mut self, text: &str, spans: &[StyleSpan]) {
+        for span in spans {
+            self.text += &text[span.range.clone()];
+            let last = self.spans.last().map(|last| &last.styled);
+            let styled = match last {
+                Some(last) if last.style == span.style => last.clone(),
+                _ => Styled::new(&span.style, last.map(|last| &**last)),
+            };
+            self.style(&styled);
+        }
+    }
+
+    /// Its paragraphs at level `base`, or each at its own, shaped through
+    /// `cache`, not broken: one that is empty where the text is. O(n + s) for
+    /// n characters and s spans, plus [`Paragraph::new`] for each.
+    fn paragraphs(&self, cache: &mut ShapeCache, base: Option<u8>) -> Vec<Paragraph> {
+        let mut itemizer = Itemizer::default();
+        let mut spans = self.spans.iter().peekable();
+        let empty = self.text.is_empty().then_some(0..0);
+        let ranges = bidi::paragraphs(&self.text).chain(empty);
+        ranges
+            .map(|range| {
+                let mut own = Vec::new();
+                // The spans up to the one that ends with it or goes on past
+                // it, and with the text's end, an empty one after that.
+                while let Some(span) = spans.peek() {
+                    own.push(Span {
+                        end: span.end.min(range.end) - range.start,
+                        styled: span.styled.clone(),
+                    });
+                    let ends = span.end >= range.end;
+                    if span.end <= range.end {
+                        spans.next();
+                    }
+                    if ends && range.end < self.text.len() {
+                        break;
+                    }
+                }
+                Paragraph::new(cache, &self.text[range], own, base, &mut itemizer)
+            })
+            .collect()
+    }
 }
 
 impl ParagraphLayout {
@@ -193,14 +241,14 @@ impl ParagraphLayout {
     /// one of them between the same characters. What the cache holds never
     /// changes the layout.
     ///
-    /// O(n × faces + p × log s) for p paragraphs and s spans to itemise,
-    /// plus the shaping of the items ([`ShapeCache::shape`]) and the
-    /// breaking, and the resolution of family lists.
+    /// It is an [edit](ParagraphLayout::edit) of an empty text, and costs
+    /// that.
     ///
     /// # Panics
     ///
     /// If `spans` do not partition `text` in order on character
-    /// boundaries, or a span's style is a chain without a face.
+    /// boundaries, a span's style is a chain without a face, or `text` is
+    /// 4 GiB long or longer.
     pub fn new(
         cache: &mut ShapeCache,
         text: &str,
@@ -210,90 +258,124 @@ impl ParagraphLayout {
         max_lines: Option<NonZeroUsize>,
         align: Align,
     ) -> ParagraphLayout {
-        check_spans(text, spans);
-        let base = direction.map(|d| u8::from(d == Direction::RightToLeft));
-        let mut resolver = Resolver::new(spans);
-        let span_faces: Vec<SpanFaces> = (0..spans.len())
-            .map(|span| resolver.span_faces(span).clone())
-            .collect();
-        // The first span that holds text stands for the paragraph's style.
-        let holds_text = |span: &StyleSpan| !span.range.is_empty();
-        let tabs = match spans.iter().position(holds_text) {
-            Some(span) if text.contains('\t') => {
-                TabStops::new(cache, &spans[span].style, span_faces[span].first.as_ref())
-            }
-            _ => TabStops::default(),
-        };
-        let mut shaped = Vec::new();
-        let mut paragraphs = Vec::new();
-        for range in bidi::paragraphs(text) {
-            let bidi = Paragraph::new(&text[range.clone()], base);
-            let cj = spans[spans.partition_point(|span| span.range.end <= range.start)..]
-                .iter()
-                .take_while(|span| span.range.start < range.end)
-                .filter(|span| !span.range.is_empty())
-                .all(|span| chinese_or_japanese(&span.style.language));
-            let flags = breaking::flags(&text[range.clone()], cj);
-            let items = itemize::items(text, &range, &bidi.levels, &flags, &mut resolver);
-            let baselines = baseline_table(&items, spans);
-            let source = Source {
-                text,
-                spans,
-                paragraph: range.clone(),
-                level: bidi.level,
-                flags: &flags,
-            };
-            let first = shaped.len();
-            for mut item in items {
-                let own = item.baselines(&spans[item.span].style);
-                item.shift = baseline_shift(&baselines, &own);
-                let whole = item.range.clone();
-                shaped.push(Arc::new(shape_range(
-                    cache,
-                    &source,
-                    &Arc::new(item),
-                    whole,
-                )));
-            }
-            let uniform = bidi.levels.iter().all(|&level| level == bidi.level);
-            let order = breaking::order(&shaped[first..], first);
-            let reach = breaking::Reach::new(&shaped, &order, &flags, range.start);
-            let levels = if uniform {
-                Vec::new()
-            } else {
-                byte_levels(&text[range.clone()], &bidi)
-            };
-            paragraphs.push(Prepared {
-                range,
-                bidi,
-                flags,
-                uniform,
-                levels,
-                order,
-                reach,
-                baselines,
-            });
-        }
-        let end_level = paragraphs
-            .last()
-            .map_or(base.unwrap_or(0), |paragraph| paragraph.bidi.level);
         let mut layout = ParagraphLayout {
-            text: text.to_owned(),
-            spans: spans.to_vec(),
-            span_faces,
-            tabs,
-            paragraphs,
-            shaped,
-            end_level,
-            lines: Vec::new(),
-            segments: Vec::new(),
-            runs: Vec::new(),
-            width: 0.0,
-            height: 0.0,
+            paragraphs: Tree::default(),
+            base: direction.map(|d| u8::from(d == Direction::RightToLeft)),
+            measure: Measure::new(max_width, align, TabStops::default()),
+            max_lines,
+            align,
             truncated: false,
         };
-        layout.rebreak(cache, max_width, max_lines, align);
+        layout.edit(cache, 0..0, text, spans);
         layout
+    }
+
+    /// Replaces bytes `range` of the text by `text`, whose `spans` partition
+    /// it in order, their ranges counted from its start; the characters
+    /// around it keep their styles. So an insertion has an empty range, a
+    /// deletion an empty text, and a change of style the text it replaces.
+    /// The layout is then the one [`ParagraphLayout::new`] would give of the
+    /// whole text in its styles, however often it was edited: it depends on
+    /// the style of each character, not on where spans of one style meet.
+    ///
+    /// The empty line of a text that is empty or ends in a separator takes
+    /// the last of `spans` where `range` ends with the text, as in a new
+    /// layout, an empty span too; with none given it keeps the style the text
+    /// ended in.
+    ///
+    /// Only the paragraphs from the one that holds the character before
+    /// `range` to the one that holds the character after it are laid out
+    /// again, their runs shaped through `cache`. O(m + log p) for the m
+    /// characters of those paragraphs and p paragraphs, plus their shaping
+    /// ([`ShapeCache::shape`]) and breaking, the faces of their clusters, each
+    /// sought once for a script and a style's faces, and the resolution of the
+    /// family lists of `spans`. With a line limit, and where the first
+    /// character's style changes that the tab stops of other paragraphs come
+    /// from, all lines are broken again as [`ParagraphLayout::rebreak`] does.
+    ///
+    /// Returns the heights to draw again, in pixels from the new layout's top:
+    /// those of the paragraphs laid out again, or of the whole layout where all
+    /// lines are broken again or [`ParagraphLayout::width`], in which they
+    /// align, changes. The lines above are as they were, and those below have
+    /// only moved, by the change of [`ParagraphLayout::height`].
+    ///
+    /// # Panics
+    ///
+    /// If `range` does not lie in the text on character boundaries, and as
+    /// [`ParagraphLayout::new`] does for `text`, `spans`, and the length of
+    /// the whole text.
+    pub fn edit(
+        &mut self,
+        cache: &mut ShapeCache,
+        range: Range<usize>,
+        text: &str,
+        spans: &[StyleSpan],
+    ) -> Range<f32> {
+        check_spans(text, spans);
+        let bytes = self.paragraphs.sum().bytes;
+        assert!(
+            range.start <= range.end && range.end <= bytes,
+            "an edit's range must lie in the text"
+        );
+        let len = bytes - range.len() + text.len();
+        assert!(
+            u32::try_from(len).is_ok(),
+            "a layout's text must be under 4 GiB"
+        );
+        // The paragraph that holds the character at an offset, or the last.
+        let holding = |offset: usize| {
+            let past = |end: &Extent| end.bytes > offset || end.bytes == bytes;
+            self.paragraphs.seek(past).next()
+        };
+        let mut draft = Draft::default();
+        let (mut start, mut end) = (0, 0);
+        if let Some((before, first)) = holding(range.start.saturating_sub(1)) {
+            start = before.bytes;
+            draft.part(first, 0..range.start - start);
+        }
+        draft.new_text(text, spans);
+        if let Some((before, last)) = holding(range.end) {
+            end = before.bytes + last.text.len();
+            if range.end < bytes || spans.is_empty() {
+                draft.part(last, range.end - before.bytes..last.text.len());
+            }
+        }
+        let width = self.width();
+        let (before, rest) = std::mem::take(&mut self.paragraphs).split(start);
+        let after = match end {
+            _ if end == bytes => Tree::default(),
+            _ => rest.split(end - start).1,
+        };
+        let mut paragraphs = draft.paragraphs(cache, self.base);
+        // The first character's style stands for the text's.
+        let mut tabs = TabStops::default();
+        let holds_tab = |paragraph: &Paragraph| paragraph.reach.has_tabs();
+        let kept = before.sum().tabs || after.sum().tabs;
+        if kept || paragraphs.iter().any(holds_tab) {
+            let first = before.seek(|_| true).next();
+            let first = first.map_or(&paragraphs[0], |(_, first)| first);
+            let styled = &first.spans[0].styled;
+            tabs = TabStops::new(cache, &styled.style, styled.faces.first.as_ref());
+        }
+        let all = kept && tabs != self.measure.tabs || self.max_lines.is_some();
+        self.measure.tabs = tabs;
+        if !all {
+            let mut following = after.sum().bytes;
+            for paragraph in paragraphs.iter_mut().rev() {
+                paragraph.break_lines(cache, &self.measure, usize::MAX, following);
+                following += paragraph.text.len();
+            }
+        }
+        let (top, edited) = (before.sum().height, Tree::new(paragraphs));
+        let bottom = top + edited.sum().height;
+        self.paragraphs = before.join(edited).join(after);
+        if all {
+            self.break_all(cache);
+        }
+        if all || self.width() != width {
+            return 0.0..self.height();
+        }
+        top as f32..bottom as f32
     }
 
     /// Breaks the layout's shaped items again, into lines at most
@@ -312,15 +394,8 @@ impl ParagraphLayout {
     /// widest line's content when that is infinite. Only the pieces a line
     /// cuts where the shaping marked a break unsafe, and the ellipsis, are
     /// shaped again, through `cache` as in [`ParagraphLayout::new`], so the
-    /// lines equal a new layout's. O(l × log c + p + h + s + r ×
-    /// (log spans + log c)) for l lines, c clusters of a paragraph, p
-    /// pieces, h clusters hanging at the lines' ends, s segments, and r
-    /// runs, as `line::place` places each line; plus O(log spans) per
-    /// paragraph for its empty lines' metrics; in paragraphs that are not
-    /// uniform, the lines' clusters and the bytes of the clusters that end
-    /// them; the ellipsis's shaping on the line a line limit cuts; and the
-    /// shaping and measuring of `Breaker::fit` and `Breaker::ends`, over a
-    /// paragraph O(c) clusters measured for any font.
+    /// lines equal a new layout's. O(p) for p paragraphs, plus
+    /// `Paragraph::break_lines` for each up to the line limit.
     pub fn rebreak(
         &mut self,
         cache: &mut ShapeCache,
@@ -328,124 +403,22 @@ impl ParagraphLayout {
         max_lines: Option<NonZeroUsize>,
         align: Align,
     ) {
-        let max_width = if max_width.is_nan() {
-            f32::INFINITY
-        } else {
-            max_width.max(0.0)
-        };
-        let justify = (align == Align::Justify && max_width.is_finite()).then_some(max_width);
-        let limit = max_lines.map_or(usize::MAX, NonZeroUsize::get);
-        let (text, spans) = (self.text.as_str(), self.spans.as_slice());
-        // The last breaking's lines go, and their room is reused.
-        let mut lines = std::mem::take(&mut self.lines);
-        let mut segments = std::mem::take(&mut self.segments);
-        let mut runs = std::mem::take(&mut self.runs);
-        lines.clear();
-        segments.clear();
-        runs.clear();
-        let mut pieces = Vec::new();
-        let mut top = 0.0;
-        let mut truncated = false;
-        for prepared in &self.paragraphs {
-            let (range, paragraph, flags) = (&prepared.range, &prepared.bidi, &prepared.flags);
-            let source = Source {
-                text,
-                spans,
-                paragraph: range.clone(),
-                level: paragraph.level,
-                flags,
-            };
-            let clusters = (&prepared.order[..], &prepared.reach);
-            let (shaped, tabs) = (&self.shaped, self.tabs);
-            let mut breaker = Breaker::new(cache, source, shaped, clusters, tabs, max_width);
-            let mut context = line::Context {
-                text,
-                levels: &prepared.levels,
-                start: range.start,
-                spans,
-                level: paragraph.level,
-                uniform: prepared.uniform,
-                empty: empty_metrics(spans, &self.span_faces, range.start),
-                baselines: prepared.baselines,
-                justify,
-            };
-            let mut cut_from = None;
-            let mut first = 0;
-            while first < prepared.order.len() && lines.len() < limit {
-                let (next, broken) = breaker.line(first, &mut pieces);
-                if lines.len() + 1 == limit && broken.range.end < text.len() {
-                    cut_from = Some(broken.range.start);
-                    break;
-                }
-                let output = (&mut segments, &mut runs);
-                let line = line::place(&context, broken, &pieces, top, output);
-                top += line.height();
-                lines.push(line);
-                first = next;
-            }
-            let Some(start) = cut_from else {
-                continue;
-            };
-            // The last line: what fits from `start` with the ellipsis.
-            let span = spans.partition_point(|span| span.range.end <= start);
-            let style = &spans[span].style;
-            let mut ellipsis = Item {
-                range: start..start,
-                face: self.span_faces[span].ellipsis.clone(),
-                script: Script::Common,
-                presentation: Presentation::Text,
-                span,
-                level: paragraph.level,
-                shift: 0.0,
-            };
-            ellipsis.shift = baseline_shift(&prepared.baselines, &ellipsis.baselines(style));
-            let ellipsis = shape_ellipsis(breaker.cache, &Arc::new(ellipsis), style);
-            let broken = breaker.truncate(start, ellipsis, &mut pieces);
-            context.justify = None;
-            let output = (&mut segments, &mut runs);
-            let line = line::place(&context, broken, &pieces, top, output);
-            top += line.height();
-            lines.push(line);
-            truncated = true;
-            break;
-        }
-        if !truncated && lines.len() < limit && text.chars().next_back().is_none_or(is_break) {
-            let broken = Broken {
-                range: text.len()..text.len(),
-                room: 0.0,
-                hard: true,
-            };
-            let context = line::Context {
-                text,
-                levels: &[],
-                start: text.len(),
-                spans,
-                level: self.end_level,
-                uniform: true,
-                empty: empty_metrics(spans, &self.span_faces, text.len()),
-                baselines: empty_baselines(spans, &self.span_faces, text.len()),
-                justify: None,
-            };
-            let output = (&mut segments, &mut runs);
-            let line = line::place(&context, broken, &[], top, output);
-            top += line.height();
-            lines.push(line);
-        }
-        let width = if max_width.is_finite() {
-            max_width
-        } else {
-            lines.iter().map(Line::content_width).fold(0.0, f32::max)
-        };
-        for line in &mut lines {
-            let segments = &mut segments[line.segments.clone()];
-            line.align(align, width, segments, &mut runs[line.runs.clone()]);
-        }
-        self.lines = lines;
-        self.segments = segments;
-        self.runs = runs;
-        self.width = width;
-        self.height = top;
-        self.truncated = truncated;
+        self.measure = Measure::new(max_width, align, self.measure.tabs);
+        (self.max_lines, self.align) = (max_lines, align);
+        self.break_all(cache);
+    }
+
+    /// Breaks every paragraph into lines, up to the line limit. O(as for
+    /// [`ParagraphLayout::rebreak`]).
+    fn break_all(&mut self, cache: &mut ShapeCache) {
+        let mut limit = self.max_lines.map_or(usize::MAX, NonZeroUsize::get);
+        let mut after = self.paragraphs.sum().bytes;
+        self.truncated = false;
+        self.paragraphs.update(&mut |paragraph| {
+            after -= paragraph.text.len();
+            self.truncated |= paragraph.break_lines(cache, &self.measure, limit, after);
+            limit -= paragraph.rows.len();
+        });
     }
 
     /// Whether the line limit hides text behind an ellipsis.
@@ -453,43 +426,59 @@ impl ParagraphLayout {
         self.truncated
     }
 
-    /// The lines, from the top.
-    pub fn lines(&self) -> &[Line] {
-        &self.lines
+    /// How many lines it has. O(1).
+    pub fn line_count(&self) -> usize {
+        self.paragraphs.sum().rows
     }
 
-    /// The glyph runs of `line`, one of this layout's current
-    /// [`ParagraphLayout::lines`], from left to right. A line of another
-    /// layout, or one kept from before a re-break, names runs by index
-    /// only: it gets whatever this layout holds there, or none. O(1).
-    pub fn runs(&self, line: &Line) -> &[GlyphRun] {
-        self.runs.get(line.runs.clone()).unwrap_or(&[])
+    /// The lines, from the top. O(1) each, over all of them.
+    pub fn lines(&self) -> impl Iterator<Item = Line<'_>> {
+        self.lines_from(f32::NEG_INFINITY)
+    }
+
+    /// The lines from the one that holds `y` down, `y` in pixels from the
+    /// top: all of them for a `y` above the first, and the last alone for one
+    /// below it. A line holds its `top` but not its [`Line::bottom`]. O(log p +
+    /// log l) for p paragraphs and l lines of one to find the first, then O(1)
+    /// a line.
+    pub fn lines_from(&self, y: f32) -> impl Iterator<Item = Line<'_>> {
+        let rows = self.line_count();
+        // Rounded as a line's `top` is, so that a line holds its own.
+        let holds = move |bottom: f64| bottom as f32 > y;
+        let past = move |end: &Extent| holds(end.height) || end.rows == rows;
+        let paragraphs = self.paragraphs.seek(past);
+        paragraphs.flat_map(move |(before, paragraph)| {
+            let rows = &paragraph.rows;
+            let above = |row: &Row| !holds(before.height + row.bottom());
+            let first = rows
+                .partition_point(above)
+                .min(rows.len().saturating_sub(1));
+            let line = move |row| self.line(&before, paragraph, row);
+            rows[first..].iter().map(line)
+        })
+    }
+
+    /// The line `row` of `paragraph`, which comes after `before`. O(as for
+    /// `Line::new`).
+    fn line<'a>(&self, before: &Extent, paragraph: &'a Paragraph, row: &'a Row) -> Line<'a> {
+        Line::new(self, paragraph, (before.bytes, before.height), row)
     }
 
     /// The width lines align in: the maximum width, or when that is infinite
     /// the largest [`Line::content_width`], in which the same text keeps its
-    /// lines.
+    /// lines. O(1).
     pub fn width(&self) -> f32 {
-        self.width
+        if self.measure.width.is_finite() {
+            self.measure.width
+        } else {
+            self.paragraphs.sum().content
+        }
     }
 
-    /// The height of all lines.
+    /// The height of all lines. O(1).
     pub fn height(&self) -> f32 {
-        self.height
+        self.paragraphs.sum().height as f32
     }
-}
-
-/// The level of each byte of `text`, the bidi paragraph `bidi`: that of
-/// its character after L1 for the whole paragraph as one line, which a
-/// line's end changes only by resetting the characters it ends with that
-/// L1 resets there. O(n) for its n bytes.
-fn byte_levels(text: &str, bidi: &Paragraph) -> Vec<u8> {
-    let l1 = bidi.line_levels(0..text.chars().count());
-    let mut levels = vec![bidi.level; text.len()];
-    for ((offset, c), &level) in text.char_indices().zip(&l1) {
-        levels[offset..offset + c.len_utf8()].fill(level);
-    }
-    levels
 }
 
 /// Checks that `spans` partition `text` in order on character boundaries
@@ -513,35 +502,6 @@ fn check_spans(text: &str, spans: &[StyleSpan]) {
         at = span.range.end;
     }
     assert!(at == text.len(), "style spans must cover the text");
-}
-
-/// The metrics of an empty line at byte offset `at`: those of the first
-/// face of the last span that starts there or before, whose faces
-/// `span_faces` holds. O(log spans).
-fn empty_metrics(spans: &[StyleSpan], span_faces: &[SpanFaces], at: usize) -> [f32; 3] {
-    let index = spans.partition_point(|span| span.range.start <= at);
-    let index = index.saturating_sub(1);
-    spans.get(index).map_or([0.0; 3], |span| {
-        let Some(face) = &span_faces[index].first else {
-            return [0.0; 3];
-        };
-        let scale = pixels(&span.style) / f32::from(face.face().units_per_em().max(1));
-        line::metrics(face, scale)
-    })
-}
-
-/// The baseline table of an empty line at byte offset `at`, which no
-/// paragraph's items give: the baselines, in Common script, of the face
-/// [`empty_metrics`] takes. O(log spans) plus one
-/// [`FaceInstance::baselines`](crate::face::FaceInstance::baselines).
-fn empty_baselines(spans: &[StyleSpan], span_faces: &[SpanFaces], at: usize) -> Baselines {
-    let index = spans.partition_point(|span| span.range.start <= at);
-    let index = index.saturating_sub(1);
-    let face = span_faces.get(index).and_then(|faces| faces.first.as_ref());
-    match (spans.get(index), face) {
-        (Some(span), Some(face)) => face.baselines(Script::Common, pixels(&span.style)),
-        _ => Baselines::default(),
-    }
 }
 
 #[cfg(test)]

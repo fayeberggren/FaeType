@@ -17,15 +17,20 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::Arc;
 
 use crate::shape::cache::ShapeCache;
 use crate::shape::unicode::is_default_ignorable;
+use crate::tables::base::Baselines;
 use crate::unicode::complex;
+use crate::unicode::props::Script;
 use crate::unicode::segment::{self, MARK};
 pub(super) use crate::unicode::segment::{BREAK, GRAPHEME, MANDATORY};
 
-use super::shaped::{Cluster, Kind, Shaped, Source, is_space, shape_range};
+use super::itemize::Presentation;
+use super::paragraph::{Measure, Paragraph};
+use super::shaped::{
+    Alone, Cluster, Item, Kind, Shaped, Shapes, Source, baseline_shift, is_space, shape_alone,
+};
 use super::tabs::TabStops;
 
 /// The break flags of each byte offset of a paragraph's `text`, from 0 to
@@ -47,29 +52,16 @@ pub(super) fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
     flags
 }
 
-/// The clusters of `shaped`, the shaping of a paragraph's items, in
-/// logical order, as (item, cluster) indices from item `first`. O(c) for
-/// its c clusters.
-pub(super) fn order(shaped: &[Arc<Shaped>], first: usize) -> Vec<(usize, usize)> {
-    shaped
-        .iter()
-        .enumerate()
-        .flat_map(|(index, shaped)| (0..shaped.clusters.len()).map(move |c| (first + index, c)))
-        .collect()
-}
-
-/// What breaking a paragraph reads of its clusters in order, by index in
-/// the order, which stays the same at every width: the advance before
-/// each; the farthest content reached before each, the advance up to the
-/// end of the last content cluster before it, kept rising; and the last
-/// index at or before each that a line may end at, after a cluster that ends
-/// at a break opportunity, else 0. The tabs, whose advances depend on where
-/// on a line they stand, count as 0.
+/// What breaking a paragraph reads of its clusters, by index, which stays
+/// the same at every width: the farthest content reached before each, the
+/// advance up to the end of the last content cluster before it, kept rising;
+/// and the last index at or before each that a line may end at, after a
+/// cluster that ends at a break opportunity, else 0. The tabs, whose advances
+/// depend on where on a line they stand, count as 0.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Reach {
-    x: Vec<f64>,
     content: Vec<f64>,
-    breaks: Vec<usize>,
+    breaks: Vec<u32>,
     /// The indices that a mandatory break ends a line at, in order, the last
     /// of them the count.
     mandatory: Vec<usize>,
@@ -78,42 +70,30 @@ pub(super) struct Reach {
 }
 
 impl Reach {
-    /// The reach of the paragraph whose clusters `order` takes from
-    /// `shaped`, with the break `flags` of its text from byte offset
-    /// `start` of `text`. O(c) for its c clusters.
-    pub fn new(
-        shaped: &[Arc<Shaped>],
-        order: &[(usize, usize)],
-        flags: &[u8],
-        start: usize,
-    ) -> Reach {
-        let count = order.len();
+    /// The reach of the paragraph whose items are `shapes`, with the break
+    /// `flags` of its text. O(c) for its c clusters.
+    pub fn new(shapes: &Shapes, flags: &[u8]) -> Reach {
+        let count = shapes.count();
         let mut reach = Reach {
-            x: Vec::with_capacity(count + 1),
             content: Vec::with_capacity(count + 1),
             breaks: Vec::with_capacity(count + 1),
             mandatory: Vec::new(),
             tabs: Vec::new(),
         };
-        let (mut x, mut content) = (0.0f64, 0.0f64);
-        let mut last = 0usize;
-        reach.x.push(x);
+        let (mut content, mut last) = (0.0f64, 0);
         reach.content.push(content);
         reach.breaks.push(last);
-        for (k, &(item, index)) in order.iter().enumerate() {
-            let cluster = &shaped[item].clusters[index];
-            x += f64::from(cluster.advance);
+        for (k, cluster) in shapes.clusters[..count].iter().enumerate() {
             if !cluster.kind.hangs() {
-                content = content.max(x);
+                content = content.max(shapes.advance(0..k + 1));
             }
             if cluster.kind == Kind::Tab {
                 reach.tabs.push(k);
             }
-            let flag = flags[cluster.range.end - start];
+            let flag = flags[cluster.range().end];
             if flag & BREAK != 0 {
-                last = k + 1;
+                last = k as u32 + 1;
             }
-            reach.x.push(x);
             reach.content.push(content);
             reach.breaks.push(last);
             if flag & MANDATORY != 0 {
@@ -121,6 +101,11 @@ impl Reach {
             }
         }
         reach
+    }
+
+    /// Whether the paragraph holds a tab. O(1).
+    pub fn has_tabs(&self) -> bool {
+        !self.tabs.is_empty()
     }
 
     /// Where the first mandatory break after cluster `first` ends a line.
@@ -133,18 +118,21 @@ impl Reach {
     /// O(log t) for t tabs.
     fn tab(&self, first: usize) -> usize {
         let next = self.tabs.partition_point(|&tab| tab < first);
-        self.tabs.get(next).copied().unwrap_or(self.x.len() - 1)
+        self.tabs
+            .get(next)
+            .copied()
+            .unwrap_or(self.breaks.len() - 1)
     }
 }
 
 /// Whether `cluster`, of `text`, has a character that shaping does not hide.
 /// O(cluster).
 fn shows(text: &str, cluster: &Cluster) -> bool {
-    let mut chars = text[cluster.range.clone()].chars();
+    let mut chars = text[cluster.range()].chars();
     chars.any(|c| !is_default_ignorable(u32::from(c)))
 }
 
-/// The ends that a line may take, from its first cluster in the order, and
+/// The ends that a line may take, from its first cluster, and
 /// the content reached at each, which never falls from one to the next: how
 /// far past `base` the line's clusters reach by their items' own advances
 /// and to its tab stops, without the white space and separators that end
@@ -192,39 +180,33 @@ pub(super) struct Broken {
     pub hard: bool,
 }
 
-/// The part of an item on a line: a range of the clusters of a shaping,
-/// the item's own, which the layout keeps, or the part shaped again where
-/// a line cuts the item unsafely.
+/// The part of an item on a line: some clusters of a shaping, the item's
+/// own, which the paragraph keeps, or the part shaped again where a line cuts
+/// the item unsafely.
 #[derive(Clone, Debug)]
 pub(super) struct Piece {
-    pub shaped: Arc<Shaped>,
+    /// Whether its shaping is one of those its paragraph's lines cut.
+    pub cut: bool,
+    /// Its shaping's index there.
+    pub item: usize,
     pub clusters: Range<usize>,
 }
 
 impl Piece {
-    /// The whole of `shaped`. O(1).
-    pub fn whole(shaped: Shaped) -> Piece {
-        let clusters = 0..shaped.clusters.len();
+    /// The last item of `cut`, whole. O(1).
+    pub fn last(cut: &Shapes) -> Piece {
+        let item = cut.items.len() - 1;
         Piece {
-            shaped: Arc::new(shaped),
-            clusters,
+            cut: true,
+            item,
+            clusters: cut.items[item].shaped.clusters.clone(),
         }
     }
 
-    /// Its clusters, in logical order.
-    pub fn clusters(&self) -> &[Cluster] {
-        &self.shaped.clusters[self.clusters.clone()]
-    }
-
-    /// Its advance in pixels. O(1).
-    pub fn advance(&self) -> f64 {
-        let x = &self.shaped.cluster_x;
-        x[self.clusters.end] - x[self.clusters.start]
-    }
-
-    /// Whether it is a tab, which is a piece alone. O(1).
-    pub fn is_tab(&self) -> bool {
-        self.shaped.is_tab()
+    /// Where its shaping is, `own` holding its paragraph's items and `cut`
+    /// the pieces its lines shape again. O(1).
+    pub fn shapes<'a>(&self, own: &'a Shapes, cut: &'a Shapes) -> &'a Shapes {
+        if self.cut { cut } else { own }
     }
 }
 
@@ -232,14 +214,16 @@ impl Piece {
 /// through.
 pub(super) struct Breaker<'a> {
     pub cache: &'a mut ShapeCache,
-    pub source: Source<'a>,
-    /// The shaping of the layout's items.
-    pub shaped: &'a [Arc<Shaped>],
-    /// The paragraph's clusters in logical order, as [`order`] gives them,
-    /// and their [`Reach`].
-    pub order: &'a [(usize, usize)],
+    source: Source<'a>,
+    /// The shaping of the paragraph's items, and the [`Reach`] of their
+    /// clusters.
+    own: &'a Shapes,
     pub reach: &'a Reach,
-    pub tabs: TabStops,
+    /// The pieces shaped again for the paragraph's lines, and how many items
+    /// and clusters it held when the current line began.
+    pub cut: &'a mut Shapes,
+    kept: (usize, usize),
+    tabs: TabStops,
     pub max_width: f64,
     /// How many more clusters [`Breaker::fit`] and [`Breaker::ends`] may
     /// measure one by one, from [`WORK`] times the paragraph's.
@@ -250,48 +234,51 @@ pub(super) struct Breaker<'a> {
 /// has, before lines end where the items' own advances alone put them.
 const WORK: usize = 32;
 
-/// The content of `pieces`: how far from their start those of their
-/// clusters reach that do not hang at a line's end. O(clusters).
-fn measure(pieces: &[Piece]) -> f64 {
-    let (mut x, mut content) = (0.0f64, 0.0f64);
-    for cluster in pieces.iter().flat_map(|piece| piece.clusters()) {
-        x += f64::from(cluster.advance);
-        if !cluster.kind.hangs() {
-            content = content.max(x);
-        }
-    }
-    content
-}
-
 impl<'a> Breaker<'a> {
-    /// The breaker of the paragraph `source`, whose clusters `order` takes
-    /// from `shaped`, with their `reach`, into lines with `tabs` and
-    /// `max_width` wide, not negative, shaping through `cache`. O(1).
+    /// The breaker of `paragraph` into lines by `measure`, shaping through
+    /// `cache` the pieces they cut, which go to `cut`. O(1).
     pub fn new(
         cache: &'a mut ShapeCache,
-        source: Source<'a>,
-        shaped: &'a [Arc<Shaped>],
-        (order, reach): (&'a [(usize, usize)], &'a Reach),
-        tabs: TabStops,
-        max_width: f32,
+        paragraph: &'a Paragraph,
+        cut: &'a mut Shapes,
+        measure: &Measure,
     ) -> Breaker<'a> {
         Breaker {
             cache,
-            source,
-            shaped,
-            order,
-            reach,
-            tabs,
-            max_width: f64::from(max_width),
-            work: WORK * order.len(),
+            source: paragraph.source(),
+            own: &paragraph.shapes,
+            reach: &paragraph.reach,
+            kept: (0, 0),
+            cut,
+            tabs: measure.tabs,
+            max_width: f64::from(measure.width),
+            work: WORK * paragraph.shapes.count(),
         }
     }
 
-    fn cluster(&self, (item, index): (usize, usize)) -> &'a Cluster {
-        &self.shaped[item].clusters[index]
+    /// Cluster `k` of the paragraph's.
+    fn cluster(&self, k: usize) -> &'a Cluster {
+        &self.own.clusters[k]
     }
 
-    /// The line from cluster `first` of the order, one of its c, with its
+    /// The content of `pieces`: how far from their start those of their
+    /// clusters reach that do not hang at a line's end. O(clusters).
+    pub fn measure(&self, pieces: &[Piece]) -> f64 {
+        let (mut x, mut content) = (0.0f64, 0.0f64);
+        for piece in pieces {
+            let shapes = piece.shapes(self.own, self.cut);
+            let first = piece.clusters.start;
+            for k in piece.clusters.clone() {
+                if !shapes.clusters[k].kind.hangs() {
+                    content = content.max(x + shapes.advance(first..k + 1));
+                }
+            }
+            x += shapes.advance(piece.clusters.clone());
+        }
+        content
+    }
+
+    /// The line from cluster `first`, one of the paragraph's c, with its
     /// pieces, in logical order, put in `out`, whatever it held; and the
     /// cluster that starts the next line. It ends at the last opportunity
     /// that fits, else after the last cluster that does, else after the
@@ -303,26 +290,26 @@ impl<'a> Breaker<'a> {
     /// lines that is O(c) clusters measured, and their characters shaped,
     /// for any text and font.
     pub fn line(&mut self, first: usize, out: &mut Vec<Piece>) -> (usize, Broken) {
+        self.kept = (self.cut.items.len(), self.cut.count());
         let ends = self.ends(first);
         let (next, room) = self
             .last_fitting(&ends, At::Opportunity, out)
             .or_else(|| self.last_fitting(&ends, At::Anywhere, out))
             .unwrap_or_else(|| {
-                let rest = &self.order[first + 1..self.reach.stop(first)];
-                let rest = rest.iter().map(|&at| self.cluster(at));
+                let rest = self.own.clusters[first + 1..self.reach.stop(first)].iter();
                 let shows = |cluster: &&Cluster| shows(self.source.text, cluster);
                 let hidden = rest.clone().take_while(|c| !shows(c)).count();
                 let hanging = rest.skip(hidden).take_while(|c| c.kind.hangs());
                 let next = first + 1 + hidden + hanging.count();
                 self.pieces(first, next, out);
-                (next, measure(out).max(self.max_width))
+                (next, self.measure(out).max(self.max_width))
             });
-        let start = self.cluster(self.order[first]).range.start;
-        let end = self.cluster(self.order[next - 1]).range.end;
+        let start = self.cluster(first).range().start;
+        let end = self.cluster(next - 1).range().end;
         let broken = Broken {
             range: start..end,
             room,
-            hard: self.source.flag(end) & MANDATORY != 0,
+            hard: self.source.flags[end] & MANDATORY != 0,
         };
         (next, broken)
     }
@@ -342,7 +329,7 @@ impl<'a> Breaker<'a> {
     fn ends(&mut self, first: usize) -> Ends<'a> {
         let reach = self.reach;
         let last = reach.stop(first);
-        let (base, content) = (reach.x[first], &reach.content);
+        let (base, content) = (self.own.advance(0..first), &reach.content);
         let most = self.most();
         let tab = reach.tab(first).min(last);
         let beyond = content[tab] > base + most;
@@ -355,13 +342,13 @@ impl<'a> Breaker<'a> {
         }
         let mut content = vec![0.0f64];
         let (mut x, mut reached) = (0.0f64, 0.0f64);
-        for &at in &self.order[first..last] {
-            let cluster = self.cluster(at);
-            x += f64::from(match cluster.kind {
-                Kind::Tab => self.tabs.advance(x),
-                _ => cluster.advance,
-            });
-            if !cluster.kind.hangs() {
+        for k in first..last {
+            let kind = self.cluster(k).kind;
+            x += match kind {
+                Kind::Tab => f64::from(self.tabs.advance(x)),
+                _ => self.own.advance(k..k + 1),
+            };
+            if !kind.hangs() {
                 reached = reached.max(x);
             }
             content.push(reached);
@@ -418,12 +405,11 @@ impl<'a> Breaker<'a> {
     /// or for an ellipsis O(w) for the w clusters of white space before it.
     fn allowed(&self, ends: &Ends, at: At, end: usize) -> usize {
         match at {
-            At::Opportunity => self.reach.breaks[end].max(ends.first),
+            At::Opportunity => (self.reach.breaks[end] as usize).max(ends.first),
             At::Anywhere => end,
             At::Ellipsis(_) => {
-                let line = &self.order[ends.first..end];
-                let shown = line.iter().rposition(|&at| !self.white_space(at));
-                shown.map_or(ends.first, |last| ends.first + last + 1)
+                let shown = (ends.first..end).rfind(|&k| !self.white_space(k));
+                shown.map_or(ends.first, |last| last + 1)
             }
         }
     }
@@ -437,13 +423,10 @@ impl<'a> Breaker<'a> {
         let after = match at {
             At::Opportunity => {
                 let breaks = &self.reach.breaks[end + 1..];
-                end + 1 + breaks.partition_point(|&last| last <= end)
+                end + 1 + breaks.partition_point(|&last| last as usize <= end)
             }
             At::Anywhere => end + 1,
-            At::Ellipsis(_) => {
-                let rest = &self.order[end..last];
-                end + 1 + rest.iter().take_while(|&&at| self.white_space(at)).count()
-            }
+            At::Ellipsis(_) => end + 1 + (end..last).take_while(|&k| self.white_space(k)).count(),
         };
         if after > last || ends.content(after) > self.most() {
             return None;
@@ -454,9 +437,7 @@ impl<'a> Breaker<'a> {
     /// Whether the line from cluster `first` to `end` cuts an item where its
     /// shaping is not safe to break. O(1).
     fn cuts(&self, first: usize, end: usize) -> bool {
-        // A line break between two items is safe.
-        let cut = |&at: &(usize, usize)| at.1 > 0 && self.cluster(at).unsafe_before;
-        self.order.get(first).is_some_and(cut) || self.order.get(end).is_some_and(cut)
+        self.cluster(first).unsafe_before || self.cluster(end).unsafe_before
     }
 
     /// Whether the line from the start of `ends` to `end`, with `mark`
@@ -486,35 +467,59 @@ impl<'a> Breaker<'a> {
             return Some(least);
         }
         self.work = self.work.saturating_sub(end - first);
-        let content = measure(out) + mark;
+        let content = self.measure(out) + mark;
         (spent || content <= self.max_width).then(|| content.max(least))
     }
 
-    /// The last line of a layout its line limit cuts, which starts at byte
-    /// offset `start`, a cluster boundary: the clusters from there that fit
-    /// the width with `ellipsis` after them, up to the paragraph's first
+    /// The last line of a layout its line limit cuts, which starts at cluster
+    /// `first`, in place of the one [`Breaker::line`] gave: the clusters from
+    /// there that fit the width with an ellipsis after them, U+2026 in the
+    /// face the style of the first has for it, up to the paragraph's first
     /// separator, without the white space they end with, that of its
     /// characters ([`is_space`]), hanging or not; none when even the first
-    /// does not fit. Then the ellipsis, which stands for the text after
-    /// them, so the line runs to the text's end. Its pieces are put in
+    /// does not fit. Then the ellipsis, at the paragraph's level, moved to
+    /// its baselines `table`, which stands for the text after them, so the
+    /// line runs to the text's end, byte offset `end`. Its pieces are put in
     /// `out`. O(log c) for the paragraph's c clusters, plus
-    /// [`Breaker::last_fitting`].
-    pub fn truncate(&mut self, start: usize, mut ellipsis: Shaped, out: &mut Vec<Piece>) -> Broken {
-        let order = self.order;
-        let mark = f64::from(ellipsis.clusters[0].advance);
-        let first = order.partition_point(|&at| self.cluster(at).range.start < start);
+    /// [`Breaker::last_fitting`] and the ellipsis's shaping.
+    pub fn truncate(
+        &mut self,
+        first: usize,
+        table: &Baselines,
+        end: usize,
+        out: &mut Vec<Piece>,
+    ) -> Broken {
+        let start = self.cluster(first).range().start;
+        let span = &self.source.spans;
+        let span = span.partition_point(|span| span.end <= start);
+        let styled = &self.source.spans[span].styled;
+        let mut item = Item {
+            range: start..end,
+            face: styled.faces.ellipsis.clone(),
+            script: Script::Common,
+            presentation: Presentation::Text,
+            span,
+            level: self.source.level,
+            shift: 0.0,
+            shaped: Shaped::default(),
+        };
+        item.shift = baseline_shift(table, &item.baselines(&styled.style));
+        let face = item.face.as_ref();
+        let direction = item.direction();
+        let alone: Option<Alone> =
+            face.map(|face| shape_alone(self.cache, face, &styled.style, "\u{2026}", direction));
+        let mark = alone.as_ref().map_or(0.0, |alone| f64::from(alone.advance));
         let ends = self.ends(first);
         let shown = self.last_fitting(&ends, At::Ellipsis(mark), out);
-        let (cut, room) = match shown {
-            Some((next, room)) => (self.cluster(order[next - 1]).range.end, room),
-            None => {
-                out.clear();
-                (start, mark)
-            }
-        };
-        let end = self.source.text.len();
-        ellipsis.clusters[0].range = cut..end;
-        out.push(Piece::whole(ellipsis));
+        let mut room = mark;
+        if let Some((next, needed)) = shown {
+            item.range.start = self.cluster(next - 1).range().end;
+            room = needed;
+        } else {
+            self.pieces(first, first, out);
+        }
+        self.cut.push_ellipsis(item, alone);
+        out.push(Piece::last(self.cut));
         Broken {
             range: start..end,
             room,
@@ -522,53 +527,55 @@ impl<'a> Breaker<'a> {
         }
     }
 
-    /// Whether the cluster at `at` is a separator or holds only white space
+    /// Whether cluster `k` is a separator or holds only white space
     /// ([`is_space`]). O(cluster).
-    fn white_space(&self, at: (usize, usize)) -> bool {
-        let cluster = self.cluster(at);
-        let text = &self.source.text[cluster.range.clone()];
-        cluster.kind == Kind::Break || text.chars().all(is_space)
+    fn white_space(&self, k: usize) -> bool {
+        let cluster = self.cluster(k);
+        cluster.kind == Kind::Break || self.source.text[cluster.range()].chars().all(is_space)
     }
 
     /// Puts in `out`, whatever it held, the pieces of the items over
-    /// clusters `first..next` of the order, in logical order: the clusters
-    /// of an item's shaping where both of the piece's cuts are safe, or else
-    /// the piece reshaped, and each tab advancing to its stop. O(items on
-    /// the line) plus the reshaping.
+    /// clusters `first..next`, in logical order: the clusters of an item's
+    /// shaping where both of the piece's cuts are safe, or else the piece
+    /// reshaped, and each tab advancing to its stop. O(log i + p) for i items,
+    /// p of them on the line, plus the reshaping.
     fn pieces(&mut self, first: usize, next: usize, out: &mut Vec<Piece>) {
         out.clear();
-        let shaped = self.shaped;
-        let (start, end) = (self.order[first], self.order[next - 1]);
-        let mut x = 0.0f64;
-        for (index, whole) in (start.0..).zip(&shaped[start.0..=end.0]) {
-            let clusters = &whole.clusters;
-            let from = if index == start.0 { start.1 } else { 0 };
-            let to = if index == end.0 {
-                end.1 + 1
-            } else {
-                clusters.len()
-            };
-            let cut = (from > 0 && clusters[from].unsafe_before)
-                || (to < clusters.len() && clusters[to].unsafe_before);
-            let piece = if whole.is_tab() {
-                Piece::whole(whole.advanced(self.tabs.advance(x)))
-            } else if cut {
-                let range = clusters[from].range.start..clusters[to - 1].range.end;
-                Piece::whole(shape_range(self.cache, &self.source, &whole.item, range))
+        self.cut.truncate(self.kept.0, self.kept.1);
+        let items = &self.own.items;
+        let before = |item: &Item| item.shaped.clusters.end <= first;
+        let mut index = items.partition_point(before);
+        let (mut from, mut x) = (first, 0.0f64);
+        while from < next {
+            let item = &items[index];
+            let to = item.shaped.clusters.end.min(next);
+            let piece = if self.cluster(from).kind == Kind::Tab {
+                let (tab, scale) = (item.part(item.range.clone()), item.shaped.scale);
+                self.cut.push_tab(tab, self.tabs.advance(x), scale);
+                Piece::last(self.cut)
+            } else if self.cuts(from, to) {
+                let range = self.cluster(from).range().start..self.cluster(to - 1).range().end;
+                self.cut.shape(self.cache, &self.source, item.part(range));
+                Piece::last(self.cut)
             } else {
                 Piece {
-                    shaped: whole.clone(),
+                    cut: false,
+                    item: index,
                     clusters: from..to,
                 }
             };
-            x += piece.advance();
+            let shapes = piece.shapes(self.own, self.cut);
+            x += shapes.advance(piece.clusters.clone());
             out.push(piece);
+            (index, from) = (index + 1, to);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::face::{Face, FaceInstance};
     use crate::layout::{Align, Decoration, Faces, ParagraphLayout, Style, StyleSpan};
@@ -591,30 +598,28 @@ mod tests {
         ParagraphLayout::new(cache, text, &spans, f32::INFINITY, None, None, Align::Start)
     }
 
-    /// Breaks the paragraph of `layout` into lines `max_width` wide.
+    /// Breaks the first paragraph of `layout` into lines `max_width` wide,
+    /// the pieces it cuts put in `cut`.
     fn breaker<'a>(
         cache: &'a mut ShapeCache,
         layout: &'a ParagraphLayout,
+        cut: &'a mut Shapes,
         max_width: f32,
     ) -> Breaker<'a> {
-        let paragraph = &layout.paragraphs[0];
-        let source = Source {
-            text: &layout.text,
-            spans: &layout.spans,
-            paragraph: paragraph.range.clone(),
-            level: paragraph.bidi.level,
-            flags: &paragraph.flags,
+        let mut paragraphs = layout.paragraphs.seek(|_| true);
+        let (_, paragraph) = paragraphs.next().expect("a paragraph");
+        let measure = Measure {
+            width: max_width,
+            ..layout.measure
         };
-        let clusters = (&paragraph.order[..], &paragraph.reach);
-        let (shaped, tabs) = (&layout.shaped, layout.tabs);
-        Breaker::new(cache, source, shaped, clusters, tabs, max_width)
+        Breaker::new(cache, paragraph, cut, &measure)
     }
 
-    /// The lines `breaker` breaks its paragraph into: where each ends in
-    /// the order, and the width it needs.
+    /// The lines `breaker` breaks its paragraph into: the cluster each ends
+    /// before, and the width it needs.
     fn lines(breaker: &mut Breaker) -> Vec<(usize, f64)> {
         let (mut out, mut first) = (Vec::new(), 0);
-        while first < breaker.order.len() {
+        while first < breaker.own.count() {
             let (next, line) = breaker.line(first, &mut Vec::new());
             out.push((next, line.room));
             first = next;
@@ -634,9 +639,10 @@ mod tests {
         let layout = lay(&mut cache, text, face, size);
         let (mut past, mut far) = (0, 0);
         for width in widths.map(|w| f32::from(w) * size / 32.0) {
-            let mut breaker = breaker(&mut cache, &layout, width);
+            let cut = &mut Shapes::with_capacity(0);
+            let mut breaker = breaker(&mut cache, &layout, cut, width);
             let broken = lines(&mut breaker);
-            let count = breaker.order.len();
+            let count = breaker.own.count();
             assert!(breaker.work > (WORK - 8) * count, "{text:?} in {width}");
             let mut first = 0;
             for &(next, room) in &broken {
@@ -646,10 +652,10 @@ mod tests {
                     breaker.fit(&ends, end, 0.0, &mut Vec::new()).is_some()
                 };
                 let fitting = ends.fitting(breaker.max_width);
-                let breaks = &breaker.reach.breaks;
-                let opportunities = |range: Range<usize>| range.filter(|&end| breaks[end] == end);
+                let breaks = |end: usize| breaker.reach.breaks[end] as usize == end;
+                let opportunities = |range: Range<usize>| range.filter(|&end| breaks(end));
                 let last = ends.first + ends.content.len() - 1;
-                let taken = breaks[next] == next && next <= last && fits(&mut breaker, next);
+                let taken = breaks(next) && next <= last && fits(&mut breaker, next);
                 let from = if taken { next } else { first };
                 let passed = opportunities(from + 1..fitting + 1);
                 let after = opportunities(next.max(fitting) + 1..last + 1).take(1);
@@ -674,7 +680,7 @@ mod tests {
                 if room > breaker.max_width {
                     let mut alone = Vec::new();
                     breaker.pieces(first, first + 1, &mut alone);
-                    let alone = measure(&alone);
+                    let alone = breaker.measure(&alone);
                     assert!(room <= alone, "{text:?} in {width}: {first}, {room}");
                 }
                 if next > fitting && room == breaker.max_width {
@@ -749,9 +755,10 @@ mod tests {
                 let layout = lay(&mut cache, &text, &neue, 100.0);
                 for part in 0..16 {
                     let width = width * part as f32 / 8.0;
-                    let mut breaker = breaker(&mut cache, &layout, width);
+                    let cut = &mut Shapes::with_capacity(0);
+                    let mut breaker = breaker(&mut cache, &layout, cut, width);
                     lines(&mut breaker);
-                    let clusters = breaker.order.len();
+                    let clusters = breaker.own.count();
                     let spent = WORK * clusters - breaker.work;
                     assert!(spent <= 8 * clusters, "{spent} of {clusters} in {width}");
                 }
@@ -766,7 +773,8 @@ mod tests {
         let mut cache = ShapeCache::new();
         let layout = lay(&mut cache, "TTTT To-Ta AVAV", &neue, 20.0);
         for width in 0..200 {
-            let mut breaker = breaker(&mut cache, &layout, f32::from(width as u8));
+            let cut = &mut Shapes::with_capacity(0);
+            let mut breaker = breaker(&mut cache, &layout, cut, f32::from(width as u8));
             breaker.work = 0;
             let mut first = 0;
             for (next, _) in lines(&mut breaker) {
@@ -775,7 +783,7 @@ mod tests {
                 assert!(content <= breaker.max_width || content == ends.content(first + 1));
                 first = next;
             }
-            assert_eq!(first, breaker.order.len());
+            assert_eq!(first, breaker.own.count());
             assert_eq!(breaker.work, 0);
         }
     }

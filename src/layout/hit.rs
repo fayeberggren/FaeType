@@ -1,14 +1,11 @@
 //! Hit-testing (`docs/design.md`, Paragraph layout, step 5): a point to
-//! the cursor nearest it, by binary search over lines and then a walk
-//! over a line's clusters, and a cursor to its caret, split in two where
+//! the cursor nearest it, and a cursor to its caret, split in two where
 //! the characters on either side of it lie apart, at bidi boundaries.
-//! Cursors stop at grapheme boundaries, the edges of a line's clusters,
-//! which are placed as they are read.
-
-use std::ops::Range;
+//! Cursors stop at grapheme boundaries, the edges of a line's clusters.
 
 use super::ParagraphLayout;
-use super::line::{Line, Segment, VisualCluster};
+use super::line::{Line, Placed};
+use super::tree::Extent;
 
 /// Which line a cursor at a soft line break belongs to: the line after
 /// it (downstream) or the line before it (upstream).
@@ -46,24 +43,52 @@ pub struct Caret {
     pub secondary: Option<CaretRect>,
 }
 
-/// The edge of `cluster` that a cursor after it stands at: its right
-/// edge left to right, its left edge right to left. O(1).
-fn trailing(cluster: &VisualCluster) -> f32 {
-    let placed = cluster.placed;
-    if cluster.rtl() {
-        placed.x
-    } else {
-        placed.x + placed.width
+impl<'a> Line<'a> {
+    /// The cluster nearest the left edge that ends past `x`, else the last
+    /// from the left, with its segment; none on an empty line. O(clusters).
+    fn past(&self, x: f32) -> Option<(Placed<'a>, usize)> {
+        let mut last = None;
+        for placed in self.placed() {
+            for k in placed.visual() {
+                last = Some((placed, k));
+                if placed.edges(k).1 > x {
+                    return last;
+                }
+            }
+        }
+        last
     }
-}
 
-/// The edge of `cluster` that a cursor before it stands at. O(1).
-fn leading(cluster: &VisualCluster) -> f32 {
-    let placed = cluster.placed;
-    if cluster.rtl() {
-        placed.x + placed.width
-    } else {
-        placed.x
+    /// The cluster that holds byte offset `at` of the paragraph, with its
+    /// segment. O(clusters).
+    fn holding(&self, at: usize) -> Option<(Placed<'a>, usize)> {
+        self.placed().find_map(|placed| {
+            let holds = |&k: &usize| placed.cluster(k).range().contains(&at);
+            Some((placed, placed.clusters().find(holds)?))
+        })
+    }
+
+    /// The positions a cursor at byte offset `at` of the paragraph, a cluster
+    /// boundary of the line, stands for, with their directions: after the
+    /// cluster before it, or at the line's start, and before the cluster
+    /// after it, or at the line's end; the line's start and end take the
+    /// paragraph's direction. O(as for [`Line::holding`]).
+    fn neighbours(&self, at: usize) -> [(f32, bool); 2] {
+        let rtl = self.level % 2 == 1;
+        let (mut start, mut end) = (self.x, self.x + self.width);
+        if rtl {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let before = (at > self.row.range.start).then(|| self.holding(at - 1));
+        let edge = |found: Option<(Placed, usize)>, after: usize, none: f32| {
+            found.map_or((none, rtl), |(placed, k)| {
+                (placed.edge(k + after) as f32, placed.rtl())
+            })
+        };
+        [
+            edge(before.flatten(), 1, start),
+            edge(self.holding(at), 0, end),
+        ]
     }
 }
 
@@ -71,43 +96,29 @@ impl ParagraphLayout {
     /// The cursor nearest the point (`x`, `y`): on the line whose box
     /// holds `y`, or the first or last line beyond them, at the cluster
     /// edge nearest `x`, never after the separators that end the line;
-    /// upstream at the end of a line a soft break ends. O(log lines +
-    /// clusters in the line).
+    /// upstream at the end of a line a soft break ends. O(log p + log l + c)
+    /// for p paragraphs, l lines of one, and c clusters on the line.
     pub fn hit_test(&self, x: f32, y: f32) -> Cursor {
-        let lines = self.lines();
-        let index = lines
-            .partition_point(|line| line.top + line.height() <= y)
-            .min(lines.len() - 1);
-        let line = &lines[index];
-        // The first cluster that ends past `x`, else the last.
-        let mut found = None;
-        for cluster in self.clusters(line) {
-            let past = cluster.placed.x + cluster.placed.width > x;
-            found = Some(cluster);
-            if past {
-                break;
-            }
-        }
-        let Some(cluster) = found else {
+        let line = self.lines_from(y).next().expect("a layout has a line");
+        let Some((placed, k)) = line.past(x) else {
             return Cursor {
                 offset: line.range.start,
                 affinity: Affinity::Downstream,
             };
         };
-        let range = cluster.range();
-        let (left, right) = if cluster.rtl() {
+        let range = placed.cluster(k).range();
+        let (at_left, at_right) = if placed.rtl() {
             (range.end, range.start)
         } else {
             (range.start, range.end)
         };
-        let placed = cluster.placed;
-        let from_right = (x - (placed.x + placed.width)).abs();
-        let nearest = if from_right < (x - placed.x).abs() {
-            right
+        let (left, right) = placed.edges(k);
+        let nearest = if (x - right).abs() < (x - left).abs() {
+            at_right
         } else {
-            left
+            at_left
         };
-        let offset = nearest.min(line.content_end);
+        let offset = line.offset(nearest.min(line.row.content_end));
         let affinity = if offset == line.range.end && !line.hard_break {
             Affinity::Upstream
         } else {
@@ -123,36 +134,37 @@ impl ParagraphLayout {
     /// Where the clusters before and after the offset lie apart, the
     /// primary caret stands at the one whose direction is the paragraph's
     /// (the line's start or end counting as the paragraph's direction),
-    /// the secondary at the other. O(log lines + clusters in the line).
+    /// the secondary at the other. O(log p + log l + c) for p paragraphs, l
+    /// lines of one, and c clusters on the line.
     pub fn caret(&self, cursor: Cursor) -> Caret {
-        let lines = self.lines();
-        let offset = cursor.offset.min(self.text.len());
-        let mut index = lines
-            .partition_point(|line| line.range.start <= offset)
-            .saturating_sub(1);
+        let all = self.paragraphs.sum();
+        let offset = cursor.offset.min(all.bytes);
+        // A line limit's last line stands for all the text after it.
+        let past = |end: &Extent| end.bytes > offset || end.rows == all.rows;
+        let mut found = self.paragraphs.seek(past);
+        let (before, paragraph) = found.next().expect("a layout has a line");
+        let (rows, at) = (&paragraph.rows, offset - before.bytes);
+        let mut index = rows.partition_point(|row| row.range.start <= at) - 1;
         if cursor.affinity == Affinity::Upstream
             && index > 0
-            && lines[index].range.start == offset
-            && !lines[index - 1].hard_break
+            && rows[index].range.start == at
+            && !rows[index - 1].hard_break
         {
             index -= 1;
         }
-        let line = &lines[index];
-        let mut offset = offset.clamp(line.range.start, line.content_end);
-        let rect = |x: f32, rtl: bool| CaretRect {
+        let row = &rows[index];
+        let line = self.line(&before, paragraph, row);
+        let mut at = at.clamp(row.range.start, row.content_end);
+        if let Some((placed, k)) = line.holding(at) {
+            at = placed.cluster(k).range().start;
+        }
+        let rtl = line.level % 2 == 1;
+        let [before, after] = line.neighbours(at).map(|(x, rtl)| CaretRect {
             x,
             top: line.baseline - line.ascent,
             height: line.ascent + line.descent,
             rtl,
-        };
-        let inside = |range: &Range<usize>| range.start < offset && offset < range.end;
-        if let Some(range) = self.clusters(line).map(|c| c.range()).find(inside) {
-            offset = range.start;
-        }
-        let (before, after) = neighbours(line, &self.segments[line.segments.clone()], offset);
-        let rtl = line.level % 2 == 1;
-        let before = rect(before.0, before.1);
-        let after = rect(after.0, after.1);
+        });
         let (primary, secondary) = if before.rtl == rtl || after.rtl != rtl {
             (before, after)
         } else {
@@ -163,28 +175,4 @@ impl ParagraphLayout {
             secondary: ((primary.x - secondary.x).abs() > 1e-3).then_some(secondary),
         }
     }
-}
-
-/// The positions a cursor at `offset`, a cluster boundary of `line`, whose
-/// segments are `segments`,
-/// stands for, with their directions: after the cluster before it, or
-/// at the line's start, and before the cluster after it, or at the line's
-/// end; the line's start and end take the paragraph's direction. O(clusters
-/// in the line).
-fn neighbours(line: &Line, segments: &[Segment], offset: usize) -> ((f32, bool), (f32, bool)) {
-    let rtl = line.level % 2 == 1;
-    let (left, right) = (line.x, line.x + line.width);
-    let before = line
-        .clusters(segments)
-        .find(|c| c.range().end == offset && c.range().start < offset)
-        .map_or((if rtl { right } else { left }, rtl), |c| {
-            (trailing(&c), c.rtl())
-        });
-    let after = line
-        .clusters(segments)
-        .find(|c| c.range().start == offset && offset < c.range().end)
-        .map_or((if rtl { left } else { right }, rtl), |c| {
-            (leading(&c), c.rtl())
-        });
-    (before, after)
 }

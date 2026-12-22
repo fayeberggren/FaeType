@@ -217,7 +217,7 @@ pub fn label(data: &Path, counter: &Counter) -> Result<Measured, String> {
         )
     };
     let first = lay();
-    if (first.lines().iter()).all(|line| first.runs(line).is_empty()) {
+    if first.lines().all(|line| line.runs().next().is_none()) {
         return Err("the label drew nothing".to_owned());
     }
     let mut recorder = Recorder::new(counter);

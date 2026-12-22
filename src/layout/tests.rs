@@ -2,11 +2,17 @@
 //! advance 1.116 of 2.048 units, 69,75 px at 128 px, and Comic Neue, which
 //! kerns.
 
+use std::fmt::Debug;
+
+use super::breaking::{Breaker, Broken, Piece, Reach};
+use super::shaped::{Cluster, Item, Kind, Shaped, Shapes, is_break};
 use super::*;
 use crate::face::FaceInstance;
 use crate::shape::ShapedRun;
-use crate::tables::base::Baseline;
+use crate::tables::base::{Baseline, Baselines};
 use crate::test_fonts;
+use crate::unicode::bidi::Paragraph as Bidi;
+use crate::unicode::props::Script;
 
 /// A size and Comic Mono's advance at it.
 const MONO: f32 = 128.0;
@@ -25,6 +31,19 @@ fn style(faces: &[&FaceInstance], size: f32) -> Style {
         color: [0.0, 0.0, 0.0, 1.0],
         decoration: Decoration::default(),
     }
+}
+
+/// The lines of `layout`, its first, and that one's glyph runs.
+fn lines(layout: &ParagraphLayout) -> Vec<Line<'_>> {
+    layout.lines().collect()
+}
+
+fn first(layout: &ParagraphLayout) -> Line<'_> {
+    layout.lines().next().expect("a line")
+}
+
+fn first_runs(layout: &ParagraphLayout) -> Vec<GlyphRun<'_>> {
+    first(layout).runs().collect()
 }
 
 /// A face that maps the characters of each of `groups`, from its first to
@@ -87,11 +106,11 @@ fn limited(
 
 /// The left edge of each glyph of each line, in advances. O(glyphs).
 fn lefts(layout: &ParagraphLayout) -> Vec<Vec<f32>> {
-    let lefts = |line: &Line| {
-        let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
+    let lefts = |line: Line| {
+        let glyphs = line.runs().flat_map(|run| run.glyphs());
         glyphs.map(|glyph| glyph.x / ADVANCE).collect()
     };
-    layout.lines().iter().map(lefts).collect()
+    layout.lines().map(lefts).collect()
 }
 
 /// The text of each line's glyphs from left to right, a character per
@@ -101,9 +120,8 @@ fn visual(layout: &ParagraphLayout, text: &str) -> Vec<String> {
     let cluster = |at: usize| text[at..].chars().next().expect("a cluster");
     layout
         .lines()
-        .iter()
         .map(|line| {
-            let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
+            let glyphs = line.runs().flat_map(|run| run.glyphs());
             glyphs.map(|glyph| cluster(glyph.cluster)).collect()
         })
         .collect()
@@ -113,7 +131,6 @@ fn visual(layout: &ParagraphLayout, text: &str) -> Vec<String> {
 fn texts<'a>(layout: &ParagraphLayout, text: &'a str) -> Vec<&'a str> {
     layout
         .lines()
-        .iter()
         .map(|line| &text[line.range.clone()])
         .collect()
 }
@@ -139,9 +156,9 @@ fn mandatory_breaks_end_lines() {
     let text = "ab\ncd\r\nef\u{2029}g";
     let layout = mono(text, f32::INFINITY);
     assert_eq!(texts(&layout, text), ["ab\n", "cd\r\n", "ef\u{2029}", "g"]);
-    assert!(layout.lines().iter().all(|line| line.hard_break));
+    assert!(layout.lines().all(|line| line.hard_break));
     // A separator advances nothing.
-    assert_eq!(layout.lines()[0].width, 2.0 * ADVANCE);
+    assert_eq!(first(&layout).width, 2.0 * ADVANCE);
     let text = "ab\n";
     assert_eq!(texts(&mono(text, 10.0), text), ["ab\n", ""]);
     assert_eq!(texts(&mono("", 10.0), ""), [""]);
@@ -151,11 +168,7 @@ fn mandatory_breaks_end_lines() {
     assert_eq!(texts(&mono(text, 10.0), text), ["a\u{b}", "\u{308}b"]);
     let layout = mono("ab cd", 2.5);
     assert_eq!(
-        layout
-            .lines()
-            .iter()
-            .map(|l| l.hard_break)
-            .collect::<Vec<_>>(),
+        layout.lines().map(|l| l.hard_break).collect::<Vec<_>>(),
         [false, true]
     );
 }
@@ -186,10 +199,10 @@ fn no_word_breaks_at_a_soft_hyphen() {
     let text = "ab cd\u{ad}ef gh\u{ad}\u{301}ij\u{ad} kl\u{ad}";
     // The words that hold them move to the next line whole, but where wider
     // than it, and the hyphens draw nothing.
-    let lines = ["ab ", "cd\u{ad}ef ", "gh\u{ad}\u{301}ij\u{ad} ", "kl\u{ad}"];
+    let expected = ["ab ", "cd\u{ad}ef ", "gh\u{ad}\u{301}ij\u{ad} ", "kl\u{ad}"];
     let layout = mono(text, 6.0);
-    assert_eq!(texts(&layout, text), lines);
-    assert_eq!(layout.lines()[1].content_width(), 4.0 * ADVANCE);
+    assert_eq!(texts(&layout, text), expected);
+    assert_eq!(lines(&layout)[1].content_width(), 4.0 * ADVANCE);
     let text = "ab\u{ad}cd";
     assert_eq!(texts(&mono(text, 3.0), text), ["ab\u{ad}c", "d"]);
     // A Thai vowel sign on the hyphen is a mark like any other.
@@ -219,7 +232,7 @@ fn lines_partition_the_text() {
 fn glyphs_sit_on_their_lines_baselines() {
     let text = "ab cd";
     let layout = mono(text, 2.5);
-    let [first, second] = layout.lines() else {
+    let [first, second] = &lines(&layout)[..] else {
         panic!("two lines");
     };
     // Comic Mono: ascender 1.630, descender −650, no line gap.
@@ -231,7 +244,7 @@ fn glyphs_sit_on_their_lines_baselines() {
     assert_eq!(first.baseline, first.ascent);
     assert_eq!(second.top, first.height());
     assert_eq!(layout.height(), first.height() + second.height());
-    let glyphs: Vec<(f32, f32, usize)> = layout.runs(first)[0]
+    let glyphs: Vec<(f32, f32, usize)> = first_runs(&layout)[0]
         .glyphs()
         .map(|g| (g.x, g.y, g.cluster))
         .collect();
@@ -239,18 +252,18 @@ fn glyphs_sit_on_their_lines_baselines() {
     let a = ADVANCE;
     assert_eq!(glyphs, [(0.0, b, 0), (a, b, 1), (2.0 * a, b, 2)]);
     assert_eq!(first.width, 3.0 * a);
-    let second_glyph = layout.runs(second)[0].glyphs().next().unwrap();
+    let second_glyph = second.runs().next().unwrap().glyphs().next().unwrap();
     assert_eq!(second_glyph.y, second.baseline);
 }
 
 #[test]
 fn thai_breaks_between_dictionary_words() {
-    let first = "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}";
-    let text = format!("{first}\u{e04}\u{e23}\u{e31}\u{e1a}");
-    let width = mono(first, f32::INFINITY).lines()[0].width / ADVANCE;
+    let word = "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}";
+    let text = format!("{word}\u{e04}\u{e23}\u{e31}\u{e1a}");
+    let width = first(&mono(word, f32::INFINITY)).width / ADVANCE;
     assert_eq!(
         texts(&mono(&text, width + 0.1), &text),
-        [first, &text[first.len()..]]
+        [word, &text[word.len()..]]
     );
 }
 
@@ -271,10 +284,10 @@ fn clusters_fall_back_through_the_chain() {
         None,
         Align::Start,
     );
-    let runs = layout.runs(&layout.lines()[0]);
+    let runs = first_runs(&layout);
     let faces: Vec<(bool, Vec<usize>)> = runs
         .iter()
-        .map(|run| (run.face == neue, run.glyphs().map(|g| g.cluster).collect()))
+        .map(|run| (*run.face == neue, run.glyphs().map(|g| g.cluster).collect()))
         .collect();
     assert_eq!(
         faces,
@@ -289,7 +302,7 @@ fn clusters_fall_back_through_the_chain() {
         .iter()
         .map(|run| run.glyphs().map(|g| g.advance).sum::<f32>())
         .collect();
-    assert!((ends.iter().sum::<f32>() - layout.lines()[0].width).abs() < 1e-3);
+    assert!((ends.iter().sum::<f32>() - first(&layout).width).abs() < 1e-3);
 }
 
 #[test]
@@ -313,11 +326,11 @@ fn spans_of_two_sizes_share_a_line_and_baseline() {
         Align::Start,
     );
     assert_eq!(texts(&layout, text), ["abcd ", "ef"]);
-    let first = &layout.lines()[0];
+    let first = &first(&layout);
     assert_eq!(first.ascent, 2.0 * 1630.0 * MONO / 2048.0);
-    let runs = layout.runs(first);
-    let sizes: Vec<(f32, usize)> = runs.iter().map(|r| (r.size, r.span)).collect();
-    assert_eq!(sizes, [(MONO, 1), (2.0 * MONO, 2)]);
+    let runs: Vec<GlyphRun> = first.runs().collect();
+    let sizes: Vec<(f32, f32)> = runs.iter().map(|r| (r.size, r.style.size)).collect();
+    assert_eq!(sizes, [(MONO, MONO), (2.0 * MONO, 2.0 * MONO)]);
     assert_eq!(lefts(&layout)[0], [0.0, 1.0, 2.0, 4.0, 6.0]);
     let mut glyphs = runs.iter().flat_map(|run| run.glyphs());
     assert!(glyphs.all(|g| g.y == first.baseline));
@@ -348,13 +361,10 @@ fn hanging_face(script: &[u8; 4], hang: Option<i16>, dominant: bool) -> FaceInst
 }
 
 /// The y of each glyph of `layout`'s first line, and that line. O(glyphs).
-fn glyph_ys(layout: &ParagraphLayout) -> (Vec<f32>, &Line) {
-    let line = &layout.lines()[0];
-    let runs = layout.runs(line);
-    (
-        runs.iter().flat_map(|r| r.glyphs()).map(|g| g.y).collect(),
-        line,
-    )
+fn glyph_ys(layout: &ParagraphLayout) -> (Vec<f32>, Line<'_>) {
+    let runs = first_runs(layout);
+    let ys = runs.iter().flat_map(|r| r.glyphs()).map(|g| g.y).collect();
+    (ys, first(layout))
 }
 
 #[test]
@@ -464,12 +474,15 @@ fn unsafe_breaks_reshape_both_pieces() {
     // alone, so a break after it is unsafe and reshapes both pieces.
     let text = "x aa-Taa";
     let whole = neue(text, f32::INFINITY);
-    let glyphs: Vec<Glyph> = whole.runs(&whole.lines()[0])[0].glyphs().collect();
+    let glyphs: Vec<Glyph> = first_runs(&whole)[0].glyphs().collect();
     assert_eq!(glyphs[4].advance, 342.0);
     let before: f32 = glyphs[..4].iter().map(|g| g.advance).sum();
     let advances = |layout: &ParagraphLayout| -> Vec<Vec<f32>> {
-        let advances = |line: &Line| layout.runs(line)[0].glyphs().map(|g| g.advance).collect();
-        layout.lines().iter().map(advances).collect()
+        let advances = |line: Line| {
+            let run = line.runs().next().expect("a run");
+            run.glyphs().map(|g| g.advance).collect()
+        };
+        layout.lines().map(advances).collect()
     };
     // "x aa-" fits kerned but not reshaped, so the line takes the break
     // before it; then "aa-" fits reshaped.
@@ -544,11 +557,11 @@ fn small(text: &str, face: &FaceInstance, width: f32, max_lines: Option<usize>) 
 
 /// Each line's glyphs, with their left edges. O(glyphs).
 fn placed(layout: &ParagraphLayout) -> Vec<Vec<(u16, f32)>> {
-    let line = |line: &Line| {
-        let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
+    let line = |line: Line| {
+        let glyphs = line.runs().flat_map(|run| run.glyphs());
         glyphs.map(|glyph| (glyph.id, glyph.x)).collect()
     };
-    layout.lines().iter().map(line).collect()
+    layout.lines().map(line).collect()
 }
 
 #[test]
@@ -583,7 +596,7 @@ fn a_line_that_overflows_once_the_work_is_spent_says_so() {
     // most of the work to find that out.
     let face = ligature_face(&['a'], &[1; 60], None);
     let layout = small(&"a".repeat(2400), &face, 39.0, None);
-    assert!(layout.lines().iter().any(|line| line.width > 39.0));
+    assert!(layout.lines().any(|line| line.width > 39.0));
     for line in layout.lines() {
         assert!(line.content_width() >= line.width);
     }
@@ -612,9 +625,10 @@ fn a_ligature_right_to_left_stands_over_its_parts() {
         let cache = &mut ShapeCache::new();
         let parted = ParagraphLayout::new(cache, text, &spans, 99.0, None, None, Align::Left);
         assert_eq!(placed(&parted), placed(&layout));
-        let runs = parted.runs(&parted.lines()[0]).iter();
-        let runs: Vec<(usize, f32, f32)> = runs.map(|r| (r.span, r.x(), r.width())).collect();
-        assert_eq!(runs, [(1, 0.0, 5.0), (0, 5.0, 5.0)]);
+        let second = |run: &GlyphRun| run.style.color == [1.0; 4];
+        let runs = first(&parted).runs();
+        let runs: Vec<(bool, f32, f32)> = runs.map(|r| (second(&r), r.x(), r.width())).collect();
+        assert_eq!(runs, [(true, 0.0, 5.0), (false, 5.0, 5.0)]);
     }
 }
 
@@ -642,60 +656,63 @@ fn hidden_characters_take_no_part_of_a_ligature() {
     assert_eq!(whole.width(), lay("1/2").width());
 }
 
-/// An item over `range` at `level` without a face.
-fn faceless_item(range: Range<usize>, level: u8) -> Arc<Item> {
-    Arc::new(Item {
-        range,
+/// The paragraph `text` at level 0, of a style without a face.
+fn faceless(text: &str) -> Paragraph {
+    let spans = vec![Span {
+        end: text.len(),
+        styled: Styled::new(&style(&[], MONO), None),
+    }];
+    let (cache, itemizer) = (&mut ShapeCache::new(), &mut Itemizer::default());
+    Paragraph::new(cache, text, spans, Some(0), itemizer)
+}
+
+/// Pushes to `shapes` an item of `text` at `level` without a face, of the
+/// clusters `ranges`, each advancing what `advance` gives of its text.
+fn push_faceless(
+    shapes: &mut Shapes,
+    (text, level): (&str, u8),
+    ranges: &[Range<usize>],
+    advance: impl Fn(&str) -> f32,
+) {
+    let first = shapes.count();
+    for range in ranges {
+        let cluster = &text[range.clone()];
+        let kind = match cluster {
+            " " => Kind::Space,
+            "\u{2028}" => Kind::Break,
+            _ => Kind::Content,
+        };
+        shapes.push(Cluster::blank(range.clone(), kind), advance(cluster));
+    }
+    let item = Item {
+        range: ranges[0].start..ranges[ranges.len() - 1].end,
         face: None,
         script: Script::Common,
         presentation: Presentation::Text,
         span: 0,
         level,
         shift: 0.0,
-    })
+        shaped: Shaped::default(),
+    };
+    shapes.push_item(item, first, None, 0.0);
 }
 
 /// The lines, `width` wide, of `text`, whose clusters are its characters,
 /// each advancing what `advance` gives, and how many clusters were measured
 /// one by one to break them.
-fn broken_by(text: &str, width: f32, advance: impl Fn(char) -> f32) -> (Vec<&str>, usize) {
-    use super::shaped::{Cluster, Kind, Shaped};
-    let cluster = |(at, c): (usize, char)| {
-        let kind = match c {
-            ' ' => Kind::Space,
-            '\u{2028}' => Kind::Break,
-            _ => Kind::Content,
-        };
-        Cluster {
-            advance: advance(c),
-            ..Cluster::blank(at..at + c.len_utf8(), kind)
-        }
-    };
-    let clusters = text.char_indices().map(cluster).collect();
-    let item = faceless_item(0..text.len(), 0);
-    let shaped = [Arc::new(Shaped::new(&item, None, clusters, 0.0))];
-    let mut cache = ShapeCache::new();
-    let order = breaking::order(&shaped, 0);
-    let flags = breaking::flags(text, false);
-    let reach = breaking::Reach::new(&shaped, &order, &flags, 0);
-    let source = Source {
-        text,
-        spans: &[],
-        paragraph: 0..text.len(),
-        level: 0,
-        flags: &flags,
-    };
-    let mut breaker = Breaker::new(
-        &mut cache,
-        source,
-        &shaped,
-        (&order, &reach),
-        TabStops::default(),
-        width,
-    );
+fn broken_by(text: &str, width: f32, advance: impl Fn(&str) -> f32) -> (Vec<&str>, usize) {
+    let mut paragraph = faceless(text);
+    let chars = text.char_indices().map(|(at, c)| at..at + c.len_utf8());
+    paragraph.shapes = Shapes::with_capacity(0);
+    let ranges: Vec<Range<usize>> = chars.collect();
+    push_faceless(&mut paragraph.shapes, (text, 0), &ranges, advance);
+    paragraph.reach = Reach::new(&paragraph.shapes, &breaking::flags(text, false));
+    let (cache, cut) = (&mut ShapeCache::new(), &mut Shapes::with_capacity(0));
+    let measure = Measure::new(width, Align::Start, TabStops::default());
+    let mut breaker = Breaker::new(cache, &paragraph, cut, &measure);
     let work = breaker.work;
     let (mut lines, mut first) = (Vec::new(), 0);
-    while first < order.len() {
+    while first < ranges.len() {
         let (next, broken) = breaker.line(first, &mut Vec::new());
         lines.push(&text[broken.range]);
         first = next;
@@ -708,10 +725,10 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
     // A advances 3 and B -10, so the content reached before the second
     // line lies 10 past its start, beyond the width of 4; its own
     // content still ends it after "cd ", not inside "efg".
-    let advance = |c| match c {
-        'A' => 3.0,
-        'B' => -10.0,
-        '\u{2028}' => 0.0,
+    let advance = |c: &str| match c {
+        "A" => 3.0,
+        "B" => -10.0,
+        "\u{2028}" => 0.0,
         _ => 1.0,
     };
     let (lines, _) = broken_by("AB\u{2028}cd efg", 4.0, advance);
@@ -723,7 +740,7 @@ fn a_line_sums_no_cluster_past_the_farthest_end_tried() {
     // Each line overflows by its letter, and what follows it never reaches
     // farther, as each space goes back over two letters.
     let text = "a ".repeat(1000);
-    let advance = |c| if c == ' ' { -20.0 } else { 10.0 };
+    let advance = |c: &str| if c == " " { -20.0 } else { 10.0 };
     let (lines, measured) = broken_by(&text, 0.0, advance);
     assert_eq!(lines, ["a "; 1000]);
     assert!(measured <= 3 * text.len(), "{measured}");
@@ -801,7 +818,7 @@ fn colour_and_decoration_split_only_glyph_runs() {
     };
     let whole = layout(&[span(0..6, black, false)]);
     let glyphs = |layout: &ParagraphLayout| -> Vec<(u16, f32, usize)> {
-        let runs = layout.runs(&layout.lines()[0]);
+        let runs = first_runs(layout);
         let glyphs = runs.iter().flat_map(|run| run.glyphs());
         glyphs.map(|g| (g.id, g.advance, g.cluster)).collect()
     };
@@ -814,12 +831,11 @@ fn colour_and_decoration_split_only_glyph_runs() {
         span(4..6, red, true),
     ]);
     assert_eq!(glyphs(&split), glyphs(&whole));
-    let runs: Vec<(usize, usize)> = split
-        .runs(&split.lines()[0])
-        .iter()
-        .map(|run| (run.span, run.len()))
-        .collect();
-    assert_eq!(runs, [(0, 3), (1, 1), (2, 2)]);
+    let looks = |run: &GlyphRun| (run.style.color, run.style.decoration.underline);
+    let split = first_runs(&split);
+    let runs: Vec<_> = split.iter().map(|run| (looks(run), run.len())).collect();
+    let looks = [((black, false), 3), ((red, false), 1), ((red, true), 2)];
+    assert_eq!(runs, looks);
     // A size change still shapes apart: the hyphen loses its kerning.
     let mut larger = span(3..6, black, false);
     larger.style.size = 1000.5;
@@ -853,9 +869,9 @@ fn colour_and_decoration_split_only_glyph_runs() {
         Align::Start,
     );
     assert!(truncated.truncated());
-    let runs = truncated.runs(&truncated.lines()[0]);
-    let painted: Vec<usize> = runs.iter().map(|run| run.span).collect();
-    assert_eq!(painted, [0, 1, 0]);
+    let runs = first_runs(&truncated);
+    let painted: Vec<Color> = runs.iter().map(|run| run.style.color).collect();
+    assert_eq!(painted, [black, red, black]);
     // A right-to-left segment cut by a colour change reads its runs from
     // the last span: ג and ב in red, then א.
     let [mono, ..] = faces();
@@ -875,58 +891,29 @@ fn colour_and_decoration_split_only_glyph_runs() {
         None,
         Align::Start,
     );
-    let runs: Vec<(usize, Vec<usize>)> = hebrew
-        .runs(&hebrew.lines()[0])
+    let clusters = |run: &GlyphRun| run.glyphs().map(|g| g.cluster).collect();
+    let runs: Vec<(Color, Vec<usize>)> = first_runs(&hebrew)
         .iter()
-        .map(|run| (run.span, run.glyphs().map(|g| g.cluster).collect()))
+        .map(|run| (run.style.color, clusters(run)))
         .collect();
-    assert_eq!(runs, [(1, vec![4, 2]), (0, vec![0])]);
+    assert_eq!(runs, [(red, vec![4, 2]), (black, vec![0])]);
 }
 
 #[test]
 fn a_reshaped_piece_keeps_the_levels_after_it() {
-    use super::breaking::Piece;
-    use super::shaped::{Cluster, Kind};
     // "fix " reshaped as "fi", "x", " ", a cluster fewer than its own
     // shaping's four, then Hebrew: the Hebrew segment still takes level 1,
     // each cluster taking the level of its first byte.
     let text = "fix \u{5d0}\u{5d1}";
-    let levels = byte_levels(text, &Paragraph::new(text, Some(0)));
-    // A shaping of an item without glyphs, a cluster per range, each
-    // advancing 1.
-    let shaped = |item: Arc<Item>, ranges: &[Range<usize>]| {
-        let clusters: Vec<Cluster> = ranges
-            .iter()
-            .map(|range| {
-                let kind = match &text[range.clone()] {
-                    " " => Kind::Space,
-                    _ => Kind::Content,
-                };
-                Cluster {
-                    advance: 1.0,
-                    ..Cluster::blank(range.clone(), kind)
-                }
-            })
-            .collect();
-        Piece::whole(Shaped::new(&item, None, clusters, 0.0))
-    };
-    let pieces = [
-        shaped(faceless_item(0..4, 0), &[0..2, 2..3, 3..4]),
-        shaped(faceless_item(4..8, 1), &[4..6, 6..8]),
-    ];
-    let spans = [StyleSpan {
-        range: 0..text.len(),
-        style: style(&[], MONO),
-    }];
+    let mut paragraph = faceless(text);
+    let mut pieces = Vec::new();
+    for (level, ranges) in [(0, &[0..2, 2..3, 3..4][..]), (1, &[4..6, 6..8])] {
+        push_faceless(&mut paragraph.cut, (text, level), ranges, |_| 1.0);
+        pieces.push(Piece::last(&paragraph.cut));
+    }
     let context = line::Context {
-        text,
-        levels: &levels,
-        start: 0,
-        spans: &spans,
-        level: 0,
-        uniform: false,
-        empty: [0.0; 3],
-        baselines: Default::default(),
+        paragraph: &paragraph,
+        cut: &paragraph.cut,
         justify: None,
     };
     let broken = Broken {
@@ -934,18 +921,23 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
         room: 5.0,
         hard: true,
     };
-    let (mut segments, mut runs) = (Vec::new(), Vec::new());
-    let line = line::place(&context, broken, &pieces, 0.0, (&mut segments, &mut runs));
-    let placed: Vec<(u8, Range<usize>)> = segments[line.segments.clone()]
-        .iter()
-        .map(|segment| {
-            let clusters = &segment.shaped.clusters[segment.clusters.clone()];
-            let first = clusters.first().expect("a segment holds a cluster");
-            let last = clusters.last().expect("a segment holds a cluster");
-            (segment.level, first.range.start..last.range.end)
-        })
+    let mut segments = Vec::new();
+    paragraph.rows = vec![line::place(&context, broken, &pieces, 0.0, &mut segments)];
+    paragraph.segments = segments;
+    let mut layout = mono(text, f32::INFINITY);
+    layout.paragraphs = Tree::new(vec![paragraph]);
+    let clusters: Vec<(bool, Range<usize>)> = first(&layout)
+        .clusters()
+        .map(|cluster| (cluster.rtl, cluster.range))
         .collect();
-    assert_eq!(placed, [(0, 0..4), (1, 4..8)]);
+    let expected = [
+        (false, 0..2),
+        (false, 2..3),
+        (false, 3..4),
+        (true, 6..8),
+        (true, 4..6),
+    ];
+    assert_eq!(clusters, expected);
 }
 
 #[test]
@@ -969,13 +961,9 @@ fn justification_spaces_words_across_pieces() {
         Align::Justify,
     );
     assert_eq!(texts(&layout, text), ["ab \u{e9} cd ", "ef"]);
-    let line = &layout.lines()[0];
-    assert_eq!(layout.runs(line).len(), 3);
-    let glyphs: Vec<Glyph> = layout
-        .runs(line)
-        .iter()
-        .flat_map(|run| run.glyphs())
-        .collect();
+    let line = &first(&layout);
+    assert_eq!(line.runs().count(), 3);
+    let glyphs: Vec<Glyph> = line.runs().flat_map(|run| run.glyphs()).collect();
     // a b ␣ é ␣ c d ␣: the gaps after each space are equal, and d ends
     // the line.
     let gap = |i: usize| glyphs[i + 1].x - glyphs[i].x;
@@ -1005,14 +993,14 @@ fn line_ends_take_their_levels_from_l1_for_the_line() {
     for text in texts {
         for direction in directions {
             let base = direction.map(|d| u8::from(d == Direction::RightToLeft));
-            let bidi = Paragraph::new(text, base);
+            let bidi = Bidi::new(text, base);
             let index = |at: usize| text[..at].chars().count();
             for step in 3..24 {
                 let layout = directed(text, step as f32 / 2.0, direction);
                 for line in layout.lines() {
                     let first = index(line.range.start);
                     let levels = bidi.line_levels(first..index(line.range.end));
-                    for run in layout.runs(line) {
+                    for run in line.runs() {
                         for glyph in run.glyphs() {
                             let want = levels[index(glyph.cluster) - first];
                             assert_eq!(run.level, want, "{text:?} {direction:?} {step}");
@@ -1034,12 +1022,7 @@ fn lines_reorder_by_bidi_level() {
         let layout = directed(text, chars, direction);
         assert_eq!(visual(&layout, text), expected, "{text:?}");
         for line in layout.lines() {
-            let xs: Vec<f32> = layout
-                .runs(line)
-                .iter()
-                .flat_map(|r| r.glyphs())
-                .map(|g| g.x)
-                .collect();
+            let xs: Vec<f32> = line.runs().flat_map(|r| r.glyphs()).map(|g| g.x).collect();
             assert!(xs.windows(2).all(|w| w[0] < w[1]), "{text:?}: {xs:?}");
         }
         layout
@@ -1059,9 +1042,9 @@ fn lines_reorder_by_bidi_level() {
         inf,
         &["abc \u{5d2}\u{5d1}\u{5d0}"],
     );
-    assert_eq!(layout.lines()[0].level, 1);
+    assert_eq!(first(&layout).level, 1);
     let layout = check("abc", rtl, inf, &["abc"]);
-    assert_eq!(layout.lines()[0].level, 1);
+    assert_eq!(first(&layout).level, 1);
     // European digits in right-to-left text read left to right.
     check("\u{5d0} 12", None, inf, &["12 \u{5d0}"]);
     // Each line reorders alone, and L1 puts the space at the end of the
@@ -1074,7 +1057,7 @@ fn lines_reorder_by_bidi_level() {
     );
     // Each bidi paragraph finds its own level.
     let layout = check("\u{5d0}\u{5d1}\nab", None, inf, &["\u{5d1}\u{5d0}", "ab"]);
-    let levels: Vec<u8> = layout.lines().iter().map(|l| l.level).collect();
+    let levels: Vec<u8> = layout.lines().map(|l| l.level).collect();
     assert_eq!(levels, [1, 0]);
 }
 
@@ -1083,7 +1066,7 @@ fn right_to_left_runs_mirror_their_brackets() {
     let [mono, ..] = faces();
     let text = "\u{5d0}(\u{5d1})";
     let layout = directed(text, f32::INFINITY, None);
-    let run = &layout.runs(&layout.lines()[0])[0];
+    let run = &first_runs(&layout)[0];
     let glyphs: Vec<u16> = run.glyphs().map(|g| g.id).collect();
     let paren = |c| mono.glyph(c).expect("Comic Mono has parentheses");
     // Visually ")", ב, "(", א, each parenthesis drawn as its mirror.
@@ -1138,7 +1121,7 @@ fn a_narrow_no_break_space_hangs_only_at_the_paragraph_level() {
     );
     assert_eq!(lefts(&layout)[0], [0.0, 0.5]);
     for line in layout.lines() {
-        for glyph in layout.runs(line).iter().flat_map(|run| run.glyphs()) {
+        for glyph in line.runs().flat_map(|run| run.glyphs()) {
             let (left, right) = (glyph.x, glyph.x + glyph.advance);
             assert!(left >= 0.0 && right <= 1.5 * ADVANCE, "{left} {right}");
         }
@@ -1148,12 +1131,8 @@ fn a_narrow_no_break_space_hangs_only_at_the_paragraph_level() {
     // ellipsis, which stands for the text from U+202F, at byte 7.
     let text = "ab \u{5d0}\u{5d1}\u{202f}\u{5d2}\u{5d3}";
     let layout = limited(text, 7.0, ltr, Align::Start, Some(1));
-    let line = &layout.lines()[0];
-    let glyphs: Vec<Glyph> = layout
-        .runs(line)
-        .iter()
-        .flat_map(|run| run.glyphs())
-        .collect();
+    let line = &first(&layout);
+    let glyphs: Vec<Glyph> = line.runs().flat_map(|run| run.glyphs()).collect();
     assert!(layout.truncated());
     assert_eq!(glyphs.len(), 6);
     assert_eq!(glyphs.last().map(|glyph| glyph.cluster), Some(7));
@@ -1172,7 +1151,7 @@ fn soft_broken_lines_justify() {
     let layout = aligned("aa bb cc dd", 8.5, ltr, Align::Justify);
     let lines = lefts(&layout);
     assert_eq!(lines[0], [0.0, 1.0, 2.0, 3.25, 4.25, 5.25, 6.5, 7.5, 8.5]);
-    assert_eq!(layout.lines()[0].content_width(), 8.5 * ADVANCE);
+    assert_eq!(first(&layout).content_width(), 8.5 * ADVANCE);
     // The last line aligns to the start.
     assert_eq!(lines[1], [0.0, 1.0]);
     // Inter-character between ideographs, drawn as Comic Mono's .notdef.
@@ -1252,7 +1231,7 @@ fn hit_cases() -> Vec<(String, ParagraphLayout)> {
 fn cursors(text: &str, line: &Line) -> Vec<Cursor> {
     let mut cursors: Vec<Cursor> = crate::unicode::segment::graphemes(text)
         .chain([text.len()])
-        .filter(|&at| line.range.start <= at && at <= line.content_end)
+        .filter(|&at| line.range.start <= at && at <= line.row.content_end)
         .filter(|&at| line.hard_break || at < line.range.end || line.range.is_empty())
         .map(|offset| Cursor {
             offset,
@@ -1274,16 +1253,16 @@ fn every_cluster_appears_once() {
     for (text, layout) in hit_cases() {
         let mut ranges: Vec<Range<usize>> = Vec::new();
         for line in layout.lines() {
-            let starts: Vec<usize> = layout.clusters(line).map(|c| c.range().start).collect();
-            for glyph in layout.runs(line).iter().flat_map(|run| run.glyphs()) {
+            let starts: Vec<usize> = line.clusters().map(|c| c.range.start).collect();
+            for glyph in line.runs().flat_map(|run| run.glyphs()) {
                 assert!(starts.contains(&glyph.cluster), "{text:?}");
             }
-            ranges.extend(layout.clusters(line).map(|c| c.range()));
+            ranges.extend(line.clusters().map(|c| c.range));
             // Clusters tile the line from left to right.
             let mut x = line.x;
-            for cluster in layout.clusters(line) {
-                assert!((cluster.placed.x - x).abs() < 1e-3, "{text:?}");
-                x += cluster.placed.width;
+            for cluster in line.clusters() {
+                assert!((cluster.left - x).abs() < 1e-3, "{text:?}");
+                x += cluster.right - cluster.left;
             }
         }
         ranges.sort_by_key(|range| range.start);
@@ -1302,7 +1281,7 @@ fn cursors_round_trip_through_carets() {
         let unidirectional =
             !layout.truncated() && !text.chars().any(|c| ('\u{5d0}'..='\u{5ea}').contains(&c));
         for line in layout.lines() {
-            for cursor in cursors(&text, line) {
+            for cursor in cursors(&text, &line) {
                 let caret = layout.caret(cursor);
                 let p = caret.primary;
                 assert!((line.top..=line.top + line.height()).contains(&p.top));
@@ -1328,7 +1307,7 @@ fn points_hit_the_nearest_caret() {
     for (text, layout) in hit_cases() {
         for line in layout.lines() {
             let y = line.top + line.height() / 2.0;
-            let stops: Vec<f32> = cursors(&text, line)
+            let stops: Vec<f32> = cursors(&text, &line)
                 .into_iter()
                 .flat_map(|cursor| {
                     let caret = layout.caret(cursor);
@@ -1389,7 +1368,7 @@ fn affinity_picks_the_line_at_a_soft_break() {
         });
         (caret.primary.x / ADVANCE, caret.primary.top)
     };
-    assert_eq!(at(Affinity::Downstream), (0.0, layout.lines()[1].top));
+    assert_eq!(at(Affinity::Downstream), (0.0, lines(&layout)[1].top));
     assert_eq!(at(Affinity::Upstream), (3.0, 0.0));
     let past = layout.hit_test(10.0 * ADVANCE, 1.0);
     assert_eq!(
@@ -1413,16 +1392,15 @@ fn a_line_limit_ends_the_last_line_with_an_ellipsis() {
     let ltr = Some(Direction::LeftToRight);
     // Each line's glyphs as (cluster, glyph), and the lines' ranges.
     let glyphs = |layout: &ParagraphLayout| -> Vec<Vec<(usize, u16)>> {
-        let line = |line: &Line| {
-            let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
+        let line = |line: Line| {
+            let glyphs = line.runs().flat_map(|run| run.glyphs());
             glyphs.map(|g| (g.cluster, g.id)).collect()
         };
-        layout.lines().iter().map(line).collect()
+        layout.lines().map(line).collect()
     };
     let ranges = |layout: &ParagraphLayout| -> Vec<(usize, usize)> {
         layout
             .lines()
-            .iter()
             .map(|l| (l.range.start, l.range.end))
             .collect()
     };
@@ -1485,11 +1463,8 @@ fn a_line_limit_ends_the_last_line_with_an_ellipsis() {
         one,
         Align::Start,
     );
-    let last = layout
-        .runs(&layout.lines()[0])
-        .last()
-        .expect("an ellipsis run");
-    assert!(last.face == neue && neue.glyph('\u{2026}').is_some());
+    let last = first(&layout).runs().last().expect("an ellipsis run");
+    assert!(*last.face == neue && neue.glyph('\u{2026}').is_some());
     assert_eq!(
         last.glyphs().next().unwrap().id,
         neue.glyph('\u{2026}').unwrap()
@@ -1550,8 +1525,8 @@ fn grapheme_clusters_stay_whole() {
                             "{text:?} {:?}",
                             line.range
                         );
-                        for cluster in layout.clusters(line) {
-                            let range = cluster.range();
+                        for cluster in line.clusters() {
+                            let range = cluster.range;
                             assert!(bounds.contains(&range.start), "{text:?} {range:?}");
                             assert!(bounds.contains(&range.end), "{text:?} {range:?}");
                         }
@@ -1596,7 +1571,7 @@ fn every_size_gives_finite_positions() {
                     for line in layout.lines() {
                         values.extend([line.x, line.width, line.content_width()]);
                         values.extend([line.top, line.baseline, line.height()]);
-                        for run in layout.runs(line) {
+                        for run in line.runs() {
                             assert!(run.size <= 65_535.0);
                             values.extend(run.glyphs().flat_map(|g| [g.x, g.y, g.advance]));
                         }
@@ -1635,11 +1610,14 @@ fn a_second_layout_takes_its_shaped_runs_from_the_cache() {
         },
     ];
     let one = NonZeroUsize::new(1);
-    // The glyphs of a layout's items and of its lines' pieces.
-    fn runs(layout: &ParagraphLayout) -> Vec<&Arc<ShapedRun>> {
-        let pieces = layout.segments.iter().map(|segment| &segment.shaped);
-        let shaped = layout.shaped.iter().chain(pieces);
-        shaped.filter_map(|shaped| shaped.run.as_ref()).collect()
+    // The glyphs of a layout's items, and of the pieces its lines cut.
+    fn runs(layout: &ParagraphLayout, cut: bool) -> Vec<&Arc<ShapedRun>> {
+        let paragraphs = layout.paragraphs.seek(|_| true);
+        let items = paragraphs.flat_map(|(_, paragraph)| match cut {
+            true => &paragraph.cut.items,
+            false => &paragraph.shapes.items,
+        });
+        items.filter_map(|item| item.shaped.run.as_ref()).collect()
     }
     let mut cache = ShapeCache::new();
     let mut reshaped = 0;
@@ -1653,19 +1631,17 @@ fn a_second_layout_takes_its_shaped_runs_from_the_cache() {
             let bytes = cache.bytes();
             let again = layout(&mut cache);
             assert_eq!(cache.bytes(), bytes, "{width}");
-            assert!(!runs(&first).is_empty());
-            assert_eq!(runs(&first).len(), runs(&again).len());
-            for (a, b) in runs(&first).into_iter().zip(runs(&again)) {
-                assert!(Arc::ptr_eq(a, b), "{width}: {a:?}");
-            }
             // As a layout that shapes every run itself.
             let uncached = layout(&mut ShapeCache::new());
             assert!(again == uncached, "{width}");
-            assert_eq!(runs(&again), runs(&uncached));
-            let items = again.shaped.iter().filter_map(|shaped| shaped.run.as_ref());
-            let items: Vec<*const ShapedRun> = items.map(Arc::as_ptr).collect();
-            let runs = runs(&again).into_iter().map(Arc::as_ptr);
-            reshaped += runs.filter(|run| !items.contains(run)).count();
+            assert!(!runs(&first, false).is_empty());
+            for cut in [false, true] {
+                let (a, b) = (runs(&first, cut), runs(&again, cut));
+                assert_eq!(a.len(), b.len());
+                assert!(a.iter().zip(&b).all(|(a, b)| Arc::ptr_eq(a, b)), "{width}");
+                assert_eq!(b, runs(&uncached, cut));
+            }
+            reshaped += runs(&again, true).len();
         }
     }
     assert!(reshaped > 60, "{reshaped}");
@@ -1676,14 +1652,11 @@ type Drawn = (Range<usize>, Vec<usize>);
 
 /// Each line of `layout`, and whether a line limit cut it. O(glyphs).
 fn broken(layout: &ParagraphLayout) -> (Vec<Drawn>, bool) {
-    let line = |line: &Line| {
-        let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
+    let line = |line: Line| {
+        let glyphs = line.runs().flat_map(|run| run.glyphs());
         (line.range.clone(), glyphs.map(|g| g.cluster).collect())
     };
-    (
-        layout.lines().iter().map(line).collect(),
-        layout.truncated(),
-    )
+    (layout.lines().map(line).collect(), layout.truncated())
 }
 
 #[test]
@@ -1718,7 +1691,7 @@ fn a_layout_keeps_its_lines_in_its_own_width() {
                             )
                         };
                         let mut layout = lay(width);
-                        let contents = layout.lines().iter().map(Line::content_width);
+                        let contents = layout.lines().map(|line| line.content_width());
                         let widest = contents.fold(0.0, f32::max);
                         if width.is_infinite() {
                             assert_eq!(layout.width(), widest);
@@ -1733,7 +1706,7 @@ fn a_layout_keeps_its_lines_in_its_own_width() {
                             broken(&layout),
                             "{text:?} at {size} in {width}, then {widest}"
                         );
-                        wrapped += usize::from(again.lines().len() > 2);
+                        wrapped += usize::from(again.line_count() > 2);
                         layout.rebreak(&mut cache, widest, max_lines, align);
                         assert!(layout == again);
                     }
@@ -1749,11 +1722,11 @@ fn tabs_advance_to_the_next_stop() {
     let ltr = Some(Direction::LeftToRight);
     // Each glyph's cluster and left edge in advances: a tab draws none.
     let glyphs = |layout: &ParagraphLayout| -> Vec<Vec<(usize, f32)>> {
-        let line = |line: &Line| {
-            let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
+        let line = |line: Line| {
+            let glyphs = line.runs().flat_map(|run| run.glyphs());
             glyphs.map(|g| (g.cluster, g.x / ADVANCE)).collect()
         };
-        layout.lines().iter().map(line).collect()
+        layout.lines().map(line).collect()
     };
     let one = |text: &str| glyphs(&mono(text, f32::INFINITY)).remove(0);
     // The stops lie eight spaces apart.
@@ -1787,7 +1760,7 @@ fn tabs_advance_to_the_next_stop() {
     let text = "a\tb\tc";
     let wrapped = mono(text, 8.9);
     assert_eq!(texts(&wrapped, text), ["a\t", "b\t", "c"]);
-    assert_eq!(wrapped.lines()[0].content_width(), ADVANCE);
+    assert_eq!(first(&wrapped).content_width(), ADVANCE);
     assert_eq!(texts(&mono(text, 9.0), text), ["a\tb\t", "c"]);
     assert_eq!(texts(&mono(text, 17.0), text), [text]);
     assert_eq!(
@@ -1815,22 +1788,25 @@ fn tabs_advance_to_the_next_stop() {
     assert_eq!(texts(&layout, text), ["a b\tc d ", "e"]);
     let justified = [(0, 0.0), (1, 1.0), (2, 2.0), (4, 8.0), (5, 9.0), (6, 11.0)];
     assert_eq!(glyphs(&layout)[0][..6], justified);
-    // A tab has a run without glyphs, in its span, over its advance, so a
+    // A tab has a run without glyphs, in its style, over its advance, so a
     // decoration runs on over it.
     let runs = |text: &str, span: Range<usize>| -> Vec<(usize, usize, f32, f32)> {
-        let spans = [0..span.start, span.clone(), span.end..text.len()];
-        let spans = spans.map(|range| StyleSpan {
-            range,
-            style: style(&[&mono_face], MONO),
+        let ranges = [0..span.start, span.clone(), span.end..text.len()];
+        // Each span has its index as its red.
+        let mut red = 0.0;
+        let spans = ranges.map(|range| {
+            let mut style = style(&[&mono_face], MONO);
+            style.color[0] = red;
+            red += 1.0;
+            StyleSpan { range, style }
         });
         let cache = &mut ShapeCache::new();
         let layout = ParagraphLayout::new(cache, text, &spans, 1e4, None, None, Align::Start);
-        let runs = layout.runs(&layout.lines()[0]).iter();
-        runs.map(|run| {
+        let run = |run: GlyphRun| {
             let [x, width] = [run.x(), run.width()].map(|px| px / ADVANCE);
-            (run.span, run.len(), x, width)
-        })
-        .collect()
+            (run.style.color[0] as usize, run.len(), x, width)
+        };
+        first(&layout).runs().map(run).collect()
     };
     let expected = [(0, 1, 0.0, 1.0), (1, 0, 1.0, 7.0), (2, 2, 8.0, 2.0)];
     assert_eq!(runs("a\tbc", 1..2), expected);
@@ -1856,4 +1832,394 @@ fn tabs_advance_to_the_next_stop() {
     assert_eq!([caret(1), caret(2)], [1.0, 8.0]);
     assert_eq!(layout.hit_test(4.4 * ADVANCE, 1.0).offset, 1);
     assert_eq!(layout.hit_test(4.6 * ADVANCE, 1.0).offset, 2);
+}
+
+/// A xorshift generator.
+struct Random(u64);
+
+impl Random {
+    /// A number below `n`.
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    /// One of `values`.
+    fn of<T: Copy>(&mut self, values: &[T]) -> T {
+        values[self.below(values.len())]
+    }
+}
+
+/// Pieces of texts that join, part, reorder, or break beside one another:
+/// separators, which U+000D and U+000A are together too, words that kern,
+/// tabs, bidi letters, numbers, brackets, embeddings and isolates, marks and
+/// emoji sequences, scripts whose clusters or words span several letters, and
+/// a dash that Japanese parts from what it follows.
+const PIECES: [&str; 41] = [
+    "a",
+    "To",
+    "AV-",
+    " ",
+    "  ",
+    "x y",
+    "\n",
+    "\r",
+    "\r\n",
+    "\u{2029}",
+    "\u{2028}",
+    "\u{b}",
+    "\t",
+    "\u{5d0}",
+    "\u{5d1}\u{5d2} ",
+    "\u{627}\u{644}",
+    "12",
+    "(",
+    ")",
+    "\u{202b}",
+    "\u{202c}",
+    "\u{2067}",
+    "\u{2069}",
+    "\u{301}",
+    "\u{200d}",
+    "\u{fe0f}",
+    "\u{1f1f3}",
+    "\u{1f1f4}",
+    "\u{1f469}",
+    "\u{1f3fb}",
+    "\u{2764}",
+    "\u{e01}\u{e33}",
+    "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}",
+    "\u{1100}",
+    "\u{1161}",
+    "\u{938}\u{94d}",
+    "\u{924}\u{947}",
+    "\u{ad}",
+    "\u{4e00}\u{3001}",
+    "\u{202f}",
+    "\u{30a2}\u{30a2}\u{301c}",
+];
+
+/// A text by its characters, each with its style's index, and the style of
+/// the empty line after it.
+#[derive(Clone, Default)]
+struct Styles(Vec<(char, usize)>, usize);
+
+impl Styles {
+    fn text(&self) -> String {
+        self.0.iter().map(|&(c, _)| c).collect()
+    }
+
+    /// The text's spans, one for each run of one style, and an empty one for
+    /// what follows it.
+    fn spans(&self, styles: &[Style]) -> Vec<StyleSpan> {
+        let (mut spans, mut at) = (Vec::<StyleSpan>::new(), 0);
+        let mut last = None;
+        for &(c, index) in &self.0 {
+            let end = at + c.len_utf8();
+            match spans.last_mut() {
+                Some(span) if last == Some(index) => span.range.end = end,
+                _ => spans.push(StyleSpan {
+                    range: at..end,
+                    style: styles[index].clone(),
+                }),
+            }
+            (at, last) = (end, Some(index));
+        }
+        spans.push(StyleSpan {
+            range: at..at,
+            style: styles[self.1].clone(),
+        });
+        spans
+    }
+}
+
+/// What `line` draws and where from the left, but not how far down, nor where
+/// in the text. O(as for [`GlyphRun::glyphs`]).
+fn drawn(line: &Line) -> impl PartialEq + Debug + use<> {
+    let glyphs = line.runs().flat_map(|run| {
+        let color = run.style.color;
+        run.glyphs().map(move |glyph| (glyph.id, glyph.x, color))
+    });
+    let glyphs: Vec<_> = glyphs.collect();
+    (line.level, line.x, line.width, line.height(), glyphs)
+}
+
+/// Styles that shape apart, or differ only in what they paint, or only in
+/// their language, in faces, sizes, and features that lines measure.
+fn edited_styles() -> Vec<Style> {
+    let [mono, _, neue, _] = faces();
+    let mut styles = vec![style(&[&neue, &mono], 40.0); 5];
+    styles[1].color = [1.0, 0.0, 0.0, 1.0];
+    styles[2] = style(&[&mono, &neue], 24.0);
+    styles[3].language = "ja".into();
+    styles[4].features = vec![Feature::new(b"kern", 0)];
+    styles[4].decoration.underline = true;
+    styles
+}
+
+#[test]
+fn edits_give_the_layout_of_the_text_they_leave() {
+    let styles = edited_styles();
+    let mut random = Random(0x2545_f491_4f6c_dd1d);
+    let widths = [f32::INFINITY, 0.0, 60.0, 150.0, 151.5, 400.0];
+    let limits = [None, None, None, NonZeroUsize::new(1), NonZeroUsize::new(3)];
+    let aligns = [Align::Start, Align::Justify, Align::Center, Align::End];
+    let directions = [
+        None,
+        None,
+        Some(Direction::LeftToRight),
+        Some(Direction::RightToLeft),
+    ];
+    let mut cache = ShapeCache::new();
+    let (mut edits, mut paragraphs, mut kept) = (0, 0, 0);
+    for _ in 0..60 {
+        let direction = random.of(&directions);
+        let (mut width, mut limit, mut align) = (random.of(&widths), None, Align::Start);
+        // Characters of every style, or of the Japanese one alone.
+        let written = random.of(&[&[0, 1, 2, 3, 4][..], &[0, 1, 2, 3, 4], &[3]]);
+        let mut model = Styles::default();
+        let spans = model.spans(&styles);
+        let mut layout =
+            ParagraphLayout::new(&mut cache, "", &spans, width, direction, limit, align);
+        for _ in 0..60 {
+            let len = model.0.len();
+            // Mostly a few characters, as typing gives, some of them the
+            // same in other styles.
+            let start = random.below(len + 1);
+            let end = (start + random.of(&[0, 0, 0, 1, 1, 2, 5, 30])).min(len);
+            let mut new = Styles::default();
+            let restyled = random.below(6) == 0;
+            for _ in 0..random.of(&[0, 1, 1, 1, 2, 8]) {
+                let style = random.of(written);
+                new.0.extend(random.of(&PIECES).chars().map(|c| (c, style)));
+            }
+            if restyled {
+                let style = random.of(written);
+                new.0 = model.0[start..end]
+                    .iter()
+                    .map(|&(c, _)| (c, style))
+                    .collect();
+            }
+            new.1 = match new.0.last() {
+                Some(&(_, last)) => last,
+                None => random.below(styles.len()),
+            };
+            let mut spans = new.spans(&styles);
+            // An empty span after the text may be given or not.
+            if random.below(2) == 0 {
+                spans.pop();
+            }
+            if end == len && !spans.is_empty() {
+                model.1 = new.1;
+            }
+            let at = |count: usize| model.0[..count].iter().map(|(c, _)| c.len_utf8()).sum();
+            let range: Range<usize> = at(start)..at(end);
+            let old = layout.clone();
+            let heights = layout.edit(&mut cache, range.clone(), &new.text(), &spans);
+            // The lines above those heights are as they were, and those below
+            // have moved together.
+            let above = |line: &Line| line.top < heights.start;
+            let same = layout.lines().take_while(above).count();
+            assert!(layout.lines().take(same).eq(old.lines().take_while(above)));
+            let below: Vec<Line> = layout.lines().skip_while(|l| l.top < heights.end).collect();
+            let passed = old.line_count() - below.len();
+            for (line, old_line) in below.iter().zip(old.lines().skip(passed)) {
+                assert_eq!(drawn(line), drawn(&old_line));
+                let moved = (line.top - old_line.top) - (layout.height() - old.height());
+                assert!(moved.abs() < 1e-2, "{moved} px");
+            }
+            kept += same + below.len();
+            model.0.splice(start..end, new.0.iter().copied());
+            if random.below(8) == 0 {
+                (width, limit, align) =
+                    (random.of(&widths), random.of(&limits), random.of(&aligns));
+                layout.rebreak(&mut cache, width, limit, align);
+            }
+            let (text, mut spans) = (model.text(), model.spans(&styles));
+            // A text that goes on to its end gives its empty span nothing to
+            // style, so none, or another, gives the same layout.
+            if text.chars().next_back().is_some_and(|c| !is_break(c)) {
+                let last = spans.pop().expect("the empty span");
+                if random.below(2) == 0 {
+                    spans.push(StyleSpan {
+                        style: styles[random.below(styles.len())].clone(),
+                        ..last
+                    });
+                }
+            }
+            let fresh = ParagraphLayout::new(
+                &mut ShapeCache::new(),
+                &text,
+                &spans,
+                width,
+                direction,
+                limit,
+                align,
+            );
+            let what = format!("{text:?} after {range:?} in {width}, {limit:?}, {align:?}");
+            assert!(layout == fresh, "{what}");
+            let cursor = Cursor {
+                offset: random.below(text.len() + 1),
+                affinity: random.of(&[Affinity::Downstream, Affinity::Upstream]),
+            };
+            assert_eq!(layout.caret(cursor), fresh.caret(cursor), "{what}");
+            let (x, y) = (random.below(500) as f32, random.below(600) as f32 - 10.0);
+            assert_eq!(layout.hit_test(x, y), fresh.hit_test(x, y), "{what}");
+            assert!(layout.lines_from(y).eq(fresh.lines_from(y)), "{what}");
+            edits += 1;
+            paragraphs += bidi::paragraphs(&text).count();
+        }
+    }
+    // Most texts have several paragraphs, so many edits leave some alone.
+    assert!(paragraphs > 2 * edits, "{paragraphs} in {edits}");
+    assert!(kept > edits, "{kept} lines in {edits}");
+}
+
+#[test]
+fn an_edit_gives_the_heights_to_draw_again() {
+    let [mono, ..] = faces();
+    let styles = [MONO, 2.0 * MONO].map(|size| style(&[&mono], size));
+    let span = |len: usize, index: usize| StyleSpan {
+        range: 0..len,
+        style: styles[index].clone(),
+    };
+    let cache = &mut ShapeCache::new();
+    let mut new = |width: f32, limit: Option<usize>| {
+        let limit = limit.and_then(NonZeroUsize::new);
+        let spans = [span(5, 0)];
+        ParagraphLayout::new(cache, "a\nb\nc", &spans, width, None, limit, Align::Center)
+    };
+    let (mut layout, mut limited, mut infinite) =
+        (new(1e4, None), new(1e4, Some(9)), new(f32::INFINITY, None));
+    let line = first(&layout).height();
+    let cache = &mut ShapeCache::new();
+    // The second paragraph's, the first tab typed and the last one deleted
+    // too, and a third line in it.
+    assert_eq!(
+        layout.edit(cache, 3..3, "\t", &[span(1, 0)]),
+        line..2.0 * line
+    );
+    assert_eq!(layout.edit(cache, 3..4, "", &[]), line..2.0 * line);
+    let typed = layout.edit(cache, 3..3, "\u{2028}b\t", &[span(5, 0)]);
+    assert_eq!(typed, line..3.0 * line);
+    assert_eq!(layout.line_count(), 4);
+    // All of them where the first character's style moves the tab stops.
+    let all = layout.edit(cache, 0..1, "a", &[span(1, 1)]);
+    assert_eq!(all, 0.0..layout.height());
+    assert_eq!(layout.height(), 5.0 * line);
+    // All of them under a line limit, or where the widest line widens, in
+    // which the others are centred.
+    assert_eq!(limited.edit(cache, 3..3, "", &[]), 0.0..3.0 * line);
+    let widened = infinite.edit(cache, 3..3, "b", &[span(1, 0)]);
+    assert_eq!(widened, 0.0..3.0 * line);
+    assert_eq!(infinite.edit(cache, 0..0, "a", &[span(1, 0)]), 0.0..line);
+}
+
+#[test]
+fn the_empty_last_line_takes_the_style_typed_there_or_keeps_its_own() {
+    let [mono, ..] = faces();
+    let styles = [16.0, 32.0, 64.0].map(|size| style(&[&mono], size));
+    let span = |range: Range<usize>, index: usize| StyleSpan {
+        range,
+        style: styles[index].clone(),
+    };
+    let line = |index: usize| (1630.0 + 650.0) / 2048.0 * styles[index].size;
+    let cache = &mut ShapeCache::new();
+    let new = |cache: &mut ShapeCache, text: &str, spans: &[StyleSpan]| {
+        ParagraphLayout::new(cache, text, spans, 1e4, None, None, Align::Start)
+    };
+    let mut layout = new(cache, "a\n", &[span(0..2, 0)]);
+    assert_eq!(layout.height(), 2.0 * line(0));
+    // A letter typed there, then deleted: the line keeps its height.
+    layout.edit(cache, 2..2, "b", &[span(0..1, 1)]);
+    assert_eq!(layout.height(), line(0) + line(1));
+    layout.edit(cache, 2..3, "", &[]);
+    assert_eq!(layout.height(), line(0) + line(1));
+    // An empty span styles it, and an edit elsewhere leaves it.
+    layout.edit(cache, 2..2, "", &[span(0..0, 2)]);
+    assert_eq!(layout.height(), line(0) + line(2));
+    layout.edit(cache, 0..1, "", &[]);
+    assert_eq!(layout.height(), line(0) + line(2));
+    layout.edit(cache, 0..1, "", &[]);
+    assert_eq!(layout.height(), line(2));
+    // Text without a span has no style, and its line no height.
+    assert_eq!(new(cache, "", &[]).height(), 0.0);
+}
+
+#[test]
+fn an_empty_span_decides_no_break_of_the_text_before_it() {
+    let [mono, ..] = faces();
+    let mut styles = vec![style(&[&mono], MONO); 2];
+    styles[0].language = "ja".into();
+    let span = |range: Range<usize>, index: usize| StyleSpan {
+        range,
+        style: styles[index].clone(),
+    };
+    // Japanese lets a line end between the letter and the wave dash.
+    let text = "\u{30a2}\u{30a2}\u{301c}".repeat(3);
+    let end = text.len();
+    let cache = &mut ShapeCache::new();
+    let mut new = |spans: &[StyleSpan]| {
+        ParagraphLayout::new(cache, &text, spans, 2.5 * ADVANCE, None, None, Align::Start)
+    };
+    let fresh = new(&[span(0..end, 0)]);
+    assert!(fresh != new(&[span(0..end, 1)]));
+    assert!(fresh == new(&[span(0..end, 0), span(end..end, 1)]));
+    // A letter of the other language typed at the end, then deleted.
+    let mut layout = fresh.clone();
+    layout.edit(cache, end..end, "x", &[span(0..1, 1)]);
+    layout.edit(cache, end..end + 1, "", &[]);
+    assert!(layout == fresh);
+}
+
+#[test]
+fn a_line_is_found_at_its_own_top() {
+    let [_, _, neue, _] = faces();
+    // Heights whose sums `f32` rounds, over paragraphs and over the lines of
+    // one.
+    for (size, end) in [(13.0, "\n"), (14.5, "\n"), (16.0, "\n"), (14.5, "\u{2028}")] {
+        let text = format!("a{end}").repeat(2000);
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: style(&[&neue], size),
+        }];
+        let cache = &mut ShapeCache::new();
+        let layout = ParagraphLayout::new(cache, &text, &spans, 1e4, None, None, Align::Start);
+        assert_eq!(layout.line_count(), 2001);
+        let mut bottom = 0.0;
+        for line in layout.lines() {
+            assert_eq!(line.top, bottom);
+            let found = layout.lines_from(line.top).next().expect("a line");
+            assert_eq!(found.range, line.range);
+            assert_eq!(layout.hit_test(0.0, line.top).offset, line.range.start);
+            bottom = line.bottom();
+        }
+        assert_eq!(layout.height(), bottom);
+    }
+}
+
+#[test]
+fn lines_start_at_the_one_that_holds_a_height() {
+    let text = "a b\nc\n\nd e f\n";
+    let layout = mono(text, 1.0);
+    let lines = lines(&layout);
+    let height = lines[0].height();
+    assert_eq!(lines.len(), 8);
+    for (index, line) in lines.iter().enumerate() {
+        for y in [line.top, line.top + height / 2.0] {
+            assert!(layout.lines_from(y).eq(lines[index..].iter().cloned()));
+        }
+    }
+    assert!(layout.lines_from(-1.0).eq(layout.lines()));
+    for y in [layout.height(), 1e9, f32::INFINITY, f32::NAN] {
+        assert!(layout.lines_from(y).eq(lines[7..].iter().cloned()), "{y}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "an edit's range must lie in the text")]
+fn an_edit_past_the_text_panics() {
+    mono("ab", 9.0).edit(&mut ShapeCache::new(), 1..3, "", &[]);
 }

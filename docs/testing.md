@@ -226,6 +226,12 @@ images.
   decomposed (NFD) cluster that discovery's fallback covers in its composed
   form (NFC).
 
+`src/layout/tests.rs` edits 60 texts of mixed scripts, tabs, and separators 60
+times each at random, with random widths, line limits, and styles. After each
+edit the layout must equal a new one of its text, in its lines, glyphs, carets,
+and hits, and the lines outside the heights that the edit returns must draw what
+they drew.
+
 ### SIMD kernels
 
 `tests/simd.rs` compares each kernel with the scalar reference on every glyph of
