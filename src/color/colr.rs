@@ -49,7 +49,6 @@ use super::{ColorPicture, Error, Rendered, Style};
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::flatten::{self, Polygons};
 use crate::outline::{self, Command, IDENTITY, Info, Point};
-use crate::overlap;
 use crate::paint::{
     self, Affine, Color, ColorLine, Extend, Group, Interpolation, Linear, MAX_SIDE, Mode, Op,
     Paint, Radial, Shape, Space, Stop, Sweep, apply, multiply,
@@ -72,17 +71,17 @@ pub const MAX_COMPILED: usize = 16 << 20;
 /// The most decoding work one glyph may spend: each distinct glyph's
 /// outline load, by its decoder work ([`Scratch::work`]) whether it
 /// succeeds or fails, and its overlap test, once, by its work
-/// ([`overlap::overlaps_within`]), each stopping once that passes what is
-/// left; on every visit the commands transformed and the points the
-/// flattening samples; and each varied field's delta, at the store's most
-/// regions per delta set, charged before its paint table decodes, with
-/// four for every clip-box lookup. 2²⁴: the most any glyph of Noto Color
-/// Emoji's COLRv1 build or of googlefonts/color-fonts' noto, noto_flags,
-/// twemoji, and test fonts spends is 574.688 at 20 px per em and 1.395.546
-/// at 4.096 px, a 12th of the cap, both by glyph 254 of the noto_flags CFF2
-/// build. Up to 110 px per em the picture's own limit
-/// ([`paint::max_work`]) is the smaller, and the picture's drawing shares
-/// it.
+/// ([`crate::overlap::overlaps_within`]), each stopping once that passes
+/// what is left; on every visit the commands transformed and the points
+/// the flattening samples; and each varied field's delta, at the store's
+/// most regions per delta set, charged before its paint table decodes,
+/// with four for every clip-box lookup. 2²⁴: the most any glyph of Noto
+/// Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto,
+/// noto_flags, twemoji, and test fonts spends is 166.502 at 20 px per em
+/// (glyph 254 of the noto_flags CFF2 build) and 407.065 at 4.096 px (its
+/// glyph 248), a 41st of the cap. Up to 110 px per em the picture's own
+/// limit ([`paint::max_work`]) is the smaller, and the picture's drawing
+/// shares it.
 pub const MAX_DECODE_WORK: u64 = 1 << 24;
 
 const COLR: Tag = Tag::new(b"COLR");
@@ -863,16 +862,14 @@ impl Compiler<'_, '_> {
             None => Extent::Empty,
         };
         // The overlap test runs once per glyph, on its first flattening of
-        // positive area, within what is left, at most what a monochrome
-        // test may spend; one that covers nothing draws nothing. A test
-        // stopped there abandons the glyph, as the cap is no larger than
-        // overlap::MAX_WORK.
+        // positive area, within what is left, past which it abandons the
+        // glyph; one that covers nothing draws nothing.
         let positive = matches!(extent, Extent::Rect([x0, y0, x1, y1]) if x1 > x0 && y1 > y0);
         let supersample = match overlap {
             _ if !positive => false,
             Some(overlap) => overlap,
             None => {
-                let left = self.limit.saturating_sub(self.work).min(overlap::MAX_WORK);
+                let left = self.limit.saturating_sub(self.work);
                 let (overlap, spent) = self.instance.overlap_within(info, &polygons, left);
                 self.spend(spent)?;
                 if let Some(Some(outline)) = self.outlines.get_mut(&glyph) {

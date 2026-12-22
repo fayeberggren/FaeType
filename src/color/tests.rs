@@ -777,24 +777,23 @@ fn pictures_that_draw_nothing_let_out_no_more_than_they_add() {
     }
 }
 
-/// Glyph `comb`, a sawtooth of 120 teeth 3.000 units high, each 20 wide,
+/// Glyph `comb`, a sawtooth of 380 teeth 3.000 units high, each 20 wide,
 /// over a base 100 units deep, and `pair`, a composite of two such combs
-/// apart, whose two components make its overlap test run: its 486 points
-/// take the uniform grid, and each tooth's rise and fall spans the comb's
-/// height, so each cell lists every edge of the teeth over it, which make
-/// pairs quadratic in their count, 73.860 units of work at 10 px per em.
+/// apart, whose two components make its overlap test run: nearly every one
+/// of its 1.526 points is a lowest or a highest of its contour, and the
+/// test takes 19.483 units of work at 10 px per em.
 fn combs() -> Vec<Vec<u8>> {
     let mut comb: Vec<(i16, i16, bool)> = Vec::new();
-    for tooth in 0..120 {
+    for tooth in 0..380 {
         comb.push((20 * tooth, 0, true));
         comb.push((20 * tooth + 10, 3000, true));
     }
-    comb.extend([(2400, 0, true), (2400, -100, true), (0, -100, true)]);
+    comb.extend([(7600, 0, true), (7600, -100, true), (0, -100, true)]);
     let xy = 0x0002;
     vec![
         vec![],
         simple_glyph(&[comb], false),
-        composite(&[(1, xy, [0, 0], vec![]), (1, xy, [3000, 0], vec![])]),
+        composite(&[(1, xy, [0, 0], vec![]), (1, xy, [8000, 0], vec![])]),
     ]
 }
 
@@ -837,8 +836,10 @@ fn the_overlap_test_runs_once_per_glyph_within_the_cap() {
     assert_eq!(work(1), load + visit + test);
     assert_eq!(work(2), load + 2 * visit + test);
     assert_eq!(work(3), load + 255 * visit + test);
-    // Charged on every visit, it would pass the cap.
-    assert!(255 * test > MAX_DECODE_WORK, "{test}");
+    // Charged on every visit, it would pass the picture's limit, which is
+    // the smaller at 10 px per em.
+    let limit = paint::max_work(STYLE.size);
+    assert!(limit < MAX_DECODE_WORK && 255 * test > limit, "{test}");
 }
 
 /// A COLR table `table` with the item variation store whose one region

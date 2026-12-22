@@ -174,8 +174,8 @@ Each fails when a margin falls below its floor:
 
 | Suite | What must keep its margin | Sizes, px |
 |---|---|---|
-| `tests/outlines.rs` | Every real glyph under the decoder-work, flattening, overlap-test, and fill-work limits, filled and stroked | 8 to 4.096 |
-| `tests/outlines.rs` | Each raster's overlap test and flattening under their caps, and its weighted work under its drain, what it lets out of its [face's strain](design.md#face-strain). No face's strain may move | 8 to 4.096 |
+| `tests/outlines.rs` | Every real glyph under the decoder-work, flattening, and fill-work limits, filled and stroked | 8 to 4.096 |
+| `tests/outlines.rs` | Each raster's flattening under its cap, and its weighted work under its drain, what it lets out of its [face's strain](design.md#face-strain). No face's strain may move | 8 to 4.096 |
 | `tests/color.rs` | Every colour glyph of the emoji fonts under the decoding-work cap | 20, 256, 1.024, and 4.096 |
 | `tests/color.rs` | Each fill and clip of those glyphs under the paint fill-work limit | Ten sizes from 8 to 4.096 |
 | `tests/color.rs` | Every picture of those glyphs and of HarfBuzz's SVG-in-OpenType test fonts under the picture's work limit | 8 to 1.024 |

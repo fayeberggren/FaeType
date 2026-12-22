@@ -1765,7 +1765,7 @@ what a unit of the part retires against a unit of fill work, 3,5 instructions:
 | Part | Weight | Stops at | Then |
 |---|---|---|---|
 | Fill work | 1 | The glyph limit | The glyph draws `.notdef` |
-| Overlap test | 32 | An eighth of the glyph limit, and at most 2²¹ (`RasterWork::max_overlap`) | The entry supersamples |
+| Overlap test | 32 | No limit of its own, since the points that flattening samples bound it | — |
 | Points that flattening samples | 16 | A 16th of the glyph limit, and at most 2²¹ (`RasterWork::max_flattened`) | The glyph draws `.notdef` |
 | Decoder work | 16 | The [decoder's limit](#outlines-and-variations) | The glyph draws `.notdef` |
 
@@ -1786,8 +1786,8 @@ each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
 | Outline glyphs | Instructions | The face turns hostile |
 |---|---|---|
 | Of dense points, weighing just under what a raster lets out | 2,7 × 10⁷ a raster at 16 px, 3,1 × 10⁷ at 64 px | Never |
-| Whose overlap test reaches its cap, at 16 px | 2,8 × 10⁹ in all | After 144 rasters |
-| The same at 64 px | 2,6 × 10⁹ in all | After 29 rasters |
+| Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,5 × 10⁹ in all | After 12 rasters |
+| The same at 64 px | 2,3 × 10⁹ in all | After 11 rasters |
 | An outline load of 2¹⁹ units, for extents or a varied advance | About 1,1 × 10⁷ a load | Never |
 | A chain of composites, 131.000 points loading 1.047.456 units, for extents | 2,9 × 10⁹ in all | After 129 extents |
 
@@ -1855,22 +1855,20 @@ work fits it:
 | Glyph limit | 2.098.176 | 3.149.824 | 5.259.264 | 9.502.720 | 35.651.584 | 152.043.520 | 806.354.944 |
 | Glyph | 13,7 | 18,7 | 17,9 | 14,2 | 8,5 | 8,4 | 10,7 |
 | Stroke, against 4 × the glyph limit | 6,4 | 7,9 | 8,9 | 9,1 | 9,3 | 7,5 | 6,3 |
-| Overlap-test cap | 262.272 | 393.728 | 657.408 | 1.187.840 | 2.097.152 | 2.097.152 | 2.097.152 |
-| Raster's overlap test | 12,8 | 9,2 | 13,2 | 19,2 | 19,0 | 11,3 | 5,4 |
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
 | Raster drain, what a raster lets out | 8.913.152 | 9.176.064 | 9.703.424 | 10.764.288 | 17.301.504 | 46.399.488 | 209.977.344 |
-| Raster | 7,4 | 6,1 | 5,5 | 4,2 | 3,8 | 2,5 | 2,6 |
+| Raster | 6,0 | 6,0 | 5,8 | 5,5 | 4,0 | 2,5 | 2,8 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,6 | 8,5 | 2,9 |
-| SVG picture | 89,3 | 51,9 | 27,2 | 16,0 | 13,6 | 20,5 | 1,2 |
+| Colour picture | 5,9 | 6,0 | 6,7 | 7,5 | 7,8 | 8,5 | 2,9 |
+| SVG picture | 89,8 | 52,0 | 27,2 | 16,0 | 13,6 | 20,5 | 1,2 |
 
 | Row | What was drawn |
 |---|---|
-| Glyph, and a raster's overlap test, flattening, and weighted work | The glyphs of the test data's real fonts, at the default location |
+| Glyph, and a raster's flattening and weighted work | The glyphs of the test data's real fonts, at the default location |
 | Stroke | Every such glyph's outline, 1/25 em wide with round joins, at the glyph's size |
 | COLR fill | The fills and clips of the test data's COLR fonts |
 | Colour picture | The pictures of those COLR fonts and of HarfBuzz's SVG-in-OpenType test fonts, counted in all |
@@ -2027,64 +2025,51 @@ flagged entry costs about 4 times the cells crossed and 16 times the resolved
 pixels of an unflagged one, once.
 
 **The overlap test** runs on the entry's own flattened 24.8 segments with exact
-integers: `i64`, and `i128` where a doubled area reaches `i64::MIN`.
+`i64` integers.
 
-1. **Segments.** Points that repeat the one before them are dropped, a
-   contour's last point counting as the one before its first. So are contours
-   of a single point. Each contour's segments then run from each point to the
-   next, and from the last back to the first. A contour of two or three points
-   whose area is 0 lies on itself, which sets the flag. O(p) for p points.
-2. **Crossings.** Any two segments that intersect or touch set the flag, other
-   than consecutive segments of one contour. Only segments whose bounding boxes
-   meet can, and a grid over the outline finds those pairs, each then tested
-   exactly (below). Consecutive segments meet beyond their shared point only
-   when one folds back along the other. The far end of the shorter one, where
-   its other neighbour meets it, then lies on the longer one. In a contour of
-   four segments or more, that neighbour is not consecutive to the longer one,
-   so those two touch and set the flag.
-3. **Winding.** Without crossings, each contour is a simple polygon apart from
-   the others. Its orientation `o` is the sign of its shoelace area, exact even
-   round the whole 24.8 range, where the doubled area is 2⁶³. The winding just
-   inside a contour is `W = o + Σ o(D)` over the other contours D that enclose
-   its first vertex. A half-open ray cast to +x across D's segments decides
-   that, for each D whose bounding box holds the vertex. The flag is set unless
-   every `W` ∈ {0, s} for one `s` ∈ {+1, −1}. O(c² + r) for c contours and the r
-   segments that the rays pass.
+Points that repeat the one before them are dropped first, a contour's last point
+counting as the one before its first. So are contours of a single point. Each
+contour's segments then run from each point to the next, and from the last back
+to the first. The flag is set when either holds:
 
-Two segments that meet share a point, and both segments' boxes meet the cell
-that holds it, so no pair that meets goes untested. The outline's size decides
-the grid:
+- Two segments share a point other than the one where one ends and the next
+  begins. They cross, touch, or lie on each other, as two that fold back do.
+- No two do, so each contour is a simple polygon apart from the others, but the
+  windings just inside the contours are not all 0 or one `s` ∈ {+1, −1}.
 
-- **Up to 256 points** (`overlap::SMALL`), a 64 × 64 grid. Each segment's box
-  maps to the columns and rows it spans, and sets the segment's bit in four
-  tables of bit sets (1, 2, or 4 64-bit words per cell by the number of edges).
-  They hold the segments whose spans start at or before each column, those
-  whose spans end before it, and the same for rows, each summed over the
-  columns or rows before it. Four lookups and a few bitwise operations then
-  give the earlier segments whose spans meet a segment's on both axes, other
-  than the one before it. O(s + q) for q such pairs.
-- **Larger**, a uniform grid of at most one cell a segment. Each segment is
-  listed in every cell that its box meets. The cells' width doubles while the
-  listings pass four a segment. Any two segments listed in one cell are tested
-  only in the cell that holds their boxes' common least corner. O(g + l + q)
-  for the g cells and l listings of the grids tried and q pairs listed in one
-  cell.
+One sweep finds out. A horizontal line passes over the outline from its least y
+to its greatest, meeting points of one y from left to right:
 
-The large grid's pairs and the rays are quadratic at worst. So the test counts
-its work, each part before doing it:
+- **Chains.** Each contour is cut at its extrema, its lowest and highest points,
+  into *chains* that only climb. While no point is shared, the order of the
+  chains that the line crosses changes only at the extrema: two chains start at
+  a lowest point, and two end at a highest. So only the extrema are sorted.
+- **Winding.** It is 0 left of every chain, and changes by 1 across each, up or
+  down by the way the contour runs. So it stays in {0, s} exactly when chains of
+  the two directions alternate along the line, the leftmost always of the same
+  one. Those of that direction are the *openers*.
+- **Shared points.** The lowest shared point lies on two chains that are
+  neighbours on the line, or on a chain and the lowest point of two that start.
+  Each two neighbours are tested against each other for as long as they are
+  neighbours, so each point is tested against the chain on its left and the one
+  on its right, once each. Two chains that start are compared with the chains
+  that a search for their place passes, which include any that runs through
+  their point.
+- **Search.** Each chain is linked to its two neighbours, and a binary search
+  tree holds the openers. Insertions balance it as an AVL tree, and removals
+  leave it alone. After i insertions its height is at most 1 + log_φ i,
+  φ = (1 + √5) / 2, in whatever order an outline starts and ends its chains
+  ([Sen, Tarjan, and Kim](https://doi.org/10.1145/2903142)).
 
-| Outline | Counted |
-|---|---|
-| Every | A unit for each point and contour read, each contour's box tested for another's first vertex, and each segment that a ray passes |
-| Up to 256 points | 8 units a segment for its table entries and lookups, 256 for the tables' sums, and one for each pair of segments whose spans meet |
-| Larger | A unit for each cell of each grid tried, each cell that a segment's box meets there, and each pair of segments listed in one cell |
+The test takes O(n + k log k) for n points, k of them extrema. At 8.000 points
+it retires 54 instructions a point for a circle, 245 for a page of letters, and
+810 for a comb, whose points are nearly all extrema.
 
-Past 2²⁴ units (`overlap::MAX_WORK`) it stops and sets the flag. In a glyph's
-raster it stops past an eighth of its glyph limit, at most 2²¹
-([Face strain](#face-strain)). That is always safe, since a supersampled entry
-is exact for any winding. The heaviest glyph of the test data's real fonts at
-4.096 px per em, glyph 12056 of color-fonts' noto_flags CFF build, spends
-389.339 units, about a 43rd of the limit and a fifth of a raster's cap.
+It counts its work: a unit for each point and contour read, 4 for each extremum,
+and one for each chain that a search compares, each segment the search passes on
+it, each comparison of two neighbours' segments, and each step that balances the
+tree. A glyph's raster weighs that work in its [face's strain](#face-strain). A
+picture counts it against its own limit, and stops the sweep past what is left.
 
 ### SIMD kernels
 
@@ -2574,8 +2559,8 @@ That covers each measured unit of a stroke 1,1 to 8 times:
 
 The most that any glyph of Noto Color Emoji's COLRv1 build or of
 googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is
-574.688 units at 20 px per em and 1.395.546 at 4.096 px, a 12th of the cap, both
-by glyph 254 of the noto_flags CFF2 build.
+166.502 units at 20 px per em (glyph 254 of the noto_flags CFF2 build) and
+407.065 at 4.096 px (its glyph 248), a 41st of the cap.
 
 ## Stroker
 
@@ -2954,7 +2939,8 @@ The limits on an outline glyph are:
 A budget is the most instructions that an operation may retire, at P99: 99 of
 100 samples take no more. Every row of the table at the end of this section is
 measured, shaping Devanagari and Arabic apart. That makes 21 measurements per
-CPU level, x86-64 and AArch64, and none is over its ceiling at any CPU level.
+CPU level, x86-64 and AArch64. Only the overlap test is over its ceiling, at
+both x86-64 levels. On AArch64 it has no measurement.
 
 **CPU levels.** A CPU level is the set of instructions that a build may use:
 
@@ -3046,7 +3032,7 @@ multiple of its ceiling at that CPU level:
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,3 ×) | within (0,3 ×) | within (0,3 ×) | within (0,2 ×) |
-| Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,4 ×) | within (0,4 ×) | within (0,4 ×) | within (0,4 ×) |
+| Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | over (1,14 ×) | over (1,01 ×) | not measured | not measured |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,7 ×) | within (0,7 ×) | within (0,6 ×) | within (0,6 ×) |
 | Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,9 ×) | within (0,7 ×) | within (0,8 ×) | within (0,6 ×) |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,7 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
@@ -3123,15 +3109,15 @@ compared.
   | Flagged, where no cell is crossed by two contours' edges | 1/255 |
   | Flagged, elsewhere | 1/255 plus 1/16 for each such cell |
 
-- **Overlap test:** the whole test, and each way of finding pairs alone,
-  against a brute-force O(s²) intersection test and an exact winding, on every
-  contour of up to five points of a 3 × 3 grid and on random contour sets. Some
-  of these have about 66, 130, or 256 points, where the test turns to another
-  way or width of bit set. Others have their points at the ends of the 24.8
-  range and about 0, where only exact products give the right signs. Every
-  glyph of the variable fonts in the corpus is tested at every named instance
-  too: a glyph the test clears rasterises within 1/255 per pixel of the
-  reference, and every glyph whose reference winding leaves {0, s} is flagged.
+- **Overlap test:** against a brute-force O(s²) intersection test and an exact
+  winding, on every contour of up to five points of a 3 × 3 grid and on random
+  contour sets of up to 600 points. Some of these have their points at the ends
+  of the 24.8 range and about 0, where only exact products give the right signs.
+  The sweep's tree keeps its order, and its height within its bound, wherever
+  nodes come and go. Every glyph of the variable fonts in the corpus is tested
+  at every named instance too: a glyph the test clears rasterises within 1/255
+  per pixel of the reference, and every glyph whose reference winding leaves {0,
+  s} is flagged.
 - **Sparse strips:** strips match the atlas path bit for bit on shapes with
   filled interiors between edge tiles, such as a ring and a bowl. Every
   printable ASCII glyph of Comic Mono and Comic Neue, Regular and Bold, at 300

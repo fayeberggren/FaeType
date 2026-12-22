@@ -31,14 +31,12 @@
 //! and each named instance, must load within [`MAX_WORK`] /
 //! [`WORK_MARGIN`] of decoder work, and at the default location flatten
 //! at [`FLATTEN_SIZE`] px per em within [`MAX_FLATTENED`] /
-//! [`FLATTEN_MARGIN`] points, take the overlap test there within
-//! [`overlap::MAX_WORK`] / [`OVERLAP_MARGIN`]; and at each of
+//! [`FLATTEN_MARGIN`] points; and at each of
 //! [`FILL_SIZES`] px per em fill within [`raster::max_work`] /
 //! [`FILL_MARGIN`], drawing itself and not `.notdef`, and stroked, as a
 //! path drawn at that size, within [`raster::PATH_WORK`] ×
 //! [`raster::max_work`] / [`STROKE_MARGIN`], so each limit keeps that
-//! margin over real fonts. Each raster's overlap test there keeps within
-//! [`RasterWork::max_overlap`] / [`RASTER_MARGIN`], its flattening within
+//! margin over real fonts. Each raster's flattening there keeps within
 //! [`RasterWork::max_flattened`] / [`RASTER_MARGIN`] points, and its
 //! weighted work, its fill, overlap test, points flattened, and decoder
 //! work as [`RasterWork::weighted`] weighs them, within
@@ -653,11 +651,6 @@ const WORK_MARGIN: u64 = 32;
 const FLATTEN_SIZE: f32 = 4096.0;
 const FLATTEN_MARGIN: usize = 32;
 
-/// The margin every real glyph's overlap test keeps under
-/// [`overlap::MAX_WORK`] at [`FLATTEN_SIZE`]: the heaviest, glyph 12056
-/// of color-fonts' noto_flags CFF build, spends 389.339.
-const OVERLAP_MARGIN: u64 = 8;
-
 /// The sizes every glyph fills at and every glyph's outline is stroked
 /// at, in pixels per em; the margin each glyph's fill keeps under
 /// [`raster::max_work`] there, and each stroke's under
@@ -667,10 +660,9 @@ const FILL_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
 const FILL_MARGIN: u64 = 4;
 const STROKE_MARGIN: u64 = 2;
 
-/// The margin each glyph's raster's overlap test keeps under
-/// [`RasterWork::max_overlap`] at each of [`FILL_SIZES`], and its
-/// flattening under [`RasterWork::max_flattened`], at least 5,4 and
-/// 14,6 now.
+/// The margin each glyph's raster's flattening keeps under
+/// [`RasterWork::max_flattened`] at each of [`FILL_SIZES`], at least 14,6
+/// now.
 const RASTER_MARGIN: u64 = 4;
 
 /// The margin each glyph's raster keeps under [`RasterWork::drain`] at
@@ -723,19 +715,16 @@ impl Peak {
     }
 }
 
-/// The heaviest glyphs seen: the most decoder work, the most points
-/// sampled flattening at [`FLATTEN_SIZE`], and the most overlap-test work
-/// there; and at each of [`FILL_SIZES`] the greatest share of its limit a
-/// fill, a stroke, a raster's overlap test, its flattening, and its
-/// weighted work take, in 2⁻²⁰.
+/// The heaviest glyphs seen: the most decoder work, and the most points
+/// sampled flattening at [`FLATTEN_SIZE`]; and at each of [`FILL_SIZES`]
+/// the greatest share of its limit a fill, a stroke, a raster's
+/// flattening, and its weighted work take, in 2⁻²⁰.
 #[derive(Default)]
 struct Peaks {
     work: Peak,
     points: Peak,
-    overlap: Peak,
     fills: [Peak; FILL_SIZES.len()],
     strokes: [Peak; FILL_SIZES.len()],
-    overlaps: [Peak; FILL_SIZES.len()],
     flattenings: [Peak; FILL_SIZES.len()],
     rasters: [Peak; FILL_SIZES.len()],
 }
@@ -757,11 +746,10 @@ fn locations(face: &Face) -> Vec<Vec<(Tag, f32)>> {
 
 /// Every glyph of `path`'s faces, named `name`, at each location within
 /// the decoder-work limit, and at the default location flattened at
-/// [`FLATTEN_SIZE`] with its overlap test there, and filled and stroked at
-/// each of [`FILL_SIZES`] ([`check_fill`], [`check_stroke`]). O(f × l × g
-/// × w + f × g × (n + v + z × r)) for f faces, l locations, g glyphs, w
-/// work units each, n points sampled, v units of overlap-test work, z
-/// sizes, and r, a fill's and a stroke's cost.
+/// [`FLATTEN_SIZE`], and filled and stroked at each of [`FILL_SIZES`]
+/// ([`check_fill`], [`check_stroke`]). O(f × l × g × w + f × g × (n + z ×
+/// r)) for f faces, l locations, g glyphs, w work units each, n points
+/// sampled, z sizes, and r, a fill's and a stroke's cost.
 fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks) {
     let data = fs::read(path).unwrap();
     let faces = faetype::container::faces(&data).unwrap_or(1);
@@ -820,19 +808,6 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
                         number(FLATTEN_SIZE)
                     )),
                 });
-                let room = overlap::MAX_WORK / OVERLAP_MARGIN;
-                let (_, spent) = overlap::overlaps_within(&polygons, u64::MAX);
-                peaks.overlap.take(spent, what);
-                report.check(if spent <= room {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "{}: {} units of overlap-test work at {} px per em",
-                        what(),
-                        number(spent),
-                        number(FLATTEN_SIZE)
-                    ))
-                });
                 commands.clear();
                 if instance
                     .outline(glyph, IDENTITY, &mut scratch, &mut commands)
@@ -849,7 +824,6 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
                         &mut scratch,
                         [
                             &mut peaks.fills[k],
-                            &mut peaks.overlaps[k],
                             &mut peaks.flattenings[k],
                             &mut peaks.rasters[k],
                         ],
@@ -881,18 +855,17 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
 /// em, counted as `FaceInstance::raster` counts it, within
 /// [`raster::max_work`] / [`FILL_MARGIN`], and its raster as
 /// `FaceInstance::raster` gives it, so it draws itself and not `.notdef`;
-/// its overlap test within [`RasterWork::max_overlap`] /
-/// [`RASTER_MARGIN`], its flattening within [`RasterWork::max_flattened`]
-/// / [`RASTER_MARGIN`] points, and its weighted work ([`RasterWork`])
-/// within [`RasterWork::drain`] / [`DRAIN_MARGIN`]; their shares of their
-/// limits into `peaks`. O(n + v + f) for n points, the overlap test's v
-/// units of work, and the fill's f.
+/// its flattening within [`RasterWork::max_flattened`] /
+/// [`RASTER_MARGIN`] points, and its weighted work ([`RasterWork`]) within
+/// [`RasterWork::drain`] / [`DRAIN_MARGIN`]; their shares of their limits
+/// into `peaks`. O(n log n + f) for n points and the fill's f units of
+/// work.
 fn check_fill(
     instance: &FaceInstance,
     glyph: u16,
     size: f32,
     scratch: &mut Scratch,
-    [peak, overlap_peak, flattening_peak, raster_peak]: [&mut Peak; 4],
+    [peak, flattening_peak, raster_peak]: [&mut Peak; 3],
     what: &impl Fn() -> String,
 ) -> Result<(), String> {
     let scale = size / f32::from(instance.face().units_per_em());
@@ -952,17 +925,6 @@ fn check_fill(
     );
     let (work, limit) = (walked + filled, raster::max_work(size));
     take_share(peak, work, limit, what);
-    let cap = RasterWork::max_overlap(size);
-    take_share(overlap_peak, tested, cap, what);
-    if tested > cap / RASTER_MARGIN {
-        return Err(format!(
-            "{}: {} units of overlap-test work at {} px per em, against {}",
-            what(),
-            number(tested),
-            number(size),
-            number(cap)
-        ));
-    }
     let weighted = RasterWork {
         decode,
         points: sampled as u64,
@@ -1119,14 +1081,10 @@ fn limits(data: &Path, root: &Path, report: &mut Report) -> (Vec<String>, Peaks)
                 merged.0.failed.extend(own.failed);
                 merged.1.work.merge(peaks.work);
                 merged.1.points.merge(peaks.points);
-                merged.1.overlap.merge(peaks.overlap);
                 for (all, one) in merged.1.fills.iter_mut().zip(peaks.fills) {
                     all.merge(one);
                 }
                 for (all, one) in merged.1.strokes.iter_mut().zip(peaks.strokes) {
-                    all.merge(one);
-                }
-                for (all, one) in merged.1.overlaps.iter_mut().zip(peaks.overlaps) {
                     all.merge(one);
                 }
                 for (all, one) in merged.1.flattenings.iter_mut().zip(peaks.flattenings) {
@@ -1174,18 +1132,15 @@ fn main() -> ExitCode {
     );
     println!(
         "outlines: limits: the heaviest load spends {} ({}); the heaviest flattening samples {} \
-         points ({}); the heaviest overlap test spends {} ({})",
+         points ({})",
         number(peaks.work.value),
         peaks.work.what,
         number(peaks.points.value),
-        peaks.points.what,
-        number(peaks.overlap.value),
-        peaks.overlap.what
+        peaks.points.what
     );
     let kinds = [
         ("fill", &peaks.fills),
         ("stroke", &peaks.strokes),
-        ("raster's overlap test", &peaks.overlaps),
         ("raster's flattening", &peaks.flattenings),
         ("raster", &peaks.rasters),
     ];

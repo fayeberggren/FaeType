@@ -982,10 +982,9 @@ impl<'a> Compiler<'a> {
 
     /// The fill of `commands`, in user space, under `m`, with `rule`;
     /// `None` when it covers nothing. Its sampled points and its overlap
-    /// test's work are charged ([`Compiler::spend`]); a test past
-    /// [`overlap::MAX_WORK`] supersamples. O(c + p + min(w,
-    /// [`overlap::MAX_WORK`])) for c commands, p points sampled, and the
-    /// overlap test's w units of work.
+    /// test's work are charged ([`Compiler::spend`]), the test within what
+    /// is left. O(c + p + k log k) for c commands and p points sampled, k
+    /// of them extrema of their contours.
     pub fn fill_shape(
         &mut self,
         commands: &[Command],
@@ -1005,7 +1004,7 @@ impl<'a> Compiler<'a> {
         };
         let supersample = rule == FillRule::EvenOdd || {
             let left = paint::max_work(self.size).saturating_sub(self.work);
-            let (overlap, work) = overlap::overlaps_within(&polygons, overlap::MAX_WORK.min(left));
+            let (overlap, work) = overlap::overlaps_within(&polygons, left);
             self.spend(work)?;
             overlap
         };
