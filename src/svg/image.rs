@@ -17,11 +17,11 @@
 
 use std::sync::Arc;
 
-use super::Error;
 use super::render::{Compiler, Extent, State, length};
 use super::style::Style;
 use super::tree::Attr;
 use super::units::{self, Axis};
+use super::{Error, path};
 use crate::image::{self, Form, Size, jpeg, png};
 use crate::paint::{self, Extend, Image, ImagePaint, Op, multiply};
 
@@ -206,13 +206,8 @@ impl Compiler<'_> {
         if !(rect[2] > rect[0] && rect[3] > rect[1]) {
             return Ok(None);
         }
-        let outline = vec![
-            crate::outline::Command::Move([rect[0] as f32, rect[1] as f32]),
-            crate::outline::Command::Line([rect[2] as f32, rect[1] as f32]),
-            crate::outline::Command::Line([rect[2] as f32, rect[3] as f32]),
-            crate::outline::Command::Line([rect[0] as f32, rect[3] as f32]),
-            crate::outline::Command::Close,
-        ];
+        let [x0, y0, x1, y1] = rect;
+        let outline = path::polyline(&[x0, y0, x1, y0, x1, y1, x0, y1], true);
         let Some((mut shape, bounds)) =
             self.fill_shape(&outline, &state.transform, crate::raster::FillRule::NonZero)?
         else {

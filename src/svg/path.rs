@@ -55,8 +55,14 @@ struct Writer {
     closed: bool,
 }
 
-fn point([x, y]: [f64; 2]) -> [f32; 2] {
-    [x as f32, y as f32]
+/// `v` as the nearest finite `f32`: 0 × ∞, which a transform may come to,
+/// is no number. O(1).
+pub(super) fn finite(v: f64) -> f32 {
+    v.clamp(f32::MIN.into(), f32::MAX.into()) as f32
+}
+
+fn point(p: [f64; 2]) -> [f32; 2] {
+    p.map(finite)
 }
 
 impl Writer {

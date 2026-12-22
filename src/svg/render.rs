@@ -901,12 +901,9 @@ impl<'a> Compiler<'a> {
                 path::ellipse(at(Attr::Cx, Axis::X), at(Attr::Cy, Axis::Y), rx, ry)
             }
             Kind::Line => {
-                let p0 = [at(Attr::X1, Axis::X), at(Attr::Y1, Axis::Y)];
-                let p1 = [at(Attr::X2, Axis::X), at(Attr::Y2, Axis::Y)];
-                vec![
-                    Command::Move([p0[0] as f32, p0[1] as f32]),
-                    Command::Line([p1[0] as f32, p1[1] as f32]),
-                ]
+                let [x1, x2] = [Attr::X1, Attr::X2].map(|attr| at(attr, Axis::X));
+                let [y1, y2] = [Attr::Y1, Attr::Y2].map(|attr| at(attr, Axis::Y));
+                path::polyline(&[x1, y1, x2, y2], false)
             }
             _ => Vec::new(),
         }
@@ -994,7 +991,7 @@ impl<'a> Compiler<'a> {
                 self.spend(lengths.len() as u64)?;
                 let values: Vec<f32> = lengths
                     .iter()
-                    .map(|l| l.resolve(Axis::Other, viewport) as f32)
+                    .map(|l| path::finite(l.resolve(Axis::Other, viewport)))
                     .collect();
                 if values.iter().all(|&v| v >= 0.0) && values.iter().sum::<f32>() > 0.0 {
                     values
@@ -1005,12 +1002,12 @@ impl<'a> Compiler<'a> {
             None => Vec::new(),
         };
         Ok(Some(StrokeStyle {
-            width: width as f32,
+            width: path::finite(width),
             cap: style.stroke_linecap,
             join: style.stroke_linejoin,
             miter_limit: style.stroke_miterlimit,
             dashes,
-            dash_offset: style.stroke_dashoffset.resolve(Axis::Other, viewport) as f32,
+            dash_offset: path::finite(style.stroke_dashoffset.resolve(Axis::Other, viewport)),
             non_scaling: style.non_scaling_stroke,
         }))
     }

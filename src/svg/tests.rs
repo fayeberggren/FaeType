@@ -828,6 +828,45 @@ fn strokes_and_fills_far_from_the_origin_meet() {
 }
 
 #[test]
+fn lengths_past_the_largest_f32_draw_as_that_does() {
+    for (body, covered) in [
+        (
+            r#"<rect x="-E" y="6" width="2E" height="8"/>"#,
+            [true, true],
+        ),
+        (r#"<path d="M5 6HEV14H5z"/>"#, [false, true]),
+        (r#"<path d="M-E -EHEV10H-Ez"/>"#, [true, false]),
+        (r#"<ellipse cx="10" cy="10" rx="E" ry="4"/>"#, [true, true]),
+        (
+            r#"<path d="M-E 10HE" stroke="black" stroke-width="8"/>"#,
+            [true, true],
+        ),
+        (
+            r#"<line x1="-E" y1="10" x2="E" y2="10" stroke="black" stroke-width="8"/>"#,
+            [true, true],
+        ),
+        (
+            r#"<path d="M0 10H20" stroke="black" stroke-width="E"/>"#,
+            [true, true],
+        ),
+        (
+            r#"<path d="M0 8H20" stroke="black" stroke-width="16" stroke-dasharray="5 E"/>"#,
+            [true, false],
+        ),
+    ] {
+        for exponent in ["37", "39", "300"] {
+            let body = body.replace("2E", &format!("2e{exponent}"));
+            let p = draw(&doc(&body.replace('E', &format!("1e{exponent}"))), 20, 20);
+            assert_eq!(
+                [(2, 8), (12, 12)].map(|(x, y)| at(&p, x, y)[3] == 255),
+                covered,
+                "{body}, {exponent}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shapes_past_the_coordinate_limit_keep_their_slopes() {
     let filled = |body: &str, points: [(u32, u32); 4]| {
         let p = draw(&doc(body), 20, 20);
