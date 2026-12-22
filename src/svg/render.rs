@@ -140,10 +140,12 @@ pub(super) struct Compiler<'a> {
     depth: usize,
     /// The images decoded so far, by element.
     pub images: HashMap<usize, Option<Arc<Image>>>,
-    /// The RGBA8 bytes, against [`paint::MEMORY`], of the images tried so
-    /// far, as their headers declare them, and of the filtered regions and
-    /// pattern tiles drawn into images of their own.
-    pub image_bytes: u64,
+    /// The RGBA8 bytes of the images tried so far, as their headers declare
+    /// them, and of the filtered regions and pattern tiles drawn into images
+    /// of their own, but those only ops already drawn and gone held: both
+    /// against [`paint::MEMORY`].
+    decoded_bytes: u64,
+    pub drawn_bytes: u64,
     /// The work against [`paint::max_work`] of `size` spent so far: the
     /// points flattening samples, the overlap tests' work, the strokes' at
     /// [`STROKE_UNIT`] a unit, and the pixel operations of pattern tiles
@@ -214,7 +216,8 @@ pub(super) fn compile(
         refs: Vec::new(),
         depth: 0,
         images: HashMap::new(),
-        image_bytes: 0,
+        decoded_bytes: 0,
+        drawn_bytes: 0,
         work: 0,
         decoding: 0,
         area,
@@ -515,36 +518,44 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Counts `bytes` more of images that the picture holds from now on
-    /// against [`paint::MEMORY`]. O(1).
-    pub fn hold(&mut self, bytes: u64) -> Result<(), Error> {
-        self.image_bytes = self.image_bytes.saturating_add(bytes);
-        if self.image_bytes > paint::MEMORY {
+    /// The bytes of the images alive, or [`paint::Error::Memory`] past
+    /// [`paint::MEMORY`]. O(1).
+    fn images_alive(&self) -> Result<u64, Error> {
+        let bytes = self.decoded_bytes.saturating_add(self.drawn_bytes);
+        if bytes > paint::MEMORY {
             Err(Error::Paint(paint::Error::Memory))
         } else {
-            Ok(())
+            Ok(bytes)
         }
     }
 
-    /// A clear image to draw into, held from now on. O(1) for its zeroed
-    /// memory.
+    /// Counts `bytes` more of images decoded. O(1).
+    pub fn hold(&mut self, bytes: u64) -> Result<(), Error> {
+        self.decoded_bytes = self.decoded_bytes.saturating_add(bytes);
+        self.images_alive().map(|_| ())
+    }
+
+    /// A clear image to draw into, counted until its ops are gone. O(1) for
+    /// its zeroed memory.
     pub fn blank(&mut self, width: u32, height: u32) -> Result<Image, Error> {
         let bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
-        self.hold(bytes)?;
+        self.drawn_bytes = self.drawn_bytes.saturating_add(bytes);
+        self.images_alive()?;
         let image = Image::new(width, height, vec![0; bytes as usize]);
         image.ok_or(Error::Paint(paint::Error::Size))
     }
 
     /// Draws `ops` over `area` into `rows`, the bytes of its rows in an image
-    /// held. O(ops × covered pixels).
+    /// alive ([`paint::execute_image`]). O(ops × covered pixels).
     pub fn draw_ahead<'p>(
         &mut self,
         ops: &[Op],
         area: Raster,
         rows: impl Iterator<Item = &'p mut [u8]>,
     ) -> Result<(), Error> {
-        let (size, work) = (self.size, &mut self.work);
-        Ok(paint::execute_image(ops, area, size, work, rows)?)
+        let (size, images) = (self.size, self.images_alive()?);
+        let work = &mut self.work;
+        Ok(paint::execute_image(ops, area, size, images, work, rows)?)
     }
 
     pub fn emit(&mut self, op: Op) -> Result<(), Error> {
@@ -1554,14 +1565,19 @@ impl<'a> Compiler<'a> {
         if empty(shown) {
             return Ok(None);
         }
+        let outer = self.drawn_bytes;
         let ((ops, painted), _) = self.within(Some(shown.map(f64::from)), |c| {
             c.separately(|c| c.filtered(filters, filter_state, content))
         })?;
+        let inner = self.drawn_bytes - outer;
         let region = painted.map_or([0; 4], |painted| sampled(painted, shown));
-        if empty(region) {
-            return Ok(None);
-        }
-        self.draw_filtered(&ops, region, &rest)
+        let extent = if empty(region) {
+            None
+        } else {
+            self.draw_filtered(&ops, region, &rest)?
+        };
+        self.drawn_bytes -= inner;
+        Ok(extent)
     }
 
     /// Draws `ops`, filtered content in the space `rest` places in device

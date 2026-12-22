@@ -1866,7 +1866,7 @@ work fits it:
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
 | Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,6 | 8,5 | 2,9 |
-| SVG picture | 90,3 | 53,0 | 28,2 | 16,9 | 15,3 | 29,1 | 1,3 |
+| SVG picture | 90,3 | 53,0 | 28,2 | 16,9 | 15,3 | 27,2 | 1,6 |
 
 | Row | What was drawn |
 |---|---|
@@ -1891,7 +1891,7 @@ work fits it:
   documents passes it at 4.096 px.
 - **Pictures not measured** are past 4.096 px a side, or do not fit the
   [layer memory](#limits-of-a-picture) in 64 parts: no glyph's, and, of 1.776
-  documents, one at 2.048 px and 32 at 4.096, 30 of them with wide blurs.
+  documents, one at 2.048 px and 34 at 4.096, 32 of them with wide blurs.
 
 ### GPU executor
 
@@ -2466,7 +2466,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 |---|---|
 | Group depth | 64 |
 | One group layer | The 4.096 × 4.096 pixels of [Codecs](codecs.md) |
-| Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels; their clips' coverage at a byte a pixel; and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096. Of the surface that a pattern's tile or a filtered image draws on, it counts what passes the s² pixels that the picture's own may take: only one exists at a time, before the picture's |
+| Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels; their clips' coverage at a byte a pixel; and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the picture's images so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
 | Pixel operations | 2²² + 2¹⁰ s², and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area, in whole pixels rounded up |
 | Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
 | Compiled COLR glyph | 16 MiB of ops, outline commands, flattened points, and colour stops |
@@ -2504,7 +2504,7 @@ where a filter region is cut (below), whose cut follows the part.
 |---|---|---|
 | COLR glyphs up to 1.600 px | 2 | 1,01 times on average, 1,06 at most |
 | COLR glyphs up to 4.096 px | 16 | 1,01 times on average, 1,10 at most |
-| resvg's documents up to 2.048 px | 6 | 1,04 times on average, 1,98 at most |
+| resvg's documents up to 2.048 px | 14 | 1,04 times on average, 1,98 at most |
 | resvg's documents up to 4.096 px | 30 | 1,10 times on average, 3,87 at most |
 
 **Filter regions** may have any size. A filter runs over its whole region up to

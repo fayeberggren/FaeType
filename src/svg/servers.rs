@@ -460,6 +460,7 @@ impl Compiler<'_> {
         let near = columns.tile.max(rows.tile) <= f64::from(1 << 21);
         let (width, height) = (columns.pixels as u32, rows.pixels as u32);
         let mut image = self.blank(width, height)?;
+        let outer = self.drawn_bytes;
         // The ops that draw every part, once compiled.
         let mut shared = None;
         for (y, [top, bottom]) in rows.tiles() {
@@ -471,6 +472,8 @@ impl Compiler<'_> {
                 let (ops, cut) = match shared.take() {
                     Some(ops) => (ops, false),
                     None => {
+                        // The last part's ops are gone, and their images.
+                        self.drawn_bytes = outer;
                         let at = State {
                             transform: multiply(&[1.0, 0.0, 0.0, 1.0, cx, cy], &state.transform),
                             viewport: state.viewport,
@@ -488,6 +491,7 @@ impl Compiler<'_> {
                 shared = (near && !cut).then_some(ops);
             }
         }
+        self.drawn_bytes = outer;
         Ok(image)
     }
 

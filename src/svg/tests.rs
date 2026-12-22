@@ -1543,12 +1543,14 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
     // picture's memory before it decodes, whether it decodes or not: one
     // 4.096 × 4.096 frame without a scan, 64 MiB, fails while the rest
     // draws, and a second abandons the picture.
-    let mut empty = vec![0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0x10, 0, 0x10, 0];
-    empty.extend_from_slice(&[1, 1, 0x11, 0, 0xff, 0xd9]);
-    let image = format!(
-        r#"<image width="20" height="20" href="{}"/>"#,
-        data_uri("jpeg", &empty)
-    );
+    let empty = |width: u16, height: u16| {
+        let ([x1, x0], [y1, y0]) = (width.to_be_bytes(), height.to_be_bytes());
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, y1, y0, x1, x0];
+        jpeg.extend_from_slice(&[1, 1, 0x11, 0, 0xff, 0xd9]);
+        let href = data_uri("jpeg", &jpeg);
+        format!(r#"<image width="20" height="20" href="{href}"/>"#)
+    };
+    let image = empty(4096, 4096);
     let rect = r#"<rect width="5" height="5"/>"#;
     let p = draw(&doc(&format!("{image}{rect}")), 20, 20);
     assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
@@ -1569,6 +1571,52 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
             Err(Error::Paint(crate::paint::Error::Memory)),
             "{drawn}"
         );
+    }
+    // And the layers a tile draws in: images that leave 1.024 bytes leave
+    // 624 beside its own 10 × 10 pixels, of which a layer takes 160 a row.
+    let images = empty(4096, 4095) + &empty(64, 60);
+    let tile = |layers: usize| {
+        let layer = r#"<g opacity=".9"><rect width="10" height="10"/>"#.repeat(layers);
+        let ends = "</g>".repeat(layers);
+        format!(
+            r##"<pattern id="p" width=".5" height=".5">{layer}{ends}</pattern>
+                <rect width="20" height="20" fill="url(#p)"/>"##
+        )
+    };
+    let beside = |layers| try_draw(&doc(&format!("{images}{}", tile(layers))), 20, 20);
+    assert_eq!(beside(3), try_draw(&doc(&tile(3)), 20, 20));
+    assert!(try_draw(&doc(&tile(4)), 20, 20).is_ok());
+    assert_eq!(beside(4), Err(Error::Paint(crate::paint::Error::Memory)));
+    // The parts of a larger tile draw straight into its image: 14 × 14
+    // pixels leave 240 of the 1.024 bytes, fewer than either part takes.
+    let tile = r##"<pattern id="p" x="9" width="100" height="100" patternUnits="userSpaceOnUse">
+            <rect width="50" height="100"/></pattern>
+        <rect width="20" height="20" fill="url(#p)"/>"##;
+    let alone = try_draw(&doc(tile), 10, 10);
+    assert!(alone.is_ok());
+    assert_eq!(try_draw(&doc(&format!("{images}{tile}")), 10, 10), alone);
+    // The images that a tile or a filtered image draws, here of 8 × 8 pixels,
+    // 256 bytes, are gone once it is drawn: two tiles of 256 bytes with two
+    // such each take 1.024 at most, and so do two of 320 with one each beside
+    // a filter's 128 for a row.
+    let inner = r##"<pattern id="q" width="8" height="8" patternUnits="userSpaceOnUse">
+        <rect width="4" height="8"/></pattern>"##;
+    let tiles = r##"<pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse">
+            <rect width="8" height="4" fill="url(#q)"/>
+            <rect y="4" width="8" height="4" fill="url(#q)"/></pattern>
+        <rect width="20" height="10" fill="url(#p)"/>
+        <rect y="10" width="20" height="10" fill="url(#p)"/>"##;
+    let turned = r##"<rect width="4" height="20" fill="url(#q)" filter="url(#f)"
+        transform="matrix(0 1 -1 0 20 0)"/>"##;
+    let filtered = format!(
+        r#"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="4" height="20">
+             <feOffset/></filter>{turned}{turned}"#
+    );
+    for drawn in [tiles, &filtered] {
+        let alone = try_draw(&doc(&format!("{inner}{drawn}")), 20, 20);
+        assert!(alone.is_ok());
+        let beside = try_draw(&doc(&format!("{images}{inner}{drawn}")), 20, 20);
+        assert_eq!(beside, alone, "{drawn}");
     }
 }
 

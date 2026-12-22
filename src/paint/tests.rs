@@ -1472,34 +1472,35 @@ fn the_picture_limit_scales_with_its_size() {
     );
 }
 
-/// The pixels that [`execute_image`] draws.
-fn image(ops: &[Op], area: Raster, size: f32, spent: &mut u64) -> Result<Vec<u8>, Error> {
+/// The pixels that [`execute_image`] draws beside `images` bytes of images.
+fn image(
+    ops: &[Op],
+    area: Raster,
+    size: f32,
+    images: u64,
+    spent: &mut u64,
+) -> Result<Vec<u8>, Error> {
     let pixels = vec![0; (area.width * area.height * 4) as usize];
     let mut image = Image::new(area.width, area.height, pixels).unwrap();
     let rows = image.rows_mut([0, 0]);
-    execute_image(ops, area, size, spent, rows).map(|()| image.pixels)
+    execute_image(ops, area, size, images, spent, rows).map(|()| image.pixels)
 }
 
 #[test]
 fn pictures_draw_into_straight_images_within_a_shared_budget() {
     let ops = [fill(Paint::Solid([1.0, 0.5, 0.0, 0.5]))];
     let mut work = 10;
-    let pixels = image(&ops, area(2, 1), SIZE, &mut work).unwrap();
+    let pixels = image(&ops, area(2, 1), SIZE, 8, &mut work).unwrap();
     assert_eq!(pixels, [255, 128, 0, 128, 255, 128, 0, 128]);
     // The 10 spent, the image's own 2 pixels, and the fill's 2.
     assert_eq!(work, 14);
     // Its surface counts against the memory past the picture's own, of 100
-    // pixels for one 10 px large, beside an image of 64 MiB.
-    let beside = [fill(Paint::Image(ImagePaint {
-        image: Arc::new(Image::new(4096, 4096, vec![0; 4096 * 4096 * 4]).unwrap()),
-        transform: IDENTITY,
-        extend: Extend::Pad,
-    }))];
-    assert!(image(&beside, area(100, 1), 10.0, &mut 0).is_ok());
-    assert_eq!(
-        image(&beside, area(101, 1), 10.0, &mut 0),
-        Err(Error::Memory)
-    );
+    // pixels for one 10 px large, beside the images alive.
+    let drawn = |width, images| image(&ops, area(width, 1), 10.0, images, &mut 0).map(|_| ());
+    assert_eq!(drawn(100, MEMORY), Ok(()));
+    assert_eq!(drawn(101, MEMORY - 16), Ok(()));
+    assert_eq!(drawn(101, MEMORY - 15), Err(Error::Memory));
+    assert_eq!(drawn(1, MEMORY + 1), Err(Error::Memory));
     // Work already spent counts against the picture's limit.
     let mut spent = MAX_WORK - 1;
     let drawn = execute_spent(&ops, area(2, 1), Space::Srgb, SIZE, &mut spent);
@@ -2024,7 +2025,7 @@ fn a_picture_whose_layers_pass_the_memory_draws_in_parts() {
     let picture = execute_spent(&nested, square, Space::Srgb, SIZE, &mut spent).unwrap();
     assert!(picture == execute(&alone, square, Space::Srgb, SIZE).unwrap());
     assert_eq!(work(&nested, square, Space::Srgb, SIZE, 0), Ok(spent));
-    let image = |ops, area, size| image(ops, area, size, &mut 0).unwrap();
+    let image = |ops, area, size| image(ops, area, size, 0, &mut 0).unwrap();
     assert!(image(&nested, square, SIZE) == image(&alone, square, SIZE));
     // So does an image whose surface alone passes it, 16 bytes for each
     // pixel past a picture's own 64², as a pattern's skewed tile's may.

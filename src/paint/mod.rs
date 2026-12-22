@@ -911,7 +911,7 @@ struct Executor<'a> {
     /// how many have.
     windows: Vec<Window>,
     opened: usize,
-    /// The bytes of the images the ops draw.
+    /// The bytes of the images alive while it draws.
     images: u64,
     /// The pixels of the picture's own surface that its memory does not
     /// count.
@@ -967,19 +967,22 @@ pub fn execute_spent(
 
 /// [`execute_spent`] in [`Space::Srgb`] into `rows`, each the bytes of one
 /// of the area's rows, top to bottom, in an [`Image`] that draws again as a
-/// paint, as an SVG pattern's tile does. It draws before the picture's own
-/// surface exists, so its surface counts against [`MEMORY`] only past the s²
-/// pixels that one may take, for s the size's [`crate::raster::work_size`].
-/// O(ops × covered pixels).
+/// paint, as an SVG pattern's tile does. It draws beside `images`, the bytes
+/// of all images alive, that one's and those that `ops` draw among them; and
+/// before the picture's own surface exists, so its surface counts against
+/// [`MEMORY`] only past the s² pixels that one may take, for s the size's
+/// [`crate::raster::work_size`]. O(ops × covered pixels).
 pub fn execute_image<'a>(
     ops: &[Op],
     area: Raster,
     size: f32,
+    images: u64,
     spent: &mut u64,
     mut rows: impl Iterator<Item = &'a mut [u8]>,
 ) -> Result<(), Error> {
     let mut executor = Executor::new(ops, area, Space::Srgb, size)?;
     executor.uncounted = crate::raster::work_size(size).pow(2);
+    executor.images = images;
     executor.run(Pass::Draw, spent, |part| {
         for (line, row) in part.chunks(area.width.max(1) as usize).zip(&mut rows) {
             for (&pixel, out) in line.iter().zip(row.chunks_exact_mut(4)) {
