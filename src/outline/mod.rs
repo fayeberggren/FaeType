@@ -101,21 +101,30 @@ pub struct Mapping {
 }
 
 impl Mapping {
-    /// `p` moved, clamped, and transformed. Under the identity, `apply`'s
-    /// `(1 x + 0 y) + 0` of a finite x is `x + 0`: x itself, or +0 for
-    /// either zero, and its y likewise, which the fast form computes
-    /// exactly. O(1).
+    /// `p` moved, clamped, and transformed. O(1).
     #[inline(always)]
-    pub fn map(&self, [x, y]: Point) -> Point {
-        let p = [
-            self.clamp(x + self.offset[0]),
-            self.clamp(y + self.offset[1]),
-        ];
-        if self.identity {
-            [p[0] + 0.0, p[1] + 0.0]
-        } else {
-            apply(&self.transform, p)
+    pub fn map(&self, p: Point) -> Point {
+        let [p] = self.map_each([p]);
+        p
+    }
+
+    /// Each of `points` moved, clamped, and transformed. O(p) for p points.
+    #[inline(always)]
+    fn map_each<const N: usize>(&self, mut points: [Point; N]) -> [Point; N] {
+        // Under the identity, `apply`'s `(1 x + 0 y) + 0` of a finite x is
+        // `x + 0`: x itself, or +0 for either zero, and its y likewise.
+        // Adding −0 instead leaves every value as it is.
+        let zero = if self.identity { 0.0 } else { -0.0 };
+        for p in &mut points {
+            *p = [p[0] + self.offset[0], p[1] + self.offset[1]];
         }
+        for value in points.as_flattened_mut() {
+            *value = self.clamp(*value) + zero;
+        }
+        if !self.identity {
+            points = points.map(|p| apply(&self.transform, p));
+        }
+        points
     }
 
     /// `value` clamped to ±`limit` by `f32::clamp`'s two comparisons,
@@ -201,33 +210,14 @@ impl<'a> Pen<'a> {
 
     #[inline]
     pub fn quad_to(&mut self, c: Point, p: Point) {
-        let map = |p| self.mapping.map(p);
-        self.out.push(Command::Quad(map(c), map(p)));
+        let [c, p] = self.mapping.map_each([c, p]);
+        self.out.push(Command::Quad(c, p));
     }
 
     #[inline]
     pub fn cubic_to(&mut self, c0: Point, c1: Point, p: Point) {
-        let command = if self.mapping.identity {
-            let map = |[x, y]: Point| {
-                [
-                    self.mapping.clamp(x + self.mapping.offset[0]) + 0.0,
-                    self.mapping.clamp(y + self.mapping.offset[1]) + 0.0,
-                ]
-            };
-            Command::Cubic(map(c0), map(c1), map(p))
-        } else {
-            let map = |[x, y]: Point| {
-                apply(
-                    &self.mapping.transform,
-                    [
-                        self.mapping.clamp(x + self.mapping.offset[0]),
-                        self.mapping.clamp(y + self.mapping.offset[1]),
-                    ],
-                )
-            };
-            Command::Cubic(map(c0), map(c1), map(p))
-        };
-        self.out.push(command);
+        let [c0, c1, p] = self.mapping.map_each([c0, c1, p]);
+        self.out.push(Command::Cubic(c0, c1, p));
     }
 
     /// Closes the open contour, if any.
