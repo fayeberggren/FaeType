@@ -309,6 +309,13 @@ impl Filter {
         all.union(&spans.source).union(&blurred).intersect(&region)
     }
 
+    /// How many inputs its primitives have in all. O(p + i) for p primitives
+    /// and their i inputs.
+    pub(super) fn inputs(&self) -> usize {
+        let count = |primitive: &Primitive| inputs(&primitive.kind).len();
+        self.primitives.iter().map(count).sum()
+    }
+
     /// Whether running over `frame` is running over its whole region. O(1).
     fn is_whole(&self, frame: Bounds) -> bool {
         frame == Bounds::new(self.region)

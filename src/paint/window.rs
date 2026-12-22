@@ -14,7 +14,7 @@
 //! ([`super::clip_edge`]).
 
 use super::filter::Spans;
-use super::{Bounds, Group, Mode, Op};
+use super::{Bounds, Group, Mode, Op, Pixel};
 
 /// The pixels one group works on.
 #[derive(Clone, Debug)]
@@ -30,8 +30,9 @@ pub(super) struct Window {
     pub spans: Spans,
 }
 
-/// A group while its ops are read.
-struct Extent<'a> {
+/// What a group may paint, whichever pixels of the picture are drawn.
+#[derive(Debug)]
+pub(super) struct Extent<'a> {
     group: &'a Group,
     /// The group whose content or, when set, whose mask holds it.
     parent: Option<(usize, bool)>,
@@ -95,17 +96,15 @@ pub(super) fn shapes(ops: &[Op]) -> Vec<Bounds> {
     ops.iter().map(pixels).collect()
 }
 
-/// The windows of the groups of `ops`, whose shapes may cover the pixels
-/// `shapes` ([`shapes`]), drawn at `size` into the pixels `area`, in the
-/// order their pushes come, up to the first unbalanced op. O(n + f) for n
-/// ops and their filters' f primitives' inputs.
-pub(super) fn windows(ops: &[Op], shapes: &[Bounds], area: Bounds, size: f32) -> Vec<Window> {
-    let extents = extents(ops, shapes, area);
+/// The windows of the groups of a picture of the pixels `area`, which paint
+/// `extents` ([`extents`]), where its pixels `part` are drawn at `size`.
+/// O(g + f) for g groups and their filters' f primitives' inputs.
+pub(super) fn windows(extents: &[Extent], area: Bounds, part: Bounds, size: f32) -> Vec<Window> {
     let mut windows: Vec<Window> = Vec::with_capacity(extents.len());
-    for extent in &extents {
+    for extent in extents {
         // The pixels of the layer below, and those of them it uses.
         let (around, used) = match extent.parent {
-            None => (area, area),
+            None => (area, part),
             Some((parent, masks)) => {
                 let parent = &windows[parent];
                 let used = if masks { parent.effect } else { parent.content };
@@ -159,10 +158,23 @@ pub(super) fn windows(ops: &[Op], shapes: &[Bounds], area: Bounds, size: f32) ->
     windows
 }
 
-/// What each group of `ops`, whose shapes may cover the pixels `shapes`,
-/// drawn into the pixels `area`, may paint, up to the first unbalanced op.
-/// O(n + f) for n ops and their filters' f primitives' inputs.
-fn extents<'a>(ops: &'a [Op], shapes: &[Bounds], area: Bounds) -> Vec<Extent<'a>> {
+/// The most bytes that the layers, masks, and clips of groups painting
+/// `extents` take in `windows`, all at once; `None` where a filter adds its
+/// images to them. O(g) for g groups.
+pub(super) fn bytes(extents: &[Extent], windows: &[Window]) -> Option<u64> {
+    let pixel = size_of::<Pixel>() as u64;
+    let mut groups = extents.iter().zip(windows);
+    groups.try_fold(0, |sum, (extent, window)| {
+        let bytes = window.content.area() * pixel + window.effect.area() * (pixel + 1);
+        extent.group.filter.is_none().then_some(sum + bytes)
+    })
+}
+
+/// What each group of `ops`, whose shapes may cover the pixels `shapes`
+/// ([`shapes`]), drawn into the pixels `area`, may paint, in the order
+/// their pushes come, up to the first unbalanced op. O(n + f) for n ops and
+/// their filters' f primitives' inputs.
+pub(super) fn extents<'a>(ops: &'a [Op], shapes: &[Bounds], area: Bounds) -> Vec<Extent<'a>> {
     let mut extents: Vec<Extent> = Vec::new();
     let mut layers = vec![Open {
         group: None,

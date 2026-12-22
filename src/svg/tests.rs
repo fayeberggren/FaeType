@@ -1556,6 +1556,20 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
         try_draw(&doc(&format!("{image}{image}{rect}")), 20, 20),
         Err(Error::Paint(crate::paint::Error::Memory))
     );
+    // So does a pattern's tile, and so does a filtered image.
+    for drawn in [
+        r##"<pattern id="p" width="1" height="1"><path d="M0 0h5v5"/></pattern>
+            <rect width="5" height="5" fill="url(#p)"/>"##,
+        r##"<filter id="f"><feOffset dx="1"/></filter>
+            <rect width="5" height="5" transform="skewX(10)" filter="url(#f)"/>"##,
+    ] {
+        assert!(try_draw(&doc(drawn), 20, 20).is_ok());
+        assert_eq!(
+            try_draw(&doc(&format!("{image}{drawn}")), 20, 20),
+            Err(Error::Paint(crate::paint::Error::Memory)),
+            "{drawn}"
+        );
+    }
 }
 
 #[test]

@@ -28,8 +28,10 @@
 //! Limits: groups nest at most [`MAX_DEPTH`] deep; a picture is at most
 //! [`MAX_SIDE`] pixels a side, so every layer is too; and the layers alive
 //! at once, their clip coverage, and the decoded images the ops draw total
-//! at most [`MEMORY`] bytes, the picture's own surface not counted; each
-//! fill's and clip's coverage takes at most [`max_fill_work`] of the size
+//! at most [`MEMORY`] bytes, the picture's own surface not counted, nor as
+//! much of the surface of an image drawn for it ([`execute_image`]), a
+//! picture that would pass them drawing in parts, at most 64 ([`execute`]);
+//! each fill's and clip's coverage takes at most [`max_fill_work`] of the size
 //! the caller draws at; and the picture takes at most [`max_work`] of
 //! that size in pixel operations, its own surface's pixels among them.
 //! Passing a limit abandons the picture with an [`Error`], which the
@@ -63,7 +65,7 @@ use crate::raster::{
 use crate::strips::{TILE, Tiling};
 use gradient::Shader;
 use plane::Plane;
-use window::Window;
+use window::{Extent, Window};
 
 /// The deepest groups nest.
 pub const MAX_DEPTH: usize = 64;
@@ -72,8 +74,19 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
 
 /// The bytes the live layers, their clip coverage, and the decoded images
-/// of one picture may take: 64 MiB, a template choice.
+/// of one picture may take in each part of it drawn: 64 MiB, a template
+/// choice.
 pub const MEMORY: u64 = 64 << 20;
+
+/// The most times a picture is halved to draw it in parts that [`MEMORY`]
+/// holds, so in at most 64: a part of a [`MAX_SIDE`] picture is then 64
+/// rows, of which 16 whole layers fit. A template choice.
+const MAX_HALVINGS: u32 = 6;
+
+/// The pixel operations that a part of a picture counts for each op and
+/// each filter primitive it reads again, a template choice: reading them
+/// takes no longer than that many pixel operations of a solid fill do.
+const PLAN_WORK: u64 = 64;
 
 /// The most pixel operations one picture may take at any size, the cap of
 /// [`max_work`]: 2³⁰, a template choice, about 64 passes over a picture of
@@ -224,6 +237,18 @@ pub enum Paint {
     Image(ImagePaint),
 }
 
+impl Paint {
+    /// The stops of its gradient. O(1).
+    fn stops(&self) -> usize {
+        match self {
+            Paint::Solid(_) | Paint::Image(_) => 0,
+            Paint::Linear(Linear { line, .. })
+            | Paint::Radial(Radial { line, .. })
+            | Paint::Sweep(Sweep { line, .. }) => line.stops.len(),
+        }
+    }
+}
+
 /// A coverage path: closed polygons in 24.8 device pixels, as
 /// [`crate::flatten`] writes them, a fill rule, and whether the path
 /// renderer supersamples it ([overlapping contours](crate::overlap)).
@@ -314,7 +339,7 @@ pub enum Error {
     Size,
     /// Groups nest deeper than [`MAX_DEPTH`].
     Depth,
-    /// The live layers and images pass [`MEMORY`].
+    /// The live layers and images pass [`MEMORY`] in a 64th of the picture.
     Memory,
     /// The picture passes its pixel-operation limit ([`max_work`]).
     Work,
@@ -419,6 +444,21 @@ impl Bounds {
             self.x1.min(other.x1),
             self.y1.min(other.y1),
         ])
+    }
+
+    /// Its rows above the middle one, and the rest. O(1).
+    fn halves(&self) -> [Bounds; 2] {
+        let middle = self.y0 + (self.height() / 2) as i32;
+        [
+            Bounds {
+                y1: middle,
+                ..*self
+            },
+            Bounds {
+                y0: middle,
+                ..*self
+            },
+        ]
     }
 
     /// Its pixels moved by `x` and `y`. O(1).
@@ -842,13 +882,42 @@ fn clip_edge(
     }
 }
 
+/// What the executor does with a part of the picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// Charges its layers' and filters' memory only, to find whether it
+    /// fits.
+    Plan,
+    /// Counts the work drawing it takes too.
+    Count,
+    Draw,
+}
+
 /// The executor's state: the layer stack and the memory it takes.
 struct Executor<'a> {
+    ops: &'a [Op],
+    /// The pixels each op may cover ([`window::shapes`]), and what each
+    /// group may paint ([`window::extents`]).
+    shapes: Vec<Bounds>,
+    extents: Vec<Extent<'a>>,
+    /// The picture's pixels.
+    area: Bounds,
     space: Space,
+    /// The size it draws at.
+    size: f32,
+    pass: Pass,
     layers: Vec<Layer<'a>>,
-    /// The windows of the groups still to open, in the order they do.
-    windows: std::vec::IntoIter<Window>,
-    /// The bytes of the live layers but the root, and of the images.
+    /// The windows of the groups in the part, in the order they open, and
+    /// how many have.
+    windows: Vec<Window>,
+    opened: usize,
+    /// The bytes of the images the ops draw.
+    images: u64,
+    /// The pixels of the picture's own surface that its memory does not
+    /// count.
+    uncounted: u64,
+    /// The bytes counted against [`MEMORY`]: the images', and the live
+    /// layers' but for the uncounted pixels.
     live: u64,
     /// The pixel operations taken so far.
     work: u64,
@@ -857,17 +926,19 @@ struct Executor<'a> {
     /// The most fill work one fill or clip may take.
     fill_limit: u64,
     raster: Rasterizer,
-    /// Whether it draws, or only counts the work drawing takes.
-    draw: bool,
 }
 
 /// Runs `ops` into a picture of the device pixels `area`, compositing in
 /// `space`, each fill's and clip's coverage within [`max_fill_work`] of
 /// `size`, the size it draws at: the pixels per em of a glyph's picture,
 /// or the longer side of the area another draws in; and the picture, its
-/// area's pixels first, within [`max_work`] of it. A filter region too
-/// large for `size` runs over a part of it, whose result may round
-/// otherwise ([`filter`]). O(ops × covered pixels).
+/// area's pixels first, within [`max_work`] of it. Where its layers would
+/// pass [`MEMORY`], it draws in parts of whole rows, each in turn, which
+/// give the pixels the whole would. A filter region too large for `size`
+/// runs over what a part of the picture shows of it, whose result may round
+/// otherwise ([`filter`]). O(ops × covered pixels), and for each part more,
+/// O(n + p) for n ops and their shapes' p points, their lines' walks, and
+/// what its filters repeat.
 pub fn execute(ops: &[Op], area: Raster, space: Space, size: f32) -> Result<Picture, Error> {
     execute_spent(ops, area, space, size, &mut 0)
 }
@@ -883,31 +954,39 @@ pub fn execute_spent(
     size: f32,
     spent: &mut u64,
 ) -> Result<Picture, Error> {
-    let root = run(ops, area, space, size, spent, true)?;
+    let mut pixels = Vec::new();
+    Executor::new(ops, area, space, size)?.run(Pass::Draw, spent, |part| {
+        encode(part, space, &mut pixels);
+    })?;
     Ok(Picture {
         width: area.width,
         height: area.height,
-        pixels: encode(root.values(), space),
+        pixels,
     })
 }
 
 /// [`execute_spent`] in [`Space::Srgb`] into `rows`, each the bytes of one
 /// of the area's rows, top to bottom, in an [`Image`] that draws again as a
-/// paint, as an SVG pattern's tile does. O(ops × covered pixels).
+/// paint, as an SVG pattern's tile does. It draws before the picture's own
+/// surface exists, so its surface counts against [`MEMORY`] only past the s²
+/// pixels that one may take, for s the size's [`crate::raster::work_size`].
+/// O(ops × covered pixels).
 pub fn execute_image<'a>(
     ops: &[Op],
     area: Raster,
     size: f32,
     spent: &mut u64,
-    rows: impl Iterator<Item = &'a mut [u8]>,
+    mut rows: impl Iterator<Item = &'a mut [u8]>,
 ) -> Result<(), Error> {
-    let root = run(ops, area, Space::Srgb, size, spent, true)?;
-    for (line, row) in root.values().chunks(area.width as usize).zip(rows) {
-        for (&pixel, out) in line.iter().zip(row.chunks_exact_mut(4)) {
-            out.copy_from_slice(&straight(pixel));
+    let mut executor = Executor::new(ops, area, Space::Srgb, size)?;
+    executor.uncounted = crate::raster::work_size(size).pow(2);
+    executor.run(Pass::Draw, spent, |part| {
+        for (line, row) in part.chunks(area.width.max(1) as usize).zip(&mut rows) {
+            for (&pixel, out) in line.iter().zip(row.chunks_exact_mut(4)) {
+                out.copy_from_slice(&straight(pixel));
+            }
         }
-    }
-    Ok(())
+    })
 }
 
 /// Premultiplied `[r, g, b, a]` as straight bytes in its own space, NaN as
@@ -923,54 +1002,15 @@ fn straight([r, g, b, a]: Pixel) -> [u8; 4] {
 
 /// The pixel operations [`execute_spent`] takes over `ops`, counted as it
 /// counts them and within the same limits, without drawing: no coverage
-/// is rasterised, no layer's pixels held, and no filter run. O(Σ (p + l +
-/// h + s)) for each fill's and clip's p points and l lines, and the h tile
-/// rows its lines cross and s strips and spans where it may fill as
-/// strips, plus O(n + f) for n ops and their filters' f primitives' inputs.
+/// is rasterised, no pixel shaded or composited, and no filter run. O(Σ (p +
+/// l + h + s)) for each fill's and clip's p points and l lines, and the h
+/// tile rows its lines cross and s strips and spans where it may fill as
+/// strips, plus O(n + f) for n ops and their filters' f primitives' inputs,
+/// all for each part the picture draws in.
 pub fn work(ops: &[Op], area: Raster, space: Space, size: f32, spent: u64) -> Result<u64, Error> {
     let mut work = spent;
-    run(ops, area, space, size, &mut work, false).map(|_| work)
-}
-
-/// Runs `ops` into the root layer over `area`, drawn at `size` as for
-/// [`execute`], adding the pixel operations it takes to `spent`, also
-/// when it fails, and returns its colour; unless `draw` is set, only
-/// counting them ([`work`]). O(ops × covered pixels).
-fn run(
-    ops: &[Op],
-    area: Raster,
-    space: Space,
-    size: f32,
-    spent: &mut u64,
-    draw: bool,
-) -> Result<Plane<Pixel>, Error> {
-    if area.width > MAX_SIDE || area.height > MAX_SIDE {
-        return Err(Error::Size);
-    }
-    let limit = max_work(size);
-    *spent = spent.saturating_add(u64::from(area.width) * u64::from(area.height));
-    if *spent > limit {
-        return Err(Error::Work);
-    }
-    let extent = Bounds::of(area);
-    let shapes = window::shapes(ops);
-    let mut executor = Executor {
-        space,
-        layers: Vec::new(),
-        windows: window::windows(ops, &shapes, extent, size).into_iter(),
-        live: image_bytes(ops),
-        work: *spent,
-        limit,
-        fill_limit: max_fill_work(size),
-        raster: Rasterizer::default(),
-        draw,
-    };
-    let mut root = Layer::new(extent, extent, Role::Root);
-    root.plane = executor.blank(extent);
-    executor.layers.push(root);
-    let root = executor.run(ops, &shapes);
-    *spent = executor.work;
-    root
+    Executor::new(ops, area, space, size)?.run(Pass::Count, &mut work, |_| {})?;
+    Ok(work)
 }
 
 /// The bytes of the distinct images `ops` draw. O(n log n) for n image
@@ -992,15 +1032,132 @@ fn image_bytes(ops: &[Op]) -> u64 {
 }
 
 impl<'a> Executor<'a> {
-    /// Runs `ops`, whose shapes may cover the pixels `shapes`
-    /// ([`window::shapes`]), over the root layer and returns its colour.
-    /// O(ops × covered pixels).
-    fn run(&mut self, ops: &'a [Op], shapes: &[Bounds]) -> Result<Plane<Pixel>, Error> {
-        if self.live > MEMORY {
-            return Err(Error::Memory);
+    /// One of `ops` over the picture `area`, drawn at `size` as for
+    /// [`execute`], whose surface its memory leaves out. O(n log n + f + p)
+    /// for n ops, their filters' f primitives' inputs, and their shapes' p
+    /// points.
+    fn new(ops: &'a [Op], area: Raster, space: Space, size: f32) -> Result<Executor<'a>, Error> {
+        if area.width > MAX_SIDE || area.height > MAX_SIDE {
+            return Err(Error::Size);
         }
+        let area = Bounds::of(area);
+        let shapes = window::shapes(ops);
+        Ok(Executor {
+            ops,
+            extents: window::extents(ops, &shapes, area),
+            shapes,
+            area,
+            space,
+            size,
+            pass: Pass::Plan,
+            layers: Vec::new(),
+            windows: Vec::new(),
+            opened: 0,
+            images: image_bytes(ops),
+            uncounted: u64::MAX,
+            live: 0,
+            work: 0,
+            limit: max_work(size),
+            fill_limit: max_fill_work(size),
+            raster: Rasterizer::default(),
+        })
+    }
+
+    /// Runs the picture as `pass` does, whose drawing has taken `spent`,
+    /// adding the pixel operations it takes, its surface's first, also when
+    /// it fails, and giving `emit` the colour of each part it draws in, top
+    /// to bottom. O(as for [`execute`], or for [`work`]).
+    fn run(
+        &mut self,
+        pass: Pass,
+        spent: &mut u64,
+        mut emit: impl FnMut(&[Pixel]),
+    ) -> Result<(), Error> {
+        self.work = *spent;
+        let surface = self.take(self.area.area());
+        let result = surface.and_then(|()| self.halve(self.area, MAX_HALVINGS, pass, &mut emit));
+        *spent = self.work;
+        result
+    }
+
+    /// Runs the pixels `part` of the picture as `pass` does, giving `emit`
+    /// their colour, or where the memory does not hold its layers, or a side
+    /// its filters, each of its halves so, halved `halvings` times at most.
+    /// It fails when a part does not fit however often it is halved: its
+    /// images, or those a filter that runs over its whole region holds, are
+    /// the same in every part. Every halving counts the two halves' ops and
+    /// points as work, which bounds what finding and drawing the parts adds.
+    /// O(k × (n + f) + p) for k parts, n ops, their filters' f primitives'
+    /// inputs, and their shapes' p points, and as for [`Self::part`] for
+    /// each.
+    fn halve(
+        &mut self,
+        part: Bounds,
+        halvings: u32,
+        pass: Pass,
+        emit: &mut impl FnMut(&[Pixel]),
+    ) -> Result<(), Error> {
+        self.windows = window::windows(&self.extents, self.area, part, self.size);
+        let most = window::bytes(&self.extents, &self.windows);
+        let fits = most.is_some_and(|bytes| self.images + self.surface(part) + bytes <= MEMORY);
+        if !fits {
+            match self.part(part, Pass::Plan) {
+                Err(Error::Memory | Error::Size) if halvings > 0 && part.height() > 1 => {
+                    self.take(2 * self.part_work())?;
+                    let mut halves = part.halves().into_iter();
+                    return halves.try_for_each(|half| self.halve(half, halvings - 1, pass, emit));
+                }
+                planned => planned?,
+            };
+        }
+        emit(self.part(part, pass)?.values());
+        Ok(())
+    }
+
+    /// The bytes of the picture's own surface over `part` that count against
+    /// the memory. O(1).
+    fn surface(&self, part: Bounds) -> u64 {
+        part.area().saturating_sub(self.uncounted) * size_of::<Pixel>() as u64
+    }
+
+    /// The pixel operations that a part of the picture counts for reading
+    /// its ops again: [`PLAN_WORK`] for each and for each primitive of their
+    /// filters, and one for each point of their shapes, stop of their
+    /// gradients, and input of the primitives. O(n + f) for n ops and their
+    /// filters' f primitives' inputs.
+    fn part_work(&self) -> u64 {
+        let points = |shape: &Option<Shape>| match shape {
+            Some(shape) => shape.polygons.points.len(),
+            None => 0,
+        };
+        let read = |op: &Op| match op {
+            Op::Fill { shape, paint } => (1, points(shape) + paint.stops()),
+            Op::Push(Group { clip, filter, .. }) => match filter {
+                Some(filter) => (1 + filter.primitives.len(), points(clip) + filter.inputs()),
+                None => (1, points(clip)),
+            },
+            Op::Mask(_) | Op::Pop => (1, 0),
+        };
+        let work = |(steps, values): (usize, usize)| PLAN_WORK * steps as u64 + values as u64;
+        self.ops.iter().map(|op| work(read(op))).sum()
+    }
+
+    /// Runs the ops as `pass` does over the pixels `part` of the picture,
+    /// whose windows are set ([`window::windows`]), and returns their colour.
+    /// O(ops × covered pixels) to draw, O(n + f) to plan for n ops and their
+    /// filters' f primitives' inputs, and as for [`work`] to count.
+    fn part(&mut self, part: Bounds, pass: Pass) -> Result<Plane<Pixel>, Error> {
+        (self.pass, self.opened) = (pass, 0);
+        self.live = self.images;
+        self.charge(self.surface(part))?;
+        let mut root = Layer::new(self.area, part, Role::Root);
+        root.plane = self.blank(part);
+        self.layers.clear();
+        self.layers.push(root);
         let mut depth = 0;
-        for (op, &pixels) in ops.iter().zip(shapes) {
+        let ops = self.ops;
+        for (index, op) in ops.iter().enumerate() {
+            let pixels = self.shapes[index];
             match op {
                 Op::Fill { shape, paint } => self.fill(shape.as_ref(), pixels, paint)?,
                 Op::Push(group) => {
@@ -1027,7 +1184,7 @@ impl<'a> Executor<'a> {
     }
 
     fn draws(&self) -> bool {
-        self.draw
+        self.pass == Pass::Draw
     }
 
     fn top(&mut self) -> &mut Layer<'a> {
@@ -1061,11 +1218,7 @@ impl<'a> Executor<'a> {
             return Ok(());
         }
         if let Some(shape) = shape {
-            let (left, limit) = (self.left(), self.fill_limit);
-            let work = self
-                .raster
-                .rasterize(shape, bounds, drawn, left, limit, self.draws())?;
-            self.spend(work)?;
+            self.rasterize(shape, bounds, drawn)?;
         }
         self.spend(drawn.area())?;
         self.hold()?;
@@ -1096,9 +1249,32 @@ impl<'a> Executor<'a> {
         self.limit.saturating_sub(self.work)
     }
 
-    /// Charges `operations` pixel operations against the picture's limit.
+    /// Rasterizes the rows of `shape` that `drawn` holds within `bounds`
+    /// into the coverage, charging the work, unless the part is only
+    /// planned. O(as for [`Rasterizer::rasterize`]).
+    fn rasterize(&mut self, shape: &Shape, bounds: Bounds, drawn: Bounds) -> Result<(), Error> {
+        if self.pass == Pass::Plan {
+            return Ok(());
+        }
+        let (left, limit, draws) = (self.left(), self.fill_limit, self.draws());
+        let work = self
+            .raster
+            .rasterize(shape, bounds, drawn, left, limit, draws)?;
+        self.take(work)
+    }
+
+    /// Charges `operations` pixel operations against the picture's limit,
+    /// unless the part is only planned.
     fn spend(&mut self, operations: u64) -> Result<(), Error> {
-        self.work += operations;
+        if self.pass == Pass::Plan {
+            return Ok(());
+        }
+        self.take(operations)
+    }
+
+    /// Charges `operations` pixel operations against the picture's limit.
+    fn take(&mut self, operations: u64) -> Result<(), Error> {
+        self.work = self.work.saturating_add(operations);
         if self.work > self.limit {
             Err(Error::Work)
         } else {
@@ -1122,7 +1298,7 @@ impl<'a> Executor<'a> {
     }
 
     /// Zeros over `window`, their bytes charged, which hold no value unless
-    /// it draws. O(p) for its p pixels to draw, else O(1).
+    /// the part draws. O(p) for its p pixels to draw, else O(1).
     fn plane<T: Copy + Default>(&mut self, window: Bounds) -> Result<Plane<T>, Error> {
         self.charge(window.area() * size_of::<T>() as u64)?;
         Ok(self.blank(window))
@@ -1142,7 +1318,9 @@ impl<'a> Executor<'a> {
     /// coverage. O(p) for the coverage's p pixels, plus the clip's
     /// rasterization.
     fn push(&mut self, group: &'a Group, pixels: Bounds) -> Result<(), Error> {
-        let window = self.windows.next().ok_or(Error::Unbalanced)?;
+        let window = self.windows.get(self.opened).cloned();
+        let window = window.ok_or(Error::Unbalanced)?;
+        self.opened += 1;
         let filtered = group.filter.is_some();
         if filtered && window.frame.width().max(window.frame.height()) > MAX_SIDE as usize {
             return Err(Error::Size);
@@ -1160,12 +1338,8 @@ impl<'a> Executor<'a> {
                 };
                 // They hold the effect's, so at least one.
                 let bounds = pixels.intersect(&around);
-                let (left, limit) = (self.left(), self.fill_limit);
                 let effect = window.effect;
-                let work =
-                    self.raster
-                        .rasterize(shape, bounds, effect, left, limit, self.draws())?;
-                self.spend(work)?;
+                self.rasterize(shape, bounds, effect)?;
                 let mut cover = self.plane(effect)?;
                 for (y, row) in cover.rows_mut() {
                     row.copy_from_slice(self.raster.cover.span(y, effect.x0, effect.x1));
@@ -1284,10 +1458,10 @@ fn encode_byte(value: f32) -> u8 {
     encode_thresholds().partition_point(|&t| t <= value) as u8
 }
 
-/// Premultiplied layer pixels in `space` as atlas-encoded RGBA8, NaN as
-/// 0. O(p) for p pixels.
-fn encode(pixels: &[[f32; 4]], space: Space) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixels.len() * 4);
+/// Appends premultiplied layer pixels in `space` to `out` as atlas-encoded
+/// RGBA8, NaN as 0. O(p) for p pixels.
+fn encode(pixels: &[[f32; 4]], space: Space, out: &mut Vec<u8>) {
+    out.reserve(pixels.len() * 4);
     for &[r, g, b, a] in pixels {
         let a = fraction(a);
         let color = [r, g, b].map(|c| match space {
@@ -1295,8 +1469,7 @@ fn encode(pixels: &[[f32; 4]], space: Space) -> Vec<u8> {
             Space::Srgb if a > 0.0 => srgb_decode(f64::from(fraction(c / a))) as f32 * a,
             Space::Srgb => 0.0,
         });
-        out.extend(color.map(encode_byte));
-        out.push((a * 255.0).round() as u8);
+        let [r, g, b] = color.map(encode_byte);
+        out.extend_from_slice(&[r, g, b, (a * 255.0).round() as u8]);
     }
-    out
 }

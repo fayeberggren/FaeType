@@ -1812,7 +1812,7 @@ One draw still takes what its limits allow before the strain can act:
 - Grid fitting's work. Under `Mode::Light` a glyph of 84.000 points that costs
   2,4 × 10⁷ instructions unfitted at 16 px costs 5,4 × 10⁷.
 - Rasters past 4.096 px.
-- Pictures from 1.022 px, where real ones reach 0,63 of their limit.
+- Pictures from 1.022 px, where the heaviest real ones pass their limit.
 - The scaling of a colour bitmap.
 
 **What real fonts do.** No real font measured moves a strain from 0, whatever
@@ -1865,8 +1865,8 @@ work fits it:
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,6 | 8,5 | 10,4 |
-| SVG picture | 90,3 | 53,0 | 28,2 | 16,9 | 15,3 | 29,1 | 9,9 |
+| Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,6 | 8,5 | 2,9 |
+| SVG picture | 90,3 | 53,0 | 28,2 | 16,9 | 15,3 | 29,1 | 1,3 |
 
 | Row | What was drawn |
 |---|---|
@@ -1885,8 +1885,13 @@ work fits it:
   stroke around the whole picture counts the cells of the tiles its sides
   cross, 9.344.352 at 4.096 px. Its bands would resolve every cell of its
   bounds, 266.379.648. Against the picture's 2³⁰ there, its margin is 114,9.
-- **Pictures** that the 64 MiB layer memory abandons, all of them past 1.024 px,
-  are not measured.
+- **Pictures** past 1.022 px share the limit of 2³⁰, which the heaviest come
+  near. Glyphs 2636 of Noto Color Emoji and 2461 of color-fonts' noto CFF build
+  take 787 million at 2.560 px, and pass it at 3.072 and 3.584. One of resvg's
+  documents passes it at 4.096 px.
+- **Pictures not measured** are past 4.096 px a side, or do not fit the
+  [layer memory](#limits-of-a-picture) in 64 parts: no glyph's, and, of 1.776
+  documents, one at 2.048 px and 32 at 4.096, 30 of them with wide blurs.
 
 ### GPU executor
 
@@ -2461,7 +2466,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 |---|---|
 | Group depth | 64 |
 | One group layer | The 4.096 × 4.096 pixels of [Codecs](codecs.md) |
-| Memory of the layers and images alive at once | 64 MiB. It counts the group layers, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels; their clips' coverage at a byte a pixel; and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 |
+| Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels; their clips' coverage at a byte a pixel; and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096. Of the surface that a pattern's tile or a filtered image draws on, it counts what passes the s² pixels that the picture's own may take: only one exists at a time, before the picture's |
 | Pixel operations | 2²² + 2¹⁰ s², and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area, in whole pixels rounded up |
 | Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
 | Compiled COLR glyph | 16 MiB of ops, outline commands, flattened points, and colour stops |
@@ -2479,11 +2484,35 @@ transparent past them, so the picture is the one that layers over all of it
 would give. A layer takes its memory with the first operation that draws into it
 and frees it with its composite.
 
+**Parts.** A picture whose layers would pass the memory draws in parts, one after
+another: its upper and lower half, each halved again while it does not fit, or
+while a filter reads more than 4.096 of its rows. The pixels that each layer
+will hold tell what a part takes, so one that does not fit is halved before it
+draws. The parts give the picture that drawing it whole would, bit for bit, but
+where a filter region is cut (below), whose cut follows the part.
+
+- Each part reads all the operations and walks every line again. It resolves,
+  shades, and composites only its own rows, and the rows that a blur reads
+  around them.
+- Each halving counts, for both halves, 64 pixel operations for each operation
+  and filter primitive, and one for each point, gradient stop, and filter input.
+- A picture that does not fit in 64 parts is abandoned, such as one whose images
+  take 64 MiB by themselves, or whose blur is so wide that the rows around a
+  part take them.
+
+| Real pictures past the memory | Most parts | Work, against drawing whole |
+|---|---|---|
+| COLR glyphs up to 1.600 px | 2 | 1,01 times on average, 1,06 at most |
+| COLR glyphs up to 4.096 px | 16 | 1,01 times on average, 1,10 at most |
+| resvg's documents up to 2.048 px | 6 | 1,04 times on average, 1,98 at most |
+| resvg's documents up to 4.096 px | 30 | 1,10 times on average, 3,87 at most |
+
 **Filter regions** may have any size. A filter runs over its whole region up to
 4 s² pixels, 838.860 pixels, and 4.096 px a side. A larger region is cut to the
 part that the picture's pixels come from: those pixels, moved by the filter's
-offsets and widened by the reach of its blurs. This part too is at most 4.096 px
-a side. A cut filter gives what the whole one would, but for rounding:
+offsets and widened by the reach of its blurs. Where that is higher than
+4.096 px the picture draws in parts, and where it is wider it is abandoned. A
+cut filter gives what the whole one would, but for rounding:
 
 - The coverage of an edge that crosses the cut may round to another step.
 - The `f64` sums of a blur may differ in their last bits. For a recursive blur
@@ -2491,11 +2520,12 @@ a side. A cut filter gives what the whole one would, but for rounding:
 - A later primitive that divides by the alpha, such as a colour matrix, can turn
   either into another colour, in pixels that are all but transparent before it.
 
-**A part of a picture**, such as a tile, has the limits of its own size, so that
-the parts together stay within a fixed multiple of the whole's work. Wide blurs
-read far around a small part, which can then pass its limit where the whole
-picture draws. With blurs of σ 31, 61, and 92 px merged in a picture of
-1.024 px, 52 of its 256 tiles of 64 px do, and none of its tiles of 128 px.
+**A tile**, a piece of a picture that the caller draws by itself, has the limits
+of its own size, so that the tiles together stay within a fixed multiple of the
+whole's work. Wide blurs read far around a small tile, which can then pass its
+limit where the whole picture draws. With blurs of σ 31, 61, and 92 px merged in
+a picture of 1.024 px, 52 of its 256 tiles of 64 px do, and none of its tiles of
+128 px.
 
 **Pixel operations** count the parts below, a fill's coverage before it
 rasterises:
