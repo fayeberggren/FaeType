@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::*;
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::shaper::work::Work;
-use crate::shaper::{Checked, Part, Recipe, Setting, hidden};
+use crate::shaper::{Checked, Part, Recipe, Rewrite, Setting, hidden, script};
 use crate::tables::Tag;
 use crate::tables::tests::{Bytes, sfnt};
 use crate::unicode::normalize::{Form, normalize};
@@ -29,8 +29,7 @@ pub fn text(codes: &str) -> String {
 /// A font and what a run asks of it.
 pub struct Reading {
     face: FaceInstance,
-    /// The character of each glyph from 1 on. Its advance is ten times its
-    /// number.
+    /// The character of each glyph from 1 on.
     glyphs: Vec<char>,
     pub recipe: Recipe,
     /// Whether `GDEF` counts.
@@ -40,10 +39,11 @@ pub struct Reading {
     around: [&'static str; 2],
 }
 
-/// A font of `em` units whose glyphs advance ten times their number. `forms`
-/// are lines of a character, a selector and the character whose glyph they
-/// have, or none for a default one. `marks` have the class of a mark in `GDEF`,
-/// and all others none; without `marks` there is no `GDEF`.
+/// A font of `em` units whose glyphs advance ten times their number, but that of
+/// U+302F by nothing. `forms` are lines of a character, a selector and the
+/// character whose glyph they have, or none for a default one. `marks` have the
+/// class of a mark in `GDEF`, and all others none; without `marks` there is no
+/// `GDEF`.
 fn font(em: u16, glyphs: &BTreeMap<char, u16>, forms: &str, marks: &str) -> Vec<u8> {
     let glyph = |character: char| glyphs[&character];
     let mut head = Bytes::default();
@@ -59,7 +59,8 @@ fn font(em: u16, glyphs: &BTreeMap<char, u16>, forms: &str, marks: &str) -> Vec<
     hhea.u32(0x10000).bytes(&[0; 30]).u16(count);
     maxp.u32(0x5000).u16(count);
     for number in 0..count {
-        hmtx.u16(10 * number).u16(0);
+        let is_narrow = glyphs.get(&'\u{302F}') == Some(&number);
+        hmtx.u16(if is_narrow { 0 } else { 10 * number }).u16(0);
     }
 
     let (mut groups, count) = (Bytes::default(), glyphs.len() as u32);
@@ -190,7 +191,7 @@ impl Reading {
     }
 
     /// The run asked for against its script.
-    fn turned(mut self) -> Reading {
+    pub fn turned(mut self) -> Reading {
         self.direction = match self.recipe.shaped {
             Direction::LeftToRight => Direction::RightToLeft,
             Direction::RightToLeft => Direction::LeftToRight,
@@ -906,7 +907,10 @@ fn a_script_puts_other_characters_in_the_place_of_a_letters() {
     let rewriting = || {
         Reading::new(Shaper::Thai, "61 62 63 E1 301 200D").part(|part| {
             part.goes_on = |character| character == 'c';
-            part.rewrite = Some(rewrite);
+            part.rewrite = Some(Rewrite {
+                alone: |_| true,
+                letter: rewrite,
+            });
         })
     };
     // The general rules take what it puts there, and characters that share a
@@ -915,7 +919,7 @@ fn a_script_puts_other_characters_in_the_place_of_a_letters() {
         "61: 62=0 61=0
          61 301: 62=0 E1=0
          61 63: 62=0 61=0 63=0
-         61 63 200D 61: 62=0 61=0 63=0 62=0 200D=0 62=3 61=3",
+         61 63 200D 200D 61: 62=0 61=0 63=0 62=0 200D=0 62=0 200D=0 62=4 61=4",
     );
     rewriting()
         .turned()
@@ -960,7 +964,8 @@ const ODD: &str = "20 28 41 61 62 C5 E1 E2 A0 1EA5 212B 226E 300..304 308 316 32
                    34F 5B0 5B4 5B7 5B8 5BC 5BD 5C1 5D0 5E9 622 623 627 628 64E 651 653..655 6DC 8D3 \
                    915 928 929 930 931 93C 94D 958 9AF 9BC 9DC B94 F39 F71..F75 FC6 1025 1026 102E \
                    1780 17BE 17C4 1A60 1B05 1B06 1B35 2000 2003 2011 200B 200C 200D 2764 1F3FB 1F1E6 \
-                   1F1E7 AC00 AC01 1160 180B E0041 E0100 FE00 FE00 FB2A FB2E FFA0 1D15E 1D165";
+                   1F1E7 AC00 AC01 1160 180B E0041 E0100 FE00 FE00 FB2A FB2E FFA0 1D15E 1D165 1100 1161 \
+                   11A8 302E 302F E33 E38 E48";
 
 #[test]
 fn a_text_reads_as_its_letters_read_alone() {
@@ -1009,9 +1014,14 @@ fn any_text_gives_a_sound_row() {
     let mut drawn = Drawn(17);
     for shaper in SHAPERS {
         let mut readings = [
-            Reading::new(shaper, "61 301 915 93C 25CC"),
+            Reading::new(shaper, "61 301 915 93C 25CC AC00 1100 1161 302E"),
             Reading::new(shaper, ""),
         ];
+        for reading in &mut readings {
+            if shaper == Shaper::Hangul {
+                reading.recipe.part = &script::hangul::HANGUL;
+            }
+        }
         for turned in [false, true] {
             for round in 0..1000 {
                 let any = |drawn: &mut Drawn| char::from_u32(drawn.below(0x11_0000) as u32);

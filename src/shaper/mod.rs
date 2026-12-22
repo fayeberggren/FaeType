@@ -445,9 +445,8 @@ struct Part {
     /// Whether a character goes on from the letter before it, beside those that
     /// do in every script.
     goes_on: fn(char) -> bool,
-    /// Puts other characters in the place of a letter's, before the general
-    /// rules: records without a glyph.
-    rewrite: Option<fn(&mut Job, &mut Vec<Record>)>,
+    /// How it writes letters anew, if it does.
+    rewrite: Option<Rewrite>,
     /// How its syllables are cut, if it has any.
     automaton: Option<&'static Automaton>,
     /// What it does to the whole row behind the cut and before every lookup:
@@ -457,6 +456,15 @@ struct Part {
     /// of [`Job::placed`] then stand in the order of the page with their clusters
     /// and flags, and the row has their records in the same order.
     last: Option<Step>,
+}
+
+/// Puts other characters in the place of a letter's, before the general rules.
+struct Rewrite {
+    /// Whether a character that the font has, and that is a letter by itself,
+    /// may still not stay as it is.
+    alone: fn(char) -> bool,
+    /// Rewrites a letter: records without a glyph.
+    letter: fn(&mut Job, &mut Vec<Record>),
 }
 
 /// Features whose lookups run together, and what the script does then.

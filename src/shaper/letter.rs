@@ -1,9 +1,8 @@
 //! From the characters of a letter to its records (`run.md`, Characters to
-//! glyphs; `shaping.md`, Step 1): the font's own forms with variation
-//! selectors, splitting, the order of marks, joining again, spaces that the
-//! font lacks, and what is hidden. A letter is a character with the marks
-//! behind it, and more where its script says so. Its records depend on nothing
-//! but its own.
+//! glyphs): the font's own forms with variation selectors, splitting, the order
+//! of marks, joining again, spaces that the font lacks, and what is hidden. A
+//! letter is a character with the marks behind it, and more where its script
+//! says so. Its records depend on nothing but its own.
 
 use super::{Job, Recipe, Record, Shaper, hidden, history};
 use crate::face::{Advances, Face, Scratch};
@@ -23,8 +22,7 @@ pub(super) struct Maker<'a> {
     rules: Rules,
 }
 
-/// What the shapers have each in their own way (`shaping.md`, Some shapers
-/// differ).
+/// What the shapers have each in their own way (`run.md`, Characters to glyphs).
 struct Rules {
     /// Whether a character that the font has stays whole: one without marks,
     /// and one of a letter with marks.
@@ -171,7 +169,7 @@ const ORDER: &[u8] = &[
     202, 214, 216, 218, 220, 222, 224, 226, 228, 230, 232, 233, 234, 240, LAST,
 ];
 
-fn rank(character: char) -> u8 {
+pub(super) fn rank(character: char) -> u8 {
     let class = match character {
         '\u{F39}' => FIRST_OF_TIBETAN,
         '\u{FC6}' | '\u{1A60}' => LAST,
@@ -267,9 +265,14 @@ impl<'a> Maker<'a> {
         }
         joins |= self.join(letter);
         if joins {
+            // The marks that begin the text have the lowest cluster, and the
+            // characters that they stand behind the last of the others.
             let lowest = characters.iter().map(|record| record.cluster).min();
-            for record in &mut *letter {
-                record.fall(lowest.unwrap_or(0), 0);
+            let lowest = lowest.unwrap_or(0);
+            let others = characters.iter().map(|record| record.cluster);
+            if let Some(last) = others.rev().find(|&cluster| cluster != lowest) {
+                let joined = letter.iter_mut().filter(|record| record.cluster == last);
+                joined.for_each(|record| record.fall(lowest, 0));
             }
         }
         for record in letter {
@@ -437,7 +440,7 @@ pub(super) fn is_mark(character: char) -> bool {
 }
 
 /// A variation selector, but for the Mongolian ones.
-fn is_selector(character: char) -> bool {
+pub(super) fn is_selector(character: char) -> bool {
     matches!(character, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 

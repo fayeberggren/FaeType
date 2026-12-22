@@ -2,7 +2,7 @@
 //! (`run.md`, First clusters to Default ignorables). Here a run becomes
 //! letters, in the order that it is shaped in; `letter.rs` makes each one.
 
-use super::letter::{Maker, is_mark};
+use super::letter::{Maker, is_mark, rank};
 use super::{CONTEXT, Direction, Job, Recipe, Record, Run, Shaper, hidden, history};
 use crate::unicode::props::{self, GraphemeBreak};
 use vowel_signs::SEQUENCES;
@@ -12,7 +12,7 @@ use vowel_signs::SEQUENCES;
 mod vowel_signs;
 
 /// The dotted circle, a character like any other here.
-const CIRCLE: char = '\u{25CC}';
+pub(super) const CIRCLE: char = '\u{25CC}';
 const ZWJ: char = '\u{200D}';
 const ZWNJ: char = '\u{200C}';
 
@@ -98,7 +98,7 @@ fn hidden_as(character: char) -> u8 {
 }
 
 /// A dotted circle in the cluster of `record`.
-fn circle(record: Record) -> Record {
+pub(super) fn circle(record: Record) -> Record {
     Record {
         character: CIRCLE,
         hidden: 0,
@@ -151,7 +151,7 @@ fn imitated(before: [char; 2], last: char) -> Option<usize> {
 }
 
 /// Says that a break among `characters` is unsafe. O(characters).
-fn flag(characters: &mut [Record]) {
+pub(super) fn flag(characters: &mut [Record]) {
     let lowest = characters.iter().map(|record| record.cluster).min();
     for record in characters {
         if Some(record.cluster) > lowest {
@@ -179,11 +179,14 @@ fn mirror(job: &Job, characters: &mut [Record]) {
 fn letters(job: &mut Job, characters: &mut [Record]) {
     job.row.reserve(characters.len());
     let maker = Maker::new(job);
-    let (mut fell, mut buffers) = ((0, 0), Default::default());
+    let rewrite = job.recipe.part.rewrite.as_ref();
+    let (mut fell, mut buffers) = ((u32::MAX, 0), Default::default());
     for letter in characters.chunk_by_mut(|_, next| next.rank != 0) {
-        // Most characters are a letter by themselves, and stay as they are.
+        // Most characters are a letter and a cluster by themselves, and stay as
+        // they are.
         if let [only] = letter
-            && job.recipe.part.rewrite.is_none()
+            && only.cluster != fell.0
+            && !rewrite.is_some_and(|rewrite| (rewrite.alone)(only.character))
             && maker.alone(only, job.scratch)
         {
             job.row.push(*only);
@@ -207,30 +210,40 @@ fn put(
 ) -> (u32, u32) {
     letter.clear();
     letter.extend_from_slice(characters);
+    let behind = characters[characters.len() - 1].cluster;
     for record in &mut *letter {
         if record.cluster == fell.0 {
             record.fall(fell.1, 0);
         }
     }
-    let ends = [letter[0].cluster, letter[letter.len() - 1].cluster];
-    if let Some(rewrite) = job.recipe.part.rewrite {
-        rewrite(job, letter);
+    let before = letter[0].cluster;
+    if let Some(rewrite) = &job.recipe.part.rewrite {
+        (rewrite.letter)(job, letter);
     }
     maker.make(letter, made, job.scratch);
     let place = job.row.len();
     for &record in &*made {
         job.row.push(record);
     }
-    let (Some(first), Some(last)) = (made.first(), made.last()) else {
+    let Some(first) = made.first() else {
         return fell;
     };
     // What shares the cluster of an end falls with it (C1). In a turned run that
     // can go on from letter to letter, until the work is spent.
-    let shares = place > 0 && job.row[place - 1].cluster == ends[0];
-    if first.cluster < ends[0] && shares && !job.work.spent() {
+    let shares = place > 0 && job.row[place - 1].cluster == before;
+    if first.cluster < before && shares && !job.work.spent() {
         job.row.one_cluster(place - 1..place + 1);
     }
-    (ends[1], last.cluster)
+    // A tone mark that has gone before its syllable sorts with the marks there.
+    let (rank_of_first, row) = (rank(first.character), &mut job.row);
+    if rank_of_first != 0 {
+        let marks = (0..place).rev().map(|at| rank(row[at].character));
+        let crossed = marks.take_while(|&rank| rank > rank_of_first).count();
+        if crossed > 0 {
+            row.rotate(place - crossed..place + 1, crossed);
+        }
+    }
+    (behind, job.row[job.row.len() - 1].cluster)
 }
 
 /// The characters before a run that its glyphs can depend on, the nearest

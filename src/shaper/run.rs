@@ -11,6 +11,7 @@ use super::kern::kern;
 use super::position::{place, settle};
 use super::read::read;
 use super::recipe::{DEFAULT, HEBREW, Question, records, shaped};
+use super::script::hangul::HANGUL;
 use super::walk::{substitutions, walk};
 use super::work::Work;
 use super::{Checked, Direction, Feature, Job, Part, Recipe, Run, ShapedGlyph, Shaper, history};
@@ -119,7 +120,7 @@ fn part_of(shaper: Shaper) -> &'static Part {
     match shaper {
         Shaper::Default => &DEFAULT,
         Shaper::Arabic => &DEFAULT,
-        Shaper::Hangul => &DEFAULT,
+        Shaper::Hangul => &HANGUL,
         Shaper::Hebrew => &HEBREW,
         Shaper::Indic => &DEFAULT,
         Shaper::Khmer => &DEFAULT,
