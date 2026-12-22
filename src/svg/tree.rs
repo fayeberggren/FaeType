@@ -91,6 +91,7 @@ impl Tree {
             reader: Reader::new(opentype),
             scope: Scope::default(),
             open: Vec::new(),
+            declared: Declarations::default(),
         };
         loop {
             match xml.event().map_err(Error::Xml)? {
@@ -192,6 +193,8 @@ struct Builder<'a> {
     /// The open elements, innermost last: each with the declarations in scope
     /// outside it, or `None` for one that is skipped or inside such a one.
     open: Vec<Option<(usize, usize)>>,
+    /// The properties of an element as they are read, empty between two.
+    declared: Declarations,
 }
 
 impl<'a> Builder<'a> {
@@ -259,7 +262,8 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
-        let node = node(attributes, kind, parent, href, &mut self.reader);
+        let (reader, declared) = (&mut self.reader, &mut self.declared);
+        let node = node(attributes, kind, parent, href, reader, declared);
         self.nodes.push(node);
         Ok(Some(index))
     }
@@ -278,15 +282,16 @@ impl<'a> Builder<'a> {
 }
 
 /// The node of an element of `attributes` and kind `kind`, under `parent`,
-/// without children. O(l) expected for l attribute bytes.
+/// without children, its properties read into the empty `declared`, which it
+/// leaves so. O(l) expected for l attribute bytes.
 fn node(
     attributes: &[Attribute],
     kind: Kind,
     parent: Option<usize>,
     href: Option<&str>,
     reader: &mut Reader,
+    declared: &mut Declarations,
 ) -> Node {
-    let mut declared = Declarations::default();
     // A viewport clips its overflow unless it says otherwise, but for the
     // root's (SVG 2, "User Agent Stylesheet").
     if let Kind::Svg(_) | Kind::Symbol(_) | Kind::Image(_) | Kind::Pattern(_) = kind
@@ -314,7 +319,7 @@ fn node(
         end: 0,
         href: href.and_then(style::href).map(|id| reader.ids.id(id)),
         transform: transform.unwrap_or(IDENTITY),
-        style: declared.0.into(),
+        style: declared.0.drain(..).collect(),
     }
 }
 
