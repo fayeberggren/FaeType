@@ -29,11 +29,6 @@ impl<T: Copy + Default> Row<'_, T> {
 }
 
 impl<T: Copy + Default> Plane<T> {
-    /// A plane without a window, zero everywhere.
-    pub fn empty() -> Plane<T> {
-        Plane::new(Bounds::EMPTY)
-    }
-
     /// Zeros over `window`. O(p) for its p pixels.
     pub fn new(window: Bounds) -> Plane<T> {
         Plane {
@@ -48,6 +43,14 @@ impl<T: Copy + Default> Plane<T> {
             window,
             values: Vec::new(),
         }
+    }
+
+    /// Makes it zeros over `window`, in the memory it has. O(p) for its p
+    /// pixels.
+    pub fn reset(&mut self, window: Bounds) {
+        self.window = window;
+        self.values.clear();
+        self.values.resize(window.area() as usize, T::default());
     }
 
     pub fn window(&self) -> Bounds {

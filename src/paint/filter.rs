@@ -581,14 +581,14 @@ impl Executor<'_> {
         };
         if filter.primitives.is_empty() {
             self.release(source.plane.bytes());
-            return Ok(Plane::empty());
+            return Ok(Plane::default());
         }
         let mut images = Images::new(source, filter, frame);
         for (index, primitive) in filter.primitives.iter().enumerate() {
             let target = spans.results[index];
             let mut image = if target.is_empty() {
                 Image {
-                    plane: Plane::empty(),
+                    plane: Plane::default(),
                     space: primitive.space,
                 }
             } else {
@@ -755,7 +755,7 @@ impl Executor<'_> {
                 }
             }
             Kind::Transparent => Image {
-                plane: Plane::empty(),
+                plane: Plane::default(),
                 space,
             },
         })

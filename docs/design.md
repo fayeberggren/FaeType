@@ -1865,8 +1865,8 @@ work fits it:
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,6 | 8,5 | 10,2 |
-| SVG picture | 90,3 | 53,0 | 28,2 | 16,9 | 15,3 | 28,9 | 9,9 |
+| Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,6 | 8,5 | 10,4 |
+| SVG picture | 90,3 | 53,0 | 28,2 | 16,9 | 15,3 | 29,1 | 9,9 |
 
 | Row | What was drawn |
 |---|---|
@@ -2502,7 +2502,7 @@ rasterises:
 
 - each pixel of the picture's own surface, charged first;
 - pixels filled, and layers cleared or composited;
-- raster cells resolved;
+- raster cells resolved, of the rows of a shape that its layer holds;
 - 8 for each cell that a coverage line's walk crosses;
 - 8 for each line that each band of coverage rows after the first sets up, or,
   where the coverage fills as sparse strips, for each tile row that a line

@@ -1108,13 +1108,13 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     let shape = zigzag(40_000);
     let bounds = shape.pixels().intersect(&extent);
     assert_eq!(
-        rasterizer.rasterize(&shape, bounds, MAX_WORK, max_fill_work(16.0), true),
+        rasterizer.rasterize(&shape, bounds, bounds, MAX_WORK, max_fill_work(16.0), true),
         Err(Error::Fill)
     );
     assert!(rasterizer.lines.len() < 1000, "{}", rasterizer.lines.len());
-    assert!(rasterizer.cover.is_empty());
+    assert!(rasterizer.cover.values().is_empty());
     assert_eq!(
-        rasterizer.rasterize(&shape, bounds, 1 << 24, max_fill_work(4096.0), true),
+        rasterizer.rasterize(&shape, bounds, bounds, 1 << 24, max_fill_work(4096.0), true),
         Err(Error::Work)
     );
     // Counted alone, within the picture, it takes what walking it takes
@@ -1137,7 +1137,7 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     let shape = zigzag(400);
     let bounds = shape.pixels().intersect(&extent);
     assert!(matches!(
-        rasterizer.count(&shape, bounds, banded),
+        rasterizer.count(&shape, bounds, &(0..1024), banded),
         Ok((work, Fill::Bands(_))) if work == banded
     ));
     // A picture-wide square, supersampled, fills as strips: the walks of
@@ -1287,19 +1287,66 @@ fn strips_cover_a_supersampled_fill_as_its_bands_do() {
         for extent in extents {
             let bounds = shape.pixels().intersect(&extent);
             assert!(!bounds.is_empty(), "{extent:?} covers part of {shape:?}");
-            let (_, fill) = rasterizer.count(shape, bounds, u64::MAX).unwrap();
+            let rows = 0..bounds.height();
+            let (_, fill) = rasterizer.count(shape, bounds, &rows, u64::MAX).unwrap();
             assert_eq!(fill, Fill::Strips, "{extent:?}");
-            rasterizer
-                .rasterize(shape, bounds, u64::MAX, u64::MAX, true)
-                .unwrap();
-            for band in [252, 13] {
-                assert!(
-                    rasterizer.cover == banded(shape, extent, band),
-                    "{extent:?}, bands of {band} rows"
-                );
+            let whole = banded(shape, extent, 252);
+            assert!(whole == banded(shape, extent, 13), "{extent:?}");
+            // All its rows, and some, as strips and, of a few, as bands.
+            for (from, to) in [(0, 0), (0, 200), (7, 133), (130, 5), (90, 91)] {
+                let drawn = Bounds {
+                    y0: bounds.y0 + from,
+                    y1: bounds.y1 - to,
+                    ..bounds
+                };
+                if drawn.is_empty() {
+                    continue;
+                }
+                rasterizer
+                    .rasterize(shape, bounds, drawn, u64::MAX, u64::MAX, true)
+                    .unwrap();
+                for y in drawn.y0..drawn.y1 {
+                    let row = &whole[(y - bounds.y0) as usize * bounds.width()..];
+                    assert!(
+                        rasterizer.cover.span(y, bounds.x0, bounds.x1) == &row[..bounds.width()],
+                        "{extent:?}, row {y} of {drawn:?}"
+                    );
+                }
             }
         }
     }
+}
+
+#[test]
+fn a_shape_resolves_only_the_rows_its_layer_holds() {
+    // A mask of 2 rows leaves a group's content 2 of its 64.
+    let (tall, mask) = (
+        rectangle(0.0, 0.0, 64.0, 64.0),
+        rectangle(0.0, 10.0, 64.0, 12.0),
+    );
+    let solid = |shape: &Shape| Op::Fill {
+        shape: Some(shape.clone()),
+        paint: Paint::Solid([1.0; 4]),
+    };
+    let ops = [
+        Op::Push(Group::new(Mode::SourceOver)),
+        solid(&tall),
+        Op::Mask(MaskKind::Alpha),
+        solid(&mask),
+        Op::Pop,
+    ];
+    let mut rasterizer = Rasterizer::default();
+    let mut cover = |shape: &Shape, rows| {
+        let count = rasterizer.count(shape, shape.pixels(), &rows, u64::MAX);
+        count.unwrap().0
+    };
+    // The surface, both coverages, and the 2 rows of both layers cleared
+    // and filled, then composited.
+    let shapes = cover(&tall, 10..12) + cover(&mask, 0..2);
+    assert_eq!(
+        work(&ops, area(64, 64), Space::Linear, SIZE, 0),
+        Ok(64 * 64 + shapes + 5 * 2 * 64)
+    );
 }
 
 #[test]
@@ -1337,7 +1384,10 @@ fn strips_take_no_more_memory_than_a_band_s_scratch() {
     let mut fill = |n| {
         let shape = saw(n);
         let bounds = shape.pixels().intersect(&extent);
-        rasterizer.count(&shape, bounds, u64::MAX).unwrap().1
+        rasterizer
+            .count(&shape, bounds, &(0..bounds.height()), u64::MAX)
+            .unwrap()
+            .1
     };
     assert_eq!(fill(25_000), Fill::Strips);
     assert!(matches!(fill(35_000), Fill::Bands(_)));
@@ -1354,7 +1404,7 @@ fn strips_take_no_more_memory_than_a_band_s_scratch() {
     shape.polygons.ends.push(points.len());
     let bounds = shape.pixels().intersect(&extent);
     assert!(matches!(
-        rasterizer.count(&shape, bounds, u64::MAX),
+        rasterizer.count(&shape, bounds, &(0..bounds.height()), u64::MAX),
         Ok((_, Fill::Bands(_)))
     ));
     assert!(

@@ -551,14 +551,21 @@ impl Tiling {
         }
     }
 
+    /// The work of gathering all its hits and drawing the strips of the tile
+    /// rows `rows` ([`Self::draw_rows`]): [`CROSSING`] for each hit, and the
+    /// cells of the strips' tiles. O(log s + r) for s strips, r of them in
+    /// those rows.
+    pub fn work(&self, rows: Range<u32>) -> u64 {
+        let tiles: u64 = within(&self.strips, &rows, |strip| strip.row)
+            .iter()
+            .map(|strip| u64::from(strip.tiles))
+            .sum();
+        CROSSING * self.count as u64 + tiles * resolve_work(TILE, TILE, self.supersample)
+    }
+
     /// Draws its strips and spans into `out`, the R8 coverage of the raster
     /// it was built for, its rows `stride` bytes apart from the raster's
-    /// top-left pixel: each strip through `cpu` as one job from its gap's
-    /// winding, clipped to the raster, and each span at full coverage. Where
-    /// a strip or span lies, `out` takes the coverage of filling the whole
-    /// raster as one job, bit for bit; the pixels between them, which the
-    /// path leaves uncovered, are left as they were, so a zeroed `out`
-    /// holds the whole raster's coverage. O(w + c + p) for w walks of its
+    /// top-left pixel ([`Self::draw_rows`]). O(w + c + p) for w walks of its
     /// strips, c cells they cross, and p pixels of their tiles and its
     /// spans.
     ///
@@ -567,7 +574,35 @@ impl Tiling {
     /// When `stride` is less than the raster's width, or `out` holds fewer
     /// rows than its height.
     pub fn draw(&self, cpu: &mut CpuRasterizer, out: &mut [u8], stride: usize) {
-        let (width, height) = (self.width as usize, self.height as usize);
+        self.draw_rows(0..self.height.div_ceil(TILE), cpu, out, stride);
+    }
+
+    /// Draws the strips and spans of the tile rows `rows` into `out`, the R8
+    /// coverage of the raster it was built for from their first pixel row,
+    /// its rows `stride` bytes apart: each strip through `cpu` as one job
+    /// from its gap's winding, clipped to the raster, and each span at full
+    /// coverage. Where a strip or span lies, `out` takes the coverage of
+    /// filling the whole raster as one job, bit for bit; the pixels between
+    /// them, which the path leaves uncovered, are left as they were, so a
+    /// zeroed `out` holds the coverage of those rows. O(log s + w + c + p)
+    /// for s strips and spans in all, and w walks of the rows' strips, c
+    /// cells they cross, and p pixels of their tiles and of the rows' spans.
+    ///
+    /// # Panics
+    ///
+    /// When `stride` is less than the raster's width, or `out` holds fewer
+    /// rows than the raster has there.
+    pub fn draw_rows(
+        &self,
+        rows: Range<u32>,
+        cpu: &mut CpuRasterizer,
+        out: &mut [u8],
+        stride: usize,
+    ) {
+        let tile = TILE as usize;
+        let width = self.width as usize;
+        let height = (self.height.min(rows.end.saturating_mul(TILE)) as usize)
+            .saturating_sub(rows.start as usize * tile);
         if width == 0 || height == 0 {
             return;
         }
@@ -575,9 +610,8 @@ impl Tiling {
             stride >= width && out.len() >= (height - 1) * stride + width,
             "a {width} × {height} raster takes rows of at least its width"
         );
-        let tile = TILE as usize;
         let mut tiles = Vec::new();
-        for strip in &self.strips {
+        for strip in within(&self.strips, &rows, |strip| strip.row) {
             let walks = &self.walks[strip.walks.start as usize..strip.walks.end as usize];
             let wide = (strip.tiles * TILE) as usize;
             tiles.clear();
@@ -592,21 +626,31 @@ impl Tiling {
                 &mut tiles,
                 wide,
             );
-            let (x, y) = (strip.column as usize * tile, strip.row as usize * tile);
+            let x = strip.column as usize * tile;
+            let y = (strip.row - rows.start) as usize * tile;
             let columns = wide.min(width - x);
             for row in 0..tile.min(height - y) {
                 out[(y + row) * stride + x..][..columns]
                     .copy_from_slice(&tiles[row * wide..][..columns]);
             }
         }
-        for span in &self.spans {
-            let (x, y) = (span.column as usize * tile, span.row as usize * tile);
+        for span in within(&self.spans, &rows, |span| span.row) {
+            let x = span.column as usize * tile;
+            let y = (span.row - rows.start) as usize * tile;
             let columns = (span.tiles as usize * tile).min(width - x);
             for row in y..(y + tile).min(height) {
                 out[row * stride + x..][..columns].fill(255);
             }
         }
     }
+}
+
+/// Those of `all`, in the order of the tile rows `row` gives them, that lie
+/// in the tile rows `rows`. O(log a) for a of them in all.
+fn within<'a, T>(all: &'a [T], rows: &Range<u32>, row: impl Fn(&T) -> u32) -> &'a [T] {
+    let from = all.partition_point(|one| row(one) < rows.start);
+    let to = all.partition_point(|one| row(one) < rows.end);
+    &all[from..to.max(from)]
 }
 
 /// The work of filling `lines`, in raster units from the corner of a
@@ -635,12 +679,7 @@ pub fn fill_work(
         return resolve_work(width, height, supersample);
     }
     tiling.build(lines, width, height, supersample, rule);
-    let tiles: u64 = tiling
-        .strips
-        .iter()
-        .map(|strip| u64::from(strip.tiles))
-        .sum();
-    CROSSING * tiling.count as u64 + tiles * resolve_work(TILE, TILE, supersample)
+    tiling.work(0..height.div_ceil(TILE))
 }
 
 /// A strip as [`Tiling::merge`] gathers it: its first and last dense keys

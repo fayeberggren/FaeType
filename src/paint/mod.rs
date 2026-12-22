@@ -44,6 +44,7 @@ mod tests;
 mod window;
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 pub use blend::Mode;
@@ -59,7 +60,7 @@ use crate::raster::{
     CROSSING, CpuRasterizer, FillRule, Line, Raster, RasterBatch, SCRATCH, SUPERSAMPLE, UNIT,
     line_work, push_line, resolve_work,
 };
-use crate::strips::{self, TILE, Tiling};
+use crate::strips::{TILE, Tiling};
 use gradient::Shader;
 use plane::Plane;
 use window::Window;
@@ -466,7 +467,7 @@ impl<'a> Layer<'a> {
         Layer {
             frame,
             window,
-            plane: Plane::empty(),
+            plane: Plane::default(),
             dirty: Bounds::EMPTY,
             role,
         }
@@ -500,23 +501,30 @@ struct Rasterizer {
     lines: Vec<Line>,
     beyond: Vec<Line>,
     tiling: Tiling,
-    /// The last coverage, its bounds' width a row.
-    cover: Vec<u8>,
+    /// The last coverage drawn.
+    cover: Plane<u8>,
 }
 
 impl Rasterizer {
     /// Makes the lines of `shape` within `bounds`, which are its pixels
     /// ([`Shape::pixels`]) in an extent, at least one, into `lines` and
-    /// counts the work rasterizing them takes, stopping once that passes
-    /// `limit`, with `Err` and the lines so far: [`line_work`] for its
-    /// lines, and in bands of rows that fit the path renderer's scratch,
-    /// the cells resolved and [`CROSSING`] for each line each band after
-    /// the first sets up; or, for a supersampled shape past an atlas entry
-    /// ([`MAX_ENTRY`]) a side, whichever counts less of that and its sparse
-    /// strips ([`Self::count_strips`]). The work, and how it fills. O(p +
-    /// min(l, limit)) for p points and l lines, and O(h + s) more for
-    /// strips, for h tile rows their lines cross and s strips and spans.
-    fn count(&mut self, shape: &Shape, bounds: Bounds, limit: u64) -> Result<(u64, Fill), ()> {
+    /// counts the work rasterizing its `rows`, some from the top of
+    /// `bounds`, takes, stopping once that passes `limit`, with `Err` and
+    /// the lines so far: [`line_work`] for its lines, and in bands of rows
+    /// that fit the path renderer's scratch, the cells resolved and
+    /// [`CROSSING`] for each line each band after the first sets up; or, for
+    /// a supersampled shape past an atlas entry ([`MAX_ENTRY`]) a side,
+    /// whichever counts less of that and its sparse strips
+    /// ([`Self::count_strips`]). The work, and how it fills. O(p + min(l,
+    /// limit)) for p points and l lines, and O(h + s) more for strips, for h
+    /// tile rows their lines cross and s strips and spans.
+    fn count(
+        &mut self,
+        shape: &Shape,
+        bounds: Bounds,
+        rows: &Range<usize>,
+        limit: u64,
+    ) -> Result<(u64, Fill), ()> {
         let factor = if shape.supersample {
             crate::raster::SUPERSAMPLE as i32
         } else {
@@ -543,11 +551,12 @@ impl Rasterizer {
         let band = ((SCRATCH as usize / 4) / words_per_row).clamp(1, height);
         if shape.supersample
             && width.max(height) > MAX_ENTRY as usize
-            && let Some(strips) = self.count_strips(shape, at, width, height, band, limit)?
+            && let Some(strips) =
+                self.count_strips(shape, at, [width, height], rows, band, limit)?
         {
             return Ok(strips);
         }
-        let mut work = resolve_work(width as u32, height as u32, shape.supersample);
+        let mut work = resolve_work(width as u32, rows.len() as u32, shape.supersample);
         self.lines.clear();
         if work > limit {
             return Err(());
@@ -575,7 +584,7 @@ impl Rasterizer {
                 }
             }
         }
-        let bands = height.div_ceil(band) as u64;
+        let bands = rows.len().div_ceil(band) as u64;
         work = work.saturating_add(CROSSING * self.lines.len() as u64 * (bands - 1));
         if work > limit {
             return Err(());
@@ -585,8 +594,8 @@ impl Rasterizer {
 
     /// [`Self::count`] of a supersampled shape, `at` placing its points in
     /// raster units from the corner of its bounds, `width` × `height`
-    /// pixels, its bands of `band` rows: the lesser count of its sparse
-    /// strips ([`strips::fill_work`]), with the walks of the lines they need
+    /// pixels, `rows` in bands of `band`: the lesser count of its sparse
+    /// strips ([`Tiling::work`]), with the walks of the lines they need
     /// beyond its bounds ([`clip_edge`]), and of its bands, which, once it
     /// tiles them, count [`CROSSING`] more for each hit the strips binned,
     /// and how it fills; `None` once its lines' walks pass `limit` or its
@@ -600,8 +609,8 @@ impl Rasterizer {
         &mut self,
         shape: &Shape,
         at: impl Fn([i32; 2]) -> [f64; 2],
-        width: usize,
-        height: usize,
+        [width, height]: [usize; 2],
+        rows: &Range<usize>,
         band: usize,
         limit: u64,
     ) -> Result<Option<(u64, Fill)>, ()> {
@@ -648,9 +657,9 @@ impl Rasterizer {
                 }
             }
         }
-        let bands = height.div_ceil(band) as u64;
+        let bands = rows.len().div_ceil(band) as u64;
         let mut banded = work
-            .saturating_add(resolve_work(width as u32, height as u32, true))
+            .saturating_add(resolve_work(width as u32, rows.len() as u32, true))
             .saturating_add(CROSSING * self.lines.len() as u64 * (bands - 1));
         // Strips where they may count less, as their walks and a hit for
         // each line within the tile rows do, and where gathering them, which
@@ -664,14 +673,9 @@ impl Rasterizer {
         if least < banded && (banded > limit || banded.saturating_add(gathering) <= limit) {
             let within = self.lines.len();
             self.lines.append(&mut self.beyond);
-            let strips = walks.saturating_add(strips::fill_work(
-                &self.lines,
-                width as u32,
-                height as u32,
-                true,
-                shape.rule,
-                &mut self.tiling,
-            ));
+            let (tiling, size) = (&mut self.tiling, [width, height].map(|side| side as u32));
+            tiling.build(&self.lines, size[0], size[1], true, shape.rule);
+            let strips = walks.saturating_add(tiling.work(tile_rows(rows)));
             // Tiled, bands too take gathering the strips' hits.
             banded = banded.saturating_add(CROSSING * self.tiling.hits() as u64);
             if strips < banded {
@@ -689,22 +693,25 @@ impl Rasterizer {
         Ok(Some((banded, Fill::Bands(band))))
     }
 
-    /// Rasterizes `shape` within `bounds`, its pixels in an extent, at
-    /// least one, into `cover`, returning the work it took
-    /// ([`Self::count`]), the work counted before any band runs:
-    /// [`Error::Fill`] past `fill_limit`, else [`Error::Work`] past `left`,
-    /// `cover` then unchanged, as it also is unless `draw` is set. In bands,
-    /// O(p + min(l × b + c + r, limit)) for p points, l lines, b bands of
-    /// rows that fit the path renderer's scratch, c cells crossed, r raster
-    /// pixels, and the lesser limit, all of which but the points it counts;
-    /// as strips, O(p + min(l + h + s + c + t, limit) + r) for h tile rows
-    /// the lines cross, s strips and spans, and t raster pixels of the
-    /// strips' tiles, all of which but the points and the r pixels it zeroes
-    /// it counts; O(p + min(l + h + s, limit)) unless `draw` is set.
+    /// Rasterizes the rows of `shape` that `drawn` holds within `bounds`,
+    /// its pixels in an extent, at least one, into `cover`, returning the
+    /// work it took ([`Self::count`]), the work counted before any band
+    /// runs: [`Error::Fill`] past `fill_limit`, else [`Error::Work`] past
+    /// `left`, `cover` then unchanged, as it is unless `draw` is set. Each
+    /// row is the one that rasterizing all of `bounds` gives.
+    ///
+    /// In bands, O(p + min(l × b + c + r, limit)) for p points, l lines, b
+    /// bands of rows that fit the path renderer's scratch, c cells crossed,
+    /// r raster pixels, and the lesser limit, all of which but the points it
+    /// counts; as strips, O(p + min(l + h + s + c + t, limit) + r) for h
+    /// tile rows the lines cross, s strips and spans, and t raster pixels of
+    /// the strips' tiles, all of which but the points and the r pixels it
+    /// zeroes it counts; O(p + min(l + h + s, limit)) unless `draw` is set.
     fn rasterize(
         &mut self,
         shape: &Shape,
         bounds: Bounds,
+        drawn: Bounds,
         left: u64,
         fill_limit: u64,
         draw: bool,
@@ -714,44 +721,66 @@ impl Rasterizer {
         } else {
             Error::Work
         };
+        let rows = (drawn.y0 - bounds.y0) as usize..(drawn.y1 - bounds.y0) as usize;
         let (work, fill) = self
-            .count(shape, bounds, left.min(fill_limit))
+            .count(shape, bounds, &rows, left.min(fill_limit))
             .map_err(|()| over)?;
         if !draw {
             return Ok(work);
         }
-        let factor = if shape.supersample {
-            crate::raster::SUPERSAMPLE as i32
-        } else {
-            1
-        };
         let (width, height) = (bounds.width(), bounds.height());
-        self.cover.clear();
-        self.cover.resize(width * height, 0);
+        // The rows of `bounds` it covers: strips take whole tile rows.
+        let tiles = tile_rows(&rows);
+        let covered = match fill {
+            Fill::Strips => {
+                (tiles.start * TILE) as usize..((tiles.end * TILE) as usize).min(height)
+            }
+            Fill::Bands(_) => rows,
+        };
+        self.cover.reset(Bounds {
+            y0: bounds.y0 + covered.start as i32,
+            y1: bounds.y0 + covered.end as i32,
+            ..bounds
+        });
+        let cover = self.cover.values_mut();
         match fill {
             // The coverage of filling the bounds as one job, which the
             // zeroed cover keeps where neither a strip nor a span lies.
-            Fill::Strips => self.tiling.draw(&mut self.executor, &mut self.cover, width),
+            Fill::Strips => self
+                .tiling
+                .draw_rows(tiles, &mut self.executor, cover, width),
             Fill::Bands(band) => {
-                for top in (0..height).step_by(band) {
-                    let rows = band.min(height - top);
+                let factor = if shape.supersample {
+                    crate::raster::SUPERSAMPLE as i32
+                } else {
+                    1
+                };
+                for (top, cover) in covered
+                    .clone()
+                    .step_by(band)
+                    .zip(cover.chunks_mut(band * width))
+                {
                     self.batch.clear();
                     self.batch.push(
                         width as u32,
-                        rows as u32,
+                        (covered.end - top).min(band) as u32,
                         shape.rule,
                         shape.supersample,
                         0,
                         &self.lines,
                         [0, top as i32 * UNIT * factor],
                     );
-                    self.executor
-                        .job(&self.batch, 0, &mut self.cover[top * width..], width);
+                    self.executor.job(&self.batch, 0, cover, width);
                 }
             }
         }
         Ok(work)
     }
+}
+
+/// The tile rows that hold the pixel rows `rows`, at least one. O(1).
+fn tile_rows(rows: &Range<usize>) -> Range<u32> {
+    rows.start as u32 / TILE..(rows.end as u32).div_ceil(TILE)
 }
 
 /// The most fill work any fill or clip of `ops` takes, counted as the
@@ -778,7 +807,7 @@ pub fn fill_work(ops: &[Op], area: Raster) -> u64 {
         };
         let bounds = shape.pixels().intersect(&extent);
         if !bounds.is_empty()
-            && let Ok((work, _)) = rasterizer.count(shape, bounds, u64::MAX)
+            && let Ok((work, _)) = rasterizer.count(shape, bounds, &(0..bounds.height()), u64::MAX)
         {
             most = most.max(work);
         }
@@ -1073,7 +1102,7 @@ impl<'a> Executor<'a> {
             let (left, limit) = (self.left(), self.fill_limit);
             let work = self
                 .raster
-                .rasterize(shape, bounds, left, limit, self.draws())?;
+                .rasterize(shape, bounds, drawn, left, limit, self.draws())?;
             self.spend(work)?;
         }
         self.spend(drawn.area())?;
@@ -1083,10 +1112,7 @@ impl<'a> Executor<'a> {
         }
         let layer = self.layers.last_mut().expect("the root layer");
         for y in drawn.y0..drawn.y1 {
-            let cover = shape.map(|_| {
-                let row = (y - bounds.y0) as usize * bounds.width();
-                &self.raster.cover[row + (drawn.x0 - bounds.x0) as usize..]
-            });
+            let cover = shape.map(|_| self.raster.cover.span(y, drawn.x0, drawn.x1));
             let span = layer.plane.span_mut(y, drawn.x0, drawn.x1);
             for (i, (x, d)) in (drawn.x0..).zip(span).enumerate() {
                 let coverage = match cover {
@@ -1161,7 +1187,7 @@ impl<'a> Executor<'a> {
         }
         let clip = match &group.clip {
             None => None,
-            Some(_) if window.effect.is_empty() => Some(Plane::empty()),
+            Some(_) if window.effect.is_empty() => Some(Plane::default()),
             Some(shape) => {
                 // Coverage of at most MAX_SIDE² bytes, charged where it is
                 // kept.
@@ -1173,16 +1199,14 @@ impl<'a> Executor<'a> {
                 // They hold the effect's, so at least one.
                 let bounds = pixels.intersect(&around);
                 let (left, limit) = (self.left(), self.fill_limit);
-                let work = self
-                    .raster
-                    .rasterize(shape, bounds, left, limit, self.draws())?;
-                self.spend(work)?;
                 let effect = window.effect;
+                let work =
+                    self.raster
+                        .rasterize(shape, bounds, effect, left, limit, self.draws())?;
+                self.spend(work)?;
                 let mut cover = self.plane(effect)?;
                 for (y, row) in cover.rows_mut() {
-                    let from = (y - bounds.y0) as usize * bounds.width()
-                        + (effect.x0 - bounds.x0) as usize;
-                    row.copy_from_slice(&self.raster.cover[from..from + effect.width()]);
+                    row.copy_from_slice(self.raster.cover.span(y, effect.x0, effect.x1));
                 }
                 Some(cover)
             }
