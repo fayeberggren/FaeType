@@ -4,6 +4,7 @@
 // Nothing outside this folder calls it yet.
 #![allow(dead_code)]
 
+mod check;
 mod ledger;
 mod row;
 mod syllable;
@@ -322,8 +323,6 @@ struct Lookups {
     subtables: Vec<Subtable>,
     /// Whether a lookup is of type 3.
     has_type_3: bool,
-    /// Whether a device table asks for a size.
-    sized: bool,
 }
 
 impl Lookups {
@@ -333,7 +332,7 @@ impl Lookups {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Lookup {
     /// The type, for an extension the one that it leads to.
     kind: u8,

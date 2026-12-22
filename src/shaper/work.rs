@@ -28,7 +28,7 @@ impl Work {
     /// For the check of a table of `bytes`, each structure and array charged
     /// its bytes whenever the check reaches it.
     pub fn of_check(bytes: usize) -> Work {
-        Work::new(bytes, 20, 10_000)
+        Work::new(bytes, 44, 10_000)
     }
 
     fn new(size: usize, each: u64, more: u64) -> Work {
@@ -65,8 +65,7 @@ impl Work {
         self.left.get() == 0
     }
 
-    /// The sixteenths left, for tests of what a pass costs.
-    #[cfg(test)]
+    /// The sixteenths left.
     pub fn left(&self) -> u64 {
         self.left.get()
     }
@@ -101,9 +100,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_may_read_twenty_times_its_table() {
+    fn a_check_may_read_forty_four_times_its_table() {
         let work = Work::of_check(100);
-        assert!(work.charge(12_000));
+        assert!(work.charge(14_400));
         assert!(!work.charge(1));
     }
 }
