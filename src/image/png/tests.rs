@@ -111,13 +111,11 @@ fn undoes_each_filter() {
 }
 
 #[test]
-fn rounds_16_bit_samples_as_libpng_scales_them() {
-    // libpng's png_do_scale_16_to_8: the high byte, corrected.
+fn rounds_16_bit_samples_to_the_nearest_of_8_bits() {
+    // Sample depth rescaling (PNG, 13.12): sample × 255 / 65535, plus 1/2.
     for sample in 0..=u16::MAX {
-        let high = i32::from(sample >> 8);
-        let low = i32::from(sample & 0xff);
-        let libpng = high + (((low - high + 128) * 65535) >> 24);
-        assert_eq!(i32::from(scale_16(sample)), libpng, "{sample}");
+        let nearest = (2 * u32::from(sample) * 255 + 65535) / (2 * 65535);
+        assert_eq!(u32::from(scale_16(sample)), nearest, "{sample}");
     }
 }
 
