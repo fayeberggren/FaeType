@@ -3749,37 +3749,298 @@ fn watcher_never_reads_a_font() {
     assert_eq!(collection.family("Alpha").len(), 1);
 }
 
-/// Another thread makes the path to a missing font directory step by step
-/// while the watcher looks for its nearest existing ancestor and watches it.
+/// Makes `link`, or switches it, to point to `target`, as Nix and others
+/// switch a profile: by renaming a new link over it.
+fn switch(link: &Path, target: impl AsRef<Path>) {
+    let new = link.with_extension("new");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target, &new).unwrap();
+    fs::rename(new, link).unwrap();
+}
+
+/// A change anywhere on the way to a font is reported: to the font directory
+/// `up/share/fonts`, there or not, and to what a link in it points to.
+#[test]
+fn watcher_reports_changes_on_the_way_to_fonts() {
+    /// Makes files in the directory; what `change` returns is held open.
+    type Make = fn(&TempDir);
+    type Change = fn(&TempDir) -> Option<fs::File>;
+    fn at(root: &TempDir, path: &str) -> PathBuf {
+        root.path().join(path)
+    }
+    fn old(root: &TempDir, path: &str) {
+        root.write(path, font(&spec("Old", "o")));
+    }
+    fn new(root: &TempDir, path: &str) -> Option<fs::File> {
+        root.write(path, font(&spec("New", "n")));
+        None
+    }
+    let ways: [(&str, Make, Change); 12] = [
+        (
+            "the font directory, a link, is switched",
+            |root| {
+                old(root, "store/1/a.ttf");
+                new(root, "store/2/a.ttf");
+                switch(&at(root, "up/share/fonts"), at(root, "store/1"));
+            },
+            |root| {
+                switch(&at(root, "up/share/fonts"), at(root, "store/2"));
+                None
+            },
+        ),
+        (
+            "a link above it is switched",
+            |root| {
+                old(root, "store/1/fonts/a.ttf");
+                new(root, "store/2/fonts/a.ttf");
+                switch(&at(root, "up/share"), "../store/1");
+            },
+            |root| {
+                switch(&at(root, "up/share"), "../store/2");
+                None
+            },
+        ),
+        (
+            "a link a link above it goes through is switched",
+            |root| {
+                old(root, "store/1/fonts/a.ttf");
+                new(root, "store/2/fonts/a.ttf");
+                switch(&at(root, "store/current"), "1");
+                switch(&at(root, "up/share"), "../store/2/../current");
+            },
+            |root| {
+                switch(&at(root, "store/current"), "2");
+                None
+            },
+        ),
+        (
+            "the directory above it is replaced",
+            |root| old(root, "up/share/fonts/a.ttf"),
+            |root| {
+                fs::rename(at(root, "up/share"), at(root, "up/away")).unwrap();
+                new(root, "up/share/fonts/a.ttf")
+            },
+        ),
+        (
+            "it is missing, and a higher directory is replaced",
+            |root| fs::create_dir_all(at(root, "up/share")).unwrap(),
+            |root| {
+                fs::rename(at(root, "up"), at(root, "away")).unwrap();
+                new(root, "up/share/fonts/a.ttf")
+            },
+        ),
+        (
+            "it is empty, and replaced while something holds it open",
+            |root| fs::create_dir_all(at(root, "up/share/fonts")).unwrap(),
+            |root| {
+                let held = fs::File::open(at(root, "up/share/fonts")).unwrap();
+                fs::remove_dir(at(root, "up/share/fonts")).unwrap();
+                new(root, "up/share/fonts/a.ttf");
+                Some(held)
+            },
+        ),
+        (
+            "a directory in it is replaced while something holds it open",
+            |root| fs::create_dir_all(at(root, "up/share/fonts/sub")).unwrap(),
+            |root| {
+                let held = fs::File::open(at(root, "up/share/fonts/sub")).unwrap();
+                fs::remove_dir(at(root, "up/share/fonts/sub")).unwrap();
+                new(root, "up/share/fonts/sub/a.ttf");
+                Some(held)
+            },
+        ),
+        (
+            "the file of a link in it is written again",
+            |root| {
+                old(root, "build/a.ttf");
+                switch(&at(root, "up/share/fonts/a.ttf"), "../../../build/a.ttf");
+            },
+            |root| new(root, "build/a.ttf"),
+        ),
+        (
+            "the directory of a link in it is replaced",
+            |root| {
+                old(root, "build/fonts/a.ttf");
+                switch(&at(root, "up/share/fonts/link"), at(root, "build/fonts"));
+            },
+            |root| {
+                fs::rename(at(root, "build"), at(root, "away")).unwrap();
+                new(root, "build/fonts/a.ttf")
+            },
+        ),
+        (
+            "a link in it goes through one that is switched",
+            |root| {
+                old(root, "store/1/a.ttf");
+                new(root, "store/2/a.ttf");
+                switch(&at(root, "store/current"), "1");
+                switch(&at(root, "up/share/fonts/link"), at(root, "store/current"));
+            },
+            |root| {
+                switch(&at(root, "store/current"), "2");
+                None
+            },
+        ),
+        (
+            "what a link in it points to is made",
+            |root| switch(&at(root, "up/share/fonts/link"), at(root, "build/fonts")),
+            |root| new(root, "build/fonts/a.ttf"),
+        ),
+        (
+            "links in it point to themselves and to each other",
+            |root| {
+                for (link, target) in [("a", "a"), ("b", "c"), ("c", "b/c"), ("d", "../fonts/d/d")]
+                {
+                    switch(&at(root, &format!("up/share/fonts/{link}")), target);
+                }
+            },
+            |root| new(root, "up/share/fonts/a.ttf"),
+        ),
+    ];
+    for (what, make, change) in ways {
+        let root = TempDir::new("way");
+        make(&root);
+        let options = options_of(root.path().join("up/share"));
+        let collection = FontCollection::scan(options.clone());
+        let mut watcher = Watcher::new(&collection).unwrap();
+        let collection = settled(collection, &mut watcher);
+        assert_eq!(watcher.unwatched, 0, "{what}");
+        assert!(collection.family("New").is_empty(), "{what}");
+        // Entries on no way to a font, beside those that are.
+        for beside in ["other", "up/other", "up/other.d/fonts"] {
+            root.write(beside, "x");
+            fs::remove_file(root.path().join(beside)).unwrap();
+        }
+        assert!(!reported(&mut watcher), "{what}");
+        let held = change(&root);
+        let collection = settled(collection, &mut watcher);
+        drop(held);
+        assert_eq!(collection.family("New").len(), 1, "{what}");
+        assert!(collection.family("Old").is_empty(), "{what}");
+        assert_eq!(
+            collection.faces(),
+            FontCollection::scan(options).faces(),
+            "{what}"
+        );
+    }
+}
+
+/// A font directory in one that this process may enter but not list, and so
+/// not watch, is removed or renamed.
+#[test]
+fn watcher_reports_a_font_directory_gone_from_one_it_may_not_list() {
+    use std::os::unix::fs::PermissionsExt;
+    for renamed in [false, true] {
+        let root = TempDir::new("unlisted");
+        let share = root.path().join("share");
+        let fonts = share.join("fonts");
+        fs::create_dir_all(&fonts).unwrap();
+        let mode = |mode| fs::set_permissions(&share, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o311);
+        let collection = FontCollection::scan(options_of(share.clone()));
+        let mut watcher = Watcher::new(&collection).unwrap();
+        settled(collection, &mut watcher);
+        match renamed {
+            true => fs::rename(&fonts, root.path().join("away")).unwrap(),
+            false => fs::remove_dir(&fonts).unwrap(),
+        }
+        assert!(reported(&mut watcher), "renamed {renamed}");
+        mode(0o755);
+    }
+}
+
+/// A directory that a link points into becomes a font directory by another
+/// link, and a font added there after the scan is read as an event before the
+/// update makes the directory's events count.
+#[test]
+fn watcher_reports_a_change_read_before_its_directory_counted() {
+    let root = TempDir::new("before");
+    root.write("out/a.ttf", font(&spec("Alpha", "a")));
+    let fonts = root.path().join("share/fonts");
+    switch(&fonts.join("a.ttf"), "../../out/a.ttf");
+    let collection = FontCollection::scan(options_of(root.path().join("share")));
+    let mut watcher = Watcher::new(&collection).unwrap();
+    let collection = settled(collection, &mut watcher);
+    switch(&fonts.join("out"), "../../out");
+    assert!(reported(&mut watcher));
+    let collection = collection.rescan();
+    root.write("out/b.ttf", font(&spec("Beta", "b")));
+    assert!(!reported(&mut watcher));
+    watcher.update(&collection);
+    let collection = settled(collection, &mut watcher);
+    assert_eq!(collection.family("Beta").len(), 1);
+}
+
+/// Links whose texts go to and fro between two directories, each in its own
+/// way: the watcher looks at each directory on them once, and at the end of
+/// each.
+#[test]
+fn watcher_looks_at_each_directory_of_the_ways_once() {
+    thread_local! {
+        static LOOKS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let root = TempDir::new("to-and-fro");
+    let outs = ["one", "two"].map(|dir| root.path().join(dir));
+    for out in &outs {
+        fs::create_dir(out).unwrap();
+        fs::write(out.join("a.ttf"), font(&spec("Alpha", "a"))).unwrap();
+    }
+    let fonts = root.path().join("share/fonts");
+    for dir in ["share/fonts/a", "share/fonts/b"] {
+        fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    for link in 0..64 {
+        let steps = (0..600).map(|step| ["a/../", "b/../"][link >> (step % 6) & 1]);
+        let out = ["../../one/a.ttf", "../../two/a.ttf"][link % 2];
+        let target = steps.collect::<String>() + out;
+        std::os::unix::fs::symlink(target, fonts.join(format!("{link}.ttf"))).unwrap();
+    }
+    let collection = FontCollection::scan(options_of(root.path().join("share")));
+    assert_eq!(collection.faces().len(), 64);
+    watch::tests::LOOKED.set(Some(|path| {
+        LOOKS.with_borrow_mut(|looks| looks.push(path.to_owned()));
+    }));
+    let mut watcher = Watcher::new(&collection).unwrap();
+    watch::tests::LOOKED.set(None);
+    let mut looks = LOOKS.take();
+    looks.retain(|path| !path.ends_with("a.ttf"));
+    looks.sort();
+    // Those on the way to the font directory, its two, and the files'.
+    let mut directories: Vec<_> = fonts.ancestors().map(Path::to_owned).collect();
+    directories.retain(|path| path != Path::new("/"));
+    directories.extend([fonts.join("a"), fonts.join("b")]);
+    directories.extend(outs.clone());
+    directories.sort();
+    assert_eq!(looks, directories);
+    let mut collection = settled(collection, &mut watcher);
+    for (written, out) in outs.iter().enumerate() {
+        fs::write(out.join("a.ttf"), font(&spec("Beta", "b"))).unwrap();
+        collection = settled(collection, &mut watcher);
+        assert_eq!(collection.family("Beta").len(), 32 * (written + 1));
+    }
+}
+
+/// The path to a missing font directory is made just after the watcher found
+/// it absent, going there.
 #[test]
 fn watcher_finds_a_missing_font_directory_made_while_it_looks() {
-    use std::sync::atomic::AtomicBool;
-    for _ in 0..200 {
-        let root = TempDir::new("steps");
-        let share = root.path().join("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t");
-        let collection = FontCollection::scan(options_of(share.clone()));
-        let started = AtomicBool::new(false);
-        let mut watcher = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                started.store(true, Ordering::Release);
-                let mut path = root.path().to_owned();
-                for step in share.strip_prefix(root.path()).unwrap() {
-                    path.push(step);
-                    fs::create_dir(&path).unwrap();
-                }
-            });
-            while !started.load(Ordering::Acquire) {
-                std::hint::spin_loop();
-            }
-            Watcher::new(&collection).unwrap()
-        });
-        let collection = settled(collection, &mut watcher);
-        assert!(collection.faces().is_empty());
-        fs::create_dir(share.join("fonts")).unwrap();
-        fs::write(share.join("fonts/a.ttf"), font(&spec("Alpha", "a"))).unwrap();
-        let collection = settled(collection, &mut watcher);
-        assert_eq!(collection.faces().len(), 1);
-    }
+    let root = TempDir::new("steps");
+    let share = root.path().join("up/share");
+    let collection = FontCollection::scan(options_of(share.clone()));
+    watch::tests::LOOKED.set(Some(|path| {
+        if path.ends_with("up") && !path.exists() {
+            fs::create_dir_all(path.join("share")).unwrap();
+        }
+    }));
+    let mut watcher = Watcher::new(&collection).unwrap();
+    watch::tests::LOOKED.set(None);
+    assert!(share.exists());
+    let collection = settled(collection, &mut watcher);
+    assert!(collection.faces().is_empty());
+    fs::create_dir(share.join("fonts")).unwrap();
+    fs::write(share.join("fonts/a.ttf"), font(&spec("Alpha", "a"))).unwrap();
+    let collection = settled(collection, &mut watcher);
+    assert_eq!(collection.faces().len(), 1);
 }
 
 /// While another thread changes font directories at random, a caller that
@@ -3824,20 +4085,49 @@ fn watcher_misses_nothing_whatever_the_order_of_events() {
     }
 }
 
+/// Of changes made one at a time at random, each is reported by itself, with
+/// no later one to make up for it, and the reports end.
+#[test]
+fn watcher_reports_each_change_by_itself() {
+    for seed in 1..=8 {
+        let root = TempDir::new("each");
+        fs::create_dir(root.path().join("home")).unwrap();
+        let mut collection = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
+        let mut watcher = Watcher::new(&collection).unwrap();
+        let mut random = Random(seed);
+        for step in 0..150 {
+            change_at_random(&root, &mut random);
+            collection = settled(collection, &mut watcher);
+            let anew = scanned_anew(&root);
+            assert_eq!(collection.faces(), anew.faces(), "seed {seed}, step {step}");
+        }
+    }
+}
+
 /// Makes one of the changes a watcher reports under `root`: a font added,
-/// overwritten, or moved in, or a file or a whole directory removed or
-/// renamed, in or among three font directories.
+/// overwritten, moved in, or made unreadable or readable, a link to a file
+/// or a directory made or switched, or a file, a link, or a whole directory
+/// removed or renamed, in or among three font directories, and two others
+/// that links in those point to.
 fn change_at_random(root: &TempDir, random: &mut Random) {
-    let roots = ["fonts", "home/.fonts", "home/.local/share/fonts"];
-    let directories = ["", "/one", "/two", "/one/deep"];
-    let mut directory = || format!("{}{}", roots[random.below(3)], directories[random.below(4)]);
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let roots = [
+        "fonts",
+        "home/.fonts",
+        "home/.local/share/fonts",
+        "out/a",
+        "out/b",
+    ];
+    let directories = ["", "/one", "/two", "/one/deep", "/link"];
+    let mut directory = || format!("{}{}", roots[random.below(5)], directories[random.below(5)]);
     let (dir, other) = (directory(), directory());
     let name = ["a.ttf", "b.ttf", "c.ttf"][random.below(3)];
     let families = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
     let data = font(&spec(families[random.below(5)], "a"));
     let (dir, other) = (root.path().join(dir), root.path().join(other));
+    let target = ["out/a", "out/b", "out/a/one", "out/a/a.ttf", "out/b/b.ttf"][random.below(5)];
     // Each fails where what it needs is absent, as is its business.
-    let _ = match random.below(8) {
+    let _ = match random.below(11) {
         0..3 => fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(name), data)),
         3 => fs::remove_file(dir.join(name)),
         4 => fs::rename(dir.join(name), other.join("moved.ttf")),
@@ -3846,6 +4136,15 @@ fn change_at_random(root: &TempDir, random: &mut Random) {
             let outside = root.write("outside.ttf", data);
             fs::rename(outside, dir.join(name))
         }
-        _ => fs::remove_dir_all(&dir),
+        7 => fs::remove_dir_all(&dir),
+        8 => {
+            let _ = fs::remove_file(dir.join("link"));
+            symlink(root.path().join(target), dir.join("link"))
+        }
+        9 => fs::remove_file(dir.join("link")),
+        _ => {
+            let mode = fs::Permissions::from_mode([0o000, 0o644][random.below(2)]);
+            fs::set_permissions(dir.join(name), mode)
+        }
     };
 }

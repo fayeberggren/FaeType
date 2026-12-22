@@ -1245,15 +1245,19 @@ descriptor:
 
 - It covers every font directory and subdirectory, and adds a new directory
   when `IN_CREATE` or `IN_MOVED_TO` reports it.
-- A font directory that does not exist yet is watched through its nearest
-  existing ancestor.
+- It covers the way to each of them, and to what a link in one points to: every
+  directory passed from `/`, links followed, is watched for the entry that the
+  way takes. So a switched link, a renamed parent directory, and a font
+  directory that does not exist yet are seen. Events of other entries there, as
+  in a home directory, cause no rescan.
 - Nothing that changes after a scan began is lost. Once the directories of the
   scan are watched, they are walked again if any was not watched since before
   it, and a difference is reported as a change. That walk is on the caller's
   thread, so it reads no font: one modified too shortly before the scan to tell
   whether it changed since is reported as a change too.
-- Changes in a directory whose watch could not be added are still found by a
-  rescan.
+- A rescan still finds what inotify does not tell of: a change in a directory
+  whose watch could not be added, on another machine of a network file system,
+  or through a hard link elsewhere, and a file system mounted over a directory.
 
 ### Reading font files
 
@@ -3052,8 +3056,9 @@ FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's
 
 - **Discovery:** synthetic Fontconfig trees (includes, aliases, `selectfont`,
   and `match` edits for patterns and fonts), rescans after added, changed, and
-  removed files, changes in every gap between a scan and its watches, and two
-  processes that write the index cache at once, which the rename keeps whole.
+  removed files, changes in every gap between a scan and its watches and on the
+  way to every font, and two processes that write the index cache at once, which
+  the rename keeps whole.
 - **Shared cache:**
   - eight processes that publish the same strike at once leave a valid file,
     whose entries match private rasterisation bit for bit;
