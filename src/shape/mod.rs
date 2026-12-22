@@ -48,7 +48,7 @@ use crate::unicode::props::{self, GeneralCategory, Script};
 use accel::{GPOS, GSUB};
 use apply::{Context, State, Tables};
 pub use buffer::Direction;
-use buffer::{Buffer, GlyphInfo, UNSAFE_TO_BREAK, gprops, scratch, uflag};
+use buffer::{Buffer, GlyphInfo, RangeMask, UNSAFE_TO_BREAK, gprops, scratch, uflag};
 use fallback::ShapeFont;
 pub use plan::Feature;
 use plan::{Pause, Plan, PlanKey, Shaper, ZeroMarks};
@@ -552,7 +552,7 @@ fn rotate_chars(buffer: &mut Buffer, plan: &Plan, face: &crate::face::Face, targ
 }
 
 /// Sets the masks of fractions around U+2044, of the shaper, and of the
-/// user's ranged features. O(n × features).
+/// user's ranged features. O(n + f log f) for f features.
 fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature], run: &Run) {
     if buffer.scratch & scratch::HAS_FRACTION_SLASH != 0 && plan.has_frac {
         let (pre, post) = if buffer.direction.is_backward() {
@@ -606,10 +606,20 @@ fn setup_masks(buffer: &mut Buffer, plan: &Plan, features: &[Feature], run: &Run
         Shaper::Universal => universal::setup_masks(plan, buffer, before(), after()),
         _ => {}
     }
-    for feature in features.iter().filter(|f| !f.is_global()) {
-        let (mask, shift) = plan.range_mask(feature.tag);
-        buffer.set_masks(feature.value << shift, mask, feature.start, feature.end);
-    }
+    let ranges: Vec<RangeMask> = (features.iter())
+        .filter(|feature| !feature.is_global())
+        .map(|feature| {
+            let (mask, shift) = plan.range_mask(feature.tag);
+            RangeMask {
+                value: feature.value << shift,
+                mask,
+                start: feature.start,
+                end: feature.end,
+            }
+        })
+        .filter(|range| range.mask != 0)
+        .collect();
+    buffer.set_masks(&ranges);
 }
 
 /// Classes from general categories, for a face without `GDEF` classes:

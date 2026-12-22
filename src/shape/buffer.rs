@@ -12,6 +12,8 @@
 //! budget where HarfBuzz charges `max_ops`; past it `successful` clears and
 //! no further lookup applies.
 
+use std::collections::BinaryHeap;
+
 use crate::unicode::props::GeneralCategory;
 
 /// Glyph flags in a glyph's mask: a break or a split of the text at this
@@ -247,6 +249,16 @@ pub const SKIPPED_PER_OPERATION: usize = 32;
 /// Attachment types of [`Position::attach_type`].
 pub const ATTACH_MARK: u8 = 1;
 pub const ATTACH_CURSIVE: u8 = 2;
+
+/// A value for the `mask` bits of the masks of the glyphs whose clusters lie
+/// in `start..end`.
+#[derive(Clone, Copy, Debug)]
+pub struct RangeMask {
+    pub value: u32,
+    pub mask: u32,
+    pub start: u32,
+    pub end: u32,
+}
 
 /// The run's direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -958,17 +970,57 @@ impl Buffer {
         }
     }
 
-    /// Sets `value` in the `mask` bits of the glyphs whose clusters lie
-    /// in `start..end`. O(n).
-    pub fn set_masks(&mut self, value: u32, mask: u32, start: u32, end: u32) {
-        if mask == 0 {
+    /// Sets the value of each of `ranges` in its bits of the masks of the
+    /// glyphs whose clusters it holds, the last range's where several hold
+    /// one: two ranges' bits are the same or have none in common, as each
+    /// feature has its own. Each is charged the run's length, as HarfBuzz
+    /// charges its pass. O(n + r × (f + log r)) for r ranges of f features
+    /// and clusters in order.
+    pub fn set_masks(&mut self, ranges: &[RangeMask]) {
+        if ranges.is_empty() {
             return;
         }
-        let value = value & mask;
-        self.charge(self.len());
+        self.charge(self.len().saturating_mul(ranges.len()));
+        let mut starts: Vec<usize> = (0..ranges.len()).collect();
+        starts.sort_by_key(|&r| ranges[r].start);
+        let mut starts = starts.into_iter().peekable();
+        let mut edges: Vec<u32> = ranges.iter().flat_map(|r| [r.start, r.end]).collect();
+        edges.sort_unstable();
+        // The ranges begun of each feature's bits, the last first, and from
+        // each edge on the bits set and their values.
+        let mut begun: Vec<(u32, BinaryHeap<usize>)> = Vec::new();
+        let mut spans: Vec<(u32, u32, u32)> = Vec::with_capacity(edges.len());
+        for edge in edges {
+            while let Some(r) = starts.next_if(|&r| ranges[r].start == edge) {
+                match begun.iter_mut().find(|(mask, _)| *mask == ranges[r].mask) {
+                    Some((_, heap)) => heap.push(r),
+                    None => begun.push((ranges[r].mask, BinaryHeap::from([r]))),
+                }
+            }
+            let (mut set, mut value) = (0, 0);
+            for (mask, heap) in &mut begun {
+                while heap.peek().is_some_and(|&r| ranges[r].end <= edge) {
+                    heap.pop();
+                }
+                if let Some(&r) = heap.peek() {
+                    set |= *mask;
+                    value |= ranges[r].value & *mask;
+                }
+            }
+            spans.push((edge, set, value));
+        }
+        // The spans that begin at or before the glyph's cluster.
+        let mut passed = 0;
         for info in &mut self.info {
-            if start <= info.cluster && info.cluster < end {
-                info.mask = (info.mask & !mask) | value;
+            while spans.get(passed).is_some_and(|s| s.0 <= info.cluster) {
+                passed += 1;
+            }
+            while passed > 0 && spans[passed - 1].0 > info.cluster {
+                passed -= 1;
+            }
+            if passed > 0 {
+                let (_, set, value) = spans[passed - 1];
+                info.mask = (info.mask & !set) | value;
             }
         }
     }
