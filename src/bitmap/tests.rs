@@ -708,18 +708,18 @@ fn looks_for_a_glyph_in_a_table_s_first_1_024_strikes() {
 #[test]
 fn strains_the_face_by_the_decoding_past_max_decoded() {
     use crate::face::{MAX_DECODED, Meter};
-    // Glyph 1 is an 8-bit PNG with alpha of 1.000 × 1.000 pixels, stored
-    // uncompressed, glyph 2 a broken one of 2.048 × 2.048.
+    // Glyph 1 is an 8-bit PNG with alpha of 1.500 × 1.500 pixels, stored
+    // uncompressed, glyph 2 a broken one of 3.000 × 3.000.
     let mut records = vec![None; 8];
-    records[1] = record([0, 0], b"png ", solid(1000, 1000, RED));
-    let broken = broken_png(2048, 2048);
+    records[1] = record([0, 0], b"png ", solid(1500, 1500, RED));
+    let broken = broken_png(3000, 3000);
     records[2] = record([0, 0], b"png ", broken.clone());
     let face = sbix_face(1, &[(1000, records)]);
     let level = || face.strain(Meter::Decode);
     assert!(drawn(&face, 1, 20.0).is_some());
     assert_eq!(level(), 0);
     assert!(drawn(&face, 2, 20.0).is_none());
-    let units = read_work(broken.len(), false) + 2 * 2048 * (1 + 4 * 2048) + 2 * 2048 * 2048;
+    let units = read_work(broken.len(), false) + 2 * 3000 * (1 + 4 * 3000) + 2 * 3000 * 3000;
     assert_eq!(level(), 16 * (units - MAX_DECODED));
 }
 

@@ -1382,11 +1382,11 @@ fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
     use crate::svg::tests::data_uri;
     // Glyph 1 embeds a 2.304 × 2.048 photo, more pixels than a picture at
     // 16 px may take pixel operations; glyph 2 a broken PNG of
-    // 2.048 × 2.048.
+    // 3.000 × 3.000.
     let image = |id: u16, uri: &str| {
         format!(r#"<image id="glyph{id}" y="-1000" width="1000" height="1000" href="{uri}"/>"#)
     };
-    let broken = broken_png(2048, 2048);
+    let broken = broken_png(3000, 3000);
     let uri = data_uri("png", &broken);
     let document = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg">{}{}</svg>"#,
@@ -1415,22 +1415,22 @@ fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
     assert_eq!(draw(2), Rendered::Nothing);
     let units = uri.len().div_ceil(2) as u64
         + read_work(broken.len(), false)
-        + 2 * 2048 * (1 + 4 * 2048)
-        + 2 * 2048 * 2048;
+        + 2 * 3000 * (1 + 4 * 3000)
+        + 2 * 3000 * 3000;
     assert_eq!(level(), 16 * (units - MAX_DECODED));
 }
 
-/// Fontself, which makes bitmap SVG fonts, asks for glyph images of at most
-/// 1.000 × 1.000 pixels: a full square of them as an 8-bit PNG with alpha
-/// draws without moving its face's strain, even stored uncompressed, as
-/// noise deflates to.
+/// An SVG glyph of a photograph of 1.500 × 1.500 pixels, more than twice
+/// the 1.000 × 1.000 Fontself asks for at most in making bitmap SVG fonts,
+/// draws without moving its face's strain as an 8-bit PNG with alpha, even
+/// stored uncompressed, as noise deflates to.
 #[test]
-fn a_full_1_000_px_square_never_strains_its_face() {
+fn a_photograph_of_1_500_px_a_side_never_strains_its_face() {
     use crate::bitmap::tests::solid;
     use crate::svg::tests::data_uri;
     let document = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg"><image id="glyph1" y="-1000" width="1000" height="1000" href="{}"/></svg>"#,
-        data_uri("png", &solid(1000, 1000, [200, 40, 90]))
+        data_uri("png", &solid(1500, 1500, [200, 40, 90]))
     );
     let instance = face(&[(b"SVG ", svg_table(&[(1, 1, document.as_bytes())]))]);
     let style = Style {

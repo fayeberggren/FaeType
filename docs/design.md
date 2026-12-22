@@ -1859,7 +1859,7 @@ instances share, and none falls below 0.
 | Raster | Each raster, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, which an outline load at its limit weighs, plus a quarter of the glyph limit (`RasterWork::drain`), and past 4.096 px as many times that as the size is of 4.096 px. A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
 | Raster | Each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2¹⁹, the weight of 2¹⁵ units |
 | Picture | A COLR or SVG glyph's picture, at every size | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of three quarters of 2²² + 3 × 2¹⁰ s², which is all of the limit from 682 px (`color::drain`). A picture that draws nothing lets out no more than it adds |
-| Decode | An SVG glyph or colour bitmap, at every size | 16 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | No more than it adds, and at most 16 × 2²⁴ (`face::MAX_DECODED`) |
+| Decode | An SVG glyph or colour bitmap, at every size | 16 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | 16 for each of 2²⁶ units (`face::MAX_DECODED`) |
 
 An outline load of `FaceInstance::extents` fills no bucket, as it weighs no
 more than any raster lets out.
@@ -1887,7 +1887,7 @@ face turned hostile stay.
 **What a hostile font can cost.** A face's rasters cost at most what each lets
 out, however many it draws, beyond 2³⁰ units and one raster at its limits for
 each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
-2²¹ units each without raising the decode strain.
+2²⁶ units each without raising the decode strain.
 
 A picture at its limit costs up to 1,4 × 10⁹ instructions at 64 px, 1,7 × 10¹⁰
 at 256 px, and 9,0 × 10¹⁰ from 591 px, and up to twice that where the most stops
@@ -1911,14 +1911,11 @@ of 2.477.304 units, it adds 84.785.920 more, and its face turns hostile after 13
 
 | Image glyphs | As a bitmap | In an SVG glyph | The face turns hostile |
 |---|---|---|---|
-| 2 MB of empty deflate blocks, the heaviest data a byte measured, as base64 text in SVG | 1,2 × 10⁹ each | 1,0 × 10⁹ each | Never |
-| A 1.430 × 1.430 16-bit PNG converted through a `cHRM` matrix | 1,6 × 10⁹ each | 1,4 × 10⁹ each | Never |
-| A 1.400 × 1.400 JPEG of noise at full quality, 5,7 MB | 2,5 × 10⁹ in all | 3,1 × 10⁹ in all | At its third draw |
-| A 4.096 × 4.096 JPEG | 3,1 × 10⁹ | 2,6 × 10⁹ | At its first |
-| A 4.096 × 4.096 JPEG whose scans code as many blocks as [Embedded images](#embedded-images) allow | 5,1 × 10⁹ | 3,8 × 10⁹ | At its first |
+| The dearest measured within what a draw lets out | 4,4 × 10⁹ each | 5,2 × 10⁹ each | Never |
 
 One draw still takes what its images' limit of 3 × 2²⁵ units allows before the
-strain can act, however many images it tries:
+strain can act, however many images it tries. The third such draw turns the
+face hostile:
 
 | The dearest draws measured | Instructions |
 |---|---|
@@ -1942,7 +1939,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 | Raster: glyph 1563 of Handjet at 4.096 px, at `wght` 900, `ELGR` 1,34, and `ELSH` 13 | 1,57 times, and 1,9 or more at each smaller size of the table below |
 | Colour picture: glyph 402 of Bitcount Grid Double Ink, 44 overlapping layers of gradients, at the settings that make it heaviest | 2,3 times or more from 8 to 1.480 px, and 1,3 at 2.048 |
 | Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.281 units | 3,96 times |
-| Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
+| Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 9,9 times |
 
 The pictures are those of the test data, of 12 variable and colour families
 from Google Fonts, of Noto Sans CJK SC's variable build, and of a desktop's
@@ -1959,14 +1956,17 @@ Google Fonts were searched likewise.
 
 No real font's SVG glyph measured embeds an image. Fontself, a tool that makes
 bitmap SVG fonts, could not be measured, as no font of its was available. It
-asks for glyph images of about 500 × 500 pixels, and of at most 1.000 × 1.000:
+asks for glyph images of at most 1.000 × 1.000 pixels:
 
-| Glyph image, as 8-bit PNG | Against what the decode meter lets out |
+| PNG in an SVG glyph, its base64 text included | Under what the decode meter lets out |
 |---|---|
-| 500 × 500, even stored uncompressed, in an SVG glyph | 1,32 times under |
-| 1.000 × 1.000, which takes half of it for its pixels | Fits up to 0,82 bytes of PNG a pixel in an SVG glyph, base64 text included, and 1,1 in a colour bitmap |
-| Two photographs of the test data scaled to 1.000 × 1.000, saved by ImageMagick with alpha, in the shape of a letter that covers 69 % of the square | 1,14 times or more under |
-| The same filling the square, at 1,02 and 1,15 bytes a pixel | Up to 1,21 times over in an SVG glyph, whose face turns hostile after 39 uncached draws and 1,8 × 10¹⁰ instructions; 1,02 times over in a colour bitmap, after 331 draws |
+| 1.000 × 1.000, of 16-bit noise with alpha, which no compression shrinks | 2,1 times |
+| 1.500 × 1.500, an 8-bit photograph with alpha | 2,5 times |
+
+A larger strike can fill the meter: an 8-bit PNG with alpha of 2.590 × 2.590
+pixels, stored without compression, turns its face hostile at its third
+uncached draw. No real strike found is larger than 820 × 820, but `sbix` allows
+them.
 
 ### Margins of real fonts
 
