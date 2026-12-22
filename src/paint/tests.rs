@@ -1347,6 +1347,19 @@ fn a_shape_resolves_only_the_rows_its_layer_holds() {
         work(&ops, area(64, 64), Space::Linear, SIZE, 0),
         Ok(64 * 64 + shapes + 5 * 2 * 64)
     );
+    // Bands resolve those rows alone.
+    let (bounds, limit) = (tall.pixels(), u64::MAX);
+    let drawn = Bounds {
+        y0: 10,
+        y1: 12,
+        ..bounds
+    };
+    let work = rasterizer.rasterize(&tall, bounds, drawn, limit, limit, true);
+    assert!(matches!(
+        rasterizer.count(&tall, bounds, &(10..12), limit),
+        Ok((counted, Fill::Bands(_))) if work == Ok(counted)
+    ));
+    assert_eq!(rasterizer.cover.window(), drawn);
 }
 
 #[test]

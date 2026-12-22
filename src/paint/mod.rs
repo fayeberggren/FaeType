@@ -58,7 +58,7 @@ use crate::flatten::Polygons;
 use crate::image::color::srgb_decode;
 use crate::raster::{
     CROSSING, CpuRasterizer, FillRule, Line, Raster, RasterBatch, SCRATCH, SUPERSAMPLE, UNIT,
-    line_work, push_line, resolve_work,
+    push_line, resolve_work,
 };
 use crate::strips::{TILE, Tiling};
 use gradient::Shader;
@@ -83,14 +83,15 @@ pub const MAX_WORK: u64 = 1 << 30;
 /// The most pixel operations one picture drawn at `size` may take, each
 /// pixel of its own surface, a pixel a fill shades, a layer clears or
 /// composites, or a raster cell its coverage resolves, and [`CROSSING`]
-/// for each cell a coverage line's walk crosses ([`line_work`]) and for
-/// each line each band of coverage rows after the first sets up, or each
-/// tile row it crosses where a supersampled coverage fills as sparse
-/// strips, charged before the coverage is rasterised: 2²² + 2¹⁰ s² for s
-/// its [`crate::raster::work_size`], at most [`MAX_WORK`], which it
-/// reaches from 1.022 px. The floor covers a detailed picture's many line
-/// walks at small sizes, and 2¹⁰ s² is 256 operations a pixel of a picture
-/// 2 em a side. O(1).
+/// for each cell a coverage line's walk crosses
+/// ([`crate::raster::line_work`]) and for each line each band of coverage
+/// rows after the first sets up, or each tile row it crosses where a
+/// supersampled coverage fills as sparse strips, charged before the
+/// coverage is rasterised: 2²² + 2¹⁰ s² for s its
+/// [`crate::raster::work_size`], at most [`MAX_WORK`], which it reaches
+/// from 1.022 px. The floor covers a detailed picture's many line walks at
+/// small sizes, and 2¹⁰ s² is 256 operations a pixel of a picture 2 em a
+/// side. O(1).
 pub fn max_work(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
     MAX_WORK.min((1 << 22) + (1 << 10) * s * s)
@@ -257,6 +258,15 @@ impl Shape {
             -(-x1).div_euclid(UNIT),
             -(-y1).div_euclid(UNIT),
         ])
+    }
+
+    /// The cells a side that each of its pixels fills in. O(1).
+    fn factor(&self) -> i32 {
+        if self.supersample {
+            SUPERSAMPLE as i32
+        } else {
+            1
+        }
     }
 }
 
@@ -497,7 +507,7 @@ struct Rasterizer {
     executor: CpuRasterizer,
     /// The last coverage's lines within its bounds, followed, when it
     /// fills as strips, by those its strips need beyond them, which
-    /// `beyond` holds while it counts ([`Rasterizer::count_strips`]).
+    /// `beyond` holds while it counts.
     lines: Vec<Line>,
     beyond: Vec<Line>,
     tiling: Tiling,
@@ -507,17 +517,22 @@ struct Rasterizer {
 
 impl Rasterizer {
     /// Makes the lines of `shape` within `bounds`, which are its pixels
-    /// ([`Shape::pixels`]) in an extent, at least one, into `lines` and
-    /// counts the work rasterizing its `rows`, some from the top of
-    /// `bounds`, takes, stopping once that passes `limit`, with `Err` and
-    /// the lines so far: [`line_work`] for its lines, and in bands of rows
-    /// that fit the path renderer's scratch, the cells resolved and
-    /// [`CROSSING`] for each line each band after the first sets up; or, for
-    /// a supersampled shape past an atlas entry ([`MAX_ENTRY`]) a side,
-    /// whichever counts less of that and its sparse strips
-    /// ([`Self::count_strips`]). The work, and how it fills. O(p + min(l,
-    /// limit)) for p points and l lines, and O(h + s) more for strips, for h
-    /// tile rows their lines cross and s strips and spans.
+    /// ([`Shape::pixels`]) in an extent, at least one, into `lines`, and
+    /// counts the work of rasterizing the rows `rows` of them, at least one:
+    /// the least, and how it fills. It stops with `Err` once that passes
+    /// `limit`.
+    ///
+    /// Bands take each line's walk ([`push_line`]), the cells they resolve,
+    /// and [`CROSSING`] for each line that each band after the first sets up.
+    /// Strips ([`Tiling::work`]), for a supersampled shape past an atlas
+    /// entry ([`MAX_ENTRY`]) a side, take the walks of the lines beyond the
+    /// bounds too; and once they are tiled, bands count [`CROSSING`] more
+    /// for each hit binned. They are tiled only where they may count less,
+    /// where their tiling cannot pass the scratch a band takes, and where
+    /// bands within `limit` stay within it counting the most hits.
+    ///
+    /// O(p + min(l, limit)) for p points and l lines, and O(h + s) more for
+    /// strips, for h tile rows their lines cross and s strips and spans.
     fn count(
         &mut self,
         shape: &Shape,
@@ -525,14 +540,13 @@ impl Rasterizer {
         rows: &Range<usize>,
         limit: u64,
     ) -> Result<(u64, Fill), ()> {
-        let factor = if shape.supersample {
-            crate::raster::SUPERSAMPLE as i32
-        } else {
-            1
-        };
+        let factor = shape.factor();
         let (width, height) = (bounds.width(), bounds.height());
         let unit = f64::from(UNIT * factor);
         let (right, bottom) = (width as f64 * unit, height as f64 * unit);
+        // Strips take lines through each tile row whole, down to the last
+        // one's bottom.
+        let floor = height.next_multiple_of(TILE as usize) as f64 * unit;
         let origin = [
             i64::from(bounds.x0) * i64::from(UNIT),
             i64::from(bounds.y0) * i64::from(UNIT),
@@ -543,154 +557,77 @@ impl Rasterizer {
                 ((i64::from(y) - origin[1]) * i64::from(factor)) as f64,
             ]
         };
+        // The most hits lines and their walks make: 2 a line, and one for
+        // each tile row a walk crosses, 64 of the rows its work counts.
+        let most_hits = |lines: usize, walks: u64| {
+            2 * lines as u64 + walks / (CROSSING * u64::from(TILE * SUPERSAMPLE))
+        };
+        let mut strips = shape.supersample && width.max(height) > MAX_ENTRY as usize;
+        let cells = resolve_work(width as u32, rows.len() as u32, shape.supersample);
+        // The walks of the lines within the bounds, and of those strips need
+        // beyond them.
+        let (mut inner, mut outer) = (0, 0);
+        let room = limit.saturating_sub(cells);
+        let (lines, beyond) = (&mut self.lines, &mut self.beyond);
+        lines.clear();
+        beyond.clear();
+        for contour in shape.polygons.contours() {
+            let Some(&first) = contour.first() else {
+                continue;
+            };
+            let mut a = at(first);
+            for &point in contour[1..].iter().chain([&first]) {
+                let b = at(point);
+                clip_edge(a, b, right, [0.0, bottom], |from, to, past| {
+                    if !past {
+                        inner += push_line(lines, from, to);
+                    }
+                });
+                if strips {
+                    outer += push_beyond(beyond, a, b, right, [bottom, floor]);
+                    let hits = most_hits(lines.len() + beyond.len(), inner + outer);
+                    strips = inner + outer <= limit && hits * HIT_BYTES <= SCRATCH;
+                }
+                if !strips && inner > room {
+                    return Err(());
+                }
+                a = b;
+            }
+        }
         // Bands of rows whose cells and coverage words fit the scratch,
         // each setting up every line's walk, which it takes only within its
         // rows.
         let f = factor as usize;
         let words_per_row = width * f * f + width.div_ceil(4);
         let band = ((SCRATCH as usize / 4) / words_per_row).clamp(1, height);
-        if shape.supersample
-            && width.max(height) > MAX_ENTRY as usize
-            && let Some(strips) =
-                self.count_strips(shape, at, [width, height], rows, band, limit)?
-        {
-            return Ok(strips);
-        }
-        let mut work = resolve_work(width as u32, rows.len() as u32, shape.supersample);
-        self.lines.clear();
-        if work > limit {
-            return Err(());
-        }
-        for contour in shape.polygons.contours() {
-            for (index, &point) in contour.iter().enumerate() {
-                let next = contour[(index + 1) % contour.len()];
-                let start = self.lines.len();
-                clip_edge(
-                    at(point),
-                    at(next),
-                    right,
-                    [0.0, bottom],
-                    |from, to, past| {
-                        if !past {
-                            push_line(&mut self.lines, from, to);
-                        }
-                    },
-                );
-                work = self.lines[start..]
-                    .iter()
-                    .fold(work, |work, line| work.saturating_add(line_work(line)));
-                if work > limit {
-                    return Err(());
+        let setups = lines.len() as u64 * (rows.len().div_ceil(band) as u64 - 1);
+        let mut banded = cells.saturating_add(inner + CROSSING * setups);
+        if strips {
+            let (count, walks) = (lines.len() + beyond.len(), inner + outer);
+            let least = walks + CROSSING * count as u64;
+            let gathering = CROSSING * most_hits(count, walks);
+            if least < banded && (banded > limit || banded.saturating_add(gathering) <= limit) {
+                let within = lines.len();
+                lines.append(beyond);
+                self.tiling
+                    .build(lines, width as u32, height as u32, true, shape.rule);
+                let work = walks + self.tiling.work(tile_rows(rows));
+                banded = banded.saturating_add(CROSSING * self.tiling.hits() as u64);
+                if work < banded {
+                    return if work > limit {
+                        Err(())
+                    } else {
+                        Ok((work, Fill::Strips))
+                    };
                 }
+                lines.truncate(within);
             }
-        }
-        let bands = rows.len().div_ceil(band) as u64;
-        work = work.saturating_add(CROSSING * self.lines.len() as u64 * (bands - 1));
-        if work > limit {
-            return Err(());
-        }
-        Ok((work, Fill::Bands(band)))
-    }
-
-    /// [`Self::count`] of a supersampled shape, `at` placing its points in
-    /// raster units from the corner of its bounds, `width` × `height`
-    /// pixels, `rows` in bands of `band`: the lesser count of its sparse
-    /// strips ([`Tiling::work`]), with the walks of the lines they need
-    /// beyond its bounds ([`clip_edge`]), and of its bands, which, once it
-    /// tiles them, count [`CROSSING`] more for each hit the strips binned,
-    /// and how it fills; `None` once its lines' walks pass `limit` or its
-    /// tiling could pass the scratch a band takes. It tiles only where
-    /// strips may count less, and where bands within `limit` stay within it
-    /// counting the most hits the strips could bin. O(p + min(l, limit) +
-    /// h + s) for p points, l lines, h tile rows they cross, and s strips
-    /// and spans.
-    #[inline(never)]
-    fn count_strips(
-        &mut self,
-        shape: &Shape,
-        at: impl Fn([i32; 2]) -> [f64; 2],
-        [width, height]: [usize; 2],
-        rows: &Range<usize>,
-        band: usize,
-        limit: u64,
-    ) -> Result<Option<(u64, Fill)>, ()> {
-        let unit = f64::from(UNIT * SUPERSAMPLE as i32);
-        let (right, bottom) = (width as f64 * unit, height as f64 * unit);
-        // Strips take lines through each tile row whole, down to the last
-        // one's bottom.
-        let floor = height.next_multiple_of(TILE as usize) as f64 * unit;
-        let (mut work, mut beyond_work) = (0u64, 0u64);
-        self.lines.clear();
-        self.beyond.clear();
-        let walk = |work: u64, line: &Line| work.saturating_add(line_work(line));
-        // The most hits lines and their walks make: 2 a line, and one for
-        // each tile row a walk crosses, 64 of the rows its work counts.
-        let most_hits = |lines: usize, walks: u64| {
-            2 * lines as u64 + walks / (CROSSING * u64::from(TILE * SUPERSAMPLE))
-        };
-        for contour in shape.polygons.contours() {
-            for (index, &point) in contour.iter().enumerate() {
-                let next = contour[(index + 1) % contour.len()];
-                let (a, b) = (at(point), at(next));
-                let (lines, beyond) = (&mut self.lines, &mut self.beyond);
-                let (start, beyond_start) = (lines.len(), beyond.len());
-                // The parts within the bounds; besides, the parts right of
-                // them and below them down to the last tile row's bottom,
-                // and horizontal edges, which part windings within a tile.
-                clip_edge(a, b, right, [0.0, bottom], |from, to, past| {
-                    push_line(if past { &mut *beyond } else { &mut *lines }, from, to);
-                });
-                clip_edge(a, b, right, [bottom, floor], |from, to, _| {
-                    push_line(beyond, from, to);
-                });
-                if a[1] == b[1] && (0.0..floor).contains(&a[1]) {
-                    let x = |v: f64| v.clamp(0.0, right).round() as i32;
-                    let y = a[1].round() as i32;
-                    push_line(beyond, [x(a[0]), y], [x(b[0]), y]);
-                }
-                work = lines[start..].iter().fold(work, walk);
-                beyond_work = beyond[beyond_start..].iter().fold(beyond_work, walk);
-                let walks = work.saturating_add(beyond_work);
-                let hits = most_hits(lines.len() + beyond.len(), walks);
-                if walks > limit || hits.saturating_mul(HIT_BYTES) > SCRATCH {
-                    return Ok(None);
-                }
-            }
-        }
-        let bands = rows.len().div_ceil(band) as u64;
-        let mut banded = work
-            .saturating_add(resolve_work(width as u32, rows.len() as u32, true))
-            .saturating_add(CROSSING * self.lines.len() as u64 * (bands - 1));
-        // Strips where they may count less, as their walks and a hit for
-        // each line within the tile rows do, and where gathering them, which
-        // bands then count too, cannot take bands within the limit past it.
-        let (lines, walks) = (
-            self.lines.len() + self.beyond.len(),
-            work.saturating_add(beyond_work),
-        );
-        let least = walks.saturating_add(CROSSING * lines as u64);
-        let gathering = CROSSING * most_hits(lines, walks);
-        if least < banded && (banded > limit || banded.saturating_add(gathering) <= limit) {
-            let within = self.lines.len();
-            self.lines.append(&mut self.beyond);
-            let (tiling, size) = (&mut self.tiling, [width, height].map(|side| side as u32));
-            tiling.build(&self.lines, size[0], size[1], true, shape.rule);
-            let strips = walks.saturating_add(tiling.work(tile_rows(rows)));
-            // Tiled, bands too take gathering the strips' hits.
-            banded = banded.saturating_add(CROSSING * self.tiling.hits() as u64);
-            if strips < banded {
-                return if strips > limit {
-                    Err(())
-                } else {
-                    Ok(Some((strips, Fill::Strips)))
-                };
-            }
-            self.lines.truncate(within);
         }
         if banded > limit {
-            return Err(());
+            Err(())
+        } else {
+            Ok((banded, Fill::Bands(band)))
         }
-        Ok(Some((banded, Fill::Bands(band))))
     }
 
     /// Rasterizes the rows of `shape` that `drawn` holds within `bounds`,
@@ -750,11 +687,6 @@ impl Rasterizer {
                 .tiling
                 .draw_rows(tiles, &mut self.executor, cover, width),
             Fill::Bands(band) => {
-                let factor = if shape.supersample {
-                    crate::raster::SUPERSAMPLE as i32
-                } else {
-                    1
-                };
                 for (top, cover) in covered
                     .clone()
                     .step_by(band)
@@ -768,7 +700,7 @@ impl Rasterizer {
                         shape.supersample,
                         0,
                         &self.lines,
-                        [0, top as i32 * UNIT * factor],
+                        [0, top as i32 * UNIT * shape.factor()],
                     );
                     self.executor.job(&self.batch, 0, cover, width);
                 }
@@ -813,6 +745,36 @@ pub fn fill_work(ops: &[Op], area: Raster) -> u64 {
         }
     }
     most
+}
+
+/// Pushes the parts of the edge from `a` to `b` that strips need besides
+/// those within a box, `right` units wide and `bottom` high: those right of
+/// it, those below it down to `floor`, the last tile row's bottom, and a
+/// horizontal edge, which parts windings within a tile. The work of their
+/// walks. O(1), but for lines too long for one piece ([`push_line`]).
+#[inline(never)]
+fn push_beyond(
+    beyond: &mut Vec<Line>,
+    a: [f64; 2],
+    b: [f64; 2],
+    right: f64,
+    [bottom, floor]: [f64; 2],
+) -> u64 {
+    let mut work = 0;
+    clip_edge(a, b, right, [0.0, bottom], |from, to, past| {
+        if past {
+            work += push_line(beyond, from, to);
+        }
+    });
+    clip_edge(a, b, right, [bottom, floor], |from, to, _| {
+        work += push_line(beyond, from, to);
+    });
+    if a[1] == b[1] && (0.0..floor).contains(&a[1]) {
+        let x = |v: f64| v.clamp(0.0, right).round() as i32;
+        let y = a[1].round() as i32;
+        work += push_line(beyond, [x(a[0]), y], [x(b[0]), y]);
+    }
+    work
 }
 
 /// Clips the edge from `a` to `b`, in raster units from a box's corner,
