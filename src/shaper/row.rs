@@ -74,6 +74,11 @@ impl<'a> Row<'a> {
         self.slice(0..self.len())
     }
 
+    /// Makes room for `count` records, for reading.
+    pub fn reserve(&mut self, count: usize) {
+        self.records.reserve(count);
+    }
+
     /// Puts `record` at the end, for reading.
     pub fn push(&mut self, record: Record) {
         self.records.push(record);
@@ -310,16 +315,12 @@ impl<'a> Row<'a> {
         place
     }
 
-    /// Lowers the clusters of `places` to `cluster`. A glyph whose cluster falls
-    /// loses its flag (C3) for `flag`. O(places).
+    /// Lowers the clusters of `places` to `cluster`, as [`Record::fall`].
+    /// O(places).
     fn lower(&mut self, places: Range<Place>, cluster: u32, flag: u8) {
         self.work.charge(places.len());
         for place in places {
-            let record = self.record(place);
-            if record.cluster > cluster {
-                record.cluster = cluster;
-                record.history = record.history & !history::UNSAFE | flag;
-            }
+            self.record(place).fall(cluster, flag);
         }
     }
 
@@ -511,18 +512,8 @@ impl<'a> Row<'a> {
     fn write(&mut self, place: Place, glyph: u16, class: u8) -> &mut Record {
         let at = self.at(place);
         let (gdef, record) = (&self.gdef, &mut self.records[at]);
-        let of = |class: u16| u8::try_from(class).unwrap_or(0);
-        let classes = gdef.has_glyph_classes();
         record.glyph = glyph;
-        record.class = if classes {
-            of(gdef.glyph_class(glyph))
-        } else {
-            class
-        };
-        record.attachment = match classes && record.is_mark() {
-            true => of(gdef.mark_class(glyph)),
-            false => 0,
-        };
+        record.classify(gdef, class);
         if !record.is(history::SPACE) {
             record.advance = UNKNOWN;
         }

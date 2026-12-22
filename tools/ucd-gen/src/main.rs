@@ -1,8 +1,8 @@
 //! Regenerates the committed Unicode tables in `src/unicode/tables/` from
 //! the Unicode Character Database and ICU's dictionary sources, the
-//! shaper's syllables in `src/shaper/tables/` from the same database and
-//! Microsoft's font-tools, its language tags there from the registries of
-//! OpenType and IANA and from CLDR, the language tag table in
+//! shaper's syllables and vowel signs in `src/shaper/tables/` from the same
+//! database and Microsoft's font-tools, its language tags there from the
+//! registries of OpenType and IANA and from CLDR, the language tag table in
 //! `src/shape/tables/` from HarfBuzz's `hb-ot-tag-table.hh`, and the Universal
 //! Shaping Engine's category overrides there from Microsoft's font-tools; the
 //! UCD, ICU's sources, HarfBuzz's, Microsoft's, and the registries
@@ -25,6 +25,7 @@ mod tags;
 mod trie;
 mod ucd;
 mod universal;
+mod vowel_signs;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,10 +70,15 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
             syllables.into_bytes(),
         ),
     ];
-    let harfbuzz = |name: &str| {
-        let path = root.join("target/data/harfbuzz/src").join(name);
+    let read = |path: PathBuf| {
         fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))
     };
+    let vowel_signs = read(additional.join("IndicShapingInvalidCluster.txt"))?;
+    files.push((
+        root.join("src/shaper/tables/vowel_signs.rs"),
+        vowel_signs::generate(&vowel_signs)?.into_bytes(),
+    ));
+    let harfbuzz = |name: &str| read(root.join("target/data/harfbuzz/src").join(name));
     files.push((
         root.join("src/shape/tables/language.rs"),
         tags::generate(&harfbuzz("hb-ot-tag-table.hh")?)?.into_bytes(),
@@ -93,10 +99,7 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         ("khmerdict.txt", "khmer"),
         ("burmesedict.txt", "myanmar"),
     ] {
-        let path = sources.join(source);
-        let text =
-            fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let words = dictionary::words(&text);
+        let words = dictionary::words(&read(sources.join(source))?);
         files.push((
             tables.join(format!("{script}.dict")),
             dictionary::generate(&words)?,

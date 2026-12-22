@@ -12,6 +12,13 @@ pub use data::{
     Properties, QuickCheck, Script, VerticalOrientation,
 };
 
+impl GeneralCategory {
+    /// Whether it is Mn, Mc or Me.
+    pub fn is_mark(self) -> bool {
+        matches!(self, Self::Mn | Self::Mc | Self::Me)
+    }
+}
+
 /// The properties of `c`. O(1).
 pub fn get(c: char) -> &'static Properties {
     let c = c as u32;

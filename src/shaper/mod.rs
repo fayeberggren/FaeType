@@ -10,7 +10,9 @@ mod check;
 mod compare;
 mod kern;
 mod ledger;
+mod letter;
 mod position;
+mod read;
 mod recipe;
 mod row;
 mod rules;
@@ -150,6 +152,31 @@ impl Record {
 
     fn is_mark(&self) -> bool {
         u16::from(self.class) == glyph_class::MARK
+    }
+
+    /// Lowers its cluster to `cluster`. If it falls it loses its flag (C3) for
+    /// `flag`.
+    fn fall(&mut self, cluster: u32, flag: u8) {
+        if self.cluster > cluster {
+            self.cluster = cluster;
+            self.history = self.history & !history::UNSAFE | flag;
+        }
+    }
+
+    /// Takes the classes of its glyph from `gdef`. In a font without glyph
+    /// classes it has `class` (G4). O(log classes).
+    fn classify(&mut self, gdef: &Gdef, class: u8) {
+        let of = |class: u16| u8::try_from(class).unwrap_or(0);
+        let classes = gdef.has_glyph_classes();
+        self.class = if classes {
+            of(gdef.glyph_class(self.glyph))
+        } else {
+            class
+        };
+        self.attachment = match classes && self.is_mark() {
+            true => of(gdef.mark_class(self.glyph)),
+            false => 0,
+        };
     }
 }
 

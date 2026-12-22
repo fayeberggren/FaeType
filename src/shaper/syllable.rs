@@ -8,7 +8,7 @@ pub(super) mod tables;
 
 use super::row::Row;
 use super::{Automaton, Place, Syllable};
-use crate::unicode::props::{self, GeneralCategory};
+use crate::unicode::props;
 
 /// What the Indic, the Khmer, the Myanmar and the Universal shaper take
 /// `character` for, in this order. O(1).
@@ -62,12 +62,8 @@ fn longest(row: &Row, automaton: &Automaton, start: Place, limit: usize) -> Syll
 /// Whether the next character behind `place` that isn't of the kind `cgj` is a
 /// mark. O(characters of that kind).
 fn is_before_mark(row: &Row, place: Place, cgj: u8) -> bool {
-    use GeneralCategory::{Mc, Me, Mn};
     let next = (place + 1..row.len()).find(|&next| row[next].kind != cgj);
-    next.is_some_and(|next| {
-        let category = props::get(row[next].character).general_category;
-        matches!(category, Mn | Mc | Me)
-    })
+    next.is_some_and(|next| props::get(row[next].character).general_category.is_mark())
 }
 
 #[cfg(test)]
