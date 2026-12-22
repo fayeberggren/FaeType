@@ -114,7 +114,7 @@ const WARM_START: Result<Measure, &str> = Err("discovery is built for Linux only
 #[cfg(not(target_os = "linux"))]
 const LABEL: Result<Measure, &str> = Err("discovery is built for Linux only");
 
-const ROWS: [Row; 22] = [
+const ROWS: [Row; 23] = [
     Row {
         key: "shape-latin",
         operation: "Shape, Latin with kerning and ligatures",
@@ -178,6 +178,14 @@ const ROWS: [Row; 22] = [
         ceiling: Some(200.0),
         fallback: None,
         measure: Ok(text::rebreak),
+    },
+    Row {
+        key: "keystroke",
+        operation: "Typing a letter into a long Latin text",
+        unit: "per cluster of its paragraph",
+        ceiling: Some(2_500.0),
+        fallback: None,
+        measure: Ok(text::keystroke),
     },
     Row {
         key: "atlas-hit",

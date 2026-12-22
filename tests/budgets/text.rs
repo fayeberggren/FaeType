@@ -1,5 +1,6 @@
 //! The text rows: shaping per script, the shaping cache's hit, paragraph
-//! re-breaking, and the `MATH` table's lookups and stretching.
+//! re-breaking, typing into a long text, and the `MATH` table's lookups and
+//! stretching.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -237,6 +238,21 @@ const CACHES: usize = 8192;
 /// The widths in pixels a resized paragraph is broken at, widest first.
 const WIDTHS: [f32; 8] = [720.0, 560.0, 440.0, 360.0, 300.0, 240.0, 180.0, 120.0];
 
+/// `paragraph` in `instance` at [`SIZE`], as text of `text`'s language.
+fn span(paragraph: &str, instance: &FaceInstance, text: &Text) -> StyleSpan {
+    StyleSpan {
+        range: 0..paragraph.len(),
+        style: Style {
+            faces: Faces::Chain(vec![instance.clone()]),
+            size: f32::from(SIZE),
+            features: Vec::new(),
+            language: text.language.to_string(),
+            color: [0.0, 0.0, 0.0, 1.0],
+            decoration: Decoration::default(),
+        },
+    }
+}
+
 /// `ParagraphLayout::rebreak` of a Latin, a Devanagari, and an Arabic
 /// paragraph laid out at 16 px in their faces, at each of [`WIDTHS`] in
 /// turn as a resize breaks it, after a first pass over them, which shapes
@@ -249,17 +265,7 @@ pub fn rebreak(data: &Path, counter: &Counter) -> Result<Measured, String> {
     for text in [&LATIN_TEXT, &DEVANAGARI_TEXT, &ARABIC_TEXT] {
         let instance = instances(data, text)?.remove(0);
         let paragraph = text.sentences.join(" ");
-        let spans = [StyleSpan {
-            range: 0..paragraph.len(),
-            style: Style {
-                faces: Faces::Chain(vec![instance]),
-                size: f32::from(SIZE),
-                features: Vec::new(),
-                language: text.language.to_string(),
-                color: [0.0, 0.0, 0.0, 1.0],
-                decoration: Decoration::default(),
-            },
-        }];
+        let spans = [span(&paragraph, &instance, text)];
         let mut cache = ShapeCache::new();
         let mut layout = ParagraphLayout::new(
             &mut cache,
@@ -289,6 +295,48 @@ pub fn rebreak(data: &Path, counter: &Counter) -> Result<Measured, String> {
          {REPETITIONS} times each",
         clusters.join(", "),
         WIDTHS.len()
+    )))
+}
+
+/// How many paragraphs the text that is typed into has.
+const PARAGRAPHS: usize = 200;
+
+/// `ParagraphLayout::edit` putting a letter into the middle one of
+/// [`PARAGRAPHS`] paragraphs alike, each of the Latin sentences in lines of
+/// `WIDTHS[1]`, in each of the Latin faces, after every character of it in
+/// turn, each letter taken out again before the next, per grapheme cluster of
+/// that paragraph. O(f × c) edits for f faces and the paragraph's c clusters.
+pub fn keystroke(data: &Path, counter: &Counter) -> Result<Measured, String> {
+    let mut recorder = Recorder::new(counter);
+    let paragraph = LATIN.join(" ") + "\n";
+    let text = paragraph.repeat(PARAGRAPHS);
+    let start = paragraph.len() * (PARAGRAPHS / 2);
+    let count = graphemes(&paragraph).count() - 1;
+    for instance in instances(data, &LATIN_TEXT)? {
+        let (whole, letter) = [&text, "e"]
+            .map(|text| [span(text, &instance, &LATIN_TEXT)])
+            .into();
+        let mut cache = ShapeCache::new();
+        let mut layout = ParagraphLayout::new(
+            &mut cache,
+            &text,
+            &whole,
+            WIDTHS[1],
+            None,
+            None,
+            Align::Start,
+        );
+        for at in start + 1..start + paragraph.len() {
+            recorder.part("edit", || layout.edit(&mut cache, at..at, "e", &letter));
+            recorder.end(count as f64);
+            layout.edit(&mut cache, at..at + 1, "", &[]);
+        }
+    }
+    Ok(recorder.finish(format!(
+        "a letter after each character of the middle of {PARAGRAPHS} Latin paragraphs of {} \
+         clusters in {} faces",
+        number(count),
+        LATIN_FACES.len()
     )))
 }
 

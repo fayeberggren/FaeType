@@ -3027,9 +3027,10 @@ The limits on an outline glyph are:
 
 A budget is the most instructions that an operation may retire, at P99: 99 of
 100 samples take no more. Every row of the table at the end of this section is
-measured, shaping Devanagari and Arabic apart. That makes 22 measurements per
-CPU level, x86-64 and AArch64, but for the overlap test and the label in a
-generic family on AArch64, which have none. Each is within its ceiling.
+measured, shaping Devanagari and Arabic apart. That makes 23 measurements per
+CPU level, x86-64 and AArch64, but for the overlap test, a keystroke, and the
+label in a generic family on AArch64, which have none. Each is within its
+ceiling.
 
 **CPU levels.** A CPU level is the set of instructions that a build may use:
 
@@ -3099,6 +3100,7 @@ re-break).
 | Shaping cache hit | The hit, less one instruction per 8 bytes of the run and its context |
 | Light grid fitting | The fitted load less the plain load of the same glyph |
 | Paragraph re-break | A laid-out paragraph broken again at each of eight widths in turn, per grapheme cluster of the paragraph |
+| Keystroke | A letter put after each character in turn of the middle one of 200 Latin paragraphs, per grapheme cluster of that paragraph: its preparation, a shaping cache miss, and its lines |
 | Atlas hit | The finds of one drawn sentence, per glyph |
 | CPU rasterisation, sparse-strip fill | From glyph ID to coverage: the outline load, flattening, overlap decision, lines, strips, batch, and the CPU executor's fill. A stroked icon counts from its centre line |
 | GPU rasterisation, CPU-side work | A frame of one sentence's distinct glyphs, per glyph: their flattening, lines, and jobs, the batch's words, each sequence's dispatch plan with its push constants, and each job's copy region (`raster::gpu`) |
@@ -3118,6 +3120,7 @@ multiple of its ceiling at that CPU level:
 | Outline load, CFF2 with variations | 47.000 | — | within (0,5 ×) | within (0,6 ×) | within (0,5 ×) | within (0,5 ×) |
 | Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,9 ×) | within (0,95 ×) | within (0,9 ×) | within (0,9 ×) |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0,7 ×) | within (0,7 ×) | within (0,7 ×) | within (0,7 ×) |
+| Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,8 ×) | within (0,8 ×) | not measured | not measured |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
