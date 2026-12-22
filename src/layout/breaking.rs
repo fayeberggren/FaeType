@@ -22,8 +22,7 @@ use std::sync::Arc;
 use crate::shape::cache::ShapeCache;
 use crate::shape::unicode::is_default_ignorable;
 use crate::unicode::complex;
-use crate::unicode::props::{self, LineBreak};
-use crate::unicode::segment;
+use crate::unicode::segment::{self, MARK};
 pub(super) use crate::unicode::segment::{BREAK, GRAPHEME, MANDATORY};
 
 use super::shaped::{Cluster, Kind, Shaped, Source, is_space, shape_range};
@@ -31,18 +30,18 @@ use super::tabs::TabStops;
 
 /// The break flags of each byte offset of a paragraph's `text`, from 0 to
 /// its length: those of [`segment::flags`], with its dictionary breaks. A soft
-/// hyphen, with the marks on it (LB9), gives none after it, as with CSS
+/// hyphen, with the marks on it, gives none after it, as with CSS
 /// `hyphens: none`: a word that broke there would need the hyphen it stands
 /// for. O(n) plus [`complex::breaks`]' dictionary walks.
 pub(super) fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
     let mut flags = segment::flags(text, chinese_or_japanese);
     complex::breaks(text, &mut flags);
     for (at, hyphen) in text.match_indices('\u{ad}') {
-        let after = at + hyphen.len();
-        let class = |c: &char| props::get(*c).line_break;
-        let mark = |c: &char| matches!(class(c), LineBreak::CM | LineBreak::ZWJ);
-        let marks = text[after..].chars().take_while(mark);
-        flags[after + marks.map(char::len_utf8).sum::<usize>()] &= !BREAK;
+        let mut after = at + hyphen.len();
+        while flags[after] & MARK != 0 || !text.is_char_boundary(after) {
+            after += 1;
+        }
+        flags[after] &= !BREAK;
     }
     flags[text.len()] |= BREAK | MANDATORY;
     flags

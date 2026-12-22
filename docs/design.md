@@ -2882,10 +2882,11 @@ every conformance file.
 **Boundary rules.** `tools/ucd-gen/src/segment.rs` holds the rules of UAX #14
 and UAX #29 in the annexes' own notation. The generator compiles each set to an
 automaton, a table with a row for each state and a column for each class, the
-characters that no rule of the set tells apart. A cell is the next state, and
-whether there is a boundary before the character. Where a rule also reads what
-follows a boundary, the cell of a later character decides it, so a text is read
-once, in order. The four tables take 16 KiB.
+characters that no rule of the set tells apart. A cell is the next state, whether
+there is a boundary before the character, and whether it is a mark on the one
+before it. Where a rule also reads what follows a boundary, the cell of a later
+character decides it, so a text is read once, in order. The four tables take
+16 KiB.
 
 **Line-break tailoring.** The opportunities are those of CSS
 `line-break: normal`:

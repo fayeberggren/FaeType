@@ -23,8 +23,10 @@ pub const MANDATORY: u16 = 2;
 pub const HOLD: u16 = 4;
 /// There is one where [`HOLD`] was last answered.
 pub const HELD: u16 = 8;
+/// The character is a mark on the one before, which `X M* →` hides.
+pub const MARK: u16 = 16;
 /// The bits of the answers.
-pub const ANSWERS: u32 = 4;
+pub const ANSWERS: u32 = 5;
 
 /// A set of symbols, a bit for each. The symbols are kinds of character,
 /// then the text's end and its start.
@@ -317,7 +319,7 @@ impl Rules {
             held: Open::new(),
         };
         next.before.extend(self.sides());
-        let mut answers = 0;
+        let mut answers = if unseen { MARK } else { 0 };
         if !held.is_empty() {
             match self.decide(held, symbol) {
                 Ok('÷') => answers |= HELD,

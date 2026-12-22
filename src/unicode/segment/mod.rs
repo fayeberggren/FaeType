@@ -73,15 +73,18 @@ pub const BREAK: u8 = data::BREAK as u8;
 pub const MANDATORY: u8 = data::MANDATORY as u8;
 /// A grapheme cluster boundary.
 pub const GRAPHEME: u8 = 4;
+/// A mark on the character before it (LB9); no line breaks between them.
+pub const MARK: u8 = data::MARK as u8;
 
 /// What lies at each byte offset of `text`: a grapheme cluster boundary, a
-/// line break opportunity, a mandatory one, and at its length all of them.
-/// Lines break under CSS Text 3's `line-break: normal`, which differs from UAX
-/// #14's default rules in two places: no line breaks before a suffix (PO) or
-/// after a prefix (PR) of East_Asian_Width A, F, or W, which only `loose`
-/// allows; and where the text's writing system is `chinese_or_japanese`,
-/// U+301C WAVE DASH and U+30A0 KATAKANA-HIRAGANA DOUBLE HYPHEN are as
-/// ideographs, so a line may break before them. O(n) for n bytes.
+/// line break opportunity, a mandatory one, a mark; at its length, the first
+/// three. Lines break under CSS Text 3's `line-break: normal`, which differs
+/// from UAX #14's default rules in two places: no line breaks before a suffix
+/// (PO) or after a prefix (PR) of East_Asian_Width A, F, or W, which only
+/// `loose` allows; and where the text's writing system is
+/// `chinese_or_japanese`, U+301C WAVE DASH and U+30A0 KATAKANA-HIRAGANA DOUBLE
+/// HYPHEN are as ideographs, so a line may break before them. O(n) for n
+/// bytes.
 pub fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
     let mut flags = vec![0; text.len() + 1];
     let (mut cluster, mut line, mut held) = (0, 0, 0);
@@ -91,7 +94,7 @@ pub fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
         cluster =
             data::GRAPHEME[usize::from(cluster >> ANSWERS)][usize::from(class.grapheme_class)];
         line = data::LINE[usize::from(line >> ANSWERS)][usize::from(class.line_class)];
-        flags[offset] = line as u8 & (BREAK | MANDATORY);
+        flags[offset] = line as u8 & (BREAK | MANDATORY | MARK);
         if cluster & data::BREAK != 0 {
             flags[offset] |= GRAPHEME;
         }

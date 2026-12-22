@@ -346,8 +346,16 @@ fn line_break_case(
     let mut flags = uax.clone();
     complex::breaks(input, &mut flags);
     allowed.extend((0..len).filter(|&at| flags[at] != uax[at]));
-    let class = |c: char| props::get(c).line_break;
-    let mark = |c: char| matches!(class(c), LineBreak::CM | LineBreak::ZWJ);
+    let mark = |c: char| {
+        let p = props::get(c);
+        match p.line_break {
+            LineBreak::SA => matches!(
+                p.general_category,
+                GeneralCategory::Mn | GeneralCategory::Mc
+            ),
+            class => matches!(class, LineBreak::CM | LineBreak::ZWJ),
+        }
+    };
     allowed.retain(|&at| !input[..at].trim_end_matches(mark).ends_with('\u{ad}'));
     allowed.append(&mut forced.clone());
     allowed.insert(len);

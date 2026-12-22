@@ -369,6 +369,9 @@ fn flags_hold_clusters_and_line_breaks() {
     assert_eq!(flags("", false), [all]);
     assert_eq!(
         flags("e\u{301} a\n", false),
-        [GRAPHEME, 0, 0, GRAPHEME, GRAPHEME | BREAK, GRAPHEME, all]
+        [GRAPHEME, MARK, 0, GRAPHEME, GRAPHEME | BREAK, GRAPHEME, all]
     );
+    // A mark after a space stands alone, and a Thai one is a mark too.
+    assert_eq!(flags(" \u{301}", false)[1] & MARK, 0);
+    assert_eq!(flags("a\u{e31}", false)[1] & MARK, MARK);
 }

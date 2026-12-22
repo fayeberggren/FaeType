@@ -192,6 +192,9 @@ fn no_word_breaks_at_a_soft_hyphen() {
     assert_eq!(layout.lines()[1].content_width(), 4.0 * ADVANCE);
     let text = "ab\u{ad}cd";
     assert_eq!(texts(&mono(text, 3.0), text), ["ab\u{ad}c", "d"]);
+    // A Thai vowel sign on the hyphen is a mark like any other.
+    let text = "ab\u{ad}\u{e31}cd";
+    assert_eq!(texts(&mono(text, 4.0), text), ["ab\u{ad}\u{e31}c", "d"]);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use crate::automaton::{ANSWERS, BREAK, HELD, HOLD, MANDATORY, Set, compile, names, number};
+use crate::automaton::{ANSWERS, BREAK, HELD, HOLD, MANDATORY, MARK, Set, compile, names, number};
 use crate::props::Columns;
 use crate::trie;
 use crate::ucd::{CODE_POINTS, Ucd, Values};
@@ -237,6 +237,8 @@ pub(super) const MANDATORY: u16 = {MANDATORY};
 pub(super) const HOLD: u16 = {HOLD};
 /// There is one where `HOLD` was last answered.
 pub(super) const HELD: u16 = {HELD};
+/// The character is a mark on the one before it (LB9, WB4, SB5).
+pub(super) const MARK: u16 = {MARK};
 /// The bits of the answers, below the next state.
 pub(super) const ANSWERS: u32 = {ANSWERS};
 
