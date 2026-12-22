@@ -2924,7 +2924,6 @@ with its reason.
 | Files that the suites' own `DISABLED` lists name | All but `CMAP-3.tests`, whose Mac OS Turkish `cmap` FæType maps |
 | Lines for other backends, and for fonts that FæType rejects | — |
 | `FeatureVariations` 1.1's lookup variations | OpenType 1.9 does not define them |
-| Lines whose run starts with a mark that `hb-shape` shapes without `--bot`, the start-of-text flag | FæType treats the run as starting its paragraph. The line runs when the Indic, Khmer, or Myanmar shaper or the USE gives that mark a dotted circle anyway, as the start of a broken cluster |
 | Lines that remove default-ignorables present in their input, and the extents of colour glyphs | — |
 | Some lines with a `--font-size` | Those with a size per axis or a negative one, and those of varied faces with `GPOS`, whose deltas HarfBuzz rounds at the scaled size |
 

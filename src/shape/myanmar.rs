@@ -323,21 +323,6 @@ pub fn setup_syllables(buffer: &mut Buffer) {
     syllable::setup(buffer, 0, &found);
 }
 
-/// Whether the first syllable of the characters `text` is broken, so it
-/// takes a dotted circle wherever it stands. O(text).
-pub fn starts_broken_syllable(text: &[u32]) -> bool {
-    let infos: Vec<GlyphInfo> = text
-        .iter()
-        .map(|&u| GlyphInfo {
-            shaper: category(u),
-            ..GlyphInfo::new(u, 0)
-        })
-        .collect();
-    syllables(&infos)
-        .first()
-        .is_some_and(|&(_, kind)| kind == BROKEN)
-}
-
 /// Where reordering puts a glyph in its syllable, in order, kept in its
 /// `shaper_position`.
 mod position {
@@ -557,13 +542,6 @@ mod tests {
         reorder_syllable(&mut b, 0, input.len());
         let order: Vec<u32> = b.info.iter().map(|i| i.codepoint).collect();
         assert_eq!(order, [0x102D, 0x1004, 0x103A, 0x1039]);
-    }
-
-    #[test]
-    fn broken_syllables_start_with_a_mark() {
-        assert!(starts_broken_syllable(&[0x102D]));
-        assert!(!starts_broken_syllable(&[0x1000, 0x102D]));
-        assert!(!starts_broken_syllable(&[0x200C]));
     }
 
     #[test]

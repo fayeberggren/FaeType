@@ -10,12 +10,6 @@
 //! from passes: the tables FæType does not read, vertical and rotated
 //! layout, other shaping backends, HarfBuzz output options, Zawgyi, and
 //! Arabic presentation-form fallback, as `docs/design.md` excludes them.
-//! A line whose run starts with a mark and that `hb-shape` shapes without
-//! `--bot` is counted apart too: FæType treats a run that starts its text
-//! as the start of a paragraph, where such a mark takes a dotted circle
-//! (`docs/design.md`, Paragraph layout); but such a line runs when the
-//! Indic, Khmer, or Myanmar shaper or the Universal Shaping Engine gives
-//! the mark a dotted circle anyway, as the start of a broken cluster.
 //! FæType shapes in font units; at `--font-size`, the
 //! suite scales the result by HarfBuzz's fixed-point rule, rounding a
 //! left-to-right mark's offset before its base's advance is taken off it
@@ -34,14 +28,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance};
-use faetype::shape::indic::{category, machine};
-use faetype::shape::plan::{self, Feature};
-use faetype::shape::tag;
-use faetype::shape::{
-    Direction, Run, ShapedRun, khmer, myanmar, native_direction, shape, universal,
-};
+use faetype::shape::plan::Feature;
+use faetype::shape::{Direction, Run, ShapedRun, native_direction, shape};
 use faetype::tables::cff::{Cff, Index};
-use faetype::tables::layout::Table;
 use faetype::tables::{Tag, u16_at};
 use faetype::unicode::props::{self, Script};
 
@@ -300,7 +289,6 @@ struct Options {
     no_advances: bool,
     show_flags: bool,
     show_extents: bool,
-    bot: bool,
     remove_default_ignorables: bool,
     before: Vec<u32>,
     after: Vec<u32>,
@@ -441,31 +429,6 @@ impl Fonts {
     }
 }
 
-/// The chosen `GSUB` script of `face` for `script` and `language`, as
-/// the plan selects it. O(tags × log scripts).
-fn gsub_script(face: &Face, script: Script, language: &str) -> Option<Tag> {
-    let table = Table::parse(face.font().table(Tag::new(b"GSUB"))?).ok()?;
-    let tags = tag::tags(script, language);
-    tags.scripts
-        .iter()
-        .chain(&[tag::DFLT, tag::DFLT_LANGUAGE, tag::LATN])
-        .copied()
-        .find(|&t| table.find_script(t).is_some())
-}
-
-/// Whether `input` starts with a broken cluster of the Indic shaper's
-/// syllables, which takes a dotted circle wherever it stands. O(input).
-fn starts_broken_cluster(input: &[u32]) -> bool {
-    let categories: Vec<u8> = input
-        .iter()
-        .filter_map(|&u| char::from_u32(u))
-        .map(|c| category::properties(c).0 as u8)
-        .collect();
-    machine::syllables(&categories)
-        .first()
-        .is_some_and(|&(_, kind)| kind == machine::Kind::Broken as u8)
-}
-
 /// How a line ended.
 enum Outcome {
     Pass,
@@ -585,8 +548,9 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
             }
             "--show-flags" => options.show_flags = true,
             "--show-extents" => options.show_extents = true,
-            "--bot" => options.bot = true,
-            "--eot" | "--preserve-default-ignorables" => {}
+            // FæType takes a run that starts or ends its text to start or
+            // end the paragraph.
+            "--bot" | "--eot" | "--preserve-default-ignorables" => {}
             "--remove-default-ignorables" => options.remove_default_ignorables = true,
             "--unicodes-before" => options.before = code_points(value),
             "--unicodes-after" => options.after = code_points(value),
@@ -681,33 +645,6 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
     let direction = options
         .direction
         .unwrap_or_else(|| native_direction(script).unwrap_or(Direction::LeftToRight));
-    let chosen_script = gsub_script(&face, script, &options.language);
-    let leading_mark = options.before.is_empty()
-        && input.first().is_some_and(|&u| {
-            char::from_u32(u).is_some_and(|c| {
-                use faetype::unicode::props::GeneralCategory::*;
-                matches!(props::get(c).general_category, Mn | Mc | Me)
-            })
-        });
-    // A `morx` face without `GSUB` takes no script shaper.
-    let sfnt = face.font();
-    let morx_only =
-        sfnt.table(Tag::new(b"morx")).is_some() && sfnt.table(Tag::new(b"GSUB")).is_none();
-    let broken_start = !morx_only
-        && match script {
-            _ if plan::indic_shaper(script, chosen_script) => starts_broken_cluster(&input),
-            Script::Khmer => khmer::starts_broken_syllable(&input),
-            Script::Myanmar if plan::complex_shaper(script, chosen_script) => {
-                myanmar::starts_broken_syllable(&input)
-            }
-            _ if plan::universal_shaper(script, chosen_script) => {
-                universal::starts_broken_syllable(&input)
-            }
-            _ => false,
-        };
-    if leading_mark && !options.bot && face.glyph('\u{25CC}').is_some() && !broken_start {
-        return Outcome::Skip("a leading mark without --bot".into());
-    }
     if options.remove_default_ignorables
         && input
             .iter()

@@ -161,25 +161,6 @@ fn syllables(infos: &[GlyphInfo]) -> (usize, Vec<(usize, u8)>) {
     (first, clusters.collect())
 }
 
-/// Whether the first cluster of the characters `text` is broken, so it
-/// takes a dotted circle wherever it stands. O(text log overrides).
-pub fn starts_broken_syllable(text: &[u32]) -> bool {
-    let infos: Vec<GlyphInfo> = text
-        .iter()
-        .map(|&u| {
-            let mut info = GlyphInfo::new(u, 0);
-            let mut flags = 0;
-            super::unicode::set_props(&mut info, &mut flags);
-            info.shaper = char::from_u32(u).map_or(Category::O, category::category) as u8;
-            info
-        })
-        .collect();
-    let (_, clusters) = syllables(&infos);
-    clusters
-        .first()
-        .is_some_and(|&(_, kind)| kind == Kind::Broken as u8)
-}
-
 /// Validates the run's clusters, the first pause, before any lookup of
 /// the shaper's: numbers them and marks each unsafe to break inside
 /// ([`syllable::setup`]); enables `rphf` on a repha, or on the first
@@ -558,9 +539,6 @@ mod tests {
         let mut buffer = classified(&[0x1B36]);
         setup_syllables(&PLAN, &t, None, &mut buffer);
         assert_eq!(codepoints(&buffer), [0x1B36]);
-        // A run that starts with a lone mark starts broken.
-        assert!(starts_broken_syllable(&[0x1B36, 0x1B13]));
-        assert!(!starts_broken_syllable(&[0x1B13, 0x1B36]));
     }
 
     #[test]
