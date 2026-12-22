@@ -17,6 +17,7 @@ use crate::unicode::props::GeneralCategory;
 use super::accel::Found;
 use super::apply::{MAX_CONTEXT, glyph_props};
 use super::buffer::{Buffer, GlyphInfo, uflag};
+use super::sanitize::byte_limit;
 
 /// The AAT feature type of language tags.
 const LANGUAGE_TAG_TYPE: u16 = 39;
@@ -49,12 +50,16 @@ pub fn chain_flags(morx: &Morx, ltag: Option<&[u8]>, language: &str) -> Vec<u32>
 const MAX_SUBTABLES: u64 = 1024;
 
 /// Whether `morx` applies: its chains claim no more than `MAX_SUBTABLES`
-/// subtables together. O(chains).
+/// subtables together, and their feature records, which may overlap, take
+/// fewer bytes than HarfBuzz checks of a table (`sanitize::byte_limit`).
+/// O(chains).
 pub fn within_limits(morx: &Morx) -> bool {
-    let subtables: u64 = (morx.chains())
-        .map(|chain| u64::from(chain.subtable_count))
-        .sum();
-    subtables <= MAX_SUBTABLES
+    let (mut subtables, mut feature_bytes) = (0, 0);
+    for chain in morx.chains() {
+        subtables += u64::from(chain.subtable_count);
+        feature_bytes += 12 * chain.features().len() as u64;
+    }
+    subtables <= MAX_SUBTABLES && feature_bytes < byte_limit(morx.size()) as u64
 }
 
 /// What subtables read.
@@ -162,16 +167,21 @@ impl ClassSet {
 /// reach. `None` for a subtable that may act without a glyph of such a
 /// class, at the end of the text or on a glyph its table does not list,
 /// and for one without a state machine, with a malformed one, or with one
-/// of more than `SET_CLASSES` classes. O(the table's size).
+/// of more than `SET_CLASSES` classes. Subtables may share their states,
+/// so the searches together read fewer bytes of them than HarfBuzz checks
+/// of a table (`sanitize::byte_limit`); one that would pass that finds
+/// `None`. O(the table's size).
 pub fn completers(morx: &Morx) -> Vec<Option<Box<ClassSet>>> {
+    let mut left = byte_limit(morx.size());
     morx.chains()
         .flat_map(|chain| chain.subtables())
         .map(|Subtable { kind, body, .. }| {
+            let left = &mut left;
             let classes = match kind {
-                0 => completer_classes(&Rearrangement::new(body).ok()?),
-                1 => completer_classes(&Contextual::new(body).ok()?),
-                2 => completer_classes(&Ligature::new(body).ok()?),
-                5 => completer_classes(&Insertion::new(body).ok()?),
+                0 => completer_classes(&Rearrangement::new(body).ok()?, left),
+                1 => completer_classes(&Contextual::new(body).ok()?, left),
+                2 => completer_classes(&Ligature::new(body).ok()?, left),
+                5 => completer_classes(&Insertion::new(body).ok()?, left),
                 _ => None,
             };
             classes.map(Box::new)
@@ -180,18 +190,21 @@ pub fn completers(morx: &Morx) -> Vec<Option<Box<ClassSet>>> {
 }
 
 /// The classes that complete an action in `machine`, as [`completers`]
-/// gives them. O(states × classes), which is at most the subtable's size.
-fn completer_classes<'a>(machine: &impl Machine<'a>) -> Option<ClassSet> {
+/// gives them, its states' rows drawn from the `left` bytes. O(states
+/// reached × classes).
+fn completer_classes<'a>(machine: &impl Machine<'a>, left: &mut usize) -> Option<ClassSet> {
     let table = machine.table();
     let classes = u16::try_from(table.class_count()).ok()?;
     if usize::from(classes) > SET_CLASSES {
         return None;
     }
     let mut completers = ClassSet::default();
-    let mut reached = vec![false; table.state_count()];
+    // No entry leads to a state past `u16`.
+    let mut reached = vec![false; table.state_count().min(1 << 16)];
     *reached.get_mut(usize::from(START_OF_TEXT))? = true;
     let mut states = vec![START_OF_TEXT];
     while let Some(state) = states.pop() {
+        *left = (left.checked_sub(2 * usize::from(classes))).filter(|&left| left > 0)?;
         for class in 0..classes {
             let entry = table.entry(state, class).ok()?;
             if machine.is_actionable(&entry) {

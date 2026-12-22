@@ -259,6 +259,8 @@ Typography (AAT). FæType reads it for faces without `GSUB`:
 - Its rearrangement, contextual, ligature, noncontextual, and insertion
   subtables run in order. The operation limit of [shaping](#shaping) that
   bounds `GSUB` bounds each state machine too.
+- The length that a chain or a subtable claims leads to the next one and does
+  not bound what it holds, as HarfBuzz has it for the GeezaPro of macOS 15.
 - As in HarfBuzz, a subtable runs only when the run holds a glyph of its class
   table that leaves the start state or acts in it. Unless its state machine can
   act at the end of the text or on a glyph its table does not list, the run
@@ -798,6 +800,7 @@ full here too:
 | Input sequences and ligature components | Longer than 64 glyphs do not match |
 | Syllables | Longer than 64 glyphs are cut into pieces of 64, and their glyphs merge into one cluster (`HB_MAX_SYLLABLE_LENGTH`) |
 | Subtables of `morx` | 1.024 over all its chains. A table that claims more is ignored |
+| Bytes of `morx` | Fewer than 64 per byte of the table, as for `GSUB`, both of its chains' feature records and of the state machines searched for the classes that complete an action. A table with more records is ignored. A subtable past the search's limit runs whenever a glyph sets it off |
 | Glyph buffer | 512 × the run's input length, and never less than 65.536 glyphs |
 | Operations | 65.536 × the run's input length, never less than 524.288 nor more than 1.073.741.823 |
 

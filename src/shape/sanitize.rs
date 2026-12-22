@@ -61,9 +61,15 @@ impl Budget {
     fn new(len: usize) -> Budget {
         Budget {
             subtables: 0x4000 - 1,
-            bytes: len.saturating_mul(64).clamp(0x4000, 0x3FFF_FFFF),
+            bytes: byte_limit(len),
         }
     }
+}
+
+/// The bytes that checking a table of `len` bytes must read fewer than
+/// (`Budget`). O(1).
+pub(super) fn byte_limit(len: usize) -> usize {
+    len.saturating_mul(64).clamp(0x4000, 0x3FFF_FFFF)
 }
 
 /// Whether `GSUB` or `GPOS` (`which`) `data` passes HarfBuzz's checks

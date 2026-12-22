@@ -8,10 +8,11 @@ use std::sync::Arc;
 use crate::face::{Face, FaceInstance};
 use crate::outline::glyf::tests::simple_glyph;
 use crate::tables::layout::tests::{classes2, coverage1};
+use crate::tables::morx::Morx;
 use crate::tables::tests::{Bytes, sfnt};
 use crate::unicode::props::Script;
 
-use super::{Direction, Feature, Run, shape};
+use super::{Direction, Feature, Run, aat, shape};
 
 /// The glyph of each character the test faces map: 'a'–'z' to 1–26, a
 /// space to 27, U+0301 and U+0323 to 28 and 29, 'é' to 30, the Hangul
@@ -1297,6 +1298,61 @@ fn a_ligature_action_that_reads_past_a_table_ends_alone() {
     );
     let shaped = run(&face(&[(b"morx", table)]), "abac", &[]);
     assert_eq!(glyphs(&shaped), [1, 2, 50]);
+}
+
+#[test]
+fn a_morx_subtable_is_read_past_the_length_it_claims() {
+    const PUSH: u16 = 0x8000;
+    const ACT: u16 = 0x2000;
+    // 'a' then 'b' makes 50, the last word of the table.
+    let mut actions = Bytes::default();
+    actions.u32(0x3FFF_FFFF - 1).u32(0xBFFF_FFFF);
+    let table = morx(
+        2,
+        &[4, 5],
+        &[&[0, 0, 0, 0, 1, 0], &[0; 6], &[0, 0, 0, 0, 1, 2]],
+        &[&[0, 0, 0], &[2, PUSH, 0], &[0, PUSH | ACT, 0]],
+        &[actions.0, vec![0, 0], vec![0, 50]],
+    );
+    // The chain's length is at 12 and the subtable's at 24.
+    for claims in [&[][..], &[12], &[24], &[12, 24]] {
+        let mut table = table.clone();
+        for &at in claims {
+            let length = u32::from_be_bytes(table[at..at + 4].try_into().expect("4 bytes"));
+            table[at..at + 4].copy_from_slice(&(length - 2).to_be_bytes());
+        }
+        let shaped = run(&face(&[(b"morx", table)]), "abab", &[]);
+        assert_eq!(glyphs(&shaped), [50, 50], "short at {claims:?}");
+    }
+}
+
+#[test]
+fn the_search_for_completers_stays_within_the_bytes_checked() {
+    // 1.000 subtables read one machine of 40 states and 500 classes,
+    // which lies after them; each state leads to the next.
+    let (count, states, classes) = (1000, 40, 500);
+    let mut table = Bytes::default();
+    table.u16(2).u16(0).u32(1);
+    table.u32(1).u32(16 + 28 * count).u32(0).u32(count);
+    for i in 0..count {
+        let classes_at = 28 * (count - i) - 12;
+        table.u32(28).u32(0x2000_0000).u32(1);
+        table.u32(classes).u32(classes_at).u32(classes_at + 8);
+        table.u32(classes_at + 8 + 2 * classes * states);
+    }
+    table.u16(8).u16(1).u16(1).u16(4);
+    for state in 0..states {
+        for class in 0..classes {
+            table.u16(if class == 4 { state as u16 } else { 0 });
+        }
+    }
+    for state in 0..states {
+        table.u16(((state + 1) % states) as u16).u16(0);
+    }
+    let completers = aat::completers(&Morx::parse(&table.0).expect("a table"));
+    let found = completers.iter().filter(|set| set.is_some()).count();
+    assert_eq!(completers.len(), 1000);
+    assert_eq!(found, (64 * table.0.len() - 1) / 40_000);
 }
 
 #[test]

@@ -85,7 +85,9 @@ fn binary_search(data: &[u8], words: usize, glyph: u16, segments: bool) -> Optio
     None
 }
 
-/// A `morx` table: its chains.
+/// A `morx` table: its chains. The length a chain or a subtable claims
+/// must fit the table and leads to the next one, but does not bound what
+/// it holds, as in HarfBuzz: some fonts claim too few bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Morx<'a> {
     data: &'a [u8],
@@ -120,7 +122,7 @@ pub struct Subtable<'a> {
     /// insertion.
     pub kind: u8,
     pub flags: u32,
-    /// The subtable after its 12-byte header.
+    /// The table from the end of the subtable's 12-byte header on.
     pub body: &'a [u8],
 }
 
@@ -145,6 +147,11 @@ impl<'a> Morx<'a> {
         })
     }
 
+    /// The table's size in bytes.
+    pub fn size(&self) -> usize {
+        self.data.len()
+    }
+
     /// The chains in order, ending at the first that does not fit. O(1)
     /// per chain.
     pub fn chains(&self) -> impl Iterator<Item = Chain<'a>> + 'a {
@@ -160,16 +167,16 @@ impl<'a> Morx<'a> {
             let length = u32_at(data, at + 4).ok()? as usize;
             let features = u32_at(data, at + 8).ok()? as usize;
             let subtable_count = u32_at(data, at + 12).ok()?;
-            let chain = slice(data, at, length).ok()?;
-            let feature_bytes = slice(chain, 16, features.checked_mul(12)?).ok()?;
-            let subtables = from(chain, 16 + 12 * features).ok()?;
             if length < 16 {
                 return None;
             }
+            slice(data, at, length).ok()?;
+            let features = slice(data, at + 16, features.checked_mul(12)?).ok()?;
+            let subtables = from(data, at + 16 + features.len()).ok()?;
             at += length;
             Some(Chain {
                 default_flags,
-                features: feature_bytes,
+                features,
                 subtables,
                 subtable_count,
             })
@@ -178,7 +185,7 @@ impl<'a> Morx<'a> {
 }
 
 impl<'a> Chain<'a> {
-    pub fn features(&self) -> impl Iterator<Item = ChainFeature> + 'a {
+    pub fn features(&self) -> impl ExactSizeIterator<Item = ChainFeature> + 'a {
         self.features.chunks_exact(12).map(|record| ChainFeature {
             kind: u16::from_be_bytes([record[0], record[1]]),
             setting: u16::from_be_bytes([record[2], record[3]]),
@@ -204,13 +211,14 @@ impl<'a> Chain<'a> {
             if length < 12 {
                 return None;
             }
-            let subtable = slice(data, at, length).ok()?;
+            slice(data, at, length).ok()?;
+            let body = &data[at + 12..];
             at += length;
             Some(Subtable {
                 coverage: (coverage >> 24) as u8,
                 kind: coverage as u8,
                 flags,
-                body: &subtable[12..],
+                body,
             })
         })
     }
