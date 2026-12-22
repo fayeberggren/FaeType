@@ -80,7 +80,7 @@ image refines its blocks over several scans.
 | Huffman tables | The defaults of T.81, the JPEG standard, for a sequential image that defines none, as libjpeg-turbo installs them for Motion JPEG |
 | Components | One (greyscale), three, or four |
 | Sampling | Factors from 1 to 4 whose ratios to the largest are whole numbers, which covers 4:4:4, 4:2:2, 4:2:0, 4:4:0, and 4:1:1. Fractional ratios fail, as in libjpeg-turbo |
-| Upsampling | As libjpeg-turbo's default: its triangle filter for 2:1 ratios, and replication for the others |
+| Upsampling | As `djpeg` does by default: a triangle filter for 2:1 ratios, and replication for the others |
 
 Arithmetic coding, the lossless and hierarchical processes, and 12-bit
 precision fail the image, which then draws nothing. A progressive image whose

@@ -4,14 +4,14 @@
 //! except where stated below.
 //!
 //! Sampling factors run from 1 to 4, and each component's ratio to the
-//! largest must be whole, as in libjpeg-turbo; `upsample` brings them to
-//! full resolution. Three components are YCbCr with a JFIF marker, else as
-//! an Adobe marker's transform says, else RGB when the component IDs are
-//! `R`, `G`, `B`, else YCbCr; four are CMYK, or YCCK by an Adobe marker's
-//! transform 2, with stored CMYK inverted under an Adobe marker, so
-//! R = C·K / 255, and not otherwise, where djpeg inverts every CMYK image.
-//! A progressive image whose scans leave coefficients unrefined decodes
-//! without libjpeg-turbo's block smoothing.
+//! largest must be whole; `upsample` brings them to full resolution. Three
+//! components are YCbCr with a JFIF marker, else as an Adobe marker's
+//! transform says, else RGB when the component IDs are `R`, `G`, `B`, else
+//! YCbCr; four are CMYK, or YCCK by an Adobe marker's transform 2, with
+//! stored CMYK inverted under an Adobe marker, so R = C·K / 255, and not
+//! otherwise, where djpeg inverts every CMYK image. A progressive image
+//! whose scans leave coefficients unrefined decodes without
+//! libjpeg-turbo's block smoothing.
 //! Arithmetic coding, lossless and hierarchical processes, and 12-bit
 //! precision are unsupported. A progressive image's coefficients may take
 //! at most 64 MiB, and an image at most 500 scans, the limit of
@@ -753,7 +753,18 @@ fn write_row<const N: usize>(
 /// O(pixels × components).
 fn write_pixels(frame: &Frame, color: ColorSpace, output: &mut [u8]) {
     let width = frame.width;
-    let mut rows: Vec<Vec<u8>> = frame.components.iter().map(|_| vec![0; width]).collect();
+    let ratio = |component: &Component| {
+        (
+            frame.max_horizontal / component.horizontal,
+            frame.max_vertical / component.vertical,
+        )
+    };
+    // Each component's row, as wide as its samples make it.
+    let mut rows: Vec<Vec<u8>> = frame
+        .components
+        .iter()
+        .map(|component| vec![0; component.width * ratio(component).0])
+        .collect();
     let planes: Vec<Plane> = frame
         .components
         .iter()
@@ -764,13 +775,11 @@ fn write_pixels(frame: &Frame, color: ColorSpace, output: &mut [u8]) {
             height: component.height,
         })
         .collect();
+    let mut sums = Vec::new();
     for (y, pixels) in output.chunks_exact_mut(4 * width).enumerate() {
         for ((row, plane), component) in rows.iter_mut().zip(&planes).zip(&frame.components) {
-            let (horizontal, vertical) = (
-                frame.max_horizontal / component.horizontal,
-                frame.max_vertical / component.vertical,
-            );
-            upsample_row(plane, horizontal, vertical, y, row);
+            let (horizontal, vertical) = ratio(component);
+            upsample_row(plane, horizontal, vertical, y, &mut sums, row);
         }
         match color {
             ColorSpace::Gray => write_row(&rows, pixels, |[y]| [y; 3]),
