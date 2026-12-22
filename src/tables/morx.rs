@@ -135,6 +135,11 @@ pub mod coverage {
 }
 
 impl<'a> Morx<'a> {
+    /// The table's bytes.
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
     /// The table in `data`, versions 2 and 3. O(1).
     pub fn parse(data: &'a [u8]) -> Result<Morx<'a>> {
         let version = u16_at(data, 0)?;
@@ -270,21 +275,19 @@ impl<'a> StateTable<'a> {
         self.states.len() / (2 * self.classes as usize)
     }
 
-    /// The class of `glyph`: deleted, its lookup's, or out of bounds.
-    /// O(log n).
-    pub fn class(&self, glyph: u16, glyph_count: u16) -> u16 {
-        self.listed_class(glyph, glyph_count)
-            .unwrap_or(class::OUT_OF_BOUNDS)
-    }
-
-    /// The class of `glyph` when it is deleted or the lookup gives it one
-    /// of the table's classes. O(log n).
-    pub fn listed_class(&self, glyph: u16, glyph_count: u16) -> Option<u16> {
+    /// The class of `glyph` when it is deleted or its value in the table's
+    /// class lookup table, which `value` looks up as [`lookup`] does, is
+    /// one of the table's classes; otherwise it is out of bounds. O(1)
+    /// besides `value`.
+    pub fn listed_class(
+        &self,
+        glyph: u16,
+        value: impl FnOnce(&'a [u8]) -> Option<u16>,
+    ) -> Option<u16> {
         if glyph == DELETED_GLYPH {
             return Some(class::DELETED_GLYPH);
         }
-        lookup(self.class_table, glyph, glyph_count)
-            .filter(|&class| u32::from(class) < self.classes)
+        value(self.class_table).filter(|&class| u32::from(class) < self.classes)
     }
 
     /// The entry of `state` at `class`, one of the table's. O(1).

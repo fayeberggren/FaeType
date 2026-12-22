@@ -791,7 +791,7 @@ most 16.383 subtables, in 512 KiB.
 | For each lookup and subtable, a coverage digest: 3 × 64 bits of hashed glyph IDs, which can report a glyph it lacks but never miss one it has | Skipping the lookup or subtable in O(1) |
 | For each subtable of `morx` with at most 512 classes, a bit per class whose glyphs can complete an action | Skipping the subtable in a run without such a glyph |
 | Each character's glyph, in 512 entries | Mapping |
-| Each glyph's coverage index, class, and `GDEF` properties, and for each pair of glyphs which subtable of a pair lookup applies, or the advance it adds when that is all it does; and each pair's kerning in a `kern` subtable; in 4.096 entries together | Later shaping calls |
+| Each glyph's coverage index, class, and `GDEF` properties, and for each pair of glyphs which subtable of a pair lookup applies, or the advance it adds when that is all it does; each glyph's class and substitute in `morx`, and each pair's kerning in a `kern` subtable; in 4.096 entries together | Later shaping calls |
 
 An entry of the last two is one atomic word, which threads share without
 locks.

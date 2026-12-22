@@ -221,7 +221,8 @@ pub const GPOS: usize = 1;
 /// The table [`Found`] keys `GDEF`'s searches by, after `GSUB` and
 /// `GPOS`.
 pub const GDEF: usize = 2;
-/// The table [`Found`] keys the pairs of `kern` by.
+/// The table [`Found`] keys the searches of `morx` and the pairs of `kern`
+/// by.
 pub const APPLE: usize = 3;
 
 /// What a search in a table finds for a glyph.

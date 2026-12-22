@@ -14,7 +14,7 @@ use crate::tables::morx::{
 use crate::tables::{Result, from, slice, u16_at, u32_at};
 use crate::unicode::props::GeneralCategory;
 
-use super::accel::Found;
+use super::accel::{APPLE, Found, Search};
 use super::apply::{MAX_CONTEXT, glyph_props};
 use super::buffer::{Buffer, GlyphInfo, uflag};
 use super::sanitize::byte_limit;
@@ -65,12 +65,34 @@ pub fn within_limits(morx: &Morx) -> bool {
 /// What subtables read.
 struct Context<'a, 'b> {
     buffer: &'b mut Buffer,
+    /// The `morx` table.
+    data: &'a [u8],
     gdef: Gdef<'a>,
     found: &'a Found,
     glyph_count: u16,
 }
 
 impl Context<'_, '_> {
+    /// The value of `glyph` in `table`, a lookup table of a `morx`
+    /// subtable, as [`morx::lookup`] finds it. The lookup table's offset
+    /// keys it, as each runs to the end of `morx`, wherever it begins.
+    /// O(log g) for the g glyphs or segments it lists, O(1) when the face's
+    /// cache holds it.
+    fn lookup(&self, table: &[u8], glyph: u16) -> Option<u16> {
+        let find = || morx::lookup(table, glyph, self.glyph_count);
+        let offset = (table.as_ptr() as usize).wrapping_sub(self.data.as_ptr() as usize);
+        let found = self.found.search(APPLE, Search::Class, offset, glyph, || {
+            find().map_or(0, |value| 0x1_0000 | u32::from(value))
+        });
+        (found & 0x1_0000 != 0).then_some(found as u16)
+    }
+
+    /// The class of `glyph` in `table` ([`StateTable::listed_class`]).
+    /// O(as [`Context::lookup`]).
+    fn listed_class(&self, table: &StateTable, glyph: u16) -> Option<u16> {
+        table.listed_class(glyph, |classes| self.lookup(classes, glyph))
+    }
+
     /// Marks `info` deleted when `glyph` is the deleted glyph, and gives
     /// it `glyph`'s `GDEF` properties: also for a deleted glyph when
     /// `both`, as replacements do, and otherwise only for others, as
@@ -237,6 +259,7 @@ pub fn substitute(
 ) {
     let mut context = Context {
         buffer,
+        data: morx.data(),
         gdef,
         found,
         glyph_count,
@@ -292,8 +315,8 @@ fn apply_chain<'a>(
     }
 }
 
-/// Applies one subtable. O(n) transitions with their actions, or O(n log
-/// n) for a noncontextual subtable.
+/// Applies one subtable. O(n) transitions with their actions, or
+/// substitutions, each with a lookup ([`Context::lookup`]).
 fn apply_subtable(
     context: &mut Context,
     subtable: &Subtable,
@@ -315,8 +338,8 @@ fn apply_subtable(
 
 /// Drives `machine` over the run when one of the run's glyphs sets it off
 /// from its start state and, where its `completers` are known, one
-/// completes an action. O(n log g) for the g glyphs its table lists,
-/// besides the drive.
+/// completes an action. O(n) lookups ([`Context::lookup`]), besides the
+/// drive.
 fn run<'a>(
     context: &mut Context,
     machine: &mut impl Machine<'a>,
@@ -332,7 +355,7 @@ fn run<'a>(
     };
     let (mut set_off, mut completed) = (false, completers.is_none());
     for info in &context.buffer.info {
-        let Some(class) = table.listed_class(info.glyph, context.glyph_count) else {
+        let Some(class) = context.listed_class(table, info.glyph) else {
             continue;
         };
         set_off = set_off || sets_off(class);
@@ -361,21 +384,23 @@ const DONT_ADVANCE: u16 = 0x4000;
 const START_OF_TEXT: u16 = 0;
 
 /// Drives `machine` over the run, marking glyphs unsafe to break where a
-/// break would change the machine's path. O(n + epsilon transitions),
-/// within the operation budget.
+/// break would change the machine's path. O(n + epsilon transitions) with
+/// their lookups ([`Context::lookup`]) and actions, within the operation
+/// budget.
 fn drive<'a>(context: &mut Context, machine: &mut impl Machine<'a>) -> Result<()> {
     if !machine.in_place() {
         context.buffer.clear_output();
     }
     let table = *machine.table();
-    let glyph_count = context.glyph_count;
     let mut state = START_OF_TEXT;
     context.buffer.idx = 0;
     let result = (|| -> Result<()> {
         while context.buffer.successful {
             let buffer = &*context.buffer;
             let class = if buffer.idx < buffer.len() {
-                table.class(buffer.cur().glyph, glyph_count)
+                context
+                    .listed_class(&table, buffer.cur().glyph)
+                    .unwrap_or(class::OUT_OF_BOUNDS)
             } else {
                 class::END_OF_TEXT
             };
@@ -452,6 +477,9 @@ impl<'a> Machine<'a> for Rearrangement<'a> {
         entry.flags & 0x000F != 0
     }
 
+    /// O(1), or O(the glyphs since the marked first one, at most 64, and
+    /// those of the clusters they merge with) for one that reorders, charged
+    /// as the merges are.
     fn transition(&mut self, context: &mut Context, entry: &Entry) -> Result<()> {
         let buffer = &mut *context.buffer;
         let flags = entry.flags;
@@ -517,11 +545,12 @@ impl<'a> Contextual<'a> {
         })
     }
 
-    /// The substitute of `glyph` in substitution table `index`. O(log n).
-    fn substitute(&self, index: u16, glyph: u16, glyph_count: u16) -> Option<u16> {
+    /// The substitute of `glyph` in substitution table `index`. O(as
+    /// [`Context::lookup`]).
+    fn substitute(&self, context: &Context, index: u16, glyph: u16) -> Option<u16> {
         let offset = u32_at(self.substitutions, 4 * usize::from(index)).ok()?;
         let lookup = from(self.substitutions, offset as usize).ok()?;
-        morx::lookup(lookup, glyph, glyph_count)
+        context.lookup(lookup, glyph)
     }
 }
 
@@ -552,7 +581,7 @@ impl<'a> Machine<'a> for Contextual<'a> {
         let current_index = u16_at(entry.data, 2)?;
         if mark_index != 0xFFFF && self.mark < len {
             let glyph = context.buffer.info[self.mark].glyph;
-            if let Some(substitute) = self.substitute(mark_index, glyph, context.glyph_count) {
+            if let Some(substitute) = self.substitute(context, mark_index, glyph) {
                 let end = (idx + 1).min(len);
                 context.buffer.unsafe_to_break(self.mark, end);
                 context.replace_inplace(self.mark, substitute);
@@ -561,7 +590,7 @@ impl<'a> Machine<'a> for Contextual<'a> {
         if current_index != 0xFFFF {
             let at = idx.min(len - 1);
             let glyph = context.buffer.info[at].glyph;
-            if let Some(substitute) = self.substitute(current_index, glyph, context.glyph_count) {
+            if let Some(substitute) = self.substitute(context, current_index, glyph) {
                 context.replace_inplace(at, substitute);
             }
         }
@@ -811,11 +840,12 @@ impl<'a> Machine<'a> for Insertion<'a> {
     }
 }
 
-/// Type 4: substitutes every glyph through one lookup. O(n log n).
+/// Type 4: substitutes every glyph through one lookup. O(n) lookups
+/// ([`Context::lookup`]).
 fn noncontextual(context: &mut Context, body: &[u8]) {
     for i in 0..context.buffer.len() {
         let glyph = context.buffer.info[i].glyph;
-        if let Some(substitute) = morx::lookup(body, glyph, context.glyph_count) {
+        if let Some(substitute) = context.lookup(body, glyph) {
             context.replace_inplace(i, substitute);
         }
     }
