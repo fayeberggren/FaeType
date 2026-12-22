@@ -33,7 +33,7 @@ shape-cache-hit x86-64-v3 281
 outline-glyf x86-64-v3 2458
 outline-cff2 x86-64-v3 23980
 fit-light x86-64-v3 17747
-rebreak x86-64-v3 144
+rebreak x86-64-v3 116
 keystroke x86-64-v3 2002
 atlas-hit x86-64-v3 101
 shared-cache-hit x86-64-v3 414
@@ -57,7 +57,7 @@ shape-cache-hit x86-64-v2 283
 outline-glyf x86-64-v2 2564
 outline-cff2 x86-64-v2 27136
 fit-light x86-64-v2 19050
-rebreak x86-64-v2 144
+rebreak x86-64-v2 116
 keystroke x86-64-v2 2018
 atlas-hit x86-64-v2 101
 shared-cache-hit x86-64-v2 420

@@ -3119,7 +3119,7 @@ multiple of its ceiling at that CPU level:
 | Outline load, `glyf`, 40 points | 3.000 | — | within (0,8 ×) | within (0,9 ×) | within (0,9 ×) | within (0,9 ×) |
 | Outline load, CFF2 with variations | 47.000 | — | within (0,5 ×) | within (0,6 ×) | within (0,5 ×) | within (0,5 ×) |
 | Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,9 ×) | within (0,95 ×) | within (0,9 ×) | within (0,9 ×) |
-| Paragraph re-break, cached runs | 200 per cluster | — | within (0,7 ×) | within (0,7 ×) | within (0,7 ×) | within (0,7 ×) |
+| Paragraph re-break, cached runs | 200 per cluster | — | within (0,6 ×) | within (0,6 ×) | within (0,7 ×) | within (0,7 ×) |
 | Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,8 ×) | within (0,8 ×) | not measured | not measured |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
