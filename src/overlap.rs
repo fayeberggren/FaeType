@@ -1559,6 +1559,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn counts_each_part_of_its_work() {
+        // Clean outlines, whose work is that of every part. For a small one
+        // the parts are the points and contours read, the tables, the pairs
+        // whose spans meet, the box tests, and the edges that rays pass.
+        let small = |outline: &[Vec<P>], parts: [u64; 5]| {
+            let work = overlaps_within(&polygons(outline), u64::MAX);
+            assert_eq!(work, (false, parts.iter().sum()));
+        };
+        // A chevron: each two of its edges that are not consecutive span
+        // the row of its middle.
+        let chevron = vec![[0, 0], [100, 50], [0, 100], [50, 50]];
+        small(&[chevron], [4 + 1, 8 * 4 + 256, 2, 1, 0]);
+        // A square, a hole in it, and an island in the hole: a ray from the
+        // hole passes the square, and one from the island both.
+        let nested = [
+            square(0, 0, 100, true),
+            square(20, 20, 60, false),
+            square(40, 40, 20, true),
+        ];
+        small(&nested, [12 + 3, 8 * 12 + 256, 0, 3 * 3, 4 + 2 * 4]);
+
+        // 65 upright bars, 2 units wide and 4 apart, are past what the
+        // tables take: a grid's cells, its listings, and the pairs listed in
+        // one cell take the place of the tables and their pairs.
+        let bars = |height: i32| {
+            let bar = |x| vec![[x, 0], [x + 2, 0], [x + 2, height], [x, height]];
+            polygons(&(0..65).map(|i| bar(4 * i)).collect::<Vec<_>>())
+        };
+        let large = |height, grids: &[[u64; 2]], pairs: u64| {
+            let grids: u64 = grids.iter().flatten().sum();
+            let work = (4 * 65 + 65) + grids + pairs + 65 * 65;
+            assert_eq!(overlaps_within(&bars(height), u64::MAX), (false, work));
+        };
+        // 2 units high, cells 2 units wide: each edge lies in 2 cells, and
+        // each of a bar's 4 cells lists the 2 edges that meet at a corner.
+        large(2, &[[130 * 2, 65 * 8]], 65 * 4);
+        // 258 units high, cells 32 units wide: a bar's upright edges lie in
+        // 9 cells each and its level ones in 1, so the listings would pass 4
+        // an edge, at which the count stops, and the cells double. A bar
+        // then has 12 listings, 3 in its column's first and last rows and 2
+        // in the 3 between, where 16 bars share each column but the last.
+        let listed = |edges: u64| edges * (edges - 1) / 2;
+        let column = |bars: u64| 2 * listed(3 * bars) + 3 * listed(2 * bars);
+        large(
+            258,
+            &[[9 * 9, 4 * 4 * 65], [5 * 5, 65 * 12]],
+            4 * column(16) + column(1),
+        );
+    }
+
     /// Each contour of `outline` with edges, its points that repeat the one
     /// before them dropped. O(p) for p points.
     fn rings(outline: &Polygons) -> Vec<Vec<P>> {
