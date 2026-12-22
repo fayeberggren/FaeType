@@ -125,7 +125,6 @@ pub struct ParagraphLayout {
     span_faces: Vec<SpanFaces>,
     /// The bidi paragraphs, in order, and their items' shaping.
     paragraphs: Vec<Prepared>,
-    items: Vec<Item>,
     shaped: Vec<Arc<Shaped>>,
     /// The level of the empty line after a final separator.
     end_level: u8,
@@ -205,7 +204,6 @@ impl ParagraphLayout {
         let span_faces: Vec<SpanFaces> = (0..spans.len())
             .map(|span| resolver.span_faces(span).clone())
             .collect();
-        let mut items: Vec<Item> = Vec::new();
         let mut shaped = Vec::new();
         let mut paragraphs = Vec::new();
         for range in bidi::paragraphs(text) {
@@ -216,14 +214,8 @@ impl ParagraphLayout {
                 .filter(|span| !span.range.is_empty())
                 .all(|span| chinese_or_japanese(&span.style.language));
             let flags = breaking::flags(&text[range.clone()], cj);
-            let first = items.len();
-            let levels = &bidi.levels;
-            items.extend(paragraph_items(text, &range, &mut resolver, levels, &flags));
-            let baselines = baseline_table(&items[first..], spans);
-            for item in &mut items[first..] {
-                let own = item.baselines(&spans[item.span].style);
-                item.shift = baseline_shift(&baselines, &own);
-            }
+            let items = paragraph_items(text, &range, &mut resolver, &bidi.levels, &flags);
+            let baselines = baseline_table(&items, spans);
             let source = Source {
                 text,
                 spans,
@@ -231,9 +223,12 @@ impl ParagraphLayout {
                 level: bidi.level,
                 flags: &flags,
             };
-            for (index, item) in items.iter().enumerate().skip(first) {
-                let piece = item.range.clone();
-                shaped.push(Arc::new(shape_range(&source, index, item, piece)));
+            let first = shaped.len();
+            for mut item in items {
+                let own = item.baselines(&spans[item.span].style);
+                item.shift = baseline_shift(&baselines, &own);
+                let whole = item.range.clone();
+                shaped.push(Arc::new(shape_range(&source, &Arc::new(item), whole)));
             }
             let uniform = bidi.levels.iter().all(|&level| level == bidi.level);
             let order = breaking::order(&shaped[first..], first);
@@ -262,7 +257,6 @@ impl ParagraphLayout {
             spans: spans.to_vec(),
             span_faces,
             paragraphs,
-            items,
             shaped,
             end_level,
             lines: Vec::new(),
@@ -329,7 +323,6 @@ impl ParagraphLayout {
             };
             let breaker = Breaker {
                 source,
-                items: &self.items,
                 shaped: &self.shaped,
                 order: &prepared.order,
                 reach: &prepared.reach,
@@ -339,8 +332,6 @@ impl ParagraphLayout {
                 text,
                 levels: &prepared.levels,
                 start: range.start,
-                items: &self.items,
-                ellipsis: None,
                 spans,
                 paragraph: index,
                 level: paragraph.level,
@@ -378,15 +369,13 @@ impl ParagraphLayout {
                 shift: 0.0,
             };
             ellipsis.shift = baseline_shift(&prepared.baselines, &ellipsis.baselines(style));
-            let mut shaped_ellipsis = shape_ellipsis(self.items.len(), &ellipsis, style);
-            let room = max_width - shaped_ellipsis.clusters[0].advance;
+            let mut ellipsis = shape_ellipsis(&Arc::new(ellipsis), style);
+            let room = max_width - ellipsis.clusters[0].advance;
             pieces.clear();
             let (cut, mut shown) = breaker.truncate(start, room, &mut pieces);
-            ellipsis.range = cut..text.len();
-            shaped_ellipsis.clusters[0].range = cut..text.len();
-            pieces.push(Piece::whole(shaped_ellipsis));
+            ellipsis.clusters[0].range = cut..text.len();
+            pieces.push(Piece::whole(ellipsis));
             shown.end += 1;
-            context.ellipsis = Some(&ellipsis);
             context.justify = None;
             let broken = Broken {
                 range: start..text.len(),
@@ -410,8 +399,6 @@ impl ParagraphLayout {
                 text,
                 levels: &[],
                 start: text.len(),
-                items: &self.items,
-                ellipsis: None,
                 spans,
                 paragraph: self.paragraphs.len().saturating_sub(1),
                 level: self.end_level,

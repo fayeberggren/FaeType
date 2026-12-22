@@ -90,7 +90,7 @@ fn stops(layout: &ParagraphLayout, line: &Line, cluster: &VisualCluster) -> Vec<
         return Vec::new();
     }
     let shaped = cluster.shaped;
-    let item = &layout.items[shaped.item];
+    let item = &shaped.item;
     let size = pixels(&layout.spans[item.span].style);
     let scale = shaped.scale;
     let text = layout.text.as_str();

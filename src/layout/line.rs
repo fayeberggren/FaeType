@@ -17,7 +17,7 @@ use crate::unicode::props;
 
 use super::breaking::{Broken, Piece};
 use super::itemize::Presentation;
-use super::shaped::{Cluster, Item, Kind, Shaped, opens, pixels};
+use super::shaped::{Cluster, Kind, Shaped, opens, pixels};
 use super::{Align, StyleSpan};
 
 /// A glyph placed in the paragraph.
@@ -64,7 +64,7 @@ impl GlyphRun {
     /// separators that end a line draw none. O(clusters + glyphs).
     pub fn glyphs(&self) -> impl Iterator<Item = Glyph> + '_ {
         let shaped = &*self.segment.shaped;
-        let baseline = self.baseline - shaped.shift;
+        let baseline = self.baseline - shaped.item.shift;
         self.segment
             .placed(self.clusters.clone())
             .filter(|placed| placed.cluster.kind != Kind::Break)
@@ -400,10 +400,6 @@ pub(super) struct Context<'a> {
     /// it is uniform.
     pub levels: &'a [u8],
     pub start: usize,
-    /// The layout's items, and the ellipsis of a line its line limit
-    /// cuts, which takes the index after them.
-    pub items: &'a [Item],
-    pub ellipsis: Option<&'a Item>,
     pub spans: &'a [StyleSpan],
     /// The index of the bidi paragraph, and its embedding level.
     pub paragraph: usize,
@@ -417,16 +413,6 @@ pub(super) struct Context<'a> {
     pub baselines: Baselines,
     /// The width a line that a soft break ends justifies to, if any.
     pub justify: Option<f32>,
-}
-
-impl Context<'_> {
-    /// Item `index`, the ellipsis past the items. O(1).
-    pub fn item(&self, index: usize) -> &Item {
-        match self.items.get(index) {
-            Some(item) => item,
-            None => self.ellipsis.expect("an ellipsis piece has its item"),
-        }
-    }
 }
 
 /// The line `broken` of `pieces` placed with its top at `top`: its pieces
@@ -633,7 +619,7 @@ pub(super) fn place(
 /// span it is shaped in. O(parts × (log spans + log clusters)).
 fn runs_of(context: &Context, segment: &Segment, baseline: f32, runs: &mut Vec<GlyphRun>) {
     let shaped = &*segment.shaped;
-    let item = context.item(shaped.item);
+    let item = &shaped.item;
     let Some(face) = &item.face else {
         return;
     };

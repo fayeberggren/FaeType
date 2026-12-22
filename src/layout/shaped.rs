@@ -6,6 +6,7 @@
 //! pixels and whether a break before them is safe.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::face::FaceInstance;
 use crate::shape::{self, Direction, Feature, Run, ShapedGlyph};
@@ -149,10 +150,9 @@ pub(super) struct Cluster {
 
 /// A shaped item, or a piece of one, with the sums that place any run of
 /// its clusters in constant time.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) struct Shaped {
-    /// The index of its item.
-    pub item: usize,
+    pub item: Arc<Item>,
     /// Its glyphs in visual order.
     pub glyphs: Vec<ShapedGlyph>,
     /// Its clusters in logical order, which partition its range.
@@ -174,18 +174,13 @@ pub(super) struct Shaped {
     /// and descent moved by its item's shift, which its lines take the
     /// largest of; zeros without a face.
     pub metrics: [f32; 3],
-    /// Its item's shift: how far its glyphs' origin sits above its line's
-    /// baseline, in pixels.
-    pub shift: f32,
 }
 
 impl Shaped {
-    /// The shaping of item `index`, `item`: `glyphs` and `clusters` at
-    /// `scale`, with their sums and the item's face's metrics. O(glyphs +
-    /// clusters).
+    /// The shaping of `item`: `glyphs` and `clusters` at `scale`, with
+    /// their sums and the item's face's metrics. O(glyphs + clusters).
     fn new(
-        index: usize,
-        item: &Item,
+        item: &Arc<Item>,
         glyphs: Vec<ShapedGlyph>,
         clusters: Vec<Cluster>,
         scale: f32,
@@ -220,7 +215,7 @@ impl Shaped {
             ]
         });
         Shaped {
-            item: index,
+            item: item.clone(),
             glyphs,
             clusters,
             scale,
@@ -228,7 +223,6 @@ impl Shaped {
             glyph_x,
             opportunities,
             metrics,
-            shift,
         }
     }
 }
@@ -252,23 +246,17 @@ pub(super) fn pixels(style: &Style) -> f32 {
 }
 
 /// The text of `range`, which starts and ends at grapheme boundaries in
-/// `item`, number `index` of the layout's, of the paragraph `source`,
-/// shaped in the item's face, script, and direction with its style's size,
-/// language, and features, which apply to the whole range; without a face,
-/// a cluster per grapheme without glyphs or advance. O(range × applied
-/// lookups), as [`shape::shape`].
-pub(super) fn shape_range(
-    source: &Source,
-    index: usize,
-    item: &Item,
-    range: Range<usize>,
-) -> Shaped {
+/// `item` of the paragraph `source`, shaped in the item's face, script, and
+/// direction with its style's size, language, and features, which apply to
+/// the whole range; without a face, a cluster per grapheme without glyphs
+/// or advance. O(range × applied lookups), as [`shape::shape`].
+pub(super) fn shape_range(source: &Source, item: &Arc<Item>, range: Range<usize>) -> Shaped {
     let style = &source.spans[item.span].style;
     let size = pixels(style);
     let at_level = item.level == source.level;
     let Some(face) = &item.face else {
         let clusters = faceless(source, &range, at_level);
-        return Shaped::new(index, item, Vec::new(), clusters, 0.0);
+        return Shaped::new(item, Vec::new(), clusters, 0.0);
     };
     let start = source.paragraph.start;
     let run = Run {
@@ -295,13 +283,13 @@ pub(super) fn shape_range(
     let shaped = shape::shape(face, &run, &features);
     let scale = size / f32::from(shaped.units_per_em.max(1));
     let clusters = clusters(source, &range, &shaped.glyphs, item.rtl(), scale, at_level);
-    Shaped::new(index, item, shaped.glyphs, clusters, scale)
+    Shaped::new(item, shaped.glyphs, clusters, scale)
 }
 
 /// The ellipsis U+2026 shaped in `item`'s face and direction with
 /// `style`: one cluster of kind [`Kind::Ellipsis`] over the item's range,
-/// the text it hides, without glyphs when the item has no face. O(1).
-pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped {
+/// without glyphs when the item has no face. O(1).
+pub(super) fn shape_ellipsis(item: &Arc<Item>, style: &Style) -> Shaped {
     let size = pixels(style);
     let ellipsis = |glyphs: Vec<ShapedGlyph>, advance: f32, scale: f32| {
         let cluster = Cluster {
@@ -313,7 +301,7 @@ pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped
             separator: false,
             block: false,
         };
-        Shaped::new(index, item, glyphs, vec![cluster], scale)
+        Shaped::new(item, glyphs, vec![cluster], scale)
     };
     let Some(face) = &item.face else {
         return ellipsis(Vec::new(), 0.0, 0.0);
@@ -527,14 +515,16 @@ mod tests {
         let [mono, ..] = test_fonts::bundled();
         let face = FaceInstance::new(mono, &[]);
         let text = "x ab\ncd";
-        let item = |level| Item {
-            range: 2..7,
-            face: Some(face.clone()),
-            script: Script::Latin,
-            presentation: Presentation::Text,
-            span: 0,
-            level,
-            shift: 0.0,
+        let item = |level| {
+            Arc::new(Item {
+                range: 2..7,
+                face: Some(face.clone()),
+                script: Script::Latin,
+                presentation: Presentation::Text,
+                span: 0,
+                level,
+                shift: 0.0,
+            })
         };
         let spans = [StyleSpan {
             range: 0..text.len(),
@@ -548,7 +538,7 @@ mod tests {
             flags: &flags(text, false),
         };
         for level in [0, 1] {
-            let shaped = shape_range(&source, 0, &item(level), 2..7);
+            let shaped = shape_range(&source, &item(level), 2..7);
             let ranges: Vec<Range<usize>> =
                 shaped.clusters.iter().map(|c| c.range.clone()).collect();
             assert_eq!(ranges, [2..3, 3..4, 4..5, 5..6, 6..7]);
@@ -561,7 +551,7 @@ mod tests {
             let first = shaped.clusters[0].glyphs.clone();
             assert_eq!(first, if level == 0 { 0..1 } else { 4..5 });
         }
-        let spaces: Vec<Kind> = shape_range(&source, 0, &item(0), 0..2)
+        let spaces: Vec<Kind> = shape_range(&source, &item(0), 0..2)
             .clusters
             .iter()
             .map(|c| c.kind)

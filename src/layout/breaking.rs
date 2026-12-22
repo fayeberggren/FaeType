@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::unicode::complex;
 use crate::unicode::segment::{graphemes, line_breaks};
 
-use super::shaped::{Cluster, Item, Kind, Shaped, Source, is_space, shape_range};
+use super::shaped::{Cluster, Kind, Shaped, Source, is_space, shape_range};
 
 /// A grapheme cluster boundary.
 pub(super) const GRAPHEME: u8 = 1;
@@ -181,8 +181,7 @@ impl Piece {
 /// What breaking one paragraph reads.
 pub(super) struct Breaker<'a> {
     pub source: Source<'a>,
-    /// The layout's items and their shaping.
-    pub items: &'a [Item],
+    /// The shaping of the layout's items.
     pub shaped: &'a [Arc<Shaped>],
     /// The paragraph's clusters in logical order, as [`order`] gives them,
     /// and their [`Reach`].
@@ -428,7 +427,7 @@ impl<'a> Breaker<'a> {
                 || (to < clusters.len() && clusters[to].unsafe_before);
             pieces.push(if cut {
                 let range = clusters[from].range.start..clusters[to - 1].range.end;
-                Piece::whole(shape_range(&self.source, index, &self.items[index], range))
+                Piece::whole(shape_range(&self.source, &whole.item, range))
             } else {
                 Piece {
                     shaped: whole.clone(),

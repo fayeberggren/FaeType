@@ -417,6 +417,19 @@ fn unsafe_breaks_reshape_both_pieces() {
     assert_eq!(advances(&layout), [vec![522.0], vec![529.0]]);
 }
 
+/// An item over `range` at `level` without a face.
+fn faceless_item(range: Range<usize>, level: u8) -> Arc<Item> {
+    Arc::new(Item {
+        range,
+        face: None,
+        script: Script::Common,
+        presentation: Presentation::Text,
+        span: 0,
+        level,
+        shift: 0.0,
+    })
+}
+
 #[test]
 fn a_negative_advance_leaves_later_lines_their_own_width() {
     use super::shaped::{Cluster, Kind, Shaped};
@@ -443,7 +456,7 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
         block: false,
     };
     let shaped = [Arc::new(Shaped {
-        item: 0,
+        item: faceless_item(0..text.len(), 0),
         glyphs: Vec::new(),
         clusters: text.char_indices().map(cluster).collect(),
         scale: 0.0,
@@ -451,7 +464,6 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
         glyph_x: Vec::new(),
         opportunities: Vec::new(),
         metrics: [0.0; 3],
-        shift: 0.0,
     })];
     let order = breaking::order(&shaped, 0);
     let flags = breaking::flags(text, false);
@@ -464,7 +476,6 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
             level: 0,
             flags: &flags,
         },
-        items: &[],
         shaped: &shaped,
         order: &order,
         reach: &reach,
@@ -586,25 +597,15 @@ fn colour_and_decoration_split_only_glyph_runs() {
 
 #[test]
 fn a_reshaped_piece_keeps_the_levels_after_it() {
-    use super::itemize::Presentation;
     use super::shaped::{Cluster, Kind};
     // "fix " reshaped as "fi", "x", " ", a cluster fewer than its own
     // shaping's four, then Hebrew: the Hebrew segment still takes level 1,
     // each cluster taking the level of its first byte.
     let text = "fix \u{5d0}\u{5d1}";
     let levels = byte_levels(text, &Paragraph::new(text, Some(0)));
-    let items = [(0..4, 0), (4..8, 1)].map(|(range, level)| Item {
-        range,
-        face: None,
-        script: Script::Common,
-        presentation: Presentation::Text,
-        span: 0,
-        level,
-        shift: 0.0,
-    });
-    // A shaping of `item` without glyphs, a cluster per range, each
+    // A shaping of an item without glyphs, a cluster per range, each
     // advancing 1.
-    let shaped = |item: usize, ranges: &[Range<usize>]| {
+    let shaped = |item: Arc<Item>, ranges: &[Range<usize>]| {
         let clusters: Vec<Cluster> = ranges
             .iter()
             .map(|range| Cluster {
@@ -630,10 +631,12 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
             glyph_x: vec![0.0],
             opportunities: vec![0; count + 1],
             metrics: [0.0; 3],
-            shift: 0.0,
         })
     };
-    let pieces = [shaped(0, &[0..2, 2..3, 3..4]), shaped(1, &[4..6, 6..8])];
+    let pieces = [
+        shaped(faceless_item(0..4, 0), &[0..2, 2..3, 3..4]),
+        shaped(faceless_item(4..8, 1), &[4..6, 6..8]),
+    ];
     let spans = [StyleSpan {
         range: 0..text.len(),
         style: style(&[], MONO),
@@ -642,8 +645,6 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
         text,
         levels: &levels,
         start: 0,
-        items: &items,
-        ellipsis: None,
         spans: &spans,
         paragraph: 0,
         level: 0,
