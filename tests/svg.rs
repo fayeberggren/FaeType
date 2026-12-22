@@ -361,11 +361,10 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
         ],
     ),
     (
-        "resvg's strokes of curves stray up to 0,3 of a pixel's coverage from the exact \
-         stroke, the stroker's within its tolerance (summed coverage error over the worst \
-         pixels against an exact supersampled stroke: M-A 1,93 in resvg, 0,35 here; M-C's mean \
-         0,18 in resvg, 0,13 here; the ten worst of M-Q 2,56 in resvg, 0,76 here, and of \
-         M-T-T-rel 2,40 in resvg, 0,57 here)",
+        "resvg's strokes of curves stray up to 0,45 of a pixel's coverage from the exact \
+         stroke, the stroker's up to 0,07 (coverage error against an exact supersampled \
+         stroke, summed over the ten worst pixels: M-A 2,73 in resvg, 0,35 here; M-C 4,18 in \
+         resvg, 0,25 here; M-Q 2,46 in resvg, 0,37 here; M-T-T-rel 2,38 in resvg, 0,23 here)",
         Some(157),
         &[
             "painting/stroke-linejoin/arcs",
@@ -376,7 +375,6 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
             "shapes/path/M-A-t",
             "shapes/path/M-A-trimmed",
             "shapes/path/M-A",
-            "shapes/path/M-C-S",
             "shapes/path/M-C",
             "shapes/path/M-Q",
             "shapes/path/M-S-S",

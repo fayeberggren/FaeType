@@ -96,9 +96,9 @@ pub fn max_work(size: f32) -> u64 {
 /// take: a stroke's outline has several times the lines of the path it
 /// strokes. The heaviest stroke of the outlines of the test data's real
 /// fonts, 1/25 em wide with round joins, is that of glyph 1042 of
-/// color-fonts' noto_flags CFF build: it takes 1.314.272 at 8 px per em and
-/// 514.711.176 at 4.096, margins of 6,4 and 6,3, and has larger margins at
-/// the sizes between.
+/// color-fonts' noto_flags CFF build: it takes 1.145.272 at 8 px per em, a
+/// margin of 7,3, and has larger margins at larger sizes, up to 13,7 at
+/// 4.096.
 pub const PATH_WORK: u64 = 4;
 
 /// What each cell a line's walk crosses counts beside each cell a job

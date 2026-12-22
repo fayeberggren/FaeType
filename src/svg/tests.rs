@@ -2072,12 +2072,14 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
     let work = |body: &str| compile(body, 1024.0).unwrap();
     // A stroke of zero-length butt dashes draws nothing, but each instance
     // charges its 2 dash lengths resolved, and its 2 commands, 2 dash
-    // lengths, 2 vertices, and 200.004 dash steps stroked, 16 units each.
+    // lengths, and 299.999 steps along its dashes stroked, 16 units each: 1
+    // length measured, the ends of 10⁵ dots and of 99.999 gaps, and a step to
+    // find each of the gaps'.
     let dotted = work(
         r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"
               stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##,
     );
-    assert_eq!(dotted, 3 * (2 + 200_010 * 16));
+    assert_eq!(dotted, 3 * (2 + 300_003 * 16));
     // The same charge passes the limit of a picture drawn at 20 px,
     // 4.603.904.
     let body = r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"

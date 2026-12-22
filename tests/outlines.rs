@@ -678,7 +678,7 @@ const FLATTEN_MARGIN: usize = 32;
 /// The sizes every glyph fills at and every glyph's outline is stroked
 /// at, in pixels per em; the margin each glyph's fill keeps under
 /// [`raster::max_work`] there, and each stroke's under
-/// [`raster::PATH_WORK`] times that, at least 8,0 and 6,3 now; and
+/// [`raster::PATH_WORK`] times that, at least 8,0 and 7,3 now; and
 /// the strokes' width in ems.
 const FILL_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
 const FILL_MARGIN: u64 = 4;

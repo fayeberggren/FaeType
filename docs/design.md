@@ -66,7 +66,7 @@ measures itself against.
 | [SIMD kernels](#simd-kernels) | Vector-instruction forms of the CPU executor's resolve and packing loops and of making lines from flattened points | As the scalar loops |
 | [Atlas](#atlas) | Entry keys, packing, page eviction | O(pages), at most 8, per entry |
 | [Shared cache](#shared-cache) | Coverage shared between processes, optional | O(log entries) per lookup |
-| [Stroker](#stroker) | Centre-line paths turned into fill outlines | O(flattened segments + join and cap segments) |
+| [Stroker](#stroker) | Centre-line paths turned into fill outlines | O(flattened segments + dash steps + join and cap segments) |
 | [Colour glyphs](#colour-glyphs) | A font's colour drawings, in the formats COLRv1, COLRv0, SVG-in-OpenType, CBDT/CBLC, and sbix, and its black-and-white and greyscale bitmaps, in EBDT/EBLC. All are named after their tables | Per format |
 | [Paint pipeline](#paint-pipeline) | Colour pictures from COLR and SVG, drawn on the CPU | O(paint operations × covered pixels) |
 | [SVG](#svg) | Parser, style resolution, renderer on the path renderer | O(elements + rasterised area) |
@@ -1981,17 +1981,17 @@ work fits it:
 |---|---|---|---|---|---|---|---|
 | Glyph limit | 2.098.176 | 3.149.824 | 5.259.264 | 9.502.720 | 35.651.584 | 152.043.520 | 806.354.944 |
 | Glyph | 13,7 | 18,7 | 17,5 | 13,3 | 8,0 | 8,2 | 10,6 |
-| Stroke, against 4 × the glyph limit | 6,4 | 7,9 | 8,9 | 9,1 | 9,3 | 7,5 | 6,3 |
+| Stroke, against 4 × the glyph limit | 7,3 | 8,1 | 8,8 | 9,8 | 11,9 | 12,5 | 13,7 |
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
 | Raster drain, what a raster lets out | 101.187.840 | 101.450.752 | 101.978.112 | 103.038.976 | 109.576.192 | 138.674.176 | 302.252.032 |
 | Raster | 18,0 | 18,0 | 18,1 | 18,2 | 17,3 | 7,4 | 3,9 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
-| SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
+| SVG stroke | 595,8 | 404,2 | 242,4 | 131,6 | 35,9 | 107,5 | 172,6 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
 | Colour picture | 5,9 | 6,0 | 6,7 | 7,6 | 7,8 | 8,5 | 2,9 |
-| SVG picture | 89,8 | 52,0 | 27,2 | 16,0 | 13,6 | 20,5 | 1,2 |
+| SVG picture | 90,5 | 52,3 | 27,3 | 16,0 | 13,6 | 20,5 | 1,2 |
 
 | Row | What was drawn |
 |---|---|
@@ -2008,8 +2008,8 @@ work fits it:
 - **SVG strokes** always supersample, so past 256 px a side they fill as sparse
   strips where these count less. The frame that most of resvg's documents
   stroke around the whole picture counts the cells of the tiles its sides
-  cross, 9.344.352 at 4.096 px. Its bands would resolve every cell of its
-  bounds, 266.379.648. Against the picture's 2³⁰ there, its margin is 114,9.
+  cross, 9.338.784 at 4.096 px. Its bands would resolve every cell of its
+  bounds, 266.379.648. Against the picture's 2³⁰ there, its margin is 115,0.
 - **Pictures** past 1.022 px share the limit of 2³⁰, which the heaviest come
   near. Glyphs 2636 of Noto Color Emoji and 2461 of color-fonts' noto CFF build
   take 787 million at 2.560 px, and pass it at 3.072 and 3.584. One of resvg's
@@ -2668,11 +2668,11 @@ where the tile has over four times the parts' pixels, for each part whose images
 hold only what it shows. Compiling
 counts the points that flattening samples, its overlap tests' work, each dash
 length resolved, and 16 pixel operations for each unit of its strokes' work.
-That covers each measured unit of a stroke 1,1 to 8 times:
+That covers each measured unit of a stroke 1,5 to 40 times:
 
 | Unit | Retired instructions |
 |---|---|
-| A stroke's unit, with its outline written as polygons | 88 to 634. The heaviest strokes are dashed curves, with about one dash end for each measured span |
+| A stroke's unit, with its outline written as polygons | 18 to 448. The heaviest strokes are of curves much tighter than the pen, up to the limit of vertices |
 | A pixel operation of a solid fill or a group's composite | 44 to 55 |
 | A pixel operation of a gradient | Up to 229 |
 | A pixel operation of a filter | 37 to 94 |
@@ -2699,96 +2699,101 @@ by glyph 254 of the noto_flags CFF2 build.
 `stroke(path, style, transform, tolerance) -> (Path, u64)` turns a centre-line
 path into an overlap-flagged fill outline for nonzero winding. It serves a
 caller's centre-line icon paths. SVG strokes take the same outline as polygons
-in raster units, from `f64` points (`stroke_polygons`). Either goes to the
-ordinary rasteriser, so stroked and filled paths share coverage, the atlas, and
-the executors.
+in raster units, from `f64` points, through `Strokes`, which keeps its memory
+from one stroke to the next. Either goes to the ordinary rasteriser, so stroked
+and filled paths share coverage, the atlas, and the executors.
 
-| Step | Cost |
-|---|---|
-| Transform and flatten | O(output segments) |
-| Dash | O(segments + dashes) |
-| Offset | O(segments + fold steps) |
-| Join | O(1) per vertex, plus arc segments |
-| Cap | O(arc segments) |
+| Step | Module | Cost |
+|---|---|---|
+| Flatten | `stroke::line` | O(chords) |
+| Dash | `stroke::dash` | O(steps along the dashes), and the flattening of what they cover |
+| Sides, joins, and caps | `stroke::sides` | O(chords + arc segments) |
 
 The `u64` is the work that the stroke took, for callers that stroke untrusted
 paths many times. A stroke past a limit gives that limit's own count. It counts
 a unit for each:
 
 - command, dash length, and vertex flattened;
-- halving of a piece of a curve measured for its dashes, once a span;
-- dash step, counted before dashing;
+- step along the dashes: a piece of a segment measured for them, a length of the
+  pattern passed, and a step of the search for where one ends;
 - outline point.
 
-**Transform and flatten.** The path is flattened, dashed, and offset in user
-space, and the finished outline is then transformed to device space, as
-tiny-skia's `stroke_path` does. So a non-uniform scale or skew shapes the pen,
-and dash lengths stay in user units. The tolerance is the rasteriser's divided
-by the transform's largest singular value, and at least 2⁻²² of the path's
-extent plus half the width. Two modes transform first and offset in device
-space: `vector-effect: non-scaling-stroke`, and the absolute-width mode, for
-icon strokes that keep their width at every size.
+**Spaces.** The path is flattened, dashed, and outlined in user space, and the
+finished outline is then transformed to device space. So a non-uniform scale or
+skew shapes the pen, and dash lengths stay in user units. The tolerance is the
+rasteriser's divided by the transform's largest singular value, and at least
+2⁻²² of the path's extent plus half the width. Two modes transform first and
+stroke in device space: `vector-effect: non-scaling-stroke`, and the
+absolute-width mode, for icon strokes that keep their width at every size.
+
+**Flatten.** The pen is a line of the stroke's width across the path, and SVG
+2's stroke of a curve is what that line sweeps over. Its ends lie half the
+width h off the curve, so a curve's chords have to follow the pen as well as
+the curve:
+
+- A curve takes ⌈√((M + h θ²) / (8 tol))⌉ equal parameter steps, for M its
+  largest second derivative and θ its turn, taken from its directions at both
+  ends and in the middle.
+- A step is halved, at most 6 times, where the curve turns unevenly:
+  - while a side would leave the pen's end by more than the tolerance;
+  - on a curve tighter than the pen, where the pen's inner end runs back, while
+    that end lies more than the tolerance along the chord from where it is
+    drawn.
+- Each vertex keeps the curve's own normal there, the pen's place. The first
+  and last are the path's own, from its control points.
+- What a chord still turns by, at a cusp or the tip of a needle, the pen turns
+  by on the spot: around its circle on both sides.
+- Points inside a curve lie out across it by a twelfth of the second difference,
+  and those of a round join or cap by two thirds of what an arc's segment falls
+  short in its middle. So a polygon encloses the area that its curve does, and
+  strays from it to both sides by at most the tolerance.
 
 **Dashes.** `stroke-dasharray` and `stroke-dashoffset` split each subpath by
-distance along the path itself, as SVG 2 measures it:
+distance along the path itself, as SVG 2 measures it. A dash covers whole
+segments and parts of them, and each part is flattened from the curve itself.
+So a dash starts and ends at the curve's own point, across its own direction.
 
 - An array of odd length repeats. One that sums to 0 draws the undashed stroke.
-  A pattern of more than 2²⁰ steps gives an empty outline.
+- The pattern is walked once, as the segments come. Only the first dash of a
+  subpath waits for the subpath's end.
 - A zero-length dash takes both caps along the path's direction at its
   position, at a vertex the later segment's (SVG 2). So it draws a whole dot or
   square.
 - A closed subpath's first and last dashes that meet at its start are one dash,
-  joined there.
-- A dash that ends inside a curve ends at the curve's point where the curve's
-  length reaches the dash's distance, found by Newton's method within its
-  piece, across the curve's own direction there.
+  joined there. SVG 2 does not say so.
 
-A segment along a line is measured by its chord. A chord inside a curve is
-measured by the curve's own length over its span, since the chord falls short
-of it by about twice the tolerance a full turn. That length is the 3-point
-Gauss–Legendre rule on the curve's speed over the span's halves. Each half is
-halved again, at most 32 times a span, while the rule on it and the sum on its
-halves differ by more than its share of 2⁻²⁰ of the tolerance. So the at most
-2¹⁸ spans of a stroke measure its length within an estimated quarter of the
-tolerance. Measured, the error is below 3 × 10⁻⁷ of the tolerance a span on
-circles, parabolas, cubics with inflections, near-cusps, needle-sharp tips, and
-a line that turns back inside a span.
+A curve is measured by the 3-point Gauss–Legendre rule on its speed, in pieces.
+It is halved, at most 128 times, while the rule on a piece and the sum on its
+halves differ by more than the piece's share of the error allowed, or while the
+curve turns back within it. The curves of a path share a quarter of the
+tolerance equally, so a path of any number of them measures within an estimated
+quarter of it. The rule then holds for any part of a piece, and Newton's method
+finds a dash's end in it from the end before, halving the range where a step
+would leave it.
 
-**Offset.** Each polyline segment is offset by ± half the width along its
-normal. On a curve's inner side its ends lie along the curve's own normals (see
-Joins). The two sides become one closed contour per open subpath or dash, or
-two per closed subpath.
+**Sides.** The pen's two sides become one closed polygon per open subpath or
+dash, or two per closed subpath. They wind the same way round all that the pen
+sweeps over, wherever that overlaps itself, so nonzero winding fills the union:
 
-On a curve tighter than half the width, the normals that bound a segment's side
-cross within that distance, and the side folds over at the crossing. SVG 2's
-stroke is the union of the normals, so it holds the triangle beyond the
-crossing, past the centre of curvature. A contour of the segments' orientation
-adds that triangle, one contour for each run of folds of one orientation along
-a side. The number of steps:
+- On a curve tighter than half the width, the pen's places at both ends of a
+  chord cross, and its side runs back. SVG 2's stroke holds the triangle beyond
+  the crossing. The chord's own outline winds it the wrong way round, so the
+  side goes twice round it the right way. For a run of such chords it goes
+  round all their triangles together, without the cuts that they share.
+- Where the pen turns on the spot within a curve, the inner side goes once
+  round the sector it sweeps. At a cusp that is half a turn, so that both sides
+  cover a disc, which SVG 2 does not say.
 
-| Part | Steps |
-|---|---|
-| A side along a curve that its own normals bound, cut at more of them, from points of the chord | ⌈√(e / tol)⌉ equal parameter steps, for e the distance of the middle normal's far end from its neighbours' midpoint |
-| A fold | At least as many as a round join of the turn between its end normals takes |
-
-**Joins.** The outer side of each vertex gets the join:
+**Joins.** The outer side of each vertex between two segments gets the join:
 
 | Join | Shape |
 |---|---|
 | `miter` | The sides run on until they meet, cut to `bevel` past `stroke-miterlimit` × width (default 4) |
-| `round` | An arc flattened within the tolerance: ⌈θ / (2 acos(1 − tol / r))⌉ segments, or one when r ≤ tol / 2 |
+| `round` | An arc in segments of 2 acos(1 − tol / h), at least 4 a turn, the last one shorter |
 | `bevel` | A straight cut |
 
-- The inner side runs through the vertex, so nonzero winding fills overlaps and
-  cusps, and no self-intersection needs removing.
-- Each vertex keeps the path's own directions, inside a curve its derivative.
-  Where a chord's direction differs from the path's at a vertex, the stroke
-  turns from one to the other as a round join does, within the tolerance.
-- On a vertex's inner side, a turn of less than a right angle ends the chord's
-  stroke on the curve's own normal. A larger one runs through the vertex.
-- Cubics are flattened through their inflections and cusps, so each chord lies
-  between the directions at its ends. At a cusp the curve arrives against its
-  second derivative and leaves along it, and turns round through a half disc.
+- The inner side runs through the vertex, or straight to where both sides meet
+  if that lies beside each chord there and at most half of it away.
 - An open end is cut across the path's direction.
 
 **Caps.** `butt` ends at the point, `square` extends half the width, and `round`
@@ -2797,16 +2802,14 @@ caps and nothing for `butt`, as SVG specifies.
 
 **Degenerate input.**
 
-- A subpath of zero length is found first and gets its cap, oriented along +x as
-  SVG 2 specifies. Other zero-length segments are then dropped before
-  offsetting.
+- A subpath of zero length gets its cap, oriented along +x as SVG 2 specifies.
+  Other zero-length segments are dropped.
 - These give an empty outline: a width or tolerance that is not positive and
   finite, non-finite coordinates, a transform that is not finite or not
-  invertible, and a stroke past 2¹⁸ flattened vertices or 2²⁰ outline points
-  (16 MiB).
-- All of a stroke's subpaths share one list of vertices (20 MiB at most) and
-  one of curves (16 MiB). So its memory follows its vertices, however many
-  subpaths hold them. This takes O(segments).
+  invertible, and a stroke past 2¹⁹ flattened vertices, 2²¹ steps along its
+  dashes, or 2²¹ outline points (32 MiB).
+- A stroke holds one subpath or two dashes at a time beside its outline: their
+  vertices, and the points of its sides that run back (36 MiB at most).
 
 ## SVG
 
@@ -3067,7 +3070,7 @@ What FæType does when it cannot draw something as asked:
 | A glyph whose raster passes 2²⁰ px a side | Nothing |
 | COLR or SVG over limits | Monochrome coverage: the outline, or the EBDT bitmap that replaces it at a strike's size. One log line names the glyph each time its picture is abandoned, which the [atlas](#atlas) then remembers |
 | A [face strain](#face-strain) past 2³⁰ units | The face is hostile for good, logged once. Every glyph but `.notdef`, colour glyphs included, draws `.notdef`'s coverage under `.notdef`'s atlas key. Past 2³¹ the face rasterises nothing, `.notdef` included |
-| Stroke past its limits (2¹⁸ vertices, 2²⁰ points, 2²⁰ dash steps), or a stroke's or path's fill past 4 times the [fill-work limit](#fill-work) of the size it draws at | An empty outline |
+| Stroke past its limits (2¹⁹ vertices, 2²¹ points, 2²¹ steps along its dashes), or a stroke's or path's fill past 4 times the [fill-work limit](#fill-work) of the size it draws at | An empty outline |
 | Atlas full of glyphs used this frame | The remaining coverage glyphs draw through sparse strips each frame. The remaining colour glyphs and EBDT bitmaps draw as images kept beside the pages within their budget, and anew each frame only where the budget has no room for them |
 | Corrupt index cache | Discarded and rebuilt |
 | Malformed or mismatched shared-cache strike | Ignored. The glyph is rasterised privately |
@@ -3186,7 +3189,7 @@ multiple of its ceiling at that CPU level:
 | CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
 | CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,3 ×) | within (0,3 ×) | within (0,3 ×) | within (0,2 ×) |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,9 ×) | within (0,8 ×) | not measured | not measured |
-| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,7 ×) | within (0,7 ×) | within (0,6 ×) | within (0,6 ×) |
+| Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,5 ×) | within (0,5 ×) | within (0,6 ×) | within (0,6 ×) |
 | Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,9 ×) | within (0,7 ×) | within (0,8 ×) | within (0,6 ×) |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,7 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling | No ceiling | No ceiling |
@@ -3292,14 +3295,23 @@ compared.
 
 ### Stroker
 
-- Golden outlines cover every join, cap, miter-limit cut, dash pattern,
-  zero-length subpath, and cusp.
-- A straight stroke's area equals length × width within 1/255 per pixel.
+- A reference draws a stroke as SVG 2 defines it: the union of the pen's line
+  across the path at each of thousands of points, with its joins and caps. It
+  adds the stroker's two rules that SVG 2 does not have, the disc at a cusp and
+  the one dash across a closed subpath's start. It shares nothing with the
+  stroker but the style. Every cap and join, whole and dashed, thin and thicker
+  than the curves are tight, lies within the tolerance of it both ways. So do
+  cusps, near-cusps, dashes of tight curves, curves that end in sharp joins, and
+  transformed strokes.
+- Each pixel of 100 random strokes, and [on request](testing.md#unit-tests) of
+  3.000, is covered within an 8th of what the reference covers, and no pixel is
+  wound both ways round.
+- Dashed paths of 20.480 cubics 10 px long that turn back twice each, and of
+  65.783 waves 5 px long, as a map may hold in one coastline, are drawn.
+- A straight stroke covers each pixel within 1/255 of its rectangle's part of
+  it.
 - A stroked circle under scale (8, 1), (1, 8), and a shear deviates from the
   exact transformed offset curve by at most the tolerance in device space.
-- Arcs and a parabola tighter than half the width, their dashes, and curves
-  that end in sharp joins lie within the tolerance of SVG 2's stroke, the union
-  of their normals, both ways.
 - Dash ends along spirals and along waves of parabolas and of cubics with
   inflections, over four turns, lie within the tolerance of the cut at their
   exact length along the curve.

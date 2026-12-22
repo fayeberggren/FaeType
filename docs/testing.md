@@ -160,7 +160,15 @@ Beyond their module's behaviour, the unit tests check:
   child process of the test binary;
 - the shared cache's strike files, in temporary directories. Processes that
   publish and a process that never opens the cache run as child processes of
-  the test binary, and inotify watches the latter.
+  the test binary, and inotify watches the latter;
+- 100 random strokes against the stroke by its definition, and, when asked for,
+  3.000.
+
+`cargo test` skips the sweep of 3.000 strokes. To run it:
+
+```sh
+cargo test --release --lib stroke::tests::covers_many -- --ignored
+```
 
 A unit test whose data is absent prints a line with `not run: target/data/…`,
 naming the missing input, and passes. `cargo test` hides whatever else a passing

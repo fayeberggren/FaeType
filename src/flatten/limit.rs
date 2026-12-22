@@ -8,8 +8,7 @@
 //! outline moves onto the border no point of it passes over the square's
 //! inside: every winding there stays as it was, and so does every slope.
 
-use super::{Flattener, LIMIT, Pieces, Polygons, TOLERANCE};
-use crate::raster::UNIT;
+use super::{Flattener, LIMIT, Pieces, Polygons};
 
 /// The halvings that find where a curve crosses a side: as many as leave
 /// its parameter within `f64`'s precision of 1.
@@ -161,7 +160,7 @@ impl<'a> Cutter<'a> {
                     x * x + y * y
                 };
                 let m2 = square(low).max(square(end));
-                for t in Pieces::new(m2, 6.0, TOLERANCE * f64::from(UNIT)).parameters() {
+                for t in Pieces::new(m2, 6.0).parameters() {
                     if !self.flattener.line_to_units(at(low + t * extent)) {
                         return false;
                     }
@@ -249,6 +248,7 @@ mod tests {
     use super::super::{flatten_within, units};
     use super::*;
     use crate::outline::Command;
+    use crate::raster::UNIT;
 
     /// A fixed xorshift stream of values in −1 to 1.
     fn stream() -> impl FnMut() -> f64 {

@@ -49,18 +49,18 @@ use crate::paint::{
     self, Affine, Group, IDENTITY, Image, MaskKind, Mode, Op, Shape, apply, multiply,
 };
 use crate::raster::{FillRule, Raster, UNIT};
-use crate::stroke::{self, StrokeStyle};
+use crate::stroke::{StrokeStyle, Strokes};
 
-/// What a unit of a stroke's work ([`stroke::stroke_polygons`]) counts against
+/// What a unit of a stroke's work ([`Strokes::polygons`]) counts against
 /// the picture's [`paint::max_work`], measured in retired instructions. A
 /// pixel operation retires 44 to 55 (a solid fill, a group's composite)
 /// and up to 229 (a gradient's fill) beyond the picture's own 177 a pixel,
 /// which its surface's one operation a pixel counts. A unit of a stroke,
-/// its outline's points written as polygons here, retires 88 (one-point
-/// subpaths refused past the dash-step limit) to 634 (dashing curves at
-/// about one dash end a measured span, the heaviest over lines, curves,
-/// dashes, joins, caps, folds, and strokes past a limit), so the charge of
-/// 16 × 44 covers each measured unit 1,1 to 8 times.
+/// its outline's points written as polygons here, retires 18 (a line of
+/// many dash lengths) to 448 (curves much tighter than the pen, up to the
+/// limit of vertices, the heaviest over lines, curves, dashes, joins, caps,
+/// folds, and strokes past a limit), so the charge of 16 × 44 covers each
+/// measured unit 1,5 to 40 times.
 const STROKE_UNIT: u64 = 16;
 
 /// What a compilation starts from.
@@ -208,6 +208,7 @@ pub(super) struct Compiler<'a> {
     strokes: Option<Vec<Op>>,
     /// The fills' overlap test.
     sweep: Sweep,
+    stroker: Strokes,
 }
 
 /// What a compilation spent, also when it failed.
@@ -264,6 +265,7 @@ pub(super) fn compile(
         bboxes: HashMap::new(),
         strokes: strokes.then(Vec::new),
         sweep: Sweep::default(),
+        stroker: Strokes::default(),
     };
     if !transform.iter().all(|v| v.is_finite()) {
         let empty = Compiled {
@@ -923,7 +925,7 @@ impl<'a> Compiler<'a> {
 
     /// The stroke of `commands`, in user space, under `m`, its work
     /// charged at [`STROKE_UNIT`] a unit ([`Compiler::spend`]). O(as for
-    /// [`stroke::stroke_polygons`]).
+    /// [`Strokes::polygons`]).
     fn stroke_shape(
         &mut self,
         commands: &[Command],
@@ -931,7 +933,9 @@ impl<'a> Compiler<'a> {
         m: &Affine,
     ) -> Result<Option<(Shape, [f64; 4])>, Error> {
         let mut polygons = Polygons::default();
-        let work = stroke::stroke_polygons(commands, style, m, flatten::TOLERANCE, &mut polygons);
+        let work = self
+            .stroker
+            .polygons(commands, style, m, flatten::TOLERANCE, &mut polygons);
         self.spend(work.saturating_mul(STROKE_UNIT))?;
         self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
         let Some(extent) = polygons.bounds().and_then(|b| device_extent(&b)) else {

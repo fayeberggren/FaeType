@@ -8,10 +8,9 @@
 //! n = ⌈√(d (d − 1) M / (8 tol))⌉, M = maxᵢ |Pᵢ₊₂ − 2 Pᵢ₊₁ + Pᵢ|,
 //!
 //! the largest second difference of its control points (Wang's formula),
-//! and its points at parameters i / n are joined by chords;
-//! `quad_points` and `cubic_points` do the same at any tolerance for
-//! the stroker. Each contour is closed implicitly, and repeated points,
-//! which would be zero-length lines, are dropped.
+//! and its points at parameters i / n are joined by chords. Each contour is
+//! closed implicitly, and repeated points, which would be zero-length
+//! lines, are dropped.
 //!
 //! **Why each chord stays within tol of its piece.** On a piece from
 //! parameter a to b = a + 1/n, let L(t) be the chord's point at the same
@@ -419,7 +418,7 @@ fn curve_pieces(m2: f64, [t2, t3, t4]: [f64; 3], factor: f64) -> Pieces {
             step: 0.25,
         }
     } else {
-        Pieces::new(m2, factor, TOLERANCE * f64::from(UNIT))
+        Pieces::new(m2, factor)
     }
 }
 
@@ -661,14 +660,15 @@ struct Pieces {
 }
 
 impl Pieces {
-    /// The pieces that keep a curve within `tolerance` of its chords,
-    /// n = ⌈√(`factor` M / (8 `tolerance`))⌉ for `factor` = d (d − 1) of a
+    /// The pieces that keep a curve within [`TOLERANCE`] of its chords,
+    /// n = ⌈√(`factor` M / (8 tol))⌉ for `factor` = d (d − 1) of a
     /// curve of degree d whose largest second difference M is √`m2`; at
     /// least 1 and at most [`MAX_PIECES`]. O(1).
     #[inline(always)]
-    fn new(m2: f64, factor: f64, tolerance: f64) -> Pieces {
+    fn new(m2: f64, factor: f64) -> Pieces {
+        let tolerance = TOLERANCE * f64::from(UNIT);
         let n = (m2.sqrt() * (factor / (8.0 * tolerance))).sqrt().ceil();
-        // NaN, from a tolerance that is not positive, takes one.
+        // NaN takes one.
         let n = if n >= MAX_PIECES as f64 {
             MAX_PIECES as f64
         } else if n >= 1.0 {
@@ -687,103 +687,6 @@ impl Pieces {
     fn parameters(self) -> impl Iterator<Item = f64> {
         (1..self.count).map(move |i| i as f64 * self.step)
     }
-}
-
-/// Whether the quadratic from `p0` through `p1` to `p2` runs along one
-/// line, enclosing nothing. O(1).
-#[inline(always)]
-fn collinear(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]) -> bool {
-    let a = [p0[0] - 2.0 * p1[0] + p2[0], p0[1] - 2.0 * p1[1] + p2[1]];
-    (p2[0] - p0[0]) * a[1] == (p2[1] - p0[1]) * a[0]
-}
-
-/// The pieces that keep the quadratic from `p0` through `p1` to `p2`
-/// within `tolerance` of its chords, and its point at a parameter, from
-/// its power form p0 + t (b + t a). O(1).
-#[inline(always)]
-fn quad_form(
-    p0: [f64; 2],
-    p1: [f64; 2],
-    p2: [f64; 2],
-    tolerance: f64,
-) -> (Pieces, impl Fn(f64) -> [f64; 2]) {
-    let a = [p0[0] - 2.0 * p1[0] + p2[0], p0[1] - 2.0 * p1[1] + p2[1]];
-    let b = [2.0 * (p1[0] - p0[0]), 2.0 * (p1[1] - p0[1])];
-    let pieces = Pieces::new(a[0] * a[0] + a[1] * a[1], 2.0, tolerance);
-    let at = move |t: f64| [p0[0] + t * (b[0] + t * a[0]), p0[1] + t * (b[1] + t * a[1])];
-    (pieces, at)
-}
-
-/// The pieces that keep the cubic from `p0` through `p1` and `p2` to `p3`
-/// within `tolerance` of its chords, and its point at a parameter, from
-/// its power form p0 + t (b + t (c + t d)). O(1).
-#[inline(always)]
-fn cubic_form(
-    p0: [f64; 2],
-    p1: [f64; 2],
-    p2: [f64; 2],
-    p3: [f64; 2],
-    tolerance: f64,
-) -> (Pieces, impl Fn(f64) -> [f64; 2]) {
-    let a0 = [p0[0] - 2.0 * p1[0] + p2[0], p0[1] - 2.0 * p1[1] + p2[1]];
-    let a1 = [p1[0] - 2.0 * p2[0] + p3[0], p1[1] - 2.0 * p2[1] + p3[1]];
-    let (m0, m1) = (a0[0] * a0[0] + a0[1] * a0[1], a1[0] * a1[0] + a1[1] * a1[1]);
-    let pieces = Pieces::new(if m0 > m1 { m0 } else { m1 }, 6.0, tolerance);
-    let b = [3.0 * (p1[0] - p0[0]), 3.0 * (p1[1] - p0[1])];
-    let c = [3.0 * a0[0], 3.0 * a0[1]];
-    let d = [a1[0] - a0[0], a1[1] - a0[1]];
-    let at = move |t: f64| {
-        [
-            p0[0] + t * (b[0] + t * (c[0] + t * d[0])),
-            p0[1] + t * (b[1] + t * (c[1] + t * d[1])),
-        ]
-    };
-    (pieces, at)
-}
-
-/// Passes the points after `p0` of the quadratic from `p0` through `p1` to
-/// `p2`, flattened within `tolerance`, with their parameters, to `emit`,
-/// ending with `p2` at 1, until `emit` returns false; false when it did.
-/// With `turns`, a quadratic whose points are collinear also passes the
-/// point where it turns back, if it does, as a stroke needs; a fill, which
-/// encloses no area there, does not. O(n) for its n segments.
-pub(crate) fn quad_points(
-    p0: [f64; 2],
-    p1: [f64; 2],
-    p2: [f64; 2],
-    tolerance: f64,
-    turns: bool,
-    emit: &mut impl FnMut([f64; 2], f64) -> bool,
-) -> bool {
-    let (pieces, at) = quad_form(p0, p1, p2, tolerance);
-    if collinear(p0, p1, p2) {
-        // The curve runs along the points' line, turning back where its
-        // derivative, b + 2 t a, is zero.
-        let a = [p0[0] - 2.0 * p1[0] + p2[0], p0[1] - 2.0 * p1[1] + p2[1]];
-        let b = [2.0 * (p1[0] - p0[0]), 2.0 * (p1[1] - p0[1])];
-        let t = -(b[0] * a[0] + b[1] * a[1]) / (2.0 * (a[0] * a[0] + a[1] * a[1]));
-        if turns && t > 0.0 && t < 1.0 && !emit(at(t), t) {
-            return false;
-        }
-        return emit(p2, 1.0);
-    }
-    pieces.parameters().all(|t| emit(at(t), t)) && emit(p2, 1.0)
-}
-
-/// Passes the points after `p0` of the cubic from `p0` through `p1` and
-/// `p2` to `p3`, flattened within `tolerance`, with their parameters, to
-/// `emit`, ending with `p3` at 1, until `emit` returns false; false when it
-/// did. O(n) for its n segments.
-pub(crate) fn cubic_points(
-    p0: [f64; 2],
-    p1: [f64; 2],
-    p2: [f64; 2],
-    p3: [f64; 2],
-    tolerance: f64,
-    emit: &mut impl FnMut([f64; 2], f64) -> bool,
-) -> bool {
-    let (pieces, at) = cubic_form(p0, p1, p2, p3, tolerance);
-    pieces.parameters().all(|t| emit(at(t), t)) && emit(p3, 1.0)
 }
 
 #[cfg(test)]
@@ -819,12 +722,11 @@ mod tests {
     fn gives_curves_at_each_piece_threshold_the_formulas_count() {
         // Each threshold is the largest squared second difference of its
         // count: the next f64 up takes one piece more.
-        let tolerance = TOLERANCE * f64::from(UNIT);
         for (factor, one, small) in [(2.0, QUAD_ONE, QUAD_SMALL), (6.0, CUBIC_ONE, CUBIC_SMALL)] {
             for (n, threshold) in [one, small[0], small[1], small[2]].into_iter().enumerate() {
                 let next = f64::from_bits(threshold.to_bits() + 1);
-                assert_eq!(Pieces::new(threshold, factor, tolerance).count, n + 1);
-                assert_eq!(Pieces::new(next, factor, tolerance).count, n + 2);
+                assert_eq!(Pieces::new(threshold, factor).count, n + 1);
+                assert_eq!(Pieces::new(next, factor).count, n + 2);
                 if n > 0 {
                     assert_eq!(curve_pieces(threshold, small, factor).count, n + 1);
                 }
@@ -900,52 +802,8 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_turning_point_of_collinear_quadratics_for_strokes() {
-        // Through (10, 0) and back to (5, 0): the curve reaches 20/3 at
-        // t = 2/3, where its derivative, d01 − t dd, is zero.
-        let mut points = Vec::new();
-        let mut collect = |p, t| {
-            points.push((p, t));
-            true
-        };
-        assert!(quad_points(
-            [0.0, 0.0],
-            [10.0, 0.0],
-            [5.0, 0.0],
-            0.1,
-            true,
-            &mut collect
-        ));
-        assert_eq!(points.len(), 2);
-        let ([x, _], t) = points[0];
-        assert!((x - 20.0 / 3.0).abs() < 1e-12, "{points:?}");
-        assert!((t - 2.0 / 3.0).abs() < 1e-12, "{points:?}");
-        assert_eq!(points[1], ([5.0, 0.0], 1.0));
-        // A straight quadratic, with its control point inside, has none.
-        points.clear();
-        let mut collect = |p, t| {
-            points.push((p, t));
-            true
-        };
-        assert!(quad_points(
-            [0.0, 0.0],
-            [2.0, 2.0],
-            [5.0, 5.0],
-            0.1,
-            true,
-            &mut collect
-        ));
-        assert_eq!(points, [([5.0, 5.0], 1.0)]);
-        // A sink that refuses a point stops the curve there.
-        let mut taken = 0;
-        let mut refuse = |_, _| {
-            taken += 1;
-            taken < 3
-        };
-        let quad = ([0.0, 0.0], [50.0, 100.0], [100.0, 0.0]);
-        assert!(!quad_points(quad.0, quad.1, quad.2, 0.1, true, &mut refuse));
-        assert_eq!(taken, 3);
-        // A fill drops the turning point: its fold encloses nothing, and
+    fn drops_the_turning_point_of_collinear_quadratics() {
+        // Through (15, 0) and back to (10, 0): the fold encloses nothing, and
         // would only make the overlap test flag the outline.
         let folded = flattened(&[
             Command::Move([0.0, 0.0]),
