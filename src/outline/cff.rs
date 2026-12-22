@@ -2250,16 +2250,35 @@ pub mod tests {
 
     #[test]
     fn stops_at_the_nesting_stack_and_operation_limits() {
-        // Global subr i calls subr i + 1, eleven deep.
-        let subrs: Vec<Vec<u8>> = (0..12)
-            .map(|i| code(&[n(i + 1 - 107), vec![29, 11]]))
-            .collect();
-        let glyph = code(&[n(-107), vec![29, 14]]);
-        let table = cff1(&[vec![14], glyph], &subrs, &[]);
-        assert_eq!(
-            run(&table, false, 1, &[]).map(|_| ()),
-            Err(Error::Limit("subroutine nesting"))
-        );
+        // Subr i calls subr i + 1, `depth` deep, by its number in one byte
+        // or in three.
+        let one = |number: i32| n(number);
+        let three = |number: i32| [&[28][..], &(number as i16).to_be_bytes()].concat();
+        for (call, number) in [
+            (29, &one as &dyn Fn(i32) -> Vec<u8>),
+            (29, &three),
+            (10, &one),
+        ] {
+            let nested = |depth: i32| {
+                let mut subrs: Vec<Vec<u8>> = (1..depth)
+                    .map(|next| code(&[number(next - 107), vec![call, 11]]))
+                    .collect();
+                subrs.push(vec![11]);
+                let glyph = code(&[number(-107), vec![call, 14]]);
+                let (global, local) = if call == 29 {
+                    (subrs, vec![])
+                } else {
+                    (vec![], subrs)
+                };
+                let table = cff1(&[vec![14], glyph], &global, &local);
+                run(&table, false, 1, &[]).map(|_| ())
+            };
+            assert_eq!(nested(MAX_SUBR_DEPTH as i32), Ok(()));
+            assert_eq!(
+                nested(MAX_SUBR_DEPTH as i32 + 1),
+                Err(Error::Limit("subroutine nesting"))
+            );
+        }
         let deep = code(&[(0..49).flat_map(|_| n(1)).collect(), vec![14]]);
         let table = cff1(&[vec![14], deep], &[], &[]);
         assert_eq!(
