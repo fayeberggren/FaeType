@@ -421,10 +421,16 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-FreeType
+FreeType and ttfautohint
 Used for: the reference characters of the outline analysis in src/fit/scripts.rs,
-most of them those of its autofitter. Portions of this software are copyright
-The FreeType Project (www.freetype.org). All rights reserved
+most of them those of FreeType's autofitter as the manual of ttfautohint 1.8.4
+lists them. Both are used under the FreeType Project License
+
+ttfautohint: Copyright © 2011-2021 by Werner Lemberg. Portions Copyright ©
+2011-2017 by Dave Crossland. Portions Copyright © 2014 by Adam Twardoch.
+
+Portions of this software are copyright © 2021 The FreeType Project
+(www.freetype.org). All rights reserved.
 ================================================================================
 
                     The FreeType Project LICENSE
