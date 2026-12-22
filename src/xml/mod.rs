@@ -573,7 +573,7 @@ fn push_text(out: &mut String, text: &str, attribute: bool, depth: usize) {
         _ => Cow::Borrowed(text),
     };
     if attribute {
-        out.push_str(&text.replace(['\t', '\n'], " "));
+        out.push_str(&text.replace(['\t', '\n', '\r'], " "));
     } else {
         out.push_str(&text);
     }

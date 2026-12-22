@@ -96,8 +96,11 @@ fn normalizes_line_ends_and_attribute_whitespace() {
     let root = parse("<a v=\"1\t2\r\n3&#9;4\">x\r\ny\rz</a>").unwrap();
     assert_eq!(root.attribute("v"), Some("1 2 3\t4"));
     assert_eq!(root.children, [text("x\ny\nz")]);
-    let input = "<!DOCTYPE a [<!ENTITY e \"1\r\n2\r&#13;\n\">]><a>&e;<![CDATA[\r\n\r]]></a>";
-    assert_eq!(parse(input).unwrap().children, [text("1\n2\n\r\n\n\n")]);
+    let input =
+        "<!DOCTYPE a [<!ENTITY e \"1\r\n2\r&#13;\n\">]><a v='&e;'>&e;<![CDATA[\r\n\r]]></a>";
+    let root = parse(input).unwrap();
+    assert_eq!(root.attribute("v"), Some("1 2   "));
+    assert_eq!(root.children, [text("1\n2\n\r\n\n\n")]);
 }
 
 #[test]
