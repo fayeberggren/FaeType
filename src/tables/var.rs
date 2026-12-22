@@ -171,14 +171,15 @@ impl<'a> Avar<'a> {
         let Some((map_at, store_at)) = self.v2 else {
             return;
         };
-        let Ok(store) = from(self.data, store_at as usize).and_then(Store::new) else {
-            return;
+        let part = |at: u32| {
+            (at != 0)
+                .then(|| from(self.data, at as usize).ok())
+                .flatten()
         };
-        let map = (map_at != 0)
-            .then(|| from(self.data, map_at as usize).ok())
-            .flatten();
+        let map = part(map_at);
+        let store = part(store_at).and_then(|data| Store::new(data).ok());
         let rounded: Vec<i32> = coords.iter().copied().map(to_2_14).collect();
-        let scalars = store.scalars(&rounded);
+        let scalars = store.map_or(Vec::new(), |store| store.scalars(&rounded));
         let mapped: Vec<i32> = coords
             .iter()
             .enumerate()
@@ -187,7 +188,7 @@ impl<'a> Avar<'a> {
                     Some(map) => map_index(map, axis as u32),
                     None => axis as u32,
                 };
-                let delta = 4.0 * store.delta(index, &scalars);
+                let delta = 4.0 * store.map_or(0.0, |store| store.delta(index, &scalars));
                 let delta = super::round(delta.clamp(-MOST_DELTA, MOST_DELTA)) as i32;
                 (coord + delta).clamp(-ONE_16_16, ONE_16_16)
             })
@@ -909,6 +910,18 @@ pub mod tests {
         let mut coords = [ONE_16_16 / 2];
         avar.map(&mut coords);
         assert_eq!(coords, [ONE_16_16 * 3 / 8]);
+    }
+
+    #[test]
+    fn clamps_an_avar_2_coordinate_without_a_store() {
+        // One axis whose segment map shifts 1 to 1,5, and no store.
+        let mut avar = Bytes::default();
+        avar.u16(2).u16(0).u16(0).u16(1).u16(1).i16(0).i16(8192);
+        avar.u32(0).u32(0);
+        let avar = Avar::new(&avar.0, 1).unwrap();
+        let mut coords = [ONE_16_16];
+        avar.map(&mut coords);
+        assert_eq!(coords, [ONE_16_16]);
     }
 
     #[test]
