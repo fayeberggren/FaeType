@@ -207,6 +207,7 @@ pub fn insert_dotted_circles(buffer: &mut Buffer, script: Script) {
 mod tests {
     use super::*;
     use crate::shape::buffer::{Direction, GlyphInfo};
+    use crate::test_data::not_run;
 
     fn run(text: &[u32]) -> Buffer {
         let mut buffer = Buffer::new(text.len(), Direction::LeftToRight);
@@ -284,6 +285,10 @@ mod tests {
         );
         // The file is test data that `tools/fetch-data.sh` fetches.
         let Ok(text) = std::fs::read_to_string(path) else {
+            not_run(
+                "vowel sequences",
+                "ms-font-tools/IndicShapingInvalidCluster.txt",
+            );
             return;
         };
         let listed: Vec<Vec<u32>> = text

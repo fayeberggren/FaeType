@@ -20,6 +20,7 @@ use crate::shader::interpret::{Module, Random};
 use crate::shader::tests::validates;
 use crate::strips::{TILE, Tiling};
 use crate::test_common::number;
+use crate::test_data::not_run;
 
 mod device;
 mod vulkan;
@@ -729,7 +730,7 @@ fn test_data_glyphs(label: &str, check: Check) {
     ];
     for (path, every) in fonts {
         let Ok(bytes) = std::fs::read(data.join(path)) else {
-            eprintln!("{label} glyphs: not run: target/data/{path} (tools/fetch-data.sh)");
+            not_run(&format!("{label} glyphs"), path);
             continue;
         };
         let face = Arc::new(Face::parse(bytes.into(), 0).expect("the font parses"));

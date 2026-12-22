@@ -2701,6 +2701,7 @@ mod tests {
         ] {
             let path = data_root.join(rel);
             let Ok(bytes) = std::fs::read(&path) else {
+                crate::test_data::not_run("direct flattening of a font", rel);
                 continue;
             };
             let face = Arc::new(Face::parse(Cow::Owned(bytes), 0).unwrap());

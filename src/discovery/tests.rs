@@ -14,6 +14,7 @@ use crate::outline::Setting;
 use crate::tables::Tag;
 use crate::tables::tests::{Bytes, sfnt};
 use crate::test_common::number;
+use crate::test_data::not_run;
 use crate::unicode::props::Script;
 
 /// A directory under the system's temporary directory, removed on drop.
@@ -738,8 +739,12 @@ fn coverage_agrees_with_the_faces_cmap() {
         "Roboto-Regular.abc.cmap-format12-only.ttf",
         "SourceSansPro-Regular.otf",
     ] {
-        if let Ok(data) = fs::read(harfbuzz.join(name)) {
-            fonts.push((name.to_string(), data));
+        match fs::read(harfbuzz.join(name)) {
+            Ok(data) => fonts.push((name.to_string(), data)),
+            Err(_) => not_run(
+                "coverage of a font",
+                &format!("harfbuzz/test/api/fonts/{name}"),
+            ),
         }
     }
     let named: Vec<(&str, Vec<u8>)> = fonts.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
@@ -2494,7 +2499,7 @@ fn falls_back_across_mixed_scripts_with_harfbuzz_fonts() {
         .map(|name| fs::read(fonts.join(name)))
         .collect::<Result<Vec<_>, _>>()
     else {
-        eprintln!("not run: target/data/harfbuzz (tools/fetch-data.sh harfbuzz)");
+        not_run("fallback across mixed scripts", "harfbuzz/test/api/fonts");
         return;
     };
     let root = TempDir::new("harfbuzz");
@@ -2842,6 +2847,7 @@ fn records_woff_and_woff2_faces_as_their_whole_sfnts() {
     use std::os::unix::ffi::OsStrExt;
     let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/katex/fonts");
     let Ok(entries) = fs::read_dir(&fonts) else {
+        not_run("records of WOFF and WOFF2 faces", "katex/fonts");
         return;
     };
     let mut files: Vec<PathBuf> = (entries.filter_map(Result::ok))

@@ -160,8 +160,10 @@ Beyond their module's behaviour, the unit tests check:
   publish and a process that never opens the cache run as child processes of
   the test binary, and inotify watches the latter.
 
-Without their data, the unit tests that read `harfbuzz` or `katex` print
-`not run`. Those that read `ucd` or `ms-font-tools` pass without a line.
+A unit test whose data is absent prints a line with `not run: target/data/…`,
+naming the missing input, and passes. `cargo test` hides whatever else a passing
+unit test prints, such as `spirv-val not run`. To see those lines too, add
+`-- --nocapture`.
 
 ### Real fonts against the limits
 

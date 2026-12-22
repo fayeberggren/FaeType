@@ -274,6 +274,7 @@ mod tests {
     use super::*;
     use crate::shape::buffer::{Direction, GlyphInfo};
     use crate::shape::unicode::set_props;
+    use crate::test_data::not_run;
 
     fn marks(text: &[u32]) -> Buffer {
         let mut buffer = Buffer::new(text.len(), Direction::RightToLeft);
@@ -309,6 +310,7 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/data/ucd/PropList.txt");
         // The UCD is test data that `tools/fetch-data.sh` fetches.
         let Ok(text) = std::fs::read_to_string(path) else {
+            not_run("modifier combining marks", "ucd/PropList.txt");
             return;
         };
         let mut marks = Vec::new();

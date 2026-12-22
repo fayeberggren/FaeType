@@ -32,6 +32,8 @@ pub mod tables;
 #[path = "../tests/common/mod.rs"]
 mod test_common;
 #[cfg(test)]
+mod test_data;
+#[cfg(test)]
 mod test_fonts;
 pub mod unicode;
 pub mod xml;
