@@ -1085,9 +1085,10 @@ plus one `FaceInstance::baselines` per item.
 range of a shaping placed by its left edge. The position of a cluster or glyph
 is worked out when read, from the shaping's sums of advances and the
 opportunities before it. So a line allocates nothing, except where it reshapes
-a piece, has no opportunity that fits, or ends with the ellipsis.
+a piece, has no opportunity that fits, ends with the ellipsis, or holds
+segments of several bidi levels.
 
-Placing a line costs per segment and run, O(pieces + h + segments × levels +
+Placing a line costs per segment and run, O(pieces + h + segments +
 runs × (log spans + log clusters)), for the h clusters that hang at its end.
 Where the paragraph's levels are not uniform, it also costs per cluster and per
 byte of the clusters that end the line. The line that a line limit cuts walks

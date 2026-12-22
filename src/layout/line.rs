@@ -445,7 +445,7 @@ impl Context<'_> {
 /// largest of its pieces' faces', moved by their items' baseline shifts;
 /// a glyph run for each part of a segment in one span (that of a
 /// cluster's first character, or for the ellipsis the span it is shaped
-/// in) that draws a glyph. O(pieces + h + segments × levels + runs × (log
+/// in) that draws a glyph. O(pieces + h + segments + runs × (log
 /// spans + log clusters)) for the h clusters that hang at its end, plus
 /// the line's clusters and the bytes of those that end it for a line of a
 /// paragraph that is not uniform.

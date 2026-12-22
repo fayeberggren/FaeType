@@ -285,8 +285,7 @@ impl Paragraph {
     }
 
     /// The runs of one level in `line`, as character ranges with their
-    /// levels, in visual order from left to right (L1, L2). O(line length
-    /// × levels), with at most 126 levels.
+    /// levels, in visual order from left to right (L1, L2). O(line length).
     pub fn visual_runs(&self, line: Range<usize>) -> Vec<(Range<usize>, u8)> {
         let start = line.start;
         let levels = self.line_levels(line);
@@ -297,55 +296,96 @@ impl Paragraph {
                 _ => runs.push((start + offset..start + offset + 1, level)),
             }
         }
-        reverse_runs(&mut runs, |run| run.1);
+        reorder(&mut runs, |run| run.1);
         runs
-    }
-}
-
-/// L2: from the highest level down to the lowest odd one, reverses every
-/// maximal sequence of items at that level or higher. O(items × levels).
-fn reverse_runs<T>(items: &mut [T], level: impl Fn(&T) -> u8) {
-    let (Some(highest), Some(lowest)) = (
-        items.iter().map(&level).max(),
-        items.iter().map(&level).min(),
-    ) else {
-        return;
-    };
-    let lowest_odd = lowest | 1;
-    let mut current = highest;
-    while current >= lowest_odd {
-        let mut index = 0;
-        while index < items.len() {
-            if level(&items[index]) < current {
-                index += 1;
-                continue;
-            }
-            let end = index
-                + items[index..]
-                    .iter()
-                    .take_while(|item| level(item) >= current)
-                    .count();
-            items[index..end].reverse();
-            index = end;
-        }
-        current -= 1;
     }
 }
 
 /// Reorders `items`, in logical order with the levels `level` gives, into
 /// visual order from left to right (L2), in place: the units paragraph
-/// layout reorders, runs of one level each, take L2 whole. O(items ×
-/// levels).
+/// layout reorders, runs of one level each, take L2 whole. O(items).
 pub fn reorder<T>(items: &mut [T], level: impl Fn(&T) -> u8) {
-    reverse_runs(items, level);
+    let Some(first) = items.first().map(&level) else {
+        return;
+    };
+    if items.iter().all(|item| level(item) == first) {
+        if first % 2 == 1 {
+            items.reverse();
+        }
+        return;
+    }
+    let levels: Vec<u8> = items.iter().map(level).collect();
+    let mut order = visual_order(&levels);
+    // Each cycle of the order moves its items one place on, and each place
+    // that has its item names itself.
+    for start in 0..items.len() {
+        let mut at = start;
+        loop {
+            let from = std::mem::replace(&mut order[at], at);
+            if from == start {
+                break;
+            }
+            items.swap(at, from);
+            at = from;
+        }
+    }
 }
 
 /// The visual order of characters at `levels`, as indices from left to
-/// right (L2). O(n × levels).
+/// right (L2). O(n): a sequence at or above one level joins the one around
+/// it whole, on its left where that one's level is odd and on its right
+/// where it is even, which is what L2's reversals of it come to.
 pub fn visual_order(levels: &[u8]) -> Vec<usize> {
-    let mut order: Vec<(usize, u8)> = levels.iter().copied().enumerate().collect();
-    reverse_runs(&mut order, |item| item.1);
-    order.into_iter().map(|(index, _)| index).collect()
+    /// A sequence of characters at or above `level`, in visual order from
+    /// `first` to `last`.
+    struct Sequence {
+        level: u8,
+        first: usize,
+        last: usize,
+    }
+    /// Joins `inner`, which follows `outer`, to it. O(1).
+    fn join(outer: &mut Sequence, inner: &Sequence, next: &mut [usize]) {
+        if outer.level % 2 == 1 {
+            next[inner.last] = outer.first;
+            outer.first = inner.first;
+        } else {
+            next[outer.last] = inner.first;
+            outer.last = inner.last;
+        }
+    }
+    // The character right of each, and the sequences not yet ended, each
+    // inside the one before it, of a lower level.
+    let mut next = vec![usize::MAX; levels.len()];
+    let mut open: Vec<Sequence> = Vec::new();
+    for (index, &level) in levels.iter().enumerate() {
+        while let Some(inner) = open.pop_if(|inner| inner.level > level) {
+            match open.last_mut() {
+                Some(outer) if outer.level >= level => join(outer, &inner, &mut next),
+                // It starts a sequence of this level.
+                _ => open.push(Sequence { level, ..inner }),
+            }
+        }
+        let this = Sequence {
+            level,
+            first: index,
+            last: index,
+        };
+        match open.last_mut() {
+            Some(outer) if outer.level == level => join(outer, &this, &mut next),
+            _ => open.push(this),
+        }
+    }
+    while let Some(inner) = open.pop() {
+        match open.last_mut() {
+            Some(outer) => join(outer, &inner, &mut next),
+            None => {
+                let first = Some(inner.first);
+                let right = |&at: &usize| Some(next[at]).filter(|&at| at != usize::MAX);
+                return std::iter::successors(first, right).collect();
+            }
+        }
+    }
+    Vec::new()
 }
 
 /// X1–X9: explicit levels and overrides, leaving the classes X9 removes in
@@ -791,6 +831,34 @@ mod tests {
         assert_eq!(runs, vec![(0..3, 0), (3..5, 1), (5..7, 0)]);
         let paragraph = Paragraph::new("\u{5D0} ab", Some(1));
         assert_eq!(paragraph.visual_runs(0..4), vec![(2..4, 2), (0..2, 1)]);
+    }
+
+    #[test]
+    fn the_visual_order_is_what_the_reversals_of_l2_give() {
+        let mut state = 1u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (state >> 16) % n
+        };
+        for _ in 0..5000 {
+            let (count, lowest, depth) = (random(12), random(4), 1 + random(6));
+            let levels: Vec<u8> = (0..count).map(|_| (lowest + random(depth)) as u8).collect();
+            // L2 as the rule states it.
+            let mut order: Vec<usize> = (0..levels.len()).collect();
+            for reversed in (1..=9).rev() {
+                for run in
+                    order.chunk_by_mut(|&a, &b| (levels[a] >= reversed) == (levels[b] >= reversed))
+                {
+                    if levels[run[0]] >= reversed {
+                        run.reverse();
+                    }
+                }
+            }
+            assert_eq!(visual_order(&levels), order, "{levels:?}");
+            let mut items: Vec<(usize, u8)> = levels.iter().copied().enumerate().collect();
+            reorder(&mut items, |item| item.1);
+            assert!(items.iter().map(|item| item.0).eq(order), "{levels:?}");
+        }
     }
 
     #[test]
