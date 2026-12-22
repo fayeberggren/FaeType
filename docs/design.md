@@ -612,6 +612,10 @@ script falls back to:
 - `GPOS` applies only when its `hebr` script was chosen. Otherwise `kern` and
   the fallbacks of step 5 apply.
 
+Every broken syllable in the Indic, Khmer, and Myanmar shapers and USE gets a
+dotted circle. HarfBuzz, which numbers syllables from 1 to 15, leaves out the
+circle of one that is 15 syllables after the last it gave one.
+
 **Indic.**
 
 - Vowel sequences that imitate another letter get a dotted circle, by

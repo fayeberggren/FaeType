@@ -294,5 +294,12 @@ mod tests {
         setup(&mut b, 0, &[(1, 0)]);
         insert_dotted_circles(&mut b, &t, &circle);
         assert_eq!(b.len(), 1);
+        // The 16th syllable has the first one's number, and is broken too.
+        let mut b = buffer(&[0x17B7; 16]);
+        let syllables = std::array::from_fn::<_, 16, _>(|i| (i + 1, u8::from(i % 15 == 0)));
+        setup(&mut b, 0, &syllables);
+        insert_dotted_circles(&mut b, &t, &circle);
+        let circles = b.info.iter().filter(|info| info.glyph == 9);
+        assert!(circles.map(|info| info.cluster).eq([0, 15]));
     }
 }
