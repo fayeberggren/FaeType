@@ -2392,7 +2392,9 @@ every COLRv1 mode; and variable paints.
 **SVG-in-OpenType.**
 
 - Each document is parsed once per font, after decompression when it is
-  gzip-compressed. A face keeps at most 128 MiB of decoded documents.
+  gzip-compressed. A face reads at most 128 MiB of documents in all, each as it
+  is stored and as it decompresses, and keeps at most 128 MiB of parsed ones,
+  counted as their elements, properties, outline commands, and names.
 - The glyph's element draws as a `use` in the root's coordinate system, with an
   unclipped viewport of one em square.
 - `var(--colorN)` takes the entries of `CPAL`, the font's palettes, and

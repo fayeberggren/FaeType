@@ -7,8 +7,8 @@
 //! bytes, within the SVG input limit, and parsed as an SVG-in-OpenType
 //! document, which reads `var(--colorN)` as CPAL entry N and ignores
 //! `switch` and `a`. A document that fails to decode or parse, or would
-//! take the face's documents past [`MAX_KEPT`] decoded bytes, is ignored,
-//! and its glyphs fall to the next format.
+//! take the face's documents past [`MAX_READ`] bytes read or [`MAX_KEPT`]
+//! bytes once parsed, is ignored, and its glyphs fall to the next format.
 //!
 //! The glyph draws as a `use` of its element in the root's coordinate
 //! system, whose units are font units with y downward and whose initial
@@ -33,9 +33,14 @@ use crate::tables::svg::{Document, Svg};
 const SVG: Tag = Tag::new(b"SVG ");
 const CPAL: Tag = Tag::new(b"CPAL");
 
-/// The decoded document bytes one face keeps parsed: 128 MiB, a template
-/// choice, eight times the largest document; a document past it is not
-/// parsed, and its glyphs fall to the next format.
+/// The bytes one face reads of its documents, each as it is stored and as
+/// it gunzips, whether it then parses or not: 128 MiB, a template choice.
+/// Records may name the same bytes many times over.
+pub const MAX_READ: u64 = 128 << 20;
+
+/// The bytes one face keeps of its parsed documents: 128 MiB, a template
+/// choice; a document past it is dropped, and its glyphs fall to the next
+/// format.
 pub const MAX_KEPT: u64 = 128 << 20;
 
 /// A face's SVG documents, each parsed on first use.
@@ -44,7 +49,9 @@ pub struct Documents {
     /// Each distinct document's offset in the document list, sorted, and
     /// its parse.
     slots: Vec<(u32, OnceLock<Option<Arc<SvgDocument>>>)>,
-    /// The decoded bytes of the documents parsed so far.
+    /// The bytes read so far.
+    read: AtomicU64,
+    /// The bytes of the documents kept so far.
     kept: AtomicU64,
 }
 
@@ -63,7 +70,7 @@ impl Documents {
             .unwrap_or_default();
         Documents {
             slots,
-            kept: AtomicU64::new(0),
+            ..Documents::default()
         }
     }
 
@@ -76,55 +83,60 @@ impl Documents {
             .ok()?;
         self.slots[index]
             .1
-            .get_or_init(|| parse(document.data, &self.kept).map(Arc::new))
+            .get_or_init(|| self.parse(document.data).map(Arc::new))
             .clone()
     }
-}
 
-/// A document's bytes gunzipped when gzip-compressed, then parsed, its
-/// decoded bytes added to `kept`; `None` when either fails or passes a
-/// limit, [`MAX_KEPT`] among them. O(n) for n decoded bytes, plus the
-/// parse.
-fn parse(data: &[u8], kept: &AtomicU64) -> Option<SvgDocument> {
-    let limits = Limits::DEFAULT;
-    let decoded;
-    let bytes = if data.starts_with(&[0x1f, 0x8b, 0x08]) {
-        decoded = gunzip(data, limits.input)?;
-        decoded.as_slice()
-    } else {
-        data
-    };
-    let size = bytes.len() as u64;
-    let before = kept.fetch_add(size, Ordering::Relaxed);
-    if before + size > MAX_KEPT {
-        kept.fetch_sub(size, Ordering::Relaxed);
-        return None;
+    /// Counts `bytes` more read, `None` past [`MAX_READ`]. O(1).
+    fn read(&self, bytes: usize) -> Option<()> {
+        let before = self.read.fetch_add(bytes as u64, Ordering::Relaxed);
+        (before + bytes as u64 <= MAX_READ).then_some(())
     }
-    let parsed = SvgDocument::parse_as(bytes, &limits, true).ok();
-    if parsed.is_none() {
-        kept.fetch_sub(size, Ordering::Relaxed);
-    }
-    parsed
-}
 
-/// One gzip member, at most `limit` bytes of output. O(n).
-fn gunzip(data: &[u8], limit: usize) -> Option<Vec<u8>> {
-    let mut inflate = Inflate::gzip(Inflation {
-        output: limit as u64,
-        window: Inflation::SVG.window,
-    });
-    let mut out = Vec::new();
-    let mut buffer = vec![0; 64 << 10];
-    let mut at = 0;
-    loop {
-        let progress = inflate.decompress(&data[at..], &mut buffer).ok()?;
-        out.extend_from_slice(&buffer[..progress.produced]);
-        at += progress.consumed;
-        if progress.done {
-            return Some(out);
-        }
-        if progress.consumed == 0 && progress.produced == 0 {
+    /// The document `data` holds, gunzipped when gzip-compressed, then
+    /// parsed; `None` when either fails or passes a limit, [`MAX_READ`] and
+    /// [`MAX_KEPT`] among them. O(n) for n decoded bytes, plus the parse.
+    fn parse(&self, data: &[u8]) -> Option<SvgDocument> {
+        let limits = Limits::DEFAULT;
+        self.read(data.len())?;
+        let decoded;
+        let bytes = if data.starts_with(&[0x1f, 0x8b, 0x08]) {
+            decoded = self.gunzip(data, limits.input)?;
+            decoded.as_slice()
+        } else {
+            data
+        };
+        let document = SvgDocument::parse_as(bytes, &limits, true).ok()?;
+        let size = document.bytes() as u64;
+        let before = self.kept.fetch_add(size, Ordering::Relaxed);
+        if before + size > MAX_KEPT {
+            self.kept.fetch_sub(size, Ordering::Relaxed);
             return None;
+        }
+        Some(document)
+    }
+
+    /// One gzip member, at most `limit` bytes of output, each counted as
+    /// read. O(n).
+    fn gunzip(&self, data: &[u8], limit: usize) -> Option<Vec<u8>> {
+        let mut inflate = Inflate::gzip(Inflation {
+            output: limit as u64,
+            window: Inflation::SVG.window,
+        });
+        let mut out = Vec::new();
+        let mut buffer = vec![0; 64 << 10];
+        let mut at = 0;
+        loop {
+            let progress = inflate.decompress(&data[at..], &mut buffer).ok()?;
+            self.read(progress.produced)?;
+            out.extend_from_slice(&buffer[..progress.produced]);
+            at += progress.consumed;
+            if progress.done {
+                return Some(out);
+            }
+            if progress.consumed == 0 && progress.produced == 0 {
+                return None;
+            }
         }
     }
 }

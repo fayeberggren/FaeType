@@ -273,6 +273,35 @@ impl Kind {
         }))
     }
 
+    /// The bytes it keeps outside itself: its values, and a path's commands,
+    /// an image's `href`, or a merge's inputs. O(1).
+    pub fn bytes(&self) -> usize {
+        match self {
+            Kind::Svg(viewport) | Kind::Symbol(viewport) => size_of_val(&**viewport),
+            Kind::Use(sides) => size_of_val(&**sides),
+            Kind::Shape(shape) => shape.bytes(),
+            Kind::Image(image) => {
+                size_of_val(&**image) + image.href.as_ref().map_or(0, String::capacity)
+            }
+            Kind::Gradient(gradient) => size_of_val(&**gradient),
+            Kind::Pattern(pattern) => size_of_val(&**pattern),
+            Kind::Mask(region) | Kind::Filter(region) => size_of_val(&**region),
+            Kind::Primitive(primitive) => {
+                let inputs = match &primitive.effect {
+                    Effect::Merge(inputs) => inputs.capacity() * size_of::<In>(),
+                    _ => 0,
+                };
+                size_of_val(&**primitive) + inputs
+            }
+            Kind::Group
+            | Kind::Defs
+            | Kind::Switch(_)
+            | Kind::Stop(_)
+            | Kind::ClipPath(_)
+            | Kind::MergeNode(_) => 0,
+        }
+    }
+
     /// Whether it draws where it stands, or, when `used` is set, where a
     /// `use` draws it, as a `symbol` does. O(1).
     pub fn draws(&self, used: bool) -> bool {

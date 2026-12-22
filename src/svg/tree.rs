@@ -74,7 +74,7 @@ pub(super) struct Node {
 /// The elements in document order, the root first.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Tree {
-    pub nodes: Vec<Node>,
+    pub nodes: Box<[Node]>,
     ids: Ids,
 }
 
@@ -94,9 +94,24 @@ impl Tree {
         }
         builder.element(root, "svg", None)?;
         Ok(Tree {
-            nodes: builder.nodes,
+            nodes: builder.nodes.into(),
             ids: builder.reader.ids,
         })
+    }
+
+    /// The bytes it keeps, at most. O(n) for its n elements, properties, and
+    /// names.
+    pub fn bytes(&self) -> usize {
+        let node = |node: &Node| {
+            let lists: usize = node.style.iter().map(Property::list_bytes).sum();
+            size_of::<Node>() + node.kind.bytes() + size_of_val(&*node.style) + lists
+        };
+        // The table of a map takes less than twice what its entries do.
+        let Ids { names, elements } = &self.ids;
+        let texts: usize = names.keys().map(String::capacity).sum();
+        let names = 2 * names.capacity() * size_of::<(String, Id)>() + texts;
+        let elements = elements.capacity() * size_of::<Option<usize>>();
+        self.nodes.iter().map(node).sum::<usize>() + names + elements
     }
 
     /// The element `id` names. O(1).

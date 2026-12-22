@@ -49,6 +49,17 @@ impl Shape {
         }
     }
 
+    /// The bytes it keeps outside itself. O(1).
+    pub fn bytes(&self) -> usize {
+        match self {
+            Shape::Path(commands) => size_of_val(&**commands),
+            Shape::Rect(values) => size_of_val(&**values),
+            Shape::Circle(values) => size_of_val(&**values),
+            Shape::Ellipse(values) => size_of_val(&**values),
+            Shape::Line(values) => size_of_val(&**values),
+        }
+    }
+
     /// Its outline in user space under a viewport of size `viewport`, empty
     /// when it draws nothing. O(1).
     pub fn geometry(&self, viewport: [f64; 2]) -> Cow<'_, [Command]> {

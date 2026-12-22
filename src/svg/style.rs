@@ -238,6 +238,22 @@ properties! {
 }
 
 impl Property {
+    /// The bytes of the list it keeps: a dash pattern's lengths, a filter
+    /// list's ids, or a colour's palette entries. O(1).
+    pub fn list_bytes(&self) -> usize {
+        let entries = |color: &ColorValue| color.entries.as_deref().map_or(0, size_of_val);
+        match self {
+            Property::stroke_dasharray(Some(Some(lengths))) => size_of_val(&**lengths),
+            Property::filter(Some(Some(ids))) => size_of_val(&**ids),
+            Property::color(Some(color))
+            | Property::fill(Some(Paint::Color(color) | Paint::Server(_, Some(color))))
+            | Property::stroke(Some(Paint::Color(color) | Paint::Server(_, Some(color))))
+            | Property::stop_color(Some(color))
+            | Property::flood_color(Some(color)) => entries(color),
+            _ => 0,
+        }
+    }
+
     /// Whether it is a colour of which no `var()` resolves and none has a
     /// fallback, which makes its declaration unset. O(1).
     fn unset(&self, context: &Context) -> bool {

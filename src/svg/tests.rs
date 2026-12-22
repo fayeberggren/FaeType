@@ -1995,6 +1995,54 @@ fn counts_what_it_measures_for_bounding_boxes() {
 }
 
 #[test]
+fn counts_at_least_the_bytes_a_document_keeps() {
+    let filled = |open: &str, body: &str, close: &str| {
+        let body = format!("{open}{}{close}", body.repeat(1000));
+        SvgDocument::parse(doc(&body).as_bytes(), &Limits::DEFAULT).unwrap()
+    };
+    let documents = [
+        filled("", r#"<g/>"#, ""),
+        filled("", r#"<svg width="9" viewBox="0 0 9 9"/>"#, ""),
+        filled("", r##"<use href="#a" x="1"/><symbol id="a"/>"##, ""),
+        filled("", r#"<rect rx="1"/><circle/><ellipse/><line/>"#, ""),
+        filled(r#"<path d="M0 0"#, "h1", r#""/>"#),
+        filled(r#"<polygon points=""#, "1 ", r#""/>"#),
+        filled(r#"<image href=""#, "a", r#""/>"#),
+        filled("", "<linearGradient/><radialGradient/><stop/>", ""),
+        filled("", "<pattern/><mask/><clipPath/><filter/>", ""),
+        filled("<filter><feMerge>", "<feMergeNode/>", "</feMerge></filter>"),
+        filled("<filter>", r#"<feBlend in="a" result="b"/>"#, "</filter>"),
+        filled(
+            "",
+            r##"<g fill="red" stroke="url(#a) red" color="red"/>"##,
+            "",
+        ),
+        filled(r#"<g stroke-dasharray=""#, "1 ", r#""/>"#),
+        filled(r#"<g filter=""#, "url(#a) ", r#""/>"#),
+    ];
+    for (i, document) in documents.iter().enumerate() {
+        // A copy holds the same bytes, but for the lists it shares.
+        let (_copy, held) = crate::test_memory::peak_while(|| document.clone());
+        assert!(
+            held <= document.bytes(),
+            "{i}: {held} of {}",
+            document.bytes()
+        );
+    }
+    // An element without values counts none.
+    let nodes = 1001 * size_of::<tree::Node>() + size_of::<element::Viewport>();
+    assert_eq!(documents[0].bytes(), nodes);
+    // Shared lists count whole: 1.000 lengths, and 1.000 ids.
+    assert!(documents[12].bytes() >= 1000 * size_of::<units::Length>());
+    assert!(documents[13].bytes() >= 1000 * size_of::<tree::Id>());
+    // Names of their own, 5.000 just past a map's growth.
+    let names: String = (0..5000).map(|i| format!(r#"<g id="{i}"/>"#)).collect();
+    let document = SvgDocument::parse(doc(&names).as_bytes(), &Limits::DEFAULT).unwrap();
+    let (_copy, held) = crate::test_memory::peak_while(|| document.clone());
+    assert!(held <= document.bytes(), "{held} of {}", document.bytes());
+}
+
+#[test]
 fn charges_the_geometry_it_builds_to_the_pictures_work() {
     let compile = |body: &str, size: f32| {
         let document = SvgDocument::parse(doc(body).as_bytes(), &Limits::DEFAULT).unwrap();

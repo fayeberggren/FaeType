@@ -181,6 +181,12 @@ impl SvgDocument {
         })
     }
 
+    /// The bytes the parsed document keeps, at most. O(n) for its n
+    /// elements, properties, and names.
+    pub(crate) fn bytes(&self) -> usize {
+        self.tree.bytes()
+    }
+
     /// The document's size in CSS pixels: the root's `width` and
     /// `height`, a percentage of the `viewBox`'s. A side that is absent,
     /// malformed, or not positive follows from the other by the
