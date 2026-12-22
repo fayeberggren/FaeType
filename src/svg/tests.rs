@@ -111,6 +111,7 @@ fn reads_colors() {
         rgba([0.0, 1.0, 0.0, 0.0])
     );
     for invalid in [
+        "#0f00ff00f",
         "rgb(none, 0, 0)",
         "rgb(0, 0)",
         "rgb(0, 0, 0,)",
@@ -464,6 +465,8 @@ fn important_declarations_win() {
         // One that does not parse is ignored with its importance.
         "fill:#0f0;fill:bogus !important",
         "fill:#0f0;fill:red !notable",
+        // No comment starts inside quotes.
+        "font-family:'/*';fill:#0f0",
     ] {
         assert_eq!(filled(&format!(r#"style="{style}""#)), green, "{style}");
     }

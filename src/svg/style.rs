@@ -31,6 +31,7 @@ use super::units::{self, Cursor, Length};
 use crate::paint::{Color, MaskKind, Mode, Space};
 use crate::raster::FillRule;
 use crate::stroke::{Cap, Join};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::mem::discriminant;
 use std::sync::Arc;
@@ -110,17 +111,14 @@ macro_rules! properties {
             /// The declaration of property `name` as `value`, `None` for an
             /// unknown one or a value that does not parse. O(l).
             fn read(name: &str, value: &str, reader: &mut Reader) -> Option<Property> {
-                let value = value.trim();
-                let inherit = value.eq_ignore_ascii_case("inherit");
-                match name {
-                    "color" if inherit => Some(Property::color(None)),
+                // The rows give the names in bytes.
+                match name.as_bytes() {
                     // `currentColor` in `color` is the parent's: inherit.
-                    "color" => color(value, reader.opentype)
-                        .map(|v| Property::color(Some(v).filter(|v| *v != Literal::Current.into()))),
-                    $($name if inherit => Some(Property::$field(None)),
-                    $name => {
+                    b"color" => declared(value, |v| color(v, reader.opentype))
+                        .map(|v| Property::color(v.filter(|v| *v != Literal::Current.into()))),
+                    $($name => {
                         let read: fn(&str, &mut Reader) -> Option<$type> = $read;
-                        read(value, reader).map(|v| Property::$field(Some(v)))
+                        declared(value, |v| read(v, reader)).map(Property::$field)
                     })*
                     _ => None,
                 }
@@ -169,66 +167,66 @@ macro_rules! properties {
 }
 
 properties! {
-    "fill" fill: Paint = Paint::Color(Literal::Rgba(BLACK).into()), inherited, paint;
-    "fill-opacity" fill_opacity: f32 = 1.0, inherited, |v, _| units::proportion(v);
-    "fill-rule" fill_rule: FillRule = FillRule::NonZero, inherited, |v, _| fill_rule(v);
-    "stroke" stroke: Paint = Paint::None, inherited, paint;
-    "stroke-opacity" stroke_opacity: f32 = 1.0, inherited, |v, _| units::proportion(v);
-    "stroke-width" stroke_width: Length = Length::user(1.0), inherited,
+    b"fill" fill: Paint = Paint::Color(Literal::Rgba(BLACK).into()), inherited, paint;
+    b"fill-opacity" fill_opacity: f32 = 1.0, inherited, |v, _| units::proportion(v);
+    b"fill-rule" fill_rule: FillRule = FillRule::NonZero, inherited, |v, _| fill_rule(v);
+    b"stroke" stroke: Paint = Paint::None, inherited, paint;
+    b"stroke-opacity" stroke_opacity: f32 = 1.0, inherited, |v, _| units::proportion(v);
+    b"stroke-width" stroke_width: Length = Length::user(1.0), inherited,
         |v, _| units::length(v).filter(|l| l.value >= 0.0);
-    "stroke-linecap" stroke_linecap: Cap = Cap::Butt, inherited,
+    b"stroke-linecap" stroke_linecap: Cap = Cap::Butt, inherited,
         |v, _| keyword(v, &[("butt", Cap::Butt), ("round", Cap::Round), ("square", Cap::Square)]);
     // SVG 2's `miter-clip` and `arcs` fall back to miter.
-    "stroke-linejoin" stroke_linejoin: Join = Join::Miter, inherited, |v, _| keyword(v, &[
+    b"stroke-linejoin" stroke_linejoin: Join = Join::Miter, inherited, |v, _| keyword(v, &[
         ("miter", Join::Miter),
         ("miter-clip", Join::Miter),
         ("arcs", Join::Miter),
         ("round", Join::Round),
         ("bevel", Join::Bevel),
     ]);
-    "stroke-miterlimit" stroke_miterlimit: f32 = 4.0, inherited,
+    b"stroke-miterlimit" stroke_miterlimit: f32 = 4.0, inherited,
         |v, _| units::number(v).filter(|&n| n >= 0.0).map(|n| n as f32);
-    "stroke-dasharray" stroke_dasharray: Option<Arc<[Length]>> = None, inherited,
+    b"stroke-dasharray" stroke_dasharray: Option<Arc<[Length]>> = None, inherited,
         |v, _| dasharray(v);
-    "stroke-dashoffset" stroke_dashoffset: Length = Length::ZERO, inherited,
+    b"stroke-dashoffset" stroke_dashoffset: Length = Length::ZERO, inherited,
         |v, _| units::length(v);
-    "clip-rule" clip_rule: FillRule = FillRule::NonZero, inherited, |v, _| fill_rule(v);
-    "color-interpolation" color_interpolation: Space = Space::Srgb, inherited, |v, _| keyword(v, &[
+    b"clip-rule" clip_rule: FillRule = FillRule::NonZero, inherited, |v, _| fill_rule(v);
+    b"color-interpolation" color_interpolation: Space = Space::Srgb, inherited, |v, _| keyword(v, &[
         ("srgb", Space::Srgb),
         ("auto", Space::Srgb),
         ("linearrgb", Space::Linear),
     ]);
-    "color-interpolation-filters" color_interpolation_filters: Space = Space::Linear, inherited,
+    b"color-interpolation-filters" color_interpolation_filters: Space = Space::Linear, inherited,
         |v, _| keyword(v, &[
             ("srgb", Space::Srgb),
             ("auto", Space::Linear),
             ("linearrgb", Space::Linear),
         ]);
-    "visibility" visible: bool = true, inherited,
+    b"visibility" visible: bool = true, inherited,
         |v, _| keyword(v, &[("visible", true), ("hidden", false), ("collapse", false)]);
-    "opacity" opacity: f32 = 1.0, own, |v, _| units::proportion(v);
-    "stop-color" stop_color: ColorValue = Literal::Rgba(BLACK).into(), own,
+    b"opacity" opacity: f32 = 1.0, own, |v, _| units::proportion(v);
+    b"stop-color" stop_color: ColorValue = Literal::Rgba(BLACK).into(), own,
         |v, reader| color(v, reader.opentype);
-    "stop-opacity" stop_opacity: f32 = 1.0, own, |v, _| units::proportion(v);
-    "flood-color" flood_color: ColorValue = Literal::Rgba(BLACK).into(), own,
+    b"stop-opacity" stop_opacity: f32 = 1.0, own, |v, _| units::proportion(v);
+    b"flood-color" flood_color: ColorValue = Literal::Rgba(BLACK).into(), own,
         |v, reader| color(v, reader.opentype);
-    "flood-opacity" flood_opacity: f32 = 1.0, own, |v, _| units::proportion(v);
-    "clip-path" clip_path: Option<Id> = None, own, reference;
-    "mask" mask: Option<Id> = None, own, reference;
+    b"flood-opacity" flood_opacity: f32 = 1.0, own, |v, _| units::proportion(v);
+    b"clip-path" clip_path: Option<Id> = None, own, reference;
+    b"mask" mask: Option<Id> = None, own, reference;
     // The filters, applied in order; `None` for none, and for a list with a
     // filter function, which the renderer does not implement: the element
     // draws unfiltered.
-    "filter" filter: Option<Arc<[Id]>> = None, own, filter;
-    "display" display: bool = true, own, |v, _| display(&v.to_ascii_lowercase());
-    "mix-blend-mode" mix_blend_mode: Mode = Mode::SourceOver, own,
+    b"filter" filter: Option<Arc<[Id]>> = None, own, filter;
+    b"display" display: bool = true, own, |v, _| display(&v.to_ascii_lowercase());
+    b"mix-blend-mode" mix_blend_mode: Mode = Mode::SourceOver, own,
         |v, _| blend_mode(&v.to_ascii_lowercase());
-    "isolation" isolation: bool = false, own,
+    b"isolation" isolation: bool = false, own,
         |v, _| keyword(v, &[("auto", false), ("isolate", true)]);
-    "mask-type" mask_type: MaskKind = MaskKind::Luminance, own,
+    b"mask-type" mask_type: MaskKind = MaskKind::Luminance, own,
         |v, _| keyword(v, &[("luminance", MaskKind::Luminance), ("alpha", MaskKind::Alpha)]);
-    "vector-effect" non_scaling_stroke: bool = false, own,
+    b"vector-effect" non_scaling_stroke: bool = false, own,
         |v, _| keyword(v, &[("none", false), ("non-scaling-stroke", true)]);
-    "overflow" overflow_visible: bool = true, own, |v, _| keyword(v, &[
+    b"overflow" overflow_visible: bool = true, own, |v, _| keyword(v, &[
         ("visible", true),
         ("auto", true),
         ("hidden", false),
@@ -294,25 +292,38 @@ impl Declarations {
     /// Records the declarations of a `style` attribute, of two of one
     /// property an `!important` one winning, else the later. O(l).
     pub fn declare_style(&mut self, style: &str, reader: &mut Reader) {
-        let declarations = split_declarations(style);
-        for pass in [false, true] {
-            for declaration in &declarations {
-                let Some((name, value)) = declaration.split_once(':') else {
-                    continue;
-                };
-                let (value, important) = match value.rsplit_once('!') {
-                    Some((value, word)) if word.trim().eq_ignore_ascii_case("important") => {
-                        (value, true)
-                    }
-                    _ => (value, false),
-                };
-                if important == pass {
-                    let name = name.trim().to_ascii_lowercase();
-                    self.declare(&name, value, reader);
+        let style = without_comments(style);
+        let mut declare = |name: &str, value: &str| {
+            let name = name.trim();
+            if name.contains(|c: char| c.is_ascii_uppercase()) {
+                self.declare(&name.to_ascii_lowercase(), value, reader);
+            } else {
+                self.declare(name, value, reader);
+            }
+        };
+        let mut important = Vec::new();
+        for (name, value) in declarations(&style).filter_map(|d| d.split_once(':')) {
+            match value.rsplit_once('!') {
+                Some((value, word)) if word.trim().eq_ignore_ascii_case("important") => {
+                    important.push((name, value));
                 }
+                _ => declare(name, value),
             }
         }
+        for (name, value) in important {
+            declare(name, value);
+        }
     }
+}
+
+/// The declared value `value` as `read` reads it, `Some(None)` for `inherit`.
+/// O(l).
+fn declared<T>(value: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<Option<T>> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("inherit") {
+        return Some(None);
+    }
+    read(value).map(Some)
 }
 
 /// The value of keyword `value` in `words`, in either case. O(l) for l
@@ -328,51 +339,46 @@ fn after<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     start.eq_ignore_ascii_case(prefix).then_some(rest)
 }
 
-/// The declarations of a `style` value, split at semicolons outside
-/// parentheses and quotes, comments removed. O(l).
-fn split_declarations(style: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
+/// The declarations of a `style` value without comments, split at semicolons
+/// outside parentheses and quotes. O(l) for all.
+fn declarations(style: &str) -> impl Iterator<Item = &str> {
     let mut depth = 0u32;
     let mut quote = None;
-    let mut chars = style.chars().peekable();
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            current.push(c);
-            if c == q {
-                quote = None;
-            }
+    style.split(move |c| {
+        match (quote, c) {
+            (Some(open), _) => quote = quote.filter(|_| c != open),
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, _) => return c == ';' && depth == 0,
+        }
+        false
+    })
+}
+
+/// A `style` value without its comments, which start outside quotes. O(l).
+fn without_comments(style: &str) -> Cow<'_, str> {
+    if !style.contains('/') {
+        return Cow::Borrowed(style);
+    }
+    let mut out = String::with_capacity(style.len());
+    let mut quote = None;
+    let mut rest = style;
+    while let Some(c) = rest.chars().next() {
+        if quote.is_none()
+            && let Some(comment) = rest.strip_prefix("/*")
+        {
+            rest = comment.split_once("*/").map_or("", |(_, after)| after);
             continue;
         }
-        match c {
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut last = ' ';
-                for c in chars.by_ref() {
-                    if last == '*' && c == '/' {
-                        break;
-                    }
-                    last = c;
-                }
-            }
-            '"' | '\'' => {
-                quote = Some(c);
-                current.push(c);
-            }
-            '(' => {
-                depth += 1;
-                current.push(c);
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                current.push(c);
-            }
-            ';' if depth == 0 => out.push(std::mem::take(&mut current)),
-            _ => current.push(c),
+        match quote {
+            Some(open) => quote = quote.filter(|_| c != open),
+            None => quote = Some(c).filter(|c| matches!(c, '"' | '\'')),
         }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
     }
-    out.push(current);
-    out
+    Cow::Owned(out)
 }
 
 /// A `fill-rule` or `clip-rule`. O(1).
@@ -727,13 +733,13 @@ fn palette_entry(name: &str) -> Option<u16> {
 /// An sRGB colour that is not `currentColor` or a variable. O(l).
 fn rgba(value: &str) -> Option<Color> {
     if let Some(hex) = value.strip_prefix('#') {
-        let digits: Vec<u8> = hex
-            .bytes()
-            .map(|b| (b as char).to_digit(16).map(|d| d as u8))
-            .collect::<Option<_>>()?;
+        let mut digits = [0; 8];
+        for (digit, c) in digits.iter_mut().zip(hex.chars()) {
+            *digit = c.to_digit(16)? as u8;
+        }
         let pair = |i: usize| f32::from(digits[i] * 16 + digits[i + 1]) / 255.0;
         let single = |i: usize| f32::from(digits[i] * 17) / 255.0;
-        return match digits.len() {
+        return match hex.len() {
             3 => Some([single(0), single(1), single(2), 1.0]),
             4 => Some([single(0), single(1), single(2), single(3)]),
             6 => Some([pair(0), pair(2), pair(4), 1.0]),
