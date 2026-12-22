@@ -114,8 +114,9 @@ impl Compiler<'_> {
         }
     }
 
-    /// The gradient `node`. O(r² + d + s) for r ≤ 32 templates, the stops'
-    /// parent d deep, and s stops.
+    /// The gradient `node`. O(r² + c) expected for r ≤ 32 templates and the
+    /// c children read for stops, each counted as drawn, and as for the
+    /// [`Self::tree_style`] of each template.
     fn gradient(
         &mut self,
         node: usize,
@@ -131,31 +132,30 @@ impl Compiler<'_> {
         let object = first(&chain, |g| g.in_box).unwrap_or(true);
         let gradient_transform = first(&chain, |g| g.transform).unwrap_or(IDENTITY);
         let extend = first(&chain, |g| g.spread).unwrap_or(Extend::Pad);
-        // The stops of the first element of the chain that has any.
-        let has_stops = |n| {
-            tree.children(n)
-                .any(|c| matches!(tree.nodes[c].kind, Kind::Stop(_)))
-        };
-        let Some(&(stop_parent, _)) = chain.iter().find(|&&(n, _)| has_stops(n)) else {
-            return Ok(Server::Nothing);
-        };
-        let mut stops = Vec::new();
-        let mut last = 0.0f32;
-        let parent_style = self.tree_style(stop_parent);
-        for child in tree.children(stop_parent) {
-            let c = &tree.nodes[child];
-            let Kind::Stop(offset) = c.kind else {
-                continue;
-            };
-            self.count_element()?;
-            let offset = offset.max(last);
-            last = offset;
-            let stop_style = parent_style.child(&c.style, self.context);
-            let mut color = stop_style
-                .stop_color
-                .resolve(stop_style.color, self.context);
-            color[3] *= stop_style.stop_opacity * opacity;
-            stops.push(Stop { offset, color });
+        // The stops of the first server of the chain that has any.
+        let mut stops: Vec<Stop> = Vec::new();
+        for &(server, _) in &chain {
+            let style = self.tree_style(server);
+            for child in tree.children(server) {
+                self.count_elements(1)?;
+                let c = &tree.nodes[child];
+                let Kind::Stop(offset) = c.kind else {
+                    continue;
+                };
+                let last = stops.last().map_or(0.0, |stop| stop.offset);
+                let stop_style = style.child(&c.style, self.context);
+                let mut color = stop_style
+                    .stop_color
+                    .resolve(stop_style.color, self.context);
+                color[3] *= stop_style.stop_opacity * opacity;
+                stops.push(Stop {
+                    offset: offset.max(last),
+                    color,
+                });
+            }
+            if !stops.is_empty() {
+                break;
+            }
         }
         // The pipeline repeats a colour line from its first stop to its last;
         // a gradient repeats its whole vector, 0 to 1.

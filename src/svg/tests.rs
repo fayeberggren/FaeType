@@ -16,7 +16,11 @@ fn draw(svg: &str, width: u32, height: u32) -> Picture {
 }
 
 fn try_draw(svg: &str, width: u32, height: u32) -> Result<Picture, Error> {
-    let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT)?;
+    draw_within(&Limits::DEFAULT, svg, width, height)
+}
+
+fn draw_within(limits: &Limits, svg: &str, width: u32, height: u32) -> Result<Picture, Error> {
+    let document = SvgDocument::parse(svg.as_bytes(), limits)?;
     let area = Raster {
         x: 0,
         y: 0,
@@ -1654,9 +1658,10 @@ fn draws_embedded_png_and_jpeg_pixels() {
 fn a_filter_s_inputs_count_each_time_it_compiles() {
     // 3.000 inputs, of 16 bytes each, for every element filtered by `f`:
     // 64 MiB hold those of 1.398, or those of 1.300 and 39.000 primitives
-    // of `g`, of 120 bytes each.
+    // of `g`, of 120 bytes each. Each input is an element too, of which 33
+    // times 3.000 may draw.
     let nodes = "<feMergeNode/>".repeat(3000);
-    let filtered = |elements: usize, primitives: usize| {
+    let filtered = |limits: &Limits, elements: usize, primitives: usize| {
         let rect = |id| format!(r##"<rect width="1" height="1" filter="url(#{id})"/>"##);
         let region = r#"filterUnits="userSpaceOnUse" x="50" y="50" width="9" height="9""#;
         let svg = doc(&format!(
@@ -1666,12 +1671,19 @@ fn a_filter_s_inputs_count_each_time_it_compiles() {
             rect("f").repeat(elements),
             rect("g"),
         ));
-        try_draw(&svg, 20, 20).map(|_| ())
+        draw_within(limits, &svg, 20, 20).map(|_| ())
+    };
+    let uncounted = Limits {
+        instances: u64::MAX,
+        ..Limits::DEFAULT
     };
     let over = Err(Error::Limit("compiled size"));
-    assert_eq!(filtered(1300, 1), Ok(()));
-    assert_eq!(filtered(1400, 1), over);
-    assert_eq!(filtered(1300, 45_000), over);
+    assert_eq!(filtered(&uncounted, 1300, 1), Ok(()));
+    assert_eq!(filtered(&uncounted, 1400, 1), over);
+    assert_eq!(filtered(&uncounted, 1300, 45_000), over);
+    assert_eq!(filtered(&Limits::DEFAULT, 33, 1), Ok(()));
+    let over = Err(Error::Limit("elements drawn"));
+    assert_eq!(filtered(&Limits::DEFAULT, 34, 1), over);
 }
 
 #[test]
@@ -1876,6 +1888,40 @@ fn rejects_documents_over_the_limits() {
         SvgDocument::parse(&[0xff, 0xfe], &Limits::DEFAULT),
         Err(Error::Encoding)
     );
+}
+
+#[test]
+fn counts_the_children_that_draw_nothing_for_each_reference() {
+    let limits = Limits {
+        instances: 1000,
+        ..Limits::DEFAULT
+    };
+    let rest = "<defs/>".repeat(10);
+    for (kind, attribute, child) in [
+        ("mask", "mask", ""),
+        ("pattern", "fill", ""),
+        ("clipPath", "clip-path", ""),
+        ("linearGradient", "fill", "<stop/><stop/>"),
+        ("filter", "filter", "<feFlood/>"),
+    ] {
+        let drawn = |rects: usize| {
+            let rect = format!(r##"<rect width="5" height="5" {attribute}="url(#r)"/>"##);
+            let svg = doc(&format!(
+                r#"<{kind} id="r" width="1" height="1">{rest}{child}</{kind}>{}"#,
+                rect.repeat(rects)
+            ));
+            let document = SvgDocument::parse(svg.as_bytes(), &limits).unwrap();
+            let area = Raster {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 20,
+            };
+            document.render(&crate::paint::IDENTITY, area).map(|_| ())
+        };
+        assert_eq!(drawn(50), Ok(()), "{kind}");
+        assert_eq!(drawn(100), Err(Error::Limit("elements drawn")), "{kind}");
+    }
 }
 
 #[test]

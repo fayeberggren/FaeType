@@ -634,9 +634,9 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    /// Counts one more element drawn. O(1).
-    pub fn count_element(&mut self) -> Result<(), Error> {
-        self.drawn.elements(1)
+    /// Counts `n` more elements drawn. O(1).
+    pub fn count_elements(&mut self, n: u64) -> Result<(), Error> {
+        self.drawn.elements(n)
     }
 
     /// Enters reference `target`: `false` when it is already being drawn,
@@ -741,11 +741,13 @@ impl<'a> Compiler<'a> {
         state: &State,
         via_use: Option<UseSize>,
     ) -> Result<Extent, Error> {
+        // One that does not draw takes its visit too, each time a reference
+        // repeats its parent.
+        self.count_elements(1)?;
         let n = &self.tree.nodes[node];
         if !n.kind.draws(via_use.is_some()) {
             return Ok(None);
         }
-        self.count_element()?;
         if self.depth >= MAX_NESTING {
             return Err(Error::Limit("element nesting"));
         }
@@ -1579,7 +1581,7 @@ impl<'a> Compiler<'a> {
         }
         let mut pieces: Vec<(Shape, Extent, Vec<Clip>)> = Vec::new();
         'children: for child in tree.children(target) {
-            self.count_element()?;
+            self.count_elements(1)?;
             let c = &tree.nodes[child];
             let child_style = clip_style.child(&c.style, self.context);
             if !child_style.display || !child_style.visible {

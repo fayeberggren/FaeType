@@ -47,8 +47,7 @@ fn pixels(rect: [f64; 4], m: &Affine) -> [i32; 4] {
 
 impl Compiler<'_> {
     /// The filters `ids` name, for an element of object bounding box
-    /// `bbox`. O(d + p + i) expected per filter for its d ancestors, p
-    /// primitives, and i inputs.
+    /// `bbox`. O(as for each filter).
     pub fn filters(
         &mut self,
         ids: &[Id],
@@ -73,7 +72,8 @@ impl Compiler<'_> {
 
     /// The filter `node`, `filter`; `None` when it hides the element: no
     /// primitives, an empty region, or object-bounding-box units without
-    /// a box. O(d + p + i) expected.
+    /// a box. O(c) expected for the c elements in it, each counted as drawn,
+    /// and as for its [`Self::tree_style`].
     fn filter(
         &mut self,
         node: usize,
@@ -110,11 +110,11 @@ impl Compiler<'_> {
         let mut subregions: Vec<[f64; 4]> = Vec::new();
         let filter_style = self.tree_style(node);
         for child in tree.children(node) {
+            self.count_elements(1)?;
             let n = &tree.nodes[child];
             let Kind::Primitive(primitive) = &n.kind else {
                 continue;
             };
-            self.count_element()?;
             self.charge(size_of::<Step>())?;
             let style = filter_style.child(&n.style, self.context);
             let previous = match steps.len() {
@@ -163,6 +163,7 @@ impl Compiler<'_> {
                     operator: *operator,
                 },
                 Effect::Merge(inputs) => {
+                    self.count_elements(inputs.len() as u64)?;
                     self.charge(size_of::<Input>() * inputs.len())?;
                     Primitive::Merge {
                         inputs: inputs.iter().map(resolve).collect(),
