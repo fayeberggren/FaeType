@@ -780,12 +780,12 @@ pub const MAX_STRAIN: u64 = 1 << 30;
 /// decoding in 16ths of [`crate::image::Work`]'s units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Meter {
-    /// Each outline raster, glyph and `.notdef` fallback together, up to
-    /// [`crate::paint::MAX_SIDE`] px per em: its weighted work
-    /// ([`RasterWork::weighted`]), letting out [`RasterWork::drain`], or
-    /// no more than its work when it draws nothing; and each read of phantom
-    /// points, for a varied advance without `HVAR` or a vertical origin
-    /// without `VORG`, weighed as a raster's load, letting out no more than
+    /// Each outline raster, glyph and `.notdef` fallback together, at every
+    /// size: its weighted work ([`RasterWork::weighted`]), letting out
+    /// [`RasterWork::drain`], or no more than its work when it draws
+    /// nothing; and each read of phantom points, for a varied advance without
+    /// `HVAR` or a vertical origin without `VORG`, weighed as a raster's
+    /// load, letting out no more than
     /// it adds and at most 2¹⁹.
     Raster,
     /// Each colour picture, at every size: 32 for each pixel operation it
@@ -856,12 +856,16 @@ impl RasterWork {
 
     /// What each outline raster at `size` px per em lets out of its
     /// face's [`Meter::Raster`] strain: the weight of an outline load at its
-    /// limit, 16 × [`MAX_WORK`], + a quarter of [`raster::max_work`]. The
-    /// heaviest raster found in searching variable fonts' design spaces
-    /// keeps 1,5 times under it, so a face's rasters cost at most this much
-    /// each without filling it. O(1).
+    /// limit, 16 × [`MAX_WORK`], + a quarter of [`raster::max_work`]; past
+    /// [`crate::paint::MAX_SIDE`] px per em, where that stops growing, as
+    /// many times it as the size is, since an outline's walks and strips
+    /// grow with its length. The heaviest raster found in searching variable
+    /// fonts' design spaces keeps 1,5 times under it, so a face's rasters
+    /// cost at most this much each without filling it. O(1).
     pub fn drain(size: f32) -> u64 {
-        16 * MAX_WORK + raster::max_work(size) / 4
+        let drain = 16 * MAX_WORK + raster::max_work(size) / 4;
+        let past = f64::from(size.abs()) / f64::from(crate::paint::MAX_SIDE);
+        (drain as f64 * past.max(1.0)) as u64
     }
 
     /// The most points an outline raster's flattening at `size` px per em
@@ -1870,11 +1874,11 @@ impl FaceInstance {
     /// [`RasterWork::max_flattened`] points at `size`, or whose fill would
     /// pass [`raster::max_work`] at `size` ([`strips::fill_work`], counted
     /// before any of its jobs runs) draws the face's `.notdef`, the failure
-    /// logged once per face, and nothing when `.notdef` fails too. Each call
-    /// at most [`crate::paint::MAX_SIDE`] px per em, unless its face is dead,
-    /// goes into the face's [`Meter::Raster`] strain; a hostile face draws
-    /// `.notdef` without trying the glyph, flagged [`GlyphRaster::hostile`],
-    /// and a dead one nothing ([`Face::strain`]).
+    /// logged once per face, and nothing when `.notdef` fails too. Each call,
+    /// unless its face is dead, goes into the face's [`Meter::Raster`]
+    /// strain; a hostile face draws `.notdef` without trying the glyph,
+    /// flagged [`GlyphRaster::hostile`], and a dead one nothing
+    /// ([`Face::strain`]).
     /// O(p log p + s + k log k + min(f, l)) for p outline points,
     /// s ≤ [`RasterWork::max_flattened`] points sampled, k of them extrema
     /// of their contours, the fill's f units of work, and its limit l.
@@ -1916,18 +1920,16 @@ impl FaceInstance {
             });
             notdef.map(|raster| GlyphRaster { hostile, ..raster })
         });
-        if size.abs() <= crate::paint::MAX_SIDE as f32 {
-            // A raster that draws nothing lets out no more than it adds,
-            // so empty glyphs, drawn again each time, cannot drain room
-            // for heavy ones.
-            let drain = RasterWork::drain(size);
-            let drain = if drawn.is_some() {
-                drain
-            } else {
-                drain.min(spent)
-            };
-            face.strain_by(Meter::Raster, spent, drain);
-        }
+        // A raster that draws nothing lets out no more than it adds, so
+        // empty glyphs, drawn again each time, cannot drain room for heavy
+        // ones.
+        let drain = RasterWork::drain(size);
+        let drain = if drawn.is_some() {
+            drain
+        } else {
+            drain.min(spent)
+        };
+        face.strain_by(Meter::Raster, spent, drain);
         drawn
     }
 
@@ -3119,6 +3121,28 @@ mod tests {
     }
 
     #[test]
+    fn a_raster_past_4_096_px_strains_its_face() {
+        // Each of glyph 1's 24.000 lines crosses an em, so at 6.000 px
+        // filling it passes its limit, and .notdef draws in its place.
+        let comb = (0..24_000).map(|k| ([0, 1000][k as usize % 2], k / 2, true));
+        let comb = simple_glyph(&[comb.collect()], false);
+        let instance = instance(font_of(&[square(), comb]));
+        let face = instance.face();
+        let draw = |glyph| {
+            let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
+            let at = [0.0, 0.0];
+            instance.raster(glyph, 6000.0, at, Mode::None, &mut scratch, &mut lines)
+        };
+        assert!(draw(0).is_some());
+        assert_eq!(face.strain(Meter::Raster), 0);
+        for _ in 0..3 {
+            assert!(!face.hostile());
+            assert!(draw(1).is_some());
+        }
+        assert!(face.hostile());
+    }
+
+    #[test]
     fn a_hostile_face_draws_notdef_and_past_twice_its_limit_nothing() {
         // .notdef a square half an em wide, glyph 1 one an em wide.
         let half = vec![
@@ -3188,6 +3212,11 @@ mod tests {
             let drain = load.weighted() + raster::max_work(size) / 4;
             assert_eq!(RasterWork::drain(size), drain);
         }
+        // Past 4.096 px it grows with the size.
+        let drain = RasterWork::drain;
+        assert_eq!(drain(-8192.0), 2 * drain(4096.0));
+        assert_eq!(drain(f32::NAN), drain(0.0));
+        assert_eq!(drain(f32::INFINITY), u64::MAX);
         assert_eq!(
             RasterWork::max_flattened(16.0),
             raster::max_work(16.0) as usize / 16
@@ -3217,7 +3246,8 @@ mod tests {
         assert_eq!(excess, 5_512_192);
         assert_eq!(MAX_STRAIN.div_ceil(excess), 195);
         assert!(heavy.weighted() < RasterWork::drain(4096.0));
-        // A raster drains its face up to 4.096 px, and beyond leaves it.
+        // A raster drains its face at any size, one that draws nothing by no
+        // more than it adds.
         face.strain_by(Meter::Raster, 100, 0);
         let mut lines = Vec::new();
         let mut draw = |glyph, size| {
@@ -3230,11 +3260,9 @@ mod tests {
                 &mut lines,
             )
         };
-        assert!(draw(0, 5000.0).is_some());
-        assert_eq!(level(), 100);
         assert!(draw(0, f32::NAN).is_none());
         assert_eq!(level(), 100);
-        assert!(draw(0, 16.0).is_some());
+        assert!(draw(0, 5000.0).is_some());
         assert_eq!(level(), 0);
         // An empty glyph, glyph 1, lets out no more than it adds.
         face.strain_by(Meter::Raster, 100, 0);

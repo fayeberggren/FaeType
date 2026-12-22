@@ -1856,7 +1856,7 @@ instances share, and none falls below 0.
 
 | Meter | Filled by | Adds | Lets out |
 |---|---|---|---|
-| Raster | Each raster up to 4.096 px, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, which an outline load at its limit weighs, plus a quarter of the glyph limit (`RasterWork::drain`). A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
+| Raster | Each raster, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, which an outline load at its limit weighs, plus a quarter of the glyph limit (`RasterWork::drain`), and past 4.096 px as many times that as the size is of 4.096 px. A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
 | Raster | Each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2¹⁹, the weight of 2¹⁵ units |
 | Picture | A COLR or SVG glyph's picture, at every size | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of three quarters of 2²² + 3 × 2¹⁰ s², which is all of the limit from 682 px (`color::drain`). A picture that draws nothing lets out no more than it adds |
 | Decode | An SVG glyph or colour bitmap, at every size | 16 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | No more than it adds, and at most 16 × 2²⁴ (`face::MAX_DECODED`) |
@@ -1929,7 +1929,6 @@ strain can act, however many images it tries:
 
 **What is not metered.**
 
-- Rasters past 4.096 px.
 - The scaling of a colour bitmap.
 
 **What real fonts do.** No real font measured moves a strain from 0, whatever
