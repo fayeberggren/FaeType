@@ -307,7 +307,7 @@ impl ParagraphLayout {
     /// paragraph for its empty lines' metrics; in paragraphs that are not
     /// uniform, the lines' clusters and the bytes of the clusters that end
     /// them; `Breaker::truncate` and the ellipsis's shaping on the line a
-    /// line limit cuts; and `Breaker::lines`' reshaping and walks.
+    /// line limit cuts; and `Breaker::line`'s reshaping and walks.
     pub fn rebreak(
         &mut self,
         cache: &mut ShapeCache,
@@ -363,17 +363,18 @@ impl ParagraphLayout {
                 justify,
             };
             let mut cut_from = None;
-            pieces.clear();
-            for broken in breaker.lines(limit - lines.len(), &mut pieces) {
+            let mut first = 0;
+            while first < prepared.order.len() && lines.len() < limit {
+                let (next, broken) = breaker.line(first, &mut pieces);
                 if lines.len() + 1 == limit && broken.range.end < text.len() {
                     cut_from = Some(broken.range.start);
                     break;
                 }
-                let placed = &pieces[broken.pieces.clone()];
                 let output = (&mut segments, &mut runs);
-                let line = line::place(&context, broken, placed, top, output);
+                let line = line::place(&context, broken, &pieces, top, output);
                 top += line.height();
                 lines.push(line);
+                first = next;
             }
             let Some(start) = cut_from else {
                 continue;
@@ -393,19 +394,16 @@ impl ParagraphLayout {
             ellipsis.shift = baseline_shift(&prepared.baselines, &ellipsis.baselines(style));
             let mut ellipsis = shape_ellipsis(breaker.cache, &Arc::new(ellipsis), style);
             let room = max_width - ellipsis.clusters[0].advance;
-            pieces.clear();
-            let (cut, mut shown) = breaker.truncate(start, room, &mut pieces);
+            let cut = breaker.truncate(start, room, &mut pieces);
             ellipsis.clusters[0].range = cut..text.len();
             pieces.push(Piece::whole(ellipsis));
-            shown.end += 1;
             context.justify = None;
             let broken = Broken {
                 range: start..text.len(),
-                pieces: shown.clone(),
                 hard: true,
             };
             let output = (&mut segments, &mut runs);
-            let line = line::place(&context, broken, &pieces[shown], top, output);
+            let line = line::place(&context, broken, &pieces, top, output);
             top += line.height();
             lines.push(line);
             truncated = true;
@@ -414,7 +412,6 @@ impl ParagraphLayout {
         if !truncated && lines.len() < limit && text.chars().next_back().is_none_or(is_break) {
             let broken = Broken {
                 range: text.len()..text.len(),
-                pieces: 0..0,
                 hard: true,
             };
             let context = line::Context {

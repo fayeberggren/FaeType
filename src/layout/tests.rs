@@ -519,8 +519,12 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
         reach: &reach,
         max_width: 4.0,
     };
-    let lines = breaker.lines(usize::MAX, &mut Vec::new());
-    let lines: Vec<&str> = lines.iter().map(|l| &text[l.range.clone()]).collect();
+    let (mut lines, mut first) = (Vec::new(), 0);
+    while first < order.len() {
+        let (next, broken) = breaker.line(first, &mut Vec::new());
+        lines.push(&text[broken.range]);
+        first = next;
+    }
     assert_eq!(lines, ["AB\u{2028}", "cd ", "efg"]);
 }
 
@@ -738,7 +742,6 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
     };
     let broken = Broken {
         range: 0..text.len(),
-        pieces: 0..2,
         hard: true,
     };
     let (mut segments, mut runs) = (Vec::new(), Vec::new());
