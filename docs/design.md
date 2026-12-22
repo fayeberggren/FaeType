@@ -793,8 +793,12 @@ most 16.383 subtables, in 512 KiB.
 | Each character's glyph, in 512 entries | Mapping |
 | Each glyph's coverage index, class, and `GDEF` properties, and for each pair of glyphs which subtable of a pair lookup applies, or the advance it adds when that is all it does; each glyph's class and substitute in `morx`, and each pair's kerning in a `kern` subtable; in 4.096 entries together | Later shaping calls |
 
-An entry of the last two is one atomic word, which threads share without
-locks.
+| Kept per instance | What for |
+|---|---|
+| Each glyph's `HVAR` delta, in 512 entries, from the first varied advance | Advances |
+
+An entry for characters, glyphs, or pairs is one atomic word, which threads
+share without locks.
 
 ### Limits
 

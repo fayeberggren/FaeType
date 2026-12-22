@@ -608,10 +608,45 @@ struct Instance {
     /// Region scalars of `GDEF`'s store, for the layout tables' and
     /// `MATH`'s deltas, on first use.
     layout: OnceLock<Vec<f32>>,
+    /// The `HVAR` deltas of the glyphs read, on the first one.
+    deltas: OnceLock<Deltas>,
     /// Region scalars of `BASE`'s own store, on first use.
     base: OnceLock<Vec<f32>>,
     /// Grid fitting's per-face metrics, on the first fitted glyph.
     fit: OnceLock<Globals>,
+}
+
+/// The entries of [`Deltas`].
+const DELTAS: usize = 512;
+
+/// The rounded `HVAR` deltas of glyphs at an instance, kept between calls,
+/// each in the entry its glyph ID gives, in place of the one before it. An
+/// entry is one atomic word, so threads share them without locks: the
+/// entry's mark of being filled in bit 48, the glyph in bits 32 to 47, and
+/// the delta's bits.
+#[derive(Debug)]
+struct Deltas(Box<[AtomicU64]>);
+
+impl Deltas {
+    /// The delta of `glyph`, or else what `find` gives, which is kept. O(1)
+    /// besides `find`.
+    fn get(&self, glyph: u16, find: impl FnOnce() -> f32) -> f32 {
+        let key = 1 << 16 | u64::from(glyph);
+        let entry = &self.0[usize::from(glyph) % DELTAS];
+        let kept = entry.load(Ordering::Relaxed);
+        if kept >> 32 == key {
+            return f32::from_bits(kept as u32);
+        }
+        let delta = find();
+        entry.store(key << 32 | u64::from(delta.to_bits()), Ordering::Relaxed);
+        delta
+    }
+}
+
+impl Default for Deltas {
+    fn default() -> Deltas {
+        Deltas((0..DELTAS).map(|_| AtomicU64::new(0)).collect())
+    }
 }
 
 /// What reading an instance's advances needs: its face's `hmtx`, checked
@@ -917,6 +952,7 @@ impl FaceInstance {
             mvar,
             cff2,
             layout: OnceLock::new(),
+            deltas: OnceLock::new(),
             base: OnceLock::new(),
             fit: OnceLock::new(),
         }))
@@ -1084,7 +1120,8 @@ impl FaceInstance {
 
     /// [`FaceInstance::advance`] of `glyph` away from the default
     /// location, from its `hmtx` advance `base` and its face's `HVAR`.
-    /// O(r) with `HVAR`, else the glyph's outline load.
+    /// O(r) with `HVAR`, O(1) for a glyph whose delta is kept, else the
+    /// glyph's outline load.
     #[inline(never)]
     fn varied_advance(
         &self,
@@ -1096,7 +1133,9 @@ impl FaceInstance {
         let face = &self.0.face;
         let limit = self.limit();
         if let Some(hvar) = hvar {
-            return (base + round(hvar.advance(glyph, &self.0.hvar))).clamp(0.0, limit);
+            let deltas = self.0.deltas.get_or_init(Deltas::default);
+            let delta = deltas.get(glyph, || round(hvar.advance(glyph, &self.0.hvar)));
+            return (base + delta).clamp(0.0, limit);
         }
         if let Outlines::Glyf { .. } = face.outlines
             && !face.hostile()
