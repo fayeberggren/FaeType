@@ -795,6 +795,7 @@ most 16.383 subtables, in 512 KiB.
 
 | Kept per instance | What for |
 |---|---|
+| Which records of `GSUB`'s and `GPOS`'s feature variations hold | Later shaping calls |
 | Each glyph's `HVAR` delta, in 512 entries, from the first varied advance | Advances |
 
 An entry for characters, glyphs, or pairs is one atomic word, which threads

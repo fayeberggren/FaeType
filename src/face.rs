@@ -608,6 +608,9 @@ struct Instance {
     /// Region scalars of `GDEF`'s store, for the layout tables' and
     /// `MATH`'s deltas, on first use.
     layout: OnceLock<Vec<f32>>,
+    /// The records of `GSUB`'s and `GPOS`'s feature variations that hold
+    /// at the instance, on the first shaping call.
+    variations: OnceLock<[Option<u32>; 2]>,
     /// The `HVAR` deltas of the glyphs read, on the first one.
     deltas: OnceLock<Deltas>,
     /// Region scalars of `BASE`'s own store, on first use.
@@ -952,6 +955,7 @@ impl FaceInstance {
             mvar,
             cff2,
             layout: OnceLock::new(),
+            variations: OnceLock::new(),
             deltas: OnceLock::new(),
             base: OnceLock::new(),
             fit: OnceLock::new(),
@@ -967,6 +971,15 @@ impl FaceInstance {
                 Some(store) if self.varied() => store.scalars(&self.0.coords),
                 _ => Vec::new(),
             })
+    }
+
+    /// The records of `GSUB`'s and `GPOS`'s feature variations that hold at
+    /// the instance, which `find` finds on the first call. O(1) after.
+    pub(crate) fn feature_variations(
+        &self,
+        find: impl FnOnce() -> [Option<u32>; 2],
+    ) -> [Option<u32>; 2] {
+        *self.0.variations.get_or_init(find)
     }
 
     pub fn face(&self) -> &Arc<Face> {

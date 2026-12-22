@@ -141,7 +141,8 @@ pub fn native_direction(script: Script) -> Option<Direction> {
 /// Shapes `run` in `instance` with `features`, which add to and override
 /// the shaper's own. O(characters × applied lookups), within the run's
 /// glyph and operation limits, past which no further lookup applies and
-/// each glyph stays as the lookups so far left it.
+/// each glyph stays as the lookups so far left it; and once an instance O(r
+/// × c) for r records of feature variations of c conditions.
 pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> ShapedRun {
     let face = instance.face();
     if run.range.is_empty() {
@@ -167,12 +168,13 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
         .kern
         .clone()
         .and_then(|range| Kern::parse(&data[range]).ok());
-    let coords = instance.coords();
-    let variations = [GSUB, GPOS].map(|i| {
-        tables[i]
-            .as_ref()
-            .and_then(|t| t.feature_variations())
-            .and_then(|fv| fv.find(coords))
+    let variations = instance.feature_variations(|| {
+        [GSUB, GPOS].map(|i| {
+            tables[i]
+                .as_ref()
+                .and_then(|t| t.feature_variations())
+                .and_then(|fv| fv.find(instance.coords()))
+        })
     });
     let key = PlanKey {
         script: run.script,
