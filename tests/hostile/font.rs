@@ -141,10 +141,38 @@ pub fn hvar(store: Table) -> Table {
     table(head.into_iter().chain(values(&[0; 6])))
 }
 
-/// A font of `tables` beside those every font needs, with a weight axis,
-/// at its heaviest. O(glyphs + the tables' values).
+/// An `fvar` table of `axes` axes, the last the weight every font is set
+/// to.
+pub fn fvar(axes: u16) -> Table {
+    let axis = |name: &[u8; 4]| {
+        let [first, last] = tag(name);
+        [first, last, 100, 0, 400, 0, 900, 0, 0, 256]
+    };
+    let others = (1..axes).flat_map(|_| axis(b"AAAA"));
+    [1, 0, 16, 2, axes, 20, 0, 4 + 4 * axes]
+        .into_iter()
+        .chain(others)
+        .chain(axis(b"wght"))
+        .collect()
+}
+
+/// A `gvar` table over `axes` axes that moves no glyph.
+pub fn gvar(axes: u16) -> Table {
+    let head = [1, 0, axes, 0, 0, 0, GLYPHS, 0, 0, 0];
+    head.into_iter().chain((0..=GLYPHS).map(|_| 0)).collect()
+}
+
+/// The `glyf` and `loca` tables of `count` composites from `first` on, each
+/// of the next glyph alone and with its metrics, and of empty glyphs.
+pub fn nested(first: u16, count: u16) -> [Table; 2] {
+    let composites = (0..count).flat_map(|i| [0xFFFF, 0, 0, 0, 0, 0x202, first + i + 1, 0]);
+    let places = (0..=GLYPHS).map(|glyph| 8 * glyph.saturating_sub(first).min(count));
+    [composites.collect(), places.collect()]
+}
+
+/// A font of `tables` beside, or in place of, those every font needs, with
+/// a weight axis, at its heaviest. O(glyphs + the tables' values).
 pub fn font(tables: &[(&[u8; 4], Table)]) -> FaceInstance {
-    let [wg, ht] = tag(b"wght");
     let head = [
         1, 0, 0, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 2, 0,
         0,
@@ -157,16 +185,15 @@ pub fn font(tables: &[(&[u8; 4], Table)]) -> FaceInstance {
     let (first, last) = (b'!'.into(), 0x20FF);
     let subtable = [12, 0, 0, 28, 0, 0, 0, 1, 0, first, 0, last, 0, first];
     let cmap = [0, 1, 3, 10, 0, 12].into_iter().chain(subtable);
-    let axis = [wg, ht, 100, 0, 400, 0, 900, 0, 0, 256];
-    let fvar = [1, 0, 16, 2, 1, 20, 0, 8].into_iter().chain(axis);
     let mut all: Vec<(&[u8; 4], Table)> = vec![
         (b"head", head.to_vec()),
         (b"hhea", hhea.collect()),
         (b"hmtx", hmtx.collect()),
         (b"maxp", vec![0, 0x5000, GLYPHS]),
         (b"cmap", cmap.collect()),
-        (b"fvar", fvar.collect()),
+        (b"fvar", fvar(1)),
     ];
+    all.retain(|(name, _)| tables.iter().all(|(other, _)| other != name));
     all.extend(tables.iter().cloned());
     all.sort_by_key(|(tag, _)| **tag);
 

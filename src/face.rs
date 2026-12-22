@@ -1410,11 +1410,10 @@ impl FaceInstance {
         let drawn = match &face.outlines {
             Outlines::Glyf { .. } => {
                 let source = self.glyf_source().expect("glyf face has glyf tables");
-                let coords: &[i32] = if self.varied() { &self.0.coords } else { &[] };
                 glyf::outline(
                     &source,
                     glyph,
-                    coords,
+                    &self.0.coords,
                     &mut scratch.glyf,
                     &mut pen,
                     &mut work,
@@ -1778,11 +1777,10 @@ impl FaceInstance {
         let (drawn, finished) = match &face.outlines {
             Outlines::Glyf { .. } => {
                 let source = self.glyf_source().expect("glyf face has glyf tables");
-                let coords: &[i32] = if self.varied() { &self.0.coords } else { &[] };
                 glyf::outline_flatten(
                     &source,
                     glyph,
-                    coords,
+                    &self.0.coords,
                     &mut scratch.glyf,
                     map,
                     polygons,

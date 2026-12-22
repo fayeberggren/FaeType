@@ -76,6 +76,7 @@ pub struct Source<'a> {
     pub vmtx: Option<Metrics<'a>>,
     /// The ascender and descender that stand in for `vmtx`.
     pub vertical: (i16, i16),
+    /// `None` at the default location too, where no point takes deltas.
     pub gvar: Option<Gvar<'a>>,
 }
 
@@ -338,7 +339,8 @@ fn prepare_glyph<'a>(
     budget: &mut Budget,
 ) -> Result<PreparedGlyph<'a>> {
     let (data, tail) = visit_with_tail(source, glyph, budget)?;
-    if let Some(data) = data.filter(|data| data.contours >= 0 && !varies(source, coords)) {
+    let simple = data.filter(|data| data.contours >= 0 && source.gvar.is_none());
+    if let Some(data) = simple {
         let (streams_at, x_size, y_size, count, contours) =
             read_simple_at(&data, 0, scratch, budget)?;
         let streams = &data.body[streams_at..streams_at + x_size + y_size];
@@ -427,8 +429,8 @@ pub fn phantoms(
         };
         let [x_min, _, _, y_max] = data.map_or([0; 4], |data| data.bounds).map(f32::from);
         let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
-        if let Some(gvar) = source.gvar.filter(|_| varies(source, coords)) {
-            variation::move_phantoms(&gvar, glyph, coords, count + 4, &mut phantoms, work)?;
+        if let Some(gvar) = &source.gvar {
+            variation::move_phantoms(gvar, glyph, coords, count + 4, &mut phantoms, work)?;
         }
         let Some(component) = metrics else {
             return Ok(phantoms);
@@ -504,12 +506,6 @@ fn default_phantoms(source: &Source, glyph: u16, x_min: f32, y_max: f32) -> [Poi
     ]
 }
 
-/// Whether a glyph's points take `gvar` deltas at `coords`. O(a) for a
-/// axes.
-fn varies(source: &Source, coords: &[i32]) -> bool {
-    source.gvar.is_some() && coords.iter().any(|&coord| coord != 0)
-}
-
 /// Adds `glyph`'s `gvar` deltas to `points`, its own points with its
 /// phantom points, whose contours end at `ends`, counting their work into
 /// `budget`. O(as for [`variation::gvar`]) within the limit.
@@ -522,10 +518,10 @@ fn vary(
     deltas: &mut Deltas,
     budget: &mut Budget,
 ) -> Result<()> {
-    let Some(gvar) = source.gvar.filter(|_| varies(source, coords)) else {
+    let Some(gvar) = &source.gvar else {
         return Ok(());
     };
-    variation::gvar(&gvar, glyph, coords, points, ends, deltas, &mut budget.work)?;
+    variation::gvar(gvar, glyph, coords, points, ends, deltas, &mut budget.work)?;
     for (point, delta) in points.iter_mut().zip(&deltas.total) {
         point[0] += delta[0];
         point[1] += delta[1];
@@ -756,7 +752,7 @@ fn simple(
     let total = points.len();
     let [x_min, _, _, y_max] = data.bounds.map(f32::from);
     let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
-    if varies(source, coords) {
+    if source.gvar.is_some() {
         points.extend(phantoms);
         vary(
             source,

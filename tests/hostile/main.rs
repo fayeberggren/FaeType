@@ -20,7 +20,8 @@ use faetype::unicode::props::Script;
 use counter::Counter;
 use font::Field::{At, Is};
 use font::{
-    ADVANCE, MARKS, Table, coverage, font, gdef, hvar, layout, lookup, store, table, values,
+    ADVANCE, MARKS, Table, coverage, font, fvar, gdef, gvar, hvar, layout, lookup, nested, store,
+    table, values,
 };
 
 const A: u16 = 'a' as u16;
@@ -488,6 +489,25 @@ fn advances_vary_glyph_by_glyph() {
     let found: Vec<i32> = glyphs.iter().map(|glyph| glyph.x_advance).collect();
     let expected: Vec<i32> = text.chars().map(|c| ADVANCE + c as i32).collect();
     assert_eq!(found, expected);
+}
+
+/// Each glyph on the way to the one whose metrics a composite takes asks
+/// whether the instance varies, at a cost that does not grow with its axes.
+#[test]
+fn nested_metrics_vary_whatever_the_axes() {
+    let glyphs = steady([16, 16_000], |axes| {
+        let axes = axes as u16;
+        let [glyf, loca] = nested(A, 15);
+        let tables = [
+            (b"fvar", fvar(axes)),
+            (b"gvar", gvar(axes)),
+            (b"glyf", glyf),
+            (b"loca", loca),
+        ];
+        Case::new(font(&tables), "a".repeat(8))
+    });
+    assert_eq!(glyphs.len(), 8);
+    assert!(glyphs.iter().all(|glyph| glyph.x_advance == ADVANCE));
 }
 
 /// A delta set moves glyphs and varies their advances if it has at most
