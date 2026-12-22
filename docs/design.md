@@ -830,8 +830,8 @@ Operations are charged wherever HarfBuzz counts down `max_ops`, at its commit
 - per ligature component walked, and per mark whose ligature ID a ligature
   rewrites;
 - per rule that `would_apply` tests;
-- per mark for the attachment chain that `GPOS` walks to its base, and per
-  glyph that the mark-to-base and mark-to-ligature searches rescan;
+- per mark for the glyphs from it to its base, and per glyph that the
+  mark-to-base and mark-to-ligature searches rescan;
 - per cluster merge, per glyph-flag range, per deletion, and per mask reset.
 
 ### Shaping cache

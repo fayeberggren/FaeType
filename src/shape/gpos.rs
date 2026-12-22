@@ -827,31 +827,41 @@ pub fn position_start(buffer: &mut Buffer) {
 }
 
 /// Adds to each attached glyph's offset the offset of the glyph it
-/// attaches to, and for marks the advances between them. O(n × chain).
+/// attaches to, and for a mark the way back from its own pen position to
+/// that glyph's. Each mark is charged its distance to that glyph, as
+/// HarfBuzz charges the walk between them. O(n).
 pub fn position_finish_offsets(buffer: &mut Buffer) {
     if buffer.scratch & scratch::HAS_GPOS_ATTACHMENT == 0 {
         return;
     }
     let forward = !buffer.direction.is_backward();
+    // Where the pen stands at each glyph, from the run's left end when it
+    // goes forward and from its right end otherwise: a backward run lies
+    // to the left of where it starts. The advances do not change here.
+    let mut at = 0i64;
+    let pen: Vec<i64> = (buffer.pos.iter())
+        .map(|pos| {
+            let advance = i64::from(pos.x_advance);
+            let before = at;
+            at += if forward { advance } else { -advance };
+            if forward { before } else { at }
+        })
+        .collect();
     let len = buffer.len();
-    let order: Box<dyn Iterator<Item = usize>> = if forward {
-        Box::new(0..len)
-    } else {
-        Box::new((0..len).rev())
-    };
-    for i in order {
+    for k in 0..len {
         if !buffer.successful {
             break;
         }
+        let i = if forward { k } else { len - 1 - k };
         if buffer.pos[i].attach_chain != 0 {
-            propagate(buffer, i, forward, apply::MAX_NESTING);
+            propagate(buffer, i, &pen, apply::MAX_NESTING);
         }
     }
 }
 
-/// Resolves the attachment of glyph `i`, its parent first. O(chain +
-/// distance to the base).
-fn propagate(buffer: &mut Buffer, i: usize, forward: bool, depth: u32) {
+/// Resolves the attachment of glyph `i`, its parent first, with the pen's
+/// position at each glyph in `pen`. O(chain not resolved yet).
+fn propagate(buffer: &mut Buffer, i: usize, pen: &[i64], depth: u32) {
     let (chain, kind) = (buffer.pos[i].attach_chain, buffer.pos[i].attach_type);
     buffer.pos[i].attach_chain = 0;
     let j = i as i64 + i64::from(chain);
@@ -860,7 +870,7 @@ fn propagate(buffer: &mut Buffer, i: usize, forward: bool, depth: u32) {
     }
     let j = j as usize;
     if buffer.pos[j].attach_chain != 0 {
-        propagate(buffer, j, forward, depth - 1);
+        propagate(buffer, j, pen, depth - 1);
     }
     if kind & ATTACH_CURSIVE != 0 {
         buffer.pos[i].y_offset = buffer.pos[i]
@@ -875,27 +885,8 @@ fn propagate(buffer: &mut Buffer, i: usize, forward: bool, depth: u32) {
     if !buffer.successful {
         return;
     }
-    let pos = &mut buffer.pos;
-    // The advances between the mark and its base, which its offset
-    // crosses back (or forward, in a backward run).
-    let (between, sign) = match (j < i, forward) {
-        (true, true) => (j..i, -1),
-        (true, false) => (j + 1..i + 1, 1),
-        (false, true) => (i..j, 1),
-        (false, false) => (i + 1..j + 1, -1),
-    };
-    let (mut dx, mut dy) = (0i32, 0i32);
-    for p in &pos[between] {
-        if sign < 0 {
-            dx = dx.saturating_sub(p.x_advance);
-            dy = dy.saturating_sub(p.y_advance);
-        } else {
-            dx = dx.saturating_add(p.x_advance);
-            dy = dy.saturating_add(p.y_advance);
-        }
-    }
-    pos[i].x_offset = pos[i].x_offset.saturating_add(dx);
-    pos[i].y_offset = pos[i].y_offset.saturating_add(dy);
+    let offset = i64::from(buffer.pos[i].x_offset) + pen[j] - pen[i];
+    buffer.pos[i].x_offset = offset.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
 }
 
 #[cfg(test)]
