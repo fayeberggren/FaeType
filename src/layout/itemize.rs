@@ -35,7 +35,7 @@ use crate::shape::unicode::is_default_ignorable;
 use crate::tables::cmap::Variant;
 use crate::unicode::normalize::{self, Form};
 use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script};
-use crate::unicode::segment::graphemes;
+use crate::unicode::segment;
 
 use super::faces::Resolver;
 use super::shaped::is_break;
@@ -303,12 +303,14 @@ fn scripts(text: &str) -> Vec<Script> {
 
 /// The items of each of `runs`, ranges of `text` in order with the index
 /// of the style span whose faces they take, each with the index of the
-/// run it lies in. Scripts resolve over the whole text, across the runs;
-/// grapheme clusters do not cross a run's ends. O(n × faces × log faces +
+/// run it lies in. `flags` are those of the text ([`segment::flags`]), and
+/// a run starts and ends at grapheme cluster boundaries. Scripts resolve
+/// over the whole text, across the runs. O(n × faces × log faces +
 /// n log n) for n bytes and the longest chain, the logs from ordering each
 /// cluster's faces and finding its script, plus the resolver's work.
 pub(super) fn itemize_runs(
     text: &str,
+    flags: &[u8],
     runs: &[(Range<usize>, usize)],
     resolver: &mut Resolver,
 ) -> Vec<(usize, Item)> {
@@ -318,11 +320,9 @@ pub(super) fn itemize_runs(
     let mut items: Vec<(usize, Item)> = Vec::new();
     for (run, (range, span)) in runs.iter().enumerate() {
         let first = items.len();
-        let mut boundaries: Vec<usize> = graphemes(&text[range.clone()])
-            .map(|at| range.start + at)
-            .chain(std::iter::once(range.end))
+        let boundaries: Vec<usize> = (range.start..=range.end)
+            .filter(|&at| flags[at] & segment::GRAPHEME != 0)
             .collect();
-        boundaries.dedup();
         for window in boundaries.windows(2) {
             let (start, end) = (window[0], window[1]);
             let mut chars = text[start..end].chars();
@@ -405,7 +405,7 @@ mod tests {
             .map(|(index, (range, _))| (range.clone(), index))
             .collect();
         let mut resolver = Resolver::new(&spans);
-        itemize_runs(text, &ranges, &mut resolver)
+        itemize_runs(text, &segment::flags(text, false), &ranges, &mut resolver)
             .into_iter()
             .map(|(run, item)| {
                 let face = item.face.as_ref();

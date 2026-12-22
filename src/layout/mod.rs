@@ -547,7 +547,7 @@ fn paragraph_items(
         .iter()
         .map(|(range, span, _)| (range.clone(), *span))
         .collect();
-    itemize::itemize_runs(local, &ranges, resolver)
+    itemize::itemize_runs(local, flags, &ranges, resolver)
         .into_iter()
         .map(|(run, item)| {
             let (_, span, level) = runs[run];
