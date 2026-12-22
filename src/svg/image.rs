@@ -11,10 +11,10 @@
 //! whatever size it draws at. The work of reading its `href`
 //! ([`HREF_WORK`]) and of reading and decoding its data
 //! ([`image::Work`]) goes into [`Compiler::decoding`], within
-//! [`image::MAX_WORK`] a picture, a glyph's or a document's, an image that
-//! would pass it being skipped too. An SVG glyph's face meters that work
-//! ([`crate::face::Meter::Decode`]), which is no part of the picture's
-//! pixel operations.
+//! [`image::MAX_WORK`] a glyph's picture and [`image::MAX_DOCUMENT_WORK`] a
+//! document's, an image that would pass it being skipped too. An SVG
+//! glyph's face meters that work ([`crate::face::Meter::Decode`]), which is
+//! no part of the picture's pixel operations.
 
 use std::sync::Arc;
 

@@ -108,8 +108,9 @@ What the components mean:
 | Coefficients of a progressive image | 64 MiB, at two bytes per sample of every component, so 2²⁵ samples in all. A mask of each block's non-zero coefficients adds a 16th |
 
 At 4.096 × 4.096 a progressive image with 4:2:0 colour (48 MiB) decodes, and one
-with 4:4:4 colour (96 MiB) or four components (128 MiB) fails. A sequential
-image of any allowed size decodes.
+with 4:4:4 colour (96 MiB) or four components (128 MiB) fails. With 4:4:4 colour
+it may have up to 11,2 million pixels, and with four components up to 8,4
+million. A sequential image of any allowed size decodes.
 
 **Why some images have one scan.** Where the first scan of a sequential image
 names every component, it holds the whole image, and `djpeg` too expects the

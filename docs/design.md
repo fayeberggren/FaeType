@@ -2941,7 +2941,7 @@ bytes).
 |---|---|
 | 4.096 × 4.096 pixels an image | The image is skipped, and the rest draws, as for one that fails to decode |
 | 4.096 pixels a side once scaled | The image is skipped |
-| 3 × 2²⁵ units of reading and decoding work (below) for all the images that one draw tries, a bitmap glyph's or an SVG picture's (`image::MAX_WORK`) | An image that would pass it is skipped |
+| 3 × 2²⁵ units of reading and decoding work (below) for all the images that one glyph's draw tries (`image::MAX_WORK`), and 3 × 2²⁷ for those of a standalone SVG document (`image::MAX_DOCUMENT_WORK`) | An image that would pass it is skipped |
 | The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images. They count as their headers declare them, before each decodes, whether it decodes or not, and whatever size the picture draws at | The whole picture is abandoned |
 | 48 blocks coded for every 64 padded pixels, over all scans of a JPEG. That is twice the most that any encoder measured codes ([Codecs](codecs.md)) | The JPEG fails before it decodes, and counts only its reading |
 
@@ -2975,6 +2975,21 @@ A unit retires at most about 72 instructions in the inputs measured:
 The units of an SVG glyph's or colour bitmap's images fill its face's decode
 meter ([Face strain](#face-strain)), and none count as a picture's pixel
 operations.
+
+**What fits.** In a glyph an 8-bit PNG with alpha of 3.840 × 2.160 pixels fits
+up to about 1,9 bytes a pixel in a colour bitmap and 1,1 in an SVG glyph, which
+a photograph may pass, and none of 4.096 × 4.096 does. A JPEG of 4.096 × 4.096
+fits up to 0,7 bytes a pixel. A standalone document draws every image of up to
+4.096 × 4.096 pixels that its 16 MiB hold, but for a progressive JPEG whose
+coefficients pass their [memory](codecs.md#jpeg):
+
+| Image of 4.096 × 4.096 pixels | Units at most |
+|---|---|
+| PNG, as 16-bit RGBA | 331 million |
+| JPEG, in as many scans as its limits allow | 394 million |
+
+The dearest document measured, of a JPEG of 4 components each coded 12 times,
+takes 2,4 × 10¹⁰ instructions drawn at up to 512 px, and 4,1 × 10¹⁰ at 4.096.
 
 ## Unicode
 

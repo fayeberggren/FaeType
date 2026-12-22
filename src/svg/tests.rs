@@ -1859,28 +1859,37 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
     assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
 }
 
-/// The images of a document drawn on its own share one draw's decoding
-/// work, as a glyph's do: one that would pass it is skipped while the rest
-/// draws.
+/// The images of a glyph share one draw's decoding work, one that would
+/// pass it being skipped while the rest draws; those of a document drawn on
+/// its own share more.
 #[test]
-fn caps_the_decoding_work_of_a_document_s_images() {
+fn caps_the_decoding_work_of_a_glyph_s_images_below_a_document_s() {
     let image = |uri: &str| format!(r#"<image width="8" height="8" href="{uri}"/>"#);
     let red = image(&data_uri("png", &solid(1100, 1100, [255, 0, 0])));
     let rect = r#"<rect x="4" width="4" height="8"/>"#;
-    let drawn = |body: String| {
-        let p = draw(&doc(&body), 8, 8);
-        [at(&p, 2, 4), at(&p, 6, 4)]
+    // Whether the red image draws, over the rect or not.
+    let drawn = |images: &str, opentype: bool| {
+        let svg = doc(&format!(r#"<g id="glyph1">{images}{red}{rect}</g>"#));
+        let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
+        let (identity, mut spent) = (crate::paint::IDENTITY, Spent::default());
+        let p = match opentype {
+            true => document
+                .render_element(1, 8.0, Vec::new(), [0.0; 4], &identity, &mut spent)
+                .unwrap()
+                .map(|(p, ..)| p)
+                .unwrap(),
+            false => draw(&svg, 8, 8),
+        };
+        let holds = |color: [u8; 4]| p.pixels.chunks_exact(4).any(|pixel| pixel == color);
+        assert!(holds([0, 0, 0, 255]));
+        holds([255, 0, 0, 255])
     };
-    assert_eq!(
-        drawn(format!("{red}{rect}")),
-        [[255, 0, 0, 255], [0, 0, 0, 255]]
-    );
-    // Two broken images of 2.048 × 2.048 leave less than a fifth of it.
-    let broken = image(&data_uri("png", &broken_png(2048, 2048)));
-    assert_eq!(
-        drawn(format!("{broken}{broken}{red}{rect}")),
-        [[0; 4], [0, 0, 0, 255]]
-    );
+    assert!(drawn("", true));
+    // Two broken images of 2.048 × 2.048 leave less than a fifth of a
+    // glyph's.
+    let broken = image(&data_uri("png", &broken_png(2048, 2048))).repeat(2);
+    assert!(!drawn(&broken, true));
+    assert!(drawn(&broken, false));
 }
 
 #[test]

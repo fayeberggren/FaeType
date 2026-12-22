@@ -42,6 +42,7 @@ use super::tree::{Id, Tree};
 use super::units::{self, Axis, Length};
 use super::{Error, Limits, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, SvgDocument};
 use crate::flatten::{self, Polygons};
+use crate::image;
 use crate::lookup::Seed;
 use crate::outline::Command;
 use crate::overlap::Sweep;
@@ -184,8 +185,9 @@ pub(super) struct Compiler<'a> {
     /// and filtered images drawn beforehand.
     pub work: u64,
     /// The reading and decoding work of the images tried so far, within
-    /// [`crate::image::MAX_WORK`].
-    pub decoding: crate::image::Work,
+    /// [`image::MAX_WORK`] for a glyph and [`image::MAX_DOCUMENT_WORK`] for
+    /// a document.
+    pub decoding: image::Work,
     /// The pixels the content compiled now draws into: the picture's, its
     /// pattern image's, or those a filter around it reads; `None` for a
     /// glyph's picture, whose pixels its content decides.
@@ -255,7 +257,11 @@ pub(super) fn compile(
         decoded_bytes: 0,
         drawn_bytes: 0,
         work: 0,
-        decoding: crate::image::Work::new(crate::image::MAX_WORK),
+        decoding: image::Work::new(if context.opentype {
+            image::MAX_WORK
+        } else {
+            image::MAX_DOCUMENT_WORK
+        }),
         area,
         cut: false,
         size,

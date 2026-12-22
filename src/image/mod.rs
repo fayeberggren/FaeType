@@ -32,13 +32,19 @@ impl Size {
     }
 }
 
-/// The most work the images of one draw, those a bitmap glyph tries or an
-/// SVG picture embeds, may take together: 3 × 2²⁵ units, at most about
-/// 9 × 10⁹ instructions. A photograph with alpha of 3.840 × 2.160 pixels
-/// fits as an 8-bit PNG, and one of 4.096 × 4.096 as a JPEG of up to 0,7
-/// bytes a pixel; every 8-bit 1.000 × 1.000 PNG, the largest Fontself asks
-/// of a bitmap SVG font's glyphs, takes at most a sixth of it.
+/// The most work the images of one glyph's draw, those a bitmap glyph
+/// tries or an SVG glyph embeds, may take together: 3 × 2²⁵ units, at most
+/// about 7,3 × 10⁹ instructions. An 8-bit PNG with alpha of 3.840 × 2.160
+/// pixels fits up to about 1,9 bytes a pixel, and a JPEG of 4.096 × 4.096
+/// up to 0,7; every 8-bit 1.000 × 1.000 PNG, the largest Fontself asks of a
+/// bitmap SVG font's glyphs, takes at most a sixth of it.
 pub const MAX_WORK: u64 = 3 << 25;
+
+/// [`MAX_WORK`] for a standalone SVG document's draw: 3 × 2²⁷ units, so
+/// every image the decoders take draws, up to [`MAX_DIMENSION`] a side, that
+/// the document's 16 MiB hold: a PNG takes at most about 331 million units,
+/// as 16-bit RGBA, and a JPEG 394 million, of all the scans [`jpeg`] allows.
+pub const MAX_DOCUMENT_WORK: u64 = 3 << 27;
 
 /// The work of reading and decoding images, counted before it is done and
 /// kept within a limit. Of every image measured a unit retires at most
