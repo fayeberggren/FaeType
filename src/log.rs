@@ -8,11 +8,24 @@
 use std::fmt;
 use std::io::{self, Write};
 
-/// Writes `message` after the library's name as a line on standard error, or
-/// drops it when that fails. O(message length).
+/// Writes `message` as a line on standard error ([`line_of`]), or drops it
+/// when that fails. O(message length).
 pub(crate) fn line(message: fmt::Arguments<'_>) {
-    let line = format!("{}: {message}\n", env!("CARGO_PKG_NAME"));
-    let _ = io::stderr().write_all(line.as_bytes());
+    let _ = io::stderr().write_all(line_of(message).as_bytes());
+}
+
+/// The line of `message` after the library's name, its control characters
+/// escaped: a file's name can hold those a terminal obeys. O(message length).
+fn line_of(message: fmt::Arguments<'_>) -> String {
+    let mut line = format!("{}: ", env!("CARGO_PKG_NAME"));
+    for c in message.to_string().chars() {
+        match c.is_control() {
+            true => line.extend(c.escape_default()),
+            false => line.push(c),
+        }
+    }
+    line.push('\n');
+    line
 }
 
 #[cfg(test)]
@@ -46,6 +59,15 @@ mod tests {
         let output = log_to(Stdio::piped());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stderr, "faetype: a message\n");
+    }
+
+    /// A font's path or a name in it can hold what a terminal obeys.
+    #[test]
+    fn control_characters_are_escaped() {
+        assert_eq!(
+            line_of(format_args!("a\x1b]0;b\x07\n\u{9b}2Jæ")),
+            "faetype: a\\u{1b}]0;b\\u{7}\\n\\u{9b}2Jæ\n"
+        );
     }
 
     #[test]
