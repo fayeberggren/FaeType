@@ -1,7 +1,7 @@
 //! JPEG (ITU-T T.81): baseline, extended sequential, and progressive
 //! 8-bit Huffman-coded images with restart markers and one, three, or four
-//! components, decoded as libjpeg-turbo's `djpeg -dct int` decodes them
-//! except where stated below.
+//! components, decoded to the bit as the program `djpeg -dct int` decodes
+//! them, within the bound `idct` states, except as stated below.
 //!
 //! Sampling factors run from 1 to 4, and each component's ratio to the
 //! largest must be whole; `upsample` brings them to full resolution. Three
@@ -10,16 +10,15 @@
 //! YCbCr; four are CMYK, or YCCK by an Adobe marker's transform 2, with
 //! stored CMYK inverted under an Adobe marker, so R = C·K / 255, and not
 //! otherwise, where djpeg inverts every CMYK image. A progressive image
-//! whose scans leave coefficients unrefined decodes without
-//! libjpeg-turbo's block smoothing.
-//! Arithmetic coding, lossless and hierarchical processes, and 12-bit
-//! precision are unsupported. A progressive image's coefficients may take
-//! at most 64 MiB, and an image at most 500 scans, the limit of
-//! libjpeg-turbo's `TJFLAG_LIMITSCANS`, coding at most 48 blocks in all
-//! for each 64 of its pixels padded to whole MCUs; an image past either
-//! fails before it decodes. A segment's entropy-coded data that
-//! ends before its last block fails the image, as do a missing restart
-//! marker and a file cut off before its end-of-image marker.
+//! whose scans leave coefficients unrefined decodes without the smoothing
+//! across blocks djpeg then applies. Arithmetic coding, lossless and
+//! hierarchical processes, and 12-bit precision are unsupported. A
+//! progressive image's coefficients may take at most 64 MiB, and an image
+//! at most 500 scans, coding at most 48 blocks in all for each 64 of its
+//! pixels padded to whole MCUs; an image past either fails before it
+//! decodes. A segment's entropy-coded data that ends before its last block
+//! fails the image, as do a missing restart marker and a file cut off
+//! before its end-of-image marker.
 
 mod entropy;
 mod idct;
@@ -28,12 +27,13 @@ mod upsample;
 #[cfg(test)]
 mod tests;
 
-use entropy::{Band, BitReader, DEFAULT_AC, DEFAULT_DC, Table, ZIGZAG};
+use entropy::{Band, BitReader, Block, DEFAULT_AC, DEFAULT_DC, Table, ZIGZAG};
 use upsample::{Plane, upsample_row};
 
 use super::{Error, Form, Size, check_size};
 
-/// The most progressive coefficient memory, at two bytes per sample.
+/// The most progressive coefficient memory, at two bytes per sample. Each
+/// block's mask adds a 16th.
 const MAX_COEFFICIENT_BYTES: usize = 64 << 20;
 
 /// The most scans an image may have.
@@ -42,13 +42,11 @@ const MAX_SCANS: usize = 500;
 /// The most blocks an image's scans may code together for each 64 of its
 /// pixels padded to whole MCUs, so its decoding work stays within a few
 /// times its pixels: 48, each block of four full-resolution components
-/// coded 12 times, twice the 6 of libjpeg's progressive script for four
-/// components (`jcparam.c`, `jpeg_simple_progression`), the most of any
-/// encoder measured.
+/// coded 12 times, twice the 6 of `cjpeg -progressive` for four components,
+/// the most of any encoder measured.
 const MAX_BLOCKS_PER_64_PIXELS: u64 = 48;
 
-/// The most blocks one MCU of an interleaved scan may hold, libjpeg's
-/// `D_MAX_BLOCKS_IN_MCU`.
+/// The most blocks one MCU of an interleaved scan may hold (T.81, B.2.3).
 const MAX_MCU_BLOCKS: usize = 10;
 
 struct Component {
@@ -67,9 +65,10 @@ struct Component {
     height: usize,
     /// Decoded samples, `8 × blocks_wide` per row.
     samples: Vec<u8>,
-    /// A progressive image's coefficients, 64 per block in natural order.
-    coefficients: Vec<i16>,
-    /// The quantization table as it was at the component's first scan.
+    /// A progressive image's blocks.
+    blocks: Vec<Block>,
+    /// The quantization table, in rows, as it was at the component's first
+    /// scan.
     quant_table: Option<[u16; 64]>,
 }
 
@@ -275,7 +274,7 @@ fn parse_frame(marker: u8, body: &[u8]) -> Result<Frame, Error> {
             width: 0,
             height: 0,
             samples: Vec::new(),
-            coefficients: Vec::new(),
+            blocks: Vec::new(),
             quant_table: None,
         });
     }
@@ -367,7 +366,7 @@ pub fn decode(data: &[u8], _form: Form, output: &mut [u8]) -> Result<Size, Error
                 }
                 tables.restart_interval = usize::from(u16::from_be_bytes([body[0], body[1]]));
             }
-            // jdmarker.c reads a JFIF marker of at least 14 bytes.
+            // A JFIF marker holds at least 14 bytes (JFIF 1.02).
             0xe0 => tables.jfif |= body.len() >= 14 && body.starts_with(b"JFIF\0"),
             0xee if body.len() >= 12 && body.starts_with(b"Adobe") => {
                 tables.adobe_transform = Some(body[11])
@@ -395,7 +394,7 @@ pub fn decode(data: &[u8], _form: Form, output: &mut [u8]) -> Result<Size, Error
                 continue;
             }
             // A DNL marker after a frame with a height is skipped, as
-            // jdmarker.c skips it.
+            // djpeg skips it.
             0xdc | 0xe0..=0xef | 0xfe => {}
             _ => return Err(Error::Corrupt("unknown marker")),
         }
@@ -439,7 +438,8 @@ fn allocate(frame: &mut Frame) -> Result<(), Error> {
     for component in &mut frame.components {
         component.samples = vec![128; 64 * component.blocks_wide * component.blocks_high];
         if frame.progressive {
-            component.coefficients = vec![0; 64 * component.blocks_wide * component.blocks_high];
+            component.blocks =
+                vec![Block::default(); component.blocks_wide * component.blocks_high];
         }
     }
     Ok(())
@@ -471,7 +471,7 @@ fn define_huffman_tables(tables: &mut Tables, mut body: &[u8]) -> Result<(), Err
     Ok(())
 }
 
-/// Reads a DQT segment's tables, 8- or 16-bit, into natural order.
+/// Reads a DQT segment's tables, 8- or 16-bit.
 /// O(segment).
 fn define_quantization_tables(tables: &mut Tables, mut body: &[u8]) -> Result<(), Error> {
     while !body.is_empty() {
@@ -480,14 +480,13 @@ fn define_quantization_tables(tables: &mut Tables, mut body: &[u8]) -> Result<()
         if precision > 1 || slot > 3 || body.len() < 1 + 64 * width {
             return Err(Error::Corrupt("invalid DQT"));
         }
-        let mut table = [0u16; 64];
-        for k in 0..64 {
-            let value = if width == 1 {
+        let mut table = [0; 64];
+        for (k, &at) in ZIGZAG.iter().enumerate() {
+            table[usize::from(at)] = if width == 1 {
                 u16::from(body[1 + k])
             } else {
                 u16::from_be_bytes([body[1 + 2 * k], body[2 + 2 * k]])
             };
-            table[ZIGZAG[k]] = value;
         }
         tables.quant[slot] = Some(table);
         body = &body[1 + 64 * width..];
@@ -543,7 +542,8 @@ fn decode_scan(
     };
     let sequential = !frame.progressive;
     if !sequential {
-        // jdphuff.c's start_pass_phuff_decoder checks.
+        // T.81, G.1.1.1: DC has scans of its own, AC one component a scan,
+        // and a refinement adds one bit.
         let dc_band = band.start == 0;
         let bad_band = if dc_band {
             band.end != 0
@@ -565,8 +565,8 @@ fn decode_scan(
         }
     }
     if sequential {
-        // libjpeg-turbo's jinit_huff_decoder fills empty slots 0 and 1 with
-        // T.81's tables, which Motion JPEG frames leave out.
+        // Slots 0 and 1 left empty hold T.81's tables, which Motion JPEG
+        // frames leave out.
         for slot in 0..2 {
             if tables.dc[slot].is_none() {
                 let (counts, symbols) = DEFAULT_DC[slot];
@@ -593,8 +593,7 @@ fn decode_scan(
         } else {
             None
         };
-        // libjpeg latches each component's quantization table at its first
-        // scan.
+        // A component keeps the quantization table of its first scan.
         let component = &mut frame.components[member.index];
         if component.quant_table.is_none() {
             component.quant_table = Some(
@@ -636,7 +635,7 @@ fn decode_scan(
                     let (x, y) = (mcu_x * wide + h, mcu_y * high + v);
                     let (dc, ac) = codes[i];
                     if sequential {
-                        let mut block = [0i16; 64];
+                        let mut block = Block::default();
                         entropy::decode_block(
                             reader,
                             dc.unwrap(),
@@ -654,28 +653,13 @@ fn decode_scan(
                         );
                         continue;
                     }
-                    let at = 64 * (y * component.blocks_wide + x);
-                    let coefficients: &mut [i16; 64] = (&mut component.coefficients[at..at + 64])
-                        .try_into()
-                        .unwrap();
+                    let block = &mut component.blocks[y * component.blocks_wide + x];
                     if band.start == 0 {
-                        entropy::decode_dc(reader, dc, band, &mut predictions[i], coefficients)?;
+                        entropy::decode_dc(reader, dc, band, &mut predictions[i], block)?;
                     } else if band.high == 0 {
-                        entropy::decode_ac_first(
-                            reader,
-                            ac.unwrap(),
-                            band,
-                            &mut end_run,
-                            coefficients,
-                        )?;
+                        entropy::decode_ac_first(reader, ac.unwrap(), band, &mut end_run, block)?;
                     } else {
-                        entropy::decode_ac_refine(
-                            reader,
-                            ac.unwrap(),
-                            band,
-                            &mut end_run,
-                            coefficients,
-                        )?;
+                        entropy::decode_ac_refine(reader, ac.unwrap(), band, &mut end_run, block)?;
                     }
                 }
             }
@@ -692,10 +676,8 @@ fn transform_blocks(component: &mut Component) {
     let stride = 8 * component.blocks_wide;
     for y in 0..component.blocks_high {
         for x in 0..component.blocks_wide {
-            let at = 64 * (y * component.blocks_wide + x);
-            let coefficients: &[i16; 64] = component.coefficients[at..at + 64].try_into().unwrap();
             idct::idct(
-                coefficients,
+                &component.blocks[y * component.blocks_wide + x],
                 &quant,
                 &mut component.samples[8 * (y * stride + x)..],
                 stride,

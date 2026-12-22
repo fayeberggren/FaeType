@@ -1792,17 +1792,17 @@ each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
 |---|---|---|---|
 | 2 MB of empty deflate blocks, the heaviest data a byte measured, as base64 text in SVG | 1,2 × 10⁹ each | 1,0 × 10⁹ each | Never |
 | A 1.430 × 1.430 16-bit PNG converted through a `cHRM` matrix | 1,6 × 10⁹ each | 1,4 × 10⁹ each | Never |
-| A 1.400 × 1.400 JPEG of noise at full quality, 5,7 MB | 3,4 × 10⁹ in all | 4,0 × 10⁹ in all | At its third draw |
-| A 4.096 × 4.096 JPEG | 5,8 × 10⁹ | 5,0 × 10⁹ | At its first |
-| A 4.096 × 4.096 JPEG whose scans code as many blocks as [Embedded images](#embedded-images) allow | 1,5 × 10¹⁰ | 1,4 × 10¹⁰ | At its first |
+| A 1.400 × 1.400 JPEG of noise at full quality, 5,7 MB | 2,5 × 10⁹ in all | 3,1 × 10⁹ in all | At its third draw |
+| A 4.096 × 4.096 JPEG | 3,1 × 10⁹ | 2,6 × 10⁹ | At its first |
+| A 4.096 × 4.096 JPEG whose scans code as many blocks as [Embedded images](#embedded-images) allow | 5,1 × 10⁹ | 3,8 × 10⁹ | At its first |
 
 One draw still takes what its limits allow before the strain can act:
 
 | Bitmap glyph | Instructions of one draw |
 |---|---|
 | 64 MiB of empty deflate blocks | 3,7 × 10¹⁰, after which the face rasterises nothing |
-| Strikes that hold four of the last JPEGs above, together the 2²⁶ pixels that one glyph may decode, each failing after its last scan | 4,9 × 10¹⁰ |
-| 86.500 strikes that share a 776-byte 1 × 1 JPEG padded to 512 pixels, together the 64 MiB of image data that one glyph may read, each failing after its last scan | 3,7 × 10¹⁰ |
+| Strikes that hold four of the last JPEGs above, together the 2²⁶ pixels that one glyph may decode, each failing after its last scan | 1,4 × 10¹⁰ |
+| 86.500 strikes that share a 776-byte 1 × 1 JPEG padded to 512 pixels, together the 64 MiB of image data that one glyph may read, each failing after its last scan | 1,4 × 10¹⁰ |
 
 **What is not metered.**
 
@@ -2758,7 +2758,7 @@ most about 600 outside the first of these:
 | A flat 16-bit interlaced PNG whose `cHRM` primaries convert through a matrix, which encodes each channel through a table | 668 |
 | A flat 16-bit interlaced PNG | 586 a pixel |
 | Empty deflate blocks | 558 a byte |
-| A sequential JPEG of 4 components whose 12 scans each code every block | 380 |
+| A sequential JPEG of 4 components whose 12 scans each code every block | 260 |
 
 The units of an SVG glyph's or colour bitmap's images fill its face's decode
 meter ([Face strain](#face-strain)), and none count as a picture's pixel

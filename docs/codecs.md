@@ -77,15 +77,15 @@ image refines its blocks over several scans.
 | Feature | Decoded |
 |---|---|
 | Processes | Baseline, extended sequential (`SOF1`), and progressive, in 8 bits with Huffman coding, and restart markers |
-| Huffman tables | The defaults of T.81, the JPEG standard, for a sequential image that defines none, as libjpeg-turbo installs them for Motion JPEG |
+| Huffman tables | The defaults of T.81, the JPEG standard, for a sequential image that defines none, as in Motion JPEG |
 | Components | One (greyscale), three, or four |
-| Sampling | Factors from 1 to 4 whose ratios to the largest are whole numbers, which covers 4:4:4, 4:2:2, 4:2:0, 4:4:0, and 4:1:1. Fractional ratios fail, as in libjpeg-turbo |
+| Sampling | Factors from 1 to 4 whose ratios to the largest are whole numbers, which covers 4:4:4, 4:2:2, 4:2:0, 4:4:0, and 4:1:1. Fractional ratios fail |
 | Upsampling | As `djpeg` does by default: a triangle filter for 2:1 ratios, and replication for the others |
 
 Arithmetic coding, the lossless and hierarchical processes, and 12-bit
 precision fail the image, which then draws nothing. A progressive image whose
-scans leave coefficients unrefined decodes without libjpeg-turbo's block
-smoothing, which estimates them from neighbouring blocks.
+scans leave coefficients unrefined decodes with what they hold, where `djpeg`
+estimates them from neighbouring blocks.
 
 What the components mean:
 
@@ -100,9 +100,9 @@ What the components mean:
 
 | Limit | Value |
 |---|---|
-| Scans | 500, the limit of libjpeg-turbo's `TJFLAG_LIMITSCANS` |
+| Scans | 500 |
 | Blocks that the scans code | 48 for every 64 of the frame's pixels, padded to whole MCUs |
-| Coefficients of a progressive image | 64 MiB, at two bytes per sample of every component, so 2²⁵ samples in all |
+| Coefficients of a progressive image | 64 MiB, at two bytes per sample of every component, so 2²⁵ samples in all. A mask of each block's non-zero coefficients adds a 16th |
 
 At 4.096 × 4.096 a progressive image with 4:2:0 colour (48 MiB) decodes, and one
 with 4:4:4 colour (96 MiB) or four components (128 MiB) fails. A sequential
@@ -111,14 +111,14 @@ image of any allowed size decodes.
 **Why the blocks are limited.** Each scan passes over the blocks it codes, and
 for a sequential image the decoder transforms every block of each scan. So the
 limit keeps an image's work within a few times its pixels. 48 codes each block
-of four full-resolution components 12 times, twice the 6 of libjpeg's
-progressive script for four components (`jcparam.c`), the most of any encoder
-measured. 184 JPEGs were measured: those of the test data, and those that cjpeg,
-jpegtran, ImageMagick, GraphicsMagick, and libvips encode progressively:
+of four full-resolution components 12 times, twice the 6 of `cjpeg -progressive`
+for four components, the most of any encoder measured. 184 JPEGs were measured:
+those of the test data, and those that cjpeg, jpegtran, ImageMagick,
+GraphicsMagick, and libvips encode progressively:
 
 | Image | Blocks for every 64 pixels, at most |
 |---|---|
-| libjpeg's progressive script for CMYK | 24 |
+| `cjpeg -progressive` for CMYK | 24 |
 | Progressive, three components, that decodes | 14 |
 | Sequential | 4, each block once |
 
@@ -127,7 +127,8 @@ decoding, for the decoding work that an image is charged
 (`image::decode_work`). `jpeg::decode` refuses an image past either limit before
 it decodes. A 4.096 × 4.096 sequential image of 4 components whose 12 scans code
 as many blocks as allowed, each a lone DC coefficient (a block's average),
-takes 794 instructions a pixel, against 43 to 465 for baseline images.
+takes 218 instructions a pixel, against 6 to 226 for the test data's baseline
+images of 32 × 32 pixels and more.
 
 ## Tests
 

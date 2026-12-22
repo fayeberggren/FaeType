@@ -1,4 +1,4 @@
-use super::entropy::{BitReader, Table, decode_block};
+use super::entropy::{BitReader, Table, decode_ac_refine, decode_block};
 use super::*;
 
 /// Appends a marker segment. O(n).
@@ -166,12 +166,11 @@ fn decodes_a_sequential_block() {
     let data = [0b0100_0001, 0b0000_0000, 0xff, 0xd9];
     let mut reader = BitReader::new(&data, 0);
     let mut prediction = 5;
-    let mut block = [0; 64];
+    let mut block = Block::default();
     decode_block(&mut reader, &dc, &ac, &mut prediction, &mut block).unwrap();
     assert_eq!(prediction, 7);
-    assert_eq!(block[0], 7);
-    assert_eq!(block[1], -1);
-    assert!(block[2..].iter().all(|&c| c == 0));
+    assert_eq!(block.coefficients[..2], [7, -1]);
+    assert_eq!(block.nonzero, 0b11);
 }
 
 #[test]
@@ -319,9 +318,9 @@ fn limits_scans_their_blocks_and_progressive_memory() {
     let work = |file: &[u8]| crate::image::decode_work(file, true, size(file).unwrap());
     assert_eq!(work(&refinement_scans(48, 0x11)), 64 + 4 * 48);
     assert_eq!((work(&over), work(&dense)), (0, 0));
-    // libjpeg's progressive script for four components codes each block 6
-    // times (`jcparam.c`), half the limit: twice over it still passes, and
-    // one block more does not.
+    // `cjpeg -progressive` codes each block of four components 6 times,
+    // half the limit: twice over it still passes, and one block more does
+    // not.
     let mut file = vec![0xff, 0xd8];
     let cmyk = [(1, 0x11), (2, 0x11), (3, 0x11), (4, 0x11)];
     push_segment(&mut file, 0xc2, &frame_body(8, 8, &cmyk));
@@ -376,9 +375,33 @@ fn limits_scans_their_blocks_and_progressive_memory() {
 }
 
 #[test]
-fn wraps_a_refined_coefficient_past_16_bits_as_libjpeg() {
+fn refines_malformed_bands_as_djpeg() {
+    let mut counts = [0u8; 16];
+    counts[0] = 1;
+    let ac = Table::new(&counts, &[0x51], false).unwrap();
+    let band = Band {
+        start: 1,
+        end: 5,
+        high: 1,
+        low: 0,
+    };
+    let mut block = Block::default();
+    block.set(1, 3);
+    block.set(2, -2);
+    // A 1 after 5 zeros, more than the band has left, then a correction bit
+    // for each coefficient: the 3 has its low bit already, so stays, and the
+    // 1 lands past the band.
+    let mut reader = BitReader::new(&[0b0111_1111], 0);
+    decode_ac_refine(&mut reader, &ac, band, &mut 0, &mut block).unwrap();
+    let first = [0, 1, 2, 3, 4, 5, 6, 7].map(|k| block.coefficients[usize::from(ZIGZAG[k])]);
+    assert_eq!(first, [0, 3, -3, 0, 0, 0, 1, 0]);
+    assert_eq!(block.nonzero, 0b100_0110);
+}
+
+#[test]
+fn wraps_a_refined_coefficient_past_16_bits_as_djpeg() {
     // Found in review: an AC first scan stores −16.384 << 1 = −32.768, and
-    // a refinement bit then adds −1, which libjpeg truncates to 32.767.
+    // a refinement bit then adds −1, which wraps to 32.767.
     let mut file = vec![0xff, 0xd8];
     let mut quant = vec![0];
     quant.extend_from_slice(&[1; 64]);
@@ -418,7 +441,7 @@ fn converts_cmyk_and_ycck_by_the_adobe_marker() {
 }
 
 #[test]
-fn reads_jfif_and_adobe_markers_as_libjpeg() {
+fn reads_jfif_and_adobe_markers_as_djpeg() {
     // Y 128, Cb 128, Cr 143.
     let bits = [GRAY, GRAY, LIGHT].concat();
     let adobe: &[u8] = &[b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, 0];

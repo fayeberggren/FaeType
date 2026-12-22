@@ -1,19 +1,47 @@
 //! JPEG's Huffman entropy coding (ITU-T T.81 annexes C, F, and G): the
 //! code tables, the bit reader over entropy-coded segments, and the
-//! decoding of a block's coefficients, sequential and progressive, as
-//! libjpeg-turbo's `jdhuff.c` and `jdphuff.c` decode them.
+//! decoding of a block's coefficients, sequential and progressive.
 
 use super::super::Error;
 
-/// The natural-order index of each zigzag position, with 16 extra entries
-/// mapping to 63, as libjpeg's `jpeg_natural_order` has, so a run past
-/// the block's end lands on its last coefficient as libjpeg's does.
-pub(super) const ZIGZAG: [usize; 80] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
-    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
-    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
-    63, 63, 63, 63, 63, 63,
+/// Where each position of the zigzag sequence (T.81, figure A.6) lies in a
+/// block's rows.
+#[rustfmt::skip]
+pub(super) const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
+
+/// A block's quantized coefficients, in rows.
+#[derive(Clone)]
+pub(super) struct Block {
+    pub(super) coefficients: [i16; 64],
+    /// Bit k is set while the coefficient at place k of the zigzag sequence
+    /// is not 0.
+    pub(super) nonzero: u64,
+}
+
+impl Default for Block {
+    fn default() -> Self {
+        Block {
+            coefficients: [0; 64],
+            nonzero: 0,
+        }
+    }
+}
+
+impl Block {
+    /// Sets the coefficient at place `k` of the zigzag sequence, the last one
+    /// for a run past the block's end.
+    #[inline]
+    pub(super) fn set(&mut self, k: usize, value: i16) {
+        let k = k.min(63);
+        self.coefficients[usize::from(ZIGZAG[k])] = value;
+        self.nonzero = self.nonzero & !(1 << k) | u64::from(value != 0) << k;
+    }
+}
 
 /// Codes up to this many bits decode by one lookup.
 const LOOKAHEAD: u32 = 9;
@@ -33,8 +61,7 @@ pub(super) struct Table {
 impl Table {
     /// Builds a table from a DHT segment's 16 counts of codes per length
     /// and its symbols, rejecting counts that overflow a length or make a
-    /// code of all ones, and DC symbols past 15, as libjpeg's
-    /// `jpeg_make_d_derived_tbl` does.
+    /// code of all ones, and DC symbols past 15.
     /// O(symbols + 2^9).
     pub(super) fn new(counts: &[u8; 16], symbols: &[u8], dc: bool) -> Result<Table, Error> {
         if counts.iter().map(|&n| n as usize).sum::<usize>() != symbols.len() || symbols.len() > 256
@@ -110,9 +137,9 @@ impl Table {
     }
 }
 
-/// T.81 annex K.3's tables, which libjpeg-turbo installs in slots 0 and 1
-/// for sequential images that define none there, as Motion JPEG frames
-/// omit them: DC and AC counts and symbols, luminance then chrominance.
+/// T.81 annex K.3's tables, which stand in slots 0 and 1 for sequential
+/// images that define none there, as Motion JPEG frames omit them: DC and
+/// AC counts and symbols, luminance then chrominance.
 pub(super) const DEFAULT_DC: [([u8; 16], &[u8]); 2] = [
     (
         [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
@@ -154,8 +181,8 @@ pub(super) const DEFAULT_AC: [([u8; 16], &[u8]); 2] = [
 ];
 
 /// Reads an entropy-coded segment most significant bit first, undoing
-/// byte stuffing. At a marker it supplies zero bits, as libjpeg does, and
-/// counts them, so a read past the segment's data shows as an overrun.
+/// byte stuffing. At a marker it supplies zero bits and counts them, so a
+/// read past the segment's data shows as an overrun.
 pub(super) struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -266,8 +293,8 @@ impl<'a> BitReader<'a> {
     }
 
     /// Drops the buffered bits and moves to the next marker, skipping any
-    /// stray bytes before it as libjpeg's `next_marker` does, and returns
-    /// its code, or `None` at the end of the data. O(skipped bytes).
+    /// stray bytes before it, and returns its code, or `None` at the end of
+    /// the data. O(skipped bytes).
     pub(super) fn next_marker(&mut self) -> Option<u8> {
         (self.buffer, self.count, self.padding, self.at_marker) = (0, 0, 0, false);
         loop {
@@ -286,18 +313,18 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// Decodes a sequential block's coefficients into `block`, in natural
-/// order, updating the DC prediction. O(64).
+/// Decodes a sequential block's coefficients into `block`, all 0 before,
+/// updating the DC prediction. O(64).
 pub(super) fn decode_block(
     reader: &mut BitReader,
     dc: &Table,
     ac: &Table,
     prediction: &mut i32,
-    block: &mut [i16; 64],
+    block: &mut Block,
 ) -> Result<(), Error> {
     let size = dc.decode(reader)?;
     *prediction = prediction.wrapping_add(reader.signed(u32::from(size)));
-    block[0] = *prediction as i16;
+    block.set(0, *prediction as i16);
     let mut k = 1;
     while k < 64 {
         let symbol = ac.decode(reader)?;
@@ -310,7 +337,7 @@ pub(super) fn decode_block(
             continue;
         }
         k += run;
-        block[ZIGZAG[k]] = reader.signed(size) as i16;
+        block.set(k, reader.signed(size) as i16);
         k += 1;
     }
     Ok(())
@@ -332,117 +359,112 @@ pub(super) fn decode_dc(
     dc: Option<&Table>,
     band: Band,
     prediction: &mut i32,
-    block: &mut [i16; 64],
+    block: &mut Block,
 ) -> Result<(), Error> {
     match dc {
         Some(dc) => {
             let size = dc.decode(reader)?;
-            // jdphuff.c rejects a prediction that overflows its int.
+            // djpeg rejects a prediction that overflows 32 bits.
             let difference = reader.signed(u32::from(size));
             *prediction = prediction
                 .checked_add(difference)
                 .ok_or(Error::Corrupt("DC coefficient overflow"))?;
-            block[0] = (*prediction << band.low) as i16;
+            block.set(0, (*prediction << band.low) as i16);
         }
         None => {
-            if reader.bits(1) == 1 {
-                block[0] |= 1 << band.low;
-            }
+            let bit = (reader.bits(1) << band.low) as i16;
+            block.set(0, block.coefficients[0] | bit);
         }
     }
     Ok(())
 }
 
-/// Decodes a progressive AC first scan's band of a block, or counts down
-/// an end-of-band run. O(band).
+/// The length of the end-of-band run a symbol of size 0 starts, `run` its
+/// high 4 bits, this block's band included: 2^run and `run` more bits
+/// (T.81, table G.1). O(1).
+#[inline]
+fn end_of_bands(reader: &mut BitReader, run: usize) -> u32 {
+    (1 << run) + reader.bits(run as u32)
+}
+
+/// Decodes a progressive AC first scan's band of a block (T.81, G.1.2.2), or
+/// counts down an end-of-band run. O(c) for the c coefficients it codes.
 pub(super) fn decode_ac_first(
     reader: &mut BitReader,
     ac: &Table,
     band: Band,
     end_run: &mut u32,
-    block: &mut [i16; 64],
+    block: &mut Block,
 ) -> Result<(), Error> {
-    if *end_run > 0 {
-        *end_run -= 1;
-        return Ok(());
-    }
     let mut k = band.start;
-    while k <= band.end {
+    while *end_run == 0 && k <= band.end {
         let symbol = ac.decode(reader)?;
         let (run, size) = (usize::from(symbol >> 4), u32::from(symbol & 15));
+        k += run;
         if size != 0 {
-            k += run;
-            block[ZIGZAG[k]] = (reader.signed(size) << band.low) as i16;
-        } else if run == 15 {
-            k += 15;
-        } else {
-            *end_run = (1 << run) + reader.bits(run as u32) - 1;
-            break;
+            block.set(k, (reader.signed(size) << band.low) as i16);
+        } else if run != 15 {
+            *end_run = end_of_bands(reader, run);
         }
         k += 1;
     }
+    *end_run = end_run.saturating_sub(1);
     Ok(())
 }
 
-/// Decodes a progressive AC refinement scan's band of a block: a
-/// correction bit for each coefficient already nonzero, and new ones of
-/// magnitude 1 at the low bit, as `jdphuff.c`'s `decode_mcu_AC_refine`
-/// does. O(band).
+/// Decodes a progressive AC refinement scan's band of a block (T.81,
+/// G.1.2.3): a correction bit for each coefficient that is not 0, and new
+/// ones of magnitude 1 at the low bit. O(c) for the c coefficients it codes
+/// or corrects.
 pub(super) fn decode_ac_refine(
     reader: &mut BitReader,
     ac: &Table,
     band: Band,
     end_run: &mut u32,
-    block: &mut [i16; 64],
+    block: &mut Block,
 ) -> Result<(), Error> {
-    let plus = 1i16 << band.low;
-    let minus = -1i16 << band.low;
-    // libjpeg adds in int and truncates to its 16-bit JCOEF, so an extreme
-    // coefficient wraps.
-    let refine = |reader: &mut BitReader, coefficient: &mut i16| {
-        if reader.bits(1) == 1 && *coefficient & plus == 0 {
-            *coefficient = coefficient.wrapping_add(if *coefficient >= 0 { plus } else { minus });
-        }
-    };
-    let mut k = band.start;
-    if *end_run == 0 {
-        while k <= band.end {
+    let unit = 1i16 << band.low;
+    // The band's coefficients not yet passed.
+    let mut left = u64::MAX >> (63 - band.end) & u64::MAX << band.start;
+    while left != 0 {
+        // The new coefficient's place, none for the end of the band, and its
+        // value, none for a run of 16 zeros.
+        let (mut place, mut value) = (0, 0);
+        if *end_run == 0 {
             let symbol = ac.decode(reader)?;
-            let (mut run, size) = (i32::from(symbol >> 4), symbol & 15);
-            let mut value = 0;
-            if size != 0 {
-                value = if reader.bits(1) == 1 { plus } else { minus };
-            } else if run != 15 {
-                *end_run = (1 << run) + reader.bits(run as u32);
-                break;
-            }
-            while k <= band.end {
-                let coefficient = &mut block[ZIGZAG[k]];
-                if *coefficient != 0 {
-                    refine(reader, coefficient);
-                } else {
-                    run -= 1;
-                    if run < 0 {
-                        break;
-                    }
+            let (run, size) = (usize::from(symbol >> 4), symbol & 15);
+            if size == 0 && run != 15 {
+                *end_run = end_of_bands(reader, run);
+            } else {
+                if size != 0 {
+                    value = if reader.bits(1) == 1 { unit } else { -unit };
                 }
-                k += 1;
+                place = left & !block.nonzero;
+                for _ in 0..run {
+                    place &= place.wrapping_sub(1);
+                }
+                place &= place.wrapping_neg();
             }
-            if value != 0 {
-                block[ZIGZAG[k]] = value;
-            }
-            k += 1;
         }
-    }
-    if *end_run > 0 {
-        while k <= band.end {
-            let coefficient = &mut block[ZIGZAG[k]];
-            if *coefficient != 0 {
-                refine(reader, coefficient);
+        // Those before the place, or all when it lies past the band.
+        let passed = left & place.wrapping_sub(1);
+        let mut corrected = passed & block.nonzero;
+        while corrected != 0 {
+            let k = corrected.trailing_zeros() as usize;
+            corrected &= corrected - 1;
+            if reader.bits(1) == 1 {
+                let coefficient = &mut block.coefficients[usize::from(ZIGZAG[k])];
+                // As djpeg, a scan that codes the bit again changes nothing.
+                if *coefficient & unit == 0 {
+                    *coefficient = coefficient.wrapping_add(unit * coefficient.signum());
+                }
             }
-            k += 1;
         }
-        *end_run -= 1;
+        if value != 0 {
+            block.set((place.trailing_zeros() as usize).min(band.end + 1), value);
+        }
+        left &= !passed & !place;
     }
+    *end_run = end_run.saturating_sub(1);
     Ok(())
 }

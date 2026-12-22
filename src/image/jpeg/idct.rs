@@ -1,143 +1,109 @@
-//! libjpeg-turbo's accurate integer inverse DCT, `jpeg_idct_islow` in
-//! `jidctint.c` (after the Loeffler, Ligtenberg, and Moschytz algorithm),
-//! bit for bit, so output matches `djpeg -dct int`.
+//! The inverse DCT (ITU-T T.81, A.3.3) in integers, and dequantization
+//! (A.3.4), to the bit as `djpeg -dct int` for files of cjpeg whose
+//! quantizers stay below 8.192, where cjpeg itself overflows. For any other
+//! file djpeg agrees while no dequantized coefficient passes 35.082 without
+//! its SIMD code, and 2.127 with it.
+//!
+//! The transform is separable: each column of coefficients becomes 8
+//! samples, and each row across those columns the block's 8 samples.
 
-const CONST_BITS: u32 = 13;
-const PASS1_BITS: u32 = 2;
+use super::entropy::Block;
 
-const FIX_0_298631336: i64 = 2446;
-const FIX_0_390180644: i64 = 3196;
-const FIX_0_541196100: i64 = 4433;
-const FIX_0_765366865: i64 = 6270;
-const FIX_0_899976223: i64 = 7373;
-const FIX_1_175875602: i64 = 9633;
-const FIX_1_501321110: i64 = 12299;
-const FIX_1_847759065: i64 = 15137;
-const FIX_1_961570560: i64 = 16069;
-const FIX_2_053119869: i64 = 16819;
-const FIX_2_562915447: i64 = 20995;
-const FIX_3_072711026: i64 = 25172;
+/// What the columns' results lose of the 13 fractional bits of [`COSINES`]:
+/// all but 2.
+const COLUMN_BITS: u32 = 13 - 2;
 
-/// `x` divided by 2^n, rounded.
+/// What the rows' results lose: those 2, their own 13, and the scale of 8.
+const ROW_BITS: u32 = 2 + 13 + 3;
+
+/// Row k holds √2 × cos((2n + 1)kπ / 16) for samples n 0 to 3 of a line, and
+/// row 0 holds 1: A.3.3's basis times √8, which leaves the two passes 3 bits
+/// too large. Samples 7 to 4 mirror an even row, and an odd one negated.
+///
+/// An entry can differ by one unit from its rounded cosine, as it is the
+/// sum of the rounded constants on its path through Loeffler, Ligtenberg,
+/// and Moschytz's flow graph (ICASSP 1989) with one multiplication a path.
+/// With C(k) for √2 × cos(kπ / 16), that graph takes
+///
+/// - from frequencies 2 and 6 the products (x2 + x6) × C(6),
+///   x2 × (C(2) − C(6)), and x6 × (C(2) + C(6));
+/// - from the odd ones (x1 + x3 + x5 + x7) × C(3), (x1 + x7) × (C(3) − C(7)),
+///   (x3 + x5) × (C(1) + C(3)), (x3 + x7) × (C(3) + C(5)),
+///   (x1 + x5) × (C(3) − C(5)), and of each its own remainder.
+const COSINES: [[i32; 4]; 8] = [
+    [8192, 8192, 8192, 8192],
+    [11363, 9633, 6437, 2260],
+    [10703, 4433, -4433, -10703],
+    [9633, -2259, -11362, -6436],
+    [8192, -8192, -8192, 8192],
+    [6437, -11362, 2261, 9633],
+    [4433, -10704, 10704, -4433],
+    [2260, -6436, 9633, -11363],
+];
+
+/// The 8 samples of a line whose frequency k has `value(k)`, those from `N`
+/// on 0, rounding half up as they lose their last `bits` bits. Sums wrap at
+/// 32 bits. O(N).
 #[inline]
-fn descale(x: i64, n: u32) -> i64 {
-    (x + (1 << (n - 1))) >> n
+fn line<const N: usize>(bits: u32, value: impl Fn(usize) -> i32) -> [i32; 8] {
+    // What the even frequencies give samples 0 to 3, and what the odd do.
+    let mut sums = [[1i32 << (bits - 1); 4], [0; 4]];
+    for k in 0..N {
+        for (sum, cosine) in sums[k % 2].iter_mut().zip(COSINES[k]) {
+            *sum = sum.wrapping_add(value(k).wrapping_mul(cosine));
+        }
+    }
+    let [even, odd] = sums;
+    std::array::from_fn(|n| match n {
+        0..4 => even[n].wrapping_add(odd[n]) >> bits,
+        _ => even[7 - n].wrapping_sub(odd[7 - n]) >> bits,
+    })
 }
 
-/// libjpeg's post-IDCT range limit for a centered value: clamping to 0 to
-/// 255 after adding 128, over the value masked to 10 bits, which wraps
-/// values far out of range as libjpeg's table does.
-#[inline]
-fn range_limit(x: i64) -> u8 {
-    match x as i32 & 0x3ff {
-        x @ 0..=127 => (x + 128) as u8,
-        128..=511 => 255,
-        512..=895 => 0,
-        x => (x - 896) as u8,
+/// Dequantizes a block's coefficients by `quant` and writes the 8 × 8
+/// samples to `out`, rows `stride` apart. The zigzag sequence starts at the
+/// DC coefficient, and its first 10 places lie in the first 4 rows and
+/// columns. O(1).
+pub(super) fn idct(block: &Block, quant: &[u16; 64], out: &mut [u8], stride: usize) {
+    match block.nonzero {
+        0..2 => transform::<1>(block, quant, out, stride),
+        2..0x400 => transform::<4>(block, quant, out, stride),
+        _ => transform::<8>(block, quant, out, stride),
     }
 }
 
-/// One pass's 1-D transform of eight inputs, the even part from 0, 2, 4,
-/// and 6 and the odd part from 1, 3, 5, and 7, scaled up by 2^13; returns
-/// the outputs' sums before descaling, by pairs: (tmp10, tmp11, tmp12,
-/// tmp13) and (tmp0, tmp1, tmp2, tmp3). O(1).
-#[inline]
-fn transform(input: [i64; 8]) -> ([i64; 4], [i64; 4]) {
-    let (z2, z3) = (input[2], input[6]);
-    let z1 = (z2 + z3) * FIX_0_541196100;
-    let tmp2 = z1 + z3 * -FIX_1_847759065;
-    let tmp3 = z1 + z2 * FIX_0_765366865;
-    let tmp0 = (input[0] + input[4]) << CONST_BITS;
-    let tmp1 = (input[0] - input[4]) << CONST_BITS;
-    let even = [tmp0 + tmp3, tmp1 + tmp2, tmp1 - tmp2, tmp0 - tmp3];
-
-    let (mut tmp0, mut tmp1, mut tmp2, mut tmp3) = (input[7], input[5], input[3], input[1]);
-    let z1 = tmp0 + tmp3;
-    let z2 = tmp1 + tmp2;
-    let z3 = tmp0 + tmp2;
-    let z4 = tmp1 + tmp3;
-    let z5 = (z3 + z4) * FIX_1_175875602;
-    tmp0 *= FIX_0_298631336;
-    tmp1 *= FIX_2_053119869;
-    tmp2 *= FIX_3_072711026;
-    tmp3 *= FIX_1_501321110;
-    let z1 = z1 * -FIX_0_899976223;
-    let z2 = z2 * -FIX_2_562915447;
-    let z3 = z3 * -FIX_1_961570560 + z5;
-    let z4 = z4 * -FIX_0_390180644 + z5;
-    (
-        even,
-        [
-            tmp0 + z1 + z3,
-            tmp1 + z2 + z4,
-            tmp2 + z2 + z3,
-            tmp3 + z1 + z4,
-        ],
-    )
-}
-
-/// Dequantizes a block's coefficients, in natural order, by `quant` and
-/// writes the 8 × 8 samples to `out`, rows `stride` apart. O(1).
-pub(super) fn idct(coefficients: &[i16; 64], quant: &[u16; 64], out: &mut [u8], stride: usize) {
-    let mut workspace = [0i32; 64];
-    // Pass 1: columns, scaled up by 2^PASS1_BITS.
-    for column in 0..8 {
-        let input: [i64; 8] = std::array::from_fn(|row| {
-            i64::from(coefficients[8 * row + column]) * i64::from(quant[8 * row + column])
-        });
-        if input[1..].iter().all(|&value| value == 0) {
-            let dc = (input[0] << PASS1_BITS) as i32;
-            for row in 0..8 {
-                workspace[8 * row + column] = dc;
-            }
-            continue;
-        }
-        let ([tmp10, tmp11, tmp12, tmp13], [tmp0, tmp1, tmp2, tmp3]) = transform(input);
-        let shift = CONST_BITS - PASS1_BITS;
-        for (row, value) in [
-            tmp10 + tmp3,
-            tmp11 + tmp2,
-            tmp12 + tmp1,
-            tmp13 + tmp0,
-            tmp13 - tmp0,
-            tmp12 - tmp1,
-            tmp11 - tmp2,
-            tmp10 - tmp3,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            workspace[8 * row + column] = descale(value, shift) as i32;
-        }
-    }
-    // Pass 2: rows, descaled by 8 and 2^PASS1_BITS.
-    for row in 0..8 {
-        let input: [i64; 8] = std::array::from_fn(|column| i64::from(workspace[8 * row + column]));
-        let line = &mut out[row * stride..row * stride + 8];
-        if input[1..].iter().all(|&value| value == 0) {
-            line.fill(range_limit(descale(input[0], PASS1_BITS + 3)));
-            continue;
-        }
-        let ([tmp10, tmp11, tmp12, tmp13], [tmp0, tmp1, tmp2, tmp3]) = transform(input);
-        let shift = CONST_BITS + PASS1_BITS + 3;
-        for (sample, value) in line.iter_mut().zip([
-            tmp10 + tmp3,
-            tmp11 + tmp2,
-            tmp12 + tmp1,
-            tmp13 + tmp0,
-            tmp13 - tmp0,
-            tmp12 - tmp1,
-            tmp11 - tmp2,
-            tmp10 - tmp3,
-        ]) {
-            *sample = range_limit(descale(value, shift));
+/// [`idct`] of the first `N` rows and columns, the others 0. O(N²).
+fn transform<const N: usize>(block: &Block, quant: &[u16; 64], out: &mut [u8], stride: usize) {
+    let values: [[i32; N]; N] = std::array::from_fn(|v| {
+        std::array::from_fn(|u| {
+            let at = 8 * v + u;
+            i32::from(block.coefficients[at]).wrapping_mul(i32::from(quant[at]))
+        })
+    });
+    let columns: [_; N] = std::array::from_fn(|u| line::<N>(COLUMN_BITS, |v| values[v][u]));
+    for y in 0..8 {
+        let row = line::<N>(ROW_BITS, |u| columns[u][y]);
+        for (out, sample) in out[y * stride..][..8].iter_mut().zip(row) {
+            // The low 10 bits, signed, count from the center.
+            let centered = (sample << 22 >> 22) as i16;
+            *out = (centered + 128).clamp(0, 255) as u8;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::entropy::ZIGZAG;
     use super::*;
+
+    /// A block of `coefficients`, given in rows. O(64).
+    fn block(coefficients: &[i16; 64]) -> Block {
+        let mut block = Block::default();
+        for (k, &at) in ZIGZAG.iter().enumerate() {
+            block.set(k, coefficients[usize::from(at)]);
+        }
+        block
+    }
 
     /// The inverse DCT in `f64`, T.81's A.3.3 definition, centered on 128.
     /// O(64²).
@@ -171,7 +137,7 @@ mod tests {
         let mut coefficients = [0; 64];
         coefficients[0] = 80;
         let mut out = [0; 64];
-        idct(&coefficients, &[1; 64], &mut out, 8);
+        idct(&block(&coefficients), &[1; 64], &mut out, 8);
         // 80 / 8 = 10 above the 128 center.
         assert_eq!(out, [138; 64]);
     }
@@ -192,7 +158,7 @@ mod tests {
             }
             let quant = [4; 64];
             let mut out = [0; 64];
-            idct(&coefficients, &quant, &mut out, 8);
+            idct(&block(&coefficients), &quant, &mut out, 8);
             for (sample, exact) in out.iter().zip(reference(&coefficients, &quant)) {
                 assert!(
                     (f64::from(*sample) - exact.clamp(0.0, 255.0)).abs() <= 1.0,
@@ -200,19 +166,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn limits_the_range_as_libjpegs_table_does() {
-        assert_eq!(range_limit(-128), 0);
-        assert_eq!(range_limit(-129), 0);
-        assert_eq!(range_limit(127), 255);
-        assert_eq!(range_limit(300), 255);
-        assert_eq!(range_limit(0), 128);
-        // From −512 to 511 it clamps; beyond, the 10-bit mask wraps.
-        assert_eq!(range_limit(-512), 0);
-        assert_eq!(range_limit(511), 255);
-        assert_eq!(range_limit(1024), 128);
-        assert_eq!(range_limit(-600), 255);
     }
 }
