@@ -10,7 +10,7 @@ use std::collections::hash_map::Entry;
 use std::sync::OnceLock;
 
 use super::var::Store;
-use super::{Error, Reader, Result, TRUNCATED, from, slice, u16_at, u32_at};
+use super::{Error, Reader, Result, TRUNCATED, from, padded, slice, u16_at, u32_at};
 
 /// An INDEX: `count` objects whose offsets, `size` bytes each, start at
 /// `offsets`, and whose 1-based object data starts at `data_base + 1`.
@@ -43,7 +43,13 @@ impl Index {
         let table = (count as usize + 1)
             .checked_mul(usize::from(size))
             .ok_or(TRUNCATED)?;
-        reader.skip(table)?;
+        let last = &reader.bytes(table)?[table - usize::from(size)..];
+        let length = last
+            .iter()
+            .fold(0usize, |value, &byte| value << 8 | usize::from(byte));
+        if length == 0 {
+            return Err(Error::Malformed("INDEX offset 0"));
+        }
         let data_base = offsets + table - 1;
         let index = Index {
             count,
@@ -51,85 +57,40 @@ impl Index {
             offsets: u32::try_from(offsets).map_err(|_| TRUNCATED)?,
             data_base: u32::try_from(data_base).map_err(|_| TRUNCATED)?,
         };
-        let end = data_base + index.offset(data, count)?;
+        let end = data_base + length;
         if end > data.len() {
             return Err(TRUNCATED);
         }
         Ok((index, end))
     }
 
-    /// Two-byte offset table slice (`(count + 1) * 2` bytes), 1-based data
-    /// base offset in `data`, and object count when `size == 2 && count > 0`
-    /// and the table fits in `data`; empty slice and zeros otherwise. O(1).
+    /// Object `index`'s byte range `(start, end)` within `data`. O(1).
     #[inline(always)]
-    pub(crate) fn offsets_2<'a>(&self, data: &'a [u8]) -> (&'a [u8], usize, u32) {
-        if self.size == 2 && self.count > 0 {
-            let table_len = (self.count as usize + 1) * 2;
-            let offsets = self.offsets as usize;
-            let base = self.data_base as usize;
-            if base <= data.len() {
-                if let Some(pairs) = data.get(offsets..offsets + table_len) {
-                    return (pairs, base, self.count);
-                }
-            }
-        }
-        (&[], 0, 0)
-    }
-
-    fn offset(&self, data: &[u8], index: u32) -> Result<usize> {
-        let at = self.offsets as usize + index as usize * usize::from(self.size);
-        let bytes = slice(data, at, usize::from(self.size))?;
-        let value = bytes
-            .iter()
-            .fold(0usize, |value, &byte| value << 8 | usize::from(byte));
-        if value == 0 {
-            return Err(Error::Malformed("INDEX offset 0"));
-        }
-        Ok(value)
-    }
-
-    /// Object `index`'s byte range `(start, end)` within `data`. Its two
-    /// offsets are read in one bounds check, by their size. O(1).
     pub(crate) fn range(&self, data: &[u8], index: u32) -> Result<(usize, usize)> {
         if index >= self.count {
             return Err(Error::Malformed("INDEX object past its count"));
         }
+        // Its offset and the next one, whatever their size, lie within eight
+        // bytes, the rest of which are offsets or objects.
         let size = usize::from(self.size);
         let at = self.offsets as usize + index as usize * size;
-        let pair = slice(data, at, 2 * size)?;
-        let (start, end) = match *pair {
-            [a, b] => (usize::from(a), usize::from(b)),
-            [a, b, c, d] => (
-                usize::from(u16::from_be_bytes([a, b])),
-                usize::from(u16::from_be_bytes([c, d])),
-            ),
-            [a, b, c, d, e, f] => (
-                u32::from_be_bytes([0, a, b, c]) as usize,
-                u32::from_be_bytes([0, d, e, f]) as usize,
-            ),
-            [a, b, c, d, e, f, g, h] => (
-                u32::from_be_bytes([a, b, c, d]) as usize,
-                u32::from_be_bytes([e, f, g, h]) as usize,
-            ),
-            _ => return Err(Error::Malformed("INDEX offset size")),
+        let pair = match data.get(at..).and_then(|data| data.first_chunk()) {
+            Some(&pair) => pair,
+            None => padded(data, at),
         };
-        if start == 0 || end == 0 {
-            return Err(Error::Malformed("INDEX offset 0"));
+        let (pair, unused) = (u64::from_be_bytes(pair), 64 - 8 * size as u32);
+        let (start, end) = (pair >> unused, pair << (8 * size as u32) >> unused);
+        if start == 0 || end < start {
+            return Err(Error::Malformed("INDEX offsets"));
         }
-        if end < start {
-            return Err(Error::Malformed("INDEX offsets out of order"));
-        }
-        let base = self.data_base as usize;
-        let abs_start = base.checked_add(start).ok_or(TRUNCATED)?;
-        let abs_end = base.checked_add(end).ok_or(TRUNCATED)?;
-        if abs_end > data.len() {
+        let base = u64::from(self.data_base);
+        if base + end > data.len() as u64 {
             return Err(TRUNCATED);
         }
-        Ok((abs_start, abs_end))
+        Ok(((base + start) as usize, (base + end) as usize))
     }
 
-    /// Object `index`'s bytes. Its two offsets are read in one bounds
-    /// check, by their size. O(1).
+    /// Object `index`'s bytes. O(1).
     pub fn get<'a>(&self, data: &'a [u8], index: u32) -> Result<&'a [u8]> {
         let (start, end) = self.range(data, index)?;
         Ok(&data[start..end])
@@ -261,8 +222,8 @@ pub fn dict(
 /// The fields of a Private DICT outlines read.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Private {
-    /// The local subroutines, at their offset in the table.
-    pub subrs: Option<(Index, u32)>,
+    /// The local subroutines, none without an INDEX of them.
+    pub subrs: Index,
     pub default_width: f32,
     pub nominal_width: f32,
     /// CFF2's default item variation data.
@@ -417,8 +378,7 @@ impl Cff {
                 match op {
                     op::SUBRS => {
                         let subrs_at = at + offset(first)?;
-                        private.subrs =
-                            Some((Index::parse(data, subrs_at, cff2)?.0, subrs_at as u32));
+                        private.subrs = Index::parse(data, subrs_at, cff2)?.0;
                     }
                     op::DEFAULT_WIDTH_X => private.default_width = first as f32,
                     op::NOMINAL_WIDTH_X => private.nominal_width = first as f32,
@@ -721,6 +681,30 @@ pub mod tests {
                 .is_err()
         );
         assert_eq!(Index::parse(&[0, 0], 0, false).unwrap().0.count, 0);
+    }
+
+    #[test]
+    fn finds_objects_by_offsets_of_every_size() {
+        for size in 1..=4usize {
+            let index = |offsets: [u32; 4]| {
+                let mut data = vec![0, 3, size as u8];
+                for offset in offsets {
+                    data.extend(&offset.to_be_bytes()[4 - size..]);
+                }
+                data.extend([7, 8, 9]);
+                (Index::parse(&data, 0, false).map(|(index, _)| index), data)
+            };
+            let (parsed, data) = index([1, 3, 3, 4]);
+            let objects = [0, 1, 2].map(|i| parsed.unwrap().get(&data, i));
+            assert_eq!(objects, [Ok(&[7, 8][..]), Ok(&[]), Ok(&[9])], "{size}");
+            // Offsets of 0, out of order, and past the data.
+            for (offsets, object) in [([0, 3, 3, 4], 0), ([1, 3, 2, 4], 1), ([1, 5, 5, 4], 0)] {
+                let (parsed, data) = index(offsets);
+                assert!(parsed.unwrap().get(&data, object).is_err(), "{size}");
+            }
+            assert!(index([1, 3, 3, 0]).0.is_err());
+            assert!(index([1, 3, 3, 5]).0.is_err());
+        }
     }
 
     #[test]

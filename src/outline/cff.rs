@@ -308,41 +308,32 @@ fn emit_curve<S: Sink>(point: &mut Point, bounds: &mut Bounds, pen: &mut S, d: [
     pen.cubic_to(c0x, c0y, c1x, c1y, ex, ey);
 }
 
-/// Precomputed 2-byte offset fast-lookup view of a subroutine INDEX.
-#[derive(Clone, Copy)]
-struct Subrs<'a> {
-    pairs: &'a [u8],
-    base: usize,
+/// The subroutines of an INDEX, which calls name by numbers its count
+/// biases.
+struct Subrs {
+    index: Index,
     bias: i32,
 }
 
-impl<'a> Subrs<'a> {
-    /// Builds a fast-lookup view of `index` within `data`. O(1).
-    #[inline(always)]
-    fn new(index: Option<&Index>, data: &'a [u8]) -> Self {
-        let (pairs, base, count) = index.map_or((&[][..], 0, 0), |idx| idx.offsets_2(data));
-        Self {
-            pairs,
-            base,
-            bias: bias(count),
+impl Subrs {
+    /// O(1).
+    fn new(index: Index) -> Subrs {
+        Subrs {
+            index,
+            bias: bias(index.count),
         }
     }
 
-    /// Resolves a biased subroutine index from a 2-byte offset INDEX, or
-    /// `None` to fall back to [`resolve_subr_range`]. O(1).
+    /// Where in `data` the code lies that `number` names in a call from
+    /// `depth` subroutines deep. O(1).
     #[inline(always)]
-    fn range_fast(&self, raw_index: i32, data_len: usize) -> Option<(u32, u32)> {
-        let n = raw_index.wrapping_add(self.bias);
-        if n < 0 {
-            return None;
+    fn code(&self, data: &[u8], number: i32, depth: usize) -> Result<(u32, u32)> {
+        if depth >= MAX_SUBR_DEPTH as usize {
+            return Err(Error::Limit("subroutine nesting"));
         }
-        let at = (n as usize) * 2;
-        let pair = self.pairs.get(at..at + 4)?;
-        let word = u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]);
-        let (start, sub_end) = ((word >> 16) as usize, (word & 0xffff) as usize);
-        let abs_end = self.base + sub_end;
-        (start != 0 && sub_end >= start && abs_end <= data_len)
-            .then_some(((self.base + start) as u32, abs_end as u32))
+        let number = number.wrapping_add(self.bias) as u32;
+        let (start, end) = self.index.range(data, number)?;
+        Ok((start as u32, end as u32))
     }
 }
 
@@ -356,25 +347,6 @@ fn bias(count: u32) -> i32 {
     } else {
         32_768
     }
-}
-
-/// Resolves a biased `i32` subroutine operand from `index` to its byte range
-/// `(start, end)` within `data`. Used on cold paths (`size != 2`, absent
-/// local subrs, out-of-range indices, or subr calls not preceded by a 1-byte
-/// operand). O(1).
-#[cold]
-#[inline(never)]
-fn resolve_subr_range(
-    index: Option<&Index>,
-    data: &[u8],
-    raw_index: i32,
-) -> Result<(usize, usize)> {
-    let Some(index) = index else {
-        return Err(Error::Malformed("callsubr without local subrs"));
-    };
-    let number = i64::from(raw_index) + i64::from(bias(index.count));
-    let number = u32::try_from(number).map_err(|_| Error::Malformed("subroutine number"))?;
-    index.range(data, number)
 }
 
 /// Adds to each of `values` its deltas, one for each of `regions` regions,
@@ -468,7 +440,7 @@ struct Machine<'s, 'p, 'h, 'b, S: CffSink> {
     /// The most operators and operands that may be counted: [`MAX_OPS`],
     /// or what the work limit leaves past `charged`, whichever is less.
     cap: u32,
-    local: Option<(Index, u32)>,
+    local: Index,
     vsindex: u16,
     /// The region count of the item variation data `vsindex` selects, or
     /// `usize::MAX` while its active regions are not loaded.
@@ -509,7 +481,7 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
             charged: work.spent,
             work_limit: work.limit,
             cap: 0,
-            local: None,
+            local: Index::default(),
             vsindex: 0,
             blend_k: usize::MAX,
             active,
@@ -785,36 +757,6 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
             blend(values, deltas, k, self.active);
         }
         Ok((base + n, rem))
-    }
-
-    /// Resolves a local (`LOCAL = true`) or global (`LOCAL = false`)
-    /// subroutine call at biased `raw_index` under `depth`, checking nesting
-    /// depth, trying the 2-byte offset fast path when `use_fast` is true, and
-    /// falling back to [`resolve_subr_range`] otherwise. O(1).
-    #[inline(always)]
-    fn call_subr<const LOCAL: bool>(
-        &self,
-        fast: &Subrs<'_>,
-        data_len: usize,
-        raw_index: i32,
-        depth: usize,
-        use_fast: bool,
-    ) -> Result<(u32, u32)> {
-        if depth >= MAX_SUBR_DEPTH as usize {
-            return Err(Error::Limit("subroutine nesting"));
-        }
-        if use_fast {
-            if let Some(range) = fast.range_fast(raw_index, data_len) {
-                return Ok(range);
-            }
-        }
-        let index = if LOCAL {
-            self.local.as_ref().map(|(idx, _)| idx)
-        } else {
-            Some(&self.source.cff.global_subrs)
-        };
-        let (s, e) = resolve_subr_range(index, self.source.data, raw_index)?;
-        Ok((s as u32, e as u32))
     }
 
     /// A path operator `op` (other than a move) over `args`. O(a) for [`Pen`],
@@ -1099,7 +1041,6 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         if data.len() > u32::MAX as usize {
             return Err(TRUNCATED);
         }
-        let data_len = data.len();
         let mut pos = pos as u32;
         let mut end = end as u32;
         let stack_cap: usize = if CFF2 { CFF2_STACK } else { CFF_STACK };
@@ -1108,8 +1049,8 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         let mut depth = 0usize;
         let mut stack_len = 0usize;
         let mut rem = self.cap.saturating_sub(self.ops);
-        let local_subrs = Subrs::new(self.local.as_ref().map(|(idx, _)| idx), data);
-        let global_subrs = Subrs::new((!CFF2).then_some(&self.source.cff.global_subrs), data);
+        let local_subrs = Subrs::new(self.local);
+        let global_subrs = Subrs::new(self.source.cff.global_subrs);
         let truncated = Error::Malformed("charstring truncated");
 
         let result: Result<()> = 'run: loop {
@@ -1147,23 +1088,11 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
                                 let prev = chunk[decoded - 1];
                                 if stopped == 10 || (!CFF2 && stopped == 29) {
                                     stack_len += decoded - 1;
-                                    let raw = i32::from(prev) - 139;
+                                    let number = i32::from(prev) - 139;
                                     let range = if stopped == 10 {
-                                        self.call_subr::<true>(
-                                            &local_subrs,
-                                            data_len,
-                                            raw,
-                                            depth,
-                                            true,
-                                        )
+                                        local_subrs.code(data, number, depth)
                                     } else {
-                                        self.call_subr::<false>(
-                                            &global_subrs,
-                                            data_len,
-                                            raw,
-                                            depth,
-                                            true,
-                                        )
+                                        global_subrs.code(data, number, depth)
                                     };
                                     match range {
                                         Ok((s, e)) => {
@@ -1273,11 +1202,11 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
                         break 'run Err(Error::Malformed("callsubr without an index"));
                     }
                     stack_len -= 1;
-                    let raw = values[stack_len] as i32;
+                    let number = values[stack_len] as i32;
                     let range = if b0 == 10 {
-                        self.call_subr::<true>(&local_subrs, data_len, raw, depth, !CFF2)
+                        local_subrs.code(data, number, depth)
                     } else {
-                        self.call_subr::<false>(&global_subrs, data_len, raw, depth, !CFF2)
+                        global_subrs.code(data, number, depth)
                     };
                     match range {
                         Ok((s, e)) => {
@@ -2312,13 +2241,11 @@ pub mod tests {
         // Biased index -106 + 107 = 1 == subrs.len(): past the INDEX count.
         let past = code(&[n(-106), vec![29, 14]]);
         let table = cff1(&[vec![14], neg, past], &subrs, &[]);
-        assert_eq!(
-            run(&table, false, 1, &[]).map(|_| ()),
-            Err(Error::Malformed("subroutine number"))
-        );
-        assert_eq!(
-            run(&table, false, 2, &[]).map(|_| ()),
-            Err(Error::Malformed("INDEX object past its count"))
-        );
+        for glyph in [1, 2] {
+            assert_eq!(
+                run(&table, false, glyph, &[]).map(|_| ()),
+                Err(Error::Malformed("INDEX object past its count"))
+            );
+        }
     }
 }
