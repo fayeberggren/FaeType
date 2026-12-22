@@ -1,0 +1,18 @@
+# [N6, N8] a nested ligature takes b c: the same entry goes on at it, and a later one sees it as the next glyph
+../fonts/nested-ligature.ttf;--show-flags;U+0061,U+0062,U+0063,U+0064;[x1=0+780|x0=1+770#1|x4=3+810#1]
+../fonts/nested-ligature.ttf;--show-flags;U+0061,U+0062,U+0064,U+0063,U+0064;[x9=0+860|b=1+520#1|d=2+540|x3=3+800|d=4+540#1]
+../fonts/nested-ligature.ttf;--show-flags;U+0061,U+0062,U+0061,U+0062,U+0063,U+0064;[x9=0+860|b=1+520#1|x1=2+780|x0=3+770#1|x4=5+810#1]
+# a nested sequence splits b
+../fonts/nested-sequence.ttf;--show-flags;U+0061,U+0062,U+0063,U+0064;[x1=0+780|x5=1+820#1|x7=1+840#1|x3=2+800#1|d=3+540#1]
+../fonts/nested-sequence.ttf;--show-flags;U+0061,U+0062,U+0061,U+0062;[x1=0+780|x5=1+820#1|x6=1+830#1|x1=2+780|x5=3+820#1|x6=3+830#1]
+# a nested context replaces d, behind the input of the rule that calls it
+../fonts/nested-context.ttf;--show-flags;U+0061,U+0062,U+0063,U+0064,U+0061;[a=0+510|x2=1+790#1|x3=2+800#1|x4=3+810#1|a=4+510]
+../fonts/nested-context.ttf;--show-flags;U+0061,U+0062,U+0064,U+0063,U+0064,U+0061;[a=0+510|b=1+520#1|d=2+540|x7=3+840|d=4+540#1|a=5+510]
+# a nested lookup deletes b, or b and then c
+../fonts/nested-delete.ttf;--show-flags --features=ss01;U+0061,U+0062,U+0063,U+0064;[x0=0+770|d=3+540#1]
+../fonts/nested-delete.ttf;--show-flags --features=ss01;U+0061,U+0062,U+0061,U+0062,U+0063,U+0064;[a=0+510|x0=2+770|d=5+540#1]
+../fonts/nested-delete.ttf;--show-flags --features=ss02;U+0061,U+0062,U+0063,U+0064,U+0061;[a=0+510|x4=3+810|a=4+510#1]
+../fonts/nested-delete.ttf;--show-flags --features=ss02;U+0061,U+0062,U+0064,U+0061;[a=0+510|x4=2+810|a=3+510#1]
+# [N4, N5] a glyph of the input grows and another one shrinks, in turn
+../fonts/nested-both.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|x1=0+780|x6=0+830|x7=1+840#1|x8=2+850#1]
+../fonts/nested-both.ttf;--show-flags;U+0061,U+0062,U+0063,U+0061,U+0062,U+0063;[a=0+510|x1=0+780|x6=0+830|x7=1+840#1|x8=2+850#1|a=3+510|x1=3+780|x6=3+830|x7=4+840#1|x8=5+850#1]

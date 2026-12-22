@@ -90,7 +90,7 @@ fn ligature(
     let start = job.taken.len();
     let (fit, saw) = Rules::ligatures(data, index).first_fit(job, lookup, place);
     let on = fit.filter(|_| !job.work.spent()).and_then(|(rule, _)| {
-        let glyph = u16_at(rule.then, 0).ok()?;
+        let glyph = u16_at(rule.then(), 0).ok()?;
         let parts = &job.taken[start..];
         join(&mut job.row, parts, glyph);
         Some(parts.last()? + 2 - parts.len())
@@ -179,7 +179,7 @@ fn reverse(
     let on = fit
         .filter(|_| !job.work.spent())
         .and_then(|(rule, places)| {
-            let glyph = number(rule.then, index.into())?;
+            let glyph = number(rule.then(), index.into())?;
             job.row.took(*places.start(), *places.end());
             job.row.change(place, glyph);
             Some(place + 1)
@@ -188,7 +188,7 @@ fn reverse(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::*;
     use super::substitute;
     use crate::tables::tests::Bytes;
@@ -198,7 +198,17 @@ mod tests {
     /// to p are marks, `+` is a ZWJ, and all else is a base. A `|` begins a new
     /// syllable. The entry at work keeps to syllables, steps over a ZWJ and draws
     /// alternates.
-    fn at_work(text: &str, work: &Work, then: impl FnOnce(&mut Job)) {
+    pub fn at_work(text: &str, work: &Work, then: impl FnOnce(&mut Job)) {
+        with_tables(None, text, work, then);
+    }
+
+    /// As [`at_work`], with `layout` as both tables.
+    pub fn with_tables(
+        layout: Option<Layout>,
+        text: &str,
+        work: &Work,
+        then: impl FnOnce(&mut Job),
+    ) {
         let instance = FaceInstance::new(bundled()[2].clone(), &[]);
         let run = Run {
             text: "",
@@ -217,7 +227,7 @@ mod tests {
             choices: 0..1,
         };
         let recipe = Recipe {
-            entries: vec![entry],
+            entries: vec![entry.clone(), entry],
             choices: vec![Choice {
                 switch: 0,
                 alternate: None,
@@ -226,6 +236,7 @@ mod tests {
         };
         let (checked, mut scratch) = (Checked::default(), Scratch::default());
         let mut job = Job::new(&instance, &run, &[], &checked, &recipe, work, &mut scratch);
+        (job.gsub, job.gpos) = (layout, layout);
         let mut syllable = 0;
         for (at, byte) in text.bytes().enumerate() {
             if byte == b'|' {
@@ -247,7 +258,7 @@ mod tests {
         then(&mut job);
     }
 
-    fn lookup(kind: u8, flags: u16) -> Lookup {
+    pub fn lookup(kind: u8, flags: u16) -> Lookup {
         Lookup {
             kind,
             flags,
@@ -259,7 +270,7 @@ mod tests {
     }
 
     /// `numbers` behind their count.
-    fn array(numbers: &[u16]) -> Vec<u8> {
+    pub fn array(numbers: &[u16]) -> Vec<u8> {
         let mut out = Bytes::default();
         out.u16(numbers.len() as u16);
         numbers.iter().for_each(|&number| {
@@ -270,7 +281,7 @@ mod tests {
 
     /// The offsets of `tables` from the start of a subtable whose own numbers are
     /// `head`, and then the tables.
-    fn listing(head: &[u16], tables: &[Vec<u8>]) -> Vec<u8> {
+    pub fn listing(head: &[u16], tables: &[Vec<u8>]) -> Vec<u8> {
         let mut out = Bytes::default();
         head.iter().for_each(|&number| {
             out.u16(number);
@@ -302,7 +313,7 @@ mod tests {
         listing(&[1, 0], &[listing(&[], &rules)])
     }
 
-    fn glyphs(job: &Job) -> String {
+    pub fn glyphs(job: &Job) -> String {
         let glyph = |place| char::from(job.row[place].glyph as u8);
         (0..job.row.len()).map(glyph).collect()
     }

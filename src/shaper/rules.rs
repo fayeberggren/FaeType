@@ -1,0 +1,404 @@
+//! The subtables of a lookup at one glyph, whatever their type, and the lookups
+//! that a context calls.
+
+use std::ops::Range;
+
+use super::compare::Rules;
+use super::substitute::substitute;
+use super::work::LEVELS;
+use super::{Form, Job, Layout, Lookup, Place, Saw, Subtable, Tried};
+use crate::tables::from;
+use crate::tables::layout::coverage;
+
+/// Tries the subtables of `lookup` at the glyph at `place`, in order and until
+/// one applies: those that `only` numbers from the lookup's first on, or else
+/// all. The walk calls it at level 0, and a rule one level below its own.
+/// O(subtables × log glyphs), and what those that cover the glyph cost.
+pub(super) fn try_at(
+    job: &mut Job,
+    lookup: u16,
+    place: Place,
+    only: Option<&[u16]>,
+    level: u8,
+) -> Tried {
+    let mut tried = nothing(place);
+    let Some(layout) = job.layout() else {
+        return tried;
+    };
+    // T6.
+    let Some(lookup) = layout.lookups.list.get(usize::from(lookup)) else {
+        return tried;
+    };
+    // S1, but for a lookup that a rule calls (S3).
+    if level == 0 && job.input(lookup).passes(&job.row[place]) {
+        return tried;
+    }
+    let subtables = layout.lookups.subtables_of(lookup);
+    for at in 0..only.map_or(subtables.len(), <[u16]>::len) {
+        if !job.work.charge(1) {
+            break;
+        }
+        let subtable = subtables.get(only.map_or(at, |only| only[at].into()));
+        let glyph = job.row[place].glyph;
+        if let Some((data, index)) = subtable.and_then(|subtable| begins(layout, subtable, glyph)) {
+            let saw = tried.saw;
+            tried = apply(job, lookup, data, index, place, level);
+            tried.saw = tried.saw.max(saw);
+            if tried.matched {
+                break;
+            }
+        }
+    }
+    tried.matched |= job.work.spent();
+    tried
+}
+
+/// The report of a try at `place` that nothing came of.
+fn nothing(place: Place) -> Tried {
+    Tried {
+        matched: false,
+        saw: Saw::First,
+        on: place + 1,
+        sum: 0,
+    }
+}
+
+/// The bytes of `subtable` from its start on, and the index of `glyph` in its
+/// coverage. `None` if it doesn't begin there. O(log glyphs).
+fn begins<'a>(layout: Layout<'a>, subtable: &Subtable, glyph: u16) -> Option<(&'a [u8], u16)> {
+    let covered = from(layout.data, subtable.coverage?.get() as usize).ok()?;
+    let index = coverage(covered, glyph)?;
+    Some((from(layout.data, subtable.at as usize).ok()?, index))
+}
+
+/// Tries the subtable `data` of `lookup`, whose coverage has the glyph at
+/// `place` at `index`.
+fn apply(
+    job: &mut Job,
+    lookup: &Lookup,
+    data: &[u8],
+    index: u16,
+    place: Place,
+    level: u8,
+) -> Tried {
+    match (job.entry >= job.recipe.placing, lookup.kind) {
+        (false, 5 | 6) | (true, 7 | 8) => {
+            // The chained one is the even one in both tables.
+            let chained = lookup.kind.is_multiple_of(2);
+            let rules = Rules::context(data, chained, index, job.row[place].glyph);
+            context(job, lookup, rules, place, level)
+        }
+        // N8.
+        (false, 8) if level > 0 => nothing(place),
+        (false, _) => substitute(job, lookup, data, index, place),
+        (true, _) => position(job, lookup, data, index, place),
+    }
+}
+
+/// Types 1 to 6 of `GPOS`.
+#[cfg(not(test))]
+fn position(_: &mut Job, _: &Lookup, _: &[u8], _: u16, place: Place) -> Tried {
+    nothing(place)
+}
+
+#[cfg(test)]
+use tests::position;
+
+/// Uses the first of `rules` that fits at `place` (N1). O(rules), and what
+/// those left and the lookups called cost.
+fn context(job: &mut Job, lookup: &Lookup, rules: Rules, place: Place, level: u8) -> Tried {
+    let start = job.taken.len();
+    let (fit, saw) = rules.first_fit(job, lookup, place);
+    let on = fit.filter(|_| !job.work.spent()).map(|(rule, places)| {
+        job.row.took(*places.start(), *places.end());
+        call(job, rule.then(), start, level)
+    });
+    job.taken.truncate(start);
+    Tried {
+        matched: on.is_some(),
+        saw,
+        on: on.unwrap_or(place + 1),
+        ..nothing(place)
+    }
+}
+
+/// Runs the lookups that `records` name, each at the glyph that has its position
+/// then, and gives the end of the input as they leave it (N3 to N7). The places
+/// of positions 0, 1, … stand in [`Job::taken`] from `start` on; they ascend and
+/// lie in the row. O(records × positions), and what the lookups cost.
+fn call(job: &mut Job, records: &[u8], start: usize, level: u8) -> Place {
+    let mut end = job.taken.last().map_or(0, |last| last + 1);
+    for record in records.chunks_exact(4) {
+        // N9.
+        if level == LEVELS || !job.work.charge(1) {
+            break;
+        }
+        let [position, lookup] = [0, 2].map(|at| u16::from_be_bytes([record[at], record[at + 1]]));
+        let behind = start + usize::from(position) + 1;
+        let Some(&place) = job.taken.get(behind - 1) else {
+            continue;
+        };
+        let before = job.row.len();
+        try_at(job, lookup, place, None, level + 1);
+        let after = job.row.len();
+        let taken = &mut job.taken;
+        if after > before {
+            // N4.
+            let more = after - before;
+            taken[behind..].iter_mut().for_each(|later| *later += more);
+            taken.splice(behind..behind, place + 1..=place + more);
+            end += more;
+        } else if after < before {
+            // N5.
+            let fewer = before - after;
+            taken.drain(behind..taken.len().min(behind + fewer));
+            taken[behind..].iter_mut().for_each(|later| *later -= fewer);
+            end = place.max(end.saturating_sub(fewer));
+            // The glyph may have been the last one of the row.
+            let last = job.row.stretch().end;
+            if taken.last().is_some_and(|&later| later >= last) {
+                taken.pop();
+            }
+        } else {
+            continue;
+        }
+        job.work.pass((job.taken.len() - start) as u64);
+    }
+    end
+}
+
+/// Whether a ligature or a context that `entries` of `GSUB` lead to takes
+/// exactly `glyphs`, whatever it then does and whatever the flags are
+/// (`clusters-of-letters.md`, Forms that the font gives a letter). O(subtables ×
+/// log glyphs covered + rules for the first glyph).
+pub(super) fn has_form(job: &Job, entries: Range<u16>, glyphs: &[u16]) -> Form {
+    let mut form = Form::None;
+    let (Some(layout), Some((&first, others))) = (job.gsub, glyphs.split_first()) else {
+        return form;
+    };
+    for entry in &job.recipe.entries[entries.start.into()..entries.end.into()] {
+        let Some(lookup) = layout.lookups.list.get(usize::from(entry.lookup)) else {
+            continue;
+        };
+        for subtable in layout.lookups.subtables_of(lookup) {
+            if form == Form::Alone || !job.work.charge(1) {
+                return form;
+            }
+            let Some((data, index)) = begins(layout, subtable, first) else {
+                continue;
+            };
+            let rules = match lookup.kind {
+                4 => Rules::ligatures(data, index),
+                5 | 6 => Rules::context(data, lookup.kind == 6, index, first),
+                _ => break,
+            };
+            form = form.max(rules.form(job.work, others));
+        }
+    }
+    form
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::super::compare::tests::{chain, words};
+    use super::super::substitute::tests::{array, glyphs, listing, with_tables};
+    use super::super::*;
+    use super::*;
+    use crate::tables::layout::tests::coverage1;
+
+    /// Stands for the lookups of `GPOS`: leaves the type as the glyph's kind.
+    pub fn position(job: &mut Job, lookup: &Lookup, _: &[u8], _: u16, place: Place) -> Tried {
+        job.row.set_kind(place, lookup.kind, 0);
+        Tried {
+            matched: true,
+            ..nothing(place)
+        }
+    }
+
+    /// The type and the flags of a lookup, and its subtables, each with the
+    /// glyphs that it begins at.
+    type Written<'a> = (u8, u16, &'a [(&'a str, Vec<u8>)]);
+
+    /// Calls `then` with a job whose two tables both hold `lookups`, as
+    /// [`with_tables`].
+    fn with(lookups: &[Written], text: &str, work: &Work, then: impl FnOnce(&mut Job)) {
+        let (mut data, mut found) = (vec![0; 2], Lookups::default());
+        for &(kind, flags, subtables) in lookups {
+            let first = found.subtables.len() as u32;
+            for (begins, subtable) in subtables {
+                let covered: Vec<u16> = begins.bytes().map(u16::from).collect();
+                let coverage = (data.len() as u32).try_into().ok();
+                data.extend(coverage1(&covered));
+                let at = data.len() as u32;
+                data.extend(subtable);
+                found.subtables.push(Subtable { at, coverage });
+            }
+            found.list.push(Lookup {
+                kind,
+                flags,
+                mark_set: 0,
+                first,
+                count: subtables.len() as u16,
+                plain: false,
+            });
+        }
+        let layout = Layout {
+            data: &data,
+            lookups: &found,
+        };
+        with_tables(Some(layout), text, work, then);
+    }
+
+    /// A context by glyph with these rules for its only first glyph: the glyphs
+    /// behind that, and the records.
+    fn contexts(rules: &[(&str, &[u16])]) -> Vec<u8> {
+        let rule = |&(input, records): &(&str, &[u16])| {
+            let mut numbers = vec![input.len() as u16 + 1, records.len() as u16 / 2];
+            numbers.extend(input.bytes().map(u16::from));
+            numbers.extend(records);
+            words(&numbers)
+        };
+        let rules: Vec<_> = rules.iter().map(rule).collect();
+        listing(&[1, 0], &[listing(&[], &rules)])
+    }
+
+    /// Adds `more` to its glyphs.
+    fn delta(more: u16) -> Vec<u8> {
+        words(&[1, 0, more])
+    }
+
+    #[test]
+    fn a_try_goes_through_the_subtables_it_is_given() {
+        let subtables = [("ab", delta(1)), ("a", delta(2)), ("c", delta(3))];
+        let lookups: [Written; 1] = [(1, 0, &subtables)];
+        for (lookup, only, becomes) in [
+            (0, None, "b"),
+            (0, Some(&[1, 0][..]), "c"),
+            // One that doesn't begin there, and one that isn't.
+            (0, Some(&[2, 7]), "a"),
+            (0, Some(&[]), "a"),
+            // T6.
+            (1, None, "a"),
+        ] {
+            let work = Work::of_run(1);
+            with(&lookups, "a", &work, |job| {
+                let tried = try_at(job, lookup, 0, only, 0);
+                assert_eq!(glyphs(job), becomes);
+                assert_eq!((tried.matched, tried.on), (becomes != "a", 1));
+            });
+        }
+        let work = Work::of_run(1);
+        work.charge(usize::MAX);
+        with(&lookups, "a", &work, |job| {
+            // What the end of the work cuts off is nothing to learn from.
+            assert!(try_at(job, 0, 0, None, 0).matched);
+            assert_eq!(glyphs(job), "a");
+        });
+    }
+
+    #[test]
+    fn flags_leave_the_first_glyph_alone_in_a_lookup_that_a_rule_calls() {
+        let lookups: [Written; 2] = [
+            (1, flag::IGNORE_MARKS, &[("am", delta(1))]),
+            (5, 0, &[("m", contexts(&[("", &[0, 0])]))]),
+        ];
+        let work = Work::of_run(9);
+        for (lookup, becomes) in [(0, "m"), (1, "n")] {
+            with(&lookups, "m", &work, |job| {
+                assert_eq!(try_at(job, lookup, 0, None, 0).matched, lookup == 1);
+                assert_eq!(glyphs(job), becomes);
+            });
+        }
+    }
+
+    #[test]
+    fn a_rule_that_calls_itself_ends_at_the_last_level() {
+        // Each level but the last makes one more a, and calls the next one.
+        let more = listing(&[1, 0], &[array(&[97, 97])]);
+        let lookups: [Written; 2] = [
+            (5, 0, &[("a", contexts(&[("", &[0, 1, 0, 0, 0, 7])]))]),
+            (2, 0, &[("a", more)]),
+        ];
+        let work = Work::of_run(9);
+        with(&lookups, "a", &work, |job| {
+            let tried = try_at(job, 0, 0, None, 0);
+            let glyphs = usize::from(LEVELS) + 1;
+            assert_eq!((job.row.len(), tried.on), (glyphs, glyphs));
+        });
+    }
+
+    #[test]
+    fn contexts_call_the_lookups_of_their_own_table() {
+        let lookups: [Written; 3] = [
+            (7, 0, &[("a", contexts(&[("b", &[1, 2])]))]),
+            (8, 0, &[("a", chain("", "b", "c", &[0, 2]))]),
+            (1, 0, &[("ab", delta(1))]),
+        ];
+        let work = Work::of_run(9);
+        for (lookup, kinds) in [(0, [0, 1, 0]), (1, [1, 0, 0])] {
+            with(&lookups, "abc", &work, |job| {
+                job.entry = job.recipe.placing;
+                let tried = try_at(job, lookup, 0, None, 0);
+                assert_eq!((tried.matched, tried.on, tried.sum), (true, 2, 0));
+                assert_eq!([0, 1, 2].map(|place| job.row[place].kind), kinds);
+                assert_eq!(glyphs(job), "abc");
+            });
+        }
+    }
+
+    #[test]
+    fn a_form_is_a_rule_that_takes_exactly_these_glyphs() {
+        let ligature = listing(&[1, 0], &[listing(&[], &[words(&[120, 3, 98, 99])])]);
+        // The class of b behind class 0, and the coverages of a and of b.
+        let rule = listing(&[], &[words(&[2, 0, 1])]);
+        let mut by_class = listing(&[2, 0, 20], &[rule]);
+        by_class.extend(words(&[2, 1, 98, 98, 1]));
+        let mut by_coverage = words(&[3, 2, 0, 10, 16]);
+        by_coverage.extend([97, 98].map(|glyph| coverage1(&[glyph])).concat());
+        let work = Work::of_run(9);
+        for (kind, table, flags, forms) in [
+            (
+                4,
+                ligature,
+                flag::IGNORE_MARKS,
+                [Form::None, Form::None, Form::Alone],
+            ),
+            (
+                5,
+                contexts(&[("bc", &[]), ("b", &[0, 0])]),
+                0,
+                [Form::None, Form::Alone, Form::Alone],
+            ),
+            (5, by_class, 0, [Form::None, Form::Alone, Form::None]),
+            (5, by_coverage, 0, [Form::None, Form::Alone, Form::None]),
+            (
+                6,
+                chain("a", "b", "", &[]),
+                0,
+                [Form::None, Form::Among, Form::None],
+            ),
+            (
+                6,
+                chain("", "b", "c", &[0, 0]),
+                0,
+                [Form::None, Form::Among, Form::None],
+            ),
+            (
+                6,
+                chain("", "b", "", &[0, 0]),
+                0,
+                [Form::None, Form::Alone, Form::None],
+            ),
+            // Neither a ligature nor a context.
+            (1, delta(1), 0, [Form::None; 3]),
+        ] {
+            with(&[(kind, flags, &[("a", table)])], "", &work, |job| {
+                let taken = [&[97][..], &[97, 98], &[97, 98, 99]];
+                assert_eq!(taken.map(|glyphs| has_form(job, 0..1, glyphs)), forms);
+                assert_eq!(has_form(job, 0..1, &[98, 97]), Form::None);
+                assert_eq!(has_form(job, 0..0, &[97, 98]), Form::None);
+                assert_eq!(has_form(job, 0..1, &[]), Form::None);
+            });
+        }
+    }
+}

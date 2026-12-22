@@ -9,6 +9,7 @@ mod compare;
 mod ledger;
 mod recipe;
 mod row;
+mod rules;
 mod substitute;
 mod syllable;
 mod tags;
@@ -626,7 +627,9 @@ impl<'a> Job<'a> {
         let filtered = lookup.flags & flag::USE_MARK_FILTERING_SET != 0;
         View {
             flags: lookup.flags,
-            marks: self.gdef.mark_set(lookup.mark_set).filter(|_| filtered),
+            marks: filtered
+                .then(|| self.gdef.mark_set(lookup.mark_set))
+                .flatten(),
             pass: entry.input,
             inside: entry.inside,
             switches: entry.switches,

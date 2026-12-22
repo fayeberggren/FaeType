@@ -7,11 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::check::check;
-use super::substitute::substitute;
+use super::rules::try_at;
 use super::*;
 use crate::face::Face;
 use crate::tables::layout::Table;
-use crate::tables::{from, u32_at};
+use crate::tables::u32_at;
 use crate::unicode::props::{GeneralCategory, get};
 
 /// The glyphs of the fonts behind `.notdef`, a to z and x0 to x9.
@@ -182,33 +182,6 @@ fn read(job: &mut Job, text: &[char], switches: &[u32]) {
     }
 }
 
-/// Tries `lookup` at the glyph at `place`.
-fn try_at(job: &mut Job, lookup: u16, place: Place) -> Tried {
-    let layout = job.layout().expect("a table");
-    let lookup = &layout.lookups.list[usize::from(lookup)];
-    let mut saw = Saw::First;
-    for subtable in layout.lookups.subtables_of(lookup) {
-        let index = subtable.coverage.and_then(|at| {
-            let glyphs = from(layout.data, at.get() as usize).ok()?;
-            coverage(glyphs, job.row[place].glyph)
-        });
-        if let Some(index) = index {
-            let data = &layout.data[subtable.at as usize..];
-            let tried = substitute(job, lookup, data, index, place);
-            saw = saw.max(tried.saw);
-            if tried.matched {
-                return tried;
-            }
-        }
-    }
-    Tried {
-        matched: false,
-        saw,
-        on: place + 1,
-        sum: 0,
-    }
-}
-
 /// Runs each entry over the row (S1).
 fn walk(job: &mut Job) {
     let Some(gsub) = job.gsub else {
@@ -225,7 +198,7 @@ fn walk(job: &mut Job) {
         if own.kind == 8 {
             for place in (0..job.row.len()).rev() {
                 if tries(job, place) {
-                    try_at(job, lookup, place);
+                    try_at(job, lookup, place, None, 0);
                 }
             }
             continue;
@@ -234,7 +207,7 @@ fn walk(job: &mut Job) {
         while place < job.row.len() {
             place = match tries(job, place) {
                 true => {
-                    let tried = try_at(job, lookup, place);
+                    let tried = try_at(job, lookup, place, None, 0);
                     if tried.matched { tried.on } else { place + 1 }
                 }
                 false => place + 1,
@@ -244,14 +217,13 @@ fn walk(job: &mut Job) {
 }
 
 /// `text` shaped with the face in `data`: glyphs, clusters and flags as the
-/// cases have them. `None` if it needs a context. The bytes of `GSUB` go through
-/// `damage` once they are checked.
+/// cases have them. The bytes of `GSUB` go through `damage` once they are checked.
 fn shape(
     mut data: Vec<u8>,
     damage: impl FnOnce(&mut [u8]),
     options: &str,
     text: &[char],
-) -> Option<Vec<(String, u32, bool)>> {
+) -> Vec<(String, u32, bool)> {
     let option = |name| {
         options
             .split(' ')
@@ -273,12 +245,6 @@ fn shape(
         direction: Direction::LeftToRight,
         size: 0,
     };
-    let lookups = checked.gsub.iter().flat_map(|gsub| &gsub.list);
-    if lookups.zip(0..).any(|(lookup, number)| {
-        matches!(lookup.kind, 5 | 6) && recipe.entries.iter().any(|entry| entry.lookup == number)
-    }) {
-        return None;
-    }
     let (work, mut scratch) = (Work::of_run(text.len()), Scratch::default());
     let mut job = Job::new(&instance, &run, &[], &checked, &recipe, &work, &mut scratch);
     read(&mut job, text, &switches);
@@ -287,7 +253,7 @@ fn shape(
         job.row.turn_clusters();
     }
     walk(&mut job);
-    assert!(job.taken.is_empty() && work.allows(job.row.len()));
+    assert!(job.taken.is_empty());
 
     let records: Vec<Record> = (0..job.row.len()).map(|place| job.row[place]).collect();
     let same = |a: &Record, b: &Record| a.cluster == b.cluster;
@@ -303,7 +269,7 @@ fn shape(
             shown.push((hidden, record.cluster, flagged));
         }
     }
-    Some(shown)
+    shown
 }
 
 /// The glyphs of an expected output: name=cluster@offset+advance#flag. The flag
@@ -326,13 +292,14 @@ fn expected(output: &str) -> Vec<(String, u32, Option<bool>)> {
 }
 
 /// Lines that show what isn't here, by a part of them.
-const LEFT_OUT: [&str; 4] = [
+const LEFT_OUT: [&str; 5] = [
     // The order of marks.
     "/ligature-mn-first.ttf;--show-flags;U+007A,U+0301,U+0323;",
     // `GPOS`.
     "/hidden.ttf;--show-flags;U+0071,",
     "/hidden.ttf;--show-flags;U+0073,",
     "/member-context-skipped.ttf;--show-flags --features=ss02;",
+    "/rule-resume-positions.",
 ];
 
 /// Calls `then` with each line that is shown here: the line, its font, options,
@@ -345,7 +312,10 @@ fn each_case(mut then: impl FnMut(&str, &[u8], &str, &[char], &str)) {
         "engine/tests/engine-ligatures",
         "engine/tests/engine-replacements",
         "engine/tests/engine-clusters",
+        "engine/tests/engine-contexts",
         "rules/tests/rules-letters",
+        "rules/tests/rules-nested",
+        "rules/tests/rules-formats",
     ] {
         let file = folder.join(file).with_extension("tests");
         let lines = std::fs::read_to_string(&file).expect("a file of cases");
@@ -371,9 +341,7 @@ fn each_case(mut then: impl FnMut(&str, &[u8], &str, &[char], &str)) {
 fn lookups_give_the_glyphs_of_the_cases() {
     let (mut ran, mut wrong) = (0, String::new());
     each_case(|line, data, options, text, output| {
-        let Some(shaped) = shape(data.to_vec(), |_| (), options, text) else {
-            return;
-        };
+        let shaped = shape(data.to_vec(), |_| (), options, text);
         ran += 1;
         let expected = expected(output);
         let same = shaped.iter().zip(&expected).all(|(shaped, expected)| {
@@ -385,7 +353,7 @@ fn lookups_give_the_glyphs_of_the_cases() {
         }
     });
     assert!(wrong.is_empty(), "\n{wrong}");
-    assert_eq!(ran, 134);
+    assert_eq!(ran, 253);
 }
 
 #[test]

@@ -1,0 +1,36 @@
+# contexts by class: the class of the first glyph chooses the set, class 0 too
+../fonts/context-classes.ttf;--show-flags;U+0063,U+0061;[c=0+530|x1=1+780#1]
+../fonts/context-classes.ttf;--show-flags;U+0061,U+0064,U+0065;[x1=0+780|d=1+540#1|e=2+550#1]
+../fonts/context-classes.ttf;--show-flags;U+0061,U+0062;[x1=0+780|b=1+520#1]
+../fonts/context-classes.ttf;--show-flags;U+0062,U+0062;[x2=0+790|x2=1+790]
+../fonts/context-classes.ttf;--show-flags;U+0061,U+0064,U+0064;[a=0+510|d=1+540|d=2+540]
+../fonts/context-classes.ttf;--show-flags;U+0064,U+0061;[d=0+540|a=1+510]
+# chained contexts by glyph, with rules in order
+../fonts/chain-glyphs.ttf;--show-flags;U+0064,U+0061,U+0062,U+0063,U+0065;[d=0+540|a=1+510#1|b=2+520#1|c=3+530|e=4+550]
+../fonts/chain-glyphs.ttf;--show-flags;U+0061,U+0062,U+0063,U+0065;[a=0+510|x2=1+790#1|x3=2+800#1|e=3+550#1]
+../fonts/chain-glyphs.ttf;--show-flags;U+0062,U+0063,U+0065;[x2=0+790|c=1+530#1|e=2+550]
+../fonts/chain-glyphs.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|x2=1+790|c=2+530#1]
+../fonts/chain-glyphs.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/chain-glyphs.ttf;--show-flags;U+0062,U+0064;[b=0+520|d=1+540]
+# chained contexts by class, each side with classes of its own
+../fonts/chain-classes.ttf;--show-flags;U+0063,U+0061,U+0064;[c=0+530|x1=1+780#1|d=2+540#1]
+../fonts/chain-classes.ttf;--show-flags;U+0063,U+0062,U+0064;[c=0+530|x2=1+790#1|d=2+540#1]
+../fonts/chain-classes.ttf;--show-flags;U+0062,U+0061,U+0064;[b=0+520|a=1+510|d=2+540]
+../fonts/chain-classes.ttf;--show-flags;U+0064,U+0061,U+0062,U+0061,U+0065,U+0063;[d=0+540|a=1+510#1|b=2+520#1|x1=3+780#1|e=4+550#1|c=5+530#1]
+../fonts/chain-classes.ttf;--show-flags;U+0061,U+0062,U+0061,U+0065,U+0063;[a=0+510|b=1+520|a=2+510|e=3+550|c=4+530]
+../fonts/chain-classes.ttf;--show-flags;U+0061,U+0064;[a=0+510|d=1+540]
+../fonts/chain-classes.ttf;--show-flags;U+0063,U+0061;[c=0+530|a=1+510]
+# [N2] rules that count no input, or are null, match the glyph alone and do nothing
+../fonts/none-context.ttf;--show-flags;U+0062,U+0061,U+0063;[b=0+520|a=1+510|c=2+530]
+../fonts/none-chain.ttf;--show-flags;U+0062,U+0061;[x2=0+790|a=1+510]
+../fonts/none-chain.ttf;--show-flags;U+0062,U+0063;[b=0+520|c=1+530#1]
+../fonts/null-rule.ttf;--show-flags;U+0062,U+0061,U+0063;[b=0+520|a=1+510|c=2+530]
+../fonts/null-chain-rule.ttf;--show-flags;U+0062,U+0061,U+0063;[b=0+520|a=1+510|c=2+530]
+# a null set, and a class or a glyph past the sets: the next subtable is tried
+../fonts/null-set.ttf;--show-flags;U+0062,U+0061,U+0063;[x2=0+790|a=1+510|c=2+530]
+../fonts/past-class-sets.ttf;--show-flags;U+0062,U+0061,U+0063;[x2=0+790|a=1+510|c=2+530]
+../fonts/past-glyph-sets.ttf;--show-flags;U+0062,U+0061,U+0063;[x2=0+790|a=1+510|c=2+530]
+# null classes give class 0 to every glyph; a null coverage covers none
+../fonts/null-classes.ttf;--show-flags;U+0062,U+0061,U+0063;[x2=0+790|a=1+510#1|c=2+530]
+../fonts/null-chain-classes.ttf;--show-flags;U+0062,U+0061,U+0063;[x2=0+790|a=1+510#1|c=2+530]
+../fonts/null-coverages.ttf;--show-flags;U+0062,U+0061,U+0063;[b=0+520|a=1+510|c=2+530]
