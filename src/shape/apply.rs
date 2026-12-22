@@ -111,25 +111,18 @@ impl Tables<'_> {
     }
 
     /// A device or variation index table's delta at offset `offset` of
-    /// `base`, in font units, unrounded; 0 for a null offset or a table
-    /// that does not fit, which HarfBuzz checks whole as it reads it.
-    /// O(r).
-    pub fn device(&self, base: &[u8], offset: u16) -> f32 {
+    /// `base`, in font units, unrounded, and the regions summed for it; 0
+    /// for a null offset or a table that does not fit, which HarfBuzz checks
+    /// whole as it reads it. O(r) for r regions, which the caller charges.
+    pub fn device(&self, base: &[u8], offset: u16) -> (f32, usize) {
         if offset == 0 {
-            return 0.0;
+            return (0.0, 0);
         }
         let fits = |device: &&[u8]| layout::device_size(device).is_some_and(|n| n <= device.len());
-        base.get(usize::from(offset)..)
-            .filter(fits)
-            .map_or(0.0, |device| {
-                layout::device(
-                    device,
-                    self.ppem,
-                    self.upem,
-                    self.store.as_ref(),
-                    self.scalars,
-                )
-            })
+        let device = base.get(usize::from(offset)..).filter(fits);
+        let (ppem, upem, store) = (self.ppem, self.upem, self.store.as_ref());
+        let delta = |device| layout::device_delta(device, ppem, upem, store, self.scalars).ok();
+        device.and_then(delta).unwrap_or((0.0, 0))
     }
 
     /// Whether device tables apply: at a size or a varied instance.

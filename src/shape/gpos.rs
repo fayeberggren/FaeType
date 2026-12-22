@@ -40,9 +40,9 @@ fn value_len(format: u16) -> usize {
 
 /// Adds the value record `values` of `format`, its device offsets from
 /// `base`, to `pos`; whether any value was not zero. Only horizontal
-/// values apply. O(1) plus the device deltas.
+/// values apply. O(1) plus the device deltas, whose regions are charged.
 fn apply_value(
-    context: &Context,
+    context: &mut Context,
     base: &[u8],
     format: u16,
     values: &[u8],
@@ -77,7 +77,9 @@ fn apply_value(
         let offset = u16_at(values, at).unwrap_or(0);
         at += 2;
         *nonzero |= offset != 0;
-        round(context.t.device(base, offset)) as i32
+        let (delta, regions) = context.t.device(base, offset);
+        context.buffer.charge(regions);
+        round(delta) as i32
     };
     if format & 0x0010 != 0 {
         pos.x_offset = pos.x_offset.saturating_add(device(&mut nonzero));
@@ -407,8 +409,8 @@ fn apply_pair(context: &mut Context, pair: PairValues, second: usize) {
 /// device deltas, and the origin for a format OpenType does not define;
 /// `None`, so that nothing attaches, when it or a device table of it
 /// does not fit its data, which HarfBuzz checks as it reads it. O(1) plus
-/// the deltas.
-fn anchor(context: &Context, data: &[u8]) -> Option<(f32, f32)> {
+/// the deltas, whose regions are charged.
+fn anchor(context: &mut Context, data: &[u8]) -> Option<(f32, f32)> {
     let size = match u16_at(data, 0).ok()? {
         1 => 6,
         2 => 8,
@@ -421,17 +423,18 @@ fn anchor(context: &Context, data: &[u8]) -> Option<(f32, f32)> {
     if size < 10 {
         return Some((x, y));
     }
-    let device = |at: usize| -> Option<f32> {
+    let mut device = |at: usize| -> Option<f32> {
         let offset = u16_at(data, at).ok()?;
         if offset != 0 {
             let table = data.get(usize::from(offset)..)?;
             table.get(..device_size(table)?)?;
         }
-        Some(if context.t.use_devices() {
-            context.t.device(data, offset)
-        } else {
-            0.0
-        })
+        if !context.t.use_devices() {
+            return Some(0.0);
+        }
+        let (delta, regions) = context.t.device(data, offset);
+        context.buffer.charge(regions);
+        Some(delta)
     };
     Some((x + device(6)?, y + device(8)?))
 }
@@ -470,7 +473,7 @@ fn cursive(context: &mut Context, data: &[u8]) -> Result<bool> {
     if exit == 0 {
         return Ok(false);
     }
-    let at = |offset: u16| {
+    let mut at = |offset: u16| {
         data.get(usize::from(offset)..)
             .and_then(|at| anchor(context, at))
     };

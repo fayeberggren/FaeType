@@ -377,23 +377,26 @@ impl<'a> Store<'a> {
     /// region `scalars`; 0 for an index past the store, or 0xFFFFFFFF, the
     /// index of no variation. O(r) for the delta set's r regions.
     pub fn delta(&self, index: u32, scalars: &[f32]) -> f32 {
-        self.delta_set(index, scalars, usize::MAX).unwrap_or(0.0)
+        self.delta_set(index, scalars, usize::MAX)
+            .map_or(0.0, |(delta, _)| delta)
     }
 
-    /// [`Store::delta`] for what shaping reads again and again without
-    /// counting it, advances and the values of lookups: 0 for a delta set of
-    /// more than `MAX_REGIONS`. O(r) for the delta set's r regions, at
-    /// most as many.
-    pub fn bounded_delta(&self, index: u32, scalars: &[f32]) -> f32 {
-        self.delta_set(index, scalars, MAX_REGIONS).unwrap_or(0.0)
+    /// [`Store::delta`] for what is read again and again, advances and the
+    /// values of device tables: 0 for a delta set of more than
+    /// `MAX_REGIONS`. With it, the regions summed. O(r) for the delta set's
+    /// r regions, at most `MAX_REGIONS`.
+    pub fn bounded_delta(&self, index: u32, scalars: &[f32]) -> (f32, usize) {
+        self.delta_set(index, scalars, MAX_REGIONS)
+            .unwrap_or((0.0, 0))
     }
 
-    /// [`Store::delta`], an error where the delta set does not fit or has
-    /// more than `most` regions. O(r) for its r regions.
-    fn delta_set(&self, index: u32, scalars: &[f32], most: usize) -> Result<f32> {
+    /// [`Store::delta`] and the regions summed for it, an error where the
+    /// delta set does not fit or has more than `most` regions. O(r) for its
+    /// r regions.
+    fn delta_set(&self, index: u32, scalars: &[f32], most: usize) -> Result<(f32, usize)> {
         let outer = (index >> 16) as usize;
         if index == u32::MAX || outer >= self.datas {
-            return Ok(0.0);
+            return Ok((0.0, 0));
         }
         let data_at = u32_at(self.data, 8 + 4 * outer)? as usize;
         let mut reader = Reader::at(self.data, data_at)?;
@@ -406,7 +409,7 @@ impl<'a> Store<'a> {
         let region_indices = reader.bytes(2 * region_count)?;
         let inner = index & 0xffff;
         if inner >= items {
-            return Ok(0.0);
+            return Ok((0.0, 0));
         }
         let long = word_delta_count & 0x8000 != 0;
         let words = usize::from(word_delta_count & 0x7fff).min(region_count);
@@ -423,7 +426,7 @@ impl<'a> Store<'a> {
             let which = usize::from(u16_at(region_indices, 2 * region)?);
             sum += delta * scalars.get(which).copied().unwrap_or(0.0);
         }
-        Ok(sum)
+        Ok((sum, region_count))
     }
 
     /// The most regions any of its delta sets sums, the cost of one
@@ -538,7 +541,7 @@ impl<'a> Metrics<'a> {
             Some(map) => map.get(u32::from(glyph)),
             None => u32::from(glyph),
         };
-        self.store.bounded_delta(index, scalars)
+        self.store.bounded_delta(index, scalars).0
     }
 }
 
@@ -882,8 +885,8 @@ pub mod tests {
             let scalars = vec![1.0; regions];
             (store.bounded_delta(0, &scalars), store.delta(0, &scalars))
         };
-        assert_eq!(delta(MAX_REGIONS), (1024.0, 1024.0));
-        assert_eq!(delta(MAX_REGIONS + 1), (0.0, 1025.0));
+        assert_eq!(delta(MAX_REGIONS), ((1024.0, 1024), 1024.0));
+        assert_eq!(delta(MAX_REGIONS + 1), ((0.0, 0), 1025.0));
     }
 
     #[test]

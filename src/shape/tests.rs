@@ -1955,7 +1955,7 @@ fn device_tables_that_do_not_fit_add_nothing() {
             ppem: 12,
             upem: 1000,
         };
-        t.device(data, 2)
+        t.device(data, 2).0
     };
     assert_eq!(delta(&data.0), 83.0);
     assert_eq!(delta(&data.0[..data.len() - 2]), 0.0);

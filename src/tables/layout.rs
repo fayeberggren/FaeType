@@ -419,7 +419,7 @@ pub fn class(data: &[u8], glyph: u16) -> u16 {
 /// `store` under `scalars`. Unrounded; positions round it. O(r) for the
 /// delta set's r regions.
 pub fn device(data: &[u8], ppem: u16, upem: u16, store: Option<&Store>, scalars: &[f32]) -> f32 {
-    device_delta(data, ppem, upem, store, scalars).unwrap_or(0.0)
+    device_delta(data, ppem, upem, store, scalars).map_or(0.0, |(delta, _)| delta)
 }
 
 /// The bytes of the device or variation index table at the start of
@@ -435,14 +435,15 @@ pub fn device_size(data: &[u8]) -> Option<usize> {
     Some(6 + 2 * words)
 }
 
-/// [`device`], failing on a read past the table. O(r).
-fn device_delta(
+/// [`device`] and the regions summed for it, failing on a read past the
+/// table. O(r).
+pub fn device_delta(
     data: &[u8],
     ppem: u16,
     upem: u16,
     store: Option<&Store>,
     scalars: &[f32],
-) -> Result<f32> {
+) -> Result<(f32, usize)> {
     let first = u16_at(data, 0)?;
     let second = u16_at(data, 2)?;
     let format = u16_at(data, 4)?;
@@ -450,7 +451,7 @@ fn device_delta(
         1..=3 => {
             let (start, end) = (first, second);
             if ppem == 0 || ppem < start || ppem > end {
-                return Ok(0.0);
+                return Ok((0.0, 0));
             }
             let f = u32::from(format);
             let s = u32::from(ppem - start);
@@ -465,15 +466,14 @@ fn device_delta(
             }
             let pixels = delta as i32;
             // HarfBuzz scales pixels by scale / ppem in integers.
-            Ok((i64::from(pixels) * i64::from(upem) / i64::from(ppem)) as f32)
+            let units = i64::from(pixels) * i64::from(upem) / i64::from(ppem);
+            Ok((units as f32, 0))
         }
-        0x8000 => match store {
-            Some(store) => {
-                Ok(store.bounded_delta(u32::from(first) << 16 | u32::from(second), scalars))
-            }
-            None => Ok(0.0),
-        },
-        _ => Ok(0.0),
+        0x8000 => {
+            let index = u32::from(first) << 16 | u32::from(second);
+            Ok(store.map_or((0.0, 0), |store| store.bounded_delta(index, scalars)))
+        }
+        _ => Ok((0.0, 0)),
     }
 }
 
