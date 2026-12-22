@@ -2895,12 +2895,15 @@ FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's
   | Flagged, where no cell is crossed by two contours' edges | 1/255 |
   | Flagged, elsewhere | 1/255 plus 1/16 for each such cell |
 
-- **Overlap test:** against a brute-force O(s²) intersection test and the
-  reference's exact winding on random contour sets, each way of finding
-  pairs on outlines either side of the size that divides them; every glyph
-  of the variable fonts in the corpus at every named instance: a glyph the
-  test clears rasterises within 1/255 per pixel of the reference, and every
-  glyph whose reference winding leaves {0, s} is flagged.
+- **Overlap test:** the whole test, and each way of finding pairs alone,
+  against a brute-force O(s²) intersection test and an exact winding, on every
+  contour of up to five points of a 3 × 3 grid and on random contour sets. Some
+  of these have about 66, 130, or 256 points, where the test turns to another
+  way or width of bit set. Others have their points at the ends of the 24.8
+  range and about 0, where only exact products give the right signs. Every
+  glyph of the variable fonts in the corpus is tested at every named instance
+  too: a glyph the test clears rasterises within 1/255 per pixel of the
+  reference, and every glyph whose reference winding leaves {0, s} is flagged.
 - **Sparse strips:** strips match the atlas path bit for bit on shapes with
   filled interiors between edge tiles, such as a ring and a bowl. Every
   printable ASCII glyph of Comic Mono and Comic Neue, Regular and Bold, at 300

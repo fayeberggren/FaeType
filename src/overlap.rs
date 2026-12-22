@@ -1559,37 +1559,90 @@ mod tests {
         }
     }
 
-    /// Whether any two edges cross or touch, other than consecutive edges
-    /// of a contour at their shared point, which meet only folding back, by
-    /// testing every pair. O(s²).
-    fn brute(outline: &Polygons) -> bool {
-        // Each edge of positive length, its contour, its place there, and
-        // the contour's count.
-        let mut edges = Vec::new();
-        for (contour, points) in outline.contours().enumerate() {
+    /// Each contour of `outline` with edges, its points that repeat the one
+    /// before them dropped. O(p) for p points.
+    fn rings(outline: &Polygons) -> Vec<Vec<P>> {
+        let ring = |points: &[P]| {
             let n = points.len();
-            let ends: Vec<(P, P)> = (0..n)
-                .map(|index| (points[index], points[(index + 1) % n]))
-                .filter(|(start, end)| start != end)
-                .collect();
-            for (index, &(start, end)) in ends.iter().enumerate() {
-                edges.push((start, end, contour, index, ends.len()));
-            }
-        }
-        let meet = |e: &(P, P, usize, usize, usize), f: &(P, P, usize, usize, usize)| {
-            let ((a, b, contour, index, count), (c, d, other, at, _)) = (*e, *f);
-            if contour == other && count == 2 {
-                return true;
-            }
-            if contour == other && (index + 1) % count == at {
-                return folds(b, a, d);
-            }
-            if contour == other && (at + 1) % count == index {
-                return folds(a, b, c);
-            }
-            crosses(a, b, c, d)
+            let kept = (0..n).filter(|&k| points[k] != points[(k + n - 1) % n]);
+            kept.map(|k| points[k]).collect::<Vec<P>>()
         };
-        (0..edges.len()).any(|i| (i + 1..edges.len()).any(|j| meet(&edges[i], &edges[j])))
+        let rings = outline.contours().map(ring);
+        rings.filter(|ring| !ring.is_empty()).collect()
+    }
+
+    /// The side of the line from `a` to `b` that `c` lies on, as a sign: 1
+    /// on its left, 0 on it. O(1).
+    fn side(a: P, b: P, c: P) -> i32 {
+        let d = |p: P, q: P, k: usize| i128::from(p[k]) - i128::from(q[k]);
+        (d(b, a, 0) * d(c, a, 1) - d(b, a, 1) * d(c, a, 0)).signum() as i32
+    }
+
+    /// Whether `p` lies on the segment from `a` to `b`. O(1).
+    fn on(a: P, b: P, p: P) -> bool {
+        let d = |q: P, k: usize| i128::from(p[k]) - i128::from(q[k]);
+        side(a, b, p) == 0 && (0..2).all(|k| d(a, k) * d(b, k) <= 0)
+    }
+
+    /// Whether any two edges of `rings` cross or touch beyond a point that
+    /// consecutive ones share, by testing every pair. O(s²) for s edges.
+    fn crossed(rings: &[Vec<P>]) -> bool {
+        // Each edge's ends, its contour, its place there, and the contour's
+        // count.
+        let mut edges = Vec::new();
+        for (contour, ring) in rings.iter().enumerate() {
+            let n = ring.len();
+            edges.extend((0..n).map(|k| (ring[k], ring[(k + 1) % n], contour, k, n)));
+        }
+        let meet = |i: usize, j: usize| {
+            let ((a, b, contour, k, n), (c, d, other, l, _)) = (edges[i], edges[j]);
+            if contour == other && k + 1 == l {
+                return on(b, a, d) || on(b, d, a);
+            }
+            if contour == other && k == 0 && l + 1 == n {
+                return on(a, b, c) || on(a, c, b);
+            }
+            on(a, b, c)
+                || on(a, b, d)
+                || on(c, d, a)
+                || on(c, d, b)
+                || side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0
+        };
+        (0..edges.len()).any(|i| (i + 1..edges.len()).any(|j| meet(i, j)))
+    }
+
+    /// Whether the windings just inside `rings`, simple and apart, take a
+    /// value other than 0 and one sign, each contour's first point tested
+    /// against every other by a ray to −y. O(c × s) for c contours of s
+    /// edges.
+    fn miswinds(rings: &[Vec<P>]) -> bool {
+        let edges = |ring: &'_ [P]| -> Vec<(P, P)> {
+            let next = ring.iter().cycle().skip(1);
+            ring.iter().copied().zip(next.copied()).collect()
+        };
+        let orientation = |ring: &[P]| {
+            let term = |(a, b): (P, P)| {
+                i128::from(a[0]) * i128::from(b[1]) - i128::from(b[0]) * i128::from(a[1])
+            };
+            edges(ring).into_iter().map(term).sum::<i128>().signum()
+        };
+        let encloses = |ring: &[P], v: P| {
+            let below = |(a, b): (P, P)| {
+                let (left, right) = if a[0] < b[0] { (a, b) } else { (b, a) };
+                left[0] <= v[0] && v[0] < right[0] && side(left, right, v) > 0
+            };
+            edges(ring).into_iter().filter(|&edge| below(edge)).count() % 2 == 1
+        };
+        let windings: Vec<i128> = (0..rings.len())
+            .map(|i| {
+                let around = (0..rings.len())
+                    .filter(|&j| j != i && encloses(&rings[j], rings[i][0]))
+                    .map(|j| orientation(&rings[j]));
+                orientation(&rings[i]) + around.sum::<i128>()
+            })
+            .collect();
+        let takes = |w: i128| windings.contains(&w);
+        windings.iter().any(|w| w.abs() > 1) || takes(1) && takes(-1)
     }
 
     /// The winding number at `p` by summing signed crossings of a ray to
@@ -1661,30 +1714,150 @@ mod tests {
         stops_at_the_limit(&polygons(&holes));
     }
 
-    /// The crossing phase alone, as the bit-set tables find it when the
-    /// outline is small enough for them, and as the uniform grid does:
-    /// whether any two edges meet, a contour of two edges included.
-    /// O(as for [`table_crossing`] and [`grid_crossing`]).
-    fn crossings(outline: &Polygons) -> [Option<bool>; 2] {
-        let mut budget = Budget {
-            spent: 0,
-            limit: u64::MAX,
-        };
-        let Some(shape) = shape(outline) else {
-            return [Some(true); 2];
-        };
-        let tables = (shape.points.len() <= SMALL).then(|| table_crossing(&shape, &mut budget));
-        [tables, Some(grid_crossing(&shape, &mut budget))]
+    /// Checks `outline` against the reference: the whole test flags it
+    /// exactly when the reference does, and each way of finding the pairs
+    /// to test that takes it finds a crossing exactly when testing every
+    /// pair does. Whether there is a crossing, and the flag. O(s²) for s
+    /// edges.
+    fn check(outline: &Polygons) -> [bool; 2] {
+        let rings = rings(outline);
+        let crossed = crossed(&rings);
+        let flagged = crossed || miswinds(&rings);
+        let (found, _) = overlaps_within(outline, u64::MAX);
+        assert_eq!(found, flagged, "{outline:?}");
+        if let Some(shape) = shape(outline) {
+            let mut budget = Budget {
+                spent: 0,
+                limit: u64::MAX,
+            };
+            if shape.points.len() <= SMALL {
+                let found = table_crossing(&shape, &mut budget);
+                assert_eq!(found, crossed, "tables: {outline:?}");
+            }
+            let found = grid_crossing(&shape, &mut budget);
+            assert_eq!(found, crossed, "grid: {outline:?}");
+        }
+        [crossed, flagged]
     }
 
-    /// Checks that each engine that takes `outline` finds a crossing
-    /// exactly when testing every pair does: whether one does. O(s²).
-    fn agree_on_crossings(outline: &Polygons) -> bool {
-        let expected = brute(outline);
-        for found in crossings(outline).into_iter().flatten() {
-            assert_eq!(found, expected, "{:?} {:?}", outline.points, outline.ends);
+    #[test]
+    fn agrees_with_the_reference_on_every_contour_of_up_to_five_points() {
+        // On a grid of 3 × 3 points, close together and across the whole
+        // 24.8 range: every fold, spike, repeat, and collinear run that so
+        // few points can make, contours of two and three points among them.
+        for step in [1, 1 << 30] {
+            for n in 0..=5 {
+                for code in 0..9i32.pow(n) {
+                    let point = |k| {
+                        let at = code / 9i32.pow(k) % 9;
+                        [(at % 3 - 1) * step, (at / 3 - 1) * step]
+                    };
+                    check(&polygons(&[(0..n).map(point).collect()]));
+                }
+            }
         }
-        expected
+    }
+
+    #[test]
+    fn agrees_with_the_reference_on_contours_at_the_coordinate_limit() {
+        // One to three contours of three to five points, whose coordinates
+        // are the 24.8 range's ends, the ones beside them, and those about
+        // 0: cross products of up to 2⁶², and others so near 0 that only
+        // exact arithmetic gives their sign.
+        let edge = 1 << 30;
+        let places = [-edge, 1 - edge, -1, 0, 1, edge - 1, edge];
+        let mut random = Random(0x3c6e_f372_fe94_f82b);
+        // Outlines that cross, that wind past one sign, and that are clean.
+        let mut seen = [0; 3];
+        for _ in 0..60_000 {
+            let contours: Vec<Vec<P>> = (0..1 + random.below(3))
+                .map(|_| {
+                    let n = 3 + random.below(3);
+                    let mut place = || places[random.below(7) as usize];
+                    (0..n).map(|_| [place(), place()]).collect()
+                })
+                .collect();
+            let [crossed, flagged] = check(&polygons(&contours));
+            seen[usize::from(!crossed) + usize::from(!flagged)] += 1;
+        }
+        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+    }
+
+    /// Changes one place of `contours`, whose coordinates are even, that
+    /// `random` picks: nothing, a fold back to halfway along an edge, a
+    /// spike out and back, a repeated point and the first one again as the
+    /// last, a point halfway along an edge, or a point moved halfway along
+    /// an edge of the next contour. Half of the changed contours then start
+    /// beside that place, where their closing edge meets it. O(p) for p
+    /// points.
+    fn change(random: &mut Random, contours: &mut [Vec<P>]) {
+        let halfway = |a: P, b: P| [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+        let place = random.below(contours.len() as u64) as usize;
+        let next = contours[(place + 1) % contours.len()].clone();
+        let contour = &mut contours[place];
+        let k = 1 + random.below(contour.len() as u64 - 1) as usize;
+        let [a, b] = [contour[k - 1], contour[k]];
+        match random.below(6) {
+            0 => {}
+            1 => contour.insert(k + 1, halfway(a, b)),
+            2 => {
+                let out = [b[0] + 2 * random.below(9) as i32 + 2, b[1]];
+                contour.splice(k + 1..k + 1, [out, b]);
+            }
+            3 => {
+                contour.insert(k, b);
+                contour.push(contour[0]);
+            }
+            4 => contour.insert(k, halfway(a, b)),
+            _ => {
+                let l = 1 + random.below(next.len() as u64 - 1) as usize;
+                contour[k] = halfway(next[l - 1], next[l]);
+            }
+        }
+        if random.below(2) == 0 {
+            let n = contour.len();
+            contour.rotate_left((k + random.below(4) as usize) % n);
+        }
+    }
+
+    #[test]
+    fn agrees_with_the_reference_either_side_of_each_size_it_turns_at() {
+        // One to four polygons about circles, one in another or anywhere,
+        // with one change, of about as many points as an edge's bit set
+        // takes in one word, in two, and in four, past which the grid
+        // takes over.
+        let mut random = Random(0xbb67_ae85_84ca_a73b);
+        for most in [66, 130, SMALL] {
+            // Outlines of at most `most` points and of more, clean and
+            // flagged.
+            let mut seen = [[0; 2]; 2];
+            for case in 0..1200 {
+                let count = 1 + random.below(4);
+                let total = most as i64 - 4 + random.below(8);
+                let mut contours: Vec<Vec<P>> = (0..count)
+                    .map(|index| {
+                        let n = total * (index + 1) / count - total * index / count;
+                        let (centre, radius) = if case % 2 == 0 {
+                            ([0.0; 2], 400.0 - 90.0 * index as f64)
+                        } else {
+                            let centre = [random.below(900) as f64, random.below(900) as f64];
+                            (centre, 100.0 + random.below(100) as f64)
+                        };
+                        let mut points = wobbly(&mut random, centre, radius, n, 2);
+                        if index % 2 == 1 || random.below(8) == 0 {
+                            points.reverse();
+                        }
+                        points
+                    })
+                    .collect();
+                change(&mut random, &mut contours);
+                let outline = polygons(&contours);
+                let [_, flagged] = check(&outline);
+                let more = rings(&outline).iter().map(Vec::len).sum::<usize>() > most;
+                seen[usize::from(more)][usize::from(flagged)] += 1;
+            }
+            assert!(seen.iter().flatten().all(|&n| n > 50), "{most}: {seen:?}");
+        }
     }
 
     #[test]
@@ -1728,7 +1901,7 @@ mod tests {
                     points
                 })
                 .collect();
-            if agree_on_crossings(&polygons(&contours)) {
+            if check(&polygons(&contours))[0] {
                 met += 1;
             } else {
                 apart += 1;
@@ -1754,55 +1927,13 @@ mod tests {
                     wobbly(&mut random, centre, radius, n, 16)
                 })
                 .collect();
-            if agree_on_crossings(&polygons(&contours)) {
+            if check(&polygons(&contours))[0] {
                 met += 1;
             } else {
                 apart += 1;
             }
         }
         assert!(met > 500 && apart > 500, "{met} {apart}");
-    }
-
-    #[test]
-    fn both_engines_find_crossings_about_the_size_that_divides_them() {
-        // Two or three polygons about circles, of 246 to 266 points and
-        // contours together, so that some fall to each engine: both agree
-        // with testing every pair, and the whole test flags every outline
-        // they find a crossing in.
-        let mut random = Random(0xbb67_ae85_84ca_a73b);
-        let mut sizes = [0; 2];
-        let (mut met, mut apart) = (0, 0);
-        for _ in 0..1500 {
-            let count = 2 + random.below(2);
-            let total = 246 + random.below(21) - count;
-            let contours: Vec<Vec<[i32; 2]>> = (0..count)
-                .map(|index| {
-                    let n = if index + 1 == count {
-                        total - (count - 1) * (total / count)
-                    } else {
-                        total / count
-                    };
-                    let centre = [random.below(300) as f64, random.below(300) as f64];
-                    let radius = 40.0 + random.below(40) as f64;
-                    let mut points = wobbly(&mut random, centre, radius, n, 8);
-                    if random.below(2) == 0 {
-                        points.reverse();
-                    }
-                    points
-                })
-                .collect();
-            let outline = polygons(&contours);
-            sizes[usize::from(outline.points.len() + outline.ends.len() > SMALL)] += 1;
-            let crossed = agree_on_crossings(&outline);
-            if crossed {
-                met += 1;
-                assert!(overlaps(&outline));
-            } else {
-                apart += 1;
-            }
-        }
-        assert!(sizes[0] > 300 && sizes[1] > 300, "{sizes:?}");
-        assert!(met > 300 && apart > 300, "{met} {apart}");
     }
 
     #[test]
@@ -1839,8 +1970,7 @@ mod tests {
                 })
                 .collect();
             let outline = polygons(&contours);
-            let crosses = brute(&outline);
-            let flagged = overlaps(&outline);
+            let [crosses, flagged] = check(&outline);
             if crosses {
                 crossed += 1;
                 assert!(flagged, "a crossing went unseen in {contours:?}");
