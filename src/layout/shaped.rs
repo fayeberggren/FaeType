@@ -50,11 +50,68 @@ pub(super) struct Item {
     /// The index of its style span.
     pub span: usize,
     pub level: u8,
-    /// How far in pixels its glyphs' origin sits above its line's
-    /// baseline ([`baseline_shift`]).
-    pub shift: f32,
+    /// How its paragraph's lines set it ([`ScriptMetrics::on`]).
+    pub setting: Setting,
     /// What shaping gives it ([`Shapes::shape`]).
     pub shaped: Shaped,
+}
+
+/// How an item stands on its lines.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Setting {
+    /// Pixels per font unit.
+    pub scale: f32,
+    /// How far in pixels its glyphs' origin sits above its line's baseline.
+    pub shift: f32,
+    /// The ascent, descent, and line gap of its face in pixels, the ascent
+    /// and descent moved by the shift, which its lines take the largest of.
+    pub metrics: [f32; 3],
+}
+
+/// What a face gives text of one script at one size: zeros and the default
+/// baselines without a face.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ScriptMetrics {
+    /// Pixels per font unit.
+    pub scale: f32,
+    /// Its ascent, descent, and line gap in pixels.
+    pub metrics: [f32; 3],
+    pub baselines: Baselines,
+}
+
+impl ScriptMetrics {
+    /// What `face` gives text of `script` in `style`. O(as for
+    /// [`FaceInstance::baselines`]).
+    pub fn new(face: Option<&FaceInstance>, script: Script, style: &Style) -> ScriptMetrics {
+        face.map_or_else(ScriptMetrics::default, |face| {
+            let size = pixels(style);
+            let scale = size / f32::from(face.face().units_per_em().max(1));
+            let m = face.metrics();
+            ScriptMetrics {
+                scale,
+                metrics: [m.ascender * scale, -m.descender * scale, m.line_gap * scale],
+                baselines: face.baselines(script, size),
+            }
+        })
+    }
+
+    /// Text of it on a line where `table`, its paragraph's baseline table,
+    /// puts its baselines: so that its dominant baseline lies on the table's
+    /// same baseline when both give it, else its alphabetic baseline on the
+    /// table's. O(1).
+    pub fn on(&self, table: &Baselines) -> Setting {
+        let own = &self.baselines;
+        let shift = match (table.get(own.dominant), own.get(own.dominant)) {
+            (Some(line), Some(run)) => line - run,
+            _ => table.alphabetic() - own.alphabetic(),
+        };
+        let [ascent, descent, line_gap] = self.metrics;
+        Setting {
+            scale: self.scale,
+            shift,
+            metrics: [ascent + shift, descent - shift, line_gap],
+        }
+    }
 }
 
 /// A shaping of an item: nothing before it is shaped.
@@ -65,12 +122,6 @@ pub(super) struct Shaped {
     pub run: Option<Arc<ShapedRun>>,
     /// Its clusters in its [`Shapes`], which partition its range in order.
     pub clusters: Range<usize>,
-    /// Pixels per font unit.
-    pub scale: f32,
-    /// The ascent, descent, and line gap of its face in pixels, the ascent
-    /// and descent moved by its item's shift, which its lines take the
-    /// largest of; zeros without a face.
-    pub metrics: [f32; 3],
 }
 
 impl Item {
@@ -96,27 +147,18 @@ impl Item {
         }
     }
 
-    /// Its face's baselines for its script at `style`'s size, the default
-    /// ones without a face. O(as for [`FaceInstance::baselines`]).
-    pub fn baselines(&self, style: &Style) -> Baselines {
-        self.face.as_ref().map_or_else(Baselines::default, |face| {
-            face.baselines(self.script, pixels(style))
-        })
-    }
-
     /// Its glyphs in visual order. O(1).
     pub fn glyphs(&self) -> &[ShapedGlyph] {
         self.shaped.run.as_ref().map_or(&[], |run| &run.glyphs)
     }
 }
 
-/// The baseline table of a paragraph whose items are `items`, in `spans`:
-/// the baselines of its dominant run, its first item with a face and a
-/// script other than Common, Inherited, and Unknown, else its first with
-/// a face, at that item's size, as OpenType's `BASE` defines baselines
-/// relative to one run of one script at one size; the default baselines
-/// without a face. O(items) plus one [`FaceInstance::baselines`].
-pub(super) fn baseline_table(items: &[Item], spans: &[Span]) -> Baselines {
+/// The dominant run of a paragraph whose items are `items`, whose baselines
+/// are its baseline table, as OpenType's `BASE` defines baselines relative to
+/// one run of one script at one size: its first item with a face and a script
+/// other than Common, Inherited, and Unknown, else its first with a face.
+/// O(items).
+pub(super) fn dominant(items: &[Item]) -> Option<&Item> {
     let real = |item: &&Item| {
         !matches!(
             item.script,
@@ -124,24 +166,7 @@ pub(super) fn baseline_table(items: &[Item], spans: &[Span]) -> Baselines {
         )
     };
     let with_face = || items.iter().filter(|item| item.face.is_some());
-    with_face()
-        .find(real)
-        .or_else(|| with_face().next())
-        .map_or_else(Baselines::default, |item| {
-            item.baselines(&spans[item.span].styled.style)
-        })
-}
-
-/// How far in pixels above a line's baseline, where `table`, the
-/// paragraph's baseline table, puts its baselines, the glyph origin of a
-/// run with `own` baselines sits: so that its dominant baseline lies on
-/// the table's same baseline when both give it, else its alphabetic
-/// baseline on the table's. O(1).
-pub(super) fn baseline_shift(table: &Baselines, own: &Baselines) -> f32 {
-    match (table.get(own.dominant), own.get(own.dominant)) {
-        (Some(line), Some(run)) => line - run,
-        _ => table.alphabetic() - own.alphabetic(),
-    }
+    with_face().find(real).or_else(|| with_face().next())
 }
 
 /// What a cluster's characters are, for line breaking.
@@ -325,23 +350,11 @@ impl Shapes {
     }
 
     /// Pushes `item`, whose clusters are those from `first` on, with its
-    /// glyphs `run` at `scale`. O(1).
-    pub fn push_item(
-        &mut self,
-        mut item: Item,
-        first: usize,
-        run: Option<Arc<ShapedRun>>,
-        scale: f32,
-    ) {
-        let metrics = item.face.as_ref().map_or([0.0; 3], |face| {
-            let [ascent, descent, line_gap] = self::metrics(face, scale);
-            [ascent + item.shift, descent - item.shift, line_gap]
-        });
+    /// glyphs `run`. O(1).
+    pub fn push_item(&mut self, mut item: Item, first: usize, run: Option<Arc<ShapedRun>>) {
         item.shaped = Shaped {
             run,
             clusters: first..self.count(),
-            scale,
-            metrics,
         };
         self.items.push(item);
     }
@@ -356,7 +369,6 @@ impl Shapes {
     /// cost.
     pub fn shape(&mut self, cache: &mut ShapeCache, source: &Source, item: Item) {
         let style = &source.spans[item.span].styled.style;
-        let size = pixels(style);
         let first = self.count();
         let Some(face) = &item.face else {
             let mut start = item.range.start;
@@ -366,11 +378,10 @@ impl Shapes {
                     start = at;
                 }
             }
-            return self.push_item(item, first, None, 0.0);
+            return self.push_item(item, first, None);
         };
         if &source.text[item.range.clone()] == "\t" {
-            let scale = size / f32::from(face.face().units_per_em().max(1));
-            return self.push_tab(item, 0.0, scale);
+            return self.push_tab(item, 0.0);
         }
         let run = Run {
             text: source.text,
@@ -378,7 +389,7 @@ impl Shapes {
             script: item.script,
             language: &style.language,
             direction: item.direction(),
-            size: size.round() as u16,
+            size: pixels(style).round() as u16,
         };
         let whole = |feature: &Feature| Feature {
             start: 0,
@@ -387,33 +398,31 @@ impl Shapes {
         };
         let features: Vec<Feature> = style.features.iter().map(whole).collect();
         let run = cache.shape(face, &run, &features);
-        let scale = size / f32::from(run.units_per_em.max(1));
-        self.groups(source, &item, &run.glyphs, scale);
-        self.push_item(item, first, Some(run), scale);
+        self.groups(source, &item, &run.glyphs);
+        self.push_item(item, first, Some(run));
     }
 
-    /// Pushes the tab `item`, which advances `advance` pixels, at `scale`.
-    /// O(1).
-    pub fn push_tab(&mut self, item: Item, advance: f32, scale: f32) {
+    /// Pushes the tab `item`, which advances `advance` pixels. O(1).
+    pub fn push_tab(&mut self, item: Item, advance: f32) {
         let first = self.count();
         self.push(Cluster::blank(item.range.clone(), Kind::Tab), advance);
-        self.push_item(item, first, None, scale);
+        self.push_item(item, first, None);
     }
 
     /// Pushes the ellipsis `item`, shaped as `alone`, over the text it hides:
     /// one cluster, without glyphs when the item has no face. O(1).
     pub fn push_ellipsis(&mut self, item: Item, alone: Option<Alone>) {
         let first = self.count();
-        let (run, scale, advance) = match alone {
-            Some(alone) => (Some(alone.run), alone.scale, alone.advance),
-            None => (None, 0.0, 0.0),
+        let (run, advance) = match alone {
+            Some(alone) => (Some(alone.run), alone.advance),
+            None => (None, 0.0),
         };
         let cluster = Cluster {
             last_glyph: run.as_ref().map_or(0, |run| run.glyphs.len()) as u32,
             ..Cluster::blank(item.range.clone(), Kind::Ellipsis)
         };
         self.push(cluster, advance);
-        self.push_item(item, first, run, scale);
+        self.push_item(item, first, run);
     }
 
     /// Pushes the clusters of `item` of `source`, whose `glyphs`, in visual
@@ -425,13 +434,10 @@ impl Shapes {
     /// such as a conjunct its face does not form; and an item without glyphs
     /// is one cluster without glyphs. O(glyphs + range), plus the ligatures'
     /// carets.
-    fn groups(&mut self, source: &Source, item: &Item, glyphs: &[ShapedGlyph], scale: f32) {
+    fn groups(&mut self, source: &Source, item: &Item, glyphs: &[ShapedGlyph]) {
         let Range { start, end } = item.range;
-        let (count, rtl) = (glyphs.len(), item.rtl());
-        let mut group = Group {
-            scale,
-            ..Group::blank(start..end)
-        };
+        let (count, rtl, scale) = (glyphs.len(), item.rtl(), item.setting.scale);
+        let mut group = Group::blank(start..end);
         // The cluster value of the group's first glyph.
         let mut value = start;
         for i in 0..count {
@@ -456,7 +462,6 @@ impl Shapes {
                 range: from..end,
                 glyphs: g..g + 1,
                 advance,
-                scale,
                 unsafe_before: glyph.unsafe_to_break,
             };
         }
@@ -487,21 +492,15 @@ impl Shapes {
         if inside.all(|&flag| flag & GRAPHEME == 0) {
             self.push(cluster, advance);
         } else {
-            self.parts(
-                source,
-                item,
-                &glyphs[group.glyphs],
-                group.scale,
-                (cluster, advance),
-            );
+            self.parts(source, item, &glyphs[group.glyphs], (cluster, advance));
         }
     }
 
-    /// Pushes `cluster`, of `glyphs` in `item` at `scale` advancing `advance`
-    /// pixels, parted into the grapheme clusters of `source` that it spans:
-    /// the first has the glyphs, and each its part of the advance, from the
-    /// leading side, by the carets of a ligature among them ([`by_carets`]),
-    /// else [`equally`]. A break before any part but the first is unsafe, as
+    /// Pushes `cluster`, of `glyphs` in `item` advancing `advance` pixels,
+    /// parted into the grapheme clusters of `source` that it spans: the first
+    /// has the glyphs, and each its part of the advance, from the leading
+    /// side, by the carets of a ligature among them ([`by_carets`]), else
+    /// [`equally`]. A break before any part but the first is unsafe, as
     /// it draws the characters as themselves. O(cluster) plus
     /// [`ligature_carets`].
     fn parts(
@@ -509,7 +508,6 @@ impl Shapes {
         source: &Source,
         item: &Item,
         glyphs: &[ShapedGlyph],
-        scale: f32,
         (cluster, advance): (Cluster, f32),
     ) {
         let range = cluster.range();
@@ -524,7 +522,7 @@ impl Shapes {
         // More carets than there are places between the characters fit no
         // parts.
         let most = source.text[range].chars().count() - 1;
-        let carets = ligature_carets(item, glyphs, most, ppem, scale, advance);
+        let carets = ligature_carets(item, glyphs, most, ppem, advance);
         let ends = carets
             .and_then(|carets| by_carets(&texts, &carets, advance))
             .unwrap_or_else(|| equally(&texts, advance));
@@ -552,9 +550,8 @@ impl Shapes {
 struct Group {
     range: Range<usize>,
     glyphs: Range<usize>,
-    /// Their advance in pixels, at `scale` pixels per font unit.
+    /// Their advance in pixels.
     advance: f32,
-    scale: f32,
     unsafe_before: bool,
 }
 
@@ -565,17 +562,9 @@ impl Group {
             range,
             glyphs: 0..0,
             advance: 0.0,
-            scale: 0.0,
             unsafe_before: false,
         }
     }
-}
-
-/// The ascent, descent, and line gap of `face` at `scale` pixels per
-/// font unit. O(1).
-pub(super) fn metrics(face: &FaceInstance, scale: f32) -> [f32; 3] {
-    let m = face.metrics();
-    [m.ascender * scale, -m.descender * scale, m.line_gap * scale]
 }
 
 /// The parts of a pixel cluster advances and line heights are multiples of.
@@ -601,8 +590,6 @@ pub(super) fn pixels(style: &Style) -> f32 {
 /// A text shaped apart from any paragraph.
 pub(super) struct Alone {
     pub run: Arc<ShapedRun>,
-    /// Pixels per font unit.
-    pub scale: f32,
     /// Its advance in pixels, on the grid ([`on_grid`]).
     pub advance: f32,
 }
@@ -631,7 +618,6 @@ pub(super) fn shape_alone(
     let advance: f32 = run.glyphs.iter().map(|g| g.x_advance as f32).sum();
     Alone {
         run,
-        scale,
         advance: on_grid(advance * scale),
     }
 }
@@ -772,7 +758,7 @@ fn equally(texts: &[&str], advance: f32) -> Vec<f32> {
 
 /// The carets that `GDEF` gives the first ligature with up to `most` of them
 /// among `glyphs`, one cluster's of `item` with an advance of `advance`
-/// pixels at `scale` and `ppem`, in pixels from the cluster's leading side,
+/// pixels at `ppem`, in pixels from the cluster's leading side,
 /// in the font's order from there. O(g × log l + c × r) for g glyphs, l
 /// ligatures with carets, c carets, up to `most`, and r regions of a caret's
 /// variation delta set, as [`Gdef::lig_carets`].
@@ -781,11 +767,10 @@ fn ligature_carets(
     glyphs: &[ShapedGlyph],
     most: usize,
     ppem: u16,
-    scale: f32,
     advance: f32,
 ) -> Option<Vec<f32>> {
     let instance = item.face.as_ref()?;
-    let face = instance.face();
+    let (face, scale) = (instance.face(), item.setting.scale);
     let range = face.layout().gdef.clone()?;
     let gdef = Gdef::parse(face.font().data().get(range)?).ok()?;
     let mut pen = 0.0;
@@ -819,16 +804,6 @@ mod tests {
         let [mono, ..] = test_fonts::bundled();
         let face = FaceInstance::new(mono, &[]);
         let text = "x ab\ncd";
-        let item = |range, level| Item {
-            range,
-            face: Some(face.clone()),
-            script: Script::Latin,
-            presentation: Presentation::Text,
-            span: 0,
-            level,
-            shift: 0.0,
-            shaped: Shaped::default(),
-        };
         let style = Style {
             faces: Faces::Chain(vec![face.clone()]),
             size: 20.0,
@@ -836,6 +811,17 @@ mod tests {
             language: String::new(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),
+        };
+        let metrics = ScriptMetrics::new(Some(&face), Script::Latin, &style);
+        let item = |range, level| Item {
+            range,
+            face: Some(face.clone()),
+            script: Script::Latin,
+            presentation: Presentation::Text,
+            span: 0,
+            level,
+            setting: metrics.on(&metrics.baselines),
+            shaped: Shaped::default(),
         };
         let source = Source {
             text,

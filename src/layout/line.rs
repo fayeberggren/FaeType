@@ -77,8 +77,8 @@ impl<'a> GlyphRun<'a> {
     pub fn glyphs(&self) -> impl Iterator<Item = Glyph> + use<'a> {
         let (placed, start) = (self.placed, self.start);
         let item = placed.item();
-        let (glyphs, scale) = (item.glyphs(), item.shaped.scale);
-        let baseline = self.baseline - item.shift;
+        let (glyphs, scale) = (item.glyphs(), item.setting.scale);
+        let baseline = self.baseline - item.setting.shift;
         // Where a ligature starts whose parts, right to left, come before
         // the first, which has its glyphs.
         let mut ligature = None;
@@ -377,7 +377,7 @@ pub struct Line<'a> {
 impl<'a> Line<'a> {
     /// The line `row` of `paragraph`, which starts at byte offset `start` of
     /// the text and `above` pixels down in `layout`. O(1), plus
-    /// [`Paragraph::empty_baselines`] for an empty line.
+    /// [`Paragraph::after`] for an empty line.
     pub(super) fn new(
         layout: &ParagraphLayout,
         paragraph: &'a Paragraph,
@@ -395,7 +395,7 @@ impl<'a> Line<'a> {
             descent,
             line_gap,
             baselines: if row.range.is_empty() {
-                paragraph.empty_baselines()
+                paragraph.after().baselines
             } else {
                 paragraph.baselines
             },
@@ -582,7 +582,7 @@ pub(super) fn place(
     } = context.paragraph;
     let shapes = |piece: &Piece| piece.shapes(&context.paragraph.shapes, context.cut);
     let metrics = pieces.iter().fold([0.0f32; 3], |max, piece| {
-        let m = shapes(piece).items[piece.item].shaped.metrics;
+        let m = shapes(piece).items[piece.item].setting.metrics;
         [max[0].max(m[0]), max[1].max(m[1]), max[2].max(m[2])]
     });
 

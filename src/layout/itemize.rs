@@ -39,7 +39,7 @@ use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script};
 
 use super::breaking::{GRAPHEME, MANDATORY};
 use super::faces::{Resolver, Span, StyleFaces, Styled};
-use super::shaped::{Item, Shaped, is_break};
+use super::shaped::{Item, ScriptMetrics, Setting, Shaped, is_break};
 
 /// U+FE0E VARIATION SELECTOR-15, the text presentation selector.
 const VS15: char = '\u{FE0E}';
@@ -270,15 +270,26 @@ fn face_of(
 type Found<'a> = HashMap<&'a str, (Option<FaceInstance>, Presentation), Seed>;
 
 /// Itemises the paragraphs of a text, and keeps what it found for their
-/// clusters: by the address of their style's faces, which its spans keep
-/// meanwhile, and their script.
+/// clusters, by the address of their style's faces and their script, and what
+/// their faces give their items, by the address of their style and their
+/// script. The text's spans keep both addresses meanwhile.
 #[derive(Default)]
 pub(super) struct Itemizer<'a> {
     resolver: Resolver,
     found: HashMap<(*const StyleFaces, Script), Found<'a>, Seed>,
+    metrics: HashMap<(*const Styled, Script, Option<FaceInstance>), ScriptMetrics, Seed>,
 }
 
 impl<'a> Itemizer<'a> {
+    /// What the face of `item`, whose style is `styled`, gives it. O(1) after
+    /// the first item of its style, script, and face, which costs
+    /// [`ScriptMetrics::new`].
+    pub fn metrics(&mut self, item: &Item, styled: &Styled) -> ScriptMetrics {
+        let new = || ScriptMetrics::new(item.face.as_ref(), item.script, &styled.style);
+        let key = (std::ptr::from_ref(styled), item.script, item.face.clone());
+        *self.metrics.entry(key).or_insert_with(new)
+    }
+
     /// The items of the bidi paragraph `text` in `spans`, whose characters have
     /// `levels` and which has the break `flags`: its grapheme clusters, each
     /// whole at its first character's level and in its span, joined while they
@@ -299,7 +310,9 @@ impl<'a> Itemizer<'a> {
         levels: &[u8],
         flags: &[u8],
     ) -> Vec<Item> {
-        let Itemizer { resolver, found } = self;
+        let Itemizer {
+            resolver, found, ..
+        } = self;
         let own = |c: char| {
             let script = props::get(c).script;
             let none = matches!(script, Script::Common | Script::Inherited | Script::Unknown);
@@ -380,7 +393,7 @@ impl<'a> Itemizer<'a> {
                         presentation: *presentation,
                         span: first,
                         level,
-                        shift: 0.0,
+                        setting: Setting::default(),
                         shaped: Shaped::default(),
                     });
                 }

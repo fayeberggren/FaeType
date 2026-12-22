@@ -14,7 +14,7 @@ use super::breaking::{self, Breaker, GRAPHEME, Reach};
 use super::faces::Span;
 use super::itemize::Itemizer;
 use super::line::{self, Row, Segment};
-use super::shaped::{Shapes, Source, baseline_shift, baseline_table, is_break, metrics, pixels};
+use super::shaped::{Item, ScriptMetrics, Shapes, Source, dominant, is_break};
 use super::tabs::TabStops;
 use super::tree::Extent;
 
@@ -36,7 +36,7 @@ pub(super) struct Paragraph {
     /// Its items and their clusters, and what breaking reads of them.
     pub shapes: Shapes,
     pub reach: Reach,
-    /// Its baseline table ([`baseline_table`]).
+    /// Its baseline table, the baselines of its [`dominant`] run.
     pub baselines: Baselines,
     /// The pieces its lines shape again, their tabs, and an ellipsis.
     pub cut: Shapes,
@@ -120,7 +120,9 @@ impl Paragraph {
         let mut languages = styling.map(|span| &span.styled.style.language);
         let flags = breaking::flags(text, languages.all(|tag| chinese_or_japanese(tag)));
         let items = itemizer.items(text, &spans, &bidi.levels, &flags);
-        let baselines = baseline_table(&items, &spans);
+        let mut metrics = |item: &Item| itemizer.metrics(item, &spans[item.span].styled);
+        let baselines =
+            dominant(&items).map_or_else(Baselines::default, |item| metrics(item).baselines);
         let source = Source {
             text,
             spans: &spans,
@@ -130,8 +132,7 @@ impl Paragraph {
         let graphemes = flags.iter().filter(|&&flag| flag & GRAPHEME != 0).count();
         let mut shapes = Shapes::with_capacity(graphemes - 1);
         for mut item in items {
-            let own = item.baselines(&spans[item.span].styled.style);
-            item.shift = baseline_shift(&baselines, &own);
+            item.setting = metrics(&item).on(&baselines);
             shapes.shape(cache, &source, item);
         }
         Paragraph {
@@ -206,33 +207,21 @@ impl Paragraph {
         }
         let ended = self.text.chars().next_back().is_none_or(is_break);
         if after == 0 && ended && !truncated && rows.len() < limit {
-            rows.push(Row::empty(len, self.empty_metrics(), top, segments.len()));
+            rows.push(Row::empty(len, self.after().metrics, top, segments.len()));
         }
         (self.cut, self.segments, self.rows) = (cut, segments, rows);
         truncated
     }
 
-    /// The metrics of an empty line after its text: those of the first face
-    /// of its last span. O(1).
-    fn empty_metrics(&self) -> [f32; 3] {
-        let span = self.spans.last();
-        let face = span.and_then(|span| Some((span, span.styled.faces.first.as_ref()?)));
-        face.map_or([0.0; 3], |(span, face)| {
-            let size = pixels(&span.styled.style);
-            metrics(face, size / f32::from(face.face().units_per_em().max(1)))
-        })
-    }
-
-    /// The baseline table of an empty line after its text, which no items
-    /// give: the baselines, in Common script, of the face
-    /// [`Paragraph::empty_metrics`] takes. O(1) plus one
-    /// [`FaceInstance::baselines`](crate::face::FaceInstance::baselines).
-    pub fn empty_baselines(&self) -> Baselines {
-        let span = self.spans.last();
-        let face = span.and_then(|span| Some((span, span.styled.faces.first.as_ref()?)));
-        face.map_or_else(Baselines::default, |(span, face)| {
-            face.baselines(Script::Common, pixels(&span.styled.style))
-        })
+    /// What the first face of its last span gives an empty line after its text,
+    /// which has no items, in Common script. O(as for [`ScriptMetrics::new`]).
+    pub fn after(&self) -> ScriptMetrics {
+        self.spans
+            .last()
+            .map_or_else(ScriptMetrics::default, |span| {
+                let styled = &span.styled;
+                ScriptMetrics::new(styled.faces.first.as_ref(), Script::Common, &styled.style)
+            })
     }
 
     /// What it adds to the layout. O(lines).

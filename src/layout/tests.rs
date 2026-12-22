@@ -5,7 +5,7 @@
 use std::fmt::Debug;
 
 use super::breaking::{Breaker, Broken, Piece, Reach};
-use super::shaped::{Cluster, Item, Kind, Shaped, Shapes, is_break};
+use super::shaped::{Cluster, Item, Kind, Setting, Shaped, Shapes, is_break};
 use super::*;
 use crate::face::FaceInstance;
 use crate::shape::ShapedRun;
@@ -691,10 +691,10 @@ fn push_faceless(
         presentation: Presentation::Text,
         span: 0,
         level,
-        shift: 0.0,
+        setting: Setting::default(),
         shaped: Shaped::default(),
     };
-    shapes.push_item(item, first, None, 0.0);
+    shapes.push_item(item, first, None);
 }
 
 /// The lines, `width` wide, of `text`, whose clusters are its characters,
@@ -2250,7 +2250,7 @@ fn hits_and_carets_are_those_a_walk_over_the_line_finds() {
                 shapes.push(cluster.clone(), random.of(&advances));
             }
             let part = item.part(item.range.clone());
-            shapes.push_item(part, first, None, item.shaped.scale);
+            shapes.push_item(part, first, None);
         }
         paragraph.reach = Reach::new(&shapes, &breaking::flags(text, false));
         paragraph.shapes = shapes;

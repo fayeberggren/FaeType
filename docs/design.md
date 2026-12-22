@@ -1174,7 +1174,8 @@ A line's ascent and descent are those of its pieces' faces, each moved by its
 item's shift, as CSS Inline 3 (5.3) adjusts them for the dominant baseline's
 offset. The line's baseline is where the dominant run's origins sit, and the
 line records the table (`Line::baselines`). This takes O(items) per paragraph,
-plus one `FaceInstance::baselines` per item.
+plus one `FaceInstance::baselines` for each style, script, and face that an edit
+lays out.
 
 **Cost.** A line holds a range of its paragraph's segments, each a range of a
 shaping placed by its left edge. The position of a cluster or glyph is worked

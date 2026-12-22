@@ -29,7 +29,7 @@ pub(super) use crate::unicode::segment::{BREAK, GRAPHEME, MANDATORY};
 use super::itemize::Presentation;
 use super::paragraph::{Measure, Paragraph};
 use super::shaped::{
-    Alone, Cluster, Item, Kind, Shaped, Shapes, Source, baseline_shift, is_space, shape_alone,
+    Alone, Cluster, Item, Kind, ScriptMetrics, Shaped, Shapes, Source, is_space, shape_alone,
 };
 use super::tabs::TabStops;
 
@@ -493,21 +493,20 @@ impl<'a> Breaker<'a> {
         let span = &self.source.spans;
         let span = span.partition_point(|span| span.end <= start);
         let styled = &self.source.spans[span].styled;
+        let ellipsis = styled.faces.ellipsis.as_ref();
         let mut item = Item {
             range: start..end,
-            face: styled.faces.ellipsis.clone(),
+            face: ellipsis.cloned(),
             script: Script::Common,
             presentation: Presentation::Text,
             span,
             level: self.source.level,
-            shift: 0.0,
+            setting: ScriptMetrics::new(ellipsis, Script::Common, &styled.style).on(table),
             shaped: Shaped::default(),
         };
-        item.shift = baseline_shift(table, &item.baselines(&styled.style));
-        let face = item.face.as_ref();
         let direction = item.direction();
-        let alone: Option<Alone> =
-            face.map(|face| shape_alone(self.cache, face, &styled.style, "\u{2026}", direction));
+        let alone: Option<Alone> = ellipsis
+            .map(|face| shape_alone(self.cache, face, &styled.style, "\u{2026}", direction));
         let mark = alone.as_ref().map_or(0.0, |alone| f64::from(alone.advance));
         let ends = self.ends(first);
         let shown = self.last_fitting(&ends, At::Ellipsis(mark), out);
@@ -550,8 +549,8 @@ impl<'a> Breaker<'a> {
             let item = &items[index];
             let to = item.shaped.clusters.end.min(next);
             let piece = if self.cluster(from).kind == Kind::Tab {
-                let (tab, scale) = (item.part(item.range.clone()), item.shaped.scale);
-                self.cut.push_tab(tab, self.tabs.advance(x), scale);
+                let tab = item.part(item.range.clone());
+                self.cut.push_tab(tab, self.tabs.advance(x));
                 Piece::last(self.cut)
             } else if self.cuts(from, to) {
                 let range = self.cluster(from).range().start..self.cluster(to - 1).range().end;
