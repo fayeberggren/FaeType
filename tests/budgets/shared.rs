@@ -12,9 +12,10 @@ use faetype::shared::{FaceFile, SharedCache};
 
 use crate::TempDir;
 use crate::common::number;
-use crate::counter::{Counter, Measured, Recorder};
+use crate::counter::Counter;
 use crate::face;
 use crate::outlines::ATLAS_FACE;
+use crate::samples::{Measured, Recorder};
 use crate::text::LATIN;
 
 /// The readers, each mapping the strike anew with its own hash seed.

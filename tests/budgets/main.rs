@@ -27,11 +27,13 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../common/counter.rs"]
 mod counter;
 #[cfg(target_os = "linux")]
 mod discovery;
 mod outlines;
 mod raster;
+mod samples;
 #[cfg(target_os = "linux")]
 mod shared;
 mod text;
@@ -46,7 +48,8 @@ use faetype::face::Face;
 use faetype::simd::Kernel;
 
 use common::number;
-use counter::{Counter, Measured};
+use counter::Counter;
+use samples::Measured;
 
 /// How far a P99 may pass its budget-file value, Fæheimr's 2 %, or
 /// [`FLOOR`] where that is more: built in the release profile's one

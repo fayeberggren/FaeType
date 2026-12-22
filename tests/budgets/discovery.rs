@@ -19,7 +19,8 @@ use faetype::discovery::{CacheState, Environment, FontCollection, Options};
 
 use crate::TempDir;
 use crate::common::number;
-use crate::counter::{Counter, Measured, Recorder};
+use crate::counter::Counter;
+use crate::samples::{Measured, Recorder};
 
 /// The font files the rows scan, one path relative to `target/data` per
 /// line.

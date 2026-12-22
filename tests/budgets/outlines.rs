@@ -10,8 +10,9 @@ use faetype::outline::IDENTITY;
 use faetype::tables::{Tag, glyf, i16_at, metrics, u16_at};
 
 use crate::common::number;
-use crate::counter::{Counter, Measured, Recorder};
+use crate::counter::Counter;
 use crate::face;
+use crate::samples::{Measured, Recorder};
 use crate::text::LATIN;
 
 const REPETITIONS: usize = 10;

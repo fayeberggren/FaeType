@@ -15,8 +15,9 @@ use faetype::unicode::props::Script;
 use faetype::unicode::segment::graphemes;
 
 use crate::common::number;
-use crate::counter::{Counter, Measured, Recorder};
+use crate::counter::Counter;
 use crate::face;
+use crate::samples::{Measured, Recorder};
 
 /// English sentences full of the `liga` ligatures (fi, fl, ff, ffi, ffl)
 /// and kerning pairs (AV, To, Wa, Ye, …).

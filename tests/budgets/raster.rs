@@ -16,9 +16,10 @@ use faetype::strips::{TILE, Tiling};
 use faetype::stroke::{self, Cap, Join, StrokeStyle};
 
 use crate::common::number;
-use crate::counter::{Counter, Measured, Recorder};
+use crate::counter::Counter;
 use crate::face;
 use crate::outlines::{glyph_count, latin_glyphs};
+use crate::samples::{Measured, Recorder};
 use crate::text::LATIN;
 
 const REPETITIONS: usize = 10;
