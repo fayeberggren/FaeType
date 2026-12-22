@@ -1441,8 +1441,11 @@ impl FaceInstance {
     /// `glyf` glyph at the default location, its header's bounds with
     /// `hmtx`'s left side bearing; otherwise the bounds of its outline's
     /// points but the start of a contour that draws nothing, rounded, the
-    /// load going into the face's [`Meter::Raster`] strain; zero for an
-    /// empty glyph, `None` when the outline fails or a hostile face would
+    /// load going into the face's [`Meter::Raster`] strain. A glyph flat in
+    /// one axis, as a line is, has a bearing and size of zero there, and a
+    /// varied `glyf` glyph then in the other too; an empty glyph has zero in
+    /// both. A flat part of an accented CFF glyph counts, where HarfBuzz
+    /// leaves it out. `None` when the outline fails or a hostile face would
     /// load it. O(the outline's points).
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
         let face = &self.0.face;
@@ -1501,16 +1504,20 @@ impl FaceInstance {
             return None;
         }
         let [x0, y0, x1, y1] = bounds;
-        if x0 >= x1 || y0 >= y1 {
+        let (wide, high) = (x0 < x1, y0 < y1);
+        if matches!(face.outlines, Outlines::Glyf { .. }) && !(wide && high) {
             return Some(Extents::default());
         }
-        let (left, top) = (round(x0) as i32, round(y1) as i32);
-        Some(Extents {
-            x_bearing: left,
-            y_bearing: top,
-            width: round(x1) as i32 - left,
-            height: round(y0) as i32 - top,
-        })
+        let mut extents = Extents::default();
+        if wide {
+            extents.x_bearing = round(x0) as i32;
+            extents.width = round(x1) as i32 - extents.x_bearing;
+        }
+        if high {
+            extents.y_bearing = round(y1) as i32;
+            extents.height = round(y0) as i32 - extents.y_bearing;
+        }
+        Some(extents)
     }
 
     /// Flattens `glyph` under `transform`, from font units to device
@@ -2108,6 +2115,24 @@ mod tests {
         assert_eq!(extents(&face, 1), [10, 60, 30, -40]);
         assert_eq!(extents(&face, 2), [110, 160, 30, -40]);
         assert_eq!(extents(&face, 3), [0; 4]);
+    }
+
+    #[test]
+    fn extents_of_a_flat_glyph_keep_its_other_axis_but_in_varied_glyf() {
+        let n = |v: i32| (v + 139) as u8;
+        // From (10, 20), lines right by 100 and up by 100.
+        let face = instance(cff_font(&[
+            vec![14],
+            vec![n(10), n(20), 21, n(100), n(0), 5, 14],
+            vec![n(10), n(20), 21, n(0), n(100), 5, 14],
+        ]));
+        assert_eq!(extents(&face, 1), [10, 0, 100, 0]);
+        assert_eq!(extents(&face, 2), [0, 120, 0, -100]);
+        let line = simple_glyph(&[vec![(10, 20, true), (110, 20, true)]], false);
+        let data = font_with(&[vec![], line], vec![(b"fvar", wght_fvar())]);
+        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+        let face = FaceInstance::new(face, &[(Tag::new(b"wght"), 900.0)]);
+        assert_eq!(extents(&face, 1), [0; 4]);
     }
 
     #[test]
