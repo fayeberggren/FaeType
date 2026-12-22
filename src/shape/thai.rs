@@ -9,7 +9,7 @@
 
 use crate::unicode::props::GeneralCategory;
 
-use super::buffer::{Buffer, uflag};
+use super::buffer::{Buffer, LastCluster, uflag};
 
 /// Whether `u` is Thai or Lao SARA AM.
 fn is_sara_am(u: u32) -> bool {
@@ -39,40 +39,68 @@ fn is_above_base_mark(u: u32) -> bool {
 /// NIKHAHIT is a mark of combining class 0, and the clusters it crosses,
 /// or else the preceding glyph's, merge with the SARA AM's. O(n): a mark
 /// is passed over by one SARA AM at most, since the SARA AA after it
-/// stops the next.
+/// stops the next, and a cluster's glyphs take it once.
 pub fn preprocess(buffer: &mut Buffer) {
     if !buffer.info.iter().any(|info| is_sara_am(info.codepoint)) {
         return;
     }
     buffer.clear_output();
+    let mut last = LastCluster::default();
     while buffer.idx < buffer.len() && buffer.successful {
-        let sara_am = *buffer.cur();
-        if !is_sara_am(sara_am.codepoint) {
+        let info = *buffer.cur();
+        if !is_sara_am(info.codepoint) {
             buffer.next_glyph();
+            let at = buffer.out_len - 1;
+            last.push(buffer.out_info_mut(), at, info.cluster);
             continue;
         }
-        let mut nikhahit = sara_am;
-        nikhahit.codepoint = sara_am.codepoint + 0x1A;
+        let mut nikhahit = info;
+        nikhahit.codepoint = info.codepoint + 0x1A;
         nikhahit.category = GeneralCategory::Mn;
         nikhahit.uflags |= uflag::CONTINUATION;
-        if !buffer.output_info(nikhahit) || !buffer.replace_chars(1, &[sara_am.codepoint - 1]) {
+        if !buffer.output_info(nikhahit) || !buffer.replace_chars(1, &[info.codepoint - 1]) {
             break;
         }
         // The output ends with the NIKHAHIT at `at` and the SARA AA.
         let at = buffer.out_len - 2;
+        if at == 0 {
+            last.push(buffer.out_info_mut(), 0, info.cluster);
+            continue;
+        }
         let marks = buffer.out_info()[..at]
             .iter()
             .rev()
             .take_while(|info| is_above_base_mark(info.codepoint))
             .count();
-        if marks > 0 {
-            buffer.merge_out_clusters(at - marks, at + 2);
-            buffer.out_info_mut()[at - marks..=at].rotate_right(1);
-        } else if at > 0 {
-            buffer.merge_out_clusters(at - 1, at + 2);
-        }
+        merge(buffer, &mut last, at - marks.max(1), info.cluster);
+        buffer.out_info_mut()[at - marks..=at].rotate_right(1);
     }
+    last.write(buffer.out_info_mut());
     buffer.sync();
+}
+
+/// Merges the output from `start`, the marks before a SARA AM of `cluster`
+/// or else the glyph before it, which lie in the last cluster before it as
+/// graphemes form them, to the output's end, with the charge of
+/// [`Buffer::merge_out_clusters`]. O(1), besides the input glyphs left of
+/// the SARA AM's cluster.
+fn merge(buffer: &mut Buffer, last: &mut LastCluster, start: usize, cluster: u32) {
+    let (idx, end) = (buffer.idx, buffer.out_len);
+    let merged = cluster.min(last.cluster);
+    // A merge that lowers the last cluster takes all of its glyphs.
+    let start = if merged < last.cluster {
+        last.start
+    } else {
+        start
+    };
+    let left = (buffer.info[idx..].iter())
+        .take_while(|info| info.cluster == cluster)
+        .count();
+    for info in &mut buffer.info[idx..idx + left] {
+        Buffer::set_cluster(info, merged, 0);
+    }
+    buffer.charge(end - start + left);
+    last.lower(buffer.out_info(), end, merged, 0);
 }
 
 #[cfg(test)]

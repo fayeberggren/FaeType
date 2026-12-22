@@ -269,6 +269,55 @@ impl Direction {
     }
 }
 
+/// The last cluster of glyphs written one after another, as merges lower
+/// it: its glyphs take the cluster once, when it ends, so the merges of n
+/// glyphs whose clusters descend, as in a right-to-left run of a
+/// left-to-right script, take O(n) and not O(n²).
+#[derive(Default)]
+pub struct LastCluster {
+    /// Its first glyph.
+    pub start: usize,
+    pub cluster: u32,
+    /// The glyphs yet to take the cluster, and the glyph flags they take
+    /// with it.
+    merged: std::ops::Range<usize>,
+    mask: u32,
+}
+
+impl LastCluster {
+    /// Adds glyph `at` of `infos`, the next written, of `cluster`: a
+    /// cluster of its own, which ends the last, when that is another. O(1)
+    /// amortised over the glyphs.
+    pub fn push(&mut self, infos: &mut [GlyphInfo], at: usize, cluster: u32) {
+        if at == 0 || cluster != self.cluster {
+            self.write(infos);
+            self.start = at;
+            self.cluster = cluster;
+        }
+    }
+
+    /// Merges the glyphs up to `end` of `infos`, the last cluster's and
+    /// any written after it, into `cluster`, which is no higher than the
+    /// last: those it changes are to take the glyph flags of `mask`. O(1),
+    /// besides the glyphs of a cluster before it that it joins.
+    pub fn lower(&mut self, infos: &[GlyphInfo], end: usize, cluster: u32, mask: u32) {
+        self.merged = self.start..end;
+        self.cluster = cluster;
+        self.mask = mask;
+        while self.start > 0 && infos[self.start - 1].cluster == cluster {
+            self.start -= 1;
+        }
+    }
+
+    /// Gives the last cluster's glyphs in `infos` what they are yet to
+    /// take, as whoever writes them does at the end. O(those glyphs).
+    pub fn write(&mut self, infos: &mut [GlyphInfo]) {
+        for info in &mut infos[std::mem::take(&mut self.merged)] {
+            Buffer::set_cluster(info, self.cluster, self.mask);
+        }
+    }
+}
+
 /// The glyphs being shaped.
 #[derive(Debug, Default)]
 pub struct Buffer {
@@ -629,7 +678,7 @@ impl Buffer {
 
     /// Gives `info` `cluster`, clearing its glyph flags when the cluster
     /// changes and taking those of `mask`.
-    fn set_cluster(info: &mut GlyphInfo, cluster: u32, mask: u32) {
+    pub(super) fn set_cluster(info: &mut GlyphInfo, cluster: u32, mask: u32) {
         if info.cluster != cluster {
             info.mask = (info.mask & !GLYPH_FLAGS) | (mask & GLYPH_FLAGS);
         }
@@ -638,7 +687,9 @@ impl Buffer {
 
     /// Merges the clusters of input glyphs `start..end`, extended over
     /// the glyphs that share their first and last clusters, and into the
-    /// output when the range starts at `idx`. O(range).
+    /// output when the range starts at `idx`. O(the glyphs so covered), all
+    /// charged, so that merges that each reach back over the last take
+    /// O(n²) for n glyphs, up to the budget, as in HarfBuzz.
     pub fn merge_clusters(&mut self, start: usize, end: usize) {
         if end.saturating_sub(start) < 2 || !self.successful {
             return;
@@ -676,7 +727,7 @@ impl Buffer {
 
     /// Merges the clusters of output glyphs `start..end`, extended as
     /// [`Buffer::merge_clusters`] extends, and into the input when the
-    /// range ends the output. O(range).
+    /// range ends the output. O(the glyphs so covered), charged as there.
     pub fn merge_out_clusters(&mut self, start: usize, end: usize) {
         if end.saturating_sub(start) < 2 || !self.successful {
             return;
@@ -744,26 +795,23 @@ impl Buffer {
     }
 
     /// Deletes the glyphs `filter` selects, in place with their positions,
-    /// merging clusters as [`Buffer::delete_glyph`] does. O(n).
+    /// merging clusters as [`Buffer::delete_glyph`] does and charging the
+    /// glyphs of each merge. O(n) for clusters in order, as shaping keeps
+    /// them.
     pub fn delete_glyphs_inplace(&mut self, filter: impl Fn(&GlyphInfo) -> bool) {
         let count = self.len();
         let mut j = 0;
+        let mut last = LastCluster::default();
         for i in 0..count {
+            let cluster = self.info[i].cluster;
             if filter(&self.info[i]) {
-                let cluster = self.info[i].cluster;
                 if i + 1 < count && cluster == self.info[i + 1].cluster {
                     continue;
                 }
                 if j > 0 {
-                    if cluster < self.info[j - 1].cluster && self.successful {
-                        let mask = self.info[i].mask;
-                        let old = self.info[j - 1].cluster;
-                        let mut k = j;
-                        while k > 0 && self.info[k - 1].cluster == old {
-                            Self::set_cluster(&mut self.info[k - 1], cluster, mask);
-                            k -= 1;
-                        }
-                        self.charge(j - k);
+                    if cluster < last.cluster && self.successful {
+                        self.charge(j - last.start);
+                        last.lower(&self.info, j, cluster, self.info[i].mask);
                     }
                     continue;
                 }
@@ -789,8 +837,10 @@ impl Buffer {
                     self.pos[j] = self.pos[i];
                 }
             }
+            last.push(&mut self.info, j, cluster);
             j += 1;
         }
+        last.write(&mut self.info);
         self.info.truncate(j);
         if !self.pos.is_empty() {
             self.pos.truncate(j);
