@@ -1269,50 +1269,51 @@ pub(super) fn round_pack_f64x2_sse2(p: [f64; 2]) -> u64 {
     }
 }
 
+/// The numbers of 8 one-byte CFF operands (`32..=246` -> `-107..=107`) as
+/// signed bytes, and the count (`0..=8`) before the first byte that is
+/// none. O(1).
+#[cfg(any(test, target_feature = "sse4.2"))]
+#[inline]
+#[target_feature(enable = "sse4.2")]
+fn cff_numbers(src: &[u8; 8]) -> (__m128i, usize) {
+    // SAFETY: `src` holds 8 readable bytes.
+    let bytes = unsafe { _mm_loadl_epi64(src.as_ptr().cast()) };
+    // Moved up by 96, operands are the signed bytes below 87, and the zeros
+    // above the 8 bytes are not, which ends the run there.
+    let moved = _mm_add_epi8(bytes, _mm_set1_epi8(96));
+    let operands = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_set1_epi8(87), moved));
+    // Moved down by 139, which is up by 117.
+    let numbers = _mm_add_epi8(bytes, _mm_set1_epi8(117));
+    (numbers, (!operands).trailing_zeros() as usize)
+}
+
 /// Decodes up to 8 consecutive one-byte CFF/CFF2 integers (`32..=246` ->
-/// `-107..=107`) from `src` into `dst` in one AVX2 vector step, returning
-/// the count (`0..=8`) before the first non-1-byte byte. Writes all 8 lanes
-/// of `dst`. O(1).
+/// `-107..=107`) from `src` into `dst`, 8 at once, returning the count
+/// (`0..=8`) before the first non-1-byte byte. Writes all 8 lanes of `dst`.
+/// O(1).
 #[cfg(any(test, target_feature = "avx2"))]
 #[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn cff_decode_1b_8_avx2(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
-    // SAFETY: `src` holds 8 readable bytes and `dst` 8 writable `f32`s.
-    unsafe {
-        let bytes = _mm_loadl_epi64(src.as_ptr().cast());
-        let ints = _mm256_add_epi32(_mm256_cvtepu8_epi32(bytes), _mm256_set1_epi32(-139));
-        let bad = _mm256_cmpgt_epi32(_mm256_abs_epi32(ints), _mm256_set1_epi32(107));
-        let mask = (_mm256_movemask_ps(_mm256_castsi256_ps(bad)) as u32) | 0x100;
-        _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_cvtepi32_ps(ints));
-        mask.trailing_zeros() as usize
-    }
+    let (numbers, count) = cff_numbers(src);
+    let values = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(numbers));
+    // SAFETY: `dst` holds 8 writable `f32`s.
+    unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), values) };
+    count
 }
 
-/// Decodes up to 8 consecutive one-byte CFF/CFF2 integers (`32..=246` ->
-/// `-107..=107`) from `src` into `dst` using 4-wide SSE4.2 steps, returning
-/// the count (`0..=8`) before the first non-1-byte byte. May write past the
-/// returned count within `dst`. O(1).
+/// [`cff_decode_1b_8_avx2`], 4 numbers at once. O(1).
 #[cfg(any(test, target_feature = "sse4.2"))]
 #[inline]
 #[target_feature(enable = "sse4.2")]
 pub(super) fn cff_decode_1b_8_sse42(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
-    // SAFETY: `src` holds 8 readable bytes and `dst` 8 writable `f32`s.
+    let (numbers, count) = cff_numbers(src);
+    let low = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(numbers));
+    let high = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128::<4>(numbers)));
+    // SAFETY: `dst` holds 8 writable `f32`s.
     unsafe {
-        let neg139 = _mm_set1_epi32(-139);
-        let lim107 = _mm_set1_epi32(107);
-        let w0 = std::ptr::read_unaligned(src.as_ptr().cast::<i32>());
-        let ints0 = _mm_add_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(w0)), neg139);
-        let bad0 = _mm_cmpgt_epi32(_mm_abs_epi32(ints0), lim107);
-        let mask0 = _mm_movemask_ps(_mm_castsi128_ps(bad0)) as u32;
-        _mm_storeu_ps(dst.as_mut_ptr(), _mm_cvtepi32_ps(ints0));
-        if mask0 != 0 {
-            return mask0.trailing_zeros() as usize;
-        }
-        let w1 = std::ptr::read_unaligned(src.as_ptr().add(4).cast::<i32>());
-        let ints1 = _mm_add_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(w1)), neg139);
-        let bad1 = _mm_cmpgt_epi32(_mm_abs_epi32(ints1), lim107);
-        let mask1 = (_mm_movemask_ps(_mm_castsi128_ps(bad1)) as u32) | 0x10;
-        _mm_storeu_ps(dst.as_mut_ptr().add(4), _mm_cvtepi32_ps(ints1));
-        4 + mask1.trailing_zeros() as usize
+        _mm_storeu_ps(dst.as_mut_ptr(), low);
+        _mm_storeu_ps(dst.as_mut_ptr().add(4), high);
     }
+    count
 }

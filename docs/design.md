@@ -2294,7 +2294,7 @@ the lines and work bit-identical.
 | Helper | Does | Forms |
 |---|---|---|
 | `round_pack_f64x2` | Rounds two `f64` coordinates in raster units (±2³⁰) to the nearest `i32`, ties to even, and packs them into a `u64` | SSE2 (`cvtpd2dq`) on x86-64, NEON (`fcvtns` and `xtn`) on little-endian AArch64, and the IEEE-754 shift by 2⁵² + 2⁵¹ elsewhere |
-| `cff_decode_1b_8` | Decodes up to 8 consecutive one-byte CFF and CFF2 integers (`32..=246` → `−107..=107`) into `f32` | AVX2 (8 at once), SSE4.2 (two steps of 4), NEON (8 at once, little-endian AArch64), and a scalar loop elsewhere |
+| `cff_decode_1b_8` | Decodes up to 8 consecutive one-byte CFF and CFF2 integers (`32..=246` → `−107..=107`) into `f32` | AVX2 (8 at once), SSE4.2 (4 at once), NEON (8 at once, little-endian AArch64), and a scalar loop elsewhere |
 
 **Exactness.** The kernels use the reference's 32-bit arithmetic, with the
 additions in another order, which does not change an integer sum. The sums wrap,
