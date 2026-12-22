@@ -7,6 +7,7 @@
 //! what it derives from those at a size.
 
 use super::super::outline::Command;
+use super::super::tables::cff::{MAX_BLUE_VALUES, MAX_OTHER_BLUES};
 use super::super::unicode::props;
 use super::autofit;
 use super::blues::{self, Blues};
@@ -102,6 +103,23 @@ fn script_index(code: [u8; 4]) -> Option<usize> {
 }
 
 impl Globals {
+    /// The most bytes the metrics of a face of `glyph_count` glyphs and
+    /// `fonts` CFF Private DICTs take: a byte for each glyph, and every
+    /// script's style and every DICT's zones. O(1).
+    pub fn most_bytes(glyph_count: u16, fonts: usize) -> usize {
+        const STYLES: usize = {
+            let (mut zones, mut script) = (0, 0);
+            while script < SCRIPTS.len() {
+                zones += SCRIPTS[script].zones.len();
+                script += 1;
+            }
+            (SCRIPTS.len() + 1) * size_of::<Style>() + zones * size_of::<Zone>()
+        };
+        const FONT: usize =
+            size_of::<Blues>() + (MAX_BLUE_VALUES + MAX_OTHER_BLUES) / 2 * size_of::<blues::Zone>();
+        usize::from(glyph_count) + STYLES + fonts * FONT
+    }
+
     /// Measures a face of `units_per_em` and `glyph_count` glyphs:
     /// `mappings` calls its argument with characters and the glyphs the
     /// face's `cmap` maps them to, `glyph` maps a character, `load` draws
@@ -157,7 +175,9 @@ impl Globals {
             autofit: autofit::Scratch::default(),
         };
         // Style 0 is no script's; then one per script the face covers.
-        let mut styles = vec![Style::default()];
+        let covered = counts.iter().filter(|&&count| count > 0).count();
+        let mut styles = Vec::with_capacity(1 + covered);
+        styles.push(Style::default());
         let mut style_of_script = vec![NO_STYLE; SCRIPTS.len()];
         for (index, script) in SCRIPTS.iter().enumerate() {
             if counts[index] > 0 {
@@ -285,7 +305,10 @@ impl Measure<'_> {
     /// The zones and standard stem height of `script` in the face. O(Σ
     /// p_r log p_r) over its reference glyphs.
     fn style(&mut self, script: &Script) -> Style {
-        let mut style = Style::default();
+        let mut style = Style {
+            zones: Vec::with_capacity(script.zones.len()),
+            standard: None,
+        };
         let mut heights = Vec::new();
         for c in script.standard.chars() {
             if self.load(c) {

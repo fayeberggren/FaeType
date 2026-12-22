@@ -222,7 +222,7 @@ fn face_of(
         Order::Text => resolver.span_faces(span).first.clone(),
         Order::Emoji | Order::Chain => None,
     };
-    let chain = resolver.chain(span, script, presentation);
+    let (chain, colour_glyphs) = resolver.chain(span, script, presentation);
     let faces = &chain.faces;
     // Both orders keep chain order within each group.
     let ranked: Vec<&FaceInstance> = match order {
@@ -247,7 +247,7 @@ fn face_of(
                     let glyph = base_glyph(face, base, selector);
                     let drawn = chain.colour[index]
                         && Some(face) != first.as_ref()
-                        && glyph.is_some_and(|glyph| chain.colour_glyph(index, glyph));
+                        && glyph.is_some_and(|glyph| colour_glyphs.has(index, face, glyph));
                     (drawn, face)
                 })
                 .collect();
@@ -273,7 +273,7 @@ fn face_of(
         .find(|face| covers(face, base))
         .map(|&face| face.clone());
     let face = resolver
-        .beyond(span, cluster, script, presentation)
+        .beyond(span, cluster, script)
         .or(covering_base)
         .or_else(|| resolver.span_faces(span).first.clone());
     (face, presentation)

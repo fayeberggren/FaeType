@@ -1306,6 +1306,24 @@ Testing coverage takes O(1) per code point. The last step tests only the faces
 that cover something in the same page of 256 code points, which an index made
 on first use lists.
 
+**Kept chains.** Paragraph layout asks for the same faces for every text of a
+style, so the collection keeps what it found, as face instances:
+
+| Kept | Found by |
+|---|---|
+| The faces of steps 1 to 3 for a kind of run | The style's families, weight, width, slope, size, and variations; the script tags that rank its faces (below); the row of a Chinese, Japanese, or Korean run; and whether it is shown as emoji |
+| The last step's face for a cluster | The style, the script tags, and the cluster |
+
+- Runs of scripts that need no complex shaper share a chain. Chains share the
+  instances of the faces they have in common, so grid fitting measures each
+  once.
+- They take at most 1 MiB (`chains::LIMIT`), counting the most each instance
+  comes to hold as text is laid out and drawn. An entry that would pass it
+  drops all others. Layouts keep the chains they hold.
+- A rescan makes a collection that has none yet.
+- Threads share them under one lock, held to look an entry up or add one, and
+  not while one is found.
+
 **Order within a step.** It depends on whether the run's script needs a
 complex shaper (Arabic and Syriac, Hebrew, the Indic scripts, Khmer, Myanmar,
 Thai and Lao, and the scripts of the Universal Shaping Engine):

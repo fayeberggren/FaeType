@@ -11,11 +11,14 @@ use std::time::{Duration, SystemTime};
 use super::matching::Name;
 use super::rules::{self, Pattern, Rules};
 use super::*;
+use crate::chain::Chain;
+use crate::face::{FaceInstance, Scratch};
 use crate::outline::Setting;
 use crate::tables::Tag;
 use crate::tables::tests::{Bytes, sfnt};
 use crate::test_common::number;
 use crate::test_data::not_run;
+use crate::test_memory::peak_while;
 use crate::unicode::props::Script;
 
 /// A directory under the system's temporary directory, removed on drop.
@@ -2790,6 +2793,189 @@ fn lists_faces_by_coverage_page() {
             assert_eq!(pages.get(Some(c)), expected, "{page:x}");
         }
     }
+}
+
+/// A chain is kept under all it depends on and nothing else, its entries
+/// share the instances they have in common, and it holds what
+/// [`FontCollection::fallback_chain`] gives.
+#[test]
+fn keeps_chains_by_what_they_depend_on() {
+    let root = TempDir::new("chains");
+    let variable = Spec {
+        axes: vec![(b"wght", 100.0, 400.0, 900.0)],
+        ..spec("Vary", "a")
+    };
+    let collection = collection_of(
+        &root,
+        "<alias><family>sans-serif</family><prefer><family>Vary</family></prefer></alias>",
+        &[
+            ("0.ttf", font(&spec("Alpha", "a"))),
+            ("1.ttf", font(&variable)),
+            ("2.ttf", font(&spec("Noto Sans CJK JP", "日"))),
+            ("3.ttf", font(&spec("Rare", "☃"))),
+            ("4.ttf", font(&spec("Rarer", "☃é\u{3164}"))),
+        ],
+    );
+    let query = Query::family("Alpha");
+    let kept = |query: &Query, script, language: &str, emoji| {
+        collection.chain(query, &[], script, language, emoji)
+    };
+    let latin = kept(&query, Script::Latin, "", false);
+    for (script, language) in [
+        (Script::Latin, ""),
+        (Script::Latin, "ja"),
+        (Script::Common, ""),
+        (Script::Greek, "el"),
+    ] {
+        assert!(Arc::ptr_eq(&latin, &kept(&query, script, language, false)));
+    }
+    let with = |change: &dyn Fn(&mut Query)| {
+        let mut changed = query.clone();
+        change(&mut changed);
+        kept(&changed, Script::Latin, "", false)
+    };
+    let variations = [(Tag::new(b"wght"), 900.0)];
+    let others = [
+        with(&|query| query.families = vec!["Al".into(), "pha".into()]),
+        with(&|query| query.families = vec!["sans-serif".into()]),
+        with(&|query| query.weight = 700.0),
+        with(&|query| query.width = 75.0),
+        with(&|query| query.slope = Slope::Italic),
+        with(&|query| query.slope = Slope::Oblique(0.0)),
+        with(&|query| query.slope = Slope::Oblique(10.0)),
+        with(&|query| query.size = Some(0.0)),
+        collection.chain(&query, &variations, Script::Latin, "", false),
+        kept(&query, Script::Latin, "", true),
+        kept(&query, Script::Arabic, "", false),
+        kept(&query, Script::Han, "", false),
+        kept(&query, Script::Han, "ja", false),
+    ];
+    let mut entries: Vec<_> = others.iter().map(Arc::as_ptr).collect();
+    entries.push(Arc::as_ptr(&latin));
+    entries.sort();
+    entries.dedup();
+    assert_eq!(entries.len(), others.len() + 1);
+    // Alpha, then the variable face of the `sans-serif` alias, whose
+    // instance the chains of one weight share.
+    assert_eq!(latin.faces.len(), 2);
+    let shared = |other: &Chain| other.faces[1].address() == latin.faces[1].address();
+    assert_eq!(others[1].faces[0].address(), latin.faces[1].address());
+    assert!(!shared(&others[2]) && shared(&others[3]) && !shared(&others[8]));
+    // The faces and their order are the public chain's.
+    for (script, language) in [(Script::Latin, ""), (Script::Han, "ja"), (Script::Han, "")] {
+        let chain = kept(&query, script, language, false);
+        let steps = collection.fallback_chain(&query, script, language, false);
+        let faces = steps.iter().flatten().map(|found| {
+            let face = collection.face(found.face).unwrap();
+            FaceInstance::new(face, &found.variations)
+        });
+        assert!(
+            faces.eq(chain.faces.iter().cloned()),
+            "{script:?} {language}"
+        );
+    }
+    // A cluster outside the chain, precomposed or not, takes the last
+    // step's face, kept too.
+    let beyond = |cluster: &str| collection.beyond(&query, &[], cluster, Script::Common);
+    let family = |face: &FaceInstance| {
+        let found = |id: &u32| {
+            collection
+                .face(FaceId(*id))
+                .is_some_and(|f| Arc::ptr_eq(&f, face.face()))
+        };
+        let id = (0..collection.faces().len() as u32).find(found).unwrap();
+        collection.faces()[id as usize].family().unwrap().to_owned()
+    };
+    let snowman = beyond("☃").unwrap();
+    assert_eq!(family(&snowman), "Rare");
+    assert_eq!(beyond("☃").unwrap().address(), snowman.address());
+    assert_eq!(family(&beyond("e\u{301}").unwrap()), "Rarer");
+    // A Hangul filler needs its glyph, though it is default-ignorable.
+    assert_eq!(family(&beyond("\u{3164}").unwrap()), "Rarer");
+    assert_eq!(beyond("\u{10fffd}"), None);
+}
+
+/// The entries' bytes stay within the limit however many keys are asked
+/// for, and an entry dropped comes back the same.
+#[test]
+fn keeps_chains_within_a_limit() {
+    let root = TempDir::new("limit");
+    let collection = collection_of(&root, "", &[("0.ttf", font(&spec("Alpha", "a")))]);
+    let ask = |families: Vec<String>, size: f32| {
+        let query = Query {
+            families,
+            size: Some(size),
+            ..Query::default()
+        };
+        collection.chain(&query, &[], Script::Latin, "", false)
+    };
+    let alpha = vec!["Alpha".to_owned()];
+    let size = || collection.kept.lock().unwrap().size();
+    let first = ask(alpha.clone(), 0.0);
+    let (mut largest, mut drops) = (0, 0);
+    for i in 1..5_000 {
+        let before = size().0;
+        ask(alpha.clone(), i as f32);
+        let (entries, bytes) = size();
+        assert!(bytes <= chains::LIMIT);
+        largest = largest.max(entries);
+        drops += usize::from(entries <= before);
+    }
+    assert!(largest > 1_000 && drops > 0, "{largest} {drops}");
+    let again = ask(alpha, 0.0);
+    assert!(!Arc::ptr_eq(&first, &again));
+    assert_eq!(first.faces, again.faces);
+    // An entry past the limit alone is given, not kept.
+    let before = size();
+    let long = vec!["Alpha".to_owned(), "x".repeat(chains::LIMIT)];
+    assert_eq!(ask(long, 0.0).faces, first.faces);
+    assert_eq!(size(), before);
+}
+
+/// The heap a collection grows by stays within the limit as layout fills
+/// the instances it is given, here variable faces' at each step of a weight.
+#[test]
+fn keeps_the_heap_of_its_chains_within_the_limit() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/harfbuzz/test/api/fonts");
+    let names = ["Mada-VF.ttf", "AdobeVFPrototype.abc.otf"];
+    let Ok(files) = (names.iter())
+        .map(|name| Ok((*name, fs::read(fonts.join(name))?)))
+        .collect::<std::io::Result<Vec<_>>>()
+    else {
+        return not_run(
+            "keeps_the_heap_of_its_chains_within_the_limit",
+            "harfbuzz/test/api/fonts",
+        );
+    };
+    let root = TempDir::new("heap");
+    let collection = collection_of(
+        &root,
+        "<alias><family>sans-serif</family><prefer><family>Mada</family>
+           <family>Adobe Variable Font Prototype</family></prefer></alias>",
+        &files,
+    );
+    let mut scratch = Scratch::default();
+    let mut fill = |weight: f32| {
+        let query = Query {
+            weight,
+            ..Query::family("sans-serif")
+        };
+        let chain = collection.chain(&query, &[], Script::Latin, "", false);
+        assert_eq!(chain.faces.len(), 2);
+        for face in &chain.faces {
+            face.fit_globals();
+            face.advance(1, &mut scratch);
+            face.layout_scalars();
+            face.base(16.0);
+        }
+    };
+    // What the faces and `scratch` keep of a first use is not the chains'.
+    fill(400.0);
+    let ((), peak) = peak_while(|| (0..200).for_each(|step| fill(401.0 + step as f32)));
+    // Beside the measuring of one instance.
+    assert!(peak < chains::LIMIT + (64 << 10), "{peak}");
+    let (entries, bytes) = collection.kept.lock().unwrap().size();
+    assert!(entries < 200 && bytes <= chains::LIMIT, "{entries} {bytes}");
 }
 
 /// A xorshift generator for the fuzz tests.

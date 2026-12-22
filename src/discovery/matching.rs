@@ -675,7 +675,6 @@ fn rank(face: &FaceRecord, tags: Option<&[Tag]>) -> u8 {
 }
 
 /// What of a run decides the faces fallback tries for it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct RunKind {
     /// The script tags its faces rank by ([`ranking_tags`]).
     tags: Option<Vec<Tag>>,
@@ -694,6 +693,17 @@ impl RunKind {
             emoji: false,
         }
     }
+
+    /// Bytes that no other kind has: whether it is shown as emoji and its
+    /// row chosen, the row's region of two letters, if any, and its tags,
+    /// of four. O(tags).
+    pub fn bytes(&self) -> Vec<u8> {
+        let (region, chosen) = self.row.map_or(("", false), |row| (row.region, row.chosen));
+        let mut bytes = vec![self.emoji.into(), chosen.into()];
+        bytes.extend_from_slice(region.as_bytes());
+        bytes.extend(self.tags.iter().flatten().flat_map(|tag| tag.0));
+        bytes
+    }
 }
 
 /// The Noto CJK regions, as their family names end.
@@ -701,7 +711,7 @@ const REGIONS: [&str; 5] = ["SC", "TC", "HK", "JP", "KR"];
 
 /// The row of a CJK run in the Linux defaults table (`docs/design.md`,
 /// Discovery).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Row {
     region: &'static str,
     /// The run's script or a language chose the row, rather than the

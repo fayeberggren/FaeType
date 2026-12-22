@@ -358,6 +358,11 @@ impl<'a> Store<'a> {
         }
     }
 
+    /// The number of its regions. O(1).
+    pub fn region_count(&self) -> usize {
+        self.regions
+    }
+
     /// The scalar of every region at `coords`; a region past the store's
     /// bytes, which a store [`Store::new`] accepts has none of, scales by
     /// 0. O(r × a) for r regions and a axes.

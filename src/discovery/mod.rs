@@ -18,6 +18,7 @@
 //! directory reached twice is walked once.
 
 mod cache;
+mod chains;
 mod config;
 pub(crate) mod map;
 mod matching;
@@ -36,6 +37,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 pub use cache::Corrupt;
+use chains::Kept;
 pub use config::{Config, Diagnostics, MAX_DEPTH};
 pub use matching::{Chosen, HintStyle, Match, Query, Rendering, Slope};
 use matching::{Families, Pages};
@@ -208,6 +210,8 @@ pub struct FontCollection {
     /// The faces that cover each page of code points, once fallback's last
     /// step has run.
     pages: OnceLock<Pages>,
+    /// The chains paragraph layout has asked for.
+    kept: Mutex<Kept>,
     loaded: Vec<OnceLock<Option<Arc<Face>>>>,
     /// The bytes of the files whose faces are loaded, by path.
     files: Mutex<HashMap<PathBuf, Weak<FileBytes>>>,
@@ -353,6 +357,7 @@ impl FontCollection {
             selected,
             families,
             pages: OnceLock::new(),
+            kept: Mutex::default(),
             loaded,
             files: Mutex::new(HashMap::new()),
             report,
