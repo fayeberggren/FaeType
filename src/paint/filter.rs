@@ -41,10 +41,11 @@
 //! round to another alpha, or to none.
 //!
 //! Each primitive charges its result's pixels once for the result and once
-//! for each input, and a blur those its passes run over 10 times for boxes
-//! and 16 times for recursive passes, against the picture's work limit; and
-//! each image it holds its bytes against the memory limit, until its last
-//! reader has run.
+//! for each input, a blur those its passes run over 10 times for boxes and
+//! 16 times for recursive passes, and each pixel converted into another
+//! space counts 4 times, against the picture's work limit; and each image
+//! it holds its bytes against the memory limit, until its last reader has
+//! run.
 
 use super::blend::{self, Mode};
 use super::plane::Plane;
@@ -139,6 +140,11 @@ pub enum Kind {
 /// images fit [`MEMORY`], as a primitive of two inputs takes beside the
 /// source and a result kept for later.
 const WHOLE: u64 = MEMORY / (5 * size_of::<Pixel>() as u64);
+
+/// The pixel operations of converting a pixel between linear light and
+/// sRGB-encoded values, whose three powers take 380 instructions: with 4, a
+/// pixel operation of a primitive takes 37 to 94, whatever it converts.
+const CONVERSION: u64 = 4;
 
 /// The pixels from `x0` to `x1` and `y0` to `y1`. O(1).
 fn spanning([x0, x1]: [i32; 2], [y0, y1]: [i32; 2]) -> Bounds {
@@ -490,6 +496,16 @@ impl Reader<'_> {
             .map_or(Bounds::EMPTY, |image| image.plane.window())
     }
 
+    /// The pixel operations of converting its colours over `window`. O(1).
+    fn conversion(&self, window: Bounds) -> u64 {
+        match self.image {
+            Some(image) if !self.alpha && image.space != self.space => {
+                CONVERSION * window.intersect(&image.plane.window()).area()
+            }
+            _ => 0,
+        }
+    }
+
     /// Its row at `y`, as a colour at each `x`. O(1), and for each colour.
     fn row(&self, y: i32) -> impl Fn(i32) -> Pixel + '_ {
         let row = self.image.map(|image| (image.plane.row(y), image.space));
@@ -555,18 +571,6 @@ impl Images {
     }
 }
 
-/// Sets each colour of `plane` to `mix` of it and of `reader`'s colour
-/// there. O(p) for its p pixels.
-fn combine(plane: &mut Plane<Pixel>, reader: Reader, mix: impl Fn(Pixel, Pixel) -> Pixel) {
-    let x0 = plane.window().x0;
-    for (y, pixels) in plane.rows_mut() {
-        let row = reader.row(y);
-        for (x, p) in (x0..).zip(pixels) {
-            *p = mix(*p, row(x));
-        }
-    }
-}
-
 impl Executor<'_> {
     /// Runs `filter` over `frame` on `source`, the group's content in the
     /// picture's space, whose bytes are charged, and returns the filtered
@@ -618,6 +622,12 @@ impl Executor<'_> {
         }
         let last = images.held.pop().flatten();
         let mut image = last.expect("the last result, which no primitive frees");
+        let result = Reader {
+            image: Some(&image),
+            alpha: false,
+            space: self.space,
+        };
+        self.spend(result.conversion(result.window()))?;
         for p in image.plane.values_mut() {
             *p = convert(*p, image.space, self.space);
         }
@@ -634,9 +644,29 @@ impl Executor<'_> {
         }
     }
 
+    /// Sets each colour of `plane` to `mix` of it and of `reader`'s colour
+    /// there. O(p) for its p pixels.
+    fn combine(
+        &mut self,
+        plane: &mut Plane<Pixel>,
+        reader: Reader,
+        mix: impl Fn(Pixel, Pixel) -> Pixel,
+    ) -> Result<(), Error> {
+        let window = plane.window();
+        self.spend(reader.conversion(window))?;
+        for (y, pixels) in plane.rows_mut() {
+            let row = reader.row(y);
+            for (x, p) in (window.x0..).zip(pixels) {
+                *p = mix(*p, row(x));
+            }
+        }
+        Ok(())
+    }
+
     /// The colours of `reader` over `window`, their bytes charged. O(p)
     /// for its p pixels.
     fn read(&mut self, reader: Reader, window: Bounds) -> Result<Plane<Pixel>, Error> {
+        self.spend(reader.conversion(window))?;
         let mut plane = self.plane(window)?;
         if !self.draws() {
             return Ok(plane);
@@ -721,18 +751,18 @@ impl Executor<'_> {
             } => {
                 let mut plane = self.read(images.reader(*input, space), target)?;
                 let reader = images.reader(*input2, space);
-                combine(&mut plane, reader, |s, d| match operator {
+                self.combine(&mut plane, reader, |s, d| match operator {
                     Operator::Mode(mode) => blend::composite(*mode, s, d),
                     Operator::Arithmetic(k) => arithmetic(*k, s, d),
-                });
+                })?;
                 Image { plane, space }
             }
             Kind::Merge { inputs } => {
                 let mut plane = self.plane(target)?;
                 for input in inputs {
-                    combine(&mut plane, images.reader(*input, space), |d, s| {
+                    self.combine(&mut plane, images.reader(*input, space), |d, s| {
                         blend::composite(Mode::SourceOver, s, d)
-                    });
+                    })?;
                 }
                 Image { plane, space }
             }
@@ -749,9 +779,9 @@ impl Executor<'_> {
                 mode,
             } => {
                 let mut plane = self.read(images.reader(*input, space), target)?;
-                combine(&mut plane, images.reader(*input2, space), |s, d| {
+                self.combine(&mut plane, images.reader(*input2, space), |s, d| {
                     blend::composite(*mode, s, d)
-                });
+                })?;
                 Image { plane, space }
             }
             Kind::Pass { input } => {

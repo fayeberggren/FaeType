@@ -789,9 +789,9 @@ fn pattern_tiles_larger_than_the_picture_draw_at_their_scale() {
 
 #[test]
 fn parts_of_pattern_tiles_take_the_work_of_what_they_show() {
-    // 12 discs with a shadow each, whose filters' regions take 6,1 million
-    // pixel operations, near half of the 14,4 million a 100 pixel picture
-    // may: run whole for each of four parts, they would pass it.
+    // 12 discs with a shadow each, whose filters' regions take 8,8 million
+    // pixel operations of the 14,4 million a 100 pixel picture may: run
+    // whole for each of four parts, they would pass it.
     let shadows: String = (0..12)
         .map(|i| {
             format!(
@@ -852,7 +852,7 @@ fn parts_of_pattern_tiles_take_the_work_of_what_they_show() {
         (within, [red, sea]),
     ] {
         let (work, drawn) = picture(&tiles);
-        assert!(work.unwrap() < 9_300_000, "{tiles}");
+        assert!(work.unwrap() < 11_700_000, "{tiles}");
         let drawn = drawn.unwrap();
         // The first tile's last pixel, one near the last tile's first, and
         // one on its discs.

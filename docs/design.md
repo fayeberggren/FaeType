@@ -1866,7 +1866,7 @@ work fits it:
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
 | Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,6 | 8,5 | 2,9 |
-| SVG picture | 90,3 | 53,0 | 28,2 | 16,9 | 15,3 | 27,2 | 1,6 |
+| SVG picture | 89,3 | 51,9 | 27,2 | 16,0 | 13,6 | 20,5 | 1,2 |
 
 | Row | What was drawn |
 |---|---|
@@ -1888,7 +1888,7 @@ work fits it:
 - **Pictures** past 1.022 px share the limit of 2³⁰, which the heaviest come
   near. Glyphs 2636 of Noto Color Emoji and 2461 of color-fonts' noto CFF build
   take 787 million at 2.560 px, and pass it at 3.072 and 3.584. One of resvg's
-  documents passes it at 4.096 px.
+  documents passes it at 3.072 px, and another at 4.096.
 - **Pictures not measured** are past 4.096 px a side, or do not fit the
   [layer memory](#limits-of-a-picture) in 64 parts: no glyph's, and, of 1.776
   documents, one at 2.048 px and 34 at 4.096, 32 of them with wide blurs.
@@ -2506,8 +2506,8 @@ where a filter region is cut (below), whose cut follows the part.
 |---|---|---|
 | COLR glyphs up to 1.600 px | 2 | 1,01 times on average, 1,06 at most |
 | COLR glyphs up to 4.096 px | 16 | 1,01 times on average, 1,10 at most |
-| resvg's documents up to 2.048 px | 14 | 1,04 times on average, 1,98 at most |
-| resvg's documents up to 4.096 px | 30 | 1,10 times on average, 3,87 at most |
+| resvg's documents up to 2.048 px | 14 | 1,05 times on average, 1,93 at most |
+| resvg's documents up to 4.096 px | 24 | 1,10 times on average, 3,52 at most |
 
 **Filter regions** may have any size. A filter runs over its whole region up to
 4 s² pixels, 838.860 pixels, and 4.096 px a side. A larger region is cut to the
@@ -2534,6 +2534,10 @@ rasterises:
 
 - each pixel of the picture's own surface, charged first;
 - pixels filled, and layers cleared or composited;
+- the pixels of a filter primitive's result, once and once more for each input;
+  those that a blur's passes run over, 10 times for boxes and 16 for recursive
+  passes; and those converted between linear light and sRGB-encoded values, as an
+  input or as the filter's result, 4 times;
 - raster cells resolved, of the rows of a shape that its layer holds;
 - 8 for each cell that a coverage line's walk crosses;
 - 8 for each line that each band of coverage rows after the first sets up, or,
@@ -2553,6 +2557,7 @@ That covers each measured unit of a stroke 1,1 to 8 times:
 | A stroke's unit, with its outline written as polygons | 88 to 634. The heaviest strokes are dashed curves, with about one dash end for each measured span |
 | A pixel operation of a solid fill or a group's composite | 44 to 55 |
 | A pixel operation of a gradient | Up to 229 |
+| A pixel operation of a filter | 37 to 94 |
 | A pixel of the picture's own | 177 |
 
 **A COLR glyph's decoding work** counts:

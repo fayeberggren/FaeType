@@ -1687,29 +1687,30 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     };
     let two = |second| vec![flood.clone(), second];
     // For each pixel: the picture's and the group's composite; the layer's
-    // and its fill's where the filter reads it; and for each primitive its
-    // result's, one more an input, and a blur's passes.
+    // and its fill's where the filter reads it; for each primitive its
+    // result's, one more an input, and a blur's passes; and 4 for each time
+    // it turns the flood, in sRGB-encoded values, into linear light.
     let cases = [
-        (vec![flood.clone()], 2 + 1),
+        (vec![flood.clone()], 2 + 1 + 4),
         (vec![blur([0.0; 2])], 4 + 2),
         (vec![blur([3.0, 2.0])], 4 + 2 + 10),
         (vec![blur([1.5, 0.8])], 4 + 2 + 16),
         (vec![shadow(input, [3.0, 2.0])], 4 + 2 + 10),
         (vec![shadow(input, [1.5, 0.8])], 4 + 2 + 16),
-        (two(Kind::Pass { input: last }), 2 + 1 + 2),
+        (two(Kind::Pass { input: last }), 2 + 1 + 2 + 4),
         (
             two(Kind::Composite {
                 input,
                 input2: last,
                 operator: Operator::Mode(Mode::SourceOver),
             }),
-            4 + 1 + 3,
+            4 + 1 + 3 + 4,
         ),
         (
             two(Kind::Merge {
                 inputs: vec![last, input, last],
             }),
-            4 + 1 + 4,
+            4 + 1 + 4 + 2 * 4,
         ),
     ];
     for (kinds, each) in cases {
