@@ -4,9 +4,9 @@
 //!
 //! Decoders emit `move`, `line`, `quad`, `cubic`, and `close` commands
 //! through a [`Pen`] into a caller-provided buffer, in font units or under
-//! a 2 × 3 transform, with every coordinate clamped to ±16 em after
-//! variations. A contour is closed by [`Command::Close`], which implies a
-//! line back to its start.
+//! a 2 × 3 transform, with every coordinate clamped after variations to
+//! ±65.535 units, or ±16 em where that is more. A contour is closed by
+//! [`Command::Close`], which implies a line back to its start.
 
 pub mod cff;
 pub mod glyf;
@@ -50,6 +50,13 @@ impl Work {
         }
         Ok(())
     }
+}
+
+/// The largest magnitude of a face's coordinates and metrics, in font
+/// units: 65.535, so that no 16-bit value of its tables is cut, or 16 em
+/// where that is more. O(1).
+pub(crate) fn limit(units_per_em: u16) -> f32 {
+    (16.0 * f32::from(units_per_em)).max(f32::from(u16::MAX))
 }
 
 /// A point: x and y.
@@ -161,7 +168,7 @@ impl<'a> Pen<'a> {
             mapping: Mapping {
                 identity: transform.map(f32::to_bits) == IDENTITY.map(f32::to_bits),
                 transform,
-                limit: 16.0 * f32::from(units_per_em),
+                limit: limit(units_per_em),
                 offset: [0.0, 0.0],
             },
             open: false,
@@ -385,7 +392,7 @@ impl FlattenMap {
     /// O(1).
     #[inline]
     pub(crate) fn new(transform: Transform, units_per_em: u16) -> Option<Self> {
-        let limit = 16.0 * f32::from(units_per_em);
+        let limit = limit(units_per_em);
         let mapping = Mapping {
             identity: transform.map(f32::to_bits) == IDENTITY.map(f32::to_bits),
             transform,
@@ -647,8 +654,14 @@ pub type Setting = (Tag, f32);
 mod tests {
     use super::*;
 
+    #[test]
+    fn limits_a_face_to_16_em_and_no_less_than_a_16_bit_value() {
+        assert_eq!([16, 1000, 4095].map(limit), [65_535.0; 3]);
+        assert_eq!([4096, 16384].map(limit), [65_536.0, 262_144.0]);
+    }
+
     /// The mapping of a pen under `transform` at 1.000 units per em, whose
-    /// limit is 16.000 units.
+    /// limit is 65.535 units.
     fn mapping(transform: Transform) -> Mapping {
         Pen::new(&mut Vec::new(), transform, 1000).mapping
     }
@@ -657,14 +670,14 @@ mod tests {
     fn keeps_exactly_the_points_it_maps_to_themselves() {
         let bits = |p: Point| p.map(f32::to_bits);
         let identity = mapping(IDENTITY);
-        let kept = [[16000.0, -16000.0], [0.0, 1.5], [-3.25, 7.0]];
+        let kept = [[65535.0, -65535.0], [0.0, 1.5], [-3.25, 7.0]];
         assert!(identity.keeps(&kept));
         for p in kept {
             assert_eq!(bits(identity.map(p)), bits(p));
         }
         // Past the limit, −0, NaN, and infinity each map elsewhere.
         for p in [
-            [16000.5, 0.0],
+            [65535.5, 0.0],
             [0.0, -0.0],
             [f32::NAN, 0.0],
             [0.0, f32::INFINITY],

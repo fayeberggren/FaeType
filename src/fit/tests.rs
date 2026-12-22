@@ -55,7 +55,7 @@ fn clamps_blue_values_to_the_specification_s_ranges() {
     );
     assert_eq!((blues.scale, blues.shift, blues.fuzz), (0.039625, 7.0, 1.0));
     // An odd last value, an inverted pair, a non-finite value, and a zone
-    // overlapping an earlier one are dropped; values clamp to ±16 em.
+    // overlapping an earlier one are dropped; values clamp to the limit.
     let blues = Blues::new(
         &values(
             &[

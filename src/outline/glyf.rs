@@ -1005,7 +1005,7 @@ fn decode(flags: &[u8], streams: &[u8], y_start: usize, points: &mut Vec<Point>)
 /// byte added, or subtracted when its same-or-positive bit is clear; else
 /// none when that bit marks it the same; else a word added, whose magnitude
 /// it adds to the axis's `long` (tracked in `f32`, exact up to 2²⁴, well past
-/// the pen's 16 em limit); the four bits are matched at once. `None`, the sums
+/// the pen's limit); the four bits are matched at once. `None`, the sums
 /// moved by the deltas read before, for a read past the end of `bytes`, which
 /// [`read_flags`]'s sizes rule out for the streams they size. O(1).
 #[inline(always)]
@@ -1644,27 +1644,32 @@ pub mod tests {
     use super::*;
 
     /// A simple glyph of `contours`, each points (x, y, on), with its
-    /// first flag carrying `overlap`. Coordinates are stored as words or
-    /// bytes as they fit. O(p).
-    pub fn simple_glyph(contours: &[Vec<(i16, i16, bool)>], overlap: bool) -> Vec<u8> {
-        let points: Vec<_> = contours.concat();
-        let (mut x_min, mut y_min, mut x_max, mut y_max) = (i16::MAX, i16::MAX, i16::MIN, i16::MIN);
+    /// first flag carrying `overlap`. Deltas are stored as words or bytes
+    /// as they fit, and a bound past a word as the nearest one. O(p).
+    pub fn simple_glyph<C: Copy + Into<i32>>(
+        contours: &[Vec<(C, C, bool)>],
+        overlap: bool,
+    ) -> Vec<u8> {
+        let points: Vec<(i32, i32, bool)> = (contours.iter().flatten())
+            .map(|&(x, y, on)| (x.into(), y.into(), on))
+            .collect();
+        let (mut x_min, mut y_min, mut x_max, mut y_max) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
         for &(x, y, _) in &points {
             (x_min, y_min, x_max, y_max) = (x_min.min(x), y_min.min(y), x_max.max(x), y_max.max(y));
         }
         let mut out = Bytes::default();
-        out.i16(contours.len() as i16)
-            .i16(x_min)
-            .i16(y_min)
-            .i16(x_max)
-            .i16(y_max);
+        out.i16(contours.len() as i16);
+        for bound in [x_min, y_min, x_max, y_max] {
+            out.i16(bound.clamp(i16::MIN.into(), i16::MAX.into()) as i16);
+        }
         let mut end = 0;
         for contour in contours {
             end += contour.len();
             out.u16(end as u16 - 1);
         }
         out.u16(2).u8(0xb0).u8(0x01);
-        let (mut px, mut py) = (0i16, 0i16);
+        let word = |delta: i32| i16::try_from(delta).expect("a delta fits a word");
+        let (mut px, mut py) = (0, 0);
         let mut xs = Bytes::default();
         let mut ys = Bytes::default();
         for (index, &(x, y, on)) in points.iter().enumerate() {
@@ -1680,12 +1685,12 @@ pub mod tests {
                 flag |= X_SHORT | if dx > 0 { X_SAME_OR_POSITIVE } else { 0 };
                 xs.u8(dx.unsigned_abs() as u8);
             } else {
-                xs.i16(dx);
+                xs.i16(word(dx));
             }
             if dy == 0 {
                 flag |= Y_SAME_OR_POSITIVE;
             } else {
-                ys.i16(dy);
+                ys.i16(word(dy));
             }
             out.u8(flag);
         }
@@ -2298,7 +2303,10 @@ pub mod tests {
         // overlap bit; the second glyph, of no contours, has no first
         // flag to carry one.
         let triangle = vec![(0, 0, true), (10, 0, true), (0, 10, true)];
-        let glyphs = [simple_glyph(&[triangle], true), simple_glyph(&[], false)];
+        let glyphs = [
+            simple_glyph(&[triangle], true),
+            simple_glyph::<i16>(&[], false),
+        ];
         let (glyf, loca, hmtx) = tables(&glyphs);
         let source = Source {
             glyf: &glyf,
@@ -2323,14 +2331,18 @@ pub mod tests {
 
     #[test]
     fn clamps_points_past_the_limit_under_the_identity() {
-        // At 1.000 units per em the limit is 16.000: the off-curve points
-        // at 20.000 are clamped, and the point implied between them is
+        // At 1.000 units per em the limit is 65.535: the off-curve points
+        // at 80.000 are clamped, and the point implied between them is
         // their midpoint clamped.
         let glyph = simple_glyph(
             &[vec![
                 (0, 0, true),
-                (20000, 0, false),
-                (20000, 100, false),
+                (30000, 0, true),
+                (60000, 0, true),
+                (80000, 0, false),
+                (80000, 100, false),
+                (60000, 100, true),
+                (30000, 100, true),
                 (0, 100, true),
             ]],
             false,
@@ -2340,8 +2352,12 @@ pub mod tests {
             commands,
             [
                 Command::Move([0.0, 0.0]),
-                Command::Quad([16000.0, 0.0], [16000.0, 50.0]),
-                Command::Quad([16000.0, 100.0], [0.0, 100.0]),
+                Command::Line([30000.0, 0.0]),
+                Command::Line([60000.0, 0.0]),
+                Command::Quad([65535.0, 0.0], [65535.0, 50.0]),
+                Command::Quad([65535.0, 100.0], [60000.0, 100.0]),
+                Command::Line([30000.0, 100.0]),
+                Command::Line([0.0, 100.0]),
                 Command::Line([0.0, 0.0]),
                 Command::Close,
             ]
@@ -2353,7 +2369,15 @@ pub mod tests {
         // The points past the limit are first drawn as they are, then
         // drawn again clamped, after the one close of the open contour.
         let glyph = simple_glyph(
-            &[vec![(0, 0, true), (20000, 0, false), (0, 100, true)]],
+            &[vec![
+                (0, 0, true),
+                (30000, 0, true),
+                (60000, 0, true),
+                (80000, 0, false),
+                (60000, 100, true),
+                (30000, 100, true),
+                (0, 100, true),
+            ]],
             false,
         );
         let (glyf, loca, hmtx) = tables(&[glyph]);
@@ -2384,7 +2408,11 @@ pub mod tests {
                 Command::Move([5.0, 5.0]),
                 Command::Close,
                 Command::Move([0.0, 0.0]),
-                Command::Quad([16000.0, 0.0], [0.0, 100.0]),
+                Command::Line([30000.0, 0.0]),
+                Command::Line([60000.0, 0.0]),
+                Command::Quad([65535.0, 0.0], [60000.0, 100.0]),
+                Command::Line([30000.0, 100.0]),
+                Command::Line([0.0, 100.0]),
                 Command::Line([0.0, 0.0]),
                 Command::Close,
             ]
@@ -2397,7 +2425,7 @@ pub mod tests {
         // phantom point (a bearing of −32.768, an x minimum of 32.767):
         // the sums with the shift pass the `i32`'s range, which the sums
         // alone stay within, and every point lies past the limit of
-        // 16.000, clamped to it.
+        // 65.535, clamped to it.
         const POINTS: usize = 65_535;
         let mut glyph = Bytes::default();
         glyph.i16(1).i16(i16::MAX).i16(0).i16(i16::MAX).i16(0);
@@ -2437,7 +2465,7 @@ pub mod tests {
         )
         .unwrap();
         assert_eq!(work.spent, 1 + 1 + POINTS as u64);
-        let clamped = [-16000.0, 0.0];
+        let clamped = [-65535.0, 0.0];
         let mut expected = vec![Command::Move(clamped)];
         expected.extend(std::iter::repeat_n(Command::Line(clamped), POINTS));
         expected.push(Command::Close);
@@ -2446,9 +2474,9 @@ pub mod tests {
 
     #[test]
     fn keeps_points_within_the_limit_past_the_reach_of_their_deltas() {
-        // Seventy short deltas could reach 17.850 units, past the limit of
-        // 16.000, but the points stay within 700.
-        let points: Vec<_> = (0..70)
+        // 300 short deltas could reach 76.500 units, past the limit of
+        // 65.535, but the points stay within 3.000.
+        let points: Vec<_> = (0..300)
             .map(|index| (10 * index as i16, 10 * (index % 2) as i16, true))
             .collect();
         let glyph = simple_glyph(std::slice::from_ref(&points), false);
@@ -2464,7 +2492,7 @@ pub mod tests {
     fn draws_points_back_within_the_limit_exactly_after_sums_past_2_to_the_24() {
         // 520 x deltas of 32.767 take the sums to 17.038.840, past 2²⁴,
         // where an `f32` sum rounds; 520 of −32.767 bring them back to 0,
-        // and two more to 1 and 3, within the limit of 16.000.
+        // and two more to 1 and 3, within the limit of 65.535.
         const RISE: usize = 520;
         let deltas: Vec<i16> = std::iter::once(0)
             .chain(std::iter::repeat_n(i16::MAX, RISE))
@@ -2472,7 +2500,7 @@ pub mod tests {
             .chain([1, 2])
             .collect();
         let mut glyph = Bytes::default();
-        glyph.i16(1).i16(0).i16(0).i16(16000).i16(0);
+        glyph.i16(1).i16(0).i16(0).i16(i16::MAX).i16(0);
         glyph.u16(deltas.len() as u16 - 1).u16(0);
         // On-curve points whose y repeats and whose x is a word, in runs
         // of at most 256.
@@ -2487,7 +2515,7 @@ pub mod tests {
         let mut sum = 0i32;
         let mut points = deltas.iter().map(|&delta| {
             sum += i32::from(delta);
-            Command::Line([sum.clamp(-16000, 16000) as f32, 0.0])
+            Command::Line([sum.clamp(-65535, 65535) as f32, 0.0])
         });
         let mut expected = vec![Command::Move([0.0, 0.0])];
         points.next();

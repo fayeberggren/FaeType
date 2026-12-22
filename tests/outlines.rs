@@ -93,8 +93,8 @@ const NO_METRICS: &str = "no hhea or hmtx, and in the cff1_encoding_supplement f
 const ADVANCE_EXCEPTIONS: &[(&str, &[u16], &str)] = &[(
     "harfbuzz/hvar-long-deltas.ttf",
     &[0, 1],
-    "HVAR makes a 6 × 10⁹-unit advance, which FæType clamps to 16 em and HarfBuzz gives \
-         as -1",
+    "HVAR makes a 6 × 10⁹-unit advance, which FæType clamps to 65.535 units and HarfBuzz \
+         gives as -1",
 )];
 
 /// Whether glyph `glyph` of `name` is skipped. O(e).

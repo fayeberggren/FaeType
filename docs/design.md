@@ -150,7 +150,10 @@ instructions are never read or run.
 |---|---|
 | Counts and offsets | Checked against the table's length and the limits stated per table. A count that cannot fit its table rejects that table |
 | `unitsPerEm` | Outside 16 to 16.384, it rejects the face |
-| Coordinates, metrics, deltas | Clamped after variations to ±16 × `unitsPerEm`, and a horizontal advance to 0 to 16 × `unitsPerEm`, as HarfBuzz gives one below 0 as 0 |
+| Outline points, the metrics of `FaceInstance::metrics`, and `CFF`'s alignment zones | Clamped after variations to ±65.535 units, so that no 16-bit value is cut, or to ±16 × `unitsPerEm` where that is more (`outline::limit`) |
+| Advances from `hmtx` | Clamped after variations to 0 and the same limit, as HarfBuzz gives one below 0 as 0 |
+| Values of `GPOS`, `kern`, `MATH`, and `BASE`, and the bounds in a `glyf` glyph's header | Not clamped, as in HarfBuzz. Each is a 16-bit number of font units plus its deltas. Scaled values are floating-point |
+| An embedded bitmap's own bearings, origin offsets, and advance | Not clamped. Each is at most a 16-bit number of strike pixels |
 | Stem hints | Positions and widths are clamped to the glyph's bounding box. A negative width other than the −20 and −21 of edge hints (hints for one edge alone, Adobe Technical Note 5177), or more than 96 stems in a glyph, drops the glyph's hints |
 
 ### `cmap`: characters to glyphs

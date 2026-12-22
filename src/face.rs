@@ -27,8 +27,8 @@ use super::container::{self, Format};
 use super::fit::{self, Globals, Mode, blues::Blues};
 use super::flatten::{self, Polygons};
 use super::outline::{
-    Command, FlattenMap, Hints, IDENTITY, Info, Kind, MAX_WORK, Pen, Point, Setting, Transform,
-    Work, apply, cff, glyf, variation,
+    self, Command, FlattenMap, Hints, IDENTITY, Info, Kind, MAX_WORK, Pen, Point, Setting,
+    Transform, Work, apply, cff, glyf, variation,
 };
 use super::overlap::Sweep;
 use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
@@ -1131,7 +1131,8 @@ impl FaceInstance {
     /// The horizontal advance of `glyph` in font units: `hmtx`'s, plus
     /// `HVAR`'s delta, or else the phantom points' at the instance,
     /// rounded halves up and clamped to 0, as HarfBuzz rounds and clamps
-    /// it, and to 16 em; 0 for a glyph past `maxp`'s count. The phantom
+    /// it, and to 65.535 units, or 16 em where that is more; 0 for a glyph
+    /// past `maxp`'s count. The phantom
     /// points' load goes into the face's [`Meter::Raster`] strain, and a
     /// hostile face, which loads no outline, gives `hmtx`'s advance. O(1)
     /// at the default location, else O(r) with `HVAR`, else the glyph's
@@ -1214,15 +1215,15 @@ impl FaceInstance {
             .strain_by(Meter::Raster, weighted, weighted.min(LOAD_DRAIN));
     }
 
-    /// The largest metric magnitude after variations: 16 em.
+    /// The largest metric magnitude after variations.
     fn limit(&self) -> f32 {
-        16.0 * f32::from(self.0.face.head.units_per_em)
+        outline::limit(self.0.face.head.units_per_em)
     }
 
     /// The metrics at the instance: ascender, descender, and line gap from
     /// `hhea`, or `OS/2`'s typographic ones under `USE_TYPO_METRICS`, and
     /// x-height and cap height from `OS/2`, each moved by `MVAR`'s delta
-    /// and clamped to ±16 em.
+    /// and clamped to ±65.535 units, or ±16 em where that is more.
     /// O(log n + r) per metric.
     pub fn metrics(&self) -> FaceMetrics {
         let face = &self.0.face;
@@ -1251,8 +1252,8 @@ impl FaceInstance {
     }
 
     /// The font-wide metric `value`, in font units, moved by `MVAR`'s
-    /// delta for `tag` at the instance and clamped to ±16 em. O(log n +
-    /// r) for n `MVAR` records and r regions.
+    /// delta for `tag` at the instance and clamped to ±[`Self::limit`].
+    /// O(log n + r) for n `MVAR` records and r regions.
     fn vary(&self, value: i16, tag: &[u8; 4]) -> f32 {
         let face = &self.0.face;
         let mvar = match self.varied() {
@@ -2028,7 +2029,7 @@ mod tests {
         font_with(glyphs, Vec::new())
     }
 
-    /// [`font_of`], with the tables `extra` besides.
+    /// [`font_of`], with the tables `extra` besides or in place of its own.
     fn font_with(glyphs: &[Vec<u8>], extra: Vec<(&[u8; 4], Vec<u8>)>) -> Vec<u8> {
         let count = glyphs.len() as u16;
         let (glyf, loca, hmtx) = tables(glyphs);
@@ -2077,6 +2078,7 @@ mod tests {
             (b"loca", loca),
             (b"maxp", maxp.0),
         ];
+        tables.retain(|(tag, _)| extra.iter().all(|(other, _)| tag != other));
         tables.extend(extra);
         tables.sort_by_key(|&(tag, _)| *tag);
         sfnt(0x0001_0000, &tables)
@@ -2100,10 +2102,9 @@ mod tests {
         fvar.0
     }
 
-    /// A face of the square glyph 1 with a wght axis from 100 to 900 at
-    /// 400, whose `gvar` moves the square's 4 points and 4 phantom points
-    /// by `x` at 900.
-    fn varied_square(x: [i16; 8]) -> Arc<Face> {
+    /// A `gvar` of one axis that moves glyph 1's 4 points and 4 phantom
+    /// points by `x` at the axis's end.
+    fn gvar_moving(x: [i16; 8]) -> Vec<u8> {
         // One tuple, peak 1 on the axis, over all points: x deltas as
         // words, y deltas zero.
         let mut deltas = Bytes::default();
@@ -2123,10 +2124,15 @@ mod tests {
             .u16(0)
             .u32(26);
         gvar.u16(0).u16(0).u16(14).bytes(&deltas.0);
-        let data = font_with(
-            &[vec![], square()],
-            vec![(b"fvar", wght_fvar()), (b"gvar", gvar.0)],
-        );
+        gvar.0
+    }
+
+    /// A face of the square glyph 1 with a wght axis from 100 to 900 at
+    /// 400, whose `gvar` moves the square's 4 points and 4 phantom points
+    /// by `x` at 900.
+    fn varied_square(x: [i16; 8]) -> Arc<Face> {
+        let tables = vec![(b"fvar", wght_fvar()), (b"gvar", gvar_moving(x))];
+        let data = font_with(&[vec![], square()], tables);
         Arc::new(Face::parse(Cow::Owned(data), 0).unwrap())
     }
 
@@ -2158,6 +2164,32 @@ mod tests {
         assert_eq!(at(525.0), 250.0);
         assert_eq!(at(650.0), 0.0);
         assert_eq!(at(900.0), 0.0);
+    }
+
+    #[test]
+    fn a_glyph_wider_than_16_em_advances_and_draws_whole() {
+        // Glyph 1 is 50 hyphens joined, from 50 to 23.500 units of its
+        // advance of 23.550, both 100 units longer at 900.
+        let hyphens = [(50, 300), (50, 400), (23_500, 400), (23_500, 300)];
+        let hyphens = simple_glyph(&[hyphens.map(|(x, y)| (x, y, true)).to_vec()], false);
+        let mut hmtx = Bytes::default();
+        hmtx.u16(500).i16(0).u16(23_550).i16(50);
+        let tables = vec![
+            (b"fvar", wght_fvar()),
+            (b"gvar", gvar_moving([0, 0, 100, 100, 0, 100, 0, 0])),
+            (b"hmtx", hmtx.0),
+        ];
+        let data = font_with(&[vec![], hyphens], tables);
+        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+        for (weight, longer) in [(400.0, 0.0), (900.0, 100.0)] {
+            let instance = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), weight)]);
+            let (mut scratch, mut drawn) = (Scratch::default(), Vec::new());
+            assert_eq!(instance.advance(1, &mut scratch), 23_550.0 + longer);
+            instance
+                .outline(1, IDENTITY, &mut scratch, &mut drawn)
+                .unwrap();
+            assert!(drawn.contains(&Command::Line([23_500.0 + longer, 300.0])));
+        }
     }
 
     #[test]
