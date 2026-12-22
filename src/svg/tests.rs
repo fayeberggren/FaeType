@@ -796,6 +796,21 @@ fn spread_methods_repeat_the_whole_gradient_vector() {
 }
 
 #[test]
+fn strokes_and_fills_far_from_the_origin_meet() {
+    // `f32` holds both ends, but not the way back to the picture.
+    let far = |path: &str| {
+        let body = format!(r#"<g transform="translate(-100000007)"><path {path}/></g>"#);
+        draw(&doc(&body), 20, 20)
+    };
+    let stroke = far(r#"d="M100000008 10h16" stroke="black" stroke-width="4""#);
+    assert_eq!(stroke, far(r#"d="M100000008 8h16v4h-16z""#));
+    assert_eq!(
+        [0, 1, 16, 17].map(|x| at(&stroke, x, 10)[3]),
+        [0, 255, 255, 0]
+    );
+}
+
+#[test]
 fn shapes_past_the_coordinate_limit_keep_their_slopes() {
     let filled = |body: &str, points: [(u32, u32); 4]| {
         let p = draw(&doc(body), 20, 20);
@@ -848,6 +863,32 @@ fn shapes_past_the_coordinate_limit_keep_their_slopes() {
         ),
         [true, true, false, false]
     );
+}
+
+#[test]
+fn shapes_far_past_the_coordinate_limit_draw_as_near_ones_do() {
+    // A band across the picture whose ends lie past where `f32` places
+    // whole pixels: filled, stroked, and clipping.
+    for band in [
+        r#"<rect x="-SIZE" y="6" width="2SIZE" height="8" TURN/>"#,
+        r#"<path d="M-SIZE 10HSIZE" stroke="black" stroke-width="8" TURN/>"#,
+        r#"<path d="M-SIZE 10HSIZE" stroke="black" stroke-width="8"
+             vector-effect="non-scaling-stroke" TURN/>"#,
+        r##"<clipPath id="c"><rect x="-SIZE" y="6" width="2SIZE" height="8" TURN/></clipPath>
+            <rect width="20" height="20" clip-path="url(#c)"/>"##,
+    ] {
+        let band = band.replace("TURN", r#"transform="rotate(20 10 10)""#);
+        let [near, far] = ["000", "000000000"].map(|zeros| {
+            let body = band.replace("2SIZE", &format!("2{zeros}"));
+            draw(&doc(&body.replace("SIZE", &format!("1{zeros}"))), 20, 20)
+        });
+        assert_eq!(
+            [(10, 10), (2, 0)].map(|(x, y)| at(&near, x, y)[3]),
+            [255, 0]
+        );
+        let apart = near.pixels.iter().zip(&far.pixels);
+        assert!(apart.clone().all(|(a, b)| a.abs_diff(*b) <= 2), "{band}");
+    }
 }
 
 #[test]

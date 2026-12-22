@@ -443,9 +443,25 @@ struct Compiler<'a, 's> {
 struct Outline {
     /// In font units.
     commands: Vec<Command>,
+    /// The magnitudes its points' x and y reach.
+    reach: Point,
     info: Info,
     /// The overlap decision, once its first drawn flattening has taken it.
     overlap: Option<bool>,
+}
+
+/// The magnitudes the points of `commands` reach in x and in y. O(c) for c
+/// commands.
+fn reach(commands: &[Command]) -> Point {
+    commands.iter().fold([0.0; 2], |reach, command| {
+        let with = |[x, y]: Point, p: Point| [x.max(p[0].abs()), y.max(p[1].abs())];
+        match *command {
+            Command::Move(p) | Command::Line(p) => with(reach, p),
+            Command::Quad(c, p) => with(with(reach, c), p),
+            Command::Cubic(c0, c1, p) => with(with(with(reach, c0), c1), p),
+            Command::Close => reach,
+        }
+    })
 }
 
 impl Compiler<'_, '_> {
@@ -790,6 +806,7 @@ impl Compiler<'_, '_> {
             self.spend(self.scratch.work())?;
             self.charge(size_of::<Command>() * commands.len())?;
             let outline = loaded.map(|info| Outline {
+                reach: reach(&commands),
                 commands,
                 info,
                 overlap: None,
@@ -804,25 +821,27 @@ impl Compiler<'_, '_> {
         // anew.
         self.spend(count as u64)?;
         let kept = self.outlines[&glyph].as_ref().expect("a loaded outline");
-        // As the pen transforms each point: the same arithmetic in f32.
+        // As the pen transforms each point: the same arithmetic in f32, but
+        // for an outline whose sums' terms may pass 2²² px, which f32 rounds
+        // to half pixels and more, however near the sums come to 0.
         let t = transform.map(|v| v as f32);
-        let at = |p: Point| outline::apply(&t, p);
-        let commands: Vec<Command> = kept
-            .commands
-            .iter()
-            .map(|&command| match command {
-                Command::Move(p) => Command::Move(at(p)),
-                Command::Line(p) => Command::Line(at(p)),
-                Command::Quad(c, p) => Command::Quad(at(c), at(p)),
-                Command::Cubic(c0, c1, p) => Command::Cubic(at(c0), at(c1), at(p)),
-                Command::Close => Command::Close,
-            })
-            .collect();
+        let [x, y] = kept.reach;
+        let near = [0, 1].iter().all(|&axis| {
+            t[axis].abs() * x + t[axis + 2].abs() * y + t[axis + 4].abs() <= (1 << 22) as f32
+        });
+        let at = |p: Point| {
+            if near {
+                outline::apply(&t, p).map(f64::from)
+            } else {
+                apply(transform, p.map(f64::from))
+            }
+        };
         let mut polygons = Polygons::default();
         let room = MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>();
         let left = self.limit.saturating_sub(self.work);
         let limit = room.min(usize::try_from(left).unwrap_or(usize::MAX));
-        let Some(sampled) = flatten::flatten_within(&commands, &mut polygons, limit) else {
+        let Some(sampled) = flatten::flatten_mapped(&kept.commands, at, &mut polygons, limit)
+        else {
             return Err(Error::Graph(if limit == room {
                 "compiled size"
             } else {

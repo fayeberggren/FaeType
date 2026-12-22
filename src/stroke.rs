@@ -36,7 +36,7 @@
 //! a curve ends at the curve's point where its length reaches the dash's
 //! distance, cut across the curve's own normal there.
 
-use super::flatten::{cubic_points, quad_points};
+use super::flatten::{self, Polygons, cubic_points, quad_points};
 use super::outline::{Command, Transform};
 use super::raster::Path;
 use std::f64::consts::PI;
@@ -136,6 +136,9 @@ const PRECISION: f64 = 1.0 / (1u32 << 22) as f64;
 
 type V = [f64; 2];
 
+/// A [`Transform`] in f64.
+type Map = [f64; 6];
+
 fn add(a: V, b: V) -> V {
     [a[0] + b[0], a[1] + b[1]]
 }
@@ -158,9 +161,9 @@ fn normal(d: V) -> V {
     [-d[1], d[0]]
 }
 
-/// The point `p` under the transform `t`, in f64.
-fn map(t: &Transform, p: [f32; 2]) -> V {
-    let [a, b, c, d, e, f] = t.map(f64::from);
+/// The point `p` under the transform `t`.
+fn map(t: &Map, p: [f32; 2]) -> V {
+    let [a, b, c, d, e, f] = *t;
     let (x, y) = (f64::from(p[0]), f64::from(p[1]));
     [a * x + c * y + e, b * x + d * y + f]
 }
@@ -187,9 +190,54 @@ pub fn stroke(
     tolerance: f64,
 ) -> (Path, u64) {
     let mut work = (path.len() + style.dashes.len()) as u64;
-    let (points, ends) =
-        counted_outline(path, style, transform, tolerance, &mut work).unwrap_or_default();
+    let transform = transform.map(f64::from);
+    let (points, ends) = counted_outline(path, style, &transform, tolerance, &mut work)
+        .and_then(|outline| finish(&outline))
+        .unwrap_or_default();
     (Path::from_contours(points, ends, true), work)
+}
+
+/// Appends the outline [`stroke`] makes, but under a transform in f64, to
+/// `out` as polygons, its points in pixels cut to the flattener's
+/// coordinate limit before they round, and returns the work it took. O(as
+/// for [`stroke`]).
+pub(crate) fn stroke_polygons(
+    path: &[Command],
+    style: &StrokeStyle,
+    transform: &Map,
+    tolerance: f64,
+    out: &mut Polygons,
+) -> u64 {
+    let mut work = (path.len() + style.dashes.len()) as u64;
+    if let Some(outline) = counted_outline(path, style, transform, tolerance, &mut work) {
+        for contour in outline.contours() {
+            flatten::polygon(contour, out);
+        }
+    }
+    work
+}
+
+/// A stroke's outline, before it takes the transform to device space.
+struct Outline {
+    points: Vec<V>,
+    /// The end of each contour in `points`.
+    ends: Vec<usize>,
+    /// What still maps the points to device space.
+    after: Map,
+}
+
+impl Outline {
+    /// Each contour's points in device space.
+    fn contours(&self) -> impl Iterator<Item = impl Iterator<Item = V>> {
+        let [a, b, c, d, e, f] = self.after;
+        let at = move |&[x, y]: &V| [a * x + c * y + e, b * x + d * y + f];
+        let mut from = 0;
+        self.ends.iter().map(move |&end| {
+            let contour = &self.points[from..end];
+            from = end;
+            contour.iter().map(at)
+        })
+    }
 }
 
 /// A centre-line path with the style it is stroked in, as an atlas key
@@ -299,7 +347,10 @@ fn outline(
     transform: &Transform,
     tolerance: f64,
 ) -> Option<Vec<Vec<[f32; 2]>>> {
-    let (points, ends) = counted_outline(path, style, transform, tolerance, &mut 0)?;
+    let transform = transform.map(f64::from);
+    let (points, ends) = finish(&counted_outline(
+        path, style, &transform, tolerance, &mut 0,
+    )?)?;
     let mut start = 0;
     let contours = ends.iter().map(|&end| {
         let contour = points[start..end].to_vec();
@@ -309,16 +360,15 @@ fn outline(
     Some(contours.collect())
 }
 
-/// The points of the outline [`stroke`] makes and the end of each of its
-/// contours in them, `None` where it is empty, its work but the commands'
-/// and the dash lengths' added to `work`. O(c + s + d + j).
+/// The outline [`stroke`] makes, `None` where it is empty, its work but the
+/// commands' and the dash lengths' added to `work`. O(c + s + d + j).
 fn counted_outline(
     path: &[Command],
     style: &StrokeStyle,
-    transform: &Transform,
+    transform: &Map,
     tolerance: f64,
     work: &mut u64,
-) -> Option<(Vec<[f32; 2]>, Vec<usize>)> {
+) -> Option<Outline> {
     let width = f64::from(style.width);
     if !(width > 0.0 && width.is_finite() && tolerance > 0.0 && tolerance.is_finite()) {
         return None;
@@ -326,11 +376,11 @@ fn counted_outline(
     if !transform.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let [a, b, c, d, _, _] = transform.map(f64::from);
+    let [a, b, c, d, _, _] = *transform;
     if a * d - b * c == 0.0 {
         return None;
     }
-    const IDENTITY: Transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    const IDENTITY: Map = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let (before, after, tolerance) = if style.non_scaling {
         (*transform, IDENTITY, tolerance)
     } else {
@@ -413,13 +463,17 @@ fn counted_outline(
         return None;
     }
     *work += outliner.points.len() as u64;
-    finish(&outliner.points, &outliner.ends, &after)
+    Some(Outline {
+        points: outliner.points,
+        ends: outliner.ends,
+        after,
+    })
 }
 
 /// The transform's largest singular value: how far it stretches a unit
 /// vector at most. O(1).
-fn largest_stretch(t: &Transform) -> f64 {
-    let [a, b, c, d, _, _] = t.map(f64::from);
+fn largest_stretch(t: &Map) -> f64 {
+    let [a, b, c, d, _, _] = *t;
     let sum = a * a + b * b + c * c + d * d;
     let det = a * d - b * c;
     ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) * 0.5).sqrt()
@@ -427,7 +481,7 @@ fn largest_stretch(t: &Transform) -> f64 {
 
 /// The longer side of the bounding box of the path's points under `t`, 0
 /// without points, `None` when one is not finite. O(c) for c commands.
-fn path_extent(path: &[Command], t: &Transform) -> Option<f64> {
+fn path_extent(path: &[Command], t: &Map) -> Option<f64> {
     let mut finite = true;
     let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
     let mut visit = |p: [f32; 2]| {
@@ -805,7 +859,7 @@ impl Measured {
 /// pass [`MAX_VERTICES`], each checked before it is added. A curve is kept
 /// only where it adds a vertex, so the curves are no more than the
 /// vertices. O(c + s) for c commands and s segments.
-fn flatten(path: &[Command], t: &Transform, tolerance: f64) -> Option<Flattened> {
+fn flatten(path: &[Command], t: &Map, tolerance: f64) -> Option<Flattened> {
     let mut out = Flattened::default();
     let mut current: Option<Open> = None;
     // The start of the last subpath and the current point, from the origin
@@ -1967,19 +2021,17 @@ impl Outliner {
     }
 }
 
-/// The contours of `points` ending at `ends` under `t` as f32 points,
-/// consecutive repeats dropped, and contours that enclose nothing
-/// dropped, with the end of each contour kept; `None` when a point is not
-/// finite. O(p) for p points.
-fn finish(points: &[V], ends: &[usize], t: &Transform) -> Option<(Vec<[f32; 2]>, Vec<usize>)> {
-    let [a, b, c, d, e, f] = t.map(f64::from);
-    let mut out: Vec<[f32; 2]> = Vec::with_capacity(points.len());
-    let mut kept = Vec::with_capacity(ends.len());
-    let mut from = 0;
-    for &end in ends {
+/// The device-space contours of `outline` as f32 points, consecutive
+/// repeats dropped, and contours that enclose nothing dropped, with the end
+/// of each contour kept; `None` when a point is not finite. O(p) for p
+/// points.
+fn finish(outline: &Outline) -> Option<(Vec<[f32; 2]>, Vec<usize>)> {
+    let mut out: Vec<[f32; 2]> = Vec::with_capacity(outline.points.len());
+    let mut kept = Vec::with_capacity(outline.ends.len());
+    for contour in outline.contours() {
         let first = out.len();
-        for &[x, y] in &points[from..end] {
-            let p = [(a * x + c * y + e) as f32, (b * x + d * y + f) as f32];
+        for p in contour {
+            let p = p.map(|v| v as f32);
             if !(p[0].is_finite() && p[1].is_finite()) {
                 return None;
             }
@@ -1987,7 +2039,6 @@ fn finish(points: &[V], ends: &[usize], t: &Transform) -> Option<(Vec<[f32; 2]>,
                 out.push(p);
             }
         }
-        from = end;
         if out.len() > first + 1 && out[first] == out[out.len() - 1] {
             out.pop();
         }
@@ -2820,10 +2871,8 @@ mod tests {
                 for side in [1.0, -1.0] {
                     let (exact, outward) = if style.non_scaling {
                         let n = scale(normal(unit(tangent)), side * h);
-                        (
-                            add(map(transform, [point[0] as f32, point[1] as f32]), n),
-                            n,
-                        )
+                        let point = [point[0] as f32, point[1] as f32];
+                        (add(map(&transform.map(f64::from), point), n), n)
                     } else {
                         let n = scale(normal(unit(derivative)), side * h);
                         let p = add(point, n);
@@ -3039,7 +3088,7 @@ mod tests {
                 })
                 .collect();
             let total = before[3] + exact_length(&cubics[3], 0.0, 1.0);
-            let flattened = flatten(&path, &IDENTITY, tolerance).unwrap();
+            let flattened = flatten(&path, &IDENTITY.map(f64::from), tolerance).unwrap();
             let subpath = flattened.subpaths().next().unwrap();
             let mut lengths: Vec<f64> = subpath
                 .vertices
@@ -3160,7 +3209,7 @@ mod tests {
         let at_cusp = drawn(&larger);
         let bend = drawn(&[[0.3, 0.7], [1.67, 0.7], [0.3, 3.82], [1.67, 3.82]]);
         for (path, count) in [(&at_cusp, 25), (&bend, 9)] {
-            let flattened = flatten(path, &IDENTITY, tolerance).unwrap();
+            let flattened = flatten(path, &IDENTITY.map(f64::from), tolerance).unwrap();
             let points = flattened.subpaths().next().unwrap().vertices;
             assert_eq!(points.len(), count);
             for w in points.windows(2) {
@@ -3544,7 +3593,7 @@ mod tests {
         // folds at this width, and a span run backwards finds no normal in
         // its middle on the chord's side, so the outline alone would not
         // show one; this does.
-        let flattened = flatten(&path, &IDENTITY, tolerance).unwrap();
+        let flattened = flatten(&path, &IDENTITY.map(f64::from), tolerance).unwrap();
         let subpath = flattened.subpaths().next().unwrap();
         let mut cut = subpath.vertices.to_vec();
         cut.push(cut[0]);
@@ -3722,7 +3771,10 @@ mod tests {
             paths.push(drawn(&c));
         }
         for path in &paths {
-            for subpath in flatten(path, &IDENTITY, tolerance).unwrap().subpaths() {
+            for subpath in flatten(path, &IDENTITY.map(f64::from), tolerance)
+                .unwrap()
+                .subpaths()
+            {
                 for v in subpath.vertices {
                     let Some(curve) = v.curve else { continue };
                     let c = &subpath.curves[curve as usize];
@@ -3780,7 +3832,7 @@ mod tests {
             path.push(Command::Line(narrow(end)));
             // A dash ends `dash` along the line: past the curve's flattened
             // length.
-            let flattened = flatten(&drawn(&c), &IDENTITY, tolerance).unwrap();
+            let flattened = flatten(&drawn(&c), &IDENTITY.map(f64::from), tolerance).unwrap();
             let curved: f64 = (flattened.subpaths().next().unwrap().vertices)
                 .windows(2)
                 .map(|w| sub(w[1].p, w[0].p)[0].hypot(sub(w[1].p, w[0].p)[1]))

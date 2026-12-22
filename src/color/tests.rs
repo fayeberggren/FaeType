@@ -434,6 +434,59 @@ fn a_clip_box_clips_the_glyph() {
 }
 
 #[test]
+fn a_glyph_far_past_the_coordinate_limit_draws_as_a_near_one_does() {
+    // The unit square as a band across the clip box, turned by 20°, its
+    // ends 150 px and 4,5 × 10⁹ px away, past where `f32` places pixels.
+    let one = 1 << 16;
+    let turn = [61_584, 22_415, -22_415, 61_584, 500 * one, 300 * one];
+    let widen = |by: i32, child: P| P::Transform([by * one, 0, 0, one, 0, 0], Box::new(child));
+    let band = |child: P| P::Transform(turn, Box::new(child));
+    let square = || P::Translate(-500, 0, Box::new(glyph_fill(1, 0)));
+    let table = colr(
+        &[
+            (1, band(widen(30, square()))),
+            (2, band(widen(30_000, widen(30_000, square())))),
+        ],
+        &[],
+        &[(1, 2, [0, 0, 1000, 1000])],
+        &[],
+        &[],
+    );
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+    let [near, far] = [1, 2].map(|glyph| picture(draw(&instance, glyph).unwrap()));
+    assert_eq!(
+        [(5, -6), (1, -1)].map(|(x, y)| pixel(&near, x, y)[3]),
+        [255, 0]
+    );
+    let mut apart = near.picture.pixels.iter().zip(&far.picture.pixels);
+    assert!(apart.all(|(a, b)| a.abs_diff(*b) <= 2));
+}
+
+#[test]
+fn a_glyph_scaled_far_past_the_coordinate_limit_keeps_the_end_that_is_near() {
+    // The unit square from 297 px and 9 × 10⁹ px left of the clip box to
+    // 3 px inside it, where two terms that `f32` rounds cancel.
+    let one = 1 << 16;
+    let widen = |by: i32, child: P| P::Transform([by * one, 0, 0, one, 0, 0], Box::new(child));
+    let ending = |child: P| P::Translate(300, 0, Box::new(child));
+    let square = || P::Translate(-1000, 0, Box::new(glyph_fill(1, 0)));
+    let table = colr(
+        &[
+            (1, ending(widen(30, square()))),
+            (2, ending(widen(30_000, widen(30_000, square())))),
+        ],
+        &[],
+        &[(1, 2, [0, 0, 1000, 1000])],
+        &[],
+        &[],
+    );
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+    let [near, far] = [1, 2].map(|glyph| picture(draw(&instance, glyph).unwrap()));
+    assert_eq!(pixel(&near, 2, -1)[3], 255);
+    assert_eq!(near.picture, far.picture);
+}
+
+#[test]
 fn ill_formed_and_cyclic_paints_are_ignored_with_their_subgraphs() {
     let bases = [
         // A cycle through PaintColrLayers: layer 1 is the root itself.

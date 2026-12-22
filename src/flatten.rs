@@ -327,6 +327,20 @@ impl<'a> Flattener<'a> {
 /// coordinate limit are evaluated to find where they cross it. O(c +
 /// min(n, limit)) for c commands and n points it would sample.
 pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) -> Option<usize> {
+    flatten_mapped(commands, |p| p.map(f64::from), out, limit)
+}
+
+/// [`flatten_within`] of `commands` whose points `at` maps to device
+/// pixels, which keeps the course of an outline past where `f32` places
+/// whole pixels. O(as for [`flatten_within`]).
+#[inline(always)]
+pub(crate) fn flatten_mapped(
+    commands: &[Command],
+    at: impl Fn(Point) -> [f64; 2],
+    out: &mut Polygons,
+    limit: usize,
+) -> Option<usize> {
+    let units = |p: Point| units(at(p));
     let (points, ends) = (out.points.len(), out.ends.len());
     let mut flattener = Flattener::new(out, limit);
     let mut draw = |command: &Command| {
@@ -350,19 +364,24 @@ pub fn flatten_within(commands: &[Command], out: &mut Polygons, limit: usize) ->
             None => {
                 out.points.truncate(points);
                 out.ends.truncate(ends);
-                return cut_within(commands, out, limit);
+                return cut_mapped(commands, at, out, limit);
             }
         }
     }
     flattener.finish()
 }
 
-/// [`flatten_within`] of commands some of whose points are past the
+/// [`flatten_mapped`] of commands some of whose points are past the
 /// coordinate limit or not numbers. O(as for [`flatten_within`]).
 #[cold]
 #[inline(never)]
-fn cut_within(commands: &[Command], out: &mut Polygons, limit: usize) -> Option<usize> {
-    let at = |p: Point| scaled(p.map(f64::from));
+fn cut_mapped(
+    commands: &[Command],
+    at: impl Fn(Point) -> [f64; 2],
+    out: &mut Polygons,
+    limit: usize,
+) -> Option<usize> {
+    let at = |p: Point| scaled(at(p));
     let mut cutter = Cutter::new(Flattener::new(out, limit));
     for command in commands {
         let ok = match *command {
@@ -617,9 +636,9 @@ fn some_samples(
 /// `p`, in pixels, in raster units; `None` when a coordinate is past
 /// ±[`LIMIT`] or NaN. O(1).
 #[inline(always)]
-fn units([x, y]: Point) -> Option<[f64; 2]> {
+fn units([x, y]: [f64; 2]) -> Option<[f64; 2]> {
     let unit = f64::from(UNIT);
-    let (x, y) = (f64::from(x) * unit, f64::from(y) * unit);
+    let (x, y) = (x * unit, y * unit);
     (x.abs() <= LIMIT && y.abs() <= LIMIT).then_some([x, y])
 }
 

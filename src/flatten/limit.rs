@@ -426,6 +426,6 @@ mod tests {
                 assert!(some.points.len() < sampled);
             }
         }
-        assert_eq!(units([f32::NAN, 0.0]), None);
+        assert_eq!(units([f64::NAN, 0.0]), None);
     }
 }

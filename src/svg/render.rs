@@ -41,7 +41,7 @@ use crate::paint::{
 use crate::raster::{FillRule, Raster, UNIT};
 use crate::stroke::{self, StrokeStyle};
 
-/// What a unit of a stroke's work ([`stroke::stroke`]) counts against
+/// What a unit of a stroke's work ([`stroke::stroke_polygons`]) counts against
 /// the picture's [`paint::max_work`], measured in retired instructions. A
 /// pixel operation retires 44 to 55 (a solid fill, a group's composite)
 /// and up to 229 (a gradient's fill) beyond the picture's own 177 a pixel,
@@ -371,21 +371,6 @@ fn device_extent(b: &[i32; 4]) -> Extent {
     let unit = f64::from(UNIT);
     let r = b.map(|v| f64::from(v) / unit);
     (r[2] > r[0] && r[3] > r[1]).then_some(r)
-}
-
-/// The commands under `m`, as `f32` device points. O(c).
-fn transformed(commands: &[Command], m: &Affine) -> Vec<Command> {
-    let at = |p: [f32; 2]| apply(m, p.map(f64::from)).map(|v| v as f32);
-    commands
-        .iter()
-        .map(|&command| match command {
-            Command::Move(p) => Command::Move(at(p)),
-            Command::Line(p) => Command::Line(at(p)),
-            Command::Quad(c, p) => Command::Quad(at(c), at(p)),
-            Command::Cubic(c0, c1, p) => Command::Cubic(at(c0), at(c1), at(p)),
-            Command::Close => Command::Close,
-        })
-        .collect()
 }
 
 /// The bounding box of `rect` under `m`. O(1).
@@ -939,10 +924,10 @@ impl<'a> Compiler<'a> {
         m: &Affine,
         rule: FillRule,
     ) -> Result<Option<(Shape, [f64; 4])>, Error> {
-        let device = transformed(commands, m);
         let mut polygons = Polygons::default();
         let room = MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>();
-        let Some(sampled) = flatten::flatten_within(&device, &mut polygons, room) else {
+        let at = |p: [f32; 2]| apply(m, p.map(f64::from));
+        let Some(sampled) = flatten::flatten_mapped(commands, at, &mut polygons, room) else {
             return Err(Error::Limit("compiled size"));
         };
         self.spend(sampled as u64)?;
@@ -968,20 +953,16 @@ impl<'a> Compiler<'a> {
 
     /// The stroke of `commands`, in user space, under `m`, its work
     /// charged at [`STROKE_UNIT`] a unit ([`Compiler::spend`]). O(as for
-    /// [`stroke::stroke`]).
+    /// [`stroke::stroke_polygons`]).
     fn stroke_shape(
         &mut self,
         commands: &[Command],
         style: &StrokeStyle,
         m: &Affine,
     ) -> Result<Option<(Shape, [f64; 4])>, Error> {
-        let t = m.map(|v| v as f32);
-        let (outline, work) = stroke::stroke(commands, style, &t, flatten::TOLERANCE);
-        self.spend(work.saturating_mul(STROKE_UNIT))?;
         let mut polygons = Polygons::default();
-        for contour in outline.contours() {
-            flatten::polygon(contour.iter().map(|p| p.map(f64::from)), &mut polygons);
-        }
+        let work = stroke::stroke_polygons(commands, style, m, flatten::TOLERANCE, &mut polygons);
+        self.spend(work.saturating_mul(STROKE_UNIT))?;
         self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
         let Some(extent) = polygons.bounds().and_then(|b| device_extent(&b)) else {
             return Ok(None);

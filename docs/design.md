@@ -2516,10 +2516,11 @@ googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is
 ## Stroker
 
 `stroke(path, style, transform, tolerance) -> (Path, u64)` turns a centre-line
-path into an overlap-flagged fill outline for nonzero winding. It serves SVG
-strokes and a caller's centre-line icon paths. The outline goes to the ordinary
-rasteriser, so stroked and filled paths share coverage, the atlas, and the
-executors.
+path into an overlap-flagged fill outline for nonzero winding. It serves a
+caller's centre-line icon paths. SVG strokes take the same outline as polygons
+in raster units, from `f64` points (`stroke_polygons`). Either goes to the
+ordinary rasteriser, so stroked and filled paths share coverage, the atlas, and
+the executors.
 
 | Step | Cost |
 |---|---|
