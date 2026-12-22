@@ -26,6 +26,7 @@ use crate::unicode::complex;
 use crate::unicode::segment::{graphemes, line_breaks};
 
 use super::shaped::{Cluster, Kind, Shaped, Source, is_space, shape_range};
+use super::tabs::TabStops;
 
 /// A grapheme cluster boundary.
 pub(super) const GRAPHEME: u8 = 1;
@@ -75,6 +76,8 @@ pub(super) fn order(shaped: &[Arc<Shaped>], first: usize) -> Vec<(usize, usize)>
 /// a break opportunity, else 0, and the first after each, up to the count,
 /// which is one; and whether a line break before each cuts an item where its
 /// shaping is not safe to break.
+/// The tabs, whose advances depend on where on a line they stand, count as
+/// 0.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Reach {
     x: Vec<f64>,
@@ -88,6 +91,8 @@ pub(super) struct Reach {
     /// The indices that a mandatory break ends a line at, in order, the last
     /// of them the count.
     mandatory: Vec<usize>,
+    /// The indices of the tabs, in order.
+    tabs: Vec<usize>,
 }
 
 impl Reach {
@@ -110,6 +115,7 @@ impl Reach {
             shown: Vec::with_capacity(count + 1),
             unsafe_before: Vec::with_capacity(count + 1),
             mandatory: Vec::new(),
+            tabs: Vec::new(),
         };
         let (mut x, mut content) = (0.0f64, 0.0f64);
         let (mut last, mut shown) = (0usize, 0usize);
@@ -127,6 +133,9 @@ impl Reach {
                     shown = k + 1;
                 }
                 content = content.max(x);
+            }
+            if cluster.kind == Kind::Tab {
+                reach.tabs.push(k);
             }
             let flag = flags[cluster.range.end - start];
             if flag & BREAK != 0 {
@@ -150,6 +159,13 @@ impl Reach {
     fn stop(&self, first: usize) -> usize {
         self.mandatory[self.mandatory.partition_point(|&end| end <= first)]
     }
+
+    /// The first tab from cluster `first` on, or the count of clusters.
+    /// O(log t) for t tabs.
+    fn tab(&self, first: usize) -> usize {
+        let next = self.tabs.partition_point(|&tab| tab < first);
+        self.tabs.get(next).copied().unwrap_or(self.x.len() - 1)
+    }
 }
 
 /// Whether `cluster`, of `text`, has a character that shaping does not hide.
@@ -161,9 +177,10 @@ fn shows(text: &str, cluster: &Cluster) -> bool {
 
 /// The ends that a line may take, from its first cluster in the order, and
 /// the content reached at each, which never falls from one to the next: how
-/// far past `base` the line's clusters reach by their items' own advances,
-/// without the white space and separators that end them. Two ends are alike
-/// when nothing between them shows, and only the last of such ends a line.
+/// far past `base` the line's clusters reach by their items' own advances
+/// and to its tab stops, without the white space and separators that end
+/// them. Two ends are alike when nothing between them shows, and only the
+/// last of such ends a line.
 struct Ends<'a> {
     first: usize,
     base: f64,
@@ -262,6 +279,11 @@ impl Piece {
         let x = &self.shaped.cluster_x;
         x[self.clusters.end] - x[self.clusters.start]
     }
+
+    /// Whether it is a tab, which is a piece alone. O(1).
+    pub fn is_tab(&self) -> bool {
+        self.shaped.is_tab()
+    }
 }
 
 /// What breaking one paragraph reads, and the cache it shapes pieces
@@ -275,6 +297,7 @@ pub(super) struct Breaker<'a> {
     /// and their [`Reach`].
     pub order: &'a [(usize, usize)],
     pub reach: &'a Reach,
+    pub tabs: TabStops,
     pub max_width: f64,
     /// How many more clusters [`Breaker::fit`] and [`Breaker::ends`] may
     /// measure one by one, from [`WORK`] times the paragraph's.
@@ -302,13 +325,14 @@ fn measure(pieces: &[Piece]) -> f64 {
 
 impl<'a> Breaker<'a> {
     /// The breaker of the paragraph `source`, whose clusters `order` takes
-    /// from `shaped`, with their `reach`, into lines `max_width` wide, not
-    /// negative, shaping through `cache`. O(1).
+    /// from `shaped`, with their `reach`, into lines with `tabs` and
+    /// `max_width` wide, not negative, shaping through `cache`. O(1).
     pub fn new(
         cache: &'a mut ShapeCache,
         source: Source<'a>,
         shaped: &'a [Arc<Shaped>],
         (order, reach): (&'a [(usize, usize)], &'a Reach),
+        tabs: TabStops,
         max_width: f32,
     ) -> Breaker<'a> {
         Breaker {
@@ -317,6 +341,7 @@ impl<'a> Breaker<'a> {
             shaped,
             order,
             reach,
+            tabs,
             max_width: f64::from(max_width),
             work: WORK * order.len(),
             spare: Vec::new(),
@@ -332,11 +357,12 @@ impl<'a> Breaker<'a> {
     /// cluster that starts the next line. It ends at the last opportunity
     /// that fits, else after the last cluster that does, else after the
     /// first and what hangs after it. O(log c + p) for its p pieces, plus
-    /// O(e) for the e ends [`Breaker::ends`] sums where the line starts after
-    /// a negative advance, and [`Breaker::fit`]'s
+    /// O(e) for the e ends [`Breaker::ends`] sums where the line holds a
+    /// tab or starts after a negative advance, and [`Breaker::fit`]'s
     /// shaping and measuring of each end tried that cuts an item unsafely,
     /// or whose line's start does. Over a paragraph's lines that is O(c)
-    /// clusters measured, and their characters shaped, for any font.
+    /// clusters measured, and their characters shaped, for any text and
+    /// font.
     pub fn line(&mut self, first: usize, out: &mut Vec<Piece>) -> (usize, Broken) {
         let ends = self.ends(first);
         let (next, room) = self
@@ -364,28 +390,34 @@ impl<'a> Breaker<'a> {
     }
 
     /// The ends a line from cluster `first` may take, up to the first
-    /// mandatory break. The [`Reach`] gives their content, O(log m) for m
-    /// mandatory breaks, except where a negative advance leaves the content
-    /// reached before the line past its start. There one running sum gives
-    /// it, up to the farthest end tried, O(e) for these e ends.
+    /// mandatory break. The [`Reach`] gives their content, O(log m + log t)
+    /// for m mandatory breaks and t tabs, except past a tab, and where a
+    /// negative advance leaves the content reached before the line past its
+    /// start. Where such an end may be tried, one running sum gives the
+    /// content, up to the farthest end tried, O(e) for these e ends.
     fn ends(&mut self, first: usize) -> Ends<'a> {
         let reach = self.reach;
         let last = reach.stop(first);
         let (base, content) = (reach.x[first], &reach.content);
-        if content[first] <= base {
+        let mut most = self.most();
+        let tab = reach.tab(first).min(last);
+        let beyond = content[tab] > (base + most).max(content[first + 1]);
+        if content[first] <= base && (tab == last || beyond) {
             return Ends {
                 first,
                 base,
-                content: Cow::Borrowed(&content[first..=last]),
-                shown: Cow::Borrowed(&reach.shown[first..=last]),
+                content: Cow::Borrowed(&content[first..=tab]),
+                shown: Cow::Borrowed(&reach.shown[first..=tab]),
             };
         }
-        let mut most = self.most();
         let (mut content, mut shown) = (vec![0.0f64], vec![0usize]);
         let (mut x, mut reached, mut last_shown) = (0.0f64, 0.0f64, 0usize);
         for &at in &self.order[first..last] {
             let cluster = self.cluster(at);
-            x += f64::from(cluster.advance);
+            x += f64::from(match cluster.kind {
+                Kind::Tab => self.tabs.advance(x),
+                _ => cluster.advance,
+            });
             if !cluster.kind.hangs() {
                 if x > reached || shows(self.source.text, cluster) {
                     last_shown = first + content.len();
@@ -500,7 +532,7 @@ impl<'a> Breaker<'a> {
     /// the width it needs to end there: at least its content by the items'
     /// own advances, by which the search that finds the end starts, so in
     /// any width from that to this one the line ends at `end` too. O(1)
-    /// where it does not, else O(p) for its p pieces; where an
+    /// where it does not, else O(p) for its p pieces, tabs or not; where an
     /// end cuts an item unsafely, always that, the shaping of the pieces
     /// cut, and the measuring of the line's clusters, until `work` is spent
     /// and the items' own advances decide.
@@ -563,11 +595,13 @@ impl<'a> Breaker<'a> {
     /// Puts in `out`, whatever it held, the pieces of the items over
     /// clusters `first..next` of the order, in logical order: the clusters
     /// of an item's shaping where both of the piece's cuts are safe, or else
-    /// the piece reshaped. O(items on the line) plus the reshaping.
+    /// the piece reshaped, and each tab advancing to its stop. O(items on
+    /// the line) plus the reshaping.
     fn pieces(&mut self, first: usize, next: usize, out: &mut Vec<Piece>) {
         out.clear();
         let shaped = self.shaped;
         let (start, end) = (self.order[first], self.order[next - 1]);
+        let mut x = 0.0f64;
         for (index, whole) in (start.0..).zip(&shaped[start.0..=end.0]) {
             let clusters = &whole.clusters;
             let from = if index == start.0 { start.1 } else { 0 };
@@ -578,7 +612,9 @@ impl<'a> Breaker<'a> {
             };
             let cut = (from > 0 && clusters[from].unsafe_before)
                 || (to < clusters.len() && clusters[to].unsafe_before);
-            out.push(if cut {
+            let piece = if whole.is_tab() {
+                Piece::whole(whole.advanced(self.tabs.advance(x)))
+            } else if cut {
                 let range = clusters[from].range.start..clusters[to - 1].range.end;
                 Piece::whole(shape_range(self.cache, &self.source, &whole.item, range))
             } else {
@@ -586,7 +622,9 @@ impl<'a> Breaker<'a> {
                     shaped: whole.clone(),
                     clusters: from..to,
                 }
-            });
+            };
+            x += piece.advance();
+            out.push(piece);
         }
     }
 }
@@ -630,7 +668,8 @@ mod tests {
             flags: &paragraph.flags,
         };
         let clusters = (&paragraph.order[..], &paragraph.reach);
-        Breaker::new(cache, source, &layout.shaped, clusters, max_width)
+        let (shaped, tabs) = (&layout.shaped, layout.tabs);
+        Breaker::new(cache, source, shaped, clusters, tabs, max_width)
     }
 
     /// The lines `breaker` breaks its paragraph into: where each ends in
@@ -730,9 +769,13 @@ mod tests {
         // advances, and Noto Nastaliq Urdu's words slope and overlap.
         let [_, _, neue, _] = test_fonts::bundled();
         let neue = FaceInstance::new(neue, &[]);
-        let text = "T-TTT_jj_jT sf-sfTTa-A To-TAV-A-";
-        let (past, _) = check(text, &neue, 20.0, 0..400);
-        assert!(past > 0);
+        for text in [
+            "T-TTT_jj_jT sf-sfTTa-A To-TAV-A-",
+            "T-TTT\t_jj_jT sf-sf\tTTa-A\t\tTo-TAV-A-",
+        ] {
+            let (past, _) = check(text, &neue, 20.0, 0..400);
+            assert!(past > 0);
+        }
         // A hidden character after white space adds the white space to the
         // content, so it goes with what follows.
         let text = "To \u{ad}Ta\t\u{ad}T \u{2060}\u{ad} A\u{2060}\u{ad}";
@@ -770,6 +813,34 @@ mod tests {
             let clusters = breaker.order.len();
             let spent = WORK * clusters - breaker.work;
             assert!(spent <= 3 * clusters, "{spent} of {clusters}");
+        }
+    }
+
+    #[test]
+    fn a_line_with_tabs_is_summed_once() {
+        let [_, _, neue, _] = test_fonts::bundled();
+        let neue = FaceInstance::new(neue, &[]);
+        let mut cache = ShapeCache::new();
+        let width = lay(&mut cache, "\tA", &neue, 100.0).width() - 1.0;
+        for count in [500, 1000] {
+            let nothing = "\u{2061}\u{200b}".repeat(count);
+            for text in [
+                format!("\tA{nothing}V"),
+                format!("\t{nothing}a"),
+                format!("AV\t{nothing}\tAV"),
+                "\t".repeat(count),
+                "AV\t".repeat(count),
+            ] {
+                let layout = lay(&mut cache, &text, &neue, 100.0);
+                for part in 0..16 {
+                    let width = width * part as f32 / 8.0;
+                    let mut breaker = breaker(&mut cache, &layout, width);
+                    lines(&mut breaker);
+                    let clusters = breaker.order.len();
+                    let spent = WORK * clusters - breaker.work;
+                    assert!(spent <= 8 * clusters, "{spent} of {clusters} in {width}");
+                }
+            }
         }
     }
 

@@ -37,9 +37,11 @@ pub struct Glyph {
 
 /// Glyphs of one face, size, presentation, style span, and bidi level, in
 /// visual order from left to right: a shaped item's glyphs cut where the
-/// span changes, so each run paints in its span's colour and decoration.
-/// It holds the shaping it draws from and its place, and gives its glyphs
-/// when read; two runs are equal when they draw the same glyphs alike.
+/// span changes, so each run paints in its span's colour and decoration; or
+/// a tab, without glyphs, over whose width its span's decoration runs. It
+/// holds the shaping it draws from and its place, and gives its glyphs when
+/// read; two runs are equal when they draw the same glyphs alike, over the
+/// same width.
 #[derive(Clone, Debug)]
 pub struct GlyphRun {
     pub face: FaceInstance,
@@ -59,6 +61,22 @@ pub struct GlyphRun {
 }
 
 impl GlyphRun {
+    /// Its left edge in pixels from the paragraph's left. O(1).
+    pub fn x(&self) -> f32 {
+        let leftmost = if self.segment.rtl() {
+            self.clusters.end - 1
+        } else {
+            self.clusters.start
+        };
+        self.segment.place(leftmost).x
+    }
+
+    /// Its advance width in pixels, with its white space, even that which
+    /// hangs at its line's end, and its justification. O(1).
+    pub fn width(&self) -> f32 {
+        self.segment.advance(self.clusters.clone()) as f32
+    }
+
     /// Its glyphs from left to right, each placed in the paragraph, on
     /// its line's baseline moved up by its item's baseline shift; the
     /// separators that end a line draw none. O(clusters + glyphs).
@@ -105,14 +123,15 @@ impl GlyphRun {
 }
 
 impl PartialEq for GlyphRun {
-    /// The same face, size, presentation, span, and level, and the same
-    /// glyphs at the same places. O(clusters + glyphs).
+    /// The same face, size, presentation, span, and level, the same place,
+    /// and the same glyphs at the same places. O(clusters + glyphs).
     fn eq(&self, other: &GlyphRun) -> bool {
         self.face == other.face
             && self.size == other.size
             && self.presentation == other.presentation
             && self.span == other.span
             && self.level == other.level
+            && (self.x(), self.width()) == (other.x(), other.width())
             && self.glyphs().eq(other.glyphs())
     }
 }
@@ -199,20 +218,23 @@ impl Segment {
         (self.justify.each * self.opportunities(k..k + 1) as f64) as f32
     }
 
+    /// The advance of its clusters `range`, with their justification space.
+    /// O(1).
+    fn advance(&self, range: Range<usize>) -> f64 {
+        let x = &self.shaped.cluster_x;
+        let space = self.justify.each * self.opportunities(range.clone()) as f64;
+        x[range.end] - x[range.start] + space
+    }
+
     /// Cluster `k` placed. O(1).
     pub fn place(&self, k: usize) -> Placed<'_> {
-        let shaped = &*self.shaped;
-        let (first, end) = (self.clusters.start, self.clusters.end);
-        let each = self.justify.each;
-        let before = if self.rtl() {
-            let after = shaped.cluster_x[end] - shaped.cluster_x[k + 1];
-            after + each * self.opportunities(k + 1..end) as f64
+        let left = if self.rtl() {
+            k + 1..self.clusters.end
         } else {
-            let before = shaped.cluster_x[k] - shaped.cluster_x[first];
-            before + each * self.opportunities(first..k) as f64
+            self.clusters.start..k
         };
-        let x = self.x + before as f32;
-        let cluster = &shaped.clusters[k];
+        let x = self.x + self.advance(left) as f32;
+        let cluster = &self.shaped.clusters[k];
         let extra = self.extra(k);
         Placed {
             cluster,
@@ -437,23 +459,22 @@ pub(super) struct Context<'a> {
 
 /// The line `broken` of `pieces` placed with its top at `top`: its pieces
 /// cut, when the context's paragraph is not uniform, into segments of one
-/// level, at the levels after L1 of their clusters' first characters,
-/// which the context gives for the paragraph as one line, the clusters
-/// that end the line holding only characters L1 resets there taking the
-/// paragraph's level; the segments reordered by
-/// L2, which, a segment's level being uniform, reverses the clusters of
-/// each odd one and keeps each cluster's glyphs in their shaped order,
-/// which is visual, so a run shaped right to left reads right to left
-/// and marks stay with their bases (L3); justified when the context asks
-/// and a soft break ends it, the space shared equally by the
-/// opportunities between its content clusters and put after each
-/// opportunity's cluster on its logical end's side; its metrics the
-/// largest of its pieces' faces', moved by their items' baseline shifts;
-/// a glyph run for each part of a segment in one span (that of a
-/// cluster's first character, or for the ellipsis the span it is shaped
-/// in) that draws a glyph. O(pieces + h + segments + runs × (log
-/// spans + log clusters)) for the h clusters that hang at its end, plus
-/// the line's clusters and the bytes of those that end it for a line of a
+/// level, at the levels after L1 of their clusters' first characters, which
+/// the context gives for the paragraph as one line, the clusters that end
+/// the line holding only characters L1 resets there taking the paragraph's
+/// level; the segments reordered by L2, which, a segment's level being
+/// uniform, reverses the clusters of each odd one and keeps each cluster's
+/// glyphs in their shaped order, which is visual, so a run shaped right to
+/// left reads right to left and marks stay with their bases (L3); justified
+/// when the context asks and a soft break ends it, the space shared equally
+/// by the opportunities between its content clusters past the last tab among
+/// them and put after each opportunity's cluster on its logical end's side;
+/// its metrics the largest of its pieces' faces', moved by their items'
+/// baseline shifts; a glyph run for each part of a segment in one span (that
+/// of a cluster's first character, or for the ellipsis the span it is shaped
+/// in) that draws a glyph or is a tab. O(pieces + h + segments + runs × (log
+/// spans + log clusters)) for the h clusters that hang at its end, plus the
+/// line's clusters and the bytes of those that end it for a line of a
 /// paragraph that is not uniform.
 pub(super) fn place(
     context: &Context,
@@ -491,6 +512,13 @@ pub(super) fn place(
         }
     }
 
+    // No space goes before the last tab among the content, so that what
+    // follows it stays at its stop (CSS Text 3, 6.1).
+    let tab = context
+        .justify
+        .and(last)
+        .and_then(|(q, _)| pieces[..q].iter().rposition(Piece::is_tab));
+
     // A piece's justification: the cluster its clusters take none from,
     // and whether its last cluster opens onto the next piece's first.
     let justify = |p: usize| {
@@ -499,6 +527,7 @@ pub(super) fn place(
         }
         let piece = &pieces[p];
         let end = match last {
+            _ if tab.is_some_and(|tab| p <= tab) => piece.clusters.start,
             Some((q, _)) if p < q => piece.clusters.end,
             Some((q, k)) if p == q => k,
             _ => piece.clusters.start,
@@ -599,10 +628,7 @@ pub(super) fn place(
     let mut x = 0.0f64;
     let first_run = all_runs.len();
     for segment in &mut segments[first_segment..] {
-        let advances = &segment.shaped.cluster_x;
-        let (first, end) = (segment.clusters.start, segment.clusters.end);
-        let space = segment.justify.each * segment.opportunities(first..end) as f64;
-        let width = advances[end] - advances[first] + space;
+        let width = segment.advance(segment.clusters.clone());
         segment.x = x as f32;
         segment.width = width as f32;
         x += width;
@@ -630,8 +656,8 @@ pub(super) fn place(
 }
 
 /// Pushes `segment`'s glyph runs to `runs`, from left to right: one for
-/// each part of it in one span that draws a glyph, the ellipsis in the
-/// span it is shaped in. O(parts × (log spans + log clusters)).
+/// each part of it in one span that draws a glyph or is a tab, the ellipsis
+/// in the span it is shaped in. O(parts × (log spans + log clusters)).
 fn runs_of(context: &Context, segment: &Segment, baseline: f32, runs: &mut Vec<GlyphRun>) {
     let shaped = &*segment.shaped;
     let item = &shaped.item;
@@ -640,8 +666,8 @@ fn runs_of(context: &Context, segment: &Segment, baseline: f32, runs: &mut Vec<G
     };
     let clusters = &shaped.clusters;
     // A face's shaping has glyphs for every cluster or, drawing nothing it
-    // covers, for none.
-    if shaped.glyphs().is_empty() {
+    // covers, for none, and a tab has none.
+    if shaped.glyphs().is_empty() && !shaped.is_tab() {
         return;
     }
     let spans = context.spans;

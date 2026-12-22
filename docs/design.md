@@ -1006,6 +1006,7 @@ Some characters count as covered without a glyph of their own:
 | Characters | Counted as covered by |
 |---|---|
 | Every `Default_Ignorable_Code_Point`: ZWJ, ZWNJ, variation selectors, bidi marks and isolates, the soft hyphen, the word joiner, CGJ, and tag characters | Every face |
+| The tab, and the separators that end lines, which draw nothing | Every face |
 | Unicode spaces (`Zs`), except U+1680 OGHAM SPACE MARK, which has a visible glyph | Every face with U+0020, which draws them, as in HarfBuzz's space fallback |
 
 **The chain.** A style names its faces in one of two ways:
@@ -1059,6 +1060,24 @@ have no spaces between them. Advances come from the shaped runs.
 
 Words are not hyphenated.
 
+**Tabs.** A tab draws nothing and advances to the next tab stop, as CSS Text 3
+(4.1.2) has it.
+
+- The stops lie at multiples of eight spaces, `tab-size`'s initial value, in the
+  first face and size of the text's first span.
+- A stop less than half a "0" away is passed over for the next.
+- They are measured from the line's start, where CSS measures from the edge of
+  the block that holds it. The two are the same on a line aligned to the start.
+  On any other, the line's place depends on its width, and so on its tabs, and
+  the stops move with it.
+- Justification widens only what follows the last tab among a line's content,
+  so that text stays at its stops.
+- A tab has a glyph run without glyphs, over which its span's underline can
+  run on.
+
+Every other control draws its face's glyph or `.notdef`, visible as CSS Text 3
+(4) asks.
+
 A layout keeps its shaped items, with sums over each paragraph's clusters: the
 advance and the content reached before each, and the opportunities, mandatory or
 not, on either side of it.
@@ -1070,9 +1089,9 @@ not, on either side of it.
 - **The work is bounded.** A paragraph measures 32 clusters in this way for each
   it has. After that, its lines end where the advances of the shaped items put
   them.
-- **Negative advances**, which positioning can give, can leave the content
-  reached before a line past the line's start. Then the line's clusters are
-  summed, up to twice its width.
+- **Tabs, and negative advances**, which positioning can give, make a line's
+  content depend on where the line starts. Its clusters are then summed once, up
+  to twice its width.
 - **A width fits what it was measured from.** Cluster advances are multiples of
   1/65.536 px, whose sums in `f64` are exact however they are taken. A layout
   whose lines fit keeps them in every width from the largest that they report
@@ -2802,7 +2821,7 @@ dictionaries.
 
 - its lines, with their metrics and baseline table (`Line::baselines`);
 - each line's glyph runs (`runs(line)`), whose `glyphs()` places each glyph as
-  it is read;
+  it is read, and whose `x()` and `width()` say where to draw a decoration;
 - `hit_test` and `caret`;
 - whether `max_lines` cut the text (`truncated`), with the ellipsis on the last
   line when it did;

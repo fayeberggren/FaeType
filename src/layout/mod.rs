@@ -15,6 +15,7 @@ mod hit;
 mod itemize;
 mod line;
 mod shaped;
+mod tabs;
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -40,6 +41,7 @@ use shaped::{
 };
 
 use crate::tables::base::Baselines;
+use tabs::TabStops;
 
 /// How a span's characters are shaped and painted. Spans whose styles
 /// differ only in colour and decoration shape as one, so joining,
@@ -124,6 +126,7 @@ pub struct ParagraphLayout {
     spans: Vec<StyleSpan>,
     /// The faces breaking reads for each span.
     span_faces: Vec<SpanFaces>,
+    tabs: TabStops,
     /// The bidi paragraphs, in order, and their items' shaping.
     paragraphs: Vec<Prepared>,
     shaped: Vec<Arc<Shaped>>,
@@ -213,6 +216,14 @@ impl ParagraphLayout {
         let span_faces: Vec<SpanFaces> = (0..spans.len())
             .map(|span| resolver.span_faces(span).clone())
             .collect();
+        // The first span that holds text stands for the paragraph's style.
+        let holds_text = |span: &StyleSpan| !span.range.is_empty();
+        let tabs = match spans.iter().position(holds_text) {
+            Some(span) if text.contains('\t') => {
+                TabStops::new(cache, &spans[span].style, span_faces[span].first.as_ref())
+            }
+            _ => TabStops::default(),
+        };
         let mut shaped = Vec::new();
         let mut paragraphs = Vec::new();
         for range in bidi::paragraphs(text) {
@@ -270,6 +281,7 @@ impl ParagraphLayout {
             text: text.to_owned(),
             spans: spans.to_vec(),
             span_faces,
+            tabs,
             paragraphs,
             shaped,
             end_level,
@@ -344,7 +356,8 @@ impl ParagraphLayout {
                 flags,
             };
             let clusters = (&prepared.order[..], &prepared.reach);
-            let mut breaker = Breaker::new(cache, source, &self.shaped, clusters, max_width);
+            let (shaped, tabs) = (&self.shaped, self.tabs);
+            let mut breaker = Breaker::new(cache, source, shaped, clusters, tabs, max_width);
             let mut context = line::Context {
                 text,
                 levels: &prepared.levels,
@@ -481,14 +494,15 @@ fn byte_levels(text: &str, bidi: &Paragraph) -> Vec<u8> {
     levels
 }
 
-/// The items of the bidi paragraph `text[paragraph]`, whose characters
-/// have `levels` and which has the break `flags`: its runs of one level
-/// and of style spans that shape alike, between mandatory breaks, so no
-/// cluster holds one, each grapheme cluster whole at its first character's
-/// level and in its span, itemised by script, presentation, and face, each
-/// item taking the first span of its run, its faces from `resolver`.
-/// O(n × faces + s × (faces + features)) for s spans, the second from
-/// comparing styles at each span change, plus the resolver's work.
+/// The items of the bidi paragraph `text[paragraph]`, whose characters have
+/// `levels` and which has the break `flags`: each tab alone, and between
+/// them its runs of one level and of style spans that shape alike, between
+/// mandatory breaks, so no cluster holds one, each grapheme cluster whole at
+/// its first character's level and in its span, itemised by script,
+/// presentation, and face, each item taking the first span of its run, its
+/// faces from `resolver`. O(n × faces + s × (faces + features)) for s spans,
+/// the second from comparing styles at each span change, plus the resolver's
+/// work.
 fn paragraph_items(
     text: &str,
     paragraph: &Range<usize>,
@@ -502,6 +516,7 @@ fn paragraph_items(
     let mut span = spans.partition_point(|span| span.range.end <= paragraph.start);
     // Whether the current span shapes like the last run's first span.
     let (mut previous, mut alike) = (usize::MAX, false);
+    let mut after_tab = false;
     for ((offset, c), &level) in local.char_indices().zip(levels) {
         let end = offset + c.len_utf8();
         if flags[offset] & breaking::GRAPHEME == 0 {
@@ -520,8 +535,10 @@ fn paragraph_items(
                 .is_some_and(|&(_, first, _)| spans[first].style.shapes_like(&spans[span].style));
         }
         let mandatory = flags[offset] & breaking::MANDATORY != 0;
+        let apart = mandatory || after_tab || c == '\t';
+        after_tab = c == '\t';
         match runs.last_mut() {
-            Some((range, _, l)) if alike && *l == level && !mandatory => range.end = end,
+            Some((range, _, l)) if alike && *l == level && !apart => range.end = end,
             _ => {
                 runs.push((offset..end, span, level));
                 alike = true;

@@ -63,6 +63,14 @@ impl Item {
         self.level % 2 == 1
     }
 
+    pub fn direction(&self) -> Direction {
+        if self.rtl() {
+            Direction::RightToLeft
+        } else {
+            Direction::LeftToRight
+        }
+    }
+
     /// Its face's baselines for its script at `style`'s size, the default
     /// ones without a face. O(as for [`FaceInstance::baselines`]).
     pub fn baselines(&self, style: &Style) -> Baselines {
@@ -113,6 +121,9 @@ pub(super) enum Kind {
     Content,
     /// White space that hangs at the end of a line ([`hanging_space`]).
     Space,
+    /// A tab, which draws nothing, advances to a tab stop of its line, and
+    /// hangs at the line's end.
+    Tab,
     /// A line or paragraph separator, which ends its line, advances
     /// nothing, and draws nothing.
     Break,
@@ -124,7 +135,7 @@ pub(super) enum Kind {
 impl Kind {
     /// Whether a cluster of this kind hangs at the end of a line.
     pub fn hangs(self) -> bool {
-        matches!(self, Kind::Space | Kind::Break)
+        matches!(self, Kind::Space | Kind::Tab | Kind::Break)
     }
 }
 
@@ -181,7 +192,7 @@ pub(super) struct Shaped {
 impl Shaped {
     /// The shaping of `item`: the glyphs of `run` and `clusters` at `scale`,
     /// with their sums and the item's face's metrics. O(glyphs + clusters).
-    fn new(
+    pub fn new(
         item: &Arc<Item>,
         run: Option<Arc<ShapedRun>>,
         clusters: Vec<Cluster>,
@@ -229,6 +240,20 @@ impl Shaped {
         }
     }
 
+    /// Whether it is a tab, which is an item alone. O(1).
+    pub fn is_tab(&self) -> bool {
+        matches!(&self.clusters[..], [tab] if tab.kind == Kind::Tab)
+    }
+
+    /// This tab, advancing `advance` pixels. O(1).
+    pub fn advanced(&self, advance: f32) -> Shaped {
+        let tab = Cluster {
+            advance,
+            ..self.clusters[0].clone()
+        };
+        Shaped::new(&self.item, None, vec![tab], self.scale)
+    }
+
     /// Its glyphs in visual order. O(1).
     pub fn glyphs(&self) -> &[ShapedGlyph] {
         self.run.as_ref().map_or(&[], |run| &run.glyphs)
@@ -266,7 +291,9 @@ pub(super) fn pixels(style: &Style) -> f32 {
 /// `item` of the paragraph `source`, shaped in the item's face, script, and
 /// direction with its style's size, language, and features, which apply to
 /// the whole range, through `cache`; without a face, a cluster per grapheme
-/// without glyphs or advance. O(range), plus [`ShapeCache::shape`]'s cost.
+/// without glyphs or advance. A tab, which is an item alone, is not shaped,
+/// and has no advance until its line gives it one ([`Shaped::advanced`]).
+/// O(range), plus [`ShapeCache::shape`]'s cost.
 pub(super) fn shape_range(
     cache: &mut ShapeCache,
     source: &Source,
@@ -280,17 +307,26 @@ pub(super) fn shape_range(
         let clusters = faceless(source, &range, at_level);
         return Shaped::new(item, None, clusters, 0.0);
     };
+    if &source.text[range.clone()] == "\t" {
+        let scale = size / f32::from(face.face().units_per_em().max(1));
+        let tab = Cluster {
+            range,
+            glyphs: 0..0,
+            advance: 0.0,
+            unsafe_before: false,
+            kind: Kind::Tab,
+            separator: false,
+            block: false,
+        };
+        return Shaped::new(item, None, vec![tab], scale);
+    }
     let start = source.paragraph.start;
     let run = Run {
         text: &source.text[source.paragraph.clone()],
         range: range.start - start..range.end - start,
         script: item.script,
         language: &style.language,
-        direction: if item.rtl() {
-            Direction::RightToLeft
-        } else {
-            Direction::LeftToRight
-        },
+        direction: item.direction(),
         size: size.round() as u16,
     };
     let features: Vec<Feature> = style
@@ -308,47 +344,64 @@ pub(super) fn shape_range(
     Shaped::new(item, Some(shaped), clusters, scale)
 }
 
+/// A text shaped apart from any paragraph.
+pub(super) struct Alone {
+    pub run: Arc<ShapedRun>,
+    /// Pixels per font unit.
+    pub scale: f32,
+    /// Its advance in pixels, on the grid ([`on_grid`]).
+    pub advance: f32,
+}
+
+/// `text` of the Common script shaped alone through `cache` in `face` and
+/// `direction` with `style`'s size and language, without its features.
+/// O(text), plus [`ShapeCache::shape`]'s cost.
+pub(super) fn shape_alone(
+    cache: &mut ShapeCache,
+    face: &FaceInstance,
+    style: &Style,
+    text: &str,
+    direction: Direction,
+) -> Alone {
+    let size = pixels(style);
+    let run = Run {
+        text,
+        range: 0..text.len(),
+        script: Script::Common,
+        language: &style.language,
+        direction,
+        size: size.round() as u16,
+    };
+    let run = cache.shape(face, &run, &[]);
+    let scale = size / f32::from(run.units_per_em.max(1));
+    let advance: f32 = run.glyphs.iter().map(|g| g.x_advance as f32).sum();
+    Alone {
+        run,
+        scale,
+        advance: on_grid(advance * scale),
+    }
+}
+
 /// The ellipsis U+2026 shaped through `cache` in `item`'s face and direction
 /// with `style`: one cluster of kind [`Kind::Ellipsis`] over the item's
 /// range, without glyphs when the item has no face. O(1).
 pub(super) fn shape_ellipsis(cache: &mut ShapeCache, item: &Arc<Item>, style: &Style) -> Shaped {
-    let size = pixels(style);
-    let ellipsis = |run: Option<Arc<ShapedRun>>, advance: f32, scale: f32| {
-        let cluster = Cluster {
-            range: item.range.clone(),
-            glyphs: 0..run.as_ref().map_or(0, |run| run.glyphs.len()),
-            advance: on_grid(advance),
-            unsafe_before: false,
-            kind: Kind::Ellipsis,
-            separator: false,
-            block: false,
-        };
-        Shaped::new(item, run, vec![cluster], scale)
+    let direction = item.direction();
+    let alone = item
+        .face
+        .as_ref()
+        .map(|face| shape_alone(cache, face, style, "\u{2026}", direction));
+    let cluster = Cluster {
+        range: item.range.clone(),
+        glyphs: 0..alone.as_ref().map_or(0, |alone| alone.run.glyphs.len()),
+        advance: alone.as_ref().map_or(0.0, |alone| alone.advance),
+        unsafe_before: false,
+        kind: Kind::Ellipsis,
+        separator: false,
+        block: false,
     };
-    let Some(face) = &item.face else {
-        return ellipsis(None, 0.0, 0.0);
-    };
-    let run = Run {
-        text: "\u{2026}",
-        range: 0..'\u{2026}'.len_utf8(),
-        script: Script::Common,
-        language: &style.language,
-        direction: if item.rtl() {
-            Direction::RightToLeft
-        } else {
-            Direction::LeftToRight
-        },
-        size: size.round() as u16,
-    };
-    let shaped = cache.shape(face, &run, &[]);
-    let scale = size / f32::from(shaped.units_per_em.max(1));
-    let advance = shaped
-        .glyphs
-        .iter()
-        .map(|g| g.x_advance as f32)
-        .sum::<f32>()
-        * scale;
-    ellipsis(Some(shaped), advance, scale)
+    let scale = alone.as_ref().map_or(0.0, |alone| alone.scale);
+    Shaped::new(item, alone.map(|alone| alone.run), vec![cluster], scale)
 }
 
 /// The clusters of `range` of `source` drawn by no face: one per grapheme

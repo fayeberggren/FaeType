@@ -27,6 +27,24 @@ fn style(faces: &[&FaceInstance], size: f32) -> Style {
     }
 }
 
+/// A face that maps the characters of each of `groups`, from its first to
+/// its last, ascending, to the glyphs from its own on, of
+/// [`crate::color::tests::face`], whose glyphs advance half an em.
+pub(super) fn mapping(groups: &[(char, char, u32)]) -> FaceInstance {
+    crate::color::tests::face(&[(b"cmap", cmap(groups))])
+}
+
+/// The `cmap` table of [`mapping`], of format 12. O(groups).
+fn cmap(groups: &[(char, char, u32)]) -> Vec<u8> {
+    let count = groups.len() as u32;
+    // Version 0 and one subtable, of platform 3 and encoding 10, at 12.
+    let mut words = vec![1, 3 << 16 | 10, 12, 12 << 16, 16 + 12 * count, 0, count];
+    for &(first, last, glyph) in groups {
+        words.extend([u32::from(first), u32::from(last), glyph]);
+    }
+    words.into_iter().flat_map(u32::to_be_bytes).collect()
+}
+
 /// `text` in Comic Mono, in lines `chars` advances wide.
 fn mono(text: &str, chars: f32) -> ParagraphLayout {
     directed(text, chars, None)
@@ -491,16 +509,9 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
         separator: c == ' ',
         block: false,
     };
-    let shaped = [Arc::new(Shaped {
-        item: faceless_item(0..text.len(), 0),
-        run: None,
-        clusters: text.char_indices().map(cluster).collect(),
-        scale: 0.0,
-        cluster_x: Vec::new(),
-        glyph_x: Vec::new(),
-        opportunities: Vec::new(),
-        metrics: [0.0; 3],
-    })];
+    let clusters = text.char_indices().map(cluster).collect();
+    let item = faceless_item(0..text.len(), 0);
+    let shaped = [Arc::new(Shaped::new(&item, None, clusters, 0.0))];
     let mut cache = ShapeCache::new();
     let order = breaking::order(&shaped, 0);
     let flags = breaking::flags(text, false);
@@ -512,7 +523,14 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
         level: 0,
         flags: &flags,
     };
-    let mut breaker = Breaker::new(&mut cache, source, &shaped, (&order, &reach), 4.0);
+    let mut breaker = Breaker::new(
+        &mut cache,
+        source,
+        &shaped,
+        (&order, &reach),
+        TabStops::default(),
+        4.0,
+    );
     let (mut lines, mut first) = (Vec::new(), 0);
     while first < order.len() {
         let (next, broken) = breaker.line(first, &mut Vec::new());
@@ -703,17 +721,7 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
                 block: false,
             })
             .collect();
-        let count = clusters.len();
-        Piece::whole(Shaped {
-            item,
-            run: None,
-            clusters,
-            scale: 0.0,
-            cluster_x: (0..=count).map(|k| k as f64).collect(),
-            glyph_x: vec![0.0],
-            opportunities: vec![0; count + 1],
-            metrics: [0.0; 3],
-        })
+        Piece::whole(Shaped::new(&item, None, clusters, 0.0))
     };
     let pieces = [
         shaped(faceless_item(0..4, 0), &[0..2, 2..3, 3..4]),
@@ -1502,6 +1510,7 @@ fn a_layout_keeps_its_lines_in_its_own_width() {
         "Hello world  ",
         "To be AV-To WAVE-Ta, To-day AVA",
         "ab \u{5d0}\u{5d1} cd \u{5d2}\u{5d3}\nef  gh",
+        "To\tWAVE-To\t\u{5d0}\tab ",
     ];
     let mut cache = ShapeCache::new();
     let mut wrapped = 0;
@@ -1546,4 +1555,118 @@ fn a_layout_keeps_its_lines_in_its_own_width() {
         }
     }
     assert!(wrapped > 100, "{wrapped}");
+}
+
+#[test]
+fn tabs_advance_to_the_next_stop() {
+    let ltr = Some(Direction::LeftToRight);
+    // Each glyph's cluster and left edge in advances: a tab draws none.
+    let glyphs = |layout: &ParagraphLayout| -> Vec<Vec<(usize, f32)>> {
+        let line = |line: &Line| {
+            let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
+            glyphs.map(|g| (g.cluster, g.x / ADVANCE)).collect()
+        };
+        layout.lines().iter().map(line).collect()
+    };
+    let one = |text: &str| glyphs(&mono(text, f32::INFINITY)).remove(0);
+    // The stops lie eight spaces apart.
+    assert_eq!(one("a\tb"), [(0, 0.0), (2, 8.0)]);
+    assert_eq!(one("\ta\tb"), [(1, 8.0), (3, 16.0)]);
+    assert_eq!(one("\t\ta"), [(2, 16.0)]);
+    assert_eq!(one("abcdefg\th")[7], (8, 8.0));
+    assert_eq!(one("abcdefgh\ti")[8], (9, 16.0));
+    // A stop less than half a "0" away is passed over: after 7,75
+    // advances the next is the second.
+    let [mono_face, ..] = faces();
+    let text = "abcdefgh\ti";
+    let span = |range, size| StyleSpan {
+        range,
+        style: style(&[&mono_face], size),
+    };
+    let spans = [span(0..7, MONO), span(7..8, 0.75 * MONO), span(8..10, MONO)];
+    let layout = |width: f32, max_lines, align| {
+        let mut cache = ShapeCache::new();
+        ParagraphLayout::new(&mut cache, text, &spans, width, ltr, max_lines, align)
+    };
+    let whole = layout(f32::INFINITY, None, Align::Start);
+    assert_eq!(glyphs(&whole)[0][8], (9, 16.0));
+    // The first span that holds text gives them, between empty ones.
+    let spans = [span(0..0, 1.0), span(0..2, MONO), span(2..2, 1.0)];
+    let cache = &mut ShapeCache::new();
+    let among = ParagraphLayout::new(cache, "\ta", &spans, f32::INFINITY, ltr, None, Align::Start);
+    assert_eq!(glyphs(&among), [[(1, 8.0)]]);
+    // A line wraps after a tab, which hangs, and a new line counts from its
+    // own start.
+    let text = "a\tb\tc";
+    let wrapped = mono(text, 8.9);
+    assert_eq!(texts(&wrapped, text), ["a\t", "b\t", "c"]);
+    assert_eq!(wrapped.lines()[0].content_width(), ADVANCE);
+    assert_eq!(texts(&mono(text, 9.0), text), ["a\tb\t", "c"]);
+    assert_eq!(texts(&mono(text, 17.0), text), [text]);
+    assert_eq!(
+        texts(&mono("ab\tcdefg", 9.5), "ab\tcdefg"),
+        ["ab\t", "cdefg"]
+    );
+    // No opportunity: the tab's advance counts in the emergency break.
+    let text = "\u{a0}\tbcde";
+    assert_eq!(texts(&mono(text, 3.0), text), ["\u{a0}\t", "bcd", "e"]);
+    // Right to left the stops count from the right.
+    let text = "\u{5d0}\t\u{5d1}";
+    let layout = aligned(text, 20.0, None, Align::Start);
+    assert_eq!(glyphs(&layout), [[(3, 11.0), (0, 19.0)]]);
+    // The ellipsis follows a tab at its stop.
+    let text = "a\tbcdef";
+    let layout = limited(text, 11.0, ltr, Align::Start, Some(1));
+    assert!(layout.truncated());
+    let clusters = [(0, 0.0), (2, 8.0), (3, 9.0), (4, 10.0)];
+    assert_eq!(glyphs(&layout), [clusters]);
+    let layout = limited(text, 8.5, ltr, Align::Start, Some(1));
+    assert_eq!(glyphs(&layout), [[(0, 0.0), (1, 1.0)]]);
+    // Justification widens only what follows the last tab.
+    let text = "a b\tc d e";
+    let layout = aligned(text, 12.0, ltr, Align::Justify);
+    assert_eq!(texts(&layout, text), ["a b\tc d ", "e"]);
+    let justified = [(0, 0.0), (1, 1.0), (2, 2.0), (4, 8.0), (5, 9.0), (6, 11.0)];
+    assert_eq!(glyphs(&layout)[0][..6], justified);
+    // A tab has a run without glyphs, in its span, over its advance, so a
+    // decoration runs on over it.
+    let runs = |text: &str, span: Range<usize>| -> Vec<(usize, usize, f32, f32)> {
+        let spans = [0..span.start, span.clone(), span.end..text.len()];
+        let spans = spans.map(|range| StyleSpan {
+            range,
+            style: style(&[&mono_face], MONO),
+        });
+        let cache = &mut ShapeCache::new();
+        let layout = ParagraphLayout::new(cache, text, &spans, 1e4, None, None, Align::Start);
+        let runs = layout.runs(&layout.lines()[0]).iter();
+        runs.map(|run| {
+            let [x, width] = [run.x(), run.width()].map(|px| px / ADVANCE);
+            (run.span, run.len(), x, width)
+        })
+        .collect()
+    };
+    let expected = [(0, 1, 0.0, 1.0), (1, 0, 1.0, 7.0), (2, 2, 8.0, 2.0)];
+    assert_eq!(runs("a\tbc", 1..2), expected);
+    let left = 1e4 / ADVANCE;
+    let expected = [
+        (2, 2, left - 10.0, 2.0),
+        (1, 0, left - 8.0, 7.0),
+        (0, 1, left - 1.0, 1.0),
+    ];
+    let hebrew = runs("\u{5d0}\t\u{5d1}\u{5d2}", 2..3);
+    for (run, expected) in hebrew.iter().zip(expected) {
+        assert_eq!((run.0, run.1), (expected.0, expected.1));
+        assert!((run.2 - expected.2).abs() < 1e-3 && (run.3 - expected.3).abs() < 1e-3);
+    }
+    assert_eq!(hebrew.len(), 3);
+    // Carets stand on either side of a tab, and points inside it hit the
+    // nearer.
+    let layout = mono("a\tb", f32::INFINITY);
+    let caret = |offset| {
+        let affinity = Affinity::Downstream;
+        layout.caret(Cursor { offset, affinity }).primary.x / ADVANCE
+    };
+    assert_eq!([caret(1), caret(2)], [1.0, 8.0]);
+    assert_eq!(layout.hit_test(4.4 * ADVANCE, 1.0).offset, 1);
+    assert_eq!(layout.hit_test(4.6 * ADVANCE, 1.0).offset, 2);
 }

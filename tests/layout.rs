@@ -242,13 +242,7 @@ fn rebreaks(
     spans: &[StyleSpan],
     direction: Option<Direction>,
 ) -> Result<usize, String> {
-    let total: f32 = layout
-        .lines()
-        .iter()
-        .flat_map(|line| layout.runs(line))
-        .flat_map(|run| run.glyphs())
-        .map(|glyph| glyph.advance)
-        .sum();
+    let total: f32 = layout.lines().iter().map(|line| line.width).sum();
     let steps = (2.0 * total / MONO_ADVANCE).round() as usize + 2;
     for step in (0..=steps).rev().chain([usize::MAX]) {
         let width = match step {
@@ -339,7 +333,7 @@ fn line_break_case(
     starts.extend(
         input
             .char_indices()
-            .filter(|&(_, c)| is_break(c))
+            .filter(|&(_, c)| is_break(c) || c == '\t')
             .map(|(at, _)| at),
     );
     starts.insert(len);
@@ -360,7 +354,14 @@ fn line_break_case(
             .rev()
             .find(|&(_, c)| !is_space(c) && !is_break(c))
             .map_or(start, |(at, c)| start + at + c.len_utf8());
-        advances.range(start..last).map(|(_, a)| a).sum()
+        // A tab ends at the next multiple of eight advances.
+        let stop = 8.0 * MONO_ADVANCE;
+        let clusters = input[start..last].char_indices();
+        clusters.fold(0.0, |x, (at, c)| match advances.get(&(start + at)) {
+            Some(advance) => x + advance,
+            None if c == '\t' => ((x / stop).floor() + 1.0) * stop,
+            None => x,
+        })
     };
     let mut widest = 0.0f32;
     let mut previous = 0;
@@ -428,10 +429,11 @@ fn line_breaks(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, String>
 
 /// One `BidiCharacterTest.txt` case through layout, on one line: the
 /// paragraph level, and the clusters of its glyphs from left to right,
-/// leaving out those of characters X9 removes, against the clusters of
-/// the file's visual order, with the [`invariants`], and the layout, which
-/// shapes through `cache`, [`rebreaks`] as new layouts break, returning its
-/// count of widths. O(n × levels + the invariants' and the re-breaking's).
+/// leaving out those of characters X9 removes, against the clusters of the
+/// file's visual order but its tabs, which draw none, with the
+/// [`invariants`], and the layout, which shapes through `cache`,
+/// [`rebreaks`] as new layouts break, returning its count of widths. O(n ×
+/// levels + the invariants' and the re-breaking's).
 fn bidi_case(
     cache: &mut ShapeCache,
     mono: &FaceInstance,
@@ -463,7 +465,9 @@ fn bidi_case(
         .map(|glyph| glyph.cluster)
         .collect();
     glyphs.dedup();
-    let starts: BTreeSet<usize> = glyphs.iter().copied().collect();
+    let tab = |at: &usize| input[*at..].starts_with('\t');
+    let tabs = input.char_indices().map(|(at, _)| at).filter(tab);
+    let starts: BTreeSet<usize> = glyphs.iter().copied().chain(tabs).collect();
     let cluster_of = |at: usize| *starts.range(..=at).next_back().unwrap_or(&0);
     let removed = |c: char| {
         use BidiClass::*;
@@ -482,6 +486,7 @@ fn bidi_case(
         .collect();
     let offsets: Vec<usize> = input.char_indices().map(|(at, _)| at).collect();
     let mut expected: Vec<usize> = order.iter().map(|&i| cluster_of(offsets[i])).collect();
+    expected.retain(|at| !tab(at));
     expected.dedup();
     if found != expected {
         return Err(format!("clusters {found:?}, not {expected:?}"));

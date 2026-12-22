@@ -14,8 +14,9 @@
 //! `cmap` format 14 gives the base and its selector, the span's first face
 //! counting as one, so a colour text font chosen first keeps its digits
 //! and symbols; any other cluster
-//! takes text presentation in chain order. Default-ignorables count as
-//! covered by every face, and spaces by every face with U+0020, except
+//! takes text presentation in chain order. Default-ignorables, tabs, and
+//! the separators that end lines, which draw nothing, count as covered by
+//! every face, and spaces by every face with U+0020, except
 //! U+1680 OGHAM SPACE MARK; a cluster no face covers takes the first face
 //! in its order that covers its base, else the chain's first, which draws
 //! `.notdef`. A cluster stays in one face, so an emoji ZWJ sequence its
@@ -34,6 +35,7 @@ use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script};
 use crate::unicode::segment::graphemes;
 
 use super::faces::Resolver;
+use super::shaped::is_break;
 
 /// U+FE0E VARIATION SELECTOR-15, the text presentation selector.
 const VS15: char = '\u{FE0E}';
@@ -76,11 +78,12 @@ pub(super) struct Item {
     pub face: Option<FaceInstance>,
 }
 
-/// Whether `face` draws `c`: maps it, or `c` is default-ignorable, or a
-/// space the face's U+0020 draws. O(log s).
+/// Whether `face` draws `c`: maps it, or `c` draws nothing (a
+/// default-ignorable, a tab, or a separator) or is a space the face's
+/// U+0020 draws. O(log s).
 fn covers(face: &FaceInstance, c: char) -> bool {
     let properties = props::get(c);
-    if properties.default_ignorable {
+    if properties.default_ignorable || c == '\t' || is_break(c) {
         return true;
     }
     if properties.general_category == GeneralCategory::Zs && c != '\u{1680}' {
@@ -350,6 +353,7 @@ pub(super) fn itemize_runs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::tests::mapping;
     use crate::layout::{Decoration, Faces, Style, StyleSpan};
     use crate::test_fonts as text;
 
@@ -400,6 +404,22 @@ mod tests {
             .into_iter()
             .map(|(_, item, index)| (item, index))
             .collect()
+    }
+
+    #[test]
+    fn tabs_and_separators_stay_in_the_first_face() {
+        // A face that maps U+0009 and U+000A after one that maps neither:
+        // they draw nothing, so no other face is sought for them.
+        let other = mapping(&[('\t', '\n', 1)]);
+        let [mono, ..] = text::bundled();
+        let mono = FaceInstance::new(mono, &[]);
+        assert!(mono.glyph('\t').is_none() && mono.glyph('\n').is_none());
+        assert!(other.glyph('\t').is_some() && other.glyph('\n').is_some());
+        for text in ["a\tb", "ab\n"] {
+            let items = itemize(text, &[&mono, &other]);
+            assert_eq!(items.len(), 1, "{items:?}");
+            assert_eq!(items[0].1, 0, "{text:?}");
+        }
     }
 
     #[test]
