@@ -695,7 +695,7 @@ const STROKE_MARGIN: u64 = 2;
 const RASTER_MARGIN: u64 = 4;
 
 /// The margin each glyph's raster keeps under [`RasterWork::drain`] at
-/// each of [`FILL_SIZES`], at least 3,9 now.
+/// each of [`FILL_SIZES`], at least 6,5 now.
 const DRAIN_MARGIN: u64 = 2;
 const STROKE_WIDTH: f32 = 1.0 / 25.0;
 

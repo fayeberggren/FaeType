@@ -837,7 +837,7 @@ pub struct RasterWork {
     pub overlap: u64,
     /// Its grid fitting's work under [`Mode::Light`] ([`fit::fit`]).
     pub fitted: u64,
-    /// Its fill work ([`raster::max_work`]).
+    /// Its fill work ([`RasterWork::max_fill`]).
     pub fill: u64,
 }
 
@@ -853,18 +853,25 @@ impl RasterWork {
             .saturating_add(self.fitted.saturating_mul(64))
     }
 
-    /// What each outline raster at `size` px per em lets out of its
-    /// face's [`Meter::Raster`] strain: the weight of an outline load at its
-    /// limit, 16 × [`MAX_WORK`], + a quarter of [`raster::max_work`]; past
-    /// [`crate::paint::MAX_SIDE`] px per em, where that stops growing, as
-    /// many times it as the size is, since an outline's walks and strips
-    /// grow with its length. The heaviest raster found in searching variable
-    /// fonts' design spaces keeps 1,5 times under it, so a face's rasters
-    /// cost at most this much each without filling it. O(1).
+    /// What each outline raster at `size` px per em lets out of its face's
+    /// [`Meter::Raster`] strain: the weight of an outline load at its limit,
+    /// 16 × [`MAX_WORK`], + half of [`RasterWork::max_fill`]. The heaviest
+    /// raster found in searching variable fonts' design spaces keeps 1,6
+    /// times or more under it up to 16.384 px, so a face's rasters cost at
+    /// most this much each without filling it. O(1).
     pub fn drain(size: f32) -> u64 {
-        let drain = 16 * MAX_WORK + raster::max_work(size) / 4;
+        16 * MAX_WORK + RasterWork::max_fill(size) / 2
+    }
+
+    /// The fill work an outline raster at `size` px per em may take
+    /// ([`FaceInstance::raster`]): [`raster::max_work`], and past
+    /// [`crate::paint::MAX_SIDE`] px per em, where that stops growing, as
+    /// many times it as the size is, since an outline's strips grow with
+    /// its length. Its walks alone may take [`raster::max_work`] at any
+    /// size, which bounds the memory of its tiling. O(1).
+    pub fn max_fill(size: f32) -> u64 {
         let past = f64::from(size.abs()) / f64::from(crate::paint::MAX_SIDE);
-        (drain as f64 * past.max(1.0)) as u64
+        (raster::max_work(size) as f64 * past.max(1.0)) as u64
     }
 
     /// The most points an outline raster's flattening at `size` px per em
@@ -1874,13 +1881,13 @@ impl FaceInstance {
     /// the grid by it; `None` when it covers no pixel or its raster passes
     /// 2²⁰ px a side. A glyph whose outline fails, whose flattening passes
     /// [`RasterWork::max_flattened`] points at `size`, or whose fill would
-    /// pass [`raster::max_work`] at `size` ([`strips::fill_work`], counted
-    /// before any of its jobs runs) draws the face's `.notdef`, the failure
-    /// logged once per face, and nothing when `.notdef` fails too. Each call,
-    /// unless its face is dead, goes into the face's [`Meter::Raster`]
-    /// strain; a hostile face draws `.notdef` without trying the glyph,
-    /// flagged [`GlyphRaster::hostile`], and a dead one nothing
-    /// ([`Face::strain`]).
+    /// pass [`RasterWork::max_fill`] at `size` ([`strips::fill_work`],
+    /// counted before any of its jobs runs) draws the face's `.notdef`, the
+    /// failure logged once per face, and nothing when `.notdef` fails too.
+    /// Each call, unless its face is dead, goes into the face's
+    /// [`Meter::Raster`] strain; a hostile face draws `.notdef` without
+    /// trying the glyph, flagged [`GlyphRaster::hostile`], and a dead one
+    /// nothing ([`Face::strain`]).
     /// O(p log p + s + k log k + min(f, l)) for p outline points,
     /// s ≤ [`RasterWork::max_flattened`] points sampled, k of them extrema
     /// of their contours, the fill's f units of work, and its limit l.
@@ -1972,11 +1979,12 @@ impl FaceInstance {
 
     /// The coverage lines and raster of `polygons`, the flattening of an
     /// outline `info` describes, at `size` px per em, appended to `lines`;
-    /// an error when filling them would pass [`raster::max_work`], which
-    /// `scratch` counts for a raster larger than an atlas entry; the overlap
-    /// test's and the fill's work into `work`, the latter at most its
-    /// limit. O(s + k log k + min(f, l)) for s points, k of them extrema of
-    /// their contours, the fill's f units of work, and the limit l.
+    /// an error when filling them would pass [`RasterWork::max_fill`], or
+    /// walking them [`raster::max_work`], which `scratch` counts for a
+    /// raster larger than an atlas entry; the overlap test's and the fill's
+    /// work into `work`, the latter at most its limit. O(s + k log k +
+    /// min(f, l)) for s points, k of them extrema of their contours, the
+    /// fill's f units of work, and the limit l.
     fn fill(
         &self,
         info: Info,
@@ -2004,15 +2012,15 @@ impl FaceInstance {
             width: (right - left) as u32,
             height: (bottom - top) as u32,
         };
-        let limit = raster::max_work(size);
+        let limit = RasterWork::max_fill(size);
         let (overlap, tested) = self.overlap_within(info, polygons, u64::MAX, scratch);
         work.overlap = tested;
         let factor = if overlap { SUPERSAMPLE as i32 } else { 1 };
         let start = lines.len();
         let over = Error::Limit("fill work");
-        work.fill = limit;
+        work.fill = raster::max_work(size);
         let walked = polygons
-            .lines_within([left * UNIT, top * UNIT], factor, lines, limit)
+            .lines_within([left * UNIT, top * UNIT], factor, lines, work.fill)
             .ok_or(over)?;
         let filled = strips::fill_work(
             &lines[start..],
@@ -2022,11 +2030,11 @@ impl FaceInstance {
             FillRule::NonZero,
             &mut scratch.tiling,
         );
+        work.fill = limit.min(walked + filled);
         if walked + filled > limit {
             scratch.tiling = Tiling::default();
             return Err(over);
         }
-        work.fill = walked + filled;
         Ok(Some(GlyphRaster {
             raster,
             overlap,
@@ -3153,23 +3161,34 @@ mod tests {
     }
 
     #[test]
-    fn a_raster_past_4_096_px_strains_its_face() {
-        // Each of glyph 1's 24.000 lines crosses an em, so at 6.000 px
-        // filling it passes its limit, and .notdef draws in its place.
-        let comb = (0..24_000).map(|k| ([0, 1000][k as usize % 2], k / 2, true));
-        let comb = simple_glyph(&[comb.collect()], false);
-        let instance = instance(font_of(&[square(), comb]));
-        let face = instance.face();
-        let draw = |glyph| {
-            let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
-            let at = [0.0, 0.0];
-            instance.raster(glyph, 6000.0, at, Mode::None, &mut scratch, &mut lines)
+    fn an_outline_s_fill_limit_and_drain_grow_with_it_past_4_096_px() {
+        // Lines across an em that share no tile, supersampled.
+        let comb = |n: i16| {
+            let points = (0..n).map(|k| ([0, 1000][k as usize % 2], 16 * k, true));
+            simple_glyph(&[points.collect()], true)
         };
-        assert!(draw(0).is_some());
+        let instance = instance(font_of(&[square(), comb(60), comb(800), comb(400)]));
+        let face = instance.face();
+        let draw = |glyph, size| {
+            let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
+            let (at, mode) = ([0.0, 0.0], Mode::None);
+            let (_, work) = instance.raster_lines(glyph, size, at, mode, &mut scratch, &mut lines);
+            lines.clear();
+            let drawn = instance.raster(glyph, size, at, mode, &mut scratch, &mut lines);
+            (work.fill, drawn.unwrap().raster.width)
+        };
+        // At 65.536 px 60 take more than the limit at 4.096 px, and draw.
+        let (fill, width) = draw(1, 65536.0);
+        assert!(fill > raster::max_work(4096.0) && width > 60_000);
+        // Walking 400 there passes the walks' limit, a 16th of the fill's, so
+        // .notdef draws.
+        assert_eq!(draw(3, 65536.0).0, raster::max_work(4096.0));
         assert_eq!(face.strain(Meter::Raster), 0);
+        // At 6.000 px 800 pass the limit there, so .notdef draws, and the
+        // third such draw turns the face hostile.
         for _ in 0..3 {
             assert!(!face.hostile());
-            assert!(draw(1).is_some());
+            assert_eq!(draw(2, 6000.0), (RasterWork::max_fill(6000.0), 6000));
         }
         assert!(face.hostile());
     }
@@ -3235,20 +3254,19 @@ mod tests {
             fill: 4,
         };
         assert_eq!(work.weighted(), 4 + 32 * 3 + 16 * (2 + 1) + 64 * 5);
-        // An outline load at its limit, + a quarter of the fill's.
+        // An outline load at its limit, + half of the fill's.
+        let (drain, max_fill) = (RasterWork::drain, RasterWork::max_fill);
         let load = RasterWork {
             decode: MAX_WORK,
             ..RasterWork::default()
         };
-        for size in [16.0, 4096.0] {
-            let drain = load.weighted() + raster::max_work(size) / 4;
-            assert_eq!(RasterWork::drain(size), drain);
+        for size in [16.0, 4096.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(drain(size), load.weighted() + max_fill(size) / 2);
         }
-        // Past 4.096 px it grows with the size.
-        let drain = RasterWork::drain;
-        assert_eq!(drain(-8192.0), 2 * drain(4096.0));
-        assert_eq!(drain(f32::NAN), drain(0.0));
-        assert_eq!(drain(f32::INFINITY), u64::MAX);
+        // Past 4.096 px the fill's limit grows with the size.
+        assert_eq!(max_fill(4096.0), raster::max_work(4096.0));
+        assert_eq!(max_fill(-8192.0), 2 * raster::max_work(4096.0));
+        assert_eq!(max_fill(f32::INFINITY), u64::MAX);
         assert_eq!(
             RasterWork::max_flattened(16.0),
             raster::max_work(16.0) as usize / 16
@@ -3268,7 +3286,7 @@ mod tests {
         face.strain_by(Meter::Raster, 0, 4, true);
         assert_eq!(level(), 0);
         // A raster at every one of its limits at 16 px passes the drain
-        // there by 5,5 million units without an overlap test, and 195 such
+        // there by 4,7 million units without an overlap test, and 228 such
         // rasters turn a face hostile; at 4.096 px it stays within it.
         let heavy = RasterWork {
             decode: MAX_WORK,
@@ -3277,10 +3295,10 @@ mod tests {
             fitted: 0,
             fill: raster::max_work(16.0),
         };
-        let excess = heavy.weighted() - RasterWork::drain(16.0);
-        assert_eq!(excess, 5_512_192);
-        assert_eq!(MAX_STRAIN.div_ceil(excess), 195);
-        assert!(heavy.weighted() < RasterWork::drain(4096.0));
+        let excess = heavy.weighted() - drain(16.0);
+        assert_eq!(excess, 4_724_736);
+        assert_eq!(MAX_STRAIN.div_ceil(excess), 228);
+        assert!(heavy.weighted() < drain(4096.0));
         // A raster drains its face at any size, one that draws nothing by no
         // more than it adds.
         face.strain_by(Meter::Raster, 100, 0, true);

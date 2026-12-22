@@ -1812,7 +1812,7 @@ most 4.096:
 
 | Limit | Units | Why |
 |---|---|---|
-| Glyph (`raster::max_work`) | 2²⁰ + 2¹⁷ s + 16 s² | The walks and strips along an outline grow with its length, s times its em's. The cells of a raster as large as its em grow with s², supersampled 16 s². The floor covers a detailed glyph's many lines at small sizes |
+| Glyph (`raster::max_work`) | 2²⁰ + 2¹⁷ s + 16 s². Past 4.096 px, as many times that as its size is of 4.096 px (`RasterWork::max_fill`) | The walks and strips along an outline grow with its length, s times its em's. The cells of a raster as large as its em grow with s², supersampled 16 s². The floor covers a detailed glyph's many lines at small sizes. Past 4.096 px its strips grow on with its outline. Its lines' walks alone keep the 806.354.944 units there, as a tiling takes memory for each tile row that a line crosses |
 | Path (`raster::PATH_WORK`) | 4 times the glyph's | A stroke's outline has several times the lines of the path it strokes |
 | Paint fill or clip (`paint::max_fill_work`) | 2²⁰ + 2¹⁷ s + 64 s² | A picture may span 2 em a side, so four times a glyph's cells. From 3.197 px its picture's own limit is the smaller |
 | Picture (`paint::max_work`) | 2²² + 3 × 2¹⁰ s², and at most 2³⁰, which it reaches from 591 px | The floor covers a detailed picture's many line walks at small sizes, and 3 × 2¹⁰ s² a glyph of dozens of overlapping gradients |
@@ -1858,7 +1858,7 @@ anew each time, cannot make room for heavy ones.
 
 | Meter | Filled by | Adds | Lets out |
 |---|---|---|---|
-| Raster | Each raster, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, which an outline load at its limit weighs, plus a quarter of the glyph limit (`RasterWork::drain`), and past 4.096 px as many times that as the size is of 4.096 px |
+| Raster | Each raster, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, the weight of an outline load at its limit, plus half of the glyph limit (`RasterWork::drain`) |
 | Raster | Each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2¹⁹, the weight of 2¹⁵ units |
 | Picture | A COLR or SVG glyph's picture, at every size | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of three quarters of 2²² + 3 × 2¹⁰ s², which is all of the limit from 682 px (`color::drain`) |
 | Decode | An SVG glyph or colour bitmap, at every size | 16 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | 16 for each of 2²⁶ units (`face::MAX_DECODED`) |
@@ -1896,20 +1896,41 @@ at 256 px, and 9,0 × 10¹⁰ from 591 px, and up to twice that where the most s
 that count nothing lie within every eight pixels of its gradients. It turns its
 face hostile at once from 206 to 670 px. One within what it lets out never does.
 
+An outline glyph within what a raster lets out never turns its face hostile.
+This is what the dearest measured costs at each draw, with its coverage computed
+on the CPU, against the heaviest real one. Up to 256 px it is a load at its
+limit, and past that dense curves, whose cost grows no faster than the size:
+
+| Size, px | The dearest glyph | The heaviest real glyph |
+|---|---|---|
+| 16 | 7,7 × 10⁸ | 8,8 × 10⁷ |
+| 64 | 7,7 × 10⁸ | 9,1 × 10⁷ |
+| 256 | 7,7 × 10⁸ | 1,0 × 10⁸ |
+| 1.024 | 1,6 × 10⁹ | 1,5 × 10⁸ |
+| 4.096 | 4,3 × 10⁹ | 5,2 × 10⁸ |
+| 16.384 | 8,9 × 10⁹ | 2,1 × 10⁹ |
+| 32.768 | 1,4 × 10¹⁰ | 4,5 × 10⁹ |
+
+The dearest past what a raster lets out, 6,7 × 10⁹ at 4.096 px, turns its face
+hostile at the fifth draw. The most that a tighter meter could save lies between
+the two columns, since it sees a raster's work and not its intent: an outline
+drawn uncached at every frame is the same load whether an animation or an attack
+repeats it. The [atlas](#atlas) rasterises a glyph up to 256 px once for as long
+as its entry lives.
+
 | Outline glyphs | Instructions | The face turns hostile |
 |---|---|---|
 | Loading in just under 3 × 2²¹ units, for extents or a raster at 16 px, most in the headers of `gvar` tuples with an intermediate region on the one axis | 7,7 × 10⁸ a load | Never |
 | Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,0 × 10⁸ a raster | Never |
-| Of 3.300 random curves at 4.096 px, weighing just under what a raster lets out there, coverage on the CPU included | 2,4 × 10⁹ a raster | Never |
-| Of 9.700 such curves, close to the glyph limit | 6,7 × 10⁹ a raster | At its third draw |
 | Phantom points read in just under 2¹⁵ units, for a varied advance, through 8 glyphs that each take the next one's metrics, most in such headers | 4,0 × 10⁶ a read | Never |
 | The same through 16 glyphs, the most there may be, of 4.095 headers each | 1,7 × 10¹⁰ in all | After 2.043 reads |
 | Phantom points read in 1.187.000 units, for a varied advance: 60 tuples that list one phantom point 6.553 times, each point number and delta packed as a run of its own | 5,3 × 10⁹ in all | After 59 reads |
 
 At 16 px a raster's own limits hold it close to what it lets out, but for its
-overlap test, which has none. One at every limit adds 5.512.192 units more
-without that test, and its face turns hostile after 195. With the combs' test,
-of 2.477.304 units, it adds 84.785.920 more, and its face turns hostile after 13.
+overlap test and grid fitting, which have none. One at every limit adds
+4.724.736 units more without those two, and its face turns hostile after 228.
+With the combs' test, of 2.477.304 units, it adds 83.998.464 more, and its face
+turns hostile after 13.
 
 | Image glyphs | As a bitmap | In an SVG glyph | The face turns hostile |
 |---|---|---|---|
@@ -1938,7 +1959,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 
 | Heaviest | Under what it lets out |
 |---|---|
-| Raster: glyph 1563 of Handjet at 4.096 px, at `wght` 900, `ELGR` 1,34, and `ELSH` 13 | 1,57 times, and 1,9 or more at each smaller size of the table below |
+| Raster: glyphs 1554, 1555, 1562, and 1563 of Handjet | 1,8 times or more at the sizes of the table below, 1,6 at 16.384 px, and 1,2 at 65.536 px. From 78.700 px their walks pass their limit, and `.notdef` draws |
 | Colour picture: glyph 402 of Bitcount Grid Double Ink, 44 overlapping layers of gradients, at the settings that make it heaviest | 2,3 times or more from 8 to 1.480 px, and 1,3 at 2.048 |
 | Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.281 units | 3,96 times |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 9,9 times |
@@ -1982,8 +2003,8 @@ work fits it:
 | Stroke, against 4 × the glyph limit | 7,3 | 8,1 | 8,8 | 9,8 | 11,9 | 12,5 | 13,7 |
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
-| Raster drain, what a raster lets out | 101.187.840 | 101.450.752 | 101.978.112 | 103.038.976 | 109.576.192 | 138.674.176 | 302.252.032 |
-| Raster | 18,0 | 18,0 | 18,1 | 18,2 | 17,3 | 7,4 | 3,9 |
+| Raster drain, what a raster lets out | 101.712.384 | 102.238.208 | 103.292.928 | 105.414.656 | 118.489.088 | 176.685.056 | 503.840.768 |
+| Raster | 17,2 | 17,2 | 17,4 | 17,6 | 18,0 | 9,4 | 6,5 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
 | COLR fill | 14,9 | 20,4 | 25,8 | 30,7 | 27,7 | 27,1 | 96,6 |
 | SVG stroke | 802,3 | 710,9 | 571,7 | 512,0 | 346,6 | 172,9 | 94,1 |
