@@ -26,6 +26,7 @@
 //! components, the joiners hidden. A family list's chain depends on the
 //! cluster's script and presentation ([`super::faces`]).
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -244,14 +245,11 @@ fn face_of(
         }
         Order::Chain => faces.iter().collect(),
     };
-    let forms = [
-        normalize::normalize(cluster, Form::Nfc),
-        normalize::normalize(cluster, Form::Nfd),
-    ];
+    let composed = normalize::normalize(cluster, Form::Nfc);
+    let decomposed = LazyCell::new(|| normalize::normalize(cluster, Form::Nfd));
     let whole = ranked.iter().find(|face| {
-        forms
-            .iter()
-            .any(|form| form.chars().all(|c| covers(face, c)))
+        let covered = |text: &str| text.chars().all(|c| covers(face, c));
+        covered(&composed) || covered(&decomposed)
     });
     if let Some(&face) = whole {
         return (Some(face.clone()), presentation);
