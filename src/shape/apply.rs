@@ -591,26 +591,30 @@ impl Context<'_, '_> {
         Some((None, skipped))
     }
 
-    /// Whether matching a rule's `input`, `count` glyphs with the first,
-    /// fails at its first value, tested at the glyph [`Context::first_input`]
-    /// found as `ahead`, charged as the match is; `false` when it may
-    /// match. O(log n) for a class or coverage.
+    /// Whether matching a rule's `input` fails at its first value, tested
+    /// at the glyph [`Context::first_input`] finds, which `ahead` keeps for
+    /// the rules of one set; charged as the match is. `false` when it may
+    /// match. O(log n) for a class or coverage, and once a set O(skipped
+    /// glyphs), for a rule that is charged them.
     fn fails_first(
         &mut self,
-        ahead: Option<(Option<u16>, usize)>,
-        count: usize,
+        ahead: &mut Option<Option<(Option<u16>, usize)>>,
         input: &Sequence,
     ) -> bool {
-        let Some((glyph, skipped)) = ahead else {
+        if input.is_empty() {
+            return false;
+        }
+        // A rule too long is not matched.
+        if input.len() >= MAX_CONTEXT {
+            return true;
+        }
+        let Some((glyph, skipped)) = *ahead.get_or_insert_with(|| self.first_input()) else {
             return false;
         };
-        if input.is_empty() || glyph.is_some_and(|glyph| input.matches_glyph(&self.t, 0, glyph)) {
+        if glyph.is_some_and(|glyph| input.matches_glyph(&self.t, 0, glyph)) {
             return false;
         }
-        // A rule too long, or past the budget, is not matched.
-        if count <= MAX_CONTEXT && self.buffer.successful {
-            self.buffer.charge_skipped(skipped);
-        }
+        self.buffer.charge_skipped(skipped);
         true
     }
 
@@ -985,8 +989,7 @@ impl Context<'_, '_> {
                     let values = crate::tables::slice(rule, 4, 2 * inputs)?;
                     let records = crate::tables::slice(rule, 4 + 2 * inputs, 4 * records)?;
                     let input = Sequence { kind, values };
-                    let ahead = *ahead.get_or_insert_with(|| self.first_input());
-                    if self.fails_first(ahead, input.len() + 1, &input) {
+                    if self.fails_first(&mut ahead, &input) {
                         continue;
                     }
                     if self.context_rule(glyphs, &input, records) {
@@ -1071,8 +1074,7 @@ impl Context<'_, '_> {
                         kind: kinds[1],
                         values: input,
                     };
-                    let first = *ahead.get_or_insert_with(|| self.first_input());
-                    if self.fails_first(first, input.len() + 1, &input) {
+                    if self.fails_first(&mut ahead, &input) {
                         continue;
                     }
                     let applied = self.chain_rule(
