@@ -4028,6 +4028,34 @@ fn watcher_follows_no_link_to_a_new_directory() {
     }
 }
 
+/// A link in a font directory is switched from a directory to one file in it
+/// and on to another: the directory stays watched, for that file alone.
+#[test]
+fn watcher_forgets_where_ways_led_before() {
+    let root = TempDir::new("forgotten");
+    let write = |name: &str| {
+        root.write(&format!("out/{name}.ttf"), font(&spec("Alpha", "a")));
+    };
+    ["a", "b", "c"].into_iter().for_each(write);
+    let link = root.path().join("share/fonts/link");
+    switch(&link, "../../out");
+    let mut collection = FontCollection::scan(options_of(root.path().join("share")));
+    let mut watcher = Watcher::new(&collection).unwrap();
+    for (target, reports) in [
+        ("../../out", ["a", "b", "c"].as_slice()),
+        ("../../out/a.ttf", &["a"]),
+        ("../../out/b.ttf", &["b"]),
+    ] {
+        switch(&link, target);
+        collection = settled(collection, &mut watcher);
+        for name in ["a", "b", "c"] {
+            write(name);
+            let expected = reports.contains(&name);
+            assert_eq!(reported(&mut watcher), expected, "{target}: {name}");
+        }
+    }
+}
+
 /// Links whose texts go to and fro between two directories, each in its own
 /// way: the watcher looks at each directory on them once, and at the end of
 /// each.
