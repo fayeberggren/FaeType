@@ -2341,6 +2341,48 @@ pub mod tests {
     }
 
     #[test]
+    fn blends_over_each_set_of_regions_whose_scalars_are_not_zero() {
+        // `3 blend`, then hlineto: right by the first value, up by the
+        // second, right by the third.
+        for regions in 0..=8 {
+            let delta = |value: usize, region: usize| 11 * value as i32 - 9 * region as i32 + 20;
+            let mut parts: Vec<Vec<u8>> = (0..3).map(|value| n(30 * value - 40)).collect();
+            for value in 0..3 {
+                parts.extend((0..regions).map(|region| n(delta(value, region))));
+            }
+            parts.extend([n(3), vec![16, 6]]);
+            let variation = store(1, &vec![vec![(0, 16384, 16384)]; regions], &[], false);
+            let table = cff2_store(&[vec![], code(&parts)], &variation);
+            for set in 0..1u32 << regions {
+                // Scalars whose products round, so that a sum in another
+                // order has other bits.
+                let scalars: Vec<f32> = (0..regions)
+                    .map(|region| (set >> region & 1) as f32 / (region + 3) as f32)
+                    .collect();
+                let [a, b, c] = [0, 1, 2].map(|value| {
+                    let start = (30 * value as i32 - 40) as f32;
+                    let deltas = (0..regions).map(|region| delta(value, region) as f32);
+                    deltas
+                        .zip(&scalars)
+                        .fold(start, |sum, (delta, scalar)| sum + delta * scalar)
+                });
+                let (commands, _) = run(&table, true, 1, &scalars).unwrap();
+                assert_eq!(
+                    commands,
+                    [
+                        Command::Move([0.0, 0.0]),
+                        Command::Line([a, 0.0]),
+                        Command::Line([a, b]),
+                        Command::Line([a + c, b]),
+                        Command::Close,
+                    ],
+                    "{scalars:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stops_blends_without_regions_at_the_work_limit() {
         // 512 operands, then `512 blend` over and over against item
         // variation data of no regions: each blend reads 512 operands and
