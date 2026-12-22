@@ -13,6 +13,12 @@ use super::bits::Reader;
 /// The longest code either format allows.
 pub(super) const MAX_LENGTH: usize = 15;
 
+/// The most symbols a code has: Brotli's insert-and-copy lengths.
+const MAX_SYMBOLS: usize = 704;
+
+/// Ends a list of symbols.
+const END: u16 = u16::MAX;
+
 const LINK: u32 = 1 << 24;
 const INVALID: u32 = 1 << 25;
 
@@ -44,105 +50,70 @@ impl Table {
     }
 
     /// Rebuilds the table from one code length per symbol, 0 for an unused
-    /// symbol, with a primary level of at most `root_limit` bits.
-    /// O(s + 2^r + 2^w (1 + n / w)) for s symbols, a primary level of r bits,
-    /// and n codes longer than it, by w bits at most: a secondary table of
-    /// 2^w entries takes more than w codes, but for the last of an incomplete
-    /// code.
+    /// symbol, with a primary level of at most `root_limit` bits. The codes
+    /// are RFC 1951's (3.2.2): in the order of their lengths, and of their
+    /// symbols within a length, each the one before it plus one, with zeros
+    /// appended to reach its length.
+    ///
+    /// A table starts as one entry and doubles for each bit of its index: a
+    /// copy of itself answers for that bit set, which no shorter code reads.
+    /// So each code is written once. O(s + e) for s symbols and e entries.
     pub(super) fn build(
         &mut self,
         lengths: &[u8],
         root_limit: u32,
     ) -> Result<Fill, Oversubscribed> {
-        let mut count = [0u16; MAX_LENGTH + 1];
-        for &length in lengths {
-            count[length as usize] += 1;
+        // A list of the symbols of each length, ascending.
+        let mut first = [END; MAX_LENGTH + 1];
+        let mut next = [END; MAX_SYMBOLS];
+        for (symbol, &length) in lengths.iter().enumerate().rev() {
+            next[symbol] = first[usize::from(length)];
+            first[usize::from(length)] = symbol as u16;
         }
-        count[0] = 0;
-        let max = (1..=MAX_LENGTH)
-            .rev()
-            .find(|&length| count[length] > 0)
-            .unwrap_or(0);
-        let mut left: i32 = 1;
-        for &n in &count[1..] {
-            left = 2 * left - i32::from(n);
-            if left < 0 {
-                return Err(Oversubscribed);
-            }
-        }
-        let root = root_limit.min(max as u32);
+        let max = (1..=MAX_LENGTH).rfind(|&length| first[length] != END);
+        let max = max.unwrap_or(0) as u32;
+        let root = root_limit.min(max);
         self.root = root;
         self.entries.clear();
-        self.entries.resize(1 << root, INVALID | root << 16);
-
-        // Symbols in canonical order: by length, then by value.
-        let mut offset = [0u16; MAX_LENGTH + 2];
-        for length in 1..=MAX_LENGTH {
-            offset[length + 1] = offset[length] + count[length];
-        }
-        let mut sorted = [0u16; 704];
-        for (symbol, &length) in lengths.iter().enumerate() {
-            if length != 0 {
-                sorted[offset[length as usize] as usize] = symbol as u16;
-                offset[length as usize] += 1;
+        self.entries.push(INVALID | root << 16);
+        // The secondary table being filled, and the code bits it tells apart
+        // with the root's.
+        let (mut start, mut depth) = (0, 0);
+        let mut code = Some(0);
+        for length in 1..=max {
+            if length <= root {
+                self.entries.extend_from_within(..);
             }
-        }
-
-        let mut remaining = count;
-        let mut code: u32 = 0;
-        let mut next = 0;
-        let mut prefix = u32::MAX;
-        let (mut base, mut width) = (0, 0);
-        for length in 1..=max as u32 {
-            for _ in 0..count[length as usize] {
-                let symbol = u32::from(sorted[next]);
-                next += 1;
-                let reversed = reverse(code, length);
-                let entry = symbol | length << 16;
-                if length <= root {
-                    let mut index = reversed;
-                    while index < 1 << root {
-                        self.entries[index as usize] = entry;
-                        index += 1 << length;
+            let mut symbol = first[length as usize];
+            while symbol != END {
+                let bits = code.ok_or(Oversubscribed)?;
+                let mut at = bits as usize;
+                if length > root {
+                    // Codes that share their root bits follow each other,
+                    // the first with zeros after them.
+                    let index = at >> root;
+                    if index == 0 {
+                        (start, depth) = (self.entries.len(), root);
+                        self.entries.push(INVALID | max << 16);
                     }
-                } else {
-                    let low = reversed & ((1 << root) - 1);
-                    if low != prefix {
-                        // A new secondary table, wide enough for every code
-                        // left that shares this prefix, as zlib sizes them.
-                        prefix = low;
-                        width = length - root;
-                        let mut space: i32 = 1 << width;
-                        while width + root < max as u32 {
-                            space -= i32::from(remaining[(width + root) as usize]);
-                            if space <= 0 {
-                                break;
-                            }
-                            width += 1;
-                            space <<= 1;
+                    if depth < length {
+                        while depth < length {
+                            self.entries.extend_from_within(start..);
+                            depth += 1;
                         }
-                        base = self.entries.len() as u32;
-                        self.entries.resize(
-                            self.entries.len() + (1 << width),
-                            INVALID | (root + width) << 16,
-                        );
-                        self.entries[low as usize] = LINK | width << 16 | base;
+                        self.entries[at & ((1 << root) - 1)] =
+                            LINK | (depth - root) << 16 | start as u32;
                     }
-                    let mut index = reversed >> root;
-                    while index < 1 << width {
-                        self.entries[(base + index) as usize] = entry;
-                        index += 1 << (length - root);
-                    }
+                    at = start + index;
                 }
-                remaining[length as usize] -= 1;
-                code += 1;
+                self.entries[at] = length << 16 | u32::from(symbol);
+                code = successor(bits, length);
+                symbol = next[usize::from(symbol)];
             }
-            code <<= 1;
         }
-        Ok(if left == 0 {
-            Fill::Complete
-        } else {
-            Fill::Incomplete { max: max as u32 }
+        Ok(match code {
+            None => Fill::Complete,
+            Some(_) => Fill::Incomplete { max },
         })
     }
 
@@ -192,10 +163,13 @@ impl Table {
     }
 }
 
-/// The low `length` bits of `code` in reverse order.
+/// The code of `length` bits that counts one up from `code`, both with their
+/// most significant bit lowest, or `None` after the last, all ones. O(1).
 #[inline]
-fn reverse(code: u32, length: u32) -> u32 {
-    (code as u16).reverse_bits() as u32 >> (16 - length)
+fn successor(code: u32, length: u32) -> Option<u32> {
+    let zeros = !code & ((1 << length) - 1);
+    let last = 1 << zeros.checked_ilog2()?;
+    Some(code & (last - 1) | last)
 }
 
 #[cfg(test)]
