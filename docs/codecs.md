@@ -11,10 +11,11 @@ within limits:
 - A `Limits` value caps a stream's total output, and the window memory kept
   between calls.
 - The image decoders cap dimensions, coefficient memory, and a JPEG's scans and
-  the blocks they code.
+  the blocks they code, and count their work against a limit for all the images
+  of one draw together ([Embedded images](design.md#embedded-images)).
 
 So a decompression bomb, a small file that expands to an enormous size, stops
-with `LimitExceeded` instead of exhausting memory.
+with `LimitExceeded` instead of exhausting memory or time.
 
 ## Compression
 
@@ -36,6 +37,7 @@ the stream is complete. It takes O(input + output).
 | Brotli window (`Limits::FONT`) | 16 MiB, RFC 7932's largest |
 | gzip output of an SVG-in-OpenType document (`Limits::SVG`) | 16 MiB, the [SVG](design.md#svg) input limit |
 | PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced. Image data past them is not inflated |
+| PNG deflate blocks of Huffman codes | As many as the work left to the image's draw allows, at 1.024 units each ([Embedded images](design.md#embedded-images)) |
 
 ## Images
 
@@ -47,10 +49,10 @@ The caller picks one of two forms:
 | Texture | Colour premultiplied, multiplied by its alpha, in linear light and then sRGB-encoded, `encode(decode(c) × a)`, with linear alpha | Sampling through an `_SRGB` format yields linear premultiplied colour, and filtering happens in linear light |
 | Straight | sRGB-encoded colour that is not premultiplied, with alpha | The [paint pipeline](design.md#paint-pipeline), which composites SVG pictures in premultiplied sRGB-encoded values. It premultiplies in its own space, so no conversion between the two forms loses precision at low alpha |
 
-An image has at most 4.096 × 4.096 pixels, and the paint pipeline adds a memory
-cap per picture ([Embedded images](design.md#embedded-images)). A corrupt or
-oversized image fails its own decode only. Decoding takes O(compressed bytes +
-pixels).
+An image has at most 4.096 × 4.096 pixels. The images of one draw share a limit
+of work, and the paint pipeline adds a memory cap per picture
+([Embedded images](design.md#embedded-images)). A corrupt or oversized image
+fails its own decode only. Decoding takes O(compressed bytes + pixels).
 
 ### PNG
 
@@ -122,10 +124,9 @@ GraphicsMagick, and libvips encode progressively:
 | Progressive, three components, that decodes | 14 |
 | Sequential | 4, each block once |
 
-`jpeg::extent` counts the blocks and the padded pixels from the markers before
-decoding, for the decoding work that an image is charged
-(`image::decode_work`). `jpeg::decode` refuses an image past either limit before
-it decodes. A 4.096 × 4.096 sequential image of 4 components whose 12 scans code
+`jpeg::decode` counts the blocks and the padded pixels from the markers before
+it decodes, charges the image's work for them (`image::Work`), and refuses an
+image past a limit there. A 4.096 × 4.096 sequential image of 4 components whose 12 scans code
 as many blocks as allowed, each a lone DC coefficient (a block's average),
 takes 218 instructions a pixel, against 6 to 226 for the test data's baseline
 images of 32 × 32 pixels and more.

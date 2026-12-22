@@ -29,7 +29,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use faetype::compress::{Inflate, Limits};
-use faetype::image::{Error, Form, jpeg, png};
+use faetype::image::{Error, Form, MAX_WORK, Work, jpeg, png};
 
 use common::number;
 
@@ -195,9 +195,10 @@ fn pngsuite(data: &Path, report: &mut Report) {
     for name in names {
         let file = fs::read(dir.join(&name)).unwrap();
         let result = match references.get(&name) {
-            None => match png::size(&file)
-                .and_then(|size| png::decode(&file, Form::Straight, &mut vec![0; size.bytes()]))
-            {
+            None => match png::size(&file).and_then(|size| {
+                let mut output = vec![0; size.bytes()];
+                png::decode(&file, Form::Straight, &mut Work::new(MAX_WORK), &mut output)
+            }) {
                 Ok(_) => Err("libpng rejects it, but it decoded".into()),
                 Err(_) => Ok(()),
             },
@@ -216,7 +217,8 @@ fn pngsuite(data: &Path, report: &mut Report) {
                     (Form::Texture, texture(&expected)),
                 ] {
                     let mut output = vec![0; size.bytes()];
-                    png::decode(&file, form, &mut output).map_err(|error| error.to_string())?;
+                    png::decode(&file, form, &mut Work::new(MAX_WORK), &mut output)
+                        .map_err(|error| error.to_string())?;
                     if let Some(at) = (0..output.len()).find(|&i| output[i] != expected[i]) {
                         return Err(format!(
                             "{form:?} byte {at} is {}, not {}",
@@ -324,7 +326,8 @@ fn jpegs(data: &Path, report: &mut Report) {
         let file = fs::read(&path).unwrap();
         let decoded = jpeg::size(&file).and_then(|size| {
             let mut output = vec![0; size.bytes()];
-            jpeg::decode(&file, Form::Straight, &mut output).map(|_| (size, output))
+            jpeg::decode(&file, Form::Straight, &mut Work::new(MAX_WORK), &mut output)
+                .map(|_| (size, output))
         });
         let result =
             if let Some((_, reason)) = JPEG_FAILURES.iter().find(|(failing, _)| *failing == name) {

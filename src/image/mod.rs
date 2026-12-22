@@ -4,9 +4,10 @@
 //! Each format's `size` reads an image's dimensions and `decode` writes its
 //! pixels into the caller's buffer of [`Size::bytes`], never allocating
 //! output on its own, as RGBA8 in the [`Form`] the caller picks. Every
-//! input is untrusted: an image wider or taller than [`MAX_DIMENSION`]
-//! fails with [`Error::LimitExceeded`], and a corrupt one with
-//! [`Error::Corrupt`], failing only its own decode.
+//! input is untrusted: an image wider or taller than [`MAX_DIMENSION`], or
+//! whose decoding would pass the [`Work`] the caller allows, fails with
+//! [`Error::LimitExceeded`], and a corrupt one with [`Error::Corrupt`],
+//! failing only its own decode.
 
 pub mod color;
 pub mod jpeg;
@@ -31,41 +32,66 @@ impl Size {
     }
 }
 
-/// The work of reading `bytes` of image data, whether it then decodes or
-/// not, in the units [`decode_work`] counts: 256 for its set-up, and one
-/// for each byte, which its walks pass over. O(1).
-pub fn read_work(bytes: usize) -> u64 {
-    256 + bytes as u64
+/// The most work the images of one draw, those a bitmap glyph tries or an
+/// SVG picture embeds, may take together: 3 × 2²⁵ units, at most about
+/// 9 × 10⁹ instructions. A photograph with alpha of 3.840 × 2.160 pixels
+/// fits as an 8-bit PNG, and one of 4.096 × 4.096 as a JPEG of up to 0,7
+/// bytes a pixel; every 8-bit 1.000 × 1.000 PNG, the largest Fontself asks
+/// of a bitmap SVG font's glyphs, takes at most a sixth of it.
+pub const MAX_WORK: u64 = 3 << 25;
+
+/// The work of reading and decoding images, counted before it is done and
+/// kept within a limit. Of every image measured a unit retires at most
+/// about 80 instructions, whatever the image's format, content, and size:
+///
+/// | Part | Units | Instructions |
+/// |---|---|---|
+/// | An image tried | 256 | |
+/// | A byte of PNG data ([`read_work`]) | 1 | 10 to 26 |
+/// | A byte of JPEG data ([`read_work`]) | 4 | 5 to 190, in marker segments; about 320 as the bits of dense coefficients |
+/// | A byte of a PNG's filtered rows | 2 | 58 to 65 by the Paeth filter, and up to 97 more to inflate as a literal |
+/// | A pixel of a PNG | 2 | 15 to 110, and 95 more to convert through a `cHRM` matrix |
+/// | A PNG's deflate block of Huffman codes | 1.024 | 160 to 45.000 |
+/// | A pixel of a JPEG, padded to whole MCUs | 2 | 3 to 25 |
+/// | A block a JPEG's scans code | 24 | 170 to 280, and its bits |
+#[derive(Clone, Copy, Debug)]
+pub struct Work {
+    spent: u64,
+    limit: u64,
 }
 
-/// The work decoding `data`, a JPEG when `jpeg` and else a PNG, whose
-/// header declares `size`, takes beyond [`read_work`]: a unit for each
-/// pixel its decoder fills, a JPEG's padded to whole MCUs, and 4 for each
-/// block each of a JPEG's scans codes ([`jpeg::extent`]), so at most 4 a
-/// padded pixel, and none for a JPEG whose scans pass its limits, which
-/// [`jpeg::decode`] refuses before decoding. With [`read_work`]'s, a unit
-/// retires at most about 670 instructions of every input measured, the
-/// most in a PNG whose `cHRM` primaries convert through a matrix, and else
-/// at most about 600. O(bytes) for a JPEG, whose markers it walks, else
-/// O(1).
-pub fn decode_work(data: &[u8], jpeg: bool, size: Size) -> u64 {
-    if jpeg {
-        jpeg::extent(data).map_or(0, |(pixels, blocks)| {
-            pixels.saturating_add(blocks.saturating_mul(SCAN_BLOCK_WORK))
-        })
-    } else {
-        u64::from(size.width) * u64::from(size.height)
+impl Work {
+    pub const fn new(limit: u64) -> Work {
+        Work { spent: 0, limit }
+    }
+
+    /// The units spent so far, at most the limit.
+    pub fn spent(&self) -> u64 {
+        self.spent
+    }
+
+    /// The units left before the limit.
+    pub fn left(&self) -> u64 {
+        self.limit - self.spent
+    }
+
+    /// Spends `units`, or none of them and fails when they pass the limit.
+    /// O(1).
+    pub fn charge(&mut self, units: u64) -> Result<(), Error> {
+        if units > self.left() {
+            return Err(Error::LimitExceeded);
+        }
+        self.spent += units;
+        Ok(())
     }
 }
 
-/// The units of [`decode_work`] for each block a JPEG scan codes. Of the
-/// blocks measured, a sequential scan's, decoded and transformed, retires
-/// 286 instructions with the 2 bits of a lone DC coefficient to 5.507 with
-/// the 127 of all 64, and a progressive refinement scan's 221 to 1.364.
-/// With the bits that code it, which [`read_work`] counts a byte at a
-/// time, none takes more than about 280 instructions a unit: 286 over
-/// 4 + 2/8 units, 5.507 over 4 + 127/8.
-const SCAN_BLOCK_WORK: u64 = 4;
+/// The work of reading `bytes` of image data, a JPEG's when `jpeg`, whether
+/// it then decodes or not, which a caller charges before it reads the
+/// size: 256 to set up, and what walking each byte takes ([`Work`]). O(1).
+pub fn read_work(bytes: usize, jpeg: bool) -> u64 {
+    256 + bytes as u64 * if jpeg { 4 } else { 1 }
+}
 
 /// The two RGBA8 forms a decoder writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

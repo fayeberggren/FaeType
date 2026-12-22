@@ -10,7 +10,7 @@
 //! the image when critical, as libpng treats them.
 
 use super::color::{Conversion, chromaticity_matrix, to_texture};
-use super::{Error, Form, Size, check_size};
+use super::{Error, Form, Size, Work, check_size};
 use crate::compress::{self, Inflate, Limits, crc32};
 
 #[cfg(test)]
@@ -191,9 +191,18 @@ struct Metadata<'a> {
     cicp_srgb: bool,
 }
 
+/// The [`Work`] of each filtered byte, of each pixel, and of each deflate
+/// block of Huffman codes.
+const FILTERED_WORK: u64 = 2;
+const PIXEL_WORK: u64 = 2;
+const BLOCK_WORK: u64 = 1 << 10;
+
 /// Decodes the image into `output`, at least [`Size::bytes`] long, as
-/// `form` says, and returns its size. O(compressed bytes + pixels).
-pub fn decode(data: &[u8], form: Form, output: &mut [u8]) -> Result<Size, Error> {
+/// `form` says, and returns its size, charging `work` for what it takes
+/// beyond [`read_work`](super::read_work): its filtered bytes and pixels
+/// before it inflates them, and the deflate blocks it then reads, no more
+/// than `work` has left for. O(compressed bytes + pixels).
+pub fn decode(data: &[u8], form: Form, work: &mut Work, output: &mut [u8]) -> Result<Size, Error> {
     let header = header(data)?;
     let size = Size {
         width: header.width as u32,
@@ -280,8 +289,10 @@ pub fn decode(data: &[u8], form: Form, output: &mut [u8]) -> Result<Size, Error>
         return Err(Error::Corrupt("no palette"));
     }
 
+    let pixels = header.width as u64 * header.height as u64;
+    work.charge(FILTERED_WORK * header.filtered_bytes() as u64 + PIXEL_WORK * pixels)?;
     let mut filtered = vec![0; header.filtered_bytes()];
-    inflate(&image_data, &mut filtered)?;
+    inflate(&image_data, work, &mut filtered)?;
     let conversion = color_conversion(&metadata);
     let palette = palette(&header, &metadata, conversion.as_ref());
     let transparency = transparency(&header, &metadata);
@@ -324,10 +335,10 @@ pub fn decode(data: &[u8], form: Form, output: &mut [u8]) -> Result<Size, Error>
 }
 
 /// Inflates the concatenated `IDAT` data into `filtered`, the bytes the
-/// header implies, and no further: a crop that rewrites the header alone
-/// leaves more, which libpng ignores too. O(compressed bytes + filtered
-/// bytes).
-fn inflate(chunks: &[&[u8]], filtered: &mut [u8]) -> Result<(), Error> {
+/// header implies, and no further, charging `work` for its Huffman-coded
+/// blocks: a crop that rewrites the header alone leaves more, which libpng
+/// ignores too. O(compressed bytes + filtered bytes).
+fn inflate(chunks: &[&[u8]], work: &mut Work, filtered: &mut [u8]) -> Result<(), Error> {
     let joined: Vec<u8>;
     let stream = if let [only] = chunks {
         *only
@@ -340,13 +351,13 @@ fn inflate(chunks: &[&[u8]], filtered: &mut [u8]) -> Result<(), Error> {
         output: u64::MAX,
         window: 32 << 10,
     };
-    let progress =
-        Inflate::zlib(limits)
-            .decompress(stream, filtered)
-            .map_err(|error| match error {
-                compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
-                compress::Error::LimitExceeded => Error::LimitExceeded,
-            })?;
+    let mut inflate = Inflate::zlib(limits).with_max_blocks(work.left() / BLOCK_WORK);
+    let progress = inflate.decompress(stream, filtered);
+    work.charge(BLOCK_WORK * inflate.blocks())?;
+    let progress = progress.map_err(|error| match error {
+        compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
+        compress::Error::LimitExceeded => Error::LimitExceeded,
+    })?;
     // Input left once `filtered` is full is surplus; a stream cut off
     // before its end leaves none.
     let surplus = progress.consumed < stream.len();

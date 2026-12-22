@@ -183,9 +183,9 @@ pub(super) struct Compiler<'a> {
     /// [`STROKE_UNIT`] a unit, and the pixel operations of pattern tiles
     /// and filtered images drawn beforehand.
     pub work: u64,
-    /// The reading and decoding work of the images tried so far
-    /// ([`crate::image::read_work`], [`crate::image::decode_work`]).
-    pub decoding: u64,
+    /// The reading and decoding work of the images tried so far, within
+    /// [`crate::image::MAX_WORK`].
+    pub decoding: crate::image::Work,
     /// The pixels the content compiled now draws into: the picture's, its
     /// pattern image's, or those a filter around it reads; `None` for a
     /// glyph's picture, whose pixels its content decides.
@@ -255,7 +255,7 @@ pub(super) fn compile(
         decoded_bytes: 0,
         drawn_bytes: 0,
         work: 0,
-        decoding: 0,
+        decoding: crate::image::Work::new(crate::image::MAX_WORK),
         area,
         cut: false,
         size,
@@ -285,7 +285,7 @@ pub(super) fn compile(
     });
     let spent = Spent {
         work: compiler.work,
-        decoding: compiler.decoding,
+        decoding: compiler.decoding.spent(),
     };
     (compiled, spent)
 }

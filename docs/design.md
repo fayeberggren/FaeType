@@ -1856,7 +1856,7 @@ instances share, and none falls below 0.
 | Raster | Each raster up to 4.096 px, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, which an outline load at its limit weighs, plus a quarter of the glyph limit (`RasterWork::drain`). A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
 | Raster | Each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2¹⁹, the weight of 2¹⁵ units |
 | Picture | A COLR or SVG glyph's picture, at every size | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of three quarters of 2²² + 3 × 2¹⁰ s², which is all of the limit from 682 px (`color::drain`). A picture that draws nothing lets out no more than it adds |
-| Decode | An SVG glyph or colour bitmap, at every size | 64 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | No more than it adds, and at most 64 × 2²¹ (`face::MAX_DECODED`) |
+| Decode | An SVG glyph or colour bitmap, at every size | 16 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | No more than it adds, and at most 16 × 2²⁴ (`face::MAX_DECODED`) |
 
 An outline load of `FaceInstance::extents` fills no bucket, as it weighs no
 more than any raster lets out.
@@ -1913,13 +1913,15 @@ of 2.477.304 units, it adds 84.785.920 more, and its face turns hostile after 13
 | A 4.096 × 4.096 JPEG | 3,1 × 10⁹ | 2,6 × 10⁹ | At its first |
 | A 4.096 × 4.096 JPEG whose scans code as many blocks as [Embedded images](#embedded-images) allow | 5,1 × 10⁹ | 3,8 × 10⁹ | At its first |
 
-One draw still takes what its limits allow before the strain can act:
+One draw still takes what its images' limit of 3 × 2²⁵ units allows before the
+strain can act, however many images it tries:
 
-| Bitmap glyph | Instructions of one draw |
+| The dearest draws measured | Instructions |
 |---|---|
-| 64 MiB of empty deflate blocks | 3,7 × 10¹⁰, after which the face rasterises nothing |
-| Strikes that hold four of the last JPEGs above, together the 2²⁶ pixels that one glyph may decode, each failing after its last scan | 1,4 × 10¹⁰ |
-| 86.500 strikes that share a 776-byte 1 × 1 JPEG padded to 512 pixels, together the 64 MiB of image data that one glyph may read, each failing after its last scan | 1,4 × 10¹⁰ |
+| An SVG glyph of 18 16-bit 512 × 512 PNGs of one-bit literals, converted through a `cHRM` matrix | 8,5 × 10⁹ |
+| 9 strikes of 1.000 × 1.000 PNGs, each failing at its last row | 7,0 × 10⁹ |
+| A 1.704 × 1.704 JPEG of 4 components, each coded 12 times | 5,0 × 10⁹ in a bitmap, 5,9 × 10⁹ in an SVG glyph |
+| Empty deflate blocks, 64 MiB in a bitmap or 11 MB in an SVG glyph | 8,4 × 10⁸ and 3,1 × 10⁹, where the limit stops them |
 
 **What is not metered.**
 
@@ -2932,7 +2934,7 @@ bytes).
 |---|---|
 | 4.096 × 4.096 pixels an image | The image is skipped, and the rest draws, as for one that fails to decode |
 | 4.096 pixels a side once scaled | The image is skipped |
-| 2²⁶ decoded pixels and 64 MiB of image data for all the images that one bitmap glyph tries | An image that would pass it is skipped |
+| 3 × 2²⁵ units of reading and decoding work (below) for all the images that one draw tries, a bitmap glyph's or an SVG picture's (`image::MAX_WORK`) | An image that would pass it is skipped |
 | The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images. They count as their headers declare them, before each decodes, whether it decodes or not, and whatever size the picture draws at | The whole picture is abandoned |
 | 48 blocks coded for every 64 padded pixels, over all scans of a JPEG. That is twice the most that any encoder measured codes ([Codecs](codecs.md)) | The JPEG fails before it decodes, and counts only its reading |
 
@@ -2940,34 +2942,30 @@ A JPEG codes its pixels in blocks of 8 × 8, grouped into MCUs (minimum coded
 units), and may repeat over them in several scans. Its padded pixels are those
 of whole MCUs.
 
-**Reading and decoding work** counts in units (`image::read_work`,
-`image::decode_work`), whether the image then decodes or not:
+**Reading and decoding work** counts in units (`image::Work`), each before the
+work is done, whether the image then decodes or not:
 
 | Counted | Units |
 |---|---|
 | Each image tried | 256 |
-| Each byte of its data. For an SVG image that is its whole `href`, with its base64 text | 1 |
-| Once its header passes, each pixel that its decoder fills, a JPEG's padded pixels | 1 |
-| Each block that each of a JPEG's scans codes | 4 |
+| Every two characters of an SVG image's `href` | 1 |
+| Each byte of its data | 1 for a PNG, 4 for a JPEG |
+| Once its header passes, each pixel, a JPEG's padded pixels | 2 |
+| Each byte of a PNG's filtered rows, the pixels as PNG prepares them for compression | 2 |
+| Each deflate block of a PNG with Huffman codes, whose tables take up to 45.000 instructions to build however little it holds | 1.024 |
+| Each block that each of a JPEG's scans codes, counted from its markers | 24 |
 
-The last two are counted for a JPEG from its markers before it decodes
-(`jpeg::extent`). With the limit of 48 blocks above, decoding a JPEG counts at
-most 4 units a padded pixel.
-
-A unit retires at most about 670 instructions in the inputs measured, and at
-most about 600 outside the first of these:
+A unit retires at most about 72 instructions in the inputs measured:
 
 | Input measured | Instructions a unit |
 |---|---|
-| A flat 16-bit interlaced PNG whose `cHRM` primaries convert through a matrix, which encodes each channel through a table | 668 |
-| A flat 16-bit interlaced PNG | 586 a pixel |
-| Empty deflate blocks | 558 a byte |
-| A sequential JPEG of 4 components whose 12 scans each code every block | 260 |
+| A PNG of one-bit literals whose `cHRM` primaries convert through a matrix | 76 |
+| A sequential JPEG of 4 components, each coded 12 times | 47 to 60 |
+| PNG deflate blocks that hold only their tables | 41 |
 
 The units of an SVG glyph's or colour bitmap's images fill its face's decode
 meter ([Face strain](#face-strain)), and none count as a picture's pixel
-operations. A standalone SVG document's images are not metered. Its picture's
-64 MiB bounds them, at any size.
+operations.
 
 ## Unicode
 

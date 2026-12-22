@@ -8,12 +8,13 @@
 //! skipped. Each image's bytes, as its header declares them, count toward
 //! its picture's [`MEMORY`](crate::paint::MEMORY) before it decodes,
 //! whether it decodes or not, and passing that abandons the picture,
-//! whatever size it draws at. The work of reading its `href`, decoded or
-//! not ([`read_work`](crate::image::read_work)), and of decoding it
-//! ([`decode_work`](crate::image::decode_work)) goes into
-//! [`Compiler::decoding`], which an SVG glyph's face meters
-//! ([`crate::face::Meter::Decode`]), and not into the picture's pixel
-//! operations.
+//! whatever size it draws at. The work of reading its `href`
+//! ([`HREF_WORK`]) and of reading and decoding its data
+//! ([`image::Work`]) goes into [`Compiler::decoding`], within
+//! [`image::MAX_WORK`] a picture, a glyph's or a document's, an image that
+//! would pass it being skipped too. An SVG glyph's face meters that work
+//! ([`crate::face::Meter::Decode`]), which is no part of the picture's
+//! pixel operations.
 
 use std::sync::Arc;
 
@@ -22,8 +23,12 @@ use super::render::{Compiler, Extent, State, user_sides};
 use super::style::Style;
 use super::units;
 use super::{Error, path};
-use crate::image::{self, Form, Size, jpeg, png};
+use crate::image::{self, Form, Size, Work, jpeg, png};
 use crate::paint::{self, Extend, Image, ImagePaint, Op, multiply};
+
+/// The characters of an `href` that take one unit of [`image::Work`] to
+/// read as base64: 41 instructions each at most.
+const HREF_WORK: usize = 2;
 
 /// The bytes of base64 `text`, whitespace skipped and padding optional;
 /// `None` for any other character or a dangling one. O(n).
@@ -99,9 +104,11 @@ fn data_uri(href: &str) -> Option<(bool, Vec<u8>)> {
     Some((jpeg, base64(&percent_decoded(data))?))
 }
 
-/// The size the header of `data` declares, `None` when it fails or
-/// passes a limit. O(the header).
-fn header(jpeg: bool, data: &[u8]) -> Option<Size> {
+/// The size the header of `data` declares, `None` when it fails or passes
+/// a limit, `work`'s among them, which it charges for reading `data`.
+/// O(the header).
+fn header(jpeg: bool, data: &[u8], work: &mut Work) -> Option<Size> {
+    work.charge(image::read_work(data.len(), jpeg)).ok()?;
     if jpeg {
         jpeg::size(data)
     } else {
@@ -111,14 +118,15 @@ fn header(jpeg: bool, data: &[u8]) -> Option<Size> {
 }
 
 /// The image of `data`, whose header declares `size`, `None` when it
-/// fails or passes a limit. O(b + p + k) for its b bytes, p pixels, and
-/// the k blocks a JPEG's scans code.
-fn decode(jpeg: bool, data: &[u8], size: Size) -> Option<Image> {
+/// fails or passes a limit, `work`'s among them, which it charges for
+/// decoding `data`. O(b + p + k) for its b bytes, p pixels, and the k
+/// blocks a JPEG's scans code.
+fn decode(jpeg: bool, data: &[u8], size: Size, work: &mut Work) -> Option<Image> {
     let mut pixels = vec![0; size.bytes()];
     let decoded = if jpeg {
-        jpeg::decode(data, Form::Straight, &mut pixels)
+        jpeg::decode(data, Form::Straight, work, &mut pixels)
     } else {
-        png::decode(data, Form::Straight, &mut pixels)
+        png::decode(data, Form::Straight, work, &mut pixels)
     };
     decoded.ok()?;
     Image::new(size.width, size.height, pixels)
@@ -141,18 +149,18 @@ impl Compiler<'_> {
     /// decode. O(h + b + p + k) for the h bytes of `href`, the b of its image
     /// data, its p pixels, and the k blocks a JPEG's scans code.
     fn try_decode(&mut self, href: &str) -> Result<Option<Arc<Image>>, Error> {
-        let work = image::read_work(href.len());
-        self.decoding = self.decoding.saturating_add(work);
+        let units = href.len().div_ceil(HREF_WORK) as u64;
+        if self.decoding.charge(units).is_err() {
+            return Ok(None);
+        }
         let Some((jpeg, data)) = data_uri(href) else {
             return Ok(None);
         };
-        let Some(size) = header(jpeg, &data) else {
+        let Some(size) = header(jpeg, &data, &mut self.decoding) else {
             return Ok(None);
         };
         self.hold(size.bytes() as u64)?;
-        let work = image::decode_work(&data, jpeg, size);
-        self.decoding = self.decoding.saturating_add(work);
-        Ok(decode(jpeg, &data, size).map(Arc::new))
+        Ok(decode(jpeg, &data, size, &mut self.decoding).map(Arc::new))
     }
 
     /// The viewport `[x, y, width, height]` of image `node`, `own`, in its

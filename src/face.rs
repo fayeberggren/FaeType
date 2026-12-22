@@ -426,12 +426,12 @@ impl Face {
     }
 
     /// Adds the `units` of reading and decoding work an SVG glyph's or
-    /// colour bitmap's images took ([`crate::image::read_work`],
-    /// [`crate::image::decode_work`]) to the face's [`Meter::Decode`]
-    /// strain, 64 for each unit past [`MAX_DECODED`]. O(1).
+    /// colour bitmap's images took ([`crate::image::Work`]) to the face's
+    /// [`Meter::Decode`] strain, 16 for each unit past [`MAX_DECODED`].
+    /// O(1).
     pub(crate) fn strain_decoding(&self, units: u64) {
         let past = units.saturating_sub(MAX_DECODED);
-        self.strain_by(Meter::Decode, past.saturating_mul(64), 0);
+        self.strain_by(Meter::Decode, 16 * past, 0);
     }
 
     pub fn axes(&self) -> &[Axis] {
@@ -758,18 +758,17 @@ pub const MAX_FLATTENED: usize = 1 << 21;
 
 /// The strain past which a face is hostile ([`Face::strain`]): 2³⁰ units
 /// of work beyond what the drains let out, about 3,8 × 10⁹ instructions
-/// of rasters or pictures, and 2²⁴ units of decoding past
-/// [`MAX_DECODED`], up to about 10¹⁰ instructions, or 1,1 × 10¹⁰ in PNGs
-/// converted through a `cHRM` matrix ([`crate::image::decode_work`]).
-/// The face draws `.notdef` in place of every glyph from then on, and
-/// rasterises nothing once a strain passes twice that, which only a
-/// `.notdef` heavier than its drain, or work already under way, can then
-/// add.
+/// of rasters or pictures, and 2²⁶ units of decoding past
+/// [`MAX_DECODED`], at most about 6 × 10⁹ instructions
+/// ([`crate::image::Work`]). The face draws `.notdef` in place of every
+/// glyph from then on, and rasterises nothing once a strain passes twice
+/// that, which only a `.notdef` heavier than its drain, or work already
+/// under way, can then add.
 pub const MAX_STRAIN: u64 = 1 << 30;
 
 /// What a face's strains meter ([`Face::strain`]): rasters and pictures in
 /// units of about 3,5 instructions, as fill work retires them, and
-/// decoding in 64ths of [`crate::image::decode_work`]'s units.
+/// decoding in 16ths of [`crate::image::Work`]'s units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Meter {
     /// Each outline raster, glyph and `.notdef` fallback together, up to
@@ -785,11 +784,11 @@ pub enum Meter {
     /// for each that [`crate::color::drain`] gives, or no more than it adds
     /// when it draws nothing ([`crate::color::render`]).
     Picture,
-    /// Each SVG glyph or colour bitmap drawn, at every size: 64 for each
+    /// Each SVG glyph or colour bitmap drawn, at every size: 16 for each
     /// unit of its images' reading and decoding work
-    /// ([`crate::image::read_work`], [`crate::image::decode_work`]),
-    /// letting out no more than that and at most 64 × [`MAX_DECODED`]
-    /// ([`crate::color::svg::render`], [`crate::bitmap::color_glyph`]).
+    /// ([`crate::image::Work`]), letting out no more than that and at most
+    /// 16 × [`MAX_DECODED`] ([`crate::color::svg::render`],
+    /// [`crate::bitmap::color_glyph`]).
     Decode,
 }
 
@@ -798,18 +797,16 @@ impl Meter {
 }
 
 /// The reading and decoding work each SVG glyph or colour bitmap drawn
-/// lets out of its face's [`Meter::Decode`] strain: 2²¹ units, so a face's
+/// lets out of its face's [`Meter::Decode`] strain: 2²⁴ units, so a face's
 /// images take at most about 1,3 × 10⁹ instructions a glyph without
-/// filling it, or 1,4 × 10⁹ in PNGs converted through a `cHRM` matrix
-/// ([`crate::image::decode_work`]). The largest image of every real font
-/// measured, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes a third of
-/// it. Fontself, which makes bitmap SVG fonts, asks for glyph images of
-/// about 500 × 500 pixels, which fit as 8-bit PNG even stored
-/// uncompressed, and of at most 1.000 × 1.000, which fit up to 0,82 bytes
-/// of PNG a pixel in an SVG glyph, base64 text included, and 1,1 in a
-/// colour bitmap; a photograph with alpha filling that square takes 1,02
-/// to 1,15 (`docs/design.md`, Rasterisation).
-pub const MAX_DECODED: u64 = 1 << 21;
+/// filling it ([`crate::image::Work`]). The largest image of every real
+/// font measured, an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, takes two
+/// fifths of it. Fontself, which makes bitmap SVG fonts, asks for glyph
+/// images of at most 1.000 × 1.000 pixels, which all fit as 8-bit PNG,
+/// even of noise that no compression shrinks and with the base64 text of
+/// an SVG glyph; a photograph with alpha filling that square takes 0,7 of
+/// it (`docs/design.md`, Rasterisation).
+pub const MAX_DECODED: u64 = 1 << 24;
 
 /// A face's states ([`Face::hostile`]): every glyph drawn; `.notdef` in
 /// place of every other glyph, once a strain passes [`MAX_STRAIN`]; and no

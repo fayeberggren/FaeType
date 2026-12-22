@@ -217,11 +217,13 @@ impl SvgDocument {
     /// the fill-work limit of the area's longer side
     /// ([`paint::max_fill_work`]) and the whole picture, its compilation's
     /// work among it, within that size's picture limit
-    /// ([`paint::max_work`]). A small part of a document under wide blurs,
-    /// which read far around it, can pass that where the whole draws; a
-    /// larger part takes less for each pixel. O(e + s + o × p) for e
-    /// elements and s path segments drawn, and o ops each covering p
-    /// pixels.
+    /// ([`paint::max_work`]), and its images within the reading and
+    /// decoding work of one draw ([`crate::image::MAX_WORK`]). A small part
+    /// of a document under wide blurs, which read far around it, can pass
+    /// the picture limit where the whole draws; a larger part takes less
+    /// for each pixel. O(e + s + o × p + d) for e elements and s path
+    /// segments drawn, o ops each covering p pixels, and the images'
+    /// decoding work d.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
         let mut work = 0;
         let (compiled, size) = self.compile_document(transform, area, false, &mut work)?;

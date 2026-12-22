@@ -30,7 +30,7 @@ mod tests;
 use entropy::{Band, BitReader, Block, DEFAULT_AC, DEFAULT_DC, Table, ZIGZAG};
 use upsample::{Plane, upsample_row};
 
-use super::{Error, Form, Size, check_size};
+use super::{Error, Form, Size, Work, check_size};
 
 /// The most progressive coefficient memory, at two bytes per sample. Each
 /// block's mask adds a 16th.
@@ -45,6 +45,16 @@ const MAX_SCANS: usize = 500;
 /// coded 12 times, twice the 6 of `cjpeg -progressive` for four components,
 /// the most of any encoder measured.
 const MAX_BLOCKS_PER_64_PIXELS: u64 = 48;
+
+/// The [`Work`] of each pixel, padded to whole MCUs, and of each block a
+/// scan codes. Of the blocks measured, a sequential scan's, decoded and
+/// transformed, retires 278 instructions with the 2 bits of a lone DC
+/// coefficient to 5.285 with the 127 of all 64, and a progressive
+/// refinement scan's 168 to 1.311. With the bits that code it, which
+/// [`read_work`](super::read_work) counts at 4 units a byte, none takes
+/// more than about 60 instructions a unit: 5.285 over 24 + 4 × 127/8.
+const PIXEL_WORK: u64 = 2;
+const BLOCK_WORK: u64 = 24;
 
 /// The most blocks one MCU of an interleaved scan may hold (T.81, B.2.3).
 const MAX_MCU_BLOCKS: usize = 10;
@@ -141,7 +151,7 @@ pub fn size(data: &[u8]) -> Result<Size, Error> {
 /// [`decode`] walks them, a superset of those it accepts. `None` when its
 /// scans number over 500 or code over 48 blocks for every 64 padded
 /// pixels, which [`decode`] then refuses before decoding. O(bytes).
-pub fn extent(data: &[u8]) -> Option<(u64, u64)> {
+fn extent(data: &[u8]) -> Option<(u64, u64)> {
     let mut reader = BitReader::new(data, 2);
     let mut frame: Option<Frame> = None;
     let (mut scans, mut blocks) = (0, 0u64);
@@ -322,17 +332,18 @@ struct Tables {
 /// returns its size. JPEG has no alpha, so both forms are the same. An
 /// image whose scans number over 500 or code over 48 blocks for every 64
 /// padded pixels fails with [`Error::LimitExceeded`] before it decodes, as
-/// [`extent`] finds, and
-/// each scan is checked again before it decodes. O(compressed bytes +
+/// `extent` finds, and each scan is checked again before it decodes; so
+/// does one whose padded pixels and coded blocks take more than `work` has
+/// left, beyond [`read_work`](super::read_work), which it charges for them.
+/// O(compressed bytes +
 /// padded pixels), its scans coding at most 3 blocks for every 4 padded
 /// pixels.
-pub fn decode(data: &[u8], _form: Form, output: &mut [u8]) -> Result<Size, Error> {
+pub fn decode(data: &[u8], _form: Form, work: &mut Work, output: &mut [u8]) -> Result<Size, Error> {
     if !data.starts_with(&[0xff, 0xd8]) {
         return Err(Error::Corrupt("not a JPEG file"));
     }
-    if extent(data).is_none() {
-        return Err(Error::LimitExceeded);
-    }
+    let (padded, coded) = extent(data).ok_or(Error::LimitExceeded)?;
+    work.charge(PIXEL_WORK * padded + BLOCK_WORK * coded)?;
     let mut tables = Tables {
         quant: [None; 4],
         dc: [None, None, None, None],

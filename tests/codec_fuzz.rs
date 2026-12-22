@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use faetype::compress::{Brotli, Error, Inflate, Limits, Progress, crc32};
-use faetype::image::{self, Form, Size, jpeg, png};
+use faetype::image::{self, Form, MAX_WORK, Size, Work, jpeg, png};
 
 use common::number;
 
@@ -221,12 +221,13 @@ type Decoded = Result<Size, image::Error>;
 fn check_image(
     input: &[u8],
     size: fn(&[u8]) -> Decoded,
-    decode: fn(&[u8], Form, &mut [u8]) -> Decoded,
+    decode: fn(&[u8], Form, &mut Work, &mut [u8]) -> Decoded,
 ) {
     if let Ok(found) = size(input) {
         assert!(found.width <= 4096 && found.height <= 4096, "{found:?}");
         let mut output = vec![0; found.bytes()];
-        if let Ok(decoded) = decode(input, Form::Texture, &mut output) {
+        let mut work = Work::new(MAX_WORK);
+        if let Ok(decoded) = decode(input, Form::Texture, &mut work, &mut output) {
             assert_eq!(decoded, found);
         }
     }

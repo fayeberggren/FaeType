@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use super::*;
 use crate::compress::{adler32, crc32};
+use crate::image::{MAX_WORK, read_work};
 use crate::tables::eblc::tests::{big, eblc, header};
 use crate::tables::sbix::tests::{TestRecord, sbix};
 use crate::tables::tests::{Bytes, sfnt};
@@ -126,6 +127,19 @@ pub(crate) fn solid(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
         height,
         &[color[0], color[1], color[2], 255].repeat((width * height) as usize),
     )
+}
+
+/// An RGBA PNG whose header is sound and whose image data is no zlib
+/// stream, so it takes its decoding work and fails. O(1).
+pub(crate) fn broken_png(width: u32, height: u32) -> Vec<u8> {
+    let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &[0, 0]);
+    png
 }
 
 /// An 8 × 8 baseline grey JPEG of sample 128: one block of DC 0. O(1).
@@ -279,7 +293,7 @@ pub(crate) fn cbdt_face(list: Vec<(u8, u8, Vec<Subtable>)>) -> Face {
 fn texture(data: &[u8]) -> Vec<u8> {
     let size = png::size(data).unwrap();
     let mut out = vec![0; size.bytes()];
-    png::decode(data, Form::Texture, &mut out).unwrap();
+    png::decode(data, Form::Texture, &mut Work::new(MAX_WORK), &mut out).unwrap();
     out
 }
 
@@ -500,46 +514,39 @@ fn reads_png_formats_18_and_19_and_draws_notdef_for_undecodable_glyphs() {
 }
 
 #[test]
-fn caps_the_pixels_and_bytes_a_glyph_decodes() {
+fn caps_the_work_of_the_images_a_glyph_tries() {
     let data = solid(2, 2, RED);
-    let unlimited = Budget::GLYPH;
-    let mut budget = Budget {
-        pixels: 5,
-        ..unlimited
-    };
-    assert!(decode(&data, false, None, &mut budget).is_some());
-    assert_eq!(budget.pixels, 1);
-    assert_eq!(budget.bytes, MAX_GLYPH_BYTES - data.len() as u64);
-    let read = crate::image::read_work(data.len());
-    assert_eq!(budget.decoding, read + 4);
-    // One refused for its pixels still takes the work of reading them.
-    assert!(decode(&data, false, None, &mut budget).is_none());
-    assert_eq!(budget.pixels, 1);
-    assert_eq!(budget.decoding, 2 * read + 4);
-    // A failing decode spends its pixels too.
-    let mut corrupt = data.clone();
-    let at = corrupt.len() - 20;
-    corrupt[at] ^= 0xff;
-    let mut budget = Budget {
-        pixels: 8,
-        ..unlimited
-    };
-    assert!(decode(&corrupt, false, None, &mut budget).is_none());
-    assert_eq!(budget.pixels, 4);
-    assert!(decode(&data, false, Some((2, 3)), &mut budget).is_none());
-    assert_eq!(budget.pixels, 4);
-    // Bytes are spent before anything is read.
-    let mut budget = Budget {
-        bytes: data.len() as u64 - 1,
-        ..unlimited
-    };
-    assert!(decode(&data, false, None, &mut budget).is_none());
-    assert_eq!(budget.decoding, 0);
-    // Across strikes: a corrupt 4 × 4 image spends 16 pixels, leaving too
-    // few for the 2 × 2 one of the next strike.
-    let mut large = solid(4, 4, GREEN);
-    let at = large.len() - 20;
-    large[at] ^= 0xff;
+    let read = read_work(data.len(), false);
+    // Two units for each of 2 rows of 9 filtered bytes and of 4 pixels, and
+    // none for its stored block.
+    let decoding = 2 * 18 + 2 * 4;
+    let mut work = Work::new(2 * read + decoding);
+    assert!(decode(&data, false, None, &mut work).is_some());
+    assert_eq!(work.spent(), read + decoding);
+    // One refused for its decoding still takes the work of reading it, and
+    // one refused for its reading none.
+    assert!(decode(&data, false, None, &mut work).is_none());
+    assert_eq!(work.left(), 0);
+    assert!(decode(&data, false, None, &mut work).is_none());
+    assert_eq!(work.left(), 0);
+    // Four units for each byte of a JPEG, two for each of its 64 pixels, and
+    // 24 for its one block.
+    let jpeg = jpeg_gray();
+    let mut work = Work::new(MAX_WORK);
+    assert!(decode(&jpeg, true, None, &mut work).is_some());
+    assert_eq!(work.spent(), 256 + 4 * jpeg.len() as u64 + 2 * 64 + 24);
+    // A failing decode takes its work too, and an image of another size
+    // than its record states its reading.
+    let broken = broken_png(2, 2);
+    let mut work = Work::new(MAX_WORK);
+    assert!(decode(&broken, false, None, &mut work).is_none());
+    let failed = read_work(broken.len(), false) + decoding;
+    assert_eq!(work.spent(), failed);
+    assert!(decode(&data, false, Some((2, 3)), &mut work).is_none());
+    assert_eq!(work.spent(), failed + read);
+    // Across strikes: a broken 4 × 4 image leaves too little for the 2 × 2
+    // one of the next strike.
+    let large = broken_png(4, 4);
     let face = cbdt_face(vec![
         (
             20,
@@ -552,15 +559,34 @@ fn caps_the_pixels_and_bytes_a_glyph_decodes() {
             vec![variable(1, 17, vec![(1, format17(4, 4, 0, 4, 4, &large))])],
         ),
     ]);
-    let within = |pixels: u64| {
-        let mut budget = Budget {
-            pixels,
-            ..unlimited
-        };
-        color_glyph_within(&face, 1, 40.0, &mut budget)
-    };
-    assert_eq!(within(19), Color::Notdef);
-    assert!(matches!(within(20), Color::Bitmap(_)));
+    let both = read_work(large.len(), false) + 2 * 68 + 2 * 16 + read + decoding;
+    let within = |units| color_glyph_within(&face, 1, 40.0, &mut Work::new(units));
+    assert_eq!(within(both - 1), Color::Notdef);
+    assert!(matches!(within(both), Color::Bitmap(_)));
+}
+
+/// Strikes of images that each fail after most of their work share one
+/// draw's limit, which refuses the third of 2.048 × 2.048 pixels before it
+/// decodes, while a later strike's image that fits still draws.
+#[test]
+fn a_draw_s_failing_strikes_share_its_decoding_work() {
+    let broken = broken_png(2048, 2048);
+    let small = solid(2, 2, RED);
+    let mut strikes: Vec<_> = (0..8)
+        .map(|_| (40, [None, record([0, 0], b"png ", broken.clone())].to_vec()))
+        .collect();
+    strikes.push((20, [None, record([0, 0], b"png ", small.clone())].to_vec()));
+    for (_, records) in &mut strikes {
+        records.resize(8, None);
+    }
+    let face = sbix_face(1, &strikes);
+    let mut work = Work::new(MAX_WORK);
+    let color = color_glyph_within(&face, 1, 40.0, &mut work);
+    assert!(matches!(color, Color::Bitmap(_)));
+    let decoding = 2 * 2048 * (1 + 4 * 2048) + 2 * 2048 * 2048;
+    assert_eq!(MAX_WORK / decoding, 2);
+    let read = 8 * read_work(broken.len(), false) + read_work(small.len(), false);
+    assert_eq!(work.spent(), read + 2 * decoding + 2 * 18 + 2 * 4);
 }
 
 /// A face of 8 glyphs with outlines and an `sbix` table of `flags` with
@@ -659,23 +685,19 @@ fn draws_sbix_png_jpeg_and_dupe_records_at_their_origins() {
 #[test]
 fn strains_the_face_by_the_decoding_past_max_decoded() {
     use crate::face::{MAX_DECODED, Meter};
-    use crate::image::{Size, decode_work, read_work};
-    // Glyph 1 is a 2.304 × 2.048 photo, glyph 2 an 8 × 8 one.
-    let photo = jpeg_gray_of(2304, 2048);
+    // Glyph 1 is an 8-bit PNG with alpha of 1.000 × 1.000 pixels, stored
+    // uncompressed, glyph 2 a broken one of 2.048 × 2.048.
     let mut records = vec![None; 8];
-    records[1] = record([0, 0], b"jpg ", photo.clone());
-    records[2] = record([0, 0], b"jpg ", jpeg_gray());
-    let face = sbix_face(1, &[(20, records)]);
+    records[1] = record([0, 0], b"png ", solid(1000, 1000, RED));
+    let broken = broken_png(2048, 2048);
+    records[2] = record([0, 0], b"png ", broken.clone());
+    let face = sbix_face(1, &[(1000, records)]);
     let level = || face.strain(Meter::Decode);
-    assert!(drawn(&face, 2, 20.0).is_some());
-    assert_eq!(level(), 0);
     assert!(drawn(&face, 1, 20.0).is_some());
-    let size = Size {
-        width: 2304,
-        height: 2048,
-    };
-    let units = read_work(photo.len()) + decode_work(&photo, true, size);
-    assert_eq!(level(), 64 * (units - MAX_DECODED));
+    assert_eq!(level(), 0);
+    assert!(drawn(&face, 2, 20.0).is_none());
+    let units = read_work(broken.len(), false) + 2 * 2048 * (1 + 4 * 2048) + 2 * 2048 * 2048;
+    assert_eq!(level(), 16 * (units - MAX_DECODED));
 }
 
 #[test]

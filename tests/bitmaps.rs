@@ -32,7 +32,7 @@ use std::process::ExitCode;
 use faetype::bitmap::{Color, color_glyph};
 use faetype::compress::sha256;
 use faetype::face::Face;
-use faetype::image::{Form, png};
+use faetype::image::{Form, MAX_WORK, Work, png};
 use faetype::tables::ebdt::{Ebdt, Image};
 use faetype::tables::eblc::Eblc;
 use faetype::tables::metrics::{self, Metrics};
@@ -69,7 +69,8 @@ fn hex(data: &[u8]) -> String {
 fn texture(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let size = png::size(data).map_err(|e| e.to_string())?;
     let mut out = vec![0; size.bytes()];
-    png::decode(data, Form::Texture, &mut out).map_err(|e| e.to_string())?;
+    png::decode(data, Form::Texture, &mut Work::new(MAX_WORK), &mut out)
+        .map_err(|e| e.to_string())?;
     Ok((size.width, size.height, out))
 }
 

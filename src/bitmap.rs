@@ -9,13 +9,12 @@
 //! JPEG (`sbix` `jpg `) records decode; a `dupe` is followed once, and any
 //! other type (`emjc`, `tiff`, `pdf `, `mask`, the `CBDT` bitmap formats)
 //! is skipped. Each image is untrusted: it decodes through `src/image/`
-//! within 4.096 × 4.096 pixels, and the images one glyph tries total at
-//! most [`MAX_GLYPH_PIXELS`] decoded pixels and [`MAX_GLYPH_BYTES`] bytes
-//! of image data, so strikes sharing one record cannot multiply the work;
-//! an image that fails, passes a limit, or would scale past 4.096 pixels a
-//! side is skipped while the other strikes are still tried. The reading
-//! and decoding work of the images a glyph tries ([`image::read_work`],
-//! [`image::decode_work`]) goes into its face's decode strain
+//! within 4.096 × 4.096 pixels, and the images one glyph tries take at
+//! most [`image::MAX_WORK`] reading and decoding work together
+//! ([`image::Work`]), so strikes sharing one record cannot multiply it; an
+//! image that fails, passes a limit, or would scale past 4.096 pixels a
+//! side is skipped while the other strikes are still tried. That work goes
+//! into the glyph's face's decode strain
 //! ([`crate::face::Meter::Decode`]). A glyph with records of which none
 //! decodes draws its outline, or when it has none, `.notdef` ([`Color`]).
 //!
@@ -28,21 +27,13 @@ mod scale;
 pub(crate) mod tests;
 
 use crate::face::Face;
-use crate::image::{self, Form, jpeg, png};
+use crate::image::{self, Form, Work, jpeg, png};
 use crate::tables::ebdt::{self, Ebdt, Image};
 use crate::tables::eblc::{self, Eblc, Location};
 use crate::tables::glyf::{self, Glyph, Loca};
 use crate::tables::metrics::Metrics;
 use crate::tables::sbix::Sbix;
 use crate::tables::{Error, Font, Result, Tag};
-
-/// The decoded pixels one glyph's images may total, over every strike it
-/// tries: 2²⁶.
-pub const MAX_GLYPH_PIXELS: u64 = 1 << 26;
-
-/// The image data one glyph's decoding attempts may read, over every
-/// strike it tries: 64 MiB.
-pub const MAX_GLYPH_BYTES: u64 = 64 << 20;
 
 /// The deepest nesting of `EBDT` composites.
 const MAX_COMPOSITE_DEPTH: u32 = 16;
@@ -124,23 +115,6 @@ impl Default for EmbeddedBitmap {
     }
 }
 
-/// What one glyph's decoding attempts may still spend, and the reading and
-/// decoding work they took.
-#[derive(Clone, Copy, Debug)]
-struct Budget {
-    pixels: u64,
-    bytes: u64,
-    decoding: u64,
-}
-
-impl Budget {
-    const GLYPH: Budget = Budget {
-        pixels: MAX_GLYPH_PIXELS,
-        bytes: MAX_GLYPH_BYTES,
-        decoding: 0,
-    };
-}
-
 /// A glyph's result in one colour table.
 enum Found {
     Drawn(ColorGlyph),
@@ -152,25 +126,25 @@ enum Found {
 
 /// What `glyph` draws as from the face's colour strikes at `ppem` pixels
 /// per em. O(s × (log r + n) + b + p + k) for s strikes, r index records
-/// per `CBLC` strike, n glyphs of the largest index subtable searched, at
-/// most [`MAX_GLYPH_BYTES`] bytes b and [`MAX_GLYPH_PIXELS`] pixels p
-/// decoded, and the pixels written, plus the k blocks a JPEG's scans code,
-/// and O(s log s) once a face to order its strikes by size.
+/// per `CBLC` strike, n glyphs of the largest index subtable searched, the
+/// b bytes and p pixels of the images tried and the k blocks their JPEG
+/// scans code, together within [`image::MAX_WORK`], and the pixels
+/// written, plus O(s log s) once a face to order its strikes by size.
 pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Color {
-    let mut budget = Budget::GLYPH;
-    let color = color_glyph_within(face, glyph, ppem, &mut budget);
-    face.strain_decoding(budget.decoding);
+    let mut work = Work::new(image::MAX_WORK);
+    let color = color_glyph_within(face, glyph, ppem, &mut work);
+    face.strain_decoding(work.spent());
     color
 }
 
-/// [`color_glyph`] within `budget`. O(as for it).
-fn color_glyph_within(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Color {
+/// [`color_glyph`] with its images within `work`. O(as for it).
+fn color_glyph_within(face: &Face, glyph: u16, ppem: f32, work: &mut Work) -> Color {
     if !(ppem.is_finite() && ppem > 0.0) || glyph >= face.glyph_count {
         return Color::Outline;
     }
     let mut failed = false;
     for table in [cbdt_glyph, sbix_glyph] {
-        match table(face, glyph, ppem, budget) {
+        match table(face, glyph, ppem, work) {
             Found::Drawn(drawn) => return Color::Bitmap(drawn),
             Found::Failed => failed = true,
             Found::Absent => {}
@@ -182,7 +156,7 @@ fn color_glyph_within(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -
     }
     if glyph != 0 {
         for table in [cbdt_glyph, sbix_glyph] {
-            if let Found::Drawn(drawn) = table(face, 0, ppem, budget) {
+            if let Found::Drawn(drawn) = table(face, 0, ppem, work) {
                 return Color::Bitmap(drawn);
             }
         }
@@ -353,18 +327,12 @@ struct Decoded {
 }
 
 /// Decodes `data` as PNG or JPEG into the texture form, `None` when it
-/// fails, its size differs from `expected`, or it would pass `budget`,
-/// which it spends before decoding: its bytes and their reading work, then
-/// its pixels and their decoding work. O(b + p) for b bytes and p pixels,
-/// a JPEG's padded to whole MCUs.
-fn decode(
-    data: &[u8],
-    jpeg: bool,
-    expected: Option<(u8, u8)>,
-    budget: &mut Budget,
-) -> Option<Decoded> {
-    budget.bytes = budget.bytes.checked_sub(data.len() as u64)?;
-    budget.decoding += image::read_work(data.len());
+/// fails, its size differs from `expected`, or reading and decoding it
+/// would pass `work`, which it charges for both, also when it fails.
+/// O(b + p + k) for b bytes, p pixels, a JPEG's padded to whole MCUs, and
+/// the k blocks a JPEG's scans code.
+fn decode(data: &[u8], jpeg: bool, expected: Option<(u8, u8)>, work: &mut Work) -> Option<Decoded> {
+    work.charge(image::read_work(data.len(), jpeg)).ok()?;
     let size = if jpeg {
         jpeg::size(data)
     } else {
@@ -376,14 +344,11 @@ fn decode(
     {
         return None;
     }
-    let pixels = u64::from(size.width) * u64::from(size.height);
-    budget.pixels = budget.pixels.checked_sub(pixels)?;
-    budget.decoding += image::decode_work(data, jpeg, size);
     let mut out = vec![0; size.bytes()];
     let decoded: std::result::Result<image::Size, image::Error> = if jpeg {
-        jpeg::decode(data, Form::Texture, &mut out)
+        jpeg::decode(data, Form::Texture, work, &mut out)
     } else {
-        png::decode(data, Form::Texture, &mut out)
+        png::decode(data, Form::Texture, work, &mut out)
     };
     decoded.ok()?;
     Some(Decoded {
@@ -419,7 +384,7 @@ fn scaled(decoded: &Decoded, scale: [f32; 2]) -> Option<(u32, u32, Vec<u8>)> {
 /// `glyph` from `CBDT`. O(s × (log r + n) + b + p) for s strikes, r index
 /// records per strike, n glyphs of the largest index subtable searched,
 /// and b bytes and p pixels decoded.
-fn cbdt_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found {
+fn cbdt_glyph(face: &Face, glyph: u16, ppem: f32, work: &mut Work) -> Found {
     let font = face.font();
     let (Some(cblc), Some(cbdt)) = (font.table(tag::CBLC), font.table(tag::CBDT)) else {
         return Found::Absent;
@@ -439,7 +404,7 @@ fn cbdt_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found 
             }
         };
         found = Found::Failed;
-        if let Some(drawn) = cbdt_record(&cbdt, &strike, &location, ppem, budget) {
+        if let Some(drawn) = cbdt_record(&cbdt, &strike, &location, ppem, work) {
             return Found::Drawn(drawn);
         }
     }
@@ -454,7 +419,7 @@ fn cbdt_record(
     strike: &eblc::Strike,
     location: &Location,
     ppem: f32,
-    budget: &mut Budget,
+    work: &mut Work,
 ) -> Option<ColorGlyph> {
     if strike.ppem_x == 0 {
         return None;
@@ -465,7 +430,7 @@ fn cbdt_record(
     };
     let bearing = record.metrics.horizontal?;
     let expected = (record.metrics.width, record.metrics.height);
-    let decoded = decode(data, false, Some(expected), budget)?;
+    let decoded = decode(data, false, Some(expected), work)?;
     let scale = [
         ppem / f32::from(strike.ppem_x),
         ppem / f32::from(strike.ppem_y),
@@ -484,7 +449,7 @@ fn cbdt_record(
 
 /// `glyph` from `sbix`. O(s + b + p) for s strikes, and b bytes and p
 /// pixels decoded.
-fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found {
+fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, work: &mut Work) -> Found {
     let font = face.font();
     let Some(Ok(table)) = font
         .table(tag::SBIX)
@@ -509,7 +474,7 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, budget: &mut Budget) -> Found 
             tag::JPG => true,
             _ => continue,
         };
-        let Some(decoded) = decode(record.data, jpeg, None, budget) else {
+        let Some(decoded) = decode(record.data, jpeg, None, work) else {
             continue;
         };
         let scale = ppem / f32::from(strike_ppem);

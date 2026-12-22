@@ -503,3 +503,22 @@ fn reports_progress_when_output_fills_exactly_at_the_end() {
         }
     );
 }
+
+#[test]
+fn limits_the_huffman_coded_blocks() {
+    // An empty stored block, two of the fixed code of a byte each, and an
+    // empty stored one that ends the stream.
+    let mut writer = Writer::default();
+    writer.bits(0, 3).whole_bytes(&[0, 0, 0xff, 0xff]);
+    for byte in [7, 8] {
+        writer.bits(0, 1).bits(1, 2).fixed(byte).fixed(256);
+    }
+    writer.bits(1, 3).whole_bytes(&[0, 0, 0xff, 0xff]);
+    let run = |most| {
+        let mut decoder = Inflate::raw(UNLIMITED).with_max_blocks(most);
+        let result = decoder.decompress(&writer.bytes, &mut [0; 4]);
+        (result.map(|progress| progress.produced), decoder.blocks())
+    };
+    assert_eq!(run(2), (Ok(2), 2));
+    assert_eq!(run(1), (Err(Error::LimitExceeded), 1));
+}

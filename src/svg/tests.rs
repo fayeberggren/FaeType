@@ -5,7 +5,7 @@
 use super::style::{self, ColorValue, Declarations, Literal, Paint, Property};
 use super::tree::Reader;
 use super::*;
-use crate::bitmap::tests::{jpeg_gray, jpeg_gray_of, png, solid};
+use crate::bitmap::tests::{broken_png, jpeg_gray, jpeg_gray_of, png, solid};
 use crate::compress::crc32;
 use crate::outline::Command;
 use crate::paint::Picture;
@@ -1857,6 +1857,30 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
         20,
     );
     assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
+}
+
+/// The images of a document drawn on its own share one draw's decoding
+/// work, as a glyph's do: one that would pass it is skipped while the rest
+/// draws.
+#[test]
+fn caps_the_decoding_work_of_a_document_s_images() {
+    let image = |uri: &str| format!(r#"<image width="8" height="8" href="{uri}"/>"#);
+    let red = image(&data_uri("png", &solid(1100, 1100, [255, 0, 0])));
+    let rect = r#"<rect x="4" width="4" height="8"/>"#;
+    let drawn = |body: String| {
+        let p = draw(&doc(&body), 8, 8);
+        [at(&p, 2, 4), at(&p, 6, 4)]
+    };
+    assert_eq!(
+        drawn(format!("{red}{rect}")),
+        [[255, 0, 0, 255], [0, 0, 0, 255]]
+    );
+    // Two broken images of 2.048 × 2.048 leave less than a fifth of it.
+    let broken = image(&data_uri("png", &broken_png(2048, 2048)));
+    assert_eq!(
+        drawn(format!("{broken}{broken}{red}{rect}")),
+        [[0; 4], [0, 0, 0, 255]]
+    );
 }
 
 #[test]

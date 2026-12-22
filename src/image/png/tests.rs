@@ -1,6 +1,7 @@
 use super::super::color::{srgb_decode, srgb_encode};
 use super::*;
 use crate::compress::adler32;
+use crate::image::MAX_WORK;
 
 /// A zlib stream holding `data` in stored blocks. O(n).
 fn zlib_stored(data: &[u8]) -> Vec<u8> {
@@ -58,8 +59,74 @@ fn png(
 fn decoded(data: &[u8], form: Form) -> Result<Vec<u8>, Error> {
     let size = size(data)?;
     let mut output = vec![0; size.bytes()];
-    decode(data, form, &mut output)?;
+    decode(data, form, &mut Work::new(MAX_WORK), &mut output)?;
     Ok(output)
+}
+
+/// A 1 × 1 black PNG whose image data opens with `blocks` empty blocks of
+/// the fixed code, each after an empty dynamic one, so each builds its
+/// code tables. O(blocks).
+fn empty_blocks(blocks: usize) -> Vec<u8> {
+    let mut bits = Vec::new();
+    let mut put = |value: u32, n: u32| bits.extend((0..n).map(|i| value >> i & 1 != 0));
+    for _ in 0..blocks {
+        // Dynamic, of 257 and 1 codes, their lengths coded by 18 codes: a
+        // bit each for 1 (0) and for a run of zeros (1).
+        put(0b100, 3);
+        put(14 << 10, 14);
+        for symbol in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1] {
+            put(u32::from(symbol == 18 || symbol == 1), 3);
+        }
+        // Runs of 138 and 118 zeros, then a length of 1 for the end of the
+        // block and for distance 0, and that end.
+        put(1 | 127 << 1, 8);
+        put(1 | 107 << 1, 8);
+        put(0, 3);
+        // Fixed, and its end.
+        put(0b010, 3);
+        put(0, 7);
+    }
+    // An empty stored block pads the stream to a byte.
+    put(0, 3);
+    let mut stream = vec![0x78, 0x01];
+    for byte in bits.chunks(8) {
+        let bit = |(i, &set): (usize, &bool)| u8::from(set) << i;
+        stream.push(byte.iter().enumerate().map(bit).sum());
+    }
+    stream.extend_from_slice(&[0, 0, 0xff, 0xff]);
+    stream.extend_from_slice(&zlib_stored(&[0, 0, 0, 0, 255])[2..]);
+    let mut png = SIGNATURE.to_vec();
+    push_chunk(&mut png, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+    push_chunk(&mut png, b"IDAT", &stream);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[test]
+fn charges_rows_pixels_and_huffman_coded_blocks() {
+    let spent = |file: &[u8], limit| {
+        let mut work = Work::new(limit);
+        let result = decode(file, Form::Straight, &mut work, &mut [0; 256]);
+        (result.map(|_| ()), work.spent())
+    };
+    // 5 × 5 pixels of 16-bit grey: 5 rows of 11 bytes, and interlaced, by
+    // Adam7's passes of 1, 1, 2, 2 × 1, 3, 3 × 2, and 2 × 5 pixels, 61.
+    let rows = [0; 256];
+    let plain = png(5, 5, 16, 0, 0, &[], &rows[..55]);
+    assert_eq!(spent(&plain, MAX_WORK), (Ok(()), 2 * 55 + 2 * 25));
+    let laced = png(5, 5, 16, 0, 1, &[], &rows[..61]);
+    assert_eq!(spent(&laced, MAX_WORK), (Ok(()), 2 * 61 + 2 * 25));
+    // Refused for them, it inflates nothing.
+    assert_eq!(spent(&plain, 159), (Err(Error::LimitExceeded), 0));
+    // Each of 2 × 100 empty blocks counts, and the block that would pass
+    // the limit fails the image.
+    let own = 2 * 5 + 2;
+    let empty = empty_blocks(100);
+    assert_eq!(spent(&empty, MAX_WORK), (Ok(()), own + 200 * BLOCK_WORK));
+    assert_eq!(
+        spent(&empty, own + 200 * BLOCK_WORK - 1),
+        (Err(Error::LimitExceeded), own + 199 * BLOCK_WORK)
+    );
 }
 
 #[test]

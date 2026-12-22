@@ -1,5 +1,6 @@
 use super::entropy::{BitReader, Table, decode_ac_refine, decode_block};
 use super::*;
+use crate::image::MAX_WORK;
 
 /// Appends a marker segment. O(n).
 fn push_segment(file: &mut Vec<u8>, marker: u8, body: &[u8]) {
@@ -26,7 +27,7 @@ fn frame_body(width: u16, height: u16, components: &[(u8, u8)]) -> Vec<u8> {
 fn decoded(file: &[u8]) -> Result<Vec<u8>, Error> {
     let size = size(file)?;
     let mut output = vec![0; size.bytes()];
-    decode(file, Form::Straight, &mut output)?;
+    decode(file, Form::Straight, &mut Work::new(MAX_WORK), &mut output)?;
     Ok(output)
 }
 
@@ -311,13 +312,21 @@ fn limits_scans_their_blocks_and_progressive_memory() {
     let dense = refinement_scans(49, 0x11);
     assert_eq!(decodes(&dense), Err(Error::LimitExceeded));
     // Each scan's one block counted without decoding, past stuffed bytes;
-    // none past a limit, and the decoding work of reading alone.
+    // none past a limit, which takes no decoding work.
     assert_eq!(extent(&refinement_scans(7, 0x11)), Some((64, 7)));
     assert_eq!(extent(&refinement_scans(500, 0x44)), Some((32 * 32, 500)));
     assert_eq!((extent(&over), extent(&dense)), (None, None));
-    let work = |file: &[u8]| crate::image::decode_work(file, true, size(file).unwrap());
-    assert_eq!(work(&refinement_scans(48, 0x11)), 64 + 4 * 48);
-    assert_eq!((work(&over), work(&dense)), (0, 0));
+    let spent = |file: &[u8], limit| {
+        let mut work = Work::new(limit);
+        let result = decode(file, Form::Straight, &mut work, &mut [0; 256]);
+        (result.map(|_| ()), work.spent())
+    };
+    let units = 2 * 64 + 24 * 48;
+    let full = refinement_scans(48, 0x11);
+    assert_eq!(spent(&full, MAX_WORK), (Ok(()), units));
+    assert_eq!(spent(&full, units - 1), (Err(Error::LimitExceeded), 0));
+    assert_eq!(spent(&over, MAX_WORK), (Err(Error::LimitExceeded), 0));
+    assert_eq!(spent(&dense, MAX_WORK), (Err(Error::LimitExceeded), 0));
     // `cjpeg -progressive` codes each block of four components 6 times,
     // half the limit: twice over it still passes, and one block more does
     // not.
