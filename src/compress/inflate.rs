@@ -109,9 +109,8 @@ pub struct Inflate {
     bits: Bits,
     history: History,
     limits: Limits,
-    /// The Huffman-coded blocks begun, and the most there may be.
+    /// The Huffman-coded blocks begun.
     blocks: u64,
-    max_blocks: u64,
     /// Bytes produced by earlier calls.
     total: u64,
     /// The running Adler-32 or CRC-32 of the output.
@@ -157,7 +156,6 @@ impl Inflate {
             history: History::new(WINDOW),
             limits,
             blocks: 0,
-            max_blocks: u64::MAX,
             total: 0,
             check: if format == Format::Zlib { 1 } else { 0 },
             flags: 0,
@@ -175,24 +173,15 @@ impl Inflate {
         }
     }
 
-    /// The decoder failing with [`Error::LimitExceeded`] at the first
-    /// Huffman-coded block, fixed or dynamic, past `most`. Building a
-    /// block's code tables takes up to about 59.000 instructions, however
-    /// little it holds, so empty blocks cost far more than their bytes.
-    pub fn with_max_blocks(mut self, most: u64) -> Self {
-        self.max_blocks = most;
-        self
-    }
-
     /// The Huffman-coded blocks begun so far.
     pub fn blocks(&self) -> u64 {
         self.blocks
     }
 
-    /// Counts one more Huffman-coded block, unless it passes the most.
+    /// Counts one more Huffman-coded block, unless it passes the limit.
     /// O(1).
     fn count_block(&mut self) -> Result<(), Error> {
-        if self.blocks == self.max_blocks {
+        if self.blocks == self.limits.blocks {
             return Err(Error::LimitExceeded);
         }
         self.blocks += 1;

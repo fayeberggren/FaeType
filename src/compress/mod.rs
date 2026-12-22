@@ -63,6 +63,11 @@ pub struct Limits {
     /// The most history, in bytes, the decoder may keep between calls for
     /// later matches to reach.
     pub window: usize,
+    /// The most Huffman-coded blocks, fixed or dynamic, a DEFLATE stream
+    /// may begin; a Brotli stream has none. Building a block's code tables
+    /// takes up to about 45.000 instructions, however little it holds, so
+    /// empty blocks cost far more than their bytes.
+    pub blocks: u64,
 }
 
 impl Limits {
@@ -71,6 +76,7 @@ impl Limits {
     pub const FONT: Limits = Limits {
         output: 256 << 20,
         window: 16 << 20,
+        blocks: u64::MAX,
     };
 
     /// A gzip-compressed SVG-in-OpenType document: the SVG input limit of
@@ -78,5 +84,6 @@ impl Limits {
     pub const SVG: Limits = Limits {
         output: 16 << 20,
         window: 32 << 10,
+        blocks: u64::MAX,
     };
 }

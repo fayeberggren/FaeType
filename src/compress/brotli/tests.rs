@@ -11,6 +11,7 @@ fn hex(text: &str) -> Vec<u8> {
 const UNLIMITED: Limits = Limits {
     output: u64::MAX,
     window: usize::MAX,
+    blocks: u64::MAX,
 };
 
 /// Decodes `input` in one call into room for `capacity` bytes. O(n).
@@ -384,13 +385,13 @@ fn stops_a_bomb_at_the_output_limit() {
     );
     let limits = Limits {
         output: 1 << 16,
-        window: usize::MAX,
+        ..UNLIMITED
     };
     assert_eq!(brotli(limits, &zeros, 1 << 20), Err(Error::LimitExceeded));
     // Streaming keeps a window, which this limit forbids past 1 KiB.
     let limits = Limits {
-        output: u64::MAX,
         window: 1024,
+        ..UNLIMITED
     };
     assert_eq!(
         brotli_in_pieces(limits, &zeros, 64, 4096),

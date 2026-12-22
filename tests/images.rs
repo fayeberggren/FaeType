@@ -57,7 +57,7 @@ fn png_references() -> BTreeMap<String, (u32, u32, Vec<u8>)> {
     let mut data = vec![0; 1 << 20];
     let progress = Inflate::gzip(Limits {
         output: 1 << 20,
-        window: 32 << 10,
+        ..Limits::FONT
     })
     .decompress(&stream, &mut data)
     .unwrap();

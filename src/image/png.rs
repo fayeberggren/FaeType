@@ -348,8 +348,9 @@ fn inflate(chunks: &[&[u8]], work: &mut Work, filtered: &mut [u8]) -> Result<(),
         // `filtered` bounds it.
         output: u64::MAX,
         window: 32 << 10,
+        blocks: work.left() / DEFLATE_BLOCK_WORK,
     };
-    let mut inflate = Inflate::zlib(limits).with_max_blocks(work.left() / DEFLATE_BLOCK_WORK);
+    let mut inflate = Inflate::zlib(limits);
     let progress = inflate.decompress(stream, filtered);
     work.charge(DEFLATE_BLOCK_WORK * inflate.blocks())?;
     let progress = progress.map_err(|error| match error {

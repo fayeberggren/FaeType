@@ -222,7 +222,7 @@ fn woff<'a>(data: &'a [u8], wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'a>>
             let mut out = vec![0; original as usize];
             let mut inflate = Inflate::zlib(Limits {
                 output: u64::from(original),
-                window: 32 << 10,
+                ..Limits::FONT
             });
             let progress = inflate
                 .decompress(stored, &mut out)

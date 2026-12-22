@@ -126,9 +126,9 @@ impl Documents {
         let left = MAX_READ.saturating_sub(self.read.load(Ordering::Relaxed));
         let mut inflate = Inflate::gzip(Inflation {
             output: limit as u64,
-            window: Inflation::SVG.window,
-        })
-        .with_max_blocks(left / DEFLATE_BLOCK_WORK);
+            blocks: left / DEFLATE_BLOCK_WORK,
+            ..Inflation::SVG
+        });
         let mut out = Vec::new();
         let mut buffer = vec![0; 64 << 10];
         let mut at = 0;

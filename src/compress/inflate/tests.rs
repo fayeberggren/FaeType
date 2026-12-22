@@ -12,6 +12,7 @@ fn hex(text: &str) -> Vec<u8> {
 const UNLIMITED: Limits = Limits {
     output: u64::MAX,
     window: usize::MAX,
+    blocks: u64::MAX,
 };
 
 /// Decodes `input` in one call into room for `capacity` bytes. O(n).
@@ -438,7 +439,7 @@ fn stops_a_bomb_at_the_output_limit() {
     writer.fixed(256);
     let limits = Limits {
         output: 1 << 16,
-        window: usize::MAX,
+        ..UNLIMITED
     };
     assert_eq!(
         inflate(Inflate::raw(limits), &writer.bytes, 1 << 20),
@@ -447,7 +448,7 @@ fn stops_a_bomb_at_the_output_limit() {
     // The output the limit allows decodes.
     let limits = Limits {
         output: 4096 * 258 + 1,
-        window: usize::MAX,
+        ..UNLIMITED
     };
     assert_eq!(
         inflate(Inflate::raw(limits), &writer.bytes, 1 << 21)
@@ -457,8 +458,8 @@ fn stops_a_bomb_at_the_output_limit() {
     );
     // Streaming keeps a window, which this limit forbids past 1 KiB.
     let limits = Limits {
-        output: u64::MAX,
         window: 1024,
+        ..UNLIMITED
     };
     assert_eq!(
         inflate_in_pieces(Inflate::raw(limits), &writer.bytes, 1 << 20, 4096),
@@ -467,7 +468,7 @@ fn stops_a_bomb_at_the_output_limit() {
     // After an error every call returns it.
     let mut decoder = Inflate::raw(Limits {
         output: 10,
-        window: usize::MAX,
+        ..UNLIMITED
     });
     let mut output = vec![0; 1 << 20];
     assert_eq!(
@@ -514,8 +515,11 @@ fn limits_the_huffman_coded_blocks() {
         writer.bits(0, 1).bits(1, 2).fixed(byte).fixed(256);
     }
     writer.bits(1, 3).whole_bytes(&[0, 0, 0xff, 0xff]);
-    let run = |most| {
-        let mut decoder = Inflate::raw(UNLIMITED).with_max_blocks(most);
+    let run = |blocks| {
+        let mut decoder = Inflate::raw(Limits {
+            blocks,
+            ..UNLIMITED
+        });
         let result = decoder.decompress(&writer.bytes, &mut [0; 4]);
         (result.map(|progress| progress.produced), decoder.blocks())
     };

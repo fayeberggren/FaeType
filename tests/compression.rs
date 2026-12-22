@@ -19,6 +19,7 @@ use common::number;
 const UNLIMITED: Limits = Limits {
     output: u64::MAX,
     window: usize::MAX,
+    blocks: u64::MAX,
 };
 
 /// Streams up to this size are also fed one byte per call.

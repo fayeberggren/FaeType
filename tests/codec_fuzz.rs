@@ -29,6 +29,7 @@ const ITERATIONS: u64 = 3000;
 const LIMITS: Limits = Limits {
     output: 1 << 20,
     window: usize::MAX,
+    blocks: u64::MAX,
 };
 
 /// Corpus files larger than this are left out, to keep iterations quick.
