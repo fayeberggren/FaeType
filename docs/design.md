@@ -395,7 +395,7 @@ units:
 
 | Metric | Source | Without it |
 |---|---|---|
-| Advance (`FaceInstance::advance`) | `hmtx`, moved by `HVAR` | Away from the default location, the distance between the left and right phantom points |
+| Advance (`FaceInstance::advance`) | `hmtx`, moved by `HVAR` | Away from the default location, in a face with `gvar`, the distance between the left and right phantom points. Any other face gives `hmtx`'s |
 | Vertical origin (`FaceInstance::vertical_origin`), the height that vertical text hangs the glyph from | `VORG`, moved by `VVAR`'s vertical-origin map | In a `glyf` face with `vmtx`, the top phantom point. Any other face gives none |
 
 FæType gives no vertical advance, so nothing reads `VVAR`'s advance heights.

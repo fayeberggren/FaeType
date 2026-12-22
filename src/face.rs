@@ -1125,11 +1125,11 @@ impl FaceInstance {
     }
 
     /// The horizontal advance of `glyph` in font units: `hmtx`'s, plus
-    /// `HVAR`'s delta, or else the phantom points' at the instance,
-    /// rounded halves up, and clamped to 0, as HarfBuzz rounds and clamps
-    /// it, and to 65.535 units, or 16 em where that is more; 0 for a glyph
-    /// past `maxp`'s count. Phantom points that cannot be read give half an
-    /// em, as in HarfBuzz. Their read goes into the face's
+    /// `HVAR`'s delta, or else, in a face with `gvar`, the phantom points'
+    /// at the instance, rounded halves up, and clamped to 0, as HarfBuzz
+    /// rounds and clamps it, and to 65.535 units, or 16 em where that is
+    /// more; 0 for a glyph past `maxp`'s count. Phantom points that cannot be
+    /// read give half an em, as in HarfBuzz. Their read goes into the face's
     /// [`Meter::Raster`] strain, and a hostile face, which reads none, gives
     /// `hmtx`'s advance. O(1) at the default location, else O(r) with `HVAR`
     /// for a delta set's r regions, O(1) for a glyph whose delta is kept,
@@ -1227,6 +1227,9 @@ impl FaceInstance {
             let deltas = self.0.deltas.get_or_init(Deltas::default);
             let delta = deltas.get(glyph, || round(hvar.advance(glyph, &self.0.hvar)));
             return (base + delta).clamp(0.0, limit);
+        }
+        if self.0.face.tables.gvar.is_none() {
+            return base;
         }
         match self.phantoms(glyph, scratch) {
             Some(Ok([left, right, ..])) => round(right[0] - left[0]).clamp(0.0, limit),
@@ -2278,6 +2281,28 @@ mod tests {
                 .unwrap();
             assert!(drawn.contains(&Command::Line([23_500.0 + longer, 300.0])));
         }
+    }
+
+    #[test]
+    fn varied_advances_without_hvar_and_gvar_are_hmtx_s() {
+        // A square, one without its contours' ends, and a composite that
+        // names the first for its metrics. HarfBuzz 15.2.0 gives the same.
+        let mut hmtx = Bytes::default();
+        for advance in [600, 610, 620, 630] {
+            hmtx.u16(advance).i16(0);
+        }
+        let glyphs = [
+            vec![],
+            square(),
+            square()[..10].to_vec(),
+            composite(&[(1, 0x0202, [0, 0], vec![])]),
+        ];
+        let tables = vec![(b"fvar", wght_fvar()), (b"hmtx", hmtx.0)];
+        let face = Face::parse(Cow::Owned(font_with(&glyphs, tables)), 0).unwrap();
+        let instance = FaceInstance::new(Arc::new(face), &[(Tag::new(b"wght"), 900.0)]);
+        let mut scratch = Scratch::default();
+        let advances = [0, 1, 2, 3].map(|glyph| instance.advance(glyph, &mut scratch));
+        assert_eq!(advances, [600.0, 610.0, 620.0, 630.0]);
     }
 
     #[test]
