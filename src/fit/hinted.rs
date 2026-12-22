@@ -32,10 +32,11 @@ pub struct Scratch {
 
 /// Fits `points` by the horizontal stems of `hints` against `blues` at
 /// `scale` pixels per font unit, and rewrites those stems at their fitted
-/// positions, pushing each fitted stem's edges onto `stems`; `false`, with
+/// positions, pushing each fitted stem's edges onto `stems`; `None`, with
 /// nothing changed, when the glyph has no horizontal stem among its first
-/// 96, the most a mask can name. O(h log h + m × h + p log h) for h ≤ 96
-/// stems, m masks, and p points.
+/// 96, the most a mask can name, and else one for each 32 edges or fewer
+/// each mask in force at a point chose among. O(h log h + m × h + p log h)
+/// for h ≤ 96 stems, m masks, and p points.
 pub fn fit(
     points: &mut Points,
     hints: &mut Hints,
@@ -43,7 +44,7 @@ pub fn fit(
     scale: f32,
     scratch: &mut Scratch,
     stems: &mut Vec<[f32; 2]>,
-) -> bool {
+) -> Option<u64> {
     scratch.edges.clear();
     for (index, stem) in hints.stems.iter().enumerate().take(MAX_STEMS) {
         if !stem.horizontal {
@@ -102,7 +103,7 @@ pub fn fit(
         }
     }
     if scratch.edges.is_empty() {
-        return false;
+        return None;
     }
     // The stems at their fitted positions, and their edges as placed, from
     // the edges in stem order, a stem's one or two together.
@@ -140,6 +141,7 @@ pub fn fit(
     let mut masks = hints.masks.iter().peekable();
     let mut mask = &all;
     let mut stale = true;
+    let mut masked = 0;
     for point in 0..points.len() {
         let command = points.command[point] as usize;
         while let Some((_, next)) = masks.next_if(|(at, _)| *at <= command) {
@@ -148,12 +150,13 @@ pub fn fit(
         }
         if stale {
             active(&scratch.edges, mask, &mut scratch.active);
+            masked += scratch.edges.len().div_ceil(32) as u64;
             stale = false;
         }
         let y = points.y[point] * scale;
         points.y[point] = map(&scratch.active, y) / scale;
     }
-    true
+    Some(masked)
 }
 
 /// Into `active`, the edges of the stems `mask` makes active, in order,

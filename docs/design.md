@@ -1873,6 +1873,7 @@ what a unit of the part retires against a unit of fill work, 3,5 instructions:
 | Overlap test | 32 | No limit of its own, since the points that flattening samples bound it | — |
 | Points that flattening samples | 16 | A 16th of the glyph limit, and at most 2²¹ (`RasterWork::max_flattened`) | The glyph draws `.notdef` |
 | Decoder work | 16 | The [decoder's limit](#outlines-and-variations) | The glyph draws `.notdef` |
+| Grid fitting under `Mode::Light`: 1 for each point and 8 for each segment of an analysed outline, or 3 for each point and 5 for each 32 stem edges or fewer that a CFF hint mask chooses among | 64 | No limit of its own, since the decoder's bounds the points and hint masks | — |
 
 | Once a strain passes | The face |
 |---|---|
@@ -1928,8 +1929,6 @@ strain can act, however many images it tries:
 
 **What is not metered.**
 
-- Grid fitting's work. Under `Mode::Light` a glyph of 84.000 points that costs
-  2,4 × 10⁷ instructions unfitted at 16 px costs 5,4 × 10⁷.
 - Rasters past 4.096 px.
 - The scaling of a colour bitmap.
 

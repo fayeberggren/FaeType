@@ -112,19 +112,23 @@ pub struct Glyph<'a> {
 /// size: by the glyph's CFF stem hints when it has horizontal ones, which
 /// are then rewritten to their fitted positions, and else by outline
 /// analysis against `globals`; an outline with a coordinate that is not
-/// finite is left alone. Only y coordinates change. O(p log p) for p
-/// points, plus O(m × h) for m hint masks over h ≤ 96 stems.
+/// finite is left alone. Only y coordinates change. Returns its work in
+/// units of at most about 210 instructions of the outlines measured:
+/// for an analysed outline one for each point and 8 for each segment, and
+/// for a hinted one 3 for each point and 5 for each 32 stem edges or fewer
+/// a hint mask chooses among. O(p log p) for p points, plus O(m × h) for m
+/// hint masks over h ≤ 96 stems.
 pub fn fit(
     commands: &mut [Command],
     glyph: Glyph,
     globals: &Globals,
     scaled: &Scaled,
     scratch: &mut Scratch,
-) {
+) -> u64 {
     scratch.stems.clear();
     let scale = scaled.scale();
     if !(scale.is_finite() && scale > 0.0) {
-        return;
+        return 0;
     }
     scratch.points.load(commands);
     // A value is finite when its magnitude's bits lie below infinity's.
@@ -134,8 +138,9 @@ pub fn fit(
         });
         most < f32::INFINITY.to_bits()
     };
-    if scratch.points.is_empty() || !finite(&scratch.points.x) || !finite(&scratch.points.y) {
-        return;
+    let points = scratch.points.len() as u64;
+    if points == 0 || !finite(&scratch.points.x) || !finite(&scratch.points.y) {
+        return points;
     }
     let hinted = match glyph.hints {
         Some((hints, font)) if matches!(glyph.kind, Kind::Cff | Kind::Cff2) => hinted::fit(
@@ -146,19 +151,24 @@ pub fn fit(
             &mut scratch.hinted,
             &mut scratch.stems,
         ),
-        _ => false,
+        _ => None,
     };
-    if !hinted {
-        autofit::fit(
-            &mut scratch.points,
-            globals.units_per_em(),
-            scaled.style(globals.style_of(glyph.id)),
-            scale,
-            &mut scratch.autofit,
-            &mut scratch.stems,
-        );
-    }
+    let work = match hinted {
+        Some(masked) => 3 * points + 5 * masked,
+        None => {
+            let segments = autofit::fit(
+                &mut scratch.points,
+                globals.units_per_em(),
+                scaled.style(globals.style_of(glyph.id)),
+                scale,
+                &mut scratch.autofit,
+                &mut scratch.stems,
+            );
+            points + 8 * segments
+        }
+    };
     scratch.points.store(commands);
+    work
 }
 
 /// Rounds `value` to the nearest whole number, halves up, as pixel

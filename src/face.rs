@@ -696,6 +696,8 @@ pub struct Scratch {
     /// The last outline load's decoder work.
     work: u64,
     sweep: Sweep,
+    /// The last fitted load's fitting work.
+    fitted: u64,
     /// The strips of the last raster larger than an atlas entry.
     tiling: Tiling,
 }
@@ -708,6 +710,13 @@ impl Scratch {
     /// its limit; 0 for a glyph past `maxp`'s count.
     pub fn work(&self) -> u64 {
         self.work
+    }
+
+    /// The work grid fitting took in the last
+    /// [`FaceInstance::fitted_outline`] with it, as [`fit::fit`] counts it;
+    /// 0 for an unfitted or a failed load.
+    pub fn fitted(&self) -> u64 {
+        self.fitted
     }
 
     /// The stem hints of the last CFF outline loaded with it, at their
@@ -827,6 +836,8 @@ pub struct RasterWork {
     pub points: u64,
     /// Its overlap test's work ([`Sweep::overlaps`]).
     pub overlap: u64,
+    /// Its grid fitting's work under [`Mode::Light`] ([`fit::fit`]).
+    pub fitted: u64,
     /// Its fill work ([`raster::max_work`]).
     pub fill: u64,
 }
@@ -834,12 +845,13 @@ pub struct RasterWork {
 impl RasterWork {
     /// Its parts in units of fill work, each weighted by what a unit of it
     /// retires against one of fill work, about 3,5 instructions: fill +
-    /// 32 × overlap + 16 × (points + decode). O(1).
+    /// 32 × overlap + 16 × (points + decode) + 64 × fitted. O(1).
     pub fn weighted(&self) -> u64 {
         let other = self.points.saturating_add(self.decode).saturating_mul(16);
         self.fill
             .saturating_add(self.overlap.saturating_mul(32))
             .saturating_add(other)
+            .saturating_add(self.fitted.saturating_mul(64))
     }
 
     /// What each outline raster at `size` px per em lets out of its
@@ -1497,6 +1509,7 @@ impl FaceInstance {
         out: &mut Vec<Command>,
     ) -> Result<Info> {
         let start = out.len();
+        scratch.fitted = 0;
         let info = self.outline(glyph, IDENTITY, scratch, out)?;
         if mode == Mode::None {
             return Ok(info);
@@ -1531,7 +1544,7 @@ impl FaceInstance {
         if font.is_some() {
             shift(&mut scratch.hints, -(start as isize));
         }
-        fit::fit(
+        scratch.fitted = fit::fit(
             &mut out[start..],
             fit::Glyph {
                 id: glyph,
@@ -1949,6 +1962,10 @@ impl FaceInstance {
         let mut work = RasterWork {
             decode: scratch.work.min(MAX_WORK),
             points,
+            fitted: match mode {
+                Mode::None => 0,
+                Mode::Light => scratch.fitted,
+            },
             ..RasterWork::default()
         };
         let drawn =
@@ -3082,6 +3099,26 @@ mod tests {
     }
 
     #[test]
+    fn a_raster_goes_into_its_faces_strain_with_its_fitting() {
+        let face = instance(font());
+        let mut scratch = Scratch::default();
+        for mode in [Mode::None, Mode::Light] {
+            let (at, mut lines) = ([0.0, 0.0], Vec::new());
+            let (raster, work) = face.raster_lines(1, 16.0, at, mode, &mut scratch, &mut lines);
+            assert!(raster.unwrap().is_some());
+            assert_eq!(work.fitted > 0, mode == Mode::Light);
+            // At a strain its drain does not empty.
+            let level = || face.face().strain(Meter::Raster);
+            face.face().strain_by(Meter::Raster, MAX_STRAIN / 2, 0);
+            let before = level();
+            let drawn = face.raster(1, 16.0, at, mode, &mut scratch, &mut lines);
+            assert!(drawn.is_some());
+            let drained = RasterWork::drain(16.0) - work.weighted();
+            assert_eq!(level(), before - drained);
+        }
+    }
+
+    #[test]
     fn a_hostile_face_draws_notdef_and_past_twice_its_limit_nothing() {
         // .notdef a square half an em wide, glyph 1 one an em wide.
         let half = vec![
@@ -3138,9 +3175,10 @@ mod tests {
             decode: 1,
             points: 2,
             overlap: 3,
+            fitted: 5,
             fill: 4,
         };
-        assert_eq!(work.weighted(), 4 + 32 * 3 + 16 * (2 + 1));
+        assert_eq!(work.weighted(), 4 + 32 * 3 + 16 * (2 + 1) + 64 * 5);
         // An outline load at its limit, + a quarter of the fill's.
         let load = RasterWork {
             decode: MAX_WORK,
@@ -3172,6 +3210,7 @@ mod tests {
             decode: MAX_WORK,
             points: RasterWork::max_flattened(16.0) as u64,
             overlap: 0,
+            fitted: 0,
             fill: raster::max_work(16.0),
         };
         let excess = heavy.weighted() - RasterWork::drain(16.0);

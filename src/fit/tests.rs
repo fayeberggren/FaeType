@@ -289,7 +289,7 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
         (0.0, 0.0, 80.0, 500.0),
     ]);
     let mut scratch = Scratch::default();
-    fit(
+    let work = fit(
         &mut commands,
         Glyph {
             id: 0,
@@ -300,6 +300,9 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
         &scaled,
         &mut scratch,
     );
+    // One unit of work for each point, and 8 for each of its 8 sides
+    // along x.
+    assert_eq!(work, 16 + 8 * 8);
     for y in ys(&commands) {
         assert!(whole(y * 0.011), "{y} lies at {} px", y * 0.011);
     }
@@ -390,7 +393,7 @@ fn fits_cff_stems_by_their_masks_and_zones() {
         masks: vec![(0, first), (10, second)],
     };
     let mut scratch = Scratch::default();
-    fit(
+    let work = fit(
         &mut commands,
         Glyph {
             id: 0,
@@ -401,6 +404,9 @@ fn fits_cff_stems_by_their_masks_and_zones() {
         &scaled,
         &mut scratch,
     );
+    // Three units of work a point, and five for the 5 edges each of the
+    // two masks chooses among.
+    assert_eq!(work, 3 * 12 + 5 * 2);
     let px: Vec<f32> = ys(&commands).iter().map(|y| y * scale).collect();
     // The baseline stem sits on pixel 0 at a whole width; the top bar's
     // upper edge, in the zone whose flat position is 480, lands on that

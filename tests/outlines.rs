@@ -39,8 +39,8 @@
 //! [`raster::max_work`] / [`STROKE_MARGIN`], so each limit keeps that
 //! margin over real fonts. Each raster's flattening there keeps within
 //! [`RasterWork::max_flattened`] / [`RASTER_MARGIN`] points, and its
-//! weighted work, its fill, overlap test, points flattened, and decoder
-//! work as [`RasterWork::weighted`] weighs them, within
+//! weighted work, its fill, overlap test, points flattened, decoder
+//! work, and grid fitting as [`RasterWork::weighted`] weighs them, within
 //! [`RasterWork::drain`] / [`DRAIN_MARGIN`], and no face's strains move
 //! from 0 ([`Face::strain`]). The reference glyphs of each location's
 //! fitting metrics load within [`MAX_REFERENCE_WORK`] /
@@ -62,7 +62,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use faetype::face::{Face, FaceInstance, MAX_FLATTENED, Meter, RasterWork, Scratch};
+use faetype::face::{Face, FaceInstance, GlyphRaster, MAX_FLATTENED, Meter, RasterWork, Scratch};
 use faetype::fit::{MAX_REFERENCE_WORK, Mode};
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
@@ -909,10 +909,13 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
 /// [`raster::max_work`] / [`FILL_MARGIN`], and its raster as
 /// `FaceInstance::raster` gives it, so it draws itself and not `.notdef`;
 /// its flattening within [`RasterWork::max_flattened`] /
-/// [`RASTER_MARGIN`] points, and its weighted work ([`RasterWork`]) within
-/// [`RasterWork::drain`] / [`DRAIN_MARGIN`]; their shares of their limits
-/// into `peaks`. O(n log n + f) for n points and the fill's f units of
-/// work.
+/// [`RASTER_MARGIN`] points, and its weighted work ([`RasterWork`]), its
+/// grid fitting's with it, within [`RasterWork::drain`] / [`DRAIN_MARGIN`];
+/// their shares of their limits into `peaks`; and, fitted, it draws itself
+/// too, each side of its raster within a pixel and a 64th of an em across
+/// of its unfitted one, or nothing where fitting closes a speck.
+/// O(p log p + n log n + f) for p outline points, n points sampled, and the
+/// fill's f units of work.
 fn check_fill(
     instance: &FaceInstance,
     glyph: u16,
@@ -931,6 +934,11 @@ fn check_fill(
         .outline(glyph, transform, scratch, &mut commands)
         .map_err(|error| failed(&error))?;
     let decode = scratch.work();
+    let mut fitted = Vec::new();
+    instance
+        .fitted_outline(glyph, size, Mode::Light, scratch, &mut fitted)
+        .map_err(|error| failed(&error))?;
+    let fitted = scratch.fitted();
     let mut polygons = Polygons::default();
     let sampled = flatten::flatten_within(&commands, &mut polygons, MAX_FLATTENED)
         .ok_or_else(|| failed(&"more points than the flattening limit"))?;
@@ -982,6 +990,7 @@ fn check_fill(
         decode,
         points: sampled as u64,
         overlap: tested,
+        fitted,
         fill: work,
     }
     .weighted();
@@ -1021,7 +1030,19 @@ fn check_fill(
             number(size)
         ));
     }
-    Ok(())
+    lines.clear();
+    let slack = 1 + size as u32 / 64;
+    match instance.raster(glyph, size, [0.0, 0.0], Mode::Light, scratch, &mut lines) {
+        Some(GlyphRaster {
+            raster, hostile, ..
+        }) if hostile
+            || raster.x.abs_diff(left) > slack
+            || (raster.x + raster.width as i32).abs_diff(left + width as i32) > slack =>
+        {
+            Err(failed(&format!("fitted, rastered as {raster:?}")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The fill work of `glyph`'s outline `commands`, in font units, stroked
