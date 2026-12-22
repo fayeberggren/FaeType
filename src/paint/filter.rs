@@ -371,7 +371,6 @@ impl Filter {
                     let shadow = Blur::new(*sigma).around(of(input));
                     of(input).union(&shadow.intersect(&frame).moved(*offset))
                 }
-                Kind::Flood { color } if premultiply(*color, Space::Srgb) == clear => Bounds::EMPTY,
                 Kind::Flood { .. } => frame,
                 Kind::Composite {
                     input,

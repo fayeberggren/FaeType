@@ -478,21 +478,33 @@ fn ebdt_bitmaps_draw_as_coverage_entries_at_their_strike_size() {
 /// draws once the colour shows.
 #[test]
 fn a_picture_that_the_text_colour_leaves_clear_draws_in_another() {
-    let document = br##"<svg xmlns="http://www.w3.org/2000/svg">
-        <rect id="glyph1" y="-1000" width="1000" height="1000" fill="currentColor"/></svg>"##;
-    let svg = svg_table(&[(1, 1, document)]);
-    let face = color_face(&[(b"SVG ", svg), (b"CPAL", cpal())]);
-    let mut pages = Pages::new([8, 4]);
-    pages.begin_frame();
-    let mut paints = |alpha: f32| {
-        let style = GlyphStyle {
-            foreground: [0.0, 0.0, 0.0, alpha],
-            ..style(40, 0)
+    // Its fill, or a flood within a filter's region past the picture.
+    let documents = [
+        r##"<rect id="glyph1" y="-1000" width="1000" height="1000" fill="currentColor"/>"##,
+        r##"<filter id="f" x="-4" y="-4" width="9" height="9"><feFlood flood-color="currentColor"/>
+            <feComposite operator="in" in2="SourceGraphic"/></filter>
+            <rect id="glyph1" y="-1000" width="1000" height="1000" filter="url(#f)"/>"##,
+    ];
+    for body in documents {
+        let document = format!(r##"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"##);
+        let svg = svg_table(&[(1, 1, document.as_bytes())]);
+        let face = color_face(&[(b"SVG ", svg), (b"CPAL", cpal())]);
+        let mut pages = Pages::new([8, 4]);
+        pages.begin_frame();
+        let paints = |alpha: f32| {
+            let style = GlyphStyle {
+                foreground: [0.0, 0.0, 0.0, alpha],
+                ..style(40, 0)
+            };
+            let shown = pages.draw(&face, 1, &style);
+            shown.is_some_and(|shown| shown.texels.iter().any(|&texel| texel != 0))
         };
-        let shown = pages.draw(&face, 1, &style).unwrap();
-        shown.texels.iter().any(|&texel| texel != 0)
-    };
-    assert_eq!([0.0, 0.001, 1.0].map(&mut paints), [false, false, true]);
+        assert_eq!(
+            [0.0, 0.001, 1.0].map(paints),
+            [false, false, true],
+            "{body}"
+        );
+    }
 }
 
 /// Keys part what draws differently: a glyph that reads the text colour
