@@ -1303,7 +1303,7 @@ pub(super) fn cff_decode_1b_8_avx2(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
 }
 
 /// [`cff_decode_1b_8_avx2`], 4 numbers at once. O(1).
-#[cfg(any(test, target_feature = "sse4.2"))]
+#[cfg(any(test, all(target_feature = "sse4.2", not(target_feature = "avx2"))))]
 #[inline]
 #[target_feature(enable = "sse4.2")]
 pub(super) fn cff_decode_1b_8_sse42(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
