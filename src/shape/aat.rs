@@ -347,7 +347,7 @@ fn run<'a>(
 /// A subtable type's state machine and actions.
 trait Machine<'a> {
     fn table(&self) -> &StateTable<'a>;
-    /// Whether the machine writes an output, rather than working in place.
+    /// Whether the machine works in place, rather than writing an output.
     fn in_place(&self) -> bool;
     fn is_actionable(&self, entry: &Entry) -> bool;
     /// Takes `entry` at the current glyph. O(the action's glyphs).
