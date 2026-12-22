@@ -1472,9 +1472,11 @@ impl FaceInstance {
                     }
                 },
                 &|c| face.glyph(c),
-                &mut |glyph, commands| {
-                    self.outline(glyph, IDENTITY, &mut scratch, commands)
-                        .is_ok()
+                &mut |glyph, limit, commands| {
+                    let limit = limit.min(MAX_WORK);
+                    let loaded =
+                        self.outline_within(glyph, IDENTITY, &mut scratch, commands, limit);
+                    (loaded.is_ok(), scratch.work())
                 },
                 blues,
             )

@@ -513,7 +513,10 @@ With outline analysis:
 
 The cost is O(points log points) per glyph. An instance measures its zones and
 standard stems once (`FaceInstance::fit_globals`), and a `Scratch` keeps them
-scaled for the instance and size it last fitted.
+scaled for the instance and size it last fitted. The reference characters'
+glyphs load within 2²⁵ units of [decoder work](#outlines-and-variations)
+together (`MAX_REFERENCE_WORK`). A character past that counts as one that the
+face lacks.
 
 ## Shaping
 

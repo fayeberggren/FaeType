@@ -42,8 +42,10 @@
 //! weighted work, its fill, overlap test, points flattened, and decoder
 //! work as [`RasterWork::weighted`] weighs them, within
 //! [`RasterWork::drain`] / [`DRAIN_MARGIN`], and no face's strains move
-//! from 0 ([`Face::strain`]). It prints its own count, the heaviest
-//! glyphs, and the least margin at each size.
+//! from 0 ([`Face::strain`]). The reference glyphs of each location's
+//! fitting metrics load within [`MAX_REFERENCE_WORK`] /
+//! [`REFERENCE_MARGIN`] of decoder work together. It prints its own count,
+//! the heaviest glyphs, and the least margin at each size.
 //!
 //! A suite whose data is absent prints "not run".
 
@@ -61,7 +63,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use faetype::face::{Face, FaceInstance, MAX_FLATTENED, Meter, RasterWork, Scratch};
-use faetype::fit::Mode;
+use faetype::fit::{MAX_REFERENCE_WORK, Mode};
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
 use faetype::overlap::Sweep;
@@ -695,6 +697,10 @@ const RASTER_MARGIN: u64 = 4;
 const DRAIN_MARGIN: u64 = 2;
 const STROKE_WIDTH: f32 = 1.0 / 25.0;
 
+/// The margin each face's reference glyphs keep under
+/// [`MAX_REFERENCE_WORK`] at each location, at least 205 now.
+const REFERENCE_MARGIN: u64 = 32;
+
 /// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
 /// the TTFs' copies. O(f log f) for f files.
 fn font_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -740,13 +746,15 @@ impl Peak {
     }
 }
 
-/// The heaviest glyphs seen: the most decoder work, and the most points
-/// sampled flattening at [`FLATTEN_SIZE`]; and at each of [`FILL_SIZES`]
-/// the greatest share of its limit a fill, a stroke, a raster's
-/// flattening, and its weighted work take, in 2⁻²⁰.
+/// The heaviest glyphs seen: the most decoder work, the most an
+/// instance's reference glyphs take together, and the most points sampled
+/// flattening at [`FLATTEN_SIZE`]; and at each of [`FILL_SIZES`] the
+/// greatest share of its limit a fill, a stroke, a raster's flattening, and
+/// its weighted work take, in 2⁻²⁰.
 #[derive(Default)]
 struct Peaks {
     work: Peak,
+    references: Peak,
     points: Peak,
     fills: [Peak; FILL_SIZES.len()],
     strokes: [Peak; FILL_SIZES.len()],
@@ -775,8 +783,8 @@ fn locations(face: &Face) -> (Vec<Vec<(Tag, f32)>>, usize) {
 }
 
 /// Every glyph of `path`'s faces, named `name`, at each location within
-/// the decoder-work limit, and at the default location and those inside
-/// flattened at [`FLATTEN_SIZE`], and filled and stroked at each of
+/// the decoder-work limit, the reference glyphs there within theirs, and at
+/// the default location and those inside flattened at [`FLATTEN_SIZE`], and filled and stroked at each of
 /// [`FILL_SIZES`] ([`check_fill`], [`check_stroke`]).
 /// O(f × l × g × (w + n + z × r)) for f faces, l locations, g glyphs, w
 /// work units each, n points sampled, z sizes, and r, a fill's and a
@@ -796,6 +804,19 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
         let (locations, inside) = locations(&face);
         for (place, location) in locations.iter().enumerate() {
             let instance = FaceInstance::new(face.clone(), location);
+            let references = instance.fit_globals().reference_work();
+            let at = || format!("{name} face {index} at {location:?}");
+            peaks.references.take(references, at);
+            report.check(if references <= MAX_REFERENCE_WORK / REFERENCE_MARGIN {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{}: {} units of reference glyphs, within {} times the limit",
+                    at(),
+                    number(references),
+                    number(REFERENCE_MARGIN)
+                ))
+            });
             for glyph in 0..face.glyph_count {
                 commands.clear();
                 let loaded = instance.outline(glyph, IDENTITY, &mut scratch, &mut commands);
@@ -1112,6 +1133,7 @@ fn limits(data: &Path, root: &Path, report: &mut Report) -> (Vec<String>, Peaks)
                 merged.0.passed += own.passed;
                 merged.0.failed.extend(own.failed);
                 merged.1.work.merge(peaks.work);
+                merged.1.references.merge(peaks.references);
                 merged.1.points.merge(peaks.points);
                 for (all, one) in merged.1.fills.iter_mut().zip(peaks.fills) {
                     all.merge(one);
@@ -1163,10 +1185,12 @@ fn main() -> ExitCode {
         number(limits_not_run.len()),
     );
     println!(
-        "outlines: limits: the heaviest load spends {} ({}); the heaviest flattening samples {} \
-         points ({})",
+        "outlines: limits: the heaviest load spends {} ({}); the heaviest reference glyphs spend {} \
+         ({}); the heaviest flattening samples {} points ({})",
         number(peaks.work.value),
         peaks.work.what,
+        number(peaks.references.value),
+        peaks.references.what,
         number(peaks.points.value),
         peaks.points.what
     );
