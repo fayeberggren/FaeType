@@ -4,6 +4,8 @@
 //! and combining classes, and the widths of space characters the font
 //! draws with its space glyph.
 
+use std::collections::HashMap;
+
 use crate::face::{Advances, Extents, FaceInstance, Scratch};
 use crate::tables::kern::Kern;
 use crate::tables::layout::flag;
@@ -175,9 +177,15 @@ fn position_mark(
     }
 }
 
-/// Places the marks `base + 1..end` around `base`. O(range × outline).
+/// The extents of the glyphs placed so far in a run, so that each glyph's
+/// outline is measured once.
+type GlyphExtents = HashMap<u16, Option<Extents>>;
+
+/// Places the marks `base + 1..end` around `base`. O(range), and the
+/// outline of each glyph `extents` does not hold.
 fn position_around_base(
     font: &mut ShapeFont,
+    extents: &mut GlyphExtents,
     buffer: &mut Buffer,
     base: usize,
     end: usize,
@@ -185,7 +193,10 @@ fn position_around_base(
 ) {
     buffer.unsafe_to_break(base, end);
     let base_glyph = buffer.info[base].glyph;
-    let Some(mut base_extents) = font.extents(base_glyph) else {
+    let mut extents = |font: &mut ShapeFont, glyph: u16| {
+        *(extents.entry(glyph)).or_insert_with(|| font.extents(glyph))
+    };
+    let Some(mut base_extents) = extents(font, base_glyph) else {
         zero_mark_advances(buffer, base + 1, end, adjust);
         return;
     };
@@ -240,7 +251,7 @@ fn position_around_base(
                 last_class = class;
                 cluster_extents = component_extents;
             }
-            if let Some(mark) = font.extents(buffer.info[i].glyph) {
+            if let Some(mark) = extents(font, buffer.info[i].glyph) {
                 position_mark(buffer, &mut cluster_extents, i, class, mark, font.upem);
             }
             let pos = &mut buffer.pos[i];
@@ -264,9 +275,10 @@ fn joins_cluster(info: &GlyphInfo) -> bool {
 }
 
 /// Places the marks of the cluster `start..end` around their bases.
-/// O(range × outline).
+/// O(range), and the outline of each glyph `extents` does not hold.
 fn position_cluster(
     font: &mut ShapeFont,
+    extents: &mut GlyphExtents,
     buffer: &mut Buffer,
     start: usize,
     end: usize,
@@ -290,7 +302,7 @@ fn position_cluster(
                 }
                 j += 1;
             }
-            position_around_base(font, buffer, i, j, adjust);
+            position_around_base(font, extents, buffer, i, j, adjust);
             i = j;
         } else {
             i += 1;
@@ -299,17 +311,18 @@ fn position_cluster(
 }
 
 /// Places marks by glyph extents and combining classes, for a face
-/// without `GPOS`. O(n × outline).
+/// without `GPOS`. O(n + the outlines of its distinct glyphs).
 pub fn mark_position(font: &mut ShapeFont, buffer: &mut Buffer, adjust: bool) {
+    let mut extents = GlyphExtents::new();
     let count = buffer.len();
     let mut start = 0;
     for i in 1..count {
         if !joins_cluster(&buffer.info[i]) {
-            position_cluster(font, buffer, start, i, adjust);
+            position_cluster(font, &mut extents, buffer, start, i, adjust);
             start = i;
         }
     }
-    position_cluster(font, buffer, start, count, adjust);
+    position_cluster(font, &mut extents, buffer, start, count, adjust);
 }
 
 /// Sets the widths of space characters drawn with the space glyph.
