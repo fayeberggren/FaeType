@@ -17,6 +17,7 @@
 //! BackgroundAlpha, FillPaint, and StrokePaint read as transparent, and a
 //! primitive this renderer does not implement passes its input through.
 
+use std::mem::size_of;
 use std::sync::Arc;
 
 use super::Error;
@@ -143,6 +144,7 @@ impl Compiler<'_> {
         let filter_style = self.tree_style(node);
         for &p in &primitives {
             self.count_element()?;
+            self.charge(size_of::<Step>())?;
             let n = &tree.nodes[p];
             let style = filter_style.child(&n.style, false, self.context);
             let input_of = |attr: Attr, steps: &[Step], names: &[Option<String>]| -> Input {
@@ -265,6 +267,7 @@ impl Compiler<'_> {
                                 }
                             }
                         };
+                        self.charge(size_of::<Input>())?;
                         inputs.push(input);
                     }
                     Primitive::Merge { inputs }

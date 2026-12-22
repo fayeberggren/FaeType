@@ -130,7 +130,8 @@ pub(super) struct Compiler<'a> {
     pub tree: &'a Tree,
     pub context: &'a Context,
     pub ops: Vec<Op>,
-    /// Bytes of ops, outlines, and stops so far, against [`MAX_COMPILED`].
+    /// Bytes of ops, outlines, stops, and filters so far, against
+    /// [`MAX_COMPILED`].
     bytes: usize,
     elements: u64,
     segments: u64,

@@ -1523,6 +1523,30 @@ fn draws_embedded_png_and_jpeg_pixels() {
 }
 
 #[test]
+fn a_filter_s_inputs_count_each_time_it_compiles() {
+    // 3.000 inputs, of 16 bytes each, for every element filtered by `f`:
+    // 64 MiB hold those of 1.398, or those of 1.300 and 39.000 primitives
+    // of `g`, of 120 bytes each.
+    let nodes = "<feMergeNode/>".repeat(3000);
+    let filtered = |elements: usize, primitives: usize| {
+        let rect = |id| format!(r##"<rect width="1" height="1" filter="url(#{id})"/>"##);
+        let region = r#"filterUnits="userSpaceOnUse" x="50" y="50" width="9" height="9""#;
+        let svg = doc(&format!(
+            r#"<filter id="f" {region}><feMerge>{nodes}</feMerge></filter>
+            <filter id="g" {region}>{}</filter>{}{}"#,
+            "<feFlood/>".repeat(primitives),
+            rect("f").repeat(elements),
+            rect("g"),
+        ));
+        try_draw(&svg, 20, 20).map(|_| ())
+    };
+    let over = Err(Error::Limit("compiled size"));
+    assert_eq!(filtered(1300, 1), Ok(()));
+    assert_eq!(filtered(1400, 1), over);
+    assert_eq!(filtered(1300, 45_000), over);
+}
+
+#[test]
 fn decodes_images_larger_than_the_picture_within_its_memory() {
     // A 2.304 × 2.048 photo draws at 16 px, though its pixels outnumber
     // the pixel operations the picture may take at that size.

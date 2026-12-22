@@ -17,14 +17,14 @@
 //! of [`crate::image`]; one that fails to decode is skipped while the
 //! rest draws.
 //!
-//! Limits ([`Limits`]): the input at most 16 MiB; at most 100.000
-//! elements in the document and nested at most 256 deep; at most 100.000
-//! elements and 262.144 path segments drawn once `use` references expand,
-//! counting each element and segment, gradient stops and filter
-//! primitives among them, each time a reference draws it again;
-//! references nested at most 32 deep, a reference closing a cycle drawing
-//! nothing; and at most 64 MiB of compiled ops, outlines, and gradient
-//! stops. Path data is kept as text and parsed where it draws. A document
+//! Limits ([`Limits`]): the input at most 16 MiB; at most 100.000 elements
+//! in the document and nested at most 256 deep; at most 100.000 elements
+//! and 262.144 path segments drawn once `use` references expand, counting
+//! each element and segment, gradient stops and filter primitives among
+//! them, each time a reference draws it again; references nested at most 32
+//! deep, a reference closing a cycle drawing nothing; and at most 64 MiB of
+//! compiled ops, outlines, gradient stops, and filter primitives with their
+//! inputs. Path data is kept as text and parsed where it draws. A document
 //! over a limit at parse is rejected, and a picture over one at render is
 //! abandoned with an [`Error`], drawing nothing, as are the paint
 //! pipeline's own limits; an SVG-in-OpenType document is checked against
@@ -90,8 +90,8 @@ pub const MAX_REFERENCES: usize = 32;
 /// The deepest elements nest once references expand.
 pub const MAX_NESTING: usize = crate::xml::MAX_DEPTH;
 
-/// The bytes of ops, outlines, and gradient stops one picture may compile
-/// to: 64 MiB, a template choice.
+/// The bytes of ops, outlines, gradient stops, and filter primitives with
+/// their inputs one picture may compile to: 64 MiB, a template choice.
 pub const MAX_COMPILED: usize = 64 << 20;
 
 /// Why a document was rejected or a picture abandoned.
