@@ -561,9 +561,15 @@ fn caps_the_work_of_the_images_a_glyph_tries() {
         ),
     ]);
     let both = read_work(large.len(), false) + 2 * 68 + 2 * 16 + read + decoding;
-    let within = |units| color_glyph_within(&face, 1, 40.0, &mut Work::new(units));
-    assert_eq!(within(both - 1), Color::Notdef);
-    assert!(matches!(within(both), Color::Bitmap(_)));
+    let mut work = Work::new(both - 1);
+    let color = color_glyph_within(&face, 1, 40.0, &mut work);
+    assert_eq!(color, Color::Notdef);
+    // Scaling it to 4 × 4 adds a unit for each of its pixels and two for
+    // each it becomes, and no limit refuses that.
+    let mut work = Work::new(both);
+    let color = color_glyph_within(&face, 1, 40.0, &mut work);
+    assert!(matches!(color, Color::Bitmap(_)));
+    assert_eq!((work.spent(), work.left()), (both + 4 + 2 * 16, 0));
 }
 
 /// Strikes of images that each fail after most of their work share one
@@ -587,7 +593,8 @@ fn a_draw_s_failing_strikes_share_its_decoding_work() {
     let decoding = 2 * 2048 * (1 + 4 * 2048) + 2 * 2048 * 2048;
     assert_eq!(MAX_WORK / decoding, 2);
     let read = 8 * read_work(broken.len(), false) + read_work(small.len(), false);
-    assert_eq!(work.spent(), read + 2 * decoding + 2 * 18 + 2 * 4);
+    let scaling = 4 + 2 * 16;
+    assert_eq!(work.spent(), read + 2 * decoding + 2 * 18 + 2 * 4 + scaling);
 }
 
 /// A face of 8 glyphs with outlines and an `sbix` table of `flags` with

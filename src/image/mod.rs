@@ -46,9 +46,10 @@ pub const MAX_WORK: u64 = 3 << 25;
 /// as 16-bit RGBA, and a JPEG 394 million, of all the scans [`jpeg`] allows.
 pub const MAX_DOCUMENT_WORK: u64 = 3 << 27;
 
-/// The work of reading and decoding images, counted before it is done and
-/// kept within a limit. Of every image measured a unit retires at most
-/// about 80 instructions, whatever the image's format, content, and size:
+/// The work of reading, decoding, and scaling images, counted before it is
+/// done, and kept within a limit but for scaling's. Of every image measured
+/// a unit retires at most about 72 instructions, whatever the image's
+/// format, content, and size:
 ///
 /// | Part | Units | Instructions |
 /// |---|---|---|
@@ -61,6 +62,8 @@ pub const MAX_DOCUMENT_WORK: u64 = 3 << 27;
 /// | A PNG's conversion by `gAMA` or `cHRM` | 1.024 | 68.000 for its tables, and 25.000 more for a palette |
 /// | A pixel of a JPEG, padded to whole MCUs | 2 | 3 to 25 |
 /// | A block a JPEG's scans code | 24 | 170 to 280, and its bits |
+/// | A pixel of a bitmap glyph's image that is scaled | 1 | 45 to 80, and up to 160 where one axis alone halves |
+/// | A pixel it is scaled to | 2 | 14 to 200 |
 #[derive(Clone, Copy, Debug)]
 pub struct Work {
     spent: u64,
@@ -72,7 +75,7 @@ impl Work {
         Work { spent: 0, limit }
     }
 
-    /// The units spent so far, at most the limit.
+    /// The units spent so far.
     pub fn spent(&self) -> u64 {
         self.spent
     }
@@ -90,6 +93,12 @@ impl Work {
         }
         self.spent += units;
         Ok(())
+    }
+
+    /// Spends `units` beyond the limit, for work bounded without it. O(1).
+    pub fn count(&mut self, units: u64) {
+        self.spent += units;
+        self.limit += units;
     }
 }
 

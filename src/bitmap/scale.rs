@@ -11,6 +11,13 @@ use crate::image::color::decode_table;
 use crate::paint::pixels::{Block, Encode, Form, LANES};
 use crate::simd::Kernel;
 
+/// `v` from 0 to 1 in steps of 1/65535, rounded to the nearest: a half is
+/// rounded up, and as the addend is the last value below one, nothing less
+/// is. O(1).
+fn quantize(v: f32) -> u16 {
+    (v * 65535.0 + 0.499_999_97) as u16
+}
+
 /// An image to sample: the texture-form bytes it starts as, or a level of
 /// 16-bit linear premultiplied texels a halving made.
 enum Texels<'a> {
@@ -71,7 +78,7 @@ impl Level<'_> {
                     }
                 }
                 let count = (rows_spanned * columns_spanned) as f32;
-                texels.push(sum.map(|s| (s / count * 65535.0).round() as u16));
+                texels.push(sum.map(|s| quantize(s / count)));
             }
         }
         Level {
@@ -82,7 +89,9 @@ impl Level<'_> {
     }
 
     /// Samples the level bilinearly at each target pixel's centre, edges
-    /// clamped, into texture-form RGBA8. O(width × height of the target).
+    /// clamped, into texture-form RGBA8: across each of its rows once, then
+    /// down between the two nearest. O(width × height of the target), which
+    /// is more than half the level's size on each axis.
     fn sample(&self, width: usize, height: usize) -> Vec<u8> {
         let place = |i: usize, target: usize, source: usize| -> (usize, usize, f32) {
             let at = ((i as f32 + 0.5) * source as f32 / target as f32 - 0.5)
@@ -90,24 +99,32 @@ impl Level<'_> {
             let low = at.floor() as usize;
             (low, (low + 1).min(source - 1), at - low as f32)
         };
-        let mut row = vec![Block::default(); width.div_ceil(LANES)];
+        let lerp = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+        };
+        let columns: Vec<_> = (0..width).map(|x| place(x, width, self.width)).collect();
+        let blank = vec![Block::default(); width.div_ceil(LANES)];
+        // The last two rows sampled across, each after its place in the level.
+        let mut near = [(usize::MAX, blank.clone()), (usize::MAX, blank.clone())];
+        let mut row = blank;
         let mut out = vec![0; 4 * width * height];
         for (y, out) in out.chunks_exact_mut(4 * width).enumerate() {
             let (y0, y1, fy) = place(y, height, self.height);
-            for x in 0..width {
-                let (x0, x1, fx) = place(x, width, self.width);
-                let [a, b, c, d] = [
-                    self.texel(x0, y0),
-                    self.texel(x1, y0),
-                    self.texel(x0, y1),
-                    self.texel(x1, y1),
-                ];
-                let value = std::array::from_fn(|i| {
-                    let top = a[i] + (b[i] - a[i]) * fx;
-                    let bottom = c[i] + (d[i] - c[i]) * fx;
-                    top + (bottom - top) * fy
-                });
-                row[x / LANES].set(x % LANES, value);
+            if near[1].0 == y0 {
+                near.swap(0, 1);
+            }
+            for ((held, across), y) in near.iter_mut().zip([y0, y1]) {
+                if *held != y {
+                    *held = y;
+                    for (x, &(x0, x1, fx)) in columns.iter().enumerate() {
+                        let value = lerp(self.texel(x0, y), self.texel(x1, y), fx);
+                        across[x / LANES].set(x % LANES, value);
+                    }
+                }
+            }
+            let [(_, top), (_, bottom)] = &near;
+            for (row, (top, bottom)) in row.iter_mut().zip(top.iter().zip(bottom)) {
+                *row = top.zip(bottom, |a, b| lerp(a, b, fy));
             }
             Kernel::chosen().run(Encode {
                 row: &row,

@@ -1866,7 +1866,7 @@ anew each time, cannot make room for heavy ones.
 | Raster | Each raster, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, the weight of an outline load at its limit, plus half of the glyph limit (`RasterWork::drain`) |
 | Raster | Each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2¹⁹, the weight of 2¹⁵ units |
 | Picture | A COLR or SVG glyph's picture, at every size | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of three quarters of 2²² + 3 × 2¹⁰ s², which is all of the limit from 682 px (`color::drain`) |
-| Decode | An SVG glyph or colour bitmap, at every size | 16 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | 16 for each of 2²⁶ units (`face::MAX_DECODED`) |
+| Decode | An SVG glyph or colour bitmap, at every size | 16 for each unit of its images' reading, decoding, and scaling work ([Embedded images](#embedded-images)) | 16 for each of 2²⁶ units (`face::MAX_DECODED`) |
 
 An outline load of `FaceInstance::extents` fills no bucket, as it weighs no
 more than any raster lets out.
@@ -1896,8 +1896,8 @@ face turned hostile stay.
 
 **What a hostile font can cost.** A face's rasters cost at most what each lets
 out, however many it draws, beyond 2³⁰ units and one raster at its limits for
-each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
-2²⁶ units each without raising the decode strain.
+each thread drawing. Its SVG glyphs and colour bitmaps read, decode, and scale at
+most 2²⁶ units each without raising the decode strain.
 
 A picture at its limit costs up to 1,4 × 10⁹ instructions at 64 px, 1,7 × 10¹⁰
 at 256 px, and 9,0 × 10¹⁰ from 591 px, and up to twice that where the most stops
@@ -1945,15 +1945,15 @@ turns hostile after 13.
 | The dearest measured within what a draw lets out | 4,4 × 10⁹ each | 5,2 × 10⁹ each | Never |
 
 One draw still takes what its images' limit of 3 × 2²⁵ units allows before the
-strain can act, however many images it tries. The third such draw turns the
-face hostile:
+strain can act, however many images it tries, and scales one bitmap besides.
+The second or third such draw turns the face hostile:
 
 | The dearest draws measured | Instructions |
 |---|---|
-| An SVG glyph of 18 16-bit 512 × 512 PNGs of one-bit literals, converted through a `cHRM` matrix | 8,5 × 10⁹ |
-| 9 strikes of 1.000 × 1.000 PNGs, each failing at its last row | 7,0 × 10⁹ |
-| A 1.704 × 1.704 JPEG of 4 components, each coded 12 times | 5,0 × 10⁹ in a bitmap, 5,9 × 10⁹ in an SVG glyph |
-| Empty deflate blocks, 64 MiB in a bitmap or 11 MB in an SVG glyph | 8,4 × 10⁸ and 3,1 × 10⁹, where the limit stops them |
+| An SVG glyph of 18 16-bit 512 × 512 PNGs of one-bit literals, converted through a `cHRM` matrix | 7,8 × 10⁹ |
+| 9 strikes of 1.000 × 1.000 PNGs, each failing at its last row | 6,7 × 10⁹, and 7,0 × 10⁹ with a tenth of 256 × 256 pixels, scaled to 4.096 × 4.096 |
+| A bitmap of a 1.216 × 1.216 JPEG of 4 components, each coded 12 times with every coefficient | 6,0 × 10⁹ |
+| A PNG of 8,25 MB of deflate blocks that hold only their tables | 4,1 × 10⁹ in a bitmap and 4,6 × 10⁹ in an SVG glyph, where the limit stops them |
 
 **What is not metered.**
 
@@ -1963,7 +1963,6 @@ face hostile:
   for the heaviest real script, Handjet's Armenian. Each setting of a variable
   face's axes is an instance of its own and pays them again, so a hostile face
   costs that much for each new setting it draws at.
-- The scaling of a colour bitmap.
 
 **What real fonts do.** No real font measured moves a strain from 0, whatever
 it draws and however long. Every glyph of the 17 colour bitmap and 7 SVG faces
@@ -1976,7 +1975,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 | Raster: glyphs 1554, 1555, 1562, and 1563 of Handjet | 1,8 times or more at the sizes of the table below, 1,6 at 16.384 px, and 1,2 at 65.536 px. From 78.700 px their walks pass their limit, and `.notdef` draws |
 | Colour picture: glyph 402 of Bitcount Grid Double Ink, 44 overlapping layers of gradients, at the settings that make it heaviest | 2,3 times or more from 8 to 1.480 px, and 1,3 at 2.048 |
 | Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.281 units | 3,96 times |
-| Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 9,9 times |
+| Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 9,9 times, and 1,6 scaled to 4.096 × 4.096 pixels |
 
 The pictures are those of the test data, of 12 variable and colour families
 from Google Fonts, of Noto Sans CJK SC's variable build, and of a desktop's
@@ -2999,6 +2998,11 @@ work is done, whether the image then decodes or not:
 | Each deflate block of a PNG with Huffman codes, whose tables take up to 45.000 instructions to build however little it holds | 1.024 |
 | Setting up a PNG's conversion by `gAMA` or `cHRM`, whose tables take 68.000 instructions, and 25.000 more for a palette | 1.024 |
 | Each block that each of a JPEG's scans codes, counted from its markers | 24 |
+| Each pixel of a colour bitmap that is scaled | 1 |
+| Each pixel that it is scaled to | 2 |
+
+The limit does not refuse scaling, which 4.096 pixels a side bound, and which
+one bitmap a draw takes at most.
 
 A unit retires at most about 72 instructions in the inputs measured:
 
@@ -3007,6 +3011,7 @@ A unit retires at most about 72 instructions in the inputs measured:
 | A PNG of one-bit literals whose `cHRM` primaries convert through a matrix | 72 |
 | A PNG of one pixel whose palette a `cHRM` matrix converts | 67 |
 | A sequential JPEG of 4 components, each coded 12 times | 37 to 60 |
+| Scaling a bitmap by the same factor on both axes | 7 to 72 |
 | PNG deflate blocks that hold only their tables | 41 |
 
 The units of an SVG glyph's or colour bitmap's images fill its face's decode

@@ -801,7 +801,7 @@ pub enum Meter {
     /// ([`crate::color::render`]).
     Picture,
     /// Each SVG glyph or colour bitmap drawn, at every size: 16 for each
-    /// unit of its images' reading and decoding work
+    /// unit of its images' reading, decoding, and scaling work
     /// ([`crate::image::Work`]), letting out 16 × [`MAX_DECODED`].
     Decode,
 }
