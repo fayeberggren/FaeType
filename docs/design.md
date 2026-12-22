@@ -2678,7 +2678,7 @@ which makes each of these cost what others do. On a CPU with AVX2:
 | Of a solid fill | 5 to 38, the most where it is one pixel wide |
 | Of a gradient | 27 to 84, or up to 170 where up to 13 stops lie within a few pixels, and up to 417 where its colours interpolate in another space than the picture's |
 | Of an image | 50 to 82 |
-| Of a group | 15 to 38, or up to 103 under a blend mode, hue the heaviest |
+| Of a group | 15 to 38, or up to 70 under a blend mode, hue the heaviest |
 | Of a filter | 16 to 100 |
 | Of the picture's own | 8 to 26 |
 | Of reading the operations | 5 to 33 |

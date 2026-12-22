@@ -270,16 +270,16 @@ fn sat(c: [f32; 3]) -> f32 {
     c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
 }
 
-/// The colour with saturation `s`, its minimum, middle, and maximum
-/// components found by sorting their indices. O(1).
+/// The colour with saturation `s`: its components from their least, 0, to
+/// their greatest, `s`. O(1).
 fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
-    let mut order = [0, 1, 2];
-    order.sort_by(|&i, &j| c[i].total_cmp(&c[j]));
-    let [min, mid, max] = order;
-    let mut out = [0.0; 3];
-    if c[max] > c[min] {
-        out[mid] = (c[mid] - c[min]) * s / (c[max] - c[min]);
-        out[max] = s;
-    }
-    out
+    let least = c[0].min(c[1]).min(c[2]);
+    let range = sat(c);
+    c.map(|v| {
+        if range > 0.0 {
+            (v - least) * s / range
+        } else {
+            0.0
+        }
+    })
 }
