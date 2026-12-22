@@ -400,6 +400,30 @@ units:
 
 FæType gives no vertical advance, so nothing reads `VVAR`'s advance heights.
 
+The phantom points are read without the outline. A composite's are those of its
+last `USE_MY_METRICS` component, so the read goes from component to component
+until a glyph has its own. Those then take the deltas that `gvar` lists for
+them, and the packed deltas of the other points are skipped a run at a time. A
+glyph costs O(point numbers + tuples × axes + runs of deltas), as the point
+numbers that its tuples share are read once.
+
+A glyph whose outline is malformed can therefore still have its phantom points.
+Where they cannot be read, a glyph advances half an em, and its vertical origin
+is 1 em. Both are 0 for a glyph that lies outside `glyf`. HarfBuzz gives the
+same metrics where contours, points, component records or a tuple's data are
+cut short, but others in these malformed glyphs:
+
+| Malformed | FæType | HarfBuzz |
+|---|---|---|
+| More tuples claimed than the variations hold | Refuses the read | Takes those that are there |
+| `loca` ends the glyph before its start | Takes it as empty: `hmtx`'s advance, and the origin from `vmtx` | Gives 0 for both |
+| A run of point numbers that passes their count | Takes those within the count | Refuses the read for a tuple's own numbers, and ignores the glyph's variations for the shared ones |
+| Deltas that run past the glyph's points | Takes those within them | Refuses the read |
+| Tuples' data that starts past the end of the glyph's variations | Moves nothing | Refuses the read |
+| Variations that run past the end of `gvar` | Moves nothing | Reads them up to that end |
+| `USE_MY_METRICS` through more than 16 composites | Refuses the read | Follows them |
+| `USE_MY_METRICS` in a loop that the glyph is not part of | Takes the loop's last glyph | Takes its first |
+
 **Decoder work.** Each load counts its work as it goes, charging each part
 before it does it. It fails once the count passes 2²¹ units (`MAX_WORK`), or
 the limit a caller gives `FaceInstance::outline_within`.
@@ -408,6 +432,7 @@ the limit a caller gives `FaceInstance::outline_within`.
 |---|---|
 | `glyf` | glyph visited; component record, contour end, and point read; point that a component's placement moves, twice when point-matched |
 | `glyf` with `gvar`, on every visit | shared point number; axis of every tuple header; point of each applied tuple, over which IUP infers; delta listed |
+| Phantom points alone | glyph and component record read on the way to them; shared point number; axis of every tuple header; delta listed |
 | CFF and CFF2 | operator and operand; operand that `blend` reads; charset entry that `seac`'s two lookups may search |
 
 A `blend` without regions reads its operands and leaves them, so only this
@@ -1836,7 +1861,7 @@ instances share, and none falls below 0.
 | Meter | Filled by | Adds | Lets out |
 |---|---|---|---|
 | Raster | Each raster up to 4.096 px, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 2²³ plus a quarter of the glyph limit (`RasterWork::drain`). A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
-| Raster | Each outline load of `FaceInstance::extents`, of a variable advance without `HVAR`, and of a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2²³ |
+| Raster | Each outline load of `FaceInstance::extents`, and each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2²³ |
 | Picture | A COLR or SVG glyph's picture below 1.022 px, where its limit still grows | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of a quarter of the limit. A picture that draws nothing lets out no more than it adds |
 | Decode | An SVG glyph or colour bitmap, at every size | 64 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | No more than it adds, and at most 64 × 2²¹ (`face::MAX_DECODED`) |
 
@@ -1869,7 +1894,8 @@ each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
 | Of dense points, weighing just under what a raster lets out | 2,7 × 10⁷ a raster at 16 px, 3,1 × 10⁷ at 64 px | Never |
 | Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,8 × 10⁹ in all | After 14 rasters |
 | The same at 64 px | 2,6 × 10⁹ in all | After 13 rasters |
-| An outline load of 2¹⁹ units, for extents or a varied advance | About 1,1 × 10⁷ a load | Never |
+| An outline load of 2¹⁹ units, for extents | About 1,1 × 10⁷ a load | Never |
+| Phantom points read in 2¹⁹ units, for a varied advance, each point number and delta packed as a run of its own | 6,7 × 10⁷ a read | Never |
 | A chain of composites, 131.000 points loading 1.047.456 units, for extents | 2,9 × 10⁹ in all | After 129 extents |
 
 | Image glyphs | As a bitmap | In an SVG glyph | The face turns hostile |
@@ -1906,7 +1932,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 |---|---|
 | Raster: glyphs 1554 and 1562 of Handjet, with every axis at an extreme | 1,5 times or more, at every size of the table below |
 | Colour picture: glyph 254 of color-fonts' noto_flags CFF2 build at 8 px | 1,22 times or more |
-| Outline load: 283.321 units | 1,85 times, of an extents' or varied advance's load |
+| Outline load: 283.321 units | 1,85 times, of an extents' load |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
 
 The rasters and pictures are those of the test data, of 12 variable and colour

@@ -8,7 +8,8 @@
 //! deltas of the others from the nearest listed points before and after
 //! them in their contour, by the original coordinates, as the `gvar`
 //! chapter's interpolation of untouched points (IUP) specifies and
-//! HarfBuzz computes it. Phantom points take explicit deltas only.
+//! HarfBuzz computes it. Phantom points take explicit deltas only, so a
+//! glyph's metrics read theirs without the others' ([`move_phantoms`]).
 
 use super::super::tables::Result;
 use super::super::tables::gvar::Gvar;
@@ -73,13 +74,9 @@ pub fn gvar(
     let Some(mut tuples) = gvar.glyph(glyph)? else {
         return Ok(());
     };
-    work.charge(tuples.shared_points() as u64 + tuples.len() as u64 * coords.len().max(1) as u64)?;
+    work.charge(tuples.shared.count as u64 + tuples.len() as u64 * coords.len().max(1) as u64)?;
     while let Some(tuple) = tuples.next(coords)? {
-        let listed = if tuple.points.all() {
-            count
-        } else {
-            tuple.points.count
-        };
+        let listed = tuple.points.listed(count);
         work.charge((count + listed) as u64)?;
         tuple.deltas(listed, &mut deltas.x, &mut deltas.y)?;
         let scalar = tuple.scalar;
@@ -116,6 +113,49 @@ pub fn gvar(
             total[0] += delta[0];
             total[1] += delta[1];
         }
+    }
+    Ok(())
+}
+
+/// Moves `phantoms`, the phantom points of `glyph`, by its `gvar` deltas at
+/// `coords`, where they are the last four of its `count` points, as
+/// [`gvar`] moves them, but without the other points' deltas or IUP. It
+/// charges `work` as [`gvar`] does, a tuple applied by the points it lists,
+/// and fails once that passes `work`'s limit or where a tuple is malformed;
+/// variations whose header or shared point numbers are malformed move
+/// nothing. O(m + t × a + l + r), stopped at the limit, for m shared point
+/// numbers, t tuples of a axes, the l point numbers of the tuples' own, and
+/// r runs of deltas.
+pub fn move_phantoms(
+    gvar: &Gvar,
+    glyph: u16,
+    coords: &[i32],
+    count: usize,
+    phantoms: &mut [Point; 4],
+    work: &mut Work,
+) -> Result<()> {
+    let Ok(Some(mut tuples)) = gvar.glyph(glyph) else {
+        return Ok(());
+    };
+    work.charge(tuples.shared.count as u64 + tuples.len() as u64 * coords.len().max(1) as u64)?;
+    let shared = tuples.shared.phantoms(count)?;
+    let mut total = [[0.0; 2]; 4];
+    while let Some(tuple) = tuples.next(coords)? {
+        let listed = tuple.points.listed(count);
+        work.charge(listed as u64)?;
+        let places = if tuple.private {
+            tuple.points.phantoms(count)?
+        } else {
+            shared
+        };
+        for (total, delta) in total.iter_mut().zip(tuple.phantoms(listed, places)?) {
+            total[0] += delta[0];
+            total[1] += delta[1];
+        }
+    }
+    for (point, delta) in phantoms.iter_mut().zip(total) {
+        point[0] += delta[0];
+        point[1] += delta[1];
     }
     Ok(())
 }
@@ -230,7 +270,12 @@ mod tests {
         if data.len() % 2 == 1 {
             data.u8(0);
         }
-        let glyph = data.0;
+        table_of(&data.0)
+    }
+
+    /// A `gvar` of one axis and one glyph, whose data is `glyph`, of an
+    /// even length.
+    fn table_of(glyph: &[u8]) -> Vec<u8> {
         let mut table = Bytes::default();
         table.u16(1).u16(0).u16(1).u16(0).u32(0).u16(1).u16(0);
         let array_at = 20 + 4;
@@ -238,7 +283,7 @@ mod tests {
             .u32(array_at as u32)
             .u16(0)
             .u16((glyph.len() / 2) as u16);
-        table.bytes(&glyph);
+        table.bytes(glyph);
         table.0
     }
 
@@ -290,6 +335,81 @@ mod tests {
         let mut work = Work::new(u64::MAX);
         super::gvar(&gvar, 0, &[16384], &original, &[3], &mut deltas, &mut work).unwrap();
         assert_eq!(deltas.total, [[6.0, -5.0], [7.0, -5.0], [8.0, -4.0]]);
+    }
+
+    #[test]
+    fn moves_phantom_points_alone_as_with_their_glyph() {
+        // Points 0 to 2, then phantom points 3 to 6: every point listed;
+        // some, among them the second phantom point twice, the last, and
+        // one past the glyph's; none of the phantom points; and at another
+        // peak.
+        let (one, half) = (16384, 8192);
+        let table = gvar_table(&[
+            (
+                one,
+                None,
+                vec![1, 2, 3, 4, 5, 6, 7],
+                vec![0, 0, 0, 7, 6, 5, 4],
+            ),
+            (
+                one,
+                Some(vec![6, 0x05, 0, 1, 3, 0, 2, 1]),
+                vec![9, 8, 30, 40, 50, 60],
+                vec![-9, -8, -30, -40, -50, -60],
+            ),
+            (one, Some(vec![2, 0x01, 0, 2]), vec![70, 80], vec![70, 80]),
+            (half, Some(vec![1, 0x00, 3]), vec![-11], vec![13]),
+        ]);
+        let gvar = Gvar::new(&table, 1).unwrap();
+        let original: Vec<Point> = (0..7).map(|i| [i as f32, 0.0]).collect();
+        let mut deltas = Deltas::default();
+        for coord in [one, 12_000, half, 1, 0, -one] {
+            let coords = [i32::from(coord)];
+            let (mut whole, mut alone) = (Work::new(u64::MAX), Work::new(u64::MAX));
+            super::gvar(&gvar, 0, &coords, &original, &[3], &mut deltas, &mut whole).unwrap();
+            let mut phantoms = [[0.0; 2]; 4];
+            move_phantoms(&gvar, 0, &coords, 7, &mut phantoms, &mut alone).unwrap();
+            assert_eq!(phantoms, deltas.total[3..], "at {coord}");
+            assert!(alone.spent <= whole.spent);
+        }
+        let mut phantoms = [[0.0; 2]; 4];
+        let mut work = Work::new(u64::MAX);
+        move_phantoms(&gvar, 0, &[one.into()], 7, &mut phantoms, &mut work).unwrap();
+        assert_eq!(
+            phantoms,
+            [[4.0, 7.0], [75.0, -64.0], [6.0, 5.0], [57.0, -46.0]]
+        );
+        // Four headers of one axis, and the 7, 6, and 2 points listed.
+        assert_eq!(work.spent, 4 + 7 + 6 + 2);
+        let mut work = Work::new(work.spent - 1);
+        assert!(move_phantoms(&gvar, 0, &[one.into()], 7, &mut phantoms, &mut work).is_err());
+    }
+
+    #[test]
+    fn moves_phantom_points_by_tuples_of_shared_and_own_points() {
+        // Points 1, 4, and 6 shared by the first and the last tuple, the
+        // last two the second and fourth phantom points; the second tuple
+        // lists point 3 of its own, the first phantom point.
+        let mut data = Bytes::default();
+        data.u16(0x8003).u16(22);
+        for (size, flags) in [(8, 0x8000), (7, 0xa000), (8, 0x8000)] {
+            data.u16(size).u16(flags).i16(16384);
+        }
+        data.bytes(&[3, 0x02, 1, 3, 2]);
+        data.bytes(&[0x02, 9, 10, 20, 0x02, 9, 1, 2]);
+        data.bytes(&[1, 0x00, 3, 0x00, 5, 0x00, 6]);
+        data.bytes(&[0x02, 9, 30, 40, 0x02, 9, 3, 4]);
+        let table = table_of(&data.0);
+        let gvar = Gvar::new(&table, 1).unwrap();
+        let mut phantoms = [[0.0; 2]; 4];
+        let mut work = Work::new(u64::MAX);
+        move_phantoms(&gvar, 0, &[16384], 7, &mut phantoms, &mut work).unwrap();
+        assert_eq!(phantoms, [[5.0, 6.0], [40.0, 4.0], [0.0, 0.0], [60.0, 6.0]]);
+        let mut deltas = Deltas::default();
+        let original = [[0.0; 2]; 7];
+        let mut whole = Work::new(u64::MAX);
+        super::gvar(&gvar, 0, &[16384], &original, &[3], &mut deltas, &mut whole).unwrap();
+        assert_eq!(deltas.total[3..], phantoms);
     }
 
     #[test]

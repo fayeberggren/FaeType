@@ -29,7 +29,9 @@ pub const MAX_WORK: u64 = 1 << 21;
 /// component's placement moves, and its `gvar` work
 /// ([`variation::gvar`]); for CFF and CFF2, each charstring operator and
 /// operand executed, each operand `blend` reads, and the charset entries
-/// `seac`'s lookups may search.
+/// `seac`'s lookups may search. Phantom points read without their outline
+/// ([`glyf::phantoms`]) count each glyph and component record on the way
+/// and their `gvar` work ([`variation::move_phantoms`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Work {
     pub spent: u64,

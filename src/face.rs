@@ -741,11 +741,11 @@ impl Scratch {
 const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 
 /// What each outline load outside a raster, of [`FaceInstance::extents`],
-/// of a varied advance without `HVAR`, or of a vertical origin without
-/// `VORG`, lets out of its face's [`Meter::Raster`] strain, at most what
-/// it adds: 2²³ units, a quarter of [`MAX_WORK`] weighted as a raster
-/// weighs its load, which the heaviest load measured, 283.321 units, keeps
-/// 1,85 times under.
+/// and each read of phantom points, for a varied advance without `HVAR` or
+/// a vertical origin without `VORG`, lets out of its face's
+/// [`Meter::Raster`] strain, at most what it adds: 2²³ units, a quarter of
+/// [`MAX_WORK`] weighted as a raster weighs its load, which the heaviest
+/// load measured, 283.321 units, keeps 1,85 times under.
 const LOAD_DRAIN: u64 = 1 << 23;
 
 /// The most points one glyph's flattening may sample, kept or dropped:
@@ -777,9 +777,10 @@ pub enum Meter {
     /// [`crate::paint::MAX_SIDE`] px per em: its weighted work
     /// ([`RasterWork::weighted`]), letting out [`RasterWork::drain`], or
     /// no more than its work when it draws nothing; and each outline load
-    /// of [`FaceInstance::extents`], a varied advance without `HVAR`, or a
-    /// vertical origin without `VORG`, weighed as a raster's, letting out
-    /// no more than it adds and at most 2²³.
+    /// of [`FaceInstance::extents`] and read of phantom points, for a
+    /// varied advance without `HVAR` or a vertical origin without `VORG`,
+    /// weighed as a raster's load, letting out no more than it adds and at
+    /// most 2²³.
     Raster,
     /// Each colour picture below 1.022 px per em, where its limit
     /// ([`crate::paint::max_work`]) grows with the size: 32 for each pixel
@@ -1125,13 +1126,14 @@ impl FaceInstance {
 
     /// The horizontal advance of `glyph` in font units: `hmtx`'s, plus
     /// `HVAR`'s delta, or else the phantom points' at the instance,
-    /// rounded halves up and clamped to 0, as HarfBuzz rounds and clamps
+    /// rounded halves up, and clamped to 0, as HarfBuzz rounds and clamps
     /// it, and to 65.535 units, or 16 em where that is more; 0 for a glyph
-    /// past `maxp`'s count. The phantom
-    /// points' load goes into the face's [`Meter::Raster`] strain, and a
-    /// hostile face, which loads no outline, gives `hmtx`'s advance. O(1)
-    /// at the default location, else O(r) with `HVAR`, else the glyph's
-    /// outline load.
+    /// past `maxp`'s count. Phantom points that cannot be read give half an
+    /// em, as in HarfBuzz. Their read goes into the face's
+    /// [`Meter::Raster`] strain, and a hostile face, which reads none, gives
+    /// `hmtx`'s advance. O(1) at the default location, else O(r) with `HVAR`
+    /// for a delta set's r regions, O(1) for a glyph whose delta is kept,
+    /// else O(as for [`glyf::phantoms`]).
     pub fn advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
         // As [`Advances::get`] reads it, without building the reader whole
         // for one glyph.
@@ -1150,14 +1152,14 @@ impl FaceInstance {
     /// takes it from: its height over the horizontal baseline, as HarfBuzz
     /// reads it, clamped as [`FaceInstance::metrics`] are. It is `VORG`'s,
     /// plus `VVAR`'s delta for it; or else, in a `glyf` face with `vmtx`,
-    /// the glyph's top
-    /// phantom point at the instance, whose load goes into the face's
-    /// [`Meter::Raster`] strain, 1 em where the load fails or a hostile
-    /// face loads none, and 0 for a glyph past `maxp`'s count. Each is
+    /// the glyph's top phantom point at the instance, whose read goes into
+    /// the face's [`Meter::Raster`] strain, 1 em where it cannot be read or a
+    /// hostile face reads none, and 0 for a glyph past `maxp`'s count. Each is
     /// rounded halves up. `None` for any other face, whose glyphs HarfBuzz
     /// centres on its line by their extents. O(log g + r) with `VORG` for
     /// its g records and a delta set's r regions, plus O(r × a) on the
-    /// instance's first call for a axes; else the glyph's outline load.
+    /// instance's first call for a axes; else O(as for
+    /// [`glyf::phantoms`]).
     pub fn vertical_origin(&self, glyph: u16, scratch: &mut Scratch) -> Option<f32> {
         let face = &self.0.face;
         let origin = if let Some(vorg) = face.bytes(&face.tables.vorg) {
@@ -1168,8 +1170,8 @@ impl FaceInstance {
             0.0
         } else {
             match self.phantoms(glyph, scratch) {
-                Some([_, _, top, _]) => round(top[1]),
-                None => f32::from(face.head.units_per_em),
+                Some(Ok([_, _, top, _])) => round(top[1]),
+                _ => f32::from(face.head.units_per_em),
             }
         };
         let limit = self.limit();
@@ -1211,8 +1213,7 @@ impl FaceInstance {
 
     /// [`FaceInstance::advance`] of `glyph` away from the default
     /// location, from its `hmtx` advance `base` and its face's `HVAR`.
-    /// O(r) with `HVAR`, O(1) for a glyph whose delta is kept, else the
-    /// glyph's outline load.
+    /// O(as for it).
     #[inline(never)]
     fn varied_advance(
         &self,
@@ -1228,16 +1229,18 @@ impl FaceInstance {
             return (base + delta).clamp(0.0, limit);
         }
         match self.phantoms(glyph, scratch) {
-            Some([left, right, ..]) => round(right[0] - left[0]).clamp(0.0, limit),
+            Some(Ok([left, right, ..])) => round(right[0] - left[0]).clamp(0.0, limit),
+            // Half an em, as in HarfBuzz.
+            Some(Err(_)) => f32::from(self.0.face.head.units_per_em / 2),
             None => base,
         }
     }
 
-    /// The phantom points of a `glyf` `glyph` at the instance: its left,
-    /// right, top, and bottom. Their load goes into the face's
-    /// [`Meter::Raster`] strain; `None` where it fails, or for a hostile
-    /// face, which loads none. O(the glyph's outline load).
-    fn phantoms(&self, glyph: u16, scratch: &mut Scratch) -> Option<[Point; 4]> {
+    /// The phantom points of `glyph` at the instance: its left, right,
+    /// top, and bottom. Their read goes into the face's [`Meter::Raster`]
+    /// strain. `None` for a hostile face, which reads none, and one
+    /// without `glyf`. O(as for [`glyf::phantoms`]).
+    fn phantoms(&self, glyph: u16, scratch: &mut Scratch) -> Option<Result<[Point; 4]>> {
         if self.0.face.hostile() {
             return None;
         }
@@ -1246,14 +1249,14 @@ impl FaceInstance {
         let coords = &self.0.coords;
         let phantoms = glyf::phantoms(&source, glyph, coords, &mut scratch.glyf, &mut work);
         self.strain_load(work.spent);
-        phantoms.ok()
+        Some(phantoms)
     }
 
     /// Counts the decoder `work` of an outline load outside a raster, of
-    /// [`FaceInstance::extents`], a varied advance, or a vertical origin,
-    /// into the face's [`Meter::Raster`] strain as a raster weighs its
-    /// load ([`RasterWork::weighted`]), letting out at most what it adds
-    /// and at most [`LOAD_DRAIN`]. O(1).
+    /// [`FaceInstance::extents`], or of a read of phantom points into the
+    /// face's [`Meter::Raster`] strain as a raster weighs its load
+    /// ([`RasterWork::weighted`]), letting out at most what it adds and at
+    /// most [`LOAD_DRAIN`]. O(1).
     fn strain_load(&self, work: u64) {
         let weighted = RasterWork {
             decode: work.min(MAX_WORK),
@@ -2169,12 +2172,17 @@ mod tests {
         fvar.0
     }
 
-    /// A `gvar` for [`wght_fvar`], a `.notdef`, and a square: at 900 it
-    /// moves the square's 4 points and 4 phantom points by `by` along x,
-    /// or y when `vertical`.
+    /// A `gvar` for [`wght_fvar`], a `.notdef`, and a square, which it moves
+    /// as [`moving`] does.
     fn gvar_moving(by: [i16; 8], vertical: bool) -> Vec<u8> {
-        // One tuple, peak 1 on the axis, over all points: deltas as words
-        // on one axis, zero on the other.
+        gvar(&[vec![], moving(by, vertical)])
+    }
+
+    /// A square's `gvar` data of one tuple, peak 1 on the axis, which moves
+    /// its 4 points and 4 phantom points by `by` along x, or y when
+    /// `vertical`.
+    fn moving(by: [i16; 8], vertical: bool) -> Vec<u8> {
+        // Deltas as words on one axis, zero on the other.
         let mut deltas = Bytes::default();
         deltas.u16(1).u16(10).u16(18).u16(0x8000).i16(0x4000);
         if vertical {
@@ -2187,16 +2195,23 @@ mod tests {
         if !vertical {
             deltas.u8(0x87);
         }
+        deltas.0
+    }
+
+    /// A `gvar` of one axis, each glyph's data in turn, each of an even
+    /// length.
+    fn gvar(glyphs: &[Vec<u8>]) -> Vec<u8> {
+        let array_at = 22 + 2 * glyphs.len() as u32;
         let mut gvar = Bytes::default();
-        gvar.u16(1)
-            .u16(0)
-            .u16(1)
-            .u16(0)
-            .u32(26)
-            .u16(2)
-            .u16(0)
-            .u32(26);
-        gvar.u16(0).u16(0).u16(14).bytes(&deltas.0);
+        gvar.u16(1).u16(0).u16(1).u16(0).u32(array_at);
+        gvar.u16(glyphs.len() as u16).u16(0).u32(array_at);
+        let mut end = 0;
+        gvar.u16(0);
+        for glyph in glyphs {
+            end += glyph.len();
+            gvar.u16((end / 2) as u16);
+        }
+        gvar.bytes(&glyphs.concat());
         gvar.0
     }
 
@@ -2263,6 +2278,111 @@ mod tests {
                 .unwrap();
             assert!(drawn.contains(&Command::Line([23_500.0 + longer, 300.0])));
         }
+    }
+
+    #[test]
+    fn varied_advances_of_malformed_glyphs_are_harfbuzz_s() {
+        // Each glyph advances 600 units, and glyph 1's right phantom point
+        // moves 40 at 900.
+        let whole = square();
+        let part = |glyph: u16, flags: u16| composite(&[(glyph, flags, [0, 0], vec![])]);
+        let mut cut_deltas = moving([0, 0, 0, 0, 0, 40, 0, 0], false);
+        cut_deltas[5] = 17;
+        let glyphs = [
+            vec![],
+            // Without its points' flags.
+            whole[..14].to_vec(),
+            // Its metrics glyph 1's, then a glyph past `maxp`'s count.
+            composite(&[(1, 0x0202, [0, 0], vec![]), (99, 0x0002, [0, 0], vec![])]),
+            // Glyph 1's metrics, then a record that is not there.
+            part(1, 0x0222),
+            // The metrics of a glyph past `maxp`'s count.
+            part(99, 0x0202),
+            // Without its contours' ends.
+            whole[..10].to_vec(),
+            // Shorter than its header.
+            whole[..6].to_vec(),
+            // Whole, its tuple's y deltas cut off.
+            whole.clone(),
+            // Whole, its shared point numbers cut off.
+            whole.clone(),
+            // Past the end of `glyf`.
+            whole.clone(),
+        ];
+        let (mut glyf, ..) = tables(&glyphs);
+        glyf.truncate(glyf.len() - 2);
+        let mut hmtx = Bytes::default();
+        for _ in &glyphs {
+            hmtx.u16(600).i16(0);
+        }
+        let mut deltas = vec![vec![]; glyphs.len()];
+        deltas[1] = moving([0, 0, 0, 0, 0, 40, 0, 0], false);
+        deltas[7] = cut_deltas;
+        deltas[8] = vec![0x80, 1, 0, 4];
+        let data = font_with(
+            &glyphs,
+            vec![
+                (b"fvar", wght_fvar()),
+                (b"glyf", glyf),
+                (b"gvar", gvar(&deltas)),
+                (b"hmtx", hmtx.0),
+            ],
+        );
+        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+        let mut scratch = Scratch::default();
+        let varied = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]);
+        for glyph in 1..glyphs.len() as u16 {
+            assert_eq!(varied.extents(glyph, &mut scratch), None, "glyph {glyph}");
+        }
+        // As HarfBuzz 15.2.0 gives them.
+        let mut advances = |instance: &FaceInstance| -> Vec<f32> {
+            (0..glyphs.len() as u16)
+                .map(|glyph| instance.advance(glyph, &mut scratch))
+                .collect()
+        };
+        assert_eq!(
+            advances(&varied),
+            [
+                600.0, 640.0, 640.0, 640.0, 0.0, 500.0, 600.0, 500.0, 600.0, 0.0
+            ]
+        );
+        let default = FaceInstance::new(face, &[]);
+        assert_eq!(advances(&default), [600.0; 10]);
+    }
+
+    #[test]
+    fn metrics_composites_need_their_own_variations() {
+        // Glyphs 2 to 4 take glyph 1's metrics, 40 units wider at 900.
+        // Their own tuple moves nothing; glyph 3's y deltas are cut off,
+        // and glyph 4 claims shared point numbers and has none.
+        let composite = composite(&[(1, 0x0202, [0, 0], vec![])]);
+        let glyphs = [
+            vec![],
+            square(),
+            composite.clone(),
+            composite.clone(),
+            composite,
+        ];
+        let own = |size: u16| {
+            let mut data = Bytes::default();
+            data.u16(1).u16(10).u16(size).u16(0x8000).i16(0x4000);
+            data.u8(0x84).u8(0x84);
+            data.0
+        };
+        let deltas = [
+            vec![],
+            moving([0, 0, 0, 0, 0, 40, 0, 0], false),
+            own(2),
+            own(1),
+            vec![0x80, 1, 0, 4],
+        ];
+        let tables = vec![(b"fvar", wght_fvar()), (b"gvar", gvar(&deltas))];
+        let face = Face::parse(Cow::Owned(font_with(&glyphs, tables)), 0).unwrap();
+        let instance = FaceInstance::new(Arc::new(face), &[(Tag::new(b"wght"), 900.0)]);
+        let mut scratch = Scratch::default();
+        // As HarfBuzz 15.2.0 gives them, half an em for glyph 3.
+        let advances = [1, 2, 3, 4].map(|glyph| instance.advance(glyph, &mut scratch));
+        assert_eq!(advances, [540.0, 540.0, 500.0, 540.0]);
     }
 
     #[test]
@@ -2371,8 +2491,8 @@ mod tests {
         assert_eq!(origins(&face, 400.0), of(1120.0));
         assert_eq!(origins(&face, 650.0), of(1141.0));
         assert_eq!(origins(&face, 900.0), of(1161.0));
-        // A hostile face loads no outline: 1 em, as HarfBuzz gives a glyph
-        // whose load fails.
+        // A hostile face reads none: 1 em, as HarfBuzz gives a glyph whose
+        // phantom points it cannot read.
         face.strain_by(Meter::Raster, MAX_STRAIN + 1, 0);
         assert_eq!(origins(&face, 900.0)[..2], [Some(1000.0); 2]);
         // Without `vmtx` the face has none.
@@ -2386,7 +2506,8 @@ mod tests {
     fn varied_extents_and_advances_strain_their_face_as_outline_loads() {
         // Glyph 1 a contour of 40.000 points, and glyphs 2 to 16 each the
         // glyph before as a component, so loading glyph 16 moves each
-        // point 15 times.
+        // point 15 times. Glyph 17 claims as many points, and 14 tuples
+        // list them all, unmoved.
         let points: Vec<(i16, i16, bool)> = (0..40_000)
             .map(|i| ((i % 1000) as i16, (i / 1000) as i16, true))
             .collect();
@@ -2394,7 +2515,24 @@ mod tests {
         for glyph in 1..16 {
             glyphs.push(composite(&[(glyph, 0x0002, [0, 0], vec![])]));
         }
-        let data = font_with(&glyphs, vec![(b"fvar", wght_fvar())]);
+        let mut claims = Bytes::default();
+        claims.i16(1).bytes(&[0; 8]).u16(39_999).u16(0);
+        glyphs.push(claims.0);
+        let (runs, last) = (40_004 / 64, 40_004 % 64);
+        let mut zeros = vec![0xbf; runs];
+        zeros.push(0x80 | (last - 1) as u8);
+        let mut tuples = Bytes::default();
+        tuples.u16(14).u16(4 + 14 * 6);
+        for _ in 0..14 {
+            tuples.u16(2 * zeros.len() as u16).u16(0x8000).i16(0x4000);
+        }
+        for _ in 0..2 * 14 {
+            tuples.bytes(&zeros);
+        }
+        let mut deltas = vec![vec![]; 17];
+        deltas.push(tuples.0);
+        let tables = vec![(b"fvar", wght_fvar()), (b"gvar", gvar(&deltas))];
+        let data = font_with(&glyphs, tables);
         let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
         let instance = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]);
         let mut scratch = Scratch::default();
@@ -2408,10 +2546,15 @@ mod tests {
         let weighted = 16 * scratch.work();
         assert!(weighted > LOAD_DRAIN);
         assert_eq!(level(), weighted - LOAD_DRAIN);
-        // Its advance's phantom points load it again.
+        // Its advance reads its phantom points alone, which is light.
         assert_eq!(instance.advance(16, &mut scratch), advance);
-        assert!(level() > weighted - LOAD_DRAIN);
-        // A hostile face loads neither: no extents, and hmtx's advance.
+        assert_eq!(level(), weighted - LOAD_DRAIN);
+        // Glyph 17's pass over the deltas of its other points: a visit, 14
+        // axes, and the points of 14 tuples.
+        assert_eq!(instance.advance(17, &mut scratch), advance);
+        let read = 16 * (1 + 14 + 14 * 40_004);
+        assert_eq!(level(), weighted + read - 2 * LOAD_DRAIN);
+        // A hostile face reads neither: no extents, and hmtx's advance.
         face.strain_by(Meter::Raster, MAX_STRAIN, 0);
         let hostile = level();
         assert_eq!(instance.extents(16, &mut scratch), None);

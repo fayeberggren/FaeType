@@ -3,6 +3,8 @@
 //! deltas, with IUP for the points a tuple leaves out, is
 //! `outline::variation`'s.
 
+use std::ops::Range;
+
 use super::var::axis_scalar;
 use super::{Error, Reader, Result, from, slice, u16_at, u32_at};
 
@@ -76,10 +78,9 @@ impl<'a> Gvar<'a> {
         let header = reader.u16()?;
         let serialized = from(data, usize::from(reader.u16()?))?;
         let (shared, next) = if header & SHARED_POINT_NUMBERS != 0 {
-            let (points, end) = Points::read(serialized, 0)?;
-            (Some(points), end)
+            Points::read(serialized, 0)?
         } else {
-            (None, 0)
+            (Points::ALL, 0)
         };
         Ok(Some(Tuples {
             headers: reader,
@@ -103,10 +104,15 @@ pub struct Tuples<'a> {
     /// Where the next tuple's data starts.
     next: usize,
     remaining: u16,
-    shared: Option<Points<'a>>,
+    /// The points of each tuple without its own.
+    pub shared: Points<'a>,
     axes: usize,
     peaks: &'a [u8],
 }
+
+/// Where a list of points holds a glyph's four phantom points: the i-th at
+/// `[i]..[i + 1]`, an empty range when the list leaves it out.
+pub type Places = [usize; 5];
 
 /// Which points a tuple's deltas are for.
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +162,31 @@ impl<'a> Points<'a> {
         self.data.is_none()
     }
 
+    /// How many of a glyph's `count` points are listed.
+    pub fn listed(&self, count: usize) -> usize {
+        if self.all() { count } else { self.count }
+    }
+
+    /// The places in the list of the last four of a glyph's `count` points,
+    /// its phantom points. O(1) for every point, else O(n).
+    pub fn phantoms(&self, count: usize) -> Result<Places> {
+        let first = count - 4;
+        if self.all() {
+            return Ok(std::array::from_fn(|point| first + point));
+        }
+        // The numbers ascend, their steps having no sign.
+        let mut places = [self.count; 5];
+        let (mut place, mut found) = (0, 0);
+        self.each(|point| {
+            while found < places.len() && point >= first + found {
+                places[found] = place;
+                found += 1;
+            }
+            place += 1;
+        })?;
+        Ok(places)
+    }
+
     /// Calls `each` with every point number in turn, each the sum of the
     /// steps so far. O(n).
     pub fn each(&self, mut each: impl FnMut(usize)) -> Result<()> {
@@ -188,6 +219,8 @@ impl<'a> Points<'a> {
 pub struct Tuple<'a> {
     pub scalar: f32,
     pub points: Points<'a>,
+    /// Whether `points` are the tuple's own, not [`Tuples::shared`].
+    pub private: bool,
     /// The packed deltas: x deltas, then y deltas.
     deltas: &'a [u8],
 }
@@ -197,26 +230,65 @@ impl Tuple<'_> {
     /// O(count).
     pub fn deltas(&self, count: usize, x: &mut Vec<i32>, y: &mut Vec<i32>) -> Result<()> {
         let mut reader = Reader::new(self.deltas);
-        unpack(&mut reader, count, x)?;
-        unpack(&mut reader, count, y)
+        for axis in [x, y] {
+            axis.clear();
+            unpack(&mut reader, count, 0..count, |_, delta| axis.push(delta))?;
+        }
+        Ok(())
+    }
+
+    /// The scaled deltas of the phantom points at `places` among `listed`
+    /// points, the others' passed over run by run; 0 for a point the tuple
+    /// leaves out. O(r + k) for r runs of deltas and k deltas at `places`.
+    pub fn phantoms(&self, listed: usize, places: Places) -> Result<[[f32; 2]; 4]> {
+        let mut deltas = [[0.0; 4]; 2];
+        let mut reader = Reader::new(self.deltas);
+        for axis in &mut deltas {
+            let mut point = 0;
+            unpack(&mut reader, listed, places[0]..places[4], |place, delta| {
+                while place >= places[point + 1] {
+                    point += 1;
+                }
+                axis[point] += delta as f32 * self.scalar;
+            })?;
+        }
+        let [x, y] = deltas;
+        Ok(std::array::from_fn(|point| [x[point], y[point]]))
     }
 }
 
-/// Unpacks `count` packed deltas from `reader` into `out`, which it
-/// clears: runs of zeros, bytes, words, or longs. O(count).
-pub fn unpack(reader: &mut Reader, count: usize, out: &mut Vec<i32>) -> Result<()> {
-    out.clear();
-    while out.len() < count {
+/// Reads `count` packed deltas from `reader`, in runs of zeros, bytes,
+/// words, or longs, and calls `each` with the place and value of those at
+/// places `kept`, passing over the rest of each run at once. O(r + k) for r
+/// runs and k deltas kept.
+fn unpack(
+    reader: &mut Reader,
+    count: usize,
+    kept: Range<usize>,
+    mut each: impl FnMut(usize, i32),
+) -> Result<()> {
+    let mut at = 0;
+    while at < count {
         let control = reader.u8()?;
-        let run = (usize::from(control & 0x3f) + 1).min(count - out.len());
-        for _ in 0..run {
-            out.push(match control & 0xc0 {
-                0x80 => 0,
-                0x40 => i32::from(reader.i16()?),
-                0xc0 => reader.i32()?,
-                _ => i32::from(reader.i8()?),
-            });
+        let end = (at + usize::from(control & 0x3f) + 1).min(count);
+        let size = match control & 0xc0 {
+            0x80 => 0,
+            0x40 => 2,
+            0xc0 => 4,
+            _ => 1,
+        };
+        let run = reader.bytes((end - at) * size)?;
+        let places = kept.start.clamp(at, end)..kept.end.min(end);
+        let run = &run[(places.start - at) * size..];
+        match size {
+            0 => places.for_each(|place| each(place, 0)),
+            1 => (places.zip(run)).for_each(|(place, &byte)| each(place, i32::from(byte as i8))),
+            2 => (places.zip(run.as_chunks().0))
+                .for_each(|(place, &word)| each(place, i32::from(i16::from_be_bytes(word)))),
+            _ => (places.zip(run.as_chunks().0))
+                .for_each(|(place, &long)| each(place, i32::from_be_bytes(long))),
         }
+        at = end;
     }
     Ok(())
 }
@@ -234,12 +306,6 @@ impl<'a> Tuples<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.remaining == 0
-    }
-
-    /// The points of the shared point numbers, decoded with the tuples; 0
-    /// without them.
-    pub fn shared_points(&self) -> usize {
-        self.shared.map_or(0, |points| points.count)
     }
 
     /// The next tuple and its scalar at normalized `coords`, passing over
@@ -283,14 +349,16 @@ impl<'a> Tuples<'a> {
             if scalar == 0.0 {
                 continue;
             }
-            let (points, deltas_at) = if index & PRIVATE_POINT_NUMBERS != 0 {
+            let private = index & PRIVATE_POINT_NUMBERS != 0;
+            let (points, deltas_at) = if private {
                 Points::read(tuple, 0)?
             } else {
-                (self.shared.unwrap_or(Points::ALL), 0)
+                (self.shared, 0)
             };
             return Ok(Some(Tuple {
                 scalar,
                 points,
+                private,
                 deltas: from(tuple, deltas_at)?,
             }));
         }
@@ -310,10 +378,27 @@ mod tests {
             0x40, 0x01, 0x00, // one word: 256
             0xc0, 0x00, 0x01, 0x00, 0x00, // one long: 65.536
         ];
-        let mut out = Vec::new();
-        unpack(&mut Reader::new(&packed), 7, &mut out).unwrap();
-        assert_eq!(out, [5, -5, 0, 0, 0, 256, 65536]);
-        assert!(unpack(&mut Reader::new(&packed[..4]), 7, &mut out).is_err());
+        let unpacked = |bytes, kept| {
+            let mut out = Vec::new();
+            let each = |place, delta| out.push((place, delta));
+            unpack(&mut Reader::new(bytes), 7, kept, each).map(|()| out)
+        };
+        let deltas = [
+            (0, 5),
+            (1, -5),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (5, 256),
+            (6, 65536),
+        ];
+        for from in 0..=7 {
+            for to in from..=7 {
+                assert_eq!(unpacked(&packed, from..to).unwrap(), deltas[from..to]);
+            }
+        }
+        assert!(unpacked(&packed[..4], 0..7).is_err());
+        assert!(unpacked(&packed[..packed.len() - 1], 0..1).is_err());
     }
 
     #[test]

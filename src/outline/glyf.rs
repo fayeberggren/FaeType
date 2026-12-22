@@ -19,7 +19,8 @@
 //! HarfBuzz takes a composite's number past its points for one of the
 //! component's, and FreeType refuses the glyph. A component naming a glyph
 //! already on its path is skipped, as HarfBuzz's decycler skips it.
-//! `USE_MY_METRICS` gives the composite the component's phantom points. The
+//! `USE_MY_METRICS` gives the composite the component's phantom points,
+//! which metrics read without the outline ([`phantoms`]). The
 //! outline is drawn moved so its left phantom point lies at x = 0, as
 //! HarfBuzz draws it, which places a glyph whose `hmtx` bearing differs
 //! from its x minimum, or whose deltas move that point, at its bearing.
@@ -36,7 +37,7 @@ use super::super::tables::glyf::{
 };
 use super::super::tables::gvar::Gvar;
 use super::super::tables::metrics::Metrics;
-use super::super::tables::{Error, Reader, Result, TRUNCATED};
+use super::super::tables::{Error, Reader, Result, TRUNCATED, u16_at};
 use super::variation::{self, Deltas};
 use super::{Command, FlattenMap, FlattenPen, Info, Kind, Mapping, Pen, Point, Sink, Work};
 
@@ -111,6 +112,44 @@ struct Component {
     /// The offset, or the two point numbers of a point-matched component.
     args: [i32; 2],
     matrix: [f32; 4],
+}
+
+impl Component {
+    /// Reads the next record of a composite. O(1).
+    #[inline(always)]
+    fn read(reader: &mut Reader) -> Result<Component> {
+        let flags = reader.u16()?;
+        let glyph = reader.u16()?;
+        let xy = flags & ARGS_ARE_XY_VALUES != 0;
+        let args = if flags & ARG_1_AND_2_ARE_WORDS != 0 {
+            if xy {
+                [i32::from(reader.i16()?), i32::from(reader.i16()?)]
+            } else {
+                [i32::from(reader.u16()?), i32::from(reader.u16()?)]
+            }
+        } else if xy {
+            [i32::from(reader.i8()?), i32::from(reader.i8()?)]
+        } else {
+            [i32::from(reader.u8()?), i32::from(reader.u8()?)]
+        };
+        let mut f2dot14 = || -> Result<f32> { Ok(f32::from(reader.i16()?) / 16384.0) };
+        let matrix = if flags & WE_HAVE_A_SCALE != 0 {
+            let scale = f2dot14()?;
+            [scale, 0.0, 0.0, scale]
+        } else if flags & WE_HAVE_AN_X_AND_Y_SCALE != 0 {
+            [f2dot14()?, 0.0, 0.0, f2dot14()?]
+        } else if flags & WE_HAVE_A_TWO_BY_TWO != 0 {
+            [f2dot14()?, f2dot14()?, f2dot14()?, f2dot14()?]
+        } else {
+            [1.0, 0.0, 0.0, 1.0]
+        };
+        Ok(Component {
+            flags,
+            glyph,
+            args,
+            matrix,
+        })
+    }
 }
 
 /// What a load counts against the limits.
@@ -349,23 +388,94 @@ fn load_complex(
 }
 
 /// The phantom points of `glyph` at `coords`, whose first two give its
-/// horizontal advance and the last two its vertical one, loaded within
-/// `work`'s limit, which its spending joins. O(min(w, limit)) for its w
-/// work units.
+/// horizontal advance and the last two its vertical one, read without its
+/// outline: those of the glyph that its last `USE_MY_METRICS` component
+/// leads to, component by component, moved by that glyph's deltas for them
+/// alone. They are the outline's own, and as in HarfBuzz a glyph whose
+/// outline is malformed elsewhere has them too, but not one with malformed
+/// variations on the way. One outside `glyf` has them at 0, one too short
+/// for its header counts as empty, and a component record cut short ends
+/// its list. The work joins `work`'s, and the read fails once that passes
+/// its limit. O(min(c + g, limit)) for the c component records and glyphs
+/// on the way and g units of their `gvar` work.
 pub fn phantoms(
     source: &Source,
-    glyph: u16,
+    mut glyph: u16,
     coords: &[i32],
     scratch: &mut Scratch,
     work: &mut Work,
 ) -> Result<[Point; 4]> {
-    scratch.points.clear();
-    scratch.ends.clear();
-    scratch.path.clear();
-    let mut budget = Budget::new(*work);
-    let loaded = load_glyph(source, glyph, coords, 0, scratch, &mut budget);
-    *work = budget.work;
-    loaded
+    let path = &mut scratch.path;
+    path.clear();
+    loop {
+        work.charge(1)?;
+        let range = source.loca.range(glyph).ok();
+        if range.is_none_or(|range| source.glyf.get(range).is_none()) {
+            return Ok([[0.0; 2]; 4]);
+        }
+        let data = glyf::glyph(source.glyf, &source.loca, glyph).unwrap_or(None);
+        let (count, metrics) = match data {
+            None => (0, None),
+            Some(data) if data.contours >= 0 => (point_count(&data)?, None),
+            Some(data) => {
+                if path.len() == MAX_DEPTH as usize {
+                    return Err(Error::Limit("composite depth"));
+                }
+                path.push(glyph);
+                metrics_component(&data, path, work)?
+            }
+        };
+        let [x_min, _, _, y_max] = data.map_or([0; 4], |data| data.bounds).map(f32::from);
+        let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
+        if let Some(gvar) = source.gvar.filter(|_| varies(source, coords)) {
+            variation::move_phantoms(&gvar, glyph, coords, count + 4, &mut phantoms, work)?;
+        }
+        let Some(component) = metrics else {
+            return Ok(phantoms);
+        };
+        glyph = component;
+    }
+}
+
+/// The points of the simple glyph `data`, from its last contour's end;
+/// fails where the ends or the instructions' length are cut short, or fewer
+/// points than contours end there, as in HarfBuzz. O(1).
+fn point_count(data: &glyf::Glyph) -> Result<usize> {
+    let contours = data.contours as usize;
+    let Some(last) = contours.checked_sub(1) else {
+        return Ok(0);
+    };
+    let ends = data.body.get(..2 * contours + 2).ok_or(TRUNCATED)?;
+    let count = usize::from(u16_at(ends, 2 * last)?) + 1;
+    if count < contours {
+        return Err(Error::Malformed("contour ends out of order"));
+    }
+    Ok(count)
+}
+
+/// The number of component records in the composite `data`, and the glyph
+/// of the last with `USE_MY_METRICS` that is not on `path`. O(c × d) for c
+/// records and the d ≤ [`MAX_DEPTH`] glyphs on the path.
+fn metrics_component(
+    data: &glyf::Glyph,
+    path: &[u16],
+    work: &mut Work,
+) -> Result<(usize, Option<u16>)> {
+    let mut reader = Reader::new(data.body);
+    let (mut count, mut metrics) = (0, None);
+    loop {
+        work.charge(1)?;
+        let Ok(Component { flags, glyph, .. }) = Component::read(&mut reader) else {
+            return Ok((count, metrics));
+        };
+        count += 1;
+        if flags & USE_MY_METRICS != 0 && !path.contains(&glyph) {
+            metrics = Some(glyph);
+        }
+        if flags & MORE_COMPONENTS == 0 {
+            return Ok((count, metrics));
+        }
+    }
 }
 
 /// The default phantom points of `glyph`, whose x min is `x_min` and y max
@@ -528,47 +638,12 @@ fn load_data(
     let mut reader = Reader::new(data.body);
     loop {
         budget.work.charge(1)?;
-        let flags = reader.u16()?;
-        let component_glyph = reader.u16()?;
-        let xy = flags & ARGS_ARE_XY_VALUES != 0;
-        let args = if flags & ARG_1_AND_2_ARE_WORDS != 0 {
-            if xy {
-                [i32::from(reader.i16()?), i32::from(reader.i16()?)]
-            } else {
-                [i32::from(reader.u16()?), i32::from(reader.u16()?)]
-            }
-        } else if xy {
-            [i32::from(reader.i8()?), i32::from(reader.i8()?)]
-        } else {
-            [i32::from(reader.u8()?), i32::from(reader.u8()?)]
-        };
-        let f2dot14 =
-            |reader: &mut Reader| -> Result<f32> { Ok(f32::from(reader.i16()?) / 16384.0) };
-        let matrix = if flags & WE_HAVE_A_SCALE != 0 {
-            let scale = f2dot14(&mut reader)?;
-            [scale, 0.0, 0.0, scale]
-        } else if flags & WE_HAVE_AN_X_AND_Y_SCALE != 0 {
-            [f2dot14(&mut reader)?, 0.0, 0.0, f2dot14(&mut reader)?]
-        } else if flags & WE_HAVE_A_TWO_BY_TWO != 0 {
-            [
-                f2dot14(&mut reader)?,
-                f2dot14(&mut reader)?,
-                f2dot14(&mut reader)?,
-                f2dot14(&mut reader)?,
-            ]
-        } else {
-            [1.0, 0.0, 0.0, 1.0]
-        };
+        let component = Component::read(&mut reader)?;
         if components.len() == MAX_COMPONENTS {
             return Err(Error::Limit("components of a composite"));
         }
-        components.push(Component {
-            flags,
-            glyph: component_glyph,
-            args,
-            matrix,
-        });
-        if flags & MORE_COMPONENTS == 0 {
+        components.push(component);
+        if component.flags & MORE_COMPONENTS == 0 {
             break;
         }
     }
