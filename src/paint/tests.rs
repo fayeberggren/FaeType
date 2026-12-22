@@ -1876,3 +1876,95 @@ fn a_filtered_group_leaves_what_lies_past_its_region() {
         }
     }
 }
+
+#[test]
+fn a_filter_region_too_large_to_run_whole_draws_as_a_whole_one() {
+    // 300² pixels are more than 4 × 24² and less than 4 × 4.096².
+    let region = [-140, -150, 160, 150];
+    for filter in filters(region) {
+        assert!(!filter::runs_whole(region, 24.0) && filter::runs_whole(region, SIZE));
+        for (x, y) in [(8.0, 9.0), (-7.5, 3.0), (19.25, 21.0)] {
+            let ops = filtered(filter.clone(), x, y);
+            let cut = execute(&ops, area(24, 24), Space::Srgb, 24.0).unwrap();
+            let whole = execute(&ops, area(24, 24), Space::Srgb, SIZE).unwrap();
+            assert!(
+                (cut.pixels.iter().zip(&whole.pixels)).all(|(a, b)| a.abs_diff(*b) <= 1),
+                "{:?} at {x}, {y}",
+                filter.primitives
+            );
+        }
+    }
+    // One over 4.096 px a side draws, whatever its size.
+    let far = 1 << 24;
+    let filter = filters([-far, -far, far, far]).swap_remove(0);
+    let near = filters(region).swap_remove(0);
+    let draw = |filter| execute(&filtered(filter, 8.0, 9.0), area(24, 24), Space::Srgb, 24.0);
+    assert_eq!(draw(filter), draw(near));
+}
+
+#[test]
+fn a_cut_recursive_blur_keeps_every_alpha_a_later_primitive_can_show() {
+    use filter::{Input, Kind};
+    // Opaque wherever it is, a pixel keeps its colour however faint its
+    // alpha: 70 to 94 px from the square, past where an `f32` holds one.
+    let mut opaque = [0.0; 20];
+    (opaque[0], opaque[6], opaque[12], opaque[19]) = (1.0, 1.0, 1.0, 1.0);
+    let region = [-140, -150, 160, 150];
+    for sigma in [[1.8, 1.8], [1.999, 0.7], [1.999, 0.0]] {
+        let kinds = [
+            Kind::Blur {
+                input: Input::Source,
+                sigma,
+            },
+            Kind::ColorMatrix {
+                input: Input::Result(0),
+                matrix: opaque,
+            },
+        ];
+        let mut group = Group::new(Mode::SourceOver);
+        group.filter = Some(Arc::new(Filter {
+            region,
+            primitives: kinds
+                .map(|kind| filter::Primitive {
+                    kind,
+                    subregion: region,
+                    space: Space::Srgb,
+                })
+                .to_vec(),
+        }));
+        let square = Op::Fill {
+            shape: Some(rectangle(-130.0, -45.5, -70.0, 14.5)),
+            paint: Paint::Solid([0.1, 0.5, 1.0, 1.0]),
+        };
+        let ops = [Op::Push(group), square, Op::Pop];
+        let draw = |size| execute(&ops, area(24, 24), Space::Srgb, size).unwrap();
+        let (cut, whole) = (draw(24.0), draw(SIZE));
+        assert!(cut == whole, "σ {sigma:?}");
+        let lit = |p: &[u8]| p[2] != 0;
+        assert!(whole.pixels.chunks(4).any(lit) && !whole.pixels.chunks(4).all(lit));
+    }
+}
+
+#[test]
+fn a_filter_runs_whole_only_where_its_images_fit_the_memory() {
+    let square = |side| filter::runs_whole([0, 0, side, side], SIZE);
+    assert!(square(915) && !square(916));
+    // Whole, the 2.040² pixels around a page of 1.700 would take 20 times
+    // 16 MiB; one of its quarters draws.
+    let mut filter = square_filter(
+        1870,
+        vec![filter::Kind::Blur {
+            input: filter::Input::Source,
+            sigma: [1.5, 1.5],
+        }],
+    );
+    filter.region = [-170, -170, 1870, 1870];
+    let mut group = Group::new(Mode::SourceOver);
+    group.filter = Some(Arc::new(filter));
+    let page = Op::Fill {
+        shape: Some(rectangle(0.0, 0.0, 1700.0, 1700.0)),
+        paint: Paint::Solid([1.0; 4]),
+    };
+    let ops = [Op::Push(group), page, Op::Pop];
+    assert!(work(&ops, area(1024, 1024), Space::Srgb, 1024.0, 0).is_ok());
+}

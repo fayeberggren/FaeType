@@ -1233,6 +1233,122 @@ fn runs_filters() {
     assert_eq!(at(&p, 5, 5)[3], 255);
 }
 
+/// Whether two pictures of one size are alike but for one step a channel,
+/// the most a blur's sums starting elsewhere round to.
+fn alike(a: &Picture, b: &Picture) -> bool {
+    (a.width, a.height) == (b.width, b.height)
+        && (a.pixels.iter().zip(&b.pixels)).all(|(a, b)| a.abs_diff(*b) <= 1)
+}
+
+#[test]
+fn draws_what_shows_of_a_filter_region_of_any_size() {
+    // Its result has a sharp edge without the blur.
+    let filter = |region: [i32; 4], sigma: f64| {
+        let [x, y, width, height] = region;
+        format!(
+            r#"<filter id="f" filterUnits="userSpaceOnUse" x="{x}" y="{y}"
+                 width="{width}" height="{height}">
+                 <feOffset dx="3" dy="-2"/><feGaussianBlur stdDeviation="{sigma}"/></filter>"#
+        )
+    };
+    let rect = r##"<rect x="6" y="7" width="9" height="14" fill="#08f" filter="url(#f)"/>"##;
+    // Parts of four tiles, each of which shows its own of the images.
+    let parts = |around: &str| {
+        let images = [[1, -6], [42, -5], [0, 40], [43, 41]]
+            .map(|[x, y]| format!(r#"<g transform="translate({x} {y}) rotate(10)">{rect}</g>"#));
+        format!(
+            r#"<filter id="wide" filterUnits="userSpaceOnUse" x="-90" y="-90" width="240"
+                 height="240"><feOffset dx="1"/></filter>
+               <pattern id="p" patternUnits="userSpaceOnUse" x="10" y="12" width="60"
+                 height="60"><g {around}>{}</g></pattern>
+               <rect width="20" height="20" fill="url(#p)"/>"#,
+            images.concat()
+        )
+    };
+    let bodies = [
+        rect.to_owned(),
+        format!(r#"<g transform="rotate(30 10 10)">{rect}</g>"#),
+        format!(r#"<g transform="translate(20 1) scale(-1 1)">{rect}</g>"#),
+        format!(r#"<g transform="skewX(20)">{rect}</g>"#),
+        format!(r#"<g filter="url(#f)"><g transform="rotate(-20 9 9)">{rect}</g></g>"#),
+        // Drawn left of the picture, and moved into it.
+        format!(
+            r#"<filter id="right" filterUnits="userSpaceOnUse" x="-60" y="-20" width="90"
+                 height="60"><feOffset dx="30"/></filter>
+               <g filter="url(#right)"><g transform="translate(-30) rotate(20 9 9)">{rect}</g></g>"#
+        ),
+        format!(
+            r#"<pattern id="p" patternUnits="userSpaceOnUse" width="16" height="18">
+                 <g transform="rotate(10)">{rect}</g></pattern>
+               <rect width="20" height="20" fill="url(#p)"/>"#
+        ),
+        parts(""),
+        parts(r#"filter="url(#wide)""#),
+    ];
+    for (body, sigma) in bodies.iter().flat_map(|body| [(body, 0.0), (body, 2.5)]) {
+        // At most 4 × 20² pixels, holding all that the filter paints.
+        let near = draw(&doc(&(filter([-9, -9, 37, 37], sigma) + body)), 20, 20);
+        assert!(near.pixels.iter().any(|&v| v != 0));
+        for far in [[-140, -150, 300, 300], [-9_000_000, -9, 18_000_000, 40]] {
+            let drawn = draw(&doc(&(filter(far, sigma) + body)), 20, 20);
+            assert!(alike(&drawn, &near), "σ {sigma}, {body} in {far:?}");
+        }
+    }
+    // A turned image holds the pixels its content paints, not all that the
+    // picture shows of its region: here 2.899² each, two past the memory.
+    let turned = format!(r#"<g transform="rotate(45) translate(0 -14)">{rect}</g>"#);
+    let page = doc(&(filter([-9000, -9000, 18000, 18000], 2.5) + &turned.repeat(2)));
+    let document = SvgDocument::parse(page.as_bytes(), &Limits::DEFAULT).unwrap();
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: 4096,
+        height: 4,
+    };
+    let drawn = document
+        .render(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], area)
+        .unwrap();
+    assert!(drawn.pixels.iter().any(|&v| v != 0));
+}
+
+#[test]
+fn draws_a_part_of_a_filtered_picture_as_the_whole_shows_it() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+        <filter id="f"><feGaussianBlur stdDeviation="4"/></filter>
+        <circle cx="100" cy="90" r="80" fill="#08f" filter="url(#f)"/>
+        <g transform="rotate(20 100 100)"><rect x="60" y="20" width="60" height="130" fill="#f60"
+          filter="url(#f)"/></g>
+        <filter id="g" filterUnits="userSpaceOnUse" x="-100" y="-100" width="300" height="300">
+          <feGaussianBlur stdDeviation="2"/></filter>
+        <pattern id="p" patternUnits="userSpaceOnUse" width="25" height="25">
+          <rect x="6" y="5" width="12" height="12" fill="#0a0" filter="url(#g)"
+            transform="rotate(5)"/></pattern>
+        <rect y="140" width="200" height="60" fill="url(#p)"/></svg>"##;
+    let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
+    let whole = draw(svg, 200, 200);
+    let (width, height) = (20, 30);
+    for (x, y) in [(0, 0), (40, 25), (110, 60), (130, 150), (180, 170)] {
+        let part = Raster {
+            x,
+            y,
+            width,
+            height,
+        };
+        let part = document.render(&crate::paint::IDENTITY, part).unwrap();
+        let mut pixels = Vec::new();
+        for row in 0..height {
+            let from = 4 * ((y as u32 + row) * 200 + x as u32) as usize;
+            pixels.extend_from_slice(&whole.pixels[from..from + 4 * width as usize]);
+        }
+        let shown = Picture {
+            width,
+            height,
+            pixels,
+        };
+        assert!(alike(&part, &shown), "at {x}, {y}");
+    }
+}
+
 #[test]
 fn box_blur_sizes_follow_resvg() {
     // σ = 2: ⌊√(48/5) + 1⌋ = 4, odd 3; m = round((48 − 45 − 60 − 15) /
@@ -1515,12 +1631,6 @@ fn rejects_documents_over_the_limits() {
         Err(Error::Limit("path segments drawn"))
     );
     assert!(SvgDocument::parse(doc(&body).as_bytes(), &Limits::DEFAULT).is_ok());
-    // A filter region over 4 × the picture's area abandons the picture.
-    let svg = doc(
-        r#"<filter id="f" filterUnits="userSpaceOnUse" x="-100" y="-100" width="300" height="300">
-             <feFlood/></filter><rect width="1" height="1" filter="url(#f)"/>"#,
-    );
-    assert_eq!(try_draw(&svg, 20, 20), Err(Error::Limit("filter region")));
     // Not an SVG root, or not UTF-8.
     assert_eq!(
         SvgDocument::parse(b"<svg/>", &Limits::DEFAULT),
@@ -1553,7 +1663,6 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             &context,
             root,
             &crate::paint::IDENTITY,
-            400.0,
             size,
             false,
         );

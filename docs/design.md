@@ -1866,7 +1866,7 @@ work fits it:
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
 | Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,6 | 8,5 | 10,2 |
-| SVG picture | 274,9 | 158,7 | 53,7 | 22,6 | 15,2 | 28,9 | 9,9 |
+| SVG picture | 90,3 | 53,0 | 28,2 | 16,9 | 15,3 | 28,9 | 9,9 |
 
 | Row | What was drawn |
 |---|---|
@@ -1885,8 +1885,8 @@ work fits it:
   stroke around the whole picture counts the cells of the tiles its sides
   cross, 9.344.352 at 4.096 px. Its bands would resolve every cell of its
   bounds, 266.379.648. Against the picture's 2³⁰ there, its margin is 114,9.
-- **Pictures** that the 64 MiB layer memory abandons, all but one of them past
-  1.024 px, are not measured.
+- **Pictures** that the 64 MiB layer memory abandons, all of them past 1.024 px,
+  are not measured.
 
 ### GPU executor
 
@@ -2479,6 +2479,24 @@ transparent past them, so the picture is the one that layers over all of it
 would give. A layer takes its memory with the first operation that draws into it
 and frees it with its composite.
 
+**Filter regions** may have any size. A filter runs over its whole region up to
+4 s² pixels, 838.860 pixels, and 4.096 px a side. A larger region is cut to the
+part that the picture's pixels come from: those pixels, moved by the filter's
+offsets and widened by the reach of its blurs. This part too is at most 4.096 px
+a side. A cut filter gives what the whole one would, but for rounding:
+
+- The coverage of an edge that crosses the cut may round to another step.
+- The `f64` sums of a blur may differ in their last bits. For a recursive blur
+  the cut leaves out nothing that an `f32` of its result could show.
+- A later primitive that divides by the alpha, such as a colour matrix, can turn
+  either into another colour, in pixels that are all but transparent before it.
+
+**A part of a picture**, such as a tile, has the limits of its own size, so that
+the parts together stay within a fixed multiple of the whole's work. Wide blurs
+read far around a small part, which can then pass its limit where the whole
+picture draws. With blurs of σ 31, 61, and 92 px merged in a picture of
+1.024 px, 52 of its 256 tiles of 64 px do, and none of its tiles of 128 px.
+
 **Pixel operations** count the parts below, a fill's coverage before it
 rasterises:
 
@@ -2712,7 +2730,8 @@ read as transparent.
   | Below 0,05 on an axis | 0 on that axis |
   | Negative | Disabled |
 
-- Offsets are whole device pixels, and regions round as resvg rounds them.
+- Offsets are whole device pixels, and regions round as resvg rounds them. A
+  region may have any size ([Limits of a picture](#limits-of-a-picture)).
 - Under a rotation or skew, filters run in the space that the transform's
   column lengths scale to, and the result draws as an image.
 
@@ -2722,7 +2741,6 @@ read as transparent.
 | Elements | 100.000 in the document. Also 100.000 drawn after references expand: each element counts each time it is drawn, with gradient stops and filter primitives |
 | Compiled picture | 64 MiB of ops, outlines, and stops |
 | Nesting | 256, drawn within a 2 MiB thread's stack even unoptimised |
-| Filter region | 4 × the viewport area |
 | Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count. Each command that a shape draws counts: a path's own, each arc's cubics among them, 18 for a circle or ellipse, and 22 for a rect |
 | Entities | Nested at most 8 deep, their expanded text at most the input size. The five predefined entities, character references, and the general entities that a document defines itself apply. Illustrator writes the last for its namespaces. External entities are never fetched |
 

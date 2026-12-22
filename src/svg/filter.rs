@@ -16,7 +16,6 @@
 //! result, or SourceGraphic for the first primitive. BackgroundImage,
 //! BackgroundAlpha, FillPaint, and StrokePaint read as transparent, and a
 //! primitive this renderer does not implement passes its input through.
-//! A region over 4 × the picture's area abandons the picture.
 
 use std::sync::Arc;
 
@@ -131,10 +130,6 @@ impl Compiler<'_> {
         }
         let m = state.transform;
         let device = pixels(region, &m);
-        let area = f64::from(device[2] - device[0]) * f64::from(device[3] - device[1]);
-        if area > 4.0 * self.viewport_area {
-            return Err(Error::Limit("filter region"));
-        }
         // Lengths in primitive units: user units, or fractions of the box.
         let (scale_x, scale_y) = match units {
             Some(b) if object_primitives => (b[0], b[3]),

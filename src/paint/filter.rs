@@ -30,6 +30,16 @@
 //! region would, and a recursive blur's run over the whole region along
 //! each axis they blur.
 //!
+//! A region too large to run whole (`runs_whole`) is cut to the part the
+//! pixels used come from: those, moved by the offsets and widened by the
+//! blurs that lead to them, and each blur's passes run only over the pixels
+//! that far around those it gives. The result differs from the whole
+//! region's by rounding alone: the coverage of edges crossing the cut, the
+//! last bits of a blur's `f64` sums. A primitive that divides by the alpha,
+//! as a colour matrix does, or cuts it off can make that visible in pixels
+//! a box blur leaves all but transparent, where its sums over other pixels
+//! round to another alpha, or to none.
+//!
 //! Each primitive charges its result's pixels once for the result and once
 //! for each input, and a blur those its passes run over 10 times for boxes
 //! and 16 times for recursive passes, against the picture's work limit; and
@@ -38,7 +48,9 @@
 
 use super::blend::{self, Mode};
 use super::plane::Plane;
-use super::{Bounds, Color, Error, Executor, Pixel, Space, fraction, premultiply, window};
+use super::{
+    Bounds, Color, Error, Executor, MAX_SIDE, MEMORY, Pixel, Space, fraction, premultiply, window,
+};
 use crate::image::color::{srgb_decode, srgb_encode};
 
 /// A filter in device pixels.
@@ -123,6 +135,11 @@ pub enum Kind {
     Transparent,
 }
 
+/// The most pixels a region that runs whole has: 838.860, of which five
+/// images fit [`MEMORY`], as a primitive of two inputs takes beside the
+/// source and a result kept for later.
+const WHOLE: u64 = MEMORY / (5 * size_of::<Pixel>() as u64);
+
 /// The pixels from `x0` to `x1` and `y0` to `y1`. O(1).
 fn spanning([x0, x1]: [i32; 2], [y0, y1]: [i32; 2]) -> Bounds {
     Bounds::new([x0, y0, x1, y1])
@@ -152,74 +169,66 @@ impl Blur {
         }
     }
 
-    /// How far along each axis it carries a value, `None` across the whole
-    /// frame. O(1).
-    fn spread(&self) -> [Option<i32>; 2] {
+    /// How far along each axis the pixels lie that give a pixel its value,
+    /// and that one gives theirs: past it a box blur's result is 0, and a
+    /// recursive blur's rounds to 0 ([`tail`]). O(1).
+    fn reach(&self) -> [i32; 2] {
         match self {
-            Blur::None => [Some(0); 2],
+            Blur::None => [0; 2],
             Blur::Boxes(radii) => radii.map(|radii| {
                 let sum: usize = radii.iter().sum();
-                Some(i32::try_from(sum).unwrap_or(i32::MAX))
+                i32::try_from(sum).unwrap_or(i32::MAX)
             }),
-            Blur::Recursive(sigma) => sigma.map(|s| (s == 0.0).then_some(0)),
+            Blur::Recursive(sigma) => sigma.map(tail),
         }
     }
 
-    /// The pixels it may paint of an input that paints `ink`. O(1).
-    fn ink(&self, ink: Bounds, frame: Bounds) -> Bounds {
-        let [x, y] = self.spread();
-        let axis = |spread: Option<i32>, [from, to]: [i32; 2], whole: [i32; 2]| match spread {
-            Some(r) => [from.saturating_sub(r), to.saturating_add(r)],
-            None => whole,
-        };
+    /// The pixels it may paint of an input that paints `ink`, which are
+    /// also those of its input that `ink` of its result comes from. O(1).
+    fn around(&self, ink: Bounds) -> Bounds {
+        let [x, y] = self.reach();
         if ink.is_empty() {
             return Bounds::EMPTY;
         }
         spanning(
-            axis(x, [ink.x0, ink.x1], [frame.x0, frame.x1]),
-            axis(y, [ink.y0, ink.y1], [frame.y0, frame.y1]),
+            [ink.x0.saturating_sub(x), ink.x1.saturating_add(x)],
+            [ink.y0.saturating_sub(y), ink.y1.saturating_add(y)],
         )
     }
 
-    /// The pixels of its input that `target`'s come from: along an axis it
-    /// blurs, every one before them too, as its running sums start with the
-    /// line and round by what they passed. O(1).
-    fn reads(&self, target: Bounds) -> Bounds {
-        let [x, y] = self.spread();
-        let axis = |spread: Option<i32>, [from, to]: [i32; 2]| match spread {
-            Some(0) => [from, to],
-            Some(r) => [i32::MIN, to.saturating_add(r)],
-            None => [i32::MIN, i32::MAX],
+    /// The pixels of its input that `target`'s come from bit for bit: along
+    /// an axis it blurs, those before them too for boxes, whose running
+    /// sums start with the line and round by what they passed, and the
+    /// whole line for recursive passes. O(1).
+    fn lines(&self, target: Bounds) -> Bounds {
+        let around = self.around(target);
+        let [x, y] = self.reach();
+        let axis = |reach: i32, [from, to]: [i32; 2]| match self {
+            _ if reach == 0 => [from, to],
+            Blur::Recursive(_) => [i32::MIN, i32::MAX],
+            _ => [i32::MIN, to],
         };
         if target.is_empty() {
             return Bounds::EMPTY;
         }
         spanning(
-            axis(x, [target.x0, target.x1]),
-            axis(y, [target.y0, target.y1]),
+            axis(x, [around.x0, around.x1]),
+            axis(y, [around.y0, around.y1]),
         )
     }
 
     /// The pixels its passes run over to give those of `target`, which it
-    /// may paint, of an input held over `input`: along an axis it blurs,
-    /// from where the blurred input starts to where `target` stops reading.
-    /// O(1).
-    fn runs(&self, input: Bounds, target: Bounds, frame: Bounds) -> Bounds {
-        if input.is_empty() {
-            return target;
-        }
-        let around = self.ink(input, frame);
-        let reads = self.reads(target);
-        let axis = |spread: Option<i32>, own: [i32; 2], around: [i32; 2], end: i32| match spread {
-            Some(0) => own,
-            _ => [around[0].min(own[0]), around[1].min(end).max(own[1])],
+    /// may paint, of an input held over `input`: those `target` comes from,
+    /// bit for bit when `whole` is set, within `frame`; but for whole
+    /// recursive passes, from where the blurred input starts to where it
+    /// ends. O(1).
+    fn runs(&self, input: Bounds, target: Bounds, frame: Bounds, whole: bool) -> Bounds {
+        let runs = match self {
+            Blur::Recursive(_) if whole && !input.is_empty() => self.lines(target),
+            _ if whole => self.lines(target).intersect(&self.around(input)),
+            _ => self.around(target).intersect(&self.around(input)),
         };
-        let [x, y] = self.spread();
-        spanning(
-            axis(x, [target.x0, target.x1], [around.x0, around.x1], reads.x1),
-            axis(y, [target.y0, target.y1], [around.y0, around.y1], reads.y1),
-        )
-        .intersect(&frame)
+        runs.intersect(&frame).union(&target)
     }
 }
 
@@ -240,13 +249,82 @@ impl Spans {
     }
 }
 
+/// Whether a filter over `region`, of a picture drawn at `size`, runs over
+/// all of it: at most [`MAX_SIDE`] a side, 4 s² pixels, for s the size's
+/// [`work_size`](crate::raster::work_size), and [`WHOLE`]. O(1).
+pub(crate) fn runs_whole(region: [i32; 4], size: f32) -> bool {
+    let region = Bounds::new(region);
+    let s = crate::raster::work_size(size);
+    region.width().max(region.height()) <= MAX_SIDE as usize
+        && region.area() <= WHOLE.min(4 * s * s)
+}
+
 impl Filter {
+    /// The pixels it runs over in a picture drawn at `size` that uses the
+    /// pixels `used` of its result, `[x0, y0, x1, y1]`: its region, or,
+    /// where that is too large ([`runs_whole`]), the part of it that
+    /// `used` comes from. O(p + i) for p primitives and their i inputs.
+    pub(crate) fn frame(&self, used: [i32; 4], size: f32) -> [i32; 4] {
+        if runs_whole(self.region, size) {
+            self.region
+        } else {
+            self.reach(Bounds::new(used)).edges()
+        }
+    }
+
+    /// The pixels a picture drawn at `size` counts its result over, for a
+    /// source that paints `source`, each `[x0, y0, x1, y1]`: those it may
+    /// paint where its region is cut, but its region where that runs whole
+    /// ([`runs_whole`]), so that the clips and masks around it round their
+    /// coverage at its side. O(p + i) for p primitives and their i inputs.
+    pub(crate) fn extent(&self, source: [i32; 4], size: f32) -> [i32; 4] {
+        if runs_whole(self.region, size) {
+            return self.region;
+        }
+        let region = Bounds::new(self.region);
+        let source = Bounds::new(source).intersect(&region);
+        self.ink(source, region).edges()
+    }
+
+    /// The pixels of its region that `used` of its result comes from:
+    /// those, and all its primitives read for them, by its offsets and its
+    /// blurs' reach. O(p + i) for p primitives and their i inputs.
+    fn reach(&self, used: Bounds) -> Bounds {
+        let region = Bounds::new(self.region);
+        let within: Vec<Bounds> = self
+            .primitives
+            .iter()
+            .map(|primitive| Bounds::new(primitive.subregion).intersect(&region))
+            .collect();
+        let used = used.intersect(&region);
+        let mut blurred = Bounds::EMPTY;
+        let spans = self.backward(used, &within, |blur, target| {
+            // Its passes carry values past the pixels its input paints and
+            // back.
+            let around = blur.around(target);
+            blurred = blurred.union(&around);
+            around
+        });
+        let all = spans.results.iter().fold(used, |all, b| all.union(b));
+        all.union(&spans.source).union(&blurred).intersect(&region)
+    }
+
+    /// Whether running over `frame` is running over its whole region. O(1).
+    fn is_whole(&self, frame: Bounds) -> bool {
+        frame == Bounds::new(self.region)
+    }
+
     /// The pixels its images hold for the pixels `used` of its result, run
     /// over `frame`, of a source that paints `ink`. O(p + i) for p
     /// primitives and their i inputs.
     pub(super) fn spans(&self, ink: Bounds, used: Bounds, frame: Bounds) -> Spans {
         let inks = self.inks(ink, frame);
-        let mut spans = self.backward(used, &inks);
+        let reads = if self.is_whole(frame) {
+            Blur::lines
+        } else {
+            Blur::around
+        };
+        let mut spans = self.backward(used, &inks, reads);
         spans.source = spans.source.intersect(&ink);
         spans
     }
@@ -269,7 +347,7 @@ impl Filter {
             };
             let clear = [0.0; 4];
             let painted = match &primitive.kind {
-                Kind::Blur { input, sigma } => Blur::new(*sigma).ink(of(input), frame),
+                Kind::Blur { input, sigma } => Blur::new(*sigma).around(of(input)),
                 Kind::Offset { input, offset } => of(input).moved(*offset),
                 Kind::DropShadow {
                     input,
@@ -277,7 +355,7 @@ impl Filter {
                     offset,
                     ..
                 } => {
-                    let shadow = Blur::new(*sigma).ink(of(input), frame);
+                    let shadow = Blur::new(*sigma).around(of(input));
                     of(input).union(&shadow.intersect(&frame).moved(*offset))
                 }
                 Kind::Flood { color } if premultiply(*color, Space::Srgb) == clear => Bounds::EMPTY,
@@ -318,9 +396,15 @@ impl Filter {
     }
 
     /// The pixels of each image that `used` of the filter's result comes
-    /// from, each primitive's among those of `within`. O(p + i) for p
-    /// primitives and their i inputs.
-    fn backward(&self, used: Bounds, within: &[Bounds]) -> Spans {
+    /// from, each primitive's among those of `within`, where `reads` gives
+    /// the pixels of a blur's input that some of its result come from.
+    /// O(p + i) for p primitives and their i inputs.
+    fn backward(
+        &self,
+        used: Bounds,
+        within: &[Bounds],
+        mut reads: impl FnMut(&Blur, Bounds) -> Bounds,
+    ) -> Spans {
         let mut spans = Spans {
             source: Bounds::EMPTY,
             results: vec![Bounds::EMPTY; self.primitives.len()],
@@ -343,7 +427,7 @@ impl Filter {
                 *image = image.union(&bounds);
             };
             match &primitive.kind {
-                Kind::Blur { input, sigma } => read(input, Blur::new(*sigma).reads(target)),
+                Kind::Blur { input, sigma } => read(input, reads(&Blur::new(*sigma), target)),
                 Kind::Offset { input, offset } => {
                     read(input, target.moved(offset.map(i32::saturating_neg)));
                 }
@@ -355,7 +439,7 @@ impl Filter {
                 } => {
                     let shadow = target.moved(offset.map(i32::saturating_neg));
                     read(input, target);
-                    read(input, Blur::new(*sigma).reads(shadow));
+                    read(input, reads(&Blur::new(*sigma), shadow));
                 }
                 kind => inputs(kind).iter().for_each(|input| read(input, target)),
             }
@@ -377,8 +461,10 @@ struct Images {
     held: Vec<Option<Image>>,
     /// The images each primitive is the last to read.
     frees: Vec<Vec<usize>>,
-    /// The pixels the filter runs over, transparent past them.
+    /// The pixels the filter runs over, transparent past them, and whether
+    /// they are its whole region.
     frame: Bounds,
+    whole: bool,
 }
 
 /// An image as a primitive reads it: as it is, or its alpha with black
@@ -415,9 +501,10 @@ impl Reader<'_> {
 }
 
 impl Images {
-    /// The images a filter of `primitives` starts from. O(p + i) for p
-    /// primitives and their i inputs.
-    fn new(source: Image, primitives: &[Primitive], frame: Bounds) -> Images {
+    /// The images `filter` starts from, run over `frame`. O(p + i) for its
+    /// p primitives and their i inputs.
+    fn new(source: Image, filter: &Filter, frame: Bounds) -> Images {
+        let primitives = &filter.primitives;
         // Each image's last reader, a result's its own primitive when none
         // reads it; the last result is kept.
         let count = primitives.len();
@@ -439,6 +526,7 @@ impl Images {
             held: vec![Some(source)],
             frees,
             frame,
+            whole: filter.is_whole(frame),
         }
     }
 
@@ -495,7 +583,7 @@ impl Executor<'_> {
             self.release(source.plane.bytes());
             return Ok(Plane::empty());
         }
-        let mut images = Images::new(source, &filter.primitives, frame);
+        let mut images = Images::new(source, filter, frame);
         for (index, primitive) in filter.primitives.iter().enumerate() {
             let target = spans.results[index];
             let mut image = if target.is_empty() {
@@ -594,8 +682,7 @@ impl Executor<'_> {
             } => {
                 let [dx, dy] = *offset;
                 let mut plane = self.read(images.reader(*input, space), target)?;
-                let ink =
-                    Blur::new(*sigma).ink(images.reader(*input, space).window(), images.frame);
+                let ink = Blur::new(*sigma).around(images.reader(*input, space).window());
                 let shadowed = target
                     .moved([dx, dy].map(i32::saturating_neg))
                     .intersect(&ink)
@@ -691,7 +778,7 @@ impl Executor<'_> {
         let reader = images.reader(input, space);
         let window = reader.window();
         let blur = Blur::new(sigma);
-        let runs = blur.runs(window, target, images.frame);
+        let runs = blur.runs(window, target, images.frame, images.whole);
         match blur {
             Blur::None => {
                 let plane = self.read(reader, target)?;
@@ -861,24 +948,47 @@ fn box_pass(
     }
 }
 
+/// The passes each way of a recursive blur along each line.
+const STEPS: usize = 4;
+
+/// λ = σ² / 8 and ν = (1 + 2λ − √(1 + 4λ)) / (2λ) of a recursive blur of
+/// σ above 0, whose passes add to each value ν times the one before. O(1).
+fn recursion(sigma: f64) -> (f64, f64) {
+    let lambda = sigma * sigma / (2.0 * STEPS as f64);
+    let nu = (1.0 + 2.0 * lambda - (1.0 + 4.0 * lambda).sqrt()) / (2.0 * lambda);
+    (lambda, nu)
+}
+
+/// How far from a pixel a recursive blur of a σ below 2, 0 for none, can
+/// read or carry anything its `f32` result shows.
+///
+/// A primitive that divides by the alpha, as a colour matrix does, shows
+/// any alpha an `f32` holds, so all that reaches 2⁻¹⁵⁰, half the least,
+/// counts, to the last bit of its `f64`: 2⁻²⁰³. Values are at most 1, and
+/// carrying one a pixel weighs it by ν, so what the four passes of one
+/// direction carry d pixels or more adds up to at most ν^d Σ C(d + 3, j),
+/// j from 0 to 3, which is below 2¹⁹ ν^d for d to 128. Two directions
+/// along two axes leave out below 2²¹ ν^d, and this d, at most 118, makes
+/// that 2⁻²⁰³. O(1).
+fn tail(sigma: f64) -> i32 {
+    if sigma == 0.0 {
+        return 0;
+    }
+    let (_, nu) = recursion(sigma);
+    (224.0 / -nu.log2()).ceil() as i32
+}
+
 /// Alvarez and Mazorra's recursive Gaussian of σ per axis, as resvg 0.50
 /// runs it, of `input` over the pixels `runs`, which hold `output`'s, into
-/// `output`: per axis with σ above 0, λ = σ² / 8 and ν = (1 + 2λ −
-/// √(1 + 4λ)) / (2λ), four passes each way along each line, each starting
-/// from the line's end sample unscaled, so zeros lie past the edges, then
-/// every value scaled by (ν / λ)⁴ per blurred axis, in `f64`. O(p) per
-/// pass for p pixels of `runs`.
+/// `output`: per axis with σ above 0, [`STEPS`] passes each way along each
+/// line ([`recursion`]), each starting from the line's end sample unscaled,
+/// so zeros lie past the edges, then every value scaled by (ν / λ)⁴ per
+/// blurred axis, in `f64`. O(p) per pass for p pixels of `runs`.
 fn iir_blur(input: &Plane<Pixel>, runs: Bounds, [sx, sy]: [f64; 2], output: &mut Plane<Pixel>) {
-    const STEPS: usize = 4;
     let (width, height) = (runs.width(), runs.height());
     if width == 0 || height == 0 {
         return;
     }
-    let coefficients = |sigma: f64| {
-        let lambda = sigma * sigma / (2.0 * STEPS as f64);
-        let nu = (1.0 + 2.0 * lambda - (1.0 + 4.0 * lambda).sqrt()) / (2.0 * lambda);
-        (lambda, nu)
-    };
     let mut buffer = vec![0.0f64; width * height];
     for channel in 0..4 {
         for (y, line) in (runs.y0..).zip(buffer.chunks_mut(width)) {
@@ -889,7 +999,7 @@ fn iir_blur(input: &Plane<Pixel>, runs: Bounds, [sx, sy]: [f64; 2], output: &mut
         }
         let mut scale = 1.0;
         if sx > 0.0 {
-            let (lambda, nu) = coefficients(sx);
+            let (lambda, nu) = recursion(sx);
             for row in buffer.chunks_mut(width) {
                 for _ in 0..STEPS {
                     for x in 1..width {
@@ -903,7 +1013,7 @@ fn iir_blur(input: &Plane<Pixel>, runs: Bounds, [sx, sy]: [f64; 2], output: &mut
             scale *= (nu / lambda).powi(STEPS as i32);
         }
         if sy > 0.0 {
-            let (lambda, nu) = coefficients(sy);
+            let (lambda, nu) = recursion(sy);
             for x in 0..width {
                 for _ in 0..STEPS {
                     for y in 1..height {

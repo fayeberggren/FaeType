@@ -8,7 +8,8 @@
 //! transparent layer until the matching pop composites it onto the layer
 //! below with its opacity, its [`Mode`], its clip, and an optional mask,
 //! whose content an [`Op::Mask`] starts. A group with a [`Filter`] draws
-//! within the filter's region, whatever its parent's extent, and its
+//! within the filter's region, or the part of a large one that the
+//! picture shows ([`filter`]), whatever its parent's extent, and its
 //! content is replaced by the filter's result first. Opacity
 //! multiplies the group's content; the clip's coverage and the mask's
 //! values limit where the composite takes effect, blending the backdrop
@@ -360,6 +361,11 @@ impl Bounds {
         } else {
             bounds
         }
+    }
+
+    /// `[x0, y0, x1, y1]`. O(1).
+    fn edges(&self) -> [i32; 4] {
+        [self.x0, self.y0, self.x1, self.y1]
     }
 
     /// The device pixels of `area`. O(1).
@@ -868,8 +874,9 @@ struct Executor<'a> {
 /// `space`, each fill's and clip's coverage within [`max_fill_work`] of
 /// `size`, the size it draws at: the pixels per em of a glyph's picture,
 /// or the longer side of the area another draws in; and the picture, its
-/// area's pixels first, within [`max_work`] of it. O(ops × covered
-/// pixels).
+/// area's pixels first, within [`max_work`] of it. A filter region too
+/// large for `size` runs over a part of it, whose result may round
+/// otherwise ([`filter`]). O(ops × covered pixels).
 pub fn execute(ops: &[Op], area: Raster, space: Space, size: f32) -> Result<Picture, Error> {
     execute_spent(ops, area, space, size, &mut 0)
 }
@@ -959,7 +966,7 @@ fn run(
     let mut executor = Executor {
         space,
         layers: Vec::new(),
-        windows: window::windows(ops, &shapes, extent).into_iter(),
+        windows: window::windows(ops, &shapes, extent, size).into_iter(),
         live: image_bytes(ops),
         work: *spent,
         limit,

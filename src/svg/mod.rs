@@ -23,13 +23,13 @@
 //! counting each element and segment, gradient stops and filter
 //! primitives among them, each time a reference draws it again;
 //! references nested at most 32 deep, a reference closing a cycle drawing
-//! nothing; filter regions at most 4 × the picture's area; and at most
-//! 64 MiB of compiled ops, outlines, and gradient stops. Path data is kept
-//! as text and parsed where it draws. A document over a limit at parse is
-//! rejected, and a picture over one at render is abandoned with an
-//! [`Error`], drawing nothing, as are the paint pipeline's own limits; an
-//! SVG-in-OpenType document is checked against the drawn elements and
-//! segments when one of its glyphs draws, since its root is not drawn.
+//! nothing; and at most 64 MiB of compiled ops, outlines, and gradient
+//! stops. Path data is kept as text and parsed where it draws. A document
+//! over a limit at parse is rejected, and a picture over one at render is
+//! abandoned with an [`Error`], drawing nothing, as are the paint
+//! pipeline's own limits; an SVG-in-OpenType document is checked against
+//! the drawn elements and segments when one of its glyphs draws, since its
+//! root is not drawn.
 
 mod filter;
 mod image;
@@ -209,8 +209,11 @@ impl SvgDocument {
     /// the fill-work limit of the area's longer side
     /// ([`paint::max_fill_work`]) and the whole picture, its compilation's
     /// work among it, within that size's picture limit
-    /// ([`paint::max_work`]). O(e + s + o × p) for e elements and s
-    /// path segments drawn, and o ops each covering p pixels.
+    /// ([`paint::max_work`]). A small part of a document under wide blurs,
+    /// which read far around it, can pass that where the whole draws; a
+    /// larger part takes less for each pixel. O(e + s + o × p) for e
+    /// elements and s path segments drawn, and o ops each covering p
+    /// pixels.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
         let mut work = 0;
         let (compiled, size) = self.compile_document(transform, area, false, &mut work)?;
@@ -262,11 +265,9 @@ impl SvgDocument {
             opentype: false,
             reads_foreground: Default::default(),
         };
-        let viewport = f64::from(area.width) * f64::from(area.height);
         let size = area.width.max(area.height) as f32;
         let root = render::Root::Document(area);
-        let (compiled, spent) =
-            render::compile(self, &context, root, transform, viewport, size, strokes);
+        let (compiled, spent) = render::compile(self, &context, root, transform, size, strokes);
         *work = spent.work;
         Ok((compiled?, size))
     }
@@ -367,14 +368,12 @@ impl SvgDocument {
         };
         let s = (transform[0] * transform[0] + transform[1] * transform[1]).sqrt()
             * (transform[2] * transform[2] + transform[3] * transform[3]).sqrt();
-        let viewport = em * em * s;
-        let size = viewport.sqrt() as f32;
+        let size = (em * em * s).sqrt() as f32;
         let (compiled, compiled_spent) = render::compile(
             self,
             &context,
             render::Root::Element(node, em),
             transform,
-            viewport,
             size,
             false,
         );

@@ -502,8 +502,7 @@ impl Compiler<'_> {
         area: [f64; 4],
     ) -> Result<(Vec<Op>, bool), Error> {
         let style = self.tree_style(node);
-        let outer = (self.area.replace(area), std::mem::take(&mut self.cut));
-        let (ops, ()) = self.separately(|c| {
+        let children = |c: &mut Self| {
             if opacity < 1.0 {
                 c.emit(Op::Push(Group {
                     opacity,
@@ -517,9 +516,8 @@ impl Compiler<'_> {
                 c.emit(Op::Pop)?;
             }
             Ok(())
-        })?;
-        let cut = self.cut;
-        (self.area, self.cut) = outer;
+        };
+        let ((ops, ()), cut) = self.within(Some(area), |c| c.separately(children))?;
         Ok((ops, cut))
     }
 }

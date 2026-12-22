@@ -96,10 +96,10 @@ pub(super) fn shapes(ops: &[Op]) -> Vec<Bounds> {
 }
 
 /// The windows of the groups of `ops`, whose shapes may cover the pixels
-/// `shapes` ([`shapes`]), drawn into the pixels `area`, in the order their
-/// pushes come, up to the first unbalanced op. O(n + f) for n ops and their
-/// filters' f primitives' inputs.
-pub(super) fn windows(ops: &[Op], shapes: &[Bounds], area: Bounds) -> Vec<Window> {
+/// `shapes` ([`shapes`]), drawn at `size` into the pixels `area`, in the
+/// order their pushes come, up to the first unbalanced op. O(n + f) for n
+/// ops and their filters' f primitives' inputs.
+pub(super) fn windows(ops: &[Op], shapes: &[Bounds], area: Bounds, size: f32) -> Vec<Window> {
     let extents = extents(ops, shapes, area);
     let mut windows: Vec<Window> = Vec::with_capacity(extents.len());
     for extent in &extents {
@@ -116,7 +116,7 @@ pub(super) fn windows(ops: &[Op], shapes: &[Bounds], area: Bounds) -> Vec<Window
         let clipped = |bounds: Bounds| bounds.intersect(&extent.clip);
         let frame = match &extent.group.filter {
             Some(filter) => {
-                let frame = Bounds::new(filter.region);
+                let frame = Bounds::new(filter.frame(used.edges(), size));
                 // Nothing of it draws where its clip misses all of it.
                 if clipped(frame).is_empty() {
                     Bounds::EMPTY

@@ -474,14 +474,6 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
         ],
     ),
     (
-        "a filter region over 4 × the picture's area, which the design abandons",
-        None,
-        &[
-            "filters/feComposite/operator=arithmetic-with-huge-region",
-            "filters/filter/huge-region",
-        ],
-    ),
-    (
         "resvg rounds this primitive subregion's right edge a pixel further out",
         Some(255),
         &["filters/filter/with-region-and-subregion"],
