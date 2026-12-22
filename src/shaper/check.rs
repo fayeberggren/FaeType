@@ -10,6 +10,7 @@
 
 use std::num::NonZeroU32;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use super::work::Work;
 use super::{Checked, Lookup, Lookups, Subtable};
@@ -23,6 +24,7 @@ pub(super) fn check(font: &Font) -> Checked {
         gsub: table(b"GSUB").and_then(|data| Check::new(data).layout(data, false)),
         gpos: table(b"GPOS").and_then(|data| Check::new(data).layout(data, true)),
         gdef: table(b"GDEF").is_some_and(|data| Check::new(data).definitions(data).is_some()),
+        kern: OnceLock::new(),
     }
 }
 

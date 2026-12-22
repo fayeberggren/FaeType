@@ -12,7 +12,6 @@ use super::{
     Recipe, Run, Setting, Shaper, hidden, native_direction,
 };
 use crate::face::FaceInstance;
-use crate::tables::kern::Kern;
 use crate::tables::layout::{self, LangSys, Table};
 use crate::tables::{Font, Tag};
 use crate::unicode::props::{GeneralCategory, Script, get};
@@ -480,11 +479,12 @@ impl Recipe {
         let listed = listed_in(&tables, &systems);
 
         let falls_back = matches!(shaper, Default | Arabic | Hangul | Hebrew);
-        let kern = font.table(Tag::new(b"kern")).filter(|_| falls_back);
-        let kern = kern.and_then(|data| Kern::parse(data).ok());
-        let across = kern.is_some_and(|kern| kern.has_cross_stream());
         let kerns = |its: &Listed| its.0.0 == *b"kern" && !its.1 && its.2[1].is_some();
-        let kern = kern.is_some() && !listed.iter().any(kerns);
+        // Who asks for the table `kern` first has it checked.
+        let kern = match falls_back && !listed.iter().any(kerns) {
+            true => checked.kern(&font),
+            false => None,
+        };
 
         let mut wants = wants_of(question, part, &listed);
         wants.retain(Want::is_on);
@@ -493,9 +493,10 @@ impl Recipe {
         let tag = required.map(|its| its.0);
         let with = wants.iter().find(|want| Some(want.tag) == tag);
         wants[0].stage = with.map_or(0, |want| want.stage);
-        wants.retain(|want| want.features != [None; 2] || kern && want.tag.0 == *b"kern");
+        wants.retain(|want| want.features != [None; 2] || kern.is_some() && want.tag.0 == *b"kern");
         let on = |tag: &[u8; 4]| wants.iter().find(|want| want.tag.0 == *tag);
         let (settings, start) = settings_of(&wants);
+        let is_on = settings.iter().any(|setting| setting.tag.0 == *b"kern");
         let mut recipe = Recipe {
             part,
             shaper,
@@ -512,8 +513,8 @@ impl Recipe {
             morx: question.morx,
             gpos,
             mark: on(b"mark").is_some_and(|want| want.features[1].is_some()),
-            kern: kern && on(b"kern").is_some(),
-            beside: falls_back && !gpos && !across,
+            kern: is_on && kern.is_some(),
+            beside: falls_back && !gpos && kern.is_none_or(|kern| !kern.across),
         };
         wants.retain_mut(|want| {
             want.settings = recipe.places_of(want.tag);
@@ -1449,6 +1450,12 @@ mod tests {
         // Version 0 with a subtable of format 0 for one pair.
         let kern = |coverage| numbers(&[0, 1, 0, 20, coverage, 1, 6, 0, 0, 1, 2, 50]);
         let (along, across) = (kern(1), kern(5));
+        // The subtable's length reaches past the table.
+        let mut faulty = across.clone();
+        faulty[7] += 1;
+        // They leave no switch for `kern`.
+        let values = (1..=40).map(|value| format!("ss10[0:1]={value} "));
+        let many = values.collect::<String>() + "kern=0 kern[0:1]=1";
         let has_kern = simple(&[b"kern", b"mark"]);
         let of_hebr = |tag| layout(&[(tag, b"dflt", None, &[0])], &[(b"mark", &[0])], &[1], &[]);
         let required = layout(
@@ -1489,6 +1496,13 @@ mod tests {
             ),
             (Arabic, "", vec![(b"kern", across.clone())], "k"),
             (Latin, "kern=0", vec![(b"kern", across)], ""),
+            (Latin, "", vec![(b"kern", faulty)], "b"),
+            (
+                Latin,
+                &many,
+                vec![(b"kern", along.clone()), (b"GSUB", simple(&[b"ss10"]))],
+                "b",
+            ),
             (
                 Latin,
                 "",

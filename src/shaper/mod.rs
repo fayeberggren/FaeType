@@ -4,8 +4,10 @@
 // Nothing outside this folder calls it yet.
 #![allow(dead_code)]
 
+mod beside;
 mod check;
 mod compare;
+mod kern;
 mod ledger;
 mod recipe;
 mod row;
@@ -17,11 +19,15 @@ mod work;
 
 #[cfg(test)]
 mod cases;
+#[cfg(test)]
+mod stage;
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 pub use self::tags::{native_direction, own_shaper, script_tags};
 
+use self::kern::Kerning;
 use self::row::Row;
 use self::work::Work;
 use crate::face::{FaceInstance, Scratch};
@@ -320,6 +326,8 @@ struct Checked {
     gpos: Option<Lookups>,
     /// Whether `GDEF` counts (T4).
     gdef: bool,
+    /// What [`Checked::kern`] found, once a run has asked it.
+    kern: OnceLock<Option<Kerning>>,
 }
 
 /// The lookups of a table that counts. Offsets are from the table's start.
@@ -554,6 +562,7 @@ struct Job<'a> {
     features: &'a [Feature],
     gsub: Option<Layout<'a>>,
     gpos: Option<Layout<'a>>,
+    checked: &'a Checked,
     /// Without any part if it doesn't count.
     gdef: Gdef<'a>,
     recipe: &'a Recipe,
@@ -600,6 +609,7 @@ impl<'a> Job<'a> {
             features,
             gsub: layout(b"GSUB", &checked.gsub),
             gpos: layout(b"GPOS", &checked.gpos),
+            checked,
             gdef,
             recipe,
             work,

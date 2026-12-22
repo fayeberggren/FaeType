@@ -69,6 +69,11 @@ impl<'a> Row<'a> {
         self.records.len() - self.room
     }
 
+    /// All records side by side. O(glyphs) once behind an edit, else O(1).
+    pub fn all(&mut self) -> &[Record] {
+        self.slice(0..self.len())
+    }
+
     /// Puts `record` at the end, for reading.
     pub fn push(&mut self, record: Record) {
         self.records.push(record);
