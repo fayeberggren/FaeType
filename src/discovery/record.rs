@@ -857,9 +857,8 @@ pub(crate) fn read_file(
             for index in 0..count {
                 match container::tables(&data, index, &READ) {
                     Ok(decoded) if known_version(decoded.flavor) => {
-                        let mut tables = decoded.tables;
-                        tables.dedup_by_key(|table| table.tag);
-                        match face(&mut Tables::Decoded(tables), file, index, records, builder)? {
+                        let mut tables = Tables::Decoded(decoded.tables);
+                        match face(&mut tables, file, index, records, builder)? {
                             Some(face) => out.faces.push(face),
                             None => out.failed += 1,
                         }

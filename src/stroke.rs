@@ -2006,6 +2006,7 @@ mod tests {
     use crate::outline::IDENTITY;
     use crate::raster::{FillRule, rasterize};
     use crate::strips::Tiling;
+    use crate::test_memory::peak_while;
 
     /// √3 / 2 and √2 / 2: the arc points of round caps and joins at the
     /// tests' tolerance.
@@ -4138,86 +4139,6 @@ mod tests {
         }
         // Most inputs stroke something rather than stopping at a check.
         assert!(drawn > 1500, "{drawn}");
-    }
-
-    /// The unit tests' allocator: the system's, counting the bytes each
-    /// thread holds and the most it has held since [`peak_while`] last
-    /// asked. A reallocation counts as holding both blocks at once, as one
-    /// that copies does.
-    struct Counting;
-
-    thread_local! {
-        /// The bytes the thread holds, and the most it has held.
-        static HELD: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
-    }
-
-    /// Adds `bytes` to what the thread holds. O(1).
-    fn hold(bytes: isize) {
-        // A thread being torn down counts nothing more.
-        let _ = HELD.try_with(|held| {
-            let (now, most) = held.get();
-            held.set((now + bytes, most.max(now + bytes)));
-        });
-    }
-
-    // SAFETY: each method passes its arguments to `System`'s, whose
-    // contract its caller's is, and only counts the bytes of what it gets
-    // back.
-    unsafe impl std::alloc::GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-            // SAFETY: as the method's own contract.
-            let block = unsafe { std::alloc::System.alloc(layout) };
-            if !block.is_null() {
-                hold(layout.size() as isize);
-            }
-            block
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-            // SAFETY: as the method's own contract.
-            let block = unsafe { std::alloc::System.alloc_zeroed(layout) };
-            if !block.is_null() {
-                hold(layout.size() as isize);
-            }
-            block
-        }
-
-        unsafe fn dealloc(&self, block: *mut u8, layout: std::alloc::Layout) {
-            // SAFETY: as the method's own contract.
-            unsafe { std::alloc::System.dealloc(block, layout) };
-            hold(-(layout.size() as isize));
-        }
-
-        unsafe fn realloc(
-            &self,
-            block: *mut u8,
-            layout: std::alloc::Layout,
-            size: usize,
-        ) -> *mut u8 {
-            // SAFETY: as the method's own contract.
-            let moved = unsafe { std::alloc::System.realloc(block, layout, size) };
-            if !moved.is_null() {
-                hold(size as isize);
-                hold(-(layout.size() as isize));
-            }
-            moved
-        }
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: Counting = Counting;
-
-    /// What `f` gives, and the most bytes the calling thread held while it
-    /// ran beyond what it held before.
-    fn peak_while<T>(f: impl FnOnce() -> T) -> (T, usize) {
-        let before = HELD.with(|held| {
-            let (now, _) = held.get();
-            held.set((now, now));
-            now
-        });
-        let out = f();
-        let most = HELD.with(|held| held.get().1);
-        (out, (most - before) as usize)
     }
 
     #[test]

@@ -126,7 +126,8 @@ fn header(data: &[u8]) -> Result<Header> {
     let faces = if flavor == u32::from_be_bytes(*b"ttcf") {
         let _version = reader.u32()?;
         let fonts = u255(&mut reader)?;
-        let mut faces = Vec::with_capacity(usize::from(fonts));
+        // A face takes five bytes or more: its count and its flavor.
+        let mut faces = Vec::with_capacity(usize::from(fonts).min(reader.remaining() / 5));
         for _ in 0..fonts {
             let tables = u255(&mut reader)?;
             let face_flavor = reader.u32()?;
@@ -167,15 +168,20 @@ pub fn faces(data: &[u8]) -> Result<u32> {
 /// a transformed `glyf`, `head`'s `indexToLocFormat` is the offset size of
 /// the `loca` rebuilt, or else the one the transform states, so `head`
 /// runs the stream to that `glyf`'s end. A stream run to its declared end
-/// must end there, and one run part way must not. O(t log t + output
-/// bytes) for t tables, calling `wanted` per table.
+/// must end there, and one run part way must not. A collection's face may
+/// list one table 65.535 times, and only the first of each tag it lists is
+/// read, so no byte of the stream is copied twice. O(t log t + n) for t
+/// tables listed and n bytes of the stream and the rebuilt tables, calling
+/// `wanted` per table.
 pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'static>> {
     let header = header(data)?;
-    let (flavor, indices) = header
-        .faces
-        .get(index as usize)
+    let (flavor, mut indices) = (header.faces.into_iter())
+        .nth(index as usize)
         .ok_or(Error::Malformed("face index past the file"))?;
     let entry = |index: u16| header.entries[usize::from(index)];
+    // A stable sort keeps the first listed of two tables with one tag first.
+    indices.sort_by_key(|&index| entry(index).tag);
+    indices.dedup_by_key(|index| entry(*index).tag);
     // Where each table lies in the decompressed stream.
     let mut starts = Vec::with_capacity(header.entries.len());
     let mut total = 0u64;
@@ -187,7 +193,10 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
         return Err(Error::Limit("decoded font size"));
     }
     let end_of = |index: u16| starts[usize::from(index)] + entry(index).stored as usize;
-    let find = |tag: Tag| indices.iter().copied().find(|&i| entry(i).tag == tag);
+    let find = |tag: Tag| {
+        let at = indices.binary_search_by_key(&tag, |&index| entry(index).tag);
+        at.ok().map(|at| indices[at])
+    };
     let glyf = find(GLYF).filter(|&i| entry(i).transformed);
     let loca = match glyf {
         Some(_) => Some(find(LOCA).ok_or(Error::Malformed("WOFF2 glyf without loca"))?),
@@ -296,10 +305,7 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
         });
     }
     tables.sort_by_key(|table| table.tag);
-    Ok(Decoded {
-        flavor: *flavor,
-        tables,
-    })
+    Ok(Decoded { flavor, tables })
 }
 
 /// The streams of a transformed `glyf`.
@@ -697,6 +703,7 @@ mod tests {
     use super::super::super::tables::metrics::{Head, Metrics};
     use super::super::super::tables::tests::{Bytes, sfnt};
     use super::super::super::tables::{Directory, Font, glyf};
+    use super::super::super::test_memory::peak_while;
     use super::*;
 
     /// A Brotli stream holding `data` in uncompressed meta-blocks, then an
@@ -792,6 +799,43 @@ mod tests {
         for group in groups.iter().rev() {
             out.u8(*group);
         }
+    }
+
+    /// The WOFF2 `file` as a collection of one face that lists the tables
+    /// `indices`, each below 253.
+    fn collection(mut file: Vec<u8>, indices: &[u8]) -> Vec<u8> {
+        let mut directory = Bytes::default();
+        directory.u32(0x0001_0000).u8(1);
+        directory.u8(253).u16(indices.len() as u16);
+        directory.u32(0x0001_0000).bytes(indices);
+        let stream = u32::from_be_bytes(file[20..24].try_into().unwrap());
+        let end = file.len() - stream as usize;
+        file.splice(end..end, directory.0);
+        file[4..8].copy_from_slice(b"ttcf");
+        file
+    }
+
+    /// A collection's face that lists its tables as often as it can holds
+    /// each once, the first it lists of a tag.
+    #[test]
+    fn copies_a_table_once_however_often_a_face_lists_it() {
+        let name = |fill| (5, None, 4 << 10, vec![fill; 4 << 10]);
+        let file = woff2(&[name(1), name(2), (1, None, 4, vec![3; 4])]);
+        let mut indices = vec![0; 0xffff];
+        (indices[0], indices[7]) = (1, 2);
+        let file = collection(file, &indices);
+        let name = Tag::new(b"name");
+        let (face, peak) = peak_while(|| super::super::tables(&file, 0, &[HEAD, name]).unwrap());
+        // The face's list, two bytes a table, as it grows and is sorted.
+        assert!(peak < 512 << 10, "{peak} bytes");
+        let held = face
+            .tables
+            .iter()
+            .map(|table| (table.tag, table.data.as_deref().unwrap()));
+        assert!(held.eq([(HEAD, &[3; 4][..]), (name, &[2; 4 << 10][..])]));
+        let (whole, peak) = peak_while(|| super::super::open(&file, 0).unwrap());
+        assert_eq!(whole.data.len(), 12 + 2 * 16 + 4 + (4 << 10));
+        assert!(peak < 512 << 10, "{peak} bytes");
     }
 
     #[test]

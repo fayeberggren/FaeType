@@ -39,5 +39,7 @@ mod test_common;
 mod test_data;
 #[cfg(test)]
 mod test_fonts;
+#[cfg(test)]
+mod test_memory;
 pub mod unicode;
 pub mod xml;

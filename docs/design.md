@@ -286,6 +286,10 @@ records of WOFF and WOFF2 files.
 | WOFF | The Web Open Font Format: each table compressed by zlib, decompressed into a reconstructed sfnt |
 | WOFF2 | Its second version: all tables in one Brotli stream, collections included |
 
+Of the tables that a face lists under one tag, the first counts, and WOFF and
+WOFF2 decode only that one. An sfnt's or collection's table that reaches outside
+the file counts as not listed. A WOFF's rejects the face.
+
 WOFF2 decodes in three parts:
 
 - **Table directory:** known-tag codes stand for common table names.

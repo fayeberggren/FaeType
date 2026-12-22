@@ -392,11 +392,18 @@ pub mod tests {
             tags,
             [Tag::new(b"cmap"), Tag::new(b"head"), Tag::new(b"maxp")]
         );
-        // A table running past the end reads as absent.
+        // A table running past the end reads as absent, and does not stand
+        // before a later one of its tag, of which the first counts.
         let length_of_maxp = 12 + 12;
         data[length_of_maxp..length_of_maxp + 4].copy_from_slice(&1000u32.to_be_bytes());
         let directory = Directory::parse(&data, 0).unwrap();
         assert_eq!(Font::new(&data, &directory).table(Tag::new(b"maxp")), None);
+        for tag in [12 + 16, 12 + 32] {
+            data[tag..tag + 4].copy_from_slice(b"maxp");
+        }
+        let directory = Directory::parse(&data, 0).unwrap();
+        let maxp = Font::new(&data, &directory).table(Tag::new(b"maxp"));
+        assert_eq!(maxp, Some(&[4u8; 8][..]));
         assert_eq!(
             Directory::parse(b"wOFF\0\0\0\0\0\0\0\0", 0),
             Err(Error::Malformed("not an sfnt"))

@@ -246,9 +246,8 @@ fn is_sfnt(flavor: u32) -> bool {
 }
 
 /// Checks that face `index` of the WOFF or WOFF2 file `data`, when it
-/// Checks that face `index` of the WOFF or WOFF2 file `data`, when it
 /// decodes whole to an sfnt, decodes in part for each of [`PARTS`]: listing
-/// the whole face's tables, of two with one tag the first, each but `glyf`,
+/// the whole face's tables, each but `glyf`,
 /// which a WOFF2 transform may rebuild at another length, at the whole
 /// face's length, and giving each table asked for as the whole face holds
 /// it and no other. The seeds' `glyf` tables stay well within a short
@@ -270,10 +269,9 @@ fn check_parts(data: &[u8], index: u32) -> Result<(), String> {
     let font = Font::new(&whole.data, &directory);
     for part in PARTS {
         let wanted: Vec<Tag> = part.iter().map(|tag| Tag::new(tag)).collect();
-        let mut decoded = container::tables(data, index, &wanted)
+        let decoded = container::tables(data, index, &wanted)
             .map_err(|error| format!("face {index} decodes whole but not in part: {error:?}"))?
             .tables;
-        decoded.dedup_by_key(|table| table.tag);
         let tags: Vec<Tag> = decoded.iter().map(|table| table.tag).collect();
         let whole_tags: Vec<Tag> = directory.records().iter().map(|r| r.tag).collect();
         if tags != whole_tags {

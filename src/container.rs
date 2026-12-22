@@ -3,13 +3,13 @@
 //!
 //! An sfnt or a collection's face is read in place, its table directory
 //! at an offset of the file, checksums ignored. WOFF and WOFF2 decode into
-//! a reconstructed sfnt, every table through `src/compress/`, whose total
-//! size is bounded before anything is allocated: from each table's
-//! `origLength` for WOFF, and for WOFF2 from each table's length in the
-//! Brotli stream and, for a transformed `glyf`, from its glyph count and
-//! its streams' sizes, all capped by [`Limits::FONT`]. WOFF2's
-//! `totalSfntSize` is only a reference, as W3C WOFF2 requires, so a
-//! correctly decoded font never fails on it.
+//! a reconstructed sfnt, the first table a face lists of each tag, through
+//! `src/compress/`, whose total size is bounded before anything is
+//! allocated: from each table's `origLength` for WOFF, and for WOFF2 from
+//! each table's length in the Brotli stream and, for a transformed `glyf`,
+//! from its glyph count and its streams' sizes, all capped by
+//! [`Limits::FONT`]. WOFF2's `totalSfntSize` is only a reference, as W3C
+//! WOFF2 requires, so a correctly decoded font never fails on it.
 //!
 //! [`tables`] decodes only the tables a caller names of a WOFF or WOFF2
 //! face, listing the others with their lengths: WOFF inflates only those,
@@ -119,7 +119,7 @@ pub struct Table<'a> {
 }
 
 /// A face decoded from a WOFF or WOFF2 file: its sfnt flavor and its
-/// tables in tag order, two of one tag in the order the file lists them.
+/// tables in tag order, the first the face lists of each tag.
 #[derive(Debug)]
 pub struct Decoded<'a> {
     pub flavor: u32,
@@ -186,9 +186,10 @@ fn sfnt(face: &Decoded) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// A WOFF file's face, the tables `wanted` holds for decoded: each
-/// inflated as zlib when its compressed length is below its original one,
-/// else stored. O(t log t) for t tables, plus the decoded tables' bytes.
+/// A WOFF file's face, the tables `wanted` holds for decoded, the first of
+/// each tag: inflated as zlib when its compressed length is below its
+/// original one, else stored. O(t log t) for t tables, plus the decoded
+/// tables' bytes.
 fn woff<'a>(data: &'a [u8], wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'a>> {
     let mut reader = Reader::at(data, 4)?;
     let flavor = reader.u32()?;
@@ -212,6 +213,9 @@ fn woff<'a>(data: &'a [u8], wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'a>>
         }
         entries.push((tag, slice(data, offset, compressed)?, original));
     }
+    // A stable sort keeps the first of two tables with one tag first.
+    entries.sort_by_key(|entry| entry.0);
+    entries.dedup_by_key(|entry| entry.0);
     let mut tables = Vec::with_capacity(entries.len());
     for (tag, stored, original) in entries {
         let table = if !wanted(tag) {
@@ -238,7 +242,6 @@ fn woff<'a>(data: &'a [u8], wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'a>>
             data: table,
         });
     }
-    tables.sort_by_key(|table| table.tag);
     Ok(Decoded { flavor, tables })
 }
 
@@ -283,6 +286,25 @@ pub mod tests {
             Some(&[2u8; 8][..])
         );
         assert!(open(&file, 2).is_err());
+    }
+
+    #[test]
+    fn keeps_the_first_of_two_woff_tables_with_one_tag() {
+        let mut woff = Bytes::default();
+        woff.tag(b"wOFF").u32(0x0001_0000).u32(0).u16(3);
+        woff.bytes(&[0; 30]);
+        let first = 44 + 3 * 20;
+        for (tag, at) in [(b"name", 0), (b"head", 4), (b"name", 8)] {
+            woff.tag(tag).u32(first + at).u32(4).u32(4).u32(0);
+        }
+        woff.bytes(&[1; 4]).bytes(&[2; 4]).bytes(&[3; 4]);
+        let [head, name] = [Tag::new(b"head"), Tag::new(b"name")];
+        let face = tables(&woff.0, 0, &[head, name]).unwrap();
+        let held = face.tables.iter().map(|t| (t.tag, t.data.as_deref()));
+        assert!(held.eq([(head, Some(&[2; 4][..])), (name, Some(&[1; 4][..]))]));
+        // The first outside the file rejects the face.
+        woff.0[44 + 4..44 + 8].copy_from_slice(&1000u32.to_be_bytes());
+        assert!(tables(&woff.0, 0, &[head]).is_err());
     }
 
     #[test]
