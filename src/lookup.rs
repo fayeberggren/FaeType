@@ -1,6 +1,6 @@
 //! Lookup for the in-memory caches (the atlas and the shaping cache): a
 //! seeded hash, and a table that holds each entry within a bounded probe
-//! of its home. The shared cache's map of strikes takes the hash alone
+//! of its home. Standard maps elsewhere in the crate take the hash alone
 //! ([`Seed`] as a `BuildHasher`).
 //!
 //! The caches' keys come from untrusted text and fonts, so their lookups
@@ -24,8 +24,9 @@
 //!   path's points, a face instance's coordinates, or bytes taken through
 //!   CRC-32C or a polynomial ([`Mix::bytes`]), can be made to collide, and
 //!   the polynomial's also on some edits of a text (`neon_polynomial`);
-//!   then only the probe bound limits it. No hash leaves the process, so
-//!   each CPU may take bytes its own way.
+//!   then only the probe bound limits it. A standard map has no such bound,
+//!   so it takes bytes through seeded folds ([`Mix::fold_bytes`]). No hash
+//!   leaves the process, so each CPU may take bytes its own way.
 //!
 //! A caller compares a key's bytes with [`same_bytes`].
 
@@ -66,7 +67,6 @@ fn word(bytes: &[u8]) -> u64 {
 /// `rest`, at most 15 bytes, as two words that tell apart every `rest` of
 /// its length: the first and last eight bytes, overlapping, of 8 or more,
 /// and as one word ([`short`]) of fewer. O(1).
-#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.2"))))]
 fn tail(rest: &[u8]) -> [u64; 2] {
     let n = rest.len();
     if n >= 8 {
@@ -371,7 +371,7 @@ impl Mix {
 
     /// Folds in `bytes` and their length: through `crc32c` on x86-64 with
     /// SSE4.2, as a polynomial (`neon_polynomial`) on AArch64 with NEON,
-    /// else through folds (`Mix::fold_bytes`). O(n) for n bytes.
+    /// else through folds ([`Mix::fold_bytes`]). O(n) for n bytes.
     #[inline(always)]
     pub fn bytes(&mut self, bytes: &[u8]) {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
@@ -393,17 +393,10 @@ impl Mix {
         self.fold_bytes(bytes);
     }
 
-    /// [`Mix::bytes`] without the CRC32 instruction or NEON: their length,
-    /// then 16 bytes a fold, the last one to 15 read as two words
-    /// ([`tail`]), which with the length tell every byte apart. O(n) for n
-    /// bytes.
-    #[cfg(any(
-        test,
-        not(any(
-            all(target_arch = "x86_64", target_feature = "sse4.2"),
-            all(target_arch = "aarch64", target_feature = "neon")
-        ))
-    ))]
+    /// Folds in `bytes` and their length, so that which bytes collide
+    /// depends on the seed: the length, then 16 bytes a fold, the last one to
+    /// 15 read as two words ([`tail`]), which with the length tell every byte
+    /// apart. O(n) for n bytes.
     fn fold_bytes(&mut self, bytes: &[u8]) {
         let key = self.key;
         let mut state = fold(self.state ^ bytes.len() as u64, key);
@@ -422,11 +415,15 @@ impl Mix {
     }
 }
 
-/// A [`Mix`] as a standard map's hasher: each word written a fold, other
-/// bytes as [`Mix::bytes`] takes them. O(n) for n bytes written.
+/// A [`Mix`] as a standard map's hasher: each word or byte written a fold,
+/// more bytes as [`Mix::fold_bytes`] takes them. O(n) for n bytes written.
 impl Hasher for Mix {
     fn write(&mut self, bytes: &[u8]) {
-        self.bytes(bytes);
+        self.fold_bytes(bytes);
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.pair(value.into(), 0);
     }
 
     fn write_u64(&mut self, value: u64) {
@@ -822,7 +819,7 @@ mod tests {
 
     /// A standard map under a seed finds, replaces, and removes keys as one
     /// under SipHash does, words written as a fold each and bytes taken as
-    /// [`Mix::bytes`] takes them.
+    /// [`Mix::fold_bytes`] takes them.
     #[test]
     fn a_map_under_a_seed_keeps_every_key() {
         let mut seeded: HashMap<(u64, String), u64, Seed> = HashMap::default();
@@ -846,10 +843,24 @@ mod tests {
         mix.pair(5, 0);
         assert_eq!(seed.hash_one(5u64), mix.finish());
         let mut mix = seed.mix();
-        mix.bytes(b"abc");
+        mix.fold_bytes(b"abc");
         let mut hasher = seed.build_hasher();
         hasher.write(b"abc");
         assert_eq!(hasher.finish(), mix.finish());
+    }
+
+    /// A standard map tells apart bytes that CRC-32C hashes alike under every
+    /// seed, as its polynomial divides their difference.
+    #[test]
+    fn a_map_under_a_seed_tells_apart_what_a_crc_does_not() {
+        const POLYNOMIAL: u64 = 1 | 0x82F6_3B78 << 1;
+        let seed = Seed::new();
+        let of = |word: u64| {
+            let mut hasher = seed.build_hasher();
+            hasher.write(&word.to_le_bytes());
+            hasher.finish()
+        };
+        assert_ne!(of(0), of(POLYNOMIAL));
     }
 
     /// Every slice of a text hashes apart from every other, through the
