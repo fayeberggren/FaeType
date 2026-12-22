@@ -82,7 +82,7 @@ pub const MEMORY: u64 = 64 << 20;
 pub const MAX_WORK: u64 = 1 << 30;
 
 /// The most pixel operations one picture drawn at `size` may take, counted
-/// before it draws:
+/// before it draws, each at most about 100 instructions with AVX2:
 ///
 /// - reading its ops, 32 for each and more for what they hold;
 /// - for each pixel of its own surface, of a layer, and of what a paint or a

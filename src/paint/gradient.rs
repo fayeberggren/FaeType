@@ -30,11 +30,11 @@
 //! space, sampled over [0°, 360°); repeated or reflected with equal angles,
 //! it draws nothing.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::pixels::{Block, Cover, LANES};
 use super::{Affine, Color, Image, Paint, Pixel, Space, fraction, invert};
-use crate::image::color::{srgb_decode, srgb_encode};
+use crate::image::color::{decode, decode_table, encode};
 
 /// How a colour line extends past its stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -134,12 +134,6 @@ pub struct ImagePaint {
     pub extend: Extend,
 }
 
-/// The decoding of every sRGB-encoded byte to linear light. O(256) once.
-pub(crate) fn decode_table() -> &'static [f32; 256] {
-    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| std::array::from_fn(|i| srgb_decode(i as f64 / 255.0) as f32))
-}
-
 /// A straight sRGB-encoded colour as premultiplied in `space`, NaN
 /// components as 0. O(1).
 #[inline(always)]
@@ -148,11 +142,28 @@ pub fn premultiply(color: Color, space: Space) -> [f32; 4] {
     let c = |v: f32| {
         let v = fraction(v);
         match space {
-            Space::Linear => srgb_decode(f64::from(v)) as f32 * a,
+            Space::Linear => decode(v) * a,
             Space::Srgb => v * a,
         }
     };
     [c(color[0]), c(color[1]), c(color[2]), a]
+}
+
+/// Colours premultiplied in `from`, premultiplied in `to`. O(1).
+#[inline(always)]
+pub(super) fn convert(block: Block, from: Space, to: Space) -> Block {
+    #[inline(always)]
+    fn by(block: Block, curve: impl Fn(f32) -> f32) -> Block {
+        block.map(|[r, g, b, a]| {
+            let c = |v: f32| curve(fraction(v / a)) * a;
+            [c(r), c(g), c(b), a]
+        })
+    }
+    match (from, to) {
+        (Space::Srgb, Space::Linear) => by(block, decode),
+        (Space::Linear, Space::Srgb) => by(block, encode),
+        _ => block,
+    }
 }
 
 /// A colour line prepared for lookups: stops sorted, colours in the
@@ -271,33 +282,17 @@ impl Ramp {
             }
         }
         // From the interpolation's form.
-        match (self.interpolation, self.space) {
-            (Interpolation::LinearPremultiplied, Space::Linear)
-            | (Interpolation::SrgbPremultiplied, Space::Srgb) => block,
-            (Interpolation::SrgbStraight, Space::Srgb) => {
-                block.map(|c| premultiply(c, Space::Srgb))
-            }
-            (Interpolation::SrgbStraight, Space::Linear) => {
-                block.map(|c| premultiply(c, Space::Linear))
-            }
-            (Interpolation::LinearPremultiplied, Space::Srgb) => {
-                block.map(|c| premultiply(unpremultiply(c, srgb_encode), Space::Srgb))
-            }
-            (Interpolation::SrgbPremultiplied, Space::Linear) => {
-                block.map(|c| premultiply(unpremultiply(c, |v| v), Space::Linear))
-            }
+        let space = self.space;
+        match self.interpolation {
+            Interpolation::LinearPremultiplied => convert(block, Space::Linear, space),
+            Interpolation::SrgbPremultiplied => convert(block, Space::Srgb, space),
+            Interpolation::SrgbStraight => convert(
+                block.map(|c| premultiply(c, Space::Srgb)),
+                Space::Srgb,
+                space,
+            ),
         }
     }
-}
-
-/// A premultiplied colour unpremultiplied, each component then mapped by
-/// `f`. O(1).
-fn unpremultiply(c: [f32; 4], f: fn(f64) -> f64) -> Color {
-    if c[3] <= 0.0 {
-        return [0.0; 4];
-    }
-    let u = |v: f32| f(f64::from((v / c[3]).clamp(0.0, 1.0))) as f32;
-    [u(c[0]), u(c[1]), u(c[2]), c[3]]
 }
 
 /// A paint prepared for one fill.

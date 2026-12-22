@@ -24,8 +24,49 @@ pub fn srgb_encode(value: f64) -> f64 {
     }
 }
 
+/// [`srgb_decode`], to within 7 × 10⁻⁷ of its value, by [`power`]. O(1).
+#[inline(always)]
+pub(crate) fn decode(value: f32) -> f32 {
+    let (line, curve) = (
+        value * (1.0 / 12.92),
+        power((value + 0.055) * (1.0 / 1.055)),
+    );
+    if value <= 0.04045 { line } else { curve }
+}
+
+/// [`srgb_encode`], to within 6 × 10⁻⁷, by [`root`]. O(1).
+#[inline(always)]
+pub(crate) fn encode(value: f32) -> f32 {
+    let (line, curve) = (value * 12.92, root(value) * 1.055 - 0.055);
+    if value <= 0.003_130_8 { line } else { curve }
+}
+
+/// x^2,4 for x from 0,09 to 1: x² times a polynomial in x^¼, fitted to
+/// x^0,4 for the least greatest error. O(1).
+#[inline(always)]
+fn power(x: f32) -> f32 {
+    let t = x.sqrt().sqrt();
+    let high = ((-0.028_459_048 * t + 0.153_032_63) * t - 0.394_785_6) * t;
+    x * x * ((((high + 1.030_351_6) * t + 0.253_800_12) * t) - 0.013_939_854)
+}
+
+/// x^(1/2,4) for x from 0,003 to 1, to within 5,4 × 10⁻⁷: a polynomial in x^⅛
+/// through its values at the Chebyshev nodes of that range. O(1).
+#[inline(always)]
+fn root(x: f32) -> f32 {
+    let t = x.sqrt().sqrt().sqrt();
+    let high = ((-0.032_131_246 * t + 0.296_141_4) * t + 0.862_714_05) * t;
+    (((high - 0.155_091_8) * t + 0.031_451_847) * t) - 0.003_084_345
+}
+
+/// The decoding of every sRGB-encoded byte to linear light. O(256) once.
+pub(crate) fn decode_table() -> &'static [f32; 256] {
+    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| srgb_decode(i as f64 / 255.0) as f32))
+}
+
 /// A value on 0 to 1 as the nearest 8-bit step.
-fn to_byte(value: f64) -> u8 {
+pub(crate) fn to_byte(value: f64) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
@@ -230,6 +271,22 @@ mod tests {
         assert_eq!(pixels[8..12], [0, 0, 0, 0]);
         let quarter = to_byte(srgb_encode(srgb_decode(188.0 / 255.0) * 64.0 / 255.0));
         assert_eq!(pixels[12..], [quarter, quarter, quarter, 64]);
+    }
+
+    #[test]
+    fn single_precision_follows_the_curve() {
+        for bits in (0..=1.0f32.to_bits())
+            .step_by(997)
+            .chain([1.0f32.to_bits()])
+        {
+            let value = f32::from_bits(bits);
+            let (light, step) = (srgb_decode(value.into()), srgb_encode(value.into()));
+            assert!(
+                (f64::from(decode(value)) - light).abs() <= 7e-7 * light + 1e-40,
+                "{value}"
+            );
+            assert!((f64::from(encode(value)) - step).abs() <= 6e-7, "{value}");
+        }
     }
 
     #[test]

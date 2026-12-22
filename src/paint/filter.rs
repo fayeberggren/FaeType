@@ -44,16 +44,16 @@
 //! primitive charges its result's pixels once for the result and once for each
 //! input, mixing two under a blend mode counting as a group's composite does; a
 //! blur those its passes run over, 10 times for boxes and 16 times for
-//! recursive passes; and an image converted into another space 4 times. Each
-//! image held charges its bytes against the memory limit until its last reader
-//! has run, and a box blur its sums and rows while it runs.
+//! recursive passes; and an image converted into another space once. Each image
+//! held charges its bytes against the memory limit until its last reader has
+//! run, and a box blur its sums and rows while it runs.
 
 use super::blend::Mode;
 use super::canvas::Canvas;
+use super::gradient::convert;
 use super::pixels::{Block, LANES, Plane, blocks, worked};
 use super::plan::painted;
 use super::{Bounds, Color, Error, MAX_SIDE, MEMORY, Pixel, Space, fraction, premultiply};
-use crate::image::color::{srgb_decode, srgb_encode};
 
 /// A filter in device pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -142,11 +142,6 @@ pub enum Kind {
 /// beside the source and a result kept for later, and a box blur's scratch
 /// too.
 const WHOLE: u64 = (MEMORY - Lines::size(MAX_SIDE as usize)) / 5;
-
-/// The pixel operations of converting a pixel between linear light and
-/// sRGB-encoded values, whose three powers take 380 instructions: with 4,
-/// each takes about what the heaviest of a primitive do.
-const CONVERSION: u64 = 4;
 
 /// The pixels from `x0` to `x1` and `y0` to `y1`. O(1).
 fn spanning([x0, x1]: [i32; 2], [y0, y1]: [i32; 2]) -> Bounds {
@@ -495,7 +490,7 @@ impl Reader<'_> {
     fn conversion(&self, window: Bounds) -> u64 {
         match self.image {
             Some(image) if !self.alpha && image.space != self.space => {
-                CONVERSION * worked(&window.intersect(&image.plane.window()))
+                worked(&window.intersect(&image.plane.window()))
             }
             _ => 0,
         }
@@ -507,8 +502,7 @@ impl Reader<'_> {
         let row = self.image.map(|image| (image.plane.row(y), image.space));
         move |x| match &row {
             Some((row, _)) if self.alpha => row.from(x).map(|[.., a]| [0.0, 0.0, 0.0, a]),
-            Some((row, space)) if *space == self.space => row.from(x),
-            Some((row, space)) => row.from(x).map(|p| convert(p, *space, self.space)),
+            Some((row, space)) => convert(row.from(x), *space, self.space),
             None => Block::default(),
         }
     }
@@ -620,11 +614,11 @@ impl Canvas {
         let last = images.held.pop().flatten();
         let mut image = last.expect("the last result, which no primitive frees");
         if image.space != space {
-            self.spend(CONVERSION * worked(&image.plane.window()))?;
+            self.spend(worked(&image.plane.window()))?;
             let from = image.space;
             image
                 .plane
-                .map(|_| move |_, block| block.map(|p| convert(p, from, space)));
+                .map(|_| move |_, block| convert(block, from, space));
         }
         Ok(image.plane)
     }
@@ -706,7 +700,7 @@ impl Canvas {
                     .intersect(&ink)
                     .intersect(&images.frame);
                 let shadow = self.blur(images, index, *input, space, *sigma, shadowed)?;
-                let flood = convert(premultiply(*color, Space::Srgb), Space::Srgb, space);
+                let flood = premultiply(*color, space);
                 plane.map(|y| {
                     let row = shadow.row(y.saturating_sub(dy));
                     move |x, block| {
@@ -837,23 +831,6 @@ impl Canvas {
             }
         }
     }
-}
-
-/// The colour `c`, premultiplied in `from`, premultiplied in `to`. O(1).
-fn convert(c: [f32; 4], from: Space, to: Space) -> [f32; 4] {
-    if from == to || c[3] <= 0.0 {
-        return if c[3] <= 0.0 { [0.0; 4] } else { c };
-    }
-    let a = c[3];
-    let map = |v: f32| {
-        let v = f64::from((v / a).clamp(0.0, 1.0));
-        let v = match to {
-            Space::Linear => srgb_decode(v),
-            Space::Srgb => srgb_encode(v),
-        };
-        v as f32 * a
-    };
-    [map(c[0]), map(c[1]), map(c[2]), a]
 }
 
 /// The inputs `kind` reads. O(inputs).

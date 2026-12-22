@@ -7,7 +7,7 @@
 //!
 //! [`Form::Texture`]: crate::image::Form::Texture
 
-use crate::paint::gradient::decode_table;
+use crate::image::color::decode_table;
 use crate::paint::pixels::{Block, Encode, Form, LANES};
 use crate::simd::Kernel;
 

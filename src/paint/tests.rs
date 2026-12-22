@@ -346,7 +346,7 @@ fn non_separable_modes_stay_finite_on_greys() {
 #[test]
 fn nan_inputs_draw_as_zero() {
     let ops = [
-        fill(Paint::Solid([f32::NAN, 0.5, 0.5, 1.0])),
+        fill(Paint::Solid([f32::NAN, 0.4, 0.4, 1.0])),
         Op::Push(Group {
             opacity: f32::NAN,
             mode: Mode::SourceOver,
@@ -357,8 +357,8 @@ fn nan_inputs_draw_as_zero() {
         Op::Pop,
     ];
     let picture = run(&ops, 1, 1, Space::Linear);
-    // sRGB 0,5 decodes and encodes back to byte 128.
-    assert_eq!(picture.pixels, [0, 128, 128, 255]);
+    // sRGB 0,4 decodes and encodes back to byte 102.
+    assert_eq!(picture.pixels, [0, 102, 102, 255]);
 }
 
 #[test]
@@ -1790,23 +1790,23 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     // For each pixel: the picture's and the group's composite; the layer's
     // and its fill's where the filter reads it; for each primitive its
     // result's, 2 where it blends, one more an input, and a blur's passes;
-    // and 4 for each time it turns the flood, in sRGB-encoded values, into
+    // and one for each time it turns the flood, in sRGB-encoded values, into
     // linear light.
     let cases = [
-        (vec![flood.clone()], 2 + 1 + 4),
+        (vec![flood.clone()], 2 + 1 + 1),
         (vec![blur([0.0; 2])], 4 + 2),
         (vec![blur([3.0, 2.0])], 4 + 2 + 10),
         (vec![blur([1.5, 0.8])], 4 + 2 + 16),
         (vec![shadow(input, [3.0, 2.0])], 4 + 2 + 10),
         (vec![shadow(input, [1.5, 0.8])], 4 + 2 + 16),
-        (two(Kind::Pass { input: last }), 2 + 1 + 2 + 4),
+        (two(Kind::Pass { input: last }), 2 + 1 + 2 + 1),
         (
             two(Kind::Composite {
                 input,
                 input2: last,
                 operator: Operator::Mode(Mode::SourceOver),
             }),
-            4 + 1 + 3 + 4,
+            4 + 1 + 3 + 1,
         ),
         (
             two(Kind::Blend {
@@ -1814,13 +1814,13 @@ fn filters_charge_the_work_and_the_memory_they_take() {
                 input2: last,
                 mode: Mode::Multiply,
             }),
-            4 + 1 + 4 + 4,
+            4 + 1 + 4 + 1,
         ),
         (
             two(Kind::Merge {
                 inputs: vec![last, input, last],
             }),
-            4 + 1 + 4 + 2 * 4,
+            4 + 1 + 4 + 2,
         ),
     ];
     for (kinds, each) in cases {

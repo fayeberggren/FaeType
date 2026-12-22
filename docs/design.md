@@ -1979,7 +1979,7 @@ work fits it:
 | SVG stroke | 802,3 | 710,9 | 571,7 | 512,0 | 346,6 | 172,9 | 94,1 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
 | Colour picture | 5,0 | 5,2 | 5,9 | 8,2 | 13,1 | 16,3 | 5,8 |
-| SVG picture | 86,4 | 47,7 | 26,9 | 18,2 | 15,9 | 20,1 | Past it |
+| SVG picture | 87,1 | 48,4 | 27,7 | 19,2 | 17,7 | 24,7 | Past it |
 
 | Row | What was drawn |
 |---|---|
@@ -2616,9 +2616,9 @@ No COLR glyph's picture passes the memory, up to 4.096 px a side. Of resvg's
 | Size | Documents in parts | Most parts | Work, against drawing whole |
 |---|---|---|---|
 | 1.024 px | 1 | 2 | 1,06 times |
-| 2.048 px | 228 | 14 | 1,05 times on average, 2,05 at most |
-| 3.072 px | 287 | 30 | 1,20 times on average, 3,90 at most |
-| 4.096 px | 274 | 24 | 1,10 times on average, 3,42 at most |
+| 2.048 px | 228 | 14 | 1,06 times on average, 2,13 at most |
+| 3.072 px | 287 | 30 | 1,22 times on average, 4,18 at most |
+| 4.096 px | 274 | 24 | 1,10 times on average, 3,50 at most |
 
 **Filter regions** may have any size. A filter runs over its whole region up to
 4 s² pixels, 819.196 pixels, and 4.096 px a side. A larger region is cut to the
@@ -2656,7 +2656,7 @@ a picture of 1.024 px, 52 of its 256 tiles of 64 px do, and none of its tiles of
   or twice more for two mixed under a blend mode; those that a blur's passes run
   over, 10 times for boxes and 16 for recursive passes; and those converted
   between linear light and sRGB-encoded values, as an input or as the filter's
-  result, 4 times;
+  result;
 - 8 for each cell that the walk of a coverage line crosses, but for horizontal
   lines, and 1 for each line in each band of 32 rows after the first.
 
@@ -2676,11 +2676,11 @@ which makes each of these cost what others do. On a CPU with AVX2:
 |---|---|
 | A 16th of a stroke's unit, with its outline written as polygons | 1 to 28. The heaviest strokes are of curves much tighter than the pen, up to the limit of vertices |
 | Of a solid fill | 5 to 38, the most where it is one pixel wide |
-| Of a gradient | 27 to 84, or up to 170 where up to 13 stops lie within a few pixels, and up to 417 where its colours interpolate in another space than the picture's |
+| Of a gradient | 27 to 84, or up to 170 where up to 13 stops lie within a few pixels |
 | Of an image | 50 to 82 |
 | Of a group | 15 to 38, or up to 70 under a blend mode, hue the heaviest |
-| Of a filter | 16 to 100 |
-| Of the picture's own | 8 to 26 |
+| Of a filter | 16 to 69 |
+| Of the picture's own | 8 to 43, the most of a translucent picture in sRGB-encoded values |
 | Of reading the operations | 5 to 33 |
 
 **A COLR glyph's decoding work** counts:

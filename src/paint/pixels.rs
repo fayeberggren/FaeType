@@ -10,10 +10,9 @@
 //! a window of device pixels.
 
 use std::ops::Range;
-use std::sync::OnceLock;
 
 use super::{Bounds, Pixel, blend, blend::Mode, fraction};
-use crate::image::color::srgb_decode;
+use crate::image::color::{decode, encode, srgb_decode, srgb_encode, to_byte};
 use crate::simd::{Kernel, Task};
 
 /// The pixels a block holds.
@@ -330,38 +329,19 @@ pub(crate) enum Form {
     Straight,
 }
 
-/// The linear-light value at each midpoint between two consecutive
-/// sRGB-encoded bytes: a value encodes, rounded to nearest, to the count
-/// of midpoints at or below it. O(256) once.
-fn encode_thresholds() -> &'static [f32; 255] {
-    static TABLE: OnceLock<[f32; 255]> = OnceLock::new();
-    TABLE.get_or_init(|| std::array::from_fn(|i| srgb_decode((i as f64 + 0.5) / 255.0) as f32))
-}
-
-/// A premultiplied pixel in `form`, NaN as 0: what [`Encode`] gives.
-/// O(log 256).
+/// A premultiplied pixel in `form`, NaN as 0: what [`Encode`] gives. O(1).
 pub(super) fn encoded([r, g, b, a]: Pixel, form: Form) -> [u8; 4] {
     let a = fraction(a);
     let color = |c: f32| {
-        let straight = || f64::from(fraction(c / a));
-        let light = match form {
-            _ if a == 0.0 => 0.0,
-            Form::Linear => fraction(c).min(a),
-            Form::Srgb => srgb_decode(straight()) as f32 * a,
-            Form::Straight => return (straight() * 255.0).round() as u8,
-        };
-        encode_thresholds().partition_point(|&t| t <= light) as u8
+        let straight = if a > 0.0 { fraction(c / a) } else { 0.0 };
+        let (straight, a) = (f64::from(straight), f64::from(a));
+        to_byte(match form {
+            Form::Linear => srgb_encode(f64::from(fraction(c)).min(a)),
+            Form::Srgb => srgb_encode(srgb_decode(straight) * a),
+            Form::Straight => straight,
+        })
     };
-    [color(r), color(g), color(b), (a * 255.0).round() as u8]
-}
-
-/// x^(1/2,4) for x from 0,003 to 1, within 5,4 × 10⁻⁷: a polynomial in x^⅛
-/// through its values at the Chebyshev nodes of that range. O(1).
-#[inline(always)]
-fn root(x: f32) -> f32 {
-    let t = x.sqrt().sqrt().sqrt();
-    let high = ((-0.032_131_246 * t + 0.296_141_4) * t + 0.862_714_05) * t;
-    (((high - 0.155_091_8) * t + 0.031_451_847) * t) - 0.003_084_345
+    [color(r), color(g), color(b), to_byte(f64::from(a))]
 }
 
 /// How near the middle between two bytes [`encoded`] decides: more than twice
@@ -369,10 +349,7 @@ fn root(x: f32) -> f32 {
 const NEAR: f32 = 1.0 / 2048.0;
 
 /// A premultiplied pixel in `form`, on 0 to 255, not yet rounded, each
-/// component within half of [`NEAR`]; one it cannot give is halfway between
-/// two bytes. Encoding c / a, decoded and multiplied by a, is (c / a +
-/// 0,055) a^(1/2,4) − 0,055, but where either end is on the curve's line.
-/// O(1).
+/// component within half of [`NEAR`]. O(1).
 #[inline(always)]
 fn steps([r, g, b, a]: Pixel, form: Form) -> Pixel {
     let clamp = |v: f32, most: f32| {
@@ -380,35 +357,16 @@ fn steps([r, g, b, a]: Pixel, form: Form) -> Pixel {
         if v < most { v } else { most }
     };
     let a = clamp(a, 1.0);
-    let scale = if form == Form::Srgb {
-        root(a) * 255.0
-    } else {
-        0.0
-    };
-    let color = |c: f32| match form {
-        Form::Linear => {
-            let c = clamp(c, a);
-            if c <= 0.003_130_8 {
-                c * (12.92 * 255.0)
-            } else {
-                root(c) * (1.055 * 255.0) - 0.055 * 255.0
+    let color = |c: f32| {
+        255.0
+            * match form {
+                Form::Linear => encode(clamp(c, a)),
+                Form::Srgb => encode(decode(clamp(c / a, 1.0)) * a),
+                Form::Straight if a > 0.0 => clamp(c / a, 1.0),
+                Form::Straight => 0.0,
             }
-        }
-        Form::Srgb => {
-            let c = clamp(c / a, 1.0);
-            let curve = (c + 0.055) * scale - 0.055 * 255.0;
-            if c <= 0.04045 {
-                c * a * 255.0
-            } else if curve >= 10.5 {
-                curve
-            } else {
-                0.5
-            }
-        }
-        Form::Straight if a > 0.0 => clamp(c / a, 1.0) * 255.0,
-        Form::Straight => 0.0,
     };
-    [color(r), color(g), color(b), a * 255.0]
+    [color(r), color(g), color(b), 255.0 * a]
 }
 
 /// Writes a row's pixels in `form` as RGBA8 over all of `out`, NaN as 0, from
