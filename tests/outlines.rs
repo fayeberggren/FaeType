@@ -62,8 +62,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use faetype::face::{Face, FaceInstance, GlyphRaster, MAX_FLATTENED, Meter, RasterWork, Scratch};
-use faetype::fit::{MAX_REFERENCE_WORK, Mode};
+use faetype::face::{
+    Face, FaceInstance, GlyphRaster, MAX_FLATTENED, MAX_REFERENCE_WORK, Meter, RasterWork, Scratch,
+};
+use faetype::fit::{Globals, Mode};
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
 use faetype::overlap::Sweep;
@@ -782,13 +784,37 @@ fn locations(face: &Face) -> (Vec<Vec<(Tag, f32)>>, usize) {
     (locations, inside)
 }
 
+/// The decoder work the reference glyphs of `instance` take together, for
+/// a face of the character mapping `mapped`. O(as for [`Globals::new`]).
+fn reference_work(instance: &FaceInstance, mapped: &[(char, u16)], scratch: &mut Scratch) -> u64 {
+    let face = instance.face();
+    let mut work = 0;
+    Globals::new(
+        face.units_per_em(),
+        face.glyph_count,
+        |visit| {
+            for &(c, glyph) in mapped {
+                visit(u32::from(c), glyph);
+            }
+        },
+        &|c| instance.glyph(c),
+        &mut |glyph, commands| {
+            let loaded = instance.outline(glyph, IDENTITY, scratch, commands);
+            work += scratch.work();
+            loaded.is_ok()
+        },
+        Vec::new(),
+    );
+    work
+}
+
 /// Every glyph of `path`'s faces, named `name`, at each location within
 /// the decoder-work limit, the reference glyphs there within theirs, and at
-/// the default location and those inside flattened at [`FLATTEN_SIZE`], and filled and stroked at each of
-/// [`FILL_SIZES`] ([`check_fill`], [`check_stroke`]).
-/// O(f × l × g × (w + n + z × r)) for f faces, l locations, g glyphs, w
-/// work units each, n points sampled, z sizes, and r, a fill's and a
-/// stroke's cost.
+/// the default location and those inside flattened at [`FLATTEN_SIZE`], and
+/// filled and stroked at each of [`FILL_SIZES`] ([`check_fill`],
+/// [`check_stroke`]). O(f × l × g × (w + n + z × r)) for f faces, l
+/// locations, g glyphs, w work units each, n points sampled, z sizes, and
+/// r, a fill's and a stroke's cost.
 fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks) {
     let data = fs::read(path).unwrap();
     let faces = faetype::container::faces(&data).unwrap_or(1);
@@ -802,9 +828,12 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
         let face = Arc::new(face);
         let scale = FLATTEN_SIZE / f32::from(face.units_per_em());
         let (locations, inside) = locations(&face);
+        let mapped: Vec<(char, u16)> = ('\0'..=char::MAX)
+            .filter_map(|c| Some((c, face.glyph(c)?)))
+            .collect();
         for (place, location) in locations.iter().enumerate() {
             let instance = FaceInstance::new(face.clone(), location);
-            let references = instance.fit_globals().reference_work();
+            let references = reference_work(&instance, &mapped, &mut scratch);
             let at = || format!("{name} face {index} at {location:?}");
             peaks.references.take(references, at);
             report.check(if references <= MAX_REFERENCE_WORK / REFERENCE_MARGIN {

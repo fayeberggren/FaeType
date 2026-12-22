@@ -37,18 +37,6 @@ const NO_STYLE: u8 = 0;
 /// A glyph no character maps to, which takes the face's main style.
 const UNSET: u8 = u8::MAX;
 
-/// The most decoder work ([`crate::outline::Work`]) the loads of one face
-/// instance's reference glyphs may take together, past which the
-/// characters left count as ones the face lacks: 2²⁵ units, at most about
-/// 4,3 × 10⁹ instructions with their measuring, 2,3 times the 14.460.012
-/// of the heaviest real face measured, Handjet at a corner of its design
-/// space.
-pub const MAX_REFERENCE_WORK: u64 = 1 << 25;
-
-/// Draws a glyph in font units within a limit of decoder work, giving
-/// whether it did and the work it took.
-type Load<'a> = dyn FnMut(u16, u64, &mut Vec<Command>) -> (bool, u64) + 'a;
-
 /// A face instance's fitting metrics.
 #[derive(Debug, Default)]
 pub struct Globals {
@@ -56,7 +44,6 @@ pub struct Globals {
     styles: Vec<Style>,
     glyph_style: Vec<u8>,
     blues: Vec<Blues>,
-    reference_work: u64,
 }
 
 /// A zone at a size: in font units, and its reference and overshoot
@@ -136,21 +123,19 @@ impl Globals {
     /// Measures a face of `units_per_em` and `glyph_count` glyphs:
     /// `mappings` calls its argument with characters and the glyphs the
     /// face's `cmap` maps them to, `glyph` maps a character, `load` draws
-    /// a glyph in font units at the instance within a limit of decoder
-    /// work, giving whether it did and the work it took, together at most
-    /// [`MAX_REFERENCE_WORK`], and `blues` are its CFF Private DICTs'
-    /// zones. A glyph takes the script of the first character of a listed
-    /// script `mappings` gives it, and a glyph of none the script most
-    /// glyphs take. O(n × c + g + Σ (l_r + p_r log p_r)) for n mapped
-    /// characters, c ≤ 5 codes of each of the 54 scripts looked up where
-    /// the script changes, g glyphs, and each reference glyph's load l_r
-    /// and points p_r.
+    /// a glyph in font units at the instance, `false` when it fails, and
+    /// `blues` are its CFF Private DICTs' zones. A glyph takes the script
+    /// of the first character of a listed script `mappings` gives it, and
+    /// a glyph of none the script most glyphs take. O(n × c + g + Σ (l_r +
+    /// p_r log p_r)) for n mapped characters, c ≤ 5 codes of each of the
+    /// 54 scripts looked up where the script changes, g glyphs, and each
+    /// reference glyph's load l_r and points p_r.
     pub fn new(
         units_per_em: u16,
         glyph_count: u16,
         mappings: impl FnOnce(&mut dyn FnMut(u32, u16)),
         glyph: &dyn Fn(char) -> Option<u16>,
-        load: &mut Load,
+        load: &mut dyn FnMut(u16, &mut Vec<Command>) -> bool,
         blues: Vec<Blues>,
     ) -> Globals {
         let mut script_of_glyph = vec![UNSET; usize::from(glyph_count)];
@@ -185,7 +170,6 @@ impl Globals {
             units_per_em: units,
             glyph,
             load,
-            work: 0,
             commands: Vec::new(),
             points: Points::default(),
             autofit: autofit::Scratch::default(),
@@ -217,15 +201,7 @@ impl Globals {
             styles,
             glyph_style,
             blues,
-            reference_work: measure.work,
         }
-    }
-
-    /// The decoder work the reference glyphs' loads took, which passes
-    /// [`MAX_REFERENCE_WORK`] by at most the last one's step past its
-    /// limit. O(1).
-    pub fn reference_work(&self) -> u64 {
-        self.reference_work
     }
 
     pub fn units_per_em(&self) -> f32 {
@@ -299,9 +275,7 @@ impl Globals {
 struct Measure<'a> {
     units_per_em: f32,
     glyph: &'a dyn Fn(char) -> Option<u16>,
-    load: &'a mut Load<'a>,
-    /// The decoder work the loads took so far.
-    work: u64,
+    load: &'a mut dyn FnMut(u16, &mut Vec<Command>) -> bool,
     commands: Vec<Command>,
     points: Points,
     autofit: autofit::Scratch,
@@ -314,20 +288,14 @@ fn median(values: &mut [f32]) -> Option<f32> {
 }
 
 impl Measure<'_> {
-    /// Loads the glyph of `c` into the points, `false` without one or
-    /// without work left for it. O(its points).
+    /// Loads the glyph of `c` into the points, `false` without one.
+    /// O(its points).
     fn load(&mut self, c: char) -> bool {
-        let left = MAX_REFERENCE_WORK.saturating_sub(self.work);
-        if left == 0 {
-            return false;
-        }
         let Some(glyph) = (self.glyph)(c) else {
             return false;
         };
         self.commands.clear();
-        let (loaded, work) = (self.load)(glyph, left, &mut self.commands);
-        self.work += work;
-        if !loaded {
+        if !(self.load)(glyph, &mut self.commands) {
             return false;
         }
         self.points.load(&self.commands);

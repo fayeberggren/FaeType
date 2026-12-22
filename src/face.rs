@@ -756,6 +756,13 @@ const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 /// of Geist Pixel, had it no `HVAR`, takes 8.281.
 const PHANTOM_DRAIN: u64 = 1 << 19;
 
+/// The most decoder work ([`Scratch::work`]) an instance's reference glyphs
+/// may take together ([`FaceInstance::fit_globals`]), a character past it
+/// counting as one the face lacks: 2²⁵ units, at most about 4,3 × 10⁹
+/// instructions with their measuring, 2,3 times the 14.460.012 of the
+/// heaviest real face measured, Handjet at a corner of its design space.
+pub const MAX_REFERENCE_WORK: u64 = 1 << 25;
+
 /// The most points one glyph's flattening may sample, kept or dropped:
 /// 2²¹, 16 MiB of 24.8 points, sized from the raster limit. A curve's
 /// samples grow with the square root of its size, and the heaviest glyph
@@ -1449,9 +1456,10 @@ impl FaceInstance {
     /// Grid fitting's metrics of the instance, measured on the first call:
     /// each character `cmap` covers is looked up once, except in a 3/0
     /// subtable of the Symbol encoding, which has no Windows 3.1 font page
-    /// and whose dingbat faces' glyphs are of no script. O(s + c log s + g +
-    /// the reference glyphs' loads) once for s segments or groups, the c
-    /// codes they span, and g glyphs ([`Globals::new`]).
+    /// and whose dingbat faces' glyphs are of no script, and the reference
+    /// characters' glyphs load within [`MAX_REFERENCE_WORK`]. O(s + c log
+    /// s + g + the reference glyphs' loads) once for s segments or groups,
+    /// the c codes they span, and g glyphs ([`Globals::new`]).
     pub fn fit_globals(&self) -> &Globals {
         self.0.fit.get_or_init(|| {
             let face = &self.0.face;
@@ -1472,6 +1480,7 @@ impl FaceInstance {
                 _ => Vec::new(),
             };
             let mut scratch = Scratch::default();
+            let mut left = MAX_REFERENCE_WORK;
             Globals::new(
                 face.head.units_per_em,
                 face.glyph_count,
@@ -1488,11 +1497,12 @@ impl FaceInstance {
                     }
                 },
                 &|c| face.glyph(c),
-                &mut |glyph, limit, commands| {
-                    let limit = limit.min(MAX_WORK);
+                &mut |glyph, commands| {
+                    let limit = left.min(MAX_WORK);
                     let loaded =
                         self.outline_within(glyph, IDENTITY, &mut scratch, commands, limit);
-                    (loaded.is_ok(), scratch.work())
+                    left = left.saturating_sub(scratch.work);
+                    loaded.is_ok()
                 },
                 blues,
             )
@@ -2574,19 +2584,56 @@ mod tests {
         assert_eq!(origins(&face, 900.0), [None; 3]);
     }
 
-    #[test]
-    fn heavy_varied_advances_strain_their_face_and_extents_do_not() {
-        // Glyph 1 a contour of 40.000 points, and glyphs 2 to 16 each the
-        // glyph before as a component, so loading glyph 16 moves each
-        // point 15 times. Glyph 17 claims as many points, and 28 tuples
-        // list them all, unmoved.
-        let points: Vec<(i16, i16, bool)> = (0..40_000)
+    /// Glyph 1 a contour of 60.000 points, and glyphs 2 to 16 each the
+    /// glyph before as a component, so loading glyph 16 moves each point 15
+    /// times.
+    fn nested() -> Vec<Vec<u8>> {
+        let points: Vec<(i16, i16, bool)> = (0..60_000)
             .map(|i| ((i % 1000) as i16, (i / 1000) as i16, true))
             .collect();
         let mut glyphs = vec![vec![], simple_glyph(&[points], false)];
         for glyph in 1..16 {
             glyphs.push(composite(&[(glyph, 0x0002, [0, 0], vec![])]));
         }
+        glyphs
+    }
+
+    #[test]
+    fn reference_glyphs_load_within_their_work_limit() {
+        // Every character from '0' to 'z' maps to one glyph, so measuring
+        // Latin loads it 47 times: for 3 standard characters, then for 8,
+        // 8, 7, 8, 8, and 5 of a zone each.
+        let measured = |glyph: u16| {
+            let mut cmap = Bytes::default();
+            cmap.u16(0).u16(1).u16(3).u16(1).u32(12);
+            let count = u16::from(b'z' - b'0') + 1;
+            cmap.u16(6).u16(10 + 2 * count).u16(0);
+            cmap.u16(u16::from(b'0')).u16(count);
+            for _ in 0..count {
+                cmap.u16(glyph);
+            }
+            let face = instance(font_with(&nested(), vec![(b"cmap", cmap.0)]));
+            let mut scratch = Scratch::default();
+            face.outline(glyph, IDENTITY, &mut scratch, &mut Vec::new())
+                .unwrap();
+            let zones = face.fit_globals().styles()[1].zones.len();
+            (zones, MAX_REFERENCE_WORK / scratch.work())
+        };
+        let (zones, loads) = measured(1);
+        assert!(loads >= 47);
+        assert_eq!(zones, 6);
+        // A zone counts once one of its characters loads.
+        let (zones, loads) = measured(16);
+        assert!(loads < 47);
+        let before = [3, 11, 19, 26, 34, 42];
+        assert_eq!(zones, before.iter().filter(|&&n| n < loads).count());
+    }
+
+    #[test]
+    fn heavy_varied_advances_strain_their_face_and_extents_do_not() {
+        // Glyph 16 moves glyph 1's points 15 times. Glyph 17 claims 40.000
+        // points, and 28 tuples list them all, unmoved.
+        let mut glyphs = nested();
         let mut claims = Bytes::default();
         claims.i16(1).bytes(&[0; 8]).u16(39_999).u16(0);
         glyphs.push(claims.0);

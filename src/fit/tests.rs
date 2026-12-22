@@ -327,45 +327,9 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
     assert_eq!(again, commands);
 }
 
-#[test]
-fn measures_reference_glyphs_within_their_work_limit() {
-    // A Latin face whose every letter is a square that takes `step` units
-    // to load.
-    let measured = |step: u64| {
-        let mut loads = 0;
-        let globals = Globals::new(
-            1000,
-            2,
-            |visit| visit(u32::from('a'), 1),
-            &|_| Some(1),
-            &mut |_, limit, commands| {
-                loads += 1;
-                if step > limit {
-                    return (false, limit + 1);
-                }
-                commands.extend(rectangles(&[(0.0, 0.0, 500.0, 500.0)]));
-                (true, step)
-            },
-            Vec::new(),
-        );
-        assert_eq!(globals.styles().len(), 2);
-        (
-            loads,
-            globals.styles()[1].zones.len(),
-            globals.reference_work(),
-        )
-    };
-    let (loads, zones, work) = measured(1);
-    assert_eq!((zones, work), (6, loads));
-    // The 10th load passes the limit, and none is tried after it: the
-    // first zone's 8 letters, after 3 standard ones, still measure it.
-    let step = MAX_REFERENCE_WORK / 9;
-    assert_eq!(measured(step), (10, 1, MAX_REFERENCE_WORK + 1));
-}
-
 /// Globals of a face of 1.000 units per em with no characters.
 fn empty_globals(blues: Vec<Blues>) -> Globals {
-    Globals::new(1000, 1, |_| {}, &|_| None, &mut |_, _, _| (false, 0), blues)
+    Globals::new(1000, 1, |_| {}, &|_| None, &mut |_, _| false, blues)
 }
 
 #[test]
@@ -449,9 +413,9 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
     // at 460 and the baseline at 0, and a bar from 450 to 470: at 20 ppem
     // its lower edge lies on pixel 9 and its upper edge in the x-height
     // zone, fitted to pixel 9 as well.
-    let mut load = |_: u16, _: u64, commands: &mut Vec<Command>| {
+    let mut load = |_: u16, commands: &mut Vec<Command>| {
         commands.extend(rectangles(&[(0.0, 0.0, 500.0, 460.0)]));
-        (true, 1)
+        true
     };
     let globals = Globals::new(
         1000,

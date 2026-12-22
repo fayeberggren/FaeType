@@ -36,7 +36,7 @@ mod scripts;
 #[cfg(test)]
 mod tests;
 
-pub use globals::{Globals, MAX_REFERENCE_WORK, Scaled};
+pub use globals::{Globals, Scaled};
 pub use points::Points;
 
 use super::outline::{Command, Hints, Kind};
