@@ -182,6 +182,19 @@ fn words_wider_than_the_line_break_at_graphemes() {
 }
 
 #[test]
+fn no_word_breaks_at_a_soft_hyphen() {
+    let text = "ab cd\u{ad}ef gh\u{ad}\u{301}ij\u{ad} kl\u{ad}";
+    // The words that hold them move to the next line whole, but where wider
+    // than it, and the hyphens draw nothing.
+    let lines = ["ab ", "cd\u{ad}ef ", "gh\u{ad}\u{301}ij\u{ad} ", "kl\u{ad}"];
+    let layout = mono(text, 6.0);
+    assert_eq!(texts(&layout, text), lines);
+    assert_eq!(layout.lines()[1].content_width(), 4.0 * ADVANCE);
+    let text = "ab\u{ad}cd";
+    assert_eq!(texts(&mono(text, 3.0), text), ["ab\u{ad}c", "d"]);
+}
+
+#[test]
 fn lines_partition_the_text() {
     let text = "Lorem ipsum dolor sit amet,\nconsectetur adipiscing\u{a0}elit.";
     for chars in [0.0, 1.0, 3.5, 8.0, 12.5, 30.0, f32::INFINITY] {
@@ -1511,6 +1524,7 @@ fn a_layout_keeps_its_lines_in_its_own_width() {
         "To be AV-To WAVE-Ta, To-day AVA",
         "ab \u{5d0}\u{5d1} cd \u{5d2}\u{5d3}\nef  gh",
         "To\tWAVE-To\t\u{5d0}\tab ",
+        "To\u{ad}VA\u{ad}Ta hy\u{ad}phen\u{ad}ation \u{5d0}\u{5d1}\u{ad}\u{5d2} A\u{ad}",
     ];
     let mut cache = ShapeCache::new();
     let mut wrapped = 0;

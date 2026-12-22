@@ -1058,7 +1058,8 @@ have no spaces between them. Advances come from the shaped runs.
 | A word is wider than the line, and so has no opportunity in it | It breaks at grapheme boundaries, as with CSS `overflow-wrap: anywhere`. So a line overflows only where one grapheme cluster is wider than it |
 | The layout has a line limit, and the text goes on past it | The last line ends with an ellipsis, U+2026 from the fallback chain, after the last grapheme cluster that fits, at the end of the paragraph's own direction |
 
-Words are not hyphenated.
+Words are not hyphenated: a soft hyphen draws nothing and is no place to break,
+as with CSS `hyphens: none`.
 
 **Tabs.** A tab draws nothing and advances to the next tab stop, as CSS Text 3
 (4.1.2) has it.

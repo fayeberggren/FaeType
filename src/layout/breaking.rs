@@ -23,6 +23,7 @@ use std::sync::Arc;
 use crate::shape::cache::ShapeCache;
 use crate::shape::unicode::is_default_ignorable;
 use crate::unicode::complex;
+use crate::unicode::props::{self, LineBreak};
 use crate::unicode::segment::{graphemes, line_breaks};
 
 use super::shaped::{Cluster, Kind, Shaped, Source, is_space, shape_range};
@@ -38,8 +39,10 @@ pub(super) const MANDATORY: u8 = 4;
 /// The break flags of each byte offset of a paragraph's `text`, from 0 to
 /// its length: its grapheme boundaries, its UAX #14 opportunities under
 /// [`line_breaks`]' tailoring for Chinese or Japanese, its dictionary
-/// breaks, and which breaks are mandatory. O(n) plus [`complex::breaks`]'
-/// dictionary walks.
+/// breaks, and which breaks are mandatory. A soft hyphen, with the marks on
+/// it (LB9), gives none after it, as with CSS `hyphens: none`: a word that
+/// broke there would need the hyphen it stands for. O(n) plus
+/// [`complex::breaks`]' dictionary walks.
 pub(super) fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
     let mut flags = vec![0u8; text.len() + 1];
     for at in graphemes(text) {
@@ -53,6 +56,13 @@ pub(super) fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
         }
     }
     complex::breaks(text, |at| flags[at] |= BREAK);
+    for (at, hyphen) in text.match_indices('\u{ad}') {
+        let after = at + hyphen.len();
+        let class = |c: &char| props::get(*c).line_break;
+        let mark = |c: &char| matches!(class(c), LineBreak::CM | LineBreak::ZWJ);
+        let marks = text[after..].chars().take_while(mark);
+        flags[after + marks.map(char::len_utf8).sum::<usize>()] &= !BREAK;
+    }
     flags[text.len()] |= BREAK | MANDATORY;
     flags
 }

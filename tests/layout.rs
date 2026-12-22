@@ -278,14 +278,14 @@ fn rebreaks(
 
 /// One `LineBreakTest.txt` case through layout. The breaks the file
 /// allows, with the dictionary's, at cluster boundaries are the usable
-/// ones. Without a width, lines end exactly at the mandatory breaks and
-/// paragraph ends. At 1,5 times the widest stretch between usable breaks
-/// plus a pixel, every line ends at a usable break, every mandatory break
-/// ends a line, a softly broken line could not have taken the next usable
-/// break (the content up to it is wider than the line), and the layout
-/// keeps the [`invariants`]; and the unwrapped layout [`rebreaks`] as new
-/// layouts break, returning its count of widths; both shape through
-/// `cache`. O(n²) for the widths, plus the invariants' and the
+/// ones, but those after a soft hyphen. Without a width, lines end exactly
+/// at the mandatory breaks and paragraph ends. At 1,5 times the widest
+/// stretch between usable breaks plus a pixel, every line ends at a usable
+/// break, every mandatory break ends a line, a softly broken line could not
+/// have taken the next usable break (the content up to it is wider than the
+/// line), and the layout keeps the [`invariants`]; and the unwrapped layout
+/// [`rebreaks`] as new layouts break, returning its count of widths; both
+/// shape through `cache`. O(n²) for the widths, plus the invariants' and the
 /// re-breaking's.
 fn line_break_case(
     cache: &mut ShapeCache,
@@ -345,6 +345,9 @@ fn line_break_case(
     complex::breaks(input, |at| {
         allowed.insert(at);
     });
+    let class = |c: char| props::get(c).line_break;
+    let mark = |c: char| matches!(class(c), LineBreak::CM | LineBreak::ZWJ);
+    allowed.retain(|&at| !input[..at].trim_end_matches(mark).ends_with('\u{ad}'));
     allowed.append(&mut forced.clone());
     allowed.insert(len);
     let usable: Vec<usize> = allowed.intersection(&starts).copied().collect();
