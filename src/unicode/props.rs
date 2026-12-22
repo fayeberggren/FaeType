@@ -7,9 +7,9 @@
 mod data;
 
 pub use data::{
-    BidiClass, BracketType, EastAsianWidth, GeneralCategory, GraphemeBreak, IndicConjunctBreak,
+    BidiClass, BracketType, EastAsianWidth, GeneralCategory, GraphemeBreak,
     IndicPositionalCategory, IndicSyllabicCategory, JoiningGroup, JoiningType, LineBreak,
-    Properties, QuickCheck, Script, SentenceBreak, VerticalOrientation, WordBreak,
+    Properties, QuickCheck, Script, VerticalOrientation,
 };
 
 /// The properties of `c`. O(1).
@@ -61,8 +61,6 @@ mod tests {
         assert_eq!(a.script, Script::Latin);
         assert_eq!(a.bidi_class, BidiClass::L);
         assert_eq!(a.line_break, LineBreak::AL);
-        assert_eq!(a.word_break, WordBreak::ALetter);
-        assert_eq!(a.sentence_break, SentenceBreak::Upper);
         assert_eq!(a.east_asian_width, EastAsianWidth::Na);
         assert!(a.cased && !a.case_ignorable);
 
@@ -76,7 +74,6 @@ mod tests {
 
         let virama = get('\u{94D}');
         assert_eq!(virama.canonical_combining_class, 9);
-        assert_eq!(virama.indic_conjunct_break, IndicConjunctBreak::Linker);
         assert_eq!(
             virama.indic_syllabic_category,
             IndicSyllabicCategory::Virama
@@ -84,10 +81,6 @@ mod tests {
         assert_eq!(
             virama.indic_positional_category,
             IndicPositionalCategory::Bottom
-        );
-        assert_eq!(
-            get('\u{915}').indic_conjunct_break,
-            IndicConjunctBreak::Consonant
         );
 
         assert_eq!(get('\u{301}').canonical_combining_class, 230);

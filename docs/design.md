@@ -2864,7 +2864,7 @@ every conformance file.
 | `props` | The properties of a character (below) | O(1), by a two-level table of deduplicated 256-entry blocks |
 | `normalize` | The normalisation forms NFC and NFD, and their compatibility versions NFKC and NFKD, which also replace variants such as full-width letters. Hangul is composed by rule. A quick check passes text already in form | O(n) |
 | `case` | Full case mapping and folding, with the special casing of Turkic languages and Lithuanian when a language is given | O(n) |
-| `segment` | Grapheme clusters (UAX #29, extended), words, and sentences, and line-break opportunities (UAX #14, tailored as below) | O(n) |
+| `segment` | Grapheme clusters (UAX #29, extended), words, and sentences, and line-break opportunities (UAX #14, tailored as below), by automata (below) | O(n) |
 | `complex` | Line breaking by dictionary for Thai, Lao, Khmer, and Myanmar (below) | O(n × 3) dictionary walks |
 | `bidi` | UAX #9: paragraph levels, isolates, bracket pairs, and line reordering (L1–L4) | O(n) per paragraph. Bracket pairing takes O(n) with a 63-entry stack |
 
@@ -2873,12 +2873,19 @@ every conformance file.
 - General category, script, and script extensions
 - Bidi class, `Bidi_Mirroring_Glyph`, and `Bidi_Paired_Bracket` with its type
 - Joining type and group
-- The classes for line, grapheme, word, and sentence breaks, and
-  `Indic_Conjunct_Break` (for UAX #29's rule GB9c)
+- The classes for line and grapheme breaks
 - `Default_Ignorable_Code_Point`, East Asian width, emoji properties, and
   vertical orientation
 - Indic syllabic and positional categories
 - Canonical combining class and case mappings
+
+**Boundary rules.** `tools/ucd-gen/src/segment.rs` holds the rules of UAX #14
+and UAX #29 in the annexes' own notation. The generator compiles each set to an
+automaton, a table with a row for each state and a column for each class, the
+characters that no rule of the set tells apart. A cell is the next state, and
+whether there is a boundary before the character. Where a rule also reads what
+follows a boundary, the cell of a later character decides it, so a text is read
+once, in order. The four tables take 16 KiB.
 
 **Line-break tailoring.** The opportunities are those of CSS
 `line-break: normal`:

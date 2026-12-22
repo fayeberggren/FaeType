@@ -1,0 +1,503 @@
+//! Boundary rules in the notation of UAX #14 and UAX #29, and the automata
+//! they compile to: a step for each character and one for the text's end.
+//!
+//! A rule is a line of its name, what stands before the boundary, an
+//! operator (`×` for no boundary, `÷` for one, `!` for a mandatory one), and
+//! what stands after it. The first rule that fits decides; where none does,
+//! there is no boundary. A side is a sequence of sets of characters, each a
+//! name, `Any`, `(A | B)`, `[^A B]`, `[A & B]`, or `[A - B]`, with `sot` and
+//! `eot` for the text's start and end. A `*` repeats a set, or a sequence in
+//! parentheses. The rules after `X M* →` don't see the characters of set M
+//! that follow one of set X, before which no boundary falls. A line
+//! `NAME = A` names a set.
+
+use std::collections::{BTreeSet, HashMap};
+use std::hash::Hash;
+
+/// The answers in a cell, below the next state. There is a boundary before
+/// the character.
+pub const BREAK: u16 = 1;
+/// It is mandatory.
+pub const MANDATORY: u16 = 2;
+/// Whether there is one depends on what follows.
+pub const HOLD: u16 = 4;
+/// There is one where [`HOLD`] was last answered.
+pub const HELD: u16 = 8;
+/// The bits of the answers.
+pub const ANSWERS: u32 = 4;
+
+/// A set of symbols, a bit for each. The symbols are kinds of character,
+/// then the text's end and its start.
+pub type Set = u128;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Item {
+    One(Set),
+    Repeated(Sequence),
+}
+
+type Sequence = Vec<Item>;
+
+struct Rule {
+    before: Sequence,
+    operator: char,
+    after: Sequence,
+}
+
+const OPERATORS: [char; 4] = ['×', '÷', '!', '→'];
+
+/// Each line of `rules` as its name and the names and signs after it.
+/// O(length).
+fn lines(rules: &str) -> impl Iterator<Item = (&str, Vec<&str>)> {
+    let sign = |c: char| "()[]|*^&-".contains(c);
+    rules.lines().filter_map(move |line| {
+        let mut words = line.split_whitespace();
+        let name = words.next()?;
+        let tokens = words
+            .flat_map(|word| word.split_inclusive(sign))
+            .flat_map(|part| {
+                let word = part.trim_end_matches(sign);
+                [word, &part[word.len()..]]
+            })
+            .filter(|token| !token.is_empty())
+            .collect();
+        Some((name, tokens))
+    })
+}
+
+/// The names of the sets `rules` reads and doesn't name itself, each once and
+/// each with a bit in a [`Set`]. O(length × names).
+pub fn names(rules: &str) -> Result<Vec<&str>, String> {
+    let mut known = vec!["sot", "eot", "Any"];
+    known.extend(
+        lines(rules)
+            .filter(|(_, tokens)| tokens[0] == "=")
+            .map(|(name, _)| name),
+    );
+    let mut names = Vec::new();
+    for token in lines(rules).flat_map(|(_, tokens)| tokens) {
+        let name = token.starts_with(|c: char| c.is_ascii_alphabetic() || c == '\'');
+        if name && !known.contains(&token) {
+            known.push(token);
+            names.push(token);
+        }
+    }
+    if names.len() > Set::BITS as usize {
+        return Err(format!("{} names", names.len()));
+    }
+    Ok(names)
+}
+
+/// A reader of one line's tokens.
+struct Parser<'a, 'b> {
+    tokens: std::iter::Peekable<std::vec::IntoIter<&'a str>>,
+    sets: &'b HashMap<&'a str, Set>,
+}
+
+impl Parser<'_, '_> {
+    /// O(tokens).
+    fn rule(&mut self) -> Result<Rule, String> {
+        let before = self.sequence()?;
+        let operator = self.tokens.next().and_then(|token| token.chars().next());
+        let operator = operator.filter(|operator| OPERATORS.contains(operator));
+        let rule = Rule {
+            before,
+            operator: operator.ok_or("no operator")?,
+            after: self.sequence()?,
+        };
+        let rest = self.tokens.next();
+        rest.map_or(Ok(rule), |token| Err(format!("{token} after the rule")))
+    }
+
+    /// The items up to an operator, `|`, `)`, or the end. O(tokens).
+    fn sequence(&mut self) -> Result<Sequence, String> {
+        let ends = |token: &&str| *token == "|" || *token == ")" || token.starts_with(OPERATORS);
+        let mut items = Vec::new();
+        while let Some(token) = self.tokens.next_if(|token| !ends(token)) {
+            let part = match token {
+                "(" => self.group()?,
+                "[" => vec![Item::One(self.bracket()?)],
+                name => vec![Item::One(self.set(name)?)],
+            };
+            match self.tokens.next_if_eq(&"*") {
+                Some(_) => items.push(Item::Repeated(part)),
+                None => items.extend(part),
+            }
+        }
+        Ok(items)
+    }
+
+    /// `(A | B)`, one set, or a sequence in parentheses. O(tokens).
+    fn group(&mut self) -> Result<Sequence, String> {
+        let mut group = self.sequence()?;
+        while self.tokens.next_if_eq(&"|").is_some() {
+            match (&mut group[..], &self.sequence()?[..]) {
+                ([Item::One(set)], [Item::One(other)]) => *set |= other,
+                _ => return Err("an alternative is not one set".into()),
+            }
+        }
+        self.tokens.next_if_eq(&")").ok_or("no )")?;
+        Ok(group)
+    }
+
+    /// `[^A B]`, `[A & B]`, or `[A - B]`. O(tokens).
+    fn bracket(&mut self) -> Result<Set, String> {
+        let mut set = self.set("Any")?;
+        let mut without = false;
+        for token in self.tokens.by_ref() {
+            match token {
+                "]" => return Ok(set),
+                "^" | "-" => without = true,
+                "&" => without = false,
+                name => {
+                    let named = self.sets.get(name).ok_or(format!("no set {name}"))?;
+                    set &= if without { !named } else { *named };
+                }
+            }
+        }
+        Err("no ]".into())
+    }
+
+    fn set(&self, name: &str) -> Result<Set, String> {
+        let set = self.sets.get(name).copied();
+        set.ok_or_else(|| format!("no set {name}"))
+    }
+}
+
+/// Whether `sequence` may end here. O(items).
+fn done(sequence: &[Item]) -> bool {
+    sequence
+        .iter()
+        .all(|item| matches!(item, Item::Repeated(_)))
+}
+
+/// Adds each way `sequence` may go on after `symbol` to `ways`. O(items²).
+fn follow(sequence: &[Item], symbol: Set, ways: &mut BTreeSet<Sequence>) {
+    match sequence {
+        [] => {}
+        [Item::One(set), rest @ ..] => {
+            if set & symbol != 0 {
+                ways.insert(rest.to_vec());
+            }
+        }
+        [Item::Repeated(part), rest @ ..] => {
+            let mut parts = BTreeSet::new();
+            follow(part, symbol, &mut parts);
+            ways.extend(parts.iter().map(|part| [part, sequence].concat()));
+            follow(rest, symbol, ways);
+        }
+    }
+}
+
+/// Sides of rules that have begun, as the rule's number and the rest of the
+/// side.
+type Open = BTreeSet<(usize, Sequence)>;
+
+/// What the text so far leaves to know.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+struct State {
+    /// The sides before a boundary, those yet to begin too.
+    before: Open,
+    /// The sides after the boundary held that may decide it, up to the first
+    /// that has ended.
+    held: Open,
+}
+
+struct Rules {
+    rules: Vec<Rule>,
+    /// The number of `X M* →`, with M.
+    marks: (usize, Set),
+    end: Set,
+}
+
+impl Rules {
+    /// Reads `text`, whose names stand for `sets`. O(length).
+    fn parse<'a>(text: &'a str, mut sets: HashMap<&'a str, Set>) -> Result<Rules, String> {
+        let mut parsed = Rules {
+            rules: Vec::new(),
+            marks: (usize::MAX, 0),
+            end: sets["eot"],
+        };
+        for (name, mut tokens) in lines(text) {
+            let names = tokens[0] == "=";
+            tokens.drain(..usize::from(names));
+            let mut parser = Parser {
+                tokens: tokens.into_iter().peekable(),
+                sets: &sets,
+            };
+            let error = |error| format!("{name}: {error}");
+            if names {
+                let [Item::One(set)] = parser.sequence().map_err(error)?[..] else {
+                    return Err(format!("{name} is not one set"));
+                };
+                sets.insert(name, set);
+                continue;
+            }
+            let rule = parser.rule().map_err(error)?;
+            if rule.operator == '→' {
+                let ([_, Item::Repeated(marks)], []) = (&rule.before[..], &rule.after[..]) else {
+                    return Err(format!("{name}: not X M* →"));
+                };
+                let [Item::One(marks)] = marks[..] else {
+                    return Err(format!("{name}: M is not one set"));
+                };
+                parsed.marks = (parsed.rules.len(), marks);
+            }
+            parsed.rules.push(rule);
+        }
+        // Where no rule fits there is no boundary.
+        parsed.rules.push(Rule {
+            before: Vec::new(),
+            operator: '×',
+            after: Vec::new(),
+        });
+        Ok(parsed)
+    }
+
+    /// The sides before a boundary of all the rules, yet to begin. O(rules).
+    fn sides(&self) -> impl Iterator<Item = (usize, Sequence)> + '_ {
+        let sides = self.rules.iter().map(|rule| rule.before.clone());
+        sides.enumerate()
+    }
+
+    /// The operator of the first of `sides`, after a boundary, that ends, if
+    /// it is certain; else those that may still decide. O(sides).
+    fn decide(&self, sides: Open, symbol: Set) -> Result<char, Open> {
+        let mut open = Open::new();
+        for (rule, rest) in sides {
+            let ended = done(&rest);
+            if ended || symbol != self.end {
+                open.insert((rule, rest));
+            }
+            if ended {
+                break;
+            }
+        }
+        let mut operators = open.iter().map(|&(rule, _)| self.rules[rule].operator);
+        let first = operators.next().expect("the last rule always fits");
+        if operators.all(|operator| operator == first) {
+            Ok(first)
+        } else {
+            Err(open)
+        }
+    }
+
+    /// The state after `state` and `symbol`, and the answers. O(open sides
+    /// + rules).
+    fn step(&self, state: &State, symbol: Set) -> Result<(State, u16), String> {
+        let (at, marks) = self.marks;
+        let ended = state.before.iter().filter(|(_, side)| done(side));
+        let mut ended: BTreeSet<usize> = ended.map(|&(rule, _)| rule).collect();
+        let unseen = symbol & marks != 0 && ended.contains(&at);
+        if !unseen {
+            ended.remove(&at);
+        }
+        // Each side after `symbol`; one that has ended stays if it is to be
+        // `kept`, as does one of a rule that doesn't see it.
+        let advance = |sides: &Open, kept: bool| {
+            let mut next = Open::new();
+            for (rule, side) in sides {
+                let mut ways = BTreeSet::new();
+                if unseen && *rule > at || kept && done(side) {
+                    ways.insert(side.clone());
+                } else {
+                    follow(side, symbol, &mut ways);
+                }
+                next.extend(ways.into_iter().map(|way| (*rule, way)));
+            }
+            next
+        };
+        let after = ended
+            .into_iter()
+            .map(|rule| (rule, self.rules[rule].after.clone()));
+        let here = advance(&after.collect(), true);
+        let held = advance(&state.held, true);
+        let mut next = State {
+            before: advance(&state.before, false),
+            held: Open::new(),
+        };
+        next.before.extend(self.sides());
+        let mut answers = 0;
+        if !held.is_empty() {
+            match self.decide(held, symbol) {
+                Ok('÷') => answers |= HELD,
+                Ok('!') => return Err("a held boundary is mandatory".into()),
+                Ok(_) => {}
+                Err(open) => next.held = open,
+            }
+        }
+        let waits = !next.held.is_empty();
+        match self.decide(here, symbol) {
+            Ok('×' | '→') => return Ok((next, answers)),
+            _ if waits => return Err("a boundary may follow while one is held".into()),
+            Ok('÷') => answers |= BREAK,
+            Ok(_) => answers |= BREAK | MANDATORY,
+            Err(open) => {
+                next.held = open;
+                answers |= HOLD;
+            }
+        }
+        Ok((next, answers))
+    }
+}
+
+/// The least automaton of `rules` over `kinds` of character, each the set of
+/// the rules' [`names`] that it is in: a row for each state, the first at the
+/// text's start, with a cell for each kind and one for the text's end. A cell
+/// is the next state above the [`ANSWERS`]. O(s × k × rules + s² × k) for s
+/// states before equal ones are merged and k kinds.
+pub fn compile(rules: &str, kinds: &[Set]) -> Result<Vec<Vec<u16>>, String> {
+    let symbols = kinds.len();
+    if symbols + 2 > Set::BITS as usize {
+        return Err(format!("{symbols} kinds of character"));
+    }
+    let mut sets = HashMap::new();
+    for (bit, name) in names(rules)?.into_iter().enumerate() {
+        let of = kinds.iter().enumerate();
+        sets.insert(
+            name,
+            of.map(|(kind, names)| (names >> bit & 1) << kind).sum(),
+        );
+    }
+    let end = 1 << symbols;
+    sets.extend([("Any", end - 1), ("eot", end), ("sot", end << 1)]);
+    let rules = Rules::parse(rules, sets)?;
+    let mut start = State::default();
+    start.before.extend(rules.sides());
+    let (start, _) = rules.step(&start, end << 1)?;
+    let mut numbers = HashMap::from([(start.clone(), 0)]);
+    let mut states = vec![start];
+    let mut rows: Vec<Vec<(usize, u16)>> = Vec::new();
+    while let Some(state) = states.get(rows.len()).cloned() {
+        let mut row = Vec::new();
+        for symbol in 0..symbols {
+            let (next, answers) = rules.step(&state, 1 << symbol)?;
+            let number = *numbers.entry(next).or_insert_with_key(|next| {
+                states.push(next.clone());
+                states.len() - 1
+            });
+            row.push((number, answers));
+        }
+        row.push((0, rules.step(&state, end)?.1));
+        rows.push(row);
+    }
+    merge(&rows)
+}
+
+/// The rows with states merged that no text tells apart: those apart by
+/// their answers are, and those whose next states are. O(s² × k) for s
+/// states of k cells, at most 147 and 121 over the generator's rules, where
+/// Hopcroft's algorithm takes O(s × k × log s).
+fn merge(rows: &[Vec<(usize, u16)>]) -> Result<Vec<Vec<u16>>, String> {
+    let (mut names, mut count) = (vec![0; rows.len()], 1);
+    loop {
+        let name = |&(state, answers): &(usize, u16)| (names[state] << ANSWERS, answers);
+        let named = |row: &Vec<_>| row.iter().map(name).collect::<Vec<_>>();
+        let (renamed, kept) = number(rows.iter().map(named).collect());
+        // As many as before are the same ones, so the cells name them.
+        if kept.len() == count {
+            let cell = |(state, answers)| Ok(u16::try_from(state)? | answers);
+            let cells = |row: Vec<_>| row.into_iter().map(cell).collect();
+            let rows: Result<_, std::num::TryFromIntError> = kept.into_iter().map(cells).collect();
+            return rows.map_err(|_| format!("{count} states"));
+        }
+        (names, count) = (renamed, kept.len());
+    }
+}
+
+/// Numbers equal values alike, by first appearance: the number of each, and
+/// the distinct ones. O(values).
+pub fn number<T: Clone + Eq + Hash>(values: Vec<T>) -> (Vec<usize>, Vec<T>) {
+    let mut numbers = HashMap::new();
+    let mut distinct = Vec::new();
+    let number = |value: T| {
+        *numbers.entry(value).or_insert_with_key(|value| {
+            distinct.push(value.clone());
+            distinct.len() - 1
+        })
+    };
+    (values.into_iter().map(number).collect(), distinct)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The boundaries `rules` give `text`, whose characters are sets of one
+    /// kind each.
+    fn boundaries(rules: &str, text: &str) -> Result<Vec<usize>, String> {
+        let names = names(rules)?;
+        let bit = |kind| names.iter().position(|&name| name == kind);
+        let kinds = ["A", "B", "C", "M"].map(|kind| bit(kind).map_or(0, |bit| 1 << bit));
+        let rows = compile(rules, &kinds)?;
+        let symbols = text.chars().map(|c| "ABCM".find(c).unwrap());
+        let (mut state, mut held, mut found) = (0, 0, Vec::new());
+        for (offset, symbol) in symbols.chain([kinds.len()]).enumerate() {
+            let cell = rows[state][symbol];
+            if cell & HELD != 0 {
+                found.push(held);
+            }
+            if cell & HOLD != 0 {
+                held = offset;
+            }
+            if cell & BREAK != 0 {
+                found.push(offset);
+            }
+            state = usize::from(cell >> ANSWERS);
+        }
+        Ok(found)
+    }
+
+    #[test]
+    fn the_first_rule_that_fits_decides() {
+        let rules = "1 A × B\n2 [^A] ÷ (A | B)";
+        assert_eq!(boundaries(rules, "ABBA"), Ok(vec![2, 3]));
+        assert_eq!(boundaries(rules, ""), Ok(vec![]));
+        assert_eq!(boundaries("1 sot × eot\n2 ÷", ""), Ok(vec![]));
+    }
+
+    #[test]
+    fn what_follows_decides_a_boundary() {
+        let rules = "1 A × B C\n2 Any ÷ Any";
+        assert_eq!(boundaries(rules, "ABC"), Ok(vec![2]));
+        assert_eq!(boundaries(rules, "ABA"), Ok(vec![1, 2]));
+        assert_eq!(boundaries(rules, "AB"), Ok(vec![1]));
+        assert!(boundaries("1 A × B C\n2 Any ! Any", "").is_err());
+    }
+
+    #[test]
+    fn sequences_repeat() {
+        let rules = "1 sot (A A)* A × A\n2 Any ÷ Any";
+        assert_eq!(boundaries(rules, "AAAAA"), Ok(vec![2, 4]));
+    }
+
+    #[test]
+    fn rules_do_not_see_the_marks_on_a_character() {
+        let rules = "1 A M* →\n2 A × B\n3 Any ÷ Any";
+        assert_eq!(boundaries(rules, "AMMB"), Ok(vec![]));
+        assert_eq!(boundaries(rules, "CMB"), Ok(vec![1, 2]));
+    }
+
+    #[test]
+    fn a_rule_that_does_not_parse_is_an_error() {
+        for rules in [
+            "1 A",
+            "1 (A × B",
+            "1 [A × B",
+            "1 A × 9",
+            "1 A × B )",
+            "1 A B →",
+        ] {
+            assert!(boundaries(rules, "").is_err(), "{rules}");
+        }
+    }
+
+    #[test]
+    fn the_start_and_the_end_have_a_bit_beside_the_kinds() {
+        let rows = compile("1 sot ÷ Any", &[0; 126]).unwrap();
+        assert_eq!(rows[0][0] & BREAK, BREAK);
+        assert!(compile("1 sot ÷ Any", &[0; 127]).is_err());
+        let names: String = (0..129).map(|name| format!("N{name} ")).collect();
+        assert!(compile(&format!("1 {names} ×"), &[0]).is_err());
+    }
+}

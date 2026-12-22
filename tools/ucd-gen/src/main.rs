@@ -13,11 +13,13 @@
 //! nothing and fails when a committed table differs from what the data
 //! gives, so the tables are known to come from the pinned data.
 
+mod automaton;
 mod case;
 mod dictionary;
 mod normalize;
 mod props;
 mod pua;
+mod segment;
 mod tags;
 mod trie;
 mod ucd;
@@ -50,10 +52,13 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     );
     let tables = root.join("src/unicode/tables");
     let (case, case_of) = case::generate(&ucd, &header)?;
-    let props = props::generate(&ucd, &header, &case_of)?;
+    let (mut columns, extensions) = props::read_columns(&ucd, &case_of)?;
+    let segment = segment::generate(&ucd, &header, &mut columns)?;
+    let props = props::generate(&ucd, &header, columns, &extensions)?;
     let normalize = normalize::generate(&ucd, &header)?;
     let mut files = vec![
         (tables.join("props.rs"), props.into_bytes()),
+        (tables.join("segment.rs"), segment.into_bytes()),
         (tables.join("case.rs"), case.into_bytes()),
         (tables.join("normalize.rs"), normalize.into_bytes()),
     ];

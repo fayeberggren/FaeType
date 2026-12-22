@@ -77,24 +77,6 @@ const ENUMS: &[Enumerated] = &[
         doc: "Grapheme_Cluster_Break (UAX #29).",
     },
     Enumerated {
-        property: "WB",
-        rust: "WordBreak",
-        naming: Naming::Long,
-        doc: "Word_Break (UAX #29).",
-    },
-    Enumerated {
-        property: "SB",
-        rust: "SentenceBreak",
-        naming: Naming::Long,
-        doc: "Sentence_Break (UAX #29).",
-    },
-    Enumerated {
-        property: "InCB",
-        rust: "IndicConjunctBreak",
-        naming: Naming::Long,
-        doc: "Indic_Conjunct_Break, for UAX #29's rule GB9c.",
-    },
-    Enumerated {
         property: "ea",
         rust: "EastAsianWidth",
         naming: Naming::Short,
@@ -170,27 +152,20 @@ const FIELDS: &[Field] = &[
     field("joining_group", Kind::Enum(5), "Joining_Group."),
     field("line_break", Kind::Enum(6), "Line_Break."),
     field("grapheme_break", Kind::Enum(7), "Grapheme_Cluster_Break."),
-    field("word_break", Kind::Enum(8), "Word_Break."),
-    field("sentence_break", Kind::Enum(9), "Sentence_Break."),
-    field(
-        "indic_conjunct_break",
-        Kind::Enum(10),
-        "Indic_Conjunct_Break.",
-    ),
-    field("east_asian_width", Kind::Enum(11), "East_Asian_Width."),
+    field("east_asian_width", Kind::Enum(8), "East_Asian_Width."),
     field(
         "indic_syllabic_category",
-        Kind::Enum(12),
+        Kind::Enum(9),
         "Indic_Syllabic_Category.",
     ),
     field(
         "indic_positional_category",
-        Kind::Enum(13),
+        Kind::Enum(10),
         "Indic_Positional_Category.",
     ),
     field(
         "vertical_orientation",
-        Kind::Enum(14),
+        Kind::Enum(11),
         "Vertical_Orientation.",
     ),
     field(
@@ -198,10 +173,10 @@ const FIELDS: &[Field] = &[
         Kind::Number("u8"),
         "Canonical_Combining_Class.",
     ),
-    field("nfc_quick_check", Kind::Enum(15), "NFC_Quick_Check."),
-    field("nfd_quick_check", Kind::Enum(15), "NFD_Quick_Check."),
-    field("nfkc_quick_check", Kind::Enum(15), "NFKC_Quick_Check."),
-    field("nfkd_quick_check", Kind::Enum(15), "NFKD_Quick_Check."),
+    field("nfc_quick_check", Kind::Enum(12), "NFC_Quick_Check."),
+    field("nfd_quick_check", Kind::Enum(12), "NFD_Quick_Check."),
+    field("nfkc_quick_check", Kind::Enum(12), "NFKC_Quick_Check."),
+    field("nfkd_quick_check", Kind::Enum(12), "NFKD_Quick_Check."),
     field(
         "default_ignorable",
         Kind::Bool,
@@ -220,6 +195,26 @@ const FIELDS: &[Field] = &[
     field("cased", Kind::Bool, "Cased."),
     field("case_ignorable", Kind::Bool, "Case_Ignorable."),
     field("soft_dotted", Kind::Bool, "Soft_Dotted."),
+    internal(
+        "grapheme_class",
+        Kind::Number("u8"),
+        "The class in `segment`'s table `GRAPHEME`.",
+    ),
+    internal(
+        "word_class",
+        Kind::Number("u8"),
+        "The class in `segment`'s table `WORD`.",
+    ),
+    internal(
+        "sentence_class",
+        Kind::Number("u8"),
+        "The class in `segment`'s table `SENTENCE`.",
+    ),
+    internal(
+        "line_class",
+        Kind::Number("u8"),
+        "The class in `segment`'s table `LINE`.",
+    ),
     internal(
         "mirror",
         Kind::Number("i32"),
@@ -272,12 +267,13 @@ fn variants(ucd: &Ucd, spec: &Enumerated, used: &[bool]) -> Result<Variants, Str
 }
 
 /// One column of values per field, keyed by field name.
-type Columns = HashMap<&'static str, Vec<i64>>;
+pub type Columns = HashMap<&'static str, Vec<i64>>;
 
 /// Reads one column per field, keyed by field name, enum fields as indices
-/// into `PropertyValueAliases.txt`'s values, and the Script_Extensions sets.
-/// O(code points × fields + UCD files).
-fn read_columns(ucd: &Ucd, case: &[u16]) -> Result<(Columns, Vec<Vec<u16>>), String> {
+/// into `PropertyValueAliases.txt`'s values, and the Script_Extensions sets,
+/// given each code point's case record from `case::generate`. O(code points ×
+/// fields + UCD files).
+pub fn read_columns(ucd: &Ucd, case: &[u16]) -> Result<(Columns, Vec<Vec<u16>>), String> {
     let n = CODE_POINTS;
     let mut columns: Columns = HashMap::new();
     let widen = |column: Vec<u16>| -> Vec<i64> { column.into_iter().map(i64::from).collect() };
@@ -431,10 +427,14 @@ fn read_columns(ucd: &Ucd, case: &[u16]) -> Result<(Columns, Vec<Vec<u16>>), Str
     Ok((columns, sets))
 }
 
-/// Generates `tables/props.rs`, given each code point's case record from
-/// `case::generate`. O(code points × fields).
-pub fn generate(ucd: &Ucd, header: &str, case: &[u16]) -> Result<String, String> {
-    let (mut columns, sets) = read_columns(ucd, case)?;
+/// Generates `tables/props.rs` from a column per field and the
+/// Script_Extensions sets. O(code points × fields).
+pub fn generate(
+    ucd: &Ucd,
+    header: &str,
+    mut columns: Columns,
+    sets: &[Vec<u16>],
+) -> Result<String, String> {
     let mut field_columns: Vec<Vec<i64>> = Vec::new();
     for field in FIELDS {
         let column = columns
@@ -569,7 +569,7 @@ pub fn generate(ucd: &Ucd, header: &str, case: &[u16]) -> Result<String, String>
         sets.len()
     )
     .unwrap();
-    for set in &sets {
+    for set in sets {
         let names: Vec<String> = set
             .iter()
             .map(|&value| {

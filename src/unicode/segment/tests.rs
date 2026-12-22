@@ -1,0 +1,374 @@
+//! Unit tests of segmentation, one module for each set of rules.
+
+use super::*;
+
+mod grapheme {
+    use crate::unicode::segment::*;
+
+    fn split(text: &str) -> Vec<&str> {
+        let bounds: Vec<usize> = graphemes(text).collect();
+        bounds
+            .windows(2)
+            .map(|pair| &text[pair[0]..pair[1]])
+            .collect()
+    }
+
+    #[test]
+    fn empty_text_has_no_boundaries() {
+        assert_eq!(graphemes("").count(), 0);
+        assert_eq!(graphemes("a").collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    #[test]
+    fn controls_and_crlf() {
+        assert_eq!(split("a\r\nb"), vec!["a", "\r\n", "b"]); // GB3–GB5
+        assert_eq!(split("\n\u{301}"), vec!["\n", "\u{301}"]); // GB4 before GB9
+    }
+
+    #[test]
+    fn hangul_syllables() {
+        assert_eq!(
+            split("\u{1100}\u{1161}\u{11A8}\u{1100}"),
+            vec!["\u{1100}\u{1161}\u{11A8}", "\u{1100}"]
+        );
+        assert_eq!(
+            split("\u{AC00}\u{11A8}\u{AC01}"),
+            vec!["\u{AC00}\u{11A8}", "\u{AC01}"]
+        );
+    }
+
+    #[test]
+    fn extending_marks_prepend_and_spacing_marks() {
+        assert_eq!(split("e\u{301}\u{200D}x"), vec!["e\u{301}\u{200D}", "x"]); // GB9
+        assert_eq!(split("\u{915}\u{93F}"), vec!["\u{915}\u{93F}"]); // GB9a
+        assert_eq!(split("\u{600}1"), vec!["\u{600}1"]); // GB9b
+    }
+
+    #[test]
+    fn conjuncts_join_through_a_linker() {
+        // GB9c: क + ् + ष, and the same with a nukta between.
+        assert_eq!(
+            split("\u{915}\u{94D}\u{937}"),
+            vec!["\u{915}\u{94D}\u{937}"]
+        );
+        assert_eq!(
+            split("\u{915}\u{94D}\u{93C}\u{937}"),
+            vec!["\u{915}\u{94D}\u{93C}\u{937}"]
+        );
+        // Without the linker the consonants are separate clusters.
+        assert_eq!(split("\u{915}\u{937}"), vec!["\u{915}", "\u{937}"]);
+    }
+
+    #[test]
+    fn emoji_zwj_sequences_and_flags() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(split(family), vec![family]); // GB11
+        assert_eq!(split("a\u{200D}\u{1F469}"), vec!["a\u{200D}", "\u{1F469}"]);
+        let flags = "\u{1F1FA}\u{1F1F8}\u{1F1EB}\u{1F1F7}\u{1F1E9}";
+        assert_eq!(
+            split(flags),
+            vec!["\u{1F1FA}\u{1F1F8}", "\u{1F1EB}\u{1F1F7}", "\u{1F1E9}"]
+        );
+    }
+
+    #[test]
+    fn next_boundary_starts_anywhere_on_a_boundary() {
+        let text = "ab\u{1F1FA}\u{1F1F8}";
+        assert_eq!(next_grapheme_boundary(text, 1), 2);
+        assert_eq!(next_grapheme_boundary(text, 2), text.len());
+    }
+}
+
+mod word {
+    use crate::unicode::segment::*;
+
+    fn split(text: &str) -> Vec<&str> {
+        let bounds: Vec<usize> = words(text).collect();
+        bounds
+            .windows(2)
+            .map(|pair| &text[pair[0]..pair[1]])
+            .collect()
+    }
+
+    #[test]
+    fn letters_digits_and_spaces() {
+        assert_eq!(
+            split("The quick  fox"),
+            vec!["The", " ", "quick", "  ", "fox"]
+        ); // WB3d, WB5
+        assert_eq!(split("a1 2b"), vec!["a1", " ", "2b"]); // WB9, WB10
+        assert_eq!(split(""), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn punctuation_inside_words_and_numbers() {
+        assert_eq!(split("can't e.g."), vec!["can't", " ", "e.g", "."]); // WB6, WB7
+        assert_eq!(split("3,456.78"), vec!["3,456.78"]); // WB11, WB12
+        assert_eq!(split("a.."), vec!["a", ".", "."]);
+        assert_eq!(split("foo_bar"), vec!["foo_bar"]); // WB13a, WB13b
+    }
+
+    #[test]
+    fn hebrew_quotes() {
+        assert_eq!(split("\u{5D0}'"), vec!["\u{5D0}'"]); // WB7a
+        assert_eq!(split("\u{5D0}\"\u{5D1}"), vec!["\u{5D0}\"\u{5D1}"]); // WB7b, WB7c
+        assert_eq!(split("a\"b"), vec!["a", "\"", "b"]);
+    }
+
+    #[test]
+    fn ignorables_attach_to_the_unit_before() {
+        assert_eq!(split("a\u{301}b"), vec!["a\u{301}b"]); // WB4
+        assert_eq!(split("a\u{AD}.\u{AD}b"), vec!["a\u{AD}.\u{AD}b"]); // WB4 with WB6, WB7
+        assert_eq!(split("\u{301}a"), vec!["\u{301}", "a"]); // not after sot
+        assert_eq!(split("\n\u{301}a"), vec!["\n", "\u{301}", "a"]); // nor after a newline
+        assert_eq!(split("\r\n"), vec!["\r\n"]); // WB3
+    }
+
+    #[test]
+    fn katakana_emoji_and_flags() {
+        assert_eq!(split("\u{30A2}\u{30A4}"), vec!["\u{30A2}\u{30A4}"]); // WB13
+        assert_eq!(split("a\u{200D}\u{1F6D1}"), vec!["a\u{200D}\u{1F6D1}"]); // WB3c
+        assert_eq!(
+            split("\u{1F1E6}\u{1F1E7}\u{1F1E8}"),
+            vec!["\u{1F1E6}\u{1F1E7}", "\u{1F1E8}"]
+        ); // WB15, WB16
+    }
+}
+
+mod sentence {
+    use crate::unicode::segment::*;
+
+    fn split(text: &str) -> Vec<&str> {
+        let bounds: Vec<usize> = sentences(text).collect();
+        bounds
+            .windows(2)
+            .map(|pair| &text[pair[0]..pair[1]])
+            .collect()
+    }
+
+    #[test]
+    fn terminators_end_sentences_with_closers_and_spaces() {
+        assert_eq!(split("Hi. Bye."), vec!["Hi. ", "Bye."]); // SB11
+        assert_eq!(split("Go!\" He left."), vec!["Go!\" ", "He left."]); // SB9, SB10
+        assert_eq!(split("Stop.\nNext"), vec!["Stop.\n", "Next"]); // SB10, SB4
+        assert_eq!(split("a\r\nb"), vec!["a\r\n", "b"]); // SB3, SB4
+        assert_eq!(split(""), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn full_stops_inside_sentences() {
+        assert_eq!(split("3.4 apples"), vec!["3.4 apples"]); // SB6
+        assert_eq!(split("U.S.A. is"), vec!["U.S.A. is"]); // SB7, SB8
+        assert_eq!(split("etc.) (and more"), vec!["etc.) (and more"]); // SB8
+        assert_eq!(split("etc. And"), vec!["etc. ", "And"]); // SB11
+        assert_eq!(split("Hi., there"), vec!["Hi., there"]); // SB8a
+        assert_eq!(split("Wow!? Ok"), vec!["Wow!? ", "Ok"]); // SB8a then SB11
+    }
+
+    #[test]
+    fn ignorables_attach_to_the_unit_before() {
+        assert_eq!(split("Hi.\u{301} Bye"), vec!["Hi.\u{301} ", "Bye"]); // SB5
+        assert_eq!(split("\n\u{301}a"), vec!["\n", "\u{301}a"]);
+    }
+}
+
+mod line {
+    use crate::unicode::segment::*;
+
+    /// The pieces between opportunities, a mandatory break marked `!`.
+    fn split(text: &str, cj: bool) -> Vec<String> {
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        for found in line_breaks(text, cj) {
+            let mark = if found.mandatory && found.offset < text.len() {
+                "!"
+            } else {
+                ""
+            };
+            pieces.push(format!("{}{mark}", &text[start..found.offset]));
+            start = found.offset;
+        }
+        pieces
+    }
+
+    fn pieces(list: &[&str]) -> Vec<String> {
+        list.iter().map(|piece| piece.to_string()).collect()
+    }
+
+    #[test]
+    fn spaces_hard_breaks_and_the_end() {
+        assert_eq!(split("", false), Vec::<String>::new());
+        assert_eq!(split("ab cd", false), pieces(&["ab ", "cd"])); // LB18
+        assert_eq!(split("ab  cd", false), pieces(&["ab  ", "cd"])); // LB7
+        assert_eq!(split("a\nb\r\nc", false), pieces(&["a\n!", "b\r\n!", "c"])); // LB4–LB6
+        assert_eq!(
+            line_breaks("a", false).collect::<Vec<_>>(),
+            vec![Break {
+                offset: 1,
+                mandatory: true
+            }]
+        ); // LB3
+    }
+
+    #[test]
+    fn glue_zero_width_and_joiners() {
+        assert_eq!(split("a\u{200B}b", false), pieces(&["a\u{200B}", "b"])); // LB8
+        assert_eq!(split("a\u{A0}b", false), pieces(&["a\u{A0}b"])); // LB12, LB12a
+        assert_eq!(split("a \u{A0}b", false), pieces(&["a ", "\u{A0}b"])); // LB12a after SP
+        assert_eq!(split("a\u{2060}b", false), pieces(&["a\u{2060}b"])); // LB11
+        assert_eq!(
+            split("\u{4E00}\u{200D}\u{4E00}", false),
+            pieces(&["\u{4E00}\u{200D}\u{4E00}"])
+        ); // LB8a
+        assert_eq!(split(" \u{301}a", false), pieces(&[" ", "\u{301}a"])); // LB10
+    }
+
+    #[test]
+    fn punctuation() {
+        assert_eq!(split("(a) b!", false), pieces(&["(a) ", "b!"])); // LB13, LB30
+        assert_eq!(split("( a", false), pieces(&["( a"])); // LB14
+        assert_eq!(split("subtract .5", false), pieces(&["subtract ", ".5"])); // LB15c
+        assert_eq!(split("a , b", false), pieces(&["a , ", "b"])); // LB15d
+        assert_eq!(
+            split("\u{FF09} \u{3005}", false),
+            pieces(&["\u{FF09} \u{3005}"])
+        ); // LB16
+        assert_eq!(
+            split("\u{2014}\u{2014}", false),
+            pieces(&["\u{2014}\u{2014}"])
+        ); // LB17
+        assert_eq!(split("a\u{2026}", false), pieces(&["a\u{2026}"])); // LB22
+    }
+
+    #[test]
+    fn quotation_marks() {
+        // LB15a and LB15b: initial and final quotes keep spaces inside.
+        assert_eq!(
+            split("say \u{201C} hi \u{201D} now", false),
+            pieces(&["say ", "\u{201C} hi \u{201D} ", "now"])
+        );
+        // LB19: no break before a quote that may close, nor after one that
+        // may open.
+        assert_eq!(
+            split("\u{4E00}\"\u{4E00}", false),
+            pieces(&["\u{4E00}\"\u{4E00}"])
+        );
+        // LB19a: an initial quote between East Asian characters may follow
+        // a break, and a final one may precede one.
+        assert_eq!(
+            split("\u{4E00}\u{201C}\u{4E00}", false),
+            pieces(&["\u{4E00}", "\u{201C}\u{4E00}"])
+        );
+        assert_eq!(
+            split("\u{4E00}\u{201D}\u{4E00}", false),
+            pieces(&["\u{4E00}\u{201D}", "\u{4E00}"])
+        );
+        assert_eq!(split("a\u{201C}b", false), pieces(&["a\u{201C}b"]));
+        // LB10: a wide mark on nothing is as a narrow letter.
+        assert_eq!(
+            split("\u{3035}\u{BB}\u{1100}", false),
+            pieces(&["\u{3035}\u{BB}\u{1100}"])
+        );
+    }
+
+    #[test]
+    fn hyphens_and_numbers() {
+        assert_eq!(split("well-known", false), pieces(&["well-", "known"])); // LB21
+        assert_eq!(split("-word", false), pieces(&["-word"])); // LB20a
+        assert_eq!(split("\u{A0}-#", false), pieces(&["\u{A0}-#"]));
+        assert_eq!(
+            split("$(12.35) 2,1234", false),
+            pieces(&["$(12.35) ", "2,1234"])
+        ); // LB25
+        assert_eq!(split("$(,0", false), pieces(&["$(,0"]));
+        assert_eq!(split("12%", false), pieces(&["12%"]));
+        assert_eq!(split("-1/12", false), pieces(&["-1/12"]));
+        assert_eq!(split("a1", false), pieces(&["a1"])); // LB23
+    }
+
+    #[test]
+    fn east_asian_and_brahmic() {
+        assert_eq!(
+            split("\u{4E00}\u{4E01}", false),
+            pieces(&["\u{4E00}", "\u{4E01}"])
+        ); // LB31
+        assert_eq!(
+            split("\u{AC00}\u{11A8}", false),
+            pieces(&["\u{AC00}\u{11A8}"])
+        ); // LB26
+        assert_eq!(
+            split("\u{3042}\u{3041}", false),
+            pieces(&["\u{3042}\u{3041}"])
+        ); // CJ as NS
+        // Balinese: akara, adeg adeg (VI), and another letter join (LB28a).
+        assert_eq!(
+            split("\u{1B13}\u{1B44}\u{1B13}", false),
+            pieces(&["\u{1B13}\u{1B44}\u{1B13}"])
+        );
+        assert_eq!(
+            split("\u{1B13}\u{1B13}", false),
+            pieces(&["\u{1B13}", "\u{1B13}"])
+        );
+    }
+
+    #[test]
+    fn emoji_and_flags() {
+        assert_eq!(
+            split("\u{1F44D}\u{1F3FB}", false),
+            pieces(&["\u{1F44D}\u{1F3FB}"])
+        ); // LB30b
+        assert_eq!(
+            split("\u{1F1E6}\u{1F1E7}\u{1F1E8}\u{1F1E9}", false),
+            pieces(&["\u{1F1E6}\u{1F1E7}", "\u{1F1E8}\u{1F1E9}"])
+        ); // LB30a
+    }
+
+    #[test]
+    fn wide_and_ambiguous_affixes_hold_on() {
+        // UAX #14 alone breaks before these suffixes and after these
+        // prefixes; CSS's `normal` does not.
+        assert_eq!(
+            split("\u{FF09}\u{FF05}", false),
+            pieces(&["\u{FF09}\u{FF05}"])
+        );
+        assert_eq!(split("(a)\u{B0}", false), pieces(&["(a)\u{B0}"]));
+        assert_eq!(
+            split("\u{FFE5}\u{FF08}\u{3042}", false),
+            pieces(&["\u{FFE5}\u{FF08}\u{3042}"])
+        );
+        assert_eq!(split("\u{B1}(a", false), pieces(&["\u{B1}(a"]));
+        // Narrow ones keep UAX #14's breaks, and a space still allows one.
+        assert_eq!(split("(a)%", false), pieces(&["(a)", "%"]));
+        assert_eq!(split("a \u{B0}", false), pieces(&["a ", "\u{B0}"]));
+    }
+
+    #[test]
+    fn chinese_and_japanese_break_before_wave_dash() {
+        assert_eq!(
+            split("\u{3042}\u{301C}", false),
+            pieces(&["\u{3042}\u{301C}"])
+        );
+        assert_eq!(
+            split("\u{3042}\u{301C}", true),
+            pieces(&["\u{3042}", "\u{301C}"])
+        );
+        assert_eq!(
+            split("\u{3042}\u{30A0}", true),
+            pieces(&["\u{3042}", "\u{30A0}"])
+        );
+        assert_eq!(
+            split("\u{3042}\u{3041}", true),
+            pieces(&["\u{3042}\u{3041}"])
+        );
+    }
+}
+
+#[test]
+fn flags_hold_clusters_and_line_breaks() {
+    let all = GRAPHEME | BREAK | MANDATORY;
+    assert_eq!(flags("", false), [all]);
+    assert_eq!(
+        flags("e\u{301} a\n", false),
+        [GRAPHEME, 0, 0, GRAPHEME, GRAPHEME | BREAK, GRAPHEME, all]
+    );
+}
