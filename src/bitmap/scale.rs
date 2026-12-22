@@ -7,27 +7,9 @@
 //!
 //! [`Form::Texture`]: crate::image::Form::Texture
 
-use std::sync::OnceLock;
-
-use crate::image::color::{srgb_decode, srgb_encode};
-
-/// Linear light of each sRGB-encoded byte. O(256) once.
-fn decoded() -> &'static [f32; 256] {
-    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| std::array::from_fn(|i| srgb_decode(i as f64 / 255.0) as f32))
-}
-
-/// The sRGB-encoded byte of each 16-bit linear value. O(2¹⁶) once.
-fn encoded() -> &'static [u8; 65536] {
-    static TABLE: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = Box::new([0; 65536]);
-        for (i, entry) in table.iter_mut().enumerate() {
-            *entry = (srgb_encode(i as f64 / 65535.0) * 255.0).round() as u8;
-        }
-        table
-    })
-}
+use crate::paint::gradient::decode_table;
+use crate::paint::pixels::{Block, Encode, Form, LANES};
+use crate::simd::Kernel;
 
 /// An image to sample: the texture-form bytes it starts as, or a level of
 /// 16-bit linear premultiplied texels a halving made.
@@ -48,7 +30,7 @@ impl Level<'_> {
         let at = y * self.width + x;
         match &self.texels {
             Texels::Bytes(bytes) => {
-                let table = decoded();
+                let table = decode_table();
                 let pixel = &bytes[4 * at..4 * at + 4];
                 [
                     table[usize::from(pixel[0])],
@@ -102,15 +84,15 @@ impl Level<'_> {
     /// Samples the level bilinearly at each target pixel's centre, edges
     /// clamped, into texture-form RGBA8. O(width × height of the target).
     fn sample(&self, width: usize, height: usize) -> Vec<u8> {
-        let table = encoded();
         let place = |i: usize, target: usize, source: usize| -> (usize, usize, f32) {
             let at = ((i as f32 + 0.5) * source as f32 / target as f32 - 0.5)
                 .clamp(0.0, (source - 1) as f32);
             let low = at.floor() as usize;
             (low, (low + 1).min(source - 1), at - low as f32)
         };
-        let mut out = Vec::with_capacity(4 * width * height);
-        for y in 0..height {
+        let mut row = vec![Block::default(); width.div_ceil(LANES)];
+        let mut out = vec![0; 4 * width * height];
+        for (y, out) in out.chunks_exact_mut(4 * width).enumerate() {
             let (y0, y1, fy) = place(y, height, self.height);
             for x in 0..width {
                 let (x0, x1, fx) = place(x, width, self.width);
@@ -120,19 +102,19 @@ impl Level<'_> {
                     self.texel(x0, y1),
                     self.texel(x1, y1),
                 ];
-                let value: [f32; 4] = std::array::from_fn(|i| {
+                let value = std::array::from_fn(|i| {
                     let top = a[i] + (b[i] - a[i]) * fx;
                     let bottom = c[i] + (d[i] - c[i]) * fx;
                     top + (bottom - top) * fy
                 });
-                let alpha = value[3].clamp(0.0, 1.0);
-                for &channel in &value[..3] {
-                    // Premultiplied colour stays within its alpha.
-                    let linear = channel.clamp(0.0, alpha);
-                    out.push(table[(linear * 65535.0).round() as usize]);
-                }
-                out.push((alpha * 255.0).round() as u8);
+                row[x / LANES].set(x % LANES, value);
             }
+            Kernel::chosen().run(Encode {
+                row: &row,
+                skip: 0,
+                form: Form::Linear,
+                out,
+            });
         }
         out
     }
@@ -174,6 +156,7 @@ pub fn resize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::color::{srgb_decode, srgb_encode};
 
     #[test]
     fn halves_by_box_filters_in_linear_light() {
