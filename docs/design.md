@@ -103,7 +103,7 @@ Each part is built, in the module named here.
 | SVG | `svg` | Parser, style, renderer, filters, and SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) |
-| Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels |
+| Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels, but at the x86-64 ones only for the overlap test and the label in a generic family |
 
 ## Conformance
 
@@ -2968,9 +2968,9 @@ The limits on an outline glyph are:
 
 A budget is the most instructions that an operation may retire, at P99: 99 of
 100 samples take no more. Every row of the table at the end of this section is
-measured, shaping Devanagari and Arabic apart. That makes 21 measurements per
-CPU level, x86-64 and AArch64, but for the overlap test on AArch64, which has
-none. Each is within its ceiling.
+measured, shaping Devanagari and Arabic apart. That makes 22 measurements per
+CPU level, x86-64 and AArch64, but for the overlap test and the label in a
+generic family on AArch64, which have none. Each is within its ceiling.
 
 **CPU levels.** A CPU level is the set of instructions that a build may use:
 
@@ -3045,6 +3045,7 @@ re-break).
 | GPU rasterisation, CPU-side work | A frame of one sentence's distinct glyphs, per glyph: their flattening, lines, and jobs, the batch's words, each sequence's dispatch plan with its push constants, and each job's copy region (`raster::gpu`) |
 | Cold discovery scan | A scan without an index cache, and writing it, per face recorded. It sees the 852 font files (842 faces) that `tests/data/budgets-fonts.txt` lists, through a tree of links to them alone. They are fetched at pinned commits, and none is derived |
 | Warm start | The same files with every file and directory unchanged |
+| Label in a generic family | A paragraph layout of "Open file" in `sans-serif`, whose alias names four of those files' families, after a first one, through one shaping cache |
 
 The Measured columns give each row's P99 in `tests/data/budgets.txt` as a
 multiple of its ceiling at that CPU level:
@@ -3071,6 +3072,7 @@ multiple of its ceiling at that CPU level:
 | `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
 | Cold discovery scan | 120.000 per face | — | within (0,9 ×) | within (0,9 ×) | within (0,8 ×) | within (0,8 ×) |
 | Warm start (index valid) | 2 × 10⁶ | — | within (0,9 ×) | within (0,97 ×) | within (0,98 ×) | within (0,98 ×) |
+| Label in a generic family, 9 characters, laid out again | Its budget file only | — | No ceiling | No ceiling | Not measured | Not measured |
 
 ## Tests
 

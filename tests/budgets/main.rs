@@ -102,6 +102,8 @@ const COLD_SCAN: Result<Measure, &str> = Ok(discovery::cold_scan);
 #[cfg(target_os = "linux")]
 const WARM_START: Result<Measure, &str> = Ok(discovery::warm_start);
 #[cfg(target_os = "linux")]
+const LABEL: Result<Measure, &str> = Ok(discovery::label);
+#[cfg(target_os = "linux")]
 const SHARED_CACHE_HIT: Result<Measure, &str> = Ok(shared::shared_cache_hit);
 #[cfg(not(target_os = "linux"))]
 const SHARED_CACHE_HIT: Result<Measure, &str> = Err("the shared cache is built for Linux only");
@@ -109,8 +111,10 @@ const SHARED_CACHE_HIT: Result<Measure, &str> = Err("the shared cache is built f
 const COLD_SCAN: Result<Measure, &str> = Err("discovery is built for Linux only");
 #[cfg(not(target_os = "linux"))]
 const WARM_START: Result<Measure, &str> = Err("discovery is built for Linux only");
+#[cfg(not(target_os = "linux"))]
+const LABEL: Result<Measure, &str> = Err("discovery is built for Linux only");
 
-const ROWS: [Row; 21] = [
+const ROWS: [Row; 22] = [
     Row {
         key: "shape-latin",
         operation: "Shape, Latin with kerning and ligatures",
@@ -278,6 +282,14 @@ const ROWS: [Row; 21] = [
         ceiling: Some(2e6),
         fallback: None,
         measure: WARM_START,
+    },
+    Row {
+        key: "label-generic",
+        operation: "Label in a generic family, 9 characters, laid out again",
+        unit: "",
+        ceiling: None,
+        fallback: None,
+        measure: LABEL,
     },
 ];
 

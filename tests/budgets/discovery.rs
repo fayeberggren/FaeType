@@ -1,5 +1,6 @@
 //! The discovery rows: a cold scan of a pinned set of the test data's font
-//! files, and a warm start from the index cache it writes.
+//! files, a warm start from the index cache it writes, and a label laid out
+//! again in a generic family.
 //!
 //! The set is the font files `tests/data/budgets-fonts.txt` lists, all from
 //! fetched inputs at the commits `tools/fetch-data.lock` pins and none
@@ -13,9 +14,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use faetype::discovery::{CacheState, Environment, FontCollection, Options};
+use faetype::discovery::{CacheState, Environment, FontCollection, Options, Query};
+use faetype::layout::{Align, Decoration, Faces, Families, ParagraphLayout, Style, StyleSpan};
+use faetype::shape::cache::ShapeCache;
+use faetype::unicode::props::Script;
 
 use crate::TempDir;
 use crate::common::number;
@@ -41,6 +46,15 @@ const ROOTS: [&str; 8] = [
 
 const COLD_SCANS: usize = 3;
 const WARM_STARTS: usize = 10;
+const LABELS: usize = 100;
+
+/// A menu's label, and the configuration it finds its faces by: the
+/// `sans-serif` alias's families, all in the set.
+const LABEL: &str = "Open file";
+const CONFIGURATION: &str = "<fontconfig><alias><family>sans-serif</family><prefer>
+    <family>Noto Sans</family><family>Source Sans Pro</family>
+    <family>KaTeX_SansSerif</family><family>STIX Two Math</family>
+    </prefer></alias></fontconfig>";
 
 /// The modification time of the tree's directories: long past, so the
 /// walk trusts it, and the same in every run.
@@ -155,4 +169,63 @@ pub fn warm_start(data: &Path, counter: &Counter) -> Result<Measured, String> {
         recorder.end(1.0);
     }
     Ok(recorder.finish(what(faces, WARM_STARTS, "starts")))
+}
+
+/// [`LABEL`] laid out in `sans-serif` at 16 px, as an interface draws its
+/// labels anew each frame, after a first layout, which finds the family's
+/// chain and shapes the text once, per label. O(n) layouts for n labels.
+pub fn label(data: &Path, counter: &Counter) -> Result<Measured, String> {
+    let (options, dirs) = options(data)?;
+    let config = dirs[1].0.join("fonts.conf");
+    let written = fs::write(&config, CONFIGURATION);
+    written.map_err(|error| format!("writing {}: {error}", config.display()))?;
+    let collection = FontCollection::scan(Options {
+        config: Some(config),
+        ..options
+    });
+    let query = Query::family("sans-serif");
+    let chain = collection.fallback_chain(&query, Script::Latin, "en", false);
+    let faces = chain.iter().flatten().count();
+    if faces != 4 {
+        return Err(format!("the label's chain has {faces} faces, not 4"));
+    }
+    let spans = [StyleSpan {
+        range: 0..LABEL.len(),
+        style: Style {
+            faces: Faces::Families(Families {
+                collection: Arc::new(collection),
+                query,
+                variations: Vec::new(),
+            }),
+            size: 16.0,
+            features: Vec::new(),
+            language: "en".to_owned(),
+            color: [0.0, 0.0, 0.0, 1.0],
+            decoration: Decoration::default(),
+        },
+    }];
+    let mut cache = ShapeCache::new();
+    let mut lay = || {
+        ParagraphLayout::new(
+            &mut cache,
+            LABEL,
+            &spans,
+            f32::INFINITY,
+            None,
+            None,
+            Align::Start,
+        )
+    };
+    let first = lay();
+    if (first.lines().iter()).all(|line| first.runs(line).is_empty()) {
+        return Err("the label drew nothing".to_owned());
+    }
+    let mut recorder = Recorder::new(counter);
+    for _ in 0..LABELS {
+        recorder.part("layout", &mut lay);
+        recorder.end(1.0);
+    }
+    Ok(recorder.finish(format!(
+        "{LABEL:?} in a chain of {faces} faces, {LABELS} times"
+    )))
 }
