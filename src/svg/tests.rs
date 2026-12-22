@@ -280,6 +280,12 @@ fn reads_path_data_up_to_its_first_error() {
         (bounds[1] + 5.0).abs() < 0.01 && bounds[3].abs() < 1e-6,
         "{bounds:?}"
     );
+    // One so large that the arc's start on the ellipse rounds to no direction
+    // makes a line.
+    assert_eq!(
+        outline("M 0 0 A 1e308 1e308 0 0 1 1e-20 0"),
+        [Command::Move([0.0; 2]), Command::Line([1e-20, 0.0])]
+    );
 }
 
 #[test]

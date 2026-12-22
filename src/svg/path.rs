@@ -228,66 +228,70 @@ impl Writer {
         let cy1 = -coefficient * ry * x1 / rx;
         let cx = cos * cx1 - sin * cy1 + (from[0] + to[0]) / 2.0;
         let cy = sin * cx1 + cos * cy1 + (from[1] + to[1]) / 2.0;
-        let vector_angle =
-            |ux: f64, uy: f64, vx: f64, vy: f64| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
         let (ux, uy) = ((x1 - cx1) / rx, (y1 - cy1) / ry);
         let (vx, vy) = ((-x1 - cx1) / rx, (-y1 - cy1) / ry);
-        let start = vector_angle(1.0, 0.0, ux, uy);
-        let mut delta = vector_angle(ux, uy, vx, vy);
+        let start = [ux, uy].map(|u| u / ux.hypot(uy));
+        let mut delta = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
         if !sweep && delta > 0.0 {
             delta -= 2.0 * std::f64::consts::PI;
         } else if sweep && delta < 0.0 {
             delta += 2.0 * std::f64::consts::PI;
         }
-        if !delta.is_finite() || !cx.is_finite() || !cy.is_finite() {
+        if ![start[0], start[1], delta, cx, cy]
+            .iter()
+            .all(|v| v.is_finite())
+        {
             self.line(to);
             return;
         }
-        self.turn([cx, cy], [rx, ry], (sin, cos), [start, delta], ARC_STEP, to);
+        self.turn([cx, cy], [rx, ry], (sin, cos), start, delta, ARC_STEP, to);
     }
 
     /// The arc of the ellipse about `centre` of radii `radii`, its x axis
-    /// turned by the angle of sine and cosine `rotation`, from parameter
-    /// `start` through `delta` radians, at most a turn, to `to`, as equal
-    /// cubics of at most `most` radians each. O(1): at most a turn over
-    /// `most` cubics.
+    /// turned by the angle of sine and cosine `rotation`, from the parameter
+    /// of cosine and sine `start` through `delta` radians, at most a turn, to
+    /// `to`, as equal cubics of at most `most` radians each. O(1): at most a
+    /// turn over `most` cubics.
+    #[allow(clippy::too_many_arguments)]
     fn turn(
         &mut self,
         centre: [f64; 2],
         [rx, ry]: [f64; 2],
         (sin, cos): (f64, f64),
-        [start, delta]: [f64; 2],
+        start: [f64; 2],
+        delta: f64,
         most: f64,
         to: [f64; 2],
     ) {
         let turn = std::f64::consts::TAU / most;
         let pieces = (delta.abs() / most - 1e-9).ceil().clamp(1.0, turn) as usize;
-        let step = delta / pieces as f64;
-        let k = 4.0 / 3.0 * (step / 4.0).tan();
         let map = |x: f64, y: f64| {
             [
                 centre[0] + rx * cos * x - ry * sin * y,
                 centre[1] + rx * sin * x + ry * cos * y,
             ]
         };
+        // The tangent of a quarter of a piece's angle, and the angle itself,
+        // from its half.
+        let (s, c) = (delta / pieces as f64 / 2.0).sin_cos();
+        let k = 4.0 / 3.0 * s / (1.0 + c);
+        let (s, c) = (2.0 * s * c, 1.0 - 2.0 * s * s);
+        let [mut x, mut y] = start;
         for index in 0..pieces {
-            let theta = start + step * index as f64;
-            let (s0, c0) = theta.sin_cos();
-            let (s1, c1) = (theta + step).sin_cos();
-            let control0 = map(c0 - k * s0, s0 + k * c0);
-            let control1 = map(c1 + k * s1, s1 - k * c1);
-            let end = if index + 1 == pieces { to } else { map(c1, s1) };
+            let control0 = map(x - k * y, y + k * x);
+            (x, y) = (c * x - s * y, c * y + s * x);
+            let control1 = map(x + k * y, y - k * x);
+            let end = if index + 1 == pieces { to } else { map(x, y) };
             self.cubic(control0, control1, end);
         }
     }
 
     /// The quarter of the axis-aligned ellipse about `centre` of radii
-    /// `radii` from the parameter of `start` quarter turns to the next,
-    /// ending at `to`. O(1).
-    fn quarter(&mut self, centre: [f64; 2], radii: [f64; 2], start: f64, to: [f64; 2]) {
+    /// `radii` from the parameter of cosine and sine `start` on, ending at
+    /// `to`. O(1).
+    fn quarter(&mut self, centre: [f64; 2], radii: [f64; 2], start: [f64; 2], to: [f64; 2]) {
         let quarter = std::f64::consts::FRAC_PI_2;
-        let span = [start * quarter, quarter];
-        self.turn(centre, radii, (0.0, 1.0), span, SHAPE_STEP, to);
+        self.turn(centre, radii, (0.0, 1.0), start, quarter, SHAPE_STEP, to);
     }
 }
 
@@ -514,19 +518,24 @@ pub(super) fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Comm
     if right - rx > x + rx {
         writer.line([right - rx, y]);
     }
-    writer.quarter([right - rx, y + ry], radii, -1.0, [right, y + ry]);
+    writer.quarter([right - rx, y + ry], radii, [0.0, -1.0], [right, y + ry]);
     if bottom - ry > y + ry {
         writer.line([right, bottom - ry]);
     }
-    writer.quarter([right - rx, bottom - ry], radii, 0.0, [right - rx, bottom]);
+    writer.quarter(
+        [right - rx, bottom - ry],
+        radii,
+        [1.0, 0.0],
+        [right - rx, bottom],
+    );
     if right - rx > x + rx {
         writer.line([x + rx, bottom]);
     }
-    writer.quarter([x + rx, bottom - ry], radii, 1.0, [x, bottom - ry]);
+    writer.quarter([x + rx, bottom - ry], radii, [0.0, 1.0], [x, bottom - ry]);
     if bottom - ry > y + ry {
         writer.line([x, y + ry]);
     }
-    writer.quarter([x + rx, y + ry], radii, 2.0, [x + rx, y]);
+    writer.quarter([x + rx, y + ry], radii, [-1.0, 0.0], [x + rx, y]);
     writer.close();
     writer.out
 }
@@ -540,10 +549,10 @@ pub(super) fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<Command> {
     let mut writer = Writer::default();
     let (centre, radii) = ([cx, cy], [rx, ry]);
     writer.move_to([cx + rx, cy]);
-    writer.quarter(centre, radii, 0.0, [cx, cy + ry]);
-    writer.quarter(centre, radii, 1.0, [cx - rx, cy]);
-    writer.quarter(centre, radii, 2.0, [cx, cy - ry]);
-    writer.quarter(centre, radii, 3.0, [cx + rx, cy]);
+    writer.quarter(centre, radii, [1.0, 0.0], [cx, cy + ry]);
+    writer.quarter(centre, radii, [0.0, 1.0], [cx - rx, cy]);
+    writer.quarter(centre, radii, [-1.0, 0.0], [cx, cy - ry]);
+    writer.quarter(centre, radii, [0.0, -1.0], [cx + rx, cy]);
     writer.close();
     writer.out
 }
