@@ -6,6 +6,7 @@
 
 mod ledger;
 mod row;
+mod syllable;
 mod work;
 
 use std::ops::Range;
@@ -206,6 +207,9 @@ struct Automaton {
     next: &'static [u8],
     /// The type of a syllable that ends in each state, from 1, or 0.
     ends: &'static [u8],
+    /// The kinds ZWNJ and CGJ, if one of the first before a mark counts as one
+    /// of the second.
+    unseen: Option<[u8; 2]>,
 }
 
 /// What a lookup sees of the row (S1 to S7).

@@ -1,10 +1,12 @@
 //! Regenerates the committed Unicode tables in `src/unicode/tables/` from
 //! the Unicode Character Database and ICU's dictionary sources, the
-//! language tag table in `src/shape/tables/` from HarfBuzz's
-//! `hb-ot-tag-table.hh`, and the Universal Shaping Engine's category overrides
-//! there from Microsoft's font-tools; the UCD, ICU's sources, HarfBuzz's, and
-//! Microsoft's `tools/fetch-data.sh ucd icu harfbuzz ms-font-tools` fetches into
-//! `target/data/` (`docs/testing.md`, Test data).
+//! shaper's syllables in `src/shaper/tables/` from the same database and
+//! Microsoft's font-tools, the language tag table in `src/shape/tables/`
+//! from HarfBuzz's `hb-ot-tag-table.hh`, and the Universal Shaping Engine's
+//! category overrides there from Microsoft's font-tools; the UCD, ICU's
+//! sources, HarfBuzz's, and Microsoft's `tools/fetch-data.sh ucd icu
+//! harfbuzz ms-font-tools` fetches into `target/data/` (`docs/testing.md`,
+//! Test data).
 //!
 //! Usage: `cargo run -p ucd-gen [--check]`. With `--check` it writes
 //! nothing and fails when a committed table differs from what the data
@@ -16,6 +18,7 @@ mod dictionary;
 mod normalize;
 mod props;
 mod segment;
+mod syllables;
 mod tags;
 mod trie;
 mod ucd;
@@ -50,6 +53,8 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let (case, case_of) = case::generate(&ucd, &header)?;
     let (mut columns, extensions) = props::read_columns(&ucd, &case_of)?;
     let segment = segment::generate(&ucd, &header, &mut columns)?;
+    let additional = root.join("target/data/ms-font-tools");
+    let syllables = syllables::generate(&ucd, &header, &mut columns, &extensions, &additional)?;
     let props = props::generate(&ucd, &header, columns, &extensions)?;
     let normalize = normalize::generate(&ucd, &header)?;
     let mut files = vec![
@@ -57,6 +62,10 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         (tables.join("segment.rs"), segment.into_bytes()),
         (tables.join("case.rs"), case.into_bytes()),
         (tables.join("normalize.rs"), normalize.into_bytes()),
+        (
+            root.join("src/shaper/tables/syllables.rs"),
+            syllables.into_bytes(),
+        ),
     ];
     let harfbuzz = |name: &str| {
         let path = root.join("target/data/harfbuzz/src").join(name);
@@ -68,7 +77,7 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     ));
     files.push((
         root.join("src/shape/tables/universal.rs"),
-        universal::generate(&ucd, &root.join("target/data/ms-font-tools"))?.into_bytes(),
+        universal::generate(&ucd, &additional)?.into_bytes(),
     ));
     // ICU's dictionary sources, by the script whose runs they break.
     let sources = root.join("target/data/icu/icu4c/source/data/brkitr/dictionaries");

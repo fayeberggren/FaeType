@@ -216,6 +216,11 @@ const FIELDS: &[Field] = &[
         "The class in `segment`'s table `LINE`.",
     ),
     internal(
+        "syllable_class",
+        Kind::Number("u8"),
+        "The class in the shaper's table `KINDS`.",
+    ),
+    internal(
         "mirror",
         Kind::Number("i32"),
         "Bidi_Mirroring_Glyph less the code point, 0 for none; for a bracket also Bidi_Paired_Bracket.",

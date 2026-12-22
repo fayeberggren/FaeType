@@ -169,7 +169,7 @@ const AUTOMATA: [(&str, &str, &str, &str); 4] = [
 ];
 
 /// The value of `property` at each code point. O(1).
-fn column<'a>(columns: &'a Columns, property: &str) -> Result<&'a [i64], String> {
+pub fn column<'a>(columns: &'a Columns, property: &str) -> Result<&'a [i64], String> {
     let column = match property {
         "GCB" => "grapheme_break",
         "WB" => "word_break",
@@ -178,6 +178,12 @@ fn column<'a>(columns: &'a Columns, property: &str) -> Result<&'a [i64], String>
         "lb" => "line_break",
         "gc" => "general_category",
         "ea" => "east_asian_width",
+        "sc" => "script",
+        "scx" => "script_extensions",
+        "jt" => "joining_type",
+        "DI" => "default_ignorable",
+        "InSC" => "indic_syllabic_category",
+        "InPC" => "indic_positional_category",
         _ => return Err(format!("no column of {property}")),
     };
     Ok(&columns[column])

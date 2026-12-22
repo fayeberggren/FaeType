@@ -37,9 +37,10 @@ test data from `target/data/`. What each suite must establish is in
    under Vulkan 1.2's rules. Without it those checks print
    `spirv-val not run: not installed`.
 
-To regenerate the committed tables of Unicode and the language tags from the
-fetched data, run `cargo run -p ucd-gen`. With `--check`, it writes nothing and
-fails when a committed table differs from what the data gives.
+To regenerate the committed tables of Unicode, the shaper's syllables, and the
+language tags from the fetched data, run `cargo run -p ucd-gen`. With `--check`,
+it writes nothing and fails when a committed table differs from what the data
+gives.
 
 ### Read the results
 
@@ -146,7 +147,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/dispatch.rs` | That the paint pipeline's loops over pixels run AVX2 where the CPU has it, in release builds for a lower CPU level, by the instructions they retire | None |
 | `tests/budgets/` | Each row of design.md's [Budgets](design.md#budgets): its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts` |
 | `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `harfbuzz`, `ms-font-tools` |
-| `ucd-gen` unit tests | The generator's parsers, trie, and boundary rules | None |
+| `ucd-gen` unit tests | The generator's parsers, trie, boundary rules, and syllables | None |
 
 ### Unit tests
 

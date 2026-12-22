@@ -31,6 +31,12 @@ pub fn script_code(script: Script) -> [u8; 4] {
     data::SCRIPT_CODES[script as usize]
 }
 
+/// The class of `c` in the shaper's table of what its scripts take characters
+/// for. O(1).
+pub(crate) fn syllable_class(c: char) -> u8 {
+    get(c).syllable_class
+}
+
 /// Bidi_Mirroring_Glyph: the character that mirrors `c`, if any (UAX #9,
 /// L4). O(1).
 pub fn mirror(c: char) -> Option<char> {

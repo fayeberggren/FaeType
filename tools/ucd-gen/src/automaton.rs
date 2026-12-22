@@ -1,15 +1,16 @@
-//! Boundary rules in the notation of UAX #14 and UAX #29, and the automata
-//! they compile to: a step for each character and one for the text's end.
+//! A notation for sequences of characters, the least automaton of what is
+//! written in it, and with them the boundary rules of UAX #14 and UAX #29.
+//!
+//! A sequence is made of sets of characters, each a name, `Any`, `[^A B]`,
+//! `[A & B]`, or `[A - B]`. `(A | B)` is one sequence or another, `A?` one or
+//! nothing, and `A*` any number of one. A line `NAME = A` names a sequence.
 //!
 //! A rule is a line of its name, what stands before the boundary, an
 //! operator (`×` for no boundary, `÷` for one, `!` for a mandatory one), and
-//! what stands after it. The first rule that fits decides; where none does,
-//! there is no boundary. A side is a sequence of sets of characters, each a
-//! name, `Any`, `(A | B)`, `[^A B]`, `[A & B]`, or `[A - B]`, with `sot` and
-//! `eot` for the text's start and end. A `*` repeats a set, or a sequence in
-//! parentheses. The rules after `X M* →` don't see the characters of set M
-//! that follow one of set X, before which no boundary falls. A line
-//! `NAME = A` names a set.
+//! what stands after it, with `sot` and `eot` for the text's start and end.
+//! The first rule that fits decides; where none does, there is no boundary.
+//! The rules after `X M* →` don't see the characters of set M that follow one
+//! of set X, before which no boundary falls.
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
@@ -33,12 +34,13 @@ pub const ANSWERS: u32 = 5;
 pub type Set = u128;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Item {
+pub enum Item {
     One(Set),
+    Either(Vec<Sequence>),
     Repeated(Sequence),
 }
 
-type Sequence = Vec<Item>;
+pub type Sequence = Vec<Item>;
 
 struct Rule {
     before: Sequence,
@@ -50,8 +52,8 @@ const OPERATORS: [char; 4] = ['×', '÷', '!', '→'];
 
 /// Each line of `rules` as its name and the names and signs after it.
 /// O(length).
-fn lines(rules: &str) -> impl Iterator<Item = (&str, Vec<&str>)> {
-    let sign = |c: char| "()[]|*^&-".contains(c);
+pub fn lines(rules: &str) -> impl Iterator<Item = (&str, Vec<&str>)> {
+    let sign = |c: char| "()[]|*?^&-".contains(c);
     rules.lines().filter_map(move |line| {
         let mut words = line.split_whitespace();
         let name = words.next()?;
@@ -67,8 +69,8 @@ fn lines(rules: &str) -> impl Iterator<Item = (&str, Vec<&str>)> {
     })
 }
 
-/// The names of the sets `rules` reads and doesn't name itself, each once and
-/// each with a bit in a [`Set`]. O(length × names).
+/// The names that `rules` reads and doesn't give itself, which stand for sets,
+/// each once and each with a bit in a [`Set`]. O(length × names).
 pub fn names(rules: &str) -> Result<Vec<&str>, String> {
     let mut known = vec!["sot", "eot", "Any"];
     known.extend(
@@ -90,13 +92,31 @@ pub fn names(rules: &str) -> Result<Vec<&str>, String> {
     Ok(names)
 }
 
+/// What each name stands for.
+pub type Names<'a> = HashMap<&'a str, Sequence>;
+
 /// A reader of one line's tokens.
 struct Parser<'a, 'b> {
     tokens: std::iter::Peekable<std::vec::IntoIter<&'a str>>,
-    sets: &'b HashMap<&'a str, Set>,
+    names: &'b Names<'a>,
+}
+
+/// The sequence that `tokens` write. O(tokens).
+pub fn sequence<'a>(tokens: Vec<&'a str>, names: &Names<'a>) -> Result<Sequence, String> {
+    let tokens = tokens.into_iter().peekable();
+    let mut parser = Parser { tokens, names };
+    let sequence = parser.alternatives()?;
+    parser.end()?;
+    Ok(sequence)
 }
 
 impl Parser<'_, '_> {
+    /// Refuses tokens that are left. O(1).
+    fn end(&mut self) -> Result<(), String> {
+        let rest = self.tokens.next();
+        rest.map_or(Ok(()), |token| Err(format!("{token} after the line's end")))
+    }
+
     /// O(tokens).
     fn rule(&mut self) -> Result<Rule, String> {
         let before = self.sequence()?;
@@ -107,8 +127,8 @@ impl Parser<'_, '_> {
             operator: operator.ok_or("no operator")?,
             after: self.sequence()?,
         };
-        let rest = self.tokens.next();
-        rest.map_or(Ok(rule), |token| Err(format!("{token} after the rule")))
+        self.end()?;
+        Ok(rule)
     }
 
     /// The items up to an operator, `|`, `)`, or the end. O(tokens).
@@ -117,83 +137,106 @@ impl Parser<'_, '_> {
         let mut items = Vec::new();
         while let Some(token) = self.tokens.next_if(|token| !ends(token)) {
             let part = match token {
-                "(" => self.group()?,
+                "(" => {
+                    let group = self.alternatives()?;
+                    self.tokens.next_if_eq(&")").ok_or("no )")?;
+                    group
+                }
                 "[" => vec![Item::One(self.bracket()?)],
-                name => vec![Item::One(self.set(name)?)],
+                name => self.named(name)?.clone(),
             };
-            match self.tokens.next_if_eq(&"*") {
-                Some(_) => items.push(Item::Repeated(part)),
+            match self.tokens.next_if(|token| ["*", "?"].contains(token)) {
+                Some("*") => items.push(Item::Repeated(part)),
+                Some(_) => items.push(Item::Either(vec![part, Vec::new()])),
                 None => items.extend(part),
             }
         }
         Ok(items)
     }
 
-    /// `(A | B)`, one set, or a sequence in parentheses. O(tokens).
-    fn group(&mut self) -> Result<Sequence, String> {
-        let mut group = self.sequence()?;
+    /// `A | B`, which is one set if both are, or a single sequence.
+    /// O(tokens).
+    fn alternatives(&mut self) -> Result<Sequence, String> {
+        let mut ways = vec![self.sequence()?];
         while self.tokens.next_if_eq(&"|").is_some() {
-            match (&mut group[..], &self.sequence()?[..]) {
-                ([Item::One(set)], [Item::One(other)]) => *set |= other,
-                _ => return Err("an alternative is not one set".into()),
+            let way = self.sequence()?;
+            match (ways.last_mut().map(|last| &mut last[..]), &way[..]) {
+                (Some([Item::One(set)]), [Item::One(other)]) => *set |= other,
+                _ => ways.push(way),
             }
         }
-        self.tokens.next_if_eq(&")").ok_or("no )")?;
-        Ok(group)
+        let only = (ways.len() == 1).then(|| ways.swap_remove(0));
+        Ok(only.unwrap_or_else(|| vec![Item::Either(ways)]))
     }
 
     /// `[^A B]`, `[A & B]`, or `[A - B]`. O(tokens).
     fn bracket(&mut self) -> Result<Set, String> {
         let mut set = self.set("Any")?;
         let mut without = false;
-        for token in self.tokens.by_ref() {
+        while let Some(token) = self.tokens.next() {
             match token {
                 "]" => return Ok(set),
                 "^" | "-" => without = true,
                 "&" => without = false,
                 name => {
-                    let named = self.sets.get(name).ok_or(format!("no set {name}"))?;
-                    set &= if without { !named } else { *named };
+                    let named = self.set(name)?;
+                    set &= if without { !named } else { named };
                 }
             }
         }
         Err("no ]".into())
     }
 
+    fn named(&self, name: &str) -> Result<&Sequence, String> {
+        let named = self.names.get(name);
+        named.ok_or_else(|| format!("no name {name}"))
+    }
+
     fn set(&self, name: &str) -> Result<Set, String> {
-        let set = self.sets.get(name).copied();
-        set.ok_or_else(|| format!("no set {name}"))
+        match self.named(name)?[..] {
+            [Item::One(set)] => Ok(set),
+            _ => Err(format!("{name} is not one set")),
+        }
     }
 }
 
 /// Whether `sequence` may end here. O(items).
-fn done(sequence: &[Item]) -> bool {
-    sequence
-        .iter()
-        .all(|item| matches!(item, Item::Repeated(_)))
+pub fn done(sequence: &[Item]) -> bool {
+    sequence.iter().all(|item| match item {
+        Item::One(_) => false,
+        Item::Either(ways) => ways.iter().any(|way| done(way)),
+        Item::Repeated(_) => true,
+    })
 }
 
 /// Adds each way `sequence` may go on after `symbol` to `ways`. O(items²).
-fn follow(sequence: &[Item], symbol: Set, ways: &mut BTreeSet<Sequence>) {
-    match sequence {
-        [] => {}
-        [Item::One(set), rest @ ..] => {
+pub fn follow(sequence: &[Item], symbol: Set, ways: &mut BTreeSet<Sequence>) {
+    let [first, rest @ ..] = sequence else {
+        return;
+    };
+    let (parts, then) = match first {
+        Item::One(set) => {
             if set & symbol != 0 {
                 ways.insert(rest.to_vec());
             }
+            return;
         }
-        [Item::Repeated(part), rest @ ..] => {
-            let mut parts = BTreeSet::new();
-            follow(part, symbol, &mut parts);
-            ways.extend(parts.iter().map(|part| [part, sequence].concat()));
-            follow(rest, symbol, ways);
-        }
+        Item::Either(parts) => (&parts[..], rest),
+        Item::Repeated(part) => (std::slice::from_ref(part), sequence),
+    };
+    for part in parts {
+        let mut rests = BTreeSet::new();
+        follow(part, symbol, &mut rests);
+        ways.extend(rests.iter().map(|part| [part, then].concat()));
+    }
+    if done(&sequence[..1]) {
+        follow(rest, symbol, ways);
     }
 }
 
-/// Sides of rules that have begun, as the rule's number and the rest of the
-/// side.
-type Open = BTreeSet<(usize, Sequence)>;
+/// Sequences that have begun, each as the number of its rule and the rest of
+/// it.
+pub type Open = BTreeSet<(usize, Sequence)>;
 
 /// What the text so far leaves to know.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -213,28 +256,25 @@ struct Rules {
 }
 
 impl Rules {
-    /// Reads `text`, whose names stand for `sets`. O(length).
-    fn parse<'a>(text: &'a str, mut sets: HashMap<&'a str, Set>) -> Result<Rules, String> {
+    /// Reads `text`, whose names are `names` and those that it gives itself.
+    /// `end` is the text's end. O(length).
+    fn parse<'a>(text: &'a str, mut names: Names<'a>, end: Set) -> Result<Rules, String> {
         let mut parsed = Rules {
             rules: Vec::new(),
             marks: (usize::MAX, 0),
-            end: sets["eot"],
+            end,
         };
-        for (name, mut tokens) in lines(text) {
-            let names = tokens[0] == "=";
-            tokens.drain(..usize::from(names));
-            let mut parser = Parser {
-                tokens: tokens.into_iter().peekable(),
-                sets: &sets,
-            };
+        for (name, tokens) in lines(text) {
             let error = |error| format!("{name}: {error}");
-            if names {
-                let [Item::One(set)] = parser.sequence().map_err(error)?[..] else {
-                    return Err(format!("{name} is not one set"));
-                };
-                sets.insert(name, set);
+            if tokens[0] == "=" {
+                let named = sequence(tokens[1..].to_vec(), &names).map_err(error)?;
+                names.insert(name, named);
                 continue;
             }
+            let mut parser = Parser {
+                tokens: tokens.into_iter().peekable(),
+                names: &names,
+            };
             let rule = parser.rule().map_err(error)?;
             if rule.operator == '→' {
                 let ([_, Item::Repeated(marks)], []) = (&rule.before[..], &rule.after[..]) else {
@@ -353,34 +393,49 @@ pub fn compile(rules: &str, kinds: &[Set]) -> Result<Vec<Vec<u16>>, String> {
     if symbols + 2 > Set::BITS as usize {
         return Err(format!("{symbols} kinds of character"));
     }
-    let mut sets = HashMap::new();
+    let mut sets = Names::new();
     for (bit, name) in names(rules)?.into_iter().enumerate() {
         let of = kinds.iter().enumerate();
-        sets.insert(
-            name,
-            of.map(|(kind, names)| (names >> bit & 1) << kind).sum(),
-        );
+        let set = of.map(|(kind, names)| (names >> bit & 1) << kind).sum();
+        sets.insert(name, vec![Item::One(set)]);
     }
     let end = 1 << symbols;
-    sets.extend([("Any", end - 1), ("eot", end), ("sot", end << 1)]);
-    let rules = Rules::parse(rules, sets)?;
+    let ends = [("Any", end - 1), ("eot", end), ("sot", end << 1)];
+    sets.extend(ends.map(|(name, set)| (name, vec![Item::One(set)])));
+    let rules = Rules::parse(rules, sets, end)?;
     let mut start = State::default();
     start.before.extend(rules.sides());
     let (start, _) = rules.step(&start, end << 1)?;
+    least(start, symbols, |state, symbol| {
+        rules.step(state, 1 << symbol)
+    })
+}
+
+/// The least automaton that begins in `start`, where `step` gives the state
+/// after a state and a symbol, and the answers: a row for each state, with a
+/// cell for each of `symbols` and one for the text's end, symbol number
+/// `symbols`. A cell is the next state, 0 behind the end, above the
+/// [`ANSWERS`]. O(s × k) steps and O(s² × k) for s states before equal ones
+/// are merged and k symbols.
+pub fn least<S: Clone + Eq + Hash>(
+    start: S,
+    symbols: usize,
+    step: impl Fn(&S, usize) -> Result<(S, u16), String>,
+) -> Result<Vec<Vec<u16>>, String> {
     let mut numbers = HashMap::from([(start.clone(), 0)]);
     let mut states = vec![start];
     let mut rows: Vec<Vec<(usize, u16)>> = Vec::new();
     while let Some(state) = states.get(rows.len()).cloned() {
         let mut row = Vec::new();
         for symbol in 0..symbols {
-            let (next, answers) = rules.step(&state, 1 << symbol)?;
+            let (next, answers) = step(&state, symbol)?;
             let number = *numbers.entry(next).or_insert_with_key(|next| {
                 states.push(next.clone());
                 states.len() - 1
             });
             row.push((number, answers));
         }
-        row.push((0, rules.step(&state, end)?.1));
+        row.push((0, step(&state, symbols)?.1));
         rows.push(row);
     }
     merge(&rows)
@@ -471,6 +526,21 @@ mod tests {
     fn sequences_repeat() {
         let rules = "1 sot (A A)* A × A\n2 Any ÷ Any";
         assert_eq!(boundaries(rules, "AAAAA"), Ok(vec![2, 4]));
+    }
+
+    #[test]
+    fn a_sequence_is_one_of_several_or_nothing() {
+        let rules = "PAIR = A (B | C)\n1 sot (PAIR | C C | M)? × A\n2 Any ÷ Any";
+        for (text, found) in [
+            ("ABA", vec![1]),
+            ("ACA", vec![1]),
+            ("CCA", vec![1]),
+            ("MA", vec![]),
+            ("CA", vec![1]),
+        ] {
+            assert_eq!(boundaries(rules, text), Ok(found), "{text}");
+        }
+        assert!(boundaries("PAIR = A B\n1 [^PAIR] × A", "").is_err());
     }
 
     #[test]
