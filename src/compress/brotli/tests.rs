@@ -136,6 +136,14 @@ impl Writer {
         self
     }
 
+    /// Appends bits given in their order in the stream, spaces aside. O(n).
+    fn text(&mut self, bits: &str) -> &mut Self {
+        for bit in bits.bytes().filter(|&bit| bit != b' ') {
+            self.bits(u32::from(bit - b'0'), 1);
+        }
+        self
+    }
+
     /// Pads to a byte boundary, then appends whole bytes. O(n).
     fn whole_bytes(&mut self, data: &[u8]) -> &mut Self {
         self.bytes.extend_from_slice(data);
@@ -171,6 +179,119 @@ fn decodes_single_symbol_codes_from_no_bits() {
     writer.bits(1, 2).bits(0, 2).bits(8, 10);
     writer.bits(1, 2).bits(0, 2).bits(0, 6);
     assert_eq!(brotli(UNLIMITED, &writer.bytes, 16).unwrap(), b"x");
+}
+
+/// The code lengths of the prefix code over `alphabet` that `write` writes,
+/// read whole and byte by byte after 0 to 7 other bits, so that a pause
+/// falls on every bit; each must give the same and take the code's own bits,
+/// the stream's last. O(n) for n bits.
+fn prefix_code(alphabet: usize, write: impl Fn(&mut Writer)) -> Result<Vec<u8>, Error> {
+    let read = |skip: u32, step: usize| {
+        let mut writer = Writer::default();
+        write(writer.bits(0, skip));
+        let stream = &writer.bytes;
+        let (mut code, mut table) = (CodeReader::new(), Table::new());
+        code.start(alphabet);
+        let mut r = Reader::new(Bits::default(), &stream[..1]);
+        r.take(skip);
+        let (mut at, mut bits) = r.finish(false);
+        loop {
+            let end = stream.len().min(at + step);
+            let mut r = Reader::new(bits, &stream[at..end]);
+            let done = code.read(&mut r, &mut table)?;
+            let consumed;
+            (consumed, bits) = r.finish(done);
+            at += consumed;
+            if done {
+                let left = Reader::new(bits, &[]).count() as usize;
+                assert_eq!(8 * at - left, writer.count, "bits taken");
+                return Ok(code.lengths);
+            }
+            assert!(at == end && end < stream.len(), "the code ends in time");
+        }
+    };
+    let whole = read(0, 1 << 10);
+    for skip in 0..8 {
+        assert_eq!(read(skip, 1 << 10), whole, "after {skip} bits");
+        assert_eq!(read(skip, 1), whole, "after {skip} bits, byte by byte");
+    }
+    whole
+}
+
+/// Section 3.5's code length code with the lengths 2 for symbol 1 and 3 for
+/// 3, 4, 6, 7, 16, and 17: 1 is 00, 3 010, 4 011, 6 100, 7 101, 16 110, and
+/// 17 111.
+const LENGTH_CODE: &str = "00 110 00 01 01 00 00 01 01 01 01";
+
+#[test]
+fn reads_prefix_codes_across_a_pause_at_any_bit() {
+    // Section 3.5's example, 7, 16 (+3), 16 (+2), is 22 lengths of 7, which
+    // here end the code; before them, 17 (+0), 17 (+1) is 12 lengths of 0.
+    let lengths = prefix_code(704, |writer| {
+        let lengths = "111 000 111 100 00 010 010 011 100 101 110 11 110 01";
+        writer.text(LENGTH_CODE).text(lengths);
+    });
+    let expected = [&[0; 12][..], &[1, 3, 3, 4, 6], &[7; 22]].concat();
+    assert_eq!(lengths, Ok(expected));
+    // A 17 parts the runs of the codes 16 around it, which both repeat 4.
+    let lengths = prefix_code(26, |writer| {
+        let lengths = "011 110 00 111 000 110 00 00 100 110 00";
+        writer.text(LENGTH_CODE).text(lengths);
+    });
+    let expected = vec![4, 4, 4, 4, 0, 0, 0, 4, 4, 4, 1, 6, 6, 6, 6];
+    assert_eq!(lengths, Ok(expected));
+    // A code length code of 16 alone, its first three lengths left out: the
+    // codes take no bits, and four of them repeat the initial 8 for 256.
+    let lengths = prefix_code(256, |writer| {
+        writer.text("11 00 00 00 00 00 1110").bits(0, 18);
+        writer.text("01 01 01 10");
+    });
+    assert_eq!(lengths, Ok(vec![8; 256]));
+    // The largest simple code.
+    let lengths = prefix_code(704, |writer| {
+        writer.bits(1, 2).bits(3, 2).bits(703, 10).bits(5, 10);
+        writer.bits(600, 10).bits(0, 10).bits(1, 1);
+    });
+    let mut expected = vec![0; 704];
+    (expected[703], expected[5], expected[600], expected[0]) = (1, 2, 3, 3);
+    assert_eq!(lengths, Ok(expected));
+}
+
+#[test]
+fn rejects_malformed_prefix_codes() {
+    let corrupt = |alphabet: usize, parts: &[&str]| match prefix_code(alphabet, |writer| {
+        writer.text(&parts.concat());
+    }) {
+        Err(Error::Corrupt(reason)) => reason,
+        other => panic!("{other:?}"),
+    };
+    // Symbol 26 of 26, and 3 twice among three.
+    assert_eq!(
+        corrupt(26, &["10 00 01011"]),
+        "simple code symbol past the alphabet"
+    );
+    assert_eq!(
+        corrupt(26, &["10 01 11000 10000 11000"]),
+        "simple code repeats a symbol"
+    );
+    // Code length codes of no length but 0, of 1 and 2, and of 2, 1, and 1.
+    let unfilled = "code length code does not fill its space";
+    assert_eq!(corrupt(26, &["00", &"00".repeat(18)]), unfilled);
+    assert_eq!(corrupt(26, &["00 1110 110", &"00".repeat(16)]), unfilled);
+    assert_eq!(corrupt(26, &["00 110 1110 1110"]), unfilled);
+    // The lengths 3 four times and 17 (+1) over four symbols; 3, 1, and 1; 1
+    // and 16 (+0); and, by a code length code of 0 alone, no length but 0.
+    let unfilled = "code does not fill its space";
+    assert_eq!(corrupt(4, &[LENGTH_CODE, "010 010 010 010"]), unfilled);
+    assert_eq!(corrupt(4, &[LENGTH_CODE, "111 100"]), unfilled);
+    assert_eq!(corrupt(26, &[LENGTH_CODE, "010 00 00"]), unfilled);
+    assert_eq!(corrupt(26, &[LENGTH_CODE, "00 110 00"]), unfilled);
+    assert_eq!(corrupt(26, &["11 00 1110", &"00".repeat(13)]), unfilled);
+    // Over four symbols 3 and 16 (+1), and 17 (+2); over 26 two of 17 (+7).
+    let past = "code length repeated past the alphabet";
+    assert_eq!(corrupt(4, &[LENGTH_CODE, "010 110 10"]), past);
+    assert_eq!(corrupt(4, &[LENGTH_CODE, "111 010"]), past);
+    assert_eq!(corrupt(26, &[LENGTH_CODE, "111 111 111 111"]), past);
 }
 
 #[test]

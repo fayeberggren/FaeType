@@ -6,15 +6,15 @@
 //! with its extra bits, a step of a prefix code or context map, and
 //! consumes it only once all of it is buffered, so a call can stop at any
 //! input byte. Prefix codes decode through tables with an 8-bit primary
-//! level, as the reference decoder's are; matches copy within the output
-//! and reach into the saved history only for output of earlier calls.
+//! level; matches copy within the output and reach into the saved history
+//! only for output of earlier calls.
 
 mod dictionary;
 #[cfg(test)]
 mod tests;
 
 use super::bits::{Bits, Reader};
-use super::huffman::{Fill, Table};
+use super::huffman::{Fill, MAX_LENGTH, Table};
 use super::window::{History, copy_match};
 use super::{Error, Limits, Progress};
 
@@ -24,6 +24,14 @@ const ROOT_BITS: u32 = 8;
 /// Section 3.5: the order code length code lengths come in.
 const CODE_LENGTH_ORDER: [usize; 18] =
     [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Section 3.5: the lengths of the code that code length code lengths are
+/// written in, which is canonical like any other.
+const FIXED_CODE_LENGTHS: [u8; 6] = [2, 4, 3, 2, 2, 4];
+
+/// Section 3.5: what the lengths of a code fill together, each but 0 as
+/// [`share`] says.
+const CODE_SPACE: usize = 1 << MAX_LENGTH;
 
 /// Section 5: insert lengths, copy lengths, and the insert and copy
 /// length codes each 64-symbol cell of the insert-and-copy alphabet
@@ -155,36 +163,22 @@ struct Category {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CodeStage {
     Start,
-    /// A simple code of `count` symbols, `read` read so far.
-    Simple {
-        count: u8,
-        read: u8,
-    },
-    TreeSelect,
-    /// The code length code's lengths, at this index of the order.
-    CodeLengths {
-        index: u8,
-        space: i32,
-        codes: u8,
-    },
-    /// The symbols' code lengths.
-    Lengths {
-        symbol: u16,
-        space: i32,
-        previous: u8,
-        repeat: u32,
-        repeat_length: u8,
-    },
+    /// Reading the lengths of a complex code's code length code.
+    LengthCode,
+    /// Reading a complex code's own lengths.
+    Lengths,
 }
 
-/// Reads one prefix code (section 3) over an alphabet into a table.
+/// Reads one prefix code (section 3) over an alphabet into a table. Each
+/// step is a whole simple code, one code length, or one run of repeats.
 struct CodeReader {
     alphabet: usize,
     stage: CodeStage,
-    symbols: [u16; 4],
-    code_lengths: [u8; 18],
-    code_length_code: Table,
-    lengths: [u8; 704],
+    /// The code the lengths being read are written in.
+    code: Table,
+    /// The code lengths read so far, and what they fill of `CODE_SPACE`.
+    lengths: Vec<u8>,
+    filled: usize,
 }
 
 /// How far reading a context map has come.
@@ -1096,10 +1090,9 @@ impl CodeReader {
         CodeReader {
             alphabet: 0,
             stage: CodeStage::Start,
-            symbols: [0; 4],
-            code_lengths: [0; 18],
-            code_length_code: Table::new(),
-            lengths: [0; 704],
+            code: Table::new(),
+            lengths: Vec::new(),
+            filled: 0,
         }
     }
 
@@ -1112,218 +1105,167 @@ impl CodeReader {
     /// Continues reading the code into `table`: true once it is read,
     /// false when the input ends first. O(alphabet) per code.
     fn read(&mut self, r: &mut Reader, table: &mut Table) -> Result<bool, Error> {
-        loop {
-            match self.stage {
-                CodeStage::Start => {
-                    let Some(kind) = r.bits_at(0, 2) else {
-                        return Ok(false);
-                    };
-                    if kind == 1 {
-                        let Some(count) = r.bits_at(2, 2) else {
-                            return Ok(false);
-                        };
-                        r.consume(4);
-                        self.stage = CodeStage::Simple {
-                            count: count as u8 + 1,
-                            read: 0,
-                        };
-                    } else {
-                        r.consume(2);
-                        self.code_lengths = [0; 18];
-                        self.stage = CodeStage::CodeLengths {
-                            index: kind as u8,
-                            space: 32,
-                            codes: 0,
-                        };
-                    }
-                }
-                CodeStage::Simple { count, read } => {
-                    if read < count {
-                        let bits = usize::BITS - (self.alphabet - 1).leading_zeros();
-                        let Some(symbol) = r.take(bits) else {
-                            return Ok(false);
-                        };
-                        if symbol as usize >= self.alphabet {
-                            return Err(Error::Corrupt("simple code symbol outside its alphabet"));
-                        }
-                        if self.symbols[..read as usize].contains(&(symbol as u16)) {
-                            return Err(Error::Corrupt("simple code repeats a symbol"));
-                        }
-                        self.symbols[read as usize] = symbol as u16;
-                        self.stage = CodeStage::Simple {
-                            count,
-                            read: read + 1,
-                        };
-                        continue;
-                    }
-                    if count == 4 {
-                        self.stage = CodeStage::TreeSelect;
-                        continue;
-                    }
-                    self.simple(table, count as usize, false);
-                    return Ok(true);
-                }
-                CodeStage::TreeSelect => {
-                    let Some(select) = r.take(1) else {
-                        return Ok(false);
-                    };
-                    self.simple(table, 4, select == 1);
-                    return Ok(true);
-                }
-                CodeStage::CodeLengths {
-                    mut index,
-                    mut space,
-                    mut codes,
-                } => {
-                    while index < 18 {
-                        // Code lengths 0 to 5 as 00, 0111, 011, 10, 01, and
-                        // 1111, read from the right.
-                        let Some(low) = r.bits_at(0, 2) else { break };
-                        let (length, used) = match low {
-                            0 => (0, 2),
-                            1 => (4, 2),
-                            2 => (3, 2),
-                            _ => match r.bits_at(2, 1) {
-                                None => break,
-                                Some(0) => (2, 3),
-                                Some(_) => match r.bits_at(3, 1) {
-                                    None => break,
-                                    Some(0) => (1, 4),
-                                    Some(_) => (5, 4),
-                                },
-                            },
-                        };
-                        r.consume(used);
-                        self.code_lengths[CODE_LENGTH_ORDER[index as usize]] = length;
-                        index += 1;
-                        if length != 0 {
-                            space -= 32 >> length;
-                            codes += 1;
-                            if space <= 0 {
-                                break;
-                            }
-                        }
-                    }
-                    let finished = index == 18 || space <= 0;
-                    if !finished {
-                        self.stage = CodeStage::CodeLengths {
-                            index,
-                            space,
-                            codes,
-                        };
-                        return Ok(false);
-                    }
-                    if codes == 1 {
-                        let symbol = self
-                            .code_lengths
-                            .iter()
-                            .position(|&length| length != 0)
-                            .unwrap();
-                        self.code_length_code.single(symbol as u16);
-                    } else if space != 0 {
-                        return Err(Error::Corrupt("code length code does not fill its space"));
-                    } else {
-                        let fill = self.code_length_code.build(&self.code_lengths, 5);
-                        debug_assert_eq!(fill.ok(), Some(Fill::Complete));
-                    }
-                    self.lengths[..self.alphabet].fill(0);
-                    self.stage = CodeStage::Lengths {
-                        symbol: 0,
-                        space: 32768,
-                        previous: 8,
-                        repeat: 0,
-                        repeat_length: 0,
-                    };
-                }
-                CodeStage::Lengths {
-                    mut symbol,
-                    mut space,
-                    mut previous,
-                    mut repeat,
-                    mut repeat_length,
-                } => {
-                    while (symbol as usize) < self.alphabet && space > 0 {
-                        let Some((code, used)) = decode(&self.code_length_code, r, 0)? else {
-                            self.stage = CodeStage::Lengths {
-                                symbol,
-                                space,
-                                previous,
-                                repeat,
-                                repeat_length,
-                            };
-                            return Ok(false);
-                        };
-                        if code < 16 {
-                            r.consume(used);
-                            repeat = 0;
-                            self.lengths[symbol as usize] = code as u8;
-                            if code != 0 {
-                                previous = code as u8;
-                                space -= 32768 >> code;
-                            }
-                            symbol += 1;
-                            continue;
-                        }
-                        let (extra, length) = if code == 16 { (2, previous) } else { (3, 0) };
-                        let Some(bits) = r.bits_at(used, extra) else {
-                            self.stage = CodeStage::Lengths {
-                                symbol,
-                                space,
-                                previous,
-                                repeat,
-                                repeat_length,
-                            };
-                            return Ok(false);
-                        };
-                        r.consume(used + extra);
-                        if repeat_length != length {
-                            repeat = 0;
-                            repeat_length = length;
-                        }
-                        let old = repeat;
-                        if repeat > 0 {
-                            repeat = (repeat - 2) << extra;
-                        }
-                        repeat += bits + 3;
-                        let delta = (repeat - old) as usize;
-                        if symbol as usize + delta > self.alphabet {
-                            return Err(Error::Corrupt("code lengths repeat past the alphabet"));
-                        }
-                        self.lengths[symbol as usize..symbol as usize + delta].fill(length);
-                        symbol += delta as u16;
-                        if length != 0 {
-                            space -= (delta as i32) << (15 - length);
-                        }
-                    }
-                    if space != 0 {
-                        return Err(Error::Corrupt("code lengths do not fill the code space"));
-                    }
-                    let fill = table.build(&self.lengths[..self.alphabet], ROOT_BITS);
-                    debug_assert_eq!(fill.ok(), Some(Fill::Complete));
-                    return Ok(true);
-                }
+        if self.stage == CodeStage::Start {
+            // 1 marks a simple code; 0, 2, or 3 is how many leading lengths
+            // of the code length code are 0 and left out.
+            let Some(skipped) = r.bits_at(0, 2) else {
+                return Ok(false);
+            };
+            if skipped == 1 {
+                return self.simple(r, table);
             }
+            r.consume(2);
+            build(&mut self.code, &FIXED_CODE_LENGTHS);
+            self.lengths.clear();
+            self.lengths.resize(skipped as usize, 0);
+            self.filled = 0;
+            self.stage = CodeStage::LengthCode;
         }
+        if self.stage == CodeStage::LengthCode {
+            if !self.read_lengths(r, CODE_LENGTH_ORDER.len())? {
+                return Ok(false);
+            }
+            let mut lengths = [0; CODE_LENGTH_ORDER.len()];
+            for (&symbol, &length) in CODE_LENGTH_ORDER.iter().zip(&self.lengths) {
+                lengths[symbol] = length;
+            }
+            let mut used = (0..).zip(lengths).filter(|&(_, length)| length > 0);
+            if let (Some((only, _)), None) = (used.next(), used.next()) {
+                self.code.single(only);
+            } else if self.filled != CODE_SPACE {
+                return Err(Error::Corrupt("code length code does not fill its space"));
+            } else {
+                build(&mut self.code, &lengths);
+            }
+            self.lengths.clear();
+            self.filled = 0;
+            self.stage = CodeStage::Lengths;
+        }
+        if !self.read_lengths(r, self.alphabet)? {
+            return Ok(false);
+        }
+        if self.filled != CODE_SPACE {
+            return Err(Error::Corrupt("code does not fill its space"));
+        }
+        build(table, &self.lengths);
+        Ok(true)
     }
 
-    /// Builds section 3.4's simple code of `count` symbols, the four-symbol
-    /// code with lengths 1, 2, 3, 3 when `select` is set. O(alphabet).
-    fn simple(&mut self, table: &mut Table, count: usize, select: bool) {
-        if count == 1 {
-            table.single(self.symbols[0]);
-            return;
+    /// Continues reading code lengths up to the end of their sequence, where
+    /// they fill the code space or are `count`: false when the input ends
+    /// first. O(count) for a whole sequence.
+    fn read_lengths(&mut self, r: &mut Reader, count: usize) -> Result<bool, Error> {
+        while self.filled < CODE_SPACE && self.lengths.len() < count {
+            let Some((symbol, used)) = decode(&self.code, r, 0)? else {
+                return Ok(false);
+            };
+            if symbol < 16 {
+                r.consume(used);
+                self.lengths.push(symbol as u8);
+                self.filled += share(symbol as u8);
+            } else if !self.repeat(r, symbol, used, count)? {
+                return Ok(false);
+            }
         }
-        let lengths: &[u8] = match (count, select) {
-            (2, _) => &[1, 1],
-            (3, _) => &[1, 2, 2],
-            (_, false) => &[2, 2, 2, 2],
-            (_, true) => &[1, 2, 3, 3],
-        };
-        self.lengths[..self.alphabet].fill(0);
-        for (&symbol, &length) in self.symbols.iter().zip(lengths) {
-            self.lengths[symbol as usize] = length;
-        }
-        let fill = table.build(&self.lengths[..self.alphabet], ROOT_BITS);
-        debug_assert_eq!(fill.ok(), Some(Fill::Complete));
+        Ok(true)
     }
+
+    /// Reads a run of the repeat code `symbol`, 16 or 17, the first of which
+    /// ends at bit `used`: false when the input ends before the run does.
+    /// The sixth in a row at the latest passes the largest alphabet, so a run
+    /// is one group of at most 42 bits. O(count) for all runs of a sequence:
+    /// only the first 16 after a length of 0 looks past it.
+    fn repeat(
+        &mut self,
+        r: &mut Reader,
+        symbol: u16,
+        mut used: u32,
+        count: usize,
+    ) -> Result<bool, Error> {
+        // 16 repeats the last length but 0, or 8 when there is none.
+        let length = match symbol {
+            16 => *self.lengths.iter().rfind(|&&n| n > 0).unwrap_or(&8),
+            _ => 0,
+        };
+        let extra_bits = u32::from(symbol) - 14;
+        // From 2, section 3.5's rule for a later code gives the first's count.
+        let mut run = 2;
+        let (end, filled) = loop {
+            let Some(extra) = r.bits_at(used, extra_bits) else {
+                return Ok(false);
+            };
+            used += extra_bits;
+            run = ((run - 2) << extra_bits) + 3 + extra as usize;
+            let end = self.lengths.len() + run;
+            let filled = self.filled + run * share(length);
+            if end > count {
+                return Err(Error::Corrupt("code length repeated past the alphabet"));
+            }
+            if end == count || filled >= CODE_SPACE {
+                // The sequence ends: the bits after it are not its own.
+                break (end, filled);
+            }
+            match decode(&self.code, r, used)? {
+                None => return Ok(false),
+                Some((next, bits)) if next == symbol => used += bits,
+                Some(_) => break (end, filled),
+            }
+        };
+        r.consume(used);
+        self.lengths.resize(end, length);
+        self.filled = filled;
+        Ok(true)
+    }
+
+    /// Reads section 3.4's simple code, a group of at most 45 bits: false
+    /// when the input ends first. O(alphabet).
+    fn simple(&mut self, r: &mut Reader, table: &mut Table) -> Result<bool, Error> {
+        let Some(last) = r.bits_at(2, 2) else {
+            return Ok(false);
+        };
+        let symbol_bits = self.alphabet.next_power_of_two().ilog2();
+        let size = 4 + (last + 1) * symbol_bits + u32::from(last == 3);
+        if !r.fill(size) {
+            return Ok(false);
+        }
+        let symbols: [usize; 4] = std::array::from_fn(|i| {
+            r.peek(4 + i as u32 * symbol_bits) as usize & ((1 << symbol_bits) - 1)
+        });
+        let lengths: &[u8] = match last {
+            0 => &[1],
+            1 => &[1, 1],
+            2 => &[1, 2, 2],
+            _ if r.peek(size - 1) & 1 == 1 => &[1, 2, 3, 3],
+            _ => &[2, 2, 2, 2],
+        };
+        r.consume(size);
+        self.lengths.clear();
+        self.lengths.resize(self.alphabet, 0);
+        for (&symbol, &length) in symbols.iter().zip(lengths) {
+            match self.lengths.get_mut(symbol) {
+                Some(unused @ 0) => *unused = length,
+                Some(_) => return Err(Error::Corrupt("simple code repeats a symbol")),
+                None => return Err(Error::Corrupt("simple code symbol past the alphabet")),
+            }
+        }
+        if last == 0 {
+            table.single(symbols[0] as u16);
+        } else {
+            build(table, &self.lengths);
+        }
+        Ok(true)
+    }
+}
+
+/// What a code of `length` bits takes of `CODE_SPACE`. The length 0, which
+/// is no code, takes none of it rather than all.
+fn share(length: u8) -> usize {
+    (CODE_SPACE >> length) % CODE_SPACE
+}
+
+/// Rebuilds `table` from code lengths that fill the code space. O(n) for n
+/// lengths.
+fn build(table: &mut Table, lengths: &[u8]) {
+    let fill = table.build(lengths, ROOT_BITS);
+    debug_assert_eq!(fill.ok(), Some(Fill::Complete));
 }
