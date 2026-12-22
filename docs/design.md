@@ -874,8 +874,15 @@ around the run.
   context on each side. A lookup takes O(run length).
 - Each entry stores its text, and a hit compares it, so two texts with one
   hash cost a miss and never a wrong result.
+- Clusters count from the run's start. So a run found is, bit for bit, the run
+  shaped, wherever in a text it lies.
 - The least recently used run leaves first. An entry may leave earlier when 16
   entries crowd the window of places where its hash may put it.
+
+You own the cache and pass it to every layout. One per thread serves all its
+text. A layout shapes every run through it: its items, the pieces that a line
+cuts at an unsafe break, and the ellipsis. So laying a text out again shapes
+nothing while its runs are kept.
 
 ## Math table
 
@@ -1025,8 +1032,9 @@ has no glyphs (see [Failure modes](#failure-modes)).
 
 ### Step 2: shape
 
-Each item is shaped with up to 5 code points of context on each side, as
-HarfBuzz's pre- and post-context (`CONTEXT_LENGTH`). The context decides
+Each item is shaped through the [shaping cache](#shaping-cache) that you pass,
+with up to 5 code points of context on each side, as HarfBuzz's pre- and
+post-context (`CONTEXT_LENGTH`). The context decides
 Arabic joining, and whether a leading mark gets a dotted circle across an item
 boundary. Lookups see only the item's own glyphs. That suffices, because
 changes of colour and decoration do not split items.
@@ -2772,7 +2780,7 @@ dictionaries.
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
 | `Style`, `StyleSpan` | A span's faces, size, features, language, colour, and decoration (underline, overline, line-through). The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
 | `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, and clusters as byte offsets from the run's start. `ShapeCache::shape` is the cached form |
-| `ParagraphLayout::new(text, spans, max_width, direction, max_lines, align)` | A laid-out paragraph (below) |
+| `ParagraphLayout::new(cache, text, spans, max_width, direction, max_lines, align)` | A paragraph laid out through your `ShapeCache` (below) |
 | `GlyphCache` | The [atlas](#atlas) (below) |
 | `RasterBatch`, `CpuRasterizer` | The segments and jobs for the GPU executor. The CPU executor, which draws a batch's job (`job`) or straight from lines (`fill`) |
 | `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which draws them into a caller's R8 buffer on the CPU |
@@ -2789,7 +2797,8 @@ dictionaries.
 - `hit_test` and `caret`;
 - whether `max_lines` cut the text (`truncated`), with the ellipsis on the last
   line when it did;
-- `rebreak(max_width, max_lines, align)`, which breaks the cached items again.
+- `rebreak(cache, max_width, max_lines, align)`, which breaks the shaped items
+  again.
 
 `GlyphCache` manages the entry keys, packing, eviction, and the pages that a
 frame clears:

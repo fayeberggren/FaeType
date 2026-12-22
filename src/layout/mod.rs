@@ -21,6 +21,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::paint::Color;
+use crate::shape::cache::ShapeCache;
 use crate::shape::{Direction, Feature};
 use crate::unicode::bidi::{self, Paragraph};
 use crate::unicode::props::Script;
@@ -181,16 +182,24 @@ impl ParagraphLayout {
     /// paragraph (UAX #9, P1) takes `direction`, or the direction of its
     /// first strong character (P2, P3) when `None`, and is itemised and
     /// shaped, then broken into lines as [`ParagraphLayout::rebreak`]
-    /// breaks them. The layout keeps copies of `text` and `spans`. O(n ×
-    /// faces + p × log s) for p paragraphs and s spans to itemise, plus
-    /// the shaping of the items and the breaking, and the resolution of
-    /// family lists.
+    /// breaks them. The layout keeps copies of `text` and `spans`.
+    ///
+    /// Every run the layout shapes goes through `cache`, which you own:
+    /// keep one for all the layouts of a thread, and a text laid out again
+    /// takes its shaped runs from it, as does any other text that holds
+    /// one of them between the same characters. What the cache holds never
+    /// changes the layout.
+    ///
+    /// O(n × faces + p × log s) for p paragraphs and s spans to itemise,
+    /// plus the shaping of the items ([`ShapeCache::shape`]) and the
+    /// breaking, and the resolution of family lists.
     ///
     /// # Panics
     ///
     /// If `spans` do not partition `text` in order on character
     /// boundaries, or a span's style is a chain without a face.
     pub fn new(
+        cache: &mut ShapeCache,
         text: &str,
         spans: &[StyleSpan],
         max_width: f32,
@@ -228,7 +237,12 @@ impl ParagraphLayout {
                 let own = item.baselines(&spans[item.span].style);
                 item.shift = baseline_shift(&baselines, &own);
                 let whole = item.range.clone();
-                shaped.push(Arc::new(shape_range(&source, &Arc::new(item), whole)));
+                shaped.push(Arc::new(shape_range(
+                    cache,
+                    &source,
+                    &Arc::new(item),
+                    whole,
+                )));
             }
             let uniform = bidi.levels.iter().all(|&level| level == bidi.level);
             let order = breaking::order(&shaped[first..], first);
@@ -266,7 +280,7 @@ impl ParagraphLayout {
             height: 0.0,
             truncated: false,
         };
-        layout.rebreak(max_width, max_lines, align);
+        layout.rebreak(cache, max_width, max_lines, align);
         layout
     }
 
@@ -285,15 +299,22 @@ impl ParagraphLayout {
     /// what it hides. Lines align by `align` in `max_width`, or in the
     /// widest line's content when that is infinite. Only the pieces a line
     /// cuts where the shaping marked a break unsafe, and the ellipsis, are
-    /// shaped again, so the lines equal a new layout's. O(l × log c + p +
-    /// h + s × levels + r × (log spans + log c)) for l lines, c clusters of a
-    /// paragraph, p pieces, h clusters hanging at the lines' ends, s
-    /// segments, and r runs, as `line::place` places each line; plus O(log
-    /// spans) per paragraph for its empty lines' metrics; in paragraphs that
-    /// are not uniform, the lines' clusters and the bytes of the clusters
-    /// that end them; `Breaker::truncate` and the ellipsis's shaping on the
-    /// line a line limit cuts; and `Breaker::lines`' reshaping and walks.
-    pub fn rebreak(&mut self, max_width: f32, max_lines: Option<NonZeroUsize>, align: Align) {
+    /// shaped again, through `cache` as in [`ParagraphLayout::new`], so the
+    /// lines equal a new layout's. O(l × log c + p + h + s × levels + r ×
+    /// (log spans + log c)) for l lines, c clusters of a paragraph, p
+    /// pieces, h clusters hanging at the lines' ends, s segments, and r
+    /// runs, as `line::place` places each line; plus O(log spans) per
+    /// paragraph for its empty lines' metrics; in paragraphs that are not
+    /// uniform, the lines' clusters and the bytes of the clusters that end
+    /// them; `Breaker::truncate` and the ellipsis's shaping on the line a
+    /// line limit cuts; and `Breaker::lines`' reshaping and walks.
+    pub fn rebreak(
+        &mut self,
+        cache: &mut ShapeCache,
+        max_width: f32,
+        max_lines: Option<NonZeroUsize>,
+        align: Align,
+    ) {
         let max_width = if max_width.is_nan() {
             f32::INFINITY
         } else {
@@ -321,7 +342,8 @@ impl ParagraphLayout {
                 level: paragraph.level,
                 flags,
             };
-            let breaker = Breaker {
+            let mut breaker = Breaker {
+                cache,
                 source,
                 shaped: &self.shaped,
                 order: &prepared.order,
@@ -369,7 +391,7 @@ impl ParagraphLayout {
                 shift: 0.0,
             };
             ellipsis.shift = baseline_shift(&prepared.baselines, &ellipsis.baselines(style));
-            let mut ellipsis = shape_ellipsis(&Arc::new(ellipsis), style);
+            let mut ellipsis = shape_ellipsis(breaker.cache, &Arc::new(ellipsis), style);
             let room = max_width - ellipsis.clusters[0].advance;
             pieces.clear();
             let (cut, mut shown) = breaker.truncate(start, room, &mut pieces);

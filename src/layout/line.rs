@@ -64,6 +64,7 @@ impl GlyphRun {
     /// separators that end a line draw none. O(clusters + glyphs).
     pub fn glyphs(&self) -> impl Iterator<Item = Glyph> + '_ {
         let shaped = &*self.segment.shaped;
+        let glyphs = shaped.glyphs();
         let baseline = self.baseline - shaped.item.shift;
         self.segment
             .placed(self.clusters.clone())
@@ -72,7 +73,7 @@ impl GlyphRun {
                 let cluster = placed.cluster;
                 let first = cluster.glyphs.start;
                 cluster.glyphs.clone().map(move |g| {
-                    let glyph = &shaped.glyphs[g];
+                    let glyph = &glyphs[g];
                     let scale = shaped.scale;
                     Glyph {
                         id: glyph.glyph,
@@ -626,7 +627,7 @@ fn runs_of(context: &Context, segment: &Segment, baseline: f32, runs: &mut Vec<G
     let clusters = &shaped.clusters;
     // A face's shaping has glyphs for every cluster or, drawing nothing it
     // covers, for none.
-    if shaped.glyphs.is_empty() {
+    if shaped.glyphs().is_empty() {
         return;
     }
     let spans = context.spans;

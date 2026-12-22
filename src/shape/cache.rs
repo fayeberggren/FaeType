@@ -138,7 +138,9 @@ impl fmt::Debug for Slot {
     }
 }
 
-/// Shaped runs, most recently used first.
+/// Shaped runs, most recently used first. Keep one for all the text a
+/// thread shapes and lays out, and pass it to each
+/// [`ParagraphLayout`](crate::layout::ParagraphLayout).
 #[derive(Debug, Default)]
 pub struct ShapeCache {
     slots: Vec<Option<Slot>>,

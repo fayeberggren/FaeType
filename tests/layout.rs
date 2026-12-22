@@ -31,6 +31,7 @@ use faetype::layout::{
     StyleSpan,
 };
 use faetype::shape::Direction;
+use faetype::shape::cache::ShapeCache;
 use faetype::tables::base::Baseline;
 use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak};
 use faetype::unicode::{bidi, complex, segment};
@@ -225,14 +226,17 @@ const MONO_ADVANCE: f32 = 1116.0 * 16.0 / 2048.0;
 
 /// Re-breaks `layout`, of `text` in `spans` and `direction` in Comic Mono
 /// at 16 px, at every width that could break it differently, from the
-/// widest down, then at an infinite width, and checks each against a new
-/// layout at that width (`docs/design.md`, Paragraph layout, step 3).
+/// widest down, then at an infinite width, through `cache`, which holds
+/// the runs of the cases before, and checks each against a new layout at
+/// that width through an empty cache (`docs/design.md`, Paragraph layout,
+/// step 3).
 /// Comic Mono advances every glyph alike, so every line's content is a
 /// multiple of its advance, and the half multiples up to one past the
 /// text's advance reach every breaking. The widths take turns at no line
 /// limit aligned to the start, one line justified, and two lines centred.
 /// Returns the count of widths. O(widths × the layout's).
 fn rebreaks(
+    cache: &mut ShapeCache,
     layout: &mut ParagraphLayout,
     text: &str,
     spans: &[StyleSpan],
@@ -256,8 +260,16 @@ fn rebreaks(
             1 => (NonZeroUsize::new(1), Align::Justify),
             _ => (NonZeroUsize::new(2), Align::Center),
         };
-        layout.rebreak(width, max_lines, align);
-        let fresh = ParagraphLayout::new(text, spans, width, direction, max_lines, align);
+        layout.rebreak(cache, width, max_lines, align);
+        let fresh = ParagraphLayout::new(
+            &mut ShapeCache::new(),
+            text,
+            spans,
+            width,
+            direction,
+            max_lines,
+            align,
+        );
         if *layout != fresh {
             return Err(format!(
                 "re-broken at {} ({max_lines:?}, {align:?}): {:?}, not {:?}",
@@ -278,9 +290,15 @@ fn rebreaks(
 /// ends a line, a softly broken line could not have taken the next usable
 /// break (the content up to it is wider than the line), and the layout
 /// keeps the [`invariants`]; and the unwrapped layout [`rebreaks`] as new
-/// layouts break, returning its count of widths. O(n²) for the widths,
-/// plus the invariants' and the re-breaking's.
-fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Result<usize, String> {
+/// layouts break, returning its count of widths; both shape through
+/// `cache`. O(n²) for the widths, plus the invariants' and the
+/// re-breaking's.
+fn line_break_case(
+    cache: &mut ShapeCache,
+    mono: &FaceInstance,
+    input: &str,
+    expected: &[usize],
+) -> Result<usize, String> {
     let spans = spans(input, &[mono], 16.0);
     let len = input.len();
     let forced: BTreeSet<usize> = segment::line_breaks(input, false)
@@ -289,7 +307,15 @@ fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Resu
         .chain(bidi::paragraphs(input).map(|range| range.end))
         .filter(|&at| at < len)
         .collect();
-    let mut free = ParagraphLayout::new(input, &spans, f32::INFINITY, None, None, Align::Start);
+    let mut free = ParagraphLayout::new(
+        cache,
+        input,
+        &spans,
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    );
     let ends: BTreeSet<usize> = free
         .lines()
         .iter()
@@ -343,7 +369,7 @@ fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Resu
         previous = at;
     }
     let width = 1.5 * widest + 1.0;
-    let wrapped = ParagraphLayout::new(input, &spans, width, None, None, Align::Start);
+    let wrapped = ParagraphLayout::new(cache, input, &spans, width, None, None, Align::Start);
     for line in wrapped.lines() {
         let end = line.range.end;
         if end < len && !usable.contains(&end) {
@@ -363,12 +389,13 @@ fn line_break_case(mono: &FaceInstance, input: &str, expected: &[usize]) -> Resu
         return Err(format!("no line ends at the mandatory break {missed}"));
     }
     invariants(&wrapped, input)?;
-    rebreaks(&mut free, input, &spans, None)
+    rebreaks(cache, &mut free, input, &spans, None)
 }
 
 /// `LineBreakTest.txt` through layout. O(file × case²).
 fn line_breaks(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, String>> {
     let file = fs::read_to_string(ucd.join("auxiliary/LineBreakTest.txt")).ok()?;
+    let mut cache = ShapeCache::new();
     let mut failures = Failures::default();
     let (mut passed, mut rebroken) = (0, 0);
     for (line, data) in data_lines(&file) {
@@ -384,7 +411,7 @@ fn line_breaks(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, String>
                 },
             }
         }
-        match line_break_case(mono, &input, &expected) {
+        match line_break_case(&mut cache, mono, &input, &expected) {
             Ok(widths) => {
                 passed += 1;
                 rebroken += widths;
@@ -402,10 +429,11 @@ fn line_breaks(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, String>
 /// One `BidiCharacterTest.txt` case through layout, on one line: the
 /// paragraph level, and the clusters of its glyphs from left to right,
 /// leaving out those of characters X9 removes, against the clusters of
-/// the file's visual order, with the [`invariants`], and the layout
-/// [`rebreaks`] as new layouts break, returning its count of widths. O(n
-/// × levels + the invariants' and the re-breaking's).
+/// the file's visual order, with the [`invariants`], and the layout, which
+/// shapes through `cache`, [`rebreaks`] as new layouts break, returning its
+/// count of widths. O(n × levels + the invariants' and the re-breaking's).
 fn bidi_case(
+    cache: &mut ShapeCache,
     mono: &FaceInstance,
     input: &str,
     direction: Option<Direction>,
@@ -413,8 +441,15 @@ fn bidi_case(
     order: &[usize],
 ) -> Result<usize, String> {
     let spans = spans(input, &[mono], 16.0);
-    let mut layout =
-        ParagraphLayout::new(input, &spans, f32::INFINITY, direction, None, Align::Start);
+    let mut layout = ParagraphLayout::new(
+        cache,
+        input,
+        &spans,
+        f32::INFINITY,
+        direction,
+        None,
+        Align::Start,
+    );
     let [line] = layout.lines() else {
         return Err(format!("{} lines", number(layout.lines().len())));
     };
@@ -452,12 +487,13 @@ fn bidi_case(
         return Err(format!("clusters {found:?}, not {expected:?}"));
     }
     invariants(&layout, input)?;
-    rebreaks(&mut layout, input, &spans, direction)
+    rebreaks(cache, &mut layout, input, &spans, direction)
 }
 
 /// `BidiCharacterTest.txt` through layout. O(file × levels).
 fn bidi_characters(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, String>> {
     let file = fs::read_to_string(ucd.join("BidiCharacterTest.txt")).ok()?;
+    let mut cache = ShapeCache::new();
     let mut failures = Failures::default();
     let (mut passed, mut rebroken) = (0, 0);
     for (line, data) in data_lines(&file) {
@@ -478,7 +514,7 @@ fn bidi_characters(ucd: &Path, mono: &FaceInstance) -> Option<Result<String, Str
             .split_whitespace()
             .filter_map(|index| index.parse().ok())
             .collect();
-        match bidi_case(mono, &input, direction, level.trim(), &order) {
+        match bidi_case(&mut cache, mono, &input, direction, level.trim(), &order) {
             Ok(widths) => {
                 passed += 1;
                 rebroken += widths;
@@ -503,6 +539,7 @@ fn fallback(fonts: &Path) -> Option<Result<String, String>> {
     let text = "Hi \u{645}\u{631}\u{62d}\u{628}\u{627} \u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{65e5}\u{672c}\u{3054}";
     let chain = [&latin, &arabic, &japanese];
     let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
         text,
         &spans(text, &chain, 20.0),
         f32::INFINITY,
@@ -575,6 +612,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
         let size = 1000.0;
         let scale = size / f32::from(face.face().units_per_em());
         let layout = ParagraphLayout::new(
+            &mut ShapeCache::new(),
             text,
             &spans(text, &[face], size),
             f32::INFINITY,
@@ -610,6 +648,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
     };
     let mut failures = check(&noto, "office", 1, &[(2, 360.0), (3, 719.0)]);
     let fi = ParagraphLayout::new(
+        &mut ShapeCache::new(),
         "fi",
         &spans("fi", &[&roboto], 1000.0),
         f32::INFINITY,
@@ -671,7 +710,15 @@ fn colour_spans(fonts: &Path) -> Option<Result<String, String>> {
                 }
             })
             .collect();
-        let split = ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start);
+        let split = ParagraphLayout::new(
+            &mut ShapeCache::new(),
+            text,
+            &spans,
+            f32::INFINITY,
+            None,
+            None,
+            Align::Start,
+        );
         let glyphs = |layout: &ParagraphLayout| -> Vec<(u16, u32, usize)> {
             let line = &layout.lines()[0];
             let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
@@ -741,6 +788,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
     // Latin first, at 100 px: Han moves 50 units, 5 px, down.
     let text = "Ab \u{904d}";
     let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
         text,
         &spans(text, &[&sans, &han], 100.0),
         f32::INFINITY,
@@ -780,7 +828,15 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
     large.range = 3..text.len();
     large.style.size = 200.0;
     two.push(large);
-    let layout = ParagraphLayout::new(text, &two, f32::INFINITY, None, None, Align::Start);
+    let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        text,
+        &two,
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    );
     let line = &layout.lines()[0];
     for (c, y) in glyph_ys(&layout, text) {
         let want = if c == '\u{904d}' { -7.0 } else { 0.0 };
@@ -798,6 +854,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
     // alphabetic baseline.
     let text = "\u{904d} 12 Ab 12";
     let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
         text,
         &spans(text, &[&sans, &han], 100.0),
         f32::INFINITY,
@@ -832,6 +889,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
         ("Ab \u{915}\u{93f}", [&sans, &noto], Baseline::Alphabetic),
     ] {
         let layout = ParagraphLayout::new(
+            &mut ShapeCache::new(),
             text,
             &spans(text, &chain, 100.0),
             f32::INFINITY,
@@ -879,7 +937,15 @@ fn drawn(layout: &ParagraphLayout) -> Vec<(FaceInstance, Presentation, u16)> {
 /// `text` on one line in `chain` at 20 px per em.
 fn one_line(text: &str, chain: &[&FaceInstance]) -> ParagraphLayout {
     let spans = spans(text, chain, 20.0);
-    ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start)
+    ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        text,
+        &spans,
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    )
 }
 
 /// Presentation's face order with HarfBuzz's CBDT subset of Noto Color
@@ -1143,7 +1209,15 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
             range: 0..text.len(),
             style,
         }];
-        ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start)
+        ParagraphLayout::new(
+            &mut ShapeCache::new(),
+            text,
+            &spans,
+            f32::INFINITY,
+            None,
+            None,
+            Align::Start,
+        )
     };
     let instance = |found: &Match, extra: &[(Tag, f32)]| {
         let face = collection.face(found.face).expect("a matched face loads");
@@ -1261,7 +1335,15 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         style: nothing.clone(),
     }];
     let one = NonZeroUsize::new(1);
-    let mut layout = ParagraphLayout::new(text, &spans, 0.0, None, one, Align::Justify);
+    let mut layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        text,
+        &spans,
+        0.0,
+        None,
+        one,
+        Align::Justify,
+    );
     count += 1;
     let lines = layout.lines().len();
     let glyphs: usize = layout
@@ -1270,7 +1352,7 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         .flat_map(|l| layout.runs(l))
         .map(|r| r.len())
         .sum();
-    layout.rebreak(f32::INFINITY, None, Align::Center);
+    layout.rebreak(&mut ShapeCache::new(), f32::INFINITY, None, Align::Center);
     let cursor = Cursor {
         offset: 6,
         affinity: Affinity::Downstream,
@@ -1314,7 +1396,15 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
             style: nothing,
         },
     ];
-    let layout = ParagraphLayout::new(mixed, &spans, f32::INFINITY, None, None, Align::Start);
+    let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        mixed,
+        &spans,
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    );
     count += 1;
     let xs: Vec<f32> = (0..=mixed.len())
         .map(|offset| {

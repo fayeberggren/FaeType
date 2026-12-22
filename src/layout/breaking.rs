@@ -17,6 +17,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::shape::cache::ShapeCache;
 use crate::unicode::complex;
 use crate::unicode::segment::{graphemes, line_breaks};
 
@@ -178,8 +179,10 @@ impl Piece {
     }
 }
 
-/// What breaking one paragraph reads.
+/// What breaking one paragraph reads, and the cache it shapes pieces
+/// through.
 pub(super) struct Breaker<'a> {
+    pub cache: &'a mut ShapeCache,
     pub source: Source<'a>,
     /// The shaping of the layout's items.
     pub shaped: &'a [Arc<Shaped>],
@@ -205,7 +208,7 @@ pub(super) fn content_width(pieces: &[Piece]) -> f32 {
 }
 
 impl<'a> Breaker<'a> {
-    fn cluster(&self, (item, index): (usize, usize)) -> &Cluster {
+    fn cluster(&self, (item, index): (usize, usize)) -> &'a Cluster {
         &self.shaped[item].clusters[index]
     }
 
@@ -220,13 +223,12 @@ impl<'a> Breaker<'a> {
     /// × applied lookups) for a line with b candidates and pieces n
     /// characters long; and the walks of the emergency ends and of the
     /// lines [`Reach::fits`] cannot measure.
-    pub fn lines(&self, limit: usize, out: &mut Vec<Piece>) -> Vec<Broken> {
+    pub fn lines(&mut self, limit: usize, out: &mut Vec<Piece>) -> Vec<Broken> {
         let (order, reach) = (self.order, self.reach);
         let mut lines = Vec::new();
         let mut first = 0;
         while first < order.len() && lines.len() < limit {
             let start = self.cluster(order[first]).range.start;
-            let end_at = |next: usize| self.cluster(order[next - 1]).range.end;
             let mandatory = reach.mandatory[first + 1];
             let bound = match reach.fits(first, self.max_width) {
                 Some(end) => end.min(mandatory),
@@ -245,7 +247,7 @@ impl<'a> Breaker<'a> {
                 Some(chosen) => chosen,
                 None => self.emergency(order, first, out),
             };
-            let end = end_at(next);
+            let end = self.cluster(order[next - 1]).range.end;
             lines.push(Broken {
                 range: start..end,
                 pieces,
@@ -283,7 +285,7 @@ impl<'a> Breaker<'a> {
     /// pushed to `out`. O(k × e) for the k clusters it walks and the e ends
     /// it tries, plus the reshaping of [`Breaker::fit`].
     fn emergency(
-        &self,
+        &mut self,
         order: &[(usize, usize)],
         first: usize,
         out: &mut Vec<Piece>,
@@ -328,7 +330,7 @@ impl<'a> Breaker<'a> {
     /// reshaped pieces' content; the pieces are pushed to `out`. O(items
     /// on the line) plus the reshaping and its content's clusters.
     fn fit(
-        &self,
+        &mut self,
         first: usize,
         next: usize,
         width: f32,
@@ -355,7 +357,7 @@ impl<'a> Breaker<'a> {
     /// from `start` to the first that does not fit or separates, and the
     /// t ends tried, plus [`Breaker::fit`]'s reshaping for each.
     pub fn truncate(
-        &self,
+        &mut self,
         start: usize,
         width: f32,
         out: &mut Vec<Piece>,
@@ -410,12 +412,12 @@ impl<'a> Breaker<'a> {
     /// in logical order: the clusters of an item's shaping where both of
     /// the piece's cuts are safe, or else the piece reshaped, pushed to
     /// `out`. O(items on the line) plus the reshaping.
-    pub fn pieces(&self, first: usize, next: usize, out: &mut Vec<Piece>) -> Range<usize> {
+    pub fn pieces(&mut self, first: usize, next: usize, out: &mut Vec<Piece>) -> Range<usize> {
+        let shaped = self.shaped;
         let (start, end) = (self.order[first], self.order[next - 1]);
         let base = out.len();
         let pieces = out;
-        for index in start.0..=end.0 {
-            let whole = &self.shaped[index];
+        for (index, whole) in (start.0..).zip(&shaped[start.0..=end.0]) {
             let clusters = &whole.clusters;
             let from = if index == start.0 { start.1 } else { 0 };
             let to = if index == end.0 {
@@ -427,7 +429,7 @@ impl<'a> Breaker<'a> {
                 || (to < clusters.len() && clusters[to].unsafe_before);
             pieces.push(if cut {
                 let range = clusters[from].range.start..clusters[to - 1].range.end;
-                Piece::whole(shape_range(&self.source, &whole.item, range))
+                Piece::whole(shape_range(self.cache, &self.source, &whole.item, range))
             } else {
                 Piece {
                     shaped: whole.clone(),

@@ -96,7 +96,7 @@ fn stops(layout: &ParagraphLayout, line: &Line, cluster: &VisualCluster) -> Vec<
     let text = layout.text.as_str();
     let (left, rtl) = (placed.glyphs_left, cluster.rtl());
     let mut pen = left;
-    for glyph in &shaped.glyphs[placed.cluster.glyphs.clone()] {
+    for glyph in &shaped.glyphs()[placed.cluster.glyphs.clone()] {
         let advance = glyph.x_advance as f32 * scale;
         let carets = item.face.as_ref();
         let Some(carets) = carets.and_then(|face| lig_carets(face, glyph.glyph, size)) else {

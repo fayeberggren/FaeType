@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::face::FaceInstance;
+use crate::shape::ShapedRun;
 use crate::tables::base::Baseline;
 use crate::test_fonts;
 
@@ -55,7 +56,15 @@ fn limited(
         style: style(&[&mono], MONO),
     }];
     let max_lines = max_lines.and_then(NonZeroUsize::new);
-    ParagraphLayout::new(text, &spans, chars * ADVANCE, direction, max_lines, align)
+    ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        text,
+        &spans,
+        chars * ADVANCE,
+        direction,
+        max_lines,
+        align,
+    )
 }
 
 /// The left edge of each glyph of each line, in advances. O(glyphs).
@@ -219,7 +228,15 @@ fn clusters_fall_back_through_the_chain() {
         range: 0..text.len(),
         style: style(&[&mono, &neue], 20.0),
     }];
-    let layout = ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start);
+    let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        text,
+        &spans,
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    );
     let runs = layout.runs(&layout.lines()[0]);
     let faces: Vec<(bool, Vec<usize>)> = runs
         .iter()
@@ -252,7 +269,15 @@ fn spans_of_two_sizes_share_a_line_and_baseline() {
     // An empty span, and a size change inside a word, which does not
     // break it.
     let spans = [span(0..0, MONO), span(0..2, MONO), span(2..7, 2.0 * MONO)];
-    let layout = ParagraphLayout::new(text, &spans, 6.5 * ADVANCE, None, None, Align::Start);
+    let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        text,
+        &spans,
+        6.5 * ADVANCE,
+        None,
+        None,
+        Align::Start,
+    );
     assert_eq!(texts(&layout, text), ["abcd ", "ef"]);
     let first = &layout.lines()[0];
     assert_eq!(first.ascent, 2.0 * 1630.0 * MONO / 2048.0);
@@ -318,6 +343,7 @@ fn runs_align_by_their_dominant_baselines_where_both_faces_give_them() {
         ]
     };
     let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
         text,
         &spans(&latin, &devanagari),
         f32::INFINITY,
@@ -340,6 +366,7 @@ fn runs_align_by_their_dominant_baselines_where_both_faces_give_them() {
     // the alphabetic one.
     let plain = hanging_face(b"latn", None, false);
     let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
         text,
         &spans(&plain, &devanagari),
         f32::INFINITY,
@@ -364,6 +391,7 @@ fn runs_align_by_their_dominant_baselines_where_both_faces_give_them() {
         },
     ];
     let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
         text,
         &first_devanagari,
         f32::INFINITY,
@@ -385,7 +413,15 @@ fn neue(text: &str, width: f32) -> ParagraphLayout {
         range: 0..text.len(),
         style: style(&[&neue], 1000.0),
     }];
-    ParagraphLayout::new(text, &spans, width, None, None, Align::Start)
+    ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        text,
+        &spans,
+        width,
+        None,
+        None,
+        Align::Start,
+    )
 }
 
 #[test]
@@ -457,7 +493,7 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
     };
     let shaped = [Arc::new(Shaped {
         item: faceless_item(0..text.len(), 0),
-        glyphs: Vec::new(),
+        run: None,
         clusters: text.char_indices().map(cluster).collect(),
         scale: 0.0,
         cluster_x: Vec::new(),
@@ -465,10 +501,12 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
         opportunities: Vec::new(),
         metrics: [0.0; 3],
     })];
+    let mut cache = ShapeCache::new();
     let order = breaking::order(&shaped, 0);
     let flags = breaking::flags(text, false);
     let reach = breaking::Reach::new(&shaped, &order, &flags, 0);
-    let breaker = Breaker {
+    let mut breaker = Breaker {
+        cache: &mut cache,
         source: Source {
             text,
             spans: &[],
@@ -500,8 +538,16 @@ fn rebreaking_equals_a_new_layout() {
             range: 0..text.len(),
             style: style(&[face], size),
         }];
-        let mut layout =
-            ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start);
+        let mut layout = ParagraphLayout::new(
+            &mut ShapeCache::new(),
+            text,
+            &spans,
+            f32::INFINITY,
+            None,
+            None,
+            Align::Start,
+        );
+        let mut cache = ShapeCache::new();
         for step in (0..40).rev() {
             let width = step as f32 * unit / 4.0;
             for (max_lines, align) in [
@@ -509,8 +555,16 @@ fn rebreaking_equals_a_new_layout() {
                 (NonZeroUsize::new(2), Align::Justify),
                 (NonZeroUsize::new(1), Align::End),
             ] {
-                layout.rebreak(width, max_lines, align);
-                let fresh = ParagraphLayout::new(text, &spans, width, None, max_lines, align);
+                layout.rebreak(&mut cache, width, max_lines, align);
+                let fresh = ParagraphLayout::new(
+                    &mut ShapeCache::new(),
+                    text,
+                    &spans,
+                    width,
+                    None,
+                    max_lines,
+                    align,
+                );
                 assert!(layout == fresh, "{text:?} at {width}");
             }
         }
@@ -530,7 +584,15 @@ fn colour_and_decoration_split_only_glyph_runs() {
     };
     let (black, red) = ([0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]);
     let layout = |spans: &[StyleSpan]| {
-        ParagraphLayout::new(text, spans, f32::INFINITY, None, None, Align::Start)
+        ParagraphLayout::new(
+            &mut ShapeCache::new(),
+            text,
+            spans,
+            f32::INFINITY,
+            None,
+            None,
+            Align::Start,
+        )
     };
     let whole = layout(&[span(0..6, black, false)]);
     let glyphs = |layout: &ParagraphLayout| -> Vec<(u16, f32, usize)> {
@@ -567,11 +629,24 @@ fn colour_and_decoration_split_only_glyph_runs() {
         (1300.0, NonZeroUsize::new(1)),
         (900.0, None),
     ] {
-        truncated.rebreak(width, lines, Align::Start);
-        let fresh = ParagraphLayout::new(text, &spans, width, None, lines, Align::Start);
+        truncated.rebreak(&mut ShapeCache::new(), width, lines, Align::Start);
+        let fresh = ParagraphLayout::new(
+            &mut ShapeCache::new(),
+            text,
+            &spans,
+            width,
+            None,
+            lines,
+            Align::Start,
+        );
         assert!(truncated == fresh);
     }
-    truncated.rebreak(2200.0, NonZeroUsize::new(1), Align::Start);
+    truncated.rebreak(
+        &mut ShapeCache::new(),
+        2200.0,
+        NonZeroUsize::new(1),
+        Align::Start,
+    );
     assert!(truncated.truncated());
     let runs = truncated.runs(&truncated.lines()[0]);
     let painted: Vec<usize> = runs.iter().map(|run| run.span).collect();
@@ -586,7 +661,15 @@ fn colour_and_decoration_split_only_glyph_runs() {
         StyleSpan { range, style }
     };
     let spans = [mono_span(0..2, black), mono_span(2..6, red)];
-    let hebrew = ParagraphLayout::new(text, &spans, f32::INFINITY, None, None, Align::Start);
+    let hebrew = ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        text,
+        &spans,
+        f32::INFINITY,
+        None,
+        None,
+        Align::Start,
+    );
     let runs: Vec<(usize, Vec<usize>)> = hebrew
         .runs(&hebrew.lines()[0])
         .iter()
@@ -624,7 +707,7 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
         let count = clusters.len();
         Piece::whole(Shaped {
             item,
-            glyphs: Vec::new(),
+            run: None,
             clusters,
             scale: 0.0,
             cluster_x: (0..=count).map(|k| k as f64).collect(),
@@ -683,7 +766,15 @@ fn justification_spaces_words_across_pieces() {
         style: style(&[&mono, &neue], MONO),
     }];
     let width = 9.0 * ADVANCE;
-    let layout = ParagraphLayout::new(text, &spans, width, None, None, Align::Justify);
+    let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        text,
+        &spans,
+        width,
+        None,
+        None,
+        Align::Justify,
+    );
     assert_eq!(texts(&layout, text), ["ab \u{e9} cd ", "ef"]);
     let line = &layout.lines()[0];
     assert_eq!(layout.runs(line).len(), 3);
@@ -1192,7 +1283,15 @@ fn a_line_limit_ends_the_last_line_with_an_ellipsis() {
         style: style(&[&mono, &neue], MONO),
     }];
     let one = NonZeroUsize::new(1);
-    let layout = ParagraphLayout::new(text, &spans, 5.0 * ADVANCE, ltr, one, Align::Start);
+    let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        text,
+        &spans,
+        5.0 * ADVANCE,
+        ltr,
+        one,
+        Align::Start,
+    );
     let last = layout
         .runs(&layout.lines()[0])
         .last()
@@ -1243,8 +1342,15 @@ fn grapheme_clusters_stay_whole() {
             for step in 0..60 {
                 let width = step as f32 * 2.5;
                 for max_lines in [None, NonZeroUsize::new(1), NonZeroUsize::new(2)] {
-                    let layout =
-                        ParagraphLayout::new(text, spans, width, None, max_lines, Align::Start);
+                    let layout = ParagraphLayout::new(
+                        &mut ShapeCache::new(),
+                        text,
+                        spans,
+                        width,
+                        None,
+                        max_lines,
+                        Align::Start,
+                    );
                     for line in layout.lines() {
                         assert!(
                             bounds.contains(&line.range.end),
@@ -1284,7 +1390,15 @@ fn every_size_gives_finite_positions() {
         for width in widths {
             for align in aligns {
                 for max_lines in [None, NonZeroUsize::new(2)] {
-                    let layout = ParagraphLayout::new(text, &spans, width, None, max_lines, align);
+                    let layout = ParagraphLayout::new(
+                        &mut ShapeCache::new(),
+                        text,
+                        &spans,
+                        width,
+                        None,
+                        max_lines,
+                        align,
+                    );
                     let mut values = vec![layout.width(), layout.height()];
                     for line in layout.lines() {
                         values.extend([line.x, line.width, line.content_width()]);
@@ -1306,4 +1420,60 @@ fn every_size_gives_finite_positions() {
             }
         }
     }
+}
+
+#[test]
+fn a_second_layout_takes_its_shaped_runs_from_the_cache() {
+    // Two faces, two sizes, and two directions; Comic Neue kerns "-T", so
+    // some lines cut a piece that is shaped again.
+    let [mono, _, neue, _] = faces();
+    let text = "x aa-Taa aa-Taa \u{5d0}\u{5d1} caf\u{e9}\nTo be-Together";
+    let mut kerned = style(&[&neue], 40.0);
+    kerned.features = vec![Feature::new(b"liga", 0)];
+    kerned.language = "de".into();
+    let spans = [
+        StyleSpan {
+            range: 0..9,
+            style: kerned,
+        },
+        StyleSpan {
+            range: 9..text.len(),
+            style: style(&[&mono, &neue], 24.0),
+        },
+    ];
+    let one = NonZeroUsize::new(1);
+    // The glyphs of a layout's items and of its lines' pieces.
+    fn runs(layout: &ParagraphLayout) -> Vec<&Arc<ShapedRun>> {
+        let pieces = layout.segments.iter().map(|segment| &segment.shaped);
+        let shaped = layout.shaped.iter().chain(pieces);
+        shaped.filter_map(|shaped| shaped.run.as_ref()).collect()
+    }
+    let mut cache = ShapeCache::new();
+    let mut reshaped = 0;
+    for step in 1..60 {
+        let width = step as f32 * 7.5;
+        for (max_lines, align) in [(None, Align::Start), (one, Align::Justify)] {
+            let layout = |cache: &mut ShapeCache| {
+                ParagraphLayout::new(cache, text, &spans, width, None, max_lines, align)
+            };
+            let first = layout(&mut cache);
+            let bytes = cache.bytes();
+            let again = layout(&mut cache);
+            assert_eq!(cache.bytes(), bytes, "{width}");
+            assert!(!runs(&first).is_empty());
+            assert_eq!(runs(&first).len(), runs(&again).len());
+            for (a, b) in runs(&first).into_iter().zip(runs(&again)) {
+                assert!(Arc::ptr_eq(a, b), "{width}: {a:?}");
+            }
+            // As a layout that shapes every run itself.
+            let uncached = layout(&mut ShapeCache::new());
+            assert!(again == uncached, "{width}");
+            assert_eq!(runs(&again), runs(&uncached));
+            let items = again.shaped.iter().filter_map(|shaped| shaped.run.as_ref());
+            let items: Vec<*const ShapedRun> = items.map(Arc::as_ptr).collect();
+            let runs = runs(&again).into_iter().map(Arc::as_ptr);
+            reshaped += runs.filter(|run| !items.contains(run)).count();
+        }
+    }
+    assert!(reshaped > 60, "{reshaped}");
 }

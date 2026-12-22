@@ -239,8 +239,9 @@ const WIDTHS: [f32; 8] = [720.0, 560.0, 440.0, 360.0, 300.0, 240.0, 180.0, 120.0
 
 /// `ParagraphLayout::rebreak` of a Latin, a Devanagari, and an Arabic
 /// paragraph laid out at 16 px in their faces, at each of [`WIDTHS`] in
-/// turn as a resize breaks it, after a first pass over them, per grapheme
-/// cluster of the paragraph. O(t × w × r) re-breaks for t paragraphs, w
+/// turn as a resize breaks it, after a first pass over them, which shapes
+/// the pieces unsafe breaks cut into the cache, per grapheme cluster of
+/// the paragraph. O(t × w × r) re-breaks for t paragraphs, w
 /// widths, and r repetitions.
 pub fn rebreak(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
@@ -259,15 +260,25 @@ pub fn rebreak(data: &Path, counter: &Counter) -> Result<Measured, String> {
                 decoration: Decoration::default(),
             },
         }];
-        let mut layout =
-            ParagraphLayout::new(&paragraph, &spans, WIDTHS[0], None, None, Align::Start);
+        let mut cache = ShapeCache::new();
+        let mut layout = ParagraphLayout::new(
+            &mut cache,
+            &paragraph,
+            &spans,
+            WIDTHS[0],
+            None,
+            None,
+            Align::Start,
+        );
         let count = graphemes(&paragraph).count() - 1;
         for width in WIDTHS {
-            layout.rebreak(width, None, Align::Start);
+            layout.rebreak(&mut cache, width, None, Align::Start);
         }
         for _ in 0..REPETITIONS {
             for width in WIDTHS {
-                recorder.part("re-break", || layout.rebreak(width, None, Align::Start));
+                recorder.part("re-break", || {
+                    layout.rebreak(&mut cache, width, None, Align::Start)
+                });
                 recorder.end(count as f64);
             }
         }

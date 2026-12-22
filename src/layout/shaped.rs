@@ -1,15 +1,16 @@
-//! Shaping for paragraph layout (`docs/design.md`, Paragraph layout,
-//! step 2): an item, or the piece of one that a line break cuts, shaped
-//! with up to [`CONTEXT`](crate::shape::CONTEXT) characters of its
-//! paragraph on each side, and its glyphs grouped into clusters in
-//! logical order, each of whole grapheme clusters, with their advances in
-//! pixels and whether a break before them is safe.
+//! Shaping for paragraph layout (`docs/design.md`, Paragraph layout, step
+//! 2): an item, or the piece of one that a line break cuts, shaped through
+//! the caller's cache with up to [`CONTEXT`](crate::shape::CONTEXT)
+//! characters of its paragraph on each side, and its glyphs grouped into
+//! clusters in logical order, each of whole grapheme clusters, with their
+//! advances in pixels and whether a break before them is safe.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::face::FaceInstance;
-use crate::shape::{self, Direction, Feature, Run, ShapedGlyph};
+use crate::shape::cache::ShapeCache;
+use crate::shape::{Direction, Feature, Run, ShapedGlyph, ShapedRun};
 use crate::unicode::bidi;
 use crate::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Script};
 
@@ -153,8 +154,9 @@ pub(super) struct Cluster {
 #[derive(Clone, Debug)]
 pub(super) struct Shaped {
     pub item: Arc<Item>,
-    /// Its glyphs in visual order.
-    pub glyphs: Vec<ShapedGlyph>,
+    /// Its glyphs, which layouts of the same text share through the cache;
+    /// none without a face.
+    pub run: Option<Arc<ShapedRun>>,
     /// Its clusters in logical order, which partition its range.
     pub clusters: Vec<Cluster>,
     /// Pixels per font unit.
@@ -177,11 +179,11 @@ pub(super) struct Shaped {
 }
 
 impl Shaped {
-    /// The shaping of `item`: `glyphs` and `clusters` at `scale`, with
-    /// their sums and the item's face's metrics. O(glyphs + clusters).
+    /// The shaping of `item`: the glyphs of `run` and `clusters` at `scale`,
+    /// with their sums and the item's face's metrics. O(glyphs + clusters).
     fn new(
         item: &Arc<Item>,
-        glyphs: Vec<ShapedGlyph>,
+        run: Option<Arc<ShapedRun>>,
         clusters: Vec<Cluster>,
         scale: f32,
     ) -> Shaped {
@@ -198,9 +200,10 @@ impl Shaped {
         }
         cluster_x.push(x);
         opportunities.push(count);
+        let glyphs = run.as_ref().map_or(&[][..], |run| &run.glyphs);
         let mut glyph_x = Vec::with_capacity(glyphs.len() + 1);
         let mut pen = 0.0;
-        for glyph in &glyphs {
+        for glyph in glyphs {
             glyph_x.push(pen);
             pen += f64::from(glyph.x_advance as f32 * scale);
         }
@@ -216,7 +219,7 @@ impl Shaped {
         });
         Shaped {
             item: item.clone(),
-            glyphs,
+            run,
             clusters,
             scale,
             cluster_x,
@@ -224,6 +227,11 @@ impl Shaped {
             opportunities,
             metrics,
         }
+    }
+
+    /// Its glyphs in visual order. O(1).
+    pub fn glyphs(&self) -> &[ShapedGlyph] {
+        self.run.as_ref().map_or(&[], |run| &run.glyphs)
     }
 }
 
@@ -248,15 +256,20 @@ pub(super) fn pixels(style: &Style) -> f32 {
 /// The text of `range`, which starts and ends at grapheme boundaries in
 /// `item` of the paragraph `source`, shaped in the item's face, script, and
 /// direction with its style's size, language, and features, which apply to
-/// the whole range; without a face, a cluster per grapheme without glyphs
-/// or advance. O(range × applied lookups), as [`shape::shape`].
-pub(super) fn shape_range(source: &Source, item: &Arc<Item>, range: Range<usize>) -> Shaped {
+/// the whole range, through `cache`; without a face, a cluster per grapheme
+/// without glyphs or advance. O(range), plus [`ShapeCache::shape`]'s cost.
+pub(super) fn shape_range(
+    cache: &mut ShapeCache,
+    source: &Source,
+    item: &Arc<Item>,
+    range: Range<usize>,
+) -> Shaped {
     let style = &source.spans[item.span].style;
     let size = pixels(style);
     let at_level = item.level == source.level;
     let Some(face) = &item.face else {
         let clusters = faceless(source, &range, at_level);
-        return Shaped::new(item, Vec::new(), clusters, 0.0);
+        return Shaped::new(item, None, clusters, 0.0);
     };
     let start = source.paragraph.start;
     let run = Run {
@@ -280,31 +293,31 @@ pub(super) fn shape_range(source: &Source, item: &Arc<Item>, range: Range<usize>
             ..*feature
         })
         .collect();
-    let shaped = shape::shape(face, &run, &features);
+    let shaped = cache.shape(face, &run, &features);
     let scale = size / f32::from(shaped.units_per_em.max(1));
     let clusters = clusters(source, &range, &shaped.glyphs, item.rtl(), scale, at_level);
-    Shaped::new(item, shaped.glyphs, clusters, scale)
+    Shaped::new(item, Some(shaped), clusters, scale)
 }
 
-/// The ellipsis U+2026 shaped in `item`'s face and direction with
-/// `style`: one cluster of kind [`Kind::Ellipsis`] over the item's range,
-/// without glyphs when the item has no face. O(1).
-pub(super) fn shape_ellipsis(item: &Arc<Item>, style: &Style) -> Shaped {
+/// The ellipsis U+2026 shaped through `cache` in `item`'s face and direction
+/// with `style`: one cluster of kind [`Kind::Ellipsis`] over the item's
+/// range, without glyphs when the item has no face. O(1).
+pub(super) fn shape_ellipsis(cache: &mut ShapeCache, item: &Arc<Item>, style: &Style) -> Shaped {
     let size = pixels(style);
-    let ellipsis = |glyphs: Vec<ShapedGlyph>, advance: f32, scale: f32| {
+    let ellipsis = |run: Option<Arc<ShapedRun>>, advance: f32, scale: f32| {
         let cluster = Cluster {
             range: item.range.clone(),
-            glyphs: 0..glyphs.len(),
+            glyphs: 0..run.as_ref().map_or(0, |run| run.glyphs.len()),
             advance,
             unsafe_before: false,
             kind: Kind::Ellipsis,
             separator: false,
             block: false,
         };
-        Shaped::new(item, glyphs, vec![cluster], scale)
+        Shaped::new(item, run, vec![cluster], scale)
     };
     let Some(face) = &item.face else {
-        return ellipsis(Vec::new(), 0.0, 0.0);
+        return ellipsis(None, 0.0, 0.0);
     };
     let run = Run {
         text: "\u{2026}",
@@ -318,7 +331,7 @@ pub(super) fn shape_ellipsis(item: &Arc<Item>, style: &Style) -> Shaped {
         },
         size: size.round() as u16,
     };
-    let shaped = shape::shape(face, &run, &[]);
+    let shaped = cache.shape(face, &run, &[]);
     let scale = size / f32::from(shaped.units_per_em.max(1));
     let advance = shaped
         .glyphs
@@ -326,7 +339,7 @@ pub(super) fn shape_ellipsis(item: &Arc<Item>, style: &Style) -> Shaped {
         .map(|g| g.x_advance as f32)
         .sum::<f32>()
         * scale;
-    ellipsis(shaped.glyphs, advance, scale)
+    ellipsis(Some(shaped), advance, scale)
 }
 
 /// The clusters of `range` of `source` drawn by no face: one per grapheme
@@ -537,8 +550,9 @@ mod tests {
             level: 0,
             flags: &flags(text, false),
         };
+        let mut cache = ShapeCache::new();
         for level in [0, 1] {
-            let shaped = shape_range(&source, &item(level), 2..7);
+            let shaped = shape_range(&mut cache, &source, &item(level), 2..7);
             let ranges: Vec<Range<usize>> =
                 shaped.clusters.iter().map(|c| c.range.clone()).collect();
             assert_eq!(ranges, [2..3, 3..4, 4..5, 5..6, 6..7]);
@@ -551,7 +565,7 @@ mod tests {
             let first = shaped.clusters[0].glyphs.clone();
             assert_eq!(first, if level == 0 { 0..1 } else { 4..5 });
         }
-        let spaces: Vec<Kind> = shape_range(&source, &item(0), 0..2)
+        let spaces: Vec<Kind> = shape_range(&mut cache, &source, &item(0), 0..2)
             .clusters
             .iter()
             .map(|c| c.kind)
