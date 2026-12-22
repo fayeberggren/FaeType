@@ -141,6 +141,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/svg_fuzz.rs` | SVG parsing and drawing on mutated documents from fixed seeds | `resvg` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools, and strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
 | `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
+| `tests/hostile/` | Shaping with fonts built in code to make it slow: the glyphs and, where the instruction counter opens, that a character retires no more instructions as the text grows or the font asks for more | None |
 | `tests/layout.rs` | Paragraph layout ([below](#layout)) | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
 | `tests/simd.rs` | Every SIMD kernel that the CPU runs against the scalar reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
 | `tests/budgets/` | Each row of design.md's [Budgets](design.md#budgets): its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts` |
