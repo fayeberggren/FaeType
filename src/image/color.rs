@@ -3,6 +3,9 @@
 
 use std::sync::OnceLock;
 
+use crate::paint::pixels::{Block, Encode, Form, LANES};
+use crate::simd::Kernel;
+
 /// The sRGB transfer function's decoding to linear light, on 0 to 1.
 pub fn srgb_decode(value: f64) -> f64 {
     if value <= 0.04045 {
@@ -24,78 +27,6 @@ pub fn srgb_encode(value: f64) -> f64 {
 /// A value on 0 to 1 as the nearest 8-bit step.
 fn to_byte(value: f64) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-/// The cells [`encode_byte`] splits 0 to 1 into: narrower than the
-/// smallest distance between two of its steps' thresholds, 3,0 × 10⁻⁴ at
-/// the linear segment's slope of 12,92, so a cell holds at most one.
-const ENCODE_CELLS: usize = 4096;
-
-/// How near a threshold, relative to it, a value is encoded exactly: the
-/// table's thresholds and `powf` each err by a few units in the last
-/// place, about 10⁻¹⁵ relative, and the encoding's slope keeps a value
-/// this far from a threshold more than 10⁻¹⁰ of a step from the rounding
-/// boundary, so outside it the table's step is the exact one.
-const ENCODE_WINDOW: f64 = 1.0 / (1u64 << 30) as f64;
-
-/// A cell of [`encode_byte`]'s table: the step at its start, and the
-/// value within it from which the step is one more, or 2, past every
-/// value, when none is.
-#[derive(Clone, Copy)]
-struct EncodeCell {
-    step: u8,
-    threshold: f64,
-}
-
-/// The cells of [`encode_byte`], cell i holding the values from
-/// i / [`ENCODE_CELLS`]. Step k begins where linear light encodes to
-/// (k − ½) / 255, found through the curve's inverse. O(cells + 255) once.
-fn encode_table() -> &'static [EncodeCell; ENCODE_CELLS] {
-    static TABLE: OnceLock<Box<[EncodeCell; ENCODE_CELLS]>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let thresholds: [f64; 255] = std::array::from_fn(|k| {
-            let encoded = (k as f64 + 0.5) / 255.0;
-            if encoded <= 0.003_130_8 * 12.92 {
-                encoded / 12.92
-            } else {
-                ((encoded + 0.055) / 1.055).powf(2.4)
-            }
-        });
-        let mut table = Box::new(
-            [EncodeCell {
-                step: 0,
-                threshold: 2.0,
-            }; ENCODE_CELLS],
-        );
-        let mut next = 0;
-        for (i, cell) in table.iter_mut().enumerate() {
-            let start = i as f64 / ENCODE_CELLS as f64;
-            while next < thresholds.len() && thresholds[next] < start {
-                next += 1;
-            }
-            cell.step = next as u8;
-            let end = (i + 1) as f64 / ENCODE_CELLS as f64;
-            if next < thresholds.len() && thresholds[next] < end {
-                cell.threshold = thresholds[next];
-            }
-        }
-        table
-    })
-}
-
-/// `to_byte(srgb_encode(value))` for `value` clamped to 0 to 1 (or NaN),
-/// bit for bit, from a table: the step of `value`'s cell, or the next
-/// past the cell's threshold, and `powf` only within [`ENCODE_WINDOW`] of
-/// a threshold. O(1).
-#[inline]
-fn encode_byte(table: &[EncodeCell; ENCODE_CELLS], value: f64) -> u8 {
-    // A NaN casts to cell 0, below whose threshold it compares as not
-    // past, so it gives 0, as `to_byte` makes of it.
-    let cell = table[((value * ENCODE_CELLS as f64) as usize).min(ENCODE_CELLS - 1)];
-    if (value - cell.threshold).abs() <= cell.threshold * ENCODE_WINDOW {
-        return to_byte(srgb_encode(value));
-    }
-    cell.step + u8::from(value > cell.threshold)
 }
 
 /// `PREMULTIPLIED[a][c]`: the sRGB-encoded byte c premultiplied by alpha a
@@ -250,11 +181,22 @@ impl Conversion {
     pub(super) fn apply(&self, pixels: &mut [u8], gray: bool) {
         match self.matrix {
             Some(matrix) if !gray => {
-                let table = encode_table();
-                for pixel in pixels.chunks_exact_mut(4) {
-                    let rgb = [0, 1, 2].map(|i| self.linear[pixel[i] as usize]);
-                    for (channel, value) in pixel.iter_mut().zip(apply(&matrix, rgb)) {
-                        *channel = encode_byte(table, value.clamp(0.0, 1.0));
+                for pixels in pixels.chunks_mut(4 * LANES) {
+                    let mut block = Block::splat([1.0; 4]);
+                    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+                        let rgb = [0, 1, 2].map(|i| self.linear[pixel[i] as usize]);
+                        let [r, g, b] = apply(&matrix, rgb).map(|v| v as f32);
+                        block.set(i, [r, g, b, 1.0]);
+                    }
+                    let mut out = [0; 4 * LANES];
+                    Kernel::chosen().run(Encode {
+                        row: &[block],
+                        skip: 0,
+                        form: Form::Linear,
+                        out: &mut out,
+                    });
+                    for (pixel, out) in pixels.chunks_exact_mut(4).zip(out.chunks_exact(4)) {
+                        pixel[..3].copy_from_slice(&out[..3]);
                     }
                 }
             }
@@ -333,50 +275,6 @@ mod tests {
         }
         assert!(chromaticity_matrix((0.3, 0.0), SRGB_PRIMARIES).is_none());
         assert!(chromaticity_matrix(SRGB_WHITE, [(0.3, 0.3); 3]).is_none());
-    }
-
-    /// The table encodes as `powf` does, bit for bit: at every value
-    /// within 64 units in the last place of each threshold and each cell's
-    /// edges, and at 2²² values spread over 0 to 1.
-    #[test]
-    fn encodes_through_the_table_as_powf_does() {
-        let table = encode_table();
-        let exact = |v: f64| to_byte(srgb_encode(v.clamp(0.0, 1.0)));
-        let check = |v: f64| {
-            let v = v.clamp(0.0, 1.0);
-            assert_eq!(encode_byte(table, v), exact(v), "{v:e}");
-        };
-        let around = |v: f64| {
-            for ulps in -64i64..=64 {
-                check(f64::from_bits((v.to_bits() as i64 + ulps).max(0) as u64));
-            }
-        };
-        let mut steps = 0;
-        for (i, cell) in table.iter().enumerate() {
-            let [start, end] = [i, i + 1].map(|edge| edge as f64 / ENCODE_CELLS as f64);
-            around(start);
-            if cell.threshold <= 1.0 {
-                around(cell.threshold);
-                steps += 1;
-                // A value within the window of a threshold lies in its
-                // cell, whose check finds it.
-                let window = cell.threshold * ENCODE_WINDOW;
-                assert!(cell.threshold - window > start && cell.threshold + window < end);
-            }
-        }
-        // Each of the 255 steps' thresholds lies in a cell of its own.
-        assert_eq!(steps, 255);
-        around(1.0);
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        for _ in 0..1 << 22 {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            check((state >> 11) as f64 / (1u64 << 53) as f64);
-        }
-        for v in [0.0, -0.0, 1.0, f64::NAN, f64::MIN_POSITIVE, 0.003_130_8] {
-            check(v);
-        }
     }
 
     #[test]
