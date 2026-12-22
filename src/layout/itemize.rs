@@ -14,21 +14,24 @@
 //! `cmap` format 14 gives the base and its selector, the span's first face
 //! counting as one, so a colour text font chosen first keeps its digits
 //! and symbols; any other cluster
-//! takes text presentation in chain order. Default-ignorables, tabs, and
-//! the separators that end lines, which draw nothing, count as covered by
-//! every face, and spaces by every face with U+0020, except
-//! U+1680 OGHAM SPACE MARK; a cluster no face covers takes the first face
-//! in its order that covers its base, else the chain's first, which draws
-//! `.notdef`. A cluster stays in one face, so an emoji ZWJ sequence its
-//! face does not ligate shapes there as its components, the joiners
-//! hidden. [`itemize_runs`] itemises ranges of a text, each with the
-//! faces of its style span, as paragraph layout cuts it by style and bidi
-//! level; a family list's chain depends on the cluster's script and
-//! presentation ([`super::faces`]).
+//! takes text presentation in chain order. A cluster of characters that
+//! shaping hides, such as a soft hyphen or a bidi mark, stays in the item
+//! of the cluster before it, or of the one after it at a run's start, so it
+//! parts no word. Default-ignorables, tabs, and the separators that end
+//! lines, which draw nothing, count as covered by every face, and spaces by
+//! every face with U+0020, except U+1680 OGHAM SPACE MARK; a cluster no
+//! face covers takes the first face in its order that covers its base, else
+//! the chain's first, which draws `.notdef`. A cluster stays in one face,
+//! so an emoji ZWJ sequence its face does not ligate shapes there as its
+//! components, the joiners hidden. [`itemize_runs`] itemises ranges of a
+//! text, each with the faces of its style span, as paragraph layout cuts it
+//! by style and bidi level; a family list's chain depends on the cluster's
+//! script and presentation ([`super::faces`]).
 
 use std::ops::Range;
 
 use crate::face::FaceInstance;
+use crate::shape::unicode::is_default_ignorable;
 use crate::tables::cmap::Variant;
 use crate::unicode::normalize::{self, Form};
 use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script};
@@ -323,10 +326,25 @@ pub(super) fn itemize_runs(
         boundaries.dedup();
         for window in boundaries.windows(2) {
             let (start, end) = (window[0], window[1]);
+            let mut chars = text[start..end].chars();
+            if chars.all(|c| is_default_ignorable(u32::from(c))) {
+                if let Some((_, last)) = items[first..].last_mut() {
+                    last.range.end = end;
+                    continue;
+                }
+                if end < range.end {
+                    continue;
+                }
+            }
             // A cluster may hold more than one script only through marks,
             // which take their base's.
             let script = script_at(start);
             let (face, presentation) = face_of(&text[start..end], resolver, *span, script);
+            let from = if items.len() == first {
+                range.start
+            } else {
+                start
+            };
             match items[first..].last_mut() {
                 Some((_, last))
                     if last.face == face
@@ -338,7 +356,7 @@ pub(super) fn itemize_runs(
                 _ => items.push((
                     run,
                     Item {
-                        range: start..end,
+                        range: from..end,
                         script,
                         presentation,
                         face,
@@ -419,6 +437,31 @@ mod tests {
             let items = itemize(text, &[&mono, &other]);
             assert_eq!(items.len(), 1, "{items:?}");
             assert_eq!(items[0].1, 0, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_characters_stay_in_the_items_beside_them() {
+        // Comic Mono, then a face that maps a lam and an alef.
+        let arabic = mapping(&[('\u{627}', '\u{627}', 1), ('\u{644}', '\u{644}', 2)]);
+        let [mono, ..] = text::bundled();
+        let mono = FaceInstance::new(mono, &[]);
+        let found = |text: &str| -> Vec<(Range<usize>, usize)> {
+            let items = itemize(text, &[&mono, &arabic]);
+            let items = items.into_iter();
+            items.map(|(item, face)| (item.range, face)).collect()
+        };
+        for hidden in "\u{ad}\u{180e}\u{200b}\u{200e}\u{2060}\u{2061}\u{feff}".chars() {
+            let own = hidden.len_utf8();
+            let word = format!("\u{644}{hidden}\u{627}");
+            assert_eq!(found(&word), [(0..4 + own, 1)], "{hidden:?}");
+            let first = format!("{hidden}{hidden}\u{627}");
+            assert_eq!(found(&first), [(0..2 * own + 2, 1)], "{hidden:?}");
+            let mixed = format!("a{hidden}\u{627}{hidden}");
+            let split = own + 1;
+            let end = mixed.len();
+            assert_eq!(found(&mixed), [(0..split, 0), (split..end, 1)]);
+            assert_eq!(found(&hidden.to_string()), [(0..own, 0)]);
         }
     }
 

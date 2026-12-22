@@ -1001,6 +1001,11 @@ emoji or as text, and so the order in which faces are tried for it:
 2. The first face, in that order, that covers its base character.
 3. The chain's first face, which draws what it lacks as `.notdef`.
 
+A cluster of characters that shaping hides, such as a soft hyphen, a word
+joiner, or a bidi mark, is asked for no face. It stays in the item of the
+cluster before it, or at the start of a run of one level and style in that of
+the one after it. So it parts no word that a fallback face draws.
+
 Some characters count as covered without a glyph of their own:
 
 | Characters | Counted as covered by |
