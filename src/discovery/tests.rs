@@ -3949,6 +3949,33 @@ fn watcher_reports_a_font_directory_gone_from_one_it_may_not_list() {
     }
 }
 
+/// A profile is switched to another of as many directories, at a limit of
+/// watches that both together go past.
+#[test]
+fn watcher_drops_old_watches_for_new_ones_at_the_limit() {
+    let root = TempDir::new("limit");
+    for path in ["1/fonts/a", "1/fonts/b", "2/fonts/c", "2/fonts/d"] {
+        root.write(&format!("{path}/a.ttf"), font(&spec("Alpha", "a")));
+    }
+    switch(&root.path().join("share"), "1");
+    let collection = FontCollection::scan(options_of(root.path().join("share")));
+    let mut watcher = Watcher::new(&collection).unwrap();
+    let collection = settled(collection, &mut watcher);
+    watch::tests::LIMIT.set(watch::tests::held(&watcher));
+    switch(&root.path().join("share"), "2");
+    assert!(reported(&mut watcher));
+    let collection = collection.rescan();
+    watcher.update(&collection);
+    assert_eq!(watcher.unwatched, 0);
+    let collection = settled(collection, &mut watcher);
+    watch::tests::LIMIT.set(usize::MAX);
+    for dir in ["2/fonts/c", "2/fonts/d"] {
+        root.write(&format!("{dir}/b.ttf"), font(&spec("Beta", "b")));
+        assert!(reported(&mut watcher), "{dir}");
+    }
+    assert_eq!(collection.rescan().family("Beta").len(), 2);
+}
+
 /// A directory that a link points into becomes a font directory by another
 /// link, and a font added there after the scan is read as an event before the
 /// update makes the directory's events count.

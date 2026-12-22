@@ -322,6 +322,8 @@ fn add(inotify: &File, dir: &Path) -> Option<c_int> {
     // SAFETY: the descriptor is open while `inotify` lives, and `path` is a
     // NUL-terminated string that outlives the call.
     let wd = unsafe { inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), MASK) };
+    #[cfg(test)]
+    let wd = tests::limited(inotify, wd);
     (wd >= 0).then_some(wd)
 }
 
@@ -382,7 +384,15 @@ impl Watcher {
     /// ways; plus, for the walk, O(as for [`FontCollection::rescan`])
     /// without reading a file.
     pub fn update(&mut self, collection: &FontCollection) {
-        self.watch_ways(collection);
+        // At the limit of watches, what the first pass drops makes room for
+        // what it was refused. A second pass watches that, going the ways
+        // again, as a directory is watched before its entries are looked at.
+        for _ in 0..2 {
+            let dropped = self.watch_ways(collection);
+            if self.unwatched == 0 || !dropped {
+                break;
+            }
+        }
         if self.added >= Some(collection.began) && !collection.is_current() {
             self.missed = true;
         }
@@ -392,8 +402,9 @@ impl Watcher {
     }
 
     /// Passes over the ways, watching the directories they come to, and drops
-    /// every other watch. O(as for [`Watcher::update`]) without the walk.
-    fn watch_ways(&mut self, collection: &FontCollection) {
+    /// every other watch; whether there were any. O(as for
+    /// [`Watcher::update`]) without the walk.
+    fn watch_ways(&mut self, collection: &FontCollection) -> bool {
         self.pass += 1;
         self.unwatched = 0;
         let mut ways = Ways {
@@ -416,7 +427,7 @@ impl Watcher {
         for root in collection.roots() {
             ways.go(root.as_os_str().as_bytes(), 0);
         }
-        self.sweep();
+        self.sweep()
     }
 
     /// The watch of `dir`, added or kept, under this path from now on;
@@ -459,9 +470,11 @@ impl Watcher {
     }
 
     /// Drops the watches, and in those kept the entries, that the last pass
-    /// did not come to. O(d + e) for d watches and e entries.
-    fn sweep(&mut self) {
+    /// did not come to; whether there were any such watches. O(d + e) for d
+    /// watches and e entries.
+    fn sweep(&mut self) -> bool {
         let (inotify, pass) = (&self.file, self.pass);
+        let before = self.watches.len();
         self.watches.retain(|&wd, watch| {
             if watch.reached != pass {
                 remove(inotify, wd);
@@ -473,6 +486,7 @@ impl Watcher {
             watch.taken.retain(|_, taken| *taken == pass);
             true
         });
+        self.watches.len() < before
     }
 
     /// Makes the descriptor readable, which only an event does, by dropping
@@ -594,11 +608,35 @@ impl AsRawFd for Watcher {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::Cell;
-    use std::path::Path;
+
+    use super::*;
 
     thread_local! {
         /// What this thread's watchers do after each look at an entry of a
         /// way, to change files in between.
         pub(crate) static LOOKED: Cell<Option<fn(&Path)>> = const { Cell::new(None) };
+
+        /// The most watches each of this thread's watchers may have, as the
+        /// kernel limits those of a user.
+        pub(crate) static LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    /// `wd`, which the kernel gave for a directory of `inotify`, or −1, its
+    /// watch dropped, where it goes past [`LIMIT`]. O(watches).
+    pub(super) fn limited(inotify: &File, wd: c_int) -> c_int {
+        if LIMIT.get() == usize::MAX || held(inotify) <= LIMIT.get() {
+            return wd;
+        }
+        remove(inotify, wd);
+        -1
+    }
+
+    /// How many watches the kernel holds for `inotify`. O(watches).
+    pub(crate) fn held(inotify: &impl AsRawFd) -> usize {
+        let info = format!("/proc/self/fdinfo/{}", inotify.as_raw_fd());
+        let info = fs::read_to_string(info).unwrap();
+        info.lines()
+            .filter(|line| line.starts_with("inotify "))
+            .count()
     }
 }
