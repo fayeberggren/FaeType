@@ -169,7 +169,7 @@ A face chooses its best one once, in HarfBuzz's order:
 |---|---|
 | 3/0 | Directly. A code point from U+0000 to U+00FF that is not found is looked up again at U+F000 plus itself, HarfBuzz's symbol remap, so ASCII text reaches symbol faces. A font page (below) replaces this second lookup |
 | 1/0 | Through a translation from Unicode to MacRoman, or to Mac OS Turkish where the subtable's language field is 18, as in OpenType. HarfBuzz ignores that field |
-| Any other 1/* | For ASCII only, as HarfBuzz's `hb-ot-cmap-table.hh` does |
+| Any other 1/* | For ASCII only, as in HarfBuzz |
 | 0/5 | Holds only the format 14 variation sequences, which pick a glyph for a character followed by a variation selector |
 
 **Font pages.** A Hebrew, Arabic, Farsi, or Thai font made for Windows 3.1 names

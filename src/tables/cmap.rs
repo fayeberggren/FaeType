@@ -1,18 +1,18 @@
 //! `cmap`: characters to glyphs, through formats 0, 4, 6, 10, 12, and 13,
 //! and variation sequences through format 14.
 //!
-//! The subtable is chosen once per face in HarfBuzz's order
-//! (`hb-ot-cmap-table.hh`): 3/0 Symbol, which Wingdings-style faces use,
-//! then 3/10, 0/6, 0/4, 3/1, 0/3, 0/2, 0/1, 0/0, 1/0 Mac OS Roman, and any
-//! other 1/*. A Symbol subtable maps a code point directly and otherwise,
-//! for U+0000–U+00FF, through U+F000 plus the code point; or, in a face
-//! `OS/2` gives a Windows 3.1 font page, through the private-use code a
-//! Simplified or Traditional Arabic one keeps the character at, and with
-//! another page not at all. A 1/0 subtable is looked up through the
-//! character's Mac OS Roman byte, or its Mac OS Turkish one when the
-//! subtable's language field says Turkish, as OpenType's `cmap` chapter has
-//! it where HarfBuzz ignores the field, and any other 1/* for ASCII only. A
-//! subtable whose counts do not fit it is passed over.
+//! The subtable is chosen once per face in HarfBuzz's order: 3/0 Symbol,
+//! which Wingdings-style faces use, then 3/10, 0/6, 0/4, 3/1, 0/3, 0/2, 0/1,
+//! 0/0, 1/0 Mac OS Roman, and any other 1/*. Of several of these last, the
+//! first in the table serves, which is FæType's own choice. A Symbol subtable
+//! maps a code point directly and otherwise, for U+0000–U+00FF, through
+//! U+F000 plus the code point; or, in a face `OS/2` gives a Windows 3.1 font
+//! page, through the private-use code a Simplified or Traditional Arabic one
+//! keeps the character at, and with another page not at all. A 1/0 subtable
+//! is looked up through the character's Mac OS Roman byte, or its Mac OS
+//! Turkish one when the subtable's language field says Turkish, as OpenType's
+//! `cmap` chapter has it where HarfBuzz ignores the field, and any other 1/*
+//! for ASCII only. A subtable whose counts do not fit it is passed over.
 
 mod arabic;
 
@@ -50,17 +50,6 @@ pub enum Variant {
     Glyph(u16),
 }
 
-/// How a character reaches a 3/0 subtable's codes in a face of `OS/2`'s
-/// `font_page`.
-fn symbol(font_page: u16) -> Encoding {
-    match font_page {
-        0 => Encoding::Symbol,
-        0xb200 => Encoding::SimplifiedArabic,
-        0xb300 => Encoding::TraditionalArabic,
-        _ => Encoding::Unicode,
-    }
-}
-
 /// The characters an Arabic font page keeps at private-use codes, sorted,
 /// each with its code; none for another encoding.
 fn private_codes(how: Encoding) -> &'static [(u16, u16)] {
@@ -71,19 +60,25 @@ fn private_codes(how: Encoding) -> &'static [(u16, u16)] {
     }
 }
 
-/// The preference of a platform and encoding, lower first, in a face of
-/// `OS/2`'s `font_page`; `None` for ones FæType does not map through.
+/// The preference of a platform and encoding, lower first, and how characters
+/// reach its codes in a face of `OS/2`'s `font_page`; `None` for ones FæType
+/// does not map through. O(1).
 fn rank(platform: u16, encoding: u16, font_page: u16) -> Option<(u8, Encoding)> {
     Some(match (platform, encoding) {
-        (3, 0) => (0, symbol(font_page)),
+        (3, 0) => {
+            let how = match font_page {
+                0 => Encoding::Symbol,
+                0xb200 => Encoding::SimplifiedArabic,
+                0xb300 => Encoding::TraditionalArabic,
+                _ => Encoding::Unicode,
+            };
+            (0, how)
+        }
         (3, 10) => (1, Encoding::Unicode),
         (0, 6) => (2, Encoding::Unicode),
         (0, 4) => (3, Encoding::Unicode),
         (3, 1) => (4, Encoding::Unicode),
-        (0, 3) => (5, Encoding::Unicode),
-        (0, 2) => (6, Encoding::Unicode),
-        (0, 1) => (7, Encoding::Unicode),
-        (0, 0) => (8, Encoding::Unicode),
+        (0, 0..=3) => (8 - encoding as u8, Encoding::Unicode),
         (1, 0) => (9, Encoding::MacRoman),
         (1, _) => (10, Encoding::MacAscii),
         _ => return None,
@@ -705,6 +700,24 @@ mod tests {
         broken[12..16].copy_from_slice(&1000u32.to_be_bytes());
         let data = cmap(&[(3, 1, low.clone()), (3, 10, broken)]);
         assert_eq!(glyph(&data, &choose(&data, 0).unwrap(), 0x41), Some(0x42));
+        // Each of these wins over the next, whichever comes first.
+        let order = [(3, 0), (3, 10), (0, 6), (0, 4), (3, 1), (0, 3), (0, 2)];
+        let order = [&order[..], &[(0, 1), (0, 0), (1, 0), (1, 1)]].concat();
+        for pair in order.windows(2) {
+            let [(p, e), (q, f)] = [pair[0], pair[1]];
+            let best = (p, e, low.clone());
+            let next = (q, f, format4(&[(0x41, 0x41, 2, &[])]));
+            for records in [[best.clone(), next.clone()], [next, best]] {
+                let data = cmap(&records);
+                assert_eq!(glyph(&data, &choose(&data, 0).unwrap(), 0x41), Some(0x42));
+            }
+        }
+        // ISO and custom encodings, and Windows ones of other scripts, map
+        // nothing.
+        for (platform, encoding) in [(2, 1), (3, 2), (4, 0)] {
+            let data = cmap(&[(platform, encoding, low.clone())]);
+            assert_eq!(choose(&data, 0).unwrap().subtable, None);
+        }
         // Format 13 maps every code of a group to one glyph.
         let data = cmap(&[(0, 4, format12(&[(0x100, 0x1ff, 3)], 13))]);
         assert_eq!(glyph(&data, &choose(&data, 0).unwrap(), 0x150), Some(3));

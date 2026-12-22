@@ -290,11 +290,10 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 ================================================================================
 HarfBuzz
 Used for: the shaper in src/shape/, most of which is a translation of
-HarfBuzz's code; parts of src/tables/morx.rs and src/tables/cmap.rs; the
-OpenType language tag table in src/shape/tables/language.rs, from
-src/hb-ot-tag-table.hh; and the codes of Windows 3.1's Arabic fonts in
-src/tables/cmap/arabic.rs, from src/ArabicPUASimplified.txt and
-src/ArabicPUATraditional.txt
+HarfBuzz's code; part of src/tables/morx.rs; the OpenType language tag
+table in src/shape/tables/language.rs, from src/hb-ot-tag-table.hh; and
+the codes of Windows 3.1's Arabic fonts in src/tables/cmap/arabic.rs,
+from src/ArabicPUASimplified.txt and src/ArabicPUATraditional.txt
 ================================================================================
 
 HarfBuzz is licensed under the so-called "Old MIT" license.  Details follow.
