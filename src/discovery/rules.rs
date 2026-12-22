@@ -45,6 +45,10 @@ pub(crate) enum Value {
     String(Name),
     Number(f64),
     Bool(bool),
+    /// A `<patelt>`'s range, both ends included.
+    Range(f64, f64),
+    /// A `<patelt>`'s value that discovery does not read, which no face has.
+    Unread,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -513,9 +517,15 @@ fn fontconfig_slant(face: &FaceRecord) -> Vec<f64> {
 
 /// Whether `face`, `listed` so, has every element of `pattern`, as
 /// Fontconfig's listing comparison finds it: strings equal ignoring case and
-/// blanks, numbers and booleans equal. No number equals a range, nor the
-/// default on an axis, which records leave out. O(p × v).
+/// blanks, numbers and booleans equal, and a weight or width, or all of its
+/// axis, inside a range. No number equals an axis's range, nor the default on
+/// it, which records leave out. O(p × v).
 fn pattern_matches(pattern: &FontPattern, face: &FaceRecord, listed: Listed) -> bool {
+    let inside = |value: &Value, min: f64, max: f64| match *value {
+        Value::Number(n) => min == n && max == n,
+        Value::Range(low, high) => low <= min && max <= high,
+        _ => false,
+    };
     pattern.elements.iter().all(|(property, values)| {
         values.iter().all(|value| match (property, value) {
             (FontProperty::Family, Value::String(s)) => {
@@ -536,17 +546,26 @@ fn pattern_matches(pattern: &FontPattern, face: &FaceRecord, listed: Listed) -> 
                     .flatten()
                     .any(|name| Name::new(name) == *s)
             }
-            (FontProperty::Weight, Value::Number(n)) => {
+            (FontProperty::Weight, value) => {
                 let weight = match listed {
                     Listed::Named(instance) => Interval::point(instance.weight),
                     _ => face.weight,
                 };
-                [weight.min, weight.max].map(fontconfig_weight) == [*n; 2]
+                inside(
+                    value,
+                    fontconfig_weight(weight.min),
+                    fontconfig_weight(weight.max),
+                )
             }
-            (FontProperty::Width, Value::Number(n)) => match listed {
-                Listed::Named(instance) => f64::from(instance.width) == *n,
-                _ => fontconfig_width(face) == (*n, *n),
-            },
+            (FontProperty::Width, value) => {
+                let (min, max) = match listed {
+                    Listed::Named(instance) => {
+                        (f64::from(instance.width), f64::from(instance.width))
+                    }
+                    _ => fontconfig_width(face),
+                };
+                inside(value, min, max)
+            }
             (FontProperty::Slant, Value::Number(n)) => match listed {
                 Listed::Named(instance) if instance.italic >= 1.0 => *n == 100.0,
                 Listed::Named(instance) if instance.oblique != 0.0 => *n == 110.0,

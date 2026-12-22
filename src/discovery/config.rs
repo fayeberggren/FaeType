@@ -68,7 +68,8 @@ pub struct Diagnostics {
     /// drops them.
     pub invalid: usize,
     /// `<selectfont>` parts not read, and `<patelt>`s of properties
-    /// discovery does not record, which no face matches.
+    /// discovery does not record or with values it does not read, which no
+    /// face matches.
     pub skipped_selectors: usize,
     /// Every other element, by name.
     pub other: BTreeMap<String, usize>,
@@ -232,6 +233,18 @@ fn value(element: &Element) -> Option<Value> {
         "int" | "double" => content.trim().parse().ok().map(Value::Number),
         "bool" => boolean(&content).map(Value::Bool),
         "const" => constant(content.trim()).map(Value::Number),
+        _ => None,
+    }
+}
+
+/// The `<range>` of two numbers, the lower first; `None` for another.
+/// O(length).
+fn range(element: &Element) -> Option<Value> {
+    let mut ends = element.elements().map(value);
+    match (ends.next()??, ends.next()??, ends.next()) {
+        (Value::Number(low), Value::Number(high), None) if low <= high => {
+            Some(Value::Range(low, high))
+        }
         _ => None,
     }
 }
@@ -698,12 +711,26 @@ impl Loader<'_> {
                 Some("variable") => FontProperty::Variable,
                 Some("scalable") => FontProperty::Scalable,
                 Some("outline") => FontProperty::Outline,
-                _ => {
-                    self.config.diagnostics.skipped_selectors += 1;
-                    FontProperty::Unknown
-                }
+                _ => FontProperty::Unknown,
             };
-            let values = patelt.elements().filter_map(value).collect();
+            // As in Fontconfig, an unknown constant and an element that is no
+            // value add none, and an element without values takes every face.
+            let values: Vec<Value> = (patelt.elements())
+                .filter_map(|element| {
+                    let read = match element.name.as_str() {
+                        "const" => return value(element),
+                        "range" => range(element),
+                        "string" | "int" | "double" | "bool" | "charset" | "langset" => {
+                            value(element)
+                        }
+                        _ => return None,
+                    };
+                    Some(read.unwrap_or(Value::Unread))
+                })
+                .collect();
+            if property == FontProperty::Unknown || values.contains(&Value::Unread) {
+                self.config.diagnostics.skipped_selectors += 1;
+            }
             pattern.elements.push((property, values));
         }
         pattern

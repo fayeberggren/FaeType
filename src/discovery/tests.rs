@@ -1812,6 +1812,66 @@ fn a_variable_face_stays_while_fontconfig_lists_any_of_it() {
     }
 }
 
+/// Checked against Fontconfig 2.18.4's `fc-list` with each `<patelt>`.
+#[test]
+fn a_range_takes_the_weights_and_widths_inside_it() {
+    let variable = Spec {
+        axes: vec![(b"wght", 100.0, 400.0, 900.0)],
+        ..spec("Vary", "a")
+    };
+    let bold = Spec {
+        weight: 700,
+        ..spec("Bold", "a")
+    };
+    let fonts = [
+        ("bold.ttf", font(&bold)),
+        ("plain.ttf", font(&spec("Plain", "a"))),
+        ("vary.ttf", font(&variable)),
+    ];
+    let range =
+        |low: &str, high: &str| format!("<range><int>{low}</int><double>{high}</double></range>");
+    for (property, values, kept) in [
+        ("weight", &*range("150", "250"), &["Plain", "Vary"][..]),
+        ("weight", &range("200", "200"), &["Plain", "Vary"]),
+        ("weight", &range("80", "200"), &["Vary"]),
+        ("weight", &range("0", "209"), &["Vary"]),
+        ("weight", &range("0", "210"), &[]),
+        ("weight", &range("201", "210"), &["Bold", "Plain", "Vary"]),
+        (
+            "weight",
+            &(range("0", "210") + "<int>80</int>"),
+            &["Bold", "Vary"],
+        ),
+        ("width", &range("75", "100"), &[]),
+        ("width", &range("101", "200"), &["Bold", "Plain", "Vary"]),
+        // Ranges and values that Fontconfig takes from no face.
+        ("weight", &range("250", "150"), &["Bold", "Plain", "Vary"]),
+        (
+            "weight",
+            "<range><int>200</int></range>",
+            &["Bold", "Plain", "Vary"],
+        ),
+        ("weight", "<int>x</int>", &["Bold", "Plain", "Vary"]),
+        ("slant", &range("0", "110"), &["Bold", "Plain", "Vary"]),
+        ("size", &range("0", "110"), &["Bold", "Plain", "Vary"]),
+        // Without a value, an element takes every face.
+        ("weight", "", &[]),
+        ("weight", "<const>nonsense</const>", &[]),
+    ] {
+        let root = TempDir::new("range");
+        let body = format!(
+            "<selectfont><rejectfont><pattern><patelt name=\"{property}\">{values}</patelt>\
+             </pattern></rejectfont></selectfont>"
+        );
+        let collection = collection_of(&root, &body, &fonts);
+        let mut families: Vec<_> = (collection.faces().iter())
+            .filter_map(|face| face.family())
+            .collect();
+        families.sort_unstable();
+        assert_eq!(families, kept, "{body}");
+    }
+}
+
 #[test]
 fn outline_and_scalable_patterns_differ_for_colour_faces() {
     let colour = Spec {
