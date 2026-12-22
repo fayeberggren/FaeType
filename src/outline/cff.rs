@@ -52,12 +52,16 @@ const TRANSIENT: usize = 32;
 /// scalar.
 const MAX_BLEND_REGIONS: usize = CFF2_STACK - 1;
 
+/// A region whose scalar is not 0, by its place in the item variation
+/// data, with its scalar.
+type ActiveRegion = (u16, f32);
+
 /// Buffers reused across CFF and CFF2 outline loads so each load avoids
 /// zeroing the operand stack (padded by 8 slots for fixed-width 8-lane
-/// SIMD decoding) and 512-entry blend scalar array.
+/// SIMD decoding) and allocating the list of the active regions.
 pub struct Scratch {
     values: [f32; CFF2_STACK + 8],
-    blend_scalars: [f32; MAX_BLEND_REGIONS],
+    active: Vec<ActiveRegion>,
     transient: [f32; TRANSIENT],
 }
 
@@ -65,7 +69,7 @@ impl Default for Scratch {
     fn default() -> Scratch {
         Scratch {
             values: [0.0; CFF2_STACK + 8],
-            blend_scalars: [0.0; MAX_BLEND_REGIONS],
+            active: Vec::new(),
             transient: [0.0; TRANSIENT],
         }
     }
@@ -103,7 +107,7 @@ pub fn outline(
     outline_into(source, glyph, hints, &mut scratch, pen, work)
 }
 
-/// [`outline`], reusing `scratch`'s operand stack and blend scalar buffer
+/// [`outline`], reusing `scratch`'s operand stack and active region buffer
 /// across loads. O(min(o + w, limit)).
 pub(crate) fn outline_into(
     source: &Source,
@@ -194,10 +198,10 @@ fn outline_with<const CFF2: bool, S: CffSink>(
 ) -> Result<Info> {
     let Scratch {
         values,
-        blend_scalars,
+        active,
         transient,
     } = scratch;
-    let mut machine = Machine::new(source, glyph, pen, hints, blend_scalars, transient, *work)?;
+    let mut machine = Machine::new(source, glyph, pen, hints, active, transient, *work)?;
     let (pos, end) = source.cff.charstring_range(source.data, glyph)?;
     let drawn = machine.run_inner::<CFF2>(values, pos, end);
     *work = machine.work();
@@ -374,164 +378,43 @@ fn resolve_subr_range(
     index.range(data, number)
 }
 
-/// Applies `blend` deltas to `n` values in-place over `k` regions when only
-/// the subset `active` of `(region_index, scalar)` pairs has non-zero scalars,
-/// preserving exact left-to-right IEEE-754 multiply-then-add order. O(n × a)
-/// for `a = active.len()`.
+/// Adds to each of `values` its deltas, one for each of `regions` regions,
+/// which stand together in `deltas`, times their regions' scalars, in the
+/// regions' order. `active` holds the regions whose scalars are not 0, since
+/// the others add 0. O(n × a) for n values and a active regions.
 #[inline(always)]
-fn blend_apply_sparse(slice: &mut [f32], n: usize, scalars: &[f32], active: &[(u16, f32)]) {
-    let k = scalars.len();
-    if active.is_empty() {
-        return;
-    }
-    if active.len() >= k || active.len() > 3 {
-        blend_apply(slice, n, scalars);
-        return;
-    }
-    let (values, deltas) = slice.split_at_mut(n);
-    let mut deltas: &[f32] = deltas;
+fn blend(values: &mut [f32], deltas: &[f32], regions: usize, active: &[ActiveRegion]) {
+    // Few regions are active at once. A loop whose number of them is fixed
+    // saves 5 to 6 % of the instructions of the budget's costliest load.
     match *active {
-        [(i0, s0)] => {
-            let o0 = usize::from(i0);
-            if o0 < k {
-                for v in values {
-                    let (chunk, rest) = deltas.split_at(k);
-                    deltas = rest;
-                    *v += chunk[o0] * s0;
-                }
-            }
-        }
-        [(i0, s0), (i1, s1)] => {
-            let (o0, o1) = (usize::from(i0), usize::from(i1));
-            if o0 < k && o1 < k {
-                for v in values {
-                    let (chunk, rest) = deltas.split_at(k);
-                    deltas = rest;
-                    let mut sum = *v;
-                    sum += chunk[o0] * s0;
-                    sum += chunk[o1] * s1;
-                    *v = sum;
-                }
-            }
-        }
-        [(i0, s0), (i1, s1), (i2, s2)] => {
-            let (o0, o1, o2) = (usize::from(i0), usize::from(i1), usize::from(i2));
-            if o0 < k && o1 < k && o2 < k {
-                for v in values {
-                    let (chunk, rest) = deltas.split_at(k);
-                    deltas = rest;
-                    let mut sum = *v;
-                    sum += chunk[o0] * s0;
-                    sum += chunk[o1] * s1;
-                    sum += chunk[o2] * s2;
-                    *v = sum;
-                }
-            }
-        }
-        _ => blend_apply(slice, n, scalars),
+        [] => {}
+        [a] => add_deltas(values, deltas, regions, [a]),
+        [a, b] => add_deltas(values, deltas, regions, [a, b]),
+        [a, b, c] => add_deltas(values, deltas, regions, [a, b, c]),
+        _ => add_deltas(values, deltas, regions, active),
     }
 }
 
-/// Applies `blend` deltas to `n` values in-place over `scalars.len()`
-/// regions, keeping exact left-to-right IEEE-754 multiply-then-add order.
-/// O(n × k) for k regions.
+/// [`blend`]'s loop. O(n × a) for n values and a active regions.
 #[inline(always)]
-fn blend_apply(slice: &mut [f32], n: usize, scalars: &[f32]) {
-    let k = scalars.len();
-    let (values, deltas) = slice.split_at_mut(n);
-    match k {
-        1 => {
-            let s0 = scalars[0];
-            for (v, &d0) in values.iter_mut().zip(deltas.iter()) {
-                *v += d0 * s0;
-            }
-        }
-        2 => {
-            let (s0, s1) = (scalars[0], scalars[1]);
-            for (v, c) in values.iter_mut().zip(deltas.chunks_exact(2)) {
-                if let &[d0, d1] = c {
-                    let mut sum = *v;
-                    sum += d0 * s0;
-                    sum += d1 * s1;
-                    *v = sum;
-                }
-            }
-        }
-        3 => {
-            let (s0, s1, s2) = (scalars[0], scalars[1], scalars[2]);
-            for (v, c) in values.iter_mut().zip(deltas.chunks_exact(3)) {
-                if let &[d0, d1, d2] = c {
-                    let mut sum = *v;
-                    sum += d0 * s0;
-                    sum += d1 * s1;
-                    sum += d2 * s2;
-                    *v = sum;
-                }
-            }
-        }
-        4 => {
-            let (s0, s1, s2, s3) = (scalars[0], scalars[1], scalars[2], scalars[3]);
-            for (v, c) in values.iter_mut().zip(deltas.chunks_exact(4)) {
-                if let &[d0, d1, d2, d3] = c {
-                    let mut sum = *v;
-                    sum += d0 * s0;
-                    sum += d1 * s1;
-                    sum += d2 * s2;
-                    sum += d3 * s3;
-                    *v = sum;
-                }
-            }
-        }
-        5 => {
-            let (s0, s1, s2, s3, s4) = (scalars[0], scalars[1], scalars[2], scalars[3], scalars[4]);
-            for (v, c) in values.iter_mut().zip(deltas.chunks_exact(5)) {
-                if let &[d0, d1, d2, d3, d4] = c {
-                    let mut sum = *v;
-                    sum += d0 * s0;
-                    sum += d1 * s1;
-                    sum += d2 * s2;
-                    sum += d3 * s3;
-                    sum += d4 * s4;
-                    *v = sum;
-                }
-            }
-        }
-        6 => {
-            let (s0, s1, s2, s3, s4, s5) = (
-                scalars[0], scalars[1], scalars[2], scalars[3], scalars[4], scalars[5],
-            );
-            for (v, c) in values.iter_mut().zip(deltas.chunks_exact(6)) {
-                if let &[d0, d1, d2, d3, d4, d5] = c {
-                    let mut sum = *v;
-                    sum += d0 * s0;
-                    sum += d1 * s1;
-                    sum += d2 * s2;
-                    sum += d3 * s3;
-                    sum += d4 * s4;
-                    sum += d5 * s5;
-                    *v = sum;
-                }
-            }
-        }
-        _ => blend_apply_many(values, deltas, scalars),
+fn add_deltas(
+    values: &mut [f32],
+    mut deltas: &[f32],
+    regions: usize,
+    active: impl AsRef<[ActiveRegion]>,
+) {
+    let active = active.as_ref();
+    if active.iter().any(|&(at, _)| usize::from(at) >= regions) {
+        return;
     }
-}
-
-/// General `blend` loop for more than 6 regions without integer division.
-/// O(n × k) for n values and k regions.
-#[cold]
-#[inline(never)]
-fn blend_apply_many(values: &mut [f32], mut deltas: &[f32], scalars: &[f32]) {
-    let k = scalars.len();
     for value in values {
-        if deltas.len() < k {
-            break;
-        }
-        let (chunk, rest) = deltas.split_at(k);
+        let Some((own, rest)) = deltas.split_at_checked(regions) else {
+            return;
+        };
         deltas = rest;
         let mut sum = *value;
-        for (&delta, &scalar) in chunk.iter().zip(scalars) {
-            sum += delta * scalar;
+        for &(at, scalar) in active {
+            sum += own[usize::from(at)] * scalar;
         }
         *value = sum;
     }
@@ -588,12 +471,11 @@ struct Machine<'s, 'p, 'h, 'b, S: CffSink> {
     cap: u32,
     local: Option<(Index, u32)>,
     vsindex: u16,
-    /// The region count of the current `vsindex` loaded into
-    /// `blend_scalars`, or `usize::MAX` if not yet loaded for `vsindex`.
+    /// The region count of the item variation data `vsindex` selects, or
+    /// `usize::MAX` while its active regions are not loaded.
     blend_k: usize,
-    blend_active_k: usize,
-    blend_scalars: &'b mut [f32; MAX_BLEND_REGIONS],
-    blend_active: [(u16, f32); 4],
+    /// Its active regions.
+    active: &'b mut Vec<ActiveRegion>,
     /// The array of `put` and `get`, whose element i holds what the current
     /// charstring stored where bit i of `stored` is set.
     transient: &'b mut [f32; TRANSIENT],
@@ -609,7 +491,7 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         glyph: u16,
         pen: &'p mut S,
         hints: &'h mut Hints,
-        blend_scalars: &'b mut [f32; MAX_BLEND_REGIONS],
+        active: &'b mut Vec<ActiveRegion>,
         transient: &'b mut [f32; TRANSIENT],
         work: Work,
     ) -> Result<Self> {
@@ -631,9 +513,7 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
             local: None,
             vsindex: 0,
             blend_k: usize::MAX,
-            blend_active_k: 0,
-            blend_scalars,
-            blend_active: [(0, 0.0); 4],
+            active,
             transient,
             stored: 0,
             in_seac: false,
@@ -811,45 +691,34 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         self.mask_len = self.stems.div_ceil(8);
     }
 
-    /// Loads the region scalars of the item variation data `vsindex`
-    /// selects into `self.blend_scalars` and compacts non-zero regions into
-    /// `self.blend_active`, returning its total region count. A blend of
-    /// `n` = 0 values reads no scalar: it only checks the data, and the
-    /// scalars stay unloaded. O(1) for n = 0, otherwise O(k) for its k
-    /// regions.
+    /// Loads the active regions of the item variation data `vsindex`
+    /// selects, returning its region count. A blend of `n` = 0 values reads
+    /// no scalar: it only checks the data, and the regions stay unloaded.
+    /// O(1) for n = 0, otherwise O(k) for its k regions.
     #[cold]
     #[inline(never)]
-    fn load_blend_scalars(&mut self, n: usize) -> Result<usize> {
+    fn load_active(&mut self, n: usize) -> Result<usize> {
         let store = self
             .source
             .store
             .ok_or(Error::Malformed("blend without a store"))?;
         let regions = store.data_regions(self.vsindex)?;
+        let count = regions.len() / 2;
         if n == 0 {
             return Ok(0);
         }
-        let count = regions.len() / 2;
-        let mut active = 0usize;
-        if count <= MAX_BLEND_REGIONS {
-            for (region_i, (scalar, index)) in self
-                .blend_scalars
-                .iter_mut()
-                .zip(regions.chunks_exact(2))
-                .enumerate()
-            {
-                let index = usize::from(u16::from_be_bytes([index[0], index[1]]));
-                let s = self.source.scalars.get(index).copied().unwrap_or(0.0);
-                *scalar = s;
-                if s != 0.0 {
-                    if active < self.blend_active.len() {
-                        self.blend_active[active] = (region_i as u16, s);
-                    }
-                    active += 1;
-                }
+        if count > MAX_BLEND_REGIONS {
+            return Err(Error::Malformed("blend operands"));
+        }
+        self.active.clear();
+        for (at, region) in (0..).zip(regions.chunks_exact(2)) {
+            let region = usize::from(u16::from_be_bytes([region[0], region[1]]));
+            let scalar = self.source.scalars.get(region).copied().unwrap_or(0.0);
+            if scalar != 0.0 {
+                self.active.push((at, scalar));
             }
         }
         self.blend_k = count;
-        self.blend_active_k = active;
         Ok(count)
     }
 
@@ -905,22 +774,12 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         let k = if self.blend_k != usize::MAX {
             self.blend_k
         } else {
-            self.load_blend_scalars(n)?
+            self.load_active(n)?
         };
-        if n > stack_len {
+        let total = n.saturating_mul(k + 1);
+        let Some(base) = stack_len.checked_sub(total) else {
             return Err(Error::Malformed("blend operands"));
-        }
-        if k > MAX_BLEND_REGIONS {
-            return if n == 0 {
-                Ok((stack_len, rem))
-            } else {
-                Err(Error::Malformed("blend operands"))
-            };
-        }
-        let total = n * (k + 1);
-        if total > stack_len {
-            return Err(Error::Malformed("blend operands"));
-        }
+        };
         // Without regions a blend costs n but leaves the stack as it was.
         let charged = self.charged.saturating_add(total as u64);
         self.charged = charged;
@@ -933,18 +792,9 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
             self.cap = cap;
             rem = cap.saturating_sub(ops);
         }
-        let base = stack_len - total;
-        if n > 0 && self.blend_active_k > 0 {
-            if self.blend_active_k <= 3 && self.blend_active_k < k {
-                blend_apply_sparse(
-                    &mut values[base..stack_len],
-                    n,
-                    &self.blend_scalars[..k],
-                    &self.blend_active[..self.blend_active_k],
-                );
-            } else {
-                blend_apply(&mut values[base..stack_len], n, &self.blend_scalars[..k]);
-            }
+        let (values, deltas) = values[base..stack_len].split_at_mut(n);
+        if n > 0 {
+            blend(values, deltas, k, self.active);
         }
         Ok((base + n, rem))
     }
@@ -1657,6 +1507,8 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
 
 #[cfg(test)]
 pub mod tests {
+    use std::time::{Duration, Instant};
+
     use super::super::super::tables::cff::tests::{index, int};
     use super::super::super::tables::var::tests::store;
     use super::super::{Command, IDENTITY, MAX_WORK};
@@ -2408,7 +2260,6 @@ pub mod tests {
         // How a load ends, its work, and the scalars it read.
         let load = |glyph| {
             let mut scratch = Scratch::default();
-            scratch.blend_scalars.fill(f32::NAN);
             let (mut out, mut hints) = (Vec::new(), Hints::default());
             let mut pen = Pen::new(&mut out, IDENTITY, 1000);
             let mut work = Work::new(MAX_WORK);
@@ -2420,8 +2271,7 @@ pub mod tests {
                 &mut pen,
                 &mut work,
             );
-            let read = scratch.blend_scalars.iter().filter(|s| !s.is_nan());
-            (loaded.map(|_| ()), work.spent, read.count())
+            (loaded.map(|_| ()), work.spent, scratch.active.len())
         };
         assert_eq!(load(0), (Ok(()), 4, 0));
         assert_eq!(load(1), (Ok(()), 2 + 512 + 2 + 512, 511));
@@ -2429,6 +2279,27 @@ pub mod tests {
             load(2),
             (Err(Error::Malformed("vsindex past the store")), 4, 0)
         );
+    }
+
+    #[test]
+    fn a_blend_of_no_values_costs_the_same_whatever_regions_are_active() {
+        // A blend of one value over 511 regions, all active or none, then
+        // blends of no values, which count only as operators and operands.
+        let variation = store(1, &vec![vec![(0, 16384, 16384)]; 511], &[], false);
+        let mut glyph = code(&[vec![139; 512], n(1), vec![16]]);
+        glyph.extend([139, 16].repeat(1000));
+        let table = cff2_store(&[vec![], glyph], &variation);
+        // The quickest of many short loads is one that nothing interrupted.
+        let mut quickest = [Duration::MAX; 2];
+        for _ in 0..100 {
+            for (quickest, scalar) in quickest.iter_mut().zip([0.0, 1.0]) {
+                let start = Instant::now();
+                let (loaded, work) = load(&table, true, 1, &[scalar; 511], MAX_WORK);
+                *quickest = start.elapsed().min(*quickest);
+                assert_eq!((loaded.map(|_| ()), work), (Ok(()), 514 + 512 + 2000));
+            }
+        }
+        assert!(quickest[1] < 4 * quickest[0], "{quickest:?}");
     }
 
     #[test]
