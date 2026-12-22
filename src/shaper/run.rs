@@ -13,6 +13,7 @@ use super::read::read;
 use super::recipe::{DEFAULT, HEBREW, Question, records, shaped};
 use super::script::hangul::HANGUL;
 use super::script::joining::{ARABIC, SYRIAC};
+use super::script::khmer::KHMER;
 use super::script::thai::THAI;
 use super::walk::{substitutions, walk};
 use super::work::Work;
@@ -127,7 +128,7 @@ fn part_of(shaper: Shaper, script: Script) -> &'static Part {
         Shaper::Hangul => &HANGUL,
         Shaper::Hebrew => &HEBREW,
         Shaper::Indic => &DEFAULT,
-        Shaper::Khmer => &DEFAULT,
+        Shaper::Khmer => &KHMER,
         Shaper::Myanmar => &DEFAULT,
         Shaper::Thai => &THAI,
         Shaper::Universal => &DEFAULT,

@@ -134,13 +134,59 @@ pub fn last_first(row: &mut Row, places: Range<Place>, leads: impl Fn(&Record) -
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::super::Shaper;
+pub mod tests {
     use super::super::super::read::tests::{Reading, text};
     use super::super::super::rules::tests::with;
     use super::super::super::substitute::tests::glyphs;
+    use super::super::super::walk::substitutions;
     use super::super::super::work::Work;
+    use super::super::super::{Part, Recipe, Setting, Shaper};
     use super::*;
+    use crate::tables::Tag;
+
+    /// Lines of a text and its row behind the arrangement of `part`, in a font of
+    /// the characters `font` without lookups. A `|` stands between clusters, and
+    /// behind a character the letters of the features that are on there, of which
+    /// `picked` has a letter each, sorted by tag.
+    #[track_caller]
+    pub fn check(part: &'static Part, font: &str, picked: &[(&[u8; 4], char)], lines: &str) {
+        let mut reading = Reading::new(part.shaper, font);
+        let bits = (0..).map(|bit| 1 << bit);
+        let settings = picked
+            .iter()
+            .zip(bits.clone())
+            .map(|(its, switch)| Setting {
+                tag: Tag::new(its.0),
+                value: 1,
+                switch,
+                entries: 0..0,
+            });
+        let steps = part.stages.iter().filter_map(|stage| stage.then);
+        reading.recipe = Recipe {
+            part,
+            settings: settings.collect(),
+            steps: steps.map(|step| (0, step)).collect(),
+            start: 0,
+            ..reading.recipe
+        };
+        for line in lines.lines() {
+            let (codes, expected) = line.split_once(": ").expect("a text and a row");
+            let mut row = String::new();
+            reading.job(&text(codes), |job| {
+                substitutions(job);
+                for cluster in job.row.all().chunk_by(|a, b| a.cluster == b.cluster) {
+                    row += if row.is_empty() { "" } else { " |" };
+                    for record in cluster {
+                        row += &format!(" {:X}", u32::from(record.character));
+                        let on = picked.iter().zip(bits.clone());
+                        let on = on.filter(|its| record.switches & its.1 != 0);
+                        row.extend(on.map(|its| its.0.1));
+                    }
+                }
+            });
+            assert_eq!(row.trim(), expected, "of {codes}");
+        }
+    }
 
     /// Glyphs with their clusters.
     fn shown(job: &Job) -> String {
