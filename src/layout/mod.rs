@@ -312,7 +312,7 @@ impl ParagraphLayout {
     /// widest line's content when that is infinite. Only the pieces a line
     /// cuts where the shaping marked a break unsafe, and the ellipsis, are
     /// shaped again, through `cache` as in [`ParagraphLayout::new`], so the
-    /// lines equal a new layout's. O(l × log c + p + h + s × levels + r ×
+    /// lines equal a new layout's. O(l × log c + p + h + s + r ×
     /// (log spans + log c)) for l lines, c clusters of a paragraph, p
     /// pieces, h clusters hanging at the lines' ends, s segments, and r
     /// runs, as `line::place` places each line; plus O(log spans) per
