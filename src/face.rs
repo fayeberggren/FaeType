@@ -180,8 +180,9 @@ mod tag {
 
 impl Face {
     /// Face `index` of the font file `data`: an sfnt, a collection, WOFF,
-    /// or WOFF2. O(t log t + d) for t tables and d bytes decoded, plus the
-    /// CFF DICTs and `fvar` read.
+    /// or WOFF2. O(t log t + d + r + a × i + s) for t tables, d bytes decoded,
+    /// r `cmap` encoding records, a axes and i named instances of `fvar`, and
+    /// s bytes of `STAT`, plus the CFF DICTs read.
     pub fn parse(data: Cow<'static, [u8]>, index: u32) -> Result<Face> {
         Face::open(Bytes::Cow(data), index)
     }
@@ -220,8 +221,9 @@ impl Face {
         Ok(face)
     }
 
-    /// Reads and checks the tables. O(t + c) for t tables and c CFF DICT
-    /// bytes.
+    /// Reads and checks the tables. O(log t + r + a × i + s + c + f) for t
+    /// tables, r `cmap` encoding records, a axes and i named instances of
+    /// `fvar`, s bytes of `STAT`, and c DICT bytes and f fonts of a CFF table.
     fn check(data: Bytes, directory: Directory) -> Result<Face> {
         let range = |tag: Tag| {
             directory.find(tag).map(|record| {

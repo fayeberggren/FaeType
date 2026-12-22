@@ -612,7 +612,9 @@ impl Inflate {
 
     /// Builds the tables a dynamic block's code lengths describe. zlib's
     /// rule for incomplete codes applies: only a code of one 1-bit length
-    /// may be incomplete, and a distance code may be empty. O(2^15).
+    /// may be incomplete, and a distance code may be empty. O(s + e) for s
+    /// code lengths and e table entries, fewer than 2^12 in both tables
+    /// ([`Table::build`]).
     fn build_dynamic_tables(&mut self) -> Result<(), Error> {
         let literals = self.literal_count as usize;
         let distances = literals + self.distance_count as usize;

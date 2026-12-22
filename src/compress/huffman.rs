@@ -45,7 +45,10 @@ impl Table {
 
     /// Rebuilds the table from one code length per symbol, 0 for an unused
     /// symbol, with a primary level of at most `root_limit` bits.
-    /// O(s + 2^l) for s symbols and l the longest code.
+    /// O(s + 2^r + 2^w (1 + n / w)) for s symbols, a primary level of r bits,
+    /// and n codes longer than it, by w bits at most: a secondary table of
+    /// 2^w entries takes more than w codes, but for the last of an incomplete
+    /// code.
     pub(super) fn build(
         &mut self,
         lengths: &[u8],

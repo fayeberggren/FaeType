@@ -145,8 +145,8 @@ pub struct SvgDocument {
 
 impl SvgDocument {
     /// Parses `bytes`, rejecting a document over `limits`. O(n + e +
-    /// Σ a log a) for n input bytes, e elements drawn once references
-    /// expand, and a attributes per element.
+    /// b log a) for n input bytes, b of them attribute names, e elements
+    /// drawn once references expand, and at most a attributes an element.
     pub fn parse(bytes: &[u8], limits: &Limits) -> Result<SvgDocument, Error> {
         SvgDocument::parse_as(bytes, limits, false)
     }

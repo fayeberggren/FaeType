@@ -78,14 +78,15 @@ impl Element {
     }
 }
 
-/// Parses a document and returns its root element. O(n + Σ a log a) for n
-/// input bytes and a attributes per element; entity expansion adds at most n.
+/// Parses a document and returns its root element. O(n + b log a) for n
+/// input bytes, b of them attribute names, and at most a attributes an
+/// element; entity expansion adds at most n.
 pub fn parse(input: &str) -> Result<Element, Error> {
     parse_within(input, usize::MAX)
 }
 
 /// [`parse`], rejecting a document of more than `max_elements` elements.
-/// O(n + Σ a log a) as for [`parse`].
+/// O(n + b log a) as for [`parse`].
 pub fn parse_within(input: &str, max_elements: usize) -> Result<Element, Error> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let normalized;
@@ -206,7 +207,7 @@ impl<'a> Parser<'a> {
         self.until(quote, "unterminated quoted value")
     }
 
-    /// Parses the whole document. O(n + Σ a log a) as for [`parse`].
+    /// Parses the whole document. O(n + b log a) as for [`parse`].
     fn document(mut self) -> Result<Element, Error> {
         self.misc()?;
         if self.starts_with("<!DOCTYPE") {
@@ -350,8 +351,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Reads the root element and everything inside it with an explicit
-    /// stack of open elements. O(r + Σ a log a) for r
-    /// bytes of the element plus its entity expansions.
+    /// stack of open elements. O(r + b log a) for r bytes of the element plus
+    /// its entity expansions, b bytes of attribute names, and at most a
+    /// attributes an element.
     fn root(&mut self) -> Result<Element, Error> {
         self.expect("<", "expected the root element")?;
         let (root, empty) = self.start_tag()?;
@@ -417,7 +419,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Reads a start tag after its `<` and reports whether it was empty
-    /// (`/>`). O(t + a log a) for t tag bytes and a attributes.
+    /// (`/>`). O(t + b log a) for t tag bytes plus their entity expansions and
+    /// a attributes, whose names, b bytes, are sorted.
     fn start_tag(&mut self) -> Result<(Element, bool), Error> {
         if self.elements == self.max_elements {
             return Err(self.error("too many elements"));
