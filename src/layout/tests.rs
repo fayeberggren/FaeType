@@ -639,22 +639,15 @@ fn faceless_item(range: Range<usize>, level: u8) -> Arc<Item> {
     })
 }
 
-#[test]
-fn a_negative_advance_leaves_later_lines_their_own_width() {
+/// The lines, `width` wide, of `text`, whose clusters are its characters,
+/// each advancing what `advance` gives, and how many clusters were measured
+/// one by one to break them.
+fn broken_by(text: &str, width: f32, advance: impl Fn(char) -> f32) -> (Vec<&str>, usize) {
     use super::shaped::{Cluster, Kind, Shaped};
-    // A advances 3 and B -10, so the content reached before the second
-    // line lies 10 past its start, beyond the width of 4; its own
-    // content still ends it after "cd ", not inside "efg".
-    let text = "AB\u{2028}cd efg";
     let cluster = |(at, c): (usize, char)| Cluster {
         range: at..at + c.len_utf8(),
         glyphs: 0..0,
-        advance: match c {
-            'A' => 3.0,
-            'B' => -10.0,
-            '\u{2028}' => 0.0,
-            _ => 1.0,
-        },
+        advance: advance(c),
         unsafe_before: false,
         kind: match c {
             ' ' => Kind::Space,
@@ -685,15 +678,42 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
         &shaped,
         (&order, &reach),
         TabStops::default(),
-        4.0,
+        width,
     );
+    let work = breaker.work;
     let (mut lines, mut first) = (Vec::new(), 0);
     while first < order.len() {
         let (next, broken) = breaker.line(first, &mut Vec::new());
         lines.push(&text[broken.range]);
         first = next;
     }
+    (lines, work - breaker.work)
+}
+
+#[test]
+fn a_negative_advance_leaves_later_lines_their_own_width() {
+    // A advances 3 and B -10, so the content reached before the second
+    // line lies 10 past its start, beyond the width of 4; its own
+    // content still ends it after "cd ", not inside "efg".
+    let advance = |c| match c {
+        'A' => 3.0,
+        'B' => -10.0,
+        '\u{2028}' => 0.0,
+        _ => 1.0,
+    };
+    let (lines, _) = broken_by("AB\u{2028}cd efg", 4.0, advance);
     assert_eq!(lines, ["AB\u{2028}", "cd ", "efg"]);
+}
+
+#[test]
+fn a_line_sums_no_cluster_past_the_farthest_end_tried() {
+    // Each line overflows by its letter, and what follows it never reaches
+    // farther, as each space goes back over two letters.
+    let text = "a ".repeat(1000);
+    let advance = |c| if c == ' ' { -20.0 } else { 10.0 };
+    let (lines, measured) = broken_by(&text, 0.0, advance);
+    assert_eq!(lines, ["a "; 1000]);
+    assert!(measured <= 3 * text.len(), "{measured}");
 }
 
 #[test]

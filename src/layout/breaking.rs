@@ -392,8 +392,8 @@ impl<'a> Breaker<'a> {
         (next, broken)
     }
 
-    /// The farthest content of an end that is tried, past the first
-    /// cluster's: twice the width, or the width once `work` is spent.
+    /// The farthest content of an end that is tried: twice the width, or the
+    /// width once `work` is spent.
     fn most(&self) -> f64 {
         self.max_width * if self.work > 0 { 2.0 } else { 1.0 }
     }
@@ -408,7 +408,7 @@ impl<'a> Breaker<'a> {
         let reach = self.reach;
         let last = reach.stop(first);
         let (base, content) = (reach.x[first], &reach.content);
-        let mut most = self.most();
+        let most = self.most();
         let tab = reach.tab(first).min(last);
         let beyond = content[tab] > (base + most).max(content[first + 1]);
         if content[first] <= base && (tab == last || beyond) {
@@ -433,9 +433,7 @@ impl<'a> Breaker<'a> {
                 }
                 reached = reached.max(x);
             }
-            if content.len() == 1 {
-                most = most.max(reached);
-            } else if reached > most {
+            if content.len() > 1 && reached > most && last_shown > shown[1] {
                 break;
             }
             content.push(reached);
