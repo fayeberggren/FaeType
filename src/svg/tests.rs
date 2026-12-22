@@ -283,6 +283,23 @@ fn reads_path_data_up_to_its_first_error() {
 }
 
 #[test]
+fn boxes_reach_the_extremes_of_curves() {
+    let two = 1.5 * 3f64.sqrt();
+    for (path, expected) in [
+        ("M0 0Q5 10 10 0", [0.0, 0.0, 10.0, 5.0]),
+        // One control point beyond the ends, the first or the second.
+        ("M0 0C3 9 4 0 6 0", [0.0, 0.0, 6.0, 4.0]),
+        ("M0 0C2 0 3 -9 6 0", [0.0, -4.0, 6.0, 0.0]),
+        // Extremes on either side.
+        ("M0 0C0 9 6 -9 6 0", [0.0, -two, 6.0, two]),
+    ] {
+        let b = path::bounds(&outline(path), |p| p).unwrap();
+        let near = b.iter().zip(expected).all(|(v, e)| (v - e).abs() < 1e-9);
+        assert!(near, "{path}: {b:?}");
+    }
+}
+
+#[test]
 fn draws_arcs_and_round_shapes_as_cubics_within_the_rounding_of_their_points() {
     // The cubics of `commands`, each from the point before it, in f64.
     let cubics = |commands: &[Command]| {

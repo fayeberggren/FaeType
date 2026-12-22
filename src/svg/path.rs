@@ -581,60 +581,62 @@ pub(super) fn points(text: &str) -> impl Iterator<Item = [f64; 2]> {
 /// that is affine maps curves to curves, so the box is exact. O(c) for c
 /// commands.
 pub(super) fn bounds(commands: &[Command], map: impl Fn([f64; 2]) -> [f64; 2]) -> Option<[f64; 4]> {
-    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-    let mut any = false;
-    let mut add = |p: [f64; 2]| {
-        b = [
-            b[0].min(p[0]),
-            b[1].min(p[1]),
-            b[2].max(p[0]),
-            b[3].max(p[1]),
-        ];
-        any = true;
-    };
+    fn hold(b: &mut [f64; 4], p: [f64; 2]) {
+        for axis in 0..2 {
+            b[axis] = b[axis].min(p[axis]);
+            b[axis + 2] = b[axis + 2].max(p[axis]);
+        }
+    }
+    // A curve lies among its points, so along an axis on which the box holds
+    // them all it has no extreme outside.
+    let outside = |b: &[f64; 4], axis, c: [f64; 2]| c[axis] < b[axis] || c[axis] > b[axis + 2];
     let f = |p: [f32; 2]| map([f64::from(p[0]), f64::from(p[1])]);
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
     let mut current = [0.0, 0.0];
     let mut start = [0.0, 0.0];
     for command in commands {
+        let from = current;
         match *command {
             Command::Move(p) => {
                 current = f(p);
                 start = current;
-                add(current);
+                hold(&mut b, current);
             }
             Command::Line(p) => {
                 current = f(p);
-                add(current);
+                hold(&mut b, current);
             }
             Command::Quad(c, p) => {
-                let (c, p) = (f(c), f(p));
+                let c = f(c);
+                current = f(p);
+                hold(&mut b, current);
                 for axis in 0..2 {
-                    // B'(t) = 0 at t = (p0 − c) / (p0 − 2c + p1).
-                    let d = current[axis] - 2.0 * c[axis] + p[axis];
-                    if d != 0.0 {
-                        let t = (current[axis] - c[axis]) / d;
+                    if outside(&b, axis, c) {
+                        // B'(t) = 0 at t = (p0 − c) / (p0 − 2c + p1).
+                        let d = from[axis] - 2.0 * c[axis] + current[axis];
+                        let t = (from[axis] - c[axis]) / d;
                         if t > 0.0 && t < 1.0 {
-                            add(quad_at(current, c, p, t));
+                            hold(&mut b, quad_at(from, c, current, t));
                         }
                     }
                 }
-                current = p;
-                add(current);
             }
             Command::Cubic(c0, c1, p) => {
-                let (c0, c1, p) = (f(c0), f(c1), f(p));
+                let (c0, c1) = (f(c0), f(c1));
+                current = f(p);
+                hold(&mut b, current);
                 for axis in 0..2 {
-                    for t in cubic_extremes(current[axis], c0[axis], c1[axis], p[axis]) {
-                        add(cubic_at(current, c0, c1, p, t));
+                    if outside(&b, axis, c0) || outside(&b, axis, c1) {
+                        for t in cubic_extremes(from[axis], c0[axis], c1[axis], current[axis]) {
+                            hold(&mut b, cubic_at(from, c0, c1, current, t));
+                        }
                     }
                 }
-                current = p;
-                add(current);
             }
             Command::Close => current = start,
         }
     }
-    any.then_some(b)
+    (!commands.is_empty()).then_some(b)
 }
 
 fn quad_at(p0: [f64; 2], c: [f64; 2], p1: [f64; 2], t: f64) -> [f64; 2] {
@@ -651,28 +653,18 @@ fn cubic_at(p0: [f64; 2], c0: [f64; 2], c1: [f64; 2], p1: [f64; 2], t: f64) -> [
 
 /// The parameters in (0, 1) where a cubic's coordinate has a zero
 /// derivative. O(1).
-fn cubic_extremes(p0: f64, c0: f64, c1: f64, p1: f64) -> Vec<f64> {
+fn cubic_extremes(p0: f64, c0: f64, c1: f64, p1: f64) -> impl Iterator<Item = f64> {
     // B'(t) / 3 = a t² + b t + c.
     let a = -p0 + 3.0 * c0 - 3.0 * c1 + p1;
     let b = 2.0 * (p0 - 2.0 * c0 + c1);
     let c = c0 - p0;
-    let mut out = Vec::new();
     let scale = a.abs().max(b.abs()).max(c.abs());
-    if scale == 0.0 {
-        return out;
-    }
-    if a.abs() <= 1e-12 * scale {
-        if b != 0.0 {
-            out.push(-c / b);
-        }
+    // Where there is no root, no number or an infinite one.
+    let roots = if a.abs() <= 1e-12 * scale {
+        [-c / b, f64::NAN]
     } else {
-        let discriminant = b * b - 4.0 * a * c;
-        if discriminant >= 0.0 {
-            let root = discriminant.sqrt();
-            out.push((-b + root) / (2.0 * a));
-            out.push((-b - root) / (2.0 * a));
-        }
-    }
-    out.retain(|&t| t > 0.0 && t < 1.0);
-    out
+        let root = (b * b - 4.0 * a * c).sqrt();
+        [(-b + root) / (2.0 * a), (-b - root) / (2.0 * a)]
+    };
+    roots.into_iter().filter(|&t| t > 0.0 && t < 1.0)
 }
