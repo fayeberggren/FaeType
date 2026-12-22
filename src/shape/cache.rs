@@ -24,7 +24,13 @@ pub const BUDGET: usize = 4 << 20;
 /// What a cached run was shaped from, which [`Key::matches`] compares.
 #[derive(Debug)]
 struct Key {
-    instance: FaceInstance,
+    /// The number of the run's instance, and those of its face and its
+    /// normalized coordinates, by which an equal instance made anew matches.
+    /// No other instance or face takes these numbers, so the key keeps
+    /// neither alive.
+    instance: u64,
+    face: u64,
+    coords: Box<[i32]>,
     /// The run's size, script, and direction, and its language's length
     /// ([`fields`]).
     fields: u64,
@@ -57,7 +63,7 @@ impl Key {
     /// compared, with the instance shared, as a clone of the key's is.
     /// O(1).
     fn fit(&self, instance: &FaceInstance, run: &Run, fields: u64) -> Option<Range<usize>> {
-        let fits = self.fields == fields && self.instance.address() == instance.address();
+        let fits = self.fields == fields && self.instance == instance.id();
         if fits { self.window(run) } else { None }
     }
 
@@ -97,7 +103,8 @@ impl Key {
         features: &[Feature],
     ) -> bool {
         self.fields == fields
-            && self.instance == *instance
+            && self.face == instance.face().id()
+            && *self.coords == *instance.coords()
             && self.language == run.language
             && self.features == features
             && self
@@ -284,7 +291,9 @@ impl ShapeCache {
         }
         let shaped = Arc::new(shape(instance, run, features));
         let key = Key {
-            instance: instance.clone(),
+            instance: instance.id(),
+            face: instance.face().id(),
+            coords: instance.coords().into(),
             fields,
             features: features.to_vec(),
             language: run.language.to_string(),
@@ -294,6 +303,7 @@ impl ShapeCache {
             full,
         };
         let bytes = std::mem::size_of::<Slot>()
+            + std::mem::size_of_val(&*key.coords)
             + key.text.len()
             + key.language.len()
             + key.features.len() * std::mem::size_of::<Feature>()
@@ -396,6 +406,7 @@ impl ShapeCache {
 mod tests {
     use super::*;
     use crate::shape::Direction;
+    use crate::tables::Tag;
     use crate::test_fonts as text;
 
     #[test]
@@ -585,7 +596,7 @@ mod tests {
             FaceInstance::new(face.clone(), &[]),
             FaceInstance::new(face, &[]),
         );
-        assert!(one == other && one.address() != other.address());
+        assert!(one == other && one.id() != other.id());
         let mut cache = ShapeCache::new();
         let first = cache.shape(&one, &latin("To be", 0..5), &[]);
         assert!(Arc::ptr_eq(
@@ -595,6 +606,60 @@ mod tests {
         // Text of another place in its context misses.
         let other_place = cache.shape(&one, &latin("To be", 0..2), &[]);
         assert!(!Arc::ptr_eq(&first, &other_place));
+        check(&cache);
+    }
+
+    /// The cache lets a face go when its last owner does, and does not take
+    /// another opened from the same bytes for it.
+    #[test]
+    fn a_dropped_face_is_freed_and_not_found_again() {
+        let open = || FaceInstance::new(text::bundled()[2].clone(), &[]);
+        let mut cache = ShapeCache::new();
+        // Every key hashes alike, as in the test of colliding runs above.
+        cache.seed = Seed::fixed([7, 0]);
+        let run = latin("To be", 0..5);
+        let one = open();
+        let face = Arc::downgrade(one.face());
+        let first = cache.shape(&one, &run, &[]);
+        drop(one);
+        assert!(face.upgrade().is_none());
+        assert!(cache.bytes() > 0);
+        let again = cache.shape(&open(), &run, &[]);
+        assert!(!Arc::ptr_eq(&first, &again));
+        assert_eq!(first, again);
+        check(&cache);
+    }
+
+    /// Two instances of one face at other coordinates keep a run each, even
+    /// where their keys share a hash.
+    #[test]
+    fn instances_at_other_coordinates_miss() {
+        // An `fvar` of one axis, `wght` from 100 through 400 to 900.
+        let mut fvar = vec![0, 1, 0, 0, 0, 16, 0, 2, 0, 1, 0, 20, 0, 0, 0, 8];
+        fvar.extend(b"wght");
+        fvar.extend(
+            [100, 400, 900u32]
+                .iter()
+                .flat_map(|v| (v << 16).to_be_bytes()),
+        );
+        fvar.extend([0; 4]);
+        let face = crate::color::tests::face(&[(b"fvar", fvar)]);
+        let at = |value| {
+            let tag = Tag(*b"wght");
+            FaceInstance::new(face.face().clone(), &[(tag, value)])
+        };
+        let (light, bold) = (at(100.0), at(900.0));
+        assert!(light != bold);
+        let mut cache = ShapeCache::new();
+        // Every key hashes alike here too.
+        cache.seed = Seed::fixed([7, 0]);
+        let run = latin("To be", 0..5);
+        let first = cache.shape(&light, &run, &[]);
+        let other = cache.shape(&bold, &run, &[]);
+        assert!(!Arc::ptr_eq(&first, &other));
+        for (instance, kept) in [(light, first), (bold, other)] {
+            assert!(Arc::ptr_eq(&kept, &cache.shape(&instance, &run, &[])));
+        }
         check(&cache);
     }
 

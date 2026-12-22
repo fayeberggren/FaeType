@@ -83,7 +83,9 @@ impl std::ops::Deref for Bytes {
 pub struct Face {
     data: Bytes,
     directory: Directory,
-    /// Unique among the faces of the process, for atlas keys.
+    /// Its number, for the keys of the atlas and the shaping cache: counted
+    /// up from 1 over the process, so no other face takes it, even once this
+    /// one is dropped.
     id: u64,
     /// A bundled face, whose overlap flags cannot be trusted.
     bundled: bool,
@@ -596,6 +598,9 @@ pub struct FaceInstance(Arc<Instance>);
 
 struct Instance {
     face: Arc<Face>,
+    /// Its number, for the shaping cache's keys: counted up from 1 over the
+    /// process, as its face's is.
+    id: u64,
     /// Normalized 2.14 coordinates, one per axis.
     coords: Vec<i32>,
     /// Whether any coordinate is off the default.
@@ -946,8 +951,10 @@ impl FaceInstance {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
             }
         }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         FaceInstance(Arc::new(Instance {
             face,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             coords,
             varied,
             hash,
@@ -991,6 +998,12 @@ impl FaceInstance {
     /// their seeded hashes.
     pub(crate) fn hash(&self) -> u64 {
         self.0.hash
+    }
+
+    /// The number that this instance and its clones share, and no other of
+    /// the process ever takes. O(1).
+    pub(crate) fn id(&self) -> u64 {
+        self.0.id
     }
 
     /// The address of the data this instance and its clones share, which

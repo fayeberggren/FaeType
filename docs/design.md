@@ -868,6 +868,8 @@ A 4 MiB cache keeps shaped runs. Its key is the face instance, size, features,
 script, language, direction, and the text with its context, the characters
 around the run.
 
+- The key names the instance by its face's number, which no other face of the
+  process ever takes, and its coordinates. So the cache keeps no face open.
 - A run is found by a seeded hash of its text with the nearest 5 bytes of
   context on each side. A lookup takes O(run length).
 - Each entry stores its text, and a hit compares it, so two texts with one
