@@ -35,8 +35,9 @@ pub struct Reading {
     /// Whether `GDEF` counts.
     gdef: bool,
     direction: Direction,
+    pub script: Script,
     /// The text before and behind the run.
-    around: [&'static str; 2],
+    pub around: [&'static str; 2],
 }
 
 /// A font of `em` units whose glyphs advance ten times their number, but that of
@@ -172,6 +173,7 @@ impl Reading {
             },
             gdef: true,
             direction,
+            script: Script::Latin,
             around: ["x", ""],
         }
     }
@@ -219,7 +221,7 @@ impl Reading {
         let run = Run {
             text: &[before, text, behind].concat(),
             range: before.len()..before.len() + text.len(),
-            script: Script::Latin,
+            script: self.script,
             language: "",
             direction: self.direction,
             size: 0,

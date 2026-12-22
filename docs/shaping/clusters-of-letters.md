@@ -183,8 +183,9 @@ common features instead of beside them.
 - None stays inside anything. All named ones but `stch` have "ZWJ seen".
 - In Syriac runs, `rlig` and `calt` share a stage. `H`
 - When the language system that the run chose in `GSUB` or in `GPOS` lists
-  `rclt`, `calt` joins the last stage, with it. `H`: the registry only says that
-  the two interact. Listing is enough, whether `rclt` has lookups or not, loses
+  `rclt`, `calt` joins the last stage, with it, and in Syriac `rlig` with both,
+  even if the font has no `calt`. `H`: the registry only says that `rclt` and
+  `calt` interact. Listing is enough, whether `rclt` has lookups or not, loses
   them to feature variations, or is turned off by the caller.
 
 **Joiners.** What "stepped over" and "seen" mean (`H`, but the pages imply it by
@@ -886,7 +887,9 @@ and *s* = *t* − *f* the space left for these.
 | *r* = 0 < *s* | Once. `F` | 0 |
 
 `F`: only the run's [glyph limit](shaping.md#limits) bounds the copies. Where
-they would pass it, each piece is drawn once, without a shift.
+they would pass it, each piece is drawn once, without a shift. The
+[budget](engine.md#13-the-budget) is then spent (W3), so the pieces of all marks
+after it are drawn once too.
 
 **Where.** All pieces get the advance 0 and stay before the text. Each piece's
 copies stand side by side in the output. In right-to-left runs they are laid

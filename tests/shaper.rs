@@ -77,7 +77,14 @@ const UNCUT: &[&str] = &[
 ];
 
 /// The scripts with a part of their own that the shaper has.
-const PARTS: &[Script] = &[Script::Hangul, Script::Hebrew, Script::Lao, Script::Thai];
+const PARTS: &[Script] = &[
+    Script::Arabic,
+    Script::Hangul,
+    Script::Hebrew,
+    Script::Lao,
+    Script::Syriac,
+    Script::Thai,
+];
 
 /// Runs whose script asks for a part that the shaper doesn't have yet.
 fn waits(face: &Face, script: Script) -> Option<&'static str> {

@@ -351,9 +351,12 @@ fn wants_of<'a>(question: &'a Question, part: &Part, listed: &[Listed]) -> Vec<W
         }
         next.tag == one.tag
     });
-    let with_calt = listed.iter().any(|its| its.0.0 == *b"rclt" && !its.1);
+    // With `rclt` the stage of `calt` becomes the last one.
+    let rclt = listed.iter().any(|its| its.0.0 == *b"rclt" && !its.1);
+    let calt = wants.iter().find(|want| rclt && want.tag.0 == *b"calt");
+    let calt = calt.map(|calt| calt.stage);
     for want in &mut wants {
-        if with_calt && want.tag.0 == *b"calt" {
+        if Some(want.stage) == calt {
             want.stage = last;
         }
         if let Some((_, on)) = part.fixed.iter().find(|its| *its.0 == want.tag.0) {
@@ -1356,11 +1359,12 @@ mod tests {
     }
 
     #[test]
-    fn calt_joins_the_last_stage_with_rclt() {
+    fn calt_joins_the_last_stage_with_rclt_and_all_of_its_own() {
+        const ASK: Ask = asks(&[b"calt", b"rlig"], false, Joiners::ZwjSeen, Reach::Whole);
         static JOINING: Part = Part {
             stages: &[
                 Stage {
-                    asks: &[asks(&[b"calt"], false, Joiners::ZwjSeen, Reach::Whole)],
+                    asks: &[ASK],
                     then: Some(step),
                 },
                 Stage {
@@ -1371,7 +1375,7 @@ mod tests {
             ..plain(Shaper::Arabic)
         };
         let arabic = run(Script::Arabic, "", RTL);
-        let calt = simple(&[b"calt"]);
+        let calt = simple(&[b"calt", b"rlig"]);
         let empty = layout(
             &[(b"DFLT", b"dflt", None, &[0])],
             &[(b"rclt", &[])],
@@ -1379,13 +1383,16 @@ mod tests {
             &[],
         );
         let font = open(vec![(b"GSUB", calt.clone())]);
-        assert_eq!(entries(&font.recipe(&arabic, "", &JOINING)), "0 | /");
+        assert_eq!(entries(&font.recipe(&arabic, "", &JOINING)), "0 1 | /");
         // Listed in either table, without lookups or turned off.
-        let font = open(vec![(b"GSUB", calt), (b"GPOS", empty)]);
-        assert_eq!(entries(&font.recipe(&arabic, "", &JOINING)), "| 0 /");
+        let font = open(vec![(b"GSUB", calt), (b"GPOS", empty.clone())]);
+        assert_eq!(entries(&font.recipe(&arabic, "", &JOINING)), "| 0 1 /");
         let recipe = font.recipe(&arabic, "rclt=0", &JOINING);
-        assert_eq!(entries(&recipe), "| 0 /");
+        assert_eq!(entries(&recipe), "| 0 1 /");
         assert_eq!(recipe.entries[0].input, hidden::OTHER);
+        // Even if the font has no `calt`.
+        let font = open(vec![(b"GSUB", simple(&[b"rlig"])), (b"GPOS", empty)]);
+        assert_eq!(entries(&font.recipe(&arabic, "", &JOINING)), "| 0 /");
     }
 
     #[test]

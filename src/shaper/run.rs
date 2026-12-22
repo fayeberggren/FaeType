@@ -12,6 +12,7 @@ use super::position::{place, settle};
 use super::read::read;
 use super::recipe::{DEFAULT, HEBREW, Question, records, shaped};
 use super::script::hangul::HANGUL;
+use super::script::joining::{ARABIC, SYRIAC};
 use super::script::thai::THAI;
 use super::walk::{substitutions, walk};
 use super::work::Work;
@@ -116,11 +117,13 @@ pub(super) fn close(job: &mut Job) -> Vec<ShapedGlyph> {
     glyphs
 }
 
-/// The part of `shaper`, or the default one where the script has none yet.
-fn part_of(shaper: Shaper) -> &'static Part {
+/// The part of `shaper` for `script`, or the default one where the script has
+/// none yet.
+fn part_of(shaper: Shaper, script: Script) -> &'static Part {
     match shaper {
         Shaper::Default => &DEFAULT,
-        Shaper::Arabic => &DEFAULT,
+        Shaper::Arabic if script == Script::Syriac => &SYRIAC,
+        Shaper::Arabic => &ARABIC,
         Shaper::Hangul => &HANGUL,
         Shaper::Hebrew => &HEBREW,
         Shaper::Indic => &DEFAULT,
@@ -212,7 +215,7 @@ impl Kept {
             None => {
                 let part = match checked.morx {
                     Some(_) => &DEFAULT,
-                    None => part_of(question.shaper),
+                    None => part_of(question.shaper, question.script),
                 };
                 let recipe = Recipe::new(instance, checked, &question, part);
                 Arc::new((question, recipe))

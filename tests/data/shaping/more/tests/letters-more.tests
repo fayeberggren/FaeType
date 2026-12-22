@@ -121,3 +121,10 @@
 ../fonts/rclt-empty.ttf;--no-positions --script=arab;U+0061;[x3=0]
 ../fonts/rclt-empty.ttf;--no-positions --script=arab --features=rclt=0;U+0061;[x3=0]
 ../fonts/rclt-taken.ttf;--no-positions --script=arab;U+0061;[x3=0]
+# Stretching: in a font with stch, all that is split in its stage is a mark; a piece split again counts anew, and one split in a later stage stays what it was
+../fonts/stretch-rtla.ttf;--script=syrc --show-flags;U+0628,U+0712,U+0712,U+0712;[u0712=3+1180#1|u0712=2+1180#1|u0712=1+1180#1|x3=0@-3540,0+0|x2=0@-2740,0+0|x2=0@-2155,0+0|x2=0@-1570,0+0|x1=0@-780,0+0]
+../fonts/stretch-no-stch.ttf;--script=syrc;U+070F,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712;[u0712=7+1180|u0712=6+1180|u0712=5+1180|u0712=4+1180|u0712=3+1180|u0712=2+1180|u0712=1+1180|x3=0+800|x2=0+790|x1=0+780]
+../fonts/stretch-again.ttf;--script=syrc;U+070F,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712;[u0712=7+1180|u0712=6+1180|u0712=5+1180|u0712=4+1180|u0712=3+1180|u0712=2+1180|u0712=1+1180|x3=0@-8264,0+0|x5=0@-7464,0+0|x5=0@-6742,0+0|x5=0@-6020,0+0|x5=0@-5298,0+0|x5=0@-4576,0+0|x5=0@-3854,0+0|x5=0@-3132,0+0|x5=0@-2410,0+0|x4=0@-1590,0+0|x1=0@-780,0+0]
+../fonts/stretch-later.ttf;--script=syrc;U+070F,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712;[u0712=7+1180|u0712=6+1180|u0712=5+1180|u0712=4+1180|u0712=3+1180|u0712=2+1180|u0712=1+1180|x3=0@-8266,0+0|x5=0@-7466,0+0|x5=0@-6829,0+0|x5=0@-6192,0+0|x5=0@-5555,0+0|x5=0@-4918,0+0|x4=0@-4098,0+0|x4=0@-3471,0+0|x4=0@-2844,0+0|x4=0@-2217,0+0|x4=0@-1590,0+0|x1=0@-780,0+0]
+# Stretching: a piece is as wide as its glyph is in the font, and keeps its shift across the line
+../fonts/stretch-moved.ttf;--script=syrc;U+070F,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712,U+0712;[u0712=7+1180|u0712=6+1180|u0712=5+1180|u0712=4+1180|u0712=3+1180|u0712=2+1180|u0712=1+1180|x3=0@-8266,22+0|x2=0@-7466,22+0|x2=0@-6729,22+0|x2=0@-5992,22+0|x2=0@-5255,22+0|x2=0@-4518,22+0|x2=0@-3781,22+0|x2=0@-3044,22+0|x2=0@-2307,22+0|x2=0@-1570,22+0|x1=0@-780,22+0]
