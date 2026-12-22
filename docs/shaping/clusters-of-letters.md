@@ -31,7 +31,8 @@ each. (`H` for the rest of this section.)
   component, and each piece of a glyph that was split has the kind of the whole.
 - A ligature no longer *is* a letter, halant, matra or joiner where a rule below
   asks for one, and stays so when it is split later. Rules that care say "plain"
-  for a glyph that never ligated.
+  for a glyph that never ligated. Khmer and Myanmar go by the kind alone, but for
+  the base of a Myanmar syllable.
 
 ### Cutting the run into syllables
 
@@ -660,15 +661,15 @@ selector, and digit zero as a base.
 |---|---|
 | Left matras | To the front. The last typed comes first (`H`: the page moves them as a block), each with its selector |
 | Medial ra | Directly before the base, after what else precedes the base |
-| Base | The first letter, a kinzi's not counted, or without one the first glyph that is not in a kinzi. A ligature is no letter (`H`), and none of a kinzi's glyphs may be one either |
+| Base | The first letter, a kinzi's not counted, or without one the first glyph that is not in a kinzi. A ligature is no letter (`H`) |
 | Kinzi at the start | Directly after the base |
 | Anusvara | In the first unbroken row of below matras and anusvaras that begins with a matra, the anusvaras go before the matras |
 | The rest | Stays in order |
 
-The other glyphs go by their kind, ligatures or not. A selector goes where the
-glyph before it goes, but one directly behind a kinzi stays before the base. A
-glyph that moves joins the range it crosses, the reversal of left matras none
-beyond that. `H`
+The other glyphs go by their kind, ligatures or not, and so do the three of a
+kinzi. A selector goes where the glyph before it goes, but one directly behind a
+kinzi stays before the base. A glyph that moves joins the range it crosses, the
+reversal of left matras none beyond that. `H`
 
 **Features.** All are on at every glyph.
 

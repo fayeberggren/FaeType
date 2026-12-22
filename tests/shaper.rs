@@ -83,6 +83,7 @@ const PARTS: &[Script] = &[
     Script::Hebrew,
     Script::Khmer,
     Script::Lao,
+    Script::Myanmar,
     Script::Syriac,
     Script::Thai,
 ];

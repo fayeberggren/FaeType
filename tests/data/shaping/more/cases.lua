@@ -130,6 +130,19 @@ face("myanmar-stages", { GSUB = as("mym2", F.layout({ { "rphf", 3 }, { "pref", 2
 case("u1000 u1000", SHORT)
 face("myanmar-inside", { GSUB = as("mym2", F.layout({ { "pstf", 0 } }, { { F.ligature { { "u1000 u1000", "x5" } } } })) })
 case("u1000 u1000", SHORT)
+note "Stages: Myanmar's features of the direction and of fractions come before ccmp, though its lookup is the first"
+for _, f in ipairs { { "ltra", "" }, { "frac", "--features=frac" } } do
+  face("myanmar-" .. f[1], { GSUB = as("mym2", F.layout({ { "ccmp", 0 }, { f[1], 1 } }, { { F.single { u1000 = "x1" } }, { F.single { u1000 = "x2" } } })) })
+  case("u1000", SHORT .. f[2])
+end
+note "Myanmar's order: a kinzi goes by its kinds, also where its halant or its ra is a ligature"
+F.lent = { [0x1004] = "x1", [0x103A] = "x2", [0x1039] = "x3" }
+face("kinzi-halant", { GSUB = as("mym2", F.layout({ { "ccmp", 0 } }, { { F.ligature { { "x3 u1000", "x4" } } } })) })
+case("U+1004 U+103A U+1039 u1000 uFE00", SHORT)
+face("kinzi-ra", { GDEF = F.gdef { [1] = "x1 u1000", [3] = "x2 x3" }, GSUB = as("mym2", F.layout({ { "ccmp", 0 } }, {
+  { flag = F.IGNORE.mark, F.ligature { { "x1 u1000", "x4" } } } })) })
+case("U+1004 U+103A U+1039 u1000 uFE00", SHORT)
+F.lent = nil
 note "Reph: Ra of Bengali, Assamese and Tamil; and any two glyphs that rphf takes"
 for _, r in ipairs { { "bng2", "u09B0", "u09CD", "u0995" }, { "bng2", "u09F0", "u09CD", "u0995" }, { "tml2", "u0BB0", "u0BCD", "u0B95" } } do
   local tag, ra, halant, ka = table.unpack(r)

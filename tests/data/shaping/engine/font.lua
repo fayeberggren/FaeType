@@ -372,9 +372,11 @@ local function common()
       .. words { 0, advance(g), 100 - advance(g), 0, 0, 500 })
     loca[g + 2] = u16(#glyf // 2)
   end
-  table.sort(cps, function(a, b) return a[1] < b[1] end)
-  local groups = {}
-  for _, c in ipairs(cps) do
+  -- F.lent: the characters of one face alone, each with the glyph that it lends.
+  local all, groups = { table.unpack(cps) }, {}
+  for cp, name in pairs(F.lent or {}) do all[#all + 1] = { cp, G[name] } end
+  table.sort(all, function(a, b) return a[1] < b[1] end)
+  for _, c in ipairs(all) do
     if order[c[2] + 1] ~= F.without then groups[#groups + 1] = u32(c[1]) .. u32(c[1]) .. u32(c[2]) end
   end
   local post, index = "", {}

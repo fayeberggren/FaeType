@@ -17,6 +17,12 @@
 # Stages: Myanmar's basic features one after the other within syllables, the others together across them
 ../fonts/myanmar-stages.ttf;--no-positions;U+1000,U+1000;[x5=0]
 ../fonts/myanmar-inside.ttf;--no-positions;U+1000,U+1000;[u1000=0|u1000=1]
+# Stages: Myanmar's features of the direction and of fractions come before ccmp, though its lookup is the first
+../fonts/myanmar-ltra.ttf;--no-positions;U+1000;[x2=0]
+../fonts/myanmar-frac.ttf;--no-positions --features=frac;U+1000;[x2=0]
+# Myanmar's order: a kinzi goes by its kinds, also where its halant or its ra is a ligature
+../fonts/kinzi-halant.ttf;--no-positions;U+1004,U+103A,U+1039,U+1000,U+FE00;[space=0|x1=0|x2=0|x4=0]
+../fonts/kinzi-ra.ttf;--no-positions;U+1004,U+103A,U+1039,U+1000,U+FE00;[space=0|x4=0|x2=0|x3=0]
 # Reph: Ra of Bengali, Assamese and Tamil; and any two glyphs that rphf takes
 ../fonts/reph-u09B0.ttf;--no-positions;U+09B0,U+09CD,U+0995;[u0995=0|x1=0]
 ../fonts/reph-u09B0.ttf;--no-positions;U+0995,U+09CD,U+09B0;[u09B0=0|x2=0]
