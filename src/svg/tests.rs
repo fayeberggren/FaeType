@@ -1752,10 +1752,10 @@ fn a_filter_s_inputs_count_each_time_it_compiles() {
 
 #[test]
 fn decodes_images_larger_than_the_picture_within_its_memory() {
-    // A 2.304 × 2.048 photo draws at 16 px, though its pixels outnumber
+    // A 2.440 × 2.048 photo draws at 16 px, though its pixels outnumber
     // the pixel operations the picture may take at that size.
-    let photo = jpeg_gray_of(2304, 2048);
-    assert!(2304 * 2048 > crate::paint::max_work(16.0));
+    let photo = jpeg_gray_of(2440, 2048);
+    assert!(2440 * 2048 > crate::paint::max_work(16.0));
     let svg = doc(&format!(
         r#"<image width="16" height="16" href="{}"/>"#,
         data_uri("jpeg", &photo)
@@ -2148,7 +2148,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
     );
     assert_eq!(dotted, 3 * (2 + 300_003 * 16));
     // The same charge passes the limit of a picture drawn at 20 px,
-    // 4.603.904.
+    // 5.423.104.
     let body = r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"
               stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##;
     assert!(dotted > crate::paint::max_work(20.0));

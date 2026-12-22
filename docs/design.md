@@ -1811,8 +1811,8 @@ most 4.096:
 |---|---|---|
 | Glyph (`raster::max_work`) | 2²⁰ + 2¹⁷ s + 16 s² | The walks and strips along an outline grow with its length, s times its em's. The cells of a raster as large as its em grow with s², supersampled 16 s². The floor covers a detailed glyph's many lines at small sizes |
 | Path (`raster::PATH_WORK`) | 4 times the glyph's | A stroke's outline has several times the lines of the path it strokes |
-| Paint fill or clip (`paint::max_fill_work`) | 2²⁰ + 2¹⁷ s + 64 s² | A picture may span 2 em a side, so four times a glyph's cells. From 32 to 105 px and from 3.197 px its picture's own limit is the smaller |
-| Picture (`paint::max_work`) | 2²² + 2¹⁰ s², and at most 2³⁰, which it reaches from 1.022 px | The floor covers a detailed picture's many line walks at small sizes. 2¹⁰ s² is 256 operations a pixel of a picture 2 em a side |
+| Paint fill or clip (`paint::max_fill_work`) | 2²⁰ + 2¹⁷ s + 64 s² | A picture may span 2 em a side, so four times a glyph's cells. From 3.197 px its picture's own limit is the smaller |
+| Picture (`paint::max_work`) | 2²² + 3 × 2¹⁰ s², and at most 2³⁰, which it reaches from 591 px | The floor covers a detailed picture's many line walks at small sizes, and 3 × 2¹⁰ s² a glyph of dozens of overlapping gradients |
 
 A picture's limit counts its compilation's work, its own surface's pixels, and
 everything it draws, in pixel operations ([Paint pipeline](#paint-pipeline)).
@@ -1855,7 +1855,7 @@ instances share, and none falls below 0.
 |---|---|---|---|
 | Raster | Each raster up to 4.096 px, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, which an outline load at its limit weighs, plus a quarter of the glyph limit (`RasterWork::drain`). A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
 | Raster | Each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2¹⁹, the weight of 2¹⁵ units |
-| Picture | A COLR or SVG glyph's picture below 1.022 px, where its limit still grows | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of a quarter of the limit. A picture that draws nothing lets out no more than it adds |
+| Picture | A COLR or SVG glyph's picture, at every size | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of three quarters of 2²² + 3 × 2¹⁰ s², which is all of the limit from 682 px (`color::drain`). A picture that draws nothing lets out no more than it adds |
 | Decode | An SVG glyph or colour bitmap, at every size | 64 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | No more than it adds, and at most 64 × 2²¹ (`face::MAX_DECODED`) |
 
 An outline load of `FaceInstance::extents` fills no bucket, as it weighs no
@@ -1874,7 +1874,7 @@ what a unit of the part retires against a unit of fill work, 3,5 instructions:
 | Once a strain passes | The face |
 |---|---|
 | 2³⁰ (`face::MAX_STRAIN`) | Is hostile for good, and logs one line. Each glyph but `.notdef`, a colour glyph included, then draws `.notdef`'s raster without its own outline being tried (`GlyphRaster::hostile`). `FaceInstance::extents`, varied advances, and vertical origins load nothing |
-| 2³¹ | Rasterises nothing for good, `.notdef` included. Only a `.notdef` heavier than what it lets out, or work already under way, can add that much |
+| 2³¹ | Rasterises nothing for good, `.notdef` included. One picture near its limit can add that much at once. In a face that is hostile already, only a `.notdef` heavier than what it lets out, or work already under way, can |
 
 The atlas and the shared cache never hold the `.notdef` that a hostile face
 draws under another glyph's key ([Atlas](#atlas)). Entries drawn before the
@@ -1884,6 +1884,11 @@ face turned hostile stay.
 out, however many it draws, beyond 2³⁰ units and one raster at its limits for
 each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
 2²¹ units each without raising the decode strain.
+
+A picture at its limit costs up to 1,4 × 10⁹ instructions at 64 px, 1,7 × 10¹⁰
+at 256 px, and 9,0 × 10¹⁰ from 591 px, and up to twice that where the most stops
+that count nothing lie within every eight pixels of its gradients. It turns its
+face hostile at once from 206 to 670 px. One within what it lets out never does.
 
 | Outline glyphs | Instructions | The face turns hostile |
 |---|---|---|
@@ -1921,7 +1926,6 @@ One draw still takes what its limits allow before the strain can act:
 - Grid fitting's work. Under `Mode::Light` a glyph of 84.000 points that costs
   2,4 × 10⁷ instructions unfitted at 16 px costs 5,4 × 10⁷.
 - Rasters past 4.096 px.
-- Pictures from 1.022 px, where the heaviest real ones pass their limit.
 - The scaling of a colour bitmap.
 
 **What real fonts do.** No real font measured moves a strain from 0, whatever
@@ -1933,7 +1937,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 | Heaviest | Under what it lets out |
 |---|---|
 | Raster: glyph 1563 of Handjet at 4.096 px, at `wght` 900, `ELGR` 1,34, and `ELSH` 13 | 1,57 times, and 1,9 or more at each smaller size of the table below |
-| Colour picture: glyph 3960 of Noto Color Emoji at 8 px | 1,24 times or more |
+| Colour picture: glyph 402 of Bitcount Grid Double Ink, 44 overlapping layers of gradients, at the settings that make it heaviest | 2,3 times or more from 8 to 1.480 px, and 1,3 at 2.048 |
 | Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.281 units | 3,96 times |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
 
@@ -1947,7 +1951,8 @@ The heaviest outline loads, reads, and rasters lie inside design spaces, so
 those of 174 variable fonts were searched: the test data's, a desktop's, and
 Google Fonts families with unusual axes. Every glyph was weighed at the places
 above and at random ones. The settings of the heaviest were then moved axis by
-axis for as long as that made them heavier.
+axis for as long as that made them heavier. The pictures of 21 colour fonts of
+Google Fonts were searched likewise.
 
 No real font's SVG glyph measured embeds an image. Fontself, a tool that makes
 bitmap SVG fonts, could not be measured, as no font of its was available. It
@@ -1975,31 +1980,32 @@ work fits it:
 | Raster drain, what a raster lets out | 101.187.840 | 101.450.752 | 101.978.112 | 103.038.976 | 109.576.192 | 138.674.176 | 302.252.032 |
 | Raster | 18,0 | 18,0 | 18,1 | 18,2 | 17,3 | 7,4 | 3,9 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
-| COLR fill | 14,9 | 20,4 | 25,8 | 30,7 | 50,3 | 62,4 | 96,6 |
+| COLR fill | 14,9 | 20,4 | 25,8 | 30,7 | 27,7 | 27,1 | 96,6 |
 | SVG stroke | 802,3 | 710,9 | 571,7 | 512,0 | 346,6 | 172,9 | 94,1 |
-| Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 5,0 | 5,2 | 5,9 | 8,2 | 13,1 | 16,3 | 5,8 |
-| SVG picture | 87,1 | 48,4 | 27,7 | 19,2 | 17,7 | 24,7 | Past it |
+| Picture limit | 4.390.912 | 4.980.736 | 7.340.032 | 16.777.216 | 205.520.896 | 1.073.741.824 | 1.073.741.824 |
+| Colour picture | 5,2 | 5,8 | 8,2 | 16,4 | 27,7 | 16,3 | 5,8 |
+| SVG picture | 89,8 | 54,1 | 38,8 | 38,3 | 50,9 | 24,7 | Past it |
 
 | Row | What was drawn |
 |---|---|
 | Glyph, and a raster's flattening and weighted work | The glyphs of the test data's real fonts, at the default location and 16 places inside each design space |
 | Stroke | Every such glyph's outline, 1/25 em wide with round joins, at the glyph's size |
-| COLR fill | The fills and clips of the test data's COLR fonts |
+| COLR fill | The fills and clips of the test data's COLR fonts, the variable ones at each axis's extremes and 16 places inside each design space |
 | Colour picture | The pictures of those COLR fonts and of HarfBuzz's SVG-in-OpenType test fonts, counted in all |
 | SVG stroke, SVG picture | resvg's test documents, each drawn with its longer side at the size |
 
 - **COLR fills** grow with the size until their picture passes 4.096 px a side,
-  so 2.048, 3.072, and 3.584 px are measured too, with margins of 41,7; 72,2;
+  so 2.048, 3.072, and 3.584 px are measured too, with margins of 41,7; 60,2;
   and 75,4. Against the picture's limit, 2³⁰ there and the smaller, the heaviest
   has 62,6 at 3.584 px and 64,3 at 4.096.
 - **SVG strokes** around a whole picture, as most of resvg's documents have for
   a frame, count each of its pixels: at 4.096 px the heaviest takes 17.133.456.
   Against the picture's 2³⁰ there, its margin is 62,7.
-- **Pictures** past 1.022 px share the limit of 2³⁰. The heaviest glyphs, 2636 of
+- **Pictures** from 591 px share the limit of 2³⁰. The heaviest glyphs, 2636 of
   Noto Color Emoji and 2461 of color-fonts' noto builds, take 760 million at
-  3.584 px, and pass 4.096 px a side at 4.096. One of resvg's documents passes
-  the limit at 4.096 px.
+  3.584 px, and pass 4.096 px a side at 4.096. Glyph 402 of Bitcount Grid Double
+  Ink, at the settings that [face strain](#face-strain) searched, passes the
+  limit near 2.400 px, and one of resvg's documents at 4.096.
 - **Pictures not measured** are past 4.096 px a side, as a filter's region may be
   alone, or do not fit the [layer memory](#limits-of-a-picture) in 64 parts: no
   glyph's, and, of 1.776 documents, one at 2.048 px, 9 at 3.072, and 37 at 4.096,
@@ -2578,14 +2584,14 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | Group depth | 64 |
 | One group layer | The 4.096 × 4.096 pixels of [Codecs](codecs.md) |
 | Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter needs all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' lines. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the picture's images so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
-| Pixel operations | 2²² + 2¹⁰ s², and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area, in whole pixels rounded up |
+| Pixel operations | 2²² + 3 × 2¹⁰ s², and at most 2³⁰, which it reaches from 591 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area, in whole pixels rounded up |
 | Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
 | Compiled COLR glyph | 16 MiB of ops, outline commands, flattened points, and colour stops |
 | Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
 
 A picture that would pass a limit is abandoned: a glyph draws its monochrome
-outline, an SVG draws nothing, and one log line names it. A glyph's picture
-below 1.022 px fills its face's picture meter ([Face strain](#face-strain)).
+outline, an SVG draws nothing, and one log line names it. A glyph's picture fills
+its face's picture meter ([Face strain](#face-strain)).
 [Margins of real fonts](#margins-of-real-fonts) gives how far real pictures
 stay under these limits.
 
@@ -2694,10 +2700,11 @@ which makes each of these cost what others do. On a CPU with AVX2:
 - each varied paint field's delta, at the most regions per delta set that the
   store has, with four for every clip-box lookup.
 
-The most that any glyph of Noto Color Emoji's COLRv1 build or of
-googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts spends is
-162.322 units at 20 px per em and 337.758 at 4.096 px, a 49th of the cap, both
-by glyph 254 of the noto_flags CFF2 build.
+The most that any glyph of Noto Color Emoji's COLRv1 build, of
+googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts, or of
+HarfBuzz's subset of Bitcount Ink spends is 162.322 units at 20 px per em, by
+glyph 254 of the noto_flags CFF2 build, and 1.073.471 at 4.096 px, a 15th of the
+cap, by glyph 1 of the subset.
 
 ## Stroker
 

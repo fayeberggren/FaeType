@@ -34,22 +34,24 @@
 //!
 //! **Decoding-work cap.** Every colour glyph of Noto Color Emoji's COLRv1
 //! build, of googlefonts/color-fonts' noto, noto_flags, and twemoji
-//! builds in glyf, CFF, and CFF2, and of the test fonts at each axis's
-//! extremes, compiled at each of [`CAP_SIZES`] px per em, must spend at
-//! most [`MAX_DECODE_WORK`], or the picture's limit at the size
-//! ([`paint::max_work`]) when that is smaller, / [`CAP_MARGIN`], so the
-//! cap keeps that margin over real colour fonts. It prints its own count
-//! and the heaviest glyph at each size.
+//! builds in glyf, CFF, and CFF2, and of the test fonts and HarfBuzz's
+//! BitcountInk.H.ttf at each axis's extremes and at [`places::INSIDE`]
+//! places inside the design space, compiled at each of [`CAP_SIZES`] px
+//! per em, must spend at most [`MAX_DECODE_WORK`], or the picture's limit
+//! at the size ([`paint::max_work`]) when that is smaller, /
+//! [`CAP_MARGIN`], so the cap keeps that margin over real colour fonts. It
+//! prints its own count and the heaviest glyph at each size.
 //!
 //! **Picture work.** The same glyphs, and every SVG glyph of HarfBuzz's
 //! SVG-in-OpenType test fonts ([`SVG_FONTS`]), drawn at each of
 //! [`PICTURE_SIZES`] px per em, must take at most [`paint::max_work`] of
 //! the size / [`PICTURE_MARGIN`] in all, compilation, surface, and
 //! drawing counted as drawing counts them ([`paint::work`]), up to
-//! 1.024 px; at 4.096 px, where the limit is its 2³⁰ cap, the heaviest is
-//! printed only. A picture abandoned for its memory or size is counted
-//! apart, as unmeasured. It prints its own count and the least margin at
-//! each size.
+//! 1.024 px, and at most [`color::drain`], what each picture lets out of
+//! its face's strain, at 2.048 px; at 4.096 px, where the heaviest may pass
+//! the limit, they are printed only. A picture abandoned for its memory or
+//! size is counted apart, as unmeasured. It prints its own count and the
+//! least margin at each size.
 //!
 //! **Fill work.** Every fill and clip of the same glyphs, at each of
 //! [`FILL_SIZES`] px per em, counted within its picture, must take at
@@ -71,6 +73,8 @@
 //! A suite whose data is absent prints "not run".
 
 mod common;
+#[path = "common/places.rs"]
+mod places;
 
 use std::borrow::Cow;
 use std::fs;
@@ -1190,7 +1194,7 @@ fn graphs(data: &Path, report: &mut Report) -> Option<String> {
 }
 
 /// The colour fonts the cap check compiles, under `target/data/`.
-const CAP_FONTS: [&str; 14] = [
+const CAP_FONTS: [&str; 15] = [
     "noto-emoji/fonts/Noto-COLRv1.ttf",
     "color-fonts/fonts/noto-glyf_colr_1.ttf",
     "color-fonts/fonts/noto-cff_colr_1.otf",
@@ -1205,6 +1209,7 @@ const CAP_FONTS: [&str; 14] = [
     "color-fonts/fonts/test_glyphs-glyf_colr_1_no_cliplist.ttf",
     "color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf",
     "color-fonts/fonts/test_glyphs-glyf_colr_1_variable_no_cliplist.ttf",
+    "harfbuzz/test/api/fonts/BitcountInk.H.ttf",
 ];
 
 /// The sizes the cap check compiles at, in pixels per em, up to the
@@ -1227,7 +1232,7 @@ const FILL_MARGIN: u64 = 4;
 
 /// The sizes the picture check draws at, in pixels per em, and the margin
 /// every real picture keeps under [`paint::max_work`] up to 1.024 px.
-const PICTURE_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
+const PICTURE_SIZES: [f32; 8] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 4096.0];
 const PICTURE_MARGIN: u64 = 4;
 
 /// HarfBuzz's SVG-in-OpenType test fonts, under `target/data/`, whose
@@ -1249,12 +1254,13 @@ struct Pictures {
     heaviest: Heaviest<{ PICTURE_SIZES.len() }>,
 }
 
-/// Every picture of [`CAP_FONTS`]' glyphs at each axis extreme and of
-/// [`SVG_FONTS`]' glyphs at each of [`PICTURE_SIZES`] within
-/// [`paint::max_work`] / [`PICTURE_MARGIN`] up to 1.024 px, counted
-/// without drawing, the fonts shared among the CPUs; and the fonts that
-/// are missing. O(f × l × g × s × c) for f fonts, l locations, g glyphs,
-/// s sizes, and c, a compilation's and its count's cost.
+/// Every picture of [`colour_instances`] and of [`SVG_FONTS`]' glyphs at
+/// each of [`PICTURE_SIZES`] within [`paint::max_work`] /
+/// [`PICTURE_MARGIN`] up to 1.024 px and within [`color::drain`] at
+/// 2.048 px, counted without drawing, the fonts shared among the CPUs; and
+/// the fonts that are missing. O(f × l × g × s × c) for f fonts, l
+/// locations, g glyphs, s sizes, and c, a compilation's and its count's
+/// cost.
 fn pictures(data: &Path) -> (Vec<String>, Pictures) {
     let (mut not_run, mut jobs) = colour_instances(data);
     for name in SVG_FONTS {
@@ -1290,7 +1296,12 @@ fn pictures(data: &Path) -> (Vec<String>, Pictures) {
                                 format!("{name} at {location:?} glyph {glyph} at {}", number(size))
                             };
                             let limit = paint::max_work(size);
-                            let enforced = size <= 1024.0;
+                            let enforced = size <= 2048.0;
+                            let allowed = if size <= 1024.0 {
+                                limit / PICTURE_MARGIN
+                            } else {
+                                color::drain(size)
+                            };
                             match work {
                                 Ok(None) => {}
                                 Ok(Some(work)) => {
@@ -1309,14 +1320,14 @@ fn pictures(data: &Path) -> (Vec<String>, Pictures) {
                                         own.heaviest[k] = candidate;
                                     }
                                     if enforced {
-                                        own.report.check(if work <= limit / PICTURE_MARGIN {
+                                        own.report.check(if work <= allowed {
                                             Ok(())
                                         } else {
                                             Err(format!(
                                                 "{} px: a picture of {}, against {}",
                                                 what(),
                                                 number(work),
-                                                number(limit)
+                                                number(allowed)
                                             ))
                                         });
                                     }
@@ -1358,8 +1369,9 @@ fn pictures(data: &Path) -> (Vec<String>, Pictures) {
 /// Faces at a location, each named by its font and the location.
 type Instances = Vec<(&'static str, FaceInstance, Vec<(Tag, f32)>)>;
 
-/// Every face and location the cap and fill checks compile, each named,
-/// and the fonts that are missing. O(f × a) for f fonts and a axes.
+/// Each face of [`CAP_FONTS`] at its default location, each axis's
+/// extremes, and [`places::INSIDE`] places inside its design space, each
+/// named, and the fonts that are missing. O(f × a) for f fonts and a axes.
 fn colour_instances(data: &Path) -> (Vec<String>, Instances) {
     let mut not_run = Vec::new();
     let mut jobs = Vec::new();
@@ -1373,6 +1385,7 @@ fn colour_instances(data: &Path) -> (Vec<String>, Instances) {
             locations.push(vec![(axis.tag, axis.min)]);
             locations.push(vec![(axis.tag, axis.max)]);
         }
+        locations.extend(places::inside(face.axes()));
         for location in locations {
             jobs.push((name, FaceInstance::new(face.clone(), &location), location));
         }
@@ -1380,12 +1393,12 @@ fn colour_instances(data: &Path) -> (Vec<String>, Instances) {
     (not_run, jobs)
 }
 
-/// Every fill and clip of every glyph of [`CAP_FONTS`] at each axis
-/// extreme and each of [`FILL_SIZES`] within [`paint::max_fill_work`] /
-/// [`FILL_MARGIN`], the compilations shared among the CPUs: the greatest
-/// share of the limit at each size, in 2⁻²⁰, and where. O(f × l × g × s ×
-/// c) for f fonts, l locations, g glyphs, s sizes, and c, a compilation's
-/// and its fills' count's cost.
+/// Every fill and clip of every glyph of [`colour_instances`] at each of
+/// [`FILL_SIZES`] within [`paint::max_fill_work`] / [`FILL_MARGIN`], the
+/// compilations shared among the CPUs: the greatest share of the limit at
+/// each size, in 2⁻²⁰, and where. O(f × l × g × s × c) for f fonts, l
+/// locations, g glyphs, s sizes, and c, a compilation's and its fills'
+/// count's cost.
 fn fills(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest<{ FILL_SIZES.len() }>) {
     let (not_run, jobs) = colour_instances(data);
     let next = AtomicUsize::new(0);
@@ -1477,10 +1490,10 @@ fn fills(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest<{ FILL_SIZE
 /// CPUs take the fonts in.
 type Heaviest<const N: usize = 4> = [(u64, String); N];
 
-/// Every colour glyph of [`CAP_FONTS`] at each axis extreme and each of
-/// [`CAP_SIZES`] within [`MAX_DECODE_WORK`] / [`CAP_MARGIN`], the
-/// compilations shared among the CPUs. O(f × l × g × s × c) for f fonts,
-/// l locations, g glyphs, s sizes, and c, a compilation's cost.
+/// Every colour glyph of [`colour_instances`] at each of [`CAP_SIZES`]
+/// within [`MAX_DECODE_WORK`] / [`CAP_MARGIN`], the compilations shared
+/// among the CPUs. O(f × l × g × s × c) for f fonts, l locations, g glyphs,
+/// s sizes, and c, a compilation's cost.
 fn cap(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest) {
     let (not_run, jobs) = colour_instances(data);
     let next = AtomicUsize::new(0);

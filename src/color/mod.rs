@@ -7,9 +7,9 @@
 //! RGBA picture placed by its bearings; then the colour bitmap strikes,
 //! `CBDT` before `sbix` ([`crate::bitmap`]). A `COLR` table without a
 //! `CPAL` table is ignored, as the COLR chapter requires, and so is a
-//! malformed one. A glyph's picture below 1.022 px per em goes into its
-//! face's [`Meter::Picture`] strain ([`Face::strain`]), and a hostile
-//! face's glyphs draw as `.notdef`.
+//! malformed one. Each glyph's picture goes into its face's
+//! [`Meter::Picture`] strain ([`Face::strain`]), and a hostile face's
+//! glyphs draw as `.notdef`.
 //!
 //! [`has_color`] and [`has_color_glyph`] tell whether a face, or one of
 //! its glyphs, has a colour presentation in any of those formats, for
@@ -125,22 +125,26 @@ pub fn has_color_glyph(face: &Face, glyph: u16) -> bool {
         || bitmap::has_color_record(face, glyph)
 }
 
+/// The pixel operations a colour picture drawn at `size` lets out of its
+/// face's [`Meter::Picture`] strain: three quarters of 2²² + 3 × 2¹⁰ s² for s
+/// its [`work_size`](crate::raster::work_size), so of its limit
+/// ([`paint::max_work`]) until that stops growing, and all of it from 682 px
+/// per em. O(1).
+pub fn drain(size: f32) -> u64 {
+    let s = crate::raster::work_size(size);
+    paint::MAX_WORK.min(3 * ((1 << 20) + (3 << 8) * s * s))
+}
+
 /// Adds a colour picture of `face` drawn at `size` to the face's
-/// [`Meter::Picture`] strain ([`Face::strain`]), while the picture's limit
-/// ([`paint::max_work`]) grows with the size, below 1.022 px per em: 32
-/// for each pixel operation of the `work` it took, its compilation's among
-/// them, as far as it got, and at most its limit; letting out 32 for each
-/// of a quarter of the limit, which every real colour picture measured
-/// keeps under, or, unless it was `drawn`, no more than it adds, so a
-/// glyph that draws nothing, asked for anew each time, cannot make room
-/// for heavy ones. O(1).
+/// [`Meter::Picture`] strain ([`Face::strain`]): 32 for each pixel operation
+/// of the `work` it took, its compilation's among them, as far as it got, and
+/// at most its limit ([`paint::max_work`]); letting out 32 for each that
+/// [`drain`] gives, or, unless it was `drawn`, no more than it adds, so a
+/// glyph that draws nothing, asked for anew each time, cannot make room for
+/// heavy ones. O(1).
 fn strain(face: &Face, size: f32, work: u64, drawn: bool) {
-    let limit = paint::max_work(size);
-    if limit >= paint::MAX_WORK {
-        return;
-    }
-    let work = 32 * work.min(limit);
-    let drain = limit / 4 * 32;
+    let work = 32 * work.min(paint::max_work(size));
+    let drain = 32 * drain(size);
     let drain = if drawn { drain } else { drain.min(work) };
     face.strain_by(Meter::Picture, work, drain);
 }

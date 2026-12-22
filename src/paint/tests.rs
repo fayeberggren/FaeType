@@ -1549,23 +1549,23 @@ fn images_repeat_and_reflect_past_their_edges() {
 
 #[test]
 fn the_picture_limit_scales_with_its_size() {
-    assert_eq!(max_work(16.0), (1 << 22) + 256 * 1024);
+    assert_eq!(max_work(16.0), (1 << 22) + 256 * 3072);
     assert_eq!(max_work(15.2), max_work(16.0));
     assert_eq!(max_work(f32::NAN), 1 << 22);
-    assert!(max_work(1021.0) < MAX_WORK);
-    assert_eq!(max_work(1022.0), MAX_WORK);
+    assert!(max_work(590.0) < MAX_WORK);
+    assert_eq!(max_work(591.0), MAX_WORK);
     assert_eq!(max_work(1e9), MAX_WORK);
-    // At 16 px a 64² picture takes its own surface and 1.078 whole fills
-    // of it, within 4.456.448 pixel operations, and not 1.079; at 1.024 px
+    // At 16 px a 64² picture takes its own surface and 1.205 whole fills
+    // of it, within 4.980.736 pixel operations, and not 1.206; at 1.024 px
     // all.
     let whole = || fill(Paint::Solid([1.0; 4]));
     let fills = |n| (0..n).map(|_| whole()).collect::<Vec<Op>>();
     let drawn = |n, size| execute(&fills(n), area(64, 64), Space::Linear, size).map(|_| ());
-    assert_eq!(drawn(1078, 16.0), Ok(()));
-    assert_eq!(drawn(1079, 16.0), Err(Error::Work));
-    assert_eq!(drawn(1079, 1024.0), Ok(()));
+    assert_eq!(drawn(1205, 16.0), Ok(()));
+    assert_eq!(drawn(1206, 16.0), Err(Error::Work));
+    assert_eq!(drawn(1206, 1024.0), Ok(()));
     let taken = |n| work(&fills(n), area(64, 64), Space::Srgb, 1024.0, 0).unwrap();
-    assert!(taken(1078) <= max_work(16.0) && taken(1079) > max_work(16.0));
+    assert!(taken(1205) <= max_work(16.0) && taken(1206) > max_work(16.0));
     // A picture whose own surface passes it draws nothing.
     assert_eq!(
         execute(&[], area(4096, 4096), Space::Linear, 16.0).map(|_| ()),

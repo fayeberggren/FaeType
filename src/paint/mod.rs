@@ -95,25 +95,25 @@ pub const MAX_WORK: u64 = 1 << 30;
 ///   first;
 /// - what its filters take ([`filter`]).
 ///
-/// 2²² + 2¹⁰ s² for s its [`crate::raster::work_size`], at most [`MAX_WORK`],
-/// which it reaches from 1.022 px. The floor covers a detailed picture's many
-/// line walks at small sizes, and 2¹⁰ s² is 256 operations a pixel of a picture
-/// 2 em a side. O(1).
+/// 2²² + 3 × 2¹⁰ s² for s its [`crate::raster::work_size`], at most
+/// [`MAX_WORK`], which it reaches from 591 px. The floor covers a detailed
+/// picture's many line walks at small sizes, and 3 × 2¹⁰ s² a glyph of dozens
+/// of overlapping gradients. O(1).
 pub fn max_work(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
-    MAX_WORK.min((1 << 22) + (1 << 10) * s * s)
+    MAX_WORK.min((1 << 22) + (3 << 10) * s * s)
 }
 
 /// The most work the coverage of one fill or clip of a picture drawn at
 /// `size` may take, counted before it draws: 2²⁰ + 2¹⁷ s + 64 s² for s its
 /// [`crate::raster::work_size`], [`crate::raster::max_work`] of the size
 /// but for its cells, of which a picture may span 2 em a side, so four
-/// times as many. From 32 to 105 px and from 3.197 px it passes the
-/// picture's own limit ([`max_work`]), which then bounds a fill instead.
-/// The heaviest fill or clip of a COLR glyph of Noto Color Emoji's and
-/// color-fonts' builds keeps, at 8, 16, 32, 64, 256, 1.024, 2.048, 3.072,
-/// 3.584, and 4.096 px per em, margins of 14,9; 20,4; 25,8; 30,7; 50,3;
-/// 62,4; 41,7; 72,2; 75,4; and 96,6. O(1).
+/// times as many. From 3.197 px it passes the picture's own limit
+/// ([`max_work`]), which then bounds a fill instead. The heaviest fill or
+/// clip of a COLR glyph of Noto Color Emoji's and color-fonts' builds keeps,
+/// at 8, 16, 32, 64, 256, 1.024, 2.048, 3.072, 3.584, and 4.096 px per em,
+/// margins of 14,9; 20,4; 25,8; 30,7; 50,3; 62,4; 41,7; 72,2; 75,4; and
+/// 96,6. O(1).
 pub fn max_fill_work(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
     crate::raster::max_work(size) + 48 * s * s

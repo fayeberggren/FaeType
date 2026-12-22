@@ -79,10 +79,11 @@ pub const MAX_COMPILED: usize = 16 << 20;
 /// the flattening samples; and each varied field's delta, at the store's
 /// most regions per delta set, charged before its paint table decodes,
 /// with four for every clip-box lookup. 2²⁴: the most any glyph of Noto
-/// Color Emoji's COLRv1 build or of googlefonts/color-fonts' noto,
-/// noto_flags, twemoji, and test fonts spends is 162.322 at 20 px per em
-/// and 337.758 at 4.096 px, a 49th of the cap, both by glyph 254 of the
-/// noto_flags CFF2 build. Up to 110 px per em the picture's own limit
+/// Color Emoji's COLRv1 build, of googlefonts/color-fonts' noto,
+/// noto_flags, twemoji, and test fonts, or of HarfBuzz's subset of
+/// Bitcount Ink spends is 162.322 at 20 px per em, by glyph 254 of the
+/// noto_flags CFF2 build, and 1.073.471 at 4.096 px, a 15th of the cap, by
+/// glyph 1 of the subset. Below 64 px per em the picture's own limit
 /// ([`paint::max_work`]) is the smaller, and the picture's drawing shares
 /// it.
 pub const MAX_DECODE_WORK: u64 = 1 << 24;

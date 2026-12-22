@@ -29,11 +29,11 @@
 //! **Limits.** Every glyph of every face of the HarfBuzz, KaTeX,
 //! color-fonts, and Noto Color Emoji font files and of `tests/fonts/`, at
 //! the default location, each axis's extremes, each named instance, and
-//! [`INSIDE`] places spread over the inside of the design space, must load
-//! within [`MAX_WORK`] / [`WORK_MARGIN`] of decoder work, and at the
-//! default location and those inside flatten at [`FLATTEN_SIZE`] px per em
-//! within [`MAX_FLATTENED`] / [`FLATTEN_MARGIN`] points; and at each of
-//! [`FILL_SIZES`] px per em fill within [`raster::max_work`] /
+//! [`places::INSIDE`] places spread over the inside of the design space,
+//! must load within [`MAX_WORK`] / [`WORK_MARGIN`] of decoder work, and at
+//! the default location and those inside flatten at [`FLATTEN_SIZE`] px
+//! per em within [`MAX_FLATTENED`] / [`FLATTEN_MARGIN`] points; and at each
+//! of [`FILL_SIZES`] px per em fill within [`raster::max_work`] /
 //! [`FILL_MARGIN`], drawing itself and not `.notdef`, and stroked, as a
 //! path drawn at that size, within [`raster::PATH_WORK`] ×
 //! [`raster::max_work`] / [`STROKE_MARGIN`], so each limit keeps that
@@ -48,6 +48,8 @@
 //! A suite whose data is absent prints "not run".
 
 mod common;
+#[path = "common/places.rs"]
+mod places;
 
 use std::borrow::Cow;
 use std::fs;
@@ -67,7 +69,6 @@ use faetype::raster::{self, FillRule};
 use faetype::strips::{self, Tiling};
 use faetype::stroke::{Cap, Join, StrokeStyle, stroke};
 use faetype::tables::Tag;
-use faetype::tables::var::Axis;
 
 use common::number;
 
@@ -753,30 +754,14 @@ struct Peaks {
     rasters: [Peak; FILL_SIZES.len()],
 }
 
-/// The places inside each variable face's design space the limits suite
-/// loads and draws at.
-const INSIDE: usize = 16;
-
-/// The default location and, for a variable face, [`INSIDE`] places spread
-/// evenly over its design space; then each axis's extremes and each named
-/// instance; and how many come before those. Along axis i of a, the
-/// places step by g⁻ⁱ of its range, i from 1, for the g with gᵃ⁺¹ = g + 1:
-/// the additive recurrence that generalises the golden ratio's. O(a × n)
-/// for n named instances.
+/// The default location and, for a variable face, [`places::INSIDE`]
+/// places inside its design space; then each axis's extremes and each named
+/// instance; and how many come before those. O(a × n) for a axes and n
+/// named instances.
 fn locations(face: &Face) -> (Vec<Vec<(Tag, f32)>>, usize) {
     let axes = face.axes();
     let mut locations = vec![Vec::new()];
-    if !axes.is_empty() {
-        let power = 1.0 / (axes.len() as f32 + 1.0);
-        let g = (0..32).fold(1.0f32, |g, _| (g + 1.0).powf(power));
-        for place in 1..=INSIDE {
-            let at = |(i, axis): (usize, &Axis)| {
-                let part = (0.5 + place as f32 / g.powi(i as i32 + 1)).fract();
-                (axis.tag, axis.min + (axis.max - axis.min) * part)
-            };
-            locations.push(axes.iter().enumerate().map(at).collect());
-        }
-    }
+    locations.extend(places::inside(axes));
     let inside = locations.len();
     for axis in axes {
         locations.push(vec![(axis.tag, axis.min)]);
