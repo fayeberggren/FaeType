@@ -1098,7 +1098,10 @@ lists the mandatory breaks and the tabs.
 - **Finding a line's end** starts with a binary search over them, O(lines × log
   clusters), for the last end that fits. Where pieces are shaped again there,
   the line is measured as it is cut, wider or narrower: the search goes back
-  until one fits, or forward while they do.
+  until one fits, or forward while they do. It goes forward only
+  to ends within twice the width by the shaped items' own advances. So a line
+  ends before one that fits when cut but lies farther. Urdu words in Noto
+  Nastaliq Urdu have such ends at widths from 0,44 to 0,63 em.
 - **The work is bounded.** A paragraph measures 32 clusters in this way for each
   it has. After that, its lines end where the advances of the shaped items put
   them. Such a line overflows where its pieces, shaped again, are wider, and
